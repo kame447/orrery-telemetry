@@ -261,6 +261,8 @@ class Backend:
 
     async def spawn(self, payload, spec, roots, *, cwd_allowed=None):
         request=self.validate(payload,roots)
+        if spec.program=='antigravity' and not request['resources']:
+            raise B1Error('FRESH_CHILD_RESOURCES_REQUIRED')
         if payload.get('require_spawn_root'):
             if cwd_allowed is None:
                 raise B1Error('FRESH_SPAWN_DIRECTORY_OUTSIDE_ROOTS')
