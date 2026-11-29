@@ -215,6 +215,54 @@ def test_the_cap_never_drops_a_row_whose_signal_still_exists(cache_root):
     assert all(f'Live{number}:1' in kept for number in range(5))
 
 
+def test_concurrent_worker_result_after_inventory_is_not_pruned(cache_root):
+    for agent in ("A", "C"):
+        write_signal(cache_root, agent, "1")
+    now = int(time.time())
+    write_state(cache_root, {f"{agent}:1": row(agent, "1", now) for agent in ("A", "C")})
+    ready = cache_root / "inventory-ready"
+    resume = cache_root / "inventory-resume"
+    # Pause worker A after its real inventory scan. Worker B runs the
+    # unmodified function and atomically publishes a new live result.
+    needle = "        inventory = signal_inventory(Path(signals_dir), key_helper)"
+    source = function("state_mark_result")
+    assert source.count(needle) == 1
+    source = source.replace(needle, needle + f"""
+        Path({str(ready)!r}).touch()
+        deadline = time.monotonic() + 20
+        while not Path({str(resume)!r}).exists():
+            if time.monotonic() > deadline:
+                raise RuntimeError("fixture barrier timeout")
+            time.sleep(0.01)""")
+    script = f"""set -euo pipefail
+{source}
+STATE_FILE={shlex.quote(str(cache_root / "runtime/notify-state.json"))}
+SIGNALS_DIR={shlex.quote(str(cache_root / "signals"))}
+NOTIFY_STATE_MAX_ENTRIES=2
+state_mark_result A 1 success watcher
+"""
+    worker = subprocess.Popen(["/bin/bash", "-c", script], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and worker.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+        write_signal(cache_root, "B", "1")
+        result = state_mark_result(cache_root, "B", "1", maximum=2)
+        assert result.returncode == 0, result.stderr
+        assert "B:1" in read_state(cache_root)
+    finally:
+        resume.touch()
+        stdout, stderr = worker.communicate(timeout=25)
+    assert worker.returncode == 0, (stdout, stderr)
+    assert set(read_state(cache_root)) == {"A:1", "B:1", "C:1"}
+    # A later uncontended update may safely remove a spent row.
+    (cache_root / "signals/projects/fixture/agents/B/1.signal").unlink()
+    assert state_mark_result(cache_root, "A", "1", maximum=2).returncode == 0
+    assert set(read_state(cache_root)) == {"A:1", "C:1"}
+
+
 def test_readers_never_observe_a_half_written_state(cache_root):
     old = int(time.time()) - 30 * 86400
     write_state(cache_root, {f'Dead{number}:1': row(f'Dead{number}', '1', old)
