@@ -293,7 +293,7 @@ def test_instance_graph_and_mobile_mail_use_the_verified_project_id(instance_ros
     monkeypatch.setattr(graph_data, "DB_PATH", str(tmp_path / "unused-legacy-graph.sqlite3"))
     monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", "")
     monkeypatch.setattr(graph_data, "PROJECT_ID", 1)
-    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
     monkeypatch.setattr(server, "_GRAPH_CACHE", {"ts": 0, "data": None, "mail": None})
     with real_dashboard() as dashboard:
         def get(route):
@@ -448,3 +448,33 @@ def test_registration_scope_is_not_a_per_agent_query(isolated_roster, monkeypatc
     monkeypatch.setattr(server, "_db", counted)
     server.build_agents()
     assert len(calls) <= 6
+
+
+def test_instance_graph_invalidation_preserves_verified_snapshot(instance_roster, monkeypatch):
+    from dashboard import graph_data
+
+    monkeypatch.setitem(sys.modules, "graph_data", graph_data)
+    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
+    monkeypatch.setattr(server, "_GRAPH_CACHE", {"ts": 0, "data": None, "mail": None})
+    original = graph_data.build_graph
+    builds = []
+
+    def build(*, connection=None):
+        assert connection is not None
+        assert connection.mail_project_id == 7
+        assert connection.in_transaction
+        builds.append(1)
+        return original(connection=connection)
+
+    monkeypatch.setattr(graph_data, "build_graph", build)
+    assert server._raw_graph()["edges"]
+    assert server._raw_graph()["edges"]
+    assert len(builds) == 1
+    server.invalidate_display_reuse()
+    assert server._raw_graph()["edges"]
+    assert len(builds) == 2
+    with sqlite3.connect(instance_roster) as db:
+        db.execute("UPDATE mail_instances SET instance_id = 'another-instance'")
+    with pytest.raises(sqlite3.OperationalError, match="instance scope mismatch"):
+        server._raw_graph()
+    assert len(builds) == 2

@@ -1500,15 +1500,22 @@ _STOPPED_BINDING_REUSE = _TimedReuse(_STOPPED_BINDING_REUSE_SECONDS)
 def invalidate_display_reuse() -> None:
     """Forget every reused display answer; call after any state change."""
     _AGENTS_REUSE.invalidate()
+    try:
+        _card_local_tmux_value.cache_clear()
+        with _parent_env_lock:
+            _parent_env_memo.clear()
+        for module_name in ("graph_data", "dashboard.graph_data"):
+            module = sys.modules.get(module_name)
+            if module is not None and hasattr(module, "forget_parents"):
+                module.forget_parents()
+    finally:
+        _invalidate_graph_reuse()
+        _STOPPED_BINDING_REUSE.invalidate()
+
+
+def _invalidate_graph_reuse() -> None:
+    _invalidate_raw_graph()
     _GRAPH_REUSE.invalidate()
-    _card_local_tmux_value.cache_clear()
-    with _parent_env_lock:
-        _parent_env_memo.clear()
-    for module_name in ("graph_data", "dashboard.graph_data"):
-        module = sys.modules.get(module_name)
-        if module is not None and hasattr(module, "forget_parents"):
-            module.forget_parents()
-    _STOPPED_BINDING_REUSE.invalidate()
 
 
 def _with_registration_batch(function):
@@ -3005,6 +3012,16 @@ def _open_codex_app(name: str) -> dict:
 
 _GRAPH_CACHE: dict = {"ts": 0, "data": None, "mail": None}
 _GRAPH_BUILD_LOCK = threading.Lock()
+_GRAPH_STATE_LOCK = threading.Lock()
+_GRAPH_CACHE_EPOCH = 0
+
+
+def _invalidate_raw_graph() -> None:
+    global _GRAPH_CACHE_EPOCH
+    with _GRAPH_STATE_LOCK:
+        _GRAPH_CACHE_EPOCH += 1
+        _GRAPH_CACHE.update(ts=0, data=None, mail=None)
+
 
 
 class _GraphMailScopeUnavailable(sqlite3.OperationalError):
@@ -3051,15 +3068,20 @@ def _cached_raw_graph(graph_data, con=None) -> dict:
                 and (mark is None or mark == _GRAPH_CACHE["mail"]))
 
     mark = mail_mark()
-    if fresh(mark):
-        return _GRAPH_CACHE["data"]
-    with _GRAPH_BUILD_LOCK:
-        mark = mail_mark()
+    with _GRAPH_STATE_LOCK:
         if fresh(mark):
             return _GRAPH_CACHE["data"]
-        now = time.time()
+    with _GRAPH_BUILD_LOCK:
+        mark = mail_mark()
+        with _GRAPH_STATE_LOCK:
+            if fresh(mark):
+                return _GRAPH_CACHE["data"]
+            epoch = _GRAPH_CACHE_EPOCH
+            now = time.time()
         data = graph_data.build_graph(**read_args)
-        _GRAPH_CACHE.update(ts=now, data=data, mail=mark)
+        with _GRAPH_STATE_LOCK:
+            if epoch == _GRAPH_CACHE_EPOCH:
+                _GRAPH_CACHE.update(ts=now, data=data, mail=mark)
         return data
 
 
