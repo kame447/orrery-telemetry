@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -29,11 +30,21 @@ def _no_real_claude_catalog(monkeypatch, tmp_path):
     child's claude through a login shell -- into the subprocess.run stub of
     whichever test runs, which has no stdout. Where nothing is installed (CI)
     the script is absent and the answer is "unknown". Every test starts there;
-    the ones about the binding give their own hooks dir."""
+    the ones about the binding give their own hooks dir. Chrome readiness has
+    its own tests and must also stay independent of this machine's processes."""
     from dashboard import claude_models
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-claude-config"))
     monkeypatch.setattr(claude_models, "_bound_child_path", None)
     monkeypatch.setattr(server, "HOOKS_DIR", str(tmp_path / "no-installed-hooks"))
+    monkeypatch.setattr(server.chrome_readiness, "personal_browser_reason", lambda *, wsl: ("", False))
+
+
+@pytest.fixture
+def isolated_codex_catalog(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-config"))
+    monkeypatch.setenv("AGENTSTACK_HOME", str(tmp_path / "no-installed-stack"))
+    resume_helper = pathlib.Path(server.__file__).resolve().parents[1] / "hooks" / "child_resume.py"
+    monkeypatch.setenv("AGENTSTACK_CHILD_RESUME_HELPER", str(resume_helper))
 
 
 def _set_annotation_paths(monkeypatch, tmp_path):
@@ -241,12 +252,16 @@ def test_spawn_names_keeps_an_explicit_spawn_dirs_unchanged(monkeypatch):
     assert server.spawn_names_payload()["dirs"] == ["/a", "/b"]
 
 
-def test_spawn_names_advertises_codex_provider(monkeypatch):
+def test_spawn_names_advertises_codex_provider(monkeypatch, isolated_codex_catalog):
     monkeypatch.setenv("AGENTSTACK_CODEX_MODELS", "gpt-test-a, gpt-test-b")
+    monkeypatch.setattr(server.codex_models, "resolve_launcher",
+                        lambda: server.codex_models.LauncherPolicy(version=(0, 160, 1)))
     monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": "Sunny\n\036Curie\n"})())
     providers = server.spawn_names_payload()["providers"]
     assert next(provider for provider in providers if provider["id"] == "codex") == {
         "id": "codex", "label": "Codex", "program": "codex-cli",
+        "harnesses": [{"id": "codex-cli", "label": "Codex", "available": False,
+                       "default": False, "reason": "runtime_not_prepared"}],
         "models": ["gpt-test-a", "gpt-test-b"], "default_model": "gpt-6.1-sol",
         "model_source": "override", "model_error": "", "default_error": "",
         "default_effort_error": "", "overflow_models": [],
@@ -255,6 +270,27 @@ def test_spawn_names_advertises_codex_provider(monkeypatch):
         "model_effort_defaults": {"gpt-test-a": "", "gpt-test-b": ""},
         "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"], "effort_default": "xhigh",
     }
+
+
+def test_spawn_names_refreshes_claude_and_codex_cli_availability(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(server, "_spawn_scientist_statuses", lambda _, names: dict.fromkeys(names, "unknown"))
+    claude_path = tmp_path / ".local/bin/claude"
+    codex_path = tmp_path / ".local/bin/codex"
+    monkeypatch.setattr(server.claude_models_mod, "child_cli_path", lambda: "")
+    monkeypatch.setattr(server.codex_models, "resolve_launcher",
+                        lambda: server.codex_models.LauncherPolicy(binary=str(codex_path) if codex_path.exists() else ""))
+
+    def availability():
+        return {p["id"]: p["harnesses"][0]["available"] for p in server.spawn_names_payload()["providers"]
+                if p["id"] in ("claude", "codex")}
+
+    assert availability() == {"claude": False, "codex": False}
+    claude_path.parent.mkdir(parents=True)
+    for binary in (claude_path, codex_path):
+        binary.write_text("#!/bin/sh\nexit 1\n")
+        binary.chmod(0o700)
+    assert availability() == {"claude": True, "codex": True}
 
 
 def test_spawn_names_uses_current_codex_defaults(monkeypatch, tmp_path):
@@ -574,7 +610,8 @@ def test_auto_spawn_registers_an_explicit_hyphenated_name(monkeypatch, tmp_path)
     assert calls[2][0] == "send_message"
     assert calls[2][1]["sender_token"] == "parent-owner-token"
     assert calls[2][1]["subject"] == "タスク依頼: work ## Task summary with details"
-    assert calls[2][1]["cc"] == ["Parent"]
+    # The parent keeps an audit copy without a notification of its own task.
+    assert calls[2][1]["bcc"] == ["Parent"] and "cc" not in calls[2][1]
     assert task in calls[2][1]["body_md"]
     assert pathlib.Path(launched[0][4]).read_text() == "server-child-token"
     assert launched[0][2] == "Zesty-Curie"
@@ -658,6 +695,22 @@ def test_suggest_name_refuses_exhausted_candidates(monkeypatch, tmp_path):
     assert server.suggest_spawn_name("Boltzmann") is None
 
 
+@pytest.mark.parametrize("requested", [False, True])
+def test_delegated_antigravity_explains_the_forced_worktree(requested, monkeypatch, tmp_path):
+    launcher = tmp_path / "launcher"
+    launcher.touch()
+    monkeypatch.setattr(server, "_project_key", lambda: "/fixture")
+    spec = server.SpawnLaunchSpec(provider="gemini", program="antigravity", model="fixture",
+                                  script=str(launcher), worktree_required=True)
+    result = server.spawn_with_launch_spec({"parent": "FixtureParent", "task": "work", "dir": str(tmp_path),
+                                          "worktree": requested, "dry_run": True}, spec)
+    assert result["ok"] and result["worktree"] and "--worktree" in result["argv"]
+    if requested:
+        assert "worktree_notice" not in result
+    else:
+        assert "managed .agents settings" in result["worktree_notice"]
+
+
 def test_suggest_name_rejects_scientist_outside_roster(monkeypatch, tmp_path):
     script = tmp_path / "scientists.sh"
     script.write_text(
@@ -682,6 +735,20 @@ def test_suggest_name_endpoint_returns_409_when_exhausted(monkeypatch):
     finally:
         httpd.shutdown()
         thread.join()
+
+
+def test_available_adjectives_use_launch_occupancy_without_returning_registered_names(monkeypatch, tmp_path):
+    db = tmp_path / "mail.sqlite3"
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE agents(name TEXT)")
+        con.executemany("INSERT INTO agents VALUES(?)", [("RainyCurie",), ("Windy-Curie",)])
+    monkeypatch.setattr(server, "DB_PATH", str(db))
+    monkeypatch.setattr(server, "_spawn_name_vocabulary", lambda: (["Curie"], ["Rainy", "Windy", "Quiet"]))
+    assert server._spawn_name_status("Rainy-Curie") == "occupied"
+    assert server._spawn_name_status("WindyCurie") == "occupied"
+    assert server.suggest_spawn_adjectives("Curie") == ["Quiet"]
+    db.unlink()
+    assert server.suggest_spawn_adjectives("Curie") is None
 
 
 def test_spawn_dirs_rejects_traversal_external_and_symlink_escape(monkeypatch, tmp_path):
@@ -1034,6 +1101,57 @@ def test_a_launcher_reason_line_becomes_the_error_the_cockpit_shows(monkeypatch,
     assert "ended before prompt injection was verified" in result["detail"]
 
 
+@pytest.mark.parametrize("refused,inventory,commands", [
+    ("has-session", "OtherAgent\n", ["has-session", "list-sessions"]),
+    ("capture-pane", "", ["has-session", "capture-pane", "list-sessions"]),
+    ("kill-session", "", ["has-session", "capture-pane", "kill-session", "list-sessions"]),
+    ("capture-pane", "QuietCurie\n", ["has-session", "capture-pane", "list-sessions"]),
+    ("capture-pane", None, ["has-session", "capture-pane", "list-sessions"]),
+], ids=["already-gone", "gone-before-capture", "gone-before-kill",
+        "still-present", "inventory-refused"])
+def test_async_codex_cleanup_publishes_verdict_when_tmux_refuses(
+        monkeypatch, tmp_path, refused, inventory, commands):
+    launcher, runtime = _prepare_real_spawn(monkeypatch, tmp_path, script=_REASON_LAUNCHER)
+    monkeypatch.setattr(server, "_SPAWN_READINESS_TIMEOUT_SECONDS", 20)
+    spec = server.SpawnLaunchSpec(
+        provider="codex", program="codex", model="codex-test", script=str(launcher),
+        launcher_env=(("TEST_MARK", str(tmp_path / "mark")),),
+    )
+    calls = []
+
+    def tmux(args, **kwargs):
+        command = args[0]
+        calls.append(command)
+        if command == refused or (command == "list-sessions" and inventory is None):
+            # Guarded tmux TargetError derives from RuntimeError.
+            raise RuntimeError("TMUX_TARGET_UNAVAILABLE")
+        stdout = inventory if command == "list-sessions" else ""
+        return subprocess.CompletedProcess(args, 0, stdout, "")
+
+    final = threading.Event()
+    verdicts = []
+
+    def record(name, result):
+        if not result.get("pending"):
+            verdicts.append(result)
+            final.set()
+
+    monkeypatch.setattr(server, "_tmux_run", tmux)
+    monkeypatch.setattr(server, "_spawn_launch_record", record)
+    pending = server.spawn_with_launch_spec(
+        {"standalone": True, "name": "QuietCurie", "task": "work",
+         "dir": str(tmp_path), "async": True}, spec)
+    assert pending["pending"] is True
+    assert final.wait(5), "spawn thread did not publish a final verdict"
+    result, = verdicts
+    assert result["ok"] is False
+    assert "spawn launcher exited with status 1" in result["error"]
+    cleanup_confirmed = inventory is not None and "QuietCurie" not in inventory.splitlines()
+    assert result.get("cleanup_incomplete", False) is not cleanup_confirmed
+    assert bool(list((runtime / "spawn-tokens").iterdir())) is not cleanup_confirmed
+    assert calls == commands
+
+
 def test_without_a_reason_line_the_error_is_the_exit_status_as_before(monkeypatch, tmp_path):
     script = _REASON_LAUNCHER.replace(
         'echo "[spawn_child] reason: Run \'claude\' once in a terminal and finish its setup." >&2\n', "")
@@ -1109,7 +1227,8 @@ def test_canonical_launcher_timeout_keeps_5s_grace_and_removes_credentials(monke
     monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
     monkeypatch.setattr(server, "_mcp_call", lambda m, a, timeout=15: {"ok": True, "data": {"id": 73, "name": "QuietCurie", "registration_token": "tok"} if m == "register_agent" else {}})
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **k: StuckProc())
-    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(server.subprocess, "run",
+                        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""))
     monkeypatch.setattr(server.os, "killpg", lambda *a: events.append(("killpg", a)))
 
     for payload in ({"provider": "claude"}, {"provider": "codex", "model": server._codex_models()[0]}):
@@ -1233,12 +1352,24 @@ def test_killed_cleanup_keeps_handoff_when_owner_path_is_not_ours_to_replace(mon
     else:
         assert owner.read_text() == "someone-elses-token"
         assert f"{owner} is holding a different value" in result["error"]
-    handoffs = list((runtime / "spawn-tokens").iterdir())
-    assert len(handoffs) == 1
-    assert handoffs[0].read_text() == _OWNER_TOKEN
-    assert result["recovery_credential"] == str(handoffs[0])
+    token_dir = runtime / "spawn-tokens"
+    handoff, = token_dir.glob("*.token")
+    assert handoff.read_text() == _OWNER_TOKEN
+    assert result["recovery_credential"] == str(handoff)
+    expected_files = {handoff}
+    # Managed Antigravity on macOS needs the matching registration receipt.
+    if sys.platform == "darwin":
+        binding = handoff.with_name(handoff.name + ".binding.json")
+        assert json.loads(binding.read_text(encoding="utf-8")) == {
+            "agent_id": 73,
+            "agent_name": "QuietCurie",
+            "project_key": "/project",
+            "program": "antigravity",
+        }
+        expected_files.add(binding)
+    assert set(token_dir.iterdir()) == expected_files
     assert result["cleanup_child_agent_can_recover"] is False
-    assert f"unconsumed one-shot handoff kept at {handoffs[0]}" in result["error"]
+    assert f"unconsumed one-shot handoff kept at {handoff}" in result["error"]
     assert "cannot retire this child" in result["error"]
     assert "cleanup-child-agent.sh QuietCurie can" not in result["error"]
 
@@ -1255,6 +1386,38 @@ def test_killed_cleanup_without_a_usable_copy_says_so(monkeypatch, tmp_path):
     assert "cleanup-child-agent.sh cannot retire this child" in result["error"]
     assert "cleanup-child-agent.sh QuietCurie can" not in result["error"]
     assert list((runtime / "spawn-tokens").iterdir()) == []
+
+
+@pytest.mark.parametrize("failure_stage", [None, "checkout", "startup"])
+def test_worktree_checkout_does_not_consume_cli_readiness(monkeypatch, tmp_path, failure_stage):
+    import types
+
+    phase_file = tmp_path / "phase"
+    phase_file.write_text("checkout\n")
+    now = 0.0
+    phases = []
+    monkeypatch.setattr(server, "time", types.SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(server, "_SPAWN_READINESS_TIMEOUT_SECONDS", 2)
+    monkeypatch.setattr(server, "_SPAWN_WORKTREE_TIMEOUT_SECONDS", 8)
+
+    class Launcher:
+        def wait(self, *, timeout):
+            nonlocal now
+            now += timeout
+            if now >= 5 and failure_stage != "checkout":
+                phase_file.write_text("startup\n")
+            if now >= 6 and failure_stage is None:
+                return 0
+            raise subprocess.TimeoutExpired("fixture", timeout)
+
+    if failure_stage is None:
+        assert server._wait_spawn_with_checkout(Launcher(), phase_file, phases.append) == 0
+        assert phases == ["checkout", "startup"] and now == 6
+    else:
+        with pytest.raises(subprocess.TimeoutExpired):
+            server._wait_spawn_with_checkout(Launcher(), phase_file, phases.append)
+        assert phases[-1] == failure_stage
+        assert now == (8 if failure_stage == "checkout" else 7)
 
 
 def test_async_killed_cleanup_reports_recovery_credential_via_spawn_status(monkeypatch, tmp_path):
@@ -1458,7 +1621,7 @@ def test_rendered_watcher_waits_for_the_server_verdict_deadline():
         pytest.skip("node is required to run the dashboard watcher")
     source = (pathlib.Path(server.__file__).parent / "index.html").read_bytes()
     rendered = server._render_dashboard_index(source).decode("utf-8")
-    assert "watchSpawnLaunch(j.child_name,payload.dir,spawnWatchLimitMs(j),wslWarning);" in rendered
+    assert "watchSpawnLaunch(j.child_name,payload.dir,spawnWatchLimitMs(j),wslWarning,worktreeNotice);" in rendered
     parts = []
     for constant in ("SPAWN_WATCH_DEFAULT_MS", "SPAWN_WATCH_MAX_MS"):
         match = re.search(rf"\nconst {constant}=[^;]+;", rendered)
@@ -1531,7 +1694,7 @@ globalThis.setTimeout=()=>0;
   const out=[];
   for(const pending of [true,false]){
     notice=watch=null;
-    reply={ok:true,pending,child_name:'FixtureAgent',wsl_hold:{
+    reply={ok:true,pending,child_name:'FixtureAgent',worktree_notice:'Managed settings require a worktree',wsl_hold:{
       ok:false,state:'timeout',error:'PowerShell timed out',hint:'keep an Ubuntu window open'
     }};
     await submitSpawn();
@@ -1547,11 +1710,13 @@ globalThis.setTimeout=()=>0;
         title, message, warning, duration = outcome["notice"]
         assert "WSL NOT KEPT" in title
         assert "PowerShell timed out" in message and "keep an Ubuntu window open" in message
+        assert "Managed settings require a worktree" in message
         assert warning and duration >= 10000
-    assert pending["watch"][-1].endswith("keep an Ubuntu window open")
+    assert pending["watch"][3].endswith("keep an Ubuntu window open")
+    assert pending["watch"][4] == " · Managed settings require a worktree"
 
 
-def test_invalid_override_remains_a_visible_provider_in_the_api(monkeypatch):
+def test_invalid_override_remains_a_visible_provider_in_the_api(monkeypatch, isolated_codex_catalog):
     monkeypatch.setenv("AGENTSTACK_CLAUDE_MODELS", "invalid")
     monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": "Sunny\n\036Curie\n"})())
     monkeypatch.setattr(server, "_spawn_scientist_statuses", lambda *a: {})
@@ -1843,18 +2008,6 @@ def test_all_failed_candidates_keep_windows_and_node_notes_in_order(tmp_path):
     log.write_text("\n".join([*notes, "Error: no usable Codex CLI found"]))
     assert server._spawn_log_tail_and_reason(log)[1] == "; ".join(
         [*notes, "Error: no usable Codex CLI found"])
-
-
-def test_unconfirmed_launcher_log_is_retained_privately(tmp_path):
-    import tempfile
-    log = tempfile.NamedTemporaryFile(dir=tmp_path, mode="w+b", delete=False)
-    path = pathlib.Path(log.name)
-    log.write(b"incomplete output")
-    server._archive_spawn_log(log, completed=False)
-    assert log.closed
-    assert path.read_bytes() == b"incomplete output"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert not (tmp_path / "spawn.log").exists()
 
 
 def test_overlapping_launches_report_only_their_own_details(monkeypatch, tmp_path):

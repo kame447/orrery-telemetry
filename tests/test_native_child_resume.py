@@ -136,6 +136,128 @@ def test_native_missing_id_is_unavailable_before_mail_or_tmux(tmp_path, monkeypa
     assert server._do_resume_native('FirstAgent', 'dsh')['resume_capability'] == 'no_history'
 
 
+@pytest.mark.parametrize(('harness', 'interrupt'), [('dsh', 'Escape'), ('hermes', 'C-c')])
+def test_guarded_native_exit_waits_for_idle_before_submitting_exit(monkeypatch, harness, interrupt):
+    from _exit_terminal import ExitTerminal
+
+    name = 'FirstAgent'
+    fixtures = Path(__file__).with_name('fixtures') / 'native_activity'
+    work = (fixtures / f'{harness}-work.txt').read_text()
+    if harness == 'hermes':
+        work = work.replace('cli.tui.placeholder_busy', '\x1b[3mcli.tui.placeholder_busy\x1b[23m')
+    row = next(i for i, line in enumerate(work.splitlines()) if '❯' in line)
+    cursor = work.splitlines()[row].index('❯') + 2
+    terminal = ExitTerminal(monkeypatch, server, name, editor=harness, screen=(work, row, cursor))
+    monkeypatch.setattr(server, 'lookup_agent', lambda *a, **kw: {
+        'category': 'agent', 'program': harness, 'attached': False})
+    sessions = {name: {'session_id': '$41', 'created': 17, 'server_pid': 19}}
+    result = server._do_exit(name, sessions=sessions, verified_program=harness)
+    assert result['actions'] == ['interrupted', 'exit-sent'], result
+    assert terminal.mutations == [
+        ('send-keys', '-t', '%41', interrupt), ('paste', '/exit'), ('send-keys', '-t', '%41', 'C-m')]
+
+
+def test_permission_exit_leaves_hermes_approval_for_the_operator(monkeypatch):
+    from _exit_terminal import ExitTerminal
+
+    name = 'FirstAgent'
+    approval = (Path(__file__).with_name('fixtures') / 'native_activity/hermes-approval-real-footer.txt').read_text()
+    row = next(i for i, line in enumerate(approval.splitlines()) if line.startswith('⚠'))
+    terminal = ExitTerminal(monkeypatch, server, name, editor='hermes', screen=(approval, row, 4))
+    monkeypatch.setattr(server, 'lookup_agent', lambda *a, **kw: {'category': 'agent', 'program': 'hermes'})
+    sessions = {name: {'session_id': '$41', 'created': 17, 'server_pid': 19}}
+    result = server._do_exit(name, sessions=sessions, verified_program='hermes')
+    assert not result['ok']
+    assert 'Close any selection or approval' in result['error']
+    assert not terminal.mutations
+
+
+def test_hermes_permission_resume_confirms_loaded_id_in_its_new_terminal(monkeypatch):
+    idle = (Path(__file__).with_name('fixtures') / 'native_activity/hermes-idle.txt').read_text()
+    name, sid, identity = 'FirstAgent', 'owned-session', '$41|17|19'
+    calls = []
+
+    def history(*args, **kwargs):
+        calls.append(kwargs)
+        return {'history_binding': 'bound', 'history_session_id': sid}
+
+    monkeypatch.setattr(server, '_hermes_history_binding', history)
+    monkeypatch.setattr(server, '_tmux', lambda args: (
+        '↻ セッションを再開しました owned-session\n' + idle if args[0] == 'capture-pane' else f'{name}|{identity}'))
+    assert server._await_native_permission_resume(name, 'hermes', sid, identity, 'generation')
+    assert calls == [{'session_created': 17, 'tools_generation': 'generation'}]
+
+
+@pytest.mark.parametrize('harness', ['dsh', 'hermes'])
+@pytest.mark.parametrize('parent', [None, 'FixtureParent'])
+@pytest.mark.parametrize(('key', 'launch_ok'), [
+    ('browser_mode', True), ('browser_mode', False), ('computer_use', True),
+])
+def test_permission_restart_keeps_native_conversation_and_parent(tmp_path, monkeypatch, harness, parent, key, launch_ok):
+    name, session_id = 'FirstAgent', 'owned-session'
+    runtime, state, document, _ = child(tmp_path, name, harness, session_id)
+    directory = Path(state['harness_state_dir'])
+    selection = {'base': 'default', 'tools': {'browser_mode': 'personal'}}
+    expected = {'base': 'default', 'tools': {'browser_mode': 'off'}}
+    if key == 'computer_use':
+        monkeypatch.setattr(sys, 'platform', 'linux')
+        selection['tools']['screen'] = {'server': 'orrery-screen', 'access': 'read'}
+        expected['tools'] = {'browser_mode': 'personal', 'screen_off': True}
+    if parent:
+        state['parent_agent'] = parent
+    document.update(parent_agent=parent, tools=selection)
+    resume._atomic_json(directory / 'input.json', document)
+    state_path = runtime / 'child-agents' / (name + '.json')
+    resume._atomic_json(state_path, {**state, 'retired_at': None, 'resume_expires_at': None})
+    monkeypatch.setattr(server, 'RUNTIME_DIR', str(runtime))
+    monkeypatch.setattr(server, '_child_resume_module', lambda: resume)
+    monkeypatch.setattr(server, '_agent_program', lambda _: harness)
+    monkeypatch.setattr(server, '_resume_registration', lambda *args: state)
+    monkeypatch.setattr(server, '_native_resume_launcher_ready', lambda: True)
+    monkeypatch.setattr(server, '_mcp_tool_parameters', lambda _: {'existing_agent_id'})
+    monkeypatch.setattr(server, '_persistent_profiles', lambda: {})
+    live = {'session_id': '$41', 'created': 17, 'server_pid': 19}
+    monkeypatch.setattr(server, 'tmux_state', lambda: {name: live})
+    monkeypatch.setattr(server, '_child_session_live', lambda *args: True)
+    history = lambda *args, **kw: {'history_binding': 'bound', 'history_session_id': session_id}
+    monkeypatch.setattr(server, f'_{harness}_history_binding', history)
+    permission = {'history_session_id': session_id, key: 'off'}
+    record = resume.tools_record_path(runtime, name)
+    assert not server.do_jump(name, permission={**permission, 'history_session_id': 'different'},
+                              check_only=True)['ok']
+    assert server.do_jump(name, permission=permission, check_only=True)['action'] == 'validated'
+    assert not record.exists()
+    monkeypatch.setattr(server, '_do_exit', lambda *a, **kw: {'ok': kw['verified_program'] == harness})
+    assert server.do_exit(name, history_session_id=session_id)['ok']
+
+    resume._atomic_json(state_path, state)
+    monkeypatch.setattr(server, '_child_session_live', lambda *args: False)
+    monkeypatch.setattr(server, '_resume_capability', lambda *args, **kw: 'ready')
+    calls = []
+
+    def resume_native(name, program, *, expected_history_session_id, **_):
+        retained = resume._load_state(state_path)
+        saved = resume.native_resume_input(runtime, retained)
+        assert expected_history_session_id == saved['resume_session_id'] == session_id
+        assert saved['parent_agent'] == retained.get('parent_agent') == parent
+        assert saved['tools'] == selection
+        changed = resume.native_tools_selection(runtime, retained, saved)
+        assert changed == expected
+        calls.append(expected_history_session_id)
+        return {'ok': launch_ok, 'action': 'resumed' if launch_ok else 'failed'}
+
+    monkeypatch.setattr(server, '_do_resume_native', resume_native)
+    answer = server.do_jump(name, open_terminal=False, permission=permission)
+    assert answer['ok'] is launch_ok
+    assert calls == [session_id]
+    assert record.exists() is launch_ok
+    assert not resume._tools_journal(state_path).exists()
+    if key == 'computer_use':
+        row = {'name': name, 'program': harness, 'running': True, 'transcript_path': str(directory / 'fixture.jsonl'),
+               **history()}
+        assert server._agent_card_fields(row, {}, {}, state, ())['computer_use'] == 'off'
+
+
 def prepared_native(tmp_path, monkeypatch, harness='dsh'):
     runtime, state, document, _ = child(tmp_path, 'FirstAgent', harness, 'owned-session')
     directory = Path(state['harness_state_dir'])

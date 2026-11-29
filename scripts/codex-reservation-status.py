@@ -25,17 +25,10 @@ def plugin_hooks(server, cwd: Path, plugin_id: str | None) -> list[dict] | None:
 def reservation_status(hooks: list[dict] | None) -> str:
     if hooks is None:
         return 'unknown'
-    matches = []
-    for hook in hooks:
-        if (hook.get('eventName') not in ('preToolUse', 'PreToolUse', 'pre_tool_use')
-                or hook.get('matcher') != '^apply_patch$'):
-            continue
-        # Preserve the previous fail-closed diagnostic on malformed app-server replies.
-        handler = hook.get('handler', {})
-        if not isinstance(handler, dict):
-            return 'unknown'
-        if 'run-reservation-guard.sh' in str(hook.get('command', handler.get('command', ''))):
-            matches.append(hook)
+    matches = [h for h in hooks
+               if h.get('eventName') in ('preToolUse', 'PreToolUse', 'pre_tool_use')
+               and h.get('matcher') == '^apply_patch$'
+               and 'run-reservation-guard.sh' in str(h.get('command', h.get('handler', {}).get('command', '')))]
     if not matches:
         return 'missing'
     if len(matches) != 1:

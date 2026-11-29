@@ -43,25 +43,23 @@ def _fake_cli(monkeypatch, tmp_path: Path, body: str) -> Path:
     return binary
 
 
-def test_cli_adds_gemini_claude_and_gptoss_without_inventing_ids(monkeypatch, tmp_path):
+def test_cli_catalog_excludes_unavailable_fallbacks_and_keeps_discovered_supported_providers(monkeypatch, tmp_path):
     rows = ("gemini-4-argon-medium\tMedium\n"
             "gemini-4-argon-high\tHigh\n"
             "gemini-4-argon-low\tLow\n"
             "gemini-4-argon-high\tDuplicate\n"
             "claude-opus-5-5-high\tClaude\n"
             "gpt-oss-120b-medium\tGPT\n"
-            "gemini-invalid model\tInvalid\n")
+            "gemini-invalid model\tInvalid\n"
+            "foreign-model\tUnsupported\n")
     _fake_cli(monkeypatch, tmp_path, f"import sys\nsys.stdout.write({rows!r})")
     models, error = gemini._gemini_models(BASE)
     assert error == ""
-    assert models == FALLBACK + ["gemini-4-argon-medium", "gemini-4-argon-high",
-                                 "gemini-4-argon-low", "claude-opus-5-5-high",
-                                 "gpt-oss-120b-medium"]
-    assert gemini._catalog_item(models)["default_model"] == FALLBACK[0]
-    catalog = gemini._catalog_item(models)
-    assert catalog["model_efforts"]["gemini-4-argon-medium"] == ["low", "medium", "high"]
-    assert catalog["model_efforts"]["claude-opus-5-5-high"] == ["high"]
-    assert catalog["model_efforts"]["gpt-oss-120b-medium"] == ["medium"]
+    assert models == ["gemini-4-argon-medium", "gemini-4-argon-high", "gemini-4-argon-low",
+                      "claude-opus-5-5-high", "gpt-oss-120b-medium"]
+    assert gemini._catalog_item(models)["default_model"] == "gemini-4-argon-medium"
+    assert gemini._catalog_item(models)["model_efforts"]["gemini-4-argon-medium"] == [
+        "low", "medium", "high"]
 
 
 def test_single_effort_is_the_only_offered_effort():
@@ -70,7 +68,21 @@ def test_single_effort_is_the_only_offered_effort():
     assert catalog["model_efforts"]["gemini-4-argon-high"] == ["high"]
     assert catalog["model_efforts"]["gemini-3.8-flash-high"] == ["low", "medium", "high"]
     assert gemini._catalog_item(["custom-model"])["model_efforts"]["custom-model"] == [
-        "low", "medium", "high", "xhigh"]
+        "low", "medium", "high"]
+
+
+def test_xhigh_is_offered_only_for_families_with_that_variant():
+    catalog = gemini._catalog_item(FALLBACK + [
+        "gemini-4-neon-xhigh", "gemini-4-neon-low",
+        "gemini-4-carbon-high", "gemini-pro-orchestrator", "xhigh",
+    ])
+    assert catalog["efforts"] == ["low", "medium", "high", "xhigh"]
+    levels = catalog["model_efforts"]
+    assert levels["gemini-4-neon-low"] == levels["gemini-4-neon-xhigh"] == ["low", "xhigh"]
+    assert levels["gemini-4-carbon-high"] == ["high"]
+    assert "xhigh" not in levels["gemini-3.8-flash-high"]
+    assert levels["gemini-pro-orchestrator"] == []
+    assert levels["xhigh"] == ["low", "medium", "high"]
 
 
 def test_cache_coalesces_concurrent_queries_and_override_skips_cli(monkeypatch, tmp_path):
@@ -81,7 +93,7 @@ def test_cache_coalesces_concurrent_queries_and_override_skips_cli(monkeypatch, 
               "time.sleep(0.2)\nprint('gemini-4-argon-high\\tArgon')")
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(lambda _: gemini._gemini_models(BASE)[0], range(6)))
-    assert all(models == FALLBACK + ["gemini-4-argon-high"] for models in results)
+    assert all(models == ["gemini-4-argon-high"] for models in results)
     assert counter.read_text().splitlines() == ["call"]
 
     monkeypatch.setenv("AGENTSTACK_GEMINI_MODELS", "custom-model")
@@ -100,12 +112,12 @@ def test_failure_recovers_soon_and_keeps_last_success(monkeypatch, tmp_path):
     monkeypatch.setenv("AGY_TEST_FAIL", "0")
     key, _, last = gemini._CLI_CATALOG_CACHE
     monkeypatch.setattr(gemini, "_CLI_CATALOG_CACHE", (key, 0, last))
-    assert gemini._gemini_models(BASE)[0] == FALLBACK + ["gemini-4-argon-high"]
+    assert gemini._gemini_models(BASE)[0] == ["gemini-4-argon-high"]
 
     monkeypatch.setenv("AGY_TEST_FAIL", "1")
     key, _, last = gemini._CLI_CATALOG_CACHE
     monkeypatch.setattr(gemini, "_CLI_CATALOG_CACHE", (key, 0, last))
-    assert gemini._gemini_models(BASE)[0] == FALLBACK + ["gemini-4-argon-high"]
+    assert gemini._gemini_models(BASE)[0] == ["gemini-4-argon-high"]
 
 
 @pytest.mark.parametrize("body", [
@@ -200,7 +212,8 @@ def test_aborted_cli_kills_inherited_stdout_child_after_parent_exit(monkeypatch,
               "with open(os.environ['AGY_TEST_OWNED'], 'w') as f:\n"
               "    f.write(f'{os.getpid()} {os.getpgrp()} {child.pid}')")
     monkeypatch.setenv("AGY_TEST_OWNED", str(marker))
-    monkeypatch.setattr(gemini, "_CLI_CATALOG_TIMEOUT", 0.35 if failure == "timeout" else 1.5)
+    # Allow the wrapper to record its child before timing out the inherited stdout pipe.
+    monkeypatch.setattr(gemini, "_CLI_CATALOG_TIMEOUT", 1.5)
 
     def active(pid):
         result = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],
@@ -237,80 +250,4 @@ def test_successful_catalog_read_does_not_signal_process_group(monkeypatch, tmp_
     def unexpected_group_signal(*_):
         pytest.fail("a completed catalog read must not signal a recycled process group")
     monkeypatch.setattr(gemini.os, "killpg", unexpected_group_signal)
-    assert gemini._gemini_models(BASE) == (FALLBACK + ["gemini-4-argon-high"], "")
-
-
-def test_discovery_finds_user_local_cli_with_service_path(monkeypatch, tmp_path):
-    local_bin = tmp_path / '.local' / 'bin'
-    local_bin.mkdir(parents=True)
-    _fake_cli(monkeypatch, local_bin,
-              "print('gemini-4-hydrogen-xhigh\\tHydrogen')")
-    monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.setenv('PATH', '/usr/bin:/bin')
-    monkeypatch.delenv('AGENTSTACK_GEMINI_BIN')
-    assert gemini._gemini_models(BASE)[0] == FALLBACK + ['gemini-4-hydrogen-xhigh']
-
-
-def test_missing_explicit_cli_does_not_fall_back_to_user_local(monkeypatch, tmp_path):
-    local_bin = tmp_path / '.local' / 'bin'
-    local_bin.mkdir(parents=True)
-    _fake_cli(monkeypatch, local_bin,
-              "raise AssertionError('must not execute the fallback CLI')")
-    monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.setenv('PATH', '/usr/bin:/bin')
-    monkeypatch.setenv('AGENTSTACK_GEMINI_BIN', str(tmp_path / 'missing-agy'))
-    assert gemini._gemini_models(BASE) == (FALLBACK, '')
-
-
-def test_hydrogen_discovery_offers_xhigh_only_for_supported_families(monkeypatch, tmp_path):
-    models = ['gemini-4-argon-high'] + [
-        f'gemini-4-hydrogen-{effort}' for effort in ('high', 'xhigh', 'medium', 'low')]
-    rows = ''.join(f'{model}\tModel\n' for model in models)
-    _fake_cli(monkeypatch, tmp_path, f'import sys\nsys.stdout.write({rows!r})')
-    found, error = gemini._gemini_models(BASE)
-    assert not error
-    assert found == FALLBACK + models
-    catalog = gemini._catalog_item(found)
-    assert catalog['default_model'] == FALLBACK[0]
-    assert catalog['efforts'] == ['low', 'medium', 'high', 'xhigh']
-    for model in models[1:]:
-        assert catalog['model_efforts'][model] == ['low', 'medium', 'high', 'xhigh']
-    assert catalog['model_efforts']['gemini-4-argon-high'] == ['high']
-    assert catalog['model_efforts'][FALLBACK[0]] == ['low', 'medium', 'high']
-
-
-def test_future_model_and_effort_appear_after_catalog_refresh(monkeypatch, tmp_path):
-    listing = tmp_path / 'models.tsv'
-    listing.write_text('gemini-4-hydrogen-high\tHydrogen\n')
-    _fake_cli(monkeypatch, tmp_path, "raise AssertionError('cache test must not spawn')")
-    calls = []
-    def catalog(_binary):
-        calls.append(_binary)
-        return tuple(line.split('\t')[0] for line in listing.read_text().splitlines())
-    monkeypatch.setattr(gemini, '_cli_models', catalog)
-    first, _ = gemini._gemini_models(BASE)
-    assert first == FALLBACK + ['gemini-4-hydrogen-high']
-    listing.write_text('gemini-4-hydrogen-high\tHydrogen\n'
-                       'gemini-future-example-xhigh\tFuture\n')
-    assert gemini._gemini_models(BASE)[0] == first
-    assert len(calls) == 1
-    key, _, last = gemini._CLI_CATALOG_CACHE
-    monkeypatch.setattr(gemini, '_CLI_CATALOG_CACHE', (key, 0, last))
-    refreshed, _ = gemini._gemini_models(BASE)
-    assert refreshed == first + ['gemini-future-example-xhigh']
-    assert len(calls) == 2
-    catalog = gemini._catalog_item(refreshed)
-    assert catalog['model_efforts']['gemini-future-example-xhigh'] == ['xhigh']
-    assert catalog['model_efforts']['gemini-4-hydrogen-high'] == ['high']
-
-
-def test_discovery_cli_inherits_the_launch_path(monkeypatch, tmp_path):
-    local_bin = tmp_path / '.local' / 'bin'
-    local_bin.mkdir(parents=True)
-    helper = local_bin / 'fixture-catalog-helper'
-    helper.write_text("#!/bin/sh\nprintf 'gemini-4-hydrogen-xhigh\\tHydrogen\\n'\n")
-    helper.chmod(0o755)
-    _fake_cli(monkeypatch, tmp_path,
-              "import subprocess\nsubprocess.run(['fixture-catalog-helper'], check=True)")
-    monkeypatch.setenv('PATH', '/usr/bin:/bin')
-    assert gemini._gemini_models(BASE)[0] == FALLBACK + ['gemini-4-hydrogen-xhigh']
+    assert gemini._gemini_models(BASE) == (["gemini-4-argon-high"], "")

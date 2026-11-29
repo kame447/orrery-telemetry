@@ -1,7 +1,7 @@
 # Bundled Markdown renderer
 
 `conversation_markdown.js` is from `gyroid-eth/orrery`,
-`bridge/conversation_markdown.js` at commit `d12a266`, under the
+`bridge/conversation_markdown.js` at commit `fe38205`, under the
 PolyForm Perimeter License 1.0.1 (Copyright © 2026 gyroid).
 The first line records provenance; every byte after that line is unchanged.
 Mobile styling and integration belong in `mobile.css` and `conversation.js`.
@@ -18,5 +18,11 @@ PYTHONPATH=. .venv/bin/python -m pytest -q tests/test_mobile_markdown_source.py
 
 The checksum always runs. The byte comparison skips if no upstream source is
 supplied. Both run without a network request or an upstream checkout dependency.
-The phone keeps local paths inert because file access uses only relay-issued
-preview references; ordinary HTTP(S)/mailto links retain the renderer's rules.
+The mobile Reader decorates the renderer's `a[data-markdown-image]` markers.
+Local raster images use only preview IDs issued for their conversation event.
+HTTP(S) image targets become links. An absolute raster path on its own line in
+an assistant reply opens the preview when tapped if the event has an ID for it.
+
+`conversation_document.js` mirrors `bridge/conversation_document.js` from the same repository.
+Its source blob is `2d28a7a35a2fc410524f19b04641657dc298a14c`. Copy the upstream body without editing it.
+The helper shares link activation, headings, media elements and reading position.

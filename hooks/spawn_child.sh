@@ -1072,6 +1072,9 @@ resolve_claude_child_bin() {
     fi
     declare -F claude_child_bin >/dev/null || return 0
     CLAUDE_CHILD_BIN="$(claude_child_bin "$CHILD_SHELL")"
+    if [[ -z "$CLAUDE_CHILD_BIN" ]]; then
+        echo "Error: Claude Code CLI (claude) not found in the child shell. See https://github.com/gyroid-eth/orrery/blob/master/docs/install.md" >&2
+    fi
 }
 
 # A warm session may have been started before the catalog changed. The status
@@ -1259,11 +1262,13 @@ maybe_create_worktree() {
     fi
 
     echo "[spawn_child] Creating git worktree: $worktree_dir (branch: $branch_name, base: $base_label)" >&2
+    agentstack_record_spawn_phase checkout
     # set -u 下で空配列展開を許容する慣用句: ${base_args[@]+"${base_args[@]}"}
     if ! git -C "$source_dir" worktree add "$worktree_dir" -b "$branch_name" ${base_args[@]+"${base_args[@]}"} >&2; then
         echo "Error: git worktree add failed" >&2
         return 1
     fi
+    agentstack_record_spawn_phase startup
 
     WORKTREE_DIR="$worktree_dir"
     WORKTREE_SOURCE="$source_dir"
@@ -1367,6 +1372,8 @@ PROJECT_CONTEXT_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/projec
 [[ -f "$PROJECT_CONTEXT_HELPER" ]] || PROJECT_CONTEXT_HELPER="$HOOKS_DIR/project-context.sh"
 # shellcheck disable=SC1090
 [[ -f "$PROJECT_CONTEXT_HELPER" ]] && . "$PROJECT_CONTEXT_HELPER"
+export AGENTSTACK_CHILD_SANDBOX="$(agentstack_resolve_setting AGENTSTACK_CHILD_SANDBOX \
+    "${AGENTSTACK_CHILD_SANDBOX:-}" off "${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}/env.sh")"
 
 # A delegated child keeps its parent's Mail namespace, but its workspace is
 # always the directory it will actually launch in. Runtime roots from a parent
@@ -1393,6 +1400,24 @@ append_child_workspace_environment() {
         -e "AGENTSTACK_LAUNCH_PROJECT_KEY=$PROJECT_KEY"
         -e "AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS=$AGENTSTACK_EXTRA_PROTECTED_ROOTS"
         -e "AGENTSTACK_LAUNCH_CONTEXT_HELPER=$PROJECT_CONTEXT_HELPER")
+}
+
+codex_child_environment_exports_quoted() {
+    # Login profiles can reload the default install. Restore the launcher
+    # settings inside the login command, before workspace resolution or hooks.
+    local setting assignment exports="" single_quote="'" quote_escape="'\"'\"'"
+    for setting in "${TMUX_ENV_ARGS[@]}"; do
+        case "${setting%%=*}" in
+            PROJECT_KEY|AGENTSTACK_PROJECT_KEY|AGENTSTACK_HOME|AGENTSTACK_HOOKS_DIR|AGENTSTACK_RUNTIME_DIR|\
+            AGENTSTACK_MCP_URL|AGENTSTACK_MAIL_ENV|AGENTSTACK_MAIL_HTTP_BEARER_MODE|\
+            AGENTSTACK_PYTHON|AGENTSTACK_CHILD_RESUME_RETENTION_DAYS)
+                printf -v assignment 'export %s=%q; ' "${setting%%=*}" "${setting#*=}"
+                exports+="$assignment"
+                ;;
+        esac
+    done
+    # tmux evaluates the single-quoted login command in an outer shell.
+    printf '%s' "${exports//$single_quote/$quote_escape}"
 }
 
 codex_search_path() {
@@ -1425,7 +1450,7 @@ resolve_codex_bin() {
     local codex_bin
     codex_bin="$(find_codex_bin)"
     if [[ -z "$codex_bin" ]]; then
-        echo "Error: no usable Codex CLI found (reasons above, if any candidate was found). Install Codex where this shell can run it, or set AGENTSTACK_CODEX_BIN to its path (on WSL, a codex under /mnt is the Windows install and cannot run here). See https://github.com/kame447/orrery-telemetry/blob/master/docs/install.md" >&2
+        echo "Error: no usable Codex CLI found (reasons above, if any candidate was found). Install Codex where this shell can run it, or set AGENTSTACK_CODEX_BIN to its path (on WSL, a codex under /mnt is the Windows install and cannot run here). See https://github.com/gyroid-eth/orrery/blob/master/docs/install.md" >&2
         return 1
     fi
     printf '%s\n' "$codex_bin"
@@ -1468,6 +1493,13 @@ codex_approval_flags() {
 
 codex_permission_flags() {
     local sandbox approval
+    if [[ "$STANDALONE" != true ]]; then
+        approval="$(codex_approval_flags)"
+        sandbox=workspace-write
+        [[ "${AGENTSTACK_CHILD_SANDBOX:-off}" != off ]] || sandbox=danger-full-access
+        printf '%s\n' "--sandbox $sandbox${approval:+ $approval}"
+        return
+    fi
     sandbox="$(agentstack_resolve_setting AGENTSTACK_CODEX_SANDBOX \
         "${AGENTSTACK_CODEX_SANDBOX:-}" workspace-write "${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}/env.sh")"
     if [[ "$sandbox" == danger-full-access ]]; then
@@ -1799,15 +1831,22 @@ claude_accept_trust_dialog() {
 # "Claude in Chrome extension detected" (first start after the extension was
 # installed) decides the user's default browser setting, so answering it --
 # even with its default "No" or Esc -- may change every later Claude session,
-# the parent's included. The launcher never answers it: it stops at once, saves
-# the screen and tells the operator to answer it themselves. Two cues are
-# required so a wording change is not mistaken for another screen.
+# the parent's included. Never answer it automatically. This broad guard also
+# protects unusual variants from trust-key handling. The shared screen parser
+# recognizes the current choice when it can be left open for the operator.
 claude_user_prompt_present() {
     local text
     text="$(printf '%s' "$1" | pane_normalize_nbsp)"
     printf '%s' "$text" | grep -qiF "Claude in Chrome extension detected" && return 0
     printf '%s' "$text" | grep -qiF "keep browser tools off" \
         && printf '%s' "$text" | grep -qiF "use my browser"
+}
+
+claude_chrome_question_current() {
+    local reader
+    reader="$(dirname "$_ags_global_loader")/terminal_state.py"
+    if [[ ! -f "$reader" ]]; then reader="$(dirname "$_ags_global_loader")/../../dashboard/terminal_state.py"; fi
+    printf '%s' "$1" | python3 "$reader" claude-chrome-question
 }
 
 # Claude Code's first-run setup appears in every new session until it has been
@@ -1833,14 +1872,26 @@ claude_onboarding_present() {
         && printf '%s' "$text" | grep -qiE "Security notes|Login successful"
 }
 
-# Another one-time question for the user, seen on a fresh Windows/WSL machine
-# with 2.1.289 (2026-10-04): "Try the new fullscreen renderer?" with "Yes" and
-# "Not now". Like the Chrome question its answer is the user's setting.
-claude_renderer_question_present() {
-    local text
-    text="$(printf '%s' "$1" | pane_normalize_nbsp)"
-    printf '%s' "$text" | grep -qiF "fullscreen renderer" \
-        && printf '%s' "$text" | grep -qiF "Not now"
+# A notice can be modal without a selected row. Match the active footer and
+# get the first line of its block, using the footer's indentation to stay
+# inside the dialog when an earlier prompt or reply is still visible.
+claude_notice_title() {
+    printf '%s\n' "$1" | pane_normalize_nbsp | LC_ALL=C awk '
+        function trim(t) { sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t); return t }
+        { line[NR] = $0 }
+        END {
+            n = NR
+            while (n > 0 && trim(line[n]) == "") n--
+            footer = trim(line[n])
+            if (footer !~ /^Enter to (continue|confirm)[[:space:]]+·[[:space:]]+Esc to (close|cancel)$/) exit
+            column = match(line[n], /[^[:space:]]/)
+            first = n
+            for (i = n - 1; i >= 1; i--) {
+                if (trim(line[i]) == "" || match(line[i], /[^[:space:]]/) < column) break
+                first = i
+            }
+            print (first < n ? substr(trim(line[first]), 1, 120) : "startup notice")
+        }'
 }
 
 # The child has already answered its launch prompt: the prompt's echo
@@ -1949,6 +2000,7 @@ claude_prompt_echo_head() {
 wait_for_claude_ready() {
     local session_name="$1" log_prefix="$2"
     local waited=0 pane_text="" last_seen="" trust_attempts=0 trust_max=5 choice_since=-1 state last choice_kind
+    local answered notice_title
     # Each failure records the screen first and prints its short reason and
     # what to do last: the dashboard shows only the tail of the launcher log.
     while [[ $waited -lt $CLAUDE_READY_WAIT_MAX ]]; do
@@ -1959,24 +2011,29 @@ wait_for_claude_ready() {
         # Keep the last screen actually seen: once the session is gone, the
         # capture fails and would leave an empty record.
         [[ -n "$pane_text" ]] && last_seen="$pane_text"
-        if claude_answered_launch_prompt "$pane_text"; then
-            if claude_user_prompt_present "$pane_text" || claude_renderer_question_present "$pane_text" \
-                || [[ "$(claude_choice_block_kind "$(claude_strip_prompt_echo "$pane_text")")" != none ]]; then
+        answered=false
+        claude_answered_launch_prompt "$pane_text" && answered=true
+        pane_text="$(claude_strip_prompt_echo "$pane_text")"
+        choice_kind="$(claude_choice_block_kind "$pane_text")"
+        notice_title=""
+        if [[ "$choice_kind" != trust-* ]]; then
+            notice_title="$(claude_notice_title "$pane_text")"
+        fi
+        if [[ "$answered" == true ]]; then
+            if claude_user_prompt_present "$pane_text" || [[ -n "$notice_title" || "$choice_kind" != none ]]; then
                 echo "[$log_prefix] Claude has answered its first prompt and is now showing a question for you; it is left unanswered in the child's pane: $(printf '%s' "$pane_text" | pane_normalize_nbsp | pane_nonblank_tail 1 | cut -c1-120)" >&2
             fi
             return 0
         fi
-        pane_text="$(claude_strip_prompt_echo "$pane_text")"
         if claude_user_prompt_present "$pane_text"; then
+            if claude_chrome_question_current "$pane_text"; then
+                CLAUDE_WAITING_FOR_CHROME=true
+                echo "[$log_prefix] Waiting for your Claude in Chrome choice. Answer it in the child's terminal. No key was sent." >&2
+                return 0
+            fi
             claude_record_failure "$session_name" "Claude asked the user about Claude in Chrome; not answered by the launcher" "$last_seen"
             echo "[$log_prefix] Aborting: Claude Code is asking the user a one-time question about Claude in Chrome (\"Claude in Chrome extension detected\"). No key was sent: the answer may become the default for all later Claude sessions, so ORRERY leaves it to you. Open 'claude' once in a normal terminal and answer it yourself (or choose with /chrome), then launch the child again." >&2
             spawn_reason "Claude Code is asking a one-time question about Claude in Chrome. Run 'claude' once in a terminal and answer it, then launch the child again."
-            return 1
-        fi
-        if claude_renderer_question_present "$pane_text"; then
-            claude_record_failure "$session_name" "Claude asked the user about the fullscreen renderer; not answered by the launcher" "$last_seen"
-            echo "[$log_prefix] Aborting: Claude Code is asking a one-time question (\"Try the new fullscreen renderer?\"). No key was sent: the answer is your setting, so ORRERY leaves it to you." >&2
-            spawn_reason "Claude Code is asking a one-time question (Try the new fullscreen renderer?). Run 'claude' once in a terminal and answer it, then launch the child again."
             return 1
         fi
         if claude_onboarding_present "$pane_text"; then
@@ -1985,7 +2042,12 @@ wait_for_claude_ready() {
             spawn_reason "Claude Code's first-run setup is not finished on this machine. Run 'claude' once in a terminal and go through text style, login, Security notes and trusting the folder until the normal input prompt appears, then /exit (if a 'claude' window is still on those screens, finish it there). Then launch the child again."
             return 1
         fi
-        choice_kind="$(claude_choice_block_kind "$pane_text")"
+        if [[ -n "$notice_title" ]]; then
+            claude_record_failure "$session_name" "Claude Code is asking a one-time question ($notice_title); not answered by the launcher" "$last_seen"
+            echo "[$log_prefix] Aborting: Claude Code is asking a one-time question ($notice_title). No key was sent." >&2
+            spawn_reason "Claude Code is asking a one-time question ($notice_title). Run 'claude' once in a terminal and answer it, then launch the child again."
+            return 1
+        fi
         if [[ "$choice_kind" == trust-* ]]; then
             trust_attempts=$((trust_attempts + 1))
             if ! claude_accept_trust_dialog \
@@ -2850,6 +2912,7 @@ CLAUDE_START_POLL_SECONDS="${AGENTSTACK_CHILD_START_POLL_SECONDS:-5}"
 CLAUDE_CHILD_ARGV_PROMPT=false
 CLAUDE_CHILD_PROMPT_FILE=""
 CLAUDE_START_CHECK=false
+CLAUDE_WAITING_FOR_CHROME=false
 # Taken just before the child is started (or its warm session gets the task):
 # the transcript of this launch begins after it.
 CLAUDE_LAUNCH_EPOCH=""
@@ -2944,6 +3007,7 @@ claude_watch_initial_task() {
     CHILD_START_PROJECT_KEY="$PROJECT_KEY" \
     CHILD_START_WAIT_SECONDS="$CLAUDE_START_WAIT_SECONDS" \
     CHILD_START_POLL_SECONDS="$CLAUDE_START_POLL_SECONDS" \
+    CHILD_START_WAITING_FOR_CHROME="${CLAUDE_WAITING_FOR_CHROME:-false}" \
     AGENTSTACK_SPAWN_INCIDENT_LOG="$SPAWN_INCIDENT_LOG" \
         nohup "${AGENTSTACK_PYTHON:-python3}" "$HOOKS_DIR/claude-initial-task-status.py" \
         watch "$child_name" "$parent_name" "$(claude_prompt_head "$prompt_text")" "${CLAUDE_LAUNCH_EPOCH:-}" \
@@ -2957,7 +3021,7 @@ build_embedded_task_prompt() {
     local spawned_at="$3"
     local project_key="$4"
     local task_text="$5"
-    printf 'あなたは %s（親: %s）。この起動は --embed-task mode です。ORRERY Mail への登録は親が完了済み・儀式不要です。ensure_project・register_agent・fetch_inbox は実行しないでください。現在時刻: %s。project_key は %s。以下のタスクが正本です。直ちに開始し、完了したら ORRERY Mail の send_message（Claude Code の SendMessage ではない）で %s に報告してください:\n\n%s' \
+    printf 'あなたは %s（親: %s）。この起動は --embed-task mode です。ORRERY Mail への登録は親が完了済み・儀式不要です。ensure_project・register_agent は実行しないでください。起動時の確認として fetch_inbox を実行する必要はありません。後から届く ORRERY Mail の通知が途中で切れているか本文を含まず、本文を読む必要がある場合は fetch_inbox を使ってください。現在時刻: %s。project_key は %s。以下のタスクが正本です。直ちに開始し、完了したら ORRERY Mail の send_message（Claude Code の SendMessage ではない）で %s に報告してください:\n\n%s' \
         "$child_name" "$parent_name" "$spawned_at" "$project_key" \
         "$parent_name" "$task_text"
 }
@@ -2988,7 +3052,9 @@ claude_child_launch_command() {
         inner+=' "$(cat "$CLAUDE_CHILD_PROMPT_FILE"; rm -f "$CLAUDE_CHILD_PROMPT_FILE")"'
     fi
     inner+='; /bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"'
-    printf "%s -lc '%s'" "$CHILD_SHELL" "$inner"
+    # tmux evaluates this single command argument through a shell first.
+    local single_quote="'" quote_escape="'\"'\"'"
+    printf "%s -lc '%s'" "$CHILD_SHELL" "${inner//$single_quote/$quote_escape}"
 }
 
 # Appended to the child's first prompt when --claude-chrome is on. The same
@@ -3008,19 +3074,24 @@ claude_chrome_prompt_block() {
 # the selection cannot be honoured; the caller then stops before tmux.
 claude_tools_plan() {
     CLAUDE_CHILD_TOOL_FLAGS=""
-    [[ "$CHILD_TOOLS_RESTRICTIVE" == true || "$CLAUDE_CHILD_CHROME" == true ]] || return 0
+    if [[ "$STANDALONE" == true && "$CHILD_TOOLS_RESTRICTIVE" != true && "$CLAUDE_CHILD_CHROME" != true \
+          && "$(uname -s)" != Darwin ]]; then
+        return 0
+    fi
     local flags spec
+    local sandbox_args=()
+    if [[ "$STANDALONE" != true ]]; then
+        sandbox_args=(--child-sandbox "$AGENTSTACK_CHILD_SANDBOX")
+    fi
     spec="$CHILD_TOOLS_SPEC"
     # Legacy --claude-chrome requests have no parsed base/tools selection.
     [[ -n "$spec" ]] || spec='{"base":"default","tools":{}}'
     flags="$(python3 "$HOOKS_DIR/child_tools.py" claude-plan --spec "$spec" \
         --cwd "$WORK_DIR" \
         --chrome "$([[ "$CLAUDE_CHILD_CHROME" == true ]] && echo 1 || echo 0)" \
-        --claude-json "${AGENTSTACK_CLAUDE_JSON:-$HOME/.claude.json}")" || return 1
-    if ! [[ "$flags" =~ ^[A-Za-z0-9_,.:\ -]*$ ]]; then
-        echo "Error: unexpected characters in the child's tool flags" >&2
-        return 1
-    fi
+        --claude-json "${AGENTSTACK_CLAUDE_JSON:-$HOME/.claude.json}" \
+        ${sandbox_args[@]+"${sandbox_args[@]}"})" || return 1
+    # child_tools emits a shell-quoted argv from a validated tool selection.
     CLAUDE_CHILD_TOOL_FLAGS="$flags"
 }
 
@@ -3419,7 +3490,7 @@ PY
         if [[ "$legacy_status" != 0 ]]; then
             echo "Error: $CHILD_NAME was started by an earlier version, and ORRERY Mail did not confirm its saved credential; nothing was changed." >&2
             if [[ "$legacy_status" == 2 ]]; then
-                echo "  Update and restart ORRERY Mail first: docs/agentstack-mail-update.md" >&2
+                echo "  Update and restart ORRERY Mail first: https://github.com/gyroid-eth/orrery/blob/master/docs/agentstack-mail-update.md" >&2
             fi
             echo "  Resuming $CHILD_NAME from the dashboard reaches the same check and keeps its name and conversation." >&2
             echo "  Do not preregister it again: that registers a different name and leaves two agents in the same role." >&2
@@ -3613,6 +3684,7 @@ ${TASK}"
             -c "$WORK_DIR" \
             "${TMUX_ENV_ARGS[@]}" \
             "$CHILD_SHELL"' -lc '"'"'
+                '"$(codex_child_environment_exports_quoted)"'
                 '"$CODEX_CHILD_PATH_SETUP_QUOTED"';
                 cd "$AGENTSTACK_LAUNCH_WORK_DIR" || exit $?; _ags_workspace_context="$(AGENTSTACK_EXTRA_PROTECTED_ROOTS="$AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS" /bin/bash "$AGENTSTACK_LAUNCH_CONTEXT_HELPER" workspace-context-exports "$PWD" "$AGENTSTACK_LAUNCH_PROJECT_KEY")" || exit $?; eval "$_ags_workspace_context"; unset _ags_workspace_context AGENTSTACK_LAUNCH_WORK_DIR AGENTSTACK_LAUNCH_PROJECT_KEY AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS AGENTSTACK_LAUNCH_CONTEXT_HELPER;
                 # The child never sources a user-side bootstrap: identity comes
@@ -3731,7 +3803,7 @@ ${TASK}"
         WARM_CLAIMED=false
         WARM_STATUS=$(bash "$WARM_POOL" status 2>/dev/null || true)
         if [[ "$CLAUDE_CHILD_CHROME" != true && "$CHILD_TOOLS_RESTRICTIVE" != true \
-                && -z "$CHILD_DEFAULT_TOOLS_NOTICE" && -f "$WARM_POOL" ]] \
+                && -z "$CLAUDE_CHILD_TOOL_FLAGS" && -z "$CHILD_DEFAULT_TOOLS_NOTICE" && -f "$WARM_POOL" ]] \
             && warm_pool_has_model "$WARM_TYPE" "$CHILD_MODEL" "$WARM_STATUS"; then
             echo "[spawn_child/pre-reg] Claiming warm pool session ($WARM_TYPE, $CHILD_MODEL)..." >&2
             WARM_CLAIM_STATUS=0
@@ -3803,7 +3875,7 @@ ${TASK}"
             sleep 2
             flush_queued_prompt "$CHILD_NAME" || true
             verify_injection "$CHILD_NAME" "$CHILD_PROMPT" || true
-        else
+        elif [[ "$CLAUDE_WAITING_FOR_CHROME" != true ]]; then
             # The prompt was the launch argument; the start check below says
             # whether the child acted on it.
             INJECTION_VERIFIED=true
@@ -4515,6 +4587,7 @@ elif [[ "$USE_CODEX" == true ]]; then
         -c "$WORK_DIR" \
         "${TMUX_ENV_ARGS[@]}" \
         "$CHILD_SHELL"' -lc '"'"'
+                '"$(codex_child_environment_exports_quoted)"'
                 '"$CODEX_CHILD_PATH_SETUP_QUOTED"';
                 cd "$AGENTSTACK_LAUNCH_WORK_DIR" || exit $?; _ags_workspace_context="$(AGENTSTACK_EXTRA_PROTECTED_ROOTS="$AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS" /bin/bash "$AGENTSTACK_LAUNCH_CONTEXT_HELPER" workspace-context-exports "$PWD" "$AGENTSTACK_LAUNCH_PROJECT_KEY")" || exit $?; eval "$_ags_workspace_context"; unset _ags_workspace_context AGENTSTACK_LAUNCH_WORK_DIR AGENTSTACK_LAUNCH_PROJECT_KEY AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS AGENTSTACK_LAUNCH_CONTEXT_HELPER;
             # See the pre-registered path: no user-side bootstrap is sourced.
@@ -4627,8 +4700,10 @@ else
     fi
     # The prompt was the launch argument; the start check says whether the
     # child acted on it.
-    INJECTION_VERIFIED=true
-    echo "[spawn_child] Claude started after ${CLAUDE_READY_WAITED}s with its first prompt" >&2
+    if [[ "$CLAUDE_WAITING_FOR_CHROME" != true ]]; then
+        INJECTION_VERIFIED=true
+        echo "[spawn_child] Claude started after ${CLAUDE_READY_WAITED}s with its first prompt" >&2
+    fi
     CLAUDE_START_CHECK=true
 fi
 

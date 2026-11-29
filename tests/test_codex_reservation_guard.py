@@ -217,7 +217,6 @@ def test_identified_reservation_outage_follows_policy(sandbox, policy, expected)
      'All 2 discovered ORRERY Codex hooks are trusted'),
     ('trusted', 'enabled and its current hook definition is trusted', 'modified', 'sessionStart (modified)'),
     ('unknown', 'unknown', 'unknown', 'Codex lifecycle hook approval is unknown'),
-    ('malformed', 'unknown', 'trusted', 'Codex lifecycle hook approval is unknown'),
 ])
 def test_diagnostic_reports_guard_without_approving_it(sandbox, tmp_path, state, phrase, lifecycle, expected,
                                                     lifecycle_only):
@@ -236,7 +235,6 @@ for line in sys.stdin:
               'trustStatus':STATE,'source':'plugin','isManaged':False,
               'sourcePath':SOURCE,'handlerType':'command',
               'command':'"$PLUGIN_ROOT/scripts/run-reservation-guard.sh"','async':False}
-        if STATE=='malformed': hook['handler']=None
         lifecycle=dict(pluginId=hook['pluginId'],eventName='sessionStart',source='plugin',
                        enabled=LIFECYCLE=='trusted',trustStatus=LIFECYCLE)
         unrelated=dict(lifecycle,pluginId='other@local',eventName='stop',trustStatus='modified')

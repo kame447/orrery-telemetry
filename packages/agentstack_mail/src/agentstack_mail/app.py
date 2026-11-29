@@ -35,6 +35,7 @@ import uuid
 
 import anyio
 from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
 from git import Repo
 from git.exc import InvalidGitRepositoryError, NoSuchPathError
 from pydantic import Field
@@ -44,6 +45,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import rich_logger
+from .show_files import result as show_files_result
 from .authorization import (
     AUTHORIZATION_CATALOG,
     assert_authorization_catalog_boundary,
@@ -2569,9 +2571,18 @@ async def _list_project_agents(project: Project, limit: int = 10) -> list[str]:
 
 async def _get_project_by_identifier(identifier: str | None) -> Project:
     """Get project by identifier with helpful error messages and suggestions."""
+    project, _ = await _resolve_project(identifier)
+    return project
+
+
+async def _resolve_project(identifier: str | None) -> tuple[Project, InstanceScope | None]:
     scope = await _current_instance_scope()
     if scope is not None:
-        return _select_instance_project(scope, identifier)
+        return _select_instance_project(scope, identifier), scope
+    return await _get_legacy_project_by_identifier(identifier), None
+
+
+async def _get_legacy_project_by_identifier(identifier: str | None) -> Project:
     if identifier is None:
         raise _migration_required("project_key")
 
@@ -3582,8 +3593,6 @@ async def _get_or_create_agent(
             raise ValueError("Create-only registration requires SQLite writer admission")
         for _attempt in range(5):
             if legacy is not None:
-                if create_only:
-                    raise ValueError("Create-only registration refuses an existing identity")
                 agent = await session.get(Agent, legacy.id)
                 if agent is None or agent.project_id != project.id:
                     raise ToolExecutionError("NOT_FOUND", "The agent does not match the original Mail project.")
@@ -4094,11 +4103,14 @@ async def _create_file_reservation(
     exclusive: bool,
     reason: str,
     ttl_seconds: int,
+    *,
+    literal_absolute: bool = False,
 ) -> FileReservation:
     if project.id is None or agent.id is None:
         raise ValueError("Project and agent must have ids before creating file_reservations.")
     import unicodedata
-    path = unicodedata.normalize("NFC", path)
+    if not literal_absolute:
+        path = unicodedata.normalize("NFC", path)
     expires = _aware_utc() + timedelta(seconds=ttl_seconds)
     await ensure_schema()
     async with get_session() as session:
@@ -4121,6 +4133,8 @@ def _same_agent_exact_file_reservation(
     candidate_path: str,
     candidate_exclusive: bool,
     candidate_agent: Agent,
+    *,
+    instance: bool = False,
 ) -> bool:
     if existing.released_ts is not None:
         return False
@@ -4128,6 +4142,8 @@ def _same_agent_exact_file_reservation(
         return False
     if existing.exclusive != candidate_exclusive:
         return False
+    if instance and _uses_instance_path(existing.path_pattern, candidate_path):
+        return existing.path_pattern == candidate_path
     return _normalize_pathspec_pattern(existing.path_pattern) == _normalize_pathspec_pattern(candidate_path)
 
 
@@ -4570,13 +4586,15 @@ async def _file_reservation_resource_statuses(
     return sweep.statuses
 
 
-def _file_reservations_conflict(existing: FileReservation, candidate_path: str, candidate_exclusive: bool, candidate_agent: Agent) -> bool:
+def _file_reservations_conflict(existing: FileReservation, candidate_path: str, candidate_exclusive: bool, candidate_agent: Agent, *, instance: bool = False) -> bool:
     if existing.released_ts is not None:
         return False
     if existing.agent_id == candidate_agent.id:
         return False
     if not existing.exclusive and not candidate_exclusive:
         return False
+    if instance and _uses_instance_path(existing.path_pattern, candidate_path):
+        return existing.path_pattern == candidate_path
     # Virtual namespace reservations use exact-match only (bd-14z)
     candidate_virtual = _is_virtual_namespace(candidate_path)
     existing_virtual = _is_virtual_namespace(existing.path_pattern)
@@ -4636,6 +4654,18 @@ def _patterns_overlap(a: str, b: str) -> bool:
         return a_spec.match_file(b_norm) or b_spec.match_file(a_norm)
     # Fallback approximate
     return fnmatch.fnmatchcase(a_norm, b_norm) or fnmatch.fnmatchcase(b_norm, a_norm) or (a_norm == b_norm)
+
+
+def _uses_instance_path(*paths: str) -> bool:
+    # Physical keys come from the protection ledger. Preserve the spelling
+    # proved by the client's filesystem, including distinct ext4 NFC/NFD names.
+    return any(path.startswith("/") for path in paths)
+
+
+def _reservation_paths_overlap(a: str, b: str, *, instance: bool) -> bool:
+    if instance and _uses_instance_path(a, b):
+        return a == b
+    return _patterns_overlap(a, b)
 
 
 def _file_reservations_patterns_overlap(paths_a: Sequence[str], paths_b: Sequence[str]) -> bool:
@@ -5169,6 +5199,13 @@ def build_mcp_server() -> FastMCP:
         name=SERVICE_IDENTITY["display_name"], instructions=instructions, lifespan=lifespan
     )
 
+    @mcp.tool(name="show_files")
+    def show_files(paths: list[str]) -> dict[str, Any]:
+        try:
+            return show_files_result(paths, absolute_only=True)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+
     async def _ctx_info_safe(ctx: Context, message: str) -> None:
         try:
             await ctx.info(message)
@@ -5408,7 +5445,8 @@ def build_mcp_server() -> FastMCP:
                 # Flag-gated: the frozen differential behavior writes
                 # metadata-only signals.
                 if settings.notifications.include_body:
-                    snippet_limit = 400
+                    # Match the proxy notification formatter and the legacy watcher.
+                    snippet_limit = 2000
                     message_meta["body_snippet"] = (body_md or "")[:snippet_limit]
                     message_meta["body_truncated"] = len(body_md or "") > snippet_limit
                 # Signal to/cc recipients (not bcc - blind copies shouldn't trigger visible signals)
@@ -8606,6 +8644,8 @@ def build_mcp_server() -> FastMCP:
             agent = await _get_agent(project, agent_name)
             await _get_message(project, message_id)
             read_ts = await _update_recipient_timestamp(agent, message_id, "read_ts")
+            if read_ts:
+                await clear_notification_signal(get_settings(), project.slug, agent.name, message_id=message_id)
             await ctx.info(f"Marked message {message_id} read for '{agent.name}'.")
             return {"message_id": message_id, "read": bool(read_ts), "read_at": _iso(read_ts) if read_ts else None}
         except Exception as exc:
@@ -8681,6 +8721,8 @@ def build_mcp_server() -> FastMCP:
             await _get_message(project, message_id)
             read_ts = await _update_recipient_timestamp(agent, message_id, "read_ts")
             ack_ts = await _update_recipient_timestamp(agent, message_id, "ack_ts")
+            if read_ts:
+                await clear_notification_signal(get_settings(), project.slug, agent.name, message_id=message_id)
             await ctx.info(f"Acknowledged message {message_id} for '{agent.name}'.")
             return {
                 "message_id": message_id,
@@ -9924,8 +9966,9 @@ def build_mcp_server() -> FastMCP:
                 f"Very short TTLs may cause unexpected expiry during processing."
             )
 
-        project = await _get_project_by_identifier(project_key)
+        project, scope = await _resolve_project(project_key)
         settings = get_settings()
+        instance = scope is not None
         if settings.tools_log_enabled:
             try:
                 import importlib as _imp
@@ -9994,7 +10037,7 @@ def build_mcp_server() -> FastMCP:
             except Exception:
                 pass
             # Build union PathSpec for fast conflict pre-filtering (O(n+m) instead of O(n*m))
-            union_spec = _build_reservation_union_spec(existing_reservations, agent.id, exclusive)
+            union_spec = None if instance else _build_reservation_union_spec(existing_reservations, agent.id, exclusive)
 
             # Pre-compute which paths might conflict using the union spec
             potentially_conflicting_paths: set[str] = set()
@@ -10016,7 +10059,7 @@ def build_mcp_server() -> FastMCP:
                 reused_reservation: Optional[FileReservation] = None
 
                 for file_reservation_record, _holder_name in existing_reservations:
-                    if _same_agent_exact_file_reservation(file_reservation_record, path, exclusive, agent):
+                    if _same_agent_exact_file_reservation(file_reservation_record, path, exclusive, agent, instance=instance):
                         reused_reservation = await _ensure_file_reservation_min_ttl(
                             file_reservation_record,
                             ttl_seconds,
@@ -10048,7 +10091,7 @@ def build_mcp_server() -> FastMCP:
                 if path in potentially_conflicting_paths:
                     # Slow path: detailed attribution for potentially conflicting paths only
                     for file_reservation_record, holder_name in existing_reservations:
-                        if _file_reservations_conflict(file_reservation_record, path, exclusive, agent):
+                        if _file_reservations_conflict(file_reservation_record, path, exclusive, agent, instance=instance):
                             conflicting_holders.append(
                                 {
                                     "agent": holder_name,
@@ -10062,7 +10105,10 @@ def build_mcp_server() -> FastMCP:
                     # Blocking model: deny reservation when exclusive conflict exists
                     conflicts.append({"path": path, "holders": conflicting_holders})
                     continue
-                file_reservation = await _create_file_reservation(project, agent, path, exclusive, reason, ttl_seconds)
+                file_reservation = await _create_file_reservation(
+                    project, agent, path, exclusive, reason, ttl_seconds,
+                    literal_absolute=instance and _uses_instance_path(path),
+                )
                 file_reservation_payload = _file_reservation_payload(
                     project,
                     file_reservation,
@@ -10146,10 +10192,11 @@ def build_mcp_server() -> FastMCP:
             except Exception:
                 pass
         try:
-            project = await _get_project_by_identifier(project_key)
+            project, scope = await _resolve_project(project_key)
             agent = await _get_agent(project, agent_name)
             if project.id is None or agent.id is None:
                 raise ValueError("Project and agent must have ids before releasing file_reservations.")
+            instance = scope is not None
             await ensure_schema()
             now = _aware_utc()
             reservations: list[FileReservation] = []
@@ -10170,7 +10217,7 @@ def build_mcp_server() -> FastMCP:
                 if paths:
                     reservations = [
                         r for r in reservations
-                        if any(_patterns_overlap(r.path_pattern, p) for p in paths)
+                        if any(_reservation_paths_overlap(r.path_pattern, p, instance=instance) for p in paths)
                     ]
                 released_ids: list[int] = []
                 if reservations:
@@ -10477,10 +10524,11 @@ def build_mcp_server() -> FastMCP:
                 Console().print(Panel.fit("\n".join(meta), title="tool: renew_file_reservations", border_style="green"))
             except Exception:
                 pass
-        project = await _get_project_by_identifier(project_key)
+        project, scope = await _resolve_project(project_key)
         agent = await _get_agent(project, agent_name)
         if project.id is None or agent.id is None:
             raise ValueError("Project and agent must have ids before renewing file_reservations.")
+        instance = scope is not None
         await ensure_schema()
         bump = max(60, int(extend_seconds))
         updated: list[dict[str, Any]] = []
@@ -10507,7 +10555,7 @@ def build_mcp_server() -> FastMCP:
             file_reservations = list(result.scalars().all())
             if paths:
                 file_reservations = [fr for fr in file_reservations
-                    if any(_patterns_overlap(fr.path_pattern, path) for path in paths)]
+                    if any(_reservation_paths_overlap(fr.path_pattern, path, instance=instance) for path in paths)]
             checked_paths = list(paths) if paths is not None else [fr.path_pattern for fr in file_reservations]
             if checked_paths:
                 foreign = await session.execute(
@@ -10523,7 +10571,7 @@ def build_mcp_server() -> FastMCP:
                 )
                 conflicts = [{"agent": name, "path_pattern": fr.path_pattern}
                     for fr, name in foreign.all()
-                    if any(_patterns_overlap(fr.path_pattern, path) for path in checked_paths)]
+                    if any(_reservation_paths_overlap(fr.path_pattern, path, instance=instance) for path in checked_paths)]
             for file_reservation in file_reservations:
                 old_exp = _aware_utc(file_reservation.expires_ts)
                 base = old_exp if old_exp > now else now

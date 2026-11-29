@@ -6,6 +6,8 @@ cockpit, Tailscale, Mail database or production port is touched.
 """
 import base64
 from contextlib import contextmanager
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import struct
 import threading
@@ -88,6 +90,182 @@ def test_preview_calls_the_fixed_cockpit_route_for_a_mobile_rendition():
     result = json.loads(body)
     assert result == {'ok': True, 'kind': 'text', 'label': 'notes.md', 'text': '# Notes\n<script>x</script>',
                       'truncated': False, 'notice': 'Current file · may differ from the recorded edit'}
+
+
+def test_phone_document_tokens_and_native_range_are_pinned_to_the_owner():
+    doc = 'D' * 32
+    child = 'N' * 32
+    binary = 'M' * 32
+    pdf = b'%PDF-1.4\nfixture'
+    target = '資料.pdf'
+    note = '次のノート'
+    relative = '../docs/Guide%20one.md'
+    child_text = '# 次のノート\n\n' + 'Paragraph.\n\n' * 3000 + '## Linked heading'
+    calls = []
+    old_cockpit = False
+
+    class DocumentCockpit(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def send(self, status, mime, data, content_range=None):
+            self.send_response(status)
+            self.send_header('Content-Type', mime)
+            self.send_header('Content-Length', str(len(data)))
+            if content_range is not None:
+                self.send_header('Content-Range', content_range)
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(data)
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            calls.append((self.command, self.path, request))
+            assert self.path == '/telemetry/conversation/markdown-note?mobile=1'
+            assert request['document'] == doc
+            if 'links' in request:
+                targets = request['links']
+                assert targets in ([note, 'missing'], [{'target': relative}])
+                if targets == [note, 'missing']:
+                    result = dict(ok=True, available=[True, False])
+                elif old_cockpit:
+                    self.send(400, 'application/json', history.encode(dict(ok=False, error='invalid_query')))
+                    return
+                else:
+                    result = dict(ok=True, available=[True])
+            elif request.get('media') == 'pdf':
+                assert request == dict(document=doc, target=target, wiki=True, media='pdf')
+                result = dict(ok=True, kind='pdf', mime='application/pdf', label=target, media=binary)
+            else:
+                assert request in (dict(document=doc, target=note),
+                                   dict(document=doc, target=relative, wiki=False))
+                result = text(child_text, document=child)
+            self.send(200, 'application/json', history.encode(result))
+
+        def do_GET(self):
+            parts = urlsplit(self.path)
+            query = parse_qs(parts.query)
+            calls.append((self.command, parts.path, query))
+            if parts.path == '/telemetry/conversation/preview':
+                assert query == {'ref': [COCKPIT_REF], 'mobile': ['1']}
+                self.send(200, 'application/json', history.encode(text('# Root', document=doc)))
+                return
+            assert parts.path == '/telemetry/conversation/markdown-media'
+            assert query == {'media': [binary]}
+            rng = self.headers.get('Range')
+            if rng == 'bytes=0-3':
+                self.send(206, 'application/pdf', pdf[:4], f'bytes 0-3/{len(pdf)}')
+            elif rng == 'bytes=128-':
+                self.send(416, 'application/octet-stream', b'', f'bytes */{len(pdf)}')
+            else:
+                assert rng is None
+                self.send(200, 'application/pdf', pdf)
+
+        do_HEAD = do_GET
+
+    def request(port, method, path, payload=None, **extra):
+        headers = {**OWNER, **extra}
+        body = None
+        if payload is not None:
+            headers.update({'Content-Type': 'application/json', 'Origin': 'https://' + OWNER['Host']})
+            body = history.encode(payload)
+        con = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            con.request(method, path, body=body, headers=headers)
+            result = con.getresponse()
+            return result.status, result.headers, result.read()
+        finally:
+            con.close()
+
+    now = [0]
+    with serving(ThreadingHTTPServer(('127.0.0.1', 0), DocumentCockpit)) as upstream:
+        client = history.HistoryClient(upstream, clock=lambda: now[0])
+        ref = client._issue_ref('Vega', COCKPIT_REF)
+        with serving(reader(client=client)) as port:
+            status, body = get(port, '/view/conversation/preview?name=Vega&ref=' + ref)
+            assert status == 200 and doc.encode() not in body
+            document = json.loads(body)['document']
+            path = '/view/conversation/document'
+            payload = dict(name='Vega', document=document, links=[{'target': relative}, note, 'missing'])
+            assert request(port, 'POST', path, payload, **{'Tailscale-User-Login':'other@example.test'})[0] == 403
+            assert request(port, 'POST', path, dict(payload,name='Atlas'))[0] == 410
+            assert request(port, 'POST', path, dict(payload,document=doc))[0] == 400
+            assert request(port, 'POST', path, dict(payload,links=[{'target': relative, 'wiki': True}]))[0] == 400
+            assert len(calls) == 1
+            status, _, body = request(port, 'POST', path, payload)
+            assert status == 200 and json.loads(body)['available'] == [True, True, False]
+            old_cockpit = True
+            status, _, body = request(port, 'POST', path, payload)
+            assert status == 200 and json.loads(body)['available'] == [False, True, False]
+            old_cockpit = False
+            request_body = dict(name='Vega', document=document)
+            status, _, body = request(port, 'POST', path, dict(request_body,target=note))
+            assert status == 200 and child.encode() not in body
+            assert history.TOKEN.fullmatch(json.loads(body)['document'])
+            status, _, body = request(port, 'POST', path, dict(request_body,target=relative,wiki=False))
+            assert status == 200 and child.encode() not in body
+            assert json.loads(body)['text'] == child_text
+            assert json.loads(body)['truncated'] is False
+            status, _, body = request(port, 'POST', path, dict(request_body,target=target,wiki=True,media='pdf'))
+            assert status == 200 and binary.encode() not in body
+            assert [call[0] for call in calls] == ['GET'] + ['POST'] * 7
+            media_ref = json.loads(body)['media_ref']
+            url = '/view/conversation/document-media?name=Vega&ref=' + media_ref
+            status, headers, body = request(port, 'HEAD', url)
+            assert status == 200 and headers['Content-Type'] == 'application/pdf' and body == b''
+            assert headers['X-Frame-Options'] == 'SAMEORIGIN'
+            assert request(port, 'GET', url.replace('Vega','Atlas'))[0] == 410
+            assert request(port, 'GET', url, Range='bytes=0-3,5-8')[0] == 400
+            status, headers, body = request(port, 'GET', url, Range='bytes=0-3')
+            assert status == 206 and headers['Content-Range'] == f'bytes 0-3/{len(pdf)}' and body == pdf[:4]
+            status, headers, body = request(port, 'GET', url, Range='bytes=128-')
+            assert status == 416 and headers['Content-Range'] == f'bytes */{len(pdf)}' and body == b''
+            now[0] += history.TOKEN_SECONDS
+            assert request(port, 'POST', path, payload)[0] == 410
+            assert request(port, 'GET', url)[0] == 410
+
+
+
+def test_markdown_images_relay_distinct_visible_targets_and_use_the_existing_preview():
+    local = '/private/tmp/plot.png'
+    home = '~/reports/図 1.JPEG'
+    hidden = '/private/tmp/unshown.png'
+    remote = 'https://fixture.invalid/remote.png'
+    home_ref = 'Home' + 'a' * 28
+    raw = event(1, text=f'![Graph]({local}) ![Web]({remote})',
+                mail=[dict(direction='received', body=f'![図](<{home}>)')],
+                markdown_images=[
+                    {'target': local, 'id': COCKPIT_REF},
+                    {'target': local, 'id': 'b' * 32},
+                    {'target': home, 'id': home_ref},
+                    {'target': hidden, 'id': 'c' * 32},
+                    {'target': remote, 'id': 'd' * 32},
+                ])
+
+    def reply(query):
+        if 'ref' in query:
+            return 200, image()
+        return 200, dict(ok=True, events=[raw])
+
+    with cockpit(reply) as port:
+        client = history.HistoryClient(port)
+        with serving(reader(client=client)) as relay_port:
+            status, body = get(relay_port, '/view/conversation?name=Vega')
+            assert status == 200
+            refs = json.loads(body)['events'][0]['markdown_images']
+            assert [item['target'] for item in refs] == [local, home]
+            assert all(history.TOKEN.fullmatch(item['ref']) for item in refs)
+            assert all(secret not in body.decode() for secret in (COCKPIT_REF, home_ref, hidden))
+            Cockpit.requests.clear()
+            other_route = '/view/conversation/preview?name=Atlas&ref=' + refs[0]['ref']
+            assert get(relay_port, other_route)[0] == 410
+            assert Cockpit.requests == []
+            route = '/view/conversation/preview?name=Vega&ref=' + refs[1]['ref'] + '&thumbnail=1'
+            status, body = get(relay_port, route)
+    path, _ = Cockpit.requests[0]
+    assert urlsplit(path).path == '/telemetry/conversation/preview'
+    assert parse_qs(urlsplit(path).query) == {'ref': [home_ref], 'mobile': ['1'], 'thumbnail': ['1']}
+    assert status == 200 and json.loads(body)['kind'] == 'image'
 
 
 @pytest.mark.parametrize('query,status', [
@@ -175,7 +353,8 @@ def test_an_oversized_cockpit_answer_is_refused_before_reading(monkeypatch):
 
 
 @pytest.mark.parametrize('error', ['preview_path_denied', 'preview_too_large', 'preview_type_denied',
-                                   'preview_changed', 'history_unconfirmed', 'something /Users/x', ['preview_changed']])
+                                   'preview_changed', 'preview_permission_denied', 'history_unconfirmed',
+                                   'something /Users/x', ['preview_changed']])
 def test_cockpit_refusals_reach_the_phone_as_fixed_codes(error):
     with fake_cockpit(lambda ref: (400, {'ok': False, 'error': error, 'path': SECRET})) as port:
         client = history.HistoryClient(port)
@@ -205,8 +384,8 @@ def test_phone_shows_a_text_preview_as_text_and_closes_it():
     phone(r'''
       const evil='<img src=x onerror=alert(1)><script>alert(2)</script>';
       reply=async url=>url.startsWith('/view/conversation/preview?')
-        ?{body:{ok:true,kind:'text',label:'notes.md',text:evil,truncated:true,notice:'Current file · may differ from the recorded edit'}}
-        :withFile([{label:'notes.md',kind:'file',ref:REF},{label:'plain.md',kind:'file'}]);
+        ?{body:{ok:true,kind:'text',label:'notes.txt',text:evil,truncated:true,notice:'Current file · may differ from the recorded edit'}}
+        :withFile([{label:'notes.txt',kind:'file',ref:REF},{label:'plain.txt',kind:'file'}]);
       const root=C.mount('Vega');body.append(root);await settle();
       const chips=root.all().filter(e=>e.className.startsWith('conversation-chip'));
       assert.equal(chips[0].tagName,'BUTTON');assert.equal(chips[1].tagName,'SPAN','no ID, no preview');
@@ -271,6 +450,9 @@ def test_phone_explains_expired_and_refused_previews():
       await chip(root).onclick();await settle();
       assert.equal(root.all().filter(e=>e.className==='conversation-preview').length,1,'one preview at a time');
       assert.ok(panel(root).textContent.includes('outside the agent’s folders'));assert.ok(!panel(root).textContent.includes('private'));
+      answer={body:{ok:false,error:'preview_permission_denied'}};
+      await chip(root).onclick();await settle();
+      assert.ok(panel(root).textContent.includes('OS permissions do not allow reading this file'));
       C.unmount();
     ''')
 

@@ -119,6 +119,7 @@ fi
 # expire first or the periodic scan can start a duplicate bot delivery.
 LEASE_TTL=$((HEADLESS_REPLY_TIMEOUT + 30))
 PERSISTENT_DELIVER="${AGENTSTACK_PERSISTENT_DELIVER:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/agentstack-persistent-deliver}"
+GEMINI_INTERACTIVE_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gemini_interactive.py"
 mkdir -p "$STATE_DIR" "$LEASE_DIR"
 
 log() { echo "[mail-watcher $(date '+%H:%M:%S')] $*"; }
@@ -204,11 +205,13 @@ print(msg.get("from") or "unknown")
 print((msg.get("subject") or "(no subject)")[:80])
 print(msg.get("importance") or "normal")
 print(int(st.st_mtime))
-# A short body is included by newer mail servers. Keep it on one line before
-# passing it to tmux: an embedded newline would submit an incomplete prompt.
-snippet = (msg.get("body_snippet") or "").replace("\r", " ").replace("\n", " ⏎ ")
-print(snippet[:500])
-print("1" if msg.get("body_truncated") else "0")
+# Use the same source-character limit as the server and proxy. Flatten after
+# measuring so the visible line-break markers cannot clip a complete body.
+body = msg.get("body_snippet")
+body = body if isinstance(body, str) else ""
+body_limit = 2000
+print(body[:body_limit].replace("\r", " ").replace("\n", " ⏎ "))
+print("1" if msg.get("body_truncated") or len(body) > body_limit else "0")
 print(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}")
 PY
 }
@@ -254,10 +257,12 @@ PY
 }
 
 state_mark_result() {
-    python3 - "$STATE_FILE" "$1" "$2" "$3" "$4" <<'PY'
+    local waiting
+    waiting=$(python3 - "$STATE_FILE" "$1" "$2" "$3" "$4" "${5:-}" "${6:-}" "${7:-}" \
+        "${SCAN_INTERVAL:-30}" "${RETRY_COOLDOWN:-30}" <<'PY'
 import fcntl, json, sys, time
 from pathlib import Path
-path, agent, msg_key, result, source = sys.argv[1:6]
+path, agent, msg_key, result, source, reason, pane_owner, signal_identity, scan, cooldown = sys.argv[1:]
 compound = f"{agent}:{msg_key}"
 p = Path(path)
 p.parent.mkdir(parents=True, exist_ok=True)
@@ -287,14 +292,42 @@ try:
         entry["last_success_ts"] = entry["last_attempt_ts"]
     if result == "session_not_found":
         entry["terminal"] = True
+    if result == "success" or entry.get("terminal") or not reason:
+        entry.pop("editor_blocked_since_epoch", None)
+    elif reason in {"editor_not_empty", "editor_waiting", "draft_not_confirmed", "enter_not_confirmed", "enter_failed", "prior_delivery_unconfirmed"}:
+        entry.setdefault("editor_blocked_since_epoch", now)
+    if result == "success" or entry.get("terminal"):
+        entry.pop("editor_handoff_epoch", None)
+        entry.pop("editor_submit_attempted", None)
+    if pane_owner and signal_identity and entry.get("editor_handoff_epoch"):
+        episode = entry.get("owned_draft") or {}
+        if (episode.get("pane_owner"), episode.get("signal")) != (pane_owner, signal_identity):
+            episode = {"pane_owner": pane_owner, "signal": signal_identity, "since": now}
+        episode["observation_ttl"] = max(120, 2 * (int(scan) + int(cooldown)))
+        entry["owned_draft"] = episode
+    else:
+        entry.pop("owned_draft", None)
+    waiting = None
+    if reason:
+        count = entry.get("wait_count", 0) + 1
+        if count == 3 or (count > 3 and reason != entry.get("wait_reason")):
+            waiting = f"attempts={count} reason={reason}"
+        entry.update(wait_count=count, wait_reason=reason)
+    else:
+        entry.pop("wait_count", None)
+        entry.pop("wait_reason", None)
     data[compound] = entry
     tmp = p.with_suffix(p.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(p)  # atomic swap so a reader never sees a half-written file
+    if waiting:
+        print(waiting)
 finally:
     fcntl.flock(lock, fcntl.LOCK_UN)
     lock.close()
 PY
+    ) || return $?
+    if [[ -n "$waiting" ]]; then log "  Waiting: agent=$1 message=$2 $waiting"; fi
 }
 
 acquire_delivery_lease() {
@@ -668,7 +701,7 @@ deliver_worker() {
 
     # Exit 10 allows the ordinary tmux checks, including for interactive persistent agents.
     if [[ "$headless_rc" -ne 10 ]]; then
-        state_mark_result "$agent_name" "$msg_key" "headless_reply_failed" "persistent-headless"
+        state_mark_result "$agent_name" "$msg_key" "headless_reply_failed" "persistent-headless" "headless_reply_failed"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
@@ -686,7 +719,7 @@ deliver_worker() {
     # successful inventory proves absence; timeout or denied lookup does not.
     local sessions
     if ! sessions=$(run_to "$TMUX_TIMEOUT" tmux list-sessions -F '#{session_name}' 2>/dev/null); then
-        state_mark_result "$agent_name" "$msg_key" "session_lookup_failed" "watcher"
+        state_mark_result "$agent_name" "$msg_key" "session_lookup_failed" "watcher" "session_lookup_failed"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
@@ -695,6 +728,19 @@ deliver_worker() {
         state_mark_result "$agent_name" "$msg_key" "session_not_found" "watcher"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
+    fi
+
+    local gemini_interactive gemini_identity=""
+    gemini_interactive=$(run_to "$TMUX_TIMEOUT" tmux show-environment -t "=$session_name" AGENTSTACK_GEMINI_INTERACTIVE 2>/dev/null) || gemini_interactive=""
+    if [[ "$gemini_interactive" == "AGENTSTACK_GEMINI_INTERACTIVE=1" ]]; then
+        gemini_identity=$(run_to "$TMUX_TIMEOUT" tmux display-message -t "=$session_name:" -p \
+            '#{session_name}|#{session_id}|#{session_created}|#{pid}' 2>/dev/null) || gemini_identity=""
+        if [[ -z "$gemini_identity" ]] || ! AGENTSTACK_RUNTIME_DIR="$STATE_DIR" run_to "$TMUX_TIMEOUT" \
+            "${AGENTSTACK_PYTHON:-python3}" "$GEMINI_INTERACTIVE_HELPER" wake-ready "$agent_name" "$gemini_identity"; then
+            state_mark_result "$agent_name" "$msg_key" "gemini_not_ready" "watcher"
+            release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+            return 0
+        fi
     fi
 
     # bare shell には inject しない (Claude REPL でないため)。
@@ -708,13 +754,13 @@ deliver_worker() {
     last_lines=$(run_to "$TMUX_TIMEOUT" tmux capture-pane -t "$session_name" -p -S -5 2>/dev/null) || rc=$?
     if [ "$rc" -ne 0 ]; then
         # capture が時間内に返らない = server stall。inject せず後で再試行。
-        state_mark_result "$agent_name" "$msg_key" "capture_timeout" "watcher"
+        state_mark_result "$agent_name" "$msg_key" "capture_timeout" "watcher" "capture_timeout"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
     if echo "$last_lines" | grep -qE '(\$ ?$|% ?$)' && \
        ! echo "$last_lines" | grep -qE '(❯|Claude|claude|ctx:|Sonnet|Opus|Haiku|›)'; then
-        state_mark_result "$agent_name" "$msg_key" "bare_shell" "watcher"
+        state_mark_result "$agent_name" "$msg_key" "bare_shell" "watcher" "bare_shell"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
@@ -741,42 +787,114 @@ deliver_worker() {
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
-    local paste_file paste_buf="agentstack-notify-$$-${RANDOM}"
+    if [[ -n "$gemini_identity" && "$gemini_identity" != "$(run_to "$TMUX_TIMEOUT" tmux display-message -t "=$session_name:" -p \
+        '#{session_name}|#{session_id}|#{session_created}|#{pid}' 2>/dev/null)" ]]; then
+        release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+        return 0
+    fi
+    # Pin the pane once. Both commands must address the same pane even if the
+    # active pane changes. The tmux admission wrapper checks that pane again.
+    local pane_id
+    pane_id=$(run_to "$TMUX_TIMEOUT" tmux display-message -p -t "=$session_name" '#{pane_id}' 2>/dev/null) || pane_id=""
+    if [[ ! "$pane_id" =~ ^%[0-9]+$ ]]; then
+        state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher" "pane_not_found"
+        release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+        return 0
+    fi
+    local paste_file submit_rc=0 diagnostic_file submit_reason="" pane_owner=""
+    local diagnostic attempt paste_stage=not_reached submit_stage=not_reached confirm_stage=not_reached
     paste_file=$(mktemp "${TMPDIR:-/tmp}/agentstack-notify.XXXXXX") || paste_file=""
-    if [[ -z "$paste_file" ]] || ! printf '%s' "$prompt" > "$paste_file" \
-       || ! run_to "$TMUX_TIMEOUT" tmux load-buffer -b "$paste_buf" "$paste_file" 2>/dev/null \
-       || ! run_to "$TMUX_TIMEOUT" tmux paste-buffer -p -d -b "$paste_buf" -t "$session_name" 2>/dev/null; then
+    if [[ -z "$paste_file" ]] || ! printf '%s' "$prompt" > "$paste_file"; then
         [[ -n "$paste_file" ]] && rm -f "$paste_file"
-        run_to "$TMUX_TIMEOUT" tmux delete-buffer -b "$paste_buf" 2>/dev/null || true
-        state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher"
+        state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher" "input_file_unavailable"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
+    # The helper shares the pane lock with Cockpit and checks the visible
+    # input before Enter. A refused or unknown send leaves the signal pending.
+    # A terminated wrapper can leave a child holding stderr open. A file
+    # captures its diagnostic without making the watcher wait for pipe EOF.
+    local retry waiting_for_echo=false timeout=$((TMUX_TIMEOUT + 2))
+    local -a submit_args
+    submit_args=(submit-input "$pane_id" "$paste_file")
+    if [[ -n "$signal_identity" ]]; then
+        submit_args+=(--notice "$signal_file" "$signal_identity" "$agent_name:$msg_key")
+        timeout=$((TMUX_TIMEOUT + 9))
+    fi
+    # Keep the same delivery lease during the short retries. They may resume
+    # a matching draft but must never paste again, even if the editor is empty.
+    for (( retry=0; retry<=3; retry++ )); do
+        submit_rc=0 submit_reason="" pane_owner=""
+        paste_stage=not_reached submit_stage=not_reached confirm_stage=not_reached
+        diagnostic_file=$(mktemp "${TMPDIR:-/tmp}/agentstack-notify-reason.XXXXXX") || diagnostic_file=""
+        AGENTSTACK_RUNTIME_DIR="$STATE_DIR" run_to "$timeout" tmux "${submit_args[@]}" \
+            2>"${diagnostic_file:-/dev/null}" || submit_rc=$?
+        attempt="${diagnostic_file##*.}"
+        if [[ -n "$diagnostic_file" ]]; then
+            while IFS= read -r diagnostic; do
+                case "$diagnostic" in
+                    owned_draft:*) pane_owner="$diagnostic" ;;
+                    submission:paste:attempted|submission:paste:written|submission:paste:failed|submission:paste:already_present)
+                        paste_stage="${diagnostic#submission:paste:}" ;;
+                    submission:submit:C-m:attempted|submission:submit:C-m:sent|submission:submit:C-m:failed|submission:submit:Tab:attempted|submission:submit:Tab:sent|submission:submit:Tab:failed)
+                        submit_stage="${diagnostic#submission:submit:}" ;;
+                    submission:confirm:checking|submission:confirm:empty_stable|submission:confirm:empty_unconfirmed|submission:confirm:occupied|submission:confirm:unavailable|submission:confirm:accepted)
+                        confirm_stage="${diagnostic#submission:confirm:}" ;;
+                    *) [[ -n "$submit_reason" ]] || submit_reason="$diagnostic" ;;
+                esac
+            done < "$diagnostic_file"
+            rm -f "$diagnostic_file"
+        else
+            paste_stage=unavailable submit_stage=unavailable confirm_stage=unavailable
+        fi
+        local result="success"
+        if (( submit_rc != 0 )); then
+            result="submit_failed"
+            if (( submit_rc == 3 )); then result="submit_deferred"; fi
+            case "$submit_reason" in
+                input_not_found|pane_locked|pane_changed|editor_not_empty|editor_waiting|editor_changed|editor_compacting|paste_unavailable|load_buffer_failed|paste_failed|draft_not_confirmed|enter_failed|enter_not_confirmed|prior_delivery_unconfirmed|terminal_unavailable|submission_deadline|completion_mismatch|completion_unverified) ;;
+                *) submit_reason="$result" ;;
+            esac
+        else
+            submit_reason="success"
+        fi
+        local submission="Submission: agent=$agent_name message=$msg_key attempt=${attempt:-unavailable}"
+        log "  $submission stage=paste result=$paste_stage" || true
+        log "  $submission stage=submit result=$submit_stage" || true
+        log "  $submission stage=confirm result=$confirm_stage reason=$submit_reason" || true
+        if (( submit_rc == 0 || retry == 3 )) || [[ -z "$signal_identity" ]]; then break; fi
+        if [[ "$paste_stage" == written && "$submit_stage" == not_reached && "$submit_reason" == draft_not_confirmed ]]; then
+            waiting_for_echo=true
+        elif [[ "$submit_stage" != not_reached ]]; then
+            waiting_for_echo=false
+        fi
+        case "$submit_reason" in
+            draft_not_confirmed|editor_compacting)
+                [[ "$waiting_for_echo" == true || "$pane_owner" =~ ^owned_draft:[1-9][0-9]*:[1-9][0-9]*$ ]] || break
+                ;;
+            enter_not_confirmed|enter_failed)
+                [[ "$submit_stage" != not_reached ]] || break
+                ;;
+            prior_delivery_unconfirmed)
+                [[ "$waiting_for_echo" == true ]] || break
+                ;;
+            editor_not_empty|editor_waiting|input_not_found|pane_locked)
+                (( retry > 0 )) || break
+                ;;
+            *) break ;;
+        esac
+        if (( retry == 0 )); then
+            submit_args+=(--retry-pending)
+            timeout="$TMUX_TIMEOUT"
+        fi
+        sleep 0.5
+    done
     rm -f "$paste_file"
-    sleep 0.2
-    # submit は Enter keysym ではなく C-m（Ctrl+M=CR）を使う。spawn_child.sh が
-    # Claude/Codex 両方の prompt 注入で C-m を使っており（proven-universal）、Codex
-    # REPL では Enter が submit されないことがある（2026-06-05 WildCurie が Enter で
-    # 固まった件）。Claude Code は Enter/C-m 両方 submit するので C-m に統一しても無回帰
-    # （捨て子 Claude で実測確認）。
-    if ! run_to "$TMUX_TIMEOUT" tmux send-keys -t "$session_name" C-m 2>/dev/null; then
-        state_mark_result "$agent_name" "$msg_key" "submit_failed" "watcher"
+    if (( submit_rc != 0 )); then
+        if [[ ! "$pane_owner" =~ ^owned_draft:[1-9][0-9]*:[1-9][0-9]*$ ]]; then pane_owner=""; fi
+        state_mark_result "$agent_name" "$msg_key" "$result" "watcher" "$submit_reason" "${pane_owner#owned_draft:}" "$signal_identity"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
-    fi
-
-    # 保険: それでも入力欄に本文が残っていれば C-m を 1 回だけ送り直す。入力欄は
-    # 画面上で最後にある ›（Codex）/ ❯（Claude Code）の行。履歴の同じ文面は
-    # それより上にあるので誤判定しない。長い貼り付けは Claude Code が
-    # [Pasted text …] に畳むので、それも残留とみなす。
-    sleep 1
-    local input_line
-    input_line=$(run_to "$TMUX_TIMEOUT" tmux capture-pane -t "$session_name" -p 2>/dev/null \
-        | grep -E '^[[:space:]]*(›|❯)' | tail -1) || input_line=""
-    if [[ -n "$input_line" ]] && { [[ "$input_line" == *"ORRERY Mail notification: message from ${from}"* ]] \
-        || [[ "$input_line" == *"[Pasted text"* ]]; }; then
-        log "  Notification still in the input box of '$agent_name'; resending C-m"
-        run_to "$TMUX_TIMEOUT" tmux send-keys -t "$session_name" C-m 2>/dev/null || true
     fi
 
     state_mark_result "$agent_name" "$msg_key" "success" "watcher"

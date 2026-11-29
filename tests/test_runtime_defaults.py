@@ -168,11 +168,7 @@ def _tracked_core_payload_files() -> list[str]:
         text=True,
         check=True,
     ).stdout.split("\0")
-    provider_owned = _provider_installer_files()
-    return [
-        path for path in tracked
-        if path and path not in provider_owned and path not in SOURCE_ONLY_ENTRIES
-    ]
+    return [path for path in tracked if path and path not in SOURCE_ONLY_ENTRIES]
 
 
 def test_source_only_payload_exception_does_not_hide_unlisted_bin(monkeypatch):
@@ -185,27 +181,9 @@ def test_source_only_payload_exception_does_not_hide_unlisted_bin(monkeypatch):
             args[0], 0, stdout="\0".join(paths) + "\0"
         ),
     )
-    monkeypatch.setattr(sys.modules[__name__], "_provider_installer_files", lambda: set())
     expected = {f"/installed/{path}" for path in _tracked_core_payload_files()}
     actual = {"/installed/bin/agentstack-enroll"}
     assert expected - actual == {"/installed/bin/agentstack-unlisted"}
-
-
-def _provider_installer_files() -> set[str]:
-    """Tracked payload that a provider installer, not the core one, copies.
-
-    scripts/install-gemini-provider.sh keeps its own FILES=( ... ) list and the
-    core installer leaves those alone by design. Read the list from the script
-    so the two cannot drift apart silently: a file added there is excluded
-    here on the same commit.
-    """
-    files: set[str] = set()
-    for script in sorted(ROOT.glob("scripts/install-*-provider.sh")):
-        match = re.search(r"^FILES=\((.*?)^\)", script.read_text(encoding="utf-8"),
-                          re.MULTILINE | re.DOTALL)
-        if match:
-            files.update(re.findall(r'"([^"]+)"', match.group(1)))
-    return files
 
 
 def _expected_owned_dirs(install_dir: pathlib.Path) -> list[str]:
@@ -327,17 +305,26 @@ def test_runtime_code_has_no_legacy_claude_fallback():
     paths = [ROOT / rel for rel in tracked if rel]
     for path in paths:
         if path == ROOT / "bin/lib/instruction_templates.json":
-            # Historical bytes prove a user's old block, never configure a
-            # runtime path. Keep this exception a typed, content-addressed data
-            # catalog; every executable payload still goes through the scan.
+            # Historical bytes establish provenance. Instance templates ship
+            # as current instructions, so check their contents as well.
             catalog = json.loads(path.read_text(encoding="utf-8"))
             assert isinstance(catalog, list) and catalog
             for item in catalog:
-                assert set(item) == {"provider", "template_id", "renderer_id", "template"}
+                base_fields = {"provider", "template_id", "renderer_id", "template"}
                 assert item["provider"] in {"claude", "codex"}
-                assert item["renderer_id"] == "legacy-sed-v1"
                 assert isinstance(item["template"], str)
                 assert hashlib.sha256(item["template"].encode()).hexdigest() == item["template_id"]
+                if "scope_mode" in item:
+                    assert set(item) == base_fields | {"scope_mode"}
+                    assert item["scope_mode"] == "instance"
+                    assert item["renderer_id"] == "literal-v2"
+                    assert "project_key" not in item["template"]
+                    assert "__AGENTSTACK_PROJECT_KEY__" not in item["template"]
+                    if ".claude/runtime" in item["template"] or ".claude/managed_agents.txt" in item["template"]:
+                        offenders.append(str(path.relative_to(ROOT)))
+                else:
+                    assert set(item) == base_fields
+                    assert item["renderer_id"] == "legacy-sed-v1"
             continue
         if path.is_file() and path.suffix not in {".png", ".pyc"}:
             try:

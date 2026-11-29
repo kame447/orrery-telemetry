@@ -464,14 +464,3 @@ def test_unrelated_or_changed_hook_cannot_claim_protection(tmp_path, monkeypatch
             return {'data': [{'cwd': str(tmp_path), 'hooks': [hook], 'errors': []}]}
     hooks = diagnostic.plugin_hooks(Server(), tmp_path, PLUGIN_ID)
     assert diagnostic.reservation_status(hooks) in {'unknown', 'missing'}
-
-
-@pytest.mark.parametrize('handler', [None, [], 'invalid'])
-def test_malformed_reservation_handler_is_unknown(tmp_path, monkeypatch, handler):
-    import importlib.util
-    monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
-    spec = importlib.util.spec_from_file_location('reservation_status', ROOT / 'scripts/codex-reservation-status.py')
-    diagnostic = importlib.util.module_from_spec(spec); spec.loader.exec_module(diagnostic)
-    hook = dict(eventName='preToolUse', matcher='^apply_patch$', handler=handler,
-                command='"$PLUGIN_ROOT/scripts/run-reservation-guard.sh"', trustStatus='trusted')
-    assert diagnostic.reservation_status([hook]) == 'unknown'

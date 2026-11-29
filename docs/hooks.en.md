@@ -2,14 +2,14 @@
 
 > 日本語版: [hooks.md](hooks.md)
 
-[Previous: Delegation and child agents](delegation.en.md) · [Back to README](../README.en.md) · [Next: Codex App integration](codex-app.en.md)
+[Previous: Delegation and child agents](https://github.com/gyroid-eth/orrery/blob/master/docs/en/delegation.md) · [Back to README](../README.en.md) · [Next: Codex App integration](https://github.com/gyroid-eth/orrery/blob/master/docs/en/codex-app.md)
 
 `hooks/` contains hooks that run automatically from Claude Code lifecycle events, operational helpers called explicitly by launchers, the dashboard, and skills, and the internal libraries and workers sourced or started by event hooks. There are nine Claude Code event hooks.
 
 [`hooks/settings.template.json`](../hooks/settings.template.json) defines event-to-command mappings, and [`hooks/README.md`](../hooks/README.md) defines the safety policy for settings merges. This document is the user reference explaining when each component actually runs and what it guarantees.
 
 
-`agentstack-resume` changes a stopped child through `/api/jump`; `child_resume.py` owns the change generation and generated-setting rollback. See [tool changes](delegation.en.md#resume-a-stopped-child-with-different-tools).
+`agentstack-resume` changes a stopped child through `/api/jump`; `child_resume.py` owns the change generation and generated-setting rollback. See [tool changes](https://github.com/gyroid-eth/orrery/blob/master/docs/en/delegation.md#resume-a-stopped-child-with-different-tools).
 
 ## Claude Code event hooks (9)
 
@@ -35,6 +35,7 @@ The installer distributes the endpoint and transport credential selector in the 
 
 - **Trigger:** `SessionStart`. It is also called in the background after `mark-agent-registered.sh` obtains the current session's own canonical name.
 - **Behavior:** Uses `AGENT_NAME` or an argument and writes identity metadata for each `TMUX_PANE` to the runtime directory. tmux rename is allowed only for `pending-*` sessions, so an established parent session is not overwritten with a child name.
+- **After a restart:** Each socket has its own pane-name records. The hooks verify the server PID and start time and discard records from the previous server when they next check the same pane number. Older unscoped records are also discarded when their modification time predates the current server.
 - **On collision:** Does not kill a same-name tmux session; it refuses the rename and fails closed. If the name cannot be resolved, it does nothing.
 
 ### `session-start-reminder.sh`
@@ -47,12 +48,16 @@ The installer distributes the endpoint and transport credential selector in the 
 
 ### `check-file-reservation.sh`
 
-- **Trigger:** Immediately before `Edit` / `Write`. For managed launches, enforcement applies to the computed `AGENTSTACK_PROTECTED_ROOTS`: deliberate `AGENTSTACK_EXTRA_PROTECTED_ROOTS` in configured order, then the actual launch workspace. The matching root determines enforcement scope only; managed launches use the physical absolute file path as reservation identity, so nested workspaces sharing a Mail namespace detect conflicts. Managed hooks compare canonical file/root paths; legacy/direct sessions keep their existing root and path-resolution behavior, including the project-root fallback when no roots are set. A path-shaped namespace is not an extra protected root for a new managed launch. See [protection migration](configuration.en.md#reservation-protection-and-migration) before restarting older sessions.
+Once the installation switches to instance scope, the regular runtime reads `protected-roots.json` immediately before an edit. A valid empty ledger requires no reservations. Inside a protected folder, use the physical absolute path reported by `agentstack-protected-roots status --json --check-path <file>` to acquire, verify, renew, and release the lease. A missing, invalid, or migrating ledger blocks the edit with `PROTECTED_ROOTS_STATE_INVALID`. Tools with a release hook release the lease IDs checked before the edit, even if the ledger changed. Codex CLI `apply_patch` continues to use manual release. The existing protected-folder settings apply before cutover.
+
+In instance scope, Antigravity CLI uses user-level hooks for direct launches. For an interactive managed launch, the user hooks verify the launch record and the managed hooks before deferring the check and release to those hooks. Antigravity reads the managed instructions for both new and resumed sessions from `~/.gemini/config/AGENTS.md`.
+
+- **Trigger:** Immediately before `Edit` / `Write`. For managed launches, enforcement applies to the computed `AGENTSTACK_PROTECTED_ROOTS`: deliberate `AGENTSTACK_EXTRA_PROTECTED_ROOTS` in configured order, then the actual launch workspace. The matching root determines enforcement scope only; managed launches use the physical absolute file path as reservation identity, so nested workspaces sharing a Mail namespace detect conflicts. Managed hooks compare canonical file/root paths; legacy/direct sessions keep their existing root and path-resolution behavior, including the project-root fallback when no roots are set. A path-shaped namespace is not an extra protected root for a new managed launch. See [protection migration](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-configuration.md#reservation-protection-and-migration) before restarting older sessions.
 - **Project key:** Resolved in the order `AGENTSTACK_PROJECT_KEY` → `PROJECT_KEY` → `AGENTSTACK_PROJECT_KEY` in `${AGENTSTACK_HOME:-$HOME/.agentstack}/env.sh` → cwd from hook input. The installed `env.sh` is not sourced as shell code; only the relevant `export AGENTSTACK_PROJECT_KEY=...` is read literally. The registration guard, session reminder, child cleanup, and `agentstack-await-reply` share this resolver, so an editor session that bypasses the launcher still refers to the same project selected at installation.
 - **Identity:** Prefers `AGENT_NAME`. Otherwise it explicitly obtains the target pane's tmux session through `TMUX_PANE` and uses pane metadata only to confirm a match. If metadata and session differ, either is a placeholder, or resolution fails, it blocks with exit 2 before sending HTTP. It never uses an untargeted ambient tmux session. A client outside tmux can resolve identity from hook input `session_id` if it called `register_agent` and was recorded under `<runtime>/session_index/` (precedence: env → tmux → session index). A `session_id` containing anything outside `[a-zA-Z0-9_-]` is not used, and symlinked index entries are not read. Sessions with no identity source follow the “unmanaged session” rules below.
 - **Behavior:** Checks the physical absolute path for managed launches (both relative and absolute paths for legacy/direct sessions) using renew-only semantics, then reads active foreign exclusive reservations and refuses overlaps with their holders in the reason. It neither reads the owner's `registration_token` nor sends it in tool arguments. A legacy HTTP bearer is a separate transport credential and is not sent to a native endpoint whose generated selector is `disabled`. A zero result is retried once to account for asynchronous commits; the guard never auto-acquires a reservation.
 - **Decision:** An existing reservation exits 0. Definitive zero, HTTP rejection, JSON-RPC error, MCP `isError=true` or a non-boolean value, schema violation, malformed response, or retry failure after zero exits 2. `isError` is accepted as success only when omitted or boolean `false`. After establishing exact identity and protected scope, an operational fail-open exists only when the **first query** finds the transport unreachable. A missing path or a path outside the protected roots is outside enforcement and exits 0.
-- **Acquisition:** A managed `workspace-v1` denial displays the required physical absolute path. Pass that path to the bound proxy's `reserve_files`, and use the same path for renewal/release. Relative reservations are not automatically converted. See [the shared proxy's path contract and update procedure](codex-app.en.md#agent-usage). Native dsh/Hermes adapters and the approved Codex hook use this same guard.
+- **Acquisition:** A managed `workspace-v1` denial displays the required physical absolute path. Pass that path to the bound proxy's `reserve_files`, and use the same path for renewal/release. Relative reservations are not automatically converted. See [the shared proxy's path contract and update procedure](https://github.com/gyroid-eth/orrery/blob/master/docs/en/codex-app.md#agent-usage). Native dsh/Hermes adapters and the approved Codex hook use this same guard.
 - **Deployment order:** Do not partially apply the strict-identity version to existing sessions. At cutover C5, restart/rebind every client through `agent-start`, verify exact identity, synchronize the repository version into the live installation, and pass tests in both the reservation-present and reservation-absent directions.
 
 ### `check-agent-registered.sh`
@@ -144,7 +149,7 @@ Only a successful `agentstack-reregister <name> claude-code` in that session can
 
 The only runtime identity value `record-codex-session-index.py` consumes is `session_id` from SessionStart stdin. It never uses `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, cwd, time, or candidate count. It writes a `provider: codex` receipt only when the payload path resolves to a regular file whose first `session_meta` ID matches, and when the launch metadata's project, numeric ID, name, program, and the launcher's process-scoped `launch_id` all agree. Provenance is copied only when the launcher supplies `standalone`, or the coherent pair `child` plus a valid MCP profile; contradictory fields make the binding invalid. The receipt sits outside the state, token, and child home removed by normal cleanup, so the dashboard can distinguish a cleaned-up child, a product-launched top-level session, and a session with unknown origin without guessing from its name. Receipts created before provenance existed are not promoted to either origin. The recorder ships beside the trusted plugin runner and derives the index runtime root from the launch metadata path, so a login shell restoring a parent's `AGENTSTACK_RUNTIME_DIR` cannot redirect the receipt. Built-in subagent events are excluded because they are not separate CLI processes and share the root ID.
 
-This recorder runs only when the `agentstack-codex-app` SessionStart hook plugin is installed and enabled and Codex has approved its lifecycle hooks. A core install may update the deployed plugin source, but it does not automatically update or enable the optional marketplace/cache selected by Codex, and it never auto-approves hooks. Run the [plugin-only refresh](codex-app.en.md#refreshing-an-existing-plugin-after-a-core-update) for an existing enabled plugin, review and approve the AgentStack hooks in Codex `/hooks`, then verify the result in a fresh process. Users with an absent or disabled plugin are not opted in automatically.
+This recorder runs only when the `agentstack-codex-app` SessionStart hook plugin is installed and enabled and Codex has approved its lifecycle hooks. A core install may update the deployed plugin source, but it does not automatically update or enable the optional marketplace/cache selected by Codex, and it never auto-approves hooks. Run the [plugin-only refresh](https://github.com/gyroid-eth/orrery/blob/master/docs/en/codex-app.md#refreshing-an-existing-plugin-after-a-core-update) for an existing enabled plugin, review and approve the AgentStack hooks in Codex `/hooks`, then verify the result in a fresh process. Users with an absent or disabled plugin are not opted in automatically.
 
 The launcher and recorder take the same agent-ID lock. Launch metadata makes a one-way claim on the first `session_id`, and detecting any different ID permanently conflicts that generation. Every callback writes a fresh receipt nonce to launch metadata before the index; an index is valid only with the same nonce. Thus a stale receipt cannot pass even when deletion fails, and a different ID cannot recover through `clear`, retry, or `compact` until a new launch. A delayed callback from an older run likewise cannot overwrite the current receipt after a new launch is recorded. The SessionStart hook itself is fail-open and never stops the CLI, but records `no_transcript`, `id_mismatch`, `write_failed`, and similar reasons in launch metadata / stderr where possible. After an approximately ten-second display grace, DECK shows `? UNBOUND` if the current receipt is still absent, or `— NO HISTORY` only when disabled history is explicit. The reason appears only in the History tab.
 
@@ -154,9 +159,13 @@ This source-only helper returns `RESOLVED_AGENT` and the resolution source to it
 
 ### `spawn_child.sh`
 
-By default, a target declaration through `--resources` is required, and conflicts are checked before a child starts. It supports Claude / Codex, model selection, a preregistered identity, a child-owned token file, a per-child MCP proxy, and an optional worktree. It waits until the tmux REPL is ready or has exited early, then injects the canonical task. Argument / server / worktree failures exit 1, missing resource declarations exit 2, and reservation conflicts exit 21. It is normally used through [/delegate](launchers.en.md#delegate) or the dashboard rather than called directly.
+By default, a target declaration through `--resources` is required, and conflicts are checked before a child starts. It supports Claude / Codex, model selection, a preregistered identity, a child-owned token file, a per-child MCP proxy, and an optional worktree. It waits until the tmux REPL is ready or has exited early, then injects the canonical task. Argument / server / worktree failures exit 1, missing resource declarations exit 2, and reservation conflicts exit 21. It is normally used through [/delegate](https://github.com/gyroid-eth/orrery/blob/master/docs/en/launchers.md#delegate) or the dashboard rather than called directly.
 
-`AGENTSTACK_CHILD_DEFAULT_TOOLS` applies to new Claude, Codex, dsh and Hermes launches that omit `--base` / `--tools` / `--codex-mcp` on the CLI or `base` / `tools` in the standard `/api/spawn`. The final directory and provider determine which default items are usable. Omissions appear in spawn output and first instructions. Explicit selections and resume retain their fail-closed path. See [defaults](delegation.en.md#installer-defaults).
+`AGENTSTACK_CHILD_DEFAULT_TOOLS` applies to new Claude, Codex, dsh and Hermes launches that omit `--base` / `--tools` / `--codex-mcp` on the CLI or `base` / `tools` in the standard `/api/spawn`. The final directory and provider determine which default items are usable. Omissions appear in spawn output and first instructions. Explicit selections and resume retain their fail-closed path. See [defaults](https://github.com/gyroid-eth/orrery/blob/master/docs/en/delegation.md#installer-defaults).
+
+Generated Chrome DevTools MCP configurations for My Chrome and Temporary Chrome pin `1.10.1`. Update the pin at release time after checking `tools/list` against the classification table.
+
+When a Claude child opens the one-time Chrome extension question, the terminal stays open and the cockpit shows it under **need you**. Answer in that terminal and Claude continues with the task supplied at launch.
 
 ### `cleanup-child-agent.sh`
 
@@ -180,11 +189,17 @@ Dangerous-command pattern checking is enabled only with `AGENTSTACK_MONITOR_DANG
 
 ### `watch_agent_mail_signals.sh`
 
-It uses event watching when `fswatch` is available and two-second polling otherwise. Runtime delivery state and a short lease suppress duplicate injection of the same `(agent, message)`. On success the watcher deletes per-message signals; `fetch_inbox` clears legacy signals. A successful session inventory that confirms an absent recipient removes that notification signal and stops retries; Mail messages and inboxes are unchanged. Timeouts, denied or uncertain lookups, and failed headless delivery remain retryable. A legacy signal refreshed after reading is preserved. Lease guards share 256 fixed buckets. On each scan, the standard `mail-watcher.log` is checked: above 5 MiB its last 5 MiB replace `.1`, then the open log is truncated on the same inode. A periodic scan (30 seconds on macOS, two seconds on Linux) recovers missed events. See [troubleshooting](troubleshooting.en.md#mail-watcher-is-yellow--red) for health classification and optional cleanup of old signals with absent recipients.
+It uses event watching when `fswatch` is available and two-second polling otherwise. Runtime delivery state and a short lease suppress duplicate injection of the same `(agent, message)`. On success the watcher deletes per-message signals; `fetch_inbox` clears legacy signals. A successful session inventory that confirms an absent recipient removes that notification signal and stops retries; Mail messages and inboxes are unchanged. Timeouts, denied or uncertain lookups, and failed headless delivery remain retryable. A legacy signal refreshed after reading is preserved. Lease guards share 256 fixed buckets. On each scan, the standard `mail-watcher.log` is checked: above 5 MiB its last 5 MiB replace `.1`, then the open log is truncated on the same inode. A periodic scan (30 seconds on macOS, two seconds on Linux) recovers missed events. See [troubleshooting](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-troubleshooting.md#mail-watcher-is-yellow--red) for health classification and optional cleanup of old signals with absent recipients.
 
 When updating the guard scheme, stop the old watcher and its delivery workers through their usual manager before starting the new watcher. Old guard files are not removed automatically; do not delete locks while old workers still run.
 
-The delivery target is only the tmux session whose name exactly matches the agent. After sending notification text literally, it submits with a separate `C-m` call, avoiding bare shells and unrelated sessions. tmux calls run in timeout-controlled workers so a server stall cannot stop the entire watcher.
+The delivery target is only the tmux session whose name exactly matches the agent. After sending notification text literally, it submits with a separate `C-m` call, avoiding bare shells and unrelated sessions. tmux calls run in timeout-controlled workers so a server stall cannot stop the entire watcher. On the third deferred attempt for the same notification, the watcher logs the recipient, message ID and reason. It logs changes in reason on subsequent attempts.
+
+The watcher waits to paste or submit while Claude Code is compacting the conversation. It resumes an already pasted notification when it can match the draft to its own paste. It leaves an operator's draft in the editor. For a collapsed paste left over from before the update, or a scrolled draft with only its ending visible, find the recipient under `mail delayed`, check the full text in the terminal, and submit it manually.
+
+When a matched notification remains in the editor for three minutes, Dashboard and Cockpit show the recipient and Telemetry attempts an alert via Mail to the parent or a desktop notification. Telemetry retries after at least one minute if both routes definitively failed.
+
+Each terminal submission attempt writes three `Submission` lines to the watcher log under the same `attempt` ID. The `paste` stage records the tmux paste, `submit` records the submit key, and `confirm` records the editor check. `sent` means tmux accepted the key command. `empty_stable` records a confirmed clear and `empty_unconfirmed` records a momentary clear. The entries contain the recipient, message and attempt IDs, and the stage results.
 
 ## Differences for Codex
 
@@ -198,19 +213,19 @@ Pattern semantics live only in Mail's `_patterns_overlap`. The hook has no copy 
 
 Codex treats exit 2 and stderr as a refusal before editing, so one unreserved target blocks the entire patch. The adapter bounds all path checks to 25 seconds and refuses on failure. Shell writes remain outside this reservation guard in both CLIs. Codex reservation release remains an explicit model action; this change adds no automatic release.
 
-Protection requires the plugin to be installed and enabled, and **a human to review and approve the current hooks in `/hooks`, followed by a new Codex process**. After a core update, use [plugin-only refresh](codex-app.en.md) and review the updated hooks. Startup and updates do not approve hooks automatically. `agentstack-doctor` warns when the guard is missing, disabled, unreviewed, or unknown; it reports current trusted/enabled protection only after a read-only `hooks/list` observation. Older plugins without the guard report missing. When warned, confirm reservations explicitly before editing and do not assume `apply_patch` is guarded.
+Protection requires the plugin to be installed and enabled, and **a human to review and approve the current hooks in `/hooks`, followed by a new Codex process**. After a core update, use [plugin-only refresh](https://github.com/gyroid-eth/orrery/blob/master/docs/en/codex-app.md) and review the updated hooks. Startup and updates do not approve hooks automatically. `agentstack-doctor` warns when the guard is missing, disabled, unreviewed, or unknown; it reports current trusted/enabled protection only after a read-only `hooks/list` observation. Older plugins without the guard report missing. When warned, confirm reservations explicitly before editing and do not assume `apply_patch` is guarded.
 
 The official `SessionStart` hook still records history receipts. It is separate from Claude's registration `PostToolUse`; `mark-agent-registered.sh` does not run. `agent-start-codex` completes identity registration, tmux rename, and launch expectation during bootstrap; reserved child/resume and reregistration stop on a response-name mismatch. Direct spawn warns and adopts the response name, while raw MCP registration is not detected automatically. The managed `~/.codex/AGENTS.md` reserve / renew / release instructions remain necessary. Mail watcher and the registry are shared by both CLIs.
 
-Codex Desktop uses a further, separate plugin hook / Bridge lifecycle. See [Codex App integration](codex-app.en.md) for details.
+Codex Desktop uses a further, separate plugin hook / Bridge lifecycle. See [Codex App integration](https://github.com/gyroid-eth/orrery/blob/master/docs/en/codex-app.md) for details.
 
 ## Related documentation
 
-- [Installation](install.en.md)
-- [Launchers and identity / Skills](launchers.en.md)
-- [Codex App integration](codex-app.en.md)
-- [Configuration](configuration.en.md)
-- [Troubleshooting](troubleshooting.en.md)
+- [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md)
+- [Launchers and identity / Skills](https://github.com/gyroid-eth/orrery/blob/master/docs/en/launchers.md)
+- [Codex App integration](https://github.com/gyroid-eth/orrery/blob/master/docs/en/codex-app.md)
+- [Configuration](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-configuration.md)
+- [Troubleshooting](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-troubleshooting.md)
 
 ## Local entry for deterministic daemons
 
@@ -220,15 +235,25 @@ The [absolute reservation candidate](absolute-reservations.en.md) supplies expli
 
 For explicit isolated launch, delivery and operator recovery, see [global delivery client](global-delivery-client.en.md). Legacy remains the default.
 
-SessionStart reports only legacy-block counts. Bare sessions do not register with Mail; editing guards keep their policy. [Details](instruction-migration.en.md#legacy-blocks).
+For participating Claude Code sessions, SessionStart lists each instruction file that needs review, the warning type, and what the operator can do. Bare sessions do not register with Mail. Editing guards keep their policy. [Instruction migration](https://github.com/gyroid-eth/orrery/blob/master/docs/en/instruction-migration.md#legacy-blocks)
 
 For new isolated-global launches, SessionEnd does not prove provider exit. The wait runner saves the actual outcome and completes the single report intent before cleanup. Existing standalone hooks retain their behavior. See [dedicated launch and termination recovery](global-delivery-client.en.md#dedicated-launch-and-termination-recovery).
 
 ## Keep model credential reads out of the agent shell
 
-Claude Bash and the Codex plugin's exec_command / shell_command / shell use the
-same `deny-llm-key-read.py` decision. After updating the Codex plugin, a person
-must review/approve `/hooks` and start a new process; installation does not approve hooks.
+Claude Bash, dsh, and Hermes use the shared `deny-llm-key-read.py` decision.
+Codex CLI exposes shell hooks as `Bash`, while the current ORRERY plugin matcher
+contains the older tool names. The generated exec policy below covers the
+listed command prefixes independently of that plugin.
+
+On macOS and WSL, ORRERY writes `rules/orrery-child-shell-guard.rules` into the
+generated Codex home on launch and resume. macOS rules forbid direct
+`screencapture` and `osascript` calls and `security find-generic-password`.
+WSL rules forbid direct `secret-tool lookup` and `secret-tool search`. The
+policy keeps the existing user rules and applies only within that Codex
+runtime. The managed launcher, ORRERY unlock, and other harnesses' key commands
+run outside it. Codex loads these rules at startup without hook approval.
+Quartz calls and operations inside other scripts are outside prefix matching.
 
 The guard reads references, never credential values. It defaults to
 `$AGENTSTACK_HOME/integrations/dsh/backend.json` (`backends.*.keychain`). For an

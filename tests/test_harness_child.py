@@ -1,6 +1,7 @@
 """Standard launcher handoff and cleanup evidence; synthetic identities only."""
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 import sys
@@ -95,6 +96,88 @@ def test_regeneration_replaces_previous_browser_selection(tmp_path, monkeypatch,
     assert child.read(mail) == original_mail
 
 
+@pytest.mark.parametrize('platform', ['darwin', 'linux'])
+def test_personal_skill_home_follows_claude_resolution(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(sys, 'platform', platform)
+    home = tmp_path / 'home'
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.delenv('CLAUDE_CONFIG_DIR', raising=False)
+    # Without a personal skills directory, nothing is added.
+    assert child.personal_skill_home('dsh') == (None, None)
+    (home / '.claude/skills/log').mkdir(parents=True)
+    assert child.personal_skill_home('dsh') == (str(home / '.claude'), None)
+    assert child.personal_skill_home('hermes') == (None, None)
+    # An explicit Claude profile replaces the default, as for the Claude CLI.
+    configured = tmp_path / 'claude-profile'
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(configured))
+    assert child.personal_skill_home('dsh') == (None, None)
+    (configured / 'skills').mkdir(parents=True)
+    assert child.personal_skill_home('dsh') == (str(configured), None)
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', '')
+    assert child.personal_skill_home('dsh') == (str(home / '.claude'), None)
+    # A directory that cannot be resolved leaves the product skills only.
+    for unresolved in ('relative-profile', '~no-such-user-for-orrery/claude'):
+        monkeypatch.setenv('CLAUDE_CONFIG_DIR', unresolved)
+        assert child.personal_skill_home('dsh') == (None, 'claude_config_dir_unresolved')
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='file modes do not restrict root')
+@pytest.mark.parametrize('entry', ['log/SKILL.md', 'log', 'notes.md'])
+def test_unreadable_personal_skill_keeps_the_product_skills(tmp_path, monkeypatch, entry):
+    # One unreadable entry would make dsh drop every skill, the product ones too.
+    configured = tmp_path / 'claude-profile'
+    (configured / 'skills/log').mkdir(parents=True)
+    (configured / 'skills/log/SKILL.md').write_text('---\nname: log\ndescription: personal\n---\n')
+    (configured / 'skills/notes.md').write_text('---\nname: notes\ndescription: personal\n---\n')
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(configured))
+    target = configured / 'skills' / entry
+    target.chmod(0)
+    try:
+        assert child.personal_skill_home('dsh') == (None, 'unreadable_skill: ' + entry)
+    finally:
+        target.chmod(0o755)
+
+
+@pytest.mark.parametrize('program', ['dsh', 'hermes'])
+def test_generation_reads_personal_skills_at_each_launch(tmp_path, monkeypatch, program):
+    mail = tmp_path / 'mail.json'
+    private(mail, {'mcpServers': {'orrery-mail': {'command': '/fixture/proxy'}}})
+    generator = tmp_path / 'generator.py'
+    generator.write_text('import argparse,json\n'
+        'p=argparse.ArgumentParser();p.add_argument("--input");p.add_argument("--out");'
+        'a=p.parse_args();d=json.load(open(a.input));'
+        'json.dump({"argv":["/bin/true"],"env":{},"cwd":d["cwd"]},open(a.out,"w"))\n')
+    monkeypatch.setattr(child, 'config_generator', lambda *args: generator)
+    skills = tmp_path / 'claude-config/skills'
+    (skills / 'log').mkdir(parents=True)
+    document = dict(state_dir=str(tmp_path), cwd=str(tmp_path), program=program,
+                    mcp_config=str(mail), tools={'base': 'default', 'tools': {}})
+    child.generate_plan(document, {'python': sys.executable})
+    expected = str(skills.parent) if program == 'dsh' else None
+    assert child.read(tmp_path / 'input.json')['personal_skills_home'] == expected
+    # A resume regenerates from saved input and follows the current directory.
+    (skills / 'log').rmdir()
+    skills.rmdir()
+    document = child.read(tmp_path / 'input.json')
+    child.generate_plan(document, {'python': sys.executable})
+    assert child.read(tmp_path / 'input.json')['personal_skills_home'] is None
+
+
+@pytest.mark.parametrize('program', ['dsh','hermes'])
+@pytest.mark.parametrize('parent', ['', 'FixtureParent'])
+def test_prepare_stops_before_starting_with_a_locked_keyring(tmp_path, monkeypatch, program, parent):
+    args = staged(tmp_path, program)
+    args.parent_agent = parent
+    ref = dict(store='secret-service', attributes={'service': 'synthetic-reference'})
+    monkeypatch.setattr(child, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(child, 'selection', lambda *a: {'credential_ref': ref})
+    monkeypatch.setattr(child.llm_secret_reader, 'ref_is_locked', lambda candidate: candidate == ref)
+    monkeypatch.setattr(child, 'generate_plan', lambda *a: pytest.fail('launch plan for locked credentials'))
+    with pytest.raises(ValueError, match='^credential_keyring_locked$'):
+        child.prepare(args)
+    assert not (Path(args.runtime_dir) / 'child-agents' / 'FixtureChild.harness').exists()
+
+
 @pytest.mark.parametrize('program', ['dsh','hermes'])
 @pytest.mark.parametrize('helper', [None,'same','alternate'])
 def test_native_generation_keeps_identity_prompt_and_shared_instructions(tmp_path, program, helper, monkeypatch):
@@ -130,6 +213,8 @@ os.chmod(a.out,0o600)
     assert Path(source['instructions_file']).read_bytes() == renderer.render(
         'harness',(ROOT/'codex/AGENTS.md').read_bytes(),str(ROOT),args.project_key)
     instructions = Path(source['instructions_file']).read_text()
+    assert 'end your turn and keep the session open' in instructions
+    assert 'Do not wait in a sleep loop.' in instructions
     assert not any(word in instructions.lower() for word in ('codex', 'claude-code'))
     import shlex
     invocation = child.command(state, 'FixtureChild').split('; native_rc=$?',1)[0]

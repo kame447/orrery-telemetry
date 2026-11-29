@@ -20,7 +20,7 @@ fi
 #   spawn_gemini_child.sh --model gemini-3.8-flash-high --effort high \
 #     --resources "docs/**" "<task>" [WORKDIR]
 #
-# Delegated Gemini children always use a worktree. This keeps the child-specific
+# Delegated Gemini children default to a worktree. This keeps the child-specific
 # .agents/mcp_config.json out of the source checkout and matches ORRERY's
 # one-agent/one-worktree isolation discipline.
 set -euo pipefail
@@ -36,6 +36,8 @@ PROJECT_CONTEXT_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/project-co
 [[ -f "$PROJECT_CONTEXT_HELPER" ]] || PROJECT_CONTEXT_HELPER="$HOOKS_DIR/project-context.sh"
 . "$PROJECT_CONTEXT_HELPER" || { echo "$PROG: workspace context helper is unavailable" >&2; exit 1; }
 agentstack_load_top_level_env "$AGENTSTACK_HOME_DIR/env.sh"
+CHILD_SANDBOX="$(agentstack_resolve_setting AGENTSTACK_CHILD_SANDBOX \
+  "${AGENTSTACK_CHILD_SANDBOX:-}" off "$AGENTSTACK_HOME_DIR/env.sh")"
 
 PROJECT_KEY="${AGENTSTACK_PROJECT_KEY:-${PROJECT_KEY:-}}"
 MCP_URL="${AGENTSTACK_MCP_URL:-http://127.0.0.1:18765/mcp}"
@@ -45,12 +47,14 @@ RUNTIME_DIR="${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}"
 MANAGED_FILE="${AGENTSTACK_MANAGED_AGENTS_FILE:-$RUNTIME_DIR/managed_agents.txt}"
 PYTHON_BIN="${AGENTSTACK_PYTHON:-python3}"
 GEMINI_BIN="${AGENTSTACK_GEMINI_BIN:-agy}"
+INTERACTIVE_HELPER="$HOOKS_DIR/gemini_interactive.py"
 MODEL="${AGENTSTACK_GEMINI_MODEL:-gemini-3.8-flash-high}"
 EFFORT="${AGENTSTACK_GEMINI_EFFORT:-high}"
 PRINT_TIMEOUT="${AGENTSTACK_GEMINI_PRINT_TIMEOUT:-30m}"
 RESOURCE_TTL="${AGENTSTACK_GEMINI_RESOURCE_TTL:-14400}"
 WORKTREE_ROOT="${AGENTSTACK_WORKTREE_ROOT:-${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}/worktrees}"
 WORKTREE_BASE_REV=""
+USE_WORKTREE=true
 RESOURCES=""
 UNSAFE_NO_RESOURCES=false
 
@@ -58,6 +62,7 @@ PREREGISTER="$AGENTSTACK_HOME_DIR/bin/agentstack-preregister-child"
 MAIL_HELPER="$AGENTSTACK_HOME_DIR/bin/agentstack-gemini-child-mail"
 STREAM_HELPER="$AGENTSTACK_HOME_DIR/bin/agentstack-gemini-stream"
 MCP_WRAPPER="$AGENTSTACK_HOME_DIR/bin/agentstack-gemini-mcp"
+GEMINI_TOOLS=()
 CLEANUP_HELPER="$HOOKS_DIR/cleanup-child-agent.sh"
 
 usage() {
@@ -66,16 +71,21 @@ Usage: spawn_gemini_child.sh [options] --resources "path1,path2" "<task>" [WORKD
 
 Options:
   --model MODEL           Antigravity model slug (default gemini-3.8-flash-high)
-  --effort LEVEL          low, medium, high, or xhigh (default high)
+  --tools SPEC            macOS Computer use (screen, screen:read, or mcp:orrery-screen)
+  --effort LEVEL          low, medium, or high (default high)
   --resources CSV         resources to reserve before launch (required)
   --resource-ttl SEC      reservation TTL (default 14400)
   --worktree-base REV     worktree base revision (default current HEAD)
+  --no-worktree           use the selected working folder directly (macOS/Linux)
   --unsafe-no-resources   explicit opt-out from reservations
 EOF
 }
 
 while [[ "${1:-}" == --* ]]; do
   case "$1" in
+    --tools)
+      [[ $# -ge 2 ]] || { usage; exit 2; }
+      GEMINI_TOOLS+=(--tools "$2"); shift 2 ;;
     --model)
       [[ $# -ge 2 ]] || { usage; exit 2; }
       MODEL="$2"; shift 2 ;;
@@ -91,6 +101,8 @@ while [[ "${1:-}" == --* ]]; do
     --worktree-base)
       [[ $# -ge 2 ]] || { usage; exit 2; }
       WORKTREE_BASE_REV="$2"; shift 2 ;;
+    --no-worktree)
+      USE_WORKTREE=false; shift ;;
     --unsafe-no-resources)
       UNSAFE_NO_RESOURCES=true; shift ;;
     -h|--help)
@@ -112,6 +124,17 @@ if [[ -z "$RESOURCES" && "$UNSAFE_NO_RESOURCES" != true ]]; then
   echo "$PROG: --resources or --unsafe-no-resources is required" >&2
   exit 2
 fi
+platform="$(uname -s)"
+if [[ "$USE_WORKTREE" == false ]]; then
+  case "$platform" in
+    Darwin|Linux) ;;
+    *) echo "$PROG: Antigravity without a worktree requires macOS or Linux" >&2; exit 2 ;;
+  esac
+  if [[ -n "$WORKTREE_BASE_REV" ]]; then
+    echo "$PROG: --worktree-base requires a worktree" >&2
+    exit 2
+  fi
+fi
 case "$EFFORT" in
   low|medium|high|xhigh) ;;
   *) echo "$PROG: invalid effort '$EFFORT' (expected low, medium, high, or xhigh)" >&2; exit 2 ;;
@@ -120,8 +143,12 @@ case "$RESOURCE_TTL" in
   ''|*[!0-9]*) echo "$PROG: --resource-ttl must be an integer" >&2; exit 2 ;;
 esac
 
+if [[ ${#GEMINI_TOOLS[@]} -gt 0 ]]; then
+  "$PYTHON_BIN" "$HOOKS_DIR/child_tools.py" parse --provider gemini "${GEMINI_TOOLS[@]}" >/dev/null || exit 2
+fi
+
 command -v tmux >/dev/null 2>&1 || { echo "$PROG: tmux not found" >&2; exit 1; }
-command -v "$GEMINI_BIN" >/dev/null 2>&1 || { echo "$PROG: Antigravity CLI (agy) not found on PATH. See https://github.com/kame447/orrery-telemetry/blob/master/docs/antigravity.md" >&2; exit 1; }
+command -v "$GEMINI_BIN" >/dev/null 2>&1 || { echo "$PROG: Antigravity CLI (agy) not found on PATH. See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md" >&2; exit 1; }
 command -v "$PYTHON_BIN" >/dev/null 2>&1 || [[ -x "$PYTHON_BIN" ]] || { echo "$PROG: selected Python is unavailable: $PYTHON_BIN" >&2; exit 1; }
 [[ -x "$PREREGISTER" ]] || { echo "$PROG: missing $PREREGISTER" >&2; exit 1; }
 [[ -x "$MAIL_HELPER" ]] || { echo "$PROG: missing $MAIL_HELPER" >&2; exit 1; }
@@ -139,16 +166,19 @@ fi
 
 agentstack_apply_workspace_context "$WORK_DIR" "$PROJECT_KEY" || exit 1
 WORK_DIR="$AGENTSTACK_PROJECT_WORK_DIR"
-SOURCE_REPO="$(git -C "$WORK_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
-[[ -n "$SOURCE_REPO" ]] || { echo "$PROG: delegated Gemini children require a git repository" >&2; exit 1; }
-if [[ -n "$WORKTREE_BASE_REV" ]]; then
-  BASE_REV="$(git -C "$SOURCE_REPO" rev-parse --verify "$WORKTREE_BASE_REV^{commit}" 2>/dev/null || true)"
-else
-  BASE_REV="$(git -C "$SOURCE_REPO" rev-parse --verify HEAD 2>/dev/null || true)"
+if [[ "$USE_WORKTREE" == true ]]; then
+  SOURCE_REPO="$(git -C "$WORK_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+  [[ -n "$SOURCE_REPO" ]] || { echo "$PROG: delegated Gemini children require a git repository" >&2; exit 1; }
+  if [[ -n "$WORKTREE_BASE_REV" ]]; then
+    BASE_REV="$(git -C "$SOURCE_REPO" rev-parse --verify "$WORKTREE_BASE_REV^{commit}" 2>/dev/null || true)"
+  else
+    BASE_REV="$(git -C "$SOURCE_REPO" rev-parse --verify HEAD 2>/dev/null || true)"
+  fi
+  [[ -n "$BASE_REV" ]] || { echo "$PROG: could not resolve worktree base" >&2; exit 1; }
+  mkdir -p "$WORKTREE_ROOT"
 fi
-[[ -n "$BASE_REV" ]] || { echo "$PROG: could not resolve worktree base" >&2; exit 1; }
 
-mkdir -p "$RUNTIME_DIR" "$WORKTREE_ROOT"
+mkdir -p "$RUNTIME_DIR"
 chmod 700 "$RUNTIME_DIR" 2>/dev/null || true
 TOKEN_FILE="$RUNTIME_DIR/gemini-preregister-$$.token"
 TASK_RAW_FILE="$RUNTIME_DIR/gemini-task-$$.txt"
@@ -241,6 +271,32 @@ CHILD_NAME="$(
 [[ -n "$CHILD_NAME" ]] || { echo "$PROG: child preregistration returned no name" >&2; exit 1; }
 PREREGISTERED=true
 
+case "$platform" in Darwin|Linux)
+  if [[ -z "$RESOURCES" ]]; then
+    echo "$PROG: interactive Antigravity children require declared resources" >&2
+    exit 2
+  fi
+  ( umask 077 && printf '%s' "$TASK" > "$TASK_RAW_FILE" )
+  adapter_args=(--pre-registered "$CHILD_NAME" --child-token-file "$TOKEN_FILE" --model "$MODEL")
+  adapter_args+=(${GEMINI_TOOLS[@]+"${GEMINI_TOOLS[@]}"})
+  if [[ "$USE_WORKTREE" == false ]]; then
+    adapter_args+=(--no-worktree)
+  fi
+  if [[ -n "$WORKTREE_BASE_REV" ]]; then
+    adapter_args+=(--worktree-base "$WORKTREE_BASE_REV")
+  fi
+  AGENTSTACK_HOME="$AGENTSTACK_HOME_DIR" AGENTSTACK_HOOKS_DIR="$HOOKS_DIR" \
+    AGENTSTACK_RUNTIME_DIR="$RUNTIME_DIR" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" \
+    AGENTSTACK_GEMINI_TASK_FILE="$TASK_RAW_FILE" AGENTSTACK_GEMINI_RESOURCES="$RESOURCES" \
+    AGENTSTACK_GEMINI_BIN="$GEMINI_BIN" AGENTSTACK_GEMINI_EFFORT="$EFFORT" \
+    AGENTSTACK_GEMINI_RESOURCE_TTL="$RESOURCE_TTL" AGENTSTACK_WORKTREE_ROOT="$WORKTREE_ROOT" \
+    AGENTSTACK_MANAGED_AGENTS_FILE="$MANAGED_FILE" AGENTSTACK_PYTHON="$PYTHON_BIN" \
+    PARENT_AGENT="$PARENT_NAME" bash "$HOOKS_DIR/spawn_gemini_preregistered.sh" \
+    "${adapter_args[@]}" "" "$WORK_DIR"
+  trap - EXIT
+  exit 0
+;; esac
+
 BRANCH_NAME="exp/$CHILD_NAME"
 WORKTREE_DIR="$WORKTREE_ROOT/$CHILD_NAME"
 if [[ -e "$WORKTREE_DIR" ]]; then
@@ -260,7 +316,13 @@ agentstack_apply_workspace_context "$WORKTREE_DIR" "$PROJECT_KEY" || exit 1
 # this ignore rule in a child-owned file instead and inject it only into Git
 # processes descended from the Antigravity runner via GIT_CONFIG_COUNT.
 GIT_EXCLUDES_FILE="$RUNTIME_DIR/gemini-git-excludes-$CHILD_NAME"
-( umask 077 && printf '%s\n' '.agents/mcp_config.json' > "$GIT_EXCLUDES_FILE" )
+(
+    umask 077
+    printf '%s\n' '.agents/mcp_config.json' '.agents/rules/orrery-tool-refusals.md'
+    if [[ "$(uname -s)" == Darwin ]]; then
+        printf '%s\n' '.agents/hooks.json'
+    fi
+) > "$GIT_EXCLUDES_FILE"
 
 if [[ -n "$RESOURCES" ]]; then
   mail_helper reserve --project-key "$PROJECT_KEY" --agent-name "$CHILD_NAME" \
@@ -273,7 +335,19 @@ if git -C "$WORKTREE_DIR" ls-files --error-unmatch .agents/mcp_config.json >/dev
   exit 1
 fi
 mkdir -p "$WORKTREE_DIR/.agents"
+"$PYTHON_BIN" "$INTERACTIVE_HELPER" tool-refusal-rule "$WORKTREE_DIR"
 MCP_CONFIG="$WORKTREE_DIR/.agents/mcp_config.json"
+if [[ "$(uname -s)" == Darwin ]]; then
+  if git -C "$WORKTREE_DIR" ls-files --error-unmatch .agents/hooks.json >/dev/null 2>&1; then
+    echo "$PROG: tracked .agents/hooks.json exists; refusing to overwrite project-owned Antigravity hooks" >&2
+    exit 1
+  fi
+  "$PYTHON_BIN" "$INTERACTIVE_HELPER" consent-hook "$WORKTREE_DIR" || exit 1
+  "$PYTHON_BIN" "$HOOKS_DIR/child_tools.py" agy-config \
+    --out "$MCP_CONFIG" --runner "$MCP_WRAPPER" --child "$CHILD_NAME" \
+    --project-key "$PROJECT_KEY" --runtime-dir "$RUNTIME_DIR" --mail-env "$MAIL_ENV" \
+    ${GEMINI_TOOLS[@]+"${GEMINI_TOOLS[@]}"}
+else
 AGS_GEMINI_MCP_PATH="$MCP_CONFIG" \
 AGS_GEMINI_MCP_COMMAND="$MCP_WRAPPER" \
 "$PYTHON_BIN" - <<'PY'
@@ -292,6 +366,7 @@ path.write_text(
 )
 os.chmod(path, 0o600)
 PY
+fi
 
 ( umask 077 && printf '%s' "$TASK" > "$TASK_RAW_FILE" )
 "$PYTHON_BIN" - "$TASK_RAW_FILE" "$TASK_EVENT_FILE" "$CHILD_NAME" "$PARENT_NAME" "$RESOURCES" "$WORKTREE_DIR" "$SOURCE_REPO" <<'PY'
@@ -358,6 +433,7 @@ export PARENT_AGENT=$(printf '%q' "$PARENT_NAME")
 export AGENTSTACK_RESERVED_IDENTITY=1
 export AGENTSTACK_PROJECT_KEY=$(printf '%q' "$PROJECT_KEY")
 export AGENTSTACK_HOME=$(printf '%q' "$AGENTSTACK_HOME_DIR")
+export AGENTSTACK_CHILD_SANDBOX=$(printf '%q' "$CHILD_SANDBOX")
 export AGENTSTACK_HOOKS_DIR=$(printf '%q' "$HOOKS_DIR")
 export AGENTSTACK_RUNTIME_DIR=$(printf '%q' "$RUNTIME_DIR")
 export AGENTSTACK_MCP_URL=$(printf '%q' "$MCP_URL")
@@ -383,7 +459,8 @@ export GIT_CONFIG_COUNT="\$((git_config_count + 1))"
 
 set +e
 cat $(printf '%q' "$TASK_EVENT_FILE") | \
-  $(printf '%q' "$GEMINI_BIN") --input-format stream-json --output-format stream-json \
+  $(printf '%q' "$PYTHON_BIN") $(printf '%q' "$INTERACTIVE_HELPER") exec-headless \
+    $(printf '%q' "$GEMINI_BIN") --input-format stream-json --output-format stream-json \
     --model $(printf '%q' "$MODEL") --effort $(printf '%q' "$EFFORT") \
     --print-timeout $(printf '%q' "$PRINT_TIMEOUT") \
     2> >(tee $(printf '%q' "$STDERR_LOG") >&2) | \

@@ -211,6 +211,8 @@ Skipping this is the main way two Codex agents corrupt each other's work.
 If an MCP tool returns a refusal message (for example, Codex's
 `approval policy is never`, a Claude tool missing from `--allowed-tools`, or
 a denied browser or OS permission), stop the blocked work and report it.
+Do not use another tool, a shell command, or another application to carry out
+the refused action.
 A pending Allow prompt blocks the tool call. If a person presses Allow, the
 call continues; if permission is denied and a refusal message returns,
 report that message then. Do not attempt to report while the call is waiting.
@@ -243,6 +245,8 @@ and stop; do not change settings or invent another messaging path.
   path and a two-line summary.
 
 ## Waiting For Replies
+
+After sending your completion report or a question that blocks your work, end your turn and keep the session open. Replies arrive as ORRERY Mail notifications. Do not wait in a sleep loop.
 
 Do not write your own waiting loop. A `fetch_inbox` polling loop consumes the
 push notification's dirty bit, so the reply then sits unread; a pane-diff loop

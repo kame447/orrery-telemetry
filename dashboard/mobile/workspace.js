@@ -666,7 +666,7 @@
       if (!previous) morph(true,origin);
       if (focus) {
         const text = field();
-        (text?.disabled ? input.querySelector('.reader-input-target') : text)?.focus({preventScroll:true});
+        (text?.disabled ? input.querySelector('.reader-input-target,.reader-pane-recovery') : text)?.focus({preventScroll:true});
       }
     }
 
@@ -722,8 +722,8 @@
       fold(true);
     }, true);
     const reference = OrreryMobileTerminal.reference;
-    OrreryMobileTerminal.reference = value => {
-      const accepted = reference(value);
+    OrreryMobileTerminal.reference = (value, beforeFocus) => {
+      const accepted = reference(value, beforeFocus);
       if (accepted && compact) open(true);
       return accepted;
     };

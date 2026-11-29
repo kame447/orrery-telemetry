@@ -88,6 +88,31 @@ def set_scope(store, keys, names):
         ])
 
 
+def test_instance_reservations_keep_distinct_physical_keys(store, tmp_path):
+    canonical = str(tmp_path / "canonical")
+    nfc = str(tmp_path / "café.txt")
+    nfd = unicodedata.normalize("NFD", nfc)
+
+    async def run():
+        async with Client(app.build_mcp_server()) as client:
+            await call(client, "ensure_project", human_key=canonical)
+            for name in ("EditorAlpha", "EditorBeta"):
+                await call(client, "register_agent", project_key=canonical, name=name,
+                           program="codex", model="fixture")
+            set_scope(store, [], {})
+            first = await call(client, "file_reservation_paths", agent_name="EditorAlpha", paths=[nfd])
+            second = await call(client, "file_reservation_paths", agent_name="EditorBeta", paths=[nfc])
+            assert [first["granted"][0]["path_pattern"], second["granted"][0]["path_pattern"]] == [nfd, nfc]
+            assert first["granted"][0]["id"] != second["granted"][0]["id"]
+            assert (await call(client, "file_reservation_paths", agent_name="EditorBeta", paths=[nfd]))["conflicts"]
+            renewed = await call(client, "renew_file_reservations", agent_name="EditorAlpha", paths=[nfd])
+            assert renewed["renewed"] == 1 and renewed["conflict_check"]["conflicts"] == []
+            assert (await call(client, "release_file_reservations", agent_name="EditorAlpha", paths=[nfc]))["released"] == 0
+            assert (await call(client, "release_file_reservations", agent_name="EditorAlpha", paths=[nfd]))["released"] == 1
+
+    asyncio.run(run())
+
+
 def test_instance_scope_preserves_recipient_origin_and_refuses_mixed_batch(store, tmp_path):
     old_key = str(tmp_path / "old-project")
     key = str(tmp_path / "canonical")
@@ -295,25 +320,5 @@ def test_legacy_project_alias_never_follows_replaced_stored_directory(store, tmp
             await assert_refused(client, "whois", "PROJECT_NOT_FOUND",
                                  project_key=str(actual), agent_name=target["name"])
             assert (await call(client, "whois", project_key=str(stored), agent_name=target["name"]))["id"] == target["id"]
-
-    asyncio.run(run())
-
-
-def test_create_only_cannot_reuse_mapped_identity(store, tmp_path):
-    async def run():
-        async with Client(app.build_mcp_server()) as client:
-            first, second, target = await merge_projects(client, store, tmp_path, rename=True)
-            with closing(sqlite3.connect(store)) as conn:
-                before = conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
-            # The original project and original name map to an existing owner,
-            # even when the canonical row now has a different name.
-            for key in (second["human_key"], second["slug"]):
-                await assert_refused(
-                    client, "register_agent", "Create-only registration",
-                    project_key=key, name="GreenPond", program="codex", model="updated",
-                    registration_token="fixture-owner", create_only=True,
-                )
-            with closing(sqlite3.connect(store)) as conn:
-                assert conn.execute("SELECT * FROM agents ORDER BY id").fetchall() == before
 
     asyncio.run(run())

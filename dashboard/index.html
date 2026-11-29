@@ -2657,6 +2657,7 @@
 <link rel="stylesheet" href="theme_light.css">
 <link rel="stylesheet" href="mail_markdown.css">
 <link rel="stylesheet" href="help_map.css">
+<script src="local_model_makers.js"></script>
 <script src="network_node.js"></script>
 <script src="network_core.js"></script>
 <script src="theme_core.js"></script>
@@ -2705,7 +2706,7 @@
     </span>
   </div>
   <div id="mail-health" class="mail-health" title="mail health: checking...">
-    <span class="mh-dot"></span><span class="mh-label">mail</span>
+    <span class="mh-dot"></span><span class="mh-label" aria-live="polite">mail</span>
   </div>
   <!-- WSL only (GET /api/wsl-anchor): shown while ORRERY keeps the distro
        running for live agents, hidden once it lets WSL stop by itself. -->
@@ -3031,6 +3032,14 @@ OFF = legacy snapshot+comet mode">
         <label class="spm-lab" for="spm-resources">resources</label>
         <input type="text" id="spm-resources" placeholder="src/**,tests/**" autocomplete="off">
         <div class="spm-hint">Comma-separated repository paths reserved for providers that require resource isolation.</div>
+      </div>
+      <div class="spm-row full" id="spm-computer-use-row" style="display:none">
+        <label class="spm-lab" for="spm-computer-use">Computer use</label>
+        <select id="spm-computer-use" disabled>
+          <option value="">Off</option>
+          <option value="read">View</option>
+          <option value="operate">Control</option>
+        </select>
       </div>
       <details class="spm-row full spm-advanced" id="spm-advanced">
         <summary>
@@ -37755,6 +37764,13 @@ async function mailHealthTick(){
     else parts.push('watcher: DOWN');
     if(age!=null) parts.push('last ok: '+age+'s ago');
     if(d.signal_count>0) parts.push('signals: '+d.signal_count);
+    const blocked=Array.isArray(d.blocked_recipients)?d.blocked_recipients:[];
+    const stuck=Array.isArray(d.stuck_recipients)?d.stuck_recipients:[];
+    const label=el.querySelector('.mh-label');
+    const nextLabel=stuck.length?'mail stuck':blocked.length?'mail delayed':'mail';
+    if(label&&label.textContent!==nextLabel) label.textContent=nextLabel;
+    if(stuck.length) parts.push('Notification still in terminal input for '+stuck.join(', '));
+    if(blocked.length) parts.push('Check the terminal input for '+blocked.join(', '));
     const rc=d.recent_results||{};
     if(Object.keys(rc).length) parts.push('10m: '+Object.entries(rc).map(([k,v])=>k+'='+v).join(' '));
     el.title='mail health: '+parts.join(' · ');
@@ -38732,8 +38748,9 @@ function spawnWatchLimitMs(pending){
 }
 
 // Poll the background verdict of an async spawn and report it as a toast.
-async function watchSpawnLaunch(name,dir,limitMs=SPAWN_WATCH_DEFAULT_MS,wslWarning=''){
+async function watchSpawnLaunch(name,dir,limitMs=SPAWN_WATCH_DEFAULT_MS,wslWarning='',worktreeNotice=''){
   const started=Date.now();
+  let phase=null;
   while(Date.now()-started<limitMs){
     await new Promise(r=>setTimeout(r,2000));
     let j=null;
@@ -38741,6 +38758,11 @@ async function watchSpawnLaunch(name,dir,limitMs=SPAWN_WATCH_DEFAULT_MS,wslWarni
       const r=await fetch('/api/spawn-status?name='+encodeURIComponent(name),{cache:'no-store'});
       j=await r.json();
     }catch(e){continue;}
+    if(j?.state==='launching'&&j.phase&&j.phase!==phase){
+      phase=j.phase;
+      if(phase==='checkout')toast('▸ CHECKING OUT WORKTREE','> '+name+worktreeNotice,false,8000);
+      else if(phase==='startup')toast('▸ STARTING','> '+name,false);
+    }
     if(!j||!j.ok||j.state==='launching')continue;
     if(j.state==='ready'){
       clearSpawnTaskDraft(dir);
@@ -38852,8 +38874,16 @@ function spawnSelectedProviderCapabilities(){
   const provider=spmProviders.find(item=>item.id===spmSelectedProvider);
   return provider&&provider.capabilities||{};
 }
+function spawnProviderStandalone(caps){
+  return caps.standalone===true&&!SPM('spm-parent').value.trim();
+}
 function spawnProviderAcceptsResources(caps){
-  return !!(caps&&(caps.resources_required||caps.resources));
+  return !spawnProviderStandalone(caps)&&!!(caps.resources_required||caps.resources);
+}
+function spawnProviderHasFixedEffort(provider,modelId=spmSelectedModel){
+  const levels=provider?.modelEfforts?.[modelId];
+  // An empty list exempts a model only when the provider requires effort.
+  return provider?.capabilities?.effort_required===true&&Array.isArray(levels)&&levels.length===0;
 }
 function spawnProviderDisplayModelLabel(provider,modelId){
   const id=String(modelId||'').trim();
@@ -38890,10 +38920,10 @@ function spawnProviderRequirementsMissing(){
   if(!selected||!selected.available)return 'Choose an available model and Harness';
   const caps=spawnSelectedProviderCapabilities();
   const input=SPM('spm-resources');
-  if(caps.resources_required&&
+  if(caps.resources_required&&spawnProviderAcceptsResources(caps)&&
      !(input&&input.value.split(',').some(item=>item.trim())))
     return 'resources are required for this provider';
-  if(caps.effort_required&&(!spmEffortExplicit||!spmSelectedEffort))
+  if(caps.effort_required&&!spawnProviderHasFixedEffort(provider)&&(!spmEffortExplicit||!spmSelectedEffort))
     return 'select an effort for this provider';
   return '';
 }
@@ -38930,8 +38960,9 @@ function applySpawnProviderCapabilities(provider){
     input.oninput=updateSpawnButton;
   }
   const worktree=SPM('spm-worktree');
+  const requiresWorktree=!!caps.worktree_required&&!spawnProviderStandalone(caps);
   if(worktree){
-    if(caps.worktree_required){
+    if(requiresWorktree){
       if(!spmWorktreeForced)spmWorktreeChoice=worktree.checked;
       spmWorktreeForced=true;
       worktree.checked=true;
@@ -38940,7 +38971,7 @@ function applySpawnProviderCapabilities(provider){
       spmWorktreeForced=false;
       worktree.checked=spmWorktreeChoice;
     }
-    worktree.disabled=!!caps.worktree_required;
+    worktree.disabled=requiresWorktree;
     SPM('spm-wt-base').classList.toggle('on',worktree.checked);
   }
   // Claude in Chrome is a Claude CLI flag; other providers never carry it.
@@ -39168,7 +39199,7 @@ function spawnEffectiveEffort(provider){
 function renderSpawnEfforts(provider){
   const info=spawnEffortInfo(provider),levels=spawnModelEfforts(provider);
   if(!levels.includes(spmSelectedEffort)){spmSelectedEffort='';spmEffortExplicit=false;}
-  SPM('spm-effort-row').hidden=false;
+  SPM('spm-effort-row').hidden=spawnProviderHasFixedEffort(provider);
   SPM('spm-effort-hint').hidden=true;
   EffortSlider.mount(SPM('spm-efforts'),{levels,value:spmEffortExplicit?spmSelectedEffort:null,onChange:value=>{
     spmSelectedEffort=value||'';spmEffortExplicit=value!==null;
@@ -39225,6 +39256,9 @@ async function loadSpawnCatalog(seq){
     selectSpawnName('');
     renderSpawnProviders(providers);
     renderSpawnDirs(catalog.dirs);
+    const computerUse=SPM('spm-computer-use');
+    computerUse.disabled=catalog.computer_use!==true||catalog.capabilities?.tools===false;
+    SPM('spm-computer-use-row').style.display=computerUse.disabled?'none':'grid';
     setSpawnDraftStatus(spmDraftRestored);
     spmReady=true;
     updateSpawnButton();
@@ -39278,6 +39312,9 @@ function openSpawnModal(){
   SPM('spm-role').value='';
   SPM('spm-worktree').checked=false;
   resetSpawnProviderCapabilities();
+  SPM('spm-computer-use').value='';
+  SPM('spm-computer-use').disabled=true;
+  SPM('spm-computer-use-row').style.display='none';
   SPM('spm-wt-base').classList.remove('on');
   SPM('spm-worktree-base').value='';
   spmBusy=false;spmReady=false;spmSelectedName='';
@@ -39340,6 +39377,10 @@ function setSpawnStat(msg,cls){
 
 // worktree チェックで base rev フィールドを expand
 document.addEventListener('change',e=>{
+  if(e.target&&e.target.id==='spm-parent'){
+    applySpawnProviderCapabilities(spmProviders.find(item=>item.id===spmSelectedProvider));
+    updateSpawnButton();
+  }
   if(e.target&&e.target.id==='spm-worktree'){
     SPM('spm-wt-base').classList.toggle('on',e.target.checked);
   }
@@ -39390,11 +39431,14 @@ function buildSpawnPayload(){
     const device=(SPM('spm-chrome-device').value||'').trim();
     if(device)payload.claude_chrome_device=device;
   }
+  const computerUse=SPM('spm-computer-use');
+  if(computerUse&&!computerUse.disabled&&computerUse.value)
+    payload.tools={screen:{access:computerUse.value,server:'orrery-screen'}};
   if(SPM('spm-worktree').checked){
     payload.worktree=true;
     const base=SPM('spm-worktree-base').value.trim();
     if(base)payload.worktree_base=base;
-  }
+  }else if(parent&&spawnProviderAcceptsResources(spawnSelectedProviderCapabilities()))payload.worktree=false;
   return payload;
 }
 
@@ -39416,7 +39460,7 @@ async function submitSpawn(){
   if(!payload.model){setSpawnStat('model is required','err');return;}
   const missing=spawnProviderRequirementsMissing();
   if(missing){setSpawnStat(missing,'err');return;}
-  if(provider&&provider.capabilities&&provider.capabilities.effort_required&&!payload.effort){
+  if(provider&&provider.capabilities&&provider.capabilities.effort_required&&!spawnProviderHasFixedEffort(provider,payload.model)&&!payload.effort){
     setSpawnStat('effort is required for this provider','err');return;
   }
   spmBusy=true;
@@ -39448,6 +39492,7 @@ async function submitSpawn(){
       return;
     }
     const hold=j.wsl_hold;
+    const worktreeNotice=typeof j.worktree_notice==='string'?' · '+j.worktree_notice:'';
     const wslWarning=hold&&hold.ok===false
       ? ' · '+(hold.error||'WSL hold could not be confirmed')+
         ' · '+(hold.hint||'keep an Ubuntu window open until this agent has finished')
@@ -39457,11 +39502,11 @@ async function submitSpawn(){
       const adjusted=j.name_substituted
         ? ' · identity changed from '+(j.requested_name||'?') : '';
       toast(wslWarning?'▸ LAUNCHING · WSL NOT KEPT':j.name_substituted?'▸ LAUNCHING · NAME CHANGED':'▸ LAUNCHING',
-        '> '+(j.child_name||'')+adjusted+' :: registered · waiting for the REPL'+wslWarning,
+        '> '+(j.child_name||'')+adjusted+' :: registered · waiting for the REPL'+worktreeNotice+wslWarning,
         !!wslWarning,wslWarning?10000:undefined);
       updateSpawnButton();
       closeSpawnModal();
-      watchSpawnLaunch(j.child_name,payload.dir,spawnWatchLimitMs(j),wslWarning);
+      watchSpawnLaunch(j.child_name,payload.dir,spawnWatchLimitMs(j),wslWarning,worktreeNotice);
       return;
     }
     clearSpawnTaskDraft(payload.dir);
@@ -39471,7 +39516,7 @@ async function submitSpawn(){
     setSpawnStat('▸ SPAWNED '+(j.child_name||'')+adjusted+
       (j.worktree?' · worktree exp/'+j.child_name:'')+wslWarning,wslWarning?'err':'ok');
     toast(wslWarning?'▸ SPAWNED · WSL NOT KEPT':j.name_substituted?'▸ SPAWNED · NAME CHANGED':'▸ SPAWNED',
-      '> '+(j.child_name||'')+adjusted+' :: tmux session opening'+wslWarning,
+      '> '+(j.child_name||'')+adjusted+' :: tmux session opening'+worktreeNotice+wslWarning,
       !!wslWarning,wslWarning?10000:undefined);
     // 1.2s 余韻を見せてから自動クローズ
     setTimeout(()=>{

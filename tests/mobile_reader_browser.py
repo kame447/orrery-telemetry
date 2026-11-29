@@ -77,8 +77,14 @@ def phone(request):
     snapshot = dict(schema=1, window='day', observed_at=time.time(), sources={k: source for k in ['agents', 'graph', 'mail']}, agents=[agent], period=dict(seconds=86400, activity_unknown=0), graph=dict(nodes=[agent], edges=[], spawn=[], degraded=False, unrepresented_edges=0), timeline=dict(scope='0'*32, mail=[], states=[], events_truncated=False, edges_truncated=False, states_truncated=False))
     events = [dict(id='result', kind='text', role='assistant', text=RESULT, ts='2026-01-01T08:45:00Z'), dict(id='request', kind='text', role='user', text='Please check the large cache once more.', ts='2026-01-01T08:45:30Z'), dict(id='question', kind='text', role='assistant', text='Use the same inputs for the next run?', ts='2026-01-01T08:46:00Z')]
     state = dict(events=events, error=None, preview_error=False, calls=[], get_calls=[], mail=None, draft='', snapshot=snapshot)
-    contract = dict(contract='orrery-mobile-pane-v1', epoch='fixture-epoch')
+    parameters = getattr(request, 'param', (390, 844))
+    session = parameters if isinstance(parameters, dict) else {}
+    state.update(session)
+    if session:
+        agent.update(browser_use=False, computer_use_reason='Screen relay mode could not be verified')
     choice = dict(choice='fixture-choice', name='SampleAgent', pane_label='Window 0 · pane 0', revision='fixture-revision')
+    def terminal_contract():
+        return dict(contract='orrery-mobile-pane-v1', epoch=state.get('terminal_epoch','fixture-epoch'))
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -104,12 +110,27 @@ def phone(request):
             if path in {'/demo-mask.js','/demo-mode.js'} and os.environ.get('ORRERY_DEMO_BRIDGE_ROOT'):
                 filename={'/demo-mask.js':'demo_mask.js','/demo-mode.js':'demo_mode.js'}[path]
                 return self.send((Path(os.environ['ORRERY_DEMO_BRIDGE_ROOT'])/filename).read_bytes(),'text/javascript')
+            if path in {'/mail_graph_effects.js','/mail_graph_effects.css'}:
+                gate=state.get('graph_asset_gate')
+                if gate:
+                    gate.wait(8)
+                    state['graph_asset_completed']=True
+                    return self.send(b'',status=404)
+                root=os.environ.get('ORRERY_GRAPH_EFFECTS_BRIDGE_ROOT')
+                if root:
+                    mime='text/css' if path.endswith('.css') else 'text/javascript'
+                    return self.send((Path(root)/path[1:]).read_bytes(),mime)
+            if path == '/view/message' and parse_qs(urlsplit(self.path).query).get('mode')==['subject']:
+                return self.send(state.get('graph_subject',{}),status=200 if 'graph_subject' in state else 404)
             if path == '/view/message' and state['mail']:
                 return self.send(dict(event=state['mail'], subject='Fixture subject', body=state.get('message_body','Fixture message body'), subject_truncated=False, body_truncated=False))
             if path == '/view/mail' and state['mail']:
                 return self.send(dict(window='day', direction='both', events=[state['mail']], next_cursor=None))
             if path == '/view/history':
                 return self.send(dict(enabled=True))
+            if path == '/view/quotas':
+                payload = state.get('usage')
+                return self.send(payload or {}, status=200 if payload else 503)
             if path == '/view/spawn' and state.get('spawn_catalog'):
                 return self.send(state['spawn_catalog'])
             if path == '/view/snapshot':
@@ -127,13 +148,27 @@ def phone(request):
                 return self.send(dict(ok=True, agent=agent, provider=state.get('provider',''),
                                       limited=False, tail_only=False, **page))
             if path == '/view/terminal':
-                return self.send(dict(contract, api=31, supported='legacy-managed-pane', enabled=True, ack='tmux-command-accepted'))
+                features = {'session_controls':True} if state.get('session') else {}
+                return self.send(dict(terminal_contract(), api=31, supported='legacy-managed-pane',
+                                      enabled=not state.get('read_only'), ack='tmux-command-accepted', **features))
             if path == '/view/conversation/preview':
                 preview=state.get('file_preview',dict(ok=True, kind='text', text='File contents', notice='Current file, not a recorded snapshot.'))
                 if 'thumbnail=1' in self.path and preview.get('kind')=='image':
                     from dashboard.mobile_history import thumbnail_preview
                     preview=thumbnail_preview(preview)
                 return self.send(preview)
+            if path == '/view/conversation/diff':
+                ref = parse_qs(urlsplit(self.path).query).get('ref', [''])[0]
+                diff = state.get('step_diffs', {}).get(ref)
+                if state.get('step_diff_gate'):
+                    state['step_diff_gate'].wait(4)
+                return self.send(diff or dict(ok=False, error='diff_expired'), status=200 if diff else 410)
+            if path == '/view/conversation/detail':
+                ref = parse_qs(urlsplit(self.path).query).get('ref', [''])[0]
+                detail = state.get('step_details', {}).get(ref)
+                if state.get('step_detail_gate'):
+                    state['step_detail_gate'].wait(4)
+                return self.send(detail or dict(ok=False, error='detail_expired'), status=200 if detail else 410)
             if path == '/view/portrait' and state.get('portrait'):
                 return self.send(state['portrait'], 'image/png')
             if path == '/network.css':
@@ -146,14 +181,42 @@ def phone(request):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
             operation = self.path.rsplit('/', 1)[-1]
+            if self.path == '/view/terminal/session':
+                if not state.get('session'):
+                    return self.send(dict(error='input_unavailable'), status=503)
+                state['calls'].append((operation, payload))
+                response = dict(terminal_contract(), ok=True)
+                action = payload['action']
+                if action == 'view':
+                    controls = dict(
+                        computer_use=dict(value=None, action='restart', options=['off', 'view', 'control'],
+                                          reason='', observation='Screen relay mode could not be verified', unavailable={}),
+                        browser_use=dict(value='off', action='restart', options=['off', 'temporary'],
+                                         reason='', observation='', unavailable={'personal':'My Chrome is unavailable'}),
+                    )
+                    return self.send(dict(response, controls=controls, can_exit=True, ticket='a'*32, managed_launch=False))
+                state['gate'].wait(5)
+                if action == 'exit':
+                    return self.send(dict(response, ok=False, error='The session no longer exists'))
+                return self.send(dict(response, result='restarted', warning=''))
             state['calls'].append((operation, payload))
-            selected = next((t for t in state.get('targets', [choice]) if t['choice'] == payload.get('choice')), choice)
+            if self.path == '/view/spawn' and state.get('spawn_receipt'):
+                return self.send(state['spawn_receipt'])
+            contract = terminal_contract()
+            targets = state.get('targets', [choice])
+            selected = next((t for t in targets if t['choice'] == payload.get('choice')), None)
+            if state.get('reject_stale_terminal') and (payload.get('epoch') != contract['epoch']
+                    or operation in {'preview','prepare'} and selected is None):
+                return self.send(dict(error='input_unavailable'),status=503)
+            selected = selected or choice
             if operation == 'targets':
-                targets = state.get('targets', [choice])
                 if state.get('workspace'):
                     targets = [target for target in targets if target['name'] == payload.get('name')]
                 return self.send(dict(contract, targets=targets))
             if operation == 'preview':
+                if state.get('preview_failures',0):
+                    state['preview_failures'] -= 1
+                    return self.send(dict(error='input_unavailable'),status=503)
                 return self.send(dict(contract, target=selected, text=state.get('preview_text', 'Generated terminal tail\nReady.'), max_lines=state.get('preview_lines',120), max_bytes=state.get('preview_bytes',12288), observed_at=time.time()), status=503 if state['preview_error'] else 200)
             if operation == 'image':
                 if payload.get('image') is None:
@@ -194,7 +257,7 @@ def phone(request):
             client.call(method)
         client.call('Network.setCacheDisabled', cacheDisabled=True)
         client.call('Emulation.setFocusEmulationEnabled', enabled=True)
-        width, height = getattr(request, 'param', (390, 844))
+        width, height = (390, 844) if session else parameters
         client.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=2, mobile=True)
         client.call('Page.navigate', url=f'http://127.0.0.1:{server.server_port}/')
 
@@ -211,7 +274,8 @@ def phone(request):
                 time.sleep(.03)
             raise AssertionError(expression + ': ' + str(js("document.querySelector('#terminal-sheet').innerText")))
 
-        wait("typeof OrreryMobileTerminal!=='undefined'&&document.querySelector('body>header>span').textContent==='History · Terminal'")
+        header = 'History enabled' if session.get('read_only') else 'History · Terminal'
+        wait("typeof OrreryMobileTerminal!=='undefined'&&document.querySelector('body>header>span').textContent===" + repr(header))
         js("OrreryMobileTerminal.open('SampleAgent')")
         wait("document.querySelector('[data-id=question]')!==null")
         js('document.fonts.ready')

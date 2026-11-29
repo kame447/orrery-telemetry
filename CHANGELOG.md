@@ -2,13 +2,566 @@
 
 版は日付で付けます（`YYYY.MM.DD`）。同日の追加リリースには `.1` から始まる枝番を付けます（`YYYY.MM.DD.N`）。互換性の約束ではなく、**いつの配布物か**を言えるようにするためのものです。
 
-インストール済みの版は `GET /api/version`、または install root の `VERSION` で確認できます。同じ応答の `api` は日付とは別の、利用者（ORRERY cockpit など）との互換の世代で、利用者が頼る API を足す・意味を変えるときだけ上げ、その版の節に書きます（[docs/api.md](docs/api.md#get-apiversion)）。更新手順は [docs/install.md](docs/install.md) の Upgrade を参照してください。
+インストール済みの版は `GET /api/version`、または install root の `VERSION` で確認できます。同じ応答の `api` は日付とは別の、利用者（ORRERY cockpit など）との互換の世代で、利用者が頼る API を足す・意味を変えるときだけ上げ、その版の節に書きます（[docs/api.md](docs/api.md#get-apiversion)）。更新手順は [docs/install.md](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md) の Upgrade を参照してください。
 
 **この記録は 2026.09.16 から始めます。** それ以前は `VERSION` が `0.9.0` のまま更新されておらず、版から中身を知ることができませんでした。過去 6 週間分を遡って記載することはせず、ここを新しい基点とします。以前の版を使っていた場合も、上書き更新の手順は変わりません。
 
 未リリースの変更は [changelog.d/](changelog.d/) の断片を参照してください。追加・リリースの手順は [CONTRIBUTING.md](CONTRIBUTING.md#changelog-fragments-and-releases) にまとめています。
 
 ---
+
+## 2026.11.29
+
+### Mail スコープの互換準備と保護フォルダ台帳
+
+- Mail の `health_check` が単一スコープ対応と現在の稼働モードを返すようになりました。既存環境は従来の project モードで動き、project の指定がない要求には `MIGRATION_REQUIRED` を返します。
+- `agentstack-protected-roots` で保護フォルダ台帳を確認・編集できます。台帳の設定が編集フックに反映されるのは、単一スコープを有効化する後続の更新からです。
+
+### Claude と Codex の作業中表示を改善
+
+Claude のスピナーが一時的に消えても中断操作が表示されていれば、作業中と表示します。Codex は狭い端末で週次残量や作業ディレクトリの表示が折り返しても、作業中のタイマーを読み取れます。
+
+### dsh のスクロールバーが重なっても Exit を選べるようにする
+
+会話のスクロールバーがコマンド一覧や入力欄の右端に重なっていても、dsh の `/exit` の選択を確認できるようにしました。
+
+### ORRERY の参加状態を共有の指示から誤認しないようにする
+
+Claude Code と Codex の管理ブロックでは、識別情報がない場合と既存登録の紐づけを解決できない場合にフックが表示する文言を、それぞれ条件付きで引用します。
+
+### Antigravity のファイル操作で予約と鍵の保護を適用
+
+Gemini 4 の `write_file` と `edit_file` にも保護対象ファイルの予約確認を適用し、`read_file` からの鍵ファイルの読み取りを拒否します。既存の道具名にも引き続き同じ確認を行います。
+
+### Codex フックのレビュー待ちをインストールと doctor で表示
+
+- ORRERY の Codex フックが変更済みまたは未承認の場合、対象のイベント名と `/hooks` での確認方法を表示します。
+
+### 低速な CI でも fresh 起動試験を安定させる
+
+- 先行プロセスの準備と競合する起動の応答を待ち、低速な runner でも二重起動の拒否を検証します。
+
+## 2026.11.28
+
+### スマホで provider の利用枠を確認
+
+- Mobile Reader のヘッダーに provider ごとの残量を表示します。帯をタップすると観測時刻、各期間の残量、リセットまでの時間を確認できます。取得できない値や古い値は状態を表示します。
+- macOS と WSL2 の relay で利用できます。Demo でも残量・残高を表示し、アカウント名やメールアドレスはスマホに送りません。
+
+### Codex 子の起動・再開で現在のフック承認を引き継ぐ
+
+現在の ORRERY プラグインを本人が承認したと Codex が確認できる場合、新規・再開時にその承認を引き継ぎます。古い親 HOME の承認で上書きされ、レビュー画面に戻ることを防ぎます。
+
+### macOS の同意ダイアログを要求する操作を事前に拒否
+
+tmux 内の Claude Code、dsh、Hermes、Antigravity CLI が、画面収録や Automation の同意を要求するコマンドを実行前に止めます。拒否時は Cua Driver とブラウザ用の経路を案内します。
+
+ORRERY が起動・再開する Codex では、macOS の撮影・Automation・Keychain と WSL の Secret Service を呼ぶ指定コマンドを exec policy で拒否します。このルールには hook の承認操作が要りません。
+
+### 親ありの Antigravity を worktree なしで起動・再開する
+
+- `worktree: false` で指定フォルダーを使い、管理設定は起動ごとの専用ディレクトリから渡します。同じ親・会話・フォルダーで権限を切り替えられます。
+
+### デスクトップ app で cockpit backend を自動更新する
+
+- checkout と稼働中の版が変わると、送信・Exit・権限再開が終わるまで待って backend を更新し、agent の tmux を維持します。成功や失敗を帯で表示し、失敗時は `Restart backend` から現時点の版を起動できます。
+- Windows app から WSL へ渡す起動スクリプトを LF に揃えます。([orrery #291](https://github.com/gyroid-eth/orrery/pull/291))
+
+### 狭い端末でも Hermes と dsh に Mail の通知を送る
+
+- Hermes の入力欄で先頭の記号が隠れても、見えている本文の末尾を照合して送信します。dsh が長文を行数と文字数だけの表示に縮めた場合も、通知係が貼った内容と確認できれば送信します。
+- 狭い Hermes で Exit のコマンド候補を読み取ります。Exit を確認できなかった場合は、今回貼り付けたコマンドが入力欄に残っていると確認できたときだけ消します。
+
+### URL・同時送信・Exit と権限再開の改善
+
+- URL を含む Codex の入力を照合し、幅の狭い端末や Codex の候補・入力記号の違いに対応します。送信と Exit の結果を宛先別に記録します。([orrery #290](https://github.com/gyroid-eth/orrery/pull/290))
+- 大きな worktree の checkout は起動確認と別に待ち、同時起動の失敗詳細を起動ごとに分けます。使用中の名を NEW AGENT の候補から外します。
+- Codex の権限再開では同じ作業フォルダーと元の Git リポジトリの Trust を引き継ぎます。Antigravity は WSL でも画面・ブラウザーの権限を切り替え、管理 MCP の準備を待ってから会話を再開できます。
+- My Chrome の接続可否は DevTools の応答で確かめます。WSL の鍵束ロックや Temporary Chrome に必要なブラウザーも案内します。
+
+## 2026.11.27
+
+### WSL から Windows に届く接続を選ぶ
+
+- 起動画面の Computer use と My Chrome の確認や WSL の維持に使う接続を、Windows のコマンドが応答するものから選びます。新しい接続が使えないときは古い接続も調べ、使っていた接続が壊れたときは選び直します。
+
+### ORRERY から起動する Cua Driver の利用状況送信と自動更新確認を無効にしました
+
+ORRERY の画面操作 relay は、Cua Driver の利用状況送信と自動更新確認を無効にして起動します。Windows で常駐する daemon にも適用するには、その Windows ユーザーで `cua-driver.exe telemetry disable` と `cua-driver.exe config set update_check_enabled false` を実行し、Cua Driver の設定に保存します。
+
+### WSL の Windows drive 上にある指示ファイルの管理ブロックを移行する
+
+DrvFs が Windows の権限から合成したモード表示を区別し、WSL 上で現在の利用者が所有する指示ファイルを確認・更新できるようになりました。更新前に全文をバックアップし、同じファイルに書き込むことで個別の Windows ACL を保持します。読み直して内容が合わない場合はバックアップから復元します。
+
+### 終了操作で選択肢を誤って確定しない
+
+エージェントの入力欄が空であることを確認し、そこに終了コマンドが表示されてから Enter を送ります。選択画面や承認画面が開いていたり、下書きが残っていたりするときは終了を止め、ダッシュボードに理由を表示します。
+
+### WSL の Gemini で My Chrome と Computer use を選べる
+
+WSL で Gemini（Antigravity）を起動するときも、Windows の Chrome を使う My Chrome と、Windows Cua Driver による画面の閲覧・操作を選べます。Mac と WSL の Gemini には、起動時に ORRERY Mail と、選択したブラウザーの MCP ツールの呼び方が伝わります。
+
+Mac と WSL の Gemini は、起動時に選んだ MCP ツールの準備を Antigravity で確認してから、最初のタスクを送ります。
+
+Mac と WSL の NEW AGENT で、My Chrome に接続できないときは起動前に理由と準備手順を表示します。Chrome の停止やリモートデバッグの不通を確認できたときは、一時ブラウザーまたは Off が初期値になります。Telemetry API 58 の起動カタログに My Chrome の状態を追加しました。
+
+WSL の一時ブラウザーは、WSL 内で Google Chrome または Chromium と Node.js を使えるときに選べます。
+
+### 通知の送信後に入力欄が空になったことを確認する
+
+Enter や Tab の直後に一瞬だけ空欄が見えても、通知がまだ入力欄に残っていれば送信済みにはしません。同じ入力欄が空の状態を保ったことを確認してから送信済みとします。
+
+### 手動で送った通知の貼り直しを防ぐ
+
+一度貼り付けを始めた通知は、同じ下書きが端末に残っている場合にだけ再試行します。下書きが消えたあとに送信を確認できないときは、貼り直さず Mail の遅延表示に出します。既読や確認応答で、その通知の待ち状態を解消できます。
+
+### Antigravity の折りたたまれた長い通知を送信する
+
+Antigravity が長い通知を `[Pasted text #N M chars]` と表示したとき、通知係が貼り付けた通知全体の文字数を照合して送信します。同じ下書きが残った場合は、貼り直さず再試行します。
+
+複数行を `[Pasted text #N +L lines]` と表示する場合は、貼り付けた行数を照合します。
+
+### 委任時の Haiku 選択と返信後の待機
+
+- Claude Code のカタログで表示名が省略されていても、メインのモデル ID から `haiku` を解決します。
+- 子への依頼と共通の指示に、結果や質問を送ったらセッションを開いたままターンを終え、Mail の通知を待つ手順を明記しました。
+- Claude Code の起動時に指示ファイルの移行を案内するときは、対象ファイル、警告の種類、確認手順を表示します。
+
+### My Chrome の接続確認に応じて起動時の設定を選ぶ
+
+Chrome の接続を確認できない間は、NEW AGENT の初期値を一時ブラウザー、利用できなければ Off にします。確認できたときは My Chrome が初期値になり、利用者が選んだ設定は診断の更新後も保持します。
+
+WSL での診断失敗は、PowerShell の起動失敗、タイムアウト、終了コード、interop ソケットの状態をログで確認できます。
+
+### Codex の長い ORRERY Mail 通知
+
+Codex が長い貼り付けを `[Pasted Content N chars]` に縮めたときも、通知係が入れた下書きなら送信できます。作業中にキューの案内が出ていれば Tab でキューへ入れ、入力欄が空になったことを確認します。残った通知は、同じ通知の再試行で送り直せます。
+
+### 入力欄で止まった通知を dashboard に表示する
+
+端末の入力欄への通知が3分以上止まったら、dashboard の Mail 表示が遅延を知らせます。表示にカーソルを合わせると、確認が必要な宛先を見られます。
+
+### 子 agent の sandbox を既定でオフに
+
+更新後に新しく起動・再開する親付きの子は、既定で provider の sandbox を使わず、OS ユーザーの権限でコマンドを実行します。sandbox を使うには installer に `--child-sandbox on` を渡します。Hermes で隔離を使うには、Hermes 側で隔離型の terminal backend を設定します。Codex の一時 Chrome は、既定の承認方針でも選択したブラウザーの既知の道具を使えます。
+
+### すべての子 agent の指示に、道具に拒否された場合の対応を記載
+
+MCP の道具に拒否されたら、作業を止めて理由を報告します。別の道具やシェルで同じ操作を実行したり、権限設定を変えたりしないよう、Claude Code、Codex、dsh、Hermes、Antigravity の子に共通の指示を渡します。
+
+### Claude in Chrome の起動時の質問
+
+- Claude の子が Chrome 拡張機能について一度だけ尋ねる画面を開いた場合は、セッションを残して cockpit の「need you」に表示します。端末で利用者が答えると、Claude が起動時に渡された依頼を続けます。
+
+### Hermes と Antigravity の長い ORRERY Mail 通知
+
+- 従来の Hermes CLI で通知の先頭がスクロールして隠れたときも、入力欄の末尾と送信する通知が一致すれば Enter まで進めます。
+- Antigravity CLI の入力欄で `↑ N more lines` が表示されたときも同じ照合を行います。WSL で起動用シェルを経由しているネイティブの `agy` も検出し、複数行の通知を送れます。
+
+### Claude の子のブラウザーの既定を、その機械のブラウザーにする
+
+Claude の「My Chrome」はアカウントでつながるので、ほかの機械の Chrome も見えていました。device を指定しないときは、子が動いている機械と同じ OS のブラウザーがちょうど 1 つなら、それを使います。0 件か 2 件以上のときだけ親に聞きます。device を指定したときは、これまでどおりそれを使います。
+
+### WSL からの複数行の送信
+
+- tmux の貼り付けモードを取得できない場合でも、前面の agent CLI を確認できれば、起動用 shell の下にいる agent へ複数行のメッセージを送れます。shell だけの pane では複数行を拒否します。
+
+### tmux を起こし直したあと、古い pane の名前の記録で子が止まるのを直す
+
+tmux の server を起こし直すと pane の番号が使い回され、前にいた別の agent の名前の記録が残っていると、新しい子の操作が「agent の名乗りが食い違う」として全部止まっていました。記録を tmux の server と照合し、起こし直す前の記録は使わずに片付けるようにしました。今動いている server の中での本当の食い違いは、これまでどおり止めます。
+
+### WSL でも Gemini を対話で起動し、一時ブラウザーを選べる
+
+WSL（Linux）でも、Gemini（Antigravity）を親なし・親ありとも Mac と同じ対話の session で起動するようにしました。これまでは親なしの起動が断られ、親ありの子は 1 回答えると終わっていました。一時ブラウザーの判定で使う Node の見つけ方も共通にし、dashboard の PATH に node が無くても、dsh 用の Node や nvm の Node を使います。WSL の Codex でも一時ブラウザーを選べるようになります。
+
+### provider CLI の導入案内
+
+- NEW AGENT の起動カタログに Claude Code・Codex・Antigravity の CLI の準備状況を載せます。起動口で CLI が見つからないときは、対応する導入ガイドを表示します。
+- `agentstack-gemini-setup --check` は、ORRERY Mail の設定が必要なときに確認用と適用用のコマンドを表示します。
+
+### 起こし直したあとも Computer use の Off を名簿に表示
+
+Computer use を Off にして agent を起こし直すと、名簿の `computer_use` が `off` ではなく空になり、cockpit の札がどれも選ばれていない表示になっていました。Off の選択を保存し、名簿と札に `off` を返すようにしました。画面操作の道具を渡さない動きは変わりません。古い版で Off にした agent は、この版で Off を選び直して起こし直した時点から表示が直ります。
+
+### 試験用fresh Mailへ固定宛先の追加指示を送る任意MCPアダプター
+
+[第2段階のfresh送信アダプター](integrations/chatgpt_mcp/FRESH_MESSAGES.md)を追加しました。既定OFFで、運用者が準備した保護clientと最大16件の宛先に固定し、全文preview・digest・永続claimを通して送信します。保存した受領だけをstatusで読み、不明な結果を再送しません。送信権の事前委任、Tunnel共有範囲、無効時の確認と証拠保全を日本語・英語で説明しています。
+
+本番fresh切替の受入前は試験用instance限定です。従来の読み取り入口、通常installer・daemon・UIは維持し、常駐化・spawn・資格移行を含みません。Dashboard API世代とMail公開APIの変更はありません。
+
+### fresh Mail の送信結果を再取得するときに保存内容を照合
+
+同じ request ID の送信を明示的に再実行したとき、以前の受領結果を返す前に、保存された件名・本文・重要度・ACK 要求・topic と元の送信内容を照合します。内容が異なる場合は `RESULT_CONTENT_MISMATCH`、保存された thread と受領結果が異なる場合は `RESULT_REFERENCE_MISSING` で拒否し、既存のメッセージや受領結果を保持します。正しい保存内容では同じ受領結果を返し、重複配送しません。
+
+既存の request ID・intent hash・受領形式と、受信者の退役後にも過去の受領結果を取得できる動作を維持します。既定値を含む送信を対象とし、返信の継承規則、legacy 運用、本番切替、Dashboard API 世代は変更しません。
+
+### 最終活動時刻に会話記録の更新を反映（API 57）
+
+稼働中の tmux agent は、tmux・Mail・紐づけ済みの会話記録のうち最も新しい時刻を最終活動として表示します。Claude・Codex・dsh・Antigravity は履歴ファイルの更新時刻、Hermes は該当する会話の最後のメッセージ時刻を使います。会話記録が無い場合は、従来どおり tmux と Mail の活動時刻を表示します。
+
+### 利用者向けの文書を ORRERY の cockpit に集約
+
+導入・日常の操作・接続先のガイドを ORRERY の日英の文書にまとめました。Telemetry には API・設計などを残し、旧ガイドの URL から移動先を開けます。
+
+### 通常の更新で動作中の常駐を起動し直す
+
+ファイルを更新した後、動作中のスマホ用 relay と Codex App Bridge を起動し直して、新しい画面と同じ版で動かします。対象は、macOS で ORRERY が管理する launchd のジョブと、WSL で有効かつ動作中の systemd ユーザーサービスです。
+
+### 行末に付く Codex のスクロール印を Mail の再試行で認識
+
+空白の数に頼らず、行末の位置と文字の装飾からスクロール印を見分けます。本文の矢印はそのまま扱い、下端に下向きのスクロール印がある間は送信を待ちます。
+
+### Reader の説明と cockpit へのリンクを更新
+
+スマホと Antigravity の日英ガイドを、Reader で agent の作業を把握する手順に合わせました。cockpit のガイドへのリンクと共有の画面画像も更新しました。
+
+### ORRERY を起こし直しても待機中の Claude を正しく表示
+
+Claude の完了行とその下のヒントを、作業中の表示と区別します。dsh と Hermes の状態を読むときは、tmux のセッション名を完全一致で選びます。
+
+### 共通 installer に Gemini の連携を同梱
+
+通常の `install.sh` で Gemini の連携ファイルを導入・更新し、所有記録に追加します。Antigravity CLI の導入・サインインと、手動起動で使う Mail MCP の承認は利用者が行います。
+
+### Reader の画像を読む段からプレビューを開く
+
+スマホの Reader で、画像を読む作業の段をタップすると、ファイル chip と同じプレビューを開きます。API 56 は Antigravity の確認済みの作業フォルダを履歴の binding に加え、画像の相対 path を解決できるようにします。画像は閲覧時点の内容です。
+
+### 文書だけの PR は Ubuntu で文書の検査を実行
+
+README、文書の画像、変更履歴などだけを変えた PR は、文書の整合性・変更履歴・公開前の識別子検査を実行します。コードや実行時に読む指示を含む PR と master への push では全試験を実行します。
+
+### Gemini の初回導入を README から案内
+
+Gemini を Claude Code・Codex・DeepSeek・Local と並べ、Antigravity CLI の設定から NEW AGENT での起動までを日英の README からたどれるようにしました。
+
+### Codex のスクロール印に空白が一つでも Mail を送信
+
+下書きがスクロールしたとき、印の直前の空白が一つでもスクロール印として扱います。通知の再試行では見えている末尾を照合してから送信します。
+
+### Gemini の全モデルと対応する effort を起動欄に表示
+
+`agy models` が返すモデルと effort を組み合わせて選べます。固定の effort は選んだ値を渡し、effort を持たないモデルは指定を省いて起動します。
+
+### 長い Mail の通知を入力欄がスクロールした後も送信
+
+通知の再試行時に、画面に残った下書きの末尾を照合します。同じ Mail の末尾と確認できたら Enter を送り、表示から消えた先頭が原因で通知が止まるのを防ぎます。
+
+### Mail 通知に本文を2000字まで表示
+
+legacy の通知も proxy と同じく本文を2000字まで表示します。上限を超えた通知には、本文の続きがあることを示します。埋め込みタスクでの子の起動時には、登録と受信箱の確認が不要で、後から届いた通知の本文を読むときに `fetch_inbox` を使えることを明示します。
+
+### Agent の権限の状態と変更できる条件を分けて表示
+
+旧運用の agent 一覧に Computer use と Browser の状態・根拠・変更可否・理由を追加しました。生成された Claude Code／Codex CLI では、Browser の Off・Temporary Chrome・My Chrome を選び、確認のうえで同じ会話を再開できます。Telemetry API 世代を 54 に上げました。
+
+生成された dsh／Hermes でも、親の有無にかかわらず左ペインから切り替え、同じ会話を再開できます。
+
+macOS の管理起動による Antigravity CLI にも同じ切り替えと再開を追加しました。変更できない項目には理由を表示します。
+
+道具の選択を省略した生成済みの Codex CLI は、保存済みの既定プロファイルを引き継いで変更できます。親なしの Claude Code／Codex CLI／Antigravity CLI は、本人の会話を確認できれば、承認後に管理起動へ移行して権限を変えられます。Telemetry API 世代を 55 に上げました。
+
+照合済みの Codex CLI の会話 ID を権限の切り替えに使います。Claude Channels と常駐エージェントは再起動による切り替えの対象外になり、直接起動したエージェントの保存設定が期限切れの場合はその理由を表示します。
+
+### スマホのライトテーマを cockpit と同じ配色に
+
+温かい乳白色と ORRERY のオレンジを使い、入力したときに送信ボタンの矢印と縁をオレンジで示します。
+
+### スマホで Antigravity の道具の段とファイルの札を表示
+
+スマホの Reader の段表示を五つのハーネスに広げ、Antigravity の `show_files` で示したファイルを札から開けるようにしました。
+
+### Antigravity の context window を一覧に表示
+
+管理された対話型 Antigravity の statusLine から context window の使用率を取得し、cockpit とスマホの一覧にバーを表示します。親なしの起動と委任した子の両方に対応します。
+
+### Hermes の質問にスマホの Reader から回答
+
+狭い画面の Hermes が出す質問も答え待ちとして表示し、親への通知の対象にします。スマホの Reader では、選択肢と Other から回答できます。
+
+### スマホの入力欄に任意の形式のファイルを添付
+
+画像の上限は 10 MiB で、その他のファイルは 50 MiB まで送れます。上限を超えたときは理由を表示します。
+
+### Inkling のモデルに作者のロゴを表示
+
+DECK、NETWORK、スマホの Reader で、Inkling のモデルに Thinking Machines Lab のロゴを表示します。
+
+### ORRERY Mail に直接つないだセッションでファイルを表示
+
+Claude Code の bot など、loopback の ORRERY Mail に直接つなぐセッションでも `show_files` を使えます。作業フォルダーの外にあるテキストや画像も、絶対パスを明示すれば cockpit とスマホで preview できます。ツールは読み取れる通常ファイルを `present` に入れ、読み取り権限がない場合は理由を返します。
+
+### 幅の狭い Hermes と dsh にも通知と送信が入る
+
+枠の下の線が無い幅の狭い Hermes で、待機中の薄い案内を打ちかけの文と読まず、ORRERY Mail の通知を貼れるようになりました。考え中と道具の実行中は作業中として通知を待ちます。cockpit から複数の agent に同時に送ったときも、幅の狭い dsh と Hermes に届き、受領を確かめられます。
+
+### スマホの Reader 上部で agent 名と権限を読みやすく
+
+DEMO の札を上部の帯の下へ移し、操作ボタンの見た目を小さくしました。押せる範囲を保ちながら、狭い画面で agent 名と権限が収まる幅を広げました。
+
+### 利用ガイドの主な操作画面を更新
+
+DECK、NETWORK、スマホ、Antigravity 起動などの画像と日英の代替テキストを更新しました。`scripts/refresh-docs-media.py` で demo のデータを使って撮り直せます。
+
+### スマホの Reader で Markdown ファイルをプレビュー
+
+ファイルの札から開いた Markdown を見出し、リスト、コード、リンク、表として表示します。幅の広い表は横にスクロールできます。原文表示に切り替え、編集した内容をダウンロードできます。
+
+### 初回導入で詰まる所を直す
+
+Hermes を使うときは、始める前に xz と libatomic を調べ、足りなければ入れる command を 1 行で示して止まるようにしました。
+lsof が無い環境でも、自分の dashboard が持つ port を「使用中」と取り違えなくなりました。
+Hermes の初回取得は固定 commit だけを浅く取り、進み具合を逐次表示します。
+selftest と doctor は、共通部分の合否と Claude の MCP 登録の未承認を分けて示します。
+ChatGPT MCP の既定 port を 8792 にして、cockpit の 8791 と分けました。
+`--dry-run` が HOME に .pyc を書かなくなりました。
+
+### README と導入ガイドから初回設定をたどりやすく
+
+日英の README と導入ガイドに OS ごとの前提、導入の確認方法、追加機能の入口をまとめました。画面操作の権限、親なしの Antigravity、ChatGPT MCP の既定ポートも現在の動作に合わせました。
+
+### Antigravity で ORRERY Mail の道具を起動時から利用
+
+管理された親なし起動と委任起動の Antigravity で、ORRERY が設定した Mail proxy の `whois` などを起動時から使えます。利用者が Ask や Deny にした道具には、その設定を適用します。
+
+### 人の操作を待っている子を親に知らせる
+
+- Claude、Codex CLI、dsh、Hermes、Antigravity の tmux 子が承認・ログイン・同意・モデル選択などの対応画面で20秒以上待つと、legacy dashboard が ORRERY Mail で親に1回知らせます。Codex のフォルダー信頼と更新の確認、Antigravity の MCP 承認も対象です。
+
+### 画面を切り替える slash command の受領を確認
+
+Enter の後に `/help` や `/model` などの画面が開いたときは、command が受け付けられたと判定します。作業中の Hermes には、通知係が通常文を挿入せず待機します。
+
+### Claude Code の引数案内を slash command の本文と区別
+
+末尾に空白がある slash command で、Claude Code が表示する薄い引数案内を送信確認の対象から外します。Mail の通知係もこの判定を使います。
+
+### すべての harness で、通知と slash command を確かめて送る
+
+Claude Code・Codex・dsh・Hermes・Antigravity のそれぞれの入力欄と候補欄を読み、選ばれた候補が送った command と一致したときだけ Enter を送ります。これまで dsh と Hermes では `/log` を送ると `/login` が、Antigravity では `/logout` が選ばれたまま Enter を送ることがありました。
+dsh の入力欄は長い文の先頭を隠すため、通知を貼っても Enter を送らず入力欄に残っていました。見えている末尾が貼った通知と一致すれば送ります。Hermes が送信の直後に描く表示も読み、受領を確かめます。
+
+### slash command の候補欄が出ないときは、そのまま送る
+
+Claude Code が作業中などで `/` の候補欄を出さないと、選ばれた候補を確かめられないとして Enter を送らず、入力欄に command が残っていました。候補欄が出ないままで、入力欄の文が送った command と完全に一致すれば送ります。候補が違うとき・読めないときは、これまでどおり送りません。
+
+### Antigravity とほかのハーネスの道具選択を共通化
+
+- macOS の NEW AGENT で Claude Code、Codex CLI、dsh、Hermes、Antigravity の画面を Off／View／Control から選べます。親なしの Antigravity でも利用できるブラウザのモードを選べます。
+- Cockpit とスマホで Antigravity に渡した画面・ブラウザの設定を表示します。設定を確認できないときは Unknown と理由が出ます。
+- Antigravity の管理された対話セッションでは、選んだ画面の段に含まれる道具を起動時に許可します。
+- Dashboard API 53 は `computer_modes` と Antigravity の権限表示を追加します。
+
+### macOS の NEW AGENT から親なしで Antigravity を起動
+
+Cockpit とスマホから、Git を使っていないフォルダでも親なしの Antigravity を開けます。最初の入力は一度だけ CLI に渡り、起動後は Mail、Reader、Resume が使えます。ORRERY の Mail と hook の設定は起動ごとの専用ディレクトリに置き、終了時に片付けます。Telemetry API 50 は macOS の Antigravity に `capabilities.standalone: true` を返します。
+
+### 起動記録のないエージェントの画面操作・ブラウザーの状態を表示
+
+稼働中の Claude Code／Codex CLI は、起動記録がなくても認識できたローカルの道具と起動フラグを Cockpit とスマホの Reader に表示します。プロセスの引数や画面 relay のモードを確認できない場合は、Unknown とその理由を表示します。
+
+API 52 の `/api/agents` に `permission_source`、`computer_use_reason`、`browser_use_reason` を追加しました。詳しくは [API の権限表示](docs/api.md#get-apiagents) を参照してください。
+
+### 承認待ちの agent に「!」を出す（長い確認でも）
+
+Claude Code の承認の画面が長く、選択肢の下に「↑ N more lines」が出ると、dashboard が承認待ちと判定できず、ORRERY に「!」が出ていませんでした。dashboard の判定を `terminal_state` の判定と共有し、スクロールの印があっても承認待ちとして扱います。通常の権限の確認・hook の確認・MCP の確認で確かめています。
+
+### DeepSeek・Local の dsh の子も Claude の子と同じ利用者の skill を使う
+
+dsh の子は、Claude の子が読む利用者の skill（`$CLAUDE_CONFIG_DIR/skills`、未設定なら `~/.claude/skills`）も読むようになった。dsh が有効と認めた同名の利用者 skill が製品 skill より優先される。利用者の skill の directory が無い環境は従来どおり。Hermes の子は従来どおり製品の skill を使う。詳しくは [launcher の追加 harness](https://github.com/gyroid-eth/orrery/blob/master/docs/launchers.md#標準-spawn-の追加-harnessopt-in) を参照。
+
+- dsh-tui では skill の探索を agent preset が持つので、起動計画の環境に `DSH_AGENTS_HOME`（Claude の設定 dir）を渡す。dsh が認識する frontmatter の名前で一致した製品 skill の link だけを外す。利用者の設定や skill は書き換えない。
+- 起動と再開のたびに読み直すので、`CLAUDE_CONFIG_DIR` の変更や利用者の skill の追加・削除が次の起動に反映される。
+- 利用者の skill の directory が解決できないか、検査中に消失・変更したり読み取りに失敗したりしたときは、製品の skill だけで起動し、理由を子の `personal-skills.json` に残す。dsh は一つでも読めない skill があると、製品の skill ごと一覧を失うため。
+- `DSH_AGENTS_HOME` を変えるので、dsh 既定の `~/.agents` は読まれなくなる。
+- 製品の `/log` は、Obsidian モードの条件を満たさないとき、どの条件が欠けているかを確かめて名指すようにした。
+
+### NEW AGENT の task Mail の写しで、親自身に通知を出さない
+
+dashboard から Claude・Codex の子を起こすとき、親への task Mail の写しを CC から BCC に変えた。写しは親の inbox に残るが、ORRERY Mail は BCC に通知を出さないので、親が自分の依頼の通知で起こされない。これまでは、子の完了報告より先にこの長い通知が親の入力欄に入っていた。
+
+### Mail の通知係が待ち続ける理由をログに表示
+
+同じ通知を三度待ったときと、待機理由が変わったときに、宛先、メッセージ ID、理由をログに記録します。入力欄や slash command の候補を確認していることが分かります。
+
+### Antigravity の NEW AGENT で xhigh を選べるように
+
+カタログに `-xhigh` のモデル ID がある系統では、effort の選択肢に `xhigh` が加わります。選んだ段に対応するモデル ID と effort で Antigravity を起動します。effort の付かないモデル ID は従来どおり `low`、`medium`、`high` だけを受け付けます。CLI の launcher（`spawn_gemini_child.sh`、`agent-start-gemini`）は `low`、`medium`、`high` のままです。
+
+### 長い通知で Claude Code の入力欄がスクロールしても送る
+
+Mail の通知が長く、Claude Code の入力欄が中でスクロールして上の枠が「↑ N more」になったときも、見えている末尾が送った文の末尾と一致すれば Enter を送ります。これまでは入力欄を見つけられず、通知が入力欄に残っていました。
+
+### 端末のスラッシュコマンドを確認して送信
+
+Claude Code と Codex の入力欄で候補が開いたときは、選択中の名前と貼り付けたコマンドが一致した場合に Enter を送るようにしました。幅の狭い画面で候補の説明が折り返されても、選択中の名前を読み取ります。
+Claude Code が作業中に通常の入力を受け付けたときも、名前付きの入力枠とキューの案内を読み取り、受領を確認します。
+作業を終えた Claude Code が次の入力の候補を薄い字で出しているときは、入力欄を空として扱います。
+Antigravity の待機画面で、下段にモードが無くモデル名と effort だけが出ているときも、入力待ちと判定します。
+
+### CI の試験とファイル予約を安定化
+
+- macOS の CI で、daemon の相手確認、退役済みエージェントの名簿、Hermes の終了を確認する試験を安定化しました。
+- Windows の子ランチャーは、非公開ディレクトリを作る際のユーザー SID を `whoami.exe` で取得します。
+- glob 予約は、件数と処理スレッドの CPU 時間で探索量を制限します。OS による実行待ちだけで `GLOB_SCOPE_UNKNOWN` にならなくなりました。
+
+### PR の試験の待ちを短くしました
+
+- PR では macOS の試験を Python 3.12 だけで回します。3.11 と 3.14 は、master に入った後に回します。macOS の試験は同時に少ししか回せず、1 本に約 1 時間かかるため、PR ごとに 3 本回すと待ちが数時間になっていました。
+
+### スマホの Reader で、長い返事もおよそ 1 秒で出しきります
+
+1 語ずつ読む順に出す動きが、1 コマに 1 語ずつしか出さず、長い日本語の返事では数秒かかっていました。その時点で出すべき語をまとめて出し、長い返事でもおよそ 1 秒で出しきります。
+
+### スマホの Reader で返事に書かれた画像パスを開く
+
+agent の返事に画像の絶対パスが単独の行で書かれていると、その行をタップしてプレビューを開けます。更新した cockpit が画像の参照を発行し、スマホはタップしたときにその参照で画像を取得します。
+
+### New Agent のブラウザモード
+
+Browser アイコンから Off、Temporary Chrome、My Chrome を選べます。対応する場合の既定は My Chrome です。Temporary Chrome は子専用の一時プロファイルを使います。Chrome が接続許可を求める場合は Mac で応答するとブラウザ操作が進みます。API 49 で `browser_modes` と `tools.browser_mode` を追加しました。
+
+### スマホの New agent で Local の起動設定と失敗理由を表示
+
+スマホで dsh・Hermes を選ぶと、選択したフォルダで利用できる場合に Browser が表示されます。起動に失敗すると次の操作を英語で案内します。API 49 の `GET /api/spawn-names` に `native_browser_dirs` を追加しました。
+
+dsh・Hermes で Chrome DevTools を明示して選ぶと、Codex と同じブラウザ設定を使えます。
+
+Browser を Off にしても標準の起動設定とハーネス内蔵の道具を保ちます。API 49 の `tools.browser_off` でブラウザ連携だけを外し、`supports_browser_off` で対応を確認できます。
+
+### スマホの Reader で Bash・Shell の記録を開く
+
+Claude Code の Bash と Codex の Shell を押すと、記録されたコマンドと出力が段のすぐ下に開きます。失敗したコマンドは分かっている終了コードを一覧に出します。コマンドと出力は押した操作分だけ取得し、Demo mode では既存の伏せ方を適用します。
+
+### スマホの Graph で親子線と重なる Mail 線をタップできる
+
+親子線が同じ場所にあっても、Mail の線をタップするとその 2 体間の一覧が開きます。
+
+### スマホの入力欄の送り先表示を簡素化
+
+送り先は Reader の見出しの肖像と名前で確認できます。legacy 接続で同じ agent に複数の tmux pane がある場合は、引き続き宛先の pane を選べます。
+
+### スマホの端末プレビューの再接続
+
+端末プレビューが一度途切れても、最後に確認した表示を残し、入力を続けられます。失敗が続いたときは自動で再接続し、同じ pane を確認してから入力を再開します。
+
+### スマホの Reader で編集の差分を表示
+
+Claude Code と Codex の作業の段に追加・削除の行数を表示します。Edit や Write を押すと、その操作の記録だけを取得し、直下に差分を開きます。Demo mode では差分も既存の規則で伏せます。
+
+### スマホの Reader と NEW AGENT の更新を統合
+
+送信直後の表示に添付の縮小図とファイルの札を出し、引用付きの返信は記録が届いても同じ形で表示します。作業の段と、プロバイダー別にモデルを探せる NEW AGENT の画面も同じ更新に入りました。
+
+### スマホの ORRERY をコンピューター名で見分けられるようにした
+
+Tailscale Serve のアドレスからコンピューター名を取り、インストール時のアプリ名とブラウザーのタイトルに `ORRERY · コンピューター名` と表示します。ホーム画面用の短い名前には、コンピューター名を最大 12 文字で表示します。
+
+### WSL2でスマホのReaderを使う
+
+CockpitのPhone accessでWSL2のリレーをsystemd user unitとして管理できます。WSL内にTailscaleがない場合はWindows側を使います。TelemetryのSettingsでHTTPS 9443のServeを追加・削除する前に対象を表示し、確認ボタンで確定します。
+
+### スマホの NEW AGENT にデスクトップと同じモデル選択
+
+プロバイダーのアイコンを選び、そのモデル一覧を検索できます。Local のモデルは接続先を見分けられます。モデルを選ぶと、使えるハーネスと Effort が更新されます。
+
+### スマホの Reader に送信・Mail・返信の動き
+
+送信した発言は引用付きでもすぐ Reader に表示し、同じ発言が履歴に届くと引き継ぎます。新着 Mail は差出人から宛先へ、長い返信は段落・箇条書き・表も画面上の読む順に一語ずつ表示します。視差効果を減らす設定では静止表示になります。
+
+### スマホから送った参照付き返信をカードで表示
+
+スマホの1行形式で記録された参照付き返信を Reader の参照カードで表示します。新しい返信では、引用の改行や空白を選択どおりに保ちます。
+
+### スマホの NEW AGENT に Antigravity のモデルを表示
+
+スマホのモデル一覧に、デスクトップのカタログから届いた Antigravity（Gemini）を表示します。モデルを選ぶと、起動に親エージェントと予約対象の指定が必要だと分かります。
+
+### スマホの Reader が送信した添付を表示
+
+会話に記録された添付を縮小図とファイルの札で表示します。送信直後の控えにも、選んだ画像の縮小図とファイル名が出ます。対応する Cockpit では、スマホで選んだ元のファイル名も保存します。
+
+### スマホの Reader で作業の段をインライン表示
+
+作業中はツール呼び出しを `Working…` の段の中で数えます。完了後は `N tool calls` と所要時間になり、タップで内訳を開けます。作業の段はデスクトップと同じ枠のない表示です。
+
+### Codex の子が起動元の ORRERY 設定を使う
+
+新規起動と再開では、ログインシェルの初期化後に子の runtime・project key・ORRERY Mail の URL を再設定します。別 install の設定を `~/.zshenv` で読み込む環境でも、子は起動元の ORRERY に接続します。
+
+### NEW AGENT の起動通知と後片付けを修正
+
+- Claude Code が「Claude in Chrome」などの起動時の通知を表示すると、NEW AGENT は Enter／Esc の案内から通知を検出し、見出しと端末での再起動手順を表示します。キー操作は利用者が行います。
+- 起動失敗の後片付け中に tmux セッションが消えた場合も、dashboard は起動の結果を返します。セッションの不在を確認できた場合は、残りの後片付けを続けます。
+
+### スマホの Demo mode でも返事を順に表示
+
+スマホの Reader でも、Demo mode の返事が一語ずつ現れます。名前、URL、ファイルパスは、表示する語に分ける前に伏せ字にします。
+
+### Antigravity の子が対話画面で動き、報告の後も Mail で次の仕事を受けられます
+
+- macOS の Antigravity の子が対話画面で動き、報告後も Mail で追加の指示を受けられます。
+- 子の worktree だけを起動時に信頼し、編集前に予約を確認します。履歴を照合できる子は同じ会話に戻れます。
+
+### Mail 通知と Cockpit の発言の混在を防止
+
+Mail watcher と Cockpit は pane ごとのロックを共有し、貼り付けた文が入力欄に表示されてから Enter を送ります。入力欄が埋まっている場合は自動送信を見送ります。
+
+### Antigravity の対話型 Reader
+
+管理された対話型 Antigravity の発言とツール記録を Desktop・スマホの Reader で読めます。compact の記録を **Context compacted** として表示します。公式フックによる会話の対応付けは API 48 です。
+
+### スマホの Reader にコンテキスト圧縮の進行と完了を表示
+
+- Claude Code・Codex CLI・dsh・Hermes の圧縮中は **Compacting context…** と観測できた経過時間を表示し、完了記録は **Context compacted** の 1 行で表示します。Claude Code の重複する圧縮コマンドと完了出力は畳み、ローカルコマンド出力の色制御文字は取り除きます。
+- API 47 の旧運用の `/api/agents` とスマホ用 snapshot に任意の `reader_phase` と `reader_phase_elapsed` を追加しました。
+
+### Mac の子の Computer use を Cua Driver に統一
+
+- NEW AGENT、`/api/spawn`、`--tools` の macOS の画面操作で、Claude Code、Codex CLI、dsh、Hermes、Antigravity CLI は既存の `orrery-screen` を使います。起動ごとの Off／View／Control と呼び出し履歴を引き継ぎます。
+- 生成する Codex CLI のホームでは、同梱の GUI 操作経路を外します。Hermes の子は組み込みの Cua Driver toolset と relay の同時読み込みを避けます。
+
+### Antigravity のモデル検出と導入手順を修正
+
+Dashboard のサービス PATH に `~/.local/bin` がなくても、標準の場所に入れた `agy` からモデル一覧を取得します。`agent-start-gemini` は管理された Mail MCP 定義が見つからないときに設定手順を案内します。導入ガイドには、利用枠の有効化、権限モード、公式インストーラーが行うシェル設定の変更を追記しました。
+
+### スマホの Reader から返信の引用元へ移動
+
+返信の上に肖像と引用の書き出しを1行で表示します。押すと同じ会話の引用元へ移動し、必要に応じて古い履歴も読み込みます。人の発言は デスクトップの Reader と同じ右寄せのアンバーの帯と Plex Sans で表示します。
+
+### 親なしで生成した agent の権限を切り替えて再開
+
+- API 46 では、起動時に道具の選択を保存した親なしの Claude Code／Codex CLI でも、元の会話で Computer use または Browser use を変更できます。
+- 稼働中は停止前に会話・登録・起動経路と変更後の構成を確かめます。保存設定がない場合などは、一覧に切り替えができない理由を返します。
+
+### 中継で起動した Cua Driver を名簿の詳細に表示
+
+中継コマンドの末尾が標準の `cua-driver mcp` で、ツールのフィルターや `CUA_DRIVER_` の環境変数がない場合も、名簿の詳細の Computer use に `Control` を表示します。
+
+### スマホの Reader で Markdown 画像を表示
+
+発言や記録された Mail の本文に貼られたローカル画像は、cockpit が付けた参照でプレビューし、タップで拡大できます。画像を取得できない場合は説明とパスを表示します。外部の画像はリンクで開けます。
+
+### Mail 本文の Markdown 表示
+
+スマホの Reader と Mail 詳細、PC の二者間 Mail で、本文の表、箇条書き、見出し、強調、コード、リンクを表示します。横長の表は本文の中で横スクロールでき、HTML は文字として表示します。
+
+### 停止済みの子の権限を一つずつ変更して再開できます
+
+Dashboard API 世代 45 の `/api/jump` に `permission` を追加しました。停止と会話の一致を確認できた Claude／Codex CLI の子について、元の `base` と他の道具・承認を維持したまま、Computer use または Browser use を切り替えます。起動に必要な構成を用意できない場合は理由を返します。[再開 API](docs/api.md#post-apijump)
+
+### agent の詳細の role に、設定した役目を出す
+
+- agent の詳細とグラフの説明の role の行は、設定した役目ではなく依頼の関係の中での位置（parent／child）を出していて、役目を変えても更新されないように見えました。role には NETWORK と同じく設定した役目を出し、位置は lineage の行に分けました。
+
+### WSL を agent の作業中に自動で保持する
+
+WSL の従来モードでは、agent が稼働・起動している間や dashboard のページを表示している間、隠れた `wsl.exe` で WSL を保持する。無活動が60秒続くと保持を手放す。状態は dashboard と `agentstack-doctor` で確認でき、`--no-wsl-anchor` で無効にできる。詳しくは [WSL2 のトラブルシューティング](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-troubleshooting.md#wsl2-で-ubuntu-の窓を閉じたとき) を参照。
+
+- PowerShell の初回起動が遅い場合や進行表示が混じる場合にも `wsl.exe` の PID を取得する。PowerShell の終了待ちが時間切れになっても、出力済みの PID は利用する。
+- 起動の完了時に状態の更新時刻を記録し、保持用プロセスが解放を終えるまで `releasing` と表示する。
+- Windows の WMI で保持用プロセスを元の接続から独立させ、同じ起動で Windows PID と Linux 側の準備を確認してから保持成功を表示する。保持を確認できないときは NEW AGENT の通知にも理由と対処を出す。
+- systemd user manager と linger が使える WSL では dashboard を user service として登録し、Ubuntu の起動時に dashboard が立ち上がる。linger を確認できない場合は supervised background を使う。
 
 ## 2026.11.23
 
@@ -60,7 +613,7 @@ doctor は Codex の plugin の状態を、まず既定の手元の marketplace�
 
 ### 保管期限切れの Claude を operator の資格復旧後に DECK から再開
 
-保管期限切れのあとに operator が同じ Mail identity の資格を復旧済みなら、対応する Claude の会話を DECK から Mail 付きで再開できる。DECK は期限切れの記録より新しい復旧 receipt と現在の資格を照合する。[復旧手順](docs/persistent-agents.md#期限切れの-claude-を-deck-で再開する)
+保管期限切れのあとに operator が同じ Mail identity の資格を復旧済みなら、対応する Claude の会話を DECK から Mail 付きで再開できる。DECK は期限切れの記録より新しい復旧 receipt と現在の資格を照合する。[復旧手順](https://github.com/gyroid-eth/orrery/blob/master/docs/persistent-agents.md#期限切れの-claude-を-deck-で再開する)
 
 ### スマホ Reader の作業ステップを発言や Mail で区切る
 
@@ -94,7 +647,7 @@ DECK は所要時間や context が取れない作業状態にも `WORKING` を�
 ### 子 agent に computer use の権限を設定
 
 - `orrery-screen` を明示した子に、版を照合した Cua Driver の12道具を公開します。起動世代ごとの権限と応答上限を適用し、呼び出しの開始と終了を記録します。
-- API 42 で operator が Off / View / Control を実行中に変更できます。子の資格で読めるのは自分の起動の権限です。 [準備と確認手順](docs/computer-use.md)
+- API 42 で operator が Off / View / Control を実行中に変更できます。子の資格で読めるのは自分の起動の権限です。 [準備と確認手順](https://github.com/gyroid-eth/orrery/blob/master/docs/computer-use.md)
 
 ### NEW AGENT の作業フォルダ検索
 
@@ -131,7 +684,7 @@ legacy dashboard の `GET /api/agents` から、作業ディレクトリ、正�
 
 ### NEW AGENT と dsh・Hermes に installer の既定の道具を適用
 
-API 41 から、標準の `/api/spawn`（NEW AGENT）で `base` と `tools` を省略すると、Claude・Codex・dsh・Hermes の子に `AGENTSTACK_CHILD_DEFAULT_TOOLS` を適用します。CLI の dsh・Hermes も同じ設定を使います。明示指定を優先し、使えない既定の項目は通知して外します。resume は起動時に記録した選択を使います。[既定の道具](docs/delegation.md#installer-の既定の道具)
+API 41 から、標準の `/api/spawn`（NEW AGENT）で `base` と `tools` を省略すると、Claude・Codex・dsh・Hermes の子に `AGENTSTACK_CHILD_DEFAULT_TOOLS` を適用します。CLI の dsh・Hermes も同じ設定を使います。明示指定を優先し、使えない既定の項目は通知して外します。resume は起動時に記録した選択を使います。[既定の道具](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#installer-の既定の道具)
 
 installer の共通の一覧に `;dsh=` などを付けると、provider ごとの一覧を設定できます。`--child-default-tools 'mcp:cua-driver;dsh='` は dsh 以外に `cua-driver` を渡します。
 
@@ -151,7 +704,7 @@ Claude Code が macOS の computer use 権限を求めている間は、ダッ�
 
 ### ORRERY で起動する Codex の Full Access 設定
 
-`AGENTSTACK_CODEX_SANDBOX=danger-full-access` を設定すると、legacy mode の Codex CLI の新規起動と dashboard からの再開で Full Access を使えます。既定は `workspace-write` です。設定は通常の再インストールで引き継ぎます。[設定ガイド](docs/configuration.md#launcher)
+`AGENTSTACK_CODEX_SANDBOX=danger-full-access` を設定すると、legacy mode の Codex CLI の新規起動と dashboard からの再開で Full Access を使えます。既定は `workspace-write` です。設定は通常の再インストールで引き継ぎます。[設定ガイド](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#launcher)
 
 ### Legacy watcher が interactive persistent agent に Mail 通知を配送
 
@@ -171,7 +724,7 @@ Claude Code が macOS の computer use 権限を求めている間は、ダッ�
 
 ### NEW AGENT から親なしで立てた Codex は、普段の承認設定で起動・再開
 
-NEW AGENT で親を指定しない起動と、その記録があるセッションを dashboard から再開するときは `--ask-for-approval` を省略します。Codex は有効な設定の `approval_policy` か自身の既定値を使います。親付きの起動（delegate の子など）と、親なし起動の記録がないセッションの再開では、既定の `never` または明示した `AGENTSTACK_CODEX_CHILD_APPROVAL` を使います。詳しくは [delegation](docs/delegation.md) を参照してください。
+NEW AGENT で親を指定しない起動と、その記録があるセッションを dashboard から再開するときは `--ask-for-approval` を省略します。Codex は有効な設定の `approval_policy` か自身の既定値を使います。親付きの起動（delegate の子など）と、親なし起動の記録がないセッションの再開では、既定の `never` または明示した `AGENTSTACK_CODEX_CHILD_APPROVAL` を使います。詳しくは [delegation](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md) を参照してください。
 
 ### Mail 復旧後の Claude 再登録で現在の会話を記録
 
@@ -263,7 +816,7 @@ Context・状態・Roleだけの更新では該当ノードを描き直し、位
 
 デスクトップで有効にしたDemo modeと追加の伏せる語へスマホも追従します。画面を再読み込みせず表示だけを切り替え、入力中の文・添付画像とコピー・送信の元の値を保持します。状態を確認できないときは画面を隠して再確認を案内します。通常の閲覧だけを使う構成も維持します。
 
-デスクトップ側とreaderの両方の更新が必要です。内部の表示同期経路だけを追加し、外部向けTelemetry APIの世代は変更しません。手順は[スマホのDemo表示](docs/mobile.md#demo-modeのとき)を参照してください。
+デスクトップ側とreaderの両方の更新が必要です。内部の表示同期経路だけを追加し、外部向けTelemetry APIの世代は変更しません。手順は[スマホのDemo表示](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md#demo-modeのとき)を参照してください。
 
 ### スマホから複数の画像をまとめて確認して送れるようにした
 
@@ -375,7 +928,7 @@ Codexのstatuslineと登録値にある接尾語を、未知の名前も含め�
 
 assistantのMarkdownに太字・見出し・リスト・表・コードとCOPYを追加し、SHELLのコマンドと出力をまとめます。自動通知は短い活動の要約で出し、送信の仮の行はSHELLとも対応づけ、Dismissか期限で消せます。描画器は既存ソースを無改変で同梱し、同期を確かめる試験を付けました。360px・390pxで本文の面積80%以上を回帰試験にしています。API世代を38→39に上げ、mobileのsnapshotに作業中だけの任意の`work_disp`を追加しました。経過が無いときはWorkingだけを出し、画面を開いてからの時間は数えません。
 
-[スマホの使い方](docs/mobile.md)
+[スマホの使い方](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md)
 
 ReviewはConversationの上の小さな入力panelで送り先と端末末尾を確かめる形にし、送った後は会話と送信の吹き出しへ戻ります。受領と結果不明時の照会は残します。上の帯の操作は44px四方以上にし、mobileのtouchでiの開閉を試験しています。
 
@@ -399,7 +952,7 @@ Local の GLM を名簿・ネットワーク図で識別できるようにし、
 
 ### MCPの読み取り専用の範囲と一覧APIの説明を明確化
 
-MCPアダプターの[日本語ガイド](integrations/chatgpt_mcp/README.md)と[英語ガイド](integrations/chatgpt_mcp/README.en.md)に、freshの一覧取得は既存のMailの書き込み用transactionを通り、「読み取り専用」はMCPに書き込み操作を公開しない意味であることを補足しました。DB層で書き込みや書き込み用ロックが一切ないという保証ではありません。
+MCPアダプターの[日本語ガイド](https://github.com/gyroid-eth/orrery/blob/master/docs/chatgpt-mcp.md)と[英語ガイド](https://github.com/gyroid-eth/orrery/blob/master/docs/en/chatgpt-mcp.md)に、freshの一覧取得は既存のMailの書き込み用transactionを通り、「読み取り専用」はMCPに書き込み操作を公開しない意味であることを補足しました。DB層で書き込みや書き込み用ロックが一切ないという保証ではありません。
 
 一覧APIのdocstringも、API 37で追加したproject情報を含む現在の応答に合わせました。機能・API世代・認可・transactionの実装は変更していません。
 
@@ -409,7 +962,7 @@ MCPアダプターの[日本語ガイド](integrations/chatgpt_mcp/README.md)と
 
 ### agent が作った file や画像を、cockpit の History の chip にする `show_files`
 
-ORRERY Mail の proxy に local の tool `show_files` を足しました（`paths` に 1〜8個）。proxy の中だけで完結し、Mail server へは送らず、何も書かず、file の中身も読みません。`lstat` で在るか・種類・大きさだけを返します。cockpit は記録に残ったこの呼び出しから History に chip を出し、作業 folder の中・種類・大きさの確認は preview の側で従来どおり行います（cockpit 側の対応が要ります）。Claude・Codex・dsh・Hermes の managed な指示に「Showing Files」の節を足し、同梱の `/log` は書いたログを、`/delegate` は報告の前に成果の file を `show_files` で見せます。`/log` は、ログが作業 folder の中にあるとき、その機械で初回に一度だけ chip のことを一行添えます。Claude の設定の雛形はこの tool を確認なしで許可します。詳しくは [Codex App 統合](docs/codex-app.md) と [Launchers の `/log`](docs/launchers.md#log) を参照してください。
+ORRERY Mail の proxy に local の tool `show_files` を足しました（`paths` に 1〜8個）。proxy の中だけで完結し、Mail server へは送らず、何も書かず、file の中身も読みません。`lstat` で在るか・種類・大きさだけを返します。cockpit は記録に残ったこの呼び出しから History に chip を出し、作業 folder の中・種類・大きさの確認は preview の側で従来どおり行います（cockpit 側の対応が要ります）。Claude・Codex・dsh・Hermes の managed な指示に「Showing Files」の節を足し、同梱の `/log` は書いたログを、`/delegate` は報告の前に成果の file を `show_files` で見せます。`/log` は、ログが作業 folder の中にあるとき、その機械で初回に一度だけ chip のことを一行添えます。Claude の設定の雛形はこの tool を確認なしで許可します。詳しくは [Codex App 統合](https://github.com/gyroid-eth/orrery/blob/master/docs/codex-app.md) と [Launchers の `/log`](https://github.com/gyroid-eth/orrery/blob/master/docs/launchers.md#log) を参照してください。
 
 ### スマホの会話の記録で、file の tool の行にも file と画像の chip を出す
 
@@ -417,11 +970,11 @@ cockpit は file や画像の参照を、file の tool の呼び出し（Read・
 
 ### スマホのfile・画像のpreviewから、表示している中身を端末に保存できるようにする
 
-previewを表示できたときだけ**Save**が出て、表示しているもの（textは表示した範囲、画像はcockpitが描き直したPNG）をbrowserのdownloadとして端末に保存します。新しい経路や読み直しはなく、保存するのはpreviewと同じ物だけです。保存したfileは端末に残ります。詳しくは[スマホで状況を見る](docs/mobile.md#スマホでagentの会話の記録を読む)を参照してください。
+previewを表示できたときだけ**Save**が出て、表示しているもの（textは表示した範囲、画像はcockpitが描き直したPNG）をbrowserのdownloadとして端末に保存します。新しい経路や読み直しはなく、保存するのはpreviewと同じ物だけです。保存したfileは端末に残ります。詳しくは[スマホで状況を見る](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md#スマホでagentの会話の記録を読む)を参照してください。
 
 ### スマホの会話の記録で、fileと画像のpreviewを開けるようにする（Phone access の History の中）
 
-Historyがオンのreader（policyの確認があれば既定でオン。SettingsではPhone access）では、Conversationのtoolの呼び出しに出てきたfileと画像のchipを押すと、今の中身をpreviewで開けます。`--disable-history`で会話の記録と一緒に切れます。readerはcockpitの固定のroute `GET /telemetry/conversation/preview`をloopbackで呼び、記録・binding・作業folderの範囲・canonical path・種類・大きさ・画素数の確認は、cockpitがそのたびに行います。名前で隠したり中身を伏せたりはしません。スマホが送るのはagentの名前とreaderが発行した参照のIDだけで、pathもcockpitの参照も送りも受け取りもしません。textは先頭32 KiBを文字として表示し、HTMLやSVGも実行しません。画像は画素だけのPNG（1辺8192 px・8 Mpx・4 MiBまで）に限ります。text・画像に写った鍵や私的な文章はそのまま届くので、それでよい端末に限ってください。Close・背景移行でpreviewを消します。詳しくは[スマホで状況を見る](docs/mobile.md#スマホでagentの会話の記録を読む)を参照してください。
+Historyがオンのreader（policyの確認があれば既定でオン。SettingsではPhone access）では、Conversationのtoolの呼び出しに出てきたfileと画像のchipを押すと、今の中身をpreviewで開けます。`--disable-history`で会話の記録と一緒に切れます。readerはcockpitの固定のroute `GET /telemetry/conversation/preview`をloopbackで呼び、記録・binding・作業folderの範囲・canonical path・種類・大きさ・画素数の確認は、cockpitがそのたびに行います。名前で隠したり中身を伏せたりはしません。スマホが送るのはagentの名前とreaderが発行した参照のIDだけで、pathもcockpitの参照も送りも受け取りもしません。textは先頭32 KiBを文字として表示し、HTMLやSVGも実行しません。画像は画素だけのPNG（1辺8192 px・8 Mpx・4 MiBまで）に限ります。text・画像に写った鍵や私的な文章はそのまま届くので、それでよい端末に限ってください。Close・背景移行でpreviewを消します。詳しくは[スマホで状況を見る](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md#スマホでagentの会話の記録を読む)を参照してください。
 
 ### 任意の読み取り専用MCPアダプターと所属確認
 
@@ -431,7 +984,7 @@ legacyは明示した1つのprojectに限定し、agent・finished・gone・reti
 
 所属を確認できない旧応答を推測で通さないため、Dashboard APIを36から37へ上げました。legacyの `/api/agents` に応答全体と各行の `project_key` を追加し、曖昧なtmux行の所属はnullにします。既存の行の表示・生存判定・書込み認可は変更しません。アダプターのlegacyはAPI 37、freshは検証済みの34・35・36・37だけを受け付けます。
 
-秘密pathを保持するTunnel転送、Host/Origin検査、接続先の実証、pair時のローカル書込みと公開fieldを日英で説明しました。[日本語ガイド](integrations/chatgpt_mcp/README.md)・[English](integrations/chatgpt_mcp/README.en.md)を参照してください。
+秘密pathを保持するTunnel転送、Host/Origin検査、接続先の実証、pair時のローカル書込みと公開fieldを日英で説明しました。[日本語ガイド](https://github.com/gyroid-eth/orrery/blob/master/docs/chatgpt-mcp.md)・[English](https://github.com/gyroid-eth/orrery/blob/master/docs/en/chatgpt-mcp.md)を参照してください。
 
 ## 2026.11.05.2
 
@@ -447,7 +1000,7 @@ legacyは明示した1つのprojectに限定し、agent・finished・gone・reti
 
 ### スマホの閲覧画面をcockpitのSettingsからオンにし、会話の記録を既定で読めるようにする
 
-新しい`agentstack-mobile`（`status`・`apply`・`off`）が、スマホのreaderの設定`~/.agentstack/mobile.json`（mode 0600）とlaunchdのjob `org.agentstack.mobile-relay`を管理します。cockpitの**Settings → Phone**はこのcommandを呼びます。Tailscaleのsign in・Serve・Funnelは読むだけで、Serve・Funnel・policyは変えません。policyは本人が**I reviewed the policy**を押した日時を残すだけで、確かめはしません。手で起動したreaderがportを使っていれば、止めずに断ります。installはcommandを置くだけでjobを作らず、uninstallはjobを止めます。readerは`--config`でこのfileを読みます。会話の記録（History）は、policyの確認（`--phone-policy-reviewed`）があれば既定でオンになり、`--disable-history`で切れます。確認がなければオフのまま起動し、`/view/history`が`policy_not_reviewed`を返します。以前の`--enable-history`もそのまま使えます。boundの記録だけを出すこと、pathを出さないことなどの約束は変えていません。詳しくは[スマホで状況を見る](docs/mobile.md#cockpitのsettingsからオンにする)を参照してください。
+新しい`agentstack-mobile`（`status`・`apply`・`off`）が、スマホのreaderの設定`~/.agentstack/mobile.json`（mode 0600）とlaunchdのjob `org.agentstack.mobile-relay`を管理します。cockpitの**Settings → Phone**はこのcommandを呼びます。Tailscaleのsign in・Serve・Funnelは読むだけで、Serve・Funnel・policyは変えません。policyは本人が**I reviewed the policy**を押した日時を残すだけで、確かめはしません。手で起動したreaderがportを使っていれば、止めずに断ります。installはcommandを置くだけでjobを作らず、uninstallはjobを止めます。readerは`--config`でこのfileを読みます。会話の記録（History）は、policyの確認（`--phone-policy-reviewed`）があれば既定でオンになり、`--disable-history`で切れます。確認がなければオフのまま起動し、`/view/history`が`policy_not_reviewed`を返します。以前の`--enable-history`もそのまま使えます。boundの記録だけを出すこと、pathを出さないことなどの約束は変えていません。詳しくは[スマホで状況を見る](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md#cockpitのsettingsからオンにする)を参照してください。
 
 **手で起動しているreaderを更新する人へ:** `--phone-policy-reviewed`を付け、`--enable-history`を付けずに起動していたreaderは、更新後の再起動から会話の記録とfile・画像のpreviewもスマホに出します。出したくなければ、再起動の前に`--disable-history`を足してください。起動時にもこの変更を1行で知らせます。
 
@@ -461,7 +1014,7 @@ legacy の dashboard に `GET /api/agents/<name>/history-binding` を足しま�
 
 ### スマホの閲覧画面で、agentの会話の記録を読めるようにする（別のopt-in・既定オフ）
 
-readerに`--enable-history`（`--phone-policy-reviewed`も必要）を付けたときだけ、agentのsheetに**Conversation**のtabが出て、cockpitがそのagent自身のものと確認した会話の記録を読み取り専用で表示します。スマホが送るのはagentの名前とreaderが発行したpageの印だけで、fileのpathや記録のcursorは送りも受け取りもしません。readerは固定のloopbackのcockpitのroute `GET /telemetry/conversation`だけを呼び、boundでない記録は理由のcodeだけを示します。1 pageは40件・512 KiBまで、本文は文字としてだけ表示し、Mailはcard、fileと画像は名前だけです。送信は既存のTerminalの**Review input → Send once**のままで、Reviewの画面には必ず端末の末尾（40行・6 KiB）を出します。cockpitのredactは既知の形の鍵だけを隠すので、会話に書かれた他の秘密はそのまま届きます。負荷が高くcockpitの応答が遅いときは15秒まで待ち、それでも返らなければ**Taking longer than usual**と**Retry**を出します。Close・背景移行で表示を消します。詳しくは[スマホで状況を見る](docs/mobile.md#スマホでagentの会話の記録を読む)を参照してください。
+readerに`--enable-history`（`--phone-policy-reviewed`も必要）を付けたときだけ、agentのsheetに**Conversation**のtabが出て、cockpitがそのagent自身のものと確認した会話の記録を読み取り専用で表示します。スマホが送るのはagentの名前とreaderが発行したpageの印だけで、fileのpathや記録のcursorは送りも受け取りもしません。readerは固定のloopbackのcockpitのroute `GET /telemetry/conversation`だけを呼び、boundでない記録は理由のcodeだけを示します。1 pageは40件・512 KiBまで、本文は文字としてだけ表示し、Mailはcard、fileと画像は名前だけです。送信は既存のTerminalの**Review input → Send once**のままで、Reviewの画面には必ず端末の末尾（40行・6 KiB）を出します。cockpitのredactは既知の形の鍵だけを隠すので、会話に書かれた他の秘密はそのまま届きます。負荷が高くcockpitの応答が遅いときは15秒まで待ち、それでも返らなければ**Taking longer than usual**と**Retry**を出します。Close・背景移行で表示を消します。詳しくは[スマホで状況を見る](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md#スマホでagentの会話の記録を読む)を参照してください。
 
 ### Claude・dsh・Hermes の会話記録を本人の証拠から対応付け
 
@@ -479,11 +1032,11 @@ legacy dsh の TUI が起動時の履歴保存を遅らせる場合も、session
 
 ### 共通 bound proxy の予約を managed guard と一致させる
 
-共通 proxy の予約取得・更新・解放が物理絶対 path を受け付け、managed `workspace-v1` の編集 guard と同じ予約を参照できるようになりました。相対 path / glob の既存互換と `..` 拒否は維持します。managed の拒否文と agent 向け案内に必要な path を示し、[更新後の取り直し手順](docs/codex-app.md#agent-の利用手順)を日英で追記しました。guard を相対照合へ戻す変更や、既存予約の自動変換はありません。
+共通 proxy の予約取得・更新・解放が物理絶対 path を受け付け、managed `workspace-v1` の編集 guard と同じ予約を参照できるようになりました。相対 path / glob の既存互換と `..` 拒否は維持します。managed の拒否文と agent 向け案内に必要な path を示し、[更新後の取り直し手順](https://github.com/gyroid-eth/orrery/blob/master/docs/codex-app.md#agent-の利用手順)を日英で追記しました。guard を相対照合へ戻す変更や、既存予約の自動変換はありません。
 
 ### dsh・Hermes の子へ Codex と同じ Chrome MCP 定義を渡す
 
-dsh・Hermes の子は既定で Codex の有効な Chrome MCP 定義だけを継承し、`--autoConnect` を含む同じ command・args・env・cwd で普段の Chrome に接続します。`mail-only` は自動追加せず、未設定・無効なら Mail のみです。native で表現できない tool filter/approval は拒否し、明示 browser の承認条件も維持します。[子の道具選択](docs/delegation.md)を参照してください。
+dsh・Hermes の子は既定で Codex の有効な Chrome MCP 定義だけを継承し、`--autoConnect` を含む同じ command・args・env・cwd で普段の Chrome に接続します。`mail-only` は自動追加せず、未設定・無効なら Mail のみです。native で表現できない tool filter/approval は拒否し、明示 browser の承認条件も維持します。[子の道具選択](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md)を参照してください。
 
 ### fresh Codex の Mail 接続へ必要な環境を渡す
 
@@ -553,7 +1106,7 @@ Mail watcherは、宛先のsessionが無いことを確認した通知を取り�
 
 Local接続へ任意の表示名と1本以上のAPI URLを設定すると、両NEW AGENTが接続別にmodelを列挙します。model追加ごとのORRERY設定・再installは不要です。status欠損・未知の有効IDも選択でき、明示unloadedは選択不可。選択URL・IDを起動直前に1回照合し、不一致時に別modelへ移りません。contextの報告値／既定／任意fallbackを区別し、元URL・modelでのexact resume、従来の固定接続互換を保持します。
 
-API世代は33。動的Localのcatalogに `url_index` / `url_key` / `display_name` / context由来を追加し、spawnへ選択URLの識別値を渡します。[一度のagent支援移行手順](docs/native-setup.md)を追加しました。新しいtransport adapter、serverのmodel起動・停止、実機接続の自動移行は含みません。
+API世代は33。動的Localのcatalogに `url_index` / `url_key` / `display_name` / context由来を追加し、spawnへ選択URLの識別値を渡します。[一度のagent支援移行手順](https://github.com/gyroid-eth/orrery/blob/master/docs/native-setup.md)を追加しました。新しいtransport adapter、serverのmodel起動・停止、実機接続の自動移行は含みません。
 
 ### ローカル HTTP の要求元検査を強化
 
@@ -563,7 +1116,7 @@ API世代は33。動的Localのcatalogに `url_index` / `url_key` / `display_nam
 
 ### スマホTerminalの通常起動設定とagent向け手順を整理
 
-ORRERY側の共有設定`enable_mobile_terminal`で通常の起動時にTerminalを有効にする手順を、[日本語](docs/mobile.md)・[英語](docs/mobile.en.md)のガイドへ追加しました。既定はオフで、稼働中のbackendには明示的な再起動が必要です。agentが行う設定・送信なしの確認と、本人が行うpolicy・実端末確認を分けています。
+ORRERY側の共有設定`enable_mobile_terminal`で通常の起動時にTerminalを有効にする手順を、[日本語](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md)・[英語](https://github.com/gyroid-eth/orrery/blob/master/docs/en/mobile.md)のガイドへ追加しました。既定はオフで、稼働中のbackendには明示的な再起動が必要です。agentが行う設定・送信なしの確認と、本人が行うpolicy・実端末確認を分けています。
 
 操作に使う自分の端末だけへのアクセス制限を推奨し、スマホ・タブレットを複数許可する例と、既存の広いgrant/ACLも整理する必要を説明しました。端末限定は必須条件ではなく、既存の`--phone-policy-reviewed`は運用者の申告のままです。readerの新しい常駐機構・policy自動変更は追加していません。API世代31・既存の本人/Host/Origin照合・入力guardは維持します。
 
@@ -573,7 +1126,7 @@ cockpitで廃止するVision profileのiframeメッセージ受け口・応答�
 
 ### スマホでpaneを確認してから1回送信
 
-別途有効にしたTerminal sheetで、選択paneの短い画面を見ながら1行を書き、宛先・全文・Enterを毎回確認して送れます。前面の1paneだけを更新し、閉じる・背景移行で表示と未送信の確認を消します。通常の閲覧は維持し、画面取得も送信も指定スマホの実効policy確認と両側の明示opt-inが必要です。tmux受理とagentの実行完了は区別し、結果不明でも自動再送しません。API世代は31です。[手順と限界](docs/mobile.md#スマホからpaneを確認して送る)を参照してください。
+別途有効にしたTerminal sheetで、選択paneの短い画面を見ながら1行を書き、宛先・全文・Enterを毎回確認して送れます。前面の1paneだけを更新し、閉じる・背景移行で表示と未送信の確認を消します。通常の閲覧は維持し、画面取得も送信も指定スマホの実効policy確認と両側の明示opt-inが必要です。tmux受理とagentの実行完了は区別し、結果不明でも自動再送しません。API世代は31です。[手順と限界](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md#スマホからpaneを確認して送る)を参照してください。
 
 GraphのExpandで画面を広く使えます。ブラウザの全画面APIが使えない場合もページ内で全面表示し、縦横切替・Mail一覧・Terminal sheetに対応します。閉じる／戻るで通常表示へ戻り、既存の選択・手動zoomを保ちます。
 
@@ -585,7 +1138,7 @@ Claude Code の新しい版（2.1.307 で確認）は、入力欄の上の枠に
 
 新規の top-level agent と対応する delegated child の予約保護範囲を、Git リポジトリ全体ではなく実際に起動した作業フォルダから計算するようにしました。共有フォルダの追加指定は `AGENTSTACK_EXTRA_PROTECTED_ROOTS` で行い、installed `env.sh` の旧保護範囲を更新時に一度だけ引き継ぎます。旧設定が曖昧な場合は更新を停止し、移行の確認と予約解放・関係セッションの再起動を案内します。managed 起動では予約名も作業フォルダ相対から物理絶対パスに変更し、入れ子の作業フォルダが同じファイルを別名で予約する衝突漏れを防ぎます。起動先と追加保護フォルダの物理パスに Mail が glob と解釈する `*`・`?`・`[` や、Mail が `/` に置き換えて比べる `\` を含む managed 起動は、予約の照合が崩れるため起動前に拒否します。Mail の名前空間は変更しません。resume / persistent と warm pool の追加保証は後続の対象です。API 世代は変更しません。
 
-詳細は [保護設定の移行](docs/configuration.md#reservation-の保護範囲と移行) を参照してください。
+詳細は [保護設定の移行](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#reservation-の保護範囲と移行) を参照してください。
 
 ### 空の Mail へ向けた project 非依存の接続
 
@@ -601,7 +1154,7 @@ API世代を33から34へ上げ、明示fresh dashboardのNew Agentと有限rost
 
 ### スマホ閲覧の設定をエージェントに頼めるようにする
 
-[スマホ閲覧の手順](docs/mobile.md)に、agent に渡して設定させるための表を加えました。agent が実行できる段と、Tailscale の管理画面やスマホでの操作が要る本人の段を分けています。Serve 名・本人の login・スマホの IP の調べ方、HTTPS 証明書の前提、Serve を `--bg` で残す方法、macOS での CLI の場所も書きました。
+[スマホ閲覧の手順](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md)に、agent に渡して設定させるための表を加えました。agent が実行できる段と、Tailscale の管理画面やスマホでの操作が要る本人の段を分けています。Serve 名・本人の login・スマホの IP の調べ方、HTTPS 証明書の前提、Serve を `--bg` で残す方法、macOS での CLI の場所も書きました。
 
 ### 指定したスマホからTelemetryの状況を見る閲覧用画面
 
@@ -609,11 +1162,11 @@ API世代を33から34へ上げ、明示fresh dashboardのNew Agentと有限rost
 
 Graphは直近24時間に活動が確認されたagentを既定にし、15分〜30日の細かい期間sliderと明示した全履歴を選べます。Allは選択期間内の全体です。最近活動した退役済みを含め、不明な活動時刻を現在で補いません。専用アイコンは認証後にPCの既存設定から解決し、科学者の肖像・イニシャルへfallbackします。
 
-本人を照合するloopback relayと、指定スマホを絞る実効tailnet policyを分け、Tailscale Serveでの手動有効化/停止手順を[日英guide](docs/mobile.md)へ記載しました。通常installでは待受/Serveを開始しません。legacy loopback専用のMail metadata/肖像取得と期間契約を追加します。実Serve・本人スマホの受入は別途必要です。
+本人を照合するloopback relayと、指定スマホを絞る実効tailnet policyを分け、Tailscale Serveでの手動有効化/停止手順を[日英guide](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md)へ記載しました。通常installでは待受/Serveを開始しません。legacy loopback専用のMail metadata/肖像取得と期間契約を追加します。実Serve・本人スマホの受入は別途必要です。
 
 ### スマホのMailを1件ずつ開き、Graphの2体間の履歴を確認
 
-ActivityのMail、またはGraphのMail線から2体間の一覧を開き、選んだ1件の件名と本文を文字として読めます。一覧はmetadataのみで、本文をまとめてスマホへ送りません。方向別の絞込、200宛先行ごとのOlder/Newer、Mac内だけの直近24h・最大2000通/32MiBのメモリcacheを追加しました。上限や失効・取得不能を明示し、read/ACK・返信・添付・操作は追加しません。既定オフと本人認証を維持し、指定スマホの実効policyは別途必要です。単件内容とmetadata pageの契約追加によりAPI世代を30へ更新します（前回のリリース 2026.10.25 は27。間の世代は単独では配布していません）。[手順と制限](docs/mobile.md)を参照してください。
+ActivityのMail、またはGraphのMail線から2体間の一覧を開き、選んだ1件の件名と本文を文字として読めます。一覧はmetadataのみで、本文をまとめてスマホへ送りません。方向別の絞込、200宛先行ごとのOlder/Newer、Mac内だけの直近24h・最大2000通/32MiBのメモリcacheを追加しました。上限や失効・取得不能を明示し、read/ACK・返信・添付・操作は追加しません。既定オフと本人認証を維持し、指定スマホの実効policyは別途必要です。単件内容とmetadata pageの契約追加によりAPI世代を30へ更新します（前回のリリース 2026.10.25 は27。間の世代は単独では配布していません）。[手順と制限](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md)を参照してください。
 
 ## 2026.10.25
 
@@ -623,11 +1176,11 @@ ORRERY Telemetry の名前の左に Orbit ロゴを配置し、favicon にも同
 
 ### dsh / Hermes の起動指示を短く整理
 
-dsh / Hermes の指示を専用の短い文書へ整理し、ORRERY の子作成や raw 認証回復などの手順を省きました。共通の Mail 規則、共有編集の予約と自己専用 scratch の区別、失敗時の停止条件は保持します。初回と同じ ID の再開で同じ生成経路を使い、Claude / Codex の指示本文、native helper 設定、skills の配布は変えません。API 世代の変更はありません。[起動方法](docs/launchers.md) / [English](docs/launchers.en.md)。
+dsh / Hermes の指示を専用の短い文書へ整理し、ORRERY の子作成や raw 認証回復などの手順を省きました。共通の Mail 規則、共有編集の予約と自己専用 scratch の区別、失敗時の停止条件は保持します。初回と同じ ID の再開で同じ生成経路を使い、Claude / Codex の指示本文、native helper 設定、skills の配布は変えません。API 世代の変更はありません。[起動方法](https://github.com/gyroid-eth/orrery/blob/master/docs/launchers.md) / [English](https://github.com/gyroid-eth/orrery/blob/master/docs/en/launchers.md)。
 
 ### legacy dashboard で不信な Host を操作前に拒否
 
-全 HTTP メソッド・全パスの Host を固定の許可先と照合し、不信・欠落・重複・不正な Host を dispatch 前に拒否します。POST の Origin は、その Host に対応する固定 origin とだけ照合します。既定の loopback 利用は維持し、LAN / VPN 利用者は更新前に追加の固定 origin を [設定](docs/configuration.md#lan--vpn-から使う場合の-host-設定) してください。installer が保存し、dashboard の各 service 起動経路へ引き継ぎます。
+全 HTTP メソッド・全パスの Host を固定の許可先と照合し、不信・欠落・重複・不正な Host を dispatch 前に拒否します。POST の Origin は、その Host に対応する固定 origin とだけ照合します。既定の loopback 利用は維持し、LAN / VPN 利用者は更新前に追加の固定 origin を [設定](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#lan--vpn-から使う場合の-host-設定) してください。installer が保存し、dashboard の各 service 起動経路へ引き継ぎます。
 
 認証は追加しません。既存の global capability 認証と公開 static resource の扱いは維持します。API の endpoint・field・応答の意味は変わらないため、API generation は据え置きます。
 
@@ -639,7 +1192,7 @@ dsh / Hermes の指示を専用の短い文書へ整理し、ORRERY の子作成
 
 ### Hermesの更新で既存の管理sourceを再利用
 
-Hermesの新世代を作るとき、明示したcacheを優先し、指定がなければ所有記録を確認できる既存管理世代のGit repositoryを独立コピーして再利用します。履歴とtagを保ち、未commitの変更はコピーせず、元の世代にも依存しません。利用できる管理sourceがない場合の公式GitHubからのcloneと、固定commit照合・CA修正・PM依存関係の検証は従来どおりです。新規導入の取得量削減、PMの通信不要、実環境での導入時間を保証する変更ではありません（[導入手順](docs/install.md)）。
+Hermesの新世代を作るとき、明示したcacheを優先し、指定がなければ所有記録を確認できる既存管理世代のGit repositoryを独立コピーして再利用します。履歴とtagを保ち、未commitの変更はコピーせず、元の世代にも依存しません。利用できる管理sourceがない場合の公式GitHubからのcloneと、固定commit照合・CA修正・PM依存関係の検証は従来どおりです。新規導入の取得量削減、PMの通信不要、実環境での導入時間を保証する変更ではありません（[導入手順](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md)）。
 
 ### Keep multiple native connections (API 27)
 
@@ -657,13 +1210,13 @@ Hermesの実行コードは固定したまま、公式更新からcertifi 2026.1
 
 新しく構築するORRERY Mail環境の依存に`certifi>=2026.10.19`を追加しました。再導入時もこの下限を適用します。2026.10.18でも影響するemSign rootは除去済みですが、影響しないrootとの互換性のため2026.10.19以上を採用します（[Pythonの公式案内](https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576)）。
 
-稼働中のMailをそのまま使う通常のkeepでは、既存venvを変更しません。既存Mailへの適用は[通常のbuild切替手順](docs/agentstack-mail-update.md#--update-mail-による差し替え)で行います。この変更はmanaged Hermesの固定依存や、pip/uv自身が内蔵するCA bundleの更新を含みません。
+稼働中のMailをそのまま使う通常のkeepでは、既存venvを変更しません。既存Mailへの適用は[通常のbuild切替手順](https://github.com/gyroid-eth/orrery/blob/master/docs/agentstack-mail-update.md#--update-mail-による差し替え)で行います。この変更はmanaged Hermesの固定依存や、pip/uv自身が内蔵するCA bundleの更新を含みません。
 
 ### 更新時に保存済みの設定を保持
 
 `env.sh` に保存された非既定値を、`AGENTSTACK_CHOSEN_SETTINGS` の有無や列挙内容にかかわらず引き継ぐようにしました。子のターミナルを自動で開かない設定（`AGENTSTACK_AUTO_OPEN_CHILD=0`）や独自の肖像フォルダーが、更新時に既定値へ戻るのを防ぎます。今回明示した値・空値による個別reset・`--reset-settings` は引き続き優先し、設定の値自体を削除した場合は既定値に戻ります。ORRERY Mail の識別情報と配置を保持する規則も変わりません。
 
-子のターミナル自動表示と肖像フォルダーに実際の変更がある場合は、installer の計画に旧値 → 新値を表示します。[設定の引き継ぎ](docs/install.md#前回の設定の引き継ぎ)を日英で更新しました（[#354](https://github.com/gyroid-eth/orrery-telemetry/issues/354)）。
+子のターミナル自動表示と肖像フォルダーに実際の変更がある場合は、installer の計画に旧値 → 新値を表示します。[設定の引き継ぎ](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md#前回の設定の引き継ぎ)を日英で更新しました（[#354](https://github.com/gyroid-eth/orrery-telemetry/issues/354)）。
 
 ### Codex の長い作業中に、背景のターミナルが動いていても作業中と表示する
 
@@ -715,7 +1268,7 @@ Localのキー参照、dshの対応API、HermesのHTTPSとAPI形式の条件を�
 
 DeepSeek と Strata（Local/Qwen）を dsh / Hermes から選ぶ標準 NEW AGENT、子ごとの安定した HOME と会話の再開、macOS Keychain / Linux Secret Service の資格参照、設定例と画面付き手順をまとめたリリースです。公開 API は世代26です。
 
-以下は PR 番号の降順に並べた変更の履歴です。途中段階の「managed」専用起動・backend 共有 HOME・当時の API 世代・後続予定は、その後の標準化と子別 HOME に置き換わっています。現在の導入方法と制限は [導入手順](docs/install.md)、[標準 catalog](docs/managed-catalog.md)、[native 機能の対応範囲](docs/native-capabilities.md) を参照してください。Windows の検証対象は Ubuntu WSL2 であり、Windows native 版とは区別します。
+以下は PR 番号の降順に並べた変更の履歴です。途中段階の「managed」専用起動・backend 共有 HOME・当時の API 世代・後続予定は、その後の標準化と子別 HOME に置き換わっています。現在の導入方法と制限は [導入手順](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md)、[標準 catalog](docs/managed-catalog.md)、[native 機能の対応範囲](docs/native-capabilities.md) を参照してください。Windows の検証対象は Ubuntu WSL2 であり、Windows native 版とは区別します。
 
 ### paneの再利用後にログ保存がidentity不一致で止まる問題を修正
 
@@ -984,7 +1537,7 @@ macOSのbash 3.2で、日本語localeのときにDeepSeekのopt-in処理や登�
 
 `install.sh --enable-dsh --dsh-node /absolute/node` と `--enable-hermes` で、固定版の各runtimeとmanaged adapterを個別に導入できます。既定は取得なし、更新時は保存した選択を継承します。鍵や既存ログインは導入しません。
 
-runtimeは `harnesses/<harness>/<世代>` に配置し、通常uninstallはinstaller所有の世代だけを削除します。利用者のprofiles・記憶・skillsと手動のHermes環境は保持します。[導入手順](docs/install.md)を参照してください。
+runtimeは `harnesses/<harness>/<世代>` に配置し、通常uninstallはinstaller所有の世代だけを削除します。利用者のprofiles・記憶・skillsと手動のHermes環境は保持します。[導入手順](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md)を参照してください。
 
 ### 管理された子の起動を legacy の opt-in に追加
 
@@ -1028,7 +1581,7 @@ global mode の起動・再開で、起動ごとの照合値が `-` で始まる
 
 作業再開を表示する前に、提出済みの新しい入力に続いて同じ容量エラーで止まった Codex CLI を再び親へ通知します。前の停止からの追記と、同じ入力・エラーの境界を別の capture で2回確認し、同じ行の再描画や未提出の入力では再通知しません。
 
-履歴の重なりが消えた場合や境界が曖昧な場合は、推測せず元の停止を維持するため、再試行を見逃すことがあります。対象は legacy の tmux 型 Codex CLI で、global mode は未対応です。詳細は [dashboard の自動通知](docs/dashboard.md) を参照してください。
+履歴の重なりが消えた場合や境界が曖昧な場合は、推測せず元の停止を維持するため、再試行を見逃すことがあります。対象は legacy の tmux 型 Codex CLI で、global mode は未対応です。詳細は [dashboard の自動通知](https://github.com/gyroid-eth/orrery/blob/master/docs/dashboard.md) を参照してください。
 
 ### 終了した agent を UI の RESUME で再開でき、PC の再起動で止まった子も再開できる状態に戻ります
 
@@ -1084,7 +1637,7 @@ Codex の容量エラーと入力欄の間に background terminal の件数表�
 
 legacy dashboard が Codex CLI の capacity エラーによる入力待ちを継続観測し、停止した子の既存 identity から親へ ORRERY Mail を1回だけ送ります。DECK に `MODEL CAPACITY`、NETWORK に `CAPACITY` を表示します。ブラウザを閉じていても観測し、自動再開はしません。作業再開を観測するまで再通知せず、同じ停止の通知状態は dashboard 再起動後も保持します。
 
-API 世代を18から19へ上げ、legacy agents / graph に nullable な `provider_stall` を追加しました。送達不明時は重複を避けて再送せず `delivery_unknown` を表示します。global mode は未対応・後続です。[詳細](docs/dashboard.md#provider-停止の自動通知legacy)。
+API 世代を18から19へ上げ、legacy agents / graph に nullable な `provider_stall` を追加しました。送達不明時は重複を避けて再送せず `delivery_unknown` を表示します。global mode は未対応・後続です。[詳細](https://github.com/gyroid-eth/orrery/blob/master/docs/dashboard.md#provider-停止の自動通知legacy)。
 
 無変化の巡回では状態ファイルを書き直さず、容量停止の候補が無ければファイルや lock を作りません。Mail の明確な拒否は `failed` として区別します。古い capture で新しい停止を解除・確認することを防ぎ、未観測の終了世代を期限付きで削除します。
 
@@ -1115,7 +1668,7 @@ template の全 placeholder と両 plist writer の置換集合を照合し、�
 
 ### 子が MCP tool の承認拒否を親に報告して停止
 
-Codex・Claude に配布する managed 指示に、MCP tool から承認拒否のメッセージが返った場合の報告手順を追加しました。子は利用者の設定を書き換えず、正確な tool 名と拒否メッセージ原文を ORRERY Mail で親へ1行報告して停止します。親が無い場合や Mail を使えない場合は利用者に伝えて停止します。修復手段は報告で断定せず、[子に渡す道具](docs/delegation.md)から既存の承認・overlay・再開の制限・人の許可の手順を参照します。
+Codex・Claude に配布する managed 指示に、MCP tool から承認拒否のメッセージが返った場合の報告手順を追加しました。子は利用者の設定を書き換えず、正確な tool 名と拒否メッセージ原文を ORRERY Mail で親へ1行報告して停止します。親が無い場合や Mail を使えない場合は利用者に伝えて停止します。修復手段は報告で断定せず、[子に渡す道具](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md)から既存の承認・overlay・再開の制限・人の許可の手順を参照します。
 
 ### mode の選択を client・dashboard・service で共通化
 
@@ -1290,7 +1843,7 @@ watcher は `session_not_found` の signal を再試行用に残していまし�
 
 モデルを省略した Codex の子と NEW AGENT の既定は `gpt-6.1-sol` でした。無料の ChatGPT の plan など、このモデルを使えないアカウントでは、起動の直後に 400 で止まっていました。選択された `CODEX_HOME` の CLI ローカル cache にその ID が無ければ、`gpt-6.1-sol` → `gpt-6-sol` → `gpt-6-luna` → `gpt-5.6-terra` → `gpt-5.6-luna` の順で、掲載されている次の候補へ下げます。既定を下げる判断には期限切れの cache も使い、変更があれば provider の `model_note` に変更前後と理由を返します（API 10）。
 
-正式 ID の明示要求は置き換えません。cache の `identity` は現在のログインと照合しておらず、fallback は利用権限の証明ではありません。2026-10-06、無料の ChatGPT の Codex（`gpt-6-luna` medium）で、Full tour のしりとりが最後まで通ることを確かめました。詳しくは [設定](docs/configuration.md#codex-model-catalog) を参照してください。
+正式 ID の明示要求は置き換えません。cache の `identity` は現在のログインと照合しておらず、fallback は利用権限の証明ではありません。2026-10-06、無料の ChatGPT の Codex（`gpt-6-luna` medium）で、Full tour のしりとりが最後まで通ることを確かめました。詳しくは [設定](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#codex-model-catalog) を参照してください。
 
 ### Codex でも `$delegate` と `$log` を使えます
 
@@ -1314,7 +1867,7 @@ Claude in Chrome 自身の操作確認は別です。タブを開く等の操作
 
 Codex の `--tools browser` は、利用者の設定にある chrome-devtools MCP server を選び、既知の全30 tool を公開して個別に承認します。Codex と既知固定版の Claude の `screen:operate:<server>` でも、chrome-devtools の同じ30 tool を承認します。任意 JavaScript 実行、ホストへのファイル保存、ローカルファイルの upload を含む許可です。未知の新しい tool は公開・承認しません。
 
-読み取りに絞る `screen:read:<server>` は8 tool を公開し、保存引数を持つ tool や任意 JavaScript・upload は含めません。Claude の chrome-devtools 選択は既知固定版が必要です。browser と別の computer use server は、それぞれの承認範囲で併用できます。詳しくは [delegation](docs/delegation.md#子に渡す道具を選ぶ--base----tools) を参照してください。
+読み取りに絞る `screen:read:<server>` は8 tool を公開し、保存引数を持つ tool や任意 JavaScript・upload は含めません。Claude の chrome-devtools 選択は既知固定版が必要です。browser と別の computer use server は、それぞれの承認範囲で併用できます。詳しくは [delegation](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#子に渡す道具を選ぶ--base----tools) を参照してください。
 
 ### 子に渡す道具の既定を installer で選べるようにしました
 
@@ -1332,7 +1885,7 @@ Claude Code 2.1.289 では、同じ会話の native resume で新しい chrome-d
 
 ### ブラウザと computer use の届き方、人が行う許可をまとめました
 
-日英 [delegation](docs/delegation.md#ブラウザと-computer-use-何が届くか人がやること) に Claude / Codex × Mac / Windows（WSL2）の8通りと、子・NEW AGENT・resume ごとの届き方をまとめ、README から案内します。「画面全体」「画面操作」の表記は computer use に揃え、WSL 側の道具は Windows-MCP と明記しました。指定名の `screen` は変わりません。
+日英 [delegation](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#ブラウザと-computer-use-何が届くか人がやること) に Claude / Codex × Mac / Windows（WSL2）の8通りと、子・NEW AGENT・resume ごとの届き方をまとめ、README から案内します。「画面全体」「画面操作」の表記は computer use に揃え、WSL 側の道具は Windows-MCP と明記しました。指定名の `screen` は変わりません。
 
 Chrome の接続許可は接続のたびに人が答え、Mac の computer use のアプリ単位の許可も人が出します。Claude の組み込み computer use は Mac 全体で同時に1セッションだけです。ロックは computer use を一度使ったセッションが終わるまで外れず、その間に起動した子は `Computer use is in use by another Claude session` で止まります。Windows-MCP は RDP などの対話セッションで動かす必要があります。英語 README 冒頭の agent の数を限定する表現も直しました。
 
@@ -1348,7 +1901,7 @@ Chrome の接続許可は接続のたびに人が答え、Mac の computer use �
 
 installer は、ORRERY が置いた skill の場所だけを `permissions.additionalDirectories` に足します。対象は `~/.agentstack/skills` と、そこを指す `~/.claude/skills/<name>` の symlink だけで、利用者が置いた同名の skill は入れません。同じ場所への `Edit` は deny にして、読み取りだけに絞っています。uninstall では、manifest にある分だけを外します。
 
-- この deny が止めるのは file の道具（Edit・Write など）と、それと分かる Bash の書き込みです。sandbox なしの Python や Node を通した間接的な書き込みまでは覆いません（[docs/install.md](docs/install.md)）。
+- この deny が止めるのは file の道具（Edit・Write など）と、それと分かる Bash の書き込みです。sandbox なしの Python や Node を通した間接的な書き込みまでは覆いません（[docs/install.md](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md)）。
 - 既知の制限: 再 install の後に uninstall すると、installer が足した設定が残ります（allow・deny・hooks と同じ既存の構造。gyroid-eth/orrery-telemetry#205 で直します）。
 
 ### NEW AGENT の既定の作業フォルダを、project folder にしました
@@ -1436,7 +1989,7 @@ EXIT が届いた時の知らせを 1 つの関数にまとめ、3 つの経路�
 
 ### 「子を作って話して」と頼むと、Claude Code の組み込み Agent と SendMessage で済ませていました
 
-managed block が context に無いセッションでは（block は `--project-key` の dir の CLAUDE.md に入るため、それ以外の dir で起動した場合）、「Start one child agent and play shiritori with it over 3 turns」に対して 3 回とも組み込みの Agent が子を作り、SendMessage でしりとりを最後まで進めていました。ORRERY Mail には何も残らず、dashboard にも出ません。Claude Code 2.1.224 以降の組み込み `SendMessage` / `ListAgents` は、tmux の ORRERY child にも直接届きます。そのため、`/delegate` で作った子と話すときにも、同じ回避の経路がありました。`/delegate` skill の description の先頭に、子を作るのも子と話すのも組み込みの道具ではなく `/delegate` と `send_message` で、と書きました。block の禁止文にも `SendMessage`・`ListAgents`・agent teams を足しました。skill の description は block の外でも context に入ることが多く、その場合は道具を選ぶ手掛かりになります。ただし skill の一覧が予算を超えると description は削られるので、どのセッションでも入るとは限りません。入っているかは `/context` や `/doctor` で確かめられます。確実に通すには、明示の `/delegate` を使います。修正後は同じ条件で、3 回とも `/delegate` から始めました（stub の Mail を使った少数回の比較で、全セッションでの保証ではありません）。tmux の子への送信も 3 回とも `send_message` でした。組み込みの経路を設定で断る deny rule は、組み込み subagent への送信も消すので既定では入れず、[docs/launchers.md](docs/launchers.md) に opt-in として書きました。
+managed block が context に無いセッションでは（block は `--project-key` の dir の CLAUDE.md に入るため、それ以外の dir で起動した場合）、「Start one child agent and play shiritori with it over 3 turns」に対して 3 回とも組み込みの Agent が子を作り、SendMessage でしりとりを最後まで進めていました。ORRERY Mail には何も残らず、dashboard にも出ません。Claude Code 2.1.224 以降の組み込み `SendMessage` / `ListAgents` は、tmux の ORRERY child にも直接届きます。そのため、`/delegate` で作った子と話すときにも、同じ回避の経路がありました。`/delegate` skill の description の先頭に、子を作るのも子と話すのも組み込みの道具ではなく `/delegate` と `send_message` で、と書きました。block の禁止文にも `SendMessage`・`ListAgents`・agent teams を足しました。skill の description は block の外でも context に入ることが多く、その場合は道具を選ぶ手掛かりになります。ただし skill の一覧が予算を超えると description は削られるので、どのセッションでも入るとは限りません。入っているかは `/context` や `/doctor` で確かめられます。確実に通すには、明示の `/delegate` を使います。修正後は同じ条件で、3 回とも `/delegate` から始めました（stub の Mail を使った少数回の比較で、全セッションでの保証ではありません）。tmux の子への送信も 3 回とも `send_message` でした。組み込みの経路を設定で断る deny rule は、組み込み subagent への送信も消すので既定では入れず、[docs/launchers.md](https://github.com/gyroid-eth/orrery/blob/master/docs/launchers.md) に opt-in として書きました。
 
 ### Telemetry にも help map を付け、README と docs の索引を画面のガイド中心に作り直しました
 
@@ -1467,7 +2020,7 @@ ORRERY の Codex App plugin の hook（`run-hook.sh`、子の Codex にも入る
 
 ### PC の再起動・強制終了の後に、子の Resume が拒否されていました
 
-`/delegate` の子の state は、正常に終わったときに retire されます。PC が落ちると retire されないまま残り、dashboard の RESUME も端末の `claude --resume` も `retired_at is missing` で拒否していました（162nd のセミナー: 再起動のたびに手で retire してから戻していた）。dashboard は起動時（と 1 時間ごと）に、この machine が起動する前に書かれたまま、session も生きた lease も無い「動作中」の state と、終わらなかった再開を、再開できる state に戻します。拒否の文も「正常に終わらなかった（PC の強制終了など）」と言い、どうすれば戻るかを示します。起動の前に書かれた live-session の lease は、PID が再利用されうるので生きている印に数えません（[troubleshooting](docs/troubleshooting.md)）。
+`/delegate` の子の state は、正常に終わったときに retire されます。PC が落ちると retire されないまま残り、dashboard の RESUME も端末の `claude --resume` も `retired_at is missing` で拒否していました（162nd のセミナー: 再起動のたびに手で retire してから戻していた）。dashboard は起動時（と 1 時間ごと）に、この machine が起動する前に書かれたまま、session も生きた lease も無い「動作中」の state と、終わらなかった再開を、再開できる state に戻します。拒否の文も「正常に終わらなかった（PC の強制終了など）」と言い、どうすれば戻るかを示します。起動の前に書かれた live-session の lease は、PID が再利用されうるので生きている印に数えません（[troubleshooting](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-troubleshooting.md)）。
 
 ### agentstack-doctor: 動いている ORRERY Mail に足りない機能を知らせます
 
@@ -1502,7 +2055,7 @@ install.sh も、この run で差し替えなかった Mail がこの checkout 
 
 古い（`existing_agent_id` を受け付けない）ORRERY Mail のもとでは、旧形式の state を持つ Claude は、親の有無にかかわらず会話だけで再開されます（MCP なし・hook 無効・Mail なし）。この判定は変えていません。変えたのは見え方です。これまでは理由（`mail_schema_unsupported`）が出ても、直し方は書かれていませんでした。また再開後は、Mail 側の行が retired で `program` が空になるため、走っている行に MAIL UNAVAILABLE が出ていませんでした。いまは、
 
-- `mail_message` と新しい `mail_remedy` に、`./scripts/install.sh --update-mail --dry-run`、続けて `--update-mail` を実行し、会話だけのセッションを終えてから再開し直す手順が入ります。これはこの installer が入れた Mail に当てはまる手順で、dry-run が拒否したら止まって [Mail の更新手順](docs/agentstack-mail-update.md) に従うこと、更新しなければ会話だけの再開のままであることも書きます。再開前の要約、再開の結果、端末に出る notice のどれにも出ます。会話の中の agent には、その更新を自分で実行しないよう伝えます
+- `mail_message` と新しい `mail_remedy` に、`./scripts/install.sh --update-mail --dry-run`、続けて `--update-mail` を実行し、会話だけのセッションを終えてから再開し直す手順が入ります。これはこの installer が入れた Mail に当てはまる手順で、dry-run が拒否したら止まって [Mail の更新手順](https://github.com/gyroid-eth/orrery/blob/master/docs/agentstack-mail-update.md) に従うこと、更新しなければ会話だけの再開のままであることも書きます。再開前の要約、再開の結果、端末に出る notice のどれにも出ます。会話の中の agent には、その更新を自分で実行しないよう伝えます
 - 再開の button は、会話だけになる場合 `RESUME WITHOUT MAIL`（確認が要る場合は `VERIFY & RESUME WITHOUT MAIL`）と表示し、title に理由と直し方を出します
 - 走っている行は、`program` が空でも、tmux の目印から MAIL UNAVAILABLE を出します。codex など、ほかの program の行は従来どおりです
 
@@ -1550,7 +2103,7 @@ Codex の起動時の更新案内は、既定の選択が `npm install -g @opena
 - WSL で画面の server を選ぶと、Windows のセッション0（ssh から起動した WSL。画面を取れない）を検出して警告します
 - 選択は Claude では会話に結び付いた起動の記録（version 3）に、Codex では `child-agents/<name>.tools.json` に残し、resume は同じ設定を作り直すか、できなければ止めます。Claude child の MCP 設定は、launcher と dashboard の resume が同じ `hooks/child_tools.py` で作るようになりました
 
-これは child への方針であって、技術的な隔離ではありません。動いている child への追加、resume での変更、roster・DECK の表示、NEW AGENT の欄はまだありません（[子に渡す道具を選ぶ](docs/delegation.md#子に渡す道具を選ぶ--base----tools)）。
+これは child への方針であって、技術的な隔離ではありません。動いている child への追加、resume での変更、roster・DECK の表示、NEW AGENT の欄はまだありません（[子に渡す道具を選ぶ](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#子に渡す道具を選ぶ--base----tools)）。
 
 ### 並行の hook と bridge の起動で、時間しだいで重複・拒否が起きていました（#55・#122）
 
@@ -1592,7 +2145,7 @@ ORRERY cockpit は `/api/graph?all=1&spawn_only=1` を 6 秒ごとに呼びま�
 
 これまで `install.sh` の再実行は稼働中の Mail を採用し、build には触れませんでした。そのため Mail 側の変更（2026.09.30.4 の `register_agent(existing_agent_id=…)` など）は普通の update では届かず、以前の版の Claude の子は会話だけの resume になっていました。
 
-`./scripts/install.sh --update-mail` は次の順で差し替えます。まず稼働中の Mail を止めずに、新しい build の用意、scratch port で database の snapshot に対する検証、database の backup を済ませます。そのうえで切り替え、新しい build が共有 database で応答しなければ前の build を起動し直します。`env.sh`・autostart・`install-state.json` は、実際に動いている方の build で書きます。差し替えなかったときと戻したときは、終了 status 1 で知らせます。途中で Ctrl-C などで止めた場合も、検証用の snapshot と server を残さず、Mail は前の build か新しい build のどちらかで `env.sh` と一致した状態で終わります。稼働中の接続・token・enrollment の pin・database は失いません。systemd の timer（WSL2 など）でも同じです。`--update-mail` を付けない再実行は、これまでどおり稼働中の build を使い続けます。build が違うときは `notice:` でそれを示します。手順と影響は [docs/agentstack-mail-update.md](docs/agentstack-mail-update.md#--update-mail-による差し替え) を参照してください。
+`./scripts/install.sh --update-mail` は次の順で差し替えます。まず稼働中の Mail を止めずに、新しい build の用意、scratch port で database の snapshot に対する検証、database の backup を済ませます。そのうえで切り替え、新しい build が共有 database で応答しなければ前の build を起動し直します。`env.sh`・autostart・`install-state.json` は、実際に動いている方の build で書きます。差し替えなかったときと戻したときは、終了 status 1 で知らせます。途中で Ctrl-C などで止めた場合も、検証用の snapshot と server を残さず、Mail は前の build か新しい build のどちらかで `env.sh` と一致した状態で終わります。稼働中の接続・token・enrollment の pin・database は失いません。systemd の timer（WSL2 など）でも同じです。`--update-mail` を付けない再実行は、これまでどおり稼働中の build を使い続けます。build が違うときは `notice:` でそれを示します。手順と影響は [docs/agentstack-mail-update.md](https://github.com/gyroid-eth/orrery/blob/master/docs/agentstack-mail-update.md#--update-mail-による差し替え) を参照してください。
 
 ### resume すると whois の model が claude-code に変わっていました（#144）
 
@@ -1685,7 +2238,7 @@ telemetry の deck から Codex の子を resume すると、tmux の session �
 
 Codex の子は、task が始まったことを Codex の記録（receipt）で確かめてから起動を確定します。WSL では Codex の連携（lifecycle hooks）が入っていないことが多く、receipt が無いので、launcher が上限の90秒まで見張ってから「確認できない」と確定していました。子は動いていましたが、spawn の完了と次の操作がその間待たされました。
 
-- **連携を入れれば約7秒になります（根本の対処）。** `scripts/install-codex-app-integration.sh` が WSL でも動くようにしました。これまでは PATH の先頭にある Windows 側の `codex`（`/mnt/c/...`）を拾っていたので、core の installer と同じ規則（WSL では `/mnt` 配下を除き、`--version` に答えるものだけ）で選びます。macOS 以外では launchd の service を作らない `--no-service` が既定です。入れた後に Codex で一度 `/hooks` を開き、AgentStack の hooks を承認してください。手順と画面は [docs/codex-app.md](docs/codex-app.md) にあります。承認の後、長い task でも起動の確定は約7秒でした（実機で 7.1〜7.3 秒）
+- **連携を入れれば約7秒になります（根本の対処）。** `scripts/install-codex-app-integration.sh` が WSL でも動くようにしました。これまでは PATH の先頭にある Windows 側の `codex`（`/mnt/c/...`）を拾っていたので、core の installer と同じ規則（WSL では `/mnt` 配下を除き、`--version` に答えるものだけ）で選びます。macOS 以外では launchd の service を作らない `--no-service` が既定です。入れた後に Codex で一度 `/hooks` を開き、AgentStack の hooks を承認してください。手順と画面は [docs/codex-app.md](https://github.com/gyroid-eth/orrery/blob/master/docs/codex-app.md) にあります。承認の後、長い task でも起動の確定は約7秒でした（実機で 7.1〜7.3 秒）
 - **連携が無い環境でも、短い task は早く確定します。** receipt が無いとき、子の画面に Codex の実行中の表示か応答の表示が出たら、そこで確定します（93秒 → 約10秒）。長い応答の途中で task の文面が画面の外に出ると、これまでどおり90秒待つことがあります（#118 で追跡中）
 
 ### WSL で窓を閉じたときの説明を、実測に合わせました（#116）
@@ -1740,7 +2293,7 @@ WSL で、bound proxy の Codex の親が「proxy に register_agent などが�
 
 ### Claude の子に Claude in Chrome（ブラウザ操作）を明示して渡せるようにしました
 
-`spawn_child.sh --claude-chrome` / `--claude-chrome-device <deviceId>`、`/delegate` の同名フラグ、NEW AGENT の「Explicitly enable Claude in Chrome」で、Claude の子を `--chrome` 付きで起動します。指定しない子の起動コマンドは従来と同じ（inherit）で、Chrome を使えるかは利用者の Claude 設定で決まります。deviceId は子への選択ポリシーで、技術的な隔離ではありません。子は `list_connected_browsers` で接続を確かめて `select_browser` が成功してから自分のタブで操作し、見つからないときは止まって報告します。指定した子は warm pool を使わず cold start します。保証する範囲は新規の cold 起動です。dashboard からの resume は補助機能で、その会話（session ID）の記録があれば `--chrome` とブラウザの選び方を復元し、記録が壊れていれば止めます。記録が無ければ従来どおり再開します（指定したブラウザの復元は保証しません）。公式 docs では WSL は非対応です。Claude Code 2.1.283 のアカウント接続で WSL から Windows のブラウザを操作できたことを 1 台で確認しています。詳細は [docs/delegation.md](docs/delegation.md#claude-child-とブラウザ操作claude-in-chrome)。
+`spawn_child.sh --claude-chrome` / `--claude-chrome-device <deviceId>`、`/delegate` の同名フラグ、NEW AGENT の「Explicitly enable Claude in Chrome」で、Claude の子を `--chrome` 付きで起動します。指定しない子の起動コマンドは従来と同じ（inherit）で、Chrome を使えるかは利用者の Claude 設定で決まります。deviceId は子への選択ポリシーで、技術的な隔離ではありません。子は `list_connected_browsers` で接続を確かめて `select_browser` が成功してから自分のタブで操作し、見つからないときは止まって報告します。指定した子は warm pool を使わず cold start します。保証する範囲は新規の cold 起動です。dashboard からの resume は補助機能で、その会話（session ID）の記録があれば `--chrome` とブラウザの選び方を復元し、記録が壊れていれば止めます。記録が無ければ従来どおり再開します（指定したブラウザの復元は保証しません）。公式 docs では WSL は非対応です。Claude Code 2.1.283 のアカウント接続で WSL から Windows のブラウザを操作できたことを 1 台で確認しています。詳細は [docs/delegation.md](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#claude-child-とブラウザ操作claude-in-chrome)。
 
 ### NEW AGENT の Codex でも、旧世代のモデルを「more models」に畳みます
 
@@ -1797,7 +2350,7 @@ hook の自動承認はしません。調査と実装は kame447 さんによる
 
 ### Mail 更新手順の検証と確認が、環境によって失敗していました（#79・#84）
 
-[docs/agentstack-mail-update.md](docs/agentstack-mail-update.md) の手順3で、隔離した検証用の Mail が稼働中の Mail と同じ管理 socket を開こうとして起動直後に落ちていました。管理 socket も検証用の場所に書き換え、稼働中の場所を指したままの設定が残っていれば起動前に止まるようにしました。手順7の稼働確認も、Homebrew の Python から作った venv では process が `Python.app` として見えて失敗していたので、判定を `candidates/<sha>/venv/bin/` に変えました。
+[docs/agentstack-mail-update.md](https://github.com/gyroid-eth/orrery/blob/master/docs/agentstack-mail-update.md) の手順3で、隔離した検証用の Mail が稼働中の Mail と同じ管理 socket を開こうとして起動直後に落ちていました。管理 socket も検証用の場所に書き換え、稼働中の場所を指したままの設定が残っていれば起動前に止まるようにしました。手順7の稼働確認も、Homebrew の Python から作った venv では process が `Python.app` として見えて失敗していたので、判定を `candidates/<sha>/venv/bin/` に変えました。
 
 ## 2026.09.25
 
@@ -1863,7 +2416,7 @@ isolated worktree は `/tmp/cc-worktrees` に固定されていたため、再�
 
 ### launcher を通らずに起動した常駐 bot が、local credential を持てませんでした（#56）
 
-tmux に常駐する親なしの bot（Claude Channels bot など）は、launcher の外で素の `claude --channels ...` として起動されてきました。そのため local credential が一度も保存されず、SessionStart の案内が誘導する `agentstack-reregister` は `stage=local-token reason=credential-unavailable` で必ず失敗していました。credential が消えたのではなく、保存される経路が無かったためです。こうした bot を製品の経路に乗せる部品を 3 つ加えました。手順は [docs/persistent-agents.md](docs/persistent-agents.md) にあります。
+tmux に常駐する親なしの bot（Claude Channels bot など）は、launcher の外で素の `claude --channels ...` として起動されてきました。そのため local credential が一度も保存されず、SessionStart の案内が誘導する `agentstack-reregister` は `stage=local-token reason=credential-unavailable` で必ず失敗していました。credential が消えたのではなく、保存される経路が無かったためです。こうした bot を製品の経路に乗せる部品を 3 つ加えました。手順は [docs/persistent-agents.md](https://github.com/gyroid-eth/orrery/blob/master/docs/persistent-agents.md) にあります。
 
 - **credential の enroll**（`agentstack-enroll inspect | claim | recover`）。ORRERY Mail がローカルの Unix 管理 socket（0600、peer UID 検査、稼働中の server instance に pin）を公開します。CLI は数値 agent id・project・期待する `credential_generation` を固定し、既存 row を compare-and-swap で更新して、server が受理した後にだけ 0600 の local credential を有効にします。alias も新しい row も作らず、結果・audit・log に secret は出ません。MCP / proxy の catalog には存在せず、operator が local terminal で実行するものです
 - **常駐 profile と起動 wrapper**（`agentstack-persistent inspect | run --profile`）。wrapper は instance lock を取り、保存済み credential を同じ row と照合し、観測された standalone の Mail alias を同名の bound proxy に置き換える MCP overlay を書いてから、設定された command を `exec` します。該当する alias が無ければ `orrery-mail` を 1 本生成します。interactive の Claude は通常の `--channels plugin:...` をそのまま使います（`--strict-mcp-config` は Channels を無効化するため使いません）。exec 前の検査は Claude の実効設定源を有限に列挙し、固定の reason と path で fail-closed します
@@ -1873,7 +2426,7 @@ tmux に常駐する親なしの bot（Claude Channels bot など）は、launch
 
 macOS 1 台で、既存の Channels bot 1 体を `recover` で enroll して確認しました。launchd から起動した wrapper、本番の headless provider 配送、2 台目の機体は未検証です。
 
-enroll の socket は新しい Mail build が公開します。稼働中の Mail は再 install で adopt されるだけで入れ替わらないので、enroll を使うには [docs/agentstack-mail-update.md](docs/agentstack-mail-update.md) の手順で Mail を切り替えてください。
+enroll の socket は新しい Mail build が公開します。稼働中の Mail は再 install で adopt されるだけで入れ替わらないので、enroll を使うには [docs/agentstack-mail-update.md](https://github.com/gyroid-eth/orrery/blob/master/docs/agentstack-mail-update.md) の手順で Mail を切り替えてください。
 
 ### docs: ORRERY Mail の更新手順を installer の配置に合わせました
 
@@ -2021,7 +2574,7 @@ DECK から RESUME した Codex の子が、起動時に選ばれた専用の設
 
 手元の macOS での実測（Codex CLI 0.154.0、待機のみの子、プロセス木全体の `phys_footprint` 合計）では、10 プロセス 658 MB が 5 プロセス 318 MB になりました。**環境と構成に依存する値**で、物理メモリがその分解放されることを保証するものではありません。
 
-絞った子には、初回のプロンプトで「持っていないツール」と「必要なら親に相談すること」を伝えます。**測った範囲では、後から設定を有効に戻しても、その会話では呼び出せませんでした**（設定変更後、`/mcp` の実行後、同じ会話を新しいプロセスで再開した後、いずれも呼び出しを確認できていません）。詳細と限界は [docs/delegation.md](docs/delegation.md) にあります。
+絞った子には、初回のプロンプトで「持っていないツール」と「必要なら親に相談すること」を伝えます。**測った範囲では、後から設定を有効に戻しても、その会話では呼び出せませんでした**（設定変更後、`/mcp` の実行後、同じ会話を新しいプロセスで再開した後、いずれも呼び出しを確認できていません）。詳細と限界は [docs/delegation.md](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md) にあります。
 
 ### エージェントの使用量表示
 

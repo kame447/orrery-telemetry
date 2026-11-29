@@ -10,6 +10,13 @@ from collections import OrderedDict, deque
 from copy import deepcopy
 from typing import Callable
 
+if __package__:
+    from .agent_process import UNKNOWN_REASONS
+    from .agent_card import AGY_BROWSER_UNRECORDED, AGY_LAUNCH_UNRECORDED
+else:
+    from agent_process import UNKNOWN_REASONS
+    from agent_card import AGY_BROWSER_UNRECORDED, AGY_LAUNCH_UNRECORDED
+
 WINDOWS = {'all': None, 'day': 86400, '15m': 900,
            **{'m'+str(n): n*60 for n in range(15, 43201, 15)}}
 NAME = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,95}\Z')
@@ -17,6 +24,14 @@ MODEL = re.compile(r'[A-Za-z0-9_.:+-]+(?:/[A-Za-z0-9_.:+-]+)?\Z')
 EVENT_KEY = re.compile(r'[a-f0-9]{32}\Z')
 STATES = {'run', 'idle', 'finished', 'gone', 'retired', 'unknown'}
 ACTS = {'work', 'wait', 'ask', 'question'}
+PHASE_ELAPSED = re.compile(
+    r'(?:[0-9]{1,4}h(?: [0-9]{1,3}m)?(?: [0-9]{1,2}s)?|[0-9]{1,3}m(?: [0-9]{1,2}s)?|[0-9]{1,2}s)')
+
+
+PERMISSION_UNKNOWN_REASONS = {
+    'process': UNKNOWN_REASONS,
+    'launch': frozenset({AGY_BROWSER_UNRECORDED, AGY_LAUNCH_UNRECORDED}),
+}
 
 
 def png_image(data):
@@ -84,10 +99,34 @@ def project_agent(row):
     # task/group metadata or the remaining annotation dictionary.
     if isinstance(role, str) and role.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in role):
         result['role'] = role.strip()[:40]
+    # Only status and fixed reasons cross this boundary. Inactive rows do
+    # not show a running process's permission.
+    if running is True:
+        if row.get('computer_use') in ('off', 'view', 'control'):
+            result['computer_use'] = row['computer_use']
+        if type(row.get('browser_use')) is bool:
+            result['browser_use'] = row['browser_use']
+        if 'computer_use' in result and row.get('computer_use_source') in ('launch', 'relay'):
+            result['computer_use_source'] = row['computer_use_source']
+        if 'browser_use' in result and row.get('browser_use_source') == 'launch':
+            result['browser_use_source'] = 'launch'
+        permission_source = row.get('permission_source')
+        reason_allowlist = PERMISSION_UNKNOWN_REASONS.get(permission_source) if isinstance(permission_source, str) else None
+        if reason_allowlist:
+            for key in ('computer_use', 'browser_use'):
+                reason_key = key + '_reason'
+                reason = row.get(reason_key)
+                if key not in result and isinstance(reason, str) and reason in reason_allowlist:
+                    result[reason_key] = reason
     duration = row.get('work_disp')
     if (act == 'work' and isinstance(duration, str)
             and re.fullmatch(r'[0-9]{1,6}(?:s|m[0-9]{2}s|h[0-9]{2}m)', duration)):
         result['work_disp'] = duration
+    if running is True and row.get('reader_phase') == 'compacting':
+        result['reader_phase'] = 'compacting'
+        elapsed = row.get('reader_phase_elapsed')
+        if isinstance(elapsed, str) and PHASE_ELAPSED.fullmatch(elapsed):
+            result['reader_phase_elapsed'] = elapsed
     if 'mail_instance_id' in row or 'mail_agent_id' in row:
         instance=row.get('mail_instance_id');agent=row.get('mail_agent_id')
         # FreshRuntime publishes uuid4().hex. Keep those opaque bytes unchanged;
@@ -425,11 +464,26 @@ class MobileMailStore:
             self._cache[key]=(expiry,encoded,deepcopy(item));self._bytes+=encoded
             return not evicted
 
-    def message(self,window,key):
+    def _issued_event(self,window,key):
         with self._lock:
             self._expire();issued=self._issued.get((window,key))
             if self._closed or issued is None:raise LookupError('event_not_issued_or_expired')
-            expected=dict(issued[1]);scope=self._scope;generation=self._generation
+            return dict(issued[1]),self._scope,self._generation
+
+    def subject(self,window,key):
+        expected,scope,generation=self._issued_event(window,key)
+        raw=self.upstream.message(window,key,'subject')
+        if not isinstance(raw,dict) or raw.get('scope')!=scope or raw.get('event')!=expected:
+            raise LookupError('event_changed')
+        subject=raw.get('subject')
+        if not isinstance(subject,str) or len(subject)>160:raise ValueError('content_bounds')
+        importance=raw.get('importance')
+        with self._lock:
+            if self._closed or self._generation!=generation:raise LookupError('reader_generation_changed')
+        return {'subject':subject,'importance':importance if importance in ('high','urgent') else 'normal'}
+
+    def message(self,window,key):
+        expected,scope,generation=self._issued_event(window,key)
         try:
             revision=checked_content(self.upstream.message(window,key,'revision'),content=False)
             if revision['scope']!=scope:

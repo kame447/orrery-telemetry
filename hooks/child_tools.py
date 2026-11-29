@@ -6,17 +6,17 @@ A selection has two parts:
 ``base``
     ``"default"`` keeps the launch as it was before this option existed:
     a Claude child gets ORRERY Mail as its only configured MCP server, while
-    Claude in Chrome and the built-in macOS computer use still follow the
-    user's own settings and the child's working directory; a Codex child
-    inherits the user's MCP servers with direct screen and Chrome access
+    Claude in Chrome follows the launch selection. On macOS the generated
+    relay provides computer use. A Codex child inherits the user's unrelated
+    MCP servers, with desktop and Chrome access
     requiring selection. ``"mail-only"`` promises that the child
     gets nothing beyond ORRERY Mail except what ``tools`` names.
 
 ``tools``
     ``browser`` (Claude in Chrome, optionally a deviceId), ``chrome_extension``
     (the bundled Chrome extension plugin in Codex), ``screen`` (
-    computer use, ``read`` or ``operate``; either the built-in macOS computer
-    use of Claude Code or a user MCP server such as Windows-MCP), ``mcp``
+    computer use, ``read`` or ``operate``; the generated relay on macOS,
+    or a named MCP server such as Windows-MCP), ``mcp``
     (user MCP servers chosen by name) and ``approve_all`` (servers in ``mcp``
     whose every tool is approved; the CLI form is ``mcp:<server>:all``).
 
@@ -63,18 +63,23 @@ import copy
 import json
 import os
 import re
+import shlex
+import shutil
 import runpy
 import subprocess
 import sys
 import tempfile
+import uuid
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 BASES = ("default", "mail-only")
 ACCESS = ("read", "operate")
-TOOL_KINDS = ("browser", "chrome_extension", "screen", "mcp", "approve_all")
+BROWSER_MODES = ("off", "temporary", "personal")
+TOOL_KINDS = ("browser", "browser_mode", "browser_off", "chrome_extension", "screen", "screen_off", "mcp", "approve_all")
 CODEX_CHROME_PLUGIN = "chrome@openai-bundled"
+CODEX_NATIVE_CUA_PLUGIN = "unified-computer-use@openai-bundled"
 SERVER_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 DEVICE_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 # Claude Code's built-in computer use server (macOS only). It is enabled per
@@ -108,9 +113,9 @@ TOOL_TABLE: dict[str, dict[str, dict[str, tuple[str, ...]]]] = {
     },
 }
 # Browser MCP: chrome-devtools-mcp. Source: the tools/list of 1.10.1 (30
-# tools, read with an MCP initialize + tools/list on 2026-10-05). The real
-# definition is usually unpinned (``npx chrome-devtools-mcp@latest``), so a
-# version that is not listed, or no version at all, is classified by tool NAME
+# tools, read with an MCP initialize + tools/list on 2026-10-05). Generated
+# definitions use that version. A user configuration with an unlisted version
+# or without a pin is classified by tool NAME
 # (the "*" entry): only the names below are exposed and approved, one by one,
 # and a tool a newer version adds is neither exposed nor approved. "all" is
 # listed only for a pinned version, so ``mcp:<server>:all`` still needs one.
@@ -131,9 +136,10 @@ _CHROME_DEVTOOLS_OPERATE = (
     "performance_start_trace", "performance_stop_trace", "lighthouse_audit",
     "get_network_request", "take_screenshot", "take_snapshot",
 )
+CHROME_DEVTOOLS_VERSION = "1.10.1"
 TOOL_TABLE["chrome-devtools-mcp"] = {
     "*": {"read": _CHROME_DEVTOOLS_READ, "operate": _CHROME_DEVTOOLS_OPERATE},
-    "1.10.1": {
+    CHROME_DEVTOOLS_VERSION: {
         "read": _CHROME_DEVTOOLS_READ,
         "operate": _CHROME_DEVTOOLS_OPERATE,
         "all": tuple(sorted(_CHROME_DEVTOOLS_READ + _CHROME_DEVTOOLS_OPERATE)),
@@ -176,6 +182,15 @@ def screen_mode(spec: dict) -> str | None:
     return "off" if SCREEN_SERVER in tools.get("mcp", ()) else None
 
 
+def check_screen_relay(spec):
+    """Validate the interpreter for a managed relay without creating a binding."""
+    if screen_mode(spec) is not None:
+        try:
+            _screen_state()["_python"](os.environ.get("AGENTSTACK_MAIL_ENV"))
+        except (OSError, ValueError) as exc:
+            raise ToolsError("The Computer use relay Python is unavailable") from exc
+
+
 def screen_definition(spec, runtime, project, child, generation, **options):
     mode = screen_mode(spec)
     if not generation:
@@ -204,9 +219,27 @@ def _cua_server(name: str, definition=None) -> bool:
     return False
 
 
-def _check_screen_source(spec, name, definition):
-    if screen_mode(spec) is not None and name != SCREEN_SERVER and _cua_server(name, definition):
+def _check_screen_source(spec, name, definition, *, platform=None):
+    if name == SCREEN_SERVER:
+        return
+    if (platform or sys.platform) == "darwin" and (
+            _cua_server(name, definition) or _native_desktop_server(name, definition)):
+        raise ToolsError("Use orrery-screen for Computer use on macOS")
+    if screen_mode(spec) is not None and _cua_server(name, definition):
         raise ToolsError("orrery-screen cannot be combined with a direct Cua Driver server")
+
+
+def _gui_node_repl(definition: dict) -> bool:
+    command = definition.get("command")
+    if not isinstance(command, str) or Path(command).name not in {"node_repl", "node_repl.exe"}:
+        return False
+    env = definition.get("env")
+    return "cua_node" in Path(command).parts or (isinstance(env, dict) and any(
+        key in env for key in ("SKY_CUA_SERVICE_PATH", "NODE_REPL_INSTRUCTIONS_USE_CASE_COMPUTER_USE")))
+
+
+def _native_desktop_server(name: str, definition: dict) -> bool:
+    return name in (BUILTIN_SCREEN, "cua_repl") or _gui_node_repl(definition)
 
 
 def looks_like_agent_mail(name: str) -> bool:
@@ -227,12 +260,8 @@ def _server_name(value: Any, what: str) -> str:
 # --------------------------------------------------------------------------- #
 # the selection
 # --------------------------------------------------------------------------- #
-def normalize(base: Any = None, tools: Any = None) -> dict:
-    """Validate an API/CLI selection and return {"base", "tools"}.
-
-    ``tools`` holds only the kinds that were selected: ``browser`` as
-    {"device": str}, ``screen`` as {"access", "server"} (server None means the
-    built-in computer use) and ``mcp`` as a sorted list of server names."""
+def normalize_selection(base: Any = None, tools: Any = None) -> dict:
+    """Validate and canonicalize the selection independent of launch policy."""
     if base is None:
         base = "default"
     if base not in BASES:
@@ -245,6 +274,11 @@ def normalize(base: Any = None, tools: Any = None) -> dict:
     if unknown:
         raise ToolsError(f"unknown tools: {', '.join(unknown)}")
     result: dict[str, Any] = {}
+    if "browser_mode" in tools:
+        mode = tools["browser_mode"]
+        if mode not in BROWSER_MODES or any(key in tools for key in ("browser", "browser_off", "chrome_extension")):
+            raise ToolsError("Select one Browser mode")
+        result["browser_mode"] = mode
 
     if "browser" in tools:
         browser = tools["browser"]
@@ -264,6 +298,20 @@ def normalize(base: Any = None, tools: Any = None) -> dict:
         if tools["chrome_extension"] is not True:
             raise ToolsError("tools.chrome_extension must be true")
         result["chrome_extension"] = True
+
+    if "browser_off" in tools:
+        if tools["browser_off"] is not True:
+            raise ToolsError("tools.browser_off must be true")
+        if "browser" in tools or "chrome_extension" in tools:
+            raise ToolsError("Browser Off cannot be combined with a browser selection")
+        result["browser_off"] = True
+
+    if "screen_off" in tools:
+        if tools["screen_off"] is not True:
+            raise ToolsError("tools.screen_off must be true")
+        if "screen" in tools:
+            raise ToolsError("Computer use Off cannot be combined with a screen selection")
+        result["screen_off"] = True
 
     if "screen" in tools:
         screen = tools["screen"]
@@ -288,6 +336,10 @@ def normalize(base: Any = None, tools: Any = None) -> dict:
         checked = [_server_name(name, "tools.mcp entry") for name in names]
         if len(set(checked)) != len(checked):
             raise ToolsError("tools.mcp lists a server twice")
+        if (result.get("browser_off") or "browser_mode" in result) and "chrome-devtools" in checked:
+            raise ToolsError("A Browser mode cannot be combined with an explicit chrome-devtools MCP")
+        if result.get("screen_off") and any(_cua_server(name) for name in checked):
+            raise ToolsError("Computer use Off cannot be combined with an explicit screen MCP")
         screen_server = (result.get("screen") or {}).get("server")
         if screen_server in checked:
             raise ToolsError(
@@ -309,11 +361,39 @@ def normalize(base: Any = None, tools: Any = None) -> dict:
     return {"base": base, "tools": result}
 
 
+def normalize(base: Any = None, tools: Any = None, *, platform: str | None = None) -> dict:
+    """Validate a launch selection and use the managed relay for macOS Cua."""
+    spec = normalize_selection(base, tools)
+    result = spec["tools"]
+    if platform is None:
+        platform = sys.platform
+    if platform == "darwin":
+        screen = result.get("screen")
+        names = result.get("mcp", [])
+        direct = {name for name in names if name != SCREEN_SERVER and _cua_server(name)}
+        if screen and (screen["server"] is None or _cua_server(screen["server"])):
+            screen["server"] = SCREEN_SERVER
+        if direct:
+            if screen and screen["server"] != SCREEN_SERVER:
+                raise ToolsError("Select one screen server")
+            result.setdefault("screen", {"access": "operate", "server": SCREEN_SERVER})
+        if SCREEN_SERVER == result.get("screen", {}).get("server"):
+            direct.add(SCREEN_SERVER)
+        for key in ("mcp", "approve_all"):
+            if key in result:
+                remaining = [name for name in result[key] if name not in direct]
+                if remaining:
+                    result[key] = remaining
+                else:
+                    result.pop(key)
+    return spec
+
+
 def parse_cli(values: list[str]) -> dict:
     """Turn /delegate --tools values into a ``tools`` object.
 
     Accepted forms (comma separated or repeated): ``browser``,
-    ``browser:<deviceId>``, ``chrome-extension``, ``screen`` (= operate), ``screen:read``,
+    ``browser:<deviceId>``, ``chrome-extension``, ``no-screen``, ``screen`` (= operate), ``screen:read``,
     ``screen:operate``, ``screen:<read|operate>:<server>``, ``mcp:<server>``
     and ``mcp:<server>:all`` (also approve every tool of that server)."""
     tools: dict[str, Any] = {}
@@ -326,10 +406,18 @@ def parse_cli(values: list[str]) -> dict:
                 if "browser" in tools:
                     raise ToolsError("--tools browser given twice")
                 tools["browser"] = {"device": rest}
+            elif kind == "browser-mode" and rest in BROWSER_MODES:
+                if "browser_mode" in tools:
+                    raise ToolsError("Select one Browser mode")
+                tools["browser_mode"] = rest
+            elif item == "no-browser":
+                tools["browser_off"] = True
             elif item == "chrome-extension":
                 if "chrome_extension" in tools:
                     raise ToolsError("--tools chrome-extension given twice")
                 tools["chrome_extension"] = True
+            elif item == "no-screen":
+                tools["screen_off"] = True
             elif kind == "screen":
                 if "screen" in tools:
                     raise ToolsError("--tools screen given twice")
@@ -349,8 +437,8 @@ def parse_cli(values: list[str]) -> dict:
                     tools.setdefault("approve_all", []).append(name)
             else:
                 raise ToolsError(
-                    f"unknown --tools entry {item!r} (browser[:deviceId], chrome-extension, "
-                    "screen[:read|:operate[:server]], mcp:<server>[:all])")
+                    f"unknown --tools entry {item!r} (browser[:deviceId], no-browser, chrome-extension, "
+                    "no-screen, screen[:read|:operate[:server]], mcp:<server>[:all])")
     return tools
 
 
@@ -364,7 +452,7 @@ def check_provider(spec: dict, provider: str) -> None:
     if "chrome_extension" in tools:
         if provider != "codex":
             raise ToolsError("chrome-extension is available only for Codex children")
-        if screen_mode(spec) is not None:
+        if sys.platform != "darwin" and screen_mode(spec) is not None:
             raise ToolsError("chrome-extension cannot be combined with orrery-screen")
     if provider == "codex":
         browser = tools.get("browser")
@@ -380,16 +468,30 @@ def check_provider(spec: dict, provider: str) -> None:
                 "screen server (screen:<read|operate>:<server>)")
     elif provider in ("dsh", "hermes"):
         return
+    elif provider in ("gemini", "antigravity", "agy") and sys.platform in {"darwin", "linux"}:
+        names = tools.get("mcp", [])
+        screen = tools.get("screen")
+        if (spec["base"] != "default" or set(tools) - {"screen", "screen_off", "mcp", "browser_mode"}
+                or (screen and screen["server"] != SCREEN_SERVER)
+                or any(name != SCREEN_SERVER for name in names)):
+            raise ToolsError("Antigravity supports only the managed Computer use selection")
+        if sys.platform == "linux" and not running_in_wsl() and screen_mode(spec) is not None:
+            raise ToolsError("Computer use requires Windows Cua Driver when running Antigravity on Linux")
     elif provider != "claude":
         if restrictive(spec):
             raise ToolsError(f"base and tools are not supported for provider: {provider}")
 
 
-def merge_chrome(spec: dict, chrome: bool, device: str) -> tuple[bool, str]:
+def merge_chrome(spec: dict, chrome: bool, device: str, *, provider="claude") -> tuple[bool, str]:
     """Combine the older claude_chrome fields with tools.browser.
 
     Both may be given only when they agree on the deviceId."""
     browser = spec["tools"].get("browser")
+    mode = spec["tools"].get("browser_mode")
+    if (spec["tools"].get("browser_off") or mode in ("off", "temporary")) and (chrome or device):
+        raise ToolsError("Browser Off cannot be combined with Claude in Chrome")
+    if mode == "personal" and provider == "claude":
+        return True, device
     if browser is None:
         return chrome, device
     if chrome and device and browser["device"] and device != browser["device"]:
@@ -408,7 +510,11 @@ def _direct_chrome_package(definition: dict) -> str | None:
     args = definition.get("args") or []
     if not isinstance(command, str) or not isinstance(args, list):
         return None
-    if re.split(r"[/\\]", command)[-1] not in ("npx", "npx.cmd", "npx.exe"):
+    launcher = re.split(r"[/\\]", command)[-1]
+    if (launcher == "node.exe" and args and isinstance(args[0], str)
+            and args[0].lower().replace("\\", "/").endswith("/node_modules/npm/bin/npx-cli.js")):
+        args = args[1:]
+    elif launcher not in ("npx", "npx.cmd", "npx.exe"):
         return None
     options = True
     for word in args:
@@ -538,18 +644,6 @@ def _project_entry(settings: dict, cwd: str) -> dict:
     return {}
 
 
-def computer_use_enabled(settings: dict, cwd: str) -> bool:
-    """Whether Claude Code offers its built-in computer use in this directory.
-
-    Measured 2026-09-30 (Claude Code 2.1.285): the server reaches a child only
-    when the child's project has it in enabledMcpServers."""
-    project = _project_entry(settings, cwd)
-    enabled = project.get("enabledMcpServers")
-    disabled = project.get("disabledMcpServers")
-    return (isinstance(enabled, list) and BUILTIN_SCREEN in enabled
-            and not (isinstance(disabled, list) and BUILTIN_SCREEN in disabled))
-
-
 def _copyable_definition(name: str, settings: dict, cwd: str) -> dict:
     """The user's definition of one server, checked so a copy works and holds no secret."""
     project = _project_entry(settings, cwd).get("mcpServers")
@@ -587,6 +681,22 @@ def _copyable_definition(name: str, settings: dict, cwd: str) -> dict:
     return dict(definition)
 
 
+def claude_native_screen_flags(platform=None) -> list[str]:
+    if (platform or sys.platform) != "darwin":
+        return []
+    deny = json.dumps({"deniedMcpServers": [{"serverName": BUILTIN_SCREEN}]}, separators=(",", ":"))
+    return ["--settings", deny, "--disallowed-tools", f"mcp__{BUILTIN_SCREEN}"]
+
+
+def claude_sandbox_flags(flags: list[str], *, sandbox: bool) -> list[str]:
+    settings = {"sandbox": {"enabled": sandbox}}
+    if "--settings" not in flags:
+        return [*flags, "--settings", json.dumps(settings, separators=(",", ":"))]
+    index = flags.index("--settings") + 1
+    settings = {**json.loads(flags[index]), **settings}
+    return [*flags[:index], json.dumps(settings, separators=(",", ":")), *flags[index + 1:]]
+
+
 def claude_chrome_allowed_tools() -> list[str]:
     """Known Claude in Chrome tools approved only for a Chrome launch."""
     return [f"mcp__claude-in-chrome__{tool}" for tool in CLAUDE_CHROME_TOOLS]
@@ -598,8 +708,10 @@ def claude_plan(spec: dict, *, cwd: str, chrome: bool, claude_json: str,
 
     Raises ToolsError whenever the selection cannot be honoured."""
     platform = platform or sys.platform
+    spec = normalize(spec["base"], spec["tools"], platform=platform)
     tools = spec["tools"]
-    chrome = chrome or "browser" in tools
+    mode = tools.get("browser_mode")
+    chrome = chrome or "browser" in tools or mode == "personal"
     mail_only = spec["base"] == "mail-only"
     settings = _load_claude_settings(claude_json)
     servers: dict[str, dict] = {}
@@ -608,28 +720,13 @@ def claude_plan(spec: dict, *, cwd: str, chrome: bool, claude_json: str,
     disallowed: list[str] = []
 
     screen = tools.get("screen")
-    builtin_screen = screen is not None and screen["server"] is None
-    if builtin_screen:
-        if platform != "darwin":
-            raise ToolsError(
-                "the built-in computer use exists only on macOS; on this OS name "
-                "the screen server: screen:<read|operate>:<server>")
-        if screen["access"] == "read":
-            raise ToolsError(
-                "computer use is not in the classification table, so it can only be "
-                "given as operate (screen:operate)")
-        if not computer_use_enabled(settings, cwd):
-            raise ToolsError(
-                f"computer use is not enabled for {cwd}. Claude Code offers it only "
-                "in projects where it was enabled with /mcp; enable it there or "
-                "start the child in such a directory (a --worktree child has its "
-                "own directory)")
-    elif mail_only and platform == "darwin" and computer_use_enabled(settings, cwd):
-        raise ToolsError(
-            f"computer use is enabled for {cwd}, and there is not yet a verified "
-            "way to keep it from a mail-only child. Start the child in another "
-            "directory, or select screen:operate")
+    if screen and screen["server"] is None:
+        raise ToolsError("The built-in computer use exists only on macOS; on this OS name "
+                         "the screen server: screen:<read|operate>:<server>")
 
+    if platform == "darwin":
+        flags += claude_native_screen_flags(platform)[:2]
+        disallowed.append(f"mcp__{BUILTIN_SCREEN}")
     names = list(tools.get("mcp", ()))
     if screen is not None and screen["server"] is not None:
         names.append(screen["server"])
@@ -639,7 +736,9 @@ def claude_plan(spec: dict, *, cwd: str, chrome: bool, claude_json: str,
                 servers[name] = managed_screen
             continue
         servers[name] = _copyable_definition(name, settings, cwd)
-        _check_screen_source(spec, name, servers[name])
+        if mode and _codex_chrome_server(name, servers[name]):
+            raise ToolsError("Select one browser server")
+        _check_screen_source(spec, name, servers[name], platform=platform)
 
     for name in names:
         if name == SCREEN_SERVER:
@@ -656,7 +755,12 @@ def claude_plan(spec: dict, *, cwd: str, chrome: bool, claude_json: str,
         allowed += [f"mcp__{name}__{tool}" for tool in exposed]
         disallowed += [f"mcp__{name}__{tool}" for tool in hidden]
 
-    if mail_only and not chrome:
+    if mode == "temporary":
+        name, definition = _browser_mcp(mode)
+        if name in servers:
+            raise ToolsError("Select one browser server")
+        servers[name] = definition
+    if (mail_only or tools.get("browser_off") or mode in ("off", "temporary")) and not chrome:
         flags.append("--no-chrome")
     if allowed:
         flags += ["--allowed-tools", ",".join(allowed)]
@@ -699,22 +803,171 @@ def _native_codex_browser(config: dict, *, explicit: bool = False) -> tuple[str,
     return name, copy.deepcopy({key: value for key, value in definition.items() if key != 'enabled'})
 
 
+def _personal_chrome(definition):
+    args = definition.get("args", ())
+    return (isinstance(args, list) and any(arg in ("--autoConnect", "--auto-connect", "--autoConnect=true",
+                                                  "--auto-connect=true") for arg in args)
+            and "false" not in args
+            and not any(arg.split("=", 1)[0] in ("--isolated", "--userDataDir", "--user-data-dir",
+                "--browserUrl", "--browser-url", "--wsEndpoint", "--ws-endpoint", "--config", "-u", "-w")
+                        for arg in args if isinstance(arg, str)))
+
+
+def _browser_npx(home=None):
+    command = shutil.which("npx")
+    if command and (sys.platform != "linux" or not running_in_wsl() or shutil.which("node")):
+        return {"command": command}
+    # A user service can have a much shorter PATH than the login shell.
+    home = home or Path.home()
+    nvm = Path(os.environ.get("NVM_DIR") or home / ".nvm").expanduser()
+    versions = nvm / "versions" / "node"
+    installed = [folder for folder in versions.glob("v*") if re.fullmatch(r"v\d+\.\d+\.\d+", folder.name)]
+    installed.sort(key=lambda folder: tuple(map(int, folder.name[1:].split("."))), reverse=True)
+    managed_node = Path(os.environ.get("AGENTSTACK_DSH_NODE", ""))
+    directories = [home / ".local/bin", home / ".nodebrew/current/bin", *(folder / "bin" for folder in installed)]
+    if managed_node.is_absolute() and managed_node.is_file() and os.access(managed_node, os.X_OK):
+        directories.insert(0, managed_node.parent)
+    for directory in directories:
+        if not all(path.is_file() and os.access(path, os.X_OK) for path in (directory / "npx", directory / "node")):
+            continue
+        # npx's env-based shebang must find Node beside the selected executable.
+        path = os.pathsep.join(filter(None, (str(directory), os.environ.get("PATH", os.defpath))))
+        return {"command": str(directory / "npx"), "env": {"PATH": path}}
+    raise ToolsError("Install Node.js to use Chrome DevTools")
+
+
+def _windows_browser_npx():
+    """Use Windows Node so autoConnect discovers the Windows Chrome profile."""
+    commands = [shutil.which("node.exe"), "/mnt/c/Program Files/nodejs/node.exe", "/c/Program Files/nodejs/node.exe"]
+    for command in filter(None, commands):
+        node = Path(command)
+        script = node.with_name("node_modules") / "npm/bin/npx-cli.js"
+        if not node.is_absolute() or not node.is_file() or not os.access(node, os.X_OK) or not script.is_file():
+            continue
+        try:
+            windows_path = subprocess.check_output(["wslpath", "-w", str(script)], text=True, timeout=2).strip()
+        except (OSError, subprocess.SubprocessError):
+            break
+        if re.fullmatch(r"[A-Za-z]:\\[^\x00-\x1f]+", windows_path):
+            return {"command": str(node), "args": [windows_path]}
+    raise ToolsError("My Chrome requires Windows Node.js with npm when running in WSL")
+
+
+WSL_TEMPORARY_BROWSER_MISSING = "Temporary Chrome needs Chrome or Chromium installed inside WSL."
+WSL_TEMPORARY_BROWSER_INSTALL = "sudo apt install ./google-chrome-stable_current_amd64.deb"
+
+
+def _temporary_browser_runtime(home=None):
+    runtime = _browser_npx(home)
+    if sys.platform != "linux" or not running_in_wsl():
+        return runtime, []
+    # Node runs in WSL for this mode. Pin a Linux executable so Puppeteer
+    # cannot choose a Windows browser and cross the WSL debugging boundary.
+    for name in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+        command = shutil.which(name)
+        if command and Path(command).resolve().suffix.lower() != ".exe":
+            return runtime, ["--executablePath", command]
+    raise ToolsError(WSL_TEMPORARY_BROWSER_MISSING)
+
+
+def _browser_mcp(mode, codex_config=None):
+    if mode == "personal" and codex_config is not None:
+        configured = _native_codex_browser(codex_config, explicit=True)
+        if configured:
+            if not _personal_chrome(configured[1]):
+                raise ToolsError("My Chrome requires Chrome DevTools with autoConnect")
+            return configured
+    if mode == "temporary":
+        runtime, browser_args = _temporary_browser_runtime()
+        options = ["--isolated", *browser_args]
+    else:
+        runtime = (_windows_browser_npx() if sys.platform == "linux" and running_in_wsl() else _browser_npx())
+        options = ["--autoConnect"]
+    package = f"chrome-devtools-mcp@{CHROME_DEVTOOLS_VERSION}"
+    args = [*runtime.get("args", ()), "-y", package, *options, "--no-usage-statistics"]
+    return "chrome-devtools", {**runtime, "args": args}
+
+
+def launch_browser_modes(codex_config, *, home=None, unavailable=None):
+    choices = {key: ["off"] for key in ("claude-code", "codex", "dsh", "hermes")}
+    try:
+        _temporary_browser_runtime(home)
+    except ToolsError as error:
+        have_temporary = False
+        if unavailable is not None and sys.platform == "linux" and running_in_wsl():
+            detail = {"reason": str(error)}
+            if str(error) == WSL_TEMPORARY_BROWSER_MISSING:
+                detail.update(
+                    instruction="On x86-64 Ubuntu, download the official Chrome .deb and run this in its folder.",
+                    command=WSL_TEMPORARY_BROWSER_INSTALL,
+                )
+            unavailable["temporary"] = detail
+    else:
+        have_temporary = True
+        for modes in choices.values():
+            modes.append("temporary")
+    choices["claude-code"].append("personal")
+    for key in ("codex", "dsh"):
+        try:
+            if key == "codex":
+                codex_apply(copy.deepcopy(codex_config), normalize(tools={"browser_mode": "personal"}))
+            else:
+                _browser_mcp("personal", codex_config)
+        except ToolsError:
+            continue
+        choices[key].append("personal")
+    choices["hermes"] = list(choices["dsh"])
+    choices["antigravity"] = []
+    if sys.platform in {"darwin", "linux"}:
+        try:
+            inherited = _agy_inherited_servers(
+                (home or Path.home()) / ".gemini" / "config" / "mcp_config.json", "global")
+        except ToolsError:
+            return choices
+        if not _agy_managed_browser_conflict(inherited):
+            choices["antigravity"] = ["off"]
+            if have_temporary:
+                choices["antigravity"].append("temporary")
+            try:
+                _browser_mcp("personal")
+            except ToolsError:
+                pass
+            else:
+                choices["antigravity"].append("personal")
+    return choices
+
+
 def native_plan(spec: dict, *, cwd: str, claude_json: str,
                 codex_config: dict | None = None,
                 transports=("stdio", "http"),
                 tool_filtering=False, tool_approval=False,
-                managed_screen: dict | None = None) -> dict:
+                managed_screen: dict | None = None,
+                platform: str | None = None) -> dict:
     """Project the same selection; refuse any promise the CLI cannot express."""
-    spec = normalize(spec.get('base'), spec.get('tools'))
+    spec = normalize(spec.get('base'), spec.get('tools'), platform=platform)
     tools = spec['tools']
     screen = tools.get('screen')
     if screen and screen['server'] is None:
         raise ToolsError('native_mcp_selection_unsupported: built-in computer use')
     names = list(tools.get('mcp', ()))
     servers, approved, enabled = {}, {}, {}
+    mode = tools.get('browser_mode')
+    managed_browser = None
+    # The plain native MCP selection copies the transport without requesting
+    # per-tool auto-approval, which these clients cannot express.
+    plain_chrome = 'chrome-devtools' in names and 'chrome-devtools' not in tools.get('approve_all', ())
+    selected_chrome = _native_codex_browser(codex_config or {}, explicit=True) if plain_chrome else None
+    if selected_chrome and selected_chrome[0] != 'chrome-devtools' and selected_chrome[0] in names:
+        raise ToolsError('native_mcp_selection_unsupported: Chrome selected twice')
     codex_browser = None
-    if spec['base'] == 'default' or 'browser' in tools:
+    if (spec['base'] == 'default' and mode is None and not tools.get('browser_off')) or 'browser' in tools:
         codex_browser = _native_codex_browser(codex_config or {})
+    if mode in ('temporary', 'personal'):
+        name, definition = _browser_mcp(mode, codex_config)
+        if name in names:
+            raise ToolsError("Select one browser server")
+        servers[name] = definition
+        managed_browser = name
     if spec['base'] == 'default' and codex_browser:
         servers[codex_browser[0]] = codex_browser[1]
     if not tools:
@@ -743,9 +996,15 @@ def native_plan(spec: dict, *, cwd: str, claude_json: str,
             if managed_screen is not None:
                 servers[name] = managed_screen
             continue
-        definition = codex_browser[1] if codex_browser and name == browser_server \
-            else _copyable_definition(name, settings, cwd)
-        _check_screen_source(spec, name, definition)
+        if name == 'chrome-devtools' and selected_chrome is not None:
+            name, definition = selected_chrome
+        elif codex_browser and name == browser_server:
+            definition = codex_browser[1]
+        else:
+            definition = _copyable_definition(name, settings, cwd)
+        if mode and _codex_chrome_server(name, definition):
+            raise ToolsError("Select one browser server")
+        _check_screen_source(spec, name, definition, platform=platform)
         if definition.get('type','stdio') not in transports:
             raise ToolsError('native_mcp_transport_unsupported')
         allow, hide = _approval(spec, name, definition, browser_server)
@@ -760,6 +1019,10 @@ def native_plan(spec: dict, *, cwd: str, claude_json: str,
             enabled[name] = allow
     plan = dict(servers=servers, inherit=spec['base']!='mail-only', approved=approved,
                 enabled_tools=enabled)
+    if mode is not None:
+        plan["browser_mode"] = mode
+        if managed_browser is not None:
+            plan["managed_browser"] = managed_browser
     if screen_mode(spec) is not None:
         plan["managed_screen"] = list(_screen_state()["TOOLS"])
     return plan
@@ -782,6 +1045,83 @@ def mail_alias_names(settings: dict) -> list[str]:
             names.update(name for name in scope
                          if isinstance(name, str) and looks_like_agent_mail(name))
     return sorted(names)
+
+
+def agy_validate_selection(spec, *, home=None, cwd=None):
+    """Check Antigravity's inherited servers without creating launch state."""
+    check_provider(spec, "gemini")
+    if sys.platform not in {"darwin", "linux"}:
+        return
+    if home is None:
+        home = Path.home()
+    # Antigravity loads global servers alongside workspace entries even when
+    # the workspace disables the same name. Detect this before launching.
+    mode = spec["tools"].get("browser_mode")
+    configs = [("global", home / ".gemini" / "config" / "mcp_config.json")]
+    if cwd is not None:
+        configs.append(("workspace", Path(cwd) / ".agents" / "mcp_config.json"))
+    for scope, path in configs:
+        inherited = _agy_inherited_servers(path, scope)
+        if mode and _agy_managed_browser_conflict(inherited):
+            raise ToolsError(f"Disable the {scope} Antigravity browser MCP before selecting a Browser mode")
+        for name, definition in inherited.items():
+            if (isinstance(definition, dict) and definition.get("disabled") is not True
+                    and (_cua_server(name, definition) or _native_desktop_server(name, definition))):
+                raise ToolsError(f"Disable the {scope} Antigravity MCP server {name!r} before launching this child; "
+                                 "ORRERY uses orrery-screen for Computer use")
+
+
+def agy_config(mail_command, spec, *, runtime, project, child, mail_env, home=None):
+    """Project managed MCP servers into an Antigravity workspace."""
+    return agy_launch_config(mail_command, spec, runtime=runtime, project=project, child=child,
+                             mail_env=mail_env, generation=uuid.uuid4().hex, home=home)[0]
+
+
+def agy_launch_config(mail_command, spec, *, runtime, project, child, mail_env, generation,
+                      home=None, cwd=None, resume_from=None):
+    agy_validate_selection(spec, home=home, cwd=cwd)
+    servers = {"orrery-mail": {"command": mail_command, "args": []}}
+    mode = spec["tools"].get("browser_mode")
+    if mode in ("temporary", "personal"):
+        name, definition = _browser_mcp(mode)
+        servers[name] = definition
+    if sys.platform != "darwin" and not (sys.platform == "linux" and running_in_wsl()):
+        return {"mcpServers": servers}, None
+    state = _screen_state()
+    mode_for_screen = screen_mode(spec)
+    try:
+        origin = f"http://127.0.0.1:{int(os.environ.get('AGENTSTACK_PORT', '8770'))}" if mode_for_screen else None
+        screen, screen_mode_for_launch = state["launch_definition"](
+            runtime, project, child, generation, mode_for_screen,
+            origin=origin, mail_env=mail_env, resume_from=resume_from)
+    except (OSError, ValueError) as exc:
+        raise ToolsError(str(exc)) from exc
+    if screen is not None:
+        servers[SCREEN_SERVER] = {**screen, "enabledTools": list(state["TOOLS"])}
+    return {"mcpServers": servers}, screen_mode_for_launch
+
+
+def _agy_inherited_servers(path, scope):
+    try:
+        raw = path.read_text()
+        if not raw.strip():
+            return {}
+        inherited = json.loads(raw).get("mcpServers", {})
+    except FileNotFoundError:
+        inherited = {}
+    except (ValueError, AttributeError) as exc:
+        raise ToolsError(f"Cannot check Antigravity's {scope} MCP servers") from exc
+    if not isinstance(inherited, dict):
+        raise ToolsError(f"Cannot check Antigravity's {scope} MCP servers")
+    return inherited
+
+
+def _agy_managed_browser_conflict(servers):
+    return any(isinstance(value, dict) and value.get("disabled") is not True
+               and (_codex_chrome_server(name, value)
+                    or (isinstance(value.get("command"), str)
+                        and os.path.basename(value["command"]) == "chrome-devtools-mcp"))
+               for name, value in servers.items())
 
 
 def claude_config(proxy: dict, *, claude_json: str, servers: dict | None = None) -> dict:
@@ -831,7 +1171,7 @@ def claude_mcp_definitions(claude_json: str, cwd: str) -> dict:
     return {**(user if isinstance(user, dict) else {}), **(project if isinstance(project, dict) else {})}
 
 
-def change_permission(tools: dict, permission: dict, definitions: dict | None) -> dict:
+def change_permission(tools: dict, permission: dict, definitions: dict | None, *, managed_screen: bool = False) -> dict:
     """Patch one permission in a saved, normalized selection."""
     definitions = definitions if isinstance(definitions, dict) else {}
 
@@ -849,20 +1189,42 @@ def change_permission(tools: dict, permission: dict, definitions: dict | None) -
         mode = permission["computer_use"]
         removed = {name for name in mcp if _cua_server(name, definition(name))}
         changed.pop("screen", None)
-        if mode == "view" or (mode == "control" and (screen == SCREEN_SERVER or SCREEN_SERVER in mcp)):
+        changed.pop("screen_off", None)
+        if sys.platform == "darwin":
+            removed.add(SCREEN_SERVER)
+            if mode == "off":
+                if SCREEN_SERVER not in mcp:
+                    mcp.append(SCREEN_SERVER)
+                removed.discard(SCREEN_SERVER)
+            else:
+                changed["screen"] = {"server": SCREEN_SERVER, "access": "read" if mode == "view" else "operate"}
+        elif mode == "off":
+            # Persist the choice even when there is no relay in the new launch.
+            changed["screen_off"] = True
+        elif mode == "view" or (mode == "control" and (managed_screen or screen == SCREEN_SERVER or SCREEN_SERVER in mcp)):
             changed["screen"] = {"server": SCREEN_SERVER, "access": "read" if mode == "view" else "operate"}
         elif mode == "control":
             direct = next((name for name in mcp if name in removed), "cua-driver")
             if direct not in mcp:
                 mcp.append(direct)
             removed.discard(direct)
+    elif "browser_mode" in permission:
+        if tools.get("chrome_extension"):
+            raise ToolsError("Disable the separately configured Chrome extension before changing Browser use")
+        changed.pop("browser", None)
+        changed.pop("browser_off", None)
+        changed["browser_mode"] = permission["browser_mode"]
+        removed = {name for name in mcp if _codex_chrome_server(name, definition(name))}
     elif permission["browser_use"]:
+        changed.pop("browser_off", None)
+        changed.pop("browser_mode", None)
         changed.setdefault("browser", {})
         return changed
     else:
         if tools.get("chrome_extension"):
             raise ToolsError("Disable the separately configured Chrome extension before setting Browser Off")
         changed.pop("browser", None)
+        changed.pop("browser_mode", None)
         removed = {name for name in mcp if _codex_chrome_server(name, definition(name))}
 
     for key, values in (("mcp", mcp), ("approve_all", tools.get("approve_all", ()))):
@@ -902,8 +1264,11 @@ def codex_apply(config: dict, spec: dict, *, managed_screen: dict | None = None)
     table's screen tools of the screen server, and approves every tool of a
     server in approve_all. Selected non-Mail servers must initialize before
     the task starts. A server-wide approval is never written."""
+    spec = normalize(spec["base"], spec["tools"])
     tools = spec["tools"]
+    mode = tools.get("browser_mode")
     check_provider(spec, "codex")
+    mac = sys.platform == "darwin"
     servers = config.get("mcp_servers")
     if not isinstance(servers, dict):
         servers = {}
@@ -912,7 +1277,13 @@ def codex_apply(config: dict, spec: dict, *, managed_screen: dict | None = None)
     if screen is not None:
         names.append(screen["server"])
     for name, server in list(servers.items()):
-        if name in names:
+        if mac and isinstance(server, dict) and _native_desktop_server(name, server):
+            if name in names:
+                raise ToolsError("Use orrery-screen for Computer use on macOS")
+            servers[name] = {**server, "enabled": False}
+        elif name in names:
+            if mode and isinstance(server, dict) and _codex_chrome_server(name, server):
+                raise ToolsError("Select one browser server")
             _check_screen_source(spec, name, server)
         elif isinstance(server, dict) and (
                 _cua_server(name, server) or _codex_chrome_server(name, server)):
@@ -931,7 +1302,9 @@ def codex_apply(config: dict, spec: dict, *, managed_screen: dict | None = None)
             _cua_server(name, definition) for name, definition in plugin_servers.items()
         )
         blocked = (_cua_server(plugin_id.split("@", 1)[0]) or known_cua
-                   or (screen_mode(spec) is not None and not plugin_id.startswith("agentstack-codex-app@")))
+                   or (mac and plugin_id == CODEX_NATIVE_CUA_PLUGIN)
+                   or (not mac and screen_mode(spec) is not None
+                       and not plugin_id.startswith("agentstack-codex-app@")))
         if plugin_id == CODEX_CHROME_PLUGIN:
             if chrome_extension and blocked:
                 raise ToolsError("chrome-extension cannot be combined with a direct Cua Driver server in the plugin")
@@ -948,8 +1321,25 @@ def codex_apply(config: dict, spec: dict, *, managed_screen: dict | None = None)
             }
             config["mcp_servers"] = servers
     browser_server = None
-    if "browser" in tools:
-        browser_server = codex_browser_server(servers)
+    if mode == "temporary":
+        browser_server, definition = _browser_mcp(mode)
+        servers[browser_server] = definition
+        config["mcp_servers"] = servers
+        names.append(browser_server)
+    elif "browser" in tools or mode == "personal":
+        if mode == "personal":
+            try:
+                browser_server = codex_browser_server(servers)
+            except ToolsError:
+                if any(isinstance(value, dict) and _codex_chrome_server(name, value) for name, value in servers.items()):
+                    raise
+                browser_server, definition = _browser_mcp(mode)
+                servers[browser_server] = definition
+                config["mcp_servers"] = servers
+            if not _personal_chrome(servers[browser_server]):
+                raise ToolsError("My Chrome requires Chrome DevTools with autoConnect")
+        else:
+            browser_server = codex_browser_server(servers)
         entry = table_entry(servers[browser_server])
         if entry is None or entry[0] not in NAME_CLASSIFIED:
             raise ToolsError(
@@ -1084,12 +1474,23 @@ def prompt_text(spec: dict, provider: str, standalone: bool = False) -> str:
     report_to = "the operator" if standalone else "your parent agent"
     given = _describe(spec, provider)
     if spec["base"] == "mail-only":
-        head = ("Tools: this child was started with base mail-only: besides "
-                "shell/files and authenticated ORRERY Mail it was given only "
-                + (", ".join(given) if given else "nothing else") + ".")
-    else:
+        head = ("Tools: base mail-only limits added MCP servers to authenticated ORRERY Mail"
+                + (" and these explicit selections: " + ", ".join(given) if given else "") + ".")
+    elif given:
         head = ("Tools: in addition to the default ones, this child was given "
                 + ", ".join(given) + ".")
+    else:
+        head = "Tools: the harness's standard tool configuration is in use."
+    mode = spec["tools"].get("browser_mode")
+    if spec["base"] == "mail-only" or spec["tools"].get("browser_off") or mode == "off":
+        head += " Use the harness's built-in tools, including web search or fetch when available."
+    if spec["tools"].get("browser_off") or mode == "off":
+        head += " The browser integration is off for this launch."
+    elif mode:
+        head += " The Browser setting is " + ("Temporary Chrome." if mode == "temporary" else "My Chrome.")
+        if mode == "personal" and provider != "claude":
+            head += (' If Chrome shows “Allow remote debugging?”, wait for the operator to allow '
+                     'the connection. If the browser tool times out connecting, report that to ' + report_to + '.')
     screen = spec["tools"].get("screen")
     if screen_mode(spec) is not None:
         head += " The operator can change the orrery-screen permission while this child is running."
@@ -1100,7 +1501,7 @@ def prompt_text(spec: dict, provider: str, standalone: bool = False) -> str:
         head += (" Every tool of " + ", ".join(spec["tools"]["approve_all"])
                  + " is approved, including tools that run arbitrary code on that "
                  "host: use only what the task needs.")
-    if provider == "codex" and "browser" in spec["tools"]:
+    if provider == "codex" and ("browser" in spec["tools"] or mode == "personal"):
         head += (" Browser approves all known chrome-devtools tools, including "
                  "arbitrary JavaScript, saving host files and uploading local files.")
     return (head + " If a tool you need is missing, report it to " + report_to
@@ -1149,16 +1550,16 @@ def resolve_defaults(selection: str, provider: str, *, cwd: str,
         try:
             normalize(None, parse_cli([item]))
             label = item  # validated names/device IDs contain no shell delimiters
-            candidate = normalize(None, parse_cli(accepted + [item]))
+            candidate = normalize(None, parse_cli(accepted + [item]), platform=platform)
             if screen_mode(candidate) is not None:
                 raise ToolsError("orrery-screen requires an explicit child selection")
             check_provider(candidate, provider)
-            merge_chrome(candidate, chrome, chrome_device)
+            merge_chrome(candidate, chrome, chrome_device, provider=provider)
             if provider == "codex":
                 codex_apply(copy.deepcopy(codex_config or {}), candidate)
             elif provider in ("dsh", "hermes"):
                 native_plan(candidate, cwd=cwd, claude_json=claude_json,
-                            codex_config=codex_config)
+                            codex_config=codex_config, platform=platform)
             else:
                 claude_plan(candidate, cwd=cwd, chrome=chrome,
                             claude_json=claude_json, platform=platform)
@@ -1169,34 +1570,40 @@ def resolve_defaults(selection: str, provider: str, *, cwd: str,
             continue
         accepted.append(item)
         spec = candidate
-    merged_chrome, device = merge_chrome(spec, chrome, chrome_device)
+    merged_chrome, device = merge_chrome(spec, chrome, chrome_device, provider=provider)
     return {"spec": spec, "chrome": merged_chrome, "device": device,
             "omitted": omitted}
 
 
-def _defaults_codex_config(path: str, overlay: str) -> dict:
+def native_codex_config(*, resume=None) -> dict:
+    home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))).expanduser()
+    return _defaults_codex_config(str(home / 'config.toml'),
+                                  os.environ.get('AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY', ''), resume=resume)
+
+
+def _defaults_codex_config(path: str, overlay: str, *, resume=None) -> dict:
     """Read transport definitions with the same overlay merge as build-home.
 
     This reads no auth.json or credential file, and never prints config values.
     An unreadable base leaves no applicable MCP defaults; an invalid overlay is
     ignored, matching the build-home overlay contract.
     """
-    if __package__:
-        from . import child_resume
-    else:
-        import child_resume
-    from pathlib import Path
+    if resume is None:
+        if __package__:
+            from . import child_resume as resume
+        else:
+            import child_resume as resume
     try:
         config_path = Path(path)
-        config = child_resume._toml().loads(config_path.read_text(encoding="utf-8")) \
+        config = resume._toml().loads(config_path.read_text(encoding="utf-8")) \
             if config_path.exists() else {}
     except (OSError, ValueError):
         return {}
     if overlay.strip():
         try:
-            extra = child_resume._toml().loads(Path(overlay).read_text(encoding="utf-8"))
-            child_resume._drop_protected_overlay_tables(extra)
-            child_resume._deep_merge(config, extra)
+            extra = resume._toml().loads(Path(overlay).read_text(encoding="utf-8"))
+            resume._drop_protected_overlay_tables(extra)
+            resume._deep_merge(config, extra)
         except (OSError, ValueError):
             pass
     return config
@@ -1240,6 +1647,7 @@ def main(argv: list[str]) -> int:
     plan.add_argument("--cwd", required=True)
     plan.add_argument("--chrome", default="0")
     plan.add_argument("--claude-json", default=os.path.expanduser("~/.claude.json"))
+    plan.add_argument("--child-sandbox", choices=("on", "off"))
     cfg = sub.add_parser("claude-config")
     cfg.add_argument("--spec", default='{}')
     cfg.add_argument("--cwd", default="")
@@ -1252,6 +1660,10 @@ def main(argv: list[str]) -> int:
     cfg.add_argument("--parent-agent", default="")
     cfg.add_argument("--screen-generation", default="")
     cfg.add_argument("--program", default="claude-code", choices=("claude-code","dsh","hermes"))
+    agy = sub.add_parser("agy-config")
+    for name in ("--out", "--runner", "--child", "--project-key", "--runtime-dir", "--mail-env"):
+        agy.add_argument(name, required=True)
+    agy.add_argument("--tools", action="append", default=[])
     rec = sub.add_parser("codex-record")
     rec.add_argument("--spec", required=True)
     rec.add_argument("--out", required=True)
@@ -1285,14 +1697,17 @@ def main(argv: list[str]) -> int:
             tools = parse_cli(args.tools)
             spec = normalize(args.base or None, tools)
             check_provider(spec, args.provider)
-            chrome, device = merge_chrome(spec, args.chrome == "1", args.chrome_device)
+            chrome, device = merge_chrome(spec, args.chrome == "1", args.chrome_device, provider=args.provider)
             sys.stdout.write(json.dumps(spec, sort_keys=True, separators=(",", ":"))
                              + "\t" + ("1" if chrome else "0") + "\t" + device + "\n")
             return 0
         if args.command == "claude-plan":
             result = claude_plan(_spec_arg(args.spec), cwd=args.cwd,
                                  chrome=args.chrome == "1", claude_json=args.claude_json)
-            sys.stdout.write(" ".join(result["flags"]) + "\n")
+            flags = result["flags"]
+            if args.child_sandbox is not None:
+                flags = claude_sandbox_flags(flags, sandbox=args.child_sandbox == "on")
+            sys.stdout.write(shlex.join(flags) + "\n")
             return 0
         if args.command == "claude-config":
             spec = _spec_arg(args.spec)
@@ -1324,6 +1739,12 @@ def main(argv: list[str]) -> int:
             proxy = dict(command=args.runner, args=[], env=env)
             write_private_json(args.out, claude_config(
                 proxy, claude_json=args.claude_json, servers=servers))
+            return 0
+        if args.command == "agy-config":
+            spec = normalize(tools=parse_cli(args.tools))
+            config = agy_config(args.runner, spec, runtime=args.runtime_dir,
+                                project=args.project_key, child=args.child, mail_env=args.mail_env)
+            write_private_json(args.out, config)
             return 0
         if args.command == "codex-record":
             write_codex_record(args.out, _spec_arg(args.spec))

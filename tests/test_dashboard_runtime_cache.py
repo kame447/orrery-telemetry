@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from time import perf_counter
 
 import pytest
 
+from dashboard import harness_activity
 import dashboard.server as server
 
 
@@ -220,9 +222,8 @@ def test_claude_auto_mode_without_statusline_keeps_current_work():
 @pytest.mark.parametrize('footer', [
     '⏵⏵ auto mode on',
     '  ⏵⏵ auto mode on (shift+tab to cycle)',
-    '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 1 agent',
     '  ⏵⏵ accept edits on (shift+tab to cycle)',
-    '  ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt',
+    '  ⏵⏵ accept edits on (shift+tab to cycle) · ← 1 agent',
 ])
 @pytest.mark.parametrize('current,state', [
     (_OLD_WORK, 'work'),
@@ -359,6 +360,30 @@ def test_claude_completion_timestamp_does_not_join_the_update_hint():
     assert (parsed["act_state"], parsed["work_secs"], parsed["last_disp"]) == ("wait", None, "1s")
 
 
+@pytest.mark.parametrize("mode", [
+    "auto mode on · 2 shells · ⧉ index{interrupt} · ↓ to manage",
+    "auto mode on (shift+tab to cycle) · ⧉ 3{interrupt}",
+    "accept edits on (shift+tab to cycle){interrupt}",
+])
+@pytest.mark.parametrize("interrupt,state", [
+    (" · esc to interrupt", "work"),
+    (" · type esc to interrupt in the example", "wait"),
+    ("", "wait"),
+])
+def test_claude_mode_footer_reports_work_when_spinner_is_absent(mode, interrupt, state):
+    # Between renders, the composer can still offer interruption while the
+    # spinner is absent. Background shells also appear in the idle footer.
+    screen = (
+        "⏺ Bash(synthetic command)\n"
+        "  ⎿  Done\n"
+        "                                     ✘ Auto-update failed · Run claude doctor\n"
+        + _CLAUDE_NAMED_INPUT.rsplit("  ⏵⏵", 1)[0]
+        + "  ⏵⏵ " + mode.format(interrupt=interrupt) + "\n"
+    )
+    assert server._runtime_activity(screen, unknown=None)[0] == state
+    assert server._parse_runtime(screen)["work_disp"] is None
+
+
 def test_long_codex_work_with_background_terminals_and_tip_is_work():
     # Codex appends the exact background-terminal summary after the interrupt
     # hint and may show a tip line under it while work continues for minutes.
@@ -392,7 +417,7 @@ def test_codex_work_above_wrapped_weekly_footer(status, seconds, display):
 
 def test_wrapped_weekly_footer_without_current_codex_work_is_idle():
     screen = "• Working (10m 58s • esc to…\n\n• Finished.\n\n" + _CODEX_WRAPPED_WEEKLY_INPUT
-    assert server._runtime_activity(screen) == ("wait", "")
+    assert server._runtime_activity(screen, unknown=None) == ("wait", "")
 
 
 def test_codex_work_above_three_row_footer_preserves_minutes():
@@ -417,7 +442,7 @@ def test_codex_work_above_three_row_footer_preserves_minutes():
 ])
 def test_unverified_codex_weekly_footer_does_not_admit_truncated_work(footer):
     screen = "• Working (10m 58s • esc to…\n\n" + footer
-    assert server._runtime_activity(screen) == ("wait", "")
+    assert server._runtime_activity(screen, unknown=None) == (None, "")
 
 
 @pytest.mark.parametrize("suffix", [
@@ -727,6 +752,61 @@ def test_current_claude_edit_approval_with_cancel_footer_is_ask(history, footer)
 ])
 def test_claude_edit_approval_footer_does_not_promote_old_or_incomplete_ui(text):
     assert server._parse_runtime(text)["act_state"] == "wait"
+
+
+_CLAUDE_SCROLLED_HOOK = (
+    "Hook PreToolUse:Bash requires confirmation\n"
+    "Do you want to proceed?\n"
+    "❯ 1. Yes\n"
+    "  2. No\n"
+    "↑ 58 more lines\n"
+    "Esc to cancel · Tab to amend\n"
+)
+
+
+@pytest.mark.parametrize("text,expected", [
+    (_CLAUDE_SCROLLED_HOOK, "ask"),
+    (_CLAUDE_SCROLLED_HOOK.replace("↑ 58 more lines", "↓ 1 more line"), "ask"),
+    (_CLAUDE_SCROLLED_HOOK + _CLAUDE_INPUT, "wait"),
+    (_CLAUDE_SCROLLED_HOOK + "⏺ The command finished.\n", "wait"),
+    (_CLAUDE_SCROLLED_HOOK.replace("↑ 58 more lines", "↑ 58 more lines of output"), "wait"),
+    (_CLAUDE_SCROLLED_HOOK.replace("❯ 1. Yes\n  2. No\n", ""), "wait"),
+])
+def test_scrolled_claude_hook_requires_a_current_menu(text, expected):
+    assert server._parse_runtime(text)["act_state"] == expected
+
+
+_APPROVAL_CAPTURES = json.loads(
+    (Path(__file__).parent / "fixtures/native_activity/approval-captures.json").read_text()
+)["cases"]
+
+
+@pytest.mark.parametrize("case", _APPROVAL_CAPTURES, ids=lambda case: case["id"])
+def test_real_approval_captures_only_mark_a_current_modal(case):
+    program = case["program"]
+    if program in {"dsh", "hermes"}:
+        def activity(text):
+            return harness_activity.parse_activity(text, program)
+    else:
+        def activity(text):
+            return server._parse_runtime(text)["act_state"]
+
+    assert activity(case["active"]) == "ask"
+    assert activity(case["dismissed"]) == "wait"
+    assert activity(case["active"] + "\n" + case["dismissed"]) == "wait"
+
+
+@pytest.mark.parametrize("missing", [
+    "Run this command?",
+    "> 1. Yes, run command",
+    "  4. No, cancel",
+    "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+])
+def test_antigravity_approval_requires_the_native_menu(missing):
+    screen = next(case["active"] for case in _APPROVAL_CAPTURES if case["program"] == "agy")
+    changed = screen.replace(missing + "\n", "")
+    assert changed != screen
+    assert server._parse_runtime(changed)["act_state"] == "wait"
 
 
 def test_current_work_after_claude_edit_approval_remains_work():

@@ -65,7 +65,7 @@ class FakeDashboard:
         raise AssertionError("unexpected call " + route)
 
 
-@pytest.mark.parametrize("api", [39, 55, 56, 57, 58])
+@pytest.mark.parametrize("api", [39, 55, 56, 57, 58, 59, 60, 61])
 def test_fresh_identity_and_unknown_agents_survive_projection(api):
     dashboard = FakeDashboard(version={**FRESH, "api": api})
     data = snapshot(dashboard, "fresh")
@@ -349,7 +349,7 @@ def test_http_legacy_mode_and_mode_mismatch(tmp_path):
             assert response[1]["result"]["structuredContent"]["error"]["code"] == "dashboard_unavailable"
 
 
-@pytest.mark.parametrize("api", [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58])
+@pytest.mark.parametrize("api", [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61])
 def test_supported_fresh_generations_still_require_fresh_contract(api):
     version = {**FRESH, "api": api}
     data = snapshot(FakeDashboard(version, AGENTS_FRESH), "fresh")
@@ -359,7 +359,7 @@ def test_supported_fresh_generations_still_require_fresh_contract(api):
 
 
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
-@pytest.mark.parametrize("api", [999, 59, 54, 51, 33, True, "39", None])
+@pytest.mark.parametrize("api", [999, 62, 54, 51, 33, True, "39", None])
 def test_unknown_generations_are_rejected_before_roster_read(api, mode):
     version, roster = (LEGACY, AGENTS_LEGACY) if mode == "legacy" else (FRESH, AGENTS_FRESH)
     backend = FakeDashboard({**version, "api": api}, roster)
@@ -368,7 +368,7 @@ def test_unknown_generations_are_rejected_before_roster_read(api, mode):
     assert backend.calls == ["/api/version"]
 
 
-@pytest.mark.parametrize("api", [38, 48, 49, 50, 52, 53, 55, 56, 57, 58])
+@pytest.mark.parametrize("api", [38, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61])
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
 @pytest.mark.parametrize("tool", ["orrery_status", "orrery_list_agents", "orrery_get_agent"])
 def test_annotations_and_tasks_never_extend_public_projection(api, mode, tool):
@@ -403,7 +403,7 @@ def test_model_projection_prefers_complete_raw_identifier_to_display(raw):
     assert data.agents[0]['model']==raw
 
 
-@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58])
+@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61])
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
 def test_supported_api_preserves_mode_and_scope_guards(api, mode):
     version, roster = deepcopy((LEGACY, AGENTS_LEGACY) if mode == "legacy" else (FRESH, AGENTS_FRESH))
