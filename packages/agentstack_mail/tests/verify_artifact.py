@@ -25,7 +25,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 FULL_GIT_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 AUTHORIZATION_FIXTURE = "authorization-tools-v1.json"
 EXPECTED_AUTHORIZATION_FIXTURE_SHA256 = (
-    "6609e7b2c6816c039ab55432de3bda15ad7c491bad5fb5764b9ae77a2aeda607"
+    "fb48b052a985b6f0bb15373e596080707878e3a8f7c9460b3e907d4c3d0a7e44"
 )
 
 EXPECTED_BASELINES = {
@@ -1175,6 +1175,7 @@ REQUIRED_RUNTIME_MODULES = {
     "namespace_plan.py",
     "namespace_replies.py",
     "reservation_paths.py",
+    "single_scope.py",
     "reservation_clients.py",
     "path_alias.py",
     "rich_logger.py",
