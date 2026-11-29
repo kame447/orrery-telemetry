@@ -1599,6 +1599,15 @@ def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = F
                  effort: str = "medium", model: str = "gemini-3.8-flash-high"):
     repo = _make_repo(tmp_path, links, root_escape)
     home = tmp_path / "home"
+    # The current upstream headless launcher uses the same installed helpers
+    # as interactive launches. Stage the real helpers in the isolated home.
+    hooks = home / "hooks"
+    hooks.mkdir(parents=True)
+    for filename in ("gemini_interactive.py", "child_resume.py", "child_tools.py", "screen_state.py"):
+        shutil.copy2(ROOT / "hooks" / filename, hooks / filename)
+    (home / "bin/lib").mkdir(parents=True)
+    for filename in ("instruction_blocks.py", "harness_instructions.md"):
+        shutil.copy2(ROOT / "bin/lib" / filename, home / "bin/lib" / filename)
     _executable(home / "bin" / "agentstack-gemini-child-mail", _FAKE_MAIL_HELPER)
     _executable(home / "bin" / "agentstack-gemini-stream", "#!/bin/sh\n")
     _executable(home / "bin" / "agentstack-gemini-mcp", "#!/bin/sh\n")
@@ -1623,7 +1632,7 @@ def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = F
         "HOME": str(tmp_path),
         "AGENTSTACK_HOME": str(home),
         "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.gemini-adapter",
-        "AGENTSTACK_HOOKS_DIR": str(tmp_path / "hooks"),
+        "AGENTSTACK_HOOKS_DIR": str(hooks),
         "AGENTSTACK_RUNTIME_DIR": str(runtime),
         "AGENTSTACK_WORKTREE_ROOT": str(tmp_path / "worktrees"),
         "AGENTSTACK_PROJECT_KEY": "/project",
@@ -2239,7 +2248,9 @@ def test_preregistered_adapter_accepts_hydrogen_xhigh(tmp_path):
 
 
 
-def test_hydrogen_xhigh_ui_switch_does_not_leak_effort_to_argon_or_flash():
+def test_hydrogen_xhigh_ui_switch_does_not_leak_effort_to_argon_or_flash(monkeypatch):
+    # The catalog represents a CLI that is present, independent of the CI host.
+    monkeypatch.setattr(gemini_runtime, "_gemini_cli", lambda: "/fixture/bin/agy")
     catalog = {'providers': [gemini_runtime._catalog_item([
         *gemini_runtime._DEFAULT_MODELS, 'gemini-4-hydrogen-high',
         'gemini-4-hydrogen-xhigh', 'gemini-4-argon-high'])]}

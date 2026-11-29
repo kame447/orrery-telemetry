@@ -15,9 +15,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          repository: gyroid-eth/orrery
-          # Keep the guide fixtures in sync with this revision of Telemetry.
-          ref: 0f2516d1ca3eb97f54abc85b8643f6dd37d86935
+          repository: kame447/orrery
+          # Pin the companion fork revision: it also documents retained fork behavior.
+          # Return to the upstream fixture after the relevant changes are accepted there.
+          ref: 4f3cdbb14672042f73b77e1259b9470e7f08c1af
           path: .orrery-user-docs
           persist-credentials: false
       - uses: actions/setup-python@v5
