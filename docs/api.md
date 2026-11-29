@@ -90,13 +90,24 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"api":61}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"project","api":63}
 ```
 
 version の解決順は [インストール](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md#version)を参照してください。
 
 - `version`: いつの配布物か（`YYYY.MM.DD`、同日の追加リリースは `YYYY.MM.DD.N`。[CHANGELOG](../CHANGELOG.md)）。互換性の約束ではありません
 - `api`: この API を使う側（[ORRERY cockpit](https://github.com/gyroid-eth/orrery) など）との**互換の世代**です。利用者が頼る endpoint や field を**足す・意味を変える**ときだけ 1 つ上げ、[changelog の断片](../changelog.d/)に書きます（release 時に CHANGELOG へ集約。[貢献・release 手順](../CONTRIBUTING.md#changelog-fragments-and-releases)）。release のたびには上げません。利用者は、必要な機能があるかを `version` の日付ではなく `api` で判定してください（cockpit は、`api` が必要な世代に足りないと起動時に警告します）。この運用は `api` 2 からで、それより前の版はどれも、中身にかかわらず 1 を返します
+
+- `scope_mode` は API 62 から legacy Dashboard が返す Mail の範囲です。`project` は従来の project、`instance` は `mail_instance_id` で識別する単一の Mail 台帳です。旧 legacy 応答でフィールドがなければ `project` と扱えます。範囲の判定には `scope_mode` を使います。instance 設定と Mail DB が一致しない場合は `503 mail_instance_scope_unavailable` を返します。
+
+ChatGPT の読み取りアダプターは、legacy の API 37–50、52、53、55–63 と、fresh の API 34–50、52、53、55–63 に対応します。legacy では API 世代を検証してから次の範囲で読みます。
+
+| アダプターと Dashboard | 結果 |
+|---|---|
+| 更新済みアダプター、`scope_mode` がない旧 legacy Dashboard | 明示した project で読み取り |
+| 更新済みアダプター、`scope_mode: project` | 明示した project で読み取り |
+| 更新済みアダプター、`scope_mode: instance` | `ORRERY_MCP_PROJECT_KEY` を外し、一致する Mail instance を読み取り |
+| 旧アダプター、新 Dashboard（両方の範囲） | 未対応の API 世代として停止。checkout を更新して `serve` を再起動 |
 
 ### 明示 fresh dashboard（API 34、API1 / API2a / API2b-1）
 
@@ -389,9 +400,15 @@ API 52 の旧運用の `GET /api/agents` は、起動記録のない稼働中の
 
 API 60 の `GET /api/agents` は、起動を照合できる行に `session_action_revision` を返します。対応する legacy と fresh の `GET /api/version` には `session_action_revision: true` が付きます。legacy では `session_action_pane` で停止後に残った同じ端末も照合できます。Cockpit が確認した `session_action_revision` を `expected_start` として `POST /api/exit` または legacy の権限変更 `POST /api/jump` に渡すと、実行側が現在の起動を照合します。legacy の権限変更で tmux セッションのない停止状態を確認した場合は `expected_start: "stopped"` を渡せます。
 
+API 63 の legacy roster は、両方の権限を変更できる行に `permission_batch: true` を返します。legacy の `POST /api/jump` の `permission` に `history_session_id` とともに `computer_use` と `browser_mode` を渡すと、1回の検証と1回の再開で両方を適用します。片方の変更と旧形式の `browser_use` も引き続き使えます。
+
 API 53 の Antigravity は `permission_source: "launch"` とともに権限を返します。稼働中で現在の起動世代と照合できたときの画面権限は relay の実効値で、`computer_use_source: "relay"` が付きます。保存した選択を使う場合は `computer_use_source: "launch"`、ブラウザの選択には `browser_use_source: "launch"` が付きます。値を確定できない場合は `null` と理由を返します。
 
-### 所属projectの読み取りメタデータ（legacy、API 37）
+### 単一スコープの読み取り（legacy、API 62）
+
+`/api/agents` は全体と `scope=live` の両方に `scope_mode` を返します。`instance` では top-level と各行に `mail_instance_id`、各行に `mail_agent_id` と `observation` を返します。全体の応答では、未登録の tmux 行も `mail_agent_id: null` で確認できます。同名 pane があっても登録 ID を返し、pane と登録の結び付きを確かめられるまで観測は `unknown` です。`scope=live` と個別の `history-binding` は同じ起動証跡で照合します。読み取り側は `/api/version` と roster の Mail ID が完全一致することを照合し、正の数値 ID が一意に一致する登録だけを ID で取得します。`days` の期間指定は引き続き使えます。
+
+### 所属projectの読み取りメタデータ（legacy の project モード、API 37）
 
 legacyの応答全体に `project_key` を追加します。これはtmuxのない履歴登録を抽出するDashboardのprojectであり、一覧全体がそのprojectに限定されるという意味ではありません。各agent行にもnullableな `project_key` を追加します。tmux行は既存の1回の登録index読取りで所属を確認し、同名が別projectにも存在する場合、未登録、登録indexが読めない場合はnullです。履歴行は既存のproject完全一致SQLから得た所属を示します。projectはMailの名前空間で、作業フォルダではありません。
 
@@ -638,7 +655,7 @@ curl -s 'http://127.0.0.1:8770/api/deliverables?agent=WindyFermi'
 }
 ```
 
-最大25件です。`AGENTSTACK_DELIVERABLE_ROOTS` が設定されていれば、その `:` 区切り root 群を再帰走査します。未設定時は project、vault、cwd / git root の順で base を決め、その `logs/` を使います。`LOG_*.md` の frontmatter `agent:` が query の agent と一致する item だけを返します。
+最大25件です。`AGENTSTACK_DELIVERABLE_ROOTS` が設定されていれば、その `:` 区切り root 群を再帰走査します。project モードの未設定時は project、vault、cwd / git root の順で base を決め、その `logs/` を使います。instance モードでは `AGENTSTACK_LEGACY_DELIVERABLE_ROOT` または `connections/local.json` の `legacy_deliverable_roots` に保存した既存の root 群を使います。移行元の project がまだ設定されている場合は、その `logs/` も代替の候補になります。候補がなければ空です。`LOG_*.md` の frontmatter `agent:` が query の agent と一致する item だけを返します。
 
 各 item の `vault` は、その file が `AGENTSTACK_VAULT` 内にある場合だけ vault 名になります。その場合の `rel` は vault-relative path で、UI は Obsidian link を作れます。vault 外では `vault` は空、`rel` は走査 root からの relative path となり、UI は非リンク項目として表示します。top-level `vault` は設定された vault 名を返す compatibility field です。
 
@@ -828,6 +845,8 @@ taskの上書きだけを外す例（省略したrole・emoji・groupは維持�
 
 ## POST `/api/spawn`
 
+WSL の legacy instance モードでは、`dir` が `AGENTSTACK_SPAWN_ROOTS` 内の実在ディレクトリであることを確認してから起動します。既定は Linux の `$HOME` です。Windows 側で起動する場合は、`/mnt/c/...` のようなマウント済みパスを明示してください。
+
 通常起動の Browser を外すには、既定の `base` のまま `tools.browser_off: true`（CLI の `--tools no-browser`）を指定します。ハーネスの標準の道具は使えます。`GET /api/spawn-names` の `supports_browser_off: true` で対応を確認できます。
 
 parent ありの Claude child:
@@ -962,6 +981,8 @@ non-git directory では Codex が trust dialog を出すことがあります�
 ```
 
 を含めます。同じ request を無条件 retry せず、残った identity を確認してください。
+
+起動要求の即時拒否と起動中の失敗は、表示用の `failure` を返します。`stage`、固定コードの `code`、固定文の `text`、`registration_retained`、`cleanup_incomplete`、必要に応じて終了コードなどが入ります。旧クライアント用の `error` と `detail` は引き続き返ります。スマホの表示には固定コードから組み立てた理由を使います。
 
 spawn は generated `env.sh` の `AGENTSTACK_MCP_URL`（未設定時は `http://127.0.0.1:18765/mcp` に fallback）を使います。既定の ORRERY Mail transport は bearer を使いません。launcher / hook と同じ値を共有するので、endpoint を変更する場合は `env.sh` 側を更新してください。
 

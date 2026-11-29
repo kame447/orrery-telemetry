@@ -52,10 +52,14 @@ from concurrent.futures import Future, wait
 from urllib.parse import urlparse, parse_qs
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 61
+API_GENERATION = 63
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
+_SCOPE_API = _runtime_runpy.run_path(
+    str(Path(__file__).resolve().parents[1] / "bin/lib/instance_scope.py")
+)
+_read_instance_scope = _SCOPE_API["read_scope"]
 FRESH_MODE = os.environ.get('AGENTSTACK_RUNTIME_MODE') == 'fresh'
 if os.environ.get('AGENTSTACK_FRESH_CLIENT_CONTEXT') is not None and not FRESH_MODE:
     raise ValueError('FRESH_CONTEXT_REQUIRES_EXPLICIT_MODE')
@@ -74,7 +78,7 @@ if __name__ == '__main__':
 # `server.py` is both an executable script and an importable dashboard module
 # in the tests.  Support both import roots without coupling callers to cwd.
 try:
-    from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history
+    from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import chrome_readiness
@@ -88,6 +92,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import harness_activity
     import dsh_history
     import hermes_history
+    import spawn_failure
     from local_model_makers import LOCAL_MAKER_ASSETS
 
 try:
@@ -252,6 +257,10 @@ PROJECT_KEY = _env_text("AGENTSTACK_PROJECT_KEY", "")
 LABEL_PREFIX = _env_text("AGENTSTACK_LABEL_PREFIX", "org.agentstack")
 TERMINAL_SETTING = _env_text("AGENTSTACK_TERMINAL", "auto").lower()
 HOOKS_DIR = _env_path("AGENTSTACK_HOOKS_DIR", "~/.agentstack/hooks")
+# The POSIX cutover replaces the descriptor with the legacy services stopped.
+# Keep the selected scope for this process so removal cannot downgrade it.
+_INSTANCE_SCOPE = (None if GLOBAL_MODE or FRESH_MODE or os.name == "nt" else
+                   _read_instance_scope(os.environ.get("AGENTSTACK_HOME") or Path(HOOKS_DIR).parent))
 RUNTIME_DIR = _env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")
 PERSISTENT_PROFILES_DIR = _env_path(
     "AGENTSTACK_PERSISTENT_PROFILES_DIR", "~/.agentstack/profiles"
@@ -334,7 +343,26 @@ def _resolve_version() -> str:
 
 
 def _project_key() -> str:
+    if _INSTANCE_SCOPE is not None:
+        return _INSTANCE_SCOPE.canonical_project_key
     return PROJECT_KEY or VAULT
+
+
+def _roster_scope() -> dict:
+    if _INSTANCE_SCOPE is None:
+        return {"scope_mode": "project"}
+    # Opening the actual Dashboard DB verifies scope and persistent identity.
+    with _db():
+        return {"scope_mode": "instance", "mail_instance_id": _INSTANCE_SCOPE.mail_instance_id}
+
+
+def _add_mail_observation(row: dict, agent_id: int | None, *, observed: bool) -> None:
+    row.update(
+        mail_instance_id=_INSTANCE_SCOPE.mail_instance_id,
+        mail_agent_id=agent_id,
+        observation={"state": "observed" if observed else "unknown",
+                     "reason": None if observed else "unobserved" if agent_id is not None else "unregistered"},
+    )
 
 # --- Model-string normalization (read-time, non-destructive) ---------------
 # Each session registers a free-form `model` string, so the same model shows
@@ -1168,6 +1196,8 @@ class _ClosingConnection(sqlite3.Connection):
     Explicit ``con = _db(); con.close()`` callers remain supported as well.
     """
 
+    mail_project_id: int | None = None
+
     def __exit__(self, exc_type, exc_value, traceback):
         try:
             return super().__exit__(exc_type, exc_value, traceback)
@@ -1176,12 +1206,27 @@ class _ClosingConnection(sqlite3.Connection):
 
 
 def _db():
-    return sqlite3.connect(
+    con = sqlite3.connect(
         f"file:{DB_PATH}?mode=ro",
         uri=True,
         timeout=2,
         factory=_ClosingConnection,
     )
+    if _INSTANCE_SCOPE is not None:
+        try:
+            # Verify within the snapshot used by the queries that follow.
+            con.execute("BEGIN")
+            identity = con.execute("SELECT instance_id FROM mail_instances WHERE id=1").fetchone()
+            mode = con.execute("SELECT value FROM namespace_metadata WHERE key='scope_mode'").fetchone()
+            projects = con.execute("SELECT id, human_key FROM projects LIMIT 2").fetchall()
+            if (identity != (_INSTANCE_SCOPE.mail_instance_id,) or mode != ("instance",)
+                    or len(projects) != 1 or projects[0][1] != _INSTANCE_SCOPE.canonical_project_key):
+                raise sqlite3.OperationalError("Dashboard Mail instance scope mismatch")
+            con.mail_project_id = projects[0][0]
+        except sqlite3.Error:
+            con.close()
+            raise
+    return con
 
 
 class _RegistrationIndex:
@@ -1341,9 +1386,9 @@ class _DisplayReuse:
 
 
 def _is_live_roster_row(row: dict) -> bool:
-    """The rows a live roster shows: running agents, never warm-up sessions.
-
-    The same test a live-roster client applies to the full answer itself."""
+    """Select live agents, with a verified Mail ID for instance rows."""
+    if "mail_agent_id" in row and row["mail_agent_id"] is None:
+        return False
     return bool(row.get("running") or row.get("category") == "agent") \
         and row.get("category") != "warmup"
 
@@ -1363,9 +1408,14 @@ class _AgentsAnswer:
         self.payload = {
             "ts": int(time.time()),
             "history_days": history_days,
-            "project_key": _project_key() or None,
             "agents": build_agents(history_days),
         }
+        if _INSTANCE_SCOPE is None:
+            self.payload.update(scope_mode="project", project_key=_project_key() or None)
+        else:
+            self.payload.update(scope_mode="instance", mail_instance_id=_INSTANCE_SCOPE.mail_instance_id)
+            for row in self.payload["agents"]:
+                row.pop("project_key", None)
         self._lock = threading.Lock()
         self._bodies: dict[str, bytes] = {}
 
@@ -1383,9 +1433,7 @@ class _AgentsAnswer:
             return self.payload
         rows = self.payload["agents"]
         return {
-            "ts": self.payload["ts"],
-            "history_days": self.payload["history_days"],
-            "project_key": self.payload["project_key"],
+            **self.payload,
             "scope": "live",
             "agents": [row for row in rows if _is_live_roster_row(row)],
             "retired": [row["name"] for row in rows if row.get("category") == "retired"],
@@ -1916,7 +1964,7 @@ def _mail_registrations(con, name: str | None = None) -> dict[str, dict]:
     retired_filter = "retired_at IS NULL" if _has_retired_at() else "1=1"
     rows = con.execute(
         f"""
-        SELECT name, model, program, task_description, last_active_ts
+        SELECT id, name, model, program, task_description, last_active_ts
         FROM agents WHERE {retired_filter}{" AND name = ?" if name is not None else ""}
         ORDER BY name, last_active_ts, id
         """,
@@ -1931,6 +1979,8 @@ def _mail_registrations(con, name: str | None = None) -> dict[str, dict]:
             "task": r["task_description"] or "",
             "last_active": _iso_to_epoch(r["last_active_ts"]),
         }
+        if _INSTANCE_SCOPE is not None:
+            chosen[r["name"]]["mail_agent_id"] = r["id"]
     return chosen
 
 
@@ -1968,9 +2018,12 @@ def lookup_agent(name: str, history_days: float | None = None, *, sessions: dict
         m = _mail_agent_for(name)
         process_tree = _process_tree_snapshot() if m is not None else None
         program, cat, running, _ = _tmux_row_state(name, s, m, process_tree)
-        return {"name": name, "category": cat, "running": running,
-                "attached": s["attached"], "program": program, "created": s["created"],
-                **harness_runtime.metadata(RUNTIME_DIR, name, program)}
+        row = {"name": name, "category": cat, "running": running,
+               "attached": s["attached"], "program": program, "created": s["created"],
+               **harness_runtime.metadata(RUNTIME_DIR, name, program)}
+        if _INSTANCE_SCOPE is not None:
+            row["mail_agent_id"] = m.get("mail_agent_id") if m is not None else None
+        return row
     project_key = _project_key()
     if not project_key:
         return None
@@ -1982,7 +2035,7 @@ def lookup_agent(name: str, history_days: float | None = None, *, sessions: dict
         cutoff_sql, cutoff_params = _history_cutoff(history_days)
         r = con.execute(
             f"""
-            SELECT a.name, a.model, a.program, {retired_flag} AS retired
+            SELECT a.id, a.name, a.model, a.program, {retired_flag} AS retired
             FROM agents a JOIN projects p ON a.project_id = p.id
             WHERE p.human_key = ? AND a.name = ?
               {cutoff_sql}
@@ -1999,6 +2052,10 @@ def lookup_agent(name: str, history_days: float | None = None, *, sessions: dict
            "running": False, "attached": False, "program": r["program"] or "",
            "model": r["model"]}
     runtime = None if r["retired"] else _codex_app_runtimes().get(name)
+    if _INSTANCE_SCOPE is not None:
+        row["mail_agent_id"] = r["id"]
+        if runtime and not _instance_app_matches(runtime, r["id"], project_key):
+            runtime = None
     if runtime:
         _apply_codex_app_runtime(row, runtime)
     row.update(harness_runtime.metadata(RUNTIME_DIR, name, row["program"]))
@@ -2090,7 +2147,15 @@ def history_binding_row(name: str) -> dict | None:
     if found is None or not _is_live_roster_row(found):
         return None
     found.setdefault("created", 0)
-    found.update(_history_binding_fields(found, now=time.time(), session_state=sessions.get(name)))
+    session = sessions.get(name)
+    now = time.time()
+    if _INSTANCE_SCOPE is not None and session is not None:
+        binding = _instance_pane_binding(found, session, found.get("mail_agent_id"), now=now)
+        if binding is None:
+            return None
+    else:
+        binding = _history_binding_fields(found, now=now, session_state=session)
+    found.update(binding)
     return {key: found.get(key) for key in HISTORY_BINDING_FIELDS}
 
 
@@ -2137,6 +2202,49 @@ def _card_session_env(name, session, key, candidate):
         return candidate if observed[key] == f"{key}={candidate}" else ""
     generation = (session.get("server_pid"), session.get("session_id"), session.get("created"))
     return _card_local_tmux_value(name, key, candidate, generation, int(time.monotonic() // 10))
+
+
+def _instance_pane_binding(row: dict, session: dict, mail_agent_id: int | None, *, now, claude_index=None) -> dict | None:
+    """Bind a pane to its canonical registration using the harness's launch evidence."""
+    if type(mail_agent_id) is not int:
+        return None
+    name, program = row["name"], row["program"]
+    registration = _resume_registration(name, {program})
+    if not registration or registration["agent_id"] != mail_agent_id:
+        return None
+    codex = program in {"codex", "codex-cli"}
+    if codex and not _instance_codex_launch_matches(name, session, registration):
+        return None
+    if not codex and (type(session.get("created")) is not int or session["created"] <= 0):
+        return None
+    binding = _history_binding_fields(row, now=now, claude_index=claude_index,
+                                      session_state=session, include_activity=row["running"])
+    # A Codex launch marker identifies the pane even before a transcript is
+    # recorded. Other harnesses require their verified receipt for this pane.
+    if codex or (binding.get("history_binding") == "bound" and binding.get("history_receipt_ts")):
+        return binding
+    return None
+
+
+def _instance_codex_launch_matches(name: str, session: dict, registration: dict) -> bool:
+    marker = session.get("codex_launch_id", "")
+    if not re.fullmatch(r"[a-f0-9]{32}", marker):
+        return False
+    launch = _card_private_mapping(Path(CODEX_LAUNCH_DIR) / f"{registration['agent_id']}.json")
+    if (launch.get("schema_version") != 1 or launch.get("provider") != "codex"
+            or type(launch.get("agent_id")) is not int
+            or launch.get("agent_id") != registration["agent_id"] or launch.get("agent_name") != name
+            or launch.get("program") != registration["program"] or launch.get("binding_conflicted") is not False
+            or not _INSTANCE_SCOPE.project_matches(launch.get("project_key"), registration["project_key"])
+            or launch.get("launch_id") != marker):
+        return False
+    return bool(_card_session_env(name, session, "AGENTSTACK_CODEX_LAUNCH_ID", marker))
+
+
+def _instance_app_matches(runtime: dict, agent_id: int, project_key: str) -> bool:
+    runtime_id = runtime.get("agent_id")
+    return (type(runtime_id) is int and runtime_id == agent_id
+            and _INSTANCE_SCOPE.project_matches(runtime.get("project_key"), project_key))
 
 
 def _card_codex_provenance(row, session, registration):
@@ -2513,6 +2621,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
     record_timing("pane_runtime")
     rows = []
     runtime_by_name = {}
+    pane_bindings = {}
+    claude_history_index = None
+    project_key = _project_key()
     for name, s in sessions.items():
         m = mail_agents.get(name)
         program, cat, running, watcher_health = classifications[name]
@@ -2592,12 +2703,24 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                 **reader_fields,
             }
         )
+        if _INSTANCE_SCOPE is not None:
+            binding = None
+            agent_id = m.get("mail_agent_id") if registrations and m else None
+            if agent_id is not None:
+                if program in {"claude", "claude-code"} and claude_history_index is None:
+                    claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR)
+                binding = _instance_pane_binding(rows[-1], s, agent_id, now=time.time(),
+                                                 claude_index=claude_history_index)
+            if binding is not None:
+                pane_bindings[name] = binding
+            _add_mail_observation(rows[-1], agent_id if binding is not None else None,
+                                  observed=binding is not None)
         record_timing("rows")
     # 2nd pass: tmux 不在の ORRERY Mail 登録 (retired / gone) も rows に含める。
     # これが無いと kill 直後の retired agent が deck の showAll でも見えず、
     # 検索・resume の起点が失われる (2026-05-20 ユーザー報告)。
-    seen = {r["name"] for r in rows}
-    project_key = _project_key()
+    pane_rows = {row["name"]: i for i, row in enumerate(rows)}
+    unbound_panes = set()
     if project_key:
         con = None
         try:
@@ -2612,7 +2735,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
             cutoff_sql, cutoff_params = _history_cutoff(history_days)
             cur.execute(
                 f"""
-                SELECT a.name, a.model, a.program, a.task_description, a.last_active_ts,
+                SELECT a.id, a.name, a.model, a.program, a.task_description, a.last_active_ts,
                        {retired_flag} AS retired
                 FROM agents a
                 JOIN projects p ON a.project_id = p.id
@@ -2623,8 +2746,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                 (project_key, *cutoff_params),
             )
             for r in cur.fetchall():
-                if r["name"] in seen:
-                    continue
+                pane_row = pane_rows.get(r["name"])
+                if pane_row is not None:
+                    if _INSTANCE_SCOPE is None or rows[pane_row]["mail_agent_id"] == r["id"]:
+                        continue
                 la = _iso_to_epoch(r["last_active_ts"])
                 row = {
                     "name": r["name"],
@@ -2650,9 +2775,20 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                 # live dashboard agent, but only provider-validated snapshots
                 # are allowed to promote it from gone/retired.
                 runtime = None if r["retired"] else codex_apps.get(r["name"])
+                if _INSTANCE_SCOPE is not None and runtime and not _instance_app_matches(runtime, r["id"], project_key):
+                    runtime = None
                 if runtime:
                     _apply_codex_app_runtime(row, runtime)
-                rows.append(row)
+                if _INSTANCE_SCOPE is not None:
+                    _add_mail_observation(row, r["id"], observed=runtime is not None)
+                if pane_row is None:
+                    rows.append(row)
+                else:
+                    # Keep one display row for the name. An unbound pane
+                    # cannot hide the Mail registration or supply its state.
+                    rows[pane_row] = row
+                    unbound_panes.add(r["name"])
+                    runtime_by_name.pop(r["name"], None)
         except Exception:
             pass  # 失敗しても tmux ベースの rows は返す
         finally:
@@ -2679,7 +2815,6 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         for row in rows) else {})
     annotations = _annotations()
     observed_now = time.time()
-    claude_history_index = None
     codex_catalog = ()
     if any(rt.get("codex_card_model") and not codex_models.is_model_id(rt["codex_card_model"])
            for rt in runtime_by_name.values()):
@@ -2689,6 +2824,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
     record_timing("inputs")
     for row in rows:
         name = row["name"]
+        session = sessions.get(name) if name not in unbound_panes else None
+        if session is not None and name in environment:
+            session = {**session, "_display_environment": environment[name]}
         row['annot'] = annotations.get(name)
         row.update(harness_runtime.metadata(RUNTIME_DIR, row["name"], row.get("program")))
         profile = persistent_profiles.get(row["name"])
@@ -2702,9 +2840,11 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
             claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR)
         record_timing("cards")
         live_tmux = row["running"] and row["surface"] == "tmux"
-        binding = _history_binding_fields(row, now=observed_now, claude_index=claude_history_index,
-                                          session_state=sessions.get(name), reuse_stopped=True,
-                                          include_activity=live_tmux)
+        binding = pane_bindings.get(name)
+        if binding is None:
+            binding = _history_binding_fields(row, now=observed_now, claude_index=claude_history_index,
+                                              session_state=session, reuse_stopped=True,
+                                              include_activity=live_tmux)
         if live_tmux:
             transcript_at = _transcript_active_at(row["program"], binding, observed_now)
             if transcript_at > row["last_active"]:
@@ -2719,11 +2859,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
             if registered is not None and registered["program"] == row.get("program"):
                 registration = {"agent_id": registered["id"], "project_key": project_key,
                                 "program": registered["program"], "model": registered["model"]}
-        session = sessions.get(name, {})
-        if name in environment:
-            session = {**session, "_display_environment": environment[name]}
-        row.update(_agent_card_fields(row, session, runtime_by_name.get(name, {}),
-                                      registration, codex_catalog, screen_launch=screen_launches.get(name),
+        screen_launch = screen_launches.get(name) if name not in unbound_panes else None
+        row.update(_agent_card_fields(row, session or {}, runtime_by_name.get(name, {}),
+                                      registration, codex_catalog, screen_launch=screen_launch,
                                       process_tree=process_tree))
         row.setdefault("permission_resume_supported", False)
         row.setdefault("permission_resume_reason", _PERMISSION_UNSUPPORTED)
@@ -2732,7 +2870,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
             row.get("program") or "",
             category=row.get("category") or "",
         )
-        row.update(_claude_row_mail_fields(row, category=row.get("category") or "", session_state=sessions.get(row["name"], {})))
+        row.update(_claude_row_mail_fields(row, category=row.get("category") or "", session_state=session or {}))
         if row.get("mail_status") == "unavailable":
             row.update(permission_resume_supported=False,
                        permission_resume_reason="Conversation-only resume has no saved permissions")
@@ -2750,6 +2888,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         controls = agent_card.permission_controls(row, browser_options, browser_unavailable=permission_browser_unavailable)
         if controls is not None:
             row["permission_controls"] = controls
+            if all(control["can_change"] for control in controls.values()):
+                row["permission_batch"] = True
             if not any(control["can_change"] for control in controls.values()):
                 reasons = dict.fromkeys(control["change_reason"] for control in controls.values() if control["change_reason"])
                 row.update(permission_resume_supported=False,
@@ -2867,6 +3007,10 @@ _GRAPH_CACHE: dict = {"ts": 0, "data": None, "mail": None}
 _GRAPH_BUILD_LOCK = threading.Lock()
 
 
+class _GraphMailScopeUnavailable(sqlite3.OperationalError):
+    """No verified Mail snapshot is available for the instance graph."""
+
+
 def _raw_graph() -> dict:
     """graph_data.build_graph() を遅延 import + 8 秒キャッシュ。
 
@@ -2882,20 +3026,39 @@ def _raw_graph() -> dict:
         sys.path.insert(0, HERE)
     import graph_data  # noqa: PLC0415  (lazy: 壊れても全体は落とさない)
 
+    if _INSTANCE_SCOPE is not None:
+        try:
+            con = _db()
+        except sqlite3.Error as exc:
+            raise _GraphMailScopeUnavailable(str(exc)) from exc
+        with con:
+            return _cached_raw_graph(graph_data, con)
+    return _cached_raw_graph(graph_data)
+
+
+def _cached_raw_graph(graph_data, con=None) -> dict:
+    read_args = {"connection": con} if con is not None else {}
+
+    def mail_mark():
+        mark = graph_data.mail_mark(**read_args)
+        if con is not None:
+            return (_INSTANCE_SCOPE.mail_instance_id, con.mail_project_id, mark)
+        return mark
+
     def fresh(mark):
         return (_GRAPH_CACHE["data"] is not None
                 and time.time() - _GRAPH_CACHE["ts"] < 8
                 and (mark is None or mark == _GRAPH_CACHE["mail"]))
 
-    mark = graph_data.mail_mark()
+    mark = mail_mark()
     if fresh(mark):
         return _GRAPH_CACHE["data"]
     with _GRAPH_BUILD_LOCK:
-        mark = graph_data.mail_mark()
+        mark = mail_mark()
         if fresh(mark):
             return _GRAPH_CACHE["data"]
         now = time.time()
-        data = graph_data.build_graph()
+        data = graph_data.build_graph(**read_args)
         _GRAPH_CACHE.update(ts=now, data=data, mail=mark)
         return data
 
@@ -2960,10 +3123,11 @@ _AGENT_FM_RE = re.compile(r"^agent:\s*(.+?)\s*$", re.M)
 
 
 def _deliverable_roots() -> list[str]:
-    """Return generic, project-scoped roots that may contain ``LOG_*.md``.
+    """Return configured or inherited roots that may contain ``LOG_*.md``.
 
     An explicit colon-separated ``AGENTSTACK_DELIVERABLE_ROOTS`` list is the
-    project's source of truth.  Otherwise the log skill's fallback contract is
+    source of truth. Instance scope can inherit roots saved by cutover.
+    In project scope the log skill's fallback contract is
     used: ``logs/`` below the configured project.  With no project path, the
     server's cwd is resolved to its git root once and then used as the fallback.
     ``AGENTSTACK_VAULT`` remains a link-integration hint; it is not a private
@@ -2974,6 +3138,12 @@ def _deliverable_roots() -> list[str]:
         candidates = configured.split(os.pathsep)
     elif GLOBAL_MODE:
         return []
+    elif _INSTANCE_SCOPE is not None:
+        inherited = os.environ.get("AGENTSTACK_LEGACY_DELIVERABLE_ROOT", "").strip()
+        candidates = inherited.split(os.pathsep) if inherited else _INSTANCE_SCOPE.legacy_deliverable_roots
+        if (not candidates and PROJECT_KEY in _INSTANCE_SCOPE.internal_keys and os.path.isabs(PROJECT_KEY)
+                and PROJECT_KEY != _SCOPE_API["PUBLIC_INSTANCE_KEY"]):
+            candidates = [os.path.join(PROJECT_KEY, "logs")]
     else:
         base = PROJECT_KEY if os.path.isabs(PROJECT_KEY) else ""
         if not base:
@@ -3352,6 +3522,8 @@ def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only
                        **graph_spawn_payload(days, show_all, include_communication=True)}
         else:
             payload = graph_payload(days, show_all)
+    except _GraphMailScopeUnavailable:
+        raise
     except Exception as e:  # noqa: BLE001
         payload = {"nodes": [], "edges": [], "spawn": [],
                    "error": f"{type(e).__name__}: {e}",
@@ -8693,18 +8865,19 @@ def _standalone_permission_block(registration, name):
 
 
 def _valid_permission_request(permission):
-    """Validate one change independently of the harness that owns the session."""
+    """Validate the requested changes independently of the session's harness."""
     if not isinstance(permission, dict):
         return False
     if "adopt" in permission and permission["adopt"] is not True:
         return False
-    if len(permission) != (3 if "adopt" in permission else 2):
+    fields = set(permission) - {"history_session_id", "adopt"}
+    if fields not in ({"computer_use"}, {"browser_mode"}, {"browser_use"}, {"computer_use", "browser_mode"}):
         return False
     sid = permission.get("history_session_id")
     return (isinstance(sid, str) and _PERMISSION_HISTORY_ID.fullmatch(sid) is not None
-            and (permission.get("computer_use") in ("off", "view", "control")
-                 or permission.get("browser_mode") in ("off", "temporary", "personal")
-                 or type(permission.get("browser_use")) is bool))
+            and ("computer_use" not in fields or permission["computer_use"] in ("off", "view", "control"))
+            and ("browser_mode" not in fields or permission["browser_mode"] in ("off", "temporary", "personal"))
+            and ("browser_use" not in fields or type(permission["browser_use"]) is bool))
 
 
 def _standalone_permission_state(registration, provider, sid, cwd, *, live=None, **profile):
@@ -8892,7 +9065,7 @@ def do_jump(session: str, *, open_terminal: bool | None = None,
         if requested:
             return {"ok": False, "error": "permission cannot be combined with base or tools"}
         if not _valid_permission_request(permission):
-            return {"ok": False, "error": "permission requires a history_session_id and one valid computer_use, browser_mode or browser_use value"}
+            return {"ok": False, "error": "permission requires a history_session_id and valid permission settings"}
         requested = True
     audit = {"tools_change": "not_started"}
 
@@ -9094,7 +9267,7 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
         profile = "orrery-only" if spec["base"] == "mail-only" else "inherit"
     else:
         keep_personal_device = (saved and spec["tools"].get("browser_mode") == "personal"
-                                and (permission is not None and "computer_use" in permission
+                                and (permission is not None and not {"browser_mode", "browser_use"} & permission.keys()
                                      or permission is None and tools is _TOOLS_UNSET))
         saved_device = saved["chrome_device"] if keep_personal_device else ""
         chrome, device = selection.merge_chrome(spec, False, saved_device)
@@ -10071,6 +10244,17 @@ def _mcp_send_rejected(method: str, text: str) -> bool:
 
 def _mcp_call(method: str, args: dict, timeout: int = 15) -> dict:
     """Call one ORRERY Mail tool, shaping arguments to its advertised schema."""
+    if _INSTANCE_SCOPE is not None and method != "health_check":
+        health = _mcp_call("health_check", {}, timeout=timeout).get("data", {})
+        if (not isinstance(health, dict) or health.get("status") != "ok" or health.get("scope_mode") != "instance"
+                or health.get("server_instance_id") != _INSTANCE_SCOPE.mail_instance_id):
+            return {"ok": False, "error": "Dashboard Mail instance scope mismatch",
+                    "error_code": "mail_instance_scope_mismatch"}
+        if args.get("project_key") == _INSTANCE_SCOPE.canonical_project_key:
+            # The canonical storage key can also be an origin alias. A
+            # Dashboard operation selected from the canonical DB uses the
+            # whole instance, including agents registered since the cutover.
+            args = {key: value for key, value in args.items() if key != "project_key"}
     allowed = _mcp_tool_parameters(method)
     if (method == "register_agent" and "existing_agent_id" in args
             and (allowed is None or "existing_agent_id" not in allowed)):
@@ -10157,6 +10341,9 @@ def _spawn_launch_record(name: str, result: dict) -> None:
                       if now - v["ts"] > _SPAWN_LAUNCH_RETENTION]:
             _SPAWN_LAUNCHES.pop(stale, None)
         previous = _SPAWN_LAUNCHES.get(name)
+        if state == "failed" and "failure" not in result:
+            provider = result.get("provider") or (previous or {}).get("result", {}).get("provider") or ""
+            result = _spawn_failure_noted(name, provider, result)
         _SPAWN_LAUNCHES[name] = {
             "ts": now,
             "started": previous["started"] if previous else now,
@@ -10165,6 +10352,31 @@ def _spawn_launch_record(name: str, result: dict) -> None:
         }
     if state != "launching":
         _wsl_anchor_settle(name)
+
+
+def _spawn_failure_noted(name: str, provider: str, result: dict) -> dict:
+    """Attach the public cause of a failed launch and log it once.
+
+    ``failure`` holds only a fixed code, integers and flags (see
+    dashboard/spawn_failure.py); the launcher's own text stays in ``error``
+    and ``detail`` for the computer's screens and logs.
+    """
+    failure = spawn_failure.describe(result)
+    logging.warning("%s", spawn_failure.log_line(name, provider, failure))
+    return {**result, "failure": failure}
+
+
+def _spawn_log_failure(log_path) -> dict:
+    """The launcher's own ``[launch-failure]`` line, as a result field."""
+    try:
+        with open(log_path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - (1 << 20)))
+            text = f.read(1 << 20).decode("utf-8", errors="replace")
+    except (OSError, TypeError):
+        return {}
+    fields = spawn_failure.from_log(text)
+    return {"launch_failure": fields} if fields else {}
 
 
 _SPAWN_REASON_PREFIX = "[spawn_child] reason: "
@@ -10238,6 +10450,8 @@ def _spawn_log_tail_and_reason(log_path) -> tuple[str, str]:
                     else:
                         reason = "; ".join(visible)
                 reason = f"{reason}; {error}" if budget and len(reason) <= budget else error
+    if not reason:
+        reason = next((line.strip() for line in lines if line.startswith("agentstack: ")), "")
     return text[-1000:], reason[:500]
 
 
@@ -10254,6 +10468,7 @@ def spawn_launch_status(name: str) -> dict:
         "age": round(time.time() - entry["started"], 1),
         "error": result.get("error"),
         "detail": result.get("detail"),
+        **({"failure": result["failure"]} if result.get("failure") else {}),
         "result": result if entry["state"] != "launching" else None,
         **({"phase": result["phase"]} if result.get("phase") else {}),
     }
@@ -10992,7 +11207,14 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     if standalone and not spec.standalone_supported:
         return {"ok": False,
                 "error": f"standalone not supported for provider {provider}"}
-    if _is_wsl() and {"screen:read:orrery-screen", "screen:operate:orrery-screen"}.intersection(spec.provider_args):
+    wsl = _is_wsl()
+    if _INSTANCE_SCOPE is not None and wsl:
+        resolved = _resolve_spawn_directory(work_dir)
+        if resolved is None:
+            return {"ok": False, "error": "Choose a directory allowed by AGENTSTACK_SPAWN_ROOTS"}
+        work_dir = resolved[0]
+        request = {**request, "work_dir": work_dir}
+    if wsl and {"screen:read:orrery-screen", "screen:operate:orrery-screen"}.intersection(spec.provider_args):
         reason = _spawn_computer_catalog().get("computer_use_reason")
         if reason:
             return {"ok": False, "error": reason}
@@ -11156,9 +11378,10 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             "## 補足", "",
             f"- 親エージェント: {parent}",
             "- spawn 元: dashboard `+ NEW AGENT` (POST /api/spawn)",
-            f"- ORRERY Mail の project_key は `{project_key}` を使うこと "
-            "(cwd ではない、特に worktree モード時は必須)",
         ]
+        if _INSTANCE_SCOPE is None:
+            body_lines.append(f"- ORRERY Mail の project_key は `{project_key}` を使うこと "
+                              "(cwd ではない、特に worktree モード時は必須)")
         if worktree:
             body_lines += [
                 f"- 分離 worktree モードで起動 (branch: exp/{child_name})",
@@ -11396,6 +11619,8 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     else:
         env["PARENT_AGENT"] = parent
     env["PROJECT_KEY"] = project_key
+    if _INSTANCE_SCOPE is not None:
+        env["AGENTSTACK_PROJECT_KEY"] = project_key
     # launchd の最小 PATH には ~/.local/bin が無く、spawn_child.sh が tmux 内で
     # 起動する `zsh -lc` は非対話シェルのため ~/.zshrc を source せず claude が
     # PATH に乗らない (cold start で claude 即落ち → tmux session が cleanup-
@@ -11511,7 +11736,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                     error = f"{action} exited with status {returncode}"
                     return failed_spawn_result(
                         f"{reason} ({error})" if reason else error,
-                        detail=tail)
+                        detail=tail, **_spawn_log_failure(log_path))
 
             probe = _tmux_run(['has-session', '-t', f'={child_name}'], capture_output=True, text=True)
             if probe.returncode:
@@ -11520,7 +11745,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 error = "spawn launcher exited before a live tmux session was created"
                 return failed_spawn_result(
                     f"{reason} ({error})" if reason else error,
-                    detail=tail)
+                    detail=tail, **_spawn_log_failure(log_path))
             return {
                 "ok": True,
                 **mail_binding,
@@ -11999,6 +12224,7 @@ def mail_watcher_health() -> dict:
     }
 
     state = mail_signals.read_notification_state(NOTIFY_STATE_FILE)
+    result.update(mail_signals.notification_state_stats(NOTIFY_STATE_FILE, state))
     latest_success = 0
     counts: dict[str, int] = {}
     cutoff = now - 600
@@ -12048,12 +12274,14 @@ def mail_watcher_health() -> dict:
     # red:    watcher 不在 / 生きている宛先・直近24時間の signal 大量滞留 (>50)
     # session 不在が確認できた古い signal だけを分ける。測定失敗や headless は除外しない。
     # yellow: watcher 生存だが pending signal が捌けていない (滞留 + 直近配送なし
-    #         = 配送が遅れている兆候)
+    #         = 配送が遅れている兆候)。通知状態ファイルが上限の 2 倍に達した
+    #         場合も yellow: 整理が追いつかず、毎回の書き込みが重くなっている。
     # green:  それ以外。watcher 生存かつ (backlog 無し or 直近配送あり)。トラフィック
     #         が無いだけの健全 idle も green とし、誤警報 (健全なのに yellow) を防ぐ。
     if not watcher or signals > 50:
         result["status"] = "red"
     elif (result["stuck_recipients"] or result["blocked_recipients"]
+          or result["notification_state_over_limit"]
           or signals > 0 and (age is None or age > 120)):
         result["status"] = "yellow"
     else:
@@ -12448,8 +12676,13 @@ class Handler(BaseHTTPRequestHandler):
             # API (ORRERY cockpit): raise it only when something they rely on
             # is added or changes meaning; record it in a changelog.d fragment.
             # Managed this way from 2 on; every earlier release reported 1.
-            self._send(200, json.dumps({"name": "orrery-telemetry", "version": version, "api": API_GENERATION,
-                                        "session_action_revision": True}).encode(), "application/json; charset=utf-8")
+            try:
+                payload = {"name": "orrery-telemetry", "version": version, "api": API_GENERATION,
+                           "session_action_revision": True, **_roster_scope()}
+            except sqlite3.Error:
+                self._send(503, b'{"error":"mail_instance_scope_unavailable"}', "application/json; charset=utf-8")
+            else:
+                self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
         elif path == "/api/mobile-portrait":
             import ipaddress
             if not ipaddress.ip_address(self.client_address[0]).is_loopback:
@@ -12511,6 +12744,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
         elif path == "/api/agents":
+            try:
+                _roster_scope()
+            except sqlite3.Error:
+                self._send(503, b'{"error":"mail_instance_scope_unavailable"}', "application/json; charset=utf-8")
+                return
             q = parse_qs(urlparse(self.path).query)
             history_days = _parse_history_days((q.get("days") or [""])[0])
             scope = (q.get("scope") or [""])[0]
@@ -12572,7 +12810,14 @@ class Handler(BaseHTTPRequestHandler):
                 return json.dumps(_graph_response(days, show_all, spawn_only, topology_only),
                                   ensure_ascii=False).encode()
 
-            body = self._display_answer(_GRAPH_REUSE, key, compute_graph)
+            try:
+                if _INSTANCE_SCOPE is not None:
+                    # Verify the current DB even when the HTTP projection is cached.
+                    _roster_scope()
+                body = self._display_answer(_GRAPH_REUSE, key, compute_graph)
+            except sqlite3.Error:
+                self._send(503, b'{"error":"mail_instance_scope_unavailable"}', "application/json; charset=utf-8")
+                return
             if body is not None:
                 self._send(
                     200,
@@ -12842,11 +13087,25 @@ class Handler(BaseHTTPRequestHandler):
                 "application/json; charset=utf-8",
             )
             return
+        if path == "/api/spawn":
+            result = do_spawn(body) if FRESH_MODE else do_spawn_held(body)
+            if not result.get("ok") and "failure" not in result:
+                result = _spawn_failure_noted(
+                    str(result.get("child_name") or body.get("name") or ""),
+                    str(result.get("provider") or body.get("provider") or ""), result)
+            if FRESH_MODE:
+                status = 200 if result.get("ok") else 409
+            elif result.get("ok"):
+                status = 202 if result.get("managed") else 200
+            else:
+                status = 409 if result.get("error_code") in ("profile_busy", "attempt_conflict") else 400
+            self._send(status, json.dumps(result, ensure_ascii=FRESH_MODE).encode(),
+                       "application/json; charset=utf-8")
+            return
         if FRESH_MODE:
             if (path == "/api/jump" and ("permission" in body or "check_only" in body)
                     or path == "/api/exit" and "history_session_id" in body):
                 result = {"ok": False, "error": "Permission changes require a legacy CLI agent"}
-            elif path=='/api/spawn':result=do_spawn(body)
             elif path in {'/api/jump','/api/exit','/api/kill'}:
                 try:
                     result=asyncio.run(_fresh_backend().target_action(path,body,opener=_open_terminal_tmux,
@@ -12881,8 +13140,6 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif path == "/api/jserr":
             result = _log_js_error(body)
-        elif path == "/api/spawn":
-            result = do_spawn_held(body)
         elif path == "/api/wsl-anchor/lease":
             result = wsl_anchor_page_lease(body)
         elif path == "/api/reactivate":
@@ -12891,8 +13148,7 @@ class Handler(BaseHTTPRequestHandler):
             mode = body.get("mode", "both")
             result = do_kill(session, mode)
         self._send(
-            (202 if path == "/api/spawn" and result.get("managed") and result.get("ok")
-             else 200 if result.get("ok") else 409 if result.get("error_code") in ("profile_busy", "attempt_conflict") else 400),
+            (200 if result.get("ok") else 409 if result.get("error_code") in ("profile_busy", "attempt_conflict") else 400),
             json.dumps(result, ensure_ascii=False).encode(),
             "application/json; charset=utf-8",
         )
