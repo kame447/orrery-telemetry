@@ -35,6 +35,7 @@ import asyncio
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -3436,8 +3437,15 @@ def _open_terminal_tmux(tmux_args: list[str], title: str) -> dict:
                 "wt.exe", "-w", "0", "new-tab", "--title", title,
                 "wsl.exe", "-d", _wsl_distro(), "--exec", "bash", script,
             ]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=8,
-                               env=_wsl_anchor_module().interop_env())
+            anchor = _wsl_anchor_module()
+            env = anchor.interop_env()
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=8, env=env)
+            except (OSError, subprocess.TimeoutExpired):
+                anchor.invalidate_interop(env.get("WSL_INTEROP", ""))
+                raise
+            if r.returncode != 0:
+                anchor.invalidate_interop(env.get("WSL_INTEROP", ""))
         else:
             shell_cmd = _shell_join(
                 ["env", "-u", "TMUX", "-u", "TMUX_PANE"] + tmux_args
@@ -7319,6 +7327,8 @@ _CODEX_EFFORT = r"(?:low|medium|high|xhigh|max|ultra)"
 _CODEX_MODEL_FOOTER_RE = re.compile(
     rf"^\s*gpt-\S+(?: (?!{_CODEX_EFFORT}\b)[a-z0-9_]+(?:-[a-z0-9_]+)*)?"
     rf"\s+{_CODEX_EFFORT}\s+[·•]", re.IGNORECASE)
+_CODEX_WRAPPED_FOOTER_RE = re.compile(
+    r"(?:(?:~?[/\\]|[A-Za-z]:[/\\])[^·]+ · )?weekly (?:100|[1-9]?\d)% left")
 _MODEL_PANE_RE = re.compile(
     r"\b(Opus|Sonnet|Haiku|Fable|Mythos)\s+(\d+(?:\.\d+)?)\b"
     r"|\b(gpt-\d+(?:\.\d+)?)(?:-([a-z0-9_]+(?:-[a-z0-9_]+)*)"
@@ -7616,6 +7626,19 @@ def _runtime_activity(text: str) -> tuple[str, str]:
         return (not row or rule(row) or bool(_STATUSLINE_HINT_RE.search(row)) or usage_footer(row)
                 or row.startswith(("? for shortcuts", "⏵", "←", "→")))
 
+    def codex_wrapped_chrome(suffix):
+        # Narrow panes can wrap the working directory and weekly usage across
+        # two extra rows. Join only indented rows after a model field separator.
+        rows = [row for row in suffix if row.strip()]
+        if not rows or not _CODEX_MODEL_FOOTER_RE.match(rows[0]) or not rows[0].rstrip().endswith(" ·"):
+            return False
+        for end in range(2, min(4, len(rows) + 1)):
+            continuation = rows[1:end]
+            if (all(row.startswith("  ") for row in continuation)
+                    and _CODEX_WRAPPED_FOOTER_RE.fullmatch(" ".join(row.strip() for row in continuation))):
+                return all(chrome(row) for row in rows[end:])
+        return False
+
     # Only a complete composer suffix can supersede old modal text. Numbered
     # choices use the same pointer, but are not an ordinary input prompt.
     composer = None
@@ -7627,7 +7650,9 @@ def _runtime_activity(text: str) -> tuple[str, str]:
         suffix = lines[index + 1:]
         if (any(_STATUSLINE_HINT_RE.search(row) or usage_footer(row) or mode_footer(row)
                 or row.strip().startswith("? for shortcuts")
-                for row in suffix) and all(chrome(row) for row in suffix)):
+                for row in suffix)
+                and (all(chrome(row) for row in suffix)
+                     or (lines[index].startswith("›") and codex_wrapped_chrome(suffix)))):
             composer = index
             break
     codex_composer = (composer is not None and lines[composer].startswith('›')
@@ -9078,10 +9103,26 @@ def _spawn_launch_record(name: str, result: dict) -> None:
 
 
 _SPAWN_REASON_PREFIX = "[spawn_child] reason: "
+_SPAWN_LOG_LOCK = threading.Lock()
 
 
-def _spawn_log_tail_and_reason(log_path, start_offset: int = 0) -> tuple[str, str]:
-    """The current launch interval's tail and first applicable cause line.
+def _archive_spawn_log(log, *, completed: bool):
+    """Retain private per-launch output until the launcher has been reaped."""
+    path = Path(log.name)
+    log.close()
+    if not completed:
+        logging.warning("Launcher completion or cleanup unconfirmed; retained output at %s", path)
+        return
+    try:
+        with _SPAWN_LOG_LOCK, path.open("rb") as source, (path.parent / "spawn.log").open("ab") as history:
+            shutil.copyfileobj(source, history)
+        path.unlink()
+    except OSError as exc:
+        logging.warning("Could not archive launcher output at %s: %s", path, exc)
+
+
+def _spawn_log_tail_and_reason(log_path) -> tuple[str, str]:
+    """The current launch's tail and first applicable cause line.
 
     spawn_child.sh writes "[spawn_child] reason: ..." when it stops on
     something only the user can resolve (Claude Code's first-run setup, its
@@ -9090,7 +9131,6 @@ def _spawn_log_tail_and_reason(log_path, start_offset: int = 0) -> tuple[str, st
     """
     try:
         with open(log_path, "rb") as f:
-            f.seek(start_offset)
             text = f.read().decode("utf-8", errors="replace")
     except OSError:
         return "", ""
@@ -10019,7 +10059,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     token_created = False
     log_fh = None
     log_path = None
-    log_start_offset = 0
+    launcher_completed = False
 
     token_key = re.sub(r"[^A-Za-z0-9_.-]", "_", child_name)
     owner_credential = os.path.join(RUNTIME_DIR, f"agent_token_{token_key}")
@@ -10110,7 +10150,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         if log_path is None:
             # Logging failed before the launcher started: no session ownership.
             return False
-        tail, _ = _spawn_log_tail_and_reason(log_path, log_start_offset)
+        tail, _ = _spawn_log_tail_and_reason(log_path)
         if any(marker in tail for marker in (
                 "Harness start/stop unconfirmed; recovery state retained",
                 "[spawn_child] creation unconfirmed; recovery state and worktree retained")):
@@ -10227,9 +10267,9 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     try:
         log_dir = os.path.join(HERE, "logs")
         os.makedirs(log_dir, exist_ok=True)
-        log_fh = open(os.path.join(log_dir, "spawn.log"), "ab", buffering=0)
+        log_fh = tempfile.NamedTemporaryFile(
+            dir=log_dir, prefix=f"spawn-{token_key}-", suffix=".log", mode="w+b", buffering=0, delete=False)
         log_path = log_fh.name
-        log_start_offset = log_fh.tell()
         ts = datetime.now(timezone.utc).isoformat()
         log_fh.write(
             f"\n=== {ts} spawn child={child_name} parent={parent} "
@@ -10257,9 +10297,11 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
 
         def stop_launcher() -> bool:
             """TERM the launcher; True when it exited within its grace."""
+            nonlocal launcher_completed
             try:
                 signal_launcher(signal.SIGTERM)
                 proc.wait(timeout=grace)
+                launcher_completed = True
                 return True
             except Exception:  # noqa: BLE001
                 pass
@@ -10269,14 +10311,17 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 pass
             try:
                 proc.wait(timeout=_SPAWN_KILL_REAP_SECONDS)
+                # Forced cleanup may leave descendant writers; retain the evidence.
             except Exception:  # noqa: BLE001
                 pass
             return False
 
         def settle() -> dict:
+            nonlocal launcher_completed
             if hasattr(proc, "wait"):
                 try:
                     returncode = proc.wait(timeout=_SPAWN_READINESS_TIMEOUT_SECONDS)
+                    launcher_completed = True
                 except subprocess.TimeoutExpired:
                     stopped = stop_launcher()
                     kill_spawn_session()
@@ -10297,7 +10342,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                         cleanup_incomplete=True, **fields)
                 if returncode != 0:
                     kill_spawn_session()
-                    tail, reason = _spawn_log_tail_and_reason(log_path, log_start_offset)
+                    tail, reason = _spawn_log_tail_and_reason(log_path)
                     error = f"spawn launcher exited with status {returncode}"
                     return failed_spawn_result(
                         f"{reason} ({error})" if reason else error,
@@ -10306,7 +10351,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             probe = _tmux_run(['has-session', '-t', f'={child_name}'], capture_output=True, text=True)
             if probe.returncode:
                 kill_spawn_session()
-                tail, reason = _spawn_log_tail_and_reason(log_path, log_start_offset)
+                tail, reason = _spawn_log_tail_and_reason(log_path)
                 error = "spawn launcher exited before a live tmux session was created"
                 return failed_spawn_result(
                     f"{reason} ({error})" if reason else error,
@@ -10353,7 +10398,6 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             }
             _spawn_launch_record(child_name, pending)
             owned_log = log_fh
-            log_fh = None
 
             def runner() -> None:
                 try:
@@ -10362,11 +10406,12 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                     kill_spawn_session()
                     verdict = failed_spawn_result(f"spawn launch failed: {e}")
                 finally:
-                    owned_log.close()
+                    _archive_spawn_log(owned_log, completed=launcher_completed)
                     discard_handoff()
                 _spawn_launch_record(child_name, verdict)
 
             threading.Thread(target=runner, name=f"spawn-{child_name}", daemon=True).start()
+            log_fh = None
             handoff["transferred"] = True
             return pending
 
@@ -10376,7 +10421,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         return failed_spawn_result(f"spawn launch failed: {e}")
     finally:
         if log_fh is not None:
-            log_fh.close()
+            _archive_spawn_log(log_fh, completed=launcher_completed)
 
     return result
 
@@ -11776,10 +11821,12 @@ def _start_child_resume_maintenance() -> None:
 
 
 def _wsl_anchor_module():
-    if HERE not in sys.path:
-        sys.path.insert(0, HERE)
-    import wsl_anchor  # noqa: PLC0415
-
+    try:
+        from dashboard import wsl_anchor
+    except ModuleNotFoundError:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import wsl_anchor
     return wsl_anchor
 
 
