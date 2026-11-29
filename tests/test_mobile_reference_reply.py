@@ -245,3 +245,31 @@ def test_unwrapped_mobile_record_settles_local_receipt(phone):
     js("document.dispatchEvent(new Event('visibilitychange'))")
     wait("document.querySelector('[data-id=wrapped]')!==null&&document.querySelector('.conversation-pending')===null")
     assert '<pasted_content' not in js("document.querySelector('.conversation-list').textContent")
+
+
+@pytest.mark.parametrize('first_state', ['refused', 'unknown'])
+def test_refused_input_restores_bound_reference_for_explicit_review(phone, first_state):
+    client, js, wait, state = setup(phone)
+    select(js, wait)
+    js("document.querySelector('.reader-selection-reference').click()")
+    wait("document.querySelector('.reader-reference-card')!==null")
+    draft(js, 'Keep the original reference.')
+    state.update(commit_state=first_state, receipt_state='refused')
+    js("document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.terminal-exact')!==null")
+    reviewed = js("document.querySelector('.terminal-exact').textContent")
+    js("document.querySelector('.reader-send-confirm').click()")
+    if first_state == 'unknown':
+        wait("document.querySelector('.reader-receipt.unknown')!==null")
+        assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('.reader-reference-card')===null")
+        js("document.querySelector('.reader-receipt.unknown button').click()")
+    wait("document.querySelector('.reader-receipt.refused')!==null")
+    assert js("document.querySelector('#terminal-text').value") == 'Keep the original reference.'
+    assert js("document.querySelector('.reader-reference-quote').textContent") == PASSAGE
+    wait("!document.querySelector('#terminal-review').disabled")
+    assert sum(op=='commit' for op,_ in state['calls']) == 1
+    js("document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.terminal-exact')!==null")
+    assert js("document.querySelector('.terminal-exact').textContent") == reviewed
+    assert sum(op=='prepare' for op,_ in state['calls']) == 2
+    assert sum(op=='commit' for op,_ in state['calls']) == 1

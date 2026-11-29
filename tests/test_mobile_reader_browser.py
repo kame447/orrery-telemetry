@@ -1260,7 +1260,7 @@ def test_input_bar_expiry_requires_a_new_review_without_sending(phone):
     assert not any(op=='commit' for op,_ in state['calls'])
 
 
-@pytest.mark.parametrize('first_state', ['refused', 'expired', 'unknown'])
+@pytest.mark.parametrize('first_state', ['refused', 'expired', 'cancelled', 'unknown'])
 def test_failed_send_keeps_text_and_attachment_for_a_new_review(phone, first_state):
     _, js, wait, state = phone
     state.update(images=True, commit_state=first_state, receipt_state='refused')
@@ -1335,3 +1335,26 @@ def test_input_bar_confirmation_uses_the_prepared_destination_label(phone):
     assert js("document.querySelector('.reader-input-target').innerText==='Window 2 · pane 3 ⌄'")
     assert not any(op=='commit' for op,_ in state['calls'])
 
+
+
+def test_unknown_receipt_never_restores_draft_when_later_accepted(phone):
+    _, js, wait, state = phone
+    state.update(commit_state='unknown', receipt_state='unknown')
+    wait("document.querySelector('#terminal-text')?.disabled===false")
+    js("const f=document.querySelector('#terminal-text');f.value='Possibly delivered';f.dispatchEvent(new Event('input'));document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.terminal-confirm')!==null")
+    js("document.querySelector('.terminal-confirm').click()")
+    wait("document.querySelector('.reader-receipt.unknown')!==null")
+    js("window.oldReceipt=document.querySelector('.reader-receipt.unknown');window.oldStatus=oldReceipt.querySelector('button').onclick;oldStatus()")
+    wait("!oldReceipt.isConnected&&document.querySelector('.reader-receipt.unknown')!==null")
+    assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('#terminal-text').value===''")
+    assert sum(op=='status' for op,_ in state['calls']) == 1
+    state['receipt_state'] = 'accepted'
+    js("document.querySelector('.reader-receipt.unknown button').click()")
+    wait("document.querySelector('.reader-receipt.accepted')!==null")
+    assert js("document.querySelector('#terminal-text').value===''")
+    before = sum(op=='status' for op,_ in state['calls'])
+    js("oldStatus()")
+    assert sum(op=='status' for op,_ in state['calls']) == before
+    assert sum(op=='prepare' for op,_ in state['calls']) == 1
+    assert sum(op=='commit' for op,_ in state['calls']) == 1
