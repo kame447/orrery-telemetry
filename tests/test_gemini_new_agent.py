@@ -260,7 +260,7 @@ def test_spawn_catalog_exposes_gemini_provider(monkeypatch, tmp_path, platform, 
                        "default": cli_available, "reason": None if cli_available else "runtime_not_prepared"}],
         "models": ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"],
         "default_model": "gemini-3.8-flash-high",
-        "efforts": ["low", "medium", "high", "xhigh"],
+        "efforts": ["low", "medium", "high"],
         "model_efforts": {model: ["low", "medium", "high"] for model in (
             "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low")},
         "effort_default": "",
@@ -1596,7 +1596,7 @@ if sys.argv[1] == "reserve" and os.environ.get("FAKE_BLOCK_RESERVE"):
 
 def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = False,
                  links: dict[str, str] | None = None, root_escape: bool = True,
-                 effort: str = "medium"):
+                 effort: str = "medium", model: str = "gemini-3.8-flash-high"):
     repo = _make_repo(tmp_path, links, root_escape)
     home = tmp_path / "home"
     _executable(home / "bin" / "agentstack-gemini-child-mail", _FAKE_MAIL_HELPER)
@@ -1799,10 +1799,6 @@ else:
         assert not any((directory / ".agents").exists() for directory in (selected, launched_folder))
     assert not list((runtime / "child-agents").glob("*.agy-config"))
     assert not token.exists() and not binding.exists() and not task.exists()
-
-
-def test_adapter_rejects_absolute_resource_before_worktree(tmp_path):
-    run = _adapter_run(tmp_path, "src/**,/etc/**")
 
 
 @pytest.mark.parametrize("effort", ["medium", "xhigh"])

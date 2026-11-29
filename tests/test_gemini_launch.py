@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 
+import pytest
+
 from dashboard import gemini_provider_runtime
 
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -329,7 +331,7 @@ def test_missing_top_level_cli_has_install_hint(tmp_path, launcher, cli_var, nam
                             env=env, text=True, capture_output=True, timeout=20)
     assert result.returncode == 1, result.stderr
     assert name in result.stderr and cli_var in result.stderr
-    assert "https://github.com/kame447/orrery-telemetry/blob/master/docs/" + guide in result.stderr
+    assert "https://github.com/gyroid-eth/orrery/blob/master/docs/" + guide in result.stderr
     assert not (home / ".agentstack").exists()
 
 
@@ -338,7 +340,7 @@ def test_missing_mcp_runner_has_install_hint_without_writing(tmp_path):
     result = _run_setup(config, "--check")
     assert result.returncode != 0
     assert "session-bound MCP runner is not installed" in result.stderr
-    assert "https://github.com/kame447/orrery-telemetry/blob/master/docs/antigravity.md" in result.stderr
+    assert "https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md" in result.stderr
     assert not config.exists()
 
 

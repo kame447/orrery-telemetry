@@ -315,7 +315,7 @@ def test_backup_same_instance_and_delivery_recovery(tmp_path, mail):
 
 def test_dashboard_fallbacks_and_adapter_startup(monkeypatch, tmp_path):
     from dashboard import server
-    from orrery_chatgpt_mcp import model, server as adapter
+    from orrery_chatgpt_mcp import model, readonly_server as adapter
 
     project, vault, cwd, parallel = (tmp_path / name for name in ("project", "vault", "cwd", "parallel"))
     for path in (project, vault, cwd, parallel):
