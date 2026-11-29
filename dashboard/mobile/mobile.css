@@ -810,6 +810,11 @@ html[data-color-theme=light] .mobile .conversation-tabs button[aria-selected=tru
 .mobile .conversation-preview-status{flex:none;margin:0;font:10px/1.6 var(--mono);color:var(--ink-dim)}
 .mobile .conversation-preview-status:empty{display:none}
 .conversation-preview-body{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain}
+.conversation-preview-body.has-document-quote{padding-inline-end:52px}
+.mobile .document-quote-button{position:fixed;z-index:9;display:grid;place-items:center;width:40px;height:40px;
+  padding:0;border:1px solid var(--amber);border-radius:8px;background:var(--amber);color:#1b1308}
+.mobile .document-quote-button[hidden]{display:none}
+.document-quote-button svg{width:18px;height:18px}
 .mobile .conversation-preview-text{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.6 var(--mono);color:var(--ink)}
 .mobile .conversation-preview-source{display:block;width:100%;height:100%;resize:none;padding:8px;border:1px solid var(--hair);border-radius:6px;background:var(--panel);font-size:16px}
 .mobile .conversation-preview-source:focus-visible{outline:2px solid var(--amber);outline-offset:-2px}
@@ -856,6 +861,14 @@ summary.markdown-callout-title::marker{color:var(--callout-color)}
 
 /* Full-screen Conversation: the bar and composer float above the record. */
 .mobile dialog.terminal-sheet.reader-fullscreen{inset:auto 0 0;width:100vw;max-width:none;margin:0;border:0;border-radius:0;padding:0 max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left));height:100dvh;max-height:100dvh;outline:none}
+.mobile dialog.terminal-sheet.reader-fullscreen[data-reader-viewport]{
+  position:absolute;bottom:auto;
+  --reader-home-inset:env(safe-area-inset-bottom);
+  --reader-dock-bottom:calc(12px + var(--reader-home-inset));
+}
+.mobile dialog.terminal-sheet.reader-fullscreen[data-reader-viewport][data-reader-keyboard]{
+  --reader-home-inset:0px;--reader-dock-bottom:0px;
+}
 .mobile .reader-fullscreen:before{display:none}
 .reader-fullscreen{
   --reader-bar-bottom:calc(48px + env(safe-area-inset-top));
@@ -1017,6 +1030,7 @@ html[data-color-theme=light] .conversation-avatar .provider-badge:has(.provider-
 
 /* The same text dock and in-place confirmation on both reading tabs. */
 .mobile .reader-input-bar{inset:auto max(12px,env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));padding:6px;border:1px solid var(--hair);border-radius:22px;background:var(--panel);max-height:calc(100% - 64px - env(safe-area-inset-top));box-shadow:0 6px 24px color-mix(in srgb,var(--shade) 18%,transparent)}
+.mobile .reader-fullscreen[data-reader-viewport]>.reader-input-bar{bottom:var(--reader-dock-bottom)}
 .mobile .reader-input-target{display:block;min-height:30px;max-width:100%;margin:0 3px 3px;padding:4px 9px;border:1px solid var(--hair);border-radius:16px;background:var(--bg);color:var(--ink-dim);text-align:left;font:10px/1.5 var(--mono);overflow-wrap:anywhere}
 .reader-input-row{display:flex;align-items:center;gap:5px}
 .mobile .reader-image-add,.mobile .reader-image-remove{flex:none;min-width:44px;min-height:44px;padding:0;border:0;background:none;color:var(--ink-dim);font-size:24px}
@@ -1054,6 +1068,8 @@ html[data-color-theme=light] .mobile .conversation-preview-save{border-color:var
 .mobile .reader-input-bar .reader-reference-card{position:relative;margin:4px 5px 8px;padding:10px 42px 10px 11px;border:1px solid var(--hair);border-left:2px solid var(--amber);border-radius:10px;background:var(--panel-2)}
 .reader-reference-label{margin-bottom:5px;font:10px/1.5 var(--mono);color:var(--ink-dim);overflow-wrap:anywhere}
 .reader-reference-quote{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;margin:0;font:12px/1.6 var(--mono);color:var(--ink);overflow-wrap:anywhere;white-space:normal}
+.mobile .reader-reference-edit{display:block;width:100%;resize:vertical;max-height:25vh;padding:6px;
+  border:1px solid var(--hair);border-radius:5px;background:transparent;color:var(--ink);font:16px/1.4 var(--mono)}
 .mobile .reader-input-bar .reader-reference-remove{position:absolute;right:0;top:0;width:44px;height:44px;min-height:44px;padding:0;border:0;background:none;color:var(--ink-dim);font:20px var(--mono)}
 .mobile .reader-input-bar.reader-review.has-reference .terminal-exact{max-height:min(40dvh,340px)}
 .mobile .terminal-input-error{margin:5px 9px;font:11px/1.6 var(--mono);color:var(--alert)}
@@ -1066,7 +1082,10 @@ html[data-color-theme=light] .mobile .conversation-preview-save{border-color:var
 .reader-input-bar .terminal-actions .terminal-button{border-radius:22px;min-height:44px}
 .reader-input-bar .terminal-actions .terminal-primary{flex:1}
 .reader-input-bar .reader-receipt{position:static;max-height:none;padding:6px 8px;margin:2px 0 7px;border-radius:12px}
-.reader-fullscreen .conversation-list,.reader-fullscreen:has(.reader-receipt.unknown) .conversation-list{padding-bottom:calc(var(--reader-input-space,100px) + 12px);scroll-padding-bottom:calc(var(--reader-input-space,100px) + 12px)}
+.reader-fullscreen .conversation-list,.reader-fullscreen:has(.reader-receipt.unknown) .conversation-list{
+  padding-bottom:calc(var(--reader-input-space,100px) + var(--reader-home-inset,12px));
+  scroll-padding-bottom:calc(var(--reader-input-space,100px) + var(--reader-home-inset,12px));
+}
 .reader-fullscreen .conversation-list{margin-inline:-16px;padding-left:16px;padding-right:16px}
 .reader-fullscreen>.terminal-scroll.reader-terminal{padding-top:var(--reader-content-top);padding-bottom:var(--reader-input-space,100px)}
 
