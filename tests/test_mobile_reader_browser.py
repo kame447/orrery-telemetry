@@ -974,6 +974,48 @@ def test_input_bar_expiry_requires_a_new_review_without_sending(phone):
     assert not any(op=='commit' for op,_ in state['calls'])
 
 
+@pytest.mark.parametrize('first_state', ['refused', 'expired', 'cancelled', 'unknown'])
+def test_failed_send_keeps_text_and_attachment_for_a_new_review(phone, first_state):
+    _, js, wait, state = phone
+    state.update(images=True, commit_state=first_state, receipt_state='refused')
+    js("OrreryMobileTerminal.close();OrreryMobileTerminal.open('SampleAgent')")
+    wait("document.querySelector('#terminal-image-add')&&!document.querySelector('#terminal-image-add').hidden")
+    draft = 'Keep this draft.'
+    js("const f=document.querySelector('#terminal-text');f.value="+json.dumps(draft)+";f.dispatchEvent(new Event('input'))")
+    js("""(()=>{
+        const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jwioAAAAASUVORK5CYII=';
+        const files=new DataTransfer();
+        files.items.add(new File([Uint8Array.from(atob(png),c=>c.charCodeAt(0))],'phone.png',{type:'image/png'}));
+        const input=document.querySelector('#terminal-image-file');input.files=files.files;
+        input.dispatchEvent(new Event('change'));
+    })()""")
+    wait("document.querySelector('.reader-image-thumb')?.naturalWidth===1&&!document.querySelector('#terminal-review').disabled")
+    js("document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.reader-send-confirm')!==null")
+    reviewed = js("document.querySelector('.terminal-exact').textContent")
+    js("document.querySelector('.reader-send-confirm').click()")
+    if first_state == 'unknown':
+        wait("document.querySelector('.reader-receipt.unknown')!==null")
+        assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('#terminal-text').value===''&&document.querySelector('.reader-image-thumb')===null")
+        js("document.querySelector('.reader-receipt.unknown button').click()")
+    wait("document.querySelector('.reader-receipt.refused')!==null")
+    assert js("document.querySelector('#terminal-text').value") == draft
+    wait("document.querySelector('.reader-image-thumb')?.naturalWidth===1&&!document.querySelector('#terminal-review').disabled")
+    assert sum(op=='commit' for op,_ in state['calls']) == 1
+    assert sum(op=='image' and payload.get('image') is not None for op,payload in state['calls']) == 1
+
+    state['commit_state'] = 'accepted'
+    js("document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.reader-send-confirm')!==null")
+    assert js("document.querySelector('.terminal-exact').textContent") == reviewed
+    assert sum(op=='prepare' for op,_ in state['calls']) == 2
+    assert sum(op=='commit' for op,_ in state['calls']) == 1
+    js("document.querySelector('.reader-send-confirm').click()")
+    wait("document.querySelector('.reader-receipt.accepted')!==null")
+    assert sum(op=='commit' for op,_ in state['calls']) == 2
+    assert js("document.querySelector('#terminal-text').value===''&&document.querySelector('.reader-image-thumb')===null")
+
+
 def test_input_bar_growth_and_review_keep_the_held_terminal_character(phone):
     _,js,wait,state=phone
     raw='\n'.join('    recorded line '+str(i)+' /long/path/to/artifacts/result.txt' for i in range(90))
@@ -1007,3 +1049,26 @@ def test_input_bar_confirmation_uses_the_prepared_destination_label(phone):
     assert js("document.querySelector('.reader-input-target').innerText.includes('Window 2 · pane 3')")
     assert not any(op=='commit' for op,_ in state['calls'])
 
+
+
+def test_unknown_receipt_never_restores_draft_when_later_accepted(phone):
+    _, js, wait, state = phone
+    state.update(commit_state='unknown', receipt_state='unknown')
+    wait("document.querySelector('#terminal-text')?.disabled===false")
+    js("const f=document.querySelector('#terminal-text');f.value='Possibly delivered';f.dispatchEvent(new Event('input'));document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.reader-send-confirm')!==null")
+    js("document.querySelector('.reader-send-confirm').click()")
+    wait("document.querySelector('.reader-receipt.unknown')!==null")
+    js("window.oldReceipt=document.querySelector('.reader-receipt.unknown');window.oldStatus=oldReceipt.querySelector('button').onclick;oldStatus()")
+    wait("!oldReceipt.isConnected&&document.querySelector('.reader-receipt.unknown')!==null")
+    assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('#terminal-text').value===''")
+    assert sum(op=='status' for op,_ in state['calls']) == 1
+    state['receipt_state'] = 'accepted'
+    js("document.querySelector('.reader-receipt.unknown button').click()")
+    wait("document.querySelector('.reader-receipt.accepted')!==null")
+    assert js("document.querySelector('#terminal-text').value===''")
+    before = sum(op=='status' for op,_ in state['calls'])
+    js("oldStatus()")
+    assert sum(op=='status' for op,_ in state['calls']) == before
+    assert sum(op=='prepare' for op,_ in state['calls']) == 1
+    assert sum(op=='commit' for op,_ in state['calls']) == 1
