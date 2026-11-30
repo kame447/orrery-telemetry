@@ -369,3 +369,34 @@ def test_malformed_nested_records_are_unknown_and_do_not_break_roster(tmp_path, 
     path = _write(tmp_path / "bad.jsonl", rows)
     assert turn_outcome.observe(program, path, now=NOW) is None
     assert server._stalled_turn_fields(_row(program=program, transcript_path=path), NOW) == {}
+
+
+@pytest.mark.parametrize('first,last', [('length', 'stop'), ('stop', 'length')])
+def test_hermes_outcome_tracks_commits_in_live_wal(tmp_path, first, last):
+    path = tmp_path / 'live.db'
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+        connection.execute('PRAGMA wal_autocheckpoint=0')
+        connection.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, '
+                           'role TEXT, timestamp REAL, finish_reason TEXT)')
+        connection.execute('INSERT INTO messages VALUES (1, ?, ?, ?, ?)',
+                           ('s1', 'assistant', NOW - 10, first))
+        connection.commit()
+        expected = lambda finish: 'stalled' if finish == 'length' else 'ok'
+        assert turn_outcome.observe('hermes', str(path), session_id='s1', now=NOW)['state'] == expected(first)
+        before = path.stat()
+        connection.execute('INSERT INTO messages VALUES (2, ?, ?, ?, ?)',
+                           ('s1', 'assistant', NOW - 5, last))
+        connection.commit()
+        after = path.stat()
+        assert (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+        assert turn_outcome.observe('hermes', str(path), session_id='s1', now=NOW)['state'] == expected(last)
+        fields = server._stalled_turn_fields(_row(program='hermes', transcript_path=str(path),
+                                                   history_session_id='s1'), NOW)
+        assert fields.get('act_state') == ('stalled' if last == 'length' else None)
+        connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        assert turn_outcome.observe('hermes', str(path), session_id='s1', now=NOW)['state'] == expected(last)
+    finally:
+        connection.close()
+    assert turn_outcome.observe('hermes', str(path), session_id='s1', now=NOW)['state'] == expected(last)

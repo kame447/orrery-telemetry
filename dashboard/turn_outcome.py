@@ -365,6 +365,12 @@ def observe(program, transcript_path, *, session_id=None, now=None):
     identity = _identity(transcript_path)
     if identity is None:
         return None
+    if program == "hermes":
+        # A live SQLite writer can commit to its WAL without changing the
+        # main database. Observe the WAL too, including creation/removal and
+        # checkpoint truncation, so neither stale success nor stale failure
+        # survives a committed turn.
+        identity = (identity, _identity(transcript_path + "-wal"))
     # Transcript records are display evidence, not a trusted schema. A valid
     # JSON row can still have a malformed nested message or timestamp. Never
     # let such a record break the entire agent roster.
