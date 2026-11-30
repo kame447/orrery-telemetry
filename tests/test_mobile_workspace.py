@@ -441,7 +441,7 @@ def test_model_picker_search_and_local_connections_preserve_exact_launch_selecti
     js("document.getElementById('spawn-model-chip').click()")
     tabs = "#spawn-provider-tabs button"
     assert js(f"[...document.querySelectorAll('{tabs}')].map(tab=>tab.getAttribute('aria-label'))") == [
-        'Claude', 'Codex', 'Antigravity', 'DeepSeek', 'Local', 'Custom']
+        'Claude', 'Codex', 'Antigravity', 'DeepSeek', 'Custom', 'Local']
     for provider in ('Claude', 'Codex', 'DeepSeek', 'Custom', 'Antigravity'):
         js(f"document.querySelector('{tabs}[aria-label={provider}]').click()")
         assert js("document.querySelectorAll('#spawn-model-list input').length") == 1
