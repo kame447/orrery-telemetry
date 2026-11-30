@@ -42,8 +42,12 @@ def read_state(agent, message_id, *, database=None):
             'SELECT r.read_ts, r.ack_ts FROM messages m '
             'JOIN message_recipients r ON r.message_id = m.id '
             'JOIN agents a ON a.id = r.agent_id '
-            'WHERE m.id = ? AND a.name = ? LIMIT 1',
-            (number, agent),
+            'WHERE m.id = ? AND a.name = ? '
+            # Legacy names are unique only within a project. A receipt for
+            # one matching row cannot establish which same-name agent owns
+            # the watcher target, even if only one is a message recipient.
+            'AND (SELECT COUNT(*) FROM agents WHERE name = ?) = 1',
+            (number, agent, agent),
         ).fetchone()
     except sqlite3.Error:
         return None

@@ -1387,7 +1387,7 @@ def test_watcher_stops_without_touching_the_pane_when_the_mail_was_read(monkeypa
     assert result == 'accepted' and calls == [] and waits == []
 
 
-@pytest.mark.parametrize('read', ['unread', None])
+@pytest.mark.parametrize('read', ['unread', None, 'duplicate-read', 'duplicate-unread'])
 def test_watcher_repastes_an_unread_empty_editor_but_not_an_unknown_one(monkeypatch, tmp_path, read):
     submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
     submit = submission['submit']
@@ -1438,8 +1438,28 @@ def test_watcher_repastes_an_unread_empty_editor_but_not_an_unknown_one(monkeypa
             screen = idle
         return subprocess.CompletedProcess(args, 0, '', '')
 
+    def receipt():
+        if read not in ('duplicate-read', 'duplicate-unread'):
+            return read
+        import sqlite3
+        database = tmp_path / 'receipt.sqlite3'
+        with sqlite3.connect(database) as connection:
+            connection.executescript(
+                'CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,'
+                ' name TEXT NOT NULL, UNIQUE(project_id, name));'
+                'CREATE TABLE messages (id INTEGER PRIMARY KEY);'
+                'CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER,'
+                ' read_ts TEXT, ack_ts TEXT, PRIMARY KEY(message_id, agent_id));'
+                "INSERT INTO agents VALUES (1, 1, 'Reader'), (2, 2, 'Reader');"
+                'INSERT INTO messages VALUES (7);'
+            )
+            connection.execute('INSERT INTO message_recipients VALUES (7, 1, ?, NULL)',
+                               ('2026-11-30T00:00:00Z' if read == 'duplicate-read' else None,))
+        lookup = runpy.run_path(str(ROOT / 'bin/lib/mail_read_state.py'))['read_state']
+        return lookup('Reader', 7, database=database)
+
     result = submit(command, lambda: True, '%1', NOTICE_FOR_RECEIPT,
-                    retry_pending=True, message_read=lambda: read,
+                    retry_pending=True, message_read=receipt,
                     claim_handoff=handoff.claim, enter_handoff=handoff,
                     on_wait=waits.append)
     if read == 'unread':

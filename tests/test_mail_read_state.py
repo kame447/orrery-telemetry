@@ -48,3 +48,17 @@ def test_the_lookup_does_not_require_a_body_column(tmp_path):
     # select content and must still work against this minimal shape.
     path = _database(tmp_path / 'mail.sqlite3')
     assert read_state('Reader', 7, database=path) == 'unread'
+
+@pytest.mark.parametrize('both_recipients', [False, True])
+@pytest.mark.parametrize('first_read', [False, True])
+def test_duplicate_names_across_projects_are_unknown(tmp_path, both_recipients, first_read):
+    stamp = '2026-11-30T00:00:00+00:00'
+    path = _database(tmp_path / 'mail.sqlite3', read_ts=stamp if first_read else None)
+    with sqlite3.connect(path) as connection:
+        connection.execute('ALTER TABLE agents ADD COLUMN project_id INTEGER NOT NULL DEFAULT 1')
+        connection.execute('CREATE UNIQUE INDEX uq_agent_project_name ON agents(project_id, name)')
+        connection.execute("INSERT INTO agents (id, name, project_id) VALUES (2, 'Reader', 2)")
+        if both_recipients:
+            connection.execute('INSERT INTO message_recipients VALUES (7, 2, ?, NULL)',
+                               (None if first_read else stamp,))
+    assert read_state('Reader', 7, database=path) is None
