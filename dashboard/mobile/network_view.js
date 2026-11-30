@@ -191,7 +191,7 @@ class NetworkView{
     // initials on decode failure instead of retrying the PC hi-resolution URL.
     const original=node.querySelector('.pimg');
     if(original){const img=original.cloneNode(true);original.replaceWith(img);img.addEventListener('error',()=>{
-     img.remove();const text=document.createElementNS('http://www.w3.org/2000/svg','text');text.setAttribute('text-anchor','middle');text.setAttribute('dominant-baseline','central');text.setAttribute('class','portrait-initials');text.textContent=name.slice(0,2);node.appendChild(text);
+     img.remove();const text=document.createElementNS('http://www.w3.org/2000/svg','text');text.setAttribute('text-anchor','middle');text.setAttribute('dominant-baseline','central');text.setAttribute('class','portrait-initials');text.textContent=window.OrreryNetworkNode.initials(name);node.appendChild(text);
     });}
     node.dataset.name=name;return node;
  }

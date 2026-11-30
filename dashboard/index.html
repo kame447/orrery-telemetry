@@ -34570,7 +34570,7 @@ function bay(a,i){
   const port=pkey
     ? `<img class="pimg" src="${portURL(pkey,true)}" alt="" loading="lazy" `+
       `onerror="portraitFallback(this)">`
-    : `<div class="pna">${esc(a.name.slice(0,2).toUpperCase())}</div>`;
+    : `<div class="pna">${esc(window.OrreryNetworkNode.initials(a.name))}</div>`;
   const stCls=a.running&&a.act_state?' st-'+a.act_state:'';
   // kill button: finished/gone かつ tmux client が attached していない場合のみ。
   // attached=True は「人間が画面で見ている」サイン。running 判定が /compact 中などに
@@ -38434,7 +38434,7 @@ function renderSpawnNames(names){
     const name=String(row&&row.name||'');
     const status=spmNameStatus.get(name)||'unknown';
     const enabled=status==='available';
-    const initials=name.slice(0,2).toUpperCase();
+    const initials=window.OrreryNetworkNode.initials(name);
     const portrait=row&&row.portrait
       ? `<img src="${portURL(name,true)}" alt="" loading="lazy" `+
         `onerror="portraitFallback(this)">`
@@ -38500,7 +38500,7 @@ function renderSpawnComposite(){
   const portrait=SPM('spm-name-portrait');
   const fallback=SPM('spm-name-auto');
   fallback.hidden=false;
-  fallback.textContent=picked?spmSelectedName.slice(0,2).toUpperCase():'∴';
+  fallback.textContent=picked?window.OrreryNetworkNode.initials(spmSelectedName):'∴';
   portrait.hidden=!picked;
   if(picked){
     portrait.style.display='';
