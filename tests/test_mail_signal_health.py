@@ -668,3 +668,32 @@ def test_a_notice_that_does_not_fit_is_reported_once_with_fit_wording(tmp_path, 
     assert '収まらず' in subject and '未送信' not in subject
     assert 'notice_will_not_fit' in body and '入力欄に収まらず' in body
     assert '入力欄は空です' not in body
+
+
+@pytest.mark.parametrize('change', ['replace_signal', 'new_episode', 'read_receipt'])
+def test_stalled_group_claim_revalidates_selected_notification(tmp_path, monkeypatch, change):
+    now, state_path, alerts = _stalled_fixture(tmp_path, monkeypatch, {
+        'FixtureChild:7': (7, 90, 'prior_delivery_unconfirmed'),
+        'FixtureChild:8': (8, 30, 'draft_not_confirmed'),
+    })
+    original = server.mail_signals.update_stalled_alert
+
+    def raced(*args, **kwargs):
+        signal = kwargs['signal']
+        assert signal.message_key == '8'
+        if change == 'replace_signal':
+            signal.path.unlink()
+            signal.path.write_text(json.dumps({'message': {'id': 8}, 'replacement': True}))
+        elif change == 'new_episode':
+            state = server.mail_signals.read_notification_state(state_path)
+            state['FixtureChild:8']['editor_blocked_since_epoch'] = now - 10
+            state_path.write_text(json.dumps(state))
+        else:
+            kwargs['read_receipt'] = lambda signal: 'read'
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(server.mail_signals, 'update_stalled_alert', raced)
+    server._scan_stuck_mail_drafts()
+    assert not alerts
+    state = server.mail_signals.read_notification_state(state_path)
+    assert all('stalled_alert_since' not in entry for entry in state.values())

@@ -246,7 +246,6 @@ def _stalled_key_api():
 def stalled_attempts(signals, state, now, *, read_receipt=None):
     """Repeated failures for a notification whose signal still exists."""
 
-
     eligible = [(key, entry, identity) for key, entry in state.items()
                 if (identity := _stalled_key(entry, now)) is not None]
     if not eligible:
@@ -269,7 +268,6 @@ def stalled_attempts(signals, state, now, *, read_receipt=None):
                 yield key, signal, entry
 
 
-
 def draft_evidence(entry):
     """True only when a draft was read, not merely an unconfirmed delivery."""
     return entry.get('wait_reason') in DRAFT_REASONS or bool(entry.get('owned_draft'))
@@ -284,7 +282,7 @@ def stalled_kind(entry):
     return 'unconfirmed'
 
 
-def update_stalled_alert(path, agent, since, now, *, key, signal, read_receipt=None):
+def update_stalled_alert(path, agent, since, now, *, key, signal, selected_since, read_receipt=None):
     """Claim one repeated-failure alert for this recipient's episode."""
     import fcntl
 
@@ -310,7 +308,9 @@ def update_stalled_alert(path, agent, since, now, *, key, signal, read_receipt=N
         if not active:
             return False
         selected = active.get(key)
-        if _stalled_key(selected, now) != identity or not _current_signal(signal):
+        if (_stalled_key(selected, now) != identity
+                or selected.get('editor_blocked_since_epoch') != selected_since
+                or not _current_signal(signal)):
             return False
         if read_receipt is not None and read_receipt(signal) == 'read':
             return False

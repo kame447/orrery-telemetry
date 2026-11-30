@@ -8497,7 +8497,7 @@ def _scan_stuck_mail_drafts():
         # Claim one episode only after revalidating the exact notification.
         if not mail_signals.update_stalled_alert(
                 NOTIFY_STATE_FILE, agent, episode, now, key=key, signal=signal,
-                read_receipt=_mail_read):
+                selected_since=entry["editor_blocked_since_epoch"], read_receipt=_mail_read):
             continue
         kind = mail_signals.stalled_kind(entry)
         reason = entry.get("wait_reason") or "unknown"
