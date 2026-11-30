@@ -119,3 +119,36 @@ def test_check_screen_relay_passes_the_display_choice(monkeypatch, tmp_path):
     assert len(calls) == 1
     child_tools.check_screen_relay(spec, allow_cached=False)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("initial_ok", [True, False])
+def test_symlinked_venv_package_change_invalidates_display_cache(monkeypatch, tmp_path, initial_ok):
+    base = tmp_path / "base" / "bin"
+    base.mkdir(parents=True)
+    real_python = _fake_python(base, "python")
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    python = venv / "bin" / "python"
+    python.symlink_to(real_python)
+    (venv / "pyvenv.cfg").write_text("home = " + str(base))
+    package = venv / "lib" / "python3.13" / "site-packages" / "agentstack_mail"
+    package.mkdir(parents=True)
+    relay = package / "screen_mcp.py"
+    relay.write_text("original")
+    monkeypatch.setenv("AGENTSTACK_SCREEN_PYTHON", str(python))
+    calls = []
+    def run(command, **kwargs):
+        calls.append(command)
+        ok = initial_ok if len(calls) == 1 else not initial_ok
+        return subprocess.CompletedProcess(command, 0 if ok else 1)
+    monkeypatch.setattr(screen_state.subprocess, "run", run)
+    def check(ok):
+        if ok:
+            assert screen_state._python(None, allow_cached=True) == str(python)
+        else:
+            with pytest.raises(screen_state.ScreenStateError):
+                screen_state._python(None, allow_cached=True)
+    check(initial_ok)
+    relay.write_text("replacement package content")
+    check(not initial_ok)
+    assert len(calls) == 2

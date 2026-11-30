@@ -279,12 +279,19 @@ def _package_key(binary):
     The interpreter entry point can stay the same while the package is
     replaced, so its stat is part of the cache key, not only the interpreter's.
     """
-    root = Path(binary).resolve().parent.parent
+    entry = Path(binary)
+    # A virtualenv normally symlinks its Python executable to the base
+    # interpreter. Its packages and pyvenv.cfg still live beside the entry,
+    # not beside the resolved executable.
+    roots = dict.fromkeys((entry.parent.resolve().parent, entry.resolve().parent.parent))
     keys = []
-    for pattern in ("lib/python*/site-packages/agentstack_mail/__init__.py",
-                    "lib/python*/site-packages/agentstack_mail/screen_mcp.py"):
-        for path in sorted(root.glob(pattern)):
-            keys.append((str(path), _stat_key(path)))
+    for root in roots:
+        config = root / "pyvenv.cfg"
+        keys.append((str(config), _stat_key(config)))
+        for pattern in ("lib/python*/site-packages/agentstack_mail/__init__.py",
+                        "lib/python*/site-packages/agentstack_mail/screen_mcp.py"):
+            for path in sorted(root.glob(pattern)):
+                keys.append((str(path), _stat_key(path)))
     return tuple(keys)
 
 
