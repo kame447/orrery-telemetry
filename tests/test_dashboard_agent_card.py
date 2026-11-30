@@ -516,3 +516,16 @@ def test_cua_preflight_reads_the_file_once_per_version(monkeypatch, tmp_path):
     assert server._computer_use_unavailable(row)["view"]["reason"] == server._CUA_MISSING_REASON
     assert server._computer_use_unavailable(row)["view"]["reason"] == server._CUA_MISSING_REASON
     assert Fake.calls == 1
+
+
+def test_cua_preflight_tracks_symlink_target_changes(monkeypatch, tmp_path):
+    target = tmp_path / "settings.json"
+    target.write_text("{}", encoding="utf-8")
+    link = tmp_path / "claude.json"
+    link.symlink_to(target)
+    monkeypatch.setenv("AGENTSTACK_CLAUDE_JSON", str(link))
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path)}
+    assert server._computer_use_unavailable(row) is not None
+    target.write_text(json.dumps({"mcpServers": {"cua-driver": {"command": "/bin/echo", "args": ["mcp"]}}}), encoding="utf-8")
+    assert server._computer_use_unavailable(row) is None

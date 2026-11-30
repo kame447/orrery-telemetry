@@ -2623,7 +2623,7 @@ def _computer_use_unavailable(row: dict) -> dict | None:
         return None
     path = _env_path("AGENTSTACK_CLAUDE_JSON", "~/.claude.json")
     try:
-        info = os.stat(path, follow_symlinks=False)
+        info = os.stat(path)  # the settings reader follows symlinks, so the cache must too
         mtime_ns, size = info.st_mtime_ns, info.st_size
     except OSError:
         mtime_ns, size = 0, 0
