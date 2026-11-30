@@ -316,6 +316,22 @@ def current_modal_activity(current):
     return None
 
 
+def _clipped_claude_interrupt_footer(lines):
+    """A clipped native interrupt control is conservative busy evidence."""
+    footer = next((row.strip() for row in reversed(lines) if row.strip()), '')
+    if not re.fullmatch(
+            r"⏵⏵\s+(?:auto mode|accept edits) on"
+            r"(?:\s+\(shift\+tab to cycle\))?(?:\s+·\s+.*)?",
+            footer):
+        return False
+    for segment in (part.strip() for part in footer.split(" · ")):
+        body = segment.rstrip("…. ")
+        if (segment.endswith(("…", "...")) and len(body) >= 6
+                and "esc to interrupt".startswith(body)):
+            return True
+    return False
+
+
 def activity(text):
     if parse_codex_question(text) or parse_agy_question(text):
         return 'question'
@@ -324,6 +340,8 @@ def activity(text):
     if _WORK_RE.search(text) or _WORK_CODEX_RE.search(text) or _WORK_CLAUDE_TASK_RE.search('\n'.join(text.splitlines()[-25:])):
         return 'work'
     lines = text.splitlines()
+    if _clipped_claude_interrupt_footer(lines):
+        return 'work'
     if modal := current_modal_activity(lines):
         return modal
     if _QUESTION_RE.search('\n'.join(lines[-12:])):
