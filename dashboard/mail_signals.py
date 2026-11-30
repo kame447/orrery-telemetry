@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 import json
+import logging
 import os
 import runpy
 from pathlib import Path
@@ -184,34 +186,87 @@ STALLED_WAIT_COUNT = 3
 STALLED_OBSERVATION_TTL = _positive_env("AGENTSTACK_MAIL_STALL_TTL", 600)
 
 
+def _stalled_key(entry, now):
+    if not isinstance(entry, dict) or entry.get('terminal') or entry.get('last_result') == 'success':
+        return None
+    agent, message = entry.get('agent'), entry.get('msg_key')
+    count, attempted = entry.get('wait_count'), entry.get('last_attempt_epoch')
+    since = entry.get('editor_blocked_since_epoch')
+    if (not isinstance(agent, str) or not isinstance(message, str)
+            or not isinstance(count, int) or count < STALLED_WAIT_COUNT
+            or not isinstance(attempted, int)
+            or not (now - STALLED_OBSERVATION_TTL <= attempted <= now)
+            or not isinstance(since, int) or not 0 < since <= attempted):
+        return None
+    return agent, message
+
+
+@lru_cache(maxsize=1)
+def _notification_key_api():
+    # Same helper as the watcher and the state-pruning pass.
+    return runpy.run_path(str(Path(__file__).resolve().parents[1] / 'hooks/notification_key.py'))
+
+
+def _current_signal(signal):
+    try:
+        current = Signal(signal.path, signal.agent, signal.path.lstat(), signal.message_key)
+    except OSError:
+        return False
+    return stat.S_ISREG(current.info.st_mode) and current.identity == signal.identity
+
+
+def _canonical_signal_key(signal, api):
+    if not _current_signal(signal):
+        return None
+    try:
+        message, info = api['read_signal'](signal.path, expected_info=signal.info)
+        return (signal.agent, api['notification_key'](message, info)) if _current_signal(signal) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _stalled_key_api():
+    try:
+        return _notification_key_api()
+    except (OSError, ImportError, SyntaxError, ValueError):
+        # A partial installation must not silently look like no stalled mail.
+        logging.getLogger(__name__).warning('Mail stalled notification key helper unavailable', exc_info=True)
+        return None
+
+
 def stalled_attempts(signals, state, now):
     """Recipients whose same notification failed repeatedly and is still pending.
 
     Ownership is not required: a draft we could not verify still leaves the
     recipient unable to receive mail, and that must be visible.
     """
-    by_signal = {(signal.agent, signal.message_key): signal for signal in signals}
-    for key, entry in state.items():
-        if not isinstance(entry, dict) or entry.get('terminal') or entry.get('last_result') == 'success':
-            continue
-        agent, message = entry.get('agent'), entry.get('msg_key')
-        count, attempted = entry.get('wait_count'), entry.get('last_attempt_epoch')
-        since = entry.get('editor_blocked_since_epoch')
-        if (not isinstance(agent, str) or not isinstance(message, str)
-                or not isinstance(count, int) or count < STALLED_WAIT_COUNT
-                or not isinstance(attempted, int)
-                or not (now - STALLED_OBSERVATION_TTL <= attempted <= now)
-                or not isinstance(since, int) or not 0 < since <= attempted):
-            continue
-        signal = by_signal.get((agent, message))
-        if signal is not None:
-            yield key, signal, entry
+    eligible = [(key, entry, identity) for key, entry in state.items()
+                if (identity := _stalled_key(entry, now)) is not None]
+    if not eligible:
+        return
+    api = _stalled_key_api()
+    if api is None:
+        return
+    wanted = {identity[0] for _, _, identity in eligible}
+    by_signal = {}
+    for signal in signals:
+        if signal.agent in wanted and (identity := _canonical_signal_key(signal, api)) is not None:
+            by_signal.setdefault(identity, {})[(signal.path, signal.identity)] = signal
+    for key, entry, identity in eligible:
+        matches = by_signal.get(identity, {})
+        if len(matches) == 1:
+            yield key, next(iter(matches.values())), entry
 
 
 def update_stalled_alert(path, key, signal, since, now):
     """Claim one repeated-failure alert for this blocked episode."""
     import fcntl
 
+    # Parse before holding the writer lock; recheck the same regular-file
+    # snapshot and the current episode under lock before marking it claimed.
+    api = _stalled_key_api()
+    if api is None or (identity := _canonical_signal_key(signal, api)) is None:
+        return False
     path = Path(path)
     with path.with_suffix(path.suffix + '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -219,11 +274,9 @@ def update_stalled_alert(path, key, signal, since, now):
         entry = state.get(key)
         if not isinstance(entry, dict) or entry.get('stalled_alert_since') == since:
             return False
-        if (entry.get('agent'), entry.get('msg_key')) != (signal.agent, signal.message_key):
-            return False
         if entry.get('editor_blocked_since_epoch') != since:
             return False
-        if entry.get('last_result') == 'success' or entry.get('terminal'):
+        if _stalled_key(entry, now) != identity or not _current_signal(signal):
             return False
         entry['stalled_alert_since'] = since
         tmp = path.with_suffix(path.suffix + '.tmp')

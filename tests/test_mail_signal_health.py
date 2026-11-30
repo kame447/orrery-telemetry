@@ -521,7 +521,7 @@ def test_repeated_unconfirmed_drafts_are_reported_and_told_once(tmp_path, monkey
     agents = tmp_path / 'agents'
     pending = agents / 'FixtureChild' / '7.signal'
     pending.parent.mkdir(parents=True)
-    pending.write_text('{}')
+    pending.write_text(json.dumps({'message': {'id': 7}}))
     state_path = tmp_path / 'notify-state.json'
     entry = {
         'agent': 'FixtureChild', 'msg_key': '7', 'last_result': 'submit_failed',

@@ -2889,10 +2889,12 @@ install_payload() {
     plan "skip skills copy for --dashboard-only"
     # Balance and native credential readers use the same internal reference.
     plan "copy internal credential reader -> $HOOKS_DIR/llm_secret_reader.py"
+    plan "copy Mail notification key helper -> $HOOKS_DIR/notification_key.py"
     if [[ "$DRY_RUN" != true ]]; then
       mkdir -p "$HOOKS_DIR"
       cp "$REPO_ROOT/hooks/llm_secret_reader.py" "$HOOKS_DIR/llm_secret_reader.py"
       cp "$REPO_ROOT/hooks/native_connections.py" "$HOOKS_DIR/native_connections.py"
+      cp "$REPO_ROOT/hooks/notification_key.py" "$HOOKS_DIR/notification_key.py"
     fi
   fi
   copy_core_tree "$REPO_ROOT/dashboard" "$DASHBOARD_DIR" "dashboard"

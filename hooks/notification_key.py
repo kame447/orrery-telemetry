@@ -16,20 +16,32 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 
 
-def read_signal(path):
+def read_signal(path, *, expected_info=None):
     """Return ``(message, stat)`` for a stable, readable signal file.
 
     ``message`` is ``{}`` when the producer omitted metadata, matching what
     the watcher has always accepted. Any read or shape problem raises, and the
     caller must treat the notification as undecidable rather than guessing.
     """
-    with open(path, encoding="utf-8") as handle:
+    def snapshot(info):
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+    def open_snapshot(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0)
+                       | getattr(os, "O_NONBLOCK", 0))
+
+    options = {"opener": open_snapshot} if expected_info is not None else {}
+    with open(path, encoding="utf-8", **options) as handle:
         before = os.fstat(handle.fileno())
+        if expected_info is not None and (not stat.S_ISREG(before.st_mode)
+                or snapshot(before) != snapshot(expected_info)):
+            raise ValueError("signal snapshot changed")
         data = json.load(handle)
         after = os.fstat(handle.fileno())
-        if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+        if snapshot(before) != snapshot(after):
             raise ValueError("signal changed while reading")
     if not isinstance(data, dict):
         raise ValueError("invalid signal")
