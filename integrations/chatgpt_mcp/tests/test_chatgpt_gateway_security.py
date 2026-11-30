@@ -343,3 +343,12 @@ def test_ledger_permissions(make_gateway, keys, tmp_path):
     assert stat.S_IMODE(config.state_dir.stat().st_mode) == 0o700
     text = ledger.read_text()
     assert token not in text and pid not in text and "key-00000001" not in text
+
+def test_stalled_activity_is_preserved_without_transcript_or_reason(make_gateway, keys, dashboard):
+    dashboard.agents[0].update(act_state="stalled", stall_reason="private-reason-marker",
+                               transcript_path="/private/transcript-marker")
+    config, _ = make_gateway()
+    result = call(config, keys.mint(), "orrery_list_agents")
+    assert result["structuredContent"]["agents"][0]["activity"] == "stalled"
+    assert "private-reason-marker" not in json.dumps(result)
+    assert "/private/transcript-marker" not in json.dumps(result)

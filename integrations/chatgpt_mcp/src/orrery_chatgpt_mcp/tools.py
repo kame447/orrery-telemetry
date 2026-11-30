@@ -78,7 +78,7 @@ def _bool_or_none(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-_ACT_STATES = {"work", "wait", "question", "ask"}
+_ACT_STATES = {"work", "wait", "question", "ask", "stalled"}
 
 
 def project_agent(row: dict) -> dict:
@@ -334,7 +334,7 @@ class ToolRegistry:
             {
                 "name": "orrery_list_agents",
                 "title": "List ORRERY agents",
-                "description": "List local ORRERY agents with running state and activity (work/wait/question). " + UNTRUSTED_NOTE,
+                "description": "List local ORRERY agents with running state and activity (work/wait/question/stalled). " + UNTRUSTED_NOTE,
                 "inputSchema": _schema({"running_only": {"type": "boolean", "default": True, "description": "Only agents whose session is running; false also includes finished, gone, and retired agents in the Dashboard history window"}}, []),
                 "annotations": read_ann,
                 "securitySchemes": _security(self._config, SCOPE_READ),

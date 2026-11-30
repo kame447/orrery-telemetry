@@ -365,11 +365,16 @@ def observe(program, transcript_path, *, session_id=None, now=None):
     identity = _identity(transcript_path)
     if identity is None:
         return None
-    outcome = _cached(program, transcript_path, session_id, identity)
+    # Transcript records are display evidence, not a trusted schema. A valid
+    # JSON row can still have a malformed nested message or timestamp. Never
+    # let such a record break the entire agent roster.
+    try:
+        outcome = _cached(program, transcript_path, session_id, identity)
+    except (AttributeError, TypeError, ValueError, OverflowError, RecursionError):
+        return None
     if not outcome:
         return None
     at = outcome.get("at")
     if outcome["state"] == "stalled" and (at is None or now is None or now - at > STALLED_MAX_AGE):
         return _result("unknown")
     return outcome
-

@@ -358,3 +358,14 @@ def test_normal_waiting_child_is_not_stalled(monkeypatch):
                         lambda *_a, **_k: {"state": "stalled", "reason": "api_error", "at": NOW - 90000})
     assert server._stalled_turn_fields(_row(), NOW) == {}
 
+
+@pytest.mark.parametrize("program,rows", [
+    ("claude", [{"type": "user", "message": "unexpected schema"}]),
+    ("codex", [{"type": "event_msg", "payload": "unexpected schema"}]),
+    ("dsh", [{"type": "turn/start"}, {"type": "turn/end", "data": "unexpected schema"}]),
+    ("agy", [{"type": "USER_INPUT"}, {"type": "ERROR_MESSAGE", "created_at": float("inf")}]),
+])
+def test_malformed_nested_records_are_unknown_and_do_not_break_roster(tmp_path, program, rows):
+    path = _write(tmp_path / "bad.jsonl", rows)
+    assert turn_outcome.observe(program, path, now=NOW) is None
+    assert server._stalled_turn_fields(_row(program=program, transcript_path=path), NOW) == {}
