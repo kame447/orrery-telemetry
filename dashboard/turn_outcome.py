@@ -292,7 +292,14 @@ def _hermes(path, session_id):
                 "WHERE session_id=? ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
         finally:
             connection.close()
-    except (sqlite3.Error, OSError, ValueError):
+    except sqlite3.Error as error:
+        # A temporary lock can disappear without changing the database or
+        # WAL identity. Do not cache that failed observation.
+        code = getattr(error, "sqlite_errorcode", 0) or 0
+        if (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        return None
+    except (OSError, ValueError):
         return None
     if row is None:
         return None
@@ -376,7 +383,7 @@ def observe(program, transcript_path, *, session_id=None, now=None):
     # let such a record break the entire agent roster.
     try:
         outcome = _cached(program, transcript_path, session_id, identity)
-    except (AttributeError, TypeError, ValueError, OverflowError, RecursionError):
+    except (AttributeError, TypeError, ValueError, OverflowError, RecursionError, sqlite3.Error):
         return None
     if not outcome:
         return None

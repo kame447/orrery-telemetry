@@ -400,3 +400,29 @@ def test_hermes_outcome_tracks_commits_in_live_wal(tmp_path, first, last):
     finally:
         connection.close()
     assert turn_outcome.observe('hermes', str(path), session_id='s1', now=NOW)['state'] == expected(last)
+
+
+@pytest.mark.parametrize("finish,state", [("length", "stalled"), ("stop", "ok")])
+def test_hermes_retries_transient_sqlite_lock_without_file_change(tmp_path, finish, state):
+    path = tmp_path / "locked.db"
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+        connection.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, "
+                           "role TEXT, timestamp REAL, finish_reason TEXT)")
+        connection.execute("INSERT INTO messages VALUES (1, ?, ?, ?, ?)",
+                           ("s1", "assistant", NOW - 10, finish))
+        connection.commit()
+        before = turn_outcome._identity(str(path))
+        connection.execute("BEGIN EXCLUSIVE")
+        assert turn_outcome.observe("hermes", str(path), session_id="s1", now=NOW) is None
+        connection.rollback()
+        assert turn_outcome._identity(str(path)) == before
+        observed = turn_outcome.observe("hermes", str(path), session_id="s1", now=NOW)
+        assert observed is not None
+        assert observed["state"] == state
+        fields = server._stalled_turn_fields(
+            _row(program="hermes", transcript_path=str(path), history_session_id="s1"), NOW)
+        assert fields.get("act_state") == ("stalled" if state == "stalled" else None)
+    finally:
+        connection.close()
