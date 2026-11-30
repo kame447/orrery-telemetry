@@ -524,9 +524,11 @@
         if (focused) [...roster.querySelectorAll('input')].find(input=>input.dataset.agent===focused)?.focus({preventScroll:true});
       }
       for (const card of cards.values()) {
-        const conversation = card.firstElementChild.contentWindow?.OrreryMobileConversation;
+        const view = card.firstElementChild.contentWindow;
+        const conversation = view?.OrreryMobileConversation;
         conversation?.refreshProfiles();
         conversation?.refreshActivity();
+        view?.OrreryMobileTerminal?.refreshRuntime?.();
       }
     },
     readerEntry(name,identity){

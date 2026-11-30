@@ -143,6 +143,7 @@ function paintRuntime(box){
  const step=Number.isInteger(a.effort_step)&&a.effort_step>=0&&a.effort_step<=5?a.effort_step:null;
  const effort=typeof a.effort==='string'?a.effort:'';
  const signature=JSON.stringify([display,harness,step,effort]);
+ box._refreshRuntimeDetail?.();
  if(box.dataset.signature===signature)return;box.dataset.signature=signature;
  const parts=[];
  if(display)parts.push(node('span','reader-model',display));
@@ -1598,8 +1599,24 @@ function wireRuntime(runtime,detail,toast){
   if(reason){const why=make('span','reader-detail-reason',reason);why.title=reason;body.append(why);}
   return row(iconId,label,body);
  };
- const build=()=>{
-  const agentRow=agent()||{};
+ // Refresh only the open panel and only when its displayed facts change.
+ // Treat a missing/stale or replaced identity as unavailable, not as a new
+ // permission observation for the Reader that is already open.
+ const currentDetailAgent=()=>{
+  const a=agent();
+  if(!a||!window.OrreryMobileIdentity?.roster()||!sameTarget(a))return null;
+  return a;
+ };
+ const identityKey=a=>JSON.stringify(ref(a));
+ const fingerprint=a=>JSON.stringify([
+  a.model_display,a.model,a.harness,a.effort,a.effort_step,a.effort_index,a.effort_count,
+  profile?.contextRemaining?.(a),a.running,a.computer_use,a.browser_use,a.browser_mode,
+  a.computer_use_reason,a.browser_use_reason,enabled,capability?.session_controls,
+  busy(),phase
+ ]);
+ let detailIdentity=null,detailSignature=null;
+ const build=agentRow=>{
+  detailSignature=fingerprint(agentRow);
   const display=value(agentRow.model_display)||value(agentRow.model);
   const raw=value(agentRow.model);
   const harness=profile?.harness?.(agentRow.harness)||'';
@@ -1637,8 +1654,25 @@ function wireRuntime(runtime,detail,toast){
   if(focus&&runtime.isConnected)runtime.focus({preventScroll:true});
   return true;
  };
+ runtime._refreshRuntimeDetail=()=>{
+  if(!detail.hasAttribute('data-open'))return;
+  const a=currentDetailAgent();
+  if(!a||identityKey(a)!==detailIdentity){
+   const focused=detail.contains(document.activeElement);
+   closeDetail();
+   if(focused)sheet.focus({preventScroll:true});
+   return;
+  }
+  if(fingerprint(a)===detailSignature)return;
+  const focused=detail.contains(document.activeElement);
+  build(a);
+  if(focused)detail.focus({preventScroll:true});
+ };
  const openDetail=()=>{
-  build();clearTimeout(detail._hide);detail.hidden=false;
+  const a=currentDetailAgent();
+  if(!a)return;
+  detailIdentity=identityKey(a);
+  build(a);clearTimeout(detail._hide);detail.hidden=false;
   // A forced reflow starts the transition from its hidden state; rAF is
   // throttled to zero in a headless window, so it cannot be the trigger.
   void detail.offsetWidth;detail.setAttribute('data-open','');
@@ -2005,7 +2039,7 @@ function resumeView(){
 function startPane(){if(startupReady&&!sheet.open&&!document.hidden&&(enabled||history))open(pane.name,pane.identity,'conversation');}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseView();else if(paused){paused=false;resumeView();}else if(pane)startPane();else restoreSavedView();});
 window.addEventListener('pagehide',()=>{rememberView();close(true,true);},true);
-window.OrreryMobileTerminal={open,close,mail,restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
+window.OrreryMobileTerminal={open,close,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
  canLeave:()=>!busy()&&phase!=='unknown'&&!attachmentController};entries();
 const historyChecked=window.OrreryMobileConversation?window.OrreryMobileConversation.enabled():Promise.resolve(false);
 historyChecked.then(value=>{if(value!==true)return;history=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=enabled?'History · Terminal':'History enabled';entries();});
