@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+import inspect
 import json
 import logging
 import os
@@ -204,7 +205,13 @@ def _stalled_key(entry, now):
 @lru_cache(maxsize=1)
 def _notification_key_api():
     # Same helper as the watcher and the state-pruning pass.
-    return runpy.run_path(str(Path(__file__).resolve().parents[1] / 'hooks/notification_key.py'))
+    api = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'hooks/notification_key.py'))
+    try:
+        inspect.signature(api['read_signal']).bind(None, expected_info=None)
+        inspect.signature(api['notification_key']).bind(None, None)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError('incompatible Mail notification key helper') from exc
+    return api
 
 
 def _current_signal(signal):

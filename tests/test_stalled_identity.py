@@ -101,3 +101,24 @@ def test_same_key_different_agent_remains_distinct(tmp_path):
     other.write_text(path.read_text())
     matches = list(ms.stalled_attempts(ms.inventory([str(agents)]),state,now))
     assert len(matches) == 1 and matches[0][1].path == path
+
+
+def test_incompatible_helper_reports_unavailable_without_claim(tmp_path, monkeypatch, caplog):
+    agents, _, state_path, state, compound, now = make_case(tmp_path)
+    signal = next(iter(ms.inventory([str(agents)])))
+
+    def old_read_signal(path):
+        pytest.fail('an old helper must not be used without snapshot protection')
+
+    monkeypatch.setattr(ms.runpy, 'run_path', lambda *_: {
+        'read_signal': old_read_signal, 'notification_key': notification_key})
+    ms._notification_key_api.cache_clear()
+    try:
+        assert list(ms.stalled_attempts([signal], state, now)) == []
+        assert not ms.update_stalled_alert(
+            state_path, compound, signal, state[compound]['editor_blocked_since_epoch'], now)
+        assert 'Mail stalled notification key helper unavailable' in caplog.text
+        assert ms._notification_key_api.cache_info().currsize == 0
+        assert json.loads(state_path.read_text()) == state
+    finally:
+        ms._notification_key_api.cache_clear()
