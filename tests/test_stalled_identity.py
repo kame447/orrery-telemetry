@@ -35,8 +35,10 @@ def test_canonical_watcher_key(tmp_path, metadata, legacy):
     assert len(rows) == 1
     key, signal, entry = rows[0]
     assert key == compound
-    assert ms.update_stalled_alert(state_path, key, signal, entry['editor_blocked_since_epoch'], now)
-    assert not ms.update_stalled_alert(state_path, key, signal, entry['editor_blocked_since_epoch'], now)
+    assert ms.update_stalled_alert(state_path, signal.agent, entry['editor_blocked_since_epoch'], now,
+                                       key=key, signal=signal, selected_since=entry['editor_blocked_since_epoch'])
+    assert not ms.update_stalled_alert(state_path, signal.agent, entry['editor_blocked_since_epoch'], now,
+                                       key=key, signal=signal, selected_since=entry['editor_blocked_since_epoch'])
 
 
 @pytest.mark.parametrize('change', ['remove','replace','symlink','fifo','mtime','below_threshold','expired','unchanged'])
@@ -68,7 +70,8 @@ def test_claim_rechecks_current_snapshot(tmp_path, change):
     elif change == 'expired':
         now += ms.STALLED_OBSERVATION_TTL + 1
         state_path.write_text(json.dumps(state))
-    assert ms.update_stalled_alert(state_path,key,signal,since,now) == (change == 'unchanged')
+    assert ms.update_stalled_alert(state_path, signal.agent, since, now, key=key, signal=signal,
+                                   selected_since=since) == (change == 'unchanged')
 
 
 def test_duplicate_signal_identity_key_is_ambiguous(tmp_path):
@@ -116,7 +119,8 @@ def test_incompatible_helper_reports_unavailable_without_claim(tmp_path, monkeyp
     try:
         assert list(ms.stalled_attempts([signal], state, now)) == []
         assert not ms.update_stalled_alert(
-            state_path, compound, signal, state[compound]['editor_blocked_since_epoch'], now)
+            state_path, signal.agent, state[compound]['editor_blocked_since_epoch'], now,
+            key=compound, signal=signal, selected_since=state[compound]['editor_blocked_since_epoch'])
         assert 'Mail stalled notification key helper unavailable' in caplog.text
         assert ms._notification_key_api.cache_info().currsize == 0
         assert json.loads(state_path.read_text()) == state
