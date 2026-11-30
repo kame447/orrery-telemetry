@@ -186,7 +186,8 @@ def test_jump_checks_the_confirmed_target_at_the_http_boundary(monkeypatch, tmp_
         thread.join(timeout=5)
 
 
-def test_confirmed_codex_resume_pins_the_rollout_and_uses_gated_husk_replacement(policy_env, monkeypatch):
+@pytest.mark.parametrize("warning", [None, "Original shell retained in fixture backup"])
+def test_confirmed_codex_resume_pins_the_rollout_and_uses_gated_husk_replacement(policy_env, monkeypatch, warning):
     tmp_path, project = policy_env
     runtime = tmp_path / "runtime"
     _seed_child_identity(runtime, project)
@@ -194,13 +195,14 @@ def test_confirmed_codex_resume_pins_the_rollout_and_uses_gated_husk_replacement
     _invoke_resume_entry(monkeypatch, tmp_path, project, runtime)
     launches = []
     monkeypatch.setattr(server, "_launch_claude_resume_tmux",
-                        lambda argv, **kw: launches.append((argv, kw)) or {"ok": True, "adapter": "detached"})
+                        lambda argv, **kw: launches.append((argv, kw)) or {"ok": True, "adapter": "detached", **({"warning": warning} if warning else {})})
     monkeypatch.setattr(server, "_launch_resume_tmux", lambda *a, **k: pytest.fail("The verified husk must be staged"))
     options = dict(open_terminal=False, confirmed_husk="$13|100|500")
     assert not server._do_resume_codex("BoundCodex", confirmed_history="different-conversation", **options)["ok"]
     assert not launches
     result = server._do_resume_codex("BoundCodex", confirmed_history=SESSION_ID, **options)
     assert result["ok"] and result["action"] == "resumed", result
+    assert result.get("warning") == warning
     (_, launch), = launches
     assert launch["replace_husk"] and launch["expected_husk"] == "$13|100|500"
     assert not launch["include_identity"] and launch["open_terminal"] is False
@@ -220,3 +222,23 @@ def test_staged_replacement_leaves_a_same_name_terminal_alone(monkeypatch):
         open_terminal=False, replace_husk=True, expected_husk="$13|100|500")
     assert not result["ok"] and "original terminal changed" in result["error"]
     assert calls == ["list-sessions"]
+
+
+@pytest.mark.parametrize("window_ok", [True, False])
+def test_codex_permission_resume_reports_both_shell_retention_and_window_outcome(policy_env, monkeypatch, window_ok):
+    tmp_path, project = policy_env
+    runtime = tmp_path / "runtime"
+    _seed_child_identity(runtime, project)
+    _invoke_resume_entry(monkeypatch, tmp_path, project, runtime)
+    warning = "Original shell retained in fixture backup"
+    monkeypatch.setattr(server, "_launch_claude_resume_tmux", lambda *a, **kw:
+                        {"ok": True, "adapter": "detached", "tmux_identity": "$15|101|500", "warning": warning})
+    monkeypatch.setattr(server, "_await_codex_permission_resume", lambda *a, **kw: True)
+    monkeypatch.setattr(server, "_open_terminal_tmux", lambda *a, **kw:
+                        {"ok": window_ok, "adapter": "fixture-window"})
+    result = server._do_resume_codex("BoundCodex", expected_history_session_id=SESSION_ID,
+                                    permission_husk="$13|100|500", open_terminal=True)
+    assert result["ok"], result
+    assert result["warning"] == (warning if window_ok else
+        warning + "; Codex resumed detached; the terminal window could not be opened")
+    assert result["terminal"] == ("fixture-window" if window_ok else "detached")
