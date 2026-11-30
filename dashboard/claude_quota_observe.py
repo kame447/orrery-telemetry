@@ -166,7 +166,7 @@ def _context_used(payload: dict) -> int | None:
     value = window.get("used_percentage")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or not 0 <= value <= 100:
+    if not 0 <= value <= 100:
         return None
     return int(value + 0.5)
 

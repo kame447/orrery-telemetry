@@ -339,6 +339,7 @@ def test_observer_keeps_context_readings_at_the_boundaries(tmp_path, monkeypatch
 @pytest.mark.parametrize("window", [
     None, {}, {"used_percentage": None}, {"used_percentage": "42"},
     {"used_percentage": True}, {"used_percentage": -0.1},
+    {"used_percentage": 10**400}, {"used_percentage": -(10**400)},
     {"used_percentage": 100.1}, {"used_percentage": float("nan")},
 ])
 def test_observer_omits_ctx_without_a_usable_percentage(tmp_path, monkeypatch, capsys, window):
