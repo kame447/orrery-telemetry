@@ -465,7 +465,9 @@ def test_resume_launch_failure_preserves_husk_and_original_mail_state(tmux_resum
     assert state['started'] is (failure is None)
     assert state['active'] is (True if failure is None else was_active)
     if failure is None:
-        assert sessions == {'$2': NAME}
+        assert sessions.get('$2') == NAME
+        assert sessions.get('$1', '').startswith(NAME + '.husk-')
+        assert result['warning'] == 'Original shell retained in ' + sessions['$1']
     else:
         assert sessions == {'$1': NAME}, (result, sessions)
         assert not any(c[:2] == ['tmux', 'kill-session'] and '$1' in c for c in state['commands'])
@@ -559,8 +561,11 @@ def test_real_isolated_tmux_preserves_husk_until_the_cli_gate_commits(monkeypatc
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert marker.read_text() == 'started'
-            assert len(sessions) == 1 and sessions[0].endswith(':' + NAME)
-            assert not sessions[0].startswith(old + ':')
+            assert len(sessions) == 2
+            assert any(row.endswith(':' + NAME) and not row.startswith(old + ':') for row in sessions)
+            retained = next(row.split(':', 1)[1] for row in sessions if row.startswith(old + ':'))
+            assert retained.startswith(NAME + '.husk-')
+            assert answer['warning'] == 'Original shell retained in ' + retained
         else:
             assert sessions == [old + ':' + NAME]
             assert not marker.exists()

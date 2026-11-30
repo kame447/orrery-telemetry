@@ -3987,6 +3987,7 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
     backup = f"{title}.husk-{generation}"
     channel = f"agentstack-resume-{generation}"
     old_id = new_id = None
+    old_panes = None
     old_renamed = False
     creation_attempted = False
     control_env = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
@@ -4006,6 +4007,10 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
                 raise RuntimeError("Existing Claude shell could not be identified")
             if expected_husk is not None and old_id != expected_husk.split("|", 1)[0]:
                 raise RuntimeError("The original terminal changed before resume")
+            if expected_husk is not None:
+                old_panes = tmux("list-panes", "-s", "-t", old_id, "-F", "#{pane_id}|#{pane_pid}")
+                if not re.fullmatch(r"%\d+\|[1-9]\d*", old_panes):
+                    raise RuntimeError("The original terminal pane could not be identified")
         staged = list(tmux_args)
         staged[staged.index("-s") + 1] = staging
         staged = ["-d" if arg == "-A" else arg for arg in staged]
@@ -4045,7 +4050,8 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
             if expected_husk is not None and (
                     _permission_stopped_terminal(title, tmux_state()) != expected_husk
                     or tmux("display-message", "-t", old_id, "-p",
-                            "#{session_id}|#{session_created}|#{pid}") != expected_husk):
+                            "#{session_id}|#{session_created}|#{pid}") != expected_husk
+                    or tmux("list-panes", "-s", "-t", old_id, "-F", "#{pane_id}|#{pane_pid}") != old_panes):
                 raise RuntimeError("The original terminal changed before resume")
             tmux("rename-session", "-t", old_id, backup)
             old_renamed = True
@@ -4080,10 +4086,9 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
     if include_identity:
         answer["tmux_identity"] = "|".join([new_id, *launch_fields])
     if old_id is not None:
-        try:
-            tmux("kill-session", "-t", old_id)
-        except Exception:
-            answer["warning"] = f"Original shell retained in {backup}"
+        # Session IDs survive respawn-pane; keep the old session until the
+        # authorized transport can dispose of the original pane atomically.
+        answer["warning"] = f"Original shell retained in {backup}"
     return answer
 
 
