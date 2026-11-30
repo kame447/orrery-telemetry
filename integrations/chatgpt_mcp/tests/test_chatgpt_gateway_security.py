@@ -224,6 +224,29 @@ def test_agent_projection_drops_internal_fields(make_gateway, keys):
     assert [a["name"] for a in running] == ["WindyFermi"]
 
 
+def test_agent_list_includes_history_only_when_requested(make_gateway, keys, dashboard):
+    dashboard.agents.extend([
+        {"name": "FinishedCurie", "category": "finished", "running": False, "last_active": 90},
+        {"name": "GoneBohr", "category": "gone", "running": False, "last_active": 80},
+        {"name": "RetiredEuler", "category": "retired", "running": False, "retired": True, "last_active": 70},
+        {"name": "UnknownShell", "category": "terminal", "running": False, "last_active": 60},
+    ])
+    config, _ = make_gateway()
+    token = keys.mint()
+    history = call(config, token, "orrery_list_agents", {"running_only": False})["structuredContent"]
+    assert history["count"] == 5
+    assert [a["name"] for a in history["agents"]] == [
+        "WindyFermi", "FinishedCurie", "GoneBohr", "RetiredEuler", "IdleBohr",
+    ]
+    assert history["agents"][3]["retired"] is True
+    live = call(config, token, "orrery_list_agents", {"running_only": True})["structuredContent"]
+    assert live["count"] == 1
+    assert [a["name"] for a in live["agents"]] == ["WindyFermi"]
+    default = call(config, token, "orrery_list_agents")["structuredContent"]
+    assert default["agents"] == live["agents"]
+    assert dashboard.posts(real_only=False) == []
+
+
 def test_get_agent_validates_name(make_gateway, keys, dashboard):
     config, _ = make_gateway()
     token = keys.mint()

@@ -335,7 +335,7 @@ class ToolRegistry:
                 "name": "orrery_list_agents",
                 "title": "List ORRERY agents",
                 "description": "List local ORRERY agents with running state and activity (work/wait/question). " + UNTRUSTED_NOTE,
-                "inputSchema": _schema({"running_only": {"type": "boolean", "default": True, "description": "Only agents whose session is running"}}, []),
+                "inputSchema": _schema({"running_only": {"type": "boolean", "default": True, "description": "Only agents whose session is running; false also includes finished, gone, and retired agents in the Dashboard history window"}}, []),
                 "annotations": read_ann,
                 "securitySchemes": _security(self._config, SCOPE_READ),
             },
@@ -467,7 +467,8 @@ class ToolRegistry:
         if not isinstance(running_only, bool):
             raise ToolError("invalid_arguments", "running_only must be boolean")
         rows = self._dash(self._dashboard.agents)
-        agents = [project_agent(r) for r in rows if r.get("category", "agent") == "agent"]
+        categories = ("agent",) if running_only else ("agent", "finished", "gone", "retired")
+        agents = [project_agent(r) for r in rows if r.get("category", "agent") in categories]
         if running_only:
             agents = [a for a in agents if a["running"] is True]
         agents.sort(key=lambda a: (a["running"] is not True, -(a["last_active"] or 0)))
