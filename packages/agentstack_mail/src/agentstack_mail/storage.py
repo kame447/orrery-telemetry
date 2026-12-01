@@ -31,6 +31,7 @@ import stat
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -136,6 +137,10 @@ class _CommitQueue:
         max_queue_size: int = 100,
     ) -> None:
         self._queue: asyncio.Queue[_CommitRequest] = asyncio.Queue(maxsize=max_queue_size)
+        # Keep excess requests on the same FIFO worker, not one Git task per
+        # request. Archive bytes are already on disk; this first stage does
+        # not claim to be a bounded, durable outbox.
+        self._overflow: deque[_CommitRequest] = deque()
         self._max_batch_size = max_batch_size
         self._max_wait_ms = max_wait_ms
         self._max_queue_size = max_queue_size
@@ -158,6 +163,7 @@ class _CommitQueue:
             "commits": self._commits,
             "avg_batch_size": round(avg_batch, 2),
             "queue_size": self._queue.qsize(),
+            "overflow_size": len(self._overflow),
             "running": self._task is not None and not self._task.done(),
         }
 
@@ -178,7 +184,7 @@ class _CommitQueue:
         except TimeoutError:
             _logger.warning(
                 "commit_queue.drain_timeout",
-                extra={"queue_size": self._queue.qsize()},
+                extra={"queue_size": self._queue.qsize(), "overflow_size": len(self._overflow)},
             )
         finally:
             self._stopped = True
@@ -208,7 +214,6 @@ class _CommitQueue:
                 instead of raised.
 
         Raises:
-            asyncio.QueueFull: If queue is at capacity
             Exception: Any exception from the actual commit operation (wait=True only)
         """
         if not rel_paths:
@@ -230,45 +235,51 @@ class _CommitQueue:
                 _spawn_background_commit(repo_root, settings, message, rel_paths)
             return
 
-        try:
-            self._queue.put_nowait(request)
-        except asyncio.QueueFull:
-            # Queue is full - fall back to direct commit
-            _logger.warning("commit_queue.full", extra={"queue_size": self._queue.qsize()})
-            if wait:
-                await _commit_direct(repo_root, settings, message, rel_paths)
-            else:
-                _spawn_background_commit(repo_root, settings, message, rel_paths)
-            return
+        if self._overflow:
+            self._overflow.append(request)
+        else:
+            try:
+                self._queue.put_nowait(request)
+            except asyncio.QueueFull:
+                _logger.warning("commit_queue.full", extra={"queue_size": self._queue.qsize()})
+                self._overflow.append(request)
 
         if wait:
             # Wait for the commit to complete
-            await request.future
+            try:
+                await asyncio.shield(request.future)
+            except asyncio.CancelledError:
+                # A cancelled caller does not cancel the pending audit write.
+                request.future.add_done_callback(_log_unawaited_commit_result)
+                raise
         else:
             # Consume the future so failures are logged, not "never retrieved"
             request.future.add_done_callback(_log_unawaited_commit_result)
+
+    def _refill_queue(self) -> None:
+        # Called immediately after every dequeue, without an await. FIFO order
+        # remains intact and Queue.join tracks the transferred requests.
+        while self._overflow and not self._queue.full():
+            self._queue.put_nowait(self._overflow.popleft())
 
     async def _process_loop(self) -> None:
         """Background loop that processes queued commits."""
         while not self._stopped:
             batch: list[_CommitRequest] = []
             try:
-                # Wait for first request with timeout
-                try:
-                    first = await asyncio.wait_for(
-                        self._queue.get(),
-                        timeout=self._max_wait_ms / 1000.0,
-                    )
-                except asyncio.TimeoutError:
-                    continue
+                # No periodic idle wakeup is necessary; stop() cancels this
+                # await after draining the queue.
+                first = await self._queue.get()
+                batch = [first]
+                self._refill_queue()
 
                 # Collect more requests if available (non-blocking)
-                batch = [first]
                 deadline = time.monotonic() + (self._max_wait_ms / 1000.0)
 
                 while len(batch) < self._max_batch_size and time.monotonic() < deadline:
                     try:
                         request = self._queue.get_nowait()
+                        self._refill_queue()
                         if request.settings is not None:  # Skip sentinels
                             batch.append(request)
                     except asyncio.QueueEmpty:
