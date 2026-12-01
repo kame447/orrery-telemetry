@@ -165,7 +165,7 @@ def test_agents_row_exposes_hermes_binding(binding, monkeypatch):
     monkeypatch.setattr(server, 'tmux_state', lambda: {name: dict(name=name, created=100,
         session_id='$1', activity=200, attached=False, client_tty=None, cmd='hermes', pane_pid=10, title='')})
     mail = dict(model='fixture', model_raw='fixture', program='hermes', task='', last_active=150)
-    monkeypatch.setattr(server, 'agentmail_state', lambda: ({name: mail}, {}))
+    monkeypatch.setattr(server, 'agentmail_state', lambda **_: ({name: mail}, {}))
     monkeypatch.setattr(server, '_process_tree_snapshot', lambda: ({}, {}))
     monkeypatch.setattr(server, '_tmux_row_state', lambda *args: ('hermes', 'agent', True, None))
     for function in ('_codex_app_runtimes', '_deliverables_index', '_name_substitutions',

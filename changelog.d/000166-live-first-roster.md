@@ -1,1 +1,3 @@
-### Defer inactive historical card enrichment for live-first roster requests, preserving shared roster observations and complete history on demand.
+### ライブ一覧取得時の履歴処理を削減
+
+停止済み履歴カードの詳細計算は全履歴要求まで遅延します。最終受信指示は現在の tmux セッションに限定して集計し、指示を参照しない停止監視では集計を省略します。

@@ -43,7 +43,7 @@ def _patch_agent_inputs(monkeypatch, process_tree, title="notes-vault"):
     monkeypatch.setattr(
         server,
         "agentmail_state",
-        lambda: ({
+        lambda **_: ({
             "QuietHooke": {
                 "model": "Sonnet 5",
                 "model_raw": "claude-sonnet-5",
