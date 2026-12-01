@@ -48,6 +48,7 @@ from socketserver import TCPServer
 import urllib.parse
 import urllib.request
 from collections import defaultdict, deque, OrderedDict
+from collections.abc import Callable
 from concurrent.futures import Future, wait
 from urllib.parse import urlparse, parse_qs
 
@@ -104,8 +105,10 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
 
 try:
     from dashboard.providers.codex_app import CodexAppRuntimeProvider
+    from dashboard.display_observation import SessionObservation
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     from providers.codex_app import CodexAppRuntimeProvider
+    from display_observation import SessionObservation
 
 try:
     from dashboard.quotas import build_default_service as _build_quota_service
@@ -832,7 +835,7 @@ def _tmux_run(args,**kwargs):
     if consumer is None:return subprocess.run(['tmux',*args],**kwargs)
     return consumer.command(args,**kwargs)
 
-def _tmux(args: list[str]) -> str:
+def _tmux_stdout(args: list[str]) -> str | None:
     try:
         out = _tmux_run(
             args,
@@ -840,13 +843,73 @@ def _tmux(args: list[str]) -> str:
             text=True,
             timeout=5,
         )
-        return out.stdout if out.returncode == 0 else ""
+        return out.stdout if out.returncode == 0 else None
     except Exception:
-        return ""
+        return None
+
+
+def _tmux(args: list[str]) -> str:
+    return _tmux_stdout(args) or ""
+
+
+_DISPLAY_SESSION_OBSERVATION = SessionObservation()
+_DISPLAY_OBSERVATION_CONTEXT = threading.local()
+
+
+@contextlib.contextmanager
+def _display_observation_scope():
+    previous = getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False)
+    _DISPLAY_OBSERVATION_CONTEXT.active = True
+    try:
+        yield
+    finally:
+        _DISPLAY_OBSERVATION_CONTEXT.active = previous
+
+
+def _display_tmux_identity():
+    """Resolve the endpoint through the same admission as the tmux commands."""
+    try:
+        key = _tmux_consumer_key()
+        if key is None:
+            return None
+        consumer = _legacy_tmux_consumer()
+        if (consumer is None or not _consumer_matches_key(consumer, key)
+                or not _consumer_still_current(consumer)
+                or key != _tmux_consumer_key()):
+            return None
+        return key, consumer.transport.identity, consumer.transport.server_pid
+    except Exception:
+        return None
+
+
+def _observe_display_tmux() -> tuple[dict, bool]:
+    complete = True
+
+    def read(args: list[str]) -> str:
+        nonlocal complete
+        output = _tmux_stdout(args)
+        if output is None:
+            complete = False
+            return ""
+        return output
+
+    return _read_tmux_state(read), complete
+
+
+def _display_tmux_state() -> dict:
+    if not getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False):
+        return tmux_state()
+    return _DISPLAY_SESSION_OBSERVATION.read(
+        _observe_display_tmux, identity=_display_tmux_identity, fallback=tmux_state,
+    )
 
 
 def tmux_state() -> dict:
     """Batch session and active-pane metadata for the roster and its callers."""
+    return _read_tmux_state(_tmux)
+
+
+def _read_tmux_state(read: Callable[[list[str]], str]) -> dict:
     sessions: dict[str, dict] = {}
 
     fmt = SEP.join([
@@ -862,7 +925,7 @@ def tmux_state() -> dict:
         "#{" + claude_history.CONVERSATION_RESUME_OPTION + "}",
         "#{" + _CLAUDE_CONVERSATION_TOOLS_ENV + "}",
     ])
-    for line in _tmux(["list-sessions", "-F", fmt]).splitlines():
+    for line in read(["list-sessions", "-F", fmt]).splitlines():
         parts = _split_tmux_fields(line)
         if len(parts) < 3:
             continue
@@ -899,7 +962,7 @@ def tmux_state() -> dict:
             "#{pane_title}",
         ]
     )
-    for line in _tmux(["list-panes", "-a", "-F", fmt]).splitlines():
+    for line in read(["list-panes", "-a", "-F", fmt]).splitlines():
         parts = _split_tmux_fields(line, 5)
         cwd = None
         if len(parts) >= 5:
@@ -925,7 +988,7 @@ def tmux_state() -> dict:
             sessions[name]["title"] = title
 
     fmt = SEP.join(["#{client_session}", "#{client_tty}"])
-    for line in _tmux(["list-clients", "-F", fmt]).splitlines():
+    for line in read(["list-clients", "-F", fmt]).splitlines():
         parts = _split_tmux_fields(line)
         if len(parts) < 2:
             continue
@@ -1412,11 +1475,12 @@ class _AgentsAnswer:
     """
 
     def __init__(self, history_days: float | None) -> None:
-        self.payload = {
-            "ts": int(time.time()),
-            "history_days": history_days,
-            "agents": build_agents(history_days),
-        }
+        with _display_observation_scope():
+            self.payload = {
+                "ts": int(time.time()),
+                "history_days": history_days,
+                "agents": build_agents(history_days),
+            }
         if _INSTANCE_SCOPE is None:
             self.payload.update(scope_mode="project", project_key=_project_key() or None)
         else:
@@ -1506,6 +1570,7 @@ _STOPPED_BINDING_REUSE = _TimedReuse(_STOPPED_BINDING_REUSE_SECONDS)
 
 def invalidate_display_reuse() -> None:
     """Forget every reused display answer; call after any state change."""
+    _DISPLAY_SESSION_OBSERVATION.invalidate()
     _AGENTS_REUSE.invalidate()
     try:
         _card_local_tmux_value.cache_clear()
@@ -2790,7 +2855,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         timings[label] += now - phase_start
         phase_start = now
 
-    sessions = tmux_state()
+    sessions = _display_tmux_state()
     record_timing("tmux")
     mail_agents, mail_instr = agentmail_state()
     registrations = _batched_registrations()
@@ -3742,7 +3807,7 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
     can reuse the tmux/process snapshot it was decided from."""
     mx = max((n["last_active"] for n in nodes if n["last_active"]), default=0)
     win = days * 86400
-    sessions = tmux_state()  # name -> {attached, cmd, title, activity, ...}
+    sessions = _display_tmux_state()  # name -> {attached, cmd, title, activity, ...}
     codex_apps = _codex_app_runtimes()
     programs = {n["name"]: (n.get("program") or "") for n in nodes}
     process_tree = (
@@ -3788,14 +3853,15 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
 def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only: bool = False) -> dict:
     """Graph projections omit the full payload's per-node enrichment."""
     try:
-        if spawn_only:
-            payload = {"nodes": [], "edges": [], "spawn_only": True,
-                       **graph_spawn_payload(days, show_all)}
-        elif topology_only:
-            payload = {"nodes": [], "topology_only": True,
-                       **graph_spawn_payload(days, show_all, include_communication=True)}
-        else:
-            payload = graph_payload(days, show_all)
+        with _display_observation_scope():
+            if spawn_only:
+                payload = {"nodes": [], "edges": [], "spawn_only": True,
+                           **graph_spawn_payload(days, show_all)}
+            elif topology_only:
+                payload = {"nodes": [], "topology_only": True,
+                           **graph_spawn_payload(days, show_all, include_communication=True)}
+            else:
+                payload = graph_payload(days, show_all)
     except _GraphMailScopeUnavailable:
         raise
     except Exception as e:  # noqa: BLE001
