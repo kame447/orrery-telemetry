@@ -39,3 +39,19 @@ def test_keys_response_is_bound_to_target_and_key():
     client._post = wrong_key
     with pytest.raises(mobile.InputUnavailable):
         client.call('keys', dict(payload))
+
+@pytest.mark.parametrize('key', [[], {}, None, 1, True])
+def test_keys_reject_non_string_request(key):
+    assert not mobile.request_fields('keys', {'epoch': 'c' * 32, 'choice': 'a' * 64,
+                                              'revision': 'b' * 64, 'key': key})
+
+
+@pytest.mark.parametrize('state', [[], {}, None, 1])
+def test_keys_reject_malformed_receipt_state(state):
+    client = mobile.InputClient(1, 'fixture@example.invalid')
+    payload = {'epoch': 'c' * 32, 'choice': 'a' * 64, 'revision': 'b' * 64, 'key': 'enter'}
+    client._post = lambda *args, **kwargs: {
+        'contract': mobile.CONTRACT, 'epoch': payload['epoch'], 'target': target(),
+        'state': state, 'key': 'enter'}
+    with pytest.raises(mobile.InputUnavailable):
+        client.call('keys', payload)

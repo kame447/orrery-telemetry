@@ -78,7 +78,7 @@ def request_fields(operation,payload,*,fresh=None):
         if payload.get(operation) is None or not isinstance(payload['label'],str) or not 1<=len(payload['label'])<=256:
             return False
         fields.add('label')
-    if operation=='keys' and payload.get('key') not in KEYS:return False
+    if operation=='keys' and (not isinstance(payload.get('key'),str) or payload['key'] not in KEYS):return False
     if operation=='prepare' and 'question' in payload:
         question=payload['question']
         if (not isinstance(question,dict) or set(question)!={'token','choice'}
@@ -275,7 +275,7 @@ class InputClient:
         if operation=='keys':
             if set(value)!={'contract','epoch','target','state','key'}:raise InputUnavailable('input_response_invalid')
             value['target']=_public_target(value['target'],fresh=fresh)
-            if (value['state'] not in {'accepted','refused','unknown'} or value['key']!=payload['key']
+            if (not isinstance(value['state'],str) or value['state'] not in {'accepted','refused','unknown'} or value['key']!=payload['key']
                     or value['target']['choice']!=payload['choice']
                     or value['target']['revision']!=payload['revision']):
                 raise InputUnavailable('input_response_invalid')
