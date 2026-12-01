@@ -128,3 +128,66 @@ def test_refresh_reuses_unchanged_frontmatter_and_reconciles_changes(monkeypatch
     server._DELIV_CACHE["ts"] = 0
     assert server._deliverables_index() == result
     assert reads == []
+
+
+def test_unchanged_directories_skip_enumeration_but_find_in_place_edits(monkeypatch, tmp_path):
+    root = tmp_path / "logs"
+    child = root / "nested"
+    _write_log(root, "LOG_A.md", "A")
+    _write_log(child, "LOG_B.md", "B")
+    for i in range(50):
+        (child / f"unrelated-{i}.txt").write_text("not a deliverable")
+    monkeypatch.setenv("AGENTSTACK_DELIVERABLE_ROOTS", str(root))
+    monkeypatch.setattr(server, "VAULT", "")
+    _reset_cache(monkeypatch)
+    calls = []
+    original = os.scandir
+
+    def scan(path):
+        calls.append(os.fspath(path))
+        return original(path)
+
+    monkeypatch.setattr(server.os, "scandir", scan)
+    assert set(server._deliverables_index()) == {"A", "B"}
+    assert set(calls) == {str(root.resolve()), str(child.resolve())}
+    calls.clear()
+    # Editing a file normally does not change the directory's mtime.
+    (child / "LOG_B.md").write_text("---\nagent: Changed\n---\n")
+    server._DELIV_CACHE["ts"] = 0
+    assert set(server._deliverables_index()) == {"A", "Changed"}
+    assert calls == []
+    _write_log(child, "LOG_C.md", "C")
+    server._DELIV_CACHE["ts"] = 0
+    assert set(server._deliverables_index()) == {"A", "Changed", "C"}
+    assert calls == [str(child.resolve())]
+    calls.clear()
+    # A new nested directory must be discovered even when the root is cached.
+    _write_log(child / "new", "LOG_D.md", "D")
+    server._DELIV_CACHE["ts"] = 0
+    assert set(server._deliverables_index()) == {"A", "Changed", "C", "D"}
+    assert set(calls) == {str(child.resolve()), str((child / "new").resolve())}
+    calls.clear()
+    server._DELIV_CACHE.update(ts=0, full_scan_ts=0)
+    assert set(server._deliverables_index()) == {"A", "Changed", "C", "D"}
+    assert set(calls) == {str(root.resolve()), str(child.resolve()), str((child / "new").resolve())}
+
+
+def test_removed_or_symlinked_subtrees_do_not_remain_in_index(monkeypatch, tmp_path):
+    root = tmp_path / "logs"
+    child = root / "nested"
+    outside = tmp_path / "external"
+    _write_log(child, "LOG_A.md", "A")
+    _write_log(outside, "LOG_Outside.md", "Outside")
+    monkeypatch.setenv("AGENTSTACK_DELIVERABLE_ROOTS", str(root))
+    monkeypatch.setattr(server, "VAULT", "")
+    _reset_cache(monkeypatch)
+    assert set(server._deliverables_index()) == {"A"}
+    (child / "LOG_A.md").unlink()
+    child.rmdir()
+    child.symlink_to(outside, target_is_directory=True)
+    server._DELIV_CACHE["ts"] = 0
+    assert server._deliverables_index() == {}
+    child.unlink()
+    _write_log(child, "LOG_B.md", "B")
+    server._DELIV_CACHE["ts"] = 0
+    assert set(server._deliverables_index()) == {"B"}

@@ -3395,11 +3395,56 @@ def _deliverable_signature(info):
             info.st_mtime_ns, info.st_ctime_ns)
 
 
+_DELIV_FULL_SCAN_SECONDS = 600
+
+
+def _deliverable_directory_entries(root, previous, current, *, force=False):
+    """Reconcile directory names by metadata; always recheck known child dirs.
+
+    Directory mtime is not a file-content change detector. Every candidate
+    LOG file is still stat'ed separately by the caller. Periodic full scans
+    cover filesystems whose directory metadata is unreliable.
+    """
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            # Match os.walk(followlinks=False), including a directory replaced
+            # by a symlink since the last index refresh.
+            info = os.stat(directory, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            signature = _deliverable_signature(info)
+            old = previous.get(directory)
+            if not force and old is not None and old[0] == signature:
+                _, dirs, files = old
+                current[directory] = old
+            else:
+                dirs, files = [], []
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            dirs.append(entry.path)
+                        elif entry.name.startswith("LOG_") and entry.name.endswith(".md"):
+                            files.append(entry.name)
+                # Do not reuse an enumeration concurrent with a rename/write.
+                # The next refresh retries even if no further changes occur.
+                if _deliverable_signature(os.stat(directory, follow_symlinks=False)) == signature:
+                    current[directory] = (signature, tuple(dirs), tuple(files))
+            yield directory, files
+            pending.extend(reversed(dirs))
+        except OSError:
+            # A vanished or inaccessible directory is absent from this index;
+            # do not retain a stale subtree or a failed listing.
+            continue
+
+
 def _deliverables_index() -> dict:
     """Refresh the index once per TTL, re-reading only changed LOG files.
 
-    Still reconcile directory entries each refresh: removal, rename, symlink
-    changes and scope changes must not be hidden by an unchanged file cache.
+    Re-enumerate changed directories, re-stat all known LOG candidates, and
+    periodically reconcile the complete tree. Removal, rename, symlink changes
+    and scope changes must not be hidden by an unchanged file cache.
     """
     with _DELIV_REFRESH_LOCK:
         now = time.time()
@@ -3411,14 +3456,18 @@ def _deliverables_index() -> dict:
             return cached
 
         previous = _DELIV_CACHE.get("files", {}) if same_scope else {}
+        previous_dirs = _DELIV_CACHE.get("directories", {}) if same_scope else {}
+        last_full_scan = _DELIV_CACHE.get("full_scan_ts", 0.0)
+        force_scan = not same_scope or not 0 <= now - last_full_scan < _DELIV_FULL_SCAN_SECONDS
         current = {}
+        current_dirs = {}
         idx: dict[str, list] = {}
         seen_files: set[str] = set()
         for root in roots:
-            for dp, _dn, fns in os.walk(root):
+            for dp, fns in _deliverable_directory_entries(
+                root, previous_dirs, current_dirs, force=force_scan
+            ):
                 for fn in fns:
-                    if not (fn.startswith("LOG_") and fn.endswith(".md")):
-                        continue
                     fp = os.path.join(dp, fn)
                     real_fp = os.path.realpath(fp)
                     if GLOBAL_MODE and not _is_within_root(real_fp, root):
@@ -3456,7 +3505,9 @@ def _deliverables_index() -> dict:
                     )
         for v in idx.values():
             v.sort(key=lambda x: -x["mtime"])
-        _DELIV_CACHE.update(ts=now, key=cache_key, map=idx, files=current)
+        _DELIV_CACHE.update(ts=now, key=cache_key, map=idx, files=current,
+                            directories=current_dirs,
+                            full_scan_ts=now if force_scan else last_full_scan)
         return idx
 
 
