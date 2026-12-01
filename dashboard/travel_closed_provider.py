@@ -27,12 +27,18 @@ class MacSleepSetting:
 
     def read(self):
         lines = [line.split() for line in self._pmset('-g').splitlines()]
-        rows = [line[1:] for line in lines if line and line[0].lower() == 'sleepdisabled']
+        try:
+            start = lines.index(['System-wide', 'power', 'settings:']) + 1
+        except ValueError:
+            raise OSError('system-wide macOS power settings unavailable') from None
+        profile = ['Currently', 'in', 'use:']
+        end = lines.index(profile, start) if profile in lines[start:] else len(lines)
+        rows = [line[1:] for line in lines[start:end] if line and line[0].lower() == 'sleepdisabled']
         if rows in ([['0']], [['1']]):
             return int(rows[0][0])
-        # On a fresh system pmset can omit this key while ordinary sleep is enabled.
-        if not rows and ['Currently', 'in', 'use:'] in lines and any(
-                len(line) == 2 and line[0] == 'sleep' and line[1].isdecimal() for line in lines):
+        # Only an observed system-wide section can establish that the key is absent.
+        if not rows and any(len(line) == 2 and line[0] == 'sleep' and line[1].isdecimal()
+                            for line in lines[end + 1:]):
             return 0
         raise OSError('unrecognized macOS sleep setting')
 
