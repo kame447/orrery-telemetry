@@ -27,7 +27,8 @@ class Power:
             raise OSError('sensor failed')
         return self.reading
 
-    def acquire(self, duration):
+    def acquire(self, duration, *, duration_seconds):
+        assert duration <= duration_seconds
         self.calls.append(('acquire', duration))
         self.until = self.seconds + duration
         return 1
