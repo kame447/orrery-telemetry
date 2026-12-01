@@ -37,6 +37,8 @@ private func valid(_ operation: String, _ seconds: Int, _ lease: String) -> Bool
 }
 
 #if CLOSED_DISPLAY_BROKER
+private enum WorkerStartup: Error { case blocked }
+
 private final class Worker {
     let process = Process()
     let input = Pipe()
@@ -50,9 +52,14 @@ private final class Worker {
         process.standardInput = input
         process.standardOutput = output
         // A dead worker must cause launchd to start a new broker, even without requests.
-        process.terminationHandler = { _ in exit(EXIT_FAILURE) }
+        process.terminationHandler = { child in
+            exit(child.terminationReason == .exit && child.terminationStatus == EX_CONFIG
+                 ? EXIT_SUCCESS : EXIT_FAILURE)
+        }
         try process.run()
-        guard readReply() == "ready" else { throw CocoaError(.fileReadUnknown) }
+        let response = readReply()
+        if response == "blocked" { throw WorkerStartup.blocked }
+        guard response == "ready" else { throw CocoaError(.fileReadUnknown) }
     }
 
     private func readReply() -> String? {
@@ -79,6 +86,7 @@ private final class Worker {
             data.append(10)
             try input.fileHandleForWriting.write(contentsOf: data)
             guard let response = readReply() else { exit(EXIT_FAILURE) }
+            if response == "blocked" { exit(EXIT_SUCCESS) }
             return response == "error" ? nil : response
         } catch {
             exit(EXIT_FAILURE)
@@ -128,10 +136,13 @@ if #available(macOS 13.0, *), geteuid() == 0, let clientRequirement = requiremen
         listener.resume()
         withExtendedLifetime((broker, listener)) { dispatchMain() }
     } catch {
+        if case WorkerStartup.blocked = error { exit(EXIT_SUCCESS) }
         fputs("Closed-display worker unavailable\n", stderr)
+        exit(EXIT_FAILURE)
     }
 }
-exit(EXIT_FAILURE)
+fputs("Closed-display broker is disabled or missing signing configuration\n", stderr)
+exit(EXIT_SUCCESS)
 #else
 private final class Reply: @unchecked Sendable {
     let ready = DispatchSemaphore(value: 0)

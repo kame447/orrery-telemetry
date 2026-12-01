@@ -1,8 +1,12 @@
+from contextlib import contextmanager
 import io
 import json
 from uuid import UUID
 
-from dashboard.travel_closed_worker import dispatch, serve
+import pytest
+
+from dashboard.travel_closed_provider import ClosedDisplayHelper
+from dashboard.travel_closed_worker import dispatch, run_worker, serve
 
 
 def test_fixed_requests_and_connection_uid_are_forwarded_to_the_helper():
@@ -37,3 +41,37 @@ def test_worker_rejects_an_oversized_frame_without_dispatching():
     output = io.StringIO()
     serve(None, io.BytesIO(b' ' * 1025 + b'\n'), output)
     assert output.getvalue() == 'ready\n'
+
+
+def test_corrupt_recovery_blocks_startup_but_readback_errors_can_retry(tmp_path):
+    journal = tmp_path / 'restore'
+    reports = []
+    output = io.StringIO()
+
+    class Setting:
+        unavailable = True
+
+        def read(self):
+            if self.unavailable:
+                raise OSError('temporarily unavailable')
+            return 0
+
+    setting = Setting()
+
+    @contextmanager
+    def open_helper(on_blocked):
+        yield ClosedDisplayHelper(journal, setting, lambda: ('battery', 74, 0))
+
+    journal.write_bytes(b'invalid')
+    run_worker(open_helper, io.BytesIO(), output, reports.append)
+    assert len(reports) == 1 and str(reports[0]) == 'unrecognized recovery journal'
+    assert journal.read_bytes() == b'invalid' and output.getvalue() == ''
+
+    journal.write_bytes(b'0\n')
+    with pytest.raises(OSError, match='temporarily unavailable'):
+        run_worker(open_helper, io.BytesIO(), output, reports.append)
+    assert len(reports) == 1 and journal.read_bytes() == b'0\n'
+
+    setting.unavailable = False
+    run_worker(open_helper, io.BytesIO(), output, reports.append)
+    assert output.getvalue() == 'ready\n' and not journal.exists()

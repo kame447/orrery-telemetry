@@ -1,9 +1,16 @@
 """Private, root-side worker. Its only channel is the signed broker's pipe."""
 
 import json
+import os
 from pathlib import Path
 import sys
 from uuid import UUID
+
+if __name__ == '__main__':
+    # The broker invokes a root-owned script with Python's -I -S flags.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from dashboard.travel_closed_provider import RecoveryBlocked, open_mac_closed_display_helper
 
 
 def dispatch(helper, request):
@@ -37,16 +44,27 @@ def serve(helper, incoming, outgoing):
             return
         try:
             result = dispatch(helper, json.loads(raw))
+        except RecoveryBlocked:
+            raise
         except (OSError, ValueError, RecursionError):
             result = None
         outgoing.write((result or 'error') + '\n')
         outgoing.flush()
 
 
-if __name__ == '__main__':
-    # The broker invokes a root-owned script with Python's -I -S flags.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from dashboard.travel_closed_provider import open_mac_closed_display_helper
+def run_worker(open_helper, incoming, outgoing, report_blocked):
+    try:
+        with open_helper(report_blocked) as helper:
+            serve(helper, incoming, outgoing)
+    except RecoveryBlocked as exc:
+        report_blocked(exc)
 
-    with open_mac_closed_display_helper() as helper:
-        serve(helper, sys.stdin.buffer, sys.stdout)
+
+if __name__ == '__main__':
+    def report_blocked(exc):
+        # Notify the broker even when the watchdog detects this on its thread.
+        print(f'Closed-display recovery requires administrator attention: {exc}', file=sys.stderr, flush=True)
+        os.write(sys.stdout.fileno(), b'blocked\n')
+        os._exit(os.EX_CONFIG)
+
+    run_worker(open_mac_closed_display_helper, sys.stdin.buffer, sys.stdout, report_blocked)

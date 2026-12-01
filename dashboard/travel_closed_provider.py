@@ -14,6 +14,10 @@ import uuid
 from .travel_mode import CHECK_SECONDS, MAX_MINUTES, WATCHDOG_SECONDS, MacPower, _lease_clock
 
 
+class RecoveryBlocked(OSError):
+    """Recovery requires an administrator to inspect the retained state."""
+
+
 class MacSleepSetting:
     def __init__(self, run):
         self.run = run
@@ -83,7 +87,7 @@ class ClosedDisplayHelper:
         except FileNotFoundError:
             return
         if baseline != b'0\n':
-            raise OSError('unrecognized recovery journal')
+            raise RecoveryBlocked('unrecognized recovery journal')
         if self.setting.read() != 0:
             self.setting.write_verified(False)
         self.journal.unlink()
@@ -157,15 +161,18 @@ class ClosedDisplayHelper:
 
 
 @contextmanager
-def open_mac_closed_display_helper():
+def open_mac_closed_display_helper(on_blocked):
     """Construct only in the root broker, after service-level authentication setup."""
     if sys.platform != 'darwin' or os.geteuid() != 0:
         raise PermissionError('a privileged macOS broker is required')
     directory = Path('/var/db/orrery-closed-display')
-    directory.mkdir(mode=0o700, exist_ok=True)
+    try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    except FileExistsError as exc:
+        raise RecoveryBlocked('the recovery path is not a directory') from exc
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
-        raise PermissionError('the recovery directory must be private and root-owned')
+        raise RecoveryBlocked('the recovery directory must be private and root-owned')
     with (directory / 'helper.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         helper = ClosedDisplayHelper(directory / 'restore', MacSleepSetting(subprocess.run), MacPower.sample)
@@ -175,6 +182,9 @@ def open_mac_closed_display_helper():
             while not stopping.wait(CHECK_SECONDS):
                 try:
                     helper.tick()
+                except RecoveryBlocked as exc:
+                    on_blocked(exc)
+                    return
                 except OSError:
                     # Leave the recovery journal intact for the next tick.
                     continue
