@@ -1340,6 +1340,14 @@ def _is_live_roster_row(row: dict) -> bool:
         and row.get("category") != "warmup"
 
 
+class _DeferredAgentRows(list):
+    """A roster with historical details deferred until the full view is read."""
+
+    def __init__(self, rows, complete):
+        super().__init__(rows)
+        self.complete = complete
+
+
 class _AgentsAnswer:
     """One legacy /api/agents computation, serialized at most once per scope.
 
@@ -1351,12 +1359,13 @@ class _AgentsAnswer:
     rows, not projects.
     """
 
-    def __init__(self, history_days: float | None) -> None:
+    def __init__(self, history_days: float | None, live_first: bool = False) -> None:
+        defer = live_first and _INSTANCE_SCOPE is None and not GLOBAL_MODE and not FRESH_MODE
         with _display_observation_scope():
             self.payload = {
                 "ts": int(time.time()),
                 "history_days": history_days,
-                "agents": build_agents(history_days),
+                "agents": build_agents(history_days, defer_history=True) if defer else build_agents(history_days),
             }
         if _INSTANCE_SCOPE is None:
             self.payload.update(scope_mode="project", project_key=_project_key() or None)
@@ -1366,9 +1375,19 @@ class _AgentsAnswer:
                 row.pop("project_key", None)
         self._lock = threading.Lock()
         self._bodies: dict[str, bytes] = {}
+        self._full_lock = threading.Lock()
 
     def body(self, scope: str) -> bytes:
         scope = "live" if scope == "live" else ""
+        # Do not hold the serialization lock while enriching historical rows:
+        # live followers can still consume the original lightweight snapshot.
+        if scope != "live" and isinstance(self.payload["agents"], _DeferredAgentRows):
+            with self._full_lock:
+                rows = self.payload["agents"]
+                if isinstance(rows, _DeferredAgentRows):
+                    completed = rows.complete()
+                    with self._lock:
+                        self.payload["agents"] = completed
         with self._lock:
             body = self._bodies.get(scope)
             if body is None:
@@ -2661,7 +2680,7 @@ def _stalled_turn_fields(row: dict, now: float) -> dict:
 
 
 @_with_registration_batch
-def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict]:
+def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_history: bool = False) -> list[dict]:
     """Roster rows for the DECK. Live tmux sessions always appear; agents known
     only to ORRERY Mail (gone / retired) appear when their last activity falls
     within `history_days` (None = every agent ever registered)."""
@@ -2896,7 +2915,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
     permission_browser_modes = None
     permission_browser_unavailable = {}
     record_timing("inputs")
-    for row in rows:
+    def enrich(row, *, deferred=False):
+        nonlocal claude_history_index, permission_browser_modes
         name = row["name"]
         session = sessions.get(name) if name not in unbound_panes else None
         if session is not None and name in environment:
@@ -2912,12 +2932,13 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         )
         if row.get("program") in {"claude", "claude-code"} and claude_history_index is None:
             claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR)
-        record_timing("cards")
+        if not deferred:
+            record_timing("cards")
         live_tmux = row["running"] and row["surface"] == "tmux"
         binding = pane_bindings.get(name)
         if binding is None:
             binding = _history_binding_fields(row, now=observed_now, claude_index=claude_history_index,
-                                              session_state=session, reuse_stopped=True,
+                                              session_state=session, reuse_stopped=not deferred,
                                               include_activity=live_tmux)
         if live_tmux:
             transcript_at = _transcript_active_at(row["program"], binding, observed_now)
@@ -2926,7 +2947,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                 row["last_active_rel"] = _rel(transcript_at, int(observed_now))
         binding.pop("_transcript_activity", None)
         row.update(binding)
-        record_timing("transcripts")
+        if not deferred:
+            record_timing("transcripts")
         registration = None
         if registrations is not None and project_key and row.get("project_key") == project_key:
             registered = registrations.by_project.get((project_key, name))
@@ -2940,11 +2962,17 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         row.update(_stalled_turn_fields(row, observed_now))
         row.setdefault("permission_resume_supported", False)
         row.setdefault("permission_resume_reason", _PERMISSION_UNSUPPORTED)
-        row["resume_capability"] = _resume_capability_for_row(
-            row["name"],
-            row.get("program") or "",
-            category=row.get("category") or "",
-        )
+        # A deferred answer may overlap a state change. Do not publish its
+        # historical verdict into the short-lived shared capability cache.
+        if deferred:
+            row["resume_capability"] = _resume_capability(
+                name, row.get("program") or "", category=row.get("category") or "",
+                verify_transcript=False,
+            )
+        else:
+            row["resume_capability"] = _resume_capability_for_row(
+                name, row.get("program") or "", category=row.get("category") or "",
+            )
         row.update(_claude_row_mail_fields(row, category=row.get("category") or "", session_state=session or {}))
         if row.get("mail_status") == "unavailable":
             row.update(permission_resume_supported=False,
@@ -2971,14 +2999,25 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                 reasons = dict.fromkeys(control["change_reason"] for control in controls.values() if control["change_reason"])
                 row.update(permission_resume_supported=False,
                            permission_resume_reason=" · ".join(reasons) or _PERMISSION_UNSUPPORTED)
+    def observe(row):
         signature = (
             row.get("act_state"),
             row.get("ctx_used"),
             _stable_live(row.get("live") or ""),
         )
-        row["observed_active"] = _observe_activity(
-            row["name"], signature, observed_now,
-        )
+        row["observed_active"] = _observe_activity(row["name"], signature, observed_now)
+
+    deferred_ids = set()
+    for row in rows:
+        # A historical row with no current runtime cannot become live through
+        # card enrichment. Preserve its category/name for the retired list.
+        if (defer_history and _INSTANCE_SCOPE is None and not GLOBAL_MODE and not FRESH_MODE
+                and row["category"] in {"gone", "retired"} and not row["running"]
+                and row["name"] not in sessions and row["name"] not in codex_apps):
+            deferred_ids.add(id(row))
+        else:
+            enrich(row)
+        observe(row)
         record_timing("cards")
     _prune_observed({row["name"] for row in rows})
 
@@ -3005,6 +3044,21 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         top = sorted(timings.items(), key=lambda item: item[1], reverse=True)[:4]
         logging.warning("Slow /api/agents refresh total_ms=%.0f %s", elapsed * 1000,
                         " ".join(f"{name}_ms={duration * 1000:.0f}" for name, duration in top))
+    if deferred_ids:
+        def complete():
+            # Build new rows rather than mutate a payload a live request is
+            # concurrently serializing. Historical details are display-only;
+            # mutating endpoints always revalidate their target.
+            completed = []
+            with _registration_batch():
+                for row in rows:
+                    if id(row) in deferred_ids:
+                        row = dict(row)
+                        enrich(row, deferred=True)
+                    completed.append(row)
+            return completed
+
+        return _DeferredAgentRows(rows, complete)
     return rows
 
 
@@ -13506,10 +13560,10 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(urlparse(self.path).query)
             history_days = _parse_history_days((q.get("days") or [""])[0])
             scope = (q.get("scope") or [""])[0]
-            # Every scope shares the one roster computation for this window;
-            # only the answer written from it differs.
+            # Every scope shares one roster observation for this window.
+            # A live-first request can defer historical card details.
             answer = self._display_answer(_AGENTS_REUSE, ("agents", history_days),
-                                          lambda: _AgentsAnswer(history_days))
+                                          lambda: _AgentsAnswer(history_days, scope == "live"))
             if answer is not None:
                 self._send(200, answer.body(scope), "application/json; charset=utf-8")
         elif _HISTORY_BINDING_PATH.fullmatch(path):

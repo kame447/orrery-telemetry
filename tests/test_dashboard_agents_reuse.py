@@ -26,7 +26,7 @@ def clock(monkeypatch):
 def roster(monkeypatch, clock):
     calls = []
 
-    def fake_build_agents(history_days=server.HISTORY_DAYS_DEFAULT):
+    def fake_build_agents(history_days=server.HISTORY_DAYS_DEFAULT, **kwargs):
         calls.append(history_days)
         return [{"name": "Worker", "category": "agent", "running": True, "n": len(calls)}]
 
@@ -74,10 +74,10 @@ def test_expired_answer_is_served_during_one_refresh(roster, clock, http, monkey
     started, unblock = threading.Event(), threading.Event()
     build = server.build_agents
 
-    def refresh(days):
+    def refresh(days, **kwargs):
         started.set()
         assert unblock.wait(5)
-        return build(days)
+        return build(days, **kwargs)
 
     monkeypatch.setattr(server, "build_agents", refresh)
     clock[0] += 4.0
