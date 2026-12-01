@@ -18,6 +18,9 @@ class _DisplayReuse:
     WAIT_LIMIT = 30.0
     STALE_LIMIT = 30.0
     MAX_ENTRIES = 64
+    # Different query keys must not create an unbounded number of concurrent
+    # database scans or refresh threads. The HTTP layer already handles Busy.
+    MAX_PENDING = 4
 
     def __init__(self, seconds: float, clock=time.monotonic) -> None:
         self._seconds, self._clock = seconds, clock
@@ -40,13 +43,21 @@ class _DisplayReuse:
                 if entry is not None:
                     self._entries.move_to_end(key)
                     finished, answer = entry
-                    if now - finished < self._seconds:
+                    age = now - finished
+                    if 0 <= age < self._seconds:
                         return answer
-                    if now - finished >= self.STALE_LIMIT:
+                    if not 0 <= age < self.STALE_LIMIT:
                         entry = None
                 pending = self._pending.get(key)
                 leader = pending is None
                 if leader:
+                    if len(self._pending) >= self.MAX_PENDING:
+                        # Preserve a usable answer during overload. Cold
+                        # requests get a retryable 503 instead of starting
+                        # another expensive build.
+                        if entry is not None:
+                            return answer
+                        raise _DisplayBusy()
                     pending = self._pending[key] = (self._generation, Future())
                 generation, future = pending
 
@@ -103,11 +114,13 @@ class _TimedReuse:
     started, so a computation that overlapped a state change never outlives it.
     """
 
+    MAX_ENTRIES = 4096
+
     def __init__(self, seconds: float, clock=time.monotonic) -> None:
         self._seconds, self._clock = seconds, clock
         self._lock = threading.Lock()
         self._generation = 0
-        self._entries: dict = {}
+        self._entries = OrderedDict()
 
     def get(self, key):
         with self._lock:
@@ -118,6 +131,7 @@ class _TimedReuse:
             if not 0 <= self._clock() - started < self._seconds:
                 del self._entries[key]
                 return None
+            self._entries.move_to_end(key)
             return value
 
     def begin(self) -> tuple[float, int]:
@@ -126,8 +140,15 @@ class _TimedReuse:
 
     def put(self, key, value, mark: tuple[float, int]) -> None:
         with self._lock:
-            if mark[1] == self._generation:
-                self._entries[key] = (mark[0], value)
+            if mark[1] != self._generation or not 0 <= self._clock() - mark[0] < self._seconds:
+                return
+            previous = self._entries.get(key)
+            if previous is not None and previous[0] > mark[0]:
+                return
+            self._entries[key] = (mark[0], value)
+            self._entries.move_to_end(key)
+            if len(self._entries) > self.MAX_ENTRIES:
+                self._entries.popitem(last=False)
 
     def invalidate(self) -> None:
         with self._lock:
