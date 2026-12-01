@@ -1,0 +1,183 @@
+"""Uninstalled macOS helper core for an authenticated local broker."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import threading
+import uuid
+
+from .travel_mode import CHECK_SECONDS, MAX_MINUTES, WATCHDOG_SECONDS, MacPower, _lease_clock
+
+
+class MacSleepSetting:
+    def __init__(self, run):
+        self.run = run
+
+    def _pmset(self, *args):
+        try:
+            return self.run(['/usr/bin/pmset', *args], check=True, capture_output=True,
+                            text=True, timeout=2, env={'LC_ALL': 'C'}).stdout
+        except subprocess.SubprocessError as exc:
+            raise OSError('macOS sleep setting operation failed') from exc
+
+    def read(self):
+        lines = [line.split() for line in self._pmset('-g').splitlines()]
+        rows = [line[1:] for line in lines if line and line[0].lower() == 'sleepdisabled']
+        if rows in ([['0']], [['1']]):
+            return int(rows[0][0])
+        # On a fresh system pmset can omit this key while ordinary sleep is enabled.
+        if not rows and ['Currently', 'in', 'use:'] in lines and any(
+                len(line) == 2 and line[0] == 'sleep' and line[1].isdecimal() for line in lines):
+            return 0
+        raise OSError('unrecognized macOS sleep setting')
+
+    def write_verified(self, disabled):
+        self._pmset('-a', 'disablesleep', '1' if disabled else '0')
+        if self.read() != int(disabled):
+            raise OSError('macOS sleep setting could not be confirmed')
+
+
+@dataclass(frozen=True)
+class Lease:
+    uid: int
+    id: uuid.UUID
+    deadline: float
+
+
+class ClosedDisplayHelper:
+    def __init__(self, journal, setting, sample, *, now=_lease_clock):
+        self.journal, self.setting, self.sample, self.now = journal, setting, sample, now
+        self.lock = threading.Lock()
+        self.lease = None
+        self.heartbeat = 0
+        self.restore()
+
+    def _record_baseline(self):
+        temporary = self.journal.with_suffix('.tmp')
+        with temporary.open('w') as file:
+            file.write('0\n')
+            file.flush()
+            os.fsync(file.fileno())
+        temporary.replace(self.journal)
+        directory = os.open(self.journal.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def _restore(self):
+        self.lease = None
+        try:
+            baseline = self.journal.read_bytes()
+        except FileNotFoundError:
+            return
+        if baseline != b'0\n':
+            raise OSError('unrecognized recovery journal')
+        if self.setting.read() != 0:
+            self.setting.write_verified(False)
+        self.journal.unlink()
+
+    def restore(self):
+        with self.lock:
+            self._restore()
+
+    def _check_conditions(self):
+        try:
+            source, battery, thermal = self.sample()
+        except Exception as exc:
+            raise OSError('power or thermal observation failed') from exc
+        if (source not in ('ac', 'battery') or type(battery) is not int or not 20 < battery <= 100
+                or type(thermal) is not int or thermal not in (0, 1)):
+            raise OSError('battery or thermal state does not allow a closed-display lease')
+
+    def acquire(self, uid, seconds):
+        if type(uid) is not int or uid <= 0 or type(seconds) is not int or not 60 <= seconds <= MAX_MINUTES * 60:
+            raise ValueError('invalid lease owner or duration')
+        with self.lock:
+            self._check_conditions()
+            if self.journal.exists() or self.setting.read() != 0:
+                raise OSError('an existing sleep override or pending restore owns the setting')
+            self._record_baseline()
+            now = self.now()
+            try:
+                self.setting.write_verified(True)
+            except OSError:
+                self._restore()
+                raise
+            self.lease = Lease(uid, uuid.uuid4(), now + seconds)
+            self.heartbeat = min(now + WATCHDOG_SECONDS, self.lease.deadline)
+            return self.lease.id
+
+    def _owned(self, uid, handle):
+        if self.lease is None or (self.lease.uid, self.lease.id) != (uid, handle):
+            raise PermissionError('lease owner mismatch')
+
+    def renew(self, uid, handle):
+        with self.lock:
+            self._owned(uid, handle)
+            now = self.now()
+            if now >= self.heartbeat:
+                self._restore()
+                raise OSError('lease expired')
+            self.heartbeat = min(now + WATCHDOG_SECONDS, self.lease.deadline)
+
+    def active(self, uid, handle):
+        with self.lock:
+            self._owned(uid, handle)
+            return self.now() < self.heartbeat and self.setting.read() == 1
+
+    def release(self, uid, handle):
+        with self.lock:
+            self._owned(uid, handle)
+            self._restore()
+
+    def tick(self):
+        with self.lock:
+            if self.lease is not None and self.now() < self.heartbeat:
+                try:
+                    self._check_conditions()
+                    if self.setting.read() == 0 and self.now() < self.heartbeat:
+                        self.setting.write_verified(True)
+                    if self.now() < self.heartbeat:
+                        return
+                except OSError:
+                    pass
+            self._restore()
+
+
+@contextmanager
+def open_mac_closed_display_helper():
+    """Construct only in the root broker, after service-level authentication setup."""
+    if sys.platform != 'darwin' or os.geteuid() != 0:
+        raise PermissionError('a privileged macOS broker is required')
+    directory = Path('/var/db/orrery-closed-display')
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+        raise PermissionError('the recovery directory must be private and root-owned')
+    with (directory / 'helper.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        helper = ClosedDisplayHelper(directory / 'restore', MacSleepSetting(subprocess.run), MacPower.sample)
+        stopping = threading.Event()
+
+        def watchdog():
+            while not stopping.wait(CHECK_SECONDS):
+                try:
+                    helper.tick()
+                except OSError:
+                    # Leave the recovery journal intact for the next tick.
+                    continue
+
+        monitor = threading.Thread(target=watchdog, name='closed-display-watchdog', daemon=True)
+        monitor.start()
+        try:
+            yield helper
+        finally:
+            stopping.set()
+            monitor.join()
+            helper.restore()
