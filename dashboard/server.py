@@ -83,6 +83,7 @@ if __name__ == '__main__':
 try:
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
+    from dashboard import context_observation
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import chrome_readiness
     import codex_models
@@ -93,6 +94,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import harness_runtime
     import harness_helpers
     import harness_context
+    import context_observation
     import harness_activity
     import dsh_history
     import hermes_history
@@ -2439,6 +2441,24 @@ def _card_antigravity_permissions(plan, screen_launch, project, identity, *, sel
     return {**agent_card.antigravity_tool_permissions(spec, mode), "browser_mode": browser_mode}
 
 
+def _card_context_fields(row, session, registration, provenance):
+    """Prefer native context only after the existing live-history binding.
+
+    The old pane fields remain the fallback; no extra registration or history
+    lookup is needed for the roster's already validated binding.
+    """
+    if (row.get("running") is not True or not session or not registration
+            or row.get("history_binding") != "bound" or row.get("reader_phase") == "compacting"):
+        return {}
+    sid, transcript = row.get("history_session_id"), row.get("transcript_path")
+    program = row.get("program")
+    if program in ("claude", "claude-code"):
+        return context_observation.claude_context(RUNTIME_DIR, sid, transcript, session.get("created"))
+    if program in ("codex", "codex-cli") and provenance:
+        return context_observation.codex_context(sid, transcript)
+    return {}
+
+
 def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, screen_launch=None, process_tree=None):
     name, program = row["name"], row.get("program")
     channels = (program in {"claude", "claude-code"}
@@ -2678,6 +2698,7 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
         **({"permission_managed_launch": True} if adoption and not permission_reason else {}),
         "cwd": cwd, "model_id": model, "effort": effort, "harness_kind": kind, **effort_extra,
         "ctx_window_tokens": harness_context.window_tokens(row.get("ctx_window")) if kind else None,
+        **_card_context_fields(row, session, registration, provenance),
         **({"ctx_used": None, "ctx_window": None, "ctx_window_tokens": None} if kind == "antigravity" else {}),
         "computer_use": computer, "browser_use": browser, **observed,
         "parent_state": parent_state, "parent_agent": parent,

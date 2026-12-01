@@ -26,6 +26,11 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
+try:
+    from dashboard import context_observation
+except ModuleNotFoundError:  # direct statusLine command
+    import context_observation
+
 
 def _snapshot_path() -> pathlib.Path:
     explicit = os.environ.get("AGENTSTACK_CLAUDE_QUOTA_SNAPSHOT", "").strip()
@@ -206,6 +211,9 @@ def main(argv: list[str] | None = None) -> int:
 
     rate_limits = payload.get("rate_limits")
     _write_snapshot(rate_limits)
+
+    runtime = pathlib.Path(os.environ.get("AGENTSTACK_RUNTIME_DIR") or "~/.agentstack/runtime").expanduser()
+    context_observation.observe_claude(runtime, payload)
 
     if delegate:
         return _delegate(delegate, raw)
