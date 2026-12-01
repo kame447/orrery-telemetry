@@ -3,13 +3,14 @@
 import http.client
 from http.server import ThreadingHTTPServer
 import json
+from multiprocessing import active_children
 from threading import Thread
 import time
 import uuid
 
 import pytest
 
-from dashboard.travel_closed_preview import PreviewHandler, preview_power
+from dashboard.travel_closed_preview import PreviewHandler, main, preview_power
 from dashboard.travel_mode import TravelMode, WATCHDOG_SECONDS
 
 
@@ -42,6 +43,32 @@ def test_watchdog_restart_restores_stale_synthetic_setting(tmp_path):
     with preview_power(journal, lambda: ('battery', 74, 0)) as power:
         assert power.call('status') == {'active': False, 'lease_id': None, 'sleep_disabled': 0}
         assert json.loads(journal.read_text())['lease'] is None
+
+
+def test_cli_restores_the_watchdog_journal_before_serving(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr('sys.argv', ['travel_closed_preview'])
+    directory = tmp_path / '.orrery-closed-display-preview'
+    directory.mkdir()
+    journal = directory / 'settings.json'
+    existing = set(active_children())
+    with preview_power(journal, lambda: ('battery', 74, 0)) as power:
+        power.acquire(WATCHDOG_SECONDS, duration_seconds=60)
+        watchdog, = set(active_children()) - existing
+        watchdog.kill()
+        watchdog.join(timeout=4)
+        assert watchdog.exitcode is not None
+    assert json.loads(journal.read_text())['sleep_disabled'] == 1
+
+    observed = []
+
+    def capture_status(server):
+        observed.append(server.travel.power.call('status'))
+
+    monkeypatch.setattr(ThreadingHTTPServer, 'serve_forever', capture_status)
+    main()
+    assert observed == [{'active': False, 'lease_id': None, 'sleep_disabled': 0}]
+    assert json.loads(journal.read_text()) == {'sleep_disabled': 0, 'lease': None}
 
 
 @pytest.mark.parametrize(('sample', 'reason'), [
