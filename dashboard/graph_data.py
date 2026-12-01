@@ -759,8 +759,10 @@ def mail_mark(*, connection: sqlite3.Connection | None = None):
             con.close()
 
 
-def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool = False) -> dict:
-    """Build graph data; compact mode only needs topology and timestamp health."""
+def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool = False,
+                lineage_only: bool = False) -> dict:
+    """Build detailed, topology-only, or lineage-only graph data."""
+    compact = compact or lineage_only
     diagnostics = _TimestampDiagnostics()
     owned = connection is None
     con = connection
@@ -842,9 +844,10 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
             "retired_at" if _has_column(con, "agents", "retired_at")
             else "NULL AS retired_at"
         )
+        detail_columns = "NULL AS model, program, NULL AS task_description" if compact else "model, program, task_description"
         cur.execute(
             f"""
-            SELECT id, name, model, program, task_description,
+            SELECT id, name, {detail_columns},
                    {retired_select}, last_active_ts, inception_ts
             FROM agents
             WHERE project_id = ?
@@ -881,7 +884,9 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow
         # four-table name join on every message/recipient row.
-        if compact:
+        if lineage_only:
+            edges = []
+        elif compact:
             # The UI's topology projection consumes only endpoint pairs. Do not
             # compute activity counts, per-kind counts or last message times.
             cur.execute(
@@ -944,27 +949,6 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
         message_epoch = _sql_epoch("m.created_ts")
         child_epoch = _sql_epoch("ra.inception_ts")
         parent_epoch = _sql_epoch("sa.inception_ts")
-        cur.execute(
-            f"""
-            WITH inbound AS (
-            SELECT ra.name AS child, sa.name AS parent,
-                   {message_epoch} AS ts, m.importance AS imp,
-                   {child_epoch} AS c_inc, {parent_epoch} AS p_inc,
-                   m.id AS message_id
-            FROM messages m
-            JOIN message_recipients mr ON mr.message_id = m.id
-            JOIN agents ra ON ra.id = mr.agent_id
-            JOIN agents sa ON sa.id = m.sender_id
-            WHERE m.project_id = ?
-              AND sa.id <> mr.agent_id
-            )
-            SELECT child, parent, ts, imp, c_inc, p_inc
-            FROM inbound
-            WHERE ts IS NOT NULL
-            ORDER BY ts ASC, message_id ASC
-            """,
-            (PROJECT_ID,),
-        )
         spawn = []
         seen = set()
         project_key = con.execute(
@@ -983,22 +967,59 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
                 spawn.append(
                     {"source": parent, "target": child, "type": "spawn"}
                 )
-        # con.execute above uses a separate cursor; stream the ordered inbound
-        # rows rather than materializing the entire delivery history in Python.
-        for r in cur:
-            child = r["child"]
-            if child in seen:
-                continue            # ASC なので最初=最古 inbound
-            seen.add(child)
-            if (
-                (r["imp"] or "").lower() in ("high", "urgent")
-                and r["p_inc"] and r["c_inc"]
-                and r["p_inc"] < r["c_inc"]
-            ):
-                spawn.append(
-                    {"source": r["parent"], "target": child,
-                     "type": "spawn"}
+        # Explicit launch records also represent confirmed standalone agents.
+        # Only unresolved names need mail inference; never inspect an already
+        # resolved child's history. The bounded parameter count supports older
+        # SQLite builds. A large roster falls back to streaming, not N+1.
+        remaining = node_names - seen
+        if remaining:
+            candidate_params = (
+                tuple(sorted(remaining))
+                if len(remaining) <= 900 and all(isinstance(name, str) for name in remaining)
+                else ()
+            )
+            candidate_filter = (
+                "AND ra.name IN (" + ",".join("?" for _ in candidate_params) + ")"
+                if candidate_params else ""
+            )
+            cur.execute(
+                f"""
+                WITH inbound AS (
+                SELECT ra.name AS child, sa.name AS parent,
+                       {message_epoch} AS ts, m.importance AS imp,
+                       {child_epoch} AS c_inc, {parent_epoch} AS p_inc,
+                       m.id AS message_id
+                FROM messages m
+                JOIN message_recipients mr ON mr.message_id = m.id
+                JOIN agents ra ON ra.id = mr.agent_id
+                JOIN agents sa ON sa.id = m.sender_id
+                WHERE m.project_id = ?
+                  AND sa.id <> mr.agent_id
+                  {candidate_filter}
                 )
+                SELECT child, parent, ts, imp, c_inc, p_inc
+                FROM inbound
+                WHERE ts IS NOT NULL
+                ORDER BY ts ASC, message_id ASC
+                """,
+                (PROJECT_ID, *candidate_params),
+            )
+            for r in cur:
+                child = r["child"]
+                if child not in remaining:
+                    continue
+                remaining.remove(child)  # First valid-time inbound, even if it is not a delegation.
+                if (
+                    (r["imp"] or "").lower() in ("high", "urgent")
+                    and r["p_inc"] and r["c_inc"]
+                    and r["p_inc"] < r["c_inc"]
+                ):
+                    spawn.append(
+                        {"source": r["parent"], "target": child,
+                         "type": "spawn"}
+                    )
+                if not remaining:
+                    break
 
         diagnostic_payload = diagnostics.payload()
         return {

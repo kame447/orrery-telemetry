@@ -264,12 +264,12 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
 
         assert fetch("spawn_only") == lineage
         assert fetch("topology_only") == lineage
-        assert len(builds) == 1
+        assert len(builds) == 2
         lineage.clear()
         server.invalidate_display_reuse()
         assert fetch("spawn_only") == []
         assert fetch("topology_only") == []
-        assert len(builds) == 2
+        assert len(builds) == 4
     finally:
         http.shutdown()
         http.server_close()
@@ -451,12 +451,12 @@ def test_demo_wal_change_invalidates_real_http_graph_reuse(mail, monkeypatch, tm
 
         assert fetch("spawn_only") == [edge]
         assert fetch("topology_only") == [edge]
-        assert len(builds) == 1
+        assert len(builds) == 2
         lineage.clear()
         (tmp_path / "mail" / "storage.sqlite3-wal").write_bytes(b"new")
         assert fetch("spawn_only") == []
         assert fetch("topology_only") == []
-        assert len(builds) == 2
+        assert len(builds) == 4
     finally:
         http.shutdown()
         http.server_close()
@@ -525,3 +525,17 @@ def test_compact_cache_cannot_supply_full_graph_but_full_can_supply_compact(mail
     assert not server._raw_graph()["compact"]
     assert not server._raw_graph(compact=True)["compact"]
     assert calls == [True, False]
+
+def test_lineage_cache_upgrades_without_discarding_detailed_results(mail, monkeypatch):
+    calls = []
+    def build(*, compact=False, lineage_only=False):
+        calls.append((compact, lineage_only))
+        return {"nodes": [], "edges": [], "spawn": [], "projection": (compact, lineage_only)}
+    monkeypatch.setattr(graph_data, "build_graph", build)
+    assert server._raw_graph(lineage_only=True)["projection"] == (True, True)
+    assert server._raw_graph(lineage_only=True)["projection"] == (True, True)
+    assert server._raw_graph(compact=True)["projection"] == (True, False)
+    assert server._raw_graph(lineage_only=True)["projection"] == (True, False)
+    assert server._raw_graph()["projection"] == (False, False)
+    assert server._raw_graph(lineage_only=True)["projection"] == (False, False)
+    assert calls == [(True, True), (True, False), (False, False)]

@@ -3185,7 +3185,7 @@ def _invalidate_raw_graph() -> None:
     global _GRAPH_CACHE_EPOCH
     with _GRAPH_STATE_LOCK:
         _GRAPH_CACHE_EPOCH += 1
-        _GRAPH_CACHE.update(ts=0, data=None, mail=None, compact=False)
+        _GRAPH_CACHE.update(ts=0, data=None, mail=None, compact=False, lineage_only=False)
 
 
 
@@ -3193,7 +3193,7 @@ class _GraphMailScopeUnavailable(sqlite3.OperationalError):
     """No verified Mail snapshot is available for the instance graph."""
 
 
-def _raw_graph(*, compact: bool = False) -> dict:
+def _raw_graph(*, compact: bool = False, lineage_only: bool = False) -> dict:
     """graph_data.build_graph() を遅延 import + 8 秒キャッシュ。
 
     build_graph の集計をポーリングのたびに繰り返さないようにする。ただし
@@ -3214,11 +3214,12 @@ def _raw_graph(*, compact: bool = False) -> dict:
         except sqlite3.Error as exc:
             raise _GraphMailScopeUnavailable(str(exc)) from exc
         with con:
-            return _cached_raw_graph(graph_data, con, compact=compact)
-    return _cached_raw_graph(graph_data, compact=compact)
+            return _cached_raw_graph(graph_data, con, compact=compact, lineage_only=lineage_only)
+    return _cached_raw_graph(graph_data, compact=compact, lineage_only=lineage_only)
 
 
-def _cached_raw_graph(graph_data, con=None, *, compact: bool = False) -> dict:
+def _cached_raw_graph(graph_data, con=None, *, compact: bool = False, lineage_only: bool = False) -> dict:
+    compact = compact or lineage_only
     read_args = {"connection": con} if con is not None else {}
 
     def mail_mark():
@@ -3230,6 +3231,7 @@ def _cached_raw_graph(graph_data, con=None, *, compact: bool = False) -> dict:
     def fresh(mark):
         return (_GRAPH_CACHE["data"] is not None
                 and (compact or not _GRAPH_CACHE.get("compact", False))
+                and (lineage_only or not _GRAPH_CACHE.get("lineage_only", False))
                 and time.time() - _GRAPH_CACHE["ts"] < 8
                 and (mark is None or mark == _GRAPH_CACHE["mail"]))
 
@@ -3244,10 +3246,15 @@ def _cached_raw_graph(graph_data, con=None, *, compact: bool = False) -> dict:
                 return _GRAPH_CACHE["data"]
             epoch = _GRAPH_CACHE_EPOCH
             now = time.time()
-        data = graph_data.build_graph(**read_args, **({"compact": True} if compact else {}))
+        if compact:
+            read_args["compact"] = True
+        if lineage_only:
+            read_args["lineage_only"] = True
+        data = graph_data.build_graph(**read_args)
         with _GRAPH_STATE_LOCK:
             if epoch == _GRAPH_CACHE_EPOCH:
-                _GRAPH_CACHE.update(ts=now, data=data, mail=mark, compact=compact)
+                _GRAPH_CACHE.update(ts=now, data=data, mail=mark, compact=compact,
+                                    lineage_only=lineage_only)
         return data
 
 
@@ -3731,7 +3738,7 @@ def graph_spawn_payload(days: float, show_all: bool, *, include_communication: b
     The cockpit polls this every 6 s. It never needed the per-row resume
     capability, Mail fields or runtime reads of the full payload, which cost
     one or two SQLite connections per row (AUDIT 2026-10-01)."""
-    g = _raw_graph(compact=True)
+    g = _raw_graph(compact=True, lineage_only=not include_communication)
     nodes = g.get("nodes", [])
     if show_all:
         keep = {n["name"] for n in nodes}
