@@ -34,3 +34,14 @@ def test_bundled_document_helper_matches_the_reviewed_source():
         helper = Path(upstream).with_name('conversation_document.js')
         if helper.is_file():
             assert source == helper.read_bytes()
+
+
+def test_vendoring_generator_preserves_source_bytes_and_provenance():
+    import importlib.util
+    script = ROOT / 'scripts/sync-reader-markdown.py'
+    spec = importlib.util.spec_from_file_location('sync_reader_markdown', script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    source = bundled()
+    assert module.vendor('fe38205' + '0' * 33, source) == (
+        ROOT / 'dashboard/mobile/conversation_markdown.js').read_bytes()
