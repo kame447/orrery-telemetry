@@ -262,8 +262,8 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
     builds, _ = mail
     lineage = [{"source": "Parent", "target": "Child", "type": "spawn"}]
 
-    def build():
-        builds.append(1)
+    def build(*, lineage_only=False):
+        builds.append(lineage_only)
         return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
                 "edges": [], "spawn": list(lineage)}
 
@@ -281,12 +281,12 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
 
         assert fetch("spawn_only") == lineage
         assert fetch("topology_only") == lineage
-        assert len(builds) == 1
+        assert builds == [True, False]
         lineage.clear()
         server.invalidate_display_reuse()
-        assert fetch("spawn_only") == []
         assert fetch("topology_only") == []
-        assert len(builds) == 2
+        assert fetch("spawn_only") == []
+        assert builds == [True, False, False]
     finally:
         http.shutdown()
         http.server_close()
@@ -303,7 +303,7 @@ def test_inflight_http_projection_is_not_reused_after_invalidation(mail, monkeyp
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
     answers = []
 
-    def build():
+    def build(*, lineage_only=False):
         builds.append(1)
         first = len(builds) == 1
         if first:
@@ -445,7 +445,7 @@ def test_demo_wal_change_invalidates_real_http_graph_reuse(mail, monkeypatch, tm
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
     lineage = [edge]
 
-    def build():
+    def build(*, lineage_only=False):
         builds.append(1)
         return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
                 "edges": [], "spawn": list(lineage)}
@@ -466,13 +466,13 @@ def test_demo_wal_change_invalidates_real_http_graph_reuse(mail, monkeypatch, tm
             assert not data.get("degraded"), data
             return data["spawn"]
 
-        assert fetch("spawn_only") == [edge]
         assert fetch("topology_only") == [edge]
+        assert fetch("spawn_only") == [edge]
         assert len(builds) == 1
         lineage.clear()
         (tmp_path / "mail" / "storage.sqlite3-wal").write_bytes(b"new")
-        assert fetch("spawn_only") == []
         assert fetch("topology_only") == []
+        assert fetch("spawn_only") == []
         assert len(builds) == 2
     finally:
         http.shutdown()
@@ -490,7 +490,7 @@ def test_background_http_refresh_cannot_republish_invalidated_lineage(mail, monk
     started, release = threading.Event(), threading.Event()
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
 
-    def build():
+    def build(*, lineage_only=False):
         builds.append(1)
         n = len(builds)
         if n == 2:
