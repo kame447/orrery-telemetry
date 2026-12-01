@@ -1,15 +1,15 @@
-"""Isolated closed-display simulator. The child can only change a temp JSON file."""
+"""Isolated closed-display simulator with a local mock settings journal."""
 
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import multiprocessing
 from pathlib import Path
-import tempfile
 import threading
 import uuid
 
@@ -79,8 +79,12 @@ class SimulatedLid:
 
 
 def _watchdog(connection, journal):
-    backend = SimulatedLid(journal)
-    with connection:
+    with connection, journal.with_suffix('.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        backend = SimulatedLid(journal)
         try:
             while True:
                 backend.expire()
@@ -247,15 +251,20 @@ def main():
     parser.add_argument('--battery', type=int, choices=range(101), default=74, metavar='PERCENT')
     parser.add_argument('--thermal', type=int, choices=range(4), default=0)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix='orrery-lid-simulation-') as directory:
-        with preview_power(Path(directory) / 'settings.json', lambda: ('battery', args.battery, args.thermal)) as power:
-            with ThreadingHTTPServer(('127.0.0.1', 0), PreviewHandler) as server:
-                server.travel = TravelMode(power, lambda: True)  # a synthetic live agent
-                print(f'Closed-display simulator at http://127.0.0.1:{server.server_port}', flush=True)
-                try:
-                    server.serve_forever()
-                except KeyboardInterrupt:
-                    pass
+    directory = Path.home() / '.orrery-closed-display-preview'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with preview_power(directory / 'settings.json', lambda: ('battery', args.battery, args.thermal)) as power:
+        try:
+            power.call('status')  # wait for journal recovery before serving requests
+        except OSError:
+            parser.exit(1, 'Could not open the simulation journal. Check for another running preview.\n')
+        with ThreadingHTTPServer(('127.0.0.1', 0), PreviewHandler) as server:
+            server.travel = TravelMode(power, lambda: True)  # a synthetic live agent
+            print(f'Closed-display simulator at http://127.0.0.1:{server.server_port}', flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
 
 
 if __name__ == '__main__':
