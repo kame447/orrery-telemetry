@@ -42,7 +42,7 @@ class SignedClosedPower:
     def __init__(self):
         self.consent = None
 
-    def _installed(self):
+    def installed(self):
         if sys.platform != 'darwin' or os.geteuid() == 0:
             return False
         try:
@@ -56,7 +56,7 @@ class SignedClosedPower:
             return False
 
     def _call(self, *args, timeout=4):
-        if not self._installed():
+        if not self.installed():
             raise OSError('signed closed-display client is not installed')
         try:
             return subprocess.check_output([str(CLIENT), *args], stdin=subprocess.DEVNULL,
@@ -80,7 +80,7 @@ class SignedClosedPower:
     def acquire(self, seconds, *, duration_seconds):
         if self.consent.cancelled:
             raise OSError('native start was cancelled')
-        if not self._installed():
+        if not self.installed():
             raise OSError('signed closed-display client is not installed')
         process = subprocess.Popen([str(CLIENT), 'acquire', str(duration_seconds)], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={'LC_ALL': 'C'})
@@ -137,15 +137,18 @@ class TravelModes:
         self.spawn = spawn or (lambda job: threading.Thread(target=job, daemon=True).start())
 
     def _decorate(self, view):
-        if self.current is self.closed:
-            if view['mode'] == 'idle':
-                view.update(mode='closed')
-            elif view['mode'] == 'off' and not self.native.settled():
-                view.update(mode='unknown', assertion_active=None, reason='release_unconfirmed')
-        return {**view, 'closed_display_supported': self.native.ready()}
+        ready = self.native.ready()
+        if self.current is self.closed and view['mode'] == 'idle':
+            view.update(mode='closed')
+        elif (view['mode'] == 'off' and (ready or self.current is self.closed or self.native.installed())
+              and not self.native.settled()):
+            view.update(ok=False, mode='unknown', assertion_active=None, reason='release_unconfirmed')
+        return {**view, 'closed_display_supported': ready}
 
     def _status(self):
-        return dict(self.pending[1]) if self.pending else self._decorate(self.current.status())
+        if self.pending:
+            return {**self.pending[1], 'closed_display_supported': self.native.ready()}
+        return self._decorate(self.current.status())
 
     def status(self):
         with self.lock:
@@ -158,7 +161,7 @@ class TravelModes:
             self.current = self.idle
             self.idle_requests += 1
         try:
-            return {**self.idle.start(minutes), 'closed_display_supported': self.native.ready()}
+            return self._decorate(self.idle.start(minutes))
         finally:
             with self.lock:
                 self.idle_requests -= 1
@@ -202,5 +205,6 @@ class TravelModes:
                 consent, view = self.pending
                 consent.cancel()
                 view['reason'] = 'release_unconfirmed'
-                return {**view, 'ok': False}
+                view['ok'] = False
+                return self._status()
             return self._decorate(self.current.stop())
