@@ -27,6 +27,11 @@ ROWS = 2000
 @pytest.fixture
 def roster(monkeypatch, tmp_path):
     """A production-shaped roster: 2,000 retired Claude and Codex rows."""
+    tmux_dir = tmp_path / "tmux"
+    tmux_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmux_dir))
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
     db = tmp_path / "mail.sqlite3"
     names = [f"Agent{index:04d}" for index in range(ROWS)]
     programs = ["claude-code" if index % 2 else "codex-cli" for index in range(ROWS)]
@@ -345,7 +350,7 @@ def test_a_cold_follower_waits_at_most_the_limit(monkeypatch):
 
 
 def test_busy_poll_gets_503_with_retry_after(roster, http, monkeypatch):
-    def busy(_key, _compute):
+    def busy(_key, _compute, *, deadline=None):
         raise server._DisplayBusy()
 
     for reuse, path in ((server._AGENTS_REUSE, "/api/agents"),
@@ -411,3 +416,25 @@ const fetch=async()=>({status:200,json:async()=>payload});
     assert "DEGRADED" not in displayed["recovered"]
     assert "<b>0</b> nodes" in displayed["recovered"]
     assert displayed["caught"] == ""
+
+
+def test_live_first_defers_historical_card_details_until_full_request(roster, http, monkeypatch):
+    calls = []
+    original = server._agent_card_fields
+
+    def card(row, *args, **kwargs):
+        calls.append(row["name"])
+        return original(row, *args, **kwargs)
+
+    monkeypatch.setattr(server, "_agent_card_fields", card)
+    live = http("/api/agents?days=all&scope=live")
+    assert live["agents"] == []
+    assert set(live["retired"]) == set(roster["names"])
+    assert calls == []
+    full = http("/api/agents?days=all")
+    assert len(full["agents"]) == ROWS
+    assert all("resume_capability" in row and "history_binding" in row for row in full["agents"])
+    assert len(calls) == ROWS
+    assert full["ts"] == live["ts"]
+    assert http("/api/agents?days=all&scope=live") == live
+    assert len(calls) == ROWS
