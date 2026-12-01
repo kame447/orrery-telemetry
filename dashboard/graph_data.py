@@ -366,10 +366,26 @@ def _recorded_parents(registrations: list[dict], project_key: str) -> dict[str, 
     """Recover explicit launch lineage after resume loses its tmux environment."""
     directory = Path(_env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")) / "child-agents"
     parents = {}
+    # Most historical registrations have no retained launch file. One
+    # directory listing can eliminate thousands of failed per-name probes.
+    # This is only a candidate filter: owner, pending-state, symlink and
+    # exact registration identity checks remain unchanged. Failed listing
+    # falls back to direct lookup, including searchable but non-listable
+    # directories. Case-fold only filenames, for case-insensitive volumes.
+    candidates = None
+    if len(registrations) >= 24 and not directory.is_symlink():
+        try:
+            with os.scandir(directory) as entries:
+                candidates = {entry.name.casefold() for entry in entries
+                              if entry.name.casefold().endswith(".json")}
+        except OSError:
+            pass
     for registration in registrations:
         name = registration["name"]
         provider = _LINEAGE_PROVIDERS.get(registration["program"])
         if not isinstance(name, str) or not _LINEAGE_CHILD_NAME.fullmatch(name) or not provider:
+            continue
+        if candidates is not None and (name + ".json").casefold() not in candidates:
             continue
         state = _lineage_state(directory, name)
         if (type(state.get("schema_version")) is not int or state["schema_version"] != 1
