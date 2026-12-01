@@ -53,10 +53,14 @@ _COMPUTER_MODES = ('off', 'view', 'control')
 
 def _effort_policy(provider, model, harness):
     fallback = model.get('effort_default', provider.get('effort_default'))
+    # Explicitly unknown levels must not inherit a provider guess. The
+    # catalog fills unreported harness levels from a valid manifest declaration.
     if 'efforts' in harness:
-        levels, fallback = harness['efforts'], harness.get('default_effort')
+        levels = harness['efforts']
+        fallback = harness.get('default_effort')
     elif 'efforts' in model:
         levels = model['efforts']
+        fallback = model.get('effort_default', fallback)
     elif isinstance(provider.get('model_efforts'), dict) and model['id'] in provider['model_efforts']:
         levels = provider['model_efforts'][model['id']]
         defaults = provider.get('model_effort_defaults')
