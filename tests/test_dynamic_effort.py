@@ -114,7 +114,7 @@ def test_apply_effort_change_writes_the_next_request_file(tmp_path, monkeypatch)
     os.chmod(state_dir / 'input.json', 0o600)
     launched = server.apply_effort_change('Worker', None, 'rev1')
     assert launched['value'] == 'high' and launched['reset'] is True
-    assert json.loads((state_dir / 'effort.json').read_text())['value'] == 'high' 
+    assert json.loads((state_dir / 'effort.json').read_text())['value'] == 'high'
 
 
 def test_evidence_requires_a_fresh_record_and_ignores_broken_shapes(tmp_path, monkeypatch):
