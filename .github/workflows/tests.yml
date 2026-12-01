@@ -11,8 +11,16 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  # Match the core workflow's queued-run policy. Preserve each weekly run.
+  # Use the same Actions expression for the key and classification step.
+  group: >-
+    ${{ format('{0}-ubuntu-latest-windows-latest-macos-latest-{1}-{2}-{3}-{4}-{5}-{6}-{7}',
+      github.workflow, github.event_name, github.ref, github.sha,
+      github.event.pull_request.base.sha || github.event.before || 'full-history',
+      github.event.pull_request.head.sha || 'checkout',
+      vars.ORRERY_CI_SHADOW == 'off' && 'selected' || 'shadow',
+      github.event_name == 'schedule' && github.run_id || 'same-request') }}
+  cancel-in-progress: false
 
 jobs:
   docs:
@@ -33,7 +41,7 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          SHADOW_SETTING: ${{ vars.ORRERY_CI_SHADOW }}
+          CI_MODE: ${{ vars.ORRERY_CI_SHADOW == 'off' && 'selected' || 'shadow' }}
         run: |
           scope=all
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -44,7 +52,7 @@ jobs:
             *) scope=all ;;
           esac
           shadow=false
-          if [[ "$scope" != all && "$SHADOW_SETTING" != off ]]; then
+          if [[ "$scope" != all && "$CI_MODE" != selected ]]; then
             shadow=true
           fi
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
