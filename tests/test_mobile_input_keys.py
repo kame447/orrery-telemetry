@@ -99,3 +99,13 @@ def test_interrupt_response_is_bound_to_the_verified_target():
     with pytest.raises(mobile.InputUnavailable):
         client.call('interrupt', dict(payload))
 
+
+@pytest.mark.parametrize('state', [[], {}, None, 1, True])
+def test_interrupt_rejects_malformed_receipt_state(state):
+    client = mobile.InputClient(1, 'fixture@example.invalid')
+    payload = {'epoch': 'c' * 32, 'choice': 'a' * 64, 'revision': 'b' * 64}
+    client._post = lambda *args, **kwargs: {
+        'contract': mobile.CONTRACT, 'epoch': payload['epoch'], 'target': target(),
+        'state': state}
+    with pytest.raises(mobile.InputUnavailable):
+        client.call('interrupt', dict(payload))
