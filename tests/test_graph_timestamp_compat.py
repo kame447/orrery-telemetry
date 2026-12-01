@@ -228,7 +228,7 @@ def test_graph_payload_and_spawn_only_preserve_timestamp_health(monkeypatch):
         },
         "degraded": True,
     }
-    monkeypatch.setattr(server, "_raw_graph", lambda: unhealthy)
+    monkeypatch.setattr(server, "_raw_graph", lambda **_: unhealthy)
     server.invalidate_display_reuse()  # an answer another test left must not stand in
     payload = server.graph_payload(4, True)
     assert payload["degraded"] is True
@@ -332,8 +332,32 @@ def test_project_resolution_errors_survive_graph_http_wrapper(
         if failure == "sqlite-error" else "Mail project not found"
     )
     assert data["error"] == expected_error
-    monkeypatch.setattr(server, "_raw_graph", lambda: data)
+    monkeypatch.setattr(server, "_raw_graph", lambda **_: data)
     payload = server._graph_response(4, True, spawn_only)
     assert payload["nodes"] == payload["edges"] == payload["spawn"] == []
     assert payload["degraded"] is True
     assert payload["error"] == expected_error
+
+
+@pytest.mark.parametrize("storage", ["text", "integer", "mixed"])
+def test_compact_graph_matches_full_topology_without_activity_aggregation(monkeypatch, tmp_path, storage):
+    db = _make_db(tmp_path / "compact.sqlite3", storage, retired_at=True)
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO messages VALUES (3, 1, 1, 'bad-ts', 'normal')")
+        con.execute("INSERT INTO message_recipients VALUES (3, 2, 'cc')")
+    monkeypatch.setattr(graph_data, "DB_PATH", str(db))
+    monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
+    monkeypatch.setattr(graph_data, "_live_parents", lambda *_: {})
+    monkeypatch.setattr(graph_data, "_recorded_parents", lambda *_: {})
+    full = graph_data.build_graph()
+    statements = []
+    with sqlite3.connect(db) as con:
+        con.set_trace_callback(statements.append)
+        compact = graph_data.build_graph(connection=con, compact=True)
+    assert compact["spawn"] == full["spawn"]
+    assert compact["timestamp_diagnostics"] == full["timestamp_diagnostics"]
+    assert compact["degraded"] == full["degraded"]
+    assert {(e["source"], e["target"]) for e in compact["edges"]} == {
+        (e["source"], e["target"]) for e in full["edges"]
+    }
+    assert not any("normalized_messages" in q or "WITH pair AS" in q for q in statements)

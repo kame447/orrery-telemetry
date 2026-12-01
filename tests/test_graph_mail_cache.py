@@ -40,7 +40,7 @@ def mail(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_GRAPH_CACHE", {"ts": 0, "data": None, "mail": None})
     builds = []
 
-    def build():
+    def build(**_):
         builds.append(time.time())
         return {"nodes": [], "edges": [], "spawn": [], "n": len(builds)}
 
@@ -82,7 +82,7 @@ def test_recipients_written_after_the_message_rebuild_again(mail):
 def test_a_message_arriving_during_the_build_rebuilds_on_the_next_request(mail, monkeypatch):
     builds, write = mail
 
-    def build():
+    def build(**_):
         builds.append(1)
         if len(builds) == 1:
             write("INSERT INTO messages VALUES (2, 'b')")
@@ -98,7 +98,7 @@ def test_concurrent_requests_after_new_mail_build_once(mail, monkeypatch):
     builds, write = mail
     server._raw_graph()
 
-    def slow():
+    def slow(**_):
         builds.append(1)
         time.sleep(0.2)
         return {"n": len(builds)}
@@ -214,7 +214,7 @@ def test_display_invalidation_does_not_republish_inflight_raw_graph(mail, monkey
     started, release = threading.Event(), threading.Event()
     answers = []
 
-    def build():
+    def build(**_):
         builds.append(1)
         n = len(builds)
         if n == 1:
@@ -245,7 +245,7 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
     builds, _ = mail
     lineage = [{"source": "Parent", "target": "Child", "type": "spawn"}]
 
-    def build():
+    def build(**_):
         builds.append(1)
         return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
                 "edges": [], "spawn": list(lineage)}
@@ -286,7 +286,7 @@ def test_inflight_http_projection_is_not_reused_after_invalidation(mail, monkeyp
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
     answers = []
 
-    def build():
+    def build(**_):
         builds.append(1)
         first = len(builds) == 1
         if first:
@@ -354,7 +354,7 @@ def test_waiter_queued_before_invalidation_builds_current_graph(mail, monkeypatc
         def __exit__(self, *args):
             lock.release()
 
-    def build():
+    def build(**_):
         builds.append(1)
         n = len(builds)
         if n == 1:
@@ -428,7 +428,7 @@ def test_demo_wal_change_invalidates_real_http_graph_reuse(mail, monkeypatch, tm
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
     lineage = [edge]
 
-    def build():
+    def build(**_):
         builds.append(1)
         return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
                 "edges": [], "spawn": list(lineage)}
@@ -473,7 +473,7 @@ def test_background_http_refresh_cannot_republish_invalidated_lineage(mail, monk
     started, release = threading.Event(), threading.Event()
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
 
-    def build():
+    def build(**_):
         builds.append(1)
         n = len(builds)
         if n == 2:
@@ -512,3 +512,16 @@ def test_background_http_refresh_cannot_republish_invalidated_lineage(mail, monk
         http.shutdown()
         http.server_close()
         worker.join(5)
+
+
+def test_compact_cache_cannot_supply_full_graph_but_full_can_supply_compact(mail, monkeypatch):
+    calls = []
+    def build(*, compact=False):
+        calls.append(compact)
+        return {"nodes": [], "edges": [], "spawn": [], "compact": compact}
+    monkeypatch.setattr(graph_data, "build_graph", build)
+    assert server._raw_graph(compact=True)["compact"]
+    assert server._raw_graph(compact=True)["compact"]
+    assert not server._raw_graph()["compact"]
+    assert not server._raw_graph(compact=True)["compact"]
+    assert calls == [True, False]
