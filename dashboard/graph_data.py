@@ -466,23 +466,19 @@ def _to_epoch(
         return None
 
 
+try:
+    from . import graph_aggregate
+except ImportError:
+    import graph_aggregate
+
+
 def _sql_epoch(column: str) -> str:
     """SQLite expression matching :func:`_to_epoch` for DB-owned values."""
-    return f"""CASE typeof({column})
-        WHEN 'integer' THEN CAST({column} / 1000000 AS INTEGER)
-        WHEN 'real' THEN CAST({column} / 1000000.0 AS INTEGER)
-        WHEN 'text' THEN CAST(strftime('%s', {column}) AS INTEGER)
-    END"""
+    return graph_aggregate.epoch(column)
 
 
 def _sql_invalid(column: str) -> str:
-    normalized = _sql_epoch(column)
-    return f"""CASE
-        WHEN {column} IS NULL THEN 0
-        WHEN typeof({column}) = 'text' AND trim({column}) = '' THEN 0
-        WHEN ({normalized}) IS NULL THEN 1
-        ELSE 0
-    END"""
+    return graph_aggregate.invalid(column)
 
 
 def _has_column(con: sqlite3.Connection, table: str, column: str) -> bool:
@@ -790,7 +786,13 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
             }
         con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
+    summary_snapshot = False
     try:
+        # Summary, activity, endpoints and lineage share a SQLite snapshot.
+        indexed = graph_aggregate.has_index(con)
+        if indexed and not con.in_transaction:
+            con.execute("BEGIN")
+            summary_snapshot = True
         cur = con.cursor()
         # 設定された project human_key から project id を解決する。
         try:
@@ -811,21 +813,27 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
         # INTEGER microseconds と legacy ISO TEXT を同じ epoch seconds にしてから
         # MAX/filter する。raw MAX は mixed DB で TEXT を必ず勝たせてしまう。
         act_map: dict[str, int] = {}
-        created_epoch = _sql_epoch("created_ts")
-        created_invalid = _sql_invalid("created_ts")
-        latest_expr = "NULL" if compact else f"MAX({created_epoch})"
-        cur.execute(
-            f"""SELECT {latest_expr} AS mx,
-                       SUM({created_invalid}) AS invalid_cnt
-                FROM messages WHERE project_id = ?""",
-            (PROJECT_ID,),
-        )
-        mx_row = cur.fetchone()
-        latest = mx_row["mx"] if mx_row and mx_row["mx"] is not None else None
-        diagnostics.invalid(
-            "messages.created_ts",
-            int(mx_row["invalid_cnt"] or 0) if mx_row else 0,
-        )
+        summary = (graph_aggregate.read_projection(con, PROJECT_ID, compact=compact,
+                                                    lineage_only=lineage_only)
+                   if indexed else None)
+        if summary is not None:
+            latest, invalid_count, _ = summary
+        else:
+            if summary_snapshot:
+                con.rollback()
+                summary_snapshot = False
+            created_epoch = _sql_epoch("created_ts")
+            created_invalid = _sql_invalid("created_ts")
+            latest_expr = "NULL" if compact else f"MAX({created_epoch})"
+            cur.execute(
+                f"""SELECT {latest_expr} AS mx, SUM({created_invalid}) AS invalid_cnt
+                    FROM messages WHERE project_id = ?""",
+                (PROJECT_ID,),
+            )
+            mx_row = cur.fetchone()
+            latest = mx_row["mx"] if mx_row else None
+            invalid_count = int(mx_row["invalid_cnt"] or 0) if mx_row else 0
+        diagnostics.invalid("messages.created_ts", invalid_count)
         if latest is not None:
             cutoff = latest - ACT_WINDOW_SEC
             message_epoch = _sql_epoch("m.created_ts")
@@ -900,7 +908,9 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow
         # four-table name join on every message/recipient row.
-        if lineage_only:
+        if summary is not None:
+            edges = summary[2]
+        elif lineage_only:
             edges = []
         elif compact:
             # The UI's topology projection consumes only endpoint pairs. Do not
@@ -1047,6 +1057,8 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
         }
 
     finally:
+        if summary_snapshot and con.in_transaction:
+            con.rollback()
         if owned:
             con.close()
 
