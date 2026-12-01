@@ -74,7 +74,7 @@ def roster(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "CLAUDE_PROJECTS", str(tmp_path / "claude-projects"))
     monkeypatch.setattr(server, "SESSION_INDEX_DIR", str(tmp_path / "session-index"))
     monkeypatch.setattr(server, "ABS_CLAUDE", str(claude))
-    monkeypatch.setattr(server, "_raw_graph", lambda: graph)
+    monkeypatch.setattr(server, "_raw_graph", lambda **kwargs: graph)
     for name, value in (("tmux_state", {}), ("_codex_app_runtimes", {}), ("_deliverables_index", {}),
                         ("_name_substitutions", {}), ("_persistent_profiles", {}), ("_annotations", {})):
         monkeypatch.setattr(server, name, lambda value=value: value)
@@ -157,7 +157,10 @@ def topology_edges(roster, monkeypatch):
         {'source': names[-2], 'target': names[-1], 'count': 7, 'kind': 'to'},
         {'source': 'Absent', 'target': names[0], 'count': 1},
     ]
-    monkeypatch.setattr(server, '_raw_graph', lambda: graph)
+    def raw(*, lineage_only=False):
+        return {**graph, 'edges': []} if lineage_only else graph
+
+    monkeypatch.setattr(server, '_raw_graph', raw)
     return graph
 
 
@@ -196,7 +199,7 @@ def test_topology_failure_stays_degraded_and_spawn_only_keeps_precedence(roster,
     spawn = http('/api/graph?all=1&spawn_only=1&topology_only=1')
     assert spawn['spawn_only'] is True and 'topology_only' not in spawn
     assert spawn['nodes'] == spawn['edges'] == []
-    def unavailable():
+    def unavailable(**kwargs):
         raise OSError('fixture data unavailable')
     monkeypatch.setattr(server, '_raw_graph', unavailable)
     compact = http('/api/graph?all=1&topology_only=1')
