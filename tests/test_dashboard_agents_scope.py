@@ -226,3 +226,37 @@ def test_deferred_full_serialization_does_not_block_live_followers(monkeypatch):
     assert len(full) == 2
     assert full[0] == full[1]
     assert full[0]["agents"] == [live, dict(old, history_binding="bound")]
+
+
+def test_http_retries_deferred_projection_invalidated_by_state_change(monkeypatch, http):
+    from concurrent.futures import ThreadPoolExecutor
+    entered, release = threading.Event(), threading.Event()
+    old = {"name": "Old", "category": "retired", "running": False}
+    new = {"name": "New", "category": "agent", "running": True}
+    generation = [0]
+
+    def complete():
+        entered.set()
+        assert release.wait(5)
+        return [dict(old, history_binding="bound")]
+
+    def build(*args, **kwargs):
+        if generation[0] == 0:
+            return server._DeferredAgentRows([old], complete)
+        return [new]
+
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", None)
+    monkeypatch.setattr(server, "build_agents", build)
+    monkeypatch.setattr(server, "_AGENTS_REUSE", server._DisplayReuse(60))
+    live = json.loads(http("/api/agents?scope=live"))
+    assert live["retired"] == ["Old"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(http, "/api/agents")
+        try:
+            assert entered.wait(5)
+            generation[0] = 1
+            server.invalidate_display_reuse()
+            assert json.loads(http("/api/agents?scope=live"))["agents"] == [new]
+        finally:
+            release.set()
+        assert json.loads(future.result(timeout=5))["agents"] == [new]
