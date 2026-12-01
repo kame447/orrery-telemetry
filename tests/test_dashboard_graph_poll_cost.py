@@ -27,6 +27,11 @@ ROWS = 2000
 @pytest.fixture
 def roster(monkeypatch, tmp_path):
     """A production-shaped roster: 2,000 retired Claude and Codex rows."""
+    tmux_dir = tmp_path / "tmux"
+    tmux_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmux_dir))
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
     db = tmp_path / "mail.sqlite3"
     names = [f"Agent{index:04d}" for index in range(ROWS)]
     programs = ["claude-code" if index % 2 else "codex-cli" for index in range(ROWS)]
