@@ -66,6 +66,7 @@ MACOS_TESTS = {
     ),
     "mcp": (
         "integrations/codex_app/tests", "tests/test_codex_app*.py", "tests/test_child_mcp_config.py",
+        "integrations/chatgpt_mcp/tests/test_chatgpt_gateway_message_e2e.py",
         "tests/test_native_child_resume.py", "tests/test_daemon_service.py", "tests/test_fresh_install_payload.py",
         "tests/test_mail_notice_measure.py", "tests/test_reservation_conflict_http.py",
         "tests/test_runtime_defaults.py", "tests/test_spawn_child_parent_lineage.py",

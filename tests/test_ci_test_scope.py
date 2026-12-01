@@ -66,6 +66,7 @@ def test_failed_diff_uses_full_scope(monkeypatch):
     ("mail", "tests/test_fresh_install_payload.py"),
     ("dashboard", "tests/test_resume_tools_change.py"),
     ("mcp", "tests/test_child_mcp_config.py"),
+    ("mcp", "integrations/chatgpt_mcp/tests/test_chatgpt_gateway_message_e2e.py"),
     ("hooks", "tests/test_gemini_interactive.py"),
     ("provider", "tests/test_dashboard_tmux_reuse.py"),
     ("installer", "tests/test_runtime_defaults.py"),
