@@ -95,3 +95,36 @@ def test_configured_roots_override_default_and_keep_vault_links(monkeypatch, tmp
     assert by_title["LOG_2026-08-01T0900 Shared"]["rel"] == (
         "LOG_2026-08-01T0900 Shared.md"
     )
+
+
+def test_refresh_reuses_unchanged_frontmatter_and_reconciles_changes(monkeypatch, tmp_path):
+    root = tmp_path / "logs"
+    _write_log(root, "LOG_A.md", "AgentA")
+    _write_log(root, "LOG_B.md", "AgentB")
+    _write_log(root, "LOG_C.md", "AgentC")
+    monkeypatch.setenv("AGENTSTACK_DELIVERABLE_ROOTS", str(root))
+    monkeypatch.setattr(server, "VAULT", "")
+    _reset_cache(monkeypatch)
+    import builtins
+    reads = []
+    def tracked_open(path, *args, **kwargs):
+        reads.append(os.fspath(path))
+        return builtins.open(path, *args, **kwargs)
+    monkeypatch.setattr(server, "open", tracked_open, raising=False)
+    assert set(server._deliverables_index()) == {"AgentA", "AgentB", "AgentC"}
+    assert len(reads) == 3
+    reads.clear()
+    (root / "LOG_B.md").unlink()
+    (root / "LOG_C.md").rename(root / "LOG_Renamed.md")
+    _write_log(root, "LOG_A.md", "Changed")
+    _write_log(root, "LOG_New.md", "New")
+    server._DELIV_CACHE["ts"] = 0
+    result = server._deliverables_index()
+    assert set(result) == {"Changed", "AgentC", "New"}
+    assert result["AgentC"][0]["rel"] == "LOG_Renamed.md"
+    assert set(os.path.basename(p) for p in reads) <= {"LOG_A.md", "LOG_New.md", "LOG_Renamed.md"}
+    assert {os.path.basename(p) for p in reads} >= {"LOG_A.md", "LOG_New.md"}
+    reads.clear()
+    server._DELIV_CACHE["ts"] = 0
+    assert server._deliverables_index() == result
+    assert reads == []
