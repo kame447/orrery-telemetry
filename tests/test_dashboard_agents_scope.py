@@ -13,6 +13,8 @@ live request and a full request that wait together must each get their own
 shape.
 """
 from __future__ import annotations
+from dashboard import display_cache
+
 
 import json
 import threading
@@ -110,14 +112,14 @@ def test_live_and_full_waiting_together_each_get_their_shape(roster, http, order
     _, calls = roster
     entered, gate = threading.Event(), threading.Event()
     real_build = server.build_agents
-    wait = server.wait
+    wait = display_cache.wait
     joined = threading.Semaphore(0)
 
     def observe_wait(*args, **kwargs):
         joined.release()
         return wait(*args, **kwargs)
 
-    monkeypatch.setattr(server, "wait", observe_wait)
+    monkeypatch.setattr(display_cache, "wait", observe_wait)
 
     def first_one_blocks(history_days=server.HISTORY_DAYS_DEFAULT):
         if not entered.is_set():
