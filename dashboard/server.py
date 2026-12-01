@@ -13691,6 +13691,8 @@ class Handler(BaseHTTPRequestHandler):
                 days = float((q.get("days") or ["4"])[0])
             except ValueError:
                 days = 4.0
+            if not math.isfinite(days):
+                days = 4.0
             # spawn_only=1: for callers that only need the parent/child
             # lineage.  The ORRERY cockpit is one — it was pulling the full
             # node+edge payload every 6s just to read `spawn` out of it.
