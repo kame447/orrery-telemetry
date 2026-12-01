@@ -843,6 +843,31 @@ def _tmux(args: list[str]) -> str:
         return ""
 
 
+try:
+    from dashboard.display_observation import SessionObservation
+except ModuleNotFoundError:
+    from display_observation import SessionObservation
+
+_DISPLAY_SESSION_OBSERVATION = SessionObservation()
+_DISPLAY_OBSERVATION_CONTEXT = threading.local()
+
+
+@contextlib.contextmanager
+def _display_observation_scope():
+    previous = getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False)
+    _DISPLAY_OBSERVATION_CONTEXT.active = True
+    try:
+        yield
+    finally:
+        _DISPLAY_OBSERVATION_CONTEXT.active = previous
+
+
+def _display_tmux_state():
+    if not getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False):
+        return tmux_state()
+    return _DISPLAY_SESSION_OBSERVATION.read(tmux_state)
+
+
 def tmux_state() -> dict:
     """Batch session and active-pane metadata for the roster and its callers."""
     sessions: dict[str, dict] = {}
@@ -1410,11 +1435,12 @@ class _AgentsAnswer:
     """
 
     def __init__(self, history_days: float | None) -> None:
-        self.payload = {
-            "ts": int(time.time()),
-            "history_days": history_days,
-            "agents": build_agents(history_days),
-        }
+        with _display_observation_scope():
+            self.payload = {
+                "ts": int(time.time()),
+                "history_days": history_days,
+                "agents": build_agents(history_days),
+            }
         if _INSTANCE_SCOPE is None:
             self.payload.update(scope_mode="project", project_key=_project_key() or None)
         else:
@@ -1505,6 +1531,7 @@ _STOPPED_BINDING_REUSE = _TimedReuse(_STOPPED_BINDING_REUSE_SECONDS)
 def invalidate_display_reuse() -> None:
     """Forget every reused display answer; call after any state change."""
     _AGENTS_REUSE.invalidate()
+    _DISPLAY_SESSION_OBSERVATION.invalidate()
     try:
         _card_local_tmux_value.cache_clear()
         with _parent_env_lock:
@@ -2769,7 +2796,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         timings[label] += now - phase_start
         phase_start = now
 
-    sessions = tmux_state()
+    sessions = _display_tmux_state()
     record_timing("tmux")
     mail_agents, mail_instr = agentmail_state()
     registrations = _batched_registrations()
@@ -3655,7 +3682,7 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
     can reuse the tmux/process snapshot it was decided from."""
     mx = max((n["last_active"] for n in nodes if n["last_active"]), default=0)
     win = days * 86400
-    sessions = tmux_state()  # name -> {attached, cmd, title, activity, ...}
+    sessions = _display_tmux_state()  # name -> {attached, cmd, title, activity, ...}
     codex_apps = _codex_app_runtimes()
     programs = {n["name"]: (n.get("program") or "") for n in nodes}
     process_tree = (
@@ -3701,14 +3728,15 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
 def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only: bool = False) -> dict:
     """Graph projections omit the full payload's per-node enrichment."""
     try:
-        if spawn_only:
-            payload = {"nodes": [], "edges": [], "spawn_only": True,
-                       **graph_spawn_payload(days, show_all)}
-        elif topology_only:
-            payload = {"nodes": [], "topology_only": True,
-                       **graph_spawn_payload(days, show_all, include_communication=True)}
-        else:
-            payload = graph_payload(days, show_all)
+        with _display_observation_scope():
+            if spawn_only:
+                payload = {"nodes": [], "edges": [], "spawn_only": True,
+                           **graph_spawn_payload(days, show_all)}
+            elif topology_only:
+                payload = {"nodes": [], "topology_only": True,
+                           **graph_spawn_payload(days, show_all, include_communication=True)}
+            else:
+                payload = graph_payload(days, show_all)
     except _GraphMailScopeUnavailable:
         raise
     except Exception as e:  # noqa: BLE001
