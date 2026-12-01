@@ -54,6 +54,7 @@
 - [画面を見て操作する](computer-use.md)
 - [Telemetry の設定](configuration.md)
 - [Telemetry の画面で状態と履歴を調べる](dashboard.md)
+- [Travel Mode の閉蓋バッテリー運転を試作する](travel-mode-closed-preview.md)
 - [agent に仕事を分ける](delegation.md)
 - [Telemetry 単体で始める](getting-started.md)
 - [ORRERY の指示を移行する](instruction-migration.md)
