@@ -861,10 +861,28 @@ def _display_observation_scope():
         _DISPLAY_OBSERVATION_CONTEXT.active = previous
 
 
+def _display_tmux_identity():
+    """Use the same admission and socket proof as the actual tmux consumer."""
+    try:
+        key = _tmux_consumer_key()
+        if key is None:
+            return None
+        consumer = _legacy_tmux_consumer()
+        if (consumer is None or not _consumer_matches_key(consumer, key)
+                or not _consumer_still_current(consumer)
+                or key != _tmux_consumer_key()):
+            return None
+        transport = consumer.transport
+        return key, transport.identity, transport.server_pid
+    except Exception:
+        # Older/unproven transports must execute fresh reads, never reuse.
+        return None
+
+
 def _display_tmux_state():
     if not getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False):
         return tmux_state()
-    return _DISPLAY_SESSION_OBSERVATION.read(tmux_state)
+    return _DISPLAY_SESSION_OBSERVATION.read(tmux_state, identity=_display_tmux_identity)
 
 
 def tmux_state() -> dict:
