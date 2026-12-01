@@ -136,12 +136,18 @@ class _CommitQueue:
         max_queue_size: int = 100,
     ) -> None:
         self._queue: asyncio.Queue[_CommitRequest] = asyncio.Queue(maxsize=max_queue_size)
+        # Apply backpressure at admission instead of creating unbounded
+        # overflow requests or Git tasks. Archive bytes are already on disk.
+        if max_queue_size < 1:
+            raise ValueError("max_queue_size must be positive")
+        self._capacity_changed = asyncio.Condition()
+        self._accepting = False
+        self._waiting_for_capacity = 0
         self._max_batch_size = max_batch_size
         self._max_wait_ms = max_wait_ms
         self._max_queue_size = max_queue_size
         self._task: asyncio.Task[None] | None = None
         self._stopped = False
-        self._lock = asyncio.Lock()
         self._enqueued = 0
         self._batched = 0
         self._commits = 0
@@ -158,6 +164,8 @@ class _CommitQueue:
             "commits": self._commits,
             "avg_batch_size": round(avg_batch, 2),
             "queue_size": self._queue.qsize(),
+            "waiting_for_capacity": self._waiting_for_capacity,
+            "capacity": self._max_queue_size,
             "running": self._task is not None and not self._task.done(),
         }
 
@@ -166,19 +174,24 @@ class _CommitQueue:
         if self._task is not None:
             return
         self._stopped = False
+        self._accepting = True
         self._task = asyncio.create_task(self._process_loop())
 
     async def stop(self, timeout_seconds: float = 5.0) -> None:
         """Stop the queue processor, draining pending commits."""
         if self._task is None:
             return
+        # Reject new admission and wake blocked producers before draining.
+        async with self._capacity_changed:
+            self._accepting = False
+            self._capacity_changed.notify_all()
         try:
             async with asyncio.timeout(timeout_seconds):
                 await self._queue.join()
         except TimeoutError:
             _logger.warning(
                 "commit_queue.drain_timeout",
-                extra={"queue_size": self._queue.qsize()},
+                extra={"queue_size": self._queue.qsize(), "waiting_for_capacity": self._waiting_for_capacity},
             )
         finally:
             self._stopped = True
@@ -186,6 +199,13 @@ class _CommitQueue:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+            # A timed-out drain must not leave admitted synchronous callers
+            # waiting on futures that the cancelled worker can never resolve.
+            while not self._queue.empty():
+                request = self._queue.get_nowait()
+                if not request.future.done():
+                    request.future.set_exception(RuntimeError("archive commit queue stopped before commit"))
+                self._queue.task_done()
 
     async def enqueue(
         self,
@@ -205,45 +225,49 @@ class _CommitQueue:
             rel_paths: Relative paths to add and commit
             wait: When False, return as soon as the request is queued; the
                 commit completes in the background and failures are logged
-                instead of raised.
+                instead of raised. Both modes wait for admission if saturated.
 
         Raises:
-            asyncio.QueueFull: If queue is at capacity
             Exception: Any exception from the actual commit operation (wait=True only)
         """
         if not rel_paths:
             return
 
-        request = _CommitRequest(
-            repo_root=repo_root,
-            settings=settings,
-            message=message,
-            rel_paths=list(rel_paths),
-        )
-        self._enqueued += 1
+        async with self._capacity_changed:
+            if not self._accepting or self._task is None or self._task.done():
+                raise RuntimeError("archive commit queue is not accepting requests")
 
-        # If queue processor isn't running, fall back to direct commit
-        if self._task is None or self._task.done():
-            if wait:
-                await _commit_direct(repo_root, settings, message, rel_paths)
-            else:
-                _spawn_background_commit(repo_root, settings, message, rel_paths)
-            return
+            if self._queue.full():
+                self._waiting_for_capacity += 1
+                try:
+                    while self._queue.full() and self._accepting:
+                        await self._capacity_changed.wait()
+                finally:
+                    self._waiting_for_capacity -= 1
+                    if not self._queue.full():
+                        self._capacity_changed.notify(1)
+            if not self._accepting or self._task is None or self._task.done():
+                raise RuntimeError("archive commit queue stopped before admission")
 
-        try:
+            # No await between capacity check and insertion. Cancellation before
+            # admission leaves the on-disk archive available to startup recovery.
+            request = _CommitRequest(
+                repo_root=repo_root,
+                settings=settings,
+                message=message,
+                rel_paths=list(rel_paths),
+            )
             self._queue.put_nowait(request)
-        except asyncio.QueueFull:
-            # Queue is full - fall back to direct commit
-            _logger.warning("commit_queue.full", extra={"queue_size": self._queue.qsize()})
-            if wait:
-                await _commit_direct(repo_root, settings, message, rel_paths)
-            else:
-                _spawn_background_commit(repo_root, settings, message, rel_paths)
-            return
+            self._enqueued += 1
 
         if wait:
             # Wait for the commit to complete
-            await request.future
+            try:
+                await asyncio.shield(request.future)
+            except asyncio.CancelledError:
+                # A cancelled caller does not cancel the pending audit write.
+                request.future.add_done_callback(_log_unawaited_commit_result)
+                raise
         else:
             # Consume the future so failures are logged, not "never retrieved"
             request.future.add_done_callback(_log_unawaited_commit_result)
@@ -253,24 +277,22 @@ class _CommitQueue:
         while not self._stopped:
             batch: list[_CommitRequest] = []
             try:
-                # Wait for first request with timeout
-                try:
-                    first = await asyncio.wait_for(
-                        self._queue.get(),
-                        timeout=self._max_wait_ms / 1000.0,
-                    )
-                except asyncio.TimeoutError:
-                    continue
+                # No periodic idle wakeup is necessary; stop() cancels this
+                # await after draining the queue.
+                first = await self._queue.get()
+                batch = [first]
+                async with self._capacity_changed:
+                    self._capacity_changed.notify(1)
 
                 # Collect more requests if available (non-blocking)
-                batch = [first]
                 deadline = time.monotonic() + (self._max_wait_ms / 1000.0)
 
                 while len(batch) < self._max_batch_size and time.monotonic() < deadline:
                     try:
                         request = self._queue.get_nowait()
-                        if request.settings is not None:  # Skip sentinels
-                            batch.append(request)
+                        batch.append(request)
+                        async with self._capacity_changed:
+                            self._capacity_changed.notify(1)
                     except asyncio.QueueEmpty:
                         # Brief wait to allow more requests to arrive
                         await asyncio.sleep(0.005)
@@ -279,7 +301,15 @@ class _CommitQueue:
                 # Process the batch
                 await self._process_batch(batch)
 
+            except asyncio.CancelledError:
+                for request in batch:
+                    if not request.future.done():
+                        request.future.set_exception(RuntimeError("archive commit interrupted during shutdown"))
+                raise
             except Exception as e:
+                for request in batch:
+                    if not request.future.done():
+                        request.future.set_exception(e)
                 _logger.exception("commit_queue.error", extra={"error": str(e)})
                 await asyncio.sleep(0.1)  # Back off on errors
             finally:
@@ -421,10 +451,11 @@ async def shutdown_commit_queue(timeout_seconds: float = 5.0) -> None:
 
     global _COMMIT_QUEUE, _COMMIT_QUEUE_LOCK
     queue = _COMMIT_QUEUE
-    _COMMIT_QUEUE = None
-    _COMMIT_QUEUE_LOCK = None
     if queue is not None:
         await queue.stop(timeout_seconds=timeout_seconds)
+        if _COMMIT_QUEUE is queue:
+            _COMMIT_QUEUE = None
+    _COMMIT_QUEUE_LOCK = None
 
     tasks = list(_BACKGROUND_COMMIT_TASKS)
     if not tasks:
@@ -2127,7 +2158,14 @@ async def _commit_direct(
             # +2 to allow: normal retries + 1 potential EMFILE recovery + 1 last resort after stale lock clean
             for attempt in range(max(2, max_index_lock_retries + 2)):
                 try:
-                    await _to_thread(_perform_commit, attempt_repo)
+                    commit_task = asyncio.create_task(_to_thread(_perform_commit, attempt_repo))
+                    try:
+                        await asyncio.shield(commit_task)
+                    except asyncio.CancelledError:
+                        # Cancelling to_thread does not stop its native Git work.
+                        # Keep the archive lock and Repo alive until it finishes.
+                        await asyncio.gather(commit_task, return_exceptions=True)
+                        raise
                     break
                 except OSError as exc:
                     # Handle EMFILE (too many open files)
