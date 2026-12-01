@@ -1,0 +1,13 @@
+[package]
+name = "orrery-jsonl-poc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "orrery_jsonl_poc"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.30.1", features = ["abi3-py311"] }
+serde_json = { version = "=1.0.151", features = ["arbitrary_precision", "preserve_order"] }
