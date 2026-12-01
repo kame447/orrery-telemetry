@@ -142,6 +142,41 @@ def test_unverified_assertion_and_failed_release_are_not_shown_active(lease):
     assert mode.status()['reason'] == 'stopped'
 
 
+def test_watcher_retries_release_when_initial_verification_and_release_fail(lease, monkeypatch):
+    mode, power, _ = lease
+    mode.watch = True
+    power.verify = power.can_release = False
+    started, retry, finished = Event(), Event(), Event()
+
+    def watch(generation):
+        started.set()
+        if retry.wait(2):
+            mode._check(generation)
+        finished.set()
+
+    monkeypatch.setattr(mode, '_watch', watch)
+    result = mode.start(60)
+    try:
+        assert result['assertion_active'] is None and result['reason'] == 'release_unconfirmed'
+        assert started.wait(2)
+        power.verify = power.can_release = True
+    finally:
+        retry.set()
+    assert finished.wait(2)
+    assert power.calls == [('acquire', WATCHDOG_SECONDS), ('release', 1), ('release', 1)]
+    assert mode.status()['mode'] == 'off'
+
+
+def test_status_retries_release_after_unconfirmed_start(lease):
+    mode, power, _ = lease
+    power.verify = power.can_release = False
+    assert mode.start(60)['reason'] == 'release_unconfirmed'
+    power.verify = power.can_release = True
+    recovered = mode.status()
+    assert recovered['reason'] == 'assertion_unconfirmed' and recovered['assertion_active'] is False
+    assert mode.start(60)['assertion_active'] is True
+
+
 def test_stop_cancels_start_during_host_observation(lease):
     mode, power, _ = lease
     observed, proceed = Event(), Event()
