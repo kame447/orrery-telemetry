@@ -20,6 +20,8 @@ def record(path, status=b"M", old=b"100644", new=b"100644"):
     pytest.param(record(ADAPTER) + record(b"docs/api.md"), "all", id="quota-and-api-contract"),
     pytest.param(record(b"docs/agentstack-mail.en.md") + record(ADAPTER), "all",
                  id="quota-and-mail-contract"),
+    pytest.param(record(ADAPTER) + record(b"docs/global-delivery-client.en.md"), "all",
+                 id="quota-and-global-delivery-contract"),
     (record(ADAPTER) + record(b"dashboard/server.py"), "all"),
     (record(b"skills/setup/SKILL.md"), "all"),
     (record(ADAPTER, b"D", new=b"000000") + record(b"dashboard/other.py", b"A", b"000000"), "all"),
