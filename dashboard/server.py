@@ -3063,7 +3063,7 @@ def _invalidate_raw_graph() -> None:
     global _GRAPH_CACHE_EPOCH
     with _GRAPH_STATE_LOCK:
         _GRAPH_CACHE_EPOCH += 1
-        _GRAPH_CACHE.update(ts=0, data=None, mail=None)
+        _GRAPH_CACHE.update(ts=0, data=None, mail=None, compact=False)
 
 
 
@@ -3071,7 +3071,7 @@ class _GraphMailScopeUnavailable(sqlite3.OperationalError):
     """No verified Mail snapshot is available for the instance graph."""
 
 
-def _raw_graph() -> dict:
+def _raw_graph(*, compact: bool = False) -> dict:
     """graph_data.build_graph() を遅延 import + 8 秒キャッシュ。
 
     build_graph の集計をポーリングのたびに繰り返さないようにする。ただし
@@ -3092,11 +3092,11 @@ def _raw_graph() -> dict:
         except sqlite3.Error as exc:
             raise _GraphMailScopeUnavailable(str(exc)) from exc
         with con:
-            return _cached_raw_graph(graph_data, con)
-    return _cached_raw_graph(graph_data)
+            return _cached_raw_graph(graph_data, con, compact=compact)
+    return _cached_raw_graph(graph_data, compact=compact)
 
 
-def _cached_raw_graph(graph_data, con=None) -> dict:
+def _cached_raw_graph(graph_data, con=None, *, compact: bool = False) -> dict:
     read_args = {"connection": con} if con is not None else {}
 
     def mail_mark():
@@ -3107,6 +3107,7 @@ def _cached_raw_graph(graph_data, con=None) -> dict:
 
     def fresh(mark):
         return (_GRAPH_CACHE["data"] is not None
+                and (compact or not _GRAPH_CACHE.get("compact", False))
                 and time.time() - _GRAPH_CACHE["ts"] < 8
                 and (mark is None or mark == _GRAPH_CACHE["mail"]))
 
@@ -3121,10 +3122,10 @@ def _cached_raw_graph(graph_data, con=None) -> dict:
                 return _GRAPH_CACHE["data"]
             epoch = _GRAPH_CACHE_EPOCH
             now = time.time()
-        data = graph_data.build_graph(**read_args)
+        data = graph_data.build_graph(**read_args, **({"compact": True} if compact else {}))
         with _GRAPH_STATE_LOCK:
             if epoch == _GRAPH_CACHE_EPOCH:
-                _GRAPH_CACHE.update(ts=now, data=data, mail=mark)
+                _GRAPH_CACHE.update(ts=now, data=data, mail=mark, compact=compact)
         return data
 
 
@@ -3624,7 +3625,7 @@ def graph_spawn_payload(days: float, show_all: bool, *, include_communication: b
     The cockpit polls this every 6 s. It never needed the per-row resume
     capability, Mail fields or runtime reads of the full payload, which cost
     one or two SQLite connections per row (AUDIT 2026-10-01)."""
-    g = _raw_graph()
+    g = _raw_graph(compact=True)
     nodes = g.get("nodes", [])
     if show_all:
         keep = {n["name"] for n in nodes}
