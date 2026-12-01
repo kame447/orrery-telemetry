@@ -49,6 +49,8 @@ private final class Worker {
         process.environment = ["LC_ALL": "C"]
         process.standardInput = input
         process.standardOutput = output
+        // A dead worker must cause launchd to start a new broker, even without requests.
+        process.terminationHandler = { _ in exit(EXIT_FAILURE) }
         try process.run()
         guard readReply() == "ready" else { throw CocoaError(.fileReadUnknown) }
     }
