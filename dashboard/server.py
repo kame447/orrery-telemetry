@@ -1562,8 +1562,12 @@ def _mail_db_signature() -> tuple | None:
     return (DB_PATH, *parts)
 
 
-def agentmail_state() -> tuple[dict, dict]:
-    """(agents_by_name, last_instruction_by_name)。DB が無くても空で返す。"""
+def agentmail_state(*, instruction_names=None) -> tuple[dict, dict]:
+    """Return registrations and latest instructions for requested session names.
+
+    None preserves the original all-recipient query. An empty collection means
+    the consumer does not use instructions at all.
+    """
     agents: dict[str, dict] = {}
     instr: dict[str, dict] = {}
     if not os.path.exists(DB_PATH):
@@ -1576,12 +1580,28 @@ def agentmail_state() -> tuple[dict, dict]:
 
         agents.update(_mail_registrations(con))
 
+        names = None if instruction_names is None else tuple(sorted(set(instruction_names)))
+        if names == ():
+            return agents, instr
         signature = _mail_db_signature()
-        reused = _INSTRUCTION_MEMO.get(signature) if signature else None
+        cache_key = (signature, names) if signature else None
+        reused = _INSTRUCTION_MEMO.get(cache_key) if cache_key else None
         if reused is not None:
             return agents, {name: dict(value) for name, value in reused.items()}
+
+        # The roster only exposes instruction fields for observed tmux
+        # sessions, not stopped Mail-only agents. Restrict the inner aggregate
+        # as well as its output, so recipient indexes can narrow the scan.
+        # A large roster keeps a single query instead of an N+1 fallback.
+        params = names if names is not None and len(names) <= 900 else ()
+        recipient_join = (
+            "JOIN agents a2 ON a2.id = mr2.agent_id" if params else ""
+        )
+        recipient_where = (
+            "WHERE a2.name IN (" + ",".join("?" for _ in params) + ")" if params else ""
+        )
         cur.execute(
-            """
+            f"""
             SELECT a.name AS aname, m.subject, m.created_ts, m.importance,
                    sn.name AS sender
             FROM message_recipients mr
@@ -1592,20 +1612,26 @@ def agentmail_state() -> tuple[dict, dict]:
                 SELECT mr2.agent_id, MAX(m2.created_ts) mc
                 FROM message_recipients mr2
                 JOIN messages m2 ON m2.id = mr2.message_id
+                {recipient_join}
+                {recipient_where}
                 GROUP BY mr2.agent_id
             ) last ON last.agent_id = mr.agent_id AND last.mc = m.created_ts
-            """
+            """,
+            params,
         )
-        for r in cur.fetchall():
+        requested = None if names is None else set(names)
+        for r in cur:
+            if requested is not None and r["aname"] not in requested:
+                continue
             instr[r["aname"]] = {
                 "subject": r["subject"],
                 "sender": r["sender"],
                 "importance": r["importance"],
                 "ts": _iso_to_epoch(r["created_ts"]),
             }
-        if signature and _mail_db_signature() == signature:
+        if cache_key and _mail_db_signature() == signature:
             _INSTRUCTION_MEMO.clear()
-            _INSTRUCTION_MEMO[signature] = {name: dict(value) for name, value in instr.items()}
+            _INSTRUCTION_MEMO[cache_key] = {name: dict(value) for name, value in instr.items()}
     except Exception:
         pass
     finally:
@@ -2695,7 +2721,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
 
     sessions = _display_tmux_state()
     record_timing("tmux")
-    mail_agents, mail_instr = agentmail_state()
+    mail_agents, mail_instr = agentmail_state(instruction_names=sessions)
     registrations = _batched_registrations()
     record_timing("mail")
     # One `ps` snapshot per refresh (4.5s TTL) shared by every registered
@@ -8535,7 +8561,7 @@ def _stall_parent(name: str, generation: str) -> str:
 def _provider_stall_samples(human_samples=None):
     samples = []
     sessions = tmux_state()
-    agents, _ = agentmail_state()
+    agents, _ = agentmail_state(instruction_names=())
     tree = _process_tree_snapshot() if agents else None
     for name, session in sessions.items():
         agent = agents.get(name)

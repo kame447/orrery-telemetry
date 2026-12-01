@@ -65,7 +65,7 @@ def live_tmux_roster(monkeypatch, tmp_path):
     monkeypatch.setattr(server, '_tmux_run', lambda *a, **kw:
                         SimpleNamespace(returncode=1, stdout=''))
     monkeypatch.setattr(server, 'tmux_state', lambda: {'FixtureAgent': session})
-    monkeypatch.setattr(server, 'agentmail_state', lambda: ({'FixtureAgent': mail}, {}))
+    monkeypatch.setattr(server, 'agentmail_state', lambda **_: ({'FixtureAgent': mail}, {}))
     monkeypatch.setattr(server, '_process_tree_snapshot', lambda:
                         ({61000: 'zsh', 61010: 'claude'}, {61000: [61010]}))
     for name in ('_codex_app_runtimes', '_deliverables_index', '_card_screen_launches', '_annotations',

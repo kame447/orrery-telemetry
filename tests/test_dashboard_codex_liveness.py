@@ -39,7 +39,7 @@ def _patch_agent_inputs(monkeypatch, process_tree):
     monkeypatch.setattr(
         server,
         "agentmail_state",
-        lambda: ({
+        lambda **_: ({
             "MintBoltzmann": {
                 "model": "GPT 5.6",
                 "model_raw": "gpt-5.6-sol",

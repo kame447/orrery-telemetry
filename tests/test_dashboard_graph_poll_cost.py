@@ -300,9 +300,9 @@ def test_slow_agents_refresh_logs_the_main_phases_once(roster, monkeypatch, capl
     clock = [100.0]
     mail = server.agentmail_state
 
-    def time_mail():
+    def time_mail(**kwargs):
         clock[0] += 2.5
-        return mail()
+        return mail(**kwargs)
 
     monkeypatch.setattr(server.time, "perf_counter", lambda: clock[0])
     monkeypatch.setattr(server, "agentmail_state", time_mail)
