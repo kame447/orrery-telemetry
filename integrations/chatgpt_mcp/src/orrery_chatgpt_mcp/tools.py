@@ -132,7 +132,7 @@ def _schema(props: dict, required: list[str]) -> dict:
     return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
 
 
-_NAME_PROP = {"type": "string", "pattern": f"^{NAME_RE.pattern}$", "description": "New agent name, letters only, e.g. WindyFermi"}
+_NAME_PROP = {"type": "string", "pattern": f"^{NAME_RE.pattern}$", "description": "Omit for an available scientist name with a portrait. Specify a custom name only if explicitly requested by the operator; letters only, e.g. WindyFermi"}
 _LOOKUP_PROP = {"type": "string", "pattern": f"^{LOOKUP_NAME_RE.pattern}$", "description": "Existing ORRERY agent name, e.g. WindyFermi"}
 
 
@@ -521,7 +521,7 @@ class ToolRegistry:
         else:
             name = self._dashboard.suggest_name() or ""
             if not NAME_RE.fullmatch(name):
-                name = "Chat" + "".join(secrets.choice("abcdefghijkmnopqrstuvwxyz") for _ in range(8))
+                raise ToolError("name_unavailable", "no available scientist name with a portrait could be verified; check the dashboard and retry the preview")
         availability = self._dash(lambda: self._dashboard.name_status(name))
         if availability != "available":
             raise ToolError("name_unavailable", f"agent name {name} is {availability}; choose another name")
