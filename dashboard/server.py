@@ -13412,14 +13412,17 @@ def _travel_service():
     with _TRAVEL_LOCK:
         if _TRAVEL_MODE is None:
             try:
+                from dashboard.travel_closed_client import SignedClosedPower, TravelModes
                 from dashboard.travel_mode import MacPower, TravelMode
             except ModuleNotFoundError:
+                from travel_closed_client import SignedClosedPower, TravelModes
                 from travel_mode import MacPower, TravelMode
             try:
                 power = MacPower()
             except (OSError, AttributeError):
                 power = None
-            _TRAVEL_MODE = TravelMode(power, _travel_has_live_agent)
+            idle = TravelMode(power, _travel_has_live_agent)
+            _TRAVEL_MODE = TravelModes(idle, SignedClosedPower(), _travel_has_live_agent)
         return _TRAVEL_MODE
 
 
@@ -13468,8 +13471,10 @@ class Handler(BaseHTTPRequestHandler):
         if body == {'mode': 'off'}:
             payload = _travel_service().stop()
         elif (isinstance(body, dict) and set(body) == {'mode', 'minutes'}
-              and body['mode'] == 'idle' and type(body['minutes']) is int):
-            payload = _travel_service().start(body['minutes'])
+              and body['mode'] in ('idle', 'closed') and type(body['minutes']) is int):
+            service = _travel_service()
+            start = service.start_closed if body['mode'] == 'closed' else service.start
+            payload = start(body['minutes'])
         else:
             reply(400, {'ok': False, 'error': 'invalid_request'})
             return

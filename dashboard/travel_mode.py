@@ -216,14 +216,15 @@ class TravelMode:
             self.last_power, self.reason = sample, reason
             if self.reason is not None:
                 return self._view(False)
-            self.deadline = self.now() + minutes * 60
-            self.watchdog = self.now() + WATCHDOG_SECONDS
             try:
                 # Start the monitor before acquiring a handle that may need
                 # release retries even if the first verification fails.
                 if self.watch:
                     threading.Thread(target=self._watch, args=(generation,), daemon=True).start()
                 self.handle = self.power.acquire(WATCHDOG_SECONDS, duration_seconds=minutes * 60)
+                now = self.now()
+                self.deadline = now + minutes * 60
+                self.watchdog = now + WATCHDOG_SECONDS
                 if not self.power.active(self.handle):
                     raise OSError("idle assertion unconfirmed")
             except (OSError, RuntimeError):

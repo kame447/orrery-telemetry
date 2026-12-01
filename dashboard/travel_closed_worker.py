@@ -22,6 +22,8 @@ def dispatch(helper, request):
         return None
     if operation == 'ready' and seconds == 0 and not lease:
         return 'ready'
+    if operation == 'settled' and seconds == 0 and not lease:
+        return 'true' if helper.settled() else 'false'
     if operation == 'acquire' and not lease:
         return str(helper.acquire(uid, seconds))
     if seconds != 0 or operation not in ('active', 'renew', 'release'):

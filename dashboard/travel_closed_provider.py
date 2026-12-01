@@ -141,6 +141,10 @@ class ClosedDisplayHelper:
             self._owned(uid, handle)
             return self.now() < self.heartbeat and self.setting.read() == 1
 
+    def settled(self):
+        with self.lock:
+            return self.lease is None and not self.journal.exists() and self.setting.read() == 0
+
     def release(self, uid, handle):
         with self.lock:
             self._owned(uid, handle)

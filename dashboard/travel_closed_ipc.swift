@@ -30,7 +30,7 @@ private func consoleUID() -> uid_t? {
 private func valid(_ operation: String, _ seconds: Int, _ lease: String) -> Bool {
     switch operation {
     case "acquire": return (60...7200).contains(seconds) && lease.isEmpty
-    case "ready": return seconds == 0 && lease.isEmpty
+    case "ready", "settled": return seconds == 0 && lease.isEmpty
     case "active", "renew", "release": return seconds == 0 && lease.utf8.count == 36 && UUID(uuidString: lease) != nil
     default: return false
     }
@@ -183,10 +183,19 @@ private func consent(_ seconds: Int) -> Bool {
 private func client() -> String? {
     let args = Array(CommandLine.arguments.dropFirst())
     guard getuid() != 0, getuid() == geteuid(), let required = requirement(brokerID),
-          let operation = args.first, args.count == (operation == "ready" ? 1 : 2) else { return nil }
+          let operation = args.first else { return nil }
+    let withoutArguments = operation == "ready" || operation == "settled"
+    guard args.count == (withoutArguments ? 1 : 2) else { return nil }
     let seconds = operation == "acquire" ? Int(args[1]) ?? 0 : 0
-    let lease = operation == "acquire" || operation == "ready" ? "" : args[1]
-    guard valid(operation, seconds, lease), operation != "acquire" || consent(seconds) else { return nil }
+    let lease = operation == "acquire" || withoutArguments ? "" : args[1]
+    guard valid(operation, seconds, lease) else { return nil }
+    if operation == "acquire" {
+        guard consent(seconds) else { return nil }
+        print("approved")
+        fflush(stdout)
+        // Consent authorizes this request only. EOF or cancellation never acquires a lease.
+        guard readLine() == "commit" else { return nil }
+    }
     let connection = NSXPCConnection(machServiceName: service, options: .privileged)
     connection.setCodeSigningRequirement(required)
     connection.remoteObjectInterface = NSXPCInterface(with: ClosedDisplayIPC.self)
