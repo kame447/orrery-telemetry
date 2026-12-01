@@ -1358,6 +1358,29 @@ def _is_live_roster_row(row: dict) -> bool:
         and row.get("category") != "warmup"
 
 
+def _roster_response_body(reuse, history_days, scope):
+    """Keep deferred enrichment inside the display generation contract.
+
+    An answer can be invalidated after get() returns but before its lazy
+    history is ready. Never return a projection of that invalidated answer.
+    """
+    deadline = time.monotonic() + reuse.WAIT_LIMIT
+    key = ("agents", history_days)
+    while True:
+        with reuse._lock:
+            generation = reuse._generation
+        answer = reuse.get(key, lambda: _AgentsAnswer(history_days, scope == "live"))
+        with reuse._lock:
+            current = generation == reuse._generation
+        if current:
+            body = answer.body(scope)
+            with reuse._lock:
+                if generation == reuse._generation:
+                    return body
+        if time.monotonic() >= deadline:
+            raise _DisplayBusy()
+
+
 class _DeferredAgentRows(list):
     """A roster with historical details deferred until the full view is read."""
 
@@ -13472,10 +13495,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _display_answer(self, reuse, key, compute):
+    def _display_answer(self, reuse, key, compute, *, project=None):
         """Get a display result, or send 503 if a cold follower waits too long."""
         try:
-            return reuse.get(key, compute)
+            return project() if project is not None else reuse.get(key, compute)
         except _DisplayBusy:
             body = b'{"error":"busy","retry":true}'
             self.send_response(503)
@@ -13664,10 +13687,12 @@ class Handler(BaseHTTPRequestHandler):
             scope = (q.get("scope") or [""])[0]
             # Every scope shares one roster observation for this window.
             # A live-first request can defer historical card details.
-            answer = self._display_answer(_AGENTS_REUSE, ("agents", history_days),
-                                          lambda: _AgentsAnswer(history_days, scope == "live"))
-            if answer is not None:
-                self._send(200, answer.body(scope), "application/json; charset=utf-8")
+            body = self._display_answer(
+                _AGENTS_REUSE, ("agents", history_days), None,
+                project=lambda: _roster_response_body(_AGENTS_REUSE, history_days, scope),
+            )
+            if body is not None:
+                self._send(200, body, "application/json; charset=utf-8")
         elif _HISTORY_BINDING_PATH.fullmatch(path):
             # One agent's conversation binding for the cockpit's History
             # reader: the live roster's verdict without the roster (API 36).
