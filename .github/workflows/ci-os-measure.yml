@@ -1,0 +1,146 @@
+name: One-shot full suite OS measurement
+
+on:
+  push:
+    branches: [ci/profile-os-20261202]
+
+permissions:
+  contents: read
+
+jobs:
+  measure-macos:
+    if: ${{ github.repository == 'kame447/orrery-telemetry' && github.run_attempt == 1 }}
+    name: Full profile (macOS, Python 3.12)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.3.0'
+      - name: Install tmux and uv
+        run: brew install tmux uv
+      - name: Install test and package-build tools into a private interpreter
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
+          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist build -e ./packages/agentstack_mail
+          echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Verify subprocess dependencies stay in the test venv
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import sys
+          import sysconfig
+          import fastmcp
+          import mcp
+          import pydantic
+          assert sys.prefix != sys.base_prefix, "test interpreter is not isolated"
+          site = Path(sysconfig.get_path("purelib")).resolve()
+          for module in (fastmcp, mcp, pydantic):
+              assert Path(module.__file__).resolve().is_relative_to(site), module.__name__
+          PYTHON
+      - name: Run full tests
+        id: full
+        run: |
+          set -euo pipefail
+          export ORRERY_CI_PROFILE_DIR="$RUNNER_TEMP/orrery-ci-profile"
+          files=$(python -m scripts.ci_test_scope --pane-replay-tests)
+          replay_args=()
+          while IFS= read -r file; do replay_args+=("--ignore=$file"); done <<< "$files"
+          PYTHONPATH=.:packages/agentstack_mail/src:.github/ci_profile python3 -m pytest \
+            -p telemetry_ci_measure -q -n auto --dist loadfile \
+            --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
+            tests/ --ignore=tests/windows "${replay_args[@]}" integrations/ packages/agentstack_mail/tests/
+      - name: Build and inspect agentstack-mail distribution
+        if: ${{ !cancelled() && steps.full.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -m build packages/agentstack_mail --outdir /tmp/agentstack-mail-dist
+          python3 packages/agentstack_mail/tests/verify_artifact.py /tmp/agentstack-mail-dist/agentstack_mail-0.0.0-py3-none-any.whl
+          python3 packages/agentstack_mail/tests/verify_artifact.py /tmp/agentstack-mail-dist/agentstack_mail-0.0.0.tar.gz
+          python3 -m pip install --force-reinstall --no-deps /tmp/agentstack-mail-dist/agentstack_mail-0.0.0-py3-none-any.whl
+          python3 packages/agentstack_mail/tests/verify_installed_contract.py
+      - name: Read and sanitize measurement files
+        if: ${{ always() }}
+        run: |
+          python3 .github/ci_profile/telemetry_ci_measure.py \
+            "$RUNNER_TEMP/orrery-ci-profile" "$RUNNER_TEMP/ci-full.xml"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: profile-macos-py312
+          path: ${{ runner.temp }}/orrery-ci-profile/
+          if-no-files-found: error
+          retention-days: 7
+
+  measure-ubuntu:
+    if: ${{ github.repository == 'kame447/orrery-telemetry' && github.run_attempt == 1 }}
+    name: Full profile (Ubuntu, Python 3.12, shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.3.0'
+      - name: Install system test dependencies
+        run: sudo apt-get update && sudo apt-get install -y tmux lsof fswatch
+      - name: Install test and package-build tools into a private interpreter
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
+          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist build uv -e ./packages/agentstack_mail
+          echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Verify subprocess dependencies stay in the test venv
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import sys
+          import sysconfig
+          import fastmcp
+          import mcp
+          import pydantic
+          assert sys.prefix != sys.base_prefix, "test interpreter is not isolated"
+          site = Path(sysconfig.get_path("purelib")).resolve()
+          for module in (fastmcp, mcp, pydantic):
+              assert Path(module.__file__).resolve().is_relative_to(site), module.__name__
+          PYTHON
+      - name: Run full test shard
+        env:
+          ORRERY_CI_SHARD_INDEX: ${{ matrix.shard }}
+          ORRERY_CI_SHARD_COUNT: '5'
+        run: |
+          set -euo pipefail
+          export ORRERY_CI_PROFILE_DIR="$RUNNER_TEMP/orrery-ci-profile"
+          files=$(python -m scripts.ci_test_scope --pane-replay-tests)
+          replay_args=()
+          while IFS= read -r file; do replay_args+=("--ignore=$file"); done <<< "$files"
+          PYTHONPATH=.:packages/agentstack_mail/src:.github/ci_profile python3 -m pytest \
+            -p telemetry_ci_measure -q -n 3 --dist loadfile --continue-on-collection-errors \
+            --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
+            tests/ --ignore=tests/windows "${replay_args[@]}" integrations/ packages/agentstack_mail/tests/
+      - name: Read and sanitize measurement files
+        if: ${{ always() }}
+        run: |
+          python3 .github/ci_profile/telemetry_ci_measure.py \
+            "$RUNNER_TEMP/orrery-ci-profile" "$RUNNER_TEMP/ci-full.xml"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: profile-ubuntu-py312-${{ matrix.shard }}
+          path: ${{ runner.temp }}/orrery-ci-profile/
+          if-no-files-found: error
+          retention-days: 7
