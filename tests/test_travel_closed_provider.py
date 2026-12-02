@@ -1,9 +1,15 @@
+import ctypes
+import os
 import subprocess
+import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
 
-from dashboard.travel_closed_provider import ClosedDisplayHelper, MacSleepSetting
+from dashboard import travel_closed_provider
+from dashboard.travel_closed_provider import (POWER_SOURCE_NOTICE, ClosedDisplayHelper, MacSleepSetting,
+                                              RecoveryBlocked, power_source_notice)
 
 
 @pytest.fixture
@@ -128,3 +134,80 @@ def test_heartbeat_loss_restores_after_a_power_transition(provider):
     state.now = 16
     helper.tick()
     assert state.writes == [1, 1, 0] and not journal.exists()
+
+
+class _Ticks:
+    def __init__(self, error=None):
+        self.count, self.error, self.seen = 0, error, threading.Event()
+
+    def tick(self):
+        self.count += 1
+        self.seen.set()
+        if self.error:
+            raise self.error
+
+
+def test_power_source_notice_checks_before_the_next_poll(monkeypatch):
+    monkeypatch.setattr(travel_closed_provider, 'CHECK_SECONDS', 30)
+    stop_read, stop_write = os.pipe()
+    notice_read, notice_write = os.pipe()
+    os.set_blocking(notice_read, False)
+    helper = _Ticks()
+    watcher = threading.Thread(target=travel_closed_provider._watch,
+                               args=(helper, stop_read, notice_read, pytest.fail))
+    watcher.start()
+    os.write(notice_write, b'\0\0\0\1' * 2)
+    assert helper.seen.wait(2) and helper.count == 1
+    os.write(stop_write, b'x')
+    watcher.join(2)
+    assert not watcher.is_alive() and helper.count == 1
+    for fd in (stop_read, stop_write, notice_read, notice_write):
+        os.close(fd)
+
+
+def test_blocked_recovery_from_a_notice_stops_the_watchdog():
+    stop_read, stop_write = os.pipe()
+    notice_read, notice_write = os.pipe()
+    os.set_blocking(notice_read, False)
+    blocked = []
+    os.write(notice_write, b'\0\0\0\1')
+    travel_closed_provider._watch(_Ticks(RecoveryBlocked('kept')), stop_read, notice_read, blocked.append)
+    assert [str(exc) for exc in blocked] == ['kept']
+    for fd in (stop_read, stop_write, notice_read, notice_write):
+        os.close(fd)
+
+
+def test_power_source_notice_registers_and_cancels_the_iokit_key():
+    calls = []
+    read, write = os.pipe()
+
+    def register(name, fd, flags, token):
+        calls.append(('register', name, flags))
+        ctypes.cast(fd, ctypes.POINTER(ctypes.c_int))[0] = read
+        ctypes.cast(token, ctypes.POINTER(ctypes.c_int))[0] = 7
+        return 0
+
+    def cancel(token):
+        calls.append(('cancel', token))
+        return 0
+
+    with power_source_notice(SimpleNamespace(notify_register_file_descriptor=register,
+                                             notify_cancel=cancel)) as fd:
+        assert fd == read and not os.get_blocking(fd)
+    assert calls == [('register', POWER_SOURCE_NOTICE, 0), ('cancel', 7)]
+    os.close(read)
+    os.close(write)
+
+
+def test_power_source_notice_falls_back_to_polling_when_registration_fails():
+    failed = SimpleNamespace(notify_register_file_descriptor=lambda *args: 1000000,
+                             notify_cancel=lambda token: pytest.fail('nothing registered'))
+    with power_source_notice(failed) as fd:
+        assert fd is None
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS notifyd only')
+def test_power_source_notice_registers_without_privileges():
+    # Registration only listens; it posts nothing and changes no power setting.
+    with power_source_notice() as fd:
+        assert fd is not None and fd >= 0

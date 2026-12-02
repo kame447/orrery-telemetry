@@ -1,10 +1,12 @@
 """Uninstalled macOS helper core for an authenticated local broker."""
 
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 import fcntl
 import os
 from pathlib import Path
+import select
 import stat
 import subprocess
 import sys
@@ -164,6 +166,62 @@ class ClosedDisplayHelper:
             self._restore()
 
 
+# IOKit posts kIOPSNotifyPowerSource through notifyd when AC and battery switch.
+POWER_SOURCE_NOTICE = b'com.apple.system.powersources.source'
+
+
+@contextmanager
+def power_source_notice(lib=None):
+    """Yield a descriptor that becomes readable on a power-source change, or None."""
+    try:
+        lib = lib or ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+        register, cancel = lib.notify_register_file_descriptor, lib.notify_cancel
+        register.argtypes = (ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                             ctypes.POINTER(ctypes.c_int))
+        register.restype = ctypes.c_uint32
+        cancel.argtypes, cancel.restype = (ctypes.c_int,), ctypes.c_uint32
+        fd, token = ctypes.c_int(-1), ctypes.c_int(0)
+        registered = register(POWER_SOURCE_NOTICE, ctypes.byref(fd), 0, ctypes.byref(token)) == 0
+    except (OSError, AttributeError):
+        registered = False
+    if not registered:
+        # The fixed CHECK_SECONDS poll still observes the switch.
+        yield None
+        return
+    os.set_blocking(fd.value, False)
+    try:
+        yield fd.value
+    finally:
+        cancel(token.value)
+
+
+def _drain(fd):
+    try:
+        while os.read(fd, 64):
+            pass
+    except BlockingIOError:
+        pass
+
+
+def _watch(helper, stop_fd, notice_fd, on_blocked):
+    watched = [stop_fd] if notice_fd is None else [stop_fd, notice_fd]
+    while True:
+        ready = select.select(watched, [], [], CHECK_SECONDS)[0]
+        if stop_fd in ready:
+            return
+        if notice_fd in ready:
+            # Check immediately instead of waiting for the next poll.
+            _drain(notice_fd)
+        try:
+            helper.tick()
+        except RecoveryBlocked as exc:
+            on_blocked(exc)
+            return
+        except OSError:
+            # Leave the recovery journal intact for the next tick.
+            continue
+
+
 @contextmanager
 def open_mac_closed_display_helper(on_blocked):
     """Construct only in the root broker, after service-level authentication setup."""
@@ -177,27 +235,18 @@ def open_mac_closed_display_helper(on_blocked):
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
         raise RecoveryBlocked('the recovery directory must be private and root-owned')
-    with (directory / 'helper.lock').open('a') as lock:
+    with (directory / 'helper.lock').open('a') as lock, power_source_notice() as notice:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         helper = ClosedDisplayHelper(directory / 'restore', MacSleepSetting(subprocess.run), MacPower.sample)
-        stopping = threading.Event()
-
-        def watchdog():
-            while not stopping.wait(CHECK_SECONDS):
-                try:
-                    helper.tick()
-                except RecoveryBlocked as exc:
-                    on_blocked(exc)
-                    return
-                except OSError:
-                    # Leave the recovery journal intact for the next tick.
-                    continue
-
-        monitor = threading.Thread(target=watchdog, name='closed-display-watchdog', daemon=True)
+        stop_read, stop_write = os.pipe()
+        monitor = threading.Thread(target=_watch, args=(helper, stop_read, notice, on_blocked),
+                                   name='closed-display-watchdog', daemon=True)
         monitor.start()
         try:
             yield helper
         finally:
-            stopping.set()
+            os.write(stop_write, b'x')
             monitor.join()
+            os.close(stop_read)
+            os.close(stop_write)
             helper.restore()
