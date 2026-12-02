@@ -674,6 +674,9 @@ port, database, health = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
+        # Consume the POST body before closing the connection. Otherwise a
+        # response sent while unread request bytes remain can be reset by TCP.
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if health == "timeout":
             time.sleep(1.5)
             return
@@ -681,9 +684,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(503, "fixture-response-canary")
             return
         if health == "mcp-error":
+            body = json.dumps({{
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": {{"code": -32000, "message": "fixture-response-canary"}},
+            }}).encode()
             self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(b'{{"error":{{"code":-32000,"message":"fixture-response-canary"}}}}')
+            self.wfile.write(body)
             return
         body = json.dumps({{
             "jsonrpc": "2.0",
