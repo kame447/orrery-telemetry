@@ -224,6 +224,74 @@ def test_saturated_async_queue_spills_without_waiting_for_git(monkeypatch, tmp_p
     asyncio.run(run())
 
 
+def test_failing_archive_outbox_does_not_block_another_archive(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    settings = config.get_settings()
+    repo_a, root_a = _make_repo(tmp_path / "a")
+    repo_b, root_b = _make_repo(tmp_path / "b")
+    buffered_b = [f"buffered-{index}.md" for index in range(4)]
+    for name in ("first.md", *buffered_b, "b0.md", "b1.md"):
+        _write_probe(root_b, name)
+    _write_probe(root_a, "a0.md")
+
+    async def run():
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        a_failed = asyncio.Event()
+        a_recovered = False
+        commit_direct = storage._commit_direct
+
+        async def commit(root, commit_settings, message, paths):
+            if root == root_b and message == "first.md":
+                first_started.set()
+                await release_first.wait()
+            if root == root_a and not a_recovered:
+                a_failed.set()
+                raise OSError("injected Git failure in archive A")
+            await commit_direct(root, commit_settings, message, paths)
+
+        monkeypatch.setattr(storage, "_commit_direct", commit)
+        queue = storage._CommitQueue(max_batch_size=1, max_queue_size=4)
+        await queue.start()
+        try:
+            await queue.enqueue(root_b, settings, "first.md", ["first.md"], wait=False)
+            await asyncio.wait_for(first_started.wait(), 5)
+            for name in buffered_b:
+                await queue.enqueue(root_b, settings, name, [name], wait=False)
+            await queue.enqueue(root_a, settings, "a0.md", ["a0.md"], wait=False)
+            await queue.enqueue(root_b, settings, "b0.md", ["b0.md"], wait=False)
+            assert storage.commit_outbox.peek(root_a)[1] == "a0.md"
+            assert storage.commit_outbox.peek(root_b)[1] == "b0.md"
+            release_first.set()
+            await asyncio.wait_for(a_failed.wait(), 5)
+            async with queue._capacity_changed:
+                await asyncio.wait_for(queue._capacity_changed.wait_for(
+                    lambda: queue.stats["outbox_repositories"] == 1
+                ), 5)
+            assert queue.stats["queue_size"] == 0
+            assert storage.commit_outbox.peek(root_b) is None
+            assert repo_b.head.commit.message.strip() == "b0.md"
+
+            await asyncio.wait_for(queue.enqueue(root_b, settings, "b1.md", ["b1.md"]), 5)
+            assert storage.commit_outbox.peek(root_a)[1] == "a0.md"
+            assert _commit_count(repo_a) == 1
+            messages = [item.message.strip() for item in reversed(list(repo_b.iter_commits()))]
+            assert messages == ["init", "first.md", *buffered_b, "b0.md", "b1.md"]
+        finally:
+            a_recovered = True
+            release_first.set()
+            await queue.stop()
+
+        assert storage.commit_outbox.peek(root_a) is None
+        assert repo_a.head.commit.message.strip() == "a0.md"
+
+    try:
+        asyncio.run(run())
+    finally:
+        repo_a.close()
+        repo_b.close()
+
+
 def test_cancelled_sync_waiter_does_not_cancel_queued_commit(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     settings = config.get_settings()

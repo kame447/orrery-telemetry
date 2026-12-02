@@ -145,7 +145,9 @@ class _CommitQueue:
         self._accepting = False
         self._closing = False
         self._waiting_for_capacity = 0
+        self._queued_by_root: dict[Path, int] = {}
         self._outbox_roots: dict[Path, Settings] = {}
+        self._outbox_retry_at: dict[Path, float] = {}
         self._work_available = asyncio.Event()
         self._drained = asyncio.Event()
         self._drained.set()
@@ -190,9 +192,18 @@ class _CommitQueue:
         self._task = asyncio.create_task(self._run_worker(ready))
         await ready.wait()
 
+    def _take_queued_request(self) -> _CommitRequest:
+        request = self._queue.get_nowait()
+        remaining = self._queued_by_root[request.repo_root] - 1
+        if remaining:
+            self._queued_by_root[request.repo_root] = remaining
+        else:
+            del self._queued_by_root[request.repo_root]
+        return request
+
     def _fail_pending(self, reason: str) -> None:
         while not self._queue.empty():
-            request = self._queue.get_nowait()
+            request = self._take_queued_request()
             if not request.future.done():
                 request.future.set_exception(RuntimeError(reason))
             self._queue.task_done()
@@ -293,15 +304,15 @@ class _CommitQueue:
                 self._work_available.set()
                 return
 
-            if self._queue.full() or self._outbox_roots:
+            if self._queue.full() or repo_root in self._outbox_roots:
                 self._waiting_for_capacity += 1
                 try:
-                    while (self._queue.full() or self._outbox_roots) and self._accepting:
-                        await self._capacity_changed.wait()
+                    await self._capacity_changed.wait_for(
+                        lambda: not self._accepting
+                        or (not self._queue.full() and repo_root not in self._outbox_roots)
+                    )
                 finally:
                     self._waiting_for_capacity -= 1
-                    if not self._queue.full() and not self._outbox_roots:
-                        self._capacity_changed.notify(1)
             if not self._accepting or self._task is None or self._task.done():
                 raise RuntimeError("archive commit queue stopped before admission")
 
@@ -314,6 +325,7 @@ class _CommitQueue:
                 rel_paths=list(rel_paths),
             )
             self._queue.put_nowait(request)
+            self._queued_by_root[repo_root] = self._queued_by_root.get(repo_root, 0) + 1
             self._enqueued += 1
             self._drained.clear()
             self._work_available.set()
@@ -331,8 +343,14 @@ class _CommitQueue:
             request.future.add_done_callback(_log_unawaited_commit_result)
 
     async def _process_outbox_one(self) -> None:
-        # Normal requests were accepted before the overflow. Drain them first.
-        root, settings = next(iter(self._outbox_roots.items()))
+        # Keep each archive's earlier buffered requests ahead of its overflow.
+        now = time.monotonic()
+        for root, settings in self._outbox_roots.items():
+            if root not in self._queued_by_root and self._outbox_retry_at.get(root, 0.0) <= now:
+                break
+        else:
+            return
+        self._outbox_retry_at.pop(root, None)
         try:
             if await _replay_one_outbox_commit(root, settings):
                 self._commits += 1
@@ -353,7 +371,7 @@ class _CommitQueue:
             # another archive. Retry on the next pass without a tight loop.
             async with self._capacity_changed:
                 self._outbox_roots[root] = self._outbox_roots.pop(root)
-            await asyncio.sleep(1.0)
+                self._outbox_retry_at[root] = time.monotonic() + 1.0
 
     async def _process_loop(self) -> None:
         """Background loop that processes normal requests and durable overflow."""
@@ -361,32 +379,43 @@ class _CommitQueue:
             async with self._capacity_changed:
                 empty = self._queue.empty()
                 overflow = bool(self._outbox_roots)
-                if empty and not overflow:
-                    self._drained.set()
+                if empty:
                     self._work_available.clear()
+                    if not overflow:
+                        self._drained.set()
+                    retry_at = min(
+                        (self._outbox_retry_at.get(root, 0.0) for root in self._outbox_roots),
+                        default=0.0,
+                    )
             if empty:
-                if overflow:
+                delay = retry_at - time.monotonic()
+                if overflow and delay <= 0:
                     await self._process_outbox_one()
                 else:
-                    await self._work_available.wait()
+                    # New work wakes the worker even during another archive's backoff.
+                    try:
+                        async with asyncio.timeout(delay if overflow else None):
+                            await self._work_available.wait()
+                    except TimeoutError:
+                        pass
                 continue
 
             batch: list[_CommitRequest] = []
             try:
-                first = self._queue.get_nowait()
+                first = self._take_queued_request()
                 batch = [first]
                 async with self._capacity_changed:
-                    self._capacity_changed.notify(1)
+                    self._capacity_changed.notify_all()
 
                 # Collect more requests if available (non-blocking)
                 deadline = time.monotonic() + (self._max_wait_ms / 1000.0)
 
                 while len(batch) < self._max_batch_size and time.monotonic() < deadline:
                     try:
-                        request = self._queue.get_nowait()
+                        request = self._take_queued_request()
                         batch.append(request)
                         async with self._capacity_changed:
-                            self._capacity_changed.notify(1)
+                            self._capacity_changed.notify_all()
                     except asyncio.QueueEmpty:
                         # Brief wait to allow more requests to arrive
                         await asyncio.sleep(0.005)
@@ -409,6 +438,9 @@ class _CommitQueue:
             finally:
                 for _request in batch:
                     self._queue.task_done()
+            # Even a continuous stream for another archive must leave room for replay.
+            if self._outbox_roots:
+                await self._process_outbox_one()
 
     async def _process_batch(self, batch: list[_CommitRequest]) -> None:
         """Process a batch of commit requests.
