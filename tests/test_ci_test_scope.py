@@ -116,8 +116,8 @@ def test_missing_pane_replay_tests_make_the_plan_full(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("operation", ["modify", "rename", "delete"])
-def test_real_git_change_records_preserve_full_fallback(tmp_path, monkeypatch, operation):
-    isolate_git_environment(monkeypatch)
+def test_real_git_change_records_preserve_full_fallback(tmp_path, tmp_path_factory, monkeypatch, operation):
+    isolate_git_environment(monkeypatch, tmp_path_factory.mktemp("git-home"))
     monkeypatch.chdir(tmp_path)
 
     def git(*args):

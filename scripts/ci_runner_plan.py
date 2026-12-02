@@ -10,6 +10,9 @@ from scripts.ci_test_scope import MACOS_TESTS
 FULL_PYTHONS = ("3.11", "3.12", "3.14")
 MACOS_TEST_STEP = "Run full tests"
 MACOS_BUILD_STEP = "Build and inspect agentstack-mail distribution"
+PORTABLE_JOB = "portable full cases (Ubuntu, Python 3.12)"
+PORTABLE_TEST_STEP = "Run the migrated full cases"
+SPLIT_EVIDENCE_STEP = "Upload Linux split case evidence"
 PANE_TEST_STEP = "Replay real frames and the mutation matrix"
 DOCS_JOB = "documentation scope and consistency"
 PUBLICATION_STEP = "Check documentation and publication hygiene"
@@ -28,6 +31,7 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
 
     expected_results = {"DOCS": "success", "PANE": "success"}
     expected_results.update(dict.fromkeys(FULL_LANES, "skipped" if scope == "pane" else "success"))
+    expected_results["PORTABLE"] = "success" if scope == "all" else "skipped"
     if results != expected_results:
         raise ValueError(f"Expected lane results {expected_results}, got {results}")
 
@@ -39,6 +43,9 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
     if scope != "pane":
         expected_jobs.update({f"tests (python {version})": (MACOS_TEST_STEP, MACOS_BUILD_STEP)
                               for version in versions})
+    if scope == "all":
+        expected_jobs["tests (python 3.12)"] += (SPLIT_EVIDENCE_STEP,)
+        expected_jobs[PORTABLE_JOB] = (PORTABLE_TEST_STEP, SPLIT_EVIDENCE_STEP)
 
     # Partial reruns can leave successful shards in a prior attempt. Keep the
     # newest record of each job, even when a previous attempt had succeeded.
@@ -54,7 +61,7 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
 
 def main():
     scope, shadow = os.environ["SCOPE"], os.environ["SHADOW"]
-    results = {lane: os.environ[lane] for lane in ("DOCS", "PANE", *FULL_LANES)}
+    results = {lane: os.environ[lane] for lane in ("DOCS", "PANE", "PORTABLE", *FULL_LANES)}
     print(f"Scope: {scope} (shadow: {shadow}). Results: {results}")
     try:
         pages = json.load(sys.stdin)
