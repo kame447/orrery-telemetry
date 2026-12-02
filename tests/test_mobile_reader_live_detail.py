@@ -88,7 +88,12 @@ def test_workspace_open_detail_receives_parent_snapshot(phone):
     js("""document.querySelector('.workspace-roster [data-agent=Peer]').click();
     document.querySelector('.workspace-picker .workspace-commit').click();
     window.reader = name => document.querySelector('.workspace-card[data-name='+name+'] iframe')?.contentDocument;""")
-    wait("['SampleAgent','Peer'].every(name=>reader(name)?.querySelector('.reader-summary .reader-model')?.textContent==='Fixture A')")
+    # The model summary is rendered even while the initial pane selection is
+    # loading. Selecting a verified pane rebuilds the Reader, so wait for both
+    # initial previews before testing live updates to an already-open detail.
+    wait("""['SampleAgent','Peer'].every(name=>reader(name)?.querySelector('.reader-summary .reader-model')?.textContent==='Fixture A'
+        && reader(name).querySelector('#terminal-stop')?.hidden===false
+        && reader(name).querySelector('#terminal-stop')?.disabled===false)""")
     js("reader('SampleAgent').querySelector('.reader-summary').click()")
     detail = "reader('SampleAgent').querySelector('.reader-detail')"
     wait(detail+".hasAttribute('data-open')")
