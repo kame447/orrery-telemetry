@@ -2894,8 +2894,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
 
     sessions = _display_tmux_state()
     record_timing("tmux")
-    mail_agents, mail_instr = (agentmail_state(instruction_names=sessions)
-                              if defer_history else agentmail_state())
+    mail_agents, mail_instr = agentmail_state(instruction_names=sessions)
     registrations = _batched_registrations()
     record_timing("mail")
     # One `ps` snapshot per refresh (4.5s TTL) shared by every registered
