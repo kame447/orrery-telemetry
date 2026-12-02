@@ -88,7 +88,12 @@ def test_workspace_open_detail_receives_parent_snapshot(phone):
     js("""document.querySelector('.workspace-roster [data-agent=Peer]').click();
     document.querySelector('.workspace-picker .workspace-commit').click();
     window.reader = name => document.querySelector('.workspace-card[data-name='+name+'] iframe')?.contentDocument;""")
-    wait("['SampleAgent','Peer'].every(name=>reader(name)?.querySelector('.reader-summary .reader-model')?.textContent==='Fixture A')")
+    # The model summary is rendered even while the initial pane selection is
+    # loading. Selecting a verified pane rebuilds the Reader, so wait for both
+    # initial previews before testing live updates to an already-open detail.
+    wait("""['SampleAgent','Peer'].every(name=>reader(name)?.querySelector('.reader-summary .reader-model')?.textContent==='Fixture A'
+        && reader(name).querySelector('#terminal-stop')?.hidden===false
+        && reader(name).querySelector('#terminal-stop')?.disabled===false)""")
     js("reader('SampleAgent').querySelector('.reader-summary').click()")
     detail = "reader('SampleAgent').querySelector('.reader-detail')"
     wait(detail+".hasAttribute('data-open')")
@@ -103,3 +108,17 @@ def test_workspace_open_detail_receives_parent_snapshot(phone):
     state['snapshot']['agents'].remove(a)
     js(REFRESH)
     wait("!"+detail+".hasAttribute('data-open')")
+
+
+def test_decode_refresh_keeps_other_detail_rows_and_rejects_replacement(phone):
+    js, wait, state, a = setup(phone)
+    js("window.fixtureRow=document.querySelector('.reader-detail-row');document.querySelector('.reader-detail-close').focus()")
+    a.update(decode_tps=120, decode_avg_tps=95, decode_active=True)
+    js(REFRESH)
+    wait(row('Decode')+"==='~120 tok/s · avg 95'")
+    assert js("window.fixtureRow===document.querySelector('.reader-detail-row')")
+    assert js("document.activeElement===document.querySelector('.reader-detail-close')")
+    a.update(mail_instance_id='a'*32, mail_agent_id=1, decode_tps=999)
+    js(REFRESH)
+    wait("!"+DETAIL+".hasAttribute('data-open')")
+    assert js(DETAIL+".querySelector('[aria-label=Decode]')===null")
