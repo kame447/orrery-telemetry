@@ -48,6 +48,7 @@ from socketserver import TCPServer
 import urllib.parse
 import urllib.request
 from collections import defaultdict, deque, OrderedDict
+from collections.abc import Callable
 from concurrent.futures import Future, wait
 from urllib.parse import urlparse, parse_qs
 
@@ -82,7 +83,9 @@ if __name__ == '__main__':
 # in the tests.  Support both import roots without coupling callers to cwd.
 try:
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
+    from dashboard.display_cache import _TimedReuse
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
+    from dashboard import context_observation
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import chrome_readiness
     import codex_models
@@ -93,17 +96,21 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import harness_runtime
     import harness_helpers
     import harness_context
+    import context_observation
     import harness_activity
     import dsh_history
     import hermes_history
     import spawn_failure
     import turn_outcome
+    from display_cache import _TimedReuse
     from local_model_makers import LOCAL_MAKER_ASSETS
 
 try:
     from dashboard.providers.codex_app import CodexAppRuntimeProvider
+    from dashboard.display_observation import SessionObservation
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     from providers.codex_app import CodexAppRuntimeProvider
+    from display_observation import SessionObservation
 
 try:
     from dashboard.quotas import build_default_service as _build_quota_service
@@ -830,7 +837,7 @@ def _tmux_run(args,**kwargs):
     if consumer is None:return subprocess.run(['tmux',*args],**kwargs)
     return consumer.command(args,**kwargs)
 
-def _tmux(args: list[str]) -> str:
+def _tmux_stdout(args: list[str]) -> str | None:
     try:
         out = _tmux_run(
             args,
@@ -838,13 +845,73 @@ def _tmux(args: list[str]) -> str:
             text=True,
             timeout=5,
         )
-        return out.stdout if out.returncode == 0 else ""
+        return out.stdout if out.returncode == 0 else None
     except Exception:
-        return ""
+        return None
+
+
+def _tmux(args: list[str]) -> str:
+    return _tmux_stdout(args) or ""
+
+
+_DISPLAY_SESSION_OBSERVATION = SessionObservation()
+_DISPLAY_OBSERVATION_CONTEXT = threading.local()
+
+
+@contextlib.contextmanager
+def _display_observation_scope():
+    previous = getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False)
+    _DISPLAY_OBSERVATION_CONTEXT.active = True
+    try:
+        yield
+    finally:
+        _DISPLAY_OBSERVATION_CONTEXT.active = previous
+
+
+def _display_tmux_identity():
+    """Resolve the endpoint through the same admission as the tmux commands."""
+    try:
+        key = _tmux_consumer_key()
+        if key is None:
+            return None
+        consumer = _legacy_tmux_consumer()
+        if (consumer is None or not _consumer_matches_key(consumer, key)
+                or not _consumer_still_current(consumer)
+                or key != _tmux_consumer_key()):
+            return None
+        return key, consumer.transport.identity, consumer.transport.server_pid
+    except Exception:
+        return None
+
+
+def _observe_display_tmux() -> tuple[dict, bool]:
+    complete = True
+
+    def read(args: list[str]) -> str:
+        nonlocal complete
+        output = _tmux_stdout(args)
+        if output is None:
+            complete = False
+            return ""
+        return output
+
+    return _read_tmux_state(read), complete
+
+
+def _display_tmux_state() -> dict:
+    if not getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False):
+        return tmux_state()
+    return _DISPLAY_SESSION_OBSERVATION.read(
+        _observe_display_tmux, identity=_display_tmux_identity, fallback=tmux_state,
+    )
 
 
 def tmux_state() -> dict:
     """Batch session and active-pane metadata for the roster and its callers."""
+    return _read_tmux_state(_tmux)
+
+
+def _read_tmux_state(read: Callable[[list[str]], str]) -> dict:
     sessions: dict[str, dict] = {}
 
     fmt = SEP.join([
@@ -860,7 +927,7 @@ def tmux_state() -> dict:
         "#{" + claude_history.CONVERSATION_RESUME_OPTION + "}",
         "#{" + _CLAUDE_CONVERSATION_TOOLS_ENV + "}",
     ])
-    for line in _tmux(["list-sessions", "-F", fmt]).splitlines():
+    for line in read(["list-sessions", "-F", fmt]).splitlines():
         parts = _split_tmux_fields(line)
         if len(parts) < 3:
             continue
@@ -897,7 +964,7 @@ def tmux_state() -> dict:
             "#{pane_title}",
         ]
     )
-    for line in _tmux(["list-panes", "-a", "-F", fmt]).splitlines():
+    for line in read(["list-panes", "-a", "-F", fmt]).splitlines():
         parts = _split_tmux_fields(line, 5)
         cwd = None
         if len(parts) >= 5:
@@ -923,7 +990,7 @@ def tmux_state() -> dict:
             sessions[name]["title"] = title
 
     fmt = SEP.join(["#{client_session}", "#{client_tty}"])
-    for line in _tmux(["list-clients", "-F", fmt]).splitlines():
+    for line in read(["list-clients", "-F", fmt]).splitlines():
         parts = _split_tmux_fields(line)
         if len(parts) < 2:
             continue
@@ -1325,8 +1392,9 @@ class _DisplayReuse:
             self._generation += 1
             self._entries.clear()
 
-    def get(self, key, compute):
-        deadline = time.monotonic() + self.WAIT_LIMIT
+    def get(self, key, compute, *, deadline: float | None = None):
+        if deadline is None:
+            deadline = time.monotonic() + self.WAIT_LIMIT
         while True:
             with self._lock:
                 now = self._clock()
@@ -1398,6 +1466,37 @@ def _is_live_roster_row(row: dict) -> bool:
         and row.get("category") != "warmup"
 
 
+def _roster_response_body(reuse, history_days, scope):
+    """Keep deferred enrichment inside the display generation contract.
+
+    An answer can be invalidated after get() returns but before its lazy
+    history is ready. Never return a projection of that invalidated answer.
+    """
+    deadline = time.monotonic() + reuse.WAIT_LIMIT
+    key = ("agents", history_days)
+    while True:
+        with reuse._lock:
+            generation = reuse._generation
+        answer = reuse.get(key, lambda: _AgentsAnswer(history_days, scope == "live"), deadline=deadline)
+        with reuse._lock:
+            current = generation == reuse._generation
+        if current:
+            body = answer.body(scope, deadline=deadline)
+            with reuse._lock:
+                if generation == reuse._generation:
+                    return body
+        if time.monotonic() >= deadline:
+            raise _DisplayBusy()
+
+
+class _DeferredAgentRows(list):
+    """A roster with historical details deferred until the full view is read."""
+
+    def __init__(self, rows, complete):
+        super().__init__(rows)
+        self.complete = complete
+
+
 class _AgentsAnswer:
     """One legacy /api/agents computation, serialized at most once per scope.
 
@@ -1409,12 +1508,14 @@ class _AgentsAnswer:
     rows, not projects.
     """
 
-    def __init__(self, history_days: float | None) -> None:
-        self.payload = {
-            "ts": int(time.time()),
-            "history_days": history_days,
-            "agents": build_agents(history_days),
-        }
+    def __init__(self, history_days: float | None, live_first: bool = False) -> None:
+        defer = live_first and _INSTANCE_SCOPE is None and not GLOBAL_MODE and not FRESH_MODE
+        with _display_observation_scope():
+            self.payload = {
+                "ts": int(time.time()),
+                "history_days": history_days,
+                "agents": build_agents(history_days, defer_history=True) if defer else build_agents(history_days),
+            }
         if _INSTANCE_SCOPE is None:
             self.payload.update(scope_mode="project", project_key=_project_key() or None)
         else:
@@ -1423,9 +1524,24 @@ class _AgentsAnswer:
                 row.pop("project_key", None)
         self._lock = threading.Lock()
         self._bodies: dict[str, bytes] = {}
+        self._full_lock = threading.Lock()
 
-    def body(self, scope: str) -> bytes:
+    def body(self, scope: str, *, deadline: float | None = None) -> bytes:
         scope = "live" if scope == "live" else ""
+        # Do not hold the serialization lock while enriching historical rows:
+        # live followers can still consume the original lightweight snapshot.
+        if scope != "live" and isinstance(self.payload["agents"], _DeferredAgentRows):
+            timeout = _DisplayReuse.WAIT_LIMIT if deadline is None else max(0, deadline - time.monotonic())
+            if not self._full_lock.acquire(timeout=timeout):
+                raise _DisplayBusy()
+            try:
+                rows = self.payload["agents"]
+                if isinstance(rows, _DeferredAgentRows):
+                    completed = rows.complete()
+                    with self._lock:
+                        self.payload["agents"] = completed
+            finally:
+                self._full_lock.release()
         with self._lock:
             body = self._bodies.get(scope)
             if body is None:
@@ -1457,45 +1573,6 @@ AGENTS_REUSE_SECONDS = 4.0
 _STOPPED_BINDING_REUSE_SECONDS = 30.0
 
 
-class _TimedReuse:
-    """Short-lived answers shared across requests, dropped by `invalidate()`.
-
-    An entry is stored only if no invalidation happened since its computation
-    started, so a computation that overlapped a state change never outlives it.
-    """
-
-    def __init__(self, seconds: float, clock=time.monotonic) -> None:
-        self._seconds, self._clock = seconds, clock
-        self._lock = threading.Lock()
-        self._generation = 0
-        self._entries: dict = {}
-
-    def get(self, key):
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                return None
-            started, value = entry
-            if not 0 <= self._clock() - started < self._seconds:
-                del self._entries[key]
-                return None
-            return value
-
-    def begin(self) -> tuple[float, int]:
-        with self._lock:
-            return self._clock(), self._generation
-
-    def put(self, key, value, mark: tuple[float, int]) -> None:
-        with self._lock:
-            if mark[1] == self._generation:
-                self._entries[key] = (mark[0], value)
-
-    def invalidate(self) -> None:
-        with self._lock:
-            self._generation += 1
-            self._entries.clear()
-
-
 _AGENTS_REUSE = _DisplayReuse(AGENTS_REUSE_SECONDS)
 # /api/graph is reused the same way, for the same time.
 _GRAPH_REUSE = _DisplayReuse(AGENTS_REUSE_SECONDS)
@@ -1504,6 +1581,7 @@ _STOPPED_BINDING_REUSE = _TimedReuse(_STOPPED_BINDING_REUSE_SECONDS)
 
 def invalidate_display_reuse() -> None:
     """Forget every reused display answer; call after any state change."""
+    _DISPLAY_SESSION_OBSERVATION.invalidate()
     _AGENTS_REUSE.invalidate()
     try:
         _card_local_tmux_value.cache_clear()
@@ -1638,8 +1716,12 @@ def _mail_db_signature() -> tuple | None:
     return (DB_PATH, *parts)
 
 
-def agentmail_state() -> tuple[dict, dict]:
-    """(agents_by_name, last_instruction_by_name)。DB が無くても空で返す。"""
+def agentmail_state(*, instruction_names=None) -> tuple[dict, dict]:
+    """Return registrations and latest instructions for requested session names.
+
+    None preserves the original all-recipient query. An empty collection means
+    the consumer does not use instructions at all.
+    """
     agents: dict[str, dict] = {}
     instr: dict[str, dict] = {}
     if not os.path.exists(DB_PATH):
@@ -1652,12 +1734,28 @@ def agentmail_state() -> tuple[dict, dict]:
 
         agents.update(_mail_registrations(con))
 
+        names = None if instruction_names is None else tuple(sorted(set(instruction_names)))
+        if names == ():
+            return agents, instr
         signature = _mail_db_signature()
-        reused = _INSTRUCTION_MEMO.get(signature) if signature else None
+        cache_key = (signature, names) if signature else None
+        reused = _INSTRUCTION_MEMO.get(cache_key) if cache_key else None
         if reused is not None:
             return agents, {name: dict(value) for name, value in reused.items()}
+
+        # The roster only exposes instruction fields for observed tmux
+        # sessions, not stopped Mail-only agents. Restrict the inner aggregate
+        # as well as its output, so recipient indexes can narrow the scan.
+        # A large roster keeps a single query instead of an N+1 fallback.
+        params = names if names is not None and len(names) <= 900 else ()
+        recipient_join = (
+            "JOIN agents a2 ON a2.id = mr2.agent_id" if params else ""
+        )
+        recipient_where = (
+            "WHERE a2.name IN (" + ",".join("?" for _ in params) + ")" if params else ""
+        )
         cur.execute(
-            """
+            f"""
             SELECT a.name AS aname, m.subject, m.created_ts, m.importance,
                    sn.name AS sender
             FROM message_recipients mr
@@ -1668,20 +1766,26 @@ def agentmail_state() -> tuple[dict, dict]:
                 SELECT mr2.agent_id, MAX(m2.created_ts) mc
                 FROM message_recipients mr2
                 JOIN messages m2 ON m2.id = mr2.message_id
+                {recipient_join}
+                {recipient_where}
                 GROUP BY mr2.agent_id
             ) last ON last.agent_id = mr.agent_id AND last.mc = m.created_ts
-            """
+            """,
+            params,
         )
-        for r in cur.fetchall():
+        requested = None if names is None else set(names)
+        for r in cur:
+            if requested is not None and r["aname"] not in requested:
+                continue
             instr[r["aname"]] = {
                 "subject": r["subject"],
                 "sender": r["sender"],
                 "importance": r["importance"],
                 "ts": _iso_to_epoch(r["created_ts"]),
             }
-        if signature and _mail_db_signature() == signature:
+        if cache_key and _mail_db_signature() == signature:
             _INSTRUCTION_MEMO.clear()
-            _INSTRUCTION_MEMO[signature] = {name: dict(value) for name, value in instr.items()}
+            _INSTRUCTION_MEMO[cache_key] = {name: dict(value) for name, value in instr.items()}
     except Exception:
         pass
     finally:
@@ -2332,6 +2436,7 @@ def _instance_app_matches(runtime: dict, agent_id: int, project_key: str) -> boo
 
 
 def _card_codex_provenance(row, session, registration):
+    expected_at = None
     if session:
         launch = _card_private_mapping(Path(CODEX_LAUNCH_DIR) / f"{registration['agent_id']}.json")
         live_id = _card_session_env(row["name"], session, "AGENTSTACK_CODEX_LAUNCH_ID",
@@ -2345,7 +2450,7 @@ def _card_codex_provenance(row, session, registration):
             return {}
     provenance, error = _codex_resume_provenance(
         row["name"], registration=registration, transcript_path=row["transcript_path"])
-    return provenance if provenance and not error else {}
+    return {**provenance, "expected_at": expected_at} if provenance and not error else {}
 
 
 def _codex_saved_permission_tools(directory, name, state):
@@ -2437,6 +2542,23 @@ def _card_antigravity_permissions(plan, screen_launch, project, identity, *, sel
     if mode not in ("off", "view", "control"):
         mode = tools.screen_mode(spec) or "off"
     return {**agent_card.antigravity_tool_permissions(spec, mode), "browser_mode": browser_mode}
+
+
+def _session_context_fields(row, session, registration, provenance):
+    """Overlay provider data on the pane fields after live-history verification."""
+    if (row.get("running") is not True or not session or not registration
+            or row.get("history_binding") != "bound" or row.get("reader_phase") == "compacting"):
+        return {}
+    sid, transcript = row.get("history_session_id"), row.get("transcript_path")
+    program, created = row.get("program"), session.get("created")
+    if program in ("claude", "claude-code"):
+        return context_observation.claude_context(RUNTIME_DIR, sid, transcript, created)
+    if program in _CODEX_PROGRAMS and provenance and type(created) in (int, float):
+        expected_at = provenance.get("expected_at")
+        if type(expected_at) in (int, float) and created < expected_at <= time.time():
+            created = expected_at
+        return context_observation.codex_context(sid, transcript, created)
+    return {}
 
 
 def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, screen_launch=None, process_tree=None):
@@ -2678,6 +2800,7 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
         **({"permission_managed_launch": True} if adoption and not permission_reason else {}),
         "cwd": cwd, "model_id": model, "effort": effort, "harness_kind": kind, **effort_extra,
         "ctx_window_tokens": harness_context.window_tokens(row.get("ctx_window")) if kind else None,
+        **_session_context_fields(row, session, registration, provenance),
         **({"ctx_used": None, "ctx_window": None, "ctx_window_tokens": None} if kind == "antigravity" else {}),
         "computer_use": computer, "browser_use": browser, **observed,
         "parent_state": parent_state, "parent_agent": parent,
@@ -2756,7 +2879,7 @@ def _stalled_turn_fields(row: dict, now: float) -> dict:
 
 
 @_with_registration_batch
-def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict]:
+def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_history: bool = False) -> list[dict]:
     """Roster rows for the DECK. Live tmux sessions always appear; agents known
     only to ORRERY Mail (gone / retired) appear when their last activity falls
     within `history_days` (None = every agent ever registered)."""
@@ -2769,9 +2892,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         timings[label] += now - phase_start
         phase_start = now
 
-    sessions = tmux_state()
+    sessions = _display_tmux_state()
     record_timing("tmux")
-    mail_agents, mail_instr = agentmail_state()
+    mail_agents, mail_instr = (agentmail_state(instruction_names=sessions)
+                              if defer_history else agentmail_state())
     registrations = _batched_registrations()
     record_timing("mail")
     # One `ps` snapshot per refresh (4.5s TTL) shared by every registered
@@ -2991,7 +3115,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
     permission_browser_modes = None
     permission_browser_unavailable = {}
     record_timing("inputs")
-    for row in rows:
+    def enrich(row, *, deferred=False):
+        nonlocal claude_history_index, permission_browser_modes
         name = row["name"]
         session = sessions.get(name) if name not in unbound_panes else None
         if session is not None and name in environment:
@@ -3007,12 +3132,13 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         )
         if row.get("program") in {"claude", "claude-code"} and claude_history_index is None:
             claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR)
-        record_timing("cards")
+        if not deferred:
+            record_timing("cards")
         live_tmux = row["running"] and row["surface"] == "tmux"
         binding = pane_bindings.get(name)
         if binding is None:
             binding = _history_binding_fields(row, now=observed_now, claude_index=claude_history_index,
-                                              session_state=session, reuse_stopped=True,
+                                              session_state=session, reuse_stopped=not deferred,
                                               include_activity=live_tmux)
         if live_tmux:
             transcript_at = _transcript_active_at(row["program"], binding, observed_now)
@@ -3021,7 +3147,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                 row["last_active_rel"] = _rel(transcript_at, int(observed_now))
         binding.pop("_transcript_activity", None)
         row.update(binding)
-        record_timing("transcripts")
+        if not deferred:
+            record_timing("transcripts")
         registration = None
         if registrations is not None and project_key and row.get("project_key") == project_key:
             registered = registrations.by_project.get((project_key, name))
@@ -3035,11 +3162,17 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         row.update(_stalled_turn_fields(row, observed_now))
         row.setdefault("permission_resume_supported", False)
         row.setdefault("permission_resume_reason", _PERMISSION_UNSUPPORTED)
-        row["resume_capability"] = _resume_capability_for_row(
-            row["name"],
-            row.get("program") or "",
-            category=row.get("category") or "",
-        )
+        # A deferred answer may overlap a state change. Do not publish its
+        # historical verdict into the short-lived shared capability cache.
+        if deferred:
+            row["resume_capability"] = _resume_capability(
+                name, row.get("program") or "", category=row.get("category") or "",
+                verify_transcript=False,
+            )
+        else:
+            row["resume_capability"] = _resume_capability_for_row(
+                name, row.get("program") or "", category=row.get("category") or "",
+            )
         row.update(_claude_row_mail_fields(row, category=row.get("category") or "", session_state=session or {}))
         if row.get("mail_status") == "unavailable":
             row.update(permission_resume_supported=False,
@@ -3066,14 +3199,25 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                 reasons = dict.fromkeys(control["change_reason"] for control in controls.values() if control["change_reason"])
                 row.update(permission_resume_supported=False,
                            permission_resume_reason=" · ".join(reasons) or _PERMISSION_UNSUPPORTED)
+    def observe(row):
         signature = (
             row.get("act_state"),
             row.get("ctx_used"),
             _stable_live(row.get("live") or ""),
         )
-        row["observed_active"] = _observe_activity(
-            row["name"], signature, observed_now,
-        )
+        row["observed_active"] = _observe_activity(row["name"], signature, observed_now)
+
+    deferred_ids = set()
+    for row in rows:
+        # A historical row with no current runtime cannot become live through
+        # card enrichment. Preserve its category/name for the retired list.
+        if (defer_history and _INSTANCE_SCOPE is None and not GLOBAL_MODE and not FRESH_MODE
+                and row["category"] in {"gone", "retired"} and not row["running"]
+                and row["name"] not in sessions and row["name"] not in codex_apps):
+            deferred_ids.add(id(row))
+        else:
+            enrich(row)
+        observe(row)
         record_timing("cards")
     _prune_observed({row["name"] for row in rows})
 
@@ -3100,6 +3244,21 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         top = sorted(timings.items(), key=lambda item: item[1], reverse=True)[:4]
         logging.warning("Slow /api/agents refresh total_ms=%.0f %s", elapsed * 1000,
                         " ".join(f"{name}_ms={duration * 1000:.0f}" for name, duration in top))
+    if deferred_ids:
+        def complete():
+            # Build new rows rather than mutate a payload a live request is
+            # concurrently serializing. Historical details are display-only;
+            # mutating endpoints always revalidate their target.
+            completed = []
+            with _registration_batch():
+                for row in rows:
+                    if id(row) in deferred_ids:
+                        row = dict(row)
+                        enrich(row, deferred=True)
+                    completed.append(row)
+            return completed
+
+        return _DeferredAgentRows(rows, complete)
     return rows
 
 
@@ -3246,10 +3405,10 @@ def _cached_raw_graph(graph_data, con=None, *, compact: bool = False, lineage_on
                 return _GRAPH_CACHE["data"]
             epoch = _GRAPH_CACHE_EPOCH
             now = time.time()
-        if compact:
-            read_args["compact"] = True
         if lineage_only:
             read_args["lineage_only"] = True
+        elif compact:
+            read_args["compact"] = True
         data = graph_data.build_graph(**read_args)
         with _GRAPH_STATE_LOCK:
             if epoch == _GRAPH_CACHE_EPOCH:
@@ -3313,6 +3472,7 @@ def mobile_mail_content_payload(route,query):
 # エージェント名 -> 成果物 LOG の索引（60秒キャッシュ）。
 # LOG_*.md の frontmatter `agent:` がノード名と一致するものを成果物とみなす。
 _DELIV_CACHE: dict = {"ts": 0.0, "key": None, "map": None}
+_DELIV_REFRESH_LOCK = threading.Lock()
 _DELIV_BASE_CACHE: dict = {"cwd": None, "base": None}
 _AGENT_FM_RE = re.compile(r"^agent:\s*(.+?)\s*$", re.M)
 
@@ -3381,11 +3541,9 @@ def _deliverable_roots() -> list[str]:
     return roots
 
 
-def _deliverable_location(path: str, root: str) -> tuple[str, str]:
+def _deliverable_location(path: str, real_path: str, root: str, vault_root: str) -> tuple[str, str]:
     """Return ``(relative_path, obsidian_vault_name)`` for one result."""
-    if VAULT and not GLOBAL_MODE:
-        vault_root = os.path.realpath(VAULT)
-        real_path = os.path.realpath(path)
+    if vault_root:
         try:
             if os.path.commonpath([real_path, vault_root]) == vault_root:
                 return (
@@ -3397,59 +3555,126 @@ def _deliverable_location(path: str, root: str) -> tuple[str, str]:
     return os.path.relpath(path, root), ""
 
 
+def _deliverable_signature(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+_DELIV_FULL_SCAN_SECONDS = 600
+
+
+def _deliverable_directory_entries(root, previous, current, *, force=False):
+    """Reconcile directory names by metadata; always recheck known child dirs.
+
+    Directory mtime is not a file-content change detector. Every candidate
+    LOG file is still stat'ed separately by the caller. Periodic full scans
+    cover filesystems whose directory metadata is unreliable.
+    """
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            # Match os.walk(followlinks=False), including a directory replaced
+            # by a symlink since the last index refresh.
+            info = os.stat(directory, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            signature = _deliverable_signature(info)
+            old = previous.get(directory)
+            if not force and old is not None and old[0] == signature:
+                _, dirs, files = old
+                current[directory] = old
+            else:
+                dirs, files = [], []
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            dirs.append(entry.path)
+                        elif entry.name.startswith("LOG_") and entry.name.endswith(".md"):
+                            files.append(entry.name)
+                # Do not reuse an enumeration concurrent with a rename/write.
+                # The next refresh retries even if no further changes occur.
+                if _deliverable_signature(os.stat(directory, follow_symlinks=False)) == signature:
+                    current[directory] = (signature, tuple(dirs), tuple(files))
+            yield directory, files
+            pending.extend(reversed(dirs))
+        except OSError:
+            # A vanished or inaccessible directory is absent from this index;
+            # do not retain a stale subtree or a failed listing.
+            continue
+
+
 def _deliverables_index() -> dict:
-    """{agent_name: [{title, rel, mtime}, ...]} を返す（mtime 降順）。
+    """Refresh the index once per TTL, re-reading only changed LOG files.
 
-    走査対象は ``AGENTSTACK_DELIVERABLE_ROOTS``、未設定なら project の
-    ``logs/``。frontmatter 先頭付近のみ読むので軽量。"""
-    now = time.time()
-    roots = _deliverable_roots()
-    cache_key = (tuple(roots), os.path.realpath(VAULT) if VAULT else "")
-    cached = _DELIV_CACHE["map"]
-    if (cached is not None and _DELIV_CACHE.get("key") == cache_key
-            and now - _DELIV_CACHE["ts"] < 60):
-        return cached
+    Re-enumerate changed directories, re-stat all known LOG candidates, and
+    periodically reconcile the complete tree. Removal, rename, symlink changes
+    and scope changes must not be hidden by an unchanged file cache.
+    """
+    with _DELIV_REFRESH_LOCK:
+        now = time.time()
+        roots = _deliverable_roots()
+        vault_root = os.path.realpath(VAULT) if VAULT and not GLOBAL_MODE else ""
+        cache_key = (tuple(roots), vault_root, GLOBAL_MODE)
+        cached = _DELIV_CACHE["map"]
+        same_scope = _DELIV_CACHE.get("key") == cache_key
+        if cached is not None and same_scope and 0 <= now - _DELIV_CACHE["ts"] < 60:
+            return cached
 
-    idx: dict[str, list] = {}
-    seen_files: set[str] = set()
-    for root in roots:
-        for dp, _dn, fns in os.walk(root):
-            for fn in fns:
-                if not (fn.startswith("LOG_") and fn.endswith(".md")):
-                    continue
-                fp = os.path.join(dp, fn)
-                real_fp = os.path.realpath(fp)
-                if GLOBAL_MODE and not _is_within_root(real_fp, root):
-                    continue
-                if real_fp in seen_files:
-                    continue
-                seen_files.add(real_fp)
-                try:
-                    with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
-                        head = fh.read(800)  # frontmatter のみで十分
-                except OSError:
-                    continue
-                m = _AGENT_FM_RE.search(head)
-                if not m:
-                    continue
-                ag = m.group(1).strip().strip('"').strip("'")
-                if not ag:
-                    continue
-                try:
-                    mt = int(os.path.getmtime(fp))
-                except OSError:
-                    mt = 0
-                rel, vault_name = _deliverable_location(fp, root)
-                idx.setdefault(ag, []).append(
-                    {"title": fn[:-3],
-                     "rel": rel,
-                     "vault": vault_name,
-                     "mtime": mt}
-                )
-    for v in idx.values():
-        v.sort(key=lambda x: -x["mtime"])
-    _DELIV_CACHE.update(ts=now, key=cache_key, map=idx)
-    return idx
+        previous = _DELIV_CACHE.get("files", {}) if same_scope else {}
+        previous_dirs = _DELIV_CACHE.get("directories", {}) if same_scope else {}
+        last_full_scan = _DELIV_CACHE.get("full_scan_ts", 0.0)
+        force_scan = not same_scope or not 0 <= now - last_full_scan < _DELIV_FULL_SCAN_SECONDS
+        current = {}
+        current_dirs = {}
+        idx: dict[str, list] = {}
+        seen_files: set[str] = set()
+        for root in roots:
+            for dp, fns in _deliverable_directory_entries(
+                root, previous_dirs, current_dirs, force=force_scan
+            ):
+                for fn in fns:
+                    fp = os.path.join(dp, fn)
+                    real_fp = os.path.realpath(fp)
+                    if GLOBAL_MODE and not _is_within_root(real_fp, root):
+                        continue
+                    if real_fp in seen_files:
+                        continue
+                    seen_files.add(real_fp)
+                    try:
+                        info = os.stat(fp)
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        signature = _deliverable_signature(info)
+                        old = previous.get(real_fp)
+                        if old is not None and old[0] == signature:
+                            ag = old[1]
+                        else:
+                            with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
+                                head = fh.read(800)
+                                # A concurrently changed file is not a reusable
+                                # observation. A subsequent refresh retries it.
+                                observed = _deliverable_signature(os.fstat(fh.fileno()))
+                            if observed != signature or _deliverable_signature(os.stat(fp)) != signature:
+                                continue
+                            m = _AGENT_FM_RE.search(head)
+                            ag = m.group(1).strip().strip('"').strip("'") if m else ""
+                    except OSError:
+                        continue
+                    current[real_fp] = (signature, ag)
+                    if not ag:
+                        continue
+                    rel, vault_name = _deliverable_location(fp, real_fp, root, vault_root)
+                    idx.setdefault(ag, []).append(
+                        {"title": fn[:-3], "rel": rel, "vault": vault_name,
+                         "mtime": int(info.st_mtime)}
+                    )
+        for v in idx.values():
+            v.sort(key=lambda x: -x["mtime"])
+        _DELIV_CACHE.update(ts=now, key=cache_key, map=idx, files=current,
+                            directories=current_dirs,
+                            full_scan_ts=now if force_scan else last_full_scan)
+        return idx
 
 
 # --------------------------------------------------------------------------- #
@@ -3663,7 +3888,7 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
     can reuse the tmux/process snapshot it was decided from."""
     mx = max((n["last_active"] for n in nodes if n["last_active"]), default=0)
     win = days * 86400
-    sessions = tmux_state()  # name -> {attached, cmd, title, activity, ...}
+    sessions = _display_tmux_state()  # name -> {attached, cmd, title, activity, ...}
     codex_apps = _codex_app_runtimes()
     programs = {n["name"]: (n.get("program") or "") for n in nodes}
     process_tree = (
@@ -3709,14 +3934,15 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
 def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only: bool = False) -> dict:
     """Graph projections omit the full payload's per-node enrichment."""
     try:
-        if spawn_only:
-            payload = {"nodes": [], "edges": [], "spawn_only": True,
-                       **graph_spawn_payload(days, show_all)}
-        elif topology_only:
-            payload = {"nodes": [], "topology_only": True,
-                       **graph_spawn_payload(days, show_all, include_communication=True)}
-        else:
-            payload = graph_payload(days, show_all)
+        with _display_observation_scope():
+            if spawn_only:
+                payload = {"nodes": [], "edges": [], "spawn_only": True,
+                           **graph_spawn_payload(days, show_all)}
+            elif topology_only:
+                payload = {"nodes": [], "topology_only": True,
+                           **graph_spawn_payload(days, show_all, include_communication=True)}
+            else:
+                payload = graph_payload(days, show_all)
     except _GraphMailScopeUnavailable:
         raise
     except Exception as e:  # noqa: BLE001
@@ -3738,7 +3964,7 @@ def graph_spawn_payload(days: float, show_all: bool, *, include_communication: b
     The cockpit polls this every 6 s. It never needed the per-row resume
     capability, Mail fields or runtime reads of the full payload, which cost
     one or two SQLite connections per row (AUDIT 2026-10-01)."""
-    g = _raw_graph(compact=True, lineage_only=not include_communication)
+    g = _raw_graph(compact=True) if include_communication else _raw_graph(lineage_only=True)
     nodes = g.get("nodes", [])
     if show_all:
         keep = {n["name"] for n in nodes}
@@ -3771,6 +3997,27 @@ def graph_payload(days: float, show_all: bool) -> dict:
         }
     keep, mx, sessions, codex_apps, process_tree = _graph_keep(nodes, days, show_all)
     now_real = int(time.time())
+    claude_index = None
+
+    def bound_context(name, program, session):
+        nonlocal claude_index
+        registration = _resume_registration(name, {program})
+        if registration is None:
+            return {}
+        if program in {"claude", "claude-code"} and claude_index is None:
+            claude_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR)
+        row = {"name": name, "program": program, "running": True, "created": session.get("created")}
+        if _INSTANCE_SCOPE is not None:
+            binding = _instance_pane_binding(row, session, registration["agent_id"],
+                                             now=now_real, claude_index=claude_index)
+        else:
+            binding = _history_binding_fields(row, now=now_real, claude_index=claude_index,
+                                              session_state=session)
+        if not binding or binding.get("history_binding") != "bound":
+            return {}
+        row.update(binding)
+        provenance = _card_codex_provenance(row, session, registration) if program in _CODEX_PROGRAMS else {}
+        return _session_context_fields(row, session, registration, provenance)
 
     def live(name: str, program: str | None = None) -> dict:
         s = sessions.get(name)
@@ -3801,12 +4048,19 @@ def graph_payload(days: float, show_all: bool) -> dict:
         sig = max(0.0, min(1.0, 1.0 - delta / 480.0))
         # graph ノードは全て ORRERY Mail 登録済。present だが claude 非稼働
         # = exit 済でセッションだけ残った husk → idle ではなく finished
-        # HP(ctx 残量) + 動作状態は running のみ取得（capture-pane 抑制）
+        # HP(ctx 残量) + 動作状態は running のみ取得
         rt = (
             (_native_context_runtime(name, s.get("created"), s.get("session_id"), program)
              if program in harness_runtime.HARNESSES
              else _agent_runtime(name, s.get("created"), s.get("session_id")))
             if running else {}
+        )
+        provider = agent_card.HARNESS_KIND.get(program)
+        phase = rt.get("_reader_compaction")
+        context = (
+            bound_context(name, program, s)
+            if running and provider in {"claude", "codex"} and (not phase or phase[0] != provider)
+            else {}
         )
         return {
             "present": True,
@@ -3816,10 +4070,10 @@ def graph_payload(days: float, show_all: bool) -> dict:
             "state": ("unknown" if program in harness_runtime.HARNESSES and agent_alive is None
                       else "run" if running else "finished"),
             "sig": round(sig, 3) if running else 0.0,
-            "ctx_used": rt.get("ctx_used"),
+            "ctx_used": context.get("ctx_used", rt.get("ctx_used")),
             "act_state": rt.get("act_state"),
             "provider_stall": _provider_stall_view(name, s) if running else None,
-            "ctx_window": rt.get("ctx_window"),  # ペイン直読み（権威）
+            "ctx_window": context.get("ctx_window", rt.get("ctx_window")),
             "work_disp": rt.get("work_disp"),    # work 中の経過（live）
             "work_secs": rt.get("work_secs"),
             "last_disp": rt.get("last_disp"),    # wait 中の直前ターン尺
@@ -3842,7 +4096,7 @@ def graph_payload(days: float, show_all: bool) -> dict:
          "lifecycle": persistent_profiles.get(n["name"], {}).get("lifecycle", "unknown"),
          "interaction": persistent_profiles.get(n["name"], {}).get("interaction", "unknown"),
          **(lv := live(n["name"], n.get("program"))),
-         # 窓: running はペイン直読み(権威)、不在はモデル文字列で補完
+         # 窓: 稼働中のセッションを優先し、モデル文字列で補完
          "ctx_window": (lv.get("ctx_window") if n.get("program") in harness_runtime.HARNESSES
                         else lv.get("ctx_window") or _ctx_window(n.get("model"))),
          # モデル: pane 由来を優先 (warm pool claim で DB が乖離するケース)
@@ -9582,8 +9836,9 @@ def apply_effort_change(session: str, value, expected=None) -> dict:
     row = lookup_agent(session)
     if not row:
         return {"ok": False, "error": "agent not found", "error_code": "effort_not_live"}
-    if (expected is not None and row.get("session_action_revision") != expected):
-        return {"ok": False, "error": "The agent changed. Refresh to continue"}
+    if row.get("running") is not True or row.get("program") != "dsh":
+        return {"ok": False, "error_code": "effort_not_live",
+                "error": "Only a running dsh agent can change effort"}
     state = _card_private_mapping(Path(RUNTIME_DIR) / "child-agents" / f"{session}.json")
     if (state.get("agent_name") != session or state.get("program") != "dsh"
             or state.get("launch_origin") != "child"):
@@ -9626,6 +9881,10 @@ def apply_effort_change(session: str, value, expected=None) -> dict:
         revision = int(previous.get("revision", 0)) + 1
     except (OSError, ValueError, TypeError, RecursionError):
         revision = 1
+    # The roster's revision is derived from the pane and process incarnation.
+    # Recompute it on the current launch after reading the effort records.
+    if not _expected_action_launch(session, expected, row["program"]):
+        return {"ok": False, "error": "The agent changed. Refresh to continue"}
     try:
         written = _write_effort_state(directory, value, revision)
     except OSError:
@@ -13401,10 +13660,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _display_answer(self, reuse, key, compute):
+    def _display_answer(self, reuse, key, compute, *, project=None):
         """Get a display result, or send 503 if a cold follower waits too long."""
         try:
-            return reuse.get(key, compute)
+            return project() if project is not None else reuse.get(key, compute)
         except _DisplayBusy:
             body = b'{"error":"busy","retry":true}'
             self.send_response(503)
@@ -13591,12 +13850,14 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(urlparse(self.path).query)
             history_days = _parse_history_days((q.get("days") or [""])[0])
             scope = (q.get("scope") or [""])[0]
-            # Every scope shares the one roster computation for this window;
-            # only the answer written from it differs.
-            answer = self._display_answer(_AGENTS_REUSE, ("agents", history_days),
-                                          lambda: _AgentsAnswer(history_days))
-            if answer is not None:
-                self._send(200, answer.body(scope), "application/json; charset=utf-8")
+            # Every scope shares one roster observation for this window.
+            # A live-first request can defer historical card details.
+            body = self._display_answer(
+                _AGENTS_REUSE, ("agents", history_days), None,
+                project=lambda: _roster_response_body(_AGENTS_REUSE, history_days, scope),
+            )
+            if body is not None:
+                self._send(200, body, "application/json; charset=utf-8")
         elif _HISTORY_BINDING_PATH.fullmatch(path):
             # One agent's conversation binding for the cockpit's History
             # reader: the live roster's verdict without the roster (API 36).

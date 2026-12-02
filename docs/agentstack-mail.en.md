@@ -189,6 +189,8 @@ or the operator's — finds that runner; if the port is still closed it reports
 so **without waiting** and releases the lifecycle lock (a sweep that held the
 lock for a full grace would refuse an operator's `stop` with "another lifecycle
 action is active"), and if the port is open it waits the health grace only.
+For an existing managed legacy runner, a failing `start` or `status` reports
+a short classification of the last probe, such as `timeout` or `HTTP 503`.
 Only a runner that has exited loses its pidfile, and the message says that it
 exited. Where launchd supervises the server directly the controller never
 killed the runner, so that path is unchanged apart from sharing the same
@@ -297,8 +299,11 @@ timestamps.
 ## Archive commit latency and startup repair
 
 Archive-writing tools durably update SQLite and write their audit files before
-returning. The Git commit for those files is queued asynchronously by default,
-so Git history construction is not part of request latency. Set
+returning. The Git commit for those files is queued asynchronously by default.
+If the 100-entry queue fills, the same worker drains the excess commit
+requests from memory in arrival order. Asynchronous requests still return
+after enqueueing, and the excess can grow while demand exceeds Git throughput.
+Set
 `AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC=false` to restore the old synchronous
 behavior; this kill switch remains available if a deployment observes queue or
 commit failures.

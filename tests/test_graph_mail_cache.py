@@ -40,9 +40,10 @@ def mail(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_GRAPH_CACHE", {"ts": 0, "data": None, "mail": None})
     builds = []
 
-    def build(**_):
+    def build(*, lineage_only=False, **_):
         builds.append(time.time())
-        return {"nodes": [], "edges": [], "spawn": [], "n": len(builds)}
+        return {"nodes": [], "edges": [], "spawn": [], "n": len(builds),
+                "lineage_only": lineage_only}
 
     monkeypatch.setattr(graph_data, "build_graph", build)
 
@@ -70,6 +71,22 @@ def test_without_new_mail_the_eight_second_cache_stays(mail):
     assert len(builds) == 1
 
 
+def test_full_graph_can_satisfy_a_lineage_read_but_not_the_reverse(mail):
+    builds, write = mail
+    lineage = server._raw_graph(lineage_only=True)
+    assert lineage["lineage_only"] is True
+    assert server._raw_graph(lineage_only=True) is lineage
+    full = server._raw_graph()
+    assert full["lineage_only"] is False
+    assert server._raw_graph(lineage_only=True) is full
+    assert len(builds) == 2
+
+    write("INSERT INTO messages VALUES (2, 'new')")
+    assert server._raw_graph(lineage_only=True)["lineage_only"] is True
+    assert server._raw_graph()["lineage_only"] is False
+    assert len(builds) == 4
+
+
 def test_recipients_written_after_the_message_rebuild_again(mail):
     builds, write = mail
     write("INSERT INTO messages VALUES (2, 'b')")
@@ -82,7 +99,7 @@ def test_recipients_written_after_the_message_rebuild_again(mail):
 def test_a_message_arriving_during_the_build_rebuilds_on_the_next_request(mail, monkeypatch):
     builds, write = mail
 
-    def build(**_):
+    def build():
         builds.append(1)
         if len(builds) == 1:
             write("INSERT INTO messages VALUES (2, 'b')")
@@ -98,7 +115,7 @@ def test_concurrent_requests_after_new_mail_build_once(mail, monkeypatch):
     builds, write = mail
     server._raw_graph()
 
-    def slow(**_):
+    def slow():
         builds.append(1)
         time.sleep(0.2)
         return {"n": len(builds)}
@@ -214,7 +231,7 @@ def test_display_invalidation_does_not_republish_inflight_raw_graph(mail, monkey
     started, release = threading.Event(), threading.Event()
     answers = []
 
-    def build(**_):
+    def build():
         builds.append(1)
         n = len(builds)
         if n == 1:
@@ -245,8 +262,8 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
     builds, _ = mail
     lineage = [{"source": "Parent", "target": "Child", "type": "spawn"}]
 
-    def build(**_):
-        builds.append(1)
+    def build(*, compact=False, lineage_only=False):
+        builds.append((compact, lineage_only))
         return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
                 "edges": [], "spawn": list(lineage)}
 
@@ -264,12 +281,12 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
 
         assert fetch("spawn_only") == lineage
         assert fetch("topology_only") == lineage
-        assert len(builds) == 2
+        assert builds == [(False, True), (True, False)]
         lineage.clear()
         server.invalidate_display_reuse()
-        assert fetch("spawn_only") == []
         assert fetch("topology_only") == []
-        assert len(builds) == 4
+        assert fetch("spawn_only") == []
+        assert builds == [(False, True), (True, False), (True, False)]
     finally:
         http.shutdown()
         http.server_close()
@@ -354,7 +371,7 @@ def test_waiter_queued_before_invalidation_builds_current_graph(mail, monkeypatc
         def __exit__(self, *args):
             lock.release()
 
-    def build(**_):
+    def build():
         builds.append(1)
         n = len(builds)
         if n == 1:
@@ -449,14 +466,14 @@ def test_demo_wal_change_invalidates_real_http_graph_reuse(mail, monkeypatch, tm
             assert not data.get("degraded"), data
             return data["spawn"]
 
-        assert fetch("spawn_only") == [edge]
         assert fetch("topology_only") == [edge]
-        assert len(builds) == 2
+        assert fetch("spawn_only") == [edge]
+        assert len(builds) == 1
         lineage.clear()
         (tmp_path / "mail" / "storage.sqlite3-wal").write_bytes(b"new")
-        assert fetch("spawn_only") == []
         assert fetch("topology_only") == []
-        assert len(builds) == 4
+        assert fetch("spawn_only") == []
+        assert len(builds) == 2
     finally:
         http.shutdown()
         http.server_close()
@@ -526,16 +543,17 @@ def test_compact_cache_cannot_supply_full_graph_but_full_can_supply_compact(mail
     assert not server._raw_graph(compact=True)["compact"]
     assert calls == [True, False]
 
+
 def test_lineage_cache_upgrades_without_discarding_detailed_results(mail, monkeypatch):
     calls = []
     def build(*, compact=False, lineage_only=False):
         calls.append((compact, lineage_only))
         return {"nodes": [], "edges": [], "spawn": [], "projection": (compact, lineage_only)}
     monkeypatch.setattr(graph_data, "build_graph", build)
-    assert server._raw_graph(lineage_only=True)["projection"] == (True, True)
-    assert server._raw_graph(lineage_only=True)["projection"] == (True, True)
+    assert server._raw_graph(lineage_only=True)["projection"] == (False, True)
+    assert server._raw_graph(lineage_only=True)["projection"] == (False, True)
     assert server._raw_graph(compact=True)["projection"] == (True, False)
     assert server._raw_graph(lineage_only=True)["projection"] == (True, False)
     assert server._raw_graph()["projection"] == (False, False)
     assert server._raw_graph(lineage_only=True)["projection"] == (False, False)
-    assert calls == [(True, True), (True, False), (False, False)]
+    assert calls == [(False, True), (True, False), (False, False)]

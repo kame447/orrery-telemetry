@@ -868,10 +868,10 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
             "retired_at" if _has_column(con, "agents", "retired_at")
             else "NULL AS retired_at"
         )
-        detail_columns = "NULL AS model, program, NULL AS task_description" if compact else "model, program, task_description"
+        details = "NULL AS model, NULL AS task_description" if compact else "model, task_description"
         cur.execute(
             f"""
-            SELECT id, name, {detail_columns},
+            SELECT id, name, program, {details},
                    {retired_select}, last_active_ts, inception_ts
             FROM agents
             WHERE project_id = ?

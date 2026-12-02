@@ -35,6 +35,13 @@ def test_served_dashboard_generation_is_supported_by_both_readonly_modes():
 
 @pytest.fixture
 def isolated_roster(monkeypatch, tmp_path):
+    # Display requests can verify a tmux endpoint before reading the inventory.
+    # Keep that probe in the fixture, even when the developer has tmux running.
+    tmux_dir = tmp_path / "tmux"
+    tmux_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmux_dir))
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
     database = tmp_path / "mail.sqlite3"
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     recent = now.strftime("%Y-%m-%d %H:%M:%S")

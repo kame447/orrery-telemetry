@@ -256,24 +256,45 @@ def test_collector_preserves_events_and_rejects_extra_fields(tmp_path, extra):
             process.terminate(); process.communicate(timeout=5)
 
 
-def test_real_inline_state_helper_is_counted_without_changing_return(tmp_path):
+@pytest.mark.parametrize('agent, message_id, exit_code, decision', [
+    ('MeasureSuccess', '36', 1, 'success'),
+    ('MeasureDue', '1', 0, 'eligible'),
+])
+def test_real_inline_state_helper_is_counted_without_changing_return(
+        tmp_path, agent, message_id, exit_code, decision):
     root = tmp_path / 'seed'
     m.seed_fixture(root, epoch=int(time.time()), target_bytes=0)
     source = (ROOT / 'hooks/watch_agent_mail_signals.sh').read_text()
-    start = source.index("import json, sys, time\n", source.index('state_should_attempt()'))
-    block = source[start:source.index('\nPY\n', start)]
-    result = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), 'instrument-python',
-        '--root', str(root), '--phase', 'first', '--python', sys.executable, '--', '-',
-        str(root / 'runtime/notify-state.json'), 'MeasureSuccess', '36', '30'],
-        input=block, text=True, capture_output=True, timeout=5)
-    assert result.returncode == 1, result.stderr
-    begin, output = [json.loads(line) for line in (root / 'io-first.jsonl').read_text().splitlines()]
+    start = source.index('state_should_attempt() {\n')
+    end = source.index('\n}\n', start) + 2
+    function = source[start:end]
+    # Execute only this function, with the actual checkout's argument layout.
+    # Route its Python invocation through the isolated probe, not the watcher.
+    wrapper = """measure_python=$1
+measure_script=$2
+measure_root=$3
+STATE_FILE="$measure_root/runtime/notify-state.json"
+RETRY_COOLDOWN=30
+python3() {
+    "$measure_python" -I -B "$measure_script" instrument-python \
+        --root "$measure_root" --phase first --python "$measure_python" -- "$@"
+}
+"""
+    signal_file = root / 'signals/projects/probe/agents' / agent / f'{message_id}.signal'
+    result = subprocess.run(['/bin/bash', '-c',
+        wrapper + function + '\nstate_should_attempt "$4" "$5" "$6"\n',
+        'notice-probe', sys.executable, str(SCRIPT), str(root), agent,
+        message_id, str(signal_file)], text=True, capture_output=True, timeout=5)
+    assert result.returncode == exit_code, result.stderr
+    trace = root / 'io-first.jsonl'
+    begin, output = [json.loads(line) for line in trace.read_text().splitlines()]
     assert begin['event'] == 'observation_started'
     assert begin['observation_id'] == output['observation_id']
     assert begin['operation'] == output['event'] == 'state_check'
-    assert output['decision'] == 'success'
+    assert output['exit_code'] == exit_code and output['decision'] == decision
     assert output['state_read_calls'] == 1 and output['state_read_bytes'] > 0
-    assert 'MeasureSuccess' not in (root / 'io-first.jsonl').read_text()
+    assert output['state_write_calls'] == output['state_write_bytes'] == 0
+    assert agent not in trace.read_text()
 
 
 def test_interrupted_inline_probe_remains_unfinished_after_phase_end(tmp_path):
@@ -295,6 +316,8 @@ def test_interrupted_inline_probe_remains_unfinished_after_phase_end(tmp_path):
                 break
             time.sleep(.01)
         assert process.poll() is None and 'observation_started' in trace.read_text()
+        assert json.loads(trace.read_text().splitlines()[0])['event'] == 'phase_begin'
+        assert json.loads(trace.read_text().splitlines()[1])['operation'] == 'state_check'
         m.append_probe(root, 'next', dict(event='phase_end', at_ns=time.monotonic_ns()))
         active = m.io_summary(root, 'next')
         assert not active['complete'] and active['observations_unfinished'] == 1
