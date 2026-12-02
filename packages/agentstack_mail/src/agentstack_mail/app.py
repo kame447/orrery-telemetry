@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
-from typing import Any, AsyncContextManager, Callable, Optional, Protocol, cast
+from typing import Annotated, Any, AsyncContextManager, Callable, Optional, Protocol, cast
 from urllib.parse import parse_qsl
 import uuid
 
@@ -37,9 +37,11 @@ import anyio
 from fastmcp import Context, FastMCP
 from git import Repo
 from git.exc import InvalidGitRepositoryError, NoSuchPathError
+from pydantic import Field
 from sqlalchemy import asc as _sa_asc, bindparam, delete as _sa_delete, desc as _sa_desc, func, or_ as _sa_or, select as _sa_select, text, update as _sa_update
 from sqlalchemy.exc import IntegrityError, NoResultFound, OperationalError, TimeoutError as SATimeoutError
 from sqlalchemy.orm import aliased
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import rich_logger
 from .authorization import (
@@ -50,7 +52,8 @@ from .authorization import (
 )
 from .boundary import CompatibilityFastMCP
 from .config import Settings, get_settings
-from .contract import SERVICE_IDENTITY
+from .contract import OPTIONAL_SCOPE_ARGUMENTS, SCOPE_ARGUMENT_DESCRIPTION, SERVICE_IDENTITY
+from .single_scope import InstanceScope, ScopeError, SINGLE_SCOPE_KEY, read_instance_scope
 from .model_normalize import display_model, normalize_model
 from .db import (
     dispose_database_for_shutdown,
@@ -62,6 +65,7 @@ from .db import (
     stop_query_tracking,
 )
 from .guard import install_guard as install_guard_script, uninstall_guard as uninstall_guard_script
+from .enrollment import EnrollmentControlServer
 from .models import (
     Agent,
     AgentLink,
@@ -108,6 +112,7 @@ except Exception:  # pragma: no cover - optional dependency fallback
     PathSpec = None
 
 logger = logging.getLogger(__name__)
+PublishedScopeArgument = Annotated[Optional[str], Field(description=SCOPE_ARGUMENT_DESCRIPTION)]
 
 
 async def complete_system_user(
@@ -482,6 +487,12 @@ def _instrument_tool(
             result = None
             error = None
             try:
+                scope_argument = OPTIONAL_SCOPE_ARGUMENTS.get(tool_name)
+                if scope_argument is not None:
+                    supplied = bound.arguments.get(scope_argument)
+                    if supplied is None or not supplied.strip():
+                        if await _current_instance_scope() is None:
+                            raise _migration_required(scope_argument)
                 try:
                     result = await func(*args, **kwargs)
                 except OSError as exc:
@@ -819,6 +830,11 @@ def _lifespan_factory(settings: Settings) -> Callable[[FastMCP], AsyncContextMan
                 },
             )
         await ensure_schema(settings)
+        enrollment_control: EnrollmentControlServer | None = None
+        management_socket = getattr(settings, "management_socket_path", "").strip()
+        if management_socket:
+            enrollment_control = EnrollmentControlServer(Path(management_socket))
+            await enrollment_control.start()
         try:
             yield
         finally:
@@ -827,6 +843,8 @@ def _lifespan_factory(settings: Settings) -> Callable[[FastMCP], AsyncContextMan
             # that the scope cancels directly, so use the matching AnyIO
             # shield and finish aiosqlite worker shutdown before loop close.
             with anyio.CancelScope(shield=True):
+                if enrollment_control is not None:
+                    await enrollment_control.close()
                 await shutdown_commit_queue()
                 await dispose_database_for_shutdown()
                 with suppress(BaseException):
@@ -870,19 +888,24 @@ def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
-def _naive_utc(dt: Optional[datetime] = None) -> datetime:
-    """Return a naive UTC datetime for SQLite comparisons.
+def _legacy_timestamp_text(dt: Any, *, separator: str = " ") -> str:
+    """Keep legacy offset-free API text while storage uses aware datetimes."""
+    if isinstance(dt, str):
+        return dt
+    normalized = _ensure_utc(dt)
+    if normalized is None:
+        return str(dt)
+    return normalized.replace(tzinfo=None).isoformat(sep=separator)
 
-    SQLite stores datetimes without timezone info. When comparing Python
-    datetime objects with SQLite DATETIME columns via SQLAlchemy, both must
-    be naive to avoid 'can't compare offset-naive and offset-aware datetimes'.
-    """
+
+def _aware_utc(dt: Optional[datetime] = None) -> datetime:
+    """Return an aware UTC datetime, using the current time by default."""
     if dt is None:
-        dt = datetime.now(timezone.utc)
-    if dt.tzinfo is not None:
-        # Convert to UTC first, then strip timezone
-        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
+        return datetime.now(timezone.utc)
+    normalized = _ensure_utc(dt)
+    if normalized is None:  # pragma: no cover - guarded by the argument type
+        raise ValueError("datetime is required")
+    return normalized
 
 
 def _max_datetime(*timestamps: Optional[datetime]) -> Optional[datetime]:
@@ -1927,10 +1950,13 @@ def _render_commit_panel(
         return None
 
 def _project_to_dict(project: Project) -> dict[str, Any]:
+    # An explicit historical human key can still select a legacy origin.
+    # The public instance key names the whole instance without that restriction.
+    human_key = SINGLE_SCOPE_KEY if getattr(project, "_instance_scope", None) is not None else project.human_key
     d: dict[str, Any] = {
         "id": project.id,
         "slug": project.slug,
-        "human_key": project.human_key,
+        "human_key": human_key,
         "created_at": _iso(project.created_at),
     }
     if getattr(project, "archived_at", None) is not None:
@@ -2407,8 +2433,52 @@ def _resolve_project_identity(human_key: str) -> dict[str, Any]:
         pass
     return payload
 
-async def _ensure_project(human_key: str) -> Project:
+
+def _migration_required(argument: str) -> ToolExecutionError:
+    return ToolExecutionError(
+        "MIGRATION_REQUIRED",
+        f"MIGRATION_REQUIRED: {argument} is required in project mode. "
+        "Pass the shared project key from your managed instructions.",
+    )
+
+
+async def _current_instance_scope() -> InstanceScope | None:
     await ensure_schema()
+    async with get_session() as session:
+        try:
+            return await read_instance_scope(session)
+        except ScopeError as exc:
+            raise ToolExecutionError(exc.code, f"{exc.code}: {exc}", recoverable=False) from exc
+
+
+def _origin_agents(scope: InstanceScope, key: str | None) -> dict[str, int] | None:
+    try:
+        return scope.agent_ids_for(key)
+    except ScopeError as exc:
+        raise ToolExecutionError(exc.code, f"{exc.code}: {exc}") from exc
+
+
+def _select_instance_project(scope: InstanceScope, key: str | None) -> Project:
+    origin = _origin_agents(scope, key)
+    # The ORM row is detached and local to this lookup. Origin data is not
+    # a column and must travel with this reference, not with every project ID.
+    project = Project.model_validate(scope.project)
+    project.__dict__["_instance_scope"] = scope
+    project.__dict__["_origin_agents"] = origin
+    return project
+
+
+async def _ensure_project(human_key: str | None, *, require_absolute: bool = False) -> Project:
+    scope = await _current_instance_scope()
+    if scope is not None:
+        return _select_instance_project(scope, human_key)
+    if not human_key or not human_key.strip():
+        raise _migration_required("human_key")
+    if require_absolute and not Path(human_key).is_absolute():
+        raise ValueError(
+            f"human_key must be an absolute directory path, got: '{human_key}'. "
+            "Use the agent's working directory path."
+        )
     # Resolve symlinks to canonical path so /dp/ntm and /data/projects/ntm
     # resolve to the same project identity
     human_key = str(Path(human_key).resolve())
@@ -2497,9 +2567,13 @@ async def _list_project_agents(project: Project, limit: int = 10) -> list[str]:
         return [row[0] for row in result.all()]
 
 
-async def _get_project_by_identifier(identifier: str) -> Project:
+async def _get_project_by_identifier(identifier: str | None) -> Project:
     """Get project by identifier with helpful error messages and suggestions."""
-    await ensure_schema()
+    scope = await _current_instance_scope()
+    if scope is not None:
+        return _select_instance_project(scope, identifier)
+    if identifier is None:
+        raise _migration_required("project_key")
 
     # Validate input
     if not identifier or not identifier.strip():
@@ -2927,7 +3001,6 @@ async def refresh_project_sibling_suggestions(*, max_pairs: int = _PROJECT_SIBLI
             existing_map[pair] = suggestion
 
         now = datetime.now(timezone.utc)
-        naive_now = _naive_utc(now)
         to_evaluate: list[tuple[Project, Project, ProjectSiblingSuggestion | None]] = []
         for idx, project_a in enumerate(projects):
             if project_a.id is None:
@@ -2991,7 +3064,7 @@ async def refresh_project_sibling_suggestions(*, max_pairs: int = _PROJECT_SIBLI
                 # Preserve user decisions
                 if record.status not in {"confirmed", "dismissed"}:
                     record.status = "suggested"
-            record.evaluated_ts = naive_now
+            record.evaluated_ts = now
             updated = True
 
         if updated:
@@ -3025,7 +3098,7 @@ async def get_project_sibling_data() -> dict[int, dict[str, list[dict[str, Any]]
                 "score": float(row[3] or 0.0),
                 "status": row[4],
                 "rationale": row[5] or "",
-                "evaluated_ts": str(row[6]) if row[6] else None,
+                "evaluated_ts": _legacy_timestamp_text(row[6]) if row[6] else None,
             }
             a_info = {"id": a_id, "slug": row[7], "human_key": row[8]}
             b_info = {"id": b_id, "slug": row[9], "human_key": row[10]}
@@ -3088,14 +3161,13 @@ async def update_project_sibling_status(project_id: int, other_id: int, status: 
             await session.flush()
 
         now = datetime.now(timezone.utc)
-        naive_now = _naive_utc(now)
         suggestion.status = normalized_status
-        suggestion.evaluated_ts = naive_now
+        suggestion.evaluated_ts = now
         if normalized_status == "confirmed":
-            suggestion.confirmed_ts = naive_now
+            suggestion.confirmed_ts = now
             suggestion.dismissed_ts = None
         elif normalized_status == "dismissed":
-            suggestion.dismissed_ts = naive_now
+            suggestion.dismissed_ts = now
             suggestion.confirmed_ts = None
 
         await session.commit()
@@ -3121,18 +3193,45 @@ async def update_project_sibling_status(project_id: int, other_id: int, status: 
             "rationale": suggestion.rationale,
             "project_a": _project_payload(suggestion.project_a_id),
             "project_b": _project_payload(suggestion.project_b_id),
-            "evaluated_ts": str(suggestion.evaluated_ts) if suggestion.evaluated_ts else None,
+            "evaluated_ts": (
+                _legacy_timestamp_text(suggestion.evaluated_ts)
+                if suggestion.evaluated_ts
+                else None
+            ),
         }
+
+
+async def _find_registration_equivalent_agent(
+    session: Any,
+    project_id: int,
+    name: str,
+) -> Optional[Agent]:
+    """Find an exact name first, then any legacy row with the same sanitized name."""
+    normalized_name = sanitize_agent_name(name)
+    if not normalized_name:
+        return None
+    result = await session.execute(select(Agent).where(Agent.project_id == project_id))
+    agents = result.scalars().all()
+    exact_lower = (name or "").lower()
+    exact = next((agent for agent in agents if agent.name.lower() == exact_lower), None)
+    if exact is not None:
+        return exact
+    normalized_lower = normalized_name.lower()
+    return next(
+        (
+            agent
+            for agent in agents
+            if (sanitize_agent_name(agent.name) or "").lower() == normalized_lower
+        ),
+        None,
+    )
 
 
 async def _agent_name_exists(project: Project, name: str) -> bool:
     if project.id is None:
         raise ValueError("Project must have an id before querying agents.")
     async with get_session() as session:
-        result = await session.execute(
-            select(Agent.id).where(Agent.project_id == project.id, func.lower(Agent.name) == name.lower())
-        )
-        return result.first() is not None
+        return await _find_registration_equivalent_agent(session, project.id, name) is not None
 
 
 async def _get_window_identity(
@@ -3143,7 +3242,7 @@ async def _get_window_identity(
     if project.id is None:
         return None
     await ensure_schema()
-    now = _naive_utc()
+    now = _aware_utc()
     async with get_session() as session:
         result = await session.execute(
             select(WindowIdentity).where(
@@ -3170,7 +3269,7 @@ async def _create_window_identity(
     if project.id is None:
         raise ValueError("Project must have an id before creating window identities.")
     await ensure_schema()
-    now = _naive_utc()
+    now = _aware_utc()
     expires = now + timedelta(days=ttl_days)
     async with get_session() as session:
         identity = WindowIdentity(
@@ -3200,7 +3299,7 @@ async def _touch_window_identity(
     ttl_days: int = 30,
 ) -> None:
     """Update last_active_ts and extend expiry for a window identity."""
-    now = _naive_utc()
+    now = _aware_utc()
     async with get_session() as session:
         db_identity = await session.get(WindowIdentity, identity.id)
         if db_identity:
@@ -3321,10 +3420,21 @@ async def _get_or_create_agent(
     *,
     manage_registration_token: bool = False,
     attachments_policy: Optional[str] = None,
+    create_only: bool = False,
 ) -> Agent:
     if project.id is None:
         raise ValueError("Project must have an id before creating agents.")
+    legacy = (await _get_agent(project, name or "")
+              if getattr(project, "_origin_agents", None) is not None else None)
     mode = getattr(settings, "agent_name_enforcement_mode", "coerce").lower()
+    if create_only:
+        # The approved name must be the exact name inserted, never an alias
+        # or an automatically substituted identity.
+        if (not manage_registration_token or not registration_token
+                or not isinstance(name, str) or sanitize_agent_name(name) != name
+                or mode == "always_auto"
+                or (mode != "passthrough" and not validate_agent_name_format(name))):
+            raise ValueError("Create-only registration requires an exact new name and owner credential")
     explicit_name_used = False
     window_uuid = getattr(settings, "window_identity_uuid", "") or ""
     ttl_days = getattr(settings, "window_identity_ttl_days", 30)
@@ -3337,7 +3447,10 @@ async def _get_or_create_agent(
     # 3. AGENTSTACK_MAIL_WINDOW_ID set + window identity NOT in DB -> create new, use generated name
     # 4. No window ID, no explicit name -> auto-generate (current behavior)
 
-    if mode == "always_auto" and not window_uuid:
+    if legacy is not None:
+        # The mapped identity precedes name generation and window lookup.
+        desired_name = legacy.name
+    elif mode == "always_auto" and not window_uuid:
         desired_name = await _generate_unique_agent_name(project, settings, None)
     elif name is not None and mode != "always_auto":
         # Priority 1: Explicit name provided
@@ -3398,7 +3511,7 @@ async def _get_or_create_agent(
             "program": program,
             "model": model,
             "task_description": task_description,
-            "last_active_ts": _naive_utc(),
+            "last_active_ts": _aware_utc(),
         }
         if attachments_policy is not None:
             values["attachments_policy"] = attachments_policy
@@ -3458,16 +3571,39 @@ async def _get_or_create_agent(
 
     await ensure_schema()
     async with get_session() as session:
+        # The unique index is case-sensitive, while registration equivalence
+        # includes case and legacy normalized aliases. Preserve the existing
+        # authenticated update/null-token CAS path for already registered rows.
+        # Only insertion needs writer admission: discard the first read
+        # transaction, acquire the writer lock, and recheck equivalence before
+        # inserting. Both normal and create-only callers follow this rule.
+        sqlite_registration = session.bind.dialect.name == "sqlite"
+        if create_only and not sqlite_registration:
+            raise ValueError("Create-only registration requires SQLite writer admission")
         for _attempt in range(5):
-            # Use case-insensitive matching to be consistent with _agent_name_exists() and _get_agent()
-            result = await session.execute(
-                select(Agent).where(
-                    cast(Any, Agent.project_id == project.id),
-                    cast(Any, func.lower(Agent.name) == desired_name.lower()),
-                )
+            if legacy is not None:
+                if create_only:
+                    raise ValueError("Create-only registration refuses an existing identity")
+                agent = await session.get(Agent, legacy.id)
+                if agent is None or agent.project_id != project.id:
+                    raise ToolExecutionError("NOT_FOUND", "The agent does not match the original Mail project.")
+                agent = await update_existing_agent(session, agent)
+                break
+            # Preserve exact legacy names, then detect their normalized aliases.
+            agent = await _find_registration_equivalent_agent(
+                session,
+                cast(int, project.id),
+                desired_name,
             )
-            agent = result.scalars().first()
+            if sqlite_registration and agent is None:
+                await session.rollback()
+                await session.execute(text("BEGIN IMMEDIATE"))
+                agent = await _find_registration_equivalent_agent(
+                    session, cast(int, project.id), desired_name,
+                )
             if agent:
+                if create_only:
+                    raise ValueError("Create-only registration refuses an existing identity")
                 agent = await update_existing_agent(session, agent)
                 break
 
@@ -3495,15 +3631,15 @@ async def _get_or_create_agent(
                 with suppress(Exception):
                     session.expunge(candidate)
 
+                if create_only:
+                    raise ValueError("Create-only registration lost the identity creation race") from None
                 if explicit_name_used:
                     # Another concurrent call created this identity; treat as idempotent update.
-                    result = await session.execute(
-                        select(Agent).where(
-                            cast(Any, Agent.project_id == project.id),
-                            cast(Any, func.lower(Agent.name) == desired_name.lower()),
-                        )
+                    agent = await _find_registration_equivalent_agent(
+                        session,
+                        cast(int, project.id),
+                        desired_name,
                     )
-                    agent = result.scalars().first()
                     if agent is None:
                         raise
                     agent = await update_existing_agent(session, agent)
@@ -3540,7 +3676,7 @@ async def _get_or_create_agent(
     return agent
 
 
-async def _touch_agent_activity(agent: Agent) -> None:
+async def _touch_agent_activity(agent: Agent, *, session: AsyncSession | None = None) -> None:
     """Mark an agent as alive right now.
 
     ``last_active_ts`` decides whether the staleness sweep may take a holder's
@@ -3553,37 +3689,127 @@ async def _touch_agent_activity(agent: Agent) -> None:
     agent_id = agent.id
     if agent_id is None:
         return
-    now = _naive_utc()
-    try:
-        async with get_session() as session:
-            # Only ever move the clock forward. `now` is sampled before the
-            # SQLite writer lock is acquired, so a touch that waited behind a
-            # register/send/other-touch would otherwise commit an older stamp
-            # last and make the agent look *less* recently active than it is.
-            outcome = await session.execute(
-                update(Agent)
-                .where(
-                    cast(Any, Agent.id) == agent_id,
-                    or_(
-                        cast(Any, Agent.last_active_ts).is_(None),
-                        cast(Any, Agent.last_active_ts) < now,
-                    ),
-                )
-                .values(last_active_ts=now)
-            )
-            await session.commit()
-            written = bool(outcome.rowcount)
-    except Exception:
-        # Liveness bookkeeping must never fail the caller's actual request --
-        # but a silent failure here means the sweep goes on treating a working
-        # agent as idle, which is invisible from the outside. Say so.
-        logger.warning("could not refresh last_active_ts for agent id=%s", agent_id, exc_info=True)
-        return
+    now = _aware_utc()
+    async def write_activity(db: AsyncSession) -> bool:
+        outcome = await db.execute(
+            update(Agent).where(
+                cast(Any, Agent.id) == agent_id,
+                or_(cast(Any, Agent.last_active_ts).is_(None), cast(Any, Agent.last_active_ts) < now),
+            ).values(last_active_ts=now)
+        )
+        return bool(outcome.rowcount)
+
+    if session is not None:
+        # A reservation caller already owns the writer transaction. Errors
+        # propagate so its renewal/certificate cannot survive a rolled-back DB.
+        written = await write_activity(session)
+    else:
+        try:
+            async with get_session() as owned_session:
+                written = await write_activity(owned_session)
+                await owned_session.commit()
+        except Exception:
+            logger.warning("could not refresh last_active_ts for agent id=%s", agent_id, exc_info=True)
+            return
     if written:
         agent.last_active_ts = now
     # If the guard rejected the write, the row already holds something newer.
     # Copying `now` onto this detached object anyway would make it disagree
     # with the database it was read from.
+
+
+def _agent_name_lookup_values(name: str) -> tuple[str, ...]:
+    """Return lookup keys in compatibility order: exact, then registration form."""
+    exact = (name or "").lower()
+    normalized_name = sanitize_agent_name(name or "")
+    values = [exact] if exact else []
+    if normalized_name:
+        normalized = normalized_name.lower()
+        if normalized not in values:
+            values.append(normalized)
+    return tuple(values)
+
+
+def _resolve_agent_from_rows(agents: Sequence[Agent], name: str) -> Optional[Agent]:
+    """Resolve an agent from fetched rows using exact-before-normalized precedence."""
+    by_lower = {agent.name.lower(): agent for agent in agents}
+    return next(
+        (by_lower[value] for value in _agent_name_lookup_values(name) if value in by_lower),
+        None,
+    )
+
+
+async def _get_origin_agent(project: Project, name: str, origin: dict[str, int]) -> Agent:
+    from_id = next(
+        (origin[key] for key in _agent_name_lookup_values(name) if key in origin),
+        None,
+    )
+    if from_id is not None:
+        async with get_session() as session:
+            agent = await session.get(Agent, from_id)
+        if agent is not None and agent.project_id == project.id:
+            return agent
+    raise ToolExecutionError("NOT_FOUND", "The agent does not match the original Mail project.")
+
+
+def _split_qualified_recipient(name: str) -> tuple[str | None, str]:
+    name = name.strip()
+    if name.startswith("project:"):
+        key, separator, agent = name.removeprefix("project:").partition("#")
+        if not separator:
+            key = ""
+    elif "@" in name:
+        agent, _, key = name.partition("@")
+    else:
+        return None, name
+    if not key.strip() or not agent.strip():
+        raise ToolExecutionError("INVALID_ARGUMENT", "A qualified recipient requires a project and an agent.")
+    return key.strip(), agent.strip()
+
+
+async def _instance_recipients(project: Project, names: Sequence[str]) -> list[str]:
+    """Resolve every address before contact automation can change any state."""
+    scope = project.__dict__["_instance_scope"]
+    resolved = []
+    for name in names:
+        key, agent_name = _split_qualified_recipient(name)
+        target_project = project if key is None else _select_instance_project(scope, key)
+        agent = await _get_agent(target_project, agent_name)
+        if agent.retired_at is not None:
+            raise ToolExecutionError("RECIPIENT_RETIRED", "The addressed agent is retired.")
+        resolved.append(agent.name)
+    return resolved
+
+
+def _instance_contact_key(scope: InstanceScope, key: str | None, qualifier: str | None) -> str | None:
+    try:
+        return scope.contact_key(key, qualifier)
+    except ScopeError as exc:
+        raise ToolExecutionError(exc.code, f"{exc.code}: {exc}") from exc
+
+
+def _instance_contact_target(project: Project, key: str | None, name: str) -> tuple[Project, str]:
+    qualifier, agent_name = _split_qualified_recipient(name)
+    scope = project.__dict__["_instance_scope"]
+    selected = _instance_contact_key(scope, key, qualifier)
+    target = project if selected is None else _select_instance_project(scope, selected)
+    return target, agent_name
+
+
+async def _get_unique_project_by_agent_name(name: str) -> Optional[Project]:
+    """Find a unique project, preferring an exact legacy-compatible agent name."""
+    for lookup_value in _agent_name_lookup_values(name):
+        async with get_session() as session:
+            rows = await session.execute(
+                select(Project)
+                .join(Agent, cast(Any, Agent.project_id) == Project.id)
+                .where(func.lower(Agent.name) == lookup_value)
+                .limit(2)
+            )
+            projects = [row[0] for row in rows.all()]
+        if projects:
+            return projects[0] if len(projects) == 1 else None
+    return None
 
 
 async def _get_agent(project: Project, name: str) -> Agent:
@@ -3626,16 +3852,37 @@ async def _get_agent(project: Project, name: str) -> Agent:
                 },
             )
 
+    lookup_values = _agent_name_lookup_values(name)
+    normalized_name = sanitize_agent_name(name)
+    if not normalized_name:
+        raise ToolExecutionError(
+            "INVALID_ARGUMENT",
+            "Agent name must contain alphanumeric characters.",
+            recoverable=True,
+            data={
+                "parameter": "agent_name",
+                "provided": name,
+                "project": project.slug,
+            },
+        )
+
+    origin = getattr(project, "_origin_agents", None)
+    if origin is not None:
+        return await _get_origin_agent(project, name, origin)
+
     async with get_session() as session:
         result = await session.execute(
-            select(Agent).where(Agent.project_id == project.id, func.lower(Agent.name) == name.lower())
+            select(Agent).where(
+                Agent.project_id == project.id,
+                func.lower(Agent.name).in_(lookup_values),
+            )
         )
-        agent = result.scalars().first()
+        agent = _resolve_agent_from_rows(result.scalars().all(), name)
         if agent:
             return agent
 
     # Agent not found - provide helpful suggestions
-    suggestions = await _find_similar_agents(project, name)
+    suggestions = await _find_similar_agents(project, normalized_name)
     available_agents = await _list_project_agents(project)
 
     # Check for common mistakes (Unix username, program name, etc.)
@@ -3697,14 +3944,19 @@ async def _get_agents_batch(project: Project, names: Sequence[str]) -> dict[str,
     if project.id is None:
         raise ValueError("Project must have an id before querying agents.")
 
+    lookup_values_by_name: dict[str, tuple[str, ...]] = {}
     lowered_names: list[str] = []
     seen: set[str] = set()
     for name in names:
-        lowered = name.lower()
-        if lowered in seen:
+        lookup_values = _agent_name_lookup_values(name)
+        if not sanitize_agent_name(name):
             continue
-        seen.add(lowered)
-        lowered_names.append(lowered)
+        lookup_values_by_name[name] = lookup_values
+        for lowered in lookup_values:
+            if lowered in seen:
+                continue
+            seen.add(lowered)
+            lowered_names.append(lowered)
 
     async with get_session() as session:
         result = await session.execute(
@@ -3716,7 +3968,10 @@ async def _get_agents_batch(project: Project, names: Sequence[str]) -> dict[str,
     resolved: dict[str, Agent] = {}
     missing: list[str] = []
     for name in names:
-        agent = by_lower.get(name.lower())
+        agent = next(
+            (by_lower[value] for value in lookup_values_by_name.get(name, ()) if value in by_lower),
+            None,
+        )
         if agent is None:
             missing.append(name)
         else:
@@ -3755,14 +4010,19 @@ async def _get_agents_batch_lenient(project: Project, names: Sequence[str]) -> d
         return {}
 
     # Deduplicate and lowercase for efficient IN query
+    lookup_values_by_name: dict[str, tuple[str, ...]] = {}
     lowered_names: list[str] = []
     seen: set[str] = set()
     for name in names:
-        lowered = name.lower()
-        if lowered in seen:
+        lookup_values = _agent_name_lookup_values(name)
+        if not sanitize_agent_name(name):
             continue
-        seen.add(lowered)
-        lowered_names.append(lowered)
+        lookup_values_by_name[name] = lookup_values
+        for lowered in lookup_values:
+            if lowered in seen:
+                continue
+            seen.add(lowered)
+            lowered_names.append(lowered)
 
     async with get_session() as session:
         result = await session.execute(
@@ -3776,7 +4036,10 @@ async def _get_agents_batch_lenient(project: Project, names: Sequence[str]) -> d
     # Resolve original names to agents (preserving original case in keys)
     resolved: dict[str, Agent] = {}
     for name in names:
-        agent = by_lower.get(name.lower())
+        agent = next(
+            (by_lower[value] for value in lookup_values_by_name.get(name, ()) if value in by_lower),
+            None,
+        )
         if agent is not None:
             resolved[name] = agent
 
@@ -3817,7 +4080,7 @@ async def _create_message(
         for recipient, kind in recipients:
             entry = MessageRecipient(message_id=message.id, agent_id=recipient.id, kind=kind)
             session.add(entry)
-        sender.last_active_ts = _naive_utc()
+        sender.last_active_ts = _aware_utc()
         session.add(sender)
         await session.commit()
         await session.refresh(message)
@@ -3836,7 +4099,7 @@ async def _create_file_reservation(
         raise ValueError("Project and agent must have ids before creating file_reservations.")
     import unicodedata
     path = unicodedata.normalize("NFC", path)
-    expires = _naive_utc() + timedelta(seconds=ttl_seconds)
+    expires = _aware_utc() + timedelta(seconds=ttl_seconds)
     await ensure_schema()
     async with get_session() as session:
         file_reservation = FileReservation(
@@ -3875,7 +4138,7 @@ async def _ensure_file_reservation_min_ttl(
     if reservation.id is None:
         raise ValueError("Reservation must have an id before extending TTL.")
     await ensure_schema()
-    target_expiry = _naive_utc() + timedelta(seconds=ttl_seconds)
+    target_expiry = _aware_utc() + timedelta(seconds=ttl_seconds)
     async with get_session() as session:
         db_reservation = await session.get(FileReservation, reservation.id)
         if db_reservation is None:
@@ -4133,7 +4396,7 @@ async def _expire_stale_file_reservations(
 ) -> _FileReservationSweepResult:
     await ensure_schema()
     now = datetime.now(timezone.utc)
-    naive_now = _naive_utc(now)  # Compute once for consistency and efficiency
+    now_utc = _aware_utc(now)
 
     project: Optional[Project] = None
     async with get_session() as session:
@@ -4150,7 +4413,7 @@ async def _expire_stale_file_reservations(
             .where(
                 cast(Any, FileReservation.project_id) == project_id,
                 cast(Any, FileReservation.released_ts).is_(None),
-                cast(Any, FileReservation.expires_ts) < naive_now,  # SQLite needs naive datetime
+                cast(Any, FileReservation.expires_ts) < now_utc,
             )
         )
         expired_pairs = [cast(tuple[FileReservation, Agent], row) for row in expired_rows.all()]
@@ -4160,9 +4423,9 @@ async def _expire_stale_file_reservations(
                 .where(
                     cast(Any, FileReservation.project_id) == project_id,
                     cast(Any, FileReservation.released_ts).is_(None),
-                    cast(Any, FileReservation.expires_ts) < naive_now,  # SQLite needs naive datetime
+                    cast(Any, FileReservation.expires_ts) < now_utc,
                 )
-                .values(released_ts=naive_now)  # Use naive UTC for SQLite compatibility
+                .values(released_ts=now_utc)
             )
             await session.commit()
     statuses = await _collect_file_reservation_statuses(
@@ -4187,7 +4450,7 @@ async def _expire_stale_file_reservations(
         # concurrent sweeper releases reservations belonging to an agent that
         # is demonstrably working -- the exact defect the liveness bump was
         # added to fix, reintroduced through a different caller.
-        inactive_cutoff = _naive_utc(
+        inactive_cutoff = _aware_utc(
             now - timedelta(seconds=max(0, int(get_settings().file_reservation_inactivity_seconds)))
         )
         still_inactive = (
@@ -4210,7 +4473,7 @@ async def _expire_stale_file_reservations(
                     cast(Any, FileReservation.released_ts).is_(None),
                     still_inactive,
                 )
-                .values(released_ts=naive_now)  # Use naive UTC for SQLite compatibility
+                .values(released_ts=now_utc)
             )
             await session.commit()
             survivors = await session.execute(
@@ -4256,10 +4519,10 @@ async def _expire_stale_file_reservations(
                 status for status in stale_statuses if status.reservation.id not in spared
             ]
         for status in stale_statuses:
-            status.reservation.released_ts = naive_now
+            status.reservation.released_ts = now_utc
 
     for reservation, _agent in expired_pairs:
-        reservation.released_ts = naive_now
+        reservation.released_ts = now_utc
 
     released_pairs: list[tuple[FileReservation, Agent]] = []
     seen_ids: set[int] = set()
@@ -4490,7 +4753,7 @@ async def _list_inbox(
         if since_ts:
             since_dt = _parse_iso(since_ts)
             if since_dt:
-                stmt = stmt.where(Message.created_ts > _naive_utc(since_dt))
+                stmt = stmt.where(Message.created_ts > _aware_utc(since_dt))
         if topic:
             stmt = stmt.where(cast(Any, func.lower(Message.topic)) == topic.lower())
         result = await session.execute(stmt)
@@ -4526,7 +4789,7 @@ async def _list_outbox(
         if since_ts:
             since_dt = _parse_iso(since_ts)
             if since_dt:
-                stmt = stmt.where(Message.created_ts > _naive_utc(since_dt))
+                stmt = stmt.where(Message.created_ts > _aware_utc(since_dt))
         result = await session.execute(stmt)
         message_rows = result.scalars().all()
 
@@ -4867,7 +5130,6 @@ async def _update_recipient_timestamp(
     if agent.id is None:
         raise ValueError("Agent must have an id before updating message state.")
     now = datetime.now(timezone.utc)
-    naive_now = _naive_utc(now)  # Use naive UTC for SQLite compatibility
     async with get_session() as session:
         # Read current value first
         result_sel = await session.execute(
@@ -4884,11 +5146,11 @@ async def _update_recipient_timestamp(
         stmt = (
             update(MessageRecipient)
             .where(MessageRecipient.message_id == message_id, MessageRecipient.agent_id == agent.id)
-            .values({field: naive_now})
+            .values({field: now})
         )
         await session.execute(stmt)
         await session.commit()
-    return naive_now
+    return now
 
 
 def build_mcp_server() -> FastMCP:
@@ -5000,7 +5262,7 @@ def build_mcp_server() -> FastMCP:
                         .where(
                             cast(Any, FileReservation.project_id) == project.id,
                             cast(Any, FileReservation.released_ts).is_(None),
-                            cast(Any, FileReservation.expires_ts) > _naive_utc(now_ts),
+                            cast(Any, FileReservation.expires_ts) > _aware_utc(now_ts),
                         )
                     )
                     active_file_reservations: list[tuple[FileReservation, str]] = [
@@ -5195,6 +5457,7 @@ def build_mcp_server() -> FastMCP:
         dict
             {
               "status": "ok" | "degraded" | "error",
+              "server_instance_id": str,  # Persistent UUID, not a credential
               "environment": str,
               "http_host": str,
               "http_port": int,
@@ -5213,8 +5476,16 @@ def build_mcp_server() -> FastMCP:
         - If status != ok, sleep/retry with backoff and log `environment`/`http_host`/`http_port`.
         """
         await ctx.info("Running health check.")
+        # The HTTP endpoint and operator management socket must prove that
+        # they address the same persistent Mail instance. This is not a token.
+        from .enrollment import ensure_mail_instance
+        scope = await _current_instance_scope()
+        instance = await ensure_mail_instance()
         return {
             "status": "ok",
+            "server_instance_id": instance.instance_id,
+            "scope_mode": "instance" if scope is not None else "project",
+            "capabilities": {"single_scope_v1": True},
             "environment": settings.environment,
             "http_host": settings.http.host,
             "http_port": settings.http.port,
@@ -5225,7 +5496,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("ensure_project", cluster=CLUSTER_SETUP, capabilities={"infrastructure", "storage"}, complexity="low", project_arg="human_key")
     async def ensure_project(
         ctx: Context,
-        human_key: str,
+        *,
+        human_key: PublishedScopeArgument = None,
         identity_mode: Optional[str] = None,
         format: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -5289,20 +5561,12 @@ def build_mcp_server() -> FastMCP:
         - Safe to call multiple times. If the project already exists, the existing
           record is returned and the archive is ensured on disk (no destructive changes).
         """
-        # Validate that human_key is an absolute path (cross-platform)
-        if not Path(human_key).is_absolute():
-            raise ValueError(
-                f"human_key must be an absolute directory path, got: '{human_key}'. "
-                "Use the agent's working directory path (e.g., '/data/projects/backend' on Unix "
-                "or 'C:\\projects\\backend' on Windows)."
-            )
-
+        project = await _ensure_project(human_key, require_absolute=True)
         await _ctx_info_safe(ctx, f"Ensuring project for key '{human_key}'.")
-        project = await _ensure_project(human_key)
         await ensure_archive(settings, project.slug)
         payload = _project_to_dict(project)
         # Worktree identity metadata is opt-in to keep default calls lightweight and stable.
-        if settings.worktrees_enabled:
+        if settings.worktrees_enabled and getattr(project, "_instance_scope", None) is None:
             payload.update(_resolve_project_identity(human_key))
         return payload
 
@@ -5310,7 +5574,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("register_agent", cluster=CLUSTER_IDENTITY, capabilities={"identity"}, agent_arg="name", project_arg="project_key")
     async def register_agent(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         program: str,
         model: str,
         name: Optional[str] = None,
@@ -5318,6 +5583,8 @@ def build_mcp_server() -> FastMCP:
         attachments_policy: str = "auto",
         registration_token: Optional[str] = None,
         format: Optional[str] = None,
+        existing_agent_id: Optional[int] = None,
+        create_only: bool = False,
     ) -> dict[str, Any]:
         """
         Create or update an agent identity within a project and persist its profile to Git.
@@ -5357,6 +5624,10 @@ def build_mcp_server() -> FastMCP:
             Names are unique per project; passing the same name updates the profile.
         task_description : str
             Short description of current focus (shows up in directory listings).
+        existing_agent_id : Optional[int]
+            Authenticate only this already-owned identity, with exact name,
+            human project key and program. Requires its registration_token.
+            Does not create, claim, rename or update the identity or its profile.
 
         Returns
         -------
@@ -5387,6 +5658,31 @@ def build_mcp_server() -> FastMCP:
         """
         _validate_program_model(program, model)
         project = await _get_project_by_identifier(project_key)
+        if create_only and (existing_agent_id is not None or project.human_key != project_key):
+            raise ValueError("Create-only registration requires the exact project and no existing agent ID")
+        if existing_agent_id is not None:
+            if type(existing_agent_id) is not int or existing_agent_id <= 0:
+                raise ValueError("existing_agent_id must be a positive integer")
+            instance_scope = getattr(project, "_instance_scope", None)
+            if not name or not registration_token or (instance_scope is None and project.human_key != project_key):
+                raise ValueError("Existing-owner authentication requires exact identity and owner credential")
+            if getattr(project, "_origin_agents", None) is not None:
+                origin_agent = await _get_agent(project, name)
+                if origin_agent.id != existing_agent_id:
+                    raise ValueError("Existing identity does not match the original project")
+                name = origin_agent.name
+            # This path deliberately bypasses name generation, window identity,
+            # NULL-owner claiming and profile writes in _get_or_create_agent.
+            # Validate against one existing row; never enroll during recovery.
+            async with get_session() as session:
+                agent = await session.get(Agent, existing_agent_id)
+                if (agent is None or agent.project_id != project.id
+                        or agent.name != name or agent.program != program):
+                    raise ValueError("Existing-owner identity does not match")
+                if not agent.registration_token or not agent.registration_token.strip():
+                    raise ValueError("Existing identity has no registered owner")
+                _resolve_registration_token(agent.registration_token, registration_token)
+                return _agent_to_dict(agent)
         if settings.tools_log_enabled:
             try:
                 import importlib as _imp
@@ -5412,6 +5708,7 @@ def build_mcp_server() -> FastMCP:
             registration_token=registration_token,
             manage_registration_token=True,
             attachments_policy=ap if registration_token is not None else None,
+            **({"create_only": True} if create_only else {}),
         )
         # Preserve legacy omitted-token ordering until D6/D7 are adjudicated:
         # the profile commit happens first, then attachment policy changes in DB.
@@ -5488,7 +5785,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("retire_agent", cluster=CLUSTER_IDENTITY, capabilities={"identity"}, agent_arg="agent_name", project_arg="project_key")
     async def retire_agent(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         registration_token: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -5520,7 +5818,7 @@ def build_mcp_server() -> FastMCP:
         async with get_session() as session:
             db_agent = await session.get(Agent, agent.id)
             if db_agent:
-                db_agent.retired_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                db_agent.retired_at = datetime.now(timezone.utc)
                 session.add(db_agent)
                 await session.commit()
 
@@ -5538,7 +5836,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("unretire_agent", cluster=CLUSTER_IDENTITY, capabilities={"identity"}, agent_arg="agent_name", project_arg="project_key")
     async def unretire_agent(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         registration_token: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -5617,7 +5916,7 @@ def build_mcp_server() -> FastMCP:
         async with get_session() as session:
             db_project = await session.get(Project, project.id)
             if db_project:
-                db_project.archived_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                db_project.archived_at = datetime.now(timezone.utc)
                 session.add(db_project)
                 await session.commit()
 
@@ -5700,6 +5999,8 @@ def build_mcp_server() -> FastMCP:
                 "will be permanently destroyed."
             )
 
+        if await _current_instance_scope() is not None:
+            raise ToolExecutionError("UNSUPPORTED_IN_INSTANCE_SCOPE", "Physical deletion is disabled in instance scope.")
         project = await _get_project_by_identifier(project_key)
         if not project:
             raise ValueError(f"Project '{project_key}' not found")
@@ -5868,6 +6169,8 @@ def build_mcp_server() -> FastMCP:
                 "project will be permanently destroyed."
             )
 
+        if await _current_instance_scope() is not None:
+            raise ToolExecutionError("UNSUPPORTED_IN_INSTANCE_SCOPE", "Physical deletion is disabled in instance scope.")
         project = await _get_project_by_identifier(project_key)
         if not project:
             raise ValueError(f"Project '{project_key}' not found")
@@ -6056,7 +6359,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("whois", cluster=CLUSTER_IDENTITY, capabilities={"identity", "audit"}, project_arg="project_key", agent_arg="agent_name")
     async def whois(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         include_recent_commits: bool = True,
         commit_limit: int = 5,
@@ -6224,7 +6528,7 @@ def build_mcp_server() -> FastMCP:
         """
         project = await _get_project_by_identifier(project_key)
         await ensure_schema()
-        now = _naive_utc()
+        now = _aware_utc()
         async with get_session() as session:
             result = await session.execute(
                 select(WindowIdentity).where(
@@ -6292,7 +6596,7 @@ def build_mcp_server() -> FastMCP:
             )
         project = await _get_project_by_identifier(project_key)
         await ensure_schema()
-        now = _naive_utc()
+        now = _aware_utc()
         async with get_session() as session:
             result = await session.execute(
                 select(WindowIdentity).where(
@@ -6359,7 +6663,7 @@ def build_mcp_server() -> FastMCP:
             )
         project = await _get_project_by_identifier(project_key)
         await ensure_schema()
-        now = _naive_utc()
+        now = _aware_utc()
         async with get_session() as session:
             result = await session.execute(
                 select(WindowIdentity).where(
@@ -6397,7 +6701,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def send_message(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         sender_name: str,
         to: list[str],
         subject: str,
@@ -6521,6 +6826,7 @@ def build_mcp_server() -> FastMCP:
         project = await _get_project_by_identifier(project_key)
 
         # Validate topic format if provided
+        instance_scope = getattr(project, "_instance_scope", None)
         if topic is not None:
             import re as _re
             topic = topic.strip()
@@ -6544,13 +6850,15 @@ def build_mcp_server() -> FastMCP:
                 )
             await ensure_schema()
             async with get_session() as _bcast_session:
-                _bcast_cutoff = _naive_utc() - timedelta(days=30)
-                _bcast_result = await _bcast_session.execute(
-                    select(Agent.name, Agent.contact_policy, Agent.retired_at).where(
-                        cast(Any, Agent.project_id == project.id),
-                        cast(Any, Agent.last_active_ts > _bcast_cutoff),
-                    )
+                _bcast_cutoff = _aware_utc() - timedelta(days=30)
+                eligible = select(Agent.name, Agent.contact_policy, Agent.retired_at).where(
+                    cast(Any, Agent.project_id == project.id),
+                    cast(Any, Agent.last_active_ts > _bcast_cutoff),
                 )
+                origin = getattr(project, "_origin_agents", None)
+                if origin is not None:
+                    eligible = eligible.where(cast(Any, Agent.id).in_(origin.values()))
+                _bcast_result = await _bcast_session.execute(eligible)
                 _bcast_rows = _bcast_result.all()
             sender_lower = sender_name.lower().strip()
             to = [
@@ -6589,8 +6897,9 @@ def build_mcp_server() -> FastMCP:
         # looks "descriptive") MUST be deliverable. Only surface the helpful
         # mistake hint when the recipient is not a registered agent — otherwise
         # delivery to legitimate explicit/passthrough identities is blocked.
-        _to_known = await _get_agents_batch_lenient(project, list(to))
-        for recipient in to:
+        legacy_targets = to if instance_scope is None else []
+        _to_known = await _get_agents_batch_lenient(project, legacy_targets)
+        for recipient in legacy_targets:
             if _to_known.get(recipient) is not None:
                 continue
             mistake = _detect_agent_name_mistake(recipient)
@@ -6695,6 +7004,14 @@ def build_mcp_server() -> FastMCP:
                 verified_sender = True
             elif sender.registration_token:
                 raise ValueError(f"sender_token does not match registered token for agent '{sender_name}'")
+        if instance_scope is not None:
+            if not broadcast:
+                to = await _instance_recipients(project, to)
+            cc = await _instance_recipients(project, cc or [])
+            bcc = await _instance_recipients(project, bcc or [])
+            # Downstream policy, delivery and archive code takes names of
+            # canonical rows. Every legacy name was checked by ID above.
+            project.__dict__.pop("_origin_agents", None)
         # Enforce contact policies (per-recipient) with auto-allow heuristics
         settings_local = get_settings()
         if settings_local.contact_enforcement_enabled:
@@ -6740,7 +7057,7 @@ def build_mcp_server() -> FastMCP:
                     file_reservation_rows = await s2.execute(
                         select(FileReservation, Agent.name)
                         .join(Agent, cast(Any, FileReservation.agent_id) == Agent.id)
-                        .where(FileReservation.project_id == project.id, cast(Any, FileReservation.released_ts).is_(None), cast(Any, FileReservation.expires_ts) > _naive_utc(now_utc))
+                        .where(FileReservation.project_id == project.id, cast(Any, FileReservation.released_ts).is_(None), cast(Any, FileReservation.expires_ts) > _aware_utc(now_utc))
                     )
                     name_to_file_reservations: dict[str, list[str]] = {}
                     for c, nm in file_reservation_rows.all():
@@ -6775,7 +7092,7 @@ def build_mcp_server() -> FastMCP:
                             .where(
                                 cast(Any, Message.project_id) == project.id,
                                 cast(Any, Message.sender_id) == sender.id,
-                                cast(Any, Message.created_ts) > _naive_utc(since_dt),
+                                cast(Any, Message.created_ts) > _aware_utc(since_dt),
                                 cast(Any, Agent.name).in_(recipient_name_filter),
                             )
                         )
@@ -6790,7 +7107,7 @@ def build_mcp_server() -> FastMCP:
                             .where(
                                 cast(Any, Message.project_id) == project.id,
                                 cast(Any, MessageRecipient.agent_id) == sender.id,
-                                cast(Any, Message.created_ts) > _naive_utc(since_dt),
+                                cast(Any, Message.created_ts) > _aware_utc(since_dt),
                                 cast(Any, sender_alias2.name).in_(recipient_name_filter),
                             )
                         )
@@ -6876,7 +7193,7 @@ def build_mcp_server() -> FastMCP:
                                 await handshake.run(
                                     {
                                         "ctx": ctx,
-                                        "project_key": project.human_key,
+                                        "project_key": SINGLE_SCOPE_KEY if instance_scope is not None else project.human_key,
                                         "requester": sender.name,
                                         "target": nm,
                                         "reason": "auto-handshake by send_message",
@@ -6996,16 +7313,18 @@ def build_mcp_server() -> FastMCP:
         external: dict[int, dict[str, Any]] = {}
 
         async with get_session() as sx:
-            # Preload local agent names (normalized -> canonical stored name)
+            # Preload local agent names (case-folded exact -> stored name).
             existing = await sx.execute(select(Agent.name).where(Agent.project_id == project.id))
             local_lookup: dict[str, str] = {}
-            for row in existing.fetchall():
-                canonical_name = (row[0] or "").strip()
-                if not canonical_name:
-                    continue
-                sanitized_canonical = sanitize_agent_name(canonical_name) or canonical_name
-                for key in {canonical_name.lower(), sanitized_canonical.lower()}:
-                    local_lookup.setdefault(key, canonical_name)
+            canonical_names = [
+                (row[0] or "").strip()
+                for row in existing.fetchall()
+                if (row[0] or "").strip()
+            ]
+            # Inputs carry exact and normalized keys in precedence order; the
+            # map itself contains only exact stored names.
+            for canonical_name in canonical_names:
+                local_lookup.setdefault(canonical_name.lower(), canonical_name)
 
             sender_candidate_keys = {
                 key.lower()
@@ -7016,15 +7335,11 @@ def build_mcp_server() -> FastMCP:
                 if key
             }
 
-            def _normalize(value: str) -> tuple[str, set[str], Optional[str]]:
-                """Trim input, derive comparable lowercase keys, and canonical lookup token."""
+            def _normalize(value: str) -> tuple[str, tuple[str, ...], Optional[str]]:
+                """Trim input and derive exact-before-normalized lookup keys."""
                 trimmed = (value or "").strip()
                 sanitized = sanitize_agent_name(trimmed)
-                keys: set[str] = set()
-                if trimmed:
-                    keys.add(trimmed.lower())
-                if sanitized:
-                    keys.add(sanitized.lower())
+                keys = _agent_name_lookup_values(trimmed)
                 canonical = sanitized or (trimmed if trimmed else None)
                 return trimmed or value, keys, canonical
 
@@ -7106,7 +7421,6 @@ def build_mcp_server() -> FastMCP:
                                 local_bcc.append(resolved_local)
                             continue
 
-                    lookup_value = canonical.lower()
                     rows = None
                     if explicit_override and target_project_override is not None:
                         rows = await sx.execute(
@@ -7118,9 +7432,9 @@ def build_mcp_server() -> FastMCP:
                                 cast(Any, AgentLink.a_agent_id) == sender.id,
                                 cast(Any, AgentLink.status == "approved"),
                                 cast(Any, Project.id == target_project_override.id),
-                                cast(Any, func.lower(Agent.name) == lookup_value),
+                                cast(Any, func.lower(Agent.name).in_(key_candidates)),
                             )
-                            .limit(1)
+                            .limit(len(key_candidates))
                         )
                     else:
                         rows = await sx.execute(
@@ -7131,12 +7445,17 @@ def build_mcp_server() -> FastMCP:
                                 cast(Any, AgentLink.a_project_id) == project.id,
                                 cast(Any, AgentLink.a_agent_id) == sender.id,
                                 cast(Any, AgentLink.status == "approved"),
-                                cast(Any, func.lower(Agent.name) == lookup_value),
+                                cast(Any, func.lower(Agent.name).in_(key_candidates)),
                             )
-                            .limit(1)
+                            .limit(len(key_candidates))
                         )
 
-                    rec = rows.first() if rows else None
+                    records = rows.all() if rows else []
+                    records_by_name = {record[2].name.lower(): record for record in records}
+                    rec = next(
+                        (records_by_name[key] for key in key_candidates if key in records_by_name),
+                        None,
+                    )
                     if rec:
                         _link, target_project, target_agent = rec
                         pol = (getattr(target_agent, "contact_policy", "auto") or "auto").lower()
@@ -7241,7 +7560,10 @@ def build_mcp_server() -> FastMCP:
                                             continue
                                         remaining: list[str] = []
                                         for nm in list(names):
-                                            lookup_value = (nm or "").strip().lower()
+                                            lookup_values = _agent_name_lookup_values(nm or "")
+                                            if not sanitize_agent_name(nm or ""):
+                                                remaining.append(nm)
+                                                continue
                                             rows = await scheck.execute(
                                                 select(AgentLink, Project, Agent)
                                                 .join(Project, Project.id == AgentLink.b_project_id)
@@ -7251,9 +7573,9 @@ def build_mcp_server() -> FastMCP:
                                                     cast(Any, AgentLink.a_agent_id) == sender.id,
                                                     cast(Any, AgentLink.status == "approved"),
                                                     cast(Any, Project.id == tproj.id),
-                                                    cast(Any, func.lower(Agent.name) == lookup_value),
+                                                    cast(Any, func.lower(Agent.name).in_(lookup_values)),
                                                 )
-                                                .limit(1)
+                                                .limit(len(lookup_values))
                                             )
                                             if rows.first() is None:
                                                 remaining.append(nm)
@@ -7434,7 +7756,7 @@ def build_mcp_server() -> FastMCP:
             raise ValueError(f"Project '{project_key}' not found")
 
         age_limit = max_age_days if max_age_days is not None else settings.retention_max_age_days
-        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=age_limit)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=age_limit)
 
         async with get_session() as session:
             stale_filter = [Message.project_id == project.id, Message.created_ts < cutoff]
@@ -7455,11 +7777,12 @@ def build_mcp_server() -> FastMCP:
                 await session.commit()
 
         status = "purged" if not dry_run else "dry_run"
-        await ctx.info(f"purge_old_messages: {status}, {count} messages affected (cutoff={cutoff.isoformat()})")
+        cutoff_text = _legacy_timestamp_text(cutoff, separator="T")
+        await ctx.info(f"purge_old_messages: {status}, {count} messages affected (cutoff={cutoff_text})")
         return {
             "status": status,
             "messages_affected": count,
-            "cutoff_date": cutoff.isoformat(),
+            "cutoff_date": cutoff_text,
             "max_age_days": age_limit,
         }
 
@@ -7473,7 +7796,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def reply_message(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         message_id: int,
         sender_name: str,
         body_md: str,
@@ -7559,6 +7883,14 @@ def build_mcp_server() -> FastMCP:
         to_names = to or [original_sender.name]
         cc_list = cc or []
         bcc_list = bcc or []
+        if getattr(project, "_instance_scope", None) is not None:
+            if to:
+                to_names = await _instance_recipients(project, to_names)
+            elif original_sender.retired_at is not None:
+                raise ToolExecutionError("RECIPIENT_RETIRED", "The original sender is retired.")
+            cc_list = await _instance_recipients(project, cc_list)
+            bcc_list = await _instance_recipients(project, bcc_list)
+            project.__dict__.pop("_origin_agents", None)
 
         local_to: list[str] = []
         local_cc: list[str] = []
@@ -7567,7 +7899,12 @@ def build_mcp_server() -> FastMCP:
 
         async with get_session() as sx:
             existing = await sx.execute(select(Agent.name).where(Agent.project_id == project.id))
-            local_names = {row[0] for row in existing.fetchall()}
+            canonical_names = [
+                (row[0] or "").strip()
+                for row in existing.fetchall()
+                if (row[0] or "").strip()
+            ]
+            local_lookup = {name.lower(): name for name in canonical_names}
 
             class _ContactBlocked(Exception):
                 pass
@@ -7585,16 +7922,26 @@ def build_mcp_server() -> FastMCP:
                         except Exception:
                             target_project_override = None
                             target_name_override = None
-                    if nm in local_names:
+                    requested_name = target_name_override or nm
+                    lookup_values = _agent_name_lookup_values(requested_name)
+                    local_name = (
+                        next(
+                            (local_lookup[key] for key in lookup_values if key in local_lookup),
+                            None,
+                        )
+                        if sanitize_agent_name(requested_name) and target_project_override is None
+                        else None
+                    )
+                    if local_name:
                         if kind == "to":
-                            local_to.append(nm)
+                            local_to.append(local_name)
                         elif kind == "cc":
-                            local_cc.append(nm)
+                            local_cc.append(local_name)
                         else:
-                            local_bcc.append(nm)
+                            local_bcc.append(local_name)
                         continue
                     rows = None
-                    if target_project_override is not None and target_name_override:
+                    if target_project_override is not None and sanitize_agent_name(requested_name):
                         rows = await sx.execute(
                             select(AgentLink, Project, Agent)
                             .join(Project, Project.id == AgentLink.b_project_id)
@@ -7604,11 +7951,11 @@ def build_mcp_server() -> FastMCP:
                                 cast(Any, AgentLink.a_agent_id) == sender.id,
                                 cast(Any, AgentLink.status == "approved"),
                                 cast(Any, Project.id == target_project_override.id),
-                                cast(Any, Agent.name == target_name_override),
+                                cast(Any, func.lower(Agent.name).in_(lookup_values)),
                             )
-                            .limit(1)
+                            .limit(len(lookup_values))
                         )
-                    else:
+                    elif sanitize_agent_name(requested_name):
                         rows = await sx.execute(
                             select(AgentLink, Project, Agent)
                             .join(Project, Project.id == AgentLink.b_project_id)
@@ -7617,11 +7964,16 @@ def build_mcp_server() -> FastMCP:
                                 cast(Any, AgentLink.a_project_id) == project.id,
                                 cast(Any, AgentLink.a_agent_id) == sender.id,
                                 cast(Any, AgentLink.status == "approved"),
-                                cast(Any, Agent.name == nm),
+                                cast(Any, func.lower(Agent.name).in_(lookup_values)),
                             )
-                            .limit(1)
+                            .limit(len(lookup_values))
                         )
-                    rec = rows.first()
+                    records = rows.all() if rows else []
+                    records_by_name = {record[2].name.lower(): record for record in records}
+                    rec = next(
+                        (records_by_name[key] for key in lookup_values if key in records_by_name),
+                        None,
+                    )
                     if rec:
                         _link, target_project, target_agent = rec
                         recipient_policy = (getattr(target_agent, "contact_policy", "auto") or "auto").lower()
@@ -7728,7 +8080,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def request_contact(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         from_agent: str,
         to_agent: str,
         to_project: Optional[str] = None,
@@ -7771,7 +8124,10 @@ def build_mcp_server() -> FastMCP:
         # Allow explicit external addressing in to_agent as project:<slug>#<Name>
         target_project = project
         target_name = to_agent
-        if to_project:
+        instance_scope = getattr(project, "_instance_scope", None)
+        if instance_scope is not None:
+            target_project, target_name = _instance_contact_target(project, to_project, to_agent)
+        elif to_project:
             target_project = await _get_project_by_identifier(to_project)
         elif to_agent.startswith("project:") and "#" in to_agent:
             try:
@@ -7789,7 +8145,7 @@ def build_mcp_server() -> FastMCP:
             is_not_found = isinstance(exc, NoResultFound) or (
                 isinstance(exc, ToolExecutionError) and exc.error_type == "NOT_FOUND"
             )
-            if is_not_found and register_if_missing and validate_agent_name_format(target_name):
+            if instance_scope is None and is_not_found and register_if_missing and validate_agent_name_format(target_name):
                 # Create the missing target identity using provided metadata (best effort)
                 b = await _get_or_create_agent(
                     target_project,
@@ -7807,8 +8163,7 @@ def build_mcp_server() -> FastMCP:
                 f"[warn] ttl_seconds={ttl_seconds} is below minimum (60s); auto-correcting to 60 seconds."
             )
         now = datetime.now(timezone.utc)
-        naive_now = _naive_utc(now)
-        exp = naive_now + timedelta(seconds=max(60, ttl_seconds))
+        exp = now + timedelta(seconds=max(60, ttl_seconds))
         should_notify = False
         async with get_session() as s:
             # upsert link
@@ -7825,7 +8180,7 @@ def build_mcp_server() -> FastMCP:
                 previous_status = link.status
                 link.status = "pending"
                 link.reason = reason
-                link.updated_ts = naive_now
+                link.updated_ts = now
                 link.expires_ts = exp
                 s.add(link)
                 should_notify = previous_status != "pending"
@@ -7837,8 +8192,8 @@ def build_mcp_server() -> FastMCP:
                     b_agent_id=b.id or 0,
                     status="pending",
                     reason=reason,
-                    created_ts=naive_now,
-                    updated_ts=naive_now,
+                    created_ts=now,
+                    updated_ts=now,
                     expires_ts=exp,
                 )
                 s.add(link)
@@ -7861,7 +8216,7 @@ def build_mcp_server() -> FastMCP:
                     raise
                 link.status = "pending"
                 link.reason = reason
-                link.updated_ts = naive_now
+                link.updated_ts = now
                 link.expires_ts = exp
                 s.add(link)
                 await s.commit()
@@ -7899,7 +8254,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def respond_contact(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         to_agent: str,
         from_agent: str,
         accept: bool,
@@ -7910,7 +8266,10 @@ def build_mcp_server() -> FastMCP:
         """Approve or deny a contact request."""
         project = await _get_project_by_identifier(project_key)
         # Resolve remote requestor project if provided
-        a_project = project if not from_project else await _get_project_by_identifier(from_project)
+        if getattr(project, "_instance_scope", None) is not None:
+            a_project, from_agent = _instance_contact_target(project, from_project, from_agent)
+        else:
+            a_project = project if not from_project else await _get_project_by_identifier(from_project)
         a = await _get_agent(a_project, from_agent)
         b = await _get_agent(project, to_agent)
         # Warn on TTL auto-correction
@@ -7919,8 +8278,7 @@ def build_mcp_server() -> FastMCP:
                 f"[warn] ttl_seconds={ttl_seconds} is below minimum (60s); auto-correcting to 60 seconds."
             )
         now = datetime.now(timezone.utc)
-        naive_now = _naive_utc(now)
-        exp = naive_now + timedelta(seconds=max(60, ttl_seconds)) if accept else None
+        exp = now + timedelta(seconds=max(60, ttl_seconds)) if accept else None
         updated = 0
         async with get_session() as s:
             existing = await s.execute(
@@ -7934,7 +8292,7 @@ def build_mcp_server() -> FastMCP:
             link = existing.scalars().first()
             if link:
                 link.status = "approved" if accept else "blocked"
-                link.updated_ts = naive_now
+                link.updated_ts = now
                 link.expires_ts = exp
                 s.add(link)
                 updated = 1
@@ -7949,8 +8307,8 @@ def build_mcp_server() -> FastMCP:
                         b_agent_id=b.id,
                         status="approved",
                         reason="",
-                        created_ts=naive_now,
-                        updated_ts=naive_now,
+                        created_ts=now,
+                        updated_ts=now,
                         expires_ts=exp,
                     ))
                     updated = 1
@@ -7968,7 +8326,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def list_contacts(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         format: Optional[str] = None,
     ) -> list[dict[str, Any]]:
@@ -8002,7 +8361,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def set_contact_policy(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         policy: str,
         format: Optional[str] = None,
@@ -8031,7 +8391,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def fetch_inbox(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         limit: int = 20,
         urgent_only: bool = False,
@@ -8118,7 +8479,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def fetch_topic(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         topic_name: str,
         limit: int = 50,
         include_bodies: bool = True,
@@ -8175,7 +8537,7 @@ def build_mcp_server() -> FastMCP:
             if since_ts:
                 since_dt = _parse_iso(since_ts)
                 if since_dt:
-                    stmt = stmt.where(Message.created_ts > _naive_utc(since_dt))
+                    stmt = stmt.where(Message.created_ts > _aware_utc(since_dt))
             result = await session.execute(stmt)
             rows = result.all()
         messages: list[dict[str, Any]] = []
@@ -8196,7 +8558,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def mark_message_read(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         message_id: int,
         format: Optional[str] = None,
@@ -8266,7 +8629,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def acknowledge_message(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         message_id: int,
         format: Optional[str] = None,
@@ -8347,7 +8711,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def macro_start_session(
         ctx: Context,
-        human_key: str,
+        *,
+        human_key: PublishedScopeArgument = None,
         program: str,
         model: str,
         task_description: str = "",
@@ -8377,7 +8742,7 @@ def build_mcp_server() -> FastMCP:
             _file_reservation_run = await _file_reservation_tool.run(
                 {
                     "ctx": ctx,
-                    "project_key": project.human_key,
+                    "project_key": SINGLE_SCOPE_KEY if getattr(project, "_instance_scope", None) else project.human_key,
                     "agent_name": agent.name,
                     "paths": file_reservation_paths,
                     "ttl_seconds": file_reservation_ttl_seconds,
@@ -8481,7 +8846,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def macro_file_reservation_cycle(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         paths: list[str],
         ttl_seconds: int = 3600,
@@ -8543,7 +8909,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def macro_contact_handshake(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         requester: Optional[str] = None,
         target: Optional[str] = None,
         reason: str = "",
@@ -8568,6 +8935,10 @@ def build_mcp_server() -> FastMCP:
         real_requester = (requester or agent_name or "").strip()
         real_target = (target or to_agent or "").strip()
         target_project_key = (to_project or "").strip()
+        instance_scope = await _current_instance_scope()
+        if instance_scope is not None:
+            qualifier, real_target = _split_qualified_recipient(real_target)
+            target_project_key = _instance_contact_key(instance_scope, to_project, qualifier) or ""
         if not real_requester or not real_target:
             # Best-effort inference to honor "obvious intent"
             try:
@@ -8624,7 +8995,7 @@ def build_mcp_server() -> FastMCP:
                 is_not_found = isinstance(exc, NoResultFound) or (
                     isinstance(exc, ToolExecutionError) and exc.error_type == "NOT_FOUND"
                 )
-                if is_not_found and register_if_missing and validate_agent_name_format(real_target):
+                if instance_scope is None and is_not_found and register_if_missing and validate_agent_name_format(real_target):
                     settings = get_settings()
                     b = await _get_or_create_agent(
                         project,
@@ -8642,8 +9013,7 @@ def build_mcp_server() -> FastMCP:
                     f"[warn] ttl_seconds={ttl_seconds} is below minimum (60s); auto-correcting to 60 seconds."
                 )
             now = datetime.now(timezone.utc)
-            naive_now = _naive_utc(now)
-            exp = naive_now + timedelta(seconds=max(60, ttl_seconds))
+            exp = now + timedelta(seconds=max(60, ttl_seconds))
 
             async with get_session() as s:
                 existing = await s.execute(
@@ -8658,7 +9028,7 @@ def build_mcp_server() -> FastMCP:
                 if link:
                     link.status = "approved"
                     link.reason = reason
-                    link.updated_ts = naive_now
+                    link.updated_ts = now
                     link.expires_ts = exp
                     s.add(link)
                 else:
@@ -8669,8 +9039,8 @@ def build_mcp_server() -> FastMCP:
                         b_agent_id=b.id or 0,
                         status="approved",
                         reason=reason,
-                        created_ts=naive_now,
-                        updated_ts=naive_now,
+                        created_ts=now,
+                        updated_ts=now,
                         expires_ts=exp,
                     )
                     s.add(link)
@@ -8692,7 +9062,7 @@ def build_mcp_server() -> FastMCP:
                         raise
                     link.status = "approved"
                     link.reason = reason
-                    link.updated_ts = naive_now
+                    link.updated_ts = now
                     link.expires_ts = exp
                     s.add(link)
                     await s.commit()
@@ -8745,7 +9115,9 @@ def build_mcp_server() -> FastMCP:
                 "format": "json",
             }
             if target_project_key:
-                respond_payload["from_project"] = project_key
+                respond_payload["from_project"] = (
+                    SINGLE_SCOPE_KEY if instance_scope is not None and project_key is None else project_key
+                )
             respond_tool_result = await respond_tool.run(respond_payload)
             response_result = cast(dict[str, Any], respond_tool_result.structured_content or {})
 
@@ -8780,7 +9152,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("search_messages", cluster=CLUSTER_SEARCH, capabilities={"search"}, project_arg="project_key")
     async def search_messages(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         query: str,
         limit: int = 20,
         format: Optional[str] = None,
@@ -8952,7 +9325,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("summarize_thread", cluster=CLUSTER_SEARCH, capabilities={"summarization", "search"}, project_arg="project_key")
     async def summarize_thread(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         thread_id: str,
         include_examples: bool = False,
         llm_mode: bool = True,
@@ -9171,7 +9545,7 @@ def build_mcp_server() -> FastMCP:
             raise ToolExecutionError("PROJECT_NOT_FOUND", "Project has no id.", recoverable=True)
 
         max_messages = min(max_messages, 500)
-        now = _naive_utc()
+        now = _aware_utc()
         window_start = now - timedelta(hours=since_hours)
 
         # ── Idempotency: check for cached summary within 5-min tolerance ──
@@ -9358,7 +9732,8 @@ def build_mcp_server() -> FastMCP:
     )
     async def fetch_summary(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         since_hours: float = 24.0,
         limit: int = 5,
         format: Optional[str] = None,
@@ -9382,7 +9757,7 @@ def build_mcp_server() -> FastMCP:
         if project.id is None:
             raise ToolExecutionError("PROJECT_NOT_FOUND", "Project has no id.", recoverable=True)
 
-        cutoff = _naive_utc() - timedelta(hours=since_hours)
+        cutoff = _aware_utc() - timedelta(hours=since_hours)
         await ensure_schema()
         async with get_session() as session:
             stmt = (
@@ -9470,7 +9845,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("file_reservation_paths", cluster=CLUSTER_FILE_RESERVATIONS, capabilities={"file_reservations", "repository"}, project_arg="project_key", agent_arg="agent_name")
     async def file_reservation_paths(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         paths: list[str],
         ttl_seconds: int = 3600,
@@ -9595,7 +9971,7 @@ def build_mcp_server() -> FastMCP:
                     .where(
                         cast(Any, FileReservation.project_id) == project_id,
                         cast(Any, FileReservation.released_ts).is_(None),
-                        cast(Any, FileReservation.expires_ts) > _naive_utc(),
+                        cast(Any, FileReservation.expires_ts) > _aware_utc(),
                     )
                 )
                 existing_reservations = [(row[0], row[1]) for row in existing_rows.all()]
@@ -9714,7 +10090,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("release_file_reservations", cluster=CLUSTER_FILE_RESERVATIONS, capabilities={"file_reservations"}, project_arg="project_key", agent_arg="agent_name")
     async def release_file_reservations_tool(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         paths: Optional[list[str]] = None,
         file_reservation_ids: Optional[list[int]] = None,
@@ -9774,8 +10151,7 @@ def build_mcp_server() -> FastMCP:
             if project.id is None or agent.id is None:
                 raise ValueError("Project and agent must have ids before releasing file_reservations.")
             await ensure_schema()
-            now = datetime.now(timezone.utc)
-            naive_now = _naive_utc(now)  # Compute once for consistency
+            now = _aware_utc()
             reservations: list[FileReservation] = []
             async with get_session() as session:
                 select_stmt = (
@@ -9817,7 +10193,7 @@ def build_mcp_server() -> FastMCP:
                                     cast(Any, FileReservation.released_ts).is_(None),
                                     cast(Any, FileReservation.id) == reservation_id,
                                 )
-                                .values(released_ts=naive_now)  # Use naive UTC for SQLite compatibility
+                                .values(released_ts=now)
                                 # The session holds every selected reservation,
                                 # so the default 'auto' synchronisation walks
                                 # them on each of these statements -- 4.7s for a
@@ -9840,10 +10216,10 @@ def build_mcp_server() -> FastMCP:
                                     cast(Any, Agent.id) == agent.id,
                                     or_(
                                         cast(Any, Agent.last_active_ts).is_(None),
-                                        cast(Any, Agent.last_active_ts) < naive_now,
+                                        cast(Any, Agent.last_active_ts) < now,
                                     ),
                                 )
-                                .values(last_active_ts=naive_now)
+                                .values(last_active_ts=now)
                             )
                         await session.commit()
             # Report only what this call actually released. A concurrent caller
@@ -9855,10 +10231,10 @@ def build_mcp_server() -> FastMCP:
             reservations = [r for r in reservations if r.id in released_set]
             affected = len(reservations)
             for reservation in reservations:
-                reservation.released_ts = naive_now
+                reservation.released_ts = now
             if reservations:
-                if agent.last_active_ts is None or agent.last_active_ts < naive_now:
-                    agent.last_active_ts = naive_now
+                if agent.last_active_ts is None or agent.last_active_ts < now:
+                    agent.last_active_ts = now
                 await _write_file_reservation_records(
                     project,
                     [(reservation, agent) for reservation in reservations],
@@ -9956,7 +10332,6 @@ def build_mcp_server() -> FastMCP:
             )
 
         now = datetime.now(timezone.utc)
-        naive_now = _naive_utc(now)
         async with get_session() as session:
             await session.execute(
                 update(FileReservation)
@@ -9964,11 +10339,11 @@ def build_mcp_server() -> FastMCP:
                     cast(Any, FileReservation.id) == file_reservation_id,
                     cast(Any, FileReservation.released_ts).is_(None),
                 )
-                .values(released_ts=naive_now)  # Use naive UTC for SQLite compatibility
+                .values(released_ts=now)
             )
             await session.commit()
 
-        reservation.released_ts = naive_now
+        reservation.released_ts = now
         await _write_file_reservation_records(
             project,
             [(reservation, holder)],
@@ -10058,7 +10433,8 @@ def build_mcp_server() -> FastMCP:
     @_instrument_tool("renew_file_reservations", cluster=CLUSTER_FILE_RESERVATIONS, capabilities={"file_reservations"}, project_arg="project_key", agent_arg="agent_name")
     async def renew_file_reservations(
         ctx: Context,
-        project_key: str,
+        *,
+        project_key: PublishedScopeArgument = None,
         agent_name: str,
         extend_seconds: int = 1800,
         paths: Optional[list[str]] = None,
@@ -10084,7 +10460,7 @@ def build_mcp_server() -> FastMCP:
         Returns
         -------
         dict
-            { renewed: int, file_reservations: [{id, path_pattern, old_expires_ts, new_expires_ts}] }
+            { renewed: int, file_reservations: [...], conflict_check: {version: 1, project_key, paths, conflicts: [{agent, path_pattern}]} }
         """
         if get_settings().tools_log_enabled:
             try:
@@ -10106,10 +10482,16 @@ def build_mcp_server() -> FastMCP:
         if project.id is None or agent.id is None:
             raise ValueError("Project and agent must have ids before renewing file_reservations.")
         await ensure_schema()
-        now = datetime.now(timezone.utc)
         bump = max(60, int(extend_seconds))
-
+        updated: list[dict[str, Any]] = []
+        conflicts: list[dict[str, str]] = []
         async with get_session() as session:
+            # SQLite's legacy driver does not start a transaction for SELECT.
+            # Lock before either read so renewal and the checked conflict scope
+            # are one database snapshot, including a definitive zero renewal.
+            if session.bind.dialect.name == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            now = datetime.now(timezone.utc)
             stmt = (
                 select(FileReservation)
                 .where(
@@ -10121,49 +10503,36 @@ def build_mcp_server() -> FastMCP:
             )
             if file_reservation_ids:
                 stmt = stmt.where(cast(Any, FileReservation.id).in_(file_reservation_ids))
-            # Note: paths filtering is done post-query with fnmatch to support glob patterns
             result = await session.execute(stmt)
-            file_reservations: list[FileReservation] = list(result.scalars().all())
-
-        # Filter by paths using the same symmetric overlap semantics as release.
-        if paths and file_reservations:
-            filtered = []
-            for fr in file_reservations:
-                for p in paths:
-                    if _patterns_overlap(fr.path_pattern, p):
-                        filtered.append(fr)
-                        break
-            file_reservations = filtered
-
-        if not file_reservations:
-            await ctx.info(f"No active file_reservations to renew for '{agent.name}'.")
-            return {"renewed": 0, "file_reservations": []}
-
-        # Renewing something real is the heartbeat of an agent mid-edit. A
-        # no-op renew is not: counting that would let a retired identity's
-        # leftover cleanup calls keep it looking alive (it would drift back
-        # into the 30-day broadcast recipient set, among other things).
-        await _touch_agent_activity(agent)
-
-        updated: list[dict[str, Any]] = []
-        async with get_session() as session:
-            for file_reservation in file_reservations:
-                old_exp = file_reservation.expires_ts
-                if getattr(old_exp, "tzinfo", None) is None:
-                    from datetime import timezone as _tz
-                    old_exp = old_exp.replace(tzinfo=_tz.utc)
-                base = old_exp if old_exp > now else now
-                # Convert to naive UTC for SQLite compatibility
-                file_reservation.expires_ts = _naive_utc(base + timedelta(seconds=bump))
-                session.add(file_reservation)
-                updated.append(
-                    {
-                        "id": file_reservation.id,
-                        "path_pattern": file_reservation.path_pattern,
-                        "old_expires_ts": _iso(old_exp),
-                        "new_expires_ts": _iso(file_reservation.expires_ts),
-                    }
+            file_reservations = list(result.scalars().all())
+            if paths:
+                file_reservations = [fr for fr in file_reservations
+                    if any(_patterns_overlap(fr.path_pattern, path) for path in paths)]
+            checked_paths = list(paths) if paths is not None else [fr.path_pattern for fr in file_reservations]
+            if checked_paths:
+                foreign = await session.execute(
+                    select(FileReservation, Agent.name)
+                    .join(Agent, cast(Any, Agent.id) == FileReservation.agent_id)
+                    .where(
+                        cast(Any, FileReservation.project_id) == project.id,
+                        cast(Any, FileReservation.agent_id) != agent.id,
+                        cast(Any, FileReservation.exclusive).is_(True),
+                        cast(Any, FileReservation.released_ts).is_(None),
+                        cast(Any, FileReservation.expires_ts) > now,
+                    ).order_by(asc(cast(Any, FileReservation.id)))
                 )
+                conflicts = [{"agent": name, "path_pattern": fr.path_pattern}
+                    for fr, name in foreign.all()
+                    if any(_patterns_overlap(fr.path_pattern, path) for path in checked_paths)]
+            for file_reservation in file_reservations:
+                old_exp = _aware_utc(file_reservation.expires_ts)
+                base = old_exp if old_exp > now else now
+                file_reservation.expires_ts = _aware_utc(base + timedelta(seconds=bump))
+                session.add(file_reservation)
+                updated.append({"id": file_reservation.id, "path_pattern": file_reservation.path_pattern,
+                    "old_expires_ts": _iso(old_exp), "new_expires_ts": _iso(file_reservation.expires_ts)})
+            if updated:
+                await _touch_agent_activity(agent, session=session)
             await session.commit()
 
         # Update Git artifacts for the renewed file_reservations
@@ -10172,7 +10541,9 @@ def build_mcp_server() -> FastMCP:
             [(reservation, agent) for reservation in file_reservations],
         )
         await ctx.info(f"Renewed {len(updated)} file_reservation(s) for '{agent.name}'.")
-        return {"renewed": len(updated), "file_reservations": updated}
+        return {"renewed": len(updated), "file_reservations": updated,
+            "conflict_check": {"version": 1, "project_key": project_key,
+                "paths": checked_paths, "conflicts": conflicts}}
 
     # --- Build slots (coarse concurrency control) --------------------------------------------
     # Only registered when WORKTREES_ENABLED=1 to reduce token overhead for single-worktree setups
@@ -11876,17 +12247,8 @@ def build_mcp_server() -> FastMCP:
 
         if project is None:
             # Auto-detect project by agent name if uniquely identifiable
-            async with get_session() as s_auto:
-                rows = await s_auto.execute(
-                    select(Project)
-                    .join(Agent, cast(Any, Agent.project_id) == Project.id)
-                    .where(func.lower(Agent.name) == agent.lower())
-                    .limit(2)
-                )
-                projects = [row[0] for row in rows.all()]
-            if len(projects) == 1:
-                project_obj = projects[0]
-            else:
+            project_obj = await _get_unique_project_by_agent_name(agent)
+            if project_obj is None:
                 raise ValueError("project parameter is required for inbox resource")
         else:
             project_obj = await _get_project_by_identifier(project)
@@ -11953,17 +12315,8 @@ def build_mcp_server() -> FastMCP:
                 pass
 
         if project is None:
-            async with get_session() as s_auto:
-                rows = await s_auto.execute(
-                    select(Project)
-                    .join(Agent, cast(Any, Agent.project_id) == Project.id)
-                    .where(func.lower(Agent.name) == agent.lower())
-                    .limit(2)
-                )
-                projects = [row[0] for row in rows.all()]
-            if len(projects) == 1:
-                project_obj = projects[0]
-            else:
+            project_obj = await _get_unique_project_by_agent_name(agent)
+            if project_obj is None:
                 raise ValueError("project parameter is required for urgent view")
         else:
             project_obj = await _get_project_by_identifier(project)
@@ -12028,17 +12381,8 @@ def build_mcp_server() -> FastMCP:
                 pass
 
         if project is None:
-            async with get_session() as s_auto:
-                rows = await s_auto.execute(
-                    select(Project)
-                    .join(Agent, cast(Any, Agent.project_id) == Project.id)
-                    .where(func.lower(Agent.name) == agent.lower())
-                    .limit(2)
-                )
-                projects = [row[0] for row in rows.all()]
-            if len(projects) == 1:
-                project_obj = projects[0]
-            else:
+            project_obj = await _get_unique_project_by_agent_name(agent)
+            if project_obj is None:
                 raise ValueError("project parameter is required for ack view")
         else:
             project_obj = await _get_project_by_identifier(project)
@@ -12115,17 +12459,8 @@ def build_mcp_server() -> FastMCP:
                 pass
 
         if project is None:
-            async with get_session() as s_auto:
-                rows = await s_auto.execute(
-                    select(Project)
-                    .join(Agent, cast(Any, Agent.project_id) == Project.id)
-                    .where(func.lower(Agent.name) == agent.lower())
-                    .limit(2)
-                )
-                projects = [row[0] for row in rows.all()]
-            if len(projects) == 1:
-                project_obj = projects[0]
-            else:
+            project_obj = await _get_unique_project_by_agent_name(agent)
+            if project_obj is None:
                 raise ValueError("project parameter is required for stale acks view")
         else:
             project_obj = await _get_project_by_identifier(project)
@@ -12207,17 +12542,8 @@ def build_mcp_server() -> FastMCP:
                 pass
 
         if project is None:
-            async with get_session() as s_auto:
-                rows = await s_auto.execute(
-                    select(Project)
-                    .join(Agent, cast(Any, Agent.project_id) == Project.id)
-                    .where(func.lower(Agent.name) == agent.lower())
-                    .limit(2)
-                )
-                projects = [row[0] for row in rows.all()]
-            if len(projects) == 1:
-                project_obj = projects[0]
-            else:
+            project_obj = await _get_unique_project_by_agent_name(agent)
+            if project_obj is None:
                 raise ValueError("project parameter is required for ack-overdue view")
         else:
             project_obj = await _get_project_by_identifier(project)
@@ -12291,17 +12617,8 @@ def build_mcp_server() -> FastMCP:
                 pass
 
         if project is None:
-            async with get_session() as s_auto:
-                rows = await s_auto.execute(
-                    select(Project)
-                    .join(Agent, cast(Any, Agent.project_id) == Project.id)
-                    .where(func.lower(Agent.name) == agent.lower())
-                    .limit(2)
-                )
-                projects = [row[0] for row in rows.all()]
-            if len(projects) == 1:
-                project_obj = projects[0]
-            else:
+            project_obj = await _get_unique_project_by_agent_name(agent)
+            if project_obj is None:
                 raise ValueError("project parameter is required for mailbox resource")
         else:
             project_obj = await _get_project_by_identifier(project)
@@ -12370,17 +12687,8 @@ def build_mcp_server() -> FastMCP:
             except Exception:
                 pass
         if project is None:
-            async with get_session() as s_auto:
-                rows = await s_auto.execute(
-                    select(Project)
-                    .join(Agent, cast(Any, Agent.project_id) == Project.id)
-                    .where(func.lower(Agent.name) == agent.lower())
-                    .limit(2)
-                )
-                projects = [row[0] for row in rows.all()]
-            if len(projects) == 1:
-                project_obj = projects[0]
-            else:
+            project_obj = await _get_unique_project_by_agent_name(agent)
+            if project_obj is None:
                 raise ValueError("project parameter is required for mailbox-with-commits resource")
         else:
             project_obj = await _get_project_by_identifier(project)
@@ -12439,17 +12747,8 @@ def build_mcp_server() -> FastMCP:
 
         if project is None:
             # Auto-detect project by agent name if uniquely identifiable
-            async with get_session() as s_auto:
-                rows = await s_auto.execute(
-                    select(Project)
-                    .join(Agent, cast(Any, Agent.project_id) == Project.id)
-                    .where(func.lower(Agent.name) == agent.lower())
-                    .limit(2)
-                )
-                projects = [row[0] for row in rows.all()]
-            if len(projects) == 1:
-                project_obj = projects[0]
-            else:
+            project_obj = await _get_unique_project_by_agent_name(agent)
+            if project_obj is None:
                 raise ValueError("project parameter is required for outbox resource")
         else:
             project_obj = await _get_project_by_identifier(project)

@@ -85,6 +85,8 @@ The installer performs the following steps.
 4. Build a self-contained local marketplace and register the Codex plugin
 5. On macOS, actually bootstrap `org.agentstack.codex-app-bridge` into launchd; if the GUI domain rejects it, start the Bridge in supervised-background mode
 
+Registering the plugin is not enough to run its lifecycle hooks. After installation, open `/hooks` in Codex, review and approve the AgentStack hooks, then start a new Codex process before launching a child. An already-running process is not guaranteed to refire SessionStart.
+
 launchd availability is not inferred from login information. It is determined by whether bootstrap, enable, and kickstart against `gui/$UID` all succeed. If this fails during headless SSH, display sleep, or another condition, the installer leaves no live plist and switches to a background supervisor with `bridge-supervisor.pid`. This supervisor restarts the Bridge child process after five seconds by default when it exits. The install manifest and doctor record and display the method actually selected, not the preferred one.
 
 Primary options:
@@ -93,14 +95,33 @@ Primary options:
 | --- | --- |
 | `--install-dir PATH` | Location for integration source and manifest |
 | `--runtime-dir PATH` | Location for the private socket, bindings, snapshot, delivery database, and logs |
-| `--no-service` | Start neither launchd nor supervised background. Required outside macOS |
+| `--agent-mail-env PATH` | Absolute path to the Mail bearer reference file. If it does not exist yet, the installer warns; the token is not copied |
+| `--signals-dir PATH` | Absolute path to the ORRERY Mail signals directory |
+| `--python-bin PATH` | Executable Python interpreter for the Bridge |
+| `--no-service` | Start neither launchd nor supervised background. The default outside macOS (no service is installed even without it) |
 | `--no-plugin` | Build the marketplace without registering the Codex plugin |
+| `--refresh-plugin-only` | Reinstall only an existing enabled Codex plugin from the deployed payload, without changing Bridge state |
 | `--wake-limit COUNT` | Cold-wake limit per root task per hour |
 | `--stale-after SECONDS` | Threshold for changing a waiting runtime to dormant, from 300 to 604800 seconds |
 | `--retry-max-attempts N` | Maximum number of ORRERY Mail registration retry calls |
 | `--retry-max-age SECONDS` | Maximum time registration retries are retained |
 | `--retry-max-backoff SECONDS` | Upper bound for registration retry backoff |
 | `--skip-git-check` | Explicitly disable the trust check only for a reviewed non-Git workspace |
+
+### Refreshing an existing plugin after a core update
+
+Core `install.sh` deploys the child MCP proxy and plugin source, but does not update the optional plugin's marketplace snapshot or Codex cache. When `agentstack-codex-app@agentstack-local` is already installed and enabled, refresh it after deploying the core payload. Explicitly target the **parent/shared CODEX_HOME** that owns the plugin registry.
+
+```bash
+CODEX_HOME="$HOME/.codex" \
+./scripts/install-codex-app-integration.sh \
+  --refresh-plugin-only \
+  --install-dir "$HOME/.agentstack/integrations/codex_app"
+```
+
+Add `--dry-run` to perform only the read-only preflight. Refresh rebuilds the snapshot from the deployed integration and runs the official `codex plugin add` path only when the exact plugin is installed and enabled and its existing local marketplace root matches. An absent or disabled plugin is skipped with a reason; it is never installed or enabled implicitly. A different marketplace, an unreadable registry, or a mismatch in the hooks, runner, or recorder selected in the CLI cache is an error.
+
+This path does not reconfigure env, plist, service, or install-state. **A full installer run with `--no-service` is not a substitute for a pure plugin refresh.** After refresh, open `/hooks` in Codex and review/approve the AgentStack lifecycle hooks, then verify the SessionStart ID mapping in a new Codex process/thread. It does not promise to refire SessionStart in an already-running child.
 
 To run a `--no-service` installation in the foreground, execute the generated runner.
 
@@ -111,6 +132,8 @@ To run a `--no-service` installation in the foreground, execute the generated ru
 ## Verification
 
 The dedicated doctor checks the manifest, file modes, payload, marketplace, plugin, actual service mode, socket, binding store, stale drain, and delivery errors together. For launchd it checks `state = running` or a positive `pid`, not merely registration. For supervised background it checks that the supervisor named by the pidfile is alive.
+
+The core `agentstack-doctor` also reports the exact `codex` binary and shared `CODEX_HOME` selected by the child launcher, and distinguishes a missing, disabled, or enabled history-binding plugin. When hook approval cannot be established from stable public information, it reports the state as unknown and directs the operator to `/hooks`. This diagnostic does not treat a Claude-only installation as broken.
 
 ```bash
 ~/.agentstack/integrations/codex_app/bin/doctor-codex-app-integration
@@ -134,7 +157,7 @@ Both launchd and supervised-background logs are in the following locations by de
 
 The `SessionStart` / `SubagentStart` hooks add context instructing the agent to first call `agentstack.bootstrap` with the current `session_id` and, when needed, `agent_id`. The first bootstrap pins an MCP process to one Bridge binding. Subsequent tool calls do not accept the project key, agent name, or owner token from the agent.
 
-The proxy exposes these nine tools:
+The proxy exposes these ten tools:
 
 - `bootstrap`
 - `fetch_inbox`
@@ -144,11 +167,22 @@ The proxy exposes these nine tools:
 - `renew_reservations`
 - `release_reservations`
 - `runtime_status`
+- `show_files` (turns files or images you created or changed into chips in the cockpit's History; see below)
 - `whois` (to confirm a recipient name; names are case-sensitive)
+
+`show_files` stays inside the proxy. It sends nothing to the Mail server, writes nothing and does not read the files. Like the other local tools, it works only after the binding (bootstrap). It checks 1 to 8 paths with `lstat` only and returns whether each exists, whether it is a regular file or an image, and its size (`present` lists the regular files). Relative paths are checked only against the agent's working folder when the binding knows it (a Codex App snapshot); the proxy's own cwd is never used. Otherwise a relative path is not checked (`checked: false`), while an absolute path is. When the working folder is known, a path outside it is not even lstat'ed and is reported as `outside_working_folder: true`. The cockpit turns this recorded call into History chips; the preview keeps doing its own checks (inside the working folder, kind and size). The managed instructions for Claude, Codex, dsh and Hermes and the bundled `/log` and `/delegate` ask agents to call it before their final report when there is a file to show. Claude's settings template allows it without a prompt.
+
+`reserve_files`, `renew_reservations`, and `release_reservations` accept physical absolute paths and forward them unchanged under the same bound identity and Mail namespace. In managed `workspace-v1` sessions, acquire using the physical absolute path with symlinks resolved (for example, `str(Path(target).resolve())`), then use that same path to renew/release. Guard denials also display the required path. Existing relative paths and glob patterns remain accepted unchanged for legacy sessions; the proxy does not derive a cwd from the project key or protected roots. Absolute globs also pass through unchanged, so use a physical path for their fixed prefix. Parent `..` components, invalid characters, empty strings, and batch/length limit violations remain rejected.
+
+Managed sessions that acquired only relative reservations must load the updated proxy through the normal resume/restart procedure, release obsolete leases by ID as their owner, and reacquire physical absolute paths. Existing leases are not migrated automatically. This does not activate the candidate/global/fresh server or change the binding, sandbox, or editing permissions.
 
 When a tool call fails, the proxy returns the first line of the Mail server's own error (anything that looks like a token is replaced with `[redacted]`, and the line is cut at 600 characters). It used to return only the fixed text "ORRERY Mail tool call failed", so a child hit by a plain validation error such as a misspelled recipient never learned why and gave up instead of correcting the name.
 
 A root task passes only `session_id`. A subagent passes the same `session_id` and its own `agent_id`; bindings that do not match the parent lineage recorded by the Bridge are rejected.
+
+The proxy a launcher such as `spawn_child.sh` gives a child does not use the Bridge: it is bound directly to the child's name, project and token at startup. Its `lineage` is not a Codex App lineage. `parent_agent` names the ORRERY parent the launcher passed in `AGENTSTACK_PROXY_PARENT_AGENT` (`kind` is `child`); an agent with no parent, such as `--standalone`, is `kind: root` with `parent_agent: null`. The launcher also records the parent in the child's private state (`parent_agent` in `child-agents/<name>.json`), so a dashboard resume that rebuilds the proxy config passes the same parent. The launcher stops before the CLI starts when the generated proxy could not state the parent: a parent name the proxy does not accept, or no proxy prepared while the inherited Codex config enables the Bridge plugin.
+
+A proxy a launcher bound at startup also accepts arguments shaped for raw ORRERY Mail, because a conversation resumed after using raw Mail keeps calling the tools that way. `project_key`, `agent_name` and `sender_name` are ignored when they match the binding and refused with the reason when they do not. In a raw-style `whois`, `agent_name` is taken as the agent to look up. A `registration_token` or `sender_token` from the model is never used or forwarded. Any other argument outside the schema is refused with the list of accepted arguments. For this proxy `runtime_status` reports `state: bound` (the binding exists) without contacting Mail.
 
 ## Inbox notifications and cold wake
 

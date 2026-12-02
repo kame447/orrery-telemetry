@@ -6,20 +6,30 @@
 # the only thing it decides is which portraits ship: the nine the cast uses,
 # not all fifty. Anything the bundle does not contain, a visitor cannot load.
 #
-#   dashboard/demo/build.sh [outdir]     # default: dashboard/demo/dist
+#   dashboard/demo/build.sh [outdir] [--enable-dsh]
 #
 # Serve the result at any path; nothing in it is absolute.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DASH="$(dirname "$HERE")"
-OUT="${1:-$HERE/dist}"
+OUT="$HERE/dist"
+DSH_DEMO=false
+for arg in "$@"; do
+  case "$arg" in
+    --enable-dsh) DSH_DEMO=true ;;
+    *) OUT="$arg" ;;
+  esac
+done
 
 rm -rf "$OUT"
 mkdir -p "$OUT/demo" "$OUT/assets" "$OUT/portraits_64"
 
 cp "$HERE/demo_api.js" "$HERE/demo_tour.js" "$OUT/demo/"
-cp "$DASH/theme_core.js" "$DASH/theme_controller.js" "$DASH/theme_light.css" "$OUT/"
+cp "$DASH/network_node.js" "$DASH/network_core.js" "$DASH/theme_core.js" "$DASH/theme_controller.js" "$DASH/theme_light.css" "$OUT/"
+cp "$DASH/help_map.js" "$DASH/help_map.css" "$OUT/"
+cp "$DASH/tour_cue.js" "$DASH/tour_cue.css" "$OUT/"
+cp "$DASH/mobile/conversation_markdown.js" "$DASH/mail_markdown.css" "$OUT/"
 
 # Story files, if any. Each registers itself on window and must load
 # before demo_api.js, which picks among whatever it finds there.
@@ -31,12 +41,15 @@ for f in "$HERE"/story_*.js; do
 "
 done
 cp "$DASH"/assets/*.svg "$OUT/assets/"
+if [ "$DSH_DEMO" = true ]; then
+  cp "$DASH/../integrations/dsh/assets/deepseek.svg" "$OUT/assets/deepseek.svg"
+fi
 cp "$HERE/PORTRAITS.txt" "$OUT/PORTRAITS.txt"
 
 # Turn the demo on in the bundle itself. Without this the bare URL loads a
 # dashboard with no server behind it and sits on ACQUIRING TELEMETRY —
 # and a demo whose front door has to be typed with ?demo=1 is not one.
-python3 - "$DASH/index.html" "$OUT/index.html" "$STORIES" <<'PY'
+python3 - "$DASH/index.html" "$OUT/index.html" "$STORIES" "$DSH_DEMO" <<'PY'
 import os, sys
 src, dst = sys.argv[1], sys.argv[2]
 stories = [l.strip() for l in (sys.argv[3] if len(sys.argv) > 3 else "").split("\n") if l.strip()]
@@ -55,7 +68,8 @@ def stamp(rel):
     return rel + "?v=" + hashlib.sha256(data).hexdigest()[:12]
 tags = "".join('<script src="%s"></script>\n' % stamp("demo/" + f) for f in stories)
 anchor_stamped = '<script src="%s"></script>' % stamp("demo/demo_api.js")
-s = s.replace(anchor, "<script>window.AGENTSTACK_DEMO_FORCE=1</script>\n"
+s = s.replace(anchor, "<script>window.AGENTSTACK_DEMO_FORCE=1;window.AGENTSTACK_DEMO_DSH="
+              + ("true" if sys.argv[4] == "true" else "false") + "</script>\n"
               + tags + anchor_stamped, 1)
 s = s.replace('<script src="demo/demo_tour.js" defer></script>',
               '<script src="%s" defer></script>' % stamp("demo/demo_tour.js"), 1)
@@ -93,12 +107,12 @@ while IFS= read -r sci; do
   [ -n "$sci" ] || continue
   [ -f "$DASH/portraits_64/$sci.png" ] || {
     echo "missing portrait: $sci" >&2; exit 1; }
-  # The licence check used to live in someone's head, and that is where it
-  # failed: a story added an agent whose Commons portrait is CC BY-SA, the
-  # build shipped it, and only a screenshot showed anything was wrong.
+  # Which faces go on the public site is decided in PORTRAITS_CLEARED.txt,
+  # not by whatever happens to exist in portraits_64/: the check used to live
+  # in someone's head, and only a screenshot showed when it had slipped.
   grep -qx "$sci" "$HERE/PORTRAITS_CLEARED.txt" || {
     echo "portrait not cleared for publication: $sci" >&2
-    echo "  verify its Commons licence, then add it to PORTRAITS_CLEARED.txt" >&2
+    echo "  check its provenance in docs/third-party.md, then add it to PORTRAITS_CLEARED.txt" >&2
     exit 1; }
   cp "$DASH/portraits_64/$sci.png" "$OUT/portraits_64/"
   n=$((n + 1))

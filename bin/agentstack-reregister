@@ -10,14 +10,72 @@ set -euo pipefail
 set +x 2>/dev/null || true
 
 PROG="agentstack-reregister"
-die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+emit_diagnostic() {
+  local stage="$1" reason="$2" credential_source="${3:-}"
+  local curl_exit="${AGS_REGISTRATION_DIAG_CURL_EXIT:-}"
+  local http_status="${AGS_REGISTRATION_DIAG_HTTP_STATUS:-}"
+  local rpc_code="${AGS_REGISTRATION_DIAG_RPC_CODE:-}"
+  printf '%s: stage=%s reason=%s' "$PROG" "$stage" "$reason" >&2
+  case "$credential_source" in
+    child-state|inherited|runtime-file)
+      printf ' credential_source=%s' "$credential_source" >&2
+      ;;
+  esac
+  [[ "$curl_exit" =~ ^[0-9]+$ ]] && printf ' curl_exit=%s' "$curl_exit" >&2
+  [[ "$http_status" =~ ^[0-9]+$ ]] && printf ' http_status=%s' "$http_status" >&2
+  [[ "$rpc_code" =~ ^-?[0-9]+$ ]] && printf ' rpc_code=%s' "$rpc_code" >&2
+  if [[ "$reason" == "credential-unavailable" ]]; then
+    printf ' docs=docs/persistent-agents.md#credential-unavailable operator_action=required' >&2
+  fi
+  printf '\n' >&2
+}
+
+fail_diagnostic() {
+  emit_diagnostic "$@"
+  exit 1
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$SCRIPT_DIR/lib/global-client-loader.sh" || { return 2 2>/dev/null || exit 2; }
+ags_client_bootstrap "${AGENTSTACK_ENV_FILE:-${AGENTSTACK_HOME:-$SCRIPT_DIR/..}/env.sh}" "$@" || exit 2
+ags_client_select "$@" && _ags_selected_rc=0 || _ags_selected_rc=$?
+[[ "$_ags_selected_rc" == 0 || "$_ags_selected_rc" == 125 ]] || { return "$_ags_selected_rc" 2>/dev/null || exit "$_ags_selected_rc"; }
+if [[ "$_ags_selected_rc" == 0 ]]; then
+  _ags_mode="$(python3 "$SCRIPT_DIR/lib/runtime_client.py" mode)" || exit 1
+  if [[ "$_ags_mode" == "global" ]]; then
+    _ags_program="${2:-${AGENTSTACK_REREGISTER_PROGRAM:-}}"
+    _ags_model="${3:-${AGENTSTACK_REREGISTER_MODEL:-}}"
+    if [[ -n "$_ags_program" || -n "$_ags_model" ]]; then
+      _ags_program="${_ags_program:-codex}"
+      case "$_ags_program" in
+        codex) _ags_default_model="${AGENTSTACK_CODEX_MODEL:-codex}" ;;
+        claude-code) _ags_default_model="${AGENTSTACK_CLAUDE_MODEL:-claude-code}" ;;
+        *) _ags_default_model="$_ags_program" ;;
+      esac
+      _ags_result="$(python3 "$SCRIPT_DIR/lib/runtime_client.py" reconnect "$_ags_program" "${_ags_model:-$_ags_default_model}")" || exit 1
+    else
+      _ags_result="$(python3 "$SCRIPT_DIR/lib/runtime_client.py" reconnect)" || exit 1
+    fi
+    _ags_name="$(printf '%s' "$_ags_result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+    _ags_reconnect_mode="$(printf '%s' "$_ags_result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["reconnect_mode"])')"
+    if [[ "$_ags_reconnect_mode" == "observe-only" ]]; then
+      printf 'agentstack-reregister: observed %s (registration not refreshed; pass program/model)\n' "$_ags_name"
+      exit 3
+    fi
+    printf 'agentstack-reregister: registered %s\n' "$_ags_name"
+    exit 0
+  fi
+fi
+
+export AGENTSTACK_RUNTIME_MODE=legacy
 
 load_env_file() {
   local envf="$1"
   # shellcheck disable=SC1090
-  [[ -n "$envf" && -f "$envf" ]] && . "$envf"
+  if [[ -n "$envf" && -f "$envf" ]]; then
+    ags_client_bootstrap "$envf" || exit 2
+  fi
   return 0
 }
 
@@ -26,7 +84,7 @@ load_env_file "${AGENTSTACK_HOME:-$HOME/.agentstack}/env.sh"
 load_env_file "$SCRIPT_DIR/../env.sh"
 
 REGISTER_LIB="${AGENTSTACK_REGISTER_LIB:-$SCRIPT_DIR/lib/agentstack-register.sh}"
-[[ -f "$REGISTER_LIB" ]] || die "missing register library: $REGISTER_LIB"
+[[ -f "$REGISTER_LIB" ]] || fail_diagnostic "local-token" "library-unavailable"
 # shellcheck disable=SC1090
 . "$REGISTER_LIB"
 
@@ -51,7 +109,7 @@ PY
 }
 
 agent_name="${1:-${AGENT_NAME:-}}"
-[[ -n "$agent_name" ]] || die "agent name required"
+[[ -n "$agent_name" ]] || fail_diagnostic "local-token" "input-missing"
 
 program="${2:-${AGENTSTACK_REREGISTER_PROGRAM:-codex}}"
 case "$program" in
@@ -71,35 +129,54 @@ esac
 model="${3:-${AGENTSTACK_REREGISTER_MODEL:-$default_model}}"
 
 project_key="${AGENTSTACK_PROJECT_KEY:-${PROJECT_KEY:-}}"
-[[ -n "$project_key" ]] || die "AGENTSTACK_PROJECT_KEY is required"
+[[ -n "$project_key" ]] || fail_diagnostic "local-token" "input-missing"
 
 ags_mail_load_token
 
 child_state_token="$(load_child_state_token "$agent_name" 2>/dev/null || true)"
 registration_token=""
+credential_source=""
 if [[ -n "${PARENT_AGENT:-}" && -n "$child_state_token" ]]; then
   registration_token="$child_state_token"
+  credential_source="child-state"
 fi
 if [[ -z "$registration_token" ]]; then
   registration_token="${CHILD_REGISTRATION_TOKEN:-}"
+  [[ -n "$registration_token" ]] && credential_source="inherited"
 fi
 if [[ -z "$registration_token" ]]; then
   registration_token="$(ags_load_registration_token "$agent_name" 2>/dev/null || true)"
+  [[ -n "$registration_token" ]] && credential_source="runtime-file"
 fi
 if [[ -z "$registration_token" && -n "$child_state_token" ]]; then
   registration_token="$child_state_token"
+  credential_source="child-state"
 fi
-[[ -n "$registration_token" ]] || die "registration token not available for $agent_name"
+[[ -n "$registration_token" ]] || fail_diagnostic "local-token" "credential-unavailable"
 
 CHILD_REGISTRATION_TOKEN="$registration_token"
 export CHILD_REGISTRATION_TOKEN
 
 if ags_register_session "$project_key" "$program" "$model" "$prefix" "${PWD:-$project_key}" "$agent_name" "reserved" >/dev/null 2>&1; then
+  # SessionStart may have run before Mail. Claude persists its exact payload
+  # into later Bash commands, so successful recovery can now write the same
+  # self receipt without another remote call or a transcript guess.
+  if [[ "$program" == "claude-code" && -n "${AGENTSTACK_CLAUDE_SESSION_CONTEXT:-}" ]]; then
+    if ! python3 "$SCRIPT_DIR/../hooks/record-session-index.py" --reregister \
+        "${AGS_REGISTERED_AGENT_ID:-}" "${AGS_REGISTERED_AGENT_NAME:-$agent_name}" \
+        "$project_key" >/dev/null 2>&1; then
+      emit_diagnostic "session-receipt" "binding-not-written"
+    fi
+  fi
   printf 'agentstack-reregister: registered %s\n' "${AGS_REGISTERED_AGENT_NAME:-$agent_name}"
 else
   register_status=$?
   if [[ "$register_status" == "2" && "${AGS_AGENT_NAME_SUBSTITUTED:-0}" == "1" ]]; then
-    die "register_agent changed reserved identity '$agent_name' to '${AGS_SERVER_RETURNED_AGENT_NAME:-unknown}'; refusing to continue under a replacement name"
+    emit_diagnostic "identity-check" "identity-changed" "$credential_source"
+    exit 1
   fi
-  die "register_agent failed for $agent_name"
+  diag_stage="${AGS_REGISTRATION_DIAG_STAGE:-register_agent}"
+  diag_reason="${AGS_REGISTRATION_DIAG_REASON:-unknown}"
+  emit_diagnostic "$diag_stage" "$diag_reason" "$credential_source"
+  exit 1
 fi

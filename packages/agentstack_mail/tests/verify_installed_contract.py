@@ -12,7 +12,8 @@ from agentstack_mail.authorization import (
     assert_authorization_catalog_boundary,
     catalog_as_plain_data,
 )
-from agentstack_mail.contract import COMPATIBILITY_TOOLS
+from agentstack_mail.contract import COMPATIBILITY_TOOLS, published_input_schema
+from agentstack_mail.namespace_contract import SCOPE_ARGUMENTS, load_namespace_contract
 
 
 async def verify() -> None:
@@ -32,6 +33,8 @@ async def verify() -> None:
         for tool in fixture["tools"]
         if tool["name"] in COMPATIBILITY_TOOLS
     }
+    for name, record in expected.items():
+        record["inputSchema"] = published_input_schema(name, record["inputSchema"])
     expected_read_tool_descriptions = {
         tool["name"]: tool["description"]
         for tool in fixture["tools"]
@@ -67,6 +70,40 @@ async def verify() -> None:
         raise SystemExit("installed wheel must publish zero MCP resource templates")
     if prompts:
         raise SystemExit("installed wheel must publish zero MCP prompts")
+    candidate = load_namespace_contract()
+    if (
+        candidate["default_runtime"] != "legacy-v1"
+        or candidate["activation_enabled"] is not False
+        or set(candidate["tools"]) != COMPATIBILITY_TOOLS
+    ):
+        raise SystemExit("installed wheel candidate namespace contract mismatch")
+    # Fork-only legacy create guard must not appear in the projectless plan.
+    registration_schema = actual["register_agent"]["inputSchema"]
+    create_guard = registration_schema["properties"].pop("create_only", None)
+    if (create_guard != {"type": "boolean", "default": False}
+            or "create_only" in registration_schema.get("required", [])
+            or "create_only" in candidate["tools"]["register_agent"]["input_schema"]["properties"]):
+        raise SystemExit("installed wheel legacy create-only guard mismatch")
+    for name in tools:
+        properties = dict(candidate["tools"][name]["input_schema"]["properties"])
+        if name == "send_message":
+            properties.pop("reply_to")
+        if name == "summarize_thread":
+            properties.pop("message_id")
+            properties["thread_id"] = actual[name]["inputSchema"]["properties"]["thread_id"]
+        current = {
+            key: value
+            for key, value in actual[name]["inputSchema"]["properties"].items()
+            if key not in SCOPE_ARGUMENTS
+        }
+        if properties != current:
+            raise SystemExit("installed wheel candidate argument mismatch: " + name)
+    # Pin the additive #140 recovery guard separately from the frozen surface.
+    registration_schema = actual["register_agent"]["inputSchema"]
+    recovery_guard = registration_schema["properties"].pop("existing_agent_id", None)
+    if (recovery_guard != {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": None}
+            or "existing_agent_id" in registration_schema.get("required", [])):
+        raise SystemExit("installed wheel existing-owner authentication schema mismatch")
     if actual != expected:
         mismatched = sorted(
             name for name in expected if actual.get(name) != expected[name]

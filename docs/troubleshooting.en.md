@@ -11,7 +11,7 @@ Start with:
 git -C /path/to/orrery-telemetry status --short
 ```
 
-The core doctor checks the install footprint, required commands, managed blocks, managed agent names, tmux mouse support, tmux global identity environment, dashboard endpoint, and service-manager state. Use `git status` to inspect repository-side changes.
+The core doctor checks the install footprint, required commands, managed blocks (not only that the markers exist, but that the text matches the installed template; if not, it prints the command that updates it), managed agent names, tmux mouse support, tmux global identity environment, dashboard endpoint, and service-manager state. Use `git status` to inspect repository-side changes.
 
 The dashboard treats a correct JSON response from `/api/version` as canonical evidence of what is actually being served and reports it separately from launchd / systemd registration and execution. If the endpoint responds but the manager is not running it, the mode is `unmanaged-background`. Check mail-watcher health separately at `/api/mail-watcher-health`.
 
@@ -36,6 +36,21 @@ Paste the output verbatim from `--- copy from here ---` through `--- copy to her
 | availability and versions of tmux / python3 / uv / claude / codex | Whether prerequisites are present |
 
 **No tokens or Authorization headers are included.** Values are intentionally omitted and tests lock this behavior so the report can be pasted directly into chat. Add “what you did,” “what you expected,” and “what happened” in the final field. Pasting error text verbatim is fastest.
+
+## `MCP tool call requires approval, but approval policy is never`
+
+A Codex child called an inherited MCP server without an explicit allow rule for that server or tool. For example, save this TOML fragment at an absolute path and rerun the installer:
+
+```toml
+[mcp_servers.chrome-devtools]
+default_tools_approval_mode = "approve"
+```
+
+```bash
+./scripts/install.sh --codex-child-overlay /absolute/path/to/overlay.toml
+```
+
+To allow only one tool, use `approval_mode = "approve"` under `[mcp_servers.chrome-devtools.tools.take_screenshot]`. See [Delegation and child agents](delegation.en.md#codex-children-and-mcp-approvals) for details and an endpoint override example.
 
 ## Windows Mail archives exceed MAX_PATH
 
@@ -117,28 +132,37 @@ When the installer detects an occupied port, it stops before service registratio
 When a systemd user session is available:
 
 ```bash
-systemctl --user status agentstack-dashboard.service
+systemctl --user status org.agentstack.agentdashboard.service
 systemctl --user daemon-reload
 ```
 
-In environments without systemd user support and on WSL, the installer falls back to `nohup` plus a pidfile. The localhost dashboard and browser terminal can work. On WSL2 the dashboard's jump opens a new Windows Terminal (`wt.exe`) tab that attaches to tmux through `wsl.exe -d <distro>` (`AGENTSTACK_TERMINAL=auto` picks `wt`); on plain Linux jump stays unsupported.
+The installer enables the dashboard's systemd user unit on WSL2 when the user manager is available and lingering is enabled. It uses `nohup` plus a pidfile when the user manager is unavailable or it cannot confirm lingering on WSL2. The localhost dashboard and browser terminal can work. On WSL2 the dashboard's jump opens a new Windows Terminal (`wt.exe`) tab that attaches to tmux through `wsl.exe -d <distro>` (`AGENTSTACK_TERMINAL=auto` picks `wt`); on plain Linux jump stays unsupported.
 
-### On WSL2 the services vanish when the last shell closes
+### On WSL2, closing the Ubuntu windows
 
-WSL2 stops the distro's VM once no session is open, taking the `nohup`-started Mail and dashboard with it. On top of that, without linger the systemd user manager exits at the last logout. To keep them resident, set both (checked on Ubuntu 26.04 / WSL 2.7):
+**The legacy dashboard keeps WSL running automatically while agents work.** It uses WMI to create a hidden `wsl.exe` independently of the originating Windows connection and releases it after 60 idle seconds. `agentstack-doctor` reads the Windows `.wslconfig` without modifying it.
 
-```bash
-# inside WSL: keep systemd --user alive after logout
-loginctl enable-linger "$USER"
+- A Claude, Codex or Antigravity process running in tmux keeps the hold, including while waiting for approval or a reply.
+- NEW AGENT in the dashboard and `agent-start` / `agent-start-codex` reserve a hold before launching. If they cannot confirm the hold, the launch continues and the NEW AGENT notification or the shell's `WSL hold: ...` line explains why. Leftover reservations expire after three minutes.
+- A visible dashboard page also keeps the hold. Hiding or closing the page drops that reason. The dashboard service, Mail, watcher and tmux recorder connections do not count on their own.
+- The header shows the reason as `WSL kept · 2 agents` or the countdown as `WSL hold ends in 42s`. Run `agentstack-doctor` for reasons, the Windows PID and status freshness.
+- If tmux or the process list cannot be read, the hold stays for the agents last seen and the header shows `WSL kept · state unknown`. After more than 30 seconds without an update, the header shows `WSL status stale`.
+- If the hidden `wsl.exe` exits early, the dashboard tries to restart it. After three consecutive failures it waits five minutes before retrying. If the dashboard itself exits, the hold continues while the last observed agents are alive.
+
+**If automatic hold is unavailable, keep one Ubuntu window open on Windows while agents work.** Use this fallback if the header shows `WSL not kept` or if you disabled the hold. Install with `--no-wsl-anchor` or `AGENTSTACK_WSL_ANCHOR=0` to disable it, and `--wsl-anchor` to restore it. The installer saves the choice in `env.sh`.
+
+Programs started from a desktop window such as Windows Terminal can leave a Windows `wslhost.exe` running after the last window closes (observed for more than 90 seconds on WSL 2.7.13). When programs are started through the Windows SSH server, that `wslhost.exe` goes away when the connection closes. With no automatic hold or other Windows client, WSL stopped about 15 seconds after the last connection closed on WSL 2.7.13. Connecting directly to an sshd inside WSL has not been checked.
+
+If WSL stays running after the hold ends and you want to stop it immediately, run the following in PowerShell. It stops **every distro and the WSL VM immediately**. Save and close the agents' work and anything else running in WSL, including other distros, first.
+
+```powershell
+wsl --shutdown
 ```
 
-```ini
-# Windows side, %UserProfile%\.wslconfig: do not stop the VM when idle
-[wsl2]
-vmIdleTimeout=-1
-```
+The next time Ubuntu opens, the enabled systemd user unit starts the dashboard and the Mail timer attempts to start Mail about one minute later. If the dashboard uses supervised background mode, start it with `agentctl.sh start`.
 
-Then run `wsl --shutdown` once and reopen. The Mail timer restarts Mail one minute after boot; bring the dashboard back by re-running `install.sh`.
+- To start the systemd user manager at distro boot and keep the dashboard, the Mail timer and the watcher running after logout, run `loginctl enable-linger "$USER"` inside WSL before running the installer.
+- In `.wslconfig`, `[general] instanceIdleTimeout=-1` keeps distros running and `[wsl2] vmIdleTimeout=-1` keeps the VM running after distros stop. After verifying that automatic hold survives disconnecting in your usual setup, you can remove these settings. Follow the guidance from `agentstack-doctor` and run `wsl --shutdown` once with the precautions above.
 
 If the native Windows helper (`scripts/windows/`) also runs on the same PC: WSL2 forwards 8770 to the Windows localhost, so a leftover native dashboard on the same port answers the browser instead and the WSL agents never appear. Change one of the ports, or stop the native side before opening the page.
 
@@ -174,6 +198,16 @@ Additional checks:
 
 ## Mail watcher is yellow / red
 
+Signals older than 24 hours with a confirmed absent tmux recipient are reported as `orphan_signal_count` and excluded from health backlog. The watcher now removes a notification signal once a successful session inventory confirms the recipient is absent, without changing the Mail message or inbox. Leftovers from older watchers or uncertain tmux lookups can still remain; retained signals alone do not prove a delivery failure. Live recipients, recent signals, headless runtime manifests and unknown tmux measurements remain actionable. Doctor warns with the orphan count and cleanup instructions; this warning alone does not fail a green health check.
+
+Preview candidates after loading the installed environment. Add `--prune` to recheck session absence immediately before deleting only old regular signal files beneath signals. The helper never opens the Mail DB or modifies inboxes or notify-state, follows no symlinks, and refuses deletion when tmux cannot be measured. Resume a recipient first if it should receive the retained notification.
+
+```sh
+source ~/.agentstack/env.sh
+"${AGENTSTACK_PYTHON:-python3}" ~/.agentstack/dashboard/mail_signals.py
+"${AGENTSTACK_PYTHON:-python3}" ~/.agentstack/dashboard/mail_signals.py --prune
+```
+
 ```bash
 curl -s http://127.0.0.1:8770/api/mail-watcher-health
 ```
@@ -196,15 +230,17 @@ Confirm that `AGENTSTACK_MAIL_HOME` and `AGENTSTACK_SIGNALS_DIR` match between s
 **If mail reaches inboxes but nothing is injected into tmux, and the log repeats `Stale watcher lock detected; taking ownership` followed by `mkdir: ... File exists` every few seconds**, the watcher is failing to take over its lock and the service manager keeps restarting it. A previous watcher that died without running its EXIT trap (SIGKILL, a host crash, a deploy that replaced the process) leaves its heartbeat inside the lock dir, and watchers before 2026-09-12 could not clear it. A `runs` count in the thousands under `launchctl print` is the tell. Recovery is removing the lock dir; keepalive picks it up on the next start:
 
 ```bash
-rm -rf /tmp/orrery-mail-watcher.lock   # or your AGENTSTACK_MAIL_WATCHER_LOCK_DIR
+rm -rf ~/.agentstack/runtime/mail-watcher.lock   # or your AGENTSTACK_MAIL_WATCHER_LOCK_DIR
 tail -3 ~/.agentstack/runtime/mail-watcher.log
 ```
 
 Update the repo and re-run `bash scripts/install.sh`; from then on takeover succeeds regardless of leftovers.
 
+**If a second account on the same Mac has a watcher that never runs, with the log alternating `Permission denied` and `Stale watcher lock detected` every few seconds**, the lock dir is shared with another user's watcher (before 2026-10-05 the default was the shared `/tmp/orrery-mail-watcher.lock`, so a second account on the same Mac could never take the first account's lock and retried forever). The default is now per user (`$AGENTSTACK_RUNTIME_DIR/mail-watcher.lock`); update the repo and re-run `bash scripts/install.sh`. If you pointed `AGENTSTACK_MAIL_WATCHER_LOCK_DIR`, `_PIDFILE`, or `_HEARTBEAT` at another account's path (somewhere shared under `/tmp`, say), the watcher **writes nothing and does not switch to another location**: it stops and logs once that the path belongs to another user and that you should remove the override or use your own path. Remove the setting (or point it somewhere only you can write) and it starts. If your own old watcher from before 2026-10-05 is still running on the old default, the new watcher also refuses to start, to avoid delivering mail twice, and tells you to stop the old one (a pid that is not a watcher process is treated as stale). `agentstack-doctor` also warns when the watcher is not running, its status is red or yellow, or its heartbeat is stale.
+
 ## Dashboard spawn disappears immediately
 
-1. Read the end of `dashboard/logs/spawn.log`
+1. Check API error `detail` and the relevant entry in `dashboard/logs/spawn.log` (also check `spawn-<name>-*.log` in the same directory if termination or cleanup is unconfirmed)
 2. Check `tmux has-session -t '<child-name>'`
 3. Check that `~/.local/bin/claude`, `codex`, or the selected CLI is visible from the service's `PATH`
 4. Check `AGENTSTACK_SPAWN_SCRIPT` and working directory
@@ -215,6 +251,33 @@ Update the repo and re-run `bash scripts/install.sh`; from then on takeover succ
 The dashboard waits up to 120 seconds for the launcher's own readiness / early-death verdict, then probes the exact tmux session after the launcher succeeds. A launchd-minimal PATH often lacks `~/.local/bin`, so the spawn path prepends it.
 
 For Codex, also check `AGENTSTACK_CODEX_MODELS` against the requested model and the effort allowlist.
+
+## A Claude child stops during startup (readiness)
+
+A Claude child gets its task only once its screen accepts input. On any other screen the launcher stops without entering the task. It records the reason and the screen (up to 40 non-blank lines) on stderr and in `AGENTSTACK_RUNTIME_DIR/spawn_incidents.log`. While it waits, it reports progress on stderr every 10 seconds.
+
+- **`one-time question about Claude in Chrome`**: Claude Code shows "Claude in Chrome extension detected" and asks the user for the default browser setting (for example, on the first start after installing the extension). The answer may become the default for every later Claude session (whether it is saved has not been confirmed). The launcher therefore stops at once without pressing a key. Open `claude` once in a normal terminal and answer it yourself, or choose with `/chrome`, then launch the child again.
+- **`choice screen ORRERY does not recognise`**: an unknown choice screen stayed up for 10 seconds. No key was sent. Check the screen in the incidents log; if it is expected, answer it once in a normal `claude` session, then launch the child again.
+- **`Claude readiness timeout (60s)`**: the screen did not accept input within 60 seconds. Use the screen in the incidents log and the progress lines to tell a slow start from a screen the launcher does not recognise.
+- The launcher presses keys only to accept the trust dialog.
+
+## Whether a Codex child's first task started is unknown
+
+A Codex child's first task is passed as its launch argument, `codex -- "<task>"`, not pasted into the screen (on Codex 0.158 a task pasted during startup sometimes never started a turn; a race with the startup screens is the leading hypothesis). The task is never resent.
+
+Whether the task started is read from this launch's Codex record (its rollout), not from the screen. That is possible only when the Codex history binding (the optional plugin's SessionStart hook) has left a receipt naming this launch's session and record.
+
+- Confirmed: `spawn_incidents.log` shows `task started (<name>, …; recorded in this launch's rollout)`
+- No binding, or it did not run: after watching for up to 90 seconds it records `Codex started (<name>); first-task confirmation unknown`. This is not a failure and the child keeps working, but the launcher and `/api/spawn` (or `/api/spawn-status` for async) settle only after those 90 seconds
+- Binding present but no task record yet: it records `WARNING: first task not yet recorded` and leaves the child running
+
+While watching, the launcher sends keys only to a trust screen of a layout seen on a real screen (`Trust this folder?`, `1. Trust and continue` / `2. Quit` with the selection cursor, and `enter continue · esc quit` as the last line). It does not answer model or sign-in screens, or the same wording appearing in the conversation; if the child stops at such a screen, answer it by hand.
+
+1. Look at the screen with `tmux capture-pane -t '<child-name>' -p -S -1000`. If Codex is working, the task arrived
+2. If it is stopped at a startup screen, answer that screen
+3. Send the task by hand only once you have confirmed it did not arrive
+
+The task is one command-line argument, so a task over 120000 bytes fails before launch. Send long details by ORRERY Mail.
 
 ## Spawn name is rejected
 
@@ -271,7 +334,22 @@ AGENTSTACK_PROJECT_KEY=/absolute/project/path \
   ~/.agentstack/bin/agentstack-reregister "$AGENT_NAME"
 ```
 
-Inspect:
+In an explicit global context, exit 3 means `observed` without refreshing registration; pass program/model and rerun the helper.
+
+On failure, stderr contains a fixed, secret-free diagnostic. For example,
+`stage=ensure_project reason=transport-failed curl_exit=7` identifies the first
+transport step; `stage=register_agent reason=http-rejected http_status=403`
+identifies an HTTP rejection; and `stage=response-parse reason=invalid-response`
+identifies an unexpected response shape. `rpc-error` and `tool-error` identify
+the JSON-RPC and tool layers respectively. `identity-check
+reason=identity-changed` means a reserved identity was replaced by another name,
+so the helper stopped fail-closed. `credential_source` reports only whether the
+owner credential came from `child-state`, `inherited`, or `runtime-file`; it
+never reports the value.
+
+Do not infer a stale or wrong-owner token from HTTP 401 or 403 alone. Only when
+the diagnostic says `stage=local-token reason=credential-unavailable`, first
+inspect these owner-credential locations:
 
 ```text
 $AGENTSTACK_RUNTIME_DIR/agent_token_<name>
@@ -279,6 +357,21 @@ $AGENTSTACK_RUNTIME_DIR/child-agents/<name>.json
 ```
 
 If the token is missing / stale / owned by another identity, report it to the parent or operator. Do not paste a token into chat, logs, or process arguments.
+When a persistent bot never passed through a launcher and therefore never had a local token, or that token was lost, an operator starts with `inspect` in [Persistent-agent enrollment and startup](persistent-agents.en.md). Do not have the model run `claim` / `recover`, and do not infer a missing credential from a generic registration failure.
+Responses and curl stderr discarded before these diagnostics existed cannot be
+reconstructed retroactively from the new output.
+
+## Persistent Claude Channels stops during config inspection
+
+`agentstack-persistent run` preserves the normal `--channels plugin:...` selector and interactive PTY while suppressing raw Mail with a same-named bound overlay. It therefore inspects the effective Claude configuration fail-closed before startup.
+
+- `claude-project-root-unsupported`: the profile `working_directory` is a symlink or an ancestor contains `.mcp.json` / `.claude/settings*.json` (except the `settings.json` that exactly matches the effective user config); point the profile at Claude's actual project root rather than a subdirectory
+- `claude-managed-configuration-unsupported`: a managed MCP/settings file exists on macOS; v1 rejects its presence, so consult the administrator rather than changing one definition as a bypass
+- `claude-plugin-mail-conflict`: a plugin Mail server cannot be replaced by the standalone overlay; the operator can disable the plugin or remove `--plugin-dir` after accounting for the channels/features that will be lost
+- `claude-settings-flag-unsupported`: remove `--settings`, `--setting-sources`, or `--safe-mode` from the profile and place the configuration within the [finite persistent-agent source contract](persistent-agents.en.md#interactive)
+- `claude-config-unreadable`, `claude-project-config-unreadable`, `claude-settings-unreadable`, `claude-plugin-inventory-unreadable`, `claude-plugin-definition-unreadable`, or `claude-plugin-unavailable`: repair the named effective config, inventory, or plugin; the wrapper does not guess another source and continue
+
+The wrapper never rewrites plugins or managed files, and errors do not include config bodies, URL queries, or tokens. `AGENTSTACK_PERSISTENT_MAIL_MCP_NAMES` contains the emitted bound namespaces; if the only existing alias is `agent-mail`, guidance also names `agent-mail`. The source table and precise boundary in [Persistent-agent enrollment and startup](persistent-agents.en.md#interactive) are authoritative.
 
 ## Hook blocks with `AGENT NOT REGISTERED`
 
@@ -391,22 +484,29 @@ If stale top-level environment may have been inherited, relaunch from a new term
 
 ## History cannot be found
 
-`/api/history` searches Claude / Codex transcripts based on agent program, then falls back to the other when absent.
+`/api/history` selects the transcript format from the agent program in ORRERY Mail. If the program is missing, unknown, or unreadable, the provider is unconfirmed and no transcript resolver runs. For Codex CLI, it opens history only when the session index for the current project's numeric agent ID agrees with the session ID in the rollout header. A missing or malformed index, or a project / provider / ID mismatch, is reported as unconfirmed; the reader does not scan by time or cwd, reuse an old cache entry, or fall back to a Claude transcript.
 
 - whether ORRERY Mail program is correct
+- for Codex, whether `runtime/session_index/<agent_id>.json` identifies the current project and agent
 - whether the transcript remains on disk
-- whether session and agent names match
+- whether the index session ID matches the metadata ID at the start of the transcript
 - whether child and parent transcripts were confused
 
 An agent with no transcript may show only its mail timeline.
+
+## Resume is refused after a reboot or a forced shutdown
+
+A `/delegate` child's state says "running" while it runs; a normal exit retires it, and it can then be resumed for the retention period. When the computer goes down (forced off, power loss, or an OS restart that skips the exit), the child is never retired, and both the dashboard's RESUME and a terminal `claude --resume` refuse it with "This child did not end normally …". A resume cut off right after it launched is refused with "A resume of this child started and did not finish …".
+
+When the dashboard starts (and hourly after that), it makes resumable again any "running" state, and any unfinished resume, **last written before this machine booted**. It changes nothing while a tmux session of that name exists, while a live-session lease written since the boot names a live process, when the tmux state cannot be read, while a registration or legacy migration is pending, or when the owner credential does not match the state. With the dashboard running after a reboot, no manual retire is needed. If a resume is still refused, check whether a tmux session of that child is still there.
+
+A live-session lease (`runtime/live-sessions/<name>/<pid>`) written before the boot does not count as alive: a reboot may have given that PID to an unrelated process.
 
 ## Terminal does not open
 
 - check `AGENTSTACK_TERMINAL`
 - check Ghostty / iTerm2 / Terminal.app installation paths
 - `tmux has-session -t '<name>'`
-- for a browser terminal, check `ttyd` is on PATH
-- inspect the error from `/api/ptty?session=<name>`
 
 `AGENTSTACK_TERMINAL=none` performs no OS-terminal open.
 
@@ -436,6 +536,7 @@ Without a manifest, it does not guess what to delete, preventing accidental remo
 
 - [Installation](install.en.md)
 - [Launchers and identity](launchers.en.md)
+- [Persistent-agent enrollment and startup](persistent-agents.en.md)
 - [Hooks and operational helpers](hooks.en.md)
 - [Codex App integration](codex-app.en.md)
 - [Dashboard](dashboard.en.md)

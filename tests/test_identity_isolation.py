@@ -15,6 +15,8 @@ import sys
 import tempfile
 from unittest import mock
 
+from _installed_client_payload import copy_client_library
+
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
@@ -74,7 +76,13 @@ def test_top_level_launchers_override_tmux_identity_environment():
     assert '-e $(printf \'%q\' "AGENT_NAME=$SESSION_AGENT_NAME")' in claude
     for name in ("PARENT_AGENT", "CHILD_REGISTRATION_TOKEN"):
         assert f"-e {name}=" in claude, name
-    for name in ("AGENT_NAME", "PARENT_AGENT", "CHILD_REGISTRATION_TOKEN"):
+    for name in (
+        "AGENT_NAME",
+        "PARENT_AGENT",
+        "CHILD_REGISTRATION_TOKEN",
+        "AGENTSTACK_CODEX_LAUNCH_BINDING",
+        "AGENTSTACK_CODEX_LAUNCH_ID",
+    ):
         assert f"-e {name}=" in codex, name
     assert "-e AGENTSTACK_RESERVED_IDENTITY=" in claude
     assert "-e AGENTSTACK_RESERVED_IDENTITY=" in codex
@@ -107,6 +115,7 @@ def test_bootstrap_ignores_unmarked_stale_identity_and_preserves_marked_reserved
             "ags_record_managed_agent() { ags_test_forbidden; }\n",
             encoding="utf-8",
         )
+        copy_client_library(root)
         common = {
             "AGENTSTACK_PROJECT_KEY": "",
             "AGENTSTACK_MANAGED_AGENTS_FILE": "",
@@ -114,26 +123,31 @@ def test_bootstrap_ignores_unmarked_stale_identity_and_preserves_marked_reserved
             "AGENT_NAME": "Stale-Dirac",
             "PARENT_AGENT": "Stale-Parent",
             "CHILD_REGISTRATION_TOKEN": "stale-owner-token",
+            "AGENTSTACK_CODEX_LAUNCH_BINDING": "/parent/codex_launches/1.json",
+            "AGENTSTACK_CODEX_LAUNCH_ID": "parent-launch-id",
             "TMUX": "",
             "EXTERNAL_CALL_GUARD": str(guard),
         }
         # Compare classifications, not token values. Unexpected credentials
         # must not appear in stdout or a failing assertion.
         command = (
-            f'source {shlex.quote(str(bootstrap))} {shlex.quote(str(root))} >/dev/null 2>&1 || exit $?; '
-            'name=empty; parent=unexpected; token=unexpected; '
+            f'source {shlex.quote(str(bootstrap))} {shlex.quote(str(root))} >/dev/null 2>&1; status=$?; '
+            'name=empty; parent=unexpected; token=unexpected; binding=unexpected; '
             'if [[ "${AGENT_NAME:-}" == Stale-Dirac ]]; then name=preserved; '
             'elif [[ -n "${AGENT_NAME:-}" ]]; then name=replaced; fi; '
             'if [[ -z "${PARENT_AGENT:-}" ]]; then parent=cleared; '
             'elif [[ "$PARENT_AGENT" == Stale-Parent ]]; then parent=preserved; fi; '
             'if [[ -z "${CHILD_REGISTRATION_TOKEN:-}" ]]; then token=cleared; '
             'elif [[ "$CHILD_REGISTRATION_TOKEN" == stale-owner-token ]]; then token=preserved; fi; '
-            "printf '%s|%s|%s\\n' \"$name\" \"$parent\" \"$token\""
+            'if [[ -z "${AGENTSTACK_CODEX_LAUNCH_BINDING:-}${AGENTSTACK_CODEX_LAUNCH_ID:-}" ]]; '
+            'then binding=cleared; fi; '
+            "printf '%s|%s|%s|%s|%s\\n' \"$status\" \"$name\" \"$parent\" \"$token\" \"$binding\""
         )
         top_level = _run_bash(command, common).stdout.strip()
-        assert top_level == "replaced|cleared|cleared", top_level
+        assert top_level == "0|replaced|cleared|cleared|cleared", top_level
         reserved = _run_bash(command, {**common, "AGENTSTACK_RESERVED_IDENTITY": "1"}).stdout.strip()
-        assert reserved == "preserved|preserved|preserved", reserved
+        # The identity is retained, but this test provides no fresh history binding.
+        assert reserved == "1|preserved|preserved|preserved|cleared", reserved
         assert not guard.exists(), "identity-only test attempted an external operation"
 
 
@@ -149,7 +163,7 @@ ags_mcp_call() {{
     printf '%s\\n' "$@" > "$CAPTURE"
     printf '%s\\n' '{{"result":{{"structuredContent":{{"name":"Fresh-Dirac","registration_token":"server-token"}}}}}}'
   else
-    printf '%s\\n' '{{"result":{{"structuredContent":{{}}}}}}'
+    printf '%s\\n' '{{"result":{{"structuredContent":{{"id":1}}}}}}'
   fi
 }}
 ags_agent_exists() {{ return 1; }}
@@ -176,7 +190,7 @@ ags_mcp_call() {{
   if [[ "$tool" == "register_agent" ]]; then
     printf '%s\\n' '{{"result":{{"structuredContent":{{"name":"FrostyPasteur","registration_token":"stable-owner-token"}}}}}}'
   else
-    printf '%s\\n' '{{"result":{{"structuredContent":{{}}}}}}'
+    printf '%s\\n' '{{"result":{{"structuredContent":{{"id":1}}}}}}'
   fi
 }}
 ags_generate_registration_token() {{ printf '%s\\n' requested-owner-token; }}
@@ -208,7 +222,7 @@ ags_mcp_call() {{
   if [[ "$1" == "register_agent" ]]; then
     printf '%s\\n' '{{"result":{{"structuredContent":{{"name":"OtherAgent","registration_token":"other-token"}}}}}}'
   else
-    printf '%s\\n' '{{"result":{{"structuredContent":{{}}}}}}'
+    printf '%s\\n' '{{"result":{{"structuredContent":{{"id":1}}}}}}'
   fi
 }}
 CHILD_REGISTRATION_TOKEN=reserved-owner-token
@@ -233,6 +247,7 @@ def _run_root_claude_substitution(*, collision: bool):
         bindir = tmpdir / "bin"
         libdir = bindir / "lib"
         libdir.mkdir(parents=True)
+        copy_client_library(tmpdir)
         launcher = bindir / "agent-start"
         launcher.write_text(_read("bin/agent-start"), encoding="utf-8")
         launcher.chmod(0o755)
@@ -256,6 +271,7 @@ def _run_root_claude_substitution(*, collision: bool):
         (libdir / "agentstack-launch.sh").write_text(
             'ags_die() { printf "%s: %s\\n" "$AGS_PROG" "$*" >&2; exit 1; }\n'
             "ags_load_env() { :; }\n"
+            'ags_prepare_top_level_context() { AGENTSTACK_PROJECT_WORK_DIR="$1"; }\n'
             'ags_resolve_tmux() { printf "%s\\n" "$FAKE_TMUX"; }\n'
             'ags_choose_dir() { printf "%s\\n" "$1"; }\n',
             encoding="utf-8",
@@ -319,6 +335,59 @@ def test_reserved_child_marker_and_rename_failure_are_explicit():
     assert "tmux rename-session failed: current session" in bootstrap
     assert '"$TMUX_IDENTITY_MATCHED" == "1"' in bootstrap
     assert 'source $(printf \'%q\' "$BOOTSTRAP") $(printf \'%q\' "$DIR") && $CODEX_CMD' in launcher
+    assert "prepare-codex-session-binding.py" in bootstrap
+    assert "AGS_REGISTERED_AGENT_ID" in bootstrap
+
+
+def test_reserved_bootstrap_refuses_to_resume_without_prepare_helper(tmp_path):
+    """A registered resume must not start when no fresh generation can persist."""
+
+    bindir = tmp_path / "bin"
+    libdir = bindir / "lib"
+    libdir.mkdir(parents=True)
+    copy_client_library(tmp_path)
+    bootstrap = bindir / "agentstack-codex-bootstrap"
+    bootstrap.write_text(_read("bin/agentstack-codex-bootstrap"), encoding="utf-8")
+    (libdir / "agentstack-register.sh").write_text(
+        "ags_mail_load_token() { :; }\n"
+        "ags_mcp_call() { return 0; }\n"
+        "ags_start_mail_watcher() { :; }\n"
+        "ags_register_session() {\n"
+        "  AGS_REGISTERED_AGENT_NAME=BoundCodex\n"
+        "  AGS_REGISTERED_AGENT_ID=73\n"
+        "  return 0\n"
+        "}\n"
+        "ags_record_managed_agent() { :; }\n",
+        encoding="utf-8",
+    )
+    missing_hooks = tmp_path / "missing-hooks"
+    missing_hooks.mkdir()
+    for helper in ("project-context.sh", "installed-env.py"):
+        (missing_hooks / helper).write_text(_read("hooks/" + helper), encoding="utf-8")
+    script = (
+        f'source "{bootstrap}" . >/dev/null 2>"{tmp_path / "stderr"}"; '
+        "printf '%s\n' $?"
+    )
+    result = _run_bash(
+        script,
+        {
+            "AGENTSTACK_PROJECT_KEY": "/project",
+            "AGENTSTACK_HOOKS_DIR": str(missing_hooks),
+            "AGENTSTACK_RESERVED_IDENTITY": "1",
+            "AGENTSTACK_CODEX_LAUNCH_KIND": "resume",
+            "AGENTSTACK_CODEX_RESUME_SESSION_ID": (
+                "01d13f58-8e1a-7777-a3d8-e2ba243cdb49"
+            ),
+            "AGENTSTACK_CODEX_CHILD_MCP_PROFILE": "inherit",
+            "AGENT_NAME": "BoundCodex",
+            "TMUX": "",
+        },
+    )
+
+    assert result.stdout.strip() == "1"
+    assert "history binding expectation" in (tmp_path / "stderr").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_doctor_and_hook_do_not_print_owner_token_value():
@@ -419,3 +488,176 @@ def _main() -> int:
 
 if __name__ == "__main__":
     sys.exit(_main())
+
+
+def _bootstrap_resume_fixture(
+    tmp_path, *, receipt_session_id, state_program="codex-cli", receipt_program="codex-cli"
+):
+    """A retained codex-cli child plus a bootstrap whose registration is spied on."""
+
+    import json
+    import shutil
+
+    session_id = "01d13f58-8e1a-7777-a3d8-e2ba243cdb49"
+    project = "/project"
+    bindir = tmp_path / "bin"
+    libdir = bindir / "lib"
+    hooks = tmp_path / "hooks"
+    libdir.mkdir(parents=True)
+    hooks.mkdir()
+    copy_client_library(tmp_path)
+    bootstrap = bindir / "agentstack-codex-bootstrap"
+    bootstrap.write_text(_read("bin/agentstack-codex-bootstrap"), encoding="utf-8")
+    for helper in ("prepare-codex-session-binding.py", "child_resume.py", "project-context.sh", "installed-env.py"):
+        shutil.copy2(
+            pathlib.Path(__file__).resolve().parents[1] / "hooks" / helper, hooks
+        )
+    marker = tmp_path / "registered"
+    (libdir / "agentstack-register.sh").write_text(
+        "ags_mail_load_token() { :; }\n"
+        "ags_mcp_call() { printf '{\"result\":{}}\\n'; }\n"
+        "ags_mcp_has_error() { return 1; }\n"
+        "ags_start_mail_watcher() { :; }\n"
+        "ags_register_session() {\n"
+        f"  printf '%s\\n' \"$2\" >> '{marker}'\n"
+        "  AGS_REGISTERED_AGENT_NAME=BoundCodex\n"
+        "  AGS_REGISTERED_AGENT_ID=73\n"
+        "  return 0\n"
+        "}\n"
+        "ags_record_managed_agent() { :; }\n",
+        encoding="utf-8",
+    )
+    runtime = tmp_path / "runtime"
+    (runtime / "child-agents").mkdir(parents=True)
+    (runtime / "session_index").mkdir()
+    state = runtime / "child-agents" / "BoundCodex.json"
+    state.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "launch_origin": "child",
+                "provider": "codex",
+                "agent_id": 73,
+                "agent_name": "BoundCodex",
+                "project_key": project,
+                "program": state_program,
+                "codex_mcp_profile": "orrery-only",
+                "registration_token": "owner-token",
+                "retired_at": "2026-09-21T00:00:00Z",
+                "resume_expires_at": "2999-09-21T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    state.chmod(0o600)
+    token = runtime / "agent_token_BoundCodex"
+    token.write_text("owner-token", encoding="utf-8")
+    token.chmod(0o600)
+    transcript = tmp_path / "rollout.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": receipt_session_id}})
+        + "\n",
+        encoding="utf-8",
+    )
+    receipt = runtime / "session_index" / "73.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "binding_kind": "self",
+                "provider": "codex",
+                "program": receipt_program,
+                "agent_id": 73,
+                "agent_name": "BoundCodex",
+                "project_key": project,
+                "registered_by": "BoundCodex",
+                "launch_id": "prior-launch",
+                "receipt_id": "prior-receipt",
+                "session_id": receipt_session_id,
+                "transcript_path": str(transcript),
+                "launch_origin": "child",
+                "codex_mcp_profile": "orrery-only",
+            }
+        ),
+        encoding="utf-8",
+    )
+    script = (
+        f'source "{bootstrap}" . >/dev/null 2>"{tmp_path / "stderr"}"; '
+        "printf '%s\n' $?"
+    )
+    env = _isolated_env(tmp_path, {
+        "AGENTSTACK_PROJECT_KEY": project,
+        "AGENTSTACK_HOOKS_DIR": str(hooks),
+        "AGENTSTACK_RUNTIME_DIR": str(runtime),
+        "AGENTSTACK_RESERVED_IDENTITY": "1",
+        "AGENTSTACK_CODEX_LAUNCH_KIND": "resume",
+        "AGENTSTACK_CODEX_LAUNCH_ORIGIN": "child",
+        "AGENTSTACK_CODEX_RESUME_SESSION_ID": session_id,
+        "AGENTSTACK_CODEX_CHILD_MCP_PROFILE": "orrery-only",
+        "AGENT_NAME": "BoundCodex",
+        "AGENTSTACK_PYTHON": sys.executable,
+        "TMUX": "",
+    })
+    return script, env, marker, state, receipt
+
+
+def test_refused_child_resume_does_not_re_register_or_touch_the_receipt(tmp_path):
+    """#125: a resume refused by the binding check leaves the child resumable."""
+
+    script, env, marker, state, receipt = _bootstrap_resume_fixture(
+        tmp_path, receipt_session_id="11111111-2222-3333-4444-555555555555"
+    )
+    state_before, receipt_before = state.read_bytes(), receipt.read_bytes()
+
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, text=True, capture_output=True, check=False
+    )
+
+    assert result.stdout.strip() == "1"
+    assert "before re-registering" in (tmp_path / "stderr").read_text(encoding="utf-8")
+    assert not marker.exists(), "register_agent must not run for a refused resume"
+    assert state.read_bytes() == state_before
+    assert receipt.read_bytes() == receipt_before
+    assert not (receipt.parent.parent / "codex_launches" / "73.json").exists()
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    ("state_program", "receipt_program"),
+    [("codex-cli", "codex-cli"), ("codex", "codex"), ("codex-cli", "codex")],
+)
+def test_child_resume_keeps_the_verified_receipt_spelling_end_to_end(
+    tmp_path, state_program, receipt_program
+):
+    """#125: the whole bootstrap succeeds and keeps the receipt's spelling.
+
+    Registration, the fresh launch expectation, and the resume state all use
+    the program recorded in the verified prior receipt, including the existing
+    mixed case where the child state says codex-cli but the receipt says codex.
+    """
+
+    import json
+
+    script, env, marker, state, _receipt = _bootstrap_resume_fixture(
+        tmp_path,
+        receipt_session_id="01d13f58-8e1a-7777-a3d8-e2ba243cdb49",
+        state_program=state_program,
+        receipt_program=receipt_program,
+    )
+
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, text=True, capture_output=True, check=False
+    )
+
+    stderr = (tmp_path / "stderr").read_text(encoding="utf-8")
+    assert result.stdout.strip() == "0", stderr
+    assert marker.read_text(encoding="utf-8").split() == [receipt_program]
+    launch = json.loads(
+        (tmp_path / "runtime" / "codex_launches" / "73.json").read_text(encoding="utf-8")
+    )
+    assert launch["program"] == receipt_program
+    assert launch["launch_kind"] == "resume"
+    assert launch["fallback_receipt_id"] == "prior-receipt"
+    assert json.loads(state.read_text(encoding="utf-8"))["resume_in_progress_at"]

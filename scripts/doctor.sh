@@ -162,6 +162,80 @@ PY
     status=1
   fi
 
+# What the running Mail cannot do yet. A Mail older than this install answers
+# health and passes every check above, while a feature the dashboard or a
+# launcher relies on is silently missing (2026-10-02: a resume fell back to a
+# conversation without Mail because register_agent had no existing_agent_id).
+# This is a warning, not a failure: Mail itself works. The last line is for
+# setup.sh to read:
+#   mail-features: status=<ok|missing|unknown> missing=<tool.parameter,...> running=<source id>
+MAIL_FEATURES_FILE="$SCRIPT_DIR/lib/mail_required_features.json"
+[[ -f "$MAIL_FEATURES_FILE" ]] || MAIL_FEATURES_FILE="$SCRIPT_DIR/../scripts/lib/mail_required_features.json"
+MAIL_FEATURES="$("$PYTHON_BIN" - "${AGENTSTACK_MCP_URL:-}" "$MAIL_FEATURES_FILE" \
+  "${AGENTSTACK_MAIL_DIR:-$INSTALL_DIR/mail-service}" <<'PY' 2>/dev/null || echo "unknown||"
+import json
+import pathlib
+import sys
+import urllib.request
+
+url, features_file, service_root = sys.argv[1:]
+try:
+    pid_text, runner = (pathlib.Path(service_root, "runtime", "agentstack-mail.pid").read_text().splitlines() + ["", ""])[:2]
+    render = pathlib.Path(runner).parent
+    running = json.loads((render / "deployment.json").read_text()).get("source_id") or render.name.rsplit("-", 1)[0]
+except (OSError, ValueError, AttributeError):
+    running = ""
+try:
+    wanted = json.loads(pathlib.Path(features_file).read_text(encoding="utf-8"))["features"]
+except (OSError, ValueError, KeyError):
+    print(f"unknown||{running}")
+    raise SystemExit(0)
+request = urllib.request.Request(
+    url,
+    data=json.dumps({"jsonrpc": "2.0", "id": "agentstack-doctor-features", "method": "tools/list", "params": {}}).encode(),
+    headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+    method="POST",
+)
+try:
+    with urllib.request.urlopen(request, timeout=3) as response:
+        raw = response.read().decode("utf-8", errors="replace")
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            raw = line[5:].strip()
+            break
+    tools = {tool.get("name"): set(((tool.get("inputSchema") or {}).get("properties") or {}))
+             for tool in json.loads(raw)["result"]["tools"]}
+except Exception:
+    print(f"unknown||{running}")
+    raise SystemExit(0)
+missing = [f for f in wanted if f["parameter"] not in tools.get(f["tool"], set())]
+print(("missing" if missing else "ok") + "|" + ",".join(f"{f['tool']}.{f['parameter']}" for f in missing) + "|" + running)
+for f in missing:
+    print(f"{f['tool']}.{f['parameter']}|{f['needed_for']}|{f['without_it']}")
+PY
+)"
+IFS='|' read -r mail_features_status mail_features_missing mail_features_running <<< "$(head -n 1 <<< "$MAIL_FEATURES")"
+case "$mail_features_status" in
+  ok) echo "ok: ORRERY Mail has every feature this install relies on" ;;
+  missing)
+    while IFS='|' read -r name needed_for without_it; do
+      echo "warn: ORRERY Mail${mail_features_running:+ (running $mail_features_running)} lacks $name, which this install relies on" >&2
+    done < <(tail -n +2 <<< "$MAIL_FEATURES")
+    MAIL_NOTICE="$SCRIPT_DIR/lib/mail_update_notice.py"
+    [[ -f "$MAIL_NOTICE" ]] || MAIL_NOTICE="$SCRIPT_DIR/../scripts/lib/mail_update_notice.py"
+    # The checkout this install came from, so the notice can tell whether the
+    # running Mail is older than it (an update from an older checkout goes back).
+    MAIL_REPO="$("$PYTHON_BIN" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("repo_root") or "")' "$MANIFEST" 2>/dev/null || true)"
+    MAIL_REPO_HEAD=""
+    [[ -z "$MAIL_REPO" ]] || MAIL_REPO_HEAD="$(git -C "$MAIL_REPO" rev-parse HEAD 2>/dev/null || true)"
+    "$PYTHON_BIN" "$MAIL_NOTICE" stale --running "$mail_features_running" --missing "$mail_features_missing" \
+      --features "$MAIL_FEATURES_FILE" ${MAIL_REPO_HEAD:+--repo "$MAIL_REPO" --to "$MAIL_REPO_HEAD"} \
+      2>/dev/null | sed 's/^/      /' >&2 || true
+    ;;
+  *) echo "warn: could not read the running ORRERY Mail's tools; its features were not checked" >&2 ;;
+esac
+echo "mail-features: status=${mail_features_status:-unknown} missing=$mail_features_missing running=$mail_features_running"
+
 CLAUDE_JSON="${AGENTSTACK_CLAUDE_JSON:-$HOME/.claude.json}"
 MCP_URL="${AGENTSTACK_MCP_URL:-http://127.0.0.1:18765/mcp}"
 MAIL_ENV="${AGENTSTACK_MAIL_ENV:-}"
@@ -220,6 +294,39 @@ else
     "$INSTALL_DIR/backups" "$INSTALL_DIR/runtime/claude-mcp-merge-result.json" >&2
 fi
 
+# Claude Code shows its first-run setup (text style, login) in every new
+# session until it has been finished once, which ~/.claude.json records as
+# hasCompletedOnboarding. A child launched before that stops on the setup
+# screen, so say so here. Only whether the flag is set is printed; the launcher
+# never answers the setup and nothing here writes it.
+if command -v claude >/dev/null 2>&1; then
+  CLAUDE_ONBOARDING_STATE="$("$PYTHON_BIN" - "$CLAUDE_JSON" <<'PY' 2>/dev/null || true
+import json
+import pathlib
+import sys
+
+try:
+    config = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except FileNotFoundError:
+    print("not-done")
+except (OSError, ValueError):
+    print("unreadable")
+else:
+    print("done" if isinstance(config, dict) and config.get("hasCompletedOnboarding") is True else "not-done")
+PY
+)"
+  case "$CLAUDE_ONBOARDING_STATE" in
+    done) echo "ok: Claude Code first-run setup finished" ;;
+    not-done)
+      echo "warn: Claude Code's first-run setup is not finished ($CLAUDE_JSON has no hasCompletedOnboarding)" >&2
+      echo "      Children launched now stop on its setup screens. Run 'claude' once in a terminal and go" >&2
+      echo "      through text style, login, Security notes and trusting the folder until the normal" >&2
+      echo "      input prompt appears; answer any other one-time question it asks, then /exit." >&2
+      ;;
+    *) echo "warn: could not read $CLAUDE_JSON to check Claude Code's first-run setup" >&2 ;;
+  esac
+fi
+
 if [[ -f "$INSTALL_DIR/dashboard/server.py" && \
       -f "$INSTALL_DIR/dashboard/service_runner.py" ]]; then
   echo "ok: dashboard installed"
@@ -257,12 +364,69 @@ try:
         response.status == 200
         and isinstance(payload, dict)
         and payload.get("name") in ("orrery-telemetry", "claude-agent-stack")
-        and payload.get("api") == 1
+        # Any API generation: this only checks that the port serves ORRERY
+        # Telemetry (the generation went from 1 to 2 in 2026.09).
+        and isinstance(payload.get("api"), int)
+        and not isinstance(payload.get("api"), bool)
+        and payload.get("api") >= 1
     )
 except (OSError, ValueError, TypeError):
     healthy = False
 raise SystemExit(0 if healthy else 1)
 PY
+}
+
+# Fetches /api/mail-watcher-health from the already-serving dashboard and
+# warns using the exact same watcher_running / status fields the cockpit
+# shows, so doctor cannot report "ok" while the cockpit shows the watcher red.
+report_mail_watcher_health() {
+  local python_bin="$1"
+  local port="$2"
+  local record
+  record="$("$python_bin" - "$port" <<'PY' 2>/dev/null || true
+import json
+import sys
+import urllib.request
+
+try:
+    port = int(sys.argv[1])
+    with urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/api/mail-watcher-health", timeout=2
+    ) as response:
+        health = json.load(response)
+except Exception:
+    health = {}
+running = bool(health.get("watcher_running"))
+hstatus = health.get("status") or "unknown"
+age = health.get("last_success_age_s")
+print("|".join((
+    "1" if running else "0",
+    str(hstatus),
+    "" if age is None else str(age),
+    str(health.get("signal_count", 0)),
+    str(health.get("actionable_signal_count", health.get("signal_count", 0))),
+    str(health.get("orphan_signal_count", 0)),
+)))
+PY
+)"
+  local running hstatus age signals actionable orphans
+  IFS='|' read -r running hstatus age signals actionable orphans <<< "$record"
+  # Judge by status, not just watcher_running: the same /api/mail-watcher-health
+  # can report watcher_running=true with status=red (>50 pending signals) or
+  # status=yellow (signals pending with no recent delivery) when the watcher
+  # process is alive but not actually draining mail. Checking watcher_running
+  # alone left doctor reporting "ok" in exactly the case the cockpit shows red.
+  if [[ "${orphans:-0}" != "0" ]]; then
+    echo "warn: ${orphans} old Mail signals have no session (total=${signals}, actionable=${actionable}); notification files retained, Mail inbox unchanged" >&2
+    printf '      preview with the installed env: source %q; %q %q; add --prune to remove only old signals whose sessions are still absent\n' "$INSTALL_DIR/env.sh" "$python_bin" "$INSTALL_DIR/dashboard/mail_signals.py" >&2
+  fi
+  if [[ "$hstatus" == "green" ]]; then
+    echo "ok: mail watcher healthy (status: green, watcher_running=${running:-0})"
+  else
+    echo "warn: mail watcher health is ${hstatus:-unknown} (dashboard /api/mail-watcher-health: watcher_running=${running:-0}${age:+, last success ${age}s ago}, signals=${signals:-0}, actionable=${actionable:-0}, orphan=${orphans:-0})" >&2
+    echo "      mail delivered to an agent waiting for input may not wake it; see docs/troubleshooting*.md (mail watcher)" >&2
+    status=1
+  fi
 }
 
 report_dashboard_service() {
@@ -276,6 +440,14 @@ report_dashboard_service() {
   else
     echo "warn: dashboard endpoint is not serving an ORRERY Telemetry API at http://127.0.0.1:$port/api/version"
     status=1
+  fi
+
+  # Reuse the dashboard's own /api/mail-watcher-health judgment (same code the
+  # cockpit reads) instead of re-deriving it here: all items can be "ok" while
+  # the watcher is actually down, which is exactly what went unreported in the
+  # 2026-10-05 two-user-on-one-Mac lock collision.
+  if [[ "$endpoint_serving" -eq 1 ]]; then
+    report_mail_watcher_health "$python_bin" "$port"
   fi
   record="$("$python_bin" - "$MANIFEST" <<'PY' 2>/dev/null || true
 import json
@@ -369,54 +541,337 @@ else
        "read their own token. Re-run scripts/install.sh to install it."
 fi
 
-warn_managed_block() {
-  local label="$1" target="$2" marker="$3"
-  if [[ -f "$target" ]] && grep -Fq "$marker" "$target"; then
-    echo "ok: $label managed block in $target"
-  else
-    echo "warn: $label managed block not found in $target"
+# Compare each managed block with what the installed template renders today,
+# through the setup script's own --check (the same comparison the installer's
+# summary uses). A begin marker alone no longer counts as ok: an old block kept
+# agents on superseded instructions while doctor reported it healthy.
+check_managed_block() {
+  local label="$1" script="$INSTALL_DIR/bin/$2"
+  shift 2
+  if [[ ! -x "$script" ]]; then
+    echo "warn: cannot check $label managed block: $script is missing; re-run scripts/install.sh"
+    return 0
+  fi
+  env "$@" AGENTSTACK_HOME="$INSTALL_DIR" "$script" --check || true
+}
+
+# Use the launcher's library and login-shell execution context, including nvm.
+CODEX_LAUNCHER_CONTEXT_READY=0
+CODEX_HELPER="$SCRIPT_DIR/../hooks/codex-bin.sh"
+[[ -f "$CODEX_HELPER" ]] || CODEX_HELPER="$INSTALL_DIR/hooks/codex-bin.sh"
+if [[ -f "$CODEX_HELPER" ]]; then
+  . "$CODEX_HELPER"
+fi
+if declare -F codex_launch_path >/dev/null && \
+   declare -F codex_bin_problem >/dev/null && \
+   declare -F codex_launch_path_setup >/dev/null && \
+   declare -F codex_launch_shell >/dev/null && \
+   declare -F codex_launch_runner >/dev/null && \
+   declare -F codex_find_bin >/dev/null && \
+   declare -F codex_launch_context >/dev/null && \
+   codex_launch_context; then
+  CODEX_LAUNCHER_CONTEXT_READY=1
+else
+  echo "warn: Codex launcher checks unavailable: hooks/codex-bin.sh is missing or incompatible"
+fi
+
+codex_launcher_search_path() {
+  codex_launch_search_path
+}
+
+resolve_launcher_codex_bin() {
+  [[ "${CODEX_LAUNCHER_CONTEXT_READY:-0}" == 1 ]] || return 0
+  codex_find_bin
+}
+
+codex_launcher_problem() {
+  if [[ "${CODEX_LAUNCHER_CONTEXT_READY:-0}" != 1 ]]; then
+    echo "launcher checks unavailable: hooks/codex-bin.sh is missing"
+    return 0
+  fi
+  codex_bin_problem "$1"
+}
+
+# GPT-6.1 Sol requires Codex CLI 0.159.0 or later.
+CODEX_CLI_MIN_MINOR=159
+report_old_codex_cli() {
+  local text="$1" version major minor
+  version="$(printf '%s' "$text" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+  [[ -n "$version" ]] || return 0
+  major="${version%%.*}"
+  minor="${version#*.}"
+  minor="${minor%%.*}"
+  if [[ "$major" -eq 0 && "$minor" -lt "$CODEX_CLI_MIN_MINOR" ]]; then
+    echo "note: Codex CLI $version is older than 0.$CODEX_CLI_MIN_MINOR.0; GPT-6.1 Sol requires Codex CLI 0.159.0 or later. Update: npm install -g @openai/codex@latest"
+  fi
+}
+
+report_codex_history_binding_prereqs() {
+  local codex_bin="$1" codex_home="$2"
+  local plugin_result plugin_state plugin_id
+
+  if [[ -z "$codex_bin" || ! -x "$codex_bin" ]]; then
+    echo "note: Codex launcher binary not found; Codex history binding was not checked (Claude-only use is unaffected)."
+    echo "note: Codex launcher CODEX_HOME would be $codex_home"
+    return 0
+  fi
+
+  local problem version_file
+  version_file="$(mktemp "${TMPDIR:-/tmp}/agentstack-codex-version.XXXXXX" 2>/dev/null || true)"
+  problem="$(CODEX_VERSION_OUTPUT="${version_file:-/dev/null}" codex_launcher_problem "$codex_bin")"
+  if [[ -n "$problem" ]]; then
+    # Codex children spawned with this binary end before their prompt arrives.
+    echo "warn: Codex launcher binary $codex_bin cannot start Codex: $problem"
+    echo "hint: install Codex where this shell can run it (in WSL: npm install -g @openai/codex under your Linux user), then re-run ./scripts/install.sh, or pass --codex-bin /path/to/codex"
+    [[ -n "$version_file" ]] && rm -f "$version_file"
+    return 0
+  fi
+  echo "ok: Codex launcher binary $codex_bin"
+  if [[ -n "$version_file" ]]; then
+    report_old_codex_cli "$(cat "$version_file" 2>/dev/null || true)"
+    rm -f "$version_file"
+  fi
+  echo "ok: Codex launcher CODEX_HOME $codex_home (source for per-child homes)"
+  if [[ ! -d "$codex_home" ]]; then
+    echo "note: Codex history binding plugin status unknown because CODEX_HOME does not exist: $codex_home (Claude-only use is unaffected)."
+    return 0
+  fi
+
+  # Query only the public registry. A failed/changed response is unknown, not
+  # evidence that the plugin is absent. Bound the CLI so doctor cannot hang.
+  # The full listing also contacts remote marketplaces, which can take more
+  # than a minute, so ask the default local marketplace first. Only a found
+  # plugin is decisive there; absence is confirmed by the full listing.
+  plugin_result="$("$PYTHON_BIN" - "$codex_bin" "$codex_home" "$CHILD_SHELL" "$CODEX_CHILD_PATH_SETUP" <<'PYPLUGIN' 2>/dev/null || true
+import json
+import os
+import subprocess
+import sys
+
+
+def query(*extra):
+    try:
+        result = subprocess.run(
+            [sys.argv[3], "-lc", sys.argv[4] + '; exec "$0" "$@"',
+             sys.argv[1], "plugin", "list", "--json", *extra],
+            env=dict(os.environ, CODEX_HOME=sys.argv[2], AGENTSTACK_CODEX_BIN=sys.argv[1],
+                     CLAUDECODE="1", AGENTSTACK_RESERVED_IDENTITY="1"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        data = json.loads(result.stdout)
+        installed = data["installed"]
+        if not isinstance(installed, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("pluginId"), str)
+            for item in installed
+        ):
+            raise ValueError("unrecognised registry shape")
+        items = [
+            item for item in installed
+            if isinstance(item.get("pluginId"), str)
+            and item["pluginId"].startswith("agentstack-codex-app@")
+        ]
+        if not items:
+            return "absent"
+        item = next((item for item in items if item.get("enabled") is True), None)
+        if item is not None:
+            return "enabled\t" + item["pluginId"]
+        if all(item.get("enabled") is False for item in items):
+            return "disabled\t" + items[0]["pluginId"]
+        return "unknown"
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return "unknown"
+
+
+# A CLI that stalls on the local query would stall again, so wait only once.
+state = query("--marketplace", "agentstack-local")
+if state != "timeout" and not state.startswith(("enabled\t", "disabled\t")):
+    state = query()
+print("unknown" if state == "timeout" else state)
+PYPLUGIN
+)"
+  plugin_state="${plugin_result%%$'\t'*}"
+  plugin_id="${plugin_result#*$'\t'}"
+
+  case "$plugin_state" in
+    enabled)
+      echo "ok: Codex history binding plugin installed and enabled ($plugin_id)"
+      local lifecycle_unknown="note: Codex lifecycle hook approval is unknown; open /hooks in Codex to review/approve the AgentStack hooks, then start a new Codex process before expecting BOUND history."
+      local reservation_diagnostic="${SCRIPT_DIR:-}/codex-reservation-status.py"
+      [[ -f "$reservation_diagnostic" ]] || reservation_diagnostic="${INSTALL_DIR:-${AGENTSTACK_HOME:-$HOME/.agentstack}}/bin/lib/codex-reservation-status.py"
+      if [[ -f "$reservation_diagnostic" ]]; then
+        # Start the app-server under the child's login PATH, as the plugin
+        # listing above does; doctor's own PATH may find a different node.
+        set -- "$PYTHON_BIN" "$reservation_diagnostic" \
+          --codex-binary "$codex_bin" --codex-home "$codex_home" \
+          --cwd "${AGENTSTACK_PROJECT_KEY:-$PWD}" --plugin-id "$plugin_id"
+        if [[ -n "${CHILD_SHELL:-}" ]]; then
+          set -- env CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 AGENTSTACK_CODEX_BIN="$codex_bin" \
+            "$CHILD_SHELL" -lc "${CODEX_CHILD_PATH_SETUP:-}"'; exec "$0" "$@"' "$@"
+        fi
+        if "$@"; then
+          return 0
+        fi
+      fi
+      echo "$lifecycle_unknown"
+      echo "warn: Codex apply_patch reservation guard status is unknown; refresh core/plugin and review /hooks before relying on guarded edits."
+      ;;
+    disabled)
+      echo "warn: Codex apply_patch reservation guard is disabled; edits may be unguarded. Enable the plugin and review /hooks."
+      echo "note: Codex history binding plugin installed but disabled ($plugin_id); Codex CLI history requires enabling it and reviewing its hooks in /hooks before a new process. Claude-only use is unaffected."
+      ;;
+    absent)
+      echo "warn: Codex apply_patch reservation guard is not installed; edits may be unguarded. Install the optional plugin and review /hooks."
+      echo "note: Codex history binding plugin is not installed in $codex_home; Codex CLI history requires this optional plugin; see docs/codex-app.md for setup and /hooks approval. Claude-only use is unaffected."
+      ;;
+    *)
+      echo "warn: Codex apply_patch reservation guard status is unknown; inspect the plugin and /hooks before relying on guarded edits."
+      echo "note: Codex history binding plugin status is unknown for $codex_bin with CODEX_HOME=$codex_home; inspect 'codex plugin list --json' and /hooks if you use Codex history."
+      ;;
+  esac
+}
+
+report_codex_model_default() {
+  local helper="$1" codex_home="$2"
+  if [[ -f "$helper" ]]; then
+    AGENTSTACK_CODEX_BIN="${CODEX_LAUNCHER_BIN:-}" CODEX_HOME="$codex_home" "$PYTHON_BIN" "$helper" note
   fi
 }
 
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
-warn_managed_block "Codex AGENTS.md" "$CODEX_HOME/AGENTS.md" \
-  "<!-- >>> claude-agent-stack (managed: agentstack-codex-setup) -->"
+CODEX_LAUNCHER_BIN="$(resolve_launcher_codex_bin)"
+report_codex_history_binding_prereqs "$CODEX_LAUNCHER_BIN" "$CODEX_HOME"
+report_codex_model_default "$INSTALL_DIR/dashboard/codex_models.py" "$CODEX_HOME"
+check_managed_block "Codex AGENTS.md" agentstack-codex-setup CODEX_HOME="$CODEX_HOME"
+
+report_claude_model_aliases() {
+  local helper="$1"
+  if [[ -f "$helper" ]]; then
+    "$PYTHON_BIN" "$helper" note || echo "warn: could not resolve the Claude model aliases with $helper" >&2
+  fi
+}
+
+report_claude_model_aliases "$INSTALL_DIR/dashboard/claude_models.py"
 
 PROJECT_KEY="${AGENTSTACK_PROJECT_KEY:-}"
-CLAUDE_HOME="${CLAUDE_HOME:-$HOME/.claude}"
-CLAUDE_SCOPE="${AGENTSTACK_CLAUDE_MD_SCOPE:-project}"
-case "$CLAUDE_SCOPE" in
-  project)
-    if [[ -n "$PROJECT_KEY" ]]; then
-      warn_managed_block "Claude CLAUDE.md" "$PROJECT_KEY/CLAUDE.md" \
-        "<!-- >>> claude-agent-stack (managed: agentstack-claude-setup) -->"
-    else
-      echo "warn: AGENTSTACK_PROJECT_KEY unset; cannot check project CLAUDE.md"
+WORKTREE_ROOT="${AGENTSTACK_WORKTREE_ROOT:-$INSTALL_DIR/worktrees}"
+CLAUDE_SCOPE="${AGENTSTACK_CLAUDE_MD_SCOPE:-global}"
+check_managed_block "Claude CLAUDE.md" agentstack-claude-setup \
+  AGENTSTACK_CLAUDE_MD_SCOPE="$CLAUDE_SCOPE" \
+  AGENTSTACK_PROJECT_KEY="$PROJECT_KEY"
+
+report_orphan_worktrees() {
+  local root="$WORKTREE_ROOT" registered_names worktree name orphan_count=0
+  if [[ "$root" == "~" ]]; then
+    root="$HOME"
+  elif [[ "$root" == "~/"* ]]; then
+    root="$HOME/${root#\~/}"
+  fi
+  if [[ ! -d "$root" ]]; then
+    echo "ok: worktree root has no entries ($root)"
+    return 0
+  fi
+  if [[ ! -x "$PYTHON_BIN" || ! -f "$MAIL_DB_PATH" || -z "$PROJECT_KEY" ]] || \
+     ! command -v tmux >/dev/null 2>&1
+  then
+    echo "warn: cannot classify worktrees under $root; Python, tmux, Mail DB, and project key are required" >&2
+    return 0
+  fi
+  if ! registered_names="$("$PYTHON_BIN" - "$MAIL_DB_PATH" "$PROJECT_KEY" <<'PY' 2>/dev/null
+import pathlib
+import sqlite3
+import sys
+
+database, project_key = sys.argv[1:]
+uri = pathlib.Path(database).resolve().as_uri() + "?mode=ro"
+with sqlite3.connect(uri, uri=True) as connection:
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(agents)")
+    }
+    retired_filter = " AND a.retired_at IS NULL" if "retired_at" in columns else ""
+    rows = connection.execute(
+        "SELECT a.name FROM agents AS a "
+        "JOIN projects AS p ON p.id = a.project_id "
+        "WHERE p.human_key = ?" + retired_filter,
+        (project_key,),
+    )
+    for (name,) in rows:
+        if isinstance(name, str):
+            print(name)
+PY
+)"; then
+    echo "warn: cannot read registered agents; worktrees under $root were not classified" >&2
+    return 0
+  fi
+
+  for worktree in "$root"/*; do
+    [[ -d "$worktree" ]] || continue
+    name="${worktree##*/}"
+    if tmux has-session -t "=$name" >/dev/null 2>&1 || \
+       printf '%s\n' "$registered_names" | grep -Fqx -- "$name"
+    then
+      continue
     fi
-    ;;
-  global)
-    warn_managed_block "Claude CLAUDE.md" "$CLAUDE_HOME/CLAUDE.md" \
-      "<!-- >>> claude-agent-stack (managed: agentstack-claude-setup) -->"
-    ;;
-  both)
-    if [[ -n "$PROJECT_KEY" ]]; then
-      warn_managed_block "Claude project CLAUDE.md" "$PROJECT_KEY/CLAUDE.md" \
-        "<!-- >>> claude-agent-stack (managed: agentstack-claude-setup) -->"
-    else
-      echo "warn: AGENTSTACK_PROJECT_KEY unset; cannot check project CLAUDE.md"
-    fi
-    warn_managed_block "Claude global CLAUDE.md" "$CLAUDE_HOME/CLAUDE.md" \
-      "<!-- >>> claude-agent-stack (managed: agentstack-claude-setup) -->"
-    ;;
-  *)
-    echo "warn: invalid AGENTSTACK_CLAUDE_MD_SCOPE=$CLAUDE_SCOPE; cannot check CLAUDE.md"
-    ;;
-esac
+    echo "warn: orphaned worktree is neither live nor registered: $worktree" >&2
+    echo "      inspect it, then remove it manually from its source repository; doctor will not delete it" >&2
+    orphan_count=$((orphan_count + 1))
+  done
+  if [[ "$orphan_count" -eq 0 ]]; then
+    echo "ok: no orphaned worktrees under $root"
+  fi
+}
+
+report_orphan_worktrees
 
 SCIENTISTS_LIB="$INSTALL_DIR/bin/lib/agentstack-scientists.sh"
 RUNTIME_DIR="${AGENTSTACK_RUNTIME_DIR:-$INSTALL_DIR/runtime}"
 MANAGED_AGENTS_FILE="${AGENTSTACK_MANAGED_AGENTS_FILE:-$RUNTIME_DIR/managed_agents.txt}"
 CHILD_STATE_DIR="$RUNTIME_DIR/child-agents"
+
+report_child_resume_retention() {
+  local expired
+  expired="$("$PYTHON_BIN" - "$CHILD_STATE_DIR" <<'PY' 2>/dev/null || true
+from datetime import datetime, timezone
+import json
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+now = datetime.now(timezone.utc)
+for path in root.glob("*.json") if root.is_dir() else ():
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = data.get("resume_expires_at")
+        expires = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (OSError, ValueError, TypeError):
+        continue
+    name = data.get("agent_name")
+    if (
+        data.get("schema_version") == 1
+        and data.get("launch_origin") == "child"
+        and isinstance(name, str)
+        and re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+        and expires.tzinfo is not None
+        and now >= expires.astimezone(timezone.utc)
+    ):
+        print(name)
+PY
+)"
+  if [[ -n "$expired" ]]; then
+    echo "warn: expired child resume material awaits maintenance purge: $(printf '%s' "$expired" | paste -sd, -)" >&2
+    echo "      doctor reports only; run agentstack-purge-child-resume --expired or keep the dashboard running" >&2
+  else
+    echo "ok: no expired child resume material awaiting purge"
+  fi
+}
+
+report_child_resume_retention
 
 collect_managed_agent_names() {
   if [[ -f "$MANAGED_AGENTS_FILE" ]]; then
@@ -497,6 +952,82 @@ if tmux info >/dev/null 2>&1; then
   fi
 fi
 
+# --- WSL anchor (tests extract from here to the end marker) ---
+# Under WSL the dashboard keeps the distro running while agents work and lets
+# it stop by itself afterwards (dashboard/wsl_anchor.py). Doctor shows what it
+# is doing, and explains idle settings in the Windows .wslconfig that keep
+# WSL up regardless (an earlier ORRERY build wrote instanceIdleTimeout=-1).
+report_wsl_anchor() {
+  running_under_wsl || return 0
+  if [[ ! -x "$PYTHON_BIN" ]]; then
+    echo "warn: WSL anchor not checked: needs Python 3.11+"
+    return 0
+  fi
+  local status_file="${AGENTSTACK_RUNTIME_DIR:-$INSTALL_DIR/runtime}/wsl-anchor/status.json"
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != legacy ]]; then
+    echo "note: WSL anchor is available in legacy dashboard mode"
+  elif [[ "${AGENTSTACK_WSL_ANCHOR:-1}" == "0" ]]; then
+    echo "note: WSL anchor is off (AGENTSTACK_WSL_ANCHOR=0); keep an Ubuntu window open while agents work"
+  else
+    "$PYTHON_BIN" - "$status_file" <<'PYANCHOR'
+import json, sys, time
+try:
+    s = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, ValueError):
+    print("warn: WSL anchor: no status yet (" + sys.argv[1] + "); is the dashboard running? Keep an Ubuntu window open while agents work")
+    raise SystemExit
+age = int(time.time() - float(s.get("updated") or 0))
+reasons = ", ".join(f"{k} {v}" for k, v in sorted((s.get("reasons") or {}).items())) or "nothing"
+state = s.get("state")
+if age > 60:
+    print(f"warn: WSL anchor: status is {age} s old; the dashboard is not updating it (is it running?)")
+elif state == "starting":
+    print("note: WSL anchor: starting a detached Windows client; keep an Ubuntu window open until holding is confirmed")
+elif state == "failed":
+    print(f"warn: WSL anchor: cannot keep WSL running for the agents: {s.get('error') or 'unknown error'}")
+    print("      keep an Ubuntu window open while agents work; the dashboard retries on its own")
+elif state == "error":
+    print(f"warn: WSL anchor: the hold check fails: {s.get('error') or 'unknown error'}; the anchor keeps its last hold")
+elif state == "unknown":
+    print("warn: WSL anchor: cannot tell which agents run (tmux or ps did not answer); keeping WSL for the agents last seen")
+elif state == "holding":
+    print(f"ok: WSL anchor: keeping WSL running for {reasons} (Windows wsl.exe PID {s.get('windows_pid') or '?'}); the dashboard releases its hold after 60 idle seconds")
+elif state == "releasing":
+    print(f"ok: WSL anchor: no agent running; releasing WSL in {s.get('grace_seconds_left', 0)} s")
+else:
+    print("ok: WSL anchor: idle (the dashboard is not holding WSL)")
+PYANCHOR
+  fi
+  local config parsed
+  if ! config="$("$PYTHON_BIN" "$SCRIPT_DIR/lib/wslconfig.py" path 2>/dev/null)"; then
+    echo "note: Windows .wslconfig not checked: cannot find the Windows user folder (cmd.exe or wslpath unavailable)"
+    return 0
+  fi
+  if ! parsed="$("$PYTHON_BIN" "$SCRIPT_DIR/lib/wslconfig.py" read "$config" 2>/dev/null)"; then
+    echo "note: Windows .wslconfig not checked: cannot read $config"
+    return 0
+  fi
+  "$PYTHON_BIN" - "$config" "$parsed" <<'PYCONFIG'
+import json, sys
+config, parsed = sys.argv[1], json.loads(sys.argv[2])
+fix = (f"after verifying the automatic hold with your way of closing Ubuntu, delete that line from {config} "
+       "(in PowerShell: notepad $env:USERPROFILE\\.wslconfig), then run 'wsl --shutdown' once when no agent is working")
+inst, vm = parsed["instanceIdleTimeout"], parsed["vmIdleTimeout"]
+if inst["state"] == "set" and inst["value"] < 0:
+    print(f"note: {config} has [general] instanceIdleTimeout={inst['value']}: every distro keeps running until 'wsl --shutdown'. ORRERY no longer needs it")
+    print(f"      {fix}")
+if vm["state"] == "set" and vm["value"] < 0:
+    print(f"note: {config} has [wsl2] vmIdleTimeout={vm['value']}: the WSL VM keeps running (and can keep using memory) after every distro stops. ORRERY does not need it")
+    print(f"      {fix}")
+for name, entry in (("instanceIdleTimeout", inst), ("vmIdleTimeout", vm)):
+    if entry["state"] == "unknown":
+        print(f"note: {config}: cannot tell how WSL reads {name} ({entry['value']}); left as is")
+PYCONFIG
+}
+# --- end WSL anchor ---
+
+report_wsl_anchor
+
 # --- paste-ready environment report -------------------------------------------
 # Every defect this project has had so far came from a difference between the
 # reporter's machine and the developer's, and each one cost several rounds of
@@ -575,6 +1106,24 @@ PYEOF
   echo '<!-- What you did, what you expected, what you saw. Paste any error text. -->'
   echo
   echo "--- copy to here ---"
+fi
+
+# Local global-operation warnings remain available when Mail is offline.
+_ags_doctor_loader="$INSTALL_DIR/bin/lib/global-client-loader.sh"
+if [[ -f "$_ags_doctor_loader" ]]; then
+  . "$_ags_doctor_loader"
+  ags_client_select && _ags_doctor_rc=0 || _ags_doctor_rc=$?
+  if [[ "$_ags_doctor_rc" == 0 ]]; then
+    _ags_doctor_local="$(python3 "$INSTALL_DIR/bin/lib/runtime_client.py" doctor-local)" && _ags_doctor_local_rc=0 || _ags_doctor_local_rc=$?
+    if [[ "$_ags_doctor_local_rc" == 0 ]]; then
+      python3 -c 'import json,sys
+for item in json.loads(sys.argv[1]):
+ target = {key:item[key] for key in ("launch_id","message_id") if key in item}
+ print("WARN global operation: " + item["reason"] + "; target=" + json.dumps(target) + "; inspect with " + item["operation"] + ", then " + item["next"] + ". See docs/global-delivery-client.md")' "$_ags_doctor_local"
+    else
+      echo 'WARN global operation: local state could not be inspected'
+    fi
+  fi
 fi
 
 exit "$status"

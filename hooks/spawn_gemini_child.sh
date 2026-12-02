@@ -1,4 +1,15 @@
 #!/usr/bin/env bash
+
+# Decide explicit global context before loading any legacy environment/state.
+_ags_global_loader="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin/lib" && pwd)/global-client-loader.sh"
+. "$_ags_global_loader" || exit 2
+if declare -F ags_client_entry >/dev/null; then
+  if ags_client_entry spawn-child "$@"; then exit 0; else _ags_global_rc=$?; fi
+  if [[ "$_ags_global_rc" != 125 ]]; then
+    exit "$_ags_global_rc"
+  fi
+  export AGENTSTACK_RUNTIME_MODE=legacy
+fi
 # spawn_gemini_child.sh — launch one delegated Google Antigravity child in an
 # isolated git worktree, with ORRERY Mail identity/reservations bound by a local
 # stdio proxy. The child task itself is streamed over stdin so it never appears
@@ -20,7 +31,11 @@ AGENTSTACK_HOME_DIR="${AGENTSTACK_HOME:-}"
 if [[ -z "$AGENTSTACK_HOME_DIR" ]]; then
   AGENTSTACK_HOME_DIR="$(cd "$HOOKS_DIR/.." && pwd)"
 fi
-[[ -f "$AGENTSTACK_HOME_DIR/env.sh" ]] && . "$AGENTSTACK_HOME_DIR/env.sh"
+# Use this launcher version's workspace policy even when cleanup hooks differ.
+PROJECT_CONTEXT_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/project-context.sh"
+[[ -f "$PROJECT_CONTEXT_HELPER" ]] || PROJECT_CONTEXT_HELPER="$HOOKS_DIR/project-context.sh"
+. "$PROJECT_CONTEXT_HELPER" || { echo "$PROG: workspace context helper is unavailable" >&2; exit 1; }
+agentstack_load_top_level_env "$AGENTSTACK_HOME_DIR/env.sh"
 
 PROJECT_KEY="${AGENTSTACK_PROJECT_KEY:-${PROJECT_KEY:-}}"
 MCP_URL="${AGENTSTACK_MCP_URL:-http://127.0.0.1:18765/mcp}"
@@ -34,7 +49,7 @@ MODEL="${AGENTSTACK_GEMINI_MODEL:-gemini-3.8-flash-high}"
 EFFORT="${AGENTSTACK_GEMINI_EFFORT:-high}"
 PRINT_TIMEOUT="${AGENTSTACK_GEMINI_PRINT_TIMEOUT:-30m}"
 RESOURCE_TTL="${AGENTSTACK_GEMINI_RESOURCE_TTL:-14400}"
-WORKTREE_ROOT="${AGENTSTACK_WORKTREE_ROOT:-/tmp/cc-worktrees}"
+WORKTREE_ROOT="${AGENTSTACK_WORKTREE_ROOT:-${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}/worktrees}"
 WORKTREE_BASE_REV=""
 RESOURCES=""
 UNSAFE_NO_RESOURCES=false
@@ -51,7 +66,7 @@ Usage: spawn_gemini_child.sh [options] --resources "path1,path2" "<task>" [WORKD
 
 Options:
   --model MODEL           Antigravity model slug (default gemini-3.8-flash-high)
-  --effort LEVEL          low, medium, or high (default high)
+  --effort LEVEL          low, medium, high, or xhigh (default high)
   --resources CSV         resources to reserve before launch (required)
   --resource-ttl SEC      reservation TTL (default 14400)
   --worktree-base REV     worktree base revision (default current HEAD)
@@ -98,15 +113,15 @@ if [[ -z "$RESOURCES" && "$UNSAFE_NO_RESOURCES" != true ]]; then
   exit 2
 fi
 case "$EFFORT" in
-  low|medium|high) ;;
-  *) echo "$PROG: invalid effort '$EFFORT' (expected low, medium, or high)" >&2; exit 2 ;;
+  low|medium|high|xhigh) ;;
+  *) echo "$PROG: invalid effort '$EFFORT' (expected low, medium, high, or xhigh)" >&2; exit 2 ;;
 esac
 case "$RESOURCE_TTL" in
   ''|*[!0-9]*) echo "$PROG: --resource-ttl must be an integer" >&2; exit 2 ;;
 esac
 
 command -v tmux >/dev/null 2>&1 || { echo "$PROG: tmux not found" >&2; exit 1; }
-command -v "$GEMINI_BIN" >/dev/null 2>&1 || { echo "$PROG: Antigravity CLI not found (expected agy)" >&2; exit 1; }
+command -v "$GEMINI_BIN" >/dev/null 2>&1 || { echo "$PROG: Antigravity CLI (agy) not found on PATH. See https://github.com/kame447/orrery-telemetry/blob/master/docs/antigravity.md" >&2; exit 1; }
 command -v "$PYTHON_BIN" >/dev/null 2>&1 || [[ -x "$PYTHON_BIN" ]] || { echo "$PROG: selected Python is unavailable: $PYTHON_BIN" >&2; exit 1; }
 [[ -x "$PREREGISTER" ]] || { echo "$PROG: missing $PREREGISTER" >&2; exit 1; }
 [[ -x "$MAIL_HELPER" ]] || { echo "$PROG: missing $MAIL_HELPER" >&2; exit 1; }
@@ -122,6 +137,8 @@ else
 fi
 [[ -n "$PARENT_NAME" ]] || { echo "$PROG: parent agent is unknown; set PARENT_AGENT or run inside tmux" >&2; exit 1; }
 
+agentstack_apply_workspace_context "$WORK_DIR" "$PROJECT_KEY" || exit 1
+WORK_DIR="$AGENTSTACK_PROJECT_WORK_DIR"
 SOURCE_REPO="$(git -C "$WORK_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
 [[ -n "$SOURCE_REPO" ]] || { echo "$PROG: delegated Gemini children require a git repository" >&2; exit 1; }
 if [[ -n "$WORKTREE_BASE_REV" ]]; then
@@ -236,6 +253,7 @@ if git -C "$SOURCE_REPO" show-ref --verify --quiet "refs/heads/$BRANCH_NAME"; th
 fi
 git -C "$SOURCE_REPO" worktree add -b "$BRANCH_NAME" "$WORKTREE_DIR" "$BASE_REV" >/dev/null
 WORKTREE_CREATED=true
+agentstack_apply_workspace_context "$WORKTREE_DIR" "$PROJECT_KEY" || exit 1
 
 # Linked worktrees share .git/info/exclude. Mutating that shared file and then
 # removing the rule on child exit races when two Gemini children overlap. Keep
@@ -346,6 +364,9 @@ export AGENTSTACK_MCP_URL=$(printf '%q' "$MCP_URL")
 export AGENTSTACK_MAIL_ENV=$(printf '%q' "$MAIL_ENV")
 export AGENTSTACK_MAIL_HTTP_BEARER_MODE=$(printf '%q' "$HTTP_BEARER_MODE")
 export AGENTSTACK_PYTHON=$(printf '%q' "$PYTHON_BIN")
+export AGENTSTACK_EXTRA_PROTECTED_ROOTS=$(printf '%q' "$AGENTSTACK_EXTRA_PROTECTED_ROOTS")
+. $(printf '%q' "$PROJECT_CONTEXT_HELPER") || exit 1
+agentstack_apply_workspace_context "\$PWD" "\$AGENTSTACK_PROJECT_KEY" || exit 1
 RESOURCES=$(printf '%q' "$RESOURCES")
 git_excludes_file=$(printf '%q' "$GIT_EXCLUDES_FILE")
 

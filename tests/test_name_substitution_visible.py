@@ -35,11 +35,16 @@ def _load_server(runtime_dir: pathlib.Path):
     os.environ["AGENTSTACK_RUNTIME_DIR"] = str(runtime_dir)
     sys.path.insert(0, str(ROOT / "dashboard"))
     try:
+        module_name = f"srv_subst_{runtime_dir.name}"
         spec = importlib.util.spec_from_file_location(
-            f"srv_subst_{runtime_dir.name}", SERVER)
+            module_name, SERVER)
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+            return module
+        finally:
+            sys.modules.pop(module_name, None)
     finally:
         sys.path.remove(str(ROOT / "dashboard"))
         for key, value in saved.items():
@@ -143,7 +148,9 @@ def test_the_ui_states_the_requested_name_in_both_views():
     """
     markup = INDEX.read_text(encoding="utf-8")
     assert "a.requested_name" in markup, "the deck card never mentions it"
-    assert "g.requested_name" in markup, "the graph node never mentions it"
+    graph = (INDEX.parent / "network_node.js").read_text(encoding="utf-8")
+    assert "window.OrreryNetworkNode.render(name,g," in markup
+    assert "g.requested_name" in graph, "the graph node never mentions it"
     assert "nlab-subst" in markup and ".node .nlab-subst" in markup
     assert "subst-note" in markup and ".subst-note{" in markup
 

@@ -4,7 +4,9 @@ This directory is the source of truth for the optional Codex App bridge. It
 keeps experimental app-server control isolated from ORRERY Mail identities and
 from the dashboard's tmux runtime path.
 
-The current P3 implementation provides:
+With an explicit global client context, the bridge uses the common client's fixed layout, stable agent IDs, shared proxy, and S2b notification facts. It opens no legacy identity or delivery database. See [global delivery client](../../docs/global-delivery-client.en.md) ([日本語](../../docs/global-delivery-client.md)) for configuration, unknown outcomes, operator recovery and fixture-only App cold-wake verification. The existing default remains legacy mode; activation is false.
+
+The legacy implementation provides:
 
 - a synchronous JSON-RPC client for `codex app-server` over stdio;
 - versioned runtime-event and binding schemas plus delivery-state migration;
@@ -111,6 +113,25 @@ scripts/install-codex-app-integration.sh \
   --project-key /absolute/project \
   --agent-mail-url http://127.0.0.1:18765/api/
 ```
+
+Core installation updates the deployed child-proxy/plugin source, but it does
+not opt users into the optional plugin or refresh Codex's existing local cache.
+After a core payload update, refresh an already-installed and enabled plugin
+against the parent/shared Codex home with:
+
+```sh
+CODEX_HOME="$HOME/.codex" \
+scripts/install-codex-app-integration.sh \
+  --refresh-plugin-only \
+  --install-dir "$HOME/.agentstack/integrations/codex_app"
+```
+
+The refresh path rebuilds only the existing marketplace snapshot, uses the
+official `codex plugin add` operation, and verifies the hooks, runner, and
+session recorder in the CLI-selected cache. It skips absent or disabled
+plugins and does not rewrite Bridge env, plist, service, or install-state. A
+full `--no-service` install is not a plugin-only refresh. Start a new Codex
+process/thread for acceptance after refreshing.
 
 After an approved install, diagnose it with:
 

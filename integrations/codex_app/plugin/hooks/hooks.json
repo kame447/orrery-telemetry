@@ -8,7 +8,7 @@
             "type": "command",
             "command": "\"$PLUGIN_ROOT/scripts/run-hook.sh\"",
             "async": false,
-            "timeoutSec": 1
+            "timeoutSec": 5
           }
         ]
       }
@@ -69,6 +69,32 @@
             "command": "\"$PLUGIN_ROOT/scripts/run-hook.sh\"",
             "async": false,
             "timeoutSec": 1
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$PLUGIN_ROOT/scripts/run-reservation-guard.sh\"",
+            "async": false,
+            "timeoutSec": 30,
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "^(exec_command|shell_command|shell)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$PLUGIN_ROOT/scripts/run-key-read-guard.sh\"",
+            "async": false,
+            "timeoutSec": 5,
+            "timeout": 5
           }
         ]
       }

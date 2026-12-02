@@ -90,6 +90,8 @@ installer は次を行います。
 4. self-contained local marketplace を構築し、Codex plugin を登録
 5. macOS では `org.agentstack.codex-app-bridge` を launchd へ実際に bootstrap し、GUI domain が拒否した場合は supervised background で Bridge を起動
 
+plugin の登録だけでは lifecycle hook は実行されません。install 完了後に Codex の `/hooks` を開き、AgentStack の hooks を review・承認してから、新しい Codex process で child を起動してください。既に起動中の process では SessionStart が再発火する保証はありません。
+
 launchd の可否はログイン情報から推測せず、`gui/$UID` への bootstrap、enable、kickstart がすべて成功したかで決めます。ヘッドレス SSH や画面スリープ中などで失敗した場合、live plist を残さず `bridge-supervisor.pid` を持つ background supervisor に切り替わります。この supervisor は Bridge 子プロセスが終了すると既定5秒後に再起動します。install manifest と doctor は、希望した方式ではなく実際に選ばれた方式を記録・表示します。
 
 主な option:
@@ -98,14 +100,33 @@ launchd の可否はログイン情報から推測せず、`gui/$UID` への boo
 | --- | --- |
 | `--install-dir PATH` | integration source と manifest の配置先 |
 | `--runtime-dir PATH` | private socket、binding、snapshot、delivery DB、log の配置先 |
-| `--no-service` | launchd と supervised background のどちらも起動しない。macOS 以外では必須 |
+| `--agent-mail-env PATH` | Mail bearer の参照ファイルの絶対パス。未作成の場合は警告し、token の値はコピーしない |
+| `--signals-dir PATH` | ORRERY Mail の信号ディレクトリの絶対パス |
+| `--python-bin PATH` | Bridge が使う実行可能な Python |
+| `--no-service` | launchd と supervised background のどちらも起動しない。macOS 以外では既定（指定しなくても service は入れない） |
 | `--no-plugin` | marketplace は構築するが Codex plugin を登録しない |
+| `--refresh-plugin-only` | 配置済み payload から、既存の有効な Codex plugin だけを再導入。Bridge state は変更しない |
 | `--wake-limit COUNT` | root task ごとの cold wake 上限回数 / 時 |
 | `--stale-after SECONDS` | waiting runtime を dormant にする閾値。300〜604800秒 |
 | `--retry-max-attempts N` | ORRERY Mail 登録 retry の最大 call 数 |
 | `--retry-max-age SECONDS` | 登録 retry を保持する最長時間 |
 | `--retry-max-backoff SECONDS` | 登録 retry の backoff 上限 |
 | `--skip-git-check` | review 済み non-git workspace でだけ trust check を明示解除 |
+
+### core 更新後の既存 plugin refresh
+
+core `install.sh` は child MCP proxy と plugin source を配置しますが、optional plugin の marketplace snapshot と Codex cache は更新しません。既に `agentstack-codex-app@agentstack-local` を導入・有効化している環境では、core payload の配置後に、plugin registry を持つ**親 / 共有 CODEX_HOME**を明示して refresh します。
+
+```bash
+CODEX_HOME="$HOME/.codex" \
+./scripts/install-codex-app-integration.sh \
+  --refresh-plugin-only \
+  --install-dir "$HOME/.agentstack/integrations/codex_app"
+```
+
+先に read-only の確認だけを行う場合は `--dry-run` を加えます。refresh は exact plugin が installed + enabled で、既存 local marketplace root が一致するときだけ、配置済み integration から snapshot を再構築して正規の `codex plugin add` を実行します。未導入または disabled なら理由付きで skip し、plugin を自動導入・有効化しません。別 marketplace、registry 読取失敗、または CLI が選んだ cache payload の hooks / runner / recorder 不一致はエラーです。
+
+この経路は env、plist、service、install-state を再構成しません。**full installer の `--no-service` は純粋な plugin refresh の代用ではありません。** refresh 後は Codex の `/hooks` で AgentStack の lifecycle hooks を review・承認し、その後に新しい Codex process / thread で SessionStart の ID 対応を確認してください。既に起動中の子で SessionStart が再発火することは保証しません。
 
 `--no-service` の install を前面で動かす場合は、生成された runner を実行します。
 
@@ -116,6 +137,8 @@ launchd の可否はログイン情報から推測せず、`gui/$UID` への boo
 ## 確認
 
 専用 doctor は manifest、file mode、payload、marketplace、plugin、実際の service mode、socket、binding store、stale drain、delivery error をまとめて確認します。launchd は登録の有無だけでなく `state = running` または正の `pid` を確認し、supervised background は pidfile の supervisor が生存していることを確認します。
+
+core の `agentstack-doctor` は child launcher が実際に選ぶ `codex` と共有 `CODEX_HOME` を表示し、history binding plugin が未導入・disabled・enabled のどれかを区別します。hook の承認状態を安定した公開情報から確認できない場合は「不明」として `/hooks` での確認を案内します。この診断は Codex history を使わない Claude-only 環境を故障扱いしません。
 
 ```bash
 ~/.agentstack/integrations/codex_app/bin/doctor-codex-app-integration
@@ -139,7 +162,7 @@ launchd / supervised background の log はどちらも既定で次にありま�
 
 `SessionStart` / `SubagentStart` hook は、現在の `session_id` と必要なら `agent_id` を使って最初に `agentstack.bootstrap` を呼ぶよう additional context を渡します。最初の bootstrap が MCP process を一つの Bridge binding に固定し、その後の tool call では project key、agent 名、owner token を agent から受け取りません。
 
-proxy の公開 tool は次の9個です。
+proxy の公開 tool は次の10個です。
 
 - `bootstrap`
 - `fetch_inbox`
@@ -149,11 +172,22 @@ proxy の公開 tool は次の9個です。
 - `renew_reservations`
 - `release_reservations`
 - `runtime_status`
+- `show_files`（作った・直した file や画像を、cockpit の History の chip にする。下を参照）
 - `whois`（宛先名の確認用。名前は大文字小文字を区別します）
+
+`show_files` は proxy の中だけで完結します。Mail server へは何も送らず、何も書かず、file の中身も読みません。ほかの local tool と同じく、束縛（bootstrap）の後でだけ使えます。1〜8個の path を `lstat` だけで確かめ、在るか・通常の file か画像か・大きさを返します（`present` は通常の file として在るもの）。相対 path を確かめる基準にするのは、agent の作業 folder が束縛から分かるとき（Codex App の snapshot）だけで、proxy 自身の cwd は使いません。分からないときは相対 path を確かめず `checked: false` を返し、絶対 path は確かめます。作業 folder が分かるときは、その外の path を `lstat` もせず `outside_working_folder: true` とします。cockpit は記録に残ったこの呼び出しから History に chip を出し、作業 folder の中・種類・大きさの確認は preview の側で従来どおり行います。Claude・Codex・dsh・Hermes の managed な指示と、同梱の `/log`・`/delegate` が、見せたい file があるとき最後の報告の前に呼ぶよう案内します。Claude の設定の雛形は、この tool を確認なしで許可します。
+
+`reserve_files`・`renew_reservations`・`release_reservations` は物理絶対 path を受け取り、同じ bound identity / Mail namespace へそのまま送ります。managed `workspace-v1` では、symlink を解決した物理絶対 path（例: `str(Path(target).resolve())`）で取得し、同じ path で更新・解放してください。guard の拒否理由にも必要な path を表示します。既存の相対 path / glob は旧 session 互換として無変換で受け付けますが、cwd・project key・保護 root から絶対化しません。絶対 glob も無変換なので、固定部分には物理 path を使ってください。`..` component、不正文字、空文字、件数・長さの上限違反は引き続き拒否します。
+
+相対予約だけを取得していた managed session は、更新した proxy を正規の resume/restart 手順で読み直し、本人が不要な旧予約を ID で解放して物理絶対 path で取り直してください。既存予約の自動移行はしません。この対応で candidate/global/fresh server への切替や、binding・sandbox・編集権限の変更はありません。
 
 tool call が失敗したとき、proxy は Mail server のエラー 1 行目をそのまま返します（token に見える文字列は `[redacted]` に置き換え、600 文字で切ります）。以前は固定文 "ORRERY Mail tool call failed" だけを返していたため、宛先名の綴り違いのような検証エラーでも child は理由を知れず、直さずに諦めていました。
 
 root task は `session_id` だけを渡します。subagent は同じ `session_id` と自分の `agent_id` を渡し、Bridge が記録した parent lineage と一致しない binding は拒否されます。
+
+`spawn_child.sh` などの launcher が子に渡す proxy は Bridge を使わず、起動時に名前・project・token を直接 bind します。この binding の `lineage` は Codex App の lineage ではなく、launcher が `AGENTSTACK_PROXY_PARENT_AGENT` で渡した ORRERY の親を `parent_agent` に示します（`kind` は `child`）。`--standalone` など親のない agent は `kind: root`・`parent_agent: null` です。launcher は親を子の private な state（`child-agents/<name>.json` の `parent_agent`）にも記録します。dashboard から再開して proxy の設定を作り直すときも、同じ親を渡します。launcher は、生成した proxy が親を示せない組み合わせ（proxy が受け付けない親の名前、proxy を用意できず継承した Codex 設定が Bridge の plugin を有効にしている場合）では、CLI を起動する前に止まります。
+
+launcher が起動時に bind した proxy は、raw の ORRERY Mail と同じ形の引数も受けます。raw で使った会話を再開すると、モデルは以前の形のまま呼ぶためです。`project_key`・`agent_name`・`sender_name` は binding と一致すれば無視し、食い違えばその理由を返します。raw の `whois` の `agent_name` は、調べる相手として扱います。モデルが渡した `registration_token`・`sender_token` は使わず、Mail へも送りません。schema にないその他の引数は、受け付ける引数の一覧をつけて拒否します。この proxy の `runtime_status` の `state` は `bound`（binding がある）で、Mail には問い合わせません。
 
 ## Inbox 通知と cold wake
 

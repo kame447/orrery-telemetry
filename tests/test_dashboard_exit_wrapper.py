@@ -22,11 +22,22 @@ def _load_server():
     backup = dict(os.environ)
     os.environ.setdefault("AGENTSTACK_TERMINAL", "none")
     try:
-        spec = importlib.util.spec_from_file_location("agentstack_server_exit_test", SERVER)
+        spec = importlib.util.spec_from_file_location(
+            f"agentstack_server_exit_test_{id(SERVER)}", SERVER
+        )
         module = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
-        spec.loader.exec_module(module)
-        return module
+        module_name = spec.name
+        previous = sys.modules.get(module_name)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+            return module
+        finally:
+            if previous is None:
+                sys.modules.pop(module_name, None)
+            else:
+                sys.modules[module_name] = previous
     finally:
         os.environ.clear()
         os.environ.update(backup)
@@ -75,15 +86,16 @@ def _run_exit(server, pane_cmd: str, tree: str, category: str):
             return _Done()
         raise AssertionError(f"unexpected command {argv}")
 
-    originals = (server.subprocess.run, server.build_agents, server._has_session, server.time.sleep)
+    originals = (server.subprocess.run, server.lookup_agent, server._has_session, server.time.sleep, server._tmux_run)
     try:
         server.subprocess.run = fake_run
-        server.build_agents = lambda history_days=None: [{"name": "SandyTuring", "category": category, "attached": False}]
+        server._tmux_run = lambda args, **kwargs: fake_run(["tmux", *args], **kwargs)
+        server.lookup_agent = lambda name, _rows=[{"name": "SandyTuring", "category": category, "attached": False}]: next((r for r in _rows if r['name'] == name), None)
         server._has_session = lambda _s: True
         server.time.sleep = lambda _s: None
         result = server.do_exit("SandyTuring")
     finally:
-        server.subprocess.run, server.build_agents, server._has_session, server.time.sleep = originals
+        server.subprocess.run, server.lookup_agent, server._has_session, server.time.sleep, server._tmux_run = originals
     return result, sent
 
 

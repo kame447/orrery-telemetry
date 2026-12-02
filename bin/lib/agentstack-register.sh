@@ -7,6 +7,10 @@ AGS_REGISTER_LIB_DIR="$(cd "$(dirname "$_ags_register_src")" && pwd)"
 # shellcheck source=agentstack-scientists.sh
 . "$AGS_REGISTER_LIB_DIR/agentstack-scientists.sh"
 
+# These are private per-call channels. Never let ambient environment select
+# the diagnostic transport or an arbitrary diagnostic output path.
+unset AGS_MCP_DIAG_FILE AGS_MCP_DIAG_STAGE
+
 ags_mail_load_token() {
   local mail_env="${AGENTSTACK_MAIL_ENV:-${MAIL_ENV:-}}"
   if [[ -z "${MCP_AGENT_MAIL_TOKEN:-}" && -n "$mail_env" && -f "$mail_env" ]]; then
@@ -21,18 +25,223 @@ ags_mail_load_token() {
   return 0
 }
 
-ags_mcp_call() {
-  local tool="$1"; shift
-  local mcp_url="${AGENTSTACK_MCP_URL:-${MCP_URL:-http://127.0.0.1:18765/mcp}}"
-  local args_json payload
-  args_json="$(python3 - "$@" <<'PY'
+# Registration diagnostics deliberately carry only fixed labels and numeric
+# transport/protocol facts. They never carry a response body, curl stderr,
+# request arguments, names, endpoints, or credentials.
+ags_registration_diag_reset() {
+  AGS_REGISTRATION_DIAG_STAGE=""
+  AGS_REGISTRATION_DIAG_REASON=""
+  AGS_REGISTRATION_DIAG_CURL_EXIT=""
+  AGS_REGISTRATION_DIAG_HTTP_STATUS=""
+  AGS_REGISTRATION_DIAG_RPC_CODE=""
+}
+
+ags_registration_diag_set() {
+  AGS_REGISTRATION_DIAG_STAGE="$1"
+  AGS_REGISTRATION_DIAG_REASON="$2"
+  AGS_REGISTRATION_DIAG_CURL_EXIT="${3:-}"
+  AGS_REGISTRATION_DIAG_HTTP_STATUS="${4:-}"
+  AGS_REGISTRATION_DIAG_RPC_CODE="${5:-}"
+}
+
+ags_registration_diag_write_file() {
+  local diag_file="$1" stage="$2" reason="$3"
+  local curl_exit="${4:-}" http_status="${5:-}" rpc_code="${6:-}"
+  [[ -n "$diag_file" ]] || return 0
+  case "$stage" in
+    local-token|ensure_project|register_agent|response-parse|identity-check) ;;
+    *) stage="register_agent" ;;
+  esac
+  case "$reason" in
+    credential-unavailable|transport-failed|http-rejected|rpc-error|tool-error|invalid-response|identity-changed|input-missing|library-unavailable|unknown) ;;
+    *) reason="unknown" ;;
+  esac
+  [[ "$curl_exit" =~ ^[0-9]+$ ]] || curl_exit=""
+  [[ "$http_status" =~ ^[0-9]+$ ]] || http_status=""
+  [[ "$rpc_code" =~ ^-?[0-9]+$ ]] || rpc_code=""
+  (
+    umask 077
+    {
+      printf 'stage=%s\n' "$stage"
+      printf 'reason=%s\n' "$reason"
+      [[ -n "$curl_exit" ]] && printf 'curl_exit=%s\n' "$curl_exit"
+      [[ -n "$http_status" ]] && printf 'http_status=%s\n' "$http_status"
+      [[ -n "$rpc_code" ]] && printf 'rpc_code=%s\n' "$rpc_code"
+    } > "$diag_file"
+  ) 2>/dev/null || true
+}
+
+ags_registration_diag_load_file() {
+  local diag_file="$1" key value
+  ags_registration_diag_reset
+  [[ -f "$diag_file" ]] || return 0
+  while IFS='=' read -r key value; do
+    case "$key" in
+      stage)
+        case "$value" in
+          local-token|ensure_project|register_agent|response-parse|identity-check) AGS_REGISTRATION_DIAG_STAGE="$value" ;;
+        esac
+        ;;
+      reason)
+        case "$value" in
+          credential-unavailable|transport-failed|http-rejected|rpc-error|tool-error|invalid-response|identity-changed|input-missing|library-unavailable|unknown) AGS_REGISTRATION_DIAG_REASON="$value" ;;
+        esac
+        ;;
+      curl_exit)
+        [[ "$value" =~ ^[0-9]+$ ]] && AGS_REGISTRATION_DIAG_CURL_EXIT="$value"
+        ;;
+      http_status)
+        [[ "$value" =~ ^[0-9]+$ ]] && AGS_REGISTRATION_DIAG_HTTP_STATUS="$value"
+        ;;
+      rpc_code)
+        [[ "$value" =~ ^-?[0-9]+$ ]] && AGS_REGISTRATION_DIAG_RPC_CODE="$value"
+        ;;
+    esac
+  done < "$diag_file"
+}
+
+ags_classify_mcp_response() {
+  # Print one fixed classification. Free-form server strings are inspected
+  # only to recognise the legacy "Error calling tool" envelope and are never
+  # returned to the caller.
+  python3 -c '
 import json
 import sys
 
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("invalid-response")
+    raise SystemExit(0)
+
+if not isinstance(data, dict):
+    print("invalid-response")
+    raise SystemExit(0)
+
+error = data.get("error")
+if error is not None:
+    code = error.get("code") if isinstance(error, dict) else None
+    if isinstance(code, int) and not isinstance(code, bool):
+        print(f"rpc-error:{code}")
+    else:
+        print("rpc-error")
+    raise SystemExit(0)
+
+# Real MCP replies use a JSON-RPC result. A few supported legacy/fake
+# transports return the result object directly, so preserve that normal form.
+if "result" in data or "jsonrpc" in data:
+    result = data.get("result")
+    if not isinstance(result, dict):
+        print("invalid-response")
+        raise SystemExit(0)
+else:
+    result = data
+
+is_error = result.get("isError")
+if is_error is True:
+    print("tool-error")
+    raise SystemExit(0)
+if "isError" in result and not isinstance(is_error, bool):
+    print("invalid-response")
+    raise SystemExit(0)
+
+if "structuredContent" in result and not isinstance(result.get("structuredContent"), dict):
+    print("invalid-response")
+    raise SystemExit(0)
+
+content = result.get("content")
+if content is not None:
+    if not isinstance(content, list):
+        print("invalid-response")
+        raise SystemExit(0)
+    for part in content:
+        if not isinstance(part, dict):
+            print("invalid-response")
+            raise SystemExit(0)
+        text = part.get("text")
+        if isinstance(text, str) and text.startswith("Error calling tool"):
+            print("tool-error")
+            raise SystemExit(0)
+
+print("ok")
+'
+}
+
+ags_mcp_response_has_project() {
+  # ensure_project returns a project descriptor. Accept the response shapes
+  # used by supported MCP transports, but require the descriptor itself to
+  # carry a numeric project id; an empty success envelope is not enough.
+  python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+
+if not isinstance(data, dict):
+    raise SystemExit(1)
+
+if "result" in data or "jsonrpc" in data:
+    root = data.get("result")
+else:
+    root = data
+
+def has_project(obj, depth=0):
+    if depth > 4 or not isinstance(obj, dict):
+        return False
+    project_id = obj.get("id")
+    if isinstance(project_id, int) and not isinstance(project_id, bool):
+        return True
+    for key in ("result", "structuredContent"):
+        if has_project(obj.get(key), depth + 1):
+            return True
+    content = obj.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+                continue
+            try:
+                decoded = json.loads(part["text"])
+            except Exception:
+                continue
+            if has_project(decoded, depth + 1):
+                return True
+    return False
+
+raise SystemExit(0 if has_project(root) else 1)
+'
+}
+
+ags_mcp_call() {
+  [[ "${AGENTSTACK_MAIL_DISABLED:-0}" != "1" ]] || return 1
+  local tool="$1"; shift
+  local runtime_client
+  runtime_client="$AGS_REGISTER_LIB_DIR/runtime_client.py"
+  if ags_global_context_selected; then
+    local runtime_mode
+    runtime_mode="$(python3 "$runtime_client" mode)" || return 1
+    if [[ "$runtime_mode" == "global" ]]; then
+      python3 "$runtime_client" call "$tool" "$@"
+      return $?
+    fi
+  fi
+  local mcp_url="${AGENTSTACK_MCP_URL:-${MCP_URL:-http://127.0.0.1:18765/mcp}}"
+  local args_json payload
+  args_json="$(python3 - "$tool" "$@" <<'PY'
+import json
+import sys
+
+tool = sys.argv[1]
 args = {}
-for item in sys.argv[1:]:
+for item in sys.argv[2:]:
     key, value = item.split("=", 1)
-    args[key] = value
+    # whois normally reads archive history. A provider check only needs the profile.
+    if tool == "whois" and key == "include_recent_commits" and value in ("true", "false"):
+        args[key] = value == "true"
+    else:
+        args[key] = value
 print(json.dumps(args, separators=(",", ":")))
 PY
 )"
@@ -50,6 +259,38 @@ PY
 )"
   local auth=()
   [[ -n "${MCP_AGENT_MAIL_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $MCP_AGENT_MAIL_TOKEN")
+  if [[ -n "${AGS_MCP_DIAG_FILE:-}" ]]; then
+    local response_file http_status curl_exit diag_stage
+    diag_stage="${AGS_MCP_DIAG_STAGE:-register_agent}"
+    response_file="$(umask 077; mktemp "${TMPDIR:-/tmp}/agentstack-mcp-response.XXXXXX")" || {
+      ags_registration_diag_write_file "$AGS_MCP_DIAG_FILE" "$diag_stage" "unknown"
+      return 1
+    }
+    if http_status="$(printf '%s' "$payload" | curl -sS --max-time 30 -X POST "$mcp_url" \
+      -H "Content-Type: application/json" -H "Accept: application/json" -H "Connection: close" \
+      ${auth[@]+"${auth[@]}"} \
+      --output "$response_file" --write-out '%{http_code}' \
+      --data-binary @- 2>/dev/null)"; then
+      curl_exit=0
+    else
+      curl_exit=$?
+      ags_registration_diag_write_file "$AGS_MCP_DIAG_FILE" "$diag_stage" "transport-failed" "$curl_exit"
+      rm -f "$response_file"
+      return 1
+    fi
+    if [[ ! "$http_status" =~ ^[0-9]+$ || "$http_status" -lt 200 || "$http_status" -ge 300 ]]; then
+      ags_registration_diag_write_file "$AGS_MCP_DIAG_FILE" "$diag_stage" "http-rejected" "" "$http_status"
+      rm -f "$response_file"
+      return 1
+    fi
+    if ! cat "$response_file"; then
+      ags_registration_diag_write_file "$AGS_MCP_DIAG_FILE" "$diag_stage" "invalid-response"
+      rm -f "$response_file"
+      return 1
+    fi
+    rm -f "$response_file"
+    return 0
+  fi
   # `${auth[@]+"${auth[@]}"}` — macOS bash 3.2 treats a plain `"${auth[@]}"` on
   # an empty array as an unbound variable under `set -u`, so a tokenless call
   # would abort here instead of sending no Authorization header.
@@ -57,6 +298,53 @@ PY
     -H "Content-Type: application/json" -H "Accept: application/json" -H "Connection: close" \
     ${auth[@]+"${auth[@]}"} \
     --data-binary @- 2>/dev/null
+}
+
+ags_mcp_call_diagnosed() {
+  local stage="$1" tool="$2" diag_file response classification call_status rpc_code
+  shift 2
+  ags_registration_diag_reset
+  AGS_MCP_RESPONSE=""
+  diag_file="$(umask 077; mktemp "${TMPDIR:-/tmp}/agentstack-mcp-diag.XXXXXX")" || {
+    ags_registration_diag_set "$stage" "unknown"
+    return 1
+  }
+  if response="$(AGS_MCP_DIAG_FILE="$diag_file" AGS_MCP_DIAG_STAGE="$stage" ags_mcp_call "$tool" "$@")"; then
+    call_status=0
+  else
+    call_status=$?
+  fi
+  if [[ "$call_status" != "0" ]]; then
+    ags_registration_diag_load_file "$diag_file"
+    if [[ -z "$AGS_REGISTRATION_DIAG_STAGE" || -z "$AGS_REGISTRATION_DIAG_REASON" ]]; then
+      ags_registration_diag_set "$stage" "unknown"
+    fi
+    rm -f "$diag_file"
+    return 1
+  fi
+  rm -f "$diag_file"
+
+  classification="$(printf '%s' "$response" | ags_classify_mcp_response)"
+  case "$classification" in
+    ok)
+      AGS_MCP_RESPONSE="$response"
+      return 0
+      ;;
+    rpc-error:*)
+      rpc_code="${classification#rpc-error:}"
+      ags_registration_diag_set "$stage" "rpc-error" "" "" "$rpc_code"
+      ;;
+    rpc-error)
+      ags_registration_diag_set "$stage" "rpc-error"
+      ;;
+    tool-error)
+      ags_registration_diag_set "$stage" "tool-error"
+      ;;
+    *)
+      ags_registration_diag_set "$stage" "invalid-response"
+      ;;
+  esac
+  return 1
 }
 
 ags_mcp_has_error() {
@@ -106,8 +394,11 @@ except Exception:
     print("")
     sys.exit(0)
 
-found = candidate_id(data)
 result = data.get("result") if isinstance(data, dict) else None
+# JSON-RPC envelope ids correlate requests and responses; they are not ORRERY
+# agent row ids. Only plain (non-envelope) payloads may use a top-level id.
+is_jsonrpc_envelope = isinstance(data, dict) and "jsonrpc" in data
+found = None if is_jsonrpc_envelope else candidate_id(data)
 if found is None:
     found = candidate_id(result)
 if found is None and isinstance(result, dict):
@@ -122,6 +413,28 @@ if found is None and isinstance(result, dict):
                 if found is not None:
                     break
 print("" if found is None else found)
+'
+}
+
+# The registration's `retired_at` (empty when the row is active).
+ags_extract_retired_at() {
+  python3 -c '
+import json, sys
+try:
+    result = json.load(sys.stdin).get("result") or {}
+except Exception:
+    result = {}
+data = result.get("structuredContent") if isinstance(result, dict) else None
+if not isinstance(data, dict):
+    data = {}
+    for part in (result.get("content") or []) if isinstance(result, dict) else []:
+        try:
+            data = json.loads(part.get("text", ""))
+            break
+        except Exception:
+            continue
+value = data.get("retired_at") if isinstance(data, dict) else None
+print(value if isinstance(value, str) else "")
 '
 }
 
@@ -297,6 +610,14 @@ PY
 }
 
 ags_apply_contact_policy() {
+  if ags_global_context_selected; then
+    local context_mode
+    context_mode="$(python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" mode)" || return 1
+    if [[ "$context_mode" == "global" ]]; then
+      python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" policy >/dev/null
+      return $?
+    fi
+  fi
   local project_key="$1" agent_name="$2" registration_token="${3:-}" policy
   [[ -n "$project_key" && -n "$agent_name" && -n "$registration_token" ]] || return 0
   if [[ ${AGENTSTACK_CONTACT_POLICY+x} ]]; then
@@ -314,23 +635,25 @@ ags_apply_contact_policy() {
       return 0
       ;;
   esac
-  # Try WITH the owner token first: legacy deployments gate set_contact_policy
-  # on the agent's registration_token, so omitting it makes the call fail and
-  # (previously with a bare || true) silently leave the policy at the server
-  # default instead of 'open'. But older/lenient servers whose set_contact_policy
-  # signature has no registration_token param reject the extra kwarg — so if the
-  # token-bearing call errors, retry without it. Both paths are best-effort.
+  # Try WITHOUT the owner token first: the bundled ORRERY Mail's
+  # set_contact_policy has no registration_token parameter and rejects it, so a
+  # token-first call failed on every registration before the real one (#51).
+  # Legacy deployments gated the call on the agent's registration_token; only
+  # when the token-less call errors is it retried with the token, so the policy
+  # is not silently left at the server default there. Both paths are
+  # best-effort. Callers run under `set -e` (agentstack-preregister-child calls
+  # this directly as its last step), so a failed call must not end them.
   local resp
   resp="$(ags_mcp_call "set_contact_policy" \
     "project_key=$project_key" \
     "agent_name=$agent_name" \
-    "policy=$policy" \
-    "registration_token=$registration_token" 2>/dev/null)"
+    "policy=$policy" 2>/dev/null)" || resp=""
   if [[ -z "$resp" ]] || printf '%s' "$resp" | ags_mcp_has_error; then
     ags_mcp_call "set_contact_policy" \
       "project_key=$project_key" \
       "agent_name=$agent_name" \
-      "policy=$policy" >/dev/null 2>&1 || true
+      "policy=$policy" \
+      "registration_token=$registration_token" >/dev/null 2>&1 || true
   fi
 }
 
@@ -346,9 +669,52 @@ ags_apply_contact_policy() {
 # Previously every error mapped to "does not exist", so an auth error or a
 # timeout read as "this name is free" and a fresh session could register under
 # a live agent's identity. Availability decisions must be fail-closed.
-ags_agent_name_status() {
-  local project_key="$1" agent_name="$2" response
-  response="$(ags_mcp_call "whois" "project_key=$project_key" "agent_name=$agent_name" 2>/dev/null || true)"
+ags_sanitize_agent_name() {
+  # Keep this byte-for-byte compatible with Mail's [^A-Za-z0-9]+ removal and
+  # 128-character limit. The C locale makes the shell character class ASCII.
+  printf '%s' "$1" | LC_ALL=C tr -cd '[:alnum:]' | LC_ALL=C cut -c 1-128
+}
+
+ags_registered_profile() {
+  local response
+  response="$(ags_mcp_call whois "project_key=$1" "agent_name=$2" include_recent_commits=false)" || return 1
+  [[ "$(printf '%s' "$response" | ags_classify_mcp_response)" == "ok" ]] || return 1
+  printf '%s' "$response" | python3 -c '
+import json, re, sys
+
+reply = json.load(sys.stdin)
+result = reply.get("result", reply)
+profile = result.get("structuredContent", result)
+if "program" not in profile:
+    for part in result.get("content") or []:
+        try:
+            data = json.loads(part.get("text", ""))
+        except (TypeError, ValueError):
+            continue
+        if isinstance(data, dict) and "program" in data:
+            profile = data
+            break
+program = profile.get("program")
+name = profile.get("name")
+if not isinstance(program, str) or not program.strip() or any(c in program for c in "\t\r\n"):
+    raise SystemExit(1)
+if not isinstance(name, str) or name.casefold() != sys.argv[1].casefold():
+    raise SystemExit(1)
+model = profile.get("model")
+if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,255}", model):
+    model = ""
+print(program + "\t" + model)
+' "$2"
+}
+
+ags_agent_name_status_once() {
+  if ags_global_context_selected; then
+    local context_mode
+    context_mode="$(python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" mode)" || { printf 'unknown\n'; return 0; }
+    if [[ "$context_mode" == "global" ]]; then printf 'unknown\n'; return 0; fi
+  fi
+  local project_key="$1" lookup_name="$2" response
+  response="$(ags_mcp_call "whois" "project_key=$project_key" "agent_name=$lookup_name" 2>/dev/null || true)"
   if [[ -z "$response" ]]; then
     printf 'unknown\n'
     return 0
@@ -368,6 +734,30 @@ ags_agent_name_status() {
   else
     printf 'available\n'
   fi
+}
+
+ags_agent_name_status() {
+  local project_key="$1" agent_name="$2" lookup_name name_status
+
+  # Preserve old Mail identities that stored punctuation verbatim. Only when
+  # that exact spelling is positively absent do we probe the registration form
+  # used by current Mail versions.
+  name_status="$(ags_agent_name_status_once "$project_key" "$agent_name")"
+  if [[ "$name_status" != "available" ]]; then
+    printf '%s\n' "$name_status"
+    return 0
+  fi
+
+  lookup_name="$(ags_sanitize_agent_name "$agent_name")"
+  if [[ -z "$lookup_name" ]]; then
+    printf 'unknown\n'
+    return 0
+  fi
+  if [[ "$lookup_name" == "$agent_name" ]]; then
+    printf 'available\n'
+    return 0
+  fi
+  ags_agent_name_status_once "$project_key" "$lookup_name"
 }
 
 # Back-compat wrapper: true only for a positively confirmed existing agent.
@@ -397,6 +787,14 @@ ags_pick_scientist_name() {
 AGS_NAME_UNKNOWN_LIMIT="${AGENTSTACK_NAME_UNKNOWN_LIMIT:-3}"
 
 ags_pick_available_agent_name() {
+  if ags_global_context_selected; then
+    local context_mode
+    context_mode="$(python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" mode)" || return 1
+    if [[ "$context_mode" == "global" ]]; then
+      echo 'agentstack: GLOBAL_NAME_REQUIRES_ATOMIC_REGISTER' >&2
+      return 1
+    fi
+  fi
   local project_key="$1" _prefix="$2" preferred_name="${3:-}"
   local attempts="${AGENTSTACK_AGENT_NAME_ATTEMPTS:-75}"
   local adjective scientist candidate i name_status
@@ -464,15 +862,27 @@ ags_register_session() {
   local project_key="$1" program="$2" model="$3" prefix="$4" work_dir="$5" requested_name="${6:-}" requested_mode="${7:-reserved}"
   AGS_REGISTERED_AGENT_NAME=""
   AGS_REGISTERED_AGENT_ID=""
+  AGS_REGISTERED_RETIRED_AT=""
   AGS_REGISTERED_REGISTRATION_TOKEN=""
   AGS_REQUESTED_AGENT_NAME=""
   AGS_SERVER_RETURNED_AGENT_NAME=""
   AGS_AGENT_NAME_SUBSTITUTED=0
+  ags_registration_diag_reset
 
+  if ags_global_context_selected; then
+    local context_mode context_row
+    context_mode="$(python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" mode)" || return 1
+    if [[ "$context_mode" == "global" ]]; then
+      context_row="$(python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" session "$program" "$model" "$requested_name")" || return 1
+      AGS_REGISTERED_AGENT_NAME="$(printf '%s' "$context_row" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+      AGS_REGISTERED_AGENT_ID="$(printf '%s' "$context_row" | python3 -c 'import json,sys; print(json.load(sys.stdin)["agent_id"])')"
+      return 0
+    fi
+  fi
   local task_description="Agent session in $work_dir"
   case "$program" in
     claude-code) task_description="Claude session in $work_dir" ;;
-    codex) task_description="Codex session in $work_dir" ;;
+    codex|codex-cli) task_description="Codex session in $work_dir" ;;
   esac
 
   local agent_name="$requested_name"
@@ -483,7 +893,13 @@ ags_register_session() {
   fi
   AGS_REQUESTED_AGENT_NAME="$agent_name"
 
-  ags_mcp_call "ensure_project" "human_key=$project_key" >/dev/null
+  if ! ags_mcp_call_diagnosed "ensure_project" "ensure_project" "human_key=$project_key"; then
+    return 1
+  fi
+  if ! printf '%s' "$AGS_MCP_RESPONSE" | ags_mcp_response_has_project; then
+    ags_registration_diag_set "ensure_project" "invalid-response"
+    return 1
+  fi
 
   # Ambient owner credentials are valid only for an explicitly verified
   # reserved identity. Candidate/top-level registration must not adopt a token
@@ -512,12 +928,15 @@ ags_register_session() {
   [[ -n "$registration_token" ]] && register_args+=("registration_token=$registration_token")
 
   local result registered registered_token
-  result="$(ags_mcp_call "register_agent" "${register_args[@]}")" || return 1
-  if printf '%s' "$result" | ags_mcp_has_error; then
+  if ! ags_mcp_call_diagnosed "register_agent" "register_agent" "${register_args[@]}"; then
     return 1
   fi
+  result="$AGS_MCP_RESPONSE"
   registered="$(printf '%s' "$result" | ags_extract_agent_name)"
-  [[ -n "$registered" ]] || return 1
+  if [[ -z "$registered" ]]; then
+    ags_registration_diag_set "response-parse" "invalid-response"
+    return 1
+  fi
   AGS_SERVER_RETURNED_AGENT_NAME="$registered"
   if [[ "$registered" != "$agent_name" ]]; then
     AGS_AGENT_NAME_SUBSTITUTED=1
@@ -527,6 +946,7 @@ ags_register_session() {
     # paths may reconcile their not-yet-started tmux session to the read-back,
     # but an existing identity must fail closed.
     if [[ "$requested_mode" == "reserved" ]]; then
+      ags_registration_diag_set "identity-check" "identity-changed"
       return 2
     fi
   fi
@@ -541,7 +961,46 @@ ags_register_session() {
   fi
   AGS_REGISTERED_AGENT_NAME="$registered"
   AGS_REGISTERED_AGENT_ID="$(printf '%s' "$result" | ags_extract_agent_id)"
+  AGS_REGISTERED_RETIRED_AT="$(printf '%s' "$result" | ags_extract_retired_at)"
   printf '%s\n' "$registered"
+}
+
+# Unretire a row whose owner the caller has already authenticated and judged
+# eligible. Only the Mail call and its read-back live here: the caller decides
+# when (and whether) a retired identity may come back.
+ags_unretire_owned_identity() {
+  if ags_global_context_selected; then
+    local context_mode
+    context_mode="$(python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" mode)" || return 1
+    if [[ "$context_mode" == "global" ]]; then
+      python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" call unretire_agent >/dev/null
+      return $?
+    fi
+  fi
+  local project_key="$1" agent_name="$2"
+  [[ -n "$project_key" && -n "$agent_name" ]] || return 1
+  ags_mcp_call_diagnosed "unretire_agent" "unretire_agent" \
+    "project_key=$project_key" "agent_name=$agent_name" || return 1
+  printf '%s' "$AGS_MCP_RESPONSE" | python3 -c '
+import json, sys
+project_key, agent_name = sys.argv[1:3]
+try:
+    result = json.load(sys.stdin).get("result") or {}
+except Exception:
+    raise SystemExit(1)
+data = result.get("structuredContent") if isinstance(result, dict) else None
+if not isinstance(data, dict):
+    data = {}
+    for part in (result.get("content") or []) if isinstance(result, dict) else []:
+        try:
+            data = json.loads(part.get("text", ""))
+            break
+        except Exception:
+            continue
+ok = (isinstance(data, dict) and data.get("status") == "active"
+      and data.get("agent_name") == agent_name and data.get("project_key") == project_key)
+raise SystemExit(0 if ok else 1)
+' "$project_key" "$agent_name"
 }
 
 ags_start_mail_watcher() {
@@ -552,7 +1011,7 @@ ags_start_mail_watcher() {
   # (or any other) watcher holds the single-instance lock, a tmux copy would
   # only start, print "duplicate", and exit — so this is a fallback, not the
   # primary path.
-  local pidfile="${AGENTSTACK_MAIL_WATCHER_PIDFILE:-${AGENTSTACK_MAIL_WATCHER_LOCK_DIR:-/tmp/orrery-mail-watcher.lock}/watcher.pid}"
+  local pidfile="${AGENTSTACK_MAIL_WATCHER_PIDFILE:-${AGENTSTACK_MAIL_WATCHER_LOCK_DIR:-${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}/mail-watcher.lock}/watcher.pid}"
   if [[ -f "$pidfile" ]]; then
     local watcher_pid
     watcher_pid="$(head -n 1 "$pidfile" 2>/dev/null | tr -d '[:space:]')"
@@ -633,3 +1092,27 @@ ags_warn_tcc_access() {
   } >&2
   return 0
 }
+
+ags_global_call_json() {
+  python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" call-json "$1"
+}
+
+# Explicit global child operations; 125 means the default legacy path continues.
+ags_global_context_selected() {
+  . "$AGS_REGISTER_LIB_DIR/global-client-loader.sh"
+  ags_client_select "$@" && return 0
+  [[ "$?" != 125 ]]
+}
+
+ags_global_entry() {
+  python3 "$AGS_REGISTER_LIB_DIR/runtime_client.py" entry "$@"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  if [[ "${1:-}" == call-json ]]; then
+    shift
+    ags_global_call_json "$@"
+  else
+    ags_global_entry "$@"
+  fi
+fi

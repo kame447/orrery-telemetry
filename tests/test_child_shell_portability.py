@@ -13,7 +13,9 @@ import os
 import pathlib
 import re
 import shutil
+import shlex
 import subprocess
+import sys
 import tempfile
 
 import pytest
@@ -28,10 +30,13 @@ def _spawn_text() -> str:
 
 def test_no_hard_coded_zsh_launch():
     text = _spawn_text()
-    assert "/bin/zsh" not in text, "child launch must go through resolve_child_shell"
-    assert text.count('"$CHILD_SHELL"\' -lc \'') == 4, (
-        "both Codex and both Claude launch sites use the resolved shell"
+    assert "/bin/zsh" not in text, "child launch must go through codex_launch_shell"
+    assert text.count('"$CHILD_SHELL"\' -lc \'') == 2, (
+        "both Codex launch sites use the resolved shell"
     )
+    # Both Claude launch sites share one builder, which uses the same shell.
+    assert text.count('"$(claude_child_launch_command)"') == 2
+    assert 'printf "%s -lc \'%s\'" "$CHILD_SHELL" "$inner"' in text
 
 
 def test_launch_snippets_avoid_zsh_only_expansions():
@@ -64,10 +69,14 @@ def test_codex_snippet_splits_dirs_and_flags_the_same_in_both_shells(shell):
             + '\nprintf "%s\\n" "${EXTRA_ARGS[@]}"\n'
             + 'printf "[%s]\\n" $(printf "%s" "$AGENTSTACK_CODEX_APPROVAL")\n'
         )
+        task_file = os.path.join(td, "task")
+        with open(task_file, "w", encoding="utf-8") as f:
+            f.write("task")
         env = dict(
             os.environ,
             AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=f"{spaced}:{plain}:{td}/missing",
             AGENTSTACK_CODEX_APPROVAL="--ask-for-approval never",
+            AGENTSTACK_CODEX_PROMPT_FILE=task_file,
         )
         r = subprocess.run([shell, "-c", script], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
@@ -79,12 +88,10 @@ def test_codex_snippet_splits_dirs_and_flags_the_same_in_both_shells(shell):
 
 
 def _resolve_child_shell(env: dict) -> subprocess.CompletedProcess:
-    # Run only the function definition, not the launcher.
-    text = _spawn_text()
-    m = re.search(r"(resolve_child_shell\(\) \{.*?\n\})", text, re.S)
-    assert m, "resolve_child_shell not found"
+    # spawn_child.sh resolves the child's shell through codex_launch_shell
+    # directly (hooks/codex-bin.sh, #243); no wrapper of its own to extract.
     return subprocess.run(
-        ["bash", "-c", m.group(1) + "\nresolve_child_shell"],
+        ["bash", "-c", f'. {shlex.quote(str(ROOT / "hooks/codex-bin.sh"))}\ncodex_launch_shell'],
         env=env, capture_output=True, text=True,
     )
 
@@ -120,10 +127,19 @@ def test_dashboard_resume_uses_the_same_fallback(monkeypatch):
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
-        "dash_server", ROOT / "dashboard" / "server.py"
+        f"dash_server_{id(ROOT)}", ROOT / "dashboard" / "server.py"
     )
     server = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(server)  # type: ignore[union-attr]
+    module_name = spec.name
+    previous = sys.modules.get(module_name)
+    sys.modules[module_name] = server
+    try:
+        spec.loader.exec_module(server)  # type: ignore[union-attr]
+    finally:
+        if previous is None:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = previous
     monkeypatch.delenv("AGENTSTACK_CHILD_SHELL", raising=False)
     monkeypatch.setattr(server.shutil, "which", lambda name: None if name == "zsh" else "/usr/bin/bash")
     assert server._login_shell() == "/usr/bin/bash"

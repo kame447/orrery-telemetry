@@ -12,6 +12,7 @@ import plistlib
 import pty
 import re
 import shutil
+import shlex
 import signal
 import socket
 import subprocess
@@ -22,11 +23,13 @@ import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from service_teardown import TEST_LABEL_PREFIX  # noqa: E402
+from _installed_client_payload import runtime_contract_sources  # noqa: E402
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNNER = ROOT / "dashboard" / "service_runner.py"
 PLIST_TEMPLATE = ROOT / "dashboard" / "agentdashboard.plist.template"
+RUNTIME_CONTRACT_SOURCES = runtime_contract_sources()
 
 
 class _DashboardVersionHandler(http.server.BaseHTTPRequestHandler):
@@ -89,11 +92,13 @@ def _runner_env(tmp_path: pathlib.Path) -> dict[str, str]:
 def _isolated_installer_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     repo = tmp_path / "installer-repo"
     repo.mkdir()
-    for directory in ("bin", "dashboard", "scripts"):
+    for directory in ("bin", "dashboard", "scripts", "hooks", "examples"):
         shutil.copytree(ROOT / directory, repo / directory)
-    (repo / "hooks").mkdir()
-    shutil.copy2(ROOT / "hooks" / "project-context.sh", repo / "hooks")
     shutil.copy2(ROOT / "VERSION", repo / "VERSION")
+    for name in RUNTIME_CONTRACT_SOURCES:
+        destination = repo / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, destination)
     return repo
 
 
@@ -177,6 +182,7 @@ def _installer_upgrade_env(
     env = os.environ.copy()
     env.update({
         "HOME": str(home),
+        "CODEX_HOME": str(home / ".codex"),
         "PATH": f"{fake_bin}:{env['PATH']}",
         "AGENTSTACK_PYTHON": sys.executable,
         "AGENTSTACK_HOME": str(install_dir),
@@ -224,25 +230,97 @@ def test_service_definitions_use_runner_runtime_log_and_restart_policy():
     assert plist["EnvironmentVariables"]["AGENTSTACK_MURMUR"] == "__MURMUR__"
     assert plist["EnvironmentVariables"]["AGENTSTACK_SPAWN_DIRS"] == "__SPAWN_DIRS__"
     assert plist["EnvironmentVariables"]["AGENTSTACK_SPAWN_ROOTS"] == "__SPAWN_ROOTS__"
+    assert plist["EnvironmentVariables"]["AGENTSTACK_WORKTREE_ROOT"] == "__WORKTREE_ROOT__"
     assert plist["EnvironmentVariables"]["AGENTSTACK_CODEX_CHILD_APPROVAL"] == "__CODEX_CHILD_APPROVAL__"
     assert plist["EnvironmentVariables"]["AGENTSTACK_CODEX_NETWORK"] == "__CODEX_NETWORK__"
+    assert plist["EnvironmentVariables"]["AGENTSTACK_CHILD_DEFAULT_TOOLS"] == "__CHILD_DEFAULT_TOOLS__"
     assert plist["EnvironmentVariables"]["AGENTSTACK_CODEX_ADD_DIRS"] == "__CODEX_ADD_DIRS__"
+    assert (
+        plist["EnvironmentVariables"]["AGENTSTACK_CHILD_RESUME_RETENTION_DAYS"]
+        == "__CHILD_RESUME_RETENTION_DAYS__"
+    )
     # The dashboard's launchd PATH has no per-user Node prefix, so the installer
     # resolves codex in the operator's shell and hands the path to the service.
     assert plist["EnvironmentVariables"]["AGENTSTACK_CODEX_BIN"] == "__CODEX_BIN__"
     installer_text = (ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
     assert "--codex-bin)" in installer_text
-    assert 'CODEX_BIN_SETTING="$(command -v codex 2>/dev/null || true)"' in installer_text
+    # Resolved to a codex that runs (tests/test_install_codex_bin.py covers the rules).
+    assert 'CODEX_BIN_SETTING="$(find_usable_codex_bin)"' in installer_text
     assert installer_text.count('"AGENTSTACK_CODEX_BIN": "$CODEX_BIN_SETTING"') >= 3
-    assert '"__CODEX_BIN__": "$CODEX_BIN_SETTING"' in installer_text
+    assert '__CODEX_BIN__ "$CODEX_BIN_SETTING"' in installer_text
     assert plist["EnvironmentVariables"]["AGENTSTACK_PORTRAITS_DIR"] == "__PORTRAITS_DIR__"
     assert plist["EnvironmentVariables"]["AGENTSTACK_CUSTOM_PORTRAITS"] == "__CUSTOM_PORTRAITS__"
+    assert plist["EnvironmentVariables"]["AGENTSTACK_CLAUDE_MODELS"] == "__CLAUDE_MODELS__"
+    assert "CLAUDE_CONFIG_DIR" not in plist["EnvironmentVariables"]
     assert plist["EnvironmentVariables"]["AGENTSTACK_CODEX_MODELS"] == "__CODEX_MODELS__"
 
     installer = (ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
-    assert 'ExecStart={esc(\'$PYTHON_BIN\')} {esc(\'$DASHBOARD_DIR/service_runner.py\')}' in installer
+    assert 'ExecStart=":{esc(python_bin)}" "{esc(os.path.join(dashboard_dir, "service_runner.py"))}"' in installer
     assert '"Restart=always"' in installer
     assert "AGENTSTACK_DASHBOARD_SELF_RESTART=1" in installer
+
+
+def test_core_copy_distributes_the_standalone_authority_parser(tmp_path):
+    source = (ROOT / "scripts/install.sh").read_text()
+    block = source[source.index("OPTIONAL_PROVIDER_PAYLOAD=("):source.index("\n# The child MCP proxy")]
+    staged = tmp_path / "source"
+    staged.mkdir()
+    module = ROOT / "dashboard/legacy_http_admission.py"
+    shutil.copy2(module, staged)
+    (staged / "provider_server.py").write_text("# optional fixture")
+    installed = tmp_path / "installed"
+    result = subprocess.run(["/bin/bash", "-euc", 'DRY_RUN=false\nplan() { :; }\n' + block +
+                             '\ncopy_core_tree "$1" "$2" dashboard\n', "fixture", str(staged), str(installed)],
+                            env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert (installed / module.name).read_bytes() == module.read_bytes()
+    assert not (installed / "provider_server.py").exists()
+    result = subprocess.run([sys.executable, "-c", 'import runpy,sys; print(runpy.run_path(sys.argv[1])["configured_origins"](sys.argv[2]))',
+                             str(installed / module.name), "https://dashboard.example"],
+                            capture_output=True, text=True, check=True)
+    assert "dashboard.example" in result.stdout
+
+
+@pytest.mark.parametrize("writer", ["installer", "controller", "systemd"])
+def test_dashboard_origins_survive_each_service_writer(tmp_path, writer):
+    from test_install_launchd_placeholders import _render
+    value = "http://dashboard.example:19878 https://dashboard.example"
+    output = _render(tmp_path, writer, "legacy", "", {"DASHBOARD_ALLOWED_ORIGINS_SETTING": value})
+    if writer == "systemd":
+        values = dict(re.findall(r'^Environment="([^=]+)=(.*)"$', output.read_text(), re.MULTILINE))
+    else:
+        values = plistlib.loads(output.read_bytes())["EnvironmentVariables"]
+    assert values["AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS"] == value
+
+
+def test_dashboard_origins_reach_foreground_and_background_environment(tmp_path):
+    stack = tmp_path / "stack"
+    dashboard = stack / "dashboard"
+    dashboard.mkdir(parents=True)
+    shutil.copytree(ROOT / "bin/lib", stack / "bin/lib")
+    shutil.copy2(ROOT / "dashboard/agentctl.sh", dashboard)
+    value = "https://dashboard.example http://dashboard.example:19878"
+    env_file = stack / "env.sh"
+    env_file.write_text("export AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS=" + shlex.quote(value) + "\n")
+    (dashboard / "server.py").write_text('import os; print(os.environ["AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS"])')
+    env = {"HOME": str(tmp_path / "home"), "PATH": os.environ["PATH"],
+           "AGENTSTACK_ENV_FILE": str(env_file), "AGENTSTACK_PYTHON": sys.executable}
+    result = subprocess.run(["/bin/bash", str(dashboard / "agentctl.sh"), "fg"],
+                            env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == value
+    source = (ROOT / "dashboard/agentctl.sh").read_text()
+    start = source.index("export_background_env() {")
+    function = source[start:source.index("\nstart_background() {", start)]
+    variables = set(re.findall(r'\$([A-Z][A-Z_0-9]*)', function))
+    env.update({name: "" for name in variables})
+    env["DASHBOARD_ALLOWED_ORIGINS_SETTING"] = value
+    result = subprocess.run(["/bin/bash", "-euc", function +
+                             '\nexport_background_env\nexec "$1" -c \'import os; print(os.environ["AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS"])\'',
+                             "fixture", sys.executable], env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == value
 
 
 def test_launchd_install_explicitly_kickstarts_before_checking_health(
@@ -296,6 +374,210 @@ def test_launchd_install_explicitly_kickstarts_before_checking_health(
     bootstrap = next(i for i, line in enumerate(dashboard_lines) if " bootstrap " in line)
     kickstart = next(i for i, line in enumerate(dashboard_lines) if " kickstart " in line)
     assert enable < bootout < wait < bootstrap < kickstart
+
+
+@pytest.mark.parametrize("old_mode,old_config,new_mode,new_config", [
+    ("legacy", None, "global", "first"),
+    ("global", "first", "global", "second"),
+    ("global", "first", "legacy", None),
+    ("legacy", None, "legacy", None),
+])
+def test_agentctl_restart_reinstalls_selected_launchd_environment(
+    tmp_path, old_mode, old_config, new_mode, new_config,
+):
+    from test_install_launchd_placeholders import PLACEHOLDER
+
+    stack = tmp_path / "stack"
+    dashboard = stack / "dashboard"
+    dashboard.mkdir(parents=True)
+    shutil.copytree(ROOT / "bin/lib", stack / "bin/lib")
+    for name in ("agentctl.sh", "agentdashboard.plist.template"):
+        shutil.copy2(ROOT / "dashboard" / name, dashboard / name)
+    configs = {name: tmp_path / (name + "-server-config.json")
+               for name in ("first", "second")}
+    for path in configs.values():
+        path.write_text(json.dumps({"kind": "orrery-global-server-s2c-v1"}))
+        path.chmod(0o600)
+    env_file = stack / "env.sh"
+
+    def select(mode, config, origins):
+        env_file.write_text(
+            "export AGENTSTACK_RUNTIME_MODE=" + mode + "\n" +
+            "export AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS=" + shlex.quote(origins) + "\n" +
+            ("export AGENTSTACK_GLOBAL_SERVER_CONFIG=" +
+             shlex.quote(str(configs[config])) + "\n" if config else "")
+        )
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    state = tmp_path / "loaded-environment.json"
+    calls = tmp_path / "launchctl-calls.jsonl"
+    stub = fake_bin / "launchctl.py"
+    # launchd caches the environment at bootstrap. Reading the plist at
+    # kickstart would incorrectly let a render-only repair pass this test.
+    stub.write_text(r"""from pathlib import Path
+import json, os, plistlib, sys
+state = Path(os.environ['TEST_LAUNCHCTL_STATE'])
+calls = Path(os.environ['TEST_LAUNCHCTL_CALLS'])
+op = sys.argv[1]
+if op == 'print':
+    sys.exit(0 if state.exists() else 1)
+record = {'op': op}
+if op == 'bootout':
+    state.unlink(missing_ok=True)
+elif op == 'bootstrap':
+    environment = plistlib.loads(Path(sys.argv[3]).read_bytes())['EnvironmentVariables']
+    state.write_text(json.dumps(environment))
+elif op == 'kickstart':
+    record['environment'] = json.loads(state.read_text())
+elif op != 'enable':
+    raise SystemExit(99)
+with calls.open('a') as stream:
+    stream.write(json.dumps(record) + '\n')
+""")
+    launchctl = fake_bin / "launchctl"
+    launchctl.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(stub)]) + ' "$@"\n')
+    launchctl.chmod(0o755)
+    uname = fake_bin / "uname"
+    uname.write_text("#!/bin/sh\necho Darwin\n")
+    uname.chmod(0o755)
+    env = {
+        "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"],
+        "HOME": str(tmp_path / "home"),
+        "AGENTSTACK_HOME": str(stack),
+        "AGENTSTACK_ENV_FILE": str(env_file),
+        "AGENTSTACK_PYTHON": sys.executable,
+        "AGENTSTACK_LABEL_PREFIX": TEST_LABEL_PREFIX + ".restart",
+        "AGENTSTACK_RUNTIME_DIR": str(tmp_path / "runtime"),
+        "AGENTSTACK_PORT": "19878",
+        "TEST_LAUNCHCTL_STATE": str(state),
+        "TEST_LAUNCHCTL_CALLS": str(calls),
+    }
+
+    def run(action):
+        result = subprocess.run(
+            ["/bin/bash", str(dashboard / "agentctl.sh"), action],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "launchd mode" in result.stdout
+
+    select(old_mode, old_config, "http://old.example:19878")
+    run("start")
+    assert json.loads(state.read_text())["AGENTSTACK_RUNTIME_MODE"] == old_mode
+    assert json.loads(state.read_text())["AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS"] == "http://old.example:19878"
+    calls.write_text("")
+    select(new_mode, new_config, "https://dashboard.example http://dashboard.example:19878")
+    run("restart")
+    events = [json.loads(row) for row in calls.read_text().splitlines()]
+    environment = events[-1]["environment"]
+    assert environment["AGENTSTACK_RUNTIME_MODE"] == new_mode
+    assert environment["AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS"] == "https://dashboard.example http://dashboard.example:19878"
+    assert environment["AGENTSTACK_GLOBAL_SERVER_CONFIG"] == (
+        str(configs[new_config]) if new_config else ""
+    )
+    assert [event["op"] for event in events] == [
+        "enable", "bootout", "bootstrap", "kickstart",
+    ]
+    plist = (pathlib.Path(env["HOME"]) / "Library/LaunchAgents" /
+             (env["AGENTSTACK_LABEL_PREFIX"] + ".agentdashboard.plist"))
+    assert not PLACEHOLDER.findall(plist.read_text()), "unexpanded restart placeholders"
+
+
+@pytest.mark.parametrize("mode", ["owned", "foreign-fragment", "foreign-exec", "no-http"])
+def test_agentctl_uses_installed_systemd_dashboard_unit(tmp_path, mode):
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    for name, body in {
+        "uname": "echo Linux",
+        "launchctl": "exit 1",
+        "curl": "echo 200",
+        "systemctl": """
+if [ "$2" = show ] && [ "$3" = --all ]; then
+  printf 'LoadState=loaded\nFragmentPath=%s\nMainPID=101\n' "$TEST_FRAGMENT"
+else
+  echo "$*" >> "$SYSTEMCTL_LOG"
+fi
+""",
+        "busctl": """
+if [ "$3" = call ]; then
+  printf '%s\n' '{"type":"o","data":["/fixture/unit"]}'
+else
+  printf '%s\n' "$TEST_EXEC_START"
+fi
+""",
+        "python": 'if [ "$2" = ready ]; then exit "$TEST_READY"; fi\n'
+                  + "exec " + shlex.quote(sys.executable) + ' "$@"',
+    }.items():
+        command = fake_bin / name
+        command.write_text(f"#!/bin/sh\n{body}\n")
+        command.chmod(0o755)
+    label_prefix = TEST_LABEL_PREFIX + ".systemd"
+    label = f"{label_prefix}.agentdashboard.service"
+    unit = tmp_path / ".config" / "systemd" / "user" / label
+    unit.parent.mkdir(parents=True)
+    unit.touch()
+    log = tmp_path / "systemctl.log"
+    python = fake_bin / "python"
+    runner = ROOT / "dashboard/service_runner.py"
+    fragment = unit
+    if mode == "foreign-fragment":
+        fragment = tmp_path / "different.config" / label
+    if mode == "foreign-exec":
+        runner = tmp_path / "Foreign Dashboard" / "service_runner.py"
+    env = {
+        "HOME": str(tmp_path), "AGENTSTACK_HOME": str(tmp_path),
+        "AGENTSTACK_ENV_FILE": str(tmp_path / "env.sh"),
+        "AGENTSTACK_LABEL_PREFIX": label_prefix, "AGENTSTACK_PORT": "19878",
+        "PATH": f"{fake_bin}:/usr/bin:/bin", "SYSTEMCTL_LOG": str(log),
+        "AGENTSTACK_PYTHON": str(python), "TEST_FRAGMENT": str(fragment),
+        "TEST_READY": "1" if mode == "no-http" else "0",
+        "TEST_EXEC_START": json.dumps({"type": "a(sasbttttuii)", "data": [
+            [str(python), [str(python), str(runner)], False, 0, 0, 0, 0, 0, 0, 0],
+        ]}),
+    }
+    if mode in ("foreign-fragment", "foreign-exec"):
+        for action in ("start", "restart", "stop", "uninstall"):
+            result = subprocess.run(["/bin/bash", str(ROOT / "dashboard/agentctl.sh"), action],
+                                    env=env, cwd=tmp_path, capture_output=True, text=True)
+            assert result.returncode == 1
+            assert "refusing to operate on the unverified systemd dashboard" in result.stderr
+        stack = tmp_path / "installed"
+        stack.mkdir()
+        manifest = stack / "install-state.json"
+        manifest.write_text(json.dumps({
+            "install_dir": str(stack), "owned_files": [str(unit)],
+            "services": [{"kind": "systemd-user", "unit": label, "path": str(unit),
+                          "interpreter": str(python)}],
+        }))
+        # The manifest-based uninstaller must apply the same check as agentctl.
+        uninstall = subprocess.run(["/bin/bash", str(ROOT / "scripts/uninstall.sh"), "--install-dir", str(stack)],
+                                   env=env, cwd=tmp_path, capture_output=True, text=True)
+        assert uninstall.returncode == 1
+        assert "refusing to uninstall the unverified systemd dashboard" in uninstall.stderr
+        assert manifest.exists()
+        assert unit.exists() and not log.exists()
+        return
+    if mode == "no-http":
+        for action in ("start", "restart"):
+            result = subprocess.run(["/bin/bash", str(ROOT / "dashboard/agentctl.sh"), action],
+                                    env=env, cwd=tmp_path, capture_output=True, text=True)
+            assert result.returncode == 1
+            assert "started" not in result.stdout
+        return
+    for action in ("start", "status", "restart", "stop", "uninstall"):
+        result = subprocess.run(["/bin/bash", str(ROOT / "dashboard/agentctl.sh"), action],
+                                env=env, cwd=tmp_path, capture_output=True, text=True, check=True)
+        if action == "status":
+            assert "service mode: systemd-user" in result.stdout
+    assert log.read_text().splitlines() == [
+        f"--user start -- {label}", f"--user is-active --quiet -- {label}",
+        f"--user show -p ActiveState -p MainPID -- {label}", f"--user restart -- {label}",
+        f"--user is-active --quiet -- {label}", f"--user stop -- {label}",
+        f"--user disable --now -- {label}",
+        "--user daemon-reload",
+    ]
+    assert not unit.exists()
 
 
 def test_agentctl_enables_then_waits_for_bootout_before_bootstrap(tmp_path):
@@ -428,6 +710,7 @@ exit 0
     env, install_dir = _installer_upgrade_env(tmp_path, fake_bin, port)
     old_server = tmp_path / "old-dashboard.py"
     _write_marker_dashboard(old_server, "old-launchd")
+    env["AGENTSTACK_CHILD_DEFAULT_TOOLS"] = "browser,screen:read:windows-mcp"
     old_process = subprocess.Popen(
         [sys.executable, str(old_server)],
         env=env,
@@ -466,11 +749,18 @@ exit 0
             (install_dir / "install-state.json").read_text(encoding="utf-8")
         )
         assert manifest["services"][0]["kind"] == "launchd"
+        assert manifest["env"]["AGENTSTACK_CHILD_DEFAULT_TOOLS"] == "browser,screen:read:windows-mcp"
+        with open(manifest["services"][0]["path"], "rb") as handle:
+            installed_plist = plistlib.load(handle)
+        assert installed_plist["EnvironmentVariables"]["AGENTSTACK_CHILD_DEFAULT_TOOLS"] == \
+            "browser,screen:read:windows-mcp"
     finally:
-        subprocess.run(
-            [str(install_dir / "bin" / "agentstack-mailctl"), "stop"],
-            env=env, text=True, capture_output=True, check=False,
-        )
+        mailctl = install_dir / "bin" / "agentstack-mailctl"
+        if mailctl.exists():
+            subprocess.run(
+                [str(mailctl), "stop"],
+                env=env, text=True, capture_output=True, check=False,
+            )
         if new_pidfile.exists():
             try:
                 os.kill(int(new_pidfile.read_text().strip()), signal.SIGTERM)
@@ -588,6 +878,14 @@ exit 0
     old_pid = int(pidfile.read_text(encoding="utf-8").strip())
     try:
         assert "falling back to supervised background mode" in first.stderr
+        # The checkout carries the optional Gemini dashboard extension; a core
+        # install must neither ship it nor let the runner start through it.
+        assert (repo / "dashboard" / "provider_server.py").is_file()
+        assert not (install_dir / "dashboard" / "provider_server.py").exists()
+        assert not (install_dir / "dashboard" / "gemini_provider_runtime.py").exists()
+        state = json.loads(
+            (install_dir / "runtime" / "dashboard-service.json").read_text(encoding="utf-8"))
+        assert state["server_path"] == str(install_dir / "dashboard" / "server.py")
         _wait_for_marker(port, "supervised-v1")
         _write_marker_dashboard(repo / "dashboard" / "server.py", "supervised-v2")
         second = subprocess.run(
@@ -764,6 +1062,20 @@ def test_doctor_rejects_loaded_but_not_running_launchd_job(tmp_path):
         assert "dashboard endpoint serving" in running.stdout
         assert "dashboard service mode launchd" in running.stdout
         assert "running" in running.stdout
+
+        # 2026-09-30: the API generation went to 2; doctor only asks whether
+        # the port serves ORRERY Telemetry, so any generation 1+ is serving.
+        for api, serving in ((2, True), (3, True), (0, False), ("1", False), (None, False)):
+            payload = {"name": "orrery-telemetry", "version": "test"}
+            if api is not None:
+                payload["api"] = api
+            version_server.version_payload = payload
+            report = subprocess.run(
+                ["bash", str(ROOT / "scripts" / "doctor.sh"), "--install-dir", str(install_dir)],
+                env=env, text=True, capture_output=True,
+            )
+            assert ("dashboard endpoint serving" in report.stdout) is serving, (api, report.stdout)
+            assert ("dashboard endpoint is not serving" in report.stdout) is not serving, api
     finally:
         version_server.shutdown()
         version_thread.join()
@@ -801,6 +1113,8 @@ def test_installer_rejects_explicit_python_39_before_writing(tmp_path):
 def test_installer_skips_old_path_python_for_versioned_candidate(tmp_path):
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
     python39 = fake_bin / "python3"
     python39.write_text(_fake_python_39(), encoding="utf-8")
     python39.chmod(0o755)
@@ -810,9 +1124,16 @@ def test_installer_skips_old_path_python_for_versioned_candidate(tmp_path):
         command.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         command.chmod(0o755)
 
-    env = os.environ.copy()
-    env.pop("AGENTSTACK_PYTHON", None)
-    env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("AGENTSTACK_")
+    }
+    env.update({
+        "HOME": str(home),
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "AGENTSTACK_LABEL_PREFIX": TEST_LABEL_PREFIX,
+    })
     # Hermetic: nothing listens on port 1, so the installer plans a fresh
     # provision instead of detecting whatever mail server runs on this host.
     env["AGENTSTACK_MCP_URL"] = "http://127.0.0.1:1/mcp"
@@ -827,8 +1148,8 @@ def test_installer_skips_old_path_python_for_versioned_candidate(tmp_path):
         env=env,
         text=True,
         capture_output=True,
-        check=True,
     )
+    assert result.returncode == 0, result.stdout + result.stderr
 
     python_lines = [
         line for line in result.stdout.splitlines() if line.startswith("python: ")
@@ -894,6 +1215,7 @@ exit 0
     env = os.environ.copy()
     env.update({
         "HOME": str(home),
+        "CODEX_HOME": str(home / ".codex"),
         "PATH": f"{fake_bin}:{env['PATH']}",
         "AGENTSTACK_PYTHON": sys.executable,
         "AGENTSTACK_HOME": str(install_dir),
@@ -950,9 +1272,9 @@ exit 0
         assert "<!-- >>> claude-agent-stack (managed: agentstack-codex-setup) -->" in (
             home / ".codex" / "AGENTS.md"
         ).read_text(encoding="utf-8")
-        assert "<!-- >>> claude-agent-stack (managed: agentstack-claude-setup) -->" in (
-            project / "CLAUDE.md"
-        ).read_text(encoding="utf-8")
+        claude_target = home / ".claude" / "CLAUDE.md"
+        assert "<!-- >>> claude-agent-stack (managed: agentstack-claude-setup) -->" in claude_target.read_text(encoding="utf-8")
+        assert not (project / "CLAUDE.md").exists()
 
         status = subprocess.run(
             ["bash", str(install_dir / "dashboard" / "agentctl.sh"), "status"],
@@ -1064,8 +1386,17 @@ esac
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
 
+    test_home = tmp_path / "home"
+    test_home.mkdir()
+    install_home = test_home / ".agentstack"
     env = os.environ.copy()
+    env.pop("TMUX", None)
+    env.pop("TMUX_TMPDIR", None)
     env.update({
+        "HOME": str(test_home),
+        "AGENTSTACK_HOME": str(install_home),
+        "AGENTSTACK_HOOKS_DIR": str(install_home / "hooks"),
+        "AGENTSTACK_LABEL_PREFIX": TEST_LABEL_PREFIX,
         "PATH": f"{fake_bin}:{env['PATH']}",
         "AGENTSTACK_PORT": str(port),
         "AGENTSTACK_MAIL_DB": str(database),
@@ -1215,6 +1546,54 @@ while True:
     assert "dashboard supervisor stopped after requested signal" in text
 
 
+def test_runner_re_resolves_implicit_provider_path_after_provider_disappears(tmp_path):
+    dashboard = tmp_path / "dashboard"
+    dashboard.mkdir()
+    core = dashboard / "server.py"
+    core.write_text(
+        """import pathlib
+import time
+
+print('core-fallback', flush=True)
+pathlib.Path(__file__).with_name('core-ready').write_text('ready')
+while True:
+    time.sleep(1)
+""",
+        encoding="utf-8",
+    )
+    provider = dashboard / "provider_server.py"
+    provider.write_text(
+        """import pathlib
+
+print('provider-start', flush=True)
+pathlib.Path(__file__).unlink()
+raise SystemExit(1)
+""",
+        encoding="utf-8",
+    )
+    runner_script = dashboard / "service_runner.py"
+    shutil.copy2(RUNNER, runner_script)
+
+    env = _runner_env(tmp_path)
+    env["AGENTSTACK_DASHBOARD_SELF_RESTART"] = "1"
+    log_path = pathlib.Path(env["AGENTSTACK_DASHBOARD_LOG"])
+    runner = subprocess.Popen(
+        [sys.executable, str(runner_script)],
+        cwd=dashboard.parent,
+        env=env,
+    )
+    try:
+        text = _wait_for(log_path, "server | core-fallback")
+        assert "server | provider-start" in text
+        assert f"path={core}" in text
+        assert not provider.exists()
+    finally:
+        runner.send_signal(signal.SIGTERM)
+        runner.wait(timeout=10)
+
+    assert runner.returncode == 0
+
+
 def test_runner_rotates_logs_and_leaves_restart_to_service_manager(tmp_path):
     child = tmp_path / "noisy_failure.py"
     child.write_text(
@@ -1295,3 +1674,43 @@ while True:
 
     state = pathlib.Path(env["AGENTSTACK_DASHBOARD_RUN_STATE"])
     assert state.exists(), "SIGKILL must leave a marker for the next service-manager restart"
+
+
+@pytest.mark.parametrize("missing", RUNTIME_CONTRACT_SOURCES)
+def test_installer_refuses_missing_runtime_contract_before_writing(tmp_path, missing):
+    repo = _isolated_installer_repo(tmp_path)
+    (repo / missing).unlink()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    for name, body in {
+        "tmux": "#!/bin/sh\nexit 0\n",
+        "uname": "#!/bin/sh\necho Linux\n",
+        "uv": "#!/bin/sh\nexit 0\n",
+    }.items():
+        path = fake_bin / name
+        path.write_text(body)
+        path.chmod(0o755)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env, install_dir = _installer_upgrade_env(tmp_path, fake_bin, port)
+    result = subprocess.run(
+        ["bash", str(repo / "scripts/install.sh"), "--dashboard-only", "--dry-run"],
+        env=env, cwd=repo, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert f"missing runtime client contract: {missing}" in result.stderr
+    assert not install_dir.exists()
+
+
+def test_runtime_contract_sources_survive_source_archive():
+    import io
+    import tarfile
+
+    archive = subprocess.check_output(
+        ["git", "archive", "--format=tar", "HEAD", "--", *RUNTIME_CONTRACT_SOURCES],
+        cwd=ROOT,
+    )
+    with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+        for name in RUNTIME_CONTRACT_SOURCES:
+            assert source.extractfile(name).read() == (ROOT / name).read_bytes()
