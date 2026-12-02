@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
     ("test_codex_launch.py", "test_delegate_example_omits_effort_and_launcher_resolves_configured_default"),
     ("test_mail_watcher_service.py", "test_lock_owner_uid_ignores_gnu_dash_f_filesystem_noise"),
     ("test_transcript_ownership.py", "test_a_legacy_index_record_is_not_exact_authority"),
+    ("test_bash32_local_selfref.py", "test_no_selfreferencing_local"),
+    ("test_stat_portability.py", "test_the_lint_would_catch_the_bug_it_was_written_for"),
 ])
 def test_standalone_collects_fixture_and_late_definitions(tmp_path, filename, test_name):
     env = os.environ.copy()
