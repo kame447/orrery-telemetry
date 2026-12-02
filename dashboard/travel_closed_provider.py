@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -209,7 +210,7 @@ def power_source_notice(lib=None):
         cancel(token.value)
 
 
-def _watch(helper, stop_fd, notice_fd, on_failure):
+def _watch(helper, stop_fd, notice_fd, on_failure, stopping):
     while True:
         watched = [stop_fd] if notice_fd is None else [stop_fd, notice_fd]
         try:
@@ -219,17 +220,11 @@ def _watch(helper, stop_fd, notice_fd, on_failure):
                 # Notifications are optional; never lose the periodic safety poll.
                 notice_fd = None
                 continue
-            # The mandatory control channel failed. Refuse new leases and
-            # restore before asking the broker to restart this worker.
-            try:
-                helper.retire()
-            except OSError as exc:
-                on_failure(exc)
-            else:
-                on_failure(OSError('closed-display watchdog control unavailable'))
-            return
+            break
         if stop_fd in ready:
-            return
+            if stopping.is_set():
+                return
+            break
         if notice_fd in ready:
             # Bound the read even if notifications are arriving continuously.
             # EOF, failed reads and spurious readiness fall back to polling.
@@ -246,6 +241,15 @@ def _watch(helper, stop_fd, notice_fd, on_failure):
         except OSError:
             # Leave the recovery journal intact for the next tick.
             continue
+
+    # An unexpected wakeup or a failed select on the mandatory control pipe
+    # ends lease admission and attempts recovery before notifying the broker.
+    try:
+        helper.retire()
+    except OSError as exc:
+        on_failure(exc)
+    else:
+        on_failure(OSError('closed-display watchdog control unavailable'))
 
 
 @contextmanager
@@ -265,16 +269,20 @@ def open_mac_closed_display_helper(on_failure):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         helper = ClosedDisplayHelper(directory / 'restore', MacSleepSetting(subprocess.run), MacPower.sample)
         stop_read, stop_write = os.pipe()
-        monitor = threading.Thread(target=_watch, args=(helper, stop_read, notice, on_failure),
+        stopping = threading.Event()
+        monitor = threading.Thread(target=_watch, args=(helper, stop_read, notice, on_failure, stopping),
                                    name='closed-display-watchdog', daemon=True)
         monitor.start()
         try:
             yield helper
         finally:
-            # EOF is also a stop signal; closing the write end cannot fail
-            # with EPIPE if the monitor has already lost its read end.
+            # Only context teardown makes EOF an intentional stop.
+            stopping.set()
             try:
                 os.close(stop_write)
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    raise
             finally:
                 try:
                     monitor.join()

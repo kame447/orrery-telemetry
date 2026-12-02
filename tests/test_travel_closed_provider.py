@@ -1,10 +1,13 @@
 import ctypes
+from contextlib import nullcontext
 import errno
 import os
+import stat
 import subprocess
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -154,11 +157,13 @@ def test_power_source_notice_checks_before_the_next_poll(monkeypatch):
     notice_read, notice_write = os.pipe()
     os.set_blocking(notice_read, False)
     helper = _Ticks()
+    stopping = threading.Event()
     watcher = threading.Thread(target=travel_closed_provider._watch,
-                               args=(helper, stop_read, notice_read, pytest.fail))
+                               args=(helper, stop_read, notice_read, pytest.fail, stopping))
     watcher.start()
     os.write(notice_write, b'\0\0\0\1' * 2)
     assert helper.seen.wait(2) and helper.count == 1
+    stopping.set()
     os.write(stop_write, b'x')
     watcher.join(2)
     assert not watcher.is_alive() and helper.count == 1
@@ -172,7 +177,8 @@ def test_blocked_recovery_from_a_notice_stops_the_watchdog():
     os.set_blocking(notice_read, False)
     blocked = []
     os.write(notice_write, b'\0\0\0\1')
-    travel_closed_provider._watch(_Ticks(RecoveryBlocked('kept')), stop_read, notice_read, blocked.append)
+    travel_closed_provider._watch(_Ticks(RecoveryBlocked('kept')), stop_read, notice_read,
+                                  blocked.append, threading.Event())
     assert [str(exc) for exc in blocked] == ['kept']
     for fd in (stop_read, stop_write, notice_read, notice_write):
         os.close(fd)
@@ -218,6 +224,7 @@ def test_power_source_notice_registers_without_privileges():
 def test_notice_fault_returns_to_bounded_polling(monkeypatch, fault):
     stop, notice = 10, 11
     waits = []
+    stopping = threading.Event()
 
     def select_fds(fds, writes, errors, timeout):
         waits.append((list(fds), timeout))
@@ -226,7 +233,10 @@ def test_notice_fault_returns_to_bounded_polling(monkeypatch, fault):
                 raise OSError(errno.EBADF, 'notice closed')
             return [notice], [], []
         assert fds == [stop]
-        return ([stop] if len(waits) == 3 else []), [], []
+        if len(waits) == 3:
+            stopping.set()
+            return [stop], [], []
+        return [], [], []
 
     def read(fd, size):
         assert fd == notice
@@ -239,7 +249,7 @@ def test_notice_fault_returns_to_bounded_polling(monkeypatch, fault):
     monkeypatch.setattr(travel_closed_provider.select, 'select', select_fds)
     monkeypatch.setattr(travel_closed_provider.os, 'read', read)
     helper = _Ticks()
-    travel_closed_provider._watch(helper, stop, notice, pytest.fail)
+    travel_closed_provider._watch(helper, stop, notice, pytest.fail, stopping)
     assert waits == [([stop, notice], travel_closed_provider.CHECK_SECONDS),
                      ([stop], travel_closed_provider.CHECK_SECONDS),
                      ([stop], travel_closed_provider.CHECK_SECONDS)]
@@ -258,7 +268,7 @@ def test_stop_descriptor_failure_retires_helper_and_reports_recovery(monkeypatch
         raise OSError(errno.EBADF, 'stop closed')
 
     monkeypatch.setattr(travel_closed_provider.select, 'select', invalid)
-    travel_closed_provider._watch(helper, 10, None, failures.append)
+    travel_closed_provider._watch(helper, 10, None, failures.append, threading.Event())
     assert len(failures) == 1 and isinstance(failures[0], OSError)
     assert not isinstance(failures[0], RecoveryBlocked)
     assert journal.exists() == restore_fails
@@ -268,6 +278,45 @@ def test_stop_descriptor_failure_retires_helper_and_reports_recovery(monkeypatch
     with pytest.raises(OSError, match='watchdog'):
         helper.acquire(501, 60)
     assert state.writes == [1, 0]
+
+
+@pytest.mark.parametrize('unexpected', [False, True], ids=['normal-shutdown', 'lost-writer'])
+def test_helper_restores_after_watchdog_stop_pipe_closes(monkeypatch, tmp_path, provider, unexpected):
+    open_helper, state, journal = provider
+    helper = open_helper()
+    directory = MagicMock(wraps=tmp_path)
+    directory.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=0)
+    directory.__truediv__.side_effect = tmp_path.__truediv__
+    stop_read, stop_write = os.pipe()
+    system = Mock(wraps=os, O_RDONLY=os.O_RDONLY)
+    system.geteuid.return_value = 0
+    system.pipe.return_value = stop_read, stop_write
+    monkeypatch.setattr(travel_closed_provider, 'os', system)
+    monkeypatch.setattr(travel_closed_provider, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(travel_closed_provider, 'Path', lambda _: directory)
+    monkeypatch.setattr(travel_closed_provider, 'ClosedDisplayHelper', lambda *_: helper)
+    monkeypatch.setattr(travel_closed_provider, 'power_source_notice', lambda: nullcontext(None))
+    failures = []
+    reported = threading.Event()
+
+    def report(exc):
+        failures.append(exc)
+        reported.set()
+
+    with travel_closed_provider.open_mac_closed_display_helper(report) as worker_helper:
+        worker_helper.acquire(501, 60)
+        assert state.disabled == 1 and journal.exists()
+        if unexpected:
+            os.close(stop_write)
+            assert reported.wait(2), 'watchdog stopped without reporting loss of its control pipe'
+            assert state.disabled == 0 and not journal.exists()
+            with pytest.raises(OSError, match='watchdog unavailable'):
+                worker_helper.acquire(501, 60)
+
+    assert state.writes == [1, 0] and not journal.exists()
+    assert len(failures) == int(unexpected)
+    if unexpected:
+        assert str(failures[0]) == 'closed-display watchdog control unavailable'
 
 
 def test_notice_registration_setup_failure_cancels_and_falls_back(monkeypatch):
