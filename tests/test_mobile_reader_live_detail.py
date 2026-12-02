@@ -103,3 +103,17 @@ def test_workspace_open_detail_receives_parent_snapshot(phone):
     state['snapshot']['agents'].remove(a)
     js(REFRESH)
     wait("!"+detail+".hasAttribute('data-open')")
+
+
+def test_decode_refresh_keeps_other_detail_rows_and_rejects_replacement(phone):
+    js, wait, state, a = setup(phone)
+    js("window.fixtureRow=document.querySelector('.reader-detail-row');document.querySelector('.reader-detail-close').focus()")
+    a.update(decode_tps=120, decode_avg_tps=95, decode_active=True)
+    js(REFRESH)
+    wait(row('Decode')+"==='~120 tok/s · avg 95'")
+    assert js("window.fixtureRow===document.querySelector('.reader-detail-row')")
+    assert js("document.activeElement===document.querySelector('.reader-detail-close')")
+    a.update(mail_instance_id='a'*32, mail_agent_id=1, decode_tps=999)
+    js(REFRESH)
+    wait("!"+DETAIL+".hasAttribute('data-open')")
+    assert js(DETAIL+".querySelector('[aria-label=Decode]')===null")
