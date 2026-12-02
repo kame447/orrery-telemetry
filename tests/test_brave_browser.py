@@ -122,3 +122,30 @@ def test_spawn_rejects_unready_brave_before_dispatch(monkeypatch):
                         lambda: (chrome_readiness.BRAVE_APPROVAL_REASON, False))
     args, error = server._spawn_tools_args(payload, "codex", False, "")
     assert error is None and "browser-mode:brave" in args
+
+
+def test_permission_card_brave_display_cache_does_not_authorize_launch(monkeypatch):
+    tools = server._child_tools_module()
+    monkeypatch.setattr(server.sys, "platform", "darwin")
+    monkeypatch.setattr(tools, "native_codex_config", lambda **kw: {})
+    monkeypatch.setattr(tools, "launch_browser_modes",
+                        lambda config, **kw: {"codex": ["off", "temporary", "brave"]})
+    monkeypatch.setattr(tools, "_browser_mcp", lambda mode: ("chrome-devtools", {}))
+    results = iter([("", False), ("Enable Brave debugging", True)])
+    calls = []
+    def probe():
+        calls.append(1)
+        return next(results)
+    monkeypatch.setattr(chrome_readiness, "brave_browser_reason", probe)
+    server._reset_personal_browser_cache()
+    try:
+        assert "brave" in server._permission_browser_catalog()[0]["codex"]
+        assert "brave" in server._permission_browser_catalog()[0]["codex"]
+        assert len(calls) == 1
+        assert server._spawn_tools_args({"tools": {"browser_mode": "brave"}}, "codex", False, "") == ((), "Enable Brave debugging")
+        modes, unavailable, _ = server._permission_browser_catalog()
+        assert "brave" not in modes["codex"]
+        assert unavailable["brave"]["reason"] == "Enable Brave debugging"
+        assert len(calls) == 2
+    finally:
+        server._reset_personal_browser_cache()

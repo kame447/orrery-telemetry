@@ -856,6 +856,8 @@ def _tmux(args: list[str]) -> str:
 
 _DISPLAY_SESSION_OBSERVATION = SessionObservation()
 _DISPLAY_OBSERVATION_CONTEXT = threading.local()
+_TMUX_ACTIVE_PANE_WITNESS = "#{session_id}/#{pane_id}/#{pane_pid}/#{pid}"
+_TMUX_CLIENT_SESSION_WITNESS = "#{session_id}/#{pid}"
 
 
 @contextlib.contextmanager
@@ -895,7 +897,15 @@ def _observe_display_tmux() -> tuple[dict, bool]:
             return ""
         return output
 
-    return _read_tmux_state(read), complete
+    # The socket can stay the same while a session or its active pane changes.
+    # Retry a mismatched inventory once. Individual command failures retain
+    # the existing partial-read behavior and never enter the shared cache.
+    for _ in range(2):
+        rows, consistent = _read_tmux_state(read, verify_generation=True)
+        if consistent or not complete:
+            break
+    _prune_runtime_cache(rows)
+    return rows, complete and consistent
 
 
 def _display_tmux_state() -> dict:
@@ -908,13 +918,20 @@ def _display_tmux_state() -> dict:
 
 def tmux_state() -> dict:
     """Batch session and active-pane metadata for the roster and its callers."""
-    return _read_tmux_state(_tmux)
+    sessions, _ = _read_tmux_state(_tmux)
+    _prune_runtime_cache(sessions)
+    return sessions
 
 
-def _read_tmux_state(read: Callable[[list[str]], str]) -> dict:
+def _read_tmux_state(
+    read: Callable[[list[str]], str], *, verify_generation: bool = False,
+) -> tuple[dict, bool]:
     sessions: dict[str, dict] = {}
+    expected_panes: dict[str, str] = {}
+    matched_panes: set[str] = set()
+    consistent = True
 
-    fmt = SEP.join([
+    fields = [
         "#{session_name}",
         "#{session_created}",
         "#{session_activity}",
@@ -926,9 +943,17 @@ def _read_tmux_state(read: Callable[[list[str]], str]) -> dict:
         "#{pid}",
         "#{" + claude_history.CONVERSATION_RESUME_OPTION + "}",
         "#{" + _CLAUDE_CONVERSATION_TOOLS_ENV + "}",
-    ])
+    ]
+    if verify_generation:
+        fields.append(_TMUX_ACTIVE_PANE_WITNESS)
+    fmt = SEP.join(fields)
     for line in read(["list-sessions", "-F", fmt]).splitlines():
         parts = _split_tmux_fields(line)
+        if verify_generation:
+            if len(parts) != len(fields) or not re.fullmatch(r"\$\d+/%\d+/\d+/\d+", parts[-1]):
+                consistent = False
+                continue
+            expected_panes[parts[0]] = parts[-1]
         if len(parts) < 3:
             continue
         name, created, activity = parts[0], parts[1], parts[2]
@@ -954,18 +979,24 @@ def _read_tmux_state(read: Callable[[list[str]], str]) -> dict:
         }
 
     # アクティブウィンドウのアクティブペインだけを採用 (title last + maxsplit)
-    fmt = SEP.join(
-        [
-            "#{session_name}",
-            "#{window_active}#{pane_active}",
-            "#{pane_current_command}",
-            "#{pane_pid}",
-            "cwd=#{pane_current_path}",
-            "#{pane_title}",
-        ]
-    )
+    fields = [
+        "#{session_name}",
+        "#{window_active}#{pane_active}",
+        "#{pane_current_command}",
+        "#{pane_pid}",
+        "cwd=#{pane_current_path}",
+        "#{pane_title}",
+    ]
+    if verify_generation:
+        fields.insert(0, _TMUX_ACTIVE_PANE_WITNESS)
+    fmt = SEP.join(fields)
     for line in read(["list-panes", "-a", "-F", fmt]).splitlines():
-        parts = _split_tmux_fields(line, 5)
+        parts = _split_tmux_fields(line, len(fields) - 1)
+        if verify_generation:
+            if len(parts) != len(fields):
+                consistent = False
+                continue
+            witness, *parts = parts
         cwd = None
         if len(parts) >= 5:
             name, flags, cmd, pane_pid = parts[:4]
@@ -983,15 +1014,28 @@ def _read_tmux_state(read: Callable[[list[str]], str]) -> dict:
             continue
         if flags != "11":  # active window + active pane
             continue
+        if verify_generation:
+            if expected_panes.get(name) != witness or name in matched_panes:
+                consistent = False
+                continue
+            matched_panes.add(name)
         if name in sessions:
             sessions[name]["cmd"] = cmd
             sessions[name]["pane_pid"] = _to_int(pane_pid)
             sessions[name]["cwd"] = cwd
             sessions[name]["title"] = title
 
-    fmt = SEP.join(["#{client_session}", "#{client_tty}"])
+    fields = ["#{client_session}", "#{client_tty}"]
+    if verify_generation:
+        fields.append(_TMUX_CLIENT_SESSION_WITNESS)
+    fmt = SEP.join(fields)
     for line in read(["list-clients", "-F", fmt]).splitlines():
         parts = _split_tmux_fields(line)
+        if verify_generation:
+            row = sessions.get(parts[0])
+            if len(parts) != len(fields) or row is None or parts[-1] != f"{row['session_id']}/{row['server_pid']}":
+                consistent = False
+                continue
         if len(parts) < 2:
             continue
         sname, tty = parts[0], parts[1]
@@ -999,8 +1043,7 @@ def _read_tmux_state(read: Callable[[list[str]], str]) -> dict:
             sessions[sname]["attached"] = True
             sessions[sname]["client_tty"] = tty
 
-    _prune_runtime_cache(sessions)
-    return sessions
+    return sessions, consistent and expected_panes.keys() == matched_panes
 
 
 def _to_int(s: str) -> int:
@@ -1352,12 +1395,13 @@ _REGISTRATION_BATCH = threading.local()
 
 
 @contextlib.contextmanager
-def _registration_batch(*, enabled: bool = True):
+def _registration_batch(*, enabled: bool = True, snapshot: _RegistrationIndex | None = None):
     """Within this block, registration lookups on this thread share one read.
 
-    Only display polls use it; an action re-reads the database itself."""
+    Deferred display work can reuse an already loaded snapshot. Actions
+    re-read the database themselves."""
     previous = getattr(_REGISTRATION_BATCH, "index", None)
-    _REGISTRATION_BATCH.index = (previous or _RegistrationIndex()) if enabled else None
+    _REGISTRATION_BATCH.index = (snapshot or previous or _RegistrationIndex()) if enabled else None
     try:
         yield
     finally:
@@ -3114,9 +3158,11 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         codex_catalog = (*codex_models.DEFAULT_MODELS, *codex_models.discover_models())
     permission_browser_modes = None
     permission_browser_unavailable = {}
+    permission_browser_personal = {}
     record_timing("inputs")
     def enrich(row, *, deferred=False):
         nonlocal claude_history_index, permission_browser_modes
+        nonlocal permission_browser_unavailable, permission_browser_personal
         name = row["name"]
         session = sessions.get(name) if name not in unbound_panes else None
         if session is not None and name in environment:
@@ -3183,13 +3229,16 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                        permission_resume_reason=_resume_unavailable(row["resume_capability"])["error"])
         if row["permission_resume_supported"] and permission_browser_modes is None:
             try:
-                permission_browser_modes = _spawn_browser_modes(unavailable=permission_browser_unavailable)
+                (permission_browser_modes, permission_browser_unavailable,
+                 permission_browser_personal) = _permission_browser_catalog()
             except (OSError, RuntimeError, ValueError):
                 permission_browser_modes = {}
         browser_kind = "claude-code" if row.get("harness_kind") == "claude" else row.get("harness_kind")
-        browser_options = (permission_browser_modes or {}).get(browser_kind, ("off",))
+        browser_options, browser_unavailable = _browser_control_options(
+            browser_kind, permission_browser_modes, permission_browser_unavailable,
+            permission_browser_personal)
         controls = agent_card.permission_controls(
-            row, browser_options, browser_unavailable=permission_browser_unavailable,
+            row, browser_options, browser_unavailable=browser_unavailable,
             computer_unavailable=_computer_use_unavailable(row))
         if controls is not None:
             row["permission_controls"] = controls
@@ -3212,6 +3261,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         # A historical row with no current runtime cannot become live through
         # card enrichment. Preserve its category/name for the retired list.
         if (defer_history and _INSTANCE_SCOPE is None and not GLOBAL_MODE and not FRESH_MODE
+                and registrations is not None
                 and row["category"] in {"gone", "retired"} and not row["running"]
                 and row["name"] not in sessions and row["name"] not in codex_apps):
             deferred_ids.add(id(row))
@@ -3250,7 +3300,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             # concurrently serializing. Historical details are display-only;
             # mutating endpoints always revalidate their target.
             completed = []
-            with _registration_batch():
+            # Bind history using the same registrations as the original rows,
+            # even if a name has since been registered to a different owner.
+            with _registration_batch(snapshot=registrations):
                 for row in rows:
                     if id(row) in deferred_ids:
                         row = dict(row)
@@ -8541,10 +8593,27 @@ _CODEX_EFFORT = r"(?:low|medium|high|xhigh|max|ultra)"
 _CODEX_MODEL_FOOTER_RE = re.compile(
     rf"^\s*gpt-\S+(?: (?!{_CODEX_EFFORT}\b)[a-z0-9_]+(?:-[a-z0-9_]+)*)?"
     rf"\s+{_CODEX_EFFORT}\s+[·•]", re.IGNORECASE)
+_CODEX_WEEKLY_FIELD = r"weekly (?:100|[1-9]?\d)% left"
+_CODEX_WEEKLY_FIELD_RE = re.compile(_CODEX_WEEKLY_FIELD)
+_CODEX_INLINE_WEEKLY_RE = re.compile(r"·\s*(weekly\b[^·]*)")
 _CODEX_WRAPPED_FOOTER_RE = re.compile(
-    r"(?:(?:~?[/\\]|[A-Za-z]:[/\\])[^·]+ · )?weekly (?:100|[1-9]?\d)% left")
-_CODEX_WEEKLY_CONTINUATION_RE = re.compile(
-    r"·\s*weekly (?:100|[1-9]?\d)% left")
+    rf"(?:(?:~?[/\\]|[A-Za-z]:[/\\])[^·]+ · )?{_CODEX_WEEKLY_FIELD}")
+_CODEX_WEEKLY_CONTINUATION_RE = re.compile(rf"·\s*{_CODEX_WEEKLY_FIELD}")
+_CODEX_CONTEXT_FIELD = r"Context (?:100|[1-9]?\d)% (?:left|used)"
+_CODEX_CWD_FIELD = r"(?:~|(?:~?[/\\]|[A-Za-z]:[/\\])[^·]*)"
+_CODEX_STARTUP_MODEL_FIELDS_RE = re.compile(
+    rf" (?:{_CODEX_CONTEXT_FIELD}|(?:{_CODEX_CONTEXT_FIELD} · )?{_CODEX_CWD_FIELD}"
+    rf"(?: · (?:{_CODEX_WEEKLY_FIELD}|(?!weekly\b)\S.*))?)")
+_CODEX_TASK_FOOTER_FIELDS_RE = re.compile(
+    rf" (?:{_CODEX_CONTEXT_FIELD} · )?{_CODEX_CWD_FIELD} ·(?: (?!weekly\b)\S.*)?")
+_CODEX_WEEKLY_FRAGMENT_RE = re.compile(r"\bweekly(?: +\d+%|$)")
+_CODEX_SHORTCUT_ROW_RE = re.compile(
+    r"  (?:(?:← for agents(?: · \? for shortcuts)?|\? for shortcuts)"
+    r"(?: +⚠ \d+ warnings? · f2 to view)?|⚠ \d+ warnings? · f2 to view)")
+_CODEX_STARTUP_ROW = "  Waiting for startup  · esc cancel"
+_CODEX_USAGE_WARNING_RE = re.compile(r" +⚠ weekly limit: only (?:100|[1-9]?\d)% left · /status")
+_NUMBERED_OPTION_RE = re.compile(r"\d+[.)](?:\s|$)")
+_PANE_CODE_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _MODEL_PANE_RE = re.compile(
     r"\b(Opus|Sonnet|Haiku|Fable|Mythos)\s+(\d+(?:\.\d+)?)\b"
     r"|\b(gpt-\d+(?:\.\d+)?)(?:-([a-z0-9_]+(?:-[a-z0-9_]+)*)"
@@ -8617,6 +8686,9 @@ _CODEX_INTERRUPT_END_RE = re.compile(
     r"(?: · Running hooks)?"
     r"(?: · (?:1 background terminal|(?:[2-9]|[1-9][0-9]+) background terminals)"
     r" running · /ps to view · /stop to close)?$")
+_CODEX_NATIVE_WORK_RE = re.compile(
+    r"[•▌●] (?:Working|Thinking|Starting MCP servers|Compacting context)(?= \(|…$)")
+_CODEX_BARE_WORK_RE = re.compile(r"[•▌●] (?:Working|Thinking) \(\d+ ?s\)")
 _CODEX_TRUNCATED_WORK_RE = re.compile(
     r"^[•▌●]\s+(?:Working|Thinking)(?: \(([^\n]*))?…$")
 _CODEX_ELAPSED_PREFIX_RE = re.compile(
@@ -9100,6 +9172,24 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     This is display observation only; compact admission uses terminal_state.
     """
     lines = text.splitlines()
+    fenced_rows = set()
+    fence = ""
+    opening = 0
+    explicit_opening = False
+    for index, line in enumerate(lines):
+        marker = _PANE_CODE_FENCE_RE.fullmatch(line)
+        if not marker or (marker[1][0] == "`" and "`" in marker[2]):
+            continue
+        delimiter, info = marker[1], marker[2].strip()
+        if fence and delimiter.startswith(fence) and not info:
+            fenced_rows.update(range(opening, index + 1))
+            fence = ""
+        elif not fence or (info and not explicit_opening):
+            opening, fence, explicit_opening = index, delimiter, bool(info)
+    # A clipped pane can start inside a fence. A lone, untagged delimiter
+    # may close that block. An info string identifies an unmatched opener.
+    if fence and explicit_opening:
+        fenced_rows.update(range(opening, len(lines)))
 
     def rule(line):
         # Newer Claude Code may label the input border with the session name
@@ -9141,41 +9231,114 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     def clipped_status(line):
         return _CLIPPED_CTX_STATUS_RE.search(line) is not None
 
+    def valid_inline_weekly_fields(row):
+        return all(_CODEX_WEEKLY_FIELD_RE.fullmatch(field.rstrip())
+                   for field in _CODEX_INLINE_WEEKLY_RE.findall(row))
+
     def chrome(line):
         row = line.strip()
+        if _CODEX_MODEL_FOOTER_RE.match(row) and not valid_inline_weekly_fields(row):
+            return False
         return (not row or rule(row) or bool(_STATUSLINE_HINT_RE.search(row))
                 or clipped_status(row) or usage_footer(row) or mode_footer(row)
                 or _CODEX_WEEKLY_CONTINUATION_RE.fullmatch(row) is not None
                 or row.startswith(("? for shortcuts", "⏵", "←", "→")))
 
-    def codex_wrapped_chrome(suffix):
+    def codex_wrapped_chrome(suffix, *, allow_trailing_controls=True):
         # Narrow panes can wrap the working directory and weekly usage across
         # two extra rows. Join only indented rows after a model field separator.
         rows = [row for row in suffix if row.strip()]
-        if not rows or not _CODEX_MODEL_FOOTER_RE.match(rows[0]) or not rows[0].rstrip().endswith(" ·"):
+        if (not rows or not _CODEX_MODEL_FOOTER_RE.match(rows[0]) or not rows[0].rstrip().endswith(" ·")
+                or not valid_inline_weekly_fields(rows[0])):
             return False
         for end in range(2, min(4, len(rows) + 1)):
             continuation = rows[1:end]
             if (all(row.startswith("  ") for row in continuation)
                     and _CODEX_WRAPPED_FOOTER_RE.fullmatch(" ".join(row.strip() for row in continuation))):
-                return all(chrome(row) for row in rows[end:])
+                return end == len(rows) or (allow_trailing_controls and all(chrome(row) for row in rows[end:]))
         return False
+
+    def codex_task_continuation(row):
+        # Match the footer's two-column inset and exclude terminal controls,
+        # quoted lines, fences, and numbered options from free-form task text.
+        value = row[2:]
+        return (row.startswith("  ") and value and value[0].isalnum()
+                and not _NUMBERED_OPTION_RE.match(value)
+                and "·" not in value
+                and not value.lower().startswith(("waiting for startup", "would you like to ", "hooks need review"))
+                and not _CODEX_WEEKLY_FRAGMENT_RE.search(value.rstrip())
+                and not (_ASK_Q_RE.match(value) or _QUESTION_RE.search(value) or _ASK_CODEX_RE.match(value)))
+
+    def terminal_columns(row):
+        return sum(2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1
+                   for char in row if unicodedata.category(char) not in {"Cf", "Me", "Mn"})
+
+    def plausible_task_wrap(rows, control_width):
+        # The status and control rows share the footer width. Wrapping the
+        # next word is plausible only if adding it exceeds that lower bound.
+        widths = [terminal_columns(row.rstrip()) for row in rows]
+        minimum_width = max(control_width, *widths)
+        return all(width + 1 + terminal_columns(row.split()[0]) > minimum_width
+                   for width, row in zip(widths[:-1], rows[1:]))
+
+    def codex_task_or_startup_chrome(suffix):
+        # The composer has a blank separator before the model row. Keep the
+        # expanded footer contiguous so that a separate block stays visible.
+        start = next((i for i, row in enumerate(suffix) if row.strip()), 0)
+        if start == 0:
+            return False
+        rows = suffix[start:]
+        while not rows[-1].strip():
+            rows.pop()
+        model = _CODEX_MODEL_FOOTER_RE.match(rows[0])
+        if (model is None or not rows[0].startswith("  ") or rows[0][2].isspace()
+                or any(not row.strip() for row in rows) or not valid_inline_weekly_fields(rows[0])):
+            return False
+
+        startup = shortcut = False
+        control_width = 0
+        for _ in range(2):
+            control = rows[-1].rstrip()
+            if control == _CODEX_STARTUP_ROW and not startup:
+                startup = True
+            elif _CODEX_SHORTCUT_ROW_RE.fullmatch(control) and not shortcut:
+                shortcut = True
+            else:
+                break
+            control_width = max(control_width, terminal_columns(control))
+            rows.pop()
+        fields = rows[0][model.end():].rstrip()
+        complete_model = _CODEX_STARTUP_MODEL_FIELDS_RE.fullmatch(fields) is not None
+        if len(rows) == 1:
+            return startup and complete_model
+        if (startup and len(rows) == 2 and rows[1].startswith("  ·")
+                and _CODEX_WEEKLY_CONTINUATION_RE.fullmatch(rows[1].strip())):
+            return complete_model
+        if startup and codex_wrapped_chrome(rows, allow_trailing_controls=False):
+            head = fields.removesuffix(" ·")
+            return not head or _CODEX_STARTUP_MODEL_FIELDS_RE.fullmatch(head) is not None
+        return ((startup or shortcut) and 2 <= len(rows) <= 3
+                and _CODEX_TASK_FOOTER_FIELDS_RE.fullmatch(fields) is not None
+                and all(codex_task_continuation(row) for row in rows[1:])
+                and plausible_task_wrap(rows, control_width))
 
     # Only a complete composer suffix can supersede old modal text. Numbered
     # choices use the same pointer, but are not an ordinary input prompt.
     composer = None
+    extended_codex_footer = False
     for index in range(len(lines) - 1, max(-1, len(lines) - 17), -1):
         # Draft lines are indented, even when they quote a Claude or Codex prompt.
         prompt = re.fullmatch(r"[❯›](?:\s+(.*))?", lines[index])
-        if prompt is None or re.match(r"\d+\.\s", prompt.group(1) or ""):
+        if index in fenced_rows or prompt is None or _NUMBERED_OPTION_RE.match(prompt[1] or ""):
             continue
         suffix = lines[index + 1:]
-        if (any(_STATUSLINE_HINT_RE.search(row) or clipped_status(row)
-                or usage_footer(row) or mode_footer(row)
-                or row.strip().startswith("? for shortcuts")
-                for row in suffix)
-                and (all(chrome(row) for row in suffix)
-                     or (lines[index].startswith("›") and codex_wrapped_chrome(suffix)))):
+        if not any(_STATUSLINE_HINT_RE.search(row) or clipped_status(row)
+                   or usage_footer(row) or mode_footer(row)
+                   or row.strip().startswith("? for shortcuts") for row in suffix):
+            continue
+        extended_codex_footer = lines[index].startswith("›") and (
+            codex_task_or_startup_chrome(suffix) or codex_wrapped_chrome(suffix))
+        if extended_codex_footer or all(chrome(row) for row in suffix):
             composer = index
             break
     codex_composer = (composer is not None and lines[composer].startswith('›')
@@ -9183,7 +9346,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             or _CODEX_MODEL_FOOTER_RE.match(row)
             for row in lines[composer + 1:]))
     current = lines[:composer] if composer is not None else lines[:]
-    while current and (not current[-1].strip() or rule(current[-1])):
+    while current and (not current[-1].strip() or (not extended_codex_footer and rule(current[-1]))):
         current.pop()
 
     # Only complete native queue chrome may expose the work block above it.
@@ -9205,6 +9368,24 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
                 current.pop()
             queue_removed = True
 
+    def timed_codex_work(row):
+        return _ACTIVE_T_RE.search(row) and _WORK_RE.search(row) and _CODEX_INTERRUPT_END_RE.search(row)
+
+    if extended_codex_footer:
+        # Only native auxiliary rows may separate the spinner and composer.
+        # The first ordinary output row ends the search for current work.
+        for index in range(len(current) - 1, max(-1, len(current) - 26), -1):
+            if index in fenced_rows:
+                break
+            row = current[index].rstrip()
+            if not row or row.startswith("  └ Tip: ") or _CODEX_USAGE_WARNING_RE.fullmatch(row):
+                continue
+            if _CODEX_NATIVE_WORK_RE.match(row) and (timed_codex_work(row)
+                    or _CODEX_BARE_WORK_RE.fullmatch(row) or _codex_truncated_work(row) is not None):
+                return "work", row
+            break
+        return "wait", ""
+
     # The work marker must reach the end of this block, rather than merely
     # occur somewhere in the capture. A single exact interrupt hint remains a
     # supported minimal UI; prose mentioning that hint is not a control.
@@ -9222,10 +9403,12 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     # end that block. The label itself still has at most two wrapped lines.
     for start in range(len(current) - 1, max(-1, len(current) - 26), -1):
         block = current[start:]
-        if not block[0].strip() or not all(continuation(row) for row in block[1:]):
+        if start in fenced_rows or not block[0].strip() or not all(continuation(row) for row in block[1:]):
             continue
-        # Removing queue chrome must not revive an indented quoted spinner.
-        if queue_removed and block[0][:1].isspace():
+        # Codex puts its work indicator at column zero. Indented copies may
+        # appear in output immediately above a composer or queue.
+        if block[0][0].isspace() and (
+                queue_removed or (codex_composer and block[0].lstrip()[0] in "•▌●")):
             continue
         for width in range(1, min(3, len(block)) + 1):
             label = block[:width]
@@ -9239,9 +9422,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             # Codex uses the same timed interrupt UI for MCP initialization.
             # It may append the exact background-terminal summary after the
             # hint; nothing else may follow it.
-            if (width == 1 and candidate[0] in "•▌●"
-                    and _ACTIVE_T_RE.search(candidate) and _WORK_RE.search(candidate)
-                    and _CODEX_INTERRUPT_END_RE.search(candidate)):
+            if width == 1 and candidate[0] in "•▌●" and timed_codex_work(candidate):
                 return "work", candidate
             if (width == 1 and codex_composer and label[0].startswith(('•', '▌', '●'))
                     and _codex_truncated_work(candidate) is not None):
@@ -10079,8 +10260,10 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
         spec = selection.normalize(old["base"], selection.change_permission(
             old["tools"], permission, servers, managed_screen=wsl_agy))
         if (permission.get("browser_mode") == "personal"
-                and provider in {"codex", "dsh", "hermes", "antigravity"}):
-            status = _personal_browser_status({provider}, selection, config if provider == "codex" else {})
+                and provider in _PERSONAL_BROWSER_HARNESSES):
+            status = _personal_browser_status(
+                {provider}, selection, config if provider == "codex" else {},
+                allow_cached=False)
             if provider in status:
                 browser_warning = status[provider]["reason"]
                 if browser_warning != chrome_readiness.APPROVAL_REASON:
@@ -10088,7 +10271,7 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
         if permission.get("browser_mode") == "brave":
             if sys.platform != "darwin":
                 raise ValueError("My Brave is available only on macOS")
-            reason, blocked = chrome_readiness.brave_browser_reason()
+            reason, blocked = _brave_browser_readiness(allow_cached=False)
             if blocked:
                 raise ValueError(reason)
         if provider == "claude":
@@ -10878,20 +11061,6 @@ def _native_browser_directories(dirs):
     return available
 
 
-def _spawn_browser_modes(*, unavailable=None):
-    tools = _child_tools_module()
-    config = tools.native_codex_config(resume=_child_resume_module())
-    modes = tools.launch_browser_modes(config, unavailable=unavailable)
-    if any("brave" in options for options in modes.values()):
-        reason, blocked = chrome_readiness.brave_browser_reason()
-        if blocked:
-            modes = {key: [mode for mode in options if mode != "brave"]
-                     for key, options in modes.items()}
-            if unavailable is not None:
-                unavailable["brave"] = {"reason": reason}
-    return modes
-
-
 BROWSER_PREFS_PATH = Path(RUNTIME_DIR) / "browser-prefs.json"
 _BROWSER_PROFILES_CACHE: tuple[float, list] = (0.0, [])
 _BROWSER_PROFILE_ID = re.compile(r"[^,\"'\\\x00-\x1f]{1,64}")
@@ -10974,6 +11143,47 @@ def _browser_ego_state():
     return {**state, "reason": _ego_reason(state.get("state"))}
 
 
+_PERSONAL_BROWSER_HARNESSES = ("codex", "dsh", "hermes", "antigravity")
+_PERSONAL_BROWSER_CACHE_TTL = 15.0
+_PERSONAL_BROWSER_CACHE: dict[tuple[bool, object], tuple[float, tuple[str, bool]]] = {}
+_PERSONAL_BROWSER_CACHE_LOCK = threading.Lock()
+
+
+def _reset_personal_browser_cache():
+    with _PERSONAL_BROWSER_CACHE_LOCK:
+        _PERSONAL_BROWSER_CACHE.clear()
+
+
+def _personal_browser_readiness(wsl, *, allow_cached):
+    """The platform probe result, reused briefly by display polling."""
+    key = (wsl, chrome_readiness.personal_browser_reason)
+    if allow_cached:
+        with _PERSONAL_BROWSER_CACHE_LOCK:
+            hit = _PERSONAL_BROWSER_CACHE.get(key)
+        if hit is not None and time.monotonic() - hit[0] < _PERSONAL_BROWSER_CACHE_TTL:
+            return hit[1]
+    # Spawn, Restart, and preflight always take this live path and refresh the
+    # display cache, so a Chrome setting change is visible immediately.
+    result = chrome_readiness.personal_browser_reason(wsl=wsl)
+    with _PERSONAL_BROWSER_CACHE_LOCK:
+        _PERSONAL_BROWSER_CACHE[key] = (time.monotonic(), result)
+    return result
+
+
+def _brave_browser_readiness(*, allow_cached):
+    """Cache only display observations; all launch and restart checks stay live."""
+    key = (False, chrome_readiness.brave_browser_reason)
+    if allow_cached:
+        with _PERSONAL_BROWSER_CACHE_LOCK:
+            hit = _PERSONAL_BROWSER_CACHE.get(key)
+        if hit is not None and time.monotonic() - hit[0] < _PERSONAL_BROWSER_CACHE_TTL:
+            return hit[1]
+    result = chrome_readiness.brave_browser_reason()
+    with _PERSONAL_BROWSER_CACHE_LOCK:
+        _PERSONAL_BROWSER_CACHE[key] = (time.monotonic(), result)
+    return result
+
+
 def _spawn_browser_catalog():
     tools = _child_tools_module()
     config = tools.native_codex_config(resume=_child_resume_module())
@@ -10987,18 +11197,18 @@ def _spawn_browser_catalog():
                            "public_profile": prefs["public_profile"],
                            "login_profiles": prefs["login_profiles"],
                            "login_profile_count": len(prefs["login_profiles"])}}
-    harnesses = {key for key in ("codex", "dsh", "hermes", "antigravity") if "personal" in modes.get(key, ())}
-    if status := _personal_browser_status(harnesses, tools, config):
+    harnesses = {key for key in _PERSONAL_BROWSER_HARNESSES if "personal" in modes.get(key, ())}
+    if status := _personal_browser_status(harnesses, tools, config, allow_cached=False):
         catalog["personal_browser_status"] = status
     if any("brave" in options for options in modes.values()):
-        reason, blocked = chrome_readiness.brave_browser_reason()
+        reason, blocked = _brave_browser_readiness(allow_cached=False)
         catalog["brave_browser_status"] = {"reason": reason, "unavailable": blocked}
     if getattr(tools, "_mac_temporary_brave", lambda: None)():
         catalog["temporary_browser_name"] = "Brave"
     return catalog
 
 
-def _personal_browser_status(harnesses, tools, config):
+def _personal_browser_status(harnesses, tools, config, *, allow_cached=False):
     wsl = _is_wsl()
     if sys.platform != "darwin" and not wsl:
         return {}
@@ -11010,8 +11220,40 @@ def _personal_browser_status(harnesses, tools, config):
             harnesses = harnesses - {"codex"}
     if not harnesses:
         return {}
-    reason, unavailable = chrome_readiness.personal_browser_reason(wsl=wsl)
+    reason, unavailable = _personal_browser_readiness(wsl, allow_cached=allow_cached)
     return {key: {"reason": reason, "unavailable": unavailable} for key in sorted(harnesses)} if reason else {}
+
+
+def _permission_browser_catalog():
+    """Browser modes for an existing session, plus live My Chrome health."""
+    tools = _child_tools_module()
+    config = tools.native_codex_config(resume=_child_resume_module())
+    unavailable = {}
+    modes = tools.launch_browser_modes(config, unavailable=unavailable)
+    if any("brave" in options for options in modes.values()):
+        reason, blocked = _brave_browser_readiness(allow_cached=True)
+        if blocked:
+            modes = {key: [mode for mode in options if mode != "brave"]
+                     for key, options in modes.items()}
+            unavailable["brave"] = {"reason": reason}
+    harnesses = {key for key in _PERSONAL_BROWSER_HARNESSES
+                 if "personal" in modes.get(key, ())}
+    return modes, unavailable, _personal_browser_status(
+        harnesses, tools, config, allow_cached=True)
+
+
+def _browser_control_options(browser_kind, modes, unavailable, personal_status):
+    """Keep an unready My Chrome out of a card's selectable Browser modes."""
+    options = tuple((modes or {}).get(browser_kind, ("off",)))
+    reasons = dict(unavailable or {})
+    status = (personal_status or {}).get(browser_kind)
+    # Restart's check_only rejects every readiness reason except the approval
+    # prompt, so the card must not offer the mode in those cases.
+    if (status and "personal" in options and status.get("reason")
+            and status["reason"] != chrome_readiness.APPROVAL_REASON):
+        options = tuple(option for option in options if option != "personal")
+        reasons["personal"] = status["reason"]
+    return options, reasons
 
 
 def _spawn_computer_catalog():
@@ -11820,7 +12062,7 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
             if sys.platform != "darwin":
                 raise tools_module.ToolsError("My Brave is available only on macOS")
             tools_module._browser_mcp("brave")
-            reason, blocked = chrome_readiness.brave_browser_reason()
+            reason, blocked = _brave_browser_readiness(allow_cached=False)
             if blocked:
                 raise tools_module.ToolsError(reason)
         if provider == "claude":

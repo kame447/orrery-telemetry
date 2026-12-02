@@ -182,6 +182,8 @@ source 専用 helper で、`RESOLVED_AGENT` と解決 source を caller へ返�
 
 Claude in Chrome の起動時の質問は、子の端末を開いたまま cockpit の「need you」に表示します。端末で利用者が答えると、Claude は起動時に受け取った依頼を続けます。
 
+Claude が `AskUserQuestion` で選択肢つきの質問をした場合も、端末を開いたまま待ちます。回答するまで初回タスクの未開始通知は送らず、回答後に続きを確認します。transcript の行が改行される前に書き出された場合も、その行が完全な JSON ならすぐ読みます。
+
 ### `cleanup-child-agent.sh`
 
 child の Claude / Codex command の後段へ連結され、REPL が戻った時だけ実行されます。全 reservation を release し、child owner token で identity を retire します。remote release / retire と managed-list 更新は従来どおり best-effort で試し、その後に local child state を片付けます。
@@ -260,9 +262,9 @@ ORRERY に参加する Claude Code の SessionStart は、指示ファイルの�
 
 ## ローカルモデルの鍵をagentのshellから読まない
 
-Claude の Bash、dsh、Hermes は共通の `deny-llm-key-read.py` を使います。
-Codex CLI は shell hook に `Bash` という名前を使います。既存の ORRERY plugin の
-matcher は旧来のツール名で定義されているため、次の exec policy が指定のコマンドを止めます。
+Claude の Bash、Codex、dsh、Hermes は共通の `deny-llm-key-read.py` を使います。
+Codex の plugin は、shell hook の `Bash` と従来の shell ツール名に一致します。
+更新した hook 定義は、利用者が `/hooks` で確認・承認すると有効になります。
 
 macOS と WSL では、ORRERY が Codex の起動・再開用 HOME に
 `rules/orrery-child-shell-guard.rules` を生成します。Mac では
