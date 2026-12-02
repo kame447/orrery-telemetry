@@ -142,7 +142,7 @@ Claude と Codex は receipt の transcript の末尾最大2 MiBを既存 parser
 
 launch operation lock内で再検査→退役commit→同paneの`kill-pane` ACKを順序付けます。session全体をkillしません。goneは正確なpane/process不在を確認した場合だけです。応答は既存`ok/session/mode/actions`にI/A、`effects:{retire,tmux}`、`execution`を追加し、両effect完了時だけ`ok:true,execution:completed`です。退役後kill失敗は部分成功を保持して`ok:false`と固定error、ACK不明はunknownで再送しません。同attemptの再読は保存結果だけを返します。退役を自動取消したり、別名/資格でやり直したりしません。
 
-`GET /api/agents`の`category/running/attached/observation`は表示専用です。各GETはowner認証を行い、OS表示は共有snapshot最大2回、最大2socketのpane/client列挙各1回、250ms観測予算と最大5秒cache/single-flightで制限します。未取得・予算切れ・期限切れ・変更時はunknown（`running:null`、保守的な`attached:true`）。表示値はwriteの認可に使わず、操作時は全再検査します。250msにはOS終了待ちやscheduleの超過余地があり、実OS時間は個別の受入結果です。PC期限付きproofで未観測の退役は最大5秒＋effect競合まで遅れ得るため、retireを全接続の即時遮断とは説明しません。
+`GET /api/agents`の`category/running/attached/observation`は表示専用です。各GETはowner認証を行います。1 回の表示観測は、プロセスのスナップショット最大 2 回と、最大 12 ソケットのペイン／クライアント一覧取得各 1 回を、1 秒の予算で行います。観測は同時に 1 回だけ実行し、結果は最大 5 秒再利用します。未取得・予算切れ・期限切れ・変更時はunknown（`running:null`、保守的な`attached:true`）。表示値はwriteの認可に使わず、操作時は全再検査します。OS の終了待ちやスケジューリングで観測予算を超える場合があり、実 OS 時間は個別に検証します。PC期限付きproofで未観測の退役は最大5秒＋effect競合まで遅れ得るため、retireを全接続の即時遮断とは説明しません。
 
 history は raw transcript、内部 transcript/context/binding path、現在の operator/target 資格を返しません。本文は既知の現在資格／内部 path を伏せた有限 text 投影であり、任意のログ全体に対する秘密検出ではありません。read/ACK／signal／Mail 状態も変更しません。resume/exit の不明 handoff を自動再試行せず、保存 marker と手順で解決します。resume 後の terminal child は同じ旧 receipt から新 current/native への遷移を最大5秒だけ待って再検査し、provider 自体を起動し直しません。App の pane を捏造せず、pane/receipt/準備の欠落や失効は明示 unavailable／拒否です。`capabilities.terminal=true` はこの PC 経路だけであり、R4 入力・App・実 provider・導入／切替の受入完了を意味しません。
 
