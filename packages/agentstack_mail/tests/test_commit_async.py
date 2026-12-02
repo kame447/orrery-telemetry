@@ -173,7 +173,7 @@ def test_async_commit_failure_is_logged_not_raised(
     asyncio.run(run())
 
 
-def test_saturated_async_queue_returns_before_the_single_writer_drains(monkeypatch, tmp_path):
+def test_saturated_async_queue_spills_without_waiting_for_git(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     settings = config.get_settings()
     _, root = _make_repo(tmp_path)
@@ -201,17 +201,24 @@ def test_saturated_async_queue_returns_before_the_single_writer_drains(monkeypat
         try:
             await queue.enqueue(root, settings, "first", ["0"], wait=False)
             await asyncio.wait_for(started.wait(), 2)
-            for i in range(1, 32):
-                await asyncio.wait_for(queue.enqueue(root, settings, "next", [str(i)], wait=False), 2)
+            await queue.enqueue(root, settings, "next", ["1"], wait=False)
+            await asyncio.wait_for(asyncio.gather(*[
+                queue.enqueue(root, settings, "next", [str(i)], wait=False)
+                for i in range(2, 32)
+            ]), 5)
             assert queue.stats["queue_size"] == 1
-            assert queue.stats["overflow_size"] == 30
+            assert queue.stats["waiting_for_capacity"] == 0
+            assert queue.stats["outbox_repositories"] == 1
+            assert storage.commit_outbox.peek(root)[2] == ["2"]
             assert peak == 1 and calls == ["0"]
             assert not storage._BACKGROUND_COMMIT_TASKS
         finally:
             gate.set()
-            await queue.stop(timeout_seconds=5)
-        assert list(map(int, calls)) == list(range(32))
-        assert queue.stats["overflow_size"] == 0
+            await queue.stop(timeout_seconds=15)
+        assert calls[:2] == ["0", "1"]
+        assert sorted(map(int, calls)) == list(range(32))
+        assert queue.stats["outbox_repositories"] == 0
+        assert storage.commit_outbox.peek(root) is None
         assert peak == 1
 
     asyncio.run(run())
@@ -226,12 +233,10 @@ def test_cancelled_sync_waiter_does_not_cancel_queued_commit(monkeypatch, tmp_pa
         started = asyncio.Event()
         gate = asyncio.Event()
         calls = []
-
         async def commit(repo_root, config, message, paths):
             calls.extend(paths)
             started.set()
             await gate.wait()
-
         monkeypatch.setattr(storage, "_commit_direct", commit)
         queue = storage._CommitQueue(max_batch_size=1, max_queue_size=1)
         await queue.start()
@@ -243,15 +248,18 @@ def test_cancelled_sync_waiter_does_not_cancel_queued_commit(monkeypatch, tmp_pa
             waiter.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await waiter
-            await queue.enqueue(root, settings, "third", ["third"], wait=False)
-            assert queue.stats["overflow_size"] == 1
+            third = asyncio.create_task(queue.enqueue(root, settings, "third", ["third"], wait=False))
+            # A saturated asynchronous request is durably admitted without
+            # waiting for the blocked Git writer.
+            await asyncio.wait_for(third, 2)
+            assert storage.commit_outbox.peek(root)[2] == ["third"]
+            gate.set()
         finally:
             gate.set()
             await queue.stop(timeout_seconds=5)
         assert calls == ["first", "next", "third"]
 
     asyncio.run(run())
-
 
 def test_queue_shutdown_unblocks_waiters_and_cleans_pending_futures(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
@@ -273,15 +281,89 @@ def test_queue_shutdown_unblocks_waiters_and_cleans_pending_futures(monkeypatch,
         await asyncio.wait_for(started.wait(), 2)
         pending = asyncio.create_task(queue.enqueue(root, settings, "second", ["second"]))
         await asyncio.sleep(0)
-        overflow = asyncio.create_task(queue.enqueue(root, settings, "third", ["third"]))
+        blocked = asyncio.create_task(queue.enqueue(root, settings, "third", ["third"]))
         await asyncio.sleep(0)
-        assert queue.stats["overflow_size"] == 1
+        assert queue.stats["waiting_for_capacity"] == 1
         await queue.stop(timeout_seconds=0.01)
-        results = await asyncio.wait_for(
-            asyncio.gather(active, pending, overflow, return_exceptions=True), 2,
-        )
+        results = await asyncio.wait_for(asyncio.gather(active, pending, blocked, return_exceptions=True), 2)
         assert all(isinstance(result, RuntimeError) for result in results)
         assert queue.stats["queue_size"] == 0
-        assert queue.stats["overflow_size"] == 0
+        assert queue.stats["waiting_for_capacity"] == 0
 
     asyncio.run(run())
+
+def test_worker_failure_unblocks_waiters_and_allows_restart(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    settings = config.get_settings()
+    _, root = _make_repo(tmp_path)
+
+    async def run():
+        entered = asyncio.Event()
+
+        async def commit(*args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(storage, "_commit_direct", commit)
+        queue = storage._CommitQueue(max_batch_size=1, max_queue_size=1)
+        await queue.start()
+        active = asyncio.create_task(queue.enqueue(root, settings, "first", ["first"]))
+        await asyncio.wait_for(entered.wait(), 2)
+        pending = asyncio.create_task(queue.enqueue(root, settings, "second", ["second"]))
+        await asyncio.sleep(0)
+        blocked = asyncio.create_task(queue.enqueue(root, settings, "third", ["third"]))
+        await asyncio.sleep(0)
+        assert queue.stats["waiting_for_capacity"] == 1
+        queue._task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queue._task
+        results = await asyncio.wait_for(asyncio.gather(active, pending, blocked, return_exceptions=True), 2)
+        assert all(isinstance(result, RuntimeError) for result in results)
+        assert queue.stats["queue_size"] == queue.stats["waiting_for_capacity"] == 0
+        calls = []
+        async def recovered(*args):
+            calls.append(args[-1])
+        monkeypatch.setattr(storage, "_commit_direct", recovered)
+        await queue.start()
+        await asyncio.wait_for(queue.enqueue(root, settings, "restarted", ["restarted"]), 2)
+        await queue.stop()
+        assert calls == [["restarted"]]
+
+    asyncio.run(run())
+
+
+def test_durable_overflow_survives_worker_loss_and_startup_replays(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    settings = config.get_settings()
+    repo, root = _make_repo(tmp_path)
+    for name in ("first.md", "second.md", "third.md"):
+        _write_probe(root, name)
+
+    async def run():
+        entered = asyncio.Event()
+        original_commit = storage._commit_direct
+        async def blocked(*args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(storage, "_commit_direct", blocked)
+        queue = storage._CommitQueue(max_batch_size=1, max_queue_size=1)
+        await queue.start()
+        await queue.enqueue(root, settings, "first", ["first.md"], wait=False)
+        await asyncio.wait_for(entered.wait(), 2)
+        await queue.enqueue(root, settings, "second", ["second.md"], wait=False)
+        await queue.enqueue(root, settings, "third exact description", ["third.md"], wait=False)
+        assert storage.commit_outbox.peek(root)[1:] == ("third exact description", ["third.md"])
+        queue._task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queue._task
+        await queue.stop()
+        monkeypatch.setattr(storage, "_commit_direct", original_commit)
+        summary = await storage.heal_archive_locks(settings)
+        assert summary["recovery_error"] is None
+        assert storage.commit_outbox.peek(root) is None
+        assert "third exact description" in [c.message.strip() for c in repo.iter_commits()]
+        assert not repo.is_dirty(untracked_files=True)
+
+    asyncio.run(run())
+    repo.close()
