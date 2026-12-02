@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from orrery_chatgpt_mcp import readonly_server as server
 from orrery_chatgpt_mcp.model import Dashboard, DashboardError, ToolError, invoke, snapshot
 from orrery_chatgpt_mcp.readonly_server import Config, ConfigurationError, Gateway, Server, handler, pair, read_secret
 
@@ -64,8 +65,12 @@ class FakeDashboard:
         raise AssertionError("unexpected call " + route)
 
 
-def test_fresh_identity_and_unknown_agents_survive_projection():
-    data = snapshot(FakeDashboard(), "fresh")
+@pytest.mark.parametrize("api", [39, 55, 56, 57, 58])
+def test_fresh_identity_and_unknown_agents_survive_projection(api):
+    dashboard = FakeDashboard(version={**FRESH, "api": api})
+    data = snapshot(dashboard, "fresh")
+    assert data.api == api
+    assert dashboard.calls == ["/api/version", "/api/agents"]
     assert data.instance == INSTANCE
     assert data.capabilities["roster"] is True
     assert data.capabilities["worktree"] is None
@@ -160,6 +165,7 @@ def test_unknown_tool_raises_before_any_dashboard_read():
 @pytest.mark.parametrize("values", [
     {},
     {"ORRERY_MCP_MODE": "global"},
+    {"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_AUTO_REGISTER_SPAWNED": "1"},
     {"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_ENABLE_MESSAGE": "1"},
     {"ORRERY_MCP_MODE": "legacy", "ORRERY_MCP_ENABLE_SPAWN": "1"},
     {"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_AUTH": "oauth"},
@@ -170,6 +176,29 @@ def test_unknown_tool_raises_before_any_dashboard_read():
 def test_invalid_configuration_refused(values):
     with pytest.raises(ConfigurationError):
         Config.from_env(values)
+
+
+def test_default_separate_from_cockpit_and_override_wins():
+    assert Config.from_env({"ORRERY_MCP_MODE": "fresh"}).port == 8792
+    assert Config.from_env({"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_PORT": "8791"}).port == 8791
+
+
+def test_serve_guides_operator_when_port_is_occupied(tmp_path, monkeypatch, capsys):
+    config_dir = tmp_path / "state"
+    monkeypatch.setenv("ORRERY_MCP_MODE", "fresh")
+    monkeypatch.setenv("ORRERY_MCP_STATE_DIR", str(config_dir))
+    monkeypatch.delenv("ORRERY_MCP_PROJECT_KEY", raising=False)
+    monkeypatch.setattr(server, "snapshot", lambda *args, **kwargs: None)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        monkeypatch.setenv("ORRERY_MCP_PORT", str(port))
+        pair(Config.from_env())
+        assert server.main(["serve"]) == 2
+    err = capsys.readouterr().err
+    assert f"port {port} is already in use" in err
+    assert "Set ORRERY_MCP_PORT to a free loopback port" in err
 
 
 def test_pair_private_file_and_explicit_rotation(tmp_path):
@@ -320,7 +349,7 @@ def test_http_legacy_mode_and_mode_mismatch(tmp_path):
             assert response[1]["result"]["structuredContent"]["error"]["code"] == "dashboard_unavailable"
 
 
-@pytest.mark.parametrize("api", [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48])
+@pytest.mark.parametrize("api", [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58])
 def test_supported_fresh_generations_still_require_fresh_contract(api):
     version = {**FRESH, "api": api}
     data = snapshot(FakeDashboard(version, AGENTS_FRESH), "fresh")
@@ -330,7 +359,7 @@ def test_supported_fresh_generations_still_require_fresh_contract(api):
 
 
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
-@pytest.mark.parametrize("api", [999, 49, 33, True, "39", None])
+@pytest.mark.parametrize("api", [999, 59, 54, 51, 33, True, "39", None])
 def test_unknown_generations_are_rejected_before_roster_read(api, mode):
     version, roster = (LEGACY, AGENTS_LEGACY) if mode == "legacy" else (FRESH, AGENTS_FRESH)
     backend = FakeDashboard({**version, "api": api}, roster)
@@ -339,7 +368,7 @@ def test_unknown_generations_are_rejected_before_roster_read(api, mode):
     assert backend.calls == ["/api/version"]
 
 
-@pytest.mark.parametrize("api", [38, 48])
+@pytest.mark.parametrize("api", [38, 48, 49, 50, 52, 53, 55, 56, 57, 58])
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
 @pytest.mark.parametrize("tool", ["orrery_status", "orrery_list_agents", "orrery_get_agent"])
 def test_annotations_and_tasks_never_extend_public_projection(api, mode, tool):
@@ -372,3 +401,22 @@ def test_model_projection_prefers_complete_raw_identifier_to_display(raw):
     roster['agents'][0].update(model='GPT-'+raw[4:].title(),model_raw=raw)
     data=snapshot(FakeDashboard(LEGACY,roster),'legacy',project_key=PROJECT)
     assert data.agents[0]['model']==raw
+
+
+@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58])
+@pytest.mark.parametrize("mode", ["legacy", "fresh"])
+def test_supported_api_preserves_mode_and_scope_guards(api, mode):
+    version, roster = deepcopy((LEGACY, AGENTS_LEGACY) if mode == "legacy" else (FRESH, AGENTS_FRESH))
+    version["api"] = api
+    key = PROJECT if mode == "legacy" else None
+    data = snapshot(FakeDashboard(version, roster), mode, project_key=key)
+    assert data.api == api
+    if mode == "legacy":
+        roster["project_key"] = "/fixture/foreign"
+    else:
+        roster["mail_instance_id"] = "f" * 32
+    with pytest.raises(DashboardError):
+        snapshot(FakeDashboard(version, roster), mode, project_key=key)
+    with pytest.raises(DashboardError):
+        snapshot(FakeDashboard(version, roster), "fresh" if mode == "legacy" else "legacy",
+                 project_key=None if mode == "legacy" else PROJECT)
