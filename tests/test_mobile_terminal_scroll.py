@@ -55,6 +55,7 @@ const context={document:doc,console,TextEncoder,AbortController,MutationObserver
   return {ok:true,text:async()=>JSON.stringify(value)};
  }};
 context.window=context;context.addEventListener=()=>{};context.scrollTo=()=>{};context.AGENTSTACK_DEMO={portraitURL:()=>'/fixture.svg'};
+vm.runInNewContext(NETWORK_NODE,context);
 vm.runInNewContext(SOURCE,context);
 const settle=async()=>{for(let i=0;i<15;i++)await new Promise(r=>setImmediate(r));};
 function flushFrames(){frames.splice(0).forEach(fn=>fn());}
@@ -72,7 +73,7 @@ def run(body):
         pytest.skip('node is unavailable')
     source = (ROOT / 'dashboard/mobile/mobile.js').read_text()
     source = '/* Common, opt-in pane terminal.' + source.split('/* Common, opt-in pane terminal.', 1)[1]
-    script = HARNESS.replace('SOURCE', json.dumps(source)).replace('BODY', body)
+    script = HARNESS.replace('NETWORK_NODE', json.dumps((ROOT / 'dashboard/local_model_makers.js').read_text() + '\n' + (ROOT / 'dashboard/network_node.js').read_text())).replace('SOURCE', json.dumps(source)).replace('BODY', body)
     result = subprocess.run([node, '-'], input=script, text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'ok'

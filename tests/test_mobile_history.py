@@ -590,7 +590,8 @@ vm.runInNewContext(SOURCE,context);"""),
     harness = harness.replace("document:doc,console", "history:{state:null,pushState(v){this.state=v;},back(){}},document:doc,console")
     source = (ROOT / 'dashboard/mobile/mobile.js').read_text()
     source = '/* Common, opt-in pane terminal.' + source.split('/* Common, opt-in pane terminal.', 1)[1]
-    script = (harness.replace('TERMINAL', 'true' if terminal else 'false')
+    script = (harness.replace('NETWORK_NODE', json.dumps((ROOT / 'dashboard/local_model_makers.js').read_text() + '\n' + (ROOT / 'dashboard/network_node.js').read_text()))
+              .replace('TERMINAL', 'true' if terminal else 'false')
               .replace('SOURCE', json.dumps(source)).replace('BODY', body))
     result = subprocess.run([node, '-'], input=script, text=True, capture_output=True, timeout=20)
     assert result.returncode == 0, result.stderr + result.stdout
