@@ -1352,12 +1352,13 @@ _REGISTRATION_BATCH = threading.local()
 
 
 @contextlib.contextmanager
-def _registration_batch(*, enabled: bool = True):
+def _registration_batch(*, enabled: bool = True, snapshot: _RegistrationIndex | None = None):
     """Within this block, registration lookups on this thread share one read.
 
-    Only display polls use it; an action re-reads the database itself."""
+    Deferred display work can reuse an already loaded snapshot. Actions
+    re-read the database themselves."""
     previous = getattr(_REGISTRATION_BATCH, "index", None)
-    _REGISTRATION_BATCH.index = (previous or _RegistrationIndex()) if enabled else None
+    _REGISTRATION_BATCH.index = (snapshot or previous or _RegistrationIndex()) if enabled else None
     try:
         yield
     finally:
@@ -3212,6 +3213,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         # A historical row with no current runtime cannot become live through
         # card enrichment. Preserve its category/name for the retired list.
         if (defer_history and _INSTANCE_SCOPE is None and not GLOBAL_MODE and not FRESH_MODE
+                and registrations is not None
                 and row["category"] in {"gone", "retired"} and not row["running"]
                 and row["name"] not in sessions and row["name"] not in codex_apps):
             deferred_ids.add(id(row))
@@ -3250,7 +3252,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             # concurrently serializing. Historical details are display-only;
             # mutating endpoints always revalidate their target.
             completed = []
-            with _registration_batch():
+            # Bind history using the same registrations as the original rows,
+            # even if a name has since been registered to a different owner.
+            with _registration_batch(snapshot=registrations):
                 for row in rows:
                     if id(row) in deferred_ids:
                         row = dict(row)
