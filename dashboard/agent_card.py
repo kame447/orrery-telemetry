@@ -130,7 +130,7 @@ def tool_permissions(spec, servers, *, chrome=False, isolated=False):
     browser = None
     if tools.get("browser_off") is True:
         browser = False
-    elif mode in ("off", "temporary", "personal"):
+    elif mode in ("off", "temporary", "personal", "brave"):
         browser = mode != "off"
     elif chrome or "browser" in tools or _browser_enabled(servers.get("chrome-devtools")):
         browser = True

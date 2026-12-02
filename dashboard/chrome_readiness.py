@@ -10,6 +10,8 @@ import subprocess
 
 LOG = logging.getLogger(__name__)
 _MAC_APPLICATIONS = Path("/Applications")
+BRAVE_APPROVAL_REASON = ('Brave requires approval for this debugging connection. '
+                         'In Brave, choose Allow when “Allow remote debugging?” appears.')
 APPROVAL_REASON = ('Chrome requires approval for this debugging connection. '
                    'In Chrome, choose Allow when “Allow remote debugging?” appears.')
 
@@ -142,10 +144,16 @@ def _devtools_state(port, endpoint):
         probe.close()
 
 
-def _mac_state():
+def _mac_state(browser="chrome"):
+    if browser == "brave":
+        name = "Brave Browser"
+        profile = "Library/Application Support/BraveSoftware/Brave-Browser"
+    else:
+        name = "Google Chrome"
+        profile = "Library/Application Support/Google/Chrome"
     try:
         chrome = subprocess.run(
-            ["/usr/bin/pgrep", "-x", "Google Chrome"],
+            ["/usr/bin/pgrep", "-x", name],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1,
         )
     except (OSError, subprocess.SubprocessError):
@@ -153,7 +161,7 @@ def _mac_state():
     if chrome.returncode == 1:
         try:
             applications = (_MAC_APPLICATIONS, Path.home() / "Applications")
-            if not any((directory / "Google Chrome.app").is_dir() for directory in applications):
+            if not any((directory / (name + ".app")).is_dir() for directory in applications):
                 return "not_found"
         except (OSError, RuntimeError):
             # Chrome is stopped even when its installation cannot be checked.
@@ -161,7 +169,7 @@ def _mac_state():
         return "stopped"
     if chrome.returncode != 0:
         return "unknown"
-    marker = Path.home() / "Library/Application Support/Google/Chrome/DevToolsActivePort"
+    marker = Path.home() / profile / "DevToolsActivePort"
     try:
         with marker.open("rb") as source:
             raw_port = source.readline(16).strip()
@@ -174,7 +182,25 @@ def _mac_state():
         return "unknown"
     if not raw_port.isdigit() or not 1 <= (port := int(raw_port)) <= 65535:
         return "debugging"
+    if browser == "brave" and not re.fullmatch(rb"/devtools/browser(?:/[A-Za-z0-9_-]{1,128})?", endpoint):
+        return "debugging"
     return _devtools_state(port, endpoint)
+
+
+def brave_browser_reason():
+    """Probe only the explicitly selectable Brave profile, without connecting."""
+    state = _mac_state("brave")
+    setup = "Open brave://inspect/#remote-debugging in Brave and enable remote debugging."
+    reason = {
+        "stopped": f"Brave is not running on this Mac. Start Brave. {setup}",
+        "not_found": "Brave Browser was not found in the usual Applications folders.",
+        "debugging": f"Brave's remote debugging is unavailable. {setup}",
+        "approval": BRAVE_APPROVAL_REASON,
+        "reply_timeout": "Brave's DevTools did not respond in time. Try again with Brave open.",
+        "permission": "ORRERY cannot read Brave's debugging status. Check macOS Privacy & Security.",
+        "unknown": f"ORRERY could not check Brave. {setup}",
+    }.get(state, "")
+    return reason, state not in {"ready", "approval"}
 
 
 def personal_browser_reason(*, wsl):

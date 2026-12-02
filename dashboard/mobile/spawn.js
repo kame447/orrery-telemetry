@@ -17,7 +17,7 @@
   const browserMenu = $('spawn-browser-menu');
   const egoReason = $('spawn-ego-reason');
   const computerLabels = {off:'Off', view:'View', control:'Control'};
-  const browserLabels = {off:'Off', temporary:'Temporary Chrome', personal:'My Chrome', ego:'ego lite'};
+  const browserLabels = {off:'Off', temporary:'Temporary Chrome', personal:'My Chrome', brave:'My Brave', ego:'ego lite'};
   let computerMode = 'off';
   let browserMode = 'off';
   let browserAuth = '';
@@ -350,7 +350,12 @@
 
   function personalBrowserNotice(next) {
     const why = browserModes(next)?.includes('personal') && next.personal_browser_status?.reason;
-    return why ? 'My Chrome: ' + why : '';
+    const brave = browserModes(next)?.includes('brave') && next.brave_browser_status?.reason;
+    return [why ? 'My Chrome: ' + why : '', brave ? 'My Brave: ' + brave : ''].filter(Boolean).join(' ');
+  }
+
+  function browserLabel(mode, next) {
+    return mode === 'temporary' && next?.temporary_browser_name === 'Brave' ? 'Temporary Brave' : browserLabels[mode];
   }
 
   function syncBrowser(next, reset = false) {
@@ -359,6 +364,7 @@
     const modes = browserModes(next);
     if (modes) {
       const status = next.personal_browser_status;
+      const brave = next.brave_browser_status;
       const unavailable = status?.unavailable === true;
       if (!browserChosen) {
         browserMode = selectedModel()?.relayed ? 'off'
@@ -379,13 +385,14 @@
       const limited = next.computer_use_transport === 'orrery-screen' && !modes.includes('temporary')
         ? '. Install Google Chrome or Chromium and Node.js inside WSL to use Temporary Chrome.'
         : '. Other modes need a compatible Chrome setup.';
-      browser.title = extra || 'Browser: ' + browserLabels[browserMode]
+      browser.title = extra || 'Browser: ' + browserLabel(browserMode, next)
         + (modes.length < browserChoices.length ? limited : '');
       browser.setAttribute('aria-label', browser.title);
       for (const [mode, button] of browserChoices) {
         button.hidden = !modes.includes(mode);
-        button.disabled = mode === 'personal' && unavailable;
-        button.title = mode === 'personal' ? status?.reason || '' : '';
+        button.textContent = browserLabel(mode, next);
+        button.disabled = mode === 'personal' ? unavailable : mode === 'brave' && brave?.unavailable !== false;
+        button.title = mode === 'personal' ? status?.reason || '' : mode === 'brave' ? brave?.reason || '' : '';
         button.setAttribute('aria-pressed', String(mode === browserMode));
       }
       paintEgoAuth();
@@ -438,6 +445,7 @@
     reviewButton.disabled = !task.value.trim() || !next || next.launch_blocked || !catalog?.directories.length
       || (next.effort_required && !effort.value)
       || (browserMode === 'personal' && next.personal_browser_status?.unavailable === true)
+      || (browserMode === 'brave' && next.brave_browser_status?.unavailable !== false)
       || (browserMode === 'ego' && !browserAuth);
   }
 
@@ -630,7 +638,7 @@
     if (!tools.hidden) {
       if (!computerTool.hidden) labels.push(summaryValue('Computer use', 'launch-computer',
         screens ? computerLabels[selection.computer] || 'Unavailable' : selection.computer ? 'On' : 'Off'));
-      if (selection.browser_mode) labels.push(summaryValue('Browser', 'launch-browser', browserLabels[selection.browser_mode]));
+      if (selection.browser_mode) labels.push(summaryValue('Browser', 'launch-browser', browserLabel(selection.browser_mode, route)));
       else if (!modes && canUseBrowser) labels.push(summaryValue('Browser', 'launch-browser', selection.browser ? 'On' : 'Off'));
     }
     $('spawn-summary').replaceChildren(...labels);

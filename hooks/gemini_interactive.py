@@ -300,7 +300,7 @@ def _workspace_mcp_snapshot(runtime, state, cwd):
     if isinstance(servers, dict) and set(legacy) == {"mcpServers"}:
         expected = {"orrery-mail": _mail_server()}
         mode = _tool_selection(plan)["tools"].get("browser_mode")
-        if mode in ("temporary", "personal"):
+        if mode in ("temporary", "personal", "brave"):
             name, definition = child_tools._browser_mcp(mode)
             expected[name] = definition
         screen = servers.get(child_tools.SCREEN_SERVER)
@@ -328,7 +328,7 @@ def validate_permission_selection(runtime, state, spec, *, allow_cached=False):
     private_config = uses_launch_config(plan)
     child_tools.agy_validate_selection(spec, cwd=cwd if private_config else None)
     mode = spec["tools"].get("browser_mode")
-    if mode in ("temporary", "personal"):
+    if mode in ("temporary", "personal", "brave"):
         child_tools._browser_mcp(mode)
     if not private_config:
         _workspace_mcp_snapshot(runtime, state, cwd)
@@ -384,7 +384,7 @@ def _matches_managed_mcp(home, cwd, config_dir, name, definition, eager_names):
 
 def _managed_browser_approval_rules(home, cwd, config_dir, selection):
     mode = selection["tools"].get("browser_mode")
-    if mode not in ("temporary", "personal"):
+    if mode not in ("temporary", "personal", "brave"):
         return []
     name, definition = child_tools._browser_mcp(mode)
     tools = _browser_tool_names(selection, name, definition)
@@ -404,7 +404,7 @@ def _prompt_with_mcp_tools(prompt, *, managed_mail, parent, browser_mode):
             "The bound Mail server supplies your identity. Antigravity's built-in `send_message` "
             "is for its own subagents."
         )
-    if browser_mode in ("temporary", "personal"):
+    if browser_mode in ("temporary", "personal", "brave"):
         instructions.append(
             "For browser work requested in the task, use the registered `chrome-devtools` MCP tools. "
             'To open a page, use `new_page` with arguments {"url": "<requested URL>"}.'

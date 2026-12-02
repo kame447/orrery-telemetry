@@ -132,6 +132,7 @@ def test_deliberate_mail_only_keeps_built_in_tools_in_the_prompt():
 
 @pytest.mark.parametrize('mode, flag', [('off', None), ('temporary', '--isolated'), ('personal', '--autoConnect')])
 def test_browser_mode_projects_into_each_provider_without_mixing_profiles(tmp_path, monkeypatch, mode, flag):
+    monkeypatch.setattr(tools, "_mac_browser_executable", lambda *args, **kwargs: None)
     monkeypatch.setattr(tools.shutil, 'which', lambda _: '/fixture/npx')
     monkeypatch.setattr(tools.sys, 'platform', 'darwin')
     spec = tools.normalize(tools=tools.parse_cli(['browser-mode:' + mode]))

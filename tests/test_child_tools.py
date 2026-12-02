@@ -1234,6 +1234,7 @@ def test_user_service_finds_node_for_codex_and_linux_antigravity(tmp_path, monke
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 @pytest.mark.parametrize("content", ["", " \n\t", "{broken"])
 def test_antigravity_browser_catalog_handles_empty_login_config(tmp_path, monkeypatch, platform, content):
+    monkeypatch.setattr(child_tools, "_mac_browser_executable", lambda *args, **kwargs: None)
     monkeypatch.setattr(child_tools.sys, "platform", platform)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
@@ -1286,6 +1287,7 @@ def test_wsl_node_without_linux_chrome_does_not_offer_temporary_browser(tmp_path
 
 @pytest.mark.parametrize(("mode", "option"), [("personal", "--autoConnect"), ("temporary", "--isolated")])
 def test_generated_browser_uses_the_pinned_classified_version(monkeypatch, mode, option):
+    monkeypatch.setattr(child_tools, "_mac_browser_executable", lambda *args, **kwargs: None)
     monkeypatch.setattr(child_tools.sys, "platform", "darwin")
     monkeypatch.setattr(child_tools, "_browser_npx", lambda home=None: {"command": "/fixture/npx"})
 

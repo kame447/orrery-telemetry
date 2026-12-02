@@ -9557,7 +9557,7 @@ def _valid_permission_request(permission):
     sid = permission.get("history_session_id")
     return (isinstance(sid, str) and _PERMISSION_HISTORY_ID.fullmatch(sid) is not None
             and ("computer_use" not in fields or permission["computer_use"] in ("off", "view", "control"))
-            and ("browser_mode" not in fields or permission["browser_mode"] in ("off", "temporary", "personal"))
+            and ("browser_mode" not in fields or permission["browser_mode"] in ("off", "temporary", "personal", "brave"))
             and ("browser_use" not in fields or type(permission["browser_use"]) is bool))
 
 
@@ -10085,6 +10085,12 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
                 browser_warning = status[provider]["reason"]
                 if browser_warning != chrome_readiness.APPROVAL_REASON:
                     raise ValueError(browser_warning)
+        if permission.get("browser_mode") == "brave":
+            if sys.platform != "darwin":
+                raise ValueError("My Brave is available only on macOS")
+            reason, blocked = chrome_readiness.brave_browser_reason()
+            if blocked:
+                raise ValueError(reason)
         if provider == "claude":
             selection.check_provider(spec, provider)
             if "browser_mode" in permission:
@@ -10875,7 +10881,15 @@ def _native_browser_directories(dirs):
 def _spawn_browser_modes(*, unavailable=None):
     tools = _child_tools_module()
     config = tools.native_codex_config(resume=_child_resume_module())
-    return tools.launch_browser_modes(config, unavailable=unavailable)
+    modes = tools.launch_browser_modes(config, unavailable=unavailable)
+    if any("brave" in options for options in modes.values()):
+        reason, blocked = chrome_readiness.brave_browser_reason()
+        if blocked:
+            modes = {key: [mode for mode in options if mode != "brave"]
+                     for key, options in modes.items()}
+            if unavailable is not None:
+                unavailable["brave"] = {"reason": reason}
+    return modes
 
 
 BROWSER_PREFS_PATH = Path(RUNTIME_DIR) / "browser-prefs.json"
@@ -10976,6 +10990,11 @@ def _spawn_browser_catalog():
     harnesses = {key for key in ("codex", "dsh", "hermes", "antigravity") if "personal" in modes.get(key, ())}
     if status := _personal_browser_status(harnesses, tools, config):
         catalog["personal_browser_status"] = status
+    if any("brave" in options for options in modes.values()):
+        reason, blocked = chrome_readiness.brave_browser_reason()
+        catalog["brave_browser_status"] = {"reason": reason, "unavailable": blocked}
+    if getattr(tools, "_mac_temporary_brave", lambda: None)():
+        catalog["temporary_browser_name"] = "Brave"
     return catalog
 
 
@@ -11797,6 +11816,13 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
     try:
         spec = tools_module.normalize(base, tools_payload)
         tools_module.check_provider(spec, provider)
+        if spec["tools"].get("browser_mode") == "brave":
+            if sys.platform != "darwin":
+                raise tools_module.ToolsError("My Brave is available only on macOS")
+            tools_module._browser_mcp("brave")
+            reason, blocked = chrome_readiness.brave_browser_reason()
+            if blocked:
+                raise tools_module.ToolsError(reason)
         if provider == "claude":
             tools_module.merge_chrome(spec, chrome, chrome_device)
     except tools_module.ToolsError as exc:
