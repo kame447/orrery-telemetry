@@ -44,6 +44,7 @@ import uuid
 from dataclasses import dataclass, replace as _dataclass_replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 from socketserver import TCPServer
 import urllib.parse
 import urllib.request
@@ -53,7 +54,7 @@ from concurrent.futures import Future, wait
 from urllib.parse import urlparse, parse_qs
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 66
+API_GENERATION = 67
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -13609,6 +13610,57 @@ def _fresh_failure(exc):
     return failure(exc)
 
 
+_TRAVEL_MODE = None
+_TRAVEL_LOCK = threading.Lock()
+
+
+def _travel_has_live_agent():
+    background = INFRA_NAMES | WARMUP_NAMES
+    if FRESH_MODE:
+        roster = asyncio.run(_fresh_backend().roster())
+        instance = roster['mail_instance_id']
+        return any(row.get('name') not in background
+                   and row.get('running') is True and row.get('retired') is False
+                   and row.get('mail_instance_id') == instance and row.get('mail_agent_id')
+                   and row.get('observation', {}).get('state') == 'observed'
+                   for row in roster['agents'])
+
+    sessions = tmux_state()
+    if not sessions:
+        return False
+    if _INSTANCE_SCOPE is None:
+        registrations, _ = agentmail_state()
+    else:
+        _roster_scope()
+        registrations = {row['name']: row for row in build_agents(history_days=0)
+                         if row.get('surface') == 'tmux' and row.get('mail_agent_id')
+                         and not row.get('retired_but_alive')
+                         and row.get('observation', {}).get('state') == 'observed'}
+    processes = _process_tree_snapshot(fresh=True)
+    return any(_agent_process_alive(session.get('pane_pid'), processes,
+                                    registrations[name].get('program')) is True
+               for name, session in sessions.items() if name in registrations and name not in background)
+
+
+def _travel_service():
+    global _TRAVEL_MODE
+    with _TRAVEL_LOCK:
+        if _TRAVEL_MODE is None:
+            try:
+                from dashboard.travel_closed_client import SignedClosedPower, TravelModes
+                from dashboard.travel_mode import MacPower, TravelMode
+            except ModuleNotFoundError:
+                from travel_closed_client import SignedClosedPower, TravelModes
+                from travel_mode import MacPower, TravelMode
+            try:
+                power = MacPower()
+            except (OSError, AttributeError):
+                power = None
+            idle = TravelMode(power, _travel_has_live_agent)
+            _TRAVEL_MODE = TravelModes(idle, SignedClosedPower(), _travel_has_live_agent)
+        return _TRAVEL_MODE
+
+
 def _screen_http():
     try:
         from dashboard import screen_http
@@ -13618,6 +13670,51 @@ def _screen_http():
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _travel_mode(self):
+        def reply(code, payload):
+            self._send(code, json.dumps(payload).encode(), 'application/json; charset=utf-8')
+
+        posting = self.command == 'POST'
+        host = self.headers.get('Host', '')
+        hosts = {f'{name}:{self.server.server_port}' for name in ('localhost', '127.0.0.1', '[::1]')}
+        origin = self.headers.get('Origin')
+        if (not ip_address(self.client_address[0]).is_loopback or host not in hosts
+                or not _same_origin_request(self) or origin != f'http://{host}'):
+            self.close_connection = True
+            reply(403, {'ok': False, 'error': 'local_browser_required'})
+            return
+        if self.path != '/api/travel-mode':
+            self.close_connection = True
+            reply(400, {'ok': False, 'error': 'invalid_request'})
+            return
+        if not posting:
+            reply(200, _travel_service().status())
+            return
+        lengths = self.headers.get_all('Content-Length', [])
+        if (len(self.headers.get_all('Content-Type', [])) != 1
+                or self.headers.get_content_type() != 'application/json'
+                or self.headers.get('Transfer-Encoding') is not None
+                or len(lengths) != 1 or not re.fullmatch('[0-9]{1,3}', lengths[0])
+                or not 0 < int(lengths[0]) <= 128):
+            self.close_connection = True
+            reply(400, {'ok': False, 'error': 'invalid_request'})
+            return
+        try:
+            body = json.loads(self.rfile.read(int(lengths[0])))
+        except (ValueError, RecursionError):
+            body = None
+        if body == {'mode': 'off'}:
+            payload = _travel_service().stop()
+        elif (isinstance(body, dict) and set(body) == {'mode', 'minutes'}
+              and body['mode'] in ('idle', 'closed') and type(body['minutes']) is int):
+            service = _travel_service()
+            start = service.start_closed if body['mode'] == 'closed' else service.start
+            payload = start(body['minutes'])
+        else:
+            reply(400, {'ok': False, 'error': 'invalid_request'})
+            return
+        reply(200 if payload['ok'] else 409, payload)
+
     def _phone_serve(self):
         def reply(code, payload):
             self._send(code, json.dumps(payload).encode(), 'application/json; charset=utf-8')
@@ -13907,6 +14004,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if not GLOBAL_MODE and path == '/api/travel-mode':
+            self._travel_mode()
+            return
         if path == '/api/mobile-serve':
             self._phone_serve()
             return
@@ -14312,6 +14412,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_post(self):
         path = urlparse(self.path).path
+        if not GLOBAL_MODE and path == '/api/travel-mode':
+            self._travel_mode()
+            return
         if path == '/api/mobile-serve':
             self._phone_serve()
             return

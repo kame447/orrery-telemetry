@@ -92,7 +92,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"project","api":66}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"project","api":67}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -102,7 +102,7 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 - `scope_mode` from legacy Dashboard API 62 describes the Mail scope. `project` uses the existing project and `instance` identifies a single Mail roster with `mail_instance_id`. Clients can treat a missing field on older legacy responses as `project`. Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
-The ChatGPT read-only adapter supports legacy API generations 37–50, 52, 53 and 55–66, and fresh generations 34–50, 52, 53 and 55–66. In legacy mode it checks the generation before reading the selected scope.
+The ChatGPT read-only adapter supports legacy API generations 37–50, 52, 53 and 55–67, and fresh generations 34–50, 52, 53 and 55–67. In legacy mode it checks the generation before reading the selected scope.
 
 | Adapter and Dashboard | Result |
 |---|---|
@@ -1033,6 +1033,10 @@ Capabilities include `global_runtime_observation=1` and `operator_session=1`. Gl
 API 25: legacy managed `attempt_id` spawn/status requests are retired and return `unsupported_attempt`. Use standard `POST /api/spawn` and `GET /api/spawn-status?name=<name>`.
 
 ## Local dashboard UI routes
+
+`GET /api/travel-mode` (API 67) reports the local Travel Mode state in legacy and fresh. `POST /api/travel-mode` accepts `{"mode":"idle","minutes":60}` to start or `{"mode":"off"}` to stop immediately. Both methods require a direct loopback connection and an `Origin` that matches the listener. The duration is a whole number from 1 to 120 minutes. Repeating a start cannot extend an existing lease. A safety refusal returns HTTP 409 with the current state.
+
+The response includes `mode` (`off`, `idle`, or `unknown`), `available`, `assertion_active`, `reason`, `remaining_seconds`, `power_source`, and `battery_percent`. Only `assertion_active: true` is evidence that the macOS idle sleep assertion is active. `null` means unverified. Telemetry releases the assertion at 20% battery or below, at serious or critical thermal pressure, on failed observation, when the last observed registered agent exits, or at the deadline. A legacy Codex App display snapshot alone cannot establish liveness. macOS enforces a watchdog of at most 16 seconds between successful checks. Renewal stays within the original deadline. A restarted dashboard starts off. `closed_display_supported` is always `false`.
 
 | Route | Purpose |
 | --- | --- |
