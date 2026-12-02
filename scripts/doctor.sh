@@ -761,6 +761,23 @@ report_claude_model_aliases "$INSTALL_DIR/dashboard/claude_models.py"
 PROJECT_KEY="${AGENTSTACK_PROJECT_KEY:-}"
 WORKTREE_ROOT="${AGENTSTACK_WORKTREE_ROOT:-$INSTALL_DIR/worktrees}"
 CLAUDE_SCOPE="${AGENTSTACK_CLAUDE_MD_SCOPE:-global}"
+
+report_diagnostic_scope() {
+  if [[ "$CLAUDE_SCOPE" == global ]]; then
+    echo "note: Claude CLAUDE.md check is user-global, not repository-local"
+  elif [[ "$CLAUDE_SCOPE" == project || "$CLAUDE_SCOPE" == both ]]; then
+    echo "note: Claude CLAUDE.md check requires user-global scope; legacy project scope requires migration"
+  else
+    echo "note: unsupported Claude CLAUDE.md scope; the managed-block check requires user-global scope"
+  fi
+  if [[ -n "$PROJECT_KEY" ]]; then
+    echo "note: project-scoped diagnostics use the configured project key, not the invocation repository"
+  else
+    echo "note: no configured project key; project-scoped diagnostics may be unavailable"
+  fi
+}
+
+report_diagnostic_scope
 check_managed_block "Claude CLAUDE.md" agentstack-claude-setup \
   AGENTSTACK_CLAUDE_MD_SCOPE="$CLAUDE_SCOPE" \
   AGENTSTACK_PROJECT_KEY="$PROJECT_KEY"
