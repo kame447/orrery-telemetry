@@ -1,0 +1,1 @@
+- doctor now reports unavailable tmux pane and server working directories without restarting sessions, including deleted worktrees.
