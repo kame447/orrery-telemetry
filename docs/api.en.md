@@ -92,7 +92,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"project","api":66}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"project","api":67}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -102,7 +102,7 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 - `scope_mode` from legacy Dashboard API 62 describes the Mail scope. `project` uses the existing project and `instance` identifies a single Mail roster with `mail_instance_id`. Clients can treat a missing field on older legacy responses as `project`. Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
-The ChatGPT read-only adapter supports legacy API generations 37–50, 52, 53 and 55–66, and fresh generations 34–50, 52, 53 and 55–66. In legacy mode it checks the generation before reading the selected scope.
+The ChatGPT read-only adapter supports legacy API generations 37–50, 52, 53 and 55–67, and fresh generations 34–50, 52, 53 and 55–67. In legacy mode it checks the generation before reading the selected scope.
 
 | Adapter and Dashboard | Result |
 |---|---|
@@ -234,6 +234,8 @@ API 66 adds `stalled` to a roster row's nullable `act_state` when the bound conv
 Same-origin `GET /api/spawn-workspace?provider=…&dir=…` returns only `{"allowed":true}` or `{"allowed":false}` for the selected folder. Connections marked `relayed: true` default Computer use and Browser to Off.
 
 API 49 adds per-harness `browser_modes` to `GET /api/spawn-names`. Set `tools.browser_mode` to `off`, `temporary`, or `personal` when launching. This selection is exclusive with legacy browser options.
+
+API 67 can advertise `brave` in `browser_modes` for supported harnesses on macOS. Select My Brave with `tools.browser_mode: "brave"` in `POST /api/spawn`. When the catalog advertises `brave`, it includes `brave_browser_status: {reason, unavailable}`. Disable My Brave when `unavailable` is true. The reason can also indicate pending approval when `unavailable` is false. When Google Chrome is absent and the temporary browser falls back to isolated Brave, the catalog includes `temporary_browser_name: "Brave"`. The mode value remains `temporary`.
 
 API 58 can return a `personal_browser_status` entry `{reason, unavailable}` per harness that uses Chrome DevTools MCP for My Chrome on macOS or WSL. When the entry carries a reason, the launch form defaults to Temporary Chrome if offered, or Off otherwise. The form only disables My Chrome when `unavailable: true` confirms that Chrome is stopped or its debugging endpoint is unreachable. On macOS, when Chrome is stopped, the check looks for Google Chrome in `/Applications` and `~/Applications` and shows installation guidance if neither contains it. A new check preserves any mode the user has selected.
 
