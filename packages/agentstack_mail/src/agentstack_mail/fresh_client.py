@@ -21,6 +21,7 @@ KIND = 'orrery-fresh-client-v1'
 MAX_REQUEST_BYTES = 16 * 1024 * 1024  # Only the explicit saved-business-request reader.
 FIELDS = {
     'health_check': set(), 'reconnect': set(),
+    'get_message_receipt': {'send_request_id', 'expected_intent_sha256', 'expected_content_sha256'},
     'send_message': {'recipients', 'subject', 'body_md', 'thread_id', 'topic', 'importance', 'ack_required'},
     'reply_message': {'message_id', 'body_md', 'recipients', 'subject', 'topic', 'importance', 'ack_required'},
     'fetch_inbox': {'target_agent_id', 'target_name', 'topic', 'limit', 'since'},
@@ -256,7 +257,7 @@ class FreshBoundClient:
                 raise B1Error('REQUEST_INTENT_CONFLICT') from None
         return await self._invoke(tool, args, request_id)
 
-    async def replay(self, request_id):
+    def _saved_request(self, request_id):
         self._load()
         request_id = _uuid(request_id)
         saved = _read_private(self.path.parent / 'requests' / (request_id + '.json'),
@@ -267,8 +268,19 @@ class FreshBoundClient:
                 or saved['tool'] not in WRITES or not isinstance(saved['arguments'], dict)
                 or set(saved['arguments']) - FIELDS[saved['tool']]):
             raise B1Error('FRESH_REQUEST_INVALID')
+        return saved
+
+    async def receipt(self, request_id):
+        from .fresh_message_receipts import receipt_query
+        saved = self._saved_request(request_id)
+        if saved['tool'] != 'send_message':
+            raise B1Error('FRESH_RECEIPT_OPERATION_UNSUPPORTED')
+        return await self.call('get_message_receipt', receipt_query(saved['request_id'], saved['arguments']))
+
+    async def replay(self, request_id):
+        saved = self._saved_request(request_id)
         # No current cwd, name lookup, new request ID, or locally cached success.
-        return await self._invoke(saved['tool'], saved['arguments'], request_id)
+        return await self._invoke(saved['tool'], saved['arguments'], saved['request_id'])
 
 
 def main(argv=None):
@@ -286,6 +298,9 @@ def main(argv=None):
     call.add_argument('--context', required=True)
     call.add_argument('--tool', required=True)
     call.add_argument('--request-id')
+    receipt = commands.add_parser('receipt')
+    receipt.add_argument('--context', required=True)
+    receipt.add_argument('--request-id', required=True)
     replay = commands.add_parser('replay')
     replay.add_argument('--context', required=True)
     replay.add_argument('--request-id', required=True)
@@ -313,6 +328,11 @@ def main(argv=None):
         launch.add_argument('provider', choices=('claude', 'codex', 'dsh', 'hermes'))
         launch.add_argument('cwd')
         if operation == 'resume':launch.add_argument('--session-id', required=True)
+    resolve = commands.add_parser('resolve-ended')
+    resolve.add_argument('--context', required=True)
+    resolve.add_argument('--wrapper-root', required=True)
+    resolve.add_argument('--launch-id', required=True)
+    resolve.add_argument('--confirm-ended', action='store_true', required=True)
     options = parser.parse_args(argv)
 
     async def run():
@@ -322,12 +342,20 @@ def main(argv=None):
             return {'context_path': str(client.path), 'mail_instance_id': client.context['mail_instance_id'],
                     'mail_agent_id': client.context['mail_agent_id']}
         client = FreshBoundClient(options.context)
+        if options.command == 'receipt':
+            return await client.receipt(options.request_id)
         if options.command == 'replay':
             return await client.replay(options.request_id)
         import sys
         return await client.call(options.tool, json.loads(sys.stdin.read(MAX_REQUEST_BYTES + 1)),
                                  request_id=options.request_id)
     try:
+        if options.command == 'resolve-ended':
+            from .fresh_end import resolve_ended
+            result = resolve_ended(FreshBoundClient(options.context), options.wrapper_root,
+                                  options.launch_id, confirm_ended=options.confirm_ended)
+            print(canonical(result))
+            return 0
         if options.command in {'startup-plan', 'startup-health'}:
             result = (startup_projection(options.context) if options.command == 'startup-plan'
                       else asyncio.run(startup_health(options.context)))
@@ -365,14 +393,24 @@ def main(argv=None):
         print(canonical(asyncio.run(run())))
         return 0
     except B1Error as error:
+        if options.command == 'resolve-ended':
+            print(canonical(dict(ok=False, code=error.code, launch_id=options.launch_id)))
+            return 2
         if options.command in {'proxy', 'launch', 'resume', 'session-hook', 'notifications', 'watch-fresh', 'harness-hook'}:
             import sys
             print('FRESH PROXY: ' + error.code, file=sys.stderr)
+            if error.code == 'FRESH_LAUNCH_OUTCOME_UNKNOWN' and error.details.get('launch_id'):
+                print('Current run: ' + error.details['launch_id'] +
+                      '; inspect the run, then use resolve-ended --launch-id ' +
+                      error.details['launch_id'] + ' --confirm-ended', file=sys.stderr)
             return 2
         print(canonical({'code': error.code} if options.command.startswith('startup-')
                         else {'code': error.code, **error.details}))
         return 1
     except (OSError, ValueError, TypeError):
+        if options.command == 'resolve-ended':
+            print(canonical(dict(ok=False, code='FRESH_RESOLVE_OBSERVATION_UNAVAILABLE', launch_id=options.launch_id)))
+            return 2
         if options.command in {'proxy', 'launch', 'resume', 'session-hook', 'notifications', 'watch-fresh', 'harness-hook'}:
             import sys
             print('FRESH PROXY: FRESH_CLIENT_UNAVAILABLE', file=sys.stderr)

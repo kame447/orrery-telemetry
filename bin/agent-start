@@ -47,7 +47,7 @@ HOOKS_DIR="${AGENTSTACK_HOOKS_DIR:-}"
 
 TMUX_BIN="$(ags_resolve_tmux)"
 [[ -n "$TMUX_BIN" ]] || ags_die "tmux not found (install tmux first)"
-command -v "$CLAUDE_BIN" >/dev/null 2>&1 || ags_die "claude not found on PATH (set AGENTSTACK_CLAUDE_BIN)"
+command -v "$CLAUDE_BIN" >/dev/null 2>&1 || ags_die "Claude Code CLI (claude) not found on PATH (set AGENTSTACK_CLAUDE_BIN for an existing install). See https://github.com/kame447/orrery-telemetry/blob/master/docs/install.md"
 
 DIR="$(ags_choose_dir "$@")" || { echo "$AGS_PROG: cancelled" >&2; exit 0; }
 [[ -n "$DIR" ]] || exit 0
@@ -59,6 +59,7 @@ DIR="$AGENTSTACK_PROJECT_WORK_DIR"
 unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY 2>/dev/null || true
 
 SESSION="pending-$$"
+declare -F ags_wsl_reserve_launch >/dev/null && ags_wsl_reserve_launch agent-start
 CANDIDATE_AGENT_NAME="$(ags_pick_adjective_scientist_name 2>/dev/null || true)"
 if [[ -n "$CANDIDATE_AGENT_NAME" ]]; then
   AGENT_NAME="$CANDIDATE_AGENT_NAME"

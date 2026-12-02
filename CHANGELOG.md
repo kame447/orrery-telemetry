@@ -10,6 +10,429 @@
 
 ---
 
+## 2026.11.23
+
+### Hermes の常駐 bot が Telegram の入力を TUI に渡せるように修正
+
+Telegram を設定した常駐 bot の起動時に、同梱の Telegram plugin に TUI への入力許可を設定します。
+
+### WSL・Linux で古い Mail の pidfile から復旧する
+
+ORRERY Mail の起動時、管理対象の runner を記録した pidfile よりも後に同じ PID の別プロセスが始まったと確認できれば、古い pidfile を片付けて起動を続ける。稼働中の runner と判別できない場合や、PID の再利用を確認できない場合の起動保護は維持する。
+
+### 画面操作の中継の試験が遅い CI で落ちないように
+
+- 中継が止まって再送しないことを確かめる試験で、偽の driver の起動にかかる時間を制限時間に含めても足りるように、制限時間を延ばしました。
+
+### Fresh Hermes の会話履歴を表示
+
+確認済みの native receipt で選んだ Hermes の TUI 会話を、ダッシュボードの履歴から読めるようにしました。Telegram への返信が tool の記録にだけ残った場合は、成功した送信の本文を会話に表示します。
+
+### 空の Mail へ切り替える手順に常駐 bot を追加
+
+Claude Channels と Hermes Telegram の指揮引継ぎ、試行、新しい登録での起動と受入、失敗時の復旧を[切替手順](docs/fresh-global-update.md)に追加しました。
+
+### Hermes の Telegram bot が管理設定を読めるように修正
+
+Hermes の既定値を含む設定から、常駐 bot の資格参照と許可リストを読み取ります。
+
+### Hermes の常駐 TUI が待機中に Mail を受け取れるように修正
+
+管理 TUI の準備表示と空の入力欄を確認して、待機中の Hermes に通知を届けます。
+
+### Codex child の Chrome MCP を明示選択に変更
+
+Codex child の生成設定では、`chrome-devtools` と `chrome-devtools-mcp` を直接起動する別名の server を、道具として選んだ場合だけ有効にします。
+
+Chrome 拡張と連携する `chrome@openai-bundled` も、`--tools chrome-extension` で選んだ場合だけ有効にします。Dashboard API 世代 44 では `tools.chrome_extension: true` で選択できます。
+
+### doctor のモデル案内の試験を利用者設定から隔離
+
+- 旧版 Codex CLI の代替モデル案内を、一時ホームと試験用 CLI で検証するようにしました。
+
+### doctor が Codex の予約の確認を誤って「不明」と出さないように
+
+doctor は Codex の plugin の状態を、まず既定の手元の marketplace（`agentstack-local`）だけに問い合わせる。全体の一覧は外の marketplace にも問い合わせるので 1 分以上かかることがあり、5 秒の待ち時間を超えて「不明」になっていた。手元で見つからないときだけ、これまでどおり全体の一覧で確かめる。apply_patch の予約の確認も、子と同じ login shell の PATH で Codex を起動する。
+
+### 稼働中の子を保管期限切れの削除から保護
+
+期限切れの一括削除は tmux、lease、端末上のプロセスを確認し、停止を確認できた子だけを対象にする。端末から保持済みの Claude の子を再開する場合も、Mail の退役解除前に再開中の状態を記録する。
+
+### 保管期限切れの Claude を operator の資格復旧後に DECK から再開
+
+保管期限切れのあとに operator が同じ Mail identity の資格を復旧済みなら、対応する Claude の会話を DECK から Mail 付きで再開できる。DECK は期限切れの記録より新しい復旧 receipt と現在の資格を照合する。[復旧手順](docs/persistent-agents.md#期限切れの-claude-を-deck-で再開する)
+
+### スマホ Reader の作業ステップを発言や Mail で区切る
+
+発言、Mail、システム通知の前後にある作業ステップを別々のカードに表示します。履歴を開いたときも、表示中に新着を受け取ったときも同じ順で並びます。
+
+### 作業中の表示と最後の記録時刻を分けて読む
+
+DECK は所要時間や context が取れない作業状態にも `WORKING` を表示します。ライトテーマの作業badge文字は既存の amber token で表示し、背景との区別を保ちます。footer と detail は最後に記録されたイベントを `LAST EVENT` / `last event` と明示し、長い tool 実行中に時刻が古いままでも現在の状態と区別できます。表示用の要約が無い場合は `NO LIVE SUMMARY` と示し、作業中に待機・停止と矛盾する文言を出しません。
+
+既存 provider の状態分類（Codex App の登録中を含む）を表示し、実際の進捗を保証しません。`last_active` の計算・履歴期間・並び順と API 世代34 は変更しません。
+
+### master の試験は連続マージでも実行を継続
+
+- 新しいマージで master の試験が始まっても、実行中の master の試験を中止しません。PR では新しい実行が古い実行を中止します。
+
+### Claude Code の端末再開時にモデルを保持
+
+- 端末で再開したセッションを再登録するとき、起動時のモデル指定が無ければ、SessionStart が報告したモデルか登録済みのモデルを使います。
+
+## 2026.11.21
+
+### Mail を使わずに再開する Claude にブラウザと画面操作を付ける
+
+- API 世代 43 から、`/api/jump` で Claude in Chrome と `orrery-screen` を起動ごとに指定できます。画面操作は新しい起動世代の初期権限を `off`、`view`、`control` から選べます。既定は追加の道具なしで、Mail と hook は無効です。[再開 API](docs/api.md#post-apijump)
+- 会話だけで再開した Claude のカードにブラウザの有無と画面操作の権限を表示します。通常の Claude の子も `orrery-screen` の現在の権限を表示します。
+
+### Mail なしで再開した Claude の会話を Reader で表示
+
+ダッシュボードから会話だけを再開した Claude も、既存の自己登録 receipt と今回の起動が同じ会話を指していれば、Reader で履歴を読めます。
+
+### 子 agent に computer use の権限を設定
+
+- `orrery-screen` を明示した子に、版を照合した Cua Driver の12道具を公開します。起動世代ごとの権限と応答上限を適用し、呼び出しの開始と終了を記録します。
+- API 42 で operator が Off / View / Control を実行中に変更できます。子の資格で読めるのは自分の起動の権限です。 [準備と確認手順](docs/computer-use.md)
+
+### NEW AGENT の作業フォルダ検索
+
+- 作業フォルダ名を、設定済みの検索ルートと明示したプリセットの配下から検索できます。
+- `GET /api/fs/dir-search?q=...` を追加し、公開 API 世代を 40 から 41 に更新しました。任意の `under` を渡すと、許可範囲内の指定フォルダの配下だけを検索できます。探索範囲と件数上限は [API リファレンス](docs/api.md#get-apifsdir-search) を参照してください。
+
+### スマホとiPadの閲覧画面を整理
+
+稼働・待機の件数をGraph内に表示し、検索や調整の操作をアイコン化しました。iPadなどの広い画面ではGraphと要確認・Activityを並べて表示します。デスクトップ版と配色を揃え、ダークを既定にしました。ライトへの切り替えはブラウザに保存されます。
+
+### スマホから新規エージェントを起動
+
+**Send from phone** が有効なとき、Graphから新規エージェントを開き、タスクと起動設定を確認してから起動できます。
+
+### Reading Viewの操作に反応する動き
+
+入力欄はテキストに合わせて伸び、送信結果、コードのコピー、参照の追加、新しく届いた返信が操作後に分かりやすく表示されます。
+
+### 非 Claude の親から起動した Claude による登録の上書きを防止
+
+Antigravity などから補助的に Claude を起動しても、内側の SessionStart は親の ORRERY Mail 登録を書き換えません。稼働中の親は DECK と NETWORK に表示され続けます。
+
+### Codex のフック承認状態を新しい保存形式でも正しく判定
+
+Codex CLI がフック定義とプラグイン内容のハッシュを別々に保存する場合も、承認済みの状態を正しく読み取れるようにしました。両方の値が一致しない場合は従来通り起動を拒否し、以前の単一ハッシュ形式との互換性も維持します。また、有効状態には真偽値の true を必須とし、数値の 1 や 1.0 を有効と誤認しないようにしました。
+
+### エージェント一覧で作業場所と実行情報を取得
+
+legacy dashboard の `GET /api/agents` から、作業ディレクトリ、正式モデル ID、effort、harness、context 上限、画面とブラウザの設定上の権限、親子関係を取得できます。確認できない値は `null` です。互換 API 世代は 41 です。[API の仕様](docs/api.md#get-apiagents)
+
+### スマホの Reader に Claude Code の途中経過を渡す
+
+会話の取得元が Claude Code の途中経過に付けた `variant: "update"` を、スマホの Reader が受け取る assistant のテキストイベントにも保持します。通常の発言と同じ表示で読めます。このフィールドの追加に伴い、API 世代は 41 です。
+
+### NEW AGENT と dsh・Hermes に installer の既定の道具を適用
+
+API 41 から、標準の `/api/spawn`（NEW AGENT）で `base` と `tools` を省略すると、Claude・Codex・dsh・Hermes の子に `AGENTSTACK_CHILD_DEFAULT_TOOLS` を適用します。CLI の dsh・Hermes も同じ設定を使います。明示指定を優先し、使えない既定の項目は通知して外します。resume は起動時に記録した選択を使います。[既定の道具](docs/delegation.md#installer-の既定の道具)
+
+installer の共通の一覧に `;dsh=` などを付けると、provider ごとの一覧を設定できます。`--child-default-tools 'mcp:cua-driver;dsh='` は dsh 以外に `cua-driver` を渡します。
+
+複数行の依頼を `/api/spawn` から送ったとき、依頼メールの件名を1行に整えます。依頼文はメール本文にそのまま載せます。
+
+### 入れ子の Claude 起動から親セッションの登録と履歴を保護
+
+Claude や Codex の中から別の Claude を起動した場合、内側の SessionStart は親の ORRERY Mail 登録、owner token、会話のセッション索引を更新しません。内側の Claude はそのまま利用できます。
+
+### 異常終了した子を再起動せずに再開
+
+終了処理を通らずに停止した子を、マシンの再起動を待たずに dashboard から再開できるようになりました。通常起動中と再開中の異常終了が対象です。dashboard は別の tmux サーバーに子が残っていないかも含めて停止を確認し、保存済みの認証情報が一致した場合に再開状態を修復します。中断された再開の保持期限は引き継ぎます。
+
+### Claude Code の computer use 権限画面を承認待ちとして表示
+
+Claude Code が macOS の computer use 権限を求めている間は、ダッシュボードの一覧と Reader に返事待ちを表示します。狭いペインで見出しや選択肢が折り返されても判定できます。
+
+### ORRERY で起動する Codex の Full Access 設定
+
+`AGENTSTACK_CODEX_SANDBOX=danger-full-access` を設定すると、legacy mode の Codex CLI の新規起動と dashboard からの再開で Full Access を使えます。既定は `workspace-write` です。設定は通常の再インストールで引き継ぎます。[設定ガイド](docs/configuration.md#launcher)
+
+### Legacy watcher が interactive persistent agent に Mail 通知を配送
+
+有効な interactive runtime を確認した場合は、agent 名と一致する tmux session に通知を届けます。headless 配送の失敗、不正な manifest、manifest がある状態での配送 helper 不在は再試行に回します。
+
+### Codex の未送信入力による作業中の誤表示を修正
+
+停止中の Codex で、未送信の下書きに字下げした `❯` と `Working` 行が含まれていても、ダッシュボードは待機中と表示します。
+
+### スマホの会話で大きな写真を開けるようにする
+
+スマホの表示上限に合わせた画像を取得し、会話内のサムネイルと拡大プレビューに表示します。
+
+### スマホ用の画面でも山括弧で囲んだリンク先を読む
+
+スマホ用の画面が同梱する Markdown の描画を本体の最新にそろえました。空白を含むパスを `[名前](</path with spaces/file.png>)` と書いたリンクが、スマホでもリンクとして読まれます。ローカルのパスを開くのは、これまでどおり relay が発行したプレビューの参照だけです。
+
+### NEW AGENT から親なしで立てた Codex は、普段の承認設定で起動・再開
+
+NEW AGENT で親を指定しない起動と、その記録があるセッションを dashboard から再開するときは `--ask-for-approval` を省略します。Codex は有効な設定の `approval_policy` か自身の既定値を使います。親付きの起動（delegate の子など）と、親なし起動の記録がないセッションの再開では、既定の `never` または明示した `AGENTSTACK_CODEX_CHILD_APPROVAL` を使います。詳しくは [delegation](docs/delegation.md) を参照してください。
+
+### Mail 復旧後の Claude 再登録で現在の会話を記録
+
+Mail の起動前などに開始して shell 登録できなかった Claude session は、SessionStart の情報を後続の Bash に引き継ぎ、同じ identity の `agentstack-reregister` 成功時に現在の会話の receipt を保存します。通常起動の追加待機・Mail 呼び出しはありません。他人の代筆・別 project・古い receipt の拒否は維持し、credential がない identity の自動 enroll は行いません。`CLAUDE_ENV_FILE` がない起動や更新前の session は対象外です。詳しくは [hook reference](docs/hooks.md#record-session-indexpy) を参照してください。
+
+### Codex の追加指示キューや表示名の footer があっても作業中と読む
+
+Codex が現在の `Working` 行と入力欄の間に追加指示のキュー（`Queued follow-up inputs`）を表示していると、そのキューを返答の区切りと読み、作業中の agent を入力待ちと表示していました。入力欄の直上にある完全なキュー表示だけを除いてから現在の操作領域を読み、`Working` 行の作業中と経過時間を保ちます。キューだけでは作業中にせず、キューの後の返答・完了表示・承認・質問や、本文の引用は従来どおり作業中にしません。
+
+footer のモデルが `GPT-6.1 Terra max` のように種類を空白で区切る表示名で、`Context` の表示が無い場合も、入力欄の footer と認めずに入力待ちとしていました。この表示名を footer と認め、モデルは `GPT-6.1-Terra` と種類まで読みます。effort（`max` など）はモデル名に含めません。compact の可否判定と API の世代は変えません。
+
+## 2026.11.16.1
+
+### statusLine 未設定の Claude Code でも作業中の状態を表示
+
+Claude Code の auto mode・accept edits で、statusLine を設定していなくても作業中の表示と経過時間が出るようになりました。入力待ちの画面は引き続き待機中として表示します。
+
+### Dashboard の tmux の起動を減らす
+
+provider の停止を見る 5 秒ごとの確認が、動いている Codex の agent ごとに毎回 tmux で PARENT_AGENT を読み直していたのを、session ごとに 1 回にしました。`/api/graph` の親子の読み取りも、10 秒ごとに全 session へ起動していた tmux を、新しい session だけにしました。`/api/graph` の答えも `/api/agents` と同じく 4 秒だけ使い回し、POST の操作のあとは捨てます。provider の停止を見る間隔は 5 秒から 10 秒にしたので、停止の検知は、停止から通知まで 5〜10 秒だったのが 10〜20 秒になり、最大で約 10 秒遅れます。API の形と各値は変わりません。
+
+### Dashboard の CPU 負荷を下げる
+
+`/api/agents` の答えを、計算を始めてから 4 秒だけ全 scope で使い回します。spawn・kill・exit・annotate・reactivate など POST の操作のあとは、すぐ作り直すので、操作の結果は次の読み取りに出ます。API の形と各行の内容は変わりません。実行中でない行の会話 record の結び付き、Mail の最後の指示、時刻の変換も、変わっていない間は読み直しません。
+
+## 2026.11.16
+
+### Hermes の Mail 起動と Telegram の資格診断
+
+fresh の管理下 agent が使う Mail MCP に、選択済み Python を明示的に渡し、PATH の別の Python で起動する失敗を修正しました。Hermes Telegram の `credential-unavailable` は維持し、設定・参照・資格取得の失敗理由だけを owner 専用の診断に残します。資格の値や helper の出力は記録せず、HOME や Keychain の設定も変更しません。
+
+### 管理下の Hermes に bot 用の TUI を同梱
+
+Hermes の管理 installer は、固定 source と既存 PM の Node/npm で TUI を build し、独立した新世代に収録します。TUI が欠ける・build に失敗する場合は公開せず、以前の世代を保持します。source・lock・tool・出力を receipt で照合し、Telegram bot には検証済みの TUI と Node の path を渡します。通常の子と CLI の起動計画は従来どおりです。起動時の npm 取得や手動での旧世代の修理は必要ありません。
+
+### スマホの会話にも Agent steps を表示
+
+Claude・Codex の完了操作を PC と同じ段で表示し、作業中の経過時間と終了後の折り畳みを追加しました。Demo の既存の伏せ方と reduced motion に対応します。道具の重複ラベルを省き、ファイル・画像・Mail・未対応の道具の表示は保持します。中継は短い投影済み項目だけを追加し、生の引数・出力や preview の許可を追加しません。
+
+### fresh の未終了 run を確認して閉じる
+
+prepared context 共通の `resolve-ended --launch-id --confirm-ended` を追加しました。現在の本人・世代・run と記録済みの process／pane／group を再照合し、終了コード不明の解決記録を実際の終了記録と区別します。観測不能・記録不足・生存は拒否し、旧 run を保持します。
+
+Hermes の wait と子の終了を確認した非0終了は実コード付きの失敗として記録し、次の通常起動へ進めます。閉じた run への配送・hook・session の追記を止め、日英の復旧手順を更新しました。
+
+API の互換の世代を **39 → 40** に上げました。fresh の spawn-status は `resolved-ended` を区別し、この確認終了では過去の receipt があっても `native_ready:false` とします。`ended` の native_ready は起動 receipt の成立を示し、task の成功ではありません。
+
+### Demo中もスマホへ通知し、本文のプレビューを隠す
+
+Demo中も返事待ちとターン終了を通知し、本文のプレビューは端末の設定にかかわらず隠します。通知名はスマホ画面と同じ伏せる規則を使います。ベルから有効化や通知種類の変更ができ、Message previewsの保存済み設定はDemoを切ると戻ります。Demo状態が不明・未対応の場合は引き続き送信しません。
+
+### スマホでReaderを閉じると、読んでいたagentを中心に表示
+
+Graphのagentや検索結果から開いたReaderを×やBackで閉じると、最後に読んでいたagentと関連の強い最大5体をFocusで表示してFitします。Activityなどから開いたReaderは元の画面に戻ります。
+
+### スマホのグラフで全agentの名前を表示する
+
+Focus・Allの両方で、肖像の下に全agentの名前とRoleを表示します。選択中の名前は従来の大きさを保ち、それ以外は小さく表示します。拡大率が75%未満では名前とRoleを隠します。Demoの伏字と、名前から正しいagentのReaderを開く動きを維持しています。デスクトップのNETWORKの表示は変わりません。
+
+### スマホのReaderから通知するagentを選べるようにする
+
+Android ChromeのReader上部にベルを追加し、全agentの返事待ちと、選んだagentのターン終了を端末へ通知できるようにしました。本文previewは端末ごとに既定オフで、明示操作からだけ通知の許可を求めます。Readerの起動完了と同じoriginの最新名簿を待って開き、FreshではMail identityも入力先へ渡します。
+
+`--with-mobile-push` で通知用のoptional依存を正規installerから用意できます。通常installでは追加せず、通知を有効にするまで購読も鍵も作りません。relay側の観測、重複・再試行・件数の上限、本人確認、配送先制限とDemo中の抑止を追加しました。取得・送信の途中でsleepをまたいだ古い観測は捨て、履歴取得は用途や成否によらず最終試行が古い順に回します。同時に作業を始めたagentの履歴を取り切れなければ次巡へ持ち越します。
+
+## 2026.11.13
+
+### スマホのReaderで本文を参照して返信する
+
+発言の本文を選ぶと選択範囲の下にReply with referenceを表示し、入力欄の上に参照カードを置きます。カードを外しても返信は残ります。参照・返信・画像pathを合わせた1行をReviewで確認し、4096 bytesを超える場合や送り先・Readerの参照元が変わった場合は送信を止めます。
+
+選択中のタブスワイプと履歴更新による移動を抑えます。Claudeの本文全体が同じidの単独pasted_contentで包まれていた場合は中身を表示・照合し、混在や不一致は変更しません。送信のrelay・入力検証・API世代は変更しません。
+
+### スマホで末尾の改行を含む貼り付けを確認して送る
+
+入力の末尾にある連続したCR/LFだけを送信文から除き、Reviewと送信で同じ1行を使います。途中の改行は自動で置換せず、4096 bytes超や使えない文字とともに、入力欄の近くへ送れない理由を表示します。ReaderとTerminalの入力・画像pathを足した合計に同じ規則を適用し、relay・cockpit・コードのCopyは変更しません。
+
+### スマホのFocus表示でタップして中心を切り替える
+
+GraphのFocus表示では、周りのagentをタップするとそのagentと関連の強い最大5体へ切り替えてFitし、中心のagentをタップするとReaderを開きます。All表示はこれまでどおりタップでReaderを開きます。Enter・Spaceと読み上げ用の操作名も同じ規則に揃えました。
+
+### スマホのグラフから会話を直接開き、名前と役割で探す
+
+既存のグラフ・ロゴ・書体を保ち、登録されたRoleを表示します。ノードや検索結果からそのagentのReaderへ直接移り、検索結果のFocusで中心を切り替えられます（Focus表示でのタップの規則は上の節）。下部の選択agent・Historyカードと凡例を整理し、拡大操作をグラフ内へまとめました。
+
+Context・状態・Roleだけの更新では該当ノードを描き直し、位置と手動の拡大率、他ノードの肖像を保ちます。モバイル用の限定表示項目だけを追加し、外部Telemetry APIの世代は変更しません。
+
+### デスクトップのDemo表示をスマホへ自動で反映
+
+デスクトップで有効にしたDemo modeと追加の伏せる語へスマホも追従します。画面を再読み込みせず表示だけを切り替え、入力中の文・添付画像とコピー・送信の元の値を保持します。状態を確認できないときは画面を隠して再確認を案内します。通常の閲覧だけを使う構成も維持します。
+
+デスクトップ側とreaderの両方の更新が必要です。内部の表示同期経路だけを追加し、外部向けTelemetry APIの世代は変更しません。手順は[スマホのDemo表示](docs/mobile.md#demo-modeのとき)を参照してください。
+
+### スマホから複数の画像をまとめて確認して送れるようにした
+
+画像を合計10枚まで複数選択し、後から追加・1枚ずつ取り外して、既存の確認画面から一度に送れます。画像一覧は高さを抑え、送信後やClose時にプレビューの参照を解放します。既存の保存経路を1枚ずつ使い、途中の失敗や宛先変更で残りの追加を止めます。1枚あたりのサイズ制限と、文・全画像のpathを含む4KiBの入力制限は引き続き適用します。APIの世代変更はありません。
+
+### Hermes の初回依頼で Mail の道具が見つからない問題を軽減
+
+Hermes の接続先を問わず、初回の道具一覧を作る前の MCP 検出待機枠を、対話・単発実行とも45秒に揃えました。起動の遅い Mail が登録される前に初回依頼が始まる事例への補正です。接続が完了すれば直ちに進み、45秒を超える場合は Hermes 本来の起動を続けます。固定時間の sleep や再試行は追加していません。
+
+### Hermes の Exa SDK を固定 runtime に同梱
+
+managed Hermes の install 時に、上流で版が固定された `exa` extra を準備します。Exa の初回検索で SDK が子専用の別環境に入り、再起動しても使えない問題を直します。既存の install も新しい runtime 世代へ更新し、公開前にその環境で SDK を import できることを確認します。私有設定の runtime 参照を更新後の `current.json` に合わせ、新しい子で利用してください。
+
+### スマホの Reader に入力画像を表示
+
+会話に記録された人の入力画像を、小さな preview で表示します。タップすると既存の拡大表示を開きます。画像の取得は PC が発行した既存の reference と relay の許可を使います。
+
+### スマホの Reader の Mail から agent に移動
+
+Mail カードの名簿にある agent の名前・肖像を押すと、その agent の Reader に移ります。本文の開閉とは別のボタンにし、キーボードでも操作できます。送った Mail の記録に送り手が無い場合は、読んでいる会話の本人の名前と肖像を表示します。
+
+### dsh・Hermes の web_search を共通設定で選択
+
+managed spawn manifest の `web_search` に Exa の資格参照と SearXNG の URL を設定し、両 harness の検索先を共通に選べるようにしました。未設定の製品の既定は従来どおりです。起動ごとの `POST /api/spawn` の任意 field `web_search=exa|searxng` と内部 launcher の `--web-search` も保存して引き継ぎます。API 世代は変えません。
+
+鍵の値は既存の Keychain / Secret Service と native の資格 helper で取得し、起動計画・設定ファイル・引数に保存しません。鍵無し・検索先の停止は検索時にエラーを返します。SearXNG の応答が200でも、結果0件かつ応答しなかった engine がある場合はその理由を表示します。[設定方法](docs/managed-catalog.md#native-の-web_search)を参照してください。
+
+### fresh の Hermes TUI で Telegram を使う
+
+準備済みの登録から本物の Hermes TUI と同梱 Telegram plugin を起動し、Telegram の受信・返信、Mail と待機中の通知、端末からの入力を同じ会話で使えます。鍵は非秘密の参照から process 内で読み、通常の子と同じ設定生成・本人照合・予約と鍵の guard を共用します。停止は TUI の終了と終了記録を確認し、異常終了は結果不明として次の起動を止めます。実 Telegram と WSL 実機の受け入れは未完です。
+
+### fresh の登録で Claude Channels を起動
+
+準備済みの fresh context を指定した常駐 profile から、通常の起動・本人照合・予約 hook を共用して Claude Channels を起動できます。停止時は provider の終了を待って終了記録を残し、同じ本人で再起動します。異常終了は結果不明として次の起動を止めます。旧形式の profile の動作は維持します。
+
+### スマホの会話にも、見せた画像を表示
+
+agent が ORRERY Mail の `show_files` で見せた画像を、スマホの Conversation の発言の流れに小さく表示します。タップすると拡大し、元のファイルの chip は tool の折りたたみの中にも残ります。画像以外は名前を表示します。
+
+取得には PC と同じ許可済み参照と、スマホの既存の受け付けを使います。一覧は画面付近の画像だけを取得し、Pillow がある環境では最大320pxへ縮小します。Mac と WSL で同じ処理です。
+
+### 更新の後に agent を起動し直す案内
+
+更新の後は、動いている agent（常駐 bot を含む）を起動し直すまで、新しい指示と ORRERY Mail の道具（`show_files` など）が届かないことを、インストールの手順に書きました。managed merge の preview を承認しなかった場合は、指示も更新されません。
+
+### スマホでORRERYをホーム画面のアプリとして開く
+
+Android Chromeのメニューからインストールすると、ホーム画面のアイコンからURLバーなしで開けます。古いブラウザのショートカットは消して入れ直してください。上の帯と下の入力欄は端末のsafe-areaに収めます。Tailscaleと本人のアクセス条件は今までどおり必要で、offlineで記録を保存する機能は追加しません。
+
+別のアプリを見て戻っても、開いていたagent・Conversation/Terminalのタブ・読む位置・下書きが残り、送り先のpaneを再確認してから入力を有効にします。Androidによるページの破棄などで読み込み直した場合は、その起動中のagent名とタブを戻します。Mailの識別IDが保存にある場合は、送信をOFFにしたりlegacyへ切り替えたりしても、名簿と一致するときだけ戻します。同じ名前の別agentに替わった場合や名簿にIDが無い場合は一覧から選び直します。IDの無い旧保存は名前で戻します。本文や下書きは保存しません。読み込み中に背景で中断したfile previewは、復帰時に同じ参照で取り直します。送信の確認は30秒で期限切れになり、結果不明の場合も自動で再送しません。
+
+## 2026.11.10.1
+
+### スマホの入力欄から画像を1枚送る
+
+スマホの入力欄の＋で画像を1枚選ぶと、送り先の pane の作業 folder の `.orrery-input-images/` に保存し、その置き場所を送る文の末尾に足します。保存の前に画像を描き直し、位置情報などのメタデータを落とします。JPEG・PNG・静止 WebP、10 MiB まで。7日より古い画像は次の保存のときに消え、1つの folder に 50 枚までです。送る前の確認には置き場所を含めた全文が出て、今までどおり Send once で一度だけ送ります。画像の受け口も文字の送信と同じ relay の検査を通り、Tailscale を通らない要求や本人以外からは保存しません。ORRERY 本体の bridge もこの版に更新したときだけ＋が出ます。
+
+### スマホの入力欄を画面の下に常に置き、送る前の確認をその場で行う
+
+スマホの Conversation と Terminal の下に、宛先のチップが付いた入力欄を常に置きます。鉛筆のボタンはなくしました。↑を押すと、同じ欄が「送りますか？」の確認に変わり、宛先・全文・Enter を見てから Send once で一度だけ送ります。Edit で入力に戻れます。宛先のチップを押すと pane を選び直せます。送信前の検証・一度だけの送信・結果不明の照会・30秒の期限は変わりません。
+
+### スマホの Review input からターミナルの末尾を外し、上の帯の i を削除
+
+スマホから agent に打つときの確認（Review input）では、ターミナルの末尾の枠を出さず、送り先と送る全文だけを見せます。送り先の行を押すと pane を選び直せます。上の帯の i ボタンと説明の panel を削除し、取得の上限・更新間隔・表示時刻は Terminal の下端の短い1行に移しました。pane を選ぶ前に鉛筆を押したときは、入力欄の上に案内を出します。送信前の検証・一度だけの送信・結果不明の照会は変わりません。
+
+### Codexの空欄とnative footerを認識して自然通知を届ける
+
+Codex 0.163.0の `GPT-6.1-Sol default · <cwd>` と警告footerを、空欄の下の既知の表示として認識します。未知の行・入力途中・承認待ちは引き続き通知を見送ります。子の起動に必要なsandbox外実行の本人承認を[日英のfresh手順](docs/fresh-global-update.md)に明記しました。Mac の実機で、Codex と Claude の子と親の自然通知の往復を確かめました。
+
+### freshの通知先照合とCodex再開設定を修正
+
+- Codexの既知の空欄placeholderを入力なしと扱い、processの出生を記録・照合ともC localeで取得します。未知のplaceholderとClaudeの色なし提案は引き続き入力ありとして通知を見送ります。既存の別locale記録は自動変換しません。
+- fresh Codexの再開では、proxy・plugin MCP無効化等の設定をすべてresumeの後ろに置きます。親のnetwork許可の追加も既存の子launcherと揃え、`AGENTSTACK_CODEX_NETWORK` で追加を止められます。通常のtool承認は維持します。
+- fresh Mailの送信・返信schemaに宛先のID／名前・期待名・to/cc/bccと制約を公開します。
+- [freshの手順](docs/fresh-global-update.md)にClaude初回画面の人による操作と通知の既知の制限を追記しました。Mac の実機で、Codex の親の再開後の本人照合を確かめました。
+
+## 2026.11.10
+
+### スマホの会話で、開いた Mail に肖像からの線を引く
+
+開いた Mail の左に、送り手の肖像の下から本文の終わりまで細い線を引き、会話の続きとして読めるようにしました。light では、肖像の右下の provider のロゴが黒い丸で表示されていたのを、PC と同じ色にそろえました。
+
+### 子を立てる手順に、サーバーから model を読む Local の指定を足す
+
+delegate skill の DeepSeek・Local の子を立てる手順で、provider には catalog が返した接続の id をそのまま送るようにしました。サーバーから model の一覧を読む Local では、選んだ model 行の `url_index` と `url_key` を写して送ります。これまでの例ではこの2つが無く、起動が `spawn_pair_unavailable` で断られていました。
+
+### スマホの会話で、続いたツールの呼び出しを1行にまとめる
+
+続いたツールの呼び出しを「N tool calls · 名前 ×回数 · 時刻」の1行にまとめ、押すと開閉します。新しい行が届いても、開いたまとめ・focus・見ている位置はそのままです。受け取った Mail の記録に宛先が無いときは、unknown ではなく会話の本人を宛先として肖像付きで出します。
+
+### スマホの会話で発言者と Mail の相手を読みやすく
+
+発言者の見出しを、肖像・provider の小さなロゴ・agent 名・時刻にまとめました。Mail も同じ肖像を使い、色枠を外して送り手から宛先への1行と件名を主役にします。複数の宛先が入りきらなければ丸を重ねた列と残りの人数に切り替え、送り手の名前を優先して残します。high・urgent は小さな点で示し、肖像の頭文字は本文をまたぐコピーに混ぜません。
+
+### 狭い Codex pane の作業中表示を正しく読み取る
+
+現在の `Working` / `Thinking` 行が幅で省略されても作業中と判定し、読み取れた経過時間だけを表示します。過去の状態行や引用を現在の作業とみなさない判定は維持します。
+
+### dsh でサーバーが宣言した画像入力を使えるように
+
+動的 backend の `/v1/models` が返す画像対応を dsh のモデル定義へ渡し、DeepSeek・GLM などで画像を送れるようにしました。`video` なども併記された宣言では対応する種類だけを残し、宣言の欠落・不正・過大、`text` の欠落では text のみを保ちます。固定 backend の宣言と context・出力予算は変更しません。
+
+### GPTのモデル名を省略せず表示
+Codexのstatuslineと登録値にある接尾語を、未知の名前も含めて保持し、`GPT-6.1-Sol`のように完全な名前で表示します。effortは含めず、Claude・Localの短い表示は維持します。
+
+### スマホのConversationを本文中心の全画面に
+
+上部を顔・名前と操作の細い帯にまとめ、入力は右下の鉛筆から開く形にしました。説明はiに置き、未確認・通信断・送信失敗は隠しません。Review input → Send onceの確認を残し、キーボード・safe area・Back・previewの重なりに対応します。
+
+assistantのMarkdownに太字・見出し・リスト・表・コードとCOPYを追加し、SHELLのコマンドと出力をまとめます。自動通知は短い活動の要約で出し、送信の仮の行はSHELLとも対応づけ、Dismissか期限で消せます。描画器は既存ソースを無改変で同梱し、同期を確かめる試験を付けました。360px・390pxで本文の面積80%以上を回帰試験にしています。API世代を38→39に上げ、mobileのsnapshotに作業中だけの任意の`work_disp`を追加しました。経過が無いときはWorkingだけを出し、画面を開いてからの時間は数えません。
+
+[スマホの使い方](docs/mobile.md)
+
+ReviewはConversationの上の小さな入力panelで送り先と端末末尾を確かめる形にし、送った後は会話と送信の吹き出しへ戻ります。受領と結果不明時の照会は残します。上の帯の操作は44px四方以上にし、mobileのtouchでiの開閉を試験しています。
+
+Terminal tabも枠と常時の注記を外し、短い末尾を画面の下端へ寄せて表示します。長い行は元の字下げを保って折り返し、罫線だけの行は幅で切ります。読み返し中の停止と取得失敗は表に残し、更新時刻・上限などはiで確認できます。
+
+Terminalの末尾を対応する組み合わせでは120行・12KiBまで増やしました。古い取得側・表示側との組み合わせでは40行・6KiBを保ち、JSON全体の16KiB上限に合わせて末尾を短くします。
+
+Conversationの本文を左へ、Terminalの本文を右へスワイプして切り替えられます。縦スクロール・選択・横スクロールが必要な表やコード・画面端の戻る操作を優先し、入力や確認のpanelと送信中は切り替えません。
+
+### agent の役割とタスクの説明を利用者が編集できるようにする
+
+annotationに200字までの`task`を追加しました。Mailへ登録された元の説明を変えずに表示を上書きでき、空文字または`null`で保存すると元の説明へ戻ります。dashboardの一覧とNETWORKでも上書きを表示します。
+
+`POST /api/annotate`は、省略した欄を維持し、明示的な空文字または`null`でその欄を外す部分更新になりました。role・emoji・group・taskに共通で、全欄が空になったときだけannotation全体を削除します。role・emoji・groupの既存の全項目送信は従来どおりです。新しい欄と更新の意味を API の利用側が識別できるよう、`GET /api/version`の互換世代を37から38へ上げました。
+
+読み取り専用MCPアダプターもlegacy・freshの両方式でAPI 38を受け付けます。公開するagentの欄は増やさず、annotationとタスクの説明は返しません。未知のAPI世代は引き続き拒否します。
+
+### Local GLM の表示と DeepSeek の版表記を揃える
+
+Local の GLM を名簿・ネットワーク図で識別できるようにし、`glm-5.3-flash` を `GLM 5.3 flash` と表示します。`deepseek-v4.1-flash` のような `v` 付きの版も正規化します。送信用の元の model ID は保持します。
+
+### MCPの読み取り専用の範囲と一覧APIの説明を明確化
+
+MCPアダプターの[日本語ガイド](integrations/chatgpt_mcp/README.md)と[英語ガイド](integrations/chatgpt_mcp/README.en.md)に、freshの一覧取得は既存のMailの書き込み用transactionを通り、「読み取り専用」はMCPに書き込み操作を公開しない意味であることを補足しました。DB層で書き込みや書き込み用ロックが一切ないという保証ではありません。
+
+一覧APIのdocstringも、API 37で追加したproject情報を含む現在の応答に合わせました。機能・API世代・認可・transactionの実装は変更していません。
+
+### NETWORKの線の上の数が、cometと同時に増えるようにする
+
+これまで、comet と Mail の card はすぐ出るのに、線の上の数は最大で約13秒遅れて増えていました。今は、新しい message が入るとdashboardがgraphをその場で作り直すので、comet と同時に増えます。新しい message が無い間は、今までどおり8秒に1回だけ作り直すので、負荷は増えません。数は今までどおりgraphの値で、表示の期間の絞りもそのまま効きます。
+
+### agent が作った file や画像を、cockpit の History の chip にする `show_files`
+
+ORRERY Mail の proxy に local の tool `show_files` を足しました（`paths` に 1〜8個）。proxy の中だけで完結し、Mail server へは送らず、何も書かず、file の中身も読みません。`lstat` で在るか・種類・大きさだけを返します。cockpit は記録に残ったこの呼び出しから History に chip を出し、作業 folder の中・種類・大きさの確認は preview の側で従来どおり行います（cockpit 側の対応が要ります）。Claude・Codex・dsh・Hermes の managed な指示に「Showing Files」の節を足し、同梱の `/log` は書いたログを、`/delegate` は報告の前に成果の file を `show_files` で見せます。`/log` は、ログが作業 folder の中にあるとき、その機械で初回に一度だけ chip のことを一行添えます。Claude の設定の雛形はこの tool を確認なしで許可します。詳しくは [Codex App 統合](docs/codex-app.md) と [Launchers の `/log`](docs/launchers.md#log) を参照してください。
+
+### スマホの会話の記録で、file の tool の行にも file と画像の chip を出す
+
+cockpit は file や画像の参照を、file の tool の呼び出し（Read・Write・Edit・apply_patch・SendUserFile など）の行に付けます。スマホの Conversation は、chip を発言の吹き出しにだけ描き、tool の行では描いていなかったため、実際の記録では preview を開ける chip が出ませんでした。tool の行にも chip を描くようにしました。preview の守り（cockpit の確認・大きさ・PNG の確かめ）は変えていません。
+
+### スマホのfile・画像のpreviewから、表示している中身を端末に保存できるようにする
+
+previewを表示できたときだけ**Save**が出て、表示しているもの（textは表示した範囲、画像はcockpitが描き直したPNG）をbrowserのdownloadとして端末に保存します。新しい経路や読み直しはなく、保存するのはpreviewと同じ物だけです。保存したfileは端末に残ります。詳しくは[スマホで状況を見る](docs/mobile.md#スマホでagentの会話の記録を読む)を参照してください。
+
+### スマホの会話の記録で、fileと画像のpreviewを開けるようにする（Phone access の History の中）
+
+Historyがオンのreader（policyの確認があれば既定でオン。SettingsではPhone access）では、Conversationのtoolの呼び出しに出てきたfileと画像のchipを押すと、今の中身をpreviewで開けます。`--disable-history`で会話の記録と一緒に切れます。readerはcockpitの固定のroute `GET /telemetry/conversation/preview`をloopbackで呼び、記録・binding・作業folderの範囲・canonical path・種類・大きさ・画素数の確認は、cockpitがそのたびに行います。名前で隠したり中身を伏せたりはしません。スマホが送るのはagentの名前とreaderが発行した参照のIDだけで、pathもcockpitの参照も送りも受け取りもしません。textは先頭32 KiBを文字として表示し、HTMLやSVGも実行しません。画像は画素だけのPNG（1辺8192 px・8 Mpx・4 MiBまで）に限ります。text・画像に写った鍵や私的な文章はそのまま届くので、それでよい端末に限ってください。Close・背景移行でpreviewを消します。詳しくは[スマホで状況を見る](docs/mobile.md#スマホでagentの会話の記録を読む)を参照してください。
+
+### 任意の読み取り専用MCPアダプターと所属確認
+
+ChatGPTなどからORRERYの状態・一覧・個別agentを読み取る任意のアダプターを追加しました。通常のinstaller、サービスの起動設定、UI、hook、Mail操作は変えません。spawn・送信・OAuth・常駐化には対応しません。
+
+legacyは明示した1つのprojectに限定し、agent・finished・gone・retiredと直近30日の履歴という範囲を返します。freshは同一Mail instance全体の安定ID・capability・退役/未観測状態を保持します。未知API世代は拒否し、名前を切り詰めて別名として公開しません。
+
+所属を確認できない旧応答を推測で通さないため、Dashboard APIを36から37へ上げました。legacyの `/api/agents` に応答全体と各行の `project_key` を追加し、曖昧なtmux行の所属はnullにします。既存の行の表示・生存判定・書込み認可は変更しません。アダプターのlegacyはAPI 37、freshは検証済みの34・35・36・37だけを受け付けます。
+
+秘密pathを保持するTunnel転送、Host/Origin検査、接続先の実証、pair時のローカル書込みと公開fieldを日英で説明しました。[日本語ガイド](integrations/chatgpt_mcp/README.md)・[English](integrations/chatgpt_mcp/README.en.md)を参照してください。
+
 ## 2026.11.05.2
 
 ### 別の場所の install を uninstall しても、スマホの reader の launchd job を止めない

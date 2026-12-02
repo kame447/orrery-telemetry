@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -23,18 +24,24 @@ try:
     from dashboard.mobile_projection import SnapshotStore, MobileMailStore, WINDOWS, NAME, EVENT_KEY, png_image
     from dashboard import mobile_input
     from dashboard import mobile_history
+    from dashboard import mobile_push
+    from dashboard import mobile_spawn
 except ModuleNotFoundError:
     import legacy_http_admission as admission
     from mobile_projection import SnapshotStore, MobileMailStore, WINDOWS, NAME, EVENT_KEY, png_image
     import mobile_input
     import mobile_history
+    import mobile_push
+    import mobile_spawn
 
 HERE = Path(__file__).resolve().parent
 MAX_UPSTREAM_BYTES = 4 * 1024 * 1024
 UPSTREAM_TIMEOUT = 2
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-       "font-src 'self'; img-src 'self' data:; connect-src 'self'; "
+       "font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+SHELL_CSP = CSP + "; frame-src 'self'"
+PANE_CSP = CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
 
 
 @dataclass(frozen=True)
@@ -47,6 +54,7 @@ class Config:
     phone_policy_reviewed: bool = False
     cockpit_port: int = 8791
     history_enabled: bool = False
+    push_enabled: bool = False
 
     def __post_init__(self):
         if (not self.owner_login or len(self.owner_login)>254 or
@@ -65,6 +73,8 @@ class Config:
         if (type(self.history_enabled) is not bool
                 or self.history_enabled and not self.phone_policy_reviewed):
             raise ValueError('history requires explicit opt-in and --phone-policy-reviewed acknowledgement')
+        if (type(self.push_enabled) is not bool or self.push_enabled and not self.history_enabled):
+            raise ValueError('push requires reviewed conversation history')
         if (type(self.cockpit_port) is not int or not 1<=self.cockpit_port<=65535
                 or (self.input_enabled or self.history_enabled) and self.cockpit_port in {self.listen_port,self.upstream_port}):
             raise ValueError('valid separate cockpit adapter port is required')
@@ -106,10 +116,25 @@ class Upstream:
         query='' if cursor is None else '?'+urlencode({'cursor':cursor})
         return json.loads(self._read('/api/mobile-cache-page'+query,'application/json',MAX_UPSTREAM_BYTES))
 
-    def _read(self,path,mime,limit,*,expired=False):
-        con = http.client.HTTPConnection('127.0.0.1', self.port, timeout=UPSTREAM_TIMEOUT)
+    def spawn_catalog(self):
+        data=self._read('/telemetry/spawn-catalog','application/json',MAX_UPSTREAM_BYTES,timeout=23)
+        return mobile_input.decode_json(data,max_bytes=MAX_UPSTREAM_BYTES)
+
+    def spawn_agent(self,payload):
+        data=self._read('/api/spawn','application/json',65536,timeout=90,
+                        payload=payload,statuses=(200,202,400,403,409,422))
+        return mobile_input.decode_json(data,max_bytes=65536)
+
+    def spawn_status(self,name):
+        if not NAME.fullmatch(name):raise ValueError('invalid_name')
+        data=self._read('/api/spawn-status?name='+name,'application/json',65536)
+        return mobile_input.decode_json(data,max_bytes=65536)
+
+    def _read(self,path,mime,limit,*,expired=False,missing=False,timeout=None,payload=None,statuses=(200,)):
+        timeout = UPSTREAM_TIMEOUT if timeout is None else timeout
+        con = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         timer = None
-        deadline = time.monotonic() + UPSTREAM_TIMEOUT
+        deadline = time.monotonic() + timeout
         try:
             con.connect()
             sock = con.sock
@@ -119,11 +144,17 @@ class Upstream:
             timer = threading.Timer(max(0.001,deadline-time.monotonic()),expire)
             timer.daemon = True
             timer.start()
-            con.request('GET', path, headers={'Host':f'127.0.0.1:{self.port}',
-                                            'Accept':mime,'Connection':'close'})
+            types=(mime,) if isinstance(mime,str) else mime
+            headers={'Host':f'127.0.0.1:{self.port}','Accept':', '.join(types),'Connection':'close'}
+            body=None
+            if payload is not None:
+                headers['Content-Type']='application/json'
+                body=json.dumps(payload,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()
+            con.request('GET' if body is None else 'POST',path,body=body,headers=headers)
             response = con.getresponse()
             if expired and response.status==410:raise LookupError('upstream_event_or_cursor_expired')
-            if response.status != 200 or response.getheader('Content-Type','').split(';')[0].strip().lower() != mime:
+            if missing and response.status==404:raise LookupError('upstream_unsupported')
+            if response.status not in statuses or response.getheader('Content-Type','').split(';')[0].strip().lower() not in types:
                 raise ValueError('upstream_unavailable')
             if response.getheader('Content-Encoding', 'identity').lower() != 'identity':
                 raise ValueError('upstream_encoding')
@@ -140,21 +171,76 @@ class Upstream:
             con.close()
 
 
+class DemoClient:
+    """Only the desktop's Demo snapshot and its two maintained mask scripts."""
+    ASSETS={'/demo-mask.js':'/demo_mask.js','/demo-mode.js':'/demo_mode.js'}
+
+    def __init__(self,port):
+        self.upstream=Upstream(port)
+
+    def status(self):
+        # Shared preference values are at most 16 Ki characters; allow their
+        # UTF-8 expansion plus the finite user/host identity envelope.
+        try:raw=self.upstream._read('/telemetry/demo','application/json',128*1024,missing=True)
+        except LookupError:return {'version':1,'supported':False,'on':False,'words':[],'identity':None}
+        except ConnectionRefusedError:return {'version':1,'supported':False,'on':False,'words':[],'identity':None}
+        value=json.loads(raw)
+        if (not isinstance(value,dict) or set(value)!={'version','on','words','identity'} or
+                type(value['version']) is not int or value['version']!=1 or type(value['on']) is not bool or
+                not isinstance(value['words'],list) or len(value['words'])>4096 or
+                any(not isinstance(word,str) or not 2<=len(word)<=16384 for word in value['words'])):
+            raise ValueError('demo_schema')
+        identity=value['identity']
+        if value['on']:
+            if (not isinstance(identity,dict) or set(identity)!={'users','hosts'} or
+                    any(not isinstance(identity[key],list) or len(identity[key])>16 or
+                        any(not isinstance(name,str) or not 1<=len(name)<=254 for name in identity[key])
+                        for key in ('users','hosts')) or not any(identity.values())):
+                raise ValueError('demo_identity')
+        elif identity is not None or value['words']:
+            raise ValueError('demo_disabled_state')
+        return dict(value,supported=True)
+
+    def asset(self,path):
+        if path not in self.ASSETS:raise ValueError('demo_asset')
+        return self.upstream._read(self.ASSETS[path],('text/javascript','application/javascript'),128*1024)
+
+
 def static_assets(root=HERE):
     """Fixed bundled files only; no file path, overlay or provider lookup."""
     fixed = {
         '/': (root/'mobile/index.html', 'text/html; charset=utf-8'),
+        '/reader-pane': (root/'mobile/index.html', 'text/html; charset=utf-8'),
+        '/manifest.webmanifest': (root/'mobile/manifest.webmanifest', 'application/manifest+json; charset=utf-8'),
         '/mobile.css': (root/'mobile/mobile.css', 'text/css; charset=utf-8'),
         '/mobile.js': (root/'mobile/mobile.js', 'text/javascript; charset=utf-8'),
+        '/mobile-workspace.js': (root/'mobile/workspace.js', 'text/javascript; charset=utf-8'),
+        '/mobile-workspace.css': (root/'mobile/workspace.css', 'text/css; charset=utf-8'),
+        '/mobile-spawn.js': (root/'mobile/spawn.js', 'text/javascript; charset=utf-8'),
+        '/mobile-spawn-controls.js': (root/'mobile/spawn_controls.js', 'text/javascript; charset=utf-8'),
+        '/mobile-spawn-controls.css': (root/'mobile/spawn_controls.css', 'text/css; charset=utf-8'),
+        '/mobile-theme.js': (root/'mobile/theme.js', 'text/javascript; charset=utf-8'),
+        '/theme_core.js': (root/'theme_core.js', 'text/javascript; charset=utf-8'),
+        '/push.js': (root/'mobile/push.js', 'text/javascript; charset=utf-8'),
+        '/push-sw.js': (root/'mobile/push-sw.js', 'text/javascript; charset=utf-8'),
+        '/demo-sync.js': (root/'mobile/demo_sync.js', 'text/javascript; charset=utf-8'),
         '/network_view.js': (root/'mobile/network_view.js', 'text/javascript; charset=utf-8'),
         '/mail_comets.js': (root/'mobile/mail_comets.js', 'text/javascript; charset=utf-8'),
+        '/conversation_markdown.js': (root/'mobile/conversation_markdown.js', 'text/javascript; charset=utf-8'),
         '/conversation.js': (root/'mobile/conversation.js', 'text/javascript; charset=utf-8'),
+        '/reader_reply_motion.js': (root/'mobile/reader_reply_motion.js', 'text/javascript; charset=utf-8'),
+        '/reader_reply_motion.css': (root/'mobile/reader_reply_motion.css', 'text/css; charset=utf-8'),
+        '/reader_send_motion.js': (root/'mobile/reader_send_motion.js', 'text/javascript; charset=utf-8'),
+        '/reader_send_motion.css': (root/'mobile/reader_send_motion.css', 'text/css; charset=utf-8'),
         '/network_core.js': (root/'network_core.js', 'text/javascript; charset=utf-8'),
         '/network_node.js': (root/'network_node.js', 'text/javascript; charset=utf-8'),
     }
-    for font in ('fraunces-normal','fraunces-italic','ibm-plex-mono-400','ibm-plex-mono-500','ibm-plex-mono-600'):
+    for icon in ('orbit-192.png','orbit-512.png','orbit-maskable-512.png','apple-touch-icon.png'):
+        fixed['/icons/'+icon]=(root/'mobile/icons'/icon,'image/png')
+    for font in ('fraunces-normal','fraunces-italic','ibm-plex-mono-400','ibm-plex-mono-500','ibm-plex-mono-600',
+                 'ibm-plex-sans','ibm-plex-sans-jp-400'):
         fixed['/fonts/'+font+'.woff2']=(root/'mobile/fonts'/(font+'.woff2'),'font/woff2')
-    for logo in ('orbit','anthropic','openai','google','qwen'):
+    for logo in ('orbit','orbit-light','anthropic','openai','google','qwen','glm'):
         fixed['/assets/'+logo+'.svg']=(root/'assets'/(logo+'.svg'),'image/svg+xml')
     # Byte-identical canonical icon, bundled for the manual mobile reader even
     # when ordinary dashboard DeepSeek presentation is not opted in.
@@ -165,6 +251,27 @@ def static_assets(root=HERE):
         if re.fullmatch(r'[A-Za-z]+',p.stem) and not p.is_symlink():
             fixed['/portraits/'+p.name]=(p,'image/png')
     return fixed
+
+
+def render_app_metadata(path: str, data: bytes, public_origin: str) -> bytes:
+    """Use the configured Serve device label for install and browser titles."""
+    if not public_origin or path not in {'/', '/reader-pane', '/manifest.webmanifest'}:
+        return data
+    _, host, _ = admission.origin(public_origin)
+    computer = host.split('.', 1)[0]
+    name = f'ORRERY · {computer}'
+    if path == '/manifest.webmanifest':
+        manifest = json.loads(data)
+        manifest['name'] = name
+        # Keep the end of long labels visible, including any device suffix.
+        manifest['short_name'] = computer if len(computer) <= 12 else f'{computer[:7]}…{computer[-4:]}'
+        return json.dumps(manifest, ensure_ascii=False).encode('utf-8')
+    title = name.encode('utf-8')
+    # admission.origin validates the DNS label, so the name is safe in
+    # both element text and the quoted attribute.
+    return data.replace(b'<title>ORRERY</title>', b'<title>' + title + b'</title>', 1).replace(
+        b'name="apple-mobile-web-app-title" content="ORRERY"',
+        b'name="apple-mobile-web-app-title" content="' + title + b'"', 1)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -184,13 +291,15 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self._send(code, {'ok':False,'error':'request_rejected'})
 
-    def _send(self, status, data, mime='application/json; charset=utf-8'):
-        if isinstance(data, dict):data=json.dumps(data,separators=(',',':'),allow_nan=False).encode()
+    def _send(self, status, data, mime='application/json; charset=utf-8', *, utf8=False, page=None):
+        if isinstance(data, dict):data=json.dumps(data,separators=(',',':'),allow_nan=False,ensure_ascii=not utf8).encode()
         self.send_response(status)
+        policy={'shell':SHELL_CSP,'pane':PANE_CSP}.get(page,CSP)
         for key,value in [('Content-Type',mime),('Content-Length',str(len(data))),
-                          ('Cache-Control','no-store'),('Content-Security-Policy',CSP),
+                          ('Cache-Control','no-store'),('Content-Security-Policy',policy),
                           ('X-Content-Type-Options','nosniff'),('Referrer-Policy','no-referrer'),
-                          ('X-Frame-Options','DENY'),('Permissions-Policy','camera=(), microphone=(), geolocation=()')]:
+                          ('X-Frame-Options','SAMEORIGIN' if page=='pane' else 'DENY'),
+                          ('Permissions-Policy','camera=(), microphone=(), geolocation=()')]:
             self.send_header(key,value)
         self.end_headers()
         if self.command != 'HEAD':self.wfile.write(data)
@@ -227,7 +336,9 @@ class Handler(BaseHTTPRequestHandler):
         if any(self.headers.get_all(h,[]) for h in ('Upgrade','Transfer-Encoding','X-HTTP-Method-Override','X-Method-Override','X-HTTP-Method')):return False
         lengths=self.headers.get_all('Content-Length',[])
         if write:
-            if (len(lengths)!=1 or re.fullmatch(r'[0-9]{1,5}',lengths[0]) is None or not 0<int(lengths[0])<=mobile_input.MAX_JSON_BYTES
+            operation=self.path.removeprefix('/view/terminal/')
+            limit=mobile_input.ATTACHMENT_JSON_LIMITS.get(operation,mobile_input.MAX_JSON_BYTES)
+            if (len(lengths)!=1 or re.fullmatch(r'[0-9]{1,8}',lengths[0]) is None or not 0<int(lengths[0])<=limit
                     or self.headers.get_all('Content-Type',[])!=['application/json']
                     or any(self.headers.get_all(h,[]) for h in ('Content-Encoding','Expect'))):return False
         elif len(lengths)>1 or (lengths and lengths[0]!='0'):return False
@@ -237,6 +348,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self._admitted():
             self._send(403,{'ok':False,'error':'request_denied'});return
         parts=urlsplit(self.path)
+        if parts.path in {'/view/spawn','/view/spawn/status'}:
+            self._spawn_get(parts);return
+        if self.path=='/view/push':
+            self._send(200,self.server.mobile_push.capability());return
+        if self.path=='/view/demo' or self.path in DemoClient.ASSETS:
+            if self.command=='HEAD':self._send(200,b'');return
+            try:
+                if self.path=='/view/demo':self._send(200,self.server.mobile_demo.status())
+                else:self._send(200,self.server.mobile_demo.asset(self.path),'text/javascript; charset=utf-8')
+            except (OSError,ValueError,TypeError):self._send(503,{'ok':False,'error':'demo_unavailable'})
+            return
         if self.path=='/view/terminal':
             if self.command=='HEAD':self._send(200,b'');return
             if not self.server.mobile_config.input_enabled:
@@ -274,13 +396,17 @@ class Handler(BaseHTTPRequestHandler):
             # The cockpit reference, path and file stay on this machine.
             query=parse_qs(parts.query,keep_blank_values=True)
             nm=query.get('name',[''])[0];ref=query.get('ref',[''])[0]
-            if (set(query)!={'name','ref'} or any(len(v)!=1 for v in query.values()) or not NAME.fullmatch(nm)
+            if (set(query)-{'name','ref','thumbnail'} or not {'name','ref'}<=set(query)
+                    or 'thumbnail' in query and query['thumbnail']!=['1']
+                    or any(len(v)!=1 for v in query.values()) or not NAME.fullmatch(nm)
                     or not mobile_history.TOKEN.fullmatch(ref)):
                 self._send(400,{'ok':False,'error':'invalid_preview_query'});return
             if not self.server.mobile_store.known_name(nm):
                 self._send(404,{'ok':False,'error':'agent_unavailable'});return
             if self.command=='HEAD':self._send(200,b'');return
-            try:self._send(200,mobile_history.encode(self.server.mobile_history.preview(nm,ref)))
+            try:
+                options={'thumbnail':True} if 'thumbnail' in query else {}
+                self._send(200,mobile_history.encode(self.server.mobile_history.preview(nm,ref,**options)))
             except LookupError:self._send(410,{'ok':False,'error':'preview_expired'})
             except mobile_history.HistoryUnavailable as exc:
                 self._send(503 if exc.code in {'preview_unavailable','dashboard_unavailable','history_slow'} else 200,
@@ -351,19 +477,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200,style[1].encode(),'text/css; charset=utf-8')
             except (OSError,ValueError):self._send(503,{'ok':False,'error':'asset_unavailable'})
             return
+        if parts.path=='/reader-pane' and parts.query:
+            self._send(404,{'ok':False,'error':'not_found'});return
         asset=self.server.mobile_assets.get(parts.path)
         if asset is None:
             self._send(404,{'ok':False,'error':'not_found'});return
         file,mime=asset
         try:
             if file.is_symlink():raise OSError('asset_symlink')
-            data=file.read_bytes()
-            self._send(200,data,mime)
-        except OSError:self._send(503,{'ok':False,'error':'asset_unavailable'})
+            data=render_app_metadata(parts.path,file.read_bytes(),self.server.mobile_config.public_origin)
+            page={'/':'shell','/reader-pane':'pane'}.get(parts.path)
+            self._send(200,data,mime,page=page)
+        except (OSError,ValueError):self._send(503,{'ok':False,'error':'asset_unavailable'})
 
     def do_HEAD(self):self.do_GET()
 
     def do_POST(self):
+        if self.path=='/view/spawn':
+            self._spawn_post();return
+        if self.path in {'/view/push/key','/view/push/status','/view/push/save','/view/push/remove'}:
+            self._push_post();return
         operation=self.path.removeprefix('/view/terminal/')
         if (not self.server.mobile_config.input_enabled or not self.path.startswith('/view/terminal/')
                 or operation not in mobile_input.OPERATIONS):
@@ -371,26 +504,87 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection=True
         if not self._admitted(write=True):
             self._send(403,{'error':'input_request_denied'});return
-        timer=None
         try:
-            def expire():
-                try:self.connection.shutdown(socket.SHUT_RDWR)
-                except OSError:pass
-            timer=threading.Timer(5,expire);timer.daemon=True;timer.start()
-            size=int(self.headers['Content-Length']);data=self.rfile.read(size)
-            if len(data)!=size:raise ValueError('input_json_invalid')
-            payload=mobile_input.decode_json(data)
+            payload=self._request_json(mobile_input.ATTACHMENT_JSON_LIMITS.get(operation,mobile_input.MAX_JSON_BYTES),
+                                       20 if operation in mobile_input.ATTACHMENT_JSON_LIMITS else 5)
             if not mobile_input.request_fields(operation,payload):raise ValueError('input_json_invalid')
         except (ValueError,OSError):
             self._send(400,{'error':'input_request_invalid'});return
-        finally:
-            if timer is not None:timer.cancel()
-        try:self._send(200,self.server.mobile_input.call(operation,payload))
-        except Exception:
+        try:self._send(200,self.server.mobile_input.call(operation,payload),utf8=operation=='preview')
+        except Exception as error:
             # A lost response cannot establish whether a commit reached tmux.
             # The UI retains only the operation ID, offers status, and never
             # repeats the send automatically.
-            self._send(503,{'error':'input_unavailable','state':'unknown' if operation=='commit' else 'unavailable'})
+            reason=str(error) if isinstance(error,mobile_input.InputUnavailable) and mobile_input.attachment_error(operation,str(error)) else 'input_unavailable'
+            self._send(503,{'error':reason,'state':'unknown' if operation=='commit' else 'unavailable'})
+
+    def _request_json(self, limit, timeout):
+        def expire():
+            try:self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+        timer=threading.Timer(timeout,expire);timer.daemon=True;timer.start()
+        try:
+            size=int(self.headers['Content-Length']);data=self.rfile.read(size)
+            if len(data)!=size:raise ValueError('input_json_invalid')
+            return mobile_input.decode_json(data,max_bytes=limit)
+        finally:timer.cancel()
+
+    def _spawn_capability(self):
+        if self.server.mobile_config.input_enabled:
+            try:capability=self.server.mobile_input.call('capability')
+            except (OSError,ValueError):raise mobile_spawn.SpawnError('launch_unavailable',503) from None
+            if capability.get('enabled') is True and capability.get('contract')==mobile_input.CONTRACT:
+                return capability
+        raise mobile_spawn.SpawnError('launch_disabled',404)
+
+    def _spawn_get(self, parts):
+        try:
+            capability=self._spawn_capability()
+            if parts.path=='/view/spawn':
+                if parts.query:raise mobile_spawn.SpawnError('invalid_launch',400)
+                if self.command=='HEAD':self._send(200,b'');return
+                result=self.server.mobile_spawn.catalog(capability['epoch'],configurable=capability['api']==31)
+            else:
+                query=parse_qs(parts.query,keep_blank_values=True)
+                if set(query)!={'receipt'} or len(query['receipt'])!=1:
+                    raise mobile_spawn.SpawnError('invalid_launch',400)
+                result=self.server.mobile_spawn.status(capability['epoch'],query['receipt'][0])
+            self._send(200,result,utf8=True)
+        except mobile_spawn.SpawnError as error:
+            self._send(error.status,{'error':str(error)})
+        except (OSError,ValueError):
+            self._send(503,{'error':'launch_unavailable'})
+
+    def _spawn_post(self):
+        if not self.server.mobile_config.input_enabled:
+            self._no_method();return
+        self.close_connection=True
+        if not self._admitted(write=True):
+            self._send(403,{'error':'request_denied'});return
+        try:payload=self._request_json(mobile_input.MAX_JSON_BYTES,5)
+        except (OSError,ValueError):
+            self._send(400,{'error':'invalid_launch'});return
+        try:
+            capability=self._spawn_capability()
+            self._send(200,self.server.mobile_spawn.launch(capability['epoch'],payload))
+        except mobile_spawn.SpawnError as error:
+            self._send(error.status,{'error':str(error)})
+
+    def _push_post(self):
+        self.close_connection=True
+        if not self._admitted(write=True):
+            self._send(403,{'error':'request_denied'});return
+        self.connection.settimeout(5)
+        try:
+            size=int(self.headers['Content-Length']);data=self.rfile.read(size)
+            if len(data)!=size:raise ValueError('request_invalid')
+            value=mobile_input.decode_json(data,max_bytes=mobile_push.MAX_JSON)
+            result=self.server.mobile_push.call(self.path.rsplit('/',1)[-1],value)
+        except mobile_push.PushError as exc:
+            self._send(409,{'error':str(exc)});return
+        except (OSError,ValueError,TypeError):
+            self._send(400,{'error':'request_invalid'});return
+        self._send(200,result)
 
     def _no_method(self):
         self.close_connection=True
@@ -401,11 +595,12 @@ class Handler(BaseHTTPRequestHandler):
 
 class ReaderServer(ThreadingHTTPServer):
     def server_close(self):
+        if hasattr(self,'mobile_push'):self.mobile_push.close()
         if hasattr(self,'mobile_mail'):self.mobile_mail.close()
         super().server_close()
 
 
-def make_server(config:Config, *, store=None, mail_store=None, input_client=None, history_client=None, root=HERE, test_port=None):
+def make_server(config:Config, *, store=None, mail_store=None, input_client=None, history_client=None, demo_client=None, push_service=None, root=HERE, test_port=None):
     # Tests can request an ephemeral loopback port; CLI has no bind-host option.
     server=ReaderServer(('127.0.0.1',config.listen_port if test_port is None else test_port),Handler)
     server.daemon_threads=True
@@ -413,11 +608,21 @@ def make_server(config:Config, *, store=None, mail_store=None, input_client=None
     server.mobile_store=store if store is not None else SnapshotStore(Upstream(config.upstream_port))
     server.mobile_mail=mail_store if mail_store is not None else MobileMailStore(Upstream(config.upstream_port))
     server.mobile_root=Path(root)
+    server.mobile_demo=demo_client if demo_client is not None else DemoClient(config.cockpit_port)
     server.mobile_assets=static_assets(Path(root))
     server.mobile_input=(input_client if input_client is not None else
                          mobile_input.InputClient(config.cockpit_port,config.owner_login) if config.input_enabled else None)
+    spawn_backend=Upstream(config.upstream_port)
+    server.mobile_spawn=mobile_spawn.MobileSpawn(Upstream(config.cockpit_port).spawn_catalog,
+                                                spawn_backend.spawn_agent,spawn_backend.spawn_status)
     server.mobile_history=(history_client if history_client is not None else
                            mobile_history.HistoryClient(config.cockpit_port) if config.history_enabled else None)
+    push_root=Path(os.environ.get('AGENTSTACK_HOME') or Path.home()/'.agentstack')/'runtime/mobile-push'
+    server.mobile_push=push_service if push_service is not None else mobile_push.PushService(
+        push_root,config.owner_login,config.public_origin,
+        lambda:mobile_push.project_roster(Upstream(config.upstream_port)('agents')),
+        lambda name:server.mobile_history.page(name),server.mobile_demo.status,enabled=config.push_enabled)
+    server.mobile_push.start()
     return server
 
 
@@ -434,6 +639,7 @@ def main(argv=None):
                         help='operator acknowledgement of the access policy; does not verify it or enforce a single phone')
     parser.add_argument('--enable-history',action='store_true',
                         help='kept for older launch commands; history is now on whenever --phone-policy-reviewed is given')
+    parser.add_argument('--enable-push',action='store_true',help='opt in to the optional reviewed Web Push observer')
     parser.add_argument('--disable-history',action='store_true',
                         help='keep bound conversation history and file previews off')
     parser.add_argument('--config',default='',
@@ -447,13 +653,14 @@ def main(argv=None):
     if args.enable_history and args.disable_history:parser.error('--enable-history and --disable-history conflict')
     if args.enable_terminal and not (args.enable or args.check):parser.error('--enable-terminal also requires --enable or --check')
     if args.enable_history and not (args.enable or args.check):parser.error('--enable-history also requires --enable or --check')
+    if args.enable_push and not (args.enable or args.check):parser.error('--enable-push also requires --enable or --check')
     if not args.enable and not args.check:
         print('Mobile reader is off. No listener started.');return 0
     # Phone access reads everything, history and previews included, once the
     # operator has acknowledged the access policy; --disable-history opts out.
     history=args.enable_history or (args.phone_policy_reviewed and not args.disable_history)
     try:config=Config(args.owner_login,args.public_origin,args.listen_port,args.upstream_port,
-                      args.enable_terminal,args.phone_policy_reviewed,args.cockpit_port,history)
+                      args.enable_terminal,args.phone_policy_reviewed,args.cockpit_port,history,args.enable_push)
     except ValueError as exc:
         parser.error(str(exc))
     if args.check:

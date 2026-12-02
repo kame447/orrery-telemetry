@@ -12,6 +12,7 @@ Run the fresh dashboard and Cockpit on the same host and UID with the same verif
 
 | Scope | Current coverage and remaining work |
 |---|---|
+| Persistent bots | Fresh startup is implemented for Claude Channels and Hermes Telegram. Check Telegram, Mail and Reader for each bot before cutover. The current fresh Reader API refuses Hermes conversations, so Hermes Reader acceptance remains open. [API contract](api.en.md) |
 | Automatic children, New Agent, managed/Local | Limited checks cover the same I with distinct A/contexts through existing entries and Mail to the specified parent. Real endpoints and human login/trust need separate acceptance |
 | Mail/graph, PC Terminal, R4, ended cleanup | Limited checks cover finite readers, selected-pane input/output, same-native resume, confirmed input and same-pane cleanup after refusing attached clients. They do not guarantee the whole real UI or real providers |
 | App | Synthetic fixtures cover notifications, waiting-root wake and external-child adapters. Real Desktop/human trust remain unaccepted |
@@ -24,16 +25,32 @@ Neither API34 nor a documentation update is a cutover signal.
 
 | Step | Agent work | Operator step | Verification |
 |---|---|---|---|
+| 0 | Hand over cutover control if a persistent bot is leading it | Open Claude or Codex in a separate terminal and take over maintenance | The separate terminal can direct the cutover and recovery while the bot loses Mail |
 | 1 | Record continuing work, unread messages, pending replies, file owners, the old version, and start/stop/recovery procedures | Choose what to carry over | A handoff note without credentials and a recovery procedure exist |
 | 2 | Identify every writer and restart source; prepare shutdown | Approve shutdown while present; take over the maintenance terminal if the agent must stop too | Work agents, Mail, proxies, watchers, GC, and restart sources have stopped |
 | 3 | Preserve the stopped installation and distribute the approved version | Confirm the archive destination and update | The old installation is preserved unchanged; the recovery version/settings are available |
 | 4 | Initialize an explicit separate root, check health, and serve in the foreground | Confirm the endpoint and startup action | A different Mail instance and empty registration namespace, separate from old connections |
 | 5 | Register again, prepare the client, and check provider preparation | Login, instruction changes requiring consent, and Codex hook trust approval | Current reconnect identifies the same new owner; incomplete preparation stops launch |
 | 6 | Find selected old content through the archive CLI; send new Mail or reserve a note before editing it | Confirm selected content | New messages have new IDs/timestamps; the archive state is unchanged |
-| 7 | Acquire new reservations; check messages, notifications, and edits across folders | Decide whether to resume work | Conflicting access to the same file is refused; owner, recipient, and target paths match |
+| 7 | Acquire new reservations, check messages, notifications and edits across folders, then start and recheck persistent bots | Test in Telegram and decide whether to resume work | Conflicting access to the same file is refused. Owner, recipient and target paths match. Telegram, Mail and Reader work for each bot |
 | 8 | On failure, stop and preserve the new side too; recover the old operation by procedure | Decide whether to recover | Old and new sides do not run together; unfinished new work is recorded |
 
+## 0. Hand over control to a separate terminal
+
+- **Operator** opens a separate terminal and hands over to Claude or Codex if a persistent bot is leading the cutover. Use a terminal outside the tmux sessions of the bots and services being stopped.
+- **Agent** gives the separate terminal the verified current connection details, ongoing work, stop and recovery procedures, and the agreed stop criteria. Keep credentials out of the handoff. The bot leading the cutover will lose Mail during shutdown, so direct the remaining steps from the separate terminal.
+- **Verify** that the handoff is open in the separate terminal and the next action and recovery procedure are available while Mail is down.
+- **Recover** from a failed handoff by continuing on the old setup and postponing shutdown.
+
 ## 1–3. Preserve a way back before stopping
+
+### Rehearse, stop and preserve persistent bots
+
+- **Agent** records each Claude Channels or Hermes Telegram bot's old registration, working directory, profile, startup, shutdown and restart manager, plus the version, settings and destination needed for recovery. Record only the reference to the Telegram credential. Before stopping the old setup, rehearse through [startup and acceptance](#start-and-accept-persistent-bots) on the intended release with a separate temporary HOME, a test fresh Mail instance on a free port, and a dedicated test Telegram bot and chat.
+- **Operator** provides the test bot credential through the usual credential store and sends the input in the test chat. Approve the maintenance window and recovery criteria once every bot in scope passes rehearsal.
+- **Agent** stops the bots and their restart sources through the existing service procedures after approval and before stopping old Mail. Check that the old pollers and related processes have exited, then preserve the old version and the settings that will change.
+- **Verify** that each rehearsal has a Telegram, Mail and Reader result, no old poller remains after shutdown, and the saved version and settings have a recovery procedure. Stop if acceptance or shutdown remains unconfirmed.
+- **Recover** from a failed rehearsal by stopping the test setup and continuing on the old setup. Once the old setup has been stopped, follow [step 8](#8-recover-by-procedure-after-a-failure).
 
 ### Explicit dashboard and Cockpit preparation (ordinary service cutover is incomplete)
 
@@ -150,6 +167,19 @@ orrery_context='/absolute/path/returned/as/context_path'
 printf '%s\n' '{}' | "$orrery_python" -m agentstack_mail.fresh_client call-json \
   --context "$orrery_context" --tool reconnect
 ```
+
+### Register and prepare each persistent bot
+
+- **Operator** follows the registration and client preparation above for each bot on the new Mail instance. Select the same bot as in the old setup and approve provider login, hooks or plugins, and use of the credential store as needed. Use the test registration and credential store entry during rehearsal.
+- **Agent** creates a `0600` fresh profile with each bot's own context. Carry over the working directory, model, Telegram allowlist and interactive operation. Follow the product's profile examples for the required references.
+
+  | Provider | Prepare before startup |
+  |---|---|
+  | Claude Channels | Configure the existing Channels plugin and selector in the prepared Claude HOME, then point to the corresponding Channels state. [Claude Channels setup](persistent-agents.en.md#claude-channels-in-fresh-mode) |
+  | Hermes Telegram | Provision the verified TUI with the managed installer. Set the managed manifest, Telegram credential reference and allowlist, and place any needed non-secret settings in the dedicated Hermes HOME. [Hermes Telegram setup](persistent-agents.en.md#fresh-hermes-telegram-interactive) |
+
+- **Verify** the new Mail instance and bot ID with `reconnect`, then run `agentstack-persistent inspect --profile` on each profile as described in the [persistent agent guide](persistent-agents.en.md#claude-channels-in-fresh-mode). Use the verified Python and matching installed launcher. Check that the preserved old settings and new profile are separate.
+- **Recover** from a preparation failure by recording the result and withholding startup. If the old production setup has already stopped, follow [step 8](#8-recover-by-procedure-after-a-failure).
 
 ### Install user-level fresh instructions with the existing setup CLI
 
@@ -279,6 +309,20 @@ The same effective config must show the approved plugin enabled and its bundled 
 
 Resume accepts **only native sessions already recorded by this new client**. It does not automatically attach an old Mail session, another client's session, or a run whose termination is unknown. With matching records, the arguments are `agentstack-resume claude "$orrery_workdir" --session-id <recorded-native-UUID>` (`codex` for Codex), with the same fresh environment variables as above. If termination is unknown, stop and let the operator establish execution state; do not rewrite receipts manually.
 
+### Resolve an unfinished run, then restart normally
+
+Call the shared prepared-context command `agentstack-runtime-client resolve-ended --launch-id <current-run-UUID> --confirm-ended`
+with the same fresh environment and Python as above. Check [end kinds and refusal reasons](persistent-agents.en.md#close-an-unfinished-fresh-run).
+Only after `ok:true`, separately use ordinary launch or persistent run with the same context. Preserve the old run.
+This differs from the old global `operator-json launch-resolve` contract; legacy and Desktop closure are unchanged.
+Old runs without versioned group observations, unavailable observations, live processes or a different identity/generation HOLD or refuse; do not handwrite recovery records.
+
+Ordinary fresh children use the same close operation. Only when the parent explicitly chooses to rerun the original task after reviewing its side effects,
+call `agentstack-runtime-client launch <provider> <original-cwd>` from the same prepared child context.
+Original parent/child, spawn and task checks remain, and the new run receives the original task.
+Keep `exec.json` and the handoff intact. Replaying child-spawn/child-run retains its status/one-execution contract; this is not automatic retry.
+Closure alone claims neither native_ready nor task success. Runs without a session receipt cannot establish a Reader/preview conversation or a resumable session.
+
 ### Automatic children: fresh routing through existing preregister/spawn entries
 
 Cutover requires automatic children through `/delegate`, New Agent and `/api/spawn`. **Limited fixtures cover the common Claude/Codex entries, managed dsh/Hermes/Local, App adapters and screen API wiring. Manually creating another agent is not a substitute completion condition.** Do not cut over until real-provider, real-environment startup/shutdown and attended acceptance are complete.
@@ -286,6 +330,12 @@ Cutover requires automatic children through `/delegate`, New Agent and `/api/spa
 The parent's explicit fresh context prepares a separate numeric ID, credential and context for each child. The same `child-client-name` identifies a preparation retry; only identical arguments return to that same child. Changed name/program/model/task-description or parent is refused. Choose a new slot explicitly for a new child; do not create another name after a communication failure.
 
 This example uses Claude. For Codex, use program `codex` and add `--codex` to spawn. Specify the actual provider model. The child uses the same family's provider HOME already prepared by the operator; it never automatically copies hook approval for a new HOME. Missing instructions, binary or current trust stop before spawn. Native transcripts live in that provider HOME; Mail ownership, task and run/session records remain separate for each child. There is no automatic login/hook approval or real-HOME discovery.
+
+On the first launch in a new Claude provider HOME, a person completes the theme, security notes and workspace trust screens. Reading tasks or supporting files outside the working folder may also require permission. An `accepted` launch does not prove these steps are complete; check the actual screen before waiting for the child's report.
+
+Launching a child from Codex's workspace-write sandbox requires the operator's approval to execute outside the sandbox because it writes the child client area outside the working folder.
+
+Fresh Codex launches add workspace-write network permission by default, matching the existing child launcher. Setting `AGENTSTACK_CODEX_NETWORK` to `0`, `off`, `false` or `no` omits that override and leaves the native config in effect. When network access is disabled, shell connections to Mail are subject to the ordinary sandbox restrictions too. Tool approval still defaults to `on-request`. Codex 0.163.0 loses earlier settings when `-c` options are split across `resume`; the fresh launcher puts all proxy, plugin MCP disablement, skills and other settings after `resume <ID>`.
 
 ```sh
 orrery_child_slot='worker_01'
@@ -398,9 +448,32 @@ Claude notifications use existing hooks; tmux notifications use the existing wat
 
 The fresh Claude SessionStart hook hands over notifications only when `source` is the string `startup`. For resume, clear, compact, or an unknown, missing, or non-string `source`, the hook still checks the client, current launch, and owner as before, but it does not fetch, print, or complete notifications, and it leaves read/ACK unchanged; they stay pending for the regular watcher. Handing context over at SessionStart does not by itself guarantee that a native turn starts. PostToolUse handoff is unchanged. Leaving notifications to the watcher does not guarantee a wake. The watcher delivers only when its existing checks pass, including the pinned pane, process births and ancestry, a screen state of idle or working, and an empty input line; it skips approval screens, unknown states, and pending input.
 
+The known Codex empty placeholder `› Ask Codex to do anything` counts as empty. If a user types the identical text `Ask Codex to do anything`, the capture cannot distinguish it from an empty composer, so a notification may be appended to that input and submitted; this is a known limitation. Unknown placeholders count as pending input. Claude's faint suggestions also count as pending input: the current capture has no styling and cannot distinguish them from a draft. This is a known limitation; suggestion text alone never proves an empty composer. Both process birth recording and comparison use `ps` with `LC_ALL=C`. If a birth recorded under another locale differs, keep the `FRESH_TMUX_TARGET_CHANGED` refusal, confirm normal termination and restart through the regular launcher. Do not rewrite old evidence or reconnect by PID alone.
+
 Notification completion records the stdout/pane handoff operation, not read/ACK, understanding, or task completion. External input and the DB update are not guaranteed to happen exactly once; uncertain outcomes can produce another notification. For a Codex patch affecting multiple files, refusal on a later file can leave an earlier file's lease extended. Editing is still refused, but expiry timestamps are not guaranteed unchanged across the entire patch. Claude MultiEdit/NotebookEdit are currently refused.
 
+### Start and accept persistent bots
+
+- **Agent** confirms the new Mail instance, watcher and interface are available and the old poller for the same Telegram bot has exited. Update the existing service manager's startup command to use `agentstack-persistent run --profile` from the verified release with the new profile, then start it. During rehearsal, run it in a dedicated test tmux foreground pane with the watcher for test Mail. Before requesting a Telegram message, confirm the current run's Channels plugin connection or Hermes `telegram-ready` state.
+- **Operator** sends a short, recognizable ordinary message in the bot's Telegram chat and confirms the reply from that bot. Use the dedicated test chat during rehearsal.
+- **Agent** sends a Mail message with a test identifier and reply destination from another registration on the new instance while the bot has an empty composer and is idle. Confirm that the regular watcher wakes the bot and that a reply with the same identifier returns to the new instance. Open the bot's Reader with the operator and check that this conversation shows the Telegram input and reply just exchanged.
+- **Verify** one Telegram round trip, one Mail round trip and the Reader conversation for every bot. A running process or a ready poller alone is insufficient. These one-time checks confirm that users can still exchange and read messages after changing the registration and launch path.
+- **Recover** from any failed check before proceeding to the next bot or resuming use. Stop the test setup during rehearsal. During cutover, follow [step 8](#8-recover-by-procedure-after-a-failure).
+
+| Once | At each normal startup |
+|---|---|
+| Prepare the new registration and profile, then replace the existing startup configuration. Verify Telegram, Mail and Reader during rehearsal and after cutover | The existing manager starts the bot with the same registration and profile. The operator has no additional steps |
+
 ## 8. Recover by procedure after a failure
+
+### Restore persistent bots
+
+- **Operator** uses the separate maintenance terminal to confirm which steps completed and decide whether to restore the old setup.
+- **Agent** stops each running new bot's restart source. If its launcher is still running, send SIGTERM and wait. Confirm the owned processes and poller have exited for each recorded startup entry. If termination is uncertain, report the reason and keep the old poller stopped. See [how to handle unfinished persistent runs](persistent-agents.en.md#close-an-unfinished-fresh-run). Follow the shared recovery procedure below to preserve the new setup and restore old Mail and related services, then relaunch each bot through its original manager with the preserved version and settings.
+- **Verify** exactly one poller per Telegram bot and Mail send/receive as the old registration. Recheck Telegram, Mail and Reader, comparing Reader with its state before cutover.
+- **Recover** from a failed old-bot restart by stopping its restart source and preserving the old and new records. Keep directing recovery from the separate terminal and resume when the state is confirmed.
+
+### Restore shared services and saved data
 
 Use the service management procedures recorded before cutover to stop the new providers, proxies, Mail, watchers, and restart sources. **Preserve the entire new root too; do not delete it.** Only after the operator chooses recovery, follow the saved procedure using the old version/settings/installation. Keep the archive unchanged and use a separate recovery destination rather than making the read-only archive writable. Stop if the exact destination or startup commands are missing.
 
@@ -431,3 +504,5 @@ fi
 Expect no `Hook failed` and **exactly one `session.json` for this run**. No result, multiple results or a different run's record is unconfirmed: stop rather than substituting an earlier success. Together these observations confirm that the approved hook path using the selected Python executed and recorded the session. Python import checks and pre-launch read-only `hooks/list` do not replace this real execution check. Verify MCP identity through `runtime_status` and ordinary tool approval separately. Stop on `FRESH_CODEX_PYTHON_UNAVAILABLE` (missing/invalid Python pin), `FRESH_CODEX_ENV_UNAVAILABLE` (other pins, nonce or runtime inconsistency), `FRESH_CODEX_GUARD_UNAVAILABLE` (guard execution/import failure), or `CODEX_HOOK_CONFIGURE_REQUIRED` (payload/plan/trust mismatch). Do not fall back to PATH's python3 or a legacy route. An exit-time `FRESH_PRIVATE_FILE_UNAVAILABLE` also requires investigating the missing record before proceeding with acceptance.
 
 Reactivation and App foregrounding are outside this cutover scope. Do not report overall completion until real OS managers/Finder GUI, real provider/App/login/trust/live-install acceptance, support for the actual working paths, final CI and an attended cutover are confirmed. Private Mac checks do not establish acceptance for untested environments such as WSL.
+
+For the fork extension that reads send evidence without replay, see [read-only message receipts](fresh-message-receipts.en.md). A not_observed result is not permission to resend.
