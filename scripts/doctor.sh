@@ -952,6 +952,44 @@ if tmux info >/dev/null 2>&1; then
   fi
 fi
 
+# A tmux server can keep a removed worktree as its cwd, even when a
+# subsequent new-session supplies a valid -c. Inspect only; never stop a
+# server or session from doctor. Paths may be unavailable for other reasons
+# (permissions, a concurrent rename), so do not assert they were deleted.
+report_tmux_stale_cwd() {
+  local panes pane cwd pid server_cwd lsof_record
+  if ! panes="$(tmux list-panes -a -F '#{pane_id}' 2>/dev/null)"; then
+    echo "warn: tmux pane working directories could not be inspected" >&2
+    return 0
+  fi
+  while IFS= read -r pane; do
+    [[ "$pane" =~ ^%[0-9]+$ ]] || continue
+    if ! cwd="$(tmux display-message -p -t "$pane" '#{pane_current_path}' 2>/dev/null)"; then
+      continue  # pane may have exited during inspection
+    fi
+    if [[ "$cwd" == /* && ! -d "$cwd" ]]; then
+      printf 'warn: tmux pane %s working directory unavailable: %q\n' "$pane" "$cwd" >&2
+    fi
+  done <<< "$panes"
+
+  # lsof is optional, and a failed observation is not evidence of deletion.
+  if command -v lsof >/dev/null 2>&1 &&
+     pid="$(tmux display-message -p '#{pid}' 2>/dev/null)" &&
+     [[ "$pid" =~ ^[0-9]+$ ]] &&
+     lsof_record="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null)"; then
+    while IFS= read -r server_cwd; do
+      if [[ "$server_cwd" == n/* && ! -d "${server_cwd#n}" ]]; then
+        printf 'warn: tmux server working directory unavailable: %q\n' "${server_cwd#n}" >&2
+        echo "      Inspect the affected sessions before starting new agents; doctor does not restart tmux." >&2
+      fi
+    done <<< "$lsof_record"
+  fi
+}
+
+if tmux info >/dev/null 2>&1; then
+  report_tmux_stale_cwd
+fi
+
 # --- WSL anchor (tests extract from here to the end marker) ---
 # Under WSL the dashboard keeps the distro running while agents work and lets
 # it stop by itself afterwards (dashboard/wsl_anchor.py). Doctor shows what it
