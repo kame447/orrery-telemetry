@@ -925,10 +925,9 @@ def test_runtime_fixture_inventory_failure_does_not_skip_other_cleanup(tmp_path,
     assert cleaned == [(harness, home)]
 
 
-def _periodic_mail_fixture(tmp_path, monkeypatch, module):
+def _periodic_mail_fixture(tmp_path, monkeypatch, module, *, label="org.agentstack.mail"):
     import plistlib
 
-    label = "org.agentstack.mail"
     agents = tmp_path / "LaunchAgents"
     agents.mkdir()
     (agents / f"{label}.plist").write_bytes(plistlib.dumps({
@@ -967,6 +966,30 @@ def test_periodic_timer_exit_is_not_mail_outage(tmp_path, monkeypatch):
     assert watcher.disturbed == {}
     loaded[label] = False
     _sample_once(watcher)
+    assert "timer unloaded" in watcher.disturbed[label]
+
+
+@pytest.mark.parametrize("prefix", ["org.agentstack.qa", "com.example.orrery"])
+def test_periodic_timer_is_discovered_from_the_saved_prefix(tmp_path, monkeypatch, prefix):
+    module = _load_conftest()
+    label, jobs, loaded, _ = _periodic_mail_fixture(
+        tmp_path, monkeypatch, module, label=f"{prefix}.mail",
+    )
+    service = f"{prefix}.mail-service"
+    jobs[service] = 456
+    (module._REAL_HOME / ".agentstack" / "env.sh").write_text(
+        f"export AGENTSTACK_LABEL_PREFIX='{prefix}'\n"
+        f"export AGENTSTACK_MAIL_LAUNCHD_LABEL='{service}'\n",
+        encoding="utf-8",
+    )
+    watcher = module._Watcher(("org.agentstack.mail", "org.orrery.mail"))
+    assert label in watcher.periodic
+
+    loaded[label] = False
+    _sample_once(watcher)
+    loaded[label] = True
+    _sample_once(watcher)
+    assert set(watcher.disturbed) == {label}
     assert "timer unloaded" in watcher.disturbed[label]
 
 

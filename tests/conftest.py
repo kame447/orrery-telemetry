@@ -401,6 +401,7 @@ MOBILE_RELAY_LABEL = "org.agentstack.mobile-relay"
 # Only this project's jobs. Other apps, and a person switching Settings -> Phone
 # on during a long run, change launchd too; only a disappearance is a test's doing.
 ORRERY_LABEL = re.compile(r"org\.(agentstack|orrery)\.[A-Za-z0-9._-]+")
+SAFE_LAUNCHD_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _orrery_plists() -> frozenset[str] | str:
@@ -431,7 +432,7 @@ def _loaded(label: str) -> bool | str:
 def _real_mail_settings(env_file: Path) -> dict[str, str]:
     """Read only literal assignments; never source the operator's shell file."""
     wanted = {
-        "AGENTSTACK_MCP_URL", "AGENTSTACK_MAIL_AUTOSTART_LABEL",
+        "AGENTSTACK_MCP_URL", "AGENTSTACK_LABEL_PREFIX", "AGENTSTACK_MAIL_AUTOSTART_LABEL",
         "AGENTSTACK_MAIL_LAUNCHD_LABEL",
     }
     settings = {}
@@ -469,7 +470,7 @@ def _mail_listener_ports(settings: dict[str, str]) -> tuple[int, ...]:
 
 def _periodic_job(label: str) -> bool:
     """A launchd timer is allowed to exit between invocations, not unload."""
-    if REAL_LAUNCH_AGENTS is None or not ORRERY_LABEL.fullmatch(label):
+    if REAL_LAUNCH_AGENTS is None or not SAFE_LAUNCHD_LABEL.fullmatch(label):
         return False
     try:
         with (Path(REAL_LAUNCH_AGENTS) / f"{label}.plist").open("rb") as stream:
@@ -518,11 +519,16 @@ class _Watcher(threading.Thread):
     def __init__(self, labels: tuple[str, ...]) -> None:
         super().__init__(daemon=True)
         settings = _real_mail_settings(_REAL_HOME / ".agentstack" / "env.sh")
-        self.labels = tuple(dict.fromkeys(
-            (*labels, *(settings[key] for key in (
+        configured_labels = [
+            settings[key] for key in (
                 "AGENTSTACK_MAIL_AUTOSTART_LABEL", "AGENTSTACK_MAIL_LAUNCHD_LABEL",
-            ) if ORRERY_LABEL.fullmatch(settings.get(key, ""))))
-        ))
+            ) if ORRERY_LABEL.fullmatch(settings.get(key, ""))
+        ]
+        # The installer persists the prefix and registers its timer as <prefix>.mail.
+        prefix = settings.get("AGENTSTACK_LABEL_PREFIX", "")
+        if SAFE_LAUNCHD_LABEL.fullmatch(prefix):
+            configured_labels.append(f"{prefix}.mail")
+        self.labels = tuple(dict.fromkeys((*labels, *configured_labels)))
         self.stop = threading.Event()
         self.periodic = {label for label in self.labels if _periodic_job(label)}
         self.baseline = {
