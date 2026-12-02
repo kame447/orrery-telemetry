@@ -326,7 +326,7 @@ The product assembles Codex child startup flags directly. For parented starts an
 
 Every Codex the product launches (children, dashboard resume, `agent-start-codex`, the Windows launcher) gets `-c check_for_update_on_startup=false`. Codex's startup update screen defaults to `npm install -g @openai/codex`, and an unattended child has nobody to decline it; if the child is stopped mid-install, the machine's `codex` is left with neither the old nor the new version usable (#60). Update Codex yourself, for example with `npm install -g @openai/codex@latest`.
 
-The doctor checks the user-global Claude managed block; project-scoped diagnostics (such as matching registered worktrees) use the configured project key, not the repository from which doctor was invoked. The diagnostic output identifies this distinction.
+`agentstack-doctor` checks the managed Claude block in the user configuration at `$CLAUDE_CONFIG_DIR/CLAUDE.md` (default `~/.claude/CLAUDE.md`). It also looks for old blocks in `CLAUDE.md` for the configured and legacy projects and in `CLAUDE.md` and `AGENTS.md` in the invocation directory and its ancestors. Worktree registration checks use the configured `AGENTSTACK_PROJECT_KEY` after loading the installed `env.sh`.
 
 To move the worktree root, run the installer with an environment value such as `AGENTSTACK_WORKTREE_ROOT=/srv/agent-worktrees ./scripts/install.sh ...`. Relative paths are rejected. The launcher continues to reject paths containing `Syncthing` or `Obsidian`. The old `/tmp/cc-worktrees` default is neither moved nor deleted; only new spawns use the persistent root. `agentstack-doctor` reports directories under the current root that are neither live nor actively registered, but leaves removal to the operator.
 

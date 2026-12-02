@@ -145,7 +145,7 @@ def test_doctor_scope_note_distinguishes_global_and_configured_project(tmp_path)
     project.mkdir()
     invocation.mkdir()
     for scope, key, expected in (
-        ("global", str(project), "configured project key, not the invocation repository"),
+        ("global", str(project), "worktree registration checks use the configured project key (AGENTSTACK_PROJECT_KEY)"),
         ("global", "", "no configured project key"),
         ("project", str(project), "legacy project scope requires migration"),
         ("both", str(project), "legacy project scope requires migration"),
@@ -164,7 +164,8 @@ def test_doctor_scope_note_distinguishes_global_and_configured_project(tmp_path)
         )
         assert expected in result.stdout
         if scope == "global":
-            assert "user-global, not repository-local" in result.stdout
+            assert "Claude managed block is checked in the user configuration" in result.stdout
+            assert "$CLAUDE_CONFIG_DIR/CLAUDE.md, default ~/.claude/CLAUDE.md" in result.stdout
         assert str(project) not in result.stdout
         assert str(invocation) not in result.stdout
         assert not result.stderr

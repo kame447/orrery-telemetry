@@ -354,7 +354,7 @@ Codex child の起動フラグは製品が直接組み立てます。親付き�
 
 製品が起動する Codex（child・dashboard の再開・`agent-start-codex`・Windows の launcher）には、`-c check_for_update_on_startup=false` を必ず付けます。Codex の起動時の更新案内は既定の選択が `npm install -g @openai/codex` で、無人の child では断る人がいません。更新の途中で child が止められると、機体の `codex` が旧版も新版も使えない状態で残ります（#60）。Codex の更新は `npm install -g @openai/codex@latest` などで利用者が行ってください。
 
-診断の対象は呼び出し元 repository ではありません。Claude の managed block は利用者単位の設定を確認し、project に依存する診断（worktree の登録照合など）は設定済み project key を使用します。doctor はこの区別を表示します。
+`agentstack-doctor` は、Claude の managed block を利用者設定の `$CLAUDE_CONFIG_DIR/CLAUDE.md`（既定は `~/.claude/CLAUDE.md`）で確認します。旧ブロックの移行候補は、設定済み project と旧 project の `CLAUDE.md`、および呼び出し元ディレクトリとその上位ディレクトリの `CLAUDE.md`・`AGENTS.md` から探します。worktree の登録照合には、インストール先の `env.sh` を読み込んだ後の `AGENTSTACK_PROJECT_KEY` を使います。
 
 worktree root を変える場合は、たとえば `AGENTSTACK_WORKTREE_ROOT=/srv/agent-worktrees ./scripts/install.sh ...` として installer に渡します。相対 path は受け付けません。`Syncthing` / `Obsidian` を含む path は launcher が引き続き拒否します。旧既定の `/tmp/cc-worktrees` は移動も削除もせず、新規 spawn だけが永続 root を使います。`agentstack-doctor` は現在の root のうち live でも active registration でもない directory を報告しますが、削除は operator に任せます。
 

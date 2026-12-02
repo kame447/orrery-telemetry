@@ -764,14 +764,17 @@ CLAUDE_SCOPE="${AGENTSTACK_CLAUDE_MD_SCOPE:-global}"
 
 report_diagnostic_scope() {
   if [[ "$CLAUDE_SCOPE" == global ]]; then
-    echo "note: Claude CLAUDE.md check is user-global, not repository-local"
+    echo 'note: Claude managed block is checked in the user configuration'
+    echo '      ($CLAUDE_CONFIG_DIR/CLAUDE.md, default ~/.claude/CLAUDE.md)'
+    echo 'note: Claude migration checks look for old blocks in CLAUDE.md for the configured and legacy projects'
+    echo '      and in CLAUDE.md and AGENTS.md in the invocation directory and its ancestors'
   elif [[ "$CLAUDE_SCOPE" == project || "$CLAUDE_SCOPE" == both ]]; then
     echo "note: Claude CLAUDE.md check requires user-global scope; legacy project scope requires migration"
   else
     echo "note: unsupported Claude CLAUDE.md scope; the managed-block check requires user-global scope"
   fi
   if [[ -n "$PROJECT_KEY" ]]; then
-    echo "note: project-scoped diagnostics use the configured project key, not the invocation repository"
+    echo "note: worktree registration checks use the configured project key (AGENTSTACK_PROJECT_KEY)"
   else
     echo "note: no configured project key; project-scoped diagnostics may be unavailable"
   fi
