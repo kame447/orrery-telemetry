@@ -121,8 +121,28 @@ def test_proxy_schema_injects_owner_and_has_no_bootstrap_side_effects(launch):
     output=io.StringIO();delivery.proxy(source,output)
     result=json.loads(output.getvalue())['result']['tools']
     names={x['name'] for x in result}
-    assert len(names)==27 and 'bind_window_identity' not in names and 'runtime_status' in names
+    assert len(names)==28 and 'bind_window_identity' not in names and 'runtime_status' in names and 'show_files' in names
     assert all('registration_token' not in x['inputSchema']['properties'] for x in result)
+
+def test_proxy_show_files_needs_bootstrap_and_never_calls_upstream(launch, monkeypatch, tmp_path):
+    import io
+    client,delivery,row=launch
+    calls=[]
+    monkeypatch.setattr(delivery.client,'call',lambda name,args:calls.append(name) or {})
+    monkeypatch.setattr(delivery,'process_binding',lambda session_id=None:{'launch_id':'fixture'})
+    monkeypatch.setenv('AGENTSTACK_LAUNCH_ID','fixture')
+    (tmp_path/'report.md').write_text('# private body\n')
+    show=lambda n,paths:{'id':n,'method':'tools/call','params':{'name':'show_files','arguments':{'paths':paths}}}
+    lines=[show(1,['report.md']),{'id':2,'method':'tools/call','params':{'name':'bootstrap','arguments':{'session_id':'s'}}},
+           show(3,[str(tmp_path/'report.md'),'report.md'])]
+    output=io.StringIO();delivery.proxy(io.StringIO(''.join(json.dumps(x)+'\n' for x in lines)),output)
+    replies=[json.loads(x) for x in output.getvalue().splitlines()]
+    assert replies[0]['error']['message']=='BOOTSTRAP_REQUIRED'
+    value=json.loads(replies[2]['result']['content'][0]['text'])
+    assert value['present']==[str(tmp_path/'report.md')]
+    assert value['files'][1]=={'path':'report.md','checked':False}
+    assert 'private body' not in output.getvalue()
+    assert calls==[]
 
 @pytest.mark.parametrize('relation', ['ancestor', 'descendant'])
 def test_consumer_rejects_different_server_isolation_before_output(server, relation):
@@ -328,11 +348,12 @@ def test_codex_launch_reads_approved_fixed_plan_without_approving(server,monkeyp
     hooks={'hooks':{'SessionStart':[]}}
     (plugin/'hooks/hooks.json').write_text(json.dumps(hooks));(plugin/'hooks/hooks.json').chmod(0o600)
     trust=delivery.plugin_helpers()[0]
+    hook_hash='sha256:'+'a'*64
     plan={'schema_version':1,'approved':True,'enable_hooks':True,'shared_codex_home':str(home),
         'cwd':str(client.isolation),'plugin_id':'agentstack-codex-app@agentstack-global','plugin_root':str(plugin),'payload_digest':trust['payload_digest'](plugin),
-        'declared_hooks':hooks,'hooks':[{'key':'fixture-key','currentHash':'sha256:fixture'}]}
+        'declared_hooks':hooks,'hooks':[{'key':'fixture-key','currentHash':hook_hash}]}
     api['atomic_json'](home/'hook-plan.json',plan)
-    (home/'config.toml').write_text('[plugins."agentstack-codex-app@agentstack-global"]\nenabled = true\n[hooks.state."fixture-key"]\nenabled = true\ntrusted_hash = "sha256:fixture"\n')
+    (home/'config.toml').write_text('[plugins."agentstack-codex-app@agentstack-global"]\nenabled = true\n[hooks.state."fixture-key"]\nenabled = true\ntrusted_hash = "'+hook_hash+'"\n')
     (home/'config.toml').chmod(0o600)
     assert delivery.codex_trust()==plan
     row=delivery.prepare_launch('codex',cwd=client.isolation)
@@ -596,6 +617,28 @@ def test_child_tool_selection_uses_existing_policy_and_fixed_provider_home(serve
     child.write_output(child.outputs['child'],state,'child')
     servers,_,_=delivery.child_tool_plan('claude',home,str(child.isolation))
     assert servers=={'fixture-server':definition}
+
+
+def test_codex_child_only_enables_chrome_extension_when_selected(server):
+    parent=context(server,'chrome-parent',window=False)
+    prepared=parent.prepare_child({'child_client_name':'chrome-child','name':'ChromeChild',
+        'program':'codex','model':'fixture','task_description':'fixture','prepare_only':True})
+    child=api['RuntimeClient'](Path(prepared['client_config']))
+    delivery=api['runtime_delivery'](child)
+    home=delivery.directory(child.runtime_dir/'provider-home/codex')
+    config=home/'config.toml'
+    source='[plugins."chrome@openai-bundled"]\nenabled=true\n[plugins."browser@openai-bundled"]\nenabled=true\n'
+    api['atomic_bytes'](config,source.encode())
+    _, flags, _ = delivery.child_tool_plan('codex',home,str(child.isolation))
+    assert flags == ['-c', 'plugins."chrome@openai-bundled".enabled=false']
+
+    state=api['read_json'](child.outputs['child'])
+    state['tools_selection']={'base':'default','tools':{'chrome_extension':True}}
+    child.write_output(child.outputs['child'],state,'child')
+    _, flags, prompt = delivery.child_tool_plan('codex',home,str(child.isolation))
+    assert flags == ['-c', 'plugins."chrome@openai-bundled".enabled=true']
+    assert 'Chrome extension plugin' in prompt
+    assert config.read_text() == source
 
 
 def test_mail_task_replay_uses_single_parent_intent_and_never_embeds_body(server,monkeypatch):

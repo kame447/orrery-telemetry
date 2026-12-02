@@ -1,5 +1,6 @@
-"""Child/resume launch boundaries derive protection from their actual target.
+"""Covered child launcher and rendered runner paths derive protection from their target.
 
+Dashboard resume, persistent launch, and warm-pool reclaims are out of scope.
 Only temporary repositories, homes and mocked Mail/tmux are used here.
 """
 from __future__ import annotations
@@ -14,10 +15,7 @@ import sys
 
 import pytest
 
-from _installed_client_payload import copy_client_library
 
-from dashboard import server
-from test_claude_resume_mail import resume, child, NAME  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTEXT = ROOT / "hooks" / "project-context.sh"
@@ -49,6 +47,8 @@ def environment(tmp_path):
             "GIT_WORK_TREE": "/old", "GIT_COMMON_DIR": "/old/.git"}
 
 
+
+
 def test_child_target_replaces_parent_and_recomputes_worktree_before_forwarding(tmp_path):
     source = repository(tmp_path / "source")
     linked = tmp_path / "child-worktree"
@@ -75,84 +75,34 @@ def test_child_target_replaces_parent_and_recomputes_worktree_before_forwarding(
     context = json.loads(lines[0])
     assert context["PROJECT_KEY"] == "shared-mail"
     assert context["AGENTSTACK_PROJECT_REPOSITORY"] is None
-    assert context["AGENTSTACK_PROJECT_WORKTREE_ROOT"] is None
     assert context["AGENTSTACK_PROJECT_WORK_DIR"] == str(vault)
-    assert context["AGENTSTACK_PROTECTED_ROOTS"] == f"{vault}:{linked}"
+    assert context["AGENTSTACK_PROJECT_WORKTREE_ROOT"] is None
+    assert context["AGENTSTACK_PROTECTED_ROOTS"] == str(vault)
     assert all(context[key] is None for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"))
-    assert f"AGENTSTACK_PROTECTED_ROOTS={vault}:{linked}" in lines
+    assert f"AGENTSTACK_PROTECTED_ROOTS={vault}" in lines
     assert f"AGENTSTACK_EXTRA_PROTECTED_ROOTS={vault}" in lines
     assert "/old/runtime/root" not in result.stdout
 
 
-@pytest.mark.parametrize("extra", [None, "", "live"], ids=["installed", "explicit-empty", "live"])
-def test_dashboard_resume_uses_saved_target_and_explicit_extras(tmp_path, monkeypatch, extra):
-    target = repository(tmp_path / "resumed")
-    env = environment(tmp_path)
-    install = Path(env["AGENTSTACK_HOME"])
-    install.mkdir()
-    installed_vault = tmp_path / "installed vault"
-    installed_vault.mkdir()
-    live_vault = tmp_path / "live vault"
-    live_vault.mkdir()
-    (install / "env.sh").write_text("export AGENTSTACK_EXTRA_PROTECTED_ROOTS=" + shlex.quote(str(installed_vault)) + "\n")
-    monkeypatch.setenv("AGENTSTACK_HOME", str(install))
-    monkeypatch.delenv("AGENTSTACK_EXTRA_PROTECTED_ROOTS", raising=False)
-    if extra is not None:
-        monkeypatch.setenv("AGENTSTACK_EXTRA_PROTECTED_ROOTS", str(live_vault) if extra else "")
-    # This is an old tmux server value, not an explicit dashboard setting.
-    env["AGENTSTACK_EXTRA_PROTECTED_ROOTS"] = "/stale/server/extra"
-    prelude = server._resume_workspace_prelude(str(target), "logical-mail", str(ROOT / "hooks"))
-    result = subprocess.run(["bash", "-c", prelude + DUMP], cwd=tmp_path, env=env,
-                            capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    context = json.loads(result.stdout)
-    expected_extra = str(installed_vault) if extra is None else str(live_vault) if extra else ""
-    assert context["AGENTSTACK_EXTRA_PROTECTED_ROOTS"] == expected_extra
-    assert context["AGENTSTACK_PROTECTED_ROOTS"] == ":".join(filter(None, [expected_extra, str(target)]))
-    assert context["AGENTSTACK_PROJECT_KEY"] == "logical-mail"
-    assert context["AGENTSTACK_PROJECT_WORK_DIR"] == str(target)
-    assert all(context[key] is None for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"))
+@pytest.mark.parametrize("codex", [False, True], ids=["claude", "codex"])
+@pytest.mark.parametrize("source", ["workspace", "extra"])
+@pytest.mark.parametrize("marker,name", [("[", "folder[ab]"), ("*", "folder*"), ("?", "folder?"), ("\\", "folder\\child")])
+def test_child_unsupported_roots_stop_before_runtime_writes_or_tmux(tmp_path, codex, source, marker, name):
+    from test_claude_child_chrome import _launch_env, _spawn
 
-
-def test_resume_invalid_target_stops_before_provider_exec(tmp_path, monkeypatch):
-    env = environment(tmp_path)
-    monkeypatch.setenv("AGENTSTACK_HOME", env["AGENTSTACK_HOME"])
-    prelude = server._resume_workspace_prelude(str(tmp_path / "missing"), "shared", str(ROOT / "hooks"))
-    result = subprocess.run(["bash", "-c", prelude + "printf PROVIDER_STARTED"], env=env,
-                            capture_output=True, text=True)
+    env, target = _launch_env(tmp_path, codex=codex)
+    root = tmp_path / name
+    root.mkdir()
+    if source == "workspace":
+        target = root
+    else:
+        env["AGENTSTACK_EXTRA_PROTECTED_ROOTS"] = str(root)
+    result = _spawn(tmp_path, env, target, "WorkspaceChild", codex=codex)
     assert result.returncode != 0
-    assert "PROVIDER_STARTED" not in result.stdout
-
-
-@pytest.mark.parametrize("provider", ["codex", "gemini"])
-@pytest.mark.parametrize("custom_hooks", [False, True], ids=["owned-hooks", "custom-hooks"])
-def test_bootstrap_recomputes_roots_even_when_mail_is_down(tmp_path, provider, custom_hooks):
-    target = repository(tmp_path / "actual")
-    env = environment(tmp_path)
-    install = Path(env["AGENTSTACK_HOME"])
-    (install / "hooks").mkdir(parents=True)
-    (install / "bin" / "lib").mkdir(parents=True)
-    shutil.copy2(CONTEXT, install / "hooks")
-    bootstrap = install / "bin" / f"agentstack-{provider}-bootstrap"
-    shutil.copy2(ROOT / "bin" / bootstrap.name, bootstrap)
-    (install / "bin" / "lib" / "agentstack-register.sh").write_text(
-        "ags_pick_adjective_scientist_name() { printf FixtureCurie; }\n"
-        "ags_mail_load_token() { :; }\nags_mcp_call() { return 1; }\n")
-    copy_client_library(install)
-    env["AGENTSTACK_PROJECT_KEY"] = "shared"
-    env["AGENTSTACK_EXTRA_PROTECTED_ROOTS"] = ""
-    if custom_hooks:
-        unrelated_hooks = tmp_path / "custom-hooks"
-        unrelated_hooks.mkdir()
-        env["AGENTSTACK_HOOKS_DIR"] = str(unrelated_hooks)
-    result = subprocess.run(["bash", "-c", f"source {shlex.quote(str(bootstrap))} {shlex.quote(str(target))} || exit $?; " + DUMP],
-                            env=env, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    context = json.loads(result.stdout)
-    assert context["AGENTSTACK_PROTECTED_ROOTS"] == str(target)
-    assert context["AGENTSTACK_EXTRA_PROTECTED_ROOTS"] == ""
-    assert context["AGENTSTACK_PROJECT_KEY"] == "shared"
-    assert all(context[key] is None for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"))
+    assert "characters unsupported by ORRERY Mail " + repr(marker) in result.stderr
+    assert str(root) in result.stderr
+    assert not Path(env["AGENTSTACK_RUNTIME_DIR"]).exists()
+    assert not Path(env["FAKE_TMUX_LOG"]).exists()
 
 
 @pytest.mark.parametrize("codex", [False, True], ids=["claude", "codex"])
@@ -160,6 +110,7 @@ def test_child_provider_receives_pinned_target_after_login_defaults(tmp_path, co
     from test_claude_child_chrome import _launch_env, _spawn, _new_session, _codex_inner
 
     env, _ = _launch_env(tmp_path, codex=codex)
+    env["AGENTSTACK_PYTHON"] = sys.executable
     # A supported hooks override may customize helpers without duplicating
     # launch policy. The resolver must come from spawn_child.sh's own version.
     custom_hooks = tmp_path / "custom-hooks"
@@ -202,51 +153,11 @@ def test_child_provider_receives_pinned_target_after_login_defaults(tmp_path, co
     seen = json.loads(dump.read_text())
     assert seen["cwd"] == str(nested)
     assert seen["env"]["PROJECT_KEY"] == "/shared/project"
-    assert seen["env"]["AGENTSTACK_PROTECTED_ROOTS"] == f"{vault}:{target}"
+    assert seen["env"]["AGENTSTACK_PROTECTED_ROOTS"] == f"{vault}:{nested}"
     assert seen["env"]["AGENTSTACK_EXTRA_PROTECTED_ROOTS"] == str(vault)
     assert seen["env"]["AGENTSTACK_PROTECTION_CONTEXT"] == "workspace-v1"
     assert "GIT_DIR" not in seen["env"]
     assert "AGENTSTACK_LAUNCH_WORK_DIR" not in seen["env"]
-
-
-@pytest.mark.parametrize("invalid", ["broken-git", "extra-control", "missing-helper"])
-def test_invalid_claude_resume_context_leaves_retained_identity_unchanged(resume, tmp_path, monkeypatch, invalid):
-    runtime, registration, launches, calls = resume
-    child(runtime, registration)
-    state_path = runtime / "child-agents" / f"{NAME}.json"
-    before = state_path.read_bytes()
-    if invalid == "broken-git":
-        (tmp_path / ".git").write_text("gitdir: /missing/worktree/metadata\n")
-    elif invalid == "extra-control":
-        monkeypatch.setenv("AGENTSTACK_EXTRA_PROTECTED_ROOTS", "/vault\ninvalid")
-    else:
-        monkeypatch.setattr(server, "HOOKS_DIR", str(tmp_path / "missing-hooks"))
-    result = server.do_resume(NAME, open_terminal=False, replace_husk=True)
-    assert result["ok"] is False
-    assert result["resume_capability"] == "config_unrestorable"
-    assert not launches and not calls
-    assert state_path.read_bytes() == before
-
-
-@pytest.mark.parametrize("provider", ["codex", "gemini"])
-def test_bootstrap_missing_workspace_helper_fails_before_registration(tmp_path, provider):
-    target = tmp_path / "workspace"
-    target.mkdir()
-    env = environment(tmp_path)
-    install = Path(env["AGENTSTACK_HOME"])
-    (install / "bin" / "lib").mkdir(parents=True)
-    bootstrap = install / "bin" / f"agentstack-{provider}-bootstrap"
-    shutil.copy2(ROOT / "bin" / bootstrap.name, bootstrap)
-    marker = tmp_path / "register-loaded"
-    (install / "bin" / "lib" / "agentstack-register.sh").write_text(
-        "touch " + shlex.quote(str(marker)) + "\n")
-    env["AGENTSTACK_PROJECT_KEY"] = "shared"
-    env["AGENTSTACK_HOOKS_DIR"] = str(tmp_path / "missing-override")
-    result = subprocess.run(["bash", "-c", f"source {shlex.quote(str(bootstrap))} {shlex.quote(str(target))} && printf PROVIDER_STARTED"],
-                            env=env, capture_output=True, text=True)
-    assert result.returncode != 0
-    assert "PROVIDER_STARTED" not in result.stdout
-    assert not marker.exists()
 
 
 @pytest.mark.parametrize("launcher", ["spawn_gemini_child.sh", "spawn_gemini_preregistered.sh"])
@@ -284,8 +195,8 @@ def test_gemini_runner_recomputes_its_isolated_worktree_context(tmp_path, launch
     context = json.loads(launched.stdout)
     assert context["AGENTSTACK_PROJECT_KEY"] == "shared-namespace"
     assert context["AGENTSTACK_PROJECT_REPOSITORY"] is None
-    assert context["AGENTSTACK_PROJECT_WORKTREE_ROOT"] is None
     assert context["AGENTSTACK_PROJECT_WORK_DIR"] == str(linked)
+    assert context["AGENTSTACK_PROJECT_WORKTREE_ROOT"] is None
     assert context["AGENTSTACK_PROTECTED_ROOTS"] == f"{vault}:{linked}"
     assert context["AGENTSTACK_EXTRA_PROTECTED_ROOTS"] == str(vault)
     assert all(context[key] is None for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"))

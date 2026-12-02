@@ -26,6 +26,12 @@ _REAL_RUN = subprocess.run
 _REAL_POPEN = subprocess.Popen
 
 
+@pytest.fixture(autouse=True)
+def _no_live_gemini_catalog(monkeypatch):
+    # Existing launch tests use static fixtures, never the developer's live agy CLI.
+    monkeypatch.setattr(gemini_runtime, "_discover_models", lambda: ())
+
+
 def _git(*args: str, cwd: pathlib.Path) -> str:
     result = _REAL_RUN(
         ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
@@ -229,6 +235,8 @@ def test_spawn_catalog_exposes_gemini_provider(monkeypatch):
         "models": ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"],
         "default_model": "gemini-3.8-flash-high",
         "efforts": ["low", "medium", "high"],
+        "model_efforts": {model: ["low", "medium", "high"] for model in (
+            "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low")},
         "effort_default": "",
         "provider_key": "google",
         "capabilities": {
@@ -243,6 +251,29 @@ def test_spawn_catalog_exposes_gemini_provider(monkeypatch):
             "resources_required": True,
         },
     }
+
+
+def test_argon_from_cli_uses_selected_effort_in_launch(gemini_env, monkeypatch):
+    monkeypatch.setattr(gemini_runtime, "_discover_models", lambda: (
+        "gemini-4-argon-medium", "gemini-4-argon-high", "gemini-4-argon-low"))
+    model_list, error = gemini_runtime._gemini_models(server)
+    assert error == "" and "gemini-4-argon-medium" in model_list
+    result = server.do_spawn(_gemini_payload(
+        gemini_env, model="gemini-4-argon-medium", effort="high", dry_run=True))
+    assert result["ok"] is True
+    assert result["model"] == "gemini-4-argon-high"
+    assert result["argv"][result["argv"].index("--model") + 1] == "gemini-4-argon-high"
+
+
+def test_formal_gemini_model_does_not_depend_on_discovery(gemini_env, monkeypatch):
+    def unavailable():
+        pytest.fail("spawn should not probe agy models")
+
+    monkeypatch.setattr(gemini_runtime, "_discover_models", unavailable)
+    result = server.do_spawn(_gemini_payload(
+        gemini_env, model="gemini-future-99-high", effort="high", dry_run=True))
+    assert result["ok"] is True
+    assert result["model"] == "gemini-future-99-high"
 
 
 def test_spawn_catalog_honors_gemini_model_override(monkeypatch):
@@ -322,10 +353,10 @@ def test_gemini_spawn_rejects_standalone_and_invalid_engine_options(tmp_path):
     assert server.do_spawn({**common, "standalone": "yes"}) == {
         "ok": False, "error": "standalone must be boolean",
     }
-    bad_model = server.do_spawn({**common, "model": "gemini-not-allowed", "effort": "high"})
-    assert bad_model["error"] == "model not allowed for provider gemini: gemini-not-allowed"
-    bad_effort = server.do_spawn({**common, "effort": "xhigh"})
-    assert bad_effort["error"] == "effort not allowed for provider gemini: xhigh"
+    bad_model = server.do_spawn({**common, "model": "foreign-not-allowed", "effort": "high"})
+    assert bad_model["error"] == "model not allowed for provider gemini: foreign-not-allowed"
+    bad_effort = server.do_spawn({**common, "effort": "unsupported"})
+    assert bad_effort["error"] == "effort not allowed for provider gemini: unsupported"
     assert server.do_spawn({**common, "effort": "high", "parent": ""}) == {
         "ok": False, "error": "parent name invalid",
     }
@@ -334,8 +365,8 @@ def test_gemini_spawn_rejects_standalone_and_invalid_engine_options(tmp_path):
 def test_native_providers_keep_canonical_validation():
     for module in (server, canonical_server):
         assert module.do_spawn({"parent": "P", "task": "w", "provider": "claude",
-                                "model": "claude-opus-5", "effort": "high"}) == {
-            "ok": False, "error": "effort not supported for provider: claude",
+                                "model": "claude-haiku-4-5-20251001", "effort": "high"}) == {
+            "ok": False, "error": "effort not supported for model: claude-haiku-4-5-20251001",
         }
         assert module.do_spawn({"parent": "P", "task": "w", "provider": "codex",
                                 "model": "gemini-3.8-flash-high"})["error"] == (
@@ -742,7 +773,8 @@ def test_preflight_failures_do_not_register_junk_identities(gemini_env, monkeypa
     assert [label for label, error in checks if not error] == []
     errors = dict(checks)
     assert errors["helper"].startswith("Gemini provider helper is not installed")
-    assert errors["agy"] == "Antigravity CLI not found for provider gemini (expected agy)"
+    assert errors["agy"] == ("Antigravity CLI not found for provider gemini (expected agy). "
+                             "See https://github.com/kame447/orrery-telemetry/blob/master/docs/antigravity.md")
     assert errors["git"] == "provider gemini requires a git repository"
     assert errors["base"] == "could not resolve worktree base for provider gemini: no-such-rev"
     assert errors["base-option"].startswith("worktree base must not start with '-'")
@@ -931,8 +963,9 @@ def test_concurrent_gemini_and_native_spawns_do_not_cross_contaminate(gemini_env
     assert not hasattr(gemini_runtime, "_PATCH_LOCK")
 
 
+@pytest.mark.parametrize("cleanup_confirmed", [False, True])
 def test_readiness_timeout_signals_gemini_process_group_and_cleans_handoff(
-        gemini_env, monkeypatch):
+        gemini_env, monkeypatch, cleanup_confirmed):
     signals = []
 
     class SlowProc:
@@ -964,11 +997,15 @@ def test_readiness_timeout_signals_gemini_process_group_and_cleans_handoff(
     monkeypatch.setattr(server.subprocess, "Popen", popen)
     monkeypatch.setattr(server.os, "killpg", lambda pid, signum: signals.append((pid, signum)))
 
+    # Model the common cleanup verdict without touching installed services.
+    monkeypatch.setattr(server, "_failed_spawn_cleanup", lambda *args: cleanup_confirmed)
     result = server.do_spawn(_gemini_payload(gemini_env))
     assert result["ok"] is False
     assert "did not finish readiness checks within 120s" in result["error"]
     assert signals == [(31337, signal.SIGTERM)]
-    assert not pathlib.Path(launched[0][1]["env"]["AGENTSTACK_GEMINI_TASK_FILE"]).exists()
+    assert pathlib.Path(launched[0][1]["env"]["AGENTSTACK_GEMINI_TASK_FILE"]).exists() is (not cleanup_confirmed)
+    if not cleanup_confirmed:
+        assert result["cleanup_incomplete"] and result["cleanup_state"] == "unknown"
 
     signals.clear()
     server.do_spawn({"parent": "Parent", "name": "Zesty-Bohr", "task": "work",
@@ -1021,7 +1058,9 @@ def test_rendered_dashboard_keeps_server_language_defaults(monkeypatch):
 _UI_FUNCTIONS = (
     "normalizeSpawnProviders", "spawnModelTone", "renderSpawnProviders",
     "selectSpawnProvider", "renderSpawnModels", "selectSpawnModel",
-    "spawnModelEfforts", "renderSpawnEfforts", "selectSpawnEffort", "renderSpawnEngineNote",
+    "spawnSelectedModel", "spawnSelectedHarness", "renderSpawnHarnesses",
+    "spawnEffortInfo", "resolveSpawnEffort", "spawnEffectiveEffort",
+    "spawnModelEfforts", "renderSpawnEfforts", "paintSpawnEffortDefault", "renderSpawnEngineNote",
     "updateSpawnButton", "setSpawnDraftStatus", "setSpawnStat", "buildSpawnPayload",
 )
 
@@ -1030,19 +1069,46 @@ const els={};
 function makeEl(id){
   const classes=new Set();
   return {id,value:'',checked:false,disabled:false,hidden:false,textContent:'',
-    style:{},dataset:{},children:[],_html:'',
+    style:{},dataset:{},children:[],_html:'',listeners:{},attrs:{},
     classList:{toggle(c,on){if(on===undefined?!classes.has(c):on)classes.add(c);else classes.delete(c);},
       add(c){classes.add(c)},remove(c){classes.delete(c)},contains(c){return classes.has(c)}},
-    setAttribute(){},
+    setAttribute(k,v){this.attrs[k]=v;},
+    addEventListener(type,callback){this.listeners[type]=callback;},
+    dispatchEvent(event){this.listeners[event.type]?.(event);},focus(){},
+    append(...children){this.children.push(...children);},
+    replaceChildren(...children){this.children=[...children];this._html='';},
     get innerHTML(){return this._html},
-    set innerHTML(v){this._html=v;this.children=[...v.matchAll(/data-(provider|model|effort)="([^"]*)"/g)]
-      .map(m=>({dataset:{[m[1]]:m[2]},classList:{toggle(){}},setAttribute(){}}));},
-    querySelectorAll(){return this.children;}};
+    set innerHTML(v){this._html=v;this.children=[...v.matchAll(/data-(provider|model|harness)="([^"]*)"/g)]
+      .map(m=>Object.assign(makeEl('button'),{dataset:{[m[1]]:m[2]},className:m[1]==='model'?'spm-model-chip':m[1]==='provider'?'spm-provider-tab':''}));},
+    querySelectorAll(selector){
+      const found=[],match=el=>selector.startsWith('.')?el.className?.split(' ').includes(selector.slice(1)):
+        selector.startsWith('[data-')?Object.hasOwn(el.dataset,selector.slice(6,-1)):el.id===selector;
+      const visit=el=>{for(const child of el.children){if(match(child))found.push(child);visit(child);}};
+      visit(this);return found;
+    },
+    querySelector(selector){return this.querySelectorAll(selector)[0]||null;}};
+}
+const document={createElement:makeEl,createElementNS:(_namespace,tag)=>makeEl(tag)};
+// Operate the extracted production slider; do not recreate its selection logic.
+function chooseEffort(value){
+  const input=SPM('spm-efforts').querySelector('.effort-range');
+  if(!input)throw Error('effort slider unavailable');
+  const levels=spawnModelEfforts(spmProviders.find(p=>p.id===spmSelectedProvider));
+  const index=levels.indexOf(value);if(index<0)throw Error('effort is not offered');
+  input.value=index;input.dispatchEvent({type:'input'});
+}
+function displayedEfforts(){
+  const input=SPM('spm-efforts').querySelector('.effort-range'),values=[];
+  if(input)for(let i=0;i<=Number(input.max);i++){
+    input.value=i;input.dispatchEvent({type:'input'});values.push(spmSelectedEffort);
+  }
+  return values;
 }
 const SPM=id=>els[id]||(els[id]=makeEl(id));
 const esc=s=>String(s);
 let spmSelectedName='',spmSelectedProvider='',spmSelectedModel='';
-let spmSelectedEffort='',spmProviders=[];
+let spmSelectedEffort='',spmProviders=[],spmSelectedHarness='';
+let spmTerminalExplicit=false;
 let spmBusy=false,spmReady=true,spmIdentityState='auto',spmSuggestedName='';
 let spmDraftDir='/repo',spmDraftRestored=false;
 const spmNameStatus=new Map();
@@ -1061,12 +1127,12 @@ selectSpawnProvider('gemini');
 out.geminiSelected=state();
 SPM('spm-resources').value='src/**';SPM('spm-resources').oninput();
 out.geminiResourcesOnly=state();
-selectSpawnEffort('medium');
+chooseEffort('medium');
 out.geminiReady=state();
 selectSpawnProvider('claude');
 out.claudeAfterGemini=state();
 selectSpawnProvider('gemini');
-SPM('spm-resources').value='tests/**';selectSpawnEffort('high');
+SPM('spm-resources').value='tests/**';chooseEffort('high');
 selectSpawnProvider('codex');
 out.codexAfterGemini=state();
 selectSpawnProvider('claude');
@@ -1079,7 +1145,7 @@ setSpawnDraftStatus(true);
 selectSpawnProvider('gemini');
 out.restoredGeminiMissing=state();
 SPM('spm-resources').value='docs/**';SPM('spm-resources').oninput();
-selectSpawnEffort('medium');
+chooseEffort('medium');
 out.restoredGeminiReady=state();
 process.stdout.write(JSON.stringify(out));
 """
@@ -1090,7 +1156,11 @@ def _extract_ui_script(rendered: str) -> str:
         r"/\* provider-capabilities:start \*/.*?/\* provider-capabilities:end \*/",
         rendered, re.DOTALL)
     assert helpers, "provider capability helpers missing"
-    parts = [helpers.group(0)]
+    picker = re.search(r"/\* Catalog-only model choices.*?\n\}\);", rendered, re.DOTALL)
+    slider = re.search(r"window\.EffortSlider=\{.*?\n\};", rendered, re.DOTALL)
+    assert picker and slider, "production picker and effort slider missing"
+    parts = ["const window={};", picker.group(0), "const SpawnPicker=module.exports;",
+             slider.group(0), "const EffortSlider=window.EffortSlider;", helpers.group(0)]
     for constant in ("SPM_MODEL_TONES", "SPM_EFFORT_HINTS"):
         match = re.search(rf"const {constant}=Object\.freeze\(\{{.*?\}}\);", rendered, re.DOTALL)
         assert match, constant
@@ -1110,7 +1180,7 @@ def test_provider_switching_does_not_leak_capability_state(monkeypatch):
         {"id": "codex", "label": "Codex", "program": "codex-cli",
          "models": ["gpt-5.6-sol"], "default_model": "gpt-5.6-sol",
          "efforts": ["low", "medium", "high", "xhigh"], "effort_default": "xhigh"},
-        gemini_runtime._catalog_item(["gemini-3.8-flash-high"]),
+        gemini_runtime._catalog_item(list(gemini_runtime._DEFAULT_MODELS)),
     ]}
     script = (f"const CATALOG={json.dumps(catalog)};\n"
               + _extract_ui_script(_rendered_index()) + "\n" + _UI_HARNESS)
@@ -1208,7 +1278,7 @@ core = sys.modules["_orrery_provider_dashboard_core"]
 print(json.dumps({{
     "failures": core._PROVIDER_EXTENSION_FAILURES,
     "gemini": core.do_spawn({{"parent": "P", "task": "w", "provider": "gemini"}}),
-    "claude": core.do_spawn({{"parent": "P", "task": "w", "provider": "claude", "effort": "x"}}),
+    "claude": core.do_spawn({{"parent": "P", "task": "w", "provider": "claude", "model": "claude-haiku-4-5-20251001", "effort": "x"}}),
 }}))
 """
     result = _REAL_RUN([sys.executable, "-c", probe], capture_output=True, text=True,
@@ -1217,7 +1287,7 @@ print(json.dumps({{
     out = json.loads(result.stdout.strip().splitlines()[-1])
     assert out["failures"] == ["gemini_provider_runtime.py"]
     assert out["gemini"] == {"ok": False, "error": "provider not allowed: gemini"}
-    assert out["claude"] == {"ok": False, "error": "effort not supported for provider: claude"}
+    assert out["claude"] == {"ok": False, "error": "effort not supported for model: claude-haiku-4-5-20251001"}
     assert "optional dashboard provider extension disabled" in result.stderr
 
 
@@ -1240,7 +1310,8 @@ if sys.argv[1] == "reserve" and os.environ.get("FAKE_BLOCK_RESERVE"):
 
 
 def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = False,
-                 links: dict[str, str] | None = None, root_escape: bool = True):
+                 links: dict[str, str] | None = None, root_escape: bool = True,
+                 effort: str = "medium", model: str = "gemini-3.8-flash-high"):
     repo = _make_repo(tmp_path, links, root_escape)
     home = tmp_path / "home"
     _executable(home / "bin" / "agentstack-gemini-child-mail", _FAKE_MAIL_HELPER)
@@ -1273,7 +1344,7 @@ def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = F
         "AGENTSTACK_PYTHON": sys.executable,
         "AGENTSTACK_GEMINI_RESOURCES": resources,
         "AGENTSTACK_GEMINI_TASK_FILE": str(task),
-        "AGENTSTACK_GEMINI_EFFORT": "medium",
+        "AGENTSTACK_GEMINI_EFFORT": effort,
         "PARENT_AGENT": "Parent",
         "FAKE_MAIL_LOG": str(tmp_path / "mail.log"),
     }
@@ -1281,13 +1352,13 @@ def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = F
         env["FAKE_BLOCK_RESERVE"] = str(marker)
     proc = _REAL_POPEN(
         ["/bin/bash", str(ADAPTER), "--pre-registered", "Child", "--child-token-file",
-         str(token), "--model", "gemini-3.8-flash-high", "--worktree", "task", str(repo)],
+         str(token), "--model", model, "--worktree", "task", str(repo)],
         env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True,
     )
     return types.SimpleNamespace(proc=proc, repo=repo, task=task, marker=marker,
                                  runtime=runtime, worktree=tmp_path / "worktrees" / "Child",
-                                 mail_log=tmp_path / "mail.log")
+                                 mail_log=tmp_path / "mail.log", env=env, fake_bin=fake_bin, home=home)
 
 
 def _mail_calls(run) -> list[str]:
@@ -1466,6 +1537,48 @@ def test_gemini_selected_effort_reaches_registration_and_launcher(gemini_env, se
     assert kwargs["env"]["AGENTSTACK_GEMINI_EFFORT"] == effort
 
 
+@pytest.mark.parametrize("selected,effort,resolved", [
+    ("claude-opus-5-5-high", "low", "claude-opus-5-5-low"),
+    ("claude-sonnet-5-5-low", "high", "claude-sonnet-5-5-high"),
+    ("gpt-oss-120b-medium", "medium", "gpt-oss-120b-medium"),
+])
+def test_cli_discovered_external_engine_launches_through_antigravity(
+        gemini_env, monkeypatch, selected, effort, resolved):
+    discovered = (
+        "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+        "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+        "gpt-oss-120b-medium",
+    )
+    monkeypatch.setattr(gemini_runtime, "_discover_models", lambda: discovered)
+    models, error = gemini_runtime._gemini_models(server)
+    assert not error
+    provider = gemini_runtime._catalog_item(models)
+    assert selected in provider["models"]
+    result = server.do_spawn(_gemini_payload(gemini_env, model=selected, effort=effort))
+    assert result["ok"] is True
+    assert result["provider"] == "gemini"
+    assert result["model"] == resolved
+    assert result["effort"] == effort
+    launches = gemini_env.launches.for_script(str(gemini_env.adapter))
+    assert len(launches) == 1
+    args, options = launches[0]
+    assert args[args.index("--model") + 1] == resolved
+    assert options["env"]["AGENTSTACK_GEMINI_MODEL"] == resolved
+
+
+def test_unlisted_external_engines_and_efforts_do_not_launch(gemini_env, monkeypatch):
+    monkeypatch.setattr(gemini_runtime, "_discover_models",
+                        lambda: ("gpt-oss-120b-medium",))
+    unlisted = server.do_spawn(_gemini_payload(
+        gemini_env, model="claude-opus-5-5-high", effort="high"))
+    assert unlisted["error"] == "model not allowed for provider gemini: claude-opus-5-5-high"
+    unsupported = server.do_spawn(_gemini_payload(
+        gemini_env, model="gpt-oss-120b-medium", effort="high"))
+    assert unsupported["error"] == (
+        "model not allowed for provider gemini at effort high: gpt-oss-120b-high")
+    assert not gemini_env.launches.launched
+
+
 def test_gemini_effort_resolution_cannot_bypass_model_allowlist(gemini_env, monkeypatch):
     monkeypatch.setenv("AGENTSTACK_GEMINI_MODELS", "gemini-3.8-flash-high")
     result = server.do_spawn(_gemini_payload(gemini_env, effort="low"))
@@ -1579,3 +1692,103 @@ def test_cockpit_payload_launch_uses_headless_policy(monkeypatch, gemini_env, he
     assert args[0] == str(gemini_env.claude_launcher)
     assert kwargs["env"]["AGENTSTACK_AUTO_OPEN_CHILD"] == ("0" if headless else "1")
     assert annotations == [("Sunny-Curie", "review", "", "release")]
+
+
+@pytest.mark.parametrize('selected', ['high', 'xhigh'])
+@pytest.mark.parametrize('effort', ['low', 'medium', 'high', 'xhigh'])
+def test_hydrogen_model_and_effort_match_in_preview_and_launch(gemini_env, monkeypatch, selected, effort):
+    def forbidden():
+        pytest.fail('explicit Hydrogen launch must not discover models')
+    monkeypatch.setattr(gemini_runtime, '_discover_models', forbidden)
+    payload = _gemini_payload(gemini_env, model=f'gemini-4-hydrogen-{selected}', effort=effort)
+    expected = f'gemini-4-hydrogen-{effort}'
+    preview = server.do_spawn({**payload, 'dry_run': True})
+    assert preview['ok'] is True, preview
+    assert preview['model'] == expected
+    assert preview['effort'] == effort
+    assert preview['argv'][preview['argv'].index('--model') + 1] == expected
+    assert preview['launcher_env']['AGENTSTACK_GEMINI_EFFORT'] == effort
+    assert not gemini_env.launches.mcp_calls
+    assert not gemini_env.launches.launched
+    result = server.do_spawn(payload)
+    assert result['ok'] is True, result
+    assert result['model'] == expected
+    registration = gemini_env.launches.registrations['Sunny-Curie']
+    assert registration['model'] == expected
+    argv, options = gemini_env.launches.for_script(str(gemini_env.adapter))[0]
+    assert argv[argv.index('--model') + 1] == expected
+    assert options['env']['AGENTSTACK_GEMINI_EFFORT'] == effort
+    assert options['env']['AGENTSTACK_GEMINI_MODEL'] == expected
+
+
+def test_hydrogen_xhigh_cannot_expand_explicit_allowlist(gemini_env, monkeypatch):
+    monkeypatch.setenv('AGENTSTACK_GEMINI_MODELS', 'gemini-4-hydrogen-high')
+    result = server.do_spawn(_gemini_payload(
+        gemini_env, model='gemini-4-hydrogen-high', effort='xhigh', dry_run=True))
+    assert result == {'ok': False, 'error':
+        'model not allowed for provider gemini at effort xhigh: gemini-4-hydrogen-xhigh'}
+    assert not gemini_env.launches.launched and not gemini_env.launches.mcp_calls
+
+
+def test_preregistered_adapter_accepts_hydrogen_xhigh(tmp_path):
+    run = _adapter_run(tmp_path, 'src/**', effort='xhigh', model='gemini-4-hydrogen-xhigh')
+    stdout, stderr = run.proc.communicate(timeout=60)
+    assert run.proc.returncode == 0, (stdout, stderr)
+    assert 'reserve' in _mail_calls(run)
+    runners = list(run.runtime.glob('*runner*'))
+    assert runners, list(run.runtime.iterdir())
+    assert any('--model gemini-4-hydrogen-xhigh --effort xhigh' in path.read_text()
+               for path in runners)
+
+    argv_log = tmp_path / 'cli-args.json'
+    _executable(run.fake_bin / 'agy', f"#!{sys.executable}\n" +
+        "import json,sys\nfrom pathlib import Path\n" +
+        f"Path({str(argv_log)!r}).write_text(json.dumps({{'argv':sys.argv[1:], 'input':sys.stdin.read()}}))\n" +
+        "print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'fixture completed','denied_actions':[]}}))\n")
+    _executable(run.home / 'bin' / 'agentstack-gemini-stream',
+                (ROOT / 'bin' / 'agentstack-gemini-stream').read_text())
+    execution = _REAL_RUN(['/bin/bash', str(runners[0])], env=run.env,
+                          capture_output=True, text=True, timeout=30)
+    assert execution.returncode == 0, (execution.stdout, execution.stderr)
+    received = json.loads(argv_log.read_text())
+    assert received['argv'][received['argv'].index('--model') + 1] == 'gemini-4-hydrogen-xhigh'
+    assert received['argv'][received['argv'].index('--effort') + 1] == 'xhigh'
+    assert 'full task' in json.loads(received['input'])['message']['content']
+    assert _mail_calls(run) == ['reserve', 'report', 'release', 'retire']
+    assert not runners[0].exists()
+    assert not (run.runtime / 'agent_token_Child').exists()
+
+
+
+def test_hydrogen_xhigh_ui_switch_does_not_leak_effort_to_argon_or_flash():
+    catalog = {'providers': [gemini_runtime._catalog_item([
+        *gemini_runtime._DEFAULT_MODELS, 'gemini-4-hydrogen-high',
+        'gemini-4-hydrogen-xhigh', 'gemini-4-argon-high'])]}
+    scenario = r"""
+SPM('spm-parent').value='Parent';SPM('spm-task').value='work';SPM('spm-dir').value='/repo';
+resetSpawnProviderCapabilities();
+renderSpawnProviders(normalizeSpawnProviders(CATALOG));
+SPM('spm-resources').value='src/**';SPM('spm-resources').oninput();
+selectSpawnModel('gemini-4-hydrogen-high');
+chooseEffort('xhigh');
+const hydrogen=state();
+selectSpawnModel('gemini-4-argon-high');
+const argon=state(),argonLevels=spawnModelEfforts(spmProviders[0]);
+selectSpawnModel('gemini-3.8-flash-high');
+const flash=state(),flashLevels=spawnModelEfforts(spmProviders[0]);
+process.stdout.write(JSON.stringify({hydrogen,argon,argonLevels,flash,flashLevels}));
+"""
+    script = (f'const CATALOG={json.dumps(catalog)};\n'
+              + _extract_ui_script(_rendered_index()) + '\n'
+              + _UI_HARNESS.split('const out={};', 1)[0] + scenario)
+    result = _REAL_RUN(['node', '-e', script], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    assert out['hydrogen']['payload']['model'] == 'gemini-4-hydrogen-high'
+    assert out['hydrogen']['payload']['effort'] == 'xhigh'
+    assert out['hydrogen']['launchDisabled'] is False
+    assert out['argonLevels'] == ['high']
+    assert out['flashLevels'] == ['low', 'medium', 'high']
+    for key in ('argon', 'flash'):
+        assert out[key]['effort'] == ''
+        assert out[key]['launchDisabled'] is True

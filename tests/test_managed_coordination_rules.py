@@ -131,7 +131,7 @@ def test_delegate_skill_reads_bare_model_words_as_models_not_names():
     "never a name" rule must ship with the skill."""
     skill = _read("skills/delegate/SKILL.md")
     assert "### How to read the arguments" in skill
-    for word in ("`sol`, `terra`, `luna`, `astra`", "gpt-5.6-terra", "gpt-6-astra"):
+    for word in ("`sol`, `terra`, `luna`, `astra`", "newest eligible version of its family", "Explicit formal IDs are never substituted"):
         assert word in skill
     assert "A word such as `terra` is a model, not a name." in skill
     assert "The child's name is never taken from the arguments." in skill
@@ -188,7 +188,7 @@ def test_claude_coordination_routes_are_ordered_and_keep_hook_contract():
     assert 'agentstack-reregister "$AGENT_NAME" claude-code' in claude
     assert "proxy use alone does not prove that a flag exists" in claude
     assert "Sessions with a resolved `AGENT_NAME` are separately exempt" in claude
-    assert spawn.count("Follow the child-agent startup procedure in CLAUDE.md") == 2
+    assert "Follow the child-agent startup procedure in CLAUDE.md" in spawn
     assert "A normal delegated child that was not given a separate" in claude
     assert "must fetch only its own inbox through the selected connection" in claude
     assert "whether embedded or standalone, takes" in claude

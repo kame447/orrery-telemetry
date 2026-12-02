@@ -203,19 +203,15 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
     def read(self, name: str) -> dict:
         return json.loads((self.output / (name + ".json")).read_text())
 
-    def assert_context(self, actual: dict, target: Path, *, key: str = "live-project",
-                       repository: Path | None = None, worktree: Path | None = None) -> None:
-        repository = self.repo if repository is None else repository
-        worktree = target if worktree is None else worktree
+    def assert_context(self, actual: dict, target: Path, *, key: str = "live-project") -> None:
         env = actual["env"]
         self.assertEqual(env["AGENTSTACK_PROJECT_KEY"], key)
         self.assertEqual(env["PROJECT_KEY"], key)
-        self.assertIsNone(env["AGENTSTACK_PROJECT_REPOSITORY"])
         self.assertEqual(env["AGENTSTACK_PROJECT_WORK_DIR"], str(target))
-        self.assertIsNone(env["AGENTSTACK_PROJECT_WORKTREE_ROOT"])
-        self.assertEqual(env["AGENTSTACK_PROTECTED_ROOTS"], str(worktree))
+        self.assertEqual(env["AGENTSTACK_PROTECTED_ROOTS"], str(target))
         self.assertEqual(env["AGENTSTACK_PROTECTION_CONTEXT"], "workspace-v1")
         for name in ("AGENTSTACK_PROJECT_CONTEXT", "AGENTSTACK_LOOKUP_PROJECT_KEY",
+                     "AGENTSTACK_PROJECT_REPOSITORY", "AGENTSTACK_PROJECT_WORKTREE_ROOT",
                      "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
             self.assertFalse(env[name], (name, env[name]))
 
@@ -243,7 +239,7 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
                 self.assert_context(self.read("provider"), self.linked, key=key)
         self.assertFalse((self.root / "UNEXPECTED").exists())
 
-    def test_nested_alias_target_keeps_cwd_but_protects_the_whole_worktree(self) -> None:
+    def test_nested_alias_target_protects_only_selected_folder(self) -> None:
         nested = self.linked / "nested"
         nested.mkdir()
         alias = self.root / "alias"
@@ -254,14 +250,14 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 record = self.read("provider")
                 self.assertEqual(record["cwd"], str(nested))
-                self.assert_context(record, nested, worktree=self.linked)
+                self.assert_context(record, nested)
 
-    def test_independent_clone_keeps_namespace_but_protects_its_own_workspace(self) -> None:
+    def test_independent_clone_keeps_namespace_and_protects_the_clone(self) -> None:
         clone = self.root / "clone"
         self.git("clone", "-q", str(self.repo), str(clone))
         result = self.run_launcher("codex", clone)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_context(self.read("provider"), clone, repository=clone)
+        self.assert_context(self.read("provider"), clone)
 
     def test_installed_project_key_remains_valid_for_a_different_repository(self) -> None:
         for provider in PROVIDERS:
@@ -368,6 +364,42 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
                 self.assertIn("legacy environment", result.stderr)
                 self.assertFalse(list(self.output.glob("*.json")))
 
+    def test_unsupported_characters_in_workspace_or_extra_roots_stop_before_launch(self) -> None:
+        for marker, name in (("[", "folder[ab]"), ("*", "folder*"), ("?", "folder?"), ("\\", "folder\\child")):
+            path = self.root / name
+            path.mkdir()
+            for provider in PROVIDERS:
+                for source in ("workspace", "extra"):
+                    with self.subTest(marker=marker, provider=provider, source=source):
+                        target = path if source == "workspace" else self.repo
+                        extras = {"AGENTSTACK_EXTRA_PROTECTED_ROOTS": str(path)} if source == "extra" else {}
+                        result = self.run_launcher(provider, target, extra=extras)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("characters unsupported by ORRERY Mail " + repr(marker), result.stderr)
+                        self.assertIn(str(path), result.stderr)
+                        self.assertFalse(list(self.output.glob("*.json")))
+                        self.assertFalse(list(self.root.glob("agent-start*")))
+
+    def test_character_check_uses_physical_roots_and_allows_standalone_closing_bracket(self) -> None:
+        for index, name in enumerate(("folder[ab]", "folder\\child")):
+            target = self.root / name
+            target.mkdir()
+            alias = self.root / f"ordinary-alias-{index}"
+            alias.symlink_to(target, target_is_directory=True)
+            for source in ("workspace", "extra"):
+                with self.subTest(name=name, source=source):
+                    extras = {"AGENTSTACK_EXTRA_PROTECTED_ROOTS": str(alias)} if source == "extra" else {}
+                    result = self.run_launcher("codex", alias if source == "workspace" else self.repo, extra=extras)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(str(target), result.stderr)
+                    self.assertFalse(list(self.output.glob("*.json")))
+        allowed = self.root / "folder]"
+        allowed.mkdir()
+        result = self.run_launcher("codex", allowed, inside=True,
+                                   extra={"AGENTSTACK_EXTRA_PROTECTED_ROOTS": str(allowed)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read("provider")["env"]["AGENTSTACK_PROTECTED_ROOTS"], str(allowed))
+
     def test_explicit_additional_protected_roots_override_installed_roots_and_deduplicate(self) -> None:
         extra_roots = f"{self.plain}:{self.repo}"
         result = self.run_launcher("codex", self.repo, inside=True,
@@ -375,7 +407,7 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.read("provider")["env"]["AGENTSTACK_PROTECTED_ROOTS"], extra_roots)
 
-    def test_ancestor_vault_root_keeps_existing_reservation_relative_paths(self) -> None:
+    def test_ancestor_vault_root_uses_canonical_managed_reservation_path(self) -> None:
         target = self.plain / "project"
         target.mkdir()
         note = target / "note.md"
@@ -392,7 +424,7 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
             capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(hook.returncode, 0, hook.stderr)
-        self.assertEqual(hook.stdout.strip(), f"{self.plain}|project/note.md")
+        self.assertEqual(hook.stdout.strip(), f"{self.plain}|{note}")
 
     def test_legacy_physical_namespace_is_not_implicitly_protected(self) -> None:
         (self.install / "env.sh").write_text(
@@ -561,7 +593,7 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
                     json.dumps({"tool_input": {"file_path": str(path)}})],
                     cwd=target, env=env, capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), f"{self.plain}|project/note.md")
+                self.assertEqual(result.stdout.strip(), f"{self.plain}|{target / 'note.md'}")
         # Current upstream canonicalizes alias roots for legacy sessions too.
         env.pop("AGENTSTACK_PROTECTION_CONTEXT")
         env["AGENTSTACK_PROTECTED_ROOTS"] = str(alias)
@@ -572,38 +604,34 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), f"{self.plain}|project/note.md")
 
-    def test_literal_glob_characters_in_workspace_roots_reach_reservation_guard(self) -> None:
+    def test_legacy_literal_glob_roots_still_reach_reservation_guard(self) -> None:
         sibling = self.root / "workspacea"
         sibling.mkdir()
         for name in ("workspace[ab]", "workspace*", "workspace?"):
             workspace = self.root / name
             workspace.mkdir()
             for disable_globbing in (False, True):
-                for legacy in (False, True):
-                    with self.subTest(name=name, noglob=disable_globbing, legacy=legacy):
-                        # Exercise the real helper output, then the actual hook
-                        # matcher, with sibling names that would match a glob.
-                        script = ('. "$1"; '
-                                  'agentstack_apply_workspace_context "$2" shared; '
-                                  'if [ "$5" = legacy ]; then unset AGENTSTACK_PROTECTION_CONTEXT; fi; '
-                                  '. "$3"; before="$-"; before_ifs="$IFS"; '
-                                  'reservation_resolve_tool_context "$4" || exit 10; '
-                                  '[ "$MATCHED_ROOT" = "$2" ] && [ "$REL_PATH" = note.md ] || exit 11; '
-                                  'if reservation_resolve_tool_context "$6"; then exit 12; fi; '
-                                  '[ "$-" = "$before" ] && [ "$IFS" = "$before_ifs" ]')
-                        if disable_globbing:
-                            script = "set -f; " + script
-                        result = subprocess.run(["/bin/bash", "-eu", "-c", script, "test",
-                            str(ROOT / "hooks/project-context.sh"), str(workspace),
-                            str(ROOT / "hooks/reservation-common.sh"),
-                            json.dumps({"tool_input": {"file_path": str(workspace / "note.md")}}),
-                            "legacy" if legacy else "managed",
-                            json.dumps({"tool_input": {"file_path": str(sibling / "note.md")}})],
-                            cwd=self.root, env={**self.env, "AGENTSTACK_EXTRA_PROTECTED_ROOTS": ""},
-                            capture_output=True, text=True, timeout=20)
-                        self.assertEqual(result.returncode, 0, result.stderr)
+                with self.subTest(name=name, noglob=disable_globbing):
+                    # Managed launches reject these roots; direct legacy hooks
+                    # retain their literal scope matcher and relative identity.
+                    script = ('export AGENTSTACK_PROTECTED_ROOTS="$1" AGENTSTACK_PROJECT_KEY=shared; '
+                              'unset AGENTSTACK_PROTECTION_CONTEXT; '
+                              '. "$2"; before="$-"; before_ifs="$IFS"; '
+                              'reservation_resolve_tool_context "$3" || exit 10; '
+                              '[ "$MATCHED_ROOT" = "$1" ] && [ "$REL_PATH" = note.md ] || exit 11; '
+                              'if reservation_resolve_tool_context "$4"; then exit 12; fi; '
+                              '[ "$-" = "$before" ] && [ "$IFS" = "$before_ifs" ]')
+                    if disable_globbing:
+                        script = "set -f; " + script
+                    result = subprocess.run(["/bin/bash", "-eu", "-c", script, "test", str(workspace),
+                        str(ROOT / "hooks/reservation-common.sh"),
+                        json.dumps({"tool_input": {"file_path": str(workspace / "note.md")}}),
+                        json.dumps({"tool_input": {"file_path": str(sibling / "note.md")}})],
+                        cwd=self.root, env=self.env,
+                        capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_filesystem_root_extra_keeps_full_relative_reservation_path(self) -> None:
+    def test_filesystem_root_extra_uses_canonical_managed_reservation_path(self) -> None:
         result = self.run_launcher("codex", self.repo, inside=True,
             extra={"AGENTSTACK_EXTRA_PROTECTED_ROOTS": "/"})
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -616,7 +644,7 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
             json.dumps({"tool_input": {"file_path": str(note)}})],
             env=env, cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, str(note).lstrip("/"))
+        self.assertEqual(result.stdout, str(note))
 
     def test_cli_context_exports_quote_extra_paths_as_data(self) -> None:
         extra = self.root / "shared '$HOME;$(touch UNEXPECTED)"
@@ -773,8 +801,9 @@ raise SystemExit(subprocess.run([os.environ["TEST_REAL_TMUX"], "-S", os.environ[
                                     [*command, "show-environment", "-t", session, name], env=self.env,
                                     check=True, capture_output=True, text=True, timeout=10)
                                 self.assertEqual(actual.stdout.rstrip("\n"), name + "=" + value)
-                            for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
-                                         "AGENTSTACK_PROJECT_REPOSITORY", "AGENTSTACK_PROJECT_WORKTREE_ROOT"):
+                            removed = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                                       "AGENTSTACK_PROJECT_REPOSITORY", "AGENTSTACK_PROJECT_WORKTREE_ROOT")
+                            for name in removed:
                                 removal = subprocess.run(
                                     [*command, "show-environment", "-t", session, name], env=self.env,
                                     check=True, capture_output=True, text=True, timeout=10)
@@ -792,9 +821,8 @@ raise SystemExit(subprocess.run([os.environ["TEST_REAL_TMUX"], "-S", os.environ[
                                 self.assertEqual(record["cwd"], str(target))
                                 for name, value in expected.items():
                                     self.assertEqual(record["env"][name], value, (record_name, name))
-                                for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
-                                             "AGENTSTACK_PROJECT_CONTEXT", "AGENTSTACK_LOOKUP_PROJECT_KEY",
-                                             "AGENTSTACK_PROJECT_REPOSITORY", "AGENTSTACK_PROJECT_WORKTREE_ROOT"):
+                                for name in (*removed,
+                                             "AGENTSTACK_PROJECT_CONTEXT", "AGENTSTACK_LOOKUP_PROJECT_KEY"):
                                     self.assertFalse(record["env"][name], (record_name, name))
                             # Check after each launch, rather than letting a later
                             # launch accidentally restore a globally leaked value.

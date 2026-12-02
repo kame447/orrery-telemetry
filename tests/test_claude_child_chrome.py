@@ -146,6 +146,7 @@ def _log_text(env) -> str:
 
 def _launch_env(tmp_path, *, codex=False):
     env, workdir = _fake_launch_env(tmp_path, codex=codex)
+    env["AGENTSTACK_PYTHON"] = sys.executable
     for key in ("AGENTSTACK_CLAUDE_CHILD_CHROME", "AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE"):
         env.pop(key, None)
     env["FAKE_WARM_LOG"] = str(tmp_path / "warm.log")
@@ -196,7 +197,7 @@ def test_builder_adds_only_chrome_when_requested():
     assert _builder_output(True) == f"/bin/bash -lc '{CHROME_INNER}'"
 
 
-def test_default_spawn_matches_the_pre_chrome_launcher_exactly(tmp_path):
+def test_default_spawn_preserves_pre_chrome_launch_with_mail_body_guidance(tmp_path):
     """Run the launcher from before this change and this one on the same input."""
     old_hooks = tmp_path / "old" / "hooks"
     old_hooks.mkdir(parents=True)
@@ -228,7 +229,7 @@ def test_default_spawn_matches_the_pre_chrome_launcher_exactly(tmp_path):
             prompts[label] = rest.split("\035\n", 1)[1].split("CALL", 1)[0]
         else:
             raw_inner = launch[-1]
-            # The new one passes the same text as the launch argument instead,
+            # The new one passes the task as the launch argument instead,
             # and runs the claude path it resolved (bare `claude` if none).
             for variable in ("CLAUDE_CHILD_PROMPT_FILE=", "CLAUDE_CHILD_SYSTEM_PROMPT=", "CLAUDE_CHILD_BIN="):
                 index = next(i for i, arg in enumerate(launch) if arg.startswith(variable)) - 1
@@ -247,24 +248,34 @@ def test_default_spawn_matches_the_pre_chrome_launcher_exactly(tmp_path):
             prompts[label] = log.split("ARGV_TASK\034600\034", 1)[1].split("CALL", 1)[0]
             assert "\034load-buffer\034" not in log and "\034paste-buffer\034" not in log
         launches[label] = launch
-    # Without --claude-chrome the child is launched exactly as before, and gets
-    # exactly the prompt it got before; only how the prompt travels changed.
+    # Without --claude-chrome the launch remains identical. The one intended
+    # task-text change is the explicit, route-aware Mail body retrieval guidance.
     assert launches["new"] == launches["old"]
-    assert prompts["new"] == prompts["old"] and "SameChild" in prompts["new"]
+    old_suffix = " and start the task immediately."
+    new_suffix = (
+        ". The canonical task is in your ORRERY Mail inbox. "
+        "Use only the first matching coordination route in the managed instructions. "
+        'For a bound ORRERY proxy, call fetch_inbox with {"include_bodies": true} to read the task. '
+        "The proxy already has your identity and does not need a helper or token file. "
+        "If the provided schema is confirmed raw/direct, follow the managed raw/direct "
+        "authentication or recovery route before calling fetch_inbox with include_bodies set to true. "
+        "A proxy failure is not evidence to switch to raw or a helper. "
+        "Treat the inbox request as authoritative."
+    )
+    assert prompts["old"].count(old_suffix) == 1
+    assert prompts["new"] == prompts["old"].replace(old_suffix, new_suffix, 1)
+    assert "SameChild" in prompts["new"]
     assert raw_inner.replace(ARGV_PROMPT, "").endswith(f"-lc '{PRE_CHROME_INNER}'")
 
 
 @pytest.mark.parametrize("warm_model", ["opus", "sonnet"])
-def test_workspace_protection_uses_cold_start_even_when_pool_model_matches(tmp_path, warm_model):
+def test_default_spawn_still_claims_a_ready_warm_session(tmp_path, warm_model):
     env, workdir = _launch_env(tmp_path)
     env["AGENTSTACK_HOOKS_DIR"] = str(_hooks_with_warm_pool(tmp_path))
     result = _spawn(tmp_path, env, workdir, "WarmChild", "--model", warm_model)
     assert result.returncode == 0, result.stderr
     model = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}[warm_model]
-    assert not (tmp_path / "warm.log").exists()
-    assert "Cold start" in result.stderr
-    assert f"CLAUDE_CHILD_MODEL={model}" in _new_session(env)
-    assert "workspace-context-exports" in _new_session(env)[-1]
+    assert (tmp_path / "warm.log").read_text() == f"claim-model WarmChild {model}\n"
 
 
 @pytest.mark.parametrize("pool", [
@@ -286,15 +297,14 @@ def test_a_claim_that_cannot_promise_the_model_falls_back_to_cold_start(tmp_path
 
 
 
-def test_workspace_launch_does_not_ask_an_unverifiable_pool_to_claim(tmp_path):
+def test_a_claim_reporting_another_model_is_stopped(tmp_path):
     env, workdir = _launch_env(tmp_path)
     env["AGENTSTACK_HOOKS_DIR"] = str(_hooks_with_warm_pool(tmp_path))
     env["FAKE_WARM_REPORT"] = "LyingChild claude-opus-7"
     result = _spawn(tmp_path, env, workdir, "LyingChild", "--model", "opus")
-    assert result.returncode == 0, result.stderr
-    assert not (tmp_path / "warm.log").exists()
-    assert "Cold start" in result.stderr
-    assert "CLAUDE_CHILD_MODEL=claude-opus-5-5" in _new_session(env)
+    assert result.returncode != 0
+    assert "reported 'LyingChild claude-opus-7' instead of 'LyingChild claude-opus-5-5'" in result.stderr
+    assert "Cold start" not in result.stderr
 
 
 @pytest.mark.parametrize("status", ["opus ready\nsonnet ready", "opus ready (claude-opus-5)\nsonnet ready (claude-sonnet-5)"])
@@ -820,7 +830,7 @@ def test_new_agent_rejects_invalid_requests(monkeypatch, payload, message):
     assert captured == []
 
 
-def test_new_agent_strips_the_cli_env_defaults_from_the_launcher(monkeypatch, tmp_path):
+def test_new_agent_passes_installer_tools_and_strips_legacy_chrome_env(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENTSTACK_CLAUDE_CHILD_CHROME", "1")
     monkeypatch.setenv("AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE", "from-env")
     monkeypatch.setenv("AGENTSTACK_CHILD_DEFAULT_TOOLS", "browser,screen:operate")
@@ -859,7 +869,7 @@ def test_new_agent_strips_the_cli_env_defaults_from_the_launcher(monkeypatch, tm
     assert "--claude-chrome" not in args and "--claude-chrome-device" not in args
     assert "AGENTSTACK_CLAUDE_CHILD_CHROME" not in env
     assert "AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE" not in env
-    assert "AGENTSTACK_CHILD_DEFAULT_TOOLS" not in env
+    assert env["AGENTSTACK_CHILD_DEFAULT_TOOLS"] == "browser,screen:operate"
 
 
 def test_new_agent_form_offers_chrome_only_for_claude():
@@ -872,12 +882,10 @@ def test_new_agent_form_offers_chrome_only_for_claude():
 
 
 
-def test_workspace_launch_cannot_inherit_a_warm_pool_identity(tmp_path):
+def test_warm_handoff_refuses_a_different_resolved_identity(tmp_path):
     env,workdir=_launch_env(tmp_path)
     env['AGENTSTACK_HOOKS_DIR']=str(_hooks_with_warm_pool(tmp_path))
     env['FAKE_WARM_IDENTITY_OVERRIDE']='AnotherIdentity'
     result=_spawn(tmp_path,env,workdir,'WarmChild','--model','opus')
-    assert result.returncode == 0, result.stderr
-    assert not (tmp_path / 'warm.log').exists()
-    assert 'Cold start' in result.stderr
-    assert 'AGENT_NAME=WarmChild' in _new_session(env)
+    assert result.returncode!=0 and 'LAUNCH_IDENTITY_UNAVAILABLE' in result.stderr
+    assert 'load-buffer' not in (tmp_path/'tmux.log').read_text()

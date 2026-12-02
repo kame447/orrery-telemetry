@@ -15,12 +15,15 @@ import threading
 import pytest
 
 from dashboard import server
+from _cleanup_mail import cleanup_mail_server
 
 
 class StandInMail(http.server.BaseHTTPRequestHandler):
     calls: list[tuple[str, dict]] = []
     # What register_agent reports as the row's retirement (None: active).
     retired_at: str | None = None
+    # Model reported by the verified profile (None: model unknown).
+    registered_model: str | None = None
 
     def do_POST(self) -> None:  # noqa: N802
         request = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
@@ -35,7 +38,15 @@ class StandInMail(http.server.BaseHTTPRequestHandler):
             result = {"structuredContent": {"id": 73, "name": arguments.get("name"),
                                             "registration_token": arguments.get("registration_token", ""),
                                             "retired_at": StandInMail.retired_at}}
+        elif name == "release_file_reservations":
+            result = {"structuredContent": {"released": 0}}
+        elif name == "whois":
+            result = {"structuredContent": {"name": arguments.get("agent_name"),
+                                             "program": "claude-code",
+                                             "retired_at": StandInMail.retired_at,
+                                             "model": StandInMail.registered_model}}
         elif name in {"retire_agent", "unretire_agent"}:
+            StandInMail.retired_at = "2026-01-01T00:00:00+00:00" if name == "retire_agent" else None
             result = {"structuredContent": {
                 "status": "retired" if name == "retire_agent" else "active",
                 "agent_name": arguments.get("agent_name"), "project_key": arguments.get("project_key")}}
@@ -56,6 +67,7 @@ class StandInMail(http.server.BaseHTTPRequestHandler):
 def mail(monkeypatch):
     StandInMail.calls = []
     StandInMail.retired_at = None
+    StandInMail.registered_model = None
     httpd = http.server.HTTPServer(("127.0.0.1", 0), StandInMail)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     host, port = httpd.server_address[:2]
@@ -95,3 +107,10 @@ def run_resumed(launches, tmp_path, cli_body, env=None):
     if pane is not None:environment['TMUX_PANE']=pane
     return subprocess.run(["/bin/bash", "-c", launches[-1][-1]], cwd=tmp_path, env=environment,
                           capture_output=True, text=True, timeout=60)
+
+
+@pytest.fixture
+def cleanup_mail():
+    """Synthetic successful RPCs for retention tests, not a delivery proof."""
+    with cleanup_mail_server() as url:
+        yield url

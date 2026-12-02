@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import threading
@@ -208,9 +209,18 @@ def test_identified_reservation_outage_follows_policy(sandbox, policy, expected)
         assert 'systemMessage' in json.loads(result.stdout)
 
 
-@pytest.mark.parametrize('state,phrase', [('untrusted', 'needs_review'), ('missing', 'missing'),
-                                        ('trusted', 'enabled and its current hook definition is trusted')])
-def test_diagnostic_reports_guard_without_approving_it(sandbox, tmp_path, state, phrase):
+@pytest.mark.parametrize('lifecycle_only', [False, True])
+@pytest.mark.parametrize('state,phrase,lifecycle,expected', [
+    ('untrusted', 'needs_review', 'untrusted', 'sessionStart (untrusted)'),
+    ('missing', 'missing', 'trusted', 'All 1 discovered ORRERY Codex hooks are trusted'),
+    ('trusted', 'enabled and its current hook definition is trusted', 'trusted',
+     'All 2 discovered ORRERY Codex hooks are trusted'),
+    ('trusted', 'enabled and its current hook definition is trusted', 'modified', 'sessionStart (modified)'),
+    ('unknown', 'unknown', 'unknown', 'Codex lifecycle hook approval is unknown'),
+    ('malformed', 'unknown', 'trusted', 'Codex lifecycle hook approval is unknown'),
+])
+def test_diagnostic_reports_guard_without_approving_it(sandbox, tmp_path, state, phrase, lifecycle, expected,
+                                                    lifecycle_only):
     project, env = sandbox
     binary, log = tmp_path / 'codex-fixture', tmp_path / 'rpc.jsonl'
     binary.write_text('#!' + sys.executable + '\n' + '''import json,sys
@@ -226,18 +236,30 @@ for line in sys.stdin:
               'trustStatus':STATE,'source':'plugin','isManaged':False,
               'sourcePath':SOURCE,'handlerType':'command',
               'command':'"$PLUGIN_ROOT/scripts/run-reservation-guard.sh"','async':False}
-        result={'data':[{'cwd':CWD,'hooks':[] if STATE=='missing' else [hook],'errors':[]}]}
+        if STATE=='malformed': hook['handler']=None
+        lifecycle=dict(pluginId=hook['pluginId'],eventName='sessionStart',source='plugin',
+                       enabled=LIFECYCLE=='trusted',trustStatus=LIFECYCLE)
+        unrelated=dict(lifecycle,pluginId='other@local',eventName='stop',trustStatus='modified')
+        hooks=[lifecycle,unrelated] if STATE=='missing' else [hook,lifecycle,unrelated]
+        result={'data':[{'cwd':CWD,'hooks':hooks,'errors':['probe failed'] if STATE=='unknown' else []}]}
     print(json.dumps({'id':request['id'],'result':result}),flush=True)
 '''.replace('LOG', repr(str(log))).replace('STATE', repr(state))
+       .replace('LIFECYCLE', repr(lifecycle))
        .replace('SOURCE', repr(str(tmp_path / 'plugin/hooks/hooks.json'))).replace('CWD', repr(str(project))))
     binary.chmod(0o755)
-    result = subprocess.run([sys.executable, str(ROOT / 'scripts/codex-reservation-status.py'),
-                             '--codex-binary', str(binary), '--codex-home', env['CODEX_HOME'],
-                             '--cwd', str(project), '--plugin-id', 'agentstack-codex-app@agentstack-local'],
-                            env=env, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0 and phrase in result.stdout, result.stderr + result.stdout
-    if state != 'trusted':
-        assert 'warn:' in result.stdout and '/hooks' in result.stdout and 'unguarded' in result.stdout
+    args = [sys.executable, str(ROOT / 'scripts/codex-reservation-status.py'),
+            '--codex-binary', str(binary), '--codex-home', env['CODEX_HOME'], '--cwd', str(project)]
+    args += ['--lifecycle-only'] if lifecycle_only else ['--plugin-id', 'agentstack-codex-app@agentstack-local']
+    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout
+    assert 'stop (modified)' not in result.stdout
+    if lifecycle_only:
+        assert 'reservation guard' not in result.stdout
+    else:
+        assert phrase in result.stdout
+        if state != 'trusted':
+            assert 'warn:' in result.stdout and '/hooks' in result.stdout and 'unguarded' in result.stdout
     calls = [json.loads(line)['method'] for line in log.read_text().splitlines()]
     assert calls == ['initialize', 'initialized', 'hooks/list']
 
@@ -338,9 +360,58 @@ def test_r1_inner_python_failure_cannot_become_noop(sandbox, tmp_path, selective
     assert result.returncode == 2, result.stdout + result.stderr
 
 
+def _assert_r1_changelog_recorded(root):
+    assert not (root / 'changelog.d/000267-codex-reservation-guard.md').exists()
+    fragment = root / 'changelog.d/000269-codex-reservation-guard.md'
+    heading = '### Codex の apply_patch に予約 guard を追加'
+    release_api = runpy.run_path(str(ROOT / 'scripts/changelog-release.py'))
+    if fragment.is_file():
+        text = release_api['validate_fragment'](fragment)
+        assert text.startswith(heading + '\n')
+    else:
+        # The canonical release consumes fragments. The note must survive in
+        # an actual released section, rather than require its source forever.
+        text = (root / 'CHANGELOG.md').read_text(encoding='utf-8')
+        releases = release_api['validate_changelog'](text)
+        assert releases
+        assert any(level == 3 and title == heading[4:] and offset > releases[0][1]
+                   for level, title, offset in release_api['markdown_headings'](text))
+
+
 def test_r1_changelog_uses_pr_number():
-    assert (ROOT / 'changelog.d/000269-codex-reservation-guard.md').is_file()
-    assert not (ROOT / 'changelog.d/000267-codex-reservation-guard.md').exists()
+    _assert_r1_changelog_recorded(ROOT)
+
+
+def test_r1_changelog_accepts_canonical_release_consumption(tmp_path):
+    fragments = tmp_path / 'changelog.d'
+    fragments.mkdir()
+    fragment = fragments / '000269-codex-reservation-guard.md'
+    fragment.write_text('### Codex の apply_patch に予約 guard を追加\n\n予約を検査します。\n', encoding='utf-8')
+    (tmp_path / 'CHANGELOG.md').write_text('# Changelog\n\n## 2026.10.06\n\n### Previous change\n\nEarlier.\n', encoding='utf-8')
+    _assert_r1_changelog_recorded(tmp_path)
+    release_api = runpy.run_path(str(ROOT / 'scripts/changelog-release.py'))
+    assert release_api['release'](tmp_path, '2026.10.22') == 1
+    assert not fragment.exists()
+    _assert_r1_changelog_recorded(tmp_path)
+
+
+def test_r1_changelog_missing_note_or_wrong_number_still_fails(tmp_path):
+    fragments = tmp_path / 'changelog.d'
+    fragments.mkdir()
+    (tmp_path / 'CHANGELOG.md').write_text('# Changelog\n\n## 2026.10.22\n\n### Other change\n\nOther.\n', encoding='utf-8')
+    with pytest.raises(AssertionError):
+        _assert_r1_changelog_recorded(tmp_path)
+    changelog = tmp_path / 'CHANGELOG.md'
+    changelog.write_text(changelog.read_text(encoding='utf-8') +
+                         '\n```markdown\n### Codex の apply_patch に予約 guard を追加\n```\n', encoding='utf-8')
+    with pytest.raises(AssertionError):
+        _assert_r1_changelog_recorded(tmp_path)
+    (fragments / '000269-codex-reservation-guard.md').write_text(
+        '### Codex の apply_patch に予約 guard を追加\n\n記録。\n', encoding='utf-8')
+    _assert_r1_changelog_recorded(tmp_path)
+    (fragments / '000267-codex-reservation-guard.md').write_text('wrong PR', encoding='utf-8')
+    with pytest.raises(AssertionError):
+        _assert_r1_changelog_recorded(tmp_path)
 
 
 @pytest.mark.parametrize('status', [1, 3, 42])

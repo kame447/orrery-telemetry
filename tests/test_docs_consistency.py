@@ -113,7 +113,7 @@ def test_hook_count_matches_the_settings_template() -> None:
     count = _event_hook_count()
     assert f"event hook は{count}件" in _read("docs/hooks.md")
     assert f"Claude event hook {count}件" in _read("docs/getting-started.md")
-    words = {8: "Eight"}
+    words = {8: "Eight", 9: "Nine"}
     assert f"{words[count]} Claude event hooks" in _read("docs/getting-started.en.md")
 
 
@@ -175,12 +175,11 @@ def test_protection_setting_is_documented_across_launch_and_agent_guides() -> No
         "docs/install.md", "docs/install.en.md", "docs/hooks.md", "docs/hooks.en.md",
         "docs/launchers.md", "docs/launchers.en.md",
         "docs/delegation.md", "docs/delegation.en.md",
-        "docs/persistent-agents.md", "docs/persistent-agents.en.md",
         "claude/CLAUDE.md", "codex/AGENTS.md",
     ):
         assert "AGENTSTACK_EXTRA_PROTECTED_ROOTS" in _read(rel), rel
     for rel in ("claude/CLAUDE.md", "codex/AGENTS.md"):
-        assert "first matching root" in _read(rel), rel
+        assert "physical absolute file paths" in _read(rel), rel
         assert "Do not carry a previous" in _read(rel), rel
 
 
@@ -198,12 +197,12 @@ def test_automatic_protection_migration_and_cutover_are_documented() -> None:
     for needle in ("using presence rather than non-emptiness", "copied exactly once",
                    "literal value and order intact", "no manual copy is needed",
                    "source, value, and destination", "before the installed file is overwritten",
-                   "even when extras already exist", "first matching protected root",
+                   "even when extras already exist", "physical absolute path",
                    "restart affected sessions together", "Namespace selection is unchanged"):
         assert needle in english, needle
     japanese = _read("docs/configuration.md")
     for needle in ("設定の有無", "そのまま一度だけ", "手動コピーは不要", "移行元・値・保存先",
-                   "上書きする前", "extras が既に存在しても警告", "最初に一致する保護 root",
+                   "上書きする前", "extras が既に存在しても警告", "物理絶対 path",
                    "session をまとめて再起動", "namespace の選択は変えず"):
         assert needle in japanese, needle
     assert '"AGENTSTACK_EXTRA_PROTECTED_ROOTS": os.environ["AGENTSTACK_INSTALL_EXTRA_PROTECTED_ROOTS"]' in INSTALLER
@@ -212,13 +211,30 @@ def test_automatic_protection_migration_and_cutover_are_documented() -> None:
     assert "ignoring ambient roots (never migrated)" in INSTALLER
 
 
-def test_managed_workspace_uses_existing_cold_start_not_a_new_pool_protocol() -> None:
+def test_managed_root_restriction_matches_mail_glob_markers_and_docs() -> None:
+    mail = _read("packages/agentstack_mail/src/agentstack_mail/reservation_paths.py")
+    markers = json.loads(re.search(r'^GLOB_MARKERS = (".+")$', mail, re.M).group(1))
+    launcher = _read("hooks/project-context.sh")
+    rejected = json.loads(re.search(r'^    unsupported_characters = (".+")$', launcher, re.M).group(1))
+    assert rejected == markers + "\\"
+    assert r'.replace("\\", "/")' in _read("packages/agentstack_mail/src/agentstack_mail/app.py")
+    for rel in ("docs/configuration.md", "docs/configuration.en.md"):
+        doc = _read(rel)
+        for needle in ("workspace-v1", "AGENTSTACK_EXTRA_PROTECTED_ROOTS", "ORRERY Mail", "glob", "`]`"):
+            assert needle in doc, (rel, needle)
+        for marker in rejected:
+            assert f"`{marker}`" in doc, (rel, marker)
+
+
+def test_workspace_protection_does_not_change_warm_pool_selection() -> None:
     child = _read("hooks/spawn_child.sh")
     assert "claim-workspace-v1" not in child
-    assert '"${AGENTSTACK_PROTECTION_CONTEXT:-}" == workspace-v1' in child
+    assert 'WARM_STATUS=$(bash "$WARM_POOL" status' in child
+    assert 'claim_warm_session "$WARM_TYPE" "$CHILD_NAME" "$CHILD_MODEL"' in child
+    assert '"${AGENTSTACK_PROTECTION_CONTEXT:-}" == workspace-v1' not in child
     for rel in ("docs/launchers.md", "docs/launchers.en.md",
                 "docs/delegation.md", "docs/delegation.en.md"):
-        assert "cold" in _read(rel) and "warm pool" in _read(rel), rel
+        assert "warm pool" in _read(rel).replace("warm-pool", "warm pool"), rel
 
 
 def test_child_tool_docs_explain_approval_refusal_reports_and_repair():
@@ -257,3 +273,44 @@ def test_child_tool_docs_explain_approval_refusal_reports_and_repair():
         "(#人がやること事前の設定と接続操作時の許可)",
     ):
         assert link in japanese
+
+
+def test_codex_app_installer_reference_options_are_documented() -> None:
+    installer = _read("scripts/lib/codex-app-integration.sh")
+    for option, variable in (
+        ("--agent-mail-env", "MAIL_ENV"),
+        ("--signals-dir", "SIGNALS_DIR"),
+        ("--python-bin", "PYTHON_BIN"),
+    ):
+        assert f'{option}) {variable}="$2"' in installer
+        for name in ("docs/codex-app.md", "docs/codex-app.en.md"):
+            assert f"| `{option} PATH` |" in _read(name), (name, option)
+
+
+def test_dashboard_service_log_settings_are_documented() -> None:
+    for suffix, default in (
+        ("LOG", "$RUNTIME_DIR/dashboard.log"),
+        ("LOG_MAX_BYTES", "5242880"),
+        ("LOG_BACKUPS", "3"),
+        ("RESTART_DELAY", "5"),
+    ):
+        key = f"AGENTSTACK_DASHBOARD_{suffix}"
+        assert f"resolve_setting DASHBOARD_{suffix} {key} " in INSTALLER
+        assert f'"{key}": "$DASHBOARD_{suffix}"' in INSTALLER
+        import shlex
+
+        setting_line = next(line for line in INSTALLER.splitlines()
+                            if line.startswith(f"resolve_setting DASHBOARD_{suffix} {key} "))
+        assert shlex.split(setting_line)[3] == default
+        documented = default.replace("$RUNTIME_DIR", "$AGENTSTACK_RUNTIME_DIR")
+        for name in ("docs/configuration.md", "docs/configuration.en.md"):
+            assert f"| `{key}` | `{documented}`" in _read(name), (name, key)
+    runner = _read("dashboard/service_runner.py")
+    assert "if not SELF_RESTART:" in runner
+    assert "time.sleep(RESTART_DELAY)" in runner
+    plist = _read("dashboard/agentdashboard.plist.template")
+    assert re.search(r"<key>ThrottleInterval</key>\s*<integer>5</integer>", plist)
+    assert re.search(r"<key>KeepAlive</key>\s*<true/>", plist)
+    for name in ("docs/configuration.md", "docs/configuration.en.md"):
+        assert "supervised-background" in _read(name)
+        assert "KeepAlive / ThrottleInterval" in _read(name)

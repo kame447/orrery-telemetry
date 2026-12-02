@@ -68,8 +68,8 @@ cd orrery-telemetry
 ./scripts/install.sh --project-key /absolute/project/path --dry-run
 ```
 
-The project key is a coordination namespace, not the reservation scope. Each
-managed AI launch protects its actual workspace plus `AGENTSTACK_EXTRA_PROTECTED_ROOTS`.
+The project key is a coordination namespace, not the reservation scope. Top-level and delegated-child
+launches protect their selected working directory plus `AGENTSTACK_EXTRA_PROTECTED_ROOTS`; the Git root is not added automatically.
 Install/update automatically migrates the installed legacy protection list once,
 preserving its literal value and order; it never imports a shell's old runtime
 roots. Review the migration source, value, and destination in `--dry-run`.

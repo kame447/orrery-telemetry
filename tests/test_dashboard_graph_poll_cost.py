@@ -65,6 +65,7 @@ def roster(monkeypatch, tmp_path):
     claude = tmp_path / "claude"
     claude.write_text("", encoding="utf-8")
     monkeypatch.setattr(server, "DB_PATH", str(db))
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setattr(server, "CLAUDE_PROJECTS", str(tmp_path / "claude-projects"))
     monkeypatch.setattr(server, "SESSION_INDEX_DIR", str(tmp_path / "session-index"))
     monkeypatch.setattr(server, "ABS_CLAUDE", str(claude))
@@ -78,6 +79,9 @@ def roster(monkeypatch, tmp_path):
     server._RESUME_CAPABILITY_CACHE.clear()
     if hasattr(server, "_HTTP_SINGLE_FLIGHT"):
         server._HTTP_SINGLE_FLIGHT.clear()
+    # These tests are about single flight: nothing may be reused over time.
+    monkeypatch.setattr(server, "_AGENTS_REUSE", server._TimedReuse(0.0))
+    monkeypatch.setattr(server, "_GRAPH_REUSE", server._TimedReuse(0.0))
     opened = []
     original = server._db
 
@@ -86,7 +90,35 @@ def roster(monkeypatch, tmp_path):
         return original()
 
     monkeypatch.setattr(server, "_db", counting_db)
-    return {"names": names, "spawn": spawn, "opened": opened}
+    return {"names": names, "spawn": spawn, "opened": opened, "db": db}
+
+
+@pytest.mark.parametrize('check', ['count', 'closed'])
+def test_dsh_roster_uses_bounded_closed_database_connections(roster, monkeypatch, check):
+    con=sqlite3.connect(roster['db'])
+    try:
+        con.execute("UPDATE agents SET program='dsh' WHERE project_id=1")
+        con.commit()
+    finally:
+        con.close()
+    connections=[]
+    original=sqlite3.connect
+    def tracked(*args, **kwargs):
+        connection=original(*args, **kwargs)
+        connections.append(connection)  # Retain references so GC cannot hide an unclosed connection.
+        return connection
+    monkeypatch.setattr(sqlite3, 'connect', tracked)
+    try:
+        assert len(server.build_agents(None)) == ROWS
+        if check == 'count':
+            assert len(connections) <= 10, len(connections)
+        else:
+            for connection in connections:
+                with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+                    connection.execute('SELECT 1')
+    finally:
+        for connection in connections:
+            connection.close()
 
 
 @pytest.fixture
@@ -111,6 +143,64 @@ def test_spawn_only_poll_does_no_per_row_work(roster, http, monkeypatch):
     assert payload["nodes"] == [] and payload["edges"] == []
     assert calls == [] and roster["opened"] == []
     assert elapsed < 1.0
+
+
+def topology_edges(roster, monkeypatch):
+    graph = server._raw_graph()
+    names = roster['names']
+    graph['edges'] = [
+        {'source': names[0], 'target': names[1], 'count': 3, 'kind': 'to'},
+        {'source': names[0], 'target': names[1], 'count': 1, 'kind': 'cc'},
+        {'source': names[1], 'target': names[0], 'count': 2, 'kind': 'to'},
+        {'source': names[-2], 'target': names[-1], 'count': 7, 'kind': 'to'},
+        {'source': 'Absent', 'target': names[0], 'count': 1},
+    ]
+    monkeypatch.setattr(server, '_raw_graph', lambda: graph)
+    return graph
+
+
+def test_topology_only_poll_does_no_per_row_work(roster, http, monkeypatch):
+    topology_edges(roster, monkeypatch)
+    calls = []
+    monkeypatch.setattr(server, '_resume_capability_for_row', lambda *a, **k: calls.append(a) or 'ready')
+    started = time.perf_counter()
+    payload = http('/api/graph?all=1&topology_only=1')
+    assert time.perf_counter() - started < 1.0
+    assert payload['topology_only'] is True and payload['nodes'] == []
+    assert payload['spawn'] == roster['spawn']
+    names = roster['names']
+    assert payload['edges'] == [
+        {'source': names[0], 'target': names[1]},
+        {'source': names[1], 'target': names[0]},
+        {'source': names[-2], 'target': names[-1]},
+    ]
+    assert calls == [] and roster['opened'] == []
+
+
+@pytest.mark.parametrize('query', ['all=1', 'days=4', 'days=0.00001'])
+def test_topology_only_matches_full_relation_window(roster, http, monkeypatch, query):
+    topology_edges(roster, monkeypatch)
+    compact = http('/api/graph?' + query + '&topology_only=true')
+    full = http('/api/graph?' + query)
+    assert compact['nodes'] == [] and compact['spawn'] == full['spawn']
+    assert {(e['source'], e['target']) for e in compact['edges']} == {
+        (e['source'], e['target']) for e in full['edges']}
+    assert compact['timestamp_diagnostics'] == full['timestamp_diagnostics']
+    assert compact['degraded'] == full['degraded']
+
+
+def test_topology_failure_stays_degraded_and_spawn_only_keeps_precedence(roster, http, monkeypatch):
+    topology_edges(roster, monkeypatch)
+    spawn = http('/api/graph?all=1&spawn_only=1&topology_only=1')
+    assert spawn['spawn_only'] is True and 'topology_only' not in spawn
+    assert spawn['nodes'] == spawn['edges'] == []
+    def unavailable():
+        raise OSError('fixture data unavailable')
+    monkeypatch.setattr(server, '_raw_graph', unavailable)
+    compact = http('/api/graph?all=1&topology_only=1')
+    assert compact['topology_only'] is True and compact['degraded'] is True
+    assert compact['nodes'] == compact['edges'] == compact['spawn'] == []
+    assert compact['error'] == 'OSError: fixture data unavailable'
 
 
 def test_spawn_only_keeps_the_recency_window(roster, http):
@@ -381,3 +471,46 @@ def test_a_retry_after_failures_stays_the_only_computation(roster):
     assert peak[0] == 1
     assert results.count("error") == 2 and results.count(b"ok") == 2, results
     assert flight._states == {}
+
+
+def test_network_shows_graph_error_instead_of_a_successful_empty_count():
+    """NETWORKはHTTP成功の空graphでも解決エラーを正常な0件に見せない。"""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is unavailable")
+    html = pathlib.Path(server.__file__).with_name("index.html").read_text()
+    body = html[html.index("async function netTick(){"):]
+    body = body[:body.index("\n}\n") + 2]
+    harness = r"""
+const info={innerHTML:'',textContent:''};
+const document={getElementById:()=>info};
+const gmap=new Map(),gEls={node:new Map()};
+let gWin='all',gWinLabel='',graphStateAt,gedges=[],gspawn=[];
+let netRenderKey=JSON.stringify([[],[],[]]);
+const netDims=()=>({w:800,h:600}),refreshPanelButtons=()=>{};
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+let payload={nodes:[],edges:[],spawn:[],degraded:true,error:'Project <missing> not found'};
+const fetch=async()=>({status:200,json:async()=>payload});
+"""
+    script = harness + body + r"""
+(async()=>{
+ await netTick();
+ const failed=info.innerHTML;
+ payload={nodes:[],edges:[],spawn:[],degraded:false,total:0};
+ await netTick();
+ console.log(JSON.stringify({failed,recovered:info.innerHTML,caught:info.textContent}));
+})().catch(e=>{console.error(e);process.exit(1)});
+"""
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True,
+                            check=True, timeout=10)
+    displayed = json.loads(result.stdout)
+    assert "DEGRADED" in displayed["failed"]
+    assert "Project &lt;missing&gt; not found" in displayed["failed"]
+    assert "nodes" not in displayed["failed"]
+    assert "<missing>" not in displayed["failed"]
+    assert "DEGRADED" not in displayed["recovered"]
+    assert "<b>0</b> nodes" in displayed["recovered"]
+    assert displayed["caught"] == ""

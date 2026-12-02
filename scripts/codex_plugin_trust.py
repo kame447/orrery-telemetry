@@ -53,17 +53,26 @@ def atomic_json(path: Path, value: dict) -> None:
 
 
 class AppServer:
-    def __init__(self, binary: str, home: Path, cwd: Path, timeout: float = 30):
+    def __init__(self, binary: str, home: Path, cwd: Path, timeout: float = 30,
+                 *, argv=None, environment=None):
         self.deadline = time.monotonic() + timeout
-        environment = os.environ.copy()
+        environment = dict(os.environ if environment is None else environment)
         environment['CODEX_HOME'] = str(home)
-        self.process = subprocess.Popen(
-            [binary, 'app-server'], cwd=cwd, env=environment,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
         self.selector = selectors.DefaultSelector()
-        self.selector.register(self.process.stdout, selectors.EVENT_READ)
+        self.process = None
+        try:
+            self.process = subprocess.Popen(
+                [binary, 'app-server'] if argv is None else argv, cwd=cwd, env=environment,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.selector.register(self.process.stdout, selectors.EVENT_READ)
+        except BaseException:
+            try:
+                self.close()
+            except BaseException:
+                pass  # Preserve the constructor failure after attempting cleanup.
+            raise
         self.buffer = b''
         self.request_id = 0
 
@@ -114,16 +123,24 @@ class AppServer:
         raise TrustUnavailable('app-server timeout')
 
     def close(self):
-        self.selector.close()
-        if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGTERM)
-            try:
-                self.process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.process.pid, signal.SIGKILL)
-                self.process.wait(timeout=2)
-        for stream in (self.process.stdin, self.process.stdout):
-            stream.close()
+        try:
+            self.selector.close()
+        finally:
+            # Selector failure must not skip child/pipe cleanup.
+            if self.process is not None:
+                try:
+                    if self.process.poll() is None:
+                        os.killpg(self.process.pid, signal.SIGTERM)
+                        try:
+                            self.process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(self.process.pid, signal.SIGKILL)
+                            self.process.wait(timeout=2)
+                finally:
+                    try:
+                        self.process.stdin.close()
+                    finally:
+                        self.process.stdout.close()
 
     def __exit__(self, *args):
         self.close()
@@ -141,17 +158,17 @@ def scoped_hooks(server, cwd: Path, plugin_id: str, root: Path):
         raise TrustUnavailable('hook discovery is incomplete')
     hooks = [h for h in matches[0].get('hooks', []) if h.get('pluginId') == plugin_id]
     definition = json.loads((root/'hooks/hooks.json').read_text())['hooks']
-    expected = {''.join(c for c in event.lower() if c.isalnum()): groups
+    expected = {''.join(c for c in event.lower() if c.isalnum()):
+                    [handler for group in groups for handler in group['hooks']]
                 for event, groups in definition.items()}
-    if len(hooks) != sum(len(g['hooks']) for groups in expected.values() for g in groups):
+    if len(hooks) != sum(len(handlers) for handlers in expected.values()):
         raise TrustUnavailable('expected plugin hooks are missing or duplicated')
     seen = set()
     keys = set()
     for hook in hooks:
         event = ''.join(c for c in hook.get('eventName', '').lower() if c.isalnum())
-        if event not in expected or event in seen:
+        if event not in expected:
             raise TrustUnavailable('unexpected plugin hook event')
-        seen.add(event)
         key = hook.get('key')
         if key in keys or not isinstance(key, str):
             raise TrustUnavailable('hook key is duplicated or unavailable')
@@ -164,12 +181,19 @@ def scoped_hooks(server, cwd: Path, plugin_id: str, root: Path):
         handler = hook.get('handler') or {'type': hook.get('handlerType'),
                                           'command': hook.get('command'),
                                           'async': hook.get('async', False)}
-        configured = expected[event][0]['hooks'][0]
-        allowed_commands = {configured['command'], configured['command'].replace('$PLUGIN_ROOT', str(root))}
-        if (handler.get('command') not in allowed_commands or handler.get('type') != 'command'
-                or handler.get('async', False) != configured.get('async', False)
-                or not isinstance(hook.get('timeoutSec'), int) or hook['timeoutSec'] <= 0):
+        candidates = []
+        for index, configured in enumerate(expected[event]):
+            allowed_commands = {configured['command'], configured['command'].replace('$PLUGIN_ROOT', str(root))}
+            if (handler.get('command') in allowed_commands and handler.get('type') == 'command'
+                    and handler.get('async', False) == configured.get('async', False)):
+                candidates.append(index)
+        if (len(candidates) != 1 or not isinstance(hook.get('timeoutSec'), int)
+                or hook['timeoutSec'] <= 0):
             raise TrustUnavailable('hook definition mismatch')
+        declared_hook = (event, candidates[0])
+        if declared_hook in seen:
+            raise TrustUnavailable('expected plugin hooks are missing or duplicated')
+        seen.add(declared_hook)
     return sorted(hooks, key=lambda h: h['key'])
 
 
@@ -218,6 +242,21 @@ def apply_trust(plan: dict):
             'plugin_id': plan['plugin_id'], 'shared_codex_home': str(home), 'hook_count': len(hooks)}
 
 
+def _persisted_trust_state(current_hash: str) -> dict:
+    """Codex persists a composite hook/content hash as two separate fields."""
+    if not isinstance(current_hash, str):
+        raise TrustUnavailable('invalid reviewed hook hash')
+    parts = current_hash.split('/')
+    if len(parts) not in (1, 2) or any(
+        re.fullmatch(r'sha256:[0-9a-f]{64}', part) is None for part in parts
+    ):
+        raise TrustUnavailable('invalid reviewed hook hash')
+    state = {'trusted_hash': parts[0], 'enabled': True}
+    if len(parts) == 2:
+        state['trusted_content_hash'] = parts[1]
+    return state
+
+
 def verify_approved_plan(plan: dict) -> None:
     """Read-only verification of the approved placement and persisted trust.
 
@@ -246,7 +285,10 @@ def verify_approved_plan(plan: dict) -> None:
     if not isinstance(plugin_id,str) or not re.fullmatch(r'agentstack-codex-app@[a-z0-9-]+',plugin_id) or config.get('plugins',{}).get(plugin_id,{}).get('enabled') is not True:
         raise TrustUnavailable('approved plugin is not enabled')
     state = config.get('hooks', {}).get('state', {})
-    if not plan.get('hooks') or any(state.get(h['key']) != {'trusted_hash': h['currentHash'], 'enabled': True} for h in plan['hooks']):
+    if not plan.get('hooks') or any(
+        state.get(h['key']) != _persisted_trust_state(h['currentHash'])
+        or state[h['key']].get('enabled') is not True for h in plan['hooks']
+    ):
         raise TrustUnavailable('approved hook trust is not present')
 
 

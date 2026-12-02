@@ -109,6 +109,7 @@ AGENTSTACK_PROJECT_KEY
 AGENTSTACK_PROTECTED_ROOTS
 AGENTSTACK_EXTRA_PROTECTED_ROOTS
 AGENTSTACK_PORT
+AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS
 AGENTSTACK_LABEL_PREFIX
 AGENTSTACK_MAIL_LAUNCHD_LABEL
 AGENTSTACK_TERMINAL
@@ -118,6 +119,7 @@ AGENTSTACK_PYTHON
 AGENTSTACK_MAIL_STATE_ROOT
 AGENTSTACK_MAIL_DIR
 AGENTSTACK_MAIL_MANAGEMENT_SOCKET
+AGENTSTACK_MAIL_TOOLS_LOG_ENABLED
 AGENTSTACK_LANG
 AGENTSTACK_MURMUR
 AGENTSTACK_DELIVERABLE_ROOTS
@@ -131,6 +133,7 @@ AGENTSTACK_AUTO_OPEN_CHILD
 AGENTSTACK_SPAWN_DIRS
 AGENTSTACK_SPAWN_ROOTS
 AGENTSTACK_WORKTREE_ROOT
+AGENTSTACK_CODEX_SANDBOX
 AGENTSTACK_CODEX_CHILD_APPROVAL
 AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY
 AGENTSTACK_CODEX_NETWORK
@@ -138,10 +141,15 @@ AGENTSTACK_CHILD_DEFAULT_TOOLS
 AGENTSTACK_CODEX_ADD_DIRS
 AGENTSTACK_CHILD_RESUME_RETENTION_DAYS
 AGENTSTACK_CODEX_BIN
+AGENTSTACK_WSL_ANCHOR
 AGENTSTACK_PORTRAITS_DIR
 AGENTSTACK_CUSTOM_PORTRAITS
 AGENTSTACK_CLAUDE_MODELS
 AGENTSTACK_CODEX_MODELS
+AGENTSTACK_CODEX_DEFAULT_MODEL
+AGENTSTACK_CODEX_DEFAULT_EFFORT
+AGENTSTACK_DSH_NODE
+AGENTSTACK_MANAGED_SPAWN_CONFIG
 "
 
 # The order itself, with no I/O: EXPLICIT, else INSTALLED, else DEFAULT.
@@ -228,10 +236,13 @@ agentstack_resolve_extra_protected_roots() {
 # EXTRAS marks an installed legacy value as migrated; it does not legitimize
 # a different inherited ROOTS value from an older shell or tmux server.
 agentstack_warn_legacy_protected_roots() {
-    local roots="$1" extras="$2"
-    local env_file="${3:-${AGENTSTACK_HOME:-$HOME/.agentstack}/env.sh}"
+    local project="$1" work_dir="$2" roots="$3" extras="$4"
+    local env_file="${5:-${AGENTSTACK_HOME:-$HOME/.agentstack}/env.sh}"
     local inherited="${AGENTSTACK_PROTECTED_ROOTS:-}" installed="" legacy="" extras_present=""
     if [ "${AGENTSTACK_PROTECTION_CONTEXT:-}" = workspace-v1 ] &&
+       [ "${AGENTSTACK_PROJECT_KEY:-}" = "$project" ] &&
+       [ "${PROJECT_KEY:-}" = "$project" ] &&
+       [ "${AGENTSTACK_PROJECT_WORK_DIR:-}" = "$work_dir" ] &&
        [ "${AGENTSTACK_EXTRA_PROTECTED_ROOTS:-}" = "$extras" ] &&
        [ "$inherited" = "$roots" ]; then
         return 0
@@ -302,7 +313,7 @@ agentstack_physical_dir() {
 #   resolver supplies its usual live > installed > cwd fallback;
 # - work_dir/worktree_root describe the actual target workspace.
 # A namespace may intentionally span repositories. Workspace provenance and
-# mandatory protection come from TARGET. The launcher separately retains
+# default protection comes from TARGET (not its Git root). The launcher separately retains
 # configured extra roots; a namespace path is never workspace ownership proof.
 agentstack_resolve_invocation_context() {
     [ "$#" -ge 1 ] && [ "$#" -le 2 ] || return 2
@@ -352,6 +363,10 @@ agentstack_resolve_invocation_context() {
                 return 1
                 ;;
         esac
+        case "$common" in
+            /*) agentstack_physical_dir "$common" >/dev/null || return 1 ;;
+            *) agentstack_physical_dir "$work_dir/$common" >/dev/null || return 1 ;;
+        esac
     fi
 
     if [ "$#" -eq 2 ]; then
@@ -371,7 +386,7 @@ print(json.dumps({
     "project_key": project_key,
     "work_dir": work_dir,
     "worktree_root": worktree_root or None,
-    "protected_roots": [worktree_root or work_dir],
+    "protected_roots": [work_dir],
 }, separators=(",", ":")))
 PY
 }
@@ -432,6 +447,13 @@ try:
     for root in workspace_roots:
         if root not in roots:
             roots.append(root)
+    # Mail treats GLOB_MARKERS as patterns and normalizes backslashes to '/'.
+    # Reject both in physical roots to preserve literal reservation names.
+    unsupported_characters = "*?[\\"
+    for root in roots:
+        markers = "".join(char for char in unsupported_characters if char in root)
+        if markers:
+            raise ValueError(f"protected root contains characters unsupported by ORRERY Mail {markers!r}: {root}")
     print("\n".join(fields + [":".join(roots), ":".join(extras), "end"]))
 except (KeyError, TypeError, ValueError) as exc:
     print(f"agentstack: invalid launch context: {exc}", file=sys.stderr)
@@ -440,7 +462,8 @@ PYCONTEXT
 )" || return 1
     while IFS= read -r value; do fields+=("$value"); done <<< "$decoded"
     [ "${#fields[@]}" -eq 5 ] || return 1
-    agentstack_warn_legacy_protected_roots "${fields[2]}" "${fields[3]}" || return 1
+    agentstack_warn_legacy_protected_roots "${fields[0]}" "${fields[1]}" \
+        "${fields[2]}" "${fields[3]}" || return 1
     AGENTSTACK_PROJECT_KEY="${fields[0]}"
     PROJECT_KEY="${fields[0]}"
     AGENTSTACK_PROJECT_WORK_DIR="${fields[1]}"

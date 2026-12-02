@@ -310,9 +310,10 @@ def _env_for_a_complete_dry_run(tmp_path: pathlib.Path) -> dict[str, str]:
 
 def test_child_default_tools_accepts_cli_grammar_before_installing(tmp_path):
     env = _env_for_a_complete_dry_run(tmp_path)
-    result = _run(env, "--dry-run", "--child-default-tools", "browser,screen:operate")
+    selection = "browser,screen:operate;dsh=;hermes=mcp:notes"
+    result = _run(env, "--dry-run", "--child-default-tools", selection)
     assert result.returncode == 0, result.stderr
-    assert "child default tools: browser,screen:operate" in result.stdout
+    assert f"child default tools: {selection}" in result.stdout
 
 
 def test_child_default_tools_rejects_invalid_syntax_before_writing(tmp_path):
@@ -526,6 +527,24 @@ def test_invalid_installed_protection_still_stops_with_only_explicit_python(tmp_
     assert result.returncode == 2
     assert "expansion inside double quotes" in result.stderr
     assert path.read_bytes() == before
+    assert "preflight: passed" not in result.stdout
+
+
+@pytest.mark.parametrize("name", ["AGENTSTACK_PROTECTED_ROOTS", "AGENTSTACK_EXTRA_PROTECTED_ROOTS"])
+@pytest.mark.parametrize("first", ["OTHER=value", "OTHER=value MORE=value"])
+def test_multiple_export_operands_stop_real_dry_run_without_writing(tmp_path, name, first):
+    env = _env_with_working_deps(tmp_path)
+    _installed_env_sh(env, f"export {first} {name}=/previous/scope\n")
+    path = pathlib.Path(env["AGENTSTACK_HOME"]) / "env.sh"
+    before = path.read_bytes()
+
+    result = _run(env, "--dry-run")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "multiple export operands" in result.stderr
+    assert path.read_bytes() == before
+    assert not (path.parent / "install-state.json").exists()
+    assert not list(path.parent.glob("env.sh.*"))
     assert "preflight: passed" not in result.stdout
 
 

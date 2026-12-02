@@ -41,10 +41,20 @@ LEGACY_MAIL_RETIRE_PLANNED=false
 ASSUME_YES="${AGENTSTACK_ASSUME_YES:-0}"
 TIER="tier1"
 TIER_OPTION=""
+DSH_OPT_IN=""
+HERMES_OPT_IN=""
+DSH_NODE="${AGENTSTACK_DSH_NODE:-}"
+MANAGED_SPAWN_CONFIG_SETTING="${AGENTSTACK_MANAGED_SPAWN_CONFIG:-}"
+RUNTIME_MODE_SETTING="${AGENTSTACK_RUNTIME_MODE:-}"
+FRESH_CONTEXT_SETTING="${AGENTSTACK_FRESH_CLIENT_CONTEXT:-}"
+FRESH_SOCKET_SETTING="${AGENTSTACK_FRESH_DASHBOARD_SOCKET:-}"
+DASHBOARD_ALLOWED_ORIGINS_SETTING="${AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS:-}"
+HARNESS_CACHE="${AGENTSTACK_HARNESS_CACHE:-}"
 INSTALL_DIR="${AGENTSTACK_HOME:-$HOME/.agentstack}"
 MAIL_DB_EXPLICIT="${AGENTSTACK_MAIL_DB+x}"
 MAIL_ENV_EXPLICIT="${AGENTSTACK_MAIL_ENV+x}"
 MAIL_HTTP_BEARER_MODE="disabled"
+MAIL_TOOLS_LOG_ENABLED_SETTING="${AGENTSTACK_MAIL_TOOLS_LOG_ENABLED:-}"
 # Explicit values only; the rest come from the previous env.sh or the defaults
 # once the options are parsed (see "setting resolution" below). Options record
 # the env.sh name they set in OPTION_GIVEN, so an empty option value counts too.
@@ -71,6 +81,7 @@ WORKTREE_ROOT_SETTING="${AGENTSTACK_WORKTREE_ROOT:-}"
 # installed env.sh > product default (approval `never`, network on, no extra
 # writable roots). Children run unattended, so the defaults avoid prompts
 # nobody is there to answer.
+CODEX_SANDBOX_SETTING="${AGENTSTACK_CODEX_SANDBOX:-}"
 CODEX_CHILD_APPROVAL_SETTING="${AGENTSTACK_CODEX_CHILD_APPROVAL:-}"
 CODEX_CHILD_CONFIG_OVERLAY_SETTING="${AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY:-}"
 CODEX_NETWORK_SETTING="${AGENTSTACK_CODEX_NETWORK:-}"
@@ -84,13 +95,19 @@ CHILD_RESUME_RETENTION_DAYS_SETTING="${AGENTSTACK_CHILD_RESUME_RETENTION_DAYS:-}
 # command worked from a shell (2026-09-08). Resolve it here, in the operator's
 # shell, and persist it: explicit > installed env.sh > `command -v codex`.
 CODEX_BIN_SETTING="${AGENTSTACK_CODEX_BIN:-}"
+# WSL only: whether the dashboard keeps the distro running while agents work
+# (dashboard/wsl_anchor.py). Same lifecycle: explicit > installed env.sh > 1.
+WSL_ANCHOR_SETTING="${AGENTSTACK_WSL_ANCHOR:-}"
 # Dashboard-only settings with the same lifecycle: read at install, persisted
 # into env.sh and the service definition, inherited on re-install.
 PORTRAITS_DIR_SETTING="${AGENTSTACK_PORTRAITS_DIR:-}"
 CUSTOM_PORTRAITS_SETTING="${AGENTSTACK_CUSTOM_PORTRAITS:-}"
 CLAUDE_MODELS_SETTING="${AGENTSTACK_CLAUDE_MODELS:-}"
 CODEX_MODELS_SETTING="${AGENTSTACK_CODEX_MODELS:-}"
+CODEX_DEFAULT_MODEL_SETTING="${AGENTSTACK_CODEX_DEFAULT_MODEL:-}"
+CODEX_DEFAULT_EFFORT_SETTING="${AGENTSTACK_CODEX_DEFAULT_EFFORT:-}"
 PYTHON_BIN="${AGENTSTACK_PYTHON:-}"
+WITH_MOBILE_PUSH=false
 PYTHON_CHOICE="${AGENTSTACK_PYTHON:-}"
 PYTHON_REQUESTED=""
 PYTHON_INHERITED=""
@@ -127,7 +144,15 @@ Options:
   --dry-run              Print planned actions without writing files
   -y, --assume-yes       Pre-approve MCP/settings/managed-block prompts only
   --dashboard-only       Tier0 footprint; install dashboard assets only
+  --with-mobile-push     Prepare optional phone notification dependencies (no permission or delivery)
   --scoped               Tier2 placeholder; no user-settings merge
+  --enable-dsh           DeepSeek 表示と固定 dsh runtime を導入（子の起動なし）
+  --enable-hermes        固定 Hermes を専用 managed root に導入（鍵なし）
+  --disable-hermes       Hermes opt-in を無効化（導入済みfileはuninstallまで保持）
+  --dsh-node PATH        既存 Node >=24.2 の絶対path（Node自体は取得しない）
+  --managed-spawn-config PATH  私有manifestの絶対pathを保存しdashboardへ渡す
+  --harness-cache PATH   dsh offline cacheとHermes固定sourceの取得元（PMは別途取得）
+  --disable-dsh          DeepSeek のロゴ配信と残高表示を無効化（既存fileは保持）
   --install-dir PATH     Default: ~/.agentstack
   --project-key PATH     Required on first install; existing env.sh is reused
   --port PORT            Default: existing env.sh, else 8770
@@ -183,7 +208,8 @@ Options:
                          Absolute path to a TOML fragment merged over every
                          macOS/Linux Codex child's config.toml (default:
                          existing env.sh, else disabled)
-  --child-default-tools SPEC  default child tools (same grammar as --tools; empty by default)
+  --child-default-tools SPEC  default child tools (same grammar as --tools; empty by default).
+                         Append ;claude=SPEC, ;codex=SPEC, ;dsh=SPEC or ;hermes=SPEC to override.
   --codex-network MODE   on or off: sandbox network access for Codex children
                          (default: existing env.sh, else on)
   --codex-bin PATH       Codex CLI executable used by the dashboard and child
@@ -196,6 +222,10 @@ Options:
                          Keep normal-finished Claude/Codex child resume credentials
                          for this many days (default: existing env.sh, else 30;
                          0 restores full deletion)
+  --no-wsl-anchor        WSL (legacy dashboard): turn off the automatic hold.
+                         The default holds WSL while agents work and releases
+                         the hold after 60 idle seconds. The choice is saved in
+                         env.sh; --wsl-anchor restores the hold.
   -h, --help             Show this help
 
 --assume-yes is not --force: validation and safety errors remain fatal. It must
@@ -209,6 +239,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=true
+      export PYTHONDONTWRITEBYTECODE=1
       shift
       ;;
     --retire-legacy-mail)
@@ -246,6 +277,35 @@ while [[ $# -gt 0 ]]; do
       ;;
     -y|--assume-yes)
       ASSUME_YES=1
+      shift
+      ;;
+    --with-mobile-push)
+      WITH_MOBILE_PUSH=true
+      shift
+      ;;
+    --enable-hermes)
+      HERMES_OPT_IN="enable"
+      shift
+      ;;
+    --disable-hermes)
+      HERMES_OPT_IN="disable"
+      shift
+      ;;
+    --dsh-node|--harness-cache|--managed-spawn-config)
+      [[ $# -ge 2 ]] || { echo "error: $1 needs a path" >&2; exit 2; }
+      case "$1" in
+        --dsh-node) DSH_NODE="$2"; OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_DSH_NODE" ;;
+        --managed-spawn-config) MANAGED_SPAWN_CONFIG_SETTING="$2"; OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_MANAGED_SPAWN_CONFIG" ;;
+        *) HARNESS_CACHE="$2" ;;
+      esac
+      shift 2
+      ;;
+    --enable-dsh)
+      DSH_OPT_IN="enable"
+      shift
+      ;;
+    --disable-dsh)
+      DSH_OPT_IN="disable"
       shift
       ;;
     --dashboard-only)
@@ -341,6 +401,16 @@ while [[ $# -gt 0 ]]; do
       CODEX_BIN_SETTING="$2"
       OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_CODEX_BIN"
       shift 2
+      ;;
+    --no-wsl-anchor)
+      WSL_ANCHOR_SETTING=0
+      OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_WSL_ANCHOR"
+      shift
+      ;;
+    --wsl-anchor)
+      WSL_ANCHOR_SETTING=1
+      OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_WSL_ANCHOR"
+      shift
       ;;
     -h|--help)
       usage
@@ -474,7 +544,7 @@ fi
 AGENTSTACK_LEGACY_PROJECT_KEY="$(agentstack_installed_env_value AGENTSTACK_PROJECT_KEY "$INSTALL_DIR/env.sh")"
 export AGENTSTACK_LEGACY_PROJECT_KEY
 PROJECT_KEY="$(agentstack_resolve_project_key "" "$INSTALL_DIR/env.sh" 0)"
-if [[ -z "$PROJECT_KEY" ]]; then
+if [[ -z "$PROJECT_KEY" && "${AGENTSTACK_RUNTIME_MODE:-$(agentstack_installed_env_value AGENTSTACK_RUNTIME_MODE "$INSTALL_DIR/env.sh")}" != fresh ]]; then
   echo "error: project key is required on first install; pass --project-key /absolute/path/to/project or set AGENTSTACK_PROJECT_KEY" >&2
   exit 2
 fi
@@ -572,14 +642,13 @@ esac
 #
 # - Explicit includes an empty value: `AGENTSTACK_VAULT=` or `--codex-add-dirs ""`
 #   puts that one setting back to its default.
-# - env.sh writes every value out, defaults included, so it also records which
-#   were chosen (AGENTSTACK_CHOSEN_SETTINGS). Only those are inherited; a default
-#   written out follows the current default next time. An env.sh from before
-#   that record counts a value as chosen when it differs from today's default,
-#   except PATH and Python, which the installer always worked out itself.
+# - Keep saved nondefault values even when the choice record is absent or
+#   incomplete (#354). Record them for subsequent installs. A recorded choice
+#   equal to today's default remains a choice; removing a value or explicitly
+#   clearing it still returns that setting to its default.
 # - A value in the environment equal to what env.sh recorded is an echo of
 #   env.sh (cockpit's update.sh and some shell profiles source it), not a new
-#   choice: it keeps the status it had. An option is always a request. Only
+#   choice: normal inheritance or reset applies. An option is always a request. Only
 #   an env.sh with the record can be echoed; before it, the value is explicit.
 # - --reset-settings drops the previous choices. What names the data and the
 #   services running on it (project key, extra protected roots, the Mail state and
@@ -645,7 +714,8 @@ resolve_setting() {
   elif [[ -n "$saved" ]] && {
     [[ "$mode" == kept ]] ||
       { [[ "$RESET_SETTINGS" != 1 ]] &&
-        { [[ "$mode" == found ]] || setting_previously_chosen "$name" "$saved" "$default"; }; }
+        { [[ "$mode" == found ]] || [[ "$saved" != "$default" ]] ||
+          setting_previously_chosen "$name" "$saved" "$default"; }; }
   }; then
     value="$saved"
     SETTING_SOURCE=saved
@@ -662,10 +732,24 @@ resolve_setting() {
 # --- end setting resolution ---
 
 resolve_setting PORT AGENTSTACK_PORT 8770
+resolve_setting DSH_NODE AGENTSTACK_DSH_NODE "" kept
+resolve_setting MANAGED_SPAWN_CONFIG_SETTING AGENTSTACK_MANAGED_SPAWN_CONFIG ""
+resolve_setting RUNTIME_MODE_SETTING AGENTSTACK_RUNTIME_MODE legacy kept
+resolve_setting FRESH_CONTEXT_SETTING AGENTSTACK_FRESH_CLIENT_CONTEXT "" kept
+resolve_setting FRESH_SOCKET_SETTING AGENTSTACK_FRESH_DASHBOARD_SOCKET "" kept
+resolve_setting DASHBOARD_ALLOWED_ORIGINS_SETTING AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS ""
 resolve_setting LABEL_PREFIX AGENTSTACK_LABEL_PREFIX org.agentstack kept
 LABEL_PREFIX_SOURCE="$SETTING_SOURCE"
 resolve_setting TERMINAL AGENTSTACK_TERMINAL auto
 resolve_setting MCP_URL AGENTSTACK_MCP_URL http://127.0.0.1:18765/mcp kept
+resolve_setting MAIL_TOOLS_LOG_ENABLED_SETTING AGENTSTACK_MAIL_TOOLS_LOG_ENABLED true
+case "$MAIL_TOOLS_LOG_ENABLED_SETTING" in
+  true|false) ;;
+  *) echo "error: AGENTSTACK_MAIL_TOOLS_LOG_ENABLED must be true or false" >&2; exit 2 ;;
+esac
+# The canonical Mail controller reads env.sh before starting its runner.
+# Keep this setting outside the immutable per-build service render.
+export AGENTSTACK_MAIL_TOOLS_LOG_ENABLED="$MAIL_TOOLS_LOG_ENABLED_SETTING"
 resolve_setting PATH_VALUE AGENTSTACK_PATH /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 # An explicit AGENTSTACK_PYTHON must work or the install stops; one recorded
 # before is only tried first, and select_python searches again without it.
@@ -682,12 +766,21 @@ resolve_setting AUTO_OPEN_CHILD_SETTING AGENTSTACK_AUTO_OPEN_CHILD 1
 resolve_setting SPAWN_DIRS_SETTING AGENTSTACK_SPAWN_DIRS
 resolve_setting SPAWN_ROOTS_SETTING AGENTSTACK_SPAWN_ROOTS
 resolve_setting WORKTREE_ROOT_SETTING AGENTSTACK_WORKTREE_ROOT "$INSTALL_DIR/worktrees"
+resolve_setting CODEX_SANDBOX_SETTING AGENTSTACK_CODEX_SANDBOX workspace-write
 resolve_setting CODEX_CHILD_APPROVAL_SETTING AGENTSTACK_CODEX_CHILD_APPROVAL never
 resolve_setting CODEX_CHILD_CONFIG_OVERLAY_SETTING AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY
 resolve_setting CODEX_NETWORK_SETTING AGENTSTACK_CODEX_NETWORK on
 resolve_setting CHILD_DEFAULT_TOOLS_SETTING AGENTSTACK_CHILD_DEFAULT_TOOLS
 resolve_setting CODEX_ADD_DIRS_SETTING AGENTSTACK_CODEX_ADD_DIRS
 resolve_setting CHILD_RESUME_RETENTION_DAYS_SETTING AGENTSTACK_CHILD_RESUME_RETENTION_DAYS 30
+resolve_setting WSL_ANCHOR_SETTING AGENTSTACK_WSL_ANCHOR 1
+case "$WSL_ANCHOR_SETTING" in
+  0|1) ;;
+  *)
+    echo "error: AGENTSTACK_WSL_ANCHOR must be 0 or 1 (got: $WSL_ANCHOR_SETTING)" >&2
+    exit 2
+    ;;
+esac
 # --- codex launcher resolution (tests extract from here to the end marker) ---
 # Candidate search and probing (WSL Windows-shim rejection, the `--version`
 # timeout, the probe-kill cleanup) live in hooks/codex-bin.sh, loaded above,
@@ -806,6 +899,8 @@ resolve_setting CUSTOM_PORTRAITS_SETTING AGENTSTACK_CUSTOM_PORTRAITS
 # An empty AGENTSTACK_CLAUDE_MODELS is itself a choice: the built-in list.
 resolve_setting CLAUDE_MODELS_SETTING AGENTSTACK_CLAUDE_MODELS
 resolve_setting CODEX_MODELS_SETTING AGENTSTACK_CODEX_MODELS
+resolve_setting CODEX_DEFAULT_MODEL_SETTING AGENTSTACK_CODEX_DEFAULT_MODEL
+resolve_setting CODEX_DEFAULT_EFFORT_SETTING AGENTSTACK_CODEX_DEFAULT_EFFORT
 
 # Pass the new settings as data, never interpolate them into Python source.
 export AGENTSTACK_CLAUDE_MODELS="$CLAUDE_MODELS_SETTING"
@@ -945,6 +1040,26 @@ say() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+# Show actual changes only for these documented, non-secret settings. Never
+# dump arbitrary saved settings: other values may contain credentials.
+report_setting_changes() {
+  [[ -f "$SETTINGS_ENV_FILE" ]] || return 0
+  local name before after
+  for name in AGENTSTACK_AUTO_OPEN_CHILD AGENTSTACK_PORTRAITS_DIR; do
+    before="$(agentstack_installed_env_value "$name" "$SETTINGS_ENV_FILE")"
+    case "$name" in
+      AGENTSTACK_AUTO_OPEN_CHILD)
+        before="${before:-1}"
+        after="$AUTO_OPEN_CHILD_SETTING"
+        ;;
+      AGENTSTACK_PORTRAITS_DIR) after="$PORTRAITS_DIR_SETTING" ;;
+    esac
+    if [[ "$before" != "$after" ]]; then
+      say "setting change: $name: ${before:-(empty)} -> ${after:-(empty)}"
+    fi
+  done
+}
+
 # Each `:`-separated entry must be absolute or start with `~` (the dashboard
 # expands `~` itself). A missing directory is only a warning: presets often
 # name checkouts that are cloned after the install.
@@ -983,6 +1098,10 @@ case "$AUTO_OPEN_CHILD_SETTING" in
     echo "error: AGENTSTACK_AUTO_OPEN_CHILD must be 0 or 1" >&2
     exit 2
     ;;
+esac
+case "$CODEX_SANDBOX_SETTING" in
+  read-only|workspace-write|danger-full-access) ;;
+  *) die "AGENTSTACK_CODEX_SANDBOX must be read-only, workspace-write or danger-full-access" ;;
 esac
 case "$CODEX_CHILD_APPROVAL_SETTING" in
   never|on-request|on-failure|untrusted) ;;
@@ -1253,10 +1372,26 @@ preflight_python() {
     return
   fi
   if [[ -n "$CHILD_DEFAULT_TOOLS_SETTING" ]] && ! "$PYTHON_BIN" \
-      "$REPO_ROOT/hooks/child_tools.py" parse --provider claude \
-      --tools "$CHILD_DEFAULT_TOOLS_SETTING" >/dev/null; then
-    preflight_error "--child-default-tools must use the --tools grammar"
+      "$REPO_ROOT/hooks/child_tools.py" validate-defaults -- "$CHILD_DEFAULT_TOOLS_SETTING"; then
+    preflight_error "--child-default-tools must use the --tools grammar, with optional ;provider=SPEC overrides"
   fi
+}
+
+preflight_codex_defaults() {
+  local model="${CODEX_DEFAULT_MODEL_SETTING:-}" effort="${CODEX_DEFAULT_EFFORT_SETTING:-}"
+  local family
+  family="$(printf '%s_' "$model" | tr '[:upper:]' '[:lower:]')"
+  family="${family%_}"
+  case "$family" in
+    ""|sol|terra|luna|astra) ;;
+    *) [[ ${#model} -le 128 && "$model" =~ ^gpt-[a-z0-9]+([._-][a-z0-9]+)*$ ]] || preflight_error "invalid AGENTSTACK_CODEX_DEFAULT_MODEL" ;;
+  esac
+  effort="$(printf '%s_' "$effort" | tr '[:upper:]' '[:lower:]')"
+  effort="${effort%_}"
+  case "$effort" in
+    ""|none|minimal|low|medium|high|xhigh|max|ultra) ;;
+    *) preflight_error "invalid AGENTSTACK_CODEX_DEFAULT_EFFORT" ;;
+  esac
 }
 
 normalize_path() {
@@ -1510,6 +1645,11 @@ mcp_endpoint_listening() {
 }
 
 preflight_agent_mail_port() {
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
+    # Resolve the endpoint from the prepared context before probing it. The
+    # legacy default port is not evidence about a fresh installation.
+    return
+  fi
   if [[ "$PREFLIGHT_SKIP_PORT" == "1" ]]; then
     say "preflight: ORRERY Mail port check skipped by AGENTSTACK_PREFLIGHT_SKIP_PORT=1"
     return
@@ -1562,6 +1702,7 @@ run_preflight() {
   preflight_required_commands
   preflight_platform
   preflight_python
+  preflight_codex_defaults
   preflight_target_writable
   preflight_agent_mail_port
   preflight_finish
@@ -1677,7 +1818,99 @@ raise SystemExit(1)
 PY
 }
 
+fresh_environment_json() {
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]]; then printf '%s\n' '{}'; return; fi
+  "$PYTHON_BIN" - "$INSTALL_DIR" "$FRESH_CONTEXT_SETTING" "$FRESH_SOCKET_SETTING" \
+    "${AGENTSTACK_FRESH_SERVER_CONFIG:-}" "${ORRERY_FRESH_MAIL_INSTANCE_ID:-}" <<'PY'
+import json,sys
+home,context,socket,config,instance=sys.argv[1:]
+print(json.dumps(dict(AGENTSTACK_HOME=home,AGENTSTACK_RUNTIME_MODE='fresh',
+    AGENTSTACK_FRESH_CLIENT_CONTEXT=context,AGENTSTACK_FRESH_DASHBOARD_SOCKET=socket,
+    AGENTSTACK_FRESH_SERVER_CONFIG=config,ORRERY_FRESH_MAIL_INSTANCE_ID=instance)))
+PY
+}
+
+prepare_fresh_install() {
+  [[ -n "$FRESH_CONTEXT_SETTING" && -n "$FRESH_SOCKET_SETTING" ]] || die FRESH_HOST_PREPARATION_REQUIRED
+  [[ -z "${AGENTSTACK_CLIENT_CONFIG:-}" && -z "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}" ]] || die FRESH_CONTEXT_CONFLICT
+  # The same configured Python runs the installed dashboard, watcher and
+  # host wrapper. A source-only projection cannot prove that runtime exists.
+  "$PYTHON_BIN" -c 'from agentstack_mail.fresh_client import startup_projection; from agentstack_mail.fresh_targets import Targets' \
+    >/dev/null 2>&1 || die FRESH_RUNTIME_PYTHON_UNAVAILABLE
+  local projected
+  projected="$(PYTHONPATH="$REPO_ROOT/packages/agentstack_mail/src" "$PYTHON_BIN" - \
+    "$FRESH_CONTEXT_SETTING" "$FRESH_SOCKET_SETTING" "$REPO_ROOT/bin/lib/runtime_tmux.py" \
+    "${AGENTSTACK_MCP_URL:-}" <<'PY'
+import runpy,shlex,sys
+from pathlib import Path
+from agentstack_mail.fresh_client import startup_projection
+try:
+    p=startup_projection(sys.argv[1])
+    if sys.argv[4] and sys.argv[4]!=p['endpoint']:raise ValueError
+    runpy.run_path(sys.argv[3])['validate_socket'](Path(sys.argv[2]))
+except Exception:
+    raise SystemExit('FRESH_INSTALL_PREPARATION_INVALID') from None
+for k,v in dict(AGENTSTACK_FRESH_SERVER_CONFIG=p['server_config'],
+    ORRERY_FRESH_MAIL_INSTANCE_ID=p['mail_instance_id'],MCP_URL=p['endpoint'],
+    NATIVE_MAIL_STATE_ROOT=str(Path(p['server_config']).parent)).items():
+    print('export '+k+'='+shlex.quote(v))
+PY
+)" || die FRESH_INSTALL_PREPARATION_INVALID
+  eval "$projected"
+  export AGENTSTACK_RUNTIME_MODE=fresh AGENTSTACK_FRESH_CLIENT_CONTEXT="$FRESH_CONTEXT_SETTING"
+  export AGENTSTACK_FRESH_DASHBOARD_SOCKET="$FRESH_SOCKET_SETTING"
+  export AGENTSTACK_INSTALL_FRESH_ENV="$(fresh_environment_json)"
+}
+
+resolve_fresh_mail_connection() {
+  local render_id saved_env saved_mode saved_deployment
+  NATIVE_MAIL_ENROLL_AVAILABLE=false
+  MAIL_DB="$NATIVE_MAIL_STATE_ROOT/storage.sqlite3"
+  render_id="$(native_mail_render_id "$NATIVE_MAIL_SOURCE_ID" "$NATIVE_MAIL_VENV" "$MCP_URL" "$NATIVE_MAIL_STATE_ROOT")"
+  NATIVE_MAIL_ENV="$NATIVE_MAIL_SERVICE_ROOT/renders/fresh-$NATIVE_MAIL_SOURCE_ID-$render_id/service.env"
+  NATIVE_MAIL_RUNNER="$(dirname "$NATIVE_MAIL_ENV")/run-agentstack-mail.sh"
+  NATIVE_MAIL_DEPLOYMENT="$(dirname "$NATIVE_MAIL_ENV")/deployment.json"
+  NATIVE_MAIL_EXISTING=false
+  PROVISION_NATIVE_MAIL=true
+  if mcp_endpoint_listening; then
+    saved_mode="$(agentstack_installed_env_value AGENTSTACK_RUNTIME_MODE "$ENV_FILE")"
+    saved_env="$(agentstack_installed_env_value AGENTSTACK_MAIL_ENV "$ENV_FILE")"
+    [[ "$saved_mode" == fresh && -n "$saved_env" ]] || die FRESH_SERVICE_FOREIGN_ENDPOINT
+    [[ "$(agentstack_installed_env_value AGENTSTACK_FRESH_SERVER_CONFIG "$ENV_FILE")" == "$AGENTSTACK_FRESH_SERVER_CONFIG" ]] || die FRESH_SERVICE_CONFIG_MISMATCH
+    [[ "$MAIL_UPDATE_MODE" == keep ]] || die FRESH_MAIL_UPDATE_REQUIRES_OPERATOR_STOP
+    NATIVE_MAIL_ENV="$saved_env";NATIVE_MAIL_RUNNER="$(dirname "$saved_env")/run-agentstack-mail.sh"
+    NATIVE_MAIL_DEPLOYMENT="$(dirname "$saved_env")/deployment.json"
+    native_mailctl "$NATIVE_MAIL_ENV" "$NATIVE_MAIL_RUNNER" status >/dev/null || die FRESH_SERVICE_FOREIGN_ENDPOINT
+    saved_deployment="$("$PYTHON_BIN" - "$NATIVE_MAIL_DEPLOYMENT" "$NATIVE_MAIL_ENV" \
+      "$NATIVE_MAIL_STATE_ROOT" "$MCP_URL" "$AGENTSTACK_FRESH_SERVER_CONFIG" "$ORRERY_FRESH_MAIL_INSTANCE_ID" <<'PY'
+import shlex,sys
+from pathlib import Path
+from agentstack_mail.fresh_runtime import _read_private
+try:
+    value=_read_private(Path(sys.argv[1]))
+    if (value['kind'],value['runtime_mode'],value['service_env'],value['state_root'],value['mcp_url'],
+            value['fresh_config'],value['mail_instance_id'])!=('orrery-mail-deployment-v1','fresh',*sys.argv[2:]):raise ValueError
+    candidate=Path(value['candidate_venv'])
+    if not candidate.is_absolute() or not (candidate/'bin/python').is_file():raise ValueError
+    fields=dict(NATIVE_MAIL_VENV=str(candidate),NATIVE_MAIL_SOURCE_ID=value['source_id'])
+except Exception:raise SystemExit('FRESH_SERVICE_DEPLOYMENT_INVALID') from None
+for key,item in fields.items():print('export '+key+'='+shlex.quote(item))
+PY
+)" || die FRESH_SERVICE_DEPLOYMENT_INVALID
+    eval "$saved_deployment"
+    NATIVE_MAIL_ENROLL_BIN=""
+    NATIVE_MAIL_EXISTING=true
+    PROVISION_NATIVE_MAIL=false
+  fi
+  MAIL_ENV="$NATIVE_MAIL_ENV"
+  AGENT_MAIL_ENV_RESULT="$MAIL_ENV"
+}
+
 resolve_native_mail_connection() {
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
+    resolve_fresh_mail_connection
+    return
+  fi
   local expected_db resolved_db database_url explicit_db render_id explicit_mail_env
   expected_db="$(normalize_path "$NATIVE_MAIL_STATE_ROOT/storage.sqlite3")"
   NATIVE_MAIL_STATE_ROOT="$(normalize_path "$NATIVE_MAIL_STATE_ROOT")"
@@ -2047,6 +2280,7 @@ validate_repo_assets() {
   for source in "$RUNTIME_SCHEMA_SOURCE" "$RUNTIME_FIXTURE_SOURCE" "${RUNTIME_CLIENT_CONTRACT_SOURCES[@]}" "${RUNTIME_PUBLIC_ENTRY_SOURCES[@]}"; do
     [[ -f "$source" ]] || die "missing runtime client contract: ${source#"$REPO_ROOT"/}; use a complete source checkout or archive"
   done
+  [[ -f "$REPO_ROOT/bin/agentstack-protected-roots" ]] || die "missing bin/agentstack-protected-roots"
   [[ -f "$REPO_ROOT/dashboard/server.py" ]] || die "missing dashboard/server.py"
   [[ -f "$REPO_ROOT/dashboard/index.html" ]] || die "missing dashboard/index.html"
   [[ -d "$REPO_ROOT/dashboard/assets" ]] || die "missing dashboard/assets"
@@ -2057,10 +2291,17 @@ validate_repo_assets() {
     [[ -f "$REPO_ROOT/hooks/settings.template.json" ]] || die "missing hooks/settings.template.json"
     [[ -d "$REPO_ROOT/skills" ]] || die "missing skills directory"
     [[ -f "$REPO_ROOT/claude/CLAUDE.md" ]] || die "missing claude/CLAUDE.md"
+    for source in templates/fresh/claude/CLAUDE.md templates/fresh/codex/AGENTS.md \
+        integrations/codex_app/schemas/migrations/001_delivery_state.sql; do
+      [[ -f "$REPO_ROOT/$source" ]] || die "missing fresh preparation payload: $source"
+    done
   fi
   [[ -f "$MERGE_SETTINGS_SCRIPT" ]] || die "missing scripts/lib/merge_settings.py"
   [[ -f "$MERGE_CLAUDE_MCP_SCRIPT" ]] || die "missing scripts/lib/merge_claude_mcp.py"
   [[ -f "$SCRIPT_DIR/lib/mcp_endpoint.py" ]] || die "missing scripts/lib/mcp_endpoint.py"
+  [[ -f "$SCRIPT_DIR/lib/wslconfig.py" ]] || die "missing scripts/lib/wslconfig.py"
+  [[ -f "$REPO_ROOT/dashboard/wsl_anchor.py" ]] || die "missing dashboard/wsl_anchor.py"
+  [[ -f "$REPO_ROOT/dashboard/systemd_dashboard.py" ]] || die "missing dashboard/systemd_dashboard.py"
   [[ -f "$SCRIPT_DIR/lib/mail_required_features.json" ]] || die "missing scripts/lib/mail_required_features.json"
   [[ -f "$SCRIPT_DIR/lib/mail_update_notice.py" ]] || die "missing scripts/lib/mail_update_notice.py"
   [[ -f "$SCRIPT_DIR/lib/agentstack-persistent-launcher.sh" ]] || \
@@ -2147,11 +2388,40 @@ launchd_dashboard_pid() {
     sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\).*$/\1/p' | sed -n '1p'
 }
 
+systemd_dashboard_pid() {
+  [[ "$PREFLIGHT_OS" == "Linux" ]] || return 1
+  local pid
+  pid="$(systemd_dashboard_probe)" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+systemd_dashboard_probe() {
+  "$PYTHON_BIN" "$REPO_ROOT/dashboard/systemd_dashboard.py" inspect \
+    "$HOME/.config/systemd/user/$LABEL.service" "$DASHBOARD_DIR/service_runner.py" \
+    "$PYTHON_BIN" "${SYSTEMD_DASHBOARD_PREVIOUS_PYTHON:-}"
+}
+
+require_systemd_dashboard_slot() {
+  [[ "$DRY_RUN" != true ]] || return 0
+  local rc=0
+  systemd_dashboard_probe >/dev/null || rc=$?
+  [[ "$rc" == 0 || "$rc" == 3 ]] || die "refusing to replace the unverified systemd dashboard $LABEL.service"
+}
+
+remove_systemd_dashboard() {
+  systemd_dashboard_probe >/dev/null || die "refusing to stop the unverified systemd dashboard $LABEL.service"
+  systemctl --user disable --now -- "$LABEL.service" || die "could not disable $LABEL.service"
+  rm -f "$HOME/.config/systemd/user/$LABEL.service"
+  systemctl --user daemon-reload || die "could not reload systemd after removing $LABEL.service"
+}
+
 supervised_dashboard_pid() {
   local pidfile="$RUNTIME_DIR/dashboard.pid" pid
   pid="$(sed -n '1p' "$pidfile" 2>/dev/null || true)"
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
+  supervised_pid_runs_dashboard "$pid" || return 1
   printf '%s\n' "$pid"
 }
 
@@ -2160,6 +2430,9 @@ MANAGED_SUPERVISED_PID=""
 listener_is_managed_dashboard() {
   local listener_pid="$1" manager_pid
   manager_pid="$(launchd_dashboard_pid || true)"
+  if [[ -z "$manager_pid" ]]; then
+    manager_pid="$(systemd_dashboard_pid 2>/dev/null || true)"
+  fi
   if [[ -n "$manager_pid" ]] && pid_is_same_or_descendant "$listener_pid" "$manager_pid"; then
     return 0
   fi
@@ -2198,21 +2471,42 @@ check_port() {
   fi
 }
 
+dashboard_under_wsl() {
+  [[ -r /proc/version ]] && grep -qi microsoft /proc/version 2>/dev/null
+}
+
 detect_service_kind() {
   if [[ "$PREFLIGHT_OS" == "Darwin" ]]; then
     echo "launchd"
     return
   fi
-  if [[ -r /proc/version ]] && grep -qi microsoft /proc/version 2>/dev/null; then
-    echo "nohup"
-    return
-  fi
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    if dashboard_under_wsl; then
+      local linger
+      if ! linger="$(loginctl show-user "$(id -u)" --property=Linger --value 2>/dev/null)" || [[ "$linger" != yes ]]; then
+        warn 'WSL: using supervised background; to enable dashboard startup at boot, run loginctl enable-linger "$USER" and reinstall'
+        echo "nohup"
+        return
+      fi
+    fi
     echo "systemd-user"
     return
   fi
   echo "nohup"
 }
+
+# The installer records the hold setting. Other Windows clients may keep
+# WSL running after the dashboard releases its own hold.
+report_wsl_anchor() {
+  [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == legacy ]] || return 0
+  dashboard_under_wsl || return 0
+  if [[ "$WSL_ANCHOR_SETTING" == "1" ]]; then
+    say "WSL: the dashboard holds WSL while agents work and releases its hold after 60 idle seconds (--no-wsl-anchor to turn off)"
+  else
+    say "WSL: the dashboard hold is off (AGENTSTACK_WSL_ANCHOR=0); keep an Ubuntu window open while agents work"
+  fi
+}
+
 
 create_layout() {
   plan "create install layout under $INSTALL_DIR"
@@ -2310,12 +2604,16 @@ RUNTIME_SCHEMA_SOURCE="$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/s
 RUNTIME_FIXTURE_SOURCE="$REPO_ROOT/packages/agentstack_mail/fixtures/global-server-s2a.json"
 RUNTIME_CLIENT_CONTRACT_SOURCES=(
   "$REPO_ROOT/bin/lib/instruction_blocks.py"
+  "$REPO_ROOT/bin/lib/harness_instructions.md"
   "$REPO_ROOT/bin/lib/instruction_contract.json"
   "$REPO_ROOT/bin/lib/instruction_templates.json"
   "$REPO_ROOT/scripts/codex_plugin_trust.py"
   "$REPO_ROOT/scripts/codex-reservation-status.py"
   "$REPO_ROOT/scripts/build-codex-app-marketplace.py"
   "$REPO_ROOT/bin/lib/runtime_delivery.py"
+  "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/show_files.py"
+  "$REPO_ROOT/bin/lib/protected_roots.py"
+  "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/reservation_paths.py"
   "$REPO_ROOT/bin/lib/runtime_operator.py"
   "$REPO_ROOT/bin/lib/runtime_observation.py"
   "$REPO_ROOT/bin/lib/runtime_tmux.py"
@@ -2387,7 +2685,7 @@ copy_core_tree() {
 # this, hooks/spawn_child.sh silently falls back to the shared endpoint and the
 # child must read its own token instead of the proxy injecting it.
 #
-# Only the runtime subset ships here (the runner plus the package it imports).
+# The runtime subset and schemas also support explicit fresh hook preparation.
 # The full optional bridge — daemon, launchd, marketplace — still comes from
 # scripts/install-codex-app-integration.sh into this same directory.
 install_child_mcp_proxy() {
@@ -2408,7 +2706,7 @@ import sys
 
 source, dest = (pathlib.Path(p) for p in sys.argv[1:3])
 ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
-for name in ("plugin", "src"):
+for name in ("plugin", "src", "schemas"):
     src = source / name
     if not src.is_dir():
         continue
@@ -2421,22 +2719,80 @@ PY
   chmod +x "$dest_dir/plugin/scripts/run-mcp.sh" 2>/dev/null || true
 }
 
+install_dsh_presentation() {
+  # 通常の更新で意図せず有効化しない。未指定なら既存の選択を保持する。
+  [[ -n "${DSH_OPT_IN:-}" ]] || return 0
+  plan "DeepSeek opt-in: ${DSH_OPT_IN}（runtime・Node・鍵の取得なし）"
+  [[ "$DRY_RUN" != true ]] || return 0
+  local enabled=false
+  local temporary
+  mkdir -p "$DASHBOARD_DIR"
+  if [[ "$DSH_OPT_IN" == enable ]]; then
+    mkdir -p "$DASHBOARD_DIR/assets"
+    cp "$REPO_ROOT/integrations/dsh/assets/deepseek.svg" "$DASHBOARD_DIR/assets/deepseek.svg"
+    enabled=true
+  fi
+  # copy途中の通常の失敗では有効にならないよう、選択は最後に置換する。
+  temporary="$(mktemp "$DASHBOARD_DIR/.dsh-provider.XXXXXX")"
+  printf '{"enabled":%s}\n' "$enabled" > "$temporary"
+  chmod 600 "$temporary"
+  mv -f "$temporary" "$DASHBOARD_DIR/dsh-provider.json"
+}
+
+install_managed_harnesses() {
+  local harness choice
+  # Ordinary updates may predate the saved env setting. Recover the existing
+  # non-secret runtime reference; an explicit empty choice still wins.
+  if [[ -z "$DSH_NODE" && -z "${AGENTSTACK_DSH_NODE+x}" ]] &&
+     [[ " ${OPTION_GIVEN:-} " != *" AGENTSTACK_DSH_NODE "* ]] &&
+     [[ -f "$INSTALL_DIR/harnesses/dsh/current.json" ]]; then
+    DSH_NODE="$("$PYTHON_BIN" - "$INSTALL_DIR/harnesses/dsh/current.json" <<'PYNODE'
+import json,sys
+print(json.load(open(sys.argv[1])).get('node', ''))
+PYNODE
+)"
+  fi
+  local args=(--repo "$REPO_ROOT" --install "$INSTALL_DIR" --node "$DSH_NODE" --python "$PYTHON_BIN")
+  [[ "$DRY_RUN" != true ]] || args+=(--dry-run)
+  [[ -z "$HARNESS_CACHE" ]] || args+=(--cache "$HARNESS_CACHE")
+  [[ -z "${MANAGED_SPAWN_CONFIG_SETTING:-}" ]] || args+=(--managed-spawn-config "$MANAGED_SPAWN_CONFIG_SETTING")
+  for harness in dsh hermes; do
+    if [[ "$harness" == dsh ]]; then choice="${DSH_OPT_IN:-keep}"; else choice="${HERMES_OPT_IN:-keep}"; fi
+    "$PYTHON_BIN" "$SCRIPT_DIR/lib/managed_harness_install.py" \
+      --harness "$harness" --choice "$choice" "${args[@]}"
+  done
+}
+
 install_payload() {
   if [[ "$TIER" != "tier0" ]]; then
     copy_core_tree "$REPO_ROOT/hooks" "$HOOKS_DIR" "hooks"
     copy_tree "$REPO_ROOT/skills" "$SKILLS_DIR"
     copy_tree "$REPO_ROOT/codex" "$INSTALL_DIR/codex"
     copy_tree "$REPO_ROOT/claude" "$INSTALL_DIR/claude"
+    copy_tree "$REPO_ROOT/templates/fresh" "$INSTALL_DIR/templates/fresh"
+    plan "install explicit fresh hook preparation helpers -> $INSTALL_DIR/scripts"
+    if [[ "$DRY_RUN" != true ]]; then
+      mkdir -p "$INSTALL_DIR/scripts"
+      cp "$SCRIPT_DIR/codex_plugin_trust.py" "$SCRIPT_DIR/build-codex-app-marketplace.py" "$INSTALL_DIR/scripts/"
+    fi
     install_child_mcp_proxy
   else
     plan "skip hooks copy for --dashboard-only"
     plan "skip skills copy for --dashboard-only"
+    # Balance and native credential readers use the same internal reference.
+    plan "copy internal credential reader -> $HOOKS_DIR/llm_secret_reader.py"
+    if [[ "$DRY_RUN" != true ]]; then
+      mkdir -p "$HOOKS_DIR"
+      cp "$REPO_ROOT/hooks/llm_secret_reader.py" "$HOOKS_DIR/llm_secret_reader.py"
+      cp "$REPO_ROOT/hooks/native_connections.py" "$HOOKS_DIR/native_connections.py"
+    fi
   fi
   copy_core_tree "$REPO_ROOT/dashboard" "$DASHBOARD_DIR" "dashboard"
   # agentctl validates protection settings even in dashboard-only installs,
   # which intentionally do not install the hooks tree.
   plan "copy literal protection reader -> $DASHBOARD_DIR/installed-env.py"
   if [[ "$DRY_RUN" != true ]]; then
+    mkdir -p "$DASHBOARD_DIR"
     cp "$REPO_ROOT/hooks/installed-env.py" "$DASHBOARD_DIR/installed-env.py"
   fi
   plan "copy VERSION -> $INSTALL_DIR/VERSION"
@@ -2452,8 +2808,10 @@ install_payload() {
     cp "$MERGE_CLAUDE_MCP_SCRIPT" "$BIN_DIR/agentstack-merge-claude-mcp"
     mkdir -p "$BIN_DIR/lib"
     cp "$SCRIPT_DIR/lib/mcp_endpoint.py" "$BIN_DIR/lib/mcp_endpoint.py"
+    cp "$SCRIPT_DIR/lib/wslconfig.py" "$BIN_DIR/lib/wslconfig.py"
     cp "$SCRIPT_DIR/lib/mail_required_features.json" "$BIN_DIR/lib/mail_required_features.json"
     cp "$SCRIPT_DIR/lib/mail_update_notice.py" "$BIN_DIR/lib/mail_update_notice.py"
+    cp "$SCRIPT_DIR/lib/install_examples.py" "$BIN_DIR/lib/install_examples.py"
     cp "$REPO_ROOT/bin/lib/agentstack-launch.sh" "$BIN_DIR/lib/agentstack-launch.sh"
     cp "$REPO_ROOT/bin/lib/agentstack-register.sh" "$BIN_DIR/lib/agentstack-register.sh"
     cp "$REPO_ROOT/bin/lib/runtime_client.py" "$BIN_DIR/lib/runtime_client.py"
@@ -2468,6 +2826,7 @@ install_payload() {
       chmod +x "$BIN_DIR/$(basename "$runtime_source")"
     done
     cp "$REPO_ROOT/bin/agentstack-runtime-client" "$BIN_DIR/agentstack-runtime-client"
+    cp "$REPO_ROOT/bin/agentstack-protected-roots" "$BIN_DIR/agentstack-protected-roots"
     cp "$REPO_ROOT/bin/lib/agentstack-scientists.sh" "$BIN_DIR/lib/agentstack-scientists.sh"
     rm -f "$BIN_DIR/lib/agentstack-managed-block.sh"
     cp "$REPO_ROOT/bin/agent-start" "$BIN_DIR/agent-start"
@@ -2484,6 +2843,9 @@ install_payload() {
     cp "$REPO_ROOT/bin/agentstack-persistent-deliver" "$BIN_DIR/agentstack-persistent-deliver"
     cp "$REPO_ROOT/bin/agentstack-preregister-child" "$BIN_DIR/agentstack-preregister-child"
     cp "$REPO_ROOT/bin/agentstack-await-reply" "$BIN_DIR/agentstack-await-reply"
+    # Phone access helper; it creates no launchd job until the person turns
+    # Phone access on (cockpit Settings or `agentstack-mobile apply`).
+    cp "$REPO_ROOT/bin/agentstack-mobile" "$BIN_DIR/agentstack-mobile"
     cp "$REPO_ROOT/bin/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-codex-bootstrap"
     cp "$REPO_ROOT/bin/agentstack-resume" "$BIN_DIR/agentstack-resume"
     cp "$REPO_ROOT/bin/agentstack-purge-child-resume" "$BIN_DIR/agentstack-purge-child-resume"
@@ -2495,9 +2857,9 @@ install_payload() {
       "$BIN_DIR/agentstack-merge-claude-mcp" \
       "$BIN_DIR/agent-start" "$BIN_DIR/agent-start-codex" "$BIN_DIR/agentstack-reregister" "$BIN_DIR/agentstack-enroll" \
       "$BIN_DIR/agentstack-persistent" "$BIN_DIR/agentstack-persistent-deliver" \
-      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" \
+      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-mobile" \
       "$BIN_DIR/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-resume" "$BIN_DIR/agentstack-purge-child-resume" "$BIN_DIR/agentstack-codex-setup" "$BIN_DIR/agentstack-claude-setup" \
-      "$BIN_DIR/agentstack-mailctl"
+      "$BIN_DIR/agentstack-mailctl" "$BIN_DIR/agentstack-protected-roots"
   fi
 }
 
@@ -2774,10 +3136,16 @@ write_env_file() {
   if [[ "$DRY_RUN" == true ]]; then
     return
   fi
+  local fresh_env='{}'
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then fresh_env="$(fresh_environment_json)"; fi
   umask 077
   AGENTSTACK_INSTALL_EXTRA_PROTECTED_ROOTS="${EXTRA_PROTECTED_ROOTS-}" \
   AGENTSTACK_INSTALL_LEGACY_PROTECTED_ROOTS="${LEGACY_PROTECTED_ROOTS-}" \
   AGENTSTACK_INSTALL_PRESERVE_LEGACY_PROTECTED_ROOTS="${PRESERVE_LEGACY_PROTECTED_ROOTS:-false}" \
+  AGENTSTACK_INSTALL_FRESH_ENV="$fresh_env" \
+  AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
+  AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
+  AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
   "$PYTHON_BIN" - "$ENV_FILE" <<PY
 import os
 import pathlib
@@ -2788,6 +3156,7 @@ import tempfile
 path = pathlib.Path(sys.argv[1])
 values = {
     "AGENTSTACK_PORT": "$PORT",
+    "AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS": os.environ.get("AGENTSTACK_INSTALL_DASHBOARD_ORIGINS", ""),
     "AGENTSTACK_LABEL_PREFIX": "$LABEL_PREFIX",
     # An install that chose its own label prefix gets its own mail service
     # label too. Otherwise agentstack-mailctl falls back to the built-in
@@ -2809,6 +3178,7 @@ values = {
     "AGENTSTACK_SPAWN_DIRS": "$SPAWN_DIRS_SETTING",
     "AGENTSTACK_SPAWN_ROOTS": "$SPAWN_ROOTS_SETTING",
     "AGENTSTACK_WORKTREE_ROOT": "$WORKTREE_ROOT_SETTING",
+    "AGENTSTACK_CODEX_SANDBOX": "$CODEX_SANDBOX_SETTING",
     "AGENTSTACK_CODEX_CHILD_APPROVAL": "$CODEX_CHILD_APPROVAL_SETTING",
     "AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY": "$CODEX_CHILD_CONFIG_OVERLAY_SETTING",
     "AGENTSTACK_CODEX_NETWORK": "$CODEX_NETWORK_SETTING",
@@ -2816,10 +3186,15 @@ values = {
     "AGENTSTACK_CODEX_ADD_DIRS": "$CODEX_ADD_DIRS_SETTING",
     "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "$CHILD_RESUME_RETENTION_DAYS_SETTING",
     "AGENTSTACK_CODEX_BIN": "$CODEX_BIN_SETTING",
+    "AGENTSTACK_WSL_ANCHOR": "$WSL_ANCHOR_SETTING",
     "AGENTSTACK_PORTRAITS_DIR": "$PORTRAITS_DIR_SETTING",
     "AGENTSTACK_CUSTOM_PORTRAITS": "$CUSTOM_PORTRAITS_SETTING",
     "AGENTSTACK_CLAUDE_MODELS": os.environ.get("AGENTSTACK_CLAUDE_MODELS", ""),
     "AGENTSTACK_CODEX_MODELS": "$CODEX_MODELS_SETTING",
+    "AGENTSTACK_CODEX_DEFAULT_MODEL": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL"],
+    "AGENTSTACK_CODEX_DEFAULT_EFFORT": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT"],
+    "AGENTSTACK_DSH_NODE": "$DSH_NODE",
+    "AGENTSTACK_MANAGED_SPAWN_CONFIG": "$MANAGED_SPAWN_CONFIG_SETTING",
     "AGENTSTACK_HOOKS_DIR": "$HOOKS_DIR",
     "AGENTSTACK_SKILLS_DIR": "$SKILLS_DIR",
     "AGENTSTACK_RUNTIME_DIR": "$RUNTIME_DIR",
@@ -2833,11 +3208,12 @@ values = {
     "AGENTSTACK_DASHBOARD_RESTART_DELAY": "$DASHBOARD_RESTART_DELAY",
     "AGENTSTACK_VAULT": "$VAULT_SETTING",
     "AGENTSTACK_PYTHON": "$PYTHON_BIN",
+    "AGENTSTACK_MAIL_TOOLS_LOG_ENABLED": "$MAIL_TOOLS_LOG_ENABLED_SETTING",
     "AGENTSTACK_RUNTIME_MODE": "${AGENTSTACK_RUNTIME_MODE:-legacy}",
     "AGENTSTACK_GLOBAL_SERVER_CONFIG": "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}",
     "AGENTSTACK_PATH": "$PATH_VALUE",
-    # Which of the values above were chosen, not written-out defaults: only
-    # these are inherited by the next install.
+    # Record chosen values; the next install also preserves saved nondefaults
+    # even when their names are absent from this list.
     "AGENTSTACK_CHOSEN_SETTINGS": "$CHOSEN_SETTINGS",
 }
 values.update({
@@ -2847,6 +3223,9 @@ values.update({
 })
 if os.environ["AGENTSTACK_INSTALL_PRESERVE_LEGACY_PROTECTED_ROOTS"] == "true":
     values.update({"AGENTSTACK_PROTECTED_ROOTS": os.environ["AGENTSTACK_INSTALL_LEGACY_PROTECTED_ROOTS"]})
+if values['AGENTSTACK_RUNTIME_MODE']=='fresh':
+    values.update(__import__('json').loads(os.environ['AGENTSTACK_INSTALL_FRESH_ENV']))
+    values['AGENTSTACK_MAIL_RUNNER'] = "$NATIVE_MAIL_RUNNER"
 lines = ["# Generated by ORRERY Telemetry install.sh", "# Do not put secrets in this file.", ""]
 for key, value in values.items():
     lines.append(f"export {key}={shlex.quote(value)}")
@@ -3062,12 +3441,29 @@ initialize_native_mail_state() {
     die "ORRERY Mail bootstrap did not create its canonical database/archive"
 }
 
+write_fresh_mail_runner() {
+  plan "render prepared fresh Mail runner $NATIVE_MAIL_RUNNER"
+  [[ "$DRY_RUN" != true ]] || return
+  mkdir -p "$(dirname "$NATIVE_MAIL_ENV")" "$NATIVE_MAIL_SERVICE_ROOT/runtime"
+  "$PYTHON_BIN" - "$NATIVE_MAIL_ENV" "$AGENTSTACK_FRESH_SERVER_CONFIG" "$ORRERY_FRESH_MAIL_INSTANCE_ID" <<'PY'
+from pathlib import Path
+import sys
+path=Path(sys.argv[1])
+payload='AGENTSTACK_RUNTIME_MODE=fresh\nAGENTSTACK_FRESH_SERVER_CONFIG='+sys.argv[2]+'\nORRERY_FRESH_MAIL_INSTANCE_ID='+sys.argv[3]+'\n'
+if '\n' in sys.argv[2] or '\r' in sys.argv[2]:raise SystemExit('FRESH_SERVICE_CONFIG_INVALID')
+if path.exists() and path.read_text()!=payload:raise SystemExit('FRESH_SERVICE_RENDER_CONFLICT')
+path.write_text(payload);path.chmod(0o600)
+PY
+  render_native_mail_runner
+}
+
 render_native_mail_runner() {
   "$PYTHON_BIN" - "$NATIVE_MAIL_RUNNER" \
     "$NATIVE_MAIL_VENV/bin/agentstack-mail-service" \
     "$NATIVE_MAIL_VENV/bin/agentstack-mail" "$NATIVE_MAIL_ENV" \
     "$NATIVE_MAIL_STATE_ROOT" "$NATIVE_MAIL_SOURCE_ID" "$NATIVE_MAIL_VENV" \
-    "$MCP_URL" "$NATIVE_MAIL_ENROLL_BIN" "$NATIVE_MAIL_DEPLOYMENT" "$BIN_DIR/lib/runtime_client.py" "$PYTHON_BIN" "${AGENTSTACK_RUNTIME_MODE:-legacy}" <<'PY'
+    "$MCP_URL" "$NATIVE_MAIL_ENROLL_BIN" "$NATIVE_MAIL_DEPLOYMENT" "$BIN_DIR/lib/runtime_client.py" "$PYTHON_BIN" "${AGENTSTACK_RUNTIME_MODE:-legacy}" \
+    "${AGENTSTACK_FRESH_SERVER_CONFIG:-}" "${ORRERY_FRESH_MAIL_INSTANCE_ID:-}" <<'PY'
 import json
 import pathlib
 import shlex
@@ -3087,6 +3483,8 @@ import sys
     runtime_client,
     python_bin,
     runtime_mode,
+    fresh_config,
+    fresh_instance,
 ) = sys.argv[1:]
 command = [
     service, "foreground",
@@ -3096,6 +3494,11 @@ command = [
 ]
 if runtime_mode == "global":
     command = [python_bin, runtime_client, "service-exec", *command]
+elif runtime_mode == 'fresh':
+    from urllib.parse import urlsplit
+    port=urlsplit(mcp_url).port
+    command=[service,'foreground','--server-executable',str(pathlib.Path(candidate_venv)/'bin/python'),
+        '--env-file',env_file,'--state-root',state_root,'--fresh-config',fresh_config,'--fresh-port',str(port)]
 payload = "\n".join([
     "#!/usr/bin/env bash",
     "set -u",
@@ -3133,6 +3536,8 @@ deployment = {
     "state_root": state_root,
     "mcp_url": mcp_url,
 }
+if runtime_mode == 'fresh':
+    deployment.update(runtime_mode='fresh',fresh_config=fresh_config,mail_instance_id=fresh_instance)
 deployment_payload = json.dumps(
     deployment, sort_keys=True, separators=(",", ":")
 ) + "\n"
@@ -3491,6 +3896,7 @@ verify_native_mail_candidate_offline() {
   else
     say "verifying candidate $NATIVE_MAIL_VENV on scratch port $port in $scratch (waits up to ${timeout}s)"
     env -i HOME="$scratch/home" PATH=/usr/bin:/bin AGENTSTACK_MAIL_ENV_FILE="$scratch/service.env" \
+      AGENTSTACK_MAIL_TOOLS_LOG_ENABLED="$MAIL_TOOLS_LOG_ENABLED_SETTING" \
       "$NATIVE_MAIL_VENV/bin/agentstack-mail" > "$scratch/server.log" 2>&1 &
     MAIL_VERIFY_SERVER_PID=$!
     # In the background and collected with `wait`: bash runs a trap only after
@@ -3736,6 +4142,14 @@ update_native_mail() {
 
 ensure_native_agentstack_mail() {
   AGENT_MAIL_NAME_CAPABILITY_JSON='{"status":"honored","evidence":"agentstack-cutover-profile","enforcement_mode":"passthrough","mail_dir":"","detail":"ORRERY Mail service env requires passthrough","warning":""}'
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
+    if [[ "$NATIVE_MAIL_EXISTING" != true ]]; then
+      ensure_native_mail_candidate
+      write_fresh_mail_runner
+      if [[ "$DRY_RUN" != true ]]; then native_mailctl "$NATIVE_MAIL_ENV" "$NATIVE_MAIL_RUNNER" start; fi
+    fi
+    return
+  fi
   if [[ "$NATIVE_MAIL_EXISTING" == true ]]; then
     if [[ "$MAIL_UPDATE_PLANNED" == true ]]; then
       update_native_mail
@@ -4230,6 +4644,10 @@ AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR
 AGENTSTACK_RUNTIME_MODE=${AGENTSTACK_RUNTIME_MODE:-legacy}
 AGENTSTACK_GLOBAL_SERVER_CONFIG=${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}
 ENVLIST
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
+    printf 'AGENTSTACK_FRESH_SERVER_CONFIG=%s\n' "$AGENTSTACK_FRESH_SERVER_CONFIG"
+    printf 'AGENTSTACK_PYTHON=%s\n' "$PYTHON_BIN"
+  fi
 } # end mail_watcher_environment
 
 render_mail_watcher_unit() {
@@ -4268,6 +4686,9 @@ plist = {
     "StandardErrorPath": logfile,
     "EnvironmentVariables": env,
 }
+if env.get('AGENTSTACK_RUNTIME_MODE')=='fresh':
+    plist['ProgramArguments'] = ['/usr/bin/env','-u','AGENTSTACK_FRESH_CLIENT_CONTEXT',
+        *plist['ProgramArguments'],'--fresh-config',env['AGENTSTACK_FRESH_SERVER_CONFIG']]
 path = pathlib.Path(dst)
 tmp = path.with_suffix(path.suffix + ".tmp")
 tmp.write_bytes(plistlib.dumps(plist))
@@ -4297,7 +4718,11 @@ for line in env_blob.splitlines():
     if "=" in line:
         key, value = line.split("=", 1)
         print(f"Environment={key}={quote(value)}")
-print(f"ExecStart=/bin/bash {quote(script)}")
+arguments='/bin/bash '+quote(script)
+values=dict(line.split('=',1) for line in env_blob.splitlines() if '=' in line)
+if values.get('AGENTSTACK_RUNTIME_MODE')=='fresh':
+    arguments = '/usr/bin/env -u AGENTSTACK_FRESH_CLIENT_CONTEXT '+arguments+' --fresh-config '+quote(values['AGENTSTACK_FRESH_SERVER_CONFIG'])
+print('ExecStart='+arguments)
 PY_UNIT
     printf 'Restart=always\nRestartSec=5\n'
     printf 'StandardOutput=append:%s\nStandardError=append:%s\n\n' \
@@ -4466,6 +4891,7 @@ render_launchd_plist() {
       __RUNTIME_MODE__ "${AGENTSTACK_RUNTIME_MODE:-legacy}"
       __GLOBAL_SERVER_CONFIG__ "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}"
       __PORT__ "$PORT"
+      __DASHBOARD_ALLOWED_ORIGINS__ "${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}"
       __MAIL_DB__ "$MAIL_DB"
       __MAIL_ENV__ "$MAIL_ENV"
       __MAIL_HOME__ "$MAIL_HOME"
@@ -4491,6 +4917,8 @@ render_launchd_plist() {
       __PORTRAITS_DIR__ "$PORTRAITS_DIR_SETTING"
       __CUSTOM_PORTRAITS__ "$CUSTOM_PORTRAITS_SETTING"
       __CODEX_MODELS__ "$CODEX_MODELS_SETTING"
+      __CODEX_DEFAULT_MODEL__ "$CODEX_DEFAULT_MODEL_SETTING"
+      __CODEX_DEFAULT_EFFORT__ "$CODEX_DEFAULT_EFFORT_SETTING"
       __HOOKS_DIR__ "$HOOKS_DIR"
       __RUNTIME_DIR__ "$RUNTIME_DIR"
       __PERSISTENT_PROFILES_DIR__ "$PERSISTENT_PROFILES_DIR"
@@ -4499,6 +4927,8 @@ render_launchd_plist() {
       __DASHBOARD_LOG_BACKUPS__ "$DASHBOARD_LOG_BACKUPS"
       __DASHBOARD_RESTART_DELAY__ "$DASHBOARD_RESTART_DELAY"
       __MANAGED_AGENTS_FILE__ "$MANAGED_AGENTS_FILE"
+      __DSH_NODE__ "$DSH_NODE"
+      __MANAGED_SPAWN_CONFIG__ "$MANAGED_SPAWN_CONFIG_SETTING"
       __VAULT__ "$VAULT_SETTING"
       __PATH__ "$PATH_VALUE"
     )
@@ -4526,6 +4956,11 @@ overlay_entry = (
     + "</string>\n"
 )
 text = text.replace(overlay_marker, overlay_entry + overlay_marker)
+if repl.get('__RUNTIME_MODE__')=='fresh':
+    import json,plistlib
+    data=plistlib.loads(text.encode())
+    data['EnvironmentVariables'].update(json.loads(os.environ['AGENTSTACK_INSTALL_FRESH_ENV']))
+    text=plistlib.dumps(data).decode()
 tmp = dst.with_suffix(dst.suffix + ".tmp")
 tmp.write_text(text, encoding="utf-8")
 tmp.replace(dst)
@@ -4541,14 +4976,20 @@ render_systemd_unit() {
   if [[ "$DRY_RUN" != true ]]; then
     mkdir -p "$dir"
     AGENTSTACK_INSTALL_EXTRA_PROTECTED_ROOTS="${EXTRA_PROTECTED_ROOTS-}" \
-    "$PYTHON_BIN" - "$unit" <<PY
+    AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
+    AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
+    AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
+    AGENTSTACK_INSTALL_WSL_WT="$(command -v wt.exe || true)" \
+    "$PYTHON_BIN" - "$unit" "$PYTHON_BIN" "$DASHBOARD_DIR" <<PY
 import os
 import pathlib
 import sys
 
 path = pathlib.Path(sys.argv[1])
+python_bin, dashboard_dir = sys.argv[2:]
 env = {
-    "AGENTSTACK_PYTHON": "$PYTHON_BIN",
+    "AGENTSTACK_PYTHON": python_bin,
+    "AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS": os.environ.get("AGENTSTACK_INSTALL_DASHBOARD_ORIGINS", ""),
     "AGENTSTACK_RUNTIME_MODE": "${AGENTSTACK_RUNTIME_MODE:-legacy}",
     "AGENTSTACK_GLOBAL_SERVER_CONFIG": "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}",
     "AGENTSTACK_PORT": "$PORT",
@@ -4561,6 +5002,7 @@ env = {
     "AGENTSTACK_MCP_URL": "$MCP_URL",
     "AGENTSTACK_TERMINAL": "$TERMINAL",
     "AGENTSTACK_AUTO_OPEN_CHILD": "$AUTO_OPEN_CHILD_SETTING",
+    "AGENTSTACK_WSL_ANCHOR": "${WSL_ANCHOR_SETTING:-1}",
     "AGENTSTACK_PROJECT_KEY": "$PROJECT_KEY",
     "AGENTSTACK_EXTRA_PROTECTED_ROOTS": os.environ["AGENTSTACK_INSTALL_EXTRA_PROTECTED_ROOTS"],
     "AGENTSTACK_DELIVERABLE_ROOTS": "$DELIVERABLE_ROOTS",
@@ -4580,11 +5022,15 @@ env = {
     "AGENTSTACK_CUSTOM_PORTRAITS": "$CUSTOM_PORTRAITS_SETTING",
     "AGENTSTACK_CLAUDE_MODELS": os.environ.get("AGENTSTACK_CLAUDE_MODELS", ""),
     "AGENTSTACK_CODEX_MODELS": "$CODEX_MODELS_SETTING",
+    "AGENTSTACK_CODEX_DEFAULT_MODEL": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL"],
+    "AGENTSTACK_CODEX_DEFAULT_EFFORT": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT"],
     "AGENTSTACK_HOOKS_DIR": "$HOOKS_DIR",
     "AGENTSTACK_SKILLS_DIR": "$SKILLS_DIR",
     "AGENTSTACK_RUNTIME_DIR": "$RUNTIME_DIR",
     "AGENTSTACK_PERSISTENT_PROFILES_DIR": "$PERSISTENT_PROFILES_DIR",
     "AGENTSTACK_MANAGED_AGENTS_FILE": "$MANAGED_AGENTS_FILE",
+    "AGENTSTACK_DSH_NODE": "$DSH_NODE",
+    "AGENTSTACK_MANAGED_SPAWN_CONFIG": "$MANAGED_SPAWN_CONFIG_SETTING",
     "AGENTSTACK_DASHBOARD_LOG": "$DASHBOARD_LOG",
     "AGENTSTACK_DASHBOARD_LOG_MAX_BYTES": "$DASHBOARD_LOG_MAX_BYTES",
     "AGENTSTACK_DASHBOARD_LOG_BACKUPS": "$DASHBOARD_LOG_BACKUPS",
@@ -4592,6 +5038,15 @@ env = {
     "AGENTSTACK_VAULT": "$VAULT_SETTING",
     "PATH": "$PATH_VALUE",
 }
+# The user manager starts without the WSL login shell. Preserve the distro
+# name and, when present, the directory containing the Windows Terminal shim.
+if distro := os.environ.get("WSL_DISTRO_NAME"):
+    env["WSL_DISTRO_NAME"] = distro
+    wt_dir = os.path.dirname(os.environ["AGENTSTACK_INSTALL_WSL_WT"])
+    if wt_dir and wt_dir not in env["PATH"].split(os.pathsep):
+        env["PATH"] += os.pathsep + wt_dir
+if env['AGENTSTACK_RUNTIME_MODE']=='fresh':
+    env.update(__import__('json').loads(os.environ['AGENTSTACK_INSTALL_FRESH_ENV']))
 def esc(v):
     # Numeric characters avoid double interpretation by this shell heredoc.
     # Environment= performs systemd percent specifier expansion, not $ expansion.
@@ -4606,12 +5061,15 @@ lines = [
     "",
     "[Service]",
     "Type=simple",
-    f"WorkingDirectory={esc('$DASHBOARD_DIR')}",
+    f"WorkingDirectory={esc(dashboard_dir)}",
 ]
 for key, value in env.items():
     lines.append(f'Environment="{key}={esc(value)}"')
 lines.extend([
-    f"ExecStart={esc('$PYTHON_BIN')} {esc('$DASHBOARD_DIR/service_runner.py')}",
+    f'ExecStart=":{esc(python_bin)}" "{esc(os.path.join(dashboard_dir, "service_runner.py"))}"',
+    # The runner shuts down the server. A tmux server launched by the dashboard
+    # may share its cgroup and must survive a dashboard restart.
+    "KillMode=process",
     "Restart=always",
     "RestartSec=5",
     "",
@@ -4625,6 +5083,16 @@ tmp.replace(path)
 PY
   fi
   SERVICE_PATH="$unit"
+}
+
+report_codex_hook_review() {
+  local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  [[ "${CODEX_CONTEXT_AVAILABLE:-0}" == 1 && -x "$CODEX_BIN_SETTING" && -d "$codex_home" ]] || return 0
+  env CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" \
+    "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
+    "$PYTHON_BIN" -B "$SCRIPT_DIR/codex-reservation-status.py" \
+    --codex-binary "$CODEX_BIN_SETTING" --codex-home "$codex_home" --cwd "$PWD" --lifecycle-only \
+    || say "note: Codex lifecycle hook approval is unknown. Inspect the ORRERY hooks in /hooks."
 }
 
 start_service() {
@@ -4666,26 +5134,42 @@ start_service() {
       start_supervised_background || true
       ;;
     systemd-user)
+      require_systemd_dashboard_slot
+      if [[ "$DRY_RUN" != true ]]; then
+        stop_supervised_background || die "could not hand over the dashboard to systemd"
+      fi
       render_systemd_unit
       if [[ "$DRY_RUN" == true ]]; then
+        plan "stop any previous supervised background dashboard before switching to systemd"
         run systemctl --user daemon-reload
-        run systemctl --user enable --now "$LABEL.service"
+        run systemctl --user enable -- "$LABEL.service"
+        run systemctl --user restart -- "$LABEL.service"
         ACTIVE_SERVICE_KIND="systemd-user"
         return
       fi
       if systemctl --user daemon-reload && \
-         systemctl --user enable --now "$LABEL.service"
+         systemd_dashboard_probe >/dev/null && \
+         systemctl --user enable -- "$LABEL.service" && \
+         systemctl --user restart -- "$LABEL.service" && \
+         verify_dashboard_service && systemctl --user is-active --quiet -- "$LABEL.service"
       then
         ACTIVE_SERVICE_KIND="systemd-user"
         return
       fi
       warn "systemd user service setup failed; falling back to supervised background mode"
-      systemctl --user disable --now "$LABEL.service" 2>/dev/null || true
-      rm -f "$SERVICE_PATH"
+      remove_systemd_dashboard
+      SERVICE_HEALTHY=false
       SERVICE_FALLBACK_USED=true
-      start_supervised_background || true
+      start_supervised_background || die "dashboard could not be started in supervised background mode"
       ;;
     nohup)
+      if [[ "${PREFLIGHT_OS:-}" == "Linux" && -f "$HOME/.config/systemd/user/$LABEL.service" ]] && dashboard_under_wsl; then
+        if [[ "$DRY_RUN" == true ]]; then
+          plan "disable previous dashboard systemd unit after verifying ownership"
+        else
+          remove_systemd_dashboard
+        fi
+      fi
       start_supervised_background || true
       ;;
     *)
@@ -4743,11 +5227,18 @@ raise SystemExit(0 if recorded == expected else 1)
 PY
 }
 
+supervised_pid_runs_dashboard() {
+  local command_line
+  command_line="$(ps -ww -o command= -p "$1" 2>/dev/null)" || return 1
+  [[ "$command_line" == *" $DASHBOARD_DIR/service_runner.py" ]]
+}
+
 stop_supervised_background() {
   local pid attempts=0
   pid="$(sed -n '1p' "$RUNTIME_DIR/dashboard.pid" 2>/dev/null || true)"
   if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-    if [[ "$pid" != "$MANAGED_SUPERVISED_PID" ]] && ! supervised_pid_matches_state "$pid"; then
+    if ! supervised_pid_runs_dashboard "$pid" || \
+       { [[ "$pid" != "$MANAGED_SUPERVISED_PID" ]] && ! supervised_pid_matches_state "$pid"; }; then
       warn "refusing to stop unverified process $pid from $RUNTIME_DIR/dashboard.pid"
       ACTIVE_SERVICE_KIND="manual"
       SERVICE_PATH=""
@@ -4782,40 +5273,20 @@ verify_dashboard_service() {
   if [[ "$DRY_RUN" == true ]]; then
     return
   fi
-  if "$PYTHON_BIN" - "$PORT" <<'PY'
-import sys
-import time
-import urllib.error
-import urllib.request
-
-port = int(sys.argv[1])
-url = f"http://127.0.0.1:{port}/api/agents"
-deadline = time.monotonic() + 15
-last_error = "no response"
-while time.monotonic() < deadline:
-    try:
-        with urllib.request.urlopen(url, timeout=1) as response:
-            if response.status == 200:
-                raise SystemExit(0)
-            last_error = f"HTTP {response.status}"
-    except (OSError, urllib.error.URLError) as exc:
-        last_error = str(exc)
-    time.sleep(0.25)
-print(f"dashboard health check failed: {last_error}", file=sys.stderr)
-raise SystemExit(1)
-PY
-  then
+  if "$PYTHON_BIN" "$REPO_ROOT/dashboard/systemd_dashboard.py" ready "$PORT"; then
     SERVICE_HEALTHY=true
     say "dashboard healthy: http://127.0.0.1:$PORT/api/agents"
   else
     SERVICE_HEALTHY=false
     warn "dashboard service did not become healthy; install files and managed blocks were still completed"
     warn "inspect $DASHBOARD_LOG and start the dashboard manually"
+    return 1
   fi
 }
 
 write_manifest() {
   plan "write manifest $MANIFEST"
+  plan "distribute inactive native harness examples; keep existing files"
   if [[ "$DRY_RUN" == true ]]; then
     return
   fi
@@ -4836,6 +5307,11 @@ write_manifest() {
   fi
   AGENTSTACK_INSTALL_EXTRA_PROTECTED_ROOTS="${EXTRA_PROTECTED_ROOTS-}" \
   AGENTSTACK_INSTALL_MAIL_UPDATE="$mail_update" \
+  AGENTSTACK_INSTALL_FRESH_ENV="${AGENTSTACK_INSTALL_FRESH_ENV:-}" \
+  AGENTSTACK_INSTALL_DASHBOARD_PYTHON="$PYTHON_BIN" \
+  AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
+  AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
+  AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
   "$PYTHON_BIN" - "$tmp" "$service_kind" "$service_path" \
     "$mail_service_kind" "$mail_service_path" "$AGENT_MAIL_NAME_CAPABILITY_JSON" \
     "${AGENT_MAIL_AUTOSTART_KIND:-}" "${AGENT_MAIL_AUTOSTART_PATH:-}" \
@@ -4843,7 +5319,9 @@ write_manifest() {
     "${AGENT_MAIL_WATCHER_KIND:-}" "${AGENT_MAIL_WATCHER_PATH:-}" \
     "$MAIL_WATCHER_LABEL" "$NATIVE_MAIL_DEPLOYMENT_IDENTIFIED" \
     "$NATIVE_MAIL_ENROLL_AVAILABLE" "$NATIVE_MAIL_AUTOSTART_MANAGED_BY_INSTALL" \
-    "$CLAUDE_SKILLS_DIR" "$CODEX_SKILLS_DIR" <<PY
+    "$CLAUDE_SKILLS_DIR" "$CODEX_SKILLS_DIR" \
+    "$SCRIPT_DIR/lib/install_examples.py" "$REPO_ROOT" "$MANIFEST" <<PY
+import importlib.util
 import json
 import os
 import pathlib
@@ -4882,6 +5360,13 @@ for rel in ("hooks", "skills", "dashboard", "bin", "codex", "claude", "integrati
                 continue
             if path.is_file() or path.is_symlink():
                 owned_files.append(str(path))
+# Only these fresh preparation files are core-owned; other templates/scripts
+# under the install root may belong to the operator or optional installers.
+for rel in ("templates/fresh/claude/CLAUDE.md", "templates/fresh/codex/AGENTS.md",
+            "scripts/codex_plugin_trust.py", "scripts/build-codex-app-marketplace.py"):
+    path = install_dir / rel
+    if path.is_file() or path.is_symlink():
+        owned_files.append(str(path))
 version_path = install_dir / "VERSION"
 if version_path.is_file() or version_path.is_symlink():
     owned_files.append(str(version_path))
@@ -4950,7 +5435,8 @@ services = []
 if service_kind == "launchd":
     services.append({"kind": "launchd", "label": "$LABEL", "path": service_path})
 elif service_kind == "systemd-user":
-    services.append({"kind": "systemd-user", "unit": "$LABEL.service", "path": service_path})
+    services.append({"kind": "systemd-user", "unit": "$LABEL.service", "path": service_path,
+                     "interpreter": os.environ["AGENTSTACK_INSTALL_DASHBOARD_PYTHON"]})
 elif service_kind == "nohup":
     services.append({"kind": "nohup", "pidfile": service_path})
 if mail_service_kind == "nohup" and mail_service_path:
@@ -4989,6 +5475,7 @@ manifest = {
     },
     "env": {
         "AGENTSTACK_PORT": "$PORT",
+        "AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS": os.environ.get("AGENTSTACK_INSTALL_DASHBOARD_ORIGINS", ""),
         "AGENTSTACK_LABEL_PREFIX": "$LABEL_PREFIX",
         "AGENTSTACK_PROJECT_KEY": "$PROJECT_KEY",
         "AGENTSTACK_EXTRA_PROTECTED_ROOTS": os.environ["AGENTSTACK_INSTALL_EXTRA_PROTECTED_ROOTS"],
@@ -4998,6 +5485,7 @@ manifest = {
         "AGENTSTACK_SPAWN_DIRS": "$SPAWN_DIRS_SETTING",
         "AGENTSTACK_SPAWN_ROOTS": "$SPAWN_ROOTS_SETTING",
         "AGENTSTACK_WORKTREE_ROOT": "$WORKTREE_ROOT_SETTING",
+        "AGENTSTACK_CODEX_SANDBOX": "$CODEX_SANDBOX_SETTING",
         "AGENTSTACK_CODEX_CHILD_APPROVAL": "$CODEX_CHILD_APPROVAL_SETTING",
         "AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY": "$CODEX_CHILD_CONFIG_OVERLAY_SETTING",
         "AGENTSTACK_CODEX_NETWORK": "$CODEX_NETWORK_SETTING",
@@ -5009,6 +5497,10 @@ manifest = {
         "AGENTSTACK_CUSTOM_PORTRAITS": "$CUSTOM_PORTRAITS_SETTING",
         "AGENTSTACK_CLAUDE_MODELS": os.environ.get("AGENTSTACK_CLAUDE_MODELS", ""),
         "AGENTSTACK_CODEX_MODELS": "$CODEX_MODELS_SETTING",
+    "AGENTSTACK_CODEX_DEFAULT_MODEL": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL"],
+    "AGENTSTACK_CODEX_DEFAULT_EFFORT": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT"],
+        "AGENTSTACK_DSH_NODE": "$DSH_NODE",
+        "AGENTSTACK_MANAGED_SPAWN_CONFIG": "$MANAGED_SPAWN_CONFIG_SETTING",
         "AGENTSTACK_MAIL_LAUNCHD_LABEL": "$MAIL_LAUNCHD_LABEL_SETTING",
         "AGENTSTACK_HOOKS_DIR": "$HOOKS_DIR",
         "AGENTSTACK_SKILLS_DIR": "$SKILLS_DIR",
@@ -5029,6 +5521,9 @@ manifest = {
     },
     "owned_files": owned_files,
     "owned_dirs": owned_dirs,
+    "managed_harness_roots": [str(p.parent) for h in ("dsh", "hermes")
+                              for p in (install_dir / "harnesses" / h).glob("*/.orrery-managed-install.json")
+                              if json.loads(p.read_text()).get("complete") is True],
     "skill_links": skill_links,
     "services": services,
     "backups": [
@@ -5084,10 +5579,16 @@ manifest["env"].update({
     "AGENTSTACK_MAIL_HTTP_BEARER_MODE": "$MAIL_HTTP_BEARER_MODE",
     "AGENTSTACK_MAIL_ENROLL_BIN": "$NATIVE_MAIL_ENROLL_BIN",
 })
-out.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
+# Publish inactive examples only now, after service/settings processing. The
+# helper commits ownership with this manifest or cleans up this run's new,
+# unchanged examples on a normal failure; existing examples are retained.
+example_spec = importlib.util.spec_from_file_location("install_examples", sys.argv[19])
+example_module = importlib.util.module_from_spec(example_spec)
+example_spec.loader.exec_module(example_module)
+if os.environ.get('AGENTSTACK_INSTALL_FRESH_ENV'):
+    manifest['env'].update(json.loads(os.environ['AGENTSTACK_INSTALL_FRESH_ENV']))
+example_module.write_manifest(manifest, sys.argv[21], repo=sys.argv[20], python=sys.executable)
 PY
-  "$PYTHON_BIN" -m json.tool "$tmp" >/dev/null
-  mv "$tmp" "$MANIFEST"
 }
 
 report_protection_settings() {
@@ -5114,14 +5615,18 @@ main() {
   validate_repo_assets
   # Select once before installer probes or lifecycle actions. Live/global
   # cutover is still a later operator procedure, never a legacy install.
-  . "$REPO_ROOT/bin/lib/global-client-loader.sh"
-  ags_client_bootstrap "$ENV_FILE" --literal --system "$@" || return $?
-  ags_client_select && _ags_install_rc=0 || _ags_install_rc=$?
-  if [[ "$_ags_install_rc" == 0 ]]; then
-    printf '%s\n' GLOBAL_INSTALL_REQUIRES_PR7 >&2
-    return 2
+  if [[ "$RUNTIME_MODE_SETTING" == fresh ]]; then
+    export AGENTSTACK_RUNTIME_MODE=fresh
+  else
+    . "$REPO_ROOT/bin/lib/global-client-loader.sh"
+    ags_client_bootstrap "$ENV_FILE" --literal --system "$@" || return $?
+    ags_client_select && _ags_install_rc=0 || _ags_install_rc=$?
+    if [[ "$_ags_install_rc" == 0 ]]; then
+      printf '%s\n' GLOBAL_INSTALL_REQUIRES_PR7 >&2
+      return 2
+    fi
+    [[ "$_ags_install_rc" == 125 ]] || return "$_ags_install_rc"
   fi
-  [[ "$_ags_install_rc" == 125 ]] || return "$_ags_install_rc"
   resolve_codex_install_setting
   say "ORRERY Telemetry core installer"
   say "tier: $TIER"
@@ -5136,10 +5641,12 @@ main() {
   say "label prefix: $LABEL_PREFIX"
   say "terminal: $TERMINAL"
   say "ORRERY Mail MCP URL: $MCP_URL"
+  say "legacy Mail tool logging setting: $MAIL_TOOLS_LOG_ENABLED_SETTING (applies when Mail starts; --keep-mail does not restart it)"
   say "spawn dirs: ${SPAWN_DIRS_SETTING:-(default: the project key, then ~)}"
   say "spawn roots: ${SPAWN_ROOTS_SETTING:-(default: \$HOME)}"
   say "worktree root: $WORKTREE_ROOT_SETTING"
   say "automatically open child terminals: $AUTO_OPEN_CHILD_SETTING (set AGENTSTACK_AUTO_OPEN_CHILD=0 on reinstall to disable auto-open while keeping Deck Open tmux)"
+  report_setting_changes
   say "codex child approval: $CODEX_CHILD_APPROVAL_SETTING"
   say "codex child config overlay: ${CODEX_CHILD_CONFIG_OVERLAY_SETTING:-(disabled)}"
   say "codex network: $CODEX_NETWORK_SETTING"
@@ -5155,6 +5662,13 @@ main() {
   if ! run_preflight; then
     exit 1
   fi
+  # Validate before copying assets, writing settings or changing services.
+  # Pass the new setting as data, never interpolate it into Python source.
+  "$PYTHON_BIN" - "$REPO_ROOT/dashboard/legacy_http_admission.py" "$DASHBOARD_ALLOWED_ORIGINS_SETTING" <<'PY'
+import runpy, sys
+runpy.run_path(sys.argv[1])["configured_origins"](sys.argv[2])
+PY
+  say "additional dashboard origins: ${DASHBOARD_ALLOWED_ORIGINS_SETTING:-(none; loopback only)}"
   validate_codex_child_overlay
   if [[ "$TIER" == "tier1" ]]; then
     say "Tier1 will show MCP and user-settings dry-run diffs before any merge."
@@ -5162,17 +5676,24 @@ main() {
     say "Phase 3a note: Tier2 project enable is a placeholder; no project settings are modified."
   fi
   check_dependencies
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then prepare_fresh_install; fi
+  if [[ "$PREFLIGHT_OS" == "Linux" ]]; then
+    SYSTEMD_DASHBOARD_PREVIOUS_PYTHON="$(agentstack_installed_env_value AGENTSTACK_PYTHON "$ENV_FILE")"
+  fi
+  local service_kind
+  service_kind="$(detect_service_kind)"
+  if [[ "$service_kind" == "systemd-user" ]]; then
+    require_systemd_dashboard_slot
+  fi
   check_port
   # A legacy listener can answer health_check but report its database relative
   # to its own working directory. Honor the explicit retirement choice before
   # treating that listener as a reusable ORRERY Mail service.
-  retire_legacy_mail_services
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]]; then retire_legacy_mail_services; fi
   resolve_native_mail_connection
   if ! check_agent_mail_provisioning_dependencies; then
     exit 1
   fi
-  local service_kind
-  service_kind="$(detect_service_kind)"
   # detect_service_kind knows which manager to try, not whether it will work:
   # the bootstrap below is the capability probe. Say "planned" so a dry-run,
   # which never reaches that probe, cannot be read as a promise.
@@ -5181,6 +5702,14 @@ main() {
   migrate_legacy_annotations
   migrate_legacy_dashboard_log
   install_payload
+  if [[ "$WITH_MOBILE_PUSH" == true ]]; then
+    local mobile_push_args=(--install "$INSTALL_DIR" --python "$PYTHON_BIN"
+      --requirements "$SCRIPT_DIR/mobile-push-requirements.txt")
+    [[ "$DRY_RUN" != true ]] || mobile_push_args+=(--dry-run)
+    "$PYTHON_BIN" "$SCRIPT_DIR/lib/mobile_push_install.py" "${mobile_push_args[@]}"
+  fi
+  install_dsh_presentation
+  install_managed_harnesses
   install_claude_skill_links
   install_codex_skill_links
   render_installed_templates
@@ -5197,19 +5726,25 @@ main() {
   # update, and they need the autostart most.
   enable_mail_autostart
   enable_mail_watcher
-  safe_merge_claude_mcp
-  safe_merge_settings
-  safe_managed_doc_setups
+  report_wsl_anchor
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]]; then
+    safe_merge_claude_mcp
+    safe_merge_settings
+    safe_managed_doc_setups
+  fi
   start_service "$service_kind"
   write_manifest "${ACTIVE_SERVICE_KIND:-manual}" "${SERVICE_PATH:-}" \
     "${AGENT_MAIL_SERVICE_KIND:-}" "${AGENT_MAIL_SERVICE_PATH:-}"
-  verify_dashboard_service
+  if [[ "$SERVICE_HEALTHY" != true ]] && ! verify_dashboard_service && [[ "$service_kind" == "systemd-user" ]]; then
+    die "dashboard failed to become ready after systemd migration"
+  fi
   if [[ "$DRY_RUN" == true ]]; then
     say "Dry-run complete: no files were written."
   else
     say "Install complete: $URL"
     say "Manifest: $MANIFEST"
     say "Dashboard log: $DASHBOARD_LOG"
+    report_codex_hook_review
     say "Run doctor: $BIN_DIR/agentstack-doctor"
     say "Verify operation: $BIN_DIR/agentstack-selftest"
     if [[ "$SERVICE_FALLBACK_USED" == true ]]; then

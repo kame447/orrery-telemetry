@@ -14,10 +14,13 @@ import fnmatch
 import logging
 import os
 import re
+import selectors
+import signal
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unicodedata
 from typing import Any
 
@@ -28,7 +31,10 @@ _DEFAULT_MODELS = (
     "gemini-3.8-flash-medium",
     "gemini-3.8-flash-low",
 )
-_EFFORTS = ("low", "medium", "high")
+_EFFORTS = ("low", "medium", "high", "xhigh")
+# Additional engines are accepted only when an installed agy CLI advertises
+# an effort-qualified ID, never by guessing model names from a provider prefix.
+_CLI_CROSS_PROVIDER_PREFIXES = ("claude-", "gpt-oss-")
 # Dashboard launches require an explicit effort.  The direct CLI launchers keep
 # their historical ``high`` fallback; this declaration does not reach them.
 CAPABILITIES = {
@@ -60,18 +66,123 @@ _MAX_SYMLINK_HOPS = 40
 
 _log = logging.getLogger("agentstack.dashboard.gemini")
 
+_CLI_CATALOG_TIMEOUT = 5
+_CLI_CATALOG_TTL = 300
+_CLI_CATALOG_RETRY = 5
+_CLI_CATALOG_MAX_BYTES = 64 * 1024
+_CLI_CATALOG_MAX_MODELS = 128
+_CLI_CATALOG_LOCK = threading.Lock()
+_CLI_CATALOG_CACHE: tuple[tuple[str, int, int], float, tuple[str, ...]] | None = None
+
+
+def _cli_models(binary: str) -> tuple[str, ...]:
+    """Read a bounded, non-secret Gemini model list from the installed CLI."""
+    process = None
+    reaped = False
+    output = bytearray()
+    deadline = time.monotonic() + _CLI_CATALOG_TIMEOUT
+    try:
+        process = subprocess.Popen(
+            [binary, "models"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=os.name == "posix",
+            env={**os.environ, "PATH": _launch_path()},
+        )
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    return ()
+                chunk = os.read(process.stdout.fileno(),
+                                min(8192, _CLI_CATALOG_MAX_BYTES + 1 - len(output)))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > _CLI_CATALOG_MAX_BYTES:
+                    return ()
+        code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+        reaped = True
+        if code != 0:
+            return ()
+        decoded = output.decode("utf-8")
+    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
+        return ()
+    finally:
+        if process is not None:
+            if os.name == "posix" and not reaped:
+                # The wrapper may have exited while a child still holds stdout.
+                # Signal our isolated group before wait/poll can reap its leader.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            elif os.name != "posix" and process.poll() is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                _log.warning("Antigravity model catalog CLI did not exit after cleanup")
+            if process.stdout:
+                process.stdout.close()
+
+    models: list[str] = []
+    for line in decoded.splitlines():
+        model, separator, _label = line.partition("\t")
+        if not separator or not _MODEL_RE.fullmatch(model):
+            continue
+        if not (model.startswith("gemini-") or
+                (model.startswith(_CLI_CROSS_PROVIDER_PREFIXES) and
+                 model.rpartition("-")[2] in _EFFORTS)):
+            continue
+        if model not in models:
+            models.append(model)
+        if len(models) > _CLI_CATALOG_MAX_MODELS:
+            return ()
+    return tuple(models)
+
+
+def _discover_models() -> tuple[str, ...]:
+    # Use the same path as launch preflight. Services may exclude the CLI
+    # installer's standard ~/.local/bin from their own PATH.
+    binary = _which(os.environ.get("AGENTSTACK_GEMINI_BIN") or "agy", _launch_path())
+    if not binary:
+        return ()
+    try:
+        info = os.stat(binary)
+    except OSError:
+        return ()
+    key = (binary, info.st_mtime_ns, info.st_size)
+    global _CLI_CATALOG_CACHE
+    with _CLI_CATALOG_LOCK:
+        now = time.monotonic()
+        cached = _CLI_CATALOG_CACHE
+        if cached is not None and cached[0] == key and now < cached[1]:
+            return cached[2]
+        discovered = _cli_models(binary)
+        # Keep the last successful list during a temporary CLI outage; retry
+        # shortly instead of caching a failure for the full five minutes.
+        models = discovered or (cached[2] if cached is not None and cached[0] == key else ())
+        ttl = _CLI_CATALOG_TTL if discovered else _CLI_CATALOG_RETRY
+        _CLI_CATALOG_CACHE = (key, time.monotonic() + ttl, models)
+        return models
+
 
 # --------------------------------------------------------------------------- #
 # Catalog / model policy
 # --------------------------------------------------------------------------- #
-def _gemini_models(base: Any) -> tuple[list[str], str]:
-    """Return the Gemini model allow-list, or an error that disables it."""
+def _gemini_models(base: Any, *, discover: bool = True) -> tuple[list[str], str]:
+    """Return suggested models, or the explicit operator allow-list."""
     values: list[str] = []
     for raw in os.environ.get("AGENTSTACK_GEMINI_MODELS", "").split(","):
         value = raw.strip()
         if value and value not in values:
             values.append(value)
-    models = values or list(_DEFAULT_MODELS)
+    discovered = _discover_models() if discover and not values else ()
+    models = values or list(dict.fromkeys((*_DEFAULT_MODELS, *discovered)))
+    trusted_external = set(discovered) if not values else set()
     native = (
         ("claude", set(base._SPAWN_MODELS)),
         ("codex", set(base._codex_models())),
@@ -79,15 +190,16 @@ def _gemini_models(base: Any) -> tuple[list[str], str]:
     for model in models:
         if _MODEL_RE.fullmatch(model) is None:
             return [], f"invalid model id for provider gemini: {model!r}"
-        if model.startswith("gpt-"):
+        # The CLI gives exact effort-qualified IDs. Keep explicit overrides
+        # from stealing Claude/Codex namespaces or shadowing native IDs.
+        trusted = model in trusted_external and model.startswith(_CLI_CROSS_PROVIDER_PREFIXES)
+        if model.startswith("gpt-") and not trusted:
             return [], (
                 "model allow-list for provider gemini collides with "
                 f"provider codex: {model}"
             )
         for provider, ids in native:
-            if model in ids or (provider == "claude" and model.startswith("claude-")):
-                # A shared id would make the model string ambiguous for every
-                # consumer that infers a provider from it.
+            if model in ids or (provider == "claude" and model.startswith("claude-") and not trusted):
                 return [], (
                     "model allow-list for provider gemini collides with "
                     f"provider {provider}: {model}"
@@ -96,13 +208,22 @@ def _gemini_models(base: Any) -> tuple[list[str], str]:
 
 
 def _catalog_item(models: list[str]) -> dict:
+    available = set(models)
+    model_efforts = {}
+    for model in models:
+        family, _, level = model.rpartition("-")
+        model_efforts[model] = ([effort for effort in _EFFORTS
+                                 if f"{family}-{effort}" in available]
+                                if level in _EFFORTS else list(_EFFORTS))
     return {
         "id": PROVIDER_ID,
         "label": "Antigravity",
         "program": "antigravity",
         "models": list(models),
         "default_model": models[0],
-        "efforts": list(_EFFORTS),
+        "efforts": [effort for effort in _EFFORTS
+                    if any(effort in levels for levels in model_efforts.values())],
+        "model_efforts": model_efforts,
         "effort_default": "" if CAPABILITIES["effort_required"] else "high",
         "provider_key": "google",
         "capabilities": dict(CAPABILITIES),
@@ -497,7 +618,8 @@ def _preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
             return {}, f"Gemini provider helper is not installed: {helper}"
     path = _launch_path()
     if not _which(os.environ.get("AGENTSTACK_GEMINI_BIN") or "agy", path):
-        return {}, "Antigravity CLI not found for provider gemini (expected agy)"
+        return {}, ("Antigravity CLI not found for provider gemini (expected agy). "
+                    "See https://github.com/kame447/orrery-telemetry/blob/master/docs/antigravity.md")
     for command, label in (
         (os.environ.get("AGENTSTACK_PYTHON") or "python3", "selected Python"),
         ("tmux", "tmux"),
@@ -592,9 +714,9 @@ class _Integration:
             self._ui_key, self._ui_error = key, error
         return error
 
-    def availability(self) -> tuple[list[str], str]:
-        """Return the model allow-list, or why Gemini fails closed."""
-        models, error = _gemini_models(self.base)
+    def availability(self, *, discover: bool = True) -> tuple[list[str], str]:
+        """Return the models, or why Gemini fails closed."""
+        models, error = _gemini_models(self.base, discover=discover)
         if not error:
             error = self.ui_error()
         if error:
@@ -641,11 +763,23 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
             return error
         if request["standalone"] and not CAPABILITIES["standalone"]:
             return {"ok": False, "error": "standalone not supported for provider gemini"}
-        models, error = integration.availability()
+        requested_model = str(payload.get("model") or "").strip()
+        # Native Gemini IDs keep the existing offline-compatible launch path.
+        # Cross-provider agy IDs must still exist in the CLI catalog at launch.
+        needs_discovery = requested_model.startswith(_CLI_CROSS_PROVIDER_PREFIXES)
+        models, error = integration.availability(discover=needs_discovery)
         if error:
             return {"ok": False, "error": f"provider gemini unavailable: {error}"}
-        model = str(payload.get("model") or models[0]).strip()
-        if model not in models:
+        model = requested_model or models[0]
+        explicit = bool(os.environ.get("AGENTSTACK_GEMINI_MODELS", "").strip())
+
+        def permitted(candidate: str) -> bool:
+            # Explicit allow-lists and CLI-discovered foreign IDs are exact;
+            # Gemini keeps the existing validated-prefix launch behavior.
+            return (candidate in models if explicit or candidate.startswith(_CLI_CROSS_PROVIDER_PREFIXES) else
+                    candidate.startswith("gemini-") and _MODEL_RE.fullmatch(candidate) is not None)
+
+        if not permitted(model):
             return {"ok": False, "error": f"model not allowed for provider gemini: {model}"}
         effort = str(payload.get("effort") or "").strip().lower()
         if not effort:
@@ -659,7 +793,7 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
         family, separator, model_effort = model.rpartition("-")
         if separator and model_effort in _EFFORTS:
             resolved_model = f"{family}-{effort}"
-            if resolved_model not in models:
+            if not permitted(resolved_model):
                 return {"ok": False, "error": (
                     f"model not allowed for provider gemini at effort {effort}: {resolved_model}"
                 )}

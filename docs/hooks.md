@@ -4,14 +4,14 @@
 
 [前: 委任と child agent](delegation.md) · [README に戻る](../README.md) · [次: Codex App 統合](codex-app.md)
 
-`hooks/` には、Claude Code の lifecycle event から自動実行される hook と、launcher・dashboard・skill が明示的に呼ぶ運用 helper、event hook が source / 起動する内部 library・worker が同居しています。Claude Code event hook は8件です。
+`hooks/` には、Claude Code の lifecycle event から自動実行される hook と、launcher・dashboard・skill が明示的に呼ぶ運用 helper、event hook が source / 起動する内部 library・worker が同居しています。Claude Code event hook は9件です。
 
 [`hooks/settings.template.json`](../hooks/settings.template.json) は event と command の対応を定義し、[`hooks/README.md`](../hooks/README.md) は settings merge の安全方針を定義します。この文書は、実際にいつ起動し、何を保証するかを説明する利用者向け reference です。
 
 
 停止した子の道具を変更する `agentstack-resume` は `/api/jump` を呼びます。`child_resume.py` が変更世代と生成設定の復元を管理します。[道具変更](delegation.md#停止した子の道具を変更して-resume-する)を参照してください。
 
-## Claude Code event hook（8件）
+## Claude Code event hook（9件）
 
 installer が `settings.template.json` を `~/.claude/settings.json` へ merge すると、次の event で自動実行されます。
 
@@ -21,6 +21,7 @@ installer が `settings.template.json` を `~/.claude/settings.json` へ merge �
 | `SessionStart` | [`session-start-reminder.sh`](../hooks/session-start-reminder.sh) | 同上。title helper の後 | ORRERY Mail health と既存 identity を確認し、embedded task・bound proxy・raw/direct の優先順位に沿う案内を session context へ出力 |
 | `PreToolUse` / `Edit|Write` | [`check-file-reservation.sh`](../hooks/check-file-reservation.sh) | Claude Code が file edit を実行する直前 | protected root 内の既存 exact path reservation を renew-only で確認。0件は1回だけ再確認し、なお0件なら exit 2 で block |
 | `PreToolUse` / `Edit|Write|Bash` | [`check-agent-registered.sh`](../hooks/check-agent-registered.sh) | edit、write、shell command の直前 | 現在の Claude session が `register_agent` 済みか session flag で検査。未登録なら exit 2 で block |
+| `PreToolUse` / `Bash` | [`deny-llm-key-read.sh`](../hooks/deny-llm-key-read.sh) | shell実行の直前 | model定義の鍵参照と一致する値の取出しを拒否 |
 | `PreToolUse` / reservation tools | [`invalidate-release-debounce.sh`](../hooks/invalidate-release-debounce.sh) | file reservation の取得・renew 直前 | 同じ agent/path に対する古い release worker の token を無効化し、新しい reservation が直後に消される競合を防止 |
 | `PostToolUse` / `Edit|Write` | [`release-file-reservation.sh`](../hooks/release-file-reservation.sh) | 成功した file edit の直後 | 既定90秒の grace 後に、guard と同じ project・identity・相対/絶対 path で reservation を release |
 | `PostToolUse` / `register_agent` | [`mark-agent-registered.sh`](../hooks/mark-agent-registered.sh) | `mcp__orrery-mail__register_agent` または互換 tool の応答直後 | 応答を検証し、明示した要求名との完全一致後だけ session flag、session index、pane / tmux metadata を更新 |
@@ -44,16 +45,20 @@ file と tool argument の境界を変えません。旧 Keychain service は既
 ### `session-start-reminder.sh`
 
 - **発火:** すべての `SessionStart` source。startup だけでなく resume、`/clear`、compact 後にも走ります。
-- **動作:** identity を `AGENT_NAME` → pane metadata → exact tmux session の順で解決し、ORRERY Mail の liveness を確認します。owner token と project key があれば shell 側で同じ identity を再登録します。そのうえで、登録済み・儀式不要を明示した embedded task、提供 tool schema が示す bound proxy、raw/direct 接続の順に最初に一致した経路だけを使うよう案内します。embedded task は parent の有無だけで除外しません。shell 登録と raw MCP tool session の認証は別です。
+- **入れ子の起動:** macOS・Linux 共通の `ps` で shell wrapper を越えて祖先をたどり、Claude が別の Claude または Codex の内側にいると確認できた場合は、SessionStart の登録・owner token・セッション索引の更新を省きます。内側の Claude の会話は続行します。祖先から確認できない起動では、通常どおり identity の解決へ進みます。
+- 従来の shell 登録経路では、Mail が応答したら同じ project・名前のプロフィールを `whois` で確認します。登録済みの `program` が `claude` または `claude-code` の場合にだけ shell から再登録します。非 Claude の名前を継承した場合やプロフィールを確認できない場合は、owner token やセッション索引、稼働記録に触れる前にフックを終えます。
+- 再登録時のモデルは `CLAUDE_CHILD_MODEL`、`AGENTSTACK_CLAUDE_MODEL`、SessionStart のモデル ID、確認済みプロフィールのモデル ID の順に選びます。いずれも無い場合は `claude-code` を使います。
+- **動作:** identity を `AGENT_NAME` → pane metadata → exact tmux session の順で解決し、ORRERY Mail の liveness を確認します。確認済みの Claude identity を owner token で shell 側から再登録します。そのうえで、登録済み・儀式不要を明示した embedded task、提供 tool schema が示す bound proxy、raw/direct 接続の順に最初に一致した経路だけを使うよう案内します。embedded task は parent の有無だけで除外しません。shell 登録と raw MCP tool session の認証は別です。
 - **経路の境界:** child proxy の設定 artifact は案内を具体化する hint にだけ使い、model に実際に提供された tool の説明と引数 schema を優先します。bound proxy では helper・再登録・token file 読取を指示せず、障害時も raw/helper へ自動 fallback させません。raw/direct の既存 identity だけ token-safe helper に進み、新規 raw 登録とは分けます。generic な登録失敗を stale token と断定しません。
 
 ### `check-file-reservation.sh`
 
-- **発火:** `Edit` / `Write` の直前。managed 起動では、計算済み `AGENTSTACK_PROTECTED_ROOTS`（設定順の意図的な `AGENTSTACK_EXTRA_PROTECTED_ROOTS`、次に実際の起動 workspace）内だけ enforcement します。最初に一致する root が相対 reservation 名を決めます。managed hook は file/root の canonical path を比較します。legacy/direct session は、root 未設定時の project root fallback を含む従来の root/path 解決を維持します。新しい managed 起動は path 形式の namespace を追加保護 root と見なしません。旧 session の restart 前に[保護設定の移行](configuration.md#reservation-の保護範囲と移行)を確認してください。
+- **発火:** `Edit` / `Write` の直前。managed 起動では、計算済み `AGENTSTACK_PROTECTED_ROOTS`（設定順の意図的な `AGENTSTACK_EXTRA_PROTECTED_ROOTS`、次に実際の起動 workspace）内だけ enforcement します。保護するかどうかは root との一致で決めますが、managed 起動の予約識別子は root に依存しない物理絶対 path とし、同じ file を別の起動 folder から編集しても衝突を検知します。managed hook は file/root の canonical path を比較します。legacy/direct session は、root 未設定時の project root fallback を含む従来の root/path 解決を維持します。新しい managed 起動は path 形式の namespace を追加保護 root と見なしません。旧 session の restart 前に[保護設定の移行](configuration.md#reservation-の保護範囲と移行)を確認してください。
 - **project key:** `AGENTSTACK_PROJECT_KEY` → `PROJECT_KEY` → `${AGENTSTACK_HOME:-$HOME/.agentstack}/env.sh` の `AGENTSTACK_PROJECT_KEY` → hook input の cwd の順で解決します。installed `env.sh` は shell として source せず、対象の `export AGENTSTACK_PROJECT_KEY=...` だけを literal として読みます。この共通 resolver は registration guard、session reminder、child cleanup、`agentstack-await-reply` も使うため、launcher を経由しない editor session でも install 時と同じ project を参照します。
 - **identity:** `AGENT_NAME` を優先します。無い場合は `TMUX_PANE` で対象 pane の tmux session を明示取得し、pane metadata は一致確認にだけ使います。metadata と session が違う、placeholder、または解決不能なら HTTP を送る前に exit 2 で block します。untargeted な ambient tmux session は使いません。tmux 外の client でも、`register_agent` を呼んで `<runtime>/session_index/` に記録されていれば、hook input の `session_id` から identity を解決します（優先度は env → tmux → session index）。`session_id` は `[a-zA-Z0-9_-]` 以外を含むなら使わず、symlink の index entry は読みません。identity source が1つも無い session の扱いは下記「unmanaged session」に従います。
-- **動作:** 既存 reservation を相対 path / absolute path の両方で renew-only 確認し、他者の有効な exclusive 予約との重複も read-only で照会します。重複時は予約者を理由に示します。owner `registration_token` は読み込まず tool arguments に送りません。legacy HTTP bearer は別の transport credential で、generated selector が `disabled` の native endpoint には送りません。0件なら非同期 commit を考慮して1回だけ再確認し、auto-acquire はしません。
+- **動作:** managed 起動では物理絶対 path、従来の legacy/direct session では相対 path / absolute path の両方で既存 reservation を renew-only 確認し、他者の有効な exclusive 予約との重複も read-only で照会します。重複時は予約者を理由に示します。owner `registration_token` は読み込まず tool arguments に送りません。legacy HTTP bearer は別の transport credential で、generated selector が `disabled` の native endpoint には送りません。0件なら非同期 commit を考慮して1回だけ再確認し、auto-acquire はしません。
 - **判定:** 既存 reservation は exit 0、definitive zero、HTTP rejection、JSON-RPC error、MCP `isError=true`または非boolean、schema違反、malformed response、zero後のretry failureは exit 2 です。`isError` は省略または boolean `false` だけを成功として許します。exact identity と protected scope の確定後、**最初の照会**が transport unreachable の場合だけ運用上の fail-open があります。pathなしと protected root外は enforcement 対象外なので exit 0 です。
+- **予約の取得:** managed `workspace-v1` の拒否文は、必要な物理絶対 path を示します。bound proxy の `reserve_files` にその path を渡し、更新・解放にも同じ path を使います。相対予約を自動で絶対化する機能はありません。[共通 proxy の path 契約と更新手順](codex-app.md#agent-の利用手順)を参照してください。dsh/Hermes の native adapter と Codex の承認済み hook も同じ guard を使います。
 - **deploy順:** strict identity版を既存sessionへ途中適用しません。cutover C5で全clientを`agent-start`経由でrestart/rebindし、exact identityを確認してからrepo版をliveへ同期し、予約あり/なしの両方向testを通します。
 
 ### `check-agent-registered.sh`
@@ -123,18 +128,22 @@ service が応答しているなら登録は可能なので、既定は**要求�
 
 | 実行ファイル | 呼び出し元 / 起動タイミング | 主な動作 |
 | --- | --- | --- |
-| [`record-session-index.py`](../hooks/record-session-index.py) | `mark-agent-registered.sh` が PostToolUse payload を渡して**同期**起動 | ORRERY Mail ID と Claude `session_id`、transcript、cwd、`project_key`、`registered_by` の exact mapping を atomic write。他人を登録した呼び出しは記録しない |
+| [`record-session-index.py`](../hooks/record-session-index.py) | PostToolUse・SessionStart・Claude 再登録成功時に**同期**起動 | ORRERY Mail ID と Claude `session_id`、transcript、cwd、`project_key`、`registered_by` の exact mapping を atomic write。他人を登録した呼び出しは記録しない |
 | [`prepare-codex-session-binding.py`](../hooks/prepare-codex-session-binding.py) | Codex CLI launcher が ORRERY Mail 登録後、CLI 起動直前に実行 | server 応答由来の project・数値 agent ID・name・program に fresh `launch_id` を加える。child は非秘密の launch origin / MCP profile も加え、今回の receipt 期待を atomic write |
 | [`record-codex-session-index.py`](../integrations/codex_app/plugin/scripts/record-codex-session-index.py) | 公式 Codex `SessionStart` payload を plugin runner が同期入力 | payload の `session_id` と rollout header ID を照合し、同じ `launch_id` の current launch だけを Codex session index として atomic write。検証済み `child` / `standalone` provenance も receipt へ引き継ぐ |
 | [`resolve-agent-name.sh`](../hooks/resolve-agent-name.sh) | identity が必要な reminder、reservation、cleanup helper が source | env → exact tmux session → session index（caller が `AGENTSTACK_SESSION_ID` を渡した場合）の順で identity を解決 |
 | [`spawn_child.sh`](../hooks/spawn_child.sh) | `/delegate` または dashboard の NEW AGENT が child 起動時に明示実行 | identity、token、task mail、reservation、tmux、Claude / Codex、worktree、readiness を一つの launch transaction にまとめる |
-| [`cleanup-child-agent.sh`](../hooks/cleanup-child-agent.sh) | `spawn_child.sh` が起動した child の REPL command が終了した直後 | reservation release、remote identity retire、managed list / state / credential / MCP config の削除を best-effort 実行 |
+| [`cleanup-child-agent.sh`](../hooks/cleanup-child-agent.sh) | `spawn_child.sh` が起動した child の REPL command が終了した直後 | reservation release と remote identity retire を確認後、managed list / state / credential / MCP config を整理。失敗時は state と資格を保持し非0 |
 | [`monitor_child_agent.sh`](../hooks/monitor_child_agent.sh) | `/delegate` の親が監視頻度ごとに一回ずつ実行 | tmux pane を採取し、完了、session 消失、permission prompt、stasis、任意の danger pattern を判定して exit code で返す |
 | [`watch_agent_mail_signals.sh`](../hooks/watch_agent_mail_signals.sh) | launcher の登録処理が dedicated `mail-watcher` tmux service として起動 | ORRERY Mail signal を監視し、対象と完全一致する agent tmux session へ通知文と `C-m` を注入 |
 
 ### `record-session-index.py`
 
 PostToolUse payload から ORRERY Mail の数値 ID、canonical name、Claude `session_id`、transcript path、cwd を取り出し、`$AGENTSTACK_RUNTIME_DIR/session_index/<agent_id>.json` へ一時 file + `os.replace` で書きます。record は `schema_version: 2` と `binding_kind: "self"` を持ちます。**呼び出し元が別の agent を登録した場合（親による child 登録）は record を書きません** — この index は dashboard の resume と guard の identity 解決の両方に読まれるので、読む側で除外するのではなく、書かない方が誤用の余地が残りません。dashboard はこの exact mapping を session resume に優先し、古い session だけ heuristic へ fallback します。入力不備や I/O failure は registration を妨げない quiet no-op です。
+
+SessionStart の shell 登録成功時も、同じ writer にその event の payload を渡します。Mail 不在や credential 不足で登録できなかった場合、名前が解決済みで `CLAUDE_ENV_FILE` があれば、session ID・transcript・cwd・名前・project を `AGENTSTACK_CLAUDE_SESSION_CONTEXT` として後続の Bash に引き継ぎます。値は shell quote し、credential は含めません。通常の登録成功時は既に receipt があるため、この回復用 context を空にするだけで追加の Python は起動しません。回復用 context の記録と消去はローカルで完結します。
+
+同じ session の Bash で `agentstack-reregister <name> claude-code` が成功したときだけ、この context と現在の identity・project が一致することを再確認し、現在の SessionStart payload から receipt を書きます。他人の再登録、identity conflict、別 project、失敗した登録では receipt を更新しません。remote 登録は成功しても receipt を書けなければ、exit 0 と登録成功の stdout を維持しつつ stderr に `stage=session-receipt reason=binding-not-written` を出します。未 enroll の identity は引き続き operator による credential 復旧が必要です。`CLAUDE_ENV_FILE` がない起動や更新前に開始した session は自動補修できず、古い receipt や transcript 検索からの推測も行いません。dashboard の self receipt 検証・古い receipt の拒否は変更しません。
 
 ### Codex CLI session binding helper
 
@@ -154,7 +163,7 @@ source 専用 helper で、`RESOLVED_AGENT` と解決 source を caller へ返�
 
 `--resources` による対象宣言を既定で必須にし、競合を確認してから child を起動します。Claude / Codex、model、pre-registered identity、child-owned token file、per-child MCP proxy、任意 worktree に対応します。tmux REPL が ready または早期終了と判定されるまで待ち、正本 task を注入します。引数 / server / worktree failure は exit 1、resource 未宣言は2、reservation conflict は21です。通常は直接叩かず、[/delegate](launchers.md#delegate) または dashboard から利用します。
 
-`AGENTSTACK_CHILD_DEFAULT_TOOLS` は `--base` / `--tools` / `--codex-mcp` が無い CLI 起動だけに適用します。最終の作業フォルダと provider で確認して使えない既定項目だけを外し、spawn 出力と最初の指示に残します。明示選択と resume は既存の fail-closed 経路です。[既定の道具](delegation.md#installer-の既定の道具)。
+`AGENTSTACK_CHILD_DEFAULT_TOOLS` は、CLI で `--base` / `--tools` / `--codex-mcp` を、標準の `/api/spawn` で `base` / `tools` を省略した Claude・Codex・dsh・Hermes の新規起動に適用します。最終の作業フォルダと provider で確認して使えない既定項目だけを外し、spawn 出力と最初の指示に残します。明示選択と resume は既存の fail-closed 経路です。[既定の道具](delegation.md#installer-の既定の道具)。
 
 ### `cleanup-child-agent.sh`
 
@@ -163,6 +172,12 @@ child の Claude / Codex command の後段へ連結され、REPL が戻った時
 `AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=0` の Claude / Codex child は state、token、MCP config、分離 home を全削除します。既定の Claude / Codex child は MCP config、home、proxy runtime を削除しますが、schema version、`retired_at`、`resume_expires_at`、非秘密 provenance を含む state と canonical owner credential を0600で保持します。保持処理が安全に完了しない場合は credential を推測で削除せず、明示 recovery / purge 用に private state を残して非0で終わります。bound session receipt と transcript はどちらの cleanup / purge の対象にも含みません。
 
 共有 `child_resume.py` helper は fresh spawn / resume の state 準備、private material の検証、current source home からの child home 再生成、期限切れ maintenance、明示 purge を同じ lock と判定で行います。Codex の子の home を作る前に利用者の Codex home（`CODEX_HOME`、未指定なら `~/.codex`）に `sessions/`・`history.jsonl`・`session_index.jsonl` を作り、子からは symlink で共有します。既存の記録は上書きしません。子としてしか Codex を使わない初回環境でも、記録は cleanup 後に残ります。旧 home などに実体の `sessions/` が残っていた場合、cleanup は会話の記録が失われる旨と対象パスを stderr に警告してから削除します。operator 向け入口は `agentstack-purge-child-resume <agent>` と `agentstack-purge-child-resume --expired` です。`agentstack-doctor` は期限切れを報告するだけで、この helper の purge を呼びません。
+
+dashboard は30秒間隔で子の終了状態を確認します。終了処理を通らずに停止した子は、起動や再開から60秒が経過し、tmux セッションや生きている lease が見つからず、保留中の登録・移行・道具変更がなく、保存済みの認証情報が一致した時点で、再開用の状態を修復します。今のマシン起動中に書かれた状態は、別の tmux サーバーに残っている子を保護するため、端末に接続されたプロセスに子の名前がないことも確認します。子が起動した端末のない GUI アプリやサーバーは再開を妨げません。プロセスの有無を判定できない場合は修復を見送ります。中断された再開の保持期限は元のままです。ORRERY Mail の復帰は実際に再開するときに行います。
+
+ダッシュボードの毎時の期限切れ削除と `agentstack-purge-child-resume --expired` は、tmux セッション、生きている lease、端末に接続された子のプロセスを調べ、停止が確認できた子だけを削除します。最後の lease 確認は、資格を削除する処理と同じ lock の内側で行います。
+
+端末から保持期間内の Claude の子を再開する際は、SessionStart が Mail の退役を解除する前に `resume_in_progress_at` を記録します。退役解除に失敗した場合はマーカーを取り消します。
 
 これは Claude Code `SessionEnd` hook ではありません。`SessionEnd` は crash や resume でも発生しうるため、remote identity の retire をその event へ結びつけていません。
 
@@ -174,7 +189,9 @@ dangerous command pattern の検査は `AGENTSTACK_MONITOR_DANGER_CHECK=1` の�
 
 ### `watch_agent_mail_signals.sh`
 
-`fswatch` があれば event watch、なければ2秒 polling を使います。runtime の delivery state と短期 lease で同じ `(agent, message)` の重複注入を抑えます。配送成功時は per-message signal を削除し、legacy signal は `fetch_inbox` が消します。`session_not_found` などの失敗時は signal を残して再試行します。periodic scan（macOS は30秒、Linux は2秒）が取りこぼしを救済します。古くて session が無い signal の health 判定と任意の片付け方は [トラブルシューティング](troubleshooting.md#mail-watcher-が-yellow--red) を参照してください。
+`fswatch` があれば event watch、なければ2秒 polling を使います。runtime の delivery state と短期 lease で同じ `(agent, message)` の重複注入を抑えます。配送成功時は per-message signal を削除し、legacy signal は `fetch_inbox` が消します。session一覧で宛先不在を確認した場合は、その通知signalだけを削除して再試行を止めます。Mail本体やinboxは変更しません。timeout・権限エラーなど不在を確定できない失敗とheadless配送の失敗は再試行します。読み取り後に更新されたlegacy signalは削除しません。leaseのguardは固定256個を共有し、標準の`mail-watcher.log`はscan時に5MiBを超えていれば末尾5MiBを`.1`へ残して同じfileを切り詰めます。periodic scan（macOS は30秒、Linux は2秒）が取りこぼしを救済します。古くて session が無い signal の health 判定と任意の片付け方は [トラブルシューティング](troubleshooting.md#mail-watcher-が-yellow--red) を参照してください。
+
+guard方式の変更を反映する更新では、旧watcherと配送workerを通常の管理元で停止してから新しいwatcherを起動します。古いguardは自動削除しません。片付ける場合も、旧workerが動いたままlockを削除しないでください。
 
 配送先は agent 名と完全一致する tmux session だけです。bare shell や無関係 session を避け、通知 text を literal send した後、submit を別 call の `C-m` で送ります。tmux call は timeout 付き worker に分離し、server stall が watcher 全体を止めないようにします。
 
@@ -217,3 +234,30 @@ Codex plugin の対象 hook だけを承認する API と未確認時の `/hooks
 明示的な隔離起動・配送と operator の復旧は [global delivery client](global-delivery-client.md) を参照してください。既定は旧 mode のままです。
 
 SessionStart は旧 block の件数だけを案内します。bare session の Mail 登録は行わず、編集 guard の方針は保持します。 [Details](instruction-migration.md#legacy-blocks).
+
+## ローカルモデルの鍵をagentのshellから読まない
+
+ClaudeのBashと、Codex pluginのexec_command / shell_command / shellは、同じ
+`deny-llm-key-read.py`を呼びます。Codexでは更新したhookを人が`/hooks`で確認・承認し、
+新しいprocessから使ってください。installerは通常のhooks treeとpluginとして配布し、
+承認を自動化しません。
+
+鍵の値は読まず、既存の定義にある参照だけを読みます。既定は
+`$AGENTSTACK_HOME/integrations/dsh/backend.json`（`backends.*.keychain`）。別の既存定義を
+使う場合は、起動環境の`AGENTSTACK_LLM_KEY_DEFINITIONS`にbackend JSON、R3 profile TOML、
+またはそのTOML directoryのpathを指定します。R3の`claude/codex.auth_command`も参照できます。
+新しい鍵一覧を作る設定ではありません。定義なしでは何もしません。
+
+Macの`security find-generic-password -w/-g`と、Linux/WSLの`secret-tool lookup`の
+selectorを照合します。同じ鍵を返しうるselectorの省略や変数指定も拒否します。
+属性だけの照会、別の鍵、設定を読むgrepは通します。定義のauth helperの直接実行も
+modelのshell toolなら拒否しますが、launcher/key_cmd内部のsubprocessにはhookは発火しません。
+
+失敗時は鍵の取出し形を含むcommandだけを拒否し、通常のshellは通します。
+鍵の漏れを止めつつ、壊れた設定1つで全shell作業を止めないためです。commandや鍵参照を
+理由にechoせず、固定の理由だけを返します。専用ユーザーやOS sandboxの代わりではありません。
+native dsh/Hermes の adapter も同じ判定へ tool 名と入力を渡します。小文字の `bash` / `terminal` と `read` / `read_file` を扱い、`AGENTSTACK_LLM_KEY_FILES`（絶対pathのJSON配列）にある provider・credential file の通常の shell / native read を拒否します。判定は参照pathを比較するだけで、保護対象fileの内容を読みません。相対pathはpayloadのcwdから解決します。
+
+既知の限界: base64等で組み立てるcommand、任意scriptの内部、adapterを通らない別toolの読取りは解析しません。
+
+取り出し形はcommand全文から照合し、if/then・brace等の前置にも適用します。既知の限界として、quoted heredocの例示やinterpreter欠落時の鍵読取りに似た文字列は、保守的に誤拒否することがあります。

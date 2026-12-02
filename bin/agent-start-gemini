@@ -10,7 +10,7 @@
 # Env:
 #   AGENTSTACK_GEMINI_BIN      Antigravity CLI binary (default: agy)
 #   AGENTSTACK_GEMINI_MODEL    model slug (default: gemini-3.8-flash-high)
-#   AGENTSTACK_GEMINI_EFFORT   low|medium|high (default: high)
+#   AGENTSTACK_GEMINI_EFFORT   low|medium|high|xhigh (default: high)
 #
 # The launcher deliberately does not override Antigravity permission/sandbox
 # settings. Those remain user-owned in ~/.gemini/antigravity-cli/settings.json.
@@ -41,8 +41,8 @@ if [[ "${1:-}" == "--dry-run" ]]; then
 fi
 
 case "$GEMINI_EFFORT" in
-  low|medium|high) ;;
-  *) ags_die "invalid AGENTSTACK_GEMINI_EFFORT '$GEMINI_EFFORT' (expected low, medium, or high)" ;;
+  low|medium|high|xhigh) ;;
+  *) ags_die "invalid AGENTSTACK_GEMINI_EFFORT '$GEMINI_EFFORT' (expected low, medium, high, or xhigh)" ;;
 esac
 
 build_gemini_cmd() {
@@ -67,7 +67,7 @@ fi
 
 TMUX_BIN="$(ags_resolve_tmux)"
 [[ -n "$TMUX_BIN" ]] || ags_die "tmux not found (install tmux first)"
-command -v "$GEMINI_BIN" >/dev/null 2>&1 || ags_die "Antigravity CLI not found on PATH (expected 'agy'; set AGENTSTACK_GEMINI_BIN to override)"
+command -v "$GEMINI_BIN" >/dev/null 2>&1 || ags_die "Antigravity CLI (agy) not found on PATH (set AGENTSTACK_GEMINI_BIN for an existing install). See https://github.com/kame447/orrery-telemetry/blob/master/docs/antigravity.md"
 [[ -f "$BOOTSTRAP" ]] || ags_die "missing $BOOTSTRAP"
 
 unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY 2>/dev/null || true

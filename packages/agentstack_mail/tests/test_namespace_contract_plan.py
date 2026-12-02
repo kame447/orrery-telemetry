@@ -508,7 +508,7 @@ def test_plans_require_a_known_complete_writer_inventory(scenario, roster):
         MigrationReceipt.create(snapshot, {"unresolved": []})
 
 
-def test_default_mcp_still_routes_by_project_and_preserves_v1_schema(
+def test_default_mcp_still_routes_by_project_with_optional_scope_schema(
     monkeypatch, tmp_path
 ):
     from agentstack_mail import app, config, db
@@ -548,7 +548,8 @@ def test_default_mcp_still_routes_by_project_and_preserves_v1_schema(
                 send_schema = next(
                     tool.inputSchema for tool in tools if tool.name == "send_message"
                 )
-                assert "project_key" in send_schema["required"]
+                assert "project_key" not in send_schema["required"]
+                assert send_schema["properties"]["project_key"]["default"] is None
                 assert "new_thread" not in send_schema["properties"]
                 assert "reply_to" not in send_schema["properties"]
                 candidate_tools = load_namespace_contract()["tools"]
@@ -563,11 +564,15 @@ def test_default_mcp_still_routes_by_project_and_preserves_v1_schema(
                         properties["thread_id"] = tool.inputSchema["properties"][
                             "thread_id"
                         ]
-                    assert properties == {
+                    current = {
                         key: value
                         for key, value in tool.inputSchema["properties"].items()
                         if key not in SCOPE_ARGUMENTS
                     }
+                    if tool.name == "register_agent":
+                        assert current.pop("create_only") == {"type": "boolean", "default": False}
+                        assert "create_only" not in properties
+                    assert properties == current
                 projects = [str(tmp_path / "legacy-a"), str(tmp_path / "legacy-b")]
                 for project in projects:
                     await client.call_tool("ensure_project", {"human_key": project})
