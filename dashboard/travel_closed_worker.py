@@ -54,19 +54,28 @@ def serve(helper, incoming, outgoing):
         outgoing.flush()
 
 
-def run_worker(open_helper, incoming, outgoing, report_blocked):
+def run_worker(open_helper, incoming, outgoing, report_failure):
     try:
-        with open_helper(report_blocked) as helper:
+        with open_helper(report_failure) as helper:
             serve(helper, incoming, outgoing)
     except RecoveryBlocked as exc:
-        report_blocked(exc)
+        report_failure(exc)
+
+
+def report_failure(exc):
+    # A permanent journal error must retain its record and stop the broker.
+    # A failed watchdog control channel instead needs launchd recovery.
+    blocked = isinstance(exc, RecoveryBlocked)
+    try:
+        message = ('Closed-display recovery requires administrator attention' if blocked
+                   else 'Closed-display watchdog unavailable')
+        print(f'{message}: {exc}', file=sys.stderr, flush=True)
+        if blocked:
+            os.write(sys.stdout.fileno(), b'blocked\n')
+    finally:
+        # Even a broken reporting pipe must not leave a worker accepting requests.
+        os._exit(os.EX_CONFIG if blocked else os.EX_TEMPFAIL)
 
 
 if __name__ == '__main__':
-    def report_blocked(exc):
-        # Notify the broker even when the watchdog detects this on its thread.
-        print(f'Closed-display recovery requires administrator attention: {exc}', file=sys.stderr, flush=True)
-        os.write(sys.stdout.fileno(), b'blocked\n')
-        os._exit(os.EX_CONFIG)
-
-    run_worker(open_mac_closed_display_helper, sys.stdin.buffer, sys.stdout, report_blocked)
+    run_worker(open_mac_closed_display_helper, sys.stdin.buffer, sys.stdout, report_failure)

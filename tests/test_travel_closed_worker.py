@@ -1,11 +1,14 @@
 from contextlib import contextmanager
 import io
 import json
+import os
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
-from dashboard.travel_closed_provider import ClosedDisplayHelper
+from dashboard import travel_closed_worker
+from dashboard.travel_closed_provider import ClosedDisplayHelper, RecoveryBlocked
 from dashboard.travel_closed_worker import dispatch, run_worker, serve
 
 
@@ -75,3 +78,37 @@ def test_corrupt_recovery_blocks_startup_but_readback_errors_can_retry(tmp_path)
     setting.unavailable = False
     run_worker(open_helper, io.BytesIO(), output, reports.append)
     assert output.getvalue() == 'ready\n' and not journal.exists()
+
+
+@pytest.mark.parametrize('blocked', [False, True])
+@pytest.mark.parametrize('broken_report', [False, True])
+def test_watchdog_failure_exits_even_if_reporting_pipe_breaks(monkeypatch, blocked, broken_report):
+    class Exit(Exception):
+        pass
+
+    def terminate(code):
+        raise Exit(code)
+
+    messages = []
+
+    def write(fd, data):
+        assert fd == 5
+        messages.append(data)
+        if broken_report:
+            raise BrokenPipeError()
+
+    class ErrorStream(io.StringIO):
+        def write(self, data):
+            if broken_report and not blocked:
+                raise BrokenPipeError()
+            return super().write(data)
+
+    monkeypatch.setattr(travel_closed_worker, 'sys', SimpleNamespace(
+        stdout=SimpleNamespace(fileno=lambda: 5), stderr=ErrorStream()))
+    monkeypatch.setattr(travel_closed_worker, 'os', SimpleNamespace(
+        write=write, _exit=terminate, EX_CONFIG=os.EX_CONFIG, EX_TEMPFAIL=os.EX_TEMPFAIL))
+    exc = RecoveryBlocked('invalid journal') if blocked else OSError('control fd unavailable')
+    with pytest.raises(Exit) as caught:
+        travel_closed_worker.report_failure(exc)
+    assert caught.value.args == ((os.EX_CONFIG if blocked else os.EX_TEMPFAIL),)
+    assert messages == ([b'blocked\n'] if blocked else [])

@@ -1,4 +1,5 @@
 import ctypes
+import errno
 import os
 import subprocess
 import sys
@@ -211,3 +212,78 @@ def test_power_source_notice_registers_without_privileges():
     # Registration only listens; it posts nothing and changes no power setting.
     with power_source_notice() as fd:
         assert fd is not None and fd >= 0
+
+
+@pytest.mark.parametrize('fault', ['select', 'eof', 'read', 'empty'])
+def test_notice_fault_returns_to_bounded_polling(monkeypatch, fault):
+    stop, notice = 10, 11
+    waits = []
+
+    def select_fds(fds, writes, errors, timeout):
+        waits.append((list(fds), timeout))
+        if len(waits) == 1:
+            if fault == 'select':
+                raise OSError(errno.EBADF, 'notice closed')
+            return [notice], [], []
+        assert fds == [stop]
+        return ([stop] if len(waits) == 3 else []), [], []
+
+    def read(fd, size):
+        assert fd == notice
+        if fault == 'read':
+            raise OSError(errno.EBADF, 'notice closed')
+        if fault == 'empty':
+            raise BlockingIOError(errno.EAGAIN, 'spurious readiness')
+        return b''
+
+    monkeypatch.setattr(travel_closed_provider.select, 'select', select_fds)
+    monkeypatch.setattr(travel_closed_provider.os, 'read', read)
+    helper = _Ticks()
+    travel_closed_provider._watch(helper, stop, notice, pytest.fail)
+    assert waits == [([stop, notice], travel_closed_provider.CHECK_SECONDS),
+                     ([stop], travel_closed_provider.CHECK_SECONDS),
+                     ([stop], travel_closed_provider.CHECK_SECONDS)]
+    assert helper.count == (1 if fault == 'select' else 2)
+
+
+@pytest.mark.parametrize('restore_fails', [False, True])
+def test_stop_descriptor_failure_retires_helper_and_reports_recovery(monkeypatch, provider, restore_fails):
+    open_helper, state, journal = provider
+    helper = open_helper()
+    helper.acquire(501, 60)
+    state.release_fails = restore_fails
+    failures = []
+
+    def invalid(*args):
+        raise OSError(errno.EBADF, 'stop closed')
+
+    monkeypatch.setattr(travel_closed_provider.select, 'select', invalid)
+    travel_closed_provider._watch(helper, 10, None, failures.append)
+    assert len(failures) == 1 and isinstance(failures[0], OSError)
+    assert not isinstance(failures[0], RecoveryBlocked)
+    assert journal.exists() == restore_fails
+    assert state.disabled == int(restore_fails)
+    state.release_fails = False
+    helper.restore()
+    with pytest.raises(OSError, match='watchdog'):
+        helper.acquire(501, 60)
+    assert state.writes == [1, 0]
+
+
+def test_notice_registration_setup_failure_cancels_and_falls_back(monkeypatch):
+    calls = []
+
+    def register(name, fd, flags, token):
+        ctypes.cast(fd, ctypes.POINTER(ctypes.c_int))[0] = 12
+        ctypes.cast(token, ctypes.POINTER(ctypes.c_int))[0] = 7
+        return 0
+
+    def set_blocking(*args):
+        raise OSError(errno.EBADF, 'notice closed')
+
+    monkeypatch.setattr(travel_closed_provider.os, 'set_blocking', set_blocking)
+    lib = SimpleNamespace(notify_register_file_descriptor=register,
+                          notify_cancel=lambda token: calls.append(token))
+    with power_source_notice(lib) as fd:
+        assert fd is None
+    assert calls == [7]
