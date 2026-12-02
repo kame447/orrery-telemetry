@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+from _git_fixture import isolate_git_environment
 from scripts import ci_test_scope
 
 
@@ -116,6 +117,7 @@ def test_missing_pane_replay_tests_make_the_plan_full(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("operation", ["modify", "rename", "delete"])
 def test_real_git_change_records_preserve_full_fallback(tmp_path, monkeypatch, operation):
+    isolate_git_environment(monkeypatch)
     monkeypatch.chdir(tmp_path)
 
     def git(*args):
