@@ -155,6 +155,7 @@ def test_roster_direct_priority_and_fallback(tmp_path, monkeypatch):
         return {**fields, **server._agent_card_fields(fields, session, {}, registration, ())}
 
     assert card(row)["ctx_used"] == 50
+    assert server._session_context_fields(row, session, registration, provenance, include_observed_at=True) == {}
     for fields in ({"history_binding": "unbound"}, {"running": False}, {"reader_phase": "compacting"}):
         assert card({**row, **fields})["ctx_used"] == 12
     provenance.clear()
