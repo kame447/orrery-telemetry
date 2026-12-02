@@ -1,1 +1,3 @@
-- doctor now reports unavailable tmux pane and server working directories without restarting sessions, including deleted worktrees.
+### doctor で tmux の削除済み作業ディレクトリを検出
+
+- tmux のペインやサーバーが削除済みのディレクトリを保持している場合、同じパスに作り直した後も doctor が警告します。
