@@ -54,6 +54,14 @@ provider = os.environ['TEST_PROVIDER']
 args = sys.argv[1:]
 home = pathlib.Path(os.environ['CODEX_HOME' if provider == 'codex' else 'CLAUDE_CONFIG_DIR'])
 ''' + CODEX_APP_SERVER + r'''
+if os.environ.get('TEST_BLOCK'):
+    ready = pathlib.Path(os.environ['TEST_BLOCK'])
+    ready.write_text('ready')
+    deadline = time.monotonic() + 60
+    while not ready.with_suffix('.release').exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError('test did not release the native process')
+        time.sleep(0.05)
 if '--resume' in args:session = args[args.index('--resume')+1]
 elif 'resume' in args:session = args[args.index('resume')+1]
 else:session = str(uuid.uuid4())
@@ -98,9 +106,6 @@ result = dict(provider=provider, args=args, session_id=session, session_hook_rc=
     runtime=os.environ.get('AGENTSTACK_RUNTIME_DIR'),
     old_identity_present=any(key in os.environ for key in ('PROJECT_KEY','AGENTSTACK_PROJECT_KEY','CHILD_REGISTRATION_TOKEN','MCP_AGENT_MAIL_TOKEN')))
 pathlib.Path(os.environ['TEST_TRACE']).write_text(json.dumps(result))
-if os.environ.get('TEST_BLOCK'):
-    pathlib.Path(os.environ['TEST_BLOCK']).write_text('ready')
-    time.sleep(8)
 sys.exit(0 if recorded.returncode == 0 and guarded.returncode == 0 and proxied.returncode == 0 else 17)
 '''
 
@@ -384,13 +389,15 @@ def test_one_context_cannot_start_two_native_processes(tmp_path):
             ready = tmp_path / 'provider-ready'
             first = asyncio.create_task(invoke(client, 'claude', binary, tmp_path, extra={'TEST_BLOCK':str(ready)}))
             try:
-                for _ in range(120):
-                    if ready.exists():break
-                    await asyncio.sleep(0.1)
-                assert ready.exists()
+                while not ready.exists():
+                    if first.done():
+                        result = first.result()
+                        pytest.fail(f'first native process exited before readiness: {result.stderr}')
+                    await asyncio.sleep(0.05)
                 second = await invoke(client, 'claude', binary, tmp_path)
                 assert second.returncode == 2 and 'FRESH_LAUNCH_BUSY' in second.stderr
             finally:
+                ready.with_suffix('.release').touch()
                 result = await first
             assert result.returncode == 0, result.stderr
     asyncio.run(run())
