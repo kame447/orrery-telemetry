@@ -22,9 +22,11 @@ Stage guides record the implementation and verification scope at the time they w
 
 In this fork the read-only adapter is invoked with python3 -m orrery_chatgpt_mcp.readonly_server; python3 -m orrery_chatgpt_mcp remains the existing optional local gateway. Phase 1 of upstream Issue #395 exposes exactly orrery_status, orrery_list_agents and orrery_get_agent. There is no spawning, messaging, OAuth or service installation. The regular installer, service startup configuration, UI, hooks and Mail operations are unchanged. Dashboard calls are limited to GET /api/version, fresh GET /api/agents, and legacy GET /api/agents?days=30.
 
+The read-only entrypoint defaults to upstream port 8792; explicit port configuration is unchanged. The fork-only write gateway remains a separate entrypoint: no automatic migration or authority expansion before upstream Issue #395 publishes the authenticated legacy Mail send contract.
+
 ## Compatibility and exposed scope
 
-Python 3.11+ and explicit ORRERY_MCP_MODE=legacy or fresh are required. Accepted Dashboard API generations are exactly 37, 38, 39, 40, 41, 42, 43, 44, 45, 46 for legacy and 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46 for fresh. Both generation and payload shape are checked. Generations never determine mode: legacy must omit runtime_mode; fresh must report runtime_mode=fresh with instance identity and capabilities. Unknown generations, global and mismatches fail closed before reading a roster or opening the listener.
+Python 3.11+ and explicit ORRERY_MCP_MODE=legacy or fresh are required. The upstream explicit API allowlist in `model.py` is the compatibility baseline: legacy 37–50, 52, 53, 55–58; fresh 34–50, 52, 53, 55–58. API 48 adds graph fields without changing this adapter's roster reads or exposed fields. Both generation and payload shape are checked. Generations never determine mode: legacy must omit runtime_mode; fresh must report runtime_mode=fresh with instance identity and capabilities. Unknown generations, global and mismatches fail closed before reading a roster or opening the listener.
 
 Legacy requires one local ORRERY_MCP_PROJECT_KEY, exactly matching the actual Dashboard project key; MCP callers cannot change it. Both the roster's top-level project_key and each exposed row's project_key must match. Older Dashboard APIs do not identify each row's project; API 37 adds this read-only metadata. Old legacy payloads are refused rather than guessed. Use a Dashboard from the same revision, installed separately through the normal procedure; this adapter never changes running services.
 
@@ -50,7 +52,7 @@ export PYTHONPATH="$PWD/integrations/chatgpt_mcp/src"
 export ORRERY_MCP_MODE=legacy
 export ORRERY_MCP_PROJECT_KEY='/actual/dashboard/project-key'
 export ORRERY_MCP_DASHBOARD_URL=http://127.0.0.1:8770
-export ORRERY_MCP_PORT=8791
+export ORRERY_MCP_PORT=8792
 python3 -m orrery_chatgpt_mcp.readonly_server pair --show-url
 python3 -m orrery_chatgpt_mcp.readonly_server check
 python3 -m orrery_chatgpt_mcp.readonly_server serve
@@ -66,7 +68,7 @@ Operator commands pair and pair --rotate do write this adapter's own private sta
 
 Use an operator-provisioned dedicated [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels). The adapter neither provisions tunnels nor changes authentication settings. Do not overwrite another service's tunnel or attach duplicate runtimes to it.
 
-Set tunnel-client's MCP_SERVER_URL (or profile mcp.server_urls[].url) to the complete http://127.0.0.1:8791/mcp/<paired-secret> URL. Preserve the entire secret path, not just /mcp. Tunnel-client creates a new request to that fixed local target, so the adapter receives Host: 127.0.0.1:8791. Do not allow the public Host or disable Host checks. Supported non-browser clients send no Origin; direct browser Origin requests get 403.
+Set tunnel-client's MCP_SERVER_URL (or profile mcp.server_urls[].url) to the complete http://127.0.0.1:8792/mcp/<paired-secret> URL. Preserve the entire secret path, not just /mcp. Tunnel-client creates a new request to that fixed local target, so the adapter receives Host: 127.0.0.1:8792. Do not allow the public Host or disable Host checks. Supported non-browser clients send no Origin; direct browser Origin requests get 403.
 
 A conventional reverse proxy must authenticate and restrict access at its ingress, set Host to the fixed local authority and preserve the secret path. Never trust caller-supplied Forwarded-Host or simply remove arbitrary browser Origins to bypass the boundary. A proxy preserving the external Host correctly receives 403.
 

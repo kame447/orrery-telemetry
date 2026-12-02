@@ -197,6 +197,8 @@ A Codex App runtime has no tmux pane. The dashboard performs no terminal attach,
 
 NETWORK overlays “who spawned whom” and “who communicated” in one force graph. Read **nodes as agents and lines as relationships**.
 
+In legacy mode, a resumed agent whose tmux parent metadata is missing retains its recorded lineage after the saved launch record is matched to the current registration ID, project, and provider. Claude and Codex resume also restore the recorded parent to tmux. A standalone marker in the saved state, or an identity-checked dsh / Hermes launch input explicitly recording no parent, suppresses message-based parent inference. For dsh / Hermes, the display check matches the launch input selected by the current state against its agent, connection, and runtime identities. While that record remains valid, a deleted working directory or missing native session record does not change lineage. Resume eligibility keeps its separate validation. Missing parent metadata alone does not prove standalone; rows without that evidence, including Claude rows whose exact conversation is not verified on this lightweight path, still use the legacy message heuristic.
+
 The initial state below has three nodes and `0 links · 0 spawn`, so there are no parent-child relationships or communications yet. Layout is adjusted under NETWORK in the drawer opened by `SETTINGS` at the right end of the header.
 
 ![Initial NETWORK state with three nodes and no communication or spawn lines](images/net_start.png)
@@ -352,7 +354,7 @@ With no parent, the request sends `standalone: true` and starts an independent a
 6. Wait up to 120 seconds for launcher readiness verdict
 7. Recheck the live tmux session
 
-On failure, clean up the tmux session and token / child credential file and include the end of `dashboard/logs/spawn.log` in API error `detail`. A registered identity is retained because the server lacks delete authority, explicitly reported as `registration_retained: true`.
+On failure, clean up the tmux session and token / child credential file and include the end of that launch’s own log in API error `detail`. Output from normally reaped launchers is appended to `dashboard/logs/spawn.log` in completion order; if termination or cleanup is unconfirmed, the private `spawn-<name>-*.log` is retained in the same directory. A registered identity is retained because the server lacks delete authority, explicitly reported as `registration_retained: true`.
 
 For Codex, pass `--codex --model <model> --effort <effort>`. The non-Git-directory trust dialog is accepted with `C-m` up to ten times and fails fast if it remains.
 

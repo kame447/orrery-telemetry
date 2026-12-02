@@ -22,9 +22,11 @@ Mac CIの依存import元の分離は[CI用の専用venv](../../docs/mcp-fresh-ci
 
 upstream Issue #395 の第1段階です。このforkでは既存の任意MCPゲートウェイ（通常の python3 -m orrery_chatgpt_mcp）と競合しないよう、読み取り専用版だけ python3 -m orrery_chatgpt_mcp.readonly_server で起動します。公開ツールは `orrery_status`、`orrery_list_agents`、`orrery_get_agent` の3個だけです。spawn・追加指示・Mail送信・OAuth・常駐化は実装しません。通常のinstaller・サービスの起動設定・UI・hook・Mail操作は変えません。Dashboardの呼び出しは `GET /api/version`、freshの `GET /api/agents`、legacyの `GET /api/agents?days=30` だけです。
 
+読み取り専用入口の既定ポートはupstreamと同じ8792です。既存の明示ポートは変更されません。fork固有の書込みgatewayは別の入口のままとし、上流Issue #395の認証済みlegacy Mail送信契約が公開されるまで、自動移行や権限拡大を行いません。
+
 ## 互換性と公開範囲
 
-Python 3.11以上と、明示した `ORRERY_MCP_MODE=legacy` または `fresh` が必要です。受け付けるDashboard API世代はlegacyが37・38・39・40・41・42・43・44・45・46、freshが34・35・36・37・38・39・40・41・42・43・44・45・46です。世代番号と応答の形を両方検証します。方式は番号から推測せず、legacyはruntime_modeのない契約、freshはruntime_mode=freshとinstance/capabilityの契約を必要とします。未知の世代、global、方式不一致は一覧を読む前、または待受を開く前に拒否します。
+Python 3.11以上と、明示した `ORRERY_MCP_MODE=legacy` または `fresh` が必要です。upstreamの `model.py` を基準に、受け付けるDashboard API世代はlegacyが37–50・52・53・55–58、freshが34–50・52・53・55–58です。API 48のgraph用追加fieldは、このアダプターの一覧取得や公開fieldを変更しません。世代番号と応答の形を両方検証します。方式は番号から推測せず、legacyはruntime_modeのない契約、freshはruntime_mode=freshとinstance/capabilityの契約を必要とします。未知の世代、global、方式不一致は一覧を読む前、または待受を開く前に拒否します。
 
 legacyでは `ORRERY_MCP_PROJECT_KEY` に、Dashboardが使用しているproject keyを1つ、完全一致で指定します。外部MCP引数からは変更できません。応答全体のproject_keyと設定を照合し、各行のproject_keyも一致するものだけを返します。従来APIには行の所属情報がないため、API 37で読み取り用の所属fieldを追加しています。旧APIを推測で通すことはせず、アダプターと同じ版のDashboardが必要です。Dashboardの導入・更新は通常の手順で別途行い、アダプターから実サービスを切り替えません。
 
@@ -50,7 +52,7 @@ export PYTHONPATH="$PWD/integrations/chatgpt_mcp/src"
 export ORRERY_MCP_MODE=legacy
 export ORRERY_MCP_PROJECT_KEY='/actual/dashboard/project-key'
 export ORRERY_MCP_DASHBOARD_URL=http://127.0.0.1:8770
-export ORRERY_MCP_PORT=8791
+export ORRERY_MCP_PORT=8792
 python3 -m orrery_chatgpt_mcp.readonly_server pair --show-url
 python3 -m orrery_chatgpt_mcp.readonly_server check
 python3 -m orrery_chatgpt_mcp.readonly_server serve
@@ -66,7 +68,7 @@ freshを実際に使う環境ではORRERY_MCP_MODE=freshにし、`unset ORRERY_M
 
 別端末・ChatGPTへの転送は運用者が用意した専用の [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) を使います。アダプターはTunnelや認証設定を作成しません。既存の別サービス用Tunnelを上書きしたり、同じTunnelへ二重接続したりしないでください。
 
-`tunnel-client` のHTTP転送先 `MCP_SERVER_URL`（またはprofileのmcp.server_urls[].url）には、`http://127.0.0.1:8791/mcp/<pairで発行した秘密>` を末尾まで指定します。/mcpで止めたり秘密部分を落としたりしません。Tunnelクライアントが固定のローカルURLへ新しいHTTP要求を作るため、アダプターが受け取るHostは127.0.0.1:8791です。外向きHostの許可やHost検査の解除は不要です。対応する非ブラウザクライアントはOriginを送りません。Originを送るブラウザからの直接接続は403です。
+`tunnel-client` のHTTP転送先 `MCP_SERVER_URL`（またはprofileのmcp.server_urls[].url）には、`http://127.0.0.1:8792/mcp/<pairで発行した秘密>` を末尾まで指定します。/mcpで止めたり秘密部分を落としたりしません。Tunnelクライアントが固定のローカルURLへ新しいHTTP要求を作るため、アダプターが受け取るHostは127.0.0.1:8792です。外向きHostの許可やHost検査の解除は不要です。対応する非ブラウザクライアントはOriginを送りません。Originを送るブラウザからの直接接続は403です。
 
 通常のreverse proxyを間に置く場合も、入口で認証・アクセス制御を行ったうえで、Hostを固定のローカルauthorityに設定し、秘密pathをそのまま保持してください。利用者が送ったForwarded-Hostを信用したり、不特定ブラウザのOriginを単に削除して通したりしないでください。外向きHostをそのまま転送する設定では403になるのが正しい動作です。
 

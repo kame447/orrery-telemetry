@@ -476,7 +476,16 @@ def test_codex_spawn_passes_model_effort_and_readback_name(monkeypatch, tmp_path
     monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
     monkeypatch.setattr(server, "_mcp_call", mcp)
     monkeypatch.setattr(server.time, "sleep", lambda _: None)
-    monkeypatch.setattr(server.subprocess, "Popen", lambda args, **kwargs: (environments.append(kwargs["env"]), launched.append(args))[-1])
+    class CompletedLauncher:
+        def wait(self, timeout):
+            return 0
+
+    def popen(args, **kwargs):
+        environments.append(kwargs["env"])
+        launched.append(args)
+        return CompletedLauncher()
+
+    monkeypatch.setattr(server.subprocess, "Popen", popen)
     monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
     result = server.do_spawn({"parent": "Parent", "name": "Sunny-Curie", "task": "work", "dir": str(tmp_path), "provider": "codex", "model": model, "effort": "high", "async": asynchronous})
 
@@ -488,6 +497,7 @@ def test_codex_spawn_passes_model_effort_and_readback_name(monkeypatch, tmp_path
     if not model:
         assert "from gpt-6.1-sol to gpt-6-luna" in result["model_note"]
         assert result["model_note"] in (tmp_path / "logs/spawn.log").read_text()
+        assert not list((tmp_path / "logs").glob("spawn-SunnyCurie-*.log"))
         if asynchronous:
             assert records[0]["model_note"] == records[-1]["model_note"] == result["model_note"]
     else:
@@ -1281,6 +1291,9 @@ def test_async_killed_cleanup_reports_recovery_credential_via_spawn_status(monke
     assert f"installed from the unconsumed one-shot handoff at {owner}" in status["error"]
     assert list((runtime / "spawn-tokens").iterdir()) == []
     assert _group_gone(int((tmp_path / "mark.pid").read_text()))
+    retained = list((tmp_path / "logs").glob("spawn-QuietCurie-*.log"))
+    assert len(retained) == 1
+    assert stat.S_IMODE(retained[0].stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
@@ -1832,6 +1845,65 @@ def test_all_failed_candidates_keep_windows_and_node_notes_in_order(tmp_path):
         [*notes, "Error: no usable Codex CLI found"])
 
 
+def test_unconfirmed_launcher_log_is_retained_privately(tmp_path):
+    import tempfile
+    log = tempfile.NamedTemporaryFile(dir=tmp_path, mode="w+b", delete=False)
+    path = pathlib.Path(log.name)
+    log.write(b"incomplete output")
+    server._archive_spawn_log(log, completed=False)
+    assert log.closed
+    assert path.read_bytes() == b"incomplete output"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert not (tmp_path / "spawn.log").exists()
+
+
+def test_overlapping_launches_report_only_their_own_details(monkeypatch, tmp_path):
+    launcher, _ = _prepare_real_spawn(monkeypatch, tmp_path)
+    spec = _cleanup_spec(launcher, tmp_path, cleanup_seconds=0)
+    first_waiting, second_finished = threading.Event(), threading.Event()
+    results = {}
+
+    def mcp(method, args, **kwargs):
+        data = dict(id=73, name=args["name"], registration_token="fixture-token") if method == "register_agent" else {}
+        return {"ok": True, "data": data}
+
+    def popen(argv, *, stdout, **kwargs):
+        name = argv[2]
+
+        class Process:
+            def wait(self, timeout):
+                if name == "QuietCurie":
+                    first_waiting.set()
+                    assert second_finished.wait(10)
+                stdout.write(f"Error: diagnostic for {name}\n".encode())
+                return 1
+
+        return Process()
+
+    def launch(name):
+        results[name] = server.spawn_with_launch_spec(
+            {"standalone": True, "name": name, "task": "work", "dir": str(tmp_path)}, spec)
+
+    monkeypatch.setattr(server, "_mcp_call", mcp)
+    monkeypatch.setattr(server.subprocess, "Popen", popen)
+    worker = threading.Thread(target=launch, args=("QuietCurie",))
+    worker.start()
+    try:
+        assert first_waiting.wait(10)
+        launch("CleverNewton")
+    finally:
+        second_finished.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    for name, other in (("QuietCurie", "CleverNewton"), ("CleverNewton", "QuietCurie")):
+        result = results[name]
+        assert result["error"].startswith(f"Error: diagnostic for {name}")
+        assert f"diagnostic for {name}" in result["detail"]
+        assert other not in result["detail"]
+    history = (tmp_path / "logs/spawn.log").read_text()
+    assert all(f"diagnostic for {name}" in history for name in results)
+
+
 def test_all_failed_candidates_report_omitted_count_within_limit(tmp_path):
     log = tmp_path / "spawn.log"
     notes = [f"note: skipping codex /synthetic/{index}: " + "x" * 130 for index in range(8)]
@@ -1870,3 +1942,72 @@ def test_long_error_remains_whole_when_candidate_count_exceeds_budget(tmp_path):
     log.write_text("note: skipping codex /first: " + "x" * 600 +
                    "\nnote: skipping codex /second: missing node\n" + error)
     assert server._spawn_log_tail_and_reason(log)[1] == error
+
+
+def test_create_only_registration_guard_is_never_stripped(monkeypatch):
+    monkeypatch.setattr(server, "_mcp_tool_parameters", lambda _: {"name", "project_key"})
+    monkeypatch.setattr(server, "_mcp_jsonrpc", lambda *a, **k: pytest.fail("unguarded register dispatched"))
+    result = server._mcp_call("register_agent", {"name": "QuietCurie", "create_only": True})
+    assert result["error_code"] == "create_only_registration_unavailable"
+
+
+@pytest.mark.parametrize("bad", [None, "schema", "instance", "name", "id"])
+def test_attested_spawn_uses_only_new_registration_and_preserves_ready_binding(monkeypatch, tmp_path, bad):
+    launcher = tmp_path / "spawn_child.sh"
+    launcher.write_text("#!/bin/bash\n")
+    launcher.chmod(0o755)
+    instance = "7b45b61c-3efc-4197-a00f-e9d21bb1da31"
+    registration = {"id": 73, "name": "QuietCurie", "program": "claude-code", "project_id": 12,
+                    "inception_ts": "2026-11-24T00:00:00Z"}
+    if bad == "name":
+        registration["name"] = "BrightCurie"
+    if bad == "id":
+        registration["id"] = 73.0
+    calls, launched = [], []
+
+    def mcp(method, args, timeout=15):
+        calls.append((method, args))
+        if method == "health_check":
+            switched = bad == "instance" and sum(x[0] == "health_check" for x in calls) > 1
+            return {"ok": True, "data": {"server_instance_id": "1b45b61c-3efc-4197-a00f-e9d21bb1da31" if switched else instance}}
+        if method == "register_agent":
+            return {"ok": True, "data": registration}
+        return {"ok": True, "data": {}}
+
+    class ReadyProc:
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(server, "SPAWN_SCRIPT", str(launcher))
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setattr(server, "HERE", str(tmp_path))
+    monkeypatch.setattr(server, "_project_key", lambda: "/project")
+    monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
+    monkeypatch.setattr(server, "_mcp_call", mcp)
+    monkeypatch.setattr(server, "_mcp_tool_parameters", lambda _: set() if bad == "schema" else {"create_only"})
+    monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **k: (launched.append(a), ReadyProc())[1])
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(server, "_SPAWN_LAUNCHES", {})
+    payload = {"standalone": True, "name": "QuietCurie", "task": "work", "dir": str(tmp_path),
+               "provider": "claude", "model": "claude-sonnet-5-5", "async": True, "mail_create_only": True}
+    result = server.do_spawn(payload)
+    if bad:
+        assert not result["ok"] and not launched
+        assert not any(method == "set_contact_policy" for method, _ in calls)
+        if bad == "schema":
+            assert not calls
+        else:
+            assert result["registration_retained"] is True
+        return
+    assert result["ok"] is True and result["pending"] is True
+    assert next(args for method, args in calls if method == "register_agent")["create_only"] is True
+    expected = {"mail_agent_id": 73, "mail_instance_id": instance, "mail_project_key": "/project",
+                "mail_project_id": 12, "mail_registered_at": registration["inception_ts"]}
+    assert {key: result[key] for key in expected} == expected
+    deadline = time.monotonic() + 3
+    while server.spawn_launch_status("QuietCurie")["state"] == "launching" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    ready = server.spawn_launch_status("QuietCurie")
+    assert ready["state"] == "ready"
+    assert {key: ready["result"][key] for key in expected} == expected
+    assert "registration_token" not in ready["result"]

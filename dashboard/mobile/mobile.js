@@ -68,7 +68,29 @@ function readerProfile(name,recordedModel=''){
  }
  return profile;
 }
-window.OrreryMobileProfile={forName:readerProfile,face(name,model){const e=face(readerProfile(name,model)||{name},1);e.setAttribute('aria-hidden','true');return e;}};
+function contextRemaining(agent){
+ const used=agent.ctx_used,graph=snapshot?.sources.graph;
+ // The projected roster is a union of agents and graph observations.
+ const freshGraph=graph?.status==='available'&&graph.age_seconds!==null&&graph.age_seconds+(performance.now()-receivedAt)/1000<=30;
+ return agent.running===true&&!agent.retired&&OrreryMobileIdentity.roster()&&freshGraph&&Number.isFinite(used)&&used>=0&&used<=100
+  ? Math.round(100-used) : null;
+}
+function contextMeter(agent){
+ const remaining=contextRemaining(agent);
+ if(remaining===null)return null;
+ const meter=node('span','agent-context-meter');
+ meter.setAttribute('role','meter');
+ meter.setAttribute('aria-label','Context remaining');
+ meter.setAttribute('aria-valuenow',remaining);
+ meter.title='Context remaining: '+remaining+'%';
+ const fill=node('span');
+ fill.style.width=remaining+'%';
+ if(remaining<20)meter.classList.add('is-low');
+ else if(remaining<50)meter.classList.add('is-warm');
+ meter.append(fill);
+ return meter;
+}
+window.OrreryMobileProfile={forName:readerProfile,contextMeter,face(name,model){const e=face(readerProfile(name,model)||{name},1);e.setAttribute('aria-hidden','true');return e;}};
 function person(name){const a=snapshot.agents.find(x=>x.name===name)||{name,provider:'',model:'',locality:null};const e=node('div','person');e.append(face(a),node('span','name',name));return e;}
 function syncView(){
  const graphPanel=$('#graph-panel'),wasHidden=graphPanel.hidden;
@@ -227,7 +249,7 @@ function renderGraphCounts(data,observed,fresh){
   group.details.classList.toggle('has-attention',attention.length>0);
   group.trigger.title=label+': '+(observed?(fresh?'':'last known ')+active.length+note:'unavailable');
   group.trigger.setAttribute('aria-label',group.trigger.title);
-  const signature=JSON.stringify([observed,agents.map(a=>[a.name,a.provider,a.model,a.locality,a.act_state])]);
+  const signature=JSON.stringify([observed,agents.map(a=>[a.name,a.provider,a.model,a.locality,a.act_state,contextRemaining(a)])]);
   if(group.signature===signature)continue;
   group.signature=signature;
   const focus=group.menu.contains(document.activeElement)?document.activeElement.dataset.name:'';
@@ -236,6 +258,11 @@ function renderGraphCounts(data,observed,fresh){
    const button=node('button','graph-status-agent');button.type='button';button.dataset.name=a.name;
    const portrait=face(a);portrait.setAttribute('aria-hidden','true');
    button.append(portrait,node('span','graph-status-name',a.name));
+   const meter=contextMeter(a);
+   if(meter){
+    button.setAttribute('aria-description',meter.title);
+    button.append(meter);
+   }
    if(needsReview(a)){
     button.title=attentionReasons[a.act_state];
     button.setAttribute('aria-label',a.name+' · '+button.title);
@@ -647,6 +674,7 @@ const conversation=()=>window.OrreryMobileConversation;
 const readerMotion=window.OrreryReaderSendMotion;
 const sendFeedback=readerMotion?.createSendFeedback();
 const busy=()=>['sending','preparing'].includes(phase);
+const canReview=()=>phase==='editing'||phase==='refused';
 const fresh=()=>capability?.api===34;
 const ref=value=>value&&/^[a-f0-9]{32}$/.test(value.mail_instance_id)&&Number.isSafeInteger(value.mail_agent_id)&&value.mail_agent_id>0?{mail_instance_id:value.mail_instance_id,mail_agent_id:value.mail_agent_id}:null;
 const rowRef=row=>ref({mail_instance_id:row.dataset.mailInstanceId,mail_agent_id:Number(row.dataset.mailAgentId)});
@@ -665,7 +693,7 @@ function addReference(value){
 function refreshReference(){
  if(replyReference&&phase==='review'&&!referenceCurrent(preparedReference)){cancelIntent();phase='editing';message='';render();return;}
  q('#terminal-input-error')?.refresh?.();
- const review=q('#terminal-review');if(review&&replyReference)review.disabled=phase!=='editing'||!previewOK||!!attachmentController||!inputValid();
+ const review=q('#terminal-review');if(review&&replyReference)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid();
 }
 const MAX_ATTACHMENTS=10;
 const imageTypes=['image/jpeg','image/png','image/webp'], imageExtensions=['jpg','jpeg','png','webp'];
@@ -900,7 +928,7 @@ function refreshOutput(){
  const terminalState=q('.reader-terminal-state');if(terminalState)terminalState.textContent=previewOK?(pending?'New output · paused':reading?'Reading earlier output':''):'';
  const terminalMeta=q('.reader-terminal-meta');if(terminalMeta)terminalMeta.textContent=limits?'Latest '+(limits.max_lines||120)+' lines · up to '+((limits.max_bytes||12288)/1024)+' KiB · every 3s'+(shown?' · '+age.textContent:''):'Waiting for a verified terminal snapshot.';
  const dot=q('.reader-state');if(tab==='terminal'&&dot){dot.dataset.state=previewOK?'work':'unknown';dot.title=previewOK?'Terminal updating every 3s':'Terminal preview unavailable';dot.setAttribute('aria-label',dot.title);}
- const review=q('#terminal-review');if(review)review.disabled=phase!=='editing'||!previewOK||!!attachmentController||!inputValid();
+ const review=q('#terminal-review');if(review)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid();
  refreshReference();
  refreshAttachmentControls();
  const status=q('.terminal-message');if(status)status.textContent=message;
@@ -1061,7 +1089,7 @@ async function uploadAttachments(files,source){
     !sameTarget(result.target)||typeof result.path!=='string'||!result.path.startsWith('/'))throw Error('unavailable');
    const quoted="'"+result.path.replaceAll("'","'\\''")+"'",marker='['+kind+': '+quoted+']';
    if(!validText([inputText(),marker].filter(Boolean).join(' ')))throw Error(kind+'_text_too_large');
-   attachments.push({kind,marker,label:file.name,url:kind==='image'?URL.createObjectURL(file):null});
+   attachments.push({kind,marker,label:file.name,file:kind==='image'?file:null,url:kind==='image'?URL.createObjectURL(file):null});
   }
   message='';
  }catch(error){
@@ -1083,7 +1111,8 @@ async function uploadAttachments(files,source){
  }finally{if(g===generation&&attachmentController===controller){attachmentController=null;render();}}
 }
 async function reviewInput(){
- if(phase!=='editing'||attachmentController||!target||!choice||!previewOK||!inputValid())return;
+ if(!canReview()||attachmentController||!target||!choice||!previewOK||!inputValid())return;
+ if(phase==='refused'){cancelIntent();sendFeedback?.reset();}
  composer=false;
  clearTimeout(pollTimer);previewController?.abort();previewController=null;
  const g=generation,t=target,draft=inputText(),reference=replyReference,controller=new AbortController();operationController=controller;phase='preparing';render();
@@ -1101,7 +1130,8 @@ async function send(){
  if(phase!=='review'||!prepared||!previewOK)return;
  if(!referenceCurrent(preparedReference)){cancelIntent();phase='editing';message='';render();return;}
  sendFeedback?.begin(q('.reader-send-confirm'));
- const sentText=prepared.text,p={epoch:prepared.epoch,intent:prepared.intent,confirmation:prepared.confirmation,target:prepared.target};
+ const sentText=prepared.text,draft={text,reference:replyReference,attachments:attachments.map(({url,...attachment})=>attachment)};
+ const p={epoch:prepared.epoch,intent:prepared.intent,confirmation:prepared.confirmation,target:prepared.target,draft};
  prepared=null;preparedReference=replyReference=null;receipt=p;text='';clearAttachments();clearTimeout(expiryTimer);clearTimeout(pollTimer);previewController?.abort();previewController=null;
  const g=generation,controller=new AbortController();operationController=controller;phase='sending';message='';render();
  try{
@@ -1111,10 +1141,18 @@ async function send(){
   phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
   // Local display only, until the same words appear in the verified record.
   if(phase==='accepted'&&history){tab='conversation';composer=false;conversation()?.addPending(sentText);}
+  settleDraft(p);
   if(phase==='accepted')scheduleReceiptDismissal();
   render();
  }catch(_){if(g===generation&&sheet.open){phase='unknown';render();}}
  finally{if(g===generation){operationController=null;if(!document.hidden&&sheet.open)poll();}}
+}
+function settleDraft(p){
+ if(phase==='refused'&&p.draft){
+  text=p.draft.text;replyReference=p.draft.reference;
+  attachments=p.draft.attachments.map(attachment=>({...attachment,url:attachment.kind==='image'?URL.createObjectURL(attachment.file):null}));
+ }
+ if(phase!=='unknown')p.draft=null;
 }
 function scheduleReceiptDismissal(){
  clearTimeout(receiptTimer);
@@ -1125,11 +1163,12 @@ function scheduleReceiptDismissal(){
  },3000);
 }
 async function status(){
- if(!receipt||operationController)return;const g=generation,p=receipt,controller=new AbortController();operationController=controller;
+ if(phase!=='unknown'||!receipt||operationController)return;const g=generation,p=receipt,controller=new AbortController();operationController=controller;
  try{const result=await request('status',{epoch:p.epoch,intent:p.intent},controller);
   if(g!==generation||!sheet.open)return;
   if(result.intent!==p.intent||result.target?.revision!==p.target.revision||!sameTarget(result.target))throw Error('unavailable');
   phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
+  settleDraft(p);
   if(phase==='accepted')scheduleReceiptDismissal();
   render();
  }catch(_){if(g===generation&&sheet.open){message='Receipt unavailable. Input was not sent again.';render();}}
@@ -1368,7 +1407,7 @@ function render(){
  }else{
   const accepted=phase==='accepted',unknown=phase==='unknown';scroll.append(make('p','terminal-result',accepted?'Received by terminal':unknown?'Outcome unknown':phase==='sending'?'Sending once…':'Input not sent'),make('p','terminal-receipt',accepted?'Input and Enter received. This does not confirm the task is complete.':unknown?'Some input may have arrived. No automatic retry. Check the pane before writing again.':phase==='sending'?'Waiting for the terminal receipt.':'The input was refused or its confirmation expired.'));
   if(accepted)scroll.append(make('p','terminal-result-note','The pane keeps updating while this sheet is open.'));
-  const actions=make('div','terminal-actions');actions.append(action('Close','',close));if(unknown)actions.append(action('Check receipt','terminal-primary',status));else if(phase!=='sending')actions.append(action('Write again','terminal-primary',()=>{cancelIntent();phase='editing';text='';render();}));sheet.append(actions);
+  const actions=make('div','terminal-actions');actions.append(action('Close','',close));if(unknown)actions.append(action('Check receipt','terminal-primary',status));else if(phase!=='sending')actions.append(action(accepted?'Write again':'Edit draft','terminal-primary',()=>{cancelIntent();phase='editing';render();}));sheet.append(actions);
  }
  if(!reading)scroll.append(make('p','terminal-message',message));
  if(readTop!==null&&pre){terminalText(pre,readOutput);pre._preview=readPreview;pre._scrollView=readView;pre.scrollTop=readTop;}

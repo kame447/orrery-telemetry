@@ -239,6 +239,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=true
+      export PYTHONDONTWRITEBYTECODE=1
       shift
       ;;
     --retire-legacy-mail)
@@ -2279,6 +2280,7 @@ validate_repo_assets() {
   for source in "$RUNTIME_SCHEMA_SOURCE" "$RUNTIME_FIXTURE_SOURCE" "${RUNTIME_CLIENT_CONTRACT_SOURCES[@]}" "${RUNTIME_PUBLIC_ENTRY_SOURCES[@]}"; do
     [[ -f "$source" ]] || die "missing runtime client contract: ${source#"$REPO_ROOT"/}; use a complete source checkout or archive"
   done
+  [[ -f "$REPO_ROOT/bin/agentstack-protected-roots" ]] || die "missing bin/agentstack-protected-roots"
   [[ -f "$REPO_ROOT/dashboard/server.py" ]] || die "missing dashboard/server.py"
   [[ -f "$REPO_ROOT/dashboard/index.html" ]] || die "missing dashboard/index.html"
   [[ -d "$REPO_ROOT/dashboard/assets" ]] || die "missing dashboard/assets"
@@ -2610,6 +2612,8 @@ RUNTIME_CLIENT_CONTRACT_SOURCES=(
   "$REPO_ROOT/scripts/build-codex-app-marketplace.py"
   "$REPO_ROOT/bin/lib/runtime_delivery.py"
   "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/show_files.py"
+  "$REPO_ROOT/bin/lib/protected_roots.py"
+  "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/reservation_paths.py"
   "$REPO_ROOT/bin/lib/runtime_operator.py"
   "$REPO_ROOT/bin/lib/runtime_observation.py"
   "$REPO_ROOT/bin/lib/runtime_tmux.py"
@@ -2822,6 +2826,7 @@ install_payload() {
       chmod +x "$BIN_DIR/$(basename "$runtime_source")"
     done
     cp "$REPO_ROOT/bin/agentstack-runtime-client" "$BIN_DIR/agentstack-runtime-client"
+    cp "$REPO_ROOT/bin/agentstack-protected-roots" "$BIN_DIR/agentstack-protected-roots"
     cp "$REPO_ROOT/bin/lib/agentstack-scientists.sh" "$BIN_DIR/lib/agentstack-scientists.sh"
     rm -f "$BIN_DIR/lib/agentstack-managed-block.sh"
     cp "$REPO_ROOT/bin/agent-start" "$BIN_DIR/agent-start"
@@ -2854,7 +2859,7 @@ install_payload() {
       "$BIN_DIR/agentstack-persistent" "$BIN_DIR/agentstack-persistent-deliver" \
       "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-mobile" \
       "$BIN_DIR/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-resume" "$BIN_DIR/agentstack-purge-child-resume" "$BIN_DIR/agentstack-codex-setup" "$BIN_DIR/agentstack-claude-setup" \
-      "$BIN_DIR/agentstack-mailctl"
+      "$BIN_DIR/agentstack-mailctl" "$BIN_DIR/agentstack-protected-roots"
   fi
 }
 
@@ -5080,6 +5085,16 @@ PY
   SERVICE_PATH="$unit"
 }
 
+report_codex_hook_review() {
+  local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  [[ "${CODEX_CONTEXT_AVAILABLE:-0}" == 1 && -x "$CODEX_BIN_SETTING" && -d "$codex_home" ]] || return 0
+  env CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" \
+    "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
+    "$PYTHON_BIN" -B "$SCRIPT_DIR/codex-reservation-status.py" \
+    --codex-binary "$CODEX_BIN_SETTING" --codex-home "$codex_home" --cwd "$PWD" --lifecycle-only \
+    || say "note: Codex lifecycle hook approval is unknown. Inspect the ORRERY hooks in /hooks."
+}
+
 start_service() {
   local kind="$1"
   local launchd_target=""
@@ -5729,6 +5744,7 @@ PY
     say "Install complete: $URL"
     say "Manifest: $MANIFEST"
     say "Dashboard log: $DASHBOARD_LOG"
+    report_codex_hook_review
     say "Run doctor: $BIN_DIR/agentstack-doctor"
     say "Verify operation: $BIN_DIR/agentstack-selftest"
     if [[ "$SERVICE_FALLBACK_USED" == true ]]; then

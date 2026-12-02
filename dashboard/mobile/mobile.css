@@ -122,7 +122,11 @@ html[data-color-theme=light] .mobile .node .provider-seat{fill:var(--panel);stro
 }
 .mobile .graph-status-agent:hover{background:var(--control-active)}
 .graph-status-agent .face{width:28px;height:28px}
-.graph-status-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.graph-status-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-context-meter{flex:none;width:48px;height:2px;overflow:hidden;background:var(--hair)}
+.agent-context-meter>span{display:block;height:100%;background:var(--ink)}
+.agent-context-meter.is-warm>span{background:var(--amber)}
+.agent-context-meter.is-low>span{background:var(--alert)}
 .graph-status-flag{
   flex:none;width:16px;margin-inline-start:auto;text-align:center;font:italic 600 20px/1 var(--serif)
 }
@@ -310,6 +314,8 @@ html[data-color-theme=light] .graph-status-flag.question{color:#076c80}
 .mobile #gsvg{touch-action:none}
 .mobile #net.focus .node:not(.hl){opacity:.26}
 .mobile #net.node-dragging :is(#gsvg,.node[role=button]){cursor:grabbing}
+/* Parent lines can sit directly over Mail lines in the shared SVG. */
+.mobile #gsvg .edge-hit[data-kind=spawn],
 .mobile #net.node-dragging .edge-hit{pointer-events:none}
 .mobile .node .portrait-initials{font:500 10px var(--mono);fill:var(--ink);pointer-events:none}
 #net.overview .node text:not([class]),#net.overview .node .annot-pill,#net.overview .node .annot-lab{display:none}
@@ -664,9 +670,9 @@ html.graph-fullscreen #settings{z-index:40}
 /* Full-screen Conversation: the bar and composer float above the record. */
 .mobile dialog.terminal-sheet.reader-fullscreen{inset:auto 0 0;width:100vw;max-width:none;margin:0;border:0;border-radius:0;padding:0 max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left));height:100dvh;max-height:100dvh;outline:none}
 .mobile .reader-fullscreen:before{display:none}
-.reader-bar{position:absolute;z-index:5;inset:0 0 auto;display:flex;align-items:center;gap:2px;height:calc(48px + env(safe-area-inset-top));padding:env(safe-area-inset-top) max(10px,env(safe-area-inset-right)) 0 max(12px,env(safe-area-inset-left));border-bottom:1px solid var(--hair);background:color-mix(in srgb,var(--panel) 96%,transparent);backdrop-filter:blur(10px)}
-.reader-person{position:relative;display:flex;align-items:center;gap:7px;flex:1;min-width:0;margin-right:4px}
-.mobile .reader-person h2{font:500 17px/1.2 var(--serif);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.reader-bar{position:absolute;z-index:5;inset:0 0 auto;display:flex;align-items:center;gap:1px;height:calc(48px + env(safe-area-inset-top));padding:env(safe-area-inset-top) max(7px,env(safe-area-inset-right)) 0 max(7px,env(safe-area-inset-left));border-bottom:1px solid var(--hair);background:color-mix(in srgb,var(--panel) 96%,transparent);backdrop-filter:blur(10px)}
+.reader-person{position:relative;display:flex;align-items:center;gap:4px;flex:1;min-width:0}
+.mobile .reader-person h2{min-width:0;font:500 17px/1.2 var(--serif);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .reader-person img,.reader-initials{flex:none;width:25px;height:25px;border:1px solid var(--hair);border-radius:50%;filter:grayscale(1);object-fit:cover}
 .reader-person img{position:absolute;left:0}.reader-initials{display:grid;place-items:center;font:12px var(--serif);color:var(--ink-dim)}
 .reader-state{flex:none;width:5px;height:5px;border-radius:50%;background:var(--ink-dim)}.reader-state[data-state=work]{background:var(--amber)}.reader-state[data-state=ask],.reader-state[data-state=question]{background:var(--alert)}

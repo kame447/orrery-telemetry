@@ -1425,7 +1425,7 @@ resolve_codex_bin() {
     local codex_bin
     codex_bin="$(find_codex_bin)"
     if [[ -z "$codex_bin" ]]; then
-        echo "Error: no usable Codex CLI found (reasons above, if any candidate was found). Install Codex where this shell can run it, or set AGENTSTACK_CODEX_BIN to its path (on WSL, a codex under /mnt is the Windows install and cannot run here)." >&2
+        echo "Error: no usable Codex CLI found (reasons above, if any candidate was found). Install Codex where this shell can run it, or set AGENTSTACK_CODEX_BIN to its path (on WSL, a codex under /mnt is the Windows install and cannot run here). See https://github.com/kame447/orrery-telemetry/blob/master/docs/install.md" >&2
         return 1
     fi
     printf '%s\n' "$codex_bin"
@@ -1607,42 +1607,34 @@ codex_accept_trust_dialog() {
     local attempt="$2"
     local max_attempts="$3"
     local log_prefix="${4:-spawn_child}"
+    local detected_screen="$5"
     if (( attempt > max_attempts )); then
         echo "[$log_prefix] Trust dialog persisted after ${max_attempts} attempts; aborting" >&2
         return 1
     fi
-    local pane_text
-    pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
-    # The legacy C-m is allowed only for a screen positively identified as the
-    # old dialog. The new dialog, an empty capture, or anything unrecognised
-    # gets Enter only once the "1. Trust ..." row is seen selected: a narrow
-    # pane can wrap the label ("1. Trust and" / "continue"), and Enter on
-    # "Quit" ends the child.
-    if printf '%s' "$pane_text" | grep -q "Do you trust" \
-        && ! printf '%s' "$pane_text" | grep -qE "Trust this folder|Trust and|enter continue"; then
+    local pane_text selected
+    pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null)" || return 0
+    [[ "$pane_text" == "$detected_screen" ]] || return 0
+    selected="$(codex_trust_screen_up "$pane_text" selection)" || return 0
+    if [[ "$selected" == 2 ]]; then
+        tmux send-keys -t "$session_name" Up || return 0
+        sleep 1
+        pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null)" || return 0
+        selected="$(codex_trust_screen_up "$pane_text" selection)" || return 0
+        [[ "$(codex_trust_without_selection "$pane_text")" == "$(codex_trust_without_selection "$detected_screen")" ]] || return 0
+    fi
+    if [[ "$selected" == 1 ]]; then
         echo "[$log_prefix] Trust dialog detected; accepting with C-m (${attempt}/${max_attempts})" >&2
         tmux send-keys -t "$session_name" C-m
-        return 0
-    fi
-    if ! codex_trust_row_selected "$pane_text"; then
-        tmux send-keys -t "$session_name" Up
-        sleep 1
-        pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
-    fi
-    if codex_trust_row_selected "$pane_text"; then
-        echo "[$log_prefix] Trust dialog detected; selecting 'Trust and continue' with C-m (${attempt}/${max_attempts})" >&2
-        tmux send-keys -t "$session_name" C-m
-    else
-        echo "[$log_prefix] Trust dialog detected but 'Trust and continue' is not selected; not pressing Enter (${attempt}/${max_attempts})" >&2
     fi
     return 0
 }
 
-# The selected row is the cursor glyph followed by "1. Trust"; the rest of the
-# label may have wrapped onto the next line.
-codex_trust_row_selected() {
-    printf '%s' "$1" | pane_normalize_nbsp \
-        | grep -qE '^[[:space:]]*(›|❯|>)[[:space:]]*1\.[[:space:]]*Trust([[:space:]]|$)'
+# Up may move the selection cursor. Every other line, including the directory
+# being trusted, must still match the original screen.
+codex_trust_without_selection() {
+    printf '%s\n' "$1" | pane_normalize_nbsp \
+        | sed -E 's/^[[:space:]]*(›|❯|>)?[[:space:]]*([12]\.[[:space:]]+(Trust and( continue)?|Yes, continue|Quit|Back to Agent Command Center|No, quit))[[:space:]]*$/\2/'
 }
 
 # Claude Code shows the same trust gate on a directory it has never opened.
@@ -2255,30 +2247,42 @@ codex_initial_task_status() {
 # - Codex 0.158: "Trust this folder?" (under "Folder access"), the option pair
 #   "1. Trust and continue" / "2. Quit" with the selection cursor on one of
 #   them, and "enter continue · esc quit" as the last line.
+# - Codex 0.167.2 and 0.171: the same trust choice, but "2. Back to Agent
+#   Command Center" and "enter continue · esc back". Match the option/footer
+#   as a pair; the separate "Open restricted" screen must get no keys.
 # - Older Codex: "Do you trust the contents of this directory?", the pair
 #   "1. Yes, continue" / "2. No, quit" with the cursor, and "Press enter to
 #   continue" as the last line.
 # Model and sign-in screens get no keys: their current layouts have not been
 # seen on a real screen, and a guess could answer a quoted phrase instead.
 codex_trust_screen_up() {
-    local region last
+    local region last title trust_row exit_row first second selected
     region="$(printf '%s\n' "$1" | pane_normalize_nbsp | pane_nonblank_tail 12)"
     printf '%s' "$region" | grep -qE 'Ask Codex to do anything|\? for shortcuts|esc to interrupt' && return 1
-    printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)[[:space:]]*[12]\.' || return 1
     last="$(printf '%s' "$region" | tail -n 1)"
-    if [[ "$last" =~ ^[[:space:]]*enter\ continue\ ·\ esc\ quit[[:space:]]*$ ]]; then
-        printf '%s' "$region" | grep -qE '^[[:space:]]*Trust this folder\?' \
-            && printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)?[[:space:]]*1\.[[:space:]]*Trust and( continue)?[[:space:]]*$' \
-            && printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)?[[:space:]]*2\.[[:space:]]*Quit[[:space:]]*$'
-        return
+    if [[ "$last" =~ ^[[:space:]]*enter\ continue\ ·\ esc\ (quit|back)[[:space:]]*$ ]]; then
+        title='^[[:space:]]*Trust this folder\?'
+        trust_row='Trust and( continue)?'
+        case "${BASH_REMATCH[1]}" in
+            quit) exit_row='Quit' ;;
+            back) exit_row='Back to Agent Command Center' ;;
+        esac
+    elif [[ "$last" =~ ^[[:space:]]*Press\ enter\ to\ continue[[:space:]]*$ ]]; then
+        title='Do you trust the contents of this directory\?'
+        trust_row='Yes, continue'
+        exit_row='No, quit'
+    else
+        return 1
     fi
-    if [[ "$last" =~ ^[[:space:]]*Press\ enter\ to\ continue[[:space:]]*$ ]]; then
-        printf '%s' "$region" | grep -qE 'Do you trust the contents of this directory\?' \
-            && printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)?[[:space:]]*1\.[[:space:]]*Yes, continue[[:space:]]*$' \
-            && printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)?[[:space:]]*2\.[[:space:]]*No, quit[[:space:]]*$'
-        return
+    printf '%s\n' "$region" | grep -qE "$title" || return 1
+    first="$(printf '%s\n' "$region" | grep -E "^[[:space:]]*(›|❯|>)?[[:space:]]*1\.[[:space:]]*$trust_row[[:space:]]*$")" || return 1
+    second="$(printf '%s\n' "$region" | grep -E "^[[:space:]]*(›|❯|>)?[[:space:]]*2\.[[:space:]]*$exit_row[[:space:]]*$")" || return 1
+    [[ "$first$second" != *$'\n'* ]] || return 1
+    selected="$(printf '%s\n' "$first" "$second" | sed -nE 's/^[[:space:]]*(›|❯|>)[[:space:]]*([12])\..*/\2/p')"
+    [[ "$selected" == 1 || "$selected" == 2 ]] || return 1
+    if [[ "${2:-}" == selection ]]; then
+        printf '%s\n' "$selected"
     fi
-    return 1
 }
 
 # Whether Codex shows a turn in progress: its status line "<verb> (<elapsed> •
@@ -2435,7 +2439,7 @@ codex_watch_initial_task() {
         if codex_trust_screen_up "$pane_text"; then
             turn_seen=false
             trust_attempts=$((trust_attempts + 1))
-            codex_accept_trust_dialog "$session_name" "$trust_attempts" "$trust_max" "$log_prefix" || return 1
+            codex_accept_trust_dialog "$session_name" "$trust_attempts" "$trust_max" "$log_prefix" "$pane_text" || return 1
             sleep 3
             continue
         fi
@@ -2888,17 +2892,22 @@ claude_argv_prompt() {
 # than claimed inside the conversation, where a careful model treats an identity
 # and a "no registration needed" as an injection (2026-10-01).
 claude_child_system_prompt() {
-    local child_name="$1" parent_name="$2" mcp_config="${3:-}" mail
+    local child_name="$1" parent_name="$2" mcp_config="${3:-}" embedded_task="$4" mail initial_task
     # Say how this session really reaches ORRERY Mail: only a per-child proxy
     # is "bound", and only it answers runtime_status.
     if [[ -n "$mcp_config" ]]; then
-        mail="Your ORRERY Mail connection is already bound to the name ${child_name} (mcp__orrery-mail__runtime_status shows it), so no registration or inbox check is needed first."
+        mail="Your ORRERY Mail connection is already bound to the name ${child_name} (mcp__orrery-mail__runtime_status shows it). Use this identity without registering again."
     else
         mail="The ORRERY Mail identity ${child_name} is already registered. This session has no per-child Mail proxy and reaches ORRERY Mail directly, so use the coordination route for an already-registered identity on a raw/direct connection instead of registering again."
     fi
     if [[ -n "$parent_name" ]]; then
-        printf 'This Claude Code session is the ORRERY child agent %s. The ORRERY launcher (spawn_child.sh) started it on this machine because its parent agent %s delegated a task to it; ORRERY delegation is set up on this machine by the person who runs it. The first user message is the task %s delegated. Carry it out, using your usual judgment. %s Report to %s with mcp__orrery-mail__send_message, not with any other messaging tool.' \
-            "$child_name" "$parent_name" "$parent_name" "$mail" "$parent_name"
+        if [[ "$embedded_task" == true ]]; then
+            initial_task="The first user message contains the task from ${parent_name}."
+        else
+            initial_task="The first user message tells you how to fetch the task from ${parent_name}. Fetch the task with include_bodies set to true."
+        fi
+        printf 'This Claude Code session is the ORRERY child agent %s. The ORRERY launcher (spawn_child.sh) started it on this machine because its parent agent %s delegated a task to it; ORRERY delegation is set up on this machine by the person who runs it. %s Carry out the task using your usual judgment. %s Report to %s with mcp__orrery-mail__send_message, not with any other messaging tool.' \
+            "$child_name" "$parent_name" "$initial_task" "$mail" "$parent_name"
     else
         printf 'This Claude Code session is the standalone ORRERY agent %s. The ORRERY launcher (spawn_child.sh) started it on this machine; ORRERY is set up on this machine by the person who runs it. The first user message is its task. Carry it out, using your usual judgment. %s' \
             "$child_name" "$mail"
@@ -3111,11 +3120,17 @@ discard_claude_launch_record() {
     fi
 }
 
-build_codex_mail_task_prompt() {
+build_mail_task_prompt() {
     local child_name="$1"
     local parent_name="$2"
-    printf 'You are %s. The parent agent is %s. The child name %s is already reserved, so do not register under another name. The canonical task is in your ORRERY Mail inbox. Use only the first matching coordination route in the managed instructions. If the provided tool descriptions and argument schema show a bound ORRERY proxy, do not run a helper, register again, or read a token file; call fetch_inbox with only the arguments accepted by that schema to retrieve the canonical task. Only when the actual provided schema is confirmed raw/direct should you follow the managed raw/direct authentication or recovery route before fetching. A proxy failure is not evidence to switch to raw or a helper. Do not infer the task from this prompt; treat the inbox request as authoritative.' \
-        "$child_name" "$parent_name" "$child_name"
+    if [[ "${3:-}" == claude ]]; then
+        printf 'Child agent startup. AGENT_NAME=%s; parent=%s. Follow the child-agent startup procedure in CLAUDE.md. ' \
+            "$child_name" "$parent_name"
+    else
+        printf 'You are %s. The parent agent is %s. The child name %s is already reserved, so do not register under another name. ' \
+            "$child_name" "$parent_name" "$child_name"
+    fi
+    printf '%s' 'The canonical task is in your ORRERY Mail inbox. Use only the first matching coordination route in the managed instructions. For a bound ORRERY proxy, call fetch_inbox with {"include_bodies": true} to read the task. The proxy already has your identity and does not need a helper or token file. If the provided schema is confirmed raw/direct, follow the managed raw/direct authentication or recovery route before calling fetch_inbox with include_bodies set to true. A proxy failure is not evidence to switch to raw or a helper. Treat the inbox request as authoritative.'
 }
 
 append_codex_mcp_profile_notice() {
@@ -3146,7 +3161,7 @@ start_harness_child() {
     local native_args=()
     if [[ "$EMBED_TASK" == true ]]; then prompt="$EMBEDDED_TASK_PROMPT"; fi
     if [[ "$STANDALONE" != true && "$EMBED_TASK" != true ]]; then
-        prompt="$(build_codex_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
+        prompt="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
     fi
     tools_prompt="$(child_tools_prompt_block)" || return 1
     prompt+="$tools_prompt"
@@ -3586,7 +3601,7 @@ ${TASK}"
         elif [[ "$EMBED_TASK" == true ]]; then
             CODEX_PROMPT="$EMBEDDED_TASK_PROMPT"
         else
-            CODEX_PROMPT="$(build_codex_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
+            CODEX_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
         fi
         CODEX_PROMPT="$(append_codex_mcp_profile_notice "$CODEX_PROMPT")"
         if ! CODEX_PROMPT_FILE="$(write_codex_prompt_file "$CHILD_NAME" "$CODEX_PROMPT")"; then
@@ -3700,7 +3715,7 @@ ${TASK}"
         elif [[ "$EMBED_TASK" == true ]]; then
             CHILD_PROMPT="$EMBEDDED_TASK_PROMPT"
         else
-            CHILD_PROMPT="Child agent startup. AGENT_NAME=${CHILD_NAME}; parent=${PARENT_NAME}. Follow the child-agent startup procedure in CLAUDE.md and start the task immediately."
+            CHILD_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME" claude)"
         fi
         if ! CHROME_PROMPT_BLOCK="$(claude_chrome_prompt_block)"; then
             echo "[spawn_child/pre-reg] Aborting: could not build the Claude in Chrome browser policy." >&2
@@ -3753,7 +3768,7 @@ ${TASK}"
             fi
             CLAUDE_CHILD_ARGV_PROMPT=true
             CLAUDE_READY_PROMPT_ECHO="$(claude_prompt_echo_head "$CHILD_PROMPT" "$CHILD_NAME")"
-            CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG")"
+            CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG" "$EMBED_TASK")"
             CLAUDE_LAUNCH_EPOCH="$(date +%s)"
             tmux new-session -d -s "$CHILD_NAME" \
                 -c "$WORK_DIR" \
@@ -4488,7 +4503,7 @@ elif [[ "$USE_CODEX" == true ]]; then
         echo "[spawn_child] No MCP proxy available; Codex child uses the shared ORRERY Mail endpoint" >&2
     fi
     # Codex startup: inject a bootstrap prompt that points the child to inbox.
-    CODEX_PROMPT="$(build_codex_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
+    CODEX_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
     CODEX_PROMPT="$(append_codex_mcp_profile_notice "$CODEX_PROMPT")"
     if ! CODEX_PROMPT_FILE="$(write_codex_prompt_file "$CHILD_NAME" "$CODEX_PROMPT")"; then
         echo "Error: could not prepare the Codex task for $CHILD_NAME" >&2
@@ -4563,7 +4578,7 @@ else
         echo "[spawn_child] Aborting: could not write the Claude in Chrome launch record in $CHILD_STATE_DIR." >&2
         exit 1
     fi
-    CHILD_PROMPT="Child agent startup. AGENT_NAME=${CHILD_NAME}; parent=${PARENT_NAME}. Follow the child-agent startup procedure in CLAUDE.md and start the task immediately."
+    CHILD_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME" claude)"
     if ! CHROME_PROMPT_BLOCK="$(claude_chrome_prompt_block)"; then
         echo "[spawn_child] Aborting: could not build the Claude in Chrome browser policy." >&2
         exit 1
@@ -4588,7 +4603,7 @@ else
     fi
     CLAUDE_CHILD_ARGV_PROMPT=true
     CLAUDE_READY_PROMPT_ECHO="$(claude_prompt_echo_head "$CHILD_PROMPT" "$CHILD_NAME")"
-    CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG")"
+    CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG" "$EMBED_TASK")"
     CHILD_SESSION_START_PENDING=true
     CLAUDE_LAUNCH_EPOCH="$(date +%s)"
     tmux new-session -d -s "$CHILD_NAME" \

@@ -84,27 +84,29 @@ class Backend:
         try:
             async with runtime.core.owner_transaction(context['mail_instance_id'], proof) as owner:
                 result = await self.reader.read(owner, context['mail_instance_id'], route, query)
+                graph_ids={a.id:dict(name=a.name) for a in owner.records.values()} if result.get('topology_only') else None
             if route == '/api/graph':
                 selected=result.pop('_selected')
                 # Only saved, verified logical families; never infer parenthood
                 # from a preparation root, matching name, or latest job.
-                ids={a['mail_agent_id']:a for a in (await self.roster())['agents']}
-                # Graph and DECK share the same bounded OS observation. The
-                # Mail snapshot may predate the roster, so join only matching
-                # identities and leave unknown observations unknown.
-                for node in result['nodes']:
-                    row=ids.get(node['mail_agent_id'])
-                    if (row is not None and row['mail_instance_id']==node['mail_instance_id']
-                            and row['name']==node['name'] and row['retired']==node['retired']
-                            and row['observation']['state']=='observed' and type(row['running']) is bool):
-                        node['running']=row['running']
-                        # NETWORK's renderer uses state before running. Project
-                        # both from the same verified fact, not from Mail history.
-                        if not node['retired']:
-                            if row['running'] is True:
-                                node['state']='run'
-                            elif row['category'] in ('finished','gone'):
-                                node['state']=row['category']
+                ids=graph_ids
+                if ids is None:
+                    ids={a['mail_agent_id']:a for a in (await self.roster())['agents']}
+                    # Graph and DECK share the same bounded OS observation. The
+                    # Mail snapshot may predate the roster, so join only matching
+                    # identities and leave unknown observations unknown.
+                    for node in result['nodes']:
+                        row=ids.get(node['mail_agent_id'])
+                        if (row is not None and row['mail_instance_id']==node['mail_instance_id']
+                                and row['name']==node['name'] and row['retired']==node['retired']
+                                and row['observation']['state']=='observed' and type(row['running']) is bool):
+                            node['running']=row['running']
+                            # NETWORK's renderer checks state before running.
+                            if not node['retired']:
+                                if row['running'] is True:
+                                    node['state']='run'
+                                elif row['category'] in ('finished','gone'):
+                                    node['state']=row['category']
                 for aid, clients in self._contexts().items():
                     if len(clients)!=1 or aid not in ids or aid not in selected:continue
                     try:

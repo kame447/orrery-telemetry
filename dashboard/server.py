@@ -35,6 +35,7 @@ import asyncio
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -42,13 +43,15 @@ import unicodedata
 from dataclasses import dataclass, replace as _dataclass_replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 import urllib.parse
 import urllib.request
+import uuid
 from collections import deque
 from urllib.parse import urlparse, parse_qs
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 46
+API_GENERATION = 48
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -288,6 +291,8 @@ def _render_dashboard_index(
     }
     if _dsh_enabled():
         config["dshEnabled"] = True
+    if not GLOBAL_MODE and _is_wsl():
+        config["mobileServe"] = True
     replacement = (
         "const AGENTSTACK_SERVER_DEFAULTS="
         + json.dumps(config, ensure_ascii=True, separators=(",", ":"))
@@ -3044,12 +3049,15 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
     return keep, mx, sessions, codex_apps, process_tree
 
 
-def _graph_response(days: float, show_all: bool, spawn_only: bool) -> dict:
-    """The /api/graph body. spawn_only computes nothing per row."""
+def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only: bool = False) -> dict:
+    """Graph projections omit the full payload's per-node enrichment."""
     try:
         if spawn_only:
             payload = {"nodes": [], "edges": [], "spawn_only": True,
                        **graph_spawn_payload(days, show_all)}
+        elif topology_only:
+            payload = {"nodes": [], "topology_only": True,
+                       **graph_spawn_payload(days, show_all, include_communication=True)}
         else:
             payload = graph_payload(days, show_all)
     except Exception as e:  # noqa: BLE001
@@ -3059,13 +3067,14 @@ def _graph_response(days: float, show_all: bool, spawn_only: bool) -> dict:
                        "invalid_count": 0, "fields": {},
                    },
                    "degraded": True,
-                   **({"spawn_only": True} if spawn_only else {})}
+                   **({"spawn_only": True} if spawn_only else
+                      {"topology_only": True} if topology_only else {})}
     payload["ts"] = int(time.time())
     return payload
 
 
-def graph_spawn_payload(days: float, show_all: bool) -> dict:
-    """Only the parent/child lineage, for `spawn_only` callers (the cockpit).
+def graph_spawn_payload(days: float, show_all: bool, *, include_communication: bool = False) -> dict:
+    """Parent/child lineage and optional communication endpoints, without nodes.
 
     The cockpit polls this every 6 s. It never needed the per-row resume
     capability, Mail fields or runtime reads of the full payload, which cost
@@ -3076,10 +3085,15 @@ def graph_spawn_payload(days: float, show_all: bool) -> dict:
         keep = {n["name"] for n in nodes}
     else:
         keep = _graph_keep(nodes, days, show_all)[0] if nodes else set()
-    return {
+    payload = {
         "spawn": [s for s in g.get("spawn", []) if s["source"] in keep and s["target"] in keep],
         **_graph_health(g),
     }
+    if include_communication:
+        pairs = {(e["source"], e["target"]) for e in g.get("edges", [])
+                 if e["source"] in keep and e["target"] in keep}
+        payload["edges"] = [{"source": source, "target": target} for source, target in sorted(pairs)]
+    return payload
 
 
 @_with_registration_batch
@@ -3423,8 +3437,15 @@ def _open_terminal_tmux(tmux_args: list[str], title: str) -> dict:
                 "wt.exe", "-w", "0", "new-tab", "--title", title,
                 "wsl.exe", "-d", _wsl_distro(), "--exec", "bash", script,
             ]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=8,
-                               env=_wsl_anchor_module().interop_env())
+            anchor = _wsl_anchor_module()
+            env = anchor.interop_env()
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=8, env=env)
+            except (OSError, subprocess.TimeoutExpired):
+                anchor.invalidate_interop(env.get("WSL_INTEROP", ""))
+                raise
+            if r.returncode != 0:
+                anchor.invalidate_interop(env.get("WSL_INTEROP", ""))
         else:
             shell_cmd = _shell_join(
                 ["env", "-u", "TMUX", "-u", "TMUX_PANE"] + tmux_args
@@ -4292,6 +4313,7 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     # (#144). Only this session-scoped name is set: AGENTSTACK_CLAUDE_MODEL is
     # the default for agents this session later launches.
     resume_environment["CLAUDE_CHILD_MODEL"] = registration.get("model") or "claude-code"
+    resume_environment["PARENT_AGENT"] = (child_state or {}).get("parent_agent") or ""
     if child_state is not None and chrome_launch_id:
         resume_environment["AGENTSTACK_CLAUDE_LAUNCH_ID"] = chrome_launch_id
     inner = ('unset CHILD_REGISTRATION_TOKEN PARENT_AGENT CLAUDE_CHILD_MCP_CONFIG AGENTSTACK_CLAUDE_LAUNCH_ID; '
@@ -5845,6 +5867,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
         return {"ok": False, "error": "The child's launch origin changed before resume"}
     child_home = ""
     child_profile = ""
+    parent_agent = ""
     try:
         if launch_origin == "child":
             child_home, child_profile, codex_standalone = _codex_resume_child_home(
@@ -5853,6 +5876,10 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
             _rebuild_codex_child_home(
                 session, registration, child_home, child_profile, cwd or ""
             )
+            if not codex_standalone:
+                parent_agent = _child_resume_module()._recorded_parent(
+                    Path(RUNTIME_DIR) / "child-agents" / f"{session}.json"
+                )
         elif launch_origin == "standalone":
             _validate_codex_standalone_credential(session)
         else:
@@ -5879,6 +5906,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
         'export AGENTSTACK_CODEX_LAUNCH_KIND=resume; '
         f'export AGENTSTACK_CODEX_RESUME_SESSION_ID={shlex.quote(sid)}; '
         f'export AGENTSTACK_CODEX_LAUNCH_ORIGIN={shlex.quote(launch_origin)}; '
+        f'export PARENT_AGENT={shlex.quote(parent_agent)}; '
     )
     if launch_origin == "child":
         generation = _child_resume_module().tools_change_generation()
@@ -5931,6 +5959,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
     resume_environment = {
         "AGENTSTACK_HOME": install_home,
         "AGENTSTACK_RUNTIME_DIR": RUNTIME_DIR,
+        "PARENT_AGENT": parent_agent,
         "AGENTSTACK_PROJECT_KEY": registration["project_key"],
         "AGENTSTACK_HOOKS_DIR": os.path.join(install_home, "hooks"),
         "AGENTSTACK_MCP_URL": _env_text(
@@ -7298,6 +7327,8 @@ _CODEX_EFFORT = r"(?:low|medium|high|xhigh|max|ultra)"
 _CODEX_MODEL_FOOTER_RE = re.compile(
     rf"^\s*gpt-\S+(?: (?!{_CODEX_EFFORT}\b)[a-z0-9_]+(?:-[a-z0-9_]+)*)?"
     rf"\s+{_CODEX_EFFORT}\s+[·•]", re.IGNORECASE)
+_CODEX_WRAPPED_FOOTER_RE = re.compile(
+    r"(?:(?:~?[/\\]|[A-Za-z]:[/\\])[^·]+ · )?weekly (?:100|[1-9]?\d)% left")
 _MODEL_PANE_RE = re.compile(
     r"\b(Opus|Sonnet|Haiku|Fable|Mythos)\s+(\d+(?:\.\d+)?)\b"
     r"|\b(gpt-\d+(?:\.\d+)?)(?:-([a-z0-9_]+(?:-[a-z0-9_]+)*)"
@@ -7595,6 +7626,19 @@ def _runtime_activity(text: str) -> tuple[str, str]:
         return (not row or rule(row) or bool(_STATUSLINE_HINT_RE.search(row)) or usage_footer(row)
                 or row.startswith(("? for shortcuts", "⏵", "←", "→")))
 
+    def codex_wrapped_chrome(suffix):
+        # Narrow panes can wrap the working directory and weekly usage across
+        # two extra rows. Join only indented rows after a model field separator.
+        rows = [row for row in suffix if row.strip()]
+        if not rows or not _CODEX_MODEL_FOOTER_RE.match(rows[0]) or not rows[0].rstrip().endswith(" ·"):
+            return False
+        for end in range(2, min(4, len(rows) + 1)):
+            continuation = rows[1:end]
+            if (all(row.startswith("  ") for row in continuation)
+                    and _CODEX_WRAPPED_FOOTER_RE.fullmatch(" ".join(row.strip() for row in continuation))):
+                return all(chrome(row) for row in rows[end:])
+        return False
+
     # Only a complete composer suffix can supersede old modal text. Numbered
     # choices use the same pointer, but are not an ordinary input prompt.
     composer = None
@@ -7606,7 +7650,9 @@ def _runtime_activity(text: str) -> tuple[str, str]:
         suffix = lines[index + 1:]
         if (any(_STATUSLINE_HINT_RE.search(row) or usage_footer(row) or mode_footer(row)
                 or row.strip().startswith("? for shortcuts")
-                for row in suffix) and all(chrome(row) for row in suffix)):
+                for row in suffix)
+                and (all(chrome(row) for row in suffix)
+                     or (lines[index].startswith("›") and codex_wrapped_chrome(suffix)))):
             composer = index
             break
     codex_composer = (composer is not None and lines[composer].startswith('›')
@@ -7823,7 +7869,8 @@ def _native_context_runtime(session, created, session_id, program):
     result = {'ctx_used': None, 'ctx_window': None, 'act_state': None}
     if _valid(session):
         try:
-            capture = _tmux_run(['capture-pane', '-p', '-J', '-t', '=' + session, '-S', '-45'],
+            # A pane target needs the colon after an exact session selector.
+            capture = _tmux_run(['capture-pane', '-p', '-J', '-t', f'={session}:', '-S', '-45'],
                                 capture_output=True, text=True, timeout=3)
             if capture.returncode == 0:
                 result = harness_context.parse_context(capture.stdout, program)
@@ -8951,6 +8998,8 @@ def _mcp_send_rejected(method: str, text: str) -> bool:
     return bool(
         re.fullmatch(r"Tool 'send_message' does not accept \d+ of the supplied argument\(s\); check the published schema", text)
         or re.match(r"Tool 'send_message' rejected its arguments: \d+ validation error\(s\)(?: |$)", text)
+        or text == ("MIGRATION_REQUIRED: project_key is required in project mode. "
+                    "Pass the shared project key from your managed instructions.")
         or text == "Recipient is not accepting messages."
         or text.startswith("Contact approval required for recipients: ")
         or re.fullmatch(r"Invalid argument value: sender_token does not match registered token for agent '[A-Za-z0-9]+'\. Check that all parameters have valid values\.", text)
@@ -8965,6 +9014,12 @@ def _mcp_call(method: str, args: dict, timeout: int = 15) -> dict:
         # This recovery guard must never be silently dropped for an older Mail.
         return {"ok": False, "error": "ORRERY Mail needs existing-owner authentication support",
                 "error_code": "existing_owner_authentication_unavailable"}
+    if (method == "register_agent" and "create_only" in args
+            and (allowed is None or "create_only" not in allowed)):
+        # Removing the guard would turn an exclusive new registration into an
+        # update/claim of a pre-existing identity. Never fall back.
+        return {"ok": False, "error": "ORRERY Mail needs create-only registration support",
+                "error_code": "create_only_registration_unavailable"}
     prepared = args if allowed is None else {
         key: value for key, value in args.items() if key in allowed
     }
@@ -9050,10 +9105,26 @@ def _spawn_launch_record(name: str, result: dict) -> None:
 
 
 _SPAWN_REASON_PREFIX = "[spawn_child] reason: "
+_SPAWN_LOG_LOCK = threading.Lock()
 
 
-def _spawn_log_tail_and_reason(log_path, start_offset: int = 0) -> tuple[str, str]:
-    """The current launch interval's tail and first applicable cause line.
+def _archive_spawn_log(log, *, completed: bool):
+    """Retain private per-launch output until the launcher has been reaped."""
+    path = Path(log.name)
+    log.close()
+    if not completed:
+        logging.warning("Launcher completion or cleanup unconfirmed; retained output at %s", path)
+        return
+    try:
+        with _SPAWN_LOG_LOCK, path.open("rb") as source, (path.parent / "spawn.log").open("ab") as history:
+            shutil.copyfileobj(source, history)
+        path.unlink()
+    except OSError as exc:
+        logging.warning("Could not archive launcher output at %s: %s", path, exc)
+
+
+def _spawn_log_tail_and_reason(log_path) -> tuple[str, str]:
+    """The current launch's tail and first applicable cause line.
 
     spawn_child.sh writes "[spawn_child] reason: ..." when it stops on
     something only the user can resolve (Claude Code's first-run setup, its
@@ -9062,7 +9133,6 @@ def _spawn_log_tail_and_reason(log_path, start_offset: int = 0) -> tuple[str, st
     """
     try:
         with open(log_path, "rb") as f:
-            f.seek(start_offset)
             text = f.read().decode("utf-8", errors="replace")
     except OSError:
         return "", ""
@@ -9346,6 +9416,7 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
         "worktree_base", "name", "dir", "provider", "model", "effort",
         "claude_chrome", "claude_chrome_device", "async", "dry_run", "headless", "emoji",
         "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
+        "mail_create_only",
     }
     if str(payload.get("provider") or "").strip().lower() == "gemini":
         allowed.add("resources")
@@ -9361,7 +9432,13 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
     if "emoji" in payload and not isinstance(payload["emoji"], str):
         return None, {"ok": False, "error": "emoji must be a string"}
     standalone = payload.get("standalone", False)
+    create_only = payload.get("mail_create_only", False)
+    if type(create_only) is not bool:
+        return None, {"ok": False, "error": "mail_create_only must be boolean"}
+    if create_only and (GLOBAL_MODE or not standalone):
+        return None, {"ok": False, "error": "mail_create_only requires a legacy standalone launch"}
     request = {
+        "mail_create_only": create_only,
         "dry_run": payload.get("dry_run", False),
         "standalone": standalone,
         "parent": (payload.get("parent") or "").strip(),
@@ -9743,6 +9820,34 @@ def _failed_spawn_cleanup(script: str, child_name: str, environment: dict) -> bo
         return False
 
 
+def _spawn_mail_instance() -> str | None:
+    """Read the canonical instance UUID from Mail's health response."""
+    result = _mcp_call("health_check", {}, timeout=3)
+    data = result.get("data")
+    if result.get("ok") is not True or not isinstance(data, dict):
+        return None
+    value = data.get("server_instance_id")
+    try:
+        return value if isinstance(value, str) and str(uuid.UUID(value)) == value else None
+    except ValueError:
+        return None
+
+
+def _spawn_mail_binding(registration: dict, *, name: str, program: str,
+                        project: str, instance: str) -> dict | None:
+    agent_id, project_id = registration.get("id"), registration.get("project_id")
+    registered_at = registration.get("inception_ts")
+    if (registration.get("name") != name or registration.get("program") != program
+            or type(agent_id) is not int or agent_id <= 0
+            or type(project_id) is not int or project_id <= 0
+            or not isinstance(registered_at, str) or not registered_at.strip()
+            or registration.get("retired_at")):
+        return None
+    return {"mail_agent_id": agent_id, "mail_instance_id": instance,
+            "mail_project_key": project, "mail_project_id": project_id,
+            "mail_registered_at": registered_at}
+
+
 def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                   handoff: dict, discard_handoff) -> dict:
     standalone = request["standalone"]
@@ -9759,6 +9864,9 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     model_str = spec.model
     effort = spec.effort
     model_notice = {"model_note": spec.model_note} if spec.model_note else {}
+    create_only = request.get("mail_create_only", False)
+    mail_binding = {}
+    mail_instance = None
 
     if standalone and not spec.standalone_supported:
         return {"ok": False,
@@ -9777,9 +9885,22 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     if not project_key:
         return {"ok": False, "error": "AGENTSTACK_PROJECT_KEY or AGENTSTACK_VAULT is not configured"}
 
+    if create_only:
+        if (not standalone or provider not in {"claude", "codex"}
+                or not re.fullmatch(r"[A-Z][A-Za-z]{2,39}", requested_name)
+                or not os.path.isabs(project_key)):
+            return {"ok": False, "error": "create-only launch needs an exact legacy Mail identity"}
+        if "create_only" not in (_mcp_tool_parameters("register_agent") or set()):
+            return {"ok": False, "error": "ORRERY Mail needs create-only registration support",
+                    "error_code": "create_only_registration_unavailable"}
+        mail_instance = _spawn_mail_instance()
+        if mail_instance is None:
+            return {"ok": False, "error": "Mail instance cannot be attested"}
+
     if request["dry_run"]:
         return {
             "ok": True, "dry_run": True, "provider": provider,
+            **({"mail_create_only": True} if create_only else {}),
             **model_notice,
             "model": model_str, "effort": effort, "dir": work_dir,
             "standalone": standalone, "worktree": worktree,
@@ -9806,6 +9927,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         "task_description": task_short,
         "registration_token": child_token,
         "name": requested_name,
+        **({"create_only": True} if create_only else {}),
     })
     if not reg["ok"]:
         return {"ok": False,
@@ -9867,6 +9989,12 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     ):
         return retained_registration_error(
             "register_agent returned no positive numeric id for child binding")
+
+    if create_only:
+        mail_binding = _spawn_mail_binding(registration, name=requested_name, program=program,
+                                           project=project_key, instance=mail_instance)
+        if mail_binding is None or _spawn_mail_instance() != mail_instance:
+            return retained_registration_error("create-only Mail registration could not be attested")
 
     # Registration defaults are contact-gated on ORRERY Mail. Match the
     # normal launcher path and open the new child before delivering its task.
@@ -9933,7 +10061,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     token_created = False
     log_fh = None
     log_path = None
-    log_start_offset = 0
+    launcher_completed = False
 
     token_key = re.sub(r"[^A-Za-z0-9_.-]", "_", child_name)
     owner_credential = os.path.join(RUNTIME_DIR, f"agent_token_{token_key}")
@@ -10024,7 +10152,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         if log_path is None:
             # Logging failed before the launcher started: no session ownership.
             return False
-        tail, _ = _spawn_log_tail_and_reason(log_path, log_start_offset)
+        tail, _ = _spawn_log_tail_and_reason(log_path)
         if any(marker in tail for marker in (
                 "Harness start/stop unconfirmed; recovery state retained",
                 "[spawn_child] creation unconfirmed; recovery state and worktree retained")):
@@ -10141,9 +10269,9 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     try:
         log_dir = os.path.join(HERE, "logs")
         os.makedirs(log_dir, exist_ok=True)
-        log_fh = open(os.path.join(log_dir, "spawn.log"), "ab", buffering=0)
+        log_fh = tempfile.NamedTemporaryFile(
+            dir=log_dir, prefix=f"spawn-{token_key}-", suffix=".log", mode="w+b", buffering=0, delete=False)
         log_path = log_fh.name
-        log_start_offset = log_fh.tell()
         ts = datetime.now(timezone.utc).isoformat()
         log_fh.write(
             f"\n=== {ts} spawn child={child_name} parent={parent} "
@@ -10171,9 +10299,11 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
 
         def stop_launcher() -> bool:
             """TERM the launcher; True when it exited within its grace."""
+            nonlocal launcher_completed
             try:
                 signal_launcher(signal.SIGTERM)
                 proc.wait(timeout=grace)
+                launcher_completed = True
                 return True
             except Exception:  # noqa: BLE001
                 pass
@@ -10183,14 +10313,17 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 pass
             try:
                 proc.wait(timeout=_SPAWN_KILL_REAP_SECONDS)
+                # Forced cleanup may leave descendant writers; retain the evidence.
             except Exception:  # noqa: BLE001
                 pass
             return False
 
         def settle() -> dict:
+            nonlocal launcher_completed
             if hasattr(proc, "wait"):
                 try:
                     returncode = proc.wait(timeout=_SPAWN_READINESS_TIMEOUT_SECONDS)
+                    launcher_completed = True
                 except subprocess.TimeoutExpired:
                     stopped = stop_launcher()
                     kill_spawn_session()
@@ -10211,7 +10344,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                         cleanup_incomplete=True, **fields)
                 if returncode != 0:
                     kill_spawn_session()
-                    tail, reason = _spawn_log_tail_and_reason(log_path, log_start_offset)
+                    tail, reason = _spawn_log_tail_and_reason(log_path)
                     error = f"spawn launcher exited with status {returncode}"
                     return failed_spawn_result(
                         f"{reason} ({error})" if reason else error,
@@ -10220,7 +10353,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             probe = _tmux_run(['has-session', '-t', f'={child_name}'], capture_output=True, text=True)
             if probe.returncode:
                 kill_spawn_session()
-                tail, reason = _spawn_log_tail_and_reason(log_path, log_start_offset)
+                tail, reason = _spawn_log_tail_and_reason(log_path)
                 error = "spawn launcher exited before a live tmux session was created"
                 return failed_spawn_result(
                     f"{reason} ({error})" if reason else error,
@@ -10228,6 +10361,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             return {
                 "ok": True,
                 **model_notice,
+                **mail_binding,
                 "child_name": child_name,
                 "requested_name": requested_name,
                 "name_substituted": name_substituted,
@@ -10248,6 +10382,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             pending = {
                 "ok": True,
                 **model_notice,
+                **mail_binding,
                 "pending": True,
                 "child_name": child_name,
                 "requested_name": requested_name,
@@ -10265,7 +10400,6 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             }
             _spawn_launch_record(child_name, pending)
             owned_log = log_fh
-            log_fh = None
 
             def runner() -> None:
                 try:
@@ -10274,11 +10408,12 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                     kill_spawn_session()
                     verdict = failed_spawn_result(f"spawn launch failed: {e}")
                 finally:
-                    owned_log.close()
+                    _archive_spawn_log(owned_log, completed=launcher_completed)
                     discard_handoff()
                 _spawn_launch_record(child_name, verdict)
 
             threading.Thread(target=runner, name=f"spawn-{child_name}", daemon=True).start()
+            log_fh = None
             handoff["transferred"] = True
             return pending
 
@@ -10288,7 +10423,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         return failed_spawn_result(f"spawn launch failed: {e}")
     finally:
         if log_fh is not None:
-            log_fh.close()
+            _archive_spawn_log(log_fh, completed=launcher_completed)
 
     return result
 
@@ -10740,6 +10875,50 @@ def _screen_http():
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _phone_serve(self):
+        def reply(code, payload):
+            self._send(code, json.dumps(payload).encode(), 'application/json; charset=utf-8')
+
+        if GLOBAL_MODE or not _is_wsl():
+            reply(404, {'ok': False, 'error': 'serve_unsupported'})
+            return
+        from ipaddress import ip_address
+        host = self.headers.get('Host', '')
+        local_hosts = {f'{name}:{self.server.server_port}' for name in ('localhost', '127.0.0.1', '[::1]')}
+        origin = self.headers.get('Origin')
+        posting = self.command == 'POST'
+        if (not ip_address(self.client_address[0]).is_loopback or host not in local_hosts
+                or not _same_origin_request(self)
+                or (posting or origin is not None) and origin != f'http://{host}'):
+            self.close_connection = True
+            reply(403, {'ok': False, 'error': 'serve_local_browser_required'})
+            return
+        if self.path != '/api/mobile-serve':
+            self.close_connection = True
+            reply(400, {'ok': False, 'error': 'serve_request_invalid'})
+            return
+        try:
+            from dashboard import mobile_serve
+        except ModuleNotFoundError:
+            import mobile_serve
+        if not posting:
+            reply(200, mobile_serve.preview())
+            return
+        lengths = self.headers.get_all('Content-Length', [])
+        if (self.headers.get_content_type() != 'application/json' or self.headers.get('Transfer-Encoding')
+                or len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,3}', lengths[0])
+                or not 0 < int(lengths[0]) <= 256):
+            self.close_connection = True
+            reply(400, {'ok': False, 'error': 'serve_confirmation_invalid'})
+            return
+        try:
+            body = json.loads(self.rfile.read(int(lengths[0])))
+        except ValueError:
+            reply(400, {'ok': False, 'error': 'serve_confirmation_invalid'})
+            return
+        result = mobile_serve.confirm(body)
+        reply(200 if result['ok'] else 409, result)
+
     def _fresh_get(self, path):
         from agentstack_mail.storage_origin_contract import B1Error
         # Explicit allow-list: no unknown fresh read enters a legacy Mail,
@@ -10974,6 +11153,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == '/api/mobile-serve':
+            self._phone_serve()
+            return
         if path.startswith("/api/computer-use") and path in _screen_http().PATHS:
             _screen_http().respond(self, path, RUNTIME_DIR, HOOKS_DIR)
             return
@@ -11142,11 +11324,12 @@ class Handler(BaseHTTPRequestHandler):
             # lineage.  The ORRERY cockpit is one — it was pulling the full
             # node+edge payload every 6s just to read `spawn` out of it.
             spawn_only = (q.get("spawn_only") or ["0"])[0] in ("1", "true")
-            key = ("graph", days, show_all, spawn_only)
+            topology_only = not spawn_only and (q.get("topology_only") or ["0"])[0] in ("1", "true")
+            key = ("graph", days, show_all, spawn_only, topology_only)
 
             def compute_graph():
                 mark = _GRAPH_REUSE.begin()
-                made = json.dumps(_graph_response(days, show_all, spawn_only),
+                made = json.dumps(_graph_response(days, show_all, spawn_only, topology_only),
                                   ensure_ascii=False).encode()
                 _GRAPH_REUSE.put(key, made, mark)
                 return made
@@ -11321,6 +11504,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_post(self):
         path = urlparse(self.path).path
+        if path == '/api/mobile-serve':
+            self._phone_serve()
+            return
         if path.startswith("/api/computer-use") and path in _screen_http().PATHS:
             _screen_http().respond(self, path, RUNTIME_DIR, HOOKS_DIR)
             return
@@ -11637,10 +11823,12 @@ def _start_child_resume_maintenance() -> None:
 
 
 def _wsl_anchor_module():
-    if HERE not in sys.path:
-        sys.path.insert(0, HERE)
-    import wsl_anchor  # noqa: PLC0415
-
+    try:
+        from dashboard import wsl_anchor
+    except ModuleNotFoundError:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import wsl_anchor
     return wsl_anchor
 
 
@@ -11878,6 +12066,14 @@ def _log_js_error(body: dict) -> dict:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
+class DashboardHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer's reverse DNS lookup runs between bind() and listen().
+        # The dashboard only needs its bound address to serve requests.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main():
     if GLOBAL_MODE or FRESH_MODE:
         # Isolation-only global backend starts no legacy maintenance, providers
@@ -11885,7 +12081,7 @@ def main():
         if FRESH_MODE:
             legacy_http_admission.configured_origins(os.environ.get(legacy_http_admission.SETTING, ""))
             asyncio.run(_fresh_backend().roster())
-        srv = ThreadingHTTPServer((BIND_HOST, PORT), Handler)
+        srv = DashboardHTTPServer((BIND_HOST, PORT), Handler)
         host = None
         previous_term = None
         try:
@@ -11917,7 +12113,7 @@ def main():
     # The picker's Claude default checks the claude a child runs; find it once
     # here, where starting a login shell is allowed (requests may not).
     threading.Thread(target=_bind_claude_child_cli_path, args=(HOOKS_DIR,), daemon=True).start()
-    srv = ThreadingHTTPServer((BIND_HOST, PORT), Handler)
+    srv = DashboardHTTPServer((BIND_HOST, PORT), Handler)
     print(f"agent-dashboard listening on http://{BIND_HOST}:{PORT}/")
     try:
         srv.serve_forever()
