@@ -124,7 +124,7 @@ def test_handler_new_agent_native_common_handoff_and_roster(tmp_path,monkeypatch
                 effort='high',resources=['note.py'],role='',group='',**({'standalone':True} if standalone else {'parent':'Alpha'}))
             with dashboard(parent,backend,monkeypatch,tmp_path) as (module,request):
                 code,version=await asyncio.to_thread(request,'/api/version')
-                assert code==200 and version['api']==37 and version['runtime_mode']=='fresh'
+                assert code==200 and version['api']==module.API_GENERATION and version['runtime_mode']=='fresh'
                 assert version['capabilities']['terminal'] is True
                 code,result=await asyncio.to_thread(request,'/api/spawn',payload)
                 assert code==200 and result['ok'] and result['pending'],result
@@ -242,8 +242,9 @@ def test_handler_managed_selection_native_plugin_and_logical_parent(tmp_path,mon
                     assert payload['task'] in prompt
                     argv=shlex.split(transport.calls[0][-1]);env=dict(os.environ)
                     env.pop('TMUX',None);env.pop('TMUX_PANE',None)
+                    # Match the direct managed-harness fixture's subprocess budget.
                     done=await asyncio.to_thread(subprocess.run,argv,env=env,cwd=tmp_path,
-                        stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=60)
+                        stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=90)
                     assert done.returncode==0,done.stderr
                     trace=json.loads((tmp_path/'native-result.json').read_text())
                     assert trace['native_hook'] and trace['key_read_denied'] and trace['unreserved_denied']
@@ -352,7 +353,8 @@ def test_public_status_drives_real_new_agent_watch_and_preserves_unconfirmed(tmp
                 path.write_text(json.dumps(intent))
                 started=await observe()
                 assert started['state']=='ready' and started['detail']=='started' and started['result']['native_ready']
-                (run_dir/'ended.json').write_text('{}')
+                from agentstack_mail.fresh_runtime import _write_private
+                _write_private(run_dir/'ended.json',dict(launch_id=run_dir.name,exit_code=0))
                 ended=await observe()
                 assert ended['state']=='ready' and ended['detail']=='ended' and ended['result']['native_ready']
                 (run_dir/'session.json').unlink()

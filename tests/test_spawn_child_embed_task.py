@@ -229,12 +229,25 @@ def test_orrery_only_stops_before_cli_when_profile_home_cannot_be_built(
     )
 
 
-@pytest.mark.parametrize("prompt_path", ["embed", "mail", "standalone"])
+@pytest.mark.parametrize("prompt_path,approval_override,full_access,expected_flags", [
+    ("embed", "untrusted", False, "--sandbox workspace-write --ask-for-approval untrusted"),
+    ("mail", None, False, "--sandbox workspace-write --ask-for-approval never"),
+    ("standalone", "never", False, "--sandbox workspace-write"),
+    ("embed", "on-request", True, "--sandbox danger-full-access --ask-for-approval never"),
+    ("standalone", None, True, "--sandbox danger-full-access --ask-for-approval never"),
+])
 def test_orrery_only_notice_reaches_each_preregistered_codex_prompt(
-    tmp_path: pathlib.Path, prompt_path: str,
+    tmp_path: pathlib.Path, prompt_path: str, approval_override: str | None,
+    full_access: bool, expected_flags: str,
 ) -> None:
     env, workdir = _fake_launch_env(tmp_path, codex=True)
     _enable_fake_codex_profile(tmp_path, env)
+    if approval_override is not None:
+        env["AGENTSTACK_CODEX_CHILD_APPROVAL"] = approval_override
+    if full_access:
+        install_home = pathlib.Path(env["AGENTSTACK_HOME"])
+        install_home.mkdir(exist_ok=True)
+        (install_home / "env.sh").write_text("export AGENTSTACK_CODEX_SANDBOX=danger-full-access\n")
     child_name = f"Profile-{prompt_path}"
     handoff = _codex_handoff(tmp_path, child_name)
     args = [
@@ -267,6 +280,7 @@ def test_orrery_only_notice_reaches_each_preregistered_codex_prompt(
 
     assert result.returncode == 0, result.stderr
     injected = pathlib.Path(env["FAKE_TMUX_LOG"]).read_text(encoding="utf-8")
+    assert f"\034AGENTSTACK_CODEX_PERMISSION_FLAGS={expected_flags}\034" in injected
     # The task went in as the child's argv, never through a paste buffer. No
     # history-binding receipt exists here, so its start is reported as unknown.
     assert "ARGV_TASK" in injected
@@ -279,11 +293,10 @@ def test_orrery_only_notice_reaches_each_preregistered_codex_prompt(
     assert "If a required tool is unavailable, ask your parent agent for help (or the operator in standalone mode)." in injected
     if prompt_path == "mail":
         assert "Use only the first matching coordination route" in injected
-        assert "provided tool descriptions and argument schema show a bound ORRERY proxy" in injected
-        assert "call fetch_inbox with only the arguments accepted by that schema" in injected
-        assert "actual provided schema is confirmed raw/direct" in injected
+        assert 'call fetch_inbox with {"include_bodies": true}' in injected
+        assert "provided schema is confirmed raw/direct" in injected
         assert "A proxy failure is not evidence to switch to raw or a helper" in injected
-        assert "treat the inbox request as authoritative" in injected
+        assert "Treat the inbox request as authoritative" in injected
         assert "First, if" not in injected
         assert "agentstack-reregister" not in injected
 
@@ -295,11 +308,15 @@ def test_both_codex_launch_paths_append_the_profile_notice() -> None:
     ) == 2
 
 
-def test_both_mail_task_entrypoints_use_the_route_aware_prompt_builder() -> None:
+def test_mail_task_entrypoints_use_the_route_aware_prompt_builder() -> None:
     text = SPAWN.read_text(encoding="utf-8")
     assert text.count(
-        'CODEX_PROMPT="$(build_codex_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"'
+        'CODEX_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"'
     ) == 2
+    assert text.count(
+        'CHILD_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME" claude)"'
+    ) == 2
+    assert 'prompt="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"' in text
     assert "The canonical task is in your ORRERY Mail inbox." in text
     assert "A proxy failure is not evidence to switch to raw or a helper." in text
     assert "First, if ${REREGISTER_HELPER" not in text

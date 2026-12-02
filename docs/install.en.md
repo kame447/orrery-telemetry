@@ -41,7 +41,9 @@ For Claude Code / Codex CLI, start with the common installation and each CLI's l
 
 Before launching, prepare the optional harness, backend URL and formal model IDs, credential references, the private manifest and harness configuration connecting them, a work folder, and a choice of parent or standalone. The installer does not create backends or logins; common provider login is in design. Preparing these settings is a separate step from installing a runtime.
 
-`install.sh --enable-dsh --dsh-node /absolute/node` installs dsh 0.2.1-rc.2 / TUI 0.16.1 and its native hook adapter for standard spawning. `--enable-hermes` installs Hermes commit d923a5eb487a17c0a68801bba9ef0f56c81040a8. Each lives in `harnesses/{dsh,hermes}/<generation>`. Supply both enable flags for both harnesses. Neither is acquired by default; updates preserve each saved enabled choice. Supply an existing Node >=24.2 by absolute path; Node itself is not downloaded. Acquisition uses npm/GitHub and the distributions required by Hermes PM. `--harness-cache PATH` supplies dsh tarballs/npm offline cache and local Hermes source; Hermes PM may still acquire its dependencies. `--dry-run` downloads and writes nothing.
+`install.sh --enable-dsh --dsh-node /absolute/node` installs dsh 0.2.1-rc.2 / TUI 0.16.1 and its native hook adapter for standard spawning. `--enable-hermes` installs Hermes commit d923a5eb487a17c0a68801bba9ef0f56c81040a8. Each lives in `harnesses/{dsh,hermes}/<generation>`. Supply both enable flags for both harnesses. Neither is acquired by default; updates preserve each saved enabled choice. For dsh, supply an existing Node >=24.2 by absolute path; that external Node is not downloaded. Acquisition uses npm/GitHub and the distributions required by Hermes PM. `--harness-cache PATH` supplies dsh tarballs/npm offline cache and local Hermes source; Hermes PM may still acquire its dependencies. `--dry-run` downloads and writes nothing.
+
+Hermes uses the pinned Node/npm already acquired by its PM and the official `scripts/build/node-deps.mjs` and `tui.mjs` from the same pinned source. It prepares the locked `ui-tui` and `apps/shared` workspace dependencies and builds `tui-product/` within the generation. It does not run web/desktop builds or general setup. The generation ID includes the TUI recipe; updates create a new generation and retain old `exa1` runtimes and profiles. Python alone is insufficient: a missing TUI or failed build prevents publication and leaves the previous `current.json` intact. Receipts bind source, lock, PM Node/npm and output hashes, including on `keep`. The external Node selected for dsh is not used for Hermes. Hermes dependency acquisition and the TUI build need network access and additional disk space.
 
 For Hermes source, an explicit `--harness-cache` takes priority. Without it, the installer checks ownership records, paths and the pinned commit before making an independent copy of an existing managed Git repository. It retains that repository's history and tags; uncommitted changes are not copied. If no usable managed source is available, it clones from the official GitHub repository as before. A cache or selected-source failure stops acquisition rather than silently trying another source. The pinned commit, CA changes and PM dependencies retain their existing checks. This improves updates that can reuse managed source; it does not promise smaller or faster fresh installs. PM dependency downloads may still need network access.
 
@@ -83,7 +85,7 @@ Optional:
 - Ghostty: click-to-jump and window titles. Falls back to iTerm2, Terminal.app, or `none`. Only Ghostty can raise an existing window; iTerm2 and Terminal.app open a new window for every jump
 - Obsidian: vault / Daily Note integration for `/log` and links that open Output items inside a vault. `/log`'s Obsidian mode is enabled only when `AGENTSTACK_OBSIDIAN_APP` is set; the installer does not set it. Without it, `/log` writes to local `logs/`, and the dashboard displays a generic project log as a non-link item
 
-On macOS, the resident-service path is chosen by the actual result of bootstrapping into launchd's `gui/$UID` domain. If bootstrap is unavailable while the display sleeps, in an SSH-only environment, or for another reason, installation automatically switches to supervised-background mode, which detects and restarts an exited dashboard server. On Linux, the implementation uses a systemd user service or the same supervised-background mode when unavailable, but it is unverified on a plain Linux host; CI only tests unit generation with a stubbed `systemctl`. On WSL2 (Ubuntu 26.04 / WSL 2.7) the install, Mail, dashboard, `agent-start`, `/delegate` children, and dashboard jump (attach / resume in a Windows Terminal tab) have been checked on a real machine. For what happens when the Ubuntu windows close, and `wsl --shutdown`, see the WSL2 section of [troubleshooting](troubleshooting.en.md). Native Windows is unsupported.
+On macOS, the resident-service path is chosen by the actual result of bootstrapping into launchd's `gui/$UID` domain. If bootstrap is unavailable while the display sleeps, in an SSH-only environment, or for another reason, installation automatically switches to supervised-background mode, which detects and restarts an exited dashboard server. On Linux, the implementation uses a systemd user service or the same supervised-background mode when unavailable, but it is unverified on a plain Linux host; CI only tests unit generation with a stubbed `systemctl`. On WSL2 (Ubuntu 26.04 / WSL 2.7) the install, Mail, dashboard, `agent-start`, `/delegate` children, and dashboard jump (attach / resume in a Windows Terminal tab) have been checked on a real machine. For automatic hold and manual shutdown, see the WSL2 section of [troubleshooting](troubleshooting.en.md). Native Windows is unsupported.
 
 An explicitly specified `AGENTSTACK_PYTHON` is also checked for Python 3.11 or newer. When unspecified, the installer checks `python3` on PATH, then also searches versioned commands, `/opt/homebrew/bin/python3`, and `/usr/local/bin/python3` if needed. If no compatible interpreter exists, it reports the inspected versions and paths and stops before generating service files.
 
@@ -182,7 +184,9 @@ On Windows, install inside a WSL2 Ubuntu. Inside Ubuntu it is Linux, so the step
    If you will use Codex children, after the installer [install the history binding and approve it once in `/hooks`](#using-codex-install-the-history-binding-and-approve-it-once-in-hooks). Without it, starting a Codex child can wait up to about 90 seconds.
 7. **Start an agent** (inside Ubuntu). Use the same commands as in "Starting the first agent" above. The dashboard's jump opens a new Windows Terminal (`wt.exe`, preinstalled on Windows 11) tab attached to the tmux session. If Windows Terminal is missing, install it from the Microsoft Store.
 
-**Closing the windows does not stop anything.** After every Ubuntu window is closed, the agents in tmux and the dashboard keep running. When you are done and want WSL to stop, run `wsl --shutdown` in PowerShell. It stops all of WSL at once, other distros included, so first save and close the agents' work and anything else running in WSL. If you use WSL only through the Windows SSH server, it stops about 15 seconds after the last connection closes. See the [WSL2 section of troubleshooting](troubleshooting.en.md#on-wsl2-closing-the-ubuntu-windows).
+**The legacy dashboard enables automatic WSL hold by default.** It holds a hidden `wsl.exe` while an agent runs or starts, or while the dashboard is visible. It releases after 60 idle seconds. Other Windows programs can keep WSL running. See [WSL2 troubleshooting](troubleshooting.en.md#on-wsl2-closing-the-ubuntu-windows) for the status display and manual recovery.
+
+On WSL, the installer enables the dashboard user unit when `systemctl --user` is available and lingering is enabled. Run `loginctl enable-linger "$USER"` inside Ubuntu before installing to start the dashboard at distro boot. The installer uses supervised background mode when it cannot confirm lingering. The Windows client handles automatic WSL retention.
 
 ## Non-interactive installation (`--assume-yes`)
 
@@ -216,7 +220,7 @@ See the [consent contract](instruction-migration.en.md#consent) for confirmation
 --spawn-roots PATHS     roots the directory typeahead may browse (`:`-separated)
 --codex-approval MODE   Codex child `--ask-for-approval` (never | on-request | on-failure | untrusted; default never)
 --codex-network MODE    Codex child sandbox network (on | off; default on)
---child-default-tools SPEC  Default child tools (--tools grammar; empty by default)
+--child-default-tools SPEC  Default child tools (e.g. 'mcp:cua-driver;dsh=' clears defaults for dsh)
 --codex-add-dirs PATHS  extra writable roots for Codex children (`:`-separated)
 --retire-legacy-mail    see the appendix (retire a previous MCP Agent Mail)
 --mail auto|update|keep what to do with a running ORRERY Mail (default keep; --update-mail / --keep-mail are aliases)
@@ -418,6 +422,8 @@ git pull
 ```
 
 The installer updates payloads and `VERSION`, reregisters services, and previews managed merges again. It validates and reuses the bundled ORRERY Mail candidate and state.
+
+After updating, restart running agents (Claude Code, Codex, dsh, Hermes, including persistent bots). Managed block instructions and the ORRERY Mail tool list (such as `show_files`) are loaded when a session starts, so a session keeps the pre-update versions until it restarts. If you decline the managed merge preview, the instructions are not updated either.
 
 ### Reservation protection migration
 

@@ -29,4 +29,6 @@ def test_legacy_watcher_and_child_task_prompt_name_include_bodies():
     watcher = (ROOT / "hooks/watch_agent_mail_signals.sh").read_text(encoding="utf-8")
     assert watcher.count(HINT) == 2
     spawn = (ROOT / "hooks/spawn_child.sh").read_text(encoding="utf-8")
-    assert "pass include_bodies=true when the schema accepts it" in spawn
+    assert 'call fetch_inbox with {"include_bodies": true}' in spawn
+    assert "If the provided schema is confirmed raw/direct" in spawn
+    assert "A proxy failure is not evidence to switch to raw or a helper" in spawn

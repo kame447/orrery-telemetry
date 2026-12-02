@@ -1,11 +1,12 @@
 """Current owner/launch/pane controls over real ORM and Handler, mocked OS."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from uuid import uuid4
 import pytest
 
 from agentstack_mail.fresh_client import FreshBoundClient
-from agentstack_mail.fresh_launch import identity
+from agentstack_mail.fresh_launch import identity, record_session
 from agentstack_mail.fresh_runtime import _read_private, _write_private
 from agentstack_mail.fresh_targets import Targets
 from agentstack_mail.storage_origin_contract import B1Error
@@ -24,6 +25,7 @@ from test_fresh_mail import snapshot
 from test_fresh_dashboard import dashboard
 from test_fresh_delivery import prepared_route, mocked_os
 from test_fresh_launch import prepare as prepare_provider
+from test_fresh_notifications import running
 
 ROOT=Path(__file__).resolve().parents[3]
 
@@ -281,6 +283,132 @@ def test_real_handler_capture_history_jump_exit_are_current_and_finite(tmp_path,
                 wire=json.dumps([term,history,focused,exited,repeated])
                 assert not any(v in wire for v in ('registration_token','context_digest','binding_path','socket_path','transcript_path'))
     asyncio.run(run_test())
+
+
+async def hermes_target(client, tmp_path, monkeypatch, *, provider='hermes', sid='fixture-tui'):
+    event = running(client, tmp_path, monkeypatch)
+    base = client.path.parent / 'launch'
+    run = base / 'runs' / _read_private(base / 'current.json')['launch_id']
+    intent = _read_private(run / 'intent.json')
+    replace(run / 'intent.json', dict(intent, provider=provider))
+    sidecar = run / 'managed/native-session.json'
+    sidecar.parent.mkdir(mode=0o700)
+    _write_private(sidecar, dict(harness=provider, native_session_id=sid))
+    monkeypatch.setenv('AGENTSTACK_NATIVE_SESSION_FILE', str(sidecar))
+    await record_session(client, dict(event, session_id=sid))
+    database = client.path.parent / 'providers/hermes/state.db'
+    database.parent.mkdir(mode=0o700)
+    return run, database
+
+
+def hermes_schema(con):
+    con.executescript('''
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL);
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
+            role TEXT NOT NULL, content TEXT, tool_call_id TEXT, tool_calls TEXT,
+            tool_name TEXT, timestamp REAL NOT NULL
+        );
+        CREATE INDEX idx_messages_session_id ON messages (session_id, id);
+    ''')
+
+
+def test_hermes_history_projects_current_tui_wal_and_successful_telegram_replies(tmp_path, monkeypatch):
+    def call(call_id, text):
+        return dict(id=call_id, type='function', function=dict(name='telegram_reply',
+                    arguments=json.dumps(dict(chat_id=123, text=text, reply_to=52))))
+
+    async def scenario():
+        async with live(tmp_path) as (runtime, people, client, _):
+            _, database = await hermes_target(client, tmp_path, monkeypatch)
+            with closing(sqlite3.connect(database)) as writer:
+                writer.execute('PRAGMA journal_mode=WAL')
+                writer.execute('PRAGMA wal_autocheckpoint=0')
+                hermes_schema(writer)
+                writer.executemany('INSERT INTO sessions VALUES (?, ?)',
+                                   [('fixture-tui', 'tui'), ('other-tui', 'tui'), ('gateway', 'telegram')])
+                writer.executemany('INSERT INTO messages VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)', [
+                    ('fixture-tui', 'user', '\x00json:' + json.dumps([
+                        dict(type='text', text='Question'), dict(type='image_url', image_url='PRIVATE-IMAGE')]),
+                     None, None, None, 4),
+                    ('fixture-tui', 'assistant', None, None, json.dumps([
+                        call('sent', 'Sent to Telegram'), call('failed', 'PRIVATE-FAILED'),
+                        call('duplicated', 'Also in transcript'), call('missing', 'PRIVATE-CROSS-SESSION')]), None, 3),
+                    ('fixture-tui', 'tool', '{"ok":true,"message_ids":[53]}', 'sent', None, 'telegram_reply', 2),
+                    ('fixture-tui', 'tool', '{"ok":false}', 'failed', None, 'telegram_reply', 2),
+                    ('fixture-tui', 'tool', '{"ok":true}', 'duplicated', None, 'telegram_reply', 2),
+                    ('fixture-tui', 'tool', '{"ok":true}', 'missing', None, 'other_tool', 2),
+                    ('other-tui', 'tool', '{"ok":true}', 'missing', None, 'telegram_reply', 2),
+                    ('fixture-tui', 'tool', '{"ok":true}', 'unmatched', None, 'telegram_reply', 2),
+                    ('fixture-tui', 'assistant', 'Also in transcript', None, None, None, 1),
+                    ('fixture-tui', 'assistant', str(database), None, None, None, 1),
+                    ('other-tui', 'assistant', 'PRIVATE-OTHER-RUN', None, None, None, 1),
+                    ('gateway', 'assistant', 'PRIVATE-GATEWAY', None, None, None, 1),
+                ])
+                writer.commit()
+                wal = database.with_name('state.db-wal')
+                before = database.read_bytes(), wal.read_bytes(), await snapshot(runtime)
+                with dashboard(client, Backend(client.path, ROOT), monkeypatch, tmp_path) as (_, request):
+                    query = ('/api/history?session=Alpha&mail_instance_id=' + runtime.config['instance_id']
+                             + '&mail_agent_id=' + str(people[0]['agent_id']))
+                    code, history = await asyncio.to_thread(request, query)
+                    assert code == 200 and history['source'] == 'hermes' and history['history_binding'] == 'bound'
+                    assert [(e['role'], e['kind'], e['text']) for e in history['events']] == [
+                        ('user', 'text', 'Question'), ('assistant', 'text', 'Sent to Telegram'),
+                        ('assistant', 'text', 'Also in transcript'), ('assistant', 'text', '[private]')]
+                    assert history['events'][1]['ts'] == '1970-01-01T00:00:02+00:00'
+                    assert history['shown'] == history['total'] == 4 and not history['has_more']
+                    assert 'PRIVATE-' not in json.dumps(history) and str(database) not in json.dumps(history)
+                    code, tail = await asyncio.to_thread(request, query + '&limit=0')
+                    assert code == 200 and tail['events'] == history['events'][-1:] and tail['has_more']
+                    assert (database.read_bytes(), wal.read_bytes()) == before[:2]
+                    writer.executemany('INSERT INTO messages VALUES (NULL, ?, ?, ?, NULL, NULL, NULL, 6)',
+                                       [('fixture-tui', 'user', f'Tail {i}') for i in range(210)])
+                    writer.commit()
+                    code, tail = await asyncio.to_thread(request, query + '&limit=999')
+                    assert code == 200 and tail['shown'] == 200 and tail['has_more']
+                    assert [e['text'] for e in tail['events']] == [f'Tail {i}' for i in range(10, 210)]
+                    writer.execute('INSERT INTO messages VALUES (NULL, ?, ?, ?, NULL, NULL, NULL, 6)',
+                                   ('fixture-tui', 'assistant', '文' * 100_000))
+                    writer.commit()
+                    code, tail = await asyncio.to_thread(request, query + '&limit=1')
+                    assert code == 200 and tail['truncated'] and tail['has_more']
+                    assert tail['events'][0]['text'] == '文' * (65536 // 3)
+                # Only the fixture writer appended to the WAL.
+                assert (database.read_bytes(), await snapshot(runtime)) == (before[0], before[2])
+                assert wal.read_bytes().startswith(before[1])
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('case', ['other_native_id', 'not_tui', 'no_receipt', 'corrupt', 'redirect', 'dsh'])
+def test_hermes_history_refuses_unverified_targets(tmp_path, monkeypatch, case):
+    async def scenario():
+        async with live(tmp_path) as (_, _, client, _):
+            run, database = await hermes_target(client, tmp_path, monkeypatch,
+                                                provider='dsh' if case == 'dsh' else 'hermes')
+            with closing(sqlite3.connect(database)) as writer:
+                hermes_schema(writer)
+                writer.execute('INSERT INTO sessions VALUES (?, ?)',
+                               ('other-tui' if case == 'other_native_id' else 'fixture-tui',
+                                'telegram' if case == 'not_tui' else 'tui'))
+                writer.execute("INSERT INTO messages VALUES (NULL, 'other-tui', 'user', 'Other', NULL, NULL, NULL, 1)")
+                writer.commit()
+            expected = 'FRESH_NATIVE_SESSION_MISMATCH'
+            if case == 'no_receipt':
+                (run / 'session.json').unlink()
+                expected = 'FRESH_PRIVATE_FILE_UNAVAILABLE'
+            elif case == 'corrupt':
+                database.write_bytes(b'invalid SQLite file')
+            elif case == 'redirect':
+                destination = tmp_path / 'other-state.db'
+                database.rename(destination)
+                database.symlink_to(destination)
+            elif case == 'dsh':
+                expected = 'FRESH_HISTORY_PROVIDER_UNAVAILABLE'
+            with dashboard(client, Backend(client.path, ROOT), monkeypatch, tmp_path) as (_, request):
+                code, history = await asyncio.to_thread(request, '/api/history?session=Alpha')
+            assert code == 409 and history == dict(ok=False, error=expected, error_code=expected)
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('changed',['current','native','generation','pane','socket','birth','owner'])
@@ -573,3 +701,74 @@ def test_catalog_and_use_specific_inspection_keep_current_owner_and_bounded_publ
             with pytest.raises(B1Error):await execute(args,dict(operation='catalog'))
     asyncio.run(run_test())
 
+
+
+@pytest.mark.parametrize('damage',['none','pid-reuse','runner','provider','session','different-pid','empty-live'])
+def test_dead_empty_pid_inventory_keeps_recorded_process_and_identity_checks(damage):
+    import time
+    class Transport:
+        def command(self,*args,**kwargs):
+            text='$1\t%2\t\t1\tpython\n' if args[0]=='list-panes' else ''
+            if damage=='session':text=text.replace('$1','$2')
+            if damage=='different-pid':text=text.replace('%2\t\t','%2\t300\t')
+            if damage=='empty-live':text=text.replace('\t1\tpython','\t0\tpython')
+            return subprocess.CompletedProcess(args,0,text,'')
+    route=dict(pane=dict(session_id='$1',pane_id='%2',pid=100),pane_process_start='pane-birth',
+        runner=dict(pid=101,process_start='runner-birth'),provider=dict(pid=102,process_start='provider-birth'))
+    selected=SimpleNamespace(route=route,ended=object())
+    rows={999:(1,os.getuid(),'other')}
+    if damage=='pid-reuse':rows[100]=(1,os.getuid(),'reused-birth')
+    if damage in {'runner','provider'}:
+        member=route[damage];rows[member['pid']]=(1,os.getuid(),member['process_start'])
+    if damage=='none':
+        inventory=Targets._inventory(Transport(),time.monotonic()+5)
+        assert inventory[0][0]['pid'] is None
+        assert Targets._ended_view(selected,rows,inventory)==dict(category='finished',running=False,attached=False)
+    else:
+        with pytest.raises(B1Error):
+            inventory=Targets._inventory(Transport(),time.monotonic()+5)
+            Targets._ended_view(selected,rows,inventory)
+
+
+@pytest.mark.parametrize('kind',['normal','resolved'])
+@pytest.mark.parametrize('reused',[False,True])
+def test_dead_empty_pid_display_and_cleanup_after_real_end_reader(tmp_path,monkeypatch,kind,reused):
+    from agentstack_mail import fresh_end
+    import time
+    async def check():
+        async with cleanup_fixture(tmp_path,monkeypatch) as (runtime,people,client,operator,run,row,calls,tmux,processes,state):
+            uid=os.getuid()
+            capture={100:(1,uid,'pane-birth',100),101:(100,uid,'runner-birth',101),102:(101,uid,'provider-birth',101)}
+            row['process_observation']=fresh_end.capture_groups(dict(process_snapshot=lambda **_:capture),row)
+            replace(run/'tmux.json',row)
+            observed={999:(1,uid,'other-birth',999)}
+            processes['process_snapshot']=lambda **kwargs:(dict(observed) if kwargs.get('include_groups') else
+                {pid:value[:3] for pid,value in observed.items()})
+            processes['process_start']=lambda pid,**_:observed[pid][2] if pid in observed else 'absent'
+            original=tmux['Transport'].command
+            def command(self,*args,**kwargs):
+                if args[0]=='list-panes' and state['present']:
+                    calls.append((args,kwargs))
+                    suffix='\tpython' if 'pane_current_command' in args[-1] else ''
+                    return subprocess.CompletedProcess(args,0,'$1\t%2\t\t1'+suffix+'\n','')
+                return original(self,*args,**kwargs)
+            monkeypatch.setattr(tmux['Transport'],'command',command)
+            if kind=='resolved':
+                (run/'ended.json').rename(run/'fixture-observed-ended.json')
+                result=await asyncio.to_thread(fresh_end.resolve_ended,client,ROOT,run.name,confirm_ended=True)
+                assert result['end_kind']=='resolved'
+            targets=Targets(operator,ROOT)
+            query=dict(session='Alpha')
+            selected=await targets.select(query)
+            assert selected.ended.kind==kind
+            if reused:
+                observed[100]=(1,uid,'different-pane-birth',100)
+                with pytest.raises(B1Error):await targets.cleanup(query,mode='tmux')
+                assert not any(args[0]=='kill-pane' for args,_ in calls)
+            else:
+                facts=targets.display_snapshot([selected],deadline=time.monotonic()+5)
+                assert facts[client.context['mail_agent_id']]==dict(category='finished',running=False,attached=False)
+                result=await targets.cleanup(query,mode='tmux')
+                assert result['ok'] and result['effects']['tmux']=='pane_removed'
+                assert len([args for args,_ in calls if args[0]=='kill-pane'])==1
+    asyncio.run(check())

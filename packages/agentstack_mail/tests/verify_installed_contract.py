@@ -12,7 +12,7 @@ from agentstack_mail.authorization import (
     assert_authorization_catalog_boundary,
     catalog_as_plain_data,
 )
-from agentstack_mail.contract import COMPATIBILITY_TOOLS
+from agentstack_mail.contract import COMPATIBILITY_TOOLS, published_input_schema
 from agentstack_mail.namespace_contract import SCOPE_ARGUMENTS, load_namespace_contract
 
 
@@ -33,6 +33,8 @@ async def verify() -> None:
         for tool in fixture["tools"]
         if tool["name"] in COMPATIBILITY_TOOLS
     }
+    for name, record in expected.items():
+        record["inputSchema"] = published_input_schema(name, record["inputSchema"])
     expected_read_tool_descriptions = {
         tool["name"]: tool["description"]
         for tool in fixture["tools"]
@@ -75,6 +77,13 @@ async def verify() -> None:
         or set(candidate["tools"]) != COMPATIBILITY_TOOLS
     ):
         raise SystemExit("installed wheel candidate namespace contract mismatch")
+    # Fork-only legacy create guard must not appear in the projectless plan.
+    registration_schema = actual["register_agent"]["inputSchema"]
+    create_guard = registration_schema["properties"].pop("create_only", None)
+    if (create_guard != {"type": "boolean", "default": False}
+            or "create_only" in registration_schema.get("required", [])
+            or "create_only" in candidate["tools"]["register_agent"]["input_schema"]["properties"]):
+        raise SystemExit("installed wheel legacy create-only guard mismatch")
     for name in tools:
         properties = dict(candidate["tools"][name]["input_schema"]["properties"])
         if name == "send_message":

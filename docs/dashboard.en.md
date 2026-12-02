@@ -58,14 +58,17 @@ The six screenshots on this page are real screens from an isolated demo environm
 
 | Display | Interpretation |
 | --- | --- |
-| `GPT 5.6`, `SONNET 5`, etc. under the name | Current model. `◷ 200K` or `◷ 1M`, when present, is the model's total working-memory capacity. |
+| `GPT-6.1-Sol`, `SONNET 5`, etc. under the name | Current model. `◷ 200K` or `◷ 1M`, when present, is the model's total working-memory capacity. |
 | Thin line below the model | **Context remaining**. Longer means more room; below 20% it becomes redder. It is absent when telemetry cannot be obtained. |
 | Black strip | Current terminal display, useful for judging whether the agent is working or waiting. |
 | `ORD` | Most recent instruction assigned to the agent. |
 | `RX` | Most recent instruction received through ORRERY Mail, with sender, subject, and importance. The row is absent before any mail arrives. |
 | `● ONLINE` | The agent process is running. **This does not necessarily mean it is currently making progress.** |
-| Top-right state | Yellow seconds indicate work; faint `LAST …` indicates waiting for input; `?` and `APPROVAL` mean human intervention is required. |
+| Top-right state | Yellow duration (or `WORKING` when unavailable) indicates the provider's reported or observed work state; faint `LAST …` indicates waiting for input; `?` and `APPROVAL` mean human intervention is required. |
+| Footer `LAST EVENT` | Age of the last recorded event. It can stay old during a long tool run and does not mean the agent stopped. An unknown time remains `—`. |
 | `↩ EXIT` | Send graceful `/exit` to a running agent. Press twice to confirm. |
+
+`NO LIVE SUMMARY` means no display summary is available; it does not classify the agent as waiting or stopped. Read the separate top-right state. Codex App registering also retains its existing work classification; this does not guarantee progress.
 
 The next image has grown to 12 cards, and cards such as Warm-Lovelace show `RX`. Comparing `ORD` and `RX` separates “assignment” from “the last thing received and its sender.”
 
@@ -78,8 +81,12 @@ The header numbers are a **tally** of the states each card shows in its top-righ
 | Item | What it counts | On the card |
 | --- | --- | --- |
 | `NEED YOU` | Agents waiting on a human: pending approval (`APPROVAL`) or asking a question (`?`) | red border, or `?` |
-| `WORKING` | Agents with a turn in progress | amber LED and elapsed time |
+| `WORKING` | Agents with a turn in progress | amber LED and duration (or `WORKING` when unavailable) |
 | `WAITING` | Agents at the prompt, free to take work | `LAST 1M41S` |
+
+In a narrow Codex pane, a current `Working` / `Thinking` line ending in `…` still indicates work. Elapsed time includes only readable units and is absent when unreadable. Historical status lines superseded by a later reply or completion marker, and quoted examples, do not establish current work.
+
+Work also remains current while Codex shows queued follow-up inputs (`Queued follow-up inputs`) between the current `Working` line and the input box; a queue alone never indicates work. A footer whose model display name separates the variant with a space, such as `GPT-6.1 Terra max`, is recognized as the input footer, and the model is shown as `GPT-6.1-Terra`.
 
 `NEED YOU` appears only while such agents exist; clicking it narrows the DECK to them (click again to restore). An agent whose process has stopped and returned to the shell is in none of these counts; its card says `○ SHELL`. The total of active agents is in the sector heading, `ACTIVE AGENTS [ 29 ]`.
 
@@ -189,6 +196,8 @@ A Codex App runtime has no tmux pane. The dashboard performs no terminal attach,
 ## NETWORK
 
 NETWORK overlays “who spawned whom” and “who communicated” in one force graph. Read **nodes as agents and lines as relationships**.
+
+In legacy mode, a resumed agent whose tmux parent metadata is missing retains its recorded lineage after the saved launch record is matched to the current registration ID, project, and provider. Claude and Codex resume also restore the recorded parent to tmux. A standalone marker in the saved state, or an identity-checked dsh / Hermes launch input explicitly recording no parent, suppresses message-based parent inference. For dsh / Hermes, the display check matches the launch input selected by the current state against its agent, connection, and runtime identities. While that record remains valid, a deleted working directory or missing native session record does not change lineage. Resume eligibility keeps its separate validation. Missing parent metadata alone does not prove standalone; rows without that evidence, including Claude rows whose exact conversation is not verified on this lightweight path, still use the legacy message heuristic.
 
 The initial state below has three nodes and `0 links · 0 spawn`, so there are no parent-child relationships or communications yet. Layout is adjusted under NETWORK in the drawer opened by `SETTINGS` at the right end of the header.
 
@@ -322,6 +331,8 @@ Displays `AGENTSTACK_SPAWN_DIRS` preset chips and an exact-path input. Persist p
 
 Typeahead does not leave `AGENTSTACK_SPAWN_ROOTS` or suggest hidden directories, `..`, or symlinks outside a root.
 
+In the ORRERY folder picker, the breadcrumbs set the scope for a name search. With an empty query, the picker shows the current folder’s children. As you type, it shows matches below the current folder by relative path. Use the arrow keys to move and Enter to open a child folder or select a search result. The [folder search API](api.en.md#get-apifsdir-search) describes the scope and limits.
+
 ### Task and ADVANCED
 
 Task is required and limited to 4,000 characters. ADVANCED open/closed state is saved in `localStorage`.
@@ -343,7 +354,7 @@ With no parent, the request sends `standalone: true` and starts an independent a
 6. Wait up to 120 seconds for launcher readiness verdict
 7. Recheck the live tmux session
 
-On failure, clean up the tmux session and token / child credential file and include the end of `dashboard/logs/spawn.log` in API error `detail`. A registered identity is retained because the server lacks delete authority, explicitly reported as `registration_retained: true`.
+On failure, clean up the tmux session and token / child credential file and include the end of that launch’s own log in API error `detail`. Output from normally reaped launchers is appended to `dashboard/logs/spawn.log` in completion order; if termination or cleanup is unconfirmed, the private `spawn-<name>-*.log` is retained in the same directory. A registered identity is retained because the server lacks delete authority, explicitly reported as `registration_retained: true`.
 
 For Codex, pass `--codex --model <model> --effort <effort>`. The non-Git-directory trust dialog is accepted with `C-m` up to ten times and fails fast if it remains.
 

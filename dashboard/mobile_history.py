@@ -20,7 +20,10 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import http.client
+import io
 import json
+import math
+from datetime import datetime
 import re
 import secrets
 import socket
@@ -57,6 +60,8 @@ MAX_PREVIEW_PIXELS = 8_000_000
 # Base64 of the largest accepted PNG plus a small JSON envelope.
 MAX_PREVIEW_UPSTREAM = MAX_PREVIEW_PNG * 4 // 3 + 64 * 1024
 PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+SHOW_FILES = re.compile(r'mcp__orrery[-_]mail__show_files\Z')
+THUMBNAIL_SIDE = 320
 ERRORS = frozenset({
     'agent_unavailable', 'provider_unavailable', 'dashboard_upgrade_required',
     'history_unconfirmed', 'history_stale', 'invalid_binding', 'history_unreadable',
@@ -109,6 +114,47 @@ def project_mail(item, body_limit=MAX_MAIL_BODY):
             'body': body, 'truncated': cut or item.get('truncated') is True}
 
 
+def _step_time(value):
+    if type(value) in (int, float):
+        return value if 0 <= value < 1e15 and math.isfinite(value) else None
+    if isinstance(value, str) and 1 <= len(value) <= 40:
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if parsed.tzinfo is not None:
+                return value
+        except ValueError:
+            pass
+    return None
+
+
+def project_step(raw, boundary=False):
+    """Already summarized cockpit metadata, never arguments, output or grants."""
+    phases = {'start', 'end'} if boundary else {'call', 'result', 'complete'}
+    if (not isinstance(raw, dict) or not isinstance(raw.get('id'), str)
+            or not TOKEN.fullmatch(raw['id']) or not isinstance(raw.get('phase'), str)
+            or raw['phase'] not in phases):
+        return None
+    value = {'id': raw['id'], 'phase': raw['phase']}
+    if not boundary and raw['phase'] != 'result':
+        tool = _label(raw.get('tool'))
+        if not tool:
+            return None
+        value.update(tool=tool, detail=_label(raw.get('detail'), 240))
+    if not boundary and raw['phase'] in {'result', 'complete'}:
+        value['status'] = raw.get('status') if isinstance(raw.get('status'), str) and raw['status'] in {'done', 'failed', 'observed'} else 'observed'
+    for key in ('started', 'ended'):
+        time_value = _step_time(raw.get(key))
+        if time_value is not None:
+            value[key] = time_value
+    if boundary:
+        duration = raw.get('duration')
+        if type(duration) in (int, float) and 0 <= duration < 1e15 and math.isfinite(duration):
+            value['duration'] = duration
+    elif isinstance(raw.get('turn'), str) and TOKEN.fullmatch(raw['turn']):
+        value['turn'] = raw['turn']
+    return value
+
+
 def project_event(raw, text_limit=MAX_TEXT, mail_limit=MAX_MAIL_BODY, issue=None):
     """Only displayed fields. Diffs, cockpit reference IDs, cursors and paths
     never pass. ``issue`` turns a well-formed cockpit reference into this
@@ -116,16 +162,41 @@ def project_event(raw, text_limit=MAX_TEXT, mail_limit=MAX_MAIL_BODY, issue=None
     if not isinstance(raw, dict):
         return None
     kind, role = raw.get('kind'), raw.get('role')
+    step = project_step(raw.get('step'))
+    # Pair Claude results without ever relaying their output body.
+    if kind == 'tool_result':
+        if not step or step['phase'] != 'result' or role != 'assistant':
+            return None
+        kind = 'tool'
+    # Generated notifications use the existing concise activity projection;
+    # private task IDs, output paths and full system details are not forwarded.
+    if kind == 'system' and role == 'system':
+        kind, role = 'tool', 'assistant'
     if kind not in {'text', 'tool', 'mail'} or role not in {'user', 'assistant'}:
         return None
     event_id = raw.get('id')
     if not isinstance(event_id, str) or not 1 <= len(event_id) <= 160 or not event_id.isascii():
         return None
     text, cut = _text(raw.get('text'), 160 if kind == 'tool' else text_limit)
-    if kind == 'tool':
+    if raw.get('kind') == 'tool_result':
+        text, cut = '', False
+    elif kind == 'tool':
         text = _label(text)
     result = {'id': event_id, 'kind': kind, 'role': role, 'text': text,
               'ts': _label(raw.get('ts'), 40), 'truncated': cut or raw.get('truncated') is True}
+    if kind == 'text' and role == 'assistant' and raw.get('variant') == 'update':
+        result['variant'] = 'update'
+    if step and kind == 'tool':
+        result['step'] = step
+    turn = project_step(raw.get('step_turn'), boundary=True)
+    if turn and raw.get('kind') == 'system':
+        result['step_turn'] = turn
+    elif raw.get('kind') == 'system' or (
+            raw.get('step_boundary') is True and kind == 'text' and role == 'user'):
+        # System notices are displayed as tools, so retain their boundary here.
+        result['step_boundary'] = True
+    if raw.get('step_wrapper') is True and kind == 'tool':
+        result['step_wrapper'] = True
     mail = [m for m in (project_mail(x, mail_limit) for x in (raw.get('mail') or [])[:8]) if m] if isinstance(raw.get('mail'), list) else []
     if kind == 'mail' and not mail:
         return None
@@ -142,12 +213,24 @@ def project_event(raw, text_limit=MAX_TEXT, mail_limit=MAX_MAIL_BODY, issue=None
         chips.append(chip)
     if chips:
         result['files'] = chips
+        if (raw.get('kind') == 'tool' and raw.get('role') == 'assistant' and isinstance(raw.get('text'), str) and SHOW_FILES.fullmatch(raw['text'])
+                or raw.get('kind') == 'text' and raw.get('role') == 'user' and raw.get('input_images') is True):
+            result['shown'] = True
     return result
 
 
 # Smaller limits for a single message that is still too large for one page
 # (for example text made of characters JSON must escape).
 SHRINK_LIMITS = ((4096, 2048), (1024, 512), (256, 128))
+
+
+def claude_pasted_text(text):
+    """Match the cockpit's single, same-id native paste envelope rule."""
+    match = re.fullmatch(r'\s*<pasted_content id="([A-Za-z0-9_-]{1,128})">(.*)</pasted_content id="\1">\s*',
+                         text, re.DOTALL)
+    if not match or re.search(r'</?pasted_content\b', match[2]):
+        return text
+    return re.sub(r'\A\r?\n|\r?\n\Z', '', match[2])
 
 
 def project_page(raw, issue=None):
@@ -161,7 +244,12 @@ def project_page(raw, issue=None):
     """
     if not isinstance(raw, dict) or raw.get('ok') is not True or not isinstance(raw.get('events'), list):
         raise HistoryUnavailable('history_unavailable')
-    pairs = [(e, x) for x in raw['events'][-200:] for e in (project_event(x, issue=issue),) if e]
+    items = raw['events'][-200:]
+    if raw.get('provider') == 'claude':
+        items = [dict(x, text=claude_pasted_text(x['text'])) if isinstance(x, dict)
+                 and x.get('kind') == 'text' and x.get('role') == 'user'
+                 and isinstance(x.get('text'), str) else x for x in items]
+    pairs = [(e, x) for x in items for e in (project_event(x, issue=issue),) if e]
     trimmed = len(raw['events']) > 200 or len(pairs) > PAGE_EVENTS
     pairs = pairs[-PAGE_EVENTS:]
     limited = raw.get('limited') is True or trimmed
@@ -252,6 +340,29 @@ def project_preview(raw):
             'data': base64.b64encode(decoded).decode('ascii'), 'notice': notice}
 
 
+def thumbnail_preview(preview):
+    """Shrink only an already checked PNG; the upstream reference still grants it."""
+    if preview.get('kind') != 'image':
+        raise HistoryUnavailable('preview_type_denied')
+    try:
+        from PIL import Image
+    except ImportError:
+        return preview
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(preview['data']))) as source:
+            source.thumbnail((THUMBNAIL_SIDE, THUMBNAIL_SIDE))
+            # A fresh image drops even metadata synthesized by the decoder.
+            clean = Image.new('RGBA', source.size)
+            clean.paste(source.convert('RGBA'))
+            output = io.BytesIO()
+            clean.save(output, format='PNG')
+            width, height = clean.size
+        return project_preview(dict(preview, mime='image/png', width=width, height=height,
+                                    data=base64.b64encode(output.getvalue()).decode('ascii')))
+    except (OSError, ValueError, SyntaxError):
+        raise HistoryUnavailable('preview_unavailable') from None
+
+
 class HistoryClient:
     """Fixed loopback GET to cockpit; no redirects, proxy env or retries."""
     def __init__(self, port, *, clock=time.monotonic):
@@ -298,7 +409,7 @@ class HistoryClient:
             raise HistoryUnavailable('record_too_large')
         return result
 
-    def preview(self, name, ref):
+    def preview(self, name, ref, *, thumbnail=False):
         """One previewable file named by an ID this reader issued for ``name``."""
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise HistoryUnavailable('invalid_agent')
@@ -307,8 +418,17 @@ class HistoryClient:
             entry = self._refs.get(ref) if isinstance(ref, str) and TOKEN.fullmatch(ref) else None
         if entry is None or entry[0] != name:
             raise LookupError('preview_expired')
-        status, raw = self._get('/telemetry/conversation/preview?' + urlencode({'ref': entry[1]}),
+        route = '/telemetry/conversation/preview?'
+        query = {'ref': entry[1], 'mobile': '1'}
+        if thumbnail:
+            query['thumbnail'] = '1'
+        status, raw = self._get(route + urlencode(query),
                                 limit=MAX_PREVIEW_UPSTREAM, too_large='preview_too_large')
+        legacy = status == 400 and isinstance(raw, dict) and raw.get('error') == 'invalid_query'
+        if legacy:
+            # Older bridge versions only accept the reference here.
+            status, raw = self._get(route + urlencode({'ref': entry[1]}),
+                                    limit=MAX_PREVIEW_UPSTREAM, too_large='preview_too_large')
         if status != 200 or not isinstance(raw, dict) or raw.get('ok') is not True:
             error = raw.get('error') if isinstance(raw, dict) else None
             if error == 'reference_expired':
@@ -318,7 +438,10 @@ class HistoryClient:
                 raise HistoryUnavailable('preview_too_large')
             known = isinstance(error, str) and error in ERRORS and error != 'history_unavailable'
             raise HistoryUnavailable(error if known else 'preview_unavailable')
-        return project_preview(raw)
+        preview = project_preview(raw)
+        if thumbnail and preview['kind'] != 'image':
+            raise HistoryUnavailable('preview_type_denied')
+        return thumbnail_preview(preview) if thumbnail and legacy else preview
 
     def _issue_ref(self, name, cockpit_ref):
         """One phone ID per (agent, cockpit reference), renewed while its

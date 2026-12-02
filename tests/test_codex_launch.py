@@ -191,6 +191,14 @@ def test_approval_policy_comes_from_the_installer_setting():
         "--ask-for-approval never"
 
 
+@pytest.mark.parametrize("policy", [None, "never", "untrusted"])
+def test_standalone_codex_has_no_approval_arguments(policy):
+    env = {"USE_CODEX": "true", "STANDALONE": "true"}
+    if policy is not None:
+        env["AGENTSTACK_CODEX_CHILD_APPROVAL"] = policy
+    assert _flags_with_env(_MODERN_HELP, env) == ""
+
+
 def test_missing_codex_on_the_spawner_path_still_pins_the_policy():
     # The dashboard runs under launchd's minimal PATH. Probing `codex --help`
     # there used to yield an empty string, and the child silently fell back to
@@ -436,7 +444,7 @@ def test_launcher_owns_the_codex_flags_and_never_hands_off_to_a_user_launcher():
     ), "spawn_child.sh still defers to the user's ~/.codex/bin launcher"
     # Both launch paths apply network flags and the resolved writable roots.
     # (Written in the zsh/bash-shared subset: see test_child_shell_portability.)
-    assert text.count('$(printf "%s" "$AGENTSTACK_CODEX_APPROVAL") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS")') == 2
+    assert text.count('$(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS")') == 2
     assert text.count('for d in $(printf "%s" "$AGENTSTACK_CODEX_ADD_DIRS_RESOLVED"); do') == 2
     assert text.count('-e "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=$(codex_child_add_dirs "$CHILD_CODEX_HOME")"') == 2
     assert text.count('CHILD_CODEX_BIN="$(resolve_codex_bin)"') == 2
@@ -667,8 +675,8 @@ def test_launcher_no_longer_hardcodes_full_auto():
     text = _SPAWN.read_text(encoding="utf-8")
     assert "--full-auto \\" not in text, "hardcoded --full-auto still in a launch line"
     # Both launch paths take the probed flags from the child environment.
-    assert text.count('--sandbox workspace-write $(printf "%s" "$AGENTSTACK_CODEX_APPROVAL")') == 2
-    assert text.count('-e "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)"') == 2
+    assert text.count('$(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS")') == 2
+    assert text.count('-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)"') == 2
 
 
 def test_dead_child_fails_fast_instead_of_waiting_out_the_timeout():
@@ -697,26 +705,19 @@ def test_unproven_mcp_error_is_not_explicit_session_absence():
 
 def test_trust_dialog_uses_carriage_return_and_has_a_hard_attempt_limit():
     helper = _extract("codex_accept_trust_dialog")
-    # capture-pane shows the legacy dialog; send-keys is echoed.
-    fake_tmux = """
-tmux() {
-    case "$1" in
-        capture-pane) printf '%s\\n' "  Do you trust the contents of this directory?" "› 1. Yes, continue" ;;
-        *) printf '%s\\n' "$*" ;;
-    esac
-}
-"""
+    script = _accept_script_with_screens(
+        [_CODEX_TRUST_OLD], "codex_accept_trust_dialog",
+        extra=_CODEX_TRUST_HELPERS, detected=True,
+    )
     accepted = _run_bash(
-        helper + fake_tmux
-        + '\ncodex_accept_trust_dialog Child 1 10 test-prefix\n'
+        script, {"SCREEN_0": _CODEX_TRUST_OLD, "DETECTED_SCREEN": _CODEX_TRUST_OLD},
     )
     assert accepted.returncode == 0
-    assert accepted.stdout.strip() == "send-keys -t Child C-m"
+    assert accepted.stdout.strip() == "KEYS:send-keys -t Child C-m"
     assert "(1/10)" in accepted.stderr
 
     exhausted = _run_bash(
-        helper + fake_tmux
-        + '\ncodex_accept_trust_dialog Child 11 10 test-prefix\n'
+        helper + '\ncodex_accept_trust_dialog Child 11 10 test-prefix ""\n'
     )
     assert exhausted.returncode != 0
     assert exhausted.stdout == ""
@@ -1319,7 +1320,13 @@ def test_child_proxy_configs_carry_the_bearer_mode():
     assert "  AGENTSTACK_PYTHON\n" in run_mcp
 
 
-def test_actual_codex_launch_commands_keep_models_and_optional_efforts():
+@pytest.mark.parametrize("permissions", [
+    "--sandbox workspace-write",
+    "--sandbox workspace-write --ask-for-approval never",
+    "--sandbox danger-full-access --ask-for-approval never",
+])
+def test_actual_codex_launch_commands_keep_models_and_optional_efforts(permissions, monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTSTACK_HOME", str(tmp_path / "agentstack"))
     text = _SPAWN.read_text(encoding="utf-8")
     snippets = re.findall(r'EXTRA_ARGS=\(\)\n.*?--model "\$AGENTSTACK_CODEX_MODEL" -- "\$AGENTSTACK_CODEX_TASK"', text, re.S)
     assert len(snippets) == 2
@@ -1343,11 +1350,12 @@ def test_actual_codex_launch_commands_keep_models_and_optional_efforts():
                     "AGENTSTACK_CODEX_MODEL": model,
                     "AGENTSTACK_CODEX_EFFORT": validated.stdout.strip(),
                     "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED": "",
-                    "AGENTSTACK_CODEX_APPROVAL": "--ask-for-approval never",
+                    "AGENTSTACK_CODEX_PERMISSION_FLAGS": permissions,
                     "AGENTSTACK_CODEX_NETWORK_FLAGS": "",
                 })
                 assert result.returncode == 0, result.stderr
                 argv = json.loads(result.stdout)
+                assert argv[2:argv.index("-c")] == permissions.split()
                 assert argv[argv.index("--model")+1] == model
                 assert [x for x in argv if x.startswith("model_reasoning_effort=")] == (
                     ["model_reasoning_effort="+effort] if effort else [])
@@ -1381,13 +1389,19 @@ def test_codex_trust_detector_sees_old_and_new_wordings():
     assert _run_bash(detector + '\ncodex_trust_dialog_present "$PANE"\n', {"PANE": _CODEX_FOOTER_PADDED}).returncode != 0
 
 
-def _codex_accept_with_screens(screens: list[str]) -> list[str]:
-    script = _accept_script_with_screens(screens, "codex_accept_trust_dialog", extra=("codex_trust_row_selected",))
-    return [line for line in _run_bash(script, {f"SCREEN_{i}": x for i, x in enumerate(screens)}).stdout.splitlines()
-            if line.startswith("KEYS:")]
+_CODEX_TRUST_HELPERS = ("pane_nonblank_tail", "codex_trust_screen_up", "codex_trust_without_selection")
+
+def _codex_accept_with_screens(screens: list[str], *, detected_screen: str | None = None) -> list[str]:
+    script = _accept_script_with_screens(screens, "codex_accept_trust_dialog",
+                                         extra=_CODEX_TRUST_HELPERS, detected=True)
+    env = {f"SCREEN_{i}": x for i, x in enumerate(screens)}
+    env["DETECTED_SCREEN"] = screens[0] if detected_screen is None else detected_screen
+    result = _run_bash(script, env)
+    assert result.returncode == 0, result.stderr
+    return [line for line in result.stdout.splitlines() if line.startswith("KEYS:")]
 
 
-def _accept_script_with_screens(screens, func, extra=()):
+def _accept_script_with_screens(screens, func, extra=(), *, detected=False):
     """The same capture-pane / send-keys stub as _accept_with_screens, for any accept helper."""
     lines = [
         'SCREEN_IDX_FILE="$(mktemp)"; printf 0 > "$SCREEN_IDX_FILE"',
@@ -1405,11 +1419,12 @@ def _accept_script_with_screens(screens, func, extra=()):
         "}",
         "sleep() { :; }",
     ]
+    detected_arg = ' "$(printf %s "$DETECTED_SCREEN")"' if detected else ""
     return (
         "SCREENS=(" + " ".join(f'"$SCREEN_{i}"' for i in range(len(screens))) + ")\n"
         + "\n".join(lines) + "\n"
         + "\n".join(_extract(name) for name in ("pane_normalize_nbsp", *extra, func))
-        + f"\n{func} Child 1 10 test-prefix\n"
+        + f"\n{func} Child 1 10 test-prefix{detected_arg}\n"
     )
 
 
@@ -1425,6 +1440,14 @@ def test_codex_new_trust_dialog_moves_off_quit_before_confirming():
 def test_codex_new_trust_dialog_never_presses_enter_on_quit():
     keys = _codex_accept_with_screens([_CODEX_TRUST_NEW_QUIT_SELECTED, _CODEX_TRUST_NEW_QUIT_SELECTED])
     assert keys == ["KEYS:send-keys -t Child Up"]
+
+
+def test_codex_back_dialog_confirms_only_the_trust_row():
+    trust = _CODEX_TRUST_NEW.replace("2. Quit", "2. Back to Agent Command Center").replace("esc quit", "esc back")
+    back = trust.replace("› 1.", "  1.").replace("  2.", "› 2.")
+    assert _codex_accept_with_screens([trust]) == ["KEYS:send-keys -t Child C-m"]
+    assert _codex_accept_with_screens([back, trust]) == ["KEYS:send-keys -t Child Up", "KEYS:send-keys -t Child C-m"]
+    assert _codex_accept_with_screens([back, back]) == ["KEYS:send-keys -t Child Up"]
 
 
 def test_codex_old_trust_dialog_keeps_the_plain_carriage_return():
@@ -1452,13 +1475,40 @@ def test_codex_wrapped_label_with_trust_selected_is_confirmed():
 
 
 def test_codex_empty_or_unrecognised_capture_is_never_confirmed():
-    assert "KEYS:send-keys -t Child C-m" not in _codex_accept_with_screens(["", ""])
-    assert "KEYS:send-keys -t Child C-m" not in _codex_accept_with_screens(["Trust this folder?\n", "Trust this folder?\n"])
+    assert _codex_accept_with_screens([""]) == []
+    assert _codex_accept_with_screens(["Trust this folder?\n"]) == []
+
+
+_TRUST_172 = (_ROOT / "tests/fixtures/codex-0.172-trust-frame.txt").read_text(encoding="utf-8")
+_RESTRICTED_172 = (_ROOT / "tests/fixtures/codex-0.172-restricted-frame.txt").read_text(encoding="utf-8")
+_TRUST_172_BACK_SELECTED = _TRUST_172.replace("› 1.", "  1.").replace("  2.", "› 2.")
+
+
+@pytest.mark.parametrize("next_screen", [
+    _RESTRICTED_172,
+    _CODEX_FOOTER_PADDED,
+    _TRUST_172.replace("/fixture/repository", "/fixture/other-repository"),
+], ids=["open-restricted", "composer", "different-trust-target"])
+def test_codex_trust_screen_change_stops_sending_keys(next_screen):
+    assert _codex_accept_with_screens([next_screen], detected_screen=_TRUST_172) == []
+    assert _codex_accept_with_screens([_TRUST_172_BACK_SELECTED, next_screen]) == [
+        "KEYS:send-keys -t Child Up",
+    ]
+
+
+def test_codex_trust_screen_allows_selecting_then_accepting_the_same_folder():
+    assert _codex_accept_with_screens([_TRUST_172_BACK_SELECTED, _TRUST_172]) == [
+        "KEYS:send-keys -t Child Up", "KEYS:send-keys -t Child C-m",
+    ]
+
+
+def test_codex_trust_screen_with_two_selections_gets_no_keys():
+    assert _codex_accept_with_screens([_TRUST_172.replace("  2.", "› 2.")]) == []
 
 
 def test_codex_trust_heading_is_not_mistaken_for_the_selected_row():
-    heading = "> Trust this folder?\n  1. Trust and continue\n› 2. Quit\n"
-    assert _codex_accept_with_screens([heading, heading]) == ["KEYS:send-keys -t Child Up"]
+    heading = "  Trust this folder?\n  1. Trust and continue\n› 2. Quit\n  enter continue · esc quit\n"
+    assert _codex_accept_with_screens([heading]) == ["KEYS:send-keys -t Child Up"]
 
 
 # --- #60: no startup update screen in a product-launched Codex ----------------

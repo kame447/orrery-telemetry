@@ -61,14 +61,17 @@ Codex 自身が固定エラー文を折り返す場合も検知します。固�
 
 | 表示 | 読み方 |
 | --- | --- |
-| 名前の下の `GPT 5.6`、`SONNET 5` など | 使用中のモデル。`◷ 200K`、`◷ 1M` がある場合は、そのモデルが使える作業メモリ全体の大きさです。 |
+| 名前の下の `GPT-6.1-Sol`、`SONNET 5` など | 使用中のモデル。`◷ 200K`、`◷ 1M` がある場合は、そのモデルが使える作業メモリ全体の大きさです。 |
 | モデルの下の細い横線 | **残りの作業メモリ（context remaining）**。長いほど余裕があり、残り20%未満では赤寄りになります。telemetry を取得できないカードには出ません。 |
 | 黒い帯 | terminal で観測した現在の表示。作業中か待機中かを読む手掛かりです。 |
 | `ORD` | そのエージェントに与えられている直近の指示です。 |
 | `RX` | ORRERY Mail で直近に受信した指示です。送信者、件名、重要度が並びます。まだ受信がなければ行自体がありません。 |
 | `● ONLINE` | agent process が稼働中です。**いま仕事を進めているという意味とは限りません**。 |
-| 右上の状態表示 | 黄色の秒数は作業中、薄い `LAST …` は入力待ち、`?` と `APPROVAL` は人の介入待ちです。 |
+| 右上の状態表示 | 黄色の所要時間（不明なら `WORKING`）は provider が報告・観測した作業状態、薄い `LAST …` は入力待ち、`?` と `APPROVAL` は人の介入待ちです。 |
+| footer の `LAST EVENT` | 最後に記録されたイベントの古さです。長い tool 実行中は更新されないことがあり、停止を意味しません。時刻不明は `—` のままです。 |
 | `↩ EXIT` | 稼働中のエージェントへ graceful な `/exit` を送ります。誤操作防止のため二度押しで確定します。 |
+
+`NO LIVE SUMMARY` は表示用の要約が無いことを示し、待機・停止の判定ではありません。現在の状態は右上の表示と分けて読みます。Codex App の登録中も既存の work 分類を表示し、進捗を保証しません。
 
 次の画像では12枚に増え、Warm-Lovelace などのカードに `RX` が現れています。`ORD` と見比べると「担当」と「最後に誰から何を受け取ったか」を分けて読めます。
 
@@ -81,8 +84,12 @@ Codex 自身が固定エラー文を折り返す場合も検知します。固�
 | 表示 | 数えているもの | カードでの見え方 |
 | --- | --- | --- |
 | `NEED YOU` | 人を待っている agent。承認待ち（`APPROVAL`）と、選択肢を聞いている（`?`） | 赤枠、または `?` |
-| `WORKING` | turn が進行中の agent | amber の LED と経過時間 |
+| `WORKING` | turn が進行中の agent | amber の LED と所要時間（不明なら `WORKING`） |
 | `WAITING` | prompt で入力を待っていて、仕事を渡せる agent | `LAST 1M41S` |
+
+Codex の狭い pane で現在の `Working` / `Thinking` 行が `…` に省略されても、作業中として読み取ります。経過時間は見えている単位までを表示し、読めなければ出しません。後の返答や完了表示に置き換わった状態行・本文中の引用は、現在の作業の証拠にしません。
+
+Codex が現在の `Working` 行と入力欄の間に追加指示のキュー（`Queued follow-up inputs`）を表示している間も、作業中として読み取ります。キューだけでは作業中にしません。footer のモデルが `GPT-6.1 Terra max` のように種類を空白で区切る表示名でも入力欄の footer と認め、モデルを `GPT-6.1-Terra` と表示します。
 
 `NEED YOU` は該当する agent がいるときだけ現れ、クリックすると DECK がその agent だけに絞られます（もう一度クリックで戻ります）。process が止まって shell に戻った agent はどの数にも入りません。カードの `○ SHELL` で分かります。active agent の総数は sector 見出しの `ACTIVE AGENTS [ 29 ]` にあります。
 
@@ -211,6 +218,8 @@ Codex App runtime には tmux pane がありません。terminal attach、dashbo
 ## NETWORK
 
 NETWORK は「誰から生まれたか」と「誰と通信したか」を一枚の force graph に重ねます。まず、**ノードはエージェント、線は関係**と読んでください。
+
+legacy の親子関係は、再開時に tmux の親情報が欠けても、保存済みの起動記録を現在の登録 ID・project・provider と照合して復元します。Claude / Codex の再開時にも記録済みの親を tmux へ戻します。保存済み state の standalone 指定、または本人照合した dsh / Hermes 起動入力が無親を明示した場合は、通信相手を親にしません。dsh / Hermes は現在の state が選ぶ起動入力の本人・接続先・runtime を照合するため、その記録が有効なら作業ディレクトリの削除や native session 記録の有無で系譜は変わりません。再開可否の検証は従来どおり別途行います。親記録がないだけの row（この軽量経路で正確な conversation を照合していない Claude を含む）は standalone と断定せず、従来の message 推測の対象になります。
 
 次の初期状態では3ノードに対して `0 links · 0 spawn` なので、まだ親子関係も通信もありません。配置の調整は header 右端の `SETTINGS` から開く drawer の NETWORK で行います。
 
@@ -344,6 +353,8 @@ Local Qwen は六角形の中に Qwen のロゴを表示し、DeepSeek は接続
 
 typeahead は `AGENTSTACK_SPAWN_ROOTS` の外へ出ず、hidden directory、`..`、root 外への symlink を候補にしません。
 
+ORRERY のフォルダ選択画面では、パンくずで検索の起点を選べます。検索欄が空の間はその場所の子フォルダが並び、入力すると配下の一致を現在の場所からの相対パスで表示します。上下キーで移動し、Enter で子フォルダを開くか検索結果を選択します。探索範囲と上限は [フォルダ検索 API](api.md#get-apifsdir-search) を参照してください。
+
 ### Task と ADVANCED
 
 task は必須、最大4000文字です。ADVANCED の開閉状態は `localStorage` に保存します。
@@ -365,7 +376,7 @@ parent を選ばないと `standalone: true` を送り、`PARENT_AGENT` のな�
 6. launcher の readiness verdict を最大120秒待つ
 7. live tmux session を再確認
 
-失敗時は tmux session と token / child credential file を cleanup し、`dashboard/logs/spawn.log` の末尾を API error の `detail` に含めます。登録済み identity は server に削除権限がないため保持され、response の `registration_retained: true` で明示されます。
+失敗時は tmux session と token / child credential file を cleanup し、その起動専用ログの末尾を API error の `detail` に含めます。正常に回収した launcher の出力は完了順に `dashboard/logs/spawn.log` に追記し、終了・cleanup が未確認の場合は同じディレクトリの `spawn-<name>-*.log` を保全します。登録済み identity は server に削除権限がないため保持され、response の `registration_retained: true` で明示されます。
 
 Codex では `--codex --model <model> --effort <effort>` を渡します。non-git directory の trust dialog は `C-m` で最大10回受理を試み、残り続ける場合は fail-fast します。
 

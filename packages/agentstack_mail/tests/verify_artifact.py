@@ -25,7 +25,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 FULL_GIT_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 AUTHORIZATION_FIXTURE = "authorization-tools-v1.json"
 EXPECTED_AUTHORIZATION_FIXTURE_SHA256 = (
-    "6609e7b2c6816c039ab55432de3bda15ad7c491bad5fb5764b9ae77a2aeda607"
+    "fb48b052a985b6f0bb15373e596080707878e3a8f7c9460b3e907d4c3d0a7e44"
 )
 
 EXPECTED_BASELINES = {
@@ -1109,10 +1109,14 @@ REQUIRED_RUNTIME_MODULES = {
     "fresh_child.py",
     "fresh_client.py",
     "fresh_delivery.py",
+    "fresh_end.py",
     "fresh_guard.py",
     "fresh_harness.py",
+    "fresh_hermes_history.py",
     "fresh_launch.py",
+    "fresh_message_receipts.py",
     "fresh_notifications.py",
+    "fresh_persistent.py",
     "fresh_proxy.py",
     "fresh_reservations.py",
     "fresh_runtime.py",
@@ -1120,6 +1124,8 @@ REQUIRED_RUNTIME_MODULES = {
     "fresh_targets.py",
     "local_http.py",
     "show_files.py",
+    "screen_contract.py",
+    "screen_mcp.py",
     "storage_origin_contract.py",
     "storage_origin_directory.py",
     "storage_origin_core.py",
@@ -1169,6 +1175,7 @@ REQUIRED_RUNTIME_MODULES = {
     "namespace_plan.py",
     "namespace_replies.py",
     "reservation_paths.py",
+    "single_scope.py",
     "reservation_clients.py",
     "path_alias.py",
     "rich_logger.py",
@@ -1200,6 +1207,8 @@ WHEEL_REQUIRED_SUFFIXES = {
     "agentstack_mail/fixtures/global-server-s2c.json",
     "agentstack_mail/fixtures/global-ui.json",
     "agentstack_mail/fixtures/namespace-legacy-delivery-v1.sql",
+    "agentstack_mail/screen_schemas.json",
+    "agentstack_mail/screen_schemas.LICENSE",
 } | {f"agentstack_mail/{module}" for module in REQUIRED_RUNTIME_MODULES}
 
 SDIST_REQUIRED_SUFFIXES = {

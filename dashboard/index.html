@@ -2652,13 +2652,16 @@
 #spm-effort-row .effort-caption{margin:0;font:11px/1.4 var(--sans);color:var(--ink-dim)}
 #spm-effort-row .effort-reset{min-height:24px;border:0;background:none;color:var(--amber);font:11px var(--sans);letter-spacing:0;text-transform:none;padding:3px 0 3px 5px;cursor:pointer}
 .effort-not-supported{display:block;font:12px/1.5 var(--sans);color:var(--ink-dim);padding:4px 0}
+  #wsl-anchor[hidden]{display:none}
 </style>
 <link rel="stylesheet" href="theme_light.css">
+<link rel="stylesheet" href="mail_markdown.css">
 <link rel="stylesheet" href="help_map.css">
 <script src="network_node.js"></script>
 <script src="network_core.js"></script>
 <script src="theme_core.js"></script>
 <script src="theme_controller.js"></script>
+<script src="conversation_markdown.js" defer></script>
 <script src="help_map.js" defer></script>
 <link rel="stylesheet" href="tour_cue.css">
 <script src="tour_cue.js" defer></script>
@@ -2703,6 +2706,11 @@
   </div>
   <div id="mail-health" class="mail-health" title="mail health: checking...">
     <span class="mh-dot"></span><span class="mh-label">mail</span>
+  </div>
+  <!-- WSL only (GET /api/wsl-anchor): shown while ORRERY keeps the distro
+       running for live agents, hidden once it lets WSL stop by itself. -->
+  <div id="wsl-anchor" class="mail-health" hidden title="WSL">
+    <span class="mh-dot"></span><span class="mh-label" id="wsl-anchor-label">WSL</span>
   </div>
   <!-- Account usage left per provider (GET /api/quotas). Hidden until the
        quota API answers; the popover lists every window the provider returned. -->
@@ -2797,6 +2805,15 @@
       <h3 class="st-h">USAGE<span>LEFT · PROVIDERS</span></h3>
       <div id="usage-provider-rows">
         <p class="st-note">WAITING FOR /api/quotas</p>
+      </div>
+    </section>
+    <section class="st-sec" id="st-phone-serve" hidden>
+      <h3 class="st-h">Phone access<span id="phone-serve-backend">WSL</span></h3>
+      <p class="st-h" id="phone-serve-status" role="status"></p>
+      <div class="st-foot" style="gap:6px">
+        <button class="st-reset" id="phone-serve-review" type="button">Review Serve</button>
+        <button class="st-reset" id="phone-serve-cancel" type="button" hidden>Cancel</button>
+        <button class="st-reset" id="phone-serve-confirm" type="button" aria-describedby="phone-serve-status" hidden></button>
       </div>
     </section>
   </div>
@@ -32184,7 +32201,7 @@ OFF = legacy snapshot+comet mode">
   },
   "rules_digest": "df26f9d872ccd641021665fa8c09a5b071e42251b9bc7a4e272cccc6ebecebfb",
   "schema_version": 1,
-  "source_digest": "9b1e0125ebf14a9785693264210995ef456495d3cdc92c7a1cc319c5fcf8c5c0"
+  "source_digest": "eea638a5a0c8b0b0bf20a1ca94cd31867ba00399251a4733e1b8a3cd0e827655"
 }
 </script>
 <script>
@@ -34117,11 +34134,11 @@ function reattachMurmurs(){
 }
 const {portURL,portraitFallback}=window.OrreryNetworkNode;
 
-function toast(prefix,msg,err){
+function toast(prefix,msg,err,displayMs=3400){
   const t=document.getElementById('toast');
   t.innerHTML=`<span class="p">${esc(prefix)}</span> ${esc(msg)}`;
   t.className='on'+(err?' err':'');
-  clearTimeout(t._t); t._t=setTimeout(()=>t.className='',3400);
+  clearTimeout(t._t); t._t=setTimeout(()=>t.className='',displayMs);
 }
 
 async function jump(name,ev){
@@ -34497,8 +34514,8 @@ function bay(a,i){
     chips.push(`<span class="chip imp" title="${esc(stop.error||'')} · ${esc(stop.notification_status||'')}">MODEL CAPACITY${stop.notification_status==='delivery_unknown'?' · MAIL UNCONFIRMED':''}</span>`);
   }
   if(a.running&&a.act_state){
-    if(a.act_state==='work'&&(a.work_disp||typeof a.ctx_used==='number')){
-      stind=`<div class="stind work" title="working ${esc(a.work_disp||'')}">`+
+    if(a.act_state==='work'){
+      stind=`<div class="stind work" title="Reported or observed work state${a.work_disp?' · '+esc(a.work_disp):''}">`+
         `<span class="led-sq"></span>`+
         `<span class="t">${esc(a.work_disp||'WORKING')}</span></div>`;
     }else if(a.act_state==='question'){
@@ -34526,11 +34543,11 @@ function bay(a,i){
   if(a.live){
     live=`<div class="live" title="${esc(a.live)}"><span>${esc(a.live)}</span></div>`;
   }else{
-    live=`<div class="live standby">— STANDBY · no live activity —</div>`;
+    live=`<div class="live standby">— NO LIVE SUMMARY —</div>`;
   }
 
   const task=a.task
-    ?`<div class="kv"><b>ord</b><span>${esc(a.task)}</span></div>`:'';
+    ?`<div class="kv"><b>ord</b><span title="${esc(a.annot?.task?'Edited · registered: '+(a.registered_task||'—'):'')}">${esc(a.task)}</span></div>`:'';
   let instr='';
   if(a.instruction){
     const im=(a.instruction.importance||'').toLowerCase();
@@ -34577,7 +34594,7 @@ function bay(a,i){
     <div class="foot">
       <div class="foot-left">
         <s>${a.running?'● ONLINE':'○ SHELL'}</s>
-        <span class="dim">LAST ${esc(a.last_active_rel)}</span>
+        <span class="dim" title="Last recorded event; can stay old while working">LAST EVENT ${esc(a.last_active_rel)}</span>
         <span class="dim" title="${esc(a.cmd||'—')}">${esc((a.cmd||'—').slice(0,10))}</span>
         ${a.interaction==='headless'
           ? '<span class="interaction-headless" title="persistent profile interaction">BRIDGE · HEADLESS</span>'
@@ -34700,6 +34717,7 @@ async function tick(){
     if(r.status===503)return;
     const j=await r.json();
     if(seq!==tickSeq)return;   // a newer range was requested while this was in flight
+    j.agents.forEach(a=>{a.registered_task=a.task||'';a.task=a.annot?.task||a.registered_task;});
     lastData=j.agents;deckStateAt=Date.now();
     settleExitSent(j.agents);
     refreshPanelButtons();
@@ -34816,7 +34834,7 @@ async function netTick(){
         model_raw:n.model_raw||'',locality:n.locality||null,
         running:!!n.running,
         present:!!n.present,retired:!!n.retired,rel:n.rel||'—',
-        task:n.task||'',live:n.live||'',deg:0,act:+n.act||0,
+        task:n.annot?.task||n.task||'',registered_task:n.task||'',live:n.live||'',deg:0,act:+n.act||0,
         state:n.state||'',sig:+n.sig||0,deliv:+n.deliv||0,
         ctxUsed:(typeof n.ctx_used==='number'?n.ctx_used:null),
         actState:n.act_state||'',ctxWindow:n.ctx_window||'',
@@ -35041,7 +35059,7 @@ function renderDrawerThread(j){
     const imp=mailImportance(m.importance);
     const ackBadge=m.ack_required && !m.ack_ts ? '<span class="ed-ack">◬ ACK</span>' : '';
     const prev=(m.body||'').trim();
-    return `<div class="ed-msg" onclick="toggleMsg(event)">
+    return `<div class="ed-msg">
       <div class="ed-meta">
         <span class="ed-ts">${esc(ts)}</span>
         <span class="ed-dir">${esc(m.sender)} → ${esc(m.recipient)}</span>
@@ -35049,12 +35067,23 @@ function renderDrawerThread(j){
       </div>
       <div class="ed-subj">${esc(m.subject||'(no subject)')}</div>
       <div class="ed-prev">${esc(prev)}</div>
+      <div class="mail-markdown" hidden></div>
     </div>`;
   }).join('');
   root.innerHTML=html;
-}
-function toggleMsg(ev){
-  ev.currentTarget.classList.toggle('expanded');
+  root.querySelectorAll('.ed-msg').forEach((card,i)=>{
+    const body=card.querySelector('.mail-markdown');
+    card.addEventListener('click',event=>{
+      if(body.contains(event.target))return;
+      const expanded=card.classList.toggle('expanded');
+      if(expanded&&!body.hasChildNodes()){
+        const text=j.messages[i].body||'',markdown=window.OrreryConversationMarkdown;
+        if(markdown)markdown.renderDocument(text,body,{codeControls:true});
+        else body.textContent=text;
+      }
+      body.hidden=!expanded;
+    });
+  });
 }
 // close on ESC / outside-click (network area only — deck の他の UI と干渉しない)
 document.addEventListener('keydown',ev=>{
@@ -35081,8 +35110,13 @@ function tipShow(name,ev){
     : '';
   const ROLE={parent:'parent (delegator)',child:'child (delegated)',
     both:'both',none:'none'};
-  const roleRow=`<div class="gt-row"><b>role</b><span>`+
-    `${ROLE[g.role]||'—'}</span></div>`;
+  // "role" is the role a person assigned (the same one NETWORK shows); the
+  // delegation position (parent/child) is a separate row.
+  const assignedRole=g.annot&&g.annot.role||'';
+  const roleRow=(assignedRole
+    ? `<div class="gt-row"><b>role</b><span>${esc(assignedRole)}</span></div>`
+    : '')+
+    `<div class="gt-row"><b>lineage</b><span>${ROLE[g.role]||'—'}</span></div>`;
   const dv=+g.deliv||0;
   const delivRow=dv>0
     ? `<div class="gt-row"><b>out</b><span>¶ ${dv} logs</span></div>`
@@ -35511,6 +35545,7 @@ initNetCtl();
     if(!isOpen())return;
     drawer.classList.remove('on');drawer.setAttribute('aria-hidden','true');
     btn.setAttribute('aria-expanded','false');
+    resetPhoneServe();
     if(lastFocus&&typeof lastFocus.focus==='function'&&document.contains(lastFocus))lastFocus.focus();
     else btn.focus();
   }
@@ -35523,6 +35558,86 @@ initNetCtl();
     if(drawer.contains(ev.target)||btn.contains(ev.target))return;
     close();
   });
+  const phoneServe=document.getElementById('st-phone-serve');
+  const reviewServe=document.getElementById('phone-serve-review');
+  const cancelServe=document.getElementById('phone-serve-cancel');
+  const confirmServe=document.getElementById('phone-serve-confirm');
+  const serveBackend=document.getElementById('phone-serve-backend');
+  const serveStatus=document.getElementById('phone-serve-status');
+  const serveErrors={
+    tailscale_missing:'Tailscale was not found.',
+    tailscale_status_unavailable:'Could not reach the Tailscale client.',
+    tailscale_sign_in:'Sign in to Tailscale.',
+    tailscale_dns_unavailable:'Check MagicDNS in Tailscale.',
+    serve_status_unavailable:'Could not read the Tailscale Serve configuration.',
+    serve_port_in_use:'HTTPS 9443 has a Serve or Funnel configuration managed elsewhere.',
+    phone_relay_required:'Turn on Phone access in Cockpit first.',
+    phone_address_mismatch:'Check the address on the phone in Cockpit.',
+    serve_preview_changed:'The Serve configuration changed. Review it again.',
+    serve_command_failed:'Tailscale did not confirm the change. Check Serve status and permissions.',
+    serve_change_unverified:'Check the new Serve configuration in Tailscale.',
+    serve_receipt_invalid:'Could not verify the saved Serve configuration.',
+    mobile_settings_busy:'Phone settings are busy. Try again.',
+  };
+  let servePlan=null,serveRequest=0;
+  function resetPhoneServe(message=''){
+    ++serveRequest;
+    servePlan=null;
+    reviewServe.hidden=false;
+    reviewServe.disabled=false;
+    confirmServe.hidden=true;
+    confirmServe.disabled=false;
+    cancelServe.hidden=true;
+    serveBackend.textContent='WSL';
+    serveStatus.textContent=message;
+  }
+  if(AGENTSTACK_SERVER_DEFAULTS.mobileServe && location.protocol==='http:'
+      && ['127.0.0.1','localhost','[::1]'].includes(location.hostname)){
+    phoneServe.hidden=false;
+    reviewServe.addEventListener('click',async()=>{
+      const request=++serveRequest;
+      reviewServe.disabled=true;
+      serveStatus.textContent='Checking Tailscale…';
+      try{
+        const response=await fetch('/api/mobile-serve');
+        const plan=await response.json();
+        if(request!==serveRequest)return;
+        if(!plan.ok){resetPhoneServe(serveErrors[plan.error]||'Serve is unavailable.');return;}
+        servePlan=plan;
+        const label=plan.action==='add'?'Add':'Remove';
+        serveBackend.textContent=plan.backend==='windows'?'WINDOWS TAILSCALE':'TAILSCALE IN WSL';
+        serveStatus.textContent=label+' HTTPS '+plan.port+' → '+plan.target;
+        reviewServe.hidden=true;
+        cancelServe.hidden=false;
+        confirmServe.hidden=false;
+        confirmServe.textContent=label+' Serve';
+        confirmServe.focus();
+      }catch{
+        if(request===serveRequest)resetPhoneServe('Could not check Serve.');
+      }
+    });
+    cancelServe.addEventListener('click',()=>{resetPhoneServe();reviewServe.focus();});
+    confirmServe.addEventListener('click',async()=>{
+      if(!servePlan)return;
+      const {action,revision}=servePlan;
+      servePlan=null;
+      const request=++serveRequest;
+      confirmServe.disabled=true;
+      cancelServe.hidden=true;
+      serveStatus.textContent='Updating Tailscale…';
+      try{
+        const response=await fetch('/api/mobile-serve',{method:'POST',
+          headers:{'Content-Type':'application/json'},body:JSON.stringify({action,revision})});
+        const result=await response.json();
+        if(request!==serveRequest)return;
+        resetPhoneServe(result.ok?(action==='add'?'Serve added.':'Serve removed.')
+          :serveErrors[result.error]||'Could not update Serve.');
+        reviewServe.focus();
+      }catch{
+        if(request===serveRequest)resetPhoneServe('Could not verify the Serve change.');
+      }
+    });
+  }
   const seg=document.getElementById('theme-pref');
   const note=document.getElementById('theme-note');
   const api=window.AgentStackColorTheme;
@@ -37141,7 +37256,7 @@ function openPanelInner(name){
   T.classList.toggle('s-run',run);
   TM('tm-meta').textContent=
     stat+(a.model?' · '+a.model:'')+(a.ctx_window?' · '+a.ctx_window:'')
-    +(rel?' · last '+rel:'');
+    +(rel?' · last event '+rel:'');
   // The buttons read the newest source from the start, as refreshes do. Before
   // either has arrived (a link opened at start) nothing is known to be gone.
   const now=panelAgentState(name);
@@ -37199,10 +37314,12 @@ async function saveAnnot(name,clear){
       body:JSON.stringify({name,role,emoji})});
     const j=await r.json();
     if(!j.ok){flashAnnot('FAILED'); return;}
-    const next=role?{role,emoji,
-      group:(typeof gmap!=='undefined'&&gmap.get(name)?.annot?.group)||''}:null;
+    const next=j.annot||null;
     const g=(typeof gmap!=='undefined')&&gmap.get(name);
-    if(g)g.annot=next;                        // 次 netTick を待たず即反映
+    if(g){g.annot=next;g.task=next?.task||g.registered_task||'';}
+    const a=lastData.find(agent=>agent.name===name);
+    if(a){a.annot=next;a.task=next?.task||a.registered_task||'';}
+    render();
     renderAnnotEditor(name,next);
     flashAnnot(clear?'CLEARED':'ASSIGNED');
     if(typeof buildEls==='function')buildEls(); // チップを即再描画
@@ -37237,7 +37354,11 @@ function renderPanelSummary(name, a, g){
     rows.push(`<div class="ts-row"><b>mail</b><span>UNAVAILABLE · ${esc(a.mail_reason||g.mail_reason||'')}<br>${esc(a.mail_message||g.mail_message||'This agent cannot send or receive ORRERY Mail')}</span></div>`);
   const ROLE={parent:'parent (delegator)',child:'child (delegated)',
     both:'both',none:'none'};
-  if(role) rows.push(`<div class="ts-row"><b>role</b><span>${ROLE[role]||'—'}</span></div>`);
+  // The assigned role (the one NETWORK shows) first; the delegation position
+  // used to be labelled "role" too and looked like a stale assignment.
+  const assignedRole=(a.annot&&a.annot.role)||(g.annot&&g.annot.role)||'';
+  if(assignedRole) rows.push(`<div class="ts-row"><b>role</b><span>${esc(assignedRole)}</span></div>`);
+  if(role) rows.push(`<div class="ts-row"><b>lineage</b><span>${ROLE[role]||'—'}</span></div>`);
   const resumeCategory=a.category||
     (a.retired?'retired':(a.state||(a.running?'run':a.present?'finished':'gone')));
   if(isResumeCategory(resumeCategory)){
@@ -37641,6 +37762,80 @@ async function mailHealthTick(){
 }
 mailHealthTick();
 setInterval(()=>{ if(document.hidden||netSuspended)return; mailHealthTick(); },10000);
+
+// ── WSL anchor (GET /api/wsl-anchor) ───────────────────────
+function wslAnchorView(d){
+  const r=(d&&d.reasons)||{};
+  const why=[];
+  if(r.agents) why.push(r.agents+(r.agents===1?' agent':' agents'));
+  if(r.launching) why.push(r.launching+' starting');
+  if(r.pages) why.push('page open');
+  const state=d&&d.state;
+  // A status nobody renewed says nothing about now.
+  if(['holding','releasing','unknown','failed'].includes(state)&&d.age>30){
+    return {show:true,status:'red',label:'WSL status stale',
+      title:'The dashboard has not updated the WSL hold for '+d.age+'s. Keep an Ubuntu window open while agents work.'};
+  }
+  switch(state){
+    case 'starting':
+      return {show:true,status:'yellow',label:'WSL hold starting',
+        title:'Keep an Ubuntu window open until the detached Windows client is confirmed.'};
+    case 'holding':
+      return {show:true,status:'green',label:'WSL kept · '+(why.join(' · ')||'working'),
+        title:'ORRERY keeps WSL running while agents work, so closing the Ubuntu windows does not stop them. It lets go when they are done.'};
+    case 'releasing':
+      return {show:true,status:'yellow',label:'WSL hold ends in '+(d.grace_seconds_left||0)+'s',
+        title:'No agent is running. ORRERY stops keeping WSL after a short wait. WSL itself stops only if no window or other program still uses it.'};
+    case 'unknown':
+      return {show:true,status:'yellow',label:'WSL kept · state unknown',
+        title:'Could not read which agents are running (tmux or ps did not answer). WSL stays kept for the agents last seen until it can tell.'};
+    case 'failed':
+      return {show:true,status:'red',label:'WSL not kept',
+        title:'Could not keep WSL running: '+(d.error||'unknown error')+'. Keep an Ubuntu window open while agents work.'};
+    case 'error':
+      return {show:true,status:'red',label:'WSL hold error',
+        title:'The WSL hold check failed: '+(d.error||'unknown error')+'. Keep an Ubuntu window open while agents work.'};
+    default:
+      return {show:false,status:'unknown',label:'WSL',title:'WSL'};
+  }
+}
+let wslAnchorSupported;
+async function wslAnchorTick(){
+  if(wslAnchorSupported===false)return;
+  try{
+    const r=await fetch('/api/wsl-anchor');
+    if(r.status===404){wslAnchorSupported=false;return;}
+    if(!r.ok)return;
+    const data=await r.json();
+    const wasSupported=wslAnchorSupported===true;
+    wslAnchorSupported=!['unsupported','disabled','stopped'].includes(data.state);
+    if(wslAnchorSupported&&!wasSupported&&!document.hidden)wslPageLease(false);
+    const v=wslAnchorView(data);
+    const el=document.getElementById('wsl-anchor');
+    if(!el) return;
+    el.hidden=!v.show;
+    el.dataset.status=v.status;
+    el.title=v.title;
+    const label=document.getElementById('wsl-anchor-label');
+    if(label) label.textContent=v.label;
+  }catch(e){}
+}
+// While this page is shown, it counts as ORRERY being used (WSL only; the
+// server ignores it elsewhere). Hidden or closed, the lease lapses or goes.
+const WSL_PAGE_ID=Math.random().toString(36).slice(2,14);
+function wslPageLease(release){
+  if(!wslAnchorSupported)return;
+  try{
+    fetch('/api/wsl-anchor/lease',{method:'POST',keepalive:true,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({id:WSL_PAGE_ID,release:!!release})}).catch(()=>{});
+  }catch(e){}
+}
+wslAnchorTick();
+setInterval(()=>{ if(document.hidden||netSuspended)return; wslAnchorTick(); },5000);
+setInterval(()=>{ if(!document.hidden) wslPageLease(false); },15000);
+document.addEventListener('visibilitychange',()=>wslPageLease(document.hidden));
+window.addEventListener('pagehide',()=>wslPageLease(true));
 
 // ── account usage left (GET /api/quotas) ───────────────────────
 // The quota layer (dashboard/quotas, contributed in #31) answers with one
@@ -38537,7 +38732,7 @@ function spawnWatchLimitMs(pending){
 }
 
 // Poll the background verdict of an async spawn and report it as a toast.
-async function watchSpawnLaunch(name,dir,limitMs=SPAWN_WATCH_DEFAULT_MS){
+async function watchSpawnLaunch(name,dir,limitMs=SPAWN_WATCH_DEFAULT_MS,wslWarning=''){
   const started=Date.now();
   while(Date.now()-started<limitMs){
     await new Promise(r=>setTimeout(r,2000));
@@ -38549,7 +38744,8 @@ async function watchSpawnLaunch(name,dir,limitMs=SPAWN_WATCH_DEFAULT_MS){
     if(!j||!j.ok||j.state==='launching')continue;
     if(j.state==='ready'){
       clearSpawnTaskDraft(dir);
-      toast('▸ SPAWNED','> '+name+' :: tmux session ready');
+      toast(wslWarning?'▸ SPAWNED · WSL NOT KEPT':'▸ SPAWNED',
+        '> '+name+' :: tmux session ready'+wslWarning,!!wslWarning,wslWarning?10000:undefined);
       setTimeout(()=>{ if(view==='deck') tick(); else netTick(); },300);
     }else{
       toast('✕ SPAWN FAILED','> '+name+' :: '+(j.error||'launcher failed')+' · task draft saved',true);
@@ -39251,15 +39447,21 @@ async function submitSpawn(){
       updateSpawnButton();
       return;
     }
+    const hold=j.wsl_hold;
+    const wslWarning=hold&&hold.ok===false
+      ? ' · '+(hold.error||'WSL hold could not be confirmed')+
+        ' · '+(hold.hint||'keep an Ubuntu window open until this agent has finished')
+      : '';
     if(j.pending){
       spmDraftRestored=false;
       const adjusted=j.name_substituted
         ? ' · identity changed from '+(j.requested_name||'?') : '';
-      toast(j.name_substituted?'▸ LAUNCHING · NAME CHANGED':'▸ LAUNCHING',
-        '> '+(j.child_name||'')+adjusted+' :: registered · waiting for the REPL');
+      toast(wslWarning?'▸ LAUNCHING · WSL NOT KEPT':j.name_substituted?'▸ LAUNCHING · NAME CHANGED':'▸ LAUNCHING',
+        '> '+(j.child_name||'')+adjusted+' :: registered · waiting for the REPL'+wslWarning,
+        !!wslWarning,wslWarning?10000:undefined);
       updateSpawnButton();
       closeSpawnModal();
-      watchSpawnLaunch(j.child_name,payload.dir,spawnWatchLimitMs(j));
+      watchSpawnLaunch(j.child_name,payload.dir,spawnWatchLimitMs(j),wslWarning);
       return;
     }
     clearSpawnTaskDraft(payload.dir);
@@ -39267,9 +39469,10 @@ async function submitSpawn(){
     const adjusted=j.name_substituted
       ? ' · identity changed from '+(j.requested_name||'?') : '';
     setSpawnStat('▸ SPAWNED '+(j.child_name||'')+adjusted+
-      (j.worktree?' · worktree exp/'+j.child_name:''),'ok');
-    toast(j.name_substituted?'▸ SPAWNED · NAME CHANGED':'▸ SPAWNED',
-      '> '+(j.child_name||'')+adjusted+' :: tmux session opening');
+      (j.worktree?' · worktree exp/'+j.child_name:'')+wslWarning,wslWarning?'err':'ok');
+    toast(wslWarning?'▸ SPAWNED · WSL NOT KEPT':j.name_substituted?'▸ SPAWNED · NAME CHANGED':'▸ SPAWNED',
+      '> '+(j.child_name||'')+adjusted+' :: tmux session opening'+wslWarning,
+      !!wslWarning,wslWarning?10000:undefined);
     // 1.2s 余韻を見せてから自動クローズ
     setTimeout(()=>{
       updateSpawnButton();

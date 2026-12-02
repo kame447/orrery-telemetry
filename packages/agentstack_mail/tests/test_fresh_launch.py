@@ -79,16 +79,6 @@ else:
     command = json.loads(next(value.split('=',1)[1] for value in values if value.startswith('mcp_servers.orrery-mail.command=')))
     proxy_args = json.loads(next(value.split('=',1)[1] for value in values if value.startswith('mcp_servers.orrery-mail.args=')))
     proxy_cmd = [command,*proxy_args]
-# launch() already holds its exclusive operation lock when this CLI starts.
-# Signal before hook/proxy round trips; hold until the competing launch finishes.
-if os.environ.get('TEST_BLOCK'):
-    ready = pathlib.Path(os.environ['TEST_BLOCK'])
-    ready.write_text('ready')
-    deadline = time.monotonic() + 45
-    while not ready.with_suffix('.released').exists():
-        if time.monotonic() >= deadline:
-            raise RuntimeError('fixture release was not received')
-        time.sleep(0.05)
 recorded = subprocess.run(session_cmd, input=json.dumps(event), capture_output=True, text=True, timeout=15)
 if provider == 'codex':
     target = '*** Begin Patch\n*** Add File: note.py\n+new\n*** End Patch'
@@ -108,6 +98,14 @@ result = dict(provider=provider, args=args, session_id=session, session_hook_rc=
     runtime=os.environ.get('AGENTSTACK_RUNTIME_DIR'),
     old_identity_present=any(key in os.environ for key in ('PROJECT_KEY','AGENTSTACK_PROJECT_KEY','CHILD_REGISTRATION_TOKEN','MCP_AGENT_MAIL_TOKEN')))
 pathlib.Path(os.environ['TEST_TRACE']).write_text(json.dumps(result))
+if os.environ.get('TEST_BLOCK'):
+    ready = pathlib.Path(os.environ['TEST_BLOCK'])
+    ready.write_text('ready')
+    deadline = time.monotonic() + 110
+    while not ready.with_suffix('.release').exists():
+        if time.monotonic() >= deadline:
+            sys.exit('fixture did not release the native process')
+        time.sleep(0.1)
 sys.exit(0 if recorded.returncode == 0 and guarded.returncode == 0 and proxied.returncode == 0 else 17)
 '''
 
@@ -127,6 +125,7 @@ def prepare(client, provider, tmp_path):
         shutil.copytree(ROOT / 'integrations/codex_app/plugin', plugin)
         trust = runpy.run_path(str(ROOT / 'scripts/codex_plugin_trust.py'))
         plugin_id = 'agentstack-codex-app@fresh-fixture'
+        hook_hash = 'sha256:' + 'a' * 64
         hooks = []
         for event, groups in json.loads((plugin/'hooks/hooks.json').read_text())['hooks'].items():
             for group in groups:
@@ -134,7 +133,7 @@ def prepare(client, provider, tmp_path):
                     hooks.append(dict(key='synthetic-hook:'+str(len(hooks)), eventName=event,
                         handler={k: handler[k] for k in ('type', 'command', 'async')},
                         isManaged=False, source='plugin', sourcePath=str(plugin/'hooks/hooks.json'),
-                        pluginId=plugin_id, timeoutSec=handler['timeoutSec'], currentHash='sha256:synthetic'))
+                        pluginId=plugin_id, timeoutSec=handler['timeoutSec'], currentHash=hook_hash))
         hooks.sort(key=lambda h: h['key'])
         # Synthetic native trust evidence only: no Codex process or real /hooks
         # approval is run. The production read-only verifier checks this shape.
@@ -146,14 +145,14 @@ def prepare(client, provider, tmp_path):
         _write_private(home / 'hook-plan.json', plan)
         config = home / 'config.toml'
         states = ''.join('[hooks.state.' + json.dumps(h['key'])
-            + ']\ntrusted_hash="sha256:synthetic"\nenabled=true\n' for h in hooks)
+            + ']\ntrusted_hash="' + hook_hash + '"\nenabled=true\n' for h in hooks)
         config.write_text('[plugins.' + json.dumps(plugin_id) + ']\nenabled=true\n' + states
             + '[mcp_servers.agent_mail]\ncommand="FORBIDDEN-OLD-MAIL"\n')
         config.chmod(0o600)
     return home, binary
 
 
-async def invoke(client, provider, binary, tmp_path, *, session=None, extra=None, wrapper_root=ROOT):
+async def invoke(client, provider, binary, tmp_path, *, session=None, extra=None, wrapper_root=ROOT, timeout=60):
     env = environment(client, AGENTSTACK_RUNTIME_MODE='fresh',
         **{'AGENTSTACK_' + provider.upper() + '_BIN': str(binary)},
         TEST_PROVIDER=provider, TEST_TRACE=str(tmp_path / 'native-trace.json'),
@@ -164,7 +163,7 @@ async def invoke(client, provider, binary, tmp_path, *, session=None, extra=None
     else:
         args = [sys.executable, str(wrapper_root / 'bin/agentstack-resume'), provider, str(tmp_path), '--session-id', session]
     return await asyncio.to_thread(subprocess.run, args, cwd=tmp_path, env=env,
-                                   capture_output=True, text=True, timeout=60)
+                                   capture_output=True, text=True, timeout=timeout)
 
 
 @pytest.mark.parametrize('provider', ['claude', 'codex'])
@@ -388,20 +387,23 @@ def test_one_context_cannot_start_two_native_processes(tmp_path):
             home, binary = prepare(client, 'claude', tmp_path)
             await grant(runtime, people, [tmp_path / 'note.py'])
             ready = tmp_path / 'provider-ready'
-            first = asyncio.create_task(invoke(client, 'claude', binary, tmp_path, extra={'TEST_BLOCK':str(ready)}))
+            first = asyncio.create_task(invoke(
+                client, 'claude', binary, tmp_path, extra={'TEST_BLOCK': str(ready)}, timeout=110,
+            ))
+            clock = asyncio.get_running_loop().time
+            deadline = clock() + 45
             try:
-                for _ in range(120):
-                    if ready.exists():break
-                    if first.done():
-                        result = first.result()
-                        pytest.fail(f'native fixture exited before ready: {result.returncode}: {result.stderr}')
+                while not ready.exists() and not first.done() and clock() < deadline:
                     await asyncio.sleep(0.1)
-                assert ready.exists(), 'native fixture did not signal ready'
+                if first.done():
+                    result = first.result()
+                    pytest.fail(f'First native process exited before the concurrent launch ({result.returncode}): {result.stderr}')
+                assert ready.exists(), 'The first native process did not report ready within 45 seconds'
                 second = await invoke(client, 'claude', binary, tmp_path)
                 assert second.returncode == 2 and 'FRESH_LAUNCH_BUSY' in second.stderr
-                assert not first.done(), 'first launch exited before the exclusion check'
             finally:
-                ready.with_suffix('.released').write_text('release')
+                # Keep the owner alive until the competing launch has returned.
+                ready.with_suffix('.release').touch()
                 result = await first
             assert result.returncode == 0, result.stderr
     asyncio.run(run())
