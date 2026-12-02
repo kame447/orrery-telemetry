@@ -8,10 +8,15 @@ from scripts import ci_test_scope
 
 
 ADAPTER = b"dashboard/quotas/codex.py"
+PANE_FIXTURE = b"tests/fixtures/pane-frames/dsh-running-80/case.json"
+PANE_FRAGMENT = b"changelog.d/000200-pane-replay.md"
 
 
 def record(path, status=b"M", old=b"100644", new=b"100644"):
     return b":" + old + b" " + new + b" 0000000 abcd123 " + status + b"\0" + path + b"\0"
+
+
+ADDED_FRAGMENT = record(PANE_FRAGMENT, b"A", b"000000")
 
 
 @pytest.mark.parametrize(("diff", "scope"), [
@@ -36,7 +41,24 @@ def record(path, status=b"M", old=b"100644", new=b"100644"):
     (record(b"packages/agentstack_mail/src/agentstack_mail/storage.py"), "all"),
     (record(b"tests/conftest.py"), "all"),
     (record(b".github/workflows/tests.yml"), "all"),
+    (record(b"packages/agentstack_mail/pyproject.toml"), "all"),
     (record(b"skills/setup/SKILL.md"), "all"),
+    (record(PANE_FIXTURE), "pane"),
+    (record(PANE_FIXTURE) + ADDED_FRAGMENT, "pane"),
+    (record(PANE_FIXTURE) + record(PANE_FRAGMENT), "all"),
+    (record(PANE_FIXTURE) + ADDED_FRAGMENT + record(b"changelog.d/000201-second.md", b"A", b"000000"), "all"),
+    (record(PANE_FIXTURE) + record(b"changelog.d/200-short.md", b"A", b"000000"), "all"),
+    (record(PANE_FIXTURE) + ADDED_FRAGMENT + record(b"README.md"), "all"),
+    (record(PANE_FIXTURE) + record(b"tests/test_pane_frame_replay.py"), "all"),
+    (ADDED_FRAGMENT + record(b"tests/test_terminal_exit_guard.py"), "all"),
+    (record(PANE_FIXTURE) + record(b"README.md"), "all"),
+    (record(PANE_FIXTURE) + record(ADAPTER), "all"),
+    (record(PANE_FIXTURE) + record(b"bin/lib/pane_submission.py"), "all"),
+    (record(b"tests/fixtures/pane-frames/README.md"), "all"),
+    (record(b"scripts/pane_frame_redact.py"), "all"),
+    (record(PANE_FIXTURE, b"A", b"000000"), "all"),
+    (record(PANE_FIXTURE, b"D", new=b"000000"), "all"),
+    (record(PANE_FIXTURE, b"T", new=b"120000"), "all"),
     (record(ADAPTER, b"D", new=b"000000") + record(b"dashboard/other.py", b"A", b"000000"), "all"),
     (record(ADAPTER, b"T", new=b"120000"), "all"),
     (record(ADAPTER + b"\nother.py"), "all"),
@@ -85,6 +107,11 @@ def test_missing_test_paths_make_the_plan_full(tmp_path, monkeypatch):
     scope, reason = ci_test_scope.planned_scope("a" * 40, "b" * 40, tmp_path)
     assert scope == "all"
     assert "unavailable" in reason
+
+
+def test_missing_pane_replay_tests_make_the_plan_full(tmp_path, monkeypatch):
+    monkeypatch.setattr(ci_test_scope, "pull_request_scope", lambda *_: ("pane", "known area"))
+    assert ci_test_scope.planned_scope("a" * 40, "b" * 40, tmp_path)[0] == "all"
 
 
 @pytest.mark.parametrize("operation", ["modify", "rename", "delete"])

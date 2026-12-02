@@ -1,0 +1,42 @@
+name: Mail update Linux canary
+
+on:
+  pull_request:
+    types: [opened]
+    branches: [sync/full-upstream-align-20261129]
+
+permissions:
+  contents: read
+
+jobs:
+  mail-update:
+    if: >-
+      github.repository == 'kame447/orrery-telemetry' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'ci/selected-linux-scope-20261202' &&
+      github.event.pull_request.draft
+    name: Mail update rehearsal (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install system test dependencies
+        run: sudo apt-get update && sudo apt-get install -y tmux lsof
+      - name: Install test dependencies in a private interpreter
+        run: |
+          python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
+          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout uv -e ./packages/agentstack_mail
+          echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Run the Mail update module
+        env:
+          PYTHONPATH: .:packages/agentstack_mail/src
+        run: |
+          set -euo pipefail
+          git_local_vars=$(git rev-parse --local-env-vars)
+          while IFS= read -r name; do unset "$name"; done <<< "$git_local_vars"
+          python3 -m pytest -q -ra --durations=0 --durations-min=0 tests/test_install_mail_update.py
