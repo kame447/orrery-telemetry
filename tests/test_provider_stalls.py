@@ -363,7 +363,11 @@ def test_sampler_uses_shared_capture_and_session_parent(monkeypatch):
     from dashboard import server
     session = dict(created=101, session_id="$1", pane_pid=17)
     monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": session})
-    monkeypatch.setattr(server, "agentmail_state", lambda **_: ({"ChildCurie": {"program": "codex"}}, {}))
+    def agentmail_state(*, instruction_names):
+        assert instruction_names == ()
+        return {"ChildCurie": {"program": "codex"}}, {}
+
+    monkeypatch.setattr(server, "agentmail_state", agentmail_state)
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: {})
     monkeypatch.setattr(server, "_tmux_row_state", lambda *a: ("codex", "agent", True, None))
     monkeypatch.setattr(server, "_codex_registration", lambda name: dict(agent_id=2, project_key="/project"))

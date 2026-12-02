@@ -218,7 +218,9 @@ pid が生きていることは正常な起動中の証明ではないので、�
 port がまだ閉じていれば **待たずに**そう報告して lock を手放します
 （sweep が lifecycle lock を長く握ると、operator の `stop` が
 「another lifecycle action is active」で拒否されるため）。port が開いて
-いれば health grace だけ待ちます。runner が exit した場合だけ pidfile を
+いれば health grace だけ待ちます。稼働中の legacy runner で `start` または
+`status` が health 失敗を報告するときは、最後の probe の結果
+（`timeout` や `HTTP 503` など）を添えます。runner が exit した場合だけ pidfile を
 消し、そう報告します。launchd が server を直接 supervise する経路では
 controller は runner を kill しないので、この変更の対象外です（health の
 待ちは同じ deadline を使います）。
@@ -336,8 +338,10 @@ timestamp を除外します。
 ## Archive commit の latency と startup 時の修復
 
 archive を書く tool は、返る前に SQLite を確実に更新し、audit file を
-書き込みます。それら file の Git commit は既定で非同期に queue される
-ため、Git history の構築は request の latency には含まれません。
+書き込みます。それら file の Git commit は既定で非同期に queue されます。
+queue が上限の100件に達すると、超過分をメモリに保持し、同じワーカーが
+投入順に処理します。非同期モードでは投入後に応答を返し、要求が Git の
+処理能力を上回る間はメモリ上の超過分が増えることがあります。
 `AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC=false` を設定すると旧来の同期的な
 挙動に戻せます。この kill switch は、deployment で queue や commit の
 失敗が観測された場合に備えて残してあります。
