@@ -27,6 +27,9 @@ def test_git_fixture_does_not_change_the_callers_repository(tmp_path, monkeypatc
     hook = hooks / "commit-msg"
     hook.write_text('#!/bin/sh\nprintf "ran\\n" >> "$HOME/hook-ran"\nexit 1\n')
     hook.chmod(0o755)
+    ignore = home / ".config/git/ignore"
+    ignore.parent.mkdir(parents=True)
+    ignore.write_text("/changelog.d/\n")
 
     def home_files():
         return {path.relative_to(home): path.read_bytes() if path.is_file() else None
@@ -41,7 +44,7 @@ def test_git_fixture_does_not_change_the_callers_repository(tmp_path, monkeypatc
     with monkeypatch.context() as isolated:
         for name, value in home_env.items():
             isolated.setenv(name, value)
-        isolate_git_environment(isolated)
+        isolate_git_environment(isolated, tmp_path / "fixture-home")
         fixture_env = dict(os.environ)
 
     def git(*args):
