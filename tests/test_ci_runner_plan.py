@@ -35,7 +35,7 @@ def portable_job():
 
 @pytest.mark.parametrize(("event", "versions"), [
     ("pull_request", ("3.12",)),
-    ("push", ("3.11", "3.12", "3.14")),
+    ("push", ("3.12",)),
     ("schedule", ("3.11", "3.12", "3.14")),
     ("workflow_dispatch", ("3.11", "3.12", "3.14")),
 ])
@@ -160,7 +160,8 @@ def test_pane_cases_are_disjoint_from_the_macos_shards():
     assert "runs-on: macos-latest" in macos
     for platform in (pane, macos):
         assert "scripts.ci_test_scope --pane-replay-tests" in platform
-        assert "'[\"3.12\"]' || '[\"3.11\", \"3.12\", \"3.14\"]'" in platform
+        assert "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" in platform
+        assert '\'["3.11", "3.12", "3.14"]\' || \'["3.12"]\'' in platform
     assert 'pytest -q "${test_paths[@]}"' in pane
     assert 'replay_args+=("--ignore=$file")' in macos
     assert '${replay_args[@]}' in macos
@@ -183,3 +184,26 @@ def test_master_pane_selection_requires_opt_in_and_exact_merge_evidence():
     assert "fetch-depth: 0" in gate
     assert "if: env.SCOPE == 'pane'" in gate
     assert gate.index(guard) < gate.index("Verify the selected jobs ran and passed")
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+@pytest.mark.parametrize("version", ["3.11", "3.12", "3.14"])
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped"])
+def test_daily_manual_compatibility_cannot_pass_if_one_version_fails(event, version, conclusion):
+    jobs = [portable_job(), *(make_job(v) for v in ci_runner_plan.FULL_PYTHONS for make_job in (pane_job, mac_job))]
+    failed = next(j for j in jobs if j["name"] == f"tests (python {version})")
+    failed["conclusion"] = conclusion
+    with pytest.raises(ValueError, match="Required shard"):
+        ci_runner_plan.verify("all", "false", event, False, FULL, jobs)
+
+
+def test_unknown_event_does_not_get_reduced_coverage():
+    with pytest.raises(ValueError, match="Unknown CI event"):
+        ci_runner_plan.verify("all", "false", "unexpected", False, FULL, [])
+
+
+def test_daily_and_manual_full_compatibility_remain_scheduled():
+    workflow = WORKFLOW.read_text()
+    assert "cron: '17 18 * * *'" in workflow
+    assert "workflow_dispatch:" in workflow
+    assert workflow.count("(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')") == 2

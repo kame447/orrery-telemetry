@@ -7,7 +7,7 @@ on:
     branches: [master]
   pull_request:
   schedule:
-    - cron: '23 3 * * 1'
+    - cron: '17 18 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -116,7 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.11", "3.12", "3.14"]') }}
+        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["3.11", "3.12", "3.14"]' || '["3.12"]') }}
     name: pane frame replay (Ubuntu, Python ${{ matrix.python-version }})
     steps:
       - uses: actions/checkout@v4
@@ -242,8 +242,8 @@ jobs:
         # 下限は誰も踏まないし、新しい Python が出た日に上限が黙って動く。
         # 3.10 は 2026-09-04 に対応から外した（import は通るが mail のテストが 38 件落ちる）。
         # macOS の job は同時に 5 つまでで、1 本に約 1 時間かかる。PR ごとに 3 本回すと
-        # 待ちが数時間になるので、PR では 3.12 だけ回し、両端の 3.11 と 3.14 は master で回す。
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.11", "3.12", "3.14"]') }}
+        # PR と master push は 3.12 のみ。3.11・3.14 は日次と手動の全件検証で必ず回す。
+        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["3.11", "3.12", "3.14"]' || '["3.12"]') }}
     name: tests (python ${{ matrix.python-version }})
     steps:
       - uses: actions/checkout@v4
