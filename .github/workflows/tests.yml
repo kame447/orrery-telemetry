@@ -6,10 +6,16 @@ on:
   push:
     branches: [master]
   pull_request:
+  schedule:
+    - cron: '17 18 * * *' # 03:17 JST
+  workflow_dispatch:
 
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  group: >-
+    ${{ format('{0}-{1}-{2}-{3}-{4}-{5}', github.workflow, github.event_name, github.ref, github.sha,
+      github.event.pull_request.base.sha || github.event.before || 'full-history',
+      github.event_name == 'schedule' && github.run_id || 'same-request') }}
+  cancel-in-progress: false
 
 jobs:
   secret-service-linux:
@@ -86,6 +92,45 @@ jobs:
           # -s keeps the measured delivery latencies in the log.
           PYTHONPATH=. python -m pytest -q -s tests/test_mail_watcher_recovery_scan.py tests/test_notify_importance_filter.py
 
+  portable-full-linux:
+    runs-on: ubuntu-latest
+    name: portable full cases (Ubuntu, Python 3.12)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.3.0"
+      - name: Install system test dependencies
+        run: sudo apt-get update && sudo apt-get install -y tmux lsof fswatch
+      - name: Install test tools into a private interpreter
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
+          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist uv -e ./packages/agentstack_mail
+          echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Run the migrated full cases
+        env:
+          PYTHONPATH: .:packages/agentstack_mail/src
+        run: |
+          set -euo pipefail
+          files=$(python3 -m scripts.ci_linux_test_plan files)
+          mapfile -t test_paths <<< "$files"
+          python3 -m pytest -q -n 3 --dist loadfile -p scripts.ci_linux_test_plan \
+            --ci-linux-lane=ubuntu --ci-linux-evidence="$RUNNER_TEMP/ubuntu.json" "${test_paths[@]}"
+      - name: Upload Linux split case evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-split-evidence-ubuntu
+          path: ${{ runner.temp }}/ubuntu.json
+          if-no-files-found: error
+          overwrite: true
+
+
   tests:
     # 対応 OS は macOS（README「対応環境」）。ubuntu で回すと launchd / launchctl /
     # mailctl の rehearsal が環境不在で落ち、対応外の失敗と本物の回帰が混ざる。
@@ -98,8 +143,8 @@ jobs:
         # 下限は誰も踏まないし、新しい Python が出た日に上限が黙って動く。
         # 3.10 は 2026-09-04 に対応から外した（import は通るが mail のテストが 38 件落ちる）。
         # macOS の job は同時に 5 つまでで、1 本に約 1 時間かかる。PR ごとに 3 本回すと
-        # 待ちが数時間になるので、PR では 3.12 だけ回し、両端の 3.11 と 3.14 は master で回す。
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.11", "3.12", "3.14"]') }}
+        # PR と master push は 3.12。3.11・3.14 は日次と手動で全件検証する。
+        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["3.11", "3.12", "3.14"]' || '["3.12"]') }}
     name: tests (python ${{ matrix.python-version }})
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +186,9 @@ jobs:
       # `tests/` だけを指定していた間、integrations/codex_app/tests/ の 111 件は
       # 一度も CI で実行されていなかった。テストの置き場所が増えるたびに黙って
       # 対象から外れるので、ディレクトリは明示して数を数えられるようにする。
-      - name: Run tests (pytest — `python3 file.py` 直実行は pytest 形式のテストを 0 件実行で緑にしてしまう)
+      - name: Run full tests
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           set -euo pipefail
           # tests/windows/ is the community Windows lane; its conftest already skips collection off win32,
@@ -149,7 +196,11 @@ jobs:
           # -n auto: the suite is a long tail of process-spawning rehearsals (12 min serial on
           # this runner); --dist loadfile keeps one file's tests on one worker, since files
           # share fixtures and fake homes.
-          PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile tests/ --ignore=tests/windows integrations/ packages/agentstack_mail/tests/
+          set --
+          if [[ "$PYTHON_VERSION" == 3.12 ]]; then
+            set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-linux-evidence="$RUNNER_TEMP/macos.json"
+          fi
+          PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile "$@" tests/ --ignore=tests/windows integrations/ packages/agentstack_mail/tests/
       - name: Build and inspect agentstack-mail distribution
         run: |
           set -euo pipefail
@@ -158,3 +209,44 @@ jobs:
           python3 packages/agentstack_mail/tests/verify_artifact.py /tmp/agentstack-mail-dist/agentstack_mail-0.0.0.tar.gz
           python3 -m pip install --force-reinstall --no-deps /tmp/agentstack-mail-dist/agentstack_mail-0.0.0-py3-none-any.whl
           python3 packages/agentstack_mail/tests/verify_installed_contract.py
+
+      - name: Upload Linux split case evidence
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-split-evidence-macos
+          path: ${{ runner.temp }}/macos.json
+          if-no-files-found: error
+          overwrite: true
+
+  test-plan:
+    name: selected tests passed
+    needs: [tests, portable-full-linux, secret-service-linux, portable-startup, watcher-linux]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    env:
+      MACOS: ${{ needs.tests.result }}
+      PORTABLE: ${{ needs.portable-full-linux.result }}
+      SECRET: ${{ needs.secret-service-linux.result }}
+      WINDOWS: ${{ needs.portable-startup.result }}
+      WATCHER: ${{ needs.watcher-linux.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify every expected CI lane
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            | python3 -m scripts.ci_runner_plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-split-evidence-*
+          path: ${{ runner.temp }}/linux-split-evidence
+          merge-multiple: true
+      - name: Verify portable case coverage
+        run: python3 -m scripts.ci_linux_test_plan verify "$RUNNER_TEMP/linux-split-evidence"

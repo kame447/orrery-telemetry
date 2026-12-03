@@ -27,10 +27,13 @@ note that `tests/conftest.py` strips `AGENTSTACK_*` from the environment for
 the whole session, so a shell started by an installed stack runs the suite
 the way CI does.
 
-GitHub runs only a few macOS jobs at a time, and one full run takes about an
-hour there. So CI runs the macOS suite on Python 3.12 for a PR, and on 3.11,
-3.12 and 3.14 after each merge to master. A failure that only 3.11 or 3.14
-shows appears on master; fix it in a new PR.
+GitHub runs only a few macOS jobs at a time. PR and master push CI run
+the Python 3.12 full test plan, including a measured Linux partition with
+exact case evidence and the remaining macOS tests. New or unlisted cases
+stay on macOS. The daily run at 18:17 UTC and manual release checks retain
+all three macOS Python versions (3.11, 3.12 and 3.14); the 3.11 and 3.14
+suites stay complete on macOS. The selected tests passed gate checks every
+required version and the exact Linux/macOS case evidence.
 
 Caveats learned by measurement:
 
