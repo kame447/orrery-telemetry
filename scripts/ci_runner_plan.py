@@ -20,6 +20,8 @@ FULL_LANES = ("MACOS", "WINDOWS", "SECRET", "WATCHER")
 
 
 def verify(scope, shadow, event, pane_eligible, results, jobs):
+    if event not in {"pull_request", "push", "schedule", "workflow_dispatch"}:
+        raise ValueError(f"Unknown CI event: {event!r}")
     is_pr = event == "pull_request"
     if scope not in {"all", "docs", "pane", *MACOS_TESTS}:
         raise ValueError(f"Unknown test scope: {scope!r}")
@@ -35,7 +37,7 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
     if results != expected_results:
         raise ValueError(f"Expected lane results {expected_results}, got {results}")
 
-    versions = ("3.12",) if is_pr else FULL_PYTHONS
+    versions = FULL_PYTHONS if event in {"schedule", "workflow_dispatch"} else ("3.12",)
     expected_jobs = {f"pane frame replay (Ubuntu, Python {version})": (PANE_TEST_STEP,)
                      for version in versions}
     if scope in {"docs", "pane"}:

@@ -52,13 +52,15 @@ renames or deletions, changed file types, runtime instructions, shared code,
 and unavailable or ambiguous diffs or test paths. Changes under `docs/` also
 run the full workflow because contract and anchor tests read these files.
 The `selected tests passed` check reports whether each planned job passed.
-It verifies the test steps for each expected Python version. PRs use Python
-3.12. Pushes to master, the weekly run, and manual dispatch run all suites on
-the existing platforms, with Python 3.11, 3.12 and 3.14 for the macOS and
-Ubuntu pane replay matrices.
+It verifies the test steps for each expected Python version. PRs and pushes
+to master use Python 3.12 for the macOS and Ubuntu pane replay matrices.
+The daily run at 18:17 UTC and manual dispatch retain all three versions
+(3.11, 3.12 and 3.14). Pushes to master, scheduled runs and manual dispatch
+run the full test plan; release acceptance requires the full compatibility run.
 
 The four pane replay test files run on Ubuntu. Same-repository PRs in
-`kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129` run
+`kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129`,
+or targeting master after `ORRERY_CI_PANE_SELECTED=on` is set, run
 pane replay and the Ubuntu publication and release checks when the PR only
 modifies existing `case.json` or `frame.ansi` pane replay fixtures. It may
 also add one numbered release fragment. Changes to Python test code, runtime
