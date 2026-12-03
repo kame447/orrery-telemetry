@@ -1704,8 +1704,11 @@ def prompt_text(spec: dict, provider: str, standalone: bool = False) -> str:
                 "or call locator()/route(). If a call fails, stop; do not switch to Chrome, "
                 "another profile, or a new space. For login/CAPTCHA/2FA call task.handOff() and stop.")
     elif mode:
-        head += " The Browser setting is " + {"temporary": "Temporary Chrome.",
+        head += " The Browser setting is " + {"temporary": "Temporary browser (isolated Chrome or Brave).",
                                               "brave": "My Brave.", "personal": "My Chrome."}[mode]
+        if mode == "temporary":
+            head += (' Use only the registered chrome-devtools MCP for this temporary browser. '
+                     'Do not switch to a personal browser profile if the temporary browser is unavailable.')
         if mode == "brave":
             head += (' Use only the registered chrome-devtools MCP. If Brave requests remote debugging '
                      'approval, wait for the operator. Do not enable debugging, switch browsers or '

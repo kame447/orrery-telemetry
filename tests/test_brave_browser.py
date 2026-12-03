@@ -149,3 +149,13 @@ def test_permission_card_brave_display_cache_does_not_authorize_launch(monkeypat
         assert len(calls) == 2
     finally:
         server._reset_personal_browser_cache()
+
+
+def test_temporary_browser_prompt_preserves_isolation_with_brave_fallback(mac_brave):
+    spec = child_tools.normalize(tools={"browser_mode": "temporary"})
+    for provider in ("claude", "codex", "dsh", "hermes", "antigravity"):
+        prompt = child_tools.prompt_text(spec, provider)
+        assert "Temporary browser (isolated Chrome or Brave)" in prompt
+        assert "registered chrome-devtools MCP" in prompt
+        assert "Do not switch to a personal browser profile" in prompt
+        assert "My Brave" not in prompt
