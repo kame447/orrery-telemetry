@@ -184,6 +184,46 @@ jobs:
           # -s keeps the measured delivery latencies in the log.
           PYTHONPATH=. python -m pytest -q -s tests/test_mail_watcher_recovery_scan.py tests/test_notify_importance_filter.py
 
+  portable-full-linux:
+    needs: docs
+    if: ${{ !cancelled() && needs.docs.outputs.scope == 'all' }}
+    runs-on: ubuntu-latest
+    name: portable full cases (Ubuntu, Python 3.12)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.3.0"
+      - name: Install system test dependencies
+        run: sudo apt-get update && sudo apt-get install -y tmux lsof fswatch
+      - name: Install test tools into a private interpreter
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
+          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist uv -e ./packages/agentstack_mail
+          echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Run the migrated full cases
+        env:
+          PYTHONPATH: .:packages/agentstack_mail/src
+        run: |
+          set -euo pipefail
+          files=$(python3 -m scripts.ci_linux_test_plan files)
+          mapfile -t test_paths <<< "$files"
+          python3 -m pytest -q -n 3 --dist loadfile -p scripts.ci_linux_test_plan \
+            --ci-linux-lane=ubuntu --ci-linux-evidence="$RUNNER_TEMP/ubuntu.json" "${test_paths[@]}"
+      - name: Upload Linux split case evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-split-evidence-ubuntu
+          path: ${{ runner.temp }}/ubuntu.json
+          if-no-files-found: error
+          overwrite: true
+
   tests:
     needs: docs
     if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
@@ -252,6 +292,9 @@ jobs:
       - name: Run full tests
         id: full
         if: ${{ !cancelled() && steps.test-tools.outcome == 'success' }}
+        env:
+          TEST_SCOPE: ${{ needs.docs.outputs.scope }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           set -euo pipefail
           # tests/windows/ is the community Windows lane; its conftest already skips collection off win32,
@@ -260,10 +303,14 @@ jobs:
           files=$(python -m scripts.ci_test_scope --pane-replay-tests)
           replay_args=()
           while IFS= read -r file; do replay_args+=("--ignore=$file"); done <<< "$files"
+          set --
+          if [[ "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 ]]; then
+            set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-linux-evidence="$RUNNER_TEMP/macos.json"
+          fi
           # -n auto: the suite is a long tail of process-spawning rehearsals (12 min serial on
           # this runner); --dist loadfile keeps one file's tests on one worker, since files
           # share fixtures and fake homes.
-          PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile \
+          PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile "$@" \
             --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
             tests/ --ignore=tests/windows "${replay_args[@]}" integrations/ packages/agentstack_mail/tests/
       - name: Compare selected and full pytest reports
@@ -280,10 +327,18 @@ jobs:
           python3 packages/agentstack_mail/tests/verify_artifact.py /tmp/agentstack-mail-dist/agentstack_mail-0.0.0.tar.gz
           python3 -m pip install --force-reinstall --no-deps /tmp/agentstack-mail-dist/agentstack_mail-0.0.0-py3-none-any.whl
           python3 packages/agentstack_mail/tests/verify_installed_contract.py
+      - name: Upload Linux split case evidence
+        if: ${{ needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-split-evidence-macos
+          path: ${{ runner.temp }}/macos.json
+          if-no-files-found: error
+          overwrite: true
 
   test-plan:
     name: selected tests passed
-    needs: [docs, secret-service-linux, pane-frame-replay, portable-startup, watcher-linux, tests]
+    needs: [docs, secret-service-linux, pane-frame-replay, portable-startup, watcher-linux, portable-full-linux, tests]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
@@ -298,6 +353,7 @@ jobs:
       SECRET: ${{ needs.secret-service-linux.result }}
       PANE: ${{ needs.pane-frame-replay.result }}
       WATCHER: ${{ needs.watcher-linux.result }}
+      PORTABLE: ${{ needs.portable-full-linux.result }}
     steps:
       - uses: actions/checkout@v4
       - name: Verify the selected jobs ran and passed
@@ -308,3 +364,16 @@ jobs:
           set -euo pipefail
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
             | python3 -m scripts.ci_runner_plan | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Download Linux split case evidence
+        if: env.SCOPE == 'all'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-split-evidence-*
+          path: ${{ runner.temp }}/linux-split-evidence
+          merge-multiple: true
+      - name: Verify full cases ran once on the assigned OS
+        if: env.SCOPE == 'all'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m scripts.ci_linux_test_plan verify "$RUNNER_TEMP/linux-split-evidence" | tee -a "$GITHUB_STEP_SUMMARY"

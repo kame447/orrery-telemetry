@@ -8,7 +8,8 @@ from scripts import ci_runner_plan, ci_test_scope
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/tests.yml"
-FULL = dict.fromkeys(("DOCS", "PANE", "MACOS", "WINDOWS", "SECRET", "WATCHER"), "success")
+FULL = dict.fromkeys(("DOCS", "PANE", "MACOS", "WINDOWS", "SECRET", "WATCHER", "PORTABLE"), "success")
+SHADOW = {**FULL, "PORTABLE": "skipped"}
 PANE = {**dict.fromkeys(FULL, "skipped"), "DOCS": "success", "PANE": "success"}
 
 
@@ -21,8 +22,15 @@ def pane_job(version):
     return job(f"pane frame replay (Ubuntu, Python {version})", ci_runner_plan.PANE_TEST_STEP)
 
 
-def mac_job(version):
-    return job(f"tests (python {version})", ci_runner_plan.MACOS_TEST_STEP, ci_runner_plan.MACOS_BUILD_STEP)
+def mac_job(version, *, split=True):
+    steps = [ci_runner_plan.MACOS_TEST_STEP, ci_runner_plan.MACOS_BUILD_STEP]
+    if split and version == "3.12":
+        steps.append(ci_runner_plan.SPLIT_EVIDENCE_STEP)
+    return job(f"tests (python {version})", *steps)
+
+
+def portable_job():
+    return job(ci_runner_plan.PORTABLE_JOB, ci_runner_plan.PORTABLE_TEST_STEP, ci_runner_plan.SPLIT_EVIDENCE_STEP)
 
 
 @pytest.mark.parametrize(("event", "versions"), [
@@ -32,7 +40,7 @@ def mac_job(version):
     ("workflow_dispatch", ("3.11", "3.12", "3.14")),
 ])
 def test_each_expected_python_shard_must_have_run(event, versions):
-    jobs = [make_job(version) for version in versions for make_job in (pane_job, mac_job)]
+    jobs = [portable_job(), *(make_job(version) for version in versions for make_job in (pane_job, mac_job))]
     ci_runner_plan.verify("all", "false", event, False, FULL, jobs)
     for index in range(len(jobs)):
         with pytest.raises(ValueError, match="Required shard"):
@@ -43,15 +51,30 @@ def test_each_expected_python_shard_must_have_run(event, versions):
 def test_full_gate_fails_if_a_required_lane_was_skipped(lane):
     with pytest.raises(ValueError, match="Expected lane results"):
         ci_runner_plan.verify("all", "false", "pull_request", False, {**FULL, lane: "skipped"},
-                              [pane_job("3.12"), mac_job("3.12")])
+                              [pane_job("3.12"), mac_job("3.12"), portable_job()])
+
+
+def test_successful_python312_jobs_must_upload_case_evidence():
+    with pytest.raises(ValueError, match=ci_runner_plan.SPLIT_EVIDENCE_STEP):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
+                              [pane_job("3.12"), mac_job("3.12", split=False), portable_job()])
+    with pytest.raises(ValueError, match=ci_runner_plan.SPLIT_EVIDENCE_STEP):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
+                              [pane_job("3.12"), mac_job("3.12"),
+                               job(ci_runner_plan.PORTABLE_JOB, ci_runner_plan.PORTABLE_TEST_STEP)])
 
 
 def test_shadow_still_requires_the_full_macos_step_and_build():
     jobs = [pane_job("3.12"), job("tests (python 3.12)", ci_runner_plan.MACOS_TEST_STEP)]
     with pytest.raises(ValueError, match="Required shard"):
-        ci_runner_plan.verify("quota", "true", "pull_request", True, FULL, jobs)
+        ci_runner_plan.verify("quota", "true", "pull_request", True, SHADOW, jobs)
     with pytest.raises(ValueError, match="requires shadow=true"):
-        ci_runner_plan.verify("quota", "false", "pull_request", True, FULL, jobs)
+        ci_runner_plan.verify("quota", "false", "pull_request", True, SHADOW, jobs)
+
+
+def test_installer_shadow_gate_does_not_require_the_split():
+    ci_runner_plan.verify("installer", "true", "pull_request", True, SHADOW,
+                          [pane_job("3.12"), mac_job("3.12", split=False)])
 
 
 def test_only_an_eligible_pr_can_skip_the_macos_and_windows_jobs():
@@ -87,7 +110,29 @@ def test_older_success_cannot_hide_a_failed_rerun():
     failure = job("tests (python 3.12)", attempt=2, conclusion="failure")
     with pytest.raises(ValueError, match="Required shard"):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
-                              [failure, pane_job("3.12"), mac_job("3.12")])
+                              [failure, pane_job("3.12"), mac_job("3.12"), portable_job()])
+
+
+@pytest.mark.parametrize(("scope", "version", "split"), [
+    ("all", "3.12", True),
+    ("all", "3.11", False),
+    ("all", "3.14", False),
+    ("installer", "3.12", False),
+    ("docs", "3.12", False),
+])
+def test_only_python312_full_scope_splits_macos_pytest(scope, version, split):
+    workflow = WORKFLOW.read_text()
+    macos = workflow.split("  tests:\n", 1)[1].split("  test-plan:\n", 1)[0]
+    full = macos.split("      - name: Run full tests\n", 1)[1].split("        run: |\n", 1)[1]
+    script = "\n".join(line[10:] for line in full.split("      - name:", 1)[0].splitlines())
+    stub = (
+        'python() { printf "%s\\n" tests/test_pane.py; }\n'
+        'python3() { printf "%s\\n" "$@"; }\n'
+        'TEST_SCOPE="$1" PYTHON_VERSION="$2" RUNNER_TEMP=/tmp/ci-plan-test\n'
+    )
+    arguments = subprocess.check_output(["bash", "-c", stub + script, "full", scope, version], text=True)
+    assert ("--ci-linux-lane=macos\n" in arguments) == split
+    assert "--ignore=tests/test_pane.py\n" in arguments
 
 
 @pytest.mark.parametrize(("scope", "eligible", "expected"), [
