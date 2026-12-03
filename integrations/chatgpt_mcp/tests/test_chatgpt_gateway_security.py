@@ -352,3 +352,34 @@ def test_stalled_activity_is_preserved_without_transcript_or_reason(make_gateway
     assert result["structuredContent"]["agents"][0]["activity"] == "stalled"
     assert "private-reason-marker" not in json.dumps(result)
     assert "/private/transcript-marker" not in json.dumps(result)
+
+
+def test_display_only_child_excluded_from_history(make_gateway, keys, dashboard):
+    dashboard.agents.extend([
+        {"name": "LocalChildRecord", "category": "gone", "running": False,
+         "display_only": True, "mail_linked": False, "resume_capability": "legacy_state_incomplete"},
+        {"name": "RegisteredChild", "category": "gone", "running": False,
+         "display_only": False, "mail_linked": True},
+    ])
+    config, _ = make_gateway()
+    token = keys.mint()
+    data = call(config, token, "orrery_list_agents", {"running_only": False})["structuredContent"]
+    assert data["count"] == 3
+    assert {a["name"] for a in data["agents"]} == {"WindyFermi", "IdleBohr", "RegisteredChild"}
+    assert dashboard.posts(real_only=False) == []
+
+
+def test_display_only_child_cannot_be_read_as_agent(make_gateway, keys, dashboard):
+    dashboard.agents.extend([
+        {"name": "LocalChildRecord", "category": "gone", "running": False,
+         "display_only": True, "mail_linked": False},
+        {"name": "RegisteredChild", "category": "gone", "running": False,
+         "display_only": False, "mail_linked": True},
+    ])
+    config, _ = make_gateway()
+    token = keys.mint()
+    result = call(config, token, "orrery_get_agent", {"name": "LocalChildRecord"})
+    assert result["isError"] and result["structuredContent"]["error"]["code"] == "not_found"
+    result = call(config, token, "orrery_get_agent", {"name": "RegisteredChild"})
+    assert result["structuredContent"]["agent"]["name"] == "RegisteredChild"
+    assert dashboard.posts(real_only=False) == []
