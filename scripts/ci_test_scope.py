@@ -160,6 +160,27 @@ def pull_request_scope(base: str, head: str) -> tuple[str, str]:
     return classify(diff.stdout)
 
 
+def verified_pane_merge(base: str, head: str, checkout: str) -> bool:
+    """Permit pane-only selection only for the exact, up-to-date merge tree."""
+    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head, checkout)):
+        return False
+
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(["git", *args])
+
+    try:
+        if git("rev-list", "--parents", "-n", "1", "HEAD").decode().split() != [checkout, base, head]:
+            return False
+        if subprocess.run(["git", "merge-base", "--is-ancestor", base, head]).returncode != 0:
+            return False
+        if git("rev-parse", "HEAD^{tree}") != git("rev-parse", f"{head}^{{tree}}"):
+            return False
+        changes = git("diff", "--raw", "--no-renames", "--no-ext-diff", "-z", base, checkout, "--")
+        return classify(changes)[0] == "pane" and planned_scope(base, head)[0] == "pane"
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return False
+
+
 def selected_paths(scope: str, root: Path = Path(".")) -> list[str]:
     paths = set()
     for pattern in (*SMOKE_TESTS, *MACOS_TESTS[scope]):
@@ -184,6 +205,8 @@ def planned_scope(base: str, head: str, root: Path = Path(".")) -> tuple[str, st
 
 
 def main(args: list[str]) -> int:
+    if len(args) == 4 and args[0] == "--verify-pane-merge":
+        return 0 if verified_pane_merge(*args[1:]) else 1
     if args == ["--pane-replay-tests"]:
         print("\n".join(PANE_REPLAY_TESTS))
         return 0

@@ -24,7 +24,8 @@ env:
   PANE_ELIGIBLE: >-
     ${{ github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.base.ref == 'sync/full-upstream-align-20261129' }}
+        (github.event.pull_request.base.ref == 'sync/full-upstream-align-20261129' ||
+         (github.event.pull_request.base.ref == 'master' && vars.ORRERY_CI_PANE_SELECTED == 'on')) }}
 
 jobs:
   docs:
@@ -49,6 +50,9 @@ jobs:
           scope=all
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             scope=$(python3 scripts/ci_test_scope.py "$PR_BASE" "$PR_HEAD") || scope=all
+          fi
+          if [[ "$scope" == pane && "$PANE_ELIGIBLE" == true ]]; then
+            python3 scripts/ci_test_scope.py --verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA" || scope=all
           fi
           case "$scope" in
             pane) if [[ "$PANE_ELIGIBLE" != true ]]; then scope=all; fi ;;
@@ -356,6 +360,14 @@ jobs:
       PORTABLE: ${{ needs.portable-full-linux.result }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Recheck the exact merge tree before accepting pane-only coverage
+        if: env.SCOPE == 'pane'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/ci_test_scope.py --verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"
       - name: Verify the selected jobs ran and passed
         shell: bash
         env:

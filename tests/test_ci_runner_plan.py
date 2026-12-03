@@ -167,3 +167,19 @@ def test_pane_cases_are_disjoint_from_the_macos_shards():
     pane_paths = set(ci_test_scope.PANE_REPLAY_TESTS)
     for scope in ci_test_scope.MACOS_TESTS:
         assert pane_paths.isdisjoint(ci_test_scope.selected_paths(scope, ROOT))
+
+
+def test_master_pane_selection_requires_opt_in_and_exact_merge_evidence():
+    workflow = WORKFLOW.read_text()
+    eligibility = workflow.split("  PANE_ELIGIBLE:", 1)[1].split("\njobs:", 1)[0]
+    assert "github.event_name == 'pull_request'" in eligibility
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in eligibility
+    assert "github.event.pull_request.base.ref == 'master' && vars.ORRERY_CI_PANE_SELECTED == 'on'" in eligibility
+    guard = '--verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"'
+    assert workflow.count(guard) == 2
+    classify = workflow.split("      - name: Classify pull request changes", 1)[1].split("      - uses:", 1)[0]
+    assert guard + " || scope=all" in classify
+    gate = workflow.split("  test-plan:", 1)[1]
+    assert "fetch-depth: 0" in gate
+    assert "if: env.SCOPE == 'pane'" in gate
+    assert gate.index(guard) < gate.index("Verify the selected jobs ran and passed")
