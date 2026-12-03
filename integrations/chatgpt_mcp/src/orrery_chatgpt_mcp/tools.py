@@ -468,7 +468,8 @@ class ToolRegistry:
             raise ToolError("invalid_arguments", "running_only must be boolean")
         rows = self._dash(self._dashboard.agents)
         categories = ("agent",) if running_only else ("agent", "finished", "gone", "retired")
-        agents = [project_agent(r) for r in rows if r.get("category", "agent") in categories]
+        agents = [project_agent(r) for r in rows
+                  if r.get("display_only") is not True and r.get("category", "agent") in categories]
         if running_only:
             agents = [a for a in agents if a["running"] is True]
         agents.sort(key=lambda a: (a["running"] is not True, -(a["last_active"] or 0)))
@@ -479,7 +480,7 @@ class ToolRegistry:
         name = self._name(args)
         rows = self._dash(self._dashboard.agents)
         for row in rows:
-            if row.get("name") == name:
+            if row.get("display_only") is not True and row.get("name") == name:
                 return {"agent": project_agent(row), "note": UNTRUSTED_NOTE}
         raise ToolError("not_found", f"no agent named {name}")
 
