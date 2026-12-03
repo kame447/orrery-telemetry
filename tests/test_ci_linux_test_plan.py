@@ -27,7 +27,7 @@ def evidence(tmp_path):
 
 def test_verified_split_accepts_exactly_the_measured_batch(evidence):
     ubuntu = plan.ubuntu_cases()
-    assert len(ubuntu) == 400
+    assert len(ubuntu) == 811
     assert sum(case.startswith("tests/test_install_mail_update.py::") for case in ubuntu) == 48
     assert plan.MACOS_CASES == REQUIRED_MACOS_CASES
     assert plan.MACOS_CASES.isdisjoint(ubuntu)

@@ -142,3 +142,62 @@ def test_real_git_change_records_preserve_full_fallback(tmp_path, tmp_path_facto
         path.unlink()
     head = commit(operation)
     assert ci_test_scope.pull_request_scope(base, head)[0] == ("provider" if operation == "modify" else "all")
+
+
+@pytest.mark.parametrize("case", ["exact", "fragment", "mixed", "stale-base", "wrong-tree",
+                                  "wrong-checkout", "not-merge", "missing-test", "invalid-id"])
+def test_verified_pane_merge_only_accepts_current_exact_fixture_tree(
+        tmp_path, tmp_path_factory, monkeypatch, case):
+    isolate_git_environment(monkeypatch, tmp_path_factory.mktemp("git-home"))
+    monkeypatch.chdir(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    def commit(message):
+        git("add", "-A")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "-c", "commit.gpgsign=false", "commit", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    def write(name, content):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    git("init", "-q")
+    fixture = PANE_FIXTURE.decode()
+    write(fixture, "before")
+    for path in ci_test_scope.PANE_REPLAY_TESTS:
+        write(path, "# test\n")
+    write("dashboard/server.py", "original\n")
+    base = commit("base")
+    write(fixture, "after")
+    if case == "fragment":
+        write(PANE_FRAGMENT.decode(), "fixture update\n")
+    if case == "mixed":
+        write("dashboard/server.py", "changed\n")
+    if case == "missing-test":
+        (tmp_path / ci_test_scope.PANE_REPLAY_TESTS[0]).unlink()
+    head = commit("head")
+    tree = git("rev-parse", "HEAD^{tree}")
+    if case == "stale-base":
+        git("checkout", "-q", "--detach", base)
+        write("dashboard/server.py", "base changed\n")
+        base = commit("advanced base")
+    if case == "wrong-tree":
+        write("dashboard/server.py", "unexpected merge content\n")
+        git("add", "-A")
+        tree = git("write-tree")
+    if case == "not-merge":
+        checkout = head
+    else:
+        checkout = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                       "-c", "commit.gpgsign=false", "commit-tree", tree,
+                       "-p", base, "-p", head, "-m", "merge")
+    git("checkout", "-q", "--detach", checkout)
+    if case == "wrong-checkout":
+        checkout = head
+    if case == "invalid-id":
+        base = "HEAD"
+    assert ci_test_scope.verified_pane_merge(base, head, checkout) == (case in {"exact", "fragment"})
