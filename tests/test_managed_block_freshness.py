@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 
@@ -213,6 +214,53 @@ def test_doctor_reports_the_old_block_instead_of_ok(tmp_path, install):
     assert "differs from the installed template" in result.stdout
     assert "ok: Codex AGENTS.md" not in result.stdout
     assert "doctor continued" in result.stdout  # a stale block is a warning, not a stop
+
+
+@pytest.mark.parametrize("legacy_copy", [True, False], ids=["invocation-copy", "clean-invocation"])
+def test_doctor_report_explains_claude_migration_scope(tmp_path, install, legacy_copy):
+    configured = tmp_path / "configured project"
+    invocation = tmp_path / "invocation repo"
+    configured.mkdir()
+    invocation.mkdir()
+    (install / "env.sh").write_text(
+        f"export AGENTSTACK_PROJECT_KEY={shlex.quote(str(configured))}\n", encoding="utf-8"
+    )
+    env = _env(tmp_path, install, AGENTSTACK_PROJECT_KEY="", AGENTSTACK_CLAUDE_MD_SCOPE="global",
+               AGENTSTACK_MCP_URL="http://127.0.0.1:0/mcp")
+    subprocess.run(["git", "init", "--quiet", str(invocation)], env=env, check=True, capture_output=True)
+    rendered = _run(install, "agentstack-claude-setup",
+                    {**env, "AGENTSTACK_PROJECT_KEY": str(configured)}, "--print")
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    target = tmp_path / "userhome" / ".claude" / "CLAUDE.md"
+    target.parent.mkdir(parents=True)
+    target.write_text(rendered.stdout, encoding="utf-8")
+    old = invocation / "CLAUDE.md"
+    if legacy_copy:
+        old.write_text(rendered.stdout, encoding="utf-8")
+
+    result = subprocess.run(
+        ["/bin/bash", str(ROOT / "scripts" / "doctor.sh"), "--report"],
+        cwd=invocation, env=env, capture_output=True, text=True, check=False,
+    )
+    output = result.stdout
+    target_ok = f"ok: Claude CLAUDE.md managed block in {target}"
+    legacy_warning = f"warn: Claude CLAUDE.md managed block in {old.resolve()}"
+    assert "--- copy from here ---" in output, output + result.stderr
+    assert target_ok in output
+    assert (legacy_warning in output) is legacy_copy
+    assert target.read_text(encoding="utf-8") == rendered.stdout
+    if legacy_copy:
+        assert old.read_text(encoding="utf-8") == rendered.stdout
+
+    notes = (
+        "old blocks in CLAUDE.md for the configured and legacy projects",
+        "CLAUDE.md and AGENTS.md in the invocation directory and its ancestors",
+        "Claude managed block is checked in the user configuration",
+        "worktree registration checks use the configured project key",
+    )
+    for note in notes:
+        assert note in output, note
+        assert output.index(note) < output.index(target_ok)
 
 
 def test_doctor_without_the_setup_script_says_so(tmp_path, install):
