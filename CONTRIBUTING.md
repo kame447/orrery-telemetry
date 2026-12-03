@@ -28,7 +28,8 @@ the whole session, so a shell started by an installed stack runs the suite
 the way CI does.
 
 Pull requests limited to the top-level README files, this guide, or release
-notes run the documentation, release-note and publication checks on Ubuntu.
+notes run the documentation, release-note and publication checks on Ubuntu
+along with the full workflow.
 The exact paths and test suites in
 `scripts/ci_test_scope.py` cover reviewed changes in one area at a time.
 Each area includes macOS startup and publication smoke tests and the Windows
@@ -51,15 +52,25 @@ renames or deletions, changed file types, runtime instructions, shared code,
 and unavailable or ambiguous diffs or test paths. Changes under `docs/` also
 run the full workflow because contract and anchor tests read these files.
 The `selected tests passed` check reports whether each planned job passed.
-PRs use Python 3.12. Pushes to master, the weekly run, and manual dispatch run
-all suites on the existing platforms, with Python 3.11, 3.12 and 3.14 on macOS.
+It verifies the test steps for each expected Python version. PRs use Python
+3.12. Pushes to master, the weekly run, and manual dispatch run all suites on
+the existing platforms, with Python 3.11, 3.12 and 3.14 for the macOS and
+Ubuntu pane replay matrices.
 
-During shadow verification, every PR also runs the full suite. For a scoped
-code change, the macOS runner records the selected and full pytest timings and
-the number of failures outside the selection in the workflow summary. The
-aggregate check records the results of the other platform jobs. After reviewing
-those comparisons, maintainers can set the repository Actions variable
-`ORRERY_CI_SHADOW` to `off` to use the selected scope for PRs.
+The four pane replay test files run on Ubuntu. Same-repository PRs in
+`kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129` run
+pane replay and the Ubuntu publication and release checks when the PR only
+modifies existing `case.json` or `frame.ansi` pane replay fixtures. It may
+also add one numbered release fragment. Changes to Python test code, runtime
+code, or any other file keep the full workflow. To restore full PR coverage
+for pane changes, set the workflow's `PANE_ELIGIBLE` environment value to
+`"false"` in `tests.yml`.
+
+For a scoped code change outside pane replay, the macOS runner still runs
+both selected and full pytest and records their timings and the number of
+failures outside the selection. Keep the legacy repository Actions variable
+`ORRERY_CI_SHADOW` unset. Older workflow versions can use `off` to select
+every mapped area before shadow comparisons have validated them.
 
 Caveats learned by measurement:
 
