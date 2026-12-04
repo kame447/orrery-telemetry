@@ -1,0 +1,114 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from scripts import ci_linux_test_plan as plan
+
+
+REQUIRED_MACOS_CASES = {
+    "tests/test_install_mail_update.py::test_update_back_to_the_previous_candidate_reuses_its_render",
+    "tests/test_install_mail_update.py::test_reinstalling_the_same_build_with_mail_stopped_reuses_its_render",
+}
+
+
+@pytest.fixture
+def evidence(tmp_path):
+    def verify(macos, ubuntu):
+        for lane, cases in (("macos", macos), ("ubuntu", ubuntu)):
+            records = [[case, "passed"] if isinstance(case, str) else case for case in cases]
+            (tmp_path / f"{lane}.json").write_text(json.dumps(records), encoding="utf-8")
+        return plan.main(["verify", str(tmp_path)])
+
+    return verify
+
+
+def test_verified_split_accepts_exactly_the_measured_batch(evidence):
+    ubuntu = plan.ubuntu_cases()
+    assert len(ubuntu) == 1198
+    assert not any(case.startswith("tests/test_install_mail_update.py::") for case in ubuntu)
+    assert plan.MACOS_CASES == REQUIRED_MACOS_CASES
+    assert plan.MACOS_CASES.isdisjoint(ubuntu)
+    assert evidence(plan.MACOS_CASES, ubuntu) == 0
+
+
+@pytest.mark.parametrize("protected", sorted(REQUIRED_MACOS_CASES))
+def test_gate_rejects_missing_macos_filesystem_rehearsal(evidence, protected, capsys):
+    assert evidence(plan.MACOS_CASES - {protected}, plan.ubuntu_cases()) == 1
+    assert f"macos: missing 1 ['{protected}']" in capsys.readouterr().err
+
+
+def test_gate_rejects_cases_omitted_on_both_platforms(evidence, capsys):
+    ubuntu = plan.ubuntu_cases()
+    case = min(ubuntu)
+    assert evidence(plan.MACOS_CASES, ubuntu - {case}) == 1
+    assert f"ubuntu: missing 1 ['{case}']" in capsys.readouterr().err
+    assert evidence([], []) == 1
+    assert "macos: missing 2" in capsys.readouterr().err
+
+
+def test_gate_rejects_cross_platform_duplicate(evidence, capsys):
+    ubuntu = plan.ubuntu_cases()
+    repeated = min(ubuntu)
+    assert evidence(plan.MACOS_CASES | {repeated}, ubuntu) == 1
+    assert f"Repeated case execution (1): ['{repeated}']" in capsys.readouterr().err
+
+
+def test_gate_rejects_macos_case_on_ubuntu_even_when_it_passed(evidence, capsys):
+    protected = min(plan.MACOS_CASES)
+    assert evidence(plan.MACOS_CASES - {protected}, plan.ubuntu_cases() | {protected}) == 1
+    assert f"macos: missing 1 ['{protected}']" in capsys.readouterr().err
+
+
+def test_gate_rejects_an_unreviewed_case_on_ubuntu(evidence, capsys):
+    new = "tests/test_install_mail_update.py::test_new"
+    assert evidence(plan.MACOS_CASES, plan.ubuntu_cases() | {new}) == 1
+    assert f"unexpected 1 ['{new}']" in capsys.readouterr().err
+
+
+def test_gate_rejects_selected_but_skipped_case(evidence, capsys):
+    skipped = min(plan.MACOS_CASES)
+    macos = plan.MACOS_CASES - {skipped}
+    assert evidence([*macos, [skipped, "skipped"]], plan.ubuntu_cases()) == 1
+    assert f"macos: 1 cases did not pass: ['{skipped}']" in capsys.readouterr().err
+
+
+def test_gate_rejects_missing_artifact(tmp_path, capsys):
+    assert plan.main(["verify", str(tmp_path)]) == 1
+    assert "macos.json" in capsys.readouterr().err
+
+
+def test_xdist_evidence_records_only_the_cases_assigned_to_each_os(tmp_path, monkeypatch):
+    # A real pytest run checks worker collection and controller evidence.
+    # The extra macOS case models a new test absent from the reviewed list.
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    (tmp_path / "test_sample.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('arg', ['value1', 'value2'])\n"
+        "def test_portable(arg): pass\n"
+        "def test_protected(): pass\n"
+        "def test_new(): pass\n",
+        encoding="utf-8",
+    )
+    portable = plan.case_key("test_sample.py::test_portable[value1]")
+    protected = "test_sample.py::test_protected"
+    (tmp_path / "plan.txt").write_text(f"{portable}\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(
+        "from pathlib import Path\n"
+        "from scripts import ci_linux_test_plan as plan\n"
+        "plan.PLAN = Path(__file__).with_name('plan.txt')\n"
+        f"plan.MACOS_CASES = frozenset({{{protected!r}}})\n",
+        encoding="utf-8",
+    )
+    for lane, expected, total in (("macos", protected, 3), ("ubuntu", portable, 1)):
+        report = tmp_path / f"{lane}.json"
+        run = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "scripts.ci_linux_test_plan",
+             "-n", "2", "--dist", "loadfile", f"--ci-linux-lane={lane}", f"--ci-linux-evidence={report}"],
+            cwd=tmp_path, capture_output=True, text=True, check=True,
+        )
+        assert f"{total} passed" in run.stdout
+        assert plan.read_reports(report) == [[expected, "passed"]]
