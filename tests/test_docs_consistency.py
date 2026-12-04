@@ -275,6 +275,17 @@ def test_child_tool_docs_explain_approval_refusal_reports_and_repair():
         assert link in japanese
 
 
+def test_idle_watch_docs_list_the_implemented_defaults():
+    from dashboard import idle_watch
+
+    for doc in ("docs/idle-watch.md", "docs/idle-watch.en.md"):
+        text = _read(doc)
+        for key, value in idle_watch.DEFAULTS.items():
+            assert f"`{key}` {value}" in text, (doc, key)
+            low, high = idle_watch.LIMITS[key]
+            assert f"`{key}` {low}–{high}" in text, (doc, key)
+
+
 def test_codex_app_installer_reference_options_are_documented() -> None:
     installer = _read("scripts/lib/codex-app-integration.sh")
     for option, variable in (
