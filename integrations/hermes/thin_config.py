@@ -25,7 +25,7 @@ HELPER_MODEL_CONTRACT = 1
 CONNECTIONS = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'hooks/native_connections.py'))
 SERVER_MODELS = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'hooks/native_server_models.py'))
 PLUGIN = 'orrery-thin-guard'
-EFFORTS = {'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
+EFFORTS = {'none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
 
 
 def read(path):
@@ -67,6 +67,7 @@ def validate_input(document):
                           'invalid_credential_ref', 'credential_reference_conflict',
                           'unsupported_credential_store', 'credential_reader_unavailable',
                           'invalid_connection_kind', 'connection_kind_changed',
+                          'invalid_connection_workspaces', 'connection_workspace_not_allowed',
                           'ambiguous_connection_configuration'}:
             raise
         raise ValueError('invalid_runtime') from None
@@ -112,8 +113,16 @@ def _validate(document):
     backend = document['backend_id']
     manifest = CONNECTIONS['read_manifest'](document['manifest_file'])
     kind, backend_definition = CONNECTIONS['resolve_connection'](manifest, backend)
+    if 'cwd' in document:
+        CONNECTIONS['require_workspace'](manifest, backend, document['cwd'])
     dynamic = SERVER_MODELS['dynamic'](backend_definition)
-    selected_url = SERVER_MODELS['selection'](backend_definition, document)['server_url'] if dynamic else None
+    go = backend_definition.get('model_source') == CONNECTIONS['GO_MODEL_SOURCE']
+    selected_url = None
+    if go:
+        SERVER_MODELS['model_id'](document.get('model'))
+        selected_url = CONNECTIONS['GO_INFERENCE']['hermes']
+    elif dynamic:
+        selected_url = SERVER_MODELS['selection'](backend_definition, document)['server_url']
     if 'backend_kind' in document and document['backend_kind'] != kind:
         raise ValueError('connection_kind_changed')
     template_file = Path(manifest['harnesses']['hermes']['config_file'])
@@ -129,13 +138,13 @@ def _validate(document):
     provider = provider.strip()
     default_model = selected['model']
     allowed_models = backend_definition.get('models', [backend_definition.get('model', default_model)])
-    if not dynamic and (not isinstance(allowed_models, list) or not allowed_models or not all(isinstance(row, str) and row for row in allowed_models)):
+    if not (dynamic or go) and (not isinstance(allowed_models, list) or not allowed_models or not all(isinstance(row, str) and row for row in allowed_models)):
         raise ValueError('model_mismatch')
     model = document.get('model')
-    if not model or not dynamic and model not in allowed_models:
+    if not model or not (dynamic or go) and model not in allowed_models:
         raise ValueError('model_mismatch')
     helper = document.get('helper_model', 'same')
-    if helper != 'same' and (dynamic or helper not in allowed_models):
+    if helper != 'same' and (dynamic or go or helper not in allowed_models):
         raise ValueError('invalid_helper_model')
     resume = document.get('resume_session_id')
     if resume is not None and (not isinstance(resume, str) or not resume.strip()
@@ -165,7 +174,7 @@ def _validate(document):
             raise ValueError('credential_reader_unavailable')
         reader = runpy.run_path(str(reader_file))
         reader['validate_ref'](credential_ref)
-        reader['validate_environment']()
+        reader['validate_environment'](credential_ref)
         route['key_cmd'] = shlex.join(reader['command'](
             product, document['manifest_file'], backend, str(python)))
         credential_context = reader['context']()
@@ -175,7 +184,7 @@ def _validate(document):
         raise ValueError('invalid_runtime')
     # Explicit operator context is preserved; no guessed trial defaults/caps.
     context = spec.get('context_length', inherited.get('model', {}).get('context_length'))
-    if dynamic:
+    if dynamic or go:
         context, _ = SERVER_MODELS['context'](backend_definition, {'meta': document.get('server_context')})
     if context is not None:
         if type(context) is not int or context <= 0:
@@ -365,9 +374,11 @@ def generate(document):
         if not isinstance(enabled, list):
             raise ValueError('inherited_mcp_conflict')
         screen = selection.get('managed_screen')
+        browser = selection.get('managed_browser')
         if ((selection.get('inherit') is False and any(name != PLUGIN for name in enabled))
-                or (screen and any(name not in (PLUGIN, 'orrery-telegram', 'orrery-web-search')
-                                   for name in enabled))):
+                or ((screen or selection.get('browser_mode') is not None)
+                    and any(name not in (PLUGIN, 'orrery-telegram', 'orrery-web-search')
+                            for name in enabled))):
             # Portable plugins can append MCP servers after config is loaded.
             # No plugin import/preflight or silent expansion of the selection.
             raise ValueError('inherited_mcp_conflict')
@@ -379,16 +390,32 @@ def generate(document):
         inherited = existing.get('mcp_servers', {})
         if not isinstance(inherited, dict) or any(not isinstance(value, dict) for value in inherited.values()):
             raise ValueError('invalid_mcp_config')
+        browser_projection = state / 'managed-browser.json'
+        previous = {}
+        if browser and browser_projection.is_file():
+            previous = read(browser_projection)
+        elif browser and (state / 'overlay/config.yaml').is_file():
+            # Existing children already have a generated overlay, but may
+            # predate the browser-specific ownership record.
+            previous = read(state / 'overlay/config.yaml').get('mcp_servers', {})
         for name, definition in mcp.items():
             if name == 'orrery-screen' and screen:
                 # A resume rotates the generated binding. The new private
                 # definition replaces this one server in the child's HOME.
                 continue
-            if name in inherited and _effective_mcp(inherited[name], definition) != definition:
-                state.mkdir(parents=True, exist_ok=True, mode=0o700)
-                with (state / 'config-generation.log').open('a', encoding='utf-8') as handle:
-                    handle.write(json.dumps({'event': 'inherited_mcp_conflict', 'mcp_server': name}) + '\n')
-                raise ValueError('inherited_mcp_conflict')
+            if name not in inherited:
+                continue
+            if name == browser:
+                old_definition = {**inherited[name], 'enabled': True}
+                # A previously projected definition can have been disabled.
+                if old_definition == definition or old_definition == previous.get(name):
+                    continue
+            elif _effective_mcp(inherited[name], definition) == definition:
+                continue
+            state.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with (state / 'config-generation.log').open('a', encoding='utf-8') as handle:
+                handle.write(json.dumps({'event': 'inherited_mcp_conflict', 'mcp_server': name}) + '\n')
+            raise ValueError('inherited_mcp_conflict')
         raw_mcp = dict(mcp)
         # Like the standard launcher's strict MCP config, expose only product
         # Mail and explicitly selected servers. Retain disabled definitions for reselection.
@@ -437,6 +464,22 @@ def generate(document):
                           for task in tasks},
             'delegation': _helper_route(native_provider, facts['helper_model']),
         }
+        if sys.platform == "darwin":
+            # Hermes also exposes a bundled Cua Driver toolset. A generated
+            # Mac child reaches the driver only through the ORRERY MCP relay.
+            disabled = existing.get('agent', {}).get('disabled_toolsets') or []
+            if isinstance(disabled, str):
+                try:
+                    parsed = ast.literal_eval(disabled)
+                except (SyntaxError, ValueError):
+                    parsed = None
+                disabled = parsed if isinstance(parsed, (list, tuple)) else disabled.split(',')
+            if not isinstance(disabled, (list, tuple)):
+                disabled = []
+            overlay['agent']['disabled_toolsets'] = list(dict.fromkeys(
+                [*(name.strip() for name in disabled if isinstance(name, str) and name.strip()), 'computer_use']))
+        if document.get('child_sandbox') is False:
+            overlay['terminal'] = {'backend': 'local'}
         if telegram is not None:
             overlay['telegram'] = telegram
             overlay['plugins']['enabled'].append('orrery-telegram')
@@ -469,6 +512,8 @@ def generate(document):
         spec.loader.exec_module(defaults)
         defaults.settle_unanswered(profile, state)
         defaults.project_mcp(profile, raw_mcp)
+        if browser:
+            _save(browser_projection, {browser: mcp[browser]})
         if search:
             # native の dotenv 入口は secrets だけ raw config から読む。
             # 非秘密の helper 参照をここにも写す（overlay のみでは起動時に読まれない）。
@@ -494,13 +539,15 @@ def generate(document):
     argv = [facts['executable'], 'chat', '--provider', native_provider, '--model', facts['model']]
     if telegram is not None:argv.append('--tui')
     if document.get('effort') is not None:
-        argv.extend(['--reasoning', document['effort']])
+        # Qwen's declared "off" is the same wire meaning as Hermes' "none".
+        argv.extend(['--reasoning', 'none' if document['effort'] == 'off' else document['effort']])
     if document.get('resume_session_id') is not None:
         argv.extend(['--resume', document['resume_session_id']])
     if prompt_text:
         argv.extend(['--query-file', str(prompt)])
     env = {'HERMES_HOME': str(profile), 'HERMES_MANAGED_DIR': str(state / 'overlay'),
            **facts['credential_context'], **tui_env,
+           **({'TERMINAL_ENV': 'local'} if document.get('child_sandbox') is False else {}),
            'HERMES_BUNDLED_LOCALES': str(Path(facts['source']) / 'locales'),
            'AGENTSTACK_LLM_KEY_DEFINITIONS': str(definitions),
            'AGENTSTACK_NATIVE_SESSION_FILE': str(state / 'native-session.json'),
@@ -531,6 +578,7 @@ def main():
     except Exception as error:
         allowed = {'unknown_backend', 'model_mismatch', 'invalid_effort', 'builtin_provider_collision',
                    'invalid_connection_kind', 'connection_kind_changed', 'ambiguous_connection_configuration',
+                   'invalid_connection_workspaces', 'connection_workspace_not_allowed',
                    'invalid_runtime', 'invalid_route', 'invalid_input', 'invalid_telemetry_config', 'invalid_mcp_config', 'unsupported_mcp_selection',
                    'inherited_mcp_conflict', 'owned_link_conflict', 'invalid_helper_model',
                    'invalid_resume_session_id', 'native_resume_profile_changed', 'native_provider_conflict',

@@ -13,6 +13,11 @@ import re
 import sqlite3
 import stat
 
+try:
+    from .dsh_history import same_registered_project
+except ImportError:
+    from dsh_history import same_registered_project
+
 
 REASONS = {
     'registration_missing': 'Hermes registration is unavailable.',
@@ -79,7 +84,8 @@ def _unchanged(snapshots):
     return True
 
 
-def history_binding(runtime_dir, install_home, name, registration, *, session_created=None):
+def history_binding(runtime_dir, install_home, name, registration, *, session_created=None,
+                    tools_generation=None, include_activity=False):
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', name):
         return unbound('invalid_binding')
     if not isinstance(registration, dict):
@@ -89,14 +95,16 @@ def history_binding(runtime_dir, install_home, name, registration, *, session_cr
         runtime = Path(runtime_dir).resolve()
         children = runtime / 'child-agents'
         state = _json(children / (name + '.json'), snapshots)
-        identity = dict(agent_name=name, program='hermes', project_key=registration.get('project_key'),
-                        agent_id=registration.get('agent_id'))
-        if (not isinstance(identity['project_key'], str) or not identity['project_key']
+        project = registration.get('project_key')
+        identity = dict(agent_name=name, program='hermes', agent_id=registration.get('agent_id'))
+        if (not isinstance(project, str) or not project
+                or not same_registered_project(state.get('project_key'), project, install_home)
                 or type(identity['agent_id']) is not int or identity['agent_id'] <= 0
                 or any(registration.get(k) != v or state.get(k) != v for k, v in identity.items())
                 or state.get('harness') != 'hermes'):
             return unbound('invalid_binding')
-        if (state.get('resume_in_progress_at') or state.get('tools_change_generation')
+        if (state.get('resume_in_progress_at')
+                or (state.get('tools_change_generation') and state['tools_change_generation'] != tools_generation)
                 or os.path.lexists(children / ('.' + name + '.registration-pending.json'))
                 or os.path.lexists(children / ('.' + name + '.legacy-migration.json'))):
             return unbound('launch_transition')
@@ -106,7 +114,8 @@ def history_binding(runtime_dir, install_home, name, registration, *, session_cr
             return unbound('invalid_binding')
         source = _json(directory / 'input.json', snapshots)
         plan = _json(directory / 'launch.json', snapshots)
-        if (any(source.get(k) != identity[k] for k in ('agent_name', 'program', 'project_key'))
+        if (any(source.get(k) != identity[k] for k in ('agent_name', 'program'))
+                or not same_registered_project(source.get('project_key'), project, install_home)
                 or source.get('runtime_dir') != str(runtime) or source.get('state_dir') != str(directory)
                 or source.get('backend_id') != state.get('harness_backend')
                 or Path(source['product_root']).resolve() != Path(install_home).resolve()
@@ -116,7 +125,7 @@ def history_binding(runtime_dir, install_home, name, registration, *, session_cr
         # Installed generation/profiles may redirect to the persistent root;
         # the child namespace and everything below it may not redirect.
         profiles = (Path(install_home) / 'harnesses/hermes/profiles').resolve()
-        home = profiles / 'children' / hashlib.sha256(identity['project_key'].encode()).hexdigest() / name
+        home = profiles / 'children' / hashlib.sha256(source['project_key'].encode()).hexdigest() / name
         if (source.get('native_profile_env') != {'HERMES_HOME': str(home)}
                 or plan.get('profile_home') != str(home)
                 or plan.get('env', {}).get('HERMES_HOME') != str(home)
@@ -137,6 +146,7 @@ def history_binding(runtime_dir, install_home, name, registration, *, session_cr
             return unbound('invalid_binding')
         database = home / 'state.db'
         fd = _open_regular(database)
+        activity = None
         try:
             pinned = os.fstat(fd)
             # mode=ro sees committed WAL rows; immutable=1 would miss them.
@@ -148,6 +158,14 @@ def history_binding(runtime_dir, install_home, name, registration, *, session_cr
                 # Fail closed for unsupported schema without fetching bodies.
                 con.execute('SELECT id, session_id, role, content, timestamp, tool_calls, tool_call_id, tool_name '
                             'FROM messages LIMIT 0')
+                if row is not None and include_activity:
+                    try:
+                        latest = con.execute('SELECT timestamp FROM messages WHERE session_id=? '
+                                             'ORDER BY id DESC LIMIT 1', (sid,)).fetchone()
+                        activity = latest[0] if latest else None
+                    except sqlite3.Error:
+                        # An unavailable sample does not invalidate the binding.
+                        pass
             current = _open_regular(database)
             try:
                 now = os.fstat(current)
@@ -164,6 +182,8 @@ def history_binding(runtime_dir, install_home, name, registration, *, session_cr
         if (session_created and not source.get('resume_session_id')
                 and receipt_time.timestamp() < float(session_created)):
             return dict(unbound('receipt_predates_session'), history_binding='stale', **evidence)
+        if activity is not None:
+            evidence['_transcript_activity'] = activity
         return dict(history_binding='bound', history_binding_reason='', history_binding_reason_code='bound',
                     transcript_path=str(database), **evidence)
     except sqlite3.Error:

@@ -20,14 +20,25 @@ def native_section():
     return SKILL.read_text().split(START, 1)[1].split(END, 1)[0]
 
 
-def test_claude_codex_procedure_remains_byte_identical():
-    # Protect the reviewed Claude/Codex procedure after the Codex defaults change.
-    # Since then the only intended change is show_files: the child template asks
-    # for it before reporting, and step 7 calls it when reporting to the user.
+def test_claude_codex_procedure_matches_reviewed_text():
+    # Protect the reviewed procedure, including show_files and the macOS screen options.
     before, remainder = SKILL.read_bytes().split(START.encode(), 1)
     _, after = remainder.split(END.encode(), 1)
     assert hashlib.sha256(before + after).hexdigest() == (
-        '04407ac616c9e9df260e3d465cf7c98cc0c6b6d7937ade8e36c94f6c5d17477e')
+        '81dfff041df46f11e56ea2d0851d90df5a1f8e6250fc9c0abe8a9bed4d259337')
+
+
+def test_child_completion_instructions_agree_across_harnesses():
+    instruction = ("After sending your completion report or a question that blocks your work, "
+                   "end your turn and keep the session open. Replies arrive as ORRERY Mail notifications. "
+                   "Do not wait in a sleep loop.")
+    for path in ("claude/CLAUDE.md", "codex/AGENTS.md", "bin/lib/harness_instructions.md",
+                 "templates/fresh/claude/CLAUDE.md", "templates/fresh/codex/AGENTS.md",
+                 "skills/delegate/SKILL.md"):
+        assert instruction in (ROOT/path).read_text(), path
+    gemini = (ROOT/"hooks/spawn_gemini_preregistered.sh").read_text()
+    lines = re.findall(r'^\s*"(After sending[^"]+|Replies arrive[^"]+)"', gemini, re.M)
+    assert ''.join(lines).strip() == instruction
 
 
 def test_documented_request_uses_current_public_api_contract():

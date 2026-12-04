@@ -1,0 +1,31 @@
+name: user docs
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: kame447/orrery
+          # Pin the companion fork revision: it also documents retained fork behavior.
+          # Return to the upstream fixture after the relevant changes are accepted there.
+          ref: 8b8b6f9b4bd2f8a3cfd5dc8ce11bcaad98f6aa84
+          path: .orrery-user-docs
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest pytest-timeout pytest-xdist
+      - name: Check docs against the implementation
+        env:
+          ORRERY_TEST_USER_DOCS_ROOT: ${{ github.workspace }}/.orrery-user-docs
+        run: python -m pytest --noconftest -q -n 2 --dist loadfile tests/test_docs_consistency.py

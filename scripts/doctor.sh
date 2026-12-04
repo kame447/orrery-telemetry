@@ -7,10 +7,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   cat <<'EOF'
-Usage: doctor.sh [--install-dir PATH] [--report]
+Usage: doctor.sh [--install-dir PATH] [--core-only] [--report]
 
 Checks the core ORRERY Telemetry install footprint without modifying files.
 
+  --core-only  Report watcher health without including it in the exit status.
   --report   Also print a paste-ready environment report for a bug report.
              Every failure this project has had came from an environment
              difference, and each one cost several rounds of asking. Values
@@ -19,6 +20,7 @@ EOF
 }
 
 REPORT="${AGENTSTACK_DOCTOR_REPORT:-0}"
+core_only=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,6 +31,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --report)
       REPORT=1
+      shift
+      ;;
+    --core-only)
+      core_only=true
       shift
       ;;
     -h|--help)
@@ -44,6 +50,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 status=0
+watcher_status=0
 
 if [[ -f "$INSTALL_DIR/env.sh" ]]; then
   echo "ok: env $INSTALL_DIR/env.sh"
@@ -278,11 +285,13 @@ PY
 )"
 if [[ "$CLAUDE_MCP_STATE" == "configured" ]]; then
   echo "ok: Claude MCP orrery-mail registered in $CLAUDE_JSON"
+  echo "claude-mcp: configured"
 elif [[ "$CLAUDE_MCP_STATE" == "unavailable" ]]; then
   echo "warn: cannot check the Claude MCP entry: $SCRIPT_DIR/lib/mcp_endpoint.py is missing" >&2
   echo "      This is an incomplete install, not a problem with $CLAUDE_JSON." >&2
   status=1
 else
+  echo "claude-mcp: needs setup if you use Claude Code"
   echo "warn: Claude MCP orrery-mail is not registered for $MCP_URL in $CLAUDE_JSON" >&2
   echo "      /delegate cannot use ORRERY Mail until this fixed-name entry exists." >&2
   MCP_MERGE_HELPER="$INSTALL_DIR/bin/agentstack-merge-claude-mcp"
@@ -406,11 +415,15 @@ print("|".join((
     str(health.get("signal_count", 0)),
     str(health.get("actionable_signal_count", health.get("signal_count", 0))),
     str(health.get("orphan_signal_count", 0)),
+    str(health.get("notification_state_entries", 0)),
+    str(health.get("notification_state_limit", 0)),
+    "1" if health.get("notification_state_over_limit") else "0",
 )))
 PY
 )"
-  local running hstatus age signals actionable orphans
-  IFS='|' read -r running hstatus age signals actionable orphans <<< "$record"
+  local running hstatus age signals actionable orphans state_entries state_limit state_over
+  IFS='|' read -r running hstatus age signals actionable orphans \
+    state_entries state_limit state_over <<< "$record"
   # Judge by status, not just watcher_running: the same /api/mail-watcher-health
   # can report watcher_running=true with status=red (>50 pending signals) or
   # status=yellow (signals pending with no recent delivery) when the watcher
@@ -420,12 +433,15 @@ PY
     echo "warn: ${orphans} old Mail signals have no session (total=${signals}, actionable=${actionable}); notification files retained, Mail inbox unchanged" >&2
     printf '      preview with the installed env: source %q; %q %q; add --prune to remove only old signals whose sessions are still absent\n' "$INSTALL_DIR/env.sh" "$python_bin" "$INSTALL_DIR/dashboard/mail_signals.py" >&2
   fi
+  if [[ "${state_over:-0}" == "1" ]]; then
+    echo "warn: Mail notification state has ${state_entries:-0} entries (watcher cap ${state_limit:-0}); old delivered rows are no longer being pruned fast enough" >&2
+  fi
   if [[ "$hstatus" == "green" ]]; then
     echo "ok: mail watcher healthy (status: green, watcher_running=${running:-0})"
   else
     echo "warn: mail watcher health is ${hstatus:-unknown} (dashboard /api/mail-watcher-health: watcher_running=${running:-0}${age:+, last success ${age}s ago}, signals=${signals:-0}, actionable=${actionable:-0}, orphan=${orphans:-0})" >&2
     echo "      mail delivered to an agent waiting for input may not wake it; see docs/troubleshooting*.md (mail watcher)" >&2
-    status=1
+    watcher_status=1
   fi
 }
 
@@ -727,7 +743,7 @@ PYPLUGIN
       ;;
     absent)
       echo "warn: Codex apply_patch reservation guard is not installed; edits may be unguarded. Install the optional plugin and review /hooks."
-      echo "note: Codex history binding plugin is not installed in $codex_home; Codex CLI history requires this optional plugin; see docs/codex-app.md for setup and /hooks approval. Claude-only use is unaffected."
+      echo "note: Codex history binding plugin is not installed in $codex_home; Codex CLI history requires this optional plugin; see https://github.com/gyroid-eth/orrery/blob/master/docs/codex-app.md for setup and /hooks approval. Claude-only use is unaffected."
       ;;
     *)
       echo "warn: Codex apply_patch reservation guard status is unknown; inspect the plugin and /hooks before relying on guarded edits."
@@ -1249,4 +1265,12 @@ for item in json.loads(sys.argv[1]):
   fi
 fi
 
+if [[ "$status" == 0 ]]; then
+  echo "shared-services: OK (install, Mail health and dashboard checks)"
+else
+  echo "shared-services: FAILED (see diagnostics above)"
+fi
+if [[ "$core_only" == false && "$watcher_status" == 1 ]]; then
+  status=1
+fi
 exit "$status"

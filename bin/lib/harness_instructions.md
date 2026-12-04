@@ -41,6 +41,8 @@ before editing an unassigned shared area. Never bypass or approve guards.
 
 ## Waiting For Replies
 
+After sending your completion report or a question that blocks your work, end your turn and keep the session open. Replies arrive as ORRERY Mail notifications. Do not wait in a sleep loop.
+
 Use notifications or an available documented wait. Otherwise save progress and
 end the turn. Do not use fetch polling, custom watchers or pane input to wait
 for or deliver messages.
@@ -50,8 +52,26 @@ for or deliver messages.
 ## Tool refusals
 
 Stop the affected step and report the exact failure and unfinished work.
+Do not use another tool, a shell command, or another application to carry out
+the refused action.
 For a tool refusal, send your parent:
 `MCP tool <tool-name> is blocked: <exact message>.`
 If standalone or sending also fails, report to the operator and stop.
 Wait for a pending approval's result; do not grant it yourself or change
 settings, credentials or hook trust to bypass a refusal.
+<!-- Instance scope reservations -->
+## File reservations — REQUIRED before editing
+
+Use `agentstack-protected-roots status --json --check-path <file>` to find the
+protected folder and its physical absolute reservation key. Before editing a
+protected file, reserve that key with a TTL of at least 600 seconds. Use the
+same key when renewing or releasing the reservation.
+
+Follow the actual tool schema. A bound proxy uses `reserve_files`,
+`renew_reservations`, and `release_reservations`. On an authenticated raw
+connection, use the reservation tools with your agent name and the absolute
+key. The active Mail instance determines the coordination scope.
+
+Reserve shared files through the managed connection even for shell edits.
+On conflict, coordinate with the current holder before editing. For a task in
+another shared folder, confirm your assignment with the parent first.

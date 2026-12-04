@@ -1,323 +1,44 @@
 # Google Antigravity / Gemini provider
 
-ORRERY can use Google Antigravity CLI (`agy`) alongside Claude Code and Codex.
-The integration uses the user's signed-in Antigravity account; it does not set an API key or auto-approve permissions.
-
-## Prerequisites
-
-Start with ORRERY core installed and ORRERY Mail running. Follow the
-[Google installation guide](https://antigravity.google/docs/getting-started?tab=cli)
-and have the user sign in. The official macOS/Linux `install.sh` ends by running
-`agy install`, which configures the shell and its PATH. Get the user's approval
-for that step. For a binary-only installation, stop before the shell setup.
-Check both commands in the current shell:
-
-```sh
-agy --version
-agy models
-```
-
-The standard binary location is `~/.local/bin/agy`.
-
-## Install the optional provider payload
-
-Check the install location and planned copies from an ORRERY Telemetry checkout:
-
-```sh
-scripts/install-gemini-provider.sh --dry-run
-```
-
-Choose a setup based on how you will use the provider. The dry run works without `agy`.
-
-- For **NEW AGENT** or other delegated children only, run
-  `scripts/install-gemini-provider.sh`. The child launcher configures Mail MCP in its worktree.
-- **To send Mail from a top-level `agent-start-gemini` session**, first run
-  `scripts/install-gemini-provider.sh --dry-run --configure-mcp`. Show the user
-  the planned `orrery-mail` entry in `~/.gemini/config/mcp_config.json`. After approval,
-  run the following command. This also works if the provider is already installed.
-
-```sh
-scripts/install-gemini-provider.sh --configure-mcp
-```
-
-After installation, restart the Dashboard only after active agents have finished and reservations are released:
-
-```sh
-~/.agentstack/dashboard/agentctl.sh restart
-```
-
-The optional installer copies only Gemini-owned payload files, never dashboard/server.py. If it reports an outdated core,
-update the core and run the installer again.
-
-## Show account quota in Usage left
-
-With the user's approval, create the `antigravity-quota.enabled` marker in the
-Dashboard's runtime directory. For the standard installation:
-
-```sh
-quota_runtime="$HOME/.agentstack/runtime"
-test -d "$quota_runtime" && touch "$quota_runtime/antigravity-quota.enabled"
-```
-
-If the Dashboard uses a custom `AGENTSTACK_RUNTIME_DIR`, use the service's value.
-After opt-in, the Dashboard runs `agy -p /usage --output-format json` to read
-quota for the signed-in account. It requires CLI 1.1.24 or later. Look for
-**Antigravity (Gemini)** under **Usage left** in the cockpit. The initial read
-or an existing `unavailable` result may take about three minutes to refresh.
-If it still says `unavailable / no windows`, check the marker location, CLI
-version and sign-in, then check whether `agy -p /usage --output-format json`
-returns quota windows. A Gemini API key is unnecessary for this display.
-
-To update an existing Gemini installation, rerun the optional installer from
-the same verified revision after updating core, then restart the Dashboard
-when active agents have finished. A core-only reinstall deliberately leaves
-existing provider files unchanged; it is not a Gemini provider update.
-Do not copy an older provider runtime over the current one merely to add a
-model ID. The optional installer updates the runtime and launchers together.
-
-## Top-level launcher
-
-```sh
-~/.agentstack/bin/agentstack-gemini-setup --check
-~/.agentstack/bin/agent-start-gemini /path/to/project
-```
-
-`--check` verifies the managed global entry. In the running `agy` session,
-open `/mcp` to see whether `orrery-mail` is connected, then use that server's
-`send_message` tool. Use `/mcp` to verify a workspace-level entry too. Roster
-registration is a separate step. Tell the operator if MCP is missing or an
-approval is required. The interactive launcher uses the legacy runtime. If
-the global runtime returns `GEMINI_INTERACTIVE_RUNTIME_UNSUPPORTED`, use its
-supported delegated route.
-
-Defaults:
-
-- binary: `agy`
-- model: `gemini-3.8-flash-high`
-- effort: `high` (from `AGENTSTACK_GEMINI_EFFORT`)
-
-The CLI launchers (`agent-start-gemini`, `spawn_gemini_child.sh`, and a direct
-`spawn_gemini_preregistered.sh` run) keep this `high` fallback. The Dashboard
-does not use it; see [Dashboard NEW AGENT](#dashboard-new-agent).
-
-For binary-free validation:
-
-```sh
-AGENTSTACK_GEMINI_BIN=agy-not-installed \
-  ~/.agentstack/bin/agent-start-gemini --dry-run /path/to/project
-```
-
-Dry-run stops before binary lookup, tmux, ORRERY Mail registration, and MCP
-bootstrap. A real launch still fails clearly if `agy` is absent.
-
-## Delegated child
-
-```sh
-PARENT_AGENT=<parent-name> \
-~/.agentstack/hooks/spawn_gemini_child.sh \
-  --resources "src/**,tests/**" \
-  "Implement the requested change and run relevant tests." \
-  /path/to/project
-```
-
-The launcher pre-registers the child, creates an isolated git worktree, reserves
-declared resources, sends the task to Antigravity over stream-json stdin, and
-uses the session-bound MCP wrapper. Owner-token values are not placed in the
-task, argv, or Antigravity MCP configuration.
-
-A nominal Antigravity `SUCCESS` is not enough when required actions were denied
-or the textual response is empty. Those cases are reported to the parent as
-incomplete. A non-zero launcher/runtime status is likewise incomplete.
-
-## Dashboard NEW AGENT
-
-With the optional provider payload installed and the Dashboard restarted,
-`NEW AGENT` shows an `Antigravity` engine tab. A launch reuses the delegated
-child path above through `spawn_gemini_preregistered.sh`.
-
-![NEW AGENT with the Antigravity tab selected: the resources row sits under the task, and the footer explains what is still required](images/new_agent_capabilities_dark.png)
-
-![The same state in the light theme](images/new_agent_capabilities_light.png)
-
-Requirements checked before ORRERY Mail registration, so a launch that cannot
-start does not leave a retained child identity behind:
-
-- a parent agent: standalone Antigravity launches are rejected, and the parent
-  must have its local runtime owner token;
-- the launch directory must be inside a git repository, and the worktree base
-  (default `HEAD`) must resolve to a commit;
-- `agy`, `tmux`, the selected Python, `git`, the adapter hook, and the Gemini
-  provider helpers under `~/.agentstack/bin` must be present;
-- `AGENTSTACK_GEMINI_MODELS`, when explicitly set, is the restrictive model
-  allow-list. Otherwise, the picker combines the bundled `gemini-3.8-flash-{high,medium,low}`
-  candidates with valid Gemini IDs from the installed `agy models` CLI. This
-  read may contact the CLI's model service; ORRERY reads no CLI credentials.
-  Discovery uses the same binary lookup as spawn preflight, including `~/.local/bin`
-  when the Dashboard's service PATH omits it. If only `gemini-3.8-flash` appears,
-  check `agy models`, the Dashboard restart and any explicit model allow-list.
-  Queries are limited to 5 seconds and 64 KiB of output. Successful results are
-  cached for 5 minutes; a failure is retried after 5 seconds without discarding
-  the last successful list. Effort-qualified Claude and GPT-OSS IDs advertised by the installed CLI are accepted only if they do not collide with native provider IDs. A known Gemini
-  model can also be supplied by formal ID without discovery, but that does not
-  prove access to it; the CLI ultimately checks availability at launch. An
-  explicit allow-list that reuses a Claude/Codex ID disables the Antigravity tab.
-
-The model card displays each Gemini family once (for example, `gemini-3.8-flash`,
-`gemini-4-argon`, and `gemini-4-hydrogen`). The original `gemini-3.8-flash-high` remains the default;
-only efforts present in the current model list are offered for each family.
-Before registration, Dashboard resolves the selected effort to the corresponding CLI model:
-`low` → `gemini-3.8-flash-low`, `medium` → `gemini-3.8-flash-medium`, and
-`high` → `gemini-3.8-flash-high`. Registration, launch logs, and `agy --model`
-use that same resolved id alongside the explicit `--effort`. A custom model
-allow-list must include the matching variant; otherwise the request is rejected
-before registration. Without a custom allow-list, a formal `gemini-*` ID is
-validated by the CLI instead of being refused simply because discovery omitted it.
-Model IDs without an effort suffix are passed unchanged. Spawn and `dry_run`
-do not run `agy models` for native Gemini IDs; cross-provider IDs require CLI catalog validation at launch.
-
-Model discovery uses the same executable search path as Dashboard launch,
-including `~/.local/bin` when the service PATH omits it. An explicit
-`AGENTSTACK_GEMINI_BIN` still selects only that command; a missing override
-never silently falls back to a different CLI. `xhigh` is supported by the
-Dashboard and all three Gemini launchers. It is offered only for families
-whose discovered or explicitly allowed IDs contain that variant; adding
-Hydrogen therefore does not advertise `xhigh` for Argon or Flash. Model IDs
-are discovered, not added to a fixed list, and discovery does not change the
-default model or bypass an explicit allow-list.
-
-Engine and isolation rules:
-
-- **Effort is explicit.** The Dashboard selects no effort for Antigravity, keeps
-  `SPAWN` disabled until `low`, `medium`, `high`, or a supported `xhigh` is chosen, and the server
-  rejects a request without one (`effort required for provider gemini`). The
-  CLI launchers' `high` fallback is not applied to Dashboard launches.
-- **Isolated worktree is forced.** The isolation checkbox is locked on while
-  Antigravity is selected; switching to Claude or Codex restores the previous
-  choice, and hidden resource declarations are not sent to those providers.
-- **Resources are required.** Enter comma-separated paths relative to the
-  repository root, for example `src/**,tests/**`. Absolute paths, `..`, `~`,
-  control characters, a leading `-`, backslashes, and `.git` are rejected, as
-  is any existing symlink component that resolves outside the repository. The
-  adapter repeats the check inside the new worktree before reserving anything.
-  Declarations are normalized (whitespace, `./`, duplicate slashes, repeats)
-  before they are reserved, and a leading `-` is rejected in the normalized
-  form too (`./-rf`). Wildcards are matched the way a case-insensitive
-  filesystem such as default APFS resolves names, so `.GI?/config` or `SR?/**`
-  is judged against `.git` or `src` in any letter case.
-
-The launcher delivers the full task to Antigravity and reports the result to
-the parent automatically, so the Dashboard sends no separate task mail for an
-Antigravity child. Launch status, `/api/spawn-status`, and
-`dashboard/logs/spawn.log` record `provider=gemini`.
-
-The core Dashboard modal interprets the provider `capabilities` contract. The
-optional payload only adds the Antigravity catalog item and its `/api/spawn`
-branch; it does not rewrite the page while serving it. If the core page lacks
-the capability marker or resources control, the Antigravity tab is omitted and
-Antigravity spawn requests fail closed; the reason is written to the Dashboard
-log. Claude and Codex are unaffected, including when the extension itself
-cannot be loaded.
-
-## Dashboard controls
-
-The Dashboard uses the same provider-aware process-tree measurement for Claude,
-Codex, and Antigravity. For a delegated Antigravity child, `EXIT` re-reads the
-process tree immediately, sends `SIGINT` only to the measured `agy` process, and
-leaves the launcher-owned shell runner alive so report/release/retire/cleanup can
-finish. For a top-level interactive Antigravity session, `EXIT` keeps the normal
-interactive `/exit` path.
-
-ORRERY does not currently implement Antigravity conversation resume or native
-transcript history. Gone or retired Antigravity entries therefore fail closed
-instead of falling through to Claude/Codex transcript lookup. A top-level
-Antigravity session whose `agy` process has exited but whose human shell remains
-is kept attachable as `finished`; Dashboard jump does not kill that shell to
-attempt an unsupported resume.
-
-## Headless permission caveat
-
-Gemini launchers use the CLI's execution mode and `toolPermission` as shown in
-`/config`. With CLI 1.5.7 or later and no `agentMode` set, Auto is the default
-where available, with `default` mode elsewhere. `accept-edits` approves
-workspace edits, and `plan` is for investigation and planning. Auto depends
-on account and terminal sandbox support. MCP calls may still require approval.
-[Google's CLI permissions guide](https://antigravity.google/docs/permissions?tab=cli)
-
-Delegated Gemini runs headless, so a permission request that needs an interactive
-response fails. Its permissions are separate from the
-[Claude/Codex child launch policy](delegation.en.md). For example, the Codex
-child's `--ask-for-approval never` default does not apply to Gemini. ORRERY leaves
-`--mode`, `--sandbox` and `--dangerously-skip-permissions` unset for Gemini.
-
-In a measured macOS run using Antigravity CLI 1.1.27, headless `view_file`
-inside the delegated worktree was auto-denied until `read_file` was explicitly
-allowed by the user. The stderr message stated that headless mode could not
-prompt for the required permission.
-
-Use the narrowest rule that covers the **resolved** delegated-worktree root.
-New installs default to `~/.agentstack/worktrees`; replace the example user
-home with the actual resolved path. Keep the legacy `/private/tmp` rule only
-while a pre-#57 worktree remains there:
-
-```json
-{
-  "permissions": {
-    "allow": [
-      "read_file(/path/to/home/.agentstack/worktrees)",
-      "read_file(/private/tmp/cc-worktrees)"
-    ]
-  }
-}
-```
-
-Merge such a rule with the user's existing settings; do not replace existing
-permission entries. If `AGENTSTACK_WORKTREE_ROOT` is customized, scope the rule
-to that resolved root instead. Remove the legacy rule after its old worktrees
-are gone; ORRERY does not migrate or delete them.
-
-ORRERY does not add `read_file(*)`, does not enable
-`--dangerously-skip-permissions`, and does not otherwise broaden user-owned
-Antigravity permissions.
-
-## Credential boundary
-
-The session-bound wrapper resolves the current agent's mode-0600 runtime token
-file when the MCP process starts. Antigravity workspace/global MCP config stores
-only the wrapper command, not the owner-token value or token-file path.
-
-`agy` and ORRERY still run as the same operating-system user. This reduces
-accidental configuration/argv exposure; it is not an OS-level isolation
-boundary against another process running as that user.
-
-## Design boundary
-
-The provider adds `program=antigravity` / `agy` to the core's shared
-process-tree liveness. The provider extension ships with the optional installer.
-The core installer leaves an already-installed extension in place.
-
-- Top-level `agy` exits to its interactive shell, which remains attachable as `finished`.
-- A delegated launcher reports the result, releases reservations, soft-retires the identity,
-  and removes transient config and credentials before its own exit.
-
-The Dashboard reports measured process and tmux state.
-
-## Measured macOS E2E
-
-The pre-upstream prototype was exercised on macOS with Antigravity CLI 1.1.27
-and Gemini 3.8 Flash High.
-
-Normal delegated completion was measured through preregistration, worktree
-creation, reservation, headless execution, non-empty `SUCCESS`, parent
-`Gemini child complete` reporting, release/retire/cleanup, and child tmux
-session disappearance.
-
-A live Dashboard `EXIT` run produced Antigravity `ERROR / interrupted`; the
-launcher-owned runner remained alive long enough to report
-`Gemini child incomplete`, release the reservation, retire/clean transient
-state, and then let the child tmux session disappear. The parent and
-`mail-watcher` survived, and the same resource was immediately reservable by a
-subsequent child.
-
-Those real-machine observations are evidence for the provider lifecycle. Final
-upstream-ready validation must be repeated after integrating onto the current
-upstream base.
+<a id="gemini-consumer-terms"></a>
+## Antigravity terms and how ORRERY uses it
+
+Antigravity's Additional Terms §6 (revised 2026-12-01) allow calling the
+unmodified Antigravity harness from another harness as a tool or subagent,
+using the CLI headlessly, and configuring or extending it through the
+documented MCP, skills, rules, hooks and plugins surfaces. ORRERY stays inside
+that boundary.
+
+- A parent such as Claude or Codex may delegate work to a Gemini child (`spawn_gemini_child.sh`, Dashboard delegation).
+- A parent or another agent may pass Mail to a Gemini child.
+- Quota is read by calling the unmodified `agy` headlessly (`agy -p /usage`).
+- ORRERY does not read Antigravity OAuth tokens or modify or bypass its runtime.
+
+Still prohibited: using Antigravity credentials directly in third-party
+software outside the official runtime, modifying or bypassing the runtime,
+using the harness as a mere model relay, or sharing one subscription among
+several people. A violation can suspend Antigravity access.
+
+Sources: [Antigravity Additional Terms](https://antigravity.google/terms) (§6) ·
+[Antigravity FAQ](https://antigravity.google/docs/faq)
+
+<a id="bundled-skills"></a>
+## Bundled skills
+
+The installer symlinks the bundled `delegate` and `log` skills from
+`~/.agentstack/skills` into `~/.gemini/config/skills/<name>`. Set
+`AGENTSTACK_GEMINI_SKILLS_DIR` to use a different destination. An existing skill
+with the same name is left untouched. Uninstall removes links that point at
+`~/.agentstack/skills/<name>` and keeps a same-named skill, directory, or file
+that does not. Antigravity reads `name` and `description` from `SKILL.md`
+and also lists the skill as a slash command.
+
+Explicit CLI defaults in `AGENTSTACK_GEMINI_MODEL` / `AGENTSTACK_GEMINI_EFFORT` are persisted in env.sh by the core installer and retained on reinstall.
+The shared effort default can be `low`, `medium`, or `high`. If you already saved `xhigh`, rerun the installer with a supported value or with `AGENTSTACK_GEMINI_EFFORT=` to clear just this setting. An empty value lets the ordinary CLI use its default of `high`. `--reset-settings` clears saved defaults together.
+A supported value set on the launch command takes precedence over the saved value. The preregistered adapter still accepts an explicit `xhigh` for a compatible model.
+
+This guide moved to the ORRERY documentation. [Read this guide in ORRERY](https://github.com/gyroid-eth/orrery/blob/master/docs/en/antigravity.md).
+
+<a id="prerequisites"></a><a id="set-up-gemini-in-orrery"></a><a id="show-account-quota-in-usage-left"></a><a id="top-level-launcher"></a>
+<a id="reader"></a><a id="delegated-child"></a><a id="dashboard-new-agent"></a><a id="dashboard-controls"></a>
+<a id="headless-permission-caveat"></a><a id="credential-boundary"></a><a id="design-boundary"></a><a id="measured-macos-e2e"></a>

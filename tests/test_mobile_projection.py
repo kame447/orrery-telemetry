@@ -1,6 +1,13 @@
 import copy
 import pytest
-from dashboard.mobile_projection import SnapshotStore, project_agents, project_mail
+from dashboard.mobile_projection import SnapshotStore, project_agents, project_graph, project_mail
+
+
+def test_phone_projects_open_code_go_provider_for_graph_and_list():
+    agents = [dict(name='ProbeCurie', provider='opencode-go', program='dsh', model='deepseek-v4.1-flash'),
+              dict(name='ProbeNewton', provider='opencode-go', program='hermes', model='gpt-6-luna')]
+    for rows in (project_agents({'agents': agents}), project_graph({'nodes': agents, 'spawn': []})['nodes']):
+        assert [row['provider'] for row in rows] == ['opencode-go', 'opencode-go']
 
 
 @pytest.mark.parametrize('role', [None, 42, {}, '', '  ', 'Review\nprivate', 'Review\x00private'])
@@ -14,6 +21,42 @@ def test_only_the_bounded_display_role_is_projected():
     row=project_agent(dict(name='Alpha', annot=dict(role='  '+'R'*50+'  ', task='private',group='private')))
     assert row['role']=='R'*40 and 'annot' not in row and 'task' not in row and 'group' not in row
 
+
+def test_running_tool_permissions_and_unknown_reasons_are_closed_values():
+    from dashboard.agent_process import PROCESS_INCOMPLETE
+    from dashboard.mobile_projection import project_agent
+
+    row = dict(name='Alpha', running=True, computer_use='off', browser_use=None,
+               browser_use_reason=PROCESS_INCOMPLETE, permission_source='process')
+    projected = project_agent(row)
+    assert projected['computer_use'] == 'off'
+    assert 'browser_use' not in projected
+    assert projected['browser_use_reason'] == PROCESS_INCOMPLETE
+    assert 'permission_source' not in projected
+    assert 'computer_use' not in project_agent(dict(row, running=False))
+    assert 'browser_use_reason' not in project_agent(dict(row, browser_use=True))
+    assert 'browser_use_reason' not in project_agent(dict(row, browser_use_reason='untrusted argv'))
+    assert 'browser_use_reason' not in project_agent(dict(row, permission_source=None))
+    for invalid in (None, 'Control', 1, {'mode': 'control'}):
+        assert 'computer_use' not in project_agent(dict(row, computer_use=invalid))
+
+
+def test_mobile_exposes_only_fixed_antigravity_launch_reasons():
+    from dashboard.agent_card import AGY_BROWSER_UNRECORDED
+    from dashboard.mobile_projection import project_agent
+
+    row = dict(name='Alpha', running=True, computer_use='view', computer_use_source='relay', browser_use=None,
+               browser_use_reason=AGY_BROWSER_UNRECORDED, permission_source='launch')
+    projected = project_agent(row)
+    assert projected['computer_use'] == 'view'
+    assert projected['computer_use_source'] == 'relay'
+    assert projected['browser_use_reason'] == AGY_BROWSER_UNRECORDED
+    assert 'browser_use_reason' not in project_agent(dict(row, browser_use_reason='private argv'))
+    assert 'browser_use_reason' not in project_agent(dict(row, running=False))
+    assert 'computer_use_source' not in project_agent(dict(row, computer_use_source='fixture string'))
+    assert 'computer_use_source' not in project_agent(dict(row, running=False))
+    assert project_agent(dict(row, browser_use=False, browser_use_source='launch'))['browser_use_source'] == 'launch'
+    assert 'browser_use_source' not in project_agent(dict(row, browser_use_source='launch'))
 
 def test_working_duration_is_only_the_current_upstream_display():
     from dashboard.mobile_projection import project_agent
@@ -176,6 +219,107 @@ def test_stopped_agent_cannot_keep_work_or_context():
     raw=inputs()['agents'];raw['agents'][0]['running']=False
     row=project_agents(raw)[0]
     assert row['act_state']=='' and row['ctx_used'] is None and row['state']=='gone'
+
+
+def test_running_agent_projects_bounded_decode_fields():
+    from dashboard.mobile_projection import project_agent
+    raw=dict(name='Alpha',running=True,act_state='work',decode_tps=120,decode_avg_tps=95,
+             decode_active=True,decode_estimated=True,decode_source='stream',decode_at=123)
+    row=project_agent(raw)
+    assert row['decode_tps']==120 and row['decode_avg_tps']==95
+    assert row['decode_active'] is True and row['decode_estimated'] is True
+    assert 'decode_source' not in row and 'decode_at' not in row
+    # Optional average and estimate are omitted when not valid/public.
+    lean=project_agent(dict(raw,decode_avg_tps=None,decode_estimated=False,decode_active=False))
+    assert lean['decode_tps']==120 and lean['decode_active'] is False
+    assert 'decode_avg_tps' not in lean and 'decode_estimated' not in lean
+
+
+@pytest.mark.parametrize('value',[None,'120',True,False,float('nan'),float('inf'),0,-1,0.09,5000.1])
+def test_invalid_decode_speed_is_never_forwarded(value):
+    from dashboard.mobile_projection import project_agent
+    raw=dict(name='Alpha',running=True,act_state='work',decode_tps=value,decode_avg_tps=95,
+             decode_active=True,decode_estimated=True)
+    row=project_agent(raw)
+    assert not any(key.startswith('decode_') for key in row), row
+
+
+def test_oversized_decode_values_are_omitted():
+    from dashboard.mobile_projection import project_agent
+    raw = dict(name='Alpha', running=True, act_state='work',
+               decode_tps=10**400, decode_avg_tps=10**400, decode_active=True)
+    assert not any(key.startswith('decode_') for key in project_agent(raw))
+    row = project_agent(dict(raw, decode_tps=120))
+    assert row['decode_tps'] == 120 and row['decode_active'] is True
+    assert 'decode_avg_tps' not in row
+
+
+def test_decode_fields_are_absent_when_stopped_or_retired():
+    from dashboard.mobile_projection import project_agent
+    raw=dict(name='Alpha',running=True,act_state='work',decode_tps=120,decode_avg_tps=95,
+             decode_active=True,decode_estimated=True)
+    for stopped in (dict(raw,running=False), dict(raw,running=False,state='finished'),
+                    dict(raw,running=True,retired=True), dict(raw,running=True,category='retired')):
+        assert not any(key.startswith('decode_') for key in project_agent(stopped))
+
+
+def test_compose_carries_decode_fields_into_the_snapshot():
+    data=inputs();clock=[100.0]
+    data['agents']['agents'][0].update(decode_tps=64,decode_avg_tps=60,decode_active=True,
+                                      decode_estimated=True,decode_at=100.0)
+    data['graph']['nodes']=data['agents']['agents']
+    store=SnapshotStore(lambda key:data[key],clock=lambda:clock[0])
+    agent=store.snapshot()['agents'][0]
+    assert (agent['decode_tps'],agent['decode_avg_tps'])==(64,60)
+    assert agent['decode_active'] is True and agent['decode_estimated'] is True
+    assert 'decode_at' not in agent
+    clock[0]+=11
+    data['agents']['agents'][0].update(running=False,decode_tps=900)
+    stopped=store.snapshot()['agents'][0]
+    assert not any(key.startswith('decode_') for key in stopped)
+
+
+@pytest.mark.parametrize('source', ['agents', 'graph'])
+def test_stale_snapshot_expires_decode_without_dropping_the_working_agent(source):
+    data = inputs()
+    clock = [140.0]
+    row = data['agents']['agents'][0]
+    row.update(decode_tps=800, decode_avg_tps=700, decode_active=False,
+               decode_estimated=True, decode_at=100.0)
+    if source == 'graph':
+        data['agents']['agents'] = []
+
+    def fetch(key):
+        if clock[0] > 140 and key in {'agents', 'graph'}:
+            raise OSError('roster unavailable')
+        return data[key]
+
+    store = SnapshotStore(fetch, clock=lambda: clock[0])
+    assert store.snapshot()['agents'][0]['decode_tps'] == 800
+
+    clock[0] = 400.0
+    boundary = store.snapshot()
+    assert boundary['sources'][source]['status'] == 'stale'
+    assert boundary['agents'][0]['decode_tps'] == 800
+    assert 'decode_at' not in boundary['agents'][0]
+
+    clock[0] = 400.001
+    with store._lock:
+        pending = store.snapshot()
+    assert pending['refreshing'] is True
+    for snapshot in (pending, store.snapshot()):
+        assert snapshot['sources'][source]['status'] == 'stale'
+        agent = snapshot['agents'][0]
+        assert agent['running'] is True and agent['act_state'] == 'work'
+        assert not any(key.startswith('decode_') for key in agent)
+
+
+@pytest.mark.parametrize('decode_at', [None, float('nan'), '99', 101])
+def test_snapshot_requires_a_valid_decode_measurement_time(decode_at):
+    data = inputs()
+    data['agents']['agents'][0].update(decode_tps=800, decode_at=decode_at)
+    agent = SnapshotStore(lambda key: data[key], clock=lambda: 100).snapshot()['agents'][0]
+    assert 'decode_tps' not in agent
 
 
 def test_real_roster_category_without_graph_state_remains_running():
@@ -411,3 +555,111 @@ def test_mobile_model_projection_keeps_raw_identifier_after_full_display(raw):
     agent=inputs()['agents']['agents'][0]
     agent.update(model=server._display_model(raw),model_raw=raw)
     assert project_agents({'agents':[agent]})[0]['model']==raw
+
+
+def test_harness_and_effort_cross_the_projection_only_as_known_values():
+    from dashboard.mobile_projection import project_agent
+    row=dict(name='Alpha',harness_kind='claude',effort='xhigh')
+    projected=project_agent(row)
+    assert (projected['harness'],projected['effort'])==('claude','xhigh')
+    # The program name is the fallback when no harness kind was recorded.
+    assert project_agent(dict(row,harness_kind=None,program='hermes'))['harness']=='hermes'
+    assert project_agent(dict(row,harness_kind='claude-code'))['harness']=='claude'
+    # A harness with no recorded effort carries no effort at all, not a filler.
+    assert 'effort' not in project_agent(dict(row,effort=None))
+    assert 'harness' not in project_agent(dict(row,harness_kind=None,program=''))
+    for invalid in ('shell','x'*32,'dsh/../sh',' claude','claude ','Claude Code',12,{'k':'claude'},True):
+        assert 'harness' not in project_agent(dict(row,harness_kind=invalid))
+    for invalid in ('XHigh','','xhigh ','-low','x'*33,3,False,{'k':'xhigh'}):
+        assert 'effort' not in project_agent(dict(row,effort=invalid))
+
+
+@pytest.mark.parametrize('harness,model,effort,count,index', [
+    ('claude', 'claude-opus-4-5-20251101', 'xhigh', 5, 3),
+    ('claude', 'claude-sonnet-4-6-20260101', 'high', 4, 2),
+    ('codex', 'gpt-6-sol', 'xhigh', 6, 3),
+    ('antigravity', 'gemini-3-pro', 'high', 5, 2),
+    ('dsh', 'deepseek-v4', 'high', 5, 2),
+    ('hermes', 'hermes-4-70b', 'high', 5, 2),
+])
+def test_scrubber_stops_come_from_the_model_ladder(harness, model, effort, count, index):
+    """The thumb sits on the same ladder the header's pips are drawn from."""
+    from dashboard.mobile_projection import project_agent
+    projected = project_agent(dict(name='Alpha', harness_kind=harness, model=model, model_raw=model,
+                                   effort=effort, running=True))
+    assert projected['effort_count'] == count
+    assert projected['effort_index'] == index
+    # The same ladder, mapped to five pips, is what the header shows.
+    pips = 1 + int(index * 4 / (count - 1) + .5)
+    assert projected['effort_step'] == pips
+
+
+def test_browser_mode_crosses_the_projection_with_the_desktop_words():
+    from dashboard.mobile_projection import project_agent
+    # The permission control's mode is what the desktop card prints.
+    row = dict(name='Alpha', running=True, browser_use=True,
+               permission_controls={'browser_use': {'mode': 'temporary', 'options': ['off', 'temporary']}})
+    assert project_agent(row)['browser_mode'] == 'temporary'
+    assert project_agent(dict(row, permission_controls={'browser_use': {'mode': 'personal'}}))['browser_mode'] == 'personal'
+    # A recorded launch mode stands in when no control was built.
+    assert project_agent(dict(row, permission_controls=None, browser_mode='personal'))['browser_mode'] == 'personal'
+    # Browser use off is off, whether or not a mode was recorded.
+    assert project_agent(dict(row, permission_controls=None, browser_use=False, browser_mode=None))['browser_mode'] == 'off'
+    # Anything outside the three words is dropped, never translated.
+    for bad in ('on', 'chrome', 'Personal', '', 1, ['temporary']):
+        projected = project_agent(dict(row, permission_controls=None, browser_mode=bad))
+        assert 'browser_mode' not in projected, bad
+    # Computer use keeps the desktop's own three values and nothing else.
+    assert project_agent(dict(row, computer_use='control'))['computer_use'] == 'control'
+    assert 'computer_use' not in project_agent(dict(row, computer_use='Control'))
+
+
+def test_model_display_and_effort_step_cross_as_bounded_values():
+    from dashboard.mobile_projection import project_agent
+    row=dict(name='Alpha',model='claude-opus-4-5-20251101',model_display='Opus 4.5',
+             harness_kind='claude',effort='xhigh')
+    projected=project_agent(row)
+    assert projected['model']=='claude-opus-4-5-20251101'
+    assert projected['model_display']=='Opus 4.5'
+    assert projected['effort_step']==4
+    # A Claude model has five detents; the pips are those five, in order.
+    assert project_agent(dict(row,effort='low'))['effort_step']==1
+    assert project_agent(dict(row,effort='medium'))['effort_step']==2
+    assert project_agent(dict(row,effort='high'))['effort_step']==3
+    assert project_agent(dict(row,effort='max'))['effort_step']==5
+    # minimal and ultra are not Claude levels: the value crosses, the pips do not.
+    for absent in ('minimal','ultra'):
+        projected=project_agent(dict(row,effort=absent))
+        assert projected['effort']==absent and 'effort_step' not in projected, absent
+    # `none` and `default` are recorded values, not missing ones: they cross as
+    # efforts that light no step, and never as "not recorded". They also sit on
+    # no detent, so the scrubber has no stop for them.
+    for recorded in ('none','default'):
+        projected=project_agent(dict(row,effort=recorded))
+        assert (projected['effort'],projected['effort_step'])==(recorded,0)
+        assert 'effort_index' not in projected and projected['effort_count']==5
+    # Codex carries six steps, and its pips follow the desktop formula
+    # 1+round(index*4/(n-1)) over that model's list, not a flat five.
+    codex=dict(row,harness_kind='codex',model='gpt-5.6-sol')
+    assert project_agent(dict(codex,effort='low'))['effort_step']==1
+    assert project_agent(dict(codex,effort='medium'))['effort_step']==2
+    assert project_agent(dict(codex,effort='high'))['effort_step']==3
+    assert project_agent(dict(codex,effort='xhigh'))['effort_step']==3
+    assert project_agent(dict(codex,effort='max'))['effort_step']==4
+    assert project_agent(dict(codex,effort='ultra'))['effort_step']==5
+    # The scrubber's stop and count, per ladder: Claude carries seven, Codex six.
+    assert project_agent(dict(row,effort='xhigh'))['effort_index']==3
+    assert project_agent(dict(row,effort='xhigh'))['effort_count']==5
+    assert 'effort_index' not in project_agent(dict(row,effort='minimal'))
+    assert project_agent(dict(codex,effort='xhigh'))['effort_index']==3
+    assert project_agent(dict(codex,effort='ultra'))['effort_count']==6
+    assert project_agent(dict(codex,effort='ultra'))['effort_index']==5
+    assert project_agent(dict(codex,effort='default'))['effort_step']==0
+    assert project_agent(dict(codex,effort='none'))['effort_step']==0
+    assert 'effort_step' not in project_agent(dict(row,effort=None))
+    # Without a recorded display name the raw identifier is the only label.
+    assert project_agent(dict(row,model_display=''))['model_display']=='claude-opus-4-5-20251101'
+    # A path, a control character or an over-long label is dropped, never trimmed.
+    for invalid in ('/Users/someone/model','C:/models/x','Opus\n4','x'*41,' Opus 4.5'):
+        projected=project_agent(dict(row,model_display=invalid))
+        assert 'model_display' not in projected, invalid

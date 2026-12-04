@@ -34,12 +34,42 @@ def fixtures(provider):
             raw('end', 'system', 'system', step_turn=dict(id='c'*32, phase='end', duration=3000))]
 
 
+def test_step_image_reference_is_scoped_to_the_mobile_reader_and_agent(monkeypatch):
+    event = raw('seen', step=dict(id='a'*32, phase='complete', tool='view_image', status='observed',
+                                  detail='diagram.png', image=dict(id='r'*32, label='diagram.png',
+                                  kind='image', path='/local/private/diagram.png')))
+    client = history.HistoryClient(18765)
+    upstream = dict(ok=True, provider='codex', events=[event])
+    monkeypatch.setattr(client, '_get', lambda *args, **kwargs: (200, upstream))
+    result = client.page('SampleAgent')
+    image = result['events'][0]['step']['image']
+    assert image == dict(kind='image', label='diagram.png', ref=image['ref'])
+    assert image['ref']!='r'*32 and '/local/private' not in json.dumps(result)
+    assert client._resolve_ref('SampleAgent', image['ref'], 'preview') == 'r'*32
+    with pytest.raises(LookupError, match='preview_expired'):
+        client._resolve_ref('OtherAgent', image['ref'], 'preview')
+
+
+@pytest.mark.parametrize(('provider','phase','tool'), [
+    ('codex', 'complete', 'view_image'), ('claude', 'call', 'Read'), ('dsh', 'call', 'read_image'),
+    ('hermes', 'call', 'vision_analyze'), ('antigravity', 'complete', 'view_file'),
+])
+def test_unavailable_image_has_a_status_and_no_preview_reference(provider,phase,tool):
+    event=raw('seen',step=dict(id='a'*32,phase=phase,tool=tool,status='observed',
+                               detail='diagram.png',image_unavailable=True))
+    projected,*_=history.project_page(dict(ok=True,provider=provider,events=[event]),
+                                     issue=lambda _: pytest.fail('unavailable image acquired an ID'))
+    step=projected[0]['step']
+    assert step['image_unavailable'] is True and 'image' not in step
+
+
 def collect(events, provider):
     node = shutil.which('node')
     if not node:
         pytest.skip('node is unavailable')
     code = (ROOT/'dashboard/mobile/conversation.js').read_text().split('/* Opt-in, read-only conversation history.')[0]
-    script = code + '\nconst m=OrreryMobileSteps.collect(' + json.dumps(events) + ',' + json.dumps(provider.title()) + ");console.log(JSON.stringify({groups:m.groups,consumed:[...m.consumed]}));"
+    label = provider if provider == 'dsh' else provider.title()
+    script = code + '\nconst m=OrreryMobileSteps.collect(' + json.dumps(events) + ',' + json.dumps(label) + ");console.log(JSON.stringify({groups:m.groups,consumed:[...m.consumed]}));"
     result = subprocess.run([node, '-'], input=script, text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
@@ -56,6 +86,31 @@ def test_native_projected_sequence_pairs_and_keeps_unknown_tools(provider):
     assert model['groups'][0]['steps'][1]['status'] == ('failed' if provider == 'claude' else 'observed')
     assert ('wrapper' in model['consumed']) == (provider == 'codex')
     assert model['groups'][0]['closed'] == (provider == 'codex')
+
+
+@pytest.mark.parametrize('provider', ['dsh', 'hermes', 'antigravity'])
+def test_idle_native_runs_show_steps_and_preserve_file_chip(provider):
+    result = raw('result', 'tool_result', arguments={'paths': ['/fixture/result-only.png']})
+    request = raw('call', step=dict(id='a'*32, phase='call', tool='Read', detail='notes.md', started=STAMP))
+    if provider == 'antigravity':
+        request['step'].update(phase='complete', status='observed')
+        result['text'] = 'unpaired result text'
+    else:
+        result['step'] = dict(id='a'*32, phase='result', status='done', ended=STAMP)
+    shown = raw('shown', references=[dict(label='comparison.png', kind='image', id='x'*32)])
+    shown['text'] = 'mcp__orrery_mail__show_files'
+    before = [raw('prompt', 'text', 'user'), request, result, shown, raw('reply', 'text')]
+    projected, _, _, _ = history.project_page(dict(ok=True, provider=provider, events=before),
+                                             issue=lambda ref: 'y'*32)
+    assert 'result-only' not in json.dumps(projected)
+    chip = next(e for e in projected if e['id']=='shown')
+    assert chip['shown'] and chip['files'] == [dict(label='comparison.png', kind='image', ref='y'*32)]
+    grouped = collect(projected,provider)
+    group, = grouped['groups']
+    assert [step['eventId'] for step in group['steps']] == ['call', 'shown']
+    assert [step['status'] for step in group['steps']] == [
+        'observed' if provider == 'antigravity' else 'done', 'observed']
+    assert set(grouped['consumed']) == {'call', 'result', 'shown'}
 
 
 @pytest.mark.parametrize('provider', ['claude', 'codex'])
@@ -119,6 +174,12 @@ def test_results_are_metadata_only_and_do_not_create_preview_grants():
     assert secret not in json.dumps(result)
     assert 'files' not in result
     assert history.project_event(raw('old-result', 'tool_result')) is None
+
+
+def test_projected_tool_call_id_only_accepts_opaque_ids_on_tool_rows():
+    assert history.project_event(raw('request', tool_call_id='a'*32))['tool_call_id'] == 'a'*32
+    assert 'tool_call_id' not in history.project_event(raw('request', tool_call_id='provider-call-id'))
+    assert 'tool_call_id' not in history.project_event(raw('message', 'text', tool_call_id='a'*32))
 
 
 @pytest.mark.parametrize('change', [dict(id='raw-call-id'), dict(id='A'*32), dict(phase='execute'), dict(phase=[]), dict(tool=''), dict(id=9)])

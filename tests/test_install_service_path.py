@@ -50,10 +50,12 @@ def test_dashboard_only_payload_copies_and_updates_internal_reader(tmp_path):
         assert done.returncode == 0, done.stderr
         assert (target / 'hooks/llm_secret_reader.py').read_bytes() == (ROOT / 'hooks/llm_secret_reader.py').read_bytes()
         assert (target / 'hooks/native_connections.py').read_bytes() == (ROOT / 'hooks/native_connections.py').read_bytes()
+        assert (target / 'hooks/notification_key.py').read_bytes() == (ROOT / 'hooks/notification_key.py').read_bytes()
         assert private.read_bytes() == b'keep configuration bytes'
         if _ == 0:
             (target / 'hooks/llm_secret_reader.py').write_bytes(b'old installed reader')
             (target / 'hooks/native_connections.py').write_bytes(b'old installed connection rules')
+            (target / 'hooks/notification_key.py').write_bytes(b'old notification key helper')
 
 
 def _codex_path_block() -> str:
@@ -215,6 +217,7 @@ def _fresh_render(tmp_path,*functions,commands='',overrides=None):
         MAIL_DIR=str(target/'mail'),SKILLS_DIR=str(target/'skills'),CONNECTIONS_DIR=str(target/'connections'),
         PERSISTENT_PROFILES_DIR=str(target/'profiles'),CLAUDE_JSON=str(tmp_path/'.claude.json'),
         CLAUDE_SKILLS_DIR=str(tmp_path/'.claude/skills'),CODEX_SKILLS_DIR=str(tmp_path/'.codex/skills'),
+        GEMINI_SKILLS_DIR=str(tmp_path/'.gemini/config/skills'),
         SAFE_MERGE_RESULT_FILE=str(target/'runtime/settings-merge-result.json'),
         MCP_MERGE_RESULT_FILE=str(target/'runtime/claude-mcp-merge-result.json'),
         NATIVE_MAIL_DEPLOYMENT_IDENTIFIED='true',NATIVE_MAIL_ENROLL_AVAILABLE='false',
@@ -245,7 +248,7 @@ def _normal_socket_witness():
 def _normal_manifest_input_check():
     """Check prepared inputs, without fabricating optional merge results."""
     names=('INSTALL_DIR','RUNTIME_DIR','REPO_ROOT','SCRIPT_DIR','ENV_FILE','MANIFEST',
-        'CLAUDE_SKILLS_DIR','CODEX_SKILLS_DIR','SAFE_MERGE_RESULT_FILE','MCP_MERGE_RESULT_FILE',
+        'CLAUDE_SKILLS_DIR','CODEX_SKILLS_DIR','GEMINI_SKILLS_DIR','SAFE_MERGE_RESULT_FILE','MCP_MERGE_RESULT_FILE',
         'NATIVE_MAIL_ENV','NATIVE_MAIL_RUNNER','NATIVE_MAIL_DEPLOYMENT','PYTHON_BIN',
         'AGENTSTACK_FRESH_SERVER_CONFIG','AGENT_MAIL_WATCHER_PATH','AGENT_MAIL_NAME_CAPABILITY_JSON')
     arguments=' '.join('"$'+name+'"' for name in names)

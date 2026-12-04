@@ -1,60 +1,237 @@
+from pathlib import Path
+import subprocess
+
 import pytest
-from scripts import ci_runner_plan as plan
+
+from scripts import ci_runner_plan, ci_test_scope
 
 
-def job(name, steps=(), conclusion="success", attempt=1):
-    return {"name": name, "id": 1, "run_attempt": attempt, "conclusion": conclusion,
-            "steps": [{"name": step, "conclusion": "success"} for step in steps]}
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github/workflows/tests.yml"
+FULL = dict.fromkeys(("DOCS", "PANE", "MACOS", "WINDOWS", "SECRET", "WATCHER", "PORTABLE"), "success")
+SHADOW = {**FULL, "PORTABLE": "skipped"}
+PANE = {**dict.fromkeys(FULL, "skipped"), "DOCS": "success", "PANE": "success"}
 
 
-def jobs_for(event):
-    versions = plan.versions_for(event)
-    jobs = [job(f"tests (python {v})", [plan.MACOS_TEST_STEP, plan.MACOS_BUILD_STEP] +
-                ([plan.SPLIT_EVIDENCE_STEP] if v == "3.12" else [])) for v in versions]
-    return jobs + [job(plan.PORTABLE_JOB,[plan.PORTABLE_TEST_STEP,plan.SPLIT_EVIDENCE_STEP]),
-                   job("native credential references (Ubuntu)"),
-                   job("portable startup (Windows)"),job("mail watcher (Linux)")]
+def job(name, *passed_steps, attempt=1, conclusion="success"):
+    return {"id": 1, "name": name, "run_attempt": attempt, "conclusion": conclusion,
+            "steps": [{"name": step, "conclusion": "success"} for step in passed_steps]}
 
 
-@pytest.mark.parametrize("event",["pull_request","push","schedule","workflow_dispatch"])
-def test_every_required_job_and_step_must_succeed(event):
-    jobs = jobs_for(event)
-    results = dict.fromkeys(plan.LANES,"success")
-    plan.verify(event,results,jobs)
-    for i in range(len(jobs)):
-        with pytest.raises(ValueError):
-            plan.verify(event,results,jobs[:i]+jobs[i+1:])
-    for lane in plan.LANES:
-        for outcome in ("cancelled","failure","skipped"):
-            with pytest.raises(ValueError):
-                plan.verify(event,{**results,lane:outcome},jobs)
-    for j in jobs:
-        for outcome in ("cancelled","failure","skipped"):
-            replacement={**j,"conclusion":outcome,"run_attempt":2}
-            with pytest.raises(ValueError):
-                plan.verify(event,results,[*jobs,replacement])
-        for step in j["steps"]:
-            replacement={**j,"steps":[s for s in j["steps"] if s!=step],"run_attempt":2}
-            with pytest.raises(ValueError):
-                plan.verify(event,results,[*jobs,replacement])
+def pane_job(version):
+    return job(f"pane frame replay (Ubuntu, Python {version})", ci_runner_plan.PANE_TEST_STEP)
 
 
-def test_compatibility_is_not_silently_lost():
-    assert plan.versions_for("push")==("3.12",)
-    assert plan.versions_for("pull_request")==("3.12",)
-    for event in ("schedule","workflow_dispatch"):
-        assert plan.versions_for(event)==("3.11","3.12","3.14")
-    with pytest.raises(ValueError):plan.versions_for("unknown")
+def mac_job(version, *, split=True):
+    steps = [ci_runner_plan.MACOS_TEST_STEP, ci_runner_plan.MACOS_BUILD_STEP]
+    if split and version == "3.12":
+        steps.append(ci_runner_plan.SPLIT_EVIDENCE_STEP)
+    return job(f"tests (python {version})", *steps)
 
 
-@pytest.mark.parametrize("version",["3.11","3.12","3.14"])
-def test_workflow_splits_only_312_and_keeps_existing_test_roots(version):
-    import subprocess
-    from pathlib import Path
-    workflow=(Path(__file__).resolve().parents[1]/".github/workflows/tests.yml").read_text()
-    block=workflow.split("      - name: Run full tests\n",1)[1].split("        run: |\n",1)[1].split("      - name:",1)[0]
-    script="\n".join(line[10:] for line in block.splitlines())
-    stub='python3() { printf "%s\\n" "$@"; }\nPYTHON_VERSION="$1" RUNNER_TEMP=/tmp/ci-plan-test\n'
-    result=subprocess.check_output(["/bin/bash","-c",stub+script,"fixture",version],text=True)
-    assert ("--ci-linux-lane=macos\n" in result)==(version=="3.12")
-    assert all(path+"\n" in result for path in ("tests/","integrations/","packages/agentstack_mail/tests/"))
+def portable_job():
+    return job(ci_runner_plan.PORTABLE_JOB, ci_runner_plan.PORTABLE_TEST_STEP, ci_runner_plan.SPLIT_EVIDENCE_STEP)
+
+
+def auxiliary_jobs():
+    return [job(name) for name in ci_runner_plan.AUXILIARY_JOBS]
+
+
+@pytest.mark.parametrize(("event", "versions"), [
+    ("pull_request", ("3.12",)),
+    ("push", ("3.12",)),
+    ("schedule", ("3.11", "3.12", "3.14")),
+    ("workflow_dispatch", ("3.11", "3.12", "3.14")),
+])
+def test_each_expected_python_shard_must_have_run(event, versions):
+    jobs = [*auxiliary_jobs(), portable_job(), *(make_job(version) for version in versions for make_job in (pane_job, mac_job))]
+    ci_runner_plan.verify("all", "false", event, False, FULL, jobs)
+    for index in range(len(jobs)):
+        with pytest.raises(ValueError, match="Required shard"):
+            ci_runner_plan.verify("all", "false", event, False, FULL, jobs[:index] + jobs[index + 1:])
+
+
+@pytest.mark.parametrize("lane", list(FULL))
+def test_full_gate_fails_if_a_required_lane_was_skipped(lane):
+    with pytest.raises(ValueError, match="Expected lane results"):
+        ci_runner_plan.verify("all", "false", "pull_request", False, {**FULL, lane: "skipped"},
+                              [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12"), portable_job()])
+
+
+def test_successful_python312_jobs_must_upload_case_evidence():
+    with pytest.raises(ValueError, match=ci_runner_plan.SPLIT_EVIDENCE_STEP):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
+                              [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12", split=False), portable_job()])
+    with pytest.raises(ValueError, match=ci_runner_plan.SPLIT_EVIDENCE_STEP):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
+                              [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12"),
+                               job(ci_runner_plan.PORTABLE_JOB, ci_runner_plan.PORTABLE_TEST_STEP)])
+
+
+def test_shadow_still_requires_the_full_macos_step_and_build():
+    jobs = [*auxiliary_jobs(), pane_job("3.12"), job("tests (python 3.12)", ci_runner_plan.MACOS_TEST_STEP)]
+    with pytest.raises(ValueError, match="Required shard"):
+        ci_runner_plan.verify("quota", "true", "pull_request", True, SHADOW, jobs)
+    with pytest.raises(ValueError, match="requires shadow=true"):
+        ci_runner_plan.verify("quota", "false", "pull_request", True, SHADOW, jobs)
+
+
+def test_installer_shadow_gate_does_not_require_the_split():
+    ci_runner_plan.verify("installer", "true", "pull_request", True, SHADOW,
+                          [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12", split=False)])
+
+
+def test_only_an_eligible_pr_can_skip_the_macos_and_windows_jobs():
+    docs_job = job(ci_runner_plan.DOCS_JOB, ci_runner_plan.PUBLICATION_STEP)
+    jobs = [pane_job("3.12"), docs_job]
+    ci_runner_plan.verify("pane", "false", "pull_request", True, PANE, jobs)
+    with pytest.raises(ValueError, match="unavailable"):
+        ci_runner_plan.verify("pane", "false", "pull_request", False, PANE, jobs)
+    with pytest.raises(ValueError, match="unavailable"):
+        ci_runner_plan.verify("pane", "false", "workflow_dispatch", True, PANE, jobs)
+    with pytest.raises(ValueError, match="Expected lane results"):
+        ci_runner_plan.verify("pane", "false", "pull_request", True, {**PANE, "MACOS": "success"}, jobs)
+
+
+def test_pane_gate_requires_publication_checks_even_if_the_docs_job_is_green():
+    jobs = [pane_job("3.12"), job(ci_runner_plan.DOCS_JOB)]
+    with pytest.raises(ValueError, match=ci_runner_plan.PUBLICATION_STEP):
+        ci_runner_plan.verify("pane", "false", "pull_request", True, PANE, jobs)
+
+
+def test_pane_publication_uses_full_history_and_the_release_and_identifier_checks():
+    workflow = WORKFLOW.read_text()
+    docs = workflow.split("  docs:\n", 1)[1].split("  secret-service-linux:\n", 1)[0]
+    assert "fetch-depth: 0" in docs
+    publication = docs.split(f"      - name: {ci_runner_plan.PUBLICATION_STEP}\n", 1)[1]
+    assert "if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'" in publication
+    assert "tests/test_no_personal_identifiers.py" in publication
+    assert "tests/test_docs_consistency.py" in publication
+    assert "tests/test_changelog_release.py" in publication
+
+
+def test_older_success_cannot_hide_a_failed_rerun():
+    failure = job("tests (python 3.12)", attempt=2, conclusion="failure")
+    with pytest.raises(ValueError, match="Required shard"):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
+                              [*auxiliary_jobs(), failure, pane_job("3.12"), mac_job("3.12"), portable_job()])
+
+
+@pytest.mark.parametrize(("scope", "version", "split"), [
+    ("all", "3.12", True),
+    ("all", "3.11", False),
+    ("all", "3.14", False),
+    ("installer", "3.12", False),
+    ("docs", "3.12", False),
+])
+def test_only_python312_full_scope_splits_macos_pytest(scope, version, split):
+    workflow = WORKFLOW.read_text()
+    macos = workflow.split("  tests:\n", 1)[1].split("  test-plan:\n", 1)[0]
+    full = macos.split("      - name: Run full tests\n", 1)[1].split("        run: |\n", 1)[1]
+    script = "\n".join(line[10:] for line in full.split("      - name:", 1)[0].splitlines())
+    stub = (
+        'python() { printf "%s\\n" tests/test_pane.py; }\n'
+        'python3() { printf "%s\\n" "$@"; }\n'
+        'TEST_SCOPE="$1" PYTHON_VERSION="$2" RUNNER_TEMP=/tmp/ci-plan-test\n'
+    )
+    arguments = subprocess.check_output(["bash", "-c", stub + script, "full", scope, version], text=True)
+    assert ("--ci-linux-lane=macos\n" in arguments) == split
+    assert "--ignore=tests/test_pane.py\n" in arguments
+    assert all(path + "\n" in arguments for path in ("tests/", "integrations/", "packages/agentstack_mail/tests/"))
+
+
+@pytest.mark.parametrize(("scope", "eligible", "expected"), [
+    ("pane", "true", "pane:false"),
+    ("pane", "false", "all:false"),
+    ("quota", "true", "quota:true"),
+    ("docs", "true", "docs:true"),
+    ("unknown", "true", "all:false"),
+])
+def test_workflow_scope_outputs_follow_the_policy(scope, eligible, expected):
+    workflow = WORKFLOW.read_text()
+    body = workflow.split("          case \"$scope\" in\n", 1)[1].split('          echo "scope=', 1)[0]
+    actual = subprocess.check_output(
+        ["bash", "-c", 'scope="$1"\nPANE_ELIGIBLE="$2"\ncase "$scope" in\n' + body
+         + 'printf "%s:%s" "$scope" "$shadow"', "classify", scope, eligible], text=True,
+    )
+    assert actual == expected
+
+
+def test_pane_cases_are_disjoint_from_the_macos_shards():
+    workflow = WORKFLOW.read_text()
+    pane = workflow.split("  pane-frame-replay:\n", 1)[1].split("  portable-startup:\n", 1)[0]
+    macos = workflow.split("  tests:\n", 1)[1].split("  test-plan:\n", 1)[0]
+    assert "runs-on: ubuntu-latest" in pane
+    assert "runs-on: macos-latest" in macos
+    for platform in (pane, macos):
+        assert "scripts.ci_test_scope --pane-replay-tests" in platform
+        assert "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" in platform
+        assert '\'["3.11", "3.12", "3.14"]\' || \'["3.12"]\'' in platform
+    assert 'pytest -q "${test_paths[@]}"' in pane
+    assert 'replay_args+=("--ignore=$file")' in macos
+    assert '${replay_args[@]}' in macos
+    pane_paths = set(ci_test_scope.PANE_REPLAY_TESTS)
+    for scope in ci_test_scope.MACOS_TESTS:
+        assert pane_paths.isdisjoint(ci_test_scope.selected_paths(scope, ROOT))
+
+
+def test_master_pane_selection_requires_opt_in_and_exact_merge_evidence():
+    workflow = WORKFLOW.read_text()
+    eligibility = workflow.split("  PANE_ELIGIBLE:", 1)[1].split("\njobs:", 1)[0]
+    assert "github.event_name == 'pull_request'" in eligibility
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in eligibility
+    assert "github.event.pull_request.base.ref == 'master' && vars.ORRERY_CI_PANE_SELECTED == 'on'" in eligibility
+    guard = '--verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"'
+    assert workflow.count(guard) == 2
+    classify = workflow.split("      - name: Classify pull request changes", 1)[1].split("      - uses:", 1)[0]
+    assert guard + " || scope=all" in classify
+    gate = workflow.split("  test-plan:", 1)[1]
+    assert "fetch-depth: 0" in gate
+    assert "if: env.SCOPE == 'pane'" in gate
+    assert gate.index(guard) < gate.index("Verify the selected jobs ran and passed")
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+@pytest.mark.parametrize("version", ["3.11", "3.12", "3.14"])
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped"])
+def test_daily_manual_compatibility_cannot_pass_if_one_version_fails(event, version, conclusion):
+    jobs = [*auxiliary_jobs(), portable_job(), *(make_job(v) for v in ci_runner_plan.FULL_PYTHONS for make_job in (pane_job, mac_job))]
+    failed = next(j for j in jobs if j["name"] == f"tests (python {version})")
+    failed["conclusion"] = conclusion
+    with pytest.raises(ValueError, match="Required shard"):
+        ci_runner_plan.verify("all", "false", event, False, FULL, jobs)
+
+
+def test_unknown_event_does_not_get_reduced_coverage():
+    with pytest.raises(ValueError, match="Unknown CI event"):
+        ci_runner_plan.verify("all", "false", "unexpected", False, FULL, [])
+
+
+def test_daily_and_manual_full_compatibility_remain_scheduled():
+    workflow = WORKFLOW.read_text()
+    assert "cron: '17 18 * * *'" in workflow
+    assert "workflow_dispatch:" in workflow
+    assert workflow.count("(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')") == 2
+
+
+@pytest.mark.parametrize("name", ci_runner_plan.AUXILIARY_JOBS)
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped"])
+def test_auxiliary_lane_requires_actual_successful_job_record(name, conclusion):
+    jobs = [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12"), portable_job(),
+            job(name, attempt=2, conclusion=conclusion)]
+    with pytest.raises(ValueError, match="Required shard"):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL, jobs)
+
+
+@pytest.mark.parametrize("extra", [
+    "tests (python 3.11)", "tests (python 3.14)",
+    "pane frame replay (Ubuntu, Python 3.11)", "pane frame replay (Ubuntu, Python 3.14)",
+])
+@pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled"])
+def test_pr_rejects_unexpected_compatibility_jobs_but_accepts_skipped(extra, conclusion):
+    jobs = [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12"), portable_job()]
+    ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
+                          [*jobs, job(extra, conclusion="skipped")])
+    with pytest.raises(ValueError, match="Unexpected compatibility jobs"):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
+                              [*jobs, job(extra, conclusion=conclusion)])

@@ -1,0 +1,291 @@
+"""Mobile launch form and failure copy against a private browser fixture."""
+import json
+import pytest
+
+from dashboard.mobile_spawn import MobileSpawn
+from mobile_reader_browser import phone  # noqa: F401
+from test_mobile_spawn import local_catalog
+
+
+def open_local_editor(phone, source=local_catalog):
+    _, js, wait, state = phone
+    state['spawn_catalog'] = MobileSpawn(source, None, None).catalog('fixture', configurable=True)
+    js("OrreryMobileTerminal.close();document.querySelector('#mobile-new-agent').click()")
+    wait("!document.querySelector('#spawn-editor').hidden")
+    js("""document.querySelector('#spawn-model-chip').click();
+        document.querySelector('#spawn-provider-tabs [aria-label=Local]').click();
+        document.querySelector('#spawn-settings-close').click();
+        const task=document.querySelector('#spawn-task');
+        task.value='Review the cache benchmark and summarize the result.';
+        task.dispatchEvent(new Event('input'));""")
+
+
+NO_CAUSE = 'No cause was recorded. See dashboard/logs/spawn.log on the computer.\n'
+
+
+def test_inline_folder_picker_quick_choices_search_and_demo(phone):
+    client, js, wait, state = phone
+    project = dict(index=0, path='/workspaces/projects', label='Projects')
+    archive = dict(index=1, path='/workspaces/archive', label='Archive')
+    recent = dict(index=2, path='/workspaces/projects/reports', label='reports')
+    package = dict(index=3, path='/workspaces/projects/packages', label='packages')
+    match = dict(index=4, path='/workspaces/projects/packages/cache-bench', label='cache-bench')
+    state['spawn_dirs'] = {
+        0: dict(roots=[project, archive], breadcrumbs=[project], directories=[package, recent], truncated=False),
+        1: dict(roots=[project, archive], breadcrumbs=[archive], directories=[], truncated=False),
+        3: dict(roots=[project, archive], breadcrumbs=[project, package], directories=[match], truncated=False),
+        4: dict(roots=[project, archive], breadcrumbs=[project, package, match], directories=[], truncated=False),
+    }
+    state['spawn_search'] = {(0, 'cache'): dict(directories=[match], truncated=False)}
+    source = {**local_catalog(), 'dirs': [project, archive]}
+    state['spawn_catalog'] = dict(MobileSpawn(lambda: source, None, None).catalog('fixture', configurable=True),
+                                  folder_picker=True, last_directory=recent)
+    js("OrreryMobileTerminal.close();document.querySelector('#mobile-new-agent').click()")
+    wait("!document.querySelector('#spawn-editor').hidden")
+    js("""const $folder=id=>document.getElementById(id);
+      const pickerClosed=()=>$folder('spawn-folder-picker').inert;
+      const currentFolder=()=>$folder('spawn-folder-crumbs').querySelector('[aria-current]')?.textContent;
+      $folder('spawn-task').value='Review the cache benchmark and summarize the result.';
+      $folder('spawn-task').dispatchEvent(new Event('input'));
+      $folder('spawn-folder-chip').click();""")
+    assert js("$folder('spawn-directory').value") == '0'
+    assert js("[...$folder('spawn-folder-quick').children].map(button=>[button.innerText,button.ariaLabel])") == [
+        ['reports', 'Last used: ' + recent['path']], ['Projects', 'Default: ' + project['path']],
+    ]
+    assert js("$folder('spawn-folder-roots').hidden && !$folder('spawn-folder-use').hidden && $folder('spawn-review-button').hidden")
+    assert js("getComputedStyle($folder('spawn-folder-picker')).transitionProperty.includes('grid-template-rows')")
+    js("$folder('spawn-folder-quick').firstElementChild.click()")
+    assert js("$folder('spawn-directory').value === '2' && pickerClosed()")
+    assert js("document.activeElement===$folder('spawn-folder-chip') && !$folder('spawn-review-button').hidden")
+    assert not any(operation == 'spawn' for operation, _ in state['calls'])
+
+    js("$folder('spawn-folder-chip').click();$folder('spawn-folder-quick').children[1].click();$folder('spawn-folder-chip').click()")
+    wait("$folder('spawn-folder-list').children.length===2")
+    js("$folder('spawn-folder-list').firstElementChild.click()")
+    wait("currentFolder()==='packages'")
+    assert js("""(() => {
+      const task = $folder('spawn-task').getBoundingClientRect();
+      const picker = $folder('spawn-folder-picker').getBoundingClientRect();
+      const action = $folder('spawn-folder-use').getBoundingClientRect();
+      return task.bottom < picker.top && task.left === picker.left && task.right === picker.right && action.right === task.right;
+    })()""")
+    client.call('Emulation.setEmulatedMedia', features=[{'name':'prefers-reduced-motion', 'value':'reduce'}])
+    assert js("getComputedStyle($folder('spawn-folder-picker')).transitionProperty === 'none'")
+    client.call('Emulation.setEmulatedMedia', features=[])
+    js("$folder('spawn-folder-use').click()")
+    assert js("$folder('spawn-directory').value === '3' && pickerClosed()")
+    js("$folder('spawn-folder-chip').click()")
+    wait("currentFolder()==='packages'")
+    js("$folder('spawn-folder-search').focus()")
+    client.call('Input.dispatchKeyEvent', type='rawKeyDown', key='Escape', code='Escape', windowsVirtualKeyCode=27)
+    client.call('Input.dispatchKeyEvent', type='keyUp', key='Escape', code='Escape', windowsVirtualKeyCode=27)
+    wait("$folder('spawn-sheet').open && pickerClosed()")
+    js("$folder('spawn-folder-chip').click()")
+    wait("currentFolder()==='packages'")
+    js("$folder('spawn-folder-locations').click()")
+    assert js("""$folder('spawn-folder-search-field').hidden && $folder('spawn-folder-quick').hidden
+      && !$folder('spawn-folder-roots').hidden""")
+    js("$folder('spawn-folder-roots').children[1].click()")
+    wait("currentFolder()==='archive' && $folder('spawn-folder-status').textContent==='No subfolders.'")
+    js("$folder('spawn-folder-locations').click();$folder('spawn-folder-roots').firstElementChild.click()")
+    wait("currentFolder()==='projects'")
+    js("$folder('spawn-folder-list').firstElementChild.click()")
+    wait("currentFolder()==='packages'")
+    js("$folder('spawn-folder-crumbs').querySelector('button').click()")
+    wait("$folder('spawn-folder-list').children.length===2")
+    js("""const searchFolder=$folder('spawn-folder-search');
+      searchFolder.value='cache';searchFolder.dispatchEvent(new Event('input'));""")
+    wait("$folder('spawn-folder-list').textContent.includes('cache-bench')")
+    assert js("$folder('spawn-folder-list').querySelector('small').textContent") == package['path']
+    assert js("!$folder('spawn-folder-use').hidden && $folder('spawn-review-button').hidden")
+
+    js("""window.OrreryDemoMask={};
+      window.OrreryDemo={on:false,ready:Promise.resolve(),refresh(state){this.on=state.on;}};""")
+    state['demo'] = dict(version=1, supported=True, on=True, words=[], identity={'users': ['fixture-user'], 'hosts': []})
+    js("window.OrreryMobileDemo.refresh().then(()=>true)")
+    wait("window.OrreryDemo.on && document.documentElement.dataset.demoSync === 'ready'")
+    assert js("searchFolder.value === 'cache' && $folder('spawn-folder-quick').children.length === 2")
+    assert js("$folder('spawn-folder-list').querySelector('small').textContent") == package['path']
+    js("$folder('spawn-folder-list').firstElementChild.click()")
+    wait("currentFolder()==='cache-bench'")
+    assert js("[...$folder('spawn-folder-crumbs').querySelectorAll('button, span')].map(item=>item.textContent)") == [
+        'projects', 'packages', 'cache-bench',
+    ]
+    js("$folder('spawn-folder-use').click();$folder('spawn-editor').requestSubmit()")
+    assert js("$folder('spawn-summary').querySelector('.spawn-summary-folder span').firstChild.textContent") == 'cache-bench'
+    assert js("$folder('spawn-summary').querySelector('.spawn-summary-folder').title") == 'Launch directory: ' + match['path']
+    state['spawn_receipt'] = {'state':'ready','name':'FixtureCurie'}
+    js("$folder('spawn-confirm').click()")
+    wait("$folder('spawn-notice').textContent.includes('is ready')")
+    [posted] = [body for operation, body in state['calls'] if operation == 'spawn']
+    assert posted['directory'] == 4 and posted['remember_directory'] is True
+
+
+def test_open_code_go_icon_and_provider_order(phone):
+    _, js, wait, state = phone
+    models = [
+        ('deepseek', 'DeepSeek', 'dsh'), ('opencode-go', 'OpenCode Go', 'hermes'),
+        ('gemini', 'Gemini', 'antigravity'), ('codex', 'Codex', 'codex-cli'),
+        ('claude', 'Claude', 'claude-code'),
+    ]
+    source = local_catalog()
+    source['providers'].extend([
+        {'id': provider, 'label': label, 'models': [{'id': provider+'-fixture'}],
+         'harnesses': [{'id': harness, 'available': True}]}
+        for provider, label, harness in models
+    ])
+    state['spawn_catalog'] = MobileSpawn(lambda: source, None, None).catalog('fixture', configurable=True)
+    js("OrreryMobileTerminal.close();document.querySelector('#mobile-new-agent').click()")
+    wait("!document.querySelector('#spawn-editor').hidden")
+    js("document.querySelector('#spawn-model-chip').click()")
+    wait("document.querySelector('#spawn-provider-tabs [aria-label=\"OpenCode Go\"] img')?.naturalWidth>0")
+    assert js("[...document.querySelectorAll('#spawn-provider-tabs button')].map(tab=>tab.getAttribute('aria-label'))") == [
+        'Claude','Codex','Gemini','OpenCode Go','DeepSeek','Local',
+    ]
+
+
+@pytest.mark.parametrize('reason, message', [
+    ('unsupported_tools', NO_CAUSE + 'Turn off optional tools or choose another harness.'),
+    ('model_unavailable', NO_CAUSE + 'Choose another model or harness.'),
+    ('/fixture/private configuration', NO_CAUSE + 'Check the launch settings and try again.'),
+    ({'failure_reason':'check_settings', 'failure_stage':'workspace',
+      'failure_text':'agentstack: cannot resolve repository metadata for invocation target'},
+     'Working folder: agentstack: cannot resolve repository metadata for invocation target\n'
+     'Check the launch settings and try again.'),
+    ({'failure_reason':'check_settings', 'failure_stage':'startup'},
+     'Agent start: no cause was recorded. See dashboard/logs/spawn.log on the computer.\n'
+     'Check the launch settings and try again.'),
+])
+def test_local_tool_selection_and_launch_failure(phone, reason, message):
+    _, js, wait, state = phone
+    open_local_editor(phone)
+    assert js("document.querySelector('#spawn-model-name').textContent") == 'inkling-2-mini (URL 1)'
+    assert js("document.querySelector('#spawn-harness').value") == 'hermes'
+    assert js("document.querySelector('#spawn-computer').getAttribute('aria-checked')") == 'true'
+    assert js("document.querySelector('#spawn-browser').closest('.spawn-tool').hidden")
+    js("const directory=document.querySelector('#spawn-directory');directory.value='1';directory.dispatchEvent(new Event('change'))")
+    assert not js("document.querySelector('#spawn-browser').closest('.spawn-tool').hidden")
+    assert js("document.querySelector('#spawn-browser').getAttribute('aria-checked')") == 'true'
+    js("directory.value='0';directory.dispatchEvent(new Event('change'));document.querySelector('#spawn-editor').requestSubmit()")
+    assert js("document.querySelector('#spawn-browser').getAttribute('aria-checked')") == 'false'
+    assert not js("Boolean(document.querySelector('#spawn-summary [aria-label^=Browser]'))")
+    state['spawn_receipt'] = {'state':'failed', **(reason if isinstance(reason, dict) else {'failure_reason':reason})}
+    js("document.querySelector('#spawn-confirm').click()")
+    wait("document.querySelector('#spawn-notice').textContent.startsWith('Launch failed.')")
+    assert js("document.querySelector('#spawn-notice').innerText") == 'Launch failed.\n' + message
+    assert js("document.querySelector('#spawn-result button').textContent") == 'Edit'
+    posted = [body for operation, body in state['calls'] if operation == 'spawn']
+    assert len(posted) == 1
+    assert posted[0]['computer'] and 'browser' not in posted[0]
+    js("document.querySelector('#spawn-result button').click()")
+    wait("!document.querySelector('#spawn-editor').hidden")
+    assert js("document.querySelector('#spawn-task').value") == posted[0]['task']
+
+
+def test_browser_icon_opens_three_modes_and_posts_the_choice(phone):
+    _, js, wait, state = phone
+    open_local_editor(phone, lambda: {**local_catalog(), 'browser_modes':{'hermes':['off','temporary','personal']}})
+    assert js("document.querySelector('#spawn-browser').getAttribute('aria-label')") == 'Browser: My Chrome'
+    js("document.querySelector('#spawn-browser').click()")
+    wait("document.querySelector('#spawn-browser-menu').matches(':popover-open')")
+    assert js("[...document.querySelectorAll('#spawn-browser-menu button:not([hidden])')].map(b=>b.textContent)") == [
+        'Off','Temporary Chrome','My Chrome']
+    js("document.querySelectorAll('#spawn-browser-menu button')[1].click()")
+    assert js("document.querySelector('#spawn-browser').dataset.browserMode") == 'temporary'
+    js("document.querySelector('#spawn-editor').requestSubmit()")
+    assert js("document.querySelector('#spawn-summary').textContent.includes('Temporary Chrome')")
+    state['spawn_receipt'] = {'state':'ready','name':'FixtureCurie'}
+    js("document.querySelector('#spawn-confirm').click()")
+    wait("document.querySelector('#spawn-notice').textContent.includes('is ready')")
+    posted = [body for operation, body in state['calls'] if operation == 'spawn']
+    assert posted[0]['browser_mode'] == 'temporary' and 'browser' not in posted[0]
+
+
+@pytest.mark.parametrize(('modes', 'fallback'), [
+    (['off','temporary','personal'], 'temporary'),
+    (['off','personal'], 'off'),
+])
+@pytest.mark.parametrize('unavailable', [False, True], ids=['probe-timeout', 'chrome-stopped'])
+def test_my_chrome_diagnosis_controls_default_and_manual_choice(phone, modes, fallback, unavailable):
+    _, js, wait, _ = phone
+    reason = ('Chrome is not running on Windows. Start Google Chrome.' if unavailable else
+              'ORRERY cannot check Windows Chrome from WSL. Check Windows interop.')
+    open_local_editor(phone, lambda: {**local_catalog(), 'browser_modes':{'hermes':modes},
+        'personal_browser_status':{'hermes':{'reason':reason, 'unavailable':unavailable}}})
+    assert js("document.querySelector('#spawn-browser').dataset.browserMode") == fallback
+    assert js("document.querySelector('#spawn-notice').textContent") == 'My Chrome: ' + reason
+    js("document.querySelector('#spawn-browser').click()")
+    wait("document.querySelector('#spawn-browser-menu').matches(':popover-open')")
+    assert js("document.querySelector('#spawn-browser-menu button:last-child').disabled") is unavailable
+    if not unavailable:
+        js("document.querySelector('#spawn-browser-menu button:last-child').click()")
+        assert js("document.querySelector('#spawn-browser').dataset.browserMode") == 'personal'
+    js("document.querySelector('#spawn-editor').requestSubmit()")
+    assert js("document.querySelector('#spawn-notice').textContent") == 'My Chrome: ' + reason
+
+
+def test_switching_to_antigravity_hides_tools_and_clears_the_launch_selection(phone):
+    _, js, wait, state = phone
+    catalog = local_catalog()
+    catalog['browser_modes'] = {'hermes':['off','temporary','personal']}
+    catalog['providers'].append({
+        'id':'gemini', 'label':'Antigravity', 'efforts':['low','high'],
+        'capabilities':{'standalone':True, 'effort_required':True},
+        'models':[{'id':'gemini-fixture'}],
+        'harnesses':[{'id':'antigravity', 'available':True, 'default':True}],
+    })
+    open_local_editor(phone, lambda: catalog)
+    js("""document.querySelector('#spawn-browser').click();
+        document.querySelectorAll('#spawn-browser-menu button')[1].click();
+        document.querySelector('#spawn-model-chip').click();
+        document.querySelector('#spawn-provider-tabs [aria-label=Antigravity]').click();""")
+    assert js("document.querySelector('#spawn-tools').hidden")
+    assert not js("document.querySelector('#spawn-browser-menu').matches(':popover-open')")
+    js("""const effort=document.querySelector('#spawn-effort');
+        effort.value='low';effort.dispatchEvent(new Event('change'));
+        document.querySelector('#spawn-settings-close').click();
+        document.querySelector('#spawn-editor').requestSubmit();""")
+    assert not js("Boolean(document.querySelector('#spawn-summary [aria-label^=Browser],#spawn-summary [aria-label^=Computer]'))")
+    state['spawn_receipt'] = {'state':'ready','name':'FixtureCurie'}
+    js("document.querySelector('#spawn-confirm').click()")
+    wait("document.querySelector('#spawn-notice').textContent.includes('is ready')")
+    [posted] = [body for operation, body in state['calls'] if operation == 'spawn']
+    assert posted['harness'] == 'antigravity' and posted['computer'] is False
+    assert 'browser' not in posted and 'browser_mode' not in posted
+
+
+@pytest.mark.parametrize('provider,harness', [
+    ('claude','claude-code'), ('codex','codex-cli'), ('deepseek','dsh'),
+    ('deepseek','hermes'), ('gemini','antigravity'),
+])
+def test_five_harnesses_offer_the_three_computer_use_modes(phone, provider, harness):
+    _, js, wait, state = phone
+    source = {
+        'dirs':[{'path':'/workspace','label':'Workspace'}],
+        'computer_modes':['off','view','control'],
+        'browser_modes':{'codex' if harness=='codex-cli' else harness:['off','temporary','personal']},
+        'providers':[{'id':provider,'label':provider,'capabilities':{'standalone':True},
+                      'models':[{'id':'fixture-model','default':True}],
+                      'harnesses':[{'id':harness,'available':True,'default':True}]}],
+    }
+    state['spawn_catalog'] = MobileSpawn(lambda:source, None, None).catalog('fixture', configurable=True)
+    js("OrreryMobileTerminal.close();document.querySelector('#mobile-new-agent').click()")
+    wait("!document.querySelector('#spawn-editor').hidden")
+    assert js("document.querySelector('#spawn-harness').value") == harness
+    for mode, label in [('off','Off'), ('control','Control'), ('view','View')]:
+        js("document.querySelector('#spawn-computer').click()")
+        wait("document.querySelector('#spawn-computer-menu').matches(':popover-open')")
+        assert js("[...document.querySelectorAll('#spawn-computer-menu button:not([hidden])')].map(b=>b.textContent)") == [
+            'Off','View','Control']
+        js("([...document.querySelectorAll('#spawn-computer-menu button')].find(b=>b.textContent==="+json.dumps(label)+")).click()")
+        assert js("document.querySelector('#spawn-computer').dataset.computerMode") == mode
+    js("""document.querySelector('#spawn-browser').click();
+        document.querySelectorAll('#spawn-browser-menu button')[1].click();
+        const task=document.querySelector('#spawn-task');task.value='Review the workspace.';
+        task.dispatchEvent(new Event('input'));document.querySelector('#spawn-editor').requestSubmit();""")
+    assert js("document.querySelector('#spawn-summary').textContent.includes('View')")
+    state['spawn_receipt'] = {'state':'ready','name':'FixtureCurie'}
+    js("document.querySelector('#spawn-confirm').click()")
+    wait("document.querySelector('#spawn-notice').textContent.includes('is ready')")
+    [posted] = [body for operation, body in state['calls'] if operation == 'spawn']
+    assert posted['computer'] == 'view' and posted['browser_mode'] == 'temporary'

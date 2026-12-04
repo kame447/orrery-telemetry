@@ -23,6 +23,9 @@ surface が獲得したもの（同じ fixture の `post_cutover_published` を�
 足したものです。Permission deny entry、negative instruction、Codex
 Bridge-local の operation は source-extraction の root にはなりません。
 
+標準の loopback MCP server は、ファイルの chip を表示する `show_files` も公開します。
+同じ fixture の `direct_local_published` に含まれます。[直接接続での使い方](api.md#mail-に直接つないでファイルを表示する)を参照してください。
+
 実装は次の順で進めました。
 
 1. provenance、live tool schema、caller-derived tool contract を freeze する。
@@ -56,7 +59,7 @@ ownership によって決まります。
 core の実装は、live の data/archive/tool-body の境界をそのまま renamed
 package へ copy し、fail-closed な FastMCP subclass を通して contract が
 名指す versioned tool だけを厳密に publish します。MCP resource と
-compatibility 対象外の 16 個の tool は publish されません。それらの本体は、
+compatibility 対象外の upstream tool は publish されません。それらの本体は、
 differential な作業で pruning してもマクロや storage の依存を壊さないと
 証明できるまで、internal only のままです。
 
@@ -120,6 +123,14 @@ instance モードの `ensure_project` は、インスタンス全体を指す�
 ホーム、インストール先、`/tmp` を追加すると実効パスと広い範囲の警告が出ます。
 変更先は `$AGENTSTACK_HOME/protected-roots.json` です。今回の版では台帳を
 予約フックから参照しないため、編集の保護設定には現在の起動・設定方法が適用されます。
+
+### 移行の事前検査
+
+`agentstack-scope-migrate plan [--json]` は、project → instance の切替が可能かを
+読むだけで調べます。Mail の管理形態、project の衝突、引き継ぐ保護、止める writer を
+出し、`ready` / `blocked` / `unknown` と終了コード 0 / 2 / 3 を返します。何も
+書き換えません。詳しくは [project → instance の事前検査](scope-migration-preflight.md)
+を参照してください。
 
 ## Install と lifecycle
 
@@ -207,7 +218,9 @@ pid が生きていることは正常な起動中の証明ではないので、�
 port がまだ閉じていれば **待たずに**そう報告して lock を手放します
 （sweep が lifecycle lock を長く握ると、operator の `stop` が
 「another lifecycle action is active」で拒否されるため）。port が開いて
-いれば health grace だけ待ちます。runner が exit した場合だけ pidfile を
+いれば health grace だけ待ちます。稼働中の legacy runner で `start` または
+`status` が health 失敗を報告するときは、最後の probe の結果
+（`timeout` や `HTTP 503` など）を添えます。runner が exit した場合だけ pidfile を
 消し、そう報告します。launchd が server を直接 supervise する経路では
 controller は runner を kill しないので、この変更の対象外です（health の
 待ちは同じ deadline を使います）。
@@ -325,8 +338,10 @@ timestamp を除外します。
 ## Archive commit の latency と startup 時の修復
 
 archive を書く tool は、返る前に SQLite を確実に更新し、audit file を
-書き込みます。それら file の Git commit は既定で非同期に queue される
-ため、Git history の構築は request の latency には含まれません。
+書き込みます。それら file の Git commit は既定で非同期に queue されます。
+queue が上限の100件に達すると、超過分をメモリに保持し、同じワーカーが
+投入順に処理します。非同期モードでは投入後に応答を返し、要求が Git の
+処理能力を上回る間はメモリ上の超過分が増えることがあります。
 `AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC=false` を設定すると旧来の同期的な
 挙動に戻せます。この kill switch は、deployment で queue や commit の
 失敗が観測された場合に備えて残してあります。
@@ -335,19 +350,25 @@ macOS では archive の stage と commit に native Git を使い、大きな i
 Python で読み書きする CPU 負荷を減らします。author・committer・message・
 Agent trailer と commit の順序、既存の commit hook の呼び出しと失敗の扱いは
 維持します。非同期 queue・batch のまとめ方・lock・retry と、macOS 以外の
-分岐は変更しません。index の形式や Git の利用者設定も変更しません。
+分岐は変更しません。index の形式や利用者の global Git 設定は変更しません。
 監査fileはignoreやtext/clean filterを通さず、生bytesとfile modeをindexへ登録します。
 
 trade-off は Git の projection に限られます。process や machine の
 hard shutdown は、tool が返った後で commit を取り消してしまうことが
 あります。database は commit されたままで、audit file は archive の
 working tree に uncommitted な file として残ります。次に server が
-起動したとき、既存の archive heal pass が stale な lock artifact を
+起動したとき、既存の archive heal pass が stale な Mail lock artifact（Git 自身の stale lock は GC の排他を取得できた場合のみ）を
 除去し、untracked かつ modified な audit file を発見して、service が
 work を受け付け始める前に同期的に commit します。recovery や
 maintenance の失敗は log されますが、database や file を破棄することは
 ありません。
 
+新規・既存の Mail archive を開くとき、その repository に限って
+`maintenance.auto=false` を設定し、通常の Git commit などに付随する
+自動メンテナンスを抑止します。設定に失敗した場合は log して処理を続け、
+native commit でもコマンド単位で自動メンテナンスを無効化します。
+開発対象 repository と global config、
+`gc.auto` のしきい値は変更しません。
 Startup では `git gc --auto` もチェックしますが、`.git` 以下の marker に
 よって最大でも 24 時間に 1 回にレート制限されます。この日次の上限に
 より、毎回の restart で object-count のチェックすら払わずに済みます。
@@ -355,6 +376,9 @@ Startup では `git gc --auto` もチェックしますが、`.git` 以下の ma
 loose-object や pack のしきい値がそれを必要だと判断したときだけです。
 Git が実際に maintenance を始めたときは、`gc.autoDetach=false` により、
 完了と失敗が startup の heal pass から観測可能なままになります。
+同一 archive では GC の期限判定・実行・成功 marker の更新を
+プロセス間の排他で保護し、別の process が実行中なら重複起動せずに
+終了します。
 
 規模感として、2026-08-14 の Tier-1 計測は、開発用 MacBook Pro、Python
 3.12.2、ephemeral な loopback server、空の scratch archive、3 回の
@@ -495,9 +519,10 @@ python3 scripts/measure_mail_notice.py sink \
   --event-fifo "$MEASURE_DIR/notice.fifo"
 ```
 
-画面は `measurement-ready` の固定表示です。raw/no-echoとbracketed pasteを有効にし、
-閉じたpaste frameの後のCRだけで到達を記録します。通知を画面へechoしないため、
-watcherの入力残留検査を自分で誘発しません。画面stdoutとevent FDを分離しています。
+画面に `measurement-ready` と空の入力欄を表示します。raw/no-echoとbracketed pasteを有効にし、
+貼り付けが完了したら本文の代わりに `[Pasted text #1]` を表示します。watcher はこの表示を
+確認して Enter を送り、計測器は閉じた paste frame の後の CR で到達を記録して入力欄を空にします。
+通知本文は画面に出さず、画面stdoutとevent FDを分離しています。
 `--event-fd` は既に継承できている専用pipe用です。tmux clientのFDがpaneへ自動継承されるとは
 仮定しないでください。collectorのready eventを確認してから送信します。
 

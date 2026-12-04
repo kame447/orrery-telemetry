@@ -167,7 +167,7 @@ def assert_conversation_only_roster(monkeypatch, launch, project):
         roster.setattr(server, "_provider_stall_view", lambda *_args: None)
         roster.setattr(server, "_codex_app_runtimes", lambda: {})
         roster.setattr(server, "_card_session_env", lambda _name, _session, key, value: environment.get(key) == value)
-        roster.setattr(server, "_AGENTS_REUSE", server._TimedReuse(0))
+        roster.setattr(server, "_AGENTS_REUSE", server._DisplayReuse(0))
         with dashboard_http_fixture(server) as httpd:
             httpd.timeout = 5
             request = threading.Thread(target=httpd.handle_request)
@@ -465,7 +465,9 @@ def test_resume_launch_failure_preserves_husk_and_original_mail_state(tmux_resum
     assert state['started'] is (failure is None)
     assert state['active'] is (True if failure is None else was_active)
     if failure is None:
-        assert sessions == {'$2': NAME}
+        assert sessions.get('$2') == NAME
+        assert sessions.get('$1', '').startswith(NAME + '.husk-')
+        assert result['warning'] == 'Original shell retained in ' + sessions['$1']
     else:
         assert sessions == {'$1': NAME}, (result, sessions)
         assert not any(c[:2] == ['tmux', 'kill-session'] and '$1' in c for c in state['commands'])
@@ -559,8 +561,11 @@ def test_real_isolated_tmux_preserves_husk_until_the_cli_gate_commits(monkeypatc
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert marker.read_text() == 'started'
-            assert len(sessions) == 1 and sessions[0].endswith(':' + NAME)
-            assert not sessions[0].startswith(old + ':')
+            assert len(sessions) == 2
+            assert any(row.endswith(':' + NAME) and not row.startswith(old + ':') for row in sessions)
+            retained = next(row.split(':', 1)[1] for row in sessions if row.startswith(old + ':'))
+            assert retained.startswith(NAME + '.husk-')
+            assert answer['warning'] == 'Original shell retained in ' + retained
         else:
             assert sessions == [old + ':' + NAME]
             assert not marker.exists()

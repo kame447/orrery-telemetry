@@ -12,11 +12,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from urllib.parse import urlsplit
 
 SERVER = "orrery-screen"
+VIEW_TOOLS = ("check_permissions", "list_apps", "list_windows", "get_window_state")
 TOOLS = (
-    "check_permissions", "list_apps", "list_windows", "get_window_state",
+    *VIEW_TOOLS,
     "launch_app", "click", "type_text", "press_key", "hotkey", "scroll", "set_value", "invoke_menu",
 )
 MODES = ("off", "view", "control")
@@ -99,8 +102,12 @@ class Store:
             conn.close()
 
     def launch(self, project, runtime, agent, generation, mode):
+        credential, _ = self._launch(project, runtime, agent, generation, mode)
+        return credential
+
+    def _launch(self, project, runtime, agent, generation, mode, *, resume_from=None):
         if mode is None and not self.path.exists():
-            return None
+            return None, None
         target = dict(zip(TARGET, (project, runtime, agent, generation)))
         identity = _validated_target(target)
         if mode is not None and mode not in MODES:
@@ -108,15 +115,22 @@ class Store:
         credential = secrets.token_urlsafe(32) if mode is not None else None
         with self.connect(create=mode is not None, write=True) as db:
             old = db.execute("""
-                SELECT project, runtime, agent, generation FROM current_launch WHERE runtime=? AND agent=?
+                SELECT project, runtime, agent, generation, computer_use
+                FROM current_launch WHERE runtime=? AND agent=?
             """, (runtime, agent)).fetchall()
+            if mode is not None and resume_from is not None:
+                # Rotate the binding and carry the lower mode in one transaction.
+                # Older Antigravity plans have no generation to compare.
+                previous = next((row["computer_use"] for row in old if row["project"] == project
+                                 and (resume_from == "" or row["generation"] == resume_from)), None)
+                mode = min(mode, previous if previous in MODES else "off", key=MODES.index)
             db.execute("DELETE FROM current_launch WHERE runtime=? AND agent=?", (runtime, agent))
             if credential is not None:
                 db.execute("INSERT INTO current_launch VALUES (?, ?, ?, ?, ?, ?, ?)",
                            (*identity, _digest(credential), mode, "default" if mode == "off" else "launch"))
         for previous in old:
-            binding_path(self, dict(previous)).unlink(missing_ok=True)
-        return credential
+            binding_path(self, {key: previous[key] for key in TARGET}).unlink(missing_ok=True)
+        return credential, mode
 
     def revoke(self, target):
         if not self.path.exists():
@@ -251,7 +265,106 @@ def _deployment_python(mail_env):
     return None
 
 
-def _python(mail_env):
+def _stat_key(path):
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _package_key(binary):
+    """The agentstack_mail files the probe actually imports.
+
+    The interpreter entry point can stay the same while the package is
+    replaced, so its stat is part of the cache key, not only the interpreter's.
+    """
+    entry = Path(binary)
+    # A virtualenv normally symlinks its Python executable to the base
+    # interpreter. Its packages and pyvenv.cfg still live beside the entry,
+    # not beside the resolved executable.
+    roots = dict.fromkeys((entry.parent.resolve().parent, entry.resolve().parent.parent))
+    keys = []
+    for root in roots:
+        config = root / "pyvenv.cfg"
+        keys.append((str(config), _stat_key(config)))
+        for pattern in ("lib/python*/site-packages/agentstack_mail/__init__.py",
+                        "lib/python*/site-packages/agentstack_mail/screen_mcp.py"):
+            for path in sorted(root.glob(pattern)):
+                keys.append((str(path), _stat_key(path)))
+    return tuple(keys)
+
+
+def _probe_key(candidates, explicit, mail_env):
+    resolved = []
+    for candidate in candidates:
+        if not candidate:
+            resolved.append(None)
+            continue
+        binary = shutil.which(candidate)
+        if not binary or (explicit and not Path(explicit).is_absolute()):
+            resolved.append((candidate, None))
+            continue
+        resolved.append((candidate, binary, _stat_key(binary), _package_key(binary)))
+    env = Path(mail_env).resolve() if mail_env else None
+    deployment = env.with_name("deployment.json") if env else None
+    return (
+        tuple(resolved),
+        explicit or "",
+        os.environ.get("AGENTSTACK_FRESH_PYTHON") or "",
+        os.environ.get("AGENTSTACK_MAIL_ENROLL_BIN") or "",
+        os.environ.get("AGENTSTACK_MAIL_ENV") or "",
+        _stat_key(env) if env else None,
+        _stat_key(deployment) if deployment else None,
+    )
+
+
+_POSITIVE_TTL = 300.0
+_NEGATIVE_TTL = 30.0
+_PROBE_CACHE = {}
+_PROBE_CACHE_MAX = 128
+_PROBE_LOCK = threading.Lock()
+
+
+def _probe_candidates(candidates, explicit, deadline):
+    for candidate in candidates:
+        if not candidate:
+            continue
+        binary = shutil.which(candidate)
+        if not binary or (explicit and not Path(explicit).is_absolute()):
+            continue
+        timeout = 8 if deadline is None else min(8, deadline - time.monotonic())
+        if timeout <= 0:
+            break
+        try:
+            result = subprocess.run([binary, "-I", "-c", "from agentstack_mail import screen_mcp"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return binary
+    return None
+
+
+def _remember_probe(key, binary):
+    now = time.monotonic()
+    _PROBE_CACHE[key] = (now, binary)
+    while len(_PROBE_CACHE) > _PROBE_CACHE_MAX:
+        oldest = min(_PROBE_CACHE, key=lambda item: _PROBE_CACHE[item][0])
+        _PROBE_CACHE.pop(oldest, None)
+
+
+def _python(mail_env, *, deadline=None, allow_cached=False):
+    """Return the interpreter that can import the screen relay.
+
+    The default checks every call.  Only a display caller may pass
+    ``allow_cached=True``; that choice is explicit so an action path cannot
+    inherit a stale answer by forgetting an argument.  Even a cached display
+    answer is keyed by the whole candidate list, the environment that selected
+    it, and the interpreter/package/deployment stat, so an upgrade or a changed
+    setting is a new key.  A real launch always probes again.
+    """
     explicit = os.environ.get("AGENTSTACK_SCREEN_PYTHON")
     enroll = os.environ.get("AGENTSTACK_MAIL_ENROLL_BIN")
     candidates = [explicit] if explicit else [
@@ -259,33 +372,48 @@ def _python(mail_env):
         str(Path(enroll).with_name("python")) if enroll else None,
         _deployment_python(mail_env or os.environ.get("AGENTSTACK_MAIL_ENV")),
     ]
-    for candidate in candidates:
-        if not candidate:
-            continue
-        binary = shutil.which(candidate)
-        if not binary or (explicit and not Path(explicit).is_absolute()):
-            continue
-        try:
-            result = subprocess.run([binary, "-I", "-c", "from agentstack_mail import screen_mcp"],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=8)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if result.returncode == 0:
-            return binary
-    raise ScreenStateError("SCREEN_RELAY_PYTHON_UNAVAILABLE", 503)
+    key = _probe_key(candidates, explicit, mail_env or os.environ.get("AGENTSTACK_MAIL_ENV"))
+    with _PROBE_LOCK:
+        if allow_cached:
+            hit = _PROBE_CACHE.get(key)
+            if hit is not None:
+                age = time.monotonic() - hit[0]
+                if age < (_POSITIVE_TTL if hit[1] else _NEGATIVE_TTL):
+                    if hit[1]:
+                        return hit[1]
+                    raise ScreenStateError("SCREEN_RELAY_PYTHON_UNAVAILABLE", 503)
+        binary = _probe_candidates(candidates, explicit, deadline)
+        _remember_probe(key, binary)
+    if binary is None:
+        raise ScreenStateError("SCREEN_RELAY_PYTHON_UNAVAILABLE", 503)
+    return binary
 
 
 def binding_path(store, target):
     return store.directory / ("binding-" + _digest(json.dumps(target, sort_keys=True)) + ".json")
 
 
-def definition(runtime_dir, project, agent, generation, mode, *, scope=None, origin=None, mail_env=None):
+def definition(runtime_dir, project, agent, generation, mode, *, scope=None, origin=None, mail_env=None,
+               allow_cached=False):
+    return launch_definition(runtime_dir, project, agent, generation, mode,
+                             scope=scope, origin=origin, mail_env=mail_env,
+                             allow_cached=allow_cached)[0]
+
+
+def launch_definition(runtime_dir, project, agent, generation, mode, *,
+                      scope=None, origin=None, mail_env=None, resume_from=None,
+                      allow_cached=False):
+    """Return the binding and its launch mode, optionally capped by the previous generation.
+
+    An empty resume_from is the legacy case where only the project/runtime/agent
+    identity was recorded.  ``allow_cached`` is display-only; the default
+    checks the relay interpreter on every call.
+    """
     runtime = launch_runtime(scope or runtime_dir)
     if mode is None:
         Store(runtime_dir).launch(project, runtime, agent, generation, mode)
-        return None
-    binary = _python(mail_env)
+        return None, None
+    binary = _python(mail_env, allow_cached=allow_cached)
     origin = origin or "http://127.0.0.1:" + os.environ.get("AGENTSTACK_PORT", "8770")
     endpoint = urlsplit(origin)
     if (endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port
@@ -295,11 +423,11 @@ def definition(runtime_dir, project, agent, generation, mode, *, scope=None, ori
     target = dict(zip(TARGET, (project, runtime, agent, generation)))
     binding_file = binding_path(store, target)
     try:
-        store.get(target)
+        mode = store.get(target)["computer_use"]
     except ScreenStateError as exc:
         if exc.status != 404:
             raise
-        credential = store.launch(project, runtime, agent, generation, mode)
+        credential, mode = store._launch(project, runtime, agent, generation, mode, resume_from=resume_from)
         binding = dict(project=project, runtime=runtime, generation=generation,
                        origin=origin, credential=credential)
         try:
@@ -321,4 +449,4 @@ def definition(runtime_dir, project, agent, generation, mode, *, scope=None, ori
                 "WSL_INTEROP", "WSL_DISTRO_NAME"):
         if os.environ.get(key):
             env[key] = os.environ[key]
-    return {"command": binary, "args": ["-I", "-m", "agentstack_mail.screen_mcp"], "env": env}
+    return {"command": binary, "args": ["-I", "-m", "agentstack_mail.screen_mcp"], "env": env}, mode

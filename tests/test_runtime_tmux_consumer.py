@@ -1,10 +1,12 @@
 """Effects after successful initial admission must recheck the actual target."""
+import json
 import os
 from pathlib import Path
 import runpy
 import socket
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import pytest
 ROOT=Path(__file__).resolve().parents[1]
 API=runpy.run_path(str(ROOT/'bin/lib/runtime_tmux.py'))
@@ -376,6 +378,45 @@ def test_actual_private_cli_retains_known_refusal_reason(consumer,monkeypatch,ca
     assert streams.out=='' and streams.err.strip()=='LEGACY_TARGET_IS_GLOBAL'
 
 
+def test_watcher_cli_keeps_one_private_draft_failure_sample(tmp_path, monkeypatch, capsys):
+    cli = runpy.run_path(str(ROOT / 'bin/lib/runtime_tmux_consumer.py'))
+    monkeypatch.setenv('AGENTSTACK_RUNTIME_DIR', str(tmp_path))
+    notice = tmp_path / 'input'
+    notice.write_text('fixture notice', encoding='utf-8')
+    path = tmp_path / 'notify-last-draft.json'
+    metadata = '/tmp/fixture.sock\t100\t%1\t200\t24\t0\t52\t1\tclaude'
+    rows = [f'Line {i}' for i in range(24)] + ['\x1b[2m❯ fixture notice\x1b[0m', '', 'a' * 1050]
+    kwargs_seen = []
+
+    def submit_text(pane, text, **kwargs):
+        kwargs_seen.append(kwargs)
+        if callback := kwargs.get('on_draft_failure'):
+            callback(metadata, rows)
+            kwargs['on_wait']('draft_not_confirmed')
+            return 'unknown'
+        return 'accepted'
+
+    fake = SimpleNamespace(submit_text=submit_text)
+    monkeypatch.setitem(cli['main'].__globals__, 'runpy', SimpleNamespace(
+        run_path=lambda item: API if Path(item).name == 'runtime_tmux.py' else {'LegacyConsumer': lambda *a, **kw: fake}))
+    args = ['submit-input', '%1', str(notice)]
+    for key in ('Alpha:41', 'Alpha:42'):
+        assert cli['main'](args + ['--notice', str(tmp_path / 'signal'), 'identity', key]) == 4
+        snapshot = json.loads(path.read_text(encoding='utf-8'))
+        assert snapshot['key'] == key
+        assert (snapshot['pane'], snapshot['cursor_x'], snapshot['cursor_y']) == ('%1', 52, 24)
+        assert snapshot['first_row'] == 7
+        assert snapshot['lines'] == rows[-20:-1] + ['a' * 1024]
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert not list(tmp_path.glob('.notify-last-draft-*'))
+    assert cli['main'](args + ['--notice', str(tmp_path / 'signal'), 'identity', 'Alpha:42', '--retry-pending']) == 4
+    assert kwargs_seen[-1]['retry_pending'] is True
+    assert cli['main'](args) == 0
+    assert 'on_draft_failure' not in kwargs_seen[-1]
+    assert json.loads(path.read_text(encoding='utf-8'))['key'] == snapshot['key']
+    assert capsys.readouterr().err.splitlines() == ['draft_not_confirmed'] * 3
+
+
 
 def test_actual_stop_group_cli_rechecks_after_pgid_before_signal(consumer,monkeypatch,capsys):
     from types import SimpleNamespace
@@ -549,3 +590,37 @@ def test_has_session_changing_inventory_cannot_prove_absence(consumer):
     c.transport.run=changing
     with pytest.raises(API['TargetError'],match='^TMUX_TARGET_CHANGED$'):
         c.command(['has-session','-t','=Missing'])
+
+
+def test_signal_message_id_reads_metadata_or_the_per_message_name(tmp_path):
+    cli = runpy.run_path(str(ROOT / 'bin/lib/runtime_tmux_consumer.py'))
+    with_metadata = tmp_path / '41.signal'
+    with_metadata.write_text(json.dumps({'message': {'id': 41}}))
+    assert cli['_signal_message_id'](with_metadata) == 41
+    named = tmp_path / '42.signal'
+    named.write_text('{}')
+    assert cli['_signal_message_id'](named) == 42
+    assert cli['_signal_message_id'](tmp_path / 'legacy.signal') is None
+
+
+def test_unread_retry_rearms_one_fresh_paste(tmp_path, monkeypatch):
+    cli = runpy.run_path(str(ROOT / 'bin/lib/runtime_tmux_consumer.py'))
+    monkeypatch.setenv('AGENTSTACK_RUNTIME_DIR', str(tmp_path))
+    signal = tmp_path / '41.signal'
+    signal.write_text('{}')
+    stat = signal.lstat()
+    identity = f'{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}'
+    state = tmp_path / 'notify-state.json'
+    state.write_text(json.dumps({'Alpha:41': {
+        'last_result': 'submit_failed', 'wait_reason': 'draft_not_confirmed',
+        'last_attempt_epoch': 1, 'editor_handoff_epoch': 1,
+    }}))
+    handoff = cli['_NotificationHandoff'](signal, identity, 'Alpha:41')
+    assert handoff.claim(resuming=False) is False
+    assert handoff.rearm() is True
+    assert handoff.claim(resuming=False) is True
+    entry = json.loads(state.read_text())['Alpha:41']
+    assert 'editor_rearmed' not in entry
+    assert handoff.mark_enter_attempted() is True
+    # Once this process sent Enter, a later retry must not paste again.
+    assert handoff.rearm() is False
