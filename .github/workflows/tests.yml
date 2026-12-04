@@ -121,12 +121,15 @@ jobs:
           files=$(python3 -m scripts.ci_linux_test_plan files)
           mapfile -t test_paths <<< "$files"
           python3 -m pytest -q -n 3 --dist loadfile -p scripts.ci_linux_test_plan \
-            --ci-linux-lane=ubuntu --ci-linux-evidence="$RUNNER_TEMP/ubuntu.json" "${test_paths[@]}"
+            --ci-linux-lane=ubuntu --ci-linux-evidence="$RUNNER_TEMP/ubuntu.json" \
+            --ci-linux-timing="$RUNNER_TEMP/ubuntu-timing.json" "${test_paths[@]}"
       - name: Upload Linux split case evidence
         uses: actions/upload-artifact@v4
         with:
           name: linux-split-evidence-ubuntu
-          path: ${{ runner.temp }}/ubuntu.json
+          path: |
+            ${{ runner.temp }}/ubuntu.json
+            ${{ runner.temp }}/ubuntu-timing.json
           if-no-files-found: error
           overwrite: true
 
