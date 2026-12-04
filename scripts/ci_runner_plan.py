@@ -17,6 +17,8 @@ PANE_TEST_STEP = "Replay real frames and the mutation matrix"
 DOCS_JOB = "documentation scope and consistency"
 PUBLICATION_STEP = "Check documentation and publication hygiene"
 FULL_LANES = ("MACOS", "WINDOWS", "SECRET", "WATCHER")
+AUXILIARY_JOBS = ("native credential references (Ubuntu)",
+                  "portable startup (Windows)", "mail watcher (Linux)")
 
 
 def verify(scope, shadow, event, pane_eligible, results, jobs):
@@ -43,6 +45,7 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
     if scope in {"docs", "pane"}:
         expected_jobs[DOCS_JOB] = (PUBLICATION_STEP,)
     if scope != "pane":
+        expected_jobs.update(dict.fromkeys(AUXILIARY_JOBS, ()))
         expected_jobs.update({f"tests (python {version})": (MACOS_TEST_STEP, MACOS_BUILD_STEP)
                               for version in versions})
     if scope == "all":
@@ -59,6 +62,13 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
         passed = {step["name"] for step in job.get("steps", []) if step["conclusion"] == "success"}
         if job.get("conclusion") != "success" or not set(steps) <= passed:
             raise ValueError(f"Required shard {name!r} did not pass all steps: {', '.join(steps)}")
+    unexpected = [
+        name for name, job in latest.items()
+        if name.startswith(("tests (python ", "pane frame replay (Ubuntu, Python "))
+        and name not in expected_jobs and job.get("conclusion") != "skipped"
+    ]
+    if unexpected:
+        raise ValueError(f"Unexpected compatibility jobs: {unexpected}")
 
 
 def main():

@@ -58,6 +58,12 @@ The daily run at 18:17 UTC and manual dispatch retain all three versions
 (3.11, 3.12 and 3.14). Pushes to master, scheduled runs and manual dispatch
 run the full test plan; release acceptance requires the full compatibility run.
 
+The full Python 3.12 plan partitions only the reviewed exact test cases in
+`scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
+(except the separately reviewed pane replay lane); the split gate verifies
+both artifacts and rejects omitted, duplicated or failed cases. Python
+3.11 and 3.14 retain their full macOS suite outside the pane replay lane.
+
 The four pane replay test files run on Ubuntu. Same-repository PRs in
 `kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129`,
 or targeting master after `ORRERY_CI_PANE_SELECTED=on` is set, run
