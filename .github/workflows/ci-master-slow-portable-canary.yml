@@ -1,0 +1,65 @@
+name: One-shot slow current-master portable verification
+
+on:
+  push:
+    branches: [ci/verify-master-slow-portable-20261204]
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    if: github.repository == 'kame447/orrery-telemetry' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.3.0'
+      - name: Install system test dependencies
+        run: sudo apt-get update && sudo apt-get install -y tmux lsof fswatch
+      - name: Install test tools into a private interpreter
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
+          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist uv -e ./packages/agentstack_mail
+          echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Verify all candidate cases on current Linux code
+        env:
+          PYTHONPATH: .:packages/agentstack_mail/src
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          cp ".github/ci_master_slow_portable/shard-$SHARD.txt" scripts/ci_linux_test_plan.txt
+          files=$(python3 -m scripts.ci_linux_test_plan files)
+          mapfile -t test_paths <<< "$files"
+          python3 -m pytest -q -n 3 --dist loadfile -p scripts.ci_linux_test_plan \
+            --ci-linux-lane=ubuntu --ci-linux-evidence="$RUNNER_TEMP/master-portable.json" "${test_paths[@]}"
+          python3 - <<'PYTHON'
+          from collections import Counter
+          import os
+          from pathlib import Path
+          from scripts.ci_linux_test_plan import read_reports, ubuntu_cases
+          expected = Counter((case, "passed") for case in ubuntu_cases())
+          actual = Counter(tuple(row) for row in read_reports(Path(os.environ["RUNNER_TEMP"]) / "master-portable.json"))
+          if actual != expected:
+              raise SystemExit(f"Evidence mismatch: {len(expected-actual)} missing or failed, {len(actual-expected)} unexpected")
+          print(f"Verified {sum(expected.values())} exact candidate cases on Ubuntu")
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-slow-portable-linux-${{ matrix.shard }}
+          path: ${{ runner.temp }}/master-portable.json
+          if-no-files-found: error
+          retention-days: 7
