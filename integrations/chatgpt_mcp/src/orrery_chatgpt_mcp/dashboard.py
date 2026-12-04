@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
+import secrets
 from urllib.parse import quote, urlsplit
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -18,6 +20,7 @@ _ROUTES = {
     ("GET", "/api/spawn-status"),
     ("GET", "/api/name-status"),
     ("GET", "/api/suggest-name"),
+    ("GET", "/api/spawn-names"),
     ("GET", "/api/edge-messages"),
     ("POST", "/api/spawn"),
 }
@@ -116,12 +119,41 @@ class DashboardClient:
         return value if value in ("available", "occupied", "unknown") else "unknown"
 
     def suggest_name(self) -> str | None:
+        """Use the dashboard's actual scientist vocabulary; never invent a name.
+
+        The dashboard accepts a scientist argument and may return a hyphenated
+        suggestion. This legacy gateway needs a separator-free exact identity
+        for create-only registration, so remove only the one known separator
+        before its separate availability check.
+        """
         try:
-            status, body = self._request("GET", "/api/suggest-name")
+            status, body = self._request("GET", "/api/spawn-names")
         except DashboardError:
             return None
-        if status == 200 and isinstance(body, dict) and isinstance(body.get("name"), str):
-            return body["name"]
+        if (status != 200 or not isinstance(body, dict)
+                or body.get("naming") != "adjective-scientist"
+                or not isinstance(body.get("names"), list)):
+            return None
+        scientists = sorted({
+            row["name"] for row in body["names"]
+            if isinstance(row, dict) and isinstance(row.get("name"), str)
+            and re.fullmatch(r"[A-Z][A-Za-z]{1,38}", row["name"])
+            and row.get("portrait") is True and row.get("status") == "available"
+        })
+        # Limit network calls if the dashboard cannot find a valid suggestion.
+        for scientist in secrets.SystemRandom().sample(scientists, min(8, len(scientists))):
+            try:
+                status, body = self._request("GET", "/api/suggest-name", {"scientist": scientist})
+            except DashboardError:
+                return None
+            raw = body.get("name") if isinstance(body, dict) else None
+            if status != 200 or not isinstance(raw, str):
+                continue
+            if not re.fullmatch(r"[A-Z][A-Za-z]+-?" + re.escape(scientist), raw):
+                continue
+            name = raw.replace("-", "", 1)
+            if re.fullmatch(r"[A-Z][A-Za-z]{2,39}", name):
+                return name
         return None
 
     def edge_messages(self, a: str, b: str, limit: int = 200) -> list[dict]:

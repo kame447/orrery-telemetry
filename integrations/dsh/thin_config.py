@@ -1,4 +1,4 @@
-"""Write an ordinary native dsh profile. No keys, provider imports or requests.
+"""Write an ordinary native dsh profile. No keys, model providers or requests.
 
 Ordinary config mistakes can launch the wrong route or expose credentials;
 validate references and representability before writing the launch plan.
@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import stat
+import subprocess
 import sys
 from urllib.parse import urlsplit
 
@@ -100,17 +102,23 @@ def validate_input(document):
         manifest = CONNECTIONS['read_manifest'](absolute(document['manifest_file']))
         backend_id = document['backend_id']
         kind, metadata = CONNECTIONS['resolve_connection'](manifest, backend_id)
+        if 'cwd' in document:
+            CONNECTIONS['require_workspace'](manifest, backend_id, document['cwd'])
         if 'backend_kind' in document and document['backend_kind'] != kind:
             raise ValueError('connection_kind_changed')
         dynamic = SERVER_MODELS['dynamic'](metadata)
-        if dynamic:
+        go = metadata.get('model_source') == CONNECTIONS['GO_MODEL_SOURCE']
+        if go:
+            SERVER_MODELS['model_id'](document['model'])
+            selected_url = CONNECTIONS['GO_INFERENCE']['dsh']
+        elif dynamic:
             selected_url = SERVER_MODELS['selection'](metadata, document)['server_url']
         elif document['model'] not in model_ids(metadata):
             raise ValueError('model_mismatch')
         helper = document.get('helper_model', 'same')
         if helper is None:
             helper = 'same'
-        if helper != 'same' and (dynamic or helper not in model_ids(metadata)):
+        if helper != 'same' and (dynamic or go or helper not in model_ids(metadata)):
             raise ValueError('invalid_helper_model')
         template = read(absolute(manifest['harnesses']['dsh']['config_file']))
         owner = read(absolute(template['generation_receipt']))
@@ -145,14 +153,19 @@ def validate_input(document):
                 raise ValueError('invalid_runtime')
         backend_file = absolute(template['backend_file'])
         backend = read(backend_file)['backends'][backend_id]
-        if dynamic:
+        if dynamic or go:
             context, _ = SERVER_MODELS['context'](metadata, {'meta': document.get('server_context')})
             base = SERVER_MODELS['api_base'](selected_url)
             if context < 16:
                 raise ValueError('invalid_compaction_context')
+            output_cap = document.get('server_output')
+            if output_cap is not None and (type(output_cap) is not int or not 1 <= output_cap <= 10000000):
+                raise ValueError('invalid_server_output')
+            output = min(SERVER_MODELS['DEFAULT_OUTPUT'], context // 4,
+                         output_cap if output_cap is not None else SERVER_MODELS['DEFAULT_OUTPUT'])
             backend = {**backend, 'base_url': base.removesuffix('/v1'), 'model': document['model'],
                 'model_definition': {'id': document['model'], 'contextWindow': context,
-                                     'maxTokens': min(SERVER_MODELS['DEFAULT_OUTPUT'], context // 4)}}
+                                     'maxTokens': output}}
             inputs = SERVER_MODELS['input_modalities'](document.get('server_input_modalities'))
             if inputs is not None:
                 backend['model_definition']['inputModalities'] = inputs
@@ -160,7 +173,11 @@ def validate_input(document):
         if url.scheme not in ('https', 'http') or not url.hostname or url.username or url.password:
             raise ValueError('invalid_backend_url')
         effort = document.get('effort')
-        if effort is not None and effort not in ('off', 'low', 'high', 'max'):
+        # The dashboard checks the model's declared list; this layer accepts
+        # the wire vocabulary the servers document (including medium/xhigh and
+        # Qwen's off/minimal), not the old four-value test set.
+        if effort is not None and effort not in ('none', 'off', 'minimal', 'low', 'medium',
+                                                 'high', 'xhigh', 'max', 'ultra'):
             raise ValueError('invalid_effort')
         plugin = root / 'integrations/dsh/orrery_tools.mjs'
         credential_plugin = root / 'integrations/dsh/keychain_credentials.mjs'
@@ -179,7 +196,7 @@ def validate_input(document):
                 raise ValueError('credential_reader_unavailable')
             reader = runpy.run_path(str(reader_file))
             reader['validate_ref'](credential_ref)
-            reader['validate_environment']()
+            reader['validate_environment'](credential_ref)
             reader_command = reader['command'](root, document['manifest_file'], backend_id, sys.executable)
             credential_context = reader['context']()
         else:
@@ -190,7 +207,7 @@ def validate_input(document):
         return dict(root=root, template=template, backend=backend, backend_file=backend_file,
                     node=node, runtime=runtime, entry=entry, plugin=plugin,
                     credential_plugin=credential_plugin, helper=helper, mcp_rows=rows,
-                    credential_ref=credential_ref, reader_command=reader_command,
+                    credential_ref=credential_ref, reader_command=reader_command, opencode_go=go,
                     credential_context=credential_context)
     except (KeyError, TypeError, OSError, json.JSONDecodeError):
         raise ValueError('invalid_configuration') from None
@@ -205,6 +222,93 @@ def link(source, target):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.symlink_to(source, target_is_directory=source.is_dir())
 
+
+def skill_root_stamp(root):
+    info = root.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(root)
+    return info.st_dev, info.st_ino, info.st_mtime_ns
+
+
+def build_personal_farm(source_root, target_home, *, include_ego):
+    """Symlink the personal skills into a private root, minus ego unless chosen.
+
+    Only the caller-owned ``dsh-agents-home`` may be replaced.  An empty farm
+    is still a farm: it keeps dsh from falling back to ~/.agents/skills.
+    """
+    target_home = Path(target_home)
+    if target_home.name != 'dsh-agents-home' or not target_home.is_absolute():
+        raise OSError('invalid personal skills farm')
+    if target_home.exists():
+        shutil.rmtree(target_home)
+    target_skills = target_home / 'skills'
+    target_skills.mkdir(parents=True, mode=0o700)
+    if source_root is not None and Path(source_root).is_dir():
+        for entry in sorted(Path(source_root).iterdir(), key=lambda item: item.name):
+            if entry.name == 'ego-browser' and not include_ego:
+                continue
+            try:
+                (target_skills / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            except OSError:
+                continue
+    agents_md = Path.home() / '.agents' / 'AGENTS.md'
+    if agents_md.is_file():
+        try:
+            (target_home / 'AGENTS.md').symlink_to(agents_md)
+        except OSError:
+            pass
+    os.chmod(target_home, 0o700)
+    return target_home
+
+def personal_skills(document, facts, product_root):
+    """Read the optional root and build the farm dsh will use as agents home."""
+    personal = document.get('personal_skills_home')
+    reason = document.get('personal_skills_reason')
+    farm = None
+    if document.get('program') == 'dsh':
+        state = Path(document.get('state_dir', ''))
+        if not state.is_absolute():
+            raise ValueError('personal_skills_root_unavailable')
+        farm = state / 'dsh-agents-home'
+    if farm is not None:
+        include_ego = (document.get('tools') or {}).get('browser_mode') == 'ego'
+        source = Path(personal) / 'skills' if isinstance(personal, str) and Path(personal).is_absolute() else None
+        if source is not None and not source.is_dir():
+            source, reason = None, 'personal_skills_root_unavailable'
+        try:
+            target_home = build_personal_farm(source, farm, include_ego=include_ego)
+        except OSError as exc:
+            raise ValueError('personal_skills_root_unavailable') from exc
+        return str(target_home), reason, set()
+    if personal is None:
+        return None, reason, set()
+    if not isinstance(personal, str) or '\0' in personal or not Path(personal).is_absolute():
+        return None, 'claude_config_dir_unresolved', set()
+    root = Path(personal) / 'skills'
+    try:
+        before = skill_root_stamp(root)
+    except OSError:
+        return None, 'personal_skills_root_unavailable', set()
+
+    provider = facts['runtime'] / 'node_modules/@deepseek-ai/dsh-skill-filesystem/lib/index.js'
+    inventory = Path(__file__).with_name('skill_inventory.mjs').resolve()
+    try:
+        result = subprocess.run(
+            [str(facts['node']), str(inventory), str(provider), str(root), str(product_root)],
+            env={}, capture_output=True, text=True, check=True, timeout=5,
+        )
+        shadowed = json.loads(result.stdout)
+        if not isinstance(shadowed, list) or not all(isinstance(name, str) for name in shadowed):
+            return None, 'personal_skills_scan_failed', set()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, 'personal_skills_scan_failed', set()
+
+    try:
+        if skill_root_stamp(root) != before:
+            return None, 'personal_skills_root_changed', set()
+    except OSError:
+        return None, 'personal_skills_root_unavailable', set()
+    return personal, None, set(shadowed)
 
 def generate(document):
     facts = validate_input(document)
@@ -229,10 +333,16 @@ def generate(document):
     # mail-only selection cannot promise to suppress unknown plugin clients.
     inherited = home / 'cordis.patch.yml'
     selection = document.get('mcp_selection', {})
-    if (selection.get('inherit') is False or selection.get('managed_screen')) and inherited.exists():
+    strict = (selection.get('inherit') is False or selection.get('managed_screen')
+              or selection.get('browser_mode') is not None)
+    if strict and inherited.exists():
         if inherited.read_text().strip() not in ('', '[]'):
             raise ValueError('inherited_mcp_conflict')
     config_dir = state / 'dsh-config'
+    # A new launch starts with its own effort and decode evidence.
+    for stale in ('effort.json', 'effort-pending.json', 'effort-applied.json',
+                  'effort-capability.json', 'decode.json', 'decode-totals.json'):
+        (state / stale).unlink(missing_ok=True)
     profile = home / 'profiles/orrery'
     profile.mkdir(parents=True, exist_ok=True)
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -250,12 +360,30 @@ def generate(document):
         raise ValueError('invalid_skill_roots')
     for skill in skill_roots:
         absolute(skill, directory=True)
+    # The personal skills a Claude child reads (harness_child.personal_skill_home).
+    # dsh-tui's preset owns skill discovery and ignores host patch rows, so they
+    # are offered as $DSH_AGENTS_HOME/skills, searched after DSH_HOME/skills.
     skills = facts['root'] / 'skills'
+    personal, personal_reason, personal_shadows = personal_skills(document, facts, skills)
+    shadowed = []
     if skills.is_dir():
         # Native scanner walks one level <name>/SKILL.md: link each skill.
         for skill in skills.iterdir():
             if skill.is_dir() and (skill / 'SKILL.md').is_file():
-                link(skill, home / 'skills' / skill.name)
+                target = home / 'skills' / skill.name
+                if skill.name in personal_shadows:
+                    # As the installer does for Claude, leave the name to the
+                    # personal skill; drop only the link an earlier launch made.
+                    if target.is_symlink() and target.resolve() == skill.resolve():
+                        target.unlink()
+                    shadowed.append(skill.name)
+                    continue
+                link(skill, target)
+    if personal or personal_reason:
+        save(state / 'personal-skills.json', {'agents_home': personal,
+            'reason': personal_reason, 'shadowed_product_skills': sorted(shadowed)})
+    else:
+        (state / 'personal-skills.json').unlink(missing_ok=True)
     backend = facts['backend']
     ref = 'ORRERY_DSH_PROVIDER_KEY'
     provider = {'apiKeyEnv': ref, 'baseURL': backend['base_url']}
@@ -272,9 +400,13 @@ def generate(document):
         guard_config['history_binding'] = document['history_binding']
     # In native patches, `name` is a match predicate, not a replacement.
     # Disable the bundled file/env source and insert our credentials service.
+    # Go's translated Messages routes reject DeepSeek-specific telemetry.
+    # Native Messages and thinking blocks still go through the pinned adapter.
     rows = [
         {'id': 'credentials', 'disabled': True},
         {'id': 'working-activity', 'disabled': True},
+        *({'id': plugin, 'config': {'enabled': False}}
+          for plugin in ('session-log-deepseek', 'plugin-package-inventory-deepseek') if facts['opencode_go']),
         {'id': 'llm-deepseek', 'inject': ['llm', 'credentials'], 'config': provider},
         {'id': 'agent-default-model', 'config': route},
         {'id': 'dsh-tui', 'config': tui},
@@ -347,6 +479,9 @@ def generate(document):
         protected.extend([str(settings_file), str(definitions)])
     return {'argv': argv, 'cwd': str(cwd), 'config_dir': str(config_dir),
             'env': {'DSH_HOME': str(home), 'DSH_TUI_DATA_DIR': str(tui_data), 'DSH_TUI_LANG': language,
+                    **({'DSH_PERMISSION_MODE': 'workspace-write' if document['child_sandbox']
+                        else 'danger-full-access'} if 'child_sandbox' in document else {}),
+                    **({'DSH_AGENTS_HOME': str(personal)} if personal else {}),
                     **facts['credential_context'],
                     'AGENTSTACK_LLM_KEY_FILES': json.dumps(protected),
                     'AGENTSTACK_LLM_KEY_DEFINITIONS': str(definitions)},

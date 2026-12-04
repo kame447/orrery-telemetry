@@ -27,8 +27,8 @@ def evidence(tmp_path):
 
 def test_verified_split_accepts_exactly_the_measured_batch(evidence):
     ubuntu = plan.ubuntu_cases()
-    assert len(ubuntu) == 1198
-    assert not any(case.startswith("tests/test_install_mail_update.py::") for case in ubuntu)
+    assert len(ubuntu) == 2356
+    assert sum(case.startswith("tests/test_install_mail_update.py::") for case in ubuntu) == 48
     assert plan.MACOS_CASES == REQUIRED_MACOS_CASES
     assert plan.MACOS_CASES.isdisjoint(ubuntu)
     assert evidence(plan.MACOS_CASES, ubuntu) == 0
@@ -42,7 +42,7 @@ def test_gate_rejects_missing_macos_filesystem_rehearsal(evidence, protected, ca
 
 def test_gate_rejects_cases_omitted_on_both_platforms(evidence, capsys):
     ubuntu = plan.ubuntu_cases()
-    case = min(ubuntu)
+    case = next(key for key in sorted(ubuntu) if key.startswith("tests/test_install_mail_update.py::"))
     assert evidence(plan.MACOS_CASES, ubuntu - {case}) == 1
     assert f"ubuntu: missing 1 ['{case}']" in capsys.readouterr().err
     assert evidence([], []) == 1

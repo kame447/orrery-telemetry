@@ -1,7 +1,11 @@
-"""Verify the current master's complete per-event CI plan."""
+"""Verify the required CI lanes and each Python shard's completed test steps."""
+
 import json
 import os
 import sys
+
+from scripts.ci_test_scope import MACOS_TESTS
+
 
 FULL_PYTHONS = ("3.11", "3.12", "3.14")
 MACOS_TEST_STEP = "Run full tests"
@@ -9,46 +13,78 @@ MACOS_BUILD_STEP = "Build and inspect agentstack-mail distribution"
 PORTABLE_JOB = "portable full cases (Ubuntu, Python 3.12)"
 PORTABLE_TEST_STEP = "Run the migrated full cases"
 SPLIT_EVIDENCE_STEP = "Upload Linux split case evidence"
-LANES = ("MACOS", "PORTABLE", "SECRET", "WINDOWS", "WATCHER")
+PANE_TEST_STEP = "Replay real frames and the mutation matrix"
+DOCS_JOB = "documentation scope and consistency"
+PUBLICATION_STEP = "Check documentation and publication hygiene"
+FULL_LANES = ("MACOS", "WINDOWS", "SECRET", "WATCHER")
+AUXILIARY_JOBS = ("native credential references (Ubuntu)",
+                  "portable startup (Windows)", "mail watcher (Linux)")
 
 
-def versions_for(event):
+def verify(scope, shadow, event, pane_eligible, results, jobs):
     if event not in {"pull_request", "push", "schedule", "workflow_dispatch"}:
-        raise ValueError("unknown CI event")
-    return FULL_PYTHONS if event in {"schedule", "workflow_dispatch"} else ("3.12",)
+        raise ValueError(f"Unknown CI event: {event!r}")
+    is_pr = event == "pull_request"
+    if scope not in {"all", "docs", "pane", *MACOS_TESTS}:
+        raise ValueError(f"Unknown test scope: {scope!r}")
+    if (scope != "all" and not is_pr) or (scope == "pane" and not pane_eligible):
+        raise ValueError(f"Scope {scope!r} is unavailable for this event or branch")
+    expected_shadow = "false" if scope in {"all", "pane"} else "true"
+    if shadow != expected_shadow:
+        raise ValueError(f"Scope {scope!r} requires shadow={expected_shadow}, got {shadow!r}")
 
+    expected_results = {"DOCS": "success", "PANE": "success"}
+    expected_results.update(dict.fromkeys(FULL_LANES, "skipped" if scope == "pane" else "success"))
+    expected_results["PORTABLE"] = "success" if scope == "all" else "skipped"
+    if results != expected_results:
+        raise ValueError(f"Expected lane results {expected_results}, got {results}")
 
-def verify(event, results, jobs):
-    versions = versions_for(event)
-    if results != dict.fromkeys(LANES, "success"):
-        raise ValueError("required CI lane missing or unsuccessful")
-    expected = {f"tests (python {version})": {MACOS_TEST_STEP, MACOS_BUILD_STEP}
-                for version in versions}
-    expected["tests (python 3.12)"].add(SPLIT_EVIDENCE_STEP)
-    expected[PORTABLE_JOB] = {PORTABLE_TEST_STEP, SPLIT_EVIDENCE_STEP}
-    expected.update(dict.fromkeys(("native credential references (Ubuntu)",
-                                    "portable startup (Windows)", "mail watcher (Linux)"), set()))
+    versions = FULL_PYTHONS if event in {"schedule", "workflow_dispatch"} else ("3.12",)
+    expected_jobs = {f"pane frame replay (Ubuntu, Python {version})": (PANE_TEST_STEP,)
+                     for version in versions}
+    if scope in {"docs", "pane"}:
+        expected_jobs[DOCS_JOB] = (PUBLICATION_STEP,)
+    if scope != "pane":
+        expected_jobs.update(dict.fromkeys(AUXILIARY_JOBS, ()))
+        expected_jobs.update({f"tests (python {version})": (MACOS_TEST_STEP, MACOS_BUILD_STEP)
+                              for version in versions})
+    if scope == "all":
+        expected_jobs["tests (python 3.12)"] += (SPLIT_EVIDENCE_STEP,)
+        expected_jobs[PORTABLE_JOB] = (PORTABLE_TEST_STEP, SPLIT_EVIDENCE_STEP)
+
+    # Partial reruns can leave successful shards in a prior attempt. Keep the
+    # newest record of each job, even when a previous attempt had succeeded.
     latest = {}
     for job in sorted(jobs, key=lambda job: (job["run_attempt"], job["id"])):
         latest[job["name"]] = job
-    for name, steps in expected.items():
+    for name, steps in expected_jobs.items():
         job = latest.get(name, {})
         passed = {step["name"] for step in job.get("steps", []) if step["conclusion"] == "success"}
-        if job.get("conclusion") != "success" or not steps <= passed:
-            raise ValueError(f"required job or step unsuccessful: {name}")
-    unexpected = [name for name, job in latest.items()
-                  if name.startswith("tests (python ") and name not in expected
-                  and job.get("conclusion") != "skipped"]
+        if job.get("conclusion") != "success" or not set(steps) <= passed:
+            raise ValueError(f"Required shard {name!r} did not pass all steps: {', '.join(steps)}")
+    unexpected = [
+        name for name, job in latest.items()
+        if name.startswith(("tests (python ", "pane frame replay (Ubuntu, Python "))
+        and name not in expected_jobs and job.get("conclusion") != "skipped"
+    ]
     if unexpected:
-        raise ValueError(f"unexpected compatibility jobs: {unexpected}")
+        raise ValueError(f"Unexpected compatibility jobs: {unexpected}")
 
 
 def main():
-    pages = json.load(sys.stdin)
-    jobs = [job for page in pages for job in page["jobs"]]
-    verify(os.environ["GITHUB_EVENT_NAME"], {lane: os.environ[lane] for lane in LANES}, jobs)
-    print("Verified every expected CI lane and Python version.")
+    scope, shadow = os.environ["SCOPE"], os.environ["SHADOW"]
+    results = {lane: os.environ[lane] for lane in ("DOCS", "PANE", "PORTABLE", *FULL_LANES)}
+    print(f"Scope: {scope} (shadow: {shadow}). Results: {results}")
+    try:
+        pages = json.load(sys.stdin)
+        jobs = [job for page in pages for job in page["jobs"]]
+        verify(scope, shadow, os.environ["GITHUB_EVENT_NAME"],
+               os.environ["PANE_ELIGIBLE"] == "true", results, jobs)
+    except (ValueError, KeyError, TypeError) as error:
+        print(f"Test plan failed: {error}")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

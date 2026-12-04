@@ -176,7 +176,14 @@ def read_definitions(paths):
                 raise ValueError('invalid adapter')
             keychain = adapter.get('keychain')
             credential_ref = adapter.get('credential_ref')
-            if credential_ref is not None:
+            if isinstance(credential_ref, dict) and credential_ref.get('store') == 'keychain':
+                if set(credential_ref) != {'store', 'service', 'account'} or not all(
+                        isinstance(value, str) and 0 < len(value) <= 256 and not value.startswith('-')
+                        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+                        for value in (credential_ref['service'], credential_ref['account'])):
+                    raise ValueError('invalid credential reference')
+                refs.append(('keychain', {'s': credential_ref['service'], 'a': credential_ref['account']}))
+            elif credential_ref is not None:
                 if (not isinstance(credential_ref, dict) or credential_ref.get('store') != 'secret-service'
                         or not isinstance(credential_ref.get('attributes'), dict)
                         or not credential_ref['attributes']
@@ -300,7 +307,24 @@ def decide(payload):
 def main():
     raw = sys.stdin.read()
     try:
-        denied = decide(json.loads(raw))
+        payload = json.loads(raw)
+        if sys.platform == 'darwin' and os.environ.get('TMUX'):
+            try:
+                from macos_consent_guard import check
+                cwd = Path(payload.get('cwd') or os.getcwd())
+                name = payload.get('tool_name', '').rsplit('.', 1)[-1].lower()
+                if name in {'exec_command', 'shell_command', 'shell'}:
+                    inputs = payload.get('tool_input') or {}
+                    if isinstance(inputs, str):
+                        inputs = json.loads(inputs)
+                    cwd /= inputs.get('workdir') or ''
+                reason = check(command_text(payload), cwd)
+            except (ImportError, AttributeError, TypeError, ValueError):
+                reason = None
+            if reason:
+                print(reason, file=sys.stderr)
+                return 2
+        denied = decide(payload)
     except Exception:
         denied = ('find-generic-password' in raw and ('-w' in raw or '-g' in raw)) or ('secret-tool' in raw and any(verb in raw for verb in ('lookup', 'search')))
     if denied:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the optional Google Antigravity / Gemini provider payload into an
+# Install the Google Antigravity / Gemini provider files into an
 # existing ORRERY core install.  This installer is deliberately additive: it
 # never replaces core Dashboard files and it never requires `agy` to be
 # installed merely to stage/test the provider payload.
@@ -20,13 +20,13 @@ Usage: scripts/install-gemini-provider.sh [options]
 
 Options:
   --install-dir PATH   ORRERY install dir (default ~/.agentstack)
-  --configure-mcp      add/update the Antigravity ORRERY Mail MCP entry
+  --configure-mcp      configure the Antigravity Mail MCP entry and Reader hook
   --dry-run            validate and print planned copies without mutation
   -h, --help           show this help
 
 This installer does not install Antigravity CLI, does not require `agy` for a
-dry run, and never changes Antigravity permission settings.  MCP configuration
-is changed only when --configure-mcp is explicit.
+dry run, and never changes Antigravity permission settings. Managed MCP and
+Reader hook configuration changes only when --configure-mcp is explicit.
 EOF
 }
 
@@ -133,6 +133,7 @@ FILES=(
   "bin/agentstack-gemini-stream"
   "hooks/spawn_gemini_child.sh"
   "hooks/spawn_gemini_preregistered.sh"
+  "hooks/gemini_interactive.py"
   "dashboard/provider_server.py"
   "dashboard/gemini_provider_runtime.py"
   "dashboard/assets/google.svg"
@@ -526,7 +527,7 @@ if command -v agy >/dev/null 2>&1; then
 else
   echo "$PROG: note: agy is not installed/on PATH; payload installation is still valid"
 fi
-echo "$PROG: usage polling is opt-in; see docs/antigravity.md for the enable marker."
+echo "$PROG: usage polling is opt-in; see https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md for the enable marker."
 
 if [[ "$DRY_RUN" == true ]]; then
   echo "$PROG: Gemini provider payload dry-run complete"

@@ -18,6 +18,7 @@ import selectors
 import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -31,12 +32,10 @@ _DEFAULT_MODELS = (
     "gemini-3.8-flash-medium",
     "gemini-3.8-flash-low",
 )
-_EFFORTS = ("low", "medium", "high", "xhigh")
-# Additional engines are accepted only when an installed agy CLI advertises
-# an effort-qualified ID, never by guessing model names from a provider prefix.
+_UNSUFFIXED_EFFORTS = ("low", "medium", "high")
+_EFFORTS = (*_UNSUFFIXED_EFFORTS, "xhigh")
 _CLI_CROSS_PROVIDER_PREFIXES = ("claude-", "gpt-oss-")
-# Dashboard launches require an explicit effort.  The direct CLI launchers keep
-# their historical ``high`` fallback; this declaration does not reach them.
+# Adjustable Dashboard models require an explicit effort.
 CAPABILITIES = {
     "effort": True,
     "effort_required": True,
@@ -44,8 +43,6 @@ CAPABILITIES = {
     "resume": False,
     "runtime": True,
     "transcript": False,
-    "standalone": False,
-    "worktree_required": True,
     "resources_required": True,
 }
 _ADAPTER_NAME = "spawn_gemini_preregistered.sh"
@@ -147,7 +144,7 @@ def _cli_models(binary: str) -> tuple[str, ...]:
 def _discover_models() -> tuple[str, ...]:
     # Use the same path as launch preflight. Services may exclude the CLI
     # installer's standard ~/.local/bin from their own PATH.
-    binary = _which(os.environ.get("AGENTSTACK_GEMINI_BIN") or "agy", _launch_path())
+    binary = _gemini_cli()
     if not binary:
         return ()
     try:
@@ -181,7 +178,12 @@ def _gemini_models(base: Any, *, discover: bool = True) -> tuple[list[str], str]
         if value and value not in values:
             values.append(value)
     discovered = _discover_models() if discover and not values else ()
-    models = values or list(dict.fromkeys((*_DEFAULT_MODELS, *discovered)))
+    if discovered:
+        # Keep the familiar default first when the CLI offers it. The account
+        # catalog is authoritative when a fallback model has been withdrawn.
+        preferred = (model for model in _DEFAULT_MODELS if model in discovered)
+        discovered = tuple(dict.fromkeys((*preferred, *discovered)))
+    models = values or list(discovered or _DEFAULT_MODELS)
     trusted_external = set(discovered) if not values else set()
     native = (
         ("claude", set(base._SPAWN_MODELS)),
@@ -207,18 +209,28 @@ def _gemini_models(base: Any, *, discover: bool = True) -> tuple[list[str], str]
     return models, ""
 
 
+def _fixed_effort(model: str) -> bool:
+    return model == "gemini-pro-orchestrator" or model.startswith("gemini-pro-orchestrator-")
+
+
 def _catalog_item(models: list[str]) -> dict:
     available = set(models)
+    cli_available = bool(_gemini_cli())
     model_efforts = {}
     for model in models:
-        family, _, level = model.rpartition("-")
+        if _fixed_effort(model):
+            model_efforts[model] = []
+            continue
+        family, separator, level = model.rpartition("-")
         model_efforts[model] = ([effort for effort in _EFFORTS
                                  if f"{family}-{effort}" in available]
-                                if level in _EFFORTS else list(_EFFORTS))
+                                if separator and level in _EFFORTS else list(_UNSUFFIXED_EFFORTS))
     return {
         "id": PROVIDER_ID,
         "label": "Antigravity",
         "program": "antigravity",
+        "harnesses": [{"id": "antigravity", "label": "Antigravity", "available": cli_available,
+                       "default": cli_available, "reason": None if cli_available else "runtime_not_prepared"}],
         "models": list(models),
         "default_model": models[0],
         "efforts": [effort for effort in _EFFORTS
@@ -226,7 +238,8 @@ def _catalog_item(models: list[str]) -> dict:
         "model_efforts": model_efforts,
         "effort_default": "" if CAPABILITIES["effort_required"] else "high",
         "provider_key": "google",
-        "capabilities": dict(CAPABILITIES),
+        "capabilities": {**CAPABILITIES, "standalone": sys.platform in {"darwin", "linux"},
+                         "worktree_required": sys.platform not in {"darwin", "linux"}},
     }
 
 
@@ -589,6 +602,10 @@ def _which(command: str, path: str) -> str:
     return shutil.which(command, path=path) or ""
 
 
+def _gemini_cli() -> str:
+    return _which(os.environ.get("AGENTSTACK_GEMINI_BIN") or "agy", _launch_path())
+
+
 def _git(git: str, *args: str) -> str:
     try:
         result = subprocess.run(
@@ -599,12 +616,7 @@ def _git(git: str, *args: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def _preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
-    """Check what the adapter needs before an identity is registered.
-
-    The adapter repeats these checks; failing here first avoids leaving a
-    retained registration behind for a launch that could never start.
-    """
+def _runtime_requirements(base: Any) -> tuple[dict, str]:
     hooks_dir = os.path.abspath(os.path.expanduser(base.HOOKS_DIR))
     adapter = os.path.join(hooks_dir, _ADAPTER_NAME)
     if not _executable(adapter):
@@ -617,39 +629,50 @@ def _preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
         if not _executable(helper):
             return {}, f"Gemini provider helper is not installed: {helper}"
     path = _launch_path()
-    if not _which(os.environ.get("AGENTSTACK_GEMINI_BIN") or "agy", path):
+    if not _gemini_cli():
         return {}, ("Antigravity CLI not found for provider gemini (expected agy). "
-                    "See https://github.com/kame447/orrery-telemetry/blob/master/docs/antigravity.md")
+                    "See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md")
     for command, label in (
         (os.environ.get("AGENTSTACK_PYTHON") or "python3", "selected Python"),
         ("tmux", "tmux"),
     ):
         if not _which(command, path):
             return {}, f"{label} not found for provider gemini"
-    git = _which("git", path)
-    if not git:
-        return {}, "git not found for provider gemini"
+    return {"adapter": adapter, "hooks_dir": hooks_dir, "home": home}, ""
 
-    base_rev = request["worktree_base"] or "HEAD"
-    if base_rev.startswith("-"):
-        return {}, f"worktree base must not start with '-': {base_rev}"
+
+def _preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
+    """Check what the adapter needs before an identity is registered."""
+    context, error = _runtime_requirements(base)
+    if error:
+        return {}, error
     work_dir = request["work_dir"]
     if not os.path.isdir(work_dir):
         return {}, f"dir does not exist: {work_dir}"
-    source_repo = _git(git, "-C", work_dir, "rev-parse", "--show-toplevel")
-    if not source_repo:
-        return {}, "provider gemini requires a git repository"
-    if not _git(git, "-C", source_repo, "rev-parse", "--verify", "--quiet",
-                f"{base_rev}^{{commit}}"):
-        return {}, f"could not resolve worktree base for provider gemini: {base_rev}"
-    boundary = resource_boundary_error(source_repo, resources)
-    if boundary:
-        return {}, boundary
+    resource_root = os.path.realpath(work_dir)
+    if request["worktree"]:
+        git = _which("git", _launch_path())
+        if not git:
+            return {}, "git not found for provider gemini"
+        base_rev = request["worktree_base"] or "HEAD"
+        if base_rev.startswith("-"):
+            return {}, f"worktree base must not start with '-': {base_rev}"
+        source_repo = _git(git, "-C", work_dir, "rev-parse", "--show-toplevel")
+        if not source_repo:
+            return {}, "provider gemini requires a git repository"
+        if not _git(git, "-C", source_repo, "rev-parse", "--verify", "--quiet",
+                    f"{base_rev}^{{commit}}"):
+            return {}, f"could not resolve worktree base for provider gemini: {base_rev}"
+        resource_root = source_repo
+    if resources:
+        boundary = resource_boundary_error(resource_root, resources)
+        if boundary:
+            return {}, boundary
     if not base._project_key():
         return {}, "AGENTSTACK_PROJECT_KEY or AGENTSTACK_VAULT is not configured"
-    if not request["dry_run"] and not base._runtime_agent_token(request["parent"]):
+    if not (request["standalone"] or request["dry_run"]) and not base._runtime_agent_token(request["parent"]):
         return {}, f"parent registration token unavailable for '{request['parent']}'"
-    return {"adapter": adapter, "hooks_dir": hooks_dir, "home": home}, ""
+    return context, ""
 
 
 def _write_task_file(base: Any, task: str) -> str:
@@ -740,7 +763,12 @@ def _install_catalog(base: Any, integration: _Integration) -> None:
         models, error = integration.availability()
         if error:
             return payload
-        payload["providers"] = [*providers, _catalog_item(models)]
+        provider = _catalog_item(models)
+        if provider["harnesses"][0]["available"]:
+            _, reason = _runtime_requirements(base)
+            if reason:
+                provider["harnesses"] = [{"id": "antigravity", "available": False, "reason": "runtime_not_prepared"}]
+        payload["providers"] = [*providers, provider]
         return payload
 
     base.spawn_names_payload = spawn_names_payload
@@ -758,16 +786,29 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
         unavailable = base._spawn_unavailable_error()
         if unavailable:
             return unavailable
+        if "worktree" in payload and not isinstance(payload["worktree"], bool):
+            return {"ok": False, "error": "worktree must be boolean"}
+        if "worktree" not in payload and not payload.get("standalone"):
+            payload = {**payload, "worktree": True}
         request, error = base._spawn_request(payload)
         if error:
             return error
-        if request["standalone"] and not CAPABILITIES["standalone"]:
+        standalone_supported = sys.platform in {"darwin", "linux"}
+        if request["standalone"] and not standalone_supported:
             return {"ok": False, "error": "standalone not supported for provider gemini"}
+        if not request["worktree"] and request["worktree_base"]:
+            return {"ok": False, "error": "worktree_base requires worktree for provider gemini"}
+        shared_workspace = not request["standalone"] and not request["worktree"]
+        if shared_workspace and not standalone_supported:
+            return {"ok": False, "error": "Antigravity without a worktree requires macOS or Linux"}
+        tools_args, tools_error = base._spawn_tools_args(payload, PROVIDER_ID, False, "")
+        if tools_error:
+            return {"ok": False, "error": tools_error}
         requested_model = str(payload.get("model") or "").strip()
-        # Native Gemini IDs keep the existing offline-compatible launch path.
-        # Cross-provider agy IDs must still exist in the CLI catalog at launch.
-        needs_discovery = requested_model.startswith(_CLI_CROSS_PROVIDER_PREFIXES)
-        models, error = integration.availability(discover=needs_discovery)
+        # Foreign engine IDs must come from the installed CLI, not a prefix.
+        # Explicit Gemini IDs retain upstream's no-discovery dry-run behavior.
+        models, error = integration.availability(
+            discover=requested_model.startswith(_CLI_CROSS_PROVIDER_PREFIXES))
         if error:
             return {"ok": False, "error": f"provider gemini unavailable: {error}"}
         model = requested_model or models[0]
@@ -782,29 +823,49 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
         if not permitted(model):
             return {"ok": False, "error": f"model not allowed for provider gemini: {model}"}
         effort = str(payload.get("effort") or "").strip().lower()
-        if not effort:
-            if CAPABILITIES["effort_required"]:
-                return {"ok": False, "error": "effort required for provider gemini"}
-            effort = "high"
-        if effort not in _EFFORTS:
-            return {"ok": False, "error": f"effort not allowed for provider gemini: {effort}"}
-        # The UI groups effort-qualified ids into one model family. Resolve
-        # the selected effort before registration so roster, log, and agy agree.
-        family, separator, model_effort = model.rpartition("-")
-        if separator and model_effort in _EFFORTS:
-            resolved_model = f"{family}-{effort}"
-            if not permitted(resolved_model):
-                return {"ok": False, "error": (
-                    f"model not allowed for provider gemini at effort {effort}: {resolved_model}"
-                )}
-            model = resolved_model
-        try:
-            resources = normalize_resources(payload.get("resources"))
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
+        if _fixed_effort(model):
+            if effort:
+                return {"ok": False, "error": f"effort is fixed for Gemini model: {model}"}
+        else:
+            if not effort:
+                if CAPABILITIES["effort_required"]:
+                    return {"ok": False, "error": "effort required for provider gemini"}
+                effort = "high"
+            family, separator, model_effort = model.rpartition("-")
+            suffixed = bool(separator) and model_effort in _EFFORTS
+            if effort not in (_EFFORTS if suffixed else _UNSUFFIXED_EFFORTS):
+                return {"ok": False, "error": f"effort not allowed for provider gemini: {effort}"}
+            # The UI keeps a native catalog ID for each model family.
+            if suffixed:
+                resolved_model = f"{family}-{effort}"
+                if not permitted(resolved_model):
+                    return {"ok": False, "error": (
+                        f"model not allowed for provider gemini at effort {effort}: {resolved_model}"
+                    )}
+                model = resolved_model
+        if request["standalone"]:
+            if payload.get("resources") not in (None, ""):
+                return {"ok": False, "error": "resources require a parent for provider gemini"}
+            resources = ""
+        else:
+            try:
+                resources = normalize_resources(payload.get("resources"))
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         context, error = _preflight(base, request, resources)
         if error:
             return {"ok": False, "error": error}
+        if tools_args or shared_workspace:
+            tools = base._child_tools_module()
+            try:
+                selection = tools.normalize(tools=payload.get("tools"))
+                cwd = request["work_dir"] if not request["worktree"] else None
+                tools.agy_validate_selection(selection, cwd=cwd)
+                mode = selection["tools"].get("browser_mode")
+                if mode in ("temporary", "personal"):
+                    tools._browser_mcp(mode)
+            except (OSError, tools.ToolsError) as exc:
+                return {"ok": False, "error": str(exc)}
 
         task_file = ("<gemini-task-file>" if request["dry_run"]
                      else _write_task_file(base, request["task"]))
@@ -814,9 +875,9 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
                 program="antigravity",
                 model=model,
                 script=context["adapter"],
+                provider_args=(*tools_args, "--no-worktree") if shared_workspace else tools_args,
                 effort=effort,
-                standalone_supported=CAPABILITIES["standalone"],
-                worktree_required=CAPABILITIES["worktree_required"],
+                standalone_supported=standalone_supported,
                 # The adapter hands the full task to Antigravity and reports the
                 # result itself; a task mail would be a second, conflicting copy.
                 task_mail=False,

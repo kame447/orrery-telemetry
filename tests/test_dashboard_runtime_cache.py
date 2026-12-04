@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from time import perf_counter
 
 import pytest
 
+from dashboard import harness_activity
 import dashboard.server as server
 
 
@@ -220,9 +222,8 @@ def test_claude_auto_mode_without_statusline_keeps_current_work():
 @pytest.mark.parametrize('footer', [
     '⏵⏵ auto mode on',
     '  ⏵⏵ auto mode on (shift+tab to cycle)',
-    '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 1 agent',
     '  ⏵⏵ accept edits on (shift+tab to cycle)',
-    '  ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt',
+    '  ⏵⏵ accept edits on (shift+tab to cycle) · ← 1 agent',
 ])
 @pytest.mark.parametrize('current,state', [
     (_OLD_WORK, 'work'),
@@ -348,6 +349,86 @@ def test_reply_above_a_named_input_border_is_not_work():
     assert parsed["act_state"] == "wait"
 
 
+# Transcribed from a 39-column pane (2026-11-30). The custom status line is
+# clipped before "used", which must not hide the live spinner above the input.
+_CLAUDE_39_COL_WORK = (
+    '     cd "/path/to/some/project" && for f in\n'
+    '     models/MODEL_*v1.3.229*.md; d…\n'
+    '\n'
+    '✶ Determining… (5m 3s · thinking)\n'
+    '   ✔ Update installed · Restart to u…\n'
+    '─────────────────────── StarryGalileo ─\n'
+    '❯ \n'
+    '───────────────────────────────────────\n'
+    '  Local AI | Sonnet 5.5 | ctx: 36% u…\n'
+    '  ⏵⏵ auto mode on · ⧉ 3 · esc to int…\n'
+)
+
+
+def test_narrow_claude_work_survives_a_clipped_statusline():
+    parsed = server._parse_runtime(_CLAUDE_39_COL_WORK)
+    assert (parsed['act_state'], parsed['work_secs'], parsed['work_disp']) == (
+        'work', 303, '5m03s')
+    # A clipped "u…" is composer chrome only; it must not invent ctx_used.
+    assert parsed['ctx_used'] is None
+
+
+@pytest.mark.parametrize('status', [
+    '✶ Determining… (5m 3s · thinking)',
+    '✶ Determining… (5m 3s · ↓ 23.2k tokens)',
+    '✶ Determining… (5m 3s · thought for 2s)',
+])
+@pytest.mark.parametrize('notice', [True, False])
+def test_narrow_claude_work_shapes(status, notice):
+    lines = _CLAUDE_39_COL_WORK.splitlines()
+    lines[3] = status
+    if not notice:
+        del lines[4]
+    parsed = server._parse_runtime('\n'.join(lines) + '\n')
+    assert parsed['act_state'] == 'work'
+    assert parsed['work_secs'] == 303
+
+
+def test_wide_claude_work_keeps_the_existing_shape():
+    screen = (
+        '✶ Determining… (5m 3s · ↓ 23.2k tokens)\n'
+        '────────────────────────────────────────────────────────────────────────────────\n'
+        '❯ \n'
+        '────────────────────────────────────────────────────────────────────────────────\n'
+        '  Local AI | Sonnet 5.5 | ctx: 36% used\n'
+        '  ⏵⏵ auto mode on (shift+tab to cycle) · ⧉ 3 · esc to interrupt\n'
+    )
+    parsed = server._parse_runtime(screen)
+    assert (parsed['act_state'], parsed['work_secs'], parsed['ctx_used']) == ('work', 303, 36)
+
+
+@pytest.mark.parametrize('marker', [
+    '✻ Cooked for 8s',
+    '⏺ The parser keeps the last line…',
+])
+def test_narrow_claude_completion_and_reply_ellipsis_are_not_work(marker):
+    screen = (_CLAUDE_39_COL_WORK
+              .replace('✶ Determining… (5m 3s · thinking)', marker)
+              .replace('⏵⏵ auto mode on · ⧉ 3 · esc to int…', '⏵⏵ auto mode on'))
+    parsed = server._parse_runtime(screen)
+    assert parsed['act_state'] == 'wait'
+    assert parsed['work_secs'] is None
+
+
+def test_narrow_claude_clipped_interrupt_hint_is_work_between_spinner_renders():
+    screen = (_CLAUDE_39_COL_WORK
+              .replace('✶ Determining… (5m 3s · thinking)\n', '⏺ Running the command.\n'))
+    parsed = server._parse_runtime(screen)
+    assert (parsed['act_state'], parsed['work_disp']) == ('work', None)
+
+
+@pytest.mark.parametrize('hint', ['type esc to int…', 'esc to cancel…', 'esc to'])
+def test_narrow_claude_footer_prose_does_not_invent_work(hint):
+    screen = (_CLAUDE_39_COL_WORK
+              .replace('✶ Determining… (5m 3s · thinking)\n', '⏺ Finished.\n')
+              .replace('esc to int…', hint))
+    assert server._parse_runtime(screen)['act_state'] == 'wait'
+
 
 def test_claude_completion_timestamp_does_not_join_the_update_hint():
     # Reproduce the completion and tip rows from an idle Channels pane.
@@ -357,6 +438,30 @@ def test_claude_completion_timestamp_does_not_join_the_update_hint():
     )
     parsed = server._parse_runtime(_OLD_WORK + "\n" + current + _CLAUDE_NAMED_INPUT)
     assert (parsed["act_state"], parsed["work_secs"], parsed["last_disp"]) == ("wait", None, "1s")
+
+
+@pytest.mark.parametrize("mode", [
+    "auto mode on · 2 shells · ⧉ index{interrupt} · ↓ to manage",
+    "auto mode on (shift+tab to cycle) · ⧉ 3{interrupt}",
+    "accept edits on (shift+tab to cycle){interrupt}",
+])
+@pytest.mark.parametrize("interrupt,state", [
+    (" · esc to interrupt", "work"),
+    (" · type esc to interrupt in the example", "wait"),
+    ("", "wait"),
+])
+def test_claude_mode_footer_reports_work_when_spinner_is_absent(mode, interrupt, state):
+    # Between renders, the composer can still offer interruption while the
+    # spinner is absent. Background shells also appear in the idle footer.
+    screen = (
+        "⏺ Bash(synthetic command)\n"
+        "  ⎿  Done\n"
+        "                                     ✘ Auto-update failed · Run claude doctor\n"
+        + _CLAUDE_NAMED_INPUT.rsplit("  ⏵⏵", 1)[0]
+        + "  ⏵⏵ " + mode.format(interrupt=interrupt) + "\n"
+    )
+    assert server._runtime_activity(screen, unknown=None)[0] == state
+    assert server._parse_runtime(screen)["work_disp"] is None
 
 
 def test_long_codex_work_with_background_terminals_and_tip_is_work():
@@ -392,7 +497,7 @@ def test_codex_work_above_wrapped_weekly_footer(status, seconds, display):
 
 def test_wrapped_weekly_footer_without_current_codex_work_is_idle():
     screen = "• Working (10m 58s • esc to…\n\n• Finished.\n\n" + _CODEX_WRAPPED_WEEKLY_INPUT
-    assert server._runtime_activity(screen) == ("wait", "")
+    assert server._runtime_activity(screen, unknown=None) == ("wait", "")
 
 
 def test_codex_work_above_three_row_footer_preserves_minutes():
@@ -417,7 +522,177 @@ def test_codex_work_above_three_row_footer_preserves_minutes():
 ])
 def test_unverified_codex_weekly_footer_does_not_admit_truncated_work(footer):
     screen = "• Working (10m 58s • esc to…\n\n" + footer
-    assert server._runtime_activity(screen) == ("wait", "")
+    assert server._runtime_activity(screen, unknown=None) == (None, "")
+
+
+_CODEX_PASTED_INPUT = "› [Pasted Content 2217 chars]\n\n"
+_CODEX_TASK_FOOTER = "  GPT-6.2-Sol xhigh · ~/workspace · Read task\n"
+_CODEX_STARTUP_ROW = "  Waiting for startup  · esc cancel\n"
+_CODEX_SHORTCUT_ROW = "  ← for agents · ? for shortcuts\n"
+_CODEX_STARTUP_WORK = "• Working (5m 19s • esc to interrupt)\n\n\n"
+
+
+@pytest.mark.parametrize("extra_rows", [
+    "  instructions\n" + _CODEX_SHORTCUT_ROW,
+    "  instructions for the first run and check\n  before running\n" + _CODEX_SHORTCUT_ROW,
+    _CODEX_STARTUP_ROW,
+    "  instructions\n" + _CODEX_STARTUP_ROW,
+    _CODEX_STARTUP_ROW + _CODEX_SHORTCUT_ROW,
+    _CODEX_SHORTCUT_ROW + _CODEX_STARTUP_ROW,
+    "  instructions\n" + _CODEX_STARTUP_ROW + _CODEX_SHORTCUT_ROW,
+])
+def test_codex_work_above_task_and_startup_footers(extra_rows):
+    screen = _CODEX_PASTED_INPUT + _CODEX_TASK_FOOTER + extra_rows
+    parsed = server._parse_runtime(_CODEX_STARTUP_WORK + screen)
+    assert (parsed["act_state"], parsed["work_secs"], parsed["work_disp"]) == ("work", 319, "5m19s")
+    assert server._runtime_activity(screen, unknown=None) == ("wait", "")
+
+
+def test_codex_task_label_can_start_on_the_next_row():
+    footer = _CODEX_TASK_FOOTER.replace("Read task\n", "\n  Read task instructions\n")
+    screen = _CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT + footer + _CODEX_SHORTCUT_ROW
+    assert server._runtime_activity(screen, unknown=None) == ("work", _CODEX_STARTUP_WORK.strip())
+
+
+def test_codex_task_label_can_wrap_before_digits():
+    footer = _CODEX_TASK_FOOTER.replace("Read task\n", "Check v\n  172 follow-up\n")
+    screen = _CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT + footer + _CODEX_SHORTCUT_ROW
+    assert server._runtime_activity(screen, unknown=None) == ("work", _CODEX_STARTUP_WORK.strip())
+
+
+@pytest.mark.parametrize("history", [
+    _CODEX_STARTUP_WORK + "• Finished.\n\n",
+    _CODEX_STARTUP_WORK + "  Command output has finished.\n\n",
+    _CODEX_STARTUP_WORK + "  └ Command output has finished.\n\n",
+    "  esc to interrupt\n\n",
+    "  ✽ Stewing… (5s · ↓ 42 tokens)\n\n",
+    "• Working on an unrelated example (5s)\n\n",
+    "  " + _CODEX_STARTUP_WORK,
+    "> " + _CODEX_STARTUP_WORK,
+    "```text\n" + _CODEX_STARTUP_WORK + "```\n\n",
+])
+def test_codex_task_and_startup_footer_does_not_revive_quoted_work(history):
+    screen = history + _CODEX_PASTED_INPUT + _CODEX_TASK_FOOTER + "  instructions\n" + _CODEX_STARTUP_ROW
+    assert server._runtime_activity(screen, unknown=None) == ("wait", "")
+    assert server._parse_runtime(screen)["work_secs"] is None
+
+
+def test_codex_native_tip_and_usage_warning_can_follow_current_work():
+    screen = (
+        _CODEX_STARTUP_WORK.rstrip() + "\n  └ Tip: Use a side conversation.\n\n"
+        "      ⚠ weekly limit: only 1% left · /status\n\n"
+        + _CODEX_PASTED_INPUT + _CODEX_TASK_FOOTER + "  instructions\n" + _CODEX_STARTUP_ROW
+    )
+    assert server._runtime_activity(screen, unknown=None) == ("work", _CODEX_STARTUP_WORK.strip())
+
+
+@pytest.mark.parametrize("fields", [
+    "~/workspace", "Context 70% left", "Context 70% left · ~/workspace", "~/workspace · weekly 100% left",
+])
+def test_codex_startup_accepts_complete_model_fields(fields):
+    footer = f"  GPT-6.2-Sol xhigh · {fields}\n" + _CODEX_STARTUP_ROW
+    assert server._runtime_activity(_CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT + footer) == (
+        "work", _CODEX_STARTUP_WORK.strip())
+
+
+def test_codex_startup_and_shortcuts_can_follow_the_wrapped_weekly_footer():
+    head, shortcuts = _CODEX_WRAPPED_WEEKLY_INPUT.rstrip().rsplit("\n", 1)
+    screen = _CODEX_STARTUP_WORK + head + "\n" + _CODEX_STARTUP_ROW + shortcuts + "\n"
+    assert server._runtime_activity(screen, unknown=None) == ("work", _CODEX_STARTUP_WORK.strip())
+
+
+@pytest.mark.parametrize("suffix", [
+    _CODEX_STARTUP_ROW,
+    "  GPT-6.2-Sol xhigh · ordinary transcript prose\n" + _CODEX_STARTUP_ROW,
+    "  GPT-6.2-Sol xhigh · ordinary transcript prose ·\n  weekly 50% left\n" + _CODEX_STARTUP_ROW,
+    "  GPT-6.2-Sol xhigh · Context 101% left\n" + _CODEX_STARTUP_ROW,
+    "  GPT-6.2-Sol xhigh · ~/workspace · weekly 101% left\n" + _CODEX_STARTUP_ROW,
+    "  GPT-6.2-Sol xhigh · ~/workspace · weekly 101% left\n" + _CODEX_SHORTCUT_ROW,
+    _CODEX_TASK_FOOTER.replace("~/workspace", "workspace") + "  instructions\n",
+    _CODEX_TASK_FOOTER + "  instructions\n",
+    _CODEX_TASK_FOOTER + "  instructions\n  before running\n" + _CODEX_SHORTCUT_ROW,
+    _CODEX_TASK_FOOTER + "  instructions\n  before\n  running\n",
+    _CODEX_TASK_FOOTER + "\n  instructions\n",
+    _CODEX_TASK_FOOTER + "    instructions\n",
+    _CODEX_TASK_FOOTER + "  > quoted output\n",
+    _CODEX_TASK_FOOTER + "  ```text\n",
+    _CODEX_TASK_FOOTER + "  2. Continue\n" + _CODEX_STARTUP_ROW,
+    _CODEX_TASK_FOOTER + "  2.\n" + _CODEX_STARTUP_ROW,
+    _CODEX_TASK_FOOTER + _CODEX_STARTUP_ROW + _CODEX_SHORTCUT_ROW + _CODEX_STARTUP_ROW,
+    _CODEX_TASK_FOOTER + "  Waiting for startup  · esc cancel the operation\n",
+    _CODEX_TASK_FOOTER + _CODEX_STARTUP_ROW.lower(),
+    _CODEX_TASK_FOOTER + _CODEX_STARTUP_ROW + "  Example follows\n",
+])
+def test_codex_output_resembling_a_task_or_startup_footer_is_unknown(suffix):
+    screen = _CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT + suffix
+    assert server._runtime_activity(screen, unknown=None) == (None, "")
+
+
+@pytest.mark.parametrize("control", ["", _CODEX_STARTUP_ROW, _CODEX_SHORTCUT_ROW])
+@pytest.mark.parametrize("prose", [
+    "This sentence is ordinary transcript text and should stay outside the task footer.",
+    "例文 この行は入力欄のフッターから独立した本文です。",
+])
+def test_codex_task_wrap_rejects_prose_too_wide_for_the_previous_row(control, prose):
+    footer = f"  GPT-6.2-Sol xhigh · ~ · Demo\n  {prose}\n"
+    screen = _CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT + footer + control
+    assert server._runtime_activity(screen, unknown=None) == (None, "")
+
+
+def test_codex_wide_shortcut_row_rules_out_an_apparent_task_wrap():
+    warning = "⚠ 2 warnings · f2 to view"
+    shortcut = _CODEX_SHORTCUT_ROW.rstrip().ljust(90 - len(warning)) + warning
+    footer = f"  GPT-6.2-Sol xhigh · ~ · Demo\n  This is commentary.\n{shortcut}\n"
+    screen = _CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT + footer
+    assert server._runtime_activity(screen, unknown=None) == (None, "")
+
+
+@pytest.mark.parametrize("control", [_CODEX_STARTUP_ROW, _CODEX_SHORTCUT_ROW])
+@pytest.mark.parametrize("separator", [" ·  ", "  ·\t"])
+@pytest.mark.parametrize("percent,state", [(100, "work"), (101, None)])
+def test_codex_weekly_field_validates_even_with_padded_separator(control, separator, percent, state):
+    footer = f"{_CODEX_TASK_FOOTER.rstrip()}{separator}weekly {percent}% left\n"
+    screen = _CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT + footer + control
+    assert server._runtime_activity(screen, unknown=None)[0] == state
+
+
+@pytest.mark.parametrize("prompt", [
+    "  › [Pasted Content 2217 chars]\n\n", "› 1. Continue\n\n", "› 1.\n\n", "❯\n\n", "› Example:\n",
+])
+def test_codex_task_footer_requires_a_codex_composer_prompt(prompt):
+    screen = _CODEX_STARTUP_WORK + prompt + _CODEX_TASK_FOOTER + "  instructions\n" + _CODEX_STARTUP_ROW
+    assert server._runtime_activity(screen, unknown=None) == (None, "")
+
+
+@pytest.mark.parametrize("opening,closing", [
+    ("```text\n", "```\n"), ("```\n", "```\n"), ("```text\n", ""),
+    ("  ~~~text\n", ""), ("````text\n", "```\n"),
+])
+def test_fenced_codex_startup_example_does_not_identify_a_composer(opening, closing):
+    example = _CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT + _CODEX_TASK_FOOTER + "  instructions\n" + _CODEX_STARTUP_ROW
+    assert server._runtime_activity(opening + example + closing, unknown=None) == (None, "")
+
+
+def test_codex_work_after_a_closed_fence_is_current():
+    screen = "```text\nExample output\n```\n\n" + _CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT
+    assert server._runtime_activity(screen + _CODEX_TASK_FOOTER + _CODEX_STARTUP_ROW) == (
+        "work", _CODEX_STARTUP_WORK.strip())
+
+
+@pytest.mark.parametrize("working,footer,seconds", [
+    (_CODEX_STARTUP_WORK, _CODEX_INPUT, 319),
+    (_OLD_WORK, _CLAUDE_INPUT, 18),
+    (_CODEX_STARTUP_WORK, _CODEX_PASTED_INPUT + _CODEX_TASK_FOOTER + _CODEX_STARTUP_ROW, 319),
+])
+def test_current_work_survives_a_closing_fence_from_clipped_history(working, footer, seconds):
+    screen = "previous code output\n```\n\n" + working + footer
+    parsed = server._parse_runtime(screen)
+    assert (parsed["act_state"], parsed["work_secs"]) == ("work", seconds)
+
+
+def test_current_codex_approval_after_task_and_startup_footer_is_ask():
+    screen = _CODEX_STARTUP_WORK + _CODEX_PASTED_INPUT + _CODEX_TASK_FOOTER + "  instructions\n" + _CODEX_STARTUP_ROW
+    assert server._runtime_activity(screen + "\n" + _CODEX_ASK, unknown=None) == ("ask", "")
 
 
 @pytest.mark.parametrize("suffix", [
@@ -727,6 +1002,61 @@ def test_current_claude_edit_approval_with_cancel_footer_is_ask(history, footer)
 ])
 def test_claude_edit_approval_footer_does_not_promote_old_or_incomplete_ui(text):
     assert server._parse_runtime(text)["act_state"] == "wait"
+
+
+_CLAUDE_SCROLLED_HOOK = (
+    "Hook PreToolUse:Bash requires confirmation\n"
+    "Do you want to proceed?\n"
+    "❯ 1. Yes\n"
+    "  2. No\n"
+    "↑ 58 more lines\n"
+    "Esc to cancel · Tab to amend\n"
+)
+
+
+@pytest.mark.parametrize("text,expected", [
+    (_CLAUDE_SCROLLED_HOOK, "ask"),
+    (_CLAUDE_SCROLLED_HOOK.replace("↑ 58 more lines", "↓ 1 more line"), "ask"),
+    (_CLAUDE_SCROLLED_HOOK + _CLAUDE_INPUT, "wait"),
+    (_CLAUDE_SCROLLED_HOOK + "⏺ The command finished.\n", "wait"),
+    (_CLAUDE_SCROLLED_HOOK.replace("↑ 58 more lines", "↑ 58 more lines of output"), "wait"),
+    (_CLAUDE_SCROLLED_HOOK.replace("❯ 1. Yes\n  2. No\n", ""), "wait"),
+])
+def test_scrolled_claude_hook_requires_a_current_menu(text, expected):
+    assert server._parse_runtime(text)["act_state"] == expected
+
+
+_APPROVAL_CAPTURES = json.loads(
+    (Path(__file__).parent / "fixtures/native_activity/approval-captures.json").read_text()
+)["cases"]
+
+
+@pytest.mark.parametrize("case", _APPROVAL_CAPTURES, ids=lambda case: case["id"])
+def test_real_approval_captures_only_mark_a_current_modal(case):
+    program = case["program"]
+    if program in {"dsh", "hermes"}:
+        def activity(text):
+            return harness_activity.parse_activity(text, program)
+    else:
+        def activity(text):
+            return server._parse_runtime(text)["act_state"]
+
+    assert activity(case["active"]) == "ask"
+    assert activity(case["dismissed"]) == "wait"
+    assert activity(case["active"] + "\n" + case["dismissed"]) == "wait"
+
+
+@pytest.mark.parametrize("missing", [
+    "Run this command?",
+    "> 1. Yes, run command",
+    "  4. No, cancel",
+    "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+])
+def test_antigravity_approval_requires_the_native_menu(missing):
+    screen = next(case["active"] for case in _APPROVAL_CAPTURES if case["program"] == "agy")
+    changed = screen.replace(missing + "\n", "")
+    assert changed != screen
+    assert server._parse_runtime(changed)["act_state"] == "wait"
 
 
 def test_current_work_after_claude_edit_approval_remains_work():

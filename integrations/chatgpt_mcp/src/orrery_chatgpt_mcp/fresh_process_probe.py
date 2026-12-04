@@ -96,15 +96,14 @@ _EXPECTED_TEXT = {
     ),
     "orrery_list_agents": (
         "List ORRERY agents",
-        "Selected legacy project: agent/finished/gone/retired; tmux rows of any age, "
-        "other registrations active in the last 30 days. "
+        "Legacy project or Mail instance: tmux rows of any age, other registrations active in the last 30 days. "
         "Fresh: the entire selected Mail instance, including retired and unobserved agents. "
         "Results include scope; running_only excludes false and unknown running states. " + _READ_NOTE,
     ),
     "orrery_get_agent": (
         "Get ORRERY agent",
-        "Read one agent within the same project/time scope as list, by exact name or, "
-        "in fresh mode, by Mail instance and numeric agent ID. " + _READ_NOTE,
+        "Read one agent within the same scope as list, by exact name or, in instance scope, "
+        "by Mail instance and numeric agent ID. " + _READ_NOTE,
     ),
     "orrery_message_preview": (
         "Preview a fresh Mail instruction",

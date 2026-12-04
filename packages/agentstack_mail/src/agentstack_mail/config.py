@@ -87,6 +87,8 @@ class DatabaseSettings:
     pool_size: int | None
     max_overflow: int | None
     pool_timeout: int | None
+    retention_read_days: int = 0
+    maintenance_interval_seconds: int = 3600
 
 
 @dataclass(slots=True, frozen=True)
@@ -185,7 +187,7 @@ class NotificationSettings:
     enabled: bool
     signals_dir: str  # Directory for signal files
     include_metadata: bool  # Include message metadata in signal file
-    # Include a 400-char body snippet in the signal so notification watchers
+    # Include up to 2000 characters of the body so notification watchers
     # can deliver short messages without a fetch_inbox round trip. On by
     # default so a notification normally contains enough context to act.
     include_body: bool
@@ -375,6 +377,10 @@ def get_settings() -> Settings:
         pool_size=_int_optional(decouple_config("AGENTSTACK_MAIL_DATABASE_POOL_SIZE", default="50")),
         max_overflow=_int_optional(decouple_config("AGENTSTACK_MAIL_DATABASE_MAX_OVERFLOW", default="")),
         pool_timeout=_int_optional(decouple_config("AGENTSTACK_MAIL_DATABASE_POOL_TIMEOUT", default="")),
+        retention_read_days=_int(decouple_config("AGENTSTACK_MAIL_RETENTION_READ_DAYS", default="0"), default=0),
+        maintenance_interval_seconds=_int(
+            decouple_config("AGENTSTACK_MAIL_MAINTENANCE_INTERVAL_SECONDS", default="3600"), default=3600,
+        ),
     )
 
     allow_abs_default = "true" if environment.lower() == "development" else "false"

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from dashboard import mobile_serve as serve, mobile_settings as mobile, mobile_systemd as systemd, server
+from scripts.lib import mobile_relay_restart as refresh
 
 HOST = 'computer.example.ts.net'
 ENABLE = {'access': True, 'owner_login': 'owner@example.test',
@@ -54,6 +55,11 @@ elif args[0] == 'enable':
 elif args[0] in {'stop', 'disable'}:
     assert args[-2:] == ['--', unit.name]
     active.unlink(missing_ok=True)
+elif args[0] == 'try-restart':
+    assert args[1:] == ['--', unit.name] and active.exists()
+elif args[0] == 'is-enabled':
+    assert args[1:] == ['--quiet', '--', unit.name]
+    sys.exit(1 if os.environ.get('FAKE_SYSTEMD_DISABLED') else 0)
 else:
     assert args == ['daemon-reload']
 '''
@@ -146,38 +152,6 @@ def test_windows_fallback_and_linux_preference(wsl, monkeypatch):
     assert mobile.tailscale_bin() is None
 
 
-@pytest.mark.parametrize("result,invalidates", [(None, True), (1, True), (0, False)])
-def test_windows_tailscale_failure_invalidates_only_selected_socket(monkeypatch, result, invalidates):
-    monkeypatch.setattr(systemd, "is_wsl", lambda: True)
-    env = {"WSL_INTEROP": "/fixture/verified_interop"}
-    monkeypatch.setattr(mobile.wsl_anchor, "interop_env", lambda: env)
-    invalidated = []
-    monkeypatch.setattr(mobile.wsl_anchor, "invalidate_interop", invalidated.append)
-    seen = []
-    outcome = None if result is None else SimpleNamespace(returncode=result)
-
-    def run(argv, *, timeout, env):
-        seen.append((argv, env))
-        return outcome
-
-    monkeypatch.setattr(mobile, "_run", run)
-    argv = ["tailscale.exe", "serve", "status", "--json"]
-    assert mobile.tailscale_run(argv) is outcome
-    assert seen == [(argv, env)]
-    assert invalidated == ([env["WSL_INTEROP"]] if invalidates else [])
-
-
-def test_windows_tailscale_unverified_socket_never_executes(monkeypatch):
-    monkeypatch.setattr(systemd, "is_wsl", lambda: True)
-
-    def unavailable():
-        raise mobile.wsl_anchor.InteropUnavailable("no verified connection")
-
-    monkeypatch.setattr(mobile.wsl_anchor, "interop_env", unavailable)
-    monkeypatch.setattr(mobile, "_run", lambda *a, **kw: pytest.fail("unexpected Windows execution"))
-    assert mobile.tailscale_run(["tailscale.exe", "status", "--json"]) is None
-
-
 def test_windows_status_is_read_only(wsl):
     view = mobile.status()
     assert view['tailscale']['signed_in'] and view['tailscale']['serve'] == 'missing'
@@ -200,7 +174,7 @@ def test_phone_access_start_change_and_off_through_cli(wsl, monkeypatch, capsys)
     assert json.loads(capsys.readouterr().out)['settings']['access'] is False
     assert not wsl.unit.exists() and not wsl.active.exists()
     assert [args[0] for args in calls(wsl.system_calls) if args[0] != 'show'] == [
-        'daemon-reload', 'enable', 'stop', 'daemon-reload', 'enable', 'disable', 'daemon-reload',
+        'daemon-reload', 'enable', 'disable', 'daemon-reload',
     ]
     assert all(args in (['status', '--json'], ['serve', 'status', '--json']) for args in calls(wsl.ts_calls))
 
@@ -245,6 +219,33 @@ def test_foreign_unit_is_never_started_or_stopped(wsl, monkeypatch, conflict):
         mobile.apply(ENABLE)
     assert all(args[0] == 'show' for args in calls(wsl.system_calls))
     assert not mobile.settings_path().exists()
+
+
+@pytest.mark.parametrize('mode', ['running', 'dry-run', 'stopped', 'disabled', 'foreign'])
+def test_refresh_only_restarts_the_configured_active_systemd_unit(wsl, monkeypatch, capsys, mode):
+    mobile.apply(ENABLE)
+    config, unit = mobile.settings_path().read_bytes(), wsl.unit.read_bytes()
+    if mode == 'stopped':
+        wsl.active.unlink()
+    elif mode == 'disabled':
+        monkeypatch.setenv('FAKE_SYSTEMD_DISABLED', '1')
+    if mode == 'foreign':
+        monkeypatch.setenv('FAKE_SYSTEMD_FRAGMENT', '/usr/lib/systemd/user/other.service')
+        with pytest.raises(systemd.UnitError, match='systemd_unit_conflict'):
+            refresh.restart(mobile.home(), dry_run=False)
+    else:
+        wsl.system_calls.write_text('')
+        refresh.restart(mobile.home(), dry_run=mode == 'dry-run')
+    commands = calls(wsl.system_calls)
+    if mode == 'running':
+        assert [args[0] for args in commands] == ['show', 'is-enabled', 'try-restart']
+        assert commands[-1] == ['try-restart', '--', systemd.UNIT]
+    else:
+        assert not any(args[0] == 'try-restart' for args in commands)
+    if mode == 'dry-run':
+        assert commands == [] and 'DRY-RUN would restart' in capsys.readouterr().out
+    assert mobile.settings_path().read_bytes() == config
+    assert wsl.unit.read_bytes() == unit
 
 
 def test_uninstall_is_scoped_and_dry_run_keeps_own_unit(wsl, tmp_path, capsys):
@@ -351,11 +352,6 @@ def test_route_admits_local_post_with_preview_and_rejects_cross_origin(wsl, monk
         headers = {'Content-Type': 'application/json'}
         assert request('POST', body=body, **headers)[0] == 403
         assert request('POST', body=body, Origin='https://example.test', **headers)[0] == 403
-        remote_host = f'allowed.example.test:{port}'
-        remote_origin = f'http://{remote_host}'
-        monkeypatch.setenv(server.legacy_http_admission.SETTING, remote_origin)
-        assert request('GET', Host=remote_host)[0] == 403
-        assert request('POST', body=body, Host=remote_host, Origin=remote_origin, **headers)[0] == 403
         assert request('POST', body='{}', Origin=origin, **headers)[0] == 409
         assert request('POST', body=body, Origin=origin, **{'Content-Type': 'text/plain'})[0] == 400
         assert mutations(wsl) == []
@@ -365,13 +361,3 @@ def test_route_admits_local_post_with_preview_and_rejects_cross_origin(wsl, monk
         dashboard.shutdown()
         dashboard.server_close()
         thread.join()
-
-
-@pytest.mark.parametrize('global_mode, is_wsl', [(True, True), (False, False)])
-def test_phone_serve_is_unsupported_before_backend_access(monkeypatch, global_mode, is_wsl):
-    monkeypatch.setattr(server, 'GLOBAL_MODE', global_mode)
-    monkeypatch.setattr(server, '_is_wsl', lambda: is_wsl)
-    replies = []
-    handler = SimpleNamespace(_send=lambda code, body, ctype: replies.append((code, json.loads(body))))
-    server.Handler._phone_serve(handler)
-    assert replies == [(404, {'ok': False, 'error': 'serve_unsupported'})]

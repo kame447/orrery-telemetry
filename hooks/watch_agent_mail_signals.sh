@@ -83,6 +83,13 @@ importance_at_least() {
 #   - 一時的な失敗は再試行し、確認済みの宛先不在は通知だけを取り下げる
 STATE_DIR="${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}"
 STATE_FILE="${STATE_DIR}/notify-state.json"
+# (agent, message) ごとの配送結果は重複通知を防ぐために残すが、signal が消えた
+# 行まで永久に持つ必要はない。配達済み・宛先不在などで signal が無い行を一定
+# 期間後に落とし、件数にも上限を置く（下の state_mark_result が書き込み時に行う）。
+# 値を短くしすぎると、同じ message key が再び signal として現れたときに再通知
+# し得る。既定は 7 日。上限を超えた分は、signal が無い行だけを古い順に落とす。
+NOTIFY_STATE_RETENTION="${AGENTSTACK_NOTIFY_STATE_RETENTION_SECONDS:-604800}"
+NOTIFY_STATE_MAX_ENTRIES="${AGENTSTACK_NOTIFY_STATE_MAX_ENTRIES:-20000}"
 LEASE_DIR="${STATE_DIR}/notify-locks"
 # periodic scan で取りこぼし救済。Linux の fswatch（inotify）は再帰 watch を自前で
 # 足すので、新しくできた受信者フォルダの watch が付く前に書かれた signal は通知
@@ -119,6 +126,10 @@ fi
 # expire first or the periodic scan can start a duplicate bot delivery.
 LEASE_TTL=$((HEADLESS_REPLY_TIMEOUT + 30))
 PERSISTENT_DELIVER="${AGENTSTACK_PERSISTENT_DELIVER:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/agentstack-persistent-deliver}"
+GEMINI_INTERACTIVE_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gemini_interactive.py"
+# 配送と整理で「同じ通知」の判定を共有する。watcher と同じ hooks に置き、
+# 部分的なコピーで動かす試験では cwd の hooks/ からも探す。
+NOTIFICATION_KEY_HELPER="${AGENTSTACK_NOTIFICATION_KEY_HELPER:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/notification_key.py}"
 mkdir -p "$STATE_DIR" "$LEASE_DIR"
 
 log() { echo "[mail-watcher $(date '+%H:%M:%S')] $*"; }
@@ -180,36 +191,40 @@ run_to() {
 # 件名なしの通知を1回送って success にし、signal を消してしまう。invalid なら
 # 呼び出し側は何も記録せず signal を残し、次の scan で読み直す。
 read_signal_meta() {
-    python3 - "$1" <<'PY'
-import json, os, sys
-path = sys.argv[1]
+    # The key line at the end is computed by notification_key.py, the same
+    # module state_mark_result uses to decide whether a state row is spent.
+    python3 - "$1" "${NOTIFICATION_KEY_HELPER:-}" <<'PY'
+import sys
+from pathlib import Path
+path, helper = sys.argv[1], sys.argv[2]
+for directory in ((Path(helper).parent if helper else None),
+                  Path.cwd() / "hooks", Path.cwd() / "bin/lib"):
+    if directory is not None and (directory / "notification_key.py").is_file():
+        sys.path.insert(0, str(directory))
+        break
 try:
-    with open(path, encoding="utf-8") as fh:
-        st = os.fstat(fh.fileno())
-        data = json.load(fh)
-        after = os.fstat(fh.fileno())
-        if (st.st_mtime_ns, st.st_size) != (after.st_mtime_ns, after.st_size):
-            raise ValueError('signal changed while reading')
+    from notification_key import notification_key, read_signal
+    message, st = read_signal(path)
 except Exception:
-    data = None
-if not isinstance(data, dict) or not isinstance(data.get("message") or {}, dict):
     # Still print every line the caller reads: a short read would fail under
     # the watcher's set -e and end the whole watcher.
-    print("invalid" + "\n" * 8, end="")
+    print("invalid" + "\n" * 9, end="")
     raise SystemExit(0)
-msg = data.get("message") or {}
 print("ok")
-print(msg.get("id") or "")
-print(msg.get("from") or "unknown")
-print((msg.get("subject") or "(no subject)")[:80])
-print(msg.get("importance") or "normal")
+print(message.get("id") or "")
+print(message.get("from") or "unknown")
+print((message.get("subject") or "(no subject)")[:80])
+print(message.get("importance") or "normal")
 print(int(st.st_mtime))
-# A short body is included by newer mail servers. Keep it on one line before
-# passing it to tmux: an embedded newline would submit an incomplete prompt.
-snippet = (msg.get("body_snippet") or "").replace("\r", " ").replace("\n", " ⏎ ")
-print(snippet[:500])
-print("1" if msg.get("body_truncated") else "0")
+# Use the same source-character limit as the server and proxy. Flatten after
+# measuring so the visible line-break markers cannot clip a complete body.
+body = message.get("body_snippet")
+body = body if isinstance(body, str) else ""
+body_limit = 2000
+print(body[:body_limit].replace("\r", " ").replace("\n", " ⏎ "))
+print("1" if message.get("body_truncated") or len(body) > body_limit else "0")
 print(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}")
+print(notification_key(message, st))
 PY
 }
 
@@ -232,35 +247,229 @@ PY
 }
 
 state_should_attempt() {
-    python3 - "$STATE_FILE" "$1" "$2" "$RETRY_COOLDOWN" <<'PY'
-import json, sys, time
-path, agent, msg_key, cooldown = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+    python3 - "$STATE_FILE" "$1" "$2" "$RETRY_COOLDOWN" "${3:-}" <<'PY'
+import json, re, stat, sys, time
+from pathlib import Path
+
+path, agent, msg_key, seconds, signal_file = sys.argv[1:]
+cooldown = int(seconds)
 compound = f"{agent}:{msg_key}"
 try:
     with open(path, encoding="utf-8") as fh:
         data = json.load(fh)
 except Exception:
     data = {}
-entry = data.get(compound)
-if not entry:
-    sys.exit(0)
+entry = data.get(compound) or {}
 if entry.get("last_result") == "success" or entry.get("terminal") is True:
     sys.exit(1)
+now = int(time.time())
 last_attempt = int(entry.get("last_attempt_epoch", 0) or 0)
-if int(time.time()) - last_attempt >= cooldown:
-    sys.exit(0)
-sys.exit(1)
+if now - last_attempt < cooldown:
+    sys.exit(1)
+
+# The oldest notice with a verified draft probes the pane on the normal
+# schedule. Later notices stay pending until that owner settles or its
+# evidence changes. Limit this to the per-message layout with known IDs.
+signal = Path(signal_file)
+message_id = re.compile(r"[1-9][0-9]{0,18}")
+if (signal.name == f"{msg_key}.signal" and message_id.fullmatch(msg_key)
+        and signal.parent.name == agent and signal.parent.parent.name == "agents"):
+    for previous in data.values():
+        if (not isinstance(previous, dict) or previous.get("agent") != agent
+                or previous.get("terminal") or previous.get("last_result") == "success"
+                or not previous.get("editor_handoff_epoch")):
+            continue
+        previous_key = previous.get("msg_key")
+        if (not isinstance(previous_key, str) or not message_id.fullmatch(previous_key)
+                or int(previous_key) >= int(msg_key)):
+            continue
+        episode = previous.get("owned_draft")
+        observed = previous.get("last_attempt_epoch")
+        ttl = episode.get("observation_ttl", 120) if isinstance(episode, dict) else None
+        if type(observed) is not int or type(ttl) is not int or not 0 <= now - observed <= ttl:
+            continue
+        try:
+            info = signal.with_name(f"{previous_key}.signal").lstat()
+        except OSError:
+            continue
+        identity = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
+        if stat.S_ISREG(info.st_mode) and episode.get("signal") == identity:
+            sys.exit(1)
+sys.exit(0)
 PY
 }
 
 state_mark_result() {
-    python3 - "$STATE_FILE" "$1" "$2" "$3" "$4" <<'PY'
-import fcntl, json, sys, time
+    local waiting
+    waiting=$(python3 - "$STATE_FILE" "$1" "$2" "$3" "$4" "${5:-}" "${6:-}" "${7:-}" \
+        "${SCAN_INTERVAL:-30}" "${RETRY_COOLDOWN:-30}" "${SIGNALS_DIR:-}" \
+        "${NOTIFY_STATE_RETENTION:-604800}" "${NOTIFY_STATE_MAX_ENTRIES:-20000}" \
+        "${NOTIFICATION_KEY_HELPER:-}" <<'PY'
+import fcntl, json, os, sys, time
 from pathlib import Path
-path, agent, msg_key, result, source = sys.argv[1:6]
+(path, agent, msg_key, result, source, reason, pane_owner, signal_identity,
+ scan, cooldown, signals_dir, retention, maximum, key_helper) = sys.argv[1:]
+
+
+def positive_int(raw, default):
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+retention = positive_int(retention, 7 * 24 * 60 * 60)
+maximum = positive_int(maximum, 20000)
+
+
+def load_key_module(helper):
+    candidates = []
+    if helper:
+        candidates.append(Path(helper).parent)
+    candidates.extend((Path.cwd() / "hooks", Path.cwd() / "bin/lib"))
+    for directory in candidates:
+        try:
+            if (directory / "notification_key.py").is_file():
+                sys.path.insert(0, str(directory))
+                break
+        except OSError:
+            continue
+    import notification_key
+    return notification_key
+
+
+def signal_inventory(root, helper):
+    """Return (keys, legacy agents, complete) for the signals on disk.
+
+    A key is the one the watcher would record for that file, computed by the
+    shared notification_key module. The bare filename is added too: older
+    watchers used it, and keeping a row is always safer than dropping one.
+    Any unreadable or unknown file makes ``complete`` false so the caller
+    skips pruning instead of guessing that a live notification is gone.
+    """
+    keys, legacy, complete = set(), set(), True
+    try:
+        if not root.is_dir():
+            return keys, legacy, False
+        module = load_key_module(helper)
+    except (OSError, ImportError):
+        return keys, legacy, False
+
+    def failed(_error):
+        nonlocal complete
+        complete = False
+
+    try:
+        for directory, dirnames, filenames in os.walk(root, onerror=failed, followlinks=False):
+            parent = Path(directory)
+            # A symlinked directory could hide the signal that this row needs.
+            try:
+                if any((parent / name).is_symlink() for name in dirnames):
+                    complete = False
+            except OSError:
+                complete = False
+            for name in filenames:
+                if not name.endswith(".signal"):
+                    continue
+                if parent.name == "agents":
+                    legacy.add(name[:-7])
+                elif parent.parent.name == "agents":
+                    try:
+                        message, info = module.read_signal(parent / name)
+                    except FileNotFoundError:
+                        # A worker removed it; there is nothing left to protect.
+                        continue
+                    except Exception:
+                        complete = False
+                        continue
+                    keys.add((parent.name, module.notification_key(message, info)))
+                    keys.add((parent.name, name[:-7]))
+                else:
+                    complete = False
+    except OSError:
+        complete = False
+    return keys, legacy, complete
+
+
+def prune_state(data, inventory, now):
+    """Drop rows whose signal is gone and whose last attempt is old enough.
+
+    ``inventory`` is a snapshot taken before the state lock. Without a signal
+    file the watcher cannot deliver that message again, so the row only
+    matters for retry cooldown and the dashboard's recent view. Rows whose
+    signal still exists are kept even when old: dropping those would let the
+    next scan inject the same notification a second time.
+    """
+    keys, legacy, complete = inventory
+    if not complete:
+        return data
+
+    def pending(entry):
+        name, key = entry.get("agent"), entry.get("msg_key")
+        if not isinstance(name, str) or not isinstance(key, str):
+            return True
+        return name in legacy or (name, key) in keys
+
+    kept = {}
+    for key, entry in data.items():
+        if not isinstance(entry, dict):
+            kept[key] = entry
+            continue
+        if pending(entry):
+            kept[key] = entry
+            continue
+        attempt = entry.get("last_attempt_epoch")
+        if isinstance(attempt, (int, float)) and not isinstance(attempt, bool) and attempt > 0:
+            if now - attempt < retention:
+                kept[key] = entry
+                continue
+        # No signal can deliver this row again and the attempt is old (or
+        # undated): the row is spent.
+    if len(kept) <= maximum:
+        return kept
+
+    # The cap is a safety net, not a licence to forget a live signal. Evict
+    # the oldest spent rows only; if every row still has a signal, keep them
+    # all and let mail health report the oversize instead of dropping state.
+    removable = []
+    for key, entry in kept.items():
+        if key == compound or not isinstance(entry, dict) or pending(entry):
+            continue
+        removable.append((entry.get("last_attempt_epoch") or 0, key))
+    removable.sort()
+    for _, key in removable[:len(kept) - maximum]:
+        kept.pop(key, None)
+    return kept
+
 compound = f"{agent}:{msg_key}"
 p = Path(path)
 p.parent.mkdir(parents=True, exist_ok=True)
+# A worker can publish a newly delivered row after this inventory was read.
+# Pin the state generation before scanning and prune only if it is unchanged
+# under the writer lock. Atomic state replacement changes the file identity;
+# an open handle also prevents reuse of its inode during the scan.
+inventory = None
+inventory_state = None
+if signals_dir:
+    try:
+        try:
+            inventory_state = p.open("rb")
+        except FileNotFoundError:
+            pass
+        inventory = signal_inventory(Path(signals_dir), key_helper)
+    except Exception:
+        inventory = None
+
+
+def inventory_matches_state():
+    try:
+        current = p.stat()
+    except FileNotFoundError:
+        return inventory_state is None
+    if inventory_state is None:
+        return False
+    return os.path.samestat(current, os.fstat(inventory_state.fileno()))
 # 配送 worker を background 化したため複数プロセスが同時に state を read-modify-
 # write する。flock で直列化しないと key の lost-update が起きる (success が消え
 # て二重 inject)。lock は同一 fd close / プロセス死で自動解放されるので hang し
@@ -271,6 +480,8 @@ try:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
+        data = {}
+    if not isinstance(data, dict):
         data = {}
     now = int(time.time())
     entry = data.get(compound, {})
@@ -287,14 +498,51 @@ try:
         entry["last_success_ts"] = entry["last_attempt_ts"]
     if result == "session_not_found":
         entry["terminal"] = True
+    if result == "success" or entry.get("terminal") or not reason:
+        entry.pop("editor_blocked_since_epoch", None)
+    elif reason in {"editor_not_empty", "editor_waiting", "draft_not_confirmed", "enter_not_confirmed", "enter_failed", "prior_delivery_unconfirmed", "notice_will_not_fit"}:
+        entry.setdefault("editor_blocked_since_epoch", now)
+    if result == "success" or entry.get("terminal"):
+        entry.pop("editor_handoff_epoch", None)
+        entry.pop("editor_submit_attempted", None)
+    if pane_owner and signal_identity and entry.get("editor_handoff_epoch"):
+        episode = entry.get("owned_draft") or {}
+        if (episode.get("pane_owner"), episode.get("signal")) != (pane_owner, signal_identity):
+            episode = {"pane_owner": pane_owner, "signal": signal_identity, "since": now}
+        episode["observation_ttl"] = max(120, 2 * (int(scan) + int(cooldown)))
+        entry["owned_draft"] = episode
+    else:
+        entry.pop("owned_draft", None)
+    waiting = None
+    if reason:
+        count = entry.get("wait_count", 0) + 1
+        if count == 3 or (count > 3 and reason != entry.get("wait_reason")):
+            waiting = f"attempts={count} reason={reason}"
+        entry.update(wait_count=count, wait_reason=reason)
+    else:
+        entry.pop("wait_count", None)
+        entry.pop("wait_reason", None)
     data[compound] = entry
+    if inventory is not None:
+        try:
+            if inventory_matches_state():
+                data = prune_state(data, inventory, now)
+        except Exception:
+            # Pruning is housekeeping; the delivery result above still lands.
+            pass
     tmp = p.with_suffix(p.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(p)  # atomic swap so a reader never sees a half-written file
+    if waiting:
+        print(waiting)
 finally:
+    if inventory_state is not None:
+        inventory_state.close()
     fcntl.flock(lock, fcntl.LOCK_UN)
     lock.close()
 PY
+    ) || return $?
+    if [[ -n "$waiting" ]]; then log "  Waiting: agent=$1 message=$2 $waiting"; fi
 }
 
 acquire_delivery_lease() {
@@ -550,17 +798,18 @@ handle_signal_file() {
     # Retry state and leases distinguish delivery from a transient failure.
     # 重複処理防止は state_should_attempt + acquire_delivery_lease で行う。
     # bash 3.2 (macOS system) 互換: mapfile を使わず逐次 read する。
-    local meta_status msg_id from subject importance mtime body_snippet body_truncated msg_key signal_identity
+    local meta_status msg_id from subject importance body_snippet body_truncated msg_key signal_identity derived_key
     {
         IFS= read -r meta_status
         IFS= read -r msg_id
         IFS= read -r from
         IFS= read -r subject
         IFS= read -r importance
-        IFS= read -r mtime
+        IFS= read -r _
         IFS= read -r body_snippet
         IFS= read -r body_truncated
         IFS= read -r signal_identity || signal_identity=""
+        IFS= read -r derived_key || derived_key=""
     } < <(read_signal_meta "$signal_file")
     if [[ "${meta_status:-}" != "ok" ]]; then
         # 書きかけか壊れた signal。記録も削除もせず、次の scan に回す。
@@ -570,15 +819,16 @@ handle_signal_file() {
     from="${from:-unknown}"
     subject="${subject:-(no subject)}"
     importance="${importance:-normal}"
-    mtime="${mtime:-0}"
     body_snippet="${body_snippet:-}"
     body_truncated="${body_truncated:-0}"
-    msg_key="${msg_id:-mtime-${mtime}-${signal_identity}}"
+    # The reader computes this with the same module the pruning pass uses.
+    # Falling back to the id keeps fixtures that stub nine lines working.
+    msg_key="${derived_key:-$msg_id}"
 
     # `set -e` 下で `|| return` だと return が直前の exit code を継承して
     # 関数が non-zero で抜け、呼び出し元の while ループが止まる。
     # 早期スキップは `return 0` を明示してスクリプト継続を保証する。
-    state_should_attempt "$agent_name" "$msg_key" || return 0
+    state_should_attempt "$agent_name" "$msg_key" "$signal_file" || return 0
 
     # 割り込みの閾値。既定は low = 従来どおり全部通す。
     #
@@ -604,13 +854,13 @@ handle_signal_file() {
         sleep 0.1
     done
     # 枠待ちの間に別配送経路が成功していれば二重配送しない。
-    state_should_attempt "$agent_name" "$msg_key" || return 0
+    state_should_attempt "$agent_name" "$msg_key" "$signal_file" || return 0
     local lease_owner
     lease_owner=$(acquire_delivery_lease "$agent_name" "$msg_key") || return 0
     # 直前の確認から lease 取得までの間に、前の worker が success を書いて lease を
     # 手放していることがある。その lease を取ると同じ msg の worker がもう1つ走るので、
     # 取った後にもう一度確かめ、不要なら自分の lease を返して終える。
-    if ! state_should_attempt "$agent_name" "$msg_key"; then
+    if ! state_should_attempt "$agent_name" "$msg_key" "$signal_file"; then
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
@@ -668,7 +918,7 @@ deliver_worker() {
 
     # Exit 10 allows the ordinary tmux checks, including for interactive persistent agents.
     if [[ "$headless_rc" -ne 10 ]]; then
-        state_mark_result "$agent_name" "$msg_key" "headless_reply_failed" "persistent-headless"
+        state_mark_result "$agent_name" "$msg_key" "headless_reply_failed" "persistent-headless" "headless_reply_failed"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
@@ -686,7 +936,7 @@ deliver_worker() {
     # successful inventory proves absence; timeout or denied lookup does not.
     local sessions
     if ! sessions=$(run_to "$TMUX_TIMEOUT" tmux list-sessions -F '#{session_name}' 2>/dev/null); then
-        state_mark_result "$agent_name" "$msg_key" "session_lookup_failed" "watcher"
+        state_mark_result "$agent_name" "$msg_key" "session_lookup_failed" "watcher" "session_lookup_failed"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
@@ -695,6 +945,19 @@ deliver_worker() {
         state_mark_result "$agent_name" "$msg_key" "session_not_found" "watcher"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
+    fi
+
+    local gemini_interactive gemini_identity=""
+    gemini_interactive=$(run_to "$TMUX_TIMEOUT" tmux show-environment -t "=$session_name" AGENTSTACK_GEMINI_INTERACTIVE 2>/dev/null) || gemini_interactive=""
+    if [[ "$gemini_interactive" == "AGENTSTACK_GEMINI_INTERACTIVE=1" ]]; then
+        gemini_identity=$(run_to "$TMUX_TIMEOUT" tmux display-message -t "=$session_name:" -p \
+            '#{session_name}|#{session_id}|#{session_created}|#{pid}' 2>/dev/null) || gemini_identity=""
+        if [[ -z "$gemini_identity" ]] || ! AGENTSTACK_RUNTIME_DIR="$STATE_DIR" run_to "$TMUX_TIMEOUT" \
+            "${AGENTSTACK_PYTHON:-python3}" "$GEMINI_INTERACTIVE_HELPER" wake-ready "$agent_name" "$gemini_identity"; then
+            state_mark_result "$agent_name" "$msg_key" "gemini_not_ready" "watcher"
+            release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+            return 0
+        fi
     fi
 
     # bare shell には inject しない (Claude REPL でないため)。
@@ -708,24 +971,29 @@ deliver_worker() {
     last_lines=$(run_to "$TMUX_TIMEOUT" tmux capture-pane -t "$session_name" -p -S -5 2>/dev/null) || rc=$?
     if [ "$rc" -ne 0 ]; then
         # capture が時間内に返らない = server stall。inject せず後で再試行。
-        state_mark_result "$agent_name" "$msg_key" "capture_timeout" "watcher"
+        state_mark_result "$agent_name" "$msg_key" "capture_timeout" "watcher" "capture_timeout"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
     if echo "$last_lines" | grep -qE '(\$ ?$|% ?$)' && \
        ! echo "$last_lines" | grep -qE '(❯|Claude|claude|ctx:|Sonnet|Opus|Haiku|›)'; then
-        state_mark_result "$agent_name" "$msg_key" "bare_shell" "watcher"
+        state_mark_result "$agent_name" "$msg_key" "bare_shell" "watcher" "bare_shell"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
 
-    local prompt
+    local prompt notice_id=""
+    # The message id lets the Reader fetch the full Mail body. It sits before
+    # "from" so every body shape (complete, preview, fetch) keeps it.
+    if [[ "$msg_key" =~ ^[1-9][0-9]*$ ]]; then
+        notice_id=" #${msg_key}"
+    fi
     if [[ -n "$body_snippet" && "$body_truncated" == "0" ]]; then
-        prompt="ORRERY Mail notification: message from ${from} [${importance}]: ${subject}. Body (complete; no inbox fetch needed): ${body_snippet}"
+        prompt="ORRERY Mail notification: message${notice_id} from ${from} [${importance}]: ${subject}. Body (complete; no inbox fetch needed): ${body_snippet}"
     elif [[ -n "$body_snippet" ]]; then
-        prompt="ORRERY Mail notification: message from ${from} [${importance}]: ${subject}. Body preview: ${body_snippet} ... Fetch inbox to read the rest (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default)."
+        prompt="ORRERY Mail notification: message${notice_id} from ${from} [${importance}]: ${subject}. Body preview: ${body_snippet} ... Fetch inbox to read the rest (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default)."
     else
-        prompt="ORRERY Mail notification: message from ${from} [${importance}]: ${subject}. Please call fetch_inbox to read it (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default)."
+        prompt="ORRERY Mail notification: message${notice_id} from ${from} [${importance}]: ${subject}. Please call fetch_inbox to read it (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default)."
     fi
 
     # 本文は bracketed paste で渡す。send-keys -l は 1 文字ずつの打鍵として届くため、
@@ -741,42 +1009,114 @@ deliver_worker() {
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
-    local paste_file paste_buf="agentstack-notify-$$-${RANDOM}"
+    if [[ -n "$gemini_identity" && "$gemini_identity" != "$(run_to "$TMUX_TIMEOUT" tmux display-message -t "=$session_name:" -p \
+        '#{session_name}|#{session_id}|#{session_created}|#{pid}' 2>/dev/null)" ]]; then
+        release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+        return 0
+    fi
+    # Pin the pane once. Both commands must address the same pane even if the
+    # active pane changes. The tmux admission wrapper checks that pane again.
+    local pane_id
+    pane_id=$(run_to "$TMUX_TIMEOUT" tmux display-message -p -t "=$session_name" '#{pane_id}' 2>/dev/null) || pane_id=""
+    if [[ ! "$pane_id" =~ ^%[0-9]+$ ]]; then
+        state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher" "pane_not_found"
+        release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+        return 0
+    fi
+    local paste_file submit_rc=0 diagnostic_file submit_reason="" pane_owner=""
+    local diagnostic attempt paste_stage=not_reached submit_stage=not_reached confirm_stage=not_reached
     paste_file=$(mktemp "${TMPDIR:-/tmp}/agentstack-notify.XXXXXX") || paste_file=""
-    if [[ -z "$paste_file" ]] || ! printf '%s' "$prompt" > "$paste_file" \
-       || ! run_to "$TMUX_TIMEOUT" tmux load-buffer -b "$paste_buf" "$paste_file" 2>/dev/null \
-       || ! run_to "$TMUX_TIMEOUT" tmux paste-buffer -p -d -b "$paste_buf" -t "$session_name" 2>/dev/null; then
+    if [[ -z "$paste_file" ]] || ! printf '%s' "$prompt" > "$paste_file"; then
         [[ -n "$paste_file" ]] && rm -f "$paste_file"
-        run_to "$TMUX_TIMEOUT" tmux delete-buffer -b "$paste_buf" 2>/dev/null || true
-        state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher"
+        state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher" "input_file_unavailable"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
+    # The helper shares the pane lock with Cockpit and checks the visible
+    # input before Enter. A refused or unknown send leaves the signal pending.
+    # A terminated wrapper can leave a child holding stderr open. A file
+    # captures its diagnostic without making the watcher wait for pipe EOF.
+    local retry waiting_for_echo=false timeout=$((TMUX_TIMEOUT + 2))
+    local -a submit_args
+    submit_args=(submit-input "$pane_id" "$paste_file")
+    if [[ -n "$signal_identity" ]]; then
+        submit_args+=(--notice "$signal_file" "$signal_identity" "$agent_name:$msg_key")
+        timeout=$((TMUX_TIMEOUT + 9))
+    fi
+    # Keep the same delivery lease during the short retries. They may resume
+    # a matching draft but must never paste again, even if the editor is empty.
+    for (( retry=0; retry<=3; retry++ )); do
+        submit_rc=0 submit_reason="" pane_owner=""
+        paste_stage=not_reached submit_stage=not_reached confirm_stage=not_reached
+        diagnostic_file=$(mktemp "${TMPDIR:-/tmp}/agentstack-notify-reason.XXXXXX") || diagnostic_file=""
+        AGENTSTACK_RUNTIME_DIR="$STATE_DIR" run_to "$timeout" tmux "${submit_args[@]}" \
+            2>"${diagnostic_file:-/dev/null}" || submit_rc=$?
+        attempt="${diagnostic_file##*.}"
+        if [[ -n "$diagnostic_file" ]]; then
+            while IFS= read -r diagnostic; do
+                case "$diagnostic" in
+                    owned_draft:*) pane_owner="$diagnostic" ;;
+                    submission:paste:attempted|submission:paste:written|submission:paste:failed|submission:paste:already_present)
+                        paste_stage="${diagnostic#submission:paste:}" ;;
+                    submission:submit:C-m:attempted|submission:submit:C-m:sent|submission:submit:C-m:failed|submission:submit:Tab:attempted|submission:submit:Tab:sent|submission:submit:Tab:failed)
+                        submit_stage="${diagnostic#submission:submit:}" ;;
+                    submission:confirm:checking|submission:confirm:empty_stable|submission:confirm:empty_unconfirmed|submission:confirm:occupied|submission:confirm:unavailable|submission:confirm:accepted|submission:confirm:read)
+                        confirm_stage="${diagnostic#submission:confirm:}" ;;
+                    *) [[ -n "$submit_reason" ]] || submit_reason="$diagnostic" ;;
+                esac
+            done < "$diagnostic_file"
+            rm -f "$diagnostic_file"
+        else
+            paste_stage=unavailable submit_stage=unavailable confirm_stage=unavailable
+        fi
+        local result="success"
+        if (( submit_rc != 0 )); then
+            result="submit_failed"
+            if (( submit_rc == 3 )); then result="submit_deferred"; fi
+            case "$submit_reason" in
+                input_not_found|pane_locked|pane_changed|editor_not_empty|editor_waiting|editor_changed|editor_compacting|paste_unavailable|load_buffer_failed|paste_failed|draft_not_confirmed|enter_failed|enter_not_confirmed|prior_delivery_unconfirmed|terminal_unavailable|submission_deadline|completion_mismatch|completion_unverified|notice_will_not_fit|notice_layout_changed) ;;
+                *) submit_reason="$result" ;;
+            esac
+        else
+            submit_reason="success"
+        fi
+        local submission="Submission: agent=$agent_name message=$msg_key attempt=${attempt:-unavailable}"
+        log "  $submission stage=paste result=$paste_stage" || true
+        log "  $submission stage=submit result=$submit_stage" || true
+        log "  $submission stage=confirm result=$confirm_stage reason=$submit_reason" || true
+        if (( submit_rc == 0 || retry == 3 )) || [[ -z "$signal_identity" ]]; then break; fi
+        if [[ "$paste_stage" == written && "$submit_stage" == not_reached && "$submit_reason" == draft_not_confirmed ]]; then
+            waiting_for_echo=true
+        elif [[ "$submit_stage" != not_reached ]]; then
+            waiting_for_echo=false
+        fi
+        case "$submit_reason" in
+            draft_not_confirmed|editor_compacting)
+                [[ "$waiting_for_echo" == true || "$pane_owner" =~ ^owned_draft:[1-9][0-9]*:[1-9][0-9]*$ ]] || break
+                ;;
+            enter_not_confirmed|enter_failed)
+                [[ "$submit_stage" != not_reached ]] || break
+                ;;
+            prior_delivery_unconfirmed)
+                [[ "$waiting_for_echo" == true ]] || break
+                ;;
+            editor_not_empty|editor_waiting|input_not_found|pane_locked)
+                (( retry > 0 )) || break
+                ;;
+            *) break ;;
+        esac
+        if (( retry == 0 )); then
+            submit_args+=(--retry-pending)
+            timeout="$TMUX_TIMEOUT"
+        fi
+        sleep 0.5
+    done
     rm -f "$paste_file"
-    sleep 0.2
-    # submit は Enter keysym ではなく C-m（Ctrl+M=CR）を使う。spawn_child.sh が
-    # Claude/Codex 両方の prompt 注入で C-m を使っており（proven-universal）、Codex
-    # REPL では Enter が submit されないことがある（2026-06-05 WildCurie が Enter で
-    # 固まった件）。Claude Code は Enter/C-m 両方 submit するので C-m に統一しても無回帰
-    # （捨て子 Claude で実測確認）。
-    if ! run_to "$TMUX_TIMEOUT" tmux send-keys -t "$session_name" C-m 2>/dev/null; then
-        state_mark_result "$agent_name" "$msg_key" "submit_failed" "watcher"
+    if (( submit_rc != 0 )); then
+        if [[ ! "$pane_owner" =~ ^owned_draft:[1-9][0-9]*:[1-9][0-9]*$ ]]; then pane_owner=""; fi
+        state_mark_result "$agent_name" "$msg_key" "$result" "watcher" "$submit_reason" "${pane_owner#owned_draft:}" "$signal_identity"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
-    fi
-
-    # 保険: それでも入力欄に本文が残っていれば C-m を 1 回だけ送り直す。入力欄は
-    # 画面上で最後にある ›（Codex）/ ❯（Claude Code）の行。履歴の同じ文面は
-    # それより上にあるので誤判定しない。長い貼り付けは Claude Code が
-    # [Pasted text …] に畳むので、それも残留とみなす。
-    sleep 1
-    local input_line
-    input_line=$(run_to "$TMUX_TIMEOUT" tmux capture-pane -t "$session_name" -p 2>/dev/null \
-        | grep -E '^[[:space:]]*(›|❯)' | tail -1) || input_line=""
-    if [[ -n "$input_line" ]] && { [[ "$input_line" == *"ORRERY Mail notification: message from ${from}"* ]] \
-        || [[ "$input_line" == *"[Pasted text"* ]]; }; then
-        log "  Notification still in the input box of '$agent_name'; resending C-m"
-        run_to "$TMUX_TIMEOUT" tmux send-keys -t "$session_name" C-m 2>/dev/null || true
     fi
 
     state_mark_result "$agent_name" "$msg_key" "success" "watcher"

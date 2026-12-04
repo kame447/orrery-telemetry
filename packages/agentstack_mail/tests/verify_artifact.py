@@ -25,7 +25,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 FULL_GIT_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 AUTHORIZATION_FIXTURE = "authorization-tools-v1.json"
 EXPECTED_AUTHORIZATION_FIXTURE_SHA256 = (
-    "fb48b052a985b6f0bb15373e596080707878e3a8f7c9460b3e907d4c3d0a7e44"
+    "16c191d6ad831fc3afc32757aa88af5daaab039d91c2b0fbaf11c6137a17c005"
 )
 
 EXPECTED_BASELINES = {
@@ -1168,6 +1168,7 @@ REQUIRED_RUNTIME_MODULES = {
     "evidence.py",
     "guard.py",
     "llm.py",
+    "maintenance.py",
     "migration.py",
     "model_normalize.py",
     "models.py",
@@ -1181,6 +1182,7 @@ REQUIRED_RUNTIME_MODULES = {
     "rich_logger.py",
     "restore_acceptance.py",
     "scale_acceptance.py",
+    "search_query.py",
     "service.py",
     "storage.py",
     "tool_descriptions.py",
@@ -1565,6 +1567,7 @@ def _assert_authorization_fixture(
         artifact=artifact,
     )
     expected_names = set(compatibility.get("compatibility_union", []))
+    expected_names.update(compatibility.get("direct_local_published", []))
     tools = fixture.get("tools")
     if not isinstance(tools, dict) or set(tools) != expected_names:
         raise SystemExit(
@@ -1575,7 +1578,7 @@ def _assert_authorization_fixture(
     if fixture.get("default_principal_candidate") != "local-single-principal":
         raise SystemExit(f"{artifact} authorization default principal changed")
     if fixture.get("rule_status") != (
-        "current_loopback_retire_unretire_boundary_other_rules_prospective_non_binding"
+        "current_loopback_retire_unretire_show_files_boundary_other_rules_prospective_non_binding"
     ):
         raise SystemExit(f"{artifact} authorization rule status changed")
     if fixture.get("default_policy") != {
@@ -1960,6 +1963,7 @@ def _assert_expected_divergences_manifest(
         artifact=artifact,
     )
     compatibility_names = compatibility.get("compatibility_union")
+    direct_tools = compatibility.get("direct_local_published")
     live_tool_records = live_tools.get("tools")
     if (
         compatibility.get("contract_version") != 1
@@ -1976,6 +1980,9 @@ def _assert_expected_divergences_manifest(
         raise SystemExit(f"{artifact} live tool fixture has invalid records")
     if len(set(compatibility_names)) != len(compatibility_names):
         raise SystemExit(f"{artifact} compatibility fixture has duplicate tools")
+    if direct_tools != ["show_files"] or set(direct_tools) & set(compatibility_names):
+        raise SystemExit(f"{artifact} unexpected direct local tools")
+    published_names = sorted(compatibility_names + direct_tools)
     live_by_name = {tool["name"]: tool for tool in live_tool_records}
     if len(live_by_name) != len(live_tool_records):
         raise SystemExit(f"{artifact} live tool fixture has duplicate tools")
@@ -1992,14 +1999,14 @@ def _assert_expected_divergences_manifest(
         "tool_names": sorted(live_by_name),
     }
     expected_core_topology = {
-        "tool_count": 25,
+        "tool_count": len(published_names),
         "resource_count": 0,
         "resource_names": [],
         "resource_template_count": 0,
         "resource_template_uris": [],
         "prompt_count": 0,
         "prompt_names": [],
-        "tool_names": sorted(compatibility_names),
+        "tool_names": published_names,
     }
     if (
         topology_entry["category"] != "server_topology"
@@ -2018,7 +2025,7 @@ def _assert_expected_divergences_manifest(
             "prompt_count": 0,
         },
         "core": {
-            "tool_count": 25,
+            "tool_count": len(published_names),
             "resource_count": 0,
             "resource_template_count": 0,
             "prompt_count": 0,

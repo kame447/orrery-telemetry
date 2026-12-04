@@ -18,7 +18,7 @@ install の opt-in は従来どおり `--enable-dsh`。同じ固定版でも新�
 
 `helper_model` は省略/`same` または同じ backend の正式 ID。候補は manifest の `models`（省略時は `model` 一件）で、別資格の route は推測しません。明示の helper は native subagent の agentOptions に投影し、fork は親継承の既定を保ちます。`effort` は明示した場合だけ設定します。
 
-native session 作成イベントから本人の `harness_state_dir/native-session.json` に ID を保存します。subagent の ID で上書きせず、保存失敗で起動は止めません。再開は `resume_session_id` を native `--resume` へ渡し、その子の profile/履歴を再利用します。MRU で本人の ID を推測しません。指示は共有 renderer の出力を読み、skill は共通の元へ link します。
+native session 作成イベントから本人の `harness_state_dir/native-session.json` に ID を保存します。subagent の ID で上書きせず、保存失敗で起動は止めません。再開は `resume_session_id` を native `--resume` へ渡し、その子の profile/履歴を再利用します。MRU で本人の ID を推測しません。指示は共有 renderer の出力を読み、skill は共通の元へ link します。Claude の子と同じ利用者の skill（`$CLAUDE_CONFIG_DIR/skills`、未設定なら `~/.claude/skills`）が使えれば、`DSH_AGENTS_HOME` に Claude の設定 dir を渡して探させ、dsh の filesystem provider が有効と認めた frontmatter の名前で一致する場合は、個人 skill を優先します。起動計画を作る間に root が消失・変更したり、一覧を読めなかったりしたときは、製品 skill の link で起動し、理由を `personal-skills.json` に残します。dsh-tui の preset は host の `skill-filesystem` の設定を使わないので、個人 skill の探索には `DSH_AGENTS_HOME` が必要です。
 
 legacy の会話記録用 receipt は native の保存先と inode を照合して発行します。TUI は最初の作業まで保存を遅らせるため、作成時に記録がまだ無ければ session の flush と turn 終了でも再試行します。同じ session の再試行は直列に処理し、発行済み receipt の inode と時刻は固定します。別の root、古い launch、lock・conflict の検査は再試行にも適用します。
 
@@ -36,8 +36,8 @@ TUI の状態は本人の `harness_state_dir/tui` に保存し、起動時に選
 
 ## Compaction の予算
 
-動的 model の選択 context `C` は従来どおり server の `meta.n_ctx`、`context_override`、64,000 の順に決めます。生成する通常出力予算 `O` は `min(8192, floor(C/4))` です。`C` が16未満なら別の値へ置き換えず `invalid_compaction_context` で拒否します。server/override/default は由来であり、fallback の値は実測ではありません。
+動的 model の選択 context `C` は従来どおり server の `meta.n_ctx`、`context_override`、64,000 の順に決めます。生成する通常出力予算 `O` は `min(65536, floor(C/4))` です。Go では catalog の `limit.output` があれば、それでも頭打ちにします。`C` が16未満なら別の値へ置き換えず `invalid_compaction_context` で拒否します。server/override/default は由来であり、fallback の値は実測ではありません。
 
-選択した provider/model の exact route だけに、TUI の公開 `preset-patch` で `standard` / `ptc` / `cordis` の compaction を設定します。`H=floor(C/10)`、summary 出力上限は `min(O,H)`、threshold ratio は 0.8、retain ratio は 0.16 です。native の閾値は `floor(min(C*0.8, C-O-H))`、保持量は `floor((C-O)*0.16)` です。例えば `C=131072`、`O=8192` では閾値104857、headroom 13107、summary上限8192、保持量19660です。これらは生成時の設定値であり、モデルの認可、serverの実 context や compaction の成功を保証しません。native は最新 request の出力上限を使って閾値を再計算するため、明示的な変更後は値が異なります。別 model に切り替えた場合に、元 model の予算を適用しません。`minimal` preset の compaction 設定は変更しません。
+選択した provider/model の exact route だけに、TUI の公開 `preset-patch` で `standard` / `ptc` / `cordis` の compaction を設定します。`H=floor(C/10)`、summary 出力上限は `min(O,H)`、threshold ratio は 0.8、retain ratio は 0.16 です。native の閾値は `floor(min(C*0.8, C-O-H))`、保持量は `floor((C-O)*0.16)` です。例えば `C=131072`、`O=32768` では閾値85197、headroom 13107、summary上限13107、保持量15728です。`C=1000000`、`O=65536` では閾値800000、headroom 100000、summary上限65536、保持量149514です。これらは生成時の設定値であり、モデルの認可、serverの実 context や compaction の成功を保証しません。native は最新 request の出力上限を使って閾値を再計算するため、明示的な変更後は値が異なります。別 model に切り替えた場合に、元 model の予算を適用しません。`minimal` preset の compaction 設定は変更しません。
 
 固定 backend は `model_definition.id` が選択モデルと一致し、正の `contextWindow` / `maxTokens` が有効な予算を作れる場合だけ同じ policy を付けます。それ以外は既存 native default のままです。生成された `launch.json` の `compaction.policy` / `reason` は、適用または見送りの理由を示します。既定を引き継ぐ場合も native の大きな固定 headroom は小さい context と整合しないことがあります。値が不明な場合は推測せず、backend の定義を確認してください。
