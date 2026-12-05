@@ -568,6 +568,49 @@ def test_the_update_screen_gets_no_key(tmp_path):
     assert "STATUS=3 VERIFIED=false" in result.stdout
 
 
+def test_real_tmux_update_probe_addresses_exact_session_pane(tmp_path):
+    import tempfile
+    import time
+
+    tmux = shutil.which("tmux")
+    if tmux is None:
+        pytest.skip("tmux is required")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "SHELL": "/bin/sh"}
+    # Use a short private socket path even under a deeply nested pytest tmpdir.
+    socket_root = "/private/tmp" if pathlib.Path("/private/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="ort-", dir=socket_root) as directory:
+        socket = str(pathlib.Path(directory) / "socket")
+
+        def call(*args):
+            return subprocess.run([tmux, "-S", socket, *args], env=env,
+                                  capture_output=True, text=True, timeout=10)
+
+        try:
+            for name, message in (("Probe", "Updating Codex via fixture"),
+                                  ("ProbeLonger", "unrelated fixture")):
+                created = call("-f", "/dev/null", "new-session", "-d", "-s", name,
+                               "printf '%s\\n' " + shlex.quote(message) + "; sleep 30")
+                assert created.returncode == 0, created.stderr
+            deadline = time.monotonic() + 5
+            for name, message in (("Probe", "Updating Codex via fixture"),
+                                  ("ProbeLonger", "unrelated fixture")):
+                while True:
+                    screen = call("capture-pane", "-p", "-t", f"={name}:")
+                    if screen.returncode == 0 and message in screen.stdout:
+                        break
+                    assert time.monotonic() < deadline, screen.stderr
+                    time.sleep(.02)
+            script = ('tmux() { ' + shlex.quote(tmux) + ' -S ' + shlex.quote(socket)
+                      + ' "$@"; }\n' + _extract("codex_self_update_on_screen")
+                      + '\ncodex_self_update_on_screen "$1"\n')
+            for name, expected in (("Probe", 0), ("ProbeLonger", 1), ("Missing", 1)):
+                result = subprocess.run(["/bin/bash", "-c", script, "_", name],
+                                        env=env, capture_output=True, text=True, timeout=10)
+                assert result.returncode == expected, (name, result.stderr)
+        finally:
+            call("kill-server")
+
+
 def _cleanup(tmp_path, screen: str, which: str) -> list[str]:
     """Run one launcher cleanup with tmux showing `screen`; return tmux calls."""
     calls = tmp_path / "calls"
@@ -606,6 +649,7 @@ def test_cleanup_never_kills_a_codex_updating_itself(tmp_path, which):
     # new codex usable on the machine (#60).
     updating = "Updating Codex via `npm install -g @openai/codex`...\n\nadded 1 package in 41s\n"
     calls = _cleanup(tmp_path, updating, which)
+    assert "capture-pane -t =Child: -p" in calls
     assert not any(c.startswith("kill-session") for c in calls)
     assert "confirmed-cleanup" not in calls
 
@@ -661,6 +705,7 @@ UPDATING = "Updating Codex via `npm install -g @openai/codex`...\n"
 
 def test_the_watch_closes_a_child_that_went_on_after_its_update(tmp_path):
     calls, notes = _update_watch(tmp_path, [UPDATING, UPDATING, PROVISIONAL])
+    assert "capture-pane -t =Child: -p" in calls
     assert "kill-session -t =Child" in calls
     assert any(c.startswith("git -C /src worktree remove --force") for c in calls)
     assert "update finished" in notes
