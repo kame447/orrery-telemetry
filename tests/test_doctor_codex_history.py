@@ -441,7 +441,14 @@ def test_read_only_reservation_guard_status(tmp_path, monkeypatch, state, expect
             assert method == 'hooks/list' and params == {'cwds': [str(tmp_path)]}
             return {'data': [{'cwd': str(tmp_path), 'hooks': [] if state == 'missing' else [hook],
                               'errors': ['discovery failed'] if state == 'broken' else []}]}
-    assert diagnostic.status(Server(), tmp_path, PLUGIN_ID) == expected
+    if state == 'broken':
+        # Discovery rejects incomplete results. The CLI reports that as unknown.
+        with pytest.raises(diagnostic.TrustUnavailable, match='hook discovery is incomplete'):
+            diagnostic.plugin_hooks(Server(), tmp_path, PLUGIN_ID)
+        hooks = None
+    else:
+        hooks = diagnostic.plugin_hooks(Server(), tmp_path, PLUGIN_ID)
+    assert diagnostic.reservation_status(hooks) == expected
 
 
 @pytest.mark.parametrize('field,value', [('matcher', '^Bash$'), ('pluginId', 'other@local'),
@@ -461,4 +468,5 @@ def test_unrelated_or_changed_hook_cannot_claim_protection(tmp_path, monkeypatch
         def request(self, method, params):
             assert method == 'hooks/list'
             return {'data': [{'cwd': str(tmp_path), 'hooks': [hook], 'errors': []}]}
-    assert diagnostic.status(Server(), tmp_path, PLUGIN_ID) in {'unknown', 'missing'}
+    hooks = diagnostic.plugin_hooks(Server(), tmp_path, PLUGIN_ID)
+    assert diagnostic.reservation_status(hooks) in {'unknown', 'missing'}

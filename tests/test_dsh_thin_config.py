@@ -1,9 +1,20 @@
-"""Thin generator: no upstream import, provider request or key retrieval."""
+"""Thin generation, local skill discovery and static route admission."""
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +88,35 @@ class ThinTests(unittest.TestCase):
     def rows(self, plan):
         return thin.read(Path(plan['config_dir']) / 'native.patch.json')
 
+    def test_go_profile_disables_the_deepseek_telemetry_extensions(self):
+        from hooks.native_connections import git_workspace_pin
+
+        self.assertNotIn('session-log-deepseek', [row.get('id') for row in self.rows(thin.generate(self.doc))])
+        workspace = (self.root / 'public').resolve()
+        workspace.mkdir()
+        subprocess.run(['git', 'init', '-q', str(workspace)], check=True)
+        manifest = thin.read(self.manifest)
+        manifest['backends']['opencode-go'] = {
+            'kind': 'deepseek', 'model_source': 'opencode-go',
+            'allowed_workspaces': [str(workspace)],
+            'workspace_git_pins': {str(workspace): git_workspace_pin(workspace)},
+            'credential_ref': {'store': 'keychain', 'service': 'fixture-go', 'account': 'fixture'},
+        }
+        thin.save(self.manifest, manifest)
+        backends = Path(thin.read(self.template)['backend_file'])
+        thin.save(backends, {'backends': {'opencode-go': {}}})
+        hooks = self.product / 'hooks'
+        hooks.mkdir()
+        (hooks / 'llm_secret_reader.py').write_text(
+            'def validate_ref(ref): pass\ndef validate_environment(ref): pass\n'
+            'def command(*args): return ["/fixture/reader"]\ndef context(): return {}\n')
+        plan = thin.generate({**self.doc, 'backend_id': 'opencode-go', 'cwd': str(workspace),
+                              'model': 'deepseek-v4.1-flash'})
+        rows = {row['id']: row for row in self.rows(plan) if 'id' in row}
+        self.assertIs(rows['session-log-deepseek']['config']['enabled'], False)
+        self.assertIs(rows['plugin-package-inventory-deepseek']['config']['enabled'], False)
+        self.assertEqual(rows['llm-deepseek']['config']['baseURL'], 'https://opencode.ai/inference/go/anthropic')
+
     def test_product_delegate_is_linked_into_native_skills(self):
         source = self.product / 'skills/delegate'
         source.mkdir(parents=True)
@@ -88,9 +128,203 @@ class ThinTests(unittest.TestCase):
         self.assertEqual(linked.resolve(), source.resolve())
         self.assertEqual((linked / 'SKILL.md').read_bytes(), content)
 
+    def personal_fixture(self):
+        for name, description in (('log', 'product'), ('delegate', 'product'), ('extra', 'product only')):
+            (self.product / 'skills' / name).mkdir(parents=True)
+            (self.product / 'skills' / name / 'SKILL.md').write_text(
+                f'---\nname: {name}\ndescription: {description}\n---\n')
+        personal = self.root / 'claude-config'
+        (personal / 'skills/delegate').mkdir(parents=True)
+        (personal / 'skills/delegate/SKILL.md').write_text('---\nname: delegate\ndescription: personal\n---\n')
+        # A directory under another name that declares a product skill's name.
+        (personal / 'skills/daily-log').mkdir()
+        (personal / 'skills/daily-log/SKILL.md').write_text(
+            '---\nname: log # the vault log\ndescription: personal\n---\n')
+        return personal
+
+    def test_personal_skills_come_from_agents_home_and_product_names_step_aside(self):
+        personal = self.personal_fixture()
+        for platform in ('darwin', 'linux'):
+            with self.subTest(platform=platform), patch.object(sys, 'platform', platform):
+                plan = thin.generate({**self.doc, 'personal_skills_home': None})
+                home = Path(plan['env']['DSH_HOME'])
+                self.assertNotIn('DSH_AGENTS_HOME', plan['env'])
+                self.assertEqual(sorted(path.name for path in (home / 'skills').iterdir()),
+                                 ['delegate', 'extra', 'log'])
+                self.assertFalse((self.state / 'personal-skills.json').exists())
+                # dsh-tui's preset finds $DSH_AGENTS_HOME/skills after DSH_HOME/skills,
+                # so the product links under personal names are removed.
+                own = home / 'skills/elsewhere'
+                own.symlink_to(self.root)
+                with patch.object(thin.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 0, stdout='["delegate", "log"]')):
+                    plan = thin.generate({**self.doc, 'personal_skills_home': str(personal)})
+                self.assertEqual(plan['env']['DSH_AGENTS_HOME'], str(personal))
+                self.assertEqual(sorted(path.name for path in (home / 'skills').iterdir()), ['elsewhere', 'extra'])
+                self.assertEqual(thin.read(self.state / 'personal-skills.json'), {
+                    'agents_home': str(personal), 'reason': None, 'shadowed_product_skills': ['delegate', 'log']})
+                self.assertFalse(any(row.get('id') == 'skill-filesystem' for row in self.rows(plan)))
+                # Without the personal skills the product links come back.
+                plan = thin.generate({**self.doc, 'personal_skills_home': None,
+                                      'personal_skills_reason': 'unreadable_skill: log'})
+                self.assertNotIn('DSH_AGENTS_HOME', plan['env'])
+                self.assertEqual(sorted(path.name for path in (home / 'skills').iterdir()),
+                                 ['delegate', 'elsewhere', 'extra', 'log'])
+                self.assertEqual(thin.read(self.state / 'personal-skills.json')['reason'], 'unreadable_skill: log')
+                own.unlink()
+                plan = thin.generate({**self.doc, 'personal_skills_home': str(self.root / 'absent')})
+                self.assertNotIn('DSH_AGENTS_HOME', plan['env'])
+                self.assertEqual(thin.read(self.state / 'personal-skills.json')['reason'],
+                                 'personal_skills_root_unavailable')
+
+    def test_preset_skill_provider_returns_the_personal_skills(self):
+        # The real dsh-tui preset provider, not the host patch rows it ignores.
+        runtime = os.environ.get('ORRERY_DSH_TEST_RUNTIME')
+        node = os.environ.get('ORRERY_DSH_TEST_NODE') or shutil.which('node')
+        if not runtime or not node:
+            self.skipTest('Explicit installed dsh runtime and node required')
+        provider = Path(runtime) / 'node_modules/@deepseek-ai/dsh-skill-filesystem/lib/index.js'
+        personal = self.personal_fixture()
+
+        def candidates(plan):
+            env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(self.root), **plan['env']}
+            result = subprocess.run([node, str(ROOT / 'tests/dsh_skill_candidates.mjs'), str(provider), plan['cwd']],
+                                    env=env, capture_output=True, text=True, timeout=60, check=True)
+            return [tuple(row) for row in json.loads(result.stdout)]
+
+        facts = thin.validate_input(self.doc)
+        real = os.path.realpath
+        personal_delegate = personal / 'skills/delegate/SKILL.md'
+        product_delegate = self.product / 'skills/delegate/SKILL.md'
+        with patch.object(thin, 'validate_input', return_value={
+            **facts, 'runtime': Path(runtime), 'node': Path(node),
+        }):
+            plan = thin.generate({**self.doc, 'personal_skills_home': str(personal)})
+            self.assertEqual(candidates(plan), [
+                ('delegate', 'user-agents', real(personal_delegate)),
+                ('extra', 'user-dsh', real(self.product / 'skills/extra/SKILL.md')),
+                ('log', 'user-agents', real(personal / 'skills/daily-log/SKILL.md'))])
+            for title, metadata in {
+                'missing description': 'name: delegate',
+                'wrong type': 'name: delegate\ndescription: [a, b]',
+                'bad YAML': 'name: delegate\ndescription: [a',
+                'duplicate key': 'name: delegate\ndescription: one\ndescription: two',
+                'invalid invocation policy': 'name: delegate\ndescription: personal\nuser-invocable: [bad]',
+                'different declared name': 'name: other\ndescription: personal',
+            }.items():
+                with self.subTest(title=title):
+                    personal_delegate.write_text(f'---\n{metadata}\n---\n')
+                    plan = thin.generate({**self.doc, 'personal_skills_home': str(personal)})
+                    self.assertIn(('delegate', 'user-dsh', real(product_delegate)), candidates(plan))
+                    self.assertEqual(plan['env']['DSH_AGENTS_HOME'], str(personal))
+            personal_delegate.unlink()
+            flat = personal / 'skills/custom.md'
+            flat.write_text('---\nname: delegate\ndescription: personal flat skill\n---\n')
+            plan = thin.generate({**self.doc, 'personal_skills_home': str(personal)})
+            self.assertIn(('delegate', 'user-agents', real(flat)), candidates(plan))
+            plan = thin.generate({**self.doc, 'personal_skills_home': None})
+            self.assertEqual([row[:2] for row in candidates(plan)],
+                             [('delegate', 'user-dsh'), ('extra', 'user-dsh'), ('log', 'user-dsh')])
+
+    def test_actual_generator_recovers_if_root_vanishes_before_start_or_resume(self):
+        from hooks import harness_child
+
+        personal = self.personal_fixture()
+        personal_root = personal / 'skills'
+        parked = personal / 'parked-skills'
+        run = subprocess.run
+
+        def remove_after_check(argv, **kwargs):
+            source = thin.read(argv[argv.index('--input') + 1])
+            self.assertEqual(source['personal_skills_home'], str(personal))
+            personal_root.rename(parked)
+            return run(argv, **kwargs)
+
+        document = {**self.doc, 'program': 'dsh', 'runtime_dir': str(self.root.resolve()),
+                    'tools': {'base': 'mail-only', 'tools': {}}}
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(personal)}), \
+                patch.object(harness_child.subprocess, 'run', side_effect=remove_after_check):
+            for session in (None, 'resume-fixture'):
+                with self.subTest(resume=bool(session)):
+                    if session is not None:
+                        document = thin.read(self.state / 'input.json')
+                        document['resume_session_id'] = session
+                    harness_child.generate_plan(document, {'python': sys.executable})
+                    plan = thin.read(self.state / 'launch.json')
+                    self.assertIn('DSH_AGENTS_HOME', plan['env'])
+                    farm = Path(plan['env']['DSH_AGENTS_HOME'])
+                    self.assertEqual(farm.name, 'dsh-agents-home')
+                    self.assertTrue((farm / 'skills').is_dir())
+                    self.assertEqual(list((farm / 'skills').iterdir()), [])
+                    record = thin.read(self.state / 'personal-skills.json')
+                    self.assertEqual(record['agents_home'], str(farm))
+                    self.assertEqual(record['reason'], 'personal_skills_root_unavailable')
+                    self.assertTrue((Path(plan['env']['DSH_HOME']) / 'skills/delegate').is_symlink())
+                    if session is not None:
+                        self.assertEqual(plan['argv'][-2:], ['--resume', session])
+                    parked.rename(personal_root)
+
+    def test_ego_farm_sets_agents_home_and_hides_ego(self):
+        personal = self.personal_fixture()
+        (personal / 'skills/ego-browser').mkdir()
+        (personal / 'skills/ego-browser/SKILL.md').write_text(
+            '---\nname: ego-browser\ndescription: app skill\n---\n')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(personal)}):
+            plan = thin.generate({**self.doc, 'program': 'dsh',
+                                  'personal_skills_home': str(personal), 'tools': {}})
+            farm = Path(plan['env']['DSH_AGENTS_HOME'])
+            self.assertEqual(farm.name, 'dsh-agents-home')
+            self.assertTrue((farm / 'skills/delegate').is_symlink())
+            self.assertFalse((farm / 'skills/ego-browser').exists())
+            record = thin.read(self.state / 'personal-skills.json')
+            self.assertEqual(record['agents_home'], str(farm))
+            plan = thin.generate({**self.doc, 'program': 'dsh',
+                                  'personal_skills_home': str(personal),
+                                  'tools': {'browser_mode': 'ego'}})
+            farm = Path(plan['env']['DSH_AGENTS_HOME'])
+            self.assertTrue((farm / 'skills/ego-browser').is_symlink())
+
+    def test_ego_farm_creation_failure_stops_the_launch(self):
+        personal = self.personal_fixture()
+        (self.state / 'dsh-agents-home').write_text('not a directory')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(personal)}):
+            with self.assertRaises(ValueError):
+                thin.generate({**self.doc, 'program': 'dsh',
+                               'personal_skills_home': str(personal), 'tools': {}})
+
+    def test_inventory_failure_or_root_replacement_keeps_product_links(self):
+        personal = self.personal_fixture()
+        document = {**self.doc, 'personal_skills_home': str(personal)}
+
+        def switch_root(*args, **kwargs):
+            (personal / 'skills').rename(personal / 'parked-skills')
+            (personal / 'skills').mkdir()
+            return subprocess.CompletedProcess([], 0, stdout='["delegate"]')
+
+        for failure, reason in (
+            (PermissionError('optional scan denied'), 'personal_skills_scan_failed'),
+            (switch_root, 'personal_skills_root_changed'),
+        ):
+            with self.subTest(reason=reason), patch.object(thin.subprocess, 'run', side_effect=failure):
+                plan = thin.generate(document)
+                self.assertNotIn('DSH_AGENTS_HOME', plan['env'])
+                self.assertTrue((Path(plan['env']['DSH_HOME']) / 'skills/delegate').is_symlink())
+                self.assertEqual(thin.read(self.state / 'personal-skills.json')['reason'], reason)
+
+    def test_child_sandbox_uses_the_native_tui_launch_permission(self):
+        for enabled, expected in ((False, 'danger-full-access'), (True, 'workspace-write')):
+            with self.subTest(enabled=enabled):
+                plan = thin.generate({**self.doc, 'child_sandbox': enabled})
+                self.assertEqual(plan['env']['DSH_PERMISSION_MODE'], expected)
+        self.assertNotIn('DSH_PERMISSION_MODE', thin.generate(self.doc)['env'])
+
     def test_native_plan_omits_trial_policy_preserves_proxy_and_instructions(self):
+        from hooks import harness_child
+
+        source = harness_child.write_instructions(self.state, '/fixture/project')
+        document = {**self.doc, 'instructions_file': str(source)}
         with patch('subprocess.run', side_effect=AssertionError('subprocess forbidden')):
-            plan = thin.generate(self.doc)
+            plan = thin.generate(document)
         self.assertEqual(plan['argv'][:2], [str(self.node), str(self.runtime / 'node_modules/@deepseek-ai/dsh/lib/bin.js')])
         self.assertEqual(set(plan['env']), {'DSH_HOME', 'DSH_TUI_DATA_DIR', 'DSH_TUI_LANG', 'AGENTSTACK_LLM_KEY_FILES', 'AGENTSTACK_LLM_KEY_DEFINITIONS'})
         rows = self.rows(plan)
@@ -105,9 +339,10 @@ class ThinTests(unittest.TestCase):
         proxy = next(r for row in rows for r in row.get('insert', []) if r['id'] == 'orrery-mcp-orrery-mail')
         self.assertEqual(proxy['config']['command'], '/canonical/proxy')
         self.assertEqual(proxy['config']['env']['AGENTSTACK_PROXY_PROGRAM'], 'dsh')
-        self.assertEqual((Path(plan['env']['DSH_HOME']) / 'AGENTS.md').read_text(), 'shared rendered instructions')
+        self.assertEqual((Path(plan['env']['DSH_HOME']) / 'AGENTS.md').read_bytes(), source.read_bytes())
+        self.assertIn(b'the refused action.', source.read_bytes())
         self.assertNotIn('HOME', plan['env'])
-        self.assertEqual(plan, thin.generate(self.doc))
+        self.assertEqual(plan, thin.generate(document))
 
     def test_inherited_codex_browser_becomes_native_mcp_client(self):
         from hooks import child_tools
@@ -127,6 +362,26 @@ class ThinTests(unittest.TestCase):
         self.assertEqual(row['name'], '@deepseek-ai/dsh-mcp-client')
         self.assertEqual(row['config'], {'serverName': 'chrome-devtools', 'transport': 'stdio', **definition})
 
+    def test_mac_control_projects_only_the_managed_screen_client(self):
+        from hooks import child_tools
+
+        definition = {'command': '/fixture/python', 'args': ['-m', 'agentstack_mail.screen_mcp'],
+                      'env': {'AGENTSTACK_SCREEN_BINDING_FILE': '/fixture/binding.json'}}
+        spec = child_tools.normalize(tools={'mcp': ['cua-driver']}, platform='darwin')
+        selected = child_tools.native_plan(spec, cwd=str(self.root),
+            claude_json=str(self.root / 'absent.json'), managed_screen=definition, platform='darwin')
+        mcp = thin.read(self.doc['mcp_config'])
+        mcp['mcpServers'].update(selected['servers'])
+        thin.save(self.doc['mcp_config'], mcp)
+        plan = thin.generate({**self.doc, 'mcp_selection': selected})
+        clients = {row['config']['serverName']: row['config']
+                   for parent in self.rows(plan) for row in parent.get('insert', [])
+                   if row['name'] == '@deepseek-ai/dsh-mcp-client'}
+        self.assertEqual(set(clients), {*mcp['mcpServers']})
+        self.assertEqual(clients['orrery-screen'], {
+            'serverName': 'orrery-screen', 'transport': 'stdio', 'cwd': str(self.root), **definition,
+        })
+
     def test_dynamic_url_model_context_and_resume_pin_without_communication(self):
         manifest = thin.read(self.manifest)
         manifest['backends']['strata'] = {'model_source': 'server', 'urls': [
@@ -139,13 +394,13 @@ class ThinTests(unittest.TestCase):
         self.assertEqual(plan['compaction'], {'policy': 'selected_route', 'reason': 'selected_model_budget'})
         provider = next(row['config'] for row in self.rows(plan) if row.get('id') == 'llm-deepseek')
         self.assertEqual(provider['baseURL'], 'https://third.invalid')
-        self.assertEqual(provider['models'], [{'id': 'new-wire-id', 'contextWindow': 131072, 'maxTokens': 8192}])
+        self.assertEqual(provider['models'], [{'id': 'new-wire-id', 'contextWindow': 131072, 'maxTokens': 32768}])
         patches = [row for group in self.rows(plan) for row in group.get('insert', [])
                    if row.get('name') == '@deepseek-harness-tui/dsh-tui/preset-patch']
         self.assertEqual([row['config']['preset'] for row in patches], ['standard', 'ptc', 'cordis'])
         policy = patches[0]['config']['config']['compaction-basic']['modelPolicies'][0]
         self.assertEqual(policy, {'provider': 'deepseek-official', 'model': 'new-wire-id',
-            'thresholdRatio': 0.8, 'headroomTokens': 13107, 'retainRatio': 0.16, 'maxTokens': 8192})
+            'thresholdRatio': 0.8, 'headroomTokens': 13107, 'retainRatio': 0.16, 'maxTokens': 13107})
         self.assertTrue(all(row['config']['config']['compaction-basic']['modelPolicies'] == [policy]
                             for row in patches))
         resumed = thin.generate({**document, 'resume_session_id': 'original-session'})
@@ -162,7 +417,7 @@ class ThinTests(unittest.TestCase):
         thin.save(self.manifest, manifest)
         for context in (8192, 16384, 32768, 64000, 131072, 262144, 1000000):
             with self.subTest(context=context):
-                output = min(8192, context // 4)
+                output = min(65536, context // 4)
                 policy = thin.compaction_policy('model', context, output)
                 threshold = min(context * 8 // 10, context - output - policy['headroomTokens'])
                 retained = (context - output) * 16 // 100
@@ -207,8 +462,21 @@ class ThinTests(unittest.TestCase):
                     definition = provider['models'][0]
                     self.assertEqual(definition['id'], identity)
                     self.assertEqual(definition['contextWindow'], context)
-                    self.assertEqual(definition['maxTokens'], 8192)
+                    self.assertEqual(definition['maxTokens'], min(65536, context // 4))
                     self.assertEqual(definition.get('inputModalities', ['text']), expected)
+
+    def test_server_output_caps_the_generated_budget(self):
+        manifest = thin.read(self.manifest)
+        manifest['backends']['strata'] = {'model_source': 'server', 'urls': ['https://fixture.invalid/v1']}
+        thin.save(self.manifest, manifest)
+        document = {**self.doc, 'model': 'model', 'url_index': 0,
+                    'server_url': 'https://fixture.invalid/v1',
+                    'server_context': {'n_ctx': 1000000}, 'server_output': 20000}
+        plan = thin.generate(document)
+        provider = next(row['config'] for row in self.rows(plan) if row.get('id') == 'llm-deepseek')
+        self.assertEqual(provider['models'][0]['maxTokens'], 20000)
+        with self.assertRaisesRegex(ValueError, 'invalid_server_output'):
+            thin.generate({**document, 'server_output': 0})
 
     def test_fixed_backend_preserves_explicit_input_modalities(self):
         backends = self.root / 'backends.json'
@@ -269,10 +537,15 @@ class ThinTests(unittest.TestCase):
         self.assertEqual(thin.read(tui / 'lang.json'), {'lang': 'en'})
         self.assertEqual(thin.read(tui / 'onboarding.json'), {'completed': True, 'version': 1})
         self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in tui.iterdir()))
+        state = Path(self.doc['state_dir'])
+        stale = ('decode.json', 'decode-totals.json', 'effort-applied.json')
+        for name in stale:
+            (state / name).write_text('{}')
         resumed = thin.generate({**self.doc, 'resume_session_id': 'own-session',
                                  'native_profile_env': {'DSH_HOME': plan['env']['DSH_HOME']}})
         self.assertEqual(resumed['env']['DSH_TUI_DATA_DIR'], str(tui))
         self.assertEqual({p.name: p.read_bytes() for p in user.iterdir()}, before)
+        self.assertFalse(any((state / name).exists() for name in stale))
 
     def test_native_history_expectation_is_passed_only_to_legacy_guard(self):
         self.doc['history_binding'] = {'agent_id': 7, 'launch_id': 'a' * 32}
@@ -417,7 +690,3 @@ def test_secret_service_ref_generates_one_reader_and_guard_definition(monkeypatc
         fixture.assertNotIn('service', config)
     finally:
         fixture.doCleanups()
-
-
-if __name__ == '__main__':
-    unittest.main()

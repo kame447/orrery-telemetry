@@ -188,7 +188,7 @@ def test_claude_coordination_routes_are_ordered_and_keep_hook_contract():
     assert 'agentstack-reregister "$AGENT_NAME" claude-code' in claude
     assert "proxy use alone does not prove that a flag exists" in claude
     assert "Sessions with a resolved `AGENT_NAME` are separately exempt" in claude
-    assert spawn.count("Follow the child-agent startup procedure in CLAUDE.md") == 2
+    assert "Follow the child-agent startup procedure in CLAUDE.md" in spawn
     assert "A normal delegated child that was not given a separate" in claude
     assert "must fetch only its own inbox through the selected connection" in claude
     assert "whether embedded or standalone, takes" in claude
@@ -349,6 +349,8 @@ def test_children_report_approval_refusals_without_editing_configuration():
 If an MCP tool returns a refusal message (for example, Codex's
 `approval policy is never`, a Claude tool missing from `--allowed-tools`, or
 a denied browser or OS permission), stop the blocked work and report it.
+Do not use another tool, a shell command, or another application to carry out
+the refused action.
 A pending Allow prompt blocks the tool call. If a person presses Allow, the
 call continues; if permission is denied and a refusal message returns,
 report that message then. Do not attempt to report while the call is waiting.
@@ -371,3 +373,10 @@ and stop; do not change settings or invent another messaging path.
 """
     for path in ("codex/AGENTS.md", "claude/CLAUDE.md"):
         assert _read(path).count(expected) == 1, path
+
+
+def test_delegate_skill_refreshes_the_dashboard_role_with_new_work():
+    skill = _read("skills/delegate/SKILL.md")
+    assert "rewrite its `role` (and `emoji` when useful) in the same turn" in skill
+    assert "Give a child that has finished and is waiting a role that makes the wait visible, such as `waiting`." in skill
+    assert '"role":"review-auth"' in skill

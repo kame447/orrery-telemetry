@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Capture Claude Code status-line quota fields into ORRERY runtime state.
+"""Capture Claude Code status-line quota and context into ORRERY runtime state.
 
 This helper is intentionally opt-in. ORRERY does not overwrite an existing
 Claude statusLine command. Operators who choose this helper receive a compact
-status line while the quota fields are copied into dashboard runtime state.
+status line, including the context percentage Claude Code reports, while the
+quota and context fields are copied into dashboard runtime state.
 
 An operator who already has a status line keeps it by wrapping it::
 
@@ -24,6 +25,11 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+
+try:
+    from dashboard import context_observation
+except ModuleNotFoundError:  # direct statusLine command
+    import context_observation
 
 
 def _snapshot_path() -> pathlib.Path:
@@ -193,6 +199,11 @@ def main(argv: list[str] | None = None) -> int:
     rate_limits = payload.get("rate_limits")
     _write_snapshot(rate_limits)
 
+    runtime = pathlib.Path(
+        os.environ.get("AGENTSTACK_RUNTIME_DIR", "").strip() or "~/.agentstack/runtime"
+    ).expanduser()
+    context_observation.observe_claude(runtime, payload)
+
     if delegate:
         return _delegate(delegate, raw)
 
@@ -202,6 +213,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         model_name = "Claude"
     parts = [f"[{model_name}]"]
+    ctx = context_observation.claude_used_percentage(payload.get("context_window"))
+    if ctx is not None:
+        parts.append(f"ctx: {ctx}% used")
     if isinstance(rate_limits, dict):
         five = _remaining(rate_limits.get("five_hour"))
         week = _remaining(rate_limits.get("seven_day"))

@@ -229,21 +229,75 @@ def test_orrery_only_stops_before_cli_when_profile_home_cannot_be_built(
     )
 
 
-@pytest.mark.parametrize("prompt_path,approval_override,full_access,expected_flags", [
-    ("embed", "untrusted", False, "--sandbox workspace-write --ask-for-approval untrusted"),
-    ("mail", None, False, "--sandbox workspace-write --ask-for-approval never"),
-    ("standalone", "never", False, "--sandbox workspace-write"),
-    ("embed", "on-request", True, "--sandbox danger-full-access --ask-for-approval never"),
-    ("standalone", None, True, "--sandbox danger-full-access --ask-for-approval never"),
+@pytest.mark.parametrize(("trust", "failure"), [
+    ("trusted", ""),
+    ("modified", "codex_hook_review"),
+    (None, "codex_hook_status"),
+])
+def test_codex_child_checks_effective_home_before_opening_tmux(tmp_path, trust, failure):
+    env, workdir = _fake_launch_env(tmp_path, codex=True)
+    _enable_fake_codex_profile(tmp_path, env)
+    source = pathlib.Path(env["CODEX_HOME"]) / "config.toml"
+    plugin = "agentstack-codex-app@agentstack-local"
+    with source.open("a", encoding="utf-8") as config:
+        config.write(f'\n[plugins."{plugin}"]\nenabled = true\n')
+    original = source.read_bytes()
+    codex = tmp_path / "bin/codex"
+    _executable(codex, f"""#!{sys.executable}
+import json, os, pathlib, sys
+
+if sys.argv[1:] == ['--version']:
+    print('codex-cli 0.171.0')
+elif sys.argv[1:] == ['--help']:
+    print('  --ask-for-approval <POLICY>')
+elif sys.argv[1:] == ['app-server']:
+    assert pathlib.Path(os.environ['CODEX_HOME']).name == 'HookReview.codex-home'
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request['method']
+        if method == 'initialized':
+            continue
+        assert method in ('initialize', 'hooks/list')
+        result = {{}} if method == 'initialize' else {{'data': [{{
+            'cwd': request['params']['cwds'][0],
+            'hooks': [{{'source': 'plugin', 'pluginId': {plugin!r}, 'trustStatus': {trust!r}}}],
+        }}]}}
+        print(json.dumps({{'id': request['id'], 'result': result}}), flush=True)
+""")
+    handoff = _codex_handoff(tmp_path, "HookReview")
+    result = subprocess.run(
+        ["/bin/bash", str(SPAWN), "--pre-registered", "HookReview", "--child-token-file", str(handoff),
+         "--codex", "--codex-mcp", "orrery-only", "task", str(workdir)],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+    )
+    tmux_log = pathlib.Path(env["FAKE_TMUX_LOG"])
+    launched = tmux_log.exists() and "new-session" in tmux_log.read_text(encoding="utf-8")
+    assert source.read_bytes() == original
+    if failure:
+        assert result.returncode != 0 and not launched
+        assert f"[launch-failure] code={failure} cli=Codex" in result.stderr
+    else:
+        assert result.returncode == 0 and launched, result.stderr
+
+
+@pytest.mark.parametrize("prompt_path,approval_override,sandbox,full_access,expected_flags", [
+    ("embed", "untrusted", "on", False, "--sandbox workspace-write --ask-for-approval untrusted"),
+    ("mail", None, None, False, "--sandbox danger-full-access --ask-for-approval never"),
+    ("standalone", "never", None, False, "--sandbox workspace-write"),
+    ("embed", "on-request", None, True, "--sandbox danger-full-access --ask-for-approval on-request"),
+    ("embed", None, "on", True, "--sandbox workspace-write --ask-for-approval never"),
+    ("standalone", None, "on", True, "--sandbox danger-full-access --ask-for-approval never"),
 ])
 def test_orrery_only_notice_reaches_each_preregistered_codex_prompt(
     tmp_path: pathlib.Path, prompt_path: str, approval_override: str | None,
-    full_access: bool, expected_flags: str,
+    sandbox: str | None, full_access: bool, expected_flags: str,
 ) -> None:
     env, workdir = _fake_launch_env(tmp_path, codex=True)
     _enable_fake_codex_profile(tmp_path, env)
     if approval_override is not None:
         env["AGENTSTACK_CODEX_CHILD_APPROVAL"] = approval_override
+    if sandbox:
+        env["AGENTSTACK_CHILD_SANDBOX"] = sandbox
     if full_access:
         install_home = pathlib.Path(env["AGENTSTACK_HOME"])
         install_home.mkdir(exist_ok=True)
@@ -293,11 +347,10 @@ def test_orrery_only_notice_reaches_each_preregistered_codex_prompt(
     assert "If a required tool is unavailable, ask your parent agent for help (or the operator in standalone mode)." in injected
     if prompt_path == "mail":
         assert "Use only the first matching coordination route" in injected
-        assert "provided tool descriptions and argument schema show a bound ORRERY proxy" in injected
-        assert "call fetch_inbox with only the arguments accepted by that schema" in injected
-        assert "actual provided schema is confirmed raw/direct" in injected
+        assert 'call fetch_inbox with {"include_bodies": true}' in injected
+        assert "provided schema is confirmed raw/direct" in injected
         assert "A proxy failure is not evidence to switch to raw or a helper" in injected
-        assert "treat the inbox request as authoritative" in injected
+        assert "Treat the inbox request as authoritative" in injected
         assert "First, if" not in injected
         assert "agentstack-reregister" not in injected
 
@@ -309,11 +362,15 @@ def test_both_codex_launch_paths_append_the_profile_notice() -> None:
     ) == 2
 
 
-def test_both_mail_task_entrypoints_use_the_route_aware_prompt_builder() -> None:
+def test_mail_task_entrypoints_use_the_route_aware_prompt_builder() -> None:
     text = SPAWN.read_text(encoding="utf-8")
     assert text.count(
-        'CODEX_PROMPT="$(build_codex_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"'
+        'CODEX_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"'
     ) == 2
+    assert text.count(
+        'CHILD_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME" claude)"'
+    ) == 2
+    assert 'prompt="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"' in text
     assert "The canonical task is in your ORRERY Mail inbox." in text
     assert "A proxy failure is not evidence to switch to raw or a helper." in text
     assert "First, if ${REREGISTER_HELPER" not in text
@@ -441,7 +498,9 @@ def test_task_file_is_embedded_literally_for_both_launch_paths(
         assert "ARGV_TASK\034600\034" in injected, "the first prompt file must be private"
     assert "IGNORED POSITIONAL TASK" not in injected
     assert "登録は親が完了済み・儀式不要です" in injected
-    assert "ensure_project・register_agent・fetch_inbox は実行しないでください" in injected
+    assert "ensure_project・register_agent は実行しないでください" in injected
+    assert "起動時の確認として fetch_inbox を実行する必要はありません" in injected
+    assert "本文を読む必要がある場合は fetch_inbox を使ってください" in injected
     assert f"あなたは {child_name}（親: ParentAgent）" in injected
     assert "現在時刻:" in injected
     assert "project_key は /shared/project" in injected
@@ -618,9 +677,16 @@ def test_late_launcher_exit_skips_the_new_attempt_session_registry_and_worktree(
             assert child_resume.purge_one(runtime, name, reason='purged')
     managed = runtime / 'managed_agents.txt'
     managed.write_text(name + '\nOtherOwner\n')
-    before = {p: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in runtime.rglob('*') if p.is_file()}
+    old_note = runtime / 'child-agents' / f'{name}.launch-note.aaaaaa'
+    new_note = old_note.with_suffix('.bbbbbb')
+    old_note.write_text('stage=cd exit=1\n')
+    new_note.write_text('stage=entered\n')
+    before = {p: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
+              for p in runtime.rglob('*') if p.is_file() and p != old_note}
     spawn = SPAWN.read_text()
     wrappers = spawn[spawn.index('stage_child_registration() {'):spawn.index('# Verify that a Codex token')]
+    note_start = spawn.index('discard_child_shell_log() {')
+    discard_note = spawn[note_start:spawn.index('\n}\n', note_start) + 3]
     cleanup = spawn[spawn.index('    cleanup_preregister_failure() {'):spawn.index('    trap cleanup_preregister_failure EXIT')]
     marker = tmp_path / 'unwanted-shared-cleanup'
     script = ('set -eu\n' +
@@ -628,14 +694,17 @@ def test_late_launcher_exit_skips_the_new_attempt_session_registry_and_worktree(
               'CHILD_NAME=' + name + '\nCHILD_REGISTRATION_GENERATION=' + 'a' * 32 + '\n' +
               'PRE_REGISTERED_SUCCESS=false\nPRE_REGISTERED_ADOPTION_PENDING=true\n' +
               'PRE_REGISTERED_SESSION_STARTED=true\nPRE_REGISTERED_MANAGED_ADDED=true\n' +
+              'CHILD_SHELL_LOG="$FIXTURE_OLD_NOTE"\n' +
               'MANAGED_FILE=' + str(managed) + '\n' +
               'warn_if_uninjected() { :; }\n' +
               'discard_claude_launch_record() { touch ' + str(marker) + '; }\n' +
               'cleanup_worktree() { touch ' + str(marker) + '; }\n' +
-              wrappers + cleanup + '\ncleanup_preregister_failure\n')
-    result = subprocess.run(['/bin/bash', '-c', script], env=env, capture_output=True, text=True, timeout=10)
+              wrappers + discard_note + cleanup + '\ncleanup_preregister_failure\n')
+    result = subprocess.run(['/bin/bash', '-c', script], env={**env, 'FIXTURE_OLD_NOTE': str(old_note)},
+                            capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert 'nothing changed' in result.stderr
+    assert not old_note.exists()
     assert not marker.exists() and not pathlib.Path(env['FAKE_TMUX_LOG']).exists()
     for path, saved in before.items():
         assert (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns) == saved

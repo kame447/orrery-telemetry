@@ -17,7 +17,7 @@ const vm=require('node:vm'),assert=require('node:assert/strict');
 const staticElements=new Map(),timers=new Map(),calls=[],frames=[];let seq=0,lines=40,shift=0,updates=0,failPreview=false,truncated=false,controls=false;
 let viewHeight=200,viewWidth=350,rowHeight=20,holdPreview=false,releasePreview=null,emptyPreview=false;
 class Element{
- constructor(tag='div',cls=''){this.tag=tag;this.className=cls;this.children=[];this.dataset={};this.style={setProperty(key,value){this[key]=value;}};this.events={};this.classList={toggle(){}};this.isConnected=true;this.open=false;this._text='';this._top=0;}
+ constructor(tag='div',cls=''){this.tag=tag;this.className=cls;this.children=[];this.dataset={};this.style={setProperty(key,value){this[key]=value;}};this.events={};this.classList={add:(...v)=>{const s=new Set((this.className||'').split(' ').filter(Boolean));v.forEach(x=>s.add(x));this.className=[...s].join(' ');},remove:(...v)=>{const d=new Set(v),s=new Set((this.className||'').split(' ').filter(x=>x&&!d.has(x)));this.className=[...s].join(' ');},toggle:(v,f)=>{const s=new Set((this.className||'').split(' ').filter(Boolean)),on=f===undefined?!s.has(v):Boolean(f);if(on)s.add(v);else s.delete(v);this.className=[...s].join(' ');return on;},contains:v=>(this.className||'').split(' ').includes(v)};this.isConnected=true;this.open=false;this._text='';this._top=0;}
  get textContent(){return this._text+this.children.map(c=>c.textContent).join('');}
  set textContent(value){this._text=String(value);this.children=[];this.scrollTop=this._top;}
  get clientHeight(){return this.tag==='pre'?viewHeight:0;}get clientWidth(){return viewWidth;}
@@ -25,6 +25,7 @@ class Element{
  get scrollTop(){return this._top;}set scrollTop(value){this._top=Math.max(0,Math.min(value,this.scrollHeight-this.clientHeight));}
  append(...values){this.children.push(...values);}replaceChildren(...values){this._text='';this.children=[...values];}
  setAttribute(){}addEventListener(kind,fn){this.events[kind]=fn;}focus(){}querySelectorAll(){return [];}querySelector(){return null;}closest(){return null;}after(){}remove(){}
+ getBoundingClientRect(){return {top:0,right:viewWidth,width:viewWidth,height:80};}
  showModal(){this.open=true;}close(){this.open=false;}
 }
 for(const s of ['#terminal-sheet','#selected-name','#agent-picker','.selected-agent','#attention','#events','body>header>span'])staticElements.set(s,new Element());
@@ -35,7 +36,7 @@ function find(selector,root=staticElements.get('#terminal-sheet')){
  if(match)return root;for(const child of root.children){const got=find(selector,child);if(got)return got;}return null;
 }
 const q=s=>staticElements.get(s)||find(s);
-const doc={querySelector:q,querySelectorAll:()=>[],createElement:t=>new Element(t),events:{},addEventListener(kind,fn){this.events[kind]=fn;},hidden:false,activeElement:new Element()};
+const doc={querySelector:q,querySelectorAll:()=>[],createElement:t=>new Element(t),createElementNS:(ns,t)=>new Element(t),events:{},addEventListener(kind,fn){this.events[kind]=fn;},hidden:false,activeElement:new Element()};
 const target=c=>({name:'ScrollFixture',pane_label:'Pane '+c,choice:String(c).repeat(64),revision:'d'.repeat(64)});
 const context={document:doc,console,TextEncoder,AbortController,MutationObserver:class{observe(){}},innerHeight:844,
  requestAnimationFrame:fn=>{frames.push(fn);return frames.length;},
@@ -54,6 +55,7 @@ const context={document:doc,console,TextEncoder,AbortController,MutationObserver
   return {ok:true,text:async()=>JSON.stringify(value)};
  }};
 context.window=context;context.addEventListener=()=>{};context.scrollTo=()=>{};context.AGENTSTACK_DEMO={portraitURL:()=>'/fixture.svg'};
+vm.runInNewContext(NETWORK_NODE,context);
 vm.runInNewContext(SOURCE,context);
 const settle=async()=>{for(let i=0;i<15;i++)await new Promise(r=>setImmediate(r));};
 function flushFrames(){frames.splice(0).forEach(fn=>fn());}
@@ -71,7 +73,7 @@ def run(body):
         pytest.skip('node is unavailable')
     source = (ROOT / 'dashboard/mobile/mobile.js').read_text()
     source = '/* Common, opt-in pane terminal.' + source.split('/* Common, opt-in pane terminal.', 1)[1]
-    script = HARNESS.replace('SOURCE', json.dumps(source)).replace('BODY', body)
+    script = HARNESS.replace('NETWORK_NODE', json.dumps((ROOT / 'dashboard/local_model_makers.js').read_text() + '\n' + (ROOT / 'dashboard/network_node.js').read_text())).replace('SOURCE', json.dumps(source)).replace('BODY', body)
     result = subprocess.run([node, '-'], input=script, text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'ok'
@@ -143,14 +145,18 @@ def test_pane_switch_and_reopen_start_at_the_new_tail():
     """)
 
 
-def test_failed_preview_and_recovery_show_the_fresh_tail():
+def test_missed_preview_keeps_the_last_tail_and_reading_position():
     run("""
-      q('#terminal-output').scrollTop=100;failPreview=true;await tick();
-      assert.equal(q('#terminal-output').textContent,'');
-      assert.equal(q('.terminal-age').textContent,'');assert.equal(q('.terminal-preview-note').textContent,'');
-      failPreview=false;const retry=[...timers].find(([,t])=>t.ms===6000);assert.ok(retry);
-      timers.delete(retry[0]);await retry[1].fn();await settle();
-      assert.equal(q('#terminal-output').scrollTop,bottom(q('#terminal-output')));
+      const p=q('#terminal-output'),shown=p.textContent,age=q('.terminal-age').textContent;
+      p.scrollTop=100;failPreview=true;await tick();
+      assert.equal(p.textContent,shown);assert.equal(p.scrollTop,100);
+      assert.equal(q('.terminal-age').textContent,age);
+      assert.equal(q('.terminal-stream').textContent,'Preview delayed');
+      failPreview=false;shift=100;await tick();
+      assert.equal(p.textContent,shown);assert.equal(p.scrollTop,100);
+      assert.equal(q('.terminal-stream').textContent,'New output · paused');
+      p.scrollTop=bottom(p);p.events.scroll();
+      assert.match(p.textContent,/^line 100/);
     """)
 
 

@@ -18,7 +18,7 @@ import types
 import uuid
 
 if __package__:
-    from . import child_resume, child_tools, native_connections, native_server_models
+    from . import child_resume, child_tools, llm_secret_reader, native_connections, native_server_models, opencode_go_models
 else:
     # Isolated Python excludes the script directory from sys.path. Load only
     # product siblings through a private package, independent of cwd/PYTHONPATH.
@@ -27,8 +27,10 @@ else:
     sys.modules[package.__name__] = package
     child_resume = importlib.import_module(package.__name__ + '.child_resume')
     child_tools = importlib.import_module(package.__name__ + '.child_tools')
+    llm_secret_reader = importlib.import_module(package.__name__ + '.llm_secret_reader')
     native_connections = importlib.import_module(package.__name__ + '.native_connections')
     native_server_models = importlib.import_module(package.__name__ + '.native_server_models')
+    opencode_go_models = importlib.import_module(package.__name__ + '.opencode_go_models')
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESSES = {'dsh', 'hermes'}
@@ -45,7 +47,7 @@ def save(path, value):
     child_resume._atomic_json(Path(path), value)
 
 
-def prepare_dsh_history(document, state):
+def prepare_dsh_history(document, state, *, publish=True):
     """Issue a non-secret launch expectation; old callbacks cannot claim a resume."""
     if (document.get('program') != 'dsh' or 'fresh_client_dir' in document
             or os.environ.get('AGENTSTACK_RUNTIME_MODE') in ('fresh', 'global')
@@ -59,7 +61,8 @@ def prepare_dsh_history(document, state):
         launch_id=uuid.uuid4().hex, state_dir=document['state_dir'],
         native_home=str(runtime / 'native/dsh' / name))
     document['history_binding'] = expectation
-    save(runtime / 'dsh-history' / (name + '.json'), expectation)
+    if publish:
+        save(runtime / 'dsh-history' / (name + '.json'), expectation)
 
 
 def config_generator(root, harness):
@@ -130,11 +133,16 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
     else:
         if url_index is not None or server_url is not None or url_key is not None:
             raise ValueError('unexpected_url_selection')
-        models = backend_spec.get('models', [backend_spec.get('model')])
-        if not isinstance(models,list) or not models or not all(isinstance(v,str) and v for v in models):
-            raise ValueError('invalid_model_catalog')
-        if model not in models:
-            raise ValueError('model_mismatch')
+        if backend_spec.get('model_source') == native_connections.GO_MODEL_SOURCE:
+            native_server_models.model_id(model)
+            if effort is not None:
+                raise ValueError('invalid_effort')
+        else:
+            models = backend_spec.get('models', [backend_spec.get('model')])
+            if not isinstance(models,list) or not models or not all(isinstance(v,str) and v for v in models):
+                raise ValueError('invalid_model_catalog')
+            if model not in models:
+                raise ValueError('model_mismatch')
     runner = data['harnesses'][harness]
     if not Path(runner['python']).is_absolute() or not Path(runner['config_file']).is_absolute():
         raise ValueError('runtime_not_prepared')
@@ -184,7 +192,9 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
             _VALIDATION_CACHE.pop(next(iter(_VALIDATION_CACHE)))
     if reason:
         raise ValueError(reason)
-    return {**runner, 'connection_kind': kind, **route}
+    return {**runner, 'connection_kind': kind, **route,
+            'workspace_restricted': 'allowed_workspaces' in backend_spec,
+            'credential_ref': backend_spec.get('credential_ref')}
 
 
 def write_instructions(state_dir, project_key):
@@ -193,7 +203,8 @@ def write_instructions(state_dir, project_key):
     spec.loader.exec_module(renderer)
     instructions = state_dir / 'instructions.md'
     child_resume._atomic_bytes(instructions, renderer.render(
-        'harness', (ROOT / 'codex/AGENTS.md').read_bytes(), str(ROOT), project_key))
+        'harness', (ROOT / 'codex/AGENTS.md').read_bytes(), str(ROOT), project_key,
+        instance=renderer.instance_scope_active(ROOT)))
     return instructions
 
 
@@ -209,30 +220,95 @@ def fresh_instructions(state_dir, root):
     body = shared[:shared.index(boundaries[0])] + shared[shared.index(boundaries[1]):shared.index(boundaries[2])]
     body += b'Native managed launch uses this prepared owner and private HOME. Registration and file guards remain mandatory.\n'
     body += b'Completion of a native process is not completion of its task; report the result to the specified parent through Mail.\n'
+    renderer = runpy.run_path(str(Path(root) / 'bin/lib/instruction_blocks.py'))
+    body += b'\n' + renderer['tool_refusal_block']()
     target = Path(state_dir) / 'instructions.md'
     child_resume._atomic_bytes(target, body.replace(b'__AGENTSTACK_HOME__', str(root).encode()))
     return target
 
 
-def generate_plan(document, runner):
+def _unreadable_skill_entry(skills):
+    """The first entry dsh could not read, relative to the skills root, or None.
+
+    dsh's skill-filesystem fails a whole listing on one unreadable entry, which
+    would hide the product skills as well, so such a root is not offered.
+    """
+    try:
+        entries = sorted(os.scandir(skills), key=lambda entry: entry.name)
+    except OSError:
+        return '.'
+    for entry in entries:
+        try:
+            if entry.is_dir():
+                if not os.access(entry.path, os.R_OK | os.X_OK):
+                    return entry.name
+                skill = Path(entry.path) / 'SKILL.md'
+                if (skill.exists() or skill.is_symlink()) and not os.access(skill, os.R_OK):
+                    return entry.name + '/SKILL.md'
+            elif entry.name.endswith('.md') and not os.access(entry.path, os.R_OK):
+                return entry.name
+        except OSError:
+            return entry.name
+    return None
+
+
+def personal_skill_home(program):
+    """(Claude config directory, reason) for the personal skills a dsh child reads.
+
+    A Claude child reads $CLAUDE_CONFIG_DIR/skills, or ~/.claude/skills when that
+    variable is unset. The installer links product skills there only under
+    names the user does not already own, so a same-named personal skill wins.
+    The directory is None whenever the personal skills cannot be used; the
+    child then starts with the product skills only, as before.
+    """
+    if program != 'dsh':
+        return None, None
+    configured = os.environ.get('CLAUDE_CONFIG_DIR', '').strip()
+    try:
+        home = Path(os.path.expanduser(configured)) if configured else Path.home() / '.claude'
+    except (KeyError, RuntimeError):
+        return None, 'claude_config_dir_unresolved'
+    if not home.is_absolute():
+        return None, 'claude_config_dir_unresolved'
+    if not (home / 'skills').is_dir():
+        # dsh falls back to ~/.agents/skills when no Claude config exists.
+        fallback = Path.home() / '.agents'
+        if (fallback / 'skills').is_dir():
+            home = fallback
+        else:
+            return None, None
+    problem = _unreadable_skill_entry(home / 'skills')
+    return (None, 'unreadable_skill: ' + problem) if problem else (str(home), None)
+
+
+def generate_plan(document, runner, *, tools=None):
     """One generator path for initial launch and exact-ID resume."""
+    if runner.get('workspace_restricted'):
+        native_connections.require_workspace(native_connections.read_manifest(document['manifest_file']),
+                                             document['backend_id'], document['cwd'])
+        document['workspace_restricted'] = True
     state_dir = Path(document['state_dir'])
+    tools = document['tools'] if tools is None else tools
     # Re-evaluate against authenticated Mail, never the previous merged output.
     # Keep the source in saved input for dynamic prelaunch regeneration as well.
     document.setdefault('mcp_base_config', document['mcp_config'])
+    # Re-read at every launch and resume, like the Claude CLI does. Only dsh
+    # children get it; Hermes keeps its product skill links unchanged.
+    home, reason = personal_skill_home(document.get('program'))
+    document['personal_skills_home'], document['personal_skills_reason'] = home, reason
+    if document.get('parent_agent'):
+        document['child_sandbox'] = os.environ.get('AGENTSTACK_CHILD_SANDBOX') == 'on'
     managed_screen = None
     if 'project_key' in document:
         generation = document.setdefault('screen_generation', uuid.uuid4().hex)
-        managed_screen = child_tools.screen_definition(document['tools'], document['runtime_dir'],
+        managed_screen = child_tools.screen_definition(tools, document['runtime_dir'],
             document['project_key'], document['agent_name'], generation)
-    elif child_tools.screen_mode(document['tools']) is not None:
+    elif child_tools.screen_mode(tools) is not None:
         raise child_tools.ToolsError('orrery-screen requires the standard child launcher')
-    document['mcp_selection'] = child_tools.native_plan(document['tools'], cwd=document['cwd'],
+    document['mcp_selection'] = child_tools.native_plan(tools, cwd=document['cwd'],
         managed_screen=managed_screen,
         claude_json=os.environ.get('AGENTSTACK_CLAUDE_JSON',str(Path.home()/'.claude.json')),
-        codex_config=child_tools._defaults_codex_config(
-            str(Path(os.environ.get('CODEX_HOME', str(Path.home()/'.codex'))) / 'config.toml'),
-            os.environ.get('AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY', '')))
+        codex_config=child_tools.native_codex_config())
     merged_mcp = read(document['mcp_base_config'])
     merged_mcp['mcpServers'].update(document['mcp_selection']['servers'])
     selected_mcp = state_dir / 'selected-mcp.json'
@@ -267,6 +343,7 @@ def prepare_resume(runtime_dir, name, project_key=None):
     if not state.get('resume_in_progress_at'):
         raise ValueError('native_resume_not_prepared')
     document = child_resume.native_resume_input(runtime, state)
+    tools = child_resume.native_tools_selection(runtime, state, document)
     runner = selection(document['manifest_file'], document['program'], document['backend_id'],
                        document['model'], document.get('effort'),
                        document.get('url_index'), document.get('server_url'), document.get('url_key'))
@@ -316,8 +393,8 @@ def prepare_resume(runtime_dir, name, project_key=None):
                     prompt_file=str(prompt), instructions_file=str(write_instructions(state_dir,state['project_key'])),
                     screen_generation=uuid.uuid4().hex,
                     resume_attempt_at=state['resume_in_progress_at'])
-    prepare_dsh_history(document, state)
-    generate_plan(document, runner)
+    prepare_dsh_history(document, state, publish=False)
+    generate_plan(document, runner, tools=tools)
     (state_dir / 'native-exit.status').unlink(missing_ok=True)
     return state_dir
 
@@ -334,9 +411,12 @@ def resume_command(runtime_dir, name, project_key=None):
             or source.get('resume_attempt_at') != state['resume_in_progress_at']
             or source.get('resume_session_id') != document['resume_session_id']):
         raise ValueError('native_resume_not_prepared')
-    invocation = command(document['state_dir'], name)
+    invocation = command(document['state_dir'], name,
+                         tools=child_resume.native_tools_selection(runtime, state, document))
     child_resume.prepare_active_state(runtime, name, project_key=state['project_key'],
                                      program=state['program'])
+    if document.get('history_binding'):
+        save(runtime / 'dsh-history' / (name + '.json'), document['history_binding'])
     return invocation
 
 
@@ -357,6 +437,19 @@ def prepare(args):
             raise ValueError('url_selection_required')
         selection_args += (args.url_index, None, args.url_key)
     runner = selection(*selection_args)
+    if runner.get('workspace_restricted'):
+        native_connections.require_workspace(native_connections.read_manifest(args.manifest), args.backend, args.cwd)
+    if sys.platform == 'linux':
+        ref = runner.get('credential_ref')
+        if ref is not None:
+            item_state = llm_secret_reader.ref_state(ref)
+            if item_state == 'locked':
+                raise ValueError('credential_keyring_locked')
+            if item_state == 'missing':
+                # Only a missing item needs a save destination; an item already
+                # saved is readable even when ReadAlias is '/'.
+                llm_secret_reader.warn_default_collection(ref, item_state=item_state)
+                raise ValueError('credential_item_missing')
     state_dir = child_file.parent / (args.agent_name + '.harness') / args.generation
     state_dir.mkdir(parents=True, mode=0o700)
     os.chmod(state_dir, 0o700)
@@ -404,7 +497,20 @@ def validate_plan(plan, cwd):
 
 
 def dynamic_prelaunch(source):
-    """One selected-URL lookup, shared by legacy and protected fresh launch."""
+    """Verify a discovered model and record its runtime metadata before launching."""
+    if source.get('backend_id') == native_connections.GO_MODEL_SOURCE:
+        data = native_connections.read_manifest(source['manifest_file'])
+        _, spec = native_connections.resolve_connection(data, source['backend_id'])
+        if spec.get('model_source') == native_connections.GO_MODEL_SOURCE:
+            native_connections.require_workspace(data, source['backend_id'], source['cwd'])
+            runner = selection(source['manifest_file'], source['program'], source['backend_id'],
+                               source['model'], source.get('effort'))
+            model = opencode_go_models.require_model(spec, source['model'], source['program'])
+            source['server_context'] = {'n_ctx': model['context']}
+            if model.get('output') is not None:
+                source['server_output'] = model['output']
+            source['server_input_modalities'] = ['text', 'image'] if model['vision'] else ['text']
+            return runner
     if 'url_index' in source:
         manifest = native_connections.read_manifest(source['manifest_file'])
         _, spec = native_connections.resolve_connection(manifest, source['backend_id'])
@@ -423,13 +529,23 @@ def dynamic_prelaunch(source):
     return None
 
 
-def command(state_dir, name):
+def command(state_dir, name, *, tools=None):
     import shlex
     source = read(Path(state_dir) / 'input.json')
     if source['agent_name'] != name:
         raise ValueError('native_identity_mismatch')
+    manifest_file = source.get('manifest_file')
+    if source.get('workspace_restricted') or (manifest_file and Path(manifest_file).is_file()):
+        manifest = native_connections.read_manifest(manifest_file)
+        entries = manifest.get('backends') if isinstance(manifest, dict) else None
+        # A legacy launch may carry an empty manifest. Enforce the recorded
+        # restriction, or a connection the manifest declares.
+        if source.get('workspace_restricted') or (
+                isinstance(entries, dict) and source['backend_id'] in entries):
+            native_connections.require_workspace(manifest, source['backend_id'], source['cwd'])
     runner = dynamic_prelaunch(source)
-    if runner is not None:generate_plan(source, runner)
+    if runner is not None:
+        generate_plan(source, runner, tools=tools)
     plan = read(Path(state_dir) / 'launch.json')
     validate_plan(plan, source['cwd'])
     invocation = shlex.join(['env', *[k+'='+v for k,v in plan.get('env', {}).items()], *plan['argv']])
@@ -466,9 +582,17 @@ def main():
             print(command(args.state, args.agent_name))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         reason = str(error) if re.fullmatch(r'[a-z_]+', str(error)) else type(error).__name__
+        if reason == 'credential_keyring_locked':
+            print('Error: ' + llm_secret_reader.LOCKED_MESSAGE, file=sys.stderr)
+            return 1
         if isinstance(error, child_tools.ToolsError):
             reason = 'unsupported_mcp_selection'
-        print('Harness ' + args.action + ' failed: ' + reason, file=sys.stderr)
+        message = 'Harness ' + args.action + ' failed: ' + reason
+        if (args.harness in HARNESSES and reason in {'runtime_not_prepared', 'plain_generation_required',
+                'runtime_version_mismatch', 'thin_config_unavailable', 'harness_not_enabled', 'FileNotFoundError'}):
+            message += (f'. Install or repair {args.harness}. '
+                        'See https://github.com/gyroid-eth/orrery/blob/master/docs/native-setup.md')
+        print(message, file=sys.stderr)
         return 1
     return 0
 

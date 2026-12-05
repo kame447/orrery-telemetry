@@ -126,16 +126,22 @@ def test_harness_resolves_installer_default_tools(tmp_path, harness, explicit, o
     launch = json.loads((Path(state['harness_state_dir']) / 'input.json').read_text())
     servers = json.loads(Path(launch['mcp_config']).read_text())['mcpServers']
     prompt = Path(launch['prompt_file']).read_text()
+    if expected == ['cua-driver']:
+        omitted = ['screen:operate', 'mcp:missing']
+        if sys.platform == 'darwin':
+            # A legacy default maps to the relay, which requires explicit selection.
+            expected = []
+            omitted.append('mcp:cua-driver')
+            assert 'orrery-screen' not in servers
+        for item in omitted:
+            message = f'Default tool {item} is unavailable'
+            assert message in prompt and message in result.stderr
     assert launch['tools'] == {'base': 'default', 'tools': {'mcp': expected} if expected else {}}
     assert {name: servers[name] for name in definitions if name in servers} == {
         name: definitions[name] for name in expected
     }
     if explicit:
         assert 'an explicit base' in prompt and 'an explicit base' in result.stderr
-    if expected == ['cua-driver']:
-        for item in ('screen:operate', 'mcp:missing'):
-            message = f'Default tool {item} is unavailable'
-            assert message in prompt and message in result.stderr
 
 
 @pytest.mark.parametrize('stop_fails,start_pending', [(False, False), (True, False), (False, True)])
@@ -192,9 +198,10 @@ kill -TERM $$
         native.wait(timeout=5)
 
 
-def test_native_early_exit_is_not_ready_while_cleanup_is_still_running(tmp_path):
+@pytest.mark.parametrize(("harness", "cli", "gone"), [("dsh", "dsh", False), ("hermes", "Hermes", True)])
+def test_native_early_exit_is_not_ready_while_cleanup_is_still_running(tmp_path, harness, cli, gone):
     import time
-    env, work, token = fixture(tmp_path)
+    env, work, token = fixture(tmp_path, harness=harness, gone=gone)
     generator = tmp_path / 'generator.py'
     generator.write_text(generator.read_text().replace("['/usr/bin/true']", "['/bin/sh','-c','exit 17']"))
     product = tmp_path / 'pane-product'; (product / 'hooks').mkdir(parents=True)
@@ -218,10 +225,11 @@ def test_native_early_exit_is_not_ready_while_cleanup_is_still_running(tmp_path)
     tmux.write_text(text)
     try:
         result = subprocess.run(['/bin/bash', str(SPAWN), '--pre-registered', 'HarnessChild',
-            '--child-token-file', str(token), '--harness', 'dsh', '--backend', 'strata',
+            '--child-token-file', str(token), '--harness', harness, '--backend', 'strata',
             '--model', 'formal-model', '--standalone', '', str(work)],
             env=env, cwd=ROOT, capture_output=True, text=True, timeout=15)
         assert result.returncode != 0 and 'native exited during startup' in result.stderr
+        assert f"[launch-failure] code=early_exit cli={cli} seconds=1 exit=17" in result.stderr
         state = json.loads((Path(env['AGENTSTACK_RUNTIME_DIR']) / 'child-agents/HarnessChild.json').read_text())
         assert (Path(state['harness_state_dir']) / 'native-exit.status').read_text().strip() == '17'
         assert cleanup_started.exists() and not cleanup_done.exists()

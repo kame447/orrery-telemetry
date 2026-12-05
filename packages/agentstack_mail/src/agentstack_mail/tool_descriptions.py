@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from types import MappingProxyType
 
+from .show_files import DIRECT_DESCRIPTION
+
 COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
     {
         "acknowledge_message": (
@@ -31,7 +33,7 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
         ),
         "fetch_inbox": (
             "List recent inbox messages for an agent without changing "
-            "read/ack state. Filters: urgent_only, since_ts, topic, limit "
+            "read/ack state. Filters: urgent_only, since_ts, since_id (exclusive), topic, limit "
             "(default 20), include_bodies (default false — bodies cost "
             "tokens; fetch them only when the notification did not already "
             "carry the text)."
@@ -56,6 +58,7 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
             "Return service readiness (status, endpoint, database). No "
             "arguments; safe to call anytime."
         ),
+        "show_files": DIRECT_DESCRIPTION,
         "list_contacts": (
             "List an agent's contacts and their policies. Args: project_key, "
             "agent_name."

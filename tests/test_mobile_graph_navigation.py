@@ -2,12 +2,46 @@
 import base64
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
 
 from mobile_reader_browser import phone
 from test_mobile_graph_updates import graph
+
+
+@pytest.mark.parametrize(('mail','spawn'),[(True,False),(True,True),(False,True)],
+                         ids=['mail-only','mail-over-parent','parent-only'])
+def test_mail_edges_open_from_real_touch_even_over_a_parent_line(phone,mail,spawn):
+    client,js,wait,state=phone
+    graph(js,wait,state,2)
+    event=dict(key='a'*32,source='Agent0',target='Agent1',kind='to',event_at=time.time())
+    state['mail']=event
+    state['snapshot']['graph'].update(
+        edges=[dict(source='Agent0',target='Agent1',kind='to',count=1)] if mail else [],
+        spawn=[dict(source='Agent0',target='Agent1',local=True)] if spawn else [],
+    )
+    js('testNetwork.update('+json.dumps(state['snapshot'])+');testNetwork.pause();testNetwork.hot=0;'
+       '[...testNetwork.map.values()].forEach((node,i)=>{node.x=175+i*210;node.y=220});'
+       'OrreryNetworkCore.paint(testNetwork.map,testNetwork.elements,testNetwork.params.NSIZE);testNetwork.fit()')
+    point=js("""(() => {
+        const edge=document.querySelector('#gsvg .edge-hit');
+        const midpoint=attr=>(Number(edge.getAttribute(attr+'1'))+Number(edge.getAttribute(attr+'2')))/2;
+        const p=new DOMPoint(midpoint('x'),midpoint('y')).matrixTransform(edge.getScreenCTM());
+        return {x:p.x,y:p.y};
+    })()""")
+    client.call('Emulation.setTouchEmulationEnabled',enabled=True)
+    client.call('Input.dispatchTouchEvent',type='touchStart',touchPoints=[dict(point,id=1)])
+    client.call('Input.dispatchTouchEvent',type='touchEnd',touchPoints=[])
+    if mail:
+        wait("document.querySelector('#pair-sheet').open&&document.querySelector('#pair-events .mail-route')!==null")
+        assert js("document.querySelector('#pair-title').textContent")=='Agent0 ↔ Agent1'
+        assert [url for url in state['get_calls'] if url.startswith('/view/mail?')]==[
+            '/view/mail?window=day&a=Agent0&b=Agent1&direction=both']
+    else:
+        assert js("!document.querySelector('#pair-sheet').open&&!document.querySelector('#terminal-sheet').open")
+        assert not any(url.startswith('/view/mail?') for url in state['get_calls'])
 
 
 def test_roles_use_the_existing_renderer_and_update_without_relayout(phone):
@@ -47,6 +81,8 @@ def focus_graph(js,wait,state):
     agents=state['snapshot']['agents']
     agents[0]['role']='Coordinator'
     agents[1].update(name='SampleAgent',role='Review')
+    agents[6].update(state='finished',running=False,act_state=None)
+    agents[7].update(state='retired',running=False,retired=True,act_state=None)
     edges=[dict(source='Agent0',target=a['name'],kind='to',count=100 if i==1 else 80-i*10)
            for i,a in enumerate(agents[1:7],1)]
     edges.extend(dict(source='SampleAgent',target=a['name'],kind='to',count=200 if i==7 else 110-i*10)
@@ -73,7 +109,12 @@ def test_focus_peer_tap_changes_center_then_center_tap_opens_reader(phone,theme,
         js((Path(__file__).resolve().parents[1]/'dashboard/theme_core.js').read_text())
         js("document.documentElement.dataset.colorTheme='light';Object.entries(AgentStackColorThemeCore.deriveWarmPaperLightTheme().cssVariables).forEach(([k,v])=>document.documentElement.style.setProperty(k,v))")
     assert 'Focus: tap a peer to focus' in js("document.querySelector('#gsvg').getAttribute('aria-label')")
-    assert js("testNetwork.map.has('Agent5')&&!testNetwork.map.has('Agent7')")
+    assert js("testNetwork.elements.node.get('Agent6').grp.classList.contains('finished')")
+    assert js("testNetwork.elements.node.get('Agent7').grp.classList.contains('retired')")
+    assert js("getComputedStyle(testNetwork.elements.node.get('Agent6').grp).opacity") == '0.55'
+    assert js("getComputedStyle(testNetwork.elements.node.get('Agent7').grp).opacity") == '0.55'
+    assert js("getComputedStyle(testNetwork.elements.node.get('Agent0').grp).opacity") != '0.55'
+    assert js("testNetwork.map.size")==8
     assert js("testNetwork.elements.node.get('Agent0').grp.getAttribute('aria-label')")=='Open Reader for Agent0 · Coordinator'
     assert js("testNetwork.elements.node.get('SampleAgent').grp.getAttribute('aria-label')")=='Focus on SampleAgent · Review'
     capture(client,'focus-'+theme+'-'+pointer+'-before')
@@ -92,12 +133,15 @@ def test_focus_peer_tap_changes_center_then_center_tap_opens_reader(phone,theme,
     assert js("!document.querySelector('#gsvg').contains(document.activeElement)")
     assert js("document.querySelector('#gsvg :focus')===null")
     assert js("testNetwork.mode==='focus'&&!document.querySelector('#terminal-sheet').open&&!testNetwork.userView")
-    assert js("[...testNetwork.map.keys()]")==['SampleAgent','Agent7','Agent0','Agent2','Agent3','Agent4']
+    assert js("[...testNetwork.map.keys()].sort()")==['Agent0','Agent2','Agent3','Agent4','Agent5','Agent6','Agent7','SampleAgent']
     assert len(state['calls'])==calls
     assert js("document.querySelector('#gsvg .selnode').dataset.name")=='SampleAgent'
     assert js("testNetwork.elements.node.get('SampleAgent').grp.getAttribute('aria-label')")=='Open Reader for SampleAgent · Review'
     assert js("testNetwork.elements.node.get('Agent0').grp.getAttribute('aria-label')")=='Focus on Agent0 · Coordinator'
-    assert js("(()=>{const v=OrreryNetworkCore.fit(testNetwork.map,testNetwork.dimensions());return ['vx','vy','k'].every(key=>Math.abs(v[key]-testNetwork.view[key])<.001)})()")
+    assert js("""(()=>{
+      const v=OrreryNetworkCore.fit(testNetwork.map,testNetwork.dimensions(),{pad:testNetwork.portraitRadius(),insetX:28,insetY:64});
+      return ['vx','vy','k'].every(key=>Math.abs(v[key]-testNetwork.view[key])<.001);
+    })()""")
     capture(client,'focus-'+theme+'-'+pointer+'-after')
     point=node_point(js,wait,'SampleAgent')
     client.call('Input.dispatchTouchEvent',type='touchStart',touchPoints=[dict(point,id=1)])
@@ -185,7 +229,12 @@ def test_expanded_graph_fits_both_orientations_and_back_closes_reader_first(phon
     for width,height in [(390,844),(844,390)]:
         client.call('Emulation.setDeviceMetricsOverride',width=width,height=height,deviceScaleFactor=2,mobile=True)
         js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
-        assert js("(()=>{const r=document.querySelector('#net').getBoundingClientRect(),b=document.querySelector('#fit').getBoundingClientRect();return r.height>120&&r.x>=0&&r.y>=0&&r.right<=innerWidth&&r.bottom<=innerHeight&&b.bottom<=r.bottom&&b.right<=r.right})()")
+        assert js("""(() => {
+            const net=document.querySelector('#net');
+            const r=net.getBoundingClientRect(), b=net.querySelector('[data-mode=all]').getBoundingClientRect();
+            return r.height>120&&r.x>=0&&r.y>=0&&r.right<=innerWidth&&r.bottom<=innerHeight
+                &&b.bottom<=r.bottom&&b.right<=r.right;
+        })()""")
     js("testNetwork.elements.node.get('Agent0').grp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))")
     wait("document.querySelector('#terminal-sheet').open")
     js('history.back()')

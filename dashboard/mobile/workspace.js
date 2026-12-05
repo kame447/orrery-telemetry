@@ -111,7 +111,13 @@
         else draft.delete(agent.name);
         setCount();
       };
-      row.append(OrreryMobileProfile.face(agent.name), node('span', 'name', agent.name), mark);
+      row.append(OrreryMobileProfile.face(agent.name), node('span', 'name', agent.name));
+      const meter = OrreryMobileProfile.contextMeter(agent);
+      if (meter) {
+        mark.setAttribute('aria-description', meter.title);
+        row.append(meter);
+      }
+      row.append(mark);
       roster.append(row);
     }
     if (!roster.children.length) roster.append(node('p', 'empty', 'No matching agents'));
@@ -518,9 +524,11 @@
         if (focused) [...roster.querySelectorAll('input')].find(input=>input.dataset.agent===focused)?.focus({preventScroll:true});
       }
       for (const card of cards.values()) {
-        const conversation = card.firstElementChild.contentWindow?.OrreryMobileConversation;
+        const view = card.firstElementChild.contentWindow;
+        const conversation = view?.OrreryMobileConversation;
         conversation?.refreshProfiles();
         conversation?.refreshActivity();
+        view?.OrreryMobileTerminal?.refreshRuntime?.();
       }
     },
     readerEntry(name,identity){
@@ -660,7 +668,7 @@
       if (!previous) morph(true,origin);
       if (focus) {
         const text = field();
-        (text?.disabled ? input.querySelector('.reader-input-target') : text)?.focus({preventScroll:true});
+        (text?.disabled ? input.querySelector('.reader-input-target,.reader-pane-recovery') : text)?.focus({preventScroll:true});
       }
     }
 
@@ -716,8 +724,8 @@
       fold(true);
     }, true);
     const reference = OrreryMobileTerminal.reference;
-    OrreryMobileTerminal.reference = value => {
-      const accepted = reference(value);
+    OrreryMobileTerminal.reference = (value, beforeFocus) => {
+      const accepted = reference(value, beforeFocus);
       if (accepted && compact) open(true);
       return accepted;
     };

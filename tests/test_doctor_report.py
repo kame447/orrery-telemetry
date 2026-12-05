@@ -15,10 +15,23 @@ Runnable two ways:
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
+import json
 import os
 import pathlib
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DOCTOR = ROOT / "scripts" / "doctor.sh"
@@ -37,26 +50,93 @@ def _run(
     (state / "storage.sqlite3").touch()
     (state / ".env").write_text(f"SECRET={SECRET}\n", encoding="utf-8")
     (mail / "pyproject.toml").write_text('version = "0.9.9"\n', encoding="utf-8")
-    (home / ".claude.json").write_text(
-        '{"mcpServers": {"orrery-mail": {"type": "http",'
-        ' "url": "http://127.0.0.1:18765/mcp"}}}',
-        encoding="utf-8",
-    )
-    return subprocess.run(
-        ["bash", str(DOCTOR), "--install-dir", str(home / ".agentstack"), *args],
-        env={
-            **os.environ,
-            "HOME": str(home),
-            "AGENTSTACK_MAIL_DIR": str(mail),
-            "AGENTSTACK_MAIL_ENV": str(state / ".env"),
-            "AGENTSTACK_MAIL_DB": str(state / "storage.sqlite3"),
-            "AGENTSTACK_MAIL_HTTP_BEARER_MODE": "disabled",
-            "AGENTSTACK_MCP_URL": "http://127.0.0.1:18765/mcp",
-        },
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    (home / ".agentstack" / "install-state.json").write_text("{}", encoding="utf-8")
+    database = state / "storage.sqlite3"
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def _reply(self, body):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = request.get("method")
+            params = request.get("params", {})
+            requests.append((self.path, method, params.get("name")))
+            if self.path == "/mcp" and method == "tools/call" and params == {
+                "name": "health_check", "arguments": {},
+            }:
+                result = {"structuredContent": {
+                    "status": "ok", "database_url": f"sqlite:///{database}",
+                }}
+            elif self.path == "/mcp" and method == "tools/list":
+                result = {"tools": []}
+            else:
+                self.send_error(400)
+                return
+            self._reply({"jsonrpc": "2.0", "id": request["id"], "result": result})
+
+        def do_GET(self):
+            requests.append((self.path, "GET", None))
+            if self.path == "/api/version":
+                self._reply({"name": "orrery-telemetry", "api": 1})
+            elif self.path == "/api/mail-watcher-health":
+                self._reply({"watcher_running": True, "status": "green"})
+            else:
+                self.send_error(404)
+
+    # Hold the OS-assigned socket for the entire subprocess lifetime. A free
+    # port discovered then closed could be reused by an unrelated process.
+    with HTTPServer(("127.0.0.1", 0), Handler) as service:
+        endpoint = f"http://127.0.0.1:{service.server_port}/mcp"
+        (home / ".claude.json").write_text(json.dumps({
+            "mcpServers": {"orrery-mail": {"type": "http", "url": endpoint}},
+        }), encoding="utf-8")
+        tmux_root = tmp_path / "tmux"
+        tmux_root.mkdir()
+        thread = threading.Thread(target=service.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = subprocess.run(
+                ["bash", str(DOCTOR), "--install-dir", str(home / ".agentstack"), *args],
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(home),
+                    "TMPDIR": str(tmp_path),
+                    "TMUX_TMPDIR": str(tmux_root),
+                    "NO_PROXY": "127.0.0.1",
+                    "AGENTSTACK_PYTHON": sys.executable,
+                    "AGENTSTACK_MAIL_DIR": str(mail),
+                    "AGENTSTACK_MAIL_ENV": str(state / ".env"),
+                    "AGENTSTACK_MAIL_DB": str(database),
+                    "AGENTSTACK_MAIL_HTTP_BEARER_MODE": "disabled",
+                    "AGENTSTACK_MCP_URL": endpoint,
+                    "AGENTSTACK_PORT": str(service.server_port),
+                },
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=60,
+            )
+        finally:
+            service.shutdown()
+            thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert sorted(requests, key=str) == sorted([
+        ("/mcp", "tools/call", "health_check"),
+        ("/mcp", "tools/list", None),
+        ("/api/version", "GET", None),
+        ("/api/mail-watcher-health", "GET", None),
+    ], key=str)
+    assert "ok: ORRERY Mail health serving" in result.stdout
+    assert "ok: mail watcher healthy" in result.stdout
+    return result
 
 
 def test_the_report_never_prints_a_credential(tmp_path):
@@ -97,19 +177,3 @@ def test_a_missing_tool_is_reported_rather_than_omitted(tmp_path):
     assert any("not found" in line for line in lines) or all(
         ":" in line for line in lines
     ), "tools must be listed with a version or an explicit 'not found'"
-
-
-if __name__ == "__main__":
-    import tempfile
-
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            with tempfile.TemporaryDirectory() as directory:
-                try:
-                    fn(pathlib.Path(directory))
-                    print(f"PASS {name}")
-                except AssertionError as exc:
-                    failures += 1
-                    print(f"FAIL {name}: {exc}")
-    raise SystemExit(1 if failures else 0)

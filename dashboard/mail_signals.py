@@ -4,6 +4,10 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
+import inspect
+import json
+import logging
 import os
 import runpy
 from pathlib import Path
@@ -13,6 +17,23 @@ import time
 
 # A recently stopped recipient can resume and still receive its notification.
 ORPHAN_AGE_SECONDS = 24 * 60 * 60
+EDITOR_BLOCK_AGE_SECONDS = 3 * 60
+# Older watcher state used a fixed two-minute observation window.
+DEFAULT_DRAFT_OBSERVATION_TTL = 120
+
+
+def _positive_env(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# The watcher prunes spent notification rows and caps how many it keeps. This
+# value is only for reporting: the watcher owns the actual write, and both read
+# the same environment override so health cannot disagree with it.
+NOTIFICATION_STATE_MAX_ENTRIES = _positive_env("AGENTSTACK_NOTIFY_STATE_MAX_ENTRIES", 20000)
 
 
 @dataclass(frozen=True)
@@ -20,6 +41,12 @@ class Signal:
     path: Path
     agent: str
     info: os.stat_result
+    message_key: str | None = None
+
+    @property
+    def identity(self):
+        info = self.info
+        return f'{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}'
 
 
 def session_names() -> set[str] | None:
@@ -54,7 +81,9 @@ def inventory(agent_dirs: list[str]) -> list[Signal]:
                                 for file in files:
                                     try:
                                         if file.name.endswith('.signal') and file.is_file(follow_symlinks=False):
-                                            signals.append(Signal(Path(file.path), agent.name, file.stat(follow_symlinks=False)))
+                                            signals.append(Signal(Path(file.path), agent.name,
+                                                                  file.stat(follow_symlinks=False),
+                                                                  file.name.removesuffix('.signal')))
                                     except OSError:
                                         continue
                     except OSError:
@@ -73,13 +102,283 @@ def is_orphan(signal: Signal, sessions: set[str] | None, runtime_dir: Path, now:
             and not os.path.lexists(runtime_dir / 'persistent' / f'{signal.agent}.json'))
 
 
-def counts(agent_dirs: list[str], runtime_dir: str, now: float) -> dict:
-    signals = inventory(agent_dirs)
+def _blocked_recipients(signals: list[Signal], state: dict, now: float) -> list[str]:
+    delayed = {}
+    for entry in state.values():
+        if not isinstance(entry, dict) or entry.get('last_result') == 'success' or entry.get('terminal'):
+            continue
+        since = entry.get('editor_blocked_since_epoch')
+        attempted = entry.get('last_attempt_epoch')
+        agent, key = entry.get('agent'), entry.get('msg_key')
+        if (isinstance(since, int) and 0 < since <= now - EDITOR_BLOCK_AGE_SECONDS
+                and isinstance(attempted, int) and since <= attempted <= now
+                and isinstance(agent, str) and isinstance(key, str)):
+            delayed.setdefault(agent, {})[key] = attempted
+
+    blocked = set()
+    for signal in signals:
+        attempts = delayed.get(signal.agent, {})
+        if signal.message_key is None:
+            # The old one-file layout can be replaced by a newer signal.
+            # The watcher records seconds, so compare at the same resolution.
+            matching = any(attempted >= int(signal.info.st_mtime) for attempted in attempts.values())
+        else:
+            matching = signal.message_key in attempts
+        if matching:
+            blocked.add(signal.agent)
+    return sorted(blocked)
+
+
+def read_notification_state(path):
+    try:
+        state = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def notification_state_stats(path, state=None, *, maximum=None):
+    """Report the size of the delivery cache without changing it.
+
+    ``over_limit`` is True once the cache reaches twice the watcher's cap. The
+    watcher prunes spent rows on every write, so this is the signal that
+    pruning could not keep up (usually a large live-signal backlog).
+    """
+    if state is None:
+        state = read_notification_state(path)
+    maximum = maximum or NOTIFICATION_STATE_MAX_ENTRIES
+    entries = len(state)
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        size = 0
+    return {
+        'notification_state_entries': entries,
+        'notification_state_bytes': size,
+        'notification_state_limit': maximum,
+        'notification_state_over_limit': entries > 2 * maximum,
+    }
+
+
+def stuck_drafts(signals, state, now):
+    by_signal = {(signal.agent, signal.identity): signal for signal in signals}
+    for key, entry in state.items():
+        if not isinstance(entry, dict) or entry.get('terminal') or entry.get('last_result') == 'success':
+            continue
+        episode = entry.get('owned_draft')
+        if not isinstance(episode, dict):
+            continue
+        agent, identity = entry.get('agent'), episode.get('signal')
+        if not isinstance(agent, str) or not isinstance(identity, str):
+            continue
+        signal = by_signal.get((agent, identity))
+        if signal is None:
+            continue
+        since, attempted = episode.get('since'), entry.get('last_attempt_epoch')
+        ttl = episode.get('observation_ttl', DEFAULT_DRAFT_OBSERVATION_TTL)
+        if (type(since) is int and type(attempted) is int
+                and type(ttl) is int and ttl > 0
+                and 0 < since <= min(attempted, now - EDITOR_BLOCK_AGE_SECONDS)
+                and now - ttl <= attempted <= now):
+            yield key, signal, episode
+
+
+STALLED_WAIT_COUNT = 3
+STALLED_OBSERVATION_TTL = _positive_env("AGENTSTACK_MAIL_STALL_TTL", 600)
+# These reasons mean the watcher actually read a draft in the editor.
+DRAFT_REASONS = frozenset({'draft_not_confirmed', 'editor_not_empty'})
+
+
+def _stalled_key(entry, now):
+    if not isinstance(entry, dict) or entry.get('terminal') or entry.get('last_result') == 'success':
+        return None
+    agent, message = entry.get('agent'), entry.get('msg_key')
+    count, attempted = entry.get('wait_count'), entry.get('last_attempt_epoch')
+    since = entry.get('editor_blocked_since_epoch')
+    if (not isinstance(agent, str) or not isinstance(message, str)
+            or not isinstance(count, int) or count < STALLED_WAIT_COUNT
+            or not isinstance(attempted, int)
+            or not (now - STALLED_OBSERVATION_TTL <= attempted <= now)
+            or not isinstance(since, int) or not 0 < since <= attempted):
+        return None
+    return agent, message
+
+
+@lru_cache(maxsize=1)
+def _notification_key_api():
+    # Same helper as the watcher and the state-pruning pass.
+    api = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'hooks/notification_key.py'))
+    try:
+        inspect.signature(api['read_signal']).bind(None, expected_info=None)
+        inspect.signature(api['notification_key']).bind(None, None)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError('incompatible Mail notification key helper') from exc
+    return api
+
+
+def _current_signal(signal):
+    try:
+        current = Signal(signal.path, signal.agent, signal.path.lstat(), signal.message_key)
+    except OSError:
+        return False
+    return stat.S_ISREG(current.info.st_mode) and current.identity == signal.identity
+
+
+def _canonical_signal_key(signal, api):
+    if not _current_signal(signal):
+        return None
+    try:
+        message, info = api['read_signal'](signal.path, expected_info=signal.info)
+        return (signal.agent, api['notification_key'](message, info)) if _current_signal(signal) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _stalled_key_api():
+    try:
+        return _notification_key_api()
+    except (OSError, ImportError, SyntaxError, ValueError):
+        # A partial installation must not silently look like no stalled mail.
+        logging.getLogger(__name__).warning('Mail stalled notification key helper unavailable', exc_info=True)
+        return None
+
+
+def stalled_attempts(signals, state, now, *, read_receipt=None):
+    """Repeated failures for a notification whose signal still exists."""
+
+    eligible = [(key, entry, identity) for key, entry in state.items()
+                if (identity := _stalled_key(entry, now)) is not None]
+    if not eligible:
+        return
+    api = _stalled_key_api()
+    if api is None:
+        return
+    wanted = {identity[0] for _, _, identity in eligible}
+    by_signal = {}
+    for signal in signals:
+        if signal.agent in wanted and (identity := _canonical_signal_key(signal, api)) is not None:
+            by_signal.setdefault(identity, {})[(signal.path, signal.identity)] = signal
+    for key, entry, identity in eligible:
+        matches = by_signal.get(identity, {})
+        if len(matches) == 1:
+            signal = next(iter(matches.values()))
+            if read_receipt is not None and read_receipt(signal) == 'read':
+                continue
+            if _current_signal(signal):
+                yield key, signal, entry
+
+
+def draft_evidence(entry):
+    """True only when a draft was read, not merely an unconfirmed delivery."""
+    return entry.get('wait_reason') in DRAFT_REASONS or bool(entry.get('owned_draft'))
+
+
+def stalled_kind(entry):
+    """The strongest truthful description of this blocked delivery."""
+    if draft_evidence(entry):
+        return 'draft'
+    if entry.get('wait_reason') == 'notice_will_not_fit':
+        return 'fit'
+    return 'unconfirmed'
+
+
+def update_stalled_alert(path, agent, since, now, *, key, signal, selected_since, read_receipt=None):
+    """Claim one repeated-failure alert for this recipient's episode."""
+    import fcntl
+
+    # Parse before holding the writer lock; recheck the same regular-file
+    # snapshot and the current episode under lock before marking it claimed.
+    api = _stalled_key_api()
+    if api is None or (identity := _canonical_signal_key(signal, api)) is None:
+        return False
+    if signal.agent != agent:
+        return False
+    path = Path(path)
+    with path.with_suffix(path.suffix + '.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read_notification_state(path)
+        active = {}
+        for row_key, entry in state.items():
+            if (not isinstance(entry, dict) or entry.get('agent') != agent
+                    or entry.get('last_result') == 'success' or entry.get('terminal')):
+                continue
+            attempt = entry.get('editor_blocked_since_epoch')
+            if isinstance(attempt, int) and attempt > 0:
+                active[row_key] = entry
+        if not active:
+            return False
+        selected = active.get(key)
+        if (_stalled_key(selected, now) != identity
+                or selected.get('editor_blocked_since_epoch') != selected_since
+                or not _current_signal(signal)):
+            return False
+        if read_receipt is not None and read_receipt(signal) == 'read':
+            return False
+        if not _current_signal(signal):
+            return False
+        # Keep one episode until every notification for this recipient clears:
+        # resolving one of two messages must not produce a second notice.
+        if any(isinstance(entry.get('stalled_alert_since'), int) for entry in active.values()):
+            return False
+        episode = min(entry['editor_blocked_since_epoch'] for entry in active.values())
+        if episode != since:
+            return False
+        for entry in active.values():
+            entry['stalled_alert_since'] = episode
+
+        tmp = path.with_suffix(path.suffix + '.tmp')
+        tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding='utf-8')
+        tmp.replace(path)
+        return True
+
+
+def update_draft_alert(path, key, signal, episode, now, *, retry_at=None):
+    """Claim a pending alert or defer a claim whose delivery definitively failed."""
+    import fcntl
+
+    path = Path(path)
+    with path.with_suffix(path.suffix + '.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read_notification_state(path)
+        entry = state.get(key)
+        if not isinstance(entry, dict) or entry.get('owned_draft') != episode:
+            return None
+        updated = entry['owned_draft']
+        if retry_at is None:
+            if updated.get('alert_claimed') or now < updated.get('alert_retry_at', 0):
+                return None
+            try:
+                current = Signal(signal.path, signal.agent, signal.path.lstat(), signal.message_key)
+            except OSError:
+                return None
+            if not stat.S_ISREG(current.info.st_mode) or next(stuck_drafts([current], {key: entry}, now), None) is None:
+                return None
+            updated['alert_claimed'] = True
+        else:
+            updated.pop('alert_claimed', None)
+            updated['alert_retry_at'] = retry_at
+        tmp = path.with_suffix(path.suffix + '.tmp')
+        tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding='utf-8')
+        tmp.replace(path)
+        return updated
+
+
+def counts(agent_dirs: list[str], runtime_dir: str, now: float, *,
+           notification_state: dict | None = None, signals: list[Signal] | None = None,
+           read_receipt=None) -> dict:
+    if signals is None:
+        signals = inventory(agent_dirs)
     sessions = session_names() if signals else set()
     orphans = sum(is_orphan(signal, sessions, Path(runtime_dir), now) for signal in signals)
+    present = [signal for signal in signals if sessions is None or signal.agent in sessions]
+    state = notification_state or {}
     return {'signal_count': len(signals), 'orphan_signal_count': orphans,
             'actionable_signal_count': len(signals) - orphans,
-            'signal_sessions_known': sessions is not None}
+            'signal_sessions_known': sessions is not None,
+            'blocked_recipients': _blocked_recipients(present, state, now),
+            'stalled_recipients': sorted({signal.agent for _, signal, _
+                                          in stalled_attempts(present, state, now,
+                                                              read_receipt=read_receipt)})}
 
 
 @contextmanager

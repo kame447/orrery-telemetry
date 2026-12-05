@@ -8,8 +8,11 @@ doctor reported the block healthy.
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
+import runpy
+import shlex
 import shutil
 import subprocess
 
@@ -63,11 +66,7 @@ def _run(home, script, env, *args):
 
 
 def _render(template: pathlib.Path, home: pathlib.Path, begin: str, project=PROJECT) -> str:
-    import runpy
-    catalog=runpy.run_path(str(ROOT/"bin/lib/instruction_blocks.py"))["MESSAGES"]
-    body = template.read_text(encoding="utf-8")
-    for key,value in catalog.items():body=body.replace("__ORRERY_"+key.upper().replace("-","_")+"__",value)
-    body = body.replace("__AGENTSTACK_HOME__", str(home)).replace(
+    body = template.read_text(encoding="utf-8").replace("__AGENTSTACK_HOME__", str(home)).replace(
         "__AGENTSTACK_PROJECT_KEY__", project)
     return f"{begin}\n{body}{END}\n"
 
@@ -89,6 +88,58 @@ def test_setup_output_is_current(tmp_path, install):
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.startswith("ok: Codex AGENTS.md managed block in ")
     assert "matches the installed template" in result.stdout
+
+
+@pytest.mark.parametrize("provider,filename", [("claude", "CLAUDE.md"), ("codex", "AGENTS.md")])
+@pytest.mark.parametrize("scope", ["project", "instance"])
+def test_apply_replaces_archived_block_without_receipt_or_personal_text_changes(
+    tmp_path, install, provider, filename, scope,
+):
+    if scope == "instance":
+        descriptor = install / "connections/local.json"
+        descriptor.parent.mkdir()
+        descriptor.write_text(json.dumps({
+            "scope_mode": scope,
+            "canonical_project_key": PROJECT,
+            "expected_server_instance_id": "fixture-instance",
+        }))
+    lib = install / "bin/lib"
+    renderer = runpy.run_path(str(lib / "instruction_blocks.py"))
+    catalog = json.loads((lib / "instruction_templates.json").read_bytes())
+    archived = next(
+        item for item in catalog
+        if item["provider"] == provider and item["renderer_id"] == "literal-v2"
+        and item.get("scope_mode", "project") == scope
+    )
+    project = PROJECT if scope == "project" else ""
+    old_block = renderer["render"](provider, archived["template"].encode(),
+                                   str(install), project, archived["renderer_id"])
+    messages = [message.encode() for message in renderer["MESSAGES"].values()]
+    assert all(message in old_block for message in messages)
+
+    env = _env(tmp_path, install, CLAUDE_CONFIG_DIR=str(tmp_path / "claude"))
+    target = tmp_path / provider / filename
+    target.parent.mkdir()
+    prefix, suffix = b"\xef\xbb\xbf# personal rules\r\n\r\n", b"\r\n# more notes\r\n"
+    target.write_bytes(prefix + old_block + suffix)
+    script = f"agentstack-{provider}-setup"
+
+    stale = _run(install, script, env, "--check", "--json")
+    assert stale.returncode == 1, stale.stdout + stale.stderr
+    state = json.loads(stale.stdout)
+    assert state["stage"] is None
+    finding = next(item for item in state["findings"] if item["source_path"] == str(target))
+    assert finding["kind"] == "legacy"
+    assert finding["template_id"] == archived["template_id"]
+    applied = _run(install, script, env, "--apply", "--assume-yes")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    printed = _run(install, script, env, "--print")
+    assert printed.returncode == 0, printed.stderr
+    block = printed.stdout.encode()
+    assert all(message not in block for message in messages)
+    assert b"__ORRERY_IDENTITY_" not in block
+    assert target.read_bytes() == prefix + block + suffix
+    assert _run(install, script, env, "--check").returncode == 0
 
 
 def test_the_old_helper_first_block_is_reported_with_the_update_command(tmp_path, install):
@@ -213,6 +264,53 @@ def test_doctor_reports_the_old_block_instead_of_ok(tmp_path, install):
     assert "differs from the installed template" in result.stdout
     assert "ok: Codex AGENTS.md" not in result.stdout
     assert "doctor continued" in result.stdout  # a stale block is a warning, not a stop
+
+
+@pytest.mark.parametrize("legacy_copy", [True, False], ids=["invocation-copy", "clean-invocation"])
+def test_doctor_report_explains_claude_migration_scope(tmp_path, install, legacy_copy):
+    configured = tmp_path / "configured project"
+    invocation = tmp_path / "invocation repo"
+    configured.mkdir()
+    invocation.mkdir()
+    (install / "env.sh").write_text(
+        f"export AGENTSTACK_PROJECT_KEY={shlex.quote(str(configured))}\n", encoding="utf-8"
+    )
+    env = _env(tmp_path, install, AGENTSTACK_PROJECT_KEY="", AGENTSTACK_CLAUDE_MD_SCOPE="global",
+               AGENTSTACK_MCP_URL="http://127.0.0.1:0/mcp")
+    subprocess.run(["git", "init", "--quiet", str(invocation)], env=env, check=True, capture_output=True)
+    rendered = _run(install, "agentstack-claude-setup",
+                    {**env, "AGENTSTACK_PROJECT_KEY": str(configured)}, "--print")
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    target = tmp_path / "userhome" / ".claude" / "CLAUDE.md"
+    target.parent.mkdir(parents=True)
+    target.write_text(rendered.stdout, encoding="utf-8")
+    old = invocation / "CLAUDE.md"
+    if legacy_copy:
+        old.write_text(rendered.stdout, encoding="utf-8")
+
+    result = subprocess.run(
+        ["/bin/bash", str(ROOT / "scripts" / "doctor.sh"), "--report"],
+        cwd=invocation, env=env, capture_output=True, text=True, check=False,
+    )
+    output = result.stdout
+    target_ok = f"ok: Claude CLAUDE.md managed block in {target}"
+    legacy_warning = f"warn: Claude CLAUDE.md managed block in {old.resolve()}"
+    assert "--- copy from here ---" in output, output + result.stderr
+    assert target_ok in output
+    assert (legacy_warning in output) is legacy_copy
+    assert target.read_text(encoding="utf-8") == rendered.stdout
+    if legacy_copy:
+        assert old.read_text(encoding="utf-8") == rendered.stdout
+
+    notes = (
+        "old blocks in CLAUDE.md for the configured and legacy projects",
+        "CLAUDE.md and AGENTS.md in the invocation directory and its ancestors",
+        "Claude managed block is checked in the user configuration",
+        "worktree registration checks use the configured project key",
+    )
+    for note in notes:
+        assert note in output, note
+        assert output.index(note) < output.index(target_ok)
 
 
 def test_doctor_without_the_setup_script_says_so(tmp_path, install):

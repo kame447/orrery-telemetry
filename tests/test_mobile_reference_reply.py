@@ -12,6 +12,123 @@ from mobile_reader_browser import phone
 PASSAGE="Show each agent's role beneath its name."
 MESSAGE='Keep search and Focus above the graph. '+PASSAGE
 STAMP='2026-11-13T04:10:00Z'
+DOCUMENT_REPLY='Please verify | Reply: literally.'
+
+
+def document_fixture(phone,path='/workspace/docs/rollout.md',text=PASSAGE,heading='Before switching'):
+    _,js,wait,state=phone
+    state['file_preview']=dict(ok=True,kind='text',label='rollout.md',document_path=path,
+                               text=f'# Rollout\n\n## {heading}\n\n{text}')
+    state['events']=[dict(id='file',kind='text',role='assistant',text='Rollout notes',ts=STAMP,
+                          files=[dict(ref='a'*32,label='rollout.md',kind='file')])]
+    js("OrreryMobileTerminal.close();OrreryMobileTerminal.open('SampleAgent')")
+    wait("OrreryMobileTerminal.canReference()&&Boolean(document.querySelector('button[aria-label=\"Preview rollout.md\"]'))")
+
+
+def open_document(js,wait):
+    js("document.querySelector('button[aria-label=\"Preview rollout.md\"]').click()")
+    wait("Boolean(document.querySelector('.conversation-preview-markdown p'))")
+
+
+def select_document(js):
+    js("""(()=>{const paragraph=document.querySelector('.conversation-preview-markdown p'),range=document.createRange();
+      range.selectNodeContents(paragraph);getSelection().removeAllRanges();getSelection().addRange(range);})()""")
+
+
+@pytest.mark.parametrize('provider',['claude','codex','dsh','hermes','antigravity'])
+def test_document_selection_fills_the_normal_mobile_input_and_uses_its_transport(phone,provider):
+    client,js,wait,state=phone
+    path='/workspace/docs/rollout.md'
+    state['provider']=provider
+    document_fixture(phone,path)
+    draft(js,DOCUMENT_REPLY)
+    open_document(js,wait)
+    select_document(js)
+    wait("Boolean(document.querySelector('.document-quote-button:not([hidden])'))")
+    assert js("document.querySelector('.document-quote-button').textContent")==''
+    assert js("""(()=>{const button=document.querySelector('.document-quote-button').getBoundingClientRect(),range=getSelection().getRangeAt(0);
+      return [...range.getClientRects()].every(r=>button.left>=r.right||button.top>=r.bottom||button.bottom<=r.top);})()""")
+    if provider=='codex':capture(client,'document-phone-selection')
+    point=js("""(()=>{const r=document.querySelector('.document-quote-button').getBoundingClientRect();
+      return {x:r.x+r.width/2,y:r.y+r.height/2};})()""")
+    client.call('Input.dispatchTouchEvent',type='touchStart',touchPoints=[dict(point,id=1)])
+    client.call('Input.dispatchTouchEvent',type='touchEnd',touchPoints=[])
+    wait("document.activeElement===document.querySelector('#terminal-text')&&!document.querySelector('.conversation-preview')")
+    assert not any(op in {'prepare','commit'} for op,_ in state['calls'])
+    expected=f'Reference: SampleAgent · document | File: "{path}" | Heading: "Before switching" | Quote: {json.dumps(PASSAGE)} | Reply: {DOCUMENT_REPLY}'
+    assert js("document.querySelector('#terminal-text').value")==DOCUMENT_REPLY
+    assert path in js("document.querySelector('.reader-reference-label').textContent")
+    assert js("document.querySelector('.reader-reference-edit').value")==PASSAGE
+    if provider=='codex':capture(client,'document-phone-draft')
+    edited=expected.replace('role beneath','role below')
+    if provider=='codex':
+        js("document.querySelector('.reader-reference-edit').value='Changed | Reply: quote';document.querySelector('.reader-reference-edit').dispatchEvent(new Event('input'));document.querySelector('.reader-reference-remove').click()")
+        assert js("document.querySelector('#terminal-text').value")==DOCUMENT_REPLY
+        assert js("document.querySelector('.reader-reference-card')===null")
+        open_document(js,wait)
+        select_document(js)
+        wait("Boolean(document.querySelector('.document-quote-button:not([hidden])'))")
+        js("document.querySelector('.document-quote-button').click()")
+    js("const edit=document.querySelector('.reader-reference-edit');edit.value=edit.value.replace('role beneath','role below');edit.dispatchEvent(new Event('input'))")
+    js("document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.terminal-exact')?.textContent==="+json.dumps(edited))
+    assert [body['text'] for op,body in state['calls'] if op=='prepare']==[edited]
+    js("document.querySelector('.terminal-confirm').click()")
+    wait("Boolean(document.querySelector('.reader-receipt.accepted'))")
+    assert sum(op=='commit' for op,_ in state['calls'])==1
+
+
+def test_document_quote_shortens_against_existing_attachment_markers(phone):
+    _,js,wait,state=phone
+    state['images']=True
+    document_fixture(phone,text='Long passage. '*400)
+    wait("document.querySelector('#terminal-image-add')&&!document.querySelector('#terminal-image-add').hidden")
+    draft(js,'r'*600)
+    js("""(()=>{const files=new DataTransfer();files.items.add(new File([new Uint8Array([137,80,78,71])],'phone.png',{type:'image/png'}));
+      const picker=document.querySelector('#terminal-image-file');picker.files=files.files;picker.dispatchEvent(new Event('change'));})()""")
+    wait("Boolean(document.querySelector('.reader-image-thumb'))")
+    open_document(js,wait)
+    select_document(js)
+    wait("Boolean(document.querySelector('.document-quote-button:not([hidden])'))")
+    js("document.querySelector('.document-quote-button').click()")
+    assert js("!document.querySelector('#terminal-review').disabled")
+    js("document.querySelector('#terminal-review').click()")
+    wait("Boolean(document.querySelector('.terminal-exact'))")
+    sent=js("document.querySelector('.terminal-exact').textContent")
+    assert len(sent.encode())==4096
+    assert ' (shortened) | Reply: ' in sent
+    assert sent.endswith('r'*600+" [image: '/workspace/.orrery-input-images/"+'a'*32+".png']")
+    assert [body['text'] for op,body in state['calls'] if op=='prepare']==[sent]
+
+
+def test_overlong_document_citation_leaves_preview_open_with_reason(phone):
+    _,js,wait,state=phone
+    document_fixture(phone,path='/workspace/'+'folder/'*80+'rollout.md',heading='long heading '*280)
+    draft(js,DOCUMENT_REPLY)
+    open_document(js,wait)
+    js("document.querySelector('.conversation-preview-markdown p').scrollIntoView({block:'center'})")
+    select_document(js)
+    wait("Boolean(document.querySelector('.document-quote-button:not([hidden])'))")
+    js("document.querySelector('.document-quote-button').click()")
+    assert js("document.querySelector('.conversation-preview').textContent.includes('leaves no room for a quote')")
+    assert js("document.querySelector('#terminal-text').value")==DOCUMENT_REPLY
+    assert not any(op=='prepare' for op,_ in state['calls'])
+
+
+def test_source_edits_disable_document_quoting_until_original_is_restored(phone):
+    _,js,wait,_=phone
+    document_fixture(phone)
+    open_document(js,wait)
+    select_document(js)
+    wait("Boolean(document.querySelector('.document-quote-button:not([hidden])'))")
+    js("document.querySelector('.conversation-preview-toggle').click();window.originalSource=document.querySelector('.conversation-preview-source').value")
+    js("document.querySelector('.conversation-preview-source').value='# Temporary heading\\n\\nChanged locally.';document.querySelector('.conversation-preview-toggle').click()")
+    select_document(js)
+    assert js("getSelection().toString()")=='Changed locally.'
+    assert js("document.querySelector('.document-quote-button')===null")
+    js("document.querySelector('.conversation-preview-toggle').click();document.querySelector('.conversation-preview-source').value=originalSource;document.querySelector('.conversation-preview-toggle').click()")
+    select_document(js)
+    wait("Boolean(document.querySelector('.document-quote-button:not([hidden])'))")
 
 
 def setup(phone,text=MESSAGE):
@@ -79,6 +196,9 @@ def test_selected_reference_review_and_once_send(phone,theme):
     state['events'].append(dict(id='recorded',kind='text',role='user',text=expected,ts=STAMP))
     js("document.dispatchEvent(new Event('visibilitychange'))")
     wait("document.querySelector('.conversation-pending')===null")
+    wait("document.querySelector('[data-id=recorded] .conversation-reply-reference')!==null")
+    assert js("document.querySelector('[data-id=recorded] .conversation-reply-reference-quote').textContent")==PASSAGE
+    assert js("document.querySelector('[data-id=recorded] .conversation-text').textContent")=='Keep the role visible in Focus.'
 
 
 def test_remove_reference_keeps_the_reply(phone):
@@ -88,6 +208,19 @@ def test_remove_reference_keeps_the_reply(phone):
     js("document.querySelector('.reader-reference-remove').click()")
     assert js("document.querySelector('.reader-reference-card')===null")
     assert js("document.querySelector('#terminal-text').value")=='Keep this reply unchanged.'
+
+
+def test_reference_tap_keeps_the_composer_focused_at_the_end(phone):
+    client,js,wait,_=setup(phone)
+    text='This is the current draft'
+    draft(js,text)
+    js("document.querySelector('#terminal-text').setSelectionRange(3,3)")
+    stage(client,js,wait)
+    assert js("document.activeElement===document.querySelector('#terminal-text')"), js("document.activeElement.outerHTML.slice(0,160)")
+    assert js("getSelection().isCollapsed&&document.activeElement.selectionStart===document.activeElement.value.length")
+    capture(client,'mobile-caret')
+    client.call('Input.insertText', text='!')
+    assert js("document.querySelector('#terminal-text').value")==text+'!'
 
 
 def test_reference_and_reply_share_the_byte_limit(phone):
@@ -104,15 +237,19 @@ def test_reference_and_reply_share_the_byte_limit(phone):
     assert not any(op=='prepare' for op,_ in state['calls'])
 
 
-def test_multiline_selection_becomes_a_single_line_quote(phone):
-    client,js,wait,state=setup(phone,'First quoted line.\n\nSecond quoted line.')
+def test_multiline_selection_survives_unchanged_in_the_one_line_payload(phone):
+    client,js,wait,state=setup(phone,'First "quoted" line.\n\nSecond | Reply: quoted line.')
     stage(client,js,wait,True)
-    assert js("document.querySelector('.reader-reference-quote').textContent")=='First quoted line. Second quoted line.'
+    selected = js("selectedText")
+    assert '\n' in selected and 'Second | Reply: quoted line.' in selected
+    assert js("document.querySelector('.reader-reference-quote').textContent")==selected
     draft(js,'Check both lines.')
     js("document.querySelector('#terminal-review').click()")
     wait("document.querySelector('.terminal-exact')!==null")
     sent=[body['text'] for op,body in state['calls'] if op=='prepare'][-1]
-    assert 'Quote: "First quoted line. Second quoted line."' in sent
+    encoded = sent.split(' | Quote: ', 1)[1]
+    quoted, end = json.JSONDecoder().raw_decode(encoded)
+    assert quoted == selected and encoded[end:] == ' | Reply: Check both lines.'
     assert '\n' not in sent and '\r' not in sent
 
 
@@ -121,7 +258,7 @@ def test_long_quote_is_retained_and_blocked_without_truncation(phone):
     client,js,wait,state=setup(phone,text)
     stage(client,js,wait,True)
     draft(js,'Check this quote.')
-    assert js("document.querySelector('.reader-reference-quote').textContent")==text.strip()
+    assert js("document.querySelector('.reader-reference-quote').textContent")==js('selectedText')
     assert js("document.querySelector('#terminal-review').disabled")
     assert '4096 bytes' in js("document.querySelector('.terminal-input-error').textContent")
     capture(client,'long-quote-limit')
@@ -225,3 +362,31 @@ def test_unwrapped_mobile_record_settles_local_receipt(phone):
     js("document.dispatchEvent(new Event('visibilitychange'))")
     wait("document.querySelector('[data-id=wrapped]')!==null&&document.querySelector('.conversation-pending')===null")
     assert '<pasted_content' not in js("document.querySelector('.conversation-list').textContent")
+
+
+@pytest.mark.parametrize('first_state', ['refused', 'unknown'])
+def test_refused_input_restores_bound_reference_for_explicit_review(phone, first_state):
+    client, js, wait, state = setup(phone)
+    select(js, wait)
+    js("document.querySelector('.reader-selection-reference').click()")
+    wait("document.querySelector('.reader-reference-card')!==null")
+    draft(js, 'Keep the original reference.')
+    state.update(commit_state=first_state, receipt_state='refused')
+    js("document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.terminal-exact')!==null")
+    reviewed = js("document.querySelector('.terminal-exact').textContent")
+    js("document.querySelector('.reader-send-confirm').click()")
+    if first_state == 'unknown':
+        wait("document.querySelector('.reader-receipt.unknown')!==null")
+        assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('.reader-reference-card')===null")
+        js("document.querySelector('.reader-receipt.unknown button').click()")
+    wait("document.querySelector('.reader-receipt.refused')!==null")
+    assert js("document.querySelector('#terminal-text').value") == 'Keep the original reference.'
+    assert js("document.querySelector('.reader-reference-quote').textContent") == PASSAGE
+    wait("!document.querySelector('#terminal-review').disabled")
+    assert sum(op=='commit' for op,_ in state['calls']) == 1
+    js("document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.terminal-exact')!==null")
+    assert js("document.querySelector('.terminal-exact').textContent") == reviewed
+    assert sum(op=='prepare' for op,_ in state['calls']) == 2
+    assert sum(op=='commit' for op,_ in state['calls']) == 1

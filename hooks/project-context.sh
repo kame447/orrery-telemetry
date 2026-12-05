@@ -18,6 +18,14 @@ esac
 _AGS_PROJECT_CONTEXT_DIR="$(CDPATH= cd -- "$_AGS_PROJECT_CONTEXT_DIR" && pwd -P)"
 unset _ags_project_context_src
 
+# The dashboard owns this per-launch marker. Direct launcher calls have none.
+agentstack_record_spawn_phase() {
+    local marker="${AGENTSTACK_SPAWN_PHASE_FILE:-}"
+    if [[ -n "$marker" && -f "$marker" && ! -L "$marker" ]]; then
+        printf '%s\n' "$1" > "$marker" || true
+    fi
+}
+
 # Read one literal `export NAME=value` assignment without sourcing env.sh.
 # The installer writes values with Python shlex.quote; shlex reverses that
 # quoting without expanding variables, command substitutions, or shell code.
@@ -133,6 +141,7 @@ AGENTSTACK_AUTO_OPEN_CHILD
 AGENTSTACK_SPAWN_DIRS
 AGENTSTACK_SPAWN_ROOTS
 AGENTSTACK_WORKTREE_ROOT
+AGENTSTACK_CHILD_SANDBOX
 AGENTSTACK_CODEX_SANDBOX
 AGENTSTACK_CODEX_CHILD_APPROVAL
 AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY
@@ -148,6 +157,8 @@ AGENTSTACK_CLAUDE_MODELS
 AGENTSTACK_CODEX_MODELS
 AGENTSTACK_CODEX_DEFAULT_MODEL
 AGENTSTACK_CODEX_DEFAULT_EFFORT
+AGENTSTACK_GEMINI_MODEL
+AGENTSTACK_GEMINI_EFFORT
 AGENTSTACK_DSH_NODE
 AGENTSTACK_MANAGED_SPAWN_CONFIG
 "
@@ -348,6 +359,10 @@ agentstack_resolve_invocation_context() {
                [ -d "$probe/.git/objects" ] || [ -d "$probe/.git/refs" ] ||
                { [ "$probe" = "$work_dir" ] && [ -d "$probe/.git" ]; } ||
                [ -n "$common" ]; then
+                # A launcher may supply a private note for this known failure.
+                if [ -f "${AGENTSTACK_LAUNCH_SHELL_LOG:-}" ]; then
+                    (printf 'kind=git_metadata\n' >> "$AGENTSTACK_LAUNCH_SHELL_LOG") 2>/dev/null || :
+                fi
                 printf 'agentstack: cannot resolve repository metadata for invocation target\n' >&2
                 return 1
             fi

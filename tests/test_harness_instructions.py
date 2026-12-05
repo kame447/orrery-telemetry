@@ -48,6 +48,7 @@ def test_neutral_identity_and_all_shared_sections_are_kept_byte_for_byte():
     output = render()
     assert not any(word in output.lower() for word in (b'codex', b'claude-code', b'claude code'))
     assert b'__ORRERY_' not in output and b'<!-- include:' not in output
+    assert not any(message.encode() in output for message in renderer.MESSAGES.values())
     template = (ROOT / 'bin/lib/harness_instructions.md').read_bytes()
     includes = re.findall(rb'^<!-- include: (.+) UNTIL (.+) -->$', template, re.M)
     # Keep the common startup, fail-closed, pointer and notification rules.
@@ -61,6 +62,26 @@ def test_neutral_identity_and_all_shared_sections_are_kept_byte_for_byte():
                     b'## Reading Notifications', b'## Canonical coordination paths are fail-closed'):
         assert heading in output
     assert renderer.parse(output)[2] == 'harness'
+
+
+def test_all_harnesses_receive_the_same_refusal_rule(tmp_path):
+    from hooks import gemini_interactive, harness_child
+
+    rule = b'Do not use another tool, a shell command, or another application to carry out\nthe refused action.'
+    shared = renderer.tool_refusal_block()
+    assert shared in render()
+    fresh = harness_child.fresh_instructions(tmp_path / 'state', ROOT)
+    assert shared in fresh.read_bytes()
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    gemini_interactive.write_tool_refusal_rule(workspace)
+    agy_rule = workspace / gemini_interactive.TOOL_REFUSAL_RULE
+    assert agy_rule.read_bytes() == gemini_interactive.RULE_HEADER + shared
+    assert agy_rule.read_bytes().startswith(b'---\ntrigger: always_on\n---\n')
+    assert shared.count(rule) == 1
+    for prefix in (ROOT, ROOT / 'templates/fresh'):
+        assert (prefix / 'claude/CLAUDE.md').read_bytes().count(rule) == 1
+        assert (prefix / 'codex/AGENTS.md').read_bytes().count(rule) == 1
 
 
 @pytest.mark.parametrize('start,end', re.findall(
@@ -78,17 +99,26 @@ def test_shared_boundary_changes_fail_instead_of_silently_dropping_rules(mutatio
         render(broken)
 
 
+@pytest.mark.parametrize('provider,name', [('claude', 'CLAUDE.md'), ('codex', 'AGENTS.md')])
+def test_managed_blocks_omit_identity_diagnostics(provider, name):
+    template = (ROOT / provider / name).read_bytes()
+    output = renderer.render(provider, template, '/fixture/install', '/fixture/project')
+    assert b'__ORRERY_IDENTITY_' not in template
+    assert all(message.encode() not in output for message in renderer.MESSAGES.values())
+
+
 @pytest.mark.parametrize('provider,name,digest', [
-    ('claude', 'CLAUDE.md', '9dee4418499f8705b5418d0721dc9d9a4c8d2d05745b3dbaf7d049e6a61a165b'),
-    ('codex', 'AGENTS.md', '65457aee465c25cec6b50e7e1dec12dc3dcb2b9dd32a80fe5982a6dc74973275'),
+    ('claude', 'CLAUDE.md', 'a1cf765deaa588be21d28bd6b18f9a1f4de47ec8bd31fd7fb2f80c02872a9ba4'),
+    ('codex', 'AGENTS.md', 'd05a4f9709e1e0a386ff727537c7e854b5c4050b4bcc3bb2488e1f44387ea661'),
 ])
 def test_program_output_matches_scope_adjusted_baseline(provider, name, digest):
     # Reviewed against af1e33d0: each provider template adds exactly four lines
     # requiring physical absolute paths in managed workspace-v1 sessions,
     # the same paths for renew/release, unchanged legacy paths/globs, and no
     # inferred cwd. Then each adds the eight-line "## Showing Files" section
-    # (show_files before the final message). The renderer is unchanged; pin
-    # the intended full output.
+    # (show_files before the final message). #607 adds the shared tool-refusal
+    # rule, and #611 tells agents to end their turn after a completion report
+    # or a blocking question. #393 keeps both identity diagnostics in hooks.
     output = renderer.render(provider, (ROOT / provider / name).read_bytes(), '/fixture/install', '/fixture/project')
     assert hashlib.sha256(output).hexdigest() == digest
 

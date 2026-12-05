@@ -1,4 +1,10 @@
-"""Antigravity quota adapter using the read-only headless /usage command."""
+"""Antigravity quota through the unmodified CLI's headless read-only command.
+
+Antigravity's Additional Terms (2026-12-01) allow calling the unmodified
+Antigravity harness from another harness, including headless CLI use. This
+adapter only runs ``agy --version`` and ``agy -p /usage --output-format json``;
+it never reads or exports OAuth credentials and never modifies the runtime.
+"""
 
 from __future__ import annotations
 
@@ -196,13 +202,14 @@ def _parse_reset(value: object) -> int | None:
         return None
     number = _number(value)
     if number is not None:
-        return int(number) if number >= 0 else None
+        # agy reports 0 (1970-01-01) for a window that has not started.
+        return int(number) if number > 0 else None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             return None
         timestamp = int(parsed.timestamp())
-        return timestamp if timestamp >= 0 else None
+        return timestamp if timestamp > 0 else None
     except (ValueError, OverflowError, OSError):
         return None
 

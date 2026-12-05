@@ -1,0 +1,111 @@
+"""The reader accepts only fixed terminal keys and validates their receipt."""
+import json
+
+import pytest
+
+import dashboard.mobile_input as mobile
+
+
+def target(choice='a' * 64, revision='b' * 64):
+    return {'name': 'Fixture', 'pane_label': 'Window 0 · pane 0', 'choice': choice, 'revision': revision}
+
+
+def test_keys_request_shape_and_whitelist():
+    epoch = 'c' * 32
+    choice, revision = 'a' * 64, 'b' * 64
+    assert mobile.request_fields('keys', {'epoch': epoch, 'choice': choice, 'revision': revision, 'key': 'up'})
+    assert not mobile.request_fields('keys', {'epoch': epoch, 'choice': choice, 'revision': revision, 'key': 'C-c'})
+    assert not mobile.request_fields('keys', {'epoch': epoch, 'choice': choice, 'revision': revision})
+
+
+def test_keys_response_is_bound_to_target_and_key():
+    client = mobile.InputClient(1, 'fixture@example.invalid')
+    payload = {'epoch': 'c' * 32, 'choice': 'a' * 64, 'revision': 'b' * 64, 'key': 'enter'}
+
+    def post(operation, data, **kwargs):
+        assert operation == 'keys'
+        assert json.loads(data)['key'] == 'enter'
+        return {'contract': mobile.CONTRACT, 'epoch': payload['epoch'], 'target': target(),
+                'state': 'accepted', 'key': 'enter'}
+
+    client._post = post
+    value = client.call('keys', dict(payload))
+    assert value['state'] == 'accepted' and value['key'] == 'enter'
+
+    def wrong_key(operation, data, **kwargs):
+        return {'contract': mobile.CONTRACT, 'epoch': payload['epoch'], 'target': target(),
+                'state': 'accepted', 'key': 'esc'}
+
+    client._post = wrong_key
+    with pytest.raises(mobile.InputUnavailable):
+        client.call('keys', dict(payload))
+
+@pytest.mark.parametrize('key', [[], {}, None, 1, True])
+def test_keys_reject_non_string_request(key):
+    assert not mobile.request_fields('keys', {'epoch': 'c' * 32, 'choice': 'a' * 64,
+                                              'revision': 'b' * 64, 'key': key})
+
+
+@pytest.mark.parametrize('state', [[], {}, None, 1])
+def test_keys_reject_malformed_receipt_state(state):
+    client = mobile.InputClient(1, 'fixture@example.invalid')
+    payload = {'epoch': 'c' * 32, 'choice': 'a' * 64, 'revision': 'b' * 64, 'key': 'enter'}
+    client._post = lambda *args, **kwargs: {
+        'contract': mobile.CONTRACT, 'epoch': payload['epoch'], 'target': target(),
+        'state': state, 'key': 'enter'}
+    with pytest.raises(mobile.InputUnavailable):
+        client.call('keys', payload)
+
+
+
+def test_interrupt_request_shape_has_no_key_and_needs_a_revision():
+    epoch = 'c' * 32
+    choice, revision = 'a' * 64, 'b' * 64
+    assert mobile.request_fields('interrupt', {'epoch': epoch, 'choice': choice, 'revision': revision})
+    assert not mobile.request_fields('interrupt', {'epoch': epoch, 'choice': choice})
+    assert not mobile.request_fields('interrupt', {'epoch': epoch, 'choice': choice, 'revision': revision, 'key': 'esc'})
+    assert not mobile.request_fields('interrupt', {'epoch': epoch, 'choice': choice, 'revision': revision, 'text': 'hi'})
+
+
+def test_interrupt_response_is_bound_to_the_verified_target():
+    client = mobile.InputClient(1, 'fixture@example.invalid')
+    payload = {'epoch': 'c' * 32, 'choice': 'a' * 64, 'revision': 'b' * 64}
+
+    def post(operation, data, **kwargs):
+        assert operation == 'interrupt'
+        assert json.loads(data) == {**payload, 'contract': mobile.CONTRACT,
+                                   'owner': 'fixture@example.invalid',
+                                   'reader_epoch': client.reader_epoch}
+        return {'contract': mobile.CONTRACT, 'epoch': payload['epoch'], 'target': target(),
+                'state': 'accepted'}
+
+    client._post = post
+    value = client.call('interrupt', dict(payload))
+    assert value['state'] == 'accepted'
+
+    def stale_revision(operation, data, **kwargs):
+        return {'contract': mobile.CONTRACT, 'epoch': payload['epoch'],
+                'target': target(revision='d' * 64), 'state': 'accepted'}
+
+    client._post = stale_revision
+    with pytest.raises(mobile.InputUnavailable):
+        client.call('interrupt', dict(payload))
+
+    def unmapped_state(operation, data, **kwargs):
+        return {'contract': mobile.CONTRACT, 'epoch': payload['epoch'], 'target': target(),
+                'state': 'sent'}
+
+    client._post = unmapped_state
+    with pytest.raises(mobile.InputUnavailable):
+        client.call('interrupt', dict(payload))
+
+
+@pytest.mark.parametrize('state', [[], {}, None, 1, True])
+def test_interrupt_rejects_malformed_receipt_state(state):
+    client = mobile.InputClient(1, 'fixture@example.invalid')
+    payload = {'epoch': 'c' * 32, 'choice': 'a' * 64, 'revision': 'b' * 64}
+    client._post = lambda *args, **kwargs: {
+        'contract': mobile.CONTRACT, 'epoch': payload['epoch'], 'target': target(),
+        'state': state}
+    with pytest.raises(mobile.InputUnavailable):
+        client.call('interrupt', dict(payload))

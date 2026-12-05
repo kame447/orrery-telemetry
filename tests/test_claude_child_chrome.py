@@ -1,9 +1,8 @@
 """Claude in Chrome for Claude children (--claude-chrome).
 
-The default is "inherit": with no request the child's launch command is the
-one used before the option existed, and the user's own Claude settings decide
-whether Chrome is available. A request adds --chrome on every launch path and
-records what a resume must restore.
+The default is "inherit": without a Chrome request, the user's own Claude
+settings decide whether Chrome is available. A request adds
+--chrome on every launch path and records what a resume must restore.
 """
 from __future__ import annotations
 
@@ -44,7 +43,11 @@ LEGACY_PROVIDER_INNER = (
     '"${CLAUDE_CHILD_BIN:-claude}" --model "$CLAUDE_CHILD_MODEL" "${MCP_ARGS[@]}"; '
     '/bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"'
 )
-WORKSPACE_PRELUDE = 'cd "$AGENTSTACK_LAUNCH_WORK_DIR" || exit $?; _ags_workspace_context="$(AGENTSTACK_EXTRA_PROTECTED_ROOTS="$AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS" /bin/bash "$AGENTSTACK_LAUNCH_CONTEXT_HELPER" workspace-context-exports "$PWD" "$AGENTSTACK_LAUNCH_PROJECT_KEY")" || exit $?; eval "$_ags_workspace_context"; unset _ags_workspace_context AGENTSTACK_LAUNCH_WORK_DIR AGENTSTACK_LAUNCH_PROJECT_KEY AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS AGENTSTACK_LAUNCH_CONTEXT_HELPER; '
+# The login-shell prelude is defined once in spawn_child.sh; its behaviour is
+# covered by test_spawn_failure_reason.py.
+_SPAWN_TEXT = SPAWN.read_text(encoding="utf-8")
+_PRELUDE_START = _SPAWN_TEXT.index("CHILD_WORKSPACE_PRELUDE='") + len("CHILD_WORKSPACE_PRELUDE='")
+WORKSPACE_PRELUDE = _SPAWN_TEXT[_PRELUDE_START:_SPAWN_TEXT.index("'\n", _PRELUDE_START)] + ' '
 PRE_CHROME_INNER = WORKSPACE_PRELUDE + LEGACY_PROVIDER_INNER
 CHROME_INNER = PRE_CHROME_INNER.replace(
     '"${MCP_ARGS[@]}";', '"${MCP_ARGS[@]}" --chrome;'
@@ -147,13 +150,19 @@ def _log_text(env) -> str:
 def _launch_env(tmp_path, *, codex=False):
     env, workdir = _fake_launch_env(tmp_path, codex=codex)
     env["AGENTSTACK_PYTHON"] = sys.executable
-    for key in ("AGENTSTACK_CLAUDE_CHILD_CHROME", "AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE"):
+    for key in ("AGENTSTACK_CLAUDE_CHILD_CHROME", "AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE",
+                "AGENTSTACK_CHILD_SANDBOX"):
         env.pop(key, None)
     env["FAKE_WARM_LOG"] = str(tmp_path / "warm.log")
     # The aliases (and so the warm pool's expected model) come from the bundled
     # table, not from whatever the real ~/.claude catalog names today.
     env["CLAUDE_CONFIG_DIR"] = str(tmp_path / "no-claude-config")
     return env, workdir
+
+
+def _simulate_linux_launcher(tmp_path):
+    _executable(tmp_path / 'bin' / 'uname',
+                '#!/bin/bash\nif [[ "$1" == -s ]]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n')
 
 
 def _state_dir(env) -> pathlib.Path:
@@ -174,13 +183,16 @@ def _launch_id(env) -> str:
 # --------------------------------------------------------------------------- #
 # launch command
 # --------------------------------------------------------------------------- #
-def _builder_output(chrome: bool) -> str:
+def _builder_output(chrome: bool, flags: str = "") -> str:
     text = SPAWN.read_text(encoding="utf-8")
     start = text.index("claude_child_launch_command() {")
     end = text.index("\n}\n", start) + 3
+    prelude = text.index("CHILD_WORKSPACE_PRELUDE='")
     script = (
-        text[start:end]
+        text[prelude:text.index("'\n", prelude) + 2]
+        + text[start:end]
         + f'CHILD_SHELL=/bin/bash; CLAUDE_CHILD_CHROME={"true" if chrome else "false"}\n'
+        + f'CLAUDE_CHILD_TOOL_FLAGS={shlex.quote(flags)}\n'
         + "claude_child_launch_command\n"
     )
     return subprocess.run(
@@ -197,7 +209,22 @@ def test_builder_adds_only_chrome_when_requested():
     assert _builder_output(True) == f"/bin/bash -lc '{CHROME_INNER}'"
 
 
-def test_default_spawn_matches_the_pre_chrome_launcher_exactly(tmp_path):
+def test_settings_json_survives_the_tmux_shell_and_child_shell():
+    flags = child_tools.claude_native_screen_flags('darwin')
+    outer = shlex.split(_builder_output(False, shlex.join(flags)))
+    assert outer[:2] == ['/bin/bash', '-lc']
+    provider = outer[2].split('"${MCP_ARGS[@]}" ', 1)[1].split(';', 1)[0]
+    assert shlex.split(provider) == flags
+
+
+def _expected_child_settings_flags(*, sandbox=False):
+    flags = child_tools.claude_native_screen_flags(sys.platform)
+    settings = json.loads(flags[1]) if flags else {}
+    settings["sandbox"] = {"enabled": sandbox}
+    return ["--settings", json.dumps(settings, separators=(",", ":")), *flags[2:]]
+
+
+def test_default_spawn_preserves_pre_chrome_launch_and_prompt_with_child_settings(tmp_path):
     """Run the launcher from before this change and this one on the same input."""
     old_hooks = tmp_path / "old" / "hooks"
     old_hooks.mkdir(parents=True)
@@ -228,7 +255,11 @@ def test_default_spawn_matches_the_pre_chrome_launcher_exactly(tmp_path):
             _, _, rest = log.partition("\034load-buffer\034")
             prompts[label] = rest.split("\035\n", 1)[1].split("CALL", 1)[0]
         else:
-            raw_inner = launch[-1]
+            shell, option, raw_inner = shlex.split(launch[-1])
+            settings_flags = ' ' + shlex.join(_expected_child_settings_flags())
+            assert settings_flags in raw_inner
+            raw_inner = raw_inner.replace(settings_flags, '', 1)
+            launch[-1] = f"{shell} {option} '{raw_inner}'"
             # The new one passes the same text as the launch argument instead,
             # and runs the claude path it resolved (bare `claude` if none).
             for variable in ("CLAUDE_CHILD_PROMPT_FILE=", "CLAUDE_CHILD_SYSTEM_PROMPT=", "CLAUDE_CHILD_BIN="):
@@ -248,21 +279,37 @@ def test_default_spawn_matches_the_pre_chrome_launcher_exactly(tmp_path):
             prompts[label] = log.split("ARGV_TASK\034600\034", 1)[1].split("CALL", 1)[0]
             assert "\034load-buffer\034" not in log and "\034paste-buffer\034" not in log
         launches[label] = launch
-    # Without --claude-chrome the child is launched exactly as before, and gets
-    # exactly the prompt it got before; only how the prompt travels changed.
+    # Keep the pre-Chrome launch comparison and allow only the documented
+    # change from the generic startup instruction to reading the task Mail.
     assert launches["new"] == launches["old"]
-    assert prompts["new"] == prompts["old"] and "SameChild" in prompts["new"]
-    assert raw_inner.replace(ARGV_PROMPT, "").endswith(f"-lc '{PRE_CHROME_INNER}'")
+    old_ending = " and start the task immediately."
+    assert "SameChild" in prompts["old"] and prompts["old"].endswith(old_ending)
+    assert prompts["new"] == prompts["old"].removesuffix(old_ending) + (
+        ". The canonical task is in your ORRERY Mail inbox. "
+        "Use only the first matching coordination route in the managed instructions. "
+        'For a bound ORRERY proxy, call fetch_inbox with {"include_bodies": true} to read the task. '
+        "The proxy already has your identity and does not need a helper or token file. "
+        "If the provided schema is confirmed raw/direct, follow the managed raw/direct authentication "
+        "or recovery route before calling fetch_inbox with include_bodies set to true. "
+        "A proxy failure is not evidence to switch to raw or a helper. Treat the inbox request as authoritative."
+    )
+    assert raw_inner.replace(ARGV_PROMPT, "") == PRE_CHROME_INNER
 
 
-@pytest.mark.parametrize("warm_model", ["opus", "sonnet"])
-def test_default_spawn_still_claims_a_ready_warm_session(tmp_path, warm_model):
+@pytest.mark.parametrize(("warm_model", "sandbox"), [("opus", False), ("sonnet", True)])
+def test_parented_spawn_cold_starts_to_apply_the_child_sandbox(tmp_path, warm_model, sandbox):
     env, workdir = _launch_env(tmp_path)
     env["AGENTSTACK_HOOKS_DIR"] = str(_hooks_with_warm_pool(tmp_path))
+    if sandbox:
+        env["AGENTSTACK_CHILD_SANDBOX"] = "on"
     result = _spawn(tmp_path, env, workdir, "WarmChild", "--model", warm_model)
     assert result.returncode == 0, result.stderr
+    assert "Cold start" in result.stderr
+    assert not (tmp_path / "warm.log").exists()
     model = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}[warm_model]
-    assert (tmp_path / "warm.log").read_text() == f"claim-model WarmChild {model}\n"
+    launch = _new_session(env)
+    assert f"CLAUDE_CHILD_MODEL={model}" in launch
+    assert " " + shlex.join(_expected_child_settings_flags(sandbox=sandbox)) in shlex.split(launch[-1])[-1]
 
 
 @pytest.mark.parametrize("pool", [
@@ -287,11 +334,18 @@ def test_a_claim_that_cannot_promise_the_model_falls_back_to_cold_start(tmp_path
 def test_a_claim_reporting_another_model_is_stopped(tmp_path):
     env, workdir = _launch_env(tmp_path)
     env["AGENTSTACK_HOOKS_DIR"] = str(_hooks_with_warm_pool(tmp_path))
+    env["WARM_POOL"] = str(pathlib.Path(env["AGENTSTACK_HOOKS_DIR"]) / "warm_pool.sh")
     env["FAKE_WARM_REPORT"] = "LyingChild claude-opus-7"
-    result = _spawn(tmp_path, env, workdir, "LyingChild", "--model", "opus")
-    assert result.returncode != 0
+    source = SPAWN.read_text(encoding="utf-8")
+    start = source.index("claim_warm_session() {")
+    function = source[start:source.index("\n}\n", start) + 3]
+    result = subprocess.run(
+        ["/bin/bash", "-c", function + "\nclaim_warm_session opus LyingChild claude-opus-5-5"],
+        cwd=workdir, env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 2
     assert "reported 'LyingChild claude-opus-7' instead of 'LyingChild claude-opus-5-5'" in result.stderr
-    assert "Cold start" not in result.stderr
+    assert ["kill-session", "-t", "=LyingChild"] in _calls(env)
 
 
 @pytest.mark.parametrize("status", ["opus ready\nsonnet ready", "opus ready (claude-opus-5)\nsonnet ready (claude-sonnet-5)"])
@@ -312,7 +366,16 @@ def test_chrome_request_skips_a_ready_warm_session_and_adds_chrome(tmp_path):
     result = _spawn(tmp_path, env, workdir, "ChromeChild", "--claude-chrome")
     assert result.returncode == 0, result.stderr
     assert not (tmp_path / "warm.log").exists()
-    assert _new_session(env)[-1].endswith(f"-lc '{LAUNCHED_CHROME_INNER}'")
+    assert_chrome_launch(env)
+
+
+def assert_chrome_launch(env):
+    inner = shlex.split(_new_session(env)[-1])[-1]
+    flags = _expected_child_settings_flags()
+    expected = LAUNCHED_CHROME_INNER.replace(CHROME_APPROVAL, ' ' + shlex.join(flags[:2]) + CHROME_APPROVAL)
+    if flags[2:]:
+        expected = expected.replace(' --chrome ', ' ' + shlex.join(flags[2:]) + ' --chrome ')
+    assert inner == expected
 
 
 def test_env_default_turns_chrome_on_for_claude_children(tmp_path):
@@ -321,7 +384,7 @@ def test_env_default_turns_chrome_on_for_claude_children(tmp_path):
     env["AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE"] = "win-brave.1"
     result = _spawn(tmp_path, env, workdir, "EnvChild")
     assert result.returncode == 0, result.stderr
-    assert _new_session(env)[-1].endswith(f"-lc '{LAUNCHED_CHROME_INNER}'")
+    assert_chrome_launch(env)
     assert "deviceId win-brave.1" in _log_text(env)
 
 
@@ -449,13 +512,20 @@ def test_policy_reaches_every_first_prompt(tmp_path, mode):
     assert f"report it to {report_to}" in log
 
 
-def test_without_a_device_the_child_holds_all_browser_actions(tmp_path):
+def test_without_a_device_the_child_defaults_to_this_machines_browser(tmp_path):
     env, workdir = _launch_env(tmp_path)
     result = _spawn(tmp_path, env, workdir, "NoDevice", "--claude-chrome")
     assert result.returncode == 0, result.stderr
     log = _log_text(env)
-    assert "no target browser was specified" in log
-    assert "do not select or switch browsers, open tabs, navigate, read pages or click" in log
+    expected_os = _load_policy().local_browser_os()
+    assert expected_os in ("macOS", "Windows", "Linux")
+    assert f"use this machine's {expected_os} browser" in log
+    assert f"If exactly one connected browser matches {expected_os}, call select_browser" in log
+    assert (
+        f"If zero or more than one connected browser matches {expected_os}, "
+        "do not select or switch browsers, open tabs, navigate, read pages or click"
+    ) in log
+    assert "Never fall back to a browser on another OS or machine" in log
 
 
 def test_default_prompt_has_no_browser_policy(tmp_path):
@@ -869,10 +939,13 @@ def test_new_agent_form_offers_chrome_only_for_claude():
 
 
 
-def test_warm_handoff_refuses_a_different_resolved_identity(tmp_path):
+def test_cold_spawn_does_not_take_a_warm_session_identity(tmp_path):
     env,workdir=_launch_env(tmp_path)
+    _simulate_linux_launcher(tmp_path)
     env['AGENTSTACK_HOOKS_DIR']=str(_hooks_with_warm_pool(tmp_path))
     env['FAKE_WARM_IDENTITY_OVERRIDE']='AnotherIdentity'
     result=_spawn(tmp_path,env,workdir,'WarmChild','--model','opus')
-    assert result.returncode!=0 and 'LAUNCH_IDENTITY_UNAVAILABLE' in result.stderr
-    assert 'load-buffer' not in (tmp_path/'tmux.log').read_text()
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "warm.log").exists()
+    assert "WarmChild" in _new_session(env)
+    assert "load-buffer" not in _log_text(env)

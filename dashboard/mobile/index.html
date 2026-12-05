@@ -11,29 +11,34 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="ORRERY">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>ORRERY · View only</title>
+<title>ORRERY</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="icon" type="image/svg+xml" href="/assets/orbit.svg">
 <link rel="stylesheet" href="/network.css">
 <link rel="stylesheet" href="/mobile.css">
+<link rel="stylesheet" href="/mobile-session-controls.css">
 <link rel="stylesheet" href="/reader_reply_motion.css">
 <link rel="stylesheet" href="/reader_send_motion.css">
 <link rel="stylesheet" href="/mobile-spawn-controls.css">
 <link rel="stylesheet" href="/mobile-workspace.css">
 <script src="/demo-sync.js"></script>
 <script defer src="/network_core.js"></script>
+<script defer src="/local_model_makers.js"></script>
 <script defer src="/network_node.js"></script>
 <script defer src="/mail_comets.js"></script>
 <script defer src="/network_view.js"></script>
 <script defer src="/conversation_markdown.js"></script>
+<script defer src="/conversation_document.js"></script>
 <script defer src="/reader_reply_motion.js"></script>
 <script defer src="/conversation.js"></script>
 <script defer src="/push.js"></script>
 <script defer src="/reader_send_motion.js"></script>
 <script defer src="/mobile-spawn-controls.js"></script>
 <script defer src="/mobile-workspace.js"></script>
+<script defer src="/mobile-session-controls.js"></script>
 <script defer src="/mobile.js"></script>
+<script defer src="/mobile-usage.js"></script>
 <script defer src="/mobile-spawn.js"></script>
 </head>
 <body class="mobile">
@@ -67,11 +72,15 @@
   <symbol id="icon-file" viewBox="0 0 24 24"><path d="M7 3.5h6.5l4 4V19a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5Z M13 4v4h4 M9 12h5m-5 4h5"/></symbol>
   <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M5 12h14m-7-7v14"/></symbol>
   <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></symbol>
+  <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
   <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></symbol>
   <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M20.6 14.2A8.7 8.7 0 0 1 9.8 3.4a9 9 0 1 0 10.8 10.8Z"/></symbol>
   <symbol id="icon-new-agent" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v2M19 7v8m-4-4h8"/></symbol>
   <symbol id="icon-launch-folder" viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/></symbol>
+  <symbol id="icon-launch-home" viewBox="0 0 24 24"><path d="m4 11 8-7 8 7m-14-1v10h12V10m-9 10v-6h6v6"/></symbol>
+  <symbol id="icon-launch-roots" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 10h16m-9 0v10"/></symbol>
   <symbol id="icon-launch-model" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v4m6-4v4M9 17v4m6-4v4M3 9h4m-4 6h4m10-6h4m-4 6h4"/></symbol>
+  <symbol id="icon-launch-local" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z"/></symbol>
   <symbol id="icon-launch-computer" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4m-4 0h8"/></symbol>
   <symbol id="icon-launch-browser" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01m3 0h.01"/></symbol>
 </svg>
@@ -83,6 +92,10 @@
     <button id="mobile-theme" class="icon-button" type="button" title="Use light theme" aria-label="Use light theme"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-sun"/></svg></button>
   </div>
 </header>
+<button id="usage-strip" type="button" aria-label="Provider usage. Loading usage." aria-haspopup="dialog" aria-expanded="false" aria-controls="usage-sheet">
+  <span id="usage-strip-copy" aria-hidden="true"><span id="usage-readings">Loading usage…</span><span id="usage-read-time" hidden></span></span>
+  <svg class="mobile-icon" aria-hidden="true"><use href="#icon-chevron"/></svg>
+</button>
 <main id="mobile-main" data-mobile-view="graph">
   <section id="graph-panel" aria-label="Graph">
     <div class="graph-toolbar">
@@ -159,8 +172,15 @@
       <p id="mail-page-error" class="quiet" role="status"></p>
     </section>
   </aside>
-  <p id="snapshot-note" class="sr-only">Account usage unavailable. Context arcs are separate.</p>
+  <p id="snapshot-note" class="sr-only">Graph arcs show agent context remaining.</p>
 </main>
+<dialog id="usage-sheet" aria-labelledby="usage-title">
+  <div class="usage-sheet-head">
+    <h2 id="usage-title" tabindex="-1" autofocus>Provider usage</h2>
+    <button id="usage-close" class="icon-button" type="button" title="Close provider usage" aria-label="Close provider usage"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
+  </div>
+  <div id="usage-details"><p>Loading usage…</p></div>
+</dialog>
 <aside id="settings" role="dialog" aria-labelledby="settings-title" aria-hidden="true" hidden>
   <div class="st-bar"><h2 id="settings-title">Network settings</h2><button id="settings-close" type="button" aria-label="Close settings">×</button></div>
   <div id="nctl-rows"></div>
@@ -193,25 +213,56 @@
   <p id="spawn-notice" role="status" hidden></p>
   <form id="spawn-editor" class="spawn-body" hidden>
     <textarea id="spawn-task" rows="4" maxlength="4000" aria-label="Agent task" placeholder="What should this agent do?"></textarea>
-    <div class="spawn-context">
-      <button class="spawn-model-chip" id="spawn-model-chip" type="button" aria-controls="spawn-settings" aria-expanded="false" aria-haspopup="dialog" aria-label="Model settings">
-        <svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-model"/></svg>
-        <span id="spawn-model-name"></span>
-        <span id="spawn-model-effort" aria-hidden="true" hidden><i></i><i></i><i></i><i></i><i></i></span>
-      </button>
-      <div class="spawn-field spawn-select-field spawn-folder"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-folder"/></svg><select id="spawn-directory" aria-label="Launch directory" title="Launch directory"></select></div>
-      <div id="spawn-tools" role="group" aria-label="Agent tools">
-        <div class="spawn-tool">
-          <button class="icon-button" id="spawn-computer" type="button" role="switch" aria-label="Computer use" aria-describedby="spawn-computer-help" aria-checked="false"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-computer"/></svg></button>
-          <span id="spawn-computer-help" class="spawn-tool-help" role="tooltip">Computer use lets the agent view the Mac screen and use its mouse and keyboard.</span>
-        </div>
-        <div class="spawn-tool">
-          <button class="icon-button" id="spawn-browser" type="button" role="switch" aria-label="Browser" aria-describedby="spawn-browser-help" aria-checked="false"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-browser"/></svg></button>
-          <span id="spawn-browser-help" class="spawn-tool-help" role="tooltip">Browser lets the agent open and interact with pages in Chrome.</span>
+    <div class="spawn-folder-area">
+      <div class="spawn-context">
+        <button class="spawn-model-chip" id="spawn-model-chip" type="button" aria-controls="spawn-settings" aria-expanded="false" aria-haspopup="dialog" aria-label="Model settings">
+          <svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-model"/></svg>
+          <span id="spawn-model-name"></span>
+          <span id="spawn-model-effort" aria-hidden="true" hidden><i></i><i></i><i></i><i></i><i></i></span>
+        </button>
+        <button class="spawn-field spawn-folder" id="spawn-folder-chip" type="button" aria-controls="spawn-folder-picker" aria-expanded="false">
+          <svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-folder"/></svg><span id="spawn-folder-name">Folder</span>
+          <svg class="mobile-icon spawn-folder-chevron" aria-hidden="true"><use href="#icon-chevron"/></svg>
+        </button>
+        <select id="spawn-directory" aria-label="Launch directory" hidden></select>
+        <div id="spawn-tools" role="group" aria-label="Agent tools">
+          <div class="spawn-tool">
+            <button class="icon-button" id="spawn-computer" type="button" role="switch" aria-label="Computer use" aria-describedby="spawn-computer-help" aria-checked="false"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-computer"/></svg></button>
+            <span id="spawn-computer-help" class="spawn-tool-help" role="tooltip">Computer use lets the agent view the Mac screen and use its mouse and keyboard.</span>
+          </div>
+          <div class="spawn-tool">
+            <button class="icon-button" id="spawn-browser" type="button" role="switch" aria-label="Browser" aria-describedby="spawn-browser-help" aria-checked="false"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-browser"/></svg></button>
+            <span id="spawn-browser-help" class="spawn-tool-help" role="tooltip">Browser lets the agent open and interact with pages in Chrome.</span>
+          </div>
         </div>
       </div>
+      <section id="spawn-folder-picker" class="spawn-folder-picker" aria-label="Browse launch folders" inert>
+        <div class="spawn-folder-clip">
+          <div class="spawn-folder-inner">
+            <div id="spawn-folder-quick" class="spawn-folder-quick" role="group" aria-label="Quick folders" hidden></div>
+            <div class="spawn-folder-trail" id="spawn-folder-trail">
+              <button id="spawn-folder-locations" class="icon-button" type="button" aria-label="Switch root folders" title="Switch root folders" aria-controls="spawn-folder-roots" aria-expanded="false">
+                <svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-roots"/></svg>
+              </button>
+              <nav id="spawn-folder-crumbs" class="spawn-folder-crumbs" aria-label="Current folder"></nav>
+            </div>
+            <div id="spawn-folder-roots" class="spawn-folder-list" role="group" aria-label="Root folders" hidden></div>
+            <label class="spawn-folder-search" id="spawn-folder-search-field">
+              <svg class="mobile-icon" aria-hidden="true"><use href="#icon-search"/></svg>
+              <input id="spawn-folder-search" type="search" placeholder="Search this folder" aria-label="Search this folder" aria-controls="spawn-folder-list" maxlength="255" autocomplete="off" spellcheck="false">
+            </label>
+            <div id="spawn-folder-list" class="spawn-folder-list" role="group" aria-label="Folders" hidden></div>
+            <p id="spawn-folder-status" class="spawn-folder-status" role="status"></p>
+            <button id="spawn-folder-retry" class="spawn-secondary" type="button" hidden>Retry</button>
+          </div>
+        </div>
+      </section>
     </div>
+    <p id="spawn-ego-reason" class="spawn-ego-reason" role="status" hidden></p>
     <div class="spawn-actions">
+      <button id="spawn-folder-use" class="spawn-folder-commit" type="button" hidden disabled>
+        <svg class="mobile-icon" aria-hidden="true"><use href="#icon-finished"/></svg>Use this folder
+      </button>
       <button class="spawn-primary" id="spawn-review-button" type="submit" disabled>Review launch</button>
     </div>
   </form>
@@ -224,6 +275,13 @@
     </div>
   </section>
   <div class="spawn-body" id="spawn-result" hidden></div>
+  <div id="spawn-computer-menu" class="spawn-browser-menu" popover aria-label="Computer use" role="group"></div>
+  <div id="spawn-browser-menu" class="spawn-browser-menu" popover aria-label="Browser" role="group">
+    <div id="spawn-ego-auth" class="spawn-ego-auth" hidden>
+      <button type="button" data-ego-auth="public"><b>No sign-in</b><small>public profile</small></button>
+      <button type="button" data-ego-auth="login"><b>Sign in</b><small>acts as you</small></button>
+    </div>
+  </div>
 </dialog>
 <dialog id="spawn-settings" class="spawn-sheet spawn-model-sheet" aria-labelledby="spawn-settings-title">
   <header class="spawn-head">
@@ -231,8 +289,17 @@
     <button class="icon-button" id="spawn-settings-close" type="button" aria-label="Close model settings" title="Close" autofocus><svg class="mobile-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
   </header>
   <div class="spawn-body">
-    <div class="spawn-field spawn-select-field"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-model"/></svg><select id="spawn-model" aria-label="Model" title="Model"></select></div>
-    <div class="spawn-field spawn-select-field"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-terminal"/></svg><select id="spawn-harness" aria-label="Harness" title="Harness"></select></div>
+    <div class="spawn-model-picker">
+      <div id="spawn-provider-tabs" class="spawn-provider-tabs" role="group" aria-label="Providers"></div>
+      <label class="spawn-model-search">
+        <svg class="mobile-icon" aria-hidden="true"><use href="#icon-search"/></svg>
+        <input type="search" id="spawn-model-search" placeholder="Find a model" aria-label="Find a model" aria-controls="spawn-model-list" autocomplete="off" spellcheck="false">
+      </label>
+      <div id="spawn-model-list" class="spawn-model-list" role="radiogroup" aria-label="Models"></div>
+      <p id="spawn-model-empty" class="spawn-model-note" role="status" hidden>No matching models.</p>
+    </div>
+    <p id="spawn-model-notice" class="spawn-model-note" role="status" hidden></p>
+    <div class="spawn-field spawn-select-field" id="spawn-harness-field"><svg class="mobile-icon" aria-hidden="true"><use href="#icon-terminal"/></svg><select id="spawn-harness" aria-label="Harness" title="Harness"></select></div>
     <div class="spawn-field" id="spawn-effort-field">
       <svg class="mobile-icon" aria-hidden="true"><use href="#icon-working"/></svg>
       <select id="spawn-effort" aria-label="Effort" title="Effort"></select>

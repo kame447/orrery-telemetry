@@ -71,8 +71,12 @@ class FakeDashboard:
             {"name": "shell", "category": "terminal", "running": True},
         ]
         self.spawn_mode = "ok"
+        self.spawn_hook = None
         self.spawn_status = {}
         self.names_taken = {"WindyFermi"}
+        self.scientist_catalog = [{"name": "Noether", "portrait": True, "status": "available"}]
+        self.suggested_name = "Curious-Noether"
+        self.suggest_status = 200
         self.down = False
         outer = self
 
@@ -106,8 +110,13 @@ class FakeDashboard:
                 elif path == "/api/name-status":
                     name = params.get("name", "")
                     self._json(200, {"name": name, "status": "occupied" if name in outer.names_taken else "available"})
+                elif path == "/api/spawn-names":
+                    self._json(200, {"naming": "adjective-scientist", "names": outer.scientist_catalog})
                 elif path == "/api/suggest-name":
-                    self._json(200, {"name": "CuriousNoether"})
+                    if params.get("scientist") != "Noether":
+                        self._json(409, {"error": "no available name found"})
+                    else:
+                        self._json(outer.suggest_status, {"name": outer.suggested_name})
                 elif path == "/api/spawn-status":
                     name = params.get("name")
                     if name in outer.spawn_status:
@@ -123,6 +132,10 @@ class FakeDashboard:
                 outer.requests.append(("POST", self.path, body))
                 if self.path != "/api/spawn":
                     self._json(404, {"error": "nope"})
+                    return
+                if outer.spawn_hook is not None:
+                    status, result = outer.spawn_hook(body)
+                    self._json(status, result)
                     return
                 if body.get("dry_run"):
                     self._json(200, {"ok": True, "dry_run": True, "provider": body.get("provider"), "model": body.get("model") or "claude-opus-5-5",
@@ -156,5 +169,3 @@ class FakeDashboard:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
-
-

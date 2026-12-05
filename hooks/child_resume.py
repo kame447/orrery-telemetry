@@ -19,6 +19,7 @@ import importlib.util
 import json
 import math
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -28,6 +29,7 @@ import runpy
 import sys
 import subprocess
 from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
 from typing import Any, Callable
 
 
@@ -39,6 +41,7 @@ PROXY_AGENT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,127}")
 CODEX_PROGRAMS = {"codex", "codex-cli"}
 CLAUDE_PROGRAMS = {"claude", "claude-code"}
 HARNESS_PROGRAMS = {"dsh", "hermes"}
+AGY_PROGRAMS = {"antigravity"}
 MCP_PROFILES = {"inherit", "orrery-only"}
 MAX_STATE_BYTES = 65536
 MAX_TOKEN_BYTES = 4096
@@ -52,7 +55,7 @@ def _provider(program: object) -> str | None:
             return "codex"
         if program in CLAUDE_PROGRAMS:
             return "claude"
-        if program in HARNESS_PROGRAMS:
+        if program in HARNESS_PROGRAMS | AGY_PROGRAMS:
             return program
     return None
 
@@ -152,9 +155,9 @@ def _file_identity(path: Path) -> list[int] | None:
 
 
 def begin_tools_change(runtime: Path, name: str, validated: dict,
-                       record: Path, candidate: dict, profile: str | None) -> str:
+                       record: Path, candidate: dict, profile: str | None, *, adopt=False) -> str:
     """Write intent before staging; recovery never reads generated config."""
-    state_path, _, home, mcp, lock = _paths(runtime, name)
+    state_path, token_path, home, mcp, lock = _paths(runtime, name)
     if not _tools_record_is_canonical(runtime, name, record):
         raise ResumeStateError("invalid_identity", "Tools record is not canonical")
     raw_candidate = (json.dumps(candidate, separators=(",", ":"), sort_keys=True) + "\n").encode()
@@ -165,7 +168,18 @@ def begin_tools_change(runtime: Path, name: str, validated: dict,
     created = False
     try:
         with _AgentLock(lock, exclusive=True):
-            state = _load_state(state_path)
+            if adopt:
+                if any(os.path.lexists(path) for path in (
+                        state_path, state_path.with_name(f".{name}.registration-pending.json"), _legacy_pending(state_path))):
+                    raise ResumeStateError("identity_mismatch", "A newer managed launch has appeared")
+                state = dict(validated)
+                _validate_identity(state, agent_name=name)
+                stored = _read_private(token_path, "standalone owner credential", MAX_TOKEN_BYTES).strip()
+                if (not _retained_shape(state) or not state.get("permission_adoption")
+                        or not hmac.compare_digest(stored, state.get("registration_token", "").encode())):
+                    raise ResumeStateError("identity_mismatch", "The standalone owner changed")
+            else:
+                state = _load_state(state_path)
             if state != validated or state.get("tools_change_generation") or os.path.lexists(journal):
                 raise ResumeStateError("config_unrestorable", "Child state changed before the tools change")
             old = _read_private(record, "tools selection", 4096).hex() if os.path.lexists(record) else None
@@ -177,6 +191,8 @@ def begin_tools_change(runtime: Path, name: str, validated: dict,
                      "candidate_sha256": hashlib.sha256(raw_candidate).hexdigest(),
                      "generated": {path.name: _file_identity(path) for path in (home, mcp)},
                      "phase": "prepared"}
+            if adopt:
+                saved["adopted"] = True
             _atomic_json(journal, saved)
             created = True
             state["tools_change_generation"] = generation
@@ -208,8 +224,12 @@ def finish_tools_change(runtime: Path, name: str, generation: str, *, commit: bo
     journal = _tools_journal(state_path)
     with _AgentLock(lock, exclusive=True):
         saved = json.loads(_read_private(journal, "tools change journal", 16384))
-        state = _load_state(state_path)
         phase = saved.get("phase")
+        if (saved.get("adopted") is True and saved.get("generation") == generation and not commit
+                and phase in {"prepared", "rollback"} and not os.path.lexists(state_path)):
+            journal.unlink()
+            return
+        state = _load_state(state_path)
         if (saved.get("generation") != generation or phase not in {"prepared", "ready", "rollback", "commit"}
                 or state.get("tools_change_generation") not in (None, generation)
                 or saved.get("identity") != {key: state.get(key) for key in ("agent_id", "agent_name", "project_key", "program")}):
@@ -258,8 +278,11 @@ def finish_tools_change(runtime: Path, name: str, generation: str, *, commit: bo
         else:
             for path in (home, mcp):
                 _remove_exact(path.with_name(f".{path.name}.tools-{generation}"))
-        state.pop("tools_change_generation", None)
-        _atomic_json(state_path, state)
+        if phase == "rollback" and saved.get("adopted") is True:
+            state_path.unlink()
+        else:
+            state.pop("tools_change_generation", None)
+            _atomic_json(state_path, state)
         journal.unlink()
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -304,6 +327,57 @@ def _atomic_bytes(path: Path, raw: bytes, mode: int = 0o600) -> None:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
+
+
+
+CODEX_CHILD_RULES = "orrery-child-shell-guard.rules"
+
+
+def codex_child_exec_rules() -> bytes | None:
+    if sys.platform == "darwin":
+        return (
+            'prefix_rule(pattern = [["screencapture", "/usr/sbin/screencapture", '
+            '"osascript", "/usr/bin/osascript"]], decision = "forbidden", '
+            'justification = "Use Cua Driver for the desktop or chrome MCP / CDP for the browser.")\n'
+            'prefix_rule(pattern = [["security", "/usr/bin/security"], "find-generic-password"], '
+            'decision = "forbidden", justification = "Keep model credentials out of the child shell. '
+            'Use the managed launcher or auth runner.")\n'
+        ).encode()
+    if sys.platform == "linux" and "microsoft" in platform.release().lower():
+        return (
+            'prefix_rule(pattern = [["secret-tool", "/usr/bin/secret-tool"], ["lookup", "search"]], '
+            'decision = "forbidden", justification = "Keep model credentials out of the child shell. '
+            'Use the managed launcher or auth runner.")\n'
+        ).encode()
+    return None
+
+
+def install_codex_child_exec_rules(
+    home: Path, rules: bytes, inherited: Path | None = None, *, inherited_managed: bool = False
+) -> None:
+    directory = home / "rules"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError("the Codex child rules directory is unsafe")
+    if inherited is not None and inherited.exists():
+        for entry in inherited.iterdir():
+            if entry.name == CODEX_CHILD_RULES:
+                if inherited_managed:
+                    continue
+                raise ValueError("the source Codex home uses the reserved ORRERY child rule filename")
+            (directory / entry.name).symlink_to(entry)
+    target = directory / CODEX_CHILD_RULES
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError("the ORRERY Codex child rule file is unsafe")
+        if info.st_size == len(rules) and target.read_bytes() == rules:
+            return
+    _atomic_bytes(target, rules)
 
 
 def _read_private(path: Path, label: str, limit: int) -> bytes:
@@ -426,6 +500,22 @@ class _AgentLock:
             os.close(self.descriptor)
 
 
+@lru_cache(maxsize=1)
+def _scope_matcher():
+    library = Path(__file__).resolve().parents[1] / "bin/lib/instance_scope.py"
+    return runpy.run_path(str(library))["project_matches"]
+
+
+def _same_project(saved: str, expected: str) -> bool:
+    install = Path(os.environ.get('AGENTSTACK_HOME') or Path.home() / '.agentstack')
+    if not os.path.lexists(install / 'connections/local.json'):
+        return saved == expected
+    try:
+        return _scope_matcher()(saved, expected, install)
+    except (OSError, ValueError):
+        return False
+
+
 def _validate_identity(
     state: dict[str, Any],
     *,
@@ -444,7 +534,7 @@ def _validate_identity(
         or not isinstance(actual_program, str)
         or _provider(actual_program) is None
         or (agent_id is not None and state["agent_id"] != agent_id)
-        or (project_key is not None and state["project_key"] != project_key)
+        or (project_key is not None and not _same_project(state["project_key"], project_key))
         or (
             program is not None
             and (_provider(program) is None or _provider(program) != _provider(actual_program))
@@ -458,7 +548,7 @@ def _validate_identity(
 def prepare_active_state(
     runtime_dir: Path, agent_name: str, *, project_key: str, mcp_profile: str = "inherit",
     program: str | None = None, generation: str | None = None, parent_agent: str | None = None,
-    codex_standalone: bool = False,
+    codex_standalone: bool = False, gemini_launch: dict | None = None,
 ) -> dict[str, Any]:
     """Mark the child active. ``parent_agent`` records the launcher's parent
     (``""`` for a standalone launch clears it; ``None`` leaves it as is) so a
@@ -517,6 +607,10 @@ def prepare_active_state(
             state["parent_agent"] = parent_agent
         elif parent_agent is not None:
             state.pop("parent_agent", None)
+        if gemini_launch is not None:
+            if state["provider"] != "antigravity":
+                raise ResumeStateError("identity_mismatch", "Invalid Antigravity launch state")
+            state["gemini_launch"] = gemini_launch
         _atomic_json(state_path, state)
         tombstone = runtime_dir / "child-resume-tombstones" / f"{state['agent_id']}.json"
         tombstone.unlink(missing_ok=True)
@@ -541,7 +635,7 @@ def inspect_legacy_claude(
     if not isinstance(state, dict) or set(state) != {"agent_name", "project_key", "registration_token"}:
         return None
     if (type(agent_id) is not int or agent_id <= 0 or _provider(program) != "claude"
-            or state["agent_name"] != agent_name or state["project_key"] != project_key):
+            or state["agent_name"] != agent_name or not _same_project(state["project_key"], project_key)):
         raise ResumeStateError("identity_mismatch", "Legacy child identity does not match the registration")
     tombstone = runtime_dir / "child-resume-tombstones" / f"{agent_id}.json"
     if tombstone.exists() or tombstone.is_symlink():
@@ -764,6 +858,8 @@ def mark_retired(
     *,
     retention_days: int,
     now: datetime | None = None,
+    codex_work_dir: Path | None = None,
+    codex_runner: Path | None = None,
 ) -> bool:
     """Retain modern children, or preserve known legacy material without migration."""
 
@@ -821,6 +917,26 @@ def mark_retired(
             )
         ):
             return False
+        if state.get("provider") == "codex" and not state.get("retired_at"):
+            state.pop("codex_workspace_trust", None)
+        if state.get("provider") == "codex" and codex_work_dir and codex_runner:
+            config = _checked_home_config(runtime_dir, agent_name, state["project_key"], codex_runner,
+                                          active=False)
+            if config is not None:
+                state.pop("codex_workspace_trust", None)
+                workspace = _codex_workspace(codex_work_dir)
+                decisions = config.get("projects", {})
+                if workspace and isinstance(decisions, dict):
+                    trust = {"workspace": workspace}
+                    entry = decisions.get(workspace["path"], decisions.get(os.fspath(codex_work_dir)))
+                    if isinstance(entry, dict) and entry.get("trust_level") == "trusted":
+                        trust["cwd"] = True
+                    repo = _codex_linked_repo(Path(workspace["path"]))
+                    entry = decisions.get(repo["path"]) if repo else None
+                    if isinstance(entry, dict) and entry.get("trust_level") == "trusted":
+                        trust["repo"] = repo
+                    if "cwd" in trust or "repo" in trust:
+                        state["codex_workspace_trust"] = trust
         retired = _utc_now(now)
         state["retired_at"] = _timestamp(retired)
         state["resume_expires_at"] = _timestamp(
@@ -970,14 +1086,56 @@ def native_resume_input(runtime_dir: Path, state: dict[str, Any]) -> dict[str, A
     if (document.get('agent_name') != name or document.get('program') != harness
             or document.get('backend_id') != state['harness_backend']
             or document.get('backend_kind', kind) != kind
-            or document.get('project_key') != state.get('project_key')
+            or not _same_project(document.get('project_key'), state.get('project_key'))
             or document.get('state_dir') != str(directory)
-            or document.get('runtime_dir') != str(runtime_dir)):
+            or document.get('runtime_dir') != str(runtime_dir)
+            or document.get('resume_session_id', session_id) != session_id):
         raise ResumeStateError('identity_mismatch', 'Native input belongs to another child')
     cwd = document.get('cwd')
     if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
         raise ResumeStateError('cwd_missing', 'Native working directory is unavailable')
     return {**document, 'backend_kind': kind, 'resume_session_id': session_id}
+
+
+def permission_selection(runtime_dir: Path, state: dict, history_session_id: str, **launch_binding) -> dict | None:
+    """Read the staged or committed change for this owner and launch."""
+    record = tools_record_path(runtime_dir, state['agent_name'])
+    if not os.path.lexists(record):
+        return None
+    saved = json.loads(_read_private(record, 'saved tools selection', 4096))
+    if (not isinstance(saved, dict) or saved.get('version') != 1
+            or saved.get('agent_id') != state['agent_id']
+            or saved.get('history_session_id') != history_session_id
+            or any(saved.get(key) != value for key, value in launch_binding.items())
+            or not isinstance(saved.get('selection'), dict)):
+        raise ResumeStateError('identity_mismatch', 'The saved tools selection belongs to a different launch')
+    return saved
+
+
+def native_tools_selection(runtime_dir: Path, state: dict, document: dict) -> dict:
+    record = permission_selection(runtime_dir, state, document['resume_session_id'], state_dir=document['state_dir'])
+    if record is not None:
+        return record['selection']
+    selection = document.get('tools', {'base': 'default', 'tools': {}})
+    if not isinstance(selection, dict):
+        raise ResumeStateError('config_unrestorable', 'The saved native tools selection is invalid')
+    return selection
+
+
+def verified_codex_permission_adoption(runtime_dir: Path, registration: dict, sid: str, profile: str) -> bool:
+    """Prove that the current tools transaction owns the move to a child profile."""
+    generation = tools_change_generation()
+    if not generation:
+        return False
+    name = registration["agent_name"]
+    state = inspect_retained(runtime_dir, name, agent_id=registration["agent_id"],
+                             project_key=registration["project_key"], program=registration["program"], allow_active=True)
+    state_path = _paths(runtime_dir, name)[0]
+    journal = json.loads(_read_private(_tools_journal(state_path), "tools change journal", 16384))
+    return (state.get("permission_adoption") == sid and state.get("codex_standalone") is True
+            and not state.get("parent_agent") and state.get("codex_mcp_profile") == profile
+            and state.get("tools_change_generation") == generation and journal.get("generation") == generation
+            and journal.get("phase") == "ready" and journal.get("adopted") is True)
 
 
 def inspect_retained(
@@ -1005,7 +1163,7 @@ def inspect_retained(
                 isinstance(tombstone, dict)
                 and tombstone.get("agent_id") == agent_id
                 and tombstone.get("agent_name") == agent_name
-                and tombstone.get("project_key") == project_key
+                and _same_project(tombstone.get("project_key"), project_key)
                 and tombstone.get("reason") in {"purged", "retention_expired"}
             ):
                 raise ResumeStateError(tombstone["reason"], "resume material removed")
@@ -1272,16 +1430,14 @@ def boot_time() -> float | None:
         return None
 
 
-def child_session_live(
-    runtime_dir: Path, name: str, *, boot: float | None,
-    tmux_run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
-) -> bool | None:
-    """Check the current tmux server and live leases. None means unknown.
+def tmux_session_names(
+    *, tmux_run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> set[str] | None:
+    """Every live tmux session name, or None when that cannot be measured.
 
-    Absence is read from the session list, not from has-session: the tmux
-    consumer refuses a has-session on a missing target (TMUX_TARGET_UNAVAILABLE)
-    instead of returning tmux's "can't find session", which read as "cannot
-    tell" and left every child a reboot stopped unresumable.
+    One listing can answer a whole recovery pass.  Recovery used to list the
+    sessions once per child state, which turned 1,180 retained children into a
+    burst of 1,180 tmux processes every 30 seconds on the dashboard host.
     """
     if tmux_run is None:
         def tmux_run(args, **kwargs):
@@ -1289,28 +1445,53 @@ def child_session_live(
 
     try:
         listed = tmux_run(['list-sessions', '-F', '#{session_name}'],
-                           capture_output=True, text=True, timeout=2)
+                          capture_output=True, text=True, timeout=2)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
     if listed.returncode == 0:
-        if name not in (listed.stdout or "").splitlines():
-            return live_lease(runtime_dir, name, boot=boot)
-        # Listed: a session of that name exists, and only admission can say
-        # whether it is this child's. Any refusal stays "cannot tell".
-        try:
-            done = tmux_run(['has-session', '-t', f'={name}'], capture_output=True, text=True, timeout=2)
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            return None
-        return True if done.returncode == 0 else None
+        return set((listed.stdout or "").splitlines())
     reason = (listed.stderr or "").lower()
     # Only these mean "no such session". Any other failure, such as a server
     # socket this user cannot open ("error connecting … (permission denied)"),
-    # says nothing about the session and must not be read as "gone".
+    # says nothing about the sessions and must not be read as "gone".
     gone = (reason.strip() == "no sessions" or "can't find session" in reason or "no server running" in reason
             or ("error connecting" in reason and "no such file or directory" in reason))
-    if not gone:
+    return set() if gone else None
+
+
+def child_session_live(
+    runtime_dir: Path, name: str, *, boot: float | None,
+    tmux_run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    sessions: set[str] | None = None,
+) -> bool | None:
+    """Check the current tmux server and live leases. None means unknown.
+
+    Absence is read from the session list, not from has-session: the tmux
+    consumer refuses a has-session on a missing target (TMUX_TARGET_UNAVAILABLE)
+    instead of returning tmux's "can't find session", which read as "cannot
+    tell" and left every child a reboot stopped unresumable.
+
+    `sessions` lets one recovery pass share a single `list-sessions`.  A
+    caller that already knows the listing must pass it; omitting it keeps the
+    single-child behaviour.
+    """
+    if tmux_run is None:
+        def tmux_run(args, **kwargs):
+            return subprocess.run(["tmux", *args], **kwargs)
+
+    if sessions is None:
+        sessions = tmux_session_names(tmux_run=tmux_run)
+        if sessions is None:
+            return None
+    if name not in sessions:
+        return live_lease(runtime_dir, name, boot=boot)
+    # Listed: a session of that name exists, and only admission can say
+    # whether it is this child's. Any refusal stays "cannot tell".
+    try:
+        done = tmux_run(['has-session', '-t', f'={name}'], capture_output=True, text=True, timeout=2)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
-    return live_lease(runtime_dir, name, boot=boot)
+    return True if done.returncode == 0 else None
 
 
 def child_process_live(agent_name: str) -> bool | None:
@@ -1385,6 +1566,7 @@ def recover_after_reboot(
     retention_days: int,
     boot: float | None = None,
     now: datetime | None = None,
+    is_live_now: Callable[[str], bool | None] | None = None,
 ) -> list[tuple[str, str]]:
     """Recover children whose state predates the last boot."""
     if retention_days <= 0:
@@ -1393,7 +1575,8 @@ def recover_after_reboot(
     if boot is None:
         return []
     return _recover_stopped_children(runtime_dir, is_live=is_live, retention_days=retention_days,
-                                     boot=boot, written_before=boot, now=_utc_now(now))
+                                     boot=boot, written_before=boot, now=_utc_now(now),
+                                     is_live_now=is_live_now)
 
 
 def recover_stopped_children(
@@ -1403,6 +1586,7 @@ def recover_stopped_children(
     retention_days: int,
     boot: float | None,
     now: datetime | None = None,
+    is_live_now: Callable[[str], bool | None] | None = None,
 ) -> list[tuple[str, str]]:
     """Recover children stopped before boot or past the startup grace period."""
     if retention_days <= 0:
@@ -1412,7 +1596,8 @@ def recover_stopped_children(
     if boot is not None:
         written_before = max(boot, written_before)
     return _recover_stopped_children(runtime_dir, is_live=is_live, retention_days=retention_days,
-                                     boot=boot, written_before=written_before, now=current)
+                                     boot=boot, written_before=written_before, now=current,
+                                     is_live_now=is_live_now)
 
 
 def _recover_stopped_children(
@@ -1423,8 +1608,10 @@ def _recover_stopped_children(
     boot: float | None,
     written_before: float,
     now: datetime,
+    is_live_now: Callable[[str], bool | None] | None = None,
 ) -> list[tuple[str, str]]:
     """Repair stale state only when the evidence confirms the child has stopped."""
+    fresh_live = is_live if is_live_now is None else is_live_now
     recovered: list[tuple[str, str]] = []
     try:
         candidates = tuple((runtime_dir / "child-agents").glob("*.json"))
@@ -1471,7 +1658,9 @@ def _recover_stopped_children(
                     outcome = "resume_cleared"
                 # A session may have started while this waited for the child's
                 # lock: look again (tmux and leases) before taking the lease lock.
-                if is_live(name) is not False:
+                # The pass-wide snapshot is only a pre-filter; this check must
+                # read the live state again or a resumed child is retired.
+                if fresh_live(name) is not False:
                     continue
                 # A different tmux server can still host this child without a lease.
                 if not before_boot and child_process_live(name) is not False:
@@ -1737,7 +1926,7 @@ def _child_tools():
 
 
 def tools_record_path(runtime_dir: Path, agent_name: str) -> Path:
-    """The Codex child's base/tools selection, written by spawn_child.sh."""
+    """The persistent base/tools selection for this generated agent."""
     state_path = _paths(runtime_dir, agent_name)[0]
     return state_path.with_name(f"{agent_name}.tools.json")
 
@@ -1890,10 +2079,10 @@ def _worktree_hook_trust(config_text: str, work_dir: Path | None) -> list[str]:
     return lines
 
 
-def _checked_home_hook_state(
+def _checked_home_config(
     runtime: Path, name: str, project_key: str, runner: Path, *, active: bool
-) -> dict[str, dict] | None:
-    """Read approval metadata from an owned canonical home, never its credentials."""
+) -> dict | None:
+    """Read the generated config only after confirming its private owner binding."""
     state_path, token_path, home, _mcp, lock = _paths(runtime, name)
     config_path = home / "config.toml"
     paths = (runtime, state_path.parent, home, state_path, token_path, config_path, lock)
@@ -1935,27 +2124,87 @@ def _checked_home_hook_state(
                     or not isinstance(proxy.get("env"), dict)
                     or any(proxy["env"].get(k) != v for k, v in expected.items())):
                 return None
-        hooks = config.get("hooks", {})
-        approvals = hooks.get("state", {}) if isinstance(hooks, dict) else None
-        if not isinstance(approvals, dict):
-            return None
-        result = {}
-        for key, entry in approvals.items():
-            if (not isinstance(entry, dict) or ("enabled" in entry and type(entry["enabled"]) is not bool)
-                    or ("trusted_hash" in entry and (not isinstance(entry["trusted_hash"], str)
-                        or re.fullmatch(r"sha256:[0-9a-f]{64}", entry["trusted_hash"]) is None))):
-                return None
-            if "trusted_hash" in entry or entry.get("enabled") is False:
-                result[key] = {k: entry[k] for k in ("trusted_hash", "enabled") if k in entry}
         for path, original in before.items():
             current = path.lstat()
             if any(getattr(current, k) != getattr(original, k) for k in (
                 "st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns"
             )):
                 return None
-        return result
+        return config
     except (OSError, ValueError, UnicodeError):
         return None
+
+
+def _checked_home_hook_state(
+    runtime: Path, name: str, project_key: str, runner: Path, *, active: bool
+) -> dict[str, dict] | None:
+    config = _checked_home_config(runtime, name, project_key, runner, active=active)
+    if config is None:
+        return None
+    hooks = config.get("hooks", {})
+    approvals = hooks.get("state", {}) if isinstance(hooks, dict) else None
+    if not isinstance(approvals, dict):
+        return None
+    result = {}
+    hash_fields = ("trusted_hash", "trusted_content_hash")
+    for key, entry in approvals.items():
+        if (not isinstance(entry, dict) or ("enabled" in entry and type(entry["enabled"]) is not bool)
+                or any(field in entry and (not isinstance(entry[field], str)
+                       or re.fullmatch(r"sha256:[0-9a-f]{64}", entry[field]) is None) for field in hash_fields)):
+            return None
+        if "trusted_hash" in entry or entry.get("enabled") is False:
+            result[key] = {k: entry[k] for k in (*hash_fields, "enabled") if k in entry}
+    return result
+
+
+def _codex_workspace(path: Path) -> dict | None:
+    try:
+        if path.is_absolute():
+            resolved = path.resolve(strict=True)
+            info = resolved.stat()
+            if stat.S_ISDIR(info.st_mode):
+                return {"path": os.fspath(resolved), "file_id": [info.st_dev, info.st_ino]}
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _codex_linked_repo(work_dir: Path) -> dict | None:
+    linked = _linked_worktree(work_dir)
+    if linked and linked[1].name == ".git":
+        common = _codex_workspace(linked[1])
+        root = _codex_workspace(linked[1].parent)
+        if common and root:
+            return {**root, "git_file_id": common["file_id"]}
+    return None
+
+
+def _restore_codex_workspace_trust(config: dict, work_dir: Path | None, retained: dict | None) -> None:
+    if work_dir is None or not isinstance(retained, dict):
+        return
+    workspace = _codex_workspace(work_dir)
+    if workspace is None or workspace != retained.get("workspace", retained):
+        return
+    projects = config.setdefault("projects", {})
+    if not isinstance(projects, dict):
+        return
+    restored_path = Path(workspace["path"])
+    repo = _codex_linked_repo(restored_path)
+    revoked_keys = [work_dir, restored_path, *restored_path.parents]
+    if repo:
+        repo_path = Path(repo["path"])
+        revoked_keys.extend((repo_path, *repo_path.parents))
+    for path in revoked_keys:
+        entry = projects.get(os.fspath(path))
+        if isinstance(entry, dict) and entry.get("trust_level") == "untrusted":
+            return
+    approved = [workspace["path"]] if workspace == retained or retained.get("cwd") is True else []
+    if repo and retained.get("repo") == repo:
+        approved.append(repo["path"])
+    for key in approved:
+        entry = projects.setdefault(key, {})
+        if isinstance(entry, dict):
+            entry.setdefault("trust_level", "trusted")
 
 
 def _inherit_parent_hook_trust(
@@ -2004,6 +2253,71 @@ def _inherit_parent_hook_trust(
             os.close(descriptor)
 
 
+
+def _observed_local_hook_trust(home: Path, cwd: Path) -> list[dict]:
+    api = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/codex_plugin_trust.py"))
+    binary = os.environ.get("AGENTSTACK_CODEX_BIN") or shutil.which("codex")
+    if not binary:
+        return []
+    with api["AppServer"](binary, home, cwd, timeout=5) as server:
+        reply = server.request("hooks/list", {"cwds": [str(cwd)]})
+    data = reply.get("data")
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0].get("hooks"), list):
+        return []
+    return data[0]["hooks"]
+
+
+def _prefer_current_user_plugin_trust(config: dict, source: Path, work_dir: Path | None) -> None:
+    """Use the operator's current ORRERY approval for this same plugin cache."""
+    home = Path.home() / ".codex"
+    local_plugins = home / "plugins"
+    try:
+        if (source / "plugins").resolve(strict=True) != local_plugins.resolve(strict=True):
+            return
+        local = _toml().loads(_read_private(home / "config.toml", "user hook approval", 1024 * 1024).decode())
+        declared = local.get("hooks", {}).get("state", {})
+        plugins = config.get("plugins", {})
+        current = config.get("hooks", {}).get("state", {})
+        if not isinstance(declared, dict) or not isinstance(current, dict) or not isinstance(plugins, dict):
+            return
+        hash_fields = ("trusted_hash", "trusted_content_hash")
+        candidates = {}
+        for key, approval in declared.items():
+            plugin = key.split(":", 1)[0]
+            existing = current.get(key, {})
+            if (not plugin.startswith("agentstack-codex-app@") or not plugins.get(plugin, {}).get("enabled")
+                    or not isinstance(existing, dict) or existing.get("enabled") is False
+                    or not isinstance(approval, dict) or approval.get("enabled") is False
+                    or "trusted_hash" not in approval):
+                continue
+            hashes = {field: approval[field] for field in hash_fields if field in approval}
+            if not all(isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value)
+                       for value in hashes.values()):
+                continue
+            if all(existing.get(field) == approval.get(field) for field in hash_fields):
+                continue
+            candidates[key] = (plugin, hashes)
+        if not candidates:
+            return
+        for hook in _observed_local_hook_trust(home, (work_dir or source).resolve()):
+            key = hook.get("key")
+            if key not in candidates or hook.get("trustStatus") != "trusted" or hook.get("enabled") is not True:
+                continue
+            plugin, hashes = candidates[key]
+            observed = hook.get("currentHash")
+            if not isinstance(observed, str):
+                continue
+            definition, _, content = observed.partition("/")
+            path = hook.get("sourcePath")
+            if (hook.get("pluginId") == plugin and hashes["trusted_hash"] == definition
+                    and hashes.get("trusted_content_hash", content) == content and isinstance(path, str)
+                    and Path(path).resolve().is_relative_to(local_plugins.resolve())):
+                target = config.setdefault("hooks", {}).setdefault("state", {})
+                target[key] = {**hashes, "enabled": True}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
+        # Let Codex assess its existing approval when no current proof is available.
+        return
+
 def _build_home_unlocked(
     *,
     home: Path,
@@ -2022,6 +2336,7 @@ def _build_home_unlocked(
     parent_agent: str = "",
     work_dir: Path | None = None,
     screen_generation: str = "",
+    workspace_trust: dict | None = None,
 ) -> Path:
     if not SAFE_NAME.fullmatch(child) or mcp_profile not in MCP_PROFILES:
         raise ValueError("invalid child identity or MCP profile")
@@ -2067,6 +2382,13 @@ def _build_home_unlocked(
     try:
         os.chmod(temporary, 0o700)
         sandbox_metadata = {".git", ".agents", ".codex"}
+        rules = codex_child_exec_rules()
+        if rules is not None:
+            sandbox_metadata.add("rules")
+            managed_source = (source.name.endswith(".codex-home") and
+                              source.resolve().parent == (runtime_dir / "child-agents").resolve())
+            install_codex_child_exec_rules(temporary, rules, inherited=source / "rules",
+                                           inherited_managed=managed_source)
         for entry in source.iterdir():
             if entry.name == "config.toml" or entry.name in sandbox_metadata:
                 continue
@@ -2196,6 +2518,10 @@ def _build_home_unlocked(
         # or giving the same checkout's hooks their worktree path.
         config_text = _inherit_parent_hook_trust(config_text, runtime_dir, parent_agent,
                                                  child, project_key, runner)
+        config = _toml().loads(config_text)
+        _prefer_current_user_plugin_trust(config, source, work_dir)
+        if config != _toml().loads(config_text):
+            config_text = _emit_toml(config)
         carried = _worktree_hook_trust(config_text, work_dir)
         if carried:
             config_text += "\n".join(carried) + "\n"
@@ -2213,6 +2539,7 @@ def _build_home_unlocked(
                     plugin["enabled"] = False
             config_text = _emit_toml(config)
         config = _toml().loads(config_text)
+        _restore_codex_workspace_trust(config, work_dir, workspace_trust)
         try:
             selection = tools_spec or tools.normalize()
             managed_screen = tools.screen_definition(
@@ -2278,8 +2605,14 @@ def build_home(
     if home.absolute() != expected_home.absolute():
         raise ValueError("generated Codex home is not canonical for this child")
     with _AgentLock(lock_path, exclusive=True):
+        workspace_trust = None
         if _state.exists():
-            _check_tools_change(_load_state(_state), _state)
+            state = _load_state(_state)
+            _check_tools_change(state, _state)
+            if (state.get("agent_name") == child and _same_project(state.get("project_key"), project_key)
+                    and state.get("provider") == "codex" and state.get("retired_at")
+                    and _retained_shape(state)):
+                workspace_trust = state.get("codex_workspace_trust")
         if not parent_agent:
             # A resume rebuilds the home without being told the parent; the
             # launcher recorded it in the child's state.
@@ -2301,6 +2634,7 @@ def build_home(
             parent_agent=parent_agent,
             work_dir=work_dir,
             screen_generation=screen_generation,
+            workspace_trust=workspace_trust,
         )
 
 
@@ -2362,6 +2696,8 @@ def main() -> int:
     retired.add_argument("--runtime-dir", required=True)
     retired.add_argument("--agent-name", required=True)
     retired.add_argument("--retention-days", type=int, required=True)
+    retired.add_argument("--codex-work-dir", type=Path)
+    retired.add_argument("--codex-runner", type=Path)
     begin = sub.add_parser("begin-resume")
     begin.add_argument("--runtime-dir", required=True)
     begin.add_argument("--agent-name", required=True)
@@ -2460,6 +2796,8 @@ def main() -> int:
                     runtime,
                     args.agent_name,
                     retention_days=args.retention_days,
+                    codex_work_dir=args.codex_work_dir,
+                    codex_runner=args.codex_runner,
                 )
                 else "delete"
             )

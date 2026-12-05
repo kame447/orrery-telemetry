@@ -1,6 +1,8 @@
 """Gated spawn: preview, confirmation, idempotency and unknown outcomes."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from test_chatgpt_gateway_security import call, post, rpc
@@ -55,6 +57,10 @@ def test_preview_is_dry_run_and_commit_spawns_once(spawn_gateway, keys, dashboar
     first = call(config, token, "orrery_spawn_commit", {"preview_id": p["preview_id"], "idempotency_key": "launch-0001"})
     assert first["isError"] is False
     assert first["structuredContent"]["outcome"] == "accepted"
+    records = json.loads((config.state_dir / "spawn-ledger.json").read_text())
+    assert len(records) == 1
+    record = next(iter(records.values()))
+    assert record["mcp_authorized"] is True and record["state"] == "accepted"
     assert len(dashboard.posts()) == 1
 
     again = call(config, token, "orrery_spawn_commit", {"preview_id": p["preview_id"], "idempotency_key": "launch-0001"})
@@ -67,6 +73,44 @@ def test_preview_is_dry_run_and_commit_spawns_once(spawn_gateway, keys, dashboar
     assert len(dashboard.posts()) == 1
     # No other mutating dashboard route was ever touched.
     assert {p for m, p, _ in dashboard.requests if m == "POST"} == {"/api/spawn"}
+
+
+def test_automatic_name_uses_real_dashboard_scientist_contract(spawn_gateway, keys, dashboard):
+    config, _ = spawn_gateway
+    result = preview(config, keys.mint(scope=SPAWN))
+    assert result["isError"] is False, result
+    assert result["structuredContent"]["launch"]["name"] == "CuriousNoether"
+    assert ("GET", "/api/spawn-names", None) in dashboard.requests
+    assert ("GET", "/api/suggest-name?scientist=Noether", None) in dashboard.requests
+    assert dashboard.posts(real_only=False)[0]["name"] == "CuriousNoether"
+
+
+@pytest.mark.parametrize("failure", ["missing", "invalid_suffix", "no_portrait", "occupied", "bad_separator"])
+def test_automatic_name_does_not_invent_nonportrait_fallback(spawn_gateway, keys, dashboard, failure):
+    config, _ = spawn_gateway
+    if failure == "missing":
+        dashboard.suggest_status = 409
+    elif failure == "invalid_suffix":
+        dashboard.suggested_name = "DialogueOpus"
+    elif failure == "no_portrait":
+        dashboard.scientist_catalog[0]["portrait"] = False
+    elif failure == "occupied":
+        dashboard.names_taken.add("CuriousNoether")
+    elif failure == "bad_separator":
+        dashboard.suggested_name = "Curious--Noether"
+    result = preview(config, keys.mint(scope=SPAWN))
+    assert result["isError"] is True
+    assert result["structuredContent"]["error"]["code"] == "name_unavailable"
+    assert dashboard.posts(real_only=False) == []
+
+
+def test_explicit_custom_name_remains_an_opt_in(spawn_gateway, keys, dashboard):
+    config, _ = spawn_gateway
+    result = preview(config, keys.mint(scope=SPAWN), name="CustomAgent")
+    assert result["isError"] is False
+    assert result["structuredContent"]["launch"]["name"] == "CustomAgent"
+    assert not any("/api/suggest-name" in path or "/api/spawn-names" in path
+                   for _, path, _ in dashboard.requests)
 
 
 def test_idempotency_key_bound_to_one_preview(spawn_gateway, keys, dashboard):

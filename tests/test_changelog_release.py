@@ -231,7 +231,10 @@ def test_other_md_names_are_rejected_not_consumed(tmp_path, name):
     assert (root / "changelog.d" / name).exists()
 
 
-def test_released_checkout_keeps_fragment_directory_and_links(tmp_path):
+def test_released_checkout_keeps_fragment_directory_and_links(tmp_path, tmp_path_factory, monkeypatch):
+    from _git_fixture import isolate_git_environment
+
+    isolate_git_environment(monkeypatch, tmp_path_factory.mktemp("git-home"))
     root = repository(tmp_path)
     (root / "CHANGELOG.md").write_text(OLD.replace("Introduction.", "[changelog.d/](changelog.d/)"))
     (root / "changelog.d/README.txt").write_bytes((ROOT / "changelog.d/README.txt").read_bytes())

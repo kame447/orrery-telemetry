@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from orrery_chatgpt_mcp.model import Dashboard, DashboardError, ToolError, invoke, snapshot
+from orrery_chatgpt_mcp import readonly_server as server
+from orrery_chatgpt_mcp.model import Dashboard, DashboardError, SUPPORTED_APIS, ToolError, invoke, snapshot
 from orrery_chatgpt_mcp.readonly_server import Config, ConfigurationError, Gateway, Server, handler, pair, read_secret
 
 
@@ -64,8 +65,12 @@ class FakeDashboard:
         raise AssertionError("unexpected call " + route)
 
 
-def test_fresh_identity_and_unknown_agents_survive_projection():
-    data = snapshot(FakeDashboard(), "fresh")
+@pytest.mark.parametrize("api", [39, 55, 56, 57, 58, 59, 60, 61])
+def test_fresh_identity_and_unknown_agents_survive_projection(api):
+    dashboard = FakeDashboard(version={**FRESH, "api": api})
+    data = snapshot(dashboard, "fresh")
+    assert data.api == api
+    assert dashboard.calls == ["/api/version", "/api/agents"]
     assert data.instance == INSTANCE
     assert data.capabilities["roster"] is True
     assert data.capabilities["worktree"] is None
@@ -137,9 +142,12 @@ def test_invalid_fresh_agent_identity_or_observation_fails_closed(changes):
         snapshot(FakeDashboard(agents={**AGENTS_FRESH, "agents": rows}), "fresh")
 
 
-@pytest.mark.parametrize("api", [37, 38, 39, 40, 41])
-def test_legacy_requires_explicit_mode_and_does_not_invent_mail_ids(api):
-    data = snapshot(FakeDashboard({**LEGACY, "api": api}, AGENTS_LEGACY), "legacy", project_key=PROJECT)
+@pytest.mark.parametrize("api", [37, 38, 39, 40, 41, 62, 63])
+@pytest.mark.parametrize("scope_fields", [{}, {"scope_mode": "project"}])
+def test_legacy_requires_explicit_project_and_does_not_invent_mail_ids(scope_fields, api):
+    version = {**LEGACY, "api": api, **scope_fields}
+    roster = {**AGENTS_LEGACY, **scope_fields}
+    data = snapshot(FakeDashboard(version, roster), "legacy", project_key=PROJECT)
     assert len(data.agents) == 1
     assert data.instance is None
     assert data.agents[0]["mail_agent_id"] is None
@@ -147,6 +155,27 @@ def test_legacy_requires_explicit_mode_and_does_not_invent_mail_ids(api):
     assert data.agents[0]["running"] is True
     with pytest.raises(DashboardError):
         snapshot(FakeDashboard(LEGACY, AGENTS_LEGACY), "global")
+    backend = FakeDashboard(version, roster)
+    with pytest.raises(DashboardError, match="requires one explicit ORRERY_MCP_PROJECT_KEY"):
+        snapshot(backend, "legacy")
+    assert backend.calls == ["/api/version"]
+
+
+@pytest.mark.parametrize("instance", [INSTANCE, "a0b1c2d3-1234-4567-abcd-123456789abc"])
+def test_legacy_instance_checks_scope_id_and_uniqueness(instance):
+    version = {**LEGACY, "scope_mode": "instance", "mail_instance_id": instance}
+    registered = dict(AGENTS_FRESH["agents"][0], mail_instance_id=instance, category="agent")
+    roster = {"scope_mode": "instance", "history_days": 30, "mail_instance_id": instance,
+              "agents": [registered]}
+    assert snapshot(FakeDashboard(version, roster), "legacy").agents[0]["mail_agent_id"] == 7
+    for invalid in ({**roster, "mail_instance_id": "wrong"}, {**roster, "scope_mode": "project"},
+                    {**roster, "agents": [registered, dict(registered, name="SecondAgent")]},
+                    {**roster, "agents": [dict(registered, mail_agent_id=None)]}):
+        with pytest.raises(DashboardError):
+            snapshot(FakeDashboard(version, invalid), "legacy")
+    with pytest.raises(DashboardError, match="unsetting ORRERY_MCP_PROJECT_KEY"):
+        snapshot(FakeDashboard(version, roster), "legacy", project_key=PROJECT)
+    assert Config.from_env({"ORRERY_MCP_MODE": "legacy"}).project_key is None
 
 
 def test_unknown_tool_raises_before_any_dashboard_read():
@@ -160,6 +189,7 @@ def test_unknown_tool_raises_before_any_dashboard_read():
 @pytest.mark.parametrize("values", [
     {},
     {"ORRERY_MCP_MODE": "global"},
+    {"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_AUTO_REGISTER_SPAWNED": "1"},
     {"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_ENABLE_MESSAGE": "1"},
     {"ORRERY_MCP_MODE": "legacy", "ORRERY_MCP_ENABLE_SPAWN": "1"},
     {"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_AUTH": "oauth"},
@@ -170,6 +200,29 @@ def test_unknown_tool_raises_before_any_dashboard_read():
 def test_invalid_configuration_refused(values):
     with pytest.raises(ConfigurationError):
         Config.from_env(values)
+
+
+def test_default_separate_from_cockpit_and_override_wins():
+    assert Config.from_env({"ORRERY_MCP_MODE": "fresh"}).port == 8792
+    assert Config.from_env({"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_PORT": "8791"}).port == 8791
+
+
+def test_serve_guides_operator_when_port_is_occupied(tmp_path, monkeypatch, capsys):
+    config_dir = tmp_path / "state"
+    monkeypatch.setenv("ORRERY_MCP_MODE", "fresh")
+    monkeypatch.setenv("ORRERY_MCP_STATE_DIR", str(config_dir))
+    monkeypatch.delenv("ORRERY_MCP_PROJECT_KEY", raising=False)
+    monkeypatch.setattr(server, "snapshot", lambda *args, **kwargs: None)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        monkeypatch.setenv("ORRERY_MCP_PORT", str(port))
+        pair(Config.from_env())
+        assert server.main(["serve"]) == 2
+    err = capsys.readouterr().err
+    assert f"port {port} is already in use" in err
+    assert "Set ORRERY_MCP_PORT to a free loopback port" in err
 
 
 def test_pair_private_file_and_explicit_rotation(tmp_path):
@@ -187,8 +240,34 @@ def test_pair_private_file_and_explicit_rotation(tmp_path):
     assert not gateway.path_allowed("/mcp/" + token)
 
 
+def test_legacy_pair_without_a_key_requires_instance_before_creating_or_rotating(tmp_path, monkeypatch, capsys):
+    state = tmp_path / "state"
+    monkeypatch.setenv("ORRERY_MCP_MODE", "legacy")
+    monkeypatch.setenv("ORRERY_MCP_STATE_DIR", str(state))
+    monkeypatch.delenv("ORRERY_MCP_PROJECT_KEY", raising=False)
+    with fake_http_server({"/api/version": {**LEGACY, "scope_mode": "project"}}) as backend:
+        monkeypatch.setenv("ORRERY_MCP_DASHBOARD_URL", f"http://127.0.0.1:{backend}")
+        assert server.main(["pair"]) == 2
+        assert not state.exists()
+        monkeypatch.setenv("ORRERY_MCP_PROJECT_KEY", PROJECT)
+        assert server.main(["pair"]) == 0
+        file = state / "pairing.json"
+        original = file.read_bytes()
+        monkeypatch.delenv("ORRERY_MCP_PROJECT_KEY")
+        assert server.main(["pair", "--rotate"]) == 2
+        assert "requires one explicit ORRERY_MCP_PROJECT_KEY" in capsys.readouterr().err
+        assert file.read_bytes() == original
+
+    instance = {"scope_mode": "instance", "mail_instance_id": INSTANCE}
+    with fake_http_server({"/api/version": {**LEGACY, **instance},
+                           "/api/agents?days=30": {**instance, "history_days": 30, "agents": []}}) as backend:
+        monkeypatch.setenv("ORRERY_MCP_DASHBOARD_URL", f"http://127.0.0.1:{backend}")
+        assert server.main(["pair", "--rotate"]) == 0
+        assert file.read_bytes() != original
+
+
 def test_pair_refuses_insecure_file_permissions(tmp_path):
-    config = Config("legacy", "http://127.0.0.1:8770", 8791, tmp_path / "state")
+    config = Config("legacy", "http://127.0.0.1:8770", 8791, tmp_path / "state", PROJECT)
     pair(config)
     file = config.state_dir / "pairing.json"
     file.chmod(0o644)
@@ -320,7 +399,9 @@ def test_http_legacy_mode_and_mode_mismatch(tmp_path):
             assert response[1]["result"]["structuredContent"]["error"]["code"] == "dashboard_unavailable"
 
 
-@pytest.mark.parametrize("api", [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46])
+@pytest.mark.parametrize("api", [
+    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
+])
 def test_supported_fresh_generations_still_require_fresh_contract(api):
     version = {**FRESH, "api": api}
     data = snapshot(FakeDashboard(version, AGENTS_FRESH), "fresh")
@@ -329,8 +410,14 @@ def test_supported_fresh_generations_still_require_fresh_contract(api):
     assert data.scope["includes_unobserved"] is True
 
 
+@pytest.mark.parametrize("api", [67, 68])
+def test_legacy_snapshot_accepts_recent_generations(api):
+    data = snapshot(FakeDashboard({**LEGACY, "api": api}, AGENTS_LEGACY), "legacy", project_key=PROJECT)
+    assert data.scope["kind"] == "legacy_project"
+
+
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
-@pytest.mark.parametrize("api", [999, 47, 33, True, "39", None])
+@pytest.mark.parametrize("api", [999, max(SUPPORTED_APIS["fresh"]) + 1, 54, 51, 33, True, "39", None])
 def test_unknown_generations_are_rejected_before_roster_read(api, mode):
     version, roster = (LEGACY, AGENTS_LEGACY) if mode == "legacy" else (FRESH, AGENTS_FRESH)
     backend = FakeDashboard({**version, "api": api}, roster)
@@ -339,15 +426,18 @@ def test_unknown_generations_are_rejected_before_roster_read(api, mode):
     assert backend.calls == ["/api/version"]
 
 
+@pytest.mark.parametrize("api", [38, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68])
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
 @pytest.mark.parametrize("tool", ["orrery_status", "orrery_list_agents", "orrery_get_agent"])
-def test_api38_annotations_and_tasks_never_extend_public_projection(mode, tool):
+def test_annotations_and_tasks_never_extend_public_projection(api, mode, tool):
     version, roster = deepcopy((LEGACY, AGENTS_LEGACY) if mode == "legacy" else (FRESH, AGENTS_FRESH))
     for row in roster["agents"]:
         row.update(annot={"role": "private-marker-role", "emoji": "private-marker-emoji",
                           "group": "private-marker-group", "task": "private-marker-override"},
-                   task="private-marker-registered-task", future_field="private-marker-future")
-    backend = FakeDashboard(version, roster)
+                   task="private-marker-registered-task", future_field="private-marker-future",
+                   decode_tps=25.0, decode_avg_tps=20.0, decode_at=123.0,
+                   decode_source="request", decode_active=True, decode_estimated=False)
+    backend = FakeDashboard({**version, "api": api}, roster)
     args = {"name": "QuietBohr"} if tool == "orrery_get_agent" else {}
     result = invoke(tool, args, backend, mode, project_key=PROJECT if mode == "legacy" else None)
     assert "private-marker" not in json.dumps(result)
@@ -371,3 +461,22 @@ def test_model_projection_prefers_complete_raw_identifier_to_display(raw):
     roster['agents'][0].update(model='GPT-'+raw[4:].title(),model_raw=raw)
     data=snapshot(FakeDashboard(LEGACY,roster),'legacy',project_key=PROJECT)
     assert data.agents[0]['model']==raw
+
+
+@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68])
+@pytest.mark.parametrize("mode", ["legacy", "fresh"])
+def test_supported_api_preserves_mode_and_scope_guards(api, mode):
+    version, roster = deepcopy((LEGACY, AGENTS_LEGACY) if mode == "legacy" else (FRESH, AGENTS_FRESH))
+    version["api"] = api
+    key = PROJECT if mode == "legacy" else None
+    data = snapshot(FakeDashboard(version, roster), mode, project_key=key)
+    assert data.api == api
+    if mode == "legacy":
+        roster["project_key"] = "/fixture/foreign"
+    else:
+        roster["mail_instance_id"] = "f" * 32
+    with pytest.raises(DashboardError):
+        snapshot(FakeDashboard(version, roster), mode, project_key=key)
+    with pytest.raises(DashboardError):
+        snapshot(FakeDashboard(version, roster), "fresh" if mode == "legacy" else "legacy",
+                 project_key=None if mode == "legacy" else PROJECT)

@@ -4,6 +4,8 @@
 #
 # Antigravity CLI reads global MCP servers from ~/.gemini/config/mcp_config.json.
 # This script owns only the "orrery-mail" key and preserves all other entries.
+# It also manages the ORRERY Reader group in the sibling hooks.json when the
+# installed dashboard supports Antigravity Reader.
 # The config stores no ORRERY owner token; agentstack-gemini-mcp resolves the
 # current AGENT_NAME's mode-0600 token file at process start.
 #
@@ -25,6 +27,8 @@ TARGET="${AGENTSTACK_GEMINI_MCP_CONFIG:-$HOME/.gemini/config/mcp_config.json}"
 SERVER_KEY="orrery-mail"
 MCP_COMMAND="${AGENTSTACK_GEMINI_MCP_RUNNER:-$AGENTSTACK_HOME/bin/agentstack-gemini-mcp}"
 PYTHON_BIN="${AGENTSTACK_PYTHON:-python3}"
+HISTORY_HELPER="$AGENTSTACK_HOME/dashboard/agy_history.py"
+HISTORY_HOOKS="$(dirname "$TARGET")/hooks.json"
 
 mode="install"
 case "${1:-}" in
@@ -36,7 +40,7 @@ case "${1:-}" in
 esac
 
 if [[ ( "$mode" == "install" || "$mode" == "check" ) && ! -x "$MCP_COMMAND" ]]; then
-  die "session-bound MCP runner is not installed: $MCP_COMMAND"
+  die "session-bound MCP runner is not installed: $MCP_COMMAND. Re-run the ORRERY installer. See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md"
 fi
 command -v "$PYTHON_BIN" >/dev/null 2>&1 || [[ -x "$PYTHON_BIN" ]] || \
   die "selected Python is unavailable: $PYTHON_BIN"
@@ -93,7 +97,9 @@ if mode == "check":
             and entry.get("args", []) == [] and entry.get("enabled") is not False
             and entry.get("disabled") is not True):
         raise SystemExit(0)
-    raise SystemExit(f"managed '{server_key}' entry is missing, disabled or points to a different command")
+    raise SystemExit(f"managed '{server_key}' entry is missing, disabled or points to a different command. "
+                     "Review `scripts/install-gemini-provider.sh --dry-run --configure-mcp` from the Telemetry checkout, "
+                     "then run `scripts/install-gemini-provider.sh --configure-mcp` to apply it.")
 
 if mode == "uninstall":
     servers.pop(server_key, None)
@@ -114,6 +120,13 @@ fi
 if [[ "$mode" == "print" ]]; then
   cat "$TMP"
   exit 0
+fi
+
+if [[ -f "$HISTORY_HELPER" ]]; then
+  "$PYTHON_BIN" "$HISTORY_HELPER" configure "$mode" "$HISTORY_HOOKS"
+fi
+if [[ -f "$AGENTSTACK_HOME/hooks/gemini_interactive.py" ]]; then
+  AGENTSTACK_HOME="$AGENTSTACK_HOME" "$PYTHON_BIN" "$AGENTSTACK_HOME/hooks/gemini_interactive.py" configure-user-hooks "$mode" "$HISTORY_HOOKS"
 fi
 
 mkdir -p "$(dirname "$TARGET")"

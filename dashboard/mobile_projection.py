@@ -10,13 +10,101 @@ from collections import OrderedDict, deque
 from copy import deepcopy
 from typing import Callable
 
+if __package__:
+    from .agent_process import UNKNOWN_REASONS
+    from .agent_card import AGY_BROWSER_UNRECORDED, AGY_LAUNCH_UNRECORDED
+    from .decode_rate import is_fresh as decode_is_fresh
+else:
+    from agent_process import UNKNOWN_REASONS
+    from agent_card import AGY_BROWSER_UNRECORDED, AGY_LAUNCH_UNRECORDED
+    from decode_rate import is_fresh as decode_is_fresh
+
 WINDOWS = {'all': None, 'day': 86400, '15m': 900,
            **{'m'+str(n): n*60 for n in range(15, 43201, 15)}}
 NAME = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,95}\Z')
 MODEL = re.compile(r'[A-Za-z0-9_.:+-]+(?:/[A-Za-z0-9_.:+-]+)?\Z')
 EVENT_KEY = re.compile(r'[a-f0-9]{32}\Z')
+# The desktop card's harness labels are keyed by harness kind, so the phone
+# carries that kind and not a program name. Nothing else may cross.
+HARNESS_ALIASES = {'claude': 'claude', 'claude-code': 'claude',
+                   'codex': 'codex', 'codex-cli': 'codex',
+                   'antigravity': 'antigravity', 'dsh': 'dsh', 'hermes': 'hermes'}
+# Same bound the card applies to a recorded per-turn effort.
+EFFORT = re.compile(r'[a-z][a-z0-9_-]{0,31}\Z')
+# The five pips the header draws are a squash of the model's own ladder:
+# 1+round(index*4/(n-1)), the same rule the desktop's spawn pips use.
+def pips(index, count):
+    if count <= 0:
+        return None
+    return 5 if count == 1 else 1 + int(index * 4 / (count - 1) + .5)
+
+
+# Codex models carry six steps (or fewer) from the catalog; every other harness
+# uses the levels the desktop offers it (Claude's come from claude_models).
+CODEX_STANDARD = ('low', 'medium', 'high', 'xhigh', 'max', 'ultra')
+try:
+    from dashboard.codex_models import BUNDLED_EFFORTS as _CODEX_POLICY
+except Exception:  # pragma: no cover - the catalog is optional at import time
+    _CODEX_POLICY = {}
+try:
+    from dashboard import claude_models as _CLAUDE_MODELS
+except Exception:  # pragma: no cover
+    _CLAUDE_MODELS = None
+
+
+def effort_levels(harness, model, efforts=None):
+    """The detents this harness and model actually offer, low to high.
+
+    A model-level declared list wins over the harness ladder: local servers
+    reject levels the harness would otherwise offer.
+    """
+    if isinstance(efforts, list) and efforts:
+        return tuple(efforts)
+    if harness == 'codex':
+        policy = _CODEX_POLICY.get(model or '')
+        return tuple(policy.supported) if policy else CODEX_STANDARD
+    if harness == 'claude' and _CLAUDE_MODELS is not None:
+        levels, _default = _CLAUDE_MODELS.effort_policy(model or '')
+        return tuple(levels) or tuple(_CLAUDE_MODELS.EFFORT_LEVELS)
+    if _CLAUDE_MODELS is not None:
+        # Antigravity, dsh and Hermes show the same low..max footer.
+        return tuple(_CLAUDE_MODELS.EFFORT_LEVELS)
+    return ('low', 'medium', 'high', 'xhigh', 'max')
+
+
+def effort_scale(harness, model, effort, efforts=None):
+    """The stop the recorded effort sits on, and how many stops there are."""
+    ladder = effort_levels(harness, model, efforts)
+    if effort in ('none', 'default'):
+        # A recorded default is not one of the detents: no stop, no fill.
+        return None, len(ladder)
+    if effort not in ladder:
+        return None, len(ladder)
+    return ladder.index(effort), len(ladder)
+
+
+def effort_step(harness, model, effort, efforts=None):
+    """The pips the header lights for this effort, 0 to 5."""
+    if effort in ('none', 'default'):
+        return 0
+    index, count = effort_scale(harness, model, effort, efforts)
+    return None if index is None else pips(index, count)
+
+
+# The words the desktop's agent card uses for Browser use, in its order.
+BROWSER_MODES = ('off', 'temporary', 'personal')
+# The model name the desktop card shows; a display label, never a path.
+DISPLAY = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._:+-]{0,39}\Z')
 STATES = {'run', 'idle', 'finished', 'gone', 'retired', 'unknown'}
-ACTS = {'work', 'wait', 'ask', 'question'}
+ACTS = {'work', 'wait', 'ask', 'question', 'stalled'}
+PHASE_ELAPSED = re.compile(
+    r'(?:[0-9]{1,4}h(?: [0-9]{1,3}m)?(?: [0-9]{1,2}s)?|[0-9]{1,3}m(?: [0-9]{1,2}s)?|[0-9]{1,2}s)')
+
+
+PERMISSION_UNKNOWN_REASONS = {
+    'process': UNKNOWN_REASONS,
+    'launch': frozenset({AGY_BROWSER_UNRECORDED, AGY_LAUNCH_UNRECORDED}),
+}
 
 
 def png_image(data):
@@ -31,7 +119,7 @@ def png_image(data):
 def number(value, *, minimum=0, maximum=10**12):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value if math.isfinite(value) and minimum <= value <= maximum else None
+    return value if minimum <= value <= maximum and math.isfinite(value) else None
 
 
 def name(value):
@@ -49,7 +137,7 @@ def rows(raw, field, limit):
     return value
 
 
-def project_agent(row):
+def project_agent(row, *, retain_decode_at=False):
     retired = row.get('retired') is True or row.get('category') == 'retired'
     running = False if retired else row.get('running') if type(row.get('running')) is bool else None
     state = ('retired' if retired else row.get('state') if row.get('state') in STATES
@@ -66,7 +154,7 @@ def project_agent(row):
     locality = 'local' if row.get('locality') == 'local' or provider in {'strata', 'local'} else None
     if locality:
         provider = 'local'
-    if provider not in {'anthropic', 'openai', 'deepseek', 'google', 'local'}:
+    if provider not in {'anthropic', 'openai', 'deepseek', 'google', 'local', 'opencode-go'}:
         program = aliases.get(str(row.get('program') or '').lower(), '')
         provider = program if program in {'anthropic','openai','google'} else ''
     model = row.get('model_raw') or row.get('model') or ''
@@ -78,16 +166,97 @@ def project_agent(row):
             'ctx_used': number(row.get('ctx_used'), maximum=100) if running is True else None,
             # HTTP observation time does not prove a context sampling time.
             'context_sampled_at': None, 'last_active': number(row.get('last_active'))}
+    # Harness and effort are the model facts the desktop card already shows.
+    # A harness outside the known kinds, or an effort the card would reject,
+    # is dropped rather than replaced: a harness without effort shows none.
+    harness = HARNESS_ALIASES.get(str(row.get('harness_kind') or row.get('program') or '').lower(), '')
+    if harness:
+        result['harness'] = harness
+    declared = row.get('efforts')
+    declared = ([level for level in declared if isinstance(level, str) and EFFORT.fullmatch(level)]
+                if isinstance(declared, list) else [])
+    if declared:
+        result['efforts'] = declared
+    effort = row.get('effort')
+    if isinstance(effort, str) and EFFORT.fullmatch(effort):
+        result['effort'] = effort
+        # The phone draws the same scale as the desktop, so the mapping stays
+        # here instead of a second table in the browser.
+        step = effort_step(harness, result.get('model') or '', effort, declared)
+        if step is not None:
+            result['effort_step'] = step
+        index, count = effort_scale(harness, result.get('model') or '', effort, declared)
+        if count:
+            result['effort_count'] = count
+        if index is not None:
+            result['effort_index'] = index
+    # `model` above is the raw identifier. The name the desktop shows is a
+    # second, bounded string; without it the phone falls back to the raw id.
+    display = row.get('model_display') or row.get('model')
+    if isinstance(display, str) and DISPLAY.fullmatch(display) and display:
+        result['model_display'] = display
     annotation = row.get('annot')
     role = annotation.get('role') if isinstance(annotation, dict) else None
     # Only the operator's short display role crosses this boundary, never
     # task/group metadata or the remaining annotation dictionary.
     if isinstance(role, str) and role.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in role):
         result['role'] = role.strip()[:40]
+    # Only status and fixed reasons cross this boundary. Inactive rows do
+    # not show a running process's permission.
+    if running is True:
+        if row.get('computer_use') in ('off', 'view', 'control'):
+            result['computer_use'] = row['computer_use']
+        if type(row.get('browser_use')) is bool:
+            result['browser_use'] = row['browser_use']
+        # Browser use reads the same place the desktop card reads: the mode on
+        # its permission control, else the recorded launch mode, else a plain
+        # off. The phone then says Temporary Chrome / My Chrome as it does.
+        mode = None
+        controls = row.get('permission_controls')
+        browser = controls.get('browser_use') if isinstance(controls, dict) else None
+        if isinstance(browser, dict) and browser.get('mode') in BROWSER_MODES:
+            mode = browser['mode']
+        if mode is None and row.get('browser_use') is False:
+            mode = 'off'
+        if mode is None and row.get('browser_mode') in BROWSER_MODES:
+            mode = row['browser_mode']
+        if mode:
+            result['browser_mode'] = mode
+        if 'computer_use' in result and row.get('computer_use_source') in ('launch', 'relay'):
+            result['computer_use_source'] = row['computer_use_source']
+        if 'browser_use' in result and row.get('browser_use_source') == 'launch':
+            result['browser_use_source'] = 'launch'
+        permission_source = row.get('permission_source')
+        reason_allowlist = PERMISSION_UNKNOWN_REASONS.get(permission_source) if isinstance(permission_source, str) else None
+        if reason_allowlist:
+            for key in ('computer_use', 'browser_use'):
+                reason_key = key + '_reason'
+                reason = row.get(reason_key)
+                if key not in result and isinstance(reason, str) and reason in reason_allowlist:
+                    result[reason_key] = reason
     duration = row.get('work_disp')
     if (act == 'work' and isinstance(duration, str)
             and re.fullmatch(r'[0-9]{1,6}(?:s|m[0-9]{2}s|h[0-9]{2}m)', duration)):
         result['work_disp'] = duration
+    if running is True and row.get('reader_phase') == 'compacting':
+        result['reader_phase'] = 'compacting'
+        elapsed = row.get('reader_phase_elapsed')
+        if isinstance(elapsed, str) and PHASE_ELAPSED.fullmatch(elapsed):
+            result['reader_phase_elapsed'] = elapsed
+    # Decode speed is a live working signal: a stopped row cannot retain the
+    # last ring speed, and only bounded numbers cross this boundary.
+    if running is True:
+        decode_tps = number(row.get('decode_tps'), minimum=0.1, maximum=5000.0)
+        if decode_tps is not None:
+            result['decode_tps'] = decode_tps
+            if retain_decode_at:
+                result['decode_at'] = number(row.get('decode_at'))
+            decode_avg_tps = number(row.get('decode_avg_tps'), minimum=0.1, maximum=5000.0)
+            if decode_avg_tps is not None:
+                result['decode_avg_tps'] = decode_avg_tps
+            result['decode_active'] = row.get('decode_active') is True
+            if row.get('decode_estimated') is True:
+                result['decode_estimated'] = True
     if 'mail_instance_id' in row or 'mail_agent_id' in row:
         instance=row.get('mail_instance_id');agent=row.get('mail_agent_id')
         # FreshRuntime publishes uuid4().hex. Keep those opaque bytes unchanged;
@@ -98,8 +267,8 @@ def project_agent(row):
     return result
 
 
-def project_agents(raw):
-    result = [project_agent(x) for x in rows(raw, 'agents', 5000)]
+def project_agents(raw, *, retain_decode_at=False):
+    result = [project_agent(x, retain_decode_at=retain_decode_at) for x in rows(raw, 'agents', 5000)]
     identities=[(x['mail_instance_id'],x['mail_agent_id']) if 'mail_instance_id' in x else x['name'] for x in result]
     if len(set(identities)) != len(result):
         raise ValueError('duplicate_public_name')
@@ -119,8 +288,8 @@ def delivery_identity(row, instance=None):
     return {k:row[k] for k in ('mail_instance_id','source_agent_id','target_agent_id')}
 
 
-def project_graph(raw):
-    nodes = [project_agent(x) for x in rows(raw, 'nodes', 5000)]
+def project_graph(raw, *, retain_decode_at=False):
+    nodes = [project_agent(x, retain_decode_at=retain_decode_at) for x in rows(raw, 'nodes', 5000)]
     spawn = []
     for row in rows(raw, 'spawn', 10000):
         spawn.append({'source': name(row.get('source')), 'target': name(row.get('target')),
@@ -235,6 +404,18 @@ class SnapshotStore:
         published=self._published.get(window)
         return bool(published and any(a['name']==nm for a in published['agents']))
 
+    def _client_snapshot(self, snapshot):
+        result = deepcopy(snapshot)
+        now = self.clock()
+        # Retained rosters keep their original sample time through failed polls.
+        # Apply the same expiry to composed and concurrently served snapshots.
+        for agent in result['agents']:
+            at = agent.pop('decode_at', None)
+            if 'decode_tps' in agent and not decode_is_fresh(at, now):
+                for field in ('decode_tps', 'decode_avg_tps', 'decode_active', 'decode_estimated'):
+                    agent.pop(field, None)
+        return result
+
     def snapshot(self, window='day'):
         if window not in WINDOWS:
             raise ValueError('invalid_window')
@@ -253,7 +434,7 @@ class SnapshotStore:
                         'agents':[], 'graph':{'edges':[],'spawn':[],'degraded':False,'unrepresented_edges':0},
                         'timeline':{'mail':[],'states':[],'events_truncated':None,'edges_truncated':None,'states_truncated':False},
                         'quota':{'status':'unavailable'}}
-            result = deepcopy(cached)
+            result = self._client_snapshot(cached)
             result['refreshing'] = True
             for source in result['sources'].values():
                 stamp = source['observed_at']
@@ -261,8 +442,8 @@ class SnapshotStore:
                 if stamp is not None and now-stamp>30:source['status']='stale'
             return result
         try:
-            self._refresh('agents', project_agents, now)
-            self._refresh('graph', project_graph, now)
+            self._refresh('agents', lambda raw: project_agents(raw, retain_decode_at=True), now)
+            self._refresh('graph', lambda raw: project_graph(raw, retain_decode_at=True), now)
             self._refresh('mail:' + window, lambda raw: project_mail(raw, window), now)
             result = self._compose(window, now)
             self._published[window] = result
@@ -270,7 +451,7 @@ class SnapshotStore:
             while len(self._published)>4:
                 evicted,_=self._published.popitem(last=False)
                 self._parts.pop('mail:'+evicted,None)
-            return deepcopy(result)
+            return self._client_snapshot(result)
         finally:
             if acquired:
                 self._lock.release()
@@ -425,11 +606,26 @@ class MobileMailStore:
             self._cache[key]=(expiry,encoded,deepcopy(item));self._bytes+=encoded
             return not evicted
 
-    def message(self,window,key):
+    def _issued_event(self,window,key):
         with self._lock:
             self._expire();issued=self._issued.get((window,key))
             if self._closed or issued is None:raise LookupError('event_not_issued_or_expired')
-            expected=dict(issued[1]);scope=self._scope;generation=self._generation
+            return dict(issued[1]),self._scope,self._generation
+
+    def subject(self,window,key):
+        expected,scope,generation=self._issued_event(window,key)
+        raw=self.upstream.message(window,key,'subject')
+        if not isinstance(raw,dict) or raw.get('scope')!=scope or raw.get('event')!=expected:
+            raise LookupError('event_changed')
+        subject=raw.get('subject')
+        if not isinstance(subject,str) or len(subject)>160:raise ValueError('content_bounds')
+        importance=raw.get('importance')
+        with self._lock:
+            if self._closed or self._generation!=generation:raise LookupError('reader_generation_changed')
+        return {'subject':subject,'importance':importance if importance in ('high','urgent') else 'normal'}
+
+    def message(self,window,key):
+        expected,scope,generation=self._issued_event(window,key)
         try:
             revision=checked_content(self.upstream.message(window,key,'revision'),content=False)
             if revision['scope']!=scope:

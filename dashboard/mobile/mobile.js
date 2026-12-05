@@ -22,13 +22,24 @@ let readingView='graph',tabletLayout=tabletView.matches;
 let snapshot=null,kind='all',agentFilter='',desiredWindow='day',timer=0,active=null,pending=false,receivedAt=0,lastNotices=[];
 const mailRef=a=>a&&/^[a-f0-9]{32}$/.test(a.mail_instance_id)&&Number.isSafeInteger(a.mail_agent_id)&&a.mail_agent_id>0?{mail_instance_id:a.mail_instance_id,mail_agent_id:a.mail_agent_id}:null;
 function markRef(element,value){if(typeof value?.name==='string')element.dataset.agentName=value.name;const ref=mailRef(value);if(ref){element.dataset.mailInstanceId=ref.mail_instance_id;element.dataset.mailAgentId=String(ref.mail_agent_id);}}
-window.OrreryMobileAgent={forName(name){const rows=(snapshot?.agents||[]).filter(a=>a.name===name);return rows.length===1?{state:rows[0].act_state,running:rows[0].running,workDisplay:typeof rows[0].work_disp==='string'?rows[0].work_disp:'',stale:snapshot.sources.agents.status!=='available'||snapshot.sources.agents.age_seconds===null||snapshot.sources.agents.age_seconds+(performance.now()-receivedAt)/1000>30}:null;}};
+window.OrreryMobileAgent={forName(name){
+ const rows=(snapshot?.agents||[]).filter(a=>a.name===name);
+ if(rows.length!==1)return null;
+ const [a]=rows;
+ return {state:a.act_state,running:a.running,workDisplay:typeof a.work_disp==='string'?a.work_disp:'',
+  readerPhase:a.reader_phase,readerPhaseElapsed:a.reader_phase_elapsed,
+  stale:snapshot.sources.agents.status!=='available'||snapshot.sources.agents.age_seconds===null||
+   snapshot.sources.agents.age_seconds+(performance.now()-receivedAt)/1000>30};
+}};
 window.OrreryMobileIdentity={forName(name){const rows=(snapshot?.agents||[]).filter(a=>a.name===name);return rows.length===1?mailRef(rows[0]):null;},roster(){const source=snapshot?.sources.agents;return source?.status==='available'&&source.age_seconds!==null&&source.age_seconds+(performance.now()-receivedAt)/1000<=30?snapshot.agents:null;}};
 let mailPage=null,mailPositions=[null],mailPosition=0,mailController=null,mailGeneration=0;
 let pair=null,pairController=null,pairGeneration=0,detailController=null,detailGeneration=0;
 const minutesAt=position=>Math.max(15,Math.min(43200,Math.round(Math.exp(Math.log(15)+position/1000*Math.log(43200/15))/15)*15));
 const duration=seconds=>seconds===null?'All history':seconds<3600?'Last '+Math.round(seconds/60)+' min':seconds<=86400?'Last '+(seconds/3600).toLocaleString('en-GB',{maximumFractionDigits:2})+'h':'Last '+(seconds/86400).toLocaleString('en-GB',{maximumFractionDigits:2})+'d';
 window.OrreryMobileWindow={duration};
+/* One explicit roster re-read after a stop, so the send/stop button follows the
+   turn instead of waiting up to a full snapshot interval. */
+window.OrreryMobileAgents={refresh:()=>{clearTimeout(timer);return poll();}};
 const network=new window.OrreryMobileNetwork(null,(a,b)=>openPair(a,b),openGraphAgent);
 window.OrreryMobileGraph={
  agents:()=>snapshot?.agents||[],
@@ -50,7 +61,7 @@ let graphFullscreen=null;
 const time=ts=>typeof ts==='number'?new Date(ts*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'Unknown';
 function face(a,initialLength=2){
  const wrap=node('span','face'),img=node('img');img.src=window.AGENTSTACK_DEMO.portraitURL(a.name);img.alt='';
- img.onerror=()=>{img.remove();wrap.prepend(node('span','initials',a.name.slice(0,initialLength)));};wrap.appendChild(img);
+ img.onerror=()=>{img.remove();wrap.prepend(node('span','initials',initialLength===1?a.name.slice(0,1):window.OrreryNetworkNode.initials(a.name)));};wrap.appendChild(img);
  const badge=providerMark(a);if(badge)wrap.appendChild(badge);
  return wrap;
 }
@@ -64,11 +75,121 @@ function readerProfile(name,recordedModel=''){
  const a=rows[0],profile={name:a.name,model:a.model||'',provider:a.provider||'',locality:a.locality};
  if(recordedModel){
   profile.model=recordedModel;
-  if(profile.locality!=='local'&&profile.provider!=='local')profile.provider=/^deepseek[- /]/i.test(recordedModel)?'deepseek':'';
+  if(profile.locality!=='local'&&profile.provider!=='local'&&profile.provider!=='opencode-go')
+    profile.provider=/^deepseek[- /]/i.test(recordedModel)?'deepseek':'';
  }
  return profile;
 }
-window.OrreryMobileProfile={forName:readerProfile,face(name,model){const e=face(readerProfile(name,model)||{name},1);e.setAttribute('aria-hidden','true');return e;}};
+const PERMISSION_MODES={off:'Off',view:'View',control:'Control'};
+const PERMISSION_SOURCES={launch:'ORRERY launch selection',relay:'Current screen relay'};
+const PERMISSION_UNVERIFIED='Current permission could not be verified.';
+function paintPermissions(box){
+ const rows=(snapshot?.agents||[]).filter(a=>a.name===box.dataset.agent),a=rows.length===1?rows[0]:{};
+ const marks=[];
+ if(a.running===true){
+  const computer=Object.hasOwn(PERMISSION_MODES,a.computer_use)?a.computer_use:null;
+  const browser=typeof a.browser_use==='boolean'?a.browser_use?'on':'off':null;
+  marks.push(['computer',computer||'unknown',PERMISSION_MODES[computer]||'Unknown',
+    computer?PERMISSION_SOURCES[a.computer_use_source]:a.computer_use_reason||PERMISSION_UNVERIFIED]);
+  marks.push(['browser',browser||'unknown',browser==='on'?'On':browser==='off'?'Off':'Unknown',
+    browser?PERMISSION_SOURCES[a.browser_use_source]:a.browser_use_reason||PERMISSION_UNVERIFIED]);
+ }
+ const signature=JSON.stringify(marks);if(box.dataset.signature===signature)return;box.dataset.signature=signature;
+ const labelFor=kind=>kind==='computer'?'Computer use':'Browser use';
+ const permissionMark=([kind,state,value,reason])=>{
+  const label=labelFor(kind)+': '+value+(reason?'. '+reason:'');
+  const mark=node('span','reader-permission');mark.dataset.kind=kind;mark.dataset.state=state==='control'?'on':state;
+  mark.setAttribute('role','img');mark.title=label;mark.setAttribute('aria-label',label);
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),use=document.createElementNS('http://www.w3.org/2000/svg','use');
+  svg.setAttribute('class','mobile-icon');svg.setAttribute('aria-hidden','true');use.setAttribute('href','#icon-launch-'+kind);svg.append(use);mark.append(svg);
+  return mark;
+ };
+ const elements=marks.filter(mark=>mark[1]!=='unknown').map(permissionMark);
+ const unresolved=marks.filter(mark=>mark[1]==='unknown');
+ if(box.sessionControl){
+  const entry=box.sessionControl;
+  const icons=marks.length?marks.map(permissionMark):[permissionMark(['computer','unknown','Unknown',''])];
+  for(const mark of icons)mark.setAttribute('aria-hidden','true');
+  entry.replaceChildren(...icons);
+  if(unresolved.length)entry.append(node('span','reader-permission-unknown','Unknown'));
+  if(entry.parentNode!==box)box.replaceChildren(entry);
+  box.hidden=false;
+  return;
+ }
+ if(unresolved.length){
+  const details=node('details','reader-permission-details'),summary=node('summary','reader-permission-summary');
+  const icons=unresolved.map(permissionMark);
+  summary.setAttribute('aria-label',icons.map(mark=>mark.title).join('. '));
+  for(const icon of icons)icon.setAttribute('aria-hidden','true');
+  summary.append(...icons,node('span','reader-permission-unknown','Unknown'));
+  const reasons=node('div','reader-permission-reasons');
+  if(unresolved.length===2&&unresolved[0][3]===unresolved[1][3]){
+   reasons.textContent=unresolved[0][3];
+  }else{
+   for(const [kind,,,reason] of unresolved)reasons.append(node('div','',labelFor(kind)+': '+reason));
+  }
+  details.append(summary,reasons);elements.push(details);
+ }
+ box.replaceChildren(...elements);
+ box.hidden=!marks.length;
+}
+// The words the desktop's agent card prints for Browser use.
+const BROWSER_LABELS={off:'Off',temporary:'Temporary Chrome',personal:'My Chrome'};
+// The same harness names the desktop card uses, so the phone adds no vocabulary.
+const HARNESS_LABELS={claude:'Claude Code',codex:'Codex CLI',antigravity:'Antigravity',dsh:'dsh',hermes:'Hermes'};
+// The bar's summary is one pressable line: model name, harness, effort steps.
+// Everything else (raw id, context, permissions) lives behind the press.
+function paintRuntime(box){
+ const rows=(snapshot?.agents||[]).filter(a=>a.name===box.dataset.agent),a=rows.length===1?rows[0]:{};
+ const display=typeof a.model_display==='string'&&a.model_display?a.model_display:(typeof a.model==='string'?a.model:'');
+ const harness=HARNESS_LABELS[a.harness]||'';
+ const step=Number.isInteger(a.effort_step)&&a.effort_step>=0&&a.effort_step<=5?a.effort_step:null;
+ const effort=typeof a.effort==='string'?a.effort:'';
+ const signature=JSON.stringify([display,harness,step,effort]);
+ box._refreshRuntimeDetail?.();
+ if(box.dataset.signature===signature)return;box.dataset.signature=signature;
+ const parts=[];
+ if(display)parts.push(node('span','reader-model',display));
+ if(harness)parts.push(node('span','reader-harness',harness));
+ if(step!==null){
+  const ticks=node('span','reader-ticks');ticks.setAttribute('role','img');
+  ticks.setAttribute('aria-label','Effort '+effort);
+  for(let i=0;i<5;i++){const bar=node('i');if(i<step)bar.className='on';ticks.append(bar);}
+  parts.push(ticks);
+ }
+ const chev=node('span','reader-chev','⌄');chev.setAttribute('aria-hidden','true');
+ // A harness without a recorded effort shows none; three empty facts hide the line.
+ box.replaceChildren(...parts,chev);
+ box.hidden=!parts.length;
+ // The bar loses its second line entirely when there is nothing to say.
+ const host=box.closest('dialog');if(host)host.toggleAttribute('data-runtime',Boolean(parts.length));
+ if(parts.length)box.setAttribute('aria-label','Agent details. '+[display,harness,effort].filter(Boolean).join('. '));
+ else box.setAttribute('aria-label','Agent details');
+}
+function contextRemaining(agent){
+ const used=agent.ctx_used;
+ return agent.running&&OrreryMobileIdentity.roster()&&Number.isFinite(used)&&used>=0&&used<=100
+  ? Math.round(100-used) : null;
+}
+function contextMeter(agent){
+ const remaining=contextRemaining(agent);
+ if(remaining===null)return null;
+ const meter=node('span','agent-context-meter');
+ meter.setAttribute('role','meter');
+ meter.setAttribute('aria-label','Context remaining');
+ meter.setAttribute('aria-valuenow',remaining);
+ meter.title='Context remaining: '+remaining+'%';
+ const fill=node('span');
+ fill.style.width=remaining+'%';
+ if(remaining<20)meter.classList.add('is-low');
+ else if(remaining<50)meter.classList.add('is-warm');
+ meter.append(fill);
+ return meter;
+}
+window.OrreryMobileProfile={forName:readerProfile,paintPermissions,paintRuntime,contextMeter,contextRemaining,
+ harness:value=>HARNESS_LABELS[value]||'',browser:value=>BROWSER_LABELS[value]||'',
+ agent:name=>{const rows=(snapshot?.agents||[]).filter(a=>a.name===name);return rows.length===1?rows[0]:null;},
+ refreshPermissions:poll,face(name,model){const e=face(readerProfile(name,model)||{name},1);e.setAttribute('aria-hidden','true');return e;}};
 function person(name){const a=snapshot.agents.find(x=>x.name===name)||{name,provider:'',model:'',locality:null};const e=node('div','person');e.append(face(a),node('span','name',name));return e;}
 function syncView(){
  const graphPanel=$('#graph-panel'),wasHidden=graphPanel.hidden;
@@ -227,7 +348,7 @@ function renderGraphCounts(data,observed,fresh){
   group.details.classList.toggle('has-attention',attention.length>0);
   group.trigger.title=label+': '+(observed?(fresh?'':'last known ')+active.length+note:'unavailable');
   group.trigger.setAttribute('aria-label',group.trigger.title);
-  const signature=JSON.stringify([observed,agents.map(a=>[a.name,a.provider,a.model,a.locality,a.act_state])]);
+  const signature=JSON.stringify([observed,agents.map(a=>[a.name,a.provider,a.model,a.locality,a.act_state,contextRemaining(a)])]);
   if(group.signature===signature)continue;
   group.signature=signature;
   const focus=group.menu.contains(document.activeElement)?document.activeElement.dataset.name:'';
@@ -236,6 +357,11 @@ function renderGraphCounts(data,observed,fresh){
    const button=node('button','graph-status-agent');button.type='button';button.dataset.name=a.name;
    const portrait=face(a);portrait.setAttribute('aria-hidden','true');
    button.append(portrait,node('span','graph-status-name',a.name));
+   const meter=contextMeter(a);
+   if(meter){
+    button.setAttribute('aria-description',meter.title);
+    button.append(meter);
+   }
    if(needsReview(a)){
     button.title=attentionReasons[a.act_state];
     button.setAttribute('aria-label',a.name+' · '+button.title);
@@ -258,6 +384,7 @@ function render(data){
  if(snapshot?.timeline.scope&&snapshot.timeline.scope!==data.timeline.scope){clearDetail();clearPair();resetMail();}
  snapshot=data;receivedAt=performance.now();
  window.OrreryMobileTerminal?.restore?.();
+ window.OrreryMobileTerminal?.refreshAgent?.();
  // The displayed roster is the projection's graph.nodes + agents union.
  // Mail success cannot establish an empty roster or agent status counts.
  const rosterSources=[data.sources.agents,data.sources.graph],mail=data.sources.mail;
@@ -305,7 +432,9 @@ function render(data){
  window.OrreryMobileWorkspace?.refresh();
  window.OrreryMobileConversation?.refreshProfiles?.();
  window.OrreryMobileConversation?.refreshActivity?.();
- $('#snapshot-note').textContent='Snapshot observed '+time(data.observed_at)+'. Account usage unavailable. Context arcs are separate.';
+ for(const box of document.querySelectorAll('.reader-permissions[data-agent]'))paintPermissions(box);
+ for(const box of document.querySelectorAll('.reader-summary[data-agent]'))paintRuntime(box);
+ $('#snapshot-note').textContent='Snapshot observed '+time(data.observed_at)+'. Graph arcs show agent context remaining.';
 }
 function syncFilters(){
  document.querySelectorAll('[data-kind]').forEach(b=>{
@@ -320,6 +449,14 @@ function markStale(message){
   for(const source of Object.values(retained.sources)){
    if(source.status!=='unavailable')source.status='stale';
    if(source.age_seconds!==null)source.age_seconds+=elapsed;
+  }
+  // The relay keeps measurement times private, so a retained snapshot cannot
+  // establish whether its decode readings are still fresh.
+  for(const agent of retained.agents){
+   delete agent.decode_tps;
+   delete agent.decode_avg_tps;
+   delete agent.decode_active;
+   delete agent.decode_estimated;
   }
   render(retained);
  }
@@ -410,7 +547,9 @@ window.OrrerySpawnControls?.mountScrubber(range, {
 function choosePeriod(all){
  clearDetail();clearPair();resetMail();
  const minutes=minutesAt(Number(range.value));
- desiredWindow=all?'all':minutes===1440?'day':'m'+minutes;
+ const nextWindow=all?'all':minutes===1440?'day':'m'+minutes;
+ if(nextWindow!==desiredWindow)network.comets.pause();
+ desiredWindow=nextWindow;
  range.disabled=all;$('#all-history').setAttribute('aria-pressed',String(all));
  periodLabel(duration(all?null:minutes*60));
  range.setAttribute('aria-valuetext',duration(minutes*60));
@@ -422,7 +561,7 @@ $('#all-history').onclick=()=>choosePeriod(desiredWindow!=='all');
 document.addEventListener('visibilitychange',()=>{
  clearTimeout(timer);if(document.hidden){clearDetail();clearPair();cancelMail();active?.abort();network.pause();}else{poll();network.run();}
 });
-window.addEventListener('pagehide',()=>{clearDetail();clearPair();cancelMail();active?.abort();});
+window.addEventListener('pagehide',()=>{clearDetail();clearPair();cancelMail();active?.abort();network.pause();});
 
 function mailButton(event,period,stamp=null){
  const route=node('button','mail-route'+(stamp?' activity-mail':''));route.type='button';route.dataset.event=event.key;
@@ -639,39 +778,61 @@ poll();
 (()=>{'use strict';
 const pane=window.OrreryMobilePane;
 if(window.location?.pathname==='/reader-pane'&&!pane)return;
+const standaloneViewport=!pane&&window.navigator?.standalone===true&&window.visualViewport;
+const READER_VIEWPORT_MAX_FRAMES=30;
 const q=s=>document.querySelector(s),make=(t,c,txt)=>{const e=document.createElement(t);if(c)e.className=c;if(txt!==undefined)e.textContent=txt;return e;};
 const sheet=q('#terminal-sheet'),contract='orrery-mobile-pane-v1';
 let capability=null,enabled=false,phase='loading',name='',choices=[],choice=null,target=null,text='',output='',preview=null,previewOK=false,message='';
 let selector=null,history=false,tab='terminal',composer=false,backEntry=false,backClosing=false,inputObserver=null;
+let readerWidth=0,readerRestHeight=0;
+let readerViewportFrame=0,readerViewportFramesLeft=0,readerBounds=null;
 const conversation=()=>window.OrreryMobileConversation;
 const readerMotion=window.OrreryReaderSendMotion;
 const sendFeedback=readerMotion?.createSendFeedback();
+const sessionControls=window.OrreryMobileSessionControls?.create(request);
 const busy=()=>['sending','preparing'].includes(phase);
+const canReview=()=>phase==='editing'||phase==='refused';
 const fresh=()=>capability?.api===34;
+const hasPanePicker=()=>!fresh()&&choices.length>1;
 const ref=value=>value&&/^[a-f0-9]{32}$/.test(value.mail_instance_id)&&Number.isSafeInteger(value.mail_agent_id)&&value.mail_agent_id>0?{mail_instance_id:value.mail_instance_id,mail_agent_id:value.mail_agent_id}:null;
 const rowRef=row=>ref({mail_instance_id:row.dataset.mailInstanceId,mail_agent_id:Number(row.dataset.mailAgentId)});
 const sameTarget=value=>!fresh()||!!ref(value)&&!!selector&&value.mail_instance_id===selector.mail_instance_id&&value.mail_agent_id===selector.mail_agent_id;
 let generation=0,previewController=null,operationController=null,pollTimer=0,expiryTimer=0,receiptTimer=0,failures=0,prepared=null,receipt=null,previousFocus=null,afterClose=null;
+let keyBusy='',keyOperation=0,stopBusy=false;
+/* The same roster signal the cockpit uses: a verified, fresh observation of a
+   running turn. A stale snapshot never turns the send button into a stop. */
+function agentWorking(){
+ const a=window.OrreryMobileAgent?.forName(name);
+ return !!a&&a.running===true&&a.state==='work'&&!a.stale;
+}
 let replyReference=null,preparedReference=null;
-const referenceTarget=()=>target?JSON.stringify([name,capability?.epoch,target.choice,target.revision,selector?.mail_instance_id,selector?.mail_agent_id]):'';
+const referenceTarget=()=>target?JSON.stringify([name,target.epoch,target.choice,target.revision,selector?.mail_instance_id,selector?.mail_agent_id]):'';
 const referenceCurrent=value=>!value||value.target===referenceTarget()&&value.value.isCurrent();
 const referenceError=()=>replyReference&&!referenceCurrent(replyReference)?'Target or conversation changed. Remove this reference and select again.':'';
-function addReference(value){
+const documentDraft=()=>replyReference?.value.kind==='document';
+function addReference(value,beforeFocus){
  if(phase!=='editing'||!previewOK||!target||value.agent!==name||!value.isCurrent())return false;
- replyReference={value:{...value,text:value.text.replace(/\s+/gu,' ').trim()},target:referenceTarget()};
- render();window.OrreryReaderReplyMotion?.confirmReference?.(sheet.querySelector('.reader-reference-card'));
- q('#terminal-text')?.focus({preventScroll:true});return true;
+ const documents=window.OrreryConversationDocument;
+ const quote=value.kind==='document'?documents.formatQuote(value,draftText()):null;
+ if(value.kind==='document'&&!quote){value.onError?.('The file path, heading or reply leaves no room for a quote.');return false;}
+ beforeFocus?.();
+ const {onError,...reference}=value;
+ replyReference={value:quote?{...reference,text:quote.text,shortened:quote.shortened}:reference,target:referenceTarget()};
+ render({restoreFocus:false});window.OrreryReaderReplyMotion?.confirmReference?.(sheet.querySelector('.reader-reference-card'));
+ const field=q('#terminal-text');
+ field?.focus({preventScroll:true});field?.setSelectionRange(field.value.length,field.value.length);
+ return true;
 }
 function refreshReference(){
  if(replyReference&&phase==='review'&&!referenceCurrent(preparedReference)){cancelIntent();phase='editing';message='';render();return;}
  q('#terminal-input-error')?.refresh?.();
- const review=q('#terminal-review');if(review&&replyReference)review.disabled=phase!=='editing'||!previewOK||!!attachmentController||!inputValid();
+ const review=q('#terminal-review');if(review&&replyReference)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;
 }
 const MAX_ATTACHMENTS=10;
 const imageTypes=['image/jpeg','image/png','image/webp'], imageExtensions=['jpg','jpeg','png','webp'];
-const fileFormats=['pdf','txt','md','csv','json'];
+const fileLimit=50;
 let attachmentAccess={image:false,file:false},attachmentProbe='',attachmentController=null,attachmentProbeController=null,attachments=[],pendingAttachmentSelection=null;
-let paused=false,checkingView=false,resumeController=null,reviewUntil=0,startupReady=false;
+let paused=false,checkingView=false,reviewUntil=0,startupReady=false;
 const viewKey='orrery-mobile-view-v1';
 function savedView(){try{const v=JSON.parse(window.sessionStorage.getItem(viewKey));return v&&(Object.keys(v).length===2||Object.keys(v).length===4&&ref(v))&&Object.keys(v).every(k=>['agent','tab','mail_instance_id','mail_agent_id'].includes(k))&&/^[A-Za-z][A-Za-z0-9_-]{0,95}$/.test(v.agent)&&['conversation','terminal'].includes(v.tab)?v:null;}catch(_){return null;}}
 let restoreView=pane?null:savedView();
@@ -698,7 +859,7 @@ function restoreSavedView(){
  const view=restoreView;restoreView=null;open(view.agent,identity,view.tab);
 }
 const action=(label,cls,fn)=>{const b=make('button','terminal-button '+cls,label);b.type='button';b.onclick=fn;return b;};
-async function request(operation,payload,controller,timeout=3000){
+async function request(operation,payload,controller,timeout=8000){
  const timer=setTimeout(()=>controller.abort(),timeout);
  try{
   const response=await fetch('/view/terminal'+(operation?'/'+operation:''),{method:operation?'POST':'GET',
@@ -706,9 +867,22 @@ async function request(operation,payload,controller,timeout=3000){
    credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});
   const raw=await response.text();if(new TextEncoder().encode(raw).length>16384)throw Error('unavailable');
   const value=JSON.parse(raw);
-  if(!response.ok||value.contract!==contract||operation&&value.epoch!==capability.epoch)throw Error((operation==='image'&&/^image_[a-z_]+$/.test(value.error)||operation==='file'&&/^file_[a-z_]+$/.test(value.error))?value.error:'unavailable');
+  if(!response.ok||value.contract!==contract||operation&&value.epoch!==payload.epoch)throw Error((operation==='image'&&/^image_[a-z_]+$/.test(value.error)||operation==='file'&&/^file_[a-z_]+$/.test(value.error))?value.error:'unavailable');
   return value;
  }finally{clearTimeout(timer);}
+}
+async function readCapability(controller){
+ const value=await request('',null,controller);
+ if(!((value.api===31&&value.supported==='legacy-managed-pane')||(value.api===34&&value.supported==='fresh-managed-pane'))||
+    value.enabled!==true||value.ack!=='tmux-command-accepted'||typeof value.epoch!=='string'||!value.epoch)throw Error('unavailable');
+ return Object.freeze({...value});
+}
+async function readTargets(controller){
+ if(fresh()&&!selector)throw Error('unavailable');
+ const data=await request('targets',{epoch:capability.epoch,name,...(fresh()?selector:{})},controller);
+ if(!Array.isArray(data.targets)||data.targets.length>128||
+    data.targets.some(t=>t.name!==name||!sameTarget(t)||typeof t.choice!=='string'||typeof t.pane_label!=='string'))throw Error('unavailable');
+ return data;
 }
 function cancelIntent(){
  preparedReference=null;
@@ -719,8 +893,8 @@ function cancelIntent(){
  // Best effort cancellation never retries commit, and keeps no text or preview.
  request('cancel',{epoch:old.epoch,intent:old.intent},controller,2000).catch(()=>{});
 }
-function stop(){clearTimeout(pollTimer);pollTimer=0;previewController?.abort();previewController=null;operationController?.abort();operationController=null;resumeController?.abort();resumeController=null;attachmentController?.abort();attachmentController=null;attachmentProbeController?.abort();attachmentProbeController=null;attachmentAccess={image:false,file:false};attachmentProbe='';pendingAttachmentSelection=null;clearAttachments();paused=false;checkingView=false;generation++;}
-function clear(){window.OrreryMobilePush?.close();sendFeedback?.reset();replyReference=preparedReference=null;inputObserver?.disconnect();inputObserver=null;readerSwipe=null;composer=false;stop();cancelIntent();conversation()?.unmount();tab='terminal';name='';selector=null;choices=[];choice=null;target=null;text='';output='';preview=null;previewOK=false;message='';phase='loading';failures=0;sheet.replaceChildren();}
+function stop(){keyOperation++;keyBusy='';clearTimeout(pollTimer);pollTimer=0;previewController?.abort();previewController=null;operationController?.abort();operationController=null;attachmentController?.abort();attachmentController=null;attachmentProbeController?.abort();attachmentProbeController=null;attachmentAccess={image:false,file:false};attachmentProbe='';pendingAttachmentSelection=null;clearAttachments();paused=false;checkingView=false;generation++;}
+function clear(){keyOperation++;keyBusy='';sessionControls?.close(true);window.OrreryMobilePush?.close();sendFeedback?.reset();replyReference=preparedReference=null;inputObserver?.disconnect();inputObserver=null;readerSwipe=null;composer=false;stop();cancelIntent();conversation()?.unmount();tab='terminal';name='';selector=null;choices=[];choice=null;target=null;text='';output='';preview=null;previewOK=false;message='';phase='loading';failures=0;closeDetailAtRest=null;closeAnyOpenDetail();sheet.replaceChildren();}
 function close(fromBack=false,keepView=false){
  if(pane&&fromBack!==true){pane.close();return;}
  if(!keepView){restoreView=null;forgetView();}
@@ -767,7 +941,7 @@ async function open(n,identity=null,initialTab=null,onClose=null){
  // Keep the entry route while navigating to another agent within this sheet.
  if(opening){previousFocus=document.activeElement;afterClose=onClose;}
  clear();name=n;selector=ref(identity);window.scrollTo({top:0,behavior:'instant'});
- if(opening)sheet.showModal();
+ if(opening){readerViewportFramesLeft=READER_VIEWPORT_MAX_FRAMES;sheet.showModal();}
  // Consume only after the Reader accepts the target, before adding its Back
  // entry so Back cannot resurrect the same notification link.
  if(window.location?.hash==='#notify='+n)window.history.replaceState(window.history.state,'',window.location.pathname+window.location.search);
@@ -782,10 +956,12 @@ async function list(){
  stop();cancelIntent();choices=[];choice=null;target=null;text='';output='';preview=null;previewOK=false;phase='loading';message='';render();
  const g=generation,controller=new AbortController();operationController=controller;
  try{
-  if(fresh()&&!selector)throw Error('unavailable');
-  const data=await request('targets',{epoch:capability.epoch,name,...(fresh()?selector:{})},controller);
+  const next=await readCapability(controller);
   if(g!==generation||document.hidden||!sheet.open)return;
-  if(!Array.isArray(data.targets)||data.targets.length>128||data.targets.some(t=>t.name!==name||!sameTarget(t)||typeof t.choice!=='string'||typeof t.pane_label!=='string'))throw Error('unavailable');
+  capability=next;
+  const data=await readTargets(controller);
+  if(g!==generation||document.hidden||!sheet.open)return;
+  if(fresh()&&data.targets.length>1)throw Error('unavailable');
   choices=data.targets;message=data.truncated?'Some panes are omitted. Refresh to see available choices.':'';
   if(choices.length===1){choose(choices[0]);return;}
   phase=choices.length?'choose':'unavailable';render();
@@ -892,18 +1068,20 @@ function refreshOutput(){
   }
  }
  const shown=pre?pre._preview:null,reading=pre&&pre._scrollView&&!pre._scrollView.following;
- const pending=previewOK&&shown&&shown.text!==output;
- const stream=q('.terminal-stream');if(stream)stream.textContent=previewOK?(pending?'New output · paused':reading?'Reading earlier output':'Updating every 3s'):'Preview unavailable';
+ const pending=previewOK&&shown&&shown.text!==output,delayed=failures>0&&!!preview;
+ const stream=q('.terminal-stream');if(stream)stream.textContent=delayed?'Preview delayed':previewOK?(pending?'New output · paused':reading?'Reading earlier output':'Updating every 3s'):'Waiting for preview';
  const age=q('.terminal-age');if(age)age.textContent=shown?'Shown '+new Date(shown.observed_at*1000).toLocaleTimeString('en-GB'):'';
  const limits=shown||preview;
  const note=q('.terminal-preview-note');if(note)note.textContent=[shown?.truncated?'Tail shortened to fit the snapshot limits.':'',shown?.controls_removed?'Control sequences removed.':'',pending?'Scroll to bottom to show the latest tail. Output between snapshots ('+(limits?.max_lines||120)+' lines / '+((limits?.max_bytes||12288)/1024)+' KiB) may be missing.':''].filter(Boolean).join(' ');
- const terminalState=q('.reader-terminal-state');if(terminalState)terminalState.textContent=previewOK?(pending?'New output · paused':reading?'Reading earlier output':''):'';
- const terminalMeta=q('.reader-terminal-meta');if(terminalMeta)terminalMeta.textContent=limits?'Latest '+(limits.max_lines||120)+' lines · up to '+((limits.max_bytes||12288)/1024)+' KiB · every 3s'+(shown?' · '+age.textContent:''):'Waiting for a verified terminal snapshot.';
- const dot=q('.reader-state');if(tab==='terminal'&&dot){dot.dataset.state=previewOK?'work':'unknown';dot.title=previewOK?'Terminal updating every 3s':'Terminal preview unavailable';dot.setAttribute('aria-label',dot.title);}
- const review=q('#terminal-review');if(review)review.disabled=phase!=='editing'||!previewOK||!!attachmentController||!inputValid();
+ const terminalState=q('.reader-terminal-state');if(terminalState)terminalState.textContent=delayed?'Preview delayed':previewOK?(pending?'New output · paused':reading?'Reading earlier output':''):'';
+ const terminalMeta=q('.reader-terminal-meta');if(terminalMeta)terminalMeta.textContent=limits?'Latest '+(limits.max_lines||120)+' lines · up to '+((limits.max_bytes||12288)/1024)+' KiB'+(delayed?'':' · every 3s')+(shown?' · '+age.textContent:''):'Waiting for a verified terminal snapshot.';
+ const dot=q('.reader-state');if(tab==='terminal'&&dot){dot.dataset.state=previewOK&&!delayed?'work':'unknown';dot.title=delayed?'Terminal preview delayed':previewOK?'Terminal updating every 3s':'Waiting for terminal preview';dot.setAttribute('aria-label',dot.title);}
+ const review=q('#terminal-review');if(review)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;
+ refreshQuestion();
+ const confirm=q('.terminal-confirm');if(confirm)confirm.disabled=!previewOK;
  refreshReference();
  refreshAttachmentControls();
- const status=q('.terminal-message');if(status)status.textContent=message;
+ const status=q('.terminal-message');if(status)status.textContent=message||(!previewOK&&failures&&choice?'Preview unavailable. Reconnecting…':'');
  // Metadata below the terminal can reflow after following was sampled above.
  // Account for that layout without treating a later scroll as a resize clamp.
  if(pre?._scrollView){
@@ -915,30 +1093,80 @@ function refreshOutput(){
    pre._scrollView={...view,width,height,clamped};
   }
  }
+ refreshKeys();
+ q('.reader-input-bar')?.refreshPrimary?.();
 }
-async function poll(){
- if(!sheet.open||document.hidden||!choice||previewController)return;
- const g=generation,c=choice,controller=new AbortController();previewController=controller;
+function schedulePoll(reconnect=false){
+ clearTimeout(pollTimer);
+ if(sheet.open&&!document.hidden&&choice)pollTimer=setTimeout(()=>poll(reconnect),3000*2**Math.min(3,Math.max(0,failures-2)));
+}
+async function poll(reconnect=false){
+ if(!sheet.open||document.hidden||!choice||previewController||busy())return;
+ if(reconnect&&attachmentController){schedulePoll(true);return;}
+ const g=generation,controller=new AbortController();previewController=controller;
+ const current=()=>g===generation&&previewController===controller&&sheet.open&&!document.hidden;
+ let c=choice;
  try{
+  const referenceProof=referenceTarget();
+  if(reconnect){
+   previewOK=false;checkingView=true;refreshOutput();
+   const next=await readCapability(controller);
+   if(!current())return;
+   if(next.api!==capability.api){invalidate('Terminal connection changed. Refresh panes to review input.');return;}
+   capability=next;
+   // A relay restart can retire a choice even when Cockpit's epoch is stable.
+   // A label only locates a candidate. Its full revision must still match.
+   const {targets}=await readTargets(controller);
+   if(!current())return;
+   const candidates=targets.filter(t=>t.pane_label===c.pane_label);
+   if(candidates.length!==1||fresh()&&targets.length!==1){invalidate('Pane changed. Refresh panes and review again.');return;}
+   const hadPicker=hasPanePicker();
+   choices=targets;choice=c=candidates[0];
+   if(hadPicker!==hasPanePicker()){
+    if(history)q('.reader-input-bar')?.refreshDestination();
+    else render();
+   }
+  }
   const data=await request('preview',{epoch:capability.epoch,choice:c.choice},controller);
-  if(g!==generation||previewController!==controller||document.hidden||!sheet.open||choice!==c)return;
+  if(!current())return;
   if(data.target?.choice!==c.choice||data.target?.name!==name||!sameTarget(data.target)||typeof data.target?.revision!=='string'||typeof data.text!=='string'||new TextEncoder().encode(data.text).length>12288)throw Error('unavailable');
   if(target&&data.target.revision!==target.revision){invalidate('Pane changed. Refresh panes and review again.');return;}
-  target=Object.freeze({...data.target});preview=data;output=data.text;previewOK=true;checkingView=false;failures=0;
-  if(!['preparing','review','sending','accepted','unknown'].includes(phase))message='';
+  let reviewLost=false;
+  if(reconnect&&phase==='review'){
+   const opened=prepared;
+   let valid=false;
+   // The relay can lose the intent's scope without changing Cockpit's epoch.
+   // Only its read-only status can carry the old review across this recheck.
+   if(opened.epoch===data.epoch){
+    try{
+     const result=await request('status',{epoch:opened.epoch,intent:opened.intent},controller,3000);
+     valid=result.state==='prepared'&&result.intent===opened.intent&&result.target?.choice===opened.target.choice&&
+       result.target?.revision===data.target.revision&&sameTarget(result.target);
+    }catch(_){}
+    if(!current())return;
+   }
+   reviewLost=prepared===opened&&!valid;
+  }
+  target=Object.freeze({...data.target,epoch:data.epoch});preview=data;output=data.text;previewOK=true;checkingView=false;failures=0;
+  if(replyReference?.target===referenceProof)replyReference.target=referenceTarget();
+  if(reviewLost){
+   cancelIntent();phase='editing';message='Terminal reconnected. Review input again.';render();
+  }else if(!['preparing','review','sending','accepted','unknown'].includes(phase))message='';
   refreshOutput();
   probeAttachments().then(flushAttachmentSelection);
  }catch(_){
-  if(g!==generation||previewController!==controller||!sheet.open||document.hidden)return;
-  failures++;previewOK=false;output='';preview=null;
-  if(phase==='review'){cancelIntent();phase='editing';message='Preview unavailable. Review again after a fresh update.';render();}
-  else{message='Preview unavailable. Refresh panes if the target changed.';refreshOutput();}
+  if(!current())return;
+  failures++;
+  // Prepare and commit still verify the exact target on the server.
+  // Keep the last verified pane and draft usable across one missed preview.
+  if(failures>=2){previewOK=false;checkingView=true;}
+  refreshOutput();
  }finally{
-  if(g===generation&&previewController===controller){previewController=null;if(sheet.open&&!document.hidden&&choice)pollTimer=setTimeout(poll,failures?Math.min(24000,3000*2**failures):3000);}
+  if(g===generation&&previewController===controller){previewController=null;schedulePoll(failures>0&&(reconnect||failures>=2));}
  }
 }
 function invalidate(reason){
- if(receipt&&['sending','unknown'].includes(phase)){previewOK=false;message=reason+' Receipt retained; check its status before writing again.';refreshOutput();return;}
+ if(receipt&&['sending','unknown'].includes(phase)){previewOK=false;message='Pane could not be verified. Check receipt before writing again.';refreshOutput();return;}
  stop();cancelIntent();text='';output='';preview=null;previewOK=false;target=null;phase='changed';message=reason;render();
 }
 function inputError(value){
@@ -950,15 +1178,99 @@ function inputError(value){
 function validText(value){return typeof value==='string'&&value.trim()&&!inputError(value);}
 function clearAttachments(){for(const attachment of attachments)if(attachment.url)URL.revokeObjectURL(attachment.url);attachments=[];}
 const draftText=()=>[text.replace(/[\r\n]+$/u,''),...attachments.map(attachment=>attachment.marker)].filter(Boolean).join(' ');
-const inputText=()=>{
- if(!replyReference)return draftText();
+const inputText=(draft=draftText(),room=draft)=>{
+ if(!replyReference)return draft;
  const r=replyReference.value;
- return 'Reference: '+r.agent+' · '+r.role+' · '+r.ts+' | Recorded message: '+r.eventId+' | Quote: '+JSON.stringify(r.text)+' | Reply: '+draftText();
+ if(documentDraft()){
+  const quote=window.OrreryConversationDocument.formatQuote(r,room);
+  return quote?quote.prefix+draft:'';
+ }
+ const heading=r.agent+' · '+r.role+(r.ts?' · '+r.ts:'');
+ return 'Reference: '+heading+' | Recorded message: '+r.eventId+' | Quote: '+JSON.stringify(r.text)+' | Reply: '+draft;
 };
-const inputValid=()=>validText(draftText())&&validText(inputText())&&referenceCurrent(replyReference);
+const otherChoice=question=>question?.mode==='other'?0:question?.choices.find(choice=>choice.other)?.id;
+const inputValid=()=>preview?.question
+ ?preview.question.draft_empty&&otherChoice(preview.question)!==undefined&&!attachments.length&&!replyReference&&validText(text)
+ :validText(draftText())&&validText(inputText())&&referenceCurrent(replyReference);
+
+let questionSelection={token:null,choices:new Set()};
+let approvalTell=false;
+function refreshApproval(host,approval){
+ const signature=JSON.stringify([approval.state,approval.token,approval.message,phase]);
+ if(host.dataset.approval===signature)return;
+ delete host.dataset.question;
+ host.dataset.approval=signature;host.classList.add('reader-question-approval');host.replaceChildren();host.hidden=!canReview();
+ if(host.hidden)return;
+ host.append(make('strong','',approval.state==='terminal'?'Approval needs terminal review':'Approval needed'));
+ if(approval.title)host.append(make('p','reader-question-prompt',approval.title));
+ if(approval.reason)host.append(make('p','reader-approval-reason',approval.reason));
+ if(approval.state==='terminal'){
+  const detail=(approval.message||'').replace(/^Approval needs terminal review\s*[—-]?\s*/,'');
+  if(detail)host.append(make('p','reader-approval-message',detail));
+  if(tab!=='terminal'){
+   const open=action('Open terminal','reader-approval-terminal',()=>{if(enabled)switchTab('terminal');});
+   open.disabled=!enabled;host.append(open);
+  }
+  return;
+ }
+ if(approval.body)host.append(make('pre','reader-approval-command',approval.body));
+ const blocked=!!replyReference||attachments.length;
+ if(blocked)host.append(make('p','reader-approval-message','Remove the reference or attachments to answer here.'));
+ const choices=make('div','reader-question-choices');
+ for(const choice of approval.choices){
+  const button=action(choice.label,'reader-question-choice',()=>{approvalTell=Boolean(choice.tell||choice.other);reviewInput(choice.id,true);});
+  button.dataset.choice=choice.id;button.disabled=blocked;choices.append(button);
+ }
+ host.append(choices);
+}
+function refreshQuestion(){
+ const host=q('.reader-question');if(!host)return;
+ if(previewOK&&preview?.approval){refreshApproval(host,preview.approval);return;}
+ host.dataset.approval='';host.classList.remove('reader-question-approval');
+ const question=previewOK?preview?.question:null;
+ if(question?.token!==questionSelection.token){
+  questionSelection={token:question?.token,choices:new Set((question?.choices||[]).filter(item=>item.checked).map(item=>item.id))};
+ }
+ const signature=JSON.stringify([question?.token,phase,[...questionSelection.choices]]);
+ if(host.dataset.question===signature)return;
+ host.dataset.question=signature;host.replaceChildren();host.hidden=!question||!canReview();
+ if(host.hidden)return;
+ host.append(make('strong','','Waiting for your answer'),make('p','reader-question-prompt',question.body));
+ if(question.mode==='other'){
+  host.append(make('p','',question.draft_empty?'Write your answer in the message field.':'The terminal already contains an answer draft.'));
+  return;
+ }
+ const choices=make('div','reader-question-choices');
+ for(const choice of question.choices){
+  const select=()=>{
+   if(question.multiple){
+    const checked=questionSelection.choices.delete(choice.id);
+    if(!checked)questionSelection.choices.add(choice.id);
+    refreshQuestion();
+    if(!choice.other||checked)q('.reader-question-choice[data-choice="'+choice.id+'"]')?.focus({preventScroll:true});
+    else q('#terminal-text')?.focus({preventScroll:true});
+   }else if(choice.other)q('#terminal-text')?.focus({preventScroll:true});
+   else reviewInput(choice.id);
+  };
+  const button=action(choice.label,'reader-question-choice',select);button.dataset.choice=choice.id;
+  if(choice.description)button.title=choice.description;
+  if(question.multiple)button.setAttribute('aria-pressed',String(questionSelection.choices.has(choice.id)));
+  choices.append(button);
+ }
+ if(question.multiple){
+  const confirm=action('Review choices','reader-question-submit',()=>reviewInput([...questionSelection.choices].sort((a,b)=>a-b)));
+  confirm.disabled=!questionSelection.choices.size||questionSelection.choices.has(otherChoice(question));
+  choices.append(confirm);
+ }
+ host.append(choices);
+}
 function inputErrorNote(){
  const note=make('p','terminal-input-error');note.id='terminal-input-error';note.setAttribute('role','status');
- note.refresh=()=>{note.textContent=referenceError()||inputError(inputText());note.hidden=!note.textContent;};note.refresh();return note;
+ note.refresh=()=>{
+  const value=inputText();
+  note.textContent=referenceError()||(documentDraft()&&!value?'The quote and input do not fit. Shorten or remove the quote.':inputError(value));
+  note.hidden=!note.textContent;
+ };note.refresh();return note;
 }
 function refreshAttachmentControls(){
  const add=q('#terminal-image-add'),panel=add?.closest('.reader-input-bar');
@@ -1010,9 +1322,11 @@ function renderAttachments(panel,removable){
  panel.append(list);
 }
 function attachmentType(file,source){
- const extension=/\.([a-z]+)$/i.exec(file.name)?.[1].toLowerCase();
+ const dot=file.name.lastIndexOf('.');
+ const suffix=dot>0?file.name.slice(dot+1).toLowerCase():'';
+ const extension=/^[a-z0-9]{1,32}$/.test(suffix)?suffix:'';
  if(attachmentAccess.image&&(imageTypes.includes(file.type)||!file.type&&imageExtensions.includes(extension)))return {kind:'image'};
- if(source==='file'&&attachmentAccess.file&&fileFormats.includes(extension))return {kind:'file',format:extension};
+ if(source==='file'&&attachmentAccess.file)return {kind:'file',format:extension};
  return null;
 }
 function flushAttachmentSelection(){
@@ -1039,10 +1353,10 @@ async function uploadAttachments(files,source){
   message='Attach up to '+MAX_ATTACHMENTS+(includesFiles?' items':' images')+' per input.';render();return;
  }
  for(const {file,type} of typed){
-  if(!type){message=source==='file'&&attachmentAccess.file?'Choose a JPEG, PNG, WebP, PDF, TXT, MD, CSV or JSON file.':'Choose a JPEG, PNG or WebP image.';render();return;}
-  const limit=type.kind==='image'?10:5;
-  if(file.size>limit*1024*1024){message=(type.kind==='image'?'Choose an image up to ':'Choose a document up to ')+limit+' MiB.';render();return;}
-  if(type.kind==='file'&&!file.size){message='Choose a document that is not empty.';render();return;}
+  if(!type){message='Choose a JPEG, PNG or WebP image.';render();return;}
+  const limit=type.kind==='image'?10:fileLimit;
+  if(file.size>limit*1024*1024){message=file.name+' exceeds '+limit+' MiB.';render();return;}
+  if(!file.size){message=file.name+' is empty.';render();return;}
  }
  if(phase!=='editing'){cancelIntent();phase='editing';}
  const g=generation,t=target,controller=new AbortController();attachmentController=controller;
@@ -1055,13 +1369,15 @@ async function uploadAttachments(files,source){
    const data=await readAttachment(file,controller.signal);
    if(g!==generation||controller.signal.aborted)return;
    const result=await request(kind,{epoch:capability.epoch,choice:t.choice,revision:t.revision,
-    [kind]:kind==='image'?data:{format:type.format,data}},controller,30000);
+    ...(file.name&&{label:file.name.slice(0,256)}),
+    [kind]:kind==='image'?data:{format:type.format,data}},controller,kind==='image'?30000:90000);
    if(g!==generation||!sheet.open||document.hidden)return;
    if(result.enabled!==true||result.target?.choice!==t.choice||result.target?.revision!==t.revision||
     !sameTarget(result.target)||typeof result.path!=='string'||!result.path.startsWith('/'))throw Error('unavailable');
    const quoted="'"+result.path.replaceAll("'","'\\''")+"'",marker='['+kind+': '+quoted+']';
-   if(!validText([inputText(),marker].filter(Boolean).join(' ')))throw Error(kind+'_text_too_large');
-   attachments.push({kind,marker,label:file.name,url:kind==='image'?URL.createObjectURL(file):null});
+   const draft=[draftText(),marker].filter(Boolean).join(' ');
+   if(!validText(draft)||!validText(inputText(draft)))throw Error(kind+'_text_too_large');
+   attachments.push({kind,marker,label:file.name,file,url:kind==='image'?URL.createObjectURL(file):null});
   }
   message='';
  }catch(error){
@@ -1071,50 +1387,88 @@ async function uploadAttachments(files,source){
     image_too_large:'Choose an image up to 10 MiB.',image_pixels_too_large:'Choose an image up to 24 megapixels.',
     image_format_unsupported:'Choose a static JPEG, PNG or WebP image.',
     image_text_too_large:'The image paths and text exceed 4096 bytes. Shorten the text or remove an image.',
-    file_folder_full:'This workspace already has 50 documents. Remove older files before attaching another.',
-    file_too_large:'Choose a document up to 5 MiB.',file_empty:'Choose a document that is not empty.',
-    file_format_unsupported:'Choose a PDF or UTF-8 TXT, MD, CSV or JSON file.',
+    file_folder_full:'This workspace already has 50 files. Remove older files before attaching another.',
+    file_too_large:'Choose a file up to '+fileLimit+' MiB.',file_empty:'Choose a file that is not empty.',
+    file_format_unsupported:'This Cockpit version cannot save the file. Update Cockpit and try again.',
     file_text_too_large:'The attachment paths and text exceed 4096 bytes. Shorten the text or remove an attachment.',
    };
    const noun=includesFiles?' attachment(s)':' image(s)';
-   const failed=kind==='image'?'Image':'Document';
+   const failed=kind==='image'?'Image':'File';
    message=(attachments.length?attachments.length+noun+' attached. ':'')+(reasons[error.message]||failed+' could not be saved. No input was sent. Choose the file again.');
   }
  }finally{if(g===generation&&attachmentController===controller){attachmentController=null;render();}}
 }
-async function reviewInput(){
- if(phase!=='editing'||attachmentController||!target||!choice||!previewOK||!inputValid())return;
+async function reviewInput(option,fromApproval=false){
+ if(preview?.approval&&!fromApproval)return;
+ if(preview?.approval?.state==='terminal')return;
+ const question=preview?.question||preview?.approval;
+ const requested=Array.isArray(option)?option:[option];
+ const selected=question?.choices.filter(item=>requested.includes(item.id)&&!item.other)||[];
+ if(!canReview()||attachmentController||!target||!choice||!previewOK||(!selected.length&&!question?.choices?.some(item=>item.other)&&!inputValid()))return;
+ if(question&&(attachments.length||replyReference))return;
+ const other=otherChoice(question);
+ let chosen=selected.length?(question.multiple?selected.map(item=>item.id):selected[0].id):other;
+ if(question?.multiple&&other!==0&&!selected.length)chosen=[...new Set([...questionSelection.choices,other])].sort((a,b)=>a-b);
+ const answer=question?{token:question.token,choice:chosen}:null;
+ if(phase==='refused'){cancelIntent();sendFeedback?.reset();}
  composer=false;
  clearTimeout(pollTimer);previewController?.abort();previewController=null;
- const g=generation,t=target,draft=inputText(),reference=replyReference,controller=new AbortController();operationController=controller;phase='preparing';render();
+ const g=generation,t=target,draft=question?(selected.length?selected.map(item=>item.label).join(' · '):preview?.approval?(question.choices.find(item=>item.id===option)?.label||''):text):inputText(),reference=replyReference,controller=new AbortController();operationController=controller;phase='preparing';render();
+ let reconnect=false;
  try{
-  const data=await request('prepare',{epoch:capability.epoch,choice:t.choice,revision:t.revision,text:draft},controller);
+  const data=await request('prepare',{epoch:capability.epoch,choice:t.choice,revision:t.revision,text:draft,
+   ...(answer?{question:answer}:{})},controller);
   if(g!==generation||!sheet.open||document.hidden)return;
   if(data.state!=='prepared'||data.text!==draft||data.expires_in!==30||data.target?.revision!==t.revision||data.target?.choice!==t.choice||data.target?.name!==name||!sameTarget(data.target))throw Error('unavailable');
   if(!referenceCurrent(reference))throw Error('reference_changed');
-  preparedReference=reference;prepared=Object.freeze({...data,target:Object.freeze({...data.target})});reviewUntil=Date.now()+data.expires_in*1000;receipt=null;phase='review';message='';render();
+  preparedReference=reference;prepared=Object.freeze({...data,question:Boolean(answer),target:Object.freeze({...data.target})});reviewUntil=Date.now()+data.expires_in*1000;receipt=null;phase='review';message='';render();
   const identity=prepared;expiryTimer=setTimeout(()=>{if(prepared!==identity||document.hidden)return;cancelIntent();phase='editing';message='Confirmation expired. Review again.';render();},data.expires_in*1000);
- }catch(_){if(g===generation&&sheet.open){prepared=null;phase='editing';message='Could not prepare this input. Refresh the pane and review again.';render();}}
- finally{if(g===generation){operationController=null;if(!document.hidden&&sheet.open)pollTimer=setTimeout(poll,3000);}}
+ }catch(_){if(g===generation&&sheet.open){prepared=null;phase='editing';message='Could not review input. Try again.';reconnect=true;render();}}
+ finally{if(g===generation){operationController=null;if(reconnect)poll(true);else schedulePoll();}}
 }
 async function send(){
  if(phase!=='review'||!prepared||!previewOK)return;
  if(!referenceCurrent(preparedReference)){cancelIntent();phase='editing';message='';render();return;}
  sendFeedback?.begin(q('.reader-send-confirm'));
- const sentText=prepared.text,p={epoch:prepared.epoch,intent:prepared.intent,confirmation:prepared.confirmation,target:prepared.target};
+ const box=q('.terminal-exact')?.getBoundingClientRect();
+ const origin=box&&{top:box.top,right:box.right,width:box.width};
+ const display={text:inputText(text.replace(/[\r\n]+$/u,''),draftText()),attachments:attachments.map(({kind,label,file})=>({kind,label,file}))};
+ const draft={text,reference:replyReference,attachments:attachments.map(({url,...attachment})=>attachment)};
+ const p={epoch:prepared.epoch,intent:prepared.intent,confirmation:prepared.confirmation,target:prepared.target,
+  text:prepared.text,origin,at:Date.now(),display,draft,pending:null,question:prepared.question,
+  approvalTell:approvalTell&&Boolean(prepared.question)};
  prepared=null;preparedReference=replyReference=null;receipt=p;text='';clearAttachments();clearTimeout(expiryTimer);clearTimeout(pollTimer);previewController?.abort();previewController=null;
  const g=generation,controller=new AbortController();operationController=controller;phase='sending';message='';render();
+ if(history&&tab==='conversation'&&!p.question)p.pending=conversation()?.beginPending(p.text,origin,p.display);
  try{
   const result=await request('commit',{epoch:p.epoch,intent:p.intent,confirmation:p.confirmation},controller,7000);
   if(g!==generation||!sheet.open||document.hidden)return;
   if(result.intent!==p.intent||result.target?.revision!==p.target.revision||!sameTarget(result.target))throw Error('unavailable');
   phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
-  // Local display only, until the same words appear in the verified record.
-  if(phase==='accepted'&&history){tab='conversation';composer=false;conversation()?.addPending(sentText);}
-  if(phase==='accepted')scheduleReceiptDismissal();
-  render();
- }catch(_){if(g===generation&&sheet.open){phase='unknown';render();}}
+  showSendReceipt(p);
+ }catch(_){if(g===generation&&sheet.open){phase='unknown';showSendReceipt(p);}}
  finally{if(g===generation){operationController=null;if(!document.hidden&&sheet.open)poll();}}
+}
+function showSendReceipt(p){
+ const accepted=phase==='accepted';
+ if(accepted&&p.approvalTell){approvalTell=false;tab='terminal';composer=true;document.activeElement?.blur?.();}
+ else if(accepted&&history){tab='conversation';composer=false;}
+ if(phase==='refused'&&p.draft){
+  text=p.draft.text;replyReference=p.draft.reference;
+  attachments=p.draft.attachments.map(attachment=>({...attachment,url:attachment.kind==='image'?URL.createObjectURL(attachment.file):null}));
+ }
+ render();
+ if(accepted&&p.approvalTell)setTimeout(()=>q('#terminal-text')?.focus({preventScroll:true}),0);
+ if(history){
+  const reader=conversation();
+  // The verified record remains authoritative. The local copy only shows
+  // this send while terminal confirmation and the matching record arrive.
+  if(p.pending)reader?.finishPending(p.pending,accepted);
+  else if(accepted&&!p.question)reader?.addPending(p.text,p.origin,p.display,p.at);
+  if(accepted)window.OrreryReaderReplyMotion?.acknowledge(q('.reader-bar h2'));
+ }
+ if(phase!=='unknown'){p.display=null;p.draft=null;}
+ if(accepted)scheduleReceiptDismissal();
 }
 function scheduleReceiptDismissal(){
  clearTimeout(receiptTimer);
@@ -1125,33 +1479,448 @@ function scheduleReceiptDismissal(){
  },3000);
 }
 async function status(){
- if(!receipt||operationController)return;const g=generation,p=receipt,controller=new AbortController();operationController=controller;
+ if(phase!=='unknown'||!receipt||operationController)return;const g=generation,p=receipt,controller=new AbortController();operationController=controller;
  try{const result=await request('status',{epoch:p.epoch,intent:p.intent},controller);
   if(g!==generation||!sheet.open)return;
   if(result.intent!==p.intent||result.target?.revision!==p.target.revision||!sameTarget(result.target))throw Error('unavailable');
   phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
-  if(phase==='accepted')scheduleReceiptDismissal();
-  render();
+  showSendReceipt(p);
  }catch(_){if(g===generation&&sheet.open){message='Receipt unavailable. Input was not sent again.';render();}}
  finally{if(g===generation)operationController=null;}
 }
+function standaloneReaderBounds(){
+ const v=standaloneViewport,layoutTop=window.scrollY+(v.offsetTop||0);
+ const reportedTop=v.pageTop,pageTop=Number.isFinite(reportedTop)?reportedTop:layoutTop;
+ // The two origins can update separately. The higher rectangle edge keeps
+ // the dock above the keyboard while one reading is stale.
+ return {height:v.height||innerHeight,scale:v.scale||1,top:Math.max(0,Math.min(pageTop,layoutTop)),
+  disagrees:Math.abs(pageTop-layoutTop)>1};
+}
+function checkReaderViewport(){
+ if(readerViewportFrame||readerViewportFramesLeft===0)return;
+ readerViewportFrame=requestAnimationFrame(()=>{
+  readerViewportFrame=0;
+  if(!sheet.open||!history)return;
+  readerViewportFramesLeft--;
+  const next=standaloneReaderBounds();
+  if(next.top!==readerBounds.top||next.height!==readerBounds.height||next.scale!==readerBounds.scale)resizeSheet();
+  else if(next.disagrees)checkReaderViewport();
+ });
+}
 function resizeSheet(){
- if(!sheet.open)return;const v=window.visualViewport,h=v?.height||innerHeight,offset=v?.offsetTop||0;
+ if(!sheet.open)return;
+ const v=window.visualViewport,bounds=history&&standaloneViewport?standaloneReaderBounds():null;
+ const h=bounds?.height||v?.height||innerHeight;
  sheet.style.height=(history?h:Math.min(746,h-(h<610?8:86)))+'px';sheet.style.maxHeight=(history?h:Math.max(120,h-8))+'px';
- sheet.style.bottom=Math.max(0,innerHeight-h-offset)+'px';sheet.classList.toggle('terminal-keyboard',h<610);
+ if(bounds){
+  const root=document.documentElement;
+  if(root.clientWidth!==readerWidth){readerWidth=root.clientWidth;readerRestHeight=0;}
+  const unzoomedHeight=h*bounds.scale;
+  readerRestHeight=Math.max(readerRestHeight,root.clientHeight,unzoomedHeight);
+  sheet.style.top=bounds.top+'px';
+  sheet.style.removeProperty('bottom');
+  sheet.setAttribute('data-reader-viewport','');
+  sheet.toggleAttribute('data-reader-keyboard',unzoomedHeight+2<readerRestHeight);
+  readerBounds=bounds;
+  // Values may settle between frames without another viewport event.
+  checkReaderViewport();
+ }else{
+  if(standaloneViewport){
+   sheet.style.removeProperty('top');
+   sheet.removeAttribute('data-reader-viewport');
+   sheet.removeAttribute('data-reader-keyboard');
+  }
+  sheet.style.bottom=Math.max(0,innerHeight-h-(v?.offsetTop||0))+'px';
+ }
+ sheet.classList.toggle('terminal-keyboard',h<610);
  refreshOutput();
 }
-window.visualViewport?.addEventListener('resize',resizeSheet);window.visualViewport?.addEventListener('scroll',resizeSheet);window.addEventListener('resize',resizeSheet);
+function resizeSheetFromViewport(){
+ if(standaloneViewport)readerViewportFramesLeft=READER_VIEWPORT_MAX_FRAMES;
+ resizeSheet();
+}
+window.visualViewport?.addEventListener('resize',resizeSheetFromViewport);
+window.visualViewport?.addEventListener('scroll',resizeSheetFromViewport);
+window.addEventListener('resize',resizeSheetFromViewport);
 function dismissLayer(){
+ if(closeDetailAtRest?.())return true;
+ if(sessionControls?.close())return true;
  if(conversation()?.dismissPreview?.())return true;
  if(composer){composer=false;sheet.focus({preventScroll:true});return true;}
  return false;
 }
 function changePane(){if(busy()||phase==='unknown')return;window.OrreryMobileComposer?.fold();composer=false;tab='terminal';return list();}
-function paneButton(label){const b=action(label,'terminal-pane-button',changePane);b.disabled=busy()||phase==='unknown';return b;}
+function paneButton(label,cls=''){const b=action(label,'terminal-pane-button '+cls,changePane);b.disabled=busy()||phase==='unknown';return b;}
+let closeDetailAtRest=null;
+/* A scrubber the reader can drag or step with the keyboard. The value is sent
+   once, on release (pointerup/Enter), never on every intermediate stop. */
+function scrubberInput(track, {levels, index, onChange, onCommit}) {
+ if (!Array.isArray(levels) || levels.length < 2) return null;
+ const count = levels.length;
+ let current = Number.isInteger(index) && index >= 0 && index < count ? index : null;
+ const fill = track.querySelector('.reader-scrubber-fill');
+ const thumb = track.querySelector('.reader-scrubber-thumb');
+ const word = track.parentElement?.querySelector('.reader-detail-word') || null;
+ const paint = () => {
+  const position = current === null ? 0 : current / (count - 1) * 100;
+  track.style.setProperty('--scrubber-pos', position + '%');
+  if (fill) fill.style.width = (current === null ? 0 : position) + '%';
+  if (thumb) thumb.classList.toggle('is-off', current === null);
+  track.setAttribute('aria-valuemin', '1');
+  track.setAttribute('aria-valuemax', String(count));
+  track.setAttribute('aria-valuetext', current === null ? 'Not set' : levels[current]);
+  if (current === null) track.removeAttribute('aria-valuenow');
+  else track.setAttribute('aria-valuenow', String(current + 1));
+  if (word) word.textContent = current === null ? '' : levels[current];
+  if (onChange) onChange(current === null ? null : levels[current]);
+ };
+ const choose = clientX => {
+  const box = track.getBoundingClientRect();
+  if (!box.width) return;
+  const ratio = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
+  current = Math.round(ratio * (count - 1));
+  paint();
+ };
+ const commit = () => { if (current !== null && onCommit) onCommit(levels[current]); };
+ track.tabIndex = 0;
+ track.removeAttribute('aria-disabled');
+ track.addEventListener('pointerdown', event => {
+  if (event.button !== 0) return;
+  track.setPointerCapture?.(event.pointerId);
+  choose(event.clientX);
+  event.preventDefault();
+ });
+ track.addEventListener('pointermove', event => {
+  if (track.hasPointerCapture?.(event.pointerId)) choose(event.clientX);
+ });
+ track.addEventListener('pointerup', event => {
+  if (track.hasPointerCapture?.(event.pointerId)) track.releasePointerCapture(event.pointerId);
+  commit();
+ });
+ track.addEventListener('keydown', event => {
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+   event.preventDefault();
+   const next = (current === null ? 0 : current) + (event.key === 'ArrowRight' ? 1 : -1);
+   current = Math.min(count - 1, Math.max(0, next));
+   paint();
+  } else if (event.key === 'Enter' || event.key === ' ') {
+   event.preventDefault();
+   commit();
+  }
+ });
+ paint();
+ return {setValue:value => {current = levels.indexOf(value); paint();}};
+}
+// The sheet's outside tap is wired once, at load. The bar is rebuilt on every
+// render, so a listener added per bar would stack up and the oldest would close
+// a detail that is no longer on screen.
+function closeAnyOpenDetail(){
+ const open=sheet.querySelector('.reader-detail[data-open]');if(!open)return false;
+ open.removeAttribute('data-open');
+ for(const line of sheet.querySelectorAll('.reader-summary[aria-expanded=true]'))line.setAttribute('aria-expanded','false');
+ return true;
+}
+sheet.addEventListener('click',event=>{
+ const open=sheet.querySelector('.reader-detail[data-open]');if(!open)return;
+ if(open.contains(event.target))return;
+ const line=sheet.querySelector('.reader-summary');
+ if(line&&line.contains(event.target))return;
+ if(!closeDetailAtRest?.())closeAnyOpenDetail();
+});
+function wireRuntime(runtime,detail,toast){
+ if(runtime.dataset.wired)return;
+ runtime.dataset.wired='true';
+ const profile=window.OrreryMobileProfile;
+ const agent=()=>profile?.agent?.(name)||null;
+ const value=text=>typeof text==='string'&&text?text:'';
+ // The desktop card shows these rows as an icon and a value, with the name in
+ // the tooltip; the phone follows it instead of printing a label column.
+ const icon=id=>{
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  // The shared sprite draws with stroke only; without .mobile-icon the
+  // shapes fill black and read as solid squares at 14px.
+  svg.setAttribute('class','mobile-icon reader-detail-icon');svg.setAttribute('aria-hidden','true');
+  const use=document.createElementNS('http://www.w3.org/2000/svg','use');
+  use.setAttribute('href','#icon-'+id);svg.append(use);return svg;
+ };
+ const row=(id,label,body)=>{
+  const r=make('div','reader-detail-row');r.setAttribute('role','group');
+  r.setAttribute('aria-label',label);r.title=label;r.append(icon(id),body);return r;
+ };
+ const applyEffort=async(value,track)=>{
+  try{
+   if(!capability?.epoch)throw new Error('unavailable');
+   const view=await request('session',{epoch:capability.epoch,action:'view',name},new AbortController(),8000);
+   if(!view?.ticket)throw new Error('unavailable');
+   const result=await request('session',{epoch:capability.epoch,action:'effort',
+     ticket:view.ticket,value},new AbortController(),8000);
+   if(result?.ok!==true)throw new Error(result?.error||'unavailable');
+   const word=track.parentElement?.querySelector('.reader-detail-word');
+   if(word)word.textContent=value??'default';
+  }catch(error){
+   toast.classList.add('on');toast.textContent='Effort was not changed. Try again.';
+   const agentRow=agent()||{};
+   const values=Array.isArray(agentRow.efforts)?agentRow.efforts:[];
+   const at=values.indexOf(typeof agentRow.effort==='string'?agentRow.effort:'');
+   if(track&&at>=0){
+    track.style.setProperty('--scrubber-pos',(at/(values.length-1)*100)+'%');
+    track.querySelector('.reader-scrubber-fill').style.width=(at/(values.length-1)*100)+'%';
+    track.setAttribute('aria-valuenow',String(at+1));
+    track.setAttribute('aria-valuetext',values[at]);
+    const word=track.parentElement?.querySelector('.reader-detail-word');
+    if(word)word.textContent=values[at];
+   }
+  }
+ };
+ const effortRow=agentRow=>{
+  const effort=value(agentRow.effort);
+  const count=Number.isInteger(agentRow.effort_count)&&agentRow.effort_count>1?agentRow.effort_count:null;
+  const index=Number.isInteger(agentRow.effort_index)&&agentRow.effort_index>=0?agentRow.effort_index:null;
+  const box=make('span','reader-effort');
+  // A scrubber, not a set of boxes: one stop per level the model offers, the
+  // recorded level under the thumb. MIT: SmoothUI Scrubber (smoothui.dev) —
+  // same track/fill/capsule shape, its 150ms cubic-bezier and 250ms spring.
+  const track=make('span','reader-scrubber');
+  track.setAttribute('role','slider');track.setAttribute('aria-label','Effort');
+  // Claude / Codex publish only a count; draw their detents from it.
+  const levels=Array.isArray(agentRow.efforts)&&agentRow.efforts.length?agentRow.efforts:
+    (count?Array.from({length:count},(_,i)=>String(i)):[]);
+  if(count&&levels.length>1){
+   track.setAttribute('aria-valuemin','1');track.setAttribute('aria-valuemax',String(levels.length));
+   const ticks=make('span','reader-scrubber-ticks');
+   for(let i=1;i<levels.length;i++){const tick=make('i');tick.style.left=((i-0.5)/(levels.length-1)*100)+'%';ticks.append(tick);}
+   const fill=make('span','reader-scrubber-fill');
+   const thumb=make('span','reader-scrubber-thumb');
+   track.append(fill,ticks,thumb);
+   box.append(track,make('span','reader-detail-word',effort));
+   const live=agentRow.effort_live===true;
+   if(live){
+    scrubberInput(track,{levels,index,onCommit:value=>applyEffort(value,track)});
+   }else{
+    track.setAttribute('aria-disabled','true');
+    track.title='This harness uses its launch effort only.';
+    if(index!==null){
+      track.setAttribute('aria-valuenow',String(index+1));
+      track.setAttribute('aria-valuetext',effort);
+    }
+    const position=index===null?0:index/(levels.length-1)*100;
+    track.style.setProperty('--scrubber-pos',position+'%');
+    fill.style.width=position+'%';
+    if(index===null)thumb.classList.add('is-off');
+   }
+  }else{
+   track.classList.add('is-empty');
+   box.append(track,make('span','reader-detail-word',effort));
+   return box;
+  }
+  return box;
+ };
+ const contextRow=agentRow=>{
+  const remaining=profile?.contextRemaining?.(agentRow);
+  if(!Number.isFinite(remaining))return null;
+  const used=100-remaining;
+  const meter=make('span','reader-context-meter');meter.setAttribute('role','meter');
+  meter.setAttribute('aria-valuemin','0');meter.setAttribute('aria-valuemax','100');
+  meter.setAttribute('aria-valuenow',used);meter.setAttribute('aria-label','Context used');
+  meter.title='Context used: '+used+'%';
+  const fill=make('i');fill.style.width=used+'%';meter.append(fill);
+  const box=make('span','reader-detail-context');box.append(meter,make('b','',used+'% used'));
+  return box;
+ };
+ const decodeRow=agentRow=>{
+  const tps=agentRow.running===true&&typeof agentRow.decode_tps==='number'&&Number.isFinite(agentRow.decode_tps)&&agentRow.decode_tps>0?agentRow.decode_tps:null;
+  if(tps===null)return null;
+  const average=typeof agentRow.decode_avg_tps==='number'&&Number.isFinite(agentRow.decode_avg_tps)&&agentRow.decode_avg_tps>0?Math.round(agentRow.decode_avg_tps):null;
+  const body=make('span','reader-detail-value','~'+Math.round(tps)+' tok/s'+(average===null?'':' · avg '+average));
+  if(agentRow.decode_active!==true)body.classList.add('dim');
+  return row('working','Decode',body);
+ };
+ const refreshDecode=agentRow=>{
+  if(!detail.hasAttribute('data-open'))return;
+  const rows=detail.querySelector('.reader-detail-rows');
+  const current=rows.querySelector('[aria-label="Decode"]');
+  const next=agentRow?decodeRow(agentRow):null;
+  if(current?.isEqualNode(next))return;
+  current?.remove();
+  if(next)rows.insertBefore(next,rows.querySelector('[aria-label="Computer use"]'));
+ };
+ const permissionRow=(label,iconId,current,reason)=>{
+  const waiting=busy()||phase==='review'||phase==='unknown';
+  const changeable=enabled&&capability?.session_controls===true&&typeof sessionControls?.open==='function'&&!waiting;
+  const body=make('span','reader-detail-permission');
+  if(changeable){
+   const button=make('button','reader-detail-change');button.type='button';
+   button.setAttribute('aria-label',label+': '+current+'. Change in session controls.');
+   button.title=label+' · '+current;
+   button.append(make('span','reader-detail-value',current),make('span','reader-detail-chev','›'));
+   // Closing first and then failing to open leaves the reader with nothing.
+   button.onclick=()=>{if(sessionControls.open())closeDetail();};
+   body.append(button);
+  }else{
+   const shown=make('span','reader-detail-value',current);shown.setAttribute('aria-disabled','true');
+   // A row that cannot open anything is not drawn as a control.
+   if(waiting)shown.title=label+' cannot change while this session waits for approval.';
+   body.append(shown);
+  }
+  if(reason){const why=make('span','reader-detail-reason',reason);why.title=reason;body.append(why);}
+  return row(iconId,label,body);
+ };
+ // Refresh only the open panel and only when its displayed facts change.
+ // Treat a missing/stale or replaced identity as unavailable, not as a new
+ // permission observation for the Reader that is already open.
+ const currentDetailAgent=()=>{
+  const a=agent();
+  if(!a||!window.OrreryMobileIdentity?.roster()||!sameTarget(a))return null;
+  return a;
+ };
+ const identityKey=a=>JSON.stringify(ref(a));
+ const fingerprint=a=>JSON.stringify([
+  a.model_display,a.model,a.harness,a.effort,a.effort_step,a.effort_index,a.effort_count,
+  profile?.contextRemaining?.(a),a.running,a.computer_use,a.browser_use,a.browser_mode,
+  a.computer_use_reason,a.browser_use_reason,enabled,capability?.session_controls,
+  busy(),phase
+ ]);
+ let detailIdentity=null,detailSignature=null;
+ const build=agentRow=>{
+  detailSignature=fingerprint(agentRow);
+  const display=value(agentRow.model_display)||value(agentRow.model);
+  const raw=value(agentRow.model);
+  const harness=profile?.harness?.(agentRow.harness)||'';
+  detail.replaceChildren();
+  const head=make('div','reader-detail-head');
+  const closeButton=make('button','reader-detail-close','×');closeButton.type='button';
+  closeButton.setAttribute('aria-label','Close agent details');closeButton.onclick=()=>closeDetail(true);
+  head.append(make('strong','',name),closeButton);detail.append(head);
+  const rows=make('div','reader-detail-rows');
+  if(display)rows.append(row('launch-model','Model',make('span','reader-detail-value',display)));
+  if(raw&&raw!==display){
+   const id=make('span','reader-detail-value mono',raw);id.title=raw;
+   rows.append(row('file','Model id',id));
+  }
+  if(harness)rows.append(row('terminal','Harness',make('span','reader-detail-value',harness)));
+  if(value(agentRow.effort)||Number.isInteger(agentRow.effort_step))rows.append(row('tune','Effort',effortRow(agentRow)));
+  const context=contextRow(agentRow);if(context)rows.append(row('activity','Context',context));
+  const decode=decodeRow(agentRow);if(decode)rows.append(decode);
+  if(agentRow.running===true||agentRow.computer_use_reason||agentRow.browser_use_reason){
+   const computer=Object.hasOwn({off:1,view:1,control:1},agentRow.computer_use)?agentRow.computer_use:null;
+   rows.append(permissionRow('Computer use','launch-computer',
+    {off:'Off',view:'View',control:'Control'}[computer]||'Unknown',value(agentRow.computer_use_reason)));
+   rows.append(permissionRow('Browser use','launch-browser',
+    profile?.browser?.(agentRow.browser_mode)||(typeof agentRow.browser_use==='boolean'?(agentRow.browser_use?'On':'Off'):'Unknown'),
+    value(agentRow.browser_use_reason)));
+  }
+  detail.append(rows);
+ };
+ const closeDetail=(focus=false)=>{
+  if(!detail.hasAttribute('data-open'))return false;
+  detail.removeAttribute('data-open');runtime.setAttribute('aria-expanded','false');
+  toast.classList.remove('on');
+  // Let the fade finish before the panel leaves the accessibility tree.
+  clearTimeout(detail._hide);detail._hide=setTimeout(()=>{
+   if(!detail.hasAttribute('data-open'))detail.hidden=true;},220);
+  if(focus&&runtime.isConnected)runtime.focus({preventScroll:true});
+  return true;
+ };
+ runtime._refreshRuntimeDetail=()=>{
+  if(!detail.hasAttribute('data-open'))return;
+  const a=currentDetailAgent();
+  if(!a||identityKey(a)!==detailIdentity){
+   refreshDecode(null);
+   const focused=detail.contains(document.activeElement);
+   closeDetail();
+   if(focused)sheet.focus({preventScroll:true});
+   return;
+  }
+  if(fingerprint(a)===detailSignature){refreshDecode(a);return;}
+  const focused=detail.contains(document.activeElement);
+  build(a);
+  if(focused)detail.focus({preventScroll:true});
+ };
+ const openDetail=()=>{
+  const a=currentDetailAgent();
+  if(!a)return;
+  detailIdentity=identityKey(a);
+  build(a);clearTimeout(detail._hide);detail.hidden=false;
+  // A forced reflow starts the transition from its hidden state; rAF is
+  // throttled to zero in a headless window, so it cannot be the trigger.
+  void detail.offsetWidth;detail.setAttribute('data-open','');
+  runtime.setAttribute('aria-expanded','true');
+  // Focus the panel, not the ×: a programmatic focus on a button draws its
+  // ring on open, and the ring belongs to keyboard navigation.
+  detail.focus({preventScroll:true});
+ };
+ closeDetailAtRest=closeDetail;
+ // A hold copies the id the panel shows. The chip carries only the outcome:
+ // printing the id again would duplicate the row and cut off on narrow phones.
+ const say=(text)=>{
+  toast.textContent=text;toast.classList.add('on');
+  clearTimeout(toast._hide);toast._hide=setTimeout(()=>toast.classList.remove('on'),1600);
+ };
+ const copyRaw=async()=>{
+  const raw=value((agent()||{}).model);
+  if(!raw)return;
+  try{
+   await navigator.clipboard.writeText(raw);say('Copied');
+  }catch(_error){
+   // Older iOS webviews only allow the selection-based copy.
+   const area=document.createElement('textarea');area.value=raw;area.setAttribute('readonly','');
+   area.style.cssText='position:fixed;top:-1000px;opacity:0';
+   document.body.append(area);area.select();
+   const ok=document.execCommand&&document.execCommand('copy');area.remove();
+   say(ok?'Copied':'Copy failed');
+  }
+ };
+ let pressed=false,pressTimer=0;
+ runtime.addEventListener('pointerdown',()=>{
+  pressed=false;clearTimeout(pressTimer);
+  pressTimer=setTimeout(()=>{pressed=true;},450);
+ });
+ for(const type of ['pointerup','pointerleave','pointercancel'])runtime.addEventListener(type,()=>clearTimeout(pressTimer));
+ runtime.addEventListener('click',()=>{
+  // The release after a hold is the gesture the clipboard needs.
+  if(pressed){pressed=false;void copyRaw();return;}
+  detail.hasAttribute('data-open')?closeDetail():openDetail();
+ });
+ runtime.addEventListener('keydown',event=>{
+  if(event.key==='Enter'||event.key===' '){
+   if(event.target!==runtime)return;
+   event.preventDefault();detail.hasAttribute('data-open')?closeDetail():openDetail();return;
+  }
+  if(event.key!=='Escape'||!detail.hasAttribute('data-open'))return;
+  event.preventDefault();event.stopPropagation();closeDetail(true);
+ });
+ detail.addEventListener('keydown',event=>{
+  if(event.key!=='Escape'||!detail.hasAttribute('data-open'))return;
+  event.preventDefault();event.stopPropagation();closeDetail(true);
+ });
+ toast.addEventListener('click',()=>toast.classList.remove('on'));
+}
 function readerBar(){
  const bar=make('div','reader-bar'),who=make('div','reader-person'),portrait=make('img');portrait.src=window.AGENTSTACK_DEMO.portraitURL(name);portrait.alt='';portrait.onerror=()=>{portrait.remove();};
- const initials=make('span','reader-initials',name.slice(0,2)),title=make('h2','',name);title.id='terminal-title';who.append(initials,portrait,title,make('span','reader-state'));bar.append(who);
+ const initials=make('span','reader-initials',window.OrreryNetworkNode.initials(name)),title=make('h2','',name);title.id='terminal-title';title.title=name;
+ // Permission marks sit under the name so they never take its width.
+ const label=make('div','reader-name'),permissions=make('div','reader-permissions');permissions.dataset.agent=name;permissions.hidden=true;label.append(title,permissions);
+ who.append(initials,portrait,label,make('span','reader-state'));bar.append(who);
+ // A row, not a button: the bar's icon targets keep their own 44px contract,
+ // while this full-width line is a 44px-tall press target of its own.
+ const runtime=make('div','reader-summary');runtime.dataset.agent=name;runtime.hidden=true;
+ runtime.setAttribute('role','button');runtime.tabIndex=0;
+ runtime.setAttribute('aria-expanded','false');runtime.setAttribute('aria-controls','reader-detail');
+ runtime.setAttribute('aria-haspopup','dialog');
+ runtime.title='Agent details. Hold to copy the model id.';
+ const detail=make('div','reader-detail');detail.id='reader-detail';detail.hidden=true;
+ detail.setAttribute('role','dialog');detail.setAttribute('aria-label','Agent details');detail.tabIndex=-1;
+ const toast=make('div','reader-toast');toast.setAttribute('role','status');
+ const profile=window.OrreryMobileProfile;
+ profile?.paintPermissions?.(permissions);
+ if(enabled&&capability?.session_controls===true&&profile){
+  sessionControls?.enhance(permissions,profile.paintPermissions,{
+   name, identity:selector, epoch:capability?.epoch,
+   resume:capability.session_resume===true,
+   inputBusy:busy()||phase==='review'||phase==='unknown',
+   refresh:action=>{void profile.refreshPermissions();conversation()?.refreshActivity?.();if(action==='resume')void list();},
+  });
+ }
  const icons={conversation:['Conversation','M3 4h6l3 2 3-2h6v15h-6l-3 2-3-2H3z M12 6v15'],terminal:['Terminal','m5 7 5 5-5 5 M13 17h6'],close:['Close Conversation','m6 6 12 12 M18 6 6 18']};
  for(const value of ['conversation','terminal','close']){
   if(value==='terminal'&&!enabled)continue;
@@ -1162,7 +1931,11 @@ function readerBar(){
  }
  const bell=window.OrreryMobilePush?.button(name);if(bell){bell.disabled=busy();bar.insertBefore(bell,bar.lastElementChild);}
  if(!pane){const add=window.OrreryMobileWorkspace?.readerEntry(name,selector);if(add)bar.insertBefore(add,bar.lastElementChild);}
- sheet.append(bar);queueMicrotask(()=>{conversation()?.refreshActivity?.();refreshOutput();});
+ // The summary is a pressable line under the name; its detail hangs from it.
+ bar.append(runtime);sheet.append(bar,detail,toast);wireRuntime(runtime,detail,toast);
+ // Paint after the bar is in the dialog so the sheet learns it has a second line.
+ window.OrreryMobileProfile?.paintRuntime?.(runtime);
+ queueMicrotask(()=>{conversation()?.refreshActivity?.();refreshOutput();});
 }
 function fitInput(field,animate=false){
  if(readerMotion){readerMotion.fit(field,animate);return;}
@@ -1227,63 +2000,167 @@ function attachmentPicker(panel,row,available){
  });
  add.setAttribute('aria-expanded','false');panel.refreshAttachmentPicker();panel.append(sources);row.append(add);
 }
+const KEY_BUTTONS=[['up','Move up'],['down','Move down'],['left','Move left'],['right','Move right'],
+ ['enter','Enter'],['esc','Escape']];
+const KEY_PATHS={up:'M12 19V5M6 11l6-6 6 6',down:'M12 5v14M6 13l6 6 6-6',
+ left:'M19 12H5M11 6l-6 6 6 6',right:'M5 12h14M13 6l6 6-6 6',
+ enter:'M20 5v7a4 4 0 0 1-4 4H5M9 12l-4 4 4 4'};
+function keyIcon(name){
+ const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+ svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');svg.setAttribute('focusable','false');
+ path.setAttribute('d',KEY_PATHS[name]);path.setAttribute('fill','none');path.setAttribute('stroke','currentColor');
+ path.setAttribute('stroke-width','2');path.setAttribute('stroke-linecap','round');path.setAttribute('stroke-linejoin','round');
+ svg.append(path);return svg;
+}
+const keysUsable=()=>previewOK&&!!target&&!!preview?.target?.revision&&!!choice&&!busy()&&!keyBusy&&['editing','accepted','refused'].includes(phase);
+function refreshKeys(){for(const button of sheet.querySelectorAll('.terminal-key'))button.disabled=!keysUsable();}
+function terminalKeys(){
+ if(!enabled)return null;
+ const row=make('div','terminal-keys');row.setAttribute('role','group');row.setAttribute('aria-label','Terminal keys');
+ const usable=keysUsable();
+ for(const [key,label] of KEY_BUTTONS){
+  const text=key==='esc';
+  const button=make('button','terminal-key'+(text?' is-text':''));button.type='button';button.dataset.key=key;
+  if(text)button.textContent='Esc';else button.append(keyIcon(key));
+  button.title=label;button.setAttribute('aria-label',label);button.disabled=!usable;
+  button.onclick=()=>sendKey(key);row.append(button);
+ }
+ return row;
+}
+async function sendKey(key){
+ if(!enabled||!previewOK||!target||!choice||busy()||keyBusy)return;
+ const controller=new AbortController(),g=generation,revision=preview.target.revision,chosen=target.choice,operation=++keyOperation;
+ keyBusy=key;render();
+ try{
+  const value=await request('keys',{epoch:capability.epoch,choice:chosen,revision,key},controller,7000);
+  if(g!==generation||!sheet.open||document.hidden)return;
+  if(value.target?.choice!==chosen||value.target?.revision!==revision||!sameTarget(value.target)||value.key!==key)throw Error('unavailable');
+  message=value.state==='accepted'?'':value.state==='unknown'?'Key result unknown. Check the terminal.':'Key was not sent.';
+ }catch(_){if(g===generation)message='Key was not sent.';}
+ finally{if(keyOperation===operation)keyBusy='';if(g===generation){render();previewController?.abort();previewController=null;clearTimeout(pollTimer);poll(true);}}
+}
+async function interrupt(){
+ // One press is one interrupt. The button is disabled before the request so a
+ // double tap cannot send the Escape twice; the backend verifies the same
+ // pane revision the keys use, never a raw Escape.
+ const chosen=choice;
+ if(!enabled||!previewOK||!target||!chosen||busy()||keyBusy||stopBusy||phase==='review'||!agentWorking())return;
+ const controller=new AbortController(),g=generation,revision=target.revision;
+ stopBusy=true;message='';refreshOutput();
+ try{
+  const value=await request('interrupt',{epoch:capability.epoch,choice:chosen.choice,revision},controller,7000);
+  if(g!==generation||!sheet.open||document.hidden)return;
+  if(value.target?.choice!==chosen.choice||value.target?.revision!==revision||!sameTarget(value.target))throw Error('unavailable');
+  message=value.state==='accepted'?'Interrupted':value.state==='unknown'?'Could not confirm interruption. Check the terminal.':'Interrupt was not sent.';
+  if(value.state==='accepted')window.OrreryMobileAgents?.refresh?.();
+ }catch(_){if(g===generation)message='Interrupt was not sent.';}
+ finally{stopBusy=false;if(g===generation){render();schedulePoll(true);}}
+}
 function readerInputBar(){
  const panel=make('div','reader-composer reader-input-bar'+(phase==='review'?' reader-review':''));panel.setAttribute('role','region');panel.setAttribute('aria-label',phase==='review'?'Review input':'Write input');
  let receiptBox=null;
  panel.classList.toggle('has-reference',!!replyReference);
- const shown=phase==='review'?prepared.target:choice;
- const destination=paneButton((shown?shown.name+' · '+shown.pane_label:'Choose pane')+' ⌄');destination.className+=' reader-input-target';destination.setAttribute('aria-label','Change pane for '+name+(shown?' · '+shown.pane_label:''));
+ const destination=make('div','reader-input-destination');
+ panel.refreshDestination=()=>{
+  destination.replaceChildren();
+  const shown=phase==='review'?prepared.target:choice;
+  if(phase==='changed'||!shown&&phase!=='loading'){
+   destination.append(paneButton('Refresh panes','reader-pane-recovery'));
+  }else if(shown&&hasPanePicker()){
+   const label=shown.pane_label;
+   const picker=paneButton(label+' ⌄','reader-input-target');
+   picker.setAttribute('aria-label','Change pane for '+name+' · '+label);
+   destination.append(picker);
+  }
+  layoutInputBar(panel);
+ };
+ panel.refreshDestination();
  panel.append(destination);
+ const keys=tab==='terminal'?terminalKeys():null;if(keys)panel.append(keys);
+ const questionHost=make('section','reader-question');questionHost.hidden=true;questionHost.setAttribute('aria-label','Question');panel.append(questionHost);
  if(replyReference&&phase!=='review'){
   const r=replyReference.value,card=make('section','reader-reference-card');card.setAttribute('aria-label','Reply reference');
   const at=new Date(r.ts),clock=Number.isFinite(at.getTime())?at.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'';
-  const label=make('div','reader-reference-label',r.agent+' · Selected text'+(clock?' · '+clock:''));
-  const quote=make('blockquote','reader-reference-quote',r.text);quote.title=r.text;
-  const remove=action('×','reader-reference-remove',()=>{replyReference=null;render();q('#terminal-text')?.focus({preventScroll:true});});remove.setAttribute('aria-label','Remove reference');remove.disabled=busy();
-  card.append(label,quote,remove);panel.append(card);
+  const detail=documentDraft()?[r.path,r.heading,r.shortened?'Quote shortened':''].filter(Boolean).join(' · '):
+   r.agent+' · Selected text'+(clock?' · '+clock:'');
+  const label=make('div','reader-reference-label',detail);label.title=detail;
+  const remove=action('×','reader-reference-remove',()=>{
+   replyReference=null;render();q('#terminal-text')?.focus({preventScroll:true});
+  });remove.setAttribute('aria-label','Remove reference');remove.disabled=busy();
+  card.append(label);
+  if(documentDraft()){
+   const edit=make('textarea','reader-reference-edit');edit.rows=3;edit.value=r.text;edit.disabled=busy();
+   edit.setAttribute('aria-label','Document quote');
+   edit.oninput=()=>{
+    replyReference={...replyReference,value:{...replyReference.value,text:edit.value}};
+    panel.refreshInput?.();
+   };
+   card.append(edit);
+  }else{
+   const quote=make('blockquote','reader-reference-quote',r.text);quote.title=r.text;card.append(quote);
+  }
+  card.append(remove);panel.append(card);
  }
  if(phase==='review'){
-  panel.append(make('h3','',prepared.target.name+' — send this input?'),make('p','reader-not-sent','Not sent yet'),make('pre','terminal-exact',prepared.text));
+  panel.append(make('h3','',prepared.question?'Answer this question?':prepared.target.name+' — send this input?'),
+   make('p','reader-not-sent','Not sent yet'),make('pre','terminal-exact',prepared.text));
   renderAttachments(panel,false);
   const enter=make('div','terminal-enter');enter.append(make('span','','After this text'),make('kbd','','Enter ↵'));
-  panel.append(enter,make('p','terminal-help','Sends once to this pane. It may be a shell. Existing terminal input may be combined with it.'));
-  const actions=make('div','terminal-actions'),confirm=action('Send once','terminal-primary',send);
+  if(!prepared.question)panel.append(enter,make('p','terminal-help','Sends once to this pane. It may be a shell. Existing terminal input may be combined with it.'));
+  const actions=make('div','terminal-actions'),confirm=action('Send once','terminal-primary terminal-confirm',send);
   if(sendFeedback)confirm.classList.add('reader-send-confirm');
   actions.append(action('Edit','',()=>{cancelIntent();phase='editing';composer=true;render();queueMicrotask(()=>q('#terminal-text')?.focus({preventScroll:true}));}),confirm);panel.append(actions);
  }else{
   if(['sending','accepted','unknown','refused'].includes(phase))receiptBox=readerReceipt(panel);
   const available=!!choice&&['editing','accepted','refused'].includes(phase),label=make('label','reader-input-label','Your input');label.htmlFor='terminal-text';
-  const row=make('div','reader-input-row'),field=make('textarea','terminal-text');field.id='terminal-text';field.rows=1;field.value=text;field.placeholder=choice?'Write one line…':'Choose a pane first';field.autocomplete='off';field.spellcheck=false;field.disabled=!available;
-  const review=action(phase==='preparing'?'…':'↑','terminal-primary reader-input-send',reviewInput);review.id='terminal-review';review.title='Review input';review.setAttribute('aria-label','Review input');review.disabled=!available||!previewOK||!!attachmentController||!inputValid();
+  const row=make('div','reader-input-row'),field=make('textarea','terminal-text');field.id='terminal-text';field.rows=1;field.value=text;field.placeholder=choice?'Write one line…':'Waiting for a verified pane';field.autocomplete='off';field.spellcheck=false;field.disabled=!available;
+  const review=action(phase==='preparing'?'…':'↑','terminal-primary reader-input-send',reviewInput);review.id='terminal-review';review.title='Review input';review.setAttribute('aria-label','Review input');review.disabled=!available||!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;
+  // The same 44px primary action becomes Stop while a verified turn runs and
+  // the input is empty. Icon only; the name lives in title and aria-label.
+  const stop=action('','terminal-primary reader-input-send reader-stop',interrupt);stop.id='terminal-stop';stop.title='Stop';stop.setAttribute('aria-label','Stop');stop.hidden=true;
+  const stopSquare=make('span','reader-stop-square');stopSquare.setAttribute('aria-hidden','true');stop.append(stopSquare);
+  const stopping=()=>phase!=='review'&&previewOK&&available&&!busy()&&!stopBusy&&!attachmentController&&
+    !preview?.question&&!preview?.approval&&!inputText().trim()&&!attachments.length&&agentWorking();
+  panel.refreshPrimary=()=>{
+   const value=stopping();review.hidden=value;stop.hidden=!value;
+   stop.disabled=!value||stopBusy;
+  };
   const count=make('span','reader-input-count',new TextEncoder().encode(inputText()).length+' / 4096 bytes');count.hidden=!inputText();
   const error=inputErrorNote();field.setAttribute('aria-describedby','terminal-input-error');
+  panel.refreshInput=()=>{
+   const value=inputText();count.textContent=new TextEncoder().encode(value).length+' / 4096 bytes';count.hidden=!value;
+   review.disabled=!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;refreshReference();layoutInputBar(panel);
+   panel.refreshPrimary();
+  };
   field.onfocus=()=>{composer=true;};field.onblur=()=>{composer=false;};
   field.oninput=()=>{
    if(!['editing','accepted','refused'].includes(phase))return;
    if(['accepted','refused'].includes(phase)){cancelIntent();sendFeedback?.reset();phase='editing';panel.querySelector('.reader-receipt')?.remove();}
-   text=field.value;count.textContent=new TextEncoder().encode(inputText()).length+' / 4096 bytes';count.hidden=!inputText();review.disabled=!previewOK||!!attachmentController||!inputValid();refreshReference();fitInput(field,!!inputObserver);layoutInputBar(panel);
+   text=field.value;
+   fitInput(field,!!inputObserver);panel.refreshInput();
   };
   field.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)e.preventDefault();};
-  if(!choice)panel.append(make('p','terminal-help','Choose a verified pane in Terminal to write.'));
-  renderAttachments(panel,true);attachmentPicker(panel,row,available);row.append(field,review);panel.append(label,row,count,error);
+  renderAttachments(panel,true);attachmentPicker(panel,row,available);row.append(field,review,stop);panel.append(label,row,count,error);
+  panel.refreshPrimary();
  }
  sheet.append(panel);
+ refreshQuestion();
  if(receiptBox)sendFeedback?.show(receiptBox,phase);
  layoutInputBar(panel);
  if(typeof ResizeObserver!=='undefined'){inputObserver=new ResizeObserver(()=>layoutInputBar(panel));inputObserver.observe(panel);}
 }
 function readerReceipt(host){
  const accepted=phase==='accepted',unknown=phase==='unknown',sending=phase==='sending',box=make('div','reader-receipt '+phase);box.setAttribute('role','status');
- box.append(make('strong','',accepted?'Received by terminal':unknown?'Outcome unknown':sending?'Sending once…':'Input not sent'));
- box.append(make('small','',accepted?'Input and Enter received. Completion is not confirmed.':unknown?'Some input may have arrived. No automatic retry.':sending?'Waiting for the terminal receipt.':'Input refused or confirmation expired.'));
- if(unknown)box.append(action('Check receipt','',status));
+ box.append(make('strong','',accepted?(receipt?.question?'Answer sent':'Received by terminal'):unknown?'Outcome unknown':sending?'Sending once…':'Input not sent'));
+ box.append(make('small','',accepted?(receipt?.question?'The terminal accepted the answer keys.':'Input and Enter received. Completion is not confirmed.'):unknown?'Some input may have arrived. No automatic retry.':sending?'Waiting for the terminal receipt.':'Input refused or confirmation expired.'));
+ if(unknown){const shown=receipt;box.append(action('Check receipt','',()=>{if(receipt===shown&&phase==='unknown')status();}));}
  host.append(box);return box;
 }
-function render(){
+function render({restoreFocus=true}={}){
  conversation()?.dismissReferenceSelection?.();
  rememberView();
  inputObserver?.disconnect();inputObserver=null;
- const focus=document.activeElement,hadFocus=focus&&sheet.contains?.(focus);if(hadFocus){sheet.tabIndex=-1;sheet.focus({preventScroll:true});}
+ const focus=document.activeElement,hadFocus=restoreFocus&&focus&&sheet.contains?.(focus);if(hadFocus){sheet.tabIndex=-1;sheet.focus({preventScroll:true});}
  const previous=q('#terminal-output');
  // Review/edit rebuild the sheet for the same pane. Choosing a pane and
  // reopening clear output first, so their new preview still opens at its tail.
@@ -1297,7 +2174,7 @@ function render(){
  if(history)readerBar();else{
  const header=make('div','terminal-header'),title=make('h2','',phase==='review'?'Review input':reading?'Conversation':'Terminal');title.id='terminal-title';header.append(title,action('Close','terminal-close',close));sheet.append(header);
  const who=make('div','terminal-identity'),copy=make('div'),portrait=make('img');portrait.src=window.AGENTSTACK_DEMO.portraitURL(name);portrait.alt='';portrait.onerror=()=>portrait.remove();copy.append(make('strong','',name),make('small','',reading?'Conversation record · read-only':'Cockpit session'));who.append(portrait,copy);
- if(choice)who.append(paneButton(choice.pane_label+' ⌄'));
+ if(choice&&hasPanePicker())who.append(paneButton(choice.pane_label+' ⌄'));
  sheet.append(who);
  if(history&&enabled){
   const tabs=make('div','conversation-tabs');tabs.setAttribute('role','tablist');
@@ -1355,20 +2232,22 @@ function render(){
   if(readTop!==null&&pre){terminalText(pre,readOutput);pre._preview=readPreview;pre._scrollView=readView;pre.scrollTop=readTop;}
   readerInputBar();if(!reading)scroll.append(make('p','terminal-message',message));refreshOutput();return;
  }
+ const questionHost=make('section','reader-question');questionHost.hidden=true;questionHost.setAttribute('aria-label','Question');scroll.append(questionHost);
  if(['editing','preparing'].includes(phase)){
+  const keys=terminalKeys();if(keys)scroll.append(keys);
   const label=make('label','terminal-compose-label','Your input');label.htmlFor='terminal-text';const field=make('textarea','terminal-text');field.id='terminal-text';field.rows=2;field.value=text;field.placeholder='Write one line…';field.autocomplete='off';field.spellcheck=false;field.disabled=phase==='preparing';
   const count=make('span','',new TextEncoder().encode(inputText()).length+' / 4096 bytes'),meta=make('div','terminal-input-meta');meta.append(make('span','','One line + Enter'),count);
   const error=inputErrorNote();field.setAttribute('aria-describedby','terminal-input-error');
-  scroll.append(label,field,meta,error,make('p','terminal-help',reading?'Sends to '+choice.pane_label+'. Review the destination and exact text before sending.':'Check the terminal above before sending.'));
-  const actions=make('div','terminal-actions'),review=action(phase==='preparing'?'Preparing…':'Review input','terminal-primary',reviewInput);review.id='terminal-review';review.disabled=phase==='preparing'||!previewOK||!validText(inputText());
-  field.oninput=()=>{text=field.value;count.textContent=new TextEncoder().encode(inputText()).length+' / 4096 bytes';review.disabled=!previewOK||!validText(inputText());error.refresh();};field.onkeydown=e=>{if(e.key==='Enter')e.preventDefault();};actions.append(action('Cancel','',close),review);actionsHost.append(actions);
+  scroll.append(label,field,meta,error,make('p','terminal-help','Check the terminal above before sending.'));
+  const actions=make('div','terminal-actions'),review=action(phase==='preparing'?'Preparing…':'Review input','terminal-primary',reviewInput);review.id='terminal-review';review.disabled=phase==='preparing'||!previewOK||!validText(inputText())||!!preview?.approval;
+  field.oninput=()=>{text=field.value;count.textContent=new TextEncoder().encode(inputText()).length+' / 4096 bytes';review.disabled=!previewOK||!validText(inputText())||!!preview?.approval;error.refresh();};field.onkeydown=e=>{if(e.key==='Enter')e.preventDefault();};actions.append(action('Cancel','',close),review);actionsHost.append(actions);
  }else if(phase==='review'){
   scroll.append(make('p','terminal-compose-label','Exact text to '+prepared.target.name),make('pre','terminal-exact',prepared.text));const enter=make('div','terminal-enter');enter.append(make('span','','After this text'),make('kbd','','Enter ↵'));scroll.append(enter,make('p','terminal-help','Sends once to this pane. It may be a shell. Existing terminal input may be combined with it.'));
-  const actions=make('div','terminal-actions');actions.append(action('Edit','',()=>{cancelIntent();phase='editing';render();}),action('Send once','terminal-primary',send));actionsHost.append(actions);
+  const actions=make('div','terminal-actions');actions.append(action('Edit','',()=>{cancelIntent();phase='editing';render();}),action('Send once','terminal-primary terminal-confirm',send));actionsHost.append(actions);
  }else{
   const accepted=phase==='accepted',unknown=phase==='unknown';scroll.append(make('p','terminal-result',accepted?'Received by terminal':unknown?'Outcome unknown':phase==='sending'?'Sending once…':'Input not sent'),make('p','terminal-receipt',accepted?'Input and Enter received. This does not confirm the task is complete.':unknown?'Some input may have arrived. No automatic retry. Check the pane before writing again.':phase==='sending'?'Waiting for the terminal receipt.':'The input was refused or its confirmation expired.'));
   if(accepted)scroll.append(make('p','terminal-result-note','The pane keeps updating while this sheet is open.'));
-  const actions=make('div','terminal-actions');actions.append(action('Close','',close));if(unknown)actions.append(action('Check receipt','terminal-primary',status));else if(phase!=='sending')actions.append(action('Write again','terminal-primary',()=>{cancelIntent();phase='editing';text='';render();}));sheet.append(actions);
+  const actions=make('div','terminal-actions');actions.append(action('Close','',close));if(unknown){const shown=receipt;actions.append(action('Check receipt','terminal-primary',()=>{if(receipt===shown&&phase==='unknown')status();}));}else if(phase!=='sending')actions.append(action(accepted?'Write again':'Edit draft','terminal-primary',()=>{cancelIntent();phase='editing';render();}));sheet.append(actions);
  }
  if(!reading)scroll.append(make('p','terminal-message',message));
  if(readTop!==null&&pre){terminalText(pre,readOutput);pre._preview=readPreview;pre._scrollView=readView;pre.scrollTop=readTop;}
@@ -1378,45 +2257,32 @@ sheet.addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.defaultPrevented){e
 sheet.addEventListener('cancel',e=>{if(e.target!==sheet)return;e.preventDefault();if(!dismissLayer())close();});sheet.addEventListener('close',()=>{if(name&&!sheet.open)close();});
 function pauseView(){
  if(!sheet.open)return;paused=true;checkingView=true;rememberView();clearTimeout(pollTimer);pollTimer=0;
- previewController?.abort();previewController=null;resumeController?.abort();resumeController=null;
+ previewController?.abort();previewController=null;
  attachmentProbeController?.abort();attachmentProbeController=null;attachmentProbe='';
  attachmentController?.abort();attachmentController=null;operationController?.abort();operationController=null;generation++;
  // Settle the visible phase even if an already resolved response reaches its
  // hidden-page guard without rejecting the aborted request.
- if(phase==='sending'){phase='unknown';render();}
+ if(phase==='sending'){phase='unknown';showSendReceipt(receipt);}
  else if(phase==='preparing'){phase='editing';message='Input was not sent. Review again.';render();}
  previewOK=false;
  const review=q('#terminal-review');if(review)review.disabled=true;
+ const stop=q('#terminal-stop');if(stop)stop.disabled=true;
+ const confirm=q('.terminal-confirm');if(confirm)confirm.disabled=true;
 }
-async function resumeView(){
- if(!sheet.open||document.hidden||!enabled)return;
+function resumeView(){
+ if(!sheet.open||document.hidden||!enabled||phase==='changed')return;
  if(phase==='review'&&prepared&&Date.now()>=reviewUntil){cancelIntent();phase='editing';message='Confirmation expired. Review again.';render();}
  if(!choice){if(!busy()&&phase!=='unknown')list();return;}
- const g=generation,old=choice,controller=new AbortController();resumeController=controller;
- try{
-  // Choices expire while Android suspends a tab. Renew the catalog, then
-  // compare the selected pane's full revision in the existing preview path.
-  const data=await request('targets',{epoch:capability.epoch,name,...(fresh()?selector:{})},controller);
-  if(g!==generation||resumeController!==controller||document.hidden||!sheet.open)return;
-  const candidates=Array.isArray(data.targets)?data.targets.filter(t=>t.name===name&&t.pane_label===old.pane_label&&sameTarget(t)):[];
-  if(candidates.length!==1){invalidate('Pane changed. Refresh panes and review again.');return;}
-  choice=candidates[0];await poll();
- }catch(_){if(g===generation&&!document.hidden&&sheet.open){
-  // A transport failure does not establish that the pane changed. Retain the
-  // draft/receipt, keep input disabled, and renew the catalog before polling.
-  message='Pane unavailable. Rechecking before input is enabled.';refreshOutput();
-  clearTimeout(pollTimer);pollTimer=setTimeout(resumeView,Math.min(24000,3000*2**Math.min(++failures,3)));
- }}
- finally{if(resumeController===controller)resumeController=null;}
+ poll(true);
 }
 function startPane(){if(startupReady&&!sheet.open&&!document.hidden&&(enabled||history))open(pane.name,pane.identity,'conversation');}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseView();else if(paused){paused=false;resumeView();}else if(pane)startPane();else restoreSavedView();});
 window.addEventListener('pagehide',()=>{rememberView();close(true,true);},true);
-window.OrreryMobileTerminal={open,close,mail,restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
+window.OrreryMobileTerminal={open,close,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,refreshAgent:()=>q('.reader-input-bar')?.refreshPrimary?.(),canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
  canLeave:()=>!busy()&&phase!=='unknown'&&!attachmentController};entries();
 const historyChecked=window.OrreryMobileConversation?window.OrreryMobileConversation.enabled():Promise.resolve(false);
 historyChecked.then(value=>{if(value!==true)return;history=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=enabled?'History · Terminal':'History enabled';entries();});
-const controller=new AbortController();const terminalChecked=request('',null,controller).then(value=>{if(((value.api===31&&value.supported==='legacy-managed-pane')||(value.api===34&&value.supported==='fresh-managed-pane'))&&value.enabled===true&&value.ack==='tmux-command-accepted'){capability=Object.freeze({...value});enabled=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=history?'History · Terminal':'Terminal enabled';entries();}}).catch(()=>{});
+const terminalChecked=readCapability(new AbortController()).then(value=>{capability=value;enabled=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=history?'History · Terminal':'Terminal enabled';entries();}).catch(()=>{});
 Promise.all([historyChecked,terminalChecked]).then(()=>{
  startupReady=true;document.dispatchEvent?.(new Event('orrery-mobile-input-ready'));
  if(pane){if(enabled||history)startPane();else pane.unavailable();}

@@ -14,6 +14,13 @@ const SCIENTISTS=["Leeuwenhoek","Boltzmann","Arrhenius","Ramanujan",
   // Added 2026-06-26 (round 3)
   "Somerville","Lavoisier","Lovelace","Goodall","Pauling","Noether",
   "Yukawa","Hopper","Lamarr","Bose","Watt"].sort((a,b)=>b.length-a.length);
+function initials(name){
+  name=String(name).trim();
+  const words=name.replace(/([A-Z])([A-Z][a-z])/g,'$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g,'$1 $2').match(/[A-Za-z0-9]+/g)||[];
+  return words.length>=2?(words[0][0]+words[1][0]).toUpperCase()
+    :Array.from(name).slice(0,2).join('').toUpperCase()||'??';
+}
 function scientistOf(name){
   for(const s of SCIENTISTS)
     if(name.toLowerCase().endsWith(s.toLowerCase()))return s;
@@ -48,9 +55,9 @@ const _PROVIDER_ASPECT = {
   anthropic: 1,         // 24x24 正方形（Claude logo）
   openai:    256/260,   // ~0.98 (ほぼ正方形)
   google:    1,         // 24x24 正方形（Gemini logo）
-  deepseek:  71.69/52.76,
-  qwen:      1,
-  glm:       1,
+  'opencode-go': 4/5,
+  ...Object.fromEntries(Object.entries(window.OrreryLocalModelMakers).map(
+    ([maker,{aspect}])=>[maker,aspect])),
 };
 // asset の更新が SVG <image> 要素のキャッシュに引っかかるため、ページごとに
 // 一意な version 文字列を付けて確実に最新を取得する（page load ごとに 1 回）。
@@ -67,14 +74,11 @@ function providerKeyFor(g){
   const raw=String((g&&g.provider)||'').toLowerCase();
   // Localは公開backend/localityだけから判定し、engine名やURLから推測しない。
   if(raw==='local'||raw==='strata'||String((g&&g.locality)||'').toLowerCase()==='local'){
-    const model=String(g.model_raw||g.model||'').toLowerCase();
-    if(/(?:^|[\/\s_-])qwen/.test(model))return 'local:qwen';
-    if(/(?:^|[\/\s_-])deepseek/.test(model)&&window.AGENTSTACK_DSH_ENABLED===true)
-      return 'local:deepseek';
-    if(/(?:^|[^a-z0-9])glm/.test(model))return 'local:glm';
-    return 'local';
+    const maker=window.orreryLocalModelMaker(String(g.model_raw||g.model||''),
+      key=>key!=='deepseek'||window.AGENTSTACK_DSH_ENABLED===true);
+    return maker?'local:'+maker:'local';
   }
-  if(_PROVIDER_ASPECT[raw]&&raw!=='qwen'&&raw!=='glm'&&
+  if(Object.hasOwn(_PROVIDER_ASPECT,raw)&&(!Object.hasOwn(window.OrreryLocalModelMakers,raw)||raw==='deepseek')&&
      (raw!=='deepseek'||window.AGENTSTACK_DSH_ENABLED===true))return raw;
   const model=String((g&&g.model)||'').toLowerCase();
   if(/claude|opus|sonnet|haiku|fable|mythos/.test(model))return 'anthropic';
@@ -98,7 +102,7 @@ function providerBadge(provider,x,y,size=14){
   if(!ar)return badge;
   const h=size*.58,w=h*ar;
   badge.appendChild(svgEl('image',{class:'provider-logo','data-provider':maker,
-    href:assetURL(maker),
+    href:assetURL(maker==='opencode-go'?'opencode-go-dark':maker),
     x:(-w/2).toFixed(2), y:(-h/2).toFixed(2),
     width:w.toFixed(2), height:h.toFixed(2),
     preserveAspectRatio:'xMidYMid meet'}));
@@ -244,5 +248,5 @@ function render(name,g,{selected=false,avatar=scientistOf}={}){
     }
     return grp;
 }
-window.OrreryNetworkNode={render,scientistOf,portURL,portraitFallback,providerKeyFor,providerBadge,assetURL,renderLiveStateBubble};
+window.OrreryNetworkNode={initials,render,scientistOf,portURL,portraitFallback,providerKeyFor,providerBadge,assetURL,renderLiveStateBubble};
 })();
