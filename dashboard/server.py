@@ -48,9 +48,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 import urllib.parse
 import urllib.request
-from collections import defaultdict, deque, OrderedDict
+from collections import defaultdict, deque
 from collections.abc import Callable
-from concurrent.futures import Future, wait
 from urllib.parse import urlparse, parse_qs
 
 # Public dashboard compatibility generation (docs/tests read this source).
@@ -85,7 +84,7 @@ if __name__ == '__main__':
 try:
     from dashboard import decode_rate
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
-    from dashboard.display_cache import _TimedReuse
+    from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
     from dashboard import context_observation
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
@@ -105,7 +104,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import hermes_history
     import spawn_failure
     import turn_outcome
-    from display_cache import _TimedReuse
+    from display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse
     from local_model_makers import LOCAL_MAKER_ASSETS
 
 try:
@@ -1427,93 +1426,6 @@ def _batched_registrations() -> _RegistrationIndex | None:
     return index if index is not None and index.load() else None
 
 
-class _DisplayBusy(Exception):
-    """A cold display request waited too long for a shared answer."""
-
-
-class _DisplayReuse:
-    """Keep the last successful display result while one refresh runs per query."""
-
-    WAIT_LIMIT = 30.0
-    STALE_LIMIT = 30.0
-    MAX_ENTRIES = 64
-
-    def __init__(self, seconds: float, clock=time.monotonic) -> None:
-        self._seconds, self._clock = seconds, clock
-        self._lock = threading.Lock()
-        self._generation = 0
-        self._entries = OrderedDict()
-        self._pending = {}
-
-    def invalidate(self):
-        with self._lock:
-            self._generation += 1
-            self._entries.clear()
-
-    def get(self, key, compute, *, deadline: float | None = None):
-        if deadline is None:
-            deadline = time.monotonic() + self.WAIT_LIMIT
-        while True:
-            with self._lock:
-                now = self._clock()
-                entry = self._entries.get(key)
-                if entry is not None:
-                    self._entries.move_to_end(key)
-                    finished, answer = entry
-                    if now - finished < self._seconds:
-                        return answer
-                    if now - finished >= self.STALE_LIMIT:
-                        entry = None
-                pending = self._pending.get(key)
-                leader = pending is None
-                if leader:
-                    pending = self._pending[key] = (self._generation, Future())
-                generation, future = pending
-
-            if entry is not None:
-                if leader:
-                    worker = threading.Thread(target=self._refresh, name="dashboard-display",
-                                              args=(key, compute, generation, future),
-                                              kwargs={"background": True}, daemon=True)
-                    try:
-                        worker.start()
-                    except RuntimeError as error:
-                        with self._lock:
-                            del self._pending[key]
-                            future.set_exception(error)
-                        logging.exception("Unable to start dashboard %s refresh", key[0])
-                return answer
-
-            if leader:
-                self._refresh(key, compute, generation, future)
-            if not wait((future,), timeout=max(0, deadline - time.monotonic())).done:
-                raise _DisplayBusy()
-            with self._lock:
-                if generation != self._generation:
-                    # A POST invalidated this result while it was being built.
-                    if time.monotonic() >= deadline:
-                        raise _DisplayBusy()
-                    continue
-            return future.result()
-
-    def _refresh(self, key, compute, generation, future, *, background=False):
-        try:
-            result = compute()
-        except BaseException as error:
-            with self._lock:
-                del self._pending[key]
-                future.set_exception(error)
-            if background:
-                logging.exception("Dashboard %s refresh failed", key[0])
-        else:
-            with self._lock:
-                if generation == self._generation:
-                    self._entries[key] = (self._clock(), result)
-                    self._entries.move_to_end(key)
-                    if len(self._entries) > self.MAX_ENTRIES:
-                        self._entries.popitem(last=False)
-                del self._pending[key]
-                future.set_result(result)
 
 
 def _is_live_roster_row(row: dict) -> bool:
@@ -14243,6 +14155,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 days = float((q.get("days") or ["4"])[0])
             except ValueError:
+                days = 4.0
+            if not math.isfinite(days):
                 days = 4.0
             # spawn_only=1: for callers that only need the parent/child
             # lineage.  The ORRERY cockpit is one — it was pulling the full
