@@ -1,4 +1,14 @@
 """Thin generation: private synthetic trees, no upstream import or credential call."""
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 import hashlib
 import importlib.util
 import io
@@ -655,7 +665,3 @@ def test_secret_service_ref_projects_to_native_route_and_guard_without_lookup(mo
         fixture.assertEqual(shlex.split(native['key_cmd']), command)
     finally:
         fixture.doCleanups()
-
-
-if __name__ == '__main__':
-    unittest.main()

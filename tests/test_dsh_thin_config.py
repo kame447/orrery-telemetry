@@ -1,4 +1,14 @@
 """Thin generation, local skill discovery and static route admission."""
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 import hashlib
 import importlib.util
 import json
@@ -680,7 +690,3 @@ def test_secret_service_ref_generates_one_reader_and_guard_definition(monkeypatc
         fixture.assertNotIn('service', config)
     finally:
         fixture.doCleanups()
-
-
-if __name__ == '__main__':
-    unittest.main()

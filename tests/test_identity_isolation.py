@@ -7,6 +7,16 @@ Runnable two ways (no third-party dependency required):
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 import os
 import pathlib
 import subprocess
@@ -348,22 +358,8 @@ def test_doctor_and_hook_do_not_print_owner_token_value():
     assert "registration_token" in reminder
 
 
-def _main() -> int:
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"PASS {name}")
-            except (AssertionError, subprocess.CalledProcessError) as error:
-                failures += 1
-                print(f"FAIL {name}: {error}")
-    print(f"\n{'ALL PASSED' if not failures else f'{failures} FAILED'}")
-    return 1 if failures else 0
 
 
-if __name__ == "__main__":
-    sys.exit(_main())
 
 
 def _bootstrap_resume_fixture(
