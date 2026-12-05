@@ -312,7 +312,8 @@ jobs:
           while IFS= read -r file; do replay_args+=("--ignore=$file"); done <<< "$files"
           set --
           if [[ "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 ]]; then
-            set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-linux-evidence="$RUNNER_TEMP/macos.json"
+            set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-linux-evidence="$RUNNER_TEMP/macos.json" \
+              --ci-linux-timing="$RUNNER_TEMP/macos-timing.json"
           fi
           # -n auto: the suite is a long tail of process-spawning rehearsals (12 min serial on
           # this runner); --dist loadfile keeps one file's tests on one worker, since files
@@ -341,6 +342,14 @@ jobs:
           name: linux-split-evidence-macos
           path: ${{ runner.temp }}/macos.json
           if-no-files-found: error
+          overwrite: true
+      - name: Upload advisory macOS phase timings
+        if: ${{ !cancelled() && steps.full.outcome == 'success' && needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-full-timing
+          path: ${{ runner.temp }}/macos-timing.json
+          if-no-files-found: warn
           overwrite: true
 
   test-plan:

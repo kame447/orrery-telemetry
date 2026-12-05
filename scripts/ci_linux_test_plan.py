@@ -89,8 +89,8 @@ class CaseEvidence:
         self.path = path
         self.timing_path = timing_path
         self.timings = {}
-        # Capture the complete Ubuntu job. On macOS, only the cases in this
-        # split are relevant to the gate.
+        # On macOS, only the cases in this split are relevant to the gate.
+        # Timing, when requested, describes every executed case on either lane.
         self.tracked = MACOS_CASES | ubuntu_cases() if lane == "macos" else None
         self.reports = []
 
@@ -103,15 +103,13 @@ class CaseEvidence:
         if not records_outcome and self.timing_path is None:
             return
         case = case_key(report.nodeid)
-        if self.tracked is not None and case not in self.tracked:
-            return
         if self.timing_path is not None:
             # Only hashed case keys, worker IDs and phase durations: no raw
             # parameter values, captured output or fixture contents.
             worker = getattr(report, "worker_id", None) or "local"
             phases = self.timings.setdefault((case, worker), {})
             phases[report.when] = phases.get(report.when, 0.0) + report.duration
-        if records_outcome:
+        if records_outcome and (self.tracked is None or case in self.tracked):
             self.reports.append((case, report.outcome))
 
     def pytest_sessionfinish(self):
