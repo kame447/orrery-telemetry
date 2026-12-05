@@ -64,6 +64,26 @@ def test_neutral_identity_and_all_shared_sections_are_kept_byte_for_byte():
     assert renderer.parse(output)[2] == 'harness'
 
 
+def test_all_harnesses_receive_the_same_refusal_rule(tmp_path):
+    from hooks import gemini_interactive, harness_child
+
+    rule = b'Do not use another tool, a shell command, or another application to carry out\nthe refused action.'
+    shared = renderer.tool_refusal_block()
+    assert shared in render()
+    fresh = harness_child.fresh_instructions(tmp_path / 'state', ROOT)
+    assert shared in fresh.read_bytes()
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    gemini_interactive.write_tool_refusal_rule(workspace)
+    agy_rule = workspace / gemini_interactive.TOOL_REFUSAL_RULE
+    assert agy_rule.read_bytes() == gemini_interactive.RULE_HEADER + shared
+    assert agy_rule.read_bytes().startswith(b'---\ntrigger: always_on\n---\n')
+    assert shared.count(rule) == 1
+    for prefix in (ROOT, ROOT / 'templates/fresh'):
+        assert (prefix / 'claude/CLAUDE.md').read_bytes().count(rule) == 1
+        assert (prefix / 'codex/AGENTS.md').read_bytes().count(rule) == 1
+
+
 @pytest.mark.parametrize('start,end', re.findall(
     rb'^<!-- include: (.+) UNTIL (.+) -->$',
     (ROOT / 'bin/lib/harness_instructions.md').read_bytes(), re.M))
@@ -80,32 +100,25 @@ def test_shared_boundary_changes_fail_instead_of_silently_dropping_rules(mutatio
 
 
 @pytest.mark.parametrize('provider,name', [('claude', 'CLAUDE.md'), ('codex', 'AGENTS.md')])
-def test_managed_identity_messages_are_conditional_hook_diagnostics(provider, name):
+def test_managed_blocks_omit_identity_diagnostics(provider, name):
     template = (ROOT / provider / name).read_bytes()
-    output = renderer.render(provider, template, '/fixture/install', '/fixture/project').decode()
-    conditions = {
-        'identity-unavailable': 'If there is no ORRERY identity, registration, or session binding,',
-        'identity-binding-unresolved': 'If an existing ORRERY registration has an unresolved identity binding,',
-    }
-    for key, condition in conditions.items():
-        message = renderer.MESSAGES[key]
-        assert not any(line.lstrip().startswith(message) for line in output.splitlines())
-        assert f'{condition}\nan ORRERY hook can report this diagnostic:\n\n> `{message}`' in output
-        assert output.count(message) == 1
+    output = renderer.render(provider, template, '/fixture/install', '/fixture/project')
+    assert b'__ORRERY_IDENTITY_' not in template
+    assert all(message.encode() not in output for message in renderer.MESSAGES.values())
 
 
 @pytest.mark.parametrize('provider,name,digest', [
-    ('claude', 'CLAUDE.md', 'd4ea1d061bfb69fb75b2ed53377694f08b5589c6bd8131d52a35467a5624fd89'),
-    ('codex', 'AGENTS.md', '350341ff6eee9705513f04c0f448cafb9a32400af0adcc4aa3ca216b1f22585e'),
+    ('claude', 'CLAUDE.md', 'a1cf765deaa588be21d28bd6b18f9a1f4de47ec8bd31fd7fb2f80c02872a9ba4'),
+    ('codex', 'AGENTS.md', 'd05a4f9709e1e0a386ff727537c7e854b5c4050b4bcc3bb2488e1f44387ea661'),
 ])
 def test_program_output_matches_scope_adjusted_baseline(provider, name, digest):
     # Reviewed against af1e33d0: each provider template adds exactly four lines
     # requiring physical absolute paths in managed workspace-v1 sessions,
     # the same paths for renew/release, unchanged legacy paths/globs, and no
     # inferred cwd. Then each adds the eight-line "## Showing Files" section
-    # (show_files before the final message). The renderer is unchanged; pin
-    # the intended full output. #630 quotes each identity diagnostic only
-    # under the condition in which a hook can report it.
+    # (show_files before the final message). #607 adds the shared tool-refusal
+    # rule, and #611 tells agents to end their turn after a completion report
+    # or a blocking question. #393 keeps both identity diagnostics in hooks.
     output = renderer.render(provider, (ROOT / provider / name).read_bytes(), '/fixture/install', '/fixture/project')
     assert hashlib.sha256(output).hexdigest() == digest
 

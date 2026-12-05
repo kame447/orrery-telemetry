@@ -1,58 +1,412 @@
 """Selected full-screen mobile Conversation, using synthetic local APIs."""
 import time
 import json
+import threading
 
 import pytest
 
-from mobile_reader_browser import AREA, MAIL_MARKDOWN, assert_mail_markdown, phone  # noqa: F401
+from mobile_reader_browser import AREA, MAIL_MARKDOWN, assert_mail_markdown, fail_snapshot_fetch, phone  # noqa: F401
 
 
-def test_mobile_lists_update_existing_context_meter(phone):
+def test_mobile_lists_update_an_antigravity_context_meter(phone):
     _, js, wait, state = phone
     agent = state["snapshot"]["agents"][0]
-    agent.update(ctx_used=None)
+    agent.update(provider="google", model="gemini-4-argon", ctx_used=None)
     refresh = "document.dispatchEvent(new Event('visibilitychange'))"
     js("OrreryMobileTerminal.close();OrreryMobileGraph.show();" + refresh)
     working = "document.querySelector('#graph-working-agents [data-name=SampleAgent]')"
     wait(working + "!==null")
-    wait("OrreryMobileGraph.agents()[0]?.ctx_used===null")
+    wait("OrreryMobileGraph.agents()[0]?.provider==='google'")
     js("document.querySelector('[data-agent-status=work] summary').click()")
     meter = working + "?.querySelector('.agent-context-meter')"
     assert js(meter + "===null")
+
     agent["ctx_used"] = 14
     js(refresh)
     wait(meter + "?.getAttribute('aria-valuenow')==='86'")
     assert js(meter + ".firstElementChild.style.width") == "86%"
+
     js("OrreryMobileWorkspace.readerEntry('SampleAgent',null).click()")
     picker = "document.querySelector('.workspace-agent-choice .agent-context-meter')"
     wait(picker + "?.getAttribute('aria-valuenow')==='86'")
     assert js(picker + ".getBoundingClientRect().width") > 0
-    checkbox = "document.querySelector('.workspace-agent-choice input')"
-    js(checkbox + ".focus()")
+
     agent["ctx_used"] = 100
     js(refresh)
     wait(picker + "?.getAttribute('aria-valuenow')==='0'")
-    assert js(checkbox + "===document.activeElement")
-    assert js(checkbox + ".checked")
-    for invalid in (True, -1, 101, "50", None):
-        agent["ctx_used"] = invalid
-        js(refresh)
-        wait("OrreryMobileGraph.agents()[0]?.ctx_used===" + json.dumps(invalid))
-        wait(picker + "===null && " + meter + "===null")
-    agent["ctx_used"] = 0
-    js(refresh)
-    wait(picker + "?.getAttribute('aria-valuenow')==='100'")
-    snapshot = state["snapshot"]
-    old = snapshot["sources"]["graph"]
-    snapshot["sources"]["graph"] = dict(status="stale", observed_at=time.time()-45, age_seconds=45)
+    state["snapshot"]["sources"]["agents"] = dict(status="stale", observed_at=time.time() - 45, age_seconds=45)
     js(refresh)
     wait(picker + "===null && " + meter + "===null")
-    snapshot["sources"]["graph"] = old
+
+
+SUMMARY = ("[...document.querySelectorAll('.reader-summary>span')]"
+           ".filter(s=>!s.classList.contains('reader-chev')).map(s=>[s.className,s.textContent])")
+
+
+def test_reader_summary_line_names_the_model_and_opens_its_detail(phone):
+    _, js, wait, state = phone
+    agent = state['snapshot']['agents'][0]
+    agent.update(model='claude-opus-4-5-20251101', model_display='Opus 4.5', harness='claude',
+                 effort='xhigh', effort_step=4, effort_index=3, effort_count=5, ctx_used=38)
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait(SUMMARY + ".length===3")
+    assert js(SUMMARY) == [['reader-model', 'Opus 4.5'], ['reader-harness', 'Claude Code'],
+                           ['reader-ticks', '']]
+    assert js("[...document.querySelectorAll('.reader-ticks i.on')].length") == 4
+    # The raw identifier stays off the line; it is inside the detail and behind a press.
+    assert js("document.querySelector('.reader-summary').textContent.includes('claude-opus')") is False
+    assert js("document.querySelector('.reader-summary').getAttribute('aria-expanded')") == 'false'
+
+    # The bar keeps its second line inside the bar, above the record.
+    assert js("""(() => {
+        const bar = document.querySelector('.reader-bar').getBoundingClientRect();
+        const line = document.querySelector('.reader-summary').getBoundingClientRect();
+        const first = document.querySelector('.conversation-byline')?.getBoundingClientRect();
+        return line.height >= 30 && line.top >= bar.top && line.bottom <= bar.bottom
+            && line.right <= innerWidth && (!first || first.top >= bar.bottom);
+    })()""")
+
+    # A press opens the detail; the bar's height and the record do not move.
+    height = js("document.querySelector('.reader-bar').offsetHeight")
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+    assert js("document.querySelector('.reader-summary').getAttribute('aria-expanded')") == 'true'
+    rows = js("[...document.querySelectorAll('.reader-detail-row')].map(r=>r.getAttribute('aria-label'))")
+    assert rows == ['Model', 'Model id', 'Harness', 'Effort', 'Context', 'Computer use', 'Browser use']
+    # The desktop's rule: an icon carries the row, the name lives in the tooltip.
+    assert js("[...document.querySelectorAll('.reader-detail-row')].every(r=>r.querySelector('svg.reader-detail-icon'))")
+    # The icons are drawn with the shared sprite's stroke, not as filled blobs.
+    assert js("[...document.querySelectorAll('.reader-detail-row svg')].every(s=>s.classList.contains('mobile-icon')" +
+              "&&getComputedStyle(s).stroke!=='none'&&parseFloat(getComputedStyle(s).strokeWidth)>0" +
+              "&&s.getBoundingClientRect().width>=14)")
+    # Focus lands on the panel for a screen reader; a programmatic focus on the
+    # close button would paint its ring every time the panel opens.
+    assert js("document.activeElement===document.querySelector('.reader-detail')")
+    assert js("document.querySelector('.reader-detail-close').getBoundingClientRect().width>0")
+    assert js("document.querySelector('.reader-detail .reader-detail-word').textContent") == 'xhigh'
+    # A scrubber with one stop per level: five for Claude, four ticks between
+    # them, the thumb on xhigh — and no numbers anywhere in the row.
+    assert js("document.querySelectorAll('.reader-scrubber').length") == 1
+    assert js("document.querySelector('.reader-scrubber').getAttribute('role')") == 'slider'
+    assert js("document.querySelector('.reader-scrubber').getAttribute('aria-disabled')") == 'true'
+    assert js("document.querySelector('.reader-scrubber').getAttribute('aria-valuemin')") == '1'
+    assert js("document.querySelector('.reader-scrubber').getAttribute('aria-valuemax')") == '5'
+    assert js("document.querySelector('.reader-scrubber').getAttribute('aria-valuetext')") == 'xhigh'
+    assert js("document.querySelectorAll('.reader-scrubber-ticks i').length") == 4
+    assert js("Math.round(parseFloat(document.querySelector('.reader-scrubber-fill').style.width))") == 75
+    assert js("getComputedStyle(document.querySelector('.reader-scrubber')).pointerEvents") == 'none'
+    assert js("document.querySelector('.reader-scrubber').querySelectorAll('button,[tabindex]').length") == 0
+    assert not js("[...document.querySelectorAll('.reader-detail-row')][3].innerText.match(/\\d/)")
+    assert js("document.querySelector('.reader-detail .reader-detail-context b').textContent") == '38% used'
+    # Effort is shown, never offered as a control.
+    assert js("[...document.querySelectorAll('.reader-detail button')].filter(b=>/low|max|xhigh/.test(b.textContent)).length") == 0
+    assert js("document.querySelector('.reader-bar').offsetHeight") == height
+
+    js("document.querySelector('.reader-detail-close').click()")
+    wait("!document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+    assert js("document.querySelector('.reader-summary').getAttribute('aria-expanded')") == 'false'
+
+    # Press again opens, a press on the line closes, Escape closes too.
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+    js("document.querySelector('.reader-summary').click()")
+    wait("!document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+
+
+@pytest.mark.parametrize('phone', [{'session': True}], indirect=True)
+def test_reader_detail_offers_the_session_controls_for_permissions(phone):
+    _, js, wait, state = phone
+    agent = state['snapshot']['agents'][0]
+    agent.update(running=True, computer_use='view', browser_use=False)
+    state['gate'] = threading.Event()
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("OrreryMobileProfile.agent('SampleAgent')?.computer_use==='view'")
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+    assert js("[...document.querySelectorAll('.reader-detail-change')].map(b=>b.textContent)") == [
+        'View›', 'Off›']
+    assert js("document.querySelector('.reader-detail-note')") is None
+    js("document.querySelector('.reader-detail-change').click()")
+    wait("document.querySelector('.reader-session-sheet')?.open===true")
+
+
+def test_reader_summary_long_press_copies_the_model_id(phone):
+    _, js, wait, state = phone
+    raw = 'claude-opus-4-5-20251101'
+    state['snapshot']['agents'][0].update(model=raw, model_display='Opus 4.5',
+                                          harness='claude', effort='xhigh', effort_step=4)
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("document.querySelector('.reader-summary .reader-model')?.textContent==='Opus 4.5'")
+    js("""(() => {
+        window.__copied = [];
+        Object.defineProperty(navigator, 'clipboard', {configurable: true,
+            value: {writeText: text => { window.__copied.push(text); return Promise.resolve(); }}});
+    })()""")
+    js("document.querySelector('.reader-summary').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))")
+    time.sleep(.6)
+    js("document.querySelector('.reader-summary').dispatchEvent(new PointerEvent('pointerup',{bubbles:true}))")
+    js("document.querySelector('.reader-summary').click()")
+    wait("window.__copied.length===1")
+    assert js("window.__copied[0]") == raw
+    # The hold is a copy, not a chip: the toast carries the outcome only, and
+    # the panel stays shut.
+    wait("document.querySelector('.reader-toast').classList.contains('on')===true", 3)
+    assert js("document.querySelector('.reader-toast').textContent") == 'Copied'
+    assert js("document.querySelector('.reader-toast').textContent.includes('claude')") is False
+    assert js("document.querySelector('.reader-detail')?.hasAttribute('data-open')") is not True
+    # iOS must not raise its callout or start a text selection under the hold.
+    assert js("getComputedStyle(document.querySelector('.reader-summary')).userSelect") == 'none'
+    assert js("document.querySelector('.reader-summary').title") == 'Agent details. Hold to copy the model id.'
+
+
+def test_reader_detail_shows_decode_speed_only_while_running(phone):
+    _, js, wait, state = phone
+    agent = state['snapshot']['agents'][0]
+    refresh = "document.dispatchEvent(new Event('visibilitychange'))"
+
+    def rows():
+        js("document.querySelector('.reader-summary').click()")
+        wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+        labels = js("[...document.querySelectorAll('.reader-detail-row')].map(r=>r.getAttribute('aria-label'))")
+        text = js("document.querySelector('.reader-detail-row[aria-label=Decode] .reader-detail-value')?.textContent")
+        dim = js("document.querySelector('.reader-detail-row[aria-label=Decode] .reader-detail-value')?.classList.contains('dim')")
+        js("document.querySelector('.reader-detail-close').click()")
+        wait("!document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+        return labels, text, dim
+
+    baseline, _, _ = rows()
+    assert 'Decode' not in baseline
+
+    agent.update(decode_tps=120, decode_avg_tps=95, decode_active=True)
     js(refresh)
-    wait(picker + "?.getAttribute('aria-valuenow')==='100'")
-    snapshot["sources"]["agents"] = dict(status="stale", observed_at=time.time()-45, age_seconds=45)
+    wait("OrreryMobileProfile.agent('SampleAgent')?.decode_tps===120")
+    labels, text, dim = rows()
+    assert 'Decode' in labels and text == '~120 tok/s · avg 95' and dim is False
+
+    agent['decode_active'] = False
     js(refresh)
-    wait(picker + "===null && " + meter + "===null")
+    wait("OrreryMobileProfile.agent('SampleAgent')?.decode_active===false")
+    labels, text, dim = rows()
+    assert 'Decode' in labels and text == '~120 tok/s · avg 95' and dim is True
+
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail[data-open] [aria-label=Decode]')!==null")
+    for key in ('decode_tps', 'decode_avg_tps', 'decode_active'):
+        agent.pop(key, None)
+    js(refresh)
+    wait("OrreryMobileProfile.agent('SampleAgent')?.decode_tps===undefined")
+    wait("document.querySelector('.reader-detail[data-open]')!==null && "
+         "document.querySelector('.reader-detail [aria-label=Decode]')===null")
+    js("document.querySelector('.reader-detail-close').click()")
+    labels, _, _ = rows()
+    assert labels == baseline
+
+
+@pytest.mark.parametrize('phone', [dict(block_quota=True)], indirect=True)
+@pytest.mark.parametrize('elapsed_seconds', [0, 701])
+def test_snapshot_fetch_failure_hides_decode_in_open_reader_details(phone, elapsed_seconds):
+    _, js, wait, state = phone
+    state['snapshot']['agents'][0].update(decode_tps=400, decode_avg_tps=600,
+                                         decode_active=False, decode_estimated=True)
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("OrreryMobileProfile.agent('SampleAgent')?.decode_tps===400")
+    js("document.querySelector('.reader-summary').click()")
+    detail = "document.querySelector('.reader-detail[data-open]')"
+    decode = detail + "?.querySelector('[aria-label=Decode] .reader-detail-value')"
+    wait(decode + "?.textContent==='~400 tok/s · avg 600'")
+
+    fail_snapshot_fetch(js, wait, elapsed_seconds=elapsed_seconds)
+    # The fork closes open details when roster identity cannot be verified.
+    # Do not retain permission controls or decode readings on a stale roster.
+    assert js(detail + "===null")
+    assert js("document.querySelector('.reader-detail [aria-label=Decode]')===null")
+    assert js("document.querySelector('.reader-summary').getAttribute('aria-expanded')") == 'false'
+    assert js("OrreryMobileProfile.agent('SampleAgent')?.decode_tps===undefined")
+    assert js("OrreryMobileProfile.agent('SampleAgent')?.act_state==='work'")
+    js("document.querySelector('.reader-summary').click()")
+    assert js(detail + "===null")
+
+
+def test_reader_browser_row_uses_the_desktop_words(phone):
+    _, js, wait, state = phone
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+    for mode, shown in (('off', 'Off'), ('temporary', 'Temporary Chrome'), ('personal', 'My Chrome')):
+        state['snapshot']['agents'][0].update(browser_use=True, browser_mode=mode)
+        js("document.dispatchEvent(new Event('visibilitychange'))")
+        wait("OrreryMobileProfile.agent('SampleAgent')?.browser_mode===" + repr(mode))
+        js("document.querySelector('.reader-detail-close').click()")
+        time.sleep(.25)
+        js("document.querySelector('.reader-summary').click()")
+        wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+        assert js("[...document.querySelectorAll('.reader-detail-row')].at(-1).innerText") == shown, mode
+    # A row with no recorded mode keeps the coarse boolean, never a made-up mode.
+    state['snapshot']['agents'][0].update(browser_use=True, browser_mode=None)
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("OrreryMobileProfile.agent('SampleAgent')?.browser_mode===undefined||OrreryMobileProfile.agent('SampleAgent')?.browser_mode===null")
+    js("document.querySelector('.reader-detail-close').click()")
+    time.sleep(.25)
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+    assert js("[...document.querySelectorAll('.reader-detail-row')].at(-1).innerText") == 'On'
+
+
+def test_reader_bar_drops_the_second_line_when_there_is_nothing_to_name(phone):
+    _, js, wait, state = phone
+    with_values = "document.querySelector('.reader-bar').offsetHeight"
+    state['snapshot']['agents'][0].update(model='claude-opus-4-5-20251101', model_display='Opus 4.5',
+                                          harness='claude', effort='xhigh', effort_step=4)
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("document.querySelector('.reader-summary')?.hidden===false")
+    tall = js(with_values)
+    # No model, no harness, no effort: the line goes and the bar loses its height.
+    state['snapshot']['agents'][0].update(model='', model_display='', harness=None, effort=None, effort_step=None)
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("document.querySelector('.reader-summary')?.hidden===true")
+    short = js(with_values)
+    assert (tall, short) == (92, 48), (tall, short)
+    assert js("document.querySelector('.reader-bar h2').textContent") == 'SampleAgent'
+
+
+def test_reader_detail_keeps_recorded_default_effort_visible(phone):
+    _, js, wait, state = phone
+    state['snapshot']['agents'][0].update(model='gpt-6-sol', model_display='GPT-6 Sol', harness='codex',
+                                          effort='default', effort_step=0, effort_count=6)
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("document.querySelector('.reader-summary .reader-harness')?.textContent==='Codex CLI'")
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+    # A recorded `default` is not one of the six detents: no fill, no thumb, but
+    # still a named level rather than "not recorded".
+    assert js("document.querySelector('.reader-detail .reader-detail-word').textContent") == 'default'
+    assert js("document.querySelector('.reader-scrubber').getAttribute('aria-valuemax')") == '6'
+    assert js("document.querySelector('.reader-scrubber-fill').style.width") == '0%'
+    assert js("document.querySelector('.reader-scrubber-thumb').classList.contains('is-off')")
+    assert js("!document.querySelector('.reader-scrubber').hasAttribute('aria-valuenow')")
+    assert js("!document.querySelector('.reader-detail').innerText.includes('not recorded')")
+    # And it still counts as a fact on the summary line: the meter is drawn.
+    assert js("document.querySelectorAll('.reader-summary .reader-ticks i').length") == 5
+
+
+def test_reader_detail_closes_on_outside_tap_after_a_redraw(phone):
+    _, js, wait, _ = phone
+    wait("document.querySelector('.reader-summary')!==null")
+    # A redraw replaces the bar and the panel; the outside tap must still close
+    # the panel that is on screen now, not one that left with the old bar.
+    for _ in range(2):
+        js("OrreryMobileTerminal.open('SampleAgent')")
+        wait("document.querySelector('.reader-summary')!==null")
+        js("document.querySelector('.reader-summary').click()")
+        wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+        js("document.querySelector('.conversation').click()")
+        wait("!document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+        assert js("document.querySelector('.reader-summary').getAttribute('aria-expanded')") == 'false'
+
+
+@pytest.mark.parametrize('phone', [{'session': True}], indirect=True)
+def test_reader_change_row_leaves_the_detail_open_when_the_sheet_cannot_open(phone):
+    _, js, wait, _ = phone
+    wait("document.querySelector('.reader-session-trigger')!==null")
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+    # A trigger that cannot fire (review wait, no epoch) must not eat the panel.
+    js("document.querySelector('.reader-session-trigger').disabled=true")
+    js("document.querySelector('.reader-detail-change').click()")
+    assert js("document.querySelector('.reader-detail').hasAttribute('data-open')")
+    assert js("document.querySelector('.reader-summary').getAttribute('aria-expanded')") == 'true'
+
+
+def test_reader_model_id_row_wraps_a_long_id(phone):
+    _, js, wait, state = phone
+    long_id = 'meta-llama/Llama-3.3-70B-Instruct-Turbo-Quality-2026-v2'
+    state['snapshot']['agents'][0].update(model=long_id, model_display='Llama 3.3 70B', harness='hermes')
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("document.querySelector('.reader-summary .reader-model')?.textContent==='Llama 3.3 70B'")
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+    # The id is readable in full: it wraps inside the row rather than ending in
+    # an ellipsis, and the row carries it as a tooltip too.
+    assert js("document.querySelector('.reader-detail .reader-detail-value.mono').textContent") == long_id
+    assert js("getComputedStyle(document.querySelector('.reader-detail .reader-detail-value.mono')).whiteSpace") == 'normal'
+    assert js("""(() => {
+        const el = document.querySelector('.reader-detail .reader-detail-value.mono');
+        return el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().height > 20;
+    })()""")
+    assert js("document.querySelector('.reader-detail .reader-detail-value.mono').title") == long_id
+
+
+def test_local_inkling_uses_thinking_machines_logo_in_reader(phone):
+    _, js, wait, state = phone
+    state['snapshot']['agents'][0].update(provider='local', locality='local', model='inkling-2-mini')
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("OrreryMobileProfile.forName('SampleAgent')?.model === 'inkling-2-mini'")
+    js("OrreryMobileTerminal.close();OrreryMobileTerminal.open('SampleAgent')")
+    wait("document.querySelector('.conversation-avatar .provider-logo[data-provider=thinking-machines]') !== null")
+    assert js("""(async()=>{
+        const logo=document.querySelector('.conversation-avatar .provider-logo[data-provider=thinking-machines]');
+        const source=logo.getAttribute('href');
+        const image=new Image();
+        image.src=source;
+        await image.decode();
+        return source;
+    })()""") == '/assets/thinking-machines.svg'
+
+
+def test_reader_unknown_permissions_disclose_reasons_without_resizing_header(phone):
+    _, js, wait, state = phone
+    height = js("document.querySelector('.reader-bar').offsetHeight")
+    state['snapshot']['agents'][0].update(
+        computer_use_reason='Screen relay mode could not be verified',
+        browser_use_reason='Chrome launch flag was not recorded')
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("document.querySelector('.reader-permission-reasons')?.textContent.includes('Screen relay mode could not be verified')")
+    assert js("document.querySelector('.reader-permission-summary').textContent") == 'Unknown'
+    assert js("document.querySelectorAll('.reader-permission[data-state=unknown]').length") == 2
+    assert not js("document.querySelector('.reader-permission-details').open")
+    js("document.querySelector('.reader-permission-summary').click()")
+    assert js("document.querySelector('.reader-permission-details').open")
+    assert js("[...document.querySelector('.reader-permission-reasons').children].map(row=>row.textContent)") == [
+        'Computer use: Screen relay mode could not be verified',
+        'Browser use: Chrome launch flag was not recorded',
+    ]
+    assert js("document.querySelector('.reader-bar').offsetHeight") == height
+
+
+def test_reader_shows_known_and_unknown_permission_states_without_harness_specific_markup(phone):
+    _, js, wait, state = phone
+    agent = state['snapshot']['agents'][0]
+    assert js("document.querySelector('.reader-permission-summary').textContent") == 'Unknown'
+    agent.update(computer_use='view', browser_use=False)
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("document.querySelector('.reader-permission[data-state=view]') !== null")
+    assert js("Array.from(document.querySelectorAll('.reader-permission')).map(mark=>mark.title)") == [
+        'Computer use: View','Browser use: Off']
+    agent.update(computer_use_source='relay', browser_use_source='launch')
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("document.querySelector('.reader-permission[data-state=view]')?.title.includes('Current screen relay')")
+    assert js("Array.from(document.querySelectorAll('.reader-permission')).map(mark=>mark.title)") == [
+        'Computer use: View. Current screen relay', 'Browser use: Off. ORRERY launch selection']
+
+
+def two_pane_targets():
+    return [
+        dict(choice='fixture-choice', name='SampleAgent', pane_label='Window 0 · pane 0',
+             revision='fixture-revision'),
+        dict(choice='fixture-second', name='SampleAgent', pane_label='Window 2 · pane 2',
+             revision='fixture-second-revision'),
+    ]
+
+
+def open_with_two_panes(phone):
+    _, js, wait, state = phone
+    state['targets'] = two_pane_targets()
+    js('OrreryMobileTerminal.close()')
+    wait("!document.querySelector('#terminal-sheet').open&&history.state?.orreryConversation!==true")
+    js("OrreryMobileTerminal.open('SampleAgent')")
+    wait("document.querySelectorAll('.terminal-choices button').length===2")
+    assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('.reader-input-target')===null")
+    js("document.querySelector('.terminal-choices button').click()")
+    wait("document.querySelector('#terminal-text')?.disabled===false")
 
 
 @pytest.mark.parametrize('theme',['dark','light'])
@@ -164,13 +518,16 @@ def test_open_mail_thread_tracks_sender_and_body_end(phone,theme):
     wait("threadCard.querySelector('.conversation-mail-thread').getClientRects().length===0")
 
 
-def test_light_reader_provider_seat_uses_paper_tokens(phone):
-    _,js,wait,_=phone
-    from pathlib import Path
-    js((Path(__file__).resolve().parents[1]/'dashboard/theme_core.js').read_text())
-    js("document.documentElement.dataset.colorTheme='light';Object.entries(AgentStackColorThemeCore.deriveWarmPaperLightTheme().cssVariables).forEach(([k,v])=>document.documentElement.style.setProperty(k,v))")
-    wait("document.querySelector('.conversation-avatar .provider-seat')!==null")
-    assert js("""(()=>{const seat=getComputedStyle(document.querySelector('.conversation-avatar .provider-seat')),probe=document.createElement('span');probe.style.background='var(--panel)';probe.style.border='1px solid var(--hair)';document.body.append(probe);const expected=getComputedStyle(probe),matches=seat.fill===expected.backgroundColor&&seat.stroke===expected.borderTopColor;probe.remove();return matches})()""")
+def test_light_reader_provider_badge_uses_original_artwork_on_ink(phone):
+    _, js, wait, _ = phone
+    js("document.querySelector('#mobile-theme').click()")
+    wait("document.querySelector('.conversation-avatar .provider-logo')!==null")
+    assert js("""(()=>{
+        const badge=document.querySelector('.conversation-avatar .provider-badge:has(.provider-logo)');
+        const seat=getComputedStyle(badge.querySelector('.provider-seat'));
+        const logo=getComputedStyle(badge.querySelector('.provider-logo'));
+        return [seat.fill,seat.stroke,logo.filter];
+    })()""") == ['rgb(37, 35, 31)', 'rgb(131, 129, 121)', 'none']
 
 
 def test_open_long_mail_refresh_and_poll_keep_reader_position(phone):
@@ -367,6 +724,93 @@ def test_compact_record_stays_a_short_activity_line(phone):
     assert js("document.querySelector('[data-id=compact] .conversation-speaker-name')===null")
 
 
+@pytest.mark.parametrize('provider,elapsed', [
+    ('claude', '12s'), ('codex', '2m 03s'), ('dsh', '7s'), ('dsh', '1m 3s'),
+    ('hermes', '9s'), ('hermes', ''),
+])
+def test_mobile_compaction_observation_and_record(phone, provider, elapsed):
+    import base64
+    import os
+    from pathlib import Path
+    from dashboard.mobile_history import project_page
+    from dashboard.mobile_projection import project_agent
+    from test_mobile_steps import fixtures, raw
+
+    client, js, wait, state = phone
+    sequence = fixtures(provider)[:3] if provider in {'claude', 'codex'} else [
+        {**raw('prompt', 'text', 'user'), 'text': 'Please keep the main findings.'}]
+
+    def set_record():
+        state.update(provider=provider, events=project_page(dict(
+            ok=True, provider=provider, events=sequence))[0])
+
+    def refresh():
+        js("document.dispatchEvent(new Event('visibilitychange'))")
+
+    folder = os.environ.get('MOBILE_COMPACTION_CAPTURE_DIR')
+
+    def capture(stage):
+        if folder and elapsed:
+            for theme in ('dark', 'light'):
+                js("if(document.documentElement.dataset.colorTheme!==" + json.dumps(theme) + ")document.querySelector('#mobile-theme').click()")
+                js('document.fonts.ready')
+                image = client.call('Page.captureScreenshot', format='png', captureBeyondViewport=False)['data']
+                (Path(folder) / f'{provider}-{elapsed.split()[0]}-{theme}-{stage}.png').write_bytes(base64.b64decode(image))
+
+    roster = state['snapshot']['agents']
+    base = {**roster[0], 'work_disp': '41s'}
+    if provider in {'dsh', 'hermes'}:
+        # Their general activity probe can be unknown during manual compaction.
+        base['act_state'] = None
+    roster[0] = project_agent({**base, 'reader_phase': 'compacting', 'reader_phase_elapsed': elapsed})
+    set_record()
+    js("OrreryMobileTerminal.close();OrreryMobileTerminal.open('SampleAgent')")
+    refresh()
+    label = """[...document.querySelectorAll('.conversation-activity, .conversation-steps:not([hidden]) .conversation-steps-heading')]
+      .filter(el=>el.textContent.startsWith('Compacting context…'))"""
+    wait(label + '.length===1')
+    wait("document.querySelector('[data-id=" + sequence[0]['id'] + "]')!==null")
+    assert js(label + "[0].className") == 'conversation-activity'
+    assert js(label + '[0].textContent') == 'Compacting context…' + (' · '+elapsed if elapsed else '')
+    if provider in {'claude', 'codex'}:
+        assert js("document.querySelector('.conversation-steps:not([hidden]) .conversation-steps-heading').textContent") == ''
+    assert js(label + "[0].getBoundingClientRect().width<=document.querySelector('.conversation-list').clientWidth")
+    capture('active')
+
+    # Stale roster data must not continue to advertise compaction.
+    if not elapsed:
+        state['snapshot']['sources']['agents'] = {**state['snapshot']['sources']['agents'], 'status': 'stale'}
+        refresh()
+        wait(label + '.length===0')
+
+    finished = {**raw('compacted', 'system', 'system'), 'text': 'Context compacted',
+                'detail': 'Earlier context was summarized.'}
+    sequence.append(finished)
+    if provider == 'claude':
+        sequence.extend([
+            {**raw('compact-command', 'text', 'user'), 'text':
+                '<command-name>/compact</command-name><command-message>compact</command-message><command-args>Keep findings</command-args>'},
+            {**raw('compact-output', 'text', 'user'), 'text':
+                '<local-command-stdout>\x1b[32mCompacted (ctrl+o to see full summary)\x1b[0m</local-command-stdout>'},
+            {**raw('other-output', 'text', 'user'), 'text':
+                '<local-command-stdout>\x1b[32mReady\x1b[0m</local-command-stdout><local-command-stderr>\x9b1mWarning\x9b0m</local-command-stderr>'},
+        ])
+    # A completion must stay visible among adjacent tools.
+    sequence.extend([{**raw('next-tool'), 'text': 'Read'}, {**raw('next-tool-2'), 'text': 'Read'}])
+    roster[0] = project_agent({**base, 'act_state': 'wait'})
+    set_record()
+    refresh()
+    wait("document.querySelector('[data-id=compacted]')!==null&&"+label+'.length===0')
+    assert js("document.querySelector('[data-id=compacted]').innerText") == 'Context compacted'
+    assert not js("document.querySelector('[data-id=compacted]').hidden")
+    assert js("document.querySelectorAll('.conversation-tool-label').length") >= 3
+    if provider == 'claude':
+        for element in ('compact-command', 'compact-output'):
+            assert js(f"document.querySelector('[data-id={element}]').hidden")
+        assert js("[...document.querySelectorAll('[data-id=other-output] code')].map(c=>c.textContent)") == ['Ready', 'Warning']
+    capture('record')
+
+
 @pytest.mark.parametrize('phone', [(390, 844), (360, 800)], indirect=True)
 def test_body_uses_at_least_eighty_percent(phone):
     _, js, _, _ = phone
@@ -392,6 +836,43 @@ def test_bar_composer_and_guarded_send(phone):
     assert sum(op == 'commit' for op, _ in state['calls']) == 1
 
 
+def test_empty_input_is_a_stop_only_while_the_selected_turn_runs(phone):
+    _, js, wait, state = phone
+    js("document.querySelector('[aria-label=Terminal]').click()")
+    wait("document.querySelector('#terminal-text')!==null&&document.querySelector('#terminal-output')!==null")
+    # The fixture roster reports a fresh running turn, so an empty input shows
+    # the icon-only stop in the send button's place.
+    wait("document.querySelector('#terminal-stop').hidden===false")
+    assert js("document.querySelector('#terminal-review').hidden===true")
+    assert js("document.querySelector('#terminal-stop').textContent.trim()===''")
+    assert js("document.querySelector('#terminal-stop').title") == 'Stop'
+    assert js("document.querySelector('#terminal-stop').getAttribute('aria-label')") == 'Stop'
+    assert js("document.querySelector('#terminal-stop .reader-stop-square').getBoundingClientRect().width") > 8
+    assert js("document.querySelector('#terminal-stop').getBoundingClientRect().width") == 44
+
+    # One press is one interrupt, carrying the same verified pane revision.
+    js("const b=document.querySelector('#terminal-stop');b.click();b.click()")
+    wait("document.querySelector('.terminal-message')?.textContent==='Interrupted'")
+    interrupts = [body for op, body in state['calls'] if op == 'interrupt']
+    assert len(interrupts) == 1
+    assert set(interrupts[0]) == {'epoch', 'choice', 'revision'}
+    assert interrupts[0]['revision'] == 'fixture-revision'
+    assert interrupts[0]['choice'] == 'fixture-choice'
+
+    # Typing brings the send button back; clearing the input brings the stop.
+    js("(()=>{const f=document.querySelector('#terminal-text');f.value='Next task';f.dispatchEvent(new Event('input',{bubbles:true}))})()")
+    assert js("document.querySelector('#terminal-stop').hidden===true")
+    assert js("document.querySelector('#terminal-review').hidden===false")
+    js("(()=>{const f=document.querySelector('#terminal-text');f.value='';f.dispatchEvent(new Event('input',{bubbles:true}))})()")
+    wait("document.querySelector('#terminal-stop').hidden===false")
+
+    # A turn that finishes returns the button to send on the next observation.
+    state['snapshot']['agents'][0].update(act_state='wait')
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("document.querySelector('#terminal-stop').hidden===true")
+    assert js("document.querySelector('#terminal-review').hidden===false")
+
+
 def test_markdown_copy_safe_links_and_shell(phone):
     _, js, wait, state = phone
     assert js("document.querySelector('[data-id=result] strong').textContent==='Benchmark result'")
@@ -407,6 +888,43 @@ def test_markdown_copy_safe_links_and_shell(phone):
     assert js("document.querySelectorAll('[data-id=markup] li').length===2")
     assert js("document.querySelector('[data-id=markup] img')===null&&document.querySelector('[data-id=markup] a').protocol==='https:'")
     assert js("document.querySelectorAll('.conversation-shell').length===1&&document.querySelector('.conversation-shell').innerText.includes('SHELL')&&document.querySelector('.conversation-shell').innerText.includes('done')")
+
+
+def test_markdown_table_copy_status_leaves_the_line_and_border_uncovered(phone):
+    _, js, wait, state = phone
+    state['events'].append(dict(id='table-status', kind='text', role='assistant', ts='',
+                                text='**Before the table**\n\n| Name | Value |\n|---|---|\n| Cache | 512 |'))
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("!!document.querySelector('.reader-fullscreen [data-id=table-status] th')")
+    js("""document.querySelector('[data-id=table-status] strong').scrollIntoView({block:'center'});
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});""")
+    layout = """(() => {
+        const row = document.querySelector('[data-id=table-status]');
+        const line = row.querySelector('strong');
+        const cell = row.querySelector('th');
+        const status = row.querySelector('.conversation-table > .conversation-status');
+        const style = getComputedStyle(status);
+        const label = line.getBoundingClientRect(), corner = cell.getBoundingClientRect();
+        const cellStyle = getComputedStyle(cell);
+        return {
+            paddingTop: style.paddingTop,
+            position: style.position,
+            clip: style.clipPath,
+            lineUncovered: document.elementFromPoint(label.left + 1, (label.top + label.bottom) / 2) === line,
+            borderUncovered: cellStyle.borderTopWidth === '1px' && cellStyle.borderLeftWidth === '1px' &&
+                document.elementFromPoint(corner.left + 1, corner.top + 1) === cell,
+        };
+    })()"""
+    expected = dict(paddingTop='0px', position='absolute', clip='inset(50%)',
+                    lineUncovered=True, borderUncovered=True)
+    assert js(layout) == expected
+
+    js("document.querySelector('[data-id=table-status] .conversation-table-copy').click()")
+    wait("document.querySelector('[data-id=table-status] [role=status]').textContent==='Markdown copied'")
+    assert js(layout) == expected
+
+    js("document.querySelector('#terminal-sheet > .terminal-message').textContent='Terminal notice'")
+    assert js(layout)['paddingTop'] == '0px'
 
 
 def test_errors_remain_visible_without_opening_composer(phone):
@@ -441,16 +959,60 @@ def test_visual_viewport_keeps_the_composer_above_the_keyboard(phone):
 
 def test_preview_back_and_escape_peel_the_front_layer(phone):
     _, js, wait, state = phone
-    state['events'].append(dict(id='file', kind='tool', role='assistant', text='Read', files=[dict(ref='a'*32, kind='file', label='notes.md')], ts=''))
+    state['events'].append(dict(id='file', kind='tool', role='assistant', text='Read', files=[dict(ref='a'*32, kind='file', label='notes.txt')], ts=''))
     wait("document.querySelector('.previewable')!==null", 8)
     js("document.querySelector('.previewable').click()")
-    wait("document.querySelector('.conversation-preview-text')!==null")
+    wait("document.querySelector('pre.conversation-preview-text')?.textContent==='File contents'")
+    assert js("document.querySelector('.conversation-preview-toggle')===null")
     js('history.back()')
     wait("document.querySelector('.conversation-preview')===null")
     assert js("document.querySelector('#terminal-sheet').open")
     js("document.querySelector('#terminal-text').focus()")
     js("document.querySelector('#terminal-sheet').dispatchEvent(new Event('cancel',{cancelable:true}))")
     assert js("document.querySelector('#terminal-sheet').open&&document.querySelector('#terminal-text')!==null&&document.activeElement.id!=='terminal-text'")
+
+
+def test_markdown_file_preview_renders_and_downloads_edited_source(phone):
+    _, js, wait, state = phone
+    source = (MAIL_MARKDOWN + '\n[Unsafe](javascript:alert%281%29)\n').replace('\n', '\r\n')
+    state['file_preview'] = dict(ok=True, kind='text', text=source, truncated=True)
+    state['events'].append(dict(id='file', kind='tool', role='assistant', text='Read',
+                                files=[dict(ref='a'*32, kind='file', label='notes.MD')], ts=''))
+    wait("document.querySelector('.previewable')!==null", 8)
+    js("document.querySelector('.previewable').click()")
+    wait("document.querySelector('.conversation-preview-markdown')!==null")
+    assert_mail_markdown(js, '.conversation-preview-markdown')
+    assert js("!document.querySelector('.conversation-preview-markdown a[href^=javascript]')")
+    assert js("document.querySelector('.conversation-preview-status').textContent") == 'Showing the start of the file.'
+
+    js("""window.downloads=[]; const createURL=URL.createObjectURL;
+          URL.createObjectURL=blob=>{downloads.push({type:blob.type,text:blob.text()});return createURL(blob)};
+          document.addEventListener('click',event=>{
+            if(event.target.matches('.conversation-preview a[download]')){
+              downloads.at(-1).name=event.target.download;event.preventDefault();
+            }
+          });""")
+    save = "document.querySelector('.conversation-preview-save')"
+    toggle = "document.querySelector('.conversation-preview-toggle')"
+    field = "document.querySelector('.conversation-preview-source')"
+    saved = "(async()=>{const {name,type,text}=downloads.at(-1);return [name,type,await text]})()"
+    js(f"{save}.click()")
+    assert js(saved) == ['notes.MD', 'text/plain;charset=utf-8', source]
+    assert js(f"[{toggle}.textContent,{toggle}.title,{toggle}.getAttribute('aria-label')]") == [
+        '', 'Edit Markdown source', 'Edit Markdown source']
+    js(f"{toggle}.click()")
+    assert js(f"{toggle}.getAttribute('aria-label')") == 'Show rendered Markdown'
+    assert js(f"{field}.value") == source.replace('\r\n', '\n')
+    assert js(f"document.activeElement==={field}")
+    edited = '# Updated heading\n\nLiteral <b data-edited>still text</b>.'
+    js(f"{field}.value={json.dumps(edited)};{save}.click()")
+    assert js(saved) == ['notes.MD', 'text/plain;charset=utf-8', edited]
+    js(f"{toggle}.click()")
+    assert js("document.querySelector('.conversation-preview-markdown h1').textContent") == 'Updated heading'
+    assert js("!document.querySelector('.conversation-preview-markdown [data-edited]')")
+    js(f"{toggle}.click()")
+    assert js(f"{field}.value") == edited
+    assert len([path for path in state['get_calls'] if '/view/conversation/preview?' in path]) == 1
 
 
 def test_pending_shell_matching_and_dismiss_keep_focus(phone):
@@ -531,7 +1093,7 @@ def test_mail_detail_fetches_and_displays_body_from_both_views(phone, view):
 @pytest.mark.parametrize(('operation', 'outcome'), [('prepare', 'accepted'), ('commit', 'accepted'), ('commit', 'unknown')])
 def test_pending_send_cannot_change_pane_or_discard_its_receipt(phone, operation, outcome):
     _, js, wait, state = phone
-    wait("document.querySelector('#terminal-text')?.disabled===false")
+    open_with_two_panes(phone)
     js("document.querySelector('#terminal-text').focus();window.__oldPaneAction=document.querySelector('.reader-composer .terminal-pane-button').onclick")
     js("window.__realFetch=fetch;window.__release=null;window.fetch=async(...args)=>{const response=await __realFetch(...args);if(String(args[0]).endsWith('/'+" + json.dumps(operation) + "))return new Promise((resolve,reject)=>{__release=()=>" + ("reject(Error('Fixture response lost'))" if outcome == 'unknown' else "resolve(response)") + "});return response};const field=document.querySelector('#terminal-text');field.value='One fixture action';field.dispatchEvent(new Event('input',{bubbles:true}))")
     wait("document.querySelector('#terminal-review').disabled===false")
@@ -559,7 +1121,7 @@ def test_pending_send_cannot_change_pane_or_discard_its_receipt(phone, operation
         assert sum(op == 'commit' for op, _ in state['calls']) == 1
         assert not any(op == 'cancel' for op, _ in state['calls'])
         if outcome == 'unknown':
-            state['targets']=[dict(choice='fixture-choice',name='SampleAgent',pane_label='Window 0 · pane 0',revision='changed-revision')]
+            state['targets'][0]['revision']='changed-revision'
             wait("document.querySelector('.terminal-message').innerText.includes('Receipt retained')",8)
             assert js("document.querySelector('.reader-receipt.unknown')!==null&&document.querySelector('#terminal-text').disabled&&document.querySelector('.reader-input-target').disabled")
             js('__oldPaneAction()')
@@ -576,14 +1138,16 @@ def test_review_stays_on_its_tab_and_send_returns_to_conversation_tail(phone, in
     wait("document.querySelector('#terminal-text')?.disabled===false")
     if initial_tab == 'Terminal':
         js("document.querySelector('.reader-bar [aria-label=Terminal]').click()")
+    assert js("document.querySelector('.reader-input-target')===null")
+    assert not js("document.querySelector('.reader-input-bar').innerText.includes('SampleAgent')")
     js("document.querySelector('#terminal-text').focus();const field=document.querySelector('#terminal-text');field.value='A fixture reply';field.dispatchEvent(new Event('input',{bubbles:true}))")
     wait("document.querySelector('#terminal-review').disabled===false")
     js("document.querySelector('#terminal-review').click()")
     wait("[...document.querySelectorAll('button')].some(b=>b.textContent==='Send once')")
     assert js("document.querySelector('.reader-review .terminal-preview')===null")
     assert js("document.querySelector('.reader-bar [aria-label="+initial_tab+"]').getAttribute('aria-pressed')==='true'")
-    assert js("document.querySelector('.reader-composer').innerText.includes('Window 0 · pane 0')")
-    for expected in ['SampleAgent — send this input?', 'SampleAgent · Window 0 · pane 0', 'Not sent yet',
+    assert js("!document.querySelector('.reader-input-target')&&!document.querySelector('.reader-review').innerText.includes('Window 0 · pane 0')")
+    for expected in ['SampleAgent — send this input?', 'Not sent yet',
                      'A fixture reply', 'After this text', 'Enter', 'It may be a shell.', 'Edit', 'Send once']:
         assert js("document.querySelector('.reader-review').innerText.includes("+json.dumps(expected)+")")
     for omitted in ['Terminal tail', 'Updating every 3s', 'Latest 120 lines', 'Shown ', 'Generated terminal tail']:
@@ -825,24 +1389,49 @@ def test_terminal_metadata_keeps_held_snapshot_position_and_pending_update(phone
     assert js("(()=>{const p=document.querySelector('#terminal-output');return p.scrollHeight-p.clientHeight-p.scrollTop<=2&&document.querySelector('.reader-terminal-state').textContent==='';})()")
 
 
-def test_no_info_button_and_review_target_can_change_pane(phone):
+def test_legacy_multi_pane_reader_requires_selection_and_can_still_change_panes(phone):
     _,js,wait,state=phone
     assert js("document.querySelector('.reader-info-toggle')===null&&document.querySelector('.reader-info')===null")
-    state['targets']=[dict(choice='fixture-choice',name='SampleAgent',pane_label='Window 0 · pane 0',revision='fixture-revision'),
-                      dict(choice='fixture-second',name='SampleAgent',pane_label='Window 0 · pane 1',revision='fixture-second-revision')]
-    wait("document.querySelector('#terminal-text')?.disabled===false")
+    open_with_two_panes(phone)
+    assert js("document.querySelector('.reader-input-target').innerText==='Window 0 · pane 0 ⌄'")
     js("document.querySelector('#terminal-text').focus();const field=document.querySelector('#terminal-text');field.value='Original pane draft';field.dispatchEvent(new Event('input',{bubbles:true}))")
     wait("!document.querySelector('#terminal-review').disabled")
     js("document.querySelector('#terminal-review').click()")
     wait("document.querySelector('.reader-review')!==null")
-    assert js("document.querySelector('.reader-input-target').matches('button')&&document.querySelector('.reader-input-target').innerText.includes('SampleAgent · Window 0 · pane 0')")
+    assert js("document.querySelector('.reader-input-target').matches('button')&&document.querySelector('.reader-input-target').innerText==='Window 0 · pane 0 ⌄'")
     js("document.querySelector('.reader-input-target').click()")
     wait("document.querySelector('.terminal-choices')!==null")
     assert any(op=='cancel' for op,_ in state['calls'])
     assert not any(op=='commit' for op,_ in state['calls'])
-    js("[...document.querySelectorAll('.terminal-choices button')].find(b=>b.innerText.includes('pane 1')).click()")
-    wait("document.querySelector('#terminal-text')!==null")
-    assert js("document.querySelector('#terminal-text').value===''&&document.querySelector('.reader-input-bar').innerText.includes('pane 1')")
+    js("document.querySelectorAll('.terminal-choices button')[1].click()")
+    wait("document.querySelector('#terminal-text')?.disabled===false")
+    assert js("document.querySelector('#terminal-text').value===''")
+    assert js("(()=>{const b=document.querySelector('.reader-input-target');return b.innerText==='Window 2 · pane 2 ⌄'&&b.getAttribute('aria-label')==='Change pane for SampleAgent · Window 2 · pane 2';})()")
+    js("const f=document.querySelector('#terminal-text');f.value='Input for the second pane';f.dispatchEvent(new Event('input',{bubbles:true}))")
+    wait("document.querySelector('#terminal-review')?.disabled===false")
+    js("document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.reader-review')!==null")
+    assert [p['choice'] for op,p in state['calls'] if op=='prepare']==['fixture-choice','fixture-second']
+
+
+def test_pane_picker_follows_refreshed_catalog_without_resetting_the_draft(phone):
+    _,js,wait,state=phone
+    wait("document.querySelector('#terminal-review')!==null")
+    js("""window.draftField=document.querySelector('#terminal-text');
+        draftField.value='Keep this draft on pane zero';draftField.dispatchEvent(new Event('input'));
+        window.fixtureHidden=false;
+        Object.defineProperty(document,'hidden',{configurable:true,get:()=>fixtureHidden});""")
+    assert js("document.querySelector('.reader-input-target')===null")
+    for targets, expected in [(two_pane_targets(), "'Window 0 · pane 0 ⌄'"), (two_pane_targets()[:1], 'undefined')]:
+        state['targets']=targets
+        js("""fixtureHidden=true;document.dispatchEvent(new Event('visibilitychange'));
+            fixtureHidden=false;document.dispatchEvent(new Event('visibilitychange'));""")
+        wait("document.querySelector('.reader-input-target')?.innerText==="+expected+
+             "&&document.querySelector('#terminal-review')?.disabled===false")
+        assert js("draftField===document.querySelector('#terminal-text')&&draftField.value==='Keep this draft on pane zero'")
+    js("document.querySelector('#terminal-review').click()")
+    wait("document.querySelector('.reader-review')!==null")
+    assert next(p['choice'] for op,p in state['calls'] if op=='prepare')=='fixture-choice'
 
 
 def test_terminal_metadata_is_visible_without_an_info_button(phone):
@@ -862,31 +1451,101 @@ def test_unselected_pane_shows_guidance_with_disabled_persistent_input(phone):
     js("OrreryMobileTerminal.open('SampleAgent')")
     wait("document.querySelector('.reader-input-bar #terminal-text')!==null")
     assert js("document.querySelector('#terminal-text').disabled")
-    assert js("document.querySelector('.reader-composer .terminal-help').innerText==='Choose a verified pane in Terminal to write.'")
-    assert js("document.querySelector('.reader-input-bar .terminal-help').getClientRects().length>0&&document.querySelector('#terminal-review').disabled")
-    assert js("document.querySelector('.reader-input-bar .terminal-help').getBoundingClientRect().bottom<=document.querySelector('#terminal-text').getBoundingClientRect().top")
-    assert js("(()=>{const b=[...document.querySelectorAll('#terminal-sheet button')].find(b=>b.textContent==='Refresh panes');return !b||b.getBoundingClientRect().bottom<=document.querySelector('.reader-input-bar').getBoundingClientRect().top;})()")
+    assert js("document.querySelector('.reader-input-target')===null")
+    assert js("document.querySelector('.reader-pane-recovery').innerText==='Refresh panes'&&document.querySelector('#terminal-review').disabled")
+    assert js("document.querySelector('.reader-pane-recovery').getBoundingClientRect().bottom<=document.querySelector('#terminal-text').getBoundingClientRect().top")
+    assert js("(()=>{const b=[...document.querySelectorAll('.terminal-scroll button')].find(b=>b.textContent==='Refresh panes');return !b||b.getBoundingClientRect().bottom<=document.querySelector('.reader-input-bar').getBoundingClientRect().top;})()")
     assert not any(op in ('prepare','commit') for op,_ in state['calls'])
     state['targets']=[dict(choice='fixture-choice',name='SampleAgent',pane_label='Window 0 · pane 0',revision='fixture-revision')]
-    js("document.querySelector('.reader-input-target').click()")
+    js("document.querySelector('.reader-pane-recovery').click()")
     wait("document.querySelector('#terminal-text')?.disabled===false")
     client.call('Input.dispatchKeyEvent',type='keyDown',key='Escape',code='Escape',windowsVirtualKeyCode=27)
     client.call('Input.dispatchKeyEvent',type='keyUp',key='Escape',code='Escape',windowsVirtualKeyCode=27)
     wait("!document.querySelector('#terminal-sheet').open")
 
 
-def test_review_without_tail_still_invalidates_confirmation_on_preview_failure(phone):
+@pytest.mark.parametrize('reviewed',[False,True])
+def test_single_preview_failure_keeps_input_available(phone,reviewed):
     _,js,wait,state=phone
     wait("document.querySelector('#terminal-text')?.disabled===false")
-    js("document.querySelector('#terminal-text').focus();const field=document.querySelector('#terminal-text');field.value='Keep this draft';field.dispatchEvent(new Event('input',{bubbles:true}))")
+    js("""const fetchTerminal=fetch;window.fetch=async(...args)=>{
+      const response=await fetchTerminal(...args);
+      if(args[0]==='/view/terminal/preview'&&response.status===503)
+        window.failedPreview=performance.now();
+      return response;
+    };
+    const field=document.querySelector('#terminal-text');
+    field.value='Keep this draft';field.dispatchEvent(new Event('input',{bubbles:true}));""")
     wait("!document.querySelector('#terminal-review').disabled")
-    js("document.querySelector('#terminal-review').click()")
+    if reviewed:
+        js("document.querySelector('#terminal-review').click()")
+        wait("document.querySelector('.reader-review')!==null")
+    state['preview_failures']=1
+    wait("window.failedPreview!==undefined")
+    js("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))")
+    assert js("document.querySelector('.terminal-message').textContent===''&&document.querySelector('.reader-pane-recovery')===null")
+    if not reviewed:
+        assert js("document.querySelector('#terminal-text').value==='Keep this draft'&&!document.querySelector('#terminal-review').disabled")
+        js("document.querySelector('#terminal-review').click()")
     wait("document.querySelector('.reader-review')!==null")
-    state['preview_error']=True
-    wait("document.querySelector('.reader-review')===null&&document.querySelector('.terminal-message').innerText.includes('Preview unavailable')",8)
-    assert js("document.querySelector('#terminal-text').value==='Keep this draft'&&document.querySelector('#terminal-review').disabled")
-    assert any(op=='cancel' for op,_ in state['calls'])
+    assert js("document.querySelector('.terminal-exact').textContent==='Keep this draft'")
+    js("[...document.querySelectorAll('button')].find(b=>b.textContent==='Send once').click()")
+    wait("document.querySelector('.reader-receipt.accepted')!==null")
+    assert [op for op,_ in state['calls'] if op in {'prepare','commit','cancel'}]==['prepare','commit']
+
+
+@pytest.mark.parametrize('restart',['relay','cockpit','background','healthy-background','prepare'])
+def test_preview_renews_capability_and_pane_after_restart(phone,restart):
+    _,js,wait,state=phone
+    wait("document.querySelector('#terminal-text')?.disabled===false")
+    js("""const fetchTerminal=fetch;window.fetch=async(url,options)=>{
+      const response=await fetchTerminal(url,options);
+      if(url==='/view/terminal/preview'&&response.ok)
+        window.verifiedChoice=JSON.parse(options.body).choice;
+      return response;
+    };
+    const field=document.querySelector('#terminal-text');
+    field.value='Keep this draft';field.dispatchEvent(new Event('input',{bubbles:true}));""")
+    wait("!document.querySelector('#terminal-review').disabled")
+    if restart!='prepare':
+        js("document.querySelector('#terminal-review').click()")
+        wait("document.querySelector('.reader-review')!==null")
+    background=restart in {'background','healthy-background'}
+    if background:
+        js("""window.fixtureHidden=true;
+        Object.defineProperty(document,'hidden',{configurable:true,get:()=>fixtureHidden});
+        document.dispatchEvent(new Event('visibilitychange'));""")
+    epoch='fixture-epoch' if restart in {'relay','healthy-background','prepare'} else 'new-epoch'
+    state.update(reject_stale_terminal=True, terminal_epoch=epoch,
+                 targets=[dict(choice='renewed-choice',name='SampleAgent',pane_label='Window 0 · pane 0',
+                               revision='fixture-revision')])
+    if restart=='healthy-background':
+        state['receipt_state']='prepared'
+    if background:
+        js("fixtureHidden=false;document.dispatchEvent(new Event('visibilitychange'))")
+    if restart=='prepare':
+        js("document.querySelector('#terminal-review').click()")
+    wait("window.verifiedChoice==='renewed-choice'",12)
+    assert state['get_calls'].count('/view/terminal')>=3
     assert not any(op=='commit' for op,_ in state['calls'])
+    if restart=='healthy-background':
+        wait("document.querySelector('.terminal-confirm')?.disabled===false")
+        assert any(op=='status' for op,_ in state['calls'])
+    else:
+        wait("document.querySelector('#terminal-review')?.disabled===false",12)
+        assert js("document.querySelector('#terminal-text').value==='Keep this draft'")
+        if restart=='prepare':
+            assert [p['choice'] for op,p in state['calls'] if op=='prepare']==['fixture-choice']
+        else:
+            assert js("document.querySelector('.terminal-message').textContent.includes('Review input again')")
+        js("document.querySelector('#terminal-review').click()")
+        wait("document.querySelector('.terminal-exact')?.textContent==='Keep this draft'")
+        prepared=[payload for op,payload in state['calls'] if op=='prepare'][-1]
+        assert (prepared['epoch'],prepared['choice'])==(epoch,'renewed-choice')
+    wait("document.querySelector('.terminal-exact')?.textContent==='Keep this draft'")
+    js("[...document.querySelectorAll('button')].find(b=>b.textContent==='Send once').click()")
+    wait("document.querySelector('.reader-receipt.accepted')!==null")
+    assert [payload['epoch'] for op,payload in state['calls'] if op=='commit']==[epoch]
 
 
 def test_metadata_shrink_cannot_release_paused_near_tail(phone):
@@ -943,9 +1602,7 @@ def test_input_bar_is_persistent_and_reviews_in_place_before_one_commit(phone,ta
 def test_input_bar_discards_old_confirmation_when_target_changes(phone,change):
     _,js,wait,state=phone
     assert js("document.querySelector('.reader-input-bar')!==null")
-    wait("document.querySelector('#terminal-text')?.disabled===false")
-    state['targets']=[dict(choice='fixture-choice',name='SampleAgent',pane_label='Window 0 · pane 0',revision='fixture-revision'),
-                      dict(choice='fixture-second',name='SampleAgent',pane_label='Window 0 · pane 1',revision='fixture-second-revision')]
+    open_with_two_panes(phone)
     js("const f=document.querySelector('#terminal-text');f.value='Discard this old confirmation';f.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('#terminal-review').click()")
     wait("document.querySelector('.reader-input-bar .terminal-exact')!==null")
     if change=='revision':
@@ -954,9 +1611,9 @@ def test_input_bar_discards_old_confirmation_when_target_changes(phone,change):
     else:
         js("document.querySelector('.reader-input-target').click()")
         wait("document.querySelector('.terminal-choices')!==null")
-        js("[...document.querySelectorAll('.terminal-choices button')].find(b=>b.innerText.includes('pane 1')).click()")
+        js("document.querySelectorAll('.terminal-choices button')[1].click()")
         wait("document.querySelector('#terminal-text')?.disabled===false")
-        assert js("document.querySelector('.reader-input-target').innerText.includes('pane 1')")
+        assert js("document.querySelector('.reader-input-target').innerText==='Window 2 · pane 2 ⌄'")
     assert js("document.querySelector('#terminal-text').value===''")
     assert any(op=='cancel' for op,_ in state['calls'])
     assert not any(op=='commit' for op,_ in state['calls'])
@@ -991,9 +1648,9 @@ def test_failed_send_keeps_text_and_attachment_for_a_new_review(phone, first_sta
     })()""")
     wait("document.querySelector('.reader-image-thumb')?.naturalWidth===1&&!document.querySelector('#terminal-review').disabled")
     js("document.querySelector('#terminal-review').click()")
-    wait("document.querySelector('.reader-send-confirm')!==null")
+    wait("document.querySelector('.terminal-confirm')!==null")
     reviewed = js("document.querySelector('.terminal-exact').textContent")
-    js("document.querySelector('.reader-send-confirm').click()")
+    js("document.querySelector('.terminal-confirm').click()")
     if first_state == 'unknown':
         wait("document.querySelector('.reader-receipt.unknown')!==null")
         assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('#terminal-text').value===''&&document.querySelector('.reader-image-thumb')===null")
@@ -1002,15 +1659,15 @@ def test_failed_send_keeps_text_and_attachment_for_a_new_review(phone, first_sta
     assert js("document.querySelector('#terminal-text').value") == draft
     wait("document.querySelector('.reader-image-thumb')?.naturalWidth===1&&!document.querySelector('#terminal-review').disabled")
     assert sum(op=='commit' for op,_ in state['calls']) == 1
-    assert sum(op=='image' and payload.get('image') is not None for op,payload in state['calls']) == 1
+    assert sum(op=='image' and payload['image'] is not None for op,payload in state['calls']) == 1
 
     state['commit_state'] = 'accepted'
     js("document.querySelector('#terminal-review').click()")
-    wait("document.querySelector('.reader-send-confirm')!==null")
+    wait("document.querySelector('.terminal-confirm')!==null")
     assert js("document.querySelector('.terminal-exact').textContent") == reviewed
     assert sum(op=='prepare' for op,_ in state['calls']) == 2
     assert sum(op=='commit' for op,_ in state['calls']) == 1
-    js("document.querySelector('.reader-send-confirm').click()")
+    js("document.querySelector('.terminal-confirm').click()")
     wait("document.querySelector('.reader-receipt.accepted')!==null")
     assert sum(op=='commit' for op,_ in state['calls']) == 2
     assert js("document.querySelector('#terminal-text').value===''&&document.querySelector('.reader-image-thumb')===null")
@@ -1043,10 +1700,10 @@ def test_input_bar_growth_and_review_keep_the_held_terminal_character(phone):
 
 def test_input_bar_confirmation_uses_the_prepared_destination_label(phone):
     _,js,wait,state=phone
-    wait("document.querySelector('#terminal-text')?.disabled===false")
+    open_with_two_panes(phone)
     js("window.oldFetch=fetch;window.fetch=async(...args)=>{const r=await oldFetch(...args);if(!String(args[0]).endsWith('/prepare'))return r;const data=await r.json();data.target.pane_label='Window 2 · pane 3';return new Response(JSON.stringify(data),{status:200})};const f=document.querySelector('#terminal-text');f.value='Check the prepared destination';f.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('#terminal-review').click()")
     wait("document.querySelector('.reader-review')!==null")
-    assert js("document.querySelector('.reader-input-target').innerText.includes('Window 2 · pane 3')")
+    assert js("document.querySelector('.reader-input-target').innerText==='Window 2 · pane 3 ⌄'")
     assert not any(op=='commit' for op,_ in state['calls'])
 
 
@@ -1056,8 +1713,8 @@ def test_unknown_receipt_never_restores_draft_when_later_accepted(phone):
     state.update(commit_state='unknown', receipt_state='unknown')
     wait("document.querySelector('#terminal-text')?.disabled===false")
     js("const f=document.querySelector('#terminal-text');f.value='Possibly delivered';f.dispatchEvent(new Event('input'));document.querySelector('#terminal-review').click()")
-    wait("document.querySelector('.reader-send-confirm')!==null")
-    js("document.querySelector('.reader-send-confirm').click()")
+    wait("document.querySelector('.terminal-confirm')!==null")
+    js("document.querySelector('.terminal-confirm').click()")
     wait("document.querySelector('.reader-receipt.unknown')!==null")
     js("window.oldReceipt=document.querySelector('.reader-receipt.unknown');window.oldStatus=oldReceipt.querySelector('button').onclick;oldStatus()")
     wait("!oldReceipt.isConnected&&document.querySelector('.reader-receipt.unknown')!==null")

@@ -24,6 +24,9 @@ if __package__ in {None, ""}:
         AgentMailClient,
         AgentMailError,
         HttpJsonRpcTransport,
+        INBOX_CURSOR_ERROR,
+        INBOX_CURSOR_MAX,
+        valid_inbox_cursor,
     )
     from agentstack_codex_app.hook_entry import runtime_dir_from_env  # type: ignore
     from agentstack_codex_app.identity_store import (  # type: ignore
@@ -36,6 +39,9 @@ else:
         AgentMailClient,
         AgentMailError,
         HttpJsonRpcTransport,
+        INBOX_CURSOR_ERROR,
+        INBOX_CURSOR_MAX,
+        valid_inbox_cursor,
     )
     from .hook_entry import runtime_dir_from_env
     from .identity_store import IdentityStore, external_id_for
@@ -217,12 +223,15 @@ class AgentStackProxy:
         include_bodies: bool = False,
         since_ts: str | None = None,
         topic: str | None = None,
+        since_id: int | None = None,
     ) -> list[dict[str, Any]]:
         binding, owner_token = self._resolve(session_id, agent_id)
         if not _is_integer(limit) or not 1 <= limit <= 100:
             raise ProxyError("limit must be between 1 and 100")
         _optional_text(since_ts, "since_ts", 128)
         _optional_text(topic, "topic", 64)
+        if not valid_inbox_cursor(since_id):
+            raise ProxyError(INBOX_CURSOR_ERROR)
         return self.agent_mail.fetch_inbox(
             project_key=binding["project_key"],
             agent_name=binding["agent_name"],
@@ -232,6 +241,7 @@ class AgentStackProxy:
             include_bodies=_boolean(include_bodies, "include_bodies"),
             since_ts=since_ts,
             topic=topic,
+            since_id=since_id,
         )
 
     def send_message(
@@ -810,22 +820,23 @@ def _reservation_paths(
 # agentstack_mail/show_files.py (tests compare them). `base` is the agent's
 # working folder only when the binding knows it (a Codex App snapshot); the
 # proxy's own cwd is never used, so without a base relative paths are not
-# checked here, and with one a path outside it is not even lstat'ed.
+# checked here. Relative paths must stay inside the working folder.
 SHOW_FILES_DESCRIPTION = (
     "Show files or images to the person in the ORRERY cockpit: each path becomes "
     "a chip in the conversation's History that opens a preview (Markdown is "
     "drawn, images are shown). Call it when you created or changed a file or "
     "image the person should look at (a report, a figure, a screenshot, a log), "
-    "usually right before your final message. Use paths inside your working "
-    "folder, relative or absolute. Nothing is sent or written, and the file is "
+    "usually right before your final message. Use an absolute path for files "
+    "outside your working folder. Nothing is sent or written, and the file is "
     "not read into your context."
 )
 _SHOW_FILES_NOTE = (
-    "Each path is shown as a chip in the cockpit's History; the cockpit checks it against your "
-    "working folder, kind and size when it is opened. checked:false means this connection does "
+    "The cockpit uses the recorded call to show file chips. "
+    "Previews check the file type, size, path and read permissions. checked:false means this connection does "
     "not know your working folder, so a relative path was not checked here; an absolute path is."
 )
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+_READ_DENIED = "OS permissions do not allow reading this path."
 
 
 def _inside(path: str, root: str) -> bool:
@@ -833,7 +844,7 @@ def _inside(path: str, root: str) -> bool:
 
 
 def show_files_result(values: Any, base: str | None = None) -> dict[str, Any]:
-    """Check paths with lstat only; never open, read or follow them."""
+    """Check metadata and readability without opening files."""
     if not isinstance(values, list) or not 1 <= len(values) <= 8:
         raise ProxyError("paths must be a list of 1 to 8 paths")
     for value in values:
@@ -851,19 +862,25 @@ def show_files_result(values: Any, base: str | None = None) -> dict[str, Any]:
         else:
             files.append({"path": value, "checked": False})
             continue
-        if roots and not any(_inside(target, item) for item in roots):
+        if not os.path.isabs(value) and not any(_inside(target, item) for item in roots):
             files.append({"path": value, "outside_working_folder": True})
             continue
         try:
             info = os.lstat(target)
+        except PermissionError:
+            files.append({"path": value, "reason": _READ_DENIED})
+            continue
         except OSError:
             files.append({"path": value, "exists": False})
             continue
         regular = stat.S_ISREG(info.st_mode)
         kind = ("image" if os.path.splitext(target)[1].lower() in _IMAGE_SUFFIXES else "file") if regular else "other"
-        files.append({"path": value, "exists": True, "kind": kind, "bytes": info.st_size if regular else None})
+        item = {"path": value, "exists": True, "kind": kind, "bytes": info.st_size if regular else None}
+        if regular and not os.access(target, os.R_OK):
+            item["reason"] = _READ_DENIED
+        files.append(item)
     return {
-        "present": [item["path"] for item in files if item.get("kind") in {"file", "image"}],
+        "present": [item["path"] for item in files if item.get("kind") in {"file", "image"} and "reason" not in item],
         "files": files,
         "note": _SHOW_FILES_NOTE,
     }
@@ -946,6 +963,7 @@ TOOL_DEFINITIONS = [
                 "urgent_only": {"type": "boolean"},
                 "include_bodies": {"type": "boolean"},
                 "since_ts": {"type": ["string", "null"]},
+                "since_id": {"type": ["integer", "null"], "minimum": 0, "maximum": INBOX_CURSOR_MAX},
                 "topic": {"type": ["string", "null"]},
             },
             [],

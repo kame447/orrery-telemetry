@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
 import threading
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -49,7 +50,7 @@ def request(port, method, path, body=None, headers=HEADERS):
         connection.close()
 
 
-def fixture(log):
+def fixture(log, *, catalog=CATALOG, launch_result=None, status_result=None, folders=None):
     class Upstream(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -65,16 +66,24 @@ def fixture(log):
         def do_GET(self):
             log.append(self.path)
             if self.path == '/telemetry/spawn-catalog':
-                self.respond(CATALOG)
+                self.respond(catalog)
+            elif self.path == '/telemetry/demo':
+                self.respond({'version': 1, 'on': False, 'words': [], 'identity': None})
             elif self.path == '/api/spawn-status?name=FixtureCurie':
-                self.respond({'ok':True,'name':'FixtureCurie','state':'ready','detail':'internal'})
+                self.respond(status_result or {'ok':True,'name':'FixtureCurie','state':'ready','detail':'internal'})
+            elif folders and urlsplit(self.path).path in {'/api/fs/dirs', '/api/fs/dir-search'}:
+                self.respond(*folders(urlsplit(self.path)))
+            elif self.path.startswith('/api/fs/dirs?mode=scope&'):
+                path = parse_qs(urlsplit(self.path).query)['path'][0]
+                self.respond({'path': path, 'roots': [path]})
             else:
                 self.respond({'ok':False}, 404)
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             log.append((self.path, body))
-            self.respond({'ok':True,'child_name':'FixtureCurie','pending':True}, 202)
+            result = launch_result or {'ok':True,'child_name':'FixtureCurie','pending':True}
+            self.respond(result, 202 if result['ok'] else 400)
 
     return ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
 
@@ -111,10 +120,11 @@ def test_mobile_launch_reuses_catalog_and_dashboard_and_checks_receipt_once(api)
                 assert request(port,'POST','/view/spawn',value) == (200,{'state':'launching','name':'FixtureCurie'})
             expected = {'task':value['task'],'model':'fixture-model','provider':'codex','dir':'/workspace',
                         'standalone':True,'headless':True,'async':True,'effort':'high',
-                        'url_index':2,'url_key':'catalog-key'}
+                        'url_index':2,'url_key':'catalog-key','require_spawn_root':True}
             if configurable:
                 expected.update(role='Review',tools={'mcp':['cua-driver'],'browser':{}})
-            assert calls == ['/telemetry/spawn-catalog',('/api/spawn',expected)]
+            scope = '/api/fs/dirs?mode=scope&path=%2Fworkspace'
+            assert calls == ['/telemetry/spawn-catalog', scope, scope, scope, ('/api/spawn',expected)]
             query = '/view/spawn/status?receipt=' + RECEIPT
             assert request(port,'GET',query) == (200,{'state':'ready','name':'FixtureCurie'})
             assert calls[-1] == '/api/spawn-status?name=FixtureCurie'
@@ -124,7 +134,7 @@ def test_mobile_launch_reuses_catalog_and_dashboard_and_checks_receipt_once(api)
             entitlement.enabled = False
             assert request(port,'GET','/view/spawn')[0] == 404
             assert request(port,'POST','/view/spawn',value)[0] == 404
-            assert len(calls) == 3
+            assert len(calls) == 6
 
 
 def test_read_only_relay_denies_spawn_before_upstream():
@@ -132,6 +142,252 @@ def test_read_only_relay_denies_spawn_before_upstream():
     with serving(relay.make_server(config,store=Store(),test_port=0)) as port:
         assert request(port,'GET','/view/spawn')[0] == 404
         assert request(port,'POST','/view/spawn',{})[0] == 405
+
+
+def test_mobile_preserves_workspace_restriction_and_uses_fixed_rejection_reason():
+    provider = {'id':'opencode-go', 'label':'OpenCode Go', 'workspace_restricted':True, 'relayed':True,
+                'allowed_workspaces':['/fixture/private-allowlist'],
+                'models':[{'id':'fixture-model'}], 'harnesses':[{'id':'hermes','available':True}]}
+    launches = []
+    def launch(body):
+        launches.append(body)
+        return {'ok':False, 'error_code':'connection_workspace_not_allowed',
+                'error':'/fixture/private-upstream-detail'}
+    store = MobileSpawn(lambda: {**CATALOG, 'providers':[provider]}, launch, lambda _: {})
+    catalog = store.catalog('a'*32, configurable=True)
+    assert catalog['models'][0]['workspace_restricted'] is True
+    assert catalog['models'][0]['relayed'] is True
+    assert 'private-allowlist' not in json.dumps(catalog)
+    value = dict(payload(catalog), harness='hermes', effort=None, computer=False, browser=False)
+    assert store.launch('a'*32, value) == {
+        'state':'failed', 'failure_reason':'workspace_not_allowed',
+        'failure_stage':'launcher',
+        'failure_text':'The launcher stopped. Details are in dashboard/logs/spawn.log on the computer.'}
+    assert launches[0]['tools'] == {'screen_off':True, 'browser_off':True}
+
+
+def test_standalone_antigravity_lists_and_launches_fixed_effort_models():
+    model = 'gemini-pro-orchestrator-argon'
+    provider = {'id':'gemini','efforts':['low','high'],'model_efforts':{model:[]},
+                'capabilities':{'standalone':True, 'effort_required':True},
+                'models':[{'id':model,'default':True}],
+                'harnesses':[{'id':'antigravity','available':True,'default':True}]}
+    submitted = []
+    def launch(body):
+        submitted.append(body)
+        return {'ok':True,'child_name':'FixtureCurie'}
+
+    store = MobileSpawn(lambda: {**CATALOG, 'providers':[provider]}, launch, lambda _: {})
+    catalog = store.catalog('a'*32, configurable=False)
+    route = catalog['models'][0]['harnesses'][0]
+    assert route['efforts'] == [] and route['effort_required'] is False
+    request = dict(payload(catalog, configurable=False), harness='antigravity', effort=None)
+    assert store.launch('a'*32, request) == {'state':'ready','name':'FixtureCurie'}
+    assert submitted[0]['model'] == model and 'effort' not in submitted[0]
+
+
+def test_standalone_antigravity_forwards_only_offered_managed_tools():
+    provider = {'id':'gemini','label':'Antigravity','efforts':['low','high'],
+                'capabilities':{'standalone':True, 'resources_required':True, 'effort_required':True},
+                'models':[{'id':'gemini-fixture','default':True}],
+                'harnesses':[{'id':'antigravity','available':True,'default':True}]}
+    submitted = []
+    def launch(body):
+        submitted.append(body)
+        return {'ok':True,'child_name':'FixtureCurie'}
+
+    source = {**CATALOG, 'providers':[provider], 'computer_modes':['off','view','control'],
+              'browser_modes':{'antigravity':['off','temporary','personal']}}
+    store = MobileSpawn(lambda: source, launch, lambda _: {})
+    catalog = store.catalog('a'*32, configurable=True)
+    route = catalog['models'][0]['harnesses'][0]
+    assert route['browser_modes'] == ['off','temporary','personal'] and not route.get('launch_blocked')
+    value = dict(payload(catalog), harness='antigravity', computer=False)
+    value.pop('browser')
+    for tools in ({'computer':True}, {'computer':'invalid'}, {'browser':True}, {'browser_mode':'invalid'}):
+        with pytest.raises(relay.mobile_spawn.SpawnError, match='invalid_launch'):
+            store.launch('a'*32, {**value, **tools})
+    assert not submitted
+    assert store.launch('a'*32, value) == {'state':'ready','name':'FixtureCurie'}
+    assert submitted == [{
+        'task':value['task'],'model':'gemini-fixture','provider':'gemini','dir':'/workspace',
+        'standalone':True,'headless':True,'async':True,'effort':'high','role':'Review',
+    }]
+    assert store.launch('a'*32, {**value, 'receipt':'c'*32, 'computer':'view', 'browser_mode':'temporary'})['state'] == 'ready'
+    assert submitted[1]['tools'] == {'screen':{'access':'read'}, 'browser_mode':'temporary'}
+
+
+@pytest.mark.parametrize('harness', ['claude-code', 'codex-cli', 'dsh', 'hermes', 'antigravity'])
+@pytest.mark.parametrize(('mode', 'access'), [('off', None), ('view', 'read'), ('control', 'operate')])
+@pytest.mark.parametrize('managed', [False, True], ids=['mac', 'wsl'])
+def test_computer_modes_forward_consistently_for_five_harnesses(harness, mode, access, managed):
+    provider = 'gemini' if harness == 'antigravity' else 'codex'
+    source = {**CATALOG, 'computer_modes':['off','view','control'], 'browser_modes':{},
+              'providers':[{'id':provider,'capabilities':{'standalone':True},
+                            'models':[{'id':'fixture-model'}],
+                            'harnesses':[{'id':harness,'available':True}]}]}
+    if managed:
+        source.update(computer_use_transport='orrery-screen', computer_use=True)
+    submitted = []
+
+    def launch(body):
+        submitted.append(body)
+        return {'ok':True,'child_name':'FixtureCurie'}
+
+    store = MobileSpawn(lambda: source, launch, lambda _: {})
+    catalog = store.catalog('a'*32, configurable=True)
+    value = dict(payload(catalog), harness=harness, effort=None, computer=mode)
+    value.pop('browser')
+    assert store.launch('a'*32, value)['state'] == 'ready'
+    expected = {'access':access, **({'server':'orrery-screen'} if managed else {})} if access else None
+    assert submitted[0].get('tools', {}).get('screen') == expected
+
+
+def test_antigravity_models_are_listed_without_forwarding_an_invalid_standalone_launch():
+    catalog_source = {**CATALOG, 'providers': [*CATALOG['providers'],
+        {'id': 'gemini', 'label': 'Antigravity',
+         'capabilities': {'effort_required': True, 'standalone': False, 'resources_required': True},
+         'models': [{'id': f'gemini-fixture-{i}'} for i in range(17)],
+         'harnesses': [{'id': 'antigravity', 'available': True, 'default': True}], 'efforts': ['low', 'high']},
+        {'id': 'deepseek', 'label': 'DeepSeek',
+         'models': [{'id': 'deepseek-fixture', 'harnesses': [{'id': 'dsh', 'available': True},
+                                                             {'id': 'hermes', 'available': True}]}]},
+        {'id': 'local', 'label': 'Local', 'locality': 'local',
+         'models': [{'id': 'local-fixture', 'url_index': 1, 'url_key': 'fixture-key',
+                     'harnesses': [{'id': 'hermes', 'available': True}]}]},
+    ]}
+    submitted = []
+    store = MobileSpawn(lambda: catalog_source, submitted.append, lambda _: {})
+    catalog = store.catalog('a'*32, configurable=True)
+    models = catalog['models']
+    gemini = [model for model in models if model['provider'] == 'gemini']
+    assert len(gemini) == 17
+    assert all(model['harnesses'][0]['launch_blocked'] for model in gemini)
+    assert [(m['provider'], [h['key'] for h in m['harnesses']]) for m in models[-2:]] == [
+        ('deepseek', ['dsh', 'hermes']), ('local', ['hermes'])]
+    assert models[-1]['locality'] == 'local' and 'url_key' not in models[-1]
+    with pytest.raises(relay.mobile_spawn.SpawnError, match='invalid_launch'):
+        store.launch('a'*32, {**payload(catalog), 'model': models.index(gemini[0]), 'harness': 'antigravity'})
+    assert not submitted
+
+
+def local_catalog():
+    return {
+        'providers': [{
+            'id': 'strata-epyc', 'label': 'Fixture connection', 'locality': 'local',
+            'models': [{'id': 'inkling-2-mini', 'url_index': 0, 'url_key': 'a' * 64}],
+            'harnesses': [{'id': 'hermes', 'label': 'Hermes', 'available': True, 'default': True},
+                          {'id': 'dsh', 'label': 'dsh', 'available': True}],
+        }],
+        'dirs': [{'path': '/workspace', 'label': 'Workspace'},
+                 {'path': '/workspace/browser', 'label': 'Browser workspace'}],
+        'native_browser_dirs': ['/workspace/browser'],
+    }
+
+
+@pytest.mark.parametrize('mode', ['off', 'temporary', 'personal'])
+def test_mobile_receipt_forwards_only_modes_offered_for_that_harness(mode):
+    source = {**local_catalog(), 'browser_modes': {'hermes': ['off', 'temporary', 'personal'], 'dsh': ['off']}}
+    submitted = []
+    def launch(values):
+        submitted.append(values)
+        return {'ok': True, 'child_name': 'FixtureCurie'}
+    store = MobileSpawn(lambda:source, launch, lambda _: {})
+    catalog = store.catalog('a'*32, configurable=True)
+    value = payload(catalog)
+    value.pop('browser')
+    value.update(harness='hermes', effort=None, browser_mode=mode)
+    with pytest.raises(relay.mobile_spawn.SpawnError, match='invalid_launch'):
+        store.launch('a'*32, {**value, 'harness':'dsh', 'browser_mode':'personal'})
+    assert store.launch('a'*32, value)['state'] == 'ready'
+    assert submitted[0]['tools'] == {'mcp':['cua-driver'],'browser_mode':mode}
+    assert 'base' not in submitted[0]
+
+
+@pytest.mark.parametrize('harness', ['dsh', 'hermes'])
+@pytest.mark.parametrize('directory,desired,expected', [
+    (0, None, ['cua-driver']),
+    (0, True, ['cua-driver']),
+    (1, True, ['cua-driver', 'chrome-devtools']),
+    (1, False, ['cua-driver']),
+])
+def test_local_launch_forwards_only_tools_available_in_the_selected_directory(harness, directory, desired, expected):
+    calls = []
+    with serving(fixture(calls)) as dashboard, serving(fixture(calls, catalog=local_catalog())) as desktop:
+        config = relay.Config(OWNER, ORIGIN, upstream_port=dashboard, cockpit_port=desktop,
+                              input_enabled=True, phone_policy_reviewed=True)
+        with serving(relay.make_server(config,store=Store(),input_client=Input(31),test_port=0)) as port:
+            status, catalog = request(port, 'GET', '/view/spawn')
+            assert status == 200 and catalog['models'][0]['provider'] == 'strata-epyc'
+            assert [item.get('native_browser') for item in catalog['directories']] == [None, True]
+            value = {**payload(catalog), 'directory': directory, 'harness': harness, 'effort': None}
+            if desired is None:
+                value.pop('browser')
+            else:
+                value['browser'] = desired
+            assert request(port, 'POST', '/view/spawn', value) == (200, {'state':'launching','name':'FixtureCurie'})
+            path, submitted = calls[-1]
+            assert path == '/api/spawn' and submitted['harness'] == harness
+            assert submitted['provider'] == 'strata-epyc' and submitted['model'] == 'inkling-2-mini'
+            assert submitted['url_index'] == 0 and submitted['url_key'] == 'a' * 64
+            expected_tools = {'mcp': expected}
+            if 'chrome-devtools' not in expected:
+                expected_tools['browser_off'] = True
+            assert submitted['tools'] == expected_tools
+            assert 'base' not in submitted
+
+
+@pytest.mark.parametrize('codex_browser', [False, True])
+def test_catalog_probes_the_same_native_browser_copy_as_the_launcher(tmp_path, monkeypatch, codex_browser):
+    from dashboard import server
+
+    plain, allowed, blocked = [tmp_path / name for name in ('plain', 'allowed', 'blocked')]
+    for directory in (plain, allowed, blocked):
+        directory.mkdir()
+    definition = {'command':'/usr/bin/true', 'args':[]}
+    settings = tmp_path / 'harness-settings.json'
+    settings.write_text(json.dumps({'projects': {
+        str(allowed): {'mcpServers': {'chrome-devtools': definition}},
+        str(blocked): {'mcpServers': {'chrome-devtools': {**definition, 'env': {'KEY':'private'}}}},
+    }}))
+    monkeypatch.setenv('AGENTSTACK_SPAWN_ROOTS', str(tmp_path))
+    monkeypatch.setenv('AGENTSTACK_CLAUDE_JSON', str(settings))
+    codex = tmp_path / 'codex'
+    codex.mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(codex))
+    if codex_browser:
+        (codex / 'config.toml').write_text('''
+[mcp_servers.chrome-devtools]
+command = "npx"
+args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect"]
+''')
+    dirs = [str(plain), str(allowed), str(blocked)]
+    assert server._native_browser_directories(dirs) == (dirs if codex_browser else [str(allowed)])
+
+
+@pytest.mark.parametrize('asynchronous', [False, True])
+def test_mobile_launch_returns_only_a_safe_failure_reason(asynchronous):
+    calls = []
+    failure = {'ok':False, 'error':'spawn launcher exited with status 1',
+               'detail':'local log /fixture/private\nHarness prepare failed: unsupported_mcp_selection\n'}
+    status_result = {'ok':True, 'name':'FixtureCurie', 'state':'failed', 'result':failure} if asynchronous else None
+    dashboard_api = fixture(calls, launch_result=None if asynchronous else failure, status_result=status_result)
+    with serving(dashboard_api) as dashboard, serving(fixture(calls)) as desktop:
+        config = relay.Config(OWNER, ORIGIN, upstream_port=dashboard, cockpit_port=desktop,
+                              input_enabled=True, phone_policy_reviewed=True)
+        with serving(relay.make_server(config,store=Store(),input_client=Input(31),test_port=0)) as port:
+            _, catalog = request(port, 'GET', '/view/spawn')
+            expected = {'state':'failed','failure_reason':'unsupported_tools','failure_stage':'settings',
+                        'failure_text':'The selected tools cannot be used with this harness.'}
+            result = request(port, 'POST', '/view/spawn', payload(catalog))
+            if asynchronous:
+                assert result == (200, {'state':'launching','name':'FixtureCurie'})
+                expected['name'] = 'FixtureCurie'
+            else:
+                assert result == (200, expected)
+            for _ in range(2):
+                assert request(port, 'GET', '/view/spawn/status?receipt=' + RECEIPT) == (200, expected)
+            assert sum(call == '/api/spawn-status?name=FixtureCurie' for call in calls) == int(asynchronous)
 
 
 def test_lost_acknowledgement_stays_unknown_even_if_confirmation_is_repeated():
@@ -160,3 +416,42 @@ def test_lost_acknowledgement_stays_unknown_even_if_confirmation_is_repeated():
     assert answer == [{'state':'unknown'}]
     assert store.launch('a'*32,values) == {'state':'unknown'}
     assert len(submitted) == 1
+
+
+@pytest.mark.parametrize('structured', [False, True])
+@pytest.mark.parametrize('asynchronous', [False, True])
+def test_mobile_failure_text_never_carries_launcher_values(asynchronous, structured):
+    private = ('/home/fixture-user/private-folder/key.pem', 'Authorization: Bearer fixture-short',
+               '"api_key": "fixture-value"')
+    failure = {'ok':False, 'registration_retained':True,
+               'error':'agentstack: cannot resolve repository metadata for invocation target '
+                       '(spawn launcher exited with status 1); ' + '; '.join(private),
+               'detail':'\n'.join(private)}
+    if structured:
+        failure['failure'] = {'code':'git_metadata', 'stage':'workspace', 'exit_status':1,
+                              'text':' '.join(private), 'reason':private[0]}
+    calls = []
+    status_result = {'ok':True, 'name':'FixtureCurie', 'state':'failed', 'result':failure,
+                     **({'failure':failure['failure']} if structured else {})} if asynchronous else None
+    dashboard_api = fixture(calls, launch_result=None if asynchronous else failure, status_result=status_result)
+    with serving(dashboard_api) as dashboard, serving(fixture(calls)) as desktop:
+        config = relay.Config(OWNER, ORIGIN, upstream_port=dashboard, cockpit_port=desktop,
+                              input_enabled=True, phone_policy_reviewed=True)
+        with serving(relay.make_server(config,store=Store(),input_client=Input(31),test_port=0)) as port:
+            _, catalog = request(port, 'GET', '/view/spawn')
+            request(port, 'POST', '/view/spawn', payload(catalog))
+            _, result = request(port, 'GET', '/view/spawn/status?receipt=' + RECEIPT)
+    assert result['state'] == 'failed' and result['failure_stage'] == 'workspace'
+    assert result['failure_reason'] == 'check_graph'
+    assert result['failure_text'].startswith("Git could not read the working folder's repository")
+    flat = json.dumps(result)
+    for fragment in ('fixture-user', 'private-folder', 'key.pem', 'fixture-short', 'fixture-value', 'Bearer'):
+        assert fragment not in flat
+
+
+def test_catalog_carries_the_ego_unavailable_reason():
+    source = {**local_catalog(), 'browser': {'ego': {'state': 'platform_unsupported',
+                                                      'reason': 'ego lite is waiting for its Linux build; WSL children cannot use it yet.'}}}
+    store = MobileSpawn(lambda: source, lambda _: {'ok': True}, lambda _: {})
+    catalog = store.catalog('a' * 32, configurable=True)
+    assert catalog['browser_ego_reason'].startswith('ego lite is waiting')

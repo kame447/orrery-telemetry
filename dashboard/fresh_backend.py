@@ -58,7 +58,7 @@ class Backend:
 
     async def target_action(self, path, payload, *, opener=None, open_default=True):
         from agentstack_mail.fresh_targets import Targets, SELECTORS
-        extra={'mode'} if path=='/api/kill' else {'open'}
+        extra={'mode'} if path=='/api/kill' else {'expected_start'} if path=='/api/exit' else {'open'}
         if set(payload)-SELECTORS-extra or 'open' in payload and type(payload['open']) is not bool:
             raise B1Error('FRESH_TARGET_QUERY_INVALID')
         targets=Targets(self.client,self.root)
@@ -69,8 +69,10 @@ class Backend:
                 result.update(error=CLEANUP_ATTACHED_MESSAGE,error_code='FRESH_CLEANUP_ATTACHED')
             return result
         if path=='/api/exit':
-            if 'open' in payload:raise B1Error('FRESH_TARGET_QUERY_INVALID')
-            return await targets.exit(query)
+            expected = payload.get('expected_start')
+            if 'expected_start' in payload and (not isinstance(expected,str) or not re.fullmatch(r'[0-9a-f]{64}',expected)):
+                raise B1Error('FRESH_TARGET_QUERY_INVALID')
+            return await targets.exit(query, **({'expected_start':expected} if expected is not None else {}))
         return await targets.jump(query,open_terminal=payload.get('open',open_default),opener=opener)
 
     async def read(self, route, query):
@@ -98,7 +100,7 @@ class Backend:
         finally:await runtime.close()
 
     async def roster(self):
-        from agentstack_mail.fresh_targets import Targets, Selected
+        from agentstack_mail.fresh_targets import Targets, Selected, launch_revision
         from agentstack_mail.fresh_end import read_run_end
         context, proof = self.client._load()
         runtime = await FreshRuntime.open(Path(context['root']) / 'config.json')
@@ -124,7 +126,8 @@ class Backend:
                         if backend=='strata':row['locality']='local'
                     launch=client.path.parent/'launch';current=launch/'current.json'
                     if not current.exists():continue
-                    launch_id=_read_private(current)['launch_id']
+                    selection=_read_private(current)
+                    launch_id=selection['launch_id']
                     if str(UUID(launch_id))!=launch_id:raise B1Error('FRESH_LAUNCH_RECEIPT_MISMATCH')
                     run=launch/'runs'/launch_id
                     intent=_read_private(run/'intent.json');pinned(client,intent)
@@ -141,9 +144,8 @@ class Backend:
                             route=_read_private(run/'tmux.json');pinned(client,route)
                             Targets.validate_display_route(route)
                             if route.get('launch_id')!=launch_id:raise B1Error('FRESH_TMUX_TARGET_CHANGED')
-                            from agentstack_mail.storage_origin_contract import digest
-                            signature=digest(dict(context=client.context_digest,intent=intent,receipt=receipt,route=route,
-                                ended=outcome.record if outcome is not None else None))
+                            signature=launch_revision(client,selection,intent,receipt,outcome,route)
+                            if not ended:row['session_action_revision']=signature
                             selections.append(Selected(client,row['name'],run,intent,receipt,outcome,route,signature))
                     # A receipt proves native startup, not a currently live OS process.
                 except (B1Error,OSError,ValueError,KeyError):
@@ -174,6 +176,7 @@ class Backend:
                     observation=dict(state='unknown',age_ms=None,reason='unobserved'))
                 if fact is not None:
                     row.update(fact,observation=dict(state='observed',age_ms=round((time.monotonic()-cache[1])*1000),reason=None))
+                if row['running'] is not True:row.pop('session_action_revision',None)
             return dict(mail_instance_id=context['mail_instance_id'], agents=rows,observation_truncated=len(contexts)>128)
         finally:await runtime.close()
 
@@ -221,9 +224,10 @@ class Backend:
     def validate(payload, roots):
         allowed = {'parent','parent_ref','standalone','task','name','dir','provider','model','harness',
                    'url_index','url_key','effort','helper_model','web_search','async','role','group','emoji','resources',
-                   'headless','worktree','worktree_base','claude_chrome','claude_chrome_device','base','tools','dry_run'}
+                   'headless','worktree','worktree_base','claude_chrome','claude_chrome_device','base','tools','dry_run',
+                   'require_spawn_root'}
         if not isinstance(payload, dict) or set(payload) - allowed:raise B1Error('FRESH_SPAWN_FIELDS_INVALID')
-        for key in ('standalone','async','headless','worktree','claude_chrome','dry_run'):
+        for key in ('standalone','async','headless','worktree','claude_chrome','dry_run','require_spawn_root'):
             if key in payload and type(payload[key]) is not bool:raise B1Error('FRESH_SPAWN_ARGUMENTS_INVALID')
         for key in ('task','name','dir','provider','model','parent','role','group','emoji','effort','harness','helper_model','web_search'):
             if key in payload and not isinstance(payload[key],str):raise B1Error('FRESH_SPAWN_ARGUMENTS_INVALID')
@@ -243,7 +247,10 @@ class Backend:
         if name and not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}',name):raise B1Error('FRESH_SPAWN_NAME_INVALID')
         raw=payload.get('dir','')
         if not raw:raise B1Error('FRESH_SPAWN_DIRECTORY_REQUIRED')
-        cwd=Path(raw).expanduser().resolve(strict=True)
+        try:
+            cwd=Path(raw).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            raise B1Error('FRESH_SPAWN_DIRECTORY_INVALID') from None
         if not cwd.is_dir() or not any(cwd==Path(r) or Path(r) in cwd.parents for r in roots):
             raise B1Error('FRESH_SPAWN_DIRECTORY_OUTSIDE_ROOTS')
         resources=payload.get('resources',[])
@@ -252,8 +259,14 @@ class Backend:
             raise B1Error('FRESH_CHILD_RESOURCES_REQUIRED')
         return dict(cwd=str(cwd),resources=resources)
 
-    async def spawn(self, payload, spec, roots):
+    async def spawn(self, payload, spec, roots, *, cwd_allowed=None):
         request=self.validate(payload,roots)
+        if payload.get('require_spawn_root'):
+            if cwd_allowed is None:
+                raise B1Error('FRESH_SPAWN_DIRECTORY_OUTSIDE_ROOTS')
+            cwd = payload['dir']
+        else:
+            cwd, cwd_allowed = request['cwd'], None
         # Resolve first, including retired same-name candidates. Never replace
         # an explicitly requested parent with the preparation root.
         parent=self.client if payload.get('standalone') else self.context_for(await self.resolve(
@@ -273,6 +286,8 @@ class Backend:
             if spec.effort:selected['effort']=spec.effort
             _,_,pins=selection(self.root,spec.program,spec.model,selected)
             managed=dict(selection=selected,pins=pins)
+        if cwd_allowed is not None and not cwd_allowed(cwd):
+            raise B1Error('FRESH_SPAWN_DIRECTORY_OUTSIDE_ROOTS')
         job=str(uuid4());slot='dashboard_'+job.replace('-','')
         ready=await prepare(parent,slot,name,'codex' if spec.provider=='codex' else spec.program,spec.model,
             payload['task'][:2048],managed=managed,standalone=payload.get('standalone',False),
@@ -282,12 +297,28 @@ class Backend:
         record=dict(job_id=job,slot=slot,name=name,parent_context=str(parent.path),
             parent_digest=parent.context_digest,child_context=str(child.path),child_digest=child.context_digest,
             logical_parent=None if payload.get('standalone') else identity(parent),created=time.time(),**identity(child))
-        _write_private(self.jobs/(job+'.json'),record)
+        job_path = self.jobs / (job + '.json')
+        _write_private(job_path, record)
         try:
+            if cwd_allowed is not None and not cwd_allowed(cwd):
+                raise B1Error('FRESH_SPAWN_DIRECTORY_OUTSIDE_ROOTS')
             transport=self.transport() if self.transport else self._transport()
-            await handoff(parent,self.root,slot=slot,cwd=request['cwd'],task=payload['task'],resources=request['resources'],
-                          unsafe_no_resources=not request['resources'],transport=transport)
-        except (B1Error,OSError,ValueError):
+            await handoff(parent,self.root,slot=slot,cwd=cwd,task=payload['task'],resources=request['resources'],
+                          unsafe_no_resources=not request['resources'],transport=transport,cwd_allowed=cwd_allowed)
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, B1Error) and exc.code == 'FRESH_SPAWN_DIRECTORY_OUTSIDE_ROOTS':
+                # The guard refused before any tmux command. Drop the launch
+                # job and tell the caller which prepared identity still exists.
+                result = dict(ok=False,error=exc.code,error_code=exc.code,child_name=name,
+                              registration_retained=True,mail_instance_id=record['mail_instance_id'],
+                              mail_agent_id=record['mail_agent_id'])
+                if exc.details.get('cleanup_incomplete'):
+                    result['cleanup_incomplete'] = True
+                try:
+                    job_path.unlink(missing_ok=True)
+                except OSError:
+                    result.update(cleanup_incomplete=True, job_id=job)
+                return result
             # Preparation may have committed: retain this exact job/identity.
             # Status reads do not retry an unknown external launch.
             raise B1Error('FRESH_SPAWN_PREPARED_NOT_CONFIRMED',job_id=job,

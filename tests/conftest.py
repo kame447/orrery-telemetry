@@ -18,6 +18,7 @@ machine loses its coordination for the duration. So this samples throughout.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import plistlib
 import re
@@ -58,9 +59,10 @@ SAMPLE_SECONDS = 10.0
 
 @pytest.fixture
 def isolated_native_mcp_sources(tmp_path, monkeypatch):
-    """Native generation/resume tests use only their own synthetic MCP inputs."""
+    """Native generation/resume tests use only their own synthetic MCP and skill inputs."""
     monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex'))
     monkeypatch.setenv('AGENTSTACK_CLAUDE_JSON', str(tmp_path / 'claude.json'))
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(tmp_path / 'claude-config'))
     monkeypatch.delenv('AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY', raising=False)
 
 
@@ -135,8 +137,12 @@ def _checkout_dashboard_helpers(monkeypatch):
     monkeypatch.setattr(server, "HOOKS_DIR", str(Path(__file__).resolve().parents[1] / "hooks"))
     # A tmux consumer kept by an earlier test would carry that test's doubles.
     server._reset_tmux_consumer_cache()
+    # Chrome readiness is cached across display polls in production; a test's
+    # probe doubles must not leak into the next one.
+    server._reset_personal_browser_cache()
     yield
     server._reset_tmux_consumer_cache()
+    server._reset_personal_browser_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -149,8 +155,8 @@ def _no_child_start_watcher(monkeypatch):
     monkeypatch.setenv("AGENTSTACK_CHILD_START_CHECK", "0")
 
 
-@pytest.fixture
-def isolated_provider_stall_runtime(tmp_path, monkeypatch):
+@contextmanager
+def _isolated_provider_stall_runtime(tmp_path, monkeypatch):
     """Import-time dashboard constants must not retain launcher runtime paths."""
     from dashboard import server
     for key in list(os.environ):
@@ -167,8 +173,32 @@ def isolated_provider_stall_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_provider_monitor", None)
     monkeypatch.setattr(server, "_provider_thread", None)
     monkeypatch.setattr(server, "_provider_stop", threading.Event())
-    yield runtime
-    server._stop_provider_stall_monitor()
+    monkeypatch.setattr(server, "_turn_stall_monitor", None)
+    monkeypatch.setattr(server, "_turn_stall_thread", None)
+    monkeypatch.setattr(server, "_turn_stall_stop", threading.Event())
+    try:
+        yield runtime
+    finally:
+        # Both workers must stop while the isolated globals and environment
+        # still exist. Otherwise they can observe a later test's monkeypatches.
+        server._provider_stop.set()
+        server._turn_stall_stop.set()
+        server._stop_provider_stall_monitor()
+        server._stop_turn_stall_monitor()
+        for worker in (server._provider_thread, server._turn_stall_thread):
+            assert worker is None or not worker.is_alive(), "stall worker escaped test isolation"
+
+
+@pytest.fixture
+def provider_stall_runtime_factory():
+    return _isolated_provider_stall_runtime
+
+
+@pytest.fixture
+def isolated_provider_stall_runtime(tmp_path, monkeypatch, provider_stall_runtime_factory):
+    with provider_stall_runtime_factory(tmp_path, monkeypatch) as runtime:
+        yield runtime
+
 
 @pytest.fixture(autouse=True, scope="session")
 def _the_suite_leaves_real_wslconfig_alone(tmp_path_factory):

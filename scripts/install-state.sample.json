@@ -52,6 +52,7 @@
     "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "30",
     "AGENTSTACK_CLAUDE_JSON": "/home/alice/.claude.json",
     "AGENTSTACK_CLAUDE_MODELS": "",
+    "AGENTSTACK_CHILD_SANDBOX": "off",
     "AGENTSTACK_CODEX_ADD_DIRS": "",
     "AGENTSTACK_CODEX_BIN": "/home/alice/.local/bin/codex",
     "AGENTSTACK_CODEX_CHILD_APPROVAL": "never",
@@ -61,6 +62,8 @@
     "AGENTSTACK_CODEX_SANDBOX": "workspace-write",
     "AGENTSTACK_CODEX_DEFAULT_MODEL": "",
     "AGENTSTACK_CODEX_DEFAULT_EFFORT": "",
+    "AGENTSTACK_GEMINI_MODEL": "",
+    "AGENTSTACK_GEMINI_EFFORT": "",
     "AGENTSTACK_CUSTOM_PORTRAITS": "",
     "AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS": "",
     "AGENTSTACK_DASHBOARD_LOG": "/home/alice/.agentstack/runtime/dashboard.log",
@@ -140,6 +143,7 @@
     "/home/alice/.agentstack/backups",
     "/home/alice/.agentstack/bin",
     "/home/alice/.agentstack/bin/lib",
+    "/home/alice/.agentstack/bin/lib/scope_namespace",
     "/home/alice/.agentstack/claude",
     "/home/alice/.agentstack/codex",
     "/home/alice/.agentstack/dashboard",
@@ -415,6 +419,14 @@
     },
     {
       "path": "/home/alice/.codex/skills/log",
+      "target": "/home/alice/.agentstack/skills/log"
+    },
+    {
+      "path": "/home/alice/.gemini/config/skills/delegate",
+      "target": "/home/alice/.agentstack/skills/delegate"
+    },
+    {
+      "path": "/home/alice/.gemini/config/skills/log",
       "target": "/home/alice/.agentstack/skills/log"
     }
   ],

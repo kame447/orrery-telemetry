@@ -82,6 +82,7 @@ WORKTREE_ROOT_SETTING="${AGENTSTACK_WORKTREE_ROOT:-}"
 # writable roots). Children run unattended, so the defaults avoid prompts
 # nobody is there to answer.
 CODEX_SANDBOX_SETTING="${AGENTSTACK_CODEX_SANDBOX:-}"
+CHILD_SANDBOX_SETTING="${AGENTSTACK_CHILD_SANDBOX:-}"
 CODEX_CHILD_APPROVAL_SETTING="${AGENTSTACK_CODEX_CHILD_APPROVAL:-}"
 CODEX_CHILD_CONFIG_OVERLAY_SETTING="${AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY:-}"
 CODEX_NETWORK_SETTING="${AGENTSTACK_CODEX_NETWORK:-}"
@@ -106,6 +107,8 @@ CLAUDE_MODELS_SETTING="${AGENTSTACK_CLAUDE_MODELS:-}"
 CODEX_MODELS_SETTING="${AGENTSTACK_CODEX_MODELS:-}"
 CODEX_DEFAULT_MODEL_SETTING="${AGENTSTACK_CODEX_DEFAULT_MODEL:-}"
 CODEX_DEFAULT_EFFORT_SETTING="${AGENTSTACK_CODEX_DEFAULT_EFFORT:-}"
+GEMINI_MODEL_SETTING="${AGENTSTACK_GEMINI_MODEL:-}"
+GEMINI_EFFORT_SETTING="${AGENTSTACK_GEMINI_EFFORT:-}"
 PYTHON_BIN="${AGENTSTACK_PYTHON:-}"
 WITH_MOBILE_PUSH=false
 PYTHON_CHOICE="${AGENTSTACK_PYTHON:-}"
@@ -132,8 +135,9 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [--dry-run] [--dashboard-only|--scoped] [options]
 
-Core install only. This creates ~/.agentstack, installs hooks/skills/dashboard assets,
-creates env.sh and service files, and writes install-state.json. Tier1 shows a
+This creates ~/.agentstack, installs hooks, skills, dashboard and Gemini
+integration files, creates env.sh and service files, and writes install-state.json.
+Set up Antigravity CLI and its sign-in separately to use Gemini. Tier1 shows a
 Claude Code user-settings and MCP dry-run diffs and only merges after explicit approval
 (an interactive yes, or a user-selected --assume-yes).
 It does not modify shell dotfiles. After Tier1 preview and explicit approval,
@@ -210,6 +214,8 @@ Options:
                          existing env.sh, else disabled)
   --child-default-tools SPEC  default child tools (same grammar as --tools; empty by default).
                          Append ;claude=SPEC, ;codex=SPEC, ;dsh=SPEC or ;hermes=SPEC to override.
+  --child-sandbox MODE   on or off: use provider sandbox settings for delegated children
+                         (default: existing env.sh, else off)
   --codex-network MODE   on or off: sandbox network access for Codex children
                          (default: existing env.sh, else on)
   --codex-bin PATH       Codex CLI executable used by the dashboard and child
@@ -380,6 +386,15 @@ while [[ $# -gt 0 ]]; do
       fi
       CHILD_DEFAULT_TOOLS_SETTING="$2"
       OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_CHILD_DEFAULT_TOOLS"
+      shift 2
+      ;;
+    --child-sandbox)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --child-sandbox requires on or off" >&2
+        exit 2
+      fi
+      CHILD_SANDBOX_SETTING="$2"
+      OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_CHILD_SANDBOX"
       shift 2
       ;;
     --codex-network)
@@ -767,6 +782,7 @@ resolve_setting SPAWN_DIRS_SETTING AGENTSTACK_SPAWN_DIRS
 resolve_setting SPAWN_ROOTS_SETTING AGENTSTACK_SPAWN_ROOTS
 resolve_setting WORKTREE_ROOT_SETTING AGENTSTACK_WORKTREE_ROOT "$INSTALL_DIR/worktrees"
 resolve_setting CODEX_SANDBOX_SETTING AGENTSTACK_CODEX_SANDBOX workspace-write
+resolve_setting CHILD_SANDBOX_SETTING AGENTSTACK_CHILD_SANDBOX off
 resolve_setting CODEX_CHILD_APPROVAL_SETTING AGENTSTACK_CODEX_CHILD_APPROVAL never
 resolve_setting CODEX_CHILD_CONFIG_OVERLAY_SETTING AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY
 resolve_setting CODEX_NETWORK_SETTING AGENTSTACK_CODEX_NETWORK on
@@ -893,6 +909,7 @@ fi
 AUTO_OPEN_CHILD_SETTING="${AUTO_OPEN_CHILD_SETTING:-1}"
 CODEX_CHILD_APPROVAL_SETTING="${CODEX_CHILD_APPROVAL_SETTING:-never}"
 CODEX_NETWORK_SETTING="${CODEX_NETWORK_SETTING:-on}"
+CHILD_SANDBOX_SETTING="${CHILD_SANDBOX_SETTING:-off}"
 CHILD_RESUME_RETENTION_DAYS_SETTING="${CHILD_RESUME_RETENTION_DAYS_SETTING:-30}"
 resolve_setting PORTRAITS_DIR_SETTING AGENTSTACK_PORTRAITS_DIR
 resolve_setting CUSTOM_PORTRAITS_SETTING AGENTSTACK_CUSTOM_PORTRAITS
@@ -901,6 +918,8 @@ resolve_setting CLAUDE_MODELS_SETTING AGENTSTACK_CLAUDE_MODELS
 resolve_setting CODEX_MODELS_SETTING AGENTSTACK_CODEX_MODELS
 resolve_setting CODEX_DEFAULT_MODEL_SETTING AGENTSTACK_CODEX_DEFAULT_MODEL
 resolve_setting CODEX_DEFAULT_EFFORT_SETTING AGENTSTACK_CODEX_DEFAULT_EFFORT
+resolve_setting GEMINI_MODEL_SETTING AGENTSTACK_GEMINI_MODEL
+resolve_setting GEMINI_EFFORT_SETTING AGENTSTACK_GEMINI_EFFORT
 
 # Pass the new settings as data, never interpolate them into Python source.
 export AGENTSTACK_CLAUDE_MODELS="$CLAUDE_MODELS_SETTING"
@@ -921,6 +940,7 @@ CLAUDE_SETTINGS="${AGENTSTACK_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
 CLAUDE_JSON="${AGENTSTACK_CLAUDE_JSON:-$HOME/.claude.json}"
 CLAUDE_SKILLS_DIR="$HOME/.claude/skills"
 CODEX_SKILLS_DIR="${CODEX_HOME:-$HOME/.codex}/skills"
+GEMINI_SKILLS_DIR="${AGENTSTACK_GEMINI_SKILLS_DIR:-$HOME/.gemini/config/skills}"
 SAFE_MERGE_RESULT_FILE="$RUNTIME_DIR/settings-merge-result.json"
 MCP_MERGE_RESULT_FILE="$RUNTIME_DIR/claude-mcp-merge-result.json"
 MAIL_DB="${AGENTSTACK_MAIL_DB:-}"
@@ -1103,6 +1123,10 @@ case "$CODEX_SANDBOX_SETTING" in
   read-only|workspace-write|danger-full-access) ;;
   *) die "AGENTSTACK_CODEX_SANDBOX must be read-only, workspace-write or danger-full-access" ;;
 esac
+case "$CHILD_SANDBOX_SETTING" in
+  on|off) ;;
+  *) die "AGENTSTACK_CHILD_SANDBOX must be on or off" ;;
+esac
 case "$CODEX_CHILD_APPROVAL_SETTING" in
   never|on-request|on-failure|untrusted) ;;
   *)
@@ -1178,11 +1202,53 @@ preflight_required_commands() {
     return
   fi
 
-  if ! command -v git >/dev/null 2>&1; then
-    preflight_error "git is required. Install it with your OS package manager (macOS: xcode-select --install; Debian/Ubuntu: sudo apt install git)."
+  local command_name missing="" packages="" python_package=python3
+  for command_name in curl git tmux; do
+    if ! command -v "$command_name" >/dev/null 2>&1; then
+      missing="$missing $command_name"
+      packages="$packages $command_name"
+    fi
+  done
+  if [[ "$PREFLIGHT_OS" == Linux ]]; then
+    if command -v lsof >/dev/null 2>&1 || [[ -x /usr/sbin/lsof ]]; then
+      say "preflight: lsof is available for dashboard port ownership"
+    else
+      say "preflight: using Linux /proc for dashboard port ownership (lsof is optional)"
+    fi
+    if [[ "$HERMES_OPT_IN" == enable ]] || {
+      [[ "$HERMES_OPT_IN" != disable && -f "$INSTALL_DIR/dashboard/hermes-provider.json" ]] &&
+        [[ -z "$PYTHON_SELECTION_ERROR" ]] &&
+        "$PYTHON_BIN" -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("enabled") is not True)' \
+          "$INSTALL_DIR/dashboard/hermes-provider.json" 2>/dev/null
+    }; then
+      if ! command -v xz >/dev/null 2>&1; then
+        missing="$missing xz (Hermes)"
+        packages="$packages xz-utils"
+      fi
+      if [[ -z "$PYTHON_SELECTION_ERROR" ]] &&
+         ! "$PYTHON_BIN" -c 'import ctypes; ctypes.CDLL("libatomic.so.1")' 2>/dev/null; then
+        missing="$missing libatomic.so.1 (Hermes)"
+        packages="$packages libatomic1"
+      fi
+    elif ! command -v xz >/dev/null 2>&1; then
+      say "preflight: xz is absent; install xz-utils if you add Hermes"
+    fi
+  elif [[ "$PREFLIGHT_OS" == Darwin ]]; then
+    python_package=python@3.12
+    if ! command -v lsof >/dev/null 2>&1 && [[ ! -x /usr/sbin/lsof ]]; then
+      preflight_error "lsof is required to verify dashboard port ownership on macOS. Restore /usr/sbin/lsof and rerun."
+    fi
   fi
-  if ! command -v tmux >/dev/null 2>&1; then
-    preflight_error "tmux is required at install time and runtime. Install it with Homebrew (brew install tmux) or your Linux package manager."
+  if [[ "$PREFLIGHT_SKIP_PYTHON" != 1 && -n "$PYTHON_SELECTION_ERROR" ]]; then
+    packages="$packages $python_package"
+  fi
+  if [[ -n "$missing" || -n "$packages" ]]; then
+    [[ -z "$missing" ]] || preflight_error "Missing required tools:$missing"
+    if [[ "$PREFLIGHT_OS" == Linux ]]; then
+      say "Fix (Debian/Ubuntu): sudo apt update && sudo apt install -y${packages}" >&2
+    elif [[ "$PREFLIGHT_OS" == Darwin ]]; then
+      say "Fix (Homebrew): brew install${packages}" >&2
+    fi
   fi
 }
 
@@ -1391,6 +1457,19 @@ preflight_codex_defaults() {
   case "$effort" in
     ""|none|minimal|low|medium|high|xhigh|max|ultra) ;;
     *) preflight_error "invalid AGENTSTACK_CODEX_DEFAULT_EFFORT" ;;
+  esac
+}
+
+preflight_gemini_defaults() {
+  local model="${GEMINI_MODEL_SETTING:-}" effort="${GEMINI_EFFORT_SETTING:-}"
+  if [[ -n "$model" ]]; then
+    [[ ${#model} -le 128 && "$model" =~ ^gemini-[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || preflight_error "invalid AGENTSTACK_GEMINI_MODEL"
+  fi
+  # This shared default also reaches agent-start-gemini. The preregistered
+  # adapter can still receive xhigh explicitly for a compatible model.
+  case "$effort" in
+    ""|low|medium|high) ;;
+    *) preflight_error "invalid AGENTSTACK_GEMINI_EFFORT for the shared Gemini CLI default (expected low, medium, high, or empty). Set AGENTSTACK_GEMINI_EFFORT= when rerunning the installer to clear only this setting, or use --reset-settings to clear saved defaults." ;;
   esac
 }
 
@@ -1699,10 +1778,11 @@ preflight_agent_mail_port() {
 run_preflight() {
   PREFLIGHT_ERRORS=()
   validate_preflight_switches
-  preflight_required_commands
   preflight_platform
   preflight_python
+  preflight_required_commands
   preflight_codex_defaults
+  preflight_gemini_defaults
   preflight_target_writable
   preflight_agent_mail_port
   preflight_finish
@@ -2230,7 +2310,7 @@ mail_update_decide() {
   fi
   if [[ "$MAIL_UPDATE_MODE" == keep ]]; then
     say "notice: the running ORRERY Mail is built from $old_source; this checkout would build $NEW_NATIVE_MAIL_SOURCE_ID"
-    say "notice: the running build was kept. Re-run with --update-mail to switch (docs/agentstack-mail-update.md)"
+    say "notice: the running build was kept. Re-run with --update-mail to switch (https://github.com/gyroid-eth/orrery/blob/master/docs/agentstack-mail-update.md)"
     MAIL_RESULT=kept MAIL_RESULT_CODE="$MAIL_KEEP_CODE"
     return 0
   fi
@@ -2238,7 +2318,7 @@ mail_update_decide() {
     [[ "$UPDATE_MAIL" != true ]] || \
       die "--update-mail can only replace an ORRERY Mail started by agentstack-mailctl, and $NATIVE_MAIL_PIDFILE does not name a live runner; nothing was stopped"
     warn "the running ORRERY Mail is built from $old_source; this checkout would build $NEW_NATIVE_MAIL_SOURCE_ID"
-    warn "it was not started by agentstack-mailctl ($NATIVE_MAIL_PIDFILE names no live runner), so it was kept; see docs/agentstack-mail-update.md"
+    warn "it was not started by agentstack-mailctl ($NATIVE_MAIL_PIDFILE names no live runner), so it was kept; see https://github.com/gyroid-eth/orrery/blob/master/docs/agentstack-mail-update.md"
     MAIL_RESULT=refused MAIL_RESULT_CODE=not_mailctl_managed
     return 0
   fi
@@ -2289,6 +2369,7 @@ validate_repo_assets() {
   if [[ "$TIER" != "tier0" ]]; then
     [[ -f "$REPO_ROOT/hooks/check-file-reservation.sh" ]] || die "missing hooks/check-file-reservation.sh"
     [[ -f "$REPO_ROOT/hooks/settings.template.json" ]] || die "missing hooks/settings.template.json"
+    [[ -f "$SCRIPT_DIR/install-gemini-provider.sh" ]] || die "missing scripts/install-gemini-provider.sh"
     [[ -d "$REPO_ROOT/skills" ]] || die "missing skills directory"
     [[ -f "$REPO_ROOT/claude/CLAUDE.md" ]] || die "missing claude/CLAUDE.md"
     for source in templates/fresh/claude/CLAUDE.md templates/fresh/codex/AGENTS.md \
@@ -2333,9 +2414,56 @@ listener_pids() {
   if [[ -z "$lsof_bin" && -x /usr/sbin/lsof ]]; then
     lsof_bin=/usr/sbin/lsof
   fi
-  [[ -n "$lsof_bin" ]] || return 1
-  "$lsof_bin" -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null |
-    sed -n '/^[0-9][0-9]*$/p' | sort -u
+  if [[ -n "$lsof_bin" ]]; then
+    "$lsof_bin" -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null |
+      sed -n '/^[0-9][0-9]*$/p' | sort -u
+    return
+  fi
+  [[ "$PREFLIGHT_OS" == Linux ]] || return 1
+  "$PYTHON_BIN" - "$PORT" <<'PY'
+from pathlib import Path
+import sys
+
+proc = Path("/proc")
+port = int(sys.argv[1])
+
+def listener_inodes():
+    result = set()
+    for name in ("tcp", "tcp6"):
+        try:
+            entries = (proc / "net" / name).read_text().splitlines()[1:]
+        except FileNotFoundError:
+            if name == "tcp6":  # IPv6 can be disabled in this kernel.
+                continue
+            raise
+        for entry in entries:
+            fields = entry.split()
+            if fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == port:
+                result.add(f"socket:[{fields[9]}]")
+    return result
+
+inodes = listener_inodes()
+if not inodes:
+    raise SystemExit(1)
+owners = {}
+for process in proc.iterdir():
+    if not process.name.isdecimal():
+        continue
+    try:
+        for fd in (process / "fd").iterdir():
+            try:
+                destination = str(fd.readlink())
+            except OSError:
+                continue
+            if destination in inodes:
+                owners.setdefault(destination, set()).add(int(process.name))
+    except OSError:
+        continue  # Process exited, or its file descriptors are inaccessible.
+if inodes != owners.keys() or inodes != listener_inodes():
+    raise SystemExit(1)  # A listener we cannot attribute must block replacement.
+for pid in sorted(set().union(*owners.values())):
+    print(pid)
+PY
 }
 
 process_parent_pid() {
@@ -2466,7 +2594,7 @@ check_port() {
     if [[ "$DRY_RUN" == true ]]; then
       warn "port $PORT is already in use; live install would stop before service registration"
     else
-      die "port $PORT is already in use; set AGENTSTACK_PORT or --port"
+      die "port $PORT is already in use and could not be verified as this install's dashboard; investigate the listener or set AGENTSTACK_PORT or --port"
     fi
   fi
 }
@@ -2592,14 +2720,6 @@ copy_tree() {
   fi
 }
 
-# Install-relative files owned by optional provider installers (for example
-# scripts/install-gemini-provider.sh). service_runner.py starts
-# provider_server.py whenever it exists, so shipping it from the core would
-# activate an optional provider that was never installed. The provider's
-# dashboard runtime and its launcher hooks are one contract installed
-# together; a core reinstall overwriting only the hooks would pair an old
-# runtime with a new adapter (or the reverse). The core neither copies nor
-# removes these: an existing provider install keeps all of its files.
 RUNTIME_SCHEMA_SOURCE="$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/schema_contract.py"
 RUNTIME_FIXTURE_SOURCE="$REPO_ROOT/packages/agentstack_mail/fixtures/global-server-s2a.json"
 RUNTIME_CLIENT_CONTRACT_SOURCES=(
@@ -2613,10 +2733,13 @@ RUNTIME_CLIENT_CONTRACT_SOURCES=(
   "$REPO_ROOT/bin/lib/runtime_delivery.py"
   "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/show_files.py"
   "$REPO_ROOT/bin/lib/protected_roots.py"
+  "$REPO_ROOT/bin/lib/instance_scope.py"
   "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/reservation_paths.py"
   "$REPO_ROOT/bin/lib/runtime_operator.py"
   "$REPO_ROOT/bin/lib/runtime_observation.py"
   "$REPO_ROOT/bin/lib/runtime_tmux.py"
+  "$REPO_ROOT/bin/lib/pane_submission.py"
+  "$REPO_ROOT/bin/lib/mail_read_state.py"
   "$REPO_ROOT/bin/lib/runtime_target.py"
   "$REPO_ROOT/bin/lib/runtime_tmux_consumer.py"
   "$REPO_ROOT/bin/lib/legacy_consumer.py"
@@ -2624,6 +2747,7 @@ RUNTIME_CLIENT_CONTRACT_SOURCES=(
   "$REPO_ROOT/bin/lib/legacy-tmux-consumer.sh"
   "$REPO_ROOT/bin/lib/runtime_tmux_target_contract.json"
   "$REPO_ROOT/dashboard/terminal_state.py"
+  "$REPO_ROOT/dashboard/question_screen.py"
   "$REPO_ROOT/bin/lib/runtime_tmux_contract.json"
   "$REPO_ROOT/packages/agentstack_mail/fixtures/global-runtime-observation.json"
   "$REPO_ROOT/packages/agentstack_mail/fixtures/global-client-4c.json"
@@ -2640,23 +2764,27 @@ RUNTIME_PUBLIC_ENTRY_SOURCES=(
   "$REPO_ROOT/bin/agentstack-http-operator"
   "$REPO_ROOT/bin/agentstack-ui-client"
 )
-OPTIONAL_PROVIDER_PAYLOAD=(
+# The Gemini installer stages its runtime and launch hooks together before
+# publishing provider_server.py, which makes service_runner.py load them.
+# The generic tree copy must leave those files to that transaction.
+GEMINI_RUNTIME_FILES=(
   "dashboard/provider_server.py"
   "dashboard/gemini_provider_runtime.py"
   "hooks/spawn_gemini_child.sh"
   "hooks/spawn_gemini_preregistered.sh"
+  "hooks/gemini_interactive.py"
 )
 
-is_optional_provider_payload() {
+is_gemini_runtime_file() {
   local relative="$1"
   local owned
-  for owned in "${OPTIONAL_PROVIDER_PAYLOAD[@]}"; do
+  for owned in "${GEMINI_RUNTIME_FILES[@]}"; do
     [[ "$relative" == "$owned" ]] && return 0
   done
   return 1
 }
 
-# copy_tree for a core directory that may also hold provider-owned files.
+# copy_tree for directories that also hold the Gemini runtime.
 # $3 is the directory's install-relative name (dashboard, hooks).
 copy_core_tree() {
   local src="$1"
@@ -2664,7 +2792,7 @@ copy_core_tree() {
   local relative_root="$3"
   local entry
   local name
-  plan "copy $src -> $dst (core files; optional provider payload excluded)"
+  plan "copy $src -> $dst (Gemini runtime handled by its own transaction)"
   if [[ "$DRY_RUN" == true ]]; then
     return 0
   fi
@@ -2672,7 +2800,7 @@ copy_core_tree() {
   for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
     [[ -e "$entry" || -L "$entry" ]] || continue
     name="${entry##*/}"
-    if is_optional_provider_payload "$relative_root/$name"; then
+    if is_gemini_runtime_file "$relative_root/$name"; then
       continue
     fi
     cp -R "$entry" "$dst/"
@@ -2781,10 +2909,12 @@ install_payload() {
     plan "skip skills copy for --dashboard-only"
     # Balance and native credential readers use the same internal reference.
     plan "copy internal credential reader -> $HOOKS_DIR/llm_secret_reader.py"
+    plan "copy Mail notification key helper -> $HOOKS_DIR/notification_key.py"
     if [[ "$DRY_RUN" != true ]]; then
       mkdir -p "$HOOKS_DIR"
       cp "$REPO_ROOT/hooks/llm_secret_reader.py" "$HOOKS_DIR/llm_secret_reader.py"
       cp "$REPO_ROOT/hooks/native_connections.py" "$HOOKS_DIR/native_connections.py"
+      cp "$REPO_ROOT/hooks/notification_key.py" "$HOOKS_DIR/notification_key.py"
     fi
   fi
   copy_core_tree "$REPO_ROOT/dashboard" "$DASHBOARD_DIR" "dashboard"
@@ -2827,6 +2957,13 @@ install_payload() {
     done
     cp "$REPO_ROOT/bin/agentstack-runtime-client" "$BIN_DIR/agentstack-runtime-client"
     cp "$REPO_ROOT/bin/agentstack-protected-roots" "$BIN_DIR/agentstack-protected-roots"
+    cp "$REPO_ROOT/bin/agentstack-scope-migrate" "$BIN_DIR/agentstack-scope-migrate"
+    cp "$REPO_ROOT/bin/lib/scope_migrate.py" "$BIN_DIR/lib/scope_migrate.py"
+    mkdir -p "$BIN_DIR/lib/scope_namespace"
+    cp "$REPO_ROOT/bin/lib/scope_namespace/__init__.py" "$BIN_DIR/lib/scope_namespace/__init__.py"
+    cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/namespace_plan.py" "$BIN_DIR/lib/scope_namespace/namespace_plan.py"
+    cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/utils.py" "$BIN_DIR/lib/scope_namespace/utils.py"
+    chmod +x "$BIN_DIR/agentstack-scope-migrate"
     cp "$REPO_ROOT/bin/lib/agentstack-scientists.sh" "$BIN_DIR/lib/agentstack-scientists.sh"
     rm -f "$BIN_DIR/lib/agentstack-managed-block.sh"
     cp "$REPO_ROOT/bin/agent-start" "$BIN_DIR/agent-start"
@@ -2926,6 +3063,10 @@ install_claude_skill_links() {
 
 install_codex_skill_links() {
   install_skill_links_for "Codex" "$CODEX_SKILLS_DIR"
+}
+
+install_gemini_skill_links() {
+  install_skill_links_for "Antigravity" "$GEMINI_SKILLS_DIR"
 }
 
 render_installed_templates() {
@@ -3145,6 +3286,8 @@ write_env_file() {
   AGENTSTACK_INSTALL_FRESH_ENV="$fresh_env" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
+  AGENTSTACK_INSTALL_GEMINI_MODEL="${GEMINI_MODEL_SETTING:-}" \
+  AGENTSTACK_INSTALL_GEMINI_EFFORT="${GEMINI_EFFORT_SETTING:-}" \
   AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
   "$PYTHON_BIN" - "$ENV_FILE" <<PY
 import os
@@ -3179,6 +3322,7 @@ values = {
     "AGENTSTACK_SPAWN_ROOTS": "$SPAWN_ROOTS_SETTING",
     "AGENTSTACK_WORKTREE_ROOT": "$WORKTREE_ROOT_SETTING",
     "AGENTSTACK_CODEX_SANDBOX": "$CODEX_SANDBOX_SETTING",
+    "AGENTSTACK_CHILD_SANDBOX": "$CHILD_SANDBOX_SETTING",
     "AGENTSTACK_CODEX_CHILD_APPROVAL": "$CODEX_CHILD_APPROVAL_SETTING",
     "AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY": "$CODEX_CHILD_CONFIG_OVERLAY_SETTING",
     "AGENTSTACK_CODEX_NETWORK": "$CODEX_NETWORK_SETTING",
@@ -3193,6 +3337,8 @@ values = {
     "AGENTSTACK_CODEX_MODELS": "$CODEX_MODELS_SETTING",
     "AGENTSTACK_CODEX_DEFAULT_MODEL": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL"],
     "AGENTSTACK_CODEX_DEFAULT_EFFORT": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT"],
+    "AGENTSTACK_GEMINI_MODEL": os.environ["AGENTSTACK_INSTALL_GEMINI_MODEL"],
+    "AGENTSTACK_GEMINI_EFFORT": os.environ["AGENTSTACK_INSTALL_GEMINI_EFFORT"],
     "AGENTSTACK_DSH_NODE": "$DSH_NODE",
     "AGENTSTACK_MANAGED_SPAWN_CONFIG": "$MANAGED_SPAWN_CONFIG_SETTING",
     "AGENTSTACK_HOOKS_DIR": "$HOOKS_DIR",
@@ -4908,6 +5054,7 @@ render_launchd_plist() {
       __SPAWN_DIRS__ "$SPAWN_DIRS_SETTING"
       __SPAWN_ROOTS__ "$SPAWN_ROOTS_SETTING"
       __WORKTREE_ROOT__ "$WORKTREE_ROOT_SETTING"
+      __CHILD_SANDBOX__ "$CHILD_SANDBOX_SETTING"
       __CODEX_CHILD_APPROVAL__ "$CODEX_CHILD_APPROVAL_SETTING"
       __CODEX_NETWORK__ "$CODEX_NETWORK_SETTING"
       __CHILD_DEFAULT_TOOLS__ "$CHILD_DEFAULT_TOOLS_SETTING"
@@ -5011,6 +5158,7 @@ env = {
     "AGENTSTACK_SPAWN_DIRS": "$SPAWN_DIRS_SETTING",
     "AGENTSTACK_SPAWN_ROOTS": "$SPAWN_ROOTS_SETTING",
     "AGENTSTACK_WORKTREE_ROOT": "$WORKTREE_ROOT_SETTING",
+    "AGENTSTACK_CHILD_SANDBOX": "$CHILD_SANDBOX_SETTING",
     "AGENTSTACK_CODEX_CHILD_APPROVAL": "$CODEX_CHILD_APPROVAL_SETTING",
     "AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY": "$CODEX_CHILD_CONFIG_OVERLAY_SETTING",
     "AGENTSTACK_CODEX_NETWORK": "$CODEX_NETWORK_SETTING",
@@ -5083,6 +5231,26 @@ tmp.replace(path)
 PY
   fi
   SERVICE_PATH="$unit"
+}
+
+restart_mobile_relay() {
+  [[ -e "$INSTALL_DIR/mobile.json" || -L "$INSTALL_DIR/mobile.json" ]] || return 0
+  local args=(--install-dir "$INSTALL_DIR")
+  [[ "$DRY_RUN" != true ]] || args+=(--dry-run)
+  if ! "$PYTHON_BIN" -B "$SCRIPT_DIR/lib/mobile_relay_restart.py" "${args[@]}"; then
+    warn "the updated mobile relay could not be restarted"
+  fi
+}
+
+restart_codex_app_bridge() {
+  local bridge="$INSTALL_DIR/integrations/codex_app"
+  [[ "$TIER" != tier0 && -f "$bridge/install-state.json" &&
+     -f "$REPO_ROOT/integrations/codex_app/plugin/scripts/run-mcp.sh" ]] || return 0
+  local args=(--install-dir "$bridge")
+  [[ "$DRY_RUN" != true ]] || args+=(--dry-run)
+  if ! "$PYTHON_BIN" -B "$SCRIPT_DIR/lib/codex_app_bridge_restart.py" "${args[@]}"; then
+    warn "the updated Codex App Bridge could not be restarted"
+  fi
 }
 
 report_codex_hook_review() {
@@ -5284,6 +5452,24 @@ verify_dashboard_service() {
   fi
 }
 
+install_gemini_provider() {
+  if [[ "$TIER" == tier0 ]]; then
+    return 0
+  fi
+  plan "install Gemini integration files and record ownership"
+  if [[ "$DRY_RUN" == true ]]; then
+    return 0
+  fi
+  # Gemini records ownership before activating its entry point. On a fresh
+  # install, first record the core and the Mail services that already exist.
+  # The normal manifest write after dashboard startup adds its actual service.
+  if [[ ! -e "$MANIFEST" && ! -L "$MANIFEST" ]]; then
+    write_manifest manual "" "${AGENT_MAIL_SERVICE_KIND:-}" "${AGENT_MAIL_SERVICE_PATH:-}"
+  fi
+  AGENTSTACK_PYTHON="$PYTHON_BIN" /bin/bash "$SCRIPT_DIR/install-gemini-provider.sh" \
+    --install-dir "$INSTALL_DIR"
+}
+
 write_manifest() {
   plan "write manifest $MANIFEST"
   plan "distribute inactive native harness examples; keep existing files"
@@ -5311,6 +5497,8 @@ write_manifest() {
   AGENTSTACK_INSTALL_DASHBOARD_PYTHON="$PYTHON_BIN" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
+  AGENTSTACK_INSTALL_GEMINI_MODEL="${GEMINI_MODEL_SETTING:-}" \
+  AGENTSTACK_INSTALL_GEMINI_EFFORT="${GEMINI_EFFORT_SETTING:-}" \
   AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
   "$PYTHON_BIN" - "$tmp" "$service_kind" "$service_path" \
     "$mail_service_kind" "$mail_service_path" "$AGENT_MAIL_NAME_CAPABILITY_JSON" \
@@ -5319,7 +5507,7 @@ write_manifest() {
     "${AGENT_MAIL_WATCHER_KIND:-}" "${AGENT_MAIL_WATCHER_PATH:-}" \
     "$MAIL_WATCHER_LABEL" "$NATIVE_MAIL_DEPLOYMENT_IDENTIFIED" \
     "$NATIVE_MAIL_ENROLL_AVAILABLE" "$NATIVE_MAIL_AUTOSTART_MANAGED_BY_INSTALL" \
-    "$CLAUDE_SKILLS_DIR" "$CODEX_SKILLS_DIR" \
+    "$CLAUDE_SKILLS_DIR" "$CODEX_SKILLS_DIR" "$GEMINI_SKILLS_DIR" \
     "$SCRIPT_DIR/lib/install_examples.py" "$REPO_ROOT" "$MANIFEST" <<PY
 import importlib.util
 import json
@@ -5347,7 +5535,7 @@ mail_autostart_managed = sys.argv[16] == "true"
 install_dir = pathlib.Path("$INSTALL_DIR")
 # Skill discovery paths are data, not Python source. In particular CODEX_HOME
 # may contain quotes or literal backslashes that Python would otherwise parse.
-skill_dirs = tuple(pathlib.Path(raw) for raw in sys.argv[17:19])
+skill_dirs = tuple(pathlib.Path(raw) for raw in sys.argv[17:20])
 owned_files = []
 for rel in ("hooks", "skills", "dashboard", "bin", "codex", "claude", "integrations"):
     base = install_dir / rel
@@ -5486,6 +5674,7 @@ manifest = {
         "AGENTSTACK_SPAWN_ROOTS": "$SPAWN_ROOTS_SETTING",
         "AGENTSTACK_WORKTREE_ROOT": "$WORKTREE_ROOT_SETTING",
         "AGENTSTACK_CODEX_SANDBOX": "$CODEX_SANDBOX_SETTING",
+        "AGENTSTACK_CHILD_SANDBOX": "$CHILD_SANDBOX_SETTING",
         "AGENTSTACK_CODEX_CHILD_APPROVAL": "$CODEX_CHILD_APPROVAL_SETTING",
         "AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY": "$CODEX_CHILD_CONFIG_OVERLAY_SETTING",
         "AGENTSTACK_CODEX_NETWORK": "$CODEX_NETWORK_SETTING",
@@ -5499,6 +5688,8 @@ manifest = {
         "AGENTSTACK_CODEX_MODELS": "$CODEX_MODELS_SETTING",
     "AGENTSTACK_CODEX_DEFAULT_MODEL": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL"],
     "AGENTSTACK_CODEX_DEFAULT_EFFORT": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT"],
+    "AGENTSTACK_GEMINI_MODEL": os.environ["AGENTSTACK_INSTALL_GEMINI_MODEL"],
+    "AGENTSTACK_GEMINI_EFFORT": os.environ["AGENTSTACK_INSTALL_GEMINI_EFFORT"],
         "AGENTSTACK_DSH_NODE": "$DSH_NODE",
         "AGENTSTACK_MANAGED_SPAWN_CONFIG": "$MANAGED_SPAWN_CONFIG_SETTING",
         "AGENTSTACK_MAIL_LAUNCHD_LABEL": "$MAIL_LAUNCHD_LABEL_SETTING",
@@ -5582,12 +5773,12 @@ manifest["env"].update({
 # Publish inactive examples only now, after service/settings processing. The
 # helper commits ownership with this manifest or cleans up this run's new,
 # unchanged examples on a normal failure; existing examples are retained.
-example_spec = importlib.util.spec_from_file_location("install_examples", sys.argv[19])
+example_spec = importlib.util.spec_from_file_location("install_examples", sys.argv[20])
 example_module = importlib.util.module_from_spec(example_spec)
 example_spec.loader.exec_module(example_module)
 if os.environ.get('AGENTSTACK_INSTALL_FRESH_ENV'):
     manifest['env'].update(json.loads(os.environ['AGENTSTACK_INSTALL_FRESH_ENV']))
-example_module.write_manifest(manifest, sys.argv[21], repo=sys.argv[20], python=sys.executable)
+example_module.write_manifest(manifest, sys.argv[22], repo=sys.argv[21], python=sys.executable)
 PY
 }
 
@@ -5647,6 +5838,7 @@ main() {
   say "worktree root: $WORKTREE_ROOT_SETTING"
   say "automatically open child terminals: $AUTO_OPEN_CHILD_SETTING (set AGENTSTACK_AUTO_OPEN_CHILD=0 on reinstall to disable auto-open while keeping Deck Open tmux)"
   report_setting_changes
+  say "child sandbox: $CHILD_SANDBOX_SETTING"
   say "codex child approval: $CODEX_CHILD_APPROVAL_SETTING"
   say "codex child config overlay: ${CODEX_CHILD_CONFIG_OVERLAY_SETTING:-(disabled)}"
   say "codex network: $CODEX_NETWORK_SETTING"
@@ -5694,6 +5886,7 @@ PY
   if ! check_agent_mail_provisioning_dependencies; then
     exit 1
   fi
+  report_scope_migration_plan
   # detect_service_kind knows which manager to try, not whether it will work:
   # the bootstrap below is the capability probe. Say "planned" so a dry-run,
   # which never reaches that probe, cannot be read as a promise.
@@ -5712,6 +5905,7 @@ PY
   install_managed_harnesses
   install_claude_skill_links
   install_codex_skill_links
+  install_gemini_skill_links
   render_installed_templates
   ensure_native_agentstack_mail
   say "ORRERY Mail requested-name handling: honored (passthrough)"
@@ -5732,12 +5926,15 @@ PY
     safe_merge_settings
     safe_managed_doc_setups
   fi
+  install_gemini_provider
   start_service "$service_kind"
   write_manifest "${ACTIVE_SERVICE_KIND:-manual}" "${SERVICE_PATH:-}" \
     "${AGENT_MAIL_SERVICE_KIND:-}" "${AGENT_MAIL_SERVICE_PATH:-}"
   if [[ "$SERVICE_HEALTHY" != true ]] && ! verify_dashboard_service && [[ "$service_kind" == "systemd-user" ]]; then
     die "dashboard failed to become ready after systemd migration"
   fi
+  restart_mobile_relay
+  restart_codex_app_bridge
   if [[ "$DRY_RUN" == true ]]; then
     say "Dry-run complete: no files were written."
   else
@@ -5798,6 +5995,29 @@ print_mail_stale_notice() {
   "$PYTHON_BIN" "$SCRIPT_DIR/lib/mail_update_notice.py" stale --running "$from" --to "$to" \
     --repo "$REPO_ROOT" --mcp-url "$MCP_URL" || true
   echo
+}
+
+# PR5a: a dry run prints the read-only project -> instance migration plan.
+# Nothing is enabled here; a blocked plan is reported and the dry run still
+# exits 0 so this preview cannot become the gate before PR5c wires it.
+report_scope_migration_plan() {
+  [[ "$DRY_RUN" == true ]] || return 0
+  [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]] || return 0
+  [[ "$TIER" != tier0 ]] || return 0
+  local args=(plan --home "$INSTALL_DIR" --mail-mode "$MAIL_UPDATE_MODE")
+  if [[ -n "$MAIL_UPDATE_MODE_EXPLICIT" && "$MAIL_UPDATE_MODE" == keep ]]; then
+    args+=(--keep-explicit)
+  fi
+  [[ -z "${MAIL_DB:-}" ]] || args+=(--mail-db "$MAIL_DB")
+  [[ -z "${MCP_URL:-}" ]] || args+=(--fresh-mcp-url "$MCP_URL")
+  say ""
+  say "Scope migration preflight (read-only):"
+  local rc=0
+  "$PYTHON_BIN" "$REPO_ROOT/bin/lib/scope_migrate.py" "${args[@]}" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    say "scope-migration: plan is not ready (exit $rc); this dry run still changed nothing."
+  fi
+  return 0
 }
 
 # The last line about ORRERY Mail, for setup.sh/update.sh to read instead of

@@ -1,25 +1,29 @@
-# Phase two: explicit fresh Mail instructions (fork prototype)
+# Phase two: instructions to a test fresh Mail instance (explicit opt-in)
 
-The original `python -m orrery_chatgpt_mcp.readonly_server` entrypoint remains read-only and rejects write-enabling configuration. The separate `python -m orrery_chatgpt_mcp.fresh_server` entrypoint also defaults to read-only. No installer, daemon, launchd, UI, production service, public Mail tool, legacy credential migration or spawn behavior changes.
+> Fork: The existing local MCP gateway remains `orrery_chatgpt_mcp.server`, with the fork-specific fresh adapter at `orrery_chatgpt_mcp.fresh_server`. The upstream read-only and test fresh entrypoints are `orrery_chatgpt_mcp.readonly_server` and `orrery_chatgpt_mcp.upstream_fresh_server`. No automatic migration or activation.
+
+This separate optional messaging adapter follows the [agreement on Issue #395](https://github.com/gyroid-eth/orrery-telemetry/issues/395#issuecomment-7195231301). Until production fresh cutover is accepted, use a test Mail instance only. The regular installer, daemon, UI, production services and public Mail API are unchanged.
+
+The existing `python -m orrery_chatgpt_mcp.readonly_server` and `python -m orrery_chatgpt_mcp.readonly_server` entrypoints remain read-only. The separate `python -m orrery_chatgpt_mcp.upstream_fresh_server` entrypoint also defaults to disabled messaging and requires explicit fresh-only configuration. Service installation, distribution, spawning and automatic migration of old senders or credentials are outside this phase.
 
 ## Fixed authority
 
-An operator must explicitly prepare an existing fresh-mode protected client and a private policy file. The adapter calls upstream `FreshBoundClient.call('send_message', ..., request_id=...)`, the same protected implementation used by `agentstack_mail.fresh_client call-json`. It does not execute arbitrary shell commands, proxy arbitrary Mail tools or read/write the Mail database.
+Use a protected fresh client context already prepared by the operator for the test environment. Sending calls `FreshBoundClient.call('send_message', ..., request_id=...)`, the same implementation as `agentstack_mail.fresh_client call-json --context <fixed-context> --tool send_message --request-id <UUID>`. The adapter does not create or enroll a context, reimplement credentials or directly read/write the Mail database.
 
-The policy fixes the Mail instance, sender ID and a finite recipient allowlist of stable IDs, expected names and `kind=to`. Each instruction has one recipient. Tool arguments cannot select contexts, credentials, endpoints, senders, projects or request UUIDs. The Mail write transaction remains responsible for current authentication, target identity, retirement and contact policy. Preview-time whois is not authorization to bypass that transaction.
+A private policy fixes the Mail instance, stable sender ID and 1–16 recipients. Each recipient specifies `target_agent_id`, `expected_target_name` and `kind=to`. Each request has one recipient; there is no name-only selection or fallback to another ID with the same name. More than 16 entries is a configuration error without deleting, truncating or replacing entries. MCP inputs cannot select contexts, credentials, endpoints, senders, projects or request UUIDs.
 
-This mode delegates send authority to the connecting client. ChatGPT confirmation and the preview/commit sequence are not server-verified human approval. Any caller with the private URL and Tunnel access shares this authority. The recipient allowlist restricts sends only: existing fresh read tools still expose the selected Mail instance's full permitted roster.
+Preview-time whois does not replace authorization at send time. Mail's transaction checks current credentials, recipient identity and expected name, retirement and contact policy for new sends. The configured Dashboard must identify the same fresh Mail instance.
 
-## Operator preparation
+This feature delegates send authority from the operator to the connected client. ChatGPT confirmation and the preview/commit sequence are not server-verified human approval. Anyone with the private URL and Tunnel access shares the policy's send authority. The recipient allowlist limits sending; fresh read tools still expose the selected instance's full roster.
 
-Use confirmed context, instance and recipient identities. Do not switch a running legacy installation to fresh, register production identities or guess values merely to pass startup checks. Use a development environment containing this checkout's Mail package and dependencies; never modify a production service venv.
+## Manual operation in a test environment
 
-The 0600 owner-owned policy has exactly this shape. All example values must be replaced with identities actually verified by the operator. Context preparation is an existing trusted fresh operation, not an MCP tool.
+Prepare this checkout's Mail package and dependencies in the [development venv](../../CONTRIBUTING.md#test-environment). Do not repurpose an existing service venv. Create a policy using the operator-verified test context, instance, sender ID, recipient ID and name. These values illustrate the format and must be replaced with verified values.
 
 ```json
 {
   "kind": "orrery-mcp-fresh-message-policy-v1",
-  "context_path": "/absolute/private/fresh/clients/confirmed-client-uuid/context.json",
+  "context_path": "/absolute/private/test-fresh/clients/confirmed-client-uuid/context.json",
   "mail_instance_id": "0123456789abcdef0123456789abcdef",
   "sender_agent_id": 1,
   "recipients": [
@@ -28,45 +32,47 @@ The 0600 owner-owned policy has exactly this shape. All example values must be r
 }
 ```
 
-Symbolic/hard links and duplicate JSON keys are rejected. Select a dedicated absolute canonical 0700 state directory; do not silently reuse an existing service's state or URL for writes. The following manual example avoids the existing 8790/8791 listeners. The Dashboard must already be the confirmed fresh Dashboard, not an automatically converted production deployment.
+Use an owner-owned 0600 regular policy file and a dedicated 0700 state directory at an absolute canonical path. Symlinks, hardlinks and duplicate JSON keys are refused. Do not reuse an existing read-only state directory or secret URL for sending. From the checkout root, use a new terminal with a free loopback port and the test Dashboard.
 
 ```sh
 export PYTHONPATH="$PWD/integrations/chatgpt_mcp/src:$PWD/packages/agentstack_mail/src"
 export ORRERY_MCP_MODE=fresh
 unset ORRERY_MCP_PROJECT_KEY
-export ORRERY_MCP_PORT=8792
-export ORRERY_MCP_STATE_DIR=/absolute/private/dedicated-mcp-state
-export ORRERY_MCP_FRESH_MESSAGE_POLICY=/absolute/private/message-policy.json
+export ORRERY_MCP_STATE_DIR=/absolute/private/test-mcp-state
+export ORRERY_MCP_FRESH_MESSAGE_POLICY=/absolute/private/test-message-policy.json
 export ORRERY_MCP_DASHBOARD_URL=http://127.0.0.1:8770
+export ORRERY_MCP_PORT=8792
 export ORRERY_MCP_ENABLE_SPAWN=0
-ORRERY_MCP_ENABLE_MESSAGE=0 python -m orrery_chatgpt_mcp.readonly_server pair --show-url
+ORRERY_MCP_ENABLE_MESSAGE=0 .venv/bin/python -m orrery_chatgpt_mcp.readonly_server pair --show-url
 export ORRERY_MCP_ENABLE_MESSAGE=1
-python -m orrery_chatgpt_mcp.fresh_server check
-python -m orrery_chatgpt_mcp.fresh_server serve
+.venv/bin/python -m orrery_chatgpt_mcp.upstream_fresh_server check
+.venv/bin/python -m orrery_chatgpt_mcp.upstream_fresh_server serve
 ```
 
-Check does not send. Serve validates the fixed authority and Dashboard instance before opening its loopback listener. Stop with Ctrl+C; disable by stopping the process and restarting with ENABLE_MESSAGE=0. A file edit alone does not alter the running process's grant. Policy/context changes cause a refusal before sends, rather than silently adopting new authority. Service installation is out of scope.
+Set the Dashboard URL to the actual test listener and do not select an occupied port. Check verifies fixed authority and Dashboard instance without sending. Serve validates before binding only 127.0.0.1. Changed or revoked policy/context authority is refused before a new send.
 
-Before connecting, verify Tunnel organization/workspace, sharing, Read/Use access and private URL custody. Verify the Mail process's effective tool/body logging settings and owner-private Mail/Tunnel logs. This adapter does not log request bodies or credentials, but cannot automatically secure other processes' logs. Existing tunnels are not changed.
+For a Tunnel, follow the [existing connection procedure](https://github.com/gyroid-eth/orrery/blob/master/docs/en/chatgpt-mcp.md#secure-mcp-tunnel-configuration) with a dedicated Tunnel for this test endpoint. Verify organization/workspace ownership, shared users/groups, the runtime-key principal's Read/Use permissions and ChatGPT connection sharing. Preserve the secret path and fixed Host; do not disable Origin checks. Run the linked guide's URL-extraction Python command with `ORRERY_MCP_ENABLE_MESSAGE=0` for that one invocation only. This does not change the running fresh process's configuration. Verify Mail's effective body-log setting and keep Tunnel logs owner-private because they may contain secret URLs. The adapter does not change other processes' log settings.
 
-## Preview, commit and evidence
+## Preview, commit and status
 
-The enabled gateway adds `orrery_message_preview`, `orrery_message_commit` and `orrery_message_status` to the three read tools. Preview accepts exactly idempotency_key, mail_instance_id, target_agent_id, expected_target_name, subject and body_md. It returns the complete message, recipient, digest, preview ID, request UUID and five-minute expiry. The UTF-8 limits are 200 bytes for the subject and 65536 for the body. Empty values and control characters are rejected except body LF/TAB. Preview persists local state, so its readOnlyHint is false, even though it sends no Mail.
+When enabled, the gateway adds `orrery_message_preview`, `orrery_message_commit` and `orrery_message_status` to the three read tools. Preview accepts only `idempotency_key`, `mail_instance_id`, `target_agent_id`, `expected_target_name`, `subject` and `body_md`. It returns the recipient, subject, complete body, digest, preview ID, request UUID and a five-minute expiry. The UTF-8 limits are 200 bytes for the subject and 65536 for the body. Empty values and control characters are refused except body LF/TAB.
 
-Commit accepts only idempotency_key, preview_id and content_digest. Different content cannot reuse a key. Before transport, an owner-private SQLite transaction durably claims the request. Concurrent callers, separate processes and restarts cannot send a claimed request again. UUIDs are deterministic from Mail instance, sender ID and key hash, so an accidental different adapter state still reaches upstream's same idempotency boundary. This does not make deleting the ledger safe.
+Commit accepts only the same key, preview ID and digest; it cannot replace the body or recipient. Different content cannot reuse a key. Before contacting Mail, the adapter durably stores the key/UUID mapping, full content and digest, and send claim in a private SQLite ledger. Concurrent commits, separate processes and restarts do not resend a claimed request. UUIDs derive from the instance, sender and key hash; this does not make deleting the ledger safe.
 
-Acceptance requires the protected send response's message ID, matching instance/sender/recipients, decision_only=false, notification_pending, thread and timestamp. Empty or decision-only responses are not accepted. The upstream send atomically stores the body, recipients and request receipt; a valid stored-send response need not echo the body. Acceptance is not execution: execution_status remains unobserved. Commit/status omit message bodies, credentials and local paths.
+Accepted means the protected send response matches the saved content's instance, sender, recipient and message ID, includes `decision_only=false`, `delivery_status=notification_pending`, thread and timestamp, and its receipt was saved. The normal send transaction stores the body, recipients and request outcome together. Empty or decision-only responses are not accepted. Notification delivery and agent execution are separate; `execution_status=unobserved` remains unchanged.
 
-Status returns settled local evidence and reconciles only unknown/sending requests using the [authenticated receipt-read extension](../../docs/fresh-message-receipts.en.md). It first compares the protected saved request with the complete preview, so another body under the same UUID cannot be mistaken for success. It persists observations and verified state in the adapter's own SQLite ledger, so this tool has readOnlyHint=false. Settling accepted/refused requires verified evidence; not_observed/unavailable observations are also stored. Concurrent send completion cannot downgrade settled state to unknown. Mail is read only: this tool never calls replay or send.
+Status reads only the saved local ledger and receipt. It does not contact Mail or the Dashboard, call a receipt API, replay, send or resend; its `readOnlyHint=true`. Lost responses and interruptions without conclusive evidence remain unknown. Repeated status or commit calls do not re-execute them. This status does not automatically observe later operator inspection or recovery on Mail.
 
-Receipt lookup is a fork extension. An unsupported older backend, outage, revoked authority or mismatched saved content leaves the request unknown. Not_observed only describes the read snapshot; an in-flight send may still commit, so it never authorizes resending. receipt_observation distinguishes these cases. Agent execution remains unobserved. Expired previews are not refreshed and new keys are never automatically chosen. At 10000 records the journal refuses new previews rather than deleting unknown/accepted/refused evidence.
+Ledger reads verify the fixed policy, saved content and recipient, digest, key-derived UUID, state, expiry and receipt consistency. Inconsistent evidence raises `message_state_invalid`. These checks are not signatures against arbitrary changes by the same OS user. The ledger refuses new previews at 10000 requests without automatically deleting history. Both the ledger and protected client requests contain message bodies: preserve their 0700/0600 protection and retain the evidence. Credentials are not copied into the ledger, and commit/status omit bodies and local paths.
 
-Both the adapter journal and the protected client's requests store message bodies privately. Preserve their 0700/0600 protection; credentials are not copied into the adapter journal. Do not publish or casually delete these files.
+## Stop, recover and verify disabled operation
 
-## Disabled-state checks and scope of tests
+Stop this test foreground process with Ctrl+C. To disable messaging, restart it with `ORRERY_MCP_ENABLE_MESSAGE=0`. Editing environment variables or a policy file alone does not establish that an already running process is disabled.
 
-The original entrypoint or ENABLE_MESSAGE=0 must expose only the three read tools. Status reports read_only=true, spawn_enabled_on_server=false and message_enabled_on_server=false; directly calling commit returns unknown_tool. An unauthenticated 404 or healthz alone is not proof of disabled authority. Enabled status identifies delegated authority, sender and allowed recipients; healthz reports read_only=false. Spawn is always disabled.
+With the connected MCP client, initialize, send notifications/initialized, list tools and call orrery_status. Disabled operation exposes only three read tools and reports `read_only=true`, `spawn_enabled_on_server=false` and `message_enabled_on_server=false`. A direct commit call returns `isError=true` with `error.code=unknown_tool`. An unauthenticated 404 or healthz alone is not proof of disabled sending. Enabled operation must expose six tools, message flag=true, spawn flag=false and the intended sender/recipient authority.
 
-Tests use temporary fresh roots, dynamic local ports, synthetic registered agents and isolated HOME. They exercise real fresh Mail HTTP/storage, exact bodies/recipients and request UUIDs, independent restart, lost responses, retirement, denied contact, corrupt identity fail-closed, and existing read/Host/Origin/path behavior. No production service or agent is used. An actual MCP SDK also initializes, discovers tools and completes preview/commit/status over the isolated HTTP gateway. This does not validate hosted ChatGPT/Tunnel delivery or actual agent execution.
+For unknown outcomes or ledger inconsistency, retain the ledger and client requests while the operator verifies the original request and receipt evidence. Replay can perform the first send when the original never arrived, so it is not a status check. Re-execution requires an explicit operator decision; the adapter does not provide recovery sends. Do not automatically recover by deleting the ledger, choosing another key or truncating an oversized policy.
 
-Isolated launchd tests independently check removal of their dedicated job and every observed PID even if shutdown fails or times out. Tests with listening ports or logs also check port closure and log privacy. They never retry an uncertain shutdown, and preserve the original test failure while adding fixed observation-failure codes. These failure-path regressions run in ordinary CI without starting macOS jobs. Actual launchd acceptance remains a separate, explicitly opted-in test.
+## Verification boundary
+
+Tests use temporary fresh roots, synthetic registrations, dedicated dynamic ports and isolated HOME values. They cover fixed authority, body/recipient storage, UUIDs, restart, response loss, concurrent commit, retirement, unknown outcomes, ledger corruption, disabled-state refusal and MCP SDK connections. They do not establish real ChatGPT sending, hosted Tunnel ACLs or actual agent execution.

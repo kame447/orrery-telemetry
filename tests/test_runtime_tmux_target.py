@@ -108,3 +108,27 @@ def test_all_public_input_branches_use_shared_validator_and_old_type_array_is_in
         api['validate_schema_definition'](schema)
     with pytest.raises((ValueError,TypeError)):
         api['validate_schema_definition']({'type':['boolean','null']})
+
+
+@pytest.mark.parametrize('footer,expected', [
+    ('⏵⏵ auto mode on · ⧉ 3 · esc to int…', 'work'),
+    ('⏵⏵ accept edits on · esc to...', 'work'),
+    ('⏵⏵ auto mode on · type esc to int…', 'idle'),
+    ('⏵⏵ auto mode on · esc to cancel…', 'idle'),
+    ('⏵⏵ auto mode on · esc to', 'idle'),
+    ('⏵⏵ auto mode on', 'idle'),
+])
+def test_claude_clipped_interrupt_never_admits_compact_while_working(footer, expected):
+    screen = (
+        '⏺ Running the command.\n'
+        '─────────────────────── StarryGalileo ─\n'
+        '❯ \n'
+        '───────────────────────────────────────\n'
+        '  Local AI | Sonnet 5.5 | ctx: 36% u…\n'
+        f'  {footer}\n'
+    )
+    value = API['compact_readiness'](screen, 'claude')
+    assert value == dict(state=expected, input_empty=True, context_used_percent=None)
+    assert API['compact_refusal'](value) == (
+        'TMUX_TARGET_NOT_IDLE' if expected == 'work' else None
+    )

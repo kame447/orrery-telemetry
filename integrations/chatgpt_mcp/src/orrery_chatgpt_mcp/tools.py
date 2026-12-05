@@ -78,7 +78,7 @@ def _bool_or_none(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-_ACT_STATES = {"work", "wait", "question", "ask"}
+_ACT_STATES = {"work", "wait", "question", "ask", "stalled"}
 
 
 def project_agent(row: dict) -> dict:
@@ -132,7 +132,7 @@ def _schema(props: dict, required: list[str]) -> dict:
     return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
 
 
-_NAME_PROP = {"type": "string", "pattern": f"^{NAME_RE.pattern}$", "description": "New agent name, letters only, e.g. WindyFermi"}
+_NAME_PROP = {"type": "string", "pattern": f"^{NAME_RE.pattern}$", "description": "Omit for an available scientist name with a portrait. Specify a custom name only if explicitly requested by the operator; letters only, e.g. WindyFermi"}
 _LOOKUP_PROP = {"type": "string", "pattern": f"^{LOOKUP_NAME_RE.pattern}$", "description": "Existing ORRERY agent name, e.g. WindyFermi"}
 
 
@@ -334,8 +334,8 @@ class ToolRegistry:
             {
                 "name": "orrery_list_agents",
                 "title": "List ORRERY agents",
-                "description": "List local ORRERY agents with running state and activity (work/wait/question). " + UNTRUSTED_NOTE,
-                "inputSchema": _schema({"running_only": {"type": "boolean", "default": True, "description": "Only agents whose session is running"}}, []),
+                "description": "List local ORRERY agents with running state and activity (work/wait/question/stalled). " + UNTRUSTED_NOTE,
+                "inputSchema": _schema({"running_only": {"type": "boolean", "default": True, "description": "Only agents whose session is running; false also includes finished, gone, and retired agents in the Dashboard history window"}}, []),
                 "annotations": read_ann,
                 "securitySchemes": _security(self._config, SCOPE_READ),
             },
@@ -467,7 +467,9 @@ class ToolRegistry:
         if not isinstance(running_only, bool):
             raise ToolError("invalid_arguments", "running_only must be boolean")
         rows = self._dash(self._dashboard.agents)
-        agents = [project_agent(r) for r in rows if r.get("category", "agent") == "agent"]
+        categories = ("agent",) if running_only else ("agent", "finished", "gone", "retired")
+        agents = [project_agent(r) for r in rows
+                  if r.get("display_only") is not True and r.get("category", "agent") in categories]
         if running_only:
             agents = [a for a in agents if a["running"] is True]
         agents.sort(key=lambda a: (a["running"] is not True, -(a["last_active"] or 0)))
@@ -478,7 +480,7 @@ class ToolRegistry:
         name = self._name(args)
         rows = self._dash(self._dashboard.agents)
         for row in rows:
-            if row.get("name") == name:
+            if row.get("display_only") is not True and row.get("name") == name:
                 return {"agent": project_agent(row), "note": UNTRUSTED_NOTE}
         raise ToolError("not_found", f"no agent named {name}")
 
@@ -520,7 +522,7 @@ class ToolRegistry:
         else:
             name = self._dashboard.suggest_name() or ""
             if not NAME_RE.fullmatch(name):
-                name = "Chat" + "".join(secrets.choice("abcdefghijkmnopqrstuvwxyz") for _ in range(8))
+                raise ToolError("name_unavailable", "no available scientist name with a portrait could be verified; check the dashboard and retry the preview")
         availability = self._dash(lambda: self._dashboard.name_status(name))
         if availability != "available":
             raise ToolError("name_unavailable", f"agent name {name} is {availability}; choose another name")

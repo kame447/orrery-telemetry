@@ -1,11 +1,4 @@
-"""/api/agents is reused for a few seconds and dropped by any state change.
-
-A cockpit and a phone relay together asked for a fresh roster every couple of
-seconds, and each answer cost about half a second of CPU. The answer of one
-computation is now reused for AGENTS_REUSE_SECONDS, counted from when that
-computation started; every POST (spawn, kill, exit, annotate, reactivate, ...)
-drops it at once, so an operation's result shows on the next read.
-"""
+"""Reuse a roster during refresh, unless an operation invalidated it."""
 from __future__ import annotations
 
 import json
@@ -23,7 +16,7 @@ from dashboard import server
 @pytest.fixture
 def clock(monkeypatch):
     now = [1000.0]
-    monkeypatch.setattr(server, "_AGENTS_REUSE", server._TimedReuse(4.0, lambda: now[0]))
+    monkeypatch.setattr(server, "_AGENTS_REUSE", server._DisplayReuse(4.0, lambda: now[0]))
     return now
 
 
@@ -31,12 +24,11 @@ def clock(monkeypatch):
 def roster(monkeypatch, clock):
     calls = []
 
-    def fake_build_agents(history_days=server.HISTORY_DAYS_DEFAULT):
+    def fake_build_agents(history_days=server.HISTORY_DAYS_DEFAULT, **kwargs):
         calls.append(history_days)
         return [{"name": "Worker", "category": "agent", "running": True, "n": len(calls)}]
 
     monkeypatch.setattr(server, "build_agents", fake_build_agents)
-    server._HTTP_SINGLE_FLIGHT.clear()
     return calls
 
 
@@ -74,10 +66,29 @@ def test_both_scopes_share_one_computation_within_the_window(roster, clock, http
     assert live["agents"] == full["agents"] and live["ts"] == full["ts"]
 
 
-def test_an_answer_older_than_the_window_is_recomputed(roster, clock, http):
+def test_expired_answer_is_served_during_one_refresh(roster, clock, http, monkeypatch):
     get, _ = http
-    get("/api/agents")
+    first = get("/api/agents")
+    started, unblock = threading.Event(), threading.Event()
+    build = server.build_agents
+
+    def refresh(days, **kwargs):
+        started.set()
+        assert unblock.wait(5)
+        return build(days, **kwargs)
+
+    monkeypatch.setattr(server, "build_agents", refresh)
     clock[0] += 4.0
+    try:
+        assert get("/api/agents") == first
+        assert started.wait(5)
+        rebuild = server._AGENTS_REUSE._pending[("agents", server.HISTORY_DAYS_DEFAULT)][1]
+        for _ in range(3):
+            assert get("/api/agents?scope=live")["agents"] == first["agents"]
+        assert len(roster) == 1
+    finally:
+        unblock.set()
+    rebuild.result(timeout=5)
     assert get("/api/agents")["agents"][0]["n"] == 2
     assert len(roster) == 2
 
@@ -108,12 +119,62 @@ def test_a_post_unrelated_to_state_still_leaves_nothing_stale(roster, clock, htt
     assert len(roster) == 2
 
 
-def test_a_computation_overlapping_a_state_change_is_not_kept(roster, clock):
+def test_a_computation_overlapping_a_state_change_is_not_kept(roster, clock, monkeypatch):
     reuse = server._AGENTS_REUSE
-    mark = reuse.begin()
-    server.invalidate_display_reuse()  # the operation finished while it was computing
-    reuse.put("k", "stale", mark)
-    assert reuse.get("k") is None
+    key = ("agents", 30)
+    assert reuse.get(key, lambda: "first") == "first"
+    clock[0] += 4.0
+    entered, release, waiting = [threading.Event() for _ in range(3)]
+    original_wait = server.wait
+
+    def observe_wait(*args, **kwargs):
+        waiting.set()
+        return original_wait(*args, **kwargs)
+
+    def stale_build():
+        entered.set()
+        assert release.wait(5)
+        return "old operation"
+
+    monkeypatch.setattr(server, "wait", observe_wait)
+    assert reuse.get(key, stale_build) == "first"
+    assert entered.wait(5)
+    server.invalidate_display_reuse()
+    answers = []
+    request = threading.Thread(target=lambda: answers.append(reuse.get(key, lambda: "fresh")))
+    request.start()
+    try:
+        assert waiting.wait(5)
+    finally:
+        release.set()
+        request.join(timeout=5)
+    assert answers == ["fresh"]
+    assert reuse.get(key, pytest.fail) == "fresh"
+
+
+def test_failed_refresh_keeps_the_last_success_and_recovers(clock):
+    reuse = server._AGENTS_REUSE
+    key = ("agents", 30)
+    assert reuse.get(key, lambda: "first") == "first"
+    clock[0] += 4.0
+    entered, release = [threading.Event() for _ in range(2)]
+
+    def fail():
+        entered.set()
+        assert release.wait(5)
+        raise RuntimeError("fixture")
+
+    try:
+        assert reuse.get(key, fail) == "first"
+        assert entered.wait(5)
+        rebuild = reuse._pending[key][1]
+    finally:
+        release.set()
+    with pytest.raises(RuntimeError, match="fixture"):
+        rebuild.result(timeout=5)
+    # Once the last observation is too old, a request waits for a fresh result.
+    clock[0] += reuse.STALE_LIMIT
+    assert reuse.get(key, lambda: "recovered") == "recovered"
 
 
 def test_stopped_row_bindings_are_reused_until_invalidated(monkeypatch):
@@ -123,6 +184,8 @@ def test_stopped_row_bindings_are_reused_until_invalidated(monkeypatch):
     # The provider lookup the real function falls through to, counted.
     monkeypatch.setattr(server, "_codex_history_binding",
                         lambda name, now=None: calls.append(name) or {"history_binding": "bound"})
+    monkeypatch.setattr(server, "_resume_registration",
+                        lambda name, programs: {"project_key": "/fixture", "agent_id": 7})
     stopped = {"name": "Old", "program": "codex", "category": "gone", "running": False, "created": 0}
     running = dict(stopped, name="Live", running=True)
     assert server._history_binding_fields(stopped, now=0, reuse_stopped=True) == server._history_binding_fields(stopped, now=0, reuse_stopped=True)
@@ -138,6 +201,40 @@ def test_stopped_row_bindings_are_reused_until_invalidated(monkeypatch):
     clock[0] += 31
     server._history_binding_fields(stopped, now=0, reuse_stopped=True)
     assert len(calls) == 6
+
+
+def test_stopped_binding_cache_is_scoped_to_the_mail_owner(monkeypatch):
+    calls = []
+    owner = {"project_key": "/fixture", "agent_id": 7}
+    monkeypatch.setattr(server, "_STOPPED_BINDING_REUSE",
+                        server._TimedReuse(30.0, lambda: 0.0))
+    monkeypatch.setattr(server, "_resume_registration",
+                        lambda name, programs: owner)
+    monkeypatch.setattr(server, "_codex_history_binding",
+                        lambda name, now=None: calls.append(name) or {
+                            "history_binding": "bound", "call": len(calls)})
+    monkeypatch.setattr(server, "FRESH_MODE", False)
+    monkeypatch.setattr(server, "GLOBAL_MODE", False)
+    monkeypatch.setattr(server, "DB_PATH", "/fixture/mail-a.sqlite3")
+    stopped = {"name": "Old", "program": "codex", "category": "gone",
+               "running": False, "created": 0, "mail_instance_id": "instance-a"}
+
+    first = server._history_binding_fields(stopped, now=0, reuse_stopped=True)
+    assert server._history_binding_fields(stopped, now=0, reuse_stopped=True) == first
+    assert calls == ["Old"]
+
+    owner = {"project_key": "/fixture-other", "agent_id": 8}
+    assert server._history_binding_fields(stopped, now=0, reuse_stopped=True)["call"] == 2
+
+    owner = {"project_key": "/fixture", "agent_id": 7}
+    monkeypatch.setattr(server, "DB_PATH", "/fixture/mail-b.sqlite3")
+    assert server._history_binding_fields(stopped, now=0, reuse_stopped=True)["call"] == 3
+
+    assert server._history_binding_fields(dict(stopped, mail_instance_id="instance-b"),
+                                          now=0, reuse_stopped=True)["call"] == 4
+    assert server._history_binding_fields(dict(stopped, mail_instance_id="instance-b"),
+                                          now=0, reuse_stopped=True)["call"] == 4
+    assert calls == ["Old"] * 4
 
 
 def test_mail_database_signature_is_withheld_while_the_database_is_fresh(monkeypatch, tmp_path):
@@ -206,3 +303,48 @@ def test_the_answer_is_dropped_before_a_post_reply_is_written(roster, clock, htt
     while order[-1] != "invalidate" and time.monotonic() < deadline:
         time.sleep(0.01)  # the handler thread finishes just after the reply
     assert order[-1] == "invalidate"  # and once more after the operation
+
+
+def test_last_instruction_query_only_aggregates_requested_names(monkeypatch, tmp_path):
+    import os
+    import sqlite3
+    database = tmp_path / "mail.sqlite3"
+    with sqlite3.connect(database) as con:
+        con.executescript("""
+            CREATE TABLE agents(id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY, sender_id INT,
+                subject TEXT, created_ts TEXT, importance TEXT);
+            CREATE TABLE message_recipients(message_id INT, agent_id INT);
+            CREATE INDEX agent_names ON agents(name);
+            CREATE INDEX recipient_agent ON message_recipients(agent_id, message_id);
+            INSERT INTO agents VALUES (1, 'Boss'), (2, 'Worker'), (3, 'History');
+            INSERT INTO messages VALUES
+                (1, 1, 'old', '2026-01-01 00:00:00', 'normal'),
+                (2, 1, 'new', '2026-01-02 00:00:00', 'high'),
+                (3, 1, 'historical', '2026-01-03 00:00:00', 'normal');
+            INSERT INTO message_recipients VALUES (1, 2), (2, 2), (3, 3);
+        """)
+    os.utime(database, (1, 1))
+    statements = []
+    def connect():
+        con = sqlite3.connect(database)
+        con.set_trace_callback(statements.append)
+        return con
+    monkeypatch.setattr(server, "DB_PATH", str(database))
+    monkeypatch.setattr(server, "_db", connect)
+    monkeypatch.setattr(server, "_mail_registrations", lambda _: {"Worker": {}, "History": {}})
+    monkeypatch.setattr(server, "_INSTRUCTION_MEMO", {})
+    registrations, scoped = server.agentmail_state(instruction_names=["Worker"])
+    assert set(registrations) == {"Worker", "History"}
+    assert set(scoped) == {"Worker"} and scoped["Worker"]["subject"] == "new"
+    assert any("WHERE a2.name IN ('Worker')" in sql for sql in statements)
+    statements.clear()
+    assert server.agentmail_state(instruction_names=["Worker"])[1] == scoped
+    assert not statements
+    assert server.agentmail_state(instruction_names=[])[1] == {}
+    assert not statements
+    all_instructions = server.agentmail_state()[1]
+    assert all_instructions["Worker"] == scoped["Worker"]
+    assert all_instructions["History"]["subject"] == "historical"
+    assert server.agentmail_state(instruction_names=["History"])[1] == {
+        "History": all_instructions["History"]}

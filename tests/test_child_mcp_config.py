@@ -13,6 +13,16 @@ Runnable two ways (no third-party dependency required):
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 from _cleanup_mail import cleanup_mail_server
 
 import json
@@ -56,14 +66,16 @@ def _assert_proxy_tool_approvals(config: str, server_names: tuple[str, ...]) -> 
     assert "default_tools_approval_mode" not in config
 
 
-def test_codex_child_approval_allowlist_matches_proxy_surface_exactly():
+def test_child_approval_allowlists_match_proxy_surface_exactly():
+    from hooks.gemini_interactive import MAIL_TOOLS
+
     source = _ROOT / "integrations" / "codex_app" / "src"
     sys.path.insert(0, str(source))
     try:
         from agentstack_codex_app.mcp_server import TOOL_DEFINITIONS
     finally:
         sys.path.pop(0)
-    assert _CODEX_PROXY_TOOLS == tuple(item["name"] for item in TOOL_DEFINITIONS)
+    assert MAIL_TOOLS == _CODEX_PROXY_TOOLS == tuple(item["name"] for item in TOOL_DEFINITIONS)
 
 
 def test_windows_launcher_approval_list_matches_proxy_surface_exactly():
@@ -1098,21 +1110,3 @@ def test_doctor_reports_the_fallback_instead_of_staying_silent():
     doctor = (_ROOT / "scripts" / "doctor.sh").read_text(encoding="utf-8")
     assert "child MCP proxy" in doctor
     assert "fall back to the shared ORRERY Mail endpoint" in doctor
-
-
-def _main() -> int:
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"PASS {name}")
-            except AssertionError as exc:
-                failures += 1
-                print(f"FAIL {name}: {exc}")
-    print("\n" + ("ALL PASSED" if not failures else f"{failures} FAILED"))
-    return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())

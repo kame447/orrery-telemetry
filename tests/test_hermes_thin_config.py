@@ -1,4 +1,14 @@
 """Thin generation: private synthetic trees, no upstream import or credential call."""
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 import hashlib
 import importlib.util
 import io
@@ -76,8 +86,23 @@ class ThinConfig(unittest.TestCase):
         self.assertFalse((self.runtime / 'profiles').exists())
         self.assertFalse((self.base / 'child').exists())
 
+    def test_child_sandbox_off_uses_local_terminal_without_editing_profile(self):
+        self.save(self.profile / 'config.yaml', {'terminal': {'backend': 'docker', 'timeout': 150}})
+        plan = self.generate(child_sandbox=False)
+        overlay = config.read(Path(plan['env']['HERMES_MANAGED_DIR']) / 'config.yaml')
+        self.assertEqual(plan['env']['TERMINAL_ENV'], 'local')
+        self.assertEqual(overlay['terminal'], {'backend': 'local'})
+        self.assertEqual(config.read(self.profile / 'config.yaml')['terminal'],
+                         {'backend': 'docker', 'timeout': 150})
+        plan = self.generate(child_sandbox=True)
+        self.assertNotIn('TERMINAL_ENV', plan['env'])
+        self.assertNotIn('terminal', config.read(Path(plan['env']['HERMES_MANAGED_DIR']) / 'config.yaml'))
+
     def test_native_plan_no_caps_no_key_env_and_literal_query_file(self):
-        plan = self.generate()
+        from hooks import harness_child
+
+        instructions = harness_child.write_instructions(self.base / 'managed', '/fixture/project')
+        plan = self.generate(instructions_file=str(instructions))
         self.assertEqual(plan['argv'][1:3], ['chat', '--provider'])
         self.assertRegex(plan['argv'][3], '^orrery-deepseek-[a-f0-9]{24}$')
         self.assertEqual(plan['argv'][4:6], ['--model', 'fixture-main'])
@@ -85,6 +110,8 @@ class ThinConfig(unittest.TestCase):
         for option in ('--oneshot', '--toolsets', '--reasoning', '--quiet', '--yolo'):
             self.assertNotIn(option, plan['argv'])
         overlay = config.read(Path(plan['config_dir']) / 'config.yaml')
+        self.assertEqual(overlay['agent']['system_prompt'], instructions.read_text())
+        self.assertIn('the refused action.', overlay['agent']['system_prompt'])
         self.assertEqual(overlay['display']['busy_input_mode'], 'queue')
         self.assertEqual(overlay['auxiliary']['vision']['model'], 'fixture-main')
         self.assertNotIn('security', overlay)
@@ -108,6 +135,52 @@ class ThinConfig(unittest.TestCase):
         plan = self.generate(mcp_selection=selected)
         overlay = config.read(Path(plan['config_dir']) / 'config.yaml')
         self.assertEqual(overlay['mcp_servers']['chrome-devtools'], {'enabled': True, **definition})
+
+    def test_browser_can_switch_after_off_without_replacing_an_unowned_definition(self):
+        name = 'chrome-devtools'
+        temporary = {'command': 'npx', 'args': ['chrome-devtools-mcp', '--isolated']}
+        personal = {'command': 'npx', 'args': ['chrome-devtools-mcp', '--autoConnect']}
+        mcp = config.read(self.document['mcp_config'])
+        def project(mode, definition=None):
+            self.save(Path(self.document['mcp_config']), {'mcpServers': {
+                **mcp['mcpServers'], **({name: definition} if definition else {}),
+            }})
+            plan = self.generate(mcp_selection={'inherit': True, 'browser_mode': mode,
+                                                               'managed_browser': name if definition else None})
+            return config.read(Path(plan['config_dir']) / 'config.yaml')['mcp_servers'][name]
+        assert project('temporary', temporary) == {'enabled': True, **temporary}
+        assert project('off') == {'enabled': False}
+        assert project('personal', personal) == {'enabled': True, **personal}
+        raw = config.read(self.profile / 'config.yaml')
+        raw['mcp_servers'][name]['args'].append('--custom')
+        self.save(self.profile / 'config.yaml', raw)
+        with self.assertRaisesRegex(ValueError, 'inherited_mcp_conflict'):
+            project('temporary', temporary)
+
+    def test_mac_overlays_disable_bundled_computer_use_and_only_expose_managed_screen(self):
+        from hooks import child_tools
+
+        self.save(self.profile / 'config.yaml', {
+            'agent': {'disabled_toolsets': "['memory']"},
+            'mcp_servers': {'cua-driver': {'command': '/fixture/old-driver'}},
+        })
+        mcp = config.read(self.document['mcp_config'])
+        with patch.object(config.sys, 'platform', 'darwin'):
+            for screen in ({}, {'screen': 'operate'}):
+                definition = {'command': '/fixture/python', 'args': ['-m', 'agentstack_mail.screen_mcp']}
+                selection = child_tools.native_plan(child_tools.normalize(tools=screen),
+                    cwd=str(self.base), claude_json=str(self.base / 'absent.json'), managed_screen=definition)
+                self.save(Path(self.document['mcp_config']), {'mcpServers': {
+                    **mcp['mcpServers'], **selection['servers'],
+                }})
+                plan = self.generate(mcp_selection=selection)
+                overlay = config.read(Path(plan['config_dir']) / 'config.yaml')
+                self.assertEqual(overlay['agent']['disabled_toolsets'], ['memory', 'computer_use'])
+                self.assertEqual(overlay['mcp_servers']['cua-driver'], {'enabled': False})
+                if screen:
+                    self.assertEqual(overlay['mcp_servers']['orrery-screen'], {'enabled': True, **definition})
+                else:
+                    self.assertNotIn('orrery-screen', overlay['mcp_servers'])
 
     def test_dynamic_selected_url_and_model_ignore_old_per_model_settings(self):
         self.template_data['profiles']['strata'] = {'provider': 'fixture-api', 'key_cmd': self.profile_spec['key_cmd']}
@@ -402,6 +475,17 @@ class ThinConfig(unittest.TestCase):
             self.generate()
         self.assertEqual((path / 'SKILL.md').read_text(), 'user skill')
 
+    def test_personal_skills_leave_hermes_links_and_config_unchanged(self):
+        # Personal skills reach dsh only; Hermes keeps the product links.
+        personal = self.base / 'claude-config'
+        (personal / 'skills/delegate').mkdir(parents=True)
+        (personal / 'skills/delegate/SKILL.md').write_text('---\nname: delegate\ndescription: personal\n---\n')
+        self.generate()
+        before = (self.profile / 'config.yaml').read_bytes()
+        self.generate(personal_skills_home=str(personal), skill_roots=[str(personal / 'skills')])
+        self.assertEqual((self.profile / 'skills/delegate').resolve(), (ROOT / 'skills/delegate').resolve())
+        self.assertEqual((self.profile / 'config.yaml').read_bytes(), before)
+
     def test_native_personality_kept_with_shared_instructions(self):
         (self.source / 'hermes_cli/personality.py').write_text("BUILTIN_PERSONALITIES: dict = {'concise': 'Be concise'}\n")
         self.save(self.profile / 'config.yaml', {'display': {'personality': 'concise'}})
@@ -581,7 +665,3 @@ def test_secret_service_ref_projects_to_native_route_and_guard_without_lookup(mo
         fixture.assertEqual(shlex.split(native['key_cmd']), command)
     finally:
         fixture.doCleanups()
-
-
-if __name__ == '__main__':
-    unittest.main()

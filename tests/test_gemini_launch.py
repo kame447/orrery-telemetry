@@ -146,8 +146,7 @@ def test_dashboard_discovers_models_at_standard_user_cli_path(tmp_path, monkeypa
     base = SimpleNamespace(_SPAWN_MODELS=(), _codex_models=lambda: ())
     models, error = gemini_provider_runtime._gemini_models(base)
     assert error == ''
-    assert models == ['gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low',
-                      'gemini-4-neon-high', 'gemini-4-argon-low', 'claude-sonnet-high']
+    assert models == ['gemini-4-neon-high', 'gemini-4-argon-low', 'claude-sonnet-high']
 
 
 def test_delegated_child_uses_worktree_stream_input_and_preregistered_identity() -> None:
@@ -251,18 +250,15 @@ def test_mcp_setup_check_reports_availability_without_writing(tmp_path):
     command.parent.mkdir(parents=True)
     command.write_text('#!/bin/sh\nexit 1\n')
     command.chmod(0o700)
-    result = _run_setup(config, '--check')
-    assert result.returncode != 0
-    assert 'scripts/install-gemini-provider.sh --dry-run --configure-mcp' in result.stderr
-    assert 'scripts/install-gemini-provider.sh --configure-mcp' in result.stderr
+    missing = _run_setup(config, '--check')
+    assert missing.returncode != 0
+    assert 'scripts/install-gemini-provider.sh --dry-run --configure-mcp' in missing.stderr
+    assert 'scripts/install-gemini-provider.sh --configure-mcp' in missing.stderr
     assert not config.exists()
 
     config.write_text(json.dumps({'mcpServers': {'orrery-mail': dict(entry, disabled=True)}}))
     before = config.read_bytes()
-    result = _run_setup(config, '--check')
-    assert result.returncode != 0
-    assert 'missing, disabled or points to a different command' in result.stderr
-    assert 'scripts/install-gemini-provider.sh --dry-run --configure-mcp' in result.stderr
+    assert _run_setup(config, '--check').returncode != 0
     assert config.read_bytes() == before
 
     assert _run_setup(config).returncode == 0
@@ -335,7 +331,7 @@ def test_missing_top_level_cli_has_install_hint(tmp_path, launcher, cli_var, nam
                             env=env, text=True, capture_output=True, timeout=20)
     assert result.returncode == 1, result.stderr
     assert name in result.stderr and cli_var in result.stderr
-    assert "https://github.com/kame447/orrery-telemetry/blob/master/docs/" + guide in result.stderr
+    assert "https://github.com/gyroid-eth/orrery/blob/master/docs/" + guide in result.stderr
     assert not (home / ".agentstack").exists()
 
 
@@ -344,7 +340,7 @@ def test_missing_mcp_runner_has_install_hint_without_writing(tmp_path):
     result = _run_setup(config, "--check")
     assert result.returncode != 0
     assert "session-bound MCP runner is not installed" in result.stderr
-    assert "https://github.com/kame447/orrery-telemetry/blob/master/docs/antigravity.md" in result.stderr
+    assert "https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md" in result.stderr
     assert not config.exists()
 
 

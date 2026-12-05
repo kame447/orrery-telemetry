@@ -13,41 +13,135 @@ import secrets
 import socket
 import threading
 import time
+from urllib.parse import quote
+
+try:
+    from .question_screen import valid_choice
+except ImportError:
+    from question_screen import valid_choice
 
 CONTRACT='orrery-mobile-pane-v1'
 MAX_JSON_BYTES=16384
 MAX_IMAGE_BYTES=10*1024*1024
 MAX_IMAGE_JSON=4*((MAX_IMAGE_BYTES+2)//3)+MAX_JSON_BYTES
-MAX_FILE_BYTES=5*1024*1024
+MAX_FILE_BYTES=50*1024*1024
 MAX_FILE_JSON=4*((MAX_FILE_BYTES+2)//3)+MAX_JSON_BYTES
-FILE_FORMATS=frozenset({'pdf','txt','md','csv','json'})
+FILE_FORMAT=re.compile(r'(?:[a-z0-9]{1,32})?\Z')
 ATTACHMENT_JSON_LIMITS={'image':MAX_IMAGE_JSON,'file':MAX_FILE_JSON}
 MAX_PREVIEW_LINES=120
 MAX_PREVIEW_BYTES=12288
 HEX=re.compile(r'[a-f0-9]{64}\Z')
 EPOCH=re.compile(r'[a-f0-9]{32}\Z')
 NAME=re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,95}\Z')
+EFFORT=re.compile(r'[a-z][a-z0-9_-]{0,31}\Z')
+QUESTION_TOKEN=re.compile(r'[A-Za-z0-9_-]{32}\Z')
 OPERATIONS={'targets':{'epoch','name'},'preview':{'epoch','choice'},'prepare':{'epoch','choice','revision','text'},
             'commit':{'epoch','intent','confirmation'},'cancel':{'epoch','intent'},'status':{'epoch','intent'},
-            'image':{'epoch','choice','revision','image'},'file':{'epoch','choice','revision','file'}}
+            'image':{'epoch','choice','revision','image'},'file':{'epoch','choice','revision','file'},
+            'keys':{'epoch','choice','revision','key'},'interrupt':{'epoch','choice','revision'},
+            'session':{'epoch','action'}}
+KEYS={'up','down','left','right','enter','esc'}
+SESSION_ACTIONS={'view':{'name'},'exit':{'ticket'},'resume':{'ticket'},
+                 'computer_use':{'ticket','value'},'browser_mode':{'ticket','value'},
+                 'permissions':{'ticket','value'},'effort':{'ticket','value'}}
 
 def request_fields(operation,payload,*,fresh=None):
     fields=set() if operation=='capability' else OPERATIONS.get(operation)
     if fields is None or not isinstance(payload,dict):return False
     fields=set(fields)
+    if operation=='session':
+        action=payload.get('action')
+        if not isinstance(action,str) or action not in SESSION_ACTIONS or not _matches(EPOCH,payload.get('epoch')):
+            return False
+        fields|=SESSION_ACTIONS[action]
+        if action=='view':
+            if not _matches(NAME,payload.get('name')):return False
+            if 'resume' in payload:
+                if payload['resume'] is not True:return False
+                fields.add('resume')
+            if 'mail_instance_id' in payload or 'mail_agent_id' in payload:
+                fields|={'mail_instance_id','mail_agent_id'}
+                if (not _matches(EPOCH,payload.get('mail_instance_id')) or type(payload.get('mail_agent_id')) is not int
+                        or payload['mail_agent_id']<=0):return False
+        elif not _matches(EPOCH,payload.get('ticket')):return False
+        if action=='computer_use' and payload.get('value') not in ('off','view','control'):return False
+        if action=='browser_mode' and payload.get('value') not in ('off','temporary','personal'):return False
+        if action=='effort':
+            value=payload.get('value')
+            if value is not None and (not isinstance(value,str) or not _matches(EFFORT,value)):return False
+        if action=='permissions':
+            value=payload.get('value')
+            if (not isinstance(value,dict) or set(value)!={'computer_use','browser_mode'}
+                    or value['computer_use'] not in ('off','view','control')
+                    or value['browser_mode'] not in ('off','temporary','personal')):return False
     if operation=='targets' and ('mail_instance_id' in payload or 'mail_agent_id' in payload):
         if fresh is False:return False
         fields|={'mail_instance_id','mail_agent_id'}
         if (not _matches(EPOCH,payload.get('mail_instance_id')) or type(payload.get('mail_agent_id')) is not int
                 or payload['mail_agent_id']<=0):return False
+    if operation in ATTACHMENT_JSON_LIMITS and 'label' in payload:
+        if payload.get(operation) is None or not isinstance(payload['label'],str) or not 1<=len(payload['label'])<=256:
+            return False
+        fields.add('label')
+    if operation=='keys' and (not isinstance(payload.get('key'),str) or payload['key'] not in KEYS):return False
+    if operation=='prepare' and 'question' in payload:
+        question=payload['question']
+        if (not isinstance(question,dict) or set(question)!={'token','choice'}
+                or not _matches(QUESTION_TOKEN,question['token']) or not valid_choice(question['choice'])):return False
+        fields.add('question')
     if set(payload)!=fields:return False
     if operation=='file' and payload['file'] is not None:
         file=payload['file']
         return (isinstance(file,dict) and set(file)=={'format','data'}
-                and isinstance(file['format'],str) and file['format'] in FILE_FORMATS
+                and _matches(FILE_FORMAT,file['format'])
                 and isinstance(file['data'],str) and 0<len(file['data'])<=4*((MAX_FILE_BYTES+2)//3))
     return True
 
+
+def _checked_question(value):
+    required={'token','kind','harness','mode','body','choices','draft_empty'}
+    if (not isinstance(value,dict) or not required <= set(value) <= required|{'multiple'}
+            or value['kind']!='question' or value['harness'] not in ('hermes','codex','dsh','agy','claude') or value['mode'] not in ('choice','other')
+            or not _matches(QUESTION_TOKEN,value['token']) or type(value['draft_empty']) is not bool or type(value.get('multiple',False)) is not bool
+            or not isinstance(value['body'],str) or not 1<=len(value['body'])<=1000
+            or not isinstance(value['choices'],list) or len(value['choices'])>9):
+        raise InputUnavailable('input_response_invalid')
+    for index,option in enumerate(value['choices'],1):
+        if (not isinstance(option,dict) or not {'id','label'} <= set(option) <= {'id','label','other','description','checked'}
+                or type(option['id']) is not int or option['id']!=index
+                or not isinstance(option['label'],str) or not 1<=len(option['label'])<=400
+                or 'description' in option and (not isinstance(option['description'],str) or len(option['description'])>1000)
+                or value.get('multiple',False)!=('checked' in option)
+                or 'checked' in option and type(option['checked']) is not bool
+                or 'other' in option and (option['other'] is not True or index!=len(value['choices']))):
+            raise InputUnavailable('input_response_invalid')
+
+
+
+def _checked_approval(value):
+    if (not isinstance(value, dict) or value.get('state') not in ('ready','terminal')
+            or not isinstance(value.get('body'),str) or len(value['body'])>8192
+            or not isinstance(value.get('reason'),str) or len(value['reason'])>4096
+            or not (value.get('title') is None or isinstance(value['title'],str) and len(value['title'])<=100)):
+        raise InputUnavailable('input_response_invalid')
+    if value['state']=='terminal':
+        if set(value)!={'state','title','body','reason','message'} or not isinstance(value['message'],str) or len(value['message'])>512:
+            raise InputUnavailable('input_response_invalid')
+        return
+    if (set(value)!={'state','title','body','reason','token','choices','selected','default'}
+            or not _matches(QUESTION_TOKEN,value['token'])
+            or not isinstance(value['choices'],list) or not 2<=len(value['choices'])<=9
+            or type(value['selected']) is not int or type(value['default']) is not int):
+        raise InputUnavailable('input_response_invalid')
+    for index,option in enumerate(value['choices'],1):
+        if (not isinstance(option,dict) or set(option) not in ({'id','label'},{'id','label','tell'},{'id','label','other'})
+                or type(option['id']) is not int or option['id']!=index
+                or not isinstance(option['label'],str) or not 1<=len(option['label'])<=400
+                or 'tell' in option and option['tell'] is not True
+                or 'other' in option and option['other'] is not True):
+            raise InputUnavailable('input_response_invalid')
+    if not 1<=value['selected']<=len(value['choices']) or not 1<=value['default']<=len(value['choices']):
+        raise InputUnavailable('input_response_invalid')
 
 def attachment_error(operation,reason):
     return (operation in ATTACHMENT_JSON_LIMITS and isinstance(reason,str)
@@ -89,11 +183,59 @@ def _public_target(value,*,proof=True,fresh=False):
     return dict(value)
 
 
+def _session_response(value, action):
+    base = {'contract', 'epoch', 'ok'}
+    if value.get('ok') is False:
+        if (base | {'error'} <= set(value) <= base | {'error', 'stopped'}
+                and isinstance(value['error'], str) and type(value.get('stopped', False)) is bool):
+            return value
+    elif value.get('ok') is True:
+        view_fields = base | {'ticket', 'controls', 'can_exit', 'managed_launch'}
+        resume_fields = {'can_resume', 'resume_reason'}
+        if (action == 'view' and view_fields <= set(value) <= view_fields | resume_fields | {'permission_batch'}
+                and ('permission_batch' not in value or value['permission_batch'] is True)
+                and (not resume_fields.intersection(value) or resume_fields <= set(value)
+                     and type(value['can_resume']) is bool and isinstance(value['resume_reason'], str))):
+            controls = value['controls']
+            if (type(value['can_exit']) is bool and type(value['managed_launch']) is bool
+                    and (value['ticket'] is None or _matches(EPOCH, value['ticket']))
+                    and isinstance(controls, dict) and set(controls) == {'computer_use', 'browser_use'}):
+                for key, modes in (('computer_use', ('off', 'view', 'control')),
+                                   ('browser_use', ('off', 'temporary', 'personal'))):
+                    item = controls[key]
+                    if (not isinstance(item, dict)
+                            or set(item) != {'value', 'action', 'reason', 'observation', 'options', 'unavailable'}
+                            or item['value'] not in (*modes, None, *(('on',) if key == 'browser_use' else ()))
+                            or item['action'] not in ('restart', 'resume', None)
+                            or any(not isinstance(item[field], str)
+                                   for field in ('reason', 'observation'))
+                            or not isinstance(item['options'], list)
+                            or any(mode not in modes for mode in item['options'])
+                            or not isinstance(item['unavailable'], dict)
+                            or any(mode not in modes or not isinstance(reason, str)
+                                   for mode, reason in item['unavailable'].items())):
+                        break
+                else:
+                    return value
+        if action == 'exit' and set(value) == base | {'result', 'stopped'} and value['result'] == 'exited' and value['stopped'] is True:
+            return value
+        if (action == 'effort' and set(value) == base | {'result', 'value', 'pending'}
+                and value['result'] == 'effort' and type(value.get('pending')) is bool
+                and (value.get('value') is None or _matches(EFFORT, value.get('value')))):
+            return value
+        if (action in {'computer_use', 'browser_mode', 'permissions', 'resume'} and set(value) == base | {'result', 'warning'}
+                and value['result'] in (('resumed',) if action == 'resume' else ('restarted', 'resumed'))
+                and isinstance(value['warning'], str)):
+            return value
+    raise InputUnavailable('input_response_invalid')
+
+
 class InputClient:
-    def __init__(self,port,owner):
+    def __init__(self,port,owner,*,managed_send=False):
         if type(port) is not int or not 1<=port<=65535: raise ValueError('input_port')
         self.port=port; self.owner=owner; self.reader_epoch=secrets.token_hex(16)
         self.fresh=False
+        self.managed_send=managed_send
 
     def call(self,operation,payload=None):
         payload={} if payload is None else payload
@@ -101,20 +243,29 @@ class InputClient:
         if not request_fields(operation,payload,fresh=fresh):
             raise InputUnavailable('input_request_invalid')
         request=dict(payload,contract=CONTRACT,owner=self.owner,reader_epoch=self.reader_epoch)
-        try: data=json.dumps(request,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode('utf-8')
+        name=request.pop('label',None)
+        try:
+            data=json.dumps(request,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode('utf-8')
+            label=quote(name,safe='') if name is not None else None
         except (ValueError,UnicodeError): raise InputUnavailable('input_request_invalid') from None
         if len(data)>ATTACHMENT_JSON_LIMITS.get(operation,MAX_JSON_BYTES): raise InputUnavailable('input_request_invalid')
-        value=self._post(operation,data)
+        # The request JSON is unchanged for older Cockpit versions.
+        value=self._post(operation,data,attachment_label=label) if label else self._post(operation,data)
         if value.get('contract')!=CONTRACT or not _matches(EPOCH,value.get('epoch')):
             raise InputUnavailable('input_capability_incompatible')
         if operation=='capability':
-            if (set(value)!={'contract','api','epoch','enabled','supported','ack'} or type(value['api']) is not int
+            required={'contract','api','epoch','enabled','supported','ack'}
+            if (not required<=set(value)<=required|{'session_controls','session_resume'} or type(value['api']) is not int
                     or (value['api'],value['supported']) not in {(31,'legacy-managed-pane'),(34,'fresh-managed-pane')}
-                    or type(value['enabled']) is not bool or value['ack']!='tmux-command-accepted'):
+                    or type(value['enabled']) is not bool or value['ack']!='tmux-command-accepted'
+                    or 'session_controls' in value and value['session_controls'] is not True
+                    or 'session_resume' in value and (value['session_resume'] is not True or value.get('session_controls') is not True)):
                 raise InputUnavailable('input_capability_incompatible')
             self.fresh=value['api']==34
             return value
         if value['epoch']!=payload['epoch']: raise InputUnavailable('input_epoch_changed')
+        if operation=='session':
+            return _session_response(value,payload['action'])
         if operation=='targets':
             if (set(value)!={'contract','epoch','targets','truncated'} or not isinstance(value['targets'],list)
                     or len(value['targets'])>128 or type(value['truncated']) is not bool):raise InputUnavailable('input_response_invalid')
@@ -125,6 +276,12 @@ class InputClient:
             value['targets']=targets;return value
         if operation=='preview':
             expected={'contract','epoch','target','text','truncated','controls_removed','observed_at','max_lines','max_bytes'}
+            if 'question' in value:
+                _checked_question(value['question'])
+                expected.add('question')
+            if 'approval' in value:
+                _checked_approval(value['approval'])
+                expected.add('approval')
             if set(value)!=expected:raise InputUnavailable('input_response_invalid')
             value['target']=_public_target(value['target'],fresh=fresh)
             lines,size=value['max_lines'],value['max_bytes']
@@ -145,12 +302,29 @@ class InputClient:
                     or value['target']['revision']!=payload['revision']):raise InputUnavailable('input_response_invalid')
             if upload:
                 path=value['path']
-                suffix=r'(?:png|jpg)' if operation=='image' else re.escape(payload['file']['format'])
+                format=payload[operation]['format'] if operation=='file' else None
+                suffix=(r'\.(?:png|jpg)' if operation=='image' else r'\.'+re.escape(format) if format else '')
                 directory='images' if operation=='image' else 'files'
                 if (value['enabled'] is not True or not isinstance(path,str) or not path.startswith('/') or len(path.encode('utf-8'))>4096
                         or any(ord(c)<32 or ord(c)==127 for c in path)
-                        or not re.search(r'/\.orrery-input-'+directory+r'/[a-f0-9]{32}\.'+suffix+r'\Z',path)):
+                        or not re.search(r'/\.orrery-input-'+directory+r'/[a-f0-9]{32}'+suffix+r'\Z',path)):
                     raise InputUnavailable('input_response_invalid')
+            return value
+        if operation=='keys':
+            if set(value)!={'contract','epoch','target','state','key'}:raise InputUnavailable('input_response_invalid')
+            value['target']=_public_target(value['target'],fresh=fresh)
+            if (not isinstance(value['state'],str) or value['state'] not in {'accepted','refused','unknown'} or value['key']!=payload['key']
+                    or value['target']['choice']!=payload['choice']
+                    or value['target']['revision']!=payload['revision']):
+                raise InputUnavailable('input_response_invalid')
+            return value
+        if operation=='interrupt':
+            if set(value)!={'contract','epoch','target','state'}:raise InputUnavailable('input_response_invalid')
+            value['target']=_public_target(value['target'],fresh=fresh)
+            if (not isinstance(value['state'],str) or value['state'] not in {'accepted','refused','unknown'}
+                    or value['target']['choice']!=payload['choice']
+                    or value['target']['revision']!=payload['revision']):
+                raise InputUnavailable('input_response_invalid')
             return value
         expected={'contract','epoch','target','state','intent'}
         if operation=='prepare':expected|={'confirmation','expires_in','text'}
@@ -165,10 +339,10 @@ class InputClient:
                 raise InputUnavailable('input_response_invalid')
         return value
 
-    def _post(self,operation,data):
+    def _post(self,operation,data,*,attachment_label=None):
         # Every operation has one fixed path. This is not the cockpit proxy or
         # terminal WebSocket. No redirects, environment proxy or auto-retry.
-        timeout=25 if operation in ATTACHMENT_JSON_LIMITS else 7
+        timeout=235 if operation=='session' else 25 if operation in ATTACHMENT_JSON_LIMITS else 7
         connection=http.client.HTTPConnection('127.0.0.1',self.port,timeout=timeout)
         timer=None; deadline=time.monotonic()+timeout
         try:
@@ -178,6 +352,11 @@ class InputClient:
                 except OSError: pass
             timer=threading.Timer(max(.001,deadline-time.monotonic()),expire); timer.daemon=True; timer.start()
             headers={'X-ORRERY-Mobile-Preview':f'{MAX_PREVIEW_LINES}/{MAX_PREVIEW_BYTES}'} if operation=='preview' else {}
+            if operation=='capability':
+                headers.update({'X-ORRERY-Mobile-Session-Controls':'1','X-ORRERY-Mobile-Session-Resume':'1'})
+            if operation=='session':headers['X-ORRERY-Mobile-Permission-Batch']='1'
+            if operation=='session' and self.managed_send:headers['X-ORRERY-Mobile-Managed-Send']='1'
+            if attachment_label:headers['X-ORRERY-Attachment-Label']=attachment_label
             connection.request('POST','/_mobile/terminal/'+operation,body=data,headers={
                 'Host':f'127.0.0.1:{self.port}','Origin':f'http://127.0.0.1:{self.port}',
                 'X-ORRERY-Mobile-Contract':CONTRACT,'Content-Type':'application/json','Connection':'close',**headers})

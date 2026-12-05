@@ -44,7 +44,7 @@ class Store:
 class Recorder:
     def __init__(self):
         self.calls = []
-    def page(self, name, token=None):
+    def page(self, name, token=None, *, details=False):
         self.calls.append((name, token))
         return {'ok': True, 'agent': name, 'provider': 'claude', 'events': [], 'older': None,
                 'limited': False, 'tail_only': False}
@@ -60,9 +60,9 @@ def get(port, path, headers=OWNER):
         con.close()
 
 
-def reader(enabled=True, client=None, store=None):
+def reader(enabled=True, client=None, store=None, *, terminal=False):
     config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443',
-                          phone_policy_reviewed=enabled, history_enabled=enabled)
+                          phone_policy_reviewed=enabled, history_enabled=enabled, input_enabled=terminal)
     return relay.make_server(config, store=store or Store(), history_client=client, test_port=0)
 
 
@@ -283,7 +283,19 @@ def test_cockpit_offline_or_wrong_type_is_unavailable():
 HARNESS = r'''
 const vm=require('node:vm'),assert=require('node:assert/strict');
 class El{
- constructor(tag){this.tagName=tag.toUpperCase();this.children=[];this.parent=null;this._text='';this.className='';this.dataset={};this.hidden=false;this.attrs={};this.listeners={};this.scrollTop=0;this.style={};this.classList={add:(...xs)=>{this.className=[this.className,...xs].filter(Boolean).join(' ');}};}
+ constructor(tag){this.tagName=tag.toUpperCase();this.children=[];this.parent=null;this._text='';this.className='';this.dataset={};this.hidden=false;this.attrs={};this.listeners={};this.scrollTop=0;this.style={};
+  this.classList={
+   add:(...xs)=>{this.className=[this.className,...xs].filter(Boolean).join(' ');},
+   remove:(...xs)=>{const drop=new Set(xs);this.className=this.className.split(' ').filter(c=>c&&!drop.has(c)).join(' ');},
+   contains:token=>this.className.split(' ').includes(token),
+   toggle:(token,force)=>{
+    const classes=new Set(this.className.split(' ').filter(Boolean));
+    const add=force??!classes.has(token);
+    if(add)classes.add(token);else classes.delete(token);
+    this.className=[...classes].join(' ');return add;
+   },
+  };
+ }
  get isConnected(){let n=this;while(n.parent)n=n.parent;return n===body;}
  get textContent(){return this._text+this.children.map(c=>c.textContent).join('');}
  set textContent(v){this._text=String(v);this.children.forEach(c=>c.parent=null);this.children=[];}
@@ -305,7 +317,7 @@ class El{
  all(){return [this,...this.children.flatMap(c=>c.all())];}
 }
 const body=new El('body');const timers=new Map();let seq=0;const fetches=[];let docListeners={};
-const doc={hidden:false,createTextNode:t=>{const n=new El('#text');n.textContent=t;return n;},createElement:t=>new El(t),addEventListener(k,f){docListeners[k]=f;}};
+const doc={hidden:false,createTextNode:t=>{const n=new El('#text');n.textContent=t;return n;},createElement:t=>new El(t),createElementNS:(_ns,t)=>new El(t),addEventListener(k,f){docListeners[k]=f;}};
 let reply=null;
 const context={document:doc,console,TextEncoder,AbortController,URL,CSS:{escape:s=>s},Date,JSON,
  setTimeout(f,ms){timers.set(++seq,{f,ms});return seq;},clearTimeout(id){timers.delete(id);},
@@ -438,10 +450,30 @@ def test_phone_tool_group_range_uses_earliest_and_latest_when_middle_arrives_lat
 def test_conversation_source_has_no_html_sinks():
     import re
     source = re.sub(r'/\*.*?\*/', '', (ROOT / 'dashboard/mobile/conversation.js').read_text(), flags=re.S)
-    # Preview and thumbnails share the checked PNG source and cleanup.
-    assert source.count('.src=') == 2 and "img.src=pngSource(v);" in source and "img.src='';" in source
+    # Native document media loads only through the fixed, same-origin route.
+    # The relay-issued 32-hex reference and encoded agent name select the
+    # already admitted document attachment. PDF adds only a numeric fragment.
+    media = source.split('function nativeDocumentMedia(value,label,page){', 1)[1].split('\nfunction ', 1)[0]
+    assert "REF=/^[a-f0-9]{32}$/" in source
+    assert "if(!REF.test(value.media_ref??''))return null;" in media
+    assert "const url='/view/conversation/document-media?name='+encodeURIComponent(name)+'&ref='+value.media_ref;" in media
+    assert "if(value.kind==='video'&&/^video\\/(?:mp4|quicktime|webm)$/.test(value.mime))" in media
+    assert "if(value.kind!=='pdf'||value.mime!=='application/pdf')return null;" in media
+    assert "const destination=url+(/^[1-9]\\d{0,8}$/.test(page??'')?'#page='+page:'');" in media
+    for use in ('video.src=url;', 'frame.src=destination;', 'expand.href=destination;'):
+        assert use in media and source.count(use) == 1
+        source = source.replace(use, '', 1)
+    # Closing a document clears existing media elements by selecting them.
+    source = source.replace("host.querySelectorAll('iframe,video')", '', 1)
+    # Preview and thumbnails share the checked PNG source and cleanup. The
+    # pending bubble also shows the image the person just picked, from an
+    # object URL of that local File only.
+    assert source.count('.src=') == 3 and "img.src=pngSource(v);" in source and "img.src='';" in source
     assert source.count("'data:image/png;base64,'+v.data") == 1
+    assert source.count('const url=URL.createObjectURL(attachment.file)') == 1
+    assert "img.src=url;" in source
     source = source.replace('img.src=pngSource(v);', '').replace("img.src='';", '')
+    source = source.replace('const url=URL.createObjectURL(attachment.file)', '').replace('img.src=url;', '')
     # The one link is Save's hidden download anchor to the object URL it made
     # from the bytes the preview already shows.
     assert source.count('.href') == 1 and source.count('createObjectURL') == 1
@@ -463,7 +495,16 @@ def test_recorded_html_stays_text_and_tables_are_built_as_dom():
         older:null,limited:false}});
       const root=C.mount('Vega');body.append(root);await settle();
       const tags=new Set(root.all().map(e=>e.tagName));
-      for(const bad of ['IMG','SCRIPT','A','SVG','IFRAME','B','I'])assert.ok(!tags.has(bad),bad);
+      for(const bad of ['IMG','SCRIPT','A','IFRAME','B','I'])assert.ok(!tags.has(bad),bad);
+      // Markdown tables build one fixed Copy icon. Recorded SVG stays literal.
+      const icons=root.all().filter(e=>e.tagName==='SVG');assert.equal(icons.length,1);
+      const [copy]=icons;assert.equal(copy.parent.tagName,'BUTTON');
+      assert.equal(copy.parent.className,'cockpit-control conversation-table-copy');
+      assert.deepEqual(copy.attrs,{viewBox:'0 0 16 16',width:'16',height:'16',fill:'none',stroke:'currentColor',
+        'stroke-width':'1.4','stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'});
+      assert.deepEqual(copy.children.map(e=>[e.tagName,e.attrs,e.children.length]),[
+        ['PATH',{d:'M6 6h7v7H6z M10 6V3H3v7h3'},0],
+      ]);
       assert.ok(root.textContent.includes(evil));
       assert.ok(root.textContent.includes('<svg onload=x>.png'));
       const table=root.all().find(e=>e.tagName==='TABLE');assert.ok(table);
@@ -536,7 +577,9 @@ def run_sheet(body, terminal=True):
         ("vm.runInNewContext(SOURCE,context);", """let convRoot=null;const mounted=[],pend=[];let unmounts=0;
 context.queueMicrotask=queueMicrotask;
 context.OrreryMobileConversation={enabled:async()=>true,mount(n){convRoot=new Element('div','conversation');convRoot.id='conversation';mounted.push(n);return convRoot;},
- element(){return convRoot;},unmount(){if(convRoot)unmounts++;convRoot=null;},addPending(t){pend.push(t);},restore(){}};
+ element(){return convRoot;},unmount(){if(convRoot)unmounts++;convRoot=null;},
+ beginPending(text,origin){const item={text,origin:{...origin},beforeCommit:!calls.some(c=>c.op==='commit')};pend.push(item);return item;},
+ finishPending(item,accepted){item.accepted=accepted;},restore(){}};
 vm.runInNewContext(SOURCE,context);"""),
         ("(async()=>{await settle();await open();BODY;context.OrreryMobileTerminal.close();console.log('ok');})()",
          "(async()=>{await settle();BODY;console.log('ok');})()"),
@@ -545,12 +588,12 @@ vm.runInNewContext(SOURCE,context);"""),
         harness = harness.replace(old, new)
     harness = harness.replace("setAttribute(){}", "setAttribute(k,v){this[k]=v;}")
     harness = harness.replace("setProperty(key,value){this[key]=value;}", "setProperty(key,value){this[key]=value;},getPropertyValue(key){return this[key]||'';}")
-    harness = harness.replace("focus(){}", "focus(){}getBoundingClientRect(){return {height:80};}")
     harness = harness.replace("createElement:t=>new Element(t)", "createElement:t=>new Element(t),createElementNS:(_ns,t)=>new Element(t)")
     harness = harness.replace("document:doc,console", "history:{state:null,pushState(v){this.state=v;},back(){}},document:doc,console")
     source = (ROOT / 'dashboard/mobile/mobile.js').read_text()
     source = '/* Common, opt-in pane terminal.' + source.split('/* Common, opt-in pane terminal.', 1)[1]
-    script = (harness.replace('TERMINAL', 'true' if terminal else 'false')
+    script = (harness.replace('NETWORK_NODE', json.dumps((ROOT / 'dashboard/local_model_makers.js').read_text() + '\n' + (ROOT / 'dashboard/network_node.js').read_text()))
+              .replace('TERMINAL', 'true' if terminal else 'false')
               .replace('SOURCE', json.dumps(source)).replace('BODY', body))
     result = subprocess.run([node, '-'], input=script, text=True, capture_output=True, timeout=20)
     assert result.returncode == 0, result.stderr + result.stdout
@@ -575,7 +618,8 @@ def test_sheet_opens_on_conversation_and_sends_only_through_the_reviewed_termina
       assert.ok(!calls.some(c=>c.op==='commit'),'nothing is sent before Send once');
       await button('Send once').onclick();await settle();
       assert.deepEqual(calls.filter(c=>c.op==='commit').length,1);
-      assert.deepEqual(pend,['synthetic line']);
+      assert.deepEqual(pend,[{text:'synthetic line',origin:{top:0,right:viewWidth,width:viewWidth},
+        beforeCommit:true,accepted:true}]);
       context.OrreryMobileTerminal.close();assert.ok(unmounts>=1);assert.equal(q('#conversation'),null);
     ''')
 
@@ -766,7 +810,8 @@ def test_review_from_the_conversation_tab_shows_only_the_target_and_text():
       await q('#terminal-review').onclick();await settle();
       assert.equal(q('#terminal-output'),null,'review omits the terminal tail');
       assert.equal(q('.terminal-observed'),null);
-      assert.match(q('.reader-input-target').textContent,/ScrollFixture.*Pane 1/);
+      assert.equal(q('.reader-input-target').textContent,'Pane 1 ⌄');
+      assert.equal(q('.reader-input-target')['aria-label'],'Change pane for ScrollFixture · Pane 1');
       assert.equal(q('.terminal-exact').textContent,'synthetic line');
       assert.ok(button('Send once'));
       context.OrreryMobileTerminal.close();
