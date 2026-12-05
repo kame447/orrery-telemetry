@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
+
 from agentstack_mail.fresh_client import FreshBoundClient
 from dashboard.fresh_backend import Backend
 from test_fresh_guard import live
@@ -14,6 +16,7 @@ from test_fresh_guard import live
 ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.usefixtures("isolated_managed_harness_home")
 def test_cross_folder_cli_mail_and_network(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "tests"))
     from test_fresh_dashboard import dashboard
