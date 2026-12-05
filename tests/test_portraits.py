@@ -203,3 +203,14 @@ def test_mobile_portrait_real_dashboard_route_keeps_global_and_query_guards(tmp_
         assert get('?name=FixtureBot')[0] in (501,503)
     finally:
         httpd.shutdown();httpd.server_close();worker.join(3);assert not worker.is_alive()
+
+
+def test_word_initials_fallback_is_valid_svg(tmp_path):
+    import xml.etree.ElementTree as ET
+    cases = [('DialogueOpus', 'DO'), ('DialogueAudit', 'DA'), ('DialogueFlow', 'DF'), ('DialogueInput', 'DI'), ('DialogueMemory', 'DM'), ('GPTAgent', 'GA'), ('dialogueInput', 'DI'), ('dialogue-flow', 'DF'), ('monolith', 'MO'), ('A', 'A'), ('', '??'), ('<&', '<&')]
+    srv = _load_server(tmp_path)
+    for name, expected in cases:
+        for hi in (False, True):
+            svg = ET.fromstring(srv._portrait_fallback(name, hi))
+            assert svg.attrib["width"] == ("256" if hi else "64")
+            assert svg.find("{http://www.w3.org/2000/svg}text").text == expected

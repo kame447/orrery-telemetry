@@ -607,8 +607,10 @@ SHAPE=legacy deliver_worker "$1/4.signal" ProbeAgent mtime-1 Sender "fixture" no
     legacy = (tmp_path / 'notice-legacy.txt').read_text()
     assert complete.startswith('ORRERY Mail notification: message #44060 from Sender [normal]: fixture. Body (complete; ')
     assert preview.startswith('ORRERY Mail notification: message #44061 from Sender [normal]: fixture. Body preview: ')
-    assert preview.endswith(' ... Fetch inbox to read the rest.')
-    assert fetch.startswith('ORRERY Mail notification: message #44062 from Sender [normal]: fixture. Please call fetch_inbox to read it.')
+    assert preview.endswith(' ... Fetch inbox to read the rest (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default).')
+    assert fetch == 'ORRERY Mail notification: message #44062 from Sender [normal]: fixture. Please call fetch_inbox to read it (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default).'
+    assert 'include_bodies' not in complete
+    assert 'include_bodies' not in legacy
     assert legacy.startswith('ORRERY Mail notification: message from Sender [normal]: fixture. Body (complete; ')
 
 

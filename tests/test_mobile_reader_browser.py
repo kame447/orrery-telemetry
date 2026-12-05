@@ -5,7 +5,7 @@ import threading
 
 import pytest
 
-from mobile_reader_browser import AREA, MAIL_MARKDOWN, assert_mail_markdown, phone  # noqa: F401
+from mobile_reader_browser import AREA, MAIL_MARKDOWN, assert_mail_markdown, fail_snapshot_fetch, phone  # noqa: F401
 
 
 def test_mobile_lists_update_an_antigravity_context_meter(phone):
@@ -157,6 +157,74 @@ def test_reader_summary_long_press_copies_the_model_id(phone):
     # iOS must not raise its callout or start a text selection under the hold.
     assert js("getComputedStyle(document.querySelector('.reader-summary')).userSelect") == 'none'
     assert js("document.querySelector('.reader-summary').title") == 'Agent details. Hold to copy the model id.'
+
+
+def test_reader_detail_shows_decode_speed_only_while_running(phone):
+    _, js, wait, state = phone
+    agent = state['snapshot']['agents'][0]
+    refresh = "document.dispatchEvent(new Event('visibilitychange'))"
+
+    def rows():
+        js("document.querySelector('.reader-summary').click()")
+        wait("document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+        labels = js("[...document.querySelectorAll('.reader-detail-row')].map(r=>r.getAttribute('aria-label'))")
+        text = js("document.querySelector('.reader-detail-row[aria-label=Decode] .reader-detail-value')?.textContent")
+        dim = js("document.querySelector('.reader-detail-row[aria-label=Decode] .reader-detail-value')?.classList.contains('dim')")
+        js("document.querySelector('.reader-detail-close').click()")
+        wait("!document.querySelector('.reader-detail')?.hasAttribute('data-open')")
+        return labels, text, dim
+
+    baseline, _, _ = rows()
+    assert 'Decode' not in baseline
+
+    agent.update(decode_tps=120, decode_avg_tps=95, decode_active=True)
+    js(refresh)
+    wait("OrreryMobileProfile.agent('SampleAgent')?.decode_tps===120")
+    labels, text, dim = rows()
+    assert 'Decode' in labels and text == '~120 tok/s · avg 95' and dim is False
+
+    agent['decode_active'] = False
+    js(refresh)
+    wait("OrreryMobileProfile.agent('SampleAgent')?.decode_active===false")
+    labels, text, dim = rows()
+    assert 'Decode' in labels and text == '~120 tok/s · avg 95' and dim is True
+
+    js("document.querySelector('.reader-summary').click()")
+    wait("document.querySelector('.reader-detail[data-open] [aria-label=Decode]')!==null")
+    for key in ('decode_tps', 'decode_avg_tps', 'decode_active'):
+        agent.pop(key, None)
+    js(refresh)
+    wait("OrreryMobileProfile.agent('SampleAgent')?.decode_tps===undefined")
+    wait("document.querySelector('.reader-detail[data-open]')!==null && "
+         "document.querySelector('.reader-detail [aria-label=Decode]')===null")
+    js("document.querySelector('.reader-detail-close').click()")
+    labels, _, _ = rows()
+    assert labels == baseline
+
+
+@pytest.mark.parametrize('phone', [dict(block_quota=True)], indirect=True)
+@pytest.mark.parametrize('elapsed_seconds', [0, 701])
+def test_snapshot_fetch_failure_hides_decode_in_open_reader_details(phone, elapsed_seconds):
+    _, js, wait, state = phone
+    state['snapshot']['agents'][0].update(decode_tps=400, decode_avg_tps=600,
+                                         decode_active=False, decode_estimated=True)
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("OrreryMobileProfile.agent('SampleAgent')?.decode_tps===400")
+    js("document.querySelector('.reader-summary').click()")
+    detail = "document.querySelector('.reader-detail[data-open]')"
+    decode = detail + "?.querySelector('[aria-label=Decode] .reader-detail-value')"
+    wait(decode + "?.textContent==='~400 tok/s · avg 600'")
+
+    fail_snapshot_fetch(js, wait, elapsed_seconds=elapsed_seconds)
+    # The fork closes open details when roster identity cannot be verified.
+    # Do not retain permission controls or decode readings on a stale roster.
+    assert js(detail + "===null")
+    assert js("document.querySelector('.reader-detail [aria-label=Decode]')===null")
+    assert js("document.querySelector('.reader-summary').getAttribute('aria-expanded')") == 'false'
+    assert js("OrreryMobileProfile.agent('SampleAgent')?.decode_tps===undefined")
+    assert js("OrreryMobileProfile.agent('SampleAgent')?.act_state==='work'")
+    js("document.querySelector('.reader-summary').click()")
+    assert js(detail + "===null")
 
 
 def test_reader_browser_row_uses_the_desktop_words(phone):
@@ -820,6 +888,43 @@ def test_markdown_copy_safe_links_and_shell(phone):
     assert js("document.querySelectorAll('[data-id=markup] li').length===2")
     assert js("document.querySelector('[data-id=markup] img')===null&&document.querySelector('[data-id=markup] a').protocol==='https:'")
     assert js("document.querySelectorAll('.conversation-shell').length===1&&document.querySelector('.conversation-shell').innerText.includes('SHELL')&&document.querySelector('.conversation-shell').innerText.includes('done')")
+
+
+def test_markdown_table_copy_status_leaves_the_line_and_border_uncovered(phone):
+    _, js, wait, state = phone
+    state['events'].append(dict(id='table-status', kind='text', role='assistant', ts='',
+                                text='**Before the table**\n\n| Name | Value |\n|---|---|\n| Cache | 512 |'))
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("!!document.querySelector('.reader-fullscreen [data-id=table-status] th')")
+    js("""document.querySelector('[data-id=table-status] strong').scrollIntoView({block:'center'});
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});""")
+    layout = """(() => {
+        const row = document.querySelector('[data-id=table-status]');
+        const line = row.querySelector('strong');
+        const cell = row.querySelector('th');
+        const status = row.querySelector('.conversation-table > .conversation-status');
+        const style = getComputedStyle(status);
+        const label = line.getBoundingClientRect(), corner = cell.getBoundingClientRect();
+        const cellStyle = getComputedStyle(cell);
+        return {
+            paddingTop: style.paddingTop,
+            position: style.position,
+            clip: style.clipPath,
+            lineUncovered: document.elementFromPoint(label.left + 1, (label.top + label.bottom) / 2) === line,
+            borderUncovered: cellStyle.borderTopWidth === '1px' && cellStyle.borderLeftWidth === '1px' &&
+                document.elementFromPoint(corner.left + 1, corner.top + 1) === cell,
+        };
+    })()"""
+    expected = dict(paddingTop='0px', position='absolute', clip='inset(50%)',
+                    lineUncovered=True, borderUncovered=True)
+    assert js(layout) == expected
+
+    js("document.querySelector('[data-id=table-status] .conversation-table-copy').click()")
+    wait("document.querySelector('[data-id=table-status] [role=status]').textContent==='Markdown copied'")
+    assert js(layout) == expected
+
+    js("document.querySelector('#terminal-sheet > .terminal-message').textContent='Terminal notice'")
+    assert js(layout)['paddingTop'] == '0px'
 
 
 def test_errors_remain_visible_without_opening_composer(phone):

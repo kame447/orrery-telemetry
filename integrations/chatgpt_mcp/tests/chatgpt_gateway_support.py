@@ -74,6 +74,9 @@ class FakeDashboard:
         self.spawn_hook = None
         self.spawn_status = {}
         self.names_taken = {"WindyFermi"}
+        self.scientist_catalog = [{"name": "Noether", "portrait": True, "status": "available"}]
+        self.suggested_name = "Curious-Noether"
+        self.suggest_status = 200
         self.down = False
         outer = self
 
@@ -107,8 +110,13 @@ class FakeDashboard:
                 elif path == "/api/name-status":
                     name = params.get("name", "")
                     self._json(200, {"name": name, "status": "occupied" if name in outer.names_taken else "available"})
+                elif path == "/api/spawn-names":
+                    self._json(200, {"naming": "adjective-scientist", "names": outer.scientist_catalog})
                 elif path == "/api/suggest-name":
-                    self._json(200, {"name": "CuriousNoether"})
+                    if params.get("scientist") != "Noether":
+                        self._json(409, {"error": "no available name found"})
+                    else:
+                        self._json(outer.suggest_status, {"name": outer.suggested_name})
                 elif path == "/api/spawn-status":
                     name = params.get("name")
                     if name in outer.spawn_status:

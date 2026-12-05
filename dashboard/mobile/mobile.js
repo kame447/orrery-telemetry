@@ -61,7 +61,7 @@ let graphFullscreen=null;
 const time=ts=>typeof ts==='number'?new Date(ts*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'Unknown';
 function face(a,initialLength=2){
  const wrap=node('span','face'),img=node('img');img.src=window.AGENTSTACK_DEMO.portraitURL(a.name);img.alt='';
- img.onerror=()=>{img.remove();wrap.prepend(node('span','initials',a.name.slice(0,initialLength)));};wrap.appendChild(img);
+ img.onerror=()=>{img.remove();wrap.prepend(node('span','initials',initialLength===1?a.name.slice(0,1):window.OrreryNetworkNode.initials(a.name)));};wrap.appendChild(img);
  const badge=providerMark(a);if(badge)wrap.appendChild(badge);
  return wrap;
 }
@@ -449,6 +449,14 @@ function markStale(message){
   for(const source of Object.values(retained.sources)){
    if(source.status!=='unavailable')source.status='stale';
    if(source.age_seconds!==null)source.age_seconds+=elapsed;
+  }
+  // The relay keeps measurement times private, so a retained snapshot cannot
+  // establish whether its decode readings are still fresh.
+  for(const agent of retained.agents){
+   delete agent.decode_tps;
+   delete agent.decode_avg_tps;
+   delete agent.decode_active;
+   delete agent.decode_estimated;
   }
   render(retained);
  }
@@ -1190,6 +1198,7 @@ let approvalTell=false;
 function refreshApproval(host,approval){
  const signature=JSON.stringify([approval.state,approval.token,approval.message,phase]);
  if(host.dataset.approval===signature)return;
+ delete host.dataset.question;
  host.dataset.approval=signature;host.classList.add('reader-question-approval');host.replaceChildren();host.hidden=!canReview();
  if(host.hidden)return;
  host.append(make('strong','',approval.state==='terminal'?'Approval needs terminal review':'Approval needed'));
@@ -1718,6 +1727,23 @@ function wireRuntime(runtime,detail,toast){
   const box=make('span','reader-detail-context');box.append(meter,make('b','',used+'% used'));
   return box;
  };
+ const decodeRow=agentRow=>{
+  const tps=agentRow.running===true&&typeof agentRow.decode_tps==='number'&&Number.isFinite(agentRow.decode_tps)&&agentRow.decode_tps>0?agentRow.decode_tps:null;
+  if(tps===null)return null;
+  const average=typeof agentRow.decode_avg_tps==='number'&&Number.isFinite(agentRow.decode_avg_tps)&&agentRow.decode_avg_tps>0?Math.round(agentRow.decode_avg_tps):null;
+  const body=make('span','reader-detail-value','~'+Math.round(tps)+' tok/s'+(average===null?'':' · avg '+average));
+  if(agentRow.decode_active!==true)body.classList.add('dim');
+  return row('working','Decode',body);
+ };
+ const refreshDecode=agentRow=>{
+  if(!detail.hasAttribute('data-open'))return;
+  const rows=detail.querySelector('.reader-detail-rows');
+  const current=rows.querySelector('[aria-label="Decode"]');
+  const next=agentRow?decodeRow(agentRow):null;
+  if(current?.isEqualNode(next))return;
+  current?.remove();
+  if(next)rows.insertBefore(next,rows.querySelector('[aria-label="Computer use"]'));
+ };
  const permissionRow=(label,iconId,current,reason)=>{
   const waiting=busy()||phase==='review'||phase==='unknown';
   const changeable=enabled&&capability?.session_controls===true&&typeof sessionControls?.open==='function'&&!waiting;
@@ -1774,6 +1800,7 @@ function wireRuntime(runtime,detail,toast){
   if(harness)rows.append(row('terminal','Harness',make('span','reader-detail-value',harness)));
   if(value(agentRow.effort)||Number.isInteger(agentRow.effort_step))rows.append(row('tune','Effort',effortRow(agentRow)));
   const context=contextRow(agentRow);if(context)rows.append(row('activity','Context',context));
+  const decode=decodeRow(agentRow);if(decode)rows.append(decode);
   if(agentRow.running===true||agentRow.computer_use_reason||agentRow.browser_use_reason){
    const computer=Object.hasOwn({off:1,view:1,control:1},agentRow.computer_use)?agentRow.computer_use:null;
    rows.append(permissionRow('Computer use','launch-computer',
@@ -1798,12 +1825,13 @@ function wireRuntime(runtime,detail,toast){
   if(!detail.hasAttribute('data-open'))return;
   const a=currentDetailAgent();
   if(!a||identityKey(a)!==detailIdentity){
+   refreshDecode(null);
    const focused=detail.contains(document.activeElement);
    closeDetail();
    if(focused)sheet.focus({preventScroll:true});
    return;
   }
-  if(fingerprint(a)===detailSignature)return;
+  if(fingerprint(a)===detailSignature){refreshDecode(a);return;}
   const focused=detail.contains(document.activeElement);
   build(a);
   if(focused)detail.focus({preventScroll:true});
@@ -1869,7 +1897,7 @@ function wireRuntime(runtime,detail,toast){
 }
 function readerBar(){
  const bar=make('div','reader-bar'),who=make('div','reader-person'),portrait=make('img');portrait.src=window.AGENTSTACK_DEMO.portraitURL(name);portrait.alt='';portrait.onerror=()=>{portrait.remove();};
- const initials=make('span','reader-initials',name.slice(0,2)),title=make('h2','',name);title.id='terminal-title';title.title=name;
+ const initials=make('span','reader-initials',window.OrreryNetworkNode.initials(name)),title=make('h2','',name);title.id='terminal-title';title.title=name;
  // Permission marks sit under the name so they never take its width.
  const label=make('div','reader-name'),permissions=make('div','reader-permissions');permissions.dataset.agent=name;permissions.hidden=true;label.append(title,permissions);
  who.append(initials,portrait,label,make('span','reader-state'));bar.append(who);

@@ -128,8 +128,11 @@ def _card_buttons(agent):
     function returning '', so only canKill and the agent decide the buttons."""
     if not shutil.which('node'):
         pytest.skip('node unavailable')
+    network_node = (Path(__file__).resolve().parents[1] / 'dashboard/network_node.js').read_text()
+    network_node = (Path(__file__).resolve().parents[1] / 'dashboard/local_model_makers.js').read_text() + '\n' + network_node
     script = (
-        "const scope=new Proxy({},{has:(t,k)=>!(k in globalThis)&&k!=='a'&&k!=='i',"
+        'globalThis.window=globalThis;\n' + network_node + '\n'
+        + "const scope=new Proxy({},{has:(t,k)=>!(k in globalThis)&&k!=='a'&&k!=='i',"
         "get:(t,k)=>k===Symbol.unscopables?undefined:(()=>'')});"
         + function('canKill')
         + "with(scope){" + re.search(r'function bay\(a,i\)\{.*?\n}', SOURCE, re.S).group()

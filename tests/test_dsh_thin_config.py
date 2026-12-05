@@ -1,4 +1,14 @@
 """Thin generation, local skill discovery and static route admission."""
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 import hashlib
 import importlib.util
 import json
@@ -527,10 +537,15 @@ class ThinTests(unittest.TestCase):
         self.assertEqual(thin.read(tui / 'lang.json'), {'lang': 'en'})
         self.assertEqual(thin.read(tui / 'onboarding.json'), {'completed': True, 'version': 1})
         self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in tui.iterdir()))
+        state = Path(self.doc['state_dir'])
+        stale = ('decode.json', 'decode-totals.json', 'effort-applied.json')
+        for name in stale:
+            (state / name).write_text('{}')
         resumed = thin.generate({**self.doc, 'resume_session_id': 'own-session',
                                  'native_profile_env': {'DSH_HOME': plan['env']['DSH_HOME']}})
         self.assertEqual(resumed['env']['DSH_TUI_DATA_DIR'], str(tui))
         self.assertEqual({p.name: p.read_bytes() for p in user.iterdir()}, before)
+        self.assertFalse(any((state / name).exists() for name in stale))
 
     def test_native_history_expectation_is_passed_only_to_legacy_guard(self):
         self.doc['history_binding'] = {'agent_id': 7, 'launch_id': 'a' * 32}
@@ -675,7 +690,3 @@ def test_secret_service_ref_generates_one_reader_and_guard_definition(monkeypatc
         fixture.assertNotIn('service', config)
     finally:
         fixture.doCleanups()
-
-
-if __name__ == '__main__':
-    unittest.main()

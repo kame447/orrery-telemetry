@@ -92,7 +92,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"project","api":66}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"project","api":68}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -102,7 +102,7 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 - `scope_mode` from legacy Dashboard API 62 describes the Mail scope. `project` uses the existing project and `instance` identifies a single Mail roster with `mail_instance_id`. Clients can treat a missing field on older legacy responses as `project`. Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
-The ChatGPT read-only adapter supports legacy API generations 37–50, 52, 53 and 55–66, and fresh generations 34–50, 52, 53 and 55–66. In legacy mode it checks the generation before reading the selected scope.
+The ChatGPT read-only adapter supports legacy API generations 37–50, 52, 53 and 55–68, and fresh generations 34–50, 52, 53 and 55–68. In legacy mode it checks the generation before reading the selected scope.
 
 | Adapter and Dashboard | Result |
 |---|---|
@@ -235,7 +235,7 @@ Same-origin `GET /api/spawn-workspace?provider=…&dir=…` returns only `{"allo
 
 API 49 adds per-harness `browser_modes` to `GET /api/spawn-names`. Set `tools.browser_mode` to `off`, `temporary`, or `personal` when launching. This selection is exclusive with legacy browser options.
 
-API 58 can return a `personal_browser_status` entry `{reason, unavailable}` per harness that uses Chrome DevTools MCP for My Chrome on macOS or WSL. When the entry carries a reason, the launch form defaults to Temporary Chrome if offered, or Off otherwise. The form only disables My Chrome when `unavailable: true` confirms that Chrome is stopped or its debugging endpoint is unreachable. A new check preserves any mode the user has selected.
+API 58 can return a `personal_browser_status` entry `{reason, unavailable}` per harness that uses Chrome DevTools MCP for My Chrome on macOS or WSL. When the entry carries a reason, the launch form defaults to Temporary Chrome if offered, or Off otherwise. The form only disables My Chrome when `unavailable: true` confirms that Chrome is stopped or its debugging endpoint is unreachable. On macOS, when Chrome is stopped, the check looks for Google Chrome in `/Applications` and `~/Applications` and shows installation guidance if neither contains it. A new check preserves any mode the user has selected.
 
 On macOS, the API 53 catalog lists `off`, `view`, and `control` in `computer_modes`. View uses `tools.screen.access: "read"` and Control uses `tools.screen.access: "operate"`. For Off, omit the screen selection from the explicit `tools` object. Mobile `/view/spawn` sends one of the modes as `computer` and still accepts the boolean from older clients. See `browser_modes.antigravity` for the available Antigravity browser modes.
 
@@ -412,6 +412,27 @@ API 60 adds `session_action_revision` to `GET /api/agents` rows with a verified 
 
 In API 63, legacy roster rows advertise `permission_batch: true` when both settings can be changed. The legacy `POST /api/jump` accepts `computer_use` and `browser_mode` together with the `history_session_id` in `permission`. Telemetry validates the joint selection and applies it in one resume. Single-setting requests and the older `browser_use` field are still accepted.
 
+### Output throughput (legacy, API 67)
+
+A verified conversation with a recent reading returns `decode_tps`,
+`decode_avg_tps`, `decode_source` (`stream`, `engine`, or `request`),
+`decode_at` (UTC epoch seconds), `decode_active`, and `decode_estimated`.
+The roster omits all six fields when the reading is missing, unbound,
+non-finite, from the future, or older than 300 seconds. If only the
+average is unavailable, `decode_avg_tps` is `null`.
+
+- dsh measures the current session's output stream. It estimates from
+  character counts before usage arrives. A completed stream without usage
+  also carries `decode_estimated: true`. A reported engine rate takes
+  precedence. The average includes only streams with usage evidence in
+  the current launch and session.
+- Claude Code uses the span between the first and last assistant blocks and
+  discards spans under 0.5 seconds. For a single block, it measures from the
+  preceding user message or tool result. Codex CLI uses token count timestamps
+  and skips quota rebroadcasts whose cumulative usage has not advanced.
+  Both averages divide total output tokens by the total elapsed seconds of
+  usable requests in the last 64 KiB of the log. Their `decode_active` is `false`.
+
 ### Instance-scope reads (legacy, API 62)
 
 `/api/agents` reports `scope_mode` in the full response and with `scope=live`. Instance responses carry `mail_instance_id` at the top level and on each row. Rows also carry `mail_agent_id` and `observation`. The full response includes unregistered tmux rows with `mail_agent_id: null`. A same-name pane leaves a registered ID visible. Its observation remains `unknown` until the pane is linked to that registration. The live roster and per-agent `history-binding` check the same launch evidence. Read clients check that the roster and `/api/version` identify the same Mail instance and look up a numeric ID only when it identifies a unique registration. The `days` query still selects the history window.
@@ -462,7 +483,7 @@ Binding verifies the project/agent registration, child-specific launch/input, pi
 
 #### Antigravity (API 48)
 
-For managed interactive launches in legacy mode, the official hook binds the conversation UUID and its `transcript.jsonl` or `transcript_full.jsonl` path to the current Mail registration and tmux launch. The ordinary binding fields publish the path only when bound. Receiving more than one UUID for that launch returns `unbound` with `session_conflict`. Headless result logs are outside this binding.
+For managed interactive launches in legacy mode, the official hook binds the conversation UUID and its `transcript.jsonl` or `transcript_full.jsonl` path to the current Mail registration and tmux launch. The ordinary binding fields publish the path only when bound. The top-level TUI statusLine is authoritative: when `/new`, a fresh login, or `/resume` changes the top-level UUID, it rebinds the receipt to the new conversation. A subagent SessionStart/PreInvocation carrying another UUID does not replace or poison a status-bound receipt. Before any statusLine binding, a hook-only launch that receives more than one UUID still returns `unbound` with `session_conflict`. Headless result logs are outside this binding.
 
 ### Other agent display fields
 
@@ -1051,6 +1072,8 @@ See the [phone guide](https://github.com/gyroid-eth/orrery/blob/master/docs/en/m
 
 From API 39, snapshot agents optionally include `work_disp` only while running with `act_state: work` and a validated compact upstream duration such as `2m05s`. The field is omitted for stopped agents, other states, missing or invalid values. The viewer does not invent elapsed time.
 
+API 67 projects `decode_tps` and `decode_active` for running agents when the speed is finite, between 0.1 and 5000 tok/s, and measured within the last 300 seconds. The same expiry applies to retained snapshots after upstream polls fail. A valid `decode_avg_tps` and `decode_estimated: true` are optional. The relay keeps the source and measurement timestamp private. When the browser marks its locally retained snapshot stale, it immediately clears the Decode readings.
+
 In legacy mode, API 47 adds optional `reader_phase: "compacting"` to `/api/agents` and the corresponding mobile snapshot row when the current tmux screen of a running Claude Code, Codex CLI, dsh, or Hermes agent shows a native compaction control. An observed timer is included as `reader_phase_elapsed` (for example, `2m 05s`). This uses existing screen sampling and sends only the phase and timer to the phone.
 
 `GET /api/mobile-mail?window=<period>` is a legacy, loopback-only metadata endpoint. The default is `day` (24h). Allowed values are `all`, `day`, `15m`, and `m<N>` for integer minutes from 15 to 43200 divisible by 15; leading zeros and fractions are rejected. It keeps the existing dashboard Host admission. Missing DB or project/schema/read failure returns 503; unsupported global mode is explicitly refused (501 after admission, or the existing global admission refusal). It never falls back to a legacy DB from global mode. Unknown or repeated query fields return 400.
@@ -1059,7 +1082,7 @@ A 200 response has `status: available`, `window`, `observed_at`, `edges`, `event
 
 The optional [mobile relay](https://github.com/gyroid-eth/orrery/blob/master/docs/en/mobile.md) exposes authenticated GET/HEAD only: `/`, its fixed bundled assets, `GET /view/snapshot?window=<period>`, the provider usage route, and the portrait route below. It starts only with `--enable`, requires an exact owner login and HTTPS .ts.net origin, and binds only on 127.0.0.1. It checks the outer Host, owner header and any supplied Origin for every asset, snapshot and portrait; normal GET may omit Origin. Other methods, unknown routes/query fields, duplicate authentication headers, cross-origin requests, upgrades and overrides are rejected. No arbitrary upstream URL, header forwarding, proxy environment or redirects are accepted. Upstream JSON is bounded to 4 MiB and normally has a two-second deadline. For Android home shortcuts, GET/HEAD navigation to the exact raw `/` without a query may load only the document shell when single `Sec-Fetch-Site: cross-site`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document` headers are present; owner, Host and any supplied Origin must still match, and this exception never covers `/view/*`, assets, POST or a mismatched Origin.
 
-The snapshot has `schema:1`, observation time, window, `period` (width in seconds and unknown-activity count), component `sources` (available/stale/unavailable with last observation and age), explicitly projected `agents`, graph Mail/spawn edges, timeline Mail and observed status changes, truncation flags, and a legacy quota placeholder. Agent projection includes only canonical name, provider/model/locality, nullable running/context, retired/state/act_state and last activity. The graph/agents union is filtered against current time using the greatest valid last-active timestamp from either source or canonical Mail time. Future/unknown activity is never replaced by now; unknowns are excluded from finite periods with a count. Recently active retired agents remain; running alone does not bypass the period. Graph edges retain only endpoints in that set. Status changes have `observed_at` and null `event_at`; the latest200 retained changes are filtered by period and agent set, with `states_truncated` on overflow. Context sampling time remains null. Failed polls retain stale observations without turning unavailable into healthy zero. At most4 metadata periods are cached, evicting parts and published snapshots together. The logarithmic15min–30d slider rounds to15minutes and debounces200ms; all-history is explicit. The PC period contract is unchanged.
+The snapshot has `schema:1`, observation time, window, `period` (width in seconds and unknown-activity count), component `sources` (available/stale/unavailable with last observation and age), explicitly projected `agents`, graph Mail/spawn edges, timeline Mail and observed status changes, truncation flags, and a legacy quota placeholder. Agent projection includes canonical name, provider/model/locality, nullable running/context, retired/state/act_state and last activity. The graph/agents union is filtered against current time using the greatest valid last-active timestamp from either source or canonical Mail time. Future/unknown activity is never replaced by now; unknowns are excluded from finite periods with a count. Recently active retired agents remain; running alone does not bypass the period. Graph edges retain only endpoints in that set. Status changes have `observed_at` and null `event_at`; the latest200 retained changes are filtered by period and agent set, with `states_truncated` on overflow. Context sampling time remains null. Failed polls retain stale observations without turning unavailable into healthy zero. At most4 metadata periods are cached, evicting parts and published snapshots together. The logarithmic15min–30d slider rounds to15minutes and debounces200ms; all-history is explicit. The PC period contract is unchanged.
 
 `GET /view/quotas` is a separate, owner-authenticated read using the same relay on macOS and WSL2. It takes no parameters and asks the local dashboard’s existing `GET /api/quotas` for usage with a 30-second deadline. The no-store response contains `server_time`, `fresh_seconds`, and `providers`. Provider records contain only a fixed provider key, status, and windows with a numeric duration, percentage, observation time, reset time, and status. DeepSeek may include a USD balance and observation time when its existing dashboard setting enables it. For each duration the relay prefers a current reading and the ordinary account window when available. Provider labels, account names, email, tokens, and upstream diagnostics stay out of the response, including in Demo. An upstream failure returns 503. The Reader labels previous, reset, or at least five-minute-old readings as stale. This route is bundled with the Reader and uses the existing dashboard API generation.
 
@@ -1074,6 +1097,19 @@ Starting with API 61, the graph requests the same route with `mode=subject` for 
 The loopback metadata page route is `/api/mobile-mail-page`. The internal fixed 24 h cache route is `/api/mobile-cache-page?cursor=<token>` (no cursor initially); it has no external relay route. Only an authenticated snapshot starts the single worker. It reads up to 32 distinct messages per batch, with actual serialized responses below 4 MiB, a 120-second sweep budget,25 ms yields and at least 60 seconds after completion before retry. Bounds are 63 nonempty pages,2000 distinct messages and 32 MiB of logical JSON bytes. Incomplete 24 h coverage is partial/unavailable. JSON-escaped batches shrink to fit. Snapshot `mail_cache` returns only status/messages/logical_bytes/bounds/reason, never the cache dictionary or content.
 
 Bodies and their metadata expire together under 24 h/LRU/byte limits. Scope changes invalidate everything. Every cache hit rechecks the current canonical revision; failure never returns stale content. 24 h limits caching, not detail viewing: published 30 d/all-history events remain readable one at a time, outside the cache. Reader shutdown stops/joins the worker and clears all content. All new loopback APIs return 501 in global mode, without legacy DB fallback. The ordinary viewing relay does not read terminals or deliverables. Terminal access is the separate opt-in below. Browser polling pauses in the background. Authentication and phone restriction remain separate; deployment requires the real-device checks in the guide.
+
+## Mobile launch folder picker (API 68)
+
+With Send from phone enabled, `GET /view/spawn` advertises `folder_picker: true`. Both owner-authenticated folder reads require the 32-character `catalog` token from that response and the current mobile session epoch.
+
+- `GET /view/spawn/dirs?catalog=<token>&directory=<index>` lists `roots`, `breadcrumbs` from the selected root through the current folder, and child `directories`. Omit `directory` to browse the first allowed root.
+- `GET /view/spawn/dir-search?catalog=<token>&directory=<index>&q=<name>` searches beneath an issued directory. The search term is a nonempty folder name fragment of up to 255 characters, encoded as a UTF-8 URL query value.
+
+Folder rows contain `index`, `label` and the canonical `path` inside an allowed root, including when Demo mode is on. The phone displays these folder names and breadcrumbs while applying the usual Demo screen masking to usernames, hostnames and custom terms. An authorized canonical folder retains its catalog index and `native_browser: true` wherever it appears. The limits are 32 roots, 64 breadcrumbs, 500 browse results, 30 search matches and 2,048 discovered folders per catalog. The response sets `truncated` when a limit cuts the list short. Malformed queries and unknown indices return 400, expired or mismatched catalogs 409, unavailable folders 404 and upstream failure 503. The relay reads only the local Dashboard folder APIs. `/api/fs/dirs` optionally accepts `mode=browse` to include the authorized `roots`, or `mode=scope` to resolve a path and read those roots without listing children. Requests without `mode` retain their existing response fields.
+
+Only entries for the actual home directory include `home: true` in presets, roots, breadcrumbs, browse and search results, and `last_directory`. The phone displays those entries as `~`. A folder named `~` has the usual path and tooltip.
+
+`POST /view/spawn` continues to accept an integer `directory`. The catalog lists available presets in their original order, and all indices are scoped to the catalog. The relay revalidates the selected canonical directory and then checks the session epoch before forwarding the launch. It sets `require_spawn_root: true` on its local `POST /api/spawn` call. That option requires a canonical absolute directory within the Dashboard's current spawn roots, including in dry runs. When the desktop accepts a launch with `remember_directory: true`, the relay remembers one folder in memory. The next catalog in the same session epoch offers the revalidated folder as `last_directory`, including in Demo mode. Session rotation or revocation clears it. The phone saves no paths to browser storage. The first available preset is selected initially.
 
 ## Mobile Terminal (API 31)
 

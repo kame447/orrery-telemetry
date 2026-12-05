@@ -9,3 +9,5 @@ This guide moved to the ORRERY documentation. [Read this guide in ORRERY](https:
 <a id="spawn-directory"></a><a id="claude-model-catalog"></a><a id="codex-model-catalog"></a><a id="portrait-overlay"></a>
 <a id="annotations"></a><a id="security-boundary"></a><a id="related-documentation"></a><a id="agentstack_mail_launchd_label"></a>
 <a id="native-connections"></a>
+
+`agentstack-doctor` checks the managed Claude block in the user configuration at `$CLAUDE_CONFIG_DIR/CLAUDE.md` (default `~/.claude/CLAUDE.md`). It also looks for old blocks in `CLAUDE.md` for the configured and legacy projects and in `CLAUDE.md` and `AGENTS.md` in the invocation directory and its ancestors. Worktree registration checks use the configured `AGENTSTACK_PROJECT_KEY` after loading the installed `env.sh`.

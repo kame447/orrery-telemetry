@@ -15,6 +15,14 @@ QUOTA_ADAPTERS = {
     b"dashboard/quotas/claude_route.py",
     b"dashboard/quotas/codex.py",
 }
+PANE_REPLAY_TESTS = (
+    "tests/test_pane_frame_replay.py",
+    "tests/test_pane_frame_mutations.py",
+    "tests/test_pane_frame_redact.py",
+    "tests/test_terminal_exit_guard.py",
+)
+PANE_REPLAY_FIXTURE = re.compile(rb"tests/fixtures/pane-frames/[a-z0-9-]+/(case\.json|frame\.ansi)")
+PANE_CHANGELOG_FRAGMENT = re.compile(rb"changelog\.d/[0-9]{6}-[a-z0-9][a-z0-9-]*\.md")
 # Scope only reviewed leaf code and its dedicated tests. Shared entry points,
 # fixtures, contracts and dependencies keep the default full suite.
 CHANGED_PATHS = {
@@ -106,14 +114,23 @@ def classify(raw_diff: bytes) -> tuple[str, str]:
         return "all", "empty or incomplete Git diff"
 
     focused = set()
+    has_documentation = False
+    added_fragments = 0
     for change, path in zip(records[::2], records[1::2]):
         # Contract and anchor tests read docs directly, including dynamic paths.
         if path.startswith(b"docs/"):
             return "all", f"contract and anchor tests use documentation: {path!r}"
         regular = REGULAR_CHANGE.fullmatch(change)
+        if DOCUMENT_ADD.fullmatch(change) and PANE_CHANGELOG_FRAGMENT.fullmatch(path):
+            added_fragments += 1
+            continue
         doc = (path in DOCUMENTS or path == b"changelog.d/README.txt"
                or path.startswith(b"changelog.d/") and path.endswith(DOC_SUFFIXES))
         if doc and (regular or DOCUMENT_ADD.fullmatch(change)):
+            has_documentation = True
+            continue
+        if regular and PANE_REPLAY_FIXTURE.fullmatch(path):
+            focused.add("pane")
             continue
         if regular and path in SCOPE_FOR_PATH:
             focused.add(SCOPE_FOR_PATH[path])
@@ -124,6 +141,8 @@ def classify(raw_diff: bytes) -> tuple[str, str]:
         return "all", "changes span more than one test scope"
     if focused:
         scope, = focused
+        if scope == "pane" and (has_documentation or added_fragments > 1):
+            return "all", "pane replay allows at most one newly added release fragment"
         return scope, f"mapped {scope} inputs and reverse dependencies"
     return "docs", "documentation only"
 
@@ -141,6 +160,27 @@ def pull_request_scope(base: str, head: str) -> tuple[str, str]:
     return classify(diff.stdout)
 
 
+def verified_pane_merge(base: str, head: str, checkout: str) -> bool:
+    """Permit pane-only selection only for the exact, up-to-date merge tree."""
+    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head, checkout)):
+        return False
+
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(["git", *args])
+
+    try:
+        if git("rev-list", "--parents", "-n", "1", "HEAD").decode().split() != [checkout, base, head]:
+            return False
+        if subprocess.run(["git", "merge-base", "--is-ancestor", base, head]).returncode != 0:
+            return False
+        if git("rev-parse", "HEAD^{tree}") != git("rev-parse", f"{head}^{{tree}}"):
+            return False
+        changes = git("diff", "--raw", "--no-renames", "--no-ext-diff", "-z", base, checkout, "--")
+        return classify(changes)[0] == "pane" and planned_scope(base, head)[0] == "pane"
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return False
+
+
 def selected_paths(scope: str, root: Path = Path(".")) -> list[str]:
     paths = set()
     for pattern in (*SMOKE_TESTS, *MACOS_TESTS[scope]):
@@ -153,6 +193,9 @@ def selected_paths(scope: str, root: Path = Path(".")) -> list[str]:
 
 def planned_scope(base: str, head: str, root: Path = Path(".")) -> tuple[str, str]:
     scope, reason = pull_request_scope(base, head)
+    if scope == "pane" and not all((root / path).is_file() and not (root / path).is_symlink()
+                                   for path in PANE_REPLAY_TESTS):
+        return "all", "pane replay tests unavailable"
     if scope in MACOS_TESTS:
         try:
             selected_paths(scope, root)
@@ -162,6 +205,11 @@ def planned_scope(base: str, head: str, root: Path = Path(".")) -> tuple[str, st
 
 
 def main(args: list[str]) -> int:
+    if len(args) == 4 and args[0] == "--verify-pane-merge":
+        return 0 if verified_pane_merge(*args[1:]) else 1
+    if args == ["--pane-replay-tests"]:
+        print("\n".join(PANE_REPLAY_TESTS))
+        return 0
     if len(args) == 3 and args[0] == "--run-selected":
         _, scope, report = args
         try:
