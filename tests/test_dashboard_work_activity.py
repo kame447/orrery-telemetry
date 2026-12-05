@@ -43,8 +43,10 @@ const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;')
 const isResumeCategory=()=>false, scientistOf=()=>null, avatarKeyOf=()=>null;
 const canKill=()=>false, deckProviderLogo=()=>'';
 """
+    network_node = (Path(__file__).parents[1] / 'dashboard/network_node.js').read_text()
+    network_node = (Path(__file__).parents[1] / 'dashboard/local_model_makers.js').read_text() + '\n' + network_node
     result = subprocess.run(
-        ['node', '-e', helpers + renderer + '\nprocess.stdout.write(bay('
+        ['node', '-e', 'globalThis.window=globalThis;\n' + network_node + '\n' + helpers + renderer + '\nprocess.stdout.write(bay('
          + json.dumps(row) + ',0));'], capture_output=True, text=True,
         timeout=10, check=True,
     )
