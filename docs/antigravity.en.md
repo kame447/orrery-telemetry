@@ -1,25 +1,26 @@
 # Google Antigravity / Gemini provider
 
 <a id="gemini-consumer-terms"></a>
-## Consumer plans: Gemini in another agent
+## Antigravity terms and how ORRERY uses it
 
-On a consumer plan (signing in to `agy` with a Google Account, such as Google AI Pro or Ultra),
-Google's Additional Terms §6 and FAQ prohibit accessing Antigravity through third-party software,
-tools, or services. In ORRERY, these uses fall under that rule:
+Antigravity's Additional Terms §6 (revised 2026-12-01) allow calling the
+unmodified Antigravity harness from another harness as a tool or subagent,
+using the CLI headlessly, and configuring or extending it through the
+documented MCP, skills, rules, hooks and plugins surfaces. ORRERY stays inside
+that boundary.
 
-- Delegating work from a parent agent such as Claude or Codex to a Gemini child (`spawn_gemini_child.sh`, Dashboard delegation).
-- Injecting Mail from a parent or another agent into a Gemini child's input.
-- Calling `agy -p` from a third-party application, including read-only quota (`/usage`, `/credits`).
+- A parent such as Claude or Codex may delegate work to a Gemini child (`spawn_gemini_child.sh`, Dashboard delegation).
+- A parent or another agent may pass Mail to a Gemini child.
+- Quota is read by calling the unmodified `agy` headlessly (`agy -p /usage`).
+- ORRERY does not read Antigravity OAuth tokens or modify or bypass its runtime.
 
-These uses are not supported on consumer plans. To keep delegating, use a `GEMINI_API_KEY`
-(Google AI Studio) or Gemini Enterprise authentication instead of the consumer sign-in.
-Google has announced a change for 2026-12-02. Check the current FAQ and Terms before changing
-your setup.
+Still prohibited: using Antigravity credentials directly in third-party
+software outside the official runtime, modifying or bypassing the runtime,
+using the harness as a mere model relay, or sharing one subscription among
+several people. A violation can suspend Antigravity access.
 
-Sources: [Antigravity FAQ](https://antigravity.google/docs/faq) ·
-[Antigravity Additional Terms](https://antigravity.google/terms) ·
-[read-only `/usage` answer (2026-11-23)](https://discuss.ai.google.dev/t/tos-clarification-read-only-agy-p-usage-credits-from-acp-clients-or-native-quota-surface/203283) ·
-[delegation from another agent answer (2026-11-23)](https://discuss.ai.google.dev/t/clarifying-headless-agy-cli-usage-with-gemini-subs-not-api/203835)
+Sources: [Antigravity Additional Terms](https://antigravity.google/terms) (§6) ·
+[Antigravity FAQ](https://antigravity.google/docs/faq)
 
 <a id="bundled-skills"></a>
 ## Bundled skills
@@ -31,6 +32,10 @@ with the same name is left untouched. Uninstall removes links that point at
 `~/.agentstack/skills/<name>` and keeps a same-named skill, directory, or file
 that does not. Antigravity reads `name` and `description` from `SKILL.md`
 and also lists the skill as a slash command.
+
+Explicit CLI defaults in `AGENTSTACK_GEMINI_MODEL` / `AGENTSTACK_GEMINI_EFFORT` are persisted in env.sh by the core installer and retained on reinstall.
+The shared effort default can be `low`, `medium`, or `high`. If you already saved `xhigh`, rerun the installer with a supported value or with `AGENTSTACK_GEMINI_EFFORT=` to clear just this setting. An empty value lets the ordinary CLI use its default of `high`. `--reset-settings` clears saved defaults together.
+A supported value set on the launch command takes precedence over the saved value. The preregistered adapter still accepts an explicit `xhigh` for a compatible model.
 
 This guide moved to the ORRERY documentation. [Read this guide in ORRERY](https://github.com/gyroid-eth/orrery/blob/master/docs/en/antigravity.md).
 

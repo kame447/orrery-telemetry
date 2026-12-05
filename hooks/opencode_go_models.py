@@ -5,11 +5,14 @@ from . import llm_secret_reader, native_connections, native_server_models
 ENDPOINT = native_connections.GO_API_ROOT + '/v1/models'
 
 
+KEY_MISSING_REASONS = {'credential_unavailable', 'credential_item_missing'}
+
+
 def read_models(config, *, public_if_key_missing=False):
     try:
         key = llm_secret_reader.read_ref(config['credential_ref'])
     except ValueError as error:
-        if not public_if_key_missing or str(error) != 'credential_unavailable':
+        if not public_if_key_missing or str(error) not in KEY_MISSING_REASONS:
             raise
         key = None
     return parse_models(native_server_models.model_payload(
@@ -46,6 +49,9 @@ def parse_models(payload):
         context = limits.get('context')
         if type(context) is not int or not 16 <= context <= 10000000:
             context = None
+        output = limits.get('output')
+        if type(output) is not int or not 1 <= output <= 10000000:
+            output = None
         inputs = row.get('modalities')
         inputs = inputs.get('input') if isinstance(inputs, dict) else None
         inputs = inputs if isinstance(inputs, list) else []
@@ -53,7 +59,8 @@ def parse_models(payload):
         capabilities = row.get('capabilities')
         tools = capabilities.get('tools') if isinstance(capabilities, dict) else None
         models[identity] = {'id': identity, 'name': name, 'type': row.get('type'),
-                            'context': context, 'vision': vision, 'free': _free_chat(row),
+                            'context': context, 'output': output, 'vision': vision,
+                            'free': _free_chat(row),
                             'tools': tools.get('supported') if isinstance(tools, dict) else None}
     return models
 

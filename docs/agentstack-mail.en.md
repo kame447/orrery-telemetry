@@ -95,6 +95,14 @@ The service helper/controller and copy/verify/rollback-assess migration
 commands are implemented. The installer provisions this provider by default
 with the fixed `orrery-mail` client key.
 
+### Migration preflight
+
+`agentstack-scope-migrate plan [--json]` checks whether the project → instance
+switch is possible, reading only. It reports Mail management, project
+collisions, protections to carry and writers to stop, and returns `ready` /
+`blocked` / `unknown` with exit code 0 / 2 / 3. It writes nothing. See
+[the project → instance preflight](scope-migration-preflight.en.md).
+
 ## Installation and lifecycle
 
 The regular installer provisions the bundled package into an immutable
@@ -181,6 +189,8 @@ or the operator's — finds that runner; if the port is still closed it reports
 so **without waiting** and releases the lifecycle lock (a sweep that held the
 lock for a full grace would refuse an operator's `stop` with "another lifecycle
 action is active"), and if the port is open it waits the health grace only.
+For an existing managed legacy runner, a failing `start` or `status` reports
+a short classification of the last probe, such as `timeout` or `HTTP 503`.
 Only a runner that has exited loses its pidfile, and the message says that it
 exited. Where launchd supervises the server directly the controller never
 killed the runner, so that path is unchanged apart from sharing the same
@@ -289,8 +299,11 @@ timestamps.
 ## Archive commit latency and startup repair
 
 Archive-writing tools durably update SQLite and write their audit files before
-returning. The Git commit for those files is queued asynchronously by default,
-so Git history construction is not part of request latency. Set
+returning. The Git commit for those files is queued asynchronously by default.
+If the 100-entry queue fills, the same worker drains the excess commit
+requests from memory in arrival order. Asynchronous requests still return
+after enqueueing, and the excess can grow while demand exceeds Git throughput.
+Set
 `AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC=false` to restore the old synchronous
 behavior; this kill switch remains available if a deployment observes queue or
 commit failures.
@@ -300,23 +313,32 @@ rewriting a large index in Python. Author, committer, message, Agent trailers,
 commit order, and existing commit-hook invocation and failure behavior are
 preserved. The asynchronous queue, batching policy, locks, retries, and
 non-macOS branches stay the same. This does not change the index format or
-the user’s Git configuration.
+the user’s global Git configuration.
 Staging records original audit bytes and file modes without ignore rules or text/clean filters.
 
 The trade-off is limited to the Git projection. A hard process or machine
 shutdown can cancel a commit after the tool has returned. The database remains
 committed and the audit files remain as uncommitted files in the archive working
 tree. At the next server startup, the existing archive heal pass removes stale
-lock artifacts, discovers untracked and modified audit files, and commits them
+Mail lock artifacts (including stale Git locks only when the GC guard can
+be acquired), discovers untracked and modified audit files, and commits them
 synchronously before the service starts accepting work. A recovery or
 maintenance failure is logged but does not discard the database or files.
 
+Opening either a new or an existing Mail archive sets `maintenance.auto=false`
+only in that repository, suppressing implicit maintenance from ordinary Git
+commands. A configuration failure is logged without blocking Mail; native
+commits also disable implicit maintenance for that command. The user's
+global config, development repositories and the
+`gc.auto` threshold are unchanged.
 Startup also checks `git gc --auto`, rate-limited by a marker under `.git` to at
 most once every 24 hours. The daily limit avoids paying even the object-count
 check on every restart; `--auto` supplies the second gate, so a repack runs only
 when Git's own loose-object or pack thresholds say it is warranted. When Git
 does start maintenance, `gc.autoDetach=false` keeps completion and failure
-observable to the startup heal pass.
+observable to the startup heal pass. An archive-wide interprocess lock
+protects the due check, execution and success marker update. If another
+process holds it, startup skips the duplicate GC check.
 
 For scale, the 2026-08-14 Tier-1 measurements were taken on the development
 MacBook Pro, with Python 3.12.2, an ephemeral loopback server, an empty scratch

@@ -158,9 +158,14 @@ def validate_input(document):
             base = SERVER_MODELS['api_base'](selected_url)
             if context < 16:
                 raise ValueError('invalid_compaction_context')
+            output_cap = document.get('server_output')
+            if output_cap is not None and (type(output_cap) is not int or not 1 <= output_cap <= 10000000):
+                raise ValueError('invalid_server_output')
+            output = min(SERVER_MODELS['DEFAULT_OUTPUT'], context // 4,
+                         output_cap if output_cap is not None else SERVER_MODELS['DEFAULT_OUTPUT'])
             backend = {**backend, 'base_url': base.removesuffix('/v1'), 'model': document['model'],
                 'model_definition': {'id': document['model'], 'contextWindow': context,
-                                     'maxTokens': min(SERVER_MODELS['DEFAULT_OUTPUT'], context // 4)}}
+                                     'maxTokens': output}}
             inputs = SERVER_MODELS['input_modalities'](document.get('server_input_modalities'))
             if inputs is not None:
                 backend['model_definition']['inputModalities'] = inputs
@@ -168,7 +173,11 @@ def validate_input(document):
         if url.scheme not in ('https', 'http') or not url.hostname or url.username or url.password:
             raise ValueError('invalid_backend_url')
         effort = document.get('effort')
-        if effort is not None and effort not in ('off', 'low', 'high', 'max'):
+        # The dashboard checks the model's declared list; this layer accepts
+        # the wire vocabulary the servers document (including medium/xhigh and
+        # Qwen's off/minimal), not the old four-value test set.
+        if effort is not None and effort not in ('none', 'off', 'minimal', 'low', 'medium',
+                                                 'high', 'xhigh', 'max', 'ultra'):
             raise ValueError('invalid_effort')
         plugin = root / 'integrations/dsh/orrery_tools.mjs'
         credential_plugin = root / 'integrations/dsh/keychain_credentials.mjs'
@@ -221,11 +230,58 @@ def skill_root_stamp(root):
     return info.st_dev, info.st_ino, info.st_mtime_ns
 
 
+def build_personal_farm(source_root, target_home, *, include_ego):
+    """Symlink the personal skills into a private root, minus ego unless chosen.
+
+    Only the caller-owned ``dsh-agents-home`` may be replaced.  An empty farm
+    is still a farm: it keeps dsh from falling back to ~/.agents/skills.
+    """
+    target_home = Path(target_home)
+    if target_home.name != 'dsh-agents-home' or not target_home.is_absolute():
+        raise OSError('invalid personal skills farm')
+    if target_home.exists():
+        shutil.rmtree(target_home)
+    target_skills = target_home / 'skills'
+    target_skills.mkdir(parents=True, mode=0o700)
+    if source_root is not None and Path(source_root).is_dir():
+        for entry in sorted(Path(source_root).iterdir(), key=lambda item: item.name):
+            if entry.name == 'ego-browser' and not include_ego:
+                continue
+            try:
+                (target_skills / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            except OSError:
+                continue
+    agents_md = Path.home() / '.agents' / 'AGENTS.md'
+    if agents_md.is_file():
+        try:
+            (target_home / 'AGENTS.md').symlink_to(agents_md)
+        except OSError:
+            pass
+    os.chmod(target_home, 0o700)
+    return target_home
+
 def personal_skills(document, facts, product_root):
-    """Read the optional root before changing any product skill links."""
+    """Read the optional root and build the farm dsh will use as agents home."""
     personal = document.get('personal_skills_home')
+    reason = document.get('personal_skills_reason')
+    farm = None
+    if document.get('program') == 'dsh':
+        state = Path(document.get('state_dir', ''))
+        if not state.is_absolute():
+            raise ValueError('personal_skills_root_unavailable')
+        farm = state / 'dsh-agents-home'
+    if farm is not None:
+        include_ego = (document.get('tools') or {}).get('browser_mode') == 'ego'
+        source = Path(personal) / 'skills' if isinstance(personal, str) and Path(personal).is_absolute() else None
+        if source is not None and not source.is_dir():
+            source, reason = None, 'personal_skills_root_unavailable'
+        try:
+            target_home = build_personal_farm(source, farm, include_ego=include_ego)
+        except OSError as exc:
+            raise ValueError('personal_skills_root_unavailable') from exc
+        return str(target_home), reason, set()
     if personal is None:
-        return None, document.get('personal_skills_reason'), set()
+        return None, reason, set()
     if not isinstance(personal, str) or '\0' in personal or not Path(personal).is_absolute():
         return None, 'claude_config_dir_unresolved', set()
     root = Path(personal) / 'skills'
@@ -253,7 +309,6 @@ def personal_skills(document, facts, product_root):
     except OSError:
         return None, 'personal_skills_root_unavailable', set()
     return personal, None, set(shadowed)
-
 
 def generate(document):
     facts = validate_input(document)
@@ -284,6 +339,10 @@ def generate(document):
         if inherited.read_text().strip() not in ('', '[]'):
             raise ValueError('inherited_mcp_conflict')
     config_dir = state / 'dsh-config'
+    # A new launch starts with its own effort and decode evidence.
+    for stale in ('effort.json', 'effort-pending.json', 'effort-applied.json',
+                  'effort-capability.json', 'decode.json', 'decode-totals.json'):
+        (state / stale).unlink(missing_ok=True)
     profile = home / 'profiles/orrery'
     profile.mkdir(parents=True, exist_ok=True)
     config_dir.mkdir(parents=True, exist_ok=True)

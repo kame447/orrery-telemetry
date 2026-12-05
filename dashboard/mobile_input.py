@@ -33,14 +33,17 @@ MAX_PREVIEW_BYTES=12288
 HEX=re.compile(r'[a-f0-9]{64}\Z')
 EPOCH=re.compile(r'[a-f0-9]{32}\Z')
 NAME=re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,95}\Z')
+EFFORT=re.compile(r'[a-z][a-z0-9_-]{0,31}\Z')
 QUESTION_TOKEN=re.compile(r'[A-Za-z0-9_-]{32}\Z')
 OPERATIONS={'targets':{'epoch','name'},'preview':{'epoch','choice'},'prepare':{'epoch','choice','revision','text'},
             'commit':{'epoch','intent','confirmation'},'cancel':{'epoch','intent'},'status':{'epoch','intent'},
             'image':{'epoch','choice','revision','image'},'file':{'epoch','choice','revision','file'},
+            'keys':{'epoch','choice','revision','key'},'interrupt':{'epoch','choice','revision'},
             'session':{'epoch','action'}}
+KEYS={'up','down','left','right','enter','esc'}
 SESSION_ACTIONS={'view':{'name'},'exit':{'ticket'},'resume':{'ticket'},
                  'computer_use':{'ticket','value'},'browser_mode':{'ticket','value'},
-                 'permissions':{'ticket','value'}}
+                 'permissions':{'ticket','value'},'effort':{'ticket','value'}}
 
 def request_fields(operation,payload,*,fresh=None):
     fields=set() if operation=='capability' else OPERATIONS.get(operation)
@@ -63,6 +66,9 @@ def request_fields(operation,payload,*,fresh=None):
         elif not _matches(EPOCH,payload.get('ticket')):return False
         if action=='computer_use' and payload.get('value') not in ('off','view','control'):return False
         if action=='browser_mode' and payload.get('value') not in ('off','temporary','personal'):return False
+        if action=='effort':
+            value=payload.get('value')
+            if value is not None and (not isinstance(value,str) or not _matches(EFFORT,value)):return False
         if action=='permissions':
             value=payload.get('value')
             if (not isinstance(value,dict) or set(value)!={'computer_use','browser_mode'}
@@ -77,6 +83,7 @@ def request_fields(operation,payload,*,fresh=None):
         if payload.get(operation) is None or not isinstance(payload['label'],str) or not 1<=len(payload['label'])<=256:
             return False
         fields.add('label')
+    if operation=='keys' and (not isinstance(payload.get('key'),str) or payload['key'] not in KEYS):return False
     if operation=='prepare' and 'question' in payload:
         question=payload['question']
         if (not isinstance(question,dict) or set(question)!={'token','choice'}
@@ -109,6 +116,32 @@ def _checked_question(value):
                 or 'other' in option and (option['other'] is not True or index!=len(value['choices']))):
             raise InputUnavailable('input_response_invalid')
 
+
+
+def _checked_approval(value):
+    if (not isinstance(value, dict) or value.get('state') not in ('ready','terminal')
+            or not isinstance(value.get('body'),str) or len(value['body'])>8192
+            or not isinstance(value.get('reason'),str) or len(value['reason'])>4096
+            or not (value.get('title') is None or isinstance(value['title'],str) and len(value['title'])<=100)):
+        raise InputUnavailable('input_response_invalid')
+    if value['state']=='terminal':
+        if set(value)!={'state','title','body','reason','message'} or not isinstance(value['message'],str) or len(value['message'])>512:
+            raise InputUnavailable('input_response_invalid')
+        return
+    if (set(value)!={'state','title','body','reason','token','choices','selected','default'}
+            or not _matches(QUESTION_TOKEN,value['token'])
+            or not isinstance(value['choices'],list) or not 2<=len(value['choices'])<=9
+            or type(value['selected']) is not int or type(value['default']) is not int):
+        raise InputUnavailable('input_response_invalid')
+    for index,option in enumerate(value['choices'],1):
+        if (not isinstance(option,dict) or set(option) not in ({'id','label'},{'id','label','tell'},{'id','label','other'})
+                or type(option['id']) is not int or option['id']!=index
+                or not isinstance(option['label'],str) or not 1<=len(option['label'])<=400
+                or 'tell' in option and option['tell'] is not True
+                or 'other' in option and option['other'] is not True):
+            raise InputUnavailable('input_response_invalid')
+    if not 1<=value['selected']<=len(value['choices']) or not 1<=value['default']<=len(value['choices']):
+        raise InputUnavailable('input_response_invalid')
 
 def attachment_error(operation,reason):
     return (operation in ATTACHMENT_JSON_LIMITS and isinstance(reason,str)
@@ -186,6 +219,10 @@ def _session_response(value, action):
                     return value
         if action == 'exit' and set(value) == base | {'result', 'stopped'} and value['result'] == 'exited' and value['stopped'] is True:
             return value
+        if (action == 'effort' and set(value) == base | {'result', 'value', 'pending'}
+                and value['result'] == 'effort' and type(value.get('pending')) is bool
+                and (value.get('value') is None or _matches(EFFORT, value.get('value')))):
+            return value
         if (action in {'computer_use', 'browser_mode', 'permissions', 'resume'} and set(value) == base | {'result', 'warning'}
                 and value['result'] in (('resumed',) if action == 'resume' else ('restarted', 'resumed'))
                 and isinstance(value['warning'], str)):
@@ -242,6 +279,9 @@ class InputClient:
             if 'question' in value:
                 _checked_question(value['question'])
                 expected.add('question')
+            if 'approval' in value:
+                _checked_approval(value['approval'])
+                expected.add('approval')
             if set(value)!=expected:raise InputUnavailable('input_response_invalid')
             value['target']=_public_target(value['target'],fresh=fresh)
             lines,size=value['max_lines'],value['max_bytes']
@@ -269,6 +309,22 @@ class InputClient:
                         or any(ord(c)<32 or ord(c)==127 for c in path)
                         or not re.search(r'/\.orrery-input-'+directory+r'/[a-f0-9]{32}'+suffix+r'\Z',path)):
                     raise InputUnavailable('input_response_invalid')
+            return value
+        if operation=='keys':
+            if set(value)!={'contract','epoch','target','state','key'}:raise InputUnavailable('input_response_invalid')
+            value['target']=_public_target(value['target'],fresh=fresh)
+            if (not isinstance(value['state'],str) or value['state'] not in {'accepted','refused','unknown'} or value['key']!=payload['key']
+                    or value['target']['choice']!=payload['choice']
+                    or value['target']['revision']!=payload['revision']):
+                raise InputUnavailable('input_response_invalid')
+            return value
+        if operation=='interrupt':
+            if set(value)!={'contract','epoch','target','state'}:raise InputUnavailable('input_response_invalid')
+            value['target']=_public_target(value['target'],fresh=fresh)
+            if (not isinstance(value['state'],str) or value['state'] not in {'accepted','refused','unknown'}
+                    or value['target']['choice']!=payload['choice']
+                    or value['target']['revision']!=payload['revision']):
+                raise InputUnavailable('input_response_invalid')
             return value
         expected={'contract','epoch','target','state','intent'}
         if operation=='prepare':expected|={'confirmation','expires_in','text'}

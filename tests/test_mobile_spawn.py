@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
 import threading
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -49,7 +50,7 @@ def request(port, method, path, body=None, headers=HEADERS):
         connection.close()
 
 
-def fixture(log, *, catalog=CATALOG, launch_result=None, status_result=None):
+def fixture(log, *, catalog=CATALOG, launch_result=None, status_result=None, folders=None):
     class Upstream(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -66,8 +67,15 @@ def fixture(log, *, catalog=CATALOG, launch_result=None, status_result=None):
             log.append(self.path)
             if self.path == '/telemetry/spawn-catalog':
                 self.respond(catalog)
+            elif self.path == '/telemetry/demo':
+                self.respond({'version': 1, 'on': False, 'words': [], 'identity': None})
             elif self.path == '/api/spawn-status?name=FixtureCurie':
                 self.respond(status_result or {'ok':True,'name':'FixtureCurie','state':'ready','detail':'internal'})
+            elif folders and urlsplit(self.path).path in {'/api/fs/dirs', '/api/fs/dir-search'}:
+                self.respond(*folders(urlsplit(self.path)))
+            elif self.path.startswith('/api/fs/dirs?mode=scope&'):
+                path = parse_qs(urlsplit(self.path).query)['path'][0]
+                self.respond({'path': path, 'roots': [path]})
             else:
                 self.respond({'ok':False}, 404)
 
@@ -112,10 +120,11 @@ def test_mobile_launch_reuses_catalog_and_dashboard_and_checks_receipt_once(api)
                 assert request(port,'POST','/view/spawn',value) == (200,{'state':'launching','name':'FixtureCurie'})
             expected = {'task':value['task'],'model':'fixture-model','provider':'codex','dir':'/workspace',
                         'standalone':True,'headless':True,'async':True,'effort':'high',
-                        'url_index':2,'url_key':'catalog-key'}
+                        'url_index':2,'url_key':'catalog-key','require_spawn_root':True}
             if configurable:
                 expected.update(role='Review',tools={'mcp':['cua-driver'],'browser':{}})
-            assert calls == ['/telemetry/spawn-catalog',('/api/spawn',expected)]
+            scope = '/api/fs/dirs?mode=scope&path=%2Fworkspace'
+            assert calls == ['/telemetry/spawn-catalog', scope, scope, scope, ('/api/spawn',expected)]
             query = '/view/spawn/status?receipt=' + RECEIPT
             assert request(port,'GET',query) == (200,{'state':'ready','name':'FixtureCurie'})
             assert calls[-1] == '/api/spawn-status?name=FixtureCurie'
@@ -125,7 +134,7 @@ def test_mobile_launch_reuses_catalog_and_dashboard_and_checks_receipt_once(api)
             entitlement.enabled = False
             assert request(port,'GET','/view/spawn')[0] == 404
             assert request(port,'POST','/view/spawn',value)[0] == 404
-            assert len(calls) == 3
+            assert len(calls) == 6
 
 
 def test_read_only_relay_denies_spawn_before_upstream():
@@ -438,3 +447,11 @@ def test_mobile_failure_text_never_carries_launcher_values(asynchronous, structu
     flat = json.dumps(result)
     for fragment in ('fixture-user', 'private-folder', 'key.pem', 'fixture-short', 'fixture-value', 'Bearer'):
         assert fragment not in flat
+
+
+def test_catalog_carries_the_ego_unavailable_reason():
+    source = {**local_catalog(), 'browser': {'ego': {'state': 'platform_unsupported',
+                                                      'reason': 'ego lite is waiting for its Linux build; WSL children cannot use it yet.'}}}
+    store = MobileSpawn(lambda: source, lambda _: {'ok': True}, lambda _: {})
+    catalog = store.catalog('a' * 32, configurable=True)
+    assert catalog['browser_ego_reason'].startswith('ego lite is waiting')

@@ -107,6 +107,8 @@ CLAUDE_MODELS_SETTING="${AGENTSTACK_CLAUDE_MODELS:-}"
 CODEX_MODELS_SETTING="${AGENTSTACK_CODEX_MODELS:-}"
 CODEX_DEFAULT_MODEL_SETTING="${AGENTSTACK_CODEX_DEFAULT_MODEL:-}"
 CODEX_DEFAULT_EFFORT_SETTING="${AGENTSTACK_CODEX_DEFAULT_EFFORT:-}"
+GEMINI_MODEL_SETTING="${AGENTSTACK_GEMINI_MODEL:-}"
+GEMINI_EFFORT_SETTING="${AGENTSTACK_GEMINI_EFFORT:-}"
 PYTHON_BIN="${AGENTSTACK_PYTHON:-}"
 WITH_MOBILE_PUSH=false
 PYTHON_CHOICE="${AGENTSTACK_PYTHON:-}"
@@ -916,6 +918,8 @@ resolve_setting CLAUDE_MODELS_SETTING AGENTSTACK_CLAUDE_MODELS
 resolve_setting CODEX_MODELS_SETTING AGENTSTACK_CODEX_MODELS
 resolve_setting CODEX_DEFAULT_MODEL_SETTING AGENTSTACK_CODEX_DEFAULT_MODEL
 resolve_setting CODEX_DEFAULT_EFFORT_SETTING AGENTSTACK_CODEX_DEFAULT_EFFORT
+resolve_setting GEMINI_MODEL_SETTING AGENTSTACK_GEMINI_MODEL
+resolve_setting GEMINI_EFFORT_SETTING AGENTSTACK_GEMINI_EFFORT
 
 # Pass the new settings as data, never interpolate them into Python source.
 export AGENTSTACK_CLAUDE_MODELS="$CLAUDE_MODELS_SETTING"
@@ -1456,6 +1460,19 @@ preflight_codex_defaults() {
   esac
 }
 
+preflight_gemini_defaults() {
+  local model="${GEMINI_MODEL_SETTING:-}" effort="${GEMINI_EFFORT_SETTING:-}"
+  if [[ -n "$model" ]]; then
+    [[ ${#model} -le 128 && "$model" =~ ^gemini-[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || preflight_error "invalid AGENTSTACK_GEMINI_MODEL"
+  fi
+  # This shared default also reaches agent-start-gemini. The preregistered
+  # adapter can still receive xhigh explicitly for a compatible model.
+  case "$effort" in
+    ""|low|medium|high) ;;
+    *) preflight_error "invalid AGENTSTACK_GEMINI_EFFORT for the shared Gemini CLI default (expected low, medium, high, or empty). Set AGENTSTACK_GEMINI_EFFORT= when rerunning the installer to clear only this setting, or use --reset-settings to clear saved defaults." ;;
+  esac
+}
+
 normalize_path() {
   "$PYTHON_BIN" - "$1" <<'PY'
 import pathlib
@@ -1765,6 +1782,7 @@ run_preflight() {
   preflight_python
   preflight_required_commands
   preflight_codex_defaults
+  preflight_gemini_defaults
   preflight_target_writable
   preflight_agent_mail_port
   preflight_finish
@@ -2939,6 +2957,13 @@ install_payload() {
     done
     cp "$REPO_ROOT/bin/agentstack-runtime-client" "$BIN_DIR/agentstack-runtime-client"
     cp "$REPO_ROOT/bin/agentstack-protected-roots" "$BIN_DIR/agentstack-protected-roots"
+    cp "$REPO_ROOT/bin/agentstack-scope-migrate" "$BIN_DIR/agentstack-scope-migrate"
+    cp "$REPO_ROOT/bin/lib/scope_migrate.py" "$BIN_DIR/lib/scope_migrate.py"
+    mkdir -p "$BIN_DIR/lib/scope_namespace"
+    cp "$REPO_ROOT/bin/lib/scope_namespace/__init__.py" "$BIN_DIR/lib/scope_namespace/__init__.py"
+    cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/namespace_plan.py" "$BIN_DIR/lib/scope_namespace/namespace_plan.py"
+    cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/utils.py" "$BIN_DIR/lib/scope_namespace/utils.py"
+    chmod +x "$BIN_DIR/agentstack-scope-migrate"
     cp "$REPO_ROOT/bin/lib/agentstack-scientists.sh" "$BIN_DIR/lib/agentstack-scientists.sh"
     rm -f "$BIN_DIR/lib/agentstack-managed-block.sh"
     cp "$REPO_ROOT/bin/agent-start" "$BIN_DIR/agent-start"
@@ -3261,6 +3286,8 @@ write_env_file() {
   AGENTSTACK_INSTALL_FRESH_ENV="$fresh_env" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
+  AGENTSTACK_INSTALL_GEMINI_MODEL="${GEMINI_MODEL_SETTING:-}" \
+  AGENTSTACK_INSTALL_GEMINI_EFFORT="${GEMINI_EFFORT_SETTING:-}" \
   AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
   "$PYTHON_BIN" - "$ENV_FILE" <<PY
 import os
@@ -3310,6 +3337,8 @@ values = {
     "AGENTSTACK_CODEX_MODELS": "$CODEX_MODELS_SETTING",
     "AGENTSTACK_CODEX_DEFAULT_MODEL": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL"],
     "AGENTSTACK_CODEX_DEFAULT_EFFORT": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT"],
+    "AGENTSTACK_GEMINI_MODEL": os.environ["AGENTSTACK_INSTALL_GEMINI_MODEL"],
+    "AGENTSTACK_GEMINI_EFFORT": os.environ["AGENTSTACK_INSTALL_GEMINI_EFFORT"],
     "AGENTSTACK_DSH_NODE": "$DSH_NODE",
     "AGENTSTACK_MANAGED_SPAWN_CONFIG": "$MANAGED_SPAWN_CONFIG_SETTING",
     "AGENTSTACK_HOOKS_DIR": "$HOOKS_DIR",
@@ -5468,6 +5497,8 @@ write_manifest() {
   AGENTSTACK_INSTALL_DASHBOARD_PYTHON="$PYTHON_BIN" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
+  AGENTSTACK_INSTALL_GEMINI_MODEL="${GEMINI_MODEL_SETTING:-}" \
+  AGENTSTACK_INSTALL_GEMINI_EFFORT="${GEMINI_EFFORT_SETTING:-}" \
   AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
   "$PYTHON_BIN" - "$tmp" "$service_kind" "$service_path" \
     "$mail_service_kind" "$mail_service_path" "$AGENT_MAIL_NAME_CAPABILITY_JSON" \
@@ -5657,6 +5688,8 @@ manifest = {
         "AGENTSTACK_CODEX_MODELS": "$CODEX_MODELS_SETTING",
     "AGENTSTACK_CODEX_DEFAULT_MODEL": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL"],
     "AGENTSTACK_CODEX_DEFAULT_EFFORT": os.environ["AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT"],
+    "AGENTSTACK_GEMINI_MODEL": os.environ["AGENTSTACK_INSTALL_GEMINI_MODEL"],
+    "AGENTSTACK_GEMINI_EFFORT": os.environ["AGENTSTACK_INSTALL_GEMINI_EFFORT"],
         "AGENTSTACK_DSH_NODE": "$DSH_NODE",
         "AGENTSTACK_MANAGED_SPAWN_CONFIG": "$MANAGED_SPAWN_CONFIG_SETTING",
         "AGENTSTACK_MAIL_LAUNCHD_LABEL": "$MAIL_LAUNCHD_LABEL_SETTING",
@@ -5853,6 +5886,7 @@ PY
   if ! check_agent_mail_provisioning_dependencies; then
     exit 1
   fi
+  report_scope_migration_plan
   # detect_service_kind knows which manager to try, not whether it will work:
   # the bootstrap below is the capability probe. Say "planned" so a dry-run,
   # which never reaches that probe, cannot be read as a promise.
@@ -5961,6 +5995,29 @@ print_mail_stale_notice() {
   "$PYTHON_BIN" "$SCRIPT_DIR/lib/mail_update_notice.py" stale --running "$from" --to "$to" \
     --repo "$REPO_ROOT" --mcp-url "$MCP_URL" || true
   echo
+}
+
+# PR5a: a dry run prints the read-only project -> instance migration plan.
+# Nothing is enabled here; a blocked plan is reported and the dry run still
+# exits 0 so this preview cannot become the gate before PR5c wires it.
+report_scope_migration_plan() {
+  [[ "$DRY_RUN" == true ]] || return 0
+  [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]] || return 0
+  [[ "$TIER" != tier0 ]] || return 0
+  local args=(plan --home "$INSTALL_DIR" --mail-mode "$MAIL_UPDATE_MODE")
+  if [[ -n "$MAIL_UPDATE_MODE_EXPLICIT" && "$MAIL_UPDATE_MODE" == keep ]]; then
+    args+=(--keep-explicit)
+  fi
+  [[ -z "${MAIL_DB:-}" ]] || args+=(--mail-db "$MAIL_DB")
+  [[ -z "${MCP_URL:-}" ]] || args+=(--fresh-mcp-url "$MCP_URL")
+  say ""
+  say "Scope migration preflight (read-only):"
+  local rc=0
+  "$PYTHON_BIN" "$REPO_ROOT/bin/lib/scope_migrate.py" "${args[@]}" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    say "scope-migration: plan is not ready (exit $rc); this dry run still changed nothing."
+  fi
+  return 0
 }
 
 # The last line about ORRERY Mail, for setup.sh/update.sh to read instead of

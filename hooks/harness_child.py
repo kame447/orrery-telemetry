@@ -271,7 +271,12 @@ def personal_skill_home(program):
     if not home.is_absolute():
         return None, 'claude_config_dir_unresolved'
     if not (home / 'skills').is_dir():
-        return None, None
+        # dsh falls back to ~/.agents/skills when no Claude config exists.
+        fallback = Path.home() / '.agents'
+        if (fallback / 'skills').is_dir():
+            home = fallback
+        else:
+            return None, None
     problem = _unreadable_skill_entry(home / 'skills')
     return (None, 'unreadable_skill: ' + problem) if problem else (str(home), None)
 
@@ -436,8 +441,15 @@ def prepare(args):
         native_connections.require_workspace(native_connections.read_manifest(args.manifest), args.backend, args.cwd)
     if sys.platform == 'linux':
         ref = runner.get('credential_ref')
-        if ref is not None and llm_secret_reader.ref_is_locked(ref):
-            raise ValueError('credential_keyring_locked')
+        if ref is not None:
+            item_state = llm_secret_reader.ref_state(ref)
+            if item_state == 'locked':
+                raise ValueError('credential_keyring_locked')
+            if item_state == 'missing':
+                # Only a missing item needs a save destination; an item already
+                # saved is readable even when ReadAlias is '/'.
+                llm_secret_reader.warn_default_collection(ref, item_state=item_state)
+                raise ValueError('credential_item_missing')
     state_dir = child_file.parent / (args.agent_name + '.harness') / args.generation
     state_dir.mkdir(parents=True, mode=0o700)
     os.chmod(state_dir, 0o700)
@@ -495,6 +507,8 @@ def dynamic_prelaunch(source):
                                source['model'], source.get('effort'))
             model = opencode_go_models.require_model(spec, source['model'], source['program'])
             source['server_context'] = {'n_ctx': model['context']}
+            if model.get('output') is not None:
+                source['server_output'] = model['output']
             source['server_input_modalities'] = ['text', 'image'] if model['vision'] else ['text']
             return runner
     if 'url_index' in source:

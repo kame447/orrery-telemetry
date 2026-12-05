@@ -37,6 +37,9 @@ let pair=null,pairController=null,pairGeneration=0,detailController=null,detailG
 const minutesAt=position=>Math.max(15,Math.min(43200,Math.round(Math.exp(Math.log(15)+position/1000*Math.log(43200/15))/15)*15));
 const duration=seconds=>seconds===null?'All history':seconds<3600?'Last '+Math.round(seconds/60)+' min':seconds<=86400?'Last '+(seconds/3600).toLocaleString('en-GB',{maximumFractionDigits:2})+'h':'Last '+(seconds/86400).toLocaleString('en-GB',{maximumFractionDigits:2})+'d';
 window.OrreryMobileWindow={duration};
+/* One explicit roster re-read after a stop, so the send/stop button follows the
+   turn instead of waiting up to a full snapshot interval. */
+window.OrreryMobileAgents={refresh:()=>{clearTimeout(timer);return poll();}};
 const network=new window.OrreryMobileNetwork(null,(a,b)=>openPair(a,b),openGraphAgent);
 window.OrreryMobileGraph={
  agents:()=>snapshot?.agents||[],
@@ -381,6 +384,7 @@ function render(data){
  if(snapshot?.timeline.scope&&snapshot.timeline.scope!==data.timeline.scope){clearDetail();clearPair();resetMail();}
  snapshot=data;receivedAt=performance.now();
  window.OrreryMobileTerminal?.restore?.();
+ window.OrreryMobileTerminal?.refreshAgent?.();
  // The displayed roster is the projection's graph.nodes + agents union.
  // Mail success cannot establish an empty roster or agent status counts.
  const rosterSources=[data.sources.agents,data.sources.graph],mail=data.sources.mail;
@@ -445,6 +449,14 @@ function markStale(message){
   for(const source of Object.values(retained.sources)){
    if(source.status!=='unavailable')source.status='stale';
    if(source.age_seconds!==null)source.age_seconds+=elapsed;
+  }
+  // The relay keeps measurement times private, so a retained snapshot cannot
+  // establish whether its decode readings are still fresh.
+  for(const agent of retained.agents){
+   delete agent.decode_tps;
+   delete agent.decode_avg_tps;
+   delete agent.decode_active;
+   delete agent.decode_estimated;
   }
   render(retained);
  }
@@ -786,6 +798,13 @@ const ref=value=>value&&/^[a-f0-9]{32}$/.test(value.mail_instance_id)&&Number.is
 const rowRef=row=>ref({mail_instance_id:row.dataset.mailInstanceId,mail_agent_id:Number(row.dataset.mailAgentId)});
 const sameTarget=value=>!fresh()||!!ref(value)&&!!selector&&value.mail_instance_id===selector.mail_instance_id&&value.mail_agent_id===selector.mail_agent_id;
 let generation=0,previewController=null,operationController=null,pollTimer=0,expiryTimer=0,receiptTimer=0,failures=0,prepared=null,receipt=null,previousFocus=null,afterClose=null;
+let keyBusy='',keyOperation=0,stopBusy=false;
+/* The same roster signal the cockpit uses: a verified, fresh observation of a
+   running turn. A stale snapshot never turns the send button into a stop. */
+function agentWorking(){
+ const a=window.OrreryMobileAgent?.forName(name);
+ return !!a&&a.running===true&&a.state==='work'&&!a.stale;
+}
 let replyReference=null,preparedReference=null;
 const referenceTarget=()=>target?JSON.stringify([name,target.epoch,target.choice,target.revision,selector?.mail_instance_id,selector?.mail_agent_id]):'';
 const referenceCurrent=value=>!value||value.target===referenceTarget()&&value.value.isCurrent();
@@ -807,7 +826,7 @@ function addReference(value,beforeFocus){
 function refreshReference(){
  if(replyReference&&phase==='review'&&!referenceCurrent(preparedReference)){cancelIntent();phase='editing';message='';render();return;}
  q('#terminal-input-error')?.refresh?.();
- const review=q('#terminal-review');if(review&&replyReference)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid();
+ const review=q('#terminal-review');if(review&&replyReference)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;
 }
 const MAX_ATTACHMENTS=10;
 const imageTypes=['image/jpeg','image/png','image/webp'], imageExtensions=['jpg','jpeg','png','webp'];
@@ -874,8 +893,8 @@ function cancelIntent(){
  // Best effort cancellation never retries commit, and keeps no text or preview.
  request('cancel',{epoch:old.epoch,intent:old.intent},controller,2000).catch(()=>{});
 }
-function stop(){clearTimeout(pollTimer);pollTimer=0;previewController?.abort();previewController=null;operationController?.abort();operationController=null;attachmentController?.abort();attachmentController=null;attachmentProbeController?.abort();attachmentProbeController=null;attachmentAccess={image:false,file:false};attachmentProbe='';pendingAttachmentSelection=null;clearAttachments();paused=false;checkingView=false;generation++;}
-function clear(){sessionControls?.close(true);window.OrreryMobilePush?.close();sendFeedback?.reset();replyReference=preparedReference=null;inputObserver?.disconnect();inputObserver=null;readerSwipe=null;composer=false;stop();cancelIntent();conversation()?.unmount();tab='terminal';name='';selector=null;choices=[];choice=null;target=null;text='';output='';preview=null;previewOK=false;message='';phase='loading';failures=0;closeDetailAtRest=null;closeAnyOpenDetail();sheet.replaceChildren();}
+function stop(){keyOperation++;keyBusy='';clearTimeout(pollTimer);pollTimer=0;previewController?.abort();previewController=null;operationController?.abort();operationController=null;attachmentController?.abort();attachmentController=null;attachmentProbeController?.abort();attachmentProbeController=null;attachmentAccess={image:false,file:false};attachmentProbe='';pendingAttachmentSelection=null;clearAttachments();paused=false;checkingView=false;generation++;}
+function clear(){keyOperation++;keyBusy='';sessionControls?.close(true);window.OrreryMobilePush?.close();sendFeedback?.reset();replyReference=preparedReference=null;inputObserver?.disconnect();inputObserver=null;readerSwipe=null;composer=false;stop();cancelIntent();conversation()?.unmount();tab='terminal';name='';selector=null;choices=[];choice=null;target=null;text='';output='';preview=null;previewOK=false;message='';phase='loading';failures=0;closeDetailAtRest=null;closeAnyOpenDetail();sheet.replaceChildren();}
 function close(fromBack=false,keepView=false){
  if(pane&&fromBack!==true){pane.close();return;}
  if(!keepView){restoreView=null;forgetView();}
@@ -1057,7 +1076,7 @@ function refreshOutput(){
  const terminalState=q('.reader-terminal-state');if(terminalState)terminalState.textContent=delayed?'Preview delayed':previewOK?(pending?'New output · paused':reading?'Reading earlier output':''):'';
  const terminalMeta=q('.reader-terminal-meta');if(terminalMeta)terminalMeta.textContent=limits?'Latest '+(limits.max_lines||120)+' lines · up to '+((limits.max_bytes||12288)/1024)+' KiB'+(delayed?'':' · every 3s')+(shown?' · '+age.textContent:''):'Waiting for a verified terminal snapshot.';
  const dot=q('.reader-state');if(tab==='terminal'&&dot){dot.dataset.state=previewOK&&!delayed?'work':'unknown';dot.title=delayed?'Terminal preview delayed':previewOK?'Terminal updating every 3s':'Waiting for terminal preview';dot.setAttribute('aria-label',dot.title);}
- const review=q('#terminal-review');if(review)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid();
+ const review=q('#terminal-review');if(review)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;
  refreshQuestion();
  const confirm=q('.terminal-confirm');if(confirm)confirm.disabled=!previewOK;
  refreshReference();
@@ -1074,6 +1093,8 @@ function refreshOutput(){
    pre._scrollView={...view,width,height,clamped};
   }
  }
+ refreshKeys();
+ q('.reader-input-bar')?.refreshPrimary?.();
 }
 function schedulePoll(reconnect=false){
  clearTimeout(pollTimer);
@@ -1173,8 +1194,39 @@ const inputValid=()=>preview?.question
  :validText(draftText())&&validText(inputText())&&referenceCurrent(replyReference);
 
 let questionSelection={token:null,choices:new Set()};
+let approvalTell=false;
+function refreshApproval(host,approval){
+ const signature=JSON.stringify([approval.state,approval.token,approval.message,phase]);
+ if(host.dataset.approval===signature)return;
+ delete host.dataset.question;
+ host.dataset.approval=signature;host.classList.add('reader-question-approval');host.replaceChildren();host.hidden=!canReview();
+ if(host.hidden)return;
+ host.append(make('strong','',approval.state==='terminal'?'Approval needs terminal review':'Approval needed'));
+ if(approval.title)host.append(make('p','reader-question-prompt',approval.title));
+ if(approval.reason)host.append(make('p','reader-approval-reason',approval.reason));
+ if(approval.state==='terminal'){
+  const detail=(approval.message||'').replace(/^Approval needs terminal review\s*[—-]?\s*/,'');
+  if(detail)host.append(make('p','reader-approval-message',detail));
+  if(tab!=='terminal'){
+   const open=action('Open terminal','reader-approval-terminal',()=>{if(enabled)switchTab('terminal');});
+   open.disabled=!enabled;host.append(open);
+  }
+  return;
+ }
+ if(approval.body)host.append(make('pre','reader-approval-command',approval.body));
+ const blocked=!!replyReference||attachments.length;
+ if(blocked)host.append(make('p','reader-approval-message','Remove the reference or attachments to answer here.'));
+ const choices=make('div','reader-question-choices');
+ for(const choice of approval.choices){
+  const button=action(choice.label,'reader-question-choice',()=>{approvalTell=Boolean(choice.tell||choice.other);reviewInput(choice.id,true);});
+  button.dataset.choice=choice.id;button.disabled=blocked;choices.append(button);
+ }
+ host.append(choices);
+}
 function refreshQuestion(){
  const host=q('.reader-question');if(!host)return;
+ if(previewOK&&preview?.approval){refreshApproval(host,preview.approval);return;}
+ host.dataset.approval='';host.classList.remove('reader-question-approval');
  const question=previewOK?preview?.question:null;
  if(question?.token!==questionSelection.token){
   questionSelection={token:question?.token,choices:new Set((question?.choices||[]).filter(item=>item.checked).map(item=>item.id))};
@@ -1346,11 +1398,13 @@ async function uploadAttachments(files,source){
   }
  }finally{if(g===generation&&attachmentController===controller){attachmentController=null;render();}}
 }
-async function reviewInput(option){
- const question=preview?.question;
+async function reviewInput(option,fromApproval=false){
+ if(preview?.approval&&!fromApproval)return;
+ if(preview?.approval?.state==='terminal')return;
+ const question=preview?.question||preview?.approval;
  const requested=Array.isArray(option)?option:[option];
  const selected=question?.choices.filter(item=>requested.includes(item.id)&&!item.other)||[];
- if(!canReview()||attachmentController||!target||!choice||!previewOK||(!selected.length&&!inputValid()))return;
+ if(!canReview()||attachmentController||!target||!choice||!previewOK||(!selected.length&&!question?.choices?.some(item=>item.other)&&!inputValid()))return;
  if(question&&(attachments.length||replyReference))return;
  const other=otherChoice(question);
  let chosen=selected.length?(question.multiple?selected.map(item=>item.id):selected[0].id):other;
@@ -1359,7 +1413,7 @@ async function reviewInput(option){
  if(phase==='refused'){cancelIntent();sendFeedback?.reset();}
  composer=false;
  clearTimeout(pollTimer);previewController?.abort();previewController=null;
- const g=generation,t=target,draft=question?(selected.length?selected.map(item=>item.label).join(' · '):text):inputText(),reference=replyReference,controller=new AbortController();operationController=controller;phase='preparing';render();
+ const g=generation,t=target,draft=question?(selected.length?selected.map(item=>item.label).join(' · '):preview?.approval?(question.choices.find(item=>item.id===option)?.label||''):text):inputText(),reference=replyReference,controller=new AbortController();operationController=controller;phase='preparing';render();
  let reconnect=false;
  try{
   const data=await request('prepare',{epoch:capability.epoch,choice:t.choice,revision:t.revision,text:draft,
@@ -1381,7 +1435,8 @@ async function send(){
  const display={text:inputText(text.replace(/[\r\n]+$/u,''),draftText()),attachments:attachments.map(({kind,label,file})=>({kind,label,file}))};
  const draft={text,reference:replyReference,attachments:attachments.map(({url,...attachment})=>attachment)};
  const p={epoch:prepared.epoch,intent:prepared.intent,confirmation:prepared.confirmation,target:prepared.target,
-  text:prepared.text,origin,at:Date.now(),display,draft,pending:null,question:prepared.question};
+  text:prepared.text,origin,at:Date.now(),display,draft,pending:null,question:prepared.question,
+  approvalTell:approvalTell&&Boolean(prepared.question)};
  prepared=null;preparedReference=replyReference=null;receipt=p;text='';clearAttachments();clearTimeout(expiryTimer);clearTimeout(pollTimer);previewController?.abort();previewController=null;
  const g=generation,controller=new AbortController();operationController=controller;phase='sending';message='';render();
  if(history&&tab==='conversation'&&!p.question)p.pending=conversation()?.beginPending(p.text,origin,p.display);
@@ -1396,12 +1451,14 @@ async function send(){
 }
 function showSendReceipt(p){
  const accepted=phase==='accepted';
- if(accepted&&history){tab='conversation';composer=false;}
+ if(accepted&&p.approvalTell){approvalTell=false;tab='terminal';composer=true;document.activeElement?.blur?.();}
+ else if(accepted&&history){tab='conversation';composer=false;}
  if(phase==='refused'&&p.draft){
   text=p.draft.text;replyReference=p.draft.reference;
   attachments=p.draft.attachments.map(attachment=>({...attachment,url:attachment.kind==='image'?URL.createObjectURL(attachment.file):null}));
  }
  render();
+ if(accepted&&p.approvalTell)setTimeout(()=>q('#terminal-text')?.focus({preventScroll:true}),0);
  if(history){
   const reader=conversation();
   // The verified record remains authoritative. The local copy only shows
@@ -1495,10 +1552,65 @@ function dismissLayer(){
 function changePane(){if(busy()||phase==='unknown')return;window.OrreryMobileComposer?.fold();composer=false;tab='terminal';return list();}
 function paneButton(label,cls=''){const b=action(label,'terminal-pane-button '+cls,changePane);b.disabled=busy()||phase==='unknown';return b;}
 let closeDetailAtRest=null;
-// The scrubber is a picture until the effort-change path exists: nothing here
-// listens yet, and the track is inert for pointers. The day the path lands,
-// this function is the only place that needs a body.
-function scrubberInput(_track){return null;}
+/* A scrubber the reader can drag or step with the keyboard. The value is sent
+   once, on release (pointerup/Enter), never on every intermediate stop. */
+function scrubberInput(track, {levels, index, onChange, onCommit}) {
+ if (!Array.isArray(levels) || levels.length < 2) return null;
+ const count = levels.length;
+ let current = Number.isInteger(index) && index >= 0 && index < count ? index : null;
+ const fill = track.querySelector('.reader-scrubber-fill');
+ const thumb = track.querySelector('.reader-scrubber-thumb');
+ const word = track.parentElement?.querySelector('.reader-detail-word') || null;
+ const paint = () => {
+  const position = current === null ? 0 : current / (count - 1) * 100;
+  track.style.setProperty('--scrubber-pos', position + '%');
+  if (fill) fill.style.width = (current === null ? 0 : position) + '%';
+  if (thumb) thumb.classList.toggle('is-off', current === null);
+  track.setAttribute('aria-valuemin', '1');
+  track.setAttribute('aria-valuemax', String(count));
+  track.setAttribute('aria-valuetext', current === null ? 'Not set' : levels[current]);
+  if (current === null) track.removeAttribute('aria-valuenow');
+  else track.setAttribute('aria-valuenow', String(current + 1));
+  if (word) word.textContent = current === null ? '' : levels[current];
+  if (onChange) onChange(current === null ? null : levels[current]);
+ };
+ const choose = clientX => {
+  const box = track.getBoundingClientRect();
+  if (!box.width) return;
+  const ratio = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
+  current = Math.round(ratio * (count - 1));
+  paint();
+ };
+ const commit = () => { if (current !== null && onCommit) onCommit(levels[current]); };
+ track.tabIndex = 0;
+ track.removeAttribute('aria-disabled');
+ track.addEventListener('pointerdown', event => {
+  if (event.button !== 0) return;
+  track.setPointerCapture?.(event.pointerId);
+  choose(event.clientX);
+  event.preventDefault();
+ });
+ track.addEventListener('pointermove', event => {
+  if (track.hasPointerCapture?.(event.pointerId)) choose(event.clientX);
+ });
+ track.addEventListener('pointerup', event => {
+  if (track.hasPointerCapture?.(event.pointerId)) track.releasePointerCapture(event.pointerId);
+  commit();
+ });
+ track.addEventListener('keydown', event => {
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+   event.preventDefault();
+   const next = (current === null ? 0 : current) + (event.key === 'ArrowRight' ? 1 : -1);
+   current = Math.min(count - 1, Math.max(0, next));
+   paint();
+  } else if (event.key === 'Enter' || event.key === ' ') {
+   event.preventDefault();
+   commit();
+  }
+ });
+ paint();
+ return {setValue:value => {current = levels.indexOf(value); paint();}};
+}
 // The sheet's outside tap is wired once, at load. The bar is rebuilt on every
 // render, so a listener added per bar would stack up and the oldest would close
 // a detail that is no longer on screen.
@@ -1535,6 +1647,31 @@ function wireRuntime(runtime,detail,toast){
   const r=make('div','reader-detail-row');r.setAttribute('role','group');
   r.setAttribute('aria-label',label);r.title=label;r.append(icon(id),body);return r;
  };
+ const applyEffort=async(value,track)=>{
+  try{
+   if(!capability?.epoch)throw new Error('unavailable');
+   const view=await request('session',{epoch:capability.epoch,action:'view',name},new AbortController(),8000);
+   if(!view?.ticket)throw new Error('unavailable');
+   const result=await request('session',{epoch:capability.epoch,action:'effort',
+     ticket:view.ticket,value},new AbortController(),8000);
+   if(result?.ok!==true)throw new Error(result?.error||'unavailable');
+   const word=track.parentElement?.querySelector('.reader-detail-word');
+   if(word)word.textContent=value??'default';
+  }catch(error){
+   toast.classList.add('on');toast.textContent='Effort was not changed. Try again.';
+   const agentRow=agent()||{};
+   const values=Array.isArray(agentRow.efforts)?agentRow.efforts:[];
+   const at=values.indexOf(typeof agentRow.effort==='string'?agentRow.effort:'');
+   if(track&&at>=0){
+    track.style.setProperty('--scrubber-pos',(at/(values.length-1)*100)+'%');
+    track.querySelector('.reader-scrubber-fill').style.width=(at/(values.length-1)*100)+'%';
+    track.setAttribute('aria-valuenow',String(at+1));
+    track.setAttribute('aria-valuetext',values[at]);
+    const word=track.parentElement?.querySelector('.reader-detail-word');
+    if(word)word.textContent=values[at];
+   }
+  }
+ };
  const effortRow=agentRow=>{
   const effort=value(agentRow.effort);
   const count=Number.isInteger(agentRow.effort_count)&&agentRow.effort_count>1?agentRow.effort_count:null;
@@ -1545,25 +1682,37 @@ function wireRuntime(runtime,detail,toast){
   // same track/fill/capsule shape, its 150ms cubic-bezier and 250ms spring.
   const track=make('span','reader-scrubber');
   track.setAttribute('role','slider');track.setAttribute('aria-label','Effort');
-  track.setAttribute('aria-disabled','true');
-  if(count){
-   const position=index===null?0:index/(count-1)*100;
-   track.setAttribute('aria-valuemin','1');track.setAttribute('aria-valuemax',String(count));
-   track.setAttribute('aria-valuetext',effort);
-   if(index!==null)track.setAttribute('aria-valuenow',String(index+1));
-   track.style.setProperty('--scrubber-pos',position+'%');
-   const fill=make('span','reader-scrubber-fill');
-   fill.style.width=(index===null?0:position)+'%';
+  // Claude / Codex publish only a count; draw their detents from it.
+  const levels=Array.isArray(agentRow.efforts)&&agentRow.efforts.length?agentRow.efforts:
+    (count?Array.from({length:count},(_,i)=>String(i)):[]);
+  if(count&&levels.length>1){
+   track.setAttribute('aria-valuemin','1');track.setAttribute('aria-valuemax',String(levels.length));
    const ticks=make('span','reader-scrubber-ticks');
-   for(let i=1;i<count;i++){const tick=make('i');tick.style.left=((i-0.5)/(count-1)*100)+'%';ticks.append(tick);}
+   for(let i=1;i<levels.length;i++){const tick=make('i');tick.style.left=((i-0.5)/(levels.length-1)*100)+'%';ticks.append(tick);}
+   const fill=make('span','reader-scrubber-fill');
    const thumb=make('span','reader-scrubber-thumb');
-   if(index===null)thumb.classList.add('is-off');
    track.append(fill,ticks,thumb);
-   scrubberInput(track);
+   box.append(track,make('span','reader-detail-word',effort));
+   const live=agentRow.effort_live===true;
+   if(live){
+    scrubberInput(track,{levels,index,onCommit:value=>applyEffort(value,track)});
+   }else{
+    track.setAttribute('aria-disabled','true');
+    track.title='This harness uses its launch effort only.';
+    if(index!==null){
+      track.setAttribute('aria-valuenow',String(index+1));
+      track.setAttribute('aria-valuetext',effort);
+    }
+    const position=index===null?0:index/(levels.length-1)*100;
+    track.style.setProperty('--scrubber-pos',position+'%');
+    fill.style.width=position+'%';
+    if(index===null)thumb.classList.add('is-off');
+   }
   }else{
    track.classList.add('is-empty');
+   box.append(track,make('span','reader-detail-word',effort));
+   return box;
   }
-  box.append(track,make('span','reader-detail-word',effort));
   return box;
  };
  const contextRow=agentRow=>{
@@ -1577,6 +1726,23 @@ function wireRuntime(runtime,detail,toast){
   const fill=make('i');fill.style.width=used+'%';meter.append(fill);
   const box=make('span','reader-detail-context');box.append(meter,make('b','',used+'% used'));
   return box;
+ };
+ const decodeRow=agentRow=>{
+  const tps=agentRow.running===true&&typeof agentRow.decode_tps==='number'&&Number.isFinite(agentRow.decode_tps)&&agentRow.decode_tps>0?agentRow.decode_tps:null;
+  if(tps===null)return null;
+  const average=typeof agentRow.decode_avg_tps==='number'&&Number.isFinite(agentRow.decode_avg_tps)&&agentRow.decode_avg_tps>0?Math.round(agentRow.decode_avg_tps):null;
+  const body=make('span','reader-detail-value','~'+Math.round(tps)+' tok/s'+(average===null?'':' · avg '+average));
+  if(agentRow.decode_active!==true)body.classList.add('dim');
+  return row('working','Decode',body);
+ };
+ const refreshDecode=agentRow=>{
+  if(!detail.hasAttribute('data-open'))return;
+  const rows=detail.querySelector('.reader-detail-rows');
+  const current=rows.querySelector('[aria-label="Decode"]');
+  const next=agentRow?decodeRow(agentRow):null;
+  if(current?.isEqualNode(next))return;
+  current?.remove();
+  if(next)rows.insertBefore(next,rows.querySelector('[aria-label="Computer use"]'));
  };
  const permissionRow=(label,iconId,current,reason)=>{
   const waiting=busy()||phase==='review'||phase==='unknown';
@@ -1634,6 +1800,7 @@ function wireRuntime(runtime,detail,toast){
   if(harness)rows.append(row('terminal','Harness',make('span','reader-detail-value',harness)));
   if(value(agentRow.effort)||Number.isInteger(agentRow.effort_step))rows.append(row('tune','Effort',effortRow(agentRow)));
   const context=contextRow(agentRow);if(context)rows.append(row('activity','Context',context));
+  const decode=decodeRow(agentRow);if(decode)rows.append(decode);
   if(agentRow.running===true||agentRow.computer_use_reason||agentRow.browser_use_reason){
    const computer=Object.hasOwn({off:1,view:1,control:1},agentRow.computer_use)?agentRow.computer_use:null;
    rows.append(permissionRow('Computer use','launch-computer',
@@ -1658,12 +1825,13 @@ function wireRuntime(runtime,detail,toast){
   if(!detail.hasAttribute('data-open'))return;
   const a=currentDetailAgent();
   if(!a||identityKey(a)!==detailIdentity){
+   refreshDecode(null);
    const focused=detail.contains(document.activeElement);
    closeDetail();
    if(focused)sheet.focus({preventScroll:true});
    return;
   }
-  if(fingerprint(a)===detailSignature)return;
+  if(fingerprint(a)===detailSignature){refreshDecode(a);return;}
   const focused=detail.contains(document.activeElement);
   build(a);
   if(focused)detail.focus({preventScroll:true});
@@ -1832,6 +2000,62 @@ function attachmentPicker(panel,row,available){
  });
  add.setAttribute('aria-expanded','false');panel.refreshAttachmentPicker();panel.append(sources);row.append(add);
 }
+const KEY_BUTTONS=[['up','Move up'],['down','Move down'],['left','Move left'],['right','Move right'],
+ ['enter','Enter'],['esc','Escape']];
+const KEY_PATHS={up:'M12 19V5M6 11l6-6 6 6',down:'M12 5v14M6 13l6 6 6-6',
+ left:'M19 12H5M11 6l-6 6 6 6',right:'M5 12h14M13 6l6 6-6 6',
+ enter:'M20 5v7a4 4 0 0 1-4 4H5M9 12l-4 4 4 4'};
+function keyIcon(name){
+ const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+ svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');svg.setAttribute('focusable','false');
+ path.setAttribute('d',KEY_PATHS[name]);path.setAttribute('fill','none');path.setAttribute('stroke','currentColor');
+ path.setAttribute('stroke-width','2');path.setAttribute('stroke-linecap','round');path.setAttribute('stroke-linejoin','round');
+ svg.append(path);return svg;
+}
+const keysUsable=()=>previewOK&&!!target&&!!preview?.target?.revision&&!!choice&&!busy()&&!keyBusy&&['editing','accepted','refused'].includes(phase);
+function refreshKeys(){for(const button of sheet.querySelectorAll('.terminal-key'))button.disabled=!keysUsable();}
+function terminalKeys(){
+ if(!enabled)return null;
+ const row=make('div','terminal-keys');row.setAttribute('role','group');row.setAttribute('aria-label','Terminal keys');
+ const usable=keysUsable();
+ for(const [key,label] of KEY_BUTTONS){
+  const text=key==='esc';
+  const button=make('button','terminal-key'+(text?' is-text':''));button.type='button';button.dataset.key=key;
+  if(text)button.textContent='Esc';else button.append(keyIcon(key));
+  button.title=label;button.setAttribute('aria-label',label);button.disabled=!usable;
+  button.onclick=()=>sendKey(key);row.append(button);
+ }
+ return row;
+}
+async function sendKey(key){
+ if(!enabled||!previewOK||!target||!choice||busy()||keyBusy)return;
+ const controller=new AbortController(),g=generation,revision=preview.target.revision,chosen=target.choice,operation=++keyOperation;
+ keyBusy=key;render();
+ try{
+  const value=await request('keys',{epoch:capability.epoch,choice:chosen,revision,key},controller,7000);
+  if(g!==generation||!sheet.open||document.hidden)return;
+  if(value.target?.choice!==chosen||value.target?.revision!==revision||!sameTarget(value.target)||value.key!==key)throw Error('unavailable');
+  message=value.state==='accepted'?'':value.state==='unknown'?'Key result unknown. Check the terminal.':'Key was not sent.';
+ }catch(_){if(g===generation)message='Key was not sent.';}
+ finally{if(keyOperation===operation)keyBusy='';if(g===generation){render();previewController?.abort();previewController=null;clearTimeout(pollTimer);poll(true);}}
+}
+async function interrupt(){
+ // One press is one interrupt. The button is disabled before the request so a
+ // double tap cannot send the Escape twice; the backend verifies the same
+ // pane revision the keys use, never a raw Escape.
+ const chosen=choice;
+ if(!enabled||!previewOK||!target||!chosen||busy()||keyBusy||stopBusy||phase==='review'||!agentWorking())return;
+ const controller=new AbortController(),g=generation,revision=target.revision;
+ stopBusy=true;message='';refreshOutput();
+ try{
+  const value=await request('interrupt',{epoch:capability.epoch,choice:chosen.choice,revision},controller,7000);
+  if(g!==generation||!sheet.open||document.hidden)return;
+  if(value.target?.choice!==chosen.choice||value.target?.revision!==revision||!sameTarget(value.target))throw Error('unavailable');
+  message=value.state==='accepted'?'Interrupted':value.state==='unknown'?'Could not confirm interruption. Check the terminal.':'Interrupt was not sent.';
+  if(value.state==='accepted')window.OrreryMobileAgents?.refresh?.();
+ }catch(_){if(g===generation)message='Interrupt was not sent.';}
+ finally{stopBusy=false;if(g===generation){render();schedulePoll(true);}}
+}
 function readerInputBar(){
  const panel=make('div','reader-composer reader-input-bar'+(phase==='review'?' reader-review':''));panel.setAttribute('role','region');panel.setAttribute('aria-label',phase==='review'?'Review input':'Write input');
  let receiptBox=null;
@@ -1852,6 +2076,7 @@ function readerInputBar(){
  };
  panel.refreshDestination();
  panel.append(destination);
+ const keys=tab==='terminal'?terminalKeys():null;if(keys)panel.append(keys);
  const questionHost=make('section','reader-question');questionHost.hidden=true;questionHost.setAttribute('aria-label','Question');panel.append(questionHost);
  if(replyReference&&phase!=='review'){
   const r=replyReference.value,card=make('section','reader-reference-card');card.setAttribute('aria-label','Reply reference');
@@ -1889,12 +2114,23 @@ function readerInputBar(){
   if(['sending','accepted','unknown','refused'].includes(phase))receiptBox=readerReceipt(panel);
   const available=!!choice&&['editing','accepted','refused'].includes(phase),label=make('label','reader-input-label','Your input');label.htmlFor='terminal-text';
   const row=make('div','reader-input-row'),field=make('textarea','terminal-text');field.id='terminal-text';field.rows=1;field.value=text;field.placeholder=choice?'Write one line…':'Waiting for a verified pane';field.autocomplete='off';field.spellcheck=false;field.disabled=!available;
-  const review=action(phase==='preparing'?'…':'↑','terminal-primary reader-input-send',reviewInput);review.id='terminal-review';review.title='Review input';review.setAttribute('aria-label','Review input');review.disabled=!available||!previewOK||!!attachmentController||!inputValid();
+  const review=action(phase==='preparing'?'…':'↑','terminal-primary reader-input-send',reviewInput);review.id='terminal-review';review.title='Review input';review.setAttribute('aria-label','Review input');review.disabled=!available||!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;
+  // The same 44px primary action becomes Stop while a verified turn runs and
+  // the input is empty. Icon only; the name lives in title and aria-label.
+  const stop=action('','terminal-primary reader-input-send reader-stop',interrupt);stop.id='terminal-stop';stop.title='Stop';stop.setAttribute('aria-label','Stop');stop.hidden=true;
+  const stopSquare=make('span','reader-stop-square');stopSquare.setAttribute('aria-hidden','true');stop.append(stopSquare);
+  const stopping=()=>phase!=='review'&&previewOK&&available&&!busy()&&!stopBusy&&!attachmentController&&
+    !preview?.question&&!preview?.approval&&!inputText().trim()&&!attachments.length&&agentWorking();
+  panel.refreshPrimary=()=>{
+   const value=stopping();review.hidden=value;stop.hidden=!value;
+   stop.disabled=!value||stopBusy;
+  };
   const count=make('span','reader-input-count',new TextEncoder().encode(inputText()).length+' / 4096 bytes');count.hidden=!inputText();
   const error=inputErrorNote();field.setAttribute('aria-describedby','terminal-input-error');
   panel.refreshInput=()=>{
    const value=inputText();count.textContent=new TextEncoder().encode(value).length+' / 4096 bytes';count.hidden=!value;
-   review.disabled=!previewOK||!!attachmentController||!inputValid();refreshReference();layoutInputBar(panel);
+   review.disabled=!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;refreshReference();layoutInputBar(panel);
+   panel.refreshPrimary();
   };
   field.onfocus=()=>{composer=true;};field.onblur=()=>{composer=false;};
   field.oninput=()=>{
@@ -1904,7 +2140,8 @@ function readerInputBar(){
    fitInput(field,!!inputObserver);panel.refreshInput();
   };
   field.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)e.preventDefault();};
-  renderAttachments(panel,true);attachmentPicker(panel,row,available);row.append(field,review);panel.append(label,row,count,error);
+  renderAttachments(panel,true);attachmentPicker(panel,row,available);row.append(field,review,stop);panel.append(label,row,count,error);
+  panel.refreshPrimary();
  }
  sheet.append(panel);
  refreshQuestion();
@@ -1997,12 +2234,13 @@ function render({restoreFocus=true}={}){
  }
  const questionHost=make('section','reader-question');questionHost.hidden=true;questionHost.setAttribute('aria-label','Question');scroll.append(questionHost);
  if(['editing','preparing'].includes(phase)){
+  const keys=terminalKeys();if(keys)scroll.append(keys);
   const label=make('label','terminal-compose-label','Your input');label.htmlFor='terminal-text';const field=make('textarea','terminal-text');field.id='terminal-text';field.rows=2;field.value=text;field.placeholder='Write one line…';field.autocomplete='off';field.spellcheck=false;field.disabled=phase==='preparing';
   const count=make('span','',new TextEncoder().encode(inputText()).length+' / 4096 bytes'),meta=make('div','terminal-input-meta');meta.append(make('span','','One line + Enter'),count);
   const error=inputErrorNote();field.setAttribute('aria-describedby','terminal-input-error');
   scroll.append(label,field,meta,error,make('p','terminal-help','Check the terminal above before sending.'));
-  const actions=make('div','terminal-actions'),review=action(phase==='preparing'?'Preparing…':'Review input','terminal-primary',reviewInput);review.id='terminal-review';review.disabled=phase==='preparing'||!previewOK||!validText(inputText());
-  field.oninput=()=>{text=field.value;count.textContent=new TextEncoder().encode(inputText()).length+' / 4096 bytes';review.disabled=!previewOK||!validText(inputText());error.refresh();};field.onkeydown=e=>{if(e.key==='Enter')e.preventDefault();};actions.append(action('Cancel','',close),review);actionsHost.append(actions);
+  const actions=make('div','terminal-actions'),review=action(phase==='preparing'?'Preparing…':'Review input','terminal-primary',reviewInput);review.id='terminal-review';review.disabled=phase==='preparing'||!previewOK||!validText(inputText())||!!preview?.approval;
+  field.oninput=()=>{text=field.value;count.textContent=new TextEncoder().encode(inputText()).length+' / 4096 bytes';review.disabled=!previewOK||!validText(inputText())||!!preview?.approval;error.refresh();};field.onkeydown=e=>{if(e.key==='Enter')e.preventDefault();};actions.append(action('Cancel','',close),review);actionsHost.append(actions);
  }else if(phase==='review'){
   scroll.append(make('p','terminal-compose-label','Exact text to '+prepared.target.name),make('pre','terminal-exact',prepared.text));const enter=make('div','terminal-enter');enter.append(make('span','','After this text'),make('kbd','','Enter ↵'));scroll.append(enter,make('p','terminal-help','Sends once to this pane. It may be a shell. Existing terminal input may be combined with it.'));
   const actions=make('div','terminal-actions');actions.append(action('Edit','',()=>{cancelIntent();phase='editing';render();}),action('Send once','terminal-primary terminal-confirm',send));actionsHost.append(actions);
@@ -2028,6 +2266,7 @@ function pauseView(){
  else if(phase==='preparing'){phase='editing';message='Input was not sent. Review again.';render();}
  previewOK=false;
  const review=q('#terminal-review');if(review)review.disabled=true;
+ const stop=q('#terminal-stop');if(stop)stop.disabled=true;
  const confirm=q('.terminal-confirm');if(confirm)confirm.disabled=true;
 }
 function resumeView(){
@@ -2039,7 +2278,7 @@ function resumeView(){
 function startPane(){if(startupReady&&!sheet.open&&!document.hidden&&(enabled||history))open(pane.name,pane.identity,'conversation');}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseView();else if(paused){paused=false;resumeView();}else if(pane)startPane();else restoreSavedView();});
 window.addEventListener('pagehide',()=>{rememberView();close(true,true);},true);
-window.OrreryMobileTerminal={open,close,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
+window.OrreryMobileTerminal={open,close,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,refreshAgent:()=>q('.reader-input-bar')?.refreshPrimary?.(),canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
  canLeave:()=>!busy()&&phase!=='unknown'&&!attachmentController};entries();
 const historyChecked=window.OrreryMobileConversation?window.OrreryMobileConversation.enabled():Promise.resolve(false);
 historyChecked.then(value=>{if(value!==true)return;history=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=enabled?'History · Terminal':'History enabled';entries();});

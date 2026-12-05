@@ -1,5 +1,6 @@
 """Real HTTP on ephemeral loopback fixtures; no Tailscale or production service."""
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -85,6 +86,38 @@ def request(port,path='/view/snapshot',method='GET',headers=None):
             'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test'})
         response=con.getresponse();return response.status,dict(response.getheaders()),response.read()
     finally:con.close()
+
+
+def test_reader_listen_backlog_has_room_for_parallel_assets():
+    config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443')
+    with relay.make_server(config, store=Store(), test_port=0) as server:
+        assert server.request_queue_size >= 64
+
+
+def test_reader_serves_24_parallel_asset_requests():
+    config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443')
+    headers = {'Host': 'viewer.example.ts.net:9443', 'Tailscale-User-Login': 'owner@example.test'}
+    with relay.make_server(config, store=Store(), test_port=0) as server, ExitStack() as clients:
+        connections = [
+            clients.enter_context(closing(http.client.HTTPConnection(*server.server_address, timeout=5)))
+            for _ in range(24)
+        ]
+        # Queue the full burst before accepting any connections.
+        with ThreadPoolExecutor(max_workers=len(connections)) as workers:
+            sends = [
+                workers.submit(connection.request, 'GET', '/mobile.js', headers=headers)
+                for connection in connections
+            ]
+            for send in sends:
+                send.result()
+
+        server.timeout = 5
+        for _ in connections:
+            server.handle_request()
+        for connection in connections:
+            with connection.getresponse() as response:
+                assert response.status == 200
+                assert response.read()
 
 
 def test_usage_projects_only_public_readings_through_the_owner_route():
@@ -747,7 +780,7 @@ const vm=require('node:vm'),assert=require('node:assert/strict');
 const source=SOURCE,kind=CASE,ids={mail_instance_id:'a'.repeat(32),mail_agent_id:7},calls=[];
 const elements=new Map();
 class Element{
- constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.style={};this.classList={toggle(){}};this.isConnected=true;this.open=false;this.textContent='';}
+ constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.style={};this._classes=new Set();this.classList={add:(...v)=>v.forEach(x=>this._classes.add(x)),remove:(...v)=>v.forEach(x=>this._classes.delete(x)),toggle:(v,f)=>{const on=f===undefined?!this._classes.has(v):Boolean(f);if(on)this._classes.add(v);else this._classes.delete(v);return on;},contains:v=>this._classes.has(v)};this.isConnected=true;this.open=false;this.textContent='';}
  set id(value){this._id=value;elements.set('#'+value,this);}get id(){return this._id;}
  append(...values){this.children.push(...values);}replaceChildren(...values){this.children=[...values];}
  setAttribute(){}addEventListener(){}focus(){}querySelectorAll(){return [];}querySelector(){return null;}closest(){return null;}after(value){this.afterValue=value;}remove(){}
@@ -757,7 +790,7 @@ class Element{
 const q=s=>{if(!elements.has(s))elements.set(s,new Element());return elements.get(s);};
 q('#selected-name').textContent='Masked display name';
 q('#agent-picker').value='Alpha';
-const doc={querySelector:q,querySelectorAll:()=>[],createElement:t=>new Element(t),addEventListener(){},hidden:false,activeElement:new Element()};
+const doc={querySelector:q,querySelectorAll:()=>[],createElement:t=>new Element(t),createElementNS:(ns,t)=>new Element(t),addEventListener(){},hidden:false,activeElement:new Element()};
 const timers=new Map();let timer=0;
 function target(){return {name:'Alpha',pane_label:'Window 0 · pane 0',choice:'c'.repeat(64),revision:'d'.repeat(64),...(kind==='legacy'?{}:ids)};}
 const context={document:doc,console,TextEncoder,AbortController,MutationObserver:class{observe(){}},innerHeight:900,
@@ -778,7 +811,7 @@ function button(label){const visit=n=>{if(n.tag==='button'&&n.textContent===labe
 (async()=>{await settle();
  // The graph/search callback supplies the raw name and current Mail identity.
  await context.OrreryMobileTerminal.open('Alpha',context.OrreryMobileIdentity.forName('Alpha'));await settle();
- const selected=calls.find(c=>c.operation==='targets').payload;
+const selected=calls.find(c=>c.operation==='targets').payload;
  assert.equal(selected.name,'Alpha');assert.equal('owner' in selected,false);
  if(kind!=='legacy'){assert.equal(selected.mail_instance_id,ids.mail_instance_id);assert.equal(selected.mail_agent_id,ids.mail_agent_id);}
  else assert.equal('mail_instance_id' in selected,false);

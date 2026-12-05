@@ -285,7 +285,8 @@ def test_spawn_catalog_reports_my_chrome_health_for_managed_browser_harnesses(mo
     modes = {key:['off','temporary','personal'] for key in ('claude-code','codex','dsh','hermes','antigravity')}
     monkeypatch.setattr(server, '_is_wsl', lambda: True)
     monkeypatch.setattr(tools, 'native_codex_config', lambda **_: {})
-    monkeypatch.setattr(tools, 'launch_browser_modes', lambda _: modes)
+    monkeypatch.setattr(tools, 'ego_state', lambda: {'state': 'unavailable', 'version': '', 'binary': ''}, raising=False)
+    monkeypatch.setattr(tools, 'launch_browser_modes', lambda _, unavailable=None: modes)
     monkeypatch.setattr(server.chrome_readiness, '_windows_state', lambda: status)
 
     catalog = server._spawn_browser_catalog()
@@ -324,7 +325,7 @@ def test_windows_chrome_probe_logs_one_failure_and_reports_unverified(
 
     def run(command, *, timeout, **kwargs):
         if failure == 'timeout':
-            assert timeout == 3
+            assert timeout == probe._WINDOWS_PROCESS_TIMEOUT_SECONDS
             raise subprocess.TimeoutExpired(command, timeout)
         if failure == 'exit':
             raise subprocess.CalledProcessError(7, command, stderr='private stderr')
@@ -363,20 +364,40 @@ def test_windows_chrome_retries_after_the_selected_socket_fails(monkeypatch):
     assert invalidated == ["/fixture/broken_interop"]
 
 
-@pytest.mark.parametrize(('running', 'marker', 'status', 'expected'), [
-    (False, None, None, 'stopped'),
-    (True, None, None, 'debugging'),
-    (True, '12345\n', ConnectionRefusedError, 'debugging'),
-    (True, '12345\n', TimeoutError, 'reply_timeout'),
-    (True, '12345\n/devtools/browser/fixture\n', 404, 'approval'),
-    (True, '12345\n/unexpected\n', 404, 'unknown'),
-    (True, '12345\n', 200, 'ready'),
+@pytest.mark.parametrize(('installed_in', 'guidance'), [
+    (None, 'Install Google Chrome'),
+    ('system', 'Start Google Chrome'),
+    ('user', 'Start Google Chrome'),
+])
+def test_mac_my_chrome_distinguishes_missing_and_stopped(monkeypatch, tmp_path, installed_in, guidance):
+    probe = server.chrome_readiness
+    applications = {'system': tmp_path / 'Applications', 'user': tmp_path / 'home/Applications'}
+    monkeypatch.setattr(probe, '_MAC_APPLICATIONS', applications['system'])
+    monkeypatch.setattr(probe.Path, 'home', lambda: tmp_path / 'home')
+    monkeypatch.setattr(probe.subprocess, 'run', lambda *a, **k: types.SimpleNamespace(returncode=1))
+    (applications['system'] / 'Brave Browser.app').mkdir(parents=True)
+    if installed_in:
+        (applications[installed_in] / 'Google Chrome.app').mkdir(parents=True)
+
+    reason, unavailable = probe.personal_browser_reason(wsl=False)
+    assert guidance in reason
+    assert 'chrome://inspect/#remote-debugging' in reason
+    assert unavailable is True
+
+
+@pytest.mark.parametrize(('marker', 'status', 'expected'), [
+    (None, None, 'debugging'),
+    ('12345\n', ConnectionRefusedError, 'debugging'),
+    ('12345\n', TimeoutError, 'reply_timeout'),
+    ('12345\n/devtools/browser/fixture\n', 404, 'approval'),
+    ('12345\n/unexpected\n', 404, 'unknown'),
+    ('12345\n', 200, 'ready'),
 ])
 def test_mac_my_chrome_requires_a_devtools_reply(
-        monkeypatch, tmp_path, running, marker, status, expected):
+        monkeypatch, tmp_path, marker, status, expected):
     probe = server.chrome_readiness
     monkeypatch.setattr(probe.Path, 'home', lambda: tmp_path)
-    monkeypatch.setattr(probe.subprocess, 'run', lambda *a, **k: types.SimpleNamespace(returncode=0 if running else 1))
+    monkeypatch.setattr(probe.subprocess, 'run', lambda *a, **k: types.SimpleNamespace(returncode=0))
     if marker is not None:
         path = tmp_path / 'Library/Application Support/Google/Chrome/DevToolsActivePort'
         path.parent.mkdir(parents=True)
@@ -1310,11 +1331,23 @@ def test_resources_row_precedes_advanced_controls():
         '<details class="spm-row full spm-advanced" id="spm-advanced">')
 
 
-def test_rendered_dashboard_keeps_server_language_defaults(monkeypatch):
+@pytest.mark.parametrize(
+    ("wsl", "expected"),
+    [
+        pytest.param(False, {"language": "en", "murmur": None}, id="non-wsl"),
+        pytest.param(True, {"language": "en", "murmur": None, "mobileServe": True}, id="wsl"),
+    ],
+)
+def test_rendered_dashboard_keeps_server_language_defaults(monkeypatch, wsl, expected):
     source = (ROOT / "dashboard" / "index.html").read_bytes()
-    monkeypatch.setattr(server, "DASHBOARD_LANG", "en")
-    rendered = server._render_dashboard_index(source, "en").decode("utf-8")
-    assert 'const AGENTSTACK_SERVER_DEFAULTS={"language":"en","murmur":null};' in rendered
+    monkeypatch.setattr(server, "_is_wsl", lambda: wsl)
+    monkeypatch.setattr(server, "_dsh_enabled", lambda: False)
+    monkeypatch.setattr(server, "GLOBAL_MODE", False)
+    monkeypatch.setattr(server, "DASHBOARD_MURMUR", "")
+    rendered = server._render_dashboard_index(source, "en", server.DASHBOARD_MURMUR).decode("utf-8")
+    defaults = re.search(r"const AGENTSTACK_SERVER_DEFAULTS=(\{.*?\});", rendered)
+    assert defaults is not None
+    assert json.loads(defaults.group(1)) == expected
 
 
 _UI_FUNCTIONS = (

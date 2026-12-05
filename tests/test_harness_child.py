@@ -171,11 +171,57 @@ def test_prepare_stops_before_starting_with_a_locked_keyring(tmp_path, monkeypat
     ref = dict(store='secret-service', attributes={'service': 'synthetic-reference'})
     monkeypatch.setattr(child, 'sys', SimpleNamespace(platform='linux'))
     monkeypatch.setattr(child, 'selection', lambda *a: {'credential_ref': ref})
-    monkeypatch.setattr(child.llm_secret_reader, 'ref_is_locked', lambda candidate: candidate == ref)
+    monkeypatch.setattr(child.llm_secret_reader, 'ref_state', lambda candidate: 'locked' if candidate == ref else 'unknown')
+    monkeypatch.setattr(child.llm_secret_reader, 'warn_default_collection',
+                        lambda *a, **k: pytest.fail('warning for a locked item'))
     monkeypatch.setattr(child, 'generate_plan', lambda *a: pytest.fail('launch plan for locked credentials'))
     with pytest.raises(ValueError, match='^credential_keyring_locked$'):
         child.prepare(args)
     assert not (Path(args.runtime_dir) / 'child-agents' / 'FixtureChild.harness').exists()
+
+
+@pytest.mark.parametrize('program', ['dsh','hermes'])
+def test_prepare_names_a_missing_keyring_item_before_starting(tmp_path, monkeypatch, program):
+    args = staged(tmp_path, program)
+    ref = dict(store='secret-service', attributes={'service': 'synthetic-reference'})
+    warnings = []
+    monkeypatch.setattr(child, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(child, 'selection', lambda *a: {'credential_ref': ref})
+    monkeypatch.setattr(child.llm_secret_reader, 'ref_state', lambda candidate: 'missing' if candidate == ref else 'unknown')
+    monkeypatch.setattr(child.llm_secret_reader, 'warn_default_collection',
+                        lambda candidate, *, item_state: warnings.append(item_state) or True)
+    monkeypatch.setattr(child, 'generate_plan', lambda *a: pytest.fail('launch plan for a missing item'))
+    with pytest.raises(ValueError, match='^credential_item_missing$'):
+        child.prepare(args)
+    assert warnings == ['missing']
+    assert not (Path(args.runtime_dir) / 'child-agents' / 'FixtureChild.harness').exists()
+
+
+@pytest.mark.parametrize('program', ['dsh','hermes'])
+def test_prepare_keeps_the_child_state_when_the_keyring_item_is_unlocked(tmp_path, monkeypatch, program):
+    # The credential probe must not replace the child state that the launch
+    # expectation and the saved record still need.
+    args = staged(tmp_path, program)
+    ref = dict(store='secret-service', attributes={'service': 'synthetic-reference'})
+    monkeypatch.setattr(child, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(child, 'selection', lambda *a: {'python': sys.executable, 'credential_ref': ref})
+    monkeypatch.setattr(child.llm_secret_reader, 'ref_state', lambda candidate: 'unlocked' if candidate == ref else 'unknown')
+    monkeypatch.setattr(child.llm_secret_reader, 'warn_default_collection',
+                        lambda *a, **k: pytest.fail('warning for an unlocked item'))
+    generator = tmp_path / 'generator.py'
+    generator.write_text('import argparse,json\n'
+        'p=argparse.ArgumentParser();p.add_argument("--input");p.add_argument("--out");'
+        'a=p.parse_args();d=json.load(open(a.input));'
+        'json.dump({"argv":["/bin/true"],"env":{},"cwd":d["cwd"]},open(a.out,"w"))\n')
+    monkeypatch.setattr(child, 'config_generator', lambda *a: generator)
+    state_dir = child.prepare(args)
+    saved = child.read(Path(args.runtime_dir) / 'child-agents' / 'FixtureChild.json')
+    assert saved['agent_id'] == 7 and saved['harness_state_dir'] == str(state_dir)
+    source = child.read(state_dir / 'input.json')
+    assert source['program'] == program and source['agent_name'] == 'FixtureChild'
+    if program == 'dsh':
+        assert source['history_binding']['agent_id'] == 7
+        assert child.read(Path(args.runtime_dir) / 'dsh-history' / 'FixtureChild.json')['agent_id'] == 7
 
 
 @pytest.mark.parametrize('program', ['dsh','hermes'])
@@ -285,7 +331,7 @@ def test_real_dynamic_prepare_and_command_selected_endpoint_once(tmp_path, monke
         route = next(r['config'] for r in overlay if r.get('id') == 'llm-deepseek')
         assert route['baseURL'] == base and route['models'][0]['id'] == identity
         assert route['models'][0]['contextWindow'] == context
-        assert route['models'][0]['maxTokens'] == 8192
+        assert route['models'][0]['maxTokens'] == min(65536, context // 4)
         assert route['models'][0].get('inputModalities', ['text']) == expected
         runtime = Path(args.runtime_dir)
         child_resume.finish_registration(runtime, args.agent_name, generation=args.generation, rollback=False)

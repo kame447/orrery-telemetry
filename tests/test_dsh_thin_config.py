@@ -1,4 +1,14 @@
 """Thin generation, local skill discovery and static route admission."""
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 import hashlib
 import importlib.util
 import json
@@ -241,15 +251,46 @@ class ThinTests(unittest.TestCase):
                         document['resume_session_id'] = session
                     harness_child.generate_plan(document, {'python': sys.executable})
                     plan = thin.read(self.state / 'launch.json')
-                    self.assertNotIn('DSH_AGENTS_HOME', plan['env'])
-                    self.assertEqual(thin.read(self.state / 'personal-skills.json'), {
-                        'agents_home': None, 'reason': 'personal_skills_root_unavailable',
-                        'shadowed_product_skills': [],
-                    })
+                    self.assertIn('DSH_AGENTS_HOME', plan['env'])
+                    farm = Path(plan['env']['DSH_AGENTS_HOME'])
+                    self.assertEqual(farm.name, 'dsh-agents-home')
+                    self.assertTrue((farm / 'skills').is_dir())
+                    self.assertEqual(list((farm / 'skills').iterdir()), [])
+                    record = thin.read(self.state / 'personal-skills.json')
+                    self.assertEqual(record['agents_home'], str(farm))
+                    self.assertEqual(record['reason'], 'personal_skills_root_unavailable')
                     self.assertTrue((Path(plan['env']['DSH_HOME']) / 'skills/delegate').is_symlink())
                     if session is not None:
                         self.assertEqual(plan['argv'][-2:], ['--resume', session])
                     parked.rename(personal_root)
+
+    def test_ego_farm_sets_agents_home_and_hides_ego(self):
+        personal = self.personal_fixture()
+        (personal / 'skills/ego-browser').mkdir()
+        (personal / 'skills/ego-browser/SKILL.md').write_text(
+            '---\nname: ego-browser\ndescription: app skill\n---\n')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(personal)}):
+            plan = thin.generate({**self.doc, 'program': 'dsh',
+                                  'personal_skills_home': str(personal), 'tools': {}})
+            farm = Path(plan['env']['DSH_AGENTS_HOME'])
+            self.assertEqual(farm.name, 'dsh-agents-home')
+            self.assertTrue((farm / 'skills/delegate').is_symlink())
+            self.assertFalse((farm / 'skills/ego-browser').exists())
+            record = thin.read(self.state / 'personal-skills.json')
+            self.assertEqual(record['agents_home'], str(farm))
+            plan = thin.generate({**self.doc, 'program': 'dsh',
+                                  'personal_skills_home': str(personal),
+                                  'tools': {'browser_mode': 'ego'}})
+            farm = Path(plan['env']['DSH_AGENTS_HOME'])
+            self.assertTrue((farm / 'skills/ego-browser').is_symlink())
+
+    def test_ego_farm_creation_failure_stops_the_launch(self):
+        personal = self.personal_fixture()
+        (self.state / 'dsh-agents-home').write_text('not a directory')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(personal)}):
+            with self.assertRaises(ValueError):
+                thin.generate({**self.doc, 'program': 'dsh',
+                               'personal_skills_home': str(personal), 'tools': {}})
 
     def test_inventory_failure_or_root_replacement_keeps_product_links(self):
         personal = self.personal_fixture()
@@ -353,13 +394,13 @@ class ThinTests(unittest.TestCase):
         self.assertEqual(plan['compaction'], {'policy': 'selected_route', 'reason': 'selected_model_budget'})
         provider = next(row['config'] for row in self.rows(plan) if row.get('id') == 'llm-deepseek')
         self.assertEqual(provider['baseURL'], 'https://third.invalid')
-        self.assertEqual(provider['models'], [{'id': 'new-wire-id', 'contextWindow': 131072, 'maxTokens': 8192}])
+        self.assertEqual(provider['models'], [{'id': 'new-wire-id', 'contextWindow': 131072, 'maxTokens': 32768}])
         patches = [row for group in self.rows(plan) for row in group.get('insert', [])
                    if row.get('name') == '@deepseek-harness-tui/dsh-tui/preset-patch']
         self.assertEqual([row['config']['preset'] for row in patches], ['standard', 'ptc', 'cordis'])
         policy = patches[0]['config']['config']['compaction-basic']['modelPolicies'][0]
         self.assertEqual(policy, {'provider': 'deepseek-official', 'model': 'new-wire-id',
-            'thresholdRatio': 0.8, 'headroomTokens': 13107, 'retainRatio': 0.16, 'maxTokens': 8192})
+            'thresholdRatio': 0.8, 'headroomTokens': 13107, 'retainRatio': 0.16, 'maxTokens': 13107})
         self.assertTrue(all(row['config']['config']['compaction-basic']['modelPolicies'] == [policy]
                             for row in patches))
         resumed = thin.generate({**document, 'resume_session_id': 'original-session'})
@@ -376,7 +417,7 @@ class ThinTests(unittest.TestCase):
         thin.save(self.manifest, manifest)
         for context in (8192, 16384, 32768, 64000, 131072, 262144, 1000000):
             with self.subTest(context=context):
-                output = min(8192, context // 4)
+                output = min(65536, context // 4)
                 policy = thin.compaction_policy('model', context, output)
                 threshold = min(context * 8 // 10, context - output - policy['headroomTokens'])
                 retained = (context - output) * 16 // 100
@@ -421,8 +462,21 @@ class ThinTests(unittest.TestCase):
                     definition = provider['models'][0]
                     self.assertEqual(definition['id'], identity)
                     self.assertEqual(definition['contextWindow'], context)
-                    self.assertEqual(definition['maxTokens'], 8192)
+                    self.assertEqual(definition['maxTokens'], min(65536, context // 4))
                     self.assertEqual(definition.get('inputModalities', ['text']), expected)
+
+    def test_server_output_caps_the_generated_budget(self):
+        manifest = thin.read(self.manifest)
+        manifest['backends']['strata'] = {'model_source': 'server', 'urls': ['https://fixture.invalid/v1']}
+        thin.save(self.manifest, manifest)
+        document = {**self.doc, 'model': 'model', 'url_index': 0,
+                    'server_url': 'https://fixture.invalid/v1',
+                    'server_context': {'n_ctx': 1000000}, 'server_output': 20000}
+        plan = thin.generate(document)
+        provider = next(row['config'] for row in self.rows(plan) if row.get('id') == 'llm-deepseek')
+        self.assertEqual(provider['models'][0]['maxTokens'], 20000)
+        with self.assertRaisesRegex(ValueError, 'invalid_server_output'):
+            thin.generate({**document, 'server_output': 0})
 
     def test_fixed_backend_preserves_explicit_input_modalities(self):
         backends = self.root / 'backends.json'
@@ -483,10 +537,15 @@ class ThinTests(unittest.TestCase):
         self.assertEqual(thin.read(tui / 'lang.json'), {'lang': 'en'})
         self.assertEqual(thin.read(tui / 'onboarding.json'), {'completed': True, 'version': 1})
         self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in tui.iterdir()))
+        state = Path(self.doc['state_dir'])
+        stale = ('decode.json', 'decode-totals.json', 'effort-applied.json')
+        for name in stale:
+            (state / name).write_text('{}')
         resumed = thin.generate({**self.doc, 'resume_session_id': 'own-session',
                                  'native_profile_env': {'DSH_HOME': plan['env']['DSH_HOME']}})
         self.assertEqual(resumed['env']['DSH_TUI_DATA_DIR'], str(tui))
         self.assertEqual({p.name: p.read_bytes() for p in user.iterdir()}, before)
+        self.assertFalse(any((state / name).exists() for name in stale))
 
     def test_native_history_expectation_is_passed_only_to_legacy_guard(self):
         self.doc['history_binding'] = {'agent_id': 7, 'launch_id': 'a' * 32}
@@ -631,7 +690,3 @@ def test_secret_service_ref_generates_one_reader_and_guard_definition(monkeypatc
         fixture.assertNotIn('service', config)
     finally:
         fixture.doCleanups()
-
-
-if __name__ == '__main__':
-    unittest.main()

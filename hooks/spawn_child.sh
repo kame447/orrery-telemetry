@@ -108,8 +108,9 @@ set -euo pipefail
 
 HOOKS_DIR="${AGENTSTACK_HOOKS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 # Policy belongs to this launcher version, not an optional hooks override.
-CODEX_MODEL_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/dashboard/codex_models.py"
-CLAUDE_MODEL_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/dashboard/claude_models.py"
+LAUNCHER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CODEX_MODEL_HELPER="$LAUNCHER_ROOT/dashboard/codex_models.py"
+CLAUDE_MODEL_HELPER="$LAUNCHER_ROOT/dashboard/claude_models.py"
 RUNTIME_DIR="${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}"
 MANAGED_FILE="${AGENTSTACK_MANAGED_AGENTS_FILE:-$RUNTIME_DIR/managed_agents.txt}"
 MAIL_ENV="${AGENTSTACK_MAIL_ENV:-$HOME/.agentstack/mail/.env}"
@@ -233,33 +234,25 @@ _open_child_terminal() {
                 echo "[spawn_child] Opened terminal window (${child_name}, adapter: ghostty)" >&2
             fi
             ;;
-        iterm)
-            if command -v osascript >/dev/null 2>&1; then
-                # `activate` is what pulls the app in front, so it is applied
-                # only when the user asked for the child to take focus.
-                local iterm_activate=""
-                [[ "${AGENTSTACK_FOCUS_CHILD:-}" == "1" ]] && iterm_activate="activate"
-                osascript -e 'on run argv
-                  set cmd to item 1 of argv
-                  tell application "iTerm2"
-                    '"$iterm_activate"'
-                    create window with default profile command cmd
-                  end tell
-                end run' "$shell_cmd" >/dev/null 2>&1 || true
-            fi
-            ;;
-        terminal)
-            if command -v osascript >/dev/null 2>&1; then
-                local terminal_activate=""
-                [[ "${AGENTSTACK_FOCUS_CHILD:-}" == "1" ]] && terminal_activate="activate"
-                osascript -e 'on run argv
-                  set cmd to item 1 of argv
-                  tell application "Terminal"
-                    '"$terminal_activate"'
-                    do script cmd
-                  end tell
-                end run' "$shell_cmd" >/dev/null 2>&1 || true
-            fi
+        iterm|terminal)
+            # Open a one-shot .command file through LaunchServices instead of
+            # AppleScript. `open` sends no Apple Event, so an agent running in
+            # tmux never raises a macOS Automation consent dialog, and the
+            # consent guard has nothing to refuse in this script.
+            local bundle="com.apple.Terminal" open_dir open_file shell_dir
+            [[ "$adapter" == "iterm" ]] && bundle="com.googlecode.iterm2"
+            # The name becomes a file name (it titles the window), so it may
+            # not carry a path: a registered name never has a slash or a dot.
+            [[ "$child_name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || return 0
+            open_dir="$(mktemp -d "${TMPDIR:-/tmp}/orrery-attach.XXXXXX" 2>/dev/null)" || return 0
+            open_dir="$(cd "$open_dir" && pwd -P)" || return 0
+            open_file="$open_dir/$child_name.command"
+            printf -v shell_dir '%q' "$open_dir"
+            printf '#!/bin/bash\nrm -rf %s\nexec %s\n' "$shell_dir" "$shell_cmd" > "$open_file" \
+                && chmod 700 "$open_file" \
+                && env -u TMUX -u TMUX_PANE open ${open_bg[@]+"${open_bg[@]}"} -b "$bundle" "$open_file" 2>/dev/null \
+                && echo "[spawn_child] Opened terminal window (${child_name}, adapter: ${adapter})" >&2 \
+                || rm -rf "$open_dir"
             ;;
     esac
     return 0
@@ -1414,6 +1407,19 @@ CHILD_WORKSPACE_PRELUDE='_ags_note="${AGENTSTACK_LAUNCH_SHELL_LOG:-}"; _ags_reco
 # Only a fixed code, integers and a fixed CLI name; never launcher text.
 launch_failure() {
     echo "[launch-failure] $*" >&2
+}
+
+require_codex_hook_approval() {
+    local status=0
+    "${AGENTSTACK_PYTHON:-python3}" -B "$LAUNCHER_ROOT/scripts/codex_plugin_trust.py" check \
+        --codex-binary "$CHILD_CODEX_BIN" --shared-codex-home "${CHILD_CODEX_HOME:-${CODEX_HOME:-$HOME/.codex}}" \
+        --cwd "$WORK_DIR" >&2 || status=$?
+    case "$status" in
+        0) return 0 ;;
+        20) launch_failure "code=codex_hook_review cli=Codex" ;;
+        *) launch_failure "code=codex_hook_status cli=Codex" ;;
+    esac
+    return 1
 }
 
 discard_child_shell_log() {
@@ -2753,7 +2759,7 @@ write_child_codex_home() {
     [[ -n "$token_file" && -f "$token_file" && -x "$runner" && -d "$source_home" && -f "$helper" ]] || return 0
 
     local home_dir="$RUNTIME_DIR/child-agents/${child_name}.codex-home"
-    "${AGENTSTACK_PYTHON:-python3}" "$helper" build-home \
+    AGENTSTACK_CODEX_BIN="$CHILD_CODEX_BIN" "${AGENTSTACK_PYTHON:-python3}" "$helper" build-home \
         --runtime-dir "$RUNTIME_DIR" \
         --home "$home_dir" \
         --source "$source_home" \
@@ -3696,6 +3702,7 @@ PY
             exit 1
         fi
         ensure_child_proxy_parent after codex "$CHILD_CODEX_HOME" || exit 1
+        require_codex_hook_approval || exit 1
         if ! CHILD_LAUNCH_INFO="$(
             prepare_codex_launch_binding "$CHILD_STATE_DIR/$CHILD_NAME.json" startup "$CODEX_MCP_PROFILE"
         )"; then
@@ -4606,6 +4613,7 @@ elif [[ "$USE_CODEX" == true ]]; then
         exit 1
     fi
     ensure_child_proxy_parent after codex "$CHILD_CODEX_HOME" || exit 1
+    require_codex_hook_approval || exit 1
     if ! CHILD_LAUNCH_INFO="$(
         prepare_codex_launch_binding "$CHILD_STATE_DIR/$CHILD_NAME.json" startup "$CODEX_MCP_PROFILE"
     )"; then

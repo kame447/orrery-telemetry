@@ -34,6 +34,10 @@ PROGRAM = "antigravity"
 TMUX_FORMAT = "#{session_name}|#{session_id}|#{session_created}|#{pid}"
 MCP_PREPARING = "@orrery-agy-mcp-preparing"
 STARTUP_TIMEOUT = 22
+GUARD_HOOK_TIMEOUT = 10
+# A write runs up to three checks serially. Leave time for the wrapper too.
+GUARD_PRE_TOOL_TIMEOUT = 35
+PREVIOUS_PRE_TOOL_TIMEOUT = 12
 TOOL_REFUSAL_RULE = Path(".agents/rules/orrery-tool-refusals.md")
 RULE_HEADER = b"---\ntrigger: always_on\n---\n\n<!-- ORRERY: tool refusal rule -->\n\n"
 WRITE_TOOLS = {
@@ -48,6 +52,7 @@ PREVIOUS_GUARD_MATCHER = "view_file|write_to_file|replace_file_content|multi_rep
 GUARD_MATCHER = "|".join((*READ_TOOLS, *WRITE_TOOLS, "run_command"))
 ACTIVITY = {"idle": "wait", "working": "work", "tool_use": "work",
             "reviewing": "ask"}
+CONVERSATION_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 # Keep in step with the session-bound proxy exposed to Codex children.
 MAIL_TOOLS = ("bootstrap", "fetch_inbox", "send_message", "acknowledge_message",
               "reserve_files", "renew_reservations", "release_reservations",
@@ -103,12 +108,13 @@ def read_status(runtime, name, identity):
     return record if record.get("tmux") == identity else {}
 
 
-def _guard_events(python, *, user=False, matcher=GUARD_MATCHER, post=False):
+def _guard_events(python, *, user=False, matcher=GUARD_MATCHER, post=False,
+                  pre_timeout=GUARD_PRE_TOOL_TIMEOUT):
     script = str(Path(__file__).resolve())
     writes = "|".join(WRITE_TOOLS)
     command = shlex.join([python, script, "user-guard" if user else "guard"])
     events = {"PreToolUse": [{"matcher": writes if user else matcher, "hooks": [
-        {"type": "command", "command": command, "timeout": 12},
+        {"type": "command", "command": command, "timeout": 12 if user else pre_timeout},
     ]}]}
     if post:
         command = shlex.join([python, script, "post-guard", *(["--user"] if user else [])])
@@ -118,7 +124,8 @@ def _guard_events(python, *, user=False, matcher=GUARD_MATCHER, post=False):
     return events
 
 
-def _configured_hooks(python, *, suffix="", matcher=GUARD_MATCHER, post=None):
+def _configured_hooks(python, *, suffix="", matcher=GUARD_MATCHER, post=None,
+                      pre_timeout=GUARD_PRE_TOOL_TIMEOUT):
     if post is None:
         post = _instance_active()
     history = _history()
@@ -126,7 +133,8 @@ def _configured_hooks(python, *, suffix="", matcher=GUARD_MATCHER, post=None):
               "timeout": 2}
     return {
         history["GROUP"] + suffix: {event: [reader] for event in history["HOOKS"]},
-        "orrery-child" + suffix: _guard_events(python, matcher=matcher, post=post),
+        "orrery-child" + suffix: _guard_events(
+            python, matcher=matcher, post=post, pre_timeout=pre_timeout),
     }
 
 
@@ -182,11 +190,17 @@ def validate_plan(plan, *, refresh_hooks=False):
         if path.is_symlink():
             raise ValueError("Antigravity child reservation hook is unavailable")
         saved = child_resume._load_state(path)
-        current = _configured_hooks(plan["python"])
+        python = plan["python"]
+        current = _configured_hooks(python)
         if saved != current:
-            # Only upgrade the exact declaration written by the previous launcher.
-            if saved not in (_configured_hooks(plan["python"], post=False),
-                             _configured_hooks(plan["python"], matcher=PREVIOUS_GUARD_MATCHER, post=False)):
+            # Only upgrade declarations that a managed launcher wrote.
+            if saved not in (
+                _configured_hooks(python, post=False),
+                _configured_hooks(python, pre_timeout=PREVIOUS_PRE_TOOL_TIMEOUT),
+                _configured_hooks(python, post=False, pre_timeout=PREVIOUS_PRE_TOOL_TIMEOUT),
+                _configured_hooks(python, matcher=PREVIOUS_GUARD_MATCHER, post=False,
+                                  pre_timeout=PREVIOUS_PRE_TOOL_TIMEOUT),
+            ):
                 raise ValueError("Antigravity child reservation hook is unavailable")
             if refresh_hooks:
                 child_resume._atomic_json(path, current)
@@ -322,7 +336,7 @@ def _workspace_mcp_snapshot(runtime, state, cwd):
     raise ValueError(changed)
 
 
-def validate_permission_selection(runtime, state, spec):
+def validate_permission_selection(runtime, state, spec, *, allow_cached=False):
     plan = state["gemini_launch"]
     cwd = validate_plan(plan)
     private_config = uses_launch_config(plan)
@@ -332,7 +346,7 @@ def validate_permission_selection(runtime, state, spec):
         child_tools._browser_mcp(mode)
     if not private_config:
         _workspace_mcp_snapshot(runtime, state, cwd)
-    child_tools.check_screen_relay(spec)
+    child_tools.check_screen_relay(spec, allow_cached=allow_cached)
 
 
 def _eager_tools(definition, names):
@@ -771,19 +785,77 @@ def status(runtime, name, payload):
               "activity": ACTIVITY.get(payload.get("agent_state")),
               "model_id": str(model.get("id") or "")[:128], "effort": str(effort)[:20],
               "conversation": old.get("conversation"),
+              "conversation_source": old.get("conversation_source"),
+              "conversation_transcript": old.get("conversation_transcript"),
               **_status_context(payload.get("context_window"))}
-    sid, transcript = payload.get("conversation_id"), payload.get("transcript_path")
-    if sid and sid != old.get("conversation") and transcript and Path(transcript).is_file():
-        # A resumed conversation can paint its status before it invokes the model.
-        # The Reader validates the same native ID, path, workspace and launch nonce.
-        binding = {"conversationId": payload["conversation_id"],
-                   "transcriptPath": payload["transcript_path"],
-                   "workspacePaths": [payload.get("cwd")]}
-        saved = subprocess.run([sys.executable, str(history_helper()), "hook"],
-                       input=json.dumps(binding), text=True, stdout=subprocess.DEVNULL,
-                       timeout=2, check=False)
-        if saved.returncode == 0:
-            record["conversation"] = sid
+    sid = payload.get("conversation_id") or payload.get("session_id")
+    transcript = payload.get("transcript_path")
+    transcript = transcript if isinstance(transcript, str) else ""
+    workspace = payload.get("workspace")
+    workspace = workspace if isinstance(workspace, dict) else {}
+    workspace_paths = []
+    for value in (payload.get("cwd"), workspace.get("current_dir"), workspace.get("project_dir")):
+        if not isinstance(value, str) or not value:
+            continue
+        candidates = [value]
+        try:
+            expanded = str(Path(value).expanduser())
+            candidates.append(expanded)
+            candidates.append(str(Path(expanded).resolve()))
+        except OSError:
+            pass
+        for candidate in candidates:
+            if candidate not in workspace_paths:
+                workspace_paths.append(candidate)
+    if isinstance(sid, str) and sid and CONVERSATION_UUID.fullmatch(sid):
+        if transcript:
+            try:
+                path = Path(transcript).expanduser()
+                transcript_ready = path.is_file()
+                if (not transcript_ready
+                        and path.name in ("transcript.jsonl", "transcript_full.jsonl")
+                        and len(path.parent.parts) >= 6
+                        and path.parent.parts[-6:] == (
+                            ".gemini", "antigravity", "brain", sid, ".system_generated", "logs"
+                        )):
+                    # agy 1.5.21 statusLine reports .gemini/antigravity/brain/<sid>/...
+                    # while writing transcripts under .gemini/antigravity-cli/brain/<sid>/...
+                    cli_dir = (path.parents[5] / "antigravity-cli" / "brain" / sid
+                               / ".system_generated" / "logs")
+                    transcript_ready = any(
+                        (cli_dir / fname).is_file()
+                        for fname in ("transcript_full.jsonl", "transcript.jsonl")
+                    )
+            except OSError:
+                transcript_ready = False
+        else:
+            # agy 1.5.21 may also omit transcript_path from StatusLineData; the
+            # authoritative helper probes the two official files itself.
+            transcript_ready = True
+        if (transcript_ready
+                and (sid != old.get("conversation")
+                     or old.get("conversation_source") != "status"
+                     or (transcript and transcript != old.get("conversation_transcript")))):
+            # The top-level statusLine is authoritative for the active conversation.
+            # A resumed conversation can paint its status before it invokes the model;
+            # the Reader validates the same native ID, path, workspace and launch nonce.
+            binding = {"conversationId": sid, "workspacePaths": workspace_paths}
+            if transcript:
+                binding["transcriptPath"] = transcript
+            try:
+                saved = subprocess.run([sys.executable, str(history_helper()), "status"],
+                               input=json.dumps(binding), text=True, stdout=subprocess.DEVNULL,
+                               timeout=2, check=False)
+            except (OSError, subprocess.SubprocessError):
+                saved = None
+            if saved is not None and saved.returncode == 0:
+                record["conversation"] = sid
+                record["conversation_source"] = "status"
+                record["conversation_transcript"] = (
+                    transcript if transcript
+                    else old.get("conversation_transcript") if sid == old.get("conversation")
+                    else None
+                )
     if record != old:
         child_resume._atomic_json(_status_path(runtime, name), record)
     print(" · ".join(details))
@@ -825,8 +897,11 @@ def _managed_hook_is_loaded(runtime, name, cwd):
             return False
         config_dir = state_path.with_suffix(".agy-config") if uses_launch_config(plan) else cwd
         groups = history["_read"](_guard_config(config_dir))
-        expected = _guard_events(plan["python"], post=True)
-        return any(re.fullmatch(r"orrery-child(?:-[a-f0-9]{32})?", group) and events == expected
+        expected = (
+            _guard_events(plan["python"], post=True),
+            _guard_events(plan["python"], post=True, pre_timeout=PREVIOUS_PRE_TOOL_TIMEOUT),
+        )
+        return any(re.fullmatch(r"orrery-child(?:-[a-f0-9]{32})?", group) and events in expected
                    for group, events in groups.items())
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -900,11 +975,15 @@ def _hook_document(event, cwd, mode, inputs, *, reservation_target=None):
     return json.dumps(document)
 
 
-def _run_guard_hooks(checks, payload, cwd, *, overwrite=None, timeout=3):
+def _run_guard_hooks(checks, payload, cwd, *, overwrite=None):
     for hook in checks:
         interpreter = sys.executable if hook.endswith(".py") else "/bin/bash"
-        result = subprocess.run([interpreter, str(_home() / "hooks" / hook)],
-                                input=payload, text=True, capture_output=True, cwd=cwd, timeout=timeout)
+        try:
+            result = subprocess.run([interpreter, str(_home() / "hooks" / hook)],
+                                    input=payload, text=True, capture_output=True,
+                                    cwd=cwd, timeout=GUARD_HOOK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return {"decision": "deny", "reason": f"ORRERY hook timed out ({hook})"}
         if result.returncode:
             reason = getattr(result, "stderr", "").strip()
             if hook == "deny-llm-key-read.py" and reason.startswith("MACOS_CONSENT_DENIED:"):
@@ -921,7 +1000,7 @@ def user_guard(event, cwd, *, post=False):
     target = tool["args"][path_key]
     payload = _hook_document(event, cwd, mode, {"file_path": target}, reservation_target=target)
     hook = "release-file-reservation.sh" if post else "check-file-reservation.sh"
-    return _run_guard_hooks([hook], payload, cwd, timeout=10)
+    return _run_guard_hooks([hook], payload, cwd)
 
 
 def guard(event, cwd, *, runtime, instance=False, standalone=False, post=False):
@@ -972,7 +1051,7 @@ def guard(event, cwd, *, runtime, instance=False, standalone=False, post=False):
         checks.append("check-file-reservation.sh")
     if post:
         checks = ["release-file-reservation.sh"]
-    return _run_guard_hooks(checks, payload, cwd, overwrite=overwrite, timeout=10 if instance else 3)
+    return _run_guard_hooks(checks, payload, cwd, overwrite=overwrite)
 
 
 def main():

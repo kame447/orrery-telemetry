@@ -400,6 +400,19 @@ def test_card_uses_native_metadata_only_for_the_bound_launch(tmp_path, monkeypat
                     "parent_state": "child", "parent_agent": "Parent"}
     mismatched = server._agent_card_fields(dict(row, history_session_id="other"), {}, {}, registration, ())
     assert mismatched["model_id"] is mismatched["browser_use"] is mismatched["parent_agent"] is None
+    evidence = {"session_id": "native-id", "at": server.time.time(), "tps": 42, "avg_tps": None,
+                "source": "stream", "active": True, "estimated": True}
+    _write_private_json(directory / "decode.json", evidence)
+    measured = server._agent_card_fields(row, {}, {}, registration, ())
+    assert {key: value for key, value in measured.items() if key.startswith("decode_")} == {
+        "decode_tps": 42, "decode_avg_tps": None, "decode_source": "stream",
+        "decode_at": evidence["at"], "decode_active": False, "decode_estimated": True,
+    }
+    for invalid in (dict(evidence, session_id="other"), dict(evidence, at=float("inf"))):
+        _write_private_json(directory / "decode.json", invalid)
+        omitted = server._agent_card_fields(row, {}, {}, registration, ())
+        assert omitted["model_id"] == "local-model-v2"
+        assert "decode_tps" not in omitted
 
 
 def test_roster_exposes_card_fields_from_the_batched_active_pane(monkeypatch, tmp_path):
@@ -444,3 +457,88 @@ def test_roster_exposes_card_fields_from_the_batched_active_pane(monkeypatch, tm
     assert row["computer_use"] is row["browser_use"] is row["parentless"] is None
     assert calls == ["list-sessions", "list-panes", "list-clients", "show-environment"]
     assert "launch-private" not in full.body("").decode()
+
+
+def test_missing_cua_driver_disables_the_direct_computer_choices(monkeypatch, tmp_path):
+    settings = tmp_path / "claude.json"
+    settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("AGENTSTACK_CLAUDE_JSON", str(settings))
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path),
+           "running": True}
+    unavailable = server._computer_use_unavailable(row)
+    assert set(unavailable) == {"view", "control"}
+    assert unavailable["view"]["reason"] == server._CUA_MISSING_REASON
+    assert "docs/computer-use.md" in unavailable["view"]["reason"]
+    settings.write_text(json.dumps({"mcpServers": {"cua-driver": {
+        "command": "/bin/echo", "args": ["mcp"]}}}), encoding="utf-8")
+    assert server._computer_use_unavailable(row) is None
+
+
+def test_computer_unavailable_keeps_off_restart_and_disables_view_control():
+    row = dict(harness_kind="claude", running=True, category="agent", parent_state="child",
+               history_binding="bound", history_session_id="session",
+               permission_resume_supported=True, computer_use="off")
+    unavailable = {mode: {"reason": "missing definition"} for mode in ("view", "control")}
+    control = agent_card.permission_controls(row, ("off",), computer_unavailable=unavailable)["computer_use"]
+    assert control["action"] == "restart"
+    assert control["can_change"] is True
+    assert control["unavailable"] == unavailable
+
+
+@pytest.mark.parametrize("harness", ["codex", "dsh", "hermes", "antigravity"])
+def test_cua_preflight_is_claude_only(monkeypatch, tmp_path, harness):
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    row = {"harness_kind": harness, "computer_use_source": "launch", "cwd": str(tmp_path)}
+    assert server._computer_use_unavailable(row) is None
+
+
+def test_cua_preflight_skips_macos(monkeypatch, tmp_path):
+    monkeypatch.setattr(server.sys, "platform", "darwin")
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path)}
+    assert server._computer_use_unavailable(row) is None
+
+
+def test_cua_preflight_never_echoes_env_values(monkeypatch, tmp_path):
+    settings = tmp_path / "claude.json"
+    settings.write_text(json.dumps({"mcpServers": {"cua-driver": {
+        "command": "/bin/echo", "env": {"SECRET": "do-not-leak"}}}}), encoding="utf-8")
+    monkeypatch.setenv("AGENTSTACK_CLAUDE_JSON", str(settings))
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path)}
+    reason = server._computer_use_unavailable(row)["view"]["reason"]
+    assert reason == server._CUA_MISSING_REASON
+    assert "SECRET" not in reason and "do-not-leak" not in reason
+
+
+def test_cua_preflight_reads_the_file_once_per_version(monkeypatch, tmp_path):
+    class Fake:
+        calls = 0
+        def _load_claude_settings(self, _path):
+            Fake.calls += 1
+            return {}
+        def _copyable_definition(self, *_args):
+            raise RuntimeError("missing")
+    settings = tmp_path / "claude.json"
+    settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("AGENTSTACK_CLAUDE_JSON", str(settings))
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    monkeypatch.setattr(server, "_child_tools_module", lambda: Fake())
+    server._cua_definition_reason.cache_clear()
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path)}
+    assert server._computer_use_unavailable(row)["view"]["reason"] == server._CUA_MISSING_REASON
+    assert server._computer_use_unavailable(row)["view"]["reason"] == server._CUA_MISSING_REASON
+    assert Fake.calls == 1
+
+
+def test_cua_preflight_tracks_symlink_target_changes(monkeypatch, tmp_path):
+    target = tmp_path / "settings.json"
+    target.write_text("{}", encoding="utf-8")
+    link = tmp_path / "claude.json"
+    link.symlink_to(target)
+    monkeypatch.setenv("AGENTSTACK_CLAUDE_JSON", str(link))
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path)}
+    assert server._computer_use_unavailable(row) is not None
+    target.write_text(json.dumps({"mcpServers": {"cua-driver": {"command": "/bin/echo", "args": ["mcp"]}}}), encoding="utf-8")
+    assert server._computer_use_unavailable(row) is None
