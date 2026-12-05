@@ -15,6 +15,16 @@ Runnable two ways:
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 import json
 import os
 import pathlib
@@ -167,19 +177,3 @@ def test_a_missing_tool_is_reported_rather_than_omitted(tmp_path):
     assert any("not found" in line for line in lines) or all(
         ":" in line for line in lines
     ), "tools must be listed with a version or an explicit 'not found'"
-
-
-if __name__ == "__main__":
-    import tempfile
-
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            with tempfile.TemporaryDirectory() as directory:
-                try:
-                    fn(pathlib.Path(directory))
-                    print(f"PASS {name}")
-                except AssertionError as exc:
-                    failures += 1
-                    print(f"FAIL {name}: {exc}")
-    raise SystemExit(1 if failures else 0)

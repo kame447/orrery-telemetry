@@ -1,6 +1,16 @@
 """Top-level launcher boundary with real Git and isolated external-command doubles."""
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 import json
 import os
 from pathlib import Path
@@ -878,7 +888,3 @@ raise SystemExit(subprocess.run([os.environ["TEST_REAL_TMUX"], "-S", os.environ[
                                  str(ROOT / "bin/lib/agentstack-launch.sh"), str(self.bin), str(self.root / "missing")],
                                 cwd=self.root, env={**self.env, **self.ambient}, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
-
-
-if __name__ == "__main__":
-    unittest.main()

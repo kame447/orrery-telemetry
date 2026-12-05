@@ -1,4 +1,14 @@
 """Pure native catalog fixtures; no machine configuration or network."""
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 import copy
 import json
 from pathlib import Path
@@ -102,8 +112,6 @@ class CatalogTests(unittest.TestCase):
 
 
 
-if __name__ == '__main__':
-    unittest.main()
 
 
 def test_dynamic_catalog_is_static_and_keeps_connection_labels(tmp_path, monkeypatch):

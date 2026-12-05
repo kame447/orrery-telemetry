@@ -16,6 +16,16 @@ Runnable two ways:
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 import importlib.util
 import json
 import os
@@ -161,16 +171,3 @@ def test_no_portrait_is_invented_for_an_unknown_name():
     # avatarKeyOf must stay able to return null: a hash-to-portrait fallback
     # here would make a substituted identity indistinguishable from a healthy one.
     assert "return CUSTOM_PORT[(name||'').toLowerCase()]||scientistOf(name);" in markup
-
-
-if __name__ == "__main__":
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"PASS {name}")
-            except AssertionError as exc:
-                failures += 1
-                print(f"FAIL {name}: {exc}")
-    raise SystemExit(1 if failures else 0)
