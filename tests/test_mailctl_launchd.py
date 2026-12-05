@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import plistlib
+import shlex
 import subprocess
 import threading
 from pathlib import Path
@@ -653,6 +654,7 @@ def test_no_test_is_defined_twice() -> None:
 
 import socket
 import time
+from urllib.parse import urlsplit
 
 SLOW_RUNNER = """#!/bin/sh
 # Every process this runner starts is recorded in the harness's pid ledger so
@@ -660,9 +662,9 @@ SLOW_RUNNER = """#!/bin/sh
 # are refused in some sandboxes (sysmond unavailable), and a cleanup that
 # treats "cannot list" as "nothing left" leaves runners behind.
 echo $$ >> {ledger}
-python3 -c 'import sys, time; time.sleep(float(sys.argv[1]))' {delay} {marker} &
+{startup_wait} &
 echo $! >> {ledger}
-wait $!
+wait $! || exit $?
 python3 - {port} {database} {health} <<'PY' &
 import http.server
 import json
@@ -726,7 +728,10 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
-def _cold_boot(harness, *, delay: float, health: str = "ok", script: str | None = None):
+def _cold_boot(
+    harness, *, delay: float, health: str = "ok", script: str | None = None,
+    release: Path | None = None,
+):
     """Point the controller at a closed port and a runner that opens it late.
 
     No launchd job is loaded, so `start` takes the nohup path -- the one the
@@ -739,15 +744,31 @@ def _cold_boot(harness, *, delay: float, health: str = "ok", script: str | None 
     port = _free_port()
     env = dict(env, AGENTSTACK_MCP_URL=f"http://127.0.0.1:{port}/mcp")
     runner = Path(env["AGENTSTACK_MAIL_ENV"]).with_name("run-agentstack-mail.sh")
+    if release is None:
+        startup_wait = shlex.join([
+            "python3", "-c", "import sys, time; time.sleep(float(sys.argv[1]))",
+            str(delay), _marker(env),
+        ])
+    else:
+        # Hold the test runner closed until the test releases it. The bound
+        # is a fixture failure, not permission to start listening early.
+        startup_wait = shlex.join([
+            "python3", "-c",
+            "from pathlib import Path\nimport sys, time\n"
+            "deadline = time.monotonic() + 30\n"
+            "while not Path(sys.argv[1]).exists():\n"
+            "    if time.monotonic() >= deadline: sys.exit('startup gate timed out')\n"
+            "    time.sleep(0.02)",
+            str(release), _marker(env),
+        ])
     runner.write_text(
         script
         if script is not None
         else SLOW_RUNNER.format(
-            delay=delay,
+            startup_wait=startup_wait,
             port=port,
             database=env["AGENTSTACK_MAIL_DB"],
             health=health,
-            marker=_marker(env),
             ledger=_ledger(env),
         ),
         encoding="utf-8",
@@ -789,6 +810,15 @@ def _ledger_pids(env: dict[str, str]) -> list[int]:
     if not ledger.exists():
         return []
     return [int(line) for line in ledger.read_text().split() if line.isdigit()]
+
+
+def _wait_for_ledger_count(env: dict[str, str], count: int) -> list[int]:
+    deadline = time.monotonic() + 5
+    pids = _ledger_pids(env)
+    while len(pids) < count and time.monotonic() < deadline:
+        time.sleep(0.02)
+        pids = _ledger_pids(env)
+    return pids
 
 
 def _owned_processes(env: dict[str, str]) -> list[int]:
@@ -993,17 +1023,21 @@ def test_start_leaves_a_still_starting_runner_alive_when_grace_runs_out(
 
 
 def test_a_later_start_finds_the_runner_instead_of_racing_a_second_one(
-    cold_boot,
+    cold_boot, tmp_path,
 ) -> None:
     """The timer's next run lands while the first runner is still coming up. It
     must not spawn another runner against the same port, and it must not hold
     the lifecycle lock for another full grace either: it reports and returns,
     and once the runner listens a later start says so."""
-    env, pidfile = cold_boot(delay=12)
+    release = tmp_path / "release-startup"
+    env, pidfile = cold_boot(delay=0, release=release)
     first_env = dict(env, AGENTSTACK_MAIL_START_GRACE="1", AGENTSTACK_MAIL_HEALTH_GRACE="1")
     first = _mailctl(first_env, "start")
     assert first.returncode != 0
     pid = _runner_pid(pidfile)
+    first_pids = _wait_for_ledger_count(env, 2)
+    assert len(first_pids) == 2 and first_pids[0] == pid
+    assert _alive(first_pids[1]), "startup gate exited before the sweep"
     sweep_env = dict(
         env,
         AGENTSTACK_MAIL_START_GRACE="30",
@@ -1016,12 +1050,24 @@ def test_a_later_start_finds_the_runner_instead_of_racing_a_second_one(
     assert "not listening yet" in sweep.stderr, sweep.stderr
     assert time.monotonic() - began < 5, "the sweep waited a full grace on a foreign start"
     assert _runner_pid(pidfile) == pid, "a second runner replaced the first"
-    # The runner appends its own pid to the ledger once per start: a second
-    # spawn would show as a second shell pid there. (The delay and the fake
-    # server append theirs too, so count runner shells, not lines.)
-    runner_shells = [pid for pid in _ledger_pids(env) if pid == _runner_pid(pidfile)]
-    assert len(_ledger_pids(env)) <= 3 and runner_shells == [pid], _ledger_pids(env)
-    time.sleep(12)
+    # While the gate is closed, exactly the original runner and its gate
+    # child may exist. No second runner or listener may be recorded.
+    assert _ledger_pids(env) == first_pids
+    assert _alive(first_pids[1]), "startup gate exited during the sweep"
+    release.touch()
+    # Wait for actual socket readiness, not a fixed wall-clock delay.
+    endpoint = urlsplit(env["AGENTSTACK_MCP_URL"])
+    deadline = time.monotonic() + 12
+    while True:
+        try:
+            with socket.create_connection((endpoint.hostname, endpoint.port), timeout=0.2):
+                break
+        except OSError:
+            assert time.monotonic() < deadline, "released runner did not listen"
+            assert _alive(pid), "the first runner died after release"
+            time.sleep(0.02)
+    final_pids = _wait_for_ledger_count(env, 3)
+    assert len(final_pids) == 3 and final_pids[:2] == first_pids
     # Diagnose before asserting the outcome: if the runner died in the
     # meantime the later start legitimately spawns a new one, and a pid
     # mismatch alone would read as a controller bug.
@@ -1029,6 +1075,7 @@ def test_a_later_start_finds_the_runner_instead_of_racing_a_second_one(
     later = _mailctl(sweep_env, "start")
     assert later.returncode == 0, later.stderr
     assert _runner_pid(pidfile) == pid, "the later start replaced a live runner"
+    assert _ledger_pids(env) == final_pids, "the later start spawned another process"
 
 
 def test_start_reports_a_runner_that_exits_before_listening(cold_boot) -> None:

@@ -9,3 +9,5 @@
 <a id="spawn-directory"></a><a id="claude-model-catalog"></a><a id="codex-model-catalog"></a><a id="portrait-overlay"></a>
 <a id="annotation"></a><a id="security-boundary"></a><a id="関連文書"></a><a id="agentstack_mail_launchd_label"></a>
 <a id="native-connections"></a>
+
+`agentstack-doctor` は、Claude の managed block を利用者設定の `$CLAUDE_CONFIG_DIR/CLAUDE.md`（既定は `~/.claude/CLAUDE.md`）で確認します。旧ブロックの移行候補は、設定済み project と旧 project の `CLAUDE.md`、および呼び出し元ディレクトリとその上位ディレクトリの `CLAUDE.md`・`AGENTS.md` から探します。worktree の登録照合には、インストール先の `env.sh` を読み込んだ後の `AGENTSTACK_PROJECT_KEY` を使います。

@@ -20,6 +20,16 @@ Runnable two ways (no third-party dependency required):
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 import importlib.util
 import pathlib
 import sys
@@ -68,21 +78,3 @@ def test_normal_args_unchanged():
 def test_embedded_equals_not_quoted():
     # Only a *leading* '=' triggers EQUALS expansion; mid-token '=' is fine.
     assert srv._zsh_safe_quote("AGENT_NAME=cx-001") == "AGENT_NAME=cx-001"
-
-
-def _main() -> int:
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"PASS {name}")
-            except AssertionError as e:
-                failures += 1
-                print(f"FAIL {name}: {e}")
-    print(f"\n{'ALL PASSED' if not failures else f'{failures} FAILED'}")
-    return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())

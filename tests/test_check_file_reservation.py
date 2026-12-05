@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -141,6 +142,28 @@ def _mcp_result(renewed: Any) -> bytes:
     ).encode()
 
 
+def _isolated_hook_environment(root: Path) -> dict[str, str]:
+    """Keep shell hooks off the host credential store and tmux server."""
+    home = root / "home"
+    home.mkdir(exist_ok=True)
+    fake_bin = root / "fake-bin"
+    fake_bin.mkdir(exist_ok=True)
+    for name, script in {
+        "python3": f"exec {shlex.quote(os.sys.executable)} \"$@\"\n",
+        "security": 'printf "%s\\n" called > "$HOME/keychain-probe"\nexit 1\n',
+        "tmux": "exit 1\n",
+    }.items():
+        command = fake_bin / name
+        command.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+        command.chmod(0o700)
+    return {
+        "HOME": str(home),
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "NO_PROXY": "*",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+
 class ReservationHookTests(unittest.TestCase):
     def run_hook_with_unconfigured_product_environment(
         self, root: Path
@@ -151,39 +174,19 @@ class ReservationHookTests(unittest.TestCase):
         workspace.mkdir(parents=True)
         workspace = workspace.resolve()
 
-        fake_bin = root / "fake-bin"
-        fake_bin.mkdir()
-        fake_python = fake_bin / "python3"
+        env = _isolated_hook_environment(root)
+        fake_python = root / "fake-bin" / "python3"
         fake_python.write_text(
             "#!/bin/sh\n"
             "if [ \"${1-}\" = \"-c\" ]; then\n"
-            f"    exec {json.dumps(os.sys.executable)} \"$@\"\n"
+            f"    exec {shlex.quote(os.sys.executable)} \"$@\"\n"
             "fi\n"
             "cat >/dev/null\n"
             "printf '%s\\n' 'HOOK_RENEWED: 0'\n",
             encoding="utf-8",
         )
-        fake_python.chmod(0o755)
-
-        env = os.environ.copy()
-        for name in tuple(env):
-            if name.startswith("AGENTSTACK_") or name in {
-                "PROJECT_KEY",
-                "MCP_URL",
-                "MCP_AGENT_MAIL_TOKEN",
-                "FILE_RESERVATION_RENEW_SECONDS",
-                "FILE_RESERVATION_RETRY_DELAY_SECONDS",
-                "TMUX",
-                "TMUX_PANE",
-            }:
-                env.pop(name, None)
-        env.update(
-            {
-                "AGENT_NAME": "PluckyEinstein",
-                "HOME": str(home),
-                "PATH": f"{fake_bin}:{env.get('PATH', '')}",
-            }
-        )
+        fake_python.chmod(0o700)
+        env["AGENT_NAME"] = "PluckyEinstein"
         payload = json.dumps(
             {"tool_input": {"file_path": str(workspace / "note.md")}}
         )
@@ -224,9 +227,7 @@ class ReservationHookTests(unittest.TestCase):
         (runtime / "agent_token_PluckyEinstein").write_text(
             "sentinel-owner-token\n", encoding="utf-8"
         )
-        env = os.environ.copy()
-        for name in ("AGENT_NAME", "TMUX", "TMUX_PANE"):
-            env.pop(name, None)
+        env = _isolated_hook_environment(root)
         env.update(
             {
                 "AGENTSTACK_PROJECT_KEY": str(root),
@@ -270,6 +271,7 @@ class ReservationHookTests(unittest.TestCase):
             capture_output=True,
             env=env,
             check=False,
+            cwd=root,
             timeout=10,
         )
 
@@ -277,8 +279,12 @@ class ReservationHookTests(unittest.TestCase):
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            result = self.run_hook_with_unconfigured_product_environment(
-                Path(directory)
+            root = Path(directory)
+            result = self.run_hook_with_unconfigured_product_environment(root)
+            # The legacy credential lookup is exercised, but only against our
+            # no-credential command double, never the host Keychain.
+            self.assertEqual(
+                (root / "home" / "keychain-probe").read_text(), "called\n"
             )
 
         self.assertEqual(result.returncode, 2, result.stderr)
