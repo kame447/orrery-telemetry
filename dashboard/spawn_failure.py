@@ -77,7 +77,7 @@ _ERROR_CODES = (
       "effort not supported", "effort required"),
      "model_unavailable"),
     (("unsupported_mcp_selection",), "tools_unavailable"),
-    (("My Chrome requires ", "Install Node.js to use Chrome DevTools"), "browser_setup"),
+    (("My Chrome requires ", "My Brave requires ", "Install Node.js to use Chrome DevTools"), "browser_setup"),
     (("child_resume: tools.browser for a Codex child needs ",), "codex_browser_config"),
     (("register_agent ", "set_contact_policy failed", "invalid child name from register",
       "parent registration token unavailable"), "registration"),

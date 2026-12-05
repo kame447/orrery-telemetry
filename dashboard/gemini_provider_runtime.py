@@ -862,7 +862,7 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
                 cwd = request["work_dir"] if not request["worktree"] else None
                 tools.agy_validate_selection(selection, cwd=cwd)
                 mode = selection["tools"].get("browser_mode")
-                if mode in ("temporary", "personal"):
+                if mode in ("temporary", "personal", "brave"):
                     tools._browser_mcp(mode)
             except (OSError, tools.ToolsError) as exc:
                 return {"ok": False, "error": str(exc)}

@@ -53,7 +53,7 @@ from concurrent.futures import Future, wait
 from urllib.parse import urlparse, parse_qs
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 68
+API_GENERATION = 69
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -9790,7 +9790,7 @@ def _valid_permission_request(permission):
     sid = permission.get("history_session_id")
     return (isinstance(sid, str) and _PERMISSION_HISTORY_ID.fullmatch(sid) is not None
             and ("computer_use" not in fields or permission["computer_use"] in ("off", "view", "control"))
-            and ("browser_mode" not in fields or permission["browser_mode"] in ("off", "temporary", "personal"))
+            and ("browser_mode" not in fields or permission["browser_mode"] in ("off", "temporary", "personal", "brave"))
             and ("browser_use" not in fields or type(permission["browser_use"]) is bool))
 
 
@@ -10320,6 +10320,12 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
                 browser_warning = status[provider]["reason"]
                 if browser_warning != chrome_readiness.APPROVAL_REASON:
                     raise ValueError(browser_warning)
+        if permission.get("browser_mode") == "brave":
+            if sys.platform != "darwin":
+                raise ValueError("My Brave is available only on macOS")
+            reason, blocked = _brave_browser_readiness(allow_cached=False)
+            if blocked:
+                raise ValueError(reason)
         if provider == "claude":
             selection.check_provider(spec, provider)
             if "browser_mode" in permission:
@@ -11251,6 +11257,20 @@ def _personal_browser_readiness(wsl, *, allow_cached):
     return result
 
 
+def _brave_browser_readiness(*, allow_cached):
+    """Cache only display observations; all launch and restart checks stay live."""
+    key = (False, chrome_readiness.brave_browser_reason)
+    if allow_cached:
+        with _PERSONAL_BROWSER_CACHE_LOCK:
+            hit = _PERSONAL_BROWSER_CACHE.get(key)
+        if hit is not None and time.monotonic() - hit[0] < _PERSONAL_BROWSER_CACHE_TTL:
+            return hit[1]
+    result = chrome_readiness.brave_browser_reason()
+    with _PERSONAL_BROWSER_CACHE_LOCK:
+        _PERSONAL_BROWSER_CACHE[key] = (time.monotonic(), result)
+    return result
+
+
 def _spawn_browser_catalog():
     tools = _child_tools_module()
     config = tools.native_codex_config(resume=_child_resume_module())
@@ -11267,6 +11287,11 @@ def _spawn_browser_catalog():
     harnesses = {key for key in _PERSONAL_BROWSER_HARNESSES if "personal" in modes.get(key, ())}
     if status := _personal_browser_status(harnesses, tools, config, allow_cached=False):
         catalog["personal_browser_status"] = status
+    if any("brave" in options for options in modes.values()):
+        reason, blocked = _brave_browser_readiness(allow_cached=False)
+        catalog["brave_browser_status"] = {"reason": reason, "unavailable": blocked}
+    if getattr(tools, "_mac_temporary_brave", lambda: None)():
+        catalog["temporary_browser_name"] = "Brave"
     return catalog
 
 
@@ -11292,6 +11317,12 @@ def _permission_browser_catalog():
     config = tools.native_codex_config(resume=_child_resume_module())
     unavailable = {}
     modes = tools.launch_browser_modes(config, unavailable=unavailable)
+    if any("brave" in options for options in modes.values()):
+        reason, blocked = _brave_browser_readiness(allow_cached=True)
+        if blocked:
+            modes = {key: [mode for mode in options if mode != "brave"]
+                     for key, options in modes.items()}
+            unavailable["brave"] = {"reason": reason}
     harnesses = {key for key in _PERSONAL_BROWSER_HARNESSES
                  if "personal" in modes.get(key, ())}
     return modes, unavailable, _personal_browser_status(
@@ -12125,6 +12156,13 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
     try:
         spec = tools_module.normalize(base, tools_payload)
         tools_module.check_provider(spec, provider)
+        if spec["tools"].get("browser_mode") == "brave":
+            if sys.platform != "darwin":
+                raise tools_module.ToolsError("My Brave is available only on macOS")
+            tools_module._browser_mcp("brave")
+            reason, blocked = _brave_browser_readiness(allow_cached=False)
+            if blocked:
+                raise tools_module.ToolsError(reason)
         if provider == "claude":
             tools_module.merge_chrome(spec, chrome, chrome_device)
     except tools_module.ToolsError as exc:

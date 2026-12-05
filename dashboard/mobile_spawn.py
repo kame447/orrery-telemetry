@@ -120,7 +120,7 @@ def _harness_key(value):
 
 _NATIVE_HARNESSES = {'dsh', 'hermes'}
 _TOOLS_HARNESSES = {'claude-code', 'codex'} | _NATIVE_HARNESSES
-_BROWSER_MODES = ('off', 'temporary', 'personal', 'ego')
+_BROWSER_MODES = ('off', 'temporary', 'personal', 'brave', 'ego')
 _BROWSER_AUTHS = ('public', 'login')
 _COMPUTER_MODES = ('off', 'view', 'control')
 
@@ -157,6 +157,7 @@ def _catalog_choices(value):
     models = []
     browser_modes = value.get('browser_modes')
     personal_browser_status = value.get('personal_browser_status')
+    brave_status = value.get('brave_browser_status')
     computer_modes = value.get('computer_modes')
     managed_screen = value.get('computer_use_transport') == 'orrery-screen'
     for provider in value['providers']:
@@ -202,6 +203,17 @@ def _catalog_choices(value):
                         routes[-1]['personal_browser_status'] = {
                             'reason': status['reason'], 'unavailable': status.get('unavailable') is True,
                         }
+                if 'brave' in routes[-1].get('browser_modes', ()):
+                    if isinstance(brave_status, dict):
+                        reason = brave_status.get('reason')
+                        routes[-1]['brave_browser_status'] = {
+                            'reason': reason if _text(reason, 240) else '',
+                            'unavailable': brave_status.get('unavailable') is not False,
+                        }
+                    else:
+                        routes[-1]['brave_browser_status'] = {'reason': 'Cannot check Brave.', 'unavailable': True}
+                if value.get('temporary_browser_name') == 'Brave':
+                    routes[-1]['temporary_browser_name'] = 'Brave'
                 if isinstance(computer_modes, list):
                     routes[-1]['computer_modes'] = [mode for mode in _COMPUTER_MODES if mode in computer_modes]
                 if managed_screen:

@@ -77,7 +77,8 @@ from typing import Any
 
 BASES = ("default", "mail-only")
 ACCESS = ("read", "operate")
-BROWSER_MODES = ("off", "temporary", "personal", "ego")
+BROWSER_MODES = ("off", "temporary", "personal", "brave", "ego")
+_MANAGED_MCP_BROWSER_MODES = ("temporary", "personal", "brave")
 BROWSER_AUTHS = ("public", "login")
 TOOL_KINDS = ("browser", "browser_mode", "browser_profile", "browser_auth",
               "browser_off", "chrome_extension", "screen", "screen_off", "mcp", "approve_all")
@@ -614,6 +615,8 @@ def merge_chrome(spec: dict, chrome: bool, device: str, *, provider="claude") ->
     mode = spec["tools"].get("browser_mode")
     if mode == "ego" and (chrome or device):
         raise ToolsError("ego lite cannot be combined with Claude in Chrome")
+    if mode == "brave" and (chrome or device):
+        raise ToolsError("My Brave cannot be combined with Claude in Chrome")
     if (spec["tools"].get("browser_off") or mode in ("off", "temporary")) and (chrome or device):
         raise ToolsError("Browser Off cannot be combined with Claude in Chrome")
     if mode == "personal" and provider == "claude":
@@ -841,6 +844,8 @@ def claude_plan(spec: dict, *, cwd: str, chrome: bool, claude_json: str,
     spec = normalize(spec["base"], spec["tools"], platform=platform)
     tools = spec["tools"]
     mode = tools.get("browser_mode")
+    if mode == "brave" and chrome:
+        raise ToolsError("My Brave cannot be combined with Claude in Chrome")
     chrome = chrome or "browser" in tools or mode == "personal"
     mail_only = spec["base"] == "mail-only"
     settings = _load_claude_settings(claude_json)
@@ -894,12 +899,12 @@ def claude_plan(spec: dict, *, cwd: str, chrome: bool, claude_json: str,
         allowed += [f"mcp__{name}__{tool}" for tool in exposed]
         disallowed += [f"mcp__{name}__{tool}" for tool in hidden]
 
-    if mode == "temporary":
+    if mode in ("temporary", "brave"):
         name, definition = _browser_mcp(mode)
         if name in servers:
             raise ToolsError("Select one browser server")
         servers[name] = definition
-    if (mail_only or tools.get("browser_off") or mode in ("off", "temporary", "ego")) and not chrome:
+    if (mail_only or tools.get("browser_off") or mode in ("off", "temporary", "brave", "ego")) and not chrome:
         flags.append("--no-chrome")
     if allowed:
         flags += ["--allowed-tools", ",".join(allowed)]
@@ -992,12 +997,34 @@ def _windows_browser_npx():
     raise ToolsError("My Chrome requires Windows Node.js with npm when running in WSL")
 
 
+_MAC_APPLICATIONS = Path("/Applications")
+BRAVE_DATA_DIR = Path("Library/Application Support/BraveSoftware/Brave-Browser")
+
+
+def _mac_browser_executable(name, home=None):
+    for directory in (_MAC_APPLICATIONS, (home or Path.home()) / "Applications"):
+        path = directory / (name + ".app") / "Contents/MacOS" / name
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
+def _mac_temporary_brave(home=None):
+    # Prefer the existing Chrome behaviour. Only the isolated mode may fall
+    # back automatically; personal Brave always requires an explicit choice.
+    if sys.platform == "darwin" and not _mac_browser_executable("Google Chrome", home):
+        return _mac_browser_executable("Brave Browser", home)
+    return None
+
+
 WSL_TEMPORARY_BROWSER_MISSING = "Temporary Chrome needs Chrome or Chromium installed inside WSL."
 WSL_TEMPORARY_BROWSER_INSTALL = "sudo apt install ./google-chrome-stable_current_amd64.deb"
 
 
 def _temporary_browser_runtime(home=None):
     runtime = _browser_npx(home)
+    if brave := _mac_temporary_brave(home):
+        return runtime, ["--executablePath", brave]
     if sys.platform != "linux" or not running_in_wsl():
         return runtime, []
     # Node runs in WSL for this mode. Pin a Linux executable so Puppeteer
@@ -1016,7 +1043,15 @@ def _browser_mcp(mode, codex_config=None):
             if not _personal_chrome(configured[1]):
                 raise ToolsError("My Chrome requires Chrome DevTools with autoConnect")
             return configured
-    if mode == "temporary":
+    if mode == "brave":
+        if sys.platform != "darwin" or not _mac_browser_executable("Brave Browser"):
+            raise ToolsError("My Brave requires Brave Browser installed on this Mac")
+        runtime = _browser_npx()
+        # The pinned MCP reads the approval-controlled DevToolsActivePort
+        # from this exact profile. Never launch a debugging port or accept
+        # a caller-supplied URL, profile directory, or executable.
+        options = ["--autoConnect", "--userDataDir", str(Path.home() / BRAVE_DATA_DIR)]
+    elif mode == "temporary":
         runtime, browser_args = _temporary_browser_runtime()
         options = ["--isolated", *browser_args]
     else:
@@ -1074,6 +1109,15 @@ def launch_browser_modes(codex_config, *, home=None, unavailable=None):
                 pass
             else:
                 choices["antigravity"].append("personal")
+    if sys.platform == "darwin" and _mac_browser_executable("Brave Browser", home):
+        try:
+            _browser_npx(home)
+        except ToolsError:
+            pass
+        else:
+            for modes in choices.values():
+                if modes:
+                    modes.append("brave")
     ego = ego_state(home)
     if ego["state"] == "ready":
         for modes in choices.values():
@@ -1116,7 +1160,7 @@ def native_plan(spec: dict, *, cwd: str, claude_json: str,
     codex_browser = None
     if (spec['base'] == 'default' and mode is None and not tools.get('browser_off')) or 'browser' in tools:
         codex_browser = _native_codex_browser(codex_config or {})
-    if mode in ('temporary', 'personal'):
+    if mode in _MANAGED_MCP_BROWSER_MODES:
         name, definition = _browser_mcp(mode, codex_config)
         if name in names:
             raise ToolsError("Select one browser server")
@@ -1236,7 +1280,7 @@ def agy_launch_config(mail_command, spec, *, runtime, project, child, mail_env, 
     agy_validate_selection(spec, home=home, cwd=cwd)
     servers = {"orrery-mail": {"command": mail_command, "args": []}}
     mode = spec["tools"].get("browser_mode")
-    if mode in ("temporary", "personal"):
+    if mode in _MANAGED_MCP_BROWSER_MODES:
         name, definition = _browser_mcp(mode)
         servers[name] = definition
     if sys.platform != "darwin" and not (sys.platform == "linux" and running_in_wsl()):
@@ -1476,7 +1520,7 @@ def codex_apply(config: dict, spec: dict, *, managed_screen: dict | None = None)
             }
             config["mcp_servers"] = servers
     browser_server = None
-    if mode == "temporary":
+    if mode in ("temporary", "brave"):
         browser_server, definition = _browser_mcp(mode)
         servers[browser_server] = definition
         config["mcp_servers"] = servers
@@ -1660,7 +1704,15 @@ def prompt_text(spec: dict, provider: str, standalone: bool = False) -> str:
                 "or call locator()/route(). If a call fails, stop; do not switch to Chrome, "
                 "another profile, or a new space. For login/CAPTCHA/2FA call task.handOff() and stop.")
     elif mode:
-        head += " The Browser setting is " + ("Temporary Chrome." if mode == "temporary" else "My Chrome.")
+        head += " The Browser setting is " + {"temporary": "Temporary browser (isolated Chrome or Brave).",
+                                              "brave": "My Brave.", "personal": "My Chrome."}[mode]
+        if mode == "temporary":
+            head += (' Use only the registered chrome-devtools MCP for this temporary browser. '
+                     'Do not switch to a personal browser profile if the temporary browser is unavailable.')
+        if mode == "brave":
+            head += (' Use only the registered chrome-devtools MCP. If Brave requests remote debugging '
+                     'approval, wait for the operator. Do not enable debugging, switch browsers or '
+                     'use another profile to bypass approval.')
         if mode == "personal" and provider != "claude":
             head += (' If Chrome shows “Allow remote debugging?”, wait for the operator to allow '
                      'the connection. If the browser tool times out connecting, report that to ' + report_to + '.')
@@ -1674,7 +1726,7 @@ def prompt_text(spec: dict, provider: str, standalone: bool = False) -> str:
         head += (" Every tool of " + ", ".join(spec["tools"]["approve_all"])
                  + " is approved, including tools that run arbitrary code on that "
                  "host: use only what the task needs.")
-    if provider == "codex" and ("browser" in spec["tools"] or mode == "personal"):
+    if provider == "codex" and ("browser" in spec["tools"] or mode in ("personal", "brave")):
         head += (" Browser approves all known chrome-devtools tools, including "
                  "arbitrary JavaScript, saving host files and uploading local files.")
     return (head + " If a tool you need is missing, report it to " + report_to

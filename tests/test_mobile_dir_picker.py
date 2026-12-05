@@ -560,3 +560,39 @@ def test_browse_search_and_last_used_keep_preset_index_and_permission(tmp_path, 
     assert 'chrome-devtools' in launched[0]['tools']['mcp']
     last = app.catalog(epoch, configurable=True)['last_directory']
     assert last['path'] == str(target) and last['index'] == 1 and last['native_browser'] is True
+
+
+def test_brave_launch_from_browsed_folder_requires_offered_mode(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    target = root / 'selected'
+    target.mkdir()
+    monkeypatch.setenv('AGENTSTACK_SPAWN_ROOTS', str(root))
+    source = {**local_catalog(), 'dirs': [{'path': str(root)}],
+              'native_browser_dirs': [],
+              'browser_modes': {'hermes': ['off', 'temporary', 'personal', 'brave']},
+              'brave_browser_status': {'reason': '', 'unavailable': False}}
+    launched = []
+
+    def launch(body):
+        launched.append(body)
+        return {'ok': True, 'child_name': 'FixtureAgent'}
+
+    app = mobile_spawn.MobileSpawn(
+        lambda: source, launch, None,
+        directories=lambda path, mode: dashboard.spawn_directory_suggestions(path, mode=mode),
+        search=dashboard.spawn_directory_search)
+    epoch = 'a'*32
+    catalog = app.catalog(epoch, configurable=True)
+    [entry] = app.folders(epoch, catalog['catalog'], 0)['directories']
+    value = dict(payload(catalog), directory=entry['index'], harness='hermes',
+                 effort=None, browser_mode='brave', remember_directory=True)
+    value.pop('browser')
+    assert app.launch(epoch, value)['state'] == 'ready'
+    assert launched[0]['dir'] == str(target)
+    assert launched[0]['tools']['browser_mode'] == 'brave'
+    source['browser_modes']['hermes'].remove('brave')
+    catalog = app.catalog(epoch, configurable=True)
+    [entry] = app.folders(epoch, catalog['catalog'], 0)['directories']
+    with pytest.raises(mobile_spawn.SpawnError, match='invalid_launch'):
+        app.launch(epoch, dict(value, catalog=catalog['catalog'], directory=entry['index'], receipt='c'*32))
+    assert len(launched) == 1

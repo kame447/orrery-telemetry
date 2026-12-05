@@ -188,9 +188,9 @@ def test_browser_icon_opens_three_modes_and_posts_the_choice(phone):
     assert js("document.querySelector('#spawn-browser').getAttribute('aria-label')") == 'Browser: My Chrome'
     js("document.querySelector('#spawn-browser').click()")
     wait("document.querySelector('#spawn-browser-menu').matches(':popover-open')")
-    assert js("[...document.querySelectorAll('#spawn-browser-menu button:not([hidden])')].map(b=>b.textContent)") == [
+    assert js("[...document.querySelectorAll('#spawn-browser-menu button[data-browser-mode]:not([hidden])')].map(b=>b.textContent)") == [
         'Off','Temporary Chrome','My Chrome']
-    js("document.querySelectorAll('#spawn-browser-menu button')[1].click()")
+    js("document.querySelector('#spawn-browser-menu button[data-browser-mode=temporary]').click()")
     assert js("document.querySelector('#spawn-browser').dataset.browserMode") == 'temporary'
     js("document.querySelector('#spawn-editor').requestSubmit()")
     assert js("document.querySelector('#spawn-summary').textContent.includes('Temporary Chrome')")
@@ -216,9 +216,9 @@ def test_my_chrome_diagnosis_controls_default_and_manual_choice(phone, modes, fa
     assert js("document.querySelector('#spawn-notice').textContent") == 'My Chrome: ' + reason
     js("document.querySelector('#spawn-browser').click()")
     wait("document.querySelector('#spawn-browser-menu').matches(':popover-open')")
-    assert js("document.querySelector('#spawn-browser-menu button:last-child').disabled") is unavailable
+    assert js("document.querySelector('#spawn-browser-menu button[data-browser-mode=personal]').disabled") is unavailable
     if not unavailable:
-        js("document.querySelector('#spawn-browser-menu button:last-child').click()")
+        js("document.querySelector('#spawn-browser-menu button[data-browser-mode=personal]').click()")
         assert js("document.querySelector('#spawn-browser').dataset.browserMode") == 'personal'
     js("document.querySelector('#spawn-editor').requestSubmit()")
     assert js("document.querySelector('#spawn-notice').textContent") == 'My Chrome: ' + reason
@@ -236,7 +236,7 @@ def test_switching_to_antigravity_hides_tools_and_clears_the_launch_selection(ph
     })
     open_local_editor(phone, lambda: catalog)
     js("""document.querySelector('#spawn-browser').click();
-        document.querySelectorAll('#spawn-browser-menu button')[1].click();
+        document.querySelector('#spawn-browser-menu button[data-browser-mode=temporary]').click();
         document.querySelector('#spawn-model-chip').click();
         document.querySelector('#spawn-provider-tabs [aria-label=Antigravity]').click();""")
     assert js("document.querySelector('#spawn-tools').hidden")
@@ -280,7 +280,7 @@ def test_five_harnesses_offer_the_three_computer_use_modes(phone, provider, harn
         js("([...document.querySelectorAll('#spawn-computer-menu button')].find(b=>b.textContent==="+json.dumps(label)+")).click()")
         assert js("document.querySelector('#spawn-computer').dataset.computerMode") == mode
     js("""document.querySelector('#spawn-browser').click();
-        document.querySelectorAll('#spawn-browser-menu button')[1].click();
+        document.querySelector('#spawn-browser-menu button[data-browser-mode=temporary]').click();
         const task=document.querySelector('#spawn-task');task.value='Review the workspace.';
         task.dispatchEvent(new Event('input'));document.querySelector('#spawn-editor').requestSubmit();""")
     assert js("document.querySelector('#spawn-summary').textContent.includes('View')")

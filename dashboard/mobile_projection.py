@@ -92,7 +92,7 @@ def effort_step(harness, model, effort, efforts=None):
 
 
 # The words the desktop's agent card uses for Browser use, in its order.
-BROWSER_MODES = ('off', 'temporary', 'personal')
+BROWSER_MODES = ('off', 'temporary', 'personal', 'brave')
 # The model name the desktop card shows; a display label, never a path.
 DISPLAY = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._:+-]{0,39}\Z')
 STATES = {'run', 'idle', 'finished', 'gone', 'retired', 'unknown'}
