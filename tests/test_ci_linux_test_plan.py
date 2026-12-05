@@ -105,10 +105,47 @@ def test_xdist_evidence_records_only_the_cases_assigned_to_each_os(tmp_path, mon
     )
     for lane, expected, total in (("macos", protected, 3), ("ubuntu", portable, 1)):
         report = tmp_path / f"{lane}.json"
+        timing = tmp_path / f"{lane}-timing.json"
         run = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "scripts.ci_linux_test_plan",
-             "-n", "2", "--dist", "loadfile", f"--ci-linux-lane={lane}", f"--ci-linux-evidence={report}"],
+             "-n", "2", "--dist", "loadfile", f"--ci-linux-lane={lane}", f"--ci-linux-evidence={report}", f"--ci-linux-timing={timing}"],
             cwd=tmp_path, capture_output=True, text=True, check=True,
         )
         assert f"{total} passed" in run.stdout
         assert plan.read_reports(report) == [[expected, "passed"]]
+
+        records = json.loads(timing.read_text(encoding="utf-8"))
+        assert len(records) == 1
+        case, worker, phases = records[0]
+        assert case == expected and worker in {"gw0", "gw1"}
+        assert set(phases) == {"setup", "call", "teardown"}
+        assert all(type(value) is int and value >= 0 for value in phases.values())
+        assert "value1" not in timing.read_text(encoding="utf-8")
+
+
+def test_timing_is_advisory_and_does_not_change_outcome_records(tmp_path):
+    from types import SimpleNamespace
+
+    case = "test_sample.py::test_example[private-value]"
+    key = plan.case_key(case)
+    profiles = []
+    for opt_in in (False, True):
+        path = tmp_path / f"result-{opt_in}.json"
+        timing = tmp_path / f"timing-{opt_in}.json"
+        recorder = plan.CaseEvidence(path, "ubuntu", timing if opt_in else None)
+        for phase, outcome, duration in (("setup", "passed", 0.125),
+                                         ("call", "failed", 0.250),
+                                         ("teardown", "passed", 0.375)):
+            recorder.pytest_runtest_logreport(SimpleNamespace(
+                nodeid=case, when=phase, outcome=outcome,
+                passed=outcome == "passed", duration=duration,
+            ))
+        recorder.pytest_sessionfinish()
+        profiles.append(plan.read_reports(path))
+        assert timing.exists() == opt_in
+        if opt_in:
+            assert json.loads(timing.read_text()) == [[key, "local", {
+                "setup": 125, "call": 250, "teardown": 375,
+            }]]
+            assert "private-value" not in timing.read_text()
+    assert profiles == [[[key, "failed"]], [[key, "failed"]]]
