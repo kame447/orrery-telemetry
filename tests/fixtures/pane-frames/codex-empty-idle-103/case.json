@@ -1,5 +1,5 @@
 {
-  "id": "codex-empty-idle-103",
+    "id": "codex-empty-idle-103",
   "harness": "codex",
   "expected": "accept",
   "expected_reason": "empty-idle-composer",
