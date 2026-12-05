@@ -115,12 +115,16 @@ def test_xdist_evidence_records_only_the_cases_assigned_to_each_os(tmp_path, mon
         assert plan.read_reports(report) == [[expected, "passed"]]
 
         records = json.loads(timing.read_text(encoding="utf-8"))
-        assert len(records) == 1
-        case, worker, phases = records[0]
-        assert case == expected and worker in {"gw0", "gw1"}
-        assert set(phases) == {"setup", "call", "teardown"}
-        assert all(type(value) is int and value >= 0 for value in phases.values())
+        expected_timings = ({protected, plan.case_key("test_sample.py::test_portable[value2]"),
+                             "test_sample.py::test_new"} if lane == "macos" else {portable})
+        assert len(records) == len(expected_timings)
+        assert {case for case, _, _ in records} == expected_timings
+        for case, worker, phases in records:
+            assert worker in {"gw0", "gw1"}
+            assert set(phases) == {"setup", "call", "teardown"}
+            assert all(type(value) is int and value >= 0 for value in phases.values())
         assert "value1" not in timing.read_text(encoding="utf-8")
+        assert "value2" not in timing.read_text(encoding="utf-8")
 
 
 def test_timing_is_advisory_and_does_not_change_outcome_records(tmp_path):
@@ -149,3 +153,31 @@ def test_timing_is_advisory_and_does_not_change_outcome_records(tmp_path):
             }]]
             assert "private-value" not in timing.read_text()
     assert profiles == [[[key, "failed"]], [[key, "failed"]]]
+
+
+def test_macos_timing_does_not_add_untracked_failed_or_skipped_cases_to_gate(tmp_path):
+    from types import SimpleNamespace
+
+    path = tmp_path / "macos.json"
+    timing = tmp_path / "macos-timing.json"
+    recorder = plan.CaseEvidence(path, "macos", timing)
+    protected = min(plan.MACOS_CASES)
+    failed = "test_sample.py::test_untracked_failure[private-value]"
+    skipped = "test_sample.py::test_untracked_skip"
+    for case, phase, outcome in ((protected, "call", "passed"),
+                                 (failed, "call", "failed"),
+                                 (skipped, "setup", "skipped")):
+        recorder.pytest_runtest_logreport(SimpleNamespace(
+            nodeid=case, when=phase, outcome=outcome,
+            passed=outcome == "passed", duration=0.125,
+        ))
+    recorder.pytest_runtest_logreport(SimpleNamespace(
+        nodeid=failed, when="call", outcome="failed", passed=False,
+        duration=99.0, context="subtest",
+    ))
+    recorder.pytest_sessionfinish()
+    assert plan.read_reports(path) == [[protected, "passed"]]
+    assert {case: phases for case, _, phases in json.loads(timing.read_text())} == {
+        protected: {"call": 125}, plan.case_key(failed): {"call": 125}, skipped: {"setup": 125},
+    }
+    assert "private-value" not in timing.read_text()
