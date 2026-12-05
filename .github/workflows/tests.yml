@@ -7,20 +7,25 @@ on:
     branches: [master]
   pull_request:
   schedule:
-    - cron: '23 3 * * 1'
+    - cron: '17 18 * * *'
   workflow_dispatch:
 
 concurrency:
   # Match the core workflow's queued-run policy. Preserve each weekly run.
-  # Use the same Actions expression for the key and classification step.
   group: >-
-    ${{ format('{0}-ubuntu-latest-windows-latest-macos-latest-{1}-{2}-{3}-{4}-{5}-{6}-{7}',
+    ${{ format('{0}-ubuntu-latest-windows-latest-macos-latest-{1}-{2}-{3}-{4}-{5}-{6}',
       github.workflow, github.event_name, github.ref, github.sha,
       github.event.pull_request.base.sha || github.event.before || 'full-history',
       github.event.pull_request.head.sha || 'checkout',
-      vars.ORRERY_CI_SHADOW == 'off' && 'selected' || 'shadow',
       github.event_name == 'schedule' && github.run_id || 'same-request') }}
   cancel-in-progress: false
+
+env:
+  PANE_ELIGIBLE: >-
+    ${{ github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (github.event.pull_request.base.ref == 'sync/full-upstream-align-20261129' ||
+         (github.event.pull_request.base.ref == 'master' && vars.ORRERY_CI_PANE_SELECTED == 'on')) }}
 
 jobs:
   docs:
@@ -41,39 +46,42 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          CI_MODE: ${{ vars.ORRERY_CI_SHADOW == 'off' && 'selected' || 'shadow' }}
         run: |
           scope=all
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             scope=$(python3 scripts/ci_test_scope.py "$PR_BASE" "$PR_HEAD") || scope=all
           fi
+          if [[ "$scope" == pane && "$PANE_ELIGIBLE" == true ]]; then
+            python3 scripts/ci_test_scope.py --verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA" || scope=all
+          fi
           case "$scope" in
+            pane) if [[ "$PANE_ELIGIBLE" != true ]]; then scope=all; fi ;;
             docs|quota|mail|dashboard|mcp|hooks|provider|installer|os|all) ;;
             *) scope=all ;;
           esac
           shadow=false
-          if [[ "$scope" != all && "$CI_MODE" != selected ]]; then
+          if [[ "$scope" != all && "$scope" != pane ]]; then
             shadow=true
           fi
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
           echo "shadow=$shadow" >> "$GITHUB_OUTPUT"
           echo "Test scope: $scope (shadow: $shadow)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-python@v5
-        if: steps.scope.outputs.scope == 'docs'
+        if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'
         with:
           python-version: "3.12"
       - name: Install documentation test dependencies
-        if: steps.scope.outputs.scope == 'docs'
+        if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'
         run: python -m pip install pytest pytest-timeout
       - name: Check documentation and publication hygiene
-        if: steps.scope.outputs.scope == 'docs'
+        if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'
         run: >-
           PYTHONPATH=. python -m pytest --noconftest -q tests/test_ci_test_scope.py
           tests/test_docs_consistency.py tests/test_changelog_release.py tests/test_no_personal_identifiers.py
 
   secret-service-linux:
     needs: docs
-    if: ${{ !cancelled() && ((needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'quota') || needs.docs.outputs.shadow == 'true') }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
     # 合成storeだけ。WSL/D-Bus/unlockや実providerの受入ではない。
     runs-on: ubuntu-latest
     name: native credential references (Ubuntu)
@@ -100,30 +108,36 @@ jobs:
 
   pane-frame-replay:
     needs: docs
-    if: ${{ !cancelled() && ((needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'quota') || needs.docs.outputs.shadow == 'true') }}
+    if: ${{ !cancelled() }}
     # Real dashboard refusal frames, redacted to geometry, plus the mutation
     # matrix. No harness, node, tmux or provider account is needed.
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    name: pane frame replay (Ubuntu)
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["3.11", "3.12", "3.14"]' || '["3.12"]') }}
+    name: pane frame replay (Ubuntu, Python ${{ matrix.python-version }})
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
       - name: Install test tools
         run: python -m pip install pytest pytest-timeout
       - name: Replay real frames and the mutation matrix
         env:
           PYTHONPATH: .
-        run: >-
-          python -m pytest -q
-          tests/test_pane_frame_replay.py tests/test_pane_frame_mutations.py
-          tests/test_pane_frame_redact.py tests/test_terminal_exit_guard.py
+        run: |
+          set -euo pipefail
+          files=$(python -m scripts.ci_test_scope --pane-replay-tests)
+          test_paths=()
+          while IFS= read -r file; do test_paths+=("$file"); done <<< "$files"
+          python -m pytest -q "${test_paths[@]}"
 
   portable-startup:
     needs: docs
-    if: ${{ !cancelled() && (needs.docs.outputs.scope != 'docs' || needs.docs.outputs.shadow == 'true') }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
     # These regressions cover portable components, not a full Windows install.
     runs-on: windows-latest
     name: portable startup (Windows)
@@ -152,7 +166,7 @@ jobs:
 
   watcher-linux:
     needs: docs
-    if: ${{ !cancelled() && ((needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'quota') || needs.docs.outputs.shadow == 'true') }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
     # The Mail watcher is the one component that behaves differently on Linux:
     # fswatch there is inotify, which reports a signal in a brand-new recipient
     # folder late or not at all. Only the watcher's tests run here, with the
@@ -174,9 +188,52 @@ jobs:
           # -s keeps the measured delivery latencies in the log.
           PYTHONPATH=. python -m pytest -q -s tests/test_mail_watcher_recovery_scan.py tests/test_notify_importance_filter.py
 
+  portable-full-linux:
+    needs: docs
+    if: ${{ !cancelled() && needs.docs.outputs.scope == 'all' }}
+    runs-on: ubuntu-latest
+    name: portable full cases (Ubuntu, Python 3.12)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.3.0"
+      - name: Install system test dependencies
+        run: sudo apt-get update && sudo apt-get install -y tmux lsof fswatch
+      - name: Install test tools into a private interpreter
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
+          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist uv -e ./packages/agentstack_mail
+          echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Run the migrated full cases
+        env:
+          PYTHONPATH: .:packages/agentstack_mail/src
+        run: |
+          set -euo pipefail
+          files=$(python3 -m scripts.ci_linux_test_plan files)
+          mapfile -t test_paths <<< "$files"
+          python3 -m pytest -q -n 3 --dist loadfile -p scripts.ci_linux_test_plan \
+            --ci-linux-lane=ubuntu --ci-linux-evidence="$RUNNER_TEMP/ubuntu.json" \
+            --ci-linux-timing="$RUNNER_TEMP/ubuntu-timing.json" "${test_paths[@]}"
+      - name: Upload Linux split case evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-split-evidence-ubuntu
+          path: |
+            ${{ runner.temp }}/ubuntu.json
+            ${{ runner.temp }}/ubuntu-timing.json
+          if-no-files-found: error
+          overwrite: true
+
   tests:
     needs: docs
-    if: ${{ !cancelled() && (needs.docs.outputs.scope != 'docs' || needs.docs.outputs.shadow == 'true') }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
     # 対応 OS は macOS（README「対応環境」）。ubuntu で回すと launchd / launchctl /
     # mailctl の rehearsal が環境不在で落ち、対応外の失敗と本物の回帰が混ざる。
     # 2026-09-03 の公開まで ubuntu で 22 run 連続赤だったのはこれ。
@@ -188,8 +245,8 @@ jobs:
         # 下限は誰も踏まないし、新しい Python が出た日に上限が黙って動く。
         # 3.10 は 2026-09-04 に対応から外した（import は通るが mail のテストが 38 件落ちる）。
         # macOS の job は同時に 5 つまでで、1 本に約 1 時間かかる。PR ごとに 3 本回すと
-        # 待ちが数時間になるので、PR では 3.12 だけ回し、両端の 3.11 と 3.14 は master で回す。
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.11", "3.12", "3.14"]') }}
+        # PR と master push は 3.12 のみ。3.11・3.14 は日次と手動の全件検証で必ず回す。
+        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["3.11", "3.12", "3.14"]' || '["3.12"]') }}
     name: tests (python ${{ matrix.python-version }})
     steps:
       - uses: actions/checkout@v4
@@ -230,8 +287,7 @@ jobs:
               assert Path(module.__file__).resolve().is_relative_to(site), module.__name__
           PYTHON
       - name: Run the selected area tests and dashboard smoke tests
-        id: selected
-        if: ${{ needs.docs.outputs.scope != '' && needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'all' }}
+        if: ${{ needs.docs.outputs.shadow == 'true' && needs.docs.outputs.scope != 'docs' }}
         env:
           PYTHONPATH: .:packages/agentstack_mail/src
           TEST_SCOPE: ${{ needs.docs.outputs.scope }}
@@ -242,23 +298,36 @@ jobs:
       # 対象から外れるので、ディレクトリは明示して数を数えられるようにする。
       - name: Run full tests
         id: full
-        if: ${{ !cancelled() && steps.test-tools.outcome == 'success' && (needs.docs.outputs.scope == 'all' || needs.docs.outputs.shadow == 'true') }}
+        if: ${{ !cancelled() && steps.test-tools.outcome == 'success' }}
+        env:
+          TEST_SCOPE: ${{ needs.docs.outputs.scope }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           set -euo pipefail
           # tests/windows/ is the community Windows lane; its conftest already skips collection off win32,
           # and --ignore keeps that explicit here.
+          # The pane replay ledger runs on Ubuntu at the same Python versions.
+          files=$(python -m scripts.ci_test_scope --pane-replay-tests)
+          replay_args=()
+          while IFS= read -r file; do replay_args+=("--ignore=$file"); done <<< "$files"
+          set --
+          if [[ "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 ]]; then
+            set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-linux-evidence="$RUNNER_TEMP/macos.json" \
+              --ci-linux-timing="$RUNNER_TEMP/macos-timing.json"
+          fi
           # -n auto: the suite is a long tail of process-spawning rehearsals (12 min serial on
           # this runner); --dist loadfile keeps one file's tests on one worker, since files
           # share fixtures and fake homes.
-          PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile \
+          PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile "$@" \
             --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
-            tests/ --ignore=tests/windows integrations/ packages/agentstack_mail/tests/
+            tests/ --ignore=tests/windows "${replay_args[@]}" integrations/ packages/agentstack_mail/tests/
       - name: Compare selected and full pytest reports
         if: ${{ !cancelled() && needs.docs.outputs.scope != 'docs' && needs.docs.outputs.shadow == 'true' }}
         run: |
-          python3 scripts/ci_shadow_report.py "$RUNNER_TEMP/ci-selected.xml" "$RUNNER_TEMP/ci-full.xml" >> "$GITHUB_STEP_SUMMARY"
+          set -o pipefail
+          python3 scripts/ci_shadow_report.py "$RUNNER_TEMP/ci-selected.xml" "$RUNNER_TEMP/ci-full.xml" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build and inspect agentstack-mail distribution
-        if: ${{ !cancelled() && (steps.full.outcome == 'success' || (needs.docs.outputs.shadow == 'false' && needs.docs.outputs.scope != 'quota' && steps.selected.outcome == 'success')) }}
+        if: ${{ !cancelled() && steps.full.outcome == 'success' }}
         run: |
           set -euo pipefail
           python3 -m build packages/agentstack_mail --outdir /tmp/agentstack-mail-dist
@@ -266,12 +335,31 @@ jobs:
           python3 packages/agentstack_mail/tests/verify_artifact.py /tmp/agentstack-mail-dist/agentstack_mail-0.0.0.tar.gz
           python3 -m pip install --force-reinstall --no-deps /tmp/agentstack-mail-dist/agentstack_mail-0.0.0-py3-none-any.whl
           python3 packages/agentstack_mail/tests/verify_installed_contract.py
+      - name: Upload Linux split case evidence
+        if: ${{ needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-split-evidence-macos
+          path: ${{ runner.temp }}/macos.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload advisory macOS phase timings
+        if: ${{ !cancelled() && steps.full.outcome == 'success' && needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-full-timing
+          path: ${{ runner.temp }}/macos-timing.json
+          if-no-files-found: warn
+          overwrite: true
 
   test-plan:
     name: selected tests passed
-    needs: [docs, secret-service-linux, pane-frame-replay, portable-startup, watcher-linux, tests]
+    needs: [docs, secret-service-linux, pane-frame-replay, portable-startup, watcher-linux, portable-full-linux, tests]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     env:
       SCOPE: ${{ needs.docs.outputs.scope }}
       SHADOW: ${{ needs.docs.outputs.shadow }}
@@ -281,19 +369,35 @@ jobs:
       SECRET: ${{ needs.secret-service-linux.result }}
       PANE: ${{ needs.pane-frame-replay.result }}
       WATCHER: ${{ needs.watcher-linux.result }}
+      PORTABLE: ${{ needs.portable-full-linux.result }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Recheck the exact merge tree before accepting pane-only coverage
+        if: env.SCOPE == 'pane'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/ci_test_scope.py --verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"
       - name: Verify the selected jobs ran and passed
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          results="$MACOS $WINDOWS $SECRET $PANE $WATCHER"
-          echo "Scope: $SCOPE (shadow: $SHADOW). Results: docs=$DOCS macOS=$MACOS Windows=$WINDOWS secret=$SECRET pane=$PANE watcher=$WATCHER" | tee -a "$GITHUB_STEP_SUMMARY"
-          [[ "$DOCS" == success ]] || exit 1
-          case "$SCOPE:$SHADOW" in
-            docs:false)  [[ "$results" == "skipped skipped skipped skipped skipped" ]] ;;
-            quota:false) [[ "$results" == "success success skipped skipped skipped" ]] ;;
-            all:false|docs:true|quota:true) [[ "$results" == "success success success success success" ]] ;;
-            mail:*|dashboard:*|mcp:*|hooks:*|provider:*|installer:*|os:*)
-              [[ "$SHADOW" == true || "$SHADOW" == false ]] &&
-                [[ "$results" == "success success success success success" ]] ;;
-            *)      exit 1 ;;
-          esac
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            | python3 -m scripts.ci_runner_plan | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Download Linux split case evidence
+        if: env.SCOPE == 'all'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-split-evidence-*
+          path: ${{ runner.temp }}/linux-split-evidence
+          merge-multiple: true
+      - name: Verify full cases ran once on the assigned OS
+        if: env.SCOPE == 'all'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m scripts.ci_linux_test_plan verify "$RUNNER_TEMP/linux-split-evidence" | tee -a "$GITHUB_STEP_SUMMARY"

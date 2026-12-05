@@ -2354,7 +2354,7 @@ deliver_worker "$3" PersistentBot 12 Sender subject high 1
     assert result.returncode == 0, result.stderr
     if mode == "interactive":
         assert result.stdout.splitlines() == [
-            "submit %1 ORRERY Mail notification: message #12 from Sender [high]: subject. Please call fetch_inbox to read it.",
+            "submit %1 ORRERY Mail notification: message #12 from Sender [high]: subject. Please call fetch_inbox to read it (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default).",
             "success watcher",
         ]
         assert not signal_file.exists()
