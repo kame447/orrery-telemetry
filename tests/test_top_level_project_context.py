@@ -1,6 +1,16 @@
 """Top-level launcher boundary with real Git and isolated external-command doubles."""
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 import json
 import os
 from pathlib import Path
@@ -12,6 +22,8 @@ import tempfile
 import time
 import unittest
 
+import pytest
+
 from _installed_client_payload import copy_client_library
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +33,36 @@ KEYS = ("AGENTSTACK_PROJECT_KEY", "PROJECT_KEY", "AGENTSTACK_PROJECT_REPOSITORY"
         "AGENTSTACK_PROJECT_WORK_DIR", "AGENTSTACK_PROJECT_WORKTREE_ROOT",
         "AGENTSTACK_PROTECTED_ROOTS", "AGENTSTACK_EXTRA_PROTECTED_ROOTS", "AGENTSTACK_PROTECTION_CONTEXT", "AGENTSTACK_PROJECT_CONTEXT",
         "AGENTSTACK_LOOKUP_PROJECT_KEY", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX top-level launchers")
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+@pytest.mark.parametrize("session", ["TestAgent", "=QA '\" [*]? $HOME; \\\nsecond line"])
+def test_tmux_clear_git_command(shell: str, session: str, tmp_path: Path) -> None:
+    shell_bin = shutil.which(shell)
+    if shell_bin is None:
+        pytest.skip(f"{shell} is required")
+    shell_options = ["-f", "-o", "EQUALS"] if shell == "zsh" else []
+    tmux = tmp_path / "tmux stub"
+    tmux.write_text("#!/bin/sh\nprintf '%s\\000' \"$@\"\n")
+    tmux.chmod(0o755)
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), "LC_ALL": "C"}
+    command = subprocess.run(
+        ["/bin/bash", "-c", '. "$1"; TMUX_BIN="$2"; ags_tmux_clear_git_command "$3"',
+         "test", str(ROOT / "bin/lib/agentstack-launch.sh"), str(tmux), session],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10, check=True,
+    ).stdout
+    result = subprocess.run(
+        [shell_bin, *shell_options, "-c", command],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert " -t =" not in command
+    expected = "".join(
+        f"set-environment\0-r\0-t\0={session}\0{name}\0"
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
+    )
+    assert result.stdout == expected
 
 
 @unittest.skipIf(os.name == "nt", "POSIX top-level launchers")
@@ -846,7 +888,3 @@ raise SystemExit(subprocess.run([os.environ["TEST_REAL_TMUX"], "-S", os.environ[
                                  str(ROOT / "bin/lib/agentstack-launch.sh"), str(self.bin), str(self.root / "missing")],
                                 cwd=self.root, env={**self.env, **self.ambient}, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
-
-
-if __name__ == "__main__":
-    unittest.main()

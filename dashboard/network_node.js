@@ -14,6 +14,13 @@ const SCIENTISTS=["Leeuwenhoek","Boltzmann","Arrhenius","Ramanujan",
   // Added 2026-06-26 (round 3)
   "Somerville","Lavoisier","Lovelace","Goodall","Pauling","Noether",
   "Yukawa","Hopper","Lamarr","Bose","Watt"].sort((a,b)=>b.length-a.length);
+function initials(name){
+  name=String(name).trim();
+  const words=name.replace(/([A-Z])([A-Z][a-z])/g,'$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g,'$1 $2').match(/[A-Za-z0-9]+/g)||[];
+  return words.length>=2?(words[0][0]+words[1][0]).toUpperCase()
+    :Array.from(name).slice(0,2).join('').toUpperCase()||'??';
+}
 function scientistOf(name){
   for(const s of SCIENTISTS)
     if(name.toLowerCase().endsWith(s.toLowerCase()))return s;
@@ -241,5 +248,5 @@ function render(name,g,{selected=false,avatar=scientistOf}={}){
     }
     return grp;
 }
-window.OrreryNetworkNode={render,scientistOf,portURL,portraitFallback,providerKeyFor,providerBadge,assetURL,renderLiveStateBubble};
+window.OrreryNetworkNode={initials,render,scientistOf,portURL,portraitFallback,providerKeyFor,providerBadge,assetURL,renderLiveStateBubble};
 })();

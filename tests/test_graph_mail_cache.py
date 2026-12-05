@@ -40,9 +40,10 @@ def mail(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_GRAPH_CACHE", {"ts": 0, "data": None, "mail": None})
     builds = []
 
-    def build():
+    def build(*, lineage_only=False):
         builds.append(time.time())
-        return {"nodes": [], "edges": [], "spawn": [], "n": len(builds)}
+        return {"nodes": [], "edges": [], "spawn": [], "n": len(builds),
+                "lineage_only": lineage_only}
 
     monkeypatch.setattr(graph_data, "build_graph", build)
 
@@ -68,6 +69,22 @@ def test_without_new_mail_the_eight_second_cache_stays(mail):
     for _ in range(5):
         server._raw_graph()
     assert len(builds) == 1
+
+
+def test_full_graph_can_satisfy_a_lineage_read_but_not_the_reverse(mail):
+    builds, write = mail
+    lineage = server._raw_graph(lineage_only=True)
+    assert lineage["lineage_only"] is True
+    assert server._raw_graph(lineage_only=True) is lineage
+    full = server._raw_graph()
+    assert full["lineage_only"] is False
+    assert server._raw_graph(lineage_only=True) is full
+    assert len(builds) == 2
+
+    write("INSERT INTO messages VALUES (2, 'new')")
+    assert server._raw_graph(lineage_only=True)["lineage_only"] is True
+    assert server._raw_graph()["lineage_only"] is False
+    assert len(builds) == 4
 
 
 def test_recipients_written_after_the_message_rebuild_again(mail):
@@ -245,8 +262,8 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
     builds, _ = mail
     lineage = [{"source": "Parent", "target": "Child", "type": "spawn"}]
 
-    def build():
-        builds.append(1)
+    def build(*, lineage_only=False):
+        builds.append(lineage_only)
         return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
                 "edges": [], "spawn": list(lineage)}
 
@@ -264,12 +281,12 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
 
         assert fetch("spawn_only") == lineage
         assert fetch("topology_only") == lineage
-        assert len(builds) == 1
+        assert builds == [True, False]
         lineage.clear()
         server.invalidate_display_reuse()
-        assert fetch("spawn_only") == []
         assert fetch("topology_only") == []
-        assert len(builds) == 2
+        assert fetch("spawn_only") == []
+        assert builds == [True, False, False]
     finally:
         http.shutdown()
         http.server_close()
@@ -286,7 +303,7 @@ def test_inflight_http_projection_is_not_reused_after_invalidation(mail, monkeyp
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
     answers = []
 
-    def build():
+    def build(*, lineage_only=False):
         builds.append(1)
         first = len(builds) == 1
         if first:
@@ -428,7 +445,7 @@ def test_demo_wal_change_invalidates_real_http_graph_reuse(mail, monkeypatch, tm
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
     lineage = [edge]
 
-    def build():
+    def build(*, lineage_only=False):
         builds.append(1)
         return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
                 "edges": [], "spawn": list(lineage)}
@@ -449,13 +466,13 @@ def test_demo_wal_change_invalidates_real_http_graph_reuse(mail, monkeypatch, tm
             assert not data.get("degraded"), data
             return data["spawn"]
 
-        assert fetch("spawn_only") == [edge]
         assert fetch("topology_only") == [edge]
+        assert fetch("spawn_only") == [edge]
         assert len(builds) == 1
         lineage.clear()
         (tmp_path / "mail" / "storage.sqlite3-wal").write_bytes(b"new")
-        assert fetch("spawn_only") == []
         assert fetch("topology_only") == []
+        assert fetch("spawn_only") == []
         assert len(builds) == 2
     finally:
         http.shutdown()
@@ -473,7 +490,7 @@ def test_background_http_refresh_cannot_republish_invalidated_lineage(mail, monk
     started, release = threading.Event(), threading.Event()
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
 
-    def build():
+    def build(*, lineage_only=False):
         builds.append(1)
         n = len(builds)
         if n == 2:

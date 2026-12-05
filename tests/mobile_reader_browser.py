@@ -133,6 +133,14 @@ def serve_reader(session=None):
                 return self.send(payload or {}, status=200 if payload else 503)
             if path == '/view/spawn' and state.get('spawn_catalog'):
                 return self.send(state['spawn_catalog'])
+            if path in {'/view/spawn/dirs', '/view/spawn/dir-search'}:
+                query = parse_qs(urlsplit(self.path).query)
+                directory = int(query.get('directory', ['0'])[0])
+                if path == '/view/spawn/dirs':
+                    listing = state.get('spawn_dirs', {}).get(directory)
+                else:
+                    listing = state.get('spawn_search', {}).get((directory, query['q'][0]))
+                return self.send(listing or {'error': 'folder_unavailable'}, status=200 if listing else 404)
             if path == '/view/snapshot':
                 return self.send(snapshot)
             if path == '/view/conversation':
@@ -289,6 +297,20 @@ def phone(request):
         yield from cdp_reader(cdp, origin, size, state)
 
 
+def fail_snapshot_fetch(js, wait, *, elapsed_seconds):
+    js(f"""(() => {{
+      const now=performance.now.bind(performance);
+      performance.now=()=>now()+{elapsed_seconds * 1000};
+      const request=window.fetch.bind(window);
+      window.fetch=async(url,...options)=>{{
+        if(String(url).startsWith('/view/snapshot?'))throw new TypeError('Fixture snapshot fetch failed');
+        return request(url,...options);
+      }};
+      document.dispatchEvent(new Event('visibilitychange'));
+    }})()""")
+    wait("document.querySelector('#health').textContent.includes('Observations unavailable. The last snapshot is retained.')")
+
+
 def cdp_reader(cdp, origin, size, state):
     tab = client = None
     old_timeout = socket.getdefaulttimeout()
@@ -299,6 +321,8 @@ def cdp_reader(cdp, origin, size, state):
         for method in ['Page.enable', 'Runtime.enable', 'Network.enable']:
             client.call(method)
         client.call('Network.setCacheDisabled', cacheDisabled=True)
+        if state.get('block_quota'):
+            client.call('Network.setBlockedURLs', urls=['*/view/quotas*'])
         client.call('Emulation.setFocusEmulationEnabled', enabled=True)
         width, height = size
         client.call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=2, mobile=True)
@@ -421,6 +445,25 @@ def test_phone_approval_terminal_shows_reason_and_open_terminal(phone):
     js("document.querySelector('.reader-approval-terminal').click()")
     wait("document.querySelector('.reader-approval-terminal')===null")
 
+
+
+def test_phone_approval_card_clears_after_each_request(phone):
+    _, js, wait, state = phone
+    js("document.querySelector('[aria-label=Terminal]').click()")
+    wait("document.querySelector('#terminal-output')?.textContent.includes('Generated terminal tail')")
+    js("window.questionHost = document.querySelector('.reader-question')")
+    for number in (1, 2):
+        state['approval'] = dict(state='terminal', title='dsh approval', body='', reason='',
+                                 message='Approval needs terminal review')
+        wait("document.querySelector('.reader-question:not([hidden])')?.textContent.includes('dsh approval')",
+             timeout=10)
+        state['approval'] = None
+        state['preview_text'] = f'Ready after request {number}'
+        wait("document.querySelector('#terminal-output')?.textContent===" + json.dumps(state['preview_text']),
+             timeout=10)
+        wait("document.querySelector('.reader-question')===window.questionHost && window.questionHost.hidden",
+             timeout=10)
+    assert not [operation for operation, _ in state['calls'] if operation in ('prepare', 'commit', 'keys')]
 
 
 def test_phone_approval_screenshots(phone):
