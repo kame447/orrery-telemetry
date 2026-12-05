@@ -992,6 +992,26 @@ def test_periodic_timer_is_discovered_from_the_saved_prefix(tmp_path, monkeypatc
     assert set(watcher.disturbed) == {label}
     assert "timer unloaded" in watcher.disturbed[label]
 
+    # Explicit persistent labels may be outside the default org.* namespaces.
+    # A replacement PID must be detected even when the timer is still loaded.
+    assert service in watcher.baseline
+    jobs[service] = 999
+    _sample_once(watcher)
+    assert "replaced" in watcher.disturbed[service]
+
+
+@pytest.mark.parametrize("bad_label", ["../not-ours", "-invalid", "com.example/name"])
+def test_explicit_mail_label_rejects_unsafe_names(tmp_path, monkeypatch, bad_label):
+    module = _load_conftest()
+    label, jobs, loaded, _ = _periodic_mail_fixture(tmp_path, monkeypatch, module)
+    jobs[bad_label] = 456
+    (module._REAL_HOME / ".agentstack" / "env.sh").write_text(
+        f"export AGENTSTACK_MAIL_LAUNCHD_LABEL='{bad_label}'\n",
+        encoding="utf-8",
+    )
+    watcher = module._Watcher((label,))
+    assert bad_label not in watcher.baseline
+
 
 @pytest.mark.parametrize("after,reason", [((), "stopped"), ((999,), "replaced")])
 def test_actual_nondefault_mail_listener_loss_is_detected(tmp_path, monkeypatch, after, reason):

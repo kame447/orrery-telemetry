@@ -552,7 +552,7 @@ class _Watcher(threading.Thread):
         configured_labels = [
             settings[key] for key in (
                 "AGENTSTACK_MAIL_AUTOSTART_LABEL", "AGENTSTACK_MAIL_LAUNCHD_LABEL",
-            ) if ORRERY_LABEL.fullmatch(settings.get(key, ""))
+            ) if SAFE_LAUNCHD_LABEL.fullmatch(settings.get(key, ""))
         ]
         # The installer persists the prefix and registers its timer as <prefix>.mail.
         prefix = settings.get("AGENTSTACK_LABEL_PREFIX", "")
