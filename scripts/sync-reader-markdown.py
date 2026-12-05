@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEST = ROOT / "dashboard/mobile/conversation_markdown.js"
 SOURCE = "bridge/conversation_markdown.js"
 DOCUMENT_SOURCE = "bridge/conversation_document.js"
+QUOTE_SOURCE = "bridge/conversation_document_quote.js"
 DOCUMENT_DEST = ROOT / "dashboard/mobile/conversation_document.js"
 
 # Phone Reader uses its own compact quote icon and persistent quote gutter.
@@ -52,11 +53,44 @@ def adapt_document(source: bytes) -> bytes:
     return source
 
 
-def vendor_document(source: bytes) -> bytes:
-    blob = hashlib.sha1(b"blob " + str(len(source)).encode() + b"\0" + source).hexdigest()
-    header = (f"// Source: gyroid-eth/orrery {DOCUMENT_SOURCE} @ blob {blob} "
-              "(PolyForm Perimeter License 1.0.1); mobile quote adapter v1.\n")
-    return header.encode() + adapt_document(source)
+_QUOTE_WRAPPER = (
+    b"  function formatQuote(quote,reply){\n"
+    b"    return root.OrreryDocumentQuote.formatQuote(quote,reply);\n"
+    b"  }"
+)
+_QUOTE_PREFIX = (
+    b"/* Pure document quote formatting for the cockpit and Phone Reader. */\n"
+    b"(function(root){\n  'use strict';\n\n"
+)
+_QUOTE_SUFFIX = (
+    b"\n\n  root.OrreryDocumentQuote=Object.freeze({formatQuote});\n"
+    b"})(typeof window==='undefined'?globalThis:window);\n"
+)
+
+
+def inline_quote(source: bytes, quote: bytes) -> bytes:
+    """Keep the Phone bundle self-contained without copying logic by hand."""
+    if source.count(_QUOTE_WRAPPER) != 1:
+        raise ValueError("Desktop quote wrapper no longer matches; review before updating")
+    if not quote.startswith(_QUOTE_PREFIX) or not quote.endswith(_QUOTE_SUFFIX):
+        raise ValueError("Desktop quote module wrapper no longer matches; review before updating")
+    body = quote[len(_QUOTE_PREFIX):-len(_QUOTE_SUFFIX)]
+    if not body.startswith(b"  const replyMarker=") or not body.endswith(b"  }"):
+        raise ValueError("Desktop quote module body no longer matches; review before updating")
+    return source.replace(_QUOTE_WRAPPER, body, 1)
+
+
+def blob_id(source: bytes) -> str:
+    return hashlib.sha1(b"blob " + str(len(source)).encode() + b"\0" + source).hexdigest()
+
+
+def vendor_document(source: bytes, quote: bytes) -> bytes:
+    header = (
+        f"// Source: gyroid-eth/orrery {DOCUMENT_SOURCE} @ blob {blob_id(source)}; "
+        f"{QUOTE_SOURCE} @ blob {blob_id(quote)} "
+        "(PolyForm Perimeter License 1.0.1); mobile quote adapter v2.\n"
+    )
+    return header.encode() + adapt_document(inline_quote(source, quote))
 
 
 def read_source(repo: Path, ref: str, path: str = SOURCE) -> tuple[str, bytes]:
@@ -83,8 +117,9 @@ def main() -> int:
     args = parser.parse_args()
     if args.document:
         commit, source = read_source(args.source_repo, args.ref, DOCUMENT_SOURCE)
-        generated = vendor_document(source)
-        print(f"Source: {commit}\nSHA-256: {hashlib.sha256(source).hexdigest()}")
+        _, quote = read_source(args.source_repo, commit, QUOTE_SOURCE)
+        generated = vendor_document(source, quote)
+        print(f"Source: {commit}\nSHA-256: {hashlib.sha256(source).hexdigest()}\nQuote SHA-256: {hashlib.sha256(quote).hexdigest()}")
         if DOCUMENT_DEST.read_bytes() == generated:
             print("Bundled document helper matches the reviewed source and adapter.")
             return 0
