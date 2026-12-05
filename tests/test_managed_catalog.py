@@ -141,7 +141,9 @@ def test_dynamic_picker_three_real_endpoints_optional_status_and_no_stale(tmp_pa
     manifest = tmp_path / 'manifest.json'
     urls = ['http://127.0.0.1:' + str(http.server_port) + '/' + path for path in ('one', 'two', 'three')]
     manifest.write_text(json.dumps({'enabled': True, 'backends': {'local-one': {
-        'kind': 'strata', 'model_source': 'server', 'urls': urls}}}))
+        'kind': 'strata', 'model_source': 'server', 'urls': urls,
+        'efforts': ['low', 'high'], 'default_effort': 'high',
+        'model_efforts': {'future': []}}}}))
     generator = tmp_path / 'generator.py'
     generator.write_text('def validate_input(document): return {}\n')
     monkeypatch.setattr(catalog, 'dynamic_selection', lambda *a, **kw: {'python': sys.executable})
@@ -155,6 +157,12 @@ def test_dynamic_picker_three_real_endpoints_optional_status_and_no_stale(tmp_pa
         assert [(r['url_index'], r['id']) for r in public['models'] if r['id'] == 'same'] == [(0, 'same'), (1, 'same'), (2, 'same')]
         assert all(h['available'] == (r['id'] != 'sleeping') for r in public['models'] for h in r['harnesses'])
         assert all(r['context_source'] == 'default' for r in public['models'])
+        declared = [r for r in public['models'] if r['id'] == 'same']
+        assert all(r['effort_default'] == 'high' for r in declared)
+        assert all(h['efforts'] == ['low', 'high'] and h['default_effort'] == 'high'
+                   for r in declared for h in r['harnesses'])
+        assert all(h['efforts'] is None for r in public['models'] if r['id'] == 'future'
+                   for h in r['harnesses'])
         assert 'synthetic-key' not in json.dumps(public) and urls[0] not in json.dumps(public)
         payload.clear()
         failed = catalog.discover_catalog(static, manifest, mode='legacy')[0]

@@ -80,8 +80,9 @@ def test_empty_and_single_project_contract(mail, tmp_path):
 
 
 @pytest.fixture
-def projects(mail, tmp_path):
-    a, b = (tmp_path / name for name in ("project-a", "project-b"))
+def projects(mail, tmp_path, request):
+    a = tmp_path / "project-a"
+    b = tmp_path / getattr(request, "param", "project-b")
     for project in (a, b):
         project.mkdir()
         call(mail, "ensure_project", human_key=str(project))
@@ -90,6 +91,7 @@ def projects(mail, tmp_path):
     return a, b
 
 
+@pytest.mark.parametrize("projects", ["project-b", "project-b.with.dot"], indirect=True)
 def test_legacy_qualified_names_and_mixed_recipient_side_effects(mail, projects):
     a, b = projects
     call(mail, "request_contact", project_key=str(a), from_agent="ProbeSender",
@@ -112,12 +114,15 @@ def test_legacy_qualified_names_and_mixed_recipient_side_effects(mail, projects)
     assert not tests["known_hash"].get("isError"), tests["known_hash"]
     after = {project: len(inbox(mail, project, "ProbeTwin")) for project in projects}
     assert after[b] == known_b == before[b] + 2
+    email = send(mail, a, "ProbeTwin@example.com")
+    assert email.get("isError"), email
+    assert "looks like an email address" in email["content"][0]["text"]
     counts = {}
     with closing(sqlite3.connect(mail["db"])) as database:
         for field in ("to", "cc", "bcc"):
             local = "Missing" + field.upper()
             mixed = {
-                field: [local, "ProbeTwin@unknown-synthetic-project"],
+                field: [local, f"ProbeTwin@{b.parent / 'unknown.project'}"],
             }
             previous = [database.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                         for table in ("agents", "messages", "agent_links", "file_reservations")]
@@ -137,6 +142,208 @@ def test_legacy_qualified_names_and_mixed_recipient_side_effects(mail, projects)
                                for letter, project in zip(("a", "b"), projects)},
             mixed_deltas=counts, delta_columns=["agents", "messages", "contacts", "reservations"],
             matching_relative_leases_in_both_projects=True)
+
+
+@pytest.mark.parametrize("approved", [False, True], ids=["no-contact", "approved-contact"])
+def test_legacy_explicit_recipient_refuses_retired_agent(mail, projects, approved):
+    a, b = projects
+    target = b if approved else a
+    if approved:
+        call(mail, "respond_contact", project_key=str(target), to_agent="ProbeTwin",
+             from_agent="ProbeSender", from_project=str(a), accept=True)
+    call(mail, "retire_agent", project_key=str(target), agent_name="ProbeTwin")
+    before = inbox(mail, target, "ProbeTwin")
+    contacts = call(mail, "list_contacts", project_key=str(a), agent_name="ProbeSender")
+
+    for address in (f"ProbeTwin@{target}", f"project:{target}#ProbeTwin"):
+        result = send(mail, a, address)
+        assert result.get("isError"), result
+        # Upstream #721 checks contact approval before disclosing retirement.
+        expected = "is retired" if approved else "No approved contact matches the qualified recipient"
+        assert expected in result["content"][0]["text"]
+    assert inbox(mail, target, "ProbeTwin") == before
+    assert call(mail, "list_contacts", project_key=str(a), agent_name="ProbeSender") == contacts
+
+
+def test_legacy_dotted_project_requires_a_deliverable_contact(mail, projects, tmp_path):
+    source, _ = projects
+    destination = tmp_path / "existing.project"
+    destination.mkdir()
+    call(mail, "ensure_project", human_key=str(destination))
+    name = "DottedProbe"
+    register(mail, destination, name)
+    address = f"{name}@{destination}"
+
+    def refused(*targets):
+        counts = """
+            SELECT (SELECT count(*) FROM agents), (SELECT count(*) FROM messages),
+                   (SELECT count(*) FROM message_recipients), (SELECT count(*) FROM agent_links)
+        """
+        with closing(sqlite3.connect(mail["db"])) as fixture_db:
+            before = fixture_db.execute(counts).fetchone()
+            result = send(mail, source, targets[0], to=list(targets))
+            assert result.get("isError"), result
+            assert fixture_db.execute(counts).fetchone() == before
+        return result
+
+    refused(address)
+    call(mail, "request_contact", project_key=str(source), from_agent="ProbeSender",
+         to_agent=name, to_project=str(destination), register_if_missing=False)
+    call(mail, "respond_contact", project_key=str(destination), to_agent=name,
+         from_agent="ProbeSender", from_project=str(source), accept=True)
+    before = len(inbox(mail, destination, name))
+    delivered = send(mail, source, address)
+    assert not delivered.get("isError"), delivered
+    assert len(inbox(mail, destination, name)) == before + 1
+
+    refused(address, f"{name}@{tmp_path / 'missing.project'}")
+    refused(f"MissingProbe@{destination}")
+    assert "looks like an email address" in str(refused("reader@example.org"))
+    call(mail, "set_contact_policy", project_key=str(destination), agent_name=name, policy="block_all")
+    refused(address)
+    call(mail, "set_contact_policy", project_key=str(destination), agent_name=name, policy="open")
+    call(mail, "retire_agent", project_key=str(destination), agent_name=name)
+    refused(address)
+
+
+def approve_contact(mail, source, destination, recipient):
+    call(mail, "request_contact", project_key=str(source), from_agent="ProbeSender",
+         to_agent=recipient, to_project=str(destination), register_if_missing=False)
+    call(mail, "respond_contact", project_key=str(destination), to_agent=recipient,
+         from_agent="ProbeSender", from_project=str(source), accept=True)
+
+
+def delivery_state(mail):
+    tables = ("projects", "agents", "messages", "message_recipients", "agent_links", "file_reservations")
+    with closing(sqlite3.connect(mail["db"])) as fixture_db:
+        rows = tuple(fixture_db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in tables)
+    root = mail["root"]
+    files = {path.relative_to(root): path.read_bytes()
+             for path in (root / "archive").rglob("*.md")}
+    files.update({path.relative_to(root): path.read_bytes()
+                  for path in (root / "signals").rglob("*") if path.is_file()})
+    return rows, files
+
+
+@pytest.mark.parametrize("field", ["to", "cc", "bcc"])
+def test_qualified_legacy_recipients_are_checked_before_any_delivery_or_contact_write(mail, projects, tmp_path, field):
+    source, _ = projects
+    destination = tmp_path / "approved.project"
+    destination.mkdir()
+    project_info = call(mail, "ensure_project", human_key=str(destination))
+    register(mail, destination, "DottedProbe")
+    register(mail, destination, "UnapprovedProbe")
+    approve_contact(mail, source, destination, "DottedProbe")
+    call(mail, "set_contact_policy", project_key=str(source), agent_name="ProbeTwin", policy="contacts_only")
+    known = f"DottedProbe@{destination}"
+
+    # The path and uppercased slug each slugify to an approved project, but
+    # neither identifies that project exactly. The project itself still exists.
+    collision = tmp_path / "approved-project"
+    collision.mkdir()
+    refusals = [
+        (f"DottedProbe@{collision}", "No unique project"),
+        (f"project:{collision}#DottedProbe", "No unique project"),
+        (f"DottedProbe@{project_info['slug'].upper()}", "No unique project"),
+        (f"UnapprovedProbe@{destination}", "No approved contact"),
+        ("reader@example.org", "looks like an email address"),
+        ("project:#DottedProbe", "A qualified recipient requires a project and an agent"),
+    ]
+    observed_failures = []
+    for invalid, expected in refusals:
+        arguments = {"to": ["ProbeTwin"], "cc": [], "bcc": []}
+        arguments[field].extend([known, invalid])
+        before = delivery_state(mail)
+        result = send(mail, source, "ProbeTwin", **arguments, auto_contact_if_blocked=True)
+        state_changed = delivery_state(mail) != before
+        if not result.get("isError") or expected not in str(result) or state_changed:
+            observed_failures.append((invalid, result.get("isError"), state_changed, result.get("content")))
+    assert not observed_failures
+
+    # Even with a valid explicit recipient, a different recipient's refusal
+    # leaves the local contact and every mailbox unchanged.
+    before = delivery_state(mail)
+    result = send(mail, source, "ProbeTwin", cc=[known], bcc=["MissingProbe"],
+                  auto_contact_if_blocked=True)
+    assert result.get("isError")
+    assert delivery_state(mail) == before
+
+    before = delivery_state(mail)
+    result = send(mail, source, "ProbeSender", cc=[known],
+                  bcc=[f"project:{project_info['slug']}#DottedProbe"])
+    assert result.get("isError"), result
+    assert "cannot appear in more than one" in str(result)
+    assert delivery_state(mail) == before
+
+
+def test_qualified_legacy_recipient_delivery_preserves_slug_symlink_and_recipient_kind(mail, projects, tmp_path):
+    source, undotted = projects
+    destination = tmp_path / "approved.project"
+    destination.mkdir()
+    link = tmp_path / "linked.project"
+    link.symlink_to(destination, target_is_directory=True)
+    project_info = call(mail, "ensure_project", human_key=str(destination))
+    for name in ("PrimaryProbe", "CopyProbe", "BlindProbe"):
+        register(mail, destination, name)
+        approve_contact(mail, source, destination, name)
+    approve_contact(mail, source, undotted, "ProbeTwin")
+
+    result = send(mail, source, f"PrimaryProbe@{link}",
+                  cc=[f"project:{project_info['slug']}#CopyProbe"],
+                  bcc=[f"BlindProbe@{destination}", f"ProbeTwin@{undotted}"])
+    assert not result.get("isError"), result
+    deliveries = result["structuredContent"]["deliveries"]
+    assert [delivery["project"] for delivery in deliveries] == [str(destination), str(undotted)]
+    for name, kind in (("PrimaryProbe", "to"), ("CopyProbe", "cc"), ("BlindProbe", "bcc")):
+        assert inbox(mail, destination, name)[0]["kind"] == kind
+    assert inbox(mail, undotted, "ProbeTwin")[0]["kind"] == "bcc"
+    assert inbox(mail, source, "ProbeTwin") == []
+
+    # A request consisting of ordinary local names still uses its legacy
+    # contact policy and automatic handshake setting.
+    call(mail, "set_contact_policy", project_key=str(source), agent_name="ProbeTwin", policy="contacts_only")
+    result = send(mail, source, "ProbeTwin", auto_contact_if_blocked=True)
+    assert not result.get("isError"), result
+    assert inbox(mail, source, "ProbeTwin")[0]["kind"] == "to"
+
+
+def test_qualified_legacy_mixed_delivery_uses_existing_local_auto_contact(mail, projects):
+    source, destination = projects
+    approve_contact(mail, source, destination, "ProbeTwin")
+    call(mail, "set_contact_policy", project_key=str(source), agent_name="ProbeTwin", policy="contacts_only")
+
+    before = delivery_state(mail)
+    refused = send(mail, source, "ProbeTwin", cc=[f"ProbeTwin@{destination}"],
+                   bcc=["MissingProbe"], auto_contact_if_blocked=True)
+    assert refused.get("isError"), refused
+    assert delivery_state(mail) == before
+
+    result = send(mail, source, "ProbeTwin", cc=[f"ProbeTwin@{destination}"], auto_contact_if_blocked=True)
+    assert not result.get("isError"), result
+    deliveries = result["structuredContent"]["deliveries"]
+    assert [delivery["project"] for delivery in deliveries] == [str(source), str(destination)]
+    assert inbox(mail, source, "ProbeTwin")[0]["kind"] == "to"
+    assert inbox(mail, destination, "ProbeTwin")[0]["kind"] == "cc"
+
+
+def test_qualified_legacy_local_roles_are_checked_across_address_forms(mail, projects, tmp_path):
+    source, _ = projects
+    alias = tmp_path / "source-alias"
+    alias.symlink_to(source, target_is_directory=True)
+    approve_contact(mail, source, source, "ProbeTwin")
+    explicit = f"ProbeTwin@{alias}"
+
+    before = delivery_state(mail)
+    refused = send(mail, source, "ProbeTwin", bcc=[explicit])
+    assert refused.get("isError"), refused
+    assert "cannot appear in more than one" in str(refused)
+    assert delivery_state(mail) == before
+
+    result = send(mail, source, "ProbeTwin", to=["ProbeTwin", explicit])
+    assert not result.get("isError"), result
+    deliveries = result["structuredContent"]["deliveries"]
+    assert len(deliveries) == 1 and deliveries[0]["project"] == str(source)
+    assert deliveries[0]["payload"]["to"] == ["ProbeTwin"]
 
 
 def hook_environment(mail, home, project, cwd):
@@ -242,9 +449,15 @@ def test_spawn_root_replacement_and_filesystem_aliases(monkeypatch, tmp_path):
     home, extra = tmp_path / "home", tmp_path / "extra"
     home.mkdir()
     extra.mkdir()
+    windows = tmp_path / "mnt" / "c" / "work"
+    windows.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("AGENTSTACK_SPAWN_ROOTS", raising=False)
     assert server._spawn_roots() == [str(home.resolve())]
+    assert server._resolve_spawn_directory(str(windows)) is None
+    monkeypatch.setenv("AGENTSTACK_SPAWN_ROOTS", str(windows))
+    assert server._resolve_spawn_directory(str(windows)) == (str(windows), str(windows))
+    assert server._resolve_spawn_directory(str(windows.parent)) is None
     monkeypatch.setenv("AGENTSTACK_SPAWN_ROOTS", str(extra))
     assert server._spawn_roots() == [str(extra.resolve())]
     monkeypatch.setenv("AGENTSTACK_SPAWN_ROOTS", os.pathsep.join(map(str, (home, extra))))
@@ -315,7 +528,7 @@ def test_backup_same_instance_and_delivery_recovery(tmp_path, mail):
 
 def test_dashboard_fallbacks_and_adapter_startup(monkeypatch, tmp_path):
     from dashboard import server
-    from orrery_chatgpt_mcp import model, readonly_server as adapter  # fork: explicit read-only entrypoint
+    from orrery_chatgpt_mcp import model, readonly_server as adapter
 
     project, vault, cwd, parallel = (tmp_path / name for name in ("project", "vault", "cwd", "parallel"))
     for path in (project, vault, cwd, parallel):
@@ -331,11 +544,40 @@ def test_dashboard_fallbacks_and_adapter_startup(monkeypatch, tmp_path):
     assert server._deliverable_roots() == [str(cwd / "logs")]
     monkeypatch.setenv("AGENTSTACK_DELIVERABLE_ROOTS", os.pathsep.join(str(p / "logs") for p in (project, parallel)))
     assert server._deliverable_roots() == [str(p / "logs") for p in (project, parallel)]
-    with pytest.raises(adapter.ConfigurationError, match="explicit ORRERY_MCP_PROJECT_KEY"):
-        adapter.Config.from_env({"ORRERY_MCP_MODE": "legacy"})
-    assert 58 in model.SUPPORTED_APIS["legacy"] and 59 not in model.SUPPORTED_APIS["legacy"]
-    observe(11, open_api=server.API_GENERATION, legacy_accepts_59=False,
-            old_adapter_requires_project_before_read=True, log_fallbacks=["project", "vault", "cwd", "explicit-multiple"])
+    assert adapter.Config.from_env({"ORRERY_MCP_MODE": "legacy"}).project_key is None
+    assert {58, 59, server.API_GENERATION} <= model.SUPPORTED_APIS["legacy"]
+    assert server.API_GENERATION + 1 not in model.SUPPORTED_APIS["legacy"]
+    observe(11, open_api=server.API_GENERATION, legacy_accepts_59=True,
+            log_fallbacks=["project", "vault", "cwd", "explicit-multiple"])
+
+
+def test_dashboard_instance_inherits_only_configured_legacy_log_roots(monkeypatch, tmp_path):
+    from dashboard import server
+
+    old, vault, cwd = [tmp_path / name for name in ("old", "vault", "cwd")]
+    for root in (old, vault, cwd):
+        (root / "logs").mkdir(parents=True)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(server, "PROJECT_KEY", "")
+    monkeypatch.setattr(server, "VAULT", str(vault))
+    monkeypatch.delenv("AGENTSTACK_DELIVERABLE_ROOTS", raising=False)
+    monkeypatch.delenv("AGENTSTACK_LEGACY_DELIVERABLE_ROOT", raising=False)
+    path = tmp_path / "connections/local.json"
+    path.parent.mkdir()
+    descriptor = {"scope_mode": "instance", "expected_server_instance_id": "fixture-id",
+                  "canonical_project_key": str(old)}
+    path.write_text(json.dumps(descriptor))
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", server._read_instance_scope(tmp_path))
+    assert server._deliverable_roots() == []
+    monkeypatch.setattr(server, "PROJECT_KEY", str(old))
+    assert server._deliverable_roots() == [str(old / "logs")]
+    path.write_text(json.dumps({**descriptor, "legacy_deliverable_roots": [str(p / "logs") for p in (old, vault)]}))
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", server._read_instance_scope(tmp_path))
+    assert server._deliverable_roots() == [str(old / "logs"), str(vault / "logs")]
+    monkeypatch.setenv("AGENTSTACK_LEGACY_DELIVERABLE_ROOT", str(vault / "logs"))
+    assert server._deliverable_roots() == [str(vault / "logs")]
+    monkeypatch.setenv("AGENTSTACK_DELIVERABLE_ROOTS", str(cwd / "logs"))
+    assert server._deliverable_roots() == [str(cwd / "logs")]
 
 
 def test_candidate_migration_changes_schema_as_well_as_values(tmp_path):

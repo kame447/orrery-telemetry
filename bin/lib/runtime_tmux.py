@@ -307,10 +307,12 @@ def legacy_transport(*, run=None, binary=None, environ=None):
     return transport
 
 
-def panes(transport, *, session=None, pane=None, window=None, deadline=None):
-    if sum(value is not None for value in (session,pane,window)) != 1:
+def panes(transport, *, session=None, pane=None, window=None, all_panes=False, deadline=None):
+    if sum(value is not None for value in (session,pane,window)) + bool(all_panes) != 1:
         raise TargetError('TMUX_TARGET_INPUT_INVALID')
-    if session is not None:
+    if all_panes:
+        args = ['list-panes', '-a']
+    elif session is not None:
         if not isinstance(session, str) or not session or any(c in session for c in '\r\n\0:'):
             raise TargetError('TMUX_TARGET_INPUT_INVALID')
         args = ['list-panes', '-s', '-t', session if re.fullmatch(r'\$[0-9]+',session) else '=' + session]
@@ -585,6 +587,127 @@ def compact_readiness(text,provider):
 
 def compact_refusal(readiness):
     return module_api('terminal_state')['compact_refusal'](readiness)
+
+
+EXIT_INPUT_UNCONFIRMED = (
+    "Cannot confirm an empty agent input. Close any selection or approval, "
+    "clear the draft, and try Exit again.")
+EXIT_COMMAND_UNCONFIRMED = (
+    "Cannot confirm /exit in the agent input. Check the terminal before trying Exit again.")
+
+
+def terminal_exit_guard(view, plain, *, activity=None, modal_activity=None,
+                        interrupt_key=None, prepared=False, running=None, state=None):
+    """Return the reason to keep /exit out of a captured editor, or None.
+
+    This is the shared refusal policy used by the dashboard exit path and by
+    the redacted replay tests. ``view`` is the pane parser frame, ``plain`` the
+    SGR-stripped screen rows.
+    """
+    if view is None or not view.editor:
+        return 'input-not-found'
+    if view.scrolled:
+        return 'editor-scrolled'
+    if view.draft_continues:
+        return 'draft-continues'
+    if state is None and activity is not None:
+        state = activity('\n'.join(plain))
+    if running is None:
+        running = bool(view.running) or state == 'work'
+    if modal_activity is not None and modal_activity(plain):
+        return 'modal-open'
+    if state in ('ask', 'question'):
+        return 'agent-waiting'
+    if running and (not interrupt_key or prepared):
+        return 'agent-working'
+    return None
+
+
+def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=None, on_refusal=None):
+    """Send Enter only when the shared input protocol confirms /exit."""
+    submission = module_api('pane_submission')
+    modal_activity = module_api('terminal_state')['current_modal_activity']
+    entered = interrupted = prepared = running = False
+    reason = 'input_not_found'
+    last_capture = refused_capture = None
+
+    def guarded_command(*args, **kwargs):
+        nonlocal entered, running, last_capture
+        if on_refusal and args[0] == 'display-message':
+            last_capture = None
+            diagnostic_format = args[4] + '\t#{pane_width}\t#{pane_height}'
+            diagnostic_columns = len(diagnostic_format.split('\t'))
+            args = (*args[:4], diagnostic_format, *args[5:])
+        result = command(*args, **kwargs)
+        if args[0] == 'send-keys' and args[-1] == 'C-m' and not result.returncode:
+            entered = True
+        if args[0] == 'display-message' and not result.returncode:
+            metadata, separator, screen = result.stdout.partition('\n')
+            fields = metadata.split('\t')
+            # The shared parser accepts capture metadata from before and after
+            # the final MCP preparation column was added.
+            if on_refusal and separator and len(fields) in (diagnostic_columns - 1, diagnostic_columns):
+                width, height = fields[-2:]
+                fields = fields[:-2]
+                metadata = '\t'.join(fields)
+                result = subprocess.CompletedProcess(result.args, 0, metadata + '\n' + screen, result.stderr)
+                if (fields[2] == pane
+                        and all(value.isdigit() for value in (width, height, fields[4], fields[5], fields[6]))):
+                    last_capture = dict(pane=pane, width=int(width), height=int(height),
+                                        cursor_x=int(fields[6]), cursor_y=int(fields[4]),
+                                        pane_in_mode=int(fields[5]), ansi=screen)
+            lines = screen.splitlines()
+            view = submission['frame'](metadata, lines, pane)
+            plain = [submission['SGR'].sub('', line) for line in lines]
+            state = activity('\n'.join(plain)) if activity else None
+            running = bool(view and view.running) or state == 'work'
+            refused = terminal_exit_guard(
+                view, plain, activity=activity, modal_activity=modal_activity,
+                interrupt_key=interrupt_key, prepared=prepared, running=running, state=state)
+            if refused:
+                return subprocess.CompletedProcess(args, 1, '', '')
+        return result
+
+    def admitted():
+        nonlocal interrupted, prepared
+        if not admit():
+            return False
+        if interrupt_key and not prepared:
+            view = submission['capture'](guarded_command, pane)
+            if not view or not view.empty:
+                return False
+            prepared = True
+            if running:
+                if command('send-keys', '-t', pane, interrupt_key).returncode:
+                    return False
+                interrupted = True
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    idle = submission['capture'](guarded_command, pane)
+                    if idle and idle.identity == view.identity and idle.empty:
+                        return True
+                    time.sleep(submission['POLL'])
+                return False
+        return True
+
+    def on_wait(value):
+        nonlocal reason, refused_capture
+        reason = value
+        refused_capture = last_capture
+
+    status = submission['submit'](guarded_command, admitted, pane, '/exit', on_wait=on_wait,
+                                  discard_unsubmitted=True)
+    if entered:
+        return None, interrupted
+    if on_refusal:
+        on_refusal(reason, refused_capture)
+    if status == 'unknown':
+        return EXIT_COMMAND_UNCONFIRMED, interrupted
+    if reason == 'pane_locked':
+        return "The agent input is in use. Try Exit again.", interrupted
+    if running:
+        return "The agent is working. Wait for its input prompt and try Exit again.", interrupted
+    return EXIT_INPUT_UNCONFIRMED, interrupted
 
 def identity_digest(target,principal,proof):
     return module_api('runtime_delivery')['digest'](

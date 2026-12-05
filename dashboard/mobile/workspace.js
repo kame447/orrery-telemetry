@@ -524,9 +524,11 @@
         if (focused) [...roster.querySelectorAll('input')].find(input=>input.dataset.agent===focused)?.focus({preventScroll:true});
       }
       for (const card of cards.values()) {
-        const conversation = card.firstElementChild.contentWindow?.OrreryMobileConversation;
+        const view = card.firstElementChild.contentWindow;
+        const conversation = view?.OrreryMobileConversation;
         conversation?.refreshProfiles();
         conversation?.refreshActivity();
+        view?.OrreryMobileTerminal?.refreshRuntime?.();
       }
     },
     readerEntry(name,identity){
@@ -666,7 +668,7 @@
       if (!previous) morph(true,origin);
       if (focus) {
         const text = field();
-        (text?.disabled ? input.querySelector('.reader-input-target') : text)?.focus({preventScroll:true});
+        (text?.disabled ? input.querySelector('.reader-input-target,.reader-pane-recovery') : text)?.focus({preventScroll:true});
       }
     }
 
@@ -722,8 +724,8 @@
       fold(true);
     }, true);
     const reference = OrreryMobileTerminal.reference;
-    OrreryMobileTerminal.reference = value => {
-      const accepted = reference(value);
+    OrreryMobileTerminal.reference = (value, beforeFocus) => {
+      const accepted = reference(value, beforeFocus);
       if (accepted && compact) open(true);
       return accepted;
     };

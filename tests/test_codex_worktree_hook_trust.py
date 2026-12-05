@@ -297,6 +297,45 @@ def parent_case(tmp_path):
             "parent_lock": runtime / "child-agents" / f".{PARENT}.resume.lock"}
 
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize(("trust_status", "content"), [
+    ("trusted", "c"),
+    ("modified", "c"),
+    ("trusted", "d"),
+])
+def test_current_user_plugin_approval_wins_over_a_stale_parent(parent_case, tmp_path, monkeypatch,
+                                                                resume, trust_status, content):
+    operator_home = tmp_path / "operator"
+    codex_home = operator_home / ".codex"
+    plugin_root = codex_home / "plugins" / "cache" / "fixture"
+    hooks = plugin_root / "hooks"
+    hooks.mkdir(parents=True)
+    manifest = hooks / "hooks.json"
+    manifest.write_text("{}\n")
+    monkeypatch.setenv("HOME", str(operator_home))
+    (parent_case["source"] / "plugins").symlink_to(codex_home / "plugins")
+    fresh_entry = {"trusted_hash": OTHER, "trusted_content_hash": "sha256:" + "c" * 64, "enabled": True}
+    private(codex_home / "config.toml", child_resume._emit_toml({
+        "plugins": {PLUGIN: {"enabled": True}},
+        "hooks": {"state": {PARENT_HOOK: fresh_entry}},
+    }))
+    monkeypatch.setattr(child_resume, "_observed_local_hook_trust", lambda home, cwd: [{
+        "key": PARENT_HOOK, "pluginId": PLUGIN, "sourcePath": str(manifest), "enabled": True,
+        "currentHash": fresh_entry["trusted_hash"] + "/sha256:" + content * 64,
+        "trustStatus": trust_status,
+    }])
+    if resume:
+        _set_case_config(parent_case["source"] / "config.toml", lambda config: config.update(
+            hooks={"state": {PARENT_HOOK: {"trusted_hash": TRUSTED}}}))
+        parent_case["build"](NAME, parent_case["source"], PARENT)
+    result = parent_case["build"](NAME, parent_case["source"], PARENT, use_recorded_parent=resume)
+    expected = fresh_entry if trust_status == "trusted" and content == "c" else {"trusted_hash": TRUSTED}
+    assert result["hooks"]["state"][PARENT_HOOK] == expected
+    assert tomllib.loads((parent_case["parent_home"] / "config.toml").read_text())["hooks"]["state"][PARENT_HOOK] == {
+        "trusted_hash": TRUSTED}
+    assert tomllib.loads((codex_home / "config.toml").read_text())["hooks"]["state"][PARENT_HOOK] == fresh_entry
+
+
 def test_verified_parent_approval_reaches_child_without_changing_source_home(parent_case):
     case = parent_case
     watched = [case["source"] / "config.toml", case["parent_state"],
@@ -496,3 +535,93 @@ def test_overlay_project_disable_applies_before_worktree_aliases(parent_case, tm
 def test_rebuild_uses_the_parent_in_the_existing_child_record(parent_case):
     result = parent_case["build"](NAME, parent_case["source"], PARENT, use_recorded_parent=True)
     assert result["hooks"]["state"][PARENT_HOOK] == {"trusted_hash": TRUSTED}
+
+
+@pytest.mark.parametrize("scenario", ["approved", "unapproved", "replaced", "different", "revoked", "foreign"])
+def test_resume_carries_only_the_same_childs_workspace_trust(parent_case, tmp_path, scenario):
+    case = parent_case
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    other = (tmp_path / "other workspace").resolve()
+    other.mkdir()
+    runtime = case["runtime"]
+    source = case["source"]
+    runner = tmp_path / "run-mcp.sh"
+    home = runtime / "child-agents" / f"{NAME}.codex-home"
+    case["build"](NAME, source, work_dir=workspace)
+    if scenario != "unapproved":
+        _set_case_config(home / "config.toml", lambda config: config.update(projects={
+            str(workspace): {"trust_level": "trusted"},
+            str(other): {"trust_level": "trusted"},
+        }))
+    if scenario == "foreign":
+        _set_case_config(home / "config.toml", lambda config:
+                         config["mcp_servers"]["orrery-mail"]["env"].update(AGENTSTACK_PROXY_AGENT_NAME=PARENT))
+    assert child_resume.mark_retired(runtime, NAME, retention_days=30,
+                                     codex_work_dir=workspace, codex_runner=runner)
+    child_resume.discard_generated(runtime, NAME)
+    if scenario == "replaced":
+        workspace.rename(workspace.with_name("old workspace"))
+        workspace.mkdir()
+    if scenario == "revoked":
+        _set_case_config(source / "config.toml", lambda config: config.update(projects={
+            str(workspace): {"trust_level": "untrusted"},
+        }))
+    baseline = (source / "config.toml").read_bytes()
+    child_resume.build_home(home=home, source=source, runner=runner, child=NAME, project_key="/p",
+        token_file=runtime / f"agent_token_{NAME}", mcp_url="http://127.0.0.1:9/mcp", mail_env="",
+        runtime_dir=runtime, bearer_mode="disabled", python_bin="", mcp_profile="inherit",
+        work_dir=other if scenario == "different" else workspace)
+    projects = tomllib.loads((home / "config.toml").read_text()).get("projects", {})
+    expected = {"approved": {str(workspace): {"trust_level": "trusted"}},
+                "revoked": {str(workspace): {"trust_level": "untrusted"}}}.get(scenario, {})
+    assert projects == expected
+    assert (source / "config.toml").read_bytes() == baseline
+
+
+@pytest.mark.parametrize("scenario", ["same", "revoked", "different-workdir"])
+def test_worktree_resume_carries_the_childs_existing_source_repo_trust(parent_case, tmp_path, scenario):
+    case = parent_case
+    root, worktree = _checkouts(tmp_path)
+    root, worktree = root.resolve(), worktree.resolve()
+    runtime, source = case["runtime"], case["source"]
+    runner = tmp_path / "run-mcp.sh"
+    home = runtime / "child-agents" / f"{NAME}.codex-home"
+    case["build"](NAME, source, work_dir=worktree)
+    _set_case_config(home / "config.toml", lambda config: config.update(
+        projects={str(root): {"trust_level": "trusted"}}))
+    assert child_resume.mark_retired(runtime, NAME, retention_days=30,
+                                     codex_work_dir=worktree, codex_runner=runner)
+    child_resume.discard_generated(runtime, NAME)
+    if scenario == "revoked":
+        _set_case_config(source / "config.toml", lambda config: config.update(
+            projects={str(root): {"trust_level": "untrusted"}}))
+    original = (source / "config.toml").read_bytes()
+    child_resume.build_home(home=home, source=source, runner=runner, child=NAME, project_key="/p",
+        token_file=runtime / f"agent_token_{NAME}", mcp_url="http://127.0.0.1:9/mcp", mail_env="",
+        runtime_dir=runtime, bearer_mode="disabled", python_bin="", mcp_profile="inherit",
+        work_dir=worktree / "sub" if scenario == "different-workdir" else worktree)
+    projects = tomllib.loads((home / "config.toml").read_text()).get("projects", {})
+    level = {"same": "trusted", "revoked": "untrusted"}.get(scenario)
+    assert projects == ({str(root): {"trust_level": level}} if level else {})
+    assert (source / "config.toml").read_bytes() == original
+
+
+def test_nested_codex_spawn_and_resume_regenerate_managed_rules(parent_case, monkeypatch):
+    runtime = parent_case["runtime"]
+    parent_home = parent_case["parent_home"]
+    filename = child_resume.CODEX_CHILD_RULES
+    inherited = parent_home / "rules"
+    inherited.mkdir(exist_ok=True)
+    parent_rules = inherited / filename
+    parent_rules.write_bytes(b'# Previous managed policy\n')
+    user_rules = inherited / "user.rules"
+    user_rules.write_bytes(b'# User policy\n')
+    generated = runtime / "child-agents" / f"{NAME}.codex-home" / "rules"
+    for index, expected in enumerate((b'# Current policy at spawn\n', b'# Current policy at resume\n')):
+        monkeypatch.setattr(child_resume, "codex_child_exec_rules", lambda: expected)
+        parent_case["build"](NAME, parent_home, PARENT, use_recorded_parent=bool(index))
+        assert (generated / filename).read_bytes() == expected
+        assert not (generated / filename).is_symlink()
+        assert (generated / "user.rules").read_bytes() == user_rules.read_bytes()
+        assert parent_rules.read_bytes() == b'# Previous managed policy\n'

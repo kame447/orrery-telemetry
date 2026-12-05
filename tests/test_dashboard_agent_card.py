@@ -1,6 +1,7 @@
 """Card reads use synthetic panes and session/launch metadata."""
 
 import json
+import sys
 
 import pytest
 
@@ -127,6 +128,78 @@ def test_card_permissions_distinguish_selection_and_configuration(without_cua_ov
     assert agent_card.tool_permissions(chosen, {"cua-driver": cua}) == ("view", True)
 
 
+def test_permission_controls_keep_state_without_offering_a_restart():
+    row = {
+        "harness_kind": "dsh", "running": True, "parent_state": "top",
+        "computer_use": "control", "computer_use_source": "launch",
+        "browser_use": None, "browser_use_reason": "Browser was not recorded",
+        "permission_resume_supported": False, "permission_resume_reason": "Unavailable for this launch",
+    }
+    assert agent_card.permission_controls(row) == {
+        "computer_use": {"value": "control", "source": "launch", "observation_reason": None,
+                         "can_change": False, "change_reason": "Unavailable for this launch", "action": None},
+        "browser_use": {"value": None, "source": None, "observation_reason": "Browser was not recorded",
+                        "can_change": False, "change_reason": "Unavailable for this launch", "action": None,
+                        "mode": None, "options": []},
+    }
+
+
+@pytest.mark.parametrize(("running", "category", "resume", "action"), [
+    (True, "agent", "not_required", "restart"),
+    (False, "gone", "ready", "resume"),
+    (False, "retired", "verification_required", "resume"),
+    (False, "finished", "ready", None),
+    (False, "gone", "no_history", None),
+])
+def test_permission_controls_use_current_state_and_bound_history(running, category, resume, action):
+    row = {
+        "harness_kind": "codex", "running": running, "category": category,
+        "parent_state": "top", "history_binding": "bound", "history_session_id": "session",
+        "permission_resume_supported": True, "resume_capability": resume, "browser_use": False,
+    }
+    controls = agent_card.permission_controls(row, ("off", "temporary", "personal"))
+    assert controls["browser_use"]["value"] is False
+    assert controls["browser_use"]["mode"] == "off"
+    assert controls["browser_use"]["options"] == (["off", "temporary", "personal"] if action else [])
+    for setting in controls.values():
+        assert setting["action"] == action
+        assert setting["can_change"] is bool(action)
+        assert bool(setting["change_reason"]) is not bool(action)
+    row["history_binding"] = "pending"
+    assert agent_card.permission_controls(row)["browser_use"]["change_reason"] == "No verified conversation"
+
+
+def test_separately_configured_browser_leaves_computer_permission_actionable():
+    row = {
+        "harness_kind": "codex", "running": True, "category": "agent", "parent_state": "child",
+        "history_binding": "bound", "history_session_id": "session", "permission_resume_supported": True,
+        "browser_use": True, "browser_change_reason": "Disable the separately configured Chrome extension",
+    }
+    controls = agent_card.permission_controls(row, ("off", "personal"))
+    assert controls["computer_use"]["action"] == "restart"
+    assert not controls["browser_use"]["can_change"]
+    assert controls["browser_use"]["options"] == []
+    assert controls["browser_use"]["change_reason"] == row["browser_change_reason"]
+
+
+def test_permission_controls_explain_a_missing_browser_even_without_another_mode():
+    row = dict(harness_kind="antigravity", running=True, category="agent", parent_state="top",
+               history_binding="bound", history_session_id="session",
+               permission_resume_supported=True, browser_use=False)
+    unavailable = {"temporary": {"reason": "Missing Chrome", "command": "Install Chrome"}}
+    missing = agent_card.permission_controls(row, ("off",), browser_unavailable=unavailable)["browser_use"]
+    available = agent_card.permission_controls(row, ("off", "temporary"), browser_unavailable=unavailable)["browser_use"]
+    assert not missing["can_change"] and missing["unavailable"] == unavailable
+    assert available["can_change"] and "unavailable" not in available
+
+
+@pytest.mark.parametrize(("mode", "enabled"), [("off", False), ("temporary", True), ("personal", True)])
+def test_explicit_browser_mode_takes_precedence_over_inference(mode, enabled):
+    spec = {"base": "default", "tools": {"browser_mode": mode}}
+    assert agent_card.tool_permissions(spec, {}) == (None, enabled)
+    assert agent_card.tool_permissions(spec, {}, chrome=True) == (None, enabled)
+
+
 @pytest.mark.parametrize('key', ['enabled_tools', 'disabled_tools', 'tools', 'omit_tools_from'])
 def test_card_wrapped_cua_with_filter_stays_unknown(without_cua_overrides, key):
     server = dict(_WRAPPED_CUA, **{key: []})
@@ -181,6 +254,8 @@ def test_bound_card_reads_wrapped_cua_definition(tmp_path, monkeypatch, without_
     row = dict(name=name, program=program, running=True, history_binding='bound',
                history_session_id=sid, transcript_path=str(tmp_path / 'transcript.jsonl'))
     registration = dict(agent_id=1, project_key='test', program=program)
+    # The launch predates macOS routing new selections through orrery-screen.
+    monkeypatch.setattr(sys, 'platform', 'darwin')
     assert server._agent_card_fields(row, {}, {}, registration, ())['computer_use'] == 'control'
 
 
@@ -244,6 +319,40 @@ def test_card_requires_current_codex_launch_for_retained_parent(tmp_path, monkey
         assert server._agent_card_fields(row, session, {}, registration, ())["parent_state"] is None
 
 
+@pytest.mark.parametrize(("configured", "expected"), [
+    ("", False),
+    ('[mcp_servers.chrome-devtools]\ncommand = "npx"\nenabled = false\n', False),
+    ('[mcp_servers.chrome-devtools]\ncommand = "npx"\n', True),
+    ('[mcp_servers.chrome-devtools]\ncommand = "npx"\nenabled_tools = ["list_pages"]\n', None),
+    (None, None),
+])
+def test_codex_view_preserves_browser_off_from_the_generated_config(tmp_path, monkeypatch, configured, expected):
+    children = tmp_path / "child-agents"
+    home = children / "Worker.codex-home"
+    home.mkdir(parents=True)
+    registration = {"agent_id": 1, "project_key": "test", "program": "codex"}
+    _write_private_json(children / "Worker.json", {
+        **registration, "agent_name": "Worker", "launch_origin": "child", "parent_agent": "Parent",
+    })
+    server._child_tools_module().write_codex_record(str(children / "Worker.tools.json"), {
+        "base": "default", "tools": {"screen": {"server": "orrery-screen", "access": "read"}},
+    })
+    if configured is not None:
+        config = home / "config.toml"
+        config.write_text('[mcp_servers.reader]\ncommand = "reader"\n' + configured)
+        config.chmod(0o600)
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "_card_codex_provenance", lambda *_: {"launch_origin": "child"})
+    row = {"name": "Worker", "program": "codex", "category": "agent", "running": True,
+           "history_binding": "bound", "history_session_id": "known",
+           "transcript_path": str(tmp_path / "rollout.jsonl")}
+    row.update(server._agent_card_fields(row, {}, {}, registration, ()))
+    browser = agent_card.permission_controls(row, ("off", "temporary"))["browser_use"]
+    assert browser["value"] is expected
+    if expected is False:
+        assert (browser["mode"], browser["source"]) == ("off", "launch")
+
+
 def test_card_rejects_global_tmux_parent_and_reuses_the_local_check(monkeypatch):
     monkeypatch.setattr(server.time, "monotonic", lambda: 100.0)
     server._card_local_tmux_value.cache_clear()
@@ -286,9 +395,24 @@ def test_card_uses_native_metadata_only_for_the_bound_launch(tmp_path, monkeypat
     card = server._agent_card_fields(row, {}, {"dsh_card_effort": "high"}, registration, ())
     assert card == {"cwd": str(tmp_path), "model_id": "local-model-v2", "effort": "high",
                     "harness_kind": "dsh", "ctx_window_tokens": 1000000, "computer_use": None,
-                    "browser_use": True, "parent_state": "child", "parent_agent": "Parent"}
+                    "browser_use": True, "browser_use_source": "launch",
+                    "permission_resume_supported": True, "permission_resume_reason": "",
+                    "parent_state": "child", "parent_agent": "Parent"}
     mismatched = server._agent_card_fields(dict(row, history_session_id="other"), {}, {}, registration, ())
     assert mismatched["model_id"] is mismatched["browser_use"] is mismatched["parent_agent"] is None
+    evidence = {"session_id": "native-id", "at": server.time.time(), "tps": 42, "avg_tps": None,
+                "source": "stream", "active": True, "estimated": True}
+    _write_private_json(directory / "decode.json", evidence)
+    measured = server._agent_card_fields(row, {}, {}, registration, ())
+    assert {key: value for key, value in measured.items() if key.startswith("decode_")} == {
+        "decode_tps": 42, "decode_avg_tps": None, "decode_source": "stream",
+        "decode_at": evidence["at"], "decode_active": False, "decode_estimated": True,
+    }
+    for invalid in (dict(evidence, session_id="other"), dict(evidence, at=float("inf"))):
+        _write_private_json(directory / "decode.json", invalid)
+        omitted = server._agent_card_fields(row, {}, {}, registration, ())
+        assert omitted["model_id"] == "local-model-v2"
+        assert "decode_tps" not in omitted
 
 
 def test_roster_exposes_card_fields_from_the_batched_active_pane(monkeypatch, tmp_path):
@@ -333,3 +457,88 @@ def test_roster_exposes_card_fields_from_the_batched_active_pane(monkeypatch, tm
     assert row["computer_use"] is row["browser_use"] is row["parentless"] is None
     assert calls == ["list-sessions", "list-panes", "list-clients", "show-environment"]
     assert "launch-private" not in full.body("").decode()
+
+
+def test_missing_cua_driver_disables_the_direct_computer_choices(monkeypatch, tmp_path):
+    settings = tmp_path / "claude.json"
+    settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("AGENTSTACK_CLAUDE_JSON", str(settings))
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path),
+           "running": True}
+    unavailable = server._computer_use_unavailable(row)
+    assert set(unavailable) == {"view", "control"}
+    assert unavailable["view"]["reason"] == server._CUA_MISSING_REASON
+    assert "docs/computer-use.md" in unavailable["view"]["reason"]
+    settings.write_text(json.dumps({"mcpServers": {"cua-driver": {
+        "command": "/bin/echo", "args": ["mcp"]}}}), encoding="utf-8")
+    assert server._computer_use_unavailable(row) is None
+
+
+def test_computer_unavailable_keeps_off_restart_and_disables_view_control():
+    row = dict(harness_kind="claude", running=True, category="agent", parent_state="child",
+               history_binding="bound", history_session_id="session",
+               permission_resume_supported=True, computer_use="off")
+    unavailable = {mode: {"reason": "missing definition"} for mode in ("view", "control")}
+    control = agent_card.permission_controls(row, ("off",), computer_unavailable=unavailable)["computer_use"]
+    assert control["action"] == "restart"
+    assert control["can_change"] is True
+    assert control["unavailable"] == unavailable
+
+
+@pytest.mark.parametrize("harness", ["codex", "dsh", "hermes", "antigravity"])
+def test_cua_preflight_is_claude_only(monkeypatch, tmp_path, harness):
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    row = {"harness_kind": harness, "computer_use_source": "launch", "cwd": str(tmp_path)}
+    assert server._computer_use_unavailable(row) is None
+
+
+def test_cua_preflight_skips_macos(monkeypatch, tmp_path):
+    monkeypatch.setattr(server.sys, "platform", "darwin")
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path)}
+    assert server._computer_use_unavailable(row) is None
+
+
+def test_cua_preflight_never_echoes_env_values(monkeypatch, tmp_path):
+    settings = tmp_path / "claude.json"
+    settings.write_text(json.dumps({"mcpServers": {"cua-driver": {
+        "command": "/bin/echo", "env": {"SECRET": "do-not-leak"}}}}), encoding="utf-8")
+    monkeypatch.setenv("AGENTSTACK_CLAUDE_JSON", str(settings))
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path)}
+    reason = server._computer_use_unavailable(row)["view"]["reason"]
+    assert reason == server._CUA_MISSING_REASON
+    assert "SECRET" not in reason and "do-not-leak" not in reason
+
+
+def test_cua_preflight_reads_the_file_once_per_version(monkeypatch, tmp_path):
+    class Fake:
+        calls = 0
+        def _load_claude_settings(self, _path):
+            Fake.calls += 1
+            return {}
+        def _copyable_definition(self, *_args):
+            raise RuntimeError("missing")
+    settings = tmp_path / "claude.json"
+    settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("AGENTSTACK_CLAUDE_JSON", str(settings))
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    monkeypatch.setattr(server, "_child_tools_module", lambda: Fake())
+    server._cua_definition_reason.cache_clear()
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path)}
+    assert server._computer_use_unavailable(row)["view"]["reason"] == server._CUA_MISSING_REASON
+    assert server._computer_use_unavailable(row)["view"]["reason"] == server._CUA_MISSING_REASON
+    assert Fake.calls == 1
+
+
+def test_cua_preflight_tracks_symlink_target_changes(monkeypatch, tmp_path):
+    target = tmp_path / "settings.json"
+    target.write_text("{}", encoding="utf-8")
+    link = tmp_path / "claude.json"
+    link.symlink_to(target)
+    monkeypatch.setenv("AGENTSTACK_CLAUDE_JSON", str(link))
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    row = {"harness_kind": "claude", "computer_use_source": "launch", "cwd": str(tmp_path)}
+    assert server._computer_use_unavailable(row) is not None
+    target.write_text(json.dumps({"mcpServers": {"cua-driver": {"command": "/bin/echo", "args": ["mcp"]}}}), encoding="utf-8")
+    assert server._computer_use_unavailable(row) is None

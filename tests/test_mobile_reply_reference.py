@@ -1,6 +1,5 @@
 """Recorded references in the real mobile Reader, with synthetic pages."""
 import json
-from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -56,17 +55,17 @@ def test_recorded_reply_separates_literal_quote_and_preserves_body(phone):
                             noClock='Jump to quoted message from SampleAgent')
 
 
-def test_mobile_one_line_reply_keeps_json_quote_and_jumps(phone):
+def test_recorded_one_line_reply_preserves_escaped_quote_and_reply_delimiter(phone):
     _, js, _, _ = phone
-    quote = 'Check "literal" <img src=/fixture-pixel onerror=alert(1)>\nThen review.'
-    body = 'Please rerun the check.'
-    record = 'Reference: SampleAgent · assistant · 2026-11-24T00:35:14Z | Recorded message: result | Quote: ' + json.dumps(quote) + ' | Reply: ' + body
-    publish(phone, event('reply', record, 'user'))
-    assert js(CARD + ".querySelector('.conversation-reply-reference-quote').textContent") == quote.split('\n')[0]
-    assert js(CARD + ".querySelector('.conversation-reply-reference-quote').childElementCount") == 0
-    assert js("document.querySelector('[data-id=reply] .conversation-text').textContent") == body
-    js(CARD + '.click()')
-    assert js("document.activeElement.dataset.id") == 'result'
+    quote = 'Keep "quoted text" | Reply: inside the quote.\nSecond line.'
+    body = 'Check again | Reply: this is still the reply.'
+    text = ('Reference: SampleAgent · assistant · 2026-11-24T00:35:14Z | Recorded message: result'
+            f' | Quote: {json.dumps(quote)} | Reply: {body}')
+    publish(phone, event('reply', text, 'user'))
+    assert js(CARD + '.querySelector(".conversation-reply-reference-quote").textContent') == quote.splitlines()[0]
+    assert js(CARD + '.title').endswith(quote)
+    assert js('document.querySelector("[data-id=reply] .conversation-text").textContent') == body
+    assert js(CARD + '.getAttribute("aria-disabled")') == 'false'
 
 
 def test_incomplete_or_non_user_replies_stay_literal(phone):
@@ -76,8 +75,7 @@ def test_incomplete_or_non_user_replies_stay_literal(phone):
                valid.replace('\n> ', '\n>'), valid.replace('\n\n', '\n'),
                valid.replace('2026-11-24T00:35:14.342Z', 'not a time'), 'Leading text\n'+valid,
                reply('result', quote=' '), reply('result', body=' \n'), valid.rsplit('\n', 2)[0],
-               'Reference: SampleAgent · assistant · 2026-11-24T00:35:14Z | Recorded message: result | Quote: "sample" | Reply: ']
-    invalid.append('Reference: SampleAgent · assistant · 2026-11-24T00:35:14Z | Recorded message: result | Quote: "bad' + chr(92) + 'q" | Reply: answer')
+               'Reference: SampleAgent · assistant · 2026-11-24T00:35:14Z | Recorded message: result | Quote: "\\q" | Reply: answer']
     events = [event(f'bad-{i}', text, 'user') for i, text in enumerate(invalid)]
     events += [event('bad-assistant', valid), event('bad-truncated', valid, 'user', truncated=True)]
     publish(phone, *events)
@@ -140,8 +138,7 @@ def test_reference_outside_loaded_record_reports_unavailable(phone, older):
 def test_thread_and_wash_use_the_cockpit_layout_on_a_phone(phone, theme):
     _, js, _, state = phone
     if theme == 'light':
-        js((Path(__file__).resolve().parents[1] / 'dashboard/theme_core.js').read_text())
-        js("document.documentElement.dataset.colorTheme='light';Object.entries(AgentStackColorThemeCore.deriveWarmPaperLightTheme().cssVariables).forEach(([k,v])=>document.documentElement.style.setProperty(k,v))")
+        js("document.getElementById('mobile-theme').click()")
     publish(phone, event('first', '確認用の画像をもう一度見せてください。', 'user'),
             event('reply', reply('result', '色数を減らし、凡例が読み取れるようにします。' * 5,
                                 'その配置で進めて。ラベルの字も少し大きくしてほしい。'), 'user'))

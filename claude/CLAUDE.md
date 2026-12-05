@@ -7,12 +7,6 @@ unresolved, never permission to register a different identity. Without any
 identity/binding, skip Mail registration and notifications. Editing guards
 still enforce the configured unmanaged-session policy (default block).
 
-If there is no ORRERY identity, registration, or session binding,
-an ORRERY hook can report this diagnostic:
-
-> `__ORRERY_IDENTITY_UNAVAILABLE__`
-
-
 # Global preparation context
 
 When `AGENTSTACK_CLIENT_CONFIG` selects global mode, use the fixed client context and stable IDs. Do not apply the legacy project/name/raw-token registration procedure below. Child preparation uses `agentstack-preregister-child --child-client-name child_01 --name ChildAlpha --program codex --model explicit-model --task-description "Task summary" --prepare-only`; repeat the same command to recover its saved registration intent. Registration dispatch remains in `bin/lib/agentstack-register.sh`. Global child execution/proxy/wake uses the fixed launch handoff in `docs/global-delivery-client.md` / `docs/global-delivery-client.en.md`. Prepare-only never means a running child. Normal spawn/resume uses the common client; unknown execution requires explicit operator resolution. Never switch launchers to bypass a refusal. Codex hook trust requires prior human review; ordinary launch cannot approve it. Message writes use typed JSON through `agentstack-runtime-client call-json send_message` with `to_agent_ids`; replay saved message bytes with `replay-pending`. Follow the actual bound proxy schema when proxy tools are provided. See `docs/global-child-client.md` / `docs/global-child-client.en.md`.
@@ -113,11 +107,6 @@ Do not create an identity from a bare raw session. Ask the operator to use the
 coordinated launcher. An unresolved existing registration needs recovery of
 that same identity; do not substitute a new name.
 
-If an existing ORRERY registration has an unresolved identity binding,
-an ORRERY hook can report this diagnostic:
-
-> `__ORRERY_IDENTITY_BINDING_UNRESOLVED__`
-
 ### Shared boundaries
 
 - The shared raw/direct project key is `__AGENTSTACK_PROJECT_KEY__`. Use it for
@@ -205,6 +194,8 @@ workspace or a path-shaped project key into that root list.
 If an MCP tool returns a refusal message (for example, Codex's
 `approval policy is never`, a Claude tool missing from `--allowed-tools`, or
 a denied browser or OS permission), stop the blocked work and report it.
+Do not use another tool, a shell command, or another application to carry out
+the refused action.
 A pending Allow prompt blocks the tool call. If a person presses Allow, the
 call continues; if permission is denied and a refusal message returns,
 report that message then. Do not attempt to report while the call is waiting.
@@ -243,6 +234,8 @@ and stop; do not change settings or invent another messaging path.
   path and a two-line summary.
 
 ## Waiting For Replies
+
+After sending your completion report or a question that blocks your work, end your turn and keep the session open. Replies arrive as ORRERY Mail notifications. Do not wait in a sleep loop.
 
 Do not write your own waiting loop. A `fetch_inbox` polling loop consumes the
 push notification's dirty bit, so the reply then sits unread; a pane-diff loop

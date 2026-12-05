@@ -7,6 +7,8 @@ import pytest
 import shlex
 import shutil
 import signal
+import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from scripts.codex_plugin_trust import AppServer, _persisted_trust_state, plugin_hooks
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -296,8 +300,9 @@ def test_installer_dry_run_does_not_write_clean_home(tmp_path):
 
 
 @needs_codex_cli
+@pytest.mark.parametrize("existing_approval", [False, True])
 def test_refresh_plugin_only_replaces_same_version_cache_without_bridge_side_effects(
-    tmp_path: Path,
+    tmp_path: Path, existing_approval: bool,
 ) -> None:
     home = _prepare_home(tmp_path)
     environment = _environment(home)
@@ -338,6 +343,32 @@ def test_refresh_plugin_only_replaces_same_version_cache_without_bridge_side_eff
     ).read_bytes()
 
     config = home / ".codex" / "config.toml"
+    command = shutil.which("codex") or "codex"
+    hook_cwd = (home / "project").resolve()
+    refresh_args = [*_refresh_args(home, install_dir, command), "--project-key", str(hook_cwd)]
+
+    def discover():
+        with AppServer(command, config.parent, hook_cwd, environment=environment) as server:
+            return plugin_hooks(server, hook_cwd, PLUGIN_ID)
+
+    def fixture_approvals(text: str, hooks: list[dict]) -> None:
+        # Model the isolated user's approval without sending any trust write to Codex.
+        blocks = []
+        for hook in hooks:
+            hashes = _persisted_trust_state(hook["currentHash"])
+            blocks.extend([f'[hooks.state.{json.dumps(hook["key"])}]', "enabled = true",
+                           f'trusted_hash = "{hashes["trusted_hash"]}"',
+                           f'trusted_content_hash = "{hashes["trusted_content_hash"]}"', ""])
+        config.write_text(text.rstrip() + "\n\n" + "\n".join(blocks), encoding="utf-8")
+
+    original_config = config.read_text(encoding="utf-8")
+    if existing_approval:
+        old_hooks = discover()
+        if not old_hooks or any("/" not in hook["currentHash"] for hook in old_hooks):
+            pytest.skip("requires a Codex CLI that reports separate hook and plugin-content hashes")
+        fixture_approvals(original_config, old_hooks)
+        assert all(hook["trustStatus"] == "trusted" for hook in discover())
+
     before_dry_run = {
         "config": config.read_bytes(),
         "marketplace": (marketplace_plugin / "scripts" / "run-hook.sh").read_bytes(),
@@ -345,7 +376,7 @@ def test_refresh_plugin_only_replaces_same_version_cache_without_bridge_side_eff
         **{str(path): path.read_bytes() for path in sentinels},
     }
     dry_run = subprocess.run(
-        [*_refresh_args(home, install_dir, shutil.which("codex") or "codex"), "--dry-run"],
+        [*refresh_args, "--dry-run"],
         env=environment,
         capture_output=True,
         text=True,
@@ -362,7 +393,7 @@ def test_refresh_plugin_only_replaces_same_version_cache_without_bridge_side_eff
         assert path.read_bytes() == before_dry_run[str(path)]
 
     refreshed = subprocess.run(
-        _refresh_args(home, install_dir, shutil.which("codex") or "codex"),
+        refresh_args,
         env=environment,
         capture_output=True,
         text=True,
@@ -383,6 +414,22 @@ def test_refresh_plugin_only_replaces_same_version_cache_without_bridge_side_eff
     assert cached_recorder.stat().st_mode & 0o111
     for path, value in sentinels.items():
         assert path.read_bytes() == value
+
+    if existing_approval:
+        updated_hooks = discover()
+        before = {hook["key"]: hook["currentHash"].split("/") for hook in old_hooks}
+        after = {hook["key"]: hook["currentHash"].split("/") for hook in updated_hooks}
+        assert before.keys() == after.keys()
+        assert all(before[key][0] == after[key][0] and before[key][1] != after[key][1] for key in before)
+        assert all(hook["trustStatus"] == "modified" for hook in updated_hooks)
+        assert "ORRERY Codex hooks need review." in refreshed.stdout
+        fixture_approvals(original_config, updated_hooks)
+        approved_config = config.read_bytes()
+        unchanged = subprocess.run(refresh_args, env=environment, capture_output=True, text=True)
+        assert unchanged.returncode == 0, unchanged.stderr
+        assert "Current ORRERY Codex hook approval verified." in unchanged.stdout
+        assert "review/approve" not in unchanged.stdout
+        assert config.read_bytes() == approved_config
 
 
 @pytest.mark.parametrize(
@@ -657,30 +704,31 @@ exit 0
         assert "Service mode: supervised background" in result.stdout
 
         socket_path = runtime_dir / "bridge.sock"
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not socket_path.exists():
-            time.sleep(0.05)
-        assert socket_path.is_socket()
-
         child_pidfile = runtime_dir / "bridge-child.pid"
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not child_pidfile.exists():
-            time.sleep(0.05)
-        first_child_pid = int(child_pidfile.read_text(encoding="utf-8").strip())
+
+        def wait_for_child(previous_pid=None):
+            # A new PID can be written while the old socket path still exists.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    pid = int(child_pidfile.read_text(encoding="utf-8").strip())
+                except (FileNotFoundError, ValueError):
+                    pid = None
+                if pid is not None and pid != previous_pid:
+                    try:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                            probe.settimeout(0.5)
+                            probe.connect(str(socket_path))
+                    except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                        pass
+                    else:
+                        return pid
+                time.sleep(0.05)
+            pytest.fail(f"Bridge child did not accept connections (previous PID: {previous_pid})")
+
+        first_child_pid = wait_for_child()
         os.kill(first_child_pid, signal.SIGTERM)
-        deadline = time.monotonic() + 10
-        restarted_child_pid = first_child_pid
-        while time.monotonic() < deadline:
-            try:
-                restarted_child_pid = int(
-                    child_pidfile.read_text(encoding="utf-8").strip()
-                )
-            except (FileNotFoundError, ValueError):
-                pass
-            if restarted_child_pid != first_child_pid and socket_path.is_socket():
-                break
-            time.sleep(0.05)
-        assert restarted_child_pid != first_child_pid
+        wait_for_child(first_child_pid)
         os.kill(supervisor_pid, 0)
 
         doctor = subprocess.run(
@@ -1104,6 +1152,163 @@ print(json.dumps(DeliveryManager(sys.argv[1]).rows()))
     assert not install_dir.exists()
     assert not runtime_dir.exists()
     assert _plugin_list(home)["installed"] == []
+
+
+@pytest.fixture
+def doctor_delivery_install(tmp_path, monkeypatch):
+    app = ROOT / "integrations/codex_app"
+    monkeypatch.syspath_prepend(str(app / "src"))
+    home = tmp_path / "home"
+    core = home / ".agentstack"
+    install = core / "integrations/codex_app"
+    install.mkdir(parents=True)
+    for name in ("src", "schemas", "plugin"):
+        (install / name).symlink_to(app / name, target_is_directory=True)
+    marketplace = install / "marketplace/.agents/plugins/marketplace.json"
+    marketplace.parent.mkdir(parents=True)
+    marketplace.write_text("{}")
+    (install / "install-state.json").write_text('{"plugin": {"enabled": false}}')
+    runtime = install / "runtime"
+    run_db = runtime / "delivery.sqlite3"
+    snapshot_path = runtime / "snapshot.json"
+    launchd = install / "launchd"
+    launchd.mkdir()
+    (launchd / "org.agentstack.codex-app-bridge.plist").write_bytes(plistlib.dumps({
+        "StandardOutPath": str(runtime / "bridge.stdout.log"),
+        "StandardErrorPath": str(runtime / "bridge.stderr.log"),
+    }))
+
+    def doctor(*args, **settings):
+        env_file = install / "env.sh"
+        env_file.write_text("".join(f"export {key}={shlex.quote(str(value))}\n" for key, value in {
+            "AGENTSTACK_HOME": core, "AGENTSTACK_PYTHON": sys.executable,
+            "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.codex-app-requeue",
+            "AGENTSTACK_CODEX_APP_RUNTIME_DIR": runtime, "AGENTSTACK_CODEX_APP_DELIVERY_DB": run_db,
+            "AGENTSTACK_CODEX_APP_SNAPSHOT": snapshot_path, **settings,
+        }.items()))
+        env_file.chmod(0o600)
+        return subprocess.run(["bash", str(ROOT / "scripts/doctor-codex-app-integration.sh"),
+                               "--install-dir", str(install), "--allow-stopped", *args],
+                              env=_environment(home), capture_output=True, text=True, timeout=15)
+
+    return home, core, run_db, snapshot_path, doctor
+
+
+def test_project_doctor_displays_and_requeues_without_codex_binary(doctor_delivery_install):
+    from agentstack_codex_app.delivery import DeliveryManager
+    from agentstack_codex_app.identity_store import build_binding
+    from agentstack_codex_app.snapshot import SnapshotStore, runtime_record
+
+    home, _, run_db, snapshot_path, doctor = doctor_delivery_install
+    project, agent = str(home / "project"), "ExampleAgent"
+    binary = Path(_stub_codex(home))
+    binary.unlink()
+    settings = {"AGENTSTACK_PROJECT_KEY": project, "AGENTSTACK_CODEX_BINARY": binary,
+                "AGENTSTACK_MCP_URL": "http://127.0.0.1:1/mcp"}
+
+    manager = DeliveryManager(run_db)
+    binding = build_binding(session_id="project-session", agent_id=None, agent_name=agent, project_key=project)
+    snapshots = SnapshotStore(snapshot_path)
+    snapshots.upsert(runtime_record(binding, {"cwd": project, "model": "fixture"}, state="blocked"))
+    manager.observe(project, agent, [77])
+    manager.acquire(project, agent, [77], lease_owner="fixture", lease_seconds=30)
+    manager.mark_failed(project, agent, [77], lease_owner="fixture", error_code="fixture", max_attempts=1)
+
+    diagnostic = doctor(**settings)
+    assert diagnostic.returncode == 0, diagnostic.stderr
+    assert "delivery agent=ExampleAgent message=77 status=dead_letter" in diagnostic.stderr
+    result = doctor("--requeue-message", "77", "--agent-name", agent, **settings)
+    assert result.returncode == 0, result.stderr
+    assert manager.rows()[0]["status"] == "pending"
+    assert snapshots.get(binding["external_id"])["delivery"]["wake_status"] == "pending"
+
+
+def test_doctor_requeue_verifies_instance_and_unique_snapshot(doctor_delivery_install):
+    from agentstack_codex_app.delivery import DeliveryManager, DeliveryScope
+    from agentstack_codex_app.identity_store import build_binding
+    from agentstack_codex_app.snapshot import SnapshotStore, runtime_record
+
+    home, core, run_db, snapshot_path, doctor = doctor_delivery_install
+    canonical, old = str(home / "canonical"), str(home / "old")
+    instance, served = "original-mail", ["original-mail"]
+    descriptor = core / "connections/local.json"
+    descriptor.parent.mkdir()
+    descriptor.write_text(json.dumps({"scope_mode": "instance", "canonical_project_key": canonical,
+                                      "legacy_project_keys": [old], "expected_server_instance_id": instance}))
+    parser = core / "bin/lib/instance_scope.py"
+    parser.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "bin/lib/instance_scope.py", parser)
+
+    snapshots = SnapshotStore(snapshot_path)
+    owner = "ExampleAgent"
+
+    def add_agent(session, project):
+        binding = build_binding(session_id=session, agent_id=None, agent_name=owner, project_key=project)
+        snapshots.upsert(runtime_record(binding, {"cwd": project, "model": "fixture"}, state="blocked"))
+
+    delivery = DeliveryManager(run_db, scope=DeliveryScope(canonical, frozenset({old, canonical}), instance),
+                               mail_instance=lambda: instance)
+    add_agent("old-session", old)
+    delivery.observe(old, owner, [77])
+    delivery.acquire(old, owner, [77], lease_owner="fixture", lease_seconds=30)
+    delivery.mark_failed(old, owner, [77], lease_owner="fixture", error_code="fixture", max_attempts=1)
+    health_requests = []
+
+    class Mail(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            health_requests.append(request["params"]["name"])
+            health = {"status": "ok", "scope_mode": "instance", "server_instance_id": served[0],
+                      "capabilities": {"single_scope_v1": True}}
+            body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"structuredContent": health}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Mail) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def requeue():
+            return doctor("--requeue-message", "77", "--agent-name", owner,
+                          AGENTSTACK_PROJECT_KEY=canonical, AGENTSTACK_MCP_URL=f"http://127.0.0.1:{server.server_port}/mcp")
+
+        def expect_refused(message):
+            before = run_db.read_bytes(), snapshot_path.read_bytes()
+            result = requeue()
+            assert result.returncode != 0 and message in result.stderr, result.stderr
+            assert before == (run_db.read_bytes(), snapshot_path.read_bytes())
+
+        try:
+            snapshot = snapshot_path.read_bytes()
+            add_agent("canonical-session", canonical)
+            expect_refused("exactly one matching runtime snapshot")
+            assert health_requests == []
+            snapshot_path.write_bytes(snapshot)
+            served[0] = "other-mail"
+            expect_refused("Mail instance does not match")
+            served[0] = instance
+            with sqlite3.connect(run_db) as db:
+                db.execute("UPDATE codex_app_delivery_metadata SET value = 'other-ledger'")
+            expect_refused("another or unverified Mail instance")
+            with sqlite3.connect(run_db) as db:
+                db.execute("UPDATE codex_app_delivery_metadata SET value = ?", (instance,))
+            result = requeue()
+            assert result.returncode == 0, result.stderr
+            assert delivery.rows()[0]["status"] == "pending"
+            restored = snapshots.get(build_binding(session_id="old-session", agent_id=None,
+                                                   agent_name=owner, project_key=old)["external_id"])
+            assert restored["project_key"] == old
+            assert restored["delivery"]["wake_status"] == "pending"
+            assert set(health_requests) == {"health_check"}
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
 
 
 def test_doctor_cleanup_retires_orphan_before_local_purge(tmp_path):

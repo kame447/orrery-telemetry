@@ -4,11 +4,21 @@
 Covers the 2026-07-24 tester report, defect C (sections 6.3 and 6.5) and the
 2026-07-22 UX question about the child window stealing focus.
 
-Runnable two ways (no third-party dependency required):
+Runnable two ways (pytest and the repository test dependencies required):
     python3 tests/test_codex_launch.py
     pytest tests/test_codex_launch.py
 """
 from __future__ import annotations
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 
 import hashlib
 import os
@@ -351,6 +361,7 @@ def test_default_worktree_is_created_below_install_root(tmp_path):
             "WORKTREE_BASE_RESOLVED=",
             "WORKTREE_DIR=",
             "WORKTREE_SOURCE=",
+            f'. {shlex.quote(str(_SPAWN.with_name("project-context.sh")))}',
             _extract("maybe_create_worktree"),
             f"maybe_create_worktree {shlex.quote(child)} {shlex.quote(str(source))}",
             'printf "%s\\n" "$WORKTREE_DIR"',
@@ -403,6 +414,7 @@ def test_worktree_root_override_is_used_and_synced_roots_stay_rejected(tmp_path)
             "WORKTREE_BASE_RESOLVED=",
             "WORKTREE_DIR=",
             "WORKTREE_SOURCE=",
+            f'. {shlex.quote(str(_SPAWN.with_name("project-context.sh")))}',
             _extract("maybe_create_worktree"),
             f"maybe_create_worktree {shlex.quote(child)} {shlex.quote(str(source))}",
             'printf "%s\\n" "$WORKTREE_DIR"',
@@ -557,14 +569,16 @@ def test_warm_pool_identities_and_report_follow_the_same_resolution(tmp_path):
     assert "Claude model sonnet -> claude-sonnet-6 (local_catalog: catalog is stale)" in result.stderr
 
 
-def test_alias_report_names_the_bundled_table_and_why():
+def test_alias_report_names_the_bundled_table_and_why(tmp_path):
+    _versioned_claude(tmp_path / ".local/bin/claude", "2.1.280")
+    env = {"HOME": str(tmp_path), "CHILD_SHELL": "/bin/bash", "PATH": "/usr/bin:/bin"}
     result = _model_call("report_claude_alias", "", "claude-opus-5-5",
-                         prelude="load_claude_aliases || exit 1")
+                         extra_env=env, prelude="load_claude_aliases || exit 1")
     assert result.returncode == 0, result.stderr
     assert ("Claude model (default opus) -> claude-opus-5-5 "
             "(bundled: no readable local Claude Code model catalog)") in result.stderr
     pinned = _model_call("report_claude_alias", "sonnet-5", "claude-sonnet-5",
-                         prelude="load_claude_aliases || exit 1")
+                         extra_env=env, prelude="load_claude_aliases || exit 1")
     assert pinned.stderr == ""
 
 
@@ -1061,14 +1075,10 @@ def test_child_window_opens_in_the_background_by_default():
     assert "open -na Ghostty.app" not in text, "child window still steals focus"
     assert "open ${open_bg[@]+\"${open_bg[@]}\"} -na Ghostty.app" in text
     assert 'AGENTSTACK_FOCUS_CHILD' in text
-    # The AppleScript adapters must not unconditionally activate either:
-    # 'activate' is now interpolated from a variable that stays empty unless
-    # the user opted into focus.
-    for var in ("iterm_activate", "terminal_activate"):
-        assert f'local {var}=""' in text, var
-        assert f'{var}="activate"' in text, var
-        assert f'\'"${var}"\'' in text, var
-
+    # iTerm and Terminal open the same way, through LaunchServices with the
+    # same background flag, and never through an Apple Event.
+    assert 'open ${open_bg[@]+"${open_bg[@]}"} -b "$bundle" "$open_file"' in text
+    assert "osascript -e" not in text
 
 
 def test_proxy_recovers_python_from_agentstack_mail_env_when_caller_omits_it():
@@ -1114,19 +1124,6 @@ def test_proxy_recovers_python_from_agentstack_mail_env_when_caller_omits_it():
         assert result.returncode == 0, result.stderr
         assert log.read_text(encoding="utf-8").startswith(f"{selected}|")
 
-def _main() -> int:
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"PASS {name}")
-            except AssertionError as exc:
-                failures += 1
-                print(f"FAIL {name}: {exc}")
-    print("\n" + ("ALL PASSED" if not failures else f"{failures} FAILED"))
-    return 1 if failures else 0
-
 
 def test_launcher_normalization_uses_configured_cli_version():
     for version, expected in [("0.158.0", "gpt-6-sol"), ("0.159.0", "gpt-6.1-sol"), ("0.159.1", "gpt-6.1-sol")]:
@@ -1139,9 +1136,6 @@ def test_launcher_normalization_uses_configured_cli_version():
                 assert result.returncode == 0, result.stderr
                 assert result.stdout.strip() == expected
 
-
-if __name__ == "__main__":
-    sys.exit(_main())
 
 
 # --- 2026-09-03: trust dialogs and padded panes -------------------------------

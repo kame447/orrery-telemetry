@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -68,6 +70,83 @@ def _registration_payload(session_id: str) -> str:
         '{"session_id": "%s", "hook_event_name": "PreToolUse", '
         '"tool_name": "Bash", "tool_input": {"command": "ls"}}' % session_id
     )
+
+
+@pytest.fixture
+def registration_field_probe(tmp_path: Path):
+    # Capture the exact values the real guard hands to the identity policy.
+    # A synthetic conflict stops the test before any service probe.
+    (tmp_path / "session-identity-policy.sh").write_text(
+        'agentstack_session_binding_conflict() {\n'
+        '    printf "%s\\0%s\\0" "$1" "$2" | od -An -v -tx1 >&2\n'
+        '    printf conflict\n'
+        '}\n'
+        'agentstack_conflict_message() { :; }\n',
+        encoding="utf-8",
+    )
+    calls = tmp_path / "parse-calls"
+    python = tmp_path / "python3"
+    python.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = -c ]; then printf "parse\\n" >> "$FIXTURE_PARSE_CALLS"; fi\n'
+        'exec "$FIXTURE_PYTHON" "$@"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o700)
+    def probe(payload, encoding="utf-8"):
+        result = _run(
+            REGISTRATION_GUARD, payload, tmp_path,
+            AGENTSTACK_MCP_URL=UNREACHABLE,
+            AGENTSTACK_HOOKS_DIR=str(tmp_path),
+            PATH=f"{tmp_path}:{BASE_ENV['PATH']}",
+            PYTHONIOENCODING=encoding,
+            FIXTURE_PYTHON=sys.executable,
+            FIXTURE_PARSE_CALLS=str(calls),
+        )
+        assert calls.read_text() == "parse\n"
+        return result.returncode, bytes.fromhex(result.stderr)
+
+    return probe
+
+
+@pytest.mark.parametrize(("payload", "session", "project"), [
+    ('{"session_id":"fixture","cwd":"/fixture/project"}', "fixture", "/fixture/project"),
+    (json.dumps({"session_id": " session\\id\nsecond line \n\n",
+                 "cwd": "/fixture/a directory\nwith\\space \n"}),
+     " session\\id\nsecond line ", "/fixture/a directory\nwith\\space "),
+    (json.dumps({"session_id": "fixture\x00id", "cwd": "/fixture/\x00project"}),
+     "fixtureid", "/fixture/project"),
+    ('{"session_id":42,"cwd":["not", "a", "path"]}', "42", None),
+    ('{"session_id":null,"cwd":null}', "None", None),
+    ('{"session_id":"fixture"}', "fixture", None),
+    ('{"cwd":"/fixture/project"}', "", None),
+    ('{}', "", None),
+    ('[]', "", None),
+    ('{"session_id":"fixture","cwd":', "", None),
+])
+def test_registration_guard_extracts_hook_fields_with_one_python_parse(
+        registration_field_probe, payload: str, session: str, project: str | None) -> None:
+    status, fields = registration_field_probe(payload)
+    if session:
+        expected = project if project is not None else str(Path.cwd().resolve())
+        assert (status, fields) == (2, f"{session}\0{expected}\0".encode())
+    else:
+        assert (status, fields) == (0, b"")
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+@pytest.mark.parametrize("payload", ['{"session_id":"","cwd":""}', '{"session_id":'])
+def test_registration_guard_empty_fields_stay_empty_with_wide_encodings(
+        registration_field_probe, encoding, payload):
+    assert registration_field_probe(payload, encoding) == (0, b"")
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1", "utf-8-sig"])
+def test_registration_guard_preserves_legacy_stdout_encoding(registration_field_probe, encoding):
+    session, project = "clés", "/fixture/café"
+    payload = json.dumps({"session_id": session, "cwd": project})
+    expected = b"\0".join((session.encode(encoding), project.encode(encoding), b""))
+    assert registration_field_probe(payload, encoding) == (2, expected)
 
 
 def _edit_payload(session_id: str, file_path: Path) -> str:
@@ -2088,6 +2167,7 @@ def test_a_real_exact_session_is_still_an_identity_source(
 @pytest.mark.parametrize('flag',[False,True])
 def test_instruction_catalog_preserves_block_and_never_requests_raw_signup(tmp_path,answering_endpoint,guard,flag):
     import uuid
+    messages = runpy.run_path(str(REPO_ROOT / 'bin/lib/instruction_blocks.py'))['MESSAGES']
     session='pr5-'+uuid.uuid4().hex
     marker=Path('/tmp')/('.claude-agent-registered-'+session)
     project=tmp_path/'project';project.mkdir()
@@ -2100,13 +2180,12 @@ def test_instruction_catalog_preserves_block_and_never_requests_raw_signup(tmp_p
         # The registration flag already exempts the registration-only guard.
         if flag and guard==REGISTRATION_GUARD:
             assert result.returncode==0
+            assert all(message not in result.stderr for message in messages.values())
         else:
             assert result.returncode==2,result.stdout+result.stderr
             assert 'register_agent' not in result.stderr and 'ensure_project' not in result.stderr
-            if flag:
-                assert 'identity binding is unresolved' in result.stderr
-                assert 'not participating in ORRERY' not in result.stderr
-            else:assert 'not participating in ORRERY' in result.stderr
+            expected = 'identity-binding-unresolved' if flag else 'identity-unavailable'
+            assert [key for key, message in messages.items() if message in result.stderr] == [expected]
         assert target.read_text()=='reserved by another owner'
     finally:marker.unlink(missing_ok=True)
 

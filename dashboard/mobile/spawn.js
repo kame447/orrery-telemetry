@@ -4,16 +4,98 @@
   const $ = id => document.getElementById(id);
   const entry = $('mobile-new-agent'), sheet = $('spawn-sheet'), title = $('spawn-title');
   const editor = $('spawn-editor'), review = $('spawn-review'), result = $('spawn-result'), notice = $('spawn-notice');
-  const task = $('spawn-task'), role = $('spawn-role'), model = $('spawn-model'), harness = $('spawn-harness');
+  const task = $('spawn-task'), role = $('spawn-role'), harness = $('spawn-harness');
+  const providerTabs = $('spawn-provider-tabs'), modelSearch = $('spawn-model-search'), modelList = $('spawn-model-list');
+  const modelNotice = $('spawn-model-notice'), modelEmpty = $('spawn-model-empty');
   const directory = $('spawn-directory'), effort = $('spawn-effort'), reviewButton = $('spawn-review-button');
+  const folderChip = $('spawn-folder-chip'), folderName = $('spawn-folder-name'), folderQuick = $('spawn-folder-quick');
+  const folderPicker = $('spawn-folder-picker'), folderSearch = $('spawn-folder-search');
+  const folderRoots = $('spawn-folder-roots'), folderCrumbs = $('spawn-folder-crumbs'), folderList = $('spawn-folder-list');
+  const folderStatus = $('spawn-folder-status'), folderUse = $('spawn-folder-use'), folderRetry = $('spawn-folder-retry');
+  const folderLocations = $('spawn-folder-locations'), folderTrail = $('spawn-folder-trail');
+  const folderSearchField = $('spawn-folder-search-field');
   const settings = $('spawn-settings'), modelChip = $('spawn-model-chip');
   const modelName = $('spawn-model-name'), effortMark = $('spawn-model-effort');
   const computer = $('spawn-computer'), browser = $('spawn-browser');
+  const computerTool = computer.closest('.spawn-tool');
+  const browserTool = browser.closest('.spawn-tool');
+  const computerMenu = $('spawn-computer-menu');
+  const browserMenu = $('spawn-browser-menu');
+  const egoReason = $('spawn-ego-reason');
+  const computerLabels = {off:'Off', view:'View', control:'Control'};
+  const browserLabels = {off:'Off', temporary:'Temporary Chrome', personal:'My Chrome', ego:'ego lite'};
+  let computerMode = 'off';
+  let browserMode = 'off';
+  let browserAuth = '';
+  let browserChosen = false;
+  function modeChoices(menu, control, labels, select) {
+    return Object.entries(labels).map(([mode, label]) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = label;
+      button.onclick = () => {
+        select(mode);
+        menu.hidePopover();
+        control.focus({preventScroll:true});
+      };
+      menu.append(button);
+      return [mode, button];
+    });
+  }
+  const computerChoices = modeChoices(computerMenu, computer, computerLabels, mode => {
+    computerMode = mode;
+    syncComputer(chosenRoute());
+  });
+  const browserChoices = Object.entries(browserLabels).map(([mode, label]) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.onclick = () => {
+      browserMode = mode;
+      browserChosen = true;
+      if (mode === 'ego') {
+        if (!browserAuth && selectedModel()?.provider === 'opencode-go') browserAuth = 'public';
+        syncBrowser(chosenRoute());
+        paintEgoAuth();
+        canReview();
+        return;
+      }
+      browserAuth = '';
+      browserMenu.hidePopover();
+      browser.focus({preventScroll:true});
+      syncBrowser(chosenRoute());
+      canReview();
+    };
+    browserMenu.append(button);
+    return [mode, button];
+  });
+  const egoAuth = $('spawn-ego-auth');
+  if (egoAuth) browserMenu.append(egoAuth);
+  for (const button of egoAuth?.querySelectorAll('[data-ego-auth]') || []) {
+    button.onclick = () => {
+      browserAuth = button.dataset.egoAuth;
+      paintEgoAuth();
+      canReview();
+    };
+  }
+  function paintEgoAuth() {
+    if (!egoAuth) return;
+    egoAuth.hidden = browserMode !== 'ego';
+    for (const button of egoAuth.querySelectorAll('[data-ego-auth]')) {
+      const selected = button.dataset.egoAuth === browserAuth;
+      button.setAttribute('aria-pressed', String(selected));
+      button.style.background = selected ? 'var(--control-active)' : '';
+      button.style.boxShadow = selected ? 'inset 0 0 0 1px var(--amber)' : '';
+      const label = button.querySelector('b');
+      if (label) {
+        if (button.dataset.label === undefined) button.dataset.label = label.textContent;
+        label.textContent = button.dataset.label + (selected ? ' ✓' : '');
+      }
+    }
+  }
   const mobileControls = window.OrrerySpawnControls;
   const selects = new Map([
-    [model, mobileControls?.mountDropdown(model, {inline:true})],
     [harness, mobileControls?.mountDropdown(harness, {inline:true})],
-    [directory, mobileControls?.mountDropdown(directory, {selectedLabel:option => option?.dataset.shortLabel})],
   ]);
   const effortRange = $('spawn-effort-range'), effortControl = $('spawn-effort-control');
   const tools = $('spawn-tools');
@@ -44,7 +126,31 @@
   }
 
   const receiptKey = 'orrery-mobile-launch-receipt';
+  const providerIcons = new Map([['claude', 'anthropic'], ['codex', 'openai'], ['gemini', 'google'],
+    ['opencode-go', 'opencode-go-dark'], ['deepseek', 'deepseek']]);
+  const providerOrder = [...providerIcons.keys()];
+  const failureReasons = new Map([
+    ['unsupported_tools', 'Turn off optional tools or choose another harness.'],
+    ['browser_setup', 'Turn off Browser or set up Chrome on your computer.'],
+    ['model_unavailable', 'Choose another model or harness.'],
+    ['launch_directory', 'Choose another launch folder.'],
+    ['workspace_not_allowed', 'This connection cannot launch in that folder. Choose an allowed workspace.'],
+    ['check_graph', 'Check the graph before trying again.'],
+  ]);
+  const failureStages = new Map([
+    ['settings', 'Launch settings'],
+    ['registration', 'Registration'],
+    ['checkout', 'Worktree checkout'],
+    ['workspace', 'Working folder'],
+    ['startup', 'Agent start'],
+    ['launcher', 'Launcher'],
+  ]);
+  const modelGroups = new Map();
+  const folderChoices = new Map();
+  let modelIndex = -1;
   let catalog, route, selection, receipt = '', submitting = false, timer = 0, catalogRequest;
+  let folderBrowse, folderMatches, folderRequest, folderTimer, folderRetryAction;
+  let folderRootsOpen = false;
 
   try {
     const saved = sessionStorage.getItem(receiptKey);
@@ -66,7 +172,12 @@
     notice.hidden = !message;
     notice.textContent = message;
     title.textContent = view === 'review' ? 'Review launch' : 'New agent';
-    if (view !== 'editor') {
+    if (view === 'editor') {
+      canReview();
+    } else {
+      closeFolderPicker();
+      if (computerMenu.matches(':popover-open')) computerMenu.hidePopover();
+      if (browserMenu.matches(':popover-open')) browserMenu.hidePopover();
       if (settings.open) settings.close();
       for (const control of selects.values()) control?.close();
       dismissToolHelp();
@@ -91,22 +202,220 @@
     return value ? value.charAt(0).toUpperCase() + value.slice(1) : 'Default';
   }
 
-  function modelChoices(models) {
-    const groups = new Map();
-    for (const [index, item] of models.entries()) {
-      if (!groups.has(item.provider)) {
-        const group = document.createElement('optgroup');
-        group.label = item.provider_label;
-        groups.set(item.provider, group);
+  const selectedModel = () => catalog?.models[modelIndex];
+  const providerFor = item => item.locality === 'local' ? 'local' : item.provider;
+  const modelLabel = item => item.model + (Number.isInteger(item.url_index) ? ' (URL ' + (item.url_index + 1) + ')' : '');
+  const modelSource = item => providerFor(item) === 'local' && item.provider !== 'local' ? item.provider_label : '';
+
+  function renderModels() {
+    const group = modelGroups.get(providerFor(selectedModel()));
+    const query = modelSearch.value.trim().toLowerCase();
+    const list = document.createDocumentFragment();
+    for (const index of group.indices) {
+      const item = catalog.models[index], name = modelLabel(item), source = modelSource(item);
+      if (query && !`${name} ${source}`.toLowerCase().includes(query)) continue;
+      const row = document.createElement('label');
+      row.className = 'spawn-model-choice';
+      row.title = source ? `${name} — ${source}` : name;
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'spawn-model-choice';
+      input.value = String(index);
+      input.checked = index === modelIndex;
+      input.addEventListener('change', () => {
+        modelIndex = index;
+        updateModel();
+      });
+      const label = document.createElement('span');
+      label.className = 'spawn-model-label';
+      label.textContent = name;
+      row.append(input, label);
+      if (source) {
+        const detail = document.createElement('span');
+        detail.className = 'spawn-model-source';
+        detail.textContent = source;
+        row.append(detail);
       }
-      const endpoint = Number.isInteger(item.url_index) ? ' (URL ' + (item.url_index + 1) + ')' : '';
-      groups.get(item.provider).append(new Option(item.model + endpoint, index));
+      list.append(row);
     }
-    model.replaceChildren(...groups.values());
+    modelList.setAttribute('aria-label', group.label + ' models');
+    modelEmpty.hidden = list.childElementCount !== 0;
+    modelList.replaceChildren(list);
+    modelList.scrollTop = 0;
+  }
+
+  function renderProviders() {
+    modelGroups.clear();
+    for (const [index, item] of catalog.models.entries()) {
+      const key = providerFor(item);
+      if (!modelGroups.has(key)) modelGroups.set(key, {label:key === 'local' ? 'Local' : item.provider_label, indices:[]});
+      modelGroups.get(key).indices.push(index);
+    }
+    const order = [...providerOrder.filter(key => modelGroups.has(key)),
+      ...[...modelGroups.keys()].filter(key => key !== 'local' && !providerOrder.includes(key))];
+    if (modelGroups.has('local')) order.push('local');
+    const current = providerFor(selectedModel());
+    const fragment = document.createDocumentFragment();
+    for (const key of order) {
+      const group = modelGroups.get(key);
+      const tab = document.createElement('button');
+      tab.className = 'spawn-provider-tab';
+      tab.type = 'button';
+      tab.title = group.label;
+      tab.setAttribute('aria-label', group.label);
+      tab.setAttribute('aria-controls', modelList.id);
+      tab.setAttribute('aria-pressed', String(key === current));
+      if (providerIcons.has(key)) {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = '/assets/' + providerIcons.get(key) + '.svg';
+        if (key === 'opencode-go') img.classList.add('opencode-brand');
+        tab.append(img);
+      } else if (key === 'local') {
+        tab.append(spawnIcon('launch-local'));
+      } else {
+        tab.textContent = group.label;
+      }
+      tab.onclick = () => {
+        if (key === providerFor(selectedModel())) return;
+        providerTabs.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed', 'false');
+        tab.setAttribute('aria-pressed', 'true');
+        modelIndex = group.indices.find(index => catalog.models[index].default) ?? group.indices[0];
+        modelSearch.value = '';
+        renderModels();
+        updateModel();
+      };
+      fragment.append(tab);
+    }
+    providerTabs.replaceChildren(fragment);
+    modelSearch.value = '';
+    renderModels();
   }
 
   function chosenRoute() {
-    return catalog?.models[Number(model.value)]?.harnesses.find(item => item.id === harness.value);
+    return selectedModel()?.harnesses.find(item => item.id === harness.value);
+  }
+
+  function browserAvailable(next = chosenRoute()) {
+    return catalog?.configurable && next && next.key !== 'antigravity' &&
+      (!['dsh', 'hermes'].includes(next.key) || chosenFolder()?.native_browser === true);
+  }
+
+  function computerModes(next = chosenRoute()) {
+    return catalog?.configurable && Array.isArray(next?.computer_modes)
+      ? next.computer_modes : null;
+  }
+
+  function syncComputer(next, reset = false) {
+    const modes = computerModes(next);
+    computerTool.hidden = next?.key === 'antigravity' && !modes;
+    if (!modes) {
+      if (computerMenu.matches(':popover-open')) computerMenu.hidePopover();
+      if ('computerMode' in computer.dataset) {
+        delete computer.dataset.computerMode;
+        computer.setAttribute('role', 'switch');
+        computer.setAttribute('aria-label', 'Computer use');
+        computer.setAttribute('aria-describedby', 'spawn-computer-help');
+        for (const attr of ['aria-expanded', 'aria-controls', 'aria-disabled', 'title']) computer.removeAttribute(attr);
+        reset = true;
+      }
+      if (reset) {
+        computer.setAttribute('aria-checked', String(!tools.hidden && next.key !== 'dsh' && !selectedModel()?.relayed));
+        toggleMotion[0]?.sync(false);
+      }
+      return;
+    }
+    if (reset) {
+      const defaultOff = selectedModel()?.relayed || next.key === 'dsh' || next.key === 'antigravity'
+        || next.computer_use_transport === 'orrery-screen';
+      computerMode = defaultOff ? 'off' : 'control';
+      if (computerMenu.matches(':popover-open')) computerMenu.hidePopover();
+    }
+    if (computerMode !== 'off' && !modes.includes(computerMode)) computerMode = modes[0] || 'off';
+    computer.dataset.computerMode = computerMode;
+    for (const attr of ['role', 'aria-checked', 'aria-describedby']) computer.removeAttribute(attr);
+    computer.setAttribute('aria-controls', computerMenu.id);
+    computer.setAttribute('aria-expanded', String(computerMenu.matches(':popover-open')));
+    computer.setAttribute('aria-disabled', String(!modes.length || Boolean(next.computer_use_reason)));
+    computer.title = next.computer_use_reason || 'Computer use: ' + (modes.length ? computerLabels[computerMode] : 'Unavailable');
+    computer.setAttribute('aria-label', computer.title);
+    for (const [mode, button] of computerChoices) {
+      button.hidden = !modes.includes(mode);
+      button.setAttribute('aria-pressed', String(mode === computerMode));
+    }
+  }
+
+  function browserModes(next = chosenRoute()) {
+    return catalog?.configurable && Array.isArray(next?.browser_modes)
+      ? next.browser_modes : null;
+  }
+
+  function paintEgoReason() {
+    if (!egoReason) return;
+    const reason = catalog?.browser_ego_reason || '';
+    egoReason.hidden = !reason;
+    egoReason.textContent = reason;
+  }
+
+  function personalBrowserNotice(next) {
+    const why = browserModes(next)?.includes('personal') && next.personal_browser_status?.reason;
+    return why ? 'My Chrome: ' + why : '';
+  }
+
+  function syncBrowser(next, reset = false) {
+    paintEgoReason();
+    if (reset) { browserChosen = false; browserAuth = ''; }
+    const modes = browserModes(next);
+    if (modes) {
+      const status = next.personal_browser_status;
+      const unavailable = status?.unavailable === true;
+      if (!browserChosen) {
+        browserMode = selectedModel()?.relayed ? 'off'
+          : (status?.reason || unavailable) ? (modes.includes('temporary') ? 'temporary' : 'off')
+          : modes.includes('personal') ? 'personal' : 'off';
+      }
+      if (!modes.includes(browserMode)) browserMode = 'off';
+      browserTool.hidden = false;
+      browser.dataset.browserMode = browserMode;
+      browser.removeAttribute('role');
+      browser.removeAttribute('aria-checked');
+      browser.removeAttribute('aria-describedby');
+      browser.setAttribute('aria-controls', browserMenu.id);
+      browser.setAttribute('aria-expanded', String(browserMenu.matches(':popover-open')));
+      browser.setAttribute('aria-disabled', String(!modes.length));
+      const extra = next.launch_blocked ? 'Antigravity needs a parent agent and declared resources.'
+        : !modes.length ? 'Browser modes are unavailable for this harness.' : '';
+      const limited = next.computer_use_transport === 'orrery-screen' && !modes.includes('temporary')
+        ? '. Install Google Chrome or Chromium and Node.js inside WSL to use Temporary Chrome.'
+        : '. Other modes need a compatible Chrome setup.';
+      browser.title = extra || 'Browser: ' + browserLabels[browserMode]
+        + (modes.length < browserChoices.length ? limited : '');
+      browser.setAttribute('aria-label', browser.title);
+      for (const [mode, button] of browserChoices) {
+        button.hidden = !modes.includes(mode);
+        button.disabled = mode === 'personal' && unavailable;
+        button.title = mode === 'personal' ? status?.reason || '' : '';
+        button.setAttribute('aria-pressed', String(mode === browserMode));
+      }
+      paintEgoAuth();
+      if (!modes.length && browserMenu.matches(':popover-open')) browserMenu.hidePopover();
+      return;
+    }
+    if ('browserMode' in browser.dataset) {
+      delete browser.dataset.browserMode;
+      browser.setAttribute('role', 'switch');
+      browser.setAttribute('aria-label', 'Browser');
+      browser.setAttribute('aria-describedby', 'spawn-browser-help');
+      for (const attr of ['aria-expanded', 'aria-controls', 'aria-disabled', 'title']) browser.removeAttribute(attr);
+      if (browserMenu.matches(':popover-open')) browserMenu.hidePopover();
+      reset = true;
+    }
+    const available = Boolean(browserAvailable(next));
+    if (reset || browserTool.hidden === available) {
+      browser.setAttribute('aria-checked', String(available && next.key !== 'dsh' && !selectedModel()?.relayed));
+      toggleMotion[1]?.sync(false);
+    }
+    browserTool.hidden = !available;
   }
 
   function enabled() {
@@ -117,7 +426,8 @@
 
   function canReview() {
     const next = chosenRoute();
-    const name = model.selectedOptions[0]?.label || 'Model';
+    const item = selectedModel();
+    const name = item ? modelLabel(item) : 'Model';
     modelName.textContent = name;
     effortMark.hidden = !next?.efforts.length;
     const value = next && (effort.value || next.default_effort);
@@ -126,21 +436,31 @@
     [...effortMark.children].forEach((mark, index) => mark.classList.toggle('active', index < filled));
     modelChip.title = level < 0 ? name : name + ' · ' + effortLabel(value);
     modelChip.setAttribute('aria-label', 'Model settings: ' + modelChip.title);
-    reviewButton.disabled = !task.value.trim() || !next || !catalog?.directories.length
-      || (next.effort_required && !effort.value);
+    if (!editor.hidden) {
+      const message = next?.launch_blocked ? 'Antigravity needs a parent agent and declared resources. Set these in the Telemetry dashboard.'
+        : [item?.workspace_restricted ? 'This connection requires an allowed workspace.' : '', personalBrowserNotice(next)].filter(Boolean).join(' ');
+      for (const destination of [notice, modelNotice]) {
+        if (destination.textContent !== message) destination.textContent = message;
+        destination.hidden = !message;
+      }
+    }
+    reviewButton.disabled = !task.value.trim() || !next || next.launch_blocked || !chosenFolder()
+      || (next.effort_required && !effort.value)
+      || (browserMode === 'personal' && next.personal_browser_status?.unavailable === true)
+      || (browserMode === 'ego' && !browserAuth);
   }
 
   function updateRoute() {
     const next = chosenRoute();
     if (!next) return;
-    const provider = catalog.models[Number(model.value)].provider;
-    const key = provider + '/' + next.key;
-    if (route !== key) {
-      dismissToolHelp();
-      const on = catalog.configurable && next.key !== 'dsh';
-      for (const control of [computer, browser]) control.setAttribute('aria-checked', String(on));
-      for (const motion of toggleMotion) motion?.sync(false);
-    }
+    const provider = selectedModel().provider;
+    const key = provider + '/' + next.key + (selectedModel()?.relayed ? '/relayed' : '');
+    tools.hidden = !catalog.configurable ||
+      (next.key === 'antigravity' && !computerModes(next)?.length && !browserModes(next)?.length);
+    const changed = route !== key;
+    if (changed) dismissToolHelp();
+    syncComputer(next, changed);
+    syncBrowser(next, changed);
     route = key;
     const previous = effort.value;
     const entries = next.efforts.map(value => [value, effortLabel(value)]);
@@ -154,11 +474,12 @@
   }
 
   function updateModel() {
-    const choices = catalog.models[Number(model.value)].harnesses;
+    const choices = selectedModel().harnesses;
     const previous = harness.value;
     fill(harness, choices.map(item => [item.id, item.label]));
     const selected = choices.find(item => item.id === previous) || choices.find(item => item.default) || choices[0];
     harness.value = selected.id;
+    $('spawn-harness-field').hidden = choices.length < 2;
     selects.get(harness)?.refresh(false);
     updateRoute();
   }
@@ -192,6 +513,16 @@
     } else if (state === 'failed') {
       saveReceipt('');
       show('result', 'Launch failed.');
+      const stage = failureStages.get(data.failure_stage);
+      const text = typeof data.failure_text === 'string' ? data.failure_text : '';
+      const cause = text ? (stage ? stage + ': ' : '') + text
+        : (stage ? stage + ': no cause was recorded.' : 'No cause was recorded.')
+          + ' See dashboard/logs/spawn.log on the computer.';
+      const why = document.createElement('span');
+      why.className = 'spawn-failure-cause';
+      why.textContent = cause;
+      notice.append(document.createElement('br'), why, document.createElement('br'),
+        failureReasons.get(data.failure_reason) || 'Check the launch settings and try again.');
       resultButton('Edit', loadCatalog);
     } else if (state === 'submitting' || state === 'launching') {
       show('result', state === 'launching' ? 'Starting ' + name + '…' : 'Submitting launch…');
@@ -215,6 +546,244 @@
     }
   }
 
+  function chosenFolder() {
+    return folderChoices.get(directory.selectedIndex === -1 ? -1 : Number(directory.value));
+  }
+
+  function folderOpen() {
+    return folderChip.getAttribute('aria-expanded') === 'true';
+  }
+
+  function homeFolder(item) {
+    return item.home === true;
+  }
+
+  function folderLabel(item, leaf = false) {
+    if (homeFolder(item)) return '~';
+    if (!item.path) return item.label;
+    const name = item.path.split('/').filter(Boolean).at(-1) || item.path;
+    return leaf ? name : item.label || name;
+  }
+
+  function folderPath(item) {
+    return homeFolder(item) ? '~' : item.path || item.label;
+  }
+
+  function folderParent(item) {
+    if (homeFolder(item) || !item.path?.includes('/')) return '';
+    const path = item.path.replace(/\/+$/, '');
+    return path ? path.slice(0, path.lastIndexOf('/')) || '/' : '';
+  }
+
+  function folderButton(className, label, action) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = className;
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.onclick = action;
+    return button;
+  }
+
+  function folderText(tag, value) {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    return node;
+  }
+
+  function paintFolderSelection() {
+    const current = chosenFolder();
+    if (!current) return;
+    folderName.textContent = folderLabel(current, true);
+    folderChip.title = folderPath(current);
+    folderChip.setAttribute('aria-label', 'Launch folder: ' + folderChip.title);
+    for (const option of directory.options) option.textContent = folderLabel(folderChoices.get(Number(option.value)));
+
+    const quick = [];
+    const last = catalog.last_directory;
+    const first = folderChoices.get(0);
+    if (last) quick.push([last, last.index === first?.index ? 'Last used and default' : 'Last used', 'waiting']);
+    if (first && first.index !== last?.index) quick.push([first, 'Default', 'launch-home']);
+    folderQuick.replaceChildren(...quick.map(([item, shortcut, icon]) => {
+      const button = folderButton('spawn-folder-quick-choice', shortcut + ': ' + folderPath(item),
+        () => chooseFolder(item));
+      button.dataset.folderIndex = item.index;
+      button.setAttribute('aria-pressed', String(current.index === item.index));
+      button.append(spawnIcon(icon), folderText('span', folderLabel(item)));
+      return button;
+    }));
+    folderQuick.hidden = folderRootsOpen || !quick.length;
+  }
+
+  function chooseFolder(item) {
+    const wasBrowsing = folderOpen();
+    closeFolderPicker();
+    if (!folderChoices.has(item.index)) directory.add(new Option('', item.index));
+    folderChoices.set(item.index, item);
+    directory.value = String(item.index);
+    directory.onchange();
+    if (wasBrowsing) folderChip.focus({preventScroll:true});
+  }
+
+  function folderRow(item, action, {current, showParent = false, select = false} = {}) {
+    const button = folderButton('spawn-folder-row', (select ? 'Use ' : 'Browse ') + folderPath(item), action);
+    button.dataset.folderIndex = item.index;
+    if (current !== undefined) button.setAttribute('aria-pressed', String(current));
+    const name = folderText('span', folderLabel(item));
+    name.className = 'spawn-folder-row-label';
+    const parent = showParent && folderParent(item);
+    if (parent) name.append(folderText('small', parent));
+    button.append(spawnIcon('launch-folder'), name, spawnIcon(current || select ? 'finished' : 'chevron'));
+    return button;
+  }
+
+  function paintFolderBrowser() {
+    const crumbs = folderBrowse?.breadcrumbs || [];
+    const roots = folderBrowse?.roots || [];
+    const hasQuery = Boolean(folderSearch.value.trim());
+    const rows = hasQuery ? folderMatches?.directories : folderBrowse?.directories;
+    folderRoots.replaceChildren(...(folderRootsOpen ? roots : []).map(item =>
+      folderRow(item, () => browseFolders(item.index), {current:crumbs[0]?.index === item.index})));
+    folderCrumbs.replaceChildren();
+    for (const [index, item] of crumbs.entries()) {
+      folderCrumbs.append(spawnIcon('chevron'));
+      const label = folderLabel(item, true);
+      if (index === crumbs.length - 1) {
+        const current = folderText('span', label);
+        current.setAttribute('aria-current', 'location');
+        current.tabIndex = -1;
+        folderCrumbs.append(current);
+      } else {
+        const crumb = folderButton('spawn-folder-crumb', 'Browse ' + folderPath(item), () => browseFolders(item.index));
+        crumb.textContent = label;
+        folderCrumbs.append(crumb);
+      }
+    }
+    const legacyPreset = item => folderRow(item, () => chooseFolder(item), {select:true});
+    const browseRow = item => folderRow(item, () => browseFolders(item.index), {showParent:hasQuery});
+    const choices = catalog.folder_picker ? [...(rows || [])].map(browseRow)
+      : [...folderChoices.values()].filter(item => item.index !== 0 && item.index !== catalog.last_directory?.index)
+        .map(legacyPreset);
+    folderList.replaceChildren(...choices);
+    folderTrail.hidden = !catalog.folder_picker;
+    folderLocations.disabled = !roots.length;
+    folderLocations.setAttribute('aria-expanded', String(folderRootsOpen));
+    folderRoots.hidden = !folderRootsOpen;
+    folderQuick.hidden = folderRootsOpen || !folderQuick.childElementCount;
+    folderCrumbs.scrollLeft = folderCrumbs.scrollWidth;
+    folderSearchField.hidden = !catalog.folder_picker || folderRootsOpen;
+    folderList.hidden = folderRootsOpen || !folderList.childElementCount;
+    folderSearch.disabled = !crumbs.length;
+    folderUse.disabled = !crumbs.length || folderRootsOpen || Boolean(folderRequest);
+  }
+
+  function folderStatusMessage(message, retry = null) {
+    folderStatus.textContent = message;
+    folderRetryAction = retry;
+    folderRetry.textContent = message === 'Folder choices expired.' ? 'Reload folders' : 'Retry';
+    folderRetry.hidden = !retry;
+  }
+
+  function stopFolderRequest() {
+    clearTimeout(folderTimer);
+    folderRequest?.abort();
+    folderRequest = null;
+  }
+
+  function setFolderOpen(open) {
+    folderPicker.toggleAttribute('inert', !open);
+    folderChip.setAttribute('aria-expanded', String(open));
+    folderUse.hidden = !open || !catalog?.folder_picker;
+    reviewButton.hidden = open;
+  }
+
+  function closeFolderPicker() {
+    stopFolderRequest();
+    setFolderOpen(false);
+  }
+
+  async function readFolders(index, query, focusTrail = false) {
+    const searching = query !== undefined;
+    const params = new URLSearchParams({catalog:catalog.catalog});
+    if (index !== undefined) params.set('directory', index);
+    if (searching) params.set('q', query);
+    const controller = new AbortController();
+    folderRequest = controller;
+    folderUse.disabled = true;
+    try {
+      const data = await request('/view/spawn/' + (searching ? 'dir-search?' : 'dirs?') + params,
+        {signal:controller.signal});
+      if (folderRequest !== controller) return;
+      folderRequest = null;
+      if (searching) folderMatches = data;
+      else folderBrowse = data;
+      paintFolderBrowser();
+      const empty = searching ? 'No matching folders.' : data.breadcrumbs.length
+        ? 'No subfolders.' : data.roots.length ? 'Choose a root folder.' : 'No launch roots available.';
+      folderStatusMessage(data.truncated ? 'Only some folders are shown. Try narrowing the folder or search.'
+        : data.directories.length ? '' : empty);
+      if (focusTrail) folderCrumbs.lastElementChild?.focus({preventScroll:true});
+    } catch (error) {
+      if (folderRequest !== controller) return;
+      folderRequest = null;
+      paintFolderBrowser();
+      if (error.message === 'catalog_expired') {
+        folderStatusMessage('Folder choices expired.', async () => {
+          await loadCatalog();
+          if (sheet.open && !editor.hidden) openFolderPicker();
+        });
+      } else {
+        const message = error.message === 'folder_unavailable' ? 'That folder is unavailable.'
+          : error.message === 'invalid_folder_query' ? 'Enter a folder name.' : 'Could not load folders.';
+        const retry = error.message === 'invalid_folder_query' ? null
+          : error.message === 'folder_unavailable' ? () => browseFolders() : () => searching ? searchFolders() : browseFolders(index);
+        folderStatusMessage(message, retry);
+      }
+    }
+  }
+
+  function browseFolders(index) {
+    const focusTrail = folderPicker.contains(document.activeElement);
+    stopFolderRequest();
+    folderSearch.value = '';
+    folderMatches = null;
+    folderRootsOpen = false;
+    if (folderBrowse) folderBrowse = {...folderBrowse, breadcrumbs:[], directories:[]};
+    paintFolderBrowser();
+    folderStatusMessage('Loading folders…');
+    readFolders(index, undefined, focusTrail);
+  }
+
+  function searchFolders() {
+    stopFolderRequest();
+    const query = folderSearch.value.trim(), folder = folderBrowse?.breadcrumbs.at(-1);
+    folderMatches = null;
+    paintFolderBrowser();
+    if (!query) {
+      folderStatusMessage(folderBrowse?.truncated ? 'Only some folders are shown.'
+        : folderBrowse?.directories.length ? '' : folder ? 'No subfolders.' : 'Choose a root folder.');
+    } else if (!folder) {
+      folderStatusMessage('Choose a root folder to search.');
+    } else {
+      folderStatusMessage('Searching folders…');
+      folderTimer = setTimeout(() => readFolders(folder.index, query), 220);
+    }
+  }
+
+  function openFolderPicker() {
+    dismissToolHelp();
+    folderBrowse = null;
+    folderRootsOpen = false;
+    setFolderOpen(true);
+    if (catalog.folder_picker) {
+      browseFolders(chosenFolder()?.index);
+    } else {
+      folderSearch.value = '';
+      folderStatusMessage('');
+      paintFolderBrowser();
+    }
+  }
+
   async function loadCatalog() {
     catalogRequest?.abort();
     const controller = new AbortController();
@@ -229,23 +798,22 @@
         resultButton('Retry', loadCatalog);
         return;
       }
-      const previousModel = catalog?.models[Number(model.value)];
-      const previousDir = catalog?.directories[Number(directory.value)]?.path;
+      const previousModel = selectedModel();
+      const previousDir = chosenFolder()?.path;
       catalog = next;
-      modelChoices(catalog.models);
-      fill(directory, catalog.directories.map((item, index) => [index, item.label]));
-      for (const [index, option] of [...directory.options].entries()) {
-        const path = catalog.directories[index].path;
-        option.dataset.shortLabel = path.split('/').filter(Boolean).at(-1) || path;
-      }
+      paintEgoReason();
+      folderChoices.clear();
+      for (const [index, item] of catalog.directories.entries()) folderChoices.set(index, {...item, index});
+      if (catalog.last_directory) folderChoices.set(catalog.last_directory.index, catalog.last_directory);
+      fill(directory, [...folderChoices.keys()].map(index => [index, '']));
       const restoreModel = catalog.models.findIndex(item => item.provider === previousModel?.provider
         && item.model === previousModel.model && item.url_index === previousModel.url_index);
-      const restoreDir = catalog.directories.findIndex(item => item.path === previousDir);
+      const restoreDir = previousDir && [...folderChoices.values()].find(item => item.path === previousDir);
       const defaultModel = catalog.models.findIndex(item => item.default);
-      model.value = String(restoreModel >= 0 ? restoreModel : Math.max(0, defaultModel));
-      if (restoreDir >= 0) directory.value = String(restoreDir);
-      selects.get(model)?.refresh(false);
-      selects.get(directory)?.refresh(false);
+      modelIndex = restoreModel >= 0 ? restoreModel : Math.max(0, defaultModel);
+      if (restoreDir) directory.value = String(restoreDir.index);
+      renderProviders();
+      paintFolderSelection();
       $('spawn-tools').hidden = !catalog.configurable;
       $('spawn-role-field').hidden = !catalog.configurable;
       updateModel();
@@ -259,46 +827,71 @@
     }
   }
 
-  function summaryValue(label, icon, value) {
-    const chip = document.createElement('div');
+  function spawnIcon(icon) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     const use = document.createElementNS(svg.namespaceURI, 'use');
     svg.setAttribute('class', 'mobile-icon');
     svg.setAttribute('aria-hidden', 'true');
     use.setAttribute('href', '#icon-' + icon);
     svg.append(use);
+    return svg;
+  }
+
+  function summaryValue(label, icon, value) {
+    const chip = document.createElement('div');
     chip.className = 'spawn-value';
     chip.setAttribute('aria-label', label + ': ' + value);
     chip.title = label + ': ' + value;
-    chip.append(svg, document.createTextNode(value));
+    chip.append(spawnIcon(icon), document.createTextNode(value));
+    return chip;
+  }
+
+  function directorySummary(item) {
+    const chip = summaryValue('Launch directory', 'launch-folder', folderPath(item));
+    chip.classList.add('spawn-summary-folder');
+    const name = folderText('span', folderLabel(item, true));
+    const parent = folderParent(item);
+    if (parent) name.append(folderText('small', parent));
+    chip.replaceChildren(spawnIcon('launch-folder'), name);
     return chip;
   }
 
   function reviewSelection(event) {
     event.preventDefault();
-    if (reviewButton.disabled) return;
+    if (reviewButton.disabled || folderOpen()) return;
     const route = chosenRoute();
-    const selectedDirectory = catalog.directories[Number(directory.value)];
+    const selectedDirectory = chosenFolder();
     const checked = control => control.getAttribute('aria-checked') === 'true';
+    const canUseBrowser = browserAvailable(route);
+    const modes = browserModes(route);
+    const screens = computerModes(route);
     selection = {
-      catalog:catalog.catalog, model:Number(model.value), harness:harness.value, directory:Number(directory.value),
+      catalog:catalog.catalog, model:modelIndex, harness:harness.value, directory:selectedDirectory.index,
       task:task.value.trim(), role:catalog.configurable ? role.value.trim() : '',
-      effort:effort.value || null, computer:catalog.configurable && checked(computer),
-      browser:catalog.configurable && checked(browser),
+      effort:effort.value || null,
+      computer:!tools.hidden && (screens?.includes(computerMode) ? computerMode : !screens && checked(computer)),
+      ...(modes ? (modes.includes(browserMode) ? {browser_mode:browserMode,
+          ...(browserMode === 'ego' && browserAuth ? {browser_auth:browserAuth} : {})} : {})
+        : canUseBrowser || (!catalog.configurable && route.key !== 'antigravity')
+          ? {browser:Boolean(canUseBrowser) && checked(browser)} : {}),
     };
+    const item = selectedModel(), source = modelSource(item);
+    const name = modelLabel(item) + (source ? ' on ' + source : '');
     const labels = [
-      summaryValue('Model and harness', 'launch-model', model.selectedOptions[0].textContent + ' with ' + route.label),
-      summaryValue('Launch directory', 'launch-folder', selectedDirectory.path),
+      summaryValue('Model and harness', 'launch-model', name + ' with ' + route.label),
+      directorySummary(selectedDirectory),
     ];
     if (route.efforts.length) labels.push(summaryValue('Effort', 'working', effortLabel(selection.effort || route.default_effort)));
     if (selection.role) labels.push(summaryValue('Role', 'agents', selection.role));
-    if (catalog.configurable) {
-      labels.push(summaryValue('Computer use', 'launch-computer', selection.computer ? 'On' : 'Off'));
-      labels.push(summaryValue('Browser', 'launch-browser', selection.browser ? 'On' : 'Off'));
+    if (!tools.hidden) {
+      if (!computerTool.hidden) labels.push(summaryValue('Computer use', 'launch-computer',
+        screens ? computerLabels[selection.computer] || 'Unavailable' : selection.computer ? 'On' : 'Off'));
+      if (selection.browser_mode) labels.push(summaryValue('Browser', 'launch-browser', browserLabels[selection.browser_mode]));
+      else if (!modes && canUseBrowser) labels.push(summaryValue('Browser', 'launch-browser', selection.browser ? 'On' : 'Off'));
     }
     $('spawn-summary').replaceChildren(...labels);
     $('spawn-task-copy').textContent = selection.task;
-    show('review');
+    show('review', personalBrowserNotice(route));
     $('spawn-edit').focus({preventScroll:true});
   }
 
@@ -311,7 +904,10 @@
     let state;
     try {
       state = await request('/view/spawn', {
-        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({...selection, receipt:id}),
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({...selection, receipt:id,
+          ...(catalog.folder_picker ? {remember_directory:true} : {}),
+        }),
       });
     } catch (error) {
       if (error.message === 'catalog_expired' || error.message === 'invalid_task' || error.message === 'invalid_launch') {
@@ -336,7 +932,20 @@
     else loadCatalog();
   };
   $('spawn-close').onclick = () => sheet.close();
+  function dismissFolderPicker(event) {
+    if (!folderOpen() || event.defaultPrevented) return;
+    event.preventDefault();
+    closeFolderPicker();
+    folderChip.focus({preventScroll:true});
+  }
+  sheet.addEventListener('cancel', dismissFolderPicker);
+  sheet.addEventListener('keydown', event => {
+    if (event.key === 'Escape') dismissFolderPicker(event);
+  });
   sheet.addEventListener('close', () => {
+    closeFolderPicker();
+    if (computerMenu.matches(':popover-open')) computerMenu.hidePopover();
+    if (browserMenu.matches(':popover-open')) browserMenu.hidePopover();
     if (settings.open) settings.close();
     catalogRequest?.abort();
     clearTimeout(timer);
@@ -377,6 +986,10 @@
 
   modelChip.onclick = () => {
     dismissToolHelp();
+    if (modelSearch.value) {
+      modelSearch.value = '';
+      renderModels();
+    }
     settings.showModal();
     modelChip.setAttribute('aria-expanded', 'true');
     const anchor = positionModelSheet();
@@ -402,10 +1015,9 @@
     if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) settings.close();
   });
   settings.addEventListener('close', () => {
-    selects.get(model)?.close();
     selects.get(harness)?.close();
     modelChip.setAttribute('aria-expanded', 'false');
-    if (sheet.open && !editor.hidden && !sheet.contains(document.activeElement)) modelChip.focus({preventScroll:true});
+    if (sheet.open && !editor.hidden) modelChip.focus({preventScroll:true});
   });
   function resizeLaunch() {
     if (!sheet.open) return;
@@ -421,20 +1033,62 @@
   window.addEventListener('resize', resizeLaunch);
   window.visualViewport?.addEventListener('resize', resizeLaunch);
   window.visualViewport?.addEventListener('scroll', resizeLaunch);
-  for (const control of [computer, browser]) {
+  for (const [control, menu, available] of [
+    [computer, computerMenu, computerModes], [browser, browserMenu, browserModes],
+  ]) {
     const tool = control.closest('.spawn-tool');
     control.addEventListener('blur', () => {delete tool.dataset.hint;});
     tool.addEventListener('pointerleave', event => {
       if (event.pointerType === 'mouse') delete tool.dataset.hint;
     });
     control.onclick = event => {
+      if (available()) {
+        if (menu.matches(':popover-open')) menu.hidePopover();
+        else if (control.getAttribute('aria-disabled') !== 'true') {
+          menu.showPopover({source:control});
+          const anchor = control.getBoundingClientRect(), bounds = menu.getBoundingClientRect();
+          menu.style.left = Math.max(12, Math.min(anchor.left, innerWidth - bounds.width - 12)) + 'px';
+          menu.style.top = Math.max(12, anchor.top - bounds.height - 6) + 'px';
+          menu.querySelector('[aria-pressed=true]:not([hidden])')?.focus({preventScroll:true});
+        }
+        return;
+      }
       control.setAttribute('aria-checked', String(control.getAttribute('aria-checked') !== 'true'));
       dismissToolHelp();
       if (event.pointerType === 'touch' || matchMedia('(hover: none)').matches) tool.dataset.hint = 'shown';
     };
+    menu.addEventListener('toggle', () => {
+      if (available()) control.setAttribute('aria-expanded', String(menu.matches(':popover-open')));
+    });
   }
-  model.onchange = updateModel;
+  modelSearch.oninput = renderModels;
   harness.onchange = updateRoute;
+  directory.onchange = () => {
+    paintFolderSelection();
+    syncBrowser(chosenRoute());
+    canReview();
+  };
+  folderChip.onclick = () => folderOpen() ? closeFolderPicker() : openFolderPicker();
+  folderLocations.onclick = () => {
+    folderRootsOpen = !folderRootsOpen;
+    if (folderRootsOpen) {
+      stopFolderRequest();
+      folderSearch.value = '';
+      folderMatches = null;
+    }
+    paintFolderBrowser();
+    folderStatusMessage(folderRootsOpen || folderBrowse?.directories.length ? '' : 'No subfolders.');
+  };
+  folderSearch.oninput = searchFolders;
+  folderSearch.onkeydown = event => {
+    if (event.isComposing || !['ArrowDown', 'Enter'].includes(event.key)) return;
+    event.preventDefault();
+    const first = folderList.firstElementChild;
+    if (event.key === 'Enter') first?.click();
+    else first?.focus();
+  };
+  folderUse.onclick = () => chooseFolder(folderBrowse.breadcrumbs.at(-1));
+  folderRetry.onclick = () => folderRetryAction?.();
   effort.onchange = () => {syncEffort();canReview();};
   task.oninput = canReview;
   editor.onsubmit = reviewSelection;

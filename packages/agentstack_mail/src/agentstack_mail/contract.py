@@ -72,6 +72,11 @@ COMPATIBILITY_TOOLS = (
     RUNTIME_REQUIRED_TOOLS | MODEL_COMPATIBILITY_TOOLS | POST_CUTOVER_PUBLISHED_TOOLS
 )
 
+# Local presentation tools also available over direct loopback HTTP. They
+# have no predecessor Mail operation or candidate namespace dispatch.
+DIRECT_LOCAL_TOOLS = frozenset({"show_files"})
+PUBLISHED_TOOLS = COMPATIBILITY_TOOLS | DIRECT_LOCAL_TOOLS
+
 # The recorded live fixture describes the predecessor. Project mode still
 # needs the key at execution time, even though the published shape allows None.
 OPTIONAL_SCOPE_ARGUMENTS = MappingProxyType({
@@ -79,10 +84,11 @@ OPTIONAL_SCOPE_ARGUMENTS = MappingProxyType({
     for tool in COMPATIBILITY_TOOLS - {"health_check"}
 })
 SCOPE_ARGUMENT_DESCRIPTION = "Required in project mode."
+INBOX_CURSOR_MAX = 2**63 - 1
 
 
 def published_input_schema(tool: str, legacy_schema: dict) -> dict:
-    """Project the one intentional scope argument change from the live capture."""
+    """Apply the published scope and inbox cursor arguments to the live capture."""
     argument = OPTIONAL_SCOPE_ARGUMENTS.get(tool)
     if argument is None:
         return legacy_schema
@@ -103,6 +109,14 @@ def published_input_schema(tool: str, legacy_schema: dict) -> dict:
         schema["required"] = required
     else:
         schema.pop("required")
+    if tool == "fetch_inbox":
+        schema["properties"]["since_id"] = {
+            "anyOf": [
+                {"type": "integer", "minimum": 0, "maximum": INBOX_CURSOR_MAX},
+                {"type": "null"},
+            ],
+            "default": None,
+        }
     return schema
 
 LOCAL_ONLY_TOOLS = frozenset(
@@ -112,7 +126,6 @@ LOCAL_ONLY_TOOLS = frozenset(
         "renew_reservations",
         "release_reservations",
         "runtime_status",
-        "show_files",
     }
 )
 

@@ -19,25 +19,43 @@ from its canonical launch task or runtime binding.
 
 ## Activity classification boundary
 
-API 24 observes native activity from the same captured pane as context.
+API 24 observes native activity and context from the visible pane, without scrollback.
 `dashboard.harness_activity.parse_activity(text, program)` returns `work`,
 `question`, `ask` or `wait` only from supported current controls. dsh questions
-and approvals need both their panel title and operation hint near the bottom.
-Hermes instead pairs the current modal prompt (`⚠` for approval, `?`/`✎` for
+need the panel title and operation hint. Long approval panels can also be
+recognized from the styled divider under the active spinner and the indented
+command after any panel preface, or from the highlighted decision menu and
+operation hint. An unstyled copy of only these controls stays unknown.
+Hermes pairs the current modal prompt (`⚠` for approval, `?`/`✎` for
 questions) with the matching operation hint. A long command can push its title
 offscreen without hiding those controls; that still reports `ask`/`question`.
 The prompt icon alone or hint alone is insufficient.
-dsh hides the ordinary composer during a modal. A visible ordinary input frame
+dsh audit events record the approval request and outcome. An unresolved
+request alone does not identify whether a person is being asked on the current
+screen. dsh hides the ordinary composer during a modal. A visible ordinary input frame
 therefore identifies panel-like text above it as transcript, not a current
 modal. Without that contradictory frame, a modal takes priority over the generic
-interrupt hint. A dsh operation hint with a missing title stays unknown.
+interrupt hint. A dsh approval hint alone stays unknown.
 The context parser itself does not infer activity.
+
+The roster adds a separate `stalled` display state from the bound conversation's
+terminal record, never from the pane. It applies only to a running child at its
+prompt (`act_state: wait`) when the last turn ended at the output limit or with
+an API error and no Mail activity followed. A finished child is not marked.
+Normal completion, approval and question rows stay unchanged; an unreadable or
+unbound record stays unknown.
+
+`mail_active` is the existing last Mail activity timestamp, not a send to the
+parent: a parent nudge or any other Mail activity can clear the marker. The dsh
+`.jsonl.zstd` reader needs the `zstd` command and gives up after an 8-second
+total deadline, leaving the outcome unknown. Hermes treats `error`,
+`agent_error`, and `content_filter` as API failures; a trailing user or tool row
+is interrupted and is not marked. Codex `turn_aborted.reason ==
+budget_limited` is unknown, not stalled.
 
 Supported formats are dsh-tui 0.16.1's English/Chinese approval and question
 panels (including folded questions), its interrupt footer, and Hermes
-d923a5eb's bundled English/Japanese approval and clarify panels. Hermes busy
-and idle classification uses the input frame and prompt symbols, independent
-of the profile/model name and translated placeholder text.
+d923a5eb's bundled English/Japanese classic approval and clarify panels.
 Missing, hidden, incomplete, offscreen or unsupported localized controls stay
 `act_state: null`. Each new capture replaces the previous observation; a missing
 control does not preserve the old activity. Display text is not authenticated
@@ -52,6 +70,14 @@ consent screens, hidden chrome and unsupported custom prompt shapes stay null.
 Multiline/wrapped input outside these complete shapes also stays unknown.
 Null means unknown, not idle, finished or ready. Activity never changes process
 liveness or stop eligibility.
+
+Hermes 0.22.2 `--tui` and `--native` (`--tui-native`) share the Ink status
+bar and composer. When the status bar is immediately above the current composer,
+a busy indicator with the `Ctrl+C to interrupt…` hint reports work, including
+the turn's elapsed time when visible. A `ready` status with an empty composer
+reports wait. Drafts, overlays, and incomplete controls stay unknown, including
+TUI approval and question screens.
+
 The existing Claude/Codex classification is unchanged. No new watcher, native
 patch, status file or provider call is introduced.
 These additions apply to legacy agent rows and graph nodes; the global runtime
@@ -62,15 +88,16 @@ defined by Hermes `cli_tui_mixin.py:272–346,2143–2161` and dsh
 `components/PromptInput.js:59,3826–3841` / `screens/StatusLine.js:370–376`.
 Tests keep unmodified footer excerpts, excluding the surrounding private
 transcript. Hermes questions, short approvals and long approvals (24- and
-60-row panes) also use real capture footer fixtures. dsh question/approval
-controls are checked against pinned source formatters; real dsh modal captures
-are not part of this evidence.
+60-row panes) also use real capture footer fixtures. dsh question controls
+are checked against pinned source formatters. The dsh approval fixtures
+include both views of a long command captured from the installed TUI.
 
 ## Context
 
 `dashboard.harness_context.parse_context(text, program)` receives an already
-captured pane and the actual runtime program (`dsh` or `hermes`). It observes
-the last twelve lines only and returns context percentage and display window.
+captured pane and the actual runtime program (`dsh` or `hermes`). It returns
+context percentage and display window. dsh and Hermes classic use the last
+twelve lines. Hermes Ink uses the status row adjacent to the current composer.
 It does not determine process lifetime, activity, model identity, billing or
 exact token counts. Hidden or truncated status returns nulls, never zero usage
 or a window guessed from a model name. The normal Claude/Codex parser remains
@@ -88,6 +115,10 @@ Source formats at the pinned runtime versions:
   wide status row: `☤ Qwen │ ~24K/128K │ [██░░░░░░░░] ~19%`. Narrow/medium
   rows without a complete capacity reading remain unknown. Native `~` readings
   are estimates; preserving a visible percentage does not make them exact.
+- Hermes Ink: a `ready` row directly above the empty composer supplies context
+  when it has a complete token pair and bar. The battery and right-hand label
+  are optional. The displayed percentage takes precedence over the rounded
+  token ratio. Busy or obscured composers yield unknown Ink context.
 
 These are observations of a terminal display, just like the existing native
 providers, not authenticated telemetry. Localized/custom/hover displays without

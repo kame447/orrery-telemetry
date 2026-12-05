@@ -55,6 +55,26 @@ def test_lookup_uses_selected_argv_and_minimal_context(prepared, monkeypatch):
     assert 'synthetic-reader-value' not in json.dumps((argv, options))
 
 
+def test_keychain_reference_uses_exact_service_and_account(tmp_path, monkeypatch):
+    tool = tmp_path / 'security'
+    tool.write_text('synthetic fixture, never executed')
+    tool.chmod(0o700)
+    monkeypatch.setattr(reader, 'SECURITY_TOOL', str(tool))
+    monkeypatch.setattr(reader.sys, 'platform', 'darwin')
+    ref = {'store': 'keychain', 'service': 'fixture-service', 'account': 'fixture-account'}
+    reader.validate_environment(ref)
+
+    def run(argv, **kwargs):
+        assert argv == [str(tool), 'find-generic-password', '-s', 'fixture-service',
+                        '-a', 'fixture-account', '-w']
+        assert kwargs['stdin'] == subprocess.DEVNULL
+        return SimpleNamespace(returncode=0, stdout=b'fixture-value\n')
+
+    assert reader.read_ref(ref, runner=run) == 'fixture-value'
+    with pytest.raises(ValueError, match='invalid_credential_ref'):
+        reader.validate_ref({**ref, 'account': '-unexpected-option'})
+
+
 @pytest.mark.parametrize('rc,output', [(1, b'private-error'), (0, b''), (0, b'\xff'),
     (0, b'first\nsecond\n'), (0, b'key\x00'), (0, b'x' * 65537)])
 def test_failure_never_returns_ambient_or_raw_output(prepared, rc, output):
@@ -62,8 +82,10 @@ def test_failure_never_returns_ambient_or_raw_output(prepared, rc, output):
     def run(*args, **kwargs):
         calls.append(1)
         return SimpleNamespace(returncode=rc, stdout=output)
+    def probe(*args, **kwargs):
+        return SimpleNamespace(returncode=0, stdout='aoao 1 "/open/item" 0\n')
     with pytest.raises(ValueError) as error:
-        reader.read_ref(REF, runner=run)
+        reader.read_ref(REF, runner=run, probe_runner=probe)
     assert str(error.value) == 'credential_unavailable'
     assert calls == [1]
 
@@ -75,6 +97,25 @@ def test_timeout_is_fixed_and_has_no_helper_output(prepared):
         reader.read_ref(REF, runner=run)
     assert str(error.value) == 'credential_timeout'
     assert error.value.__suppress_context__
+
+
+@pytest.mark.parametrize('output,rc,expected', [
+    ('aoao 0 1 "/org/freedesktop/secrets/collection/ORRERY/1"\n', 0, True),
+    ('aoao 1 "/org/freedesktop/secrets/collection/login/1" 1 "/locked/item"\n', 0, False),
+    ('aoao 0 0\n', 0, False),
+    ('aoao 0 1 "/fake/path"\n', 1, False),
+])
+def test_lock_probe_checks_only_matching_item_metadata(prepared, monkeypatch, output, rc, expected):
+    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/fixture/bus')
+
+    def run(argv, **options):
+        assert argv[1] == '--address=unix:path=/fixture/bus'
+        assert argv[-7:] == ['SearchItems', 'a{ss}', '2', 'account', 'fixture-account',
+                             'service', 'fixture-service']
+        assert options['stdin'] == subprocess.DEVNULL
+        return SimpleNamespace(returncode=rc, stdout=output)
+
+    assert reader.ref_is_locked(REF, runner=run) is expected
 
 
 def test_static_check_does_not_lookup_and_rejects_missing_tool(prepared, monkeypatch):

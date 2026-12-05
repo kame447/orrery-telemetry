@@ -56,6 +56,8 @@ agent through terminal keystrokes or Claude's built-in SendMessage. A complete
 notification body needs no fetch; fetch truncated notifications before acting.
 Do not poll inboxes in a loop or read mailbox directories as a substitute.
 
+After sending your completion report or a question that blocks your work, end your turn and keep the session open. Replies arrive as ORRERY Mail notifications. Do not wait in a sleep loop.
+
 For an automatic Claude/Codex child, follow the fresh child procedure in
 `__AGENTSTACK_HOME__/docs/fresh-global-update.md`. Use the existing preregister
 and spawn scripts with a stable child-client slot and task file. They prepare
@@ -75,6 +77,8 @@ Follow the shared instruction consent contract: review changes to existing
 content with the human; new files follow that contract's separate rule. Human
 approval governs hook trust, deployment, and cutover.
 On an OS/tool approval refusal, report the verbatim refusal to the parent and
-stop that action. Do not change settings, checksums, or approval receipts to
-get past it. See `__AGENTSTACK_HOME__/docs/fresh-global-update.md` for the
+stop that action.
+Do not use another tool, a shell command, or another application to carry out
+the refused action. Do not change settings, checksums, or approval receipts
+to get past it. See `__AGENTSTACK_HOME__/docs/fresh-global-update.md` for the
 agent/operator procedure and outstanding acceptance boundaries.

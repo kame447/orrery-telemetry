@@ -30,6 +30,12 @@ SELECTORS = {'session','mail_instance_id','mail_agent_id'}
 DISPLAY_FORMAT = '#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}'
 
 
+def launch_revision(client, current, intent, receipt, ended, route):
+    return digest(dict(context=client.context_digest, binding=client.context['binding_digest'],
+                       identity=identity(client), current=current, intent=intent, receipt=receipt,
+                       ended=ended.record if ended is not None else None, route=route))
+
+
 @dataclass
 class Selected:
     client: FreshBoundClient
@@ -134,9 +140,7 @@ class Targets:
                     pinned(client,route)
                     if route.get('kind')!='orrery-fresh-tmux-route-v1' or route.get('launch_id')!=current['launch_id']:
                         raise B1Error('FRESH_TMUX_TARGET_CHANGED')
-                signature=digest(dict(context=client.context_digest,binding=client.context['binding_digest'],
-                    identity=identity(client),current=current,intent=intent,receipt=receipt,
-                    ended=ended.record if ended is not None else None,route=route))
+                signature=launch_revision(client,current,intent,receipt,ended,route)
                 return Selected(client,row.name,run,intent,receipt,ended,route,signature)
           except B1Error:raise
           except (OSError,ValueError,TypeError,KeyError):
@@ -304,34 +308,39 @@ class Targets:
             self._membership.pop(expected,None)
             raise
 
-    async def exit(self, query):
+    async def exit(self, query, *, expected_start=None):
         selected=await self.select(query)
+        if expected_start is not None and (selected.ended is not None or expected_start != selected.signature):
+            raise B1Error('FRESH_TMUX_TARGET_CHANGED')
         if selected.ended is not None:return await self.cleanup(query,mode='tmux')
-        transport,row=self.pane(selected,readiness=True)
+        transport,row=self.pane(selected)
         await self.again(selected)
         marker=selected.run/'pc-exit.json'
-        record=dict(operation='exit',revision=selected.signature,execution='unknown',**selected.public())
-        try:_write_private(marker,record)
-        except FileExistsError:
+        if marker.exists():
             saved=_read_private(marker)
             if saved.get('revision')!=selected.signature:raise B1Error('FRESH_TMUX_TARGET_CHANGED')
             return dict(ok=False,execution='unknown',error='FRESH_EXIT_OUTCOME_UNKNOWN',**selected.public())
-        buffer='orrery-exit-'+selected.intent['launch_id']
-        try:
-            await self.again(selected);transport,row=self.pane(selected,readiness=True)
-            if transport.command('load-buffer','-b',buffer,'-',input='/exit').returncode:
-                raise B1Error('FRESH_TMUX_LOAD_FAILED')
-            await self.again(selected);transport,row=self.pane(selected,readiness=True)
-            if transport.command('paste-buffer','-d','-p','-b',buffer,'-t',row['pane']['pane_id']).returncode:
-                raise B1Error('FRESH_TMUX_PASTE_UNKNOWN')
-            await self.again(selected);transport,row=self.pane(selected)
-            if transport.command('send-keys','-t',row['pane']['pane_id'],'C-m').returncode:
-                raise B1Error('FRESH_TMUX_SUBMIT_UNKNOWN')
-            await self.again(selected);self.pane(selected)
-            return dict(ok=True,actions=['exit-command-accepted'],execution='accepted',**selected.public())
-        finally:
-            try:transport.command('delete-buffer','-b',buffer)
-            except (OSError,RuntimeError):pass
+        loop=asyncio.get_running_loop()
+        tmux,_,_=delivery.helpers(self.root)
+        recorded=False
+
+        def admit():
+            asyncio.run_coroutine_threadsafe(self.again(selected),loop).result(timeout=5)
+            self.pane(selected)
+            return True
+
+        def command(*args, **kwargs):
+            nonlocal recorded
+            if args[0]=='send-keys':
+                record=dict(operation='exit',revision=selected.signature,execution='unknown',**selected.public())
+                _write_private(marker,record)
+                recorded=True
+            return transport.command(*args, **kwargs)
+
+        error,_=await asyncio.to_thread(tmux['submit_terminal_exit'],command,admit,row['pane']['pane_id'])
+        if error:
+            return dict(ok=False,execution='unknown' if recorded else 'refused',error=error,**selected.public())
+        return dict(ok=True,actions=['exit-command-accepted'],execution='accepted',**selected.public())
 
     @staticmethod
     def validate_display_route(route):
