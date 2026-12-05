@@ -105,10 +105,79 @@ def test_xdist_evidence_records_only_the_cases_assigned_to_each_os(tmp_path, mon
     )
     for lane, expected, total in (("macos", protected, 3), ("ubuntu", portable, 1)):
         report = tmp_path / f"{lane}.json"
+        timing = tmp_path / f"{lane}-timing.json"
         run = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "scripts.ci_linux_test_plan",
-             "-n", "2", "--dist", "loadfile", f"--ci-linux-lane={lane}", f"--ci-linux-evidence={report}"],
+             "-n", "2", "--dist", "loadfile", f"--ci-linux-lane={lane}", f"--ci-linux-evidence={report}", f"--ci-linux-timing={timing}"],
             cwd=tmp_path, capture_output=True, text=True, check=True,
         )
         assert f"{total} passed" in run.stdout
         assert plan.read_reports(report) == [[expected, "passed"]]
+
+        records = json.loads(timing.read_text(encoding="utf-8"))
+        expected_timings = ({protected, plan.case_key("test_sample.py::test_portable[value2]"),
+                             "test_sample.py::test_new"} if lane == "macos" else {portable})
+        assert len(records) == len(expected_timings)
+        assert {case for case, _, _ in records} == expected_timings
+        for case, worker, phases in records:
+            assert worker in {"gw0", "gw1"}
+            assert set(phases) == {"setup", "call", "teardown"}
+            assert all(type(value) is int and value >= 0 for value in phases.values())
+        assert "value1" not in timing.read_text(encoding="utf-8")
+        assert "value2" not in timing.read_text(encoding="utf-8")
+
+
+def test_timing_is_advisory_and_does_not_change_outcome_records(tmp_path):
+    from types import SimpleNamespace
+
+    case = "test_sample.py::test_example[private-value]"
+    key = plan.case_key(case)
+    profiles = []
+    for opt_in in (False, True):
+        path = tmp_path / f"result-{opt_in}.json"
+        timing = tmp_path / f"timing-{opt_in}.json"
+        recorder = plan.CaseEvidence(path, "ubuntu", timing if opt_in else None)
+        for phase, outcome, duration in (("setup", "passed", 0.125),
+                                         ("call", "failed", 0.250),
+                                         ("teardown", "passed", 0.375)):
+            recorder.pytest_runtest_logreport(SimpleNamespace(
+                nodeid=case, when=phase, outcome=outcome,
+                passed=outcome == "passed", duration=duration,
+            ))
+        recorder.pytest_sessionfinish()
+        profiles.append(plan.read_reports(path))
+        assert timing.exists() == opt_in
+        if opt_in:
+            assert json.loads(timing.read_text()) == [[key, "local", {
+                "setup": 125, "call": 250, "teardown": 375,
+            }]]
+            assert "private-value" not in timing.read_text()
+    assert profiles == [[[key, "failed"]], [[key, "failed"]]]
+
+
+def test_macos_timing_does_not_add_untracked_failed_or_skipped_cases_to_gate(tmp_path):
+    from types import SimpleNamespace
+
+    path = tmp_path / "macos.json"
+    timing = tmp_path / "macos-timing.json"
+    recorder = plan.CaseEvidence(path, "macos", timing)
+    protected = min(plan.MACOS_CASES)
+    failed = "test_sample.py::test_untracked_failure[private-value]"
+    skipped = "test_sample.py::test_untracked_skip"
+    for case, phase, outcome in ((protected, "call", "passed"),
+                                 (failed, "call", "failed"),
+                                 (skipped, "setup", "skipped")):
+        recorder.pytest_runtest_logreport(SimpleNamespace(
+            nodeid=case, when=phase, outcome=outcome,
+            passed=outcome == "passed", duration=0.125,
+        ))
+    recorder.pytest_runtest_logreport(SimpleNamespace(
+        nodeid=failed, when="call", outcome="failed", passed=False,
+        duration=99.0, context="subtest",
+    ))
+    recorder.pytest_sessionfinish()
+    assert plan.read_reports(path) == [[protected, "passed"]]
+    assert {case: phases for case, _, phases in json.loads(timing.read_text())} == {
+        protected: {"call": 125}, plan.case_key(failed): {"call": 125}, skipped: {"setup": 125},
+    }
+    assert "private-value" not in timing.read_text()

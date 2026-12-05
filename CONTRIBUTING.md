@@ -16,6 +16,11 @@ PYTHONPATH=. .venv/bin/python -m pytest -q -n auto --dist loadfile
 `~/.agentstack/` — those are production artifacts whose contents are pinned
 by cutover receipts.
 
+Use `python -m pytest` (optionally followed by a test file or node ID) rather
+than executing arbitrary test files as Python scripts. Only files with an
+explicit standalone entrypoint support direct execution; the pytest delegates
+forward arguments and preserve fixture injection, collection and exit status.
+
 The full suite is about 1,650 tests. Serially it takes 20 minutes on a
 laptop; most of that is a long tail of installer and service rehearsals that
 each spawn real processes, not any one slow test. `-n auto --dist loadfile`

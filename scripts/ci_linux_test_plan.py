@@ -68,6 +68,7 @@ def verify_evidence(directory):
 def pytest_addoption(parser):
     parser.addoption("--ci-linux-lane", choices=("macos", "ubuntu"))
     parser.addoption("--ci-linux-evidence", type=Path)
+    parser.addoption("--ci-linux-timing", type=Path)
 
 
 def pytest_collection_modifyitems(config, items):
@@ -84,10 +85,12 @@ def pytest_collection_modifyitems(config, items):
 
 
 class CaseEvidence:
-    def __init__(self, path, lane):
+    def __init__(self, path, lane, timing_path=None):
         self.path = path
-        # Capture the complete Ubuntu job. On macOS, only the cases in this
-        # split are relevant to the gate.
+        self.timing_path = timing_path
+        self.timings = {}
+        # On macOS, only the cases in this split are relevant to the gate.
+        # Timing, when requested, describes every executed case on either lane.
         self.tracked = MACOS_CASES | ubuntu_cases() if lane == "macos" else None
         self.reports = []
 
@@ -96,13 +99,27 @@ class CaseEvidence:
         # a setup failure/skip that prevented it, excluding subtest reports.
         if hasattr(report, "context"):
             return
-        if report.when == "call" or (report.when == "setup" and not report.passed):
-            case = case_key(report.nodeid)
-            if self.tracked is None or case in self.tracked:
-                self.reports.append((case, report.outcome))
+        records_outcome = report.when == "call" or (report.when == "setup" and not report.passed)
+        if not records_outcome and self.timing_path is None:
+            return
+        case = case_key(report.nodeid)
+        if self.timing_path is not None:
+            # Only hashed case keys, worker IDs and phase durations: no raw
+            # parameter values, captured output or fixture contents.
+            worker = getattr(report, "worker_id", None) or "local"
+            phases = self.timings.setdefault((case, worker), {})
+            phases[report.when] = phases.get(report.when, 0.0) + report.duration
+        if records_outcome and (self.tracked is None or case in self.tracked):
+            self.reports.append((case, report.outcome))
 
     def pytest_sessionfinish(self):
         self.path.write_text(json.dumps(sorted(self.reports)) + "\n", encoding="utf-8")
+        if self.timing_path is not None:
+            records = [
+                [case, worker, {phase: round(seconds * 1000) for phase, seconds in sorted(phases.items())}]
+                for (case, worker), phases in sorted(self.timings.items())
+            ]
+            self.timing_path.write_text(json.dumps(records) + "\n", encoding="utf-8")
 
 
 def pytest_configure(config):
@@ -111,8 +128,12 @@ def pytest_configure(config):
     if lane is None or path is None:
         import pytest
         raise pytest.UsageError("--ci-linux-lane and --ci-linux-evidence are both required")
+    timing_path = config.getoption("--ci-linux-timing")
+    if timing_path is not None and timing_path.resolve() == path.resolve():
+        import pytest
+        raise pytest.UsageError("Linux timing and case evidence must use different files")
     if not hasattr(config, "workerinput"):
-        config.pluginmanager.register(CaseEvidence(path, lane))
+        config.pluginmanager.register(CaseEvidence(path, lane, timing_path))
 
 
 def main(args):
