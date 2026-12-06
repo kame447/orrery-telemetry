@@ -21,3 +21,9 @@ Add this to `~/.claude/settings.json`:
 ```
 
 If you installed elsewhere (`AGENTSTACK_HOME`), point at that install's `dashboard/claude_quota_observe.py`. The same line works on macOS and WSL. If you already use your own statusLine, wrap its command with `claude_quota_observe.py --exec` to keep its output unchanged. The context bar reads Claude's JSON when the conversation binding is verified. If the JSON value is unavailable, it uses `ctx: N% used` when present in the pane.
+
+A new ORRERY Mail installation starts in `instance` scope: when the installer
+initializes an empty database it writes one canonical project and
+`namespace_metadata.scope_mode=instance`, so no cutover is needed. Existing
+`project`-scope installations are left unchanged; only
+`agentstack-scope-migrate` switches them.
