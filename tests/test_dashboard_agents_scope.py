@@ -13,6 +13,8 @@ live request and a full request that wait together must each get their own
 shape.
 """
 from __future__ import annotations
+from dashboard import display_cache
+
 
 import json
 import threading
@@ -110,14 +112,14 @@ def test_live_and_full_waiting_together_each_get_their_shape(roster, http, order
     _, calls = roster
     entered, gate = threading.Event(), threading.Event()
     real_build = server.build_agents
-    wait = server.wait
+    wait = display_cache.wait
     joined = threading.Semaphore(0)
 
     def observe_wait(*args, **kwargs):
         joined.release()
         return wait(*args, **kwargs)
 
-    monkeypatch.setattr(server, "wait", observe_wait)
+    monkeypatch.setattr(display_cache, "wait", observe_wait)
 
     def first_one_blocks(history_days=server.HISTORY_DAYS_DEFAULT, **kwargs):
         if not entered.is_set():
@@ -309,7 +311,8 @@ def test_http_roster_retry_uses_the_original_wait_deadline(monkeypatch, http):
     entered, release = threading.Event(), threading.Event()
     old = {"name": "Old", "category": "retired", "running": False}
     new = {"name": "New", "category": "agent", "running": True}
-    real_wait = server.wait
+    from dashboard import display_cache
+    real_wait = display_cache.wait
     refresh = None
 
     def complete():
@@ -339,7 +342,7 @@ def test_http_roster_retry_uses_the_original_wait_deadline(monkeypatch, http):
     monkeypatch.setattr(server, "FRESH_MODE", False)
     monkeypatch.setattr(server, "_AGENTS_REUSE", server._DisplayReuse(60))
     monkeypatch.setattr(server, "build_agents", build)
-    monkeypatch.setattr(server, "wait", expire_pending_wait)
+    monkeypatch.setattr(display_cache, "wait", expire_pending_wait)
     assert json.loads(http("/api/agents?scope=live"))["retired"] == ["Old"]
 
     with ThreadPoolExecutor(max_workers=1) as pool:
