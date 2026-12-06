@@ -19,6 +19,8 @@ machine loses its coordination for the duration. So this samples throughout.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
+import json
 import os
 import plistlib
 import re
@@ -487,8 +489,17 @@ def _real_mail_settings(env_file: Path) -> dict[str, str]:
 
 def _mail_listener_ports(settings: dict[str, str]) -> tuple[int, ...]:
     # Keep the historical probe as well as the actual configured endpoint.
-    ports = {8765}
-    for url in (settings.get("AGENTSTACK_MCP_URL", ""), os.environ.get("AGENTSTACK_MCP_URL", "")):
+    ports = {8765, 18765}
+    descriptor_url = ""
+    if REAL_LAUNCH_AGENTS is not None:
+        try:
+            descriptor = json.loads((_REAL_HOME / ".agentstack/connections/local.json").read_text(encoding="utf-8"))
+            descriptor_url = descriptor.get("mcp_url", "")
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    for url in (settings.get("AGENTSTACK_MCP_URL", ""), os.environ.get("AGENTSTACK_MCP_URL", ""), descriptor_url):
+        if not isinstance(url, str):
+            continue
         try:
             parsed = urlsplit(url)
             if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "::1", "localhost"):
@@ -498,20 +509,24 @@ def _mail_listener_ports(settings: dict[str, str]) -> tuple[int, ...]:
     return tuple(sorted(ports))
 
 
-def _periodic_job(label: str) -> bool:
-    """A launchd timer is allowed to exit between invocations, not unload."""
+def _periodic_job_signature(label: str) -> str | None:
+    """Fingerprint timers without retaining or logging their environment."""
     if REAL_LAUNCH_AGENTS is None or not SAFE_LAUNCHD_LABEL.fullmatch(label):
-        return False
+        return None
     try:
         with (Path(REAL_LAUNCH_AGENTS) / f"{label}.plist").open("rb") as stream:
             job = plistlib.load(stream)
-    except (OSError, ValueError, plistlib.InvalidFileException):
-        return False
-    return (
-        isinstance(job, dict) and job.get("Label") == label
-        and job.get("KeepAlive", False) is False
-        and ("StartInterval" in job or "StartCalendarInterval" in job)
-    )
+        if not isinstance(job, dict):
+            return UNKNOWN
+        if (job.get("Label") == label and job.get("KeepAlive", False) is False
+                and ("StartInterval" in job or "StartCalendarInterval" in job)):
+            canonical = plistlib.dumps(job, fmt=plistlib.FMT_BINARY, sort_keys=True)
+            return hashlib.sha256(canonical).hexdigest()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, plistlib.InvalidFileException):
+        return UNKNOWN
+    return None
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -560,9 +575,13 @@ class _Watcher(threading.Thread):
             configured_labels.append(f"{prefix}.mail")
         self.labels = tuple(dict.fromkeys((*labels, *configured_labels)))
         self.stop = threading.Event()
-        self.periodic = {label for label in self.labels if _periodic_job(label)}
+        signatures = {label: _periodic_job_signature(label) for label in self.labels}
+        self.periodic_signatures = {label: signature for label, signature in signatures.items()
+                                    if signature not in (None, UNKNOWN)}
+        self.periodic = set(self.periodic_signatures)
         self.baseline = {
-            label: _loaded(label) if label in self.periodic else _job_pid(label)
+            label: UNKNOWN if signatures[label] == UNKNOWN else (
+                _loaded(label) if label in self.periodic else _job_pid(label))
             for label in self.labels
         }
         self.listener_baseline = {port: _listener_pids(port) for port in _mail_listener_ports(settings)}
@@ -604,10 +623,13 @@ class _Watcher(threading.Thread):
                 continue
             if label in self.periodic:
                 current = _loaded(label)
-                if current == UNKNOWN:
-                    self._record_gap(label)
-                elif current is False:
+                signature = _periodic_job_signature(label)
+                if current is False:
                     self.disturbed[label] = f"timer unloaded while running {_CURRENT_TEST}"
+                elif signature not in (UNKNOWN, self.periodic_signatures[label]):
+                    self.disturbed[label] = f"timer configuration changed while running {_CURRENT_TEST}"
+                elif current == UNKNOWN or signature == UNKNOWN:
+                    self._record_gap(label)
                 continue
             current = _job_pid(label)
             if current == UNKNOWN:

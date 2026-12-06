@@ -1091,3 +1091,63 @@ def test_final_observation_gap_fails_session_guard(tmp_path, monkeypatch):
     listeners[18765] = module.UNKNOWN
     with pytest.raises(pytest.fail.Exception, match="continuity could not be established"):
         next(guard)
+
+@pytest.mark.parametrize("change", ["interval", "program", "environment", "missing", "invalid", "format"])
+def test_periodic_configuration_continuity(tmp_path, monkeypatch, change):
+    import plistlib
+
+    module = _load_conftest()
+    label, _, _, _ = _periodic_mail_fixture(tmp_path, monkeypatch, module)
+    path = Path(module.REAL_LAUNCH_AGENTS) / f"{label}.plist"
+    before = plistlib.loads(path.read_bytes())
+    watcher = module._Watcher((label,))
+    after = dict(before)
+    if change == "interval":
+        after["StartInterval"] = 600
+    elif change == "program":
+        after["ProgramArguments"] = ["/example/changed", "start"]
+    elif change == "environment":
+        after["EnvironmentVariables"] = {"EXAMPLE": "changed"}
+    if change == "missing":
+        path.unlink()
+    elif change == "invalid":
+        path.write_bytes(b"not a plist")
+    else:
+        path.write_bytes(plistlib.dumps(after, fmt=plistlib.FMT_BINARY))
+    _sample_once(watcher)
+    if change == "invalid":
+        assert label in watcher.unobserved
+        assert label not in watcher.disturbed
+    elif change == "format":
+        assert not watcher.disturbed and not watcher.unobserved
+    else:
+        assert label in watcher.disturbed
+    path.write_bytes(plistlib.dumps(before))
+    _sample_once(watcher)
+    if change == "invalid":
+        assert label in watcher.unobserved
+
+
+def test_unreadable_initial_timer_config_is_not_a_persistent_job(tmp_path, monkeypatch):
+    module = _load_conftest()
+    label, _, _, _ = _periodic_mail_fixture(tmp_path, monkeypatch, module)
+    path = Path(module.REAL_LAUNCH_AGENTS) / f"{label}.plist"
+    path.write_bytes(b"invalid")
+    watcher = module._Watcher((label,))
+    assert label in watcher.unobserved
+
+
+def test_descriptor_port_is_observed_without_shell_setting(tmp_path, monkeypatch):
+    module = _load_conftest()
+    label, _, _, listeners = _periodic_mail_fixture(tmp_path, monkeypatch, module)
+    env = module._REAL_HOME / ".agentstack" / "env.sh"
+    env.write_text("")
+    descriptor = env.parent / "connections" / "local.json"
+    descriptor.parent.mkdir()
+    descriptor.write_text(json.dumps({"mcp_url": "http://127.0.0.1:19321/mcp"}))
+    listeners[19321] = (321,)
+    watcher = module._Watcher((label,))
+    assert watcher.listener_baseline[19321] == (321,)
+    listeners[19321] = ()
+    _sample_once(watcher)
+    assert "mail listener :19321" in watcher.disturbed
