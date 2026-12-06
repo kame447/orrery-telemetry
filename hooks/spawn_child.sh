@@ -2602,7 +2602,8 @@ codex_watch_initial_task() {
 # updating when the launcher gives up is left to finish. Codex children only:
 # nothing else updates itself this way, and the check costs a capture.
 codex_self_update_on_screen() {
-    # Pane commands need =session: (not bare =session) on tmux 3.6+.
+    # A pane target needs the trailing colon: tmux 3.6+ treats a bare
+    # `=session` as a window target in pane commands and fails to resolve it.
     tmux capture-pane -t "=$1:" -p 2>/dev/null | grep -q 'Updating Codex via'
 }
 

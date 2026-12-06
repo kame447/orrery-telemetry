@@ -5408,10 +5408,27 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
         # never ran and the row this resume unretired stayed active after
         # exit (#143). Give back only the retirement; the token is kept.
         if os.path.isfile(cleanup):
+            # Match the startup call: in instance scope the canonical key is
+            # omitted, so Mail selects the instance instead of one retained
+            # project's roster. An agent from another retired project would
+            # otherwise pass startup and be refused at exit. The instance and
+            # row are also passed for exit-side verification: the same URL can
+            # later serve another instance with a same-named agent, and Mail
+            # does not check the owner token when it retires a row.
+            instance = _INSTANCE_SCOPE is not None
+            omit_key = (instance
+                        and registration["project_key"] == _INSTANCE_SCOPE.canonical_project_key)
+            scope = ("AGENTSTACK_CLEANUP_INSTANCE_SCOPE=1 " if omit_key else
+                     f'PROJECT_KEY={shlex.quote(registration["project_key"])} ')
+            if instance:
+                scope += (f'AGENTSTACK_CLEANUP_MAIL_INSTANCE_ID='
+                          f'{shlex.quote(_INSTANCE_SCOPE.mail_instance_id)} '
+                          f'AGENTSTACK_CLEANUP_AGENT_ID='
+                          f'{shlex.quote(str(registration["agent_id"]))} ')
             inner = inner.replace(f"exec {shlex.quote(ABS_CLAUDE)}", shlex.quote(ABS_CLAUDE), 1)
             inner += (f'; CLAUDE_STATUS=$?; AGENTSTACK_CLEANUP_RETIRE_ONLY=1 '
-                      f'PROJECT_KEY={shlex.quote(registration["project_key"])} '
-                      f'/bin/bash {shlex.quote(cleanup)} {shlex.quote(session)}; exit "$CLAUDE_STATUS"')
+                      f'{scope}/bin/bash {shlex.quote(cleanup)} {shlex.quote(session)}; '
+                      'exit "$CLAUDE_STATUS"')
         else:
             exit_warning = "Cleanup helper unavailable; the Mail row stays active after this agent exits"
 
@@ -6326,13 +6343,19 @@ def _register_claude_resume(session: str, registration: dict, token: str, *, leg
 
 
 def _set_claude_mail_retired(session: str, registration: dict, *, retired: bool) -> None:
+    project_key = registration["project_key"]
     active = _mcp_call("retire_agent" if retired else "unretire_agent", {
-        "project_key": registration["project_key"], "agent_name": session,
+        "project_key": project_key, "agent_name": session,
     })
     data = active.get("data") or {}
+    accepted_keys = (project_key,)
+    if _INSTANCE_SCOPE is not None and project_key == _INSTANCE_SCOPE.canonical_project_key:
+        # _mcp_call omits the canonical key in instance scope, and Mail echoes
+        # the argument it received. Any other project key is still refused.
+        accepted_keys = (project_key, None)
     if (not active.get("ok") or data.get("status") != ("retired" if retired else "active")
             or data.get("agent_name") != session
-            or data.get("project_key") != registration["project_key"]):
+            or data.get("project_key", "") not in accepted_keys):
         raise _ResumeCapabilityError("config_unrestorable", "Claude Mail could not be unretired; refusing resume")
 
 

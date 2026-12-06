@@ -217,7 +217,10 @@ def _create_result_display(ctx: ToolCallContext) -> Panel:
             padding=(0, 1),
         )
 
-    # Format result with enhanced styling
+    # Inbox responses can carry many large private message bodies. Avoid
+    # serializing the response or including any of those bodies in the log.
+    if ctx.tool_name in {"fetch_inbox", "fetch_inbox_product"}:
+        return Panel("Inbox response omitted", title="Result")
     result_str = _safe_json_format(ctx.result)
     return _create_syntax_panel(
         "📤 Result",

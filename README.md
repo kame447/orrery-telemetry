@@ -21,3 +21,8 @@ Claude Code の `statusLine` に同梱の helper を 1 行設定すると、cock
 ```
 
 install 先を変えた場合（`AGENTSTACK_HOME`）は、その install 先の `dashboard/claude_quota_observe.py` を指してください。Mac と WSL で同じ書き方です。自分の statusLine を既に使っている場合は、そのコマンドを `claude_quota_observe.py --exec` で包むと表示はそのまま残ります。会話の紐づけを確認できる場合、context バーは Claude の JSON から値を取得します。JSON の値を使えない場合は、ペインに `ctx: N% used` があればその値を使います。
+
+新規に install した ORRERY Mail は、空のデータベースを初期化する時点で単一の
+canonical project と `namespace_metadata.scope_mode=instance` を書き込み、最初から
+`instance` scope で始まります。切替作業は不要です。既存の `project` scope 環境は
+installer が変更しません。切り替える場合だけ `agentstack-scope-migrate` を使います。
