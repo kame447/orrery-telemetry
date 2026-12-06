@@ -65,7 +65,7 @@ def test_claude_invalid_new_sample_replaces_old_sample(tmp_path, invalid):
 def test_claude_wrapping_preserves_stdout_and_records_native_context(tmp_path, monkeypatch, capsys):
     path = tmp_path / "claude.jsonl"
     monkeypatch.setenv("AGENTSTACK_RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_claude_payload(path))))
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(_claude_payload(path)).encode())))
     monkeypatch.setattr(claude_quota_observe, "_delegate", lambda command, raw: (print("custom") or 0))
     assert claude_quota_observe.main(["--exec", "custom"]) == 0
     assert capsys.readouterr().out == "custom\n"
