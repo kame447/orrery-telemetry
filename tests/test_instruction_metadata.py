@@ -305,3 +305,51 @@ def test_installed_coordination_rules_preserve_personal_metadata(env, provider):
     assert e.receipt()['plan']['target']['template_id'] == m.sha(e.template)
     assert e.target.stat().st_mode & 0o777 == 0o640
     assert m.attrs(e.target) == before
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS provenance')
+@pytest.mark.parametrize('tampered', [False, True])
+def test_provenance_resume_after_atomic_target_write(env, monkeypatch, tampered):
+    e = engine(env)
+    e.home.mkdir()
+    e.target.write_text('Personal legacy notes\n')
+    source = Path(env['AGENTSTACK_PROJECT_KEY']) / 'CLAUDE.md'
+    original_source = legacy(e, source)
+    old_inode = e.target.stat().st_ino
+    original_attrs = m.attrs
+    if 'com.apple.provenance' not in original_attrs(e.target):
+        pytest.skip('host does not synthesize provenance')
+    inject = False
+    def read_attrs(path):
+        values = original_attrs(path)
+        if Path(path) == e.target:
+            if e.target.stat().st_ino == old_inode:
+                return {k: v for k, v in values.items() if k != 'com.apple.provenance'}
+            if inject:
+                return {**values, 'com.example.unexpected': 'YQ=='}
+        return values
+    monkeypatch.setattr(m, 'attrs', read_attrs)
+    original_save = e.save
+    def interrupt(receipt, stage=None):
+        if stage == 'target_verified':
+            raise OSError('power loss after atomic replacement')
+        return original_save(receipt, stage)
+    monkeypatch.setattr(e, 'save', interrupt)
+    with pytest.raises(OSError, match='power loss'):
+        apply(e)
+    receipt = e.receipt()
+    assert receipt['stage'] == 'writing'
+    assert e.target.stat().st_ino != old_inode
+    assert m.block_bytes(e.target.read_bytes()) == e.block
+    assert Path(receipt['target_backup']).read_bytes() == b'Personal legacy notes\n'
+    assert source.read_bytes() == original_source
+    monkeypatch.setattr(e, 'save', original_save)
+    inject = tampered
+    if tampered:
+        with pytest.raises(m.Refused, match='INSTRUCTION_PLAN_CHANGED'):
+            e.resume(receipt['plan_id'])
+        assert source.read_bytes() == original_source
+        assert e.receipt()['stage'] == 'writing'
+    else:
+        assert e.resume(receipt['plan_id'])['stage'] == 'complete'
+        assert m.block_bytes(source.read_bytes()) is None
+        assert e.target.read_bytes().startswith(b'Personal legacy notes\n')
