@@ -163,15 +163,15 @@ def _remaining(window: object) -> float | None:
     return max(0.0, min(100.0, 100.0 - used))
 
 
-def _delegate(command: list[str], raw: str) -> int:
+def _delegate(command: list[str], raw: bytes) -> int:
     """Run the operator's own status line with the untouched payload."""
     try:
-        result = subprocess.run(command, input=raw, text=True, capture_output=True)
+        result = subprocess.run(command, input=raw, capture_output=True)
     except OSError as error:
         print(f"[statusline unavailable: {error}]")
         return 0
-    sys.stdout.write(result.stdout)
-    sys.stderr.write(result.stderr)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stderr.buffer.write(result.stderr)
     return result.returncode
 
 
@@ -185,11 +185,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.buffer.read()
     except OSError:
-        raw = ""
+        raw = b""
     try:
-        payload = json.loads(raw)
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
     except json.JSONDecodeError:
         payload = None
     if not isinstance(payload, dict):
