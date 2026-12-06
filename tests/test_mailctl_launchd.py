@@ -1069,7 +1069,15 @@ def test_a_later_start_finds_the_runner_instead_of_racing_a_second_one(
     assert first.returncode != 0
     pid = _runner_pid(pidfile)
     first_pids = _wait_for_ledger_count(env, 2)
-    assert len(first_pids) == 2 and first_pids[0] == pid
+    assert len(first_pids) == 2
+    # The pidfile tracks the private log supervisor, not its shell child.
+    # Verify the real parent relationship rather than equating the two PIDs.
+    import psutil
+
+    supervisor = psutil.Process(pid)
+    assert Path(supervisor.cmdline()[1]).resolve() == REPO_ROOT / "bin/lib/mail_log_runner.py"
+    assert psutil.Process(first_pids[0]).ppid() == pid
+    assert psutil.Process(first_pids[1]).ppid() == first_pids[0]
     assert _alive(first_pids[1]), "startup gate exited before the sweep"
     sweep_env = dict(
         env,
