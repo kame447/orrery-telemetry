@@ -1,0 +1,982 @@
+"""Real HTTP on ephemeral loopback fixtures; no Tailscale or production service."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import socket
+import threading
+import time
+
+import pytest
+
+from dashboard import mobile_relay as relay
+
+
+@contextmanager
+def serving(server):
+    worker=threading.Thread(target=server.serve_forever,daemon=True)
+    worker.start()
+    try:yield server.server_address[1]
+    finally:
+        server.shutdown();server.server_close();worker.join(3)
+        assert not worker.is_alive()
+
+
+class Store:
+    def __init__(self):self.calls=[]
+    def snapshot(self,window):
+        self.calls.append(window)
+        return {'schema':1,'sources':{'agents':{'status':'available'}},'agents':[]}
+
+
+@pytest.mark.parametrize('case',['valid','origin_missing','origin_other','owner_other','host_other',
+    'duplicate_json','owner_payload','method_override','content_encoding','length_non_ascii','oversize','unknown_route'])
+def test_input_post_requires_owner_fixed_origin_policy_and_finite_json(case):
+    calls=[]
+    class Input:
+        def call(self,operation,payload=None):
+            calls.append((operation,payload));return {'state':'available'}
+    config=relay.Config('owner@example.test','https://viewer.example.ts.net:9443',
+                        input_enabled=True,phone_policy_reviewed=True)
+    server=relay.make_server(config,store=Store(),input_client=Input(),test_port=0)
+    with serving(server) as port:
+        headers={'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test',
+                 'Origin':'https://viewer.example.ts.net:9443','Content-Type':'application/json'}
+        value={'name':'FixtureCurie','epoch':'a'*32}
+        if case=='origin_missing': del headers['Origin']
+        elif case=='origin_other': headers['Origin']='https://other.example.ts.net:9443'
+        elif case=='owner_other': headers['Tailscale-User-Login']='other@example.test'
+        elif case=='host_other': headers['Host']='other.example.ts.net:9443'
+        elif case=='owner_payload': value['owner']='other@example.test'
+        elif case=='method_override': headers['X-HTTP-Method-Override']='GET'
+        elif case=='content_encoding': headers['Content-Encoding']='gzip'
+        elif case=='length_non_ascii': headers['Content-Length']='²'
+        body=json.dumps(value).encode()
+        if case=='duplicate_json': body=b'{"name":"a","name":"b","epoch":"' + b'a'*32+b'"}'
+        elif case=='oversize': body=b'x'*16385
+        path='/view/terminal/targets' if case!='unknown_route' else '/view/terminal/proxy'
+        con=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
+        try:
+            con.request('POST',path,body=body,headers=headers)
+            response=con.getresponse(); response.read()
+            assert response.status==(200 if case=='valid' else 405 if case=='unknown_route' else 400 if case in {'duplicate_json','owner_payload'} else 403)
+            assert response.getheader('Cache-Control')=='no-store'
+        finally: con.close()
+        assert len(calls)==(1 if case=='valid' else 0)
+
+
+def test_input_policy_is_an_explicit_gate_and_normal_reader_stays_read_only():
+    with pytest.raises(ValueError):
+        relay.Config('owner@example.test','https://viewer.example.ts.net',input_enabled=True)
+    assert relay.Config('owner@example.test','https://viewer.example.ts.net').input_enabled is False
+
+
+@pytest.fixture
+def reader():
+    config=relay.Config('owner@example.test','https://viewer.example.ts.net:9443')
+    store=Store();server=relay.make_server(config,store=store,test_port=0)
+    with serving(server) as port:yield port,store
+
+
+def request(port,path='/view/snapshot',method='GET',headers=None):
+    con=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
+    try:
+        con.request(method,path,headers=headers if headers is not None else {
+            'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test'})
+        response=con.getresponse();return response.status,dict(response.getheaders()),response.read()
+    finally:con.close()
+
+
+def test_reader_listen_backlog_has_room_for_parallel_assets():
+    config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443')
+    with relay.make_server(config, store=Store(), test_port=0) as server:
+        assert server.request_queue_size >= 64
+
+
+def test_reader_serves_24_parallel_asset_requests():
+    config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443')
+    headers = {'Host': 'viewer.example.ts.net:9443', 'Tailscale-User-Login': 'owner@example.test'}
+    with relay.make_server(config, store=Store(), test_port=0) as server, ExitStack() as clients:
+        connections = [
+            clients.enter_context(closing(http.client.HTTPConnection(*server.server_address, timeout=5)))
+            for _ in range(24)
+        ]
+        # Queue the full burst before accepting any connections.
+        with ThreadPoolExecutor(max_workers=len(connections)) as workers:
+            sends = [
+                workers.submit(connection.request, 'GET', '/mobile.js', headers=headers)
+                for connection in connections
+            ]
+            for send in sends:
+                send.result()
+
+        server.timeout = 5
+        for _ in connections:
+            server.handle_request()
+        for connection in connections:
+            with connection.getresponse() as response:
+                assert response.status == 200
+                assert response.read()
+
+
+def test_usage_projects_only_public_readings_through_the_owner_route():
+    now = int(time.time())
+    private = 'account@example.test'
+    calls = []
+
+    def window(bucket_id, seconds, percent, **extra):
+        return dict(id=bucket_id, label=private, window_seconds=seconds,
+                    remaining_percent=percent, **extra)
+
+    upstream = {'providers': [
+        dict(provider='claude', status='ok', observed_at=now - 20, account=private, buckets=[
+            window('five_hour', 18000, 64, resets_at=now + 300),
+            window('seven_day', 604800, 83),
+            window(private, 604800, 4),
+        ]),
+        dict(provider='codex', status='stale', observed_at=now - 380, reason=private, buckets=[
+            window(private, 18000, 18, resets_at=now - 5),
+            window(private, 604800, 5, value_status='unknown'),
+        ]),
+        dict(provider='antigravity', status='unavailable', reason=private),
+        dict(provider='dsh', status='ok', observed_at=now - 25,
+             token=private, balance=dict(currency='USD', is_available=True,
+                                         total_balance='8.40', account=private)),
+        dict(provider='opencode-go', status='ok', observed_at=now - 25, buckets=[
+            window('rolling', 18000, 70), window('weekly', 604800, 50),
+            window('monthly', None, 25),
+        ]),
+        dict(provider=private, status='ok'),
+    ]}
+
+    class Quotas(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            calls.append((self.path, self.headers.get('Tailscale-User-Login')))
+            response = json.dumps(upstream).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    with serving(ThreadingHTTPServer(('127.0.0.1', 0), Quotas)) as upstream_port:
+        config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443',
+                              upstream_port=upstream_port)
+        with serving(relay.make_server(config, store=Store(), test_port=0)) as port:
+            assert request(port, '/view/quotas', headers={'Host': 'viewer.example.ts.net:9443'})[0] == 403
+            assert request(port, '/view/quotas?provider=claude')[0] == 400
+            assert request(port, '/view/quotas', method='POST')[0] == 405
+            assert request(port, '/view/quotas', method='HEAD')[0::2] == (200, b'')
+            assert calls == []
+
+            status, headers, body = request(port, '/view/quotas')
+            assert status == 200 and headers['Cache-Control'] == 'no-store'
+            assert private.encode() not in body
+            payload = json.loads(body)
+            assert payload['fresh_seconds'] == 300
+            claude, codex, antigravity, go, dsh = payload['providers']
+            assert claude['windows'] == [
+                dict(window_seconds=18000, status='available', observed_at=now - 20,
+                     resets_at=now + 300, remaining_percent=64),
+                dict(window_seconds=604800, status='available', observed_at=now - 20,
+                     resets_at=None, remaining_percent=83),
+            ]
+            assert codex['status'] == codex['windows'][0]['status'] == 'stale'
+            assert codex['windows'][0]['observed_at'] == now - 380
+            assert codex['windows'][1]['remaining_percent'] is None
+            assert antigravity == dict(provider='antigravity', windows=[], status='unavailable')
+            assert dsh == dict(provider='dsh', status='available', windows=[],
+                               balance_usd='8.40', balance_available=True, observed_at=now - 25)
+            assert go['provider'] == 'opencode-go' and go['status'] == 'available'
+            assert [(w['window_seconds'], w['remaining_percent']) for w in go['windows']] == [
+                (18000, 70), (604800, 50), (None, 25),
+            ]
+            assert calls == [('/api/quotas', None)]
+
+            upstream['providers'][3]['balance'].update(total_balance='-0.021', is_available=False)
+            balance = next(provider for provider in json.loads(request(port, '/view/quotas')[2])['providers']
+                           if provider['provider'] == 'dsh')
+            assert balance['balance_usd'] == '-0.03' and balance['balance_available'] is False
+
+            upstream.clear()
+            status, _, body = request(port, '/view/quotas')
+            assert status == 503 and json.loads(body) == {'error': 'usage_unavailable'}
+
+
+def test_owner_and_outer_authority_accept_originless_get_and_assets(reader):
+    port,store=reader
+    status,headers,_=request(port)
+    assert status==200 and store.calls==['day']
+    assert headers['Cache-Control']=='no-store'
+    assert "connect-src 'self'" in headers['Content-Security-Policy']
+    directives = dict(part.strip().split(' ', 1) for part in headers['Content-Security-Policy'].split(';') if part.strip())
+    assert set(directives['img-src'].split()) == {"'self'", 'data:', 'blob:'}
+    assert directives['script-src'] == directives['connect-src'] == "'self'"
+    status,_,body=request(port,'/network_node.js')
+    assert status==200 and b'OrreryNetworkNode' in body
+    status,_,body=request(port,'/local_model_makers.js')
+    assert status==200 and b'Thinking Machines Lab' in body
+    status,headers,body=request(port,'/assets/thinking-machines.svg')
+    assert status==200 and headers['Content-Type']=='image/svg+xml' and b'<svg ' in body
+    status,_,css=request(port,'/network.css')
+    assert status==200 and b'--serif:' in css and b'--ln-local:' in css
+    for font in ('fraunces-normal','fraunces-italic','ibm-plex-mono-400','ibm-plex-mono-500','ibm-plex-mono-600',
+                 'ibm-plex-sans','ibm-plex-sans-jp-400'):
+        status,headers,body=request(port,'/fonts/'+font+'.woff2')
+        assert status==200 and headers['Content-Type']=='font/woff2' and body[:4]==b'wOF2'
+        assert request(port,'/fonts/'+font+'.woff2',headers={'Host':'viewer.example.ts.net:9443'})[0]==403
+    assert request(port,'/network_node.js',method='HEAD')[0]==200
+
+
+def test_only_admitted_reader_pane_can_be_framed_by_the_shell(reader):
+    port,_=reader
+    status,headers,shell=request(port,'/')
+    assert status==200 and headers['Content-Security-Policy']==relay.SHELL_CSP
+    assert headers['X-Frame-Options']=='DENY'
+    status,headers,pane=request(port,'/reader-pane')
+    assert status==200 and pane==shell
+    assert headers['Content-Security-Policy']==relay.PANE_CSP and headers['X-Frame-Options']=='SAMEORIGIN'
+    assert request(port,'/reader-pane?agent=Alpha')[0]==404
+    assert request(port,'/reader-pane',headers={'Host':'viewer.example.ts.net:9443'})[0]==403
+    assert request(port,'/reader-pane',headers={'Host':'viewer.example.ts.net:9443',
+        'Tailscale-User-Login':'owner@example.test','Sec-Fetch-Site':'cross-site'})[0]==403
+
+
+def test_mobile_default_is_one_day_and_fine_window_is_allowlisted(reader):
+    port,store=reader
+    assert request(port)[0]==200 and store.calls==['day']
+    assert request(port,'/view/snapshot?window=m120')[0]==200
+    assert store.calls[-1]=='m120'
+    for window in ('m31','m00015','m43215'):
+        assert request(port,'/view/snapshot?window='+window)[0]==400
+
+
+def test_every_fixed_logo_is_authenticated_svg_and_matches_canonical_bytes(reader):
+    from pathlib import Path
+    port,store=reader;root=Path(__file__).resolve().parents[1]
+    for logo in ('orbit','anthropic','openai','google','deepseek','qwen','glm','thinking-machines'):
+        path='/assets/'+logo+'.svg'
+        source=(root/'integrations/dsh/assets/deepseek.svg' if logo=='deepseek'
+                else root/'dashboard/assets'/(logo+'.svg'))
+        status,headers,body=request(port,path)
+        assert status==200,logo
+        assert headers['Content-Type']=='image/svg+xml' and body and body==source.read_bytes(),logo
+        assert request(port,path,headers={'Host':'viewer.example.ts.net:9443'})[0]==403
+    assert store.calls==[]
+
+
+@pytest.mark.parametrize('headers',[
+    {'Host':'viewer.example.ts.net:9443'},
+    {'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'other@example.test'},
+    {'Host':'127.0.0.1:8781','Tailscale-User-Login':'owner@example.test'},
+    {'Host':'attacker.test','Tailscale-User-Login':'owner@example.test'},
+    {'Host':'viewer.example.ts.net','Tailscale-User-Login':'owner@example.test'},
+    {'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test','Origin':'https://other.example.ts.net:9443'},
+    {'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test','Origin':'null'},
+    {'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test','Sec-Fetch-Site':'cross-site'},
+    {'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test','X-HTTP-Method-Override':'POST'},
+    {'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test','Upgrade':'websocket'},
+])
+def test_auth_and_cross_origin_refusals_do_not_observe_upstream(reader,headers):
+    port,store=reader
+    assert request(port,headers=headers)[0]==403
+    assert store.calls==[]
+
+
+@pytest.mark.parametrize('field',['Host','Origin','Tailscale-User-Login'])
+def test_duplicate_headers_fail_closed(reader,field):
+    port,store=reader
+    lines=['GET /view/snapshot HTTP/1.1','Host: viewer.example.ts.net:9443',
+           'Tailscale-User-Login: owner@example.test','Origin: https://viewer.example.ts.net:9443',
+           field+': '+{'Host':'viewer.example.ts.net:9443','Origin':'https://viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test'}[field],
+           'Connection: close','','']
+    with socket.create_connection(('127.0.0.1',port),timeout=3) as sock:
+        sock.sendall('\r\n'.join(lines).encode());answer=sock.recv(1024)
+    assert b' 403 ' in answer and store.calls==[]
+
+
+@pytest.mark.parametrize('path,status',[
+    ('/api/agents',404),('/api/quotas',404),('/api/ptty?session=Any',404),
+    ('/view/snapshot?window=unknown',400),('/view/snapshot?window=all&window=day',400),
+    ('/view/snapshot?url=http://elsewhere/',400),('/../index.html',404),
+    ('/fonts/../index.html',404),('/%2e%2e/index.html',403),
+    ('http://elsewhere.test/view/snapshot',403),('//elsewhere.test/',403),
+    ('/network_node.js?any=value',404),
+    # API30 admits the fixed detail route, but never an unissued event.
+    ('/view/message?event='+'a'*32,410),('/view/mail',400),('/api/mobile-cache-page',404),
+])
+def test_fixed_routes_and_query(reader,path,status):
+    port,store=reader
+    assert request(port,path)[0]==status and store.calls==[]
+
+
+@pytest.mark.parametrize('method',['POST','PUT','PATCH','DELETE','OPTIONS','TRACE','CONNECT'])
+def test_no_operation_method(reader,method):
+    port,store=reader
+    assert request(port,method=method)[0]==405 and store.calls==[]
+
+
+def test_default_off_and_missing_enabled_config_never_listen(monkeypatch):
+    monkeypatch.setattr(relay,'make_server',lambda *a,**k:pytest.fail('must not listen'))
+    assert relay.main([])==0
+    with pytest.raises(SystemExit):relay.main(['--enable'])
+    assert relay.main(['--check','--owner-login','owner@example.test','--public-origin','https://viewer.example.ts.net:9443'])==0
+    with pytest.raises(ValueError):relay.Config('owner@example.test','http://viewer.example.ts.net')
+    with pytest.raises(ValueError):relay.Config('owner@example.test','https://untrusted.test')
+
+
+def test_single_message_and_page_dispatch_only_after_owner_admission():
+    calls=[]
+    class Content:
+        def message(self,window,event):
+            calls.append((window,event))
+            return {'status':'available','subject':'SYNTHETIC-SUBJECT','body':'<img src="https://example.invalid/no">'}
+        def page(self,window,cursor):
+            calls.append(('page',window,cursor));return {'status':'available','events':[],'next_cursor':None}
+        def close(self):pass
+    server=relay.make_server(relay.Config('owner@example.test','https://viewer.example.ts.net:9443'),store=Store(),test_port=0)
+    server.mobile_mail=Content()
+    with serving(server) as port:
+        target='/view/message?window=day&event='+'a'*32
+        assert request(port,target,headers={'Host':'viewer.example.ts.net:9443'})[0]==403
+        assert calls==[]
+        status,headers,body=request(port,target)
+        assert status==200 and json.loads(body)['subject']=='SYNTHETIC-SUBJECT'
+        assert headers['Cache-Control']=='no-store' and calls==[('day','a'*32)]
+        assert request(port,target,method='HEAD')[0]==200 and len(calls)==1
+        assert request(port,target+'&url=elsewhere')[0]==400 and len(calls)==1
+        assert request(port,'/view/mail?window=day&cursor='+'b'*32)[0]==200
+        assert request(port,'/api/mobile-cache-page')[0]==404
+
+
+def test_content_worker_cannot_start_before_valid_owner_snapshot():
+    class Content:
+        def __init__(self):self.calls=[]
+        def observe(self,p):self.calls.append('observe')
+        def start_warm(self):self.calls.append('warm')
+        def progress(self):return {'status':'idle','messages':0}
+        def close(self):self.calls.append('close')
+        def page(self,*args,**kwargs):pytest.fail('no page before admission')
+        def message(self,*args):pytest.fail('no detail before admission')
+    class Snapshot(Store):
+        def snapshot(self,window):return {'sources':{'mail':{'status':'available'}},'timeline':{}}
+    content=Content();server=relay.make_server(relay.Config('owner@example.test','https://viewer.example.ts.net:9443'),store=Snapshot(),mail_store=content,test_port=0)
+    with serving(server) as port:
+        for path,method,headers in [('/view/snapshot','GET',{'Host':'viewer.example.ts.net:9443'}),
+                                    ('/view/snapshot','HEAD',None),('/mobile.js','GET',None),
+                                    ('/view/snapshot?bad=1','GET',None),('/api/mobile-cache-page','GET',None)]:
+            request(port,path,method,headers);assert content.calls==[]
+        assert request(port)[0]==200 and content.calls==['observe','warm']
+    assert content.calls[-1]=='close'
+
+
+def test_pair_name_direction_query_validation_precedes_metadata_reader():
+    class Known(Store):
+        def known_agent(self,window,n):return n in {'Alpha','Beta'}
+    class Content:
+        def __init__(self):self.calls=[]
+        def page(self,window,cursor,**kwargs):
+            self.calls.append((window,cursor,kwargs));return {'events':[]}
+        def close(self):pass
+    content=Content();server=relay.make_server(relay.Config('owner@example.test','https://viewer.example.ts.net:9443'),store=Known(),mail_store=content,test_port=0)
+    with serving(server) as port:
+        for query,status in [('a=Alpha&b=Beta&direction=both',200),
+                             ('a=Alpha&b=Other&direction=both',404),
+                             ('a=Alpha&b=Beta',400),('a=Alpha&b=Beta&direction=bcc',400),
+                             ('a=Alpha&b=Beta&direction=both&cursor=bad',400),
+                             ('a=Alpha&b=Beta&direction=both&a=Beta',400)]:
+            assert request(port,'/view/mail?window=day&'+query)[0]==status
+        assert content.calls==[('day',None,{'pair':('Alpha','Beta'),'direction':'both'})]
+
+
+def test_upstream_expiry_remains_explicit_without_reading_error_body():
+    class Expired(BaseHTTPRequestHandler):
+        def log_message(self,*args):pass
+        def do_GET(self):
+            self.send_response(410);self.send_header('Content-Length','0');self.end_headers()
+    backend=ThreadingHTTPServer(('127.0.0.1',0),Expired)
+    with serving(backend) as port:
+        source=relay.Upstream(port)
+        with pytest.raises(LookupError):source.mail_page('day','a'*32)
+        with pytest.raises(LookupError):source.message('day','a'*32,'content')
+        # Portrait failures keep their existing unavailable-image behavior.
+        with pytest.raises(ValueError):source.portrait('Alpha')
+
+
+def test_upstream_redirect_wrong_type_size_and_headers(monkeypatch):
+    seen=[];mode=['ok']
+    class Fixture(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path,dict(self.headers)))
+            if mode[0]=='redirect':
+                self.send_response(302);self.send_header('Location','http://127.0.0.1:1/private');self.end_headers();return
+            self.send_response(200)
+            self.send_header('Content-Type','text/html' if mode[0]=='mime' else 'application/json')
+            if mode[0]=='large':self.send_header('Content-Length',str(relay.MAX_UPSTREAM_BYTES+1))
+            self.end_headers()
+            if mode[0]!='large':self.wfile.write(b'{"agents":[]}')
+        def log_message(self,*a):pass
+    with serving(ThreadingHTTPServer(('127.0.0.1',0),Fixture)) as port:
+        upstream=relay.Upstream(port)
+        assert upstream('agents')=={'agents':[]}
+        assert seen[0][0]=='/api/agents'
+        assert seen[0][1]['Host']==f'127.0.0.1:{port}'
+        assert 'Origin' not in seen[0][1] and 'Tailscale-User-Login' not in seen[0][1]
+        for case in ['redirect','mime','large']:
+            mode[0]=case
+            with pytest.raises(ValueError):upstream('agents')
+        assert len(seen)==4
+        with pytest.raises(ValueError):upstream('http://untrusted.test/')
+
+
+def test_trickling_upstream_cannot_extend_total_deadline(monkeypatch):
+    import time
+    stop=threading.Event()
+    class Trickle(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200);self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length','1000');self.end_headers()
+            try:
+                while not stop.wait(.025):self.wfile.write(b' ');self.wfile.flush()
+            except (OSError,ValueError):pass
+        def log_message(self,*args):pass
+    monkeypatch.setattr(relay,'UPSTREAM_TIMEOUT',.2)
+    server=ThreadingHTTPServer(('127.0.0.1',0),Trickle);server.daemon_threads=True
+    try:
+        with serving(server) as port:
+            start=time.monotonic()
+            with pytest.raises((OSError,ValueError)):
+                relay.Upstream(port)('agents')
+            assert time.monotonic()-start<1
+    finally:stop.set()
+
+
+def test_named_portrait_requires_owner_and_published_period_roster(reader,monkeypatch):
+    from test_portraits import _fixture_png
+    port,store=reader;calls=[];png=_fixture_png()
+    store.known_agent=lambda window,name:window=='day' and name=='FixtureBot'
+    def portrait(self,name):calls.append(name);return png
+    monkeypatch.setattr(relay.Upstream,'portrait',portrait,raising=False)
+    status,headers,body=request(port,'/view/portrait?name=FixtureBot')
+    assert status==200 and body==png and headers['Content-Type']=='image/png'
+    assert headers['Cache-Control']=='no-store' and calls==['FixtureBot']
+    for path,status in [('/view/portrait?name=UnknownFixture',404),('/view/portrait?name=../bad',400),
+                        ('/view/portrait?name=FixtureBot&window=m31',400),
+                        ('/view/portrait?name=FixtureBot&name=Other',400)]:
+        assert request(port,path)[0]==status
+    assert request(port,'/view/portrait?name=FixtureBot',headers={'Host':'viewer.example.ts.net:9443'})[0]==403
+    assert calls==['FixtureBot']
+
+
+def test_portrait_upstream_is_fixed_png_bounded_without_redirect_or_identity_headers():
+    from test_portraits import _fixture_png
+    png=_fixture_png();seen=[];mode=['png']
+    class Backend(BaseHTTPRequestHandler):
+        def log_message(self,*args):pass
+        def do_GET(self):
+            seen.append((self.path,dict(self.headers)))
+            self.send_response(302 if mode[0]=='redirect' else 200)
+            self.send_header('Content-Type','image/svg+xml' if mode[0]=='svg' else 'image/png')
+            if mode[0]=='redirect':self.send_header('Location','http://elsewhere.test/')
+            if mode[0]=='huge':self.send_header('Content-Length','524289')
+            self.end_headers()
+            if mode[0]!='huge':self.wfile.write(png if mode[0]!='invalid' else b'not a PNG')
+    with serving(ThreadingHTTPServer(('127.0.0.1',0),Backend)) as port:
+        upstream=relay.Upstream(port)
+        assert upstream.portrait('FixtureBot')==png
+        assert seen[0][0]=='/api/mobile-portrait?name=FixtureBot'
+        assert seen[0][1]['Host']==f'127.0.0.1:{port}'
+        assert 'Tailscale-User-Login' not in seen[0][1] and 'Origin' not in seen[0][1]
+        for case in ('redirect','svg','huge','invalid'):
+            mode[0]=case
+            with pytest.raises(ValueError):upstream.portrait('FixtureBot')
+        for name in ('../bad','http://elsewhere/','a%2fb'):
+            with pytest.raises(ValueError):upstream.portrait(name)
+        assert len(seen)==5
+
+
+def shortcut_request(port,path='/',method='GET',*,replace=None,omit=(),extra=()):
+    """Send the exact request-target and duplicate headers without normalization."""
+    fields=[('Host','viewer.example.ts.net:9443'),('Tailscale-User-Login','owner@example.test'),
+            ('Sec-Fetch-Site','cross-site'),('Sec-Fetch-Mode','navigate'),('Sec-Fetch-Dest','document')]
+    fields=[(key,(replace or {}).get(key,value)) for key,value in fields if key not in omit]
+    fields.extend(extra)
+    wire='\r\n'.join([f'{method} {path} HTTP/1.1',*[f'{key}: {value}' for key,value in fields],
+                       'Connection: close','','']).encode('ascii')
+    with socket.create_connection(('127.0.0.1',port),timeout=3) as sock:
+        sock.sendall(wire);chunks=[]
+        while data:=sock.recv(65536):chunks.append(data)
+    headers,body=b''.join(chunks).split(b'\r\n\r\n',1)
+    lines=headers.decode('ascii').split('\r\n')
+    return int(lines[0].split()[1]),dict(line.split(': ',1) for line in lines[1:]),body
+
+
+@pytest.fixture
+def shortcut_reader(monkeypatch):
+    calls=[];store=Store()
+    def upstream(*args,**kwargs):
+        calls.append('upstream');raise AssertionError('root navigation must not read upstream')
+    monkeypatch.setattr(relay.Upstream,'_read',upstream)
+    server=relay.make_server(relay.Config('owner@example.test','https://viewer.example.ts.net:9443'),
+                             store=store,test_port=0)
+    server.mobile_mail.observe=lambda *args:calls.append('observe')
+    server.mobile_mail.start_warm=lambda:calls.append('warm')
+    with serving(server) as port:yield port,store,calls
+    assert store.calls==calls==[]
+
+
+@pytest.mark.parametrize('method',['GET','HEAD'])
+@pytest.mark.parametrize('origin',[None,'https://viewer.example.ts.net:9443'])
+def test_shortcut_root_document_navigation_accepts_only_the_authenticated_shell(shortcut_reader,method,origin):
+    from pathlib import Path
+    port,store,calls=shortcut_reader
+    extra=[] if origin is None else [('Origin',origin)]
+    status,headers,body=shortcut_request(port,method=method,extra=extra)
+    assert status==200
+    expected=(Path(relay.__file__).parent/'mobile/index.html').read_text(encoding='utf-8')
+    expected=expected.replace('<title>ORRERY</title>','<title>ORRERY · viewer</title>').replace(
+        'name="apple-mobile-web-app-title" content="ORRERY"',
+        'name="apple-mobile-web-app-title" content="ORRERY · viewer"').encode('utf-8')
+    assert headers['Content-Type']=='text/html; charset=utf-8'
+    assert int(headers['Content-Length'])==len(expected)
+    assert body==(expected if method=='GET' else b'')
+    assert headers['Cache-Control']=='no-store' and headers['Content-Security-Policy']==relay.SHELL_CSP
+    assert headers['X-Frame-Options']=='DENY' and store.calls==calls==[]
+
+
+@pytest.mark.parametrize('path',[
+    '/?','/?window=day','/index.html','/./','//','//viewer.example.ts.net/',
+    'http://viewer.example.ts.net:9443/','/%2f','/\\','/#fragment',
+    '/view/snapshot','/view/message?window=day&event='+'a'*32,
+    '/view/mail?window=day','/view/portrait?name=FixtureCurie',
+    '/assets/orbit.svg','/network_node.js','/network.css','/mobile.js','/fonts/fraunces-normal.woff2'])
+def test_shortcut_navigation_cannot_open_data_assets_or_ambiguous_root(shortcut_reader,path):
+    port,store,calls=shortcut_reader
+    assert shortcut_request(port,path)[0]==403,path
+    assert store.calls==calls==[]
+
+
+@pytest.mark.parametrize('case',[
+    'missing_mode','missing_dest','cors','no_cors','iframe','embed','mode_case','dest_case',
+    'unknown_site','site_list','duplicate_site','duplicate_mode','duplicate_dest',
+    'missing_owner','owner_other','missing_host','host_other','origin_other','origin_null',
+    'duplicate_owner','duplicate_host','duplicate_origin','authority','override','upgrade',
+    'body_length','duplicate_length','transfer_encoding'])
+def test_shortcut_root_keeps_fetch_metadata_auth_origin_and_framing_guards(shortcut_reader,case):
+    port,store,calls=shortcut_reader;replace={};omit=[];extra=[]
+    changes={
+        'missing_mode':('omit','Sec-Fetch-Mode',None),'missing_dest':('omit','Sec-Fetch-Dest',None),
+        'cors':('replace','Sec-Fetch-Mode','cors'),'no_cors':('replace','Sec-Fetch-Mode','no-cors'),
+        'iframe':('replace','Sec-Fetch-Dest','iframe'),'embed':('replace','Sec-Fetch-Dest','embed'),
+        'mode_case':('replace','Sec-Fetch-Mode','NAVIGATE'),'dest_case':('replace','Sec-Fetch-Dest','DOCUMENT'),
+        'unknown_site':('replace','Sec-Fetch-Site','unknown'),'site_list':('replace','Sec-Fetch-Site','cross-site, none'),
+        'duplicate_site':('extra','Sec-Fetch-Site','none'),'duplicate_mode':('extra','Sec-Fetch-Mode','navigate'),
+        'duplicate_dest':('extra','Sec-Fetch-Dest','document'),'missing_owner':('omit','Tailscale-User-Login',None),
+        'owner_other':('replace','Tailscale-User-Login','other@example.test'),'missing_host':('omit','Host',None),
+        'host_other':('replace','Host','other.example.ts.net:9443'),
+        'origin_other':('extra','Origin','https://other.example.ts.net:9443'),'origin_null':('extra','Origin','null'),
+        'duplicate_owner':('extra','Tailscale-User-Login','owner@example.test'),
+        'duplicate_host':('extra','Host','viewer.example.ts.net:9443'),
+        'duplicate_origin':('extra','Origin','https://viewer.example.ts.net:9443'),
+        'authority':('extra','Authority','viewer.example.ts.net:9443'),
+        'override':('extra','X-HTTP-Method-Override','POST'),'upgrade':('extra','Upgrade','websocket'),
+        'body_length':('extra','Content-Length','1'),'duplicate_length':('extra','Content-Length','0'),
+        'transfer_encoding':('extra','Transfer-Encoding','chunked')}
+    kind,key,value=changes[case]
+    if kind=='omit':omit.append(key)
+    elif kind=='replace':replace[key]=value
+    else:extra.append((key,value))
+    if case in {'duplicate_origin','duplicate_length'}:extra.append((key,value))
+    assert shortcut_request(port,replace=replace,omit=omit,extra=extra)[0]==403,case
+    assert store.calls==calls==[]
+
+
+@pytest.mark.parametrize('method',['POST','PUT','PATCH','DELETE','OPTIONS','TRACE','CONNECT'])
+def test_shortcut_document_headers_never_enable_an_operation(shortcut_reader,method):
+    assert shortcut_request(shortcut_reader[0],method=method)[0]==405
+
+
+@pytest.mark.parametrize('site',[None,'none','same-origin'])
+def test_existing_root_navigation_without_the_shortcut_exception_stays_available(shortcut_reader,site):
+    omit=['Sec-Fetch-Mode','Sec-Fetch-Dest'];replace={}
+    if site is None:omit.append('Sec-Fetch-Site')
+    else:replace['Sec-Fetch-Site']=site
+    assert shortcut_request(shortcut_reader[0],omit=omit,replace=replace)[0]==200
+
+
+@pytest.mark.parametrize('case',['valid','old_api','wrong_contract','duplicate_json','redirect',
+                                 'wrong_mime','encoded','duplicate_length','oversize','lost_commit'])
+def test_input_client_checks_adapter_contract_and_never_retries_lost_commit(case):
+    from dashboard.mobile_input import CONTRACT,InputClient,InputUnavailable
+    calls=[]
+    class Adapter(BaseHTTPRequestHandler):
+        def log_message(self,*args):pass
+        def do_POST(self):
+            payload=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            calls.append((self.path,dict(self.headers),payload))
+            value=dict(contract='other' if case=='wrong_contract' else CONTRACT,
+                       api=30 if case=='old_api' else 31,epoch='a'*32,enabled=True,
+                       supported='legacy-managed-pane',ack='tmux-command-accepted')
+            data=json.dumps(value).encode()
+            if case=='duplicate_json':data=data[:-1]+b',"api":31}'
+            if case=='oversize':data=b'x'*16385
+            self.send_response(302 if case=='redirect' else 200)
+            self.send_header('Content-Type','text/html' if case=='wrong_mime' else 'application/json')
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Length',str(len(data)))
+            if case=='duplicate_length':self.send_header('Content-Length',str(len(data)))
+            if case=='encoded':self.send_header('Content-Encoding','gzip')
+            if case=='redirect':self.send_header('Location','http://elsewhere.invalid/input')
+            self.end_headers()
+            if case=='lost_commit':self.close_connection=True;return
+            self.wfile.write(data)
+    with serving(ThreadingHTTPServer(('127.0.0.1',0),Adapter)) as port:
+        client=InputClient(port,'owner@example.test')
+        operation='commit' if case=='lost_commit' else 'capability'
+        payload=dict(epoch='a'*32,intent='b'*64,confirmation='c'*64) if operation=='commit' else {}
+        if case=='valid':assert client.call(operation,payload)['enabled'] is True
+        else:
+            with pytest.raises(InputUnavailable):client.call(operation,payload)
+        assert len(calls)==1 and calls[0][0]=='/_mobile/terminal/'+operation
+        assert calls[0][1]['Host']==f'127.0.0.1:{port}'
+        assert calls[0][1]['Origin']==f'http://127.0.0.1:{port}'
+        assert 'Tailscale-User-Login' not in calls[0][1]
+        assert calls[0][2]['owner']=='owner@example.test' and calls[0][2]['reader_epoch']==client.reader_epoch
+
+
+@pytest.mark.parametrize('case',['probe','upload','extensionless','wrong_format','wrong_directory','wrong_choice','supplied_path'])
+def test_file_transport_checks_format_and_verified_attachment_response(monkeypatch,case):
+    from dashboard import mobile_input as mobile
+
+    client=mobile.InputClient(1,'owner@example.test')
+    proof=dict(epoch='a'*32,choice='b'*64,revision='c'*64)
+    upload={'format':'md','data':'IyBGaXh0dXJlCg=='}
+    target=dict(name='FixtureCurie',pane_label='Main',choice=proof['choice'],revision=proof['revision'])
+    response=dict(contract=mobile.CONTRACT,epoch=proof['epoch'],target=target,enabled=True)
+    path='/workspace/.orrery-input-files/'+'d'*32+'.md'
+    if case=='extensionless':
+        upload['format']=''
+        path=path.removesuffix('.md')
+    if case!='probe':response['path']=path
+    if case=='wrong_format':response['path']=path.removesuffix('.md')+'.pdf'
+    if case=='wrong_directory':response['path']=path.replace('input-files','input-images')
+    if case=='wrong_choice':target['choice']='e'*64
+    if case=='supplied_path':upload['path']='/workspace/forged.md'
+    calls=[]
+
+    def post(operation,data):
+        calls.append((operation,json.loads(data)))
+        return response
+
+    monkeypatch.setattr(client,'_post',post)
+    args=dict(proof,file=None if case=='probe' else upload)
+    if case in {'probe','upload','extensionless'}:
+        assert client.call('file',args)==response
+        assert calls[0][1]['reader_epoch']==client.reader_epoch
+    else:
+        with pytest.raises(mobile.InputUnavailable):client.call('file',args)
+    if case=='supplied_path':assert not calls
+
+
+def test_document_request_uses_the_opt_in_owner_and_attachment_limit():
+    from dashboard import mobile_input as mobile
+
+    calls=[]
+
+    class Input:
+        def call(self,operation,payload):
+            calls.append((operation,payload));return {'ok':True}
+
+    config=relay.Config('owner@example.test','https://viewer.example.ts.net:9443',
+                        input_enabled=True,phone_policy_reviewed=True)
+    server=relay.make_server(config,store=Store(),input_client=Input(),test_port=0)
+    scope=dict(epoch='a'*32,choice='b'*64,revision='c'*64)
+    document=dict(format='mov',data='YWFh'*5000)
+    controlled=json.dumps(dict(scope,file=document)).encode()
+    assert len(controlled)>mobile.MAX_JSON_BYTES
+    with serving(server) as port:
+        headers={'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test',
+                 'Origin':'https://viewer.example.ts.net:9443','Content-Type':'application/json'}
+        for body,expected in [(controlled,200),(json.dumps(dict(scope,file=dict(document,format='../mov'))).encode(),400)]:
+            con=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
+            try:
+                con.request('POST','/view/terminal/file',body=body,headers=headers)
+                response=con.getresponse();response.read()
+                assert response.status==expected
+            finally:
+                con.close()
+        con=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
+        try:
+            con.request('POST','/view/terminal/file',headers={**headers,'Content-Length':str(mobile.MAX_FILE_JSON+1)})
+            response=con.getresponse();response.read()
+            assert response.status==403
+        finally:
+            con.close()
+    assert calls==[('file',dict(scope,file=document))]
+
+
+def test_disabled_terminal_capability_does_not_contact_cockpit():
+    class NoInput:
+        def call(self,*a,**kw):raise AssertionError('disabled terminal must not contact cockpit')
+    server=relay.make_server(relay.Config('owner@example.test','https://viewer.example.ts.net:9443'),store=Store(),input_client=NoInput(),test_port=0)
+    with serving(server) as port:
+        status,headers,body=request(port,'/view/terminal')
+        assert status==200 and json.loads(body)['enabled'] is False
+        assert request(port,'/view/terminal',headers={'Host':'viewer.example.ts.net:9443'})[0]==403
+        assert request(port,'/view/terminal/preview',method='POST')[0]==405
+
+
+def test_terminal_flags_require_policy_acknowledgement_without_starting_listener(monkeypatch):
+    monkeypatch.setattr(relay,'make_server',lambda *a,**kw:pytest.fail('option check must not listen'))
+    base=['--owner-login','owner@example.test','--public-origin','https://viewer.example.ts.net:9443']
+    with pytest.raises(SystemExit):relay.main(['--enable','--enable-terminal',*base])
+    assert relay.main(['--check','--enable-terminal','--phone-policy-reviewed',*base])==0
+
+
+@pytest.mark.parametrize('api,supported,valid',[(31,'legacy-managed-pane',True),(34,'fresh-managed-pane',True),
+    (31,'fresh-managed-pane',False),(34,'legacy-managed-pane',False),(33,'fresh-managed-pane',False)])
+def test_input_profiles_keep_identity_selectors_separate_and_targets_exact(api,supported,valid):
+    from dashboard.mobile_input import InputClient,InputUnavailable,CONTRACT
+    client=InputClient(1,'fixture@example.invalid');calls=[]
+    ref=dict(mail_instance_id='a'*32,mail_agent_id=7)
+    def post(operation,data):
+        calls.append((operation,json.loads(data)))
+        if operation=='capability':return dict(contract=CONTRACT,api=api,supported=supported,ack='tmux-command-accepted',epoch='b'*32,enabled=True)
+        return dict(contract=CONTRACT,epoch='b'*32,truncated=False,targets=[dict(name='Alpha',pane_label='Window 0 · pane 0',choice='c'*64,**(ref if api==34 else {}))])
+    client._post=post
+    if not valid:
+        with pytest.raises(InputUnavailable):client.call('capability')
+        return
+    client.call('capability')
+    selector=dict(epoch='b'*32,name='Alpha',**ref)
+    if api==31:
+        with pytest.raises(InputUnavailable):client.call('targets',selector)
+        assert len(calls)==1
+        assert client.call('targets',dict(epoch='b'*32,name='Alpha'))['targets'][0]['name']=='Alpha'
+    else:
+        assert all(client.call('targets',selector)['targets'][0][k]==v for k,v in ref.items())
+        with pytest.raises(InputUnavailable):client.call('targets',dict(selector,mail_agent_id=8))
+        before=len(calls)
+        for bad in [dict(selector,mail_agent_id=True),dict(selector,owner='other'),dict(epoch='b'*32,name='Alpha',mail_instance_id='a'*32)]:
+            with pytest.raises(InputUnavailable):client.call('targets',bad)
+        assert len(calls)==before
+
+
+@pytest.mark.parametrize('case',['fresh','legacy','unknown','changed-id'])
+def test_real_terminal_javascript_pins_mail_ref_through_review_and_once_send(case):
+    from pathlib import Path
+    import subprocess
+    import shutil
+    node=shutil.which('node')
+    if not node:pytest.skip('node is unavailable')
+    source=(Path(__file__).parents[1]/'dashboard/mobile/mobile.js').read_text().split('/* Common, opt-in pane terminal.')[1]
+    source='/* Common, opt-in pane terminal.'+source
+    script=r'''
+const vm=require('node:vm'),assert=require('node:assert/strict');
+const source=SOURCE,kind=CASE,ids={mail_instance_id:'a'.repeat(32),mail_agent_id:7},calls=[];
+const elements=new Map();
+class Element{
+ constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.style={};this._classes=new Set();this.classList={add:(...v)=>v.forEach(x=>this._classes.add(x)),remove:(...v)=>v.forEach(x=>this._classes.delete(x)),toggle:(v,f)=>{const on=f===undefined?!this._classes.has(v):Boolean(f);if(on)this._classes.add(v);else this._classes.delete(v);return on;},contains:v=>this._classes.has(v)};this.isConnected=true;this.open=false;this.textContent='';}
+ set id(value){this._id=value;elements.set('#'+value,this);}get id(){return this._id;}
+ append(...values){this.children.push(...values);}replaceChildren(...values){this.children=[...values];}
+ setAttribute(){}addEventListener(){}focus(){}querySelectorAll(){return [];}querySelector(){return null;}closest(){return null;}after(value){this.afterValue=value;}remove(){}
+ getBoundingClientRect(){return {top:0,right:300,width:300};}
+ showModal(){this.open=true;}close(){this.open=false;}
+}
+const q=s=>{if(!elements.has(s))elements.set(s,new Element());return elements.get(s);};
+q('#selected-name').textContent='Masked display name';
+q('#agent-picker').value='Alpha';
+const doc={querySelector:q,querySelectorAll:()=>[],createElement:t=>new Element(t),createElementNS:(ns,t)=>new Element(t),addEventListener(){},hidden:false,activeElement:new Element()};
+const timers=new Map();let timer=0;
+function target(){return {name:'Alpha',pane_label:'Window 0 · pane 0',choice:'c'.repeat(64),revision:'d'.repeat(64),...(kind==='legacy'?{}:ids)};}
+const context={document:doc,console,TextEncoder,AbortController,MutationObserver:class{observe(){}},innerHeight:900,
+ setTimeout(fn){timers.set(++timer,fn);return timer;},clearTimeout(id){timers.delete(id);},
+ fetch:async(url,options)=>{const operation=url.split('/').pop(),payload=options.body?JSON.parse(options.body):null;calls.push({operation,payload});
+ let value={contract:'orrery-mobile-pane-v1',epoch:'b'.repeat(32)};
+ if(!payload)value={...value,api:kind==='legacy'?31:34,supported:kind==='legacy'?'legacy-managed-pane':'fresh-managed-pane',enabled:true,ack:'tmux-command-accepted'};
+ else if(operation==='targets')value={...value,targets:[target()],truncated:false};
+ else if(operation==='preview')value={...value,target:{...target(),...(kind==='changed-id'?{mail_agent_id:8}:{})},text:'selected terminal',observed_at:1};
+ else value={...value,target:target(),intent:'e'.repeat(64),state:operation==='prepare'?'prepared':kind==='unknown'?'unknown':'accepted',
+   ...(operation==='prepare'?{text:payload.text,expires_in:30,confirmation:'f'.repeat(64)}:{})};
+ return {ok:true,text:async()=>JSON.stringify(value)};}};
+context.window=context;context.addEventListener=()=>{};context.scrollTo=()=>{};
+context.AGENTSTACK_DEMO={portraitURL:()=>'/fixture.svg'};context.OrreryMobileIdentity={forName:()=>ids};
+vm.runInNewContext(source,context);
+const settle=async()=>{for(let i=0;i<15;i++)await new Promise(resolve=>setImmediate(resolve));};
+function button(label){const visit=n=>{if(n.tag==='button'&&n.textContent===label)return n;for(const child of n.children||[]){const found=visit(child);if(found)return found;}};return visit(q('#terminal-sheet'));}
+(async()=>{await settle();
+ // The graph/search callback supplies the raw name and current Mail identity.
+ await context.OrreryMobileTerminal.open('Alpha',context.OrreryMobileIdentity.forName('Alpha'));await settle();
+const selected=calls.find(c=>c.operation==='targets').payload;
+ assert.equal(selected.name,'Alpha');assert.equal('owner' in selected,false);
+ if(kind!=='legacy'){assert.equal(selected.mail_instance_id,ids.mail_instance_id);assert.equal(selected.mail_agent_id,ids.mail_agent_id);}
+ else assert.equal('mail_instance_id' in selected,false);
+ if(kind==='changed-id'){assert.equal(calls.some(c=>c.operation==='prepare'),false);assert.ok(q('#terminal-review').disabled);}
+ else{
+  const field=q('#terminal-text');field.value='literal selected input';field.oninput();assert.equal(q('#terminal-review').disabled,false);
+  await q('#terminal-review').onclick();await settle();assert.ok(button('Send once'));
+  await button('Send once').onclick();await settle();
+  assert.equal(calls.filter(c=>c.operation==='commit').length,1);
+  if(kind==='unknown'){assert.ok(button('Check receipt'));await button('Check receipt').onclick();await settle();assert.equal(calls.filter(c=>c.operation==='commit').length,1);assert.equal(calls.filter(c=>c.operation==='status').length,1);}
+ }
+ context.OrreryMobileTerminal.close();
+ // Mail participant entry carries the actual event identity, not name lookup.
+ context.OrreryMobileTerminal.mail({source:'Alpha',target:'Beta',mail_instance_id:ids.mail_instance_id,source_agent_id:7,target_agent_id:8});
+ const mailTo=q('#message-route').afterValue.children[1].children[1];
+ await mailTo.onclick();await settle();
+ const mailSelector=calls.filter(c=>c.operation==='targets').at(-1).payload;
+ assert.equal(mailSelector.name,'Beta');
+ if(kind!=='legacy'){assert.equal(mailSelector.mail_instance_id,ids.mail_instance_id);assert.equal(mailSelector.mail_agent_id,8);}
+ else assert.equal('mail_agent_id' in mailSelector,false);
+ console.log(JSON.stringify({case:kind,targets:selected,commits:calls.filter(c=>c.operation==='commit').length,ok:true}));
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''.replace('SOURCE',json.dumps(source)).replace('CASE',json.dumps(case))
+    result=subprocess.run([node,'-'],input=script,text=True,capture_output=True,timeout=10)
+    assert result.returncode==0,result.stderr
+    assert json.loads(result.stdout)['ok'] is True
+
+
+@pytest.mark.parametrize('limits', [(40, 6144), (120, 12288)])
+@pytest.mark.parametrize('case', ['valid', 'too_many_lines', 'too_many_bytes', 'unbounded_lines', 'unbounded_bytes'])
+def test_preview_limits_are_declared_bounded_and_checked(limits, case):
+    from dashboard.mobile_input import CONTRACT, InputClient, InputUnavailable
+    lines, size = limits
+    text = ('界' * 33 + '\n') * (lines - 1) + 'ready'
+    if case == 'too_many_lines': text = 'x\n' * lines + 'x'
+    if case == 'too_many_bytes': text = 'x' * (size + 1)
+    declared_lines = 121 if case == 'unbounded_lines' else lines
+    declared_bytes = 12289 if case == 'unbounded_bytes' else size
+    value = dict(contract=CONTRACT, epoch='a'*32, target=dict(name='TailFixture', pane_label='Pane 0',
+        choice='b'*64, revision='c'*64), text=text, truncated=False, controls_removed=False,
+        observed_at=1, max_lines=declared_lines, max_bytes=declared_bytes)
+    calls = []
+    class Adapter(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            calls.append(self.headers.get('X-ORRERY-Mobile-Preview'))
+            data=json.dumps(value, ensure_ascii=False).encode()
+            self.send_response(200)
+            for key, val in [('Content-Type','application/json'), ('Cache-Control','no-store'), ('Content-Length',str(len(data)))]: self.send_header(key,val)
+            self.end_headers(); self.wfile.write(data)
+    with serving(ThreadingHTTPServer(('127.0.0.1',0),Adapter)) as port:
+        client=InputClient(port,'owner@example.test')
+        payload=dict(epoch='a'*32,choice='b'*64)
+        if case == 'valid': assert client.call('preview',payload)['text']==text
+        else:
+            with pytest.raises(InputUnavailable): client.call('preview',payload)
+        assert calls == ['120/12288']
+        if case == 'valid':
+            config=relay.Config('owner@example.test','https://viewer.example.ts.net:9443',input_enabled=True,phone_policy_reviewed=True)
+            server=relay.make_server(config,store=Store(),input_client=client,test_port=0)
+            with serving(server) as relay_port:
+                con=http.client.HTTPConnection('127.0.0.1',relay_port,timeout=3)
+                try:
+                    con.request('POST','/view/terminal/preview',body=json.dumps(payload),headers={
+                        'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test',
+                        'Origin':'https://viewer.example.ts.net:9443','Content-Type':'application/json'})
+                    response=con.getresponse(); data=response.read()
+                    assert response.status==200 and json.loads(data)['text']==text
+                    assert len(data)<=16384 and b'\\u754c' not in data
+                finally: con.close()
+
+
+@pytest.mark.parametrize('case', ['owner', 'read_only', 'wrong_owner', 'wrong_origin'])
+def test_session_operation_uses_the_phone_write_boundary(case):
+    calls = []
+    class Input:
+        def call(self, operation, payload=None):
+            calls.append((operation, payload))
+            return dict(ok=True, result='exited')
+    config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443',
+                          input_enabled=case != 'read_only', phone_policy_reviewed=True)
+    server = relay.make_server(config, store=Store(), input_client=Input(), test_port=0)
+    payload = dict(action='exit', epoch='a'*32, ticket='b'*32)
+    headers = {'Host':'viewer.example.ts.net:9443', 'Tailscale-User-Login':'owner@example.test',
+               'Origin':'https://viewer.example.ts.net:9443', 'Content-Type':'application/json'}
+    if case == 'wrong_owner':
+        headers['Tailscale-User-Login'] = 'someone@example.test'
+    if case == 'wrong_origin':
+        headers['Origin'] = 'https://other.example.ts.net:9443'
+    with serving(server) as port:
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+        try:
+            connection.request('POST', '/view/terminal/session', body=json.dumps(payload), headers=headers)
+            response = connection.getresponse()
+            response.read()
+            assert response.status == {'owner':200, 'read_only':405, 'wrong_owner':403, 'wrong_origin':403}[case]
+        finally:
+            connection.close()
+    assert calls == ([('session', payload)] if case == 'owner' else [])
+
+
+def test_disabling_send_keeps_the_pending_result_connected():
+    entered, finish = threading.Event(), threading.Event()
+    replies = []
+    allowed = True
+
+    class Input:
+        def call(self, operation, payload):
+            assert operation == 'session'
+            entered.set()
+            assert finish.wait(3)
+            return dict(ok=False, error='Resume skipped', stopped=True)
+
+    config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443',
+                          input_enabled=True, phone_policy_reviewed=True)
+    server = relay.make_server(config, store=Store(), input_client=Input(), test_port=0,
+                               can_send=lambda: allowed)
+    headers = {'Host':'viewer.example.ts.net:9443', 'Tailscale-User-Login':'owner@example.test',
+               'Origin':'https://viewer.example.ts.net:9443', 'Content-Type':'application/json'}
+    payload = json.dumps(dict(action='exit', epoch='a'*32, ticket='b'*32))
+
+    def send(port):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=4)
+        try:
+            conn.request('POST', '/view/terminal/session', body=payload, headers=headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    with serving(server) as port:
+        worker = threading.Thread(target=lambda: replies.append(send(port)))
+        worker.start()
+        try:
+            assert entered.wait(3)
+            allowed = False
+            assert send(port)[0] == 405
+        finally:
+            finish.set()
+            worker.join(4)
+    assert replies == [(200, dict(ok=False, error='Resume skipped', stopped=True))]
+
+
+@pytest.mark.parametrize('managed', [False, True])
+def test_session_client_marks_only_managed_send_requests(managed):
+    from dashboard.mobile_input import CONTRACT, InputClient
+
+    headers = []
+    class Cockpit(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            headers.append(self.headers.get('X-ORRERY-Mobile-Managed-Send'))
+            value = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            body = json.dumps(dict(contract=CONTRACT, epoch=value['epoch'], ok=True, result='exited', stopped=True)).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with serving(ThreadingHTTPServer(('127.0.0.1', 0), Cockpit)) as port:
+        client = InputClient(port, 'owner@example.test', managed_send=managed)
+        result = client.call('session', dict(epoch='a'*32, action='exit', ticket='b'*32))
+    assert result['stopped'] is True
+    assert headers == ['1' if managed else None]

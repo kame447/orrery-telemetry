@@ -176,6 +176,7 @@ ags_load_registration_token() { return 1; }
     fake_lib.write_text(
         token_functions
         + """\
+ags_registered_profile() { printf 'claude-code\\t\\n'; }
 ags_register_session() {
     if [ "${FAKE_REGISTER_STATUS:-0}" -ne 0 ]; then
         return "$FAKE_REGISTER_STATUS"
@@ -422,7 +423,7 @@ def test_exact_missing_credential_routes_to_operator_docs_without_model_enroll(
     )
     assert "shell registration did not complete" in output
     assert "local credential がありません" in output
-    assert "operatorに docs/persistent-agents.md#credential-unavailable" in output
+    assert "operatorに https://github.com/gyroid-eth/orrery/blob/master/docs/persistent-agents.md#credential-unavailable" in output
     assert "このsessionからenrollを実行せず停止" in output
     assert "agentstack-enroll" not in output
     assert "ensure_project ->" not in output

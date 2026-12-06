@@ -1,0 +1,2291 @@
+/* View-only reader: metadata lists, explicit single-message disclosure, no offline bodies. */
+(function(){
+'use strict';
+if(location.pathname==='/reader-pane'){
+ const parentView=window.OrreryMobilePane?.parent;
+ if(parentView){
+  for(const key of ['AGENTSTACK_DEMO','OrreryMobileAgent','OrreryMobileIdentity','OrreryMobileProfile','OrreryMobileWindow'])window[key]=parentView[key];
+ }
+ return;
+}
+window.AGENTSTACK_DSH_ENABLED=true;
+window.AGENTSTACK_DEMO={assetURL:n=>'/assets/'+n+'.svg',portraitURL:n=>'/view/portrait?window='+desiredWindow+'&name='+n};
+const $=s=>document.querySelector(s),node=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;};
+function icon(name){
+ const namespace='http://www.w3.org/2000/svg';
+ const svg=document.createElementNS(namespace,'svg'),use=document.createElementNS(namespace,'use');
+ svg.setAttribute('class','mobile-icon');svg.setAttribute('aria-hidden','true');use.setAttribute('href','#icon-'+name);svg.append(use);
+ return svg;
+}
+const tabletView=matchMedia('(min-width: 740px) and (min-height: 540px)');
+let readingView='graph',tabletLayout=tabletView.matches;
+let snapshot=null,kind='all',agentFilter='',desiredWindow='day',timer=0,active=null,pending=false,receivedAt=0,lastNotices=[];
+const mailRef=a=>a&&/^[a-f0-9]{32}$/.test(a.mail_instance_id)&&Number.isSafeInteger(a.mail_agent_id)&&a.mail_agent_id>0?{mail_instance_id:a.mail_instance_id,mail_agent_id:a.mail_agent_id}:null;
+function markRef(element,value){if(typeof value?.name==='string')element.dataset.agentName=value.name;const ref=mailRef(value);if(ref){element.dataset.mailInstanceId=ref.mail_instance_id;element.dataset.mailAgentId=String(ref.mail_agent_id);}}
+window.OrreryMobileAgent={forName(name){
+ const rows=(snapshot?.agents||[]).filter(a=>a.name===name);
+ if(rows.length!==1)return null;
+ const [a]=rows;
+ return {state:a.act_state,running:a.running,workDisplay:typeof a.work_disp==='string'?a.work_disp:'',
+  readerPhase:a.reader_phase,readerPhaseElapsed:a.reader_phase_elapsed,
+  stale:snapshot.sources.agents.status!=='available'||snapshot.sources.agents.age_seconds===null||
+   snapshot.sources.agents.age_seconds+(performance.now()-receivedAt)/1000>30};
+}};
+window.OrreryMobileIdentity={forName(name){const rows=(snapshot?.agents||[]).filter(a=>a.name===name);return rows.length===1?mailRef(rows[0]):null;},roster(){const source=snapshot?.sources.agents;return source?.status==='available'&&source.age_seconds!==null&&source.age_seconds+(performance.now()-receivedAt)/1000<=30?snapshot.agents:null;}};
+let mailPage=null,mailPositions=[null],mailPosition=0,mailController=null,mailGeneration=0;
+let pair=null,pairController=null,pairGeneration=0,detailController=null,detailGeneration=0;
+const minutesAt=position=>Math.max(15,Math.min(43200,Math.round(Math.exp(Math.log(15)+position/1000*Math.log(43200/15))/15)*15));
+const duration=seconds=>seconds===null?'All history':seconds<3600?'Last '+Math.round(seconds/60)+' min':seconds<=86400?'Last '+(seconds/3600).toLocaleString('en-GB',{maximumFractionDigits:2})+'h':'Last '+(seconds/86400).toLocaleString('en-GB',{maximumFractionDigits:2})+'d';
+window.OrreryMobileWindow={duration};
+/* One explicit roster re-read after a stop, so the send/stop button follows the
+   turn instead of waiting up to a full snapshot interval. */
+window.OrreryMobileAgents={refresh:()=>{clearTimeout(timer);return poll();}};
+const network=new window.OrreryMobileNetwork(null,(a,b)=>openPair(a,b),openGraphAgent);
+window.OrreryMobileGraph={
+ agents:()=>snapshot?.agents||[],
+ show(){graphFullscreen?.exit();setGraphSearch(false);if(!$('#settings').hidden)settings(false);showView('graph');},
+ pickWith(callback){network.pickNode=callback;},
+ resize(){if(network.svg.clientHeight&&network.svg.clientWidth){if(network.userView)network.applyView();else network.fit();}},
+};
+function openGraphAgent(name,returnFocus){
+ const terminal=window.OrreryMobileTerminal,status=$('#graph-reader-status');
+ status.hidden=terminal?.available()===true;
+ if(!status.hidden){status.textContent='Reader is unavailable. Check Phone access on the desktop.';return;}
+ terminal.open(name,window.OrreryMobileIdentity?.forName(name),null,closedName=>{
+  network.focus(closedName);
+  if(network.svg.contains(document.activeElement))document.activeElement.blur();
+  returnFocus?.focus({preventScroll:true});
+ });
+}
+let graphFullscreen=null;
+const time=ts=>typeof ts==='number'?new Date(ts*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'Unknown';
+function face(a,initialLength=2){
+ const wrap=node('span','face'),img=node('img');img.src=window.AGENTSTACK_DEMO.portraitURL(a.name);img.alt='';
+ img.onerror=()=>{img.remove();wrap.prepend(node('span','initials',initialLength===1?a.name.slice(0,1):window.OrreryNetworkNode.initials(a.name)));};wrap.appendChild(img);
+ const badge=providerMark(a);if(badge)wrap.appendChild(badge);
+ return wrap;
+}
+function providerMark(a,size=18){
+ const provider=window.OrreryNetworkNode.providerKeyFor(a);if(!provider)return null;
+ const badge=window.OrreryNetworkNode.providerBadge(provider,0,0,size);if(!badge)return null;
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('class','badge node');svg.setAttribute('viewBox','-10 -10 20 20');svg.setAttribute('aria-hidden','true');svg.append(badge);return svg;
+}
+function readerProfile(name,recordedModel=''){
+ const rows=(snapshot?.agents||[]).filter(a=>a.name===name);if(rows.length!==1)return null;
+ const a=rows[0],profile={name:a.name,model:a.model||'',provider:a.provider||'',locality:a.locality};
+ if(recordedModel){
+  profile.model=recordedModel;
+  if(profile.locality!=='local'&&profile.provider!=='local'&&profile.provider!=='opencode-go')
+    profile.provider=/^deepseek[- /]/i.test(recordedModel)?'deepseek':'';
+ }
+ return profile;
+}
+const PERMISSION_MODES={off:'Off',view:'View',control:'Control'};
+const PERMISSION_SOURCES={launch:'ORRERY launch selection',relay:'Current screen relay'};
+const PERMISSION_UNVERIFIED='Current permission could not be verified.';
+function paintPermissions(box){
+ const rows=(snapshot?.agents||[]).filter(a=>a.name===box.dataset.agent),a=rows.length===1?rows[0]:{};
+ const marks=[];
+ if(a.running===true){
+  const computer=Object.hasOwn(PERMISSION_MODES,a.computer_use)?a.computer_use:null;
+  const browser=typeof a.browser_use==='boolean'?a.browser_use?'on':'off':null;
+  marks.push(['computer',computer||'unknown',PERMISSION_MODES[computer]||'Unknown',
+    computer?PERMISSION_SOURCES[a.computer_use_source]:a.computer_use_reason||PERMISSION_UNVERIFIED]);
+  marks.push(['browser',browser||'unknown',browser==='on'?'On':browser==='off'?'Off':'Unknown',
+    browser?PERMISSION_SOURCES[a.browser_use_source]:a.browser_use_reason||PERMISSION_UNVERIFIED]);
+ }
+ const signature=JSON.stringify(marks);if(box.dataset.signature===signature)return;box.dataset.signature=signature;
+ const labelFor=kind=>kind==='computer'?'Computer use':'Browser use';
+ const permissionMark=([kind,state,value,reason])=>{
+  const label=labelFor(kind)+': '+value+(reason?'. '+reason:'');
+  const mark=node('span','reader-permission');mark.dataset.kind=kind;mark.dataset.state=state==='control'?'on':state;
+  mark.setAttribute('role','img');mark.title=label;mark.setAttribute('aria-label',label);
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),use=document.createElementNS('http://www.w3.org/2000/svg','use');
+  svg.setAttribute('class','mobile-icon');svg.setAttribute('aria-hidden','true');use.setAttribute('href','#icon-launch-'+kind);svg.append(use);mark.append(svg);
+  return mark;
+ };
+ const elements=marks.filter(mark=>mark[1]!=='unknown').map(permissionMark);
+ const unresolved=marks.filter(mark=>mark[1]==='unknown');
+ if(box.sessionControl){
+  const entry=box.sessionControl;
+  const icons=marks.length?marks.map(permissionMark):[permissionMark(['computer','unknown','Unknown',''])];
+  for(const mark of icons)mark.setAttribute('aria-hidden','true');
+  entry.replaceChildren(...icons);
+  if(unresolved.length)entry.append(node('span','reader-permission-unknown','Unknown'));
+  if(entry.parentNode!==box)box.replaceChildren(entry);
+  box.hidden=false;
+  return;
+ }
+ if(unresolved.length){
+  const details=node('details','reader-permission-details'),summary=node('summary','reader-permission-summary');
+  const icons=unresolved.map(permissionMark);
+  summary.setAttribute('aria-label',icons.map(mark=>mark.title).join('. '));
+  for(const icon of icons)icon.setAttribute('aria-hidden','true');
+  summary.append(...icons,node('span','reader-permission-unknown','Unknown'));
+  const reasons=node('div','reader-permission-reasons');
+  if(unresolved.length===2&&unresolved[0][3]===unresolved[1][3]){
+   reasons.textContent=unresolved[0][3];
+  }else{
+   for(const [kind,,,reason] of unresolved)reasons.append(node('div','',labelFor(kind)+': '+reason));
+  }
+  details.append(summary,reasons);elements.push(details);
+ }
+ box.replaceChildren(...elements);
+ box.hidden=!marks.length;
+}
+// The words the desktop's agent card prints for Browser use.
+const BROWSER_LABELS={off:'Off',temporary:'Temporary Chrome',personal:'My Chrome'};
+// The same harness names the desktop card uses, so the phone adds no vocabulary.
+const HARNESS_LABELS={claude:'Claude Code',codex:'Codex CLI',antigravity:'Antigravity',dsh:'dsh',hermes:'Hermes'};
+// The bar's summary is one pressable line: model name, harness, effort steps.
+// Everything else (raw id, context, permissions) lives behind the press.
+function paintRuntime(box){
+ const rows=(snapshot?.agents||[]).filter(a=>a.name===box.dataset.agent),a=rows.length===1?rows[0]:{};
+ const display=typeof a.model_display==='string'&&a.model_display?a.model_display:(typeof a.model==='string'?a.model:'');
+ const harness=HARNESS_LABELS[a.harness]||'';
+ const step=Number.isInteger(a.effort_step)&&a.effort_step>=0&&a.effort_step<=5?a.effort_step:null;
+ const effort=typeof a.effort==='string'?a.effort:'';
+ const signature=JSON.stringify([display,harness,step,effort]);
+ box._refreshRuntimeDetail?.();
+ if(box.dataset.signature===signature)return;box.dataset.signature=signature;
+ const parts=[];
+ if(display)parts.push(node('span','reader-model',display));
+ if(harness)parts.push(node('span','reader-harness',harness));
+ if(step!==null){
+  const ticks=node('span','reader-ticks');ticks.setAttribute('role','img');
+  ticks.setAttribute('aria-label','Effort '+effort);
+  for(let i=0;i<5;i++){const bar=node('i');if(i<step)bar.className='on';ticks.append(bar);}
+  parts.push(ticks);
+ }
+ const chev=node('span','reader-chev','⌄');chev.setAttribute('aria-hidden','true');
+ // A harness without a recorded effort shows none; three empty facts hide the line.
+ box.replaceChildren(...parts,chev);
+ box.hidden=!parts.length;
+ // The bar loses its second line entirely when there is nothing to say.
+ const host=box.closest('dialog');if(host)host.toggleAttribute('data-runtime',Boolean(parts.length));
+ if(parts.length)box.setAttribute('aria-label','Agent details. '+[display,harness,effort].filter(Boolean).join('. '));
+ else box.setAttribute('aria-label','Agent details');
+}
+function contextRemaining(agent){
+ const used=agent.ctx_used;
+ return agent.running&&OrreryMobileIdentity.roster()&&Number.isFinite(used)&&used>=0&&used<=100
+  ? Math.round(100-used) : null;
+}
+function contextMeter(agent){
+ const remaining=contextRemaining(agent);
+ if(remaining===null)return null;
+ const meter=node('span','agent-context-meter');
+ meter.setAttribute('role','meter');
+ meter.setAttribute('aria-label','Context remaining');
+ meter.setAttribute('aria-valuenow',remaining);
+ meter.title='Context remaining: '+remaining+'%';
+ const fill=node('span');
+ fill.style.width=remaining+'%';
+ if(remaining<20)meter.classList.add('is-low');
+ else if(remaining<50)meter.classList.add('is-warm');
+ meter.append(fill);
+ return meter;
+}
+window.OrreryMobileProfile={forName:readerProfile,paintPermissions,paintRuntime,contextMeter,contextRemaining,
+ harness:value=>HARNESS_LABELS[value]||'',browser:value=>BROWSER_LABELS[value]||'',
+ agent:name=>{const rows=(snapshot?.agents||[]).filter(a=>a.name===name);return rows.length===1?rows[0]:null;},
+ refreshPermissions:poll,face(name,model){const e=face(readerProfile(name,model)||{name},1);e.setAttribute('aria-hidden','true');return e;}};
+function person(name){const a=snapshot.agents.find(x=>x.name===name)||{name,provider:'',model:'',locality:null};const e=node('div','person');e.append(face(a),node('span','name',name));return e;}
+function syncView(){
+ const graphPanel=$('#graph-panel'),wasHidden=graphPanel.hidden;
+ const split=tabletView.matches,showGraph=split||readingView==='graph';
+ tabletLayout=split;
+ const activity=$('#activity'),controls=$('.activity-head'),controlsParent=split?$('.sidebar-head'):activity;
+ $('#mobile-main').dataset.mobileView=readingView;
+ activity.hidden=!split&&readingView==='graph';
+ if(controls.parentElement!==controlsParent){
+  const focus=document.activeElement;
+  if(split)controlsParent.append(controls);
+  else controlsParent.prepend(controls);
+  if(controls.contains(focus)&&!activity.hidden)focus.focus({preventScroll:true});
+ }
+ graphPanel.hidden=!showGraph;
+ $('[data-view="activity"]').hidden=split||readingView==='activity';
+ $('[data-view="graph"]').hidden=split||readingView==='graph';
+ if(!showGraph){
+  graphFullscreen?.exit();
+  setGraphSearch(false);
+  if(!$('#settings').hidden)settings(false);
+  closeGraphMenus();
+  network.pause();
+ }else if(wasHidden){
+  network.applyView();network.hot=Math.max(network.hot,120);network.run();
+ }
+}
+function showView(view){
+ clearDetail();clearPair();
+ readingView=view;syncView();
+}
+function setGraphSearch(open){
+ const search=$('#graph-search'),toggle=$('#graph-search-toggle');
+ search.hidden=!open;toggle.setAttribute('aria-expanded',String(open));
+ if(open)$('#agent-search').focus({preventScroll:true});
+}
+const stateIcons={work:'working',wait:'waiting',ask:'review',question:'review',finished:'finished',gone:'stopped',retired:'retired',idle:'idle'};
+
+function renderActivity(){
+ if(!snapshot)return;
+ const mail=mailPage?.events||snapshot.timeline.mail;
+ const events=[...mail.map(x=>({...x,type:'mail',sort:x.event_at})),...(mailPage?[]:snapshot.timeline.states).map(x=>({...x,type:'state',sort:x.observed_at}))].sort((a,b)=>b.sort-a.sort);
+ const container=$('#events');container.replaceChildren();
+ const messages={work:'Started working',wait:'Now waiting',ask:'Awaiting review',question:'Needs an answer',finished:'Finished',gone:'Stopped',retired:'Retired',idle:'Idle'};
+ let previousMailMinute=null;
+ for(const e of events){
+  if(kind!=='all'&&e.type!==kind)continue;
+  if(agentFilter&&![e.source,e.target,e.name].includes(agentFilter))continue;
+  const article=node('article','event'+(e.to==='ask'||e.to==='question'?' review':''));
+  const stamp=node('time','',time(e.sort));
+  stamp.title=e.type==='state'?'Observed at '+stamp.textContent:stamp.textContent;
+  if(e.type==='mail'){
+   const minute=Number.isFinite(e.sort)?Math.floor(e.sort/60):null;
+   stamp.classList.toggle('repeat-minute',minute!==null&&minute===previousMailMinute);
+   previousMailMinute=minute;
+   article.appendChild(mailButton(e,mailPage?.window||snapshot.window,stamp));
+  }else{
+   previousMailMinute=null;
+   article.appendChild(stamp);
+   const row=node('div','status-line'+(e.to==='ask'||e.to==='question'?' review':''));
+   markRef(row,e);
+   const status=messages[e.to]||'Status changed',who=snapshot.agents.find(a=>a.name===e.name)||{name:e.name};
+   const state=node('span','event-state');state.title=status;
+   state.append(icon(stateIcons[e.to]||'info'),node('span','sr-only',status));
+   row.append(face(who),node('span','name',e.name),state);article.appendChild(row);
+  }
+  container.appendChild(article);
+ }
+ if(!container.children.length)container.appendChild(node('p','empty',snapshot.sources.mail.status==='unavailable'?'Mail observations unavailable':'No matching events observed'));
+ const notes=['Mail shows to/cc recipient events. Status changes were observed after this reader started.'];
+ if(snapshot.timeline.events_truncated||mailPage)notes.push('Up to 200 Mail recipient events per page. Older/Newer replaces this page.');
+ if(snapshot.timeline.edges_truncated)notes.push('Graph is limited to 10,000 Mail links; period counts are incomplete.');
+ else if(snapshot.timeline.events_truncated)notes.push('Graph counts cover the full selected period.');
+ if(snapshot.timeline.states_truncated)notes.push('Only the latest 200 observed status changes are retained.');
+ if(snapshot.sources.mail.status==='stale')notes.push('Mail observations are stale.');
+ $('#timeline-note').textContent=notes.join(' ');
+ $('#mail-older').disabled=!(mailPage?mailPage.next_cursor:snapshot.timeline.next_cursor)||!!mailController;
+ $('#mail-newer').disabled=mailPosition===0||!!mailController;
+ $('#mail-page-label').textContent=mailPage?'Older Mail · Status stays on latest page':'Latest Mail';
+ const cache=snapshot.mail_cache;
+ const cacheNote=$('#mail-cache-note');
+ cacheNote.hidden=!cache;
+ cacheNote.textContent=cache?'Mac 24h cache: '+cache.status+' · '+cache.messages+' messages. Cache coverage does not limit older message viewing.':'';
+ $('#agent-filter').hidden=!agentFilter;$('#agent-filter').textContent=agentFilter+' ×';
+}
+function showNotices(notices,data,label){
+ lastNotices=notices;
+
+ const sources=data?.sources,unknown=data?.period?.activity_unknown;
+ if(!label){
+  if(sources&&[sources.agents,sources.graph].some(s=>s.status==='unavailable'))label='Unavailable';
+  else if(sources?.mail.status==='unavailable')label='Mail unavailable';
+  else if(sources&&Object.values(sources).some(s=>s.status==='stale'))label='Stale';
+  else if(unknown)label=unknown+(data.period.seconds===null?' unknown':' excluded');
+  else label='Observation notes';
+ }
+ for(const [id,name] of [['observation-notice','Graph'],['activity-notes','Activity']]){
+  const notice=$('#'+id),summary=notice.querySelector('summary');
+  summary.title=name+' details'+(notices.length?': '+label:'');
+  summary.setAttribute('aria-label',summary.title);
+  notice.classList.toggle('has-warning',Boolean(notices.length));
+ }
+ const healthLabel=$('#health-label'),warning=notices.length?label:'';
+ if(healthLabel.textContent!==warning)healthLabel.textContent=warning;
+ for(const id of ['health','activity-health']){
+  const health=$('#'+id);
+  health.textContent=notices.join(' ');
+  health.hidden=!notices.length;
+ }
+ $('#snapshot-period-note').textContent=data?.period?'Snapshot period: '+duration(data.period.seconds)+'.':'No snapshot has been observed yet.';
+}
+const attentionReasons={ask:'Awaiting review',question:'Needs an answer'};
+const needsReview=a=>Object.hasOwn(attentionReasons,a.act_state);
+const statusAgentMenus=[...document.querySelectorAll('[data-agent-status]')].map(details=>{
+ const state=details.dataset.agentStatus;
+ return {
+  details, trigger:details.querySelector('summary'), menu:details.querySelector('.graph-status-agents'),
+  count:details.querySelector('b'), state, signature:'',
+  label:state==='work'?'Working':'Waiting',
+ };
+});
+const graphStatusMenu=$('#graph-panel .graph-status'), observationMenu=$('#observation-notice');
+const graphMenus=[...statusAgentMenus.map(group=>group.details),observationMenu];
+function closeGraphMenus(keep=null){
+ for(const details of graphMenus)if(details!==keep&&details.open)details.open=false;
+}
+for(const details of graphMenus)details.addEventListener('toggle',()=>{
+ if(details.open)closeGraphMenus(details);
+});
+document.addEventListener('pointerdown',event=>{
+ if(!graphStatusMenu.contains(event.target))closeGraphMenus();
+});
+graphStatusMenu.addEventListener('keydown',event=>{
+ if(event.key!=='Escape')return;
+ const open=graphMenus.find(details=>details.open);
+ if(open){event.preventDefault();closeGraphMenus();open.querySelector('summary').focus({preventScroll:true});}
+});
+new ResizeObserver(()=>{
+ const net=$('#net').getBoundingClientRect(),position=graphStatusMenu.getBoundingClientRect();
+ graphStatusMenu.style.setProperty('--graph-agent-list-width',Math.max(0,net.right-position.left-10)+'px');
+ graphStatusMenu.style.setProperty('--graph-agent-list-height',Math.max(0,net.bottom-position.bottom-10)+'px');
+}).observe($('#net'));
+
+function renderGraphCounts(data,observed,fresh){
+ const summary=$('#summary'), labels=[];
+ const running=observed?data.agents.filter(a=>a.running):[];
+ for(const group of statusAgentMenus){
+  const {state,label}=group;
+  const active=running.filter(a=>a.act_state===state);
+  const attention=state==='work'?running.filter(needsReview):[];
+  const agents=[...attention,...active];
+  const labelWithCount=label+': '+active.length;
+  const note=attention.length?', need attention: '+attention.length:'';
+  labels.push(labelWithCount+note);
+  group.count.textContent=observed?String(active.length):'–';
+  group.details.classList.toggle('has-attention',attention.length>0);
+  group.trigger.title=label+': '+(observed?(fresh?'':'last known ')+active.length+note:'unavailable');
+  group.trigger.setAttribute('aria-label',group.trigger.title);
+  const signature=JSON.stringify([observed,agents.map(a=>[a.name,a.provider,a.model,a.locality,a.act_state,contextRemaining(a)])]);
+  if(group.signature===signature)continue;
+  group.signature=signature;
+  const focus=group.menu.contains(document.activeElement)?document.activeElement.dataset.name:'';
+  group.menu.replaceChildren();
+  for(const a of agents){
+   const button=node('button','graph-status-agent');button.type='button';button.dataset.name=a.name;
+   const portrait=face(a);portrait.setAttribute('aria-hidden','true');
+   button.append(portrait,node('span','graph-status-name',a.name));
+   const meter=contextMeter(a);
+   if(meter){
+    button.setAttribute('aria-description',meter.title);
+    button.append(meter);
+   }
+   if(needsReview(a)){
+    button.title=attentionReasons[a.act_state];
+    button.setAttribute('aria-label',a.name+' · '+button.title);
+    const flag=node('span','graph-status-flag '+a.act_state,a.act_state==='ask'?'!':'?');
+    flag.setAttribute('aria-hidden','true');
+    button.append(flag);
+   }
+   button.onclick=()=>{closeGraphMenus();group.trigger.focus({preventScroll:true});openGraphAgent(a.name,group.trigger);};
+   group.menu.append(button);
+  }
+  if(!agents.length)group.menu.append(node('p','',observed?'No '+label.toLowerCase()+' agents':'Agent observations unavailable'));
+  if(focus)(Array.from(group.menu.children).find(item=>item.dataset.name===focus)||group.trigger).focus({preventScroll:true});
+ }
+ const label=observed?(fresh?'':'Last known: ')+labels.join(', '):'Agent counts unavailable';
+ const status=$('#graph-count-label');
+ if(status.textContent!==label)status.textContent=label;
+ summary.classList.toggle('is-stale',observed&&!fresh);
+}
+function render(data){
+ if(snapshot?.timeline.scope&&snapshot.timeline.scope!==data.timeline.scope){clearDetail();clearPair();resetMail();}
+ snapshot=data;receivedAt=performance.now();
+ window.OrreryMobileTerminal?.restore?.();
+ window.OrreryMobileTerminal?.refreshAgent?.();
+ // The displayed roster is the projection's graph.nodes + agents union.
+ // Mail success cannot establish an empty roster or agent status counts.
+ const rosterSources=[data.sources.agents,data.sources.graph],mail=data.sources.mail;
+ const rosterObserved=rosterSources.some(s=>s.observed_at!==null&&s.status!=='unavailable');
+ const rosterFresh=rosterSources.every(s=>s.status==='available');
+ renderGraphCounts(data,rosterObserved,rosterFresh);
+ $('#observed').textContent='Observed '+time(data.observed_at);
+ const notices=[];
+ if(!rosterObserved)notices.push('Agent observations unavailable.');
+ else if(!rosterFresh)notices.push('Agent observations are stale or incomplete. Counts are last known.');
+ if(mail.status==='unavailable')notices.push('Mail observations unavailable.');
+ else if(mail.status==='stale')notices.push('Mail observations are stale.');
+ else if(!rosterObserved)notices.push('Mail metadata is available.');
+ if(data.timeline.edges_truncated)notices.push('Graph is limited to 10,000 Mail links. Period counts are incomplete.');
+ else if(data.graph.degraded)notices.push('Some graph metadata could not be read.');
+ if(rosterObserved&&data.graph.unrepresented_edges)notices.push('Some Mail endpoints are outside the current roster.');
+ if(data.period?.activity_unknown){const n=data.period.activity_unknown;notices.push(n+(n===1?' agent has an unknown activity time':' agents have unknown activity times')+(data.period.seconds===null?'.':n===1?' and is excluded from this period.':' and are excluded from this period.'));}
+ showNotices(notices,data);
+ const attention=$('#attention');attention.replaceChildren();
+ const needs=data.agents.filter(a=>needsReview(a)||a.state==='unknown');
+ const attentionCount=$('#attention-count');
+ attentionCount.querySelector('b').textContent=rosterObserved?String(needs.length):'–';
+ attentionCount.title=rosterObserved?'Needs attention: '+(rosterFresh?'':'last known ')+needs.length:'Attention count unavailable';
+ attentionCount.querySelector('.sr-only').textContent=attentionCount.title;
+ for(const a of needs.slice(0,3)){
+  const review=needsReview(a);
+  const row=node('button','attention-row '+(review?'review':'unknown'));row.type='button';
+  markRef(row,a);
+  const reason=review?attentionReasons[a.act_state]:a.last_active?'Unknown · last active '+time(a.last_active):'Observation unavailable';
+  row.title=reason;row.setAttribute('aria-label',a.name+' · '+reason);
+  const status=node('span','attention-status');status.append(icon(review?'review':'unknown'));
+  row.append(face(a),node('span','name',a.name),status);
+  row.onclick=()=>{
+   agentFilter=a.name;kind='all';syncFilters();showView('activity');renderActivity();
+   $('#activity').scrollTop=0;$('#agent-filter').focus({preventScroll:true});
+  };
+  attention.append(row);
+ }
+ if(needs.length>3){
+  const more=node('span','attention-more','+'+(needs.length-3));
+  more.title=(needs.length-3)+' more agents need attention';
+  attention.append(more);
+ }
+ renderActivity();network.update(data);
+ window.OrreryMobileWorkspace?.refresh();
+ window.OrreryMobileConversation?.refreshProfiles?.();
+ window.OrreryMobileConversation?.refreshActivity?.();
+ for(const box of document.querySelectorAll('.reader-permissions[data-agent]'))paintPermissions(box);
+ for(const box of document.querySelectorAll('.reader-summary[data-agent]'))paintRuntime(box);
+ $('#snapshot-note').textContent='Snapshot observed '+time(data.observed_at)+'. Graph arcs show agent context remaining.';
+}
+function syncFilters(){
+ document.querySelectorAll('[data-kind]').forEach(b=>{
+  const selected=b.dataset.kind===kind;
+  b.classList.toggle('active',selected);b.setAttribute('aria-pressed',String(selected));
+ });
+}
+function markStale(message){
+ if(snapshot){
+  const elapsed=(performance.now()-receivedAt)/1000;
+  const retained=structuredClone(snapshot);
+  for(const source of Object.values(retained.sources)){
+   if(source.status!=='unavailable')source.status='stale';
+   if(source.age_seconds!==null)source.age_seconds+=elapsed;
+  }
+  // The relay keeps measurement times private, so a retained snapshot cannot
+  // establish whether its decode readings are still fresh.
+  for(const agent of retained.agents){
+   delete agent.decode_tps;
+   delete agent.decode_avg_tps;
+   delete agent.decode_active;
+   delete agent.decode_estimated;
+  }
+  render(retained);
+ }
+ showNotices([message,...(snapshot?lastNotices:[])],snapshot,message.includes('unavailable')?'Unavailable':'Stale');
+}
+async function poll(){
+ if(document.hidden)return;
+ if(active){pending=true;return;}
+ const controller=new AbortController(),windowAtStart=desiredWindow;active=controller;
+ const timeout=setTimeout(()=>controller.abort(),8000);
+ try{
+  const response=await fetch('/view/snapshot?window='+windowAtStart,{signal:controller.signal,cache:'no-store',credentials:'same-origin',referrerPolicy:'no-referrer'});
+  const data=await response.json();
+  if(windowAtStart!==desiredWindow){pending=true;return;}
+  if(data.schema!==1)throw Error('unavailable');
+  render(data);
+ }catch(_){
+  if(windowAtStart===desiredWindow)markStale('Observations unavailable. The last snapshot is retained.');
+ }finally{
+  clearTimeout(timeout);active=null;clearTimeout(timer);
+  if(!document.hidden){const soon=pending;pending=false;timer=setTimeout(poll,soon?0:10000);}
+ }
+}
+tabletView.addEventListener('change',syncView);
+window.addEventListener('resize',()=>{if(tabletView.matches!==tabletLayout)syncView();});
+document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{
+ showView(b.dataset.view);
+ $('[data-view]:not([hidden])')?.focus({preventScroll:true});
+});
+$('#graph-search-toggle').onclick=()=>setGraphSearch($('#graph-search').hidden);
+$('#graph-search').addEventListener('keydown',event=>{
+ if(event.key==='Escape'){
+  setGraphSearch(false);$('#graph-search-toggle').focus({preventScroll:true});
+ }
+});
+document.querySelectorAll('[data-kind]').forEach(b=>b.onclick=()=>{kind=b.dataset.kind;syncFilters();renderActivity();});
+$('#agent-filter').onclick=()=>{agentFilter='';renderActivity();};
+let previousFocus=null;
+function settings(open){
+ $('#settings').hidden=!open;$('#settings').setAttribute('aria-hidden',String(!open));$('#settings-btn').setAttribute('aria-expanded',String(open));
+ if(open){previousFocus=document.activeElement;$('#settings-close').focus();}else previousFocus?.focus();
+}
+$('#settings-btn').onclick=()=>settings($('#settings').hidden);$('#settings-close').onclick=()=>settings(false);
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#settings').hidden)settings(false);});
+let periodTimer=0;
+const range=$('#time-window');
+const periodSheet=$('#period-sheet'),periodButtons=[...document.querySelectorAll('[data-period]')];
+let periodFocus=null;
+function openPeriod(){
+ if(!$('#settings').hidden)settings(false);
+ periodFocus=document.activeElement;
+ periodSheet.showModal();document.documentElement.classList.add('period-open');
+ periodButtons.forEach(b=>b.setAttribute('aria-expanded','true'));
+ (range.disabled?$('#period-close'):range).focus({preventScroll:true});
+}
+periodButtons.forEach(b=>b.onclick=openPeriod);
+$('#period-close').onclick=()=>periodSheet.close();
+periodSheet.addEventListener('keydown',e=>{
+ if(e.key!=='Tab')return;
+ const stops=[...periodSheet.querySelectorAll('button,input')].filter(x=>!x.disabled),first=stops[0],last=stops[stops.length-1];
+ if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}
+ else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
+});
+periodSheet.addEventListener('click',e=>{
+ const r=periodSheet.getBoundingClientRect();
+ if(e.target===periodSheet&&(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom))periodSheet.close();
+});
+periodSheet.addEventListener('close',()=>{
+ document.documentElement.classList.remove('period-open');
+ periodButtons.forEach(b=>b.setAttribute('aria-expanded','false'));
+ if(periodFocus?.isConnected)periodFocus.focus({preventScroll:true});
+});
+function periodLabel(text){
+ $('#period-label').textContent=text;
+ periodButtons.forEach(b=>{
+  b.querySelector('span').textContent=text==='All history'?'∞':text.replace('Last ','').replace(' min','m');
+  const label='Change time range: '+text;
+  b.title=label+'. Applies to Graph and Activity.';b.setAttribute('aria-label',label);
+ });
+}
+range.value=Math.round(Math.log(1440/15)/Math.log(43200/15)*1000);
+range.setAttribute('aria-valuetext',duration(86400));
+window.OrrerySpawnControls?.mountScrubber(range, {
+ stops:[0,Number(range.value),1000],
+ stopLabels:['15 min','24h','30 days'],
+ formatValue:value=>duration(minutesAt(value)*60),
+});
+function choosePeriod(all){
+ clearDetail();clearPair();resetMail();
+ const minutes=minutesAt(Number(range.value));
+ const nextWindow=all?'all':minutes===1440?'day':'m'+minutes;
+ if(nextWindow!==desiredWindow)network.comets.pause();
+ desiredWindow=nextWindow;
+ range.disabled=all;$('#all-history').setAttribute('aria-pressed',String(all));
+ periodLabel(duration(all?null:minutes*60));
+ range.setAttribute('aria-valuetext',duration(minutes*60));
+ clearTimeout(periodTimer);clearTimeout(timer);
+ periodTimer=setTimeout(poll,200);
+}
+range.oninput=()=>choosePeriod(false);
+$('#all-history').onclick=()=>choosePeriod(desiredWindow!=='all');
+document.addEventListener('visibilitychange',()=>{
+ clearTimeout(timer);if(document.hidden){clearDetail();clearPair();cancelMail();active?.abort();network.pause();}else{poll();network.run();}
+});
+window.addEventListener('pagehide',()=>{clearDetail();clearPair();cancelMail();active?.abort();network.pause();});
+
+function mailButton(event,period,stamp=null){
+ const route=node('button','mail-route'+(stamp?' activity-mail':''));route.type='button';route.dataset.event=event.key;
+ const from=person(event.source),to=person(event.target),recipient=event.kind==='cc'?'Cc':'To';
+ to.classList.add('route-to');
+ if(stamp){
+  route.title=event.source+' → '+event.target+' · '+recipient;
+  route.setAttribute('aria-label','Read Mail from '+event.source+' · '+recipient+' '+event.target+' · '+stamp.textContent);
+  const forward=icon('forward');forward.classList.add('mail-forward');
+  from.append(forward);to.prepend(icon('recipient'));
+  route.append(from,stamp,to,icon('mail'));
+ }else{
+  route.append(from,to,node('span','route-kind',recipient+' recipient'),node('span','open-message','Read message ›'));
+ }
+ route.onclick=()=>openMessage(event,period);return route;
+}
+function clearDetail(close=true){
+ document.querySelector('.terminal-mail-people')?.remove();
+ detailGeneration++;detailController?.abort();detailController=null;
+ for(const id of ['message-route','message-status','message-subject','message-body'])$('#'+id).textContent='';
+ $('#message-title').textContent='Message';
+ if(close&&$('#message-sheet').open)$('#message-sheet').close();
+}
+async function openMessage(event,period){
+ clearDetail(false);const generation=detailGeneration,controller=new AbortController();detailController=controller;
+ const sheet=$('#message-sheet');if(!sheet.open)sheet.showModal();
+ $('#message-route').textContent=event.source+' → '+event.target+' · '+time(event.event_at)+' · '+event.kind;
+ globalThis.OrreryMobileTerminal?.mail(event);
+ $('#message-status').textContent='Loading one message…';
+ const timeout=setTimeout(()=>controller.abort(),8000);
+ try{
+  const response=await fetch('/view/message?'+new URLSearchParams({window:period,event:event.key}),{signal:controller.signal,cache:'no-store',credentials:'same-origin',referrerPolicy:'no-referrer'});
+  const data=await response.json();
+  if(generation!==detailGeneration||document.hidden||!sheet.open)return;
+  if(!response.ok||!data.event||['key','source','target','kind','event_at'].some(k=>data.event[k]!==event[k])||typeof data.subject!=='string'||typeof data.body!=='string')throw Error('unavailable');
+  $('#message-title').textContent='Message';$('#message-subject').textContent=data.subject||'(No subject)';
+  const body=$('#message-body'),markdown=window.OrreryConversationMarkdown;
+  if(markdown)markdown.renderDocument(data.body,body,{codeControls:true});
+  else body.textContent=data.body;
+  $('#message-status').textContent=[data.subject_truncated?'Subject shortened to 512 characters.':'',data.body_truncated?'Body shortened to 64 KiB.':'','Read only · no read receipt or acknowledgement sent.'].filter(Boolean).join(' ');
+ }catch(_){if(generation===detailGeneration&&sheet.open){$('#message-title').textContent='Message unavailable';$('#message-status').textContent='This event expired, changed or could not be read. Close and refresh its metadata.';}}
+ finally{clearTimeout(timeout);if(generation===detailGeneration)detailController=null;}
+}
+$('#message-close').onclick=()=>clearDetail();
+$('#message-sheet').addEventListener('close',()=>{if(!$('#message-sheet').open)clearDetail(false);});
+function cancelMail(){mailGeneration++;mailController?.abort();mailController=null;}
+function resetMail(){cancelMail();mailPage=null;mailPositions=[null];mailPosition=0;$('#mail-page-error').textContent='';}
+async function mailMove(older){
+ if(!snapshot)return;
+ clearDetail();cancelMail();
+ const positions=mailPositions.slice();let position=mailPosition;
+ if(older){const next=mailPage?mailPage.next_cursor:snapshot.timeline.next_cursor;if(!next)return;positions.splice(position+1);positions.push(next);position++;if(positions.length>20){positions.shift();position--;}}
+ else{if(!position)return;position--;}
+ const cursor=positions[position];
+ if(cursor===null){mailPage=null;mailPosition=position;mailPositions=positions;renderActivity();$('#activity').scrollIntoView({block:'start',behavior:'instant'});return;}
+ const generation=mailGeneration,window=snapshot.window,controller=new AbortController();mailController=controller;renderActivity();
+ const timeout=setTimeout(()=>controller.abort(),8000);
+ try{
+  const response=await fetch('/view/mail?'+new URLSearchParams({window,cursor}),{signal:controller.signal,cache:'no-store',credentials:'same-origin'});const data=await response.json();
+  if(generation!==mailGeneration||document.hidden)return;
+  if(!response.ok||data.window!==window||!Array.isArray(data.events))throw Error('page unavailable');
+  mailPage=data;mailPositions=positions;mailPosition=position;$('#mail-page-error').textContent='';renderActivity();$('#activity').scrollIntoView({block:'start',behavior:'instant'});
+ }catch(_){if(generation===mailGeneration)$('#mail-page-error').textContent='Mail page unavailable or expired. Your current page is retained.';}
+ finally{clearTimeout(timeout);if(generation===mailGeneration){mailController=null;renderActivity();}}
+}
+$('#mail-older').onclick=()=>mailMove(true);$('#mail-newer').onclick=()=>mailMove(false);
+function clearPair(close=true){
+ pairGeneration++;pairController?.abort();pairController=null;pair=null;
+ $('#pair-events').replaceChildren();$('#pair-status').textContent='';
+ if(close&&$('#pair-sheet').open)$('#pair-sheet').close();
+}
+function openPair(a,b){
+ if(!snapshot)return;
+ clearDetail();clearPair(false);
+ pair={a,b,direction:'both',window:snapshot.window,positions:[null],position:0,data:null};
+ $('#pair-title').textContent=a+' ↔ '+b;$('#pair-period').textContent=duration(snapshot.period.seconds)+' · To/Cc recipient events';
+ const buttons=[...$('#pair-directions').querySelectorAll('button')];
+ buttons[1].textContent=a+' → '+b;buttons[2].textContent=b+' → '+a;buttons[1].hidden=buttons[2].hidden=a===b;
+ if(!$('#pair-sheet').open)$('#pair-sheet').showModal();
+ pairLoad();
+}
+async function pairLoad(move=0){
+ if(!pair)return;clearDetail();pairGeneration++;pairController?.abort();
+ const generation=pairGeneration,context=pair,positions=context.positions.slice();let position=context.position;
+ if(move>0){if(!context.data?.next_cursor)return;positions.splice(position+1);positions.push(context.data.next_cursor);position++;if(positions.length>20){positions.shift();position--;}}
+ else if(move<0){if(!position)return;position--;}
+ const controller=new AbortController();pairController=controller;$('#pair-status').textContent='Loading metadata…';
+ $('#pair-newer').disabled=$('#pair-older').disabled=true;
+ for(const button of $('#pair-directions').querySelectorAll('button'))button.setAttribute('aria-pressed',String(button.dataset.direction===context.direction));
+ const query=new URLSearchParams({window:context.window,a:context.a,b:context.b,direction:context.direction});
+ if(positions[position])query.set('cursor',positions[position]);
+ const timeout=setTimeout(()=>controller.abort(),8000);
+ try{
+  const response=await fetch('/view/mail?'+query,{signal:controller.signal,cache:'no-store',credentials:'same-origin'});const data=await response.json();
+  if(generation!==pairGeneration||pair!==context||document.hidden)return;
+  if(!response.ok||data.window!==context.window||data.direction!==context.direction||!Array.isArray(data.events))throw Error('unavailable');
+  context.data=data;context.positions=positions;context.position=position;$('#pair-sheet').scrollTop=0;
+  const container=$('#pair-events');container.replaceChildren();
+  for(const event of data.events){const article=node('article','event');article.append(node('time','',time(event.event_at)),mailButton(event,context.window));container.appendChild(article);}
+  $('#pair-status').textContent=data.events.length?(data.next_cursor?'Up to 200 events. More metadata is available.':'End of matching Mail metadata.'):'No matching Mail events observed.';
+ }catch(_){if(generation===pairGeneration)$('#pair-status').textContent='Pair metadata unavailable or expired. Previous matching page is retained if present.';}
+ finally{clearTimeout(timeout);if(generation===pairGeneration){pairController=null;$('#pair-newer').disabled=!context.position;$('#pair-older').disabled=!context.data?.next_cursor;$('#pair-page-label').textContent=context.position?'Older Mail':'Latest matching Mail';}}
+}
+$('#pair-close').onclick=()=>{clearDetail();clearPair();};
+$('#pair-sheet').addEventListener('close',()=>{if(!$('#pair-sheet').open){clearDetail();clearPair(false);}});
+$('#pair-directions').querySelectorAll('button').forEach(button=>button.onclick=()=>{
+ if(!pair||pair.direction===button.dataset.direction)return;clearDetail();pair.direction=button.dataset.direction;pair.positions=[null];pair.position=0;pair.data=null;$('#pair-events').replaceChildren();pairLoad();
+});
+$('#pair-newer').onclick=()=>pairLoad(-1);$('#pair-older').onclick=()=>pairLoad(1);
+// Browser clocks can differ from the host; age advances from the reported
+// observation age plus local elapsed time, not by pretending clocks agree.
+setInterval(()=>{
+ if(!snapshot||document.hidden)return;
+ const elapsed=(performance.now()-receivedAt)/1000;
+ if(Object.values(snapshot.sources).some(s=>s.age_seconds!==null&&s.age_seconds+elapsed>30)){
+  markStale('Observations are stale. Showing the last snapshot.');
+ }
+},5000);
+// Fullscreen the body, not the SVG/panel: modal sheets must remain descendants
+// of the native fullscreen element. Unsupported/rejected API uses CSS only.
+function initGraphFullscreen(){
+ const root=document.documentElement,button=$('#graph-fullscreen');
+ const notice=$('#observation-notice');
+ const buttonIcon=button.querySelector('use');
+ function setExpanded(expanded){
+  const label=expanded?'Close expanded graph':'Expand graph';
+  button.title=label;button.setAttribute('aria-label',label);button.setAttribute('aria-expanded',String(expanded));
+  buttonIcon.setAttribute('href',expanded?'#icon-collapse':'#icon-expand');
+ }
+ let active=false,nativeOwned=false,generation=0,sequence=0,entry=0,scroll=null;
+ let oldRestoration=null,size=network.dimensions();
+ const ownHistory=()=>entry&&history.state?.orreryGraphFullscreen===entry;
+ const closeTop=()=>{
+  const dialogs=[...document.querySelectorAll('dialog[open]')],top=dialogs.at(-1);
+  if(top){if(top.id==='terminal-sheet')window.OrreryMobileTerminal.close();else top.close();return true;}
+  if(!$('#settings').hidden){settings(false);return true;}
+  if(graphMenus.some(details=>details.open)){closeGraphMenus();return true;}
+  if(!$('#graph-search').hidden){setGraphSearch(false);$('#graph-search-toggle').focus({preventScroll:true});return true;}
+  return false;
+ };
+ const resize=()=>{
+  if($('#graph-panel').hidden)return;
+  const next=network.dimensions();
+  if(next.w===size.w&&next.h===size.h)return;
+  if(network.userView){
+   const v=network.view,cx=v.vx+size.w/v.k/2,cy=v.vy+size.h/v.k/2;
+   network.view={k:v.k,vx:cx-next.w/v.k/2,vy:cy-next.h/v.k/2};network.applyView();
+  }else network.fit();
+  size=next;
+ };
+ new ResizeObserver(resize).observe(network.net);
+ function exit(pop=true){
+  if(!active)return;
+  const remove=pop&&ownHistory(),restore=scroll,restoration=oldRestoration,g=++generation;active=false;nativeOwned=false;
+  root.classList.remove('graph-fullscreen');delete root.dataset.graphDisplay;
+  notice.open=false;setExpanded(false);
+  const finished=document.fullscreenElement===document.body?document.exitFullscreen().catch(()=>{}):Promise.resolve();
+  if(restoration!==null)history.scrollRestoration=restoration;
+  if(remove)history.back();
+  // Native exit can reset scrolling after the first frame. Restore only once
+  // it has settled, and never let an older exit move a newly expanded graph.
+  finished.then(()=>requestAnimationFrame(()=>requestAnimationFrame(()=>{
+   if(active||g!==generation)return;
+   resize();if(restore)window.scrollTo({left:restore.x,top:restore.y,behavior:'instant'});
+   button.focus({preventScroll:true});
+  })));
+ }
+ function enter(){
+  if(active)return;active=true;nativeOwned=false;const g=++generation;
+  size=network.dimensions();scroll={x:scrollX,y:scrollY};
+  oldRestoration=history.scrollRestoration;entry=++sequence;
+  // Mode only: no agent, target proof, draft, preview or intent in history/URL.
+  history.pushState({orreryGraphFullscreen:entry},'');
+  history.scrollRestoration='manual';
+  root.classList.add('graph-fullscreen');root.dataset.graphDisplay='css';
+  setExpanded(true);
+  requestAnimationFrame(resize);
+  if(document.fullscreenEnabled&&typeof document.body.requestFullscreen==='function'){
+   try{
+    Promise.resolve(document.body.requestFullscreen()).then(()=>{
+     if(!active){if(document.fullscreenElement===document.body)document.exitFullscreen().catch(()=>{});return;}
+     if(g!==generation)return;
+     nativeOwned=document.fullscreenElement===document.body;
+     if(nativeOwned)root.dataset.graphDisplay='native';
+    }).catch(()=>{});
+   }catch(_){} // CSS expansion already works; never change permissions.
+  }
+ }
+ button.onclick=()=>active?exit():enter();
+ window.addEventListener('popstate',()=>{
+  if(!active)return;
+  // Back closes the foreground sheet first, retaining the graph mode entry.
+  if(closeTop()){history.pushState({orreryGraphFullscreen:entry},'');return;}
+  exit(false);
+ });
+ document.addEventListener('keydown',e=>{
+  if(!active||e.key!=='Escape')return;e.preventDefault();e.stopImmediatePropagation();
+  if(!closeTop())exit();
+ },true);
+ document.addEventListener('fullscreenchange',()=>{
+  if(document.fullscreenElement===document.body){if(active){nativeOwned=true;root.dataset.graphDisplay='native';}return;}
+  if(active&&nativeOwned){while(closeTop()){}exit();}
+ });
+ window.addEventListener('pagehide',()=>{if(active){while(closeTop()){}exit(false);}});
+ return {exit};
+}
+graphFullscreen=initGraphFullscreen();
+syncView();
+poll();
+})();
+
+/* Common, opt-in pane terminal. No preview/draft/intent enters storage or URLs.
+   Only the agent, tab and available Mail identity IDs enter this launch's sessionStorage. */
+(()=>{'use strict';
+const pane=window.OrreryMobilePane;
+if(window.location?.pathname==='/reader-pane'&&!pane)return;
+const standaloneViewport=!pane&&window.navigator?.standalone===true&&window.visualViewport;
+const READER_VIEWPORT_MAX_FRAMES=30;
+const q=s=>document.querySelector(s),make=(t,c,txt)=>{const e=document.createElement(t);if(c)e.className=c;if(txt!==undefined)e.textContent=txt;return e;};
+const sheet=q('#terminal-sheet'),contract='orrery-mobile-pane-v1';
+let capability=null,enabled=false,phase='loading',name='',choices=[],choice=null,target=null,text='',output='',preview=null,previewOK=false,message='';
+let selector=null,history=false,tab='terminal',composer=false,backEntry=false,backClosing=false,inputObserver=null;
+let readerWidth=0,readerRestHeight=0;
+let readerViewportFrame=0,readerViewportFramesLeft=0,readerBounds=null;
+const conversation=()=>window.OrreryMobileConversation;
+const readerMotion=window.OrreryReaderSendMotion;
+const sendFeedback=readerMotion?.createSendFeedback();
+const sessionControls=window.OrreryMobileSessionControls?.create(request);
+const busy=()=>['sending','preparing'].includes(phase);
+const canReview=()=>phase==='editing'||phase==='refused';
+const fresh=()=>capability?.api===34;
+const hasPanePicker=()=>!fresh()&&choices.length>1;
+const ref=value=>value&&/^[a-f0-9]{32}$/.test(value.mail_instance_id)&&Number.isSafeInteger(value.mail_agent_id)&&value.mail_agent_id>0?{mail_instance_id:value.mail_instance_id,mail_agent_id:value.mail_agent_id}:null;
+const rowRef=row=>ref({mail_instance_id:row.dataset.mailInstanceId,mail_agent_id:Number(row.dataset.mailAgentId)});
+const sameTarget=value=>!fresh()||!!ref(value)&&!!selector&&value.mail_instance_id===selector.mail_instance_id&&value.mail_agent_id===selector.mail_agent_id;
+let generation=0,previewController=null,operationController=null,pollTimer=0,expiryTimer=0,receiptTimer=0,failures=0,prepared=null,receipt=null,previousFocus=null,afterClose=null;
+let keyBusy='',keyOperation=0,stopBusy=false;
+/* The same roster signal the cockpit uses: a verified, fresh observation of a
+   running turn. A stale snapshot never turns the send button into a stop. */
+function agentWorking(){
+ const a=window.OrreryMobileAgent?.forName(name);
+ return !!a&&a.running===true&&a.state==='work'&&!a.stale;
+}
+let replyReference=null,preparedReference=null;
+const referenceTarget=()=>target?JSON.stringify([name,target.epoch,target.choice,target.revision,selector?.mail_instance_id,selector?.mail_agent_id]):'';
+const referenceCurrent=value=>!value||value.target===referenceTarget()&&value.value.isCurrent();
+const referenceError=()=>replyReference&&!referenceCurrent(replyReference)?'Target or conversation changed. Remove this reference and select again.':'';
+const documentDraft=()=>replyReference?.value.kind==='document';
+function addReference(value,beforeFocus){
+ if(phase!=='editing'||!previewOK||!target||value.agent!==name||!value.isCurrent())return false;
+ const documents=window.OrreryConversationDocument;
+ const quote=value.kind==='document'?documents.formatQuote(value,draftText()):null;
+ if(value.kind==='document'&&!quote){value.onError?.('The file path, heading or reply leaves no room for a quote.');return false;}
+ beforeFocus?.();
+ const {onError,...reference}=value;
+ replyReference={value:quote?{...reference,text:quote.text,shortened:quote.shortened}:reference,target:referenceTarget()};
+ render({restoreFocus:false});window.OrreryReaderReplyMotion?.confirmReference?.(sheet.querySelector('.reader-reference-card'));
+ const field=q('#terminal-text');
+ field?.focus({preventScroll:true});field?.setSelectionRange(field.value.length,field.value.length);
+ return true;
+}
+function refreshReference(){
+ if(replyReference&&phase==='review'&&!referenceCurrent(preparedReference)){cancelIntent();phase='editing';message='';render();return;}
+ q('#terminal-input-error')?.refresh?.();
+ const review=q('#terminal-review');if(review&&replyReference)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;
+}
+const MAX_ATTACHMENTS=10;
+const imageTypes=['image/jpeg','image/png','image/webp'], imageExtensions=['jpg','jpeg','png','webp'];
+const fileLimit=50;
+let attachmentAccess={image:false,file:false},attachmentProbe='',attachmentController=null,attachmentProbeController=null,attachments=[],pendingAttachmentSelection=null;
+let paused=false,checkingView=false,reviewUntil=0,startupReady=false;
+const viewKey='orrery-mobile-view-v1';
+function savedView(){try{const v=JSON.parse(window.sessionStorage.getItem(viewKey));return v&&(Object.keys(v).length===2||Object.keys(v).length===4&&ref(v))&&Object.keys(v).every(k=>['agent','tab','mail_instance_id','mail_agent_id'].includes(k))&&/^[A-Za-z][A-Za-z0-9_-]{0,95}$/.test(v.agent)&&['conversation','terminal'].includes(v.tab)?v:null;}catch(_){return null;}}
+let restoreView=pane?null:savedView();
+function rememberView(){if(pane||!sheet.open||!name)return;const identity=ref(selector);try{window.sessionStorage.setItem(viewKey,JSON.stringify({agent:name,tab,...identity}));}catch(_){}}
+function forgetView(){if(pane)return;try{window.sessionStorage.removeItem(viewKey);}catch(_){}}
+function restoreSavedView(){
+ if(pane||!startupReady||document.hidden||!(enabled||history))return;
+ const notification=/^#notify=([A-Za-z][A-Za-z0-9_-]{0,95})$/.exec(window.location?.hash||'');
+ if(notification){
+  const rows=window.OrreryMobileIdentity?.roster();if(!rows)return;
+  const found=rows.filter(a=>a.name===notification[1]&&!a.retired);
+  if(found.length!==1){const status=q('#graph-reader-status');status.hidden=false;status.textContent='That agent is no longer available.';return;}
+  const identity=ref(found[0]);if(fresh()&&!identity)return;
+  open(found[0].name,identity);return;
+ }
+ if(!restoreView||sheet.open)return;
+ const identity=window.OrreryMobileIdentity?.forName(restoreView.agent);
+ const saved=ref(restoreView);
+ if(saved){
+  // A display name can be reassigned. Never resume another Mail identity.
+  if(!identity)return;
+  if(identity.mail_instance_id!==saved.mail_instance_id||identity.mail_agent_id!==saved.mail_agent_id){restoreView=null;forgetView();return;}
+ }
+ const view=restoreView;restoreView=null;open(view.agent,identity,view.tab);
+}
+const action=(label,cls,fn)=>{const b=make('button','terminal-button '+cls,label);b.type='button';b.onclick=fn;return b;};
+async function request(operation,payload,controller,timeout=8000){
+ const timer=setTimeout(()=>controller.abort(),timeout);
+ try{
+  const response=await fetch('/view/terminal'+(operation?'/'+operation:''),{method:operation?'POST':'GET',
+   headers:operation?{'Content-Type':'application/json'}:{},body:operation?JSON.stringify(payload):undefined,
+   credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});
+  const raw=await response.text();if(new TextEncoder().encode(raw).length>16384)throw Error('unavailable');
+  const value=JSON.parse(raw);
+  if(!response.ok||value.contract!==contract||operation&&value.epoch!==payload.epoch)throw Error((operation==='image'&&/^image_[a-z_]+$/.test(value.error)||operation==='file'&&/^file_[a-z_]+$/.test(value.error))?value.error:'unavailable');
+  return value;
+ }finally{clearTimeout(timer);}
+}
+async function readCapability(controller){
+ const value=await request('',null,controller);
+ if(!((value.api===31&&value.supported==='legacy-managed-pane')||(value.api===34&&value.supported==='fresh-managed-pane'))||
+    value.enabled!==true||value.ack!=='tmux-command-accepted'||typeof value.epoch!=='string'||!value.epoch)throw Error('unavailable');
+ return Object.freeze({...value});
+}
+async function readTargets(controller){
+ if(fresh()&&!selector)throw Error('unavailable');
+ const data=await request('targets',{epoch:capability.epoch,name,...(fresh()?selector:{})},controller);
+ if(!Array.isArray(data.targets)||data.targets.length>128||
+    data.targets.some(t=>t.name!==name||!sameTarget(t)||typeof t.choice!=='string'||typeof t.pane_label!=='string'))throw Error('unavailable');
+ return data;
+}
+function cancelIntent(){
+ preparedReference=null;
+ clearTimeout(receiptTimer);
+ const old=prepared||receipt;prepared=null;receipt=null;reviewUntil=0;clearTimeout(expiryTimer);
+ if(!old||!enabled)return;
+ const controller=new AbortController();
+ // Best effort cancellation never retries commit, and keeps no text or preview.
+ request('cancel',{epoch:old.epoch,intent:old.intent},controller,2000).catch(()=>{});
+}
+function stop(){keyOperation++;keyBusy='';clearTimeout(pollTimer);pollTimer=0;previewController?.abort();previewController=null;operationController?.abort();operationController=null;attachmentController?.abort();attachmentController=null;attachmentProbeController?.abort();attachmentProbeController=null;attachmentAccess={image:false,file:false};attachmentProbe='';pendingAttachmentSelection=null;clearAttachments();paused=false;checkingView=false;generation++;}
+function clear(){keyOperation++;keyBusy='';sessionControls?.close(true);window.OrreryMobilePush?.close();sendFeedback?.reset();replyReference=preparedReference=null;inputObserver?.disconnect();inputObserver=null;readerSwipe=null;composer=false;stop();cancelIntent();conversation()?.unmount();tab='terminal';name='';selector=null;choices=[];choice=null;target=null;text='';output='';preview=null;previewOK=false;message='';phase='loading';failures=0;closeDetailAtRest=null;closeAnyOpenDetail();sheet.replaceChildren();}
+function close(fromBack=false,keepView=false){
+ if(pane&&fromBack!==true){pane.close();return;}
+ if(!keepView){restoreView=null;forgetView();}
+ const remove=backEntry&&window.history.state?.orreryConversation===true,closedName=name,finished=afterClose,restore=previousFocus;
+ backEntry=false;previousFocus=afterClose=null;clear();if(sheet.open)sheet.close();
+ if(!document.hidden&&!keepView&&finished)finished(closedName);
+ else if(!document.hidden&&restore?.isConnected)restore.focus({preventScroll:true});
+ if(remove&&fromBack!==true){backClosing=true;window.history.back();}
+}
+window.addEventListener('popstate',event=>{if(backClosing){backClosing=false;event.stopImmediatePropagation();return;}if(sheet.open&&backEntry){event.stopImmediatePropagation();if(dismissLayer()){window.history.pushState({orreryConversation:true},'');return;}backEntry=false;close(true);}},true);
+function updateEntry(b){
+ const label=history?'History':'Terminal';
+ b.disabled=!(enabled||history);
+ const actionLabel='Open '+label+' for '+b.dataset.terminalName;
+ b.title=b.disabled?'Reader unavailable':actionLabel;
+ b.setAttribute('aria-label',actionLabel);
+ if(b.dataset.entryKind===label)return;
+ b.dataset.entryKind=label;
+ const symbol=history?'history':'terminal';
+ b.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-'+symbol+'"></use></svg>';
+}
+function entry(n,cls='',identity=null){
+ const b=make('button','terminal-entry icon-button '+cls);b.type='button';b.dataset.terminalName=n;
+ updateEntry(b);
+ b.onclick=()=>open(n,identity);return b;
+}
+function entries(){
+ if(pane)return;
+ q('#attention').querySelectorAll(':scope > .attention-row').forEach(row=>{const n=row.dataset.agentName;if(!n)return;const wrap=make('div','terminal-attention');row.replaceWith(wrap);wrap.append(row,entry(n,'',rowRef(row)));});
+ q('#events').querySelectorAll('.status-line').forEach(row=>{const n=row.dataset.agentName;if(n&&!row.querySelector('.terminal-entry'))row.append(entry(n,'',rowRef(row)));});
+ document.querySelectorAll('.terminal-entry:not(#terminal-graph-entry)').forEach(updateEntry);
+ restoreSavedView();
+}
+new MutationObserver(entries).observe(q('#attention'),{childList:true});new MutationObserver(entries).observe(q('#events'),{childList:true});
+function mail(event){
+ q('.terminal-mail-people')?.remove();const people=make('div','terminal-mail-people');
+ for(const [label,n,id]of[['From',event.source,event.source_agent_id],['To',event.target,event.target_agent_id]]){const row=make('div','terminal-mail-person');row.append(make('span','',label+' '+n),entry(n,'',ref({mail_instance_id:event.mail_instance_id,mail_agent_id:id})));people.append(row);}
+ q('#message-route').after(people);
+}
+async function open(n,identity=null,initialTab=null,onClose=null){
+ if(busy()||sheet.open&&phase==='unknown'||!(enabled||history)||document.hidden)return;
+ if(pane&&n!==pane.name){pane.openPeer(n,identity);return;}
+ const opening=!sheet.open;
+ // Keep the entry route while navigating to another agent within this sheet.
+ if(opening){previousFocus=document.activeElement;afterClose=onClose;}
+ clear();name=n;selector=ref(identity);window.scrollTo({top:0,behavior:'instant'});
+ if(opening){readerViewportFramesLeft=READER_VIEWPORT_MAX_FRAMES;sheet.showModal();}
+ // Consume only after the Reader accepts the target, before adding its Back
+ // entry so Back cannot resurrect the same notification link.
+ if(window.location?.hash==='#notify='+n)window.history.replaceState(window.history.state,'',window.location.pathname+window.location.search);
+ if(opening&&history&&!pane){window.history.pushState({orreryConversation:true},'');backEntry=true;}
+ if(history){tab=initialTab==='terminal'&&enabled?'terminal':'conversation';conversation().mount(n);}
+ if(!enabled){phase='history-only';render();return;}
+ if(fresh()&&!selector){phase='unavailable';message='A unique Mail identity is required. Refresh the agent list or open a Mail participant.';render();return;}
+ render();await list();
+}
+async function list(){
+ if(busy()||phase==='unknown')return;
+ stop();cancelIntent();choices=[];choice=null;target=null;text='';output='';preview=null;previewOK=false;phase='loading';message='';render();
+ const g=generation,controller=new AbortController();operationController=controller;
+ try{
+  const next=await readCapability(controller);
+  if(g!==generation||document.hidden||!sheet.open)return;
+  capability=next;
+  const data=await readTargets(controller);
+  if(g!==generation||document.hidden||!sheet.open)return;
+  if(fresh()&&data.targets.length>1)throw Error('unavailable');
+  choices=data.targets;message=data.truncated?'Some panes are omitted. Refresh to see available choices.':'';
+  if(choices.length===1){choose(choices[0]);return;}
+  phase=choices.length?'choose':'unavailable';render();
+ }catch(_){if(g===generation&&sheet.open){phase='unavailable';message='No selectable cockpit pane could be verified. Refresh panes to try again.';render();}}
+ finally{if(g===generation)operationController=null;}
+}
+function switchTab(value){if(busy()||value===tab||!history||!enabled&&value==='terminal')return;tab=value;render();}
+// Tab swipes belong only to reading surfaces; native scroll and selection win.
+let readerSwipe=null;
+function swipeAvailable(){
+ return sheet.open&&history&&enabled&&!composer&&!text&&!attachmentController&&!busy()&&phase!=='review'
+  &&!q('.conversation-preview')&&!window.getSelection?.()?.toString();
+}
+function swipeSurface(target){
+ if(target.closest?.('button,a,input,textarea,select,summary,[role="button"],.reader-receipt'))return null;
+ const surface=target.closest?.('.conversation-list,#terminal-output');
+ if(!surface)return null;
+ for(let node=target;node;node=node.parentElement){
+  const overflow=window.getComputedStyle(node).overflowX;
+  if(node.scrollWidth>node.clientWidth+1&&['auto','scroll'].includes(overflow))return null;
+  if(node===surface)break;
+ }
+ return surface;
+}
+sheet.addEventListener('touchstart',event=>{
+ readerSwipe=null;
+ const touch=event.touches.length===1?event.touches[0]:null;
+ if(!touch||!swipeAvailable()||touch.clientX<=24||touch.clientX>=innerWidth-24)return;
+ const surface=swipeSurface(event.target);if(!surface)return;
+ readerSwipe={id:touch.identifier,x:touch.clientX,y:touch.clientY,dx:0,dy:0,surface,generation,ready:false};
+},{passive:true});
+sheet.addEventListener('touchmove',event=>{
+ const gesture=readerSwipe,touch=event.touches.length===1?event.touches[0]:null;
+ if(!gesture)return;
+ if(!touch||touch.identifier!==gesture.id||!swipeAvailable()||gesture.generation!==generation){readerSwipe=null;return;}
+ gesture.dx=touch.clientX-gesture.x;gesture.dy=touch.clientY-gesture.y;
+ const across=Math.abs(gesture.dx),down=Math.abs(gesture.dy);
+ if(down>12&&down>=across){readerSwipe=null;return;}
+ gesture.ready=across>=64&&across>=down*2;
+ if(gesture.ready)event.preventDefault();
+},{passive:false});
+sheet.addEventListener('touchend',event=>{
+ const gesture=readerSwipe;readerSwipe=null;
+ if(!gesture?.ready||!swipeAvailable()||gesture.generation!==generation||!gesture.surface.isConnected)return;
+ const touch=[...event.changedTouches].find(value=>value.identifier===gesture.id);
+ if(!touch)return;
+ const dx=touch.clientX-gesture.x,dy=touch.clientY-gesture.y;
+ if(Math.abs(dx)<64||Math.abs(dx)<Math.abs(dy)*2)return;
+ event.preventDefault();switchTab(dx<0?'terminal':'conversation');
+},{passive:false});
+sheet.addEventListener('touchcancel',()=>{readerSwipe=null;},{passive:true});
+function terminalText(pre,value){
+ if(!pre._wrapLines){pre.textContent=value;return;}
+ const lines=value.split('\n');
+ pre.replaceChildren(...lines.map((line,index)=>{
+  const node=make('span','terminal-output-line');
+  if(/^[\s─━═┄┅┈┉\-_=+|┌┐└┘├┤┬┴┼╔╗╚╝╠╣╦╩╬]{8,}$/.test(line))node.className+=' terminal-output-rule';
+  else{
+   let indent=0;for(const char of line.match(/^[ \t]*/)[0])indent+=char==='\t'?8-indent%8:1;
+   node.style.setProperty('--terminal-indent',indent+'ch');
+  }
+  node.textContent=line+(index<lines.length-1?'\n':'');return node;
+ }));
+}
+function choose(value){
+ if(busy()||phase==='unknown')return;
+ stop();cancelIntent();choice=value;target=null;text='';output='';preview=null;previewOK=false;phase='editing';message='';failures=0;render();poll();
+}
+function terminalFollowing(pre){
+ const width=pre.clientWidth,height=pre.clientHeight,old=pre._scrollView;
+ // Keyboard/rotation reflow is not a reader scrolling away from the tail.
+ const resized=old&&(old.width!==width||old.height!==height);
+ const atBottom=pre.scrollHeight-height-pre.scrollTop<=2;
+ // A resize can clamp a reader onto the new DOM bottom. Keep that pause
+ // through later scroll events/polls until a downward gesture or away/back.
+ const clamped=atBottom&&Boolean(resized?!old.following:old?.clamped);
+ const following=clamped?false:resized?old.following:atBottom;
+ pre._scrollView={width,height,following,clamped};
+ return following;
+}
+function terminalScrollGesture(pre,down){
+ pre._towardBottom=Boolean(down);
+ if(pre._inputFramePending)return;
+ pre._inputFramePending=true;
+ requestAnimationFrame(()=>{
+  pre._inputFramePending=false;
+  const latest=pre._towardBottom;pre._towardBottom=false;
+  // Several inputs can precede one frame. Only their last direction and
+  // the position after native scrolling may release a resize-clamped reader.
+  if(q('#terminal-output')!==pre||!sheet.open||!latest||pre.scrollHeight-pre.clientHeight-pre.scrollTop>2)return;
+  pre._scrollView=null;refreshOutput();
+ });
+}
+function refreshOutput(){
+ const pre=q('#terminal-output');if(pre){
+  // A preview is a moving tail, so keeping scrollTop alone still moves the
+  // words being read. Hold the displayed tail until the reader reaches bottom.
+  const top=pre.scrollTop,atBottom=terminalFollowing(pre);
+  if(!checkingView&&(atBottom||!previewOK)){
+   if(pre.textContent!==output)terminalText(pre,output);
+   pre._preview=preview;
+   pre.scrollTop=atBottom?pre.scrollHeight:top;
+   if(!previewOK)pre._scrollView=null;
+  }
+ }
+ const shown=pre?pre._preview:null,reading=pre&&pre._scrollView&&!pre._scrollView.following;
+ const pending=previewOK&&shown&&shown.text!==output,delayed=failures>0&&!!preview;
+ const stream=q('.terminal-stream');if(stream)stream.textContent=delayed?'Preview delayed':previewOK?(pending?'New output · paused':reading?'Reading earlier output':'Updating every 3s'):'Waiting for preview';
+ const age=q('.terminal-age');if(age)age.textContent=shown?'Shown '+new Date(shown.observed_at*1000).toLocaleTimeString('en-GB'):'';
+ const limits=shown||preview;
+ const note=q('.terminal-preview-note');if(note)note.textContent=[shown?.truncated?'Tail shortened to fit the snapshot limits.':'',shown?.controls_removed?'Control sequences removed.':'',pending?'Scroll to bottom to show the latest tail. Output between snapshots ('+(limits?.max_lines||120)+' lines / '+((limits?.max_bytes||12288)/1024)+' KiB) may be missing.':''].filter(Boolean).join(' ');
+ const terminalState=q('.reader-terminal-state');if(terminalState)terminalState.textContent=delayed?'Preview delayed':previewOK?(pending?'New output · paused':reading?'Reading earlier output':''):'';
+ const terminalMeta=q('.reader-terminal-meta');if(terminalMeta)terminalMeta.textContent=limits?'Latest '+(limits.max_lines||120)+' lines · up to '+((limits.max_bytes||12288)/1024)+' KiB'+(delayed?'':' · every 3s')+(shown?' · '+age.textContent:''):'Waiting for a verified terminal snapshot.';
+ const dot=q('.reader-state');if(tab==='terminal'&&dot){dot.dataset.state=previewOK&&!delayed?'work':'unknown';dot.title=delayed?'Terminal preview delayed':previewOK?'Terminal updating every 3s':'Waiting for terminal preview';dot.setAttribute('aria-label',dot.title);}
+ const review=q('#terminal-review');if(review)review.disabled=!canReview()||!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;
+ refreshQuestion();
+ const confirm=q('.terminal-confirm');if(confirm)confirm.disabled=!previewOK;
+ refreshReference();
+ refreshAttachmentControls();
+ const status=q('.terminal-message');if(status)status.textContent=message||(!previewOK&&failures&&choice?'Preview unavailable. Reconnecting…':'');
+ // Metadata below the terminal can reflow after following was sampled above.
+ // Account for that layout without treating a later scroll as a resize clamp.
+ if(pre?._scrollView){
+  const view=pre._scrollView,width=pre.clientWidth,height=pre.clientHeight;
+  if(view.width!==width||view.height!==height){
+   if(view.following)pre.scrollTop=pre.scrollHeight;
+   // A shorter footer can clamp paused reading onto the new bottom.
+   const clamped=view.clamped||!view.following&&pre.scrollHeight-height-pre.scrollTop<=2;
+   pre._scrollView={...view,width,height,clamped};
+  }
+ }
+ refreshKeys();
+ q('.reader-input-bar')?.refreshPrimary?.();
+}
+function schedulePoll(reconnect=false){
+ clearTimeout(pollTimer);
+ if(sheet.open&&!document.hidden&&choice)pollTimer=setTimeout(()=>poll(reconnect),3000*2**Math.min(3,Math.max(0,failures-2)));
+}
+async function poll(reconnect=false){
+ if(!sheet.open||document.hidden||!choice||previewController||busy())return;
+ if(reconnect&&attachmentController){schedulePoll(true);return;}
+ const g=generation,controller=new AbortController();previewController=controller;
+ const current=()=>g===generation&&previewController===controller&&sheet.open&&!document.hidden;
+ let c=choice;
+ try{
+  const referenceProof=referenceTarget();
+  if(reconnect){
+   previewOK=false;checkingView=true;refreshOutput();
+   const next=await readCapability(controller);
+   if(!current())return;
+   if(next.api!==capability.api){invalidate('Terminal connection changed. Refresh panes to review input.');return;}
+   capability=next;
+   // A relay restart can retire a choice even when Cockpit's epoch is stable.
+   // A label only locates a candidate. Its full revision must still match.
+   const {targets}=await readTargets(controller);
+   if(!current())return;
+   const candidates=targets.filter(t=>t.pane_label===c.pane_label);
+   if(candidates.length!==1||fresh()&&targets.length!==1){invalidate('Pane changed. Refresh panes and review again.');return;}
+   const hadPicker=hasPanePicker();
+   choices=targets;choice=c=candidates[0];
+   if(hadPicker!==hasPanePicker()){
+    if(history)q('.reader-input-bar')?.refreshDestination();
+    else render();
+   }
+  }
+  const data=await request('preview',{epoch:capability.epoch,choice:c.choice},controller);
+  if(!current())return;
+  if(data.target?.choice!==c.choice||data.target?.name!==name||!sameTarget(data.target)||typeof data.target?.revision!=='string'||typeof data.text!=='string'||new TextEncoder().encode(data.text).length>12288)throw Error('unavailable');
+  if(target&&data.target.revision!==target.revision){invalidate('Pane changed. Refresh panes and review again.');return;}
+  let reviewLost=false;
+  if(reconnect&&phase==='review'){
+   const opened=prepared;
+   let valid=false;
+   // The relay can lose the intent's scope without changing Cockpit's epoch.
+   // Only its read-only status can carry the old review across this recheck.
+   if(opened.epoch===data.epoch){
+    try{
+     const result=await request('status',{epoch:opened.epoch,intent:opened.intent},controller,3000);
+     valid=result.state==='prepared'&&result.intent===opened.intent&&result.target?.choice===opened.target.choice&&
+       result.target?.revision===data.target.revision&&sameTarget(result.target);
+    }catch(_){}
+    if(!current())return;
+   }
+   reviewLost=prepared===opened&&!valid;
+  }
+  target=Object.freeze({...data.target,epoch:data.epoch});preview=data;output=data.text;previewOK=true;checkingView=false;failures=0;
+  if(replyReference?.target===referenceProof)replyReference.target=referenceTarget();
+  if(reviewLost){
+   cancelIntent();phase='editing';message='Terminal reconnected. Review input again.';render();
+  }else if(!['preparing','review','sending','accepted','unknown'].includes(phase))message='';
+  refreshOutput();
+  probeAttachments().then(flushAttachmentSelection);
+ }catch(_){
+  if(!current())return;
+  failures++;
+  // Prepare and commit still verify the exact target on the server.
+  // Keep the last verified pane and draft usable across one missed preview.
+  if(failures>=2){previewOK=false;checkingView=true;}
+  refreshOutput();
+ }finally{
+  if(g===generation&&previewController===controller){previewController=null;schedulePoll(failures>0&&(reconnect||failures>=2));}
+ }
+}
+function invalidate(reason){
+ if(receipt&&['sending','unknown'].includes(phase)){previewOK=false;message='Pane could not be verified. Check receipt before writing again.';refreshOutput();return;}
+ stop();cancelIntent();text='';output='';preview=null;previewOK=false;target=null;phase='changed';message=reason;render();
+}
+function inputError(value){
+ if(/[\r\n]/u.test(value))return 'Line breaks cannot be sent. Use one line.';
+ if(new TextEncoder().encode(value).length>4096)return 'Input exceeds 4096 bytes. Shorten the text or remove an image.';
+ if(/[\p{Cc}\p{Cs}\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value))return 'Unsupported characters. Remove control characters before reviewing.';
+ return '';
+}
+function validText(value){return typeof value==='string'&&value.trim()&&!inputError(value);}
+function clearAttachments(){for(const attachment of attachments)if(attachment.url)URL.revokeObjectURL(attachment.url);attachments=[];}
+const draftText=()=>[text.replace(/[\r\n]+$/u,''),...attachments.map(attachment=>attachment.marker)].filter(Boolean).join(' ');
+const inputText=(draft=draftText(),room=draft)=>{
+ if(!replyReference)return draft;
+ const r=replyReference.value;
+ if(documentDraft()){
+  const quote=window.OrreryConversationDocument.formatQuote(r,room);
+  return quote?quote.prefix+draft:'';
+ }
+ const heading=r.agent+' · '+r.role+(r.ts?' · '+r.ts:'');
+ return 'Reference: '+heading+' | Recorded message: '+r.eventId+' | Quote: '+JSON.stringify(r.text)+' | Reply: '+draft;
+};
+const otherChoice=question=>question?.mode==='other'?0:question?.choices.find(choice=>choice.other)?.id;
+const inputValid=()=>preview?.question
+ ?preview.question.draft_empty&&otherChoice(preview.question)!==undefined&&!attachments.length&&!replyReference&&validText(text)
+ :validText(draftText())&&validText(inputText())&&referenceCurrent(replyReference);
+
+let questionSelection={token:null,choices:new Set()};
+let approvalTell=false;
+function refreshApproval(host,approval){
+ const signature=JSON.stringify([approval.state,approval.token,approval.message,phase]);
+ if(host.dataset.approval===signature)return;
+ delete host.dataset.question;
+ host.dataset.approval=signature;host.classList.add('reader-question-approval');host.replaceChildren();host.hidden=!canReview();
+ if(host.hidden)return;
+ host.append(make('strong','',approval.state==='terminal'?'Approval needs terminal review':'Approval needed'));
+ if(approval.title)host.append(make('p','reader-question-prompt',approval.title));
+ if(approval.reason)host.append(make('p','reader-approval-reason',approval.reason));
+ if(approval.state==='terminal'){
+  const detail=(approval.message||'').replace(/^Approval needs terminal review\s*[—-]?\s*/,'');
+  if(detail)host.append(make('p','reader-approval-message',detail));
+  if(tab!=='terminal'){
+   const open=action('Open terminal','reader-approval-terminal',()=>{if(enabled)switchTab('terminal');});
+   open.disabled=!enabled;host.append(open);
+  }
+  return;
+ }
+ if(approval.body)host.append(make('pre','reader-approval-command',approval.body));
+ const blocked=!!replyReference||attachments.length;
+ if(blocked)host.append(make('p','reader-approval-message','Remove the reference or attachments to answer here.'));
+ const choices=make('div','reader-question-choices');
+ for(const choice of approval.choices){
+  const button=action(choice.label,'reader-question-choice',()=>{approvalTell=Boolean(choice.tell||choice.other);reviewInput(choice.id,true);});
+  button.dataset.choice=choice.id;button.disabled=blocked;choices.append(button);
+ }
+ host.append(choices);
+}
+function refreshQuestion(){
+ const host=q('.reader-question');if(!host)return;
+ if(previewOK&&preview?.approval){refreshApproval(host,preview.approval);return;}
+ host.dataset.approval='';host.classList.remove('reader-question-approval');
+ const question=previewOK?preview?.question:null;
+ if(question?.token!==questionSelection.token){
+  questionSelection={token:question?.token,choices:new Set((question?.choices||[]).filter(item=>item.checked).map(item=>item.id))};
+ }
+ const signature=JSON.stringify([question?.token,phase,[...questionSelection.choices]]);
+ if(host.dataset.question===signature)return;
+ host.dataset.question=signature;host.replaceChildren();host.hidden=!question||!canReview();
+ if(host.hidden)return;
+ host.append(make('strong','','Waiting for your answer'),make('p','reader-question-prompt',question.body));
+ if(question.mode==='other'){
+  host.append(make('p','',question.draft_empty?'Write your answer in the message field.':'The terminal already contains an answer draft.'));
+  return;
+ }
+ const choices=make('div','reader-question-choices');
+ for(const choice of question.choices){
+  const select=()=>{
+   if(question.multiple){
+    const checked=questionSelection.choices.delete(choice.id);
+    if(!checked)questionSelection.choices.add(choice.id);
+    refreshQuestion();
+    if(!choice.other||checked)q('.reader-question-choice[data-choice="'+choice.id+'"]')?.focus({preventScroll:true});
+    else q('#terminal-text')?.focus({preventScroll:true});
+   }else if(choice.other)q('#terminal-text')?.focus({preventScroll:true});
+   else reviewInput(choice.id);
+  };
+  const button=action(choice.label,'reader-question-choice',select);button.dataset.choice=choice.id;
+  if(choice.description)button.title=choice.description;
+  if(question.multiple)button.setAttribute('aria-pressed',String(questionSelection.choices.has(choice.id)));
+  choices.append(button);
+ }
+ if(question.multiple){
+  const confirm=action('Review choices','reader-question-submit',()=>reviewInput([...questionSelection.choices].sort((a,b)=>a-b)));
+  confirm.disabled=!questionSelection.choices.size||questionSelection.choices.has(otherChoice(question));
+  choices.append(confirm);
+ }
+ host.append(choices);
+}
+function inputErrorNote(){
+ const note=make('p','terminal-input-error');note.id='terminal-input-error';note.setAttribute('role','status');
+ note.refresh=()=>{
+  const value=inputText();
+  note.textContent=referenceError()||(documentDraft()&&!value?'The quote and input do not fit. Shorten or remove the quote.':inputError(value));
+  note.hidden=!note.textContent;
+ };note.refresh();return note;
+}
+function refreshAttachmentControls(){
+ const add=q('#terminal-image-add'),panel=add?.closest('.reader-input-bar');
+ if(!panel)return;
+ panel.refreshAttachmentPicker?.();
+ layoutInputBar(panel);
+}
+async function probeAttachments(){
+ if(!target||attachmentProbe===target.choice+target.revision||attachmentProbeController)return;
+ const g=generation,t=target,controller=new AbortController();attachmentProbeController=controller;
+ attachmentProbe=t.choice+t.revision;
+ await Promise.all(['image','file'].map(async kind=>{
+  try{
+   const result=await request(kind,{epoch:capability.epoch,choice:t.choice,revision:t.revision,[kind]:null},controller,10000);
+   if(g!==generation||controller.signal.aborted||!sheet.open||target?.choice!==t.choice||
+    result.target?.choice!==t.choice||result.target?.revision!==t.revision||!sameTarget(result.target))return;
+   attachmentAccess[kind]=result.enabled===true;refreshAttachmentControls();
+  }catch(_){
+   if(g!==generation||controller.signal.aborted)return;
+   attachmentAccess[kind]=false;refreshAttachmentControls();
+   if(kind==='image')attachmentProbe='';
+  }
+ }));
+ if(attachmentProbeController===controller)attachmentProbeController=null;
+}
+function renderAttachments(panel,removable){
+ if(!attachments.length)return;
+ const list=make('div','reader-images');list.setAttribute('aria-label','Attachments');
+ const imageTotal=attachments.filter(item=>item.kind==='image').length;
+ let imageIndex=0;
+ for(const attachment of attachments){
+  const box=make('div','reader-image');
+  const caption=attachment.kind==='image'?'Image '+(++imageIndex)+' of '+imageTotal:attachment.label;
+  if(attachment.url){
+   const image=make('img','reader-image-thumb');image.src=attachment.url;image.alt='Attached image '+imageIndex;box.append(image);
+  }else{
+   const icon=make('span','reader-file-mark');icon.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-file"/></svg>';box.append(icon);
+  }
+  const label=make('span','reader-attachment-label',caption);label.title=caption;box.append(label);
+  if(removable){
+   const remove=action('×','reader-image-remove',()=>{
+    attachments=attachments.filter(value=>value!==attachment);if(attachment.url)URL.revokeObjectURL(attachment.url);render();
+   });
+   remove.setAttribute('aria-label',attachment.kind==='image'?'Remove attached image '+imageIndex:'Remove '+caption);
+   remove.disabled=!!attachmentController;box.append(remove);
+  }
+  list.append(box);
+ }
+ panel.append(list);
+}
+function attachmentType(file,source){
+ const dot=file.name.lastIndexOf('.');
+ const suffix=dot>0?file.name.slice(dot+1).toLowerCase():'';
+ const extension=/^[a-z0-9]{1,32}$/.test(suffix)?suffix:'';
+ if(attachmentAccess.image&&(imageTypes.includes(file.type)||!file.type&&imageExtensions.includes(extension)))return {kind:'image'};
+ if(source==='file'&&attachmentAccess.file)return {kind:'file',format:extension};
+ return null;
+}
+function flushAttachmentSelection(){
+ if(!pendingAttachmentSelection||!previewOK||document.hidden||attachmentProbeController)return;
+ const {files,source,revision,epoch}=pendingAttachmentSelection;
+ pendingAttachmentSelection=null;
+ if(target?.revision===revision&&capability?.epoch===epoch)uploadAttachments(files,source);
+}
+function readAttachment(file,signal){
+ return new Promise((resolve,reject)=>{
+  const reader=new FileReader(),cleanup=()=>signal.removeEventListener('abort',abort);
+  const abort=()=>{reader.abort();cleanup();reject(Error('cancelled'));};
+  reader.onload=()=>{cleanup();const url=reader.result;resolve(url.slice(url.indexOf(',')+1));};
+  reader.onerror=()=>{cleanup();reject(Error('unavailable'));};
+  signal.addEventListener('abort',abort,{once:true});reader.readAsDataURL(file);
+ });
+}
+async function uploadAttachments(files,source){
+ const selected=Array.from(files||[]);
+ if(!selected.length||!target||!previewOK||attachmentController||!['editing','accepted','refused'].includes(phase))return;
+ const typed=selected.map(file=>({file,type:attachmentType(file,source)}));
+ const includesFiles=typed.some(({type})=>type?.kind==='file')||attachments.some(item=>item.kind==='file');
+ if(attachments.length+selected.length>MAX_ATTACHMENTS){
+  message='Attach up to '+MAX_ATTACHMENTS+(includesFiles?' items':' images')+' per input.';render();return;
+ }
+ for(const {file,type} of typed){
+  if(!type){message='Choose a JPEG, PNG or WebP image.';render();return;}
+  const limit=type.kind==='image'?10:fileLimit;
+  if(file.size>limit*1024*1024){message=file.name+' exceeds '+limit+' MiB.';render();return;}
+  if(!file.size){message=file.name+' is empty.';render();return;}
+ }
+ if(phase!=='editing'){cancelIntent();phase='editing';}
+ const g=generation,t=target,controller=new AbortController();attachmentController=controller;
+ let kind=source==='photo'?'image':'file';
+ try{
+  for(const [index,{file,type}] of typed.entries()){
+   if(g!==generation||controller.signal.aborted)return;
+   kind=type.kind;
+   message='Uploading '+(kind==='image'?'image ':'file ')+(index+1)+' of '+typed.length+'…';render();
+   const data=await readAttachment(file,controller.signal);
+   if(g!==generation||controller.signal.aborted)return;
+   const result=await request(kind,{epoch:capability.epoch,choice:t.choice,revision:t.revision,
+    ...(file.name&&{label:file.name.slice(0,256)}),
+    [kind]:kind==='image'?data:{format:type.format,data}},controller,kind==='image'?30000:90000);
+   if(g!==generation||!sheet.open||document.hidden)return;
+   if(result.enabled!==true||result.target?.choice!==t.choice||result.target?.revision!==t.revision||
+    !sameTarget(result.target)||typeof result.path!=='string'||!result.path.startsWith('/'))throw Error('unavailable');
+   const quoted="'"+result.path.replaceAll("'","'\\''")+"'",marker='['+kind+': '+quoted+']';
+   const draft=[draftText(),marker].filter(Boolean).join(' ');
+   if(!validText(draft)||!validText(inputText(draft)))throw Error(kind+'_text_too_large');
+   attachments.push({kind,marker,label:file.name,file,url:kind==='image'?URL.createObjectURL(file):null});
+  }
+  message='';
+ }catch(error){
+  if(g===generation){
+   const reasons={
+    image_folder_full:'This workspace already has 50 images. Remove older files before attaching another.',
+    image_too_large:'Choose an image up to 10 MiB.',image_pixels_too_large:'Choose an image up to 24 megapixels.',
+    image_format_unsupported:'Choose a static JPEG, PNG or WebP image.',
+    image_text_too_large:'The image paths and text exceed 4096 bytes. Shorten the text or remove an image.',
+    file_folder_full:'This workspace already has 50 files. Remove older files before attaching another.',
+    file_too_large:'Choose a file up to '+fileLimit+' MiB.',file_empty:'Choose a file that is not empty.',
+    file_format_unsupported:'This Cockpit version cannot save the file. Update Cockpit and try again.',
+    file_text_too_large:'The attachment paths and text exceed 4096 bytes. Shorten the text or remove an attachment.',
+   };
+   const noun=includesFiles?' attachment(s)':' image(s)';
+   const failed=kind==='image'?'Image':'File';
+   message=(attachments.length?attachments.length+noun+' attached. ':'')+(reasons[error.message]||failed+' could not be saved. No input was sent. Choose the file again.');
+  }
+ }finally{if(g===generation&&attachmentController===controller){attachmentController=null;render();}}
+}
+async function reviewInput(option,fromApproval=false){
+ if(preview?.approval&&!fromApproval)return;
+ if(preview?.approval?.state==='terminal')return;
+ const question=preview?.question||preview?.approval;
+ const requested=Array.isArray(option)?option:[option];
+ const selected=question?.choices.filter(item=>requested.includes(item.id)&&!item.other)||[];
+ if(!canReview()||attachmentController||!target||!choice||!previewOK||(!selected.length&&!question?.choices?.some(item=>item.other)&&!inputValid()))return;
+ if(question&&(attachments.length||replyReference))return;
+ const other=otherChoice(question);
+ let chosen=selected.length?(question.multiple?selected.map(item=>item.id):selected[0].id):other;
+ if(question?.multiple&&other!==0&&!selected.length)chosen=[...new Set([...questionSelection.choices,other])].sort((a,b)=>a-b);
+ const answer=question?{token:question.token,choice:chosen}:null;
+ if(phase==='refused'){cancelIntent();sendFeedback?.reset();}
+ composer=false;
+ clearTimeout(pollTimer);previewController?.abort();previewController=null;
+ const g=generation,t=target,draft=question?(selected.length?selected.map(item=>item.label).join(' · '):preview?.approval?(question.choices.find(item=>item.id===option)?.label||''):text):inputText(),reference=replyReference,controller=new AbortController();operationController=controller;phase='preparing';render();
+ let reconnect=false;
+ try{
+  const data=await request('prepare',{epoch:capability.epoch,choice:t.choice,revision:t.revision,text:draft,
+   ...(answer?{question:answer}:{})},controller);
+  if(g!==generation||!sheet.open||document.hidden)return;
+  if(data.state!=='prepared'||data.text!==draft||data.expires_in!==30||data.target?.revision!==t.revision||data.target?.choice!==t.choice||data.target?.name!==name||!sameTarget(data.target))throw Error('unavailable');
+  if(!referenceCurrent(reference))throw Error('reference_changed');
+  preparedReference=reference;prepared=Object.freeze({...data,question:Boolean(answer),target:Object.freeze({...data.target})});reviewUntil=Date.now()+data.expires_in*1000;receipt=null;phase='review';message='';render();
+  const identity=prepared;expiryTimer=setTimeout(()=>{if(prepared!==identity||document.hidden)return;cancelIntent();phase='editing';message='Confirmation expired. Review again.';render();},data.expires_in*1000);
+ }catch(_){if(g===generation&&sheet.open){prepared=null;phase='editing';message='Could not review input. Try again.';reconnect=true;render();}}
+ finally{if(g===generation){operationController=null;if(reconnect)poll(true);else schedulePoll();}}
+}
+async function send(){
+ if(phase!=='review'||!prepared||!previewOK)return;
+ if(!referenceCurrent(preparedReference)){cancelIntent();phase='editing';message='';render();return;}
+ sendFeedback?.begin(q('.reader-send-confirm'));
+ const box=q('.terminal-exact')?.getBoundingClientRect();
+ const origin=box&&{top:box.top,right:box.right,width:box.width};
+ const display={text:inputText(text.replace(/[\r\n]+$/u,''),draftText()),attachments:attachments.map(({kind,label,file})=>({kind,label,file}))};
+ const draft={text,reference:replyReference,attachments:attachments.map(({url,...attachment})=>attachment)};
+ const p={epoch:prepared.epoch,intent:prepared.intent,confirmation:prepared.confirmation,target:prepared.target,
+  text:prepared.text,origin,at:Date.now(),display,draft,pending:null,question:prepared.question,
+  approvalTell:approvalTell&&Boolean(prepared.question)};
+ prepared=null;preparedReference=replyReference=null;receipt=p;text='';clearAttachments();clearTimeout(expiryTimer);clearTimeout(pollTimer);previewController?.abort();previewController=null;
+ const g=generation,controller=new AbortController();operationController=controller;phase='sending';message='';render();
+ if(history&&tab==='conversation'&&!p.question)p.pending=conversation()?.beginPending(p.text,origin,p.display);
+ try{
+  const result=await request('commit',{epoch:p.epoch,intent:p.intent,confirmation:p.confirmation},controller,7000);
+  if(g!==generation||!sheet.open||document.hidden)return;
+  if(result.intent!==p.intent||result.target?.revision!==p.target.revision||!sameTarget(result.target))throw Error('unavailable');
+  phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
+  showSendReceipt(p);
+ }catch(_){if(g===generation&&sheet.open){phase='unknown';showSendReceipt(p);}}
+ finally{if(g===generation){operationController=null;if(!document.hidden&&sheet.open)poll();}}
+}
+function showSendReceipt(p){
+ const accepted=phase==='accepted';
+ if(accepted&&p.approvalTell){approvalTell=false;tab='terminal';composer=true;document.activeElement?.blur?.();}
+ else if(accepted&&history){tab='conversation';composer=false;}
+ if(phase==='refused'&&p.draft){
+  text=p.draft.text;replyReference=p.draft.reference;
+  attachments=p.draft.attachments.map(attachment=>({...attachment,url:attachment.kind==='image'?URL.createObjectURL(attachment.file):null}));
+ }
+ render();
+ if(accepted&&p.approvalTell)setTimeout(()=>q('#terminal-text')?.focus({preventScroll:true}),0);
+ if(history){
+  const reader=conversation();
+  // The verified record remains authoritative. The local copy only shows
+  // this send while terminal confirmation and the matching record arrive.
+  if(p.pending)reader?.finishPending(p.pending,accepted);
+  else if(accepted&&!p.question)reader?.addPending(p.text,p.origin,p.display,p.at);
+  if(accepted)window.OrreryReaderReplyMotion?.acknowledge(q('.reader-bar h2'));
+ }
+ if(phase!=='unknown'){p.display=null;p.draft=null;}
+ if(accepted)scheduleReceiptDismissal();
+}
+function scheduleReceiptDismissal(){
+ clearTimeout(receiptTimer);
+ const shown=receipt;
+ receiptTimer=setTimeout(()=>{
+  if(!sheet.open||phase!=='accepted'||receipt!==shown)return;
+  receipt=null;phase='editing';sendFeedback?.reset();render();
+ },3000);
+}
+async function status(){
+ if(phase!=='unknown'||!receipt||operationController)return;const g=generation,p=receipt,controller=new AbortController();operationController=controller;
+ try{const result=await request('status',{epoch:p.epoch,intent:p.intent},controller);
+  if(g!==generation||!sheet.open)return;
+  if(result.intent!==p.intent||result.target?.revision!==p.target.revision||!sameTarget(result.target))throw Error('unavailable');
+  phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
+  showSendReceipt(p);
+ }catch(_){if(g===generation&&sheet.open){message='Receipt unavailable. Input was not sent again.';render();}}
+ finally{if(g===generation)operationController=null;}
+}
+function standaloneReaderBounds(){
+ const v=standaloneViewport,layoutTop=window.scrollY+(v.offsetTop||0);
+ const reportedTop=v.pageTop,pageTop=Number.isFinite(reportedTop)?reportedTop:layoutTop;
+ // The two origins can update separately. The higher rectangle edge keeps
+ // the dock above the keyboard while one reading is stale.
+ return {height:v.height||innerHeight,scale:v.scale||1,top:Math.max(0,Math.min(pageTop,layoutTop)),
+  disagrees:Math.abs(pageTop-layoutTop)>1};
+}
+function checkReaderViewport(){
+ if(readerViewportFrame||readerViewportFramesLeft===0)return;
+ readerViewportFrame=requestAnimationFrame(()=>{
+  readerViewportFrame=0;
+  if(!sheet.open||!history)return;
+  readerViewportFramesLeft--;
+  const next=standaloneReaderBounds();
+  if(next.top!==readerBounds.top||next.height!==readerBounds.height||next.scale!==readerBounds.scale)resizeSheet();
+  else if(next.disagrees)checkReaderViewport();
+ });
+}
+function resizeSheet(){
+ if(!sheet.open)return;
+ const v=window.visualViewport,bounds=history&&standaloneViewport?standaloneReaderBounds():null;
+ const h=bounds?.height||v?.height||innerHeight;
+ sheet.style.height=(history?h:Math.min(746,h-(h<610?8:86)))+'px';sheet.style.maxHeight=(history?h:Math.max(120,h-8))+'px';
+ if(bounds){
+  const root=document.documentElement;
+  if(root.clientWidth!==readerWidth){readerWidth=root.clientWidth;readerRestHeight=0;}
+  const unzoomedHeight=h*bounds.scale;
+  readerRestHeight=Math.max(readerRestHeight,root.clientHeight,unzoomedHeight);
+  sheet.style.top=bounds.top+'px';
+  sheet.style.removeProperty('bottom');
+  sheet.setAttribute('data-reader-viewport','');
+  sheet.toggleAttribute('data-reader-keyboard',unzoomedHeight+2<readerRestHeight);
+  readerBounds=bounds;
+  // Values may settle between frames without another viewport event.
+  checkReaderViewport();
+ }else{
+  if(standaloneViewport){
+   sheet.style.removeProperty('top');
+   sheet.removeAttribute('data-reader-viewport');
+   sheet.removeAttribute('data-reader-keyboard');
+  }
+  sheet.style.bottom=Math.max(0,innerHeight-h-(v?.offsetTop||0))+'px';
+ }
+ sheet.classList.toggle('terminal-keyboard',h<610);
+ refreshOutput();
+}
+function resizeSheetFromViewport(){
+ if(standaloneViewport)readerViewportFramesLeft=READER_VIEWPORT_MAX_FRAMES;
+ resizeSheet();
+}
+window.visualViewport?.addEventListener('resize',resizeSheetFromViewport);
+window.visualViewport?.addEventListener('scroll',resizeSheetFromViewport);
+window.addEventListener('resize',resizeSheetFromViewport);
+function dismissLayer(){
+ if(closeDetailAtRest?.())return true;
+ if(sessionControls?.close())return true;
+ if(conversation()?.dismissPreview?.())return true;
+ if(composer){composer=false;sheet.focus({preventScroll:true});return true;}
+ return false;
+}
+function changePane(){if(busy()||phase==='unknown')return;window.OrreryMobileComposer?.fold();composer=false;tab='terminal';return list();}
+function paneButton(label,cls=''){const b=action(label,'terminal-pane-button '+cls,changePane);b.disabled=busy()||phase==='unknown';return b;}
+let closeDetailAtRest=null;
+/* A scrubber the reader can drag or step with the keyboard. The value is sent
+   once, on release (pointerup/Enter), never on every intermediate stop. */
+function scrubberInput(track, {levels, index, onChange, onCommit}) {
+ if (!Array.isArray(levels) || levels.length < 2) return null;
+ const count = levels.length;
+ let current = Number.isInteger(index) && index >= 0 && index < count ? index : null;
+ const fill = track.querySelector('.reader-scrubber-fill');
+ const thumb = track.querySelector('.reader-scrubber-thumb');
+ const word = track.parentElement?.querySelector('.reader-detail-word') || null;
+ const paint = () => {
+  const position = current === null ? 0 : current / (count - 1) * 100;
+  track.style.setProperty('--scrubber-pos', position + '%');
+  if (fill) fill.style.width = (current === null ? 0 : position) + '%';
+  if (thumb) thumb.classList.toggle('is-off', current === null);
+  track.setAttribute('aria-valuemin', '1');
+  track.setAttribute('aria-valuemax', String(count));
+  track.setAttribute('aria-valuetext', current === null ? 'Not set' : levels[current]);
+  if (current === null) track.removeAttribute('aria-valuenow');
+  else track.setAttribute('aria-valuenow', String(current + 1));
+  if (word) word.textContent = current === null ? '' : levels[current];
+  if (onChange) onChange(current === null ? null : levels[current]);
+ };
+ const choose = clientX => {
+  const box = track.getBoundingClientRect();
+  if (!box.width) return;
+  const ratio = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
+  current = Math.round(ratio * (count - 1));
+  paint();
+ };
+ const commit = () => { if (current !== null && onCommit) onCommit(levels[current]); };
+ track.tabIndex = 0;
+ track.removeAttribute('aria-disabled');
+ track.addEventListener('pointerdown', event => {
+  if (event.button !== 0) return;
+  track.setPointerCapture?.(event.pointerId);
+  choose(event.clientX);
+  event.preventDefault();
+ });
+ track.addEventListener('pointermove', event => {
+  if (track.hasPointerCapture?.(event.pointerId)) choose(event.clientX);
+ });
+ track.addEventListener('pointerup', event => {
+  if (track.hasPointerCapture?.(event.pointerId)) track.releasePointerCapture(event.pointerId);
+  commit();
+ });
+ track.addEventListener('keydown', event => {
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+   event.preventDefault();
+   const next = (current === null ? 0 : current) + (event.key === 'ArrowRight' ? 1 : -1);
+   current = Math.min(count - 1, Math.max(0, next));
+   paint();
+  } else if (event.key === 'Enter' || event.key === ' ') {
+   event.preventDefault();
+   commit();
+  }
+ });
+ paint();
+ return {setValue:value => {current = levels.indexOf(value); paint();}};
+}
+// The sheet's outside tap is wired once, at load. The bar is rebuilt on every
+// render, so a listener added per bar would stack up and the oldest would close
+// a detail that is no longer on screen.
+function closeAnyOpenDetail(){
+ const open=sheet.querySelector('.reader-detail[data-open]');if(!open)return false;
+ open.removeAttribute('data-open');
+ for(const line of sheet.querySelectorAll('.reader-summary[aria-expanded=true]'))line.setAttribute('aria-expanded','false');
+ return true;
+}
+sheet.addEventListener('click',event=>{
+ const open=sheet.querySelector('.reader-detail[data-open]');if(!open)return;
+ if(open.contains(event.target))return;
+ const line=sheet.querySelector('.reader-summary');
+ if(line&&line.contains(event.target))return;
+ if(!closeDetailAtRest?.())closeAnyOpenDetail();
+});
+function wireRuntime(runtime,detail,toast){
+ if(runtime.dataset.wired)return;
+ runtime.dataset.wired='true';
+ const profile=window.OrreryMobileProfile;
+ const agent=()=>profile?.agent?.(name)||null;
+ const value=text=>typeof text==='string'&&text?text:'';
+ // The desktop card shows these rows as an icon and a value, with the name in
+ // the tooltip; the phone follows it instead of printing a label column.
+ const icon=id=>{
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  // The shared sprite draws with stroke only; without .mobile-icon the
+  // shapes fill black and read as solid squares at 14px.
+  svg.setAttribute('class','mobile-icon reader-detail-icon');svg.setAttribute('aria-hidden','true');
+  const use=document.createElementNS('http://www.w3.org/2000/svg','use');
+  use.setAttribute('href','#icon-'+id);svg.append(use);return svg;
+ };
+ const row=(id,label,body)=>{
+  const r=make('div','reader-detail-row');r.setAttribute('role','group');
+  r.setAttribute('aria-label',label);r.title=label;r.append(icon(id),body);return r;
+ };
+ const applyEffort=async(value,track)=>{
+  try{
+   if(!capability?.epoch)throw new Error('unavailable');
+   const view=await request('session',{epoch:capability.epoch,action:'view',name},new AbortController(),8000);
+   if(!view?.ticket)throw new Error('unavailable');
+   const result=await request('session',{epoch:capability.epoch,action:'effort',
+     ticket:view.ticket,value},new AbortController(),8000);
+   if(result?.ok!==true)throw new Error(result?.error||'unavailable');
+   const word=track.parentElement?.querySelector('.reader-detail-word');
+   if(word)word.textContent=value??'default';
+  }catch(error){
+   toast.classList.add('on');toast.textContent='Effort was not changed. Try again.';
+   const agentRow=agent()||{};
+   const values=Array.isArray(agentRow.efforts)?agentRow.efforts:[];
+   const at=values.indexOf(typeof agentRow.effort==='string'?agentRow.effort:'');
+   if(track&&at>=0){
+    track.style.setProperty('--scrubber-pos',(at/(values.length-1)*100)+'%');
+    track.querySelector('.reader-scrubber-fill').style.width=(at/(values.length-1)*100)+'%';
+    track.setAttribute('aria-valuenow',String(at+1));
+    track.setAttribute('aria-valuetext',values[at]);
+    const word=track.parentElement?.querySelector('.reader-detail-word');
+    if(word)word.textContent=values[at];
+   }
+  }
+ };
+ const effortRow=agentRow=>{
+  const effort=value(agentRow.effort);
+  const count=Number.isInteger(agentRow.effort_count)&&agentRow.effort_count>1?agentRow.effort_count:null;
+  const index=Number.isInteger(agentRow.effort_index)&&agentRow.effort_index>=0?agentRow.effort_index:null;
+  const box=make('span','reader-effort');
+  // A scrubber, not a set of boxes: one stop per level the model offers, the
+  // recorded level under the thumb. MIT: SmoothUI Scrubber (smoothui.dev) —
+  // same track/fill/capsule shape, its 150ms cubic-bezier and 250ms spring.
+  const track=make('span','reader-scrubber');
+  track.setAttribute('role','slider');track.setAttribute('aria-label','Effort');
+  // Claude / Codex publish only a count; draw their detents from it.
+  const levels=Array.isArray(agentRow.efforts)&&agentRow.efforts.length?agentRow.efforts:
+    (count?Array.from({length:count},(_,i)=>String(i)):[]);
+  if(count&&levels.length>1){
+   track.setAttribute('aria-valuemin','1');track.setAttribute('aria-valuemax',String(levels.length));
+   const ticks=make('span','reader-scrubber-ticks');
+   for(let i=1;i<levels.length;i++){const tick=make('i');tick.style.left=((i-0.5)/(levels.length-1)*100)+'%';ticks.append(tick);}
+   const fill=make('span','reader-scrubber-fill');
+   const thumb=make('span','reader-scrubber-thumb');
+   track.append(fill,ticks,thumb);
+   box.append(track,make('span','reader-detail-word',effort));
+   const live=agentRow.effort_live===true;
+   if(live){
+    scrubberInput(track,{levels,index,onCommit:value=>applyEffort(value,track)});
+   }else{
+    track.setAttribute('aria-disabled','true');
+    track.title='This harness uses its launch effort only.';
+    if(index!==null){
+      track.setAttribute('aria-valuenow',String(index+1));
+      track.setAttribute('aria-valuetext',effort);
+    }
+    const position=index===null?0:index/(levels.length-1)*100;
+    track.style.setProperty('--scrubber-pos',position+'%');
+    fill.style.width=position+'%';
+    if(index===null)thumb.classList.add('is-off');
+   }
+  }else{
+   track.classList.add('is-empty');
+   box.append(track,make('span','reader-detail-word',effort));
+   return box;
+  }
+  return box;
+ };
+ const contextRow=agentRow=>{
+  const remaining=profile?.contextRemaining?.(agentRow);
+  if(!Number.isFinite(remaining))return null;
+  const used=100-remaining;
+  const meter=make('span','reader-context-meter');meter.setAttribute('role','meter');
+  meter.setAttribute('aria-valuemin','0');meter.setAttribute('aria-valuemax','100');
+  meter.setAttribute('aria-valuenow',used);meter.setAttribute('aria-label','Context used');
+  meter.title='Context used: '+used+'%';
+  const fill=make('i');fill.style.width=used+'%';meter.append(fill);
+  const box=make('span','reader-detail-context');box.append(meter,make('b','',used+'% used'));
+  return box;
+ };
+ const decodeRow=agentRow=>{
+  const tps=agentRow.running===true&&typeof agentRow.decode_tps==='number'&&Number.isFinite(agentRow.decode_tps)&&agentRow.decode_tps>0?agentRow.decode_tps:null;
+  if(tps===null)return null;
+  const average=typeof agentRow.decode_avg_tps==='number'&&Number.isFinite(agentRow.decode_avg_tps)&&agentRow.decode_avg_tps>0?Math.round(agentRow.decode_avg_tps):null;
+  const body=make('span','reader-detail-value','~'+Math.round(tps)+' tok/s'+(average===null?'':' · avg '+average));
+  if(agentRow.decode_active!==true)body.classList.add('dim');
+  return row('working','Decode',body);
+ };
+ const refreshDecode=agentRow=>{
+  if(!detail.hasAttribute('data-open'))return;
+  const rows=detail.querySelector('.reader-detail-rows');
+  const current=rows.querySelector('[aria-label="Decode"]');
+  const next=agentRow?decodeRow(agentRow):null;
+  if(current?.isEqualNode(next))return;
+  current?.remove();
+  if(next)rows.insertBefore(next,rows.querySelector('[aria-label="Computer use"]'));
+ };
+ const permissionRow=(label,iconId,current,reason)=>{
+  const waiting=busy()||phase==='review'||phase==='unknown';
+  const changeable=enabled&&capability?.session_controls===true&&typeof sessionControls?.open==='function'&&!waiting;
+  const body=make('span','reader-detail-permission');
+  if(changeable){
+   const button=make('button','reader-detail-change');button.type='button';
+   button.setAttribute('aria-label',label+': '+current+'. Change in session controls.');
+   button.title=label+' · '+current;
+   button.append(make('span','reader-detail-value',current),make('span','reader-detail-chev','›'));
+   // Closing first and then failing to open leaves the reader with nothing.
+   button.onclick=()=>{if(sessionControls.open())closeDetail();};
+   body.append(button);
+  }else{
+   const shown=make('span','reader-detail-value',current);shown.setAttribute('aria-disabled','true');
+   // A row that cannot open anything is not drawn as a control.
+   if(waiting)shown.title=label+' cannot change while this session waits for approval.';
+   body.append(shown);
+  }
+  if(reason){const why=make('span','reader-detail-reason',reason);why.title=reason;body.append(why);}
+  return row(iconId,label,body);
+ };
+ // Refresh only the open panel and only when its displayed facts change.
+ // Treat a missing/stale or replaced identity as unavailable, not as a new
+ // permission observation for the Reader that is already open.
+ const currentDetailAgent=()=>{
+  const a=agent();
+  if(!a||!window.OrreryMobileIdentity?.roster()||!sameTarget(a))return null;
+  return a;
+ };
+ const identityKey=a=>JSON.stringify(ref(a));
+ const fingerprint=a=>JSON.stringify([
+  a.model_display,a.model,a.harness,a.effort,a.effort_step,a.effort_index,a.effort_count,
+  profile?.contextRemaining?.(a),a.running,a.computer_use,a.browser_use,a.browser_mode,
+  a.computer_use_reason,a.browser_use_reason,enabled,capability?.session_controls,
+  busy(),phase
+ ]);
+ let detailIdentity=null,detailSignature=null;
+ const build=agentRow=>{
+  detailSignature=fingerprint(agentRow);
+  const display=value(agentRow.model_display)||value(agentRow.model);
+  const raw=value(agentRow.model);
+  const harness=profile?.harness?.(agentRow.harness)||'';
+  detail.replaceChildren();
+  const head=make('div','reader-detail-head');
+  const closeButton=make('button','reader-detail-close','×');closeButton.type='button';
+  closeButton.setAttribute('aria-label','Close agent details');closeButton.onclick=()=>closeDetail(true);
+  head.append(make('strong','',name),closeButton);detail.append(head);
+  const rows=make('div','reader-detail-rows');
+  if(display)rows.append(row('launch-model','Model',make('span','reader-detail-value',display)));
+  if(raw&&raw!==display){
+   const id=make('span','reader-detail-value mono',raw);id.title=raw;
+   rows.append(row('file','Model id',id));
+  }
+  if(harness)rows.append(row('terminal','Harness',make('span','reader-detail-value',harness)));
+  if(value(agentRow.effort)||Number.isInteger(agentRow.effort_step))rows.append(row('tune','Effort',effortRow(agentRow)));
+  const context=contextRow(agentRow);if(context)rows.append(row('activity','Context',context));
+  const decode=decodeRow(agentRow);if(decode)rows.append(decode);
+  if(agentRow.running===true||agentRow.computer_use_reason||agentRow.browser_use_reason){
+   const computer=Object.hasOwn({off:1,view:1,control:1},agentRow.computer_use)?agentRow.computer_use:null;
+   rows.append(permissionRow('Computer use','launch-computer',
+    {off:'Off',view:'View',control:'Control'}[computer]||'Unknown',value(agentRow.computer_use_reason)));
+   rows.append(permissionRow('Browser use','launch-browser',
+    profile?.browser?.(agentRow.browser_mode)||(typeof agentRow.browser_use==='boolean'?(agentRow.browser_use?'On':'Off'):'Unknown'),
+    value(agentRow.browser_use_reason)));
+  }
+  detail.append(rows);
+ };
+ const closeDetail=(focus=false)=>{
+  if(!detail.hasAttribute('data-open'))return false;
+  detail.removeAttribute('data-open');runtime.setAttribute('aria-expanded','false');
+  toast.classList.remove('on');
+  // Let the fade finish before the panel leaves the accessibility tree.
+  clearTimeout(detail._hide);detail._hide=setTimeout(()=>{
+   if(!detail.hasAttribute('data-open'))detail.hidden=true;},220);
+  if(focus&&runtime.isConnected)runtime.focus({preventScroll:true});
+  return true;
+ };
+ runtime._refreshRuntimeDetail=()=>{
+  if(!detail.hasAttribute('data-open'))return;
+  const a=currentDetailAgent();
+  if(!a||identityKey(a)!==detailIdentity){
+   refreshDecode(null);
+   const focused=detail.contains(document.activeElement);
+   closeDetail();
+   if(focused)sheet.focus({preventScroll:true});
+   return;
+  }
+  if(fingerprint(a)===detailSignature){refreshDecode(a);return;}
+  const focused=detail.contains(document.activeElement);
+  build(a);
+  if(focused)detail.focus({preventScroll:true});
+ };
+ const openDetail=()=>{
+  const a=currentDetailAgent();
+  if(!a)return;
+  detailIdentity=identityKey(a);
+  build(a);clearTimeout(detail._hide);detail.hidden=false;
+  // A forced reflow starts the transition from its hidden state; rAF is
+  // throttled to zero in a headless window, so it cannot be the trigger.
+  void detail.offsetWidth;detail.setAttribute('data-open','');
+  runtime.setAttribute('aria-expanded','true');
+  // Focus the panel, not the ×: a programmatic focus on a button draws its
+  // ring on open, and the ring belongs to keyboard navigation.
+  detail.focus({preventScroll:true});
+ };
+ closeDetailAtRest=closeDetail;
+ // A hold copies the id the panel shows. The chip carries only the outcome:
+ // printing the id again would duplicate the row and cut off on narrow phones.
+ const say=(text)=>{
+  toast.textContent=text;toast.classList.add('on');
+  clearTimeout(toast._hide);toast._hide=setTimeout(()=>toast.classList.remove('on'),1600);
+ };
+ const copyRaw=async()=>{
+  const raw=value((agent()||{}).model);
+  if(!raw)return;
+  try{
+   await navigator.clipboard.writeText(raw);say('Copied');
+  }catch(_error){
+   // Older iOS webviews only allow the selection-based copy.
+   const area=document.createElement('textarea');area.value=raw;area.setAttribute('readonly','');
+   area.style.cssText='position:fixed;top:-1000px;opacity:0';
+   document.body.append(area);area.select();
+   const ok=document.execCommand&&document.execCommand('copy');area.remove();
+   say(ok?'Copied':'Copy failed');
+  }
+ };
+ let pressed=false,pressTimer=0;
+ runtime.addEventListener('pointerdown',()=>{
+  pressed=false;clearTimeout(pressTimer);
+  pressTimer=setTimeout(()=>{pressed=true;},450);
+ });
+ for(const type of ['pointerup','pointerleave','pointercancel'])runtime.addEventListener(type,()=>clearTimeout(pressTimer));
+ runtime.addEventListener('click',()=>{
+  // The release after a hold is the gesture the clipboard needs.
+  if(pressed){pressed=false;void copyRaw();return;}
+  detail.hasAttribute('data-open')?closeDetail():openDetail();
+ });
+ runtime.addEventListener('keydown',event=>{
+  if(event.key==='Enter'||event.key===' '){
+   if(event.target!==runtime)return;
+   event.preventDefault();detail.hasAttribute('data-open')?closeDetail():openDetail();return;
+  }
+  if(event.key!=='Escape'||!detail.hasAttribute('data-open'))return;
+  event.preventDefault();event.stopPropagation();closeDetail(true);
+ });
+ detail.addEventListener('keydown',event=>{
+  if(event.key!=='Escape'||!detail.hasAttribute('data-open'))return;
+  event.preventDefault();event.stopPropagation();closeDetail(true);
+ });
+ toast.addEventListener('click',()=>toast.classList.remove('on'));
+}
+function readerBar(){
+ const bar=make('div','reader-bar'),who=make('div','reader-person'),portrait=make('img');portrait.src=window.AGENTSTACK_DEMO.portraitURL(name);portrait.alt='';portrait.onerror=()=>{portrait.remove();};
+ const initials=make('span','reader-initials',window.OrreryNetworkNode.initials(name)),title=make('h2','',name);title.id='terminal-title';title.title=name;
+ // Permission marks sit under the name so they never take its width.
+ const label=make('div','reader-name'),permissions=make('div','reader-permissions');permissions.dataset.agent=name;permissions.hidden=true;label.append(title,permissions);
+ who.append(initials,portrait,label,make('span','reader-state'));bar.append(who);
+ // A row, not a button: the bar's icon targets keep their own 44px contract,
+ // while this full-width line is a 44px-tall press target of its own.
+ const runtime=make('div','reader-summary');runtime.dataset.agent=name;runtime.hidden=true;
+ runtime.setAttribute('role','button');runtime.tabIndex=0;
+ runtime.setAttribute('aria-expanded','false');runtime.setAttribute('aria-controls','reader-detail');
+ runtime.setAttribute('aria-haspopup','dialog');
+ runtime.title='Agent details. Hold to copy the model id.';
+ const detail=make('div','reader-detail');detail.id='reader-detail';detail.hidden=true;
+ detail.setAttribute('role','dialog');detail.setAttribute('aria-label','Agent details');detail.tabIndex=-1;
+ const toast=make('div','reader-toast');toast.setAttribute('role','status');
+ const profile=window.OrreryMobileProfile;
+ profile?.paintPermissions?.(permissions);
+ if(enabled&&capability?.session_controls===true&&profile){
+  sessionControls?.enhance(permissions,profile.paintPermissions,{
+   name, identity:selector, epoch:capability?.epoch,
+   resume:capability.session_resume===true,
+   inputBusy:busy()||phase==='review'||phase==='unknown',
+   refresh:action=>{void profile.refreshPermissions();conversation()?.refreshActivity?.();if(action==='resume')void list();},
+  });
+ }
+ const icons={conversation:['Conversation','M3 4h6l3 2 3-2h6v15h-6l-3 2-3-2H3z M12 6v15'],terminal:['Terminal','m5 7 5 5-5 5 M13 17h6'],close:['Close Conversation','m6 6 12 12 M18 6 6 18']};
+ for(const value of ['conversation','terminal','close']){
+  if(value==='terminal'&&!enabled)continue;
+  const [label,path]=icons[value],b=action('','reader-icon '+(value==='close'?'terminal-close':''),()=>value==='close'?close():switchTab(value));b.setAttribute('aria-label',label);b.title=label;
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),line=document.createElementNS('http://www.w3.org/2000/svg','path');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');line.setAttribute('d',path);svg.append(line);b.append(svg);
+  if(['conversation','terminal'].includes(value)){b.setAttribute('aria-pressed',String(tab===value));b.disabled=busy();}
+  bar.append(b);
+ }
+ const bell=window.OrreryMobilePush?.button(name);if(bell){bell.disabled=busy();bar.insertBefore(bell,bar.lastElementChild);}
+ if(!pane){const add=window.OrreryMobileWorkspace?.readerEntry(name,selector);if(add)bar.insertBefore(add,bar.lastElementChild);}
+ // The summary is a pressable line under the name; its detail hangs from it.
+ bar.append(runtime);sheet.append(bar,detail,toast);wireRuntime(runtime,detail,toast);
+ // Paint after the bar is in the dialog so the sheet learns it has a second line.
+ window.OrreryMobileProfile?.paintRuntime?.(runtime);
+ queueMicrotask(()=>{conversation()?.refreshActivity?.();refreshOutput();});
+}
+function fitInput(field,animate=false){
+ if(readerMotion){readerMotion.fit(field,animate);return;}
+ field.style.height='44px';field.style.height=Math.min(120,Math.max(44,field.scrollHeight))+'px';
+}
+function layoutInputBar(panel){
+ if(!panel.isConnected)return;
+ const field=panel.querySelector('#terminal-text');
+ if(field&&field._inputWidth!==field.clientWidth){field._inputWidth=field.clientWidth;fitInput(field);}
+ const space=Math.ceil(panel.getBoundingClientRect().height)+12+'px';
+ if(sheet.style.getPropertyValue('--reader-input-space')!==space){sheet.style.setProperty('--reader-input-space',space);refreshOutput();}
+}
+function attachmentPicker(panel,row,available){
+ const sources=make('div','reader-attachment-sources');sources.id='reader-attachment-sources';sources.hidden=true;
+ sources.setAttribute('role','group');sources.setAttribute('aria-label','Choose an attachment source');
+ const add=action('','reader-image-add',()=>show(sources.hidden,true));add.id='terminal-image-add';
+ add.title='Attach';add.setAttribute('aria-label','Attach');add.setAttribute('aria-controls',sources.id);
+ add.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-attachment"/></svg>';
+ function show(open,focus=false){
+  sources.hidden=!open;add.setAttribute('aria-expanded',String(open));
+  if(focus)(open?sources.querySelector('label:not([hidden]) input:enabled'):add)?.focus({preventScroll:true});
+  layoutInputBar(panel);
+ }
+ const choices={};
+ for(const [kind,id] of [['photo','terminal-image-file'],['file','terminal-file-image']]){
+  const label=make('label','icon-button');
+  label.htmlFor=id;
+  label.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-'+kind+'"/></svg>';
+  const input=make('input');input.type='file';input.id=id;input.multiple=true;
+  input.onchange=()=>{
+   const files=Array.from(input.files);
+   input.value='';
+   if(!input.isConnected)return;
+   show(false,true);
+   if(!files.length||!target)return;
+   // A native picker can deliver its selection while the pane is being reverified.
+   if(document.hidden||checkingView||attachmentProbeController){
+    pendingAttachmentSelection={files,source:kind,revision:target.revision,epoch:capability.epoch};
+   }else uploadAttachments(files,kind);
+  };
+  input.oncancel=()=>show(false,true);
+  choices[kind]={input,label};label.append(input);sources.append(label);
+ }
+ panel.refreshAttachmentPicker=()=>{
+  const {image,file}=attachmentAccess;
+  add.hidden=!image&&!file;
+  add.disabled=!available||!previewOK||!!attachmentController||attachments.length>=MAX_ATTACHMENTS;
+  if(add.hidden||add.disabled){sources.hidden=true;add.setAttribute('aria-expanded','false');}
+  choices.photo.label.hidden=!image;choices.photo.input.accept=imageTypes.join(',');
+  if(file)choices.file.input.removeAttribute('accept');
+  else choices.file.input.accept=imageExtensions.map(format=>'.'+format).join(',');
+  for(const [choice,description] of [[choices.photo,'Choose a photo'],[choices.file,file?'Choose a file':'Choose an image from files']]){
+   choice.input.disabled=add.disabled||choice.label.hidden;
+   choice.label.title=description;choice.input.setAttribute('aria-label',description);
+  }
+ };
+ panel.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&!sources.hidden){event.preventDefault();show(false,true);}
+ });
+ panel.addEventListener('focusout',event=>{
+  if(!sources.hidden&&!sources.contains(event.target)&&event.relatedTarget&&!panel.contains(event.relatedTarget))show(false);
+ });
+ add.setAttribute('aria-expanded','false');panel.refreshAttachmentPicker();panel.append(sources);row.append(add);
+}
+const KEY_BUTTONS=[['up','Move up'],['down','Move down'],['left','Move left'],['right','Move right'],
+ ['enter','Enter'],['esc','Escape']];
+const KEY_PATHS={up:'M12 19V5M6 11l6-6 6 6',down:'M12 5v14M6 13l6 6 6-6',
+ left:'M19 12H5M11 6l-6 6 6 6',right:'M5 12h14M13 6l6 6-6 6',
+ enter:'M20 5v7a4 4 0 0 1-4 4H5M9 12l-4 4 4 4'};
+function keyIcon(name){
+ const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+ svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');svg.setAttribute('focusable','false');
+ path.setAttribute('d',KEY_PATHS[name]);path.setAttribute('fill','none');path.setAttribute('stroke','currentColor');
+ path.setAttribute('stroke-width','2');path.setAttribute('stroke-linecap','round');path.setAttribute('stroke-linejoin','round');
+ svg.append(path);return svg;
+}
+const keysUsable=()=>previewOK&&!!target&&!!preview?.target?.revision&&!!choice&&!busy()&&!keyBusy&&['editing','accepted','refused'].includes(phase);
+function refreshKeys(){for(const button of sheet.querySelectorAll('.terminal-key'))button.disabled=!keysUsable();}
+function terminalKeys(){
+ if(!enabled)return null;
+ const row=make('div','terminal-keys');row.setAttribute('role','group');row.setAttribute('aria-label','Terminal keys');
+ const usable=keysUsable();
+ for(const [key,label] of KEY_BUTTONS){
+  const text=key==='esc';
+  const button=make('button','terminal-key'+(text?' is-text':''));button.type='button';button.dataset.key=key;
+  if(text)button.textContent='Esc';else button.append(keyIcon(key));
+  button.title=label;button.setAttribute('aria-label',label);button.disabled=!usable;
+  button.onclick=()=>sendKey(key);row.append(button);
+ }
+ return row;
+}
+async function sendKey(key){
+ if(!enabled||!previewOK||!target||!choice||busy()||keyBusy)return;
+ const controller=new AbortController(),g=generation,revision=preview.target.revision,chosen=target.choice,operation=++keyOperation;
+ keyBusy=key;render();
+ try{
+  const value=await request('keys',{epoch:capability.epoch,choice:chosen,revision,key},controller,7000);
+  if(g!==generation||!sheet.open||document.hidden)return;
+  if(value.target?.choice!==chosen||value.target?.revision!==revision||!sameTarget(value.target)||value.key!==key)throw Error('unavailable');
+  message=value.state==='accepted'?'':value.state==='unknown'?'Key result unknown. Check the terminal.':'Key was not sent.';
+ }catch(_){if(g===generation)message='Key was not sent.';}
+ finally{if(keyOperation===operation)keyBusy='';if(g===generation){render();previewController?.abort();previewController=null;clearTimeout(pollTimer);poll(true);}}
+}
+async function interrupt(){
+ // One press is one interrupt. The button is disabled before the request so a
+ // double tap cannot send the Escape twice; the backend verifies the same
+ // pane revision the keys use, never a raw Escape.
+ const chosen=choice;
+ if(!enabled||!previewOK||!target||!chosen||busy()||keyBusy||stopBusy||phase==='review'||!agentWorking())return;
+ const controller=new AbortController(),g=generation,revision=target.revision;
+ stopBusy=true;message='';refreshOutput();
+ try{
+  const value=await request('interrupt',{epoch:capability.epoch,choice:chosen.choice,revision},controller,7000);
+  if(g!==generation||!sheet.open||document.hidden)return;
+  if(value.target?.choice!==chosen.choice||value.target?.revision!==revision||!sameTarget(value.target))throw Error('unavailable');
+  message=value.state==='accepted'?'Interrupted':value.state==='unknown'?'Could not confirm interruption. Check the terminal.':'Interrupt was not sent.';
+  if(value.state==='accepted')window.OrreryMobileAgents?.refresh?.();
+ }catch(_){if(g===generation)message='Interrupt was not sent.';}
+ finally{stopBusy=false;if(g===generation){render();schedulePoll(true);}}
+}
+function readerInputBar(){
+ const panel=make('div','reader-composer reader-input-bar'+(phase==='review'?' reader-review':''));panel.setAttribute('role','region');panel.setAttribute('aria-label',phase==='review'?'Review input':'Write input');
+ let receiptBox=null;
+ panel.classList.toggle('has-reference',!!replyReference);
+ const destination=make('div','reader-input-destination');
+ panel.refreshDestination=()=>{
+  destination.replaceChildren();
+  const shown=phase==='review'?prepared.target:choice;
+  if(phase==='changed'||!shown&&phase!=='loading'){
+   destination.append(paneButton('Refresh panes','reader-pane-recovery'));
+  }else if(shown&&hasPanePicker()){
+   const label=shown.pane_label;
+   const picker=paneButton(label+' ⌄','reader-input-target');
+   picker.setAttribute('aria-label','Change pane for '+name+' · '+label);
+   destination.append(picker);
+  }
+  layoutInputBar(panel);
+ };
+ panel.refreshDestination();
+ panel.append(destination);
+ const keys=tab==='terminal'?terminalKeys():null;if(keys)panel.append(keys);
+ const questionHost=make('section','reader-question');questionHost.hidden=true;questionHost.setAttribute('aria-label','Question');panel.append(questionHost);
+ if(replyReference&&phase!=='review'){
+  const r=replyReference.value,card=make('section','reader-reference-card');card.setAttribute('aria-label','Reply reference');
+  const at=new Date(r.ts),clock=Number.isFinite(at.getTime())?at.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'';
+  const detail=documentDraft()?[r.path,r.heading,r.shortened?'Quote shortened':''].filter(Boolean).join(' · '):
+   r.agent+' · Selected text'+(clock?' · '+clock:'');
+  const label=make('div','reader-reference-label',detail);label.title=detail;
+  const remove=action('×','reader-reference-remove',()=>{
+   replyReference=null;render();q('#terminal-text')?.focus({preventScroll:true});
+  });remove.setAttribute('aria-label','Remove reference');remove.disabled=busy();
+  card.append(label);
+  if(documentDraft()){
+   const edit=make('textarea','reader-reference-edit');edit.rows=3;edit.value=r.text;edit.disabled=busy();
+   edit.setAttribute('aria-label','Document quote');
+   edit.oninput=()=>{
+    replyReference={...replyReference,value:{...replyReference.value,text:edit.value}};
+    panel.refreshInput?.();
+   };
+   card.append(edit);
+  }else{
+   const quote=make('blockquote','reader-reference-quote',r.text);quote.title=r.text;card.append(quote);
+  }
+  card.append(remove);panel.append(card);
+ }
+ if(phase==='review'){
+  panel.append(make('h3','',prepared.question?'Answer this question?':prepared.target.name+' — send this input?'),
+   make('p','reader-not-sent','Not sent yet'),make('pre','terminal-exact',prepared.text));
+  renderAttachments(panel,false);
+  const enter=make('div','terminal-enter');enter.append(make('span','','After this text'),make('kbd','','Enter ↵'));
+  if(!prepared.question)panel.append(enter,make('p','terminal-help','Sends once to this pane. It may be a shell. Existing terminal input may be combined with it.'));
+  const actions=make('div','terminal-actions'),confirm=action('Send once','terminal-primary terminal-confirm',send);
+  if(sendFeedback)confirm.classList.add('reader-send-confirm');
+  actions.append(action('Edit','',()=>{cancelIntent();phase='editing';composer=true;render();queueMicrotask(()=>q('#terminal-text')?.focus({preventScroll:true}));}),confirm);panel.append(actions);
+ }else{
+  if(['sending','accepted','unknown','refused'].includes(phase))receiptBox=readerReceipt(panel);
+  const available=!!choice&&['editing','accepted','refused'].includes(phase),label=make('label','reader-input-label','Your input');label.htmlFor='terminal-text';
+  const row=make('div','reader-input-row'),field=make('textarea','terminal-text');field.id='terminal-text';field.rows=1;field.value=text;field.placeholder=choice?'Write one line…':'Waiting for a verified pane';field.autocomplete='off';field.spellcheck=false;field.disabled=!available;
+  const review=action(phase==='preparing'?'…':'↑','terminal-primary reader-input-send',reviewInput);review.id='terminal-review';review.title='Review input';review.setAttribute('aria-label','Review input');review.disabled=!available||!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;
+  // The same 44px primary action becomes Stop while a verified turn runs and
+  // the input is empty. Icon only; the name lives in title and aria-label.
+  const stop=action('','terminal-primary reader-input-send reader-stop',interrupt);stop.id='terminal-stop';stop.title='Stop';stop.setAttribute('aria-label','Stop');stop.hidden=true;
+  const stopSquare=make('span','reader-stop-square');stopSquare.setAttribute('aria-hidden','true');stop.append(stopSquare);
+  const stopping=()=>phase!=='review'&&previewOK&&available&&!busy()&&!stopBusy&&!attachmentController&&
+    !preview?.question&&!preview?.approval&&!inputText().trim()&&!attachments.length&&agentWorking();
+  panel.refreshPrimary=()=>{
+   const value=stopping();review.hidden=value;stop.hidden=!value;
+   stop.disabled=!value||stopBusy;
+  };
+  const count=make('span','reader-input-count',new TextEncoder().encode(inputText()).length+' / 4096 bytes');count.hidden=!inputText();
+  const error=inputErrorNote();field.setAttribute('aria-describedby','terminal-input-error');
+  panel.refreshInput=()=>{
+   const value=inputText();count.textContent=new TextEncoder().encode(value).length+' / 4096 bytes';count.hidden=!value;
+   review.disabled=!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;refreshReference();layoutInputBar(panel);
+   panel.refreshPrimary();
+  };
+  field.onfocus=()=>{composer=true;};field.onblur=()=>{composer=false;};
+  field.oninput=()=>{
+   if(!['editing','accepted','refused'].includes(phase))return;
+   if(['accepted','refused'].includes(phase)){cancelIntent();sendFeedback?.reset();phase='editing';panel.querySelector('.reader-receipt')?.remove();}
+   text=field.value;
+   fitInput(field,!!inputObserver);panel.refreshInput();
+  };
+  field.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)e.preventDefault();};
+  renderAttachments(panel,true);attachmentPicker(panel,row,available);row.append(field,review,stop);panel.append(label,row,count,error);
+  panel.refreshPrimary();
+ }
+ sheet.append(panel);
+ refreshQuestion();
+ if(receiptBox)sendFeedback?.show(receiptBox,phase);
+ layoutInputBar(panel);
+ if(typeof ResizeObserver!=='undefined'){inputObserver=new ResizeObserver(()=>layoutInputBar(panel));inputObserver.observe(panel);}
+}
+function readerReceipt(host){
+ const accepted=phase==='accepted',unknown=phase==='unknown',sending=phase==='sending',box=make('div','reader-receipt '+phase);box.setAttribute('role','status');
+ box.append(make('strong','',accepted?(receipt?.question?'Answer sent':'Received by terminal'):unknown?'Outcome unknown':sending?'Sending once…':'Input not sent'));
+ box.append(make('small','',accepted?(receipt?.question?'The terminal accepted the answer keys.':'Input and Enter received. Completion is not confirmed.'):unknown?'Some input may have arrived. No automatic retry.':sending?'Waiting for the terminal receipt.':'Input refused or confirmation expired.'));
+ if(unknown){const shown=receipt;box.append(action('Check receipt','',()=>{if(receipt===shown&&phase==='unknown')status();}));}
+ host.append(box);return box;
+}
+function render({restoreFocus=true}={}){
+ conversation()?.dismissReferenceSelection?.();
+ rememberView();
+ inputObserver?.disconnect();inputObserver=null;
+ const focus=document.activeElement,hadFocus=restoreFocus&&focus&&sheet.contains?.(focus);if(hadFocus){sheet.tabIndex=-1;sheet.focus({preventScroll:true});}
+ const previous=q('#terminal-output');
+ // Review/edit rebuild the sheet for the same pane. Choosing a pane and
+ // reopening clear output first, so their new preview still opens at its tail.
+ const readTop=(previewOK||checkingView)&&previous&&!terminalFollowing(previous)?previous.scrollTop:null;
+ const readOutput=readTop!==null?previous.textContent:'',readPreview=readTop!==null?previous._preview:null,readView=readTop!==null?previous._scrollView:null;
+ resizeSheet();sheet.replaceChildren();if(hadFocus)queueMicrotask(()=>{if(focus.isConnected)focus.focus({preventScroll:true});else if(focus.id)q('#'+focus.id)?.focus({preventScroll:true});});
+ // Review keeps the conversation mounted and shows only the target and text.
+ // Sending still requires explicit confirmation against the verified pane.
+ const reading=tab==='conversation';
+ sheet.classList.toggle('reader-fullscreen',history);
+ if(history)readerBar();else{
+ const header=make('div','terminal-header'),title=make('h2','',phase==='review'?'Review input':reading?'Conversation':'Terminal');title.id='terminal-title';header.append(title,action('Close','terminal-close',close));sheet.append(header);
+ const who=make('div','terminal-identity'),copy=make('div'),portrait=make('img');portrait.src=window.AGENTSTACK_DEMO.portraitURL(name);portrait.alt='';portrait.onerror=()=>portrait.remove();copy.append(make('strong','',name),make('small','',reading?'Conversation record · read-only':'Cockpit session'));who.append(portrait,copy);
+ if(choice&&hasPanePicker())who.append(paneButton(choice.pane_label+' ⌄'));
+ sheet.append(who);
+ if(history&&enabled){
+  const tabs=make('div','conversation-tabs');tabs.setAttribute('role','tablist');
+  for(const [value,label]of[['conversation','Conversation'],['terminal','Terminal']]){const b=make('button','',label);b.type='button';b.setAttribute('role','tab');b.setAttribute('aria-selected',String(tab===value));b.disabled=busy();b.onclick=()=>switchTab(value);tabs.append(b);}
+  sheet.append(tabs);
+ }
+ }
+ let scroll=make('div','terminal-scroll'+(reading?' conversation-mode':history?' reader-terminal':''));sheet.append(scroll);
+ if(reading){
+  const view=conversation()?.element()||conversation()?.mount(name);if(view){scroll.append(view);queueMicrotask(()=>{conversation()?.restore();if(focus?.isConnected&&hadFocus)focus.focus({preventScroll:true});});}
+  const warning=make('p','terminal-message',message);warning.setAttribute('role','status');sheet.append(warning);
+  if(phase==='history-only')return;
+ }
+ if(phase==='loading'){if(!reading)scroll.append(make('p','terminal-help','Finding selectable panes…'));if(history)readerInputBar();return;}
+ if(phase==='choose'){
+  scroll.append(make('p','terminal-help','Choose the pane you want to view and send input to.'));
+  const paneList=make('div','terminal-choices');for(const c of choices){const b=action('','',()=>choose(c));b.append(make('strong','',c.pane_label),make('small','',c.name));paneList.append(b);}scroll.append(paneList);
+  if(message)scroll.append(make('p','terminal-help',message));scroll.append(action('Refresh panes','',list));if(history)readerInputBar();return;
+ }
+ if(['unavailable','changed'].includes(phase)){
+  if(!reading)scroll.append(make('p','terminal-result',phase==='changed'?'Pane changed':'Terminal unavailable'),make('p','terminal-help',message));
+  if(history){if(!reading)scroll.append(action('Refresh panes','',list));readerInputBar();}else sheet.append(action('Refresh panes','terminal-button',list));return;
+ }
+ let pre=null,actionsHost=sheet;
+ if(!reading){
+ const terminal=make('div','terminal-preview'),bar=make('div','terminal-preview-head');bar.append(make('span','terminal-stream',''),make('span','','Terminal tail'));pre=make('pre','terminal-output');pre.id='terminal-output';pre._wrapLines=history;terminal.append(bar,pre);scroll.append(terminal);
+ pre.addEventListener('scroll',refreshOutput,{passive:true});
+ pre.addEventListener('wheel',event=>{
+  terminalScrollGesture(pre,event.deltaY>0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey);
+ },{passive:true});
+ let touchPoint=null;
+ pre.addEventListener('touchstart',event=>{
+  const t=event.touches.length===1?event.touches[0]:null;
+  touchPoint=t?{id:t.identifier,x:t.clientX,y:t.clientY}:null;
+  terminalScrollGesture(pre,false);
+ },{passive:true});
+ pre.addEventListener('touchmove',event=>{
+  const t=event.touches.length===1?event.touches[0]:null;
+  if(!t||!touchPoint||t.identifier!==touchPoint.id){touchPoint=null;terminalScrollGesture(pre,false);return;}
+  // Finger moving up scrolls toward the tail; horizontal/pinch/upward
+  // scrolling must not release a view that only reached bottom by clamping.
+  const down=touchPoint.y-t.clientY,across=Math.abs(t.clientX-touchPoint.x);
+  touchPoint={id:t.identifier,x:t.clientX,y:t.clientY};
+  terminalScrollGesture(pre,down>across);
+ },{passive:true});
+ pre.addEventListener('touchend',()=>{touchPoint=null;},{passive:true});
+ pre.addEventListener('touchcancel',()=>{touchPoint=null;terminalScrollGesture(pre,false);},{passive:true});
+ pre.addEventListener('keydown',event=>{
+  terminalScrollGesture(pre,!event.defaultPrevented&&(['ArrowDown','PageDown','End'].includes(event.key)||event.key===' '&&!event.shiftKey));
+ });
+ const observed=make('div','terminal-observed');observed.append(make('span','','Latest '+(preview?.max_lines||120)+' lines · up to '+((preview?.max_bytes||12288)/1024)+' KiB'),make('span','terminal-age',''));scroll.append(observed,make('p','terminal-preview-note',''));
+ if(history){scroll.append(make('p','reader-terminal-meta'));const state=make('p','reader-terminal-state');state.setAttribute('role','status');scroll.append(state);}
+ }
+ if(history){
+  if(readTop!==null&&pre){terminalText(pre,readOutput);pre._preview=readPreview;pre._scrollView=readView;pre.scrollTop=readTop;}
+  readerInputBar();if(!reading)scroll.append(make('p','terminal-message',message));refreshOutput();return;
+ }
+ const questionHost=make('section','reader-question');questionHost.hidden=true;questionHost.setAttribute('aria-label','Question');scroll.append(questionHost);
+ if(['editing','preparing'].includes(phase)){
+  const keys=terminalKeys();if(keys)scroll.append(keys);
+  const label=make('label','terminal-compose-label','Your input');label.htmlFor='terminal-text';const field=make('textarea','terminal-text');field.id='terminal-text';field.rows=2;field.value=text;field.placeholder='Write one line…';field.autocomplete='off';field.spellcheck=false;field.disabled=phase==='preparing';
+  const count=make('span','',new TextEncoder().encode(inputText()).length+' / 4096 bytes'),meta=make('div','terminal-input-meta');meta.append(make('span','','One line + Enter'),count);
+  const error=inputErrorNote();field.setAttribute('aria-describedby','terminal-input-error');
+  scroll.append(label,field,meta,error,make('p','terminal-help','Check the terminal above before sending.'));
+  const actions=make('div','terminal-actions'),review=action(phase==='preparing'?'Preparing…':'Review input','terminal-primary',reviewInput);review.id='terminal-review';review.disabled=phase==='preparing'||!previewOK||!validText(inputText())||!!preview?.approval;
+  field.oninput=()=>{text=field.value;count.textContent=new TextEncoder().encode(inputText()).length+' / 4096 bytes';review.disabled=!previewOK||!validText(inputText())||!!preview?.approval;error.refresh();};field.onkeydown=e=>{if(e.key==='Enter')e.preventDefault();};actions.append(action('Cancel','',close),review);actionsHost.append(actions);
+ }else if(phase==='review'){
+  scroll.append(make('p','terminal-compose-label','Exact text to '+prepared.target.name),make('pre','terminal-exact',prepared.text));const enter=make('div','terminal-enter');enter.append(make('span','','After this text'),make('kbd','','Enter ↵'));scroll.append(enter,make('p','terminal-help','Sends once to this pane. It may be a shell. Existing terminal input may be combined with it.'));
+  const actions=make('div','terminal-actions');actions.append(action('Edit','',()=>{cancelIntent();phase='editing';render();}),action('Send once','terminal-primary terminal-confirm',send));actionsHost.append(actions);
+ }else{
+  const accepted=phase==='accepted',unknown=phase==='unknown';scroll.append(make('p','terminal-result',accepted?'Received by terminal':unknown?'Outcome unknown':phase==='sending'?'Sending once…':'Input not sent'),make('p','terminal-receipt',accepted?'Input and Enter received. This does not confirm the task is complete.':unknown?'Some input may have arrived. No automatic retry. Check the pane before writing again.':phase==='sending'?'Waiting for the terminal receipt.':'The input was refused or its confirmation expired.'));
+  if(accepted)scroll.append(make('p','terminal-result-note','The pane keeps updating while this sheet is open.'));
+  const actions=make('div','terminal-actions');actions.append(action('Close','',close));if(unknown){const shown=receipt;actions.append(action('Check receipt','terminal-primary',()=>{if(receipt===shown&&phase==='unknown')status();}));}else if(phase!=='sending')actions.append(action(accepted?'Write again':'Edit draft','terminal-primary',()=>{cancelIntent();phase='editing';render();}));sheet.append(actions);
+ }
+ if(!reading)scroll.append(make('p','terminal-message',message));
+ if(readTop!==null&&pre){terminalText(pre,readOutput);pre._preview=readPreview;pre._scrollView=readView;pre.scrollTop=readTop;}
+ refreshOutput();
+}
+sheet.addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.defaultPrevented){e.preventDefault();if(!dismissLayer())close();}});
+sheet.addEventListener('cancel',e=>{if(e.target!==sheet)return;e.preventDefault();if(!dismissLayer())close();});sheet.addEventListener('close',()=>{if(name&&!sheet.open)close();});
+function pauseView(){
+ if(!sheet.open)return;paused=true;checkingView=true;rememberView();clearTimeout(pollTimer);pollTimer=0;
+ previewController?.abort();previewController=null;
+ attachmentProbeController?.abort();attachmentProbeController=null;attachmentProbe='';
+ attachmentController?.abort();attachmentController=null;operationController?.abort();operationController=null;generation++;
+ // Settle the visible phase even if an already resolved response reaches its
+ // hidden-page guard without rejecting the aborted request.
+ if(phase==='sending'){phase='unknown';showSendReceipt(receipt);}
+ else if(phase==='preparing'){phase='editing';message='Input was not sent. Review again.';render();}
+ previewOK=false;
+ const review=q('#terminal-review');if(review)review.disabled=true;
+ const stop=q('#terminal-stop');if(stop)stop.disabled=true;
+ const confirm=q('.terminal-confirm');if(confirm)confirm.disabled=true;
+}
+function resumeView(){
+ if(!sheet.open||document.hidden||!enabled||phase==='changed')return;
+ if(phase==='review'&&prepared&&Date.now()>=reviewUntil){cancelIntent();phase='editing';message='Confirmation expired. Review again.';render();}
+ if(!choice){if(!busy()&&phase!=='unknown')list();return;}
+ poll(true);
+}
+function startPane(){if(startupReady&&!sheet.open&&!document.hidden&&(enabled||history))open(pane.name,pane.identity,'conversation');}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseView();else if(paused){paused=false;resumeView();}else if(pane)startPane();else restoreSavedView();});
+window.addEventListener('pagehide',()=>{rememberView();close(true,true);},true);
+window.OrreryMobileTerminal={open,close,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,refreshAgent:()=>q('.reader-input-bar')?.refreshPrimary?.(),canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
+ canLeave:()=>!busy()&&phase!=='unknown'&&!attachmentController};entries();
+const historyChecked=window.OrreryMobileConversation?window.OrreryMobileConversation.enabled():Promise.resolve(false);
+historyChecked.then(value=>{if(value!==true)return;history=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=enabled?'History · Terminal':'History enabled';entries();});
+const terminalChecked=readCapability(new AbortController()).then(value=>{capability=value;enabled=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=history?'History · Terminal':'Terminal enabled';entries();}).catch(()=>{});
+Promise.all([historyChecked,terminalChecked]).then(()=>{
+ startupReady=true;document.dispatchEvent?.(new Event('orrery-mobile-input-ready'));
+ if(pane){if(enabled||history)startPane();else pane.unavailable();}
+ else restoreSavedView();
+});
+})();

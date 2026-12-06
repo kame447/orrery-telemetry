@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 import copy
+import io
 import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
+import shlex
 import subprocess
 import sys
 
 import pytest
+
+from scripts.lib import codex_app_bridge_restart as refresh_bridge
+from service_teardown import TEST_LABEL_PREFIX
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('codex_plugin_trust', ROOT/'scripts/codex_plugin_trust.py')
@@ -17,7 +23,410 @@ SPEC.loader.exec_module(trust)
 OWN_SPEC = importlib.util.spec_from_file_location('codex_plugin_ownership', ROOT/'scripts/codex_plugin_ownership.py')
 ownership = importlib.util.module_from_spec(OWN_SPEC)
 OWN_SPEC.loader.exec_module(ownership)
+
+
+@pytest.fixture
+def bridge_restart_home(tmp_path, monkeypatch):
+    home = tmp_path / 'isolated home'
+    install = home / '.agentstack/integrations/codex_app'
+    runner = install / 'bin/run-bridge'
+    runner.parent.mkdir(parents=True)
+    runner.write_text('#!/bin/bash\nexit 0\n')
+    runner.chmod(0o700)
+    label = TEST_LABEL_PREFIX + '.bridge'
+    plist = home / 'Library/LaunchAgents' / f'{label}.plist'
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(plistlib.dumps({'Label': label, 'ProgramArguments': ['/bin/bash', str(runner)]}))
+    manifest = install / 'install-state.json'
+    manifest.write_text(json.dumps({
+        'tool': 'agentstack-codex-app', 'install_dir': str(install),
+        'launchd': {'enabled': True, 'label': label, 'path': str(plist)},
+    }))
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    log = tmp_path / 'service-calls'
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('PATH', str(tools) + ':' + os.environ['PATH'])
+    monkeypatch.setenv('BRIDGE_TEST_CALLS', str(log))
+
+    def fake(name, response):
+        script = tools / name
+        script.write_text(f'#!{sys.executable}\n' + r'''
+import json, os, sys
+with open(os.environ['BRIDGE_TEST_CALLS'], 'a') as stream:
+    stream.write(json.dumps(sys.argv[1:]) + '\n')
+''' + response)
+        script.chmod(0o700)
+
+    def calls():
+        return [json.loads(row) for row in log.read_text().splitlines()] if log.exists() else []
+
+    return install, runner, label, plist, manifest, fake, calls
+
+
+@pytest.mark.parametrize('mode', ['running', 'legacy-disabled', 'service-disabled', 'stopped', 'foreign', 'dry-run'])
+def test_core_update_restarts_only_the_owned_running_launchd_bridge(bridge_restart_home, monkeypatch, mode):
+    install, runner, label, plist, manifest, fake, calls = bridge_restart_home
+    monkeypatch.setattr(refresh_bridge.sys, 'platform', 'darwin')
+    record = json.loads(manifest.read_text())
+    if mode == 'legacy-disabled':
+        record['launchd']['enabled'] = False
+    elif mode == 'service-disabled':
+        record['service'] = {'kind': 'disabled'}
+    manifest.write_text(json.dumps(record))
+    saved = manifest.read_bytes(), plist.read_bytes()
+    loaded_runner = '/another/install/bin/run-bridge' if mode == 'foreign' else str(runner)
+    state = 'not running' if mode == 'stopped' else 'running'
+    info = f'job = {{\n    state = {state}\n    arguments = {{\n        /bin/bash\n        {loaded_runner}\n    }}\n}}\n'
+    fake('launchctl', f"if sys.argv[1] == 'print': print({info!r}, end='')\n")
+    if mode == 'foreign':
+        with pytest.raises(refresh_bridge.ownership.OwnershipUnknown, match='loaded launchd definition'):
+            refresh_bridge.restart(install, dry_run=False)
+    else:
+        refresh_bridge.restart(install, dry_run=mode == 'dry-run')
+    target = f'gui/{os.getuid()}/{label}'
+    expected = [] if mode in {'dry-run', 'legacy-disabled', 'service-disabled'} else [['print', target]]
+    if mode == 'running':
+        expected.append(['kickstart', '-k', target])
+    assert calls() == expected
+    assert (manifest.read_bytes(), plist.read_bytes()) == saved
+
+
+@pytest.mark.parametrize('mode', ['running', 'inactive', 'disabled', 'foreign', 'drop-in', 'dry-run', 'absent'])
+def test_core_update_restarts_only_the_enabled_active_wsl_bridge(bridge_restart_home, monkeypatch, mode):
+    install, runner, label, _, manifest, fake, calls = bridge_restart_home
+    monkeypatch.setattr(refresh_bridge.mobile_systemd, 'is_wsl', lambda: True)
+    path = Path.home() / '.config/systemd/user' / f'{label}.service'
+    path.parent.mkdir(parents=True)
+    record = json.loads(manifest.read_text())
+    record['launchd']['enabled'] = False
+    record['service'] = {'kind': 'disabled'}
+    manifest.write_text(json.dumps(record))
+    if mode != 'absent':
+        path.write_text(f'[Service]\nExecStart=/bin/bash "{runner}"\n[Install]\nWantedBy=default.target\n')
+    unit_state = 'disabled' if mode == 'disabled' else 'enabled'
+    state = 'inactive' if mode == 'inactive' else 'active'
+    fragment = '/another/unit.service' if mode == 'foreign' else path.resolve()
+    drop_in = '/etc/unit.conf' if mode == 'drop-in' else ''
+    reply = (f'LoadState=loaded\nActiveState={state}\nUnitFileState={unit_state}\n'
+             f'FragmentPath={fragment}\nDropInPaths={drop_in}\nNeedDaemonReload=no\n')
+    fake('systemctl', f"if sys.argv[2] == 'show': print({reply!r}, end='')\n")
+    if mode in {'foreign', 'drop-in'}:
+        with pytest.raises(refresh_bridge.ownership.OwnershipUnknown, match='loaded systemd Bridge service'):
+            refresh_bridge.restart(install, dry_run=False)
+    else:
+        refresh_bridge.restart(install, dry_run=mode == 'dry-run')
+    if mode == 'running':
+        observed, restarted = calls()
+        assert observed[:2] == ['--user', 'show']
+        assert restarted == ['--user', 'try-restart', '--', path.name]
+    elif mode in {'dry-run', 'absent'}:
+        assert calls() == []
+    else:
+        assert [call[1] for call in calls()] == ['show']
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='runs the macOS installer functions')
+def test_core_installer_restarts_bridge_after_installing_new_python(bridge_restart_home, tmp_path):
+    install, runner, label, _, _, fake, calls = bridge_restart_home
+    repo = tmp_path / 'checkout'
+    source = repo / 'integrations/codex_app'
+    relative = 'src/agentstack_codex_app/daemon.py'
+    for base, content in ((source, 'new\n'), (install, 'old\n')):
+        path = base / relative
+        path.parent.mkdir(parents=True)
+        path.write_text(content)
+    entry = source / 'plugin/scripts/run-mcp.sh'
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    info = f'job = {{\n    state = running\n    arguments = {{\n        /bin/bash\n        {runner}\n    }}\n}}\n'
+    fake('launchctl', f"""
+if sys.argv[1] == 'print':
+    print({info!r}, end='')
+else:
+    assert sys.argv[1:3] == ['kickstart', '-k']
+    assert open({str(install / relative)!r}).read() == 'new\\n'
+""")
+    text = (ROOT / 'scripts/install.sh').read_text()
+    main = text.split('\nmain() {', 1)[1]
+    assert main.index('\n  install_payload\n') < main.index('\n  restart_codex_app_bridge\n')
+
+    def installer_function(name):
+        start = f'{name}() {{\n'
+        return start + text.split(start, 1)[1].split('\n}\n', 1)[0] + '\n}\n'
+
+    settings = {'TIER': 'tier1', 'DRY_RUN': 'false', 'REPO_ROOT': str(repo),
+                'INSTALL_DIR': str(install.parents[1]), 'SCRIPT_DIR': str(ROOT / 'scripts'),
+                'PYTHON_BIN': sys.executable}
+    script = '\n'.join([
+        'set -eu', *(f'{key}={shlex.quote(value)}' for key, value in settings.items()),
+        'plan() { :; }', 'warn() { echo "$*" >&2; return 1; }',
+        installer_function('install_child_mcp_proxy'), installer_function('restart_codex_app_bridge'),
+        'install_child_mcp_proxy', 'restart_codex_app_bridge',
+    ])
+    done = subprocess.run(['/bin/bash', '-c', script], capture_output=True, text=True, timeout=15)
+    assert done.returncode == 0, done.stdout + done.stderr
+    target = f'gui/{os.getuid()}/{label}'
+    assert calls() == [['print', target], ['kickstart', '-k', target]]
+
+
+@pytest.fixture
+def fresh_python_entry(tmp_path):
+    """Synthetic module and login shell: no Mail, native process or credentials."""
+    package = tmp_path/'agentstack_mail';package.mkdir()
+    (package/'__init__.py').write_text('')
+    (package/'fresh_client.py').write_text(
+        'import json,sys\njson.load(sys.stdin)\nprint(sys.executable)\n')
+    core = tmp_path/'core';(core/'hooks').mkdir(parents=True)
+    runtime = tmp_path/'launch/runtime';runtime.mkdir(parents=True)
+    home = tmp_path/'providers/codex';home.mkdir(parents=True)
+    for name in ('check-codex-file-reservation.py','deny-llm-key-read.py'):
+        (core/'hooks'/name).write_text(
+            'import json,sys\nv=json.load(sys.stdin)\nprint(sys.executable)\nsys.exit(2 if v.get("deny") else 0)\n')
+    (core/'hooks/codex_shell_targets.py').touch()
+    (core/'hooks/deny-llm-key-read.sh').write_bytes((ROOT/'hooks/deny-llm-key-read.sh').read_bytes())
+    old = tmp_path/'old-python'
+    old.write_text('#!/bin/bash\nprintf old-python-used >&2\nexit 73\n');old.chmod(0o700)
+    login = tmp_path/'synthetic-login-shell'
+    login.write_text('#!/bin/bash\nexport AGENTSTACK_PYTHON='+shlex.quote(str(old))
+                     +'\nexec /bin/bash -c "$2"\n');login.chmod(0o700)
+    env = dict(os.environ, PYTHONPATH=str(tmp_path), AGENTSTACK_RUNTIME_MODE='fresh',
+               AGENTSTACK_FRESH_CLIENT_CONTEXT=str(tmp_path/'unused-context'),
+               AGENTSTACK_FRESH_LAUNCH_ID='synthetic-launch', AGENTSTACK_FRESH_LAUNCH_NONCE='synthetic-nonce',
+               AGENTSTACK_FRESH_PYTHON=sys.executable,
+               AGENTSTACK_FRESH_WRAPPER_ROOT=str(core), AGENTSTACK_FRESH_RUNTIME_DIR=str(runtime),
+               AGENTSTACK_FRESH_CODEX_HOME=str(home), AGENTSTACK_FRESH_CODEX_BIN=sys.executable,
+               AGENTSTACK_HOME=str(core), AGENTSTACK_LABEL_PREFIX=TEST_LABEL_PREFIX)
+    for key in ('AGENTSTACK_CLIENT_CONFIG','AGENTSTACK_GLOBAL_SERVER_CONFIG'):
+        env.pop(key,None)
+    return login, env
+
+
+def fresh_python_argv(entry):
+    if entry == 'session-hook':return ['/bin/bash',str(ROOT/'bin/agentstack-runtime-client'),entry]
+    name = {'hook':'run-hook.sh','reservation':'run-reservation-guard.sh',
+            'shell-reservation':'run-shell-reservation-guard.sh','key-read':'run-key-read-guard.sh'}[entry]
+    return ['/bin/bash',str(ROOT/'integrations/codex_app/plugin/scripts'/name)]
+
+
+@pytest.mark.parametrize('entry', ['hook','session-hook','reservation','shell-reservation','key-read'])
+def test_fresh_codex_restores_owned_environment_after_login_override(fresh_python_entry, tmp_path, entry):
+    login, env = fresh_python_entry
+    fields = {'AGENTSTACK_PYTHON':env['AGENTSTACK_FRESH_PYTHON'],
+              'AGENTSTACK_HOME':env['AGENTSTACK_FRESH_WRAPPER_ROOT'],
+              'AGENTSTACK_LABEL_PREFIX':TEST_LABEL_PREFIX,
+              'AGENTSTACK_RUNTIME_DIR':env['AGENTSTACK_FRESH_RUNTIME_DIR'],
+              'AGENTSTACK_HOOKS_DIR':str(Path(env['AGENTSTACK_FRESH_WRAPPER_ROOT'])/'hooks'),
+              'AGENTSTACK_CODEX_BIN':env['AGENTSTACK_FRESH_CODEX_BIN'],
+              'CODEX_HOME':env['AGENTSTACK_FRESH_CODEX_HOME'], 'AGENTSTACK_RUNTIME_MODE':'fresh'}
+    probe = 'import os,json,sys\njson.load(sys.stdin)\nprint(json.dumps({k:os.environ.get(k) for k in '+repr(list(fields))+'}))\n'
+    if entry in ('hook','session-hook'):(tmp_path/'agentstack_mail/fresh_client.py').write_text(probe)
+    else:
+        name = 'deny-llm-key-read.py' if entry == 'key-read' else 'check-codex-file-reservation.py'
+        (Path(env['AGENTSTACK_HOME'])/'hooks'/name).write_text(probe)
+    # Keep the test service label while overwriting only launch-owned values.
+    overwritten = [k+'='+('/wrong' if k!='AGENTSTACK_RUNTIME_MODE' else 'legacy')
+                   for k in fields if k!='AGENTSTACK_LABEL_PREFIX']
+    login.write_text('#!/bin/bash\nexport '+shlex.join(overwritten)+'\nexec /bin/bash -c "$2"\n')
+    result = subprocess.run(['/bin/bash',str(login),'-lc',shlex.join(fresh_python_argv(entry))],env=env,
+        input='{"hook_event_name":"SessionStart"}',capture_output=True,text=True,timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == fields
+
+
+@pytest.mark.parametrize('entry', ['hook','session-hook','reservation','key-read'])
+def test_fresh_codex_hook_uses_pinned_python_after_login_override(fresh_python_entry, entry):
+    login, env = fresh_python_entry
+    argv = fresh_python_argv(entry)
+    result = subprocess.run([str(login),'-lc',shlex.join(argv)],env=env,
+        input=json.dumps({'hook_event_name':'SessionStart'}),capture_output=True,text=True,timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == sys.executable
+    assert 'old-python-used' not in result.stderr
+
+
+@pytest.mark.parametrize('entry', ['hook','session-hook','reservation','key-read'])
+@pytest.mark.parametrize('invalid', ['missing','empty','relative','absent','nonexecutable','directory'])
+def test_fresh_codex_hook_rejects_missing_or_invalid_python(fresh_python_entry, tmp_path, entry, invalid):
+    login, env = fresh_python_entry
+    blocked = tmp_path/'not-executable';blocked.write_text('not an interpreter');blocked.chmod(0o600)
+    if invalid == 'missing':env.pop('AGENTSTACK_FRESH_PYTHON')
+    else:env['AGENTSTACK_FRESH_PYTHON'] = {
+        'empty':'','relative':'relative/python','absent':str(tmp_path/'absent'),
+        'nonexecutable':str(blocked),'directory':str(tmp_path)}[invalid]
+    argv = fresh_python_argv(entry)
+    result = subprocess.run([str(login),'-lc',shlex.join(argv)],env=env,
+        input=json.dumps({'hook_event_name':'SessionStart'}),capture_output=True,text=True,timeout=10)
+    assert result.returncode == 2
+    assert result.stderr == 'FRESH_CODEX_PYTHON_UNAVAILABLE\n'
+    assert result.stdout == ''
+
+
+@pytest.mark.parametrize('entry', ['hook','session-hook','reservation','key-read'])
+@pytest.mark.parametrize('damage', ['root-missing','home-missing','runtime-mismatch','binary-missing','nonce-missing'])
+def test_fresh_codex_refuses_incomplete_or_inconsistent_environment(fresh_python_entry, tmp_path, entry, damage):
+    _, env = fresh_python_entry
+    if damage == 'root-missing':env.pop('AGENTSTACK_FRESH_WRAPPER_ROOT')
+    elif damage == 'home-missing':env['AGENTSTACK_FRESH_CODEX_HOME']=str(tmp_path/'absent-home')
+    elif damage == 'runtime-mismatch':env['AGENTSTACK_FRESH_RUNTIME_DIR']=str(tmp_path)
+    elif damage == 'binary-missing':env['AGENTSTACK_FRESH_CODEX_BIN']=str(tmp_path/'absent')
+    else:env.pop('AGENTSTACK_FRESH_LAUNCH_NONCE')
+    result=subprocess.run(fresh_python_argv(entry),env=env,input='{}',capture_output=True,text=True,timeout=10)
+    assert result.returncode == 2 and result.stderr == 'FRESH_CODEX_ENV_UNAVAILABLE\n'
+    assert result.stdout == ''
+
+
+@pytest.mark.parametrize('entry', ['hook','session-hook','reservation','key-read'])
+def test_fresh_codex_refuses_legacy_context_conflict(fresh_python_entry, entry):
+    _, env = fresh_python_entry
+    env['AGENTSTACK_GLOBAL_SERVER_CONFIG']='/unrelated-legacy-context'
+    result=subprocess.run(fresh_python_argv(entry),env=env,input='{}',capture_output=True,text=True,timeout=10)
+    expected = 'FRESH_CONTEXT_REQUIRED' if entry == 'session-hook' else 'FRESH_CONTEXT_CONFLICT'
+    assert result.returncode == 2 and result.stderr == expected+'\n'
+    assert result.stdout == ''
+
+
+@pytest.mark.parametrize('entry', ['hook','reservation','key-read'])
+def test_fresh_codex_missing_payload_prelude_is_closed(fresh_python_entry, tmp_path, entry):
+    _, env = fresh_python_entry
+    runner=tmp_path/'orphan-runner.sh';runner.write_bytes(Path(fresh_python_argv(entry)[1]).read_bytes())
+    result=subprocess.run(['/bin/bash',str(runner)],env=env,input='{}',capture_output=True,text=True,timeout=10)
+    assert result.returncode == 2 and result.stderr == 'FRESH_CODEX_ENV_UNAVAILABLE\n'
+
+
+@pytest.mark.parametrize('entry', ['hook','session-hook','reservation','key-read'])
+def test_fresh_codex_accepts_launch_pinned_shared_provider_home(fresh_python_entry, tmp_path, entry):
+    _, env = fresh_python_entry
+    shared=tmp_path/'parent-client/providers/codex';shared.mkdir(parents=True)
+    env['AGENTSTACK_FRESH_CODEX_HOME']=str(shared)
+    result=subprocess.run(fresh_python_argv(entry),env=env,
+        input='{"hook_event_name":"SessionStart"}',capture_output=True,text=True,timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == sys.executable
+
+
+@pytest.mark.parametrize('entry', ['reservation','key-read'])
+def test_fresh_codex_guard_import_failure_is_closed(fresh_python_entry, entry):
+    login, env = fresh_python_entry
+    name = 'check-codex-file-reservation.py' if entry == 'reservation' else 'deny-llm-key-read.py'
+    (Path(env['AGENTSTACK_HOME'])/'hooks'/name).write_text('raise ImportError("synthetic broken interpreter environment")\n')
+    # Preserve the chosen Python while still exercising each guard's import failure.
+    result = subprocess.run(fresh_python_argv(entry),env=dict(env,AGENTSTACK_PYTHON=sys.executable),
+        input='{}',capture_output=True,text=True,timeout=10)
+    assert result.returncode == 2
+    assert 'FRESH_CODEX_GUARD_UNAVAILABLE' in result.stderr
+
+
+@pytest.mark.parametrize('entry', ['reservation','shell-reservation','key-read'])
+def test_fresh_codex_guard_policy_denial_stays_closed(fresh_python_entry, entry):
+    login, env = fresh_python_entry
+    result = subprocess.run([str(login),'-lc',shlex.join(fresh_python_argv(entry))],env=env,
+        input='{"deny":true}',capture_output=True,text=True,timeout=10)
+    assert result.returncode == 2
+    assert result.stdout.strip() == sys.executable
+
+
+@pytest.mark.parametrize('entry', ['reservation','key-read'])
+def test_legacy_guard_interpreter_failure_keeps_existing_behavior(fresh_python_entry, entry):
+    _, env = fresh_python_entry
+    env = dict(env, AGENTSTACK_RUNTIME_MODE='legacy', AGENTSTACK_PYTHON=str(Path(env['PYTHONPATH'])/'old-python'))
+    for key in ('AGENTSTACK_FRESH_CLIENT_CONTEXT','AGENTSTACK_FRESH_LAUNCH_ID','AGENTSTACK_FRESH_PYTHON'):
+        env.pop(key,None)
+    result = subprocess.run(fresh_python_argv(entry),env=env,input='{}',capture_output=True,text=True,timeout=10)
+    assert result.returncode == (2 if entry == 'reservation' else 0)
+    assert 'old-python-used' in result.stderr
+
+
+@pytest.mark.parametrize('entry', ['hook','reservation','key-read'])
+def test_fresh_desktop_hook_without_cli_launch_keeps_existing_python(tmp_path, entry):
+    plugin = tmp_path/'plugin';(plugin/'scripts').mkdir(parents=True)
+    runner = plugin/'scripts/run-hook.sh'
+    runner.write_bytes(Path(fresh_python_argv(entry)[1]).read_bytes())
+    source = plugin/'src/agentstack_codex_app';source.mkdir(parents=True)
+    (source/'hook_entry.py').write_text('import sys\nprint(sys.executable)\n')
+    (source/'__init__.py').write_text('')
+    (source/'fresh_bridge.py').write_text('import sys\nprint(sys.executable)\n')
+    core = tmp_path/'core';(core/'hooks').mkdir(parents=True)
+    (core/'hooks/deny-llm-key-read.sh').write_text('#!/bin/bash\nprintf "%s\\n" '+shlex.quote(sys.executable)+'\n')
+    env = dict(os.environ,AGENTSTACK_RUNTIME_MODE='fresh',AGENTSTACK_PYTHON=sys.executable,
+               AGENTSTACK_HOME=str(core), AGENTSTACK_LABEL_PREFIX=TEST_LABEL_PREFIX,
+               AGENTSTACK_FRESH_CLIENT_CONTEXT=str(tmp_path/'unused-context'),
+               AGENTSTACK_CODEX_APP_RUNTIME_DIR=str(tmp_path/'desktop-runtime'))
+    for key in ('AGENTSTACK_FRESH_LAUNCH_ID','AGENTSTACK_FRESH_PYTHON',
+                'AGENTSTACK_CLIENT_CONFIG','AGENTSTACK_GLOBAL_SERVER_CONFIG'):
+        env.pop(key,None)
+    result = subprocess.run(['/bin/bash',str(runner)],env=env,capture_output=True,text=True,timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == sys.executable
+
+
+def test_read_transport_optional_context_keeps_trust_defaults(tmp_path, monkeypatch):
+    calls = []
+    class Process:
+        stdin = io.BytesIO();stdout = io.BytesIO()
+        def poll(self):return 0
+    class Selector:
+        def register(self, *args):pass
+        def close(self):pass
+    def start(argv, **kwargs):
+        calls.append((argv, kwargs));return Process()
+    monkeypatch.setattr(trust.subprocess, 'Popen', start)
+    monkeypatch.setattr(trust.selectors, 'DefaultSelector', Selector)
+    monkeypatch.setenv('TRUST_DEFAULT_SENTINEL', 'kept')
+    server = trust.AppServer('/native', tmp_path, tmp_path);server.close()
+    assert calls[0][0] == ['/native', 'app-server']
+    assert calls[0][1]['env']['TRUST_DEFAULT_SENTINEL'] == 'kept'
+    explicit = {'AGENTSTACK_RUNTIME_MODE': 'fresh'}
+    server = trust.AppServer('/native', tmp_path, tmp_path,
+                            argv=['/native', '-c', 'owned=true', 'app-server'], environment=explicit)
+    server.close()
+    assert calls[1][0] == ['/native', '-c', 'owned=true', 'app-server']
+    assert calls[1][1]['env'] == {**explicit, 'CODEX_HOME': str(tmp_path)}
+    assert explicit == {'AGENTSTACK_RUNTIME_MODE': 'fresh'}
 PLUGIN_ID = 'agentstack-codex-app@agentstack-local'
+
+
+@pytest.mark.parametrize('failure', ['selector', 'spawn', 'register'])
+@pytest.mark.parametrize('cleanup_failure', [None, 'selector-close', 'stdin-close'])
+def test_constructor_failure_preserves_error_and_closes_available_resources(
+        tmp_path, monkeypatch, failure, cleanup_failure):
+    calls = []
+    original = OSError('original-constructor-failure')
+    class Pipe:
+        def __init__(self, name):self.name = name;self.closed = False
+        def close(self):
+            self.closed = True;calls.append(self.name + '-close')
+            if cleanup_failure == self.name + '-close':raise OSError('cleanup-failure')
+    class Process:
+        pid = 123456
+        stdin = Pipe('stdin');stdout = Pipe('stdout')
+        def poll(self):return None
+        def wait(self, **kwargs):calls.append(('wait', kwargs));return 0
+    process = Process()
+    class Selector:
+        def __init__(self):
+            calls.append('selector')
+            if failure == 'selector':raise original
+        def register(self, *args):calls.append('register');raise original
+        def close(self):
+            calls.append('selector-close')
+            if cleanup_failure == 'selector-close':raise OSError('cleanup-failure')
+    def spawn(*args, **kwargs):
+        calls.append('spawn')
+        if failure == 'spawn':raise original
+        return process
+    monkeypatch.setattr(trust.selectors, 'DefaultSelector', Selector)
+    monkeypatch.setattr(trust.subprocess, 'Popen', spawn)
+    monkeypatch.setattr(trust.os, 'killpg', lambda pid, sig: calls.append(('killpg', pid, sig)))
+    with pytest.raises(OSError) as error:trust.AppServer('/native', tmp_path, tmp_path)
+    assert error.value is original
+    if failure == 'selector':assert calls == ['selector']
+    elif failure == 'spawn':assert calls == ['selector', 'spawn', 'selector-close']
+    else:
+        assert calls == ['selector', 'spawn', 'register', 'selector-close',
+            ('killpg', process.pid, trust.signal.SIGTERM), ('wait', {'timeout': 2}),
+            'stdin-close', 'stdout-close']
+        assert process.stdin.closed and process.stdout.closed
 
 
 @pytest.fixture
@@ -34,6 +443,7 @@ def runtime(tmp_path, monkeypatch):
             for handler in group['hooks']:
                 n = len(hooks)
                 hooks.append({'key': f'owned:{n}', 'eventName': event,
+                              'matcher': group.get('matcher'),
                               'handler': {'type': 'command', 'command': handler['command'],
                                           'async': handler['async']},
                               'isManaged': False, 'source': 'plugin',
@@ -609,13 +1019,13 @@ def test_unstable_process_record_never_persists_unverified_identity(tmp_path, mo
     assert len(waits) == 19 and not Path(str(pidfile)+'.identity.json').exists()
 
 
-def test_both_pre_tool_use_hooks_are_in_the_reviewed_trust_write(runtime):
-    """同一イベントの予約guardと鍵読取guardを別々の所有hookとして確認する。"""
+def test_all_pre_tool_use_hooks_are_in_the_reviewed_trust_write(runtime):
     plan = plan_for(runtime)
     guards = [h for h in plan['hooks'] if h['eventName'] == 'PreToolUse']
-    assert len(guards) == 2
+    assert len(guards) == 3
     assert {h['handler']['command'] for h in guards} == {
         '"$PLUGIN_ROOT/scripts/run-reservation-guard.sh"',
+        '"$PLUGIN_ROOT/scripts/run-shell-reservation-guard.sh"',
         '"$PLUGIN_ROOT/scripts/run-key-read-guard.sh"',
     }
     assert plan['approved'] is False
@@ -626,16 +1036,18 @@ def test_both_pre_tool_use_hooks_are_in_the_reviewed_trust_write(runtime):
                for h in guards)
 
 
-@pytest.mark.parametrize('damage', ['missing', 'duplicate', 'unowned-command'])
+@pytest.mark.parametrize('damage', ['missing', 'duplicate', 'unowned-command', 'wrong-matcher'])
 def test_new_pre_tool_use_guard_must_be_present_unique_and_owned(runtime, damage):
     """fixtureだけを増やして所有確認や重複拒否を弱めない。"""
     hooks = runtime[3]['hooks']
-    guard = next(h for h in hooks if 'run-key-read-guard.sh' in h['handler']['command'])
+    guard = next(h for h in hooks if 'run-shell-reservation-guard.sh' in h['handler']['command'])
     if damage == 'missing':
         hooks.remove(guard)
     elif damage == 'duplicate':
-        reservation = next(h for h in hooks if 'run-reservation-guard.sh' in h['handler']['command'])
-        guard['handler'] = copy.deepcopy(reservation['handler'])
+        key_read = next(h for h in hooks if 'run-key-read-guard.sh' in h['handler']['command'])
+        guard['handler'] = copy.deepcopy(key_read['handler'])
+    elif damage == 'wrong-matcher':
+        guard['matcher'] = '.*'
     else:
         guard['handler']['command'] = '"$PLUGIN_ROOT/scripts/unreviewed.sh"'
     with pytest.raises(trust.TrustUnavailable):

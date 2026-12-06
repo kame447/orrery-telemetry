@@ -1,8 +1,10 @@
 """One consumer adapter over the existing transport/admission API, including older helpers."""
+from collections import defaultdict
 import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 
 def lstat_if_present(path):
@@ -37,7 +39,92 @@ class LegacyConsumer:
         selector={'pane':target} if re.fullmatch(r'%[0-9]+',target) else ({'window':target} if re.fullmatch(r'@[0-9]+',target) else {'session':target.split(':',1)[0]})
         return self.tmux['legacy_admission'](self.transport,self.home,operation=operation,api=self.api,proof_reader=self.proof_reader,**selector)
 
-    def admitted_argv(self,args):
+    def dashboard_observations(self, sessions, captures, variables):
+        """Read one refresh's singleton legacy panes against shared snapshots."""
+        if (any(options not in {('-J', '-S', '-45'), ('-J',), ('-J', '-e')} for options in captures.values())
+                or any(key != 'PARENT_AGENT' for keys in variables.values() for key in keys)):
+            return {}, {}
+        names = captures.keys() | variables.keys()
+        deadline = time.monotonic() + 5
+        read_proofs = self.proof_reader or self.tmux['global_proofs']
+        if read_proofs(self.home, api=self.api, deadline=deadline):
+            # Keep the ordinary per-target admission in mixed installations.
+            return {}, {}
+
+        def observe_panes():
+            groups = defaultdict(list)
+            for row in self.tmux['panes'](self.transport, all_panes=True, deadline=deadline):
+                if row['session'] in names:
+                    groups[row['session']].append(row)
+            return groups
+
+        before = observe_panes()
+        targets = {}
+        for name in names:
+            rows = before.get(name, ())
+            if len(rows) != 1:
+                continue  # Preserve the ordinary selector for multi-pane sessions.
+            row, session = rows[0], sessions[name]
+            if (str(self.transport.server_pid), row['session_id'], row['pid']) == (
+                    session.get('server_pid'), session.get('session_id'), session.get('pane_pid')):
+                targets[name] = row
+        if not targets:
+            return {}, {}
+        snapshot = self.tmux['module_api']('process_observation')['process_snapshot']
+        births = snapshot(deadline=deadline) or {}
+        screens, environment = {}, {}
+        for name, row in targets.items():
+            if row['pid'] not in births:
+                continue
+            if name in captures:
+                result = self.transport.command('capture-pane', '-p', '-t', row['pane_id'],
+                                                *captures[name], deadline=deadline)
+                screens[name] = result.stdout if result.returncode == 0 else None
+            for key in variables.get(name, ()):
+                result = self.transport.command('show-environment', '-t', row['session_id'], key, deadline=deadline)
+                environment.setdefault(name, {})[key] = result.stdout.rstrip('\n') if result.returncode == 0 else ''
+
+        after = observe_panes()
+        current = snapshot(deadline=deadline) or {}
+        pure_legacy = not read_proofs(self.home, api=self.api, deadline=deadline)
+        for name, row in targets.items():
+            pid = row['pid']
+            if (pure_legacy and before[name] == after.get(name)
+                    and pid in current and pid in births and current[pid][2] == births[pid][2]):
+                continue
+            # Do not publish data from a pane that changed during the reads.
+            if name in captures:
+                screens[name] = None
+            if name in variables:
+                environment[name] = dict.fromkeys(variables[name], '')
+        return screens, environment
+
+    def submit_text(self,pane,text,*,on_wait=None,notice=None,prepare_mcp=False,on_owned_draft=None,on_trace=None,
+                    on_draft_failure=None,retry_pending=False,message_read=None):
+        if not re.fullmatch(r'%[0-9]+',pane):
+            return 'refused'
+        self.admission(pane,'input')
+        def admitted():
+            return (bool(self.admission(pane,'input'))
+                    and (notice is None or notice.current()))
+
+        def command(*args, **kwargs):
+            if notice is not None and args[0] in {'paste-buffer', 'send-keys'} and not notice.current():
+                return subprocess.CompletedProcess(args, 1, '', '')
+            return self.transport.command(*args, **kwargs)
+
+        return self.tmux['module_api']('pane_submission')['submit'](
+            command,admitted,pane,text,on_wait=on_wait,
+            claim_handoff=notice.claim if notice is not None else None,
+            **({'enter_handoff': notice} if notice is not None else {}),
+            **({'on_owned_draft': on_owned_draft} if on_owned_draft is not None else {}),
+            **({'on_trace': on_trace} if on_trace is not None else {}),
+            **({'on_draft_failure': on_draft_failure} if on_draft_failure is not None else {}),
+            **({'retry_pending': True} if retry_pending else {}),
+            **({'prepare_mcp': True} if prepare_mcp else {}),
+            **({'message_read': message_read} if message_read is not None else {}))
+
+    def admitted_argv(self,args,*,_creation=None):
         args=list(args)
         if not args:raise self.tmux['TargetError']('TMUX_TARGET_INPUT_INVALID')
         command=args[0]
@@ -55,7 +142,13 @@ class LegacyConsumer:
             name_index=args.index('-s')+1
             if name_index>=len(args):raise self.tmux['TargetError']('TMUX_TARGET_INPUT_INVALID')
             existing=self.transport.command('list-sessions','-F','#{session_name}')
-            if existing.returncode:raise self.tmux['TargetError']('TMUX_TARGET_UNAVAILABLE')
+            if existing.returncode:
+                if not server_absent(existing) or (existing.stdout or '').strip():
+                    raise self.tmux['TargetError']('TMUX_TARGET_UNAVAILABLE')
+                # Keep this observation local to command(); an interactive
+                # handoff only needs the admitted argv. Transport.command()
+                # has checked the same safe socket before and after inventory.
+                if _creation is not None:_creation['recreating']=True
             if args[name_index] in existing.stdout.splitlines():
                 # -A may attach an existing session. Creation is not permission
                 # to bypass the same current-target guard.
@@ -78,6 +171,30 @@ class LegacyConsumer:
         return [*self.transport.argv,*args]
 
     def command(self,args,**kwargs):
+        # Absence needs no target/process admission, but must be proved on the
+        # same pinned endpoint. Existing targets still pass every normal gate.
+        # Do not turn arbitrary pane/socket/permission failures into absence.
+        if len(args) == 3 and args[:2] == ['has-session', '-t']:
+            target = args[2].removeprefix('=')
+            if (args[2].startswith(('=', '$'))
+                    and re.fullmatch(r'[A-Za-z0-9_.-]+|\$[0-9]+', target)):
+                def names():
+                    reply = self.command(['list-sessions', '-F', '#{session_id}\t#{session_name}'])
+                    if reply.returncode:
+                        raise self.tmux['TargetError']('TMUX_TARGET_UNAVAILABLE')
+                    rows = []
+                    for line in reply.stdout.splitlines():
+                        fields = line.split('\t')
+                        if len(fields) != 2 or re.fullmatch(r'\$[0-9]+', fields[0]) is None or not fields[1]:
+                            raise self.tmux['TargetError']('TMUX_TARGET_UNAVAILABLE')
+                        rows.append(tuple(fields))
+                    return rows
+                before = names()
+                if not any(target in row for row in before):
+                    if names() != before:
+                        raise self.tmux['TargetError']('TMUX_TARGET_CHANGED')
+                    return subprocess.CompletedProcess(self.transport.argv + list(args), 1, '',
+                                                       "can't find session: " + target + '\n')
         inventory = bool(args) and args[0] in ('list-sessions', 'list-panes') and '-t' not in args
         if inventory:
             # Read the pinned destination afresh. ENOENT is a known empty
@@ -89,7 +206,8 @@ class LegacyConsumer:
                 return subprocess.CompletedProcess(self.transport.argv + list(args), 0, '', '')
             if current.identity != self.transport.identity:
                 raise self.tmux['TargetError']('TMUX_SOCKET_CHANGED')
-        argv=self.admitted_argv(args)
+        creation={}
+        argv=self.admitted_argv(args,_creation=creation) if args and args[0]=='new-session' else self.admitted_argv(args)
         creating=args and args[0]=='new-session' and self.transport.identity is None
         if creating:self.tmux['private_directory'](self.transport.path.parent,create=True)
         elif self.transport.identity is None:raise self.tmux['TargetError']('TMUX_TARGET_UNAVAILABLE')
@@ -104,7 +222,11 @@ class LegacyConsumer:
             if current.identity is not None and current.identity != self.transport.identity:
                 raise self.tmux['TargetError']('TMUX_SOCKET_CHANGED')
             return subprocess.CompletedProcess(argv, 0, '', '')
-        if creating and result.returncode==0:self.transport.identity=self.tmux['validate_socket'](self.transport.path)
+        if (creating or creation.get('recreating')) and result.returncode==0:
+            # tmux may replace its stale socket when starting a new server.
+            # Re-pin only after a successful creation, never an unknown error.
+            self.transport.identity=self.tmux['validate_socket'](self.transport.path)
+            if creation.get('recreating'):self.transport.server_pid=None
         return result
 
     def stop_group(self,target):

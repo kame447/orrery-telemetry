@@ -25,13 +25,17 @@ import subprocess
 import sys
 import tempfile
 
-BEGIN = {p: f'<!-- >>> claude-agent-stack (managed: agentstack-{p}-setup) -->'.encode() for p in ('claude', 'codex', 'harness')}
+BEGIN = {p: f'<!-- >>> claude-agent-stack (managed: agentstack-{p}-setup) -->'.encode()
+         for p in ('claude', 'codex', 'harness', 'gemini')}
 END = b'<!-- <<< claude-agent-stack -->'
+CURRENT_RENDERER = 'literal-v3'
 MESSAGES = {
     'identity-unavailable': 'This session is not participating in ORRERY; use agent-start <workdir> (Claude) or agent-start-codex <workdir> (Codex) to start a coordinated session.',
     'identity-binding-unresolved': 'This session has an ORRERY registration but its identity binding is unresolved; ask the operator to run agentstack-doctor and recover the existing identity before retrying.',
 }
 TERMINAL = {'complete', 'retained', 'uninstalled'}
+MOUNTINFO = Path('/proc/self/mountinfo')
+MOUNT_ESCAPE = re.compile(r'\\([0-7]{3})')
 
 
 class Refused(Exception):
@@ -88,13 +92,28 @@ def replace_block(data, block):
     return data + (b'\n' if data and not data.endswith(b'\n') else b'') + block
 
 
-def harness_template(shared):
+def _harness_sections():
+    return Path(__file__).with_name('harness_instructions.md').read_bytes().split(
+        b'<!-- Instance scope reservations -->\n', 1)
+
+
+def instance_scope_active(install):
+    if not os.path.lexists(Path(install) / 'connections/local.json'):
+        return False
+    return runpy.run_path(str(Path(__file__).with_name('instance_scope.py')))['read_scope'](install) is not None
+
+
+def harness_template(shared, *, instance=False):
     """Compose neutral instructions from explicitly bounded shared sections.
 
     Include boundaries live in the neutral template. A changed or duplicated
     boundary is an error, never a successful render with missing safety rules.
     """
-    template = Path(__file__).with_name('harness_instructions.md').read_bytes()
+    template, instance_reservations = _harness_sections()
+    if instance:
+        start = template.index(b'## File reservations')
+        end = template.index(b'## Messaging Other Agents', start)
+        template = template[:start] + instance_reservations + b'\n' + template[end:]
     def include(match):
         start, end = match.group(1), match.group(2)
         if shared.splitlines().count(start) != 1 or shared.splitlines().count(end) != 1:
@@ -107,10 +126,19 @@ def harness_template(shared):
     return re.sub(rb'^<!-- include: (.+) UNTIL (.+) -->$', include, template, flags=re.M)
 
 
+def tool_refusal_block():
+    """The same neutral rule for launchers that supply only the refusal section."""
+    template, _ = _harness_sections()
+    heading = b'## Tool refusals\n'
+    if template.splitlines().count(heading.rstrip()) != 1:
+        raise Refused('INSTRUCTION_SHARED_SECTION_INVALID', heading.decode().strip())
+    return template[template.index(heading):]
+
+
 @cache
-def render(provider, template, install, project, renderer='literal-v2'):
-    if provider == 'harness':
-        template = harness_template(template)
+def render(provider, template, install, project, renderer=CURRENT_RENDERER, *, instance=False):
+    if provider in ('harness', 'gemini'):
+        template = harness_template(template, instance=instance)
     if renderer == 'legacy-sed-v1':
         # These are the actual released sed replacement rules (including '&',
         # backslashes and the delimiter). A sed error cannot prove provenance.
@@ -121,9 +149,23 @@ def render(provider, template, install, project, renderer='literal-v2'):
         body = r.stdout
     else:
         body = template.replace(b'__AGENTSTACK_HOME__', str(install).encode()).replace(b'__AGENTSTACK_PROJECT_KEY__', (project or '<set AGENTSTACK_PROJECT_KEY>').encode())
+    if renderer == 'literal-v2':
+        # Reproduce archived blocks byte for byte when checking provenance.
         for key, text in MESSAGES.items():
             body = body.replace(('__ORRERY_' + key.upper().replace('-', '_') + '__').encode(), text.encode())
     return BEGIN[provider] + b'\n' + body + (b'' if body.endswith(b'\n') else b'\n') + END + b'\n'
+
+
+def _instance_provider_template(catalog, provider):
+    template = next(item['template'].encode() for item in catalog
+                    if item['provider'] == provider and item.get('scope_mode') == 'instance')
+    # Keep the catalog snapshot intact for provenance and omit its diagnostic
+    # paragraphs when generating current instance-scoped instructions.
+    return re.sub(
+        rb'^If [^\n]+\nan ORRERY hook can report this diagnostic:\n\n'
+        rb'> `__ORRERY_IDENTITY_(?:UNAVAILABLE|BINDING_UNRESOLVED)__`\n{2,}',
+        b'', template, flags=re.M,
+    )
 
 
 def acl(path):
@@ -151,6 +193,48 @@ def set_attr(path, name, value):
 
 def has_marker(data):
     return any(marker in (data or b'') for marker in (*BEGIN.values(), END))
+
+
+def _running_in_wsl():
+    return sys.platform == 'linux' and 'microsoft' in os.uname().release.lower()
+
+
+def _drvfs_metadata(path, st):
+    """Return the mount's Linux metadata setting, or None for unproven DrvFs."""
+    if not _running_in_wsl():
+        return None
+    device = f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'
+    matches = []
+    try:
+        for line in MOUNTINFO.read_text(encoding='utf-8', errors='surrogateescape').split('\n'):
+            left, separator, right = line.partition(' - ')
+            fields, filesystem = left.split(), right.split()
+            if not separator or len(fields) < 6 or len(filesystem) != 3:
+                continue
+            mount = Path(MOUNT_ESCAPE.sub(lambda m: chr(int(m[1], 8)), fields[4]))
+            if mount.is_absolute() and path.is_relative_to(mount):
+                filesystem_options = filesystem[2].split(',')
+                drvfs = filesystem[0] == 'drvfs' or (filesystem[0] == '9p'
+                    and any(opt.split(';', 1)[0] == 'aname=drvfs' for opt in filesystem_options))
+                options = re.split('[;,]', fields[5] + ',' + filesystem[2])
+                metadata = any(opt.split('=', 1)[0] == 'metadata' for opt in options) if drvfs else None
+                matches.append((len(mount.parts), fields[2], metadata))
+    except OSError:
+        return None
+    if not matches:
+        return None
+    depth = max(match[0] for match in matches)
+    active = {metadata for length, mounted_device, metadata in matches
+              if length == depth and mounted_device == device}
+    return active.pop() if len(active) == 1 else None
+
+
+def _drvfs_synthetic_mode(path, st):
+    # DrvFs without Linux metadata repeats the Windows user's effective
+    # permissions in all three groups of Linux mode bits.
+    mode = stat.S_IMODE(st.st_mode)
+    permissions = mode & 7
+    return mode == permissions * 0o111 and _drvfs_metadata(path, st) is False
 
 
 def snapshot(path, *, source_candidate=False):
@@ -191,7 +275,8 @@ def snapshot(path, *, source_candidate=False):
     except FileNotFoundError:
         st = None
     if st:
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_mode & 0o022 and not _drvfs_synthetic_mode(resolved, st)):
             raise Refused('INSTRUCTION_PATH_UNSAFE', resolved)
         data = resolved.read_bytes()
         # Automatic discovery reads unrelated notes but never selects them for
@@ -242,11 +327,63 @@ def sync_dir(path):
         os.close(fd)
 
 
-def atomic(path, data, *, entry=None):
+def _same_instruction_file(st, planned):
+    return (stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+            and (st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode), st.st_nlink)
+            == (planned['dev'], planned['ino'], planned['mode'], planned['nlink']))
+
+
+def _write_and_check(stream, data):
+    stream.seek(0)
+    remaining = memoryview(data)
+    while remaining:
+        written = stream.write(remaining)
+        if not written:
+            raise OSError('short write')
+        remaining = remaining[written:]
+    stream.truncate()
+    os.fsync(stream.fileno())
+    stream.seek(0)
+    if stream.read() != data:
+        raise OSError('written content did not match')
+
+
+def _write_drvfs(path, data, entry, old, backup):
+    # Replacing a DrvFs inode can replace an explicit Windows ACL with one
+    # inherited from its parent. Write to the verified inode instead.
+    if not backup:
+        raise Refused('INSTRUCTION_DRVFS_BACKUP_REQUIRED', path)
+    with os.fdopen(os.open(backup, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as saved:
+        st = os.fstat(saved.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+            raise Refused('INSTRUCTION_PATH_UNSAFE', backup)
+        original = saved.read()
+    if original != old:
+        raise Refused('INSTRUCTION_PLAN_CHANGED', backup)
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+b', buffering=0) as stream:
+        planned = entry['metadata']
+        if not _same_instruction_file(os.fstat(stream.fileno()), planned) or stream.read() != original:
+            raise Refused('INSTRUCTION_PLAN_CHANGED', path)
+        try:
+            _write_and_check(stream, data)
+            if not _same_instruction_file(path.lstat(), planned):
+                raise Refused('INSTRUCTION_PLAN_CHANGED', path)
+        except BaseException:
+            try:
+                _write_and_check(stream, original)
+            except OSError as exc:
+                raise Refused('INSTRUCTION_DRVFS_RESTORE_FAILED', f'{path}; backup: {backup}') from exc
+            raise
+
+
+def atomic(path, data, *, entry=None, backup=None):
     path = Path(path)
     if entry:
         path.parent.mkdir(parents=True, exist_ok=True)
         old = verify(entry, entry['before_sha256'])
+        if old is not None and _drvfs_metadata(path, path.lstat()) is not None:
+            _write_drvfs(path, data, entry, old, backup)
+            return
         old_acl = acl(path) if old is not None else b''
         old_attrs = attrs(path) if old is not None else {}
         mode = entry['metadata']['mode'] if old is not None else 0o600
@@ -352,7 +489,12 @@ class Engine:
             home = Path(self.env.get('CODEX_HOME') or str(Path(self.env['HOME']) / '.codex')).absolute(); name = 'AGENTS.md'
         self.home, self.target = home, home / name
         self.template_home = Path(self.env.get('AGENTSTACK_TEMPLATE_HOME') or self.install)
-        self.template = (self.template_home / provider / name).read_bytes()
+        self.project_template = (self.template_home / provider / name).read_bytes()
+        self.template = self.project_template
+        self.catalog = json.loads(Path(__file__).with_name('instruction_templates.json').read_bytes())
+        if instance_scope_active(self.install):
+            self.template = _instance_provider_template(self.catalog, provider)
+            self.project = ''
         self.block = render(provider, self.template, str(self.install), self.project)
         self.target_entry, _ = snapshot(self.target)
         self.ledger = self.install / 'backups/instruction-migration' / provider / sha(self.target_entry['resolved_path'].encode())
@@ -360,7 +502,6 @@ class Engine:
         runtime = Path(self.env.get('AGENTSTACK_RUNTIME_DIR') or self.install / 'runtime').resolve()
         if self.ledger.resolve().is_relative_to(runtime) or runtime.is_relative_to(self.ledger.resolve()):
             raise Refused('INSTRUCTION_PATH_UNSAFE', 'migration ledger overlaps runtime')
-        self.catalog = json.loads((Path(__file__).parent / 'instruction_templates.json').read_bytes())
 
     def receipt(self):
         if not self.receipt_path.exists() and not self.receipt_path.is_symlink():
@@ -382,8 +523,10 @@ class Engine:
         # Deterministic selection also when a historical template did not use
         # every placeholder: separate-process plans must have identical bytes.
         candidates = sorted({self.project, self.legacy_project, str(path.parent), ''})
-        templates = ([{'template_id': sha(self.template), 'template': self.template.decode(),
-                       'renderer_id': 'literal-v2'}] if provider == self.provider else [])
+        templates = ([{'template_id': sha(template), 'template': template.decode(),
+                       'renderer_id': CURRENT_RENDERER}
+                      for template in dict.fromkeys((self.template, self.project_template))]
+                     if provider == self.provider else [])
         templates += [item for item in self.catalog if item['provider'] == provider]
         for item in templates:
             for project in candidates:
@@ -471,7 +614,7 @@ class Engine:
         entry.update(before_sha256=sha(data) if data is not None else None, after_sha256=sha(after),
                      before_block_sha256=sha(b) if b else None, after_block_sha256=sha(self.block) if target else (None if known else (sha(b) if b else None)),
                      template_id=sha(self.template) if target else known,
-                     render_inputs=(proof['render_inputs'] if not target and proof else {'install_home':str(self.install),'project_key':self.project or None,'renderer_id':'literal-v2' if target else 'legacy-sed-v1'}),
+                     render_inputs=(proof['render_inputs'] if not target and proof else {'install_home':str(self.install),'project_key':self.project or None,'renderer_id':CURRENT_RENDERER if target else 'legacy-sed-v1'}),
                      git_state='not-source' if target else git_state(path), strategy='atomic-referent' if target or known else 'read-only')
         return entry
 
@@ -589,7 +732,8 @@ class Engine:
                     r['sources_progress'].append({'path_sha256':key,'backup':backup,'stage':'backed_up'});self.save(r)
             self.save(r,'writing')
             if target['before_sha256'] != target['after_sha256']:
-                atomic(target['resolved_path'],replace_block(current or b'',self.block),entry=target)
+                atomic(target['resolved_path'],replace_block(current or b'',self.block),entry=target,
+                       backup=r['target_backup'])
         elif digest != target['after_sha256']:
             raise Refused('INSTRUCTION_PLAN_CHANGED', target['requested_path'])
         verify(target,target['after_sha256'],completed=True)
@@ -605,7 +749,7 @@ class Engine:
             data=snapshot(entry['requested_path'])[1]
             digest=sha(data) if data is not None else None
             if digest==entry['before_sha256']:
-                atomic(entry['resolved_path'],replace_block(data,b''),entry=entry)
+                atomic(entry['resolved_path'],replace_block(data,b''),entry=entry,backup=progress['backup'])
             elif digest!=entry['after_sha256']:
                 raise Refused('INSTRUCTION_PLAN_CHANGED',entry['requested_path'])
             verify(entry,entry['after_sha256'],completed=True)
@@ -626,8 +770,8 @@ class Engine:
                 raise Refused('INSTRUCTION_PLAN_CHANGED','edited managed block retained')
             if block and not dry_run:
                 entry['before_sha256']=sha(data)
-                self.backup(entry,sha(canonical({'uninstall':r['plan_id'],'before':sha(data)})))
-                atomic(entry['resolved_path'],replace_block(data,b''),entry=entry)
+                backup=self.backup(entry,sha(canonical({'uninstall':r['plan_id'],'before':sha(data)})))
+                atomic(entry['resolved_path'],replace_block(data,b''),entry=entry,backup=backup)
             if not dry_run:
                 self.save(r,'uninstalled')
         return r
@@ -758,10 +902,14 @@ def instruction_observation(provider, home, wrapper, cwd):
                           for f in result['findings'] if f['block_sha256']]}
 
 
-def provider_instructions(home, provider, wrapper, project, *, configure=False):
+def provider_instructions(home, provider, wrapper, project, *, configure=False, template_home=None):
     if provider not in ('claude','codex'):return
     name='CLAUDE.md' if provider=='claude' else 'AGENTS.md'
-    template=(Path(wrapper)/provider/name).read_bytes()
+    template=(Path(template_home if template_home is not None else wrapper)/provider/name).read_bytes()
+    if instance_scope_active(wrapper):
+        catalog = json.loads(Path(__file__).with_name('instruction_templates.json').read_bytes())
+        template = _instance_provider_template(catalog, provider)
+        project = ''
     block=render(provider,template,str(wrapper),project)
     path=Path(home)/name
     if path.is_symlink():
@@ -773,6 +921,35 @@ def provider_instructions(home, provider, wrapper, project, *, configure=False):
         return
     entry['before_sha256']=sha(data) if data is not None else None
     atomic(entry['resolved_path'],replace_block(data or b'',block),entry=entry)
+
+
+def print_session_notices(findings, engine):
+    notices = [finding for finding in findings if finding['kind'] not in ('current', 'missing')]
+    if not notices:
+        return
+    setup = f'agentstack-{engine.provider}-setup'
+    actions = {
+        'legacy': f'Run {setup} in this working directory and review the migration plan.',
+        'duplicate': 'Run agentstack-doctor in this working directory and review the cleanup command for this copy.',
+        'malformed': f'Review and fix the managed block markers, then run {setup} --check.',
+        'unknown': f'Check the reported file path and access error, then run {setup} --check.',
+    }
+    count = len(notices)
+    print(f'ORRERY instruction migration: {count} {"notice" if count == 1 else "notices"}.')
+    print('Ask the operator to review these findings:')
+    for finding in notices:
+        kind = finding['kind']
+        path = finding['source_path']
+        if kind == 'edited':
+            action = f'Compare the block with {setup} --print and move any personal edits outside the markers. '
+            if path == str(engine.target):
+                action += 'Replace the marked block with the reviewed current block.'
+            else:
+                action += 'Once the current user block is in place, remove this obsolete marked block.'
+        else:
+            action = actions[kind]
+        detail = f' ({finding["reason"]!r})' if finding['reason'] else ''
+        print(f'- {path!r} [{kind}]{detail}. {action}')
 
 
 def cli(argv=None):
@@ -796,8 +973,7 @@ def cli(argv=None):
             sys.stdout.buffer.write(e.block);return 0
         findings=e.detect(args.path)
         if args.session_notices:
-            count=sum(x['kind'] not in ('current','missing') for x in findings)
-            if count:print(f'ORRERY instruction migration: {count} notices; ask the operator to run agentstack-doctor.')
+            print_session_notices(findings, e)
             return 0
         result={'schema_version':2,'action':action,'provider':args.provider,'target_path':str(e.target),'stage':None,'plan_id':None,'plan':None,'apply_argv':[],'findings':findings,'reason':None,'next_argv':[]}
         status=0

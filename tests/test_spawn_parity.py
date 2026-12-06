@@ -1,6 +1,7 @@
 """Standard spawn contracts, using fixture catalogs and no live runtimes."""
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
 from types import SimpleNamespace
 
 import pytest
@@ -11,13 +12,14 @@ from dashboard import managed_catalog, server
 @pytest.fixture
 def catalog(monkeypatch):
     rows = [
-        {'id': provider, 'models': [{'id': provider + '-fixture', 'harnesses': [
+        {'id': provider, 'kind': 'deepseek' if provider == 'deepseek' else 'strata',
+         'models': [{'id': provider + '-fixture', 'harnesses': [
             {'id': 'dsh', 'available': True, 'efforts': ['low', 'high'],
              'default_effort': 'high', 'effort_source': 'harness'},
             {'id': 'hermes', 'available': True, 'efforts': None,
              'default_effort': None, 'effort_source': 'unknown'},
         ]}]}
-        for provider in ('deepseek', 'strata')
+        for provider in ('deepseek', 'strata', 'strata-epyc')
     ]
     monkeypatch.setattr(server, '_spawn_catalog_providers', lambda: rows)
     monkeypatch.setattr(server, '_mcp_call', lambda *a, **k: pytest.fail('unexpected registration'))
@@ -95,7 +97,8 @@ def test_native_aliases_keep_existing_dispatch(monkeypatch, provider, aliases):
         assert server.do_spawn({**payload, 'harness': alias, 'helper_model': 'same'}) == expected
 
 
-@pytest.mark.parametrize('provider,harness', [('deepseek', 'dsh'), ('strata', 'hermes')])
+@pytest.mark.parametrize('provider,harness', [('deepseek', 'dsh'), ('strata', 'hermes'),
+                                            ('strata-epyc', 'dsh'), ('strata-epyc', 'hermes')])
 @pytest.mark.parametrize('asynchronous', [False, True])
 def test_registration_binding_and_response_use_standard_name_contract(
         preview, monkeypatch, tmp_path, provider, harness, asynchronous):
@@ -183,7 +186,8 @@ def test_cleanup_result_preserves_canonical_state(preview, monkeypatch, tmp_path
         def wait(self, timeout=None):
             return 2
     monkeypatch.setattr(server.subprocess, 'Popen', lambda *a, **k: Proc())
-    monkeypatch.setattr(server, '_tmux_run', lambda *a, **k: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(server, '_tmux_run',
+                        lambda args, **kwargs: CompletedProcess(args, 0, stdout='', stderr=''))
     owner = runtime / 'agent_token_FixtureAgent'
     state = runtime / 'child-agents/FixtureAgent.json'
     def cleanup(script, name, environment):

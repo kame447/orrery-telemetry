@@ -1,5 +1,6 @@
 """Native resume reads only the exact child's callback and retained identity."""
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -10,6 +11,9 @@ import pytest
 from hooks import child_resume as resume
 from dashboard import server
 from hooks import harness_child as native
+
+
+pytestmark = pytest.mark.usefixtures('isolated_native_mcp_sources')
 
 
 def child(tmp_path, name, harness='dsh', native_id='session-one'):
@@ -45,7 +49,7 @@ def test_two_children_resume_only_their_own_id(tmp_path, harness):
 
 
 @pytest.mark.parametrize('mismatch', ['directory', 'event_name', 'event_harness',
-                                      'input_backend', 'input_name', 'unsafe_id'])
+                                      'input_backend', 'input_name', 'input_project', 'unsafe_id'])
 def test_foreign_or_invalid_native_binding_is_rejected(tmp_path, mismatch):
     runtime, state, document, event = child(tmp_path, 'FirstAgent')
     _, other, _, _ = child(tmp_path, 'SecondAgent')
@@ -60,6 +64,8 @@ def test_foreign_or_invalid_native_binding_is_rejected(tmp_path, mismatch):
         document['backend_id'] = 'deepseek'
     elif mismatch == 'input_name':
         document['agent_name'] = 'SecondAgent'
+    elif mismatch == 'input_project':
+        document['project_key'] = '/fixture/foreign-project'
     else:
         event['native_session_id'] = '../latest'
     resume._atomic_json(directory / 'native-session.json', event)
@@ -130,6 +136,128 @@ def test_native_missing_id_is_unavailable_before_mail_or_tmux(tmp_path, monkeypa
     assert server._do_resume_native('FirstAgent', 'dsh')['resume_capability'] == 'no_history'
 
 
+@pytest.mark.parametrize(('harness', 'interrupt'), [('dsh', 'Escape'), ('hermes', 'C-c')])
+def test_guarded_native_exit_waits_for_idle_before_submitting_exit(monkeypatch, harness, interrupt):
+    from _exit_terminal import ExitTerminal
+
+    name = 'FirstAgent'
+    fixtures = Path(__file__).with_name('fixtures') / 'native_activity'
+    work = (fixtures / f'{harness}-work.txt').read_text()
+    if harness == 'hermes':
+        work = work.replace('cli.tui.placeholder_busy', '\x1b[3mcli.tui.placeholder_busy\x1b[23m')
+    row = next(i for i, line in enumerate(work.splitlines()) if '❯' in line)
+    cursor = work.splitlines()[row].index('❯') + 2
+    terminal = ExitTerminal(monkeypatch, server, name, editor=harness, screen=(work, row, cursor))
+    monkeypatch.setattr(server, 'lookup_agent', lambda *a, **kw: {
+        'category': 'agent', 'program': harness, 'attached': False})
+    sessions = {name: {'session_id': '$41', 'created': 17, 'server_pid': 19}}
+    result = server._do_exit(name, sessions=sessions, verified_program=harness)
+    assert result['actions'] == ['interrupted', 'exit-sent'], result
+    assert terminal.mutations == [
+        ('send-keys', '-t', '%41', interrupt), ('paste', '/exit'), ('send-keys', '-t', '%41', 'C-m')]
+
+
+def test_permission_exit_leaves_hermes_approval_for_the_operator(monkeypatch):
+    from _exit_terminal import ExitTerminal
+
+    name = 'FirstAgent'
+    approval = (Path(__file__).with_name('fixtures') / 'native_activity/hermes-approval-real-footer.txt').read_text()
+    row = next(i for i, line in enumerate(approval.splitlines()) if line.startswith('⚠'))
+    terminal = ExitTerminal(monkeypatch, server, name, editor='hermes', screen=(approval, row, 4))
+    monkeypatch.setattr(server, 'lookup_agent', lambda *a, **kw: {'category': 'agent', 'program': 'hermes'})
+    sessions = {name: {'session_id': '$41', 'created': 17, 'server_pid': 19}}
+    result = server._do_exit(name, sessions=sessions, verified_program='hermes')
+    assert not result['ok']
+    assert 'Close any selection or approval' in result['error']
+    assert not terminal.mutations
+
+
+def test_hermes_permission_resume_confirms_loaded_id_in_its_new_terminal(monkeypatch):
+    idle = (Path(__file__).with_name('fixtures') / 'native_activity/hermes-idle.txt').read_text()
+    name, sid, identity = 'FirstAgent', 'owned-session', '$41|17|19'
+    calls = []
+
+    def history(*args, **kwargs):
+        calls.append(kwargs)
+        return {'history_binding': 'bound', 'history_session_id': sid}
+
+    monkeypatch.setattr(server, '_hermes_history_binding', history)
+    monkeypatch.setattr(server, '_tmux', lambda args: (
+        '↻ セッションを再開しました owned-session\n' + idle if args[0] == 'capture-pane' else f'{name}|{identity}'))
+    assert server._await_native_permission_resume(name, 'hermes', sid, identity, 'generation')
+    assert calls == [{'session_created': 17, 'tools_generation': 'generation'}]
+
+
+@pytest.mark.parametrize('harness', ['dsh', 'hermes'])
+@pytest.mark.parametrize('parent', [None, 'FixtureParent'])
+@pytest.mark.parametrize(('key', 'launch_ok'), [
+    ('browser_mode', True), ('browser_mode', False), ('computer_use', True),
+])
+def test_permission_restart_keeps_native_conversation_and_parent(tmp_path, monkeypatch, harness, parent, key, launch_ok):
+    name, session_id = 'FirstAgent', 'owned-session'
+    runtime, state, document, _ = child(tmp_path, name, harness, session_id)
+    directory = Path(state['harness_state_dir'])
+    selection = {'base': 'default', 'tools': {'browser_mode': 'personal'}}
+    expected = {'base': 'default', 'tools': {'browser_mode': 'off'}}
+    if key == 'computer_use':
+        monkeypatch.setattr(sys, 'platform', 'linux')
+        selection['tools']['screen'] = {'server': 'orrery-screen', 'access': 'read'}
+        expected['tools'] = {'browser_mode': 'personal', 'screen_off': True}
+    if parent:
+        state['parent_agent'] = parent
+    document.update(parent_agent=parent, tools=selection)
+    resume._atomic_json(directory / 'input.json', document)
+    state_path = runtime / 'child-agents' / (name + '.json')
+    resume._atomic_json(state_path, {**state, 'retired_at': None, 'resume_expires_at': None})
+    monkeypatch.setattr(server, 'RUNTIME_DIR', str(runtime))
+    monkeypatch.setattr(server, '_child_resume_module', lambda: resume)
+    monkeypatch.setattr(server, '_agent_program', lambda _: harness)
+    monkeypatch.setattr(server, '_resume_registration', lambda *args: state)
+    monkeypatch.setattr(server, '_native_resume_launcher_ready', lambda: True)
+    monkeypatch.setattr(server, '_mcp_tool_parameters', lambda _: {'existing_agent_id'})
+    monkeypatch.setattr(server, '_persistent_profiles', lambda: {})
+    live = {'session_id': '$41', 'created': 17, 'server_pid': 19}
+    monkeypatch.setattr(server, 'tmux_state', lambda: {name: live})
+    monkeypatch.setattr(server, '_child_session_live', lambda *args: True)
+    history = lambda *args, **kw: {'history_binding': 'bound', 'history_session_id': session_id}
+    monkeypatch.setattr(server, f'_{harness}_history_binding', history)
+    permission = {'history_session_id': session_id, key: 'off'}
+    record = resume.tools_record_path(runtime, name)
+    assert not server.do_jump(name, permission={**permission, 'history_session_id': 'different'},
+                              check_only=True)['ok']
+    assert server.do_jump(name, permission=permission, check_only=True)['action'] == 'validated'
+    assert not record.exists()
+    monkeypatch.setattr(server, '_do_exit', lambda *a, **kw: {'ok': kw['verified_program'] == harness})
+    assert server.do_exit(name, history_session_id=session_id)['ok']
+
+    resume._atomic_json(state_path, state)
+    monkeypatch.setattr(server, '_child_session_live', lambda *args: False)
+    monkeypatch.setattr(server, '_resume_capability', lambda *args, **kw: 'ready')
+    calls = []
+
+    def resume_native(name, program, *, expected_history_session_id, **_):
+        retained = resume._load_state(state_path)
+        saved = resume.native_resume_input(runtime, retained)
+        assert expected_history_session_id == saved['resume_session_id'] == session_id
+        assert saved['parent_agent'] == retained.get('parent_agent') == parent
+        assert saved['tools'] == selection
+        changed = resume.native_tools_selection(runtime, retained, saved)
+        assert changed == expected
+        calls.append(expected_history_session_id)
+        return {'ok': launch_ok, 'action': 'resumed' if launch_ok else 'failed'}
+
+    monkeypatch.setattr(server, '_do_resume_native', resume_native)
+    answer = server.do_jump(name, open_terminal=False, permission=permission)
+    assert answer['ok'] is launch_ok
+    assert calls == [session_id]
+    assert record.exists() is launch_ok
+    assert not resume._tools_journal(state_path).exists()
+    if key == 'computer_use':
+        row = {'name': name, 'program': harness, 'running': True, 'transcript_path': str(directory / 'fixture.jsonl'),
+               **history()}
+        assert server._agent_card_fields(row, {}, {}, state, ())['computer_use'] == 'off'
+
+
 def prepared_native(tmp_path, monkeypatch, harness='dsh'):
     runtime, state, document, _ = child(tmp_path, 'FirstAgent', harness, 'owned-session')
     directory = Path(state['harness_state_dir'])
@@ -143,12 +271,15 @@ def prepared_native(tmp_path, monkeypatch, harness='dsh'):
     (directory / 'native-exit.status').write_text('0\n')
     generator = tmp_path / 'generator.py'
     generator.write_text('''import argparse,json,sys,os
-p=argparse.ArgumentParser();p.add_argument('--input');p.add_argument('--out');a=p.parse_args()
-s=json.load(open(a.input))
-plan={'argv':[sys.executable,'-c','import sys; print(sys.argv[1])',s['resume_session_id']],
-      'env':{PROFILE_KEY:PROFILE},'cwd':s['cwd']}
-with open(a.out,'w') as f:json.dump(plan,f)
-os.chmod(a.out,0o600)
+def child_home(document):
+    assert document['native_profile_env'] == {PROFILE_KEY:PROFILE}
+if __name__ == '__main__':
+    p=argparse.ArgumentParser();p.add_argument('--input');p.add_argument('--out');a=p.parse_args()
+    s=json.load(open(a.input))
+    plan={'argv':[sys.executable,'-c','import sys; print(sys.argv[1])',s['resume_session_id']],
+          'env':{PROFILE_KEY:PROFILE},'cwd':s['cwd']}
+    with open(a.out,'w') as f:json.dump(plan,f)
+    os.chmod(a.out,0o600)
 '''.replace('PROFILE_KEY', repr(profile_key)).replace('PROFILE', repr(profile)))
     monkeypatch.setenv('AGENTSTACK_CLAUDE_JSON', str(tmp_path / 'no-settings.json'))
     monkeypatch.setenv('AGENTSTACK_MCP_URL', 'http://127.0.0.1:9/mcp')
@@ -159,11 +290,31 @@ os.chmod(a.out,0o600)
     return runtime, state, directory, generator
 
 
+def test_resume_suite_ignores_unrelated_user_browser_settings(tmp_path):
+    # A legitimate user configuration must not become an input to resume fixtures.
+    home = tmp_path / 'user-home'
+    codex = home / '.codex'
+    codex.mkdir(parents=True)
+    (codex / 'config.toml').write_text('[mcp_servers.chrome-devtools]\ncommand="npx"\n'
+        'args=["chrome-devtools-mcp@latest"]\nenabled_tools=["list_pages"]\n')
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith('AGENTSTACK_') and key not in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR')}
+    root = Path(__file__).resolve().parents[1]
+    env.update(HOME=str(home), PYTHONPATH=str(root / 'packages/agentstack_mail/src'),
+               PYTHONDONTWRITEBYTECODE='1')
+    result = subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
+        '--tb=short', 'tests/test_native_child_resume.py::test_prepare_and_foreground_resume_keep_exact_id_and_profile'],
+        cwd=root, env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize('harness', ['dsh', 'hermes'])
 def test_prepare_and_foreground_resume_keep_exact_id_and_profile(tmp_path, monkeypatch, harness):
     runtime, state, directory, _ = prepared_native(tmp_path, monkeypatch, harness)
     assert native.prepare_resume(runtime, 'FirstAgent') == directory
     source = native.read(directory / 'input.json')
+    assert source['mcp_base_config'] == str(directory / 'resume-mail.json')
+    assert set(native.read(source['mcp_config'])['mcpServers']) == {'orrery-mail'}
     assert source['resume_session_id'] == 'owned-session'
     assert Path(source['prompt_file']).read_text() == ''
     assert not (directory / 'native-exit.status').exists()
@@ -175,6 +326,21 @@ def test_prepare_and_foreground_resume_keep_exact_id_and_profile(tmp_path, monke
     current = resume._load_state(runtime / 'child-agents/FirstAgent.json')
     assert current['retired_at'] is None and 'resume_in_progress_at' not in current
     assert current['harness_state_dir'] == str(directory)
+
+
+@pytest.mark.parametrize('harness', ['dsh', 'hermes'])
+def test_prepare_resume_inherits_explicit_fixture_browser(tmp_path, monkeypatch, harness):
+    runtime, _, directory, _ = prepared_native(tmp_path, monkeypatch, harness)
+    codex = tmp_path / 'codex'
+    codex.mkdir()
+    (codex / 'config.toml').write_text('[mcp_servers.chrome-devtools]\ncommand="npx"\n'
+        'args=["chrome-devtools-mcp@latest","--autoConnect"]\n')
+    assert native.prepare_resume(runtime, 'FirstAgent') == directory
+    source = native.read(directory / 'input.json')
+    assert source['resume_session_id'] == 'owned-session'
+    assert source['native_profile_env'] == {
+        'DSH_HOME' if harness == 'dsh' else 'HERMES_HOME': str(tmp_path / 'owned-profile')}
+    assert set(native.read(source['mcp_config'])['mcpServers']) == {'orrery-mail', 'chrome-devtools'}
 
 
 def test_foreground_refuses_unprepared_or_canceled_attempt(tmp_path, monkeypatch):
@@ -233,7 +399,7 @@ def test_prepared_resume_cli_in_isolated_minimal_environment(tmp_path, monkeypat
     assert current['harness_state_dir'] == str(directory)
 
 
-@pytest.mark.parametrize('changed_profile', [False, True])
+@pytest.mark.parametrize('changed_profile', [False, True, 'new_connection'])
 def test_real_dsh_generator_round_trip_preserves_owned_native_session(tmp_path, monkeypatch, request, changed_profile):
     from test_dsh_thin_config import ThinTests
     from test_harness_child import staged
@@ -241,10 +407,18 @@ def test_real_dsh_generator_round_trip_preserves_owned_native_session(tmp_path, 
     fixture.setUp()
     request.addfinalizer(fixture.doCleanups)
     manifest = native.read(fixture.manifest)
+    backend = 'strata-epyc' if changed_profile == 'new_connection' else 'strata'
+    if backend != 'strata':
+        manifest['backends'][backend] = {**manifest['backends']['strata'], 'kind': 'strata'}
+        template = native.read(fixture.template)
+        routes = native.read(template['backend_file'])
+        routes['backends'][backend] = dict(routes['backends']['strata'])
+        native.save(Path(template['backend_file']), routes)
     manifest['harnesses']['dsh']['python'] = sys.executable
     native.save(fixture.manifest, manifest)
     args = staged(tmp_path, 'dsh')
     args.manifest, args.model = str(fixture.manifest), 'a'
+    args.backend = backend
     args.helper_model = 'b'
     mcp = native.read(args.mcp_config)
     mcp['mcpServers']['orrery-mail'].update(command='/fixture/proxy', args=[])
@@ -253,6 +427,8 @@ def test_real_dsh_generator_round_trip_preserves_owned_native_session(tmp_path, 
     monkeypatch.setenv('AGENTSTACK_MCP_URL', 'http://127.0.0.1:9/mcp')
     directory = native.prepare(args)
     first = native.read(directory / 'launch.json')
+    instructions = (directory / 'instructions.md').read_bytes()
+    assert (Path(first['env']['DSH_HOME']) / 'AGENTS.md').read_bytes() == instructions
     runtime = Path(args.runtime_dir)
     resume.finish_registration(runtime, args.agent_name, generation=args.generation, rollback=False)
     resume._atomic_json(directory / 'native-session.json', {
@@ -261,7 +437,7 @@ def test_real_dsh_generator_round_trip_preserves_owned_native_session(tmp_path, 
     assert resume.mark_retired(runtime, args.agent_name, retention_days=30)
     resume.begin_resume(runtime, args.agent_name, agent_id=7,
                         project_key=args.project_key, program='dsh')
-    if changed_profile:
+    if changed_profile and changed_profile != 'new_connection':
         source = native.read(directory / 'input.json')
         source['native_profile_env'] = {'DSH_HOME': str(tmp_path / 'foreign-profile')}
         native.save(directory / 'input.json', source)
@@ -275,8 +451,11 @@ def test_real_dsh_generator_round_trip_preserves_owned_native_session(tmp_path, 
     assert native.prepare_resume(runtime, args.agent_name) == directory
     resumed = native.read(directory / 'launch.json')
     assert resumed['env']['DSH_HOME'] == first['env']['DSH_HOME']
+    assert (directory / 'instructions.md').read_bytes() == instructions
+    assert (Path(resumed['env']['DSH_HOME']) / 'AGENTS.md').read_bytes() == instructions
     assert resumed['argv'][-2:] == ['--resume', 'exact-owned-id']
     source = native.read(directory / 'input.json')
+    assert source['backend_id'] == backend
     assert Path(source['prompt_file']).read_text() == ''
     blocks = native.read(directory / 'dsh-config/native.patch.json')
     proxy = next(row for block in blocks for row in block.get('insert', [])
@@ -290,25 +469,65 @@ def test_real_dsh_generator_round_trip_preserves_owned_native_session(tmp_path, 
     # never executes a runtime, provider plugin, credential helper or Mail RPC.
 
 
-@pytest.mark.parametrize('changed_profile', [False, True])
+@pytest.mark.parametrize('changed_profile', [False, True, 'legacy', 'missing_home', 'missing_pin', 'missing_history', 'unknown_reason', 'new_connection', 'dynamic'])
 def test_real_hermes_generator_round_trip_preserves_owned_native_session(tmp_path, monkeypatch, request, changed_profile):
+    from shutil import copy2
     from unittest.mock import patch
     from test_hermes_thin_config import ThinConfig, config
     from test_harness_child import staged
+    from test_managed_harness_install import CAFixture, fixture_stamp
     original_popen = subprocess.Popen
     fixture = ThinConfig()
     fixture.setUp()
     request.addfinalizer(fixture.doCleanups)
+    # Synthetic CA inputs and runtime bytes must bind to the same private
+    # product policy that the real static admission and generator will read.
+    ca = CAFixture(None, fixture.base)
+    request.addfinalizer(ca.stack.close)
+    ca.source(fixture.source)
+    ca.ca.apply(ca.repo, fixture.source)
+    generation = Path(fixture.template_data['hermes_python']).parent.parent
+    paths = ca.material(fixture.runtime, fixture.source, generation)
+    stamp = fixture_stamp(fixture.source)
+    fixture.template_data.update(ca_recipe=ca.ca.load(ca.repo)[2],
+        ca_evidence=ca.ca.runtime_evidence(ca.repo, fixture.runtime, fixture.source,
+            generation, ca.target, paths), **stamp)
+    product = Path(native.__file__).resolve().parents[1]
+    for relative in ('bin/lib/instruction_blocks.py', 'bin/lib/harness_instructions.md', 'codex/AGENTS.md'):
+        destination = ca.repo / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        copy2(product / relative, destination)
+    monkeypatch.setattr(native, 'ROOT', ca.repo)
     receipt = fixture.base / 'plain-receipt.json'
     fixture.save(receipt, {'variant': 'plain', 'thin_config_contract': 1,
         'harness': 'hermes', 'complete': True, 'details': fixture.template_data})
     fixture.save(fixture.template, {**fixture.template_data, 'generation_receipt': str(receipt)})
     manifest = {**fixture.manifest_data, 'enabled': True}
+    backend = 'strata-epyc' if changed_profile == 'new_connection' else 'deepseek'
+    if changed_profile == 'dynamic':
+        backend = 'local-workstation'
+    if backend != 'deepseek':
+        manifest['backends'][backend] = {**manifest['backends']['deepseek'], 'kind': 'strata'}
+        template = native.read(fixture.template)
+        template['profiles'][backend] = dict(template['profiles']['strata'])
+        fixture.save(fixture.template, template)
     manifest['harnesses']['hermes']['python'] = sys.executable
     fixture.save(fixture.manifest, manifest)
     args = staged(tmp_path, 'hermes')
-    args.manifest, args.model, args.backend = str(fixture.manifest), 'fixture-main', 'deepseek'
+    args.manifest, args.model, args.backend = str(fixture.manifest), 'fixture-main', backend
     args.helper_model = 'fixture-helper'
+    model_checks = []
+    if changed_profile == 'dynamic':
+        manifest['backends'][backend] = {'kind': 'strata', 'model_source': 'server',
+            'urls': ['https://one.invalid/v1', 'https://two.invalid/v1', 'https://three.invalid/v1']}
+        fixture.save(fixture.manifest, manifest)
+        args.model, args.helper_model, args.url_index = 'new-wire-id', 'same', 2
+        args.url_key = native.native_server_models.url_key(manifest['backends'][backend]['urls'][2])
+        monkeypatch.setattr(native.native_server_models, 'read_key', lambda *a: 'synthetic-key')
+        def models(base, key):
+            model_checks.append(base)
+            return [{'id': 'new-wire-id', 'available': True, 'meta': {'n_ctx': 131072}}]
+        monkeypatch.setattr(native.native_server_models, 'fetch_models', models)
     mcp = native.read(args.mcp_config)
     mcp['mcpServers']['orrery-mail'].update(command='/fixture/proxy', args=[])
     native.save(args.mcp_config, mcp)
@@ -319,6 +538,12 @@ def test_real_hermes_generator_round_trip_preserves_owned_native_session(tmp_pat
     with patch.object(subprocess, 'Popen', original_popen):
         directory = native.prepare(args)
         first = native.read(directory / 'launch.json')
+        instructions = (directory / 'instructions.md').read_text()
+        assert config.read(directory / 'overlay/config.yaml')['agent']['system_prompt'] == instructions
+        memory = Path(first['env']['HERMES_HOME']) / 'memories/MEMORY.md'
+        memory.parent.mkdir()
+        memory.write_text('synthetic-memory-marker-distinct-from-conversation')
+        (memory.parent.parent / 'state.db').write_bytes(b'synthetic history presence fixture')
         runtime = Path(args.runtime_dir)
         resume.finish_registration(runtime, args.agent_name, generation=args.generation, rollback=False)
         resume._atomic_json(directory / 'native-session.json', {
@@ -327,34 +552,74 @@ def test_real_hermes_generator_round_trip_preserves_owned_native_session(tmp_pat
         assert resume.mark_retired(runtime, args.agent_name, retention_days=30)
         resume.begin_resume(runtime, args.agent_name, agent_id=7,
                             project_key=args.project_key, program='hermes')
-        if changed_profile:
+        if changed_profile and changed_profile not in ('new_connection', 'dynamic'):
             source = native.read(directory / 'input.json')
-            source['native_profile_env'] = {'HERMES_HOME': str(tmp_path / 'foreign-profile')}
+            reason = 'native_resume_profile_changed'
+            if changed_profile == 'legacy':
+                shared = fixture.runtime / 'profiles/deepseek'
+                fixture.save(shared / 'config.yaml', {'synthetic': 'unchanged'})
+                source['native_profile_env'] = {'HERMES_HOME': str(shared)}
+                reason = 'native_resume_legacy_profile'
+            elif changed_profile == 'missing_home':
+                import shutil
+                shutil.rmtree(Path(first['env']['HERMES_HOME']))
+                reason = 'native_resume_home_missing'
+            elif changed_profile == 'missing_pin':
+                source['native_profile_env'] = None
+                reason = 'native_resume_profile_missing'
+            elif changed_profile == 'missing_history':
+                (memory.parent.parent / 'state.db').unlink()
+                reason = 'native_resume_history_missing'
+            elif changed_profile == 'unknown_reason':
+                reason = 'native_resume_profile_changed-untrusted-private-text'
+                def unknown_home(document):
+                    raise ValueError(reason)
+                monkeypatch.setattr(native.runpy, 'run_path', lambda _: {'child_home': unknown_home})
+            else:
+                source['native_profile_env'] = {'HERMES_HOME': str(tmp_path / 'foreign-profile')}
             native.save(directory / 'input.json', source)
-            original = (directory / 'overlay/config.yaml').read_bytes()
-            with pytest.raises(ValueError, match='native_resume_profile_changed'):
+            original = {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+            with pytest.raises(ValueError) as failure:
                 native.prepare_resume(runtime, args.agent_name)
-            assert (directory / 'overlay/config.yaml').read_bytes() == original
+            if changed_profile == 'unknown_reason':
+                assert not hasattr(failure.value, 'code')
+            else:
+                assert isinstance(failure.value, resume.ResumeStateError)
+                assert failure.value.code == reason
+            assert {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob('*') if p.is_file()} == original
             assert not (tmp_path / 'foreign-profile').exists()
             assert resume._load_state(runtime / 'child-agents' / (args.agent_name + '.json'))['retired_at']
+            if changed_profile == 'legacy':
+                assert native.read(shared / 'config.yaml') == {'synthetic': 'unchanged'}
             return
         assert native.prepare_resume(runtime, args.agent_name) == directory
         resumed = native.read(directory / 'launch.json')
         assert resumed['env']['HERMES_HOME'] == first['env']['HERMES_HOME']
+        assert (directory / 'instructions.md').read_text() == instructions
+        assert config.read(directory / 'overlay/config.yaml')['agent']['system_prompt'] == instructions
+        assert memory.read_text() == 'synthetic-memory-marker-distinct-from-conversation'
         assert resumed['argv'][-2:] == ['--resume', 'exact-hermes-id']
         source = native.read(directory / 'input.json')
+        assert source['backend_id'] == backend
         assert Path(source['prompt_file']).read_text() == ''
         overlay = config.read(directory / 'overlay/config.yaml')
-        assert overlay['delegation']['model'] == 'fixture-helper'
+        assert overlay['delegation']['model'] == ('new-wire-id' if changed_profile == 'dynamic' else 'fixture-helper')
         proxy = overlay['mcp_servers']['orrery-mail']['env']
         assert proxy['AGENTSTACK_PROXY_PROGRAM'] == 'hermes'
         assert proxy['AGENTSTACK_PROXY_TOKEN_FILE'] == str(runtime / ('agent_token_' + args.agent_name))
         invocation = native.resume_command(runtime, args.agent_name).split('; native_rc=$?', 1)[0]
+        if changed_profile == 'dynamic':
+            assert model_checks == ['https://three.invalid/v1']
+            final = native.read(directory / 'input.json')
+            assert (final['backend_id'], final['url_index'], final['model']) == (backend, 2, 'new-wire-id')
         assert shlex.split(invocation)[-2:] == ['--resume', 'exact-hermes-id']
 
 
 @pytest.mark.parametrize('harness', ['dsh', 'hermes'])
-def test_jump_preserves_finished_native_husk_when_generation_fails(tmp_path, monkeypatch, harness):
+@pytest.mark.parametrize('reason', [None, 'native_resume_profile_changed', 'native_resume_profile_missing',
+                                  'native_resume_legacy_profile', 'native_resume_home_missing',
+                                  'native_resume_history_missing'])
+def test_jump_preserves_finished_native_husk_when_generation_fails(tmp_path, monkeypatch, harness, reason):
     runtime, state, _, _ = child(tmp_path, 'FirstAgent', harness)
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(runtime))
     monkeypatch.setattr(server, '_agent_program', lambda _: harness)
@@ -364,12 +629,16 @@ def test_jump_preserves_finished_native_husk_when_generation_fails(tmp_path, mon
     monkeypatch.setattr(server, '_resume_registration', lambda *a: state)
     monkeypatch.setattr(server, '_native_resume_launcher_ready', lambda: True)
     def fail(*args):
-        raise ValueError('native_resume_profile_changed')
+        if reason:
+            raise resume.ResumeStateError(reason, 'Native resume HOME prerequisites are unavailable')
+        raise ValueError('untrusted-private-exception-text')
     monkeypatch.setattr(server, '_native_prepare_resume', fail)
     monkeypatch.setattr(server, '_tmux_run', lambda *a, **k: pytest.fail('husk changed before config generation'))
     monkeypatch.setattr(server, '_register_claude_resume', lambda *a: pytest.fail('Mail called'))
     result = server.do_jump('FirstAgent', open_terminal=False)
     assert not result['ok']
+    assert result['resume_capability'] == (reason or 'config_unrestorable')
+    assert 'untrusted-private-exception-text' not in json.dumps(result)
     current = resume._load_state(runtime / 'child-agents/FirstAgent.json')
     assert current['retired_at'] == state['retired_at'] and 'resume_in_progress_at' not in current
     assert (runtime / 'agent_token_FirstAgent').read_text() == state['registration_token']

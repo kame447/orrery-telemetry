@@ -116,8 +116,22 @@ def extraction(words):
                         break
             i += 1
         return ('keychain', attrs) if read else None
-    if name == 'secret-tool' and len(words) > 1 and words[1] == 'lookup':
+    if name == 'secret-tool' and len(words) > 1 and words[1] in {'lookup', 'search'}:
         args = words[2:]
+        if words[1] == 'search':
+            # GOption removes options anywhere before --, before secret-tool
+            # forms attribute/value pairs. Only tokens after -- are literal.
+            selectors, options = [], True
+            for arg in args:
+                if options and arg in {'--all', '--unlock'}:
+                    continue
+                elif options and arg == '--':
+                    options = False
+                else:
+                    if options and arg.startswith('-'):
+                        raise ValueError('unknown secret search option')
+                    selectors.append(arg)
+            args = selectors
         if len(args) % 2:
             raise ValueError('incomplete secret selector')
         return 'secret-tool', dict(zip(args[::2], args[1::2]))
@@ -161,6 +175,22 @@ def read_definitions(paths):
             if not isinstance(adapter, dict):
                 raise ValueError('invalid adapter')
             keychain = adapter.get('keychain')
+            credential_ref = adapter.get('credential_ref')
+            if isinstance(credential_ref, dict) and credential_ref.get('store') == 'keychain':
+                if set(credential_ref) != {'store', 'service', 'account'} or not all(
+                        isinstance(value, str) and 0 < len(value) <= 256 and not value.startswith('-')
+                        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+                        for value in (credential_ref['service'], credential_ref['account'])):
+                    raise ValueError('invalid credential reference')
+                refs.append(('keychain', {'s': credential_ref['service'], 'a': credential_ref['account']}))
+            elif credential_ref is not None:
+                if (not isinstance(credential_ref, dict) or credential_ref.get('store') != 'secret-service'
+                        or not isinstance(credential_ref.get('attributes'), dict)
+                        or not credential_ref['attributes']
+                        or not all(isinstance(k, str) and k and isinstance(v, str) and v
+                                   for k, v in credential_ref['attributes'].items())):
+                    raise ValueError('invalid credential reference')
+                refs.append(('secret-tool', credential_ref['attributes']))
             if keychain is not None:
                 if not isinstance(keychain, dict) or not isinstance(keychain.get('service'), str) or not keychain['service']:
                     raise ValueError('invalid credential reference')
@@ -251,7 +281,7 @@ def decide(payload):
     if text is None:
         return False
     # Parsing errors must not stop unrelated shell commands.
-    shape = ('find-generic-password' in text and bool(re.search(r'-[a-zA-Z]*[wg]', text))) or ('secret-tool' in text and 'lookup' in text)
+    shape = ('find-generic-password' in text and bool(re.search(r'-[a-zA-Z]*[wg]', text))) or ('secret-tool' in text and any(verb in text for verb in ('lookup', 'search')))
     forms = None
     try:
         paths = definition_paths()
@@ -260,8 +290,14 @@ def decide(payload):
         invocations = list(commands(text))
         forms = [form for words in invocations if (form := extraction(words))]
         refs, auth_commands = read_definitions(paths)
-        for words in commands(text, executables={auth[0] for auth in auth_commands}):
+        readers = {auth[3] for auth in auth_commands if len(auth) >= 4 and auth[1:3] == ['-I', '-B']
+                   and Path(auth[3]).name in ('llm_secret_reader.py', 'native_web_search.py')}
+        for words in commands(text, executables={auth[0] for auth in auth_commands} | readers):
             if any(words[:len(auth)] == auth for auth in auth_commands):
+                return True
+            # Python flags are not part of the credential identity. Detect an
+            # ordinary alternate invocation of the selected internal reader.
+            if any(word in readers for word in words):
                 return True
         return any(same_key(form, ref) for form in forms for ref in refs)
     except Exception:
@@ -271,9 +307,26 @@ def decide(payload):
 def main():
     raw = sys.stdin.read()
     try:
-        denied = decide(json.loads(raw))
+        payload = json.loads(raw)
+        if sys.platform == 'darwin' and os.environ.get('TMUX'):
+            try:
+                from macos_consent_guard import check
+                cwd = Path(payload.get('cwd') or os.getcwd())
+                name = payload.get('tool_name', '').rsplit('.', 1)[-1].lower()
+                if name in {'exec_command', 'shell_command', 'shell'}:
+                    inputs = payload.get('tool_input') or {}
+                    if isinstance(inputs, str):
+                        inputs = json.loads(inputs)
+                    cwd /= inputs.get('workdir') or ''
+                reason = check(command_text(payload), cwd)
+            except (ImportError, AttributeError, TypeError, ValueError):
+                reason = None
+            if reason:
+                print(reason, file=sys.stderr)
+                return 2
+        denied = decide(payload)
     except Exception:
-        denied = ('find-generic-password' in raw and ('-w' in raw or '-g' in raw)) or ('secret-tool' in raw and 'lookup' in raw)
+        denied = ('find-generic-password' in raw and ('-w' in raw or '-g' in raw)) or ('secret-tool' in raw and any(verb in raw for verb in ('lookup', 'search')))
     if denied:
         print(MESSAGE, file=sys.stderr)
         return 2

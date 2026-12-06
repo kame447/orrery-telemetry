@@ -66,7 +66,8 @@ fi
 PROJECT_FOLDER="$({ sed -n 's/^export AGENTSTACK_PROJECT_KEY=//p' "$INSTALL_DIR/env.sh" 2>/dev/null | head -n 1 | tr -d "'\"" ; } || true)"
 
 python3 - "$MANIFEST" "$DRY_RUN" "$PURGE_DATA" "$MERGE_TOOL" \
-  "$MCP_MERGE_TOOL" <<'PY'
+  "$MCP_MERGE_TOOL" "$SCRIPT_DIR/lib/install_examples.py" "$SCRIPT_DIR/../dashboard/systemd_dashboard.py" <<'PY'
+import importlib.util
 import json
 import os
 import pathlib
@@ -192,7 +193,32 @@ for svc in data.get("services", []):
         run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"])
     elif kind == "systemd-user":
         unit = svc.get("unit", "")
-        run(["systemctl", "--user", "disable", "--now", unit])
+        if unit.endswith(".agentdashboard.service") and not dry_run:
+            if pathlib.Path(svc["path"]).name != unit:
+                raise SystemExit(f"dashboard manifest does not identify unit {unit}")
+            dashboard = manifest_path.parent / "dashboard"
+            helper = dashboard / "systemd_dashboard.py"
+            if not helper.is_file():
+                helper = pathlib.Path(sys.argv[7])
+            interpreter = svc.get("interpreter")
+            if not interpreter:
+                reader = manifest_path.parent / "hooks/installed-env.py"
+                if reader.is_file():
+                    interpreter = subprocess.check_output([
+                        sys.executable, str(reader), "value", "AGENTSTACK_PYTHON",
+                        str(manifest_path.parent / "env.sh"),
+                    ], text=True)
+            checked = subprocess.run([
+                sys.executable, str(helper), "inspect", svc["path"],
+                str(dashboard / "service_runner.py"), interpreter or sys.executable,
+            ], stdout=subprocess.DEVNULL)
+            if checked.returncode == 3:  # Unit and fragment are already absent.
+                continue
+            if checked.returncode != 0:
+                raise SystemExit(f"refusing to uninstall the unverified systemd dashboard {unit}")
+            subprocess.run(["systemctl", "--user", "disable", "--now", "--", unit], check=True)
+        else:
+            run(["systemctl", "--user", "disable", "--now", unit])
         run(["systemctl", "--user", "daemon-reload"])
     elif kind == "nohup":
         pidfile = svc.get("pidfile", "")
@@ -232,8 +258,70 @@ for svc in data.get("services", []):
                         except ProcessLookupError:
                             pass
 
+# The phone reader job is created later by `agentstack-mobile`, not by the
+# installer, so it is not in the services list. There is one such plist per
+# HOME, whichever install wrote it, so stop it and remove it only when it
+# belongs to the install being removed: the default install under this HOME,
+# a manifest that records it, or a job whose --config is this install's
+# mobile.json or whose relay script is inside this install (launchd would keep
+# restarting a script that is about to be removed). Uninstalling an install
+# elsewhere (--install-dir) leaves it.
+MOBILE_LABEL = "org.agentstack.mobile-relay"
+mobile_plist = pathlib.Path.home() / f"Library/LaunchAgents/{MOBILE_LABEL}.plist"
+
+def same_path(a, b):
+    try:
+        return pathlib.Path(a).expanduser().resolve() == pathlib.Path(b).expanduser().resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+def mobile_job_belongs_here():
+    install_dir = manifest_path.parent
+    if same_path(install_dir, pathlib.Path.home() / ".agentstack"):
+        return True
+    if any(same_path(f, mobile_plist) for f in data.get("owned_files", []) if isinstance(f, str)):
+        return True
+    if any(isinstance(svc, dict) and svc.get("label") == MOBILE_LABEL for svc in data.get("services", [])):
+        return True
+    try:
+        import plistlib
+        args = [a for a in plistlib.loads(mobile_plist.read_bytes()).get("ProgramArguments") or [] if isinstance(a, str)]
+    except Exception:
+        return False
+    if "--config" in args[:-1] and same_path(args[args.index("--config") + 1], install_dir / "mobile.json"):
+        return True
+    try:
+        script = pathlib.Path(args[1]).expanduser().resolve()
+        return len(args) > 1 and script.is_relative_to(install_dir.resolve())
+    except (IndexError, OSError, RuntimeError, ValueError):
+        return False
+
+if mobile_plist.is_file() and not mobile_plist.is_symlink() and mobile_job_belongs_here():
+    run(["launchctl", "bootout", f"gui/{os.getuid()}/org.agentstack.mobile-relay"])
+    if dry_run:
+        print(f"DRY-RUN would remove: {mobile_plist}")
+    else:
+        mobile_plist.unlink(missing_ok=True)
+
+if sys.platform == "linux":
+    mobile_systemd = manifest_path.parent / "dashboard/mobile_systemd.py"
+    if mobile_systemd.is_file():
+        import runpy
+        runpy.run_path(str(mobile_systemd))["uninstall"](manifest_path.parent, dry_run=dry_run)
+
 remove_claude_mcp()
 remove_settings_hooks()
+
+# Examples have separate content ownership. Run before the library itself is
+# removed with the ordinary bin payload; never recursively purge this subtree.
+if data.get("example_files") or data.get("example_dirs"):
+    # This module lives inside the installed payload. Bytecode caches must not
+    # create unowned files that prevent a clean uninstall.
+    sys.dont_write_bytecode = True
+    example_spec = importlib.util.spec_from_file_location("install_examples", sys.argv[6])
+    example_module = importlib.util.module_from_spec(example_spec)
+    example_spec.loader.exec_module(example_module)
+    example_module.remove_examples(data, dry_run=dry_run)
 
 owned_files = [safe_path(p) for p in data.get("owned_files", [])]
 if manifest_path not in owned_files:

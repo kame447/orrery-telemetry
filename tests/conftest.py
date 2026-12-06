@@ -18,9 +18,11 @@ machine loses its coordination for the duration. So this samples throughout.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 
@@ -30,6 +32,8 @@ from _env_isolation import (
     REAL_USER_INSTRUCTION_FILES,
     digest_files,
     is_inherited_stack_variable,
+    real_windows_wslconfig,
+    running_under_wsl,
 )
 
 # Labels this machine's own services use. The mail service is the one the
@@ -46,6 +50,15 @@ PRODUCTION_LABELS = tuple(
     if label
 )
 SAMPLE_SECONDS = 10.0
+
+
+@pytest.fixture
+def isolated_native_mcp_sources(tmp_path, monkeypatch):
+    """Native generation/resume tests use only their own synthetic MCP and skill inputs."""
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex'))
+    monkeypatch.setenv('AGENTSTACK_CLAUDE_JSON', str(tmp_path / 'claude.json'))
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(tmp_path / 'claude-config'))
+    monkeypatch.delenv('AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY', raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -103,6 +116,15 @@ def _dashboard_quotas_are_offline_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _gemini_catalog_is_offline_by_default(monkeypatch):
+    """Catalog tests opt into fake CLIs; ordinary tests never start real agy."""
+    from dashboard import provider_server  # loads the optional runtime
+    runtime = sys.modules.get("_orrery_provider_dashboard_gemini")
+    if runtime is not None:
+        monkeypatch.setattr(runtime, "_cli_models", lambda _binary: ())
+
+
+@pytest.fixture(autouse=True)
 def _checkout_dashboard_helpers(monkeypatch):
     """Workers must load this checkout's helpers, never an installed old copy."""
     from pathlib import Path
@@ -110,8 +132,12 @@ def _checkout_dashboard_helpers(monkeypatch):
     monkeypatch.setattr(server, "HOOKS_DIR", str(Path(__file__).resolve().parents[1] / "hooks"))
     # A tmux consumer kept by an earlier test would carry that test's doubles.
     server._reset_tmux_consumer_cache()
+    # Chrome readiness is cached across display polls in production; a test's
+    # probe doubles must not leak into the next one.
+    server._reset_personal_browser_cache()
     yield
     server._reset_tmux_consumer_cache()
+    server._reset_personal_browser_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -124,8 +150,8 @@ def _no_child_start_watcher(monkeypatch):
     monkeypatch.setenv("AGENTSTACK_CHILD_START_CHECK", "0")
 
 
-@pytest.fixture
-def isolated_provider_stall_runtime(tmp_path, monkeypatch):
+@contextmanager
+def _isolated_provider_stall_runtime(tmp_path, monkeypatch):
     """Import-time dashboard constants must not retain launcher runtime paths."""
     from dashboard import server
     for key in list(os.environ):
@@ -142,8 +168,64 @@ def isolated_provider_stall_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_provider_monitor", None)
     monkeypatch.setattr(server, "_provider_thread", None)
     monkeypatch.setattr(server, "_provider_stop", threading.Event())
-    yield runtime
-    server._stop_provider_stall_monitor()
+    monkeypatch.setattr(server, "_turn_stall_monitor", None)
+    monkeypatch.setattr(server, "_turn_stall_thread", None)
+    monkeypatch.setattr(server, "_turn_stall_stop", threading.Event())
+    try:
+        yield runtime
+    finally:
+        # Both workers must stop while the isolated globals and environment
+        # still exist. Otherwise they can observe a later test's monkeypatches.
+        server._provider_stop.set()
+        server._turn_stall_stop.set()
+        server._stop_provider_stall_monitor()
+        server._stop_turn_stall_monitor()
+        for worker in (server._provider_thread, server._turn_stall_thread):
+            assert worker is None or not worker.is_alive(), "stall worker escaped test isolation"
+
+
+@pytest.fixture
+def provider_stall_runtime_factory():
+    return _isolated_provider_stall_runtime
+
+
+@pytest.fixture
+def isolated_provider_stall_runtime(tmp_path, monkeypatch, provider_stall_runtime_factory):
+    with provider_stall_runtime_factory(tmp_path, monkeypatch) as runtime:
+        yield runtime
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _the_suite_leaves_real_wslconfig_alone(tmp_path_factory):
+    """Under WSL, keep the suite away from Windows.
+
+    A dashboard started by a test would start the WSL anchor, which runs
+    `powershell.exe` to start a hidden `wsl.exe`; doctor runs `cmd.exe`. Both
+    come from the Windows PATH that WSL appends, and many tests strip
+    AGENTSTACK_* (so an opt-out variable would not reach them) but keep PATH.
+    Failing stand-ins go in front of it; tests of those steps put their own
+    fakes ahead of these. The digest check catches a .wslconfig change any
+    other way.
+    """
+    if not running_under_wsl():
+        yield
+        return
+    real = real_windows_wslconfig()
+    before = digest_files([real]) if real else {}
+    shim = tmp_path_factory.mktemp("no-windows-interop")
+    for tool in ("cmd.exe", "powershell.exe", "wsl.exe"):
+        fake = shim / tool
+        fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake.chmod(0o755)
+    saved = os.environ.get("PATH", "")
+    os.environ["PATH"] = f"{shim}{os.pathsep}{saved}"
+    try:
+        yield
+    finally:
+        os.environ["PATH"] = saved
+    if real and digest_files([real]) != before:
+        pytest.fail(f"the test run modified the real {real}", pytrace=False)
+
 
 @pytest.fixture(autouse=True, scope="session")
 def _the_suite_leaves_real_user_instructions_alone():
@@ -325,6 +407,80 @@ def _listener_pids(port: int = 8765) -> tuple[int, ...] | str:
         return UNKNOWN
     return tuple(sorted(int(token) for token in tokens))
 
+
+
+# The real user's home, from the password database: tests set HOME to a temporary
+# directory, and the guard below must keep looking at the real one. launchd and
+# ~/Library/LaunchAgents exist only on macOS; elsewhere (Windows has no `pwd`)
+# the guard does nothing.
+def _real_launch_agents() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    import pwd
+
+    return os.path.join(pwd.getpwuid(os.getuid()).pw_dir, "Library", "LaunchAgents")
+
+
+REAL_LAUNCH_AGENTS = _real_launch_agents()
+MOBILE_RELAY_LABEL = "org.agentstack.mobile-relay"
+# Only this project's jobs. Other apps, and a person switching Settings -> Phone
+# on during a long run, change launchd too; only a disappearance is a test's doing.
+ORRERY_LABEL = re.compile(r"org\.(agentstack|orrery)\.[A-Za-z0-9._-]+")
+
+
+def _orrery_plists() -> frozenset[str] | str:
+    try:
+        names = os.listdir(REAL_LAUNCH_AGENTS)
+    except FileNotFoundError:
+        return frozenset()
+    except OSError:
+        return UNKNOWN
+    return frozenset(name[:-len(".plist")] for name in names
+                     if name.endswith(".plist") and ORRERY_LABEL.fullmatch(name[:-len(".plist")]))
+
+
+def _loaded(label: str) -> bool | str:
+    """Whether launchd knows the job. Only `launchctl print`: reads."""
+    if not LAUNCHCTL:
+        return UNKNOWN
+    try:
+        result = _RUN([LAUNCHCTL, "print", f"gui/{os.getuid()}/{label}"],
+                      capture_output=True, text=True, timeout=10)
+    except (OSError, _SUBPROCESS.SubprocessError):
+        return UNKNOWN
+    return result.returncode == 0
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _the_suite_leaves_real_launch_agents_alone():
+    """Fail the run if one of this project's real launchd jobs disappeared.
+
+    A test once ran scripts/uninstall.sh with the real HOME, and the uninstaller
+    stopped the real phone reader and removed its plist. The service watcher
+    above follows the install's own labels and missed it: the reader is created
+    later by `agentstack-mobile`, not by the installer. This looks only at
+    org.agentstack.* / org.orrery.* plists in the real ~/Library/LaunchAgents
+    and whether those jobs are loaded, and only at what was there before the
+    run and is gone after it. It only reads (a listing and `launchctl print`).
+    """
+    if REAL_LAUNCH_AGENTS is None:
+        yield
+        return
+    plists = _orrery_plists()
+    labels = set() if plists == UNKNOWN else set(plists)
+    labels.add(MOBILE_RELAY_LABEL)
+    loaded = {label: _loaded(label) for label in sorted(labels)}
+    yield
+    gone = []
+    after = _orrery_plists()
+    if UNKNOWN not in (plists, after):
+        gone += [f"{os.path.join(REAL_LAUNCH_AGENTS, name)}.plist" for name in sorted(plists - after)]
+    for label, was in loaded.items():
+        if was is True and _loaded(label) is False:
+            gone.append(f"launchd job gui/{os.getuid()}/{label}")
+    if gone:
+        pytest.fail("disappeared during this test run: " + ", ".join(gone)
+                    + f" (last test in this process: {_CURRENT_TEST})", pytrace=False)
 
 class _Watcher(threading.Thread):
     def __init__(self, labels: tuple[str, ...]) -> None:

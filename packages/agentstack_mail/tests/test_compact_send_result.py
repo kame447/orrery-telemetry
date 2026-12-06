@@ -8,7 +8,7 @@ Two independent behaviors, both measured on 2026-08-13:
   product default; an explicit false retains the compatibility shape.
 - Notification signals carried no body, so every recipient paid a fetch_inbox
   round trip even for a one-word message — the dominant share of
-  notification→reply latency. Signals now carry a 400-character snippet.
+  notification→reply latency. Signals carry up to 2000 body characters.
 """
 
 from __future__ import annotations
@@ -138,6 +138,24 @@ def _signal_files(tmp_path: Path) -> list[Path]:
     return sorted((tmp_path / "signals").rglob("*.signal"))
 
 
+@pytest.mark.parametrize("tool", ["mark_message_read", "acknowledge_message"])
+def test_explicit_receipt_clears_only_that_messages_signal(monkeypatch, tmp_path, tool):
+    _configure(monkeypatch, tmp_path, AGENTSTACK_MAIL_NOTIFICATIONS_ENABLED="true",
+               AGENTSTACK_MAIL_SIGNAL_CLEAR_GRACE_SECONDS="60")
+    payload = asyncio.run(_send(tmp_path, "Read this exact message"))["deliveries"][0]["payload"]
+    signal, = _signal_files(tmp_path)
+    other = signal.with_name(f"{payload['id'] + 1}.signal")
+    other.touch()
+
+    async def receipt():
+        async with Client(app.build_mcp_server()) as client:
+            await client.call_tool(tool, {"project_key": str(tmp_path / "project"),
+                                         "agent_name": "GreenCastle", "message_id": payload["id"]})
+
+    asyncio.run(receipt())
+    assert _signal_files(tmp_path) == [other]
+
+
 def test_default_grace_lets_a_fresh_signal_survive_a_racing_fetch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -205,8 +223,9 @@ def test_grace_window_still_clears_signals_older_than_the_window(
     assert not _signal_files(tmp_path), "aged signals are leftovers and must clear"
 
 
-def test_signal_truncates_a_long_body_and_says_so(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("length", [2000, 2001])
+def test_signal_reports_the_2000_character_body_boundary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, length: int
 ) -> None:
     _configure(
         monkeypatch,
@@ -214,7 +233,7 @@ def test_signal_truncates_a_long_body_and_says_so(
         AGENTSTACK_MAIL_NOTIFICATIONS_ENABLED="true",
         AGENTSTACK_MAIL_NOTIFICATIONS_INCLUDE_BODY="true",
     )
-    asyncio.run(_send(tmp_path, "y" * 1000))
+    asyncio.run(_send(tmp_path, "文" * length))
     message = _read_signal(tmp_path)["message"]
-    assert message["body_snippet"] == "y" * 400
-    assert message["body_truncated"] is True
+    assert message["body_snippet"] == "文" * 2000
+    assert message["body_truncated"] is (length > 2000)

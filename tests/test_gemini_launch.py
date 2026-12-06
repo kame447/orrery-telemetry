@@ -8,6 +8,11 @@ import pathlib
 import stat
 import subprocess
 import tempfile
+from types import SimpleNamespace
+
+import pytest
+
+from dashboard import gemini_provider_runtime
 
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
 _LAUNCHER = _ROOT / "bin" / "agent-start-gemini"
@@ -119,6 +124,29 @@ def test_bootstrap_registers_antigravity_runtime_and_model() -> None:
     text = _BOOTSTRAP.read_text(encoding="utf-8")
     assert 'ags_register_session "$PROJECT_KEY" "antigravity" "$GEMINI_MODEL" "agy"' in text
     assert 'AGENTSTACK_GEMINI_MODEL:-gemini-3.8-flash-high' in text
+    assert 'agentstack-gemini-setup" --check' in text
+
+
+def test_dashboard_discovers_models_at_standard_user_cli_path(tmp_path, monkeypatch):
+    local_bin = tmp_path / '.local' / 'bin'
+    local_bin.mkdir(parents=True)
+    agy = local_bin / 'agy'
+    agy.write_text("#!/bin/sh\n"
+                   "[ \"$1\" = models ] || exit 2\n"
+                   "printf '%s\\t%s\\n' gemini-4-neon-high 'Gemini 4 Neon (High)' "
+                   "gemini-4-argon-low 'Gemini 4 Argon (Low)' claude-sonnet-high 'Claude Sonnet (High)'\n")
+    agy.chmod(0o755)
+    monkeypatch.setenv('PATH', '/usr/bin:/bin')
+    monkeypatch.delenv('AGENTSTACK_GEMINI_BIN', raising=False)
+    monkeypatch.delenv('AGENTSTACK_GEMINI_MODELS', raising=False)
+    monkeypatch.setattr(gemini_provider_runtime, '_CLI_CATALOG_CACHE', None)
+    expanduser = os.path.expanduser
+    monkeypatch.setattr(os.path, 'expanduser', lambda path:
+                        str(local_bin) if path == '~/.local/bin' else expanduser(path))
+    base = SimpleNamespace(_SPAWN_MODELS=(), _codex_models=lambda: ())
+    models, error = gemini_provider_runtime._gemini_models(base)
+    assert error == ''
+    assert models == ['gemini-4-neon-high', 'gemini-4-argon-low', 'claude-sonnet-high']
 
 
 def test_delegated_child_uses_worktree_stream_input_and_preregistered_identity() -> None:
@@ -215,6 +243,32 @@ def test_mcp_setup_preserves_unrelated_servers() -> None:
         assert rendered["mcpServers"]["orrery-mail"] == _expected_session_bound_entry(config)
 
 
+def test_mcp_setup_check_reports_availability_without_writing(tmp_path):
+    config = tmp_path / 'mcp_config.json'
+    entry = _expected_session_bound_entry(config)
+    command = pathlib.Path(entry['command'])
+    command.parent.mkdir(parents=True)
+    command.write_text('#!/bin/sh\nexit 1\n')
+    command.chmod(0o700)
+    missing = _run_setup(config, '--check')
+    assert missing.returncode != 0
+    assert 'scripts/install-gemini-provider.sh --dry-run --configure-mcp' in missing.stderr
+    assert 'scripts/install-gemini-provider.sh --configure-mcp' in missing.stderr
+    assert not config.exists()
+
+    config.write_text(json.dumps({'mcpServers': {'orrery-mail': dict(entry, disabled=True)}}))
+    before = config.read_bytes()
+    assert _run_setup(config, '--check').returncode != 0
+    assert config.read_bytes() == before
+
+    assert _run_setup(config).returncode == 0
+    before = config.read_bytes()
+    result = _run_setup(config, '--check')
+    assert result.returncode == 0, result.stderr
+    assert 'is configured' in result.stdout
+    assert config.read_bytes() == before
+
+
 def test_mcp_setup_never_persists_mail_bearer_or_owner_token() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         config = pathlib.Path(tmp) / "mcp_config.json"
@@ -252,6 +306,57 @@ def test_mcp_setup_uninstall_removes_only_orrery_entry() -> None:
         assert rendered["mcpServers"]["keep-me"] == {
             "serverUrl": "https://example.invalid/mcp"
         }
+
+
+@pytest.mark.parametrize("launcher, cli_var, name, guide", [
+    ("agent-start", "AGENTSTACK_CLAUDE_BIN", "Claude Code CLI (claude)", "install.md"),
+    ("agent-start-codex", "AGENTSTACK_CODEX_BIN", "Codex CLI (codex)", "install.md"),
+    ("agent-start-gemini", "AGENTSTACK_GEMINI_BIN", "Antigravity CLI (agy)", "antigravity.md"),
+])
+def test_missing_top_level_cli_has_install_hint(tmp_path, launcher, cli_var, name, guide):
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    tmux = fake_bin / "tmux"
+    tmux.write_text("#!/bin/sh\nexit 99\n")
+    tmux.chmod(0o700)
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("AGENTSTACK_") and key not in ("TMUX", "AGENT_NAME", "PARENT_AGENT")}
+    env.update(HOME=str(home), AGENTSTACK_HOME=str(home / ".agentstack"),
+               AGENTSTACK_RUNTIME_MODE="legacy", AGENTSTACK_PROJECT_KEY="/fixture",
+               PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"))
+    env[cli_var] = str(tmp_path / "absent-cli")
+    result = subprocess.run(["bash", str(_ROOT / "bin" / launcher), str(home)],
+                            env=env, text=True, capture_output=True, timeout=20)
+    assert result.returncode == 1, result.stderr
+    assert name in result.stderr and cli_var in result.stderr
+    assert "https://github.com/gyroid-eth/orrery/blob/master/docs/" + guide in result.stderr
+    assert not (home / ".agentstack").exists()
+
+
+def test_missing_mcp_runner_has_install_hint_without_writing(tmp_path):
+    config = tmp_path / "mcp_config.json"
+    result = _run_setup(config, "--check")
+    assert result.returncode != 0
+    assert "session-bound MCP runner is not installed" in result.stderr
+    assert "https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md" in result.stderr
+    assert not config.exists()
+
+
+def test_top_level_hydrogen_xhigh_dry_run(tmp_path) -> None:
+    home = tmp_path / 'home'
+    home.mkdir()
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith('AGENTSTACK_') and key not in ('TMUX', 'AGENT_NAME', 'PARENT_AGENT')}
+    env.update(HOME=str(home), AGENTSTACK_HOME=str(home / '.agentstack'),
+               AGENTSTACK_RUNTIME_MODE='legacy', AGENTSTACK_PROJECT_KEY='/fixture',
+               AGENTSTACK_GEMINI_MODEL='gemini-4-hydrogen-xhigh', AGENTSTACK_GEMINI_EFFORT='xhigh')
+    result = subprocess.run(['/bin/bash', str(_LAUNCHER), '--dry-run', str(home)],
+                            env=env, text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert '--model gemini-4-hydrogen-xhigh --effort xhigh' in result.stdout
+    assert not (home / '.agentstack').exists()
 
 
 if __name__ == "__main__":

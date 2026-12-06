@@ -1,11 +1,8 @@
-"""The core installer must neither ship, activate, nor overwrite the optional
-Gemini provider.
+"""The generic core copy leaves the Gemini runtime to its own transaction.
 
-The provider's dashboard runtime and its launcher hooks are one contract that
-only ``install-gemini-provider.sh`` installs.  These tests drive the real
-``install_payload`` function from ``scripts/install.sh`` against a temporary
-install directory, including over a payload laid down by the real provider
-installer.
+The full installer runs that transaction before starting Dashboard. These
+tests exercise the earlier ``install_payload`` phase in a temporary directory,
+including over a runtime laid down by the Gemini installer.
 """
 from __future__ import annotations
 
@@ -27,6 +24,7 @@ PROVIDER_PAYLOAD = (
     "dashboard/gemini_provider_runtime.py",
     "hooks/spawn_gemini_child.sh",
     "hooks/spawn_gemini_preregistered.sh",
+    "hooks/gemini_interactive.py",
 )
 # Static provider files that are not part of the runtime<->adapter contract.
 PROVIDER_STATIC_ASSETS = ("dashboard/assets/google.svg",)
@@ -43,9 +41,7 @@ def _function(text: str, name: str) -> str:
 
 
 def _payload_declaration(text: str) -> str:
-    match = re.search(r"^RUNTIME_SCHEMA_SOURCE=.*\nRUNTIME_FIXTURE_SOURCE=.*\nRUNTIME_CLIENT_CONTRACT_SOURCES=\(\n.*?^\)\nOPTIONAL_PROVIDER_PAYLOAD=\(\n.*?^\)\n", text, re.DOTALL | re.MULTILINE)
-    assert match, "core payload declarations missing"
-    return match.group(0)
+    return text[text.index("RUNTIME_SCHEMA_SOURCE="):text.index("\nis_gemini_runtime_file()")]
 
 
 def _provider_installer_files() -> list[str]:
@@ -61,7 +57,7 @@ def _run_install_payload(install_dir: pathlib.Path, *, tier: str = "tier1",
     text = _installer_text()
     functions = "\n".join([_payload_declaration(text)] + [
         _function(text, name) for name in (
-            "copy_tree", "is_optional_provider_payload", "copy_core_tree",
+            "copy_tree", "is_gemini_runtime_file", "copy_core_tree",
             "install_child_mcp_proxy", "install_payload")
     ])
     script = "\n".join([
@@ -88,7 +84,7 @@ def _run_install_payload(install_dir: pathlib.Path, *, tier: str = "tier1",
 
 def test_core_exclusions_cover_every_provider_contract_file_it_would_copy():
     provider_files = _provider_installer_files()
-    provider_declaration = _payload_declaration(_installer_text()).split('OPTIONAL_PROVIDER_PAYLOAD=(\n', 1)[1]
+    provider_declaration = _payload_declaration(_installer_text()).split('GEMINI_RUNTIME_FILES=(\n', 1)[1]
     declared = re.findall(r'^  "([^"]+)"$', provider_declaration, re.MULTILINE)
     assert declared == list(PROVIDER_PAYLOAD)
     assert set(declared) <= set(provider_files)
@@ -114,7 +110,7 @@ def test_install_payload_routes_provider_bearing_trees_through_the_exclusion():
     assert 'copy_tree "$REPO_ROOT/dashboard"' not in body
 
 
-def test_fresh_core_install_omits_provider_payload_and_runs_core_server(tmp_path, monkeypatch):
+def test_core_copy_leaves_provider_activation_to_the_gemini_transaction(tmp_path, monkeypatch):
     install_dir = tmp_path / "agentstack"
     result = _run_install_payload(install_dir)
     assert result.returncode == 0, result.stderr
@@ -124,10 +120,57 @@ def test_fresh_core_install_omits_provider_payload_and_runs_core_server(tmp_path
         assert not (install_dir / relative).exists(), relative
     for relative in ("dashboard/server.py", "dashboard/service_runner.py",
                      "dashboard/global_page.py", "dashboard/global_shell.html", "dashboard/global_ui.js",
-                     "dashboard/global_ui.css", "dashboard/mail_flow.js", "dashboard/network_node.js",
+                     "dashboard/global_ui.css", "dashboard/mail_flow.js", "dashboard/network_node.js", "dashboard/network_core.js",
                      "hooks/spawn_child.sh", "hooks/cleanup-child-agent.sh",
                      "hooks/project-context.sh"):
         assert (install_dir / relative).read_bytes() == (ROOT / relative).read_bytes(), relative
+    for relative in ("dashboard/mobile_relay.py", "dashboard/mobile_projection.py", "dashboard/mobile_input.py",
+                     "dashboard/mobile_history.py",
+                     *(str(p.relative_to(ROOT)) for p in (ROOT / "dashboard/mobile").rglob("*") if p.is_file())):
+        assert (install_dir / relative).read_bytes() == (ROOT / relative).read_bytes(), relative
+    checked = subprocess.run([sys.executable, str(install_dir / "dashboard/mobile_relay.py"),
+                              "--check", "--owner-login", "owner@example.test",
+                              "--public-origin", "https://viewer.example.ts.net:9443"],
+                             env={"HOME":str(tmp_path / "reader-home"),"PATH":"/usr/bin:/bin"},
+                             capture_output=True, text=True, check=False)
+    assert checked.returncode == 0 and "No listener started" in checked.stdout, checked.stderr
+    # Run the installed relay and its installed imports, rather than accidentally
+    # borrowing source-tree helpers/assets through this pytest process.
+    logo_probe = r'''
+import hashlib,http.client,json,pathlib,sys,threading
+import mobile_relay as relay
+here=pathlib.Path.cwd().resolve()
+assert pathlib.Path(relay.__file__).resolve().parent==here
+assert pathlib.Path(sys.modules[relay.SnapshotStore.__module__].__file__).resolve().parent==here
+assert pathlib.Path(relay.admission.__file__).resolve().parent==here
+assert pathlib.Path(relay.mobile_input.__file__).resolve().parent==here
+assert pathlib.Path(relay.mobile_history.__file__).resolve().parent==here
+class NoObservation:
+    def snapshot(self,*args):raise AssertionError('asset GET must not observe upstream')
+server=relay.make_server(relay.Config('owner@example.test','https://viewer.example.ts.net:9443'),store=NoObservation(),test_port=0)
+worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start();result={}
+try:
+    for logo in ('orbit','anthropic','openai','google','deepseek','qwen','glm'):
+        c=http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=3)
+        try:
+            c.request('GET','/assets/'+logo+'.svg',headers={'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test'})
+            response=c.getresponse();body=response.read()
+            result[logo]={'status':response.status,'mime':response.getheader('Content-Type'),'bytes':len(body),'sha256':hashlib.sha256(body).hexdigest()}
+        finally:c.close()
+finally:
+    server.shutdown();server.server_close();worker.join(3);assert not worker.is_alive()
+print(json.dumps(result))
+'''
+    logos = subprocess.run([sys.executable, "-c", logo_probe], cwd=install_dir / "dashboard",
+                           env={"HOME":str(tmp_path / "reader-home"),"PATH":"/usr/bin:/bin"},
+                           capture_output=True, text=True, check=False)
+    assert logos.returncode == 0, logos.stderr
+    import hashlib
+    for logo, row in json.loads(logos.stdout).items():
+        source=(ROOT / "integrations/dsh/assets/deepseek.svg" if logo=="deepseek"
+                else ROOT / "dashboard/assets" / (logo+".svg"))
+        assert row["status"]==200 and row["mime"]=="image/svg+xml", (logo,row)
+        assert row["bytes"]>0 and row["sha256"]==hashlib.sha256(source.read_bytes()).hexdigest(), (logo,row)
     assert (install_dir / "dashboard" / "providers" / "codex_app.py").is_file()
     for source, installed in (
         ("bin/lib/global-client-loader.sh", "global-client-loader.sh"),
@@ -146,7 +189,7 @@ def test_fresh_core_install_omits_provider_payload_and_runs_core_server(tmp_path
     assert service_runner._default_server_path() == install_dir / "dashboard" / "server.py"
 
 
-def test_core_reinstall_keeps_an_installed_provider_contract_intact(tmp_path):
+def test_core_copy_keeps_the_previous_gemini_runtime_until_the_transaction(tmp_path):
     install_dir = tmp_path / "agentstack"
     first = _run_install_payload(install_dir)
     assert first.returncode == 0, first.stderr
@@ -213,8 +256,8 @@ def test_dry_run_plans_exclusions_without_copying(tmp_path):
     install_dir = tmp_path / "agentstack"
     result = _run_install_payload(install_dir, dry_run=True)
     assert result.returncode == 0, result.stderr
-    assert re.search(r"copy \S+/hooks -> \S+/hooks \(core files; optional provider payload excluded\)",
+    assert re.search(r"copy \S+/hooks -> \S+/hooks \(Gemini runtime handled by its own transaction\)",
                      result.stdout), result.stdout
-    assert re.search(r"copy \S+/dashboard -> \S+/dashboard \(core files; optional provider payload excluded\)",
+    assert re.search(r"copy \S+/dashboard -> \S+/dashboard \(Gemini runtime handled by its own transaction\)",
                      result.stdout), result.stdout
     assert not install_dir.exists()

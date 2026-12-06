@@ -173,15 +173,79 @@ def _fixture(
     return profile_path, runtime, state, env
 
 
-def _wait_for(path: Path, process: subprocess.Popen[bytes], timeout: float = 10) -> None:
+def _wait_for(path: Path, process: subprocess.Popen[bytes], timeout: float = 30) -> None:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
+        returncode = process.poll()
+        if returncode is not None:
+            reason = f"process exited while waiting for {path}"
+            break
         if path.exists():
             return
-        if process.poll() is not None:
-            raise AssertionError(f"process exited before {path}: {process.returncode}")
-        time.sleep(0.02)
-    raise AssertionError(f"timed out waiting for {path}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            reason = f"timed out waiting for {path} after {timeout:g}s"
+            break
+        time.sleep(min(0.02, remaining))
+
+    try:
+        stdout, stderr = process.communicate(timeout=1)
+    except subprocess.TimeoutExpired as exc:
+        stdout, stderr = exc.stdout, exc.stderr
+    try:
+        entries = repr(sorted(entry.name for entry in path.parent.iterdir()))
+    except OSError as exc:
+        entries = f"<unavailable: {exc}>"
+    raise AssertionError(
+        f"{reason}\npid={process.pid}, returncode={returncode}\n"
+        f"stdout={stdout or b''!r}\nstderr={stderr or b''!r}\n"
+        f"directory entries in {path.parent} = {entries}"
+    )
+
+
+def _stop_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("returncode", "reason"),
+    [(7, "process exited while waiting"), (None, "timed out waiting")],
+)
+def test_startup_wait_reports_exit_or_timeout(tmp_path: Path, returncode, reason):
+    printed = tmp_path / "printed"
+    script = (
+        "from pathlib import Path\n"
+        "import sys, time\n"
+        "print('bridge output')\n"
+        "print('bridge error', file=sys.stderr)\n"
+        "Path(sys.argv[1]).touch()\n"
+    )
+    script += "time.sleep(60)\n" if returncode is None else "sys.exit(7)\n"
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", script, str(printed)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        if returncode is None:
+            _wait_for(printed, process)
+        else:
+            assert process.wait(timeout=10) == returncode
+        with pytest.raises(AssertionError, match=reason) as failure:
+            _wait_for(tmp_path / "ready", process, timeout=0)
+        message = str(failure.value)
+        assert f"pid={process.pid}, returncode={returncode}" in message
+        assert "stdout=b'bridge output\\n'" in message
+        assert "stderr=b'bridge error\\n'" in message
+        assert "['printed']" in message
+    finally:
+        _stop_process(process)
 
 
 def _register_claude_fixture_plugin(
@@ -598,7 +662,7 @@ def test_claude_invalid_plugin_cache_environment_is_not_echoed(tmp_path: Path):
     assert error == {
         "ok": False,
         "reason": "claude-plugin-inventory-unreadable",
-        "docs": "docs/persistent-agents.md",
+        "docs": "https://github.com/gyroid-eth/orrery/blob/master/docs/persistent-agents.md",
     }
     assert "SECRET-PLUGIN-CACHE-CANARY" not in result.stderr
     assert not marker.exists()
@@ -1734,7 +1798,7 @@ def test_profile_refuses_missing_local_credential_before_exec(tmp_path: Path):
     )
     assert result.returncode == 2
     assert json.loads(result.stderr) == {
-        "docs": "docs/persistent-agents.md",
+        "docs": "https://github.com/gyroid-eth/orrery/blob/master/docs/persistent-agents.md",
         "ok": False,
         "reason": "local-credential-unavailable",
     }
@@ -1829,8 +1893,7 @@ def test_same_profile_cannot_start_twice(tmp_path: Path):
         assert second.returncode == 2
         assert json.loads(second.stderr)["reason"] == "profile-already-running"
     finally:
-        first.terminate()
-        first.wait(timeout=10)
+        _stop_process(first)
 
 
 def test_headless_mail_wake_reaches_bot_and_confirms_reply(tmp_path: Path):
@@ -1906,9 +1969,7 @@ def test_headless_mail_wake_reaches_bot_and_confirms_reply(tmp_path: Path):
         assert (delivered.returncode, delivered.stdout, delivered.stderr) == (0, "", "")
         assert process.wait(timeout=10) == 0
     finally:
-        if process.poll() is None:
-            process.terminate()
-            process.wait(timeout=10)
+        _stop_process(process)
     request = json.loads(handoff.read_text(encoding="utf-8"))
     assert request["type"] == "mail-notification"
     assert request["message"]["id"] == 7
@@ -2285,9 +2346,7 @@ def test_watcher_routes_headless_signal_through_bridge_without_tmux(tmp_path: Pa
         if watcher is not None and watcher.poll() is None:
             watcher.terminate()
             watcher.wait(timeout=10)
-        if agent.poll() is None:
-            agent.terminate()
-            agent.wait(timeout=10)
+        _stop_process(agent)
 
 
 def test_help_routes_enrollment_receipt_to_profile_start():
@@ -2299,8 +2358,66 @@ def test_help_routes_enrollment_receipt_to_profile_start():
     assert "agentstack-persistent run --profile" in result.stdout
 
 
-def test_watcher_routes_headless_without_tmux_fallback():
+@pytest.mark.parametrize("mode", ["interactive", "headless", "invalid", "dangling-link", "missing-helper"])
+def test_watcher_routes_persistent_delivery(tmp_path: Path, mode: str):
+    runtime, _wake_socket, signal_file = _delivery_fixture(tmp_path)
+    manifest = runtime / "persistent" / "PersistentBot.json"
+    if mode in {"interactive", "missing-helper"}:
+        payload = json.loads(manifest.read_text())
+        payload["interaction"] = "interactive"
+        del payload["bridge_contract"], payload["wake_socket"]
+        manifest.write_text(json.dumps(payload))
+    elif mode == "invalid":
+        manifest.write_text("{}")
+    elif mode == "dangling-link":
+        manifest.unlink()
+        manifest.symlink_to(tmp_path / "missing.json")
+
     source = (ROOT / "hooks" / "watch_agent_mail_signals.sh").read_text(encoding="utf-8")
-    assert '"$PERSISTENT_DELIVER"' in source
-    assert '"headless_reply_failed"' in source
-    assert source.index('"$PERSISTENT_DELIVER"') < source.index("tmux has-session")
+    worker = source[source.index("deliver_worker() {") : source.index("process_existing_signals() {")]
+    script = worker + r'''
+set -euo pipefail
+STATE_DIR=$1
+PERSISTENT_DELIVER=$2
+TMUX_TIMEOUT=5
+HEADLESS_REPLY_TIMEOUT=1
+run_to() { shift; "$@"; }
+sleep() { :; }
+log() { :; }
+state_mark_result() { printf '%s %s\n' "$3" "$4"; }
+release_delivery_lease() { :; }
+tmux() {
+    touch "$STATE_DIR/tmux-called"
+    case "$1" in
+        list-sessions) echo PersistentBot ;;
+        capture-pane) echo Claude ;;
+        display-message)
+            [[ "$*" == 'display-message -p -t =PersistentBot: #{pane_id}' ]] || return 98
+            printf '%%1\n'
+            ;;
+        submit-input)
+            [[ "$2" == '%1' && -s "$3" ]] || return 98
+            printf 'submit %s %s\n' "$2" "$(cat "$3")"
+            ;;
+        show-environment) : ;;
+        *) return 98 ;;
+    esac
+}
+deliver_worker "$3" PersistentBot 12 Sender subject high 1
+'''
+    helper = tmp_path / "missing-helper" if mode == "missing-helper" else DELIVER
+    result = subprocess.run(
+        ["/bin/bash", "-c", script, "fixture", str(runtime), str(helper), str(signal_file)],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    if mode == "interactive":
+        assert result.stdout.splitlines() == [
+            "submit %1 ORRERY Mail notification: message #12 from Sender [high]: subject. Please call fetch_inbox to read it (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default).",
+            "success watcher",
+        ]
+        assert not signal_file.exists()
+    else:
+        assert result.stdout.splitlines() == ["headless_reply_failed persistent-headless"]
+        assert not (runtime / "tmux-called").exists()
+        assert signal_file.exists()

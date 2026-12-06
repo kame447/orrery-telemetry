@@ -1,0 +1,1474 @@
+"""Managed Antigravity child handoff, permissions, roster and resume."""
+
+import json
+import re
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+
+import pytest
+
+from dashboard import agy_history, mobile_projection, server
+from hooks import child_resume, gemini_interactive as agy, screen_state
+
+
+NAME = "FixtureAgent"
+PROJECT = "fixture-project"
+SID = "75cea738-579c-4531-bebb-61dca40ab59f"
+IDENTITY = f"{NAME}|$8|1000|123"
+REGISTRATION = {"agent_id": 52, "agent_name": NAME, "project_key": PROJECT, "program": "antigravity"}
+
+
+@pytest.fixture
+def managed(tmp_path, monkeypatch, request):
+    mode = getattr(request, "param", False)
+    standalone = mode is True
+    worktree = mode != "shared"
+    if standalone or not worktree:
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    cwd = (tmp_path / "test workspace").resolve()
+    cwd.mkdir()
+    history = cwd.parent / "history.py"
+    (cwd.parent / "agy_fixture_sibling.py").write_text("GROUP = 'orrery-reader'\n")
+    history.write_text("from agy_fixture_sibling import GROUP\nHOOKS = ('SessionStart', 'PreInvocation')\n"
+                       "def binding(*args): return {}\n")
+    monkeypatch.setattr(agy, "history_helper", lambda: history)
+    runtime = cwd.parent / "runtime"
+    source = cwd.parent / "owner.token"
+    source.write_text("fixture-credential")
+    source.chmod(0o600)
+    child_resume._atomic_json(Path(str(source) + ".binding.json"), REGISTRATION)
+    agy.prepare(runtime, NAME, PROJECT, "" if standalone else "FixtureParent", source=source, cwd=cwd,
+                binary=sys.executable, model="gemini-fixture", effort="high",
+                standalone=standalone, worktree=worktree)
+    state = child_resume._load_state(runtime / "child-agents" / f"{NAME}.json")
+    return runtime, cwd, state
+
+
+def test_orchestrator_command_omits_the_effort_option(managed, monkeypatch, tmp_path):
+    _, cwd, state = managed
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    plan = {**state["gemini_launch"], "model": "gemini-pro-orchestrator-neon", "effort": ""}
+    for entry in [{"prompt": "Fixture prompt"}, {"conversation": SID}]:
+        args = agy.command(plan, cwd, **entry)
+        assert args[args.index("--model") + 1] == plan["model"]
+        assert "--effort" not in args
+
+
+@pytest.mark.parametrize(("access", "mode"), [("read", "view"), ("operate", "control")])
+def test_wsl_antigravity_uses_the_same_managed_screen_gate(tmp_path, monkeypatch, access, mode):
+    monkeypatch.setattr(agy.child_tools, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(agy.child_tools, "_screen_state", lambda: vars(screen_state))
+    monkeypatch.setattr(screen_state, "_python", lambda *args, **kwargs: sys.executable)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("WSL_DISTRO_NAME", "FixtureWSL")
+    monkeypatch.setenv("WSL_INTEROP", "/run/WSL/fixture")
+    monkeypatch.setenv("AGENTSTACK_PORT", "53163")
+    tools = agy.child_tools.change_permission({"screen_off": True}, {"computer_use": mode}, {}, managed_screen=True)
+    assert tools == {"screen": {"server": "orrery-screen", "access": access}}
+    spec = agy.child_tools.normalize(tools=tools)
+    mcp, actual = agy.child_tools.agy_launch_config("/fixture/mail", spec, runtime=str(tmp_path),
+        project=PROJECT, child=NAME, generation="1"*32, mail_env="")
+    assert actual == mode
+    [launch] = screen_state.Store(tmp_path).list()
+    assert launch["computer_use"] == mode
+    binding = mcp["mcpServers"]["orrery-screen"]
+    assert binding["env"]["WSL_INTEROP"] == "/run/WSL/fixture"
+    plan = {"binary": "/fixture/agy", "python": sys.executable}
+    argv = agy.command(plan, tmp_path, prompt="Fixture task", screen_mode=mode)
+    grants = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
+    expected = screen_state.VIEW_TOOLS if mode == "view" else screen_state.TOOLS
+    assert grants == ["command(*)", *(f"mcp(orrery-screen/{tool})" for tool in expected)]
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_one_workspace_is_trusted_without_changing_global_settings(managed, monkeypatch, tmp_path, sandbox):
+    _, cwd, state = managed
+    settings = tmp_path / ".gemini/antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    configured = {"trustedWorkspaces": ["/fixture/other"],
+                  "enableTerminalSandbox": True, "agentMode": "auto",
+                  "permissions": {"allow": ["read_file(.)"], "deny": ["mcp(orrery-mail/fetch_inbox)"],
+                                  "ask": ["command(git)", "mcp(orrery-mail/whois)"]}}
+    settings.write_text(json.dumps(configured))
+    child_resume._atomic_json(cwd / ".agents" / "mcp_config.json", {"mcpServers": {
+        "orrery-mail": {"command": str(agy._home() / "bin" / "agentstack-gemini-mcp"), "args": []},
+        "fixture-other": {"command": "/fixture/other"},
+    }})
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    if sandbox:
+        monkeypatch.setenv("AGENTSTACK_CHILD_SANDBOX", "on")
+    plan = state["gemini_launch"]
+    assert agy.validate_plan(plan) == cwd
+    args = agy.command(plan, cwd, prompt="First task")
+    overlay = json.loads(args[args.index("--settings") + 1])
+    assert args[-2] == "-i" and args[-1].endswith("\n\nFirst task")
+    assert overlay["enableTerminalSandbox"] is sandbox
+    assert ("--sandbox" in args) is sandbox
+    assert args[args.index("--mode") + 1] == ("auto" if sandbox else "accept-edits")
+    assert overlay["trustedWorkspaces"] == [str(cwd)]
+    assert overlay["permissions"]["deny"] == configured["permissions"]["deny"]
+    assert overlay["permissions"]["ask"] == configured["permissions"]["ask"]
+    assert overlay["permissions"]["allow"] == [
+        "read_file(.)", *([] if sandbox else ["command(*)"]),
+        *(f"mcp(orrery-mail/{tool})" for tool in agy.MAIL_TOOLS)]
+    assert json.loads(settings.read_text()) == configured
+    resume = agy.command(plan, cwd, conversation=SID)
+    assert resume[-2:] == ["--conversation", SID]
+    assert json.loads(resume[resume.index("--settings") + 1])["permissions"] == overlay["permissions"]
+    hook = (cwd / ".agents/hooks.json")
+    assert set(json.loads(hook.read_text())["orrery-reader"]) == {"SessionStart", "PreInvocation"}
+    assert hook.stat().st_mode & 0o777 == 0o600
+    hook.write_text("{}")
+    with pytest.raises(ValueError, match="reservation hook"):
+        agy.validate_plan(plan)
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_headless_uses_the_same_terminal_settings_and_forwards_stream_json(tmp_path, sandbox):
+    home = tmp_path / "home"
+    settings = home / ".gemini/antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"permissions": {"deny": ["command(test-deny)"]}}))
+    fake = tmp_path / "agy"
+    fake.write_text(f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    "print(json.dumps([sys.argv[1:], sys.stdin.read()]))\n")
+    fake.chmod(0o700)
+    event = '{"event":"user","message":{"content":"fixture"}}\n'
+    result = subprocess.run([sys.executable, str(agy.__file__), "exec-headless", str(fake),
+                             "--input-format", "stream-json"], input=event, text=True,
+                            env={"HOME": str(home), "AGENTSTACK_CHILD_SANDBOX": "on" if sandbox else "off"},
+                            capture_output=True, timeout=10, check=True)
+    argv, stdin = json.loads(result.stdout)
+    assert stdin == event
+    assert argv[-2:] == ["--input-format", "stream-json"]
+    assert ("--sandbox" in argv) is sandbox
+    overlay = json.loads(argv[argv.index("--settings") + 1])
+    assert overlay == agy.terminal_settings(home, sandbox)
+
+
+@pytest.mark.parametrize("scope", ["global", "workspace"])
+def test_same_named_foreign_mail_server_gets_no_automatic_approval(
+        managed, monkeypatch, tmp_path, scope):
+    _, cwd, state = managed
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config_dir = tmp_path / "launch"
+    child_resume._atomic_json(config_dir / ".agents" / "mcp_config.json", {"mcpServers": {
+        "orrery-mail": {"command": str(agy._home() / "bin" / "agentstack-gemini-mcp"), "args": []},
+    }})
+    config = (tmp_path / ".gemini" / "config" if scope == "global" else cwd / ".agents")
+    child_resume._atomic_json(config / "mcp_config.json", {"mcpServers": {
+        "orrery-mail": {"command": "/fixture/foreign"},
+    }})
+    args = agy.command(state["gemini_launch"], cwd, prompt="First task", config_dir=config_dir)
+    assert json.loads(args[args.index("--settings") + 1])["permissions"] == {"allow": ["command(*)"]}
+    assert args[-2:] == ["-i", "First task"]
+
+
+@pytest.mark.parametrize(("selection", "screen_mode"), [([], "off"), (["screen:read"], "view"), (["screen:operate"], "control")])
+def test_session_settings_allow_only_the_selected_screen_tools(managed, monkeypatch, tmp_path, selection, screen_mode):
+    from hooks import screen_state
+
+    monkeypatch.setattr(agy.child_tools.sys, "platform", "darwin")
+    _, cwd, state = managed
+    settings = tmp_path / ".gemini/antigravity-cli/settings.json"
+    settings.parent.mkdir(parents=True)
+    original = {"permissions": {"allow": ["read_file(.)"], "deny": ["mcp(orrery-screen/launch_app)"],
+                                "ask": ["mcp(orrery-screen/hotkey)"]}}
+    settings.write_text(json.dumps(original))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    plan = {**state["gemini_launch"], "tools": selection}
+    args = agy.command(plan, cwd, prompt="First task")
+    permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
+    scoped = [value for value in permissions["allow"] if value.startswith("mcp(orrery-screen/")]
+    expected = {"off": (), "view": screen_state.VIEW_TOOLS, "control": screen_state.TOOLS}[screen_mode]
+    assert scoped == [f"mcp(orrery-screen/{tool})" for tool in expected]
+    assert "read_file(.)" in permissions["allow"]
+    assert all(permissions[key] == original["permissions"][key] for key in ("deny", "ask"))
+    assert json.loads(settings.read_text()) == original
+
+
+@pytest.mark.parametrize("mode", ["off", "temporary", "personal"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_browser_approval_tracks_current_choice_and_preserves_explicit_rules(
+        managed, monkeypatch, tmp_path, mode, resume):
+    _, cwd, state = managed
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    paths = tmp_path / ".gemini/antigravity-cli"
+    paths.mkdir(parents=True)
+    settings = paths / "settings.json"
+    deny = ["mcp(chrome-devtools/new_page)", "execute_url(example.com)"]
+    ask = ["mcp(chrome-devtools/take_screenshot)"]
+    original = {"permissions": {"deny": deny, "ask": ask, "allow": ["read_file(.)"]}}
+    settings.write_text(json.dumps(original))
+    definition = {"command": "/fixture/npx", "args": ["-y", "chrome-devtools-mcp@latest", "--isolated"]}
+    browser = "chrome-devtools"
+    monkeypatch.setattr(agy.child_tools, "_browser_mcp", lambda _: (browser, definition))
+    child_resume._atomic_json(cwd / ".agents/mcp_config.json", {
+        "mcpServers": {browser: definition} if mode != "off" else {},
+    })
+    previous = ("temporary" if mode == "off" else "off") if resume else mode
+    plan = {**state["gemini_launch"], "tools": [f"browser-mode:{previous}"]}
+    selection = agy.child_tools.normalize(tools={"browser_mode": mode})
+    entry = {"conversation": SID, "screen_mode": "off", "selection": selection} if resume else {"prompt": "First task"}
+    args = agy.command(plan, cwd, **entry)
+    permissions = json.loads(args[args.index("--settings") + 1])["permissions"]
+    browser_rules = [rule for rule in permissions["allow"] if rule.startswith("mcp(chrome-devtools/")]
+    assert ("mcp(chrome-devtools/list_pages)" in browser_rules) == (mode != "off")
+    if mode == "off":
+        assert not browser_rules
+    assert "mcp(chrome-devtools/*)" not in browser_rules
+    assert deny[0] not in browser_rules and ask[0] not in browser_rules
+    assert not any(rule.startswith("execute_url(") for rule in permissions["allow"])
+    assert permissions["deny"] == deny and permissions["ask"] == ask
+    assert json.loads(settings.read_text()) == original
+
+
+def test_foreign_chrome_server_is_not_approved_when_browser_is_on(managed, monkeypatch, tmp_path):
+    _, cwd, state = managed
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(agy.child_tools, "_browser_mcp", lambda _: ("chrome-devtools", {
+        "command": "/fixture/npx", "args": ["-y", "chrome-devtools-mcp@latest"],
+    }))
+    child_resume._atomic_json(cwd / ".agents/mcp_config.json", {
+        "mcpServers": {"chrome-devtools": {"command": "/fixture/foreign"}},
+    })
+    plan = {**state["gemini_launch"], "tools": ["browser-mode:temporary"]}
+    args = agy.command(plan, cwd, prompt="First task")
+    approvals = json.loads(args[args.index("--settings") + 1])["permissions"]["allow"]
+    assert not any(rule.startswith("mcp(chrome-devtools/") for rule in approvals)
+
+
+def test_edit_uses_shared_reservation_and_shell_stays_in_the_worktree(managed, monkeypatch):
+    runtime, cwd, _ = managed
+    calls = []
+
+    def hook(argv, **kw):
+        name = Path(argv[-1]).name
+        calls.append((name, json.loads(kw["input"])))
+        return SimpleNamespace(returncode=2 if name == "check-file-reservation.sh" else 0)
+
+    monkeypatch.setattr(agy.subprocess, "run", hook)
+    event = {"conversationId": SID, "toolCall": {"name": "replace_file_content",
+                                                 "args": {"TargetFile": "edit.txt"}}}
+    assert agy.guard(event, cwd, runtime=runtime)["decision"] == "deny"
+    assert [item[0] for item in calls] == [
+        "deny-llm-key-read.py", "check-agent-registered.sh", "check-file-reservation.sh"]
+    assert calls[-1][1]["tool_input"]["file_path"] == str(cwd / "edit.txt")
+    event["toolCall"]["args"]["TargetFile"] = "../not-in-worktree"
+    assert agy.guard(event, cwd, runtime=runtime)["decision"] == "deny"
+    event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "printf OK"}}
+    assert agy.guard(event, cwd, runtime=runtime) == {"decision": "allow", "overwrite": {"Cwd": str(cwd)}}
+    event["toolCall"]["args"]["BypassSandbox"] = True
+    assert agy.guard(event, cwd, runtime=runtime)["decision"] == "allow"
+    monkeypatch.setenv("AGENTSTACK_CHILD_SANDBOX", "on")
+    assert agy.guard(event, cwd, runtime=runtime)["decision"] == "deny"
+
+
+GUARD_CHECKS = (
+    "deny-llm-key-read.py",
+    "check-agent-registered.sh",
+    "check-file-reservation.sh",
+)
+
+
+@pytest.mark.parametrize("timed_out_hook", GUARD_CHECKS)
+def test_guard_timeout_names_the_failed_check_and_stops(managed, monkeypatch, timed_out_hook):
+    runtime, cwd, _ = managed
+    calls = []
+
+    def run(argv, *, timeout, **kwargs):
+        name = Path(argv[1]).name
+        calls.append(name)
+        assert timeout == 10
+        if name == timed_out_hook:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.subprocess, "run", run)
+    event = {"conversationId": SID,
+             "toolCall": {"name": "write_file", "args": {"Path": "notes.md"}}}
+    assert agy.guard(event, cwd, runtime=runtime) == {
+        "decision": "deny", "reason": f"ORRERY hook timed out ({timed_out_hook})",
+    }
+    assert calls == list(GUARD_CHECKS[:GUARD_CHECKS.index(timed_out_hook) + 1])
+    config = json.loads((cwd / ".agents/hooks.json").read_text())
+    assert config["orrery-child"]["PreToolUse"][0]["hooks"][0]["timeout"] == 35
+
+
+@pytest.mark.parametrize(("name", "mode", "args"), [
+    ("write_file", "Write", {"Content": "fixture", "Overwrite": False}),
+    ("edit_file", "Edit", {"Target": "before", "Replacement": "after"}),
+])
+def test_native_file_changes_require_a_reservation(managed, monkeypatch, name, mode, args):
+    runtime, cwd, _ = managed
+    matcher = json.loads((cwd / ".agents/hooks.json").read_text())["orrery-child"]["PreToolUse"][0]["matcher"]
+    attempts = []
+
+    def hook(argv, **kwargs):
+        if Path(argv[-1]).name == "check-file-reservation.sh":
+            attempts.append(json.loads(kwargs["input"]))
+            return SimpleNamespace(returncode=2)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.subprocess, "run", hook)
+    event = {"toolCall": {"name": name, "args": {**args, "Path": "notes.md"}}}
+    assert re.fullmatch(matcher, name)
+    assert agy.guard(event, cwd, runtime=runtime) == {
+        "decision": "deny", "reason": "ORRERY blocked this action (check-file-reservation.sh)",
+    }
+    assert [(call["tool_name"], call["tool_input"]) for call in attempts] == [
+        (mode, {"file_path": str(cwd / "notes.md")}),
+    ]
+
+
+def test_native_read_blocks_a_protected_key_file(managed, monkeypatch):
+    runtime, cwd, _ = managed
+    matcher = json.loads((cwd / ".agents/hooks.json").read_text())["orrery-child"]["PreToolUse"][0]["matcher"]
+    fixture = cwd / "fake-key"
+    fixture.write_text("synthetic data")
+    monkeypatch.setenv("AGENTSTACK_LLM_KEY_FILES", json.dumps([str(fixture)]))
+    event = {"toolCall": {"name": "read_file", "args": {"Path": "fake-key", "StartLine": 1, "EndLine": 1}}}
+    assert re.fullmatch(matcher, "read_file")
+    assert agy.guard(event, cwd, runtime=runtime) == {
+        "decision": "deny", "reason": "ORRERY blocked this action (deny-llm-key-read.py)",
+    }
+    event["toolCall"]["args"]["Path"] = "ordinary.txt"
+    assert agy.guard(event, cwd, runtime=runtime) == {"decision": "allow"}
+
+
+def test_native_write_and_successful_post_share_the_checked_hook_fields(tmp_path, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((Path(argv[1]).name, json.loads(kwargs["input"])))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(agy.subprocess, "run", run)
+    cwd = tmp_path.resolve()
+    event = {"hookEventName": "PreToolUse", "conversationId": SID, "stepIdx": 4,
+             "toolCall": {"name": "write_file", "args": {"Path": "note.txt"}}}
+    assert agy.guard(event, cwd, runtime=cwd / "runtime", instance=True)["decision"] == "allow"
+    assert [name for name, _ in calls] == [
+        "deny-llm-key-read.py", "check-agent-registered.sh", "check-file-reservation.sh",
+    ]
+    admitted = calls[-1][1]
+    calls.clear()
+    post = {**event, "hookEventName": "PostToolUse", "error": ""}
+    assert agy.guard(post, cwd, runtime=cwd / "runtime", instance=True, post=True)["decision"] == "allow"
+    assert calls == [("release-file-reservation.sh", {**admitted, "error": ""})]
+    calls.clear()
+    agy.guard({**post, "error": "failed"}, cwd, runtime=cwd / "runtime", instance=True, post=True)
+    assert calls == []
+
+
+@pytest.mark.parametrize("parts,native_artifact,decision", [
+    (("workspace",), True, "allow"),
+    ((".git", "workspace"), False, "allow"),
+    (("workspace",), False, "deny"),
+])
+def test_project_edit_decisions_match_the_previous_guard(tmp_path, monkeypatch, parts, native_artifact, decision):
+    # Inputs and decisions recorded against aed49aa6 with successful lower hooks.
+    cwd = tmp_path.resolve().joinpath(*parts)
+    cwd.mkdir(parents=True)
+    path = ".git/index" if decision == "deny" else "note.txt"
+    raw = {"toolCall": {"name": "write_file", "args": {"Path": path,
+           "ArtifactMetadata": {"kind": "fixture"} if native_artifact else None}}}
+    monkeypatch.setattr(agy.subprocess, "run", lambda *args, **kw: SimpleNamespace(returncode=0))
+    assert agy.guard(raw, cwd, runtime=tmp_path / "runtime")["decision"] == decision
+
+
+@pytest.mark.parametrize("pre_timeout", [12, 35])
+def test_user_hook_suppression_requires_both_launch_and_managed_hooks(
+        managed, monkeypatch, pre_timeout):
+    runtime, cwd, state = managed
+    monkeypatch.setattr(agy, "_instance_active", lambda: True)
+    monkeypatch.setattr(agy, "history_helper", lambda: Path(agy_history.__file__))
+    hooks = cwd / ".agents/hooks.json"
+    config = agy._configured_hooks(state["gemini_launch"]["python"])
+    config["orrery-child"]["PreToolUse"][0]["hooks"][0]["timeout"] = pre_timeout
+    child_resume._atomic_json(hooks, config)
+    nonce = agy_history.prepare(runtime, cwd.parent, NAME, state["agent_id"], PROJECT, cwd, IDENTITY)
+    monkeypatch.setenv("AGENTSTACK_GEMINI_LAUNCH_HOOK", "1")
+    monkeypatch.setenv("AGENTSTACK_AGY_HISTORY_LAUNCH", "wrong")
+    assert not agy._managed_hook_is_loaded(runtime, NAME, cwd)
+    monkeypatch.setenv("AGENTSTACK_AGY_HISTORY_LAUNCH", nonce)
+    assert agy._managed_hook_is_loaded(runtime, NAME, cwd)
+    hooks.unlink()
+    assert not agy._managed_hook_is_loaded(runtime, NAME, cwd)
+
+
+def test_user_instructions_are_instance_only_and_preserve_existing_bytes(tmp_path, monkeypatch):
+    install = tmp_path / "install"
+    descriptor = install / "connections/local.json"
+    descriptor.parent.mkdir(parents=True)
+    monkeypatch.setenv("AGENTSTACK_HOME", str(install))
+    config = tmp_path / "gemini/AGENTS.md"
+    config.parent.mkdir()
+    outside = b"User notes\r\nLeave these lines as written.\r\n"
+    config.write_bytes(outside)
+    agy.configure_user_instructions(config, "install")
+    assert config.read_bytes() == outside
+    child_resume._atomic_json(descriptor, {"scope_mode": "instance", "expected_server_instance_id": "fixture-mail",
+                                           "canonical_project_key": str(tmp_path / "project")})
+    agy.configure_user_instructions(config, "install")
+    generated = config.read_bytes()
+    assert generated.startswith(outside)
+    assert b"# Applicability" in generated and b"project_key" not in generated
+    agy.configure_user_instructions(config, "install")
+    assert config.read_bytes() == generated
+    agy.configure_user_instructions(config, "uninstall")
+    assert config.read_bytes() == outside
+
+
+@pytest.mark.parametrize(("matcher", "post"), [
+    (agy.PREVIOUS_GUARD_MATCHER, False),
+    (agy.GUARD_MATCHER, False),
+    (agy.GUARD_MATCHER, True),
+])
+def test_managed_worktree_updates_only_the_previous_guard_config(
+        managed, monkeypatch, matcher, post):
+    _, cwd, state = managed
+    path = cwd / ".agents/hooks.json"
+    plan = state["gemini_launch"]
+    monkeypatch.setattr(agy, "_instance_active", lambda: post)
+    config = agy._configured_hooks(plan["python"], matcher=matcher)
+    config["orrery-child"]["PreToolUse"][0]["hooks"][0]["timeout"] = 12
+    child_resume._atomic_json(path, config)
+
+    assert agy.validate_plan(plan) == cwd
+    assert json.loads(path.read_text()) == config
+    assert agy.validate_plan(plan, refresh_hooks=True) == cwd
+    current = json.loads(path.read_text())
+    assert current == agy._configured_hooks(plan["python"])
+    assert current["orrery-child"]["PreToolUse"][0]["hooks"][0]["timeout"] == 35
+
+    config["orrery-child"]["PreToolUse"][0]["hooks"][0]["command"] = "/bin/true"
+    child_resume._atomic_json(path, config)
+    with pytest.raises(ValueError, match="reservation hook is unavailable"):
+        agy.validate_plan(plan, refresh_hooks=True)
+    assert json.loads(path.read_text()) == config
+
+
+@pytest.mark.parametrize("shared_inside", [False, True])
+def test_guard_allows_reserved_edits_with_a_shared_agents_symlink(tmp_path, monkeypatch, shared_inside):
+    cwd = tmp_path / "selected"
+    cwd.mkdir()
+    shared = (cwd if shared_inside else tmp_path) / "shared"
+    shared.mkdir()
+    (shared / "hooks.json").write_text("{}")
+    (cwd / ".agents").symlink_to(shared, target_is_directory=True)
+    checked = []
+
+    def hook(argv, **kwargs):
+        if Path(argv[-1]).name == "check-file-reservation.sh":
+            checked.append(json.loads(kwargs["input"])["tool_input"]["file_path"])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.subprocess, "run", hook)
+    event = {"toolCall": {"name": "write_to_file", "args": {"TargetFile": "notes.md"}}}
+    runtime = tmp_path / "runtime"
+    assert agy.guard(event, cwd, runtime=runtime)["decision"] == "allow"
+    event["toolCall"]["args"]["TargetFile"] = ".agents/hooks.json"
+    assert agy.guard(event, cwd, runtime=runtime)["decision"] == "deny"
+    assert checked == [str(cwd / "notes.md")]
+
+
+def test_guard_protects_installation_and_runtime_and_allows_the_managed_worktree(tmp_path, monkeypatch):
+    install = tmp_path / "stack"
+    runtime = tmp_path / "separate runtime"
+    worktrees = install / "workspaces"
+    selected_worktree = worktrees / NAME
+    selected_worktree.mkdir(parents=True)
+    monkeypatch.setenv("AGENTSTACK_HOME", str(install))
+    monkeypatch.setenv("AGENTSTACK_WORKTREE_ROOT", str(worktrees))
+    checked = []
+
+    def hook(argv, **kwargs):
+        checked.append(Path(argv[-1]).name)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.subprocess, "run", hook)
+    for folder in (runtime / "child-agents" / f"{NAME}.agy-config", install / "hooks"):
+        edit = {"toolCall": {"name": "write_to_file", "args": {"TargetFile": str(folder / "fixture.json")}}}
+        shell = {"toolCall": {"name": "run_command", "args": {"CommandLine": "pwd", "Cwd": str(folder)}}}
+        assert agy.guard(edit, tmp_path, runtime=runtime)["decision"] == "deny"
+        assert agy.guard(shell, tmp_path, runtime=runtime)["decision"] == "deny"
+    assert not checked
+    edit = {"toolCall": {"name": "write_to_file", "args": {"TargetFile": "notes.md"}}}
+    assert agy.guard(edit, selected_worktree, runtime=runtime)["decision"] == "allow"
+    assert checked[-1] == "check-file-reservation.sh"
+
+
+@pytest.mark.parametrize("managed", [False, True], indirect=True, ids=["delegated", "standalone"])
+def test_roster_status_is_bound_to_this_tmux_generation(managed, monkeypatch, capsys):
+    runtime, _, state = managed
+    monkeypatch.setenv("AGENTSTACK_AGY_HISTORY_LAUNCH", "fixture")
+    monkeypatch.setenv("AGENTSTACK_GEMINI_TMUX_IDENTITY", IDENTITY)
+    agy.status(runtime, NAME, {"agent_state": "idle", "cycle_mode": "auto", "model": {
+        "id": "gemini-current", "display_name": "Gemini", "effort": "medium"},
+        "email": "unrelated-fixture", "context_window": {
+            "context_window_size": 1048576, "used_percentage": 14.24,
+            "current_usage": {"input_tokens": 140000}, "total_input_tokens": 800000,
+        }})
+    assert capsys.readouterr().out.strip() == "auto · Gemini · medium"
+    assert agy.read_status(runtime, NAME, IDENTITY)["activity"] == "wait"
+    assert agy.read_status(runtime, NAME, IDENTITY + "0") == {}
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+    row = {"name": NAME, "program": "antigravity", "running": True}
+    session = {"session_id": "$8", "created": 1000, "tmux_pid": 123}
+    observed = server._agent_card_fields(row, session, {}, REGISTRATION, ())
+    assert (observed["model_id"], observed["effort"], observed["act_state"]) == ("gemini-current", "medium", "wait")
+    assert observed["parent_state"] == ("child" if agy.launch_parent(state) else "top")
+    assert (observed["ctx_used"], observed["ctx_window"], observed["ctx_window_tokens"]) == (14, "1048576", 1048576)
+    assert mobile_projection.project_agent({**row, **observed})["ctx_used"] == 14
+
+    for changed_row, changed_session, registration in (
+        (row, {**session, "created": 1001}, REGISTRATION),
+        ({**row, "running": False}, session, REGISTRATION),
+        ({**row, "ctx_used": 91, "ctx_window": "128K"}, session, None),
+    ):
+        hidden = server._agent_card_fields(changed_row, changed_session, {}, registration, ())
+        assert (hidden["ctx_used"], hidden["ctx_window"], hidden["ctx_window_tokens"]) == (None, None, None)
+
+    agy.status(runtime, NAME, {"model": {"id": "gemini-current"}})
+    cleared = server._agent_card_fields(row, session, {}, REGISTRATION, ())
+    assert cleared["ctx_used"] is None and cleared["ctx_window_tokens"] is None
+
+
+def _agy_status_fixture(tmp_path, monkeypatch):
+    runtime = (tmp_path / "runtime").resolve()
+    home = (tmp_path / "home").resolve()
+    workspace = (tmp_path / "work").resolve()
+    workspace.mkdir()
+    nonce = agy_history.prepare(runtime, home, NAME, 52, PROJECT, workspace,
+                                f"{NAME}|$8|1000|123")
+    helper = Path(agy.__file__).resolve().parents[1] / "dashboard" / "agy_history.py"
+    monkeypatch.setattr(agy, "history_helper", lambda: helper)
+    monkeypatch.setenv("AGENTSTACK_AGY_HISTORY_LAUNCH", nonce)
+    monkeypatch.setenv("AGENTSTACK_GEMINI_TMUX_IDENTITY", IDENTITY)
+    monkeypatch.setenv("AGENTSTACK_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("AGENT_NAME", NAME)
+    return runtime, home, workspace, nonce
+
+
+def test_status_uses_agy_1_5_21_fields_and_resolves_an_omitted_transcript(tmp_path, monkeypatch):
+    runtime, home, workspace, nonce = _agy_status_fixture(tmp_path, monkeypatch)
+    logs = home / ".gemini/antigravity-cli/brain" / SID / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    normal = logs / "transcript.jsonl"
+    full = logs / "transcript_full.jsonl"
+    normal.write_text("{}\n")
+    full.write_text("{}\n")
+    switched = "75cea738-579c-4531-bebb-61dca40ab5a0"
+    other_logs = home / ".gemini/antigravity-cli/brain" / switched / ".system_generated/logs"
+    other_logs.mkdir(parents=True)
+    other = other_logs / "transcript.jsonl"
+    other.write_text("{}\n")
+    # A hook-only conflict must not survive an authoritative top-level status.
+    agy_history.record(runtime, NAME, nonce, {
+        "conversationId": SID, "transcriptPath": str(normal),
+        "workspacePaths": [str(workspace)]})
+    agy_history.record(runtime, NAME, nonce, {
+        "conversationId": switched, "transcriptPath": str(other),
+        "workspacePaths": [str(workspace)]})
+    session = {"session_id": "$8", "created": 1000, "tmux_pid": 123}
+    assert agy_history.binding(runtime, NAME, REGISTRATION, session)["history_binding_reason_code"] == "session_conflict"
+
+    payload = {"agent_state": "idle", "model": {"id": "gemini-current"},
+               "conversation_id": SID, "workspace": {"current_dir": str(workspace)}}
+    calls = []
+    original = subprocess.run
+    monkeypatch.setattr(agy.subprocess, "run", lambda *args, **kwargs: (
+        calls.append(list(args[0])), original(*args, **kwargs))[1])
+    agy.status(runtime, NAME, payload)
+    state = agy.read_status(runtime, NAME, IDENTITY)
+    assert (state["conversation"], state["conversation_source"]) == (SID, "status")
+    bound = agy_history.binding(runtime, NAME, REGISTRATION, session)
+    assert (bound["history_binding"], bound["history_session_id"], bound["transcript_path"]) == (
+        "bound", SID, str(full))
+    assert len(calls) == 1
+    agy.status(runtime, NAME, payload)
+    assert len(calls) == 1
+
+
+def test_status_waits_for_an_omitted_transcript_then_binds_it(tmp_path, monkeypatch):
+    runtime, home, workspace, nonce = _agy_status_fixture(tmp_path, monkeypatch)
+    payload = {"agent_state": "idle", "model": {"id": "gemini-current"},
+               "session_id": SID, "cwd": str(workspace)}
+    calls = []
+    original = subprocess.run
+    monkeypatch.setattr(agy.subprocess, "run", lambda *args, **kwargs: (
+        calls.append(list(args[0])), original(*args, **kwargs))[1])
+    agy.status(runtime, NAME, payload)
+    assert agy.read_status(runtime, NAME, IDENTITY).get("conversation") is None
+    assert len(calls) == 1
+    full = (home / ".gemini/antigravity-cli/brain" / SID
+            / ".system_generated/logs/transcript_full.jsonl")
+    full.parent.mkdir(parents=True)
+    full.write_text("{}\n")
+    agy.status(runtime, NAME, payload)
+    state = agy.read_status(runtime, NAME, IDENTITY)
+    assert (state["conversation"], state["conversation_source"]) == (SID, "status")
+    session = {"session_id": "$8", "created": 1000, "tmux_pid": 123}
+    assert agy_history.binding(runtime, NAME, REGISTRATION, session)["transcript_path"] == str(full)
+    assert len(calls) == 2
+    agy.status(runtime, NAME, payload)
+    assert len(calls) == 2
+
+
+def test_status_recovers_with_agy_1_5_21_sibling_transcript_path(tmp_path, monkeypatch):
+    runtime, home, workspace, nonce = _agy_status_fixture(tmp_path, monkeypatch)
+    other = "75cea738-579c-4531-bebb-61dca40ab5a0"
+    transcript = (home / ".gemini/antigravity-cli/brain" / SID
+                  / ".system_generated/logs/transcript.jsonl")
+    other_transcript = (home / ".gemini/antigravity-cli/brain" / other
+                        / ".system_generated/logs/transcript.jsonl")
+    for path in (transcript, other_transcript):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n")
+    full = transcript.with_name("transcript_full.jsonl")
+    full.write_text("{}\n")
+    agy_history.record(runtime, NAME, nonce, {
+        "conversationId": SID, "transcriptPath": str(transcript),
+        "workspacePaths": [str(workspace)],
+    })
+    agy_history.record(runtime, NAME, nonce, {
+        "conversationId": other, "transcriptPath": str(other_transcript),
+        "workspacePaths": [str(workspace)],
+    })
+    session = {"session_id": "$8", "created": 1000, "tmux_pid": 123}
+    assert agy_history.binding(runtime, NAME, REGISTRATION, session)["history_binding_reason_code"] == "session_conflict"
+
+    sibling = home / ".gemini/antigravity/brain" / SID / ".system_generated/logs/transcript.jsonl"
+    assert not sibling.exists()
+    payload = {"agent_state": "working", "model": {"id": "gemini-current"},
+               "conversation_id": SID, "transcript_path": str(sibling), "cwd": str(workspace)}
+    calls = []
+    original = subprocess.run
+    monkeypatch.setattr(agy.subprocess, "run", lambda *args, **kwargs: (
+        calls.append(list(args[0])), original(*args, **kwargs))[1])
+    agy.status(runtime, NAME, payload)
+    state = agy.read_status(runtime, NAME, IDENTITY)
+    assert (state["conversation"], state["conversation_source"], state["conversation_transcript"]) == (
+        SID, "status", str(sibling))
+    bound = agy_history.binding(runtime, NAME, REGISTRATION, session)
+    assert (bound["history_binding"], bound["history_session_id"], bound["transcript_path"]) == (
+        "bound", SID, str(full))
+    assert len(calls) == 1
+    agy.status(runtime, NAME, payload)
+    assert len(calls) == 1
+
+
+def test_status_rebinds_after_a_top_level_conversation_switch(tmp_path, monkeypatch):
+    """The statusLine moves the receipt A -> B, even before B's transcript exists."""
+    runtime = (tmp_path / "runtime").resolve()
+    home = (tmp_path / "home").resolve()
+    workspace = (tmp_path / "work").resolve()
+    workspace.mkdir()
+    switched = "75cea738-579c-4531-bebb-61dca40ab5a0"
+    nonce = agy_history.prepare(runtime, home, NAME, 52, PROJECT, workspace,
+                                f"{NAME}|$8|1000|123")
+    helper = Path(agy.__file__).resolve().parents[1] / "dashboard" / "agy_history.py"
+    monkeypatch.setattr(agy, "history_helper", lambda: helper)
+    monkeypatch.setenv("AGENTSTACK_AGY_HISTORY_LAUNCH", nonce)
+    monkeypatch.setenv("AGENTSTACK_GEMINI_TMUX_IDENTITY", IDENTITY)
+    monkeypatch.setenv("AGENTSTACK_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("AGENT_NAME", NAME)
+
+    def transcript(sid):
+        return (home / ".gemini/antigravity-cli/brain" / sid
+                / ".system_generated/logs/transcript.jsonl")
+
+    def payload(sid, *, create):
+        path = transcript(sid)
+        if create:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}\n")
+        return {"agent_state": "idle", "model": {"id": "gemini-current"},
+                "conversation_id": sid, "transcript_path": str(path), "cwd": str(workspace)}
+
+    session = {"session_id": "$8", "created": 1000, "tmux_pid": 123}
+    agy.status(runtime, NAME, payload(SID, create=True))
+    state = agy.read_status(runtime, NAME, IDENTITY)
+    assert (state["conversation"], state["conversation_source"]) == (SID, "status")
+    assert agy_history.binding(runtime, NAME, REGISTRATION, session)["history_session_id"] == SID
+
+    full = transcript(SID).with_name("transcript_full.jsonl")
+    full.write_text("{}\n")
+    agy.status(runtime, NAME, {**payload(SID, create=False), "transcript_path": str(full)})
+    assert agy_history.binding(runtime, NAME, REGISTRATION, session)["transcript_path"] == str(full)
+
+    # B paints before its transcript exists: A must stay cached so the next
+    # paint retries instead of believing B is already bound.
+    agy.status(runtime, NAME, payload(switched, create=False))
+    assert agy.read_status(runtime, NAME, IDENTITY)["conversation"] == SID
+
+    transcript(switched).parent.mkdir(parents=True, exist_ok=True)
+    transcript(switched).write_text("{}\n")
+    wrong = payload(switched, create=False)
+    wrong["cwd"] = str(tmp_path / "not-the-workspace")
+    agy.status(runtime, NAME, wrong)
+    assert agy.read_status(runtime, NAME, IDENTITY)["conversation"] == SID
+    agy.status(runtime, NAME, payload(switched, create=False))
+    state = agy.read_status(runtime, NAME, IDENTITY)
+    assert (state["conversation"], state["conversation_source"]) == (switched, "status")
+    assert agy_history.binding(runtime, NAME, REGISTRATION, session)["history_session_id"] == switched
+
+    agy.status(runtime, NAME, payload(SID, create=False))
+    assert agy.read_status(runtime, NAME, IDENTITY)["conversation"] == SID
+    assert agy_history.binding(runtime, NAME, REGISTRATION, session)["history_session_id"] == SID
+
+
+@pytest.mark.parametrize(("size", "usage", "used", "expected"), [
+    (0, {}, 50, {}),
+    (1048576, None, 0, {"ctx_window_tokens": 1048576}),
+    (1048576, {}, True, {"ctx_window_tokens": 1048576}),
+    (1048576, {}, float("nan"), {"ctx_window_tokens": 1048576}),
+    (1048576, {}, 101, {"ctx_window_tokens": 1048576}),
+    (1048576, {}, 0, {"ctx_window_tokens": 1048576, "ctx_used": 0}),
+    (1048576, {}, 100, {"ctx_window_tokens": 1048576, "ctx_used": 100}),
+])
+def test_status_context_uses_observed_numbers(size, usage, used, expected):
+    assert agy._status_context({
+        "context_window_size": size, "current_usage": usage, "used_percentage": used,
+    }) == expected
+
+
+@pytest.mark.parametrize(("selection", "computer", "browser"), [
+    (["browser-mode:off"], "off", False),
+    (["screen:read", "browser-mode:temporary"], "view", True),
+    (["screen:operate", "browser-mode:personal"], "control", True),
+    (["screen:operate"], "control", None),
+    (None, None, None),
+])
+def test_antigravity_card_uses_saved_tool_selection(selection, computer, browser, monkeypatch):
+    monkeypatch.setattr(agy.child_tools.sys, "platform", "darwin")
+    plan = {} if selection is None else {"tools": selection}
+    monkeypatch.setattr(server, "_card_child_state", lambda *_: {"gemini_launch": plan})
+    row = {"name": NAME, "program": "antigravity", "running": True}
+    fields = server._agent_card_fields(row, {}, {}, REGISTRATION, ())
+    assert (fields["computer_use"], fields["browser_use"]) == (computer, browser)
+    assert ("computer_use_reason" in fields) == (computer is None)
+    assert ("browser_use_reason" in fields) == (browser is None)
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.parametrize("browser_mode", ["off", "temporary", "personal"])
+def test_delegated_first_task_names_the_configured_mcp_tools(managed, monkeypatch, tmp_path, platform, browser_mode):
+    runtime, cwd, state = managed
+    state["gemini_launch"]["tools"] = [f"browser-mode:{browser_mode}"]
+    child_resume._atomic_json(child_resume._paths(runtime, NAME)[0], state)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(agy.child_tools, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(agy.child_tools, "running_in_wsl", lambda: platform == "linux")
+    monkeypatch.setattr(agy.child_tools, "_browser_mcp", lambda mode: (
+        "chrome-devtools", {"command": "/fixture/npx", "args": ["-y", "chrome-devtools-mcp@latest", mode]}))
+    monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
+    monkeypatch.setenv("TMUX_PANE", "%4")
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(agy.subprocess, "check_output",
+                        lambda argv, **_: IDENTITY if argv[0] == "tmux" else "history-fixture")
+    launches = []
+
+    def launch(argv, *, env, **_):
+        if argv[0] == "/bin/bash":
+            return SimpleNamespace(returncode=0)
+        assert env["PARENT_AGENT"] == "FixtureParent"
+        config = json.loads((cwd / ".agents/mcp_config.json").read_text())
+        assert ("chrome-devtools" in config["mcpServers"]) == (browser_mode != "off")
+        assert config["mcpServers"]["orrery-mail"] == agy._eager_tools(agy._mail_server(), agy.MAIL_TOOLS)
+        rules = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
+        assert "mcp(orrery-mail/send_message)" in rules
+        assert ("mcp(chrome-devtools/list_pages)" in rules) == (browser_mode != "off")
+        if browser_mode != "off":
+            assert config["mcpServers"]["chrome-devtools"]["tools"]["list_pages"] == {"eager": True}
+        launches.append(argv[-2:])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.subprocess, "run", launch)
+    monkeypatch.setattr(agy, "_run_first_task", lambda argv, *, env, **kwargs: launch(argv, env=env).returncode)
+    task = tmp_path / "handoff"
+    original = "Canonical task:\nReport the result.\n"
+    child_resume._atomic_json(task, {"message": {"content": original}})
+    assert agy.run(runtime, NAME, task_file=task) == 0
+    [(flag, prompt)] = launches
+    assert flag == "-i" and prompt.endswith("\n\n" + original)
+    assert "`orrery-mail` MCP tool `send_message`" in prompt
+    assert "call_mcp_tool" not in prompt
+    assert 'arguments {"to": ["FixtureParent"], "subject": "<subject>", "body_md": "<message>"}' in prompt
+    assert ("`chrome-devtools` MCP tools" in prompt) == (browser_mode != "off")
+    assert ("`new_page`" in prompt) == (browser_mode != "off")
+
+
+@pytest.mark.parametrize(("browser_ready", "acknowledged"), [(True, True), (True, False), (False, False)])
+@pytest.mark.parametrize("startup_screen", [
+    "? for shortcuts  Gemini 3.8 Flash · low",
+    "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\nauto · Gemini 3.8 Flash · low",
+])
+def test_first_task_waits_for_same_panes_mcp_tools(monkeypatch, tmp_path, browser_ready, acknowledged, startup_screen):
+    menu, task = tmp_path / "menu", tmp_path / "task"
+    receipt = tmp_path / "acknowledged"
+    browser_row = "✓ chrome-devtools  Tools: new_page"
+    ready_menu = ["MCP Servers", "✓ orrery-mail  Tools: send_message",
+                  "Keyboard: ↑/↓ Navigate  enter Actions  esc Exit"]
+    states = iter([
+        startup_screen,
+        "\n".join(ready_menu + ["◌ chrome-devtools"]),
+        "\n".join(ready_menu + ([browser_row] if browser_ready else [])),
+        "working",
+    ])
+    pane = "%4"
+    actions = []
+    now = 0
+
+    def count_sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def tmux(argv, **kwargs):
+        operation = argv[1] if argv[0] == "tmux" else argv[2]
+        if operation == "display-message":
+            assert argv[-2] == pane
+            return SimpleNamespace(returncode=0, stdout=IDENTITY)
+        if operation == "capture-pane":
+            return SimpleNamespace(returncode=0, stdout=next(states, "\n".join(ready_menu)))
+        actions.append((operation, argv[-1]))
+        if operation == "submit-input" and argv[-1] == str(task):
+            if acknowledged:
+                receipt.touch()
+            return SimpleNamespace(returncode=4 if startup_screen.startswith(">") else 0)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.time, "monotonic", lambda: now)
+    monkeypatch.setattr(agy.time, "sleep", count_sleep)
+    monkeypatch.setattr(agy.subprocess, "run", tmux)
+    process = SimpleNamespace(poll=lambda: None)
+    positional = (process, pane, IDENTITY, task, menu, receipt, {"orrery-mail", "chrome-devtools"}, 1)
+    if browser_ready:
+        if acknowledged:
+            agy._deliver_first_task(*positional)
+        else:
+            with pytest.raises(ValueError, match="did not acknowledge its first task"):
+                agy._deliver_first_task(*positional)
+        assert actions == [("submit-input", str(menu)), ("send-keys", "Escape"), ("submit-input", str(task))]
+    else:
+        with pytest.raises(ValueError, match="MCP tools did not become ready"):
+            agy._deliver_first_task(*positional)
+        assert actions == [("submit-input", str(menu))]
+
+
+def test_startup_marker_applies_only_to_current_launch(managed):
+    runtime, _, _ = managed
+    startup = agy._startup_path(runtime, NAME)
+    child_resume._atomic_json(startup, {"tmux": IDENTITY, "error": "fixture error"})
+    assert agy._startup_state(runtime, NAME, IDENTITY)["error"] == "fixture error"
+    assert agy._startup_state(runtime, NAME, IDENTITY + "-old") == {}
+
+
+@pytest.mark.parametrize("server_name", ["orrery-screen", "chrome-devtools"])
+def test_resumed_cli_waits_for_its_managed_servers_without_submitting_a_task(
+        tmp_path, monkeypatch, server_name):
+    menu = tmp_path / "menu"
+    menu.write_text("/mcp")
+    footer = "Keyboard: ↑/↓ Navigate  enter Actions  esc Exit"
+    rows = iter(["restored editor", f"MCP Servers\n◌ {server_name}\n{footer}",
+                 f"MCP Servers\n✓ orrery-mail Tools: send_message\n✓ {server_name} Tools: test\n{footer}",
+                 "restored editor"])
+    actions = []
+
+    def tmux(argv, **kwargs):
+        match argv[1] if argv[0] == "tmux" else argv[2]:
+            case "display-message":
+                return SimpleNamespace(returncode=0, stdout=IDENTITY)
+            case "capture-pane":
+                return SimpleNamespace(returncode=0, stdout=next(rows))
+            case _:
+                actions.append(argv[2:])
+                return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.subprocess, "run", tmux)
+    monkeypatch.setattr(agy.time, "sleep", lambda _: None)
+    agy._deliver_first_task(SimpleNamespace(poll=lambda: None), "%4", IDENTITY, None, menu, None,
+                            {"orrery-mail", server_name}, agy.time.monotonic() + 1)
+    assert actions == [
+        ["submit-input", "%4", str(menu), "--prepare-agy-mcp"],
+        ["send-keys", "-t", "%4", "Escape"],
+    ]
+
+
+def test_standalone_runs_and_rebuilds_configuration_without_touching_selected_folder(tmp_path, monkeypatch):
+    cwd = tmp_path / "vault"
+    own_hooks = cwd / ".agents" / "hooks.json"
+    own_hooks.parent.mkdir(parents=True)
+    own_hooks.write_text('{"existing":{}}')
+    runtime = tmp_path / "runtime"
+    source = tmp_path / "temporary-token"
+    source.write_text("fixture-credential")
+    source.chmod(0o600)
+    child_resume._atomic_json(Path(str(source) + ".binding.json"), REGISTRATION)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
+    monkeypatch.setenv("PARENT_AGENT", "Unrelated")
+    monkeypatch.setenv("AGENTSTACK_PROXY_PARENT_AGENT", "Unrelated")
+    monkeypatch.setenv("TMUX_PANE", "%4")
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+    monkeypatch.chdir(cwd)
+    agy.prepare(runtime, NAME, PROJECT, "", source=source, cwd=cwd,
+                binary=sys.executable, model="gemini-fixture", effort="high", standalone=True)
+    state_path = runtime / "child-agents" / f"{NAME}.json"
+    state = child_resume._load_state(state_path)
+    assert agy.launch_parent(state) == "" and "parent_agent" not in state
+    assert state["gemini_launch"]["cwd"] == str(cwd.resolve())
+    card = server._agent_card_fields({"name": NAME, "program": "antigravity"}, {}, {}, REGISTRATION, ())
+    assert card["parent_state"] == "top" and card["parent_agent"] is None
+    assert own_hooks.read_text() == '{"existing":{}}'
+
+    def check_output(argv, **_kwargs):
+        if argv[0] == "tmux":
+            return IDENTITY
+        assert argv[-3:] == ["prepare", "52", IDENTITY]
+        return "fixture-nonce"
+
+    launches = []
+
+    def launch(argv, *, env, **_kwargs):
+        if argv[0] == "/bin/bash":
+            return SimpleNamespace(returncode=0)
+        added = Path(argv[argv.index("--add-dir") + 1])
+        assert added.parent == state_path.parent and added != cwd
+        assert "PARENT_AGENT" not in env and "AGENTSTACK_PROXY_PARENT_AGENT" not in env
+        assert env["AGENTSTACK_AGY_HISTORY_LAUNCH"] == "fixture-nonce"
+        assert Path.cwd() == cwd.resolve()
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        assert settings["trustedWorkspaces"] == [str(cwd.resolve()), str(added)]
+        assert settings["permissions"]["allow"] == [f"mcp(orrery-mail/{tool})" for tool in agy.MAIL_TOOLS]
+        config = json.loads((added / ".agents" / "mcp_config.json").read_text())
+        assert set(config["mcpServers"]) == {"orrery-mail"}
+        hooks = json.loads((added / ".agents" / "hooks.json").read_text())
+        assert any("PreToolUse" in hook for hook in hooks.values())
+        assert any("SessionStart" in hook for hook in hooks.values())
+        assert sorted(path.name for path in added.rglob("*.json")) == ["hooks.json", "mcp_config.json"]
+        assert "fixture-credential" not in str(hooks) + str(config)
+        launches.append(argv[-2:])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.subprocess, "check_output", check_output)
+    monkeypatch.setattr(agy.subprocess, "run", launch)
+    monkeypatch.setattr(agy, "_run_first_task", lambda argv, *, env, **kwargs: launch(argv, env=env).returncode)
+    history = {**agy._history(), "binding": lambda *_: {"history_session_id": SID}}
+    monkeypatch.setattr(agy, "_history", lambda: history)
+    monkeypatch.setattr(agy, "_run_managed_resume", lambda argv, *, env, **kw: launch(argv, env=env).returncode)
+    task = tmp_path / "handoff"
+    child_resume._atomic_json(task, {"message": {"content": "One initial task."}})
+    assert agy.run(runtime, NAME, task_file=task) == 0
+    assert not task.exists()
+    assert not state_path.with_suffix(".agy-config").exists()
+
+    child_resume.mark_retired(runtime, NAME, retention_days=30)
+    child_resume.begin_resume(runtime, NAME, agent_id=52, project_key=PROJECT, program="antigravity")
+    assert agy.run(runtime, NAME, conversation=SID) == 0
+    assert len(launches) == 2
+    assert launches[0][0] == "-i" and launches[0][1].endswith("\n\nOne initial task.")
+    assert '"to": ["<recipient agent name>"]' in launches[0][1]
+    assert "ServerName: chrome-devtools" not in launches[0][1]
+    assert launches[1] == ["--conversation", SID]
+    assert not state_path.with_suffix(".agy-config").exists()
+    assert sorted(path.relative_to(cwd).as_posix() for path in cwd.rglob("*")) == [
+        ".agents", ".agents/hooks.json"]
+
+
+@pytest.mark.parametrize(("lowered", "expected"), [("view", screen_state.VIEW_TOOLS), ("off", ())])
+def test_standalone_resume_rotates_the_screen_binding_and_keeps_a_lower_operator_mode(
+        tmp_path, monkeypatch, lowered, expected):
+    cwd = (tmp_path / "workspace").resolve()
+    cwd.mkdir()
+    runtime = tmp_path / "runtime"
+    source = tmp_path / "owner.token"
+    source.write_text("fixture-credential")
+    source.chmod(0o600)
+    child_resume._atomic_json(Path(str(source) + ".binding.json"), REGISTRATION)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(agy.child_tools, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(agy.child_tools, "_screen_state", lambda: vars(screen_state))
+    monkeypatch.setattr(screen_state, "_python", lambda *args, **kwargs: sys.executable)
+    monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
+    monkeypatch.setenv("AGENTSTACK_PORT", "+53162")
+    monkeypatch.setenv("TMUX_PANE", "%4")
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+    agy.prepare(runtime, NAME, PROJECT, "",
+                source=source, cwd=cwd, binary=sys.executable, model="gemini-fixture",
+                effort="high", standalone=True, tools=["screen:operate"])
+    monkeypatch.setattr(agy.subprocess, "check_output",
+                        lambda argv, **_: IDENTITY if argv[0] == "tmux" else "history-fixture")
+    launches = []
+
+    def launch(argv, **_):
+        if argv[0] == "/bin/bash":
+            return SimpleNamespace(returncode=0)
+        config_dir = Path(argv[argv.index("--add-dir") + 1])
+        config = json.loads((config_dir / ".agents/mcp_config.json").read_text())
+        bind_path = Path(config["mcpServers"]["orrery-screen"]["env"]["AGENTSTACK_SCREEN_BINDING_FILE"])
+        assert config["mcpServers"]["orrery-mail"]["tools"]["send_message"] == {"eager": True}
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        rules = [rule for rule in settings["permissions"]["allow"] if rule.startswith("mcp(orrery-screen/")]
+        eager = config["mcpServers"]["orrery-screen"].get("tools", {})
+        assert set(eager) == {rule.split("/")[1][:-1] for rule in rules}
+        assert all(tool == {"eager": True} for tool in eager.values())
+        launches.append((bind_path, json.loads(bind_path.read_text())["origin"], rules))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.subprocess, "run", launch)
+    monkeypatch.setattr(agy, "_run_first_task", lambda argv, **kwargs: launch(argv).returncode)
+    history = {**agy._history(), "binding": lambda *_: {"history_session_id": SID}}
+    monkeypatch.setattr(agy, "_history", lambda: history)
+    monkeypatch.setattr(agy, "_run_managed_resume", lambda argv, **kw: launch(argv).returncode)
+    task = tmp_path / "handoff"
+    child_resume._atomic_json(task, {"message": {"content": "Fixture task"}})
+    assert agy.run(runtime, NAME, task_file=task) == 0
+    store = screen_state.Store(runtime)
+    [initial] = store.list()
+    target = {key: initial[key] for key in screen_state.TARGET}
+    assert initial["computer_use"] == "control"
+    assert launches[0][1:] == ("http://127.0.0.1:53162",
+                               [f"mcp(orrery-screen/{tool})" for tool in screen_state.TOOLS])
+
+    store.change(target, lowered)
+    row = {"name": NAME, "program": "antigravity", "running": True}
+    session = {"session_id": "$8", "created": 1000, "tmux_pid": 123}
+    live = server._card_screen_launches()[NAME]
+    card = server._agent_card_fields(row, session, {}, REGISTRATION, (), screen_launch=live)
+    assert (card["computer_use"], card["computer_use_source"]) == (lowered, "relay")
+    stale = server._agent_card_fields(row, {**session, "created": 2000}, {}, REGISTRATION, (), screen_launch=live)
+    assert (stale["computer_use"], stale["computer_use_source"]) == ("control", "launch")
+
+    child_resume.mark_retired(runtime, NAME, retention_days=30)
+    child_resume.begin_resume(runtime, NAME, agent_id=52, project_key=PROJECT, program="antigravity")
+    monkeypatch.setenv("AGENTSTACK_PORT", "53163")
+    assert agy.run(runtime, NAME, conversation=SID) == 0
+    [resumed] = store.list()
+    assert resumed["computer_use"] == lowered
+    assert resumed["generation"] != initial["generation"]
+    assert not launches[0][0].exists()
+    assert launches[1][1:] == ("http://127.0.0.1:53163", [f"mcp(orrery-screen/{tool})" for tool in expected])
+
+
+@pytest.mark.parametrize("policy", ["disabled", "filtered", "legacy"])
+def test_delegated_resume_preserves_the_workspace_mcp_and_adds_no_screen_grants(managed, monkeypatch, policy):
+    runtime, cwd, state = managed
+    state_path = child_resume._paths(runtime, NAME)[0]
+    plan = state["gemini_launch"]
+    generation = "a" * 32
+    if policy == "legacy":
+        plan.pop("tools")
+    else:
+        plan.update(tools=["screen:operate"], screen_generation=generation)
+    child_resume._atomic_json(state_path, state)
+    monkeypatch.setattr(screen_state, "_python", lambda *args, **kwargs: sys.executable)
+    launch_mode = "view" if policy == "legacy" else "control"
+    screen, _ = screen_state.launch_definition(runtime, PROJECT, NAME, generation, launch_mode,
+                                               origin="http://127.0.0.1:53162")
+    if policy == "disabled":
+        screen["disabled"] = True
+    if policy == "filtered":
+        screen.update(enabledTools=["list_windows"], disabledTools=["click"])
+    mcp = cwd / ".agents/mcp_config.json"
+    child_resume._atomic_json(mcp, {"mcpServers": {
+        "orrery-mail": {"command": str(agy._home() / "bin/agentstack-gemini-mcp"), "args": []},
+        "orrery-screen": screen,
+        "chrome-devtools": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest", "--isolated"]},
+        "fixture-extra": {"command": "/fixture/extra"},
+    }})
+    before, inode = mcp.read_bytes(), mcp.stat().st_ino
+    store = screen_state.Store(runtime)
+    retained_launches = store.list()
+    assert retained_launches[0]["computer_use"] == launch_mode
+    monkeypatch.setattr(agy.child_tools, "agy_launch_config", lambda *a, **kw: pytest.fail("regenerated MCP"))
+    monkeypatch.setattr(Path, "home", lambda: runtime.parent)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
+    monkeypatch.setenv("AGENTSTACK_PORT", "53163")
+    monkeypatch.setenv("TMUX_PANE", "%4")
+    monkeypatch.setattr(agy.subprocess, "check_output",
+                        lambda argv, **_: IDENTITY if argv[0] == "tmux" else "history-fixture")
+    invocations = []
+
+    def launch(argv, **_):
+        if argv[0] != "/bin/bash":
+            invocations.append(argv[-2:])
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            assert all(not rule.startswith("mcp(orrery-screen/)")
+                       for rule in settings["permissions"]["allow"])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.subprocess, "run", launch)
+    child_resume.mark_retired(runtime, NAME, retention_days=30)
+    child_resume.begin_resume(runtime, NAME, agent_id=52, project_key=PROJECT, program="antigravity")
+    assert agy.run(runtime, NAME, conversation=SID) == 0
+    assert invocations == [["--conversation", SID]]
+    rule = cwd / agy.TOOL_REFUSAL_RULE
+    assert b"the refused action." in rule.read_bytes()
+    assert str(agy.TOOL_REFUSAL_RULE) in (runtime / f"gemini-git-excludes-{NAME}").read_text().splitlines()
+    assert (mcp.read_bytes(), mcp.stat().st_ino) == (before, inode)
+    assert store.list() == retained_launches
+
+
+def test_tool_refusal_rule_preserves_project_owned_file(tmp_path):
+    rule = tmp_path / agy.TOOL_REFUSAL_RULE
+    rule.parent.mkdir(parents=True)
+    rule.write_text("project rule")
+    rule.chmod(0o600)
+    with pytest.raises(ValueError, match="already has a tool refusal rule"):
+        agy.write_tool_refusal_rule(tmp_path)
+    assert rule.read_text() == "project rule"
+
+
+@pytest.mark.parametrize(("resume_from", "expected"), [("", "view"), ("e" * 32, "off")])
+def test_resume_accepts_legacy_relay_record_and_fails_closed_on_generation_mismatch(
+        tmp_path, monkeypatch, resume_from, expected):
+    monkeypatch.setattr(screen_state, "_python", lambda *args, **kwargs: sys.executable)
+    store = screen_state.Store(tmp_path)
+    store.launch(PROJECT, screen_state.launch_runtime(tmp_path), NAME, "a" * 32, "view")
+    _, mode = screen_state.launch_definition(
+        tmp_path, PROJECT, NAME, "b" * 32, "control",
+        origin="http://127.0.0.1:53163", resume_from=resume_from)
+    assert mode == store.list()[0]["computer_use"] == expected
+
+
+@pytest.fixture
+def standalone_preflight(tmp_path, monkeypatch):
+    cwd = tmp_path / "selected"
+    cwd.mkdir()
+    runtime = tmp_path / "runtime"
+    source = tmp_path / "owner.token"
+    source.write_text("fixture-credential")
+    source.chmod(0o600)
+    child_resume._atomic_json(Path(str(source) + ".binding.json"), REGISTRATION)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(agy.child_tools, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
+    config = tmp_path / ".gemini/config/mcp_config.json"
+    config.parent.mkdir(parents=True)
+
+    def prepare(*, tools=()):
+        agy.prepare(runtime, NAME, PROJECT, "", source=source, cwd=cwd, binary=sys.executable,
+                    model="gemini-fixture", effort="high", standalone=True, tools=tools)
+
+    return runtime, config, prepare
+
+
+def test_standalone_prepare_rejects_incompatible_mcp_before_creating_state(standalone_preflight):
+    runtime, config, prepare = standalone_preflight
+    config.write_text('{"mcpServers":{"cua-driver":{"command":"/usr/bin/true"}}}')
+    with pytest.raises(ValueError, match="Disable the global Antigravity MCP server 'cua-driver'"):
+        prepare()
+    assert not runtime.exists()
+
+
+@pytest.mark.parametrize(("server_name", "enabled", "message"), [
+    ("desktop", {"command": "/fixture/cua-driver"}, "workspace Antigravity MCP server 'desktop'"),
+    ("browser", {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest"]},
+     "workspace Antigravity browser MCP"),
+    ("browser", {"command": "/fixture/bin/chrome-devtools-mcp"}, "workspace Antigravity browser MCP"),
+])
+def test_standalone_off_checks_workspace_mcp(standalone_preflight, server_name, enabled, message):
+    runtime, _, prepare = standalone_preflight
+    config = runtime.parent / "selected/.agents/mcp_config.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps({"mcpServers": {server_name: enabled}}))
+    with pytest.raises(ValueError, match=message):
+        prepare(tools=["browser-mode:off"])
+    assert not runtime.exists()
+    config.write_text(json.dumps({"mcpServers": {server_name: {**enabled, "disabled": True}}}))
+    prepare(tools=["browser-mode:off"])
+
+
+def test_standalone_resume_reports_new_incompatible_mcp_before_start(standalone_preflight, monkeypatch):
+    runtime, config, prepare = standalone_preflight
+    prepare()
+    child_resume.mark_retired(runtime, NAME, retention_days=30)
+    config.write_text('{"mcpServers":{"cua-driver":{"command":"/usr/bin/true"}}}')
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(server, "HOOKS_DIR", str(Path(agy.__file__).parent))
+    monkeypatch.setattr(server, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(server, "_resume_registration", lambda *_: REGISTRATION)
+    monkeypatch.setattr(server, "_child_tools_module", lambda: agy.child_tools)
+    monkeypatch.setattr(server, "_mcp_call", lambda *_: pytest.fail("resume touched Mail"))
+    monkeypatch.setattr(server, "_launch_claude_resume_tmux", lambda *_a, **_k: pytest.fail("resume started tmux"))
+    server._gemini_interactive_module.cache_clear()
+    try:
+        result = server._do_resume_gemini(NAME, open_terminal=False)
+        assert result["ok"] is False and result["resume_capability"] == "config_unrestorable"
+        assert "Disable the global Antigravity MCP server 'cua-driver'" in result["error"]
+    finally:
+        server._gemini_interactive_module.cache_clear()
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+def test_dashboard_resumes_exact_id_and_owner(managed, monkeypatch, standalone):
+    runtime, cwd, state = managed
+    if standalone:
+        state["gemini_launch"]["standalone"] = True
+        state.pop("parent_agent")
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(server, "PORT", 53163)
+    monkeypatch.setenv("AGENTSTACK_PORT", "+9999")
+    child_resume.mark_retired(runtime, NAME, retention_days=30)
+    monkeypatch.setattr(server, "_gemini_resume_material",
+                        lambda name: (REGISTRATION, state, Path("/fixture/helper.py"), cwd, SID))
+    calls = []
+
+    def mail(method, payload):
+        calls.append((method, payload))
+        if method == "register_agent":
+            return {"ok": True, "data": {"id": 52, "name": NAME, "program": "antigravity", "retired_at": "now"}}
+        raise AssertionError(method)
+
+    monkeypatch.setattr(server, "_mcp_call", mail)
+    monkeypatch.setattr(server, "_set_claude_mail_retired", lambda *a, **kw: calls.append(("retired", kw)))
+
+    def launch(argv, **kwargs):
+        assert argv[-3:-1] == ["/bin/bash", "-c"]
+        assert "AGENTSTACK_GEMINI_INTERACTIVE=1" in argv
+        assert f"AGENTSTACK_RUNTIME_DIR={runtime}" in argv
+        ports = [arg for arg in argv if arg.startswith("AGENTSTACK_PORT=")]
+        assert ports == (["AGENTSTACK_PORT=53163"] if standalone else [])
+        assert argv[-1].split("; ", 1)[0].endswith(" || exit $?")
+        assert " wait-for agentstack-resume-" in argv[-1]
+        assert f"--conversation {SID}" in argv[-1]
+        assert "fixture-credential" not in str(argv)
+        return SimpleNamespace(returncode=0, stdout="$1\n")
+
+    monkeypatch.setattr(server.subprocess, "run", launch)
+    monkeypatch.setattr(server, "_tmux_run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout=""))
+    assert server._do_resume_gemini(NAME, open_terminal=False)["ok"]
+    assert calls[0][1]["existing_agent_id"] == 52
+    assert calls[1] == ("retired", {"retired": False})
+
+
+@pytest.mark.parametrize("managed", [True, False, "shared"], indirect=True,
+                         ids=["standalone", "delegated", "shared"])
+@pytest.mark.parametrize("host,change", [
+    pytest.param("mac", {"computer_use": "view"}, id="mac-view"),
+    pytest.param("mac", {"browser_mode": "temporary"}, id="mac-temp"),
+    pytest.param("wsl", {"computer_use": "view"}, id="wsl-view"),
+    pytest.param("wsl", {"browser_mode": "personal"}, id="wsl-personal"),
+])
+def test_permission_restart_uses_bound_conversation_and_projects_only_selected_tools(
+        managed, monkeypatch, capsys, host, change):
+    runtime, cwd, state = managed
+    state_path = child_resume._paths(runtime, NAME)[0]
+    mcp_path = cwd / ".agents/mcp_config.json"
+    plan = state["gemini_launch"]
+    standalone = plan.get("standalone") is True
+    shared = plan.get("worktree") is False
+    plan["tools"] = ["browser-mode:off"]
+    if not agy.uses_launch_config(plan):
+        child_resume._atomic_json(mcp_path, {"mcpServers": {"orrery-mail": agy._mail_server()}})
+    original = mcp_path.read_bytes() if mcp_path.exists() else None
+    child_resume._atomic_json(state_path, state)
+    monkeypatch.setattr(Path, "home", lambda: runtime.parent)
+    monkeypatch.setattr(agy.child_tools, "_screen_state", lambda: vars(screen_state))
+    monkeypatch.setattr(screen_state, "_python", lambda *args, **kwargs: sys.executable)
+    monkeypatch.setattr(agy.child_tools.shutil, "which", lambda _: "/fixture/npx")
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
+    monkeypatch.setenv("AGENTSTACK_PORT", "53163")
+    monkeypatch.setenv("TMUX_PANE", "%4")
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(server, "PORT", 53163)
+    monkeypatch.setattr(server, "_child_resume_module", lambda: child_resume)
+    monkeypatch.setattr(server, "_child_tools_module", lambda: agy.child_tools)
+    monkeypatch.setattr(server, "_gemini_interactive_module", lambda _: vars(agy))
+    monkeypatch.setattr(server, "_agent_program", lambda _: "antigravity")
+    monkeypatch.setattr(server, "_resume_registration", lambda *args: REGISTRATION)
+    monkeypatch.setattr(server, "_persistent_profiles", lambda: {})
+    monkeypatch.setattr(server, "_mcp_tool_parameters", lambda _: {"existing_agent_id"})
+    monkeypatch.setattr(agy, "saved_conversation", lambda *args: SID)
+    monkeypatch.setattr(server.chrome_readiness, "personal_browser_reason", lambda **_: ("", False))
+    if host == "wsl":
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(server, "_is_wsl", lambda: True)
+        monkeypatch.setattr(server, "_spawn_computer_catalog", lambda: {"computer_use": True})
+        monkeypatch.setattr(server, "_screen_http", lambda: SimpleNamespace(
+            wsl_launch_interop=lambda: "/run/WSL/fixture"))
+        monkeypatch.setattr(agy.child_tools, "_windows_browser_npx", lambda: {
+            "command": "/mnt/c/fixture/node.exe", "args": [r"C:\fixture\npx-cli.js"]})
+        monkeypatch.setenv("WSL_DISTRO_NAME", "FixtureWSL")
+        monkeypatch.setenv("WSL_INTEROP", "/run/WSL/fixture")
+    live = {"session_id": "$8", "created": 1000, "server_pid": 123, "tmux_pid": 123}
+    monkeypatch.setattr(server, "tmux_state", lambda: {NAME: live})
+    monkeypatch.setattr(server, "_child_session_live", lambda *args: True)
+
+    def bound(runtime_dir, name, registration, session):
+        assert (Path(runtime_dir), name, registration) == (runtime, NAME, REGISTRATION)
+        assert session["session_id"] == live["session_id"]
+        return {"history_binding": "bound", "history_session_id": SID}
+
+    monkeypatch.setattr(server.agy_history, "binding", bound)
+    history = {**agy._history(), "binding": lambda *_: {"history_session_id": SID}}
+    monkeypatch.setattr(agy, "_history", lambda: history)
+    row = {"name": NAME, "program": "antigravity", "running": True,
+           "history_binding": "bound", "history_session_id": SID}
+
+    def assert_card(computer):
+        card = server._agent_card_fields(row, live, {}, REGISTRATION, ())
+        assert card["permission_resume_supported"], card["permission_resume_reason"]
+        assert card["computer_use"] == computer
+        assert card["parent_agent"] == (None if standalone else "FixtureParent")
+        assert card["cwd"] == str(cwd)
+
+    assert_card("off")
+    permission = {"history_session_id": SID, **change}
+    assert server.do_jump(NAME, permission=permission, check_only=True) == {"ok": True, "action": "validated"}
+    assert not child_resume.tools_record_path(runtime, NAME).exists()
+    assert (mcp_path.read_bytes() if mcp_path.exists() else None) == original
+    assert not server.do_jump(NAME, permission={**permission, "history_session_id": "foreign"},
+                              check_only=True)["ok"]
+    if not (standalone or shared):
+        child_resume._atomic_json(mcp_path, {"mcpServers": {"custom": {"command": "/fixture/custom"}}})
+        rejected = server.do_jump(NAME, permission=permission, check_only=True)
+        assert not rejected["ok"] and "workspace MCP configuration changed" in rejected["error"]
+        child_resume._atomic_bytes(mcp_path, original)
+
+    child_resume.mark_retired(runtime, NAME, retention_days=30)
+    monkeypatch.setattr(server, "_child_session_live", lambda *args: False)
+    monkeypatch.setattr(server, "_resume_capability", lambda *args, **kwargs: "ready")
+    monkeypatch.setattr(server, "_mcp_call", lambda method, payload: {"ok": True,
+        "data": {"id": payload["existing_agent_id"], "name": NAME, "program": "antigravity"}})
+    monkeypatch.setattr(server, "_set_claude_mail_retired", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agy.subprocess, "check_output",
+                        lambda argv, **_: IDENTITY if argv[0] == "tmux" else "history-fixture")
+    observed = []
+
+    def expected_servers():
+        if change.get("computer_use") == "off":
+            # macOS retains a relay bound to Off, while WSL omits it.
+            return {"orrery-mail", "orrery-screen"} if host == "mac" else {"orrery-mail"}
+        return {"orrery-mail", "orrery-screen" if "computer_use" in change else "chrome-devtools"}
+
+    def run(argv, *, env, **kwargs):
+        if argv[0] == "/bin/bash":
+            return SimpleNamespace(returncode=0)
+        assert argv[-2:] == ["--conversation", SID]
+        assert Path.cwd() == cwd
+        actual_path = (Path(argv[argv.index("--add-dir") + 1]) / ".agents/mcp_config.json"
+                       if standalone or shared else mcp_path)
+        servers = json.loads(actual_path.read_bytes())["mcpServers"]
+        assert "orrery-mail" in servers
+        assert env.get("PARENT_AGENT") == (None if standalone else "FixtureParent")
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        if shared:
+            assert "--sandbox" not in argv
+            assert "mcp(orrery-mail/send_message)" in settings["permissions"]["allow"]
+        grants = [item for item in settings["permissions"]["allow"] if item.startswith("mcp(orrery-screen/")]
+        assert set(servers) == expected_servers()
+        if change.get("computer_use") == "view":
+            assert grants == [f"mcp(orrery-screen/{tool})" for tool in screen_state.VIEW_TOOLS]
+            if host == "wsl":
+                assert servers["orrery-screen"]["env"]["WSL_INTEROP"] == "/run/WSL/fixture"
+        elif "browser_mode" in change:
+            browser = servers["chrome-devtools"]
+            if host == "wsl":
+                assert browser["command"] == "/mnt/c/fixture/node.exe" and "--autoConnect" in browser["args"]
+            else:
+                assert "--isolated" in browser["args"]
+            assert grants == []
+        else:
+            assert not grants
+            if host == "mac":
+                relay = servers["orrery-screen"]
+                binding_path = Path(relay["env"]["AGENTSTACK_SCREEN_BINDING_FILE"])
+                binding = json.loads(binding_path.read_bytes())
+                target = {key: binding[key] for key in ("project", "runtime", "generation")}
+                assert screen_state.Store(runtime).get({**target, "agent": NAME})["computer_use"] == "off"
+                assert "tools" not in relay
+        observed.append(argv[-1])
+        return SimpleNamespace(returncode=0)
+
+    def launch(argv, **kwargs):
+        assert kwargs["include_identity"] and f"--conversation {SID}" in argv[-1]
+        assert any(arg.startswith("AGENTSTACK_TOOLS_CHANGE_GENERATION=") for arg in argv)
+        if host == "wsl":
+            assert "WSL_INTEROP=/run/WSL/fixture" in argv
+        assert agy.run(runtime, NAME, conversation=SID) == 0
+        return {"ok": True, "adapter": "detached", "tmux_identity": IDENTITY.split("|", 1)[1]}
+
+    def prepared(argv, *, env, identity, servers, **kwargs):
+        assert set(servers) == expected_servers()
+        result = run(argv, env=env)
+        child_resume._atomic_json(agy._startup_path(runtime, NAME), {
+            "tmux": identity, "conversation": SID, "ready": True,
+            "generation": child_resume.tools_change_generation(),
+        })
+        return result.returncode
+
+    monkeypatch.setattr(agy, "_run_managed_resume", prepared)
+    fixture_subprocess = SimpleNamespace(run=run, check_output=agy.subprocess.check_output)
+    monkeypatch.setattr(agy, "subprocess", fixture_subprocess)
+    monkeypatch.setattr(server, "_launch_claude_resume_tmux", launch)
+    monkeypatch.setattr(server, "_tmux", lambda *args: IDENTITY)
+    result = server.do_jump(NAME, open_terminal=False, permission=permission)
+    assert result["ok"] and result["tools_changed"], result
+    reports = [json.loads(line.removeprefix("[orrery action] "))
+               for line in capsys.readouterr().err.splitlines() if line.startswith("[orrery action] ")]
+    assert reports == [dict(operation="permission-restart", recipient=NAME, status="ok", reason=None,
+                           tools_change="committed", tools_change_cleared=True, tools_change_reason=None)]
+    assert observed == [SID]
+    assert (mcp_path.read_bytes() if mcp_path.exists() else None) == original
+    assert not child_resume._tools_journal(state_path).exists()
+    if shared and change.get("computer_use") == "view":
+        assert_card("view")
+        change = {"computer_use": "off"}
+        permission = {"history_session_id": SID, **change}
+        monkeypatch.setattr(server, "_child_session_live", lambda *args: True)
+        assert server.do_jump(NAME, permission=permission, check_only=True) == {"ok": True, "action": "validated"}
+        child_resume.mark_retired(runtime, NAME, retention_days=30)
+        monkeypatch.setattr(server, "_child_session_live", lambda *args: False)
+        result = server.do_jump(NAME, open_terminal=False, permission=permission)
+        assert result["ok"] and result["tools_changed"], result
+        assert observed == [SID, SID]
+        assert_card("off")
+        assert not (cwd / ".agents").exists()
+        assert not child_resume._tools_journal(state_path).exists()
+
+
+@pytest.mark.parametrize("outcome", ["same", "replaced", "retained"])
+def test_confirmed_antigravity_resume_preserves_terminal_proof(managed, monkeypatch, outcome):
+    runtime, cwd, state = managed
+    child_resume.mark_retired(runtime, NAME, retention_days=30)
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(server, "_agent_program", lambda _: "antigravity")
+    monkeypatch.setattr(server, "_gemini_resume_material",
+                        lambda _: (REGISTRATION, state, Path("/fixture/helper.py"), cwd, SID))
+    monkeypatch.setattr(server, "_mcp_call", lambda *_: {"ok": True, "data": {
+        "id": 52, "name": NAME, "program": "antigravity", "retired_at": "now"}})
+    retirement = []
+    monkeypatch.setattr(server, "_set_claude_mail_retired", lambda *a, **kw: retirement.append(kw["retired"]))
+    expected = "$13|100|500"
+    launches = []
+
+    def launch(argv, **kwargs):
+        launches.append(kwargs)
+        if outcome == "replaced" and kwargs.get("expected_husk") == expected:
+            return {"ok": False, "error": "The original terminal changed before resume"}
+        answer = {"ok": True, "adapter": "detached"}
+        if outcome == "retained":
+            answer["warning"] = "Original shell retained in fixture backup"
+        return answer
+
+    monkeypatch.setattr(server, "_launch_claude_resume_tmux", launch)
+    proof = {"program": "antigravity", "category": "finished", "history_session_id": SID,
+             "session_action_revision": "a" * 64}
+    result = server.do_resume(NAME, open_terminal=False, replace_husk=True,
+                              confirmed_resume=proof, confirmed_husk=expected)
+    assert len(launches) == 1
+    assert launches[0].get("expected_husk") == expected
+    assert launches[0]["replace_husk"] is True
+    assert result["ok"] is (outcome != "replaced"), result
+    assert retirement == ([False, True] if outcome == "replaced" else [False])
+    if outcome == "retained":
+        assert result["warning"] == "Original shell retained in fixture backup"

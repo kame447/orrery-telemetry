@@ -9,14 +9,37 @@ getting-started and the complete document lists to the indexes.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INSTALLER = (ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
+COCKPIT = "https://github.com/gyroid-eth/orrery/blob/master/"
+GUIDES = frozenset("""
+agentstack-mail-update antigravity codex-app computer-use configuration
+dashboard delegation getting-started instruction-migration install launchers
+mobile native-setup obsidian persistent-agents troubleshooting windows-local wsl-keyring
+""".split())
+
+
+def _guide_path(rel: str) -> str:
+    if rel.startswith("integrations/chatgpt_mcp/"):
+        return "docs/" + ("en/" if rel.endswith(".en.md") else "") + "chatgpt-mcp.md"
+    name = pathlib.PurePosixPath(rel).name.removesuffix(".md").removesuffix(".en")
+    if name in {"configuration", "install", "troubleshooting"}:
+        name = f"telemetry-{name}"
+    return "docs/" + ("en/" if rel.endswith(".en.md") else "") + f"{name}.md"
 
 
 def _read(rel: str) -> str:
+    if rel.startswith("docs/") and pathlib.PurePosixPath(rel).name.removesuffix(".md").removesuffix(".en") in GUIDES:
+        cockpit = os.environ.get("ORRERY_TEST_USER_DOCS_ROOT")
+        if not cockpit:
+            pytest.skip("ORRERY_TEST_USER_DOCS_ROOT must name the cockpit checkout for user guide checks")
+        return (pathlib.Path(cockpit) / _guide_path(rel)).read_text(encoding="utf-8")
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
@@ -89,7 +112,7 @@ def _approval_prompt_count() -> int:
 def test_docs_share_the_actual_conditional_consent_contract() -> None:
     assert _approval_prompt_count() == 4  # Maximum approval sites, not a fixed prompt count.
     for name in ('AGENTS.md', 'CLAUDE.md', 'docs/install.en.md', 'docs/getting-started.en.md'):
-        assert 'instruction-migration.en.md#consent' in _read(name)
+        assert 'instruction-migration.md#consent' in _read(name)
         assert 'four typed confirmations' not in _read(name)
         assert 'four approvals' not in _read(name)
     for name in ('docs/install.md','docs/getting-started.md'):
@@ -117,27 +140,39 @@ def test_hook_count_matches_the_settings_template() -> None:
     assert f"{words[count]} Claude event hooks" in _read("docs/getting-started.en.md")
 
 
-def test_english_readme_lists_every_guide_the_japanese_readme_lists() -> None:
-    ja_pattern = re.compile(r"^\|[^\n]*\[[^\]]+\]\((docs/[\w-]+\.md)\) \|", re.M)
-    en_pattern = re.compile(r"^\|[^\n]*\[[^\]]+\]\((docs/[\w-]+(?:\.en)?\.md)\) \|", re.M)
-    ja = ja_pattern.findall(_read("README.md"))
-    en = [path.replace(".en.md", ".md") for path in en_pattern.findall(_read("README.en.md"))]
-    assert ja, "no guide table in README.md"
-    assert set(ja) == set(en), sorted(set(ja) ^ set(en))
+def test_moved_guides_redirect_to_the_canonical_language_pair() -> None:
+    for suffix in (".md", ".en.md"):
+        sources = [
+            *(f"docs/{name}{suffix}" for name in sorted(GUIDES)),
+            f"integrations/chatgpt_mcp/README{suffix}",
+        ]
+        for rel in sources:
+            stub = (ROOT / rel).read_text(encoding="utf-8")
+            assert f"]({COCKPIT}{_guide_path(rel)})" in stub, rel
+            assert "このページは ORRERY の文書に移りました。" in stub or "This guide moved to the ORRERY documentation." in stub, rel
 
 
-def test_both_readmes_route_to_guides_and_standalone_setup() -> None:
-    for name, setup, index in (("README.md", "docs/getting-started.md", "docs/README.md"),
-                               ("README.en.md", "docs/getting-started.en.md", "docs/README.en.md")):
+def test_both_readmes_route_to_cockpit_and_the_developer_index() -> None:
+    for name, start, setup, index in (
+        ("README.md", "README.md#始める", "docs/getting-started.md", "docs/README.md"),
+        ("README.en.md", "README.en.md#get-started", "docs/en/getting-started.md", "docs/README.en.md"),
+    ):
         text = _read(name)
-        for needle in ("https://raw.githubusercontent.com/gyroid-eth/orrery/master/scripts/get.sh",
-                       "Your first flight", "Show help map", "Full tour", setup, index):
+        for needle in (COCKPIT + start, COCKPIT + setup, index, "CONTRIBUTING.md"):
             assert needle in text, (name, needle)
+
+
+def test_standalone_guides_cover_installation_and_dashboard() -> None:
+    for setup, dashboard in (
+        ("docs/getting-started.md", "docs/dashboard.md"),
+        ("docs/getting-started.en.md", "docs/dashboard.en.md"),
+    ):
+        guide = _read(setup)
         for needle in ("--dry-run", "agentstack-doctor", "agentstack-selftest", "/delegate", "http://127.0.0.1:8770/"):
-            assert needle in _read(setup), (setup, needle)
-    for image in ("img/deck.jpg", "img/network.jpg", "img/new-agent.jpg"):
-        assert image in _read("docs/getting-started.md"), image
-        assert image in _read("docs/getting-started.en.md"), image
+            assert needle in guide, (setup, needle)
+        assert "](dashboard.md)" in guide, setup
+        for image in ("deck_growing.png", "network.jpg", "native-harness-selection.gif"):
+            assert f"/{image})" in _read(dashboard), (dashboard, image)
 
 
 def test_documentation_indexes_cover_the_actual_tree() -> None:
@@ -165,6 +200,78 @@ def test_api_docs_state_the_served_api_generation_and_when_it_changes() -> None:
         assert rule in doc and "CHANGELOG" in doc, f"{rel} does not say when api goes up"
 
 
+def test_protection_setting_is_documented_across_launch_and_agent_guides() -> None:
+    example = _read(".env.example")
+    assert "AGENTSTACK_EXTRA_PROTECTED_ROOTS=/path/to/shared-vault" in example
+    assert "AGENTSTACK_PROTECTED_ROOTS=" not in example
+    for rel in (
+        "AGENTS.md",
+        "docs/configuration.md", "docs/configuration.en.md",
+        "docs/install.md", "docs/install.en.md", "docs/hooks.md", "docs/hooks.en.md",
+        "docs/launchers.md", "docs/launchers.en.md",
+        "docs/delegation.md", "docs/delegation.en.md",
+        "claude/CLAUDE.md", "codex/AGENTS.md",
+    ):
+        assert "AGENTSTACK_EXTRA_PROTECTED_ROOTS" in _read(rel), rel
+    for rel in ("claude/CLAUDE.md", "codex/AGENTS.md"):
+        assert "physical absolute file paths" in _read(rel), rel
+        assert "Do not carry a previous" in _read(rel), rel
+
+
+def test_automatic_protection_migration_and_cutover_are_documented() -> None:
+    # The empty marker and installed-file source are safety boundaries, not
+    # optional cleanup advice; both install guides and references must say so.
+    for rel in ("docs/configuration.md", "docs/configuration.en.md",
+                "docs/install.md", "docs/install.en.md"):
+        doc = _read(rel)
+        for needle in ("AGENTSTACK_EXTRA_PROTECTED_ROOTS=", "AGENTSTACK_PROTECTED_ROOTS",
+                       "--dry-run", "--reset-settings", "shell/tmux", "marker",
+                       "direct/unmanaged", "cutover"):
+            assert needle in doc, (rel, needle)
+    english = _read("docs/configuration.en.md")
+    for needle in ("using presence rather than non-emptiness", "copied exactly once",
+                   "literal value and order intact", "no manual copy is needed",
+                   "source, value, and destination", "before the installed file is overwritten",
+                   "even when extras already exist", "physical absolute path",
+                   "restart affected sessions together", "Namespace selection is unchanged"):
+        assert needle in english, needle
+    japanese = _read("docs/configuration.md")
+    for needle in ("設定の有無", "そのまま一度だけ", "手動コピーは不要", "移行元・値・保存先",
+                   "上書きする前", "extras が既に存在しても警告", "物理絶対 path",
+                   "session をまとめて再起動", "namespace の選択は変えず"):
+        assert needle in japanese, needle
+    assert '"AGENTSTACK_EXTRA_PROTECTED_ROOTS": os.environ["AGENTSTACK_INSTALL_EXTRA_PROTECTED_ROOTS"]' in INSTALLER
+    assert "would migrate installed AGENTSTACK_PROTECTED_ROOTS to AGENTSTACK_EXTRA_PROTECTED_ROOTS once" in INSTALLER
+    assert "source=%s value=%q destination=%s:AGENTSTACK_EXTRA_PROTECTED_ROOTS" in INSTALLER
+    assert "ignoring ambient roots (never migrated)" in INSTALLER
+
+
+def test_managed_root_restriction_matches_mail_glob_markers_and_docs() -> None:
+    mail = _read("packages/agentstack_mail/src/agentstack_mail/reservation_paths.py")
+    markers = json.loads(re.search(r'^GLOB_MARKERS = (".+")$', mail, re.M).group(1))
+    launcher = _read("hooks/project-context.sh")
+    rejected = json.loads(re.search(r'^    unsupported_characters = (".+")$', launcher, re.M).group(1))
+    assert rejected == markers + "\\"
+    assert r'.replace("\\", "/")' in _read("packages/agentstack_mail/src/agentstack_mail/app.py")
+    for rel in ("docs/configuration.md", "docs/configuration.en.md"):
+        doc = _read(rel)
+        for needle in ("workspace-v1", "AGENTSTACK_EXTRA_PROTECTED_ROOTS", "ORRERY Mail", "glob", "`]`"):
+            assert needle in doc, (rel, needle)
+        for marker in rejected:
+            assert f"`{marker}`" in doc, (rel, marker)
+
+
+def test_workspace_protection_does_not_change_warm_pool_selection() -> None:
+    child = _read("hooks/spawn_child.sh")
+    assert "claim-workspace-v1" not in child
+    assert 'WARM_STATUS=$(bash "$WARM_POOL" status' in child
+    assert 'claim_warm_session "$WARM_TYPE" "$CHILD_NAME" "$CHILD_MODEL"' in child
+    assert '"${AGENTSTACK_PROTECTION_CONTEXT:-}" == workspace-v1' not in child
+    for rel in ("docs/launchers.md", "docs/launchers.en.md",
+                "docs/delegation.md", "docs/delegation.en.md"):
+        assert "warm pool" in _read(rel).replace("warm-pool", "warm pool"), rel
+
+
 def test_child_tool_docs_explain_approval_refusal_reports_and_repair():
     report = "`MCP tool <tool-name> is blocked: <exact message>.`"
     for path in ("docs/delegation.md", "docs/delegation.en.md"):
@@ -185,7 +292,7 @@ def test_child_tool_docs_explain_approval_refusal_reports_and_repair():
     for link in (
         "(#approval)", "(#choosing-the-tools-a-child-gets---base----tools)",
         "(#resume-a-stopped-child-with-different-tools)",
-        "(troubleshooting.en.md#mcp-tool-call-requires-approval-but-approval-policy-is-never)",
+        "(telemetry-troubleshooting.md#mcp-tool-call-requires-approval-but-approval-policy-is-never)",
         "(#when-another-mcp-is-needed-partway-through-a-task)",
         "(#what-a-person-does-setup-and-permission-for-connections-and-operations)",
     ):
@@ -196,8 +303,49 @@ def test_child_tool_docs_explain_approval_refusal_reports_and_repair():
     for link in (
         "(#承認)", "(#子に渡す道具を選ぶ--base----tools)",
         "(#停止した子の道具を変更して-resume-する)",
-        "(troubleshooting.md#mcp-tool-call-requires-approval-but-approval-policy-is-never)",
+        "(telemetry-troubleshooting.md#mcp-tool-call-requires-approval-but-approval-policy-is-never)",
         "(#途中で必要な-mcp-が増えたとき)",
         "(#人がやること事前の設定と接続操作時の許可)",
     ):
         assert link in japanese
+
+
+def test_codex_app_installer_reference_options_are_documented() -> None:
+    installer = _read("scripts/lib/codex-app-integration.sh")
+    for option, variable in (
+        ("--agent-mail-env", "MAIL_ENV"),
+        ("--signals-dir", "SIGNALS_DIR"),
+        ("--python-bin", "PYTHON_BIN"),
+    ):
+        assert f'{option}) {variable}="$2"' in installer
+        for name in ("docs/codex-app.md", "docs/codex-app.en.md"):
+            assert f"| `{option} PATH` |" in _read(name), (name, option)
+
+
+def test_dashboard_service_log_settings_are_documented() -> None:
+    for suffix, default in (
+        ("LOG", "$RUNTIME_DIR/dashboard.log"),
+        ("LOG_MAX_BYTES", "5242880"),
+        ("LOG_BACKUPS", "3"),
+        ("RESTART_DELAY", "5"),
+    ):
+        key = f"AGENTSTACK_DASHBOARD_{suffix}"
+        assert f"resolve_setting DASHBOARD_{suffix} {key} " in INSTALLER
+        assert f'"{key}": "$DASHBOARD_{suffix}"' in INSTALLER
+        import shlex
+
+        setting_line = next(line for line in INSTALLER.splitlines()
+                            if line.startswith(f"resolve_setting DASHBOARD_{suffix} {key} "))
+        assert shlex.split(setting_line)[3] == default
+        documented = default.replace("$RUNTIME_DIR", "$AGENTSTACK_RUNTIME_DIR")
+        for name in ("docs/configuration.md", "docs/configuration.en.md"):
+            assert f"| `{key}` | `{documented}`" in _read(name), (name, key)
+    runner = _read("dashboard/service_runner.py")
+    assert "if not SELF_RESTART:" in runner
+    assert "time.sleep(RESTART_DELAY)" in runner
+    plist = _read("dashboard/agentdashboard.plist.template")
+    assert re.search(r"<key>ThrottleInterval</key>\s*<integer>5</integer>", plist)
+    assert re.search(r"<key>KeepAlive</key>\s*<true/>", plist)
+    for name in ("docs/configuration.md", "docs/configuration.en.md"):
+        assert "supervised-background" in _read(name)
+        assert "KeepAlive / ThrottleInterval" in _read(name)

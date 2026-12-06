@@ -79,6 +79,11 @@ def _run_child(tmp_path, shell, script, task_file):
         "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED": "",
         "AGENTSTACK_HOOKS_DIR": str(tmp_path / "hooks"),
         "AGENTSTACK_CODEX_PROMPT_FILE": str(task_file),
+        "AGENTSTACK_PYTHON": sys.executable,
+        "AGENTSTACK_LAUNCH_WORK_DIR": str(workdir),
+        "AGENTSTACK_LAUNCH_PROJECT_KEY": "fixture-mail-namespace",
+        "AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS": "",
+        "AGENTSTACK_LAUNCH_CONTEXT_HELPER": str(ROOT / "hooks" / "project-context.sh"),
     }
     result = subprocess.run([shell, "-c", script], cwd=workdir, env=env,
                             capture_output=True, text=True, timeout=20)
@@ -144,7 +149,7 @@ def _extract(func: str) -> str:
 
 
 def _launcher_functions() -> str:
-    names = ("pane_nonblank_tail", "pane_normalize_nbsp", "codex_trust_row_selected",
+    names = ("pane_nonblank_tail", "pane_normalize_nbsp", "codex_trust_without_selection",
              "codex_accept_trust_dialog", "codex_trust_screen_up", "codex_turn_running_on_screen",
              "injection_utf8_locale", "codex_task_pinned_on_screen", "codex_turn_finished_on_screen",
              "codex_watch_initial_task")
@@ -162,6 +167,9 @@ TRUST = (
     "  decision will be saved.\n\n"
     "› 1. Trust and continue\n  2. Quit\n\n  enter continue · esc quit\n"
 )
+# Native macOS capture from upstream human-wait-captures.json (Codex 0.167.2);
+# the same option and footer are reported on 0.171.
+TRUST_BACK = (pathlib.Path(__file__).with_name("fixtures") / "codex-0.167-trust-frame.txt").read_text(encoding="utf-8")
 LEGACY_TRUST = ("> You are in /home/example\n"
                 "  Do you trust the contents of this directory? Working with untrusted contents\n"
                 "› 1. Yes, continue\n  2. No, quit\n  Press enter to continue\n")
@@ -214,8 +222,9 @@ def _watch(tmp_path, screens: list[str], statuses: list[str] | None = None, aliv
     return result, keys, notes
 
 
-def test_the_real_trust_screen_is_answered_and_the_rollout_confirms_the_start(tmp_path):
-    result, keys, notes = _watch(tmp_path, [PROVISIONAL, TRUST, STARTED],
+@pytest.mark.parametrize("trust", [TRUST, TRUST_BACK], ids=["quit", "back"])
+def test_the_real_trust_screen_is_answered_and_the_rollout_confirms_the_start(tmp_path, trust):
+    result, keys, notes = _watch(tmp_path, [PROVISIONAL, trust, STARTED],
                                  ["unknown", "unknown", "unknown", "started"])
     assert "STATUS=0 VERIFIED=true" in result.stdout, result.stderr
     assert keys == ["send-keys -t Child C-m"]
@@ -349,13 +358,34 @@ def test_a_real_trust_screen_below_a_task_that_quotes_one_is_answered(tmp_path):
     assert keys == ["send-keys -t Child C-m"]
 
 
-def test_the_trust_detector_accepts_the_captured_wsl_frame():
-    frame = pathlib.Path(__file__).with_name("fixtures") / "codex-0.158-trust-frame.txt"
+@pytest.mark.parametrize("filename", ["codex-0.158-trust-frame.txt", "codex-0.167-trust-frame.txt"])
+def test_the_trust_detector_accepts_the_captured_frame(filename):
+    frame = pathlib.Path(__file__).with_name("fixtures") / filename
     body = (_extract("pane_nonblank_tail") + _extract("pane_normalize_nbsp") + _extract("codex_trust_screen_up")
             + '\ncodex_trust_screen_up "$(cat "$FRAME")"\n')
     result = subprocess.run(["/bin/bash", "-c", body], env=dict(os.environ, FRAME=str(frame)),
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("screen", [
+    TRUST_BACK.replace("esc back", "esc quit"),
+    TRUST.replace("esc quit", "esc back"),
+    TRUST_BACK.replace("1. Trust and continue", "1. Open restricted"),
+    TRUST_BACK.replace("› 1.", "  1."),
+    TRUST_BACK + PROVISIONAL,
+], ids=["mismatched-quit", "mismatched-back", "restricted", "no-cursor", "composer"])
+def test_unverified_back_layouts_get_no_keys(tmp_path, screen):
+    result, keys, _ = _watch(tmp_path, [screen])
+    assert keys == []
+    assert "STATUS=3" in result.stdout
+
+
+def test_back_selected_is_not_confirmed(tmp_path):
+    selected_back = TRUST_BACK.replace("› 1.", "  1.").replace("  2.", "› 2.")
+    result, keys, _ = _watch(tmp_path, [selected_back, STARTED])
+    assert "STATUS=3" in result.stdout
+    assert keys == ["send-keys -t Child Up"]
 
 
 def test_the_launcher_never_pastes_or_submits_a_cold_codex_task():
@@ -364,7 +394,7 @@ def test_the_launcher_never_pastes_or_submits_a_cold_codex_task():
         section = text[text.index(start):text.index(end)]
         codex = section[section.index('if [[ "$USE_CODEX" == true ]]; then'):section.index("# Claude Code startup (--pre-registered mode).")]
         assert "send_prompt_to_pane" not in codex and "verify_injection" not in codex
-    legacy = text[text.rindex('CODEX_PROMPT="$(build_codex_mail_task_prompt'):text.rindex("# Claude Code 起動")]
+    legacy = text[text.rindex('CODEX_PROMPT="$(build_mail_task_prompt'):text.rindex("# Claude Code 起動")]
     assert "send_prompt_to_pane" not in legacy and "verify_injection" not in legacy
     assert text.count('codex_watch_initial_task "$CHILD_NAME" "$CODEX_PROMPT"') == 2
     assert text.count('TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_PROMPT_FILE=$CODEX_PROMPT_FILE")') == 2
@@ -427,7 +457,7 @@ def test_a_trust_screen_after_a_running_line_is_answered_first(tmp_path):
 
 
 def _finished(screen: str, prompt: str) -> int:
-    body = ("\n".join(_extract(n) for n in ("pane_nonblank_tail", "pane_normalize_nbsp", "codex_trust_row_selected",
+    body = ("\n".join(_extract(n) for n in ("pane_nonblank_tail", "pane_normalize_nbsp",
                                            "codex_trust_screen_up", "injection_utf8_locale",
                                            "codex_task_pinned_on_screen", "codex_turn_finished_on_screen"))
             + '\ncodex_turn_finished_on_screen "$SCREEN" "$PROMPT"\n')
@@ -538,6 +568,49 @@ def test_the_update_screen_gets_no_key(tmp_path):
     assert "STATUS=3 VERIFIED=false" in result.stdout
 
 
+def test_real_tmux_update_probe_addresses_exact_session_pane(tmp_path):
+    import tempfile
+    import time
+
+    tmux = shutil.which("tmux")
+    if tmux is None:
+        pytest.skip("tmux is required")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "SHELL": "/bin/sh"}
+    # Use a short private socket path even under a deeply nested pytest tmpdir.
+    socket_root = "/private/tmp" if pathlib.Path("/private/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="ort-", dir=socket_root) as directory:
+        socket = str(pathlib.Path(directory) / "socket")
+
+        def call(*args):
+            return subprocess.run([tmux, "-S", socket, *args], env=env,
+                                  capture_output=True, text=True, timeout=10)
+
+        try:
+            for name, message in (("Probe", "Updating Codex via fixture"),
+                                  ("ProbeLonger", "unrelated fixture")):
+                created = call("-f", "/dev/null", "new-session", "-d", "-s", name,
+                               "printf '%s\\n' " + shlex.quote(message) + "; sleep 30")
+                assert created.returncode == 0, created.stderr
+            deadline = time.monotonic() + 5
+            for name, message in (("Probe", "Updating Codex via fixture"),
+                                  ("ProbeLonger", "unrelated fixture")):
+                while True:
+                    screen = call("capture-pane", "-p", "-t", f"={name}:")
+                    if screen.returncode == 0 and message in screen.stdout:
+                        break
+                    assert time.monotonic() < deadline, screen.stderr
+                    time.sleep(.02)
+            script = ('tmux() { ' + shlex.quote(tmux) + ' -S ' + shlex.quote(socket)
+                      + ' "$@"; }\n' + _extract("codex_self_update_on_screen")
+                      + '\ncodex_self_update_on_screen "$1"\n')
+            for name, expected in (("Probe", 0), ("ProbeLonger", 1), ("Missing", 1)):
+                result = subprocess.run(["/bin/bash", "-c", script, "_", name],
+                                        env=env, capture_output=True, text=True, timeout=10)
+                assert result.returncode == expected, (name, result.stderr)
+        finally:
+            call("kill-server")
+
+
 def _cleanup(tmp_path, screen: str, which: str) -> list[str]:
     """Run one launcher cleanup with tmux showing `screen`; return tmux calls."""
     calls = tmp_path / "calls"
@@ -576,6 +649,7 @@ def test_cleanup_never_kills_a_codex_updating_itself(tmp_path, which):
     # new codex usable on the machine (#60).
     updating = "Updating Codex via `npm install -g @openai/codex`...\n\nadded 1 package in 41s\n"
     calls = _cleanup(tmp_path, updating, which)
+    assert "capture-pane -t =Child: -p" in calls
     assert not any(c.startswith("kill-session") for c in calls)
     assert "confirmed-cleanup" not in calls
 
@@ -631,6 +705,7 @@ UPDATING = "Updating Codex via `npm install -g @openai/codex`...\n"
 
 def test_the_watch_closes_a_child_that_went_on_after_its_update(tmp_path):
     calls, notes = _update_watch(tmp_path, [UPDATING, UPDATING, PROVISIONAL])
+    assert "capture-pane -t =Child: -p" in calls
     assert "kill-session -t =Child" in calls
     assert any(c.startswith("git -C /src worktree remove --force") for c in calls)
     assert "update finished" in notes
@@ -676,3 +751,125 @@ def test_a_child_that_survived_the_kill_keeps_its_worktree(tmp_path):
     assert any(c.startswith("kill-session") for c in calls)
     assert not any(c.startswith("git ") for c in calls)
     assert "could not be closed" in notes
+
+
+@pytest.mark.parametrize("probe_rc,diagnostic", [
+    (2, "TMUX_TARGET_UNAVAILABLE"),
+    (2, "GLOBAL_TARGET_OWNERSHIP_UNKNOWN"),
+    (1, "ps: Operation not permitted"),
+    (124, "timeout"),
+    (1, ""),
+])
+def test_target_observation_failure_keeps_child_and_never_retries_or_sends_keys(tmp_path, probe_rc, diagnostic):
+    calls = tmp_path / "calls"
+    script = (
+        "sleep() { :; }\n"
+        + 'tmux() { printf "%s\\n" "$1" >> "$CALLS"; printf "%s" "$DIAG" >&2; return "$PROBE_RC"; }\n'
+        + "codex_initial_task_status() { echo unknown; }\n"
+        + 'spawn_note() { printf "%s\\n" "$*"; }\n'
+        + _extract("codex_session_alive") + "\n" + _launcher_functions()
+        + '\nINJECTION_VERIFIED=false; status=0; codex_watch_initial_task Child task test /l id || status=$?; printf "STATUS=%s VERIFIED=%s\\n" "$status" "$INJECTION_VERIFIED"\n'
+    )
+    result = subprocess.run(["/bin/bash", "-c", script], env={**os.environ, "CALLS":str(calls), "DIAG":diagnostic, "PROBE_RC":str(probe_rc)},capture_output=True,text=True,timeout=10)
+    assert "STATUS=3 VERIFIED=false" in result.stdout, result.stderr
+    assert "confirmation unknown" in result.stdout
+    assert "retained" in result.stdout
+    assert "died" not in result.stdout + result.stderr
+    assert calls.read_text().splitlines() == ["capture-pane", "has-session"]
+    assert "ps: Operation not permitted" not in result.stdout + result.stderr
+    if diagnostic.isupper() and "_" in diagnostic:
+        assert "reason=" + diagnostic in result.stdout
+
+
+def test_verified_rollout_start_does_not_need_pane_or_process_observation(tmp_path):
+    script = (
+        "sleep() { :; }\n"
+        + 'tmux() { echo forbidden-pane-or-process-probe >&2; return 99; }\n'
+        + "codex_initial_task_status() { echo started; }\n"
+        + 'spawn_note() { printf "%s\\n" "$*"; }\n'
+        + _launcher_functions()
+        + '\nINJECTION_VERIFIED=false; codex_watch_initial_task Child task test /l id; printf "VERIFIED=%s\\n" "$INJECTION_VERIFIED"\n'
+    )
+    result = subprocess.run(["/bin/bash", "-c", script],capture_output=True,text=True,timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert "VERIFIED=true" in result.stdout
+    assert "forbidden" not in result.stderr
+
+
+@pytest.mark.parametrize("diagnostic", ["can't find session: Child", "no sessions", "no server running on /private/tmp/test/default", "error connecting to /private/tmp/test/default (No such file or directory)"])
+def test_explicit_absence_is_still_a_failed_start(tmp_path, diagnostic):
+    script = (
+        "sleep() { :; }\n"
+        + 'tmux() { printf "%s" "$DIAG" >&2; return 1; }\n'
+        + "codex_initial_task_status() { echo unknown; }\n"
+        + _extract("codex_session_alive") + "\n" + _launcher_functions()
+        + '\ncodex_watch_initial_task Child task test /l id\n'
+    )
+    result = subprocess.run(["/bin/bash", "-c", script],env={**os.environ,"DIAG":diagnostic},capture_output=True,text=True,timeout=10)
+    assert result.returncode == 2, result.stderr
+    assert "explicit session absence" in result.stderr
+
+
+def test_observation_diagnostic_does_not_publish_arbitrary_stderr(tmp_path):
+    script = (
+        'tmux() { printf "%s" "$DIAG" >&2; return 2; }\n'
+        + _extract("codex_session_alive")
+        + '\ncodex_session_alive Child; printf "reason=%s\\n" "$CODEX_SESSION_OBSERVATION_REASON"\n'
+    )
+    result = subprocess.run(["/bin/bash", "-c", script],env={**os.environ,"DIAG":"TMUX_TARGET_UNAVAILABLE\nprivate-task-sentinel"},capture_output=True,text=True,timeout=10)
+    assert result.stdout == "reason=unknown\n"
+    assert "private-task-sentinel" not in result.stdout + result.stderr
+
+
+def test_unknown_target_does_not_open_an_automatic_terminal(tmp_path):
+    marker=tmp_path/'terminal-was-opened'
+    script=(
+        'AUTO_OPEN_CHILD=1; CODEX_TARGET_OBSERVATION_UNAVAILABLE=true\n'
+        + '_open_child_terminal() { touch "$MARKER"; }\n'
+        + _extract('open_child_terminal')
+        + '\nopen_child_terminal Child\n'
+    )
+    result=subprocess.run(['/bin/bash','-c',script],env={**os.environ,'MARKER':str(marker)},capture_output=True,text=True,timeout=10)
+    assert result.returncode==0
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize('present',[False,True])
+def test_capture_failure_can_recover_through_the_same_launch_receipt(tmp_path,present):
+    calls=tmp_path/'calls';counter=tmp_path/'counter';counter.write_text('0')
+    script=(
+        'sleep() { :; }\n'
+        + 'tmux() { printf "%s\\n" "$1" >> "$CALLS"; if [[ "$1" == has-session && "$PRESENT" == true ]]; then return 0; fi; echo TMUX_TARGET_UNAVAILABLE >&2; return 2; }\n'
+        + 'codex_initial_task_status() { local n; n=$(cat "$COUNTER"); n=$((n+1)); echo "$n" > "$COUNTER"; if [[ "$n" == 3 ]]; then echo started; else echo unknown; fi; }\n'
+        + 'spawn_note() { printf "%s\\n" "$*"; }\n'
+        + _extract('codex_session_alive')+'\n'+_launcher_functions()
+        + '\nINJECTION_VERIFIED=false; codex_watch_initial_task Child task test /l id; printf "VERIFIED=%s\\n" "$INJECTION_VERIFIED"\n'
+    )
+    result=subprocess.run(['/bin/bash','-c',script],env={**os.environ,'CALLS':str(calls),'COUNTER':str(counter),'PRESENT':str(present).lower()},capture_output=True,text=True,timeout=10)
+    assert result.returncode==0,result.stderr
+    assert 'VERIFIED=true' in result.stdout
+    assert 'died' not in result.stderr
+    expected=['capture-pane','has-session']*(2 if present else 1)
+    assert calls.read_text().splitlines()==expected
+
+
+@pytest.mark.parametrize('preregistered',[True,False])
+def test_unknown_target_blocks_even_a_later_failure_cleanup(tmp_path,preregistered):
+    text=SPAWN.read_text()
+    if preregistered:
+        body=re.search(r'(?ms)^    cleanup_preregister_failure\(\) \{.*?^    \}',text).group()
+        setup='PRE_REGISTERED_SUCCESS=false; cleanup_preregister_failure'
+    else:
+        body=_extract('cleanup_on_failure');setup='SPAWN_COMPLETED=false; cleanup_on_failure'
+    marker=tmp_path/'unwanted-effect'
+    script=(
+        'CODEX_TARGET_OBSERVATION_UNAVAILABLE=true\n'
+        + 'spawn_note() { printf "%s\\n" "$*"; }\n'
+        + 'tmux() { touch "$MARKER"; }\n'
+        + 'finish_child_registration() { touch "$MARKER"; }\n'
+        + body+'\n'+setup+'\n'
+    )
+    result=subprocess.run(['/bin/bash','-c',script],env={**os.environ,'MARKER':str(marker)},capture_output=True,text=True,timeout=10)
+    assert result.returncode==1
+    assert 'cleanup withheld' in result.stdout
+    assert not marker.exists()

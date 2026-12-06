@@ -6,6 +6,7 @@ import http.server
 import os
 import pathlib
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -86,9 +87,8 @@ def test_preflight_aggregates_commands_os_and_install_target(tmp_path):
     result = _run(env, "--dry-run")
 
     assert result.returncode != 0
-    assert "preflight failed with 4 problem(s)" in result.stderr
-    assert "git is required" in result.stderr
-    assert "tmux is required" in result.stderr
+    assert "preflight failed with 3 problem(s)" in result.stderr
+    assert "Missing required tools: curl git tmux" in result.stderr
     assert "operating system 'FreeBSD' is unsupported" in result.stderr
     assert "exists but is not a directory" in result.stderr
     assert "Tier1 will show" not in result.stdout
@@ -98,6 +98,8 @@ def test_preflight_reports_incompatible_python_with_install_hint(tmp_path):
     fake_bin = _minimal_path(tmp_path, os_name="Linux")
     _write_command(fake_bin, "git", "#!/bin/sh\nexit 0\n")
     _write_command(fake_bin, "tmux", "#!/bin/sh\nexit 0\n")
+    _write_command(fake_bin, "curl", "#!/bin/sh\nexit 0\n")
+    _write_command(fake_bin, "xz", "#!/bin/sh\nexit 0\n")
     old_python = _write_command(
         fake_bin,
         "python-old",
@@ -119,6 +121,7 @@ esac
     assert "AGENTSTACK_PYTHON must be Python 3.11 or newer" in result.stderr
     assert "found 3.9.18" in result.stderr
     assert "Install a current Python" in result.stderr
+    assert "sudo apt install -y python3" in result.stderr
 
 
 def test_preflight_os_escape_hatch_is_individual(tmp_path):
@@ -131,8 +134,7 @@ def test_preflight_os_escape_hatch_is_individual(tmp_path):
     assert result.returncode != 0
     assert "OS check skipped by AGENTSTACK_PREFLIGHT_SKIP_OS=1" in result.stdout
     assert "unsupported" not in result.stderr
-    assert "git is required" in result.stderr
-    assert "tmux is required" in result.stderr
+    assert "Missing required tools: curl git tmux" in result.stderr
 
 
 class _OccupiedPort(http.server.BaseHTTPRequestHandler):
@@ -223,8 +225,8 @@ def _python_with_broken_loopback(
 
 def _env_with_working_deps(tmp_path: pathlib.Path) -> dict[str, str]:
     fake_bin = _minimal_path(tmp_path, os_name="Linux")
-    _write_command(fake_bin, "git", "#!/bin/sh\nexit 0\n")
-    _write_command(fake_bin, "tmux", "#!/bin/sh\nexit 0\n")
+    for name in ("curl", "git", "tmux"):
+        _write_command(fake_bin, name, "#!/bin/sh\nexit 0\n")
     return _base_env(tmp_path, fake_bin)
 
 
@@ -309,9 +311,10 @@ def _env_for_a_complete_dry_run(tmp_path: pathlib.Path) -> dict[str, str]:
 
 def test_child_default_tools_accepts_cli_grammar_before_installing(tmp_path):
     env = _env_for_a_complete_dry_run(tmp_path)
-    result = _run(env, "--dry-run", "--child-default-tools", "browser,screen:operate")
+    selection = "browser,screen:operate;dsh=;hermes=mcp:notes"
+    result = _run(env, "--dry-run", "--child-default-tools", selection)
     assert result.returncode == 0, result.stderr
-    assert "child default tools: browser,screen:operate" in result.stdout
+    assert f"child default tools: {selection}" in result.stdout
 
 
 def test_child_default_tools_rejects_invalid_syntax_before_writing(tmp_path):
@@ -398,11 +401,14 @@ def test_an_env_sh_that_only_names_a_render_when_run_is_not_evidence(tmp_path, m
     renders = pathlib.Path(stale).parent.parent
     _installed_env_sh(env, f'export AGENTSTACK_MAIL_ENV="{renders}/{middle}/service.env"\n')
     env["AGENTSTACK_MAIL_ENV"] = stale
+    env_file = pathlib.Path(env["AGENTSTACK_HOME"]) / "env.sh"
+    before = env_file.read_bytes()
 
     result = _run(env, "--dry-run")
 
     assert result.returncode != 0
     assert "must equal the native service env" in result.stderr
+    assert env_file.read_bytes() == before
     assert "ignoring a managed AGENTSTACK_MAIL_ENV" not in result.stdout
 
 
@@ -464,15 +470,22 @@ def test_nothing_in_env_sh_is_executed_to_produce_the_evidence(tmp_path):
     env = _env_for_a_complete_dry_run(tmp_path)
     inherited = _managed_render_env(env, "previous-render-id")
     parent = str(pathlib.Path(inherited).parent)
+    sentinel = tmp_path / "env-sh-executed"
     _installed_env_sh(
-        env, f'export AGENTSTACK_MAIL_ENV="$(printf %s {parent})/service.env"\n'
+        env, f'export AGENTSTACK_MAIL_ENV="$(touch {shlex.quote(str(sentinel))}; printf %s {parent})/service.env"\n'
     )
+    env_file = pathlib.Path(env["AGENTSTACK_HOME"]) / "env.sh"
+    before = env_file.read_bytes()
     env["AGENTSTACK_MAIL_ENV"] = inherited
 
     result = _run(env, "--dry-run")
 
     assert result.returncode != 0
+    # With no protection declarations, the original Mail evidence check owns
+    # this rejection. The installed file remains data, never executed shell.
     assert "must equal the native service env" in result.stderr
+    assert env_file.read_bytes() == before
+    assert not sentinel.exists()
     assert "ignoring a managed AGENTSTACK_MAIL_ENV" not in result.stdout
 
 
@@ -495,3 +508,58 @@ def test_an_empty_mail_env_is_still_rejected(tmp_path):
 
     assert result.returncode != 0
     assert "AGENTSTACK_MAIL_ENV was set but empty" in result.stderr
+
+
+def test_existing_protection_settings_use_explicit_python_before_preflight(tmp_path):
+    env = _env_with_working_deps(tmp_path)
+    _installed_env_sh(env, "export AGENTSTACK_PROTECTED_ROOTS='/vault'\n")
+    result = _run(env, "--dry-run")
+    assert "python3: command not found" not in result.stderr
+    assert "preflight: passed" in result.stdout
+    assert "would migrate installed AGENTSTACK_PROTECTED_ROOTS" in result.stdout
+
+
+def test_invalid_installed_protection_still_stops_with_only_explicit_python(tmp_path):
+    env = _env_with_working_deps(tmp_path)
+    _installed_env_sh(env, 'export AGENTSTACK_PROTECTED_ROOTS="$HOME/vault"\n')
+    path = pathlib.Path(env["AGENTSTACK_HOME"]) / "env.sh"
+    before = path.read_bytes()
+    result = _run(env, "--dry-run")
+    assert result.returncode == 2
+    assert "expansion inside double quotes" in result.stderr
+    assert path.read_bytes() == before
+    assert "preflight: passed" not in result.stdout
+
+
+@pytest.mark.parametrize("name", ["AGENTSTACK_PROTECTED_ROOTS", "AGENTSTACK_EXTRA_PROTECTED_ROOTS"])
+@pytest.mark.parametrize("first", ["OTHER=value", "OTHER=value MORE=value"])
+def test_multiple_export_operands_stop_real_dry_run_without_writing(tmp_path, name, first):
+    env = _env_with_working_deps(tmp_path)
+    _installed_env_sh(env, f"export {first} {name}=/previous/scope\n")
+    path = pathlib.Path(env["AGENTSTACK_HOME"]) / "env.sh"
+    before = path.read_bytes()
+
+    result = _run(env, "--dry-run")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "multiple export operands" in result.stderr
+    assert path.read_bytes() == before
+    assert not (path.parent / "install-state.json").exists()
+    assert not list(path.parent.glob("env.sh.*"))
+    assert "preflight: passed" not in result.stdout
+
+
+@pytest.mark.parametrize("kind", ["directory", "dangling-symlink"])
+def test_existing_nonregular_protection_file_is_not_absence(tmp_path, kind):
+    env = _env_with_working_deps(tmp_path)
+    path = pathlib.Path(env["AGENTSTACK_HOME"]) / "env.sh"
+    path.parent.mkdir()
+    if kind == "directory":
+        path.mkdir()
+    else:
+        path.symlink_to(tmp_path / "missing-target")
+    result = _run(env, "--dry-run")
+    assert result.returncode == 2
+    assert "env.sh must be a readable regular file" in result.stderr
+    assert "preflight: passed" not in result.stdout
+    assert path.is_dir() if kind == "directory" else path.is_symlink()

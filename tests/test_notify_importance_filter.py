@@ -19,6 +19,16 @@ Runnable two ways:
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 import pathlib
 import re
 import subprocess
@@ -110,16 +120,3 @@ def test_a_filtered_message_is_not_consumed():
         "the filter must decline before taking a delivery lease, or a message "
         "that was merely too quiet to interrupt gets marked as handled"
     )
-
-
-if __name__ == "__main__":
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"PASS {name}")
-            except AssertionError as exc:
-                failures += 1
-                print(f"FAIL {name}: {exc}")
-    raise SystemExit(1 if failures else 0)

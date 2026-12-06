@@ -13,9 +13,8 @@ The generator selects the installed committed executable and a custom provider
 with native `key_cmd`; provider credentials remain Hermes's responsibility.
 Each child uses a private provider name and minimal route in its overlay, so
 old endpoint aliases, inline keys and named credential pools in the persistent
-profile cannot override the selected route. Route projection does not rewrite
-or copy the profile or its auth store. Legacy model credential pointers are cleared only in
-the child overlay; memory and skills remain in the fixed backend profile.
+profile cannot override the selected route. Route projection does not rewrite the profile model route or copy its auth store. Legacy model credential pointers are cleared only in
+the child overlay; memory and skills remain in the stable private HOME for each project and canonical child name.
 Auxiliary tasks and delegation use that same private provider, with old direct
 endpoint and credential pointers cleared in the overlay. Existing helper
 settings cannot pair the selected credential with a previous endpoint.
@@ -46,14 +45,25 @@ thinking survives subsequent tool requests, including when effort is omitted.
 Main, auxiliary and delegation routes share this selection; Strata and custom
 hosts keep their configured transport. No reasoning level or token cap is added.
 
-Memory and skills persist in the fixed backend profile. Each child uses the
+Memory and skills persist in the stable private HOME for each project and canonical child name. Each child uses the
 official `HERMES_MANAGED_DIR` overlay for its MCP entries and instructions;
-profile configuration is not swapped or cloned. Product skills are links to
+profile configuration is not swapped or cloned. The selected MCP section is also
+projected into the same private profile as described below. Product skills are links to
 their canonical source, and existing unowned skills are never overwritten.
 The native input queue uses `busy_input_mode=queue`. The initial prompt uses
 `chat --query-file`; empty input opens the normal interactive CLI. No request,
 output-token or session-lifetime limit, native-command ban, egress preload or
 usage evaluator is added by this entry.
+
+The managed overlay sets both native MCP discovery wait budgets
+(`mcp_discovery_timeout` and `mcp_single_query_discovery_timeout`) to 45 seconds.
+This covers interactive TTY launches seeded with `--query-file` as well as
+single-query launches, for every backend. Hermes waits before its first tool
+snapshot and proceeds as soon as discovery finishes; this is not a fixed sleep.
+Slow Mail startup therefore has time to register its tools before the initial
+task. If discovery is still pending after the budget, native startup continues
+and those tools can still be absent from the first turn. No retry, required-server
+gate or upstream patch is added; private raw timeout settings are not rewritten.
 
 `thin_guard.py` adapts native pre-tool events to the common credential-read,
 registration and acquired-reservation hooks, in that order. A failed check
@@ -70,9 +80,17 @@ Generation checks the plugin file and
 configuration statically; it does not import or verify runtime registration.
 Explicit MCP selections that cannot be represented are rejected. As with the
 standard launcher's strict MCP config, inherited profile servers not in the
-selected set are disabled in the child overlay. Product Mail and explicitly
-selected additional MCP servers use the freshly generated definitions, even
-when a profile retained the same server name. The profile's MCP data is unchanged.
+selected set are disabled in both the child overlay and private raw configuration.
+Product Mail and explicitly selected additional MCP servers use the freshly
+generated definitions in both places, even when a profile retained the same
+server name. An omitted `enabled` means enabled; an explicit false stays disabled.
+Native startup checks raw `config.yaml` before starting discovery, so an overlay
+alone is insufficient. Generation manages only the raw MCP section under the
+existing profile lock with atomic replacement, preserving all non-MCP YAML bytes
+apart from the existing shared-metrics answer described below. Unselected server
+definitions are retained but disabled, and a later explicit selection can enable
+them again. The private HOME, memory, native session ID and generation pins are
+unchanged; ordinary regeneration applies the selection to existing profiles too.
 If native deep-merge would retain extra inherited fields in a selected server,
 generation refuses with `inherited_mcp_conflict` and logs the server name in the
 child's `config-generation.log`,
@@ -87,7 +105,7 @@ even when PM's editable workspace omits non-Python catalog files.
 Before chat or exact resume, an unanswered shared-metrics offer defaults to
 `enabled: false`, `send: false`, `offer_version: 2`. Native consent checks raw
 profile configuration, so these three fields are saved under the existing
-profile lock with an atomic replacement; all other YAML bytes remain unchanged.
+profile lock with an atomic replacement; all YAML bytes outside those fields remain unchanged by that step.
 An explicit opt-in, local-only choice or current-version opt-out is preserved.
 The child's `telemetry-defaults.log` records a default only when written.
 This affects only the product-selected profile and never the user's separate
@@ -103,11 +121,30 @@ Mail delivery and process observation own the lifecycle.
 
 ## Installation and offline checks
 
-Installer generation v2 writes the pinned upstream install stamp with external
-update ownership and validates its receipt/hash. Runtime version import then
-needs no git process. Existing generations and profile data are retained; after
+The installer keeps native code at `d923a5eb` and applies the three CA dependency
+inputs recorded in `ca-inputs.json` and `ca-inputs.patch`, sourced from upstream
+`75a8d6fc`. These select certifi 2026.10.19 and PM's uv 0.13.5 without importing
+the donor's SDK, PM, or TLS code changes. The existing release-age policy stays
+in place. Exact preimage, patch and postimage hashes must match before PM runs.
+The native stamp records the base commit and an honest dirty source build;
+the receipt separately records the donor and recipe digest.
+
+The generation name includes that digest, so old v2 installations are retained
+instead of being reused or rewritten. Both PM install steps use the same modified
+inputs. Before publishing or reusing the new generation, validation binds the
+source inputs, resolved lock, actual certifi metadata/CA bundle and PM's selected
+uv archive identity and executable hash. The plain launch contract is unchanged;
+its additional CA evidence is required by the catalog and launcher, whose static
+checks execute no Hermes code or credential helper. The recipe supports macOS
+arm64/x64 and GNU/Linux arm64/x64 (including WSL); other targets, including Bionic,
+stop rather than claiming the older uv artifact is fixed.
+
+The stamp uses external update ownership. Runtime version import needs no git
+process. Existing generations and profile data are retained; after
 installation the operator points the private template at the selected generation.
-The installer does not rewrite that template automatically.
+The installer does not rewrite that template automatically. Existing running
+processes and separate manual Hermes homes are not updated in place. This recipe
+does not update the system's trust store or the caller's pip/uv installation.
 
 With separately prepared dependencies, run all current Hermes fixtures serially:
 

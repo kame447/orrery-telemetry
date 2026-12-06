@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import plistlib
+import shlex
 import subprocess
 import threading
 from pathlib import Path
@@ -653,6 +654,7 @@ def test_no_test_is_defined_twice() -> None:
 
 import socket
 import time
+from urllib.parse import urlsplit
 
 SLOW_RUNNER = """#!/bin/sh
 # Every process this runner starts is recorded in the harness's pid ledger so
@@ -660,22 +662,40 @@ SLOW_RUNNER = """#!/bin/sh
 # are refused in some sandboxes (sysmond unavailable), and a cleanup that
 # treats "cannot list" as "nothing left" leaves runners behind.
 echo $$ >> {ledger}
-python3 -c 'import sys, time; time.sleep(float(sys.argv[1]))' {delay} {marker} &
+{startup_wait} &
 echo $! >> {ledger}
-wait $!
+wait $! || exit $?
 python3 - {port} {database} {health} <<'PY' &
 import http.server
 import json
 import sys
+import time
 
 port, database, health = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
-        if health != "ok":
-            self.send_response(503)
+        # Consume the POST body before closing the connection. Otherwise a
+        # response sent while unread request bytes remain can be reset by TCP.
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if health == "timeout":
+            time.sleep(1.5)
+            return
+        if health == "fail":
+            self.send_error(503, "fixture-response-canary")
+            return
+        if health == "mcp-error":
+            body = json.dumps({{
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": {{"code": -32000, "message": "fixture-response-canary"}},
+            }}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            self.wfile.write(body)
             return
         body = json.dumps({{
             "jsonrpc": "2.0",
@@ -708,7 +728,10 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
-def _cold_boot(harness, *, delay: float, health: str = "ok", script: str | None = None):
+def _cold_boot(
+    harness, *, delay: float, health: str = "ok", script: str | None = None,
+    release: Path | None = None,
+):
     """Point the controller at a closed port and a runner that opens it late.
 
     No launchd job is loaded, so `start` takes the nohup path -- the one the
@@ -721,15 +744,31 @@ def _cold_boot(harness, *, delay: float, health: str = "ok", script: str | None 
     port = _free_port()
     env = dict(env, AGENTSTACK_MCP_URL=f"http://127.0.0.1:{port}/mcp")
     runner = Path(env["AGENTSTACK_MAIL_ENV"]).with_name("run-agentstack-mail.sh")
+    if release is None:
+        startup_wait = shlex.join([
+            "python3", "-c", "import sys, time; time.sleep(float(sys.argv[1]))",
+            str(delay), _marker(env),
+        ])
+    else:
+        # Hold the test runner closed until the test releases it. The bound
+        # is a fixture failure, not permission to start listening early.
+        startup_wait = shlex.join([
+            "python3", "-c",
+            "from pathlib import Path\nimport sys, time\n"
+            "deadline = time.monotonic() + 30\n"
+            "while not Path(sys.argv[1]).exists():\n"
+            "    if time.monotonic() >= deadline: sys.exit('startup gate timed out')\n"
+            "    time.sleep(0.02)",
+            str(release), _marker(env),
+        ])
     runner.write_text(
         script
         if script is not None
         else SLOW_RUNNER.format(
-            delay=delay,
+            startup_wait=startup_wait,
             port=port,
             database=env["AGENTSTACK_MAIL_DB"],
             health=health,
-            marker=_marker(env),
             ledger=_ledger(env),
         ),
         encoding="utf-8",
@@ -773,6 +812,15 @@ def _ledger_pids(env: dict[str, str]) -> list[int]:
     return [int(line) for line in ledger.read_text().split() if line.isdigit()]
 
 
+def _wait_for_ledger_count(env: dict[str, str], count: int) -> list[int]:
+    deadline = time.monotonic() + 5
+    pids = _ledger_pids(env)
+    while len(pids) < count and time.monotonic() < deadline:
+        time.sleep(0.02)
+        pids = _ledger_pids(env)
+    return pids
+
+
 def _owned_processes(env: dict[str, str]) -> list[int]:
     """Every recorded process that is still alive. A process listing is not
     required: kill(pid, 0) answers for a pid we already know."""
@@ -813,6 +861,81 @@ def cold_boot(harness):
             _reap(state["env"])
 
 
+@pytest.mark.parametrize("case", ["reused", "recent", "backdated", "unknown", "live-runner"])
+def test_start_only_recovers_from_proven_pid_reuse(cold_boot, tmp_path, case):
+    import sys
+
+    env, pidfile = cold_boot(delay=0)
+    runner = Path(env["AGENTSTACK_MAIL_ENV"]).with_name("run-agentstack-mail.sh")
+    if case == "live-runner":
+        runner.write_text("read -r input\n")
+        command = ["/bin/bash", str(runner)]
+    else:
+        command = ["/bin/sleep", "90"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as process:
+        try:
+            pidfile.parent.mkdir()
+            pidfile.write_text(f"{process.pid}\n{runner}\n")
+            pidfile.chmod(0o600)
+            if case == "backdated":
+                os.utime(pidfile, ns=(0, 0))
+            old_record = pidfile.read_bytes()
+
+            # Exercise the real controller and pidfile. Supply a Linux proc
+            # snapshot to the timestamp check so it can run on macOS CI too.
+            python = tmp_path / "proc-fixture-python"
+            python.write_text(f"#!{sys.executable}\n" + r"""
+import os
+from pathlib import Path
+import sys
+import time
+
+pidfile = Path(os.environ["TEST_PIDFILE"])
+if sys.argv[1:3] != ["-", str(pidfile)]:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+
+case = os.environ["TEST_PID_CASE"]
+proc = Path("/proc") / sys.argv[3]
+hz = os.sysconf("SC_CLK_TCK")
+read_bytes = Path.read_bytes
+
+def read_proc(path):
+    if path == proc / "cmdline":
+        if case == "unknown":
+            raise OSError("process command unavailable")
+        return b"/bin/sleep\x0090\x00"
+    if path == proc / "stat":
+        return b"1200 (fixture ) name) S " + b"0 " * 18 + str(60 * hz).encode()
+    return read_bytes(path)
+
+Path.read_bytes = read_proc
+sys.platform = "linux"
+ctime = pidfile.stat().st_ctime_ns
+time.time_ns = lambda: ctime + (2_000_000_000 if case == "reused" else 0)
+time.CLOCK_BOOTTIME = 7
+time.clock_gettime_ns = lambda _: 61_000_000_000
+sys.argv = sys.argv[1:]
+exec(compile(sys.stdin.read(), "<controller probe>", "exec"))
+""")
+            python.chmod(0o700)
+            env.update(AGENTSTACK_PYTHON=str(python), TEST_PIDFILE=str(pidfile), TEST_PID_CASE=case)
+            result = _mailctl(env, "start")
+            assert process.poll() is None, "controller signaled the process named by the old record"
+            if case == "reused":
+                assert result.returncode == 0, result.stdout + result.stderr
+                assert "discarding stale pidfile" in result.stdout
+                assert "ORRERY Mail started" in result.stdout
+                assert _runner_pid(pidfile) != process.pid
+            else:
+                assert result.returncode == 1, result.stdout + result.stderr
+                reason = "alive but not listening yet" if case == "live-runner" else "other than the rendered runner"
+                assert reason in result.stderr
+                assert pidfile.read_bytes() == old_record
+                assert not _ledger_pids(env), "controller started a second runner"
+        finally:
+            process.terminate()
+
+
 def test_port_grace_is_separate_from_health_grace(cold_boot) -> None:
     """Health is allowed only 2 s once the port is open -- the shape of a single
     short window -- while the runner takes 6 s to listen. The port grace is
@@ -850,6 +973,28 @@ def test_health_grace_is_a_time_bound_not_a_probe_count(cold_boot) -> None:
     assert _alive(_runner_pid(pidfile))
 
 
+@pytest.mark.parametrize(("health", "outcome"), [
+    ("timeout", "timeout"),
+    ("fail", "HTTP 503"),
+    ("mcp-error", "MCP error"),
+])
+def test_managed_runner_health_error_reports_probe_outcome(cold_boot, health, outcome):
+    env, pidfile = cold_boot(delay=0, health=health)
+    env.update(AGENTSTACK_MAIL_START_GRACE="10", AGENTSTACK_MAIL_HEALTH_GRACE="0")
+    assert _mailctl(env, "start").returncode == 1
+    pid = _runner_pid(pidfile)
+
+    for command in ("start", "status"):
+        result = _mailctl(env, command)
+        assert result.returncode == 1
+        assert "endpoint port open" in result.stderr
+        assert f"last probe: {outcome}" in result.stderr
+        assert "fixture-response-canary" not in result.stderr
+        assert result.stdout == ""
+        assert _runner_pid(pidfile) == pid
+        assert _alive(pid)
+
+
 def test_start_leaves_a_still_starting_runner_alive_when_grace_runs_out(
     cold_boot,
 ) -> None:
@@ -878,17 +1023,21 @@ def test_start_leaves_a_still_starting_runner_alive_when_grace_runs_out(
 
 
 def test_a_later_start_finds_the_runner_instead_of_racing_a_second_one(
-    cold_boot,
+    cold_boot, tmp_path,
 ) -> None:
     """The timer's next run lands while the first runner is still coming up. It
     must not spawn another runner against the same port, and it must not hold
     the lifecycle lock for another full grace either: it reports and returns,
     and once the runner listens a later start says so."""
-    env, pidfile = cold_boot(delay=12)
+    release = tmp_path / "release-startup"
+    env, pidfile = cold_boot(delay=0, release=release)
     first_env = dict(env, AGENTSTACK_MAIL_START_GRACE="1", AGENTSTACK_MAIL_HEALTH_GRACE="1")
     first = _mailctl(first_env, "start")
     assert first.returncode != 0
     pid = _runner_pid(pidfile)
+    first_pids = _wait_for_ledger_count(env, 2)
+    assert len(first_pids) == 2 and first_pids[0] == pid
+    assert _alive(first_pids[1]), "startup gate exited before the sweep"
     sweep_env = dict(
         env,
         AGENTSTACK_MAIL_START_GRACE="30",
@@ -901,12 +1050,24 @@ def test_a_later_start_finds_the_runner_instead_of_racing_a_second_one(
     assert "not listening yet" in sweep.stderr, sweep.stderr
     assert time.monotonic() - began < 5, "the sweep waited a full grace on a foreign start"
     assert _runner_pid(pidfile) == pid, "a second runner replaced the first"
-    # The runner appends its own pid to the ledger once per start: a second
-    # spawn would show as a second shell pid there. (The delay and the fake
-    # server append theirs too, so count runner shells, not lines.)
-    runner_shells = [pid for pid in _ledger_pids(env) if pid == _runner_pid(pidfile)]
-    assert len(_ledger_pids(env)) <= 3 and runner_shells == [pid], _ledger_pids(env)
-    time.sleep(12)
+    # While the gate is closed, exactly the original runner and its gate
+    # child may exist. No second runner or listener may be recorded.
+    assert _ledger_pids(env) == first_pids
+    assert _alive(first_pids[1]), "startup gate exited during the sweep"
+    release.touch()
+    # Wait for actual socket readiness, not a fixed wall-clock delay.
+    endpoint = urlsplit(env["AGENTSTACK_MCP_URL"])
+    deadline = time.monotonic() + 12
+    while True:
+        try:
+            with socket.create_connection((endpoint.hostname, endpoint.port), timeout=0.2):
+                break
+        except OSError:
+            assert time.monotonic() < deadline, "released runner did not listen"
+            assert _alive(pid), "the first runner died after release"
+            time.sleep(0.02)
+    final_pids = _wait_for_ledger_count(env, 3)
+    assert len(final_pids) == 3 and final_pids[:2] == first_pids
     # Diagnose before asserting the outcome: if the runner died in the
     # meantime the later start legitimately spawns a new one, and a pid
     # mismatch alone would read as a controller bug.
@@ -914,6 +1075,7 @@ def test_a_later_start_finds_the_runner_instead_of_racing_a_second_one(
     later = _mailctl(sweep_env, "start")
     assert later.returncode == 0, later.stderr
     assert _runner_pid(pidfile) == pid, "the later start replaced a live runner"
+    assert _ledger_pids(env) == final_pids, "the later start spawned another process"
 
 
 def test_start_reports_a_runner_that_exits_before_listening(cold_boot) -> None:
@@ -967,3 +1129,75 @@ def test_reap_does_not_swallow_a_refused_signal(monkeypatch, tmp_path: Path) -> 
     with pytest.raises(PermissionError):
         _reap(env)
     assert (12345, 15) in calls
+
+
+def test_fresh_controller_keeps_owned_manager_boundary_and_refuses_foreign_or_wrong_identity(tmp_path):
+    import asyncio,re,shlex,sys
+    from agentstack_mail.fresh_runtime import FreshRuntime
+    from agentstack_mail.fresh_client import FreshBoundClient,_http
+    from agentstack_mail.fresh_server import build_fresh_server
+    from uuid import uuid4
+    async def prepare():
+        runtime=await FreshRuntime.initialize(tmp_path/'prepared',mode='fresh')
+        try:
+            person=await runtime.register_local(request_id=str(uuid4()),name='Controller',program='fixture',model='fixture')
+            server=build_fresh_server(core=runtime.core)
+            async def wire(endpoint,tool,args):return await _http(server,tool,args)
+            client=await FreshBoundClient.prepare(runtime.root/'config.json',person['binding_path'],
+                'http://127.0.0.1:19876/mcp',client_id=str(uuid4()),dispatch=wire)
+            return str(client.path),runtime.config['instance_id'],str(runtime.root/'config.json')
+        finally:await runtime.close()
+    context,instance,config=asyncio.run(prepare())
+    fake=tmp_path/'python-health';healthy=tmp_path/'healthy';healthy.touch()
+    # Only the transport health is synthetic. Projection validates the actual
+    # private prepared config/context/binding using the configured interpreter.
+    fake.write_text('#!/bin/bash\nif [[ "$1" == - ]]; then exec '+shlex.quote(sys.executable)+' "$@"; fi\n[[ -f '+shlex.quote(str(healthy))+' ]]\n')
+    fake.chmod(0o700)
+    text=MAILCTL.read_text()
+    def function(name):
+        start=text.index(name+'() {');m=re.search(r'^\w+\(\) \{',text[start+len(name)+5:],re.M)
+        block=text[start:] if m is None else text[start:start+len(name)+5+m.start()]
+        return block[:block.rindex('\n}')+2]
+    body='\n'.join(function(n) for n in ('validate_config','health_ok','start_service','stop_service','status_service'))
+    body+='\nrestart_fixture() {\n'+text.split('\n  restart)\n',1)[1].split('\n    ;;',1)[0]+'\n}\n'
+    root=tmp_path/'runtime';root.mkdir();plist=tmp_path/'owned.plist';plist.write_text('fixture')
+    log=tmp_path/'manager.log';loaded=tmp_path/'loaded';loaded.touch()
+    values=dict(MAIL_ENV=str(tmp_path/'env'),MAIL_RUNNER=str(tmp_path/'runner'),MCP_URL='http://127.0.0.1:19876/mcp',
+        PYTHON_BIN=str(fake),START_GRACE='0',HEALTH_GRACE='0',AGENTSTACK_RUNTIME_MODE='fresh',
+        AGENTSTACK_FRESH_CLIENT_CONTEXT=context,AGENTSTACK_FRESH_SERVER_CONFIG=config,ORRERY_FRESH_MAIL_INSTANCE_ID=instance,
+        LAUNCHD_PLIST_MEMO=str(root/'memo'),MAIL_LAUNCHD_LABEL='org.orrery.test.fresh',SWEEP='0',RUNTIME_DIR=str(root),PIDFILE=str(root/'pid'),STOPPED_MARKER=str(root/'stopped'))
+    base='set -eu\n'+'\n'.join(k+'='+shlex.quote(v) for k,v in values.items())+'\n'+body+'\n'+r'''
+    say() { printf '%s\n' "$*"; }
+    die() { printf '%s\n' "$*" >&2; exit 1; }
+    read_pid() { :; }
+    pid_running() { return 1; }
+    endpoint_port_open() { return 0; }
+    launchd_supervises_mail() { [[ -f "$TEST_LOADED" ]]; }
+    launchd_job_is_ours() { [[ "$TEST_OWNER" == ours ]]; }
+    launchd_state() { printf '%s' "$TEST_OWNER"; }
+    launchd_service_pid() { printf 'fixture-pid'; }
+    launchd_service_target() { printf 'gui/test/org.orrery.test.fresh'; }
+    launchd_service_plist() { printf '%s' "$TEST_PLIST"; }
+    plist_defines_this_service() { [[ "$1" == "$TEST_PLIST" ]]; }
+    acquire_lock() { :; }
+    wait_for_health() { health_ok; }
+    launchctl() { printf '%s\n' "$*" >> "$TEST_LOG"; if [[ "$1" == bootout ]]; then rm -f "$TEST_LOADED" "$TEST_HEALTHY"; fi; }
+    '''
+    def call(commands,owner='ours',wrong=False):
+        script=base+('ORRERY_FRESH_MAIL_INSTANCE_ID='+'b'*32+'\n' if wrong else '')+'validate_config\n'+commands
+        env=dict(os.environ,HOME=str(tmp_path),TEST_OWNER=owner,TEST_LOADED=str(loaded),TEST_PLIST=str(plist),TEST_LOG=str(log),TEST_HEALTHY=str(healthy))
+        return subprocess.run(['/bin/bash','-c',script],env=env,cwd=tmp_path,capture_output=True,text=True,timeout=12)
+    for command in ('status_service','start_service'):
+        result=call(command);assert result.returncode==0,result.stderr
+        assert not log.exists() # no second process or kickstart
+    result=call('restart_fixture');assert result.returncode==0,result.stderr
+    assert log.read_text().splitlines()==['kickstart -k gui/test/org.orrery.test.fresh']
+    log.unlink()
+    result=call('status_service',wrong=True)
+    assert result.returncode==1 and 'FRESH_SERVICE_CONFIG_MISMATCH' in result.stderr and not log.exists()
+    for command in ('start_service','stop_service','status_service','restart_fixture'):
+        result=call(command,owner='foreign');assert result.returncode==1,result.stdout+result.stderr
+        assert not log.exists()
+    result=call('stop_service');assert result.returncode==0,result.stderr
+    assert log.read_text().splitlines()==['bootout gui/test/org.orrery.test.fresh']
+    assert not loaded.exists() and (root/'memo').exists()

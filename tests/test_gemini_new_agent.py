@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import pytest
 import dashboard.provider_server as server
 import dashboard.server as canonical_server
 import dashboard.service_runner as service_runner
+from hooks import child_tools
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -216,10 +218,32 @@ def test_gemini_dry_run_does_not_create_handoffs_or_launch(monkeypatch, gemini_e
     assert sorted(gemini_env.tmp.rglob("*")) == before
 
 
+def test_gemini_mac_spawn_passes_managed_screen_to_the_adapter(monkeypatch, gemini_env):
+    monkeypatch.setattr(server.sys, "platform", "darwin")
+    monkeypatch.setattr(server, "_child_tools_module", lambda: child_tools)
+    monkeypatch.setattr(server, "PORT", 53162)
+    monkeypatch.setenv("AGENTSTACK_PORT", "+9999")
+    result = server.do_spawn(_gemini_payload(gemini_env, dry_run=True,
+                                            tools={"screen": "read"}))
+    assert result["ok"], result
+    argv = result["argv"]
+    assert argv[argv.index("--tools") + 1] == "screen:read:orrery-screen"
+    assert result["launcher_env"]["AGENTSTACK_PORT"] == "53162"
+    assert gemini_env.launches.launched == []
+
+
 # --------------------------------------------------------------------------- #
 # Catalog and the single explicit-effort policy owner
 # --------------------------------------------------------------------------- #
-def test_spawn_catalog_exposes_gemini_provider(monkeypatch):
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.parametrize("cli_available", [True, False])
+def test_spawn_catalog_exposes_gemini_provider(monkeypatch, tmp_path, platform, cli_available):
+    monkeypatch.setattr(gemini_runtime, "sys", types.SimpleNamespace(platform=platform))
+    cli = tmp_path / "agy"
+    if cli_available:
+        _executable(cli, "#!/bin/sh\n")
+    monkeypatch.setenv("AGENTSTACK_GEMINI_BIN", str(cli))
+    monkeypatch.setattr(gemini_runtime, "_runtime_requirements", lambda base: ({}, "" if cli_available else "CLI missing"))
     monkeypatch.delenv("AGENTSTACK_GEMINI_MODELS", raising=False)
     monkeypatch.setattr(
         server,
@@ -232,6 +256,8 @@ def test_spawn_catalog_exposes_gemini_provider(monkeypatch):
         "id": "gemini",
         "label": "Antigravity",
         "program": "antigravity",
+        "harnesses": [{"id": "antigravity", "label": "Antigravity", "available": cli_available,
+                       "default": cli_available, "reason": None if cli_available else "runtime_not_prepared"}],
         "models": ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"],
         "default_model": "gemini-3.8-flash-high",
         "efforts": ["low", "medium", "high"],
@@ -246,11 +272,177 @@ def test_spawn_catalog_exposes_gemini_provider(monkeypatch):
             "resume": False,
             "runtime": True,
             "transcript": False,
-            "standalone": False,
-            "worktree_required": True,
+            "standalone": True,
+            "worktree_required": False,
             "resources_required": True,
         },
     }
+
+
+@pytest.mark.parametrize(('status', 'unavailable'), [('stopped', True), ('debugging', True), ('ready', False), ('interop', False)])
+def test_spawn_catalog_reports_my_chrome_health_for_managed_browser_harnesses(monkeypatch, status, unavailable):
+    tools = server._child_tools_module()
+    modes = {key:['off','temporary','personal'] for key in ('claude-code','codex','dsh','hermes','antigravity')}
+    monkeypatch.setattr(server, '_is_wsl', lambda: True)
+    monkeypatch.setattr(tools, 'native_codex_config', lambda **_: {})
+    monkeypatch.setattr(tools, 'ego_state', lambda: {'state': 'unavailable', 'version': '', 'binary': ''}, raising=False)
+    monkeypatch.setattr(tools, 'launch_browser_modes', lambda _, unavailable=None: modes)
+    monkeypatch.setattr(server.chrome_readiness, '_windows_state', lambda: status)
+
+    catalog = server._spawn_browser_catalog()
+    assert catalog['browser_modes'] == modes
+    if status == 'ready':
+        assert 'personal_browser_status' not in catalog
+    else:
+        entries = catalog['personal_browser_status']
+        assert entries.keys() == modes.keys() - {'claude-code'}
+        assert all(entry['unavailable'] is unavailable for entry in entries.values())
+        assert 'chrome://inspect/#remote-debugging' in entries['dsh']['reason']
+
+
+@pytest.mark.parametrize(('failure', 'reason', 'socket_state'), [
+    ('missing_executable', 'powershell_not_found', 'unknown'),
+    ('socket_lookup', 'interop_socket_lookup_failed', 'unknown'),
+    ('timeout', 'powershell_timeout', 'present'),
+    ('start', 'powershell_start_failed', 'missing'),
+    ('exit', 'powershell_nonzero_exit=7', 'unset'),
+])
+def test_windows_chrome_probe_logs_one_failure_and_reports_unverified(
+        monkeypatch, tmp_path, caplog, failure, reason, socket_state):
+    from dashboard import wsl_anchor
+
+    probe = server.chrome_readiness
+    monkeypatch.setattr(wsl_anchor, '_powershell',
+                        lambda: None if failure == 'missing_executable' else 'powershell.exe')
+    socket_path = tmp_path / 'private-socket'
+    if socket_state == 'present':
+        socket_path.touch()
+
+    def interop_env():
+        if failure == 'socket_lookup':
+            raise OSError('private lookup error')
+        return {} if socket_state == 'unset' else {'WSL_INTEROP': str(socket_path)}
+
+    def run(command, *, timeout, **kwargs):
+        if failure == 'timeout':
+            assert timeout == probe._WINDOWS_PROCESS_TIMEOUT_SECONDS
+            raise subprocess.TimeoutExpired(command, timeout)
+        if failure == 'exit':
+            raise subprocess.CalledProcessError(7, command, stderr='private stderr')
+        assert failure == 'start'
+        raise OSError('private start error')
+
+    monkeypatch.setattr(wsl_anchor, 'interop_env', interop_env)
+    monkeypatch.setattr(probe.subprocess, 'run', run)
+    message, unavailable = probe.personal_browser_reason(wsl=True)
+    assert message.startswith('ORRERY cannot check Windows Chrome from WSL.')
+    assert unavailable is False
+    assert [record.getMessage() for record in caplog.records] == [
+        f'Windows Chrome check failed: {reason} (interop_socket={socket_state})'
+    ]
+
+
+def test_windows_chrome_retries_after_the_selected_socket_fails(monkeypatch):
+    from dashboard import wsl_anchor
+
+    choices = iter(("/fixture/broken_interop", "/fixture/working_interop"))
+    monkeypatch.setattr(wsl_anchor, "_powershell", lambda: "powershell.exe")
+    monkeypatch.setattr(wsl_anchor, "interop_env", lambda: {"WSL_INTEROP": next(choices)})
+    invalidated = []
+    monkeypatch.setattr(wsl_anchor, "invalidate_interop", invalidated.append)
+    calls = []
+
+    def run(argv, *, env, timeout, **kwargs):
+        calls.append(env["WSL_INTEROP"])
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, "ready\n", "")
+
+    monkeypatch.setattr(server.chrome_readiness.subprocess, "run", run)
+    assert server.chrome_readiness.personal_browser_reason(wsl=True) == ("", False)
+    assert calls == ["/fixture/broken_interop", "/fixture/working_interop"]
+    assert invalidated == ["/fixture/broken_interop"]
+
+
+@pytest.mark.parametrize(('installed_in', 'guidance'), [
+    (None, 'Install Google Chrome'),
+    ('system', 'Start Google Chrome'),
+    ('user', 'Start Google Chrome'),
+])
+def test_mac_my_chrome_distinguishes_missing_and_stopped(monkeypatch, tmp_path, installed_in, guidance):
+    probe = server.chrome_readiness
+    applications = {'system': tmp_path / 'Applications', 'user': tmp_path / 'home/Applications'}
+    monkeypatch.setattr(probe, '_MAC_APPLICATIONS', applications['system'])
+    monkeypatch.setattr(probe.Path, 'home', lambda: tmp_path / 'home')
+    monkeypatch.setattr(probe.subprocess, 'run', lambda *a, **k: types.SimpleNamespace(returncode=1))
+    (applications['system'] / 'Brave Browser.app').mkdir(parents=True)
+    if installed_in:
+        (applications[installed_in] / 'Google Chrome.app').mkdir(parents=True)
+
+    reason, unavailable = probe.personal_browser_reason(wsl=False)
+    assert guidance in reason
+    assert 'chrome://inspect/#remote-debugging' in reason
+    assert unavailable is True
+
+
+@pytest.mark.parametrize(('marker', 'status', 'expected'), [
+    (None, None, 'debugging'),
+    ('12345\n', ConnectionRefusedError, 'debugging'),
+    ('12345\n', TimeoutError, 'reply_timeout'),
+    ('12345\n/devtools/browser/fixture\n', 404, 'approval'),
+    ('12345\n/unexpected\n', 404, 'unknown'),
+    ('12345\n', 200, 'ready'),
+])
+def test_mac_my_chrome_requires_a_devtools_reply(
+        monkeypatch, tmp_path, marker, status, expected):
+    probe = server.chrome_readiness
+    monkeypatch.setattr(probe.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(probe.subprocess, 'run', lambda *a, **k: types.SimpleNamespace(returncode=0))
+    if marker is not None:
+        path = tmp_path / 'Library/Application Support/Google/Chrome/DevToolsActivePort'
+        path.parent.mkdir(parents=True)
+        path.write_text(marker)
+
+    class Connection:
+        def __init__(self, address, port, *, timeout):
+            assert (address, port) == ('127.0.0.1', 12345)
+
+        def request(self, method, path):
+            assert (method, path) == ('GET', '/json/version')
+            if isinstance(status, type):
+                raise status
+
+        def getresponse(self):
+            return types.SimpleNamespace(status=status, read=lambda _: b'{"Browser":"Chrome/144","Protocol-Version":"1.3"}')
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(probe.http.client, 'HTTPConnection', Connection)
+    assert probe._mac_state() == expected
+
+
+@pytest.mark.parametrize('status', ['ready', 'approval', 'reply_timeout'])
+def test_wsl_my_chrome_probe_reports_the_devtools_reply(monkeypatch, status):
+    probe = server.chrome_readiness
+
+    def run(argv, **kwargs):
+        assert '/json/version' in argv[-1] and 'TcpClient' not in argv[-1]
+        return types.SimpleNamespace(stdout=status)
+
+    monkeypatch.setattr(probe.subprocess, 'run', run)
+    assert probe._windows_chrome_state('/fixture/powershell.exe', {}) == status
+
+
+def test_spawn_catalog_marks_gemini_unavailable_before_launch(monkeypatch, tmp_path):
+    cli = _executable(tmp_path / "agy", "#!/bin/sh\n")
+    monkeypatch.setenv("AGENTSTACK_GEMINI_BIN", str(cli))
+    monkeypatch.setattr(gemini_runtime, "_runtime_requirements", lambda base: ({}, "spawn adapter missing"))
+    gemini = next(provider for provider in server.spawn_names_payload()["providers"]
+                  if provider["id"] == "gemini")
+    assert gemini["harnesses"] == [
+        {"id": "antigravity", "available": False, "reason": "runtime_not_prepared"},
+    ]
 
 
 def test_argon_from_cli_uses_selected_effort_in_launch(gemini_env, monkeypatch):
@@ -313,6 +505,45 @@ def test_direct_cli_launchers_keep_historical_high_effort_fallback():
         assert 'EFFORT="${AGENTSTACK_GEMINI_EFFORT:-high}"' in path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("kernel", ["Darwin", "Linux"])
+def test_direct_gemini_delegation_passes_tools_to_the_interactive_adapter(tmp_path, kernel):
+    repo = _make_repo(tmp_path)
+    home = tmp_path / "install"
+    fake_bin = tmp_path / "bin"
+    _executable(fake_bin / "agy", "#!/bin/sh\n")
+    _executable(fake_bin / "tmux", "#!/bin/sh\n")
+    _executable(fake_bin / "uname", f"#!/bin/sh\nprintf '%s\\n' {kernel}\n")
+    hooks = home / "hooks"
+    hooks.mkdir(parents=True)
+    shutil.copy2(ROOT / "hooks" / "child_tools.py", hooks / "child_tools.py")
+    for helper in ("agentstack-gemini-child-mail", "agentstack-gemini-stream", "agentstack-gemini-mcp"):
+        _executable(home / "bin" / helper, "#!/bin/sh\n")
+    _executable(home / "bin/agentstack-preregister-child", "#!/bin/sh\nprintf '%s\\n' FixtureAgent\n")
+    adapter = hooks / "spawn_gemini_preregistered.sh"
+    _executable(adapter, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FIXTURE_ADAPTER_ARGS\"\n")
+    out = tmp_path / "adapter-args"
+    env = {
+        **{key: value for key, value in os.environ.items() if not key.startswith("AGENTSTACK_")},
+        "HOME": str(tmp_path),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "PARENT_AGENT": "FixtureParent",
+        "AGENTSTACK_HOME": str(home),
+        "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.gemini-adapter",
+        "AGENTSTACK_HOOKS_DIR": str(hooks),
+        "AGENTSTACK_RUNTIME_DIR": str(tmp_path / "runtime"),
+        "AGENTSTACK_PROJECT_KEY": "/fixture-project",
+        "AGENTSTACK_PYTHON": sys.executable,
+        "FIXTURE_ADAPTER_ARGS": str(out),
+    }
+    result = _REAL_RUN(["/bin/bash", str(ROOT / "hooks/spawn_gemini_child.sh"),
+                        "--resources", "src/**", "--tools", "browser-mode:temporary", "Fixture task", str(repo)],
+                       env=env, text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    argv = out.read_text().splitlines()
+    assert argv[argv.index("--tools") + 1] == "browser-mode:temporary"
+    assert argv[-2:] == ["", str(repo.resolve())]
+
+
 def test_gemini_spawn_requires_declared_resources(tmp_path):
     result = server.do_spawn({
         "parent": "Parent-Curie",
@@ -337,7 +568,8 @@ def test_gemini_spawn_requires_explicit_effort(tmp_path):
     assert result == {"ok": False, "error": "effort required for provider gemini"}
 
 
-def test_gemini_spawn_rejects_standalone_and_invalid_engine_options(tmp_path):
+def test_gemini_spawn_rejects_standalone_on_unsupported_os_and_invalid_engine_options(tmp_path, monkeypatch):
+    monkeypatch.setattr(gemini_runtime, "sys", types.SimpleNamespace(platform="freebsd"))
     common = {
         "parent": "Parent-Curie",
         "task": "inspect the dashboard",
@@ -355,8 +587,8 @@ def test_gemini_spawn_rejects_standalone_and_invalid_engine_options(tmp_path):
     }
     bad_model = server.do_spawn({**common, "model": "foreign-not-allowed", "effort": "high"})
     assert bad_model["error"] == "model not allowed for provider gemini: foreign-not-allowed"
-    bad_effort = server.do_spawn({**common, "effort": "xhigh"})
-    assert bad_effort["error"] == "effort not allowed for provider gemini: xhigh"
+    bad_effort = server.do_spawn({**common, "effort": "max"})
+    assert bad_effort["error"] == "effort not allowed for provider gemini: max"
     assert server.do_spawn({**common, "effort": "high", "parent": ""}) == {
         "ok": False, "error": "parent name invalid",
     }
@@ -534,12 +766,11 @@ def _git_alias_root(tmp_path: pathlib.Path, kind: str) -> pathlib.Path:
 def _adapter_validator(resources: str, root: pathlib.Path) -> subprocess.CompletedProcess:
     """Run the adapter's embedded resource validator exactly as the script does."""
     match = re.search(
-        r"validate_resources\(\) \{\n  \"\$PYTHON_BIN\" - \"\$RESOURCES\" \"\$\{1:-\}\" "
-        r"<<'PY'\n(.*?)\nPY\n",
+        r"validate_resources\(\) \{\n[^\n]*<<'PY'\n(.*?)\nPY\n",
         ADAPTER.read_text(encoding="utf-8"), re.S,
     )
     assert match, "embedded validator not found"
-    return _REAL_RUN([sys.executable, "-", resources, str(root)], input=match.group(1),
+    return _REAL_RUN([sys.executable, "-", resources, str(root), "true"], input=match.group(1),
                      text=True, capture_output=True, timeout=60, check=False)
 
 
@@ -773,7 +1004,8 @@ def test_preflight_failures_do_not_register_junk_identities(gemini_env, monkeypa
     assert [label for label, error in checks if not error] == []
     errors = dict(checks)
     assert errors["helper"].startswith("Gemini provider helper is not installed")
-    assert errors["agy"] == "Antigravity CLI not found for provider gemini (expected agy)"
+    assert errors["agy"] == ("Antigravity CLI not found for provider gemini (expected agy). "
+                             "See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md")
     assert errors["git"] == "provider gemini requires a git repository"
     assert errors["base"] == "could not resolve worktree base for provider gemini: no-such-rev"
     assert errors["base-option"].startswith("worktree base must not start with '-'")
@@ -816,6 +1048,54 @@ def test_gemini_spawn_dispatches_existing_preregistered_adapter(gemini_env):
     # The adapter consumed the handoff before exiting; nothing is left behind.
     assert not pathlib.Path(env["AGENTSTACK_GEMINI_TASK_FILE"]).exists()
     assert not list(gemini_env.runtime.glob("provider-gemini-*"))
+
+
+def test_gemini_delegated_spawn_accepts_a_shared_non_git_workspace(gemini_env, monkeypatch):
+    from hooks import child_tools
+    monkeypatch.setattr(server, "_child_tools_module", lambda: child_tools)
+    monkeypatch.setattr(child_tools.Path, "home", lambda: gemini_env.home)
+    workspace = gemini_env.tmp / "shared folder"
+    workspace.mkdir()
+    request = _gemini_payload(gemini_env, dir=str(workspace), worktree=False)
+    assert server.do_spawn({**request, "worktree_base": "HEAD"})["ok"] is False
+    preview = server.do_spawn({**request, "dry_run": True})
+    assert preview["ok"] and not preview["worktree"] and not preview["standalone"]
+    assert "--no-worktree" in preview["argv"] and "--worktree" not in preview["argv"]
+    result = server.do_spawn(request)
+    assert result["ok"] and not result["worktree"] and not result["standalone"]
+    [(args, kwargs)] = gemini_env.launches.launched
+    assert "--no-worktree" in args and args[-1] == str(workspace)
+    assert kwargs["env"]["PARENT_AGENT"] == "Parent"
+    assert "AGENTSTACK_SPAWN_PHASE_FILE" not in kwargs["env"]
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_gemini_standalone_dispatches_without_git_parent_or_reservations(gemini_env, monkeypatch, platform):
+    monkeypatch.setattr(gemini_runtime, "sys", types.SimpleNamespace(platform=platform))
+    monkeypatch.setenv("PARENT_AGENT", "Unrelated")
+    picked = gemini_env.tmp / "picked folder"
+    picked.mkdir()
+    payload = _gemini_payload(gemini_env, dir=str(picked), standalone=True)
+    del payload["parent"], payload["resources"]
+
+    preview = server.do_spawn(dict(payload, dry_run=True))
+    assert preview["ok"] and preview["standalone"] and not preview["worktree"]
+    assert "--standalone" in preview["argv"] and "--worktree" not in preview["argv"]
+    assert preview["argv"][-1] == str(picked)
+    assert not gemini_env.launches.mcp_calls
+
+    result = server.do_spawn(payload)
+    assert result["ok"] and result["standalone"] and not result["worktree"]
+    assert [method for method, _ in gemini_env.launches.mcp_calls] == [
+        "register_agent", "set_contact_policy"]
+    [(args, kwargs)] = gemini_env.launches.launched
+    assert args[5:] == ["--standalone", "--model", "gemini-3.8-flash-medium",
+                        payload["task"], str(picked)]
+    assert "PARENT_AGENT" not in kwargs["env"]
+    assert kwargs["env"]["AGENTSTACK_GEMINI_RESOURCES"] == ""
+    assert not list(picked.iterdir())
+    assert server.do_spawn(dict(payload, worktree=True))["error"] == "provider gemini requires a git repository"
+    assert server.do_spawn(dict(payload, resources="notes.md"))["error"] == "resources require a parent for provider gemini"
 
 
 def test_native_spawn_still_sends_task_mail(gemini_env):
@@ -966,18 +1246,18 @@ def test_concurrent_gemini_and_native_spawns_do_not_cross_contaminate(gemini_env
 def test_readiness_timeout_signals_gemini_process_group_and_cleans_handoff(
         gemini_env, monkeypatch, cleanup_confirmed):
     signals = []
+    now = 0.0
 
     class SlowProc:
         pid = 31337
 
-        def __init__(self):
-            self.calls = 0
-
         def wait(self, timeout=None):
-            self.calls += 1
-            if self.calls == 1:
-                raise subprocess.TimeoutExpired("launcher", timeout)
-            return -15
+            nonlocal now
+            if signals:
+                return -15
+            assert timeout is not None
+            now += timeout
+            raise subprocess.TimeoutExpired("launcher", timeout)
 
         def terminate(self):
             signals.append(("terminate", None))
@@ -990,9 +1270,12 @@ def test_readiness_timeout_signals_gemini_process_group_and_cleans_handoff(
     def popen(args, **kwargs):
         if os.path.basename(str(args[0])) == "git":
             return _REAL_POPEN(args, **kwargs)
+        if marker := kwargs["env"].get("AGENTSTACK_SPAWN_PHASE_FILE"):
+            pathlib.Path(marker).write_text("startup\n", encoding="ascii")
         launched.append((list(args), kwargs))
         return SlowProc()
 
+    monkeypatch.setattr(server.time, "monotonic", lambda: now)
     monkeypatch.setattr(server.subprocess, "Popen", popen)
     monkeypatch.setattr(server.os, "killpg", lambda pid, signum: signals.append((pid, signum)))
 
@@ -1001,6 +1284,7 @@ def test_readiness_timeout_signals_gemini_process_group_and_cleans_handoff(
     result = server.do_spawn(_gemini_payload(gemini_env))
     assert result["ok"] is False
     assert "did not finish readiness checks within 120s" in result["error"]
+    assert now == server._SPAWN_READINESS_TIMEOUT_SECONDS
     assert signals == [(31337, signal.SIGTERM)]
     assert pathlib.Path(launched[0][1]["env"]["AGENTSTACK_GEMINI_TASK_FILE"]).exists() is (not cleanup_confirmed)
     if not cleanup_confirmed:
@@ -1008,7 +1292,7 @@ def test_readiness_timeout_signals_gemini_process_group_and_cleans_handoff(
 
     signals.clear()
     server.do_spawn({"parent": "Parent", "name": "Zesty-Bohr", "task": "work",
-                     "dir": str(gemini_env.repo)})
+                     "dir": str(gemini_env.repo), "worktree": False})
     assert signals == [("terminate", None)]
 
 
@@ -1047,17 +1331,31 @@ def test_resources_row_precedes_advanced_controls():
         '<details class="spm-row full spm-advanced" id="spm-advanced">')
 
 
-def test_rendered_dashboard_keeps_server_language_defaults(monkeypatch):
+@pytest.mark.parametrize(
+    ("wsl", "expected"),
+    [
+        pytest.param(False, {"language": "en", "murmur": None}, id="non-wsl"),
+        pytest.param(True, {"language": "en", "murmur": None, "mobileServe": True}, id="wsl"),
+    ],
+)
+def test_rendered_dashboard_keeps_server_language_defaults(monkeypatch, wsl, expected):
     source = (ROOT / "dashboard" / "index.html").read_bytes()
-    monkeypatch.setattr(server, "DASHBOARD_LANG", "en")
-    rendered = server._render_dashboard_index(source, "en").decode("utf-8")
-    assert 'const AGENTSTACK_SERVER_DEFAULTS={"language":"en","murmur":null};' in rendered
+    monkeypatch.setattr(server, "_is_wsl", lambda: wsl)
+    monkeypatch.setattr(server, "_dsh_enabled", lambda: False)
+    monkeypatch.setattr(server, "GLOBAL_MODE", False)
+    monkeypatch.setattr(server, "DASHBOARD_MURMUR", "")
+    rendered = server._render_dashboard_index(source, "en", server.DASHBOARD_MURMUR).decode("utf-8")
+    defaults = re.search(r"const AGENTSTACK_SERVER_DEFAULTS=(\{.*?\});", rendered)
+    assert defaults is not None
+    assert json.loads(defaults.group(1)) == expected
 
 
 _UI_FUNCTIONS = (
     "normalizeSpawnProviders", "spawnModelTone", "renderSpawnProviders",
     "selectSpawnProvider", "renderSpawnModels", "selectSpawnModel",
-    "spawnModelEfforts", "renderSpawnEfforts", "selectSpawnEffort", "renderSpawnEngineNote",
+    "spawnSelectedModel", "spawnSelectedHarness", "renderSpawnHarnesses",
+    "spawnEffortInfo", "resolveSpawnEffort", "spawnEffectiveEffort",
+    "spawnModelEfforts", "renderSpawnEfforts", "paintSpawnEffortDefault", "renderSpawnEngineNote",
     "updateSpawnButton", "setSpawnDraftStatus", "setSpawnStat", "buildSpawnPayload",
 )
 
@@ -1066,19 +1364,46 @@ const els={};
 function makeEl(id){
   const classes=new Set();
   return {id,value:'',checked:false,disabled:false,hidden:false,textContent:'',
-    style:{},dataset:{},children:[],_html:'',
+    style:{},dataset:{},children:[],_html:'',listeners:{},attrs:{},
     classList:{toggle(c,on){if(on===undefined?!classes.has(c):on)classes.add(c);else classes.delete(c);},
       add(c){classes.add(c)},remove(c){classes.delete(c)},contains(c){return classes.has(c)}},
-    setAttribute(){},
+    setAttribute(k,v){this.attrs[k]=v;},
+    addEventListener(type,callback){this.listeners[type]=callback;},
+    dispatchEvent(event){this.listeners[event.type]?.(event);},focus(){},
+    append(...children){this.children.push(...children);},
+    replaceChildren(...children){this.children=[...children];this._html='';},
     get innerHTML(){return this._html},
-    set innerHTML(v){this._html=v;this.children=[...v.matchAll(/data-(provider|model|effort)="([^"]*)"/g)]
-      .map(m=>({dataset:{[m[1]]:m[2]},classList:{toggle(){}},setAttribute(){}}));},
-    querySelectorAll(){return this.children;}};
+    set innerHTML(v){this._html=v;this.children=[...v.matchAll(/data-(provider|model|harness)="([^"]*)"/g)]
+      .map(m=>Object.assign(makeEl('button'),{dataset:{[m[1]]:m[2]},className:m[1]==='model'?'spm-model-chip':m[1]==='provider'?'spm-provider-tab':''}));},
+    querySelectorAll(selector){
+      const found=[],match=el=>selector.startsWith('.')?el.className?.split(' ').includes(selector.slice(1)):
+        selector.startsWith('[data-')?Object.hasOwn(el.dataset,selector.slice(6,-1)):el.id===selector;
+      const visit=el=>{for(const child of el.children){if(match(child))found.push(child);visit(child);}};
+      visit(this);return found;
+    },
+    querySelector(selector){return this.querySelectorAll(selector)[0]||null;}};
+}
+const document={createElement:makeEl,createElementNS:(_namespace,tag)=>makeEl(tag)};
+// Operate the extracted production slider; do not recreate its selection logic.
+function chooseEffort(value){
+  const input=SPM('spm-efforts').querySelector('.effort-range');
+  if(!input)throw Error('effort slider unavailable');
+  const levels=spawnModelEfforts(spmProviders.find(p=>p.id===spmSelectedProvider));
+  const index=levels.indexOf(value);if(index<0)throw Error('effort is not offered');
+  input.value=index;input.dispatchEvent({type:'input'});
+}
+function displayedEfforts(){
+  const input=SPM('spm-efforts').querySelector('.effort-range'),values=[];
+  if(input)for(let i=0;i<=Number(input.max);i++){
+    input.value=i;input.dispatchEvent({type:'input'});values.push(spmSelectedEffort);
+  }
+  return values;
 }
 const SPM=id=>els[id]||(els[id]=makeEl(id));
 const esc=s=>String(s);
 let spmSelectedName='',spmSelectedProvider='',spmSelectedModel='';
-let spmSelectedEffort='',spmProviders=[];
+let spmSelectedEffort='',spmProviders=[],spmSelectedHarness='';
+let spmTerminalExplicit=false;
 let spmBusy=false,spmReady=true,spmIdentityState='auto',spmSuggestedName='';
 let spmDraftDir='/repo',spmDraftRestored=false;
 const spmNameStatus=new Map();
@@ -1093,16 +1418,24 @@ SPM('spm-parent').value='Parent';SPM('spm-task').value='work';SPM('spm-dir').val
 resetSpawnProviderCapabilities();
 renderSpawnProviders(normalizeSpawnProviders(CATALOG));
 out.initialClaude=state();
+SPM('spm-parent').value='';
+selectSpawnProvider('gemini');
+chooseEffort('medium');
+out.geminiStandalone=state();
+selectSpawnProvider('claude');
+SPM('spm-parent').value='Parent';
 selectSpawnProvider('gemini');
 out.geminiSelected=state();
 SPM('spm-resources').value='src/**';SPM('spm-resources').oninput();
 out.geminiResourcesOnly=state();
-selectSpawnEffort('medium');
+chooseEffort('medium');
 out.geminiReady=state();
 selectSpawnProvider('claude');
 out.claudeAfterGemini=state();
 selectSpawnProvider('gemini');
-SPM('spm-resources').value='tests/**';selectSpawnEffort('high');
+SPM('spm-resources').value='tests/**';chooseEffort('high');
+selectSpawnModel('gemini-pro-orchestrator');
+out.geminiFixed={...state(),effortHidden:SPM('spm-effort-row').hidden};
 selectSpawnProvider('codex');
 out.codexAfterGemini=state();
 selectSpawnProvider('claude');
@@ -1115,7 +1448,7 @@ setSpawnDraftStatus(true);
 selectSpawnProvider('gemini');
 out.restoredGeminiMissing=state();
 SPM('spm-resources').value='docs/**';SPM('spm-resources').oninput();
-selectSpawnEffort('medium');
+chooseEffort('medium');
 out.restoredGeminiReady=state();
 process.stdout.write(JSON.stringify(out));
 """
@@ -1126,7 +1459,11 @@ def _extract_ui_script(rendered: str) -> str:
         r"/\* provider-capabilities:start \*/.*?/\* provider-capabilities:end \*/",
         rendered, re.DOTALL)
     assert helpers, "provider capability helpers missing"
-    parts = [helpers.group(0)]
+    picker = re.search(r"/\* Catalog-only model choices.*?\n\}\);", rendered, re.DOTALL)
+    slider = re.search(r"window\.EffortSlider=\{.*?\n\};", rendered, re.DOTALL)
+    assert picker and slider, "production picker and effort slider missing"
+    parts = ["const window={};", picker.group(0), "const SpawnPicker=module.exports;",
+             slider.group(0), "const EffortSlider=window.EffortSlider;", helpers.group(0)]
     for constant in ("SPM_MODEL_TONES", "SPM_EFFORT_HINTS"):
         match = re.search(rf"const {constant}=Object\.freeze\(\{{.*?\}}\);", rendered, re.DOTALL)
         assert match, constant
@@ -1140,13 +1477,15 @@ def _extract_ui_script(rendered: str) -> str:
 
 def test_provider_switching_does_not_leak_capability_state(monkeypatch):
     monkeypatch.delenv("AGENTSTACK_GEMINI_MODELS", raising=False)
+    monkeypatch.setattr(gemini_runtime, "sys", types.SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(gemini_runtime, "_gemini_cli", lambda: "/fixture/bin/agy")
     catalog = {"providers": [
         {"id": "claude", "label": "Claude", "program": "claude-code",
          "models": ["claude-sonnet-5"], "default_model": "claude-sonnet-5", "efforts": None},
         {"id": "codex", "label": "Codex", "program": "codex-cli",
          "models": ["gpt-5.6-sol"], "default_model": "gpt-5.6-sol",
          "efforts": ["low", "medium", "high", "xhigh"], "effort_default": "xhigh"},
-        gemini_runtime._catalog_item(list(gemini_runtime._DEFAULT_MODELS)),
+        gemini_runtime._catalog_item([*gemini_runtime._DEFAULT_MODELS, "gemini-pro-orchestrator"]),
     ]}
     script = (f"const CATALOG={json.dumps(catalog)};\n"
               + _extract_ui_script(_rendered_index()) + "\n" + _UI_HARNESS)
@@ -1158,8 +1497,15 @@ def test_provider_switching_does_not_leak_capability_state(monkeypatch):
     base_payload = {"task": "work", "dir": "/repo", "role": "", "group": "", "parent": "Parent"}
     assert out["initialClaude"]["payload"] == {**base_payload, "provider": "claude",
                                                "model": "claude-sonnet-5"}
+    standalone = out["geminiStandalone"]
+    assert not standalone["worktree"] and not standalone["resourcesShown"]
+    assert not standalone["locked"] and not standalone["launchDisabled"]
+    assert standalone["payload"] == {
+        "task": "work", "dir": "/repo", "role": "", "group": "", "standalone": True,
+        "provider": "gemini", "model": "gemini-3.8-flash-high", "effort": "medium",
+    }
     assert out["geminiSelected"] | {"payload": None} == {
-        "worktree": True, "locked": True, "resourcesShown": True, "resources": "",
+        "worktree": False, "locked": False, "resourcesShown": True, "resources": "",
         "effort": "", "launchDisabled": True,
         "status": "resources are required for this provider", "statusError": False,
         "payload": None,
@@ -1172,7 +1518,13 @@ def test_provider_switching_does_not_leak_capability_state(monkeypatch):
     assert out["geminiReady"]["statusError"] is False
     assert out["geminiReady"]["payload"] == {
         **base_payload, "provider": "gemini", "model": "gemini-3.8-flash-high",
-        "effort": "medium", "resources": "src/**", "worktree": True,
+        "effort": "medium", "resources": "src/**", "worktree": False,
+    }
+    fixed = out["geminiFixed"]
+    assert fixed["effortHidden"] and not fixed["launchDisabled"]
+    assert fixed["payload"] == {
+        **base_payload, "provider": "gemini", "model": "gemini-pro-orchestrator",
+        "resources": "tests/**", "worktree": False,
     }
     for key, provider, model, effort in (
             ("claudeAfterGemini", "claude", "claude-sonnet-5", None),
@@ -1276,15 +1628,26 @@ if sys.argv[1] == "reserve" and os.environ.get("FAKE_BLOCK_RESERVE"):
 
 
 def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = False,
-                 links: dict[str, str] | None = None, root_escape: bool = True):
+                 links: dict[str, str] | None = None, root_escape: bool = True,
+                 effort: str = "medium", model: str = "gemini-3.8-flash-high"):
     repo = _make_repo(tmp_path, links, root_escape)
     home = tmp_path / "home"
+    # The current upstream headless launcher uses the same installed helpers
+    # as interactive launches. Stage the real helpers in the isolated home.
+    hooks = home / "hooks"
+    hooks.mkdir(parents=True)
+    for filename in ("gemini_interactive.py", "child_resume.py", "child_tools.py", "screen_state.py"):
+        shutil.copy2(ROOT / "hooks" / filename, hooks / filename)
+    (home / "bin/lib").mkdir(parents=True)
+    for filename in ("instruction_blocks.py", "harness_instructions.md"):
+        shutil.copy2(ROOT / "bin/lib" / filename, home / "bin/lib" / filename)
     _executable(home / "bin" / "agentstack-gemini-child-mail", _FAKE_MAIL_HELPER)
     _executable(home / "bin" / "agentstack-gemini-stream", "#!/bin/sh\n")
     _executable(home / "bin" / "agentstack-gemini-mcp", "#!/bin/sh\n")
     fake_bin = tmp_path / "fake-bin"
     _executable(fake_bin / "agy", "#!/bin/sh\n")
     _executable(fake_bin / "tmux", "#!/bin/sh\n")
+    _executable(fake_bin / "uname", "#!/bin/sh\nprintf 'FreeBSD\\n'\n")
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     token = runtime / "one-shot.token"
@@ -1302,14 +1665,14 @@ def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = F
         "HOME": str(tmp_path),
         "AGENTSTACK_HOME": str(home),
         "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.gemini-adapter",
-        "AGENTSTACK_HOOKS_DIR": str(tmp_path / "hooks"),
+        "AGENTSTACK_HOOKS_DIR": str(hooks),
         "AGENTSTACK_RUNTIME_DIR": str(runtime),
         "AGENTSTACK_WORKTREE_ROOT": str(tmp_path / "worktrees"),
         "AGENTSTACK_PROJECT_KEY": "/project",
         "AGENTSTACK_PYTHON": sys.executable,
         "AGENTSTACK_GEMINI_RESOURCES": resources,
         "AGENTSTACK_GEMINI_TASK_FILE": str(task),
-        "AGENTSTACK_GEMINI_EFFORT": "medium",
+        "AGENTSTACK_GEMINI_EFFORT": effort,
         "PARENT_AGENT": "Parent",
         "FAKE_MAIL_LOG": str(tmp_path / "mail.log"),
     }
@@ -1317,13 +1680,13 @@ def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = F
         env["FAKE_BLOCK_RESERVE"] = str(marker)
     proc = _REAL_POPEN(
         ["/bin/bash", str(ADAPTER), "--pre-registered", "Child", "--child-token-file",
-         str(token), "--model", "gemini-3.8-flash-high", "--worktree", "task", str(repo)],
+         str(token), "--model", model, "--worktree", "task", str(repo)],
         env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True,
     )
     return types.SimpleNamespace(proc=proc, repo=repo, task=task, marker=marker,
                                  runtime=runtime, worktree=tmp_path / "worktrees" / "Child",
-                                 mail_log=tmp_path / "mail.log")
+                                 mail_log=tmp_path / "mail.log", env=env, fake_bin=fake_bin, home=home)
 
 
 def _mail_calls(run) -> list[str]:
@@ -1333,8 +1696,156 @@ def _mail_calls(run) -> list[str]:
         return []
 
 
-def test_adapter_rejects_absolute_resource_before_worktree(tmp_path):
-    run = _adapter_run(tmp_path, "src/**,/etc/**")
+@pytest.mark.parametrize("delegated,isolation", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("kernel", ["Darwin", "Linux"])
+def test_bash_adapter_separates_launch_configuration_from_the_selected_workspace(
+        tmp_path, delegated, isolation, kernel):
+    selected = _make_repo(tmp_path) if isolation else tmp_path / "vault"
+    selected.mkdir(exist_ok=True)
+    home = tmp_path / "install"
+    hooks = home / "hooks"
+    hooks.mkdir(parents=True)
+    for filename in ("gemini_interactive.py", "child_resume.py", "child_tools.py", "screen_state.py"):
+        shutil.copy2(ROOT / "hooks" / filename, hooks / filename)
+    (home / "dashboard").mkdir()
+    (home / "dashboard/agy_history.py").write_text(
+        "GROUP='fixture-reader'\nHOOKS=('SessionStart',)\n"
+        "if __name__=='__main__': print('fixture-launch')\n")
+    _executable(hooks / "cleanup-child-agent.sh", "#!/bin/sh\nexit 0\n")
+    for helper in ("agentstack-gemini-child-mail", "agentstack-gemini-stream", "agentstack-gemini-mcp"):
+        _executable(home / "bin" / helper, "#!/bin/sh\nexit 99\n")
+    if delegated:
+        (selected / ".agents").mkdir()
+        (selected / ".agents/hooks.json").write_text("{}")
+        (home / "bin/lib").mkdir()
+        for file in ("instruction_blocks.py", "harness_instructions.md"):
+            shutil.copy2(ROOT / "bin/lib" / file, home / "bin/lib" / file)
+        (home / "bin/agentstack-gemini-child-mail").write_text(
+            "import os, sys\nfrom pathlib import Path\n"
+            'Path(os.environ["FIXTURE_CAPTURE"] + ".reserve").write_text("\\n".join(sys.argv[1:]))\n'
+            'sys.exit(sys.argv[1] != "reserve")\n')
+    fake_bin = tmp_path / "commands"
+    _executable(fake_bin / "uname", f"#!/bin/sh\nprintf '%s\\n' {kernel}\n")
+    capture = tmp_path / "launch.json"
+    _executable(fake_bin / "agy", f"#!{sys.executable}\n" + """
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+added = Path(args[args.index("--add-dir") + 1])
+assert (added / ".agents/hooks.json").is_file()
+assert (added / ".agents/mcp_config.json").is_file()
+assert (added / ".agents/rules/orrery-tool-refusals.md").is_file() == bool(os.getenv("PARENT_AGENT"))
+Path(os.environ["FIXTURE_CAPTURE"]).write_text(json.dumps(
+    {"cwd": os.getcwd(), "args": args, "parent": os.getenv("PARENT_AGENT"),
+     "node": os.getenv("AGENTSTACK_DSH_NODE")}))
+capture = Path(os.environ["FIXTURE_CAPTURE"])
+submitted = capture.with_suffix(".trigger")
+until = time.monotonic() + 8
+while not submitted.is_file() and time.monotonic() < until:
+    time.sleep(.05)
+assert submitted.read_text() == os.environ["AGENTSTACK_AGY_FIRST_TASK_TRIGGER"]
+staging = Path(os.environ["AGENTSTACK_AGY_FIRST_TASK_DIR"])
+capture.with_suffix(".task").write_text((staging / "payload").read_text())
+(staging / "acknowledged").touch()
+time.sleep(.3)
+""")
+    _executable(fake_bin / "tmux", f"#!{sys.executable}\n" + """
+import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+identity = "FixtureAgy|$1|1000|123"
+capture = Path(os.environ["FIXTURE_CAPTURE"])
+opened = capture.with_suffix(".menu")
+if args[0] == "display-message":
+    print(identity)
+elif args[0] == "capture-pane":
+    if opened.exists():
+        print("MCP Servers\\n✓ orrery-mail  Tools: send_message\\nKeyboard: ↑/↓ Navigate  enter Actions  esc Exit")
+    else:
+        print("? for shortcuts   Gemini Fixture · low")
+elif args[0] == "submit-input":
+    content = Path(args[2]).read_text()
+    if content == "/mcp":
+        opened.touch()
+    else:
+        assert not opened.exists()
+        capture.with_suffix(".trigger").write_text(content)
+elif args[0] == "send-keys":
+    assert args[-1] == "Escape"
+    opened.unlink()
+elif args[0] == "new-session":
+    workdir = args[args.index("-c") + 1]
+    runner = args.index("/bin/bash")
+    assert args[runner-2:runner] == ["-e", "AGENTSTACK_GEMINI_INTERACTIVE=1"]
+    env = {**os.environ, "TMUX_PANE": "%1"}
+    env.pop("AGENTSTACK_DSH_NODE", None)
+    result = subprocess.run(args[runner:], cwd=workdir, env=env)
+    assert result.returncode == 0
+    status = Path(os.environ["AGENTSTACK_RUNTIME_DIR"]) / "child-agents/FixtureAgy.agy-status.json"
+    status.write_text(json.dumps({"tmux": identity, "activity": "wait"}))
+    status.chmod(0o600)
+else:
+    sys.exit(1)
+""")
+    consumer = home / "bin/lib/runtime_tmux_consumer.py"
+    consumer.parent.mkdir(exist_ok=True)
+    shutil.copy2(fake_bin / "tmux", consumer)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    token = tmp_path / "handoff.token"
+    token.write_text("synthetic-token")
+    token.chmod(0o600)
+    binding = pathlib.Path(str(token) + ".binding.json")
+    binding.write_text(json.dumps({"agent_id":72, "agent_name":"FixtureAgy",
+                                   "project_key":"/fixture", "program":"antigravity"}))
+    binding.chmod(0o600)
+    task = tmp_path / "task.txt"
+    task.write_text("One canonical task.")
+    result = _REAL_RUN(
+        ["/bin/bash", str(ADAPTER), "--pre-registered", "FixtureAgy", "--child-token-file", str(token),
+         *(["--no-worktree"] if delegated else ["--standalone"]),
+         *(["--worktree"] if isolation else []), "--model", "gemini-fixture",
+         "preview", str(selected)],
+        env={**os.environ, "HOME":str(tmp_path), "PATH":f"{fake_bin}:{os.environ['PATH']}",
+             "PARENT_AGENT":"FixtureParent" if delegated else "Unrelated",
+             "AGENTSTACK_GEMINI_RESOURCES":"notes/fake.md" if delegated else "",
+             "AGENTSTACK_HOME":str(home), "AGENTSTACK_HOOKS_DIR":str(hooks),
+             "AGENTSTACK_LABEL_PREFIX":"org.agentstack.test.gemini-adapter",
+             "AGENTSTACK_PYTHON":sys.executable, "AGENTSTACK_RUNTIME_DIR":str(runtime),
+             "AGENTSTACK_DSH_NODE":str(tmp_path / "local node/bin/node"),
+             "AGENTSTACK_WORKTREE_ROOT":str(tmp_path / "worktrees"), "AGENTSTACK_PROJECT_KEY":"/fixture",
+             "AGENTSTACK_GEMINI_TASK_FILE":str(task), "FIXTURE_CAPTURE":str(capture)},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    observed = json.loads(capture.read_text())
+    launched_folder = tmp_path / "worktrees/FixtureAgy" if isolation else selected
+    assert observed["cwd"] == str(launched_folder)
+    assert observed["parent"] == ("FixtureParent" if delegated else None)
+    assert observed["node"] == str(tmp_path / "local node/bin/node")
+    assert "-i" not in observed["args"]
+    delivered = capture.with_suffix(".task").read_text()
+    assert delivered.count("One canonical task.") == 1
+    if delegated:
+        assert "a delegated Antigravity child of FixtureParent" in delivered
+        assert str(selected / "notes/fake.md") in delivered
+        assert "--sandbox" not in observed["args"]
+        assert (selected / ".agents/hooks.json").read_text() == "{}"
+        assert not (selected / ".agents/mcp_config.json").exists()
+        reservation = pathlib.Path(str(capture) + ".reserve").read_text().splitlines()
+        assert reservation[0] == "reserve"
+        assert reservation[reservation.index("--worktree") + 1] == str(selected)
+        assert not (tmp_path / "worktrees").exists()
+    else:
+        assert "independent Antigravity agent" in delivered
+        assert not any((directory / ".agents").exists() for directory in (selected, launched_folder))
+    assert not list((runtime / "child-agents").glob("*.agy-config"))
+    assert not token.exists() and not binding.exists() and not task.exists()
+
+
+@pytest.mark.parametrize("effort", ["medium", "xhigh"])
+def test_adapter_rejects_absolute_resource_before_worktree(tmp_path, effort):
+    run = _adapter_run(tmp_path, "src/**,/etc/**", effort=effort)
     _stdout, stderr = run.proc.communicate(timeout=30)
     assert run.proc.returncode == 2, stderr
     assert "unsafe resource declaration: /etc/**" in stderr
@@ -1502,6 +2013,48 @@ def test_gemini_selected_effort_reaches_registration_and_launcher(gemini_env, se
     assert kwargs["env"]["AGENTSTACK_GEMINI_EFFORT"] == effort
 
 
+@pytest.mark.parametrize("selected,effort,resolved", [
+    ("claude-opus-5-5-high", "low", "claude-opus-5-5-low"),
+    ("claude-sonnet-5-5-low", "high", "claude-sonnet-5-5-high"),
+    ("gpt-oss-120b-medium", "medium", "gpt-oss-120b-medium"),
+])
+def test_cli_discovered_external_engine_launches_through_antigravity(
+        gemini_env, monkeypatch, selected, effort, resolved):
+    discovered = (
+        "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+        "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+        "gpt-oss-120b-medium",
+    )
+    monkeypatch.setattr(gemini_runtime, "_discover_models", lambda: discovered)
+    models, error = gemini_runtime._gemini_models(server)
+    assert not error
+    provider = gemini_runtime._catalog_item(models)
+    assert selected in provider["models"]
+    result = server.do_spawn(_gemini_payload(gemini_env, model=selected, effort=effort))
+    assert result["ok"] is True
+    assert result["provider"] == "gemini"
+    assert result["model"] == resolved
+    assert result["effort"] == effort
+    launches = gemini_env.launches.for_script(str(gemini_env.adapter))
+    assert len(launches) == 1
+    args, options = launches[0]
+    assert args[args.index("--model") + 1] == resolved
+    assert options["env"]["AGENTSTACK_GEMINI_MODEL"] == resolved
+
+
+def test_unlisted_external_engines_and_efforts_do_not_launch(gemini_env, monkeypatch):
+    monkeypatch.setattr(gemini_runtime, "_discover_models",
+                        lambda: ("gpt-oss-120b-medium",))
+    unlisted = server.do_spawn(_gemini_payload(
+        gemini_env, model="claude-opus-5-5-high", effort="high"))
+    assert unlisted["error"] == "model not allowed for provider gemini: claude-opus-5-5-high"
+    unsupported = server.do_spawn(_gemini_payload(
+        gemini_env, model="gpt-oss-120b-medium", effort="high"))
+    assert unsupported["error"] == (
+        "model not allowed for provider gemini at effort high: gpt-oss-120b-high")
+    assert not gemini_env.launches.launched
+
+
 def test_gemini_effort_resolution_cannot_bypass_model_allowlist(gemini_env, monkeypatch):
     monkeypatch.setenv("AGENTSTACK_GEMINI_MODELS", "gemini-3.8-flash-high")
     result = server.do_spawn(_gemini_payload(gemini_env, effort="low"))
@@ -1511,11 +2064,56 @@ def test_gemini_effort_resolution_cannot_bypass_model_allowlist(gemini_env, monk
     assert not gemini_env.launches.launched
 
 
+def test_gemini_xhigh_resolves_model_before_registration_and_adapter(gemini_env, monkeypatch):
+    high = "gemini-4-neon-high"
+    xhigh = "gemini-4-neon-xhigh"
+    monkeypatch.setenv("AGENTSTACK_GEMINI_MODELS", high)
+    payload = _gemini_payload(gemini_env, model=high, effort="xhigh")
+    assert server.do_spawn(payload) == {"ok": False, "error": (
+        f"model not allowed for provider gemini at effort xhigh: {xhigh}")}
+    assert not gemini_env.launches.mcp_calls
+    monkeypatch.setenv("AGENTSTACK_GEMINI_MODELS", f"{high},{xhigh}")
+    result = server.do_spawn(payload)
+    assert result["ok"] is True
+    assert (result["model"], result["effort"]) == (xhigh, "xhigh")
+    assert gemini_env.launches.registrations[result["child_name"]]["model"] == xhigh
+    [(args, kwargs)] = gemini_env.launches.launched
+    assert args[args.index("--model") + 1] == xhigh
+    assert kwargs["env"]["AGENTSTACK_GEMINI_MODEL"] == xhigh
+    assert kwargs["env"]["AGENTSTACK_GEMINI_EFFORT"] == "xhigh"
+
+
 def test_gemini_unqualified_custom_model_is_preserved(gemini_env, monkeypatch):
     monkeypatch.setenv("AGENTSTACK_GEMINI_MODELS", "custom-model")
     result = server.do_spawn(_gemini_payload(gemini_env, model="custom-model", effort="low"))
     assert result["ok"] is True
     assert result["model"] == "custom-model"
+
+
+def test_gemini_unsuffixed_model_rejects_xhigh_before_registration(gemini_env, monkeypatch):
+    # The catalog offers xhigh only for families with a -xhigh variant.
+    monkeypatch.setenv("AGENTSTACK_GEMINI_MODELS", "custom-model")
+    assert server.do_spawn(_gemini_payload(gemini_env, model="custom-model", effort="xhigh")) == {
+        "ok": False, "error": "effort not allowed for provider gemini: xhigh"}
+    assert not gemini_env.launches.mcp_calls
+    assert not gemini_env.launches.launched
+
+
+@pytest.mark.parametrize("model", [
+    "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-neon",
+])
+def test_gemini_orchestrator_launches_without_adjustable_effort(gemini_env, model):
+    assert gemini_runtime._catalog_item([model])["model_efforts"] == {model: []}
+    payload = _gemini_payload(gemini_env, model=model)
+    assert server.do_spawn({**payload, "effort":"high"}) == {
+        "ok": False, "error": f"effort is fixed for Gemini model: {model}"}
+    assert not gemini_env.launches.launched
+    payload.pop("effort")
+    launched = server.do_spawn(payload)
+    assert launched["ok"] and launched["model"] == model
+    [(argv, kwargs)] = gemini_env.launches.launched
+    assert argv[argv.index("--model") + 1] == model and "--effort" not in argv
+    assert kwargs["env"]["AGENTSTACK_GEMINI_EFFORT"] == ""
 
 
 def test_claude_configuration_error_and_missing_default_are_visible_and_block_launch():
@@ -1615,3 +2213,105 @@ def test_cockpit_payload_launch_uses_headless_policy(monkeypatch, gemini_env, he
     assert args[0] == str(gemini_env.claude_launcher)
     assert kwargs["env"]["AGENTSTACK_AUTO_OPEN_CHILD"] == ("0" if headless else "1")
     assert annotations == [("Sunny-Curie", "review", "", "release")]
+
+
+@pytest.mark.parametrize('selected', ['high', 'xhigh'])
+@pytest.mark.parametrize('effort', ['low', 'medium', 'high', 'xhigh'])
+def test_hydrogen_model_and_effort_match_in_preview_and_launch(gemini_env, monkeypatch, selected, effort):
+    def forbidden():
+        pytest.fail('explicit Hydrogen launch must not discover models')
+    monkeypatch.setattr(gemini_runtime, '_discover_models', forbidden)
+    payload = _gemini_payload(gemini_env, model=f'gemini-4-hydrogen-{selected}', effort=effort)
+    expected = f'gemini-4-hydrogen-{effort}'
+    preview = server.do_spawn({**payload, 'dry_run': True})
+    assert preview['ok'] is True, preview
+    assert preview['model'] == expected
+    assert preview['effort'] == effort
+    assert preview['argv'][preview['argv'].index('--model') + 1] == expected
+    assert preview['launcher_env']['AGENTSTACK_GEMINI_EFFORT'] == effort
+    assert not gemini_env.launches.mcp_calls
+    assert not gemini_env.launches.launched
+    result = server.do_spawn(payload)
+    assert result['ok'] is True, result
+    assert result['model'] == expected
+    registration = gemini_env.launches.registrations['Sunny-Curie']
+    assert registration['model'] == expected
+    argv, options = gemini_env.launches.for_script(str(gemini_env.adapter))[0]
+    assert argv[argv.index('--model') + 1] == expected
+    assert options['env']['AGENTSTACK_GEMINI_EFFORT'] == effort
+    assert options['env']['AGENTSTACK_GEMINI_MODEL'] == expected
+
+
+def test_hydrogen_xhigh_cannot_expand_explicit_allowlist(gemini_env, monkeypatch):
+    monkeypatch.setenv('AGENTSTACK_GEMINI_MODELS', 'gemini-4-hydrogen-high')
+    result = server.do_spawn(_gemini_payload(
+        gemini_env, model='gemini-4-hydrogen-high', effort='xhigh', dry_run=True))
+    assert result == {'ok': False, 'error':
+        'model not allowed for provider gemini at effort xhigh: gemini-4-hydrogen-xhigh'}
+    assert not gemini_env.launches.launched and not gemini_env.launches.mcp_calls
+
+
+def test_preregistered_adapter_accepts_hydrogen_xhigh(tmp_path):
+    run = _adapter_run(tmp_path, 'src/**', effort='xhigh', model='gemini-4-hydrogen-xhigh')
+    stdout, stderr = run.proc.communicate(timeout=60)
+    assert run.proc.returncode == 0, (stdout, stderr)
+    assert 'reserve' in _mail_calls(run)
+    runners = list(run.runtime.glob('*runner*'))
+    assert runners, list(run.runtime.iterdir())
+    assert any('--model gemini-4-hydrogen-xhigh --effort xhigh' in path.read_text()
+               for path in runners)
+
+    argv_log = tmp_path / 'cli-args.json'
+    _executable(run.fake_bin / 'agy', f"#!{sys.executable}\n" +
+        "import json,sys\nfrom pathlib import Path\n" +
+        f"Path({str(argv_log)!r}).write_text(json.dumps({{'argv':sys.argv[1:], 'input':sys.stdin.read()}}))\n" +
+        "print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'fixture completed','denied_actions':[]}}))\n")
+    _executable(run.home / 'bin' / 'agentstack-gemini-stream',
+                (ROOT / 'bin' / 'agentstack-gemini-stream').read_text())
+    execution = _REAL_RUN(['/bin/bash', str(runners[0])], env=run.env,
+                          capture_output=True, text=True, timeout=30)
+    assert execution.returncode == 0, (execution.stdout, execution.stderr)
+    received = json.loads(argv_log.read_text())
+    assert received['argv'][received['argv'].index('--model') + 1] == 'gemini-4-hydrogen-xhigh'
+    assert received['argv'][received['argv'].index('--effort') + 1] == 'xhigh'
+    assert 'full task' in json.loads(received['input'])['message']['content']
+    assert _mail_calls(run) == ['reserve', 'report', 'release', 'retire']
+    assert not runners[0].exists()
+    assert not (run.runtime / 'agent_token_Child').exists()
+
+
+
+def test_hydrogen_xhigh_ui_switch_does_not_leak_effort_to_argon_or_flash(monkeypatch):
+    # The catalog represents a CLI that is present, independent of the CI host.
+    monkeypatch.setattr(gemini_runtime, "_gemini_cli", lambda: "/fixture/bin/agy")
+    catalog = {'providers': [gemini_runtime._catalog_item([
+        *gemini_runtime._DEFAULT_MODELS, 'gemini-4-hydrogen-high',
+        'gemini-4-hydrogen-xhigh', 'gemini-4-argon-high'])]}
+    scenario = r"""
+SPM('spm-parent').value='Parent';SPM('spm-task').value='work';SPM('spm-dir').value='/repo';
+resetSpawnProviderCapabilities();
+renderSpawnProviders(normalizeSpawnProviders(CATALOG));
+SPM('spm-resources').value='src/**';SPM('spm-resources').oninput();
+selectSpawnModel('gemini-4-hydrogen-high');
+chooseEffort('xhigh');
+const hydrogen=state();
+selectSpawnModel('gemini-4-argon-high');
+const argon=state(),argonLevels=spawnModelEfforts(spmProviders[0]);
+selectSpawnModel('gemini-3.8-flash-high');
+const flash=state(),flashLevels=spawnModelEfforts(spmProviders[0]);
+process.stdout.write(JSON.stringify({hydrogen,argon,argonLevels,flash,flashLevels}));
+"""
+    script = (f'const CATALOG={json.dumps(catalog)};\n'
+              + _extract_ui_script(_rendered_index()) + '\n'
+              + _UI_HARNESS.split('const out={};', 1)[0] + scenario)
+    result = _REAL_RUN(['node', '-e', script], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    assert out['hydrogen']['payload']['model'] == 'gemini-4-hydrogen-high'
+    assert out['hydrogen']['payload']['effort'] == 'xhigh'
+    assert out['hydrogen']['launchDisabled'] is False
+    assert out['argonLevels'] == ['high']
+    assert out['flashLevels'] == ['low', 'medium', 'high']
+    for key in ('argon', 'flash'):
+        assert out[key]['effort'] == ''
+        assert out[key]['launchDisabled'] is True
