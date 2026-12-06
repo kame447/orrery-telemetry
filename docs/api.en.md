@@ -390,13 +390,15 @@ The optional `under` parameter sets the starting directory. It accepts an existi
 
 Legacy agent rows include these display fields in both the full roster and `scope=live`. Values without evidence are `null`. Read the existing `annot.role` for the role and `ctx_used` for context usage.
 
+For running Claude Code and Codex CLI, the roster and graph prefer an observation tied to the verified conversation and launch. Claude's status-line sample must match the current transcript version. Codex reads the latest valid `token_count` from the current launch and discards earlier counts after compaction or rollback. The pane remains the fallback when provider context is unavailable.
+
 | Field | Value | Source |
 |---|---|---|
 | `cwd` | Absolute path or `null` | The active tmux pane takes priority. Verified history and launch records provide fallbacks. |
 | `model_id` | Canonical ID or `null` | Claude Code uses the last assistant record from the bound transcript. Codex CLI uses the footer below the composer and resolves a display name only when it has one match in the local catalog. dsh and Hermes use their verified launch records. |
 | `effort` | String or `null` | Claude Code uses the last recorded turn or session effort. Codex CLI and dsh use the current footer when legible. Hermes does not report its current effort here. |
 | `harness_kind` | `claude`, `codex`, `dsh`, `hermes`, or `null` | Normalized CLI name from the registered `program`. |
-| `ctx_window_tokens` | Positive integer or `null` | Observed `ctx_window` converted to tokens at the precision of the reported count. |
+| `ctx_window_tokens` | Positive integer or `null` | The window size from the verified conversation when available. Otherwise, the observed `ctx_window` converted to tokens at the precision of the reported count. |
 | `computer_use` | `off`, `view`, `control`, or `null` | The current `orrery-screen` launch permission for a running Claude session, or a recorded screen selection or standard Cua Driver configuration for other screen tools. |
 | `browser_use` | Boolean or `null` | Recorded browser selection or an enabled Chrome MCP configuration. Conversation-only Claude sessions use the choice for that launch. |
 | `parent_state` | `child`, `top`, or `null` | Explicit tmux parent metadata, records tied to the launch, or a verified persistent profile. |
@@ -432,6 +434,37 @@ average is unavailable, `decode_avg_tps` is `null`.
   and skips quota rebroadcasts whose cumulative usage has not advanced.
   Both averages divide total output tokens by the total elapsed seconds of
   usable requests in the last 64 KiB of the log. Their `decode_active` is `false`.
+
+### Context rotation evidence (legacy, envelope version 1)
+
+`GET /api/agents?scope=live` accepts the optional `X-Orrery-Context-Rotation: 1` header on the legacy POSIX dashboard. It adds `context_rotation_evidence_version: 1` to the response. Without the exact opt-in header, the roster keeps its ordinary fields and observation path. The envelope advertises its own version; its introduction did not require a dashboard-wide API generation bump from 67. Consumers should check the envelope version rather than assume the dashboard-wide generation is 67. Fresh and global modes leave this envelope unavailable.
+
+A row carries `context_rotation_evidence` only when the dashboard can verify a live, managed temporary child, its current parent, Mail owner, process generation, and a local declaration of a safe checkpoint for unfinished work. Persistent agents, independent sessions, and parents with descendants are excluded. Busy, stopped, retired, stalled, compacting, approval and question states exclude a child. A waiting prompt by itself supplies no checkpoint or assignment evidence.
+
+| Fields | Meaning |
+| --- | --- |
+| `managed_ephemeral_child`, `has_children` | `true` and `false` respectively. A known descendant invalidates the declaration. |
+| `mail_instance_id`, `mail_agent_id` | Current Mail instance and the positive numeric registration ID in that instance. |
+| `assignment_id`, `assignment_state` | Operator-supplied stable ID and `unfinished`. |
+| `generation` | The current row's `session_action_revision`. |
+| `checkpoint_safe`, `checkpoint_at` | `true` and the declaration's Unix timestamp. The checkpoint expires after 15 seconds. A change to the native transcript or withdrawal of the receipt also invalidates it. |
+| `context` | `source` (`claude_statusline` or `codex_rollout`), `used_percent` equal to `ctx_used`, original Unix `observed_at`, bound `session_id`, and matching `generation`. Samples expire after 120 seconds. |
+| `git`, `reservation_paths` | Optional Git snapshot with `branch`, `head`, and `has_uncommitted_changes`, and absolute active reservation paths or patterns verified for the current Mail owner. An empty reservation list means there are none. Unverified fields are omitted. |
+
+Pane fallback can still populate the ordinary `ctx_used` field while the envelope is absent. Repeated polling preserves the original native observation time. An idle harness such as Codex CLI can keep returning the same last sample, so consumers that require two distinct observations can remain without a candidate.
+
+An operator records a checkpoint after confirming that the assignment is still needed, the child has no descendants, and there is no active work, pending question, approval, or unconfirmed external write. Use the current row's `session_action_revision`, `history_session_id`, and bound `transcript_path`. Get the Mail instance and agent ID from the instance roster or authorized Mail reads such as `health_check` and `whois` in project mode. Keep the same assignment ID for the same work.
+
+```bash
+python3 -m dashboard.context_rotation_evidence \
+  --runtime-dir "$TELEMETRY_RUNTIME_DIR" \
+  --mail-instance-id "$MAIL_INSTANCE_ID" --mail-agent-id "$MAIL_AGENT_ID" \
+  --generation "$SESSION_ACTION_REVISION" --session-id "$NATIVE_SESSION_ID" \
+  --assignment-id "$ASSIGNMENT_ID" --transcript "$NATIVE_TRANSCRIPT" \
+  --confirm-safe-unfinished-leaf
+```
+
+Run this from the checkout or installed package root. Use the physical absolute path of the existing runtime directory. The helper atomically records a mode-`0600` receipt in the owner-only `context-rotation-checkpoints` subdirectory of the runtime. Deleting that numeric-agent receipt withdraws the checkpoint. Pass `--workdir` with a trusted local Git working directory to include its Git snapshot. The Git flag covers worktree and index changes. Unsaved editor buffers require separate confirmation. The roster request only reads evidence.
 
 ### Instance-scope reads (legacy, API 62)
 

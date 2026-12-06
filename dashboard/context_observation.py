@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import functools
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,15 +27,38 @@ def _window_size(value):
     return value if type(value) is int and 0 < value <= 10**12 else None
 
 
-def _fields(used, size):
+def _fields(used, size, observed_at=None):
     result = {"ctx_used": used}
     if size is not None:
         result.update(ctx_window=str(size), ctx_window_tokens=size)
+    if observed_at is not None:
+        result["_context_observed_at"] = observed_at
     return result
 
 
 def _snapshot_path(runtime, sid):
     return Path(runtime) / "claude-context" / (sid + ".json")
+
+
+def _private_directory(path):
+    info = path.lstat()
+    return stat.S_ISDIR(info.st_mode) and (
+        os.name == "nt" or (info.st_uid == os.getuid() and not info.st_mode & 0o077))
+
+
+def _transcript_location(path):
+    # A configured HOME or sessions directory can itself be a symlink.
+    # Require the transcript at the selected location to be a regular file.
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def _transcript_version(path):
+    info = os.stat(path, follow_symlinks=False)
+    return _identity(info) if stat.S_ISREG(info.st_mode) else None
+
+
+def _path_digest(path):
+    return hashlib.sha256(os.fsencode(os.path.abspath(path))).hexdigest()
 
 
 def claude_used_percentage(window):
@@ -53,12 +77,17 @@ def observe_claude(runtime, payload):
     path = _snapshot_path(runtime, sid)
     temporary = None
     try:
-        if path.parent.is_symlink():
+        transcript = _transcript_location(transcript)
+        transcript_version = _transcript_version(transcript)
+        if transcript_version is None:
             return
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not _private_directory(path.parent):
+            return
         record = {
             "session_id": sid,
-            "transcript_path": os.path.realpath(transcript),
+            "transcript_digest": _path_digest(transcript),
+            "transcript_version": list(transcript_version),
             "observed_at": time.time(),
             "ctx_used": claude_used_percentage(window),
             "ctx_window_tokens": _window_size(window.get("context_window_size")),
@@ -92,7 +121,7 @@ def _open_regular(path):
         raise
 
 
-def claude_context(runtime, sid, transcript, created, *, now=None):
+def claude_context(runtime, sid, transcript, created, *, now=None, include_observed_at=False):
     """A sample is usable only for the same verified conversation and launch."""
     if not _session_id(sid) or not isinstance(transcript, str) or not os.path.isabs(transcript):
         return {}
@@ -100,7 +129,7 @@ def claude_context(runtime, sid, transcript, created, *, now=None):
         return {}
     path = _snapshot_path(runtime, sid)
     try:
-        if path.parent.is_symlink() or path.is_symlink():
+        if not _private_directory(path.parent) or path.is_symlink():
             return {}
         with _open_regular(path) as stream:
             metadata = os.fstat(stream.fileno())
@@ -111,7 +140,11 @@ def claude_context(runtime, sid, transcript, created, *, now=None):
             record = json.loads(stream.read(_SNAPSHOT_BYTES + 1))
         if not isinstance(record, dict) or record.get("session_id") != sid:
             return {}
-        if record.get("transcript_path") != os.path.realpath(transcript):
+        transcript = _transcript_location(transcript)
+        if record.get("transcript_digest") != _path_digest(transcript):
+            return {}
+        transcript_version = _transcript_version(transcript)
+        if transcript_version is None or record.get("transcript_version") != list(transcript_version):
             return {}
         observed = record.get("observed_at")
         if type(observed) not in (int, float) or not created <= observed <= (time.time() if now is None else now) + 1:
@@ -119,7 +152,8 @@ def claude_context(runtime, sid, transcript, created, *, now=None):
         used = record.get("ctx_used")
         if type(used) is not int or not 0 <= used <= 100:
             return {}
-        return _fields(used, _window_size(record.get("ctx_window_tokens")))
+        return _fields(used, _window_size(record.get("ctx_window_tokens")),
+                       observed if include_observed_at else None)
     except (OSError, ValueError, RecursionError):
         return {}
 
@@ -180,10 +214,11 @@ def _codex_tail(path, sid, identity):
             if not isinstance(entry, dict):
                 return None
             kind, payload = entry.get("type"), entry.get("payload")
-            # Do not publish an observation from before a compaction.
+            # Compaction and rollback invalidate previous context counts.
             if kind == "compacted" or (kind in ("event_msg", "response_item")
                                       and isinstance(payload, dict)
-                                      and payload.get("type") in ("context_compacted", "context_compaction", "compaction")):
+                                      and payload.get("type") in ("context_compacted", "context_compaction",
+                                                                  "compaction", "thread_rolled_back")):
                 return None
             if kind != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
                 continue
@@ -202,20 +237,22 @@ def _codex_tail(path, sid, identity):
     return None
 
 
-def codex_context(sid, transcript, created):
+def codex_context(sid, transcript, created, *, include_observed_at=False):
     """Read a bounded, verified rollout tail and ignore pre-launch samples."""
     if (not _session_id(sid) or not isinstance(transcript, str) or not os.path.isabs(transcript)
             or type(created) not in (int, float) or not 0 < created < 10**12):
         return {}
     try:
-        path = os.path.realpath(transcript)
-        metadata = os.stat(path)
-        if not stat.S_ISREG(metadata.st_mode):
+        path = _transcript_location(transcript)
+        identity = _transcript_version(path)
+        if identity is None:
             return {}
-        sample = _codex_tail(path, sid, _identity(metadata))
+        sample = _codex_tail(path, sid, identity)
+        if sample is None or _transcript_location(transcript) != path or _transcript_version(path) != identity:
+            return {}
     except (OSError, ValueError):
         return {}
-    if sample is None:
-        return {}
     observed, counts = sample
-    return _fields(*counts) if created <= observed <= time.time() + 1 else {}
+    if not created <= observed <= time.time() + 1:
+        return {}
+    return _fields(*counts, observed_at=observed if include_observed_at else None)
