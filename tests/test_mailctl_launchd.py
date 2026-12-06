@@ -581,7 +581,7 @@ def test_the_last_thing_before_the_spawn_is_the_launchd_check() -> None:
     pinned is that nothing observable happens between the check and the spawn.
     """
     source = MAILCTL.read_text()
-    spawn = source.index('nohup /bin/bash "$MAIL_RUNNER"')
+    spawn = source.index('nohup "$PYTHON_BIN" "$log_runner" "$LOGFILE" /bin/bash "$MAIL_RUNNER"')
     guard = source.rindex('case "$(launchd_state)" in', 0, spawn)
     between = source[source.index("esac", guard) + len("esac") : spawn]
     for probe in ("endpoint_port_open", "health_ok", "wait_for_health", "launchctl"):
