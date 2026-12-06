@@ -1184,6 +1184,7 @@ REQUIRED_RUNTIME_MODULES = {
     "scale_acceptance.py",
     "search_query.py",
     "service.py",
+    "commit_outbox.py",
     "storage.py",
     "tool_descriptions.py",
     "utils.py",
