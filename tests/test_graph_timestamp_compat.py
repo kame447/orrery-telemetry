@@ -362,3 +362,61 @@ def test_project_resolution_errors_survive_graph_http_wrapper(
     assert payload["nodes"] == payload["edges"] == payload["spawn"] == []
     assert payload["degraded"] is True
     assert payload["error"] == expected_error
+
+
+@pytest.mark.parametrize("storage", ["text", "integer", "mixed"])
+def test_compact_graph_matches_full_topology_without_activity_aggregation(monkeypatch, tmp_path, storage):
+    db = _make_db(tmp_path / "compact.sqlite3", storage, retired_at=True)
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO messages VALUES (3, 1, 1, 'bad-ts', 'normal')")
+        con.execute("INSERT INTO message_recipients VALUES (3, 2, 'cc')")
+    monkeypatch.setattr(graph_data, "DB_PATH", str(db))
+    monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
+    monkeypatch.setattr(graph_data, "_live_parents", lambda *_: {})
+    monkeypatch.setattr(graph_data, "_recorded_parents", lambda *_: {})
+    full = graph_data.build_graph()
+    statements = []
+    with sqlite3.connect(db) as con:
+        con.set_trace_callback(statements.append)
+        compact = graph_data.build_graph(connection=con, compact=True)
+    assert compact["spawn"] == full["spawn"]
+    assert compact["timestamp_diagnostics"] == full["timestamp_diagnostics"]
+    assert compact["degraded"] == full["degraded"]
+    assert {(e["source"], e["target"]) for e in compact["edges"]} == {
+        (e["source"], e["target"]) for e in full["edges"]
+    }
+    assert not any("normalized_messages" in q or "WITH pair AS" in q for q in statements)
+
+
+@pytest.mark.parametrize("storage", ["text", "integer", "mixed"])
+def test_lineage_only_omits_communication_query_and_keeps_inference(monkeypatch, tmp_path, storage):
+    db = _make_db(tmp_path / "lineage.sqlite3", storage, retired_at=True)
+    monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
+    monkeypatch.setattr(graph_data, "_live_parents", lambda *_: {})
+    # Parent is a confirmed standalone; Child has only the historical Mail.
+    monkeypatch.setattr(graph_data, "_recorded_parents", lambda *_: {"Parent": ""})
+    statements = []
+    with sqlite3.connect(db) as con:
+        full = graph_data.build_graph(connection=con)
+        con.set_trace_callback(statements.append)
+        lineage = graph_data.build_graph(connection=con, lineage_only=True)
+    assert lineage["spawn"] == full["spawn"]
+    assert lineage["timestamp_diagnostics"] == full["timestamp_diagnostics"]
+    assert lineage["edges"] == []
+    assert not any("endpoint_pairs" in q or "WITH pair AS" in q or "normalized_messages" in q
+                   for q in statements)
+    inbound = [q for q in statements if "WITH inbound" in q]
+    assert len(inbound) == 1 and "ra.name IN ('Child')" in inbound[0]
+
+
+def test_lineage_only_needs_no_inbound_query_when_all_parents_known(monkeypatch, tmp_path):
+    db = _make_db(tmp_path / "known.sqlite3", "mixed", retired_at=True)
+    monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
+    monkeypatch.setattr(graph_data, "_live_parents", lambda *_: {})
+    monkeypatch.setattr(graph_data, "_recorded_parents", lambda *_: {"Parent": "", "Child": "Parent"})
+    statements = []
+    with sqlite3.connect(db) as con:
+        con.set_trace_callback(statements.append)
+        lineage = graph_data.build_graph(connection=con, lineage_only=True)
+    assert lineage["spawn"] == [{"source": "Parent", "target": "Child", "type": "spawn"}]
+    assert not any("WITH inbound" in q or "endpoint_pairs" in q for q in statements)
