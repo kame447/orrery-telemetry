@@ -186,7 +186,7 @@ def test_dashboard_row_keeps_tmux_surface_and_adds_profile_interaction(
     monkeypatch.setattr(server, "VAULT", "")
     monkeypatch.setattr(server, "PERSISTENT_PROFILES_DIR", str(profiles))
     monkeypatch.setattr(server, "tmux_state", lambda: {})
-    monkeypatch.setattr(server, "agentmail_state", lambda: ({}, {}))
+    monkeypatch.setattr(server, "agentmail_state", lambda **_: ({}, {}))
     monkeypatch.setattr(server, "_codex_app_runtimes", lambda: {})
     monkeypatch.setattr(server, "_deliverables_index", lambda: {})
     monkeypatch.setattr(server, "_retired_names", lambda _key: set())
