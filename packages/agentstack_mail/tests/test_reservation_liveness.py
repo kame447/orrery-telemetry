@@ -1139,3 +1139,37 @@ def test_a_competitor_writing_the_same_microsecond_is_not_claimed_as_ours(
         "claimed a row another caller released with the same microsecond stamp"
     )
     assert records == [], "wrote archive records for a row it did not release"
+
+
+@pytest.mark.parametrize('selector', ['id', 'path', 'all'])
+def test_expired_legacy_lease_never_resurrected(tmp_path, monkeypatch, isolated_runtime, selector):
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    _no_archive(monkeypatch)
+    async def exercise():
+        project_id, reservation_id = await _seed(workspace, 'docs/held.md', idle_for=timedelta(hours=2))
+        expired = datetime.now(timezone.utc) - timedelta(seconds=60)
+        async with get_session() as session:
+            row = await session.get(FileReservation, reservation_id)
+            row.expires_ts = expired
+            other = Agent(project_id=project_id, name=OTHER_AGENT_NAME, program='test', model='test')
+            session.add(other)
+            await session.flush()
+            newer = FileReservation(project_id=project_id, agent_id=other.id, path_pattern='docs/held.md', expires_ts=datetime.now(timezone.utc)+timedelta(hours=1))
+            session.add(newer)
+            await session.commit()
+            await session.refresh(newer)
+            newer_id, newer_expiry = newer.id, newer.expires_ts
+        args = dict(project_key=str(workspace), agent_name=AGENT_NAME, extend_seconds=600)
+        if selector == 'id': args['file_reservation_ids'] = [reservation_id]
+        if selector == 'path': args['paths'] = ['docs/held.md']
+        async with Client(app.build_mcp_server()) as client:
+            result = await client.call_tool('renew_file_reservations', args, raise_on_error=False)
+            assert not result.is_error, result.content
+            assert (result.structured_content or {}).get('renewed') == 0
+        async with get_session() as session:
+            row = await session.get(FileReservation, reservation_id)
+            newer = await session.get(FileReservation, newer_id)
+            assert _as_utc(row.expires_ts) == expired
+            assert newer.expires_ts == newer_expiry
+    asyncio.run(exercise())

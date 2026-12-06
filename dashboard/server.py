@@ -1773,6 +1773,19 @@ def _mail_db_signature() -> tuple | None:
     return (DB_PATH, *parts)
 
 
+def _instruction_chunks(names, limit):
+    """Split requested names into IN() chunks below SQLite's bind limit.
+
+    ``None`` means every recipient, which needs no bound names. A limit too
+    small to chunk usefully falls back to the unfiltered indexed query; the
+    caller still filters the rows it returns.
+    """
+    if names is None or limit <= 1:
+        return ((),)
+    size = min(450, limit)
+    return tuple(names[start:start + size] for start in range(0, len(names), size))
+
+
 def agentmail_state(*, instruction_names=None) -> tuple[dict, dict]:
     """Return registrations and latest instructions for requested session names.
 
@@ -1803,43 +1816,48 @@ def agentmail_state(*, instruction_names=None) -> tuple[dict, dict]:
         # The roster only exposes instruction fields for observed tmux
         # sessions, not stopped Mail-only agents. Restrict the inner aggregate
         # as well as its output, so recipient indexes can narrow the scan.
-        # A large roster keeps a single query instead of an N+1 fallback.
-        params = names if names is not None and len(names) <= 900 else ()
-        recipient_join = (
-            "JOIN agents a2 ON a2.id = mr2.agent_id" if params else ""
-        )
-        recipient_where = (
-            "WHERE a2.name IN (" + ",".join("?" for _ in params) + ")" if params else ""
-        )
-        cur.execute(
-            f"""
-            SELECT a.name AS aname, m.subject, m.created_ts, m.importance,
-                   sn.name AS sender
-            FROM message_recipients mr
-            JOIN agents a   ON a.id  = mr.agent_id
-            JOIN messages m ON m.id  = mr.message_id
-            JOIN agents sn  ON sn.id = m.sender_id
-            JOIN (
-                SELECT mr2.agent_id, MAX(m2.created_ts) mc
-                FROM message_recipients mr2
-                JOIN messages m2 ON m2.id = mr2.message_id
-                {recipient_join}
-                {recipient_where}
-                GROUP BY mr2.agent_id
-            ) last ON last.agent_id = mr.agent_id AND last.mc = m.created_ts
-            """,
-            params,
-        )
+        # SQLite binds at most SQLITE_LIMIT_VARIABLE_NUMBER parameters, so split
+        # a large roster into bounded chunks instead of one oversized IN.
+        try:
+            limit = con.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        except (AttributeError, sqlite3.Error):
+            limit = 999
         requested = None if names is None else set(names)
-        for r in cur:
-            if requested is not None and r["aname"] not in requested:
-                continue
-            instr[r["aname"]] = {
-                "subject": r["subject"],
-                "sender": r["sender"],
-                "importance": r["importance"],
-                "ts": _iso_to_epoch(r["created_ts"]),
-            }
+        for params in _instruction_chunks(names, limit):
+            recipient_join = (
+                "JOIN agents a2 ON a2.id = mr2.agent_id" if params else ""
+            )
+            recipient_where = (
+                "WHERE a2.name IN (" + ",".join("?" for _ in params) + ")" if params else ""
+            )
+            cur.execute(
+                f"""
+                SELECT a.name AS aname, m.subject, m.created_ts, m.importance,
+                       sn.name AS sender
+                FROM message_recipients mr
+                JOIN agents a   ON a.id  = mr.agent_id
+                JOIN messages m ON m.id  = mr.message_id
+                JOIN agents sn  ON sn.id = m.sender_id
+                JOIN (
+                    SELECT mr2.agent_id, MAX(m2.created_ts) mc
+                    FROM message_recipients mr2
+                    JOIN messages m2 ON m2.id = mr2.message_id
+                    {recipient_join}
+                    {recipient_where}
+                    GROUP BY mr2.agent_id
+                ) last ON last.agent_id = mr.agent_id AND last.mc = m.created_ts
+                """,
+                params,
+            )
+            for r in cur:
+                if requested is not None and r["aname"] not in requested:
+                    continue
+                instr[r["aname"]] = {
+                    "subject": r["subject"],
+                    "sender": r["sender"],
+                    "importance": r["importance"],
+                    "ts": _iso_to_epoch(r["created_ts"]),
+                }
         if cache_key and _mail_db_signature() == signature:
             _INSTRUCTION_MEMO.clear()
             _INSTRUCTION_MEMO[cache_key] = {name: dict(value) for name, value in instr.items()}
