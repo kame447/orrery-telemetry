@@ -400,7 +400,7 @@ def test_http_legacy_mode_and_mode_mismatch(tmp_path):
 
 
 @pytest.mark.parametrize("api", [
-    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
+    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
 ])
 def test_supported_fresh_generations_still_require_fresh_contract(api):
     version = {**FRESH, "api": api}
@@ -410,7 +410,7 @@ def test_supported_fresh_generations_still_require_fresh_contract(api):
     assert data.scope["includes_unobserved"] is True
 
 
-@pytest.mark.parametrize("api", [67, 68])
+@pytest.mark.parametrize("api", [67, 68, 69])
 def test_legacy_snapshot_accepts_recent_generations(api):
     data = snapshot(FakeDashboard({**LEGACY, "api": api}, AGENTS_LEGACY), "legacy", project_key=PROJECT)
     assert data.scope["kind"] == "legacy_project"
@@ -426,7 +426,7 @@ def test_unknown_generations_are_rejected_before_roster_read(api, mode):
     assert backend.calls == ["/api/version"]
 
 
-@pytest.mark.parametrize("api", [38, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68])
+@pytest.mark.parametrize("api", [38, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68, 69])
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
 @pytest.mark.parametrize("tool", ["orrery_status", "orrery_list_agents", "orrery_get_agent"])
 def test_annotations_and_tasks_never_extend_public_projection(api, mode, tool):
@@ -463,7 +463,7 @@ def test_model_projection_prefers_complete_raw_identifier_to_display(raw):
     assert data.agents[0]['model']==raw
 
 
-@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68])
+@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68, 69])
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
 def test_supported_api_preserves_mode_and_scope_guards(api, mode):
     version, roster = deepcopy((LEGACY, AGENTS_LEGACY) if mode == "legacy" else (FRESH, AGENTS_FRESH))
