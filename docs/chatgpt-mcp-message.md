@@ -30,7 +30,9 @@ ChatGPT ─ Secure MCP Tunnel ─ orrery-chatgpt-mcp（127.0.0.1）
 | `orrery_message_commit` | 書き込み | `preview_id`・`idempotency_key`・`content_sha256` が揃ったときだけ 1 回送ります。Mail の受領記録（メッセージ ID、送信者、宛先、プロジェクト、スレッド、件名）が一致したときだけ accepted です |
 | `orrery_message_status` | 結果の照合 | 記録した結果（accepted / rejected / unknown）とMail上の既読・ACK。確かな受領記録が見つかるとローカル台帳も更新 |
 
-`orrery_status` の `capabilities.message_recipients` に許可された宛先名が出ます。
+`orrery_status` の `capabilities.message_recipients` は設定済みの宛先名です。実際の送信資格や現在の Mail ID との一致は preview/commit で確認されます。`message_recipient_profile` は設定なし・読取不能・scope 不足を区別し、`server_tool_names` と `scope_authorized_tool_names` はサーバーでのツール公開と接続資格を区別します。ChatGPT 側の表示ツールがサーバーの一覧と異なる場合は、接続側の再取得も必要です。
+
+従来 Mail の instance scope では、`orrery_list_agents` の `mail_instance_id` と `mail_agent_id` の組で `orrery_get_agent` を参照できます。未観測の稼働状態は unknown（null）です。これは読み取り対応であり、旧送信者プロファイルの自動移行ではありません。`instance_message_supported: false` の間は、instance 対応の認証済み送信契約は未実装です。
 
 `orrery_message_status` はメッセージを再送せず、相手の既読・ACKも変更しません。ただし結果不明だった記録を照合してローカル台帳を更新するため、MCPの `readOnlyHint` はfalseです。
 
