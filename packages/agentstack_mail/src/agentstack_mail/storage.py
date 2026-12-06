@@ -31,13 +31,14 @@ import stat
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Iterable, Sequence, TypeVar, cast
 
-from filelock import SoftFileLock, Timeout
+from filelock import FileLock, SoftFileLock, Timeout
 from git import Actor, Repo
 from git.index.fun import run_commit_hook
 from git.exc import GitCommandError
@@ -52,6 +53,7 @@ _IMAGE_PATTERN = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<path>[^)]+)\)")
 _SUBJECT_SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _ARCHIVE_GC_INTERVAL_SECONDS = 24 * 60 * 60
 _ARCHIVE_GC_MARKER_NAME = "agentstack-gc-auto.last"
+_ARCHIVE_GC_LOCK_NAME = "agentstack-gc-auto.guard"
 _GITPYTHON_INDEX_OPERATION_LOCK = threading.Lock()
 
 
@@ -135,12 +137,14 @@ class _CommitQueue:
         max_queue_size: int = 100,
     ) -> None:
         self._queue: asyncio.Queue[_CommitRequest] = asyncio.Queue(maxsize=max_queue_size)
+        # The same worker also handles overflow in FIFO order. The archive
+        # bytes are already on disk, so only commit requests wait here.
+        self._overflow: deque[_CommitRequest] = deque()
+        self._accepting = False
         self._max_batch_size = max_batch_size
         self._max_wait_ms = max_wait_ms
-        self._max_queue_size = max_queue_size
         self._task: asyncio.Task[None] | None = None
         self._stopped = False
-        self._lock = asyncio.Lock()
         self._enqueued = 0
         self._batched = 0
         self._commits = 0
@@ -157,6 +161,7 @@ class _CommitQueue:
             "commits": self._commits,
             "avg_batch_size": round(avg_batch, 2),
             "queue_size": self._queue.qsize(),
+            "overflow_size": len(self._overflow),
             "running": self._task is not None and not self._task.done(),
         }
 
@@ -165,19 +170,21 @@ class _CommitQueue:
         if self._task is not None:
             return
         self._stopped = False
+        self._accepting = True
         self._task = asyncio.create_task(self._process_loop())
 
     async def stop(self, timeout_seconds: float = 5.0) -> None:
         """Stop the queue processor, draining pending commits."""
         if self._task is None:
             return
+        self._accepting = False
         try:
             async with asyncio.timeout(timeout_seconds):
                 await self._queue.join()
         except TimeoutError:
             _logger.warning(
                 "commit_queue.drain_timeout",
-                extra={"queue_size": self._queue.qsize()},
+                extra={"queue_size": self._queue.qsize(), "overflow_size": len(self._overflow)},
             )
         finally:
             self._stopped = True
@@ -185,6 +192,15 @@ class _CommitQueue:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+            # A timed-out drain must not leave admitted synchronous callers
+            # waiting on futures that the cancelled worker can never resolve.
+            while not self._queue.empty():
+                request = self._queue.get_nowait()
+                request.future.set_exception(RuntimeError("archive commit queue stopped before commit"))
+                self._queue.task_done()
+            while self._overflow:
+                request = self._overflow.popleft()
+                request.future.set_exception(RuntimeError("archive commit queue stopped before commit"))
 
     async def enqueue(
         self,
@@ -207,11 +223,14 @@ class _CommitQueue:
                 instead of raised.
 
         Raises:
-            asyncio.QueueFull: If queue is at capacity
+            RuntimeError: If the commit queue is closing or unavailable.
             Exception: Any exception from the actual commit operation (wait=True only)
         """
         if not rel_paths:
             return
+
+        if not self._accepting or self._task is None or self._task.done():
+            raise RuntimeError("archive commit queue is not accepting requests")
 
         request = _CommitRequest(
             repo_root=repo_root,
@@ -219,57 +238,48 @@ class _CommitQueue:
             message=message,
             rel_paths=list(rel_paths),
         )
-        self._enqueued += 1
-
-        # If queue processor isn't running, fall back to direct commit
-        if self._task is None or self._task.done():
-            if wait:
-                await _commit_direct(repo_root, settings, message, rel_paths)
-            else:
-                _spawn_background_commit(repo_root, settings, message, rel_paths)
-            return
-
-        try:
+        if self._overflow or self._queue.full():
+            self._overflow.append(request)
+        else:
             self._queue.put_nowait(request)
-        except asyncio.QueueFull:
-            # Queue is full - fall back to direct commit
-            _logger.warning("commit_queue.full", extra={"queue_size": self._queue.qsize()})
-            if wait:
-                await _commit_direct(repo_root, settings, message, rel_paths)
-            else:
-                _spawn_background_commit(repo_root, settings, message, rel_paths)
-            return
+        self._enqueued += 1
 
         if wait:
             # Wait for the commit to complete
-            await request.future
+            try:
+                await asyncio.shield(request.future)
+            except asyncio.CancelledError:
+                # A cancelled caller does not cancel the pending audit write.
+                request.future.add_done_callback(_log_unawaited_commit_result)
+                raise
         else:
             # Consume the future so failures are logged, not "never retrieved"
             request.future.add_done_callback(_log_unawaited_commit_result)
+
+    def _refill_queue(self) -> None:
+        # Refill before yielding so Queue.join() also covers overflow.
+        while self._overflow and not self._queue.full():
+            self._queue.put_nowait(self._overflow.popleft())
 
     async def _process_loop(self) -> None:
         """Background loop that processes queued commits."""
         while not self._stopped:
             batch: list[_CommitRequest] = []
             try:
-                # Wait for first request with timeout
-                try:
-                    first = await asyncio.wait_for(
-                        self._queue.get(),
-                        timeout=self._max_wait_ms / 1000.0,
-                    )
-                except asyncio.TimeoutError:
-                    continue
+                # No periodic idle wakeup is necessary; stop() cancels this
+                # await after draining the queue.
+                first = await self._queue.get()
+                batch = [first]
+                self._refill_queue()
 
                 # Collect more requests if available (non-blocking)
-                batch = [first]
                 deadline = time.monotonic() + (self._max_wait_ms / 1000.0)
 
                 while len(batch) < self._max_batch_size and time.monotonic() < deadline:
                     try:
                         request = self._queue.get_nowait()
-                        if request.settings is not None:  # Skip sentinels
-                            batch.append(request)
+                        batch.append(request)
+                        self._refill_queue()
                     except asyncio.QueueEmpty:
                         # Brief wait to allow more requests to arrive
                         await asyncio.sleep(0.005)
@@ -278,7 +288,15 @@ class _CommitQueue:
                 # Process the batch
                 await self._process_batch(batch)
 
+            except asyncio.CancelledError:
+                for request in batch:
+                    if not request.future.done():
+                        request.future.set_exception(RuntimeError("archive commit interrupted during shutdown"))
+                raise
             except Exception as e:
+                for request in batch:
+                    if not request.future.done():
+                        request.future.set_exception(e)
                 _logger.exception("commit_queue.error", extra={"error": str(e)})
                 await asyncio.sleep(0.1)  # Back off on errors
             finally:
@@ -420,10 +438,11 @@ async def shutdown_commit_queue(timeout_seconds: float = 5.0) -> None:
 
     global _COMMIT_QUEUE, _COMMIT_QUEUE_LOCK
     queue = _COMMIT_QUEUE
-    _COMMIT_QUEUE = None
-    _COMMIT_QUEUE_LOCK = None
     if queue is not None:
         await queue.stop(timeout_seconds=timeout_seconds)
+        if _COMMIT_QUEUE is queue:
+            _COMMIT_QUEUE = None
+    _COMMIT_QUEUE_LOCK = None
 
     tasks = list(_BACKGROUND_COMMIT_TASKS)
     if not tasks:
@@ -995,9 +1014,12 @@ class AsyncFileLock:
         if not is_stale:
             return False
 
-        # Clean up stale lock
-        with contextlib.suppress(Exception):
+        # Do not claim success or discard owner metadata if the lock could
+        # not be removed (for example, a Windows sharing violation).
+        try:
             self._path.unlink(missing_ok=True)
+        except OSError:
+            return False
         with contextlib.suppress(Exception):
             self._metadata_path.unlink(missing_ok=True)
         return True
@@ -1236,6 +1258,38 @@ async def ensure_archive(settings: Settings, slug: str) -> ProjectArchive:
     )
 
 
+def _archive_gc_lock(root: Path) -> FileLock:
+    # A kernel-backed lock is not subject to the age-based cleanup of Mail's
+    # audit locks. Keep it under .git, outside the audit history.
+    return FileLock(str(root / ".git" / _ARCHIVE_GC_LOCK_NAME))
+
+
+def _disable_archive_auto_maintenance(root: Path, repo: Repo) -> None:
+    """Suppress implicit maintenance only in this managed Git archive."""
+
+    # Address the archive config explicitly, not the user's global config or
+    # a repository selected by an inherited Git environment variable.
+    config_path = str(Path(repo.git_dir) / "config")
+
+    def disabled() -> bool:
+        try:
+            values = repo.git.config("--file", config_path, "--get-all", "maintenance.auto")
+        except GitCommandError as exc:
+            if exc.status == 1:  # No such setting.
+                return False
+            raise
+        return values.splitlines() == ["false"]
+
+    try:
+        if not disabled():
+            repo.git.config("--file", config_path, "--replace-all", "maintenance.auto", "false")
+    except Exception as exc:
+        # Git's config lock is sufficient. A failed setting must not make
+        # Mail unavailable; native commits also override it per command.
+        _logger.warning("archive.maintenance_config_failed",
+                        extra={"path": str(root), "error": str(exc)})
+
+
 async def _ensure_repo(root: Path, settings: Settings) -> Repo:
     """Get or create a Repo for the given root, with caching to prevent file handle leaks.
 
@@ -1304,6 +1358,9 @@ async def _ensure_repo(root: Path, settings: Settings) -> Repo:
                             repo.close()
                         raise
 
+            # Configure both new and existing archives before caching the
+            # repository or allowing its first native commit.
+            await _to_thread(_disable_archive_auto_maintenance, root, repo)
             _REPO_CACHE.put(cache_key, repo)
 
         # Initialize archive contents outside the cache lock.
@@ -1315,10 +1372,7 @@ async def _ensure_repo(root: Path, settings: Settings) -> Repo:
             # A brand-new repository cannot benefit from gc. Seed the rate-limit
             # marker so an immediate restart does not mutate Git internals just
             # to confirm that its object count is still below the auto threshold.
-            await _write_text(
-                root / ".git" / _ARCHIVE_GC_MARKER_NAME,
-                datetime.now(timezone.utc).isoformat() + "\n",
-            )
+            await _to_thread(_seed_archive_gc_marker, root)
         return repo
 
 
@@ -2066,7 +2120,7 @@ async def _commit_direct(
                         ):
                             # One-command override; do not change repo/user config
                             # or run the hooks above a second time.
-                            target_repo.git(c="core.hooksPath=/dev/null")
+                            target_repo.git(c=["core.hooksPath=/dev/null", "maintenance.auto=false"])
                             _native_archive_git(
                                 target_repo, "commit", "--quiet", "--allow-empty",
                                 "--allow-empty-message", "--cleanup=verbatim",
@@ -2091,7 +2145,14 @@ async def _commit_direct(
             # +2 to allow: normal retries + 1 potential EMFILE recovery + 1 last resort after stale lock clean
             for attempt in range(max(2, max_index_lock_retries + 2)):
                 try:
-                    await _to_thread(_perform_commit, attempt_repo)
+                    commit_task = asyncio.create_task(_to_thread(_perform_commit, attempt_repo))
+                    try:
+                        await asyncio.shield(commit_task)
+                    except asyncio.CancelledError:
+                        # Cancelling to_thread does not stop its native Git work.
+                        # Keep the archive lock and Repo alive until it finishes.
+                        await asyncio.gather(commit_task, return_exceptions=True)
+                        raise
                     break
                 except OSError as exc:
                     # Handle EMFILE (too many open files)
@@ -2274,34 +2335,118 @@ def _archive_gc_due(root: Path, *, now: float | None = None) -> bool:
     return current - last_check >= _ARCHIVE_GC_INTERVAL_SECONDS
 
 
-async def _run_archive_gc_auto(root: Path) -> None:
-    """Run Git's threshold-gated gc synchronously and record the successful check."""
+def _run_archive_gc_auto(root: Path) -> None:
+    """Run Git's threshold-gated gc synchronously, without detaching."""
 
-    def _run() -> None:
-        git_root = _windows_git_path(root)
-        repo = Repo(str(git_root))
-        try:
-            # --auto delegates the expensive-run decision to Git's object-count
-            # thresholds. The config form works on older macOS Git versions
-            # that do not expose gc's newer --no-detach command-line flag.
-            repo.git.execute(
-                [
-                    "git",
-                    "-C",
-                    str(git_root),
-                    "-c",
-                    "gc.autoDetach=false",
-                    "gc",
-                    "--auto",
-                    "--quiet",
-                ]
-            )
-        finally:
-            repo.close()
+    git_root = _windows_git_path(root)
+    with Repo(str(git_root)) as repo:
+        # --auto delegates the expensive-run decision to Git's object-count
+        # thresholds. The config form works on older macOS Git versions
+        # that do not expose gc's newer --no-detach command-line flag.
+        repo.git.execute(
+            [
+                "git",
+                "-C",
+                str(git_root),
+                "-c",
+                "gc.autoDetach=false",
+                "gc",
+                "--auto",
+                "--quiet",
+            ]
+        )
 
-    await _to_thread(_run)
+
+def _record_archive_gc_check(root: Path) -> None:
     marker = root / ".git" / _ARCHIVE_GC_MARKER_NAME
-    await _write_text(marker, datetime.now(timezone.utc).isoformat() + "\n")
+    marker.write_text(datetime.now(timezone.utc).isoformat() + "\n", encoding="utf-8")
+
+
+def _seed_archive_gc_marker(root: Path) -> None:
+    try:
+        with _archive_gc_lock(root).acquire(timeout=0):
+            if not (root / ".git" / _ARCHIVE_GC_MARKER_NAME).exists():
+                _record_archive_gc_check(root)
+    except Timeout:
+        # An actual startup GC check is already in progress. Let it record
+        # success itself rather than seeding its marker during execution.
+        pass
+
+
+def _check_archive_gc(root: Path) -> dict[str, Any]:
+    """Check, run and record GC under one archive-wide process lock."""
+
+    summary: dict[str, Any] = {"gc_due": False, "gc_checked": False, "gc_error": None}
+    try:
+        # Avoid creating/touching a guard file on a normal, not-due startup.
+        summary["gc_due"] = _archive_gc_due(root)
+        if not summary["gc_due"]:
+            return summary
+        with _archive_gc_lock(root).acquire(timeout=0):
+            # The marker may have changed after the fast-path check.
+            summary["gc_due"] = _archive_gc_due(root)
+            if summary["gc_due"]:
+                _run_archive_gc_auto(root)
+                _record_archive_gc_check(root)
+                summary["gc_checked"] = True
+    except Timeout:
+        # Another process is performing the check. Do not wait for its GC or
+        # start a second one; it owns the success marker.
+        pass
+    except Exception as exc:
+        summary["gc_error"] = str(exc)
+    return summary
+
+
+def _heal_archive_lock_files(root: Path, summary: dict[str, Any], *, include_git: bool) -> None:
+    for lock_path_item in sorted(root.rglob("*.lock"), key=str):
+        # rglob returns Path objects at runtime; cast for type checker
+        lock_path = cast(Path, lock_path_item)
+        if not include_git and lock_path.is_relative_to(root / ".git"):
+            continue
+        summary["locks_scanned"] += 1
+        try:
+            lock = AsyncFileLock(lock_path, timeout_seconds=0.0, stale_timeout_seconds=0.0)
+            removed = lock._cleanup_if_stale()
+            if removed:
+                summary["locks_removed"].append(str(lock_path))
+        except FileNotFoundError:
+            continue
+
+    for metadata_path_item in sorted(root.rglob("*.lock.owner.json"), key=str):
+        # rglob returns Path objects at runtime; cast for type checker
+        metadata_path = cast(Path, metadata_path_item)
+        if not include_git and metadata_path.is_relative_to(root / ".git"):
+            continue
+        name = metadata_path.name
+        if not name.endswith(".owner.json"):
+            continue
+        lock_candidate = metadata_path.parent / name[: -len(".owner.json")]
+        if lock_candidate.exists():
+            continue
+        try:
+            metadata_path.unlink()
+            summary["metadata_removed"].append(str(metadata_path))
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            continue
+
+def _heal_archive_lock_files_guarded(root: Path, summary: dict[str, Any]) -> None:
+    # Preserve startup repair of crash-left Git locks, but never remove
+    # them while another process holds the archive GC guard. Keep the guard
+    # and cleanup in the same worker so cancellation cannot release it early.
+    if (root / ".git").is_dir():
+        try:
+            with _archive_gc_lock(root).acquire(timeout=0):
+                _heal_archive_lock_files(root, summary, include_git=True)
+                return
+        except Timeout:
+            pass
+        except OSError as exc:
+            _logger.warning("archive.gc_guard_unavailable",
+                            extra={"path": str(root), "error": str(exc)})
+    _heal_archive_lock_files(root, summary, include_git=False)
 
 
 async def heal_archive_locks(settings: Settings) -> dict[str, Any]:
@@ -2324,37 +2469,22 @@ async def heal_archive_locks(settings: Settings) -> dict[str, Any]:
     if not root.exists():
         return summary
 
-    for lock_path_item in sorted(root.rglob("*.lock"), key=str):
-        # rglob returns Path objects at runtime; cast for type checker
-        lock_path = cast(Path, lock_path_item)
-        summary["locks_scanned"] += 1
-        try:
-            lock = AsyncFileLock(lock_path, timeout_seconds=0.0, stale_timeout_seconds=0.0)
-            removed = await _to_thread(lock._cleanup_if_stale)
-            if removed:
-                summary["locks_removed"].append(str(lock_path))
-        except FileNotFoundError:
-            continue
-
-    for metadata_path_item in sorted(root.rglob("*.lock.owner.json"), key=str):
-        # rglob returns Path objects at runtime; cast for type checker
-        metadata_path = cast(Path, metadata_path_item)
-        name = metadata_path.name
-        if not name.endswith(".owner.json"):
-            continue
-        lock_candidate = metadata_path.parent / name[: -len(".owner.json")]
-        if lock_candidate.exists():
-            continue
-        try:
-            await _to_thread(metadata_path.unlink)
-            summary["metadata_removed"].append(str(metadata_path))
-        except FileNotFoundError:
-            continue
-        except PermissionError:
-            continue
+    await _to_thread(_heal_archive_lock_files_guarded, root, summary)
 
     if not (root / ".git").is_dir():
         return summary
+
+    # Startup recovery can commit before the first ensure_archive() call.
+    # Configure the existing archive first, but continue if it is unavailable.
+    def configure_existing() -> None:
+        with Repo(str(_windows_git_path(root))) as repo:
+            _disable_archive_auto_maintenance(root, repo)
+
+    try:
+        await _to_thread(configure_existing)
+    except Exception as exc:
+        _logger.warning("archive.maintenance_config_failed",
+                        extra={"path": str(root), "error": str(exc)})
 
     try:
         recovered_paths = await _to_thread(_find_uncommitted_archive_paths, root)
@@ -2372,13 +2502,9 @@ async def heal_archive_locks(settings: Settings) -> dict[str, Any]:
     except Exception as exc:
         summary["recovery_error"] = str(exc)
 
-    summary["gc_due"] = _archive_gc_due(root)
-    if summary["gc_due"]:
-        try:
-            await _run_archive_gc_auto(root)
-            summary["gc_checked"] = True
-        except Exception as exc:
-            summary["gc_error"] = str(exc)
+    # Keep the OS lock, subprocess and marker in the same worker thread.
+    # Cancellation of the awaiting coroutine cannot release a running GC's lock.
+    summary.update(await _to_thread(_check_archive_gc, root))
 
     return summary
 
@@ -3290,6 +3416,8 @@ async def clear_notification_signal(
     settings: Settings,
     project_slug: str,
     agent_name: str,
+    *,
+    message_id: int | None = None,
 ) -> bool:
     """Clear notification signal for an agent (called when inbox is read).
 
@@ -3299,6 +3427,7 @@ async def clear_notification_signal(
         settings: Application settings
         project_slug: Project identifier
         agent_name: Target agent name
+        message_id: Clear just this acknowledged message's signal, including during the grace window.
 
     Returns:
         True if signal was cleared, False if file didn't exist or error
@@ -3327,15 +3456,16 @@ async def clear_notification_signal(
     def _clear_signal() -> bool:
         cleared = False
         # Remove legacy single-file signal if present.
-        if legacy_path.exists() and not _within_grace(legacy_path):
+        if message_id is None and legacy_path.exists() and not _within_grace(legacy_path):
             legacy_path.unlink()
             cleared = True
         # Remove all per-message signal files for this agent (the watcher
         # normally unlinks each on successful inject; this handles leftovers
         # such as messages whose recipient session was offline at signal time).
         if per_msg_dir.is_dir():
-            for p in per_msg_dir.glob("*.signal"):
-                if _within_grace(p):
+            candidates = per_msg_dir.glob("*.signal") if message_id is None else (per_msg_dir / f"{message_id}.signal",)
+            for p in candidates:
+                if message_id is None and _within_grace(p):
                     continue
                 try:
                     p.unlink()

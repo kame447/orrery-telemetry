@@ -1259,6 +1259,7 @@ def _watcher_shell(functions: str, *, deliver: bool) -> str:
     )
     return f"""set -euo pipefail
 STATE_FILE="$TEST_STATE_FILE"
+STATE_DIR="$(dirname "$STATE_FILE")"
 LEASE_DIR="$TEST_LEASE_DIR"
 RETRY_COOLDOWN=30
 HEADLESS_REPLY_TIMEOUT=300
@@ -1280,15 +1281,23 @@ run_to() {{
     fi
     printf '%s\n' "$*" >> "$FAKE_COMMAND_LOG"
     case "$2" in
-        has-session)
-            if [[ "${{FAIL_HAS_SESSION:-0}}" == "1" ]]; then
+        list-sessions)
+            if [[ "${{FAIL_SESSION_LOOKUP:-0}}" == "1" ]]; then
                 return 1
             fi
+            printf '%s\n' "$TEST_AGENT"
             return 0
             ;;
         capture-pane) printf 'Claude ❯\n'; return 0 ;;
-        load-buffer) printf 'load-buffer-content %s\n' "$(cat "$5")" >> "$FAKE_COMMAND_LOG"; return 0 ;;
-        paste-buffer|delete-buffer|send-keys) return 0 ;;
+        show-environment) return 0 ;;
+        display-message)
+            [[ "$*" == "tmux display-message -p -t =$TEST_AGENT #{{pane_id}}" ]] || return 98
+            printf '%%1\n'
+            ;;
+        submit-input)
+            [[ "$3" == '%1' && -s "$4" ]] || return 98
+            printf 'submitted %s %s\n' "$3" "$(cat "$4")" >> "$FAKE_COMMAND_LOG"
+            ;;
         *) return 98 ;;
     esac
 }}
@@ -1302,7 +1311,7 @@ def _run_watcher_state_machine(
     crash_point: str,
     *,
     command_log: Path | None = None,
-    fail_has_session: bool = False,
+    fail_session_lookup: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path, Path]:
     functions, _source = _instrumented_watcher_functions()
     agent = str(signal_payload["agent"])
@@ -1323,7 +1332,7 @@ def _run_watcher_state_machine(
         "TEST_LEASE_DIR": str(lease_dir),
         "FAKE_COMMAND_LOG": str(command_log),
         "CRASH_POINT": crash_point,
-        "FAIL_HAS_SESSION": "1" if fail_has_session else "0",
+        "FAIL_SESSION_LOOKUP": "1" if fail_session_lookup else "0",
     }
     completed = subprocess.run(
         ["/bin/bash", "-c", _watcher_shell(functions, deliver=True)],
@@ -1361,16 +1370,15 @@ def _state_should_attempt(
 
 
 def _assert_injection_commands(commands: list[str], *, expected_count: int) -> None:
-    injection_sequence = []
-    for command in commands:
-        if command.startswith("load-buffer-content "):
-            assert "D12 completion delivery" in command
-            injection_sequence.append("body")
-        elif command.startswith("tmux paste-buffer -p -d ") and command.endswith(" -t BlueLake"):
-            injection_sequence.append("prompt")
-        elif command.endswith("send-keys -t BlueLake C-m"):
-            injection_sequence.append("submit")
-    assert injection_sequence == ["body", "prompt", "submit"] * expected_count
+    attempts = [command for command in commands if command.startswith("tmux submit-input ")]
+    submitted = [command for command in commands if command.startswith("submitted ")]
+    assert len(attempts) == len(submitted) == expected_count
+    assert all(command.startswith("tmux submit-input %1 ") for command in attempts)
+    pattern = re.compile(
+        r"submitted %1 ORRERY Mail notification: message #[1-9][0-9]* from GreenCastle \[high\]: "
+        r"D12 completion delivery\. Please call fetch_inbox to read it \(pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default\)\."
+    )
+    assert all(pattern.fullmatch(command) for command in submitted)
 
 
 def test_d12_selected_parity_watcher_crash_windows_are_durable_and_hermetic(
@@ -1419,9 +1427,6 @@ def test_d12_selected_parity_watcher_crash_windows_are_durable_and_hermetic(
             .read_text(encoding="utf-8")
             .splitlines()
         )
-        assert [c for c in commands if " send-keys " in c][-1].endswith(
-            "send-keys -t BlueLake C-m"
-        )
         _assert_injection_commands(commands, expected_count=1)
 
         if crash_point == "after_external_injection":
@@ -1469,14 +1474,14 @@ def test_d12_selected_parity_watcher_failure_cooldown_retries_without_loss(
         case_root,
         signal_payload,
         "",
-        fail_has_session=True,
+        fail_session_lookup=True,
     )
     assert failed.returncode == 0, failed.stderr
     assert signal_path.exists()
     assert not lease_path.exists()
     state = json.loads(state_file.read_text(encoding="utf-8"))
     key = f"BlueLake:{signal_payload['message']['id']}"
-    assert state[key]["last_result"] == "session_not_found"
+    assert state[key]["last_result"] == "session_lookup_failed"
     assert _state_should_attempt(case_root, signal_payload).returncode == 1
 
     state[key]["last_attempt_epoch"] = 0
@@ -1545,10 +1550,15 @@ def test_d12_selected_parity_source_order_exposes_external_application_seam() ->
         < should_attempts[2] < worker
     )
     delivery = _extract_shell_function(source, "deliver_worker")
-    submit = delivery.index('tmux send-keys -t "$session_name" C-m')
+    args = delivery.index('submit_args=(submit-input "$pane_id" "$paste_file")')
+    submit = delivery.index('run_to "$timeout" tmux "${submit_args[@]}"', args)
+    cleanup = delivery.index('rm -f "$paste_file"', submit)
+    failure = delivery.index('if (( submit_rc != 0 )); then', cleanup)
     success = delivery.index(
-        'state_mark_result "$agent_name" "$msg_key" "success" "watcher"'
+        'state_mark_result "$agent_name" "$msg_key" "success" "watcher"', failure
     )
+    assert 'return 0' in delivery[failure:success]
+    assert 'rm -f "$signal_file"' not in delivery[failure:success]
     release = delivery.index('release_delivery_lease "$agent_name" "$msg_key"', success)
     unlink = delivery.index('rm -f "$signal_file"', release)
-    assert submit < success < release < unlink
+    assert args < submit < failure < success < release < unlink

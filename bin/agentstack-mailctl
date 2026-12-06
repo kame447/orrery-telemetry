@@ -17,7 +17,45 @@ _ags_mode_loader="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/global-clien
 if [[ -f "$_ags_mode_loader" ]]; then
   . "$_ags_mode_loader"
   if [[ "${AGENTSTACK_MAILCTL_SKIP_ENV:-0}" != 1 ]]; then
-    ags_client_bootstrap "$AGENTSTACK_HOME/env.sh" --system "$@" || exit $?
+    _ags_saved_mode=""
+    if [[ -f "$AGENTSTACK_HOME/hooks/project-context.sh" ]]; then
+      "${AGENTSTACK_PYTHON:-python3}" - "$AGENTSTACK_HOME/env.sh" "$AGENTSTACK_HOME/hooks/project-context.sh" <<'PY' || die FRESH_STARTUP_SETTINGS_UNAVAILABLE
+import os,stat,sys
+from pathlib import Path
+for raw in sys.argv[1:]:
+    p=Path(raw)
+    if not p.exists():continue
+    s=p.lstat()
+    if p.resolve()!=p or not stat.S_ISREG(s.st_mode) or s.st_uid!=os.getuid() or s.st_mode&0o022:
+        raise SystemExit(1)
+PY
+      . "$AGENTSTACK_HOME/hooks/project-context.sh"
+      _ags_saved_mode="$(agentstack_installed_env_value AGENTSTACK_RUNTIME_MODE "$AGENTSTACK_HOME/env.sh")"
+    fi
+    if [[ "${AGENTSTACK_RUNTIME_MODE:-$_ags_saved_mode}" == fresh ]]; then
+      [[ -f "$AGENTSTACK_HOME/hooks/project-context.sh" ]] || die FRESH_STARTUP_SETTINGS_UNAVAILABLE
+      [[ -z "$_ags_saved_mode" || "$_ags_saved_mode" == fresh ]] || die FRESH_CONTEXT_CONFLICT
+      [[ -z "${AGENTSTACK_CLIENT_CONFIG:-}" && -z "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}" ]] || die FRESH_CONTEXT_CONFLICT
+      "${AGENTSTACK_PYTHON:-python3}" - "$AGENTSTACK_HOME/env.sh" "$AGENTSTACK_HOME/hooks/project-context.sh" <<'PY' || die FRESH_STARTUP_SETTINGS_UNAVAILABLE
+import os,stat,sys
+from pathlib import Path
+for raw in sys.argv[1:]:
+    p=Path(raw);s=p.lstat()
+    if p.resolve()!=p or not stat.S_ISREG(s.st_mode) or s.st_uid!=os.getuid() or s.st_mode&0o022:
+        raise SystemExit(1)
+PY
+      # The reader quotes literal data; it never executes env.sh or a token.
+      for _ags_setting in AGENTSTACK_RUNTIME_MODE AGENTSTACK_FRESH_CLIENT_CONTEXT AGENTSTACK_FRESH_SERVER_CONFIG \
+          ORRERY_FRESH_MAIL_INSTANCE_ID AGENTSTACK_MCP_URL AGENTSTACK_MAIL_DIR AGENTSTACK_MAIL_ENV \
+          AGENTSTACK_MAIL_RUNNER AGENTSTACK_MAIL_RUNTIME_DIR AGENTSTACK_MAIL_DB AGENTSTACK_MAIL_PIDFILE \
+          AGENTSTACK_MAIL_LOG AGENTSTACK_MAIL_LAUNCHD_LABEL AGENTSTACK_PYTHON \
+          AGENTSTACK_MAIL_START_GRACE AGENTSTACK_MAIL_HEALTH_GRACE; do
+        _ags_assignment="$(agentstack_installed_env_value "$_ags_setting" "$AGENTSTACK_HOME/env.sh" --shell)" || die FRESH_STARTUP_SETTINGS_UNAVAILABLE
+        [[ -z "$_ags_assignment" ]] || eval "$_ags_assignment" || die FRESH_STARTUP_SETTINGS_UNAVAILABLE
+      done
+    else
+      ags_client_bootstrap "$AGENTSTACK_HOME/env.sh" --system "$@" || exit $?
+    fi
   fi
 else
   printf '%s\n' GLOBAL_ENTRY_UNAVAILABLE >&2
@@ -81,6 +119,18 @@ validate_config() {
     die "AGENTSTACK_MAIL_START_GRACE must be a whole number of seconds"
   [[ "$HEALTH_GRACE" =~ ^[0-9]+$ ]] || \
     die "AGENTSTACK_MAIL_HEALTH_GRACE must be a whole number of seconds"
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
+    "$PYTHON_BIN" - "${AGENTSTACK_FRESH_CLIENT_CONTEXT:-}" "${AGENTSTACK_FRESH_SERVER_CONFIG:-}" \
+      "${ORRERY_FRESH_MAIL_INSTANCE_ID:-}" "$MCP_URL" <<'PY' || die FRESH_SERVICE_CONFIG_MISMATCH
+import sys
+from agentstack_mail.fresh_client import startup_projection
+try:
+    value=startup_projection(sys.argv[1])
+    assert (value['server_config'],value['mail_instance_id'],value['endpoint'])==tuple(sys.argv[2:])
+except Exception:
+    raise SystemExit(1) from None
+PY
+  fi
 }
 
 # --- launchd-supervised installs -------------------------------------------
@@ -271,6 +321,48 @@ pid_is_managed_runner() {
   esac
 }
 
+pidfile_predates_process() {
+  "$PYTHON_BIN" - "$PIDFILE" "$1" "$MAIL_RUNNER" <<'PY'
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+if sys.platform != "linux":
+    raise SystemExit(1)
+
+pidfile, pid, runner = sys.argv[1:]
+try:
+    fd = os.open(pidfile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as record:
+        info = os.fstat(record.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise SystemExit(1)
+        if record.read(4096) != os.fsencode(f"{pid}\n{runner}\n"):
+            raise SystemExit(1)
+
+    proc = Path("/proc") / pid
+    command_line = (proc / "cmdline").read_bytes()
+    if not command_line or os.fsencode(runner) in command_line:
+        raise SystemExit(1)
+    # /proc/PID/stat field 22 is start time in clock ticks since boot.
+    # Only discard a record that pre-dates the current process, including a
+    # legacy two-line record from before reboot. ctime also catches a record
+    # newly written with a backdated mtime.
+    ticks = int((proc / "stat").read_bytes().rsplit(b")", 1)[1].split()[19])
+    started_since_boot = ticks * 10**9 // os.sysconf("SC_CLK_TCK")
+    now = time.time_ns()
+    uptime = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+except (AttributeError, IndexError, OSError, ValueError):
+    raise SystemExit(1)
+
+earliest_start = now - uptime + started_since_boot
+stale = 0 <= started_since_boot <= uptime and max(info.st_ctime_ns, info.st_mtime_ns) < earliest_start
+raise SystemExit(0 if stale else 1)
+PY
+}
+
 endpoint_port_open() {
   "$PYTHON_BIN" - "$MCP_URL" <<'PY'
 import socket
@@ -291,6 +383,11 @@ PY
 }
 
 health_ok() {
+  HEALTH_PROBE_FAILURE=""
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
+    "$PYTHON_BIN" -m agentstack_mail.fresh_client startup-health --context "$AGENTSTACK_FRESH_CLIENT_CONTEXT" >/dev/null
+    return $?
+  fi
   if [[ -f "${_ags_mode_loader:-}" ]]; then
     ags_client_select && _ags_health_rc=0 || _ags_health_rc=$?
     if [[ "$_ags_health_rc" == 0 ]]; then
@@ -299,11 +396,20 @@ health_ok() {
     fi
     [[ "$_ags_health_rc" == 125 ]] || return "$_ags_health_rc"
   fi
-  "$PYTHON_BIN" - "$MCP_URL" "$MAIL_DB" <<'PY'
+  local failure
+  failure="$("$PYTHON_BIN" - "$MCP_URL" "$MAIL_DB" <<'PY'
 import json
 import pathlib
+import socket
 import sys
+import urllib.error
 import urllib.request
+
+
+def fail(reason):
+    print(reason)
+    raise SystemExit(1)
+
 
 url, expected_db = sys.argv[1:]
 payload = json.dumps({
@@ -324,30 +430,49 @@ request = urllib.request.Request(
 try:
     with urllib.request.urlopen(request, timeout=1) as response:
         raw = response.read().decode("utf-8", errors="replace")
+except urllib.error.HTTPError as exc:
+    fail(f"HTTP {exc.code}")
+except urllib.error.URLError as exc:
+    fail("timeout" if isinstance(exc.reason, (TimeoutError, socket.timeout)) else "transport error")
+except (TimeoutError, socket.timeout):
+    fail("timeout")
 except Exception:
-    raise SystemExit(1)
+    fail("transport error")
 for line in raw.splitlines():
     if line.startswith("data:"):
         raw = line[5:].strip()
         break
 try:
-    result = json.loads(raw).get("result", {})
+    envelope = json.loads(raw)
+    result = envelope.get("result", {})
     health = result.get("structuredContent", result)
 except (AttributeError, json.JSONDecodeError):
-    raise SystemExit(1)
+    fail("invalid response")
 if not isinstance(health, dict) or health.get("status") != "ok":
-    raise SystemExit(1)
+    if "error" in envelope or result.get("isError") is True:
+        fail("MCP error")
+    fail("non-ok health")
 if expected_db:
     database_url = str(health.get("database_url", ""))
-    for prefix in ("sqlite+aiosqlite:///", "sqlite:///"):
-        if database_url.startswith(prefix):
-            actual = pathlib.Path(database_url[len(prefix):]).resolve()
-            break
-    else:
-        raise SystemExit(1)
-    if actual != pathlib.Path(expected_db).resolve():
-        raise SystemExit(1)
+    try:
+        for prefix in ("sqlite+aiosqlite:///", "sqlite:///"):
+            if database_url.startswith(prefix):
+                actual = pathlib.Path(database_url[len(prefix):]).resolve()
+                break
+        else:
+            fail("database mismatch")
+        if actual != pathlib.Path(expected_db).resolve():
+            fail("database mismatch")
+    except (OSError, RuntimeError, ValueError):
+        fail("database mismatch")
 PY
+  )" && return 0
+  case "$failure" in
+    timeout|"HTTP "[1-5][0-9][0-9]|"transport error"|"invalid response"|"MCP error"|"non-ok health"|"database mismatch")
+      HEALTH_PROBE_FAILURE="$failure"
+      ;;
+  esac
+  return 1
 }
 
 release_lock() {
@@ -521,9 +646,7 @@ start_service() {
   [[ -f "$MAIL_ENV" ]] || die "service env is missing: $MAIL_ENV"
   [[ -f "$MAIL_RUNNER" ]] || die "rendered service runner is missing: $MAIL_RUNNER"
   pid="$(read_pid)"
-  if pid_running "$pid"; then
-    pid_is_managed_runner "$pid" || \
-      die "pidfile points to a process other than the rendered runner (pid $pid)"
+  if pid_running "$pid" && pid_is_managed_runner "$pid"; then
     if ! health_ok; then
       # A start that ran out of grace leaves its runner alive on purpose, and
       # this is the start (the timer's or the operator's) that finds it. Do not
@@ -542,15 +665,21 @@ start_service() {
           die "managed runner pid $pid exited without answering health; inspect $LOGFILE"
           ;;
         *)
-          die "managed runner pid $pid is alive but health is failing (endpoint port open) after ${HEALTH_GRACE}s"
+          local port_state=closed
+          endpoint_port_open && port_state=open
+          die "managed runner pid $pid is alive but health is failing (endpoint port $port_state) after ${HEALTH_GRACE}s${HEALTH_PROBE_FAILURE:+ (last probe: $HEALTH_PROBE_FAILURE)}"
           ;;
       esac
     fi
     [[ "$SWEEP" == "1" ]] || say "ORRERY Mail already running (pid $pid, endpoint $MCP_URL)"
     return
+  elif pid_running "$pid"; then
+    pidfile_predates_process "$pid" || \
+      die "pidfile points to a process other than the rendered runner (pid $pid)"
+    say "discarding stale pidfile (PID $pid was reused)"
   fi
   if [[ -n "$pid" ]]; then
-    rm -f "$PIDFILE"
+    rm -f "$PIDFILE" || die "could not remove the stale pidfile: $PIDFILE"
   fi
   case "$(launchd_state)" in
     foreign)
@@ -695,7 +824,7 @@ status_service() {
       die "pidfile points to a foreign process (pid $pid)"
     if ! health_ok; then
       if endpoint_port_open; then
-        die "managed runner pid $pid is alive but health is failing (endpoint port open)"
+        die "managed runner pid $pid is alive but health is failing (endpoint port open)${HEALTH_PROBE_FAILURE:+ (last probe: $HEALTH_PROBE_FAILURE)}"
       fi
       die "managed runner pid $pid is alive but not listening yet (endpoint port closed); a start is in progress or stuck"
     fi

@@ -15,6 +15,14 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Protocol
 
 
+INBOX_CURSOR_MAX = 2**63 - 1
+INBOX_CURSOR_ERROR = f"since_id must be an integer between 0 and {INBOX_CURSOR_MAX}"
+
+
+def valid_inbox_cursor(value: int | None) -> bool:
+    return value is None or (type(value) is int and 0 <= value <= INBOX_CURSOR_MAX)
+
+
 class AgentMailError(RuntimeError):
     """Raised when the ORRERY Mail transport or response is invalid."""
 
@@ -208,7 +216,10 @@ class AgentMailClient:
         include_bodies: bool = False,
         since_ts: str | None = None,
         topic: str | None = None,
+        since_id: int | None = None,
     ) -> list[dict[str, Any]]:
+        if not valid_inbox_cursor(since_id):
+            raise AgentMailError(INBOX_CURSOR_ERROR)
         arguments: dict[str, Any] = {
             "project_key": project_key,
             "agent_name": agent_name,
@@ -219,6 +230,7 @@ class AgentMailClient:
         self._with_owner_token("fetch_inbox", arguments, registration_token)
         _put_optional(arguments, "since_ts", since_ts)
         _put_optional(arguments, "topic", topic)
+        _put_optional(arguments, "since_id", since_id)
         value = self._call_tool("fetch_inbox", arguments)
         if isinstance(value, dict) and set(value) == {"result"}:
             value = value["result"]
@@ -395,6 +407,16 @@ class AgentMailClient:
         if not isinstance(value, dict):
             raise AgentMailError(f"{tool_name} returned a non-object result")
         return dict(value)
+
+    def active_instance_id(self) -> str:
+        health = self._call_tool_object("health_check", {})
+        value = health.get("server_instance_id")
+        capabilities = health.get("capabilities")
+        if (health.get("status") != "ok" or health.get("scope_mode") != "instance"
+                or not isinstance(capabilities, dict) or capabilities.get("single_scope_v1") is not True
+                or not isinstance(value, str) or not value):
+            raise AgentMailError("ORRERY Mail is not in active instance scope")
+        return value
 
     def _call_tool(
         self, tool_name: str, arguments: Mapping[str, Any]

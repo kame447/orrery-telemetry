@@ -42,6 +42,7 @@ def stopped(request, tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_agent_program", lambda name: request.param)
     monkeypatch.setattr(server, "_has_session", lambda name: False)
     monkeypatch.setattr(server, "_child_session_live", lambda name, boot: False)
+    monkeypatch.setattr(server, "_persistent_profiles", lambda: {})
     monkeypatch.setattr(server, "_resume_capability", lambda *a, **k: "ready")
     registration = {k: state[k] for k in ["agent_id", "project_key", "program"]}
     transcript = project / f"{SID}.jsonl"
@@ -60,6 +61,10 @@ def stopped(request, tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_transcript_path", lambda name: str(transcript))
     monkeypatch.setattr(server, "_transcript_cwd", lambda path: str(project))
     monkeypatch.setattr(server, "_claude_conversation_reason", lambda name: (None, ""))
+    monkeypatch.setattr(server, "_claude_registration", lambda name: registration)
+    monkeypatch.setattr(server, "_claude_history_binding", lambda *a, **k: {
+        "history_binding": "bound", "history_session_id": SID, "transcript_path": str(transcript),
+        "history_receipt_ts": "2026-10-01T10:00:00"})
     monkeypatch.setattr(server, "_claude_resume_material", lambda name: (registration, "fixture-owner",
         child_resume.inspect_retained(runtime, NAME, **registration)))
     old = child_tools.normalize("mail-only", {"mcp": ["reader"]})
@@ -79,6 +84,274 @@ def stopped(request, tmp_path, monkeypatch):
     home.joinpath("auth-fixture").symlink_to(target)
     child_resume._atomic_bytes(directory / f"{NAME}.mcp.json", b"old-generated")
     return runtime, record, request.param, state
+
+
+def save_selection(record, provider, base, tools):
+    selection = child_tools.normalize(base, tools)
+    if provider == "codex":
+        child_tools.write_codex_record(str(record), selection)
+    else:
+        saved = json.loads(record.read_text())
+        chrome = selection["tools"].get("browser")
+        saved.update(selection, claude_chrome=chrome is not None, chrome_device=(chrome or {}).get("device", ""))
+        claude_chrome_policy._write(str(record), saved)
+
+
+def configure_fixture_browser(provider):
+    if provider == "codex":
+        config = Path(os.environ["CODEX_HOME"]) / "config.toml"
+        with config.open("a") as handle:
+            handle.write('[mcp_servers.chrome-devtools]\ncommand="/usr/bin/npx"\n'
+                         'args=["chrome-devtools-mcp@1.10.1"]\n[mcp_servers.unselected]\ncommand="/bin/true"\n')
+
+
+def test_permission_browser_on_keeps_mail_only_and_the_other_tools(stopped, monkeypatch):
+    runtime, record, provider, state = stopped
+    configure_fixture_browser(provider)
+    # Model the reviewed case: the child has an explicitly selected screen
+    # and a separate MCP and was launched with an isolated base.
+    screen = {"server": "orrery-screen", "access": "read"}
+    save_selection(record, provider, "mail-only", {"screen": screen, "mcp": ["reader"]})
+    calls = []
+
+    def resume(name, **options):
+        calls.append((name, options))
+        if provider == "codex":
+            current = child_resume.inspect_retained(runtime, name, agent_id=7,
+                project_key=state["project_key"], program=provider)
+            assert current["codex_mcp_profile"] == "orrery-only"
+        return {"ok": True, "action": "resumed"}
+
+    monkeypatch.setattr(server, "do_resume", resume)
+    result = server.do_jump(NAME, open_terminal=False, permission={"history_session_id": SID, "browser_use": True})
+    assert result["ok"] and result["tools_changed"], result
+    assert result["base"] == "mail-only"
+    assert result["tools"] == {"browser": {"device": ""}, "screen": screen, "mcp": ["reader"]}
+    assert calls == [(NAME, {"open_terminal": False, "expected_history_session_id": SID})]
+
+
+def test_permission_computer_view_preserves_browser_settings(stopped, monkeypatch):
+    _, record, provider, _ = stopped
+    configure_fixture_browser(provider)
+    browser = {"device": "fixture-browser" if provider == "claude" else ""}
+    save_selection(record, provider, "default", {"browser": browser, "mcp": ["reader"]})
+    monkeypatch.setattr(server, "do_resume", lambda *a, **k: {"ok": True, "action": "resumed"})
+    result = server.do_jump(NAME, permission={"history_session_id": SID, "computer_use": "view"})
+    assert result["ok"] and result["base"] == "default", result
+    assert result["tools"] == {"browser": browser, "mcp": ["reader"],
+                               "screen": {"server": "orrery-screen", "access": "read"}}
+
+
+def test_joint_permission_check_and_resume_change_both_in_one_launch(stopped, monkeypatch):
+    _, record, provider, _ = stopped
+    monkeypatch.setenv("AGENTSTACK_HOME", str(ROOT))
+    monkeypatch.setattr(server.shutil, "which", lambda executable: "/bin/true")
+    monkeypatch.setattr(server, "_codex_resume_child_home", lambda *a, **k: None)
+    monkeypatch.setattr(server, "ABS_CLAUDE", sys.executable)
+    monkeypatch.setattr(server, "HOOKS_DIR", str(ROOT / "hooks"))
+    monkeypatch.setattr(server, "_claude_resume_proxy_runner", lambda: sys.executable)
+    monkeypatch.setattr(server, "_mcp_tool_parameters", lambda tool: {"existing_agent_id"})
+    save_selection(record, provider, "mail-only", {"browser": {"device": ""}, "mcp": ["reader"]})
+    before = record.read_bytes()
+    calls = []
+
+    def resume(name, **options):
+        calls.append((name, options))
+        assert json.loads(record.read_text())["tools"] == tools
+        return {"ok": True, "action": "resumed"}
+
+    tools = {"browser_mode": "off", "mcp": ["reader"],
+             "screen": {"server": "orrery-screen", "access": "read"}}
+    def check_relay(selection, **_kwargs):
+        assert selection["tools"] == tools
+
+    monkeypatch.setattr(child_tools, "check_screen_relay", check_relay)
+    monkeypatch.setattr(server, "do_resume", resume)
+    permission = {"history_session_id": SID, "computer_use": "view", "browser_mode": "off"}
+    checked = server.do_jump(NAME, permission=permission, check_only=True)
+    assert checked.get("action") == "validated", checked
+    assert record.read_bytes() == before
+    assert not calls
+
+    result = server.do_jump(NAME, open_terminal=False, permission=permission, expected_start="stopped")
+    assert result["ok"] and result["tools_changed"] and result["tools"] == tools, result
+    assert calls == [(NAME, {"open_terminal": False, "expected_history_session_id": SID})]
+
+
+def test_restart_with_computer_off_reports_off_on_linux(stopped, monkeypatch):
+    _, record, provider, state = stopped
+    monkeypatch.setattr(child_tools.sys, "platform", "linux")
+    monkeypatch.setattr(server, "_card_codex_provenance", lambda *_: {"launch_origin": "child"})
+    save_selection(record, provider, "default", {
+        "screen": {"server": "orrery-screen", "access": "read"}, "mcp": ["reader"],
+    })
+    row = {"name": NAME, "program": provider, "category": "agent", "history_binding": "bound",
+           "history_session_id": SID, "transcript_path": f"{state['project_key']}/{SID}.jsonl"}
+    assert server._agent_card_fields(row, {}, {}, state, ())["computer_use"] == "view"
+
+    def resume(name, *, expected_history_session_id, **_):
+        assert (name, expected_history_session_id) == (NAME, SID)
+        if provider == "claude":
+            _, plan, error = server._claude_resume_tools(name, SID, state["project_key"], False)
+            assert not error and set(plan["servers"]) == {"reader"}
+            assert "orrery-screen" not in " ".join(plan["flags"])
+        else:
+            config = {"mcp_servers": {
+                "reader": {"command": "/bin/true"}, "orrery-screen": {"command": "/bin/false"},
+            }}
+            child_tools.codex_apply(config, child_tools.read_codex_record(str(record)))
+            assert config["mcp_servers"]["reader"]["enabled"] is True
+            assert config["mcp_servers"]["orrery-screen"]["enabled"] is False
+        return {"ok": True, "action": "resumed"}
+
+    monkeypatch.setattr(server, "do_resume", resume)
+    permission = {"history_session_id": SID, "computer_use": "off"}
+    assert server.do_jump(NAME, open_terminal=False, permission=permission)["action"] == "resumed"
+    row["running"] = True
+    row.update(server._agent_card_fields(row, {}, {}, state, ()))
+    assert row["computer_use"] == "off"
+    assert row["computer_use_source"] == "launch"
+    assert server.agent_card.permission_controls(row)["computer_use"]["value"] == "off"
+
+
+@pytest.mark.parametrize("mode", ["off", "temporary", "personal"])
+def test_permission_resumes_same_conversation_with_explicit_browser_mode(stopped, monkeypatch, mode):
+    _, record, provider, _ = stopped
+    monkeypatch.setattr(server.chrome_readiness, "personal_browser_reason", lambda **_: ("", False))
+    monkeypatch.setattr(child_tools.shutil, "which", lambda name: "/usr/bin/npx" if name == "npx" else None)
+    screen = {"server": "orrery-screen", "access": "read"}
+    old = {"screen": screen, "mcp": ["reader"], "browser_mode": "off" if mode == "personal" else "temporary"}
+    save_selection(record, provider, "mail-only", old)
+    calls = []
+
+    def resume(name, **options):
+        calls.append((name, options))
+        return {"ok": True, "action": "resumed"}
+
+    monkeypatch.setattr(server, "do_resume", resume)
+    permission = {"history_session_id": SID, "browser_mode": mode}
+    result = server.do_jump(NAME, permission=permission, open_terminal=False)
+    assert result["ok"] and result["tools_changed"], result
+    assert result["base"] == "mail-only"
+    assert result["tools"] == {**old, "browser_mode": mode}
+    assert calls == [(NAME, {"open_terminal": False, "expected_history_session_id": SID})]
+    saved = json.loads(record.read_text())
+    assert saved["tools"] == result["tools"]
+    if provider == "claude":
+        assert saved["claude_chrome"] is (mode == "personal")
+        assert saved.get("browser_disabled", False) is (mode == "off")
+
+
+@pytest.mark.parametrize("wsl", [False, True], ids=["mac", "wsl"])
+@pytest.mark.parametrize("browser_state", ["debugging", "approval", "reply_timeout"])
+def test_my_chrome_preflight_reports_debugging_before_a_codex_restart(stopped, monkeypatch, wsl, browser_state):
+    _, record, provider, _ = stopped
+    if provider != "codex":
+        pytest.skip("Claude's personal mode uses its own extension")
+    monkeypatch.setattr(sys, "platform", "linux" if wsl else "darwin")
+    monkeypatch.setattr(server, "_is_wsl", lambda: wsl)
+    monkeypatch.setattr(server.chrome_readiness, "_mac_state", lambda: browser_state)
+    monkeypatch.setattr(server.chrome_readiness, "_windows_state", lambda: browser_state)
+    monkeypatch.setattr(server, "_codex_resume_child_home", lambda *a, **k: None)
+    monkeypatch.setattr(child_tools, "_browser_mcp", lambda *a: (
+        "chrome-devtools", {"command": "/fixture/npx",
+                            "args": ["-y", "chrome-devtools-mcp@latest", "--autoConnect"]}))
+    monkeypatch.setattr(server.shutil, "which", lambda name: "/fixture/codex" if name == "codex" else None)
+    monkeypatch.setattr(server, "do_resume", lambda *a, **k: pytest.fail("must leave the tools in place"))
+    baseline = record.read_bytes()
+    request = {"history_session_id": SID, "browser_mode": "personal"}
+    result = server.do_jump(NAME, permission=request, check_only=True)
+    if browser_state == "approval":
+        assert result["ok"] and result["action"] == "validated", result
+        assert "Allow remote debugging?" in result["warning"]
+    else:
+        assert not result["ok"]
+        assert ("Windows" if wsl else "this Mac") in result["error"]
+        assert ("did not respond in time" if browser_state == "reply_timeout" else
+                "chrome://inspect/#remote-debugging") in result["error"]
+    assert record.read_bytes() == baseline
+
+
+def test_claude_explicit_browser_off_survives_a_computer_change(stopped, monkeypatch):
+    _, record, provider, _ = stopped
+    if provider != "claude":
+        pytest.skip("Claude Chrome can inherit through the default base")
+    save_selection(record, provider, "default", {"browser": {}, "mcp": ["reader"]})
+    monkeypatch.setattr(server, "do_resume", lambda *a, **k: {"ok": True, "action": "resumed"})
+    assert server.do_jump(NAME, permission={"history_session_id": SID, "browser_use": False})["ok"]
+    assert server.do_jump(NAME, permission={"history_session_id": SID, "computer_use": "view"})["ok"]
+    spec, plan, error = server._claude_resume_tools(NAME, SID, "/workspace", False)
+    assert not error and spec["base"] == "default" and spec["browser_disabled"] is True
+    assert "--no-chrome" in plan["flags"] and "browser" not in spec["tools"]
+
+
+@pytest.mark.parametrize("condition", ["live", "unknown", "stale", "raced", "unavailable", "browser_missing"])
+def test_permission_refuses_unverified_or_unavailable_resume(stopped, monkeypatch, condition):
+    runtime, record, provider, _ = stopped
+    before = record.read_bytes()
+    permission = {"history_session_id": SID, "computer_use": "off"}
+    if condition in {"live", "unknown"}:
+        monkeypatch.setattr(server, "_child_session_live", lambda *a: True if condition == "live" else None)
+    if condition == "stale":
+        permission["history_session_id"] = "11234567-1234-1234-1234-012345678901"
+    if condition == "raced":
+        probes = iter((False, True))
+        monkeypatch.setattr(server, "_child_session_live", lambda *a: next(probes))
+    if condition == "unavailable":
+        # Without the macOS managed default, Control still needs a named Cua Driver definition.
+        monkeypatch.setattr(child_tools.sys, "platform", "linux")
+        permission["computer_use"] = "control"
+    if condition == "browser_missing":
+        if provider != "codex":
+            pytest.skip("Only Codex requires a Chrome MCP definition")
+        permission = {"history_session_id": SID, "browser_use": True}
+    monkeypatch.setattr(server, "lookup_agent", lambda *a: pytest.fail("permission must not trust a husk category"))
+    monkeypatch.setattr(server, "do_resume", lambda *a, **k: pytest.fail("must not launch"))
+    result = server.do_jump(NAME, permission=permission)
+    assert not result["ok"] and result["error"]
+    assert record.read_bytes() == before
+    assert not child_resume._tools_journal(runtime / "child-agents" / f"{NAME}.json").exists()
+
+
+def test_permission_codex_resume_creates_a_session_before_trying_to_open_it(stopped, monkeypatch):
+    runtime, _, provider, _ = stopped
+    if provider != "codex":
+        pytest.skip("Codex uses a different launch path than Claude")
+    monkeypatch.setenv("AGENTSTACK_HOME", str(ROOT))
+    monkeypatch.setattr(server, "_codex_resume_child_home", lambda *a: (str(runtime), "orrery-only", False))
+    monkeypatch.setattr(server, "_rebuild_codex_child_home", lambda *a: None)
+    monkeypatch.setattr(server, "_codex_child_launch_flags", lambda *a, **k: "")
+    monkeypatch.setattr(server, "_open_terminal_tmux", lambda *a, **k: pytest.fail("must not attach to a replacement"))
+
+    def duplicate(args, *, title, open_terminal):
+        assert args[:8] == ["tmux", "new-session", "-d", "-P", "-F",
+                            "#{session_id}|#{session_created}|#{pid}", "-s", NAME]
+        assert open_terminal is False
+        return {"ok": False, "error": "duplicate session"}
+
+    monkeypatch.setattr(server, "_launch_resume_tmux", duplicate)
+    result = server.do_resume(NAME, expected_history_session_id=SID, open_terminal=True)
+    assert not result["ok"] and "duplicate session" in result["error"]
+
+
+def test_permission_rejects_whole_selection_and_invalid_patch_values(monkeypatch):
+    monkeypatch.setattr(server, "_child_resume_module", lambda: pytest.fail("must not acquire a lock"))
+    browser = {"history_session_id": SID, "browser_use": True}
+    for options in ({"permission": browser, "base": "mail-only"}, {"permission": browser, "tools": {}},
+                    {"permission": {**browser, "computer_use": "off"}},
+                    {"permission": {**browser, "browser_mode": "temporary"}},
+                    {"permission": {"history_session_id": SID, "computer_use": "view", "browser_mode": "on"}},
+                    {"permission": {"history_session_id": "../fixture", "browser_mode": "personal"}},
+                    {"permission": {"history_session_id": SID, "browser_mode": "on"}},
+                    {"permission": {"history_session_id": SID, "browser_use": 1}},
+                    {"permission": {"computer_use": "view"}},
+                    {"check_only": True},
+                    {"permission": browser, "check_only": "true"}):
+        assert not server.do_jump(NAME, **options)["ok"]
+
+
+def test_permission_request_accepts_bound_native_history_id():
+    assert server._valid_permission_request({"history_session_id": "native-session.2", "browser_mode": "temporary"})
 
 
 @pytest.mark.parametrize("selection", [{}, {"mcp": ["reader"]}])
@@ -255,6 +528,10 @@ def test_cli_uses_api_full_replacement_and_surfaces_failure(tmp_path):
     ({"session": NAME, "tools": {}}, {"tools": {}}),
     ({"session": NAME, "base": "mail-only", "tools": {"browser": True}, "open": False},
      {"base": "mail-only", "tools": {"browser": True}, "open_terminal": False}),
+    ({"session": NAME, "permission": {"history_session_id": SID, "browser_use": False}},
+     {"permission": {"history_session_id": SID, "browser_use": False}}),
+    ({"session": NAME, "check_only": True, "permission": {"history_session_id": SID, "browser_use": False}},
+     {"check_only": True, "permission": {"history_session_id": SID, "browser_use": False}}),
 ])
 def test_http_forwards_only_explicit_tools_fields(monkeypatch, body, options):
     calls = []
@@ -343,7 +620,7 @@ def test_codex_forecast_accepts_missing_source_config_for_empty_selection(stoppe
     monkeypatch.setenv("AGENTSTACK_MCP_PROXY", sys.executable)
     child_tools.write_codex_record(str(record), child_tools.normalize("mail-only", {}))
     registration = {key: state[key] for key in ("agent_id", "project_key", "program")}
-    home, profile = server._codex_resume_child_home(NAME, registration)
+    home, profile, _ = server._codex_resume_child_home(NAME, registration)
     assert home == str(runtime / "child-agents" / f"{NAME}.codex-home")
     assert profile == "orrery-only"
 
@@ -519,3 +796,316 @@ def test_accepted_launch_cleanup_error_is_pending_success(stopped, monkeypatch):
     child_resume.finish_tools_change(runtime, NAME, saved["generation"], commit=False)
     assert json.loads(record.read_text())["tools"] == {}
     assert not journal.exists()
+
+
+def mark_generated_standalone(stopped):
+    runtime, record, provider, state = stopped
+    if provider == "codex":
+        state["codex_standalone"] = True
+        child_resume._atomic_json(runtime / "child-agents" / f"{NAME}.json", state)
+    else:
+        saved = json.loads(record.read_text())
+        claude_chrome_policy._write(str(record), {**saved, "standalone": True})
+
+
+def test_permission_resume_preserves_generated_standalone(stopped, monkeypatch):
+    runtime, record, provider, state = stopped
+    mark_generated_standalone(stopped)
+    configure_fixture_browser(provider)
+
+    def resume(name, **options):
+        assert (name, options) == (NAME, {"open_terminal": False, "expected_history_session_id": SID})
+        assert json.loads(record.read_text())["tools"] == {"browser": {"device": ""}, "mcp": ["reader"]}
+        if provider == "claude":
+            assert json.loads(record.read_text())["standalone"] is True
+        else:
+            updated = json.loads((runtime / "child-agents" / f"{NAME}.json").read_text())
+            assert updated["codex_standalone"] is True
+            assert updated["codex_mcp_profile"] == state["codex_mcp_profile"]
+            assert "parent_agent" not in updated
+        return {"ok": True, "action": "resumed"}
+
+    monkeypatch.setattr(server, "do_resume", resume)
+    result = server.do_jump(NAME, open_terminal=False, permission={"history_session_id": SID, "browser_use": True})
+    assert result["ok"] and result["tools_changed"], result
+
+
+@pytest.mark.parametrize("change", [{"browser_use": True}, {"browser_mode": "temporary"}])
+def test_preflight_and_exit_verify_same_active_standalone(stopped, monkeypatch, change):
+    from _exit_terminal import ExitTerminal
+
+    runtime, record, provider, state = stopped
+    mark_generated_standalone(stopped)
+    configure_fixture_browser(provider)
+    state_file = runtime / "child-agents" / f"{NAME}.json"
+    child_resume._atomic_json(state_file, {**state, "retired_at": None, "resume_expires_at": None})
+    live = {"session_id": "$17", "created": 25, "server_pid": "101"}
+    monkeypatch.setattr(server, "tmux_state", lambda: {NAME: live})
+    monkeypatch.setattr(server, "_child_session_live", lambda *a: True)
+    monkeypatch.setattr(server, "_card_codex_provenance", lambda *a: {"launch_origin": "child"})
+    monkeypatch.setattr(server, "_codex_resume_child_home", lambda *a, **k: (str(runtime), "orrery-only", True))
+    monkeypatch.setattr(server.shutil, "which", lambda command: "/fixture/bin/npx" if command == "npx" else "/bin/true")
+    monkeypatch.setenv("AGENTSTACK_HOME", str(ROOT))
+    monkeypatch.setattr(server, "ABS_CLAUDE", sys.executable)
+    monkeypatch.setattr(server, "HOOKS_DIR", str(ROOT / "hooks"))
+    monkeypatch.setattr(server, "_claude_resume_proxy_runner", lambda: sys.executable)
+    monkeypatch.setattr(server, "_tmux_session_env", lambda *args: "old-launch-id")
+    monkeypatch.setattr(server, "_mcp_tool_parameters", lambda tool: {"existing_agent_id"})
+    monkeypatch.setattr(server, "_mcp_call", lambda *a, **k: pytest.fail("preflight must not change Mail"))
+    monkeypatch.setattr(server, "do_resume", lambda *a, **k: pytest.fail("preflight must not launch"))
+    calls = []
+    monkeypatch.setattr(server, "lookup_agent", lambda name, **kw: {
+        "name": name, "category": "agent", "program": provider, "running": True, "attached": False})
+    terminal = ExitTerminal(monkeypatch, server, NAME, editor=provider, created=25, pid=101)
+    monkeypatch.setattr(server, "_tmux_run", lambda args, **kw:
+        calls.append(args) or terminal.command(args, **kw))
+    permission = {"history_session_id": SID, **change}
+    before = (state_file.read_bytes(), record.read_bytes())
+    assert server.do_jump(NAME, check_only=True, permission=permission) == {"ok": True, "action": "validated"}
+    assert (state_file.read_bytes(), record.read_bytes()) == before
+    assert calls == []
+    stale = {"history_session_id": "11234567-1234-1234-1234-012345678901"}
+    assert not server.do_jump(NAME, check_only=True, permission={**permission, **stale})["ok"]
+    assert not server.do_exit(NAME, **stale)["ok"]
+    assert calls == []
+    active_state = json.loads(state_file.read_text())
+    child_resume._atomic_json(state_file, {**active_state, "agent_id": 999})
+    assert not server.do_jump(NAME, check_only=True, permission=permission)["ok"]
+    assert not server.do_exit(NAME, history_session_id=SID)["ok"]
+    assert calls == []
+    child_resume._atomic_json(state_file, active_state)
+    assert server.do_exit(NAME, history_session_id=SID)["ok"]
+    assert calls[0][:3] == ["display-message", "-t", "$17"]
+    assert terminal.mutations == [("paste", "/exit"), ("send-keys", "-t", "%41", "C-m")]
+    terminal.mutations.clear()
+    calls.clear()
+    terminal.created = 26
+    assert not server.do_exit(NAME, history_session_id=SID)["ok"]
+    assert calls == [["display-message", "-t", "$17", "-p", "#{session_name}|#{session_created}|#{pid}|#{pane_id}"]]
+    assert not terminal.mutations
+
+
+def test_permission_uses_generated_codex_default_and_requires_claude_launch_record(stopped, monkeypatch):
+    runtime, record, provider, state = stopped
+    mark_generated_standalone(stopped)
+    row = {"name": NAME, "program": provider, "history_binding": "bound", "history_session_id": SID,
+           "transcript_path": str(runtime.parent / "project" / f"{SID}.jsonl")}
+    assert server._agent_card_fields(row, {}, {}, state, ())["permission_resume_supported"] is True
+    record.unlink()
+    fields = server._agent_card_fields(row, {}, {}, state, ())
+    permission = {"history_session_id": SID, "browser_mode": "off"}
+    if provider == "codex":
+        assert fields["permission_resume_supported"] is True
+        assert fields["computer_use"] is None
+        monkeypatch.setattr(server, "do_resume", lambda *a, **kw: {"ok": True, "action": "resumed"})
+        result = server.do_jump(NAME, permission=permission, open_terminal=False)
+        assert result["tools_changed"] and result["base"] == "mail-only"
+        assert child_tools.read_codex_record(str(record)) == {
+            "base": "mail-only", "tools": {"browser_mode": "off"}}
+        return
+    assert fields["permission_resume_supported"] is False
+    assert fields["permission_resume_reason"] == "No saved launch settings; use Resume"
+    permission = {"history_session_id": SID, "browser_use": True}
+    assert server.do_jump(NAME, check_only=True, permission=permission)["error"] == fields["permission_resume_reason"]
+
+
+def test_guarded_exit_records_a_verified_live_claude_default(stopped, monkeypatch):
+    runtime, record, provider, state = stopped
+    if provider != "claude":
+        pytest.skip("Claude has a launch marker separate from its tools record")
+    record.unlink()
+    live = {"session_id": "$41", "created": 17}
+    monkeypatch.setattr(server, "_tmux_session_env", lambda *a: "")
+    monkeypatch.setattr(server, "tmux_state", lambda: {NAME: live})
+    monkeypatch.setattr(server, "_do_exit", lambda *args, **kwargs: {"ok": True})
+    monkeypatch.setattr(server, "_tmux_run", lambda args, **kwargs: subprocess.CompletedProcess(
+        args, 0, stdout="AGENTSTACK_CLAUDE_LAUNCH_ID=missing-record", stderr=""))
+    assert not server.do_exit(NAME, history_session_id=SID)["ok"]
+    assert not record.exists()
+    monkeypatch.setattr(server, "_tmux_run", lambda args, **kwargs: subprocess.CompletedProcess(
+        args, 0, stdout="-AGENTSTACK_CLAUDE_LAUNCH_ID", stderr=""))
+    assert server.do_exit(NAME, history_session_id=SID)["ok"]
+    saved = claude_chrome_policy.session_record(str(record.parent), NAME, SID)
+    assert saved["base"] == "default" and saved["tools"] == {}
+    assert saved["launch_id"].startswith(server._CLAUDE_DEFAULT_LAUNCH)
+
+
+@pytest.mark.parametrize("resume_ok", [True, False])
+def test_verified_direct_permission_requires_adoption_and_keeps_the_same_identity(stopped, monkeypatch, resume_ok):
+    runtime, record, provider, old = stopped
+    state_path = runtime / "child-agents" / f"{NAME}.json"
+    state_path.unlink()
+    record.unlink()
+    owner = {"agent_name": NAME, **{key: old[key] for key in ("agent_id", "project_key", "program")}}
+    if provider == "codex":
+        monkeypatch.setattr(server, "_codex_registration", lambda _: owner)
+        monkeypatch.setattr(server, "_codex_resume_provenance",
+                            lambda *a, **kw: ({"launch_origin": "standalone"}, None))
+    else:
+        monkeypatch.setattr(server, "_claude_registration", lambda _: owner)
+    cookie = runtime / f"agent_token_{NAME}"
+    original = cookie.read_bytes()
+    permission = {"history_session_id": SID, "browser_mode": "off"}
+    assert "Confirm the transition" in server.do_jump(NAME, permission=permission)["error"]
+    assert not state_path.exists() and not record.exists()
+    calls = []
+
+    def launch(name, *, open_terminal, expected_history_session_id):
+        calls.append((name, open_terminal, expected_history_session_id))
+        adopted = child_resume.inspect_retained(runtime, name, agent_id=7,
+            project_key=owner["project_key"], program=provider)
+        assert adopted["permission_adoption"] == SID
+        assert adopted["registration_token"].encode() == original
+        if provider == "codex":
+            assert adopted["codex_standalone"] and adopted["codex_mcp_profile"] == "inherit"
+        else:
+            assert json.loads(record.read_bytes())["standalone"] is True
+        return {"ok": resume_ok, "action": "resumed" if resume_ok else "failed"}
+
+    monkeypatch.setattr(server, "do_resume", launch)
+    result = server.do_jump(NAME, permission={**permission, "adopt": True}, open_terminal=False)
+    assert result["ok"] is resume_ok
+    assert calls == [(NAME, False, SID)]
+    assert record.exists() is resume_ok and state_path.exists() is resume_ok
+    assert cookie.read_bytes() == original
+    assert not child_resume._tools_journal(state_path).exists()
+
+
+def test_expired_standalone_permissions_explain_the_block_on_read_and_write(stopped, monkeypatch):
+    runtime, record, provider, old = stopped
+    (runtime / "child-agents" / f"{NAME}.json").unlink()
+    record.unlink()
+    owner = {"agent_name": NAME, **{key: old[key] for key in ("agent_id", "project_key", "program")}}
+    tombstones = runtime / "child-resume-tombstones"
+    tombstones.mkdir()
+    child_resume._atomic_json(tombstones / "7.json", {**owner, "reason": "retention_expired"})
+    monkeypatch.setattr(server, f"_{provider}_registration", lambda _name: owner)
+    monkeypatch.setattr(server, "_card_codex_provenance", lambda *_: {"launch_origin": "standalone"})
+    monkeypatch.setattr(server, "_codex_resume_provenance", lambda *a, **kw: ({"launch_origin": "standalone"}, None))
+    row = {"name": NAME, "program": provider, "category": "gone", "running": False,
+           **server._claude_history_binding(NAME)}
+    row.update(server._agent_card_fields(row, {}, {}, owner, ()))
+    reason = "Saved resume settings have expired"
+    assert "permission_managed_launch" not in row
+    for control in server.agent_card.permission_controls(row).values():
+        assert not control["can_change"] and control["change_reason"] == reason
+    permission = {"history_session_id": SID, "computer_use": "off", "adopt": True}
+    assert server.do_jump(NAME, check_only=True, permission=permission)["error"] == reason
+
+
+def test_resident_permissions_block_cards_preflight_and_exit(stopped, monkeypatch):
+    _runtime, _record, provider, _old = stopped
+    live = {"session_id": "$7", "created": 17, "pane_pid": 19}
+    row = {"name": NAME, "program": provider, "category": "agent", "running": True}
+    tree = ({19: "zsh", 21: "claude"}, {19: [21]})
+    monkeypatch.setattr(server, "_process_tree_snapshot", lambda *, fresh: tree)
+    monkeypatch.setattr(server.agent_process, "argv", lambda pid: ["claude", "--channels", "fixture"] if pid == 21 else None)
+    monkeypatch.setattr(server, "_child_session_live", lambda *_args: True)
+    monkeypatch.setattr(server, "tmux_state", lambda: {NAME: live})
+    monkeypatch.setattr(server, "_do_exit", lambda *a, **kw: pytest.fail("Resident must stay running"))
+    if provider == "claude":
+        reason = "Changing permissions would disconnect Claude Channels"
+    else:
+        monkeypatch.setenv("AGENTSTACK_PERMISSION_RESIDENT_AGENTS", f"Other, {NAME}")
+        reason = "This operator-managed resident cannot change permissions on resume"
+
+    row.update(server._agent_card_fields(row, live, {}, None, (), process_tree=tree))
+    for control in server.agent_card.permission_controls(row).values():
+        assert not control["can_change"] and control["change_reason"] == reason
+    request = {"history_session_id": SID, "browser_mode": "off"}
+    assert server.do_jump(NAME, check_only=True, permission=request)["error"] == reason
+    assert server.do_exit(NAME, history_session_id=SID)["error"] == reason
+
+
+def test_permission_stopped_terminal_accepts_only_the_single_idle_shell(monkeypatch):
+    sessions = {NAME: {"session_id": "$41", "created": 17, "server_pid": 19}}
+    monkeypatch.setattr(server, "lookup_agent", lambda *a, **kw: {"category": "finished", "running": False})
+    monkeypatch.setattr(server, "_tmux", lambda _: "101|zsh")
+    def ps(lines):
+        monkeypatch.setattr(server.subprocess, "run",
+            lambda args, **kwargs: subprocess.CompletedProcess(args, 0, stdout=lines))
+    ps("101 50 /bin/zsh\n")
+    assert server._permission_stopped_terminal(NAME, sessions) == "$41|17|19"
+    ps("101 50 /bin/zsh\n102 101 /usr/bin/sleep\n")
+    assert server._permission_stopped_terminal(NAME, sessions) is None
+    monkeypatch.setattr(server, "_tmux", lambda _: "101|zsh\n314|zsh")
+    assert server._permission_stopped_terminal(NAME, sessions) is None
+
+
+def test_codex_permission_readiness_waits_for_own_binding_and_prompt(stopped, monkeypatch):
+    runtime, _, provider, state = stopped
+    if provider != "codex":
+        pytest.skip("Codex has a separate readiness path")
+    monkeypatch.setattr(server, "CODEX_LAUNCH_DIR", str(runtime))
+    launch = {"launch_kind": "resume", "launch_origin": "child", "resume_session_id": SID, "expected_at": 30,
+              **{key: state[key] for key in ("agent_id", "agent_name", "project_key", "program")}}
+    child_resume._atomic_json(runtime / "7.json", launch)
+    times = iter([0, 0, 0, 0, 1, 1, 1])
+    monkeypatch.setattr(server.time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(server.time, "sleep", lambda _: None)
+    screens = iter(["Use existing model", "› Ask Codex to do anything\n  gpt-5.5 high\n  ? for shortcuts"])
+    calls = []
+
+    def tmux(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, next(screens) if args[0] == "capture-pane" else "", "")
+
+    monkeypatch.setattr(server, "_tmux_run", tmux)
+    assert server._await_codex_permission_resume(NAME, state, SID, "$17|30|101", timeout=2)
+    assert [args[0] for args in calls] == ["has-session", "capture-pane", "has-session", "capture-pane"]
+    assert all(args[-1] == "$17" for args in calls)
+    monkeypatch.setattr(server.time, "monotonic", lambda: 0)
+    assert not server._await_codex_permission_resume(NAME, state, SID, "$17|30|101", timeout=0)
+
+
+def test_unconfirmed_codex_resume_releases_only_the_new_session(stopped, monkeypatch):
+    runtime, _, provider, state = stopped
+    if provider != "codex":
+        pytest.skip("Codex has a separate readiness path")
+    state_file = runtime / "child-agents" / f"{NAME}.json"
+    child_resume._atomic_json(state_file, {**state, "resume_in_progress_at": "2026-11-24T00:00:00Z"})
+    monkeypatch.setattr(server, "_tmux", lambda args: f"{NAME}|$17|30|101")
+    commands = []
+    monkeypatch.setattr(server, "_tmux_run", lambda args, **kw: commands.append(args))
+    restored = []
+    monkeypatch.setattr(server, "_set_claude_mail_retired", lambda name, row, *, retired: restored.append(name))
+    result = server._unconfirmed_codex_permission_resume(NAME, state, "$17|30|101")
+    assert result == {"ok": False, "error": "Could not confirm Codex resumed"}
+    assert commands == [["kill-session", "-t", "$17"]]
+    assert "resume_in_progress_at" not in json.loads(state_file.read_text())
+    assert restored == [NAME]
+
+    monkeypatch.setattr(server, "_tmux", lambda args: f"{NAME}|$17|30|102")
+    monkeypatch.setattr(server, "_child_session_live", lambda *a: None)
+    commands.clear()
+    result = server._unconfirmed_codex_permission_resume(NAME, state, "$17|30|101")
+    assert result["resume_confirmation_pending"] is True
+    assert commands == []
+
+
+def test_http_forwards_history_sid_only_when_exit_is_guarded(monkeypatch):
+    calls = []
+    monkeypatch.setattr(server, "do_exit", lambda name, **kwargs:
+        calls.append((name, kwargs)) or {"ok": True})
+    http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    thread = threading.Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for fields in ({}, {"history_session_id": SID}):
+            req = urllib.request.Request(f"http://127.0.0.1:{http.server_port}/api/exit",
+                data=json.dumps({"session": NAME, **fields}).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                assert response.status == 200
+        assert calls == [(NAME, {}), (NAME, {"history_session_id": SID})]
+    finally:
+        http.shutdown()
+        http.server_close()
+        thread.join(timeout=5)
+
+
+def test_empty_tmux_server_can_confirm_stop(tmp_path):
+    def empty_tmux(args, **kwargs):
+        return subprocess.CompletedProcess(args, 1, "", "no sessions\n")
+
+    assert child_resume.child_session_live(tmp_path, NAME, boot=None, tmux_run=empty_tmux) is False

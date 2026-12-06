@@ -8,6 +8,7 @@ import pathlib
 import shlex
 import subprocess
 import sys
+from contextlib import nullcontext
 
 import pytest
 
@@ -40,9 +41,13 @@ def _fake_commands(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
         "if os.environ.get('AGENTSTACK_TEST_CODEX_LOG'):\n"
         "    with open(os.environ['AGENTSTACK_TEST_CODEX_LOG'], 'a') as log:\n"
         "        log.write(json.dumps({'args': sys.argv[1:], 'home': os.environ.get('CODEX_HOME')}) + '\\n')\n"
-        "if sys.argv[1:] == ['plugin', 'list', '--json']:\n"
+        "local = sys.argv[1:] == ['plugin', 'list', '--json', '--marketplace', 'agentstack-local']\n"
+        "if local and os.environ.get('AGENTSTACK_TEST_NO_MARKETPLACE_FLAG'):\n"
+        "    raise SystemExit(2)\n"
+        "if local or sys.argv[1:] == ['plugin', 'list', '--json']:\n"
         "    time.sleep(float(os.environ.get('AGENTSTACK_TEST_CODEX_DELAY', '0')))\n"
-        "    print(os.environ['AGENTSTACK_TEST_PLUGIN_LIST'])\n"
+        "    key = 'AGENTSTACK_TEST_LOCAL_PLUGIN_LIST'\n"
+        "    print(os.environ[key] if local and key in os.environ else os.environ['AGENTSTACK_TEST_PLUGIN_LIST'])\n"
         "    raise SystemExit(int(os.environ.get('AGENTSTACK_TEST_CODEX_RC', '0')))\n"
         "raise SystemExit(2)\n",
         encoding="utf-8",
@@ -69,6 +74,7 @@ def _run_doctor(tmp_path: pathlib.Path, plugin_list: dict) -> tuple[subprocess.C
         "AGENTSTACK_MAIL_DB": str(mail_db),
         "AGENTSTACK_MAIL_HTTP_BEARER_MODE": "disabled",
         "AGENTSTACK_MCP_URL": "http://127.0.0.1:9/mcp",
+        "AGENTSTACK_PORT": "0",
         "AGENTSTACK_PROJECT_KEY": str(project),
         "AGENTSTACK_CODEX_BIN": str(codex),
     }
@@ -122,7 +128,8 @@ def test_doctor_reports_launcher_paths_and_plugin_state(tmp_path, plugin_list, s
 
 # Exercise just the read-only diagnostic without unrelated missing-install
 # errors obscuring whether this optional feature changes the doctor status.
-def _probe(tmp_path, payload, *, returncode=0, delay=0, missing_binary=False, missing_home=False):
+def _probe(tmp_path, payload, *, returncode=0, delay=0, missing_binary=False, missing_home=False,
+           local_payload=None, no_marketplace_flag=False, script_dir=None):
     fake_bin, codex = _fake_commands(tmp_path)
     codex_home = tmp_path / "custom codex home"
     if not missing_home:
@@ -147,6 +154,14 @@ def _probe(tmp_path, payload, *, returncode=0, delay=0, missing_binary=False, mi
         AGENTSTACK_TEST_CODEX_DELAY=str(delay),
         AGENTSTACK_TEST_CODEX_LOG=str(log),
     )
+    if local_payload is not None:
+        env["AGENTSTACK_TEST_LOCAL_PLUGIN_LIST"] = json.dumps(local_payload)
+    if no_marketplace_flag:
+        env["AGENTSTACK_TEST_NO_MARKETPLACE_FLAG"] = "1"
+    if script_dir is not None:
+        env["SCRIPT_DIR"] = str(script_dir)
+    for key in ("AGENTSTACK_CODEX_BIN", "AGENTSTACK_RESERVED_IDENTITY"):
+        env.pop(key, None)
     result = subprocess.run(
         ["/bin/bash", "-c", script, "doctor-probe", "" if missing_binary else str(codex), str(codex_home)],
         env=env,
@@ -184,17 +199,76 @@ def test_failed_cli_cannot_claim_plugin_is_absent(tmp_path):
 
 
 def test_stalled_cli_is_bounded_and_reports_unknown(tmp_path):
-    result, _, _ = _probe(tmp_path, {"installed": []}, delay=10)
+    result, log, _ = _probe(tmp_path, {"installed": []}, delay=10)
     assert "plugin status is unknown" in result.stdout
+    # The stalled local query is not followed by a second wait.
+    assert len(log.read_text().splitlines()) == 1
+
+
+LOCAL_ARGS = ["plugin", "list", "--json", "--marketplace", "agentstack-local"]
+FULL_ARGS = ["plugin", "list", "--json"]
 
 
 def test_probe_uses_requested_home_and_only_lists_plugins(tmp_path):
     result, log, codex_home = _probe(tmp_path, {"installed": [{"pluginId": PLUGIN_ID, "enabled": True}]})
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    assert calls == [{"args": ["plugin", "list", "--json"], "home": str(codex_home)}]
+    # Found in the local marketplace: the slow remote listing is not needed.
+    assert calls == [{"args": LOCAL_ARGS, "home": str(codex_home)}]
     assert "installed and enabled" in result.stdout
     assert "hook approval is unknown" in result.stdout
     assert "new Codex process" in result.stdout
+
+
+def test_absent_from_local_marketplace_is_confirmed_by_full_listing(tmp_path):
+    custom = "agentstack-codex-app@custom-market"
+    result, log, codex_home = _probe(
+        tmp_path, {"installed": [{"pluginId": custom, "enabled": True}]},
+        local_payload={"installed": []},
+    )
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert calls == [{"args": LOCAL_ARGS, "home": str(codex_home)},
+                     {"args": FULL_ARGS, "home": str(codex_home)}]
+    assert f"installed and enabled ({custom})" in result.stdout
+    assert "is not installed" not in result.stdout
+
+
+def test_cli_without_marketplace_filter_falls_back_to_full_listing(tmp_path):
+    result, log, _ = _probe(
+        tmp_path, {"installed": [{"pluginId": PLUGIN_ID, "enabled": False}]}, no_marketplace_flag=True,
+    )
+    assert [json.loads(line)["args"] for line in log.read_text().splitlines()] == [LOCAL_ARGS, FULL_ARGS]
+    assert "installed but disabled" in result.stdout
+
+
+def _fake_reservation_diagnostic(tmp_path, exit_code=0):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "codex-reservation-status.py").write_text(
+        "import os, sys\n"
+        "print('ok: reservation probe', os.environ.get('AGENTSTACK_RESERVED_IDENTITY'),"
+        " os.environ.get('AGENTSTACK_CODEX_BIN'))\n"
+        "print('core probe', sys.argv[sys.argv.index('--core-home')+1])\n"
+        f"raise SystemExit({exit_code})\n",
+        encoding="utf-8",
+    )
+    return scripts
+
+
+def test_reservation_diagnostic_runs_under_child_launch_context(tmp_path):
+    # The app-server it starts must find the same node as a spawned child.
+    scripts = _fake_reservation_diagnostic(tmp_path)
+    enabled = {"installed": [{"pluginId": PLUGIN_ID, "enabled": True}]}
+    result, _, _ = _probe(tmp_path, enabled, script_dir=scripts)
+    codex = tmp_path / "fake-bin" / "codex"
+    assert f"ok: reservation probe 1 {codex}" in result.stdout
+    assert f"core probe {tmp_path / '.agentstack'}" in result.stdout
+
+
+def test_failed_reservation_diagnostic_is_unknown_and_doctor_continues(tmp_path):
+    scripts = _fake_reservation_diagnostic(tmp_path, exit_code=3)
+    enabled = {"installed": [{"pluginId": PLUGIN_ID, "enabled": True}]}
+    result, _, _ = _probe(tmp_path, enabled, script_dir=scripts)
+    assert "reservation guard status is unknown" in result.stdout
 
 
 @pytest.mark.parametrize("missing", ["binary", "home"])
@@ -339,9 +413,16 @@ def test_doctor_model_default_reports_fallback_from_selected_cli(tmp_path, versi
     binary = _script(tmp_path / "bin" / "codex", f"echo 'codex-cli {version}'\n")
     script = f"set -euo pipefail\nPYTHON_BIN={shlex.quote(sys.executable)}\nCODEX_LAUNCHER_BIN={shlex.quote(str(binary))}\n" + function
     script += '\nreport_codex_model_default "$1" "$2"\n'
-    result = subprocess.run(["/bin/bash", "-c", script, "doctor-models", str(ROOT / "dashboard/codex_models.py"), str(tmp_path / "codex-home")], capture_output=True, text=True, timeout=5)
+    # The catalog reads the installed env.sh separately from CODEX_HOME.
+    result = subprocess.run(
+        ["/bin/bash", "-c", script, "doctor-models", str(ROOT / "dashboard/codex_models.py"), str(tmp_path / "codex-home")],
+        env={"HOME": str(tmp_path), "PATH": os.defpath},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
     assert result.returncode == 0, result.stderr
-    assert ("use gpt-6-sol" in result.stdout) is noted
+    assert ("starts from gpt-6-sol" in result.stdout) is noted
     if noted:
         assert "0.159.0 or later" in result.stdout
 
@@ -349,14 +430,14 @@ def test_doctor_model_default_reports_fallback_from_selected_cli(tmp_path, versi
 @pytest.mark.parametrize('state,expected', [('trusted', 'trusted'), ('untrusted', 'needs_review'),
                                           ('stale', 'needs_review'), ('disabled', 'disabled'),
                                           ('missing', 'missing'), ('broken', 'unknown')])
-def test_read_only_reservation_guard_status(tmp_path, monkeypatch, state, expected):
+def test_read_only_reservation_guard_status(tmp_path, monkeypatch, capsys, state, expected):
     import importlib.util
     monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
     spec = importlib.util.spec_from_file_location('reservation_status', ROOT / 'scripts/codex-reservation-status.py')
     diagnostic = importlib.util.module_from_spec(spec); spec.loader.exec_module(diagnostic)
     hook = {'key': 'fixture', 'pluginId': PLUGIN_ID, 'eventName': 'preToolUse',
             'matcher': '^apply_patch$', 'enabled': state != 'disabled',
-            'trustStatus': state, 'source': 'plugin', 'isManaged': False,
+            'trustStatus': 'trusted' if state == 'broken' else state, 'source': 'plugin', 'isManaged': False,
             'sourcePath': str(tmp_path / 'plugin/hooks/hooks.json'), 'handlerType': 'command',
             'command': '"$PLUGIN_ROOT/scripts/run-reservation-guard.sh"', 'async': False}
     class Server:
@@ -364,7 +445,23 @@ def test_read_only_reservation_guard_status(tmp_path, monkeypatch, state, expect
             assert method == 'hooks/list' and params == {'cwds': [str(tmp_path)]}
             return {'data': [{'cwd': str(tmp_path), 'hooks': [] if state == 'missing' else [hook],
                               'errors': ['discovery failed'] if state == 'broken' else []}]}
-    assert diagnostic.status(Server(), tmp_path, PLUGIN_ID) == expected
+    if state == 'broken':
+        # Discovery rejects incomplete results. The CLI reports that as unknown.
+        with pytest.raises(diagnostic.TrustUnavailable, match='hook discovery is incomplete'):
+            diagnostic.plugin_hooks(Server(), tmp_path, PLUGIN_ID)
+        monkeypatch.setattr(diagnostic, 'AppServer', lambda *args, **kwargs: nullcontext(Server()))
+        monkeypatch.setattr(sys, 'argv', ['codex-reservation-status.py',
+                            '--codex-binary', 'codex-fixture', '--codex-home', str(tmp_path),
+                            '--cwd', str(tmp_path), '--plugin-id', PLUGIN_ID])
+        diagnostic.main()
+        output = capsys.readouterr()
+        assert 'warn: Codex apply_patch reservation guard is unknown.' in output.out
+        assert 'current hook definition is trusted' not in output.out
+        assert not output.err
+        hooks = None
+    else:
+        hooks = diagnostic.plugin_hooks(Server(), tmp_path, PLUGIN_ID)
+    assert diagnostic.reservation_status(hooks, core_home=ROOT) == expected
 
 
 @pytest.mark.parametrize('field,value', [('matcher', '^Bash$'), ('pluginId', 'other@local'),
@@ -384,4 +481,50 @@ def test_unrelated_or_changed_hook_cannot_claim_protection(tmp_path, monkeypatch
         def request(self, method, params):
             assert method == 'hooks/list'
             return {'data': [{'cwd': str(tmp_path), 'hooks': [hook], 'errors': []}]}
-    assert diagnostic.status(Server(), tmp_path, PLUGIN_ID) in {'unknown', 'missing'}
+    hooks = diagnostic.plugin_hooks(Server(), tmp_path, PLUGIN_ID)
+    assert diagnostic.reservation_status(hooks, core_home=ROOT) in {'unknown', 'missing'}
+
+
+@pytest.mark.parametrize('missing', [
+    'hooks/check-codex-file-reservation.py', 'hooks/codex_shell_targets.py',
+    'bin/lib/global-client-loader.sh', 'bin/lib/protected_roots.py', None,
+])
+def test_trusted_metadata_cannot_hide_missing_core_files(tmp_path, monkeypatch, capsys, missing):
+    import importlib.util
+    monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
+    spec = importlib.util.spec_from_file_location('reservation_status', ROOT / 'scripts/codex-reservation-status.py')
+    diagnostic = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(diagnostic)
+    core = tmp_path / 'core'
+    for filename in (
+        'hooks/check-codex-file-reservation.py', 'hooks/check-file-reservation.sh',
+        'hooks/codex_shell_targets.py', 'bin/lib/global-client-loader.sh', 'bin/lib/protected_roots.py',
+    ):
+        if filename != missing:
+            path = core / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+    hook = dict(pluginId=PLUGIN_ID, eventName='preToolUse', matcher='^apply_patch$', enabled=True,
+                trustStatus='trusted', source='plugin', isManaged=False,
+                sourcePath=str(tmp_path / 'plugin/hooks/hooks.json'), handlerType='command',
+                command='"$PLUGIN_ROOT/scripts/run-reservation-guard.sh"')
+    shell = {**hook, 'matcher': '^(Bash|exec_command|shell_command|shell)$',
+             'command': '"$PLUGIN_ROOT/scripts/run-shell-reservation-guard.sh"'}
+
+    class Server:
+        def request(self, method, params):
+            assert method == 'hooks/list' and params == {'cwds': [str(tmp_path)]}
+            return {'data': [{'cwd': str(tmp_path), 'hooks': [hook, shell], 'errors': []}]}
+
+    monkeypatch.setattr(diagnostic, 'AppServer', lambda *args, **kwargs: nullcontext(Server()))
+    monkeypatch.setattr(sys, 'argv', ['codex-reservation-status.py', '--codex-binary', 'codex-fixture',
+                        '--codex-home', str(tmp_path), '--cwd', str(tmp_path), '--plugin-id', PLUGIN_ID,
+                        '--core-home', str(core)])
+    diagnostic.main()
+    output = capsys.readouterr().out
+    assert 'All 2 discovered ORRERY Codex hooks are trusted' in output
+    inactive = 'inactive (core update required)'
+    patch_state = inactive if missing and missing != 'hooks/codex_shell_targets.py' else 'enabled'
+    shell_state = 'inactive (core update required)' if missing else 'enabled'
+    assert f'Codex apply_patch reservation guard is {patch_state}' in output
+    assert f'Codex managed shell reservation guard is {shell_state}' in output

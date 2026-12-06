@@ -10,6 +10,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import stat
 import sys
 import time
 import unicodedata
@@ -20,6 +21,20 @@ from typing import Callable, Mapping, Sequence
 
 VIRTUAL_PREFIXES = ("tool://", "resource://", "service://")
 GLOB_MARKERS = "*?["
+
+# Restricted APFS profile, not Python's evolving Unicode casefold. In Unicode
+# 9 C+F folding, assigned Unicode-3.2 characters in these ranges are identity
+# except FF21..FF3A -> FF41..FF5A. Their canonical decompositions stay inside
+# this profile. See docs/absolute-reservations.md for the data/version boundary.
+APFS_JAPANESE_CASE_RANGES = (
+    (0x3000, 0x303F), (0x3040, 0x309F), (0x30A0, 0x30FF),
+    (0x31F0, 0x31FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF),
+    (0xFF00, 0xFFEF),
+)
+_CASE_TRANSLATION = str.maketrans({
+    **{code: code + 0x20 for code in range(0x41, 0x5B)},
+    **{code: code + 0x20 for code in range(0xFF21, 0xFF3B)},
+})
 
 
 class ReservationError(ValueError):
@@ -37,6 +52,30 @@ class ReservationPath:
     @property
     def is_glob(self) -> bool:
         return self.kind == "filesystem" and any(c in self.value for c in GLOB_MARKERS)
+
+
+def same_filesystem_path(left: Path, right: Path) -> bool:
+    """Return whether two literal paths identify the same existing object."""
+    try:
+        return left.samefile(right)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ReservationError("PATH_ANCHOR_UNKNOWN") from exc
+
+
+def matches_stored_directory(path: Path, stored: Path) -> bool:
+    """Compare an alias against a physical directory recorded earlier."""
+    try:
+        for directory in (*reversed(stored.parents), stored):
+            metadata = directory.lstat()
+            if not stat.S_ISDIR(metadata.st_mode):
+                return False
+        return os.path.samestat(path.stat(), metadata)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ReservationError("PATH_ANCHOR_UNKNOWN") from exc
 
 
 def _canonical(path: Path) -> Path:
@@ -114,7 +153,7 @@ def normalize_path(
     unicode_rule = unicode_rule_at(prefix)
     _unicode_key(value, unicode_rule)  # Unknown Unicode rules cannot grant a lease.
     case_insensitive = case_insensitive_at(prefix)
-    _case_key(value, case_insensitive)
+    _case_key(value, case_insensitive, unicode_rule)
     return ReservationPath(
         "filesystem", value, str(prefix), case_insensitive, unicode_rule
     )
@@ -287,17 +326,23 @@ def normalize_paths(values: Sequence[str], **kwargs: object) -> list[Reservation
     return [normalize_path(value, **kwargs) for value in values]
 
 
-def _case_key(value: str, fold: bool) -> str:
+def _case_key(value: str, fold: bool, unicode_rule: str | None = None) -> str:
     if not fold:
         return value
-    # An existing ASCII directory alias proves case-insensitivity, not the
-    # filesystem's versioned non-ASCII case table. No Python-wide casefold.
-    # Refuse acquisition and keep probes unknown until that table is supported.
+    # An ASCII alias alone proves no non-ASCII rules. Only the existing native
+    # APFS detection may select this small pinned profile; other FSs still fail.
     if not value.isascii():
-        raise ReservationError("CASE_RULES_UNKNOWN")
-    return value.translate(
-        str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-    )
+        if unicode_rule != "apfs":
+            raise ReservationError("CASE_RULES_UNKNOWN")
+        for character in value:
+            code = ord(character)
+            if code < 128:
+                continue
+            if (unicodedata.ucd_3_2_0.category(character) == "Cn" or not any(
+                start <= code <= end for start, end in APFS_JAPANESE_CASE_RANGES
+            )):
+                raise ReservationError("CASE_RULES_UNKNOWN")
+    return value.translate(_CASE_TRANSLATION)
 
 
 def component_matches(
@@ -306,7 +351,7 @@ def component_matches(
     value, pattern = _unicode_key(value, unicode_rule), _unicode_key(
         pattern, unicode_rule
     )
-    value, pattern = _case_key(value, fold), _case_key(pattern, fold)
+    value, pattern = _case_key(value, fold, unicode_rule), _case_key(pattern, fold, unicode_rule)
     return fnmatch.fnmatchcase(value, pattern)
 
 
@@ -320,7 +365,7 @@ def _component_overlap(
     left, right = _unicode_key(left, unicode_rules[0]), _unicode_key(
         right, unicode_rules[1]
     )
-    left, right = _case_key(left, fold), _case_key(right, fold)
+    left, right = _case_key(left, fold, unicode_rules[0]), _case_key(right, fold, unicode_rules[1])
     left_glob = any(c in left for c in GLOB_MARKERS)
     right_glob = any(c in right for c in GLOB_MARKERS)
     if not left_glob:
@@ -337,14 +382,8 @@ def _lexical_overlap(left: ReservationPath, right: ReservationPath) -> bool:
         return False
     if left.kind == "virtual":
         return left.value == right.value
-    if not left.is_glob and not right.is_glob:
-        try:
-            if Path(left.value).samefile(right.value):
-                return True
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise ReservationError("PATH_ANCHOR_UNKNOWN") from exc
+    if not left.is_glob and not right.is_glob and same_filesystem_path(Path(left.value), Path(right.value)):
+        return True
     a, b = Path(left.value).parts, Path(right.value).parts
     if left.prefix and right.prefix:
         try:
@@ -391,14 +430,15 @@ def reservation_scopes(
     """Resolve wildcard directory aliases, including future files below links.
 
     A changing/too-wide scope is unknown, never silently nonconflicting. This
-    check reads directory metadata only and bounds both entries and duration.
+    check reads directory metadata only and bounds entries and active CPU
+    time. A scheduler pause cannot exhaust the budget of a small scope.
     """
     if not path.is_glob:
         return [path]
     prefix = Path(path.prefix or "/")
     parts = Path(path.value).relative_to(prefix).parts
     result = [path]
-    deadline = time.monotonic() + 0.25
+    deadline = time.thread_time() + 0.25
     steps = 0
     visited: set[tuple[str, int]] = set()
 
@@ -407,7 +447,7 @@ def reservation_scopes(
         steps += 1
         if step:
             step()
-        if steps > 1000 or time.monotonic() >= deadline:
+        if steps > 1000 or time.thread_time() >= deadline:
             raise ReservationError("GLOB_SCOPE_UNKNOWN")
         canonical = _canonical(directory)
         key = (str(canonical), index)
@@ -430,7 +470,7 @@ def reservation_scopes(
                     steps += 1
                     if step:
                         step()
-                    if steps > 1000 or time.monotonic() >= deadline:
+                    if steps > 1000 or time.thread_time() >= deadline:
                         raise ReservationError("GLOB_SCOPE_UNKNOWN")
                     if segment == "**" or component_matches(
                         entry.name, segment, fold=fold, unicode_rule=unicode_rule
@@ -460,12 +500,12 @@ def paths_overlap(left: ReservationPath, right: ReservationPath) -> bool:
     if left.kind != "filesystem" or right.kind != "filesystem":
         return False
     left_aliases, right_aliases = reservation_scopes(left), reservation_scopes(right)
-    deadline = time.monotonic() + 0.25
+    deadline = time.thread_time() + 0.25
     count = 0
     for a in left_aliases:
         for b in right_aliases:
             count += 1
-            if count > 10000 or time.monotonic() >= deadline:
+            if count > 10000 or time.thread_time() >= deadline:
                 raise ReservationError("GLOB_SCOPE_UNKNOWN")
             if _lexical_overlap(a, b):
                 return True

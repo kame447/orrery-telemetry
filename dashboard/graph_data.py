@@ -1,8 +1,18 @@
 import json
+import functools
+import importlib.util
+import hashlib
 import math
+import secrets
+import threading
+from collections import OrderedDict
+from contextlib import contextmanager
 import os
 import shutil
 import sqlite3
+import stat
+import re
+from pathlib import Path
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -94,12 +104,28 @@ PROJECT_ID = 1  # フォールバック既定（projects に human_key 不一致
 ACT_WINDOW_SEC = 6 * 3600
 
 
-_LIVE_PARENT_CACHE: dict[str, object] = {"ts": 0.0, "value": None}
+_LIVE_PARENT_CACHE: dict[str, object] = {"ts": 0.0, "value": None, "generations": None}
+_PARENT_CACHE_LOCK = threading.Lock()
+_PARENT_CACHE_EPOCH = 0
 _LIVE_PARENT_TTL = 10.0
+# PARENT_AGENT is read once per session generation (name, id, creation time, server pid)
+# rather than on every refresh, and asked again after this long, whether it was
+# found or not: a variable set just after the session appeared, or set again
+# later, is picked up. Any POST drops the memo too (forget_parents).
+_PARENT_MISS_TTL = 60.0
+_PARENT_BY_SESSION: dict[str, tuple[tuple[str, ...], str, str, float]] = {}
 
 
-def _live_parents() -> dict[str, str]:
-    """child session name -> parent agent name, read from live tmux sessions.
+def forget_parents() -> None:
+    global _PARENT_CACHE_EPOCH
+    with _PARENT_CACHE_LOCK:
+        _PARENT_CACHE_EPOCH += 1
+        _PARENT_BY_SESSION.clear()
+        _LIVE_PARENT_CACHE.update(ts=0.0, value=None, generations=None)
+
+
+def _live_parents(project_key: str) -> dict[str, str]:
+    """Child -> parent from live tmux sessions bound to the resolved project.
 
     The message-derived lineage below infers a parent from the child's oldest
     high-importance inbound message, which was the delegation mail. Spawning
@@ -110,24 +136,25 @@ def _live_parents() -> dict[str, str]:
     directly and is available the moment the session exists.
 
     Reading it costs one tmux call per session -- 238ms of a 326ms graph build
-    on a machine with 42 of them -- so the answer is cached briefly. Lineage
-    only changes when something is spawned, and the node itself appears without
-    waiting for this.
+    on a machine with 42 of them -- so the answer is cached briefly. Every
+    lookup still lists session generations: a replaced server or session must
+    not inherit a cached edge. Environment changes within a single generation
+    are picked up on the existing per-session memo expiry or invalidation.
     """
     now = time.monotonic()
-    cached = _LIVE_PARENT_CACHE["value"]
-    if cached is not None and now - float(_LIVE_PARENT_CACHE["ts"]) < _LIVE_PARENT_TTL:
-        return dict(cached)  # type: ignore[arg-type]
+    with _PARENT_CACHE_LOCK:
+        epoch = _PARENT_CACHE_EPOCH
     tmux = shutil.which("tmux")
     if not tmux:
-        _LIVE_PARENT_CACHE.update(ts=now, value={})
         return {}
+    listing_args = [tmux, "list-sessions", "-F",
+                    "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}"]
     try:
         listing = subprocess.run(
-            [tmux, "list-sessions", "-F", "#{session_name}"],
+            listing_args,
             capture_output=True, text=True, timeout=5,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return {}
     if listing.returncode != 0:
         # No server, or one that was briefly unreachable -- the exit code does
@@ -136,28 +163,236 @@ def _live_parents() -> dict[str, str]:
         # one `list-sessions`; the expensive part is the per-session lookup
         # below, which this path never reaches.
         return {}
-    parents: dict[str, str] = {}
-    for session in listing.stdout.split("\n"):
-        session = session.strip()
+    # The cheap listing is required even during the aggregate cache TTL.
+    # Never reuse a cached result for an incomplete (old/demo) listing.
+    rows = [line.rsplit("\t", 3) for line in listing.stdout.splitlines() if line.strip()]
+    def valid_generation(fields):
+        return (len(fields) == 4 and fields[0].strip()
+                and re.fullmatch(r"\$[0-9]+", fields[1])
+                and re.fullmatch(r"[0-9]+", fields[2])
+                and re.fullmatch(r"[0-9]+", fields[3])
+                and any(d != "0" for d in fields[3]))
+
+    generations = {fields[0].strip(): tuple(fields[1:]) for fields in rows
+                   if valid_generation(fields)}
+    complete = len(generations) == len(rows)
+    with _PARENT_CACHE_LOCK:
+        if epoch != _PARENT_CACHE_EPOCH:
+            return {}
+        cache = _LIVE_PARENT_CACHE
+        cached = cache["value"]
+        if (complete and cached is not None and cache.get("generations") == generations
+                and now - float(cache["ts"]) < _LIVE_PARENT_TTL):
+            return {child: parent for child, (parent, scope) in cached.items()
+                    if scope == project_key} if project_key else {}
+        memo = _PARENT_BY_SESSION.copy()
+    # Accumulate observations locally. A POST can invalidate while tmux is
+    # running; never publish any pre-invalidation observations afterwards.
+    pending_memo = {}
+    invalid_generations = set()
+    parents: dict[str, tuple[str, str]] = {}
+    seen: set[str] = set()
+    observed_generations: dict[str, tuple[str, ...]] = {}
+    queried_generation = False
+    read_failed = False
+    for fields in rows:
+        # name, id, creation time, server pid. The pid tells apart a session of
+        # a restarted tmux server that got the same id in the same second.
+        session = fields[0].strip()
+        generation = tuple(fields[1:]) if valid_generation(fields) else None
         if not session:
             continue
+        seen.add(session)
+        # Partial rows cannot be cached, but retain the available fields for
+        # the post-read check when targeting a session ID.
+        row_identity = tuple(fields[1:]) if len(fields) == 4 else None
+        if row_identity is not None:
+            observed_generations[session] = row_identity
+        if generation is None:
+            invalid_generations.add(session)
+        known = memo.get(session)
+        if (generation is not None and known is not None and known[0] == generation
+                and now - known[3] < _PARENT_MISS_TTL):
+            if known[1] and known[2]:
+                parents[session] = (known[1], known[2])
+            continue
+        # Read only the two named values in one tmux command queue, using the
+        # session ID where available rather than a potentially reused name.
+        target = (fields[1] if len(fields) == 4 and re.fullmatch(r"\$[0-9]+", fields[1])
+                  else "=" + session)
+        queried_generation |= row_identity is not None
         try:
             shown = subprocess.run(
-                [tmux, "show-environment", "-t", session, "PARENT_AGENT"],
+                [tmux, "show-environment", "-t", target, "PARENT_AGENT", ";",
+                 "show-environment", "-t", target, "AGENTSTACK_PROJECT_KEY"],
                 capture_output=True, text=True, timeout=5,
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            # An unavailable or undecodable read is not a negative observation.
+            # Retry next poll instead of caching a missing edge.
+            read_failed = True
+            invalid_generations.add(session)
             continue
-        if shown.returncode != 0:
-            continue                   # unset for this session
-        value = shown.stdout.strip()
-        # "-PARENT_AGENT" marks the variable as removed; only NAME=VALUE counts.
-        if not value.startswith("PARENT_AGENT="):
+        parent = scope = ""
+        if shown.returncode == 0:
+            lines = shown.stdout.splitlines()
+            if (len(lines) == 2 and lines[0].startswith("PARENT_AGENT=")
+                    and lines[1].startswith("AGENTSTACK_PROJECT_KEY=")):
+                parent = lines[0].split("=", 1)[1].strip()
+                scope = lines[1].split("=", 1)[1]
+        if parent and scope:
+            parents[session] = (parent, scope)
+        if generation is not None and (shown.returncode == 0 or shown.returncode == 1):
+            pending_memo[session] = (generation, parent, scope, now)
+    # A new tmux server can reuse a session ID between list-sessions and the
+    # environment lookup. Recheck the whole generation before adopting a new
+    # observation; never associate the replacement server's metadata with the
+    # old name. A failed recheck is not evidence of an empty server.
+    stable = not read_failed
+    if queried_generation:
+        current: dict[str, tuple[str, ...]] = {}
+        try:
+            verified = subprocess.run(listing_args, capture_output=True, text=True, timeout=5)
+            if verified.returncode == 0:
+                for line in verified.stdout.splitlines():
+                    fields = line.rsplit("\t", 3)
+                    if len(fields) == 4:
+                        current[fields[0].strip()] = tuple(fields[1:])
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            pass
+        for session, generation in observed_generations.items():
+            if current.get(session) != generation:
+                parents.pop(session, None)
+                invalid_generations.add(session)
+                stable = False
+    with _PARENT_CACHE_LOCK:
+        if epoch != _PARENT_CACHE_EPOCH:
+            return {}
+        _PARENT_BY_SESSION.update(pending_memo)
+        for gone in (set(_PARENT_BY_SESSION) - seen) | invalid_generations:
+            _PARENT_BY_SESSION.pop(gone, None)
+        if stable and complete:
+            _LIVE_PARENT_CACHE.update(ts=now, value=dict(parents), generations=generations)
+        else:
+            _LIVE_PARENT_CACHE.update(ts=0.0, value=None, generations=None)
+    return {child: parent for child, (parent, scope) in parents.items()
+            if scope == project_key} if project_key else {}
+
+
+# Child filenames follow child_resume.SAFE_NAME; parent names follow the proxy rule.
+_LINEAGE_CHILD_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_LINEAGE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,127}")
+_LINEAGE_PROVIDERS = {
+    "claude": "claude", "claude-code": "claude",
+    "codex": "codex", "codex-cli": "codex", "dsh": "dsh", "hermes": "hermes",
+}
+
+
+def _lineage_private_json(path: Path) -> dict:
+    """Read bounded, owner-private JSON without following the file's symlink."""
+    try:
+        if path.is_symlink():
+            return {}
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(descriptor, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > 65536):
+                return {}
+            raw = source.read(65537)
+        if len(raw) > 65536:
+            return {}
+        state = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _lineage_state(directory: Path, name: str) -> dict:
+    if directory.is_symlink() or any(
+        (directory / filename).exists() or (directory / filename).is_symlink()
+        for filename in (f".{name}.registration-pending.json", f".{name}.legacy-migration.json")
+    ):
+        return {}
+    return _lineage_private_json(directory / f"{name}.json")
+
+
+@functools.lru_cache(maxsize=1)
+def _lineage_native_connections():
+    path = Path(__file__).resolve().parents[1] / "hooks" / "native_connections.py"
+    spec = importlib.util.spec_from_file_location("agentstack_graph_native_connections", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("Native connection validator is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        raise ValueError("Native connection validator is unavailable") from exc
+    return module
+
+
+def _native_recorded_standalone(directory: Path, state: dict) -> bool:
+    """Verify selected launch identity without requiring a resumable session."""
+    if state.get("harness") != state.get("program"):
+        return False
+    raw_directory = state.get("harness_state_dir")
+    if not isinstance(raw_directory, str):
+        return False
+    try:
+        runtime = directory.parent.resolve()
+        owned = runtime / "child-agents" / (state["agent_name"] + ".harness")
+        selected = Path(raw_directory)
+        if (not selected.is_absolute() or selected.is_symlink() or owned.is_symlink()
+                or not selected.is_dir() or not owned.is_dir()
+                or (selected != owned and selected.parent != owned)):
+            return False
+        kind_args = {"kind": state["harness_backend_kind"]} if "harness_backend_kind" in state else {}
+        kind = _lineage_native_connections().connection_kind(state.get("harness_backend"), **kind_args)
+        launch = _lineage_private_json(selected / "input.json")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError):
+        return False
+    return (launch.get("agent_name") == state["agent_name"]
+            and launch.get("program") == state["program"]
+            and launch.get("project_key") == state["project_key"]
+            and launch.get("backend_id") == state["harness_backend"]
+            and launch.get("backend_kind", kind) == kind
+            and launch.get("runtime_dir") == str(runtime)
+            and launch.get("state_dir") == str(selected)
+            and "parent_agent" in launch and launch["parent_agent"] is None)
+
+
+def _recorded_parents(registrations: list[dict], project_key: str) -> dict[str, str]:
+    """Recover explicit launch lineage after resume loses its tmux environment."""
+    directory = Path(_env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")) / "child-agents"
+    parents = {}
+    for registration in registrations:
+        name = registration["name"]
+        provider = _LINEAGE_PROVIDERS.get(registration["program"])
+        if not isinstance(name, str) or not _LINEAGE_CHILD_NAME.fullmatch(name) or not provider:
             continue
-        parent = value.split("=", 1)[1].strip()
-        if parent:
-            parents[session] = parent
-    _LIVE_PARENT_CACHE.update(ts=now, value=dict(parents))
+        state = _lineage_state(directory, name)
+        if (type(state.get("schema_version")) is not int or state["schema_version"] != 1
+                or type(state.get("agent_id")) is not int
+                or state["agent_id"] <= 0 or state["agent_id"] != registration["id"]
+                or state.get("agent_name") != name or state.get("project_key") != project_key
+                or state.get("provider") != provider
+                or not isinstance(state.get("program"), str)
+                or _LINEAGE_PROVIDERS.get(state["program"]) != provider
+                or state.get("launch_origin") not in ("child", "standalone")
+                or state.get("tools_change_generation")):
+            continue
+        if (state.get("launch_origin") == "standalone"
+                or provider == "codex" and state.get("codex_standalone") is True):
+            parents[name] = ""
+            continue
+        if state.get("launch_origin") != "child":
+            continue
+        parent = state.get("parent_agent")
+        if isinstance(parent, str) and parent != name and _LINEAGE_NAME.fullmatch(parent):
+            parents[name] = parent
+        elif parent is None and provider in ("dsh", "hermes") and _native_recorded_standalone(directory, state):
+            parents[name] = ""
     return parents
 
 
@@ -240,6 +475,9 @@ def _has_column(con: sqlite3.Connection, table: str, column: str) -> bool:
 
 def _resolve_project_id(con) -> int:
     """明示keyを解決し、未指定の場合だけ既定projectを使う。"""
+    verified_id = getattr(con, "mail_project_id", None)
+    if verified_id is not None:
+        return verified_id
     if not PROJECT_HUMAN_KEY:
         return PROJECT_ID
     row = con.execute(
@@ -251,14 +489,288 @@ def _resolve_project_id(con) -> int:
     raise LookupError("Mail project not found")
 
 
-def build_graph() -> dict:
+def mobile_mail_metadata(
+    con: sqlite3.Connection, project_id: int, window: str,
+    *, now: float | None = None, event_limit: int = 200, cursors=None,
+) -> dict:
+    """Read delivery metadata only; never select message content or change ACK.
+
+    Counts are recipient rows by direction/kind in the requested event-time
+    window. The bounded timeline is separate from those complete aggregates.
+    Same-second rows sort by message id then recipient id, both descending.
+    """
+    try:
+        from dashboard.mobile_projection import WINDOWS as windows
+    except ModuleNotFoundError:
+        from mobile_projection import WINDOWS as windows
+    if window not in windows or not 1 <= event_limit <= 200:
+        raise ValueError('invalid mobile Mail window or limit')
+    checked = int(time.time() if now is None else now)
+    lower = checked - windows[window] if windows[window] is not None else None
+    epoch = _sql_epoch('m.created_ts')
+    cte = f'''WITH delivery AS (
+        SELECT m.id AS message_id, mr.agent_id AS recipient_id,
+               sa.name AS source, ra.name AS target, mr.kind AS kind,
+               {epoch} AS event_at
+        FROM messages m
+        JOIN message_recipients mr ON mr.message_id=m.id
+        JOIN agents sa ON sa.id=m.sender_id AND sa.project_id=m.project_id
+        JOIN agents ra ON ra.id=mr.agent_id AND ra.project_id=m.project_id
+        WHERE m.project_id=? AND mr.kind IN ('to','cc')
+    ) '''
+    bounds = 'event_at IS NOT NULL AND event_at<=?'
+    args = [project_id, checked]
+    if lower is not None:
+        bounds += ' AND event_at>=?'
+        args.append(lower)
+    # An extra row detects truncation without presenting a partial aggregate
+    # as a complete graph. This limit also bounds the metadata HTTP response.
+    edge_rows = con.execute(cte + f'''
+        SELECT source,target,kind,COUNT(*) AS count,MAX(event_at) AS last_ts
+        FROM delivery WHERE {bounds} GROUP BY source,target,kind
+        ORDER BY count DESC,source,target,kind LIMIT 10001
+    ''', args).fetchall()
+    timeline = con.execute(cte + f'''
+        SELECT message_id,recipient_id,source,target,kind,event_at
+        FROM delivery WHERE {bounds}
+        ORDER BY event_at DESC,message_id DESC,recipient_id DESC LIMIT ?
+    ''', [*args, event_limit + 1]).fetchall()
+    invalid = int(con.execute(cte + 'SELECT COUNT(*) FROM delivery WHERE event_at IS NULL',
+                              [project_id]).fetchone()[0])
+    edges = [dict(zip(('source','target','kind','count','last_ts'), row)) for row in edge_rows[:10000]]
+    events = []
+    for message_id, recipient_id, source, target, kind, event_at in timeline[:event_limit]:
+        # Stable per-recipient-row key: does not expose Mail's internal ids.
+        key = hashlib.sha256(f'{project_id}:{message_id}:{recipient_id}'.encode()).hexdigest()[:32]
+        events.append({'key': key, 'source': source, 'target': target,
+                       'kind': kind, 'event_at': event_at, 'count': 1})
+    registry = MOBILE_MAIL_CURSORS if cursors is None else cursors
+    scope = _mobile_scope(con, project_id)
+    next_cursor = registry.issue(scope, window, tuple(timeline[event_limit-1][:2])+ (timeline[event_limit-1][5],),
+                                 event_limit) if len(timeline)>event_limit else None
+    return {'status': 'available', 'window': window, 'events': events, 'scope':scope,
+            'next_cursor':next_cursor,
+            'edges': edges, 'events_truncated': len(timeline) > event_limit,
+            'edges_truncated': len(edge_rows) > 10000,
+            'invalid_timestamps': invalid, 'degraded': bool(invalid or len(edge_rows) > 10000),
+            'observed_at': checked}
+
+
+class MobileMailCursors:
+    """Opaque bounded process-local metadata positions, never body handles."""
+    def __init__(self, *, clock=time.monotonic, limit=256, ttl=600):
+        self.clock, self.limit, self.ttl = clock, limit, ttl
+        self._items, self._lock = OrderedDict(), threading.Lock()
+
+    def issue(self, scope, window, boundary, size=200, *, pair=None, direction='both', kind='mail', seen=0):
+        with self._lock:
+            self._expire()
+            key=secrets.token_hex(16)
+            self._items[key]=(self.clock()+self.ttl,scope,window,boundary,size,pair,direction,kind,seen)
+            while len(self._items)>self.limit:self._items.popitem(last=False)
+            return key
+
+    def _expire(self):
+        for key,value in list(self._items.items()):
+            if value[0]<=self.clock():self._items.pop(key,None)
+
+    def resolve(self,key,scope,window,*,pair=None,direction='both',kind='mail'):
+        with self._lock:
+            self._expire()
+            value=self._items.get(key)
+            if value is None or (value[1],value[2],value[5],value[6],value[7])!=(scope,window,pair,direction,kind):
+                raise LookupError('mobile_cursor_expired')
+            if kind=='cache':self._items.pop(key,None)
+            return value[3],value[4],value[8]
+
+
+MOBILE_MAIL_CURSORS=MobileMailCursors()
+_MOBILE_NONCE=secrets.token_hex(16)
+
+
+@contextmanager
+def mobile_mail_read(con):
+    """A read transaction and a two-second SQLite work budget, no Mail writes."""
+    deadline=time.monotonic()+2
+    own=not con.in_transaction
+    if own:con.execute('BEGIN')
+    con.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
+    try:yield
+    finally:
+        con.set_progress_handler(None,0)
+        if own:con.rollback()
+
+
+def _mobile_scope(con,pid):
+    db=next((row[2] for row in con.execute('PRAGMA database_list') if row[1]=='main'),'')
+    if db:
+        st=os.stat(db);identity=(os.path.realpath(db),st.st_dev,st.st_ino)
+    else:identity=('memory',id(con))
+    return hashlib.sha256(repr((_MOBILE_NONCE,pid,identity)).encode()).hexdigest()[:32]
+
+
+def _mobile_delivery(con,pid,window,now,pair=None,direction='both'):
+    try:from dashboard.mobile_projection import WINDOWS, name
+    except ModuleNotFoundError:from mobile_projection import WINDOWS, name
+    if window not in WINDOWS:raise ValueError('invalid_window')
+    if direction not in {'both','forward','reverse'}:raise ValueError('invalid_direction')
+    args=[pid,int(now)]
+    bounds='event_at IS NOT NULL AND event_at<=?'
+    if WINDOWS[window] is not None:
+        bounds+=' AND event_at>=?';args.append(int(now)-WINDOWS[window])
+    if pair is not None:
+        if len(pair)!=2:raise ValueError('invalid_pair')
+        a,b=map(name,pair)
+        if a==b and direction!='both':raise ValueError('invalid_direction')
+        if direction=='both':bounds+=' AND ((source=? AND target=?) OR (source=? AND target=?))';args.extend((a,b,b,a))
+        else:
+            bounds+=' AND source=? AND target=?';args.extend((a,b) if direction=='forward' else (b,a))
+    elif direction!='both':raise ValueError('invalid_pair')
+    cte=f'''WITH delivery AS (
+        SELECT m.id AS message_id,mr.agent_id AS recipient_id,sa.name AS source,ra.name AS target,
+               mr.kind AS kind,{_sql_epoch('m.created_ts')} AS event_at
+        FROM messages m JOIN message_recipients mr ON mr.message_id=m.id
+        JOIN agents sa ON sa.id=m.sender_id AND sa.project_id=m.project_id
+        JOIN agents ra ON ra.id=mr.agent_id AND ra.project_id=m.project_id
+        WHERE m.project_id=? AND mr.kind IN ('to','cc')) '''
+    return cte,bounds,args
+
+
+def _mobile_event(pid,row):
+    mid,rid,source,target,kind,stamp=row
+    return {'key':hashlib.sha256(f'{pid}:{mid}:{rid}'.encode()).hexdigest()[:32],
+            'source':source,'target':target,'kind':kind,'event_at':stamp,'count':1}
+
+
+def mobile_mail_page(con,pid,window,cursor=None,*,now=None,cursors=None,pair=None,direction='both'):
+    now=time.time() if now is None else now
+    registry=MOBILE_MAIL_CURSORS if cursors is None else cursors
+    scope=_mobile_scope(con,pid)
+    cte,bounds,args=_mobile_delivery(con,pid,window,now,pair,direction)
+    size=200
+    if cursor is not None:
+        (mid,rid,stamp),size,_=registry.resolve(cursor,scope,window,pair=pair,direction=direction)
+        bounds+=' AND (event_at,message_id,recipient_id)<(?,?,?)';args.extend((stamp,mid,rid))
+    with mobile_mail_read(con):
+        rows=con.execute(cte+f'''SELECT message_id,recipient_id,source,target,kind,event_at
+            FROM delivery WHERE {bounds} ORDER BY event_at DESC,message_id DESC,recipient_id DESC LIMIT ?''',
+            [*args,size+1]).fetchall()
+    more=len(rows)>size
+    last=rows[size-1] if more else None
+    token=registry.issue(scope,window,(last[0],last[1],last[5]),size,pair=pair,direction=direction) if more else None
+    return {'status':'available','scope':scope,'window':window,'events':[_mobile_event(pid,r) for r in rows[:size]],
+            'next_cursor':token,'observed_at':int(now),'pair':list(pair) if pair else None,'direction':direction}
+
+
+def _mobile_content(con,pid,mid):
+    # Read bounded values only AFTER canonical project/delivery/period admission.
+    row=con.execute('''SELECT typeof(subject),substr(subject,1,513),typeof(body_md),
+        substr(CAST(body_md AS BLOB),1,65537),length(CAST(body_md AS BLOB))
+        FROM messages WHERE id=? AND project_id=?''',(mid,pid)).fetchone()
+    if row is None or row[0]!='text' or row[2]!='text':raise LookupError('mobile_content_unavailable')
+    subject,raw=row[1],row[3]
+    cut=raw[:65536]
+    try:body=cut.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        if len(raw)<=65536 or exc.end!=len(cut) or exc.reason!='unexpected end of data':raise ValueError('mobile_content_encoding') from None
+        body=cut[:exc.start].decode('utf-8')
+    value={'subject':subject[:512],'body':body,'subject_truncated':len(subject)>512,'body_truncated':row[4]>len(body.encode())}
+    revision=hashlib.sha256(json.dumps([value,row[4]],ensure_ascii=False,separators=(',',':')).encode()).hexdigest()[:32]
+    return value,revision
+
+
+def mobile_mail_detail(con,pid,window,key,*,mode='content',now=None):
+    try:from dashboard.mobile_projection import EVENT_KEY
+    except ModuleNotFoundError:from mobile_projection import EVENT_KEY
+    if not isinstance(key,str) or not EVENT_KEY.fullmatch(key) or mode not in {'content','revision','subject'}:raise ValueError('invalid_event')
+    now=time.time() if now is None else now
+    cte,bounds,args=_mobile_delivery(con,pid,window,now)
+    scope=_mobile_scope(con,pid)
+    con.create_function('mobile_event_key',2,lambda mid,rid:hashlib.sha256(f'{pid}:{mid}:{rid}'.encode()).hexdigest()[:32],deterministic=True)
+    with mobile_mail_read(con):
+        found=con.execute(cte+f'''SELECT message_id,recipient_id,source,target,kind,event_at
+            FROM delivery WHERE {bounds} AND mobile_event_key(message_id,recipient_id)=? LIMIT 2''',[*args,key]).fetchall()
+        if len(found)!=1:raise LookupError('mobile_event_unavailable')
+        event=_mobile_event(pid,found[0])
+        if mode=='subject':
+            subject,importance=con.execute('SELECT substr(subject,1,160),importance FROM messages WHERE id=?',
+                                           (found[0][0],)).fetchone()
+            return {'scope':scope,'event':event,'subject':subject,'importance':importance}
+        value,revision=_mobile_content(con,pid,found[0][0])
+    fingerprint=hashlib.sha256(f'{scope}:{found[0][0]}'.encode()).hexdigest()[:32]
+    result={'scope':scope,'event':event,'fingerprint':fingerprint,'revision':revision}
+    if mode=='content':result.update(value)
+    return result
+
+
+def mobile_mail_cache_page(con,pid,cursor=None,*,now=None,cursors=None,max_bytes=4*1024*1024):
+    """Loopback-only bounded 24h distinct-message batch; never a relay route."""
+    now=time.time() if now is None else now
+    scope=_mobile_scope(con,pid);registry=MOBILE_MAIL_CURSORS if cursors is None else cursors
+    cte,bounds,args=_mobile_delivery(con,pid,'day',now)
+    seen=0
+    if cursor:
+        (mid,stamp),_,seen=registry.resolve(cursor,scope,'day',kind='cache')
+        bounds+=' AND (event_at,message_id)<(?,?)';args.extend((stamp,mid))
+    room=min(32,2000-seen)
+    with mobile_mail_read(con):
+        found=con.execute(cte+f'''SELECT message_id,MAX(recipient_id),source,target,kind,event_at
+            FROM delivery WHERE {bounds} GROUP BY message_id
+            ORDER BY event_at DESC,message_id DESC LIMIT ?''',[*args,room+1]).fetchall()
+        items=[];last=None;reason=None
+        for row in found[:room]:
+            # MAX(recipient_id) with SQLite's single MAX selects the same row's
+            # other columns, retaining one canonical to/cc delivery per message.
+            value,revision=_mobile_content(con,pid,row[0])
+            item={'scope':scope,'event':_mobile_event(pid,row),'revision':revision,
+                  'fingerprint':hashlib.sha256(f'{scope}:{row[0]}'.encode()).hexdigest()[:32],**value}
+            trial={'scope':scope,'items':[*items,item],'next_cursor':'f'*32,'complete':False,'reason':'count_limit'}
+            if len(json.dumps(trial,separators=(',',':'),allow_nan=False).encode())>max_bytes-512:
+                reason='serialized_batch_limit';break
+            items.append(item);last=(row[0],row[5])
+    more=len(found)>len(items)
+    seen+=len(items)
+    if more and seen>=2000:reason='count_limit'
+    next_cursor=registry.issue(scope,'day',last,kind='cache',seen=seen) if more and last and seen<2000 else None
+    return {'scope':scope,'items':items,'next_cursor':next_cursor,
+            'complete':not more,'reason':reason,'observed_at':int(now)}
+
+
+def mail_mark(*, connection: sqlite3.Connection | None = None):
+    """Mail に新しい message か宛先が入ったかの印。build_graph と同じ DB・同じ ro の
+    経路で読む。読めない（無い・busy）ときは待たずに None。
+
+    宛先の行も見るのは、message の行だけが先に見える瞬間に作った graph を、
+    同じ印のまま残さないため。どちらも主キーの索引で引くので安い。"""
+    owned = connection is None
+    con = connection
+    try:
+        if owned:
+            if not os.path.exists(DB_PATH):
+                return None
+            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=0)
+        return tuple(con.execute(
+            "SELECT (SELECT MAX(id) FROM messages),"
+            " (SELECT MAX(message_id) FROM message_recipients)").fetchone())
+    except sqlite3.Error:
+        return None
+    finally:
+        if owned and con is not None:
+            con.close()
+
+
+def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: bool = False) -> dict:
+    """Build Mail graph data, skipping communication details for lineage reads."""
     diagnostics = _TimestampDiagnostics()
-    if not os.path.exists(DB_PATH):
-        return {
-            "nodes": [], "edges": [], "spawn": [],
-            "timestamp_diagnostics": diagnostics.payload(), "degraded": False,
-        }
-    con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    owned = connection is None
+    con = connection
+    if owned:
+        if not os.path.exists(DB_PATH):
+            return {
+                "nodes": [], "edges": [], "spawn": [],
+                "timestamp_diagnostics": diagnostics.payload(), "degraded": False,
+            }
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
         cur = con.cursor()
@@ -283,8 +795,9 @@ def build_graph() -> dict:
         act_map: dict[str, int] = {}
         created_epoch = _sql_epoch("created_ts")
         created_invalid = _sql_invalid("created_ts")
+        latest_select = "NULL" if lineage_only else f"MAX({created_epoch})"
         cur.execute(
-            f"""SELECT MAX({created_epoch}) AS mx,
+            f"""SELECT {latest_select} AS mx,
                        SUM({created_invalid}) AS invalid_cnt
                 FROM messages WHERE project_id = ?""",
             (PROJECT_ID,),
@@ -329,9 +842,10 @@ def build_graph() -> dict:
             "retired_at" if _has_column(con, "agents", "retired_at")
             else "NULL AS retired_at"
         )
+        details = "NULL AS model, NULL AS task_description" if lineage_only else "model, task_description"
         cur.execute(
             f"""
-            SELECT name, model, program, task_description,
+            SELECT id, name, program, {details},
                    {retired_select}, last_active_ts, inception_ts
             FROM agents
             WHERE project_id = ?
@@ -339,7 +853,9 @@ def build_graph() -> dict:
             (PROJECT_ID,),
         )
         nodes = []
+        registrations = []
         for r in cur.fetchall():
+            registrations.append({"id": r["id"], "name": r["name"], "program": r["program"]})
             last_active = _to_epoch(
                 r["last_active_ts"],
                 field="agents.last_active_ts",
@@ -366,40 +882,42 @@ def build_graph() -> dict:
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow
         # four-table name join on every message/recipient row.
-        edge_epoch = _sql_epoch("m.created_ts")
-        edge_invalid = _sql_invalid("m.created_ts")
-        cur.execute(
-            f"""
-            WITH pair AS (
-                SELECT m.sender_id AS s, mr.agent_id AS r, mr.kind AS kind,
-                       COUNT(*) AS cnt,
-                       MAX({edge_epoch}) AS last_ts,
-                       SUM({edge_invalid}) AS invalid_cnt
-                FROM messages m
-                JOIN message_recipients mr ON mr.message_id = m.id
-                WHERE m.project_id = ?
-                GROUP BY m.sender_id, mr.agent_id, mr.kind
+        edges = []
+        if not lineage_only:
+            edge_epoch = _sql_epoch("m.created_ts")
+            edge_invalid = _sql_invalid("m.created_ts")
+            cur.execute(
+                f"""
+                WITH pair AS (
+                    SELECT m.sender_id AS s, mr.agent_id AS r, mr.kind AS kind,
+                           COUNT(*) AS cnt,
+                           MAX({edge_epoch}) AS last_ts,
+                           SUM({edge_invalid}) AS invalid_cnt
+                    FROM messages m
+                    JOIN message_recipients mr ON mr.message_id = m.id
+                    WHERE m.project_id = ?
+                    GROUP BY m.sender_id, mr.agent_id, mr.kind
+                )
+                SELECT sa.name AS source, ra.name AS target,
+                       SUM(p.cnt) AS cnt, MAX(p.last_ts) AS last_ts, p.kind,
+                       SUM(p.invalid_cnt) AS invalid_cnt
+                FROM pair p
+                JOIN agents sa ON sa.id = p.s AND sa.project_id = ?
+                JOIN agents ra ON ra.id = p.r AND ra.project_id = ?
+                GROUP BY sa.name, ra.name, p.kind
+                """,
+                (PROJECT_ID, PROJECT_ID, PROJECT_ID),
             )
-            SELECT sa.name AS source, ra.name AS target,
-                   SUM(p.cnt) AS cnt, MAX(p.last_ts) AS last_ts, p.kind,
-                   SUM(p.invalid_cnt) AS invalid_cnt
-            FROM pair p
-            JOIN agents sa ON sa.id = p.s AND sa.project_id = ?
-            JOIN agents ra ON ra.id = p.r AND ra.project_id = ?
-            GROUP BY sa.name, ra.name, p.kind
-            """,
-            (PROJECT_ID, PROJECT_ID, PROJECT_ID),
-        )
-        edges = [
-            {
-                "source": r["source"],
-                "target": r["target"],
-                "count": r["cnt"],
-                "last_ts": r["last_ts"],
-                "kind": r["kind"],
-            }
-            for r in cur.fetchall()
-        ]
+            edges = [
+                {
+                    "source": r["source"],
+                    "target": r["target"],
+                    "count": r["cnt"],
+                    "last_ts": r["last_ts"],
+                    "kind": r["kind"],
+                }
+                for r in cur.fetchall()
+            ]
 
         # spawn(親子): 各エージェントの「最古の inbound メッセージ」を見て、
         # それが high/urgent かつ 送信者が自分より古い(inception_ts が前)
@@ -434,16 +952,23 @@ def build_graph() -> dict:
         )
         spawn = []
         seen = set()
-        # Live sessions first: PARENT_AGENT is the spawn relationship itself,
-        # not a trace of it, so it holds for a child that has not spoken yet.
+        project_key = con.execute(
+            "SELECT human_key FROM projects WHERE id = ?", (PROJECT_ID,)
+        ).fetchone()["human_key"]
+        # Saved launch identity survives a resumed or stopped session. Current
+        # session-local parent metadata wins; ordinary mail never replaces either.
+        parents = _recorded_parents(registrations, project_key)
+        parents.update(_live_parents(project_key))
         node_names = {n["name"] for n in nodes}
-        for child, parent in _live_parents().items():
-            if child in node_names and parent in node_names and child != parent:
-                seen.add(child)
+        for child, parent in parents.items():
+            if child not in node_names:
+                continue
+            seen.add(child)
+            if parent in node_names and child != parent:
                 spawn.append(
                     {"source": parent, "target": child, "type": "spawn"}
                 )
-        for r in cur.fetchall():
+        for r in cur:
             child = r["child"]
             if child in seen:
                 continue            # ASC なので最初=最古 inbound
@@ -468,7 +993,8 @@ def build_graph() -> dict:
         }
 
     finally:
-        con.close()
+        if owned:
+            con.close()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import re
 import runpy
 import shutil
 import shlex
+import socket
 import stat
 import subprocess
 import time
@@ -52,6 +53,62 @@ REASONS = SPEC['reasons']
 
 class TargetError(RuntimeError):
     pass
+
+
+def fresh_host_path(context):
+    """Derive a short same-user endpoint; the context remains on the host."""
+    path = Path(context)
+    if not path.is_absolute() or path.name != 'context.json' or path.resolve() != path:
+        raise TargetError('FRESH_CONTEXT_REQUIRED')
+    base = Path('/tmp').resolve(strict=True)
+    name = hashlib.sha256(os.fsencode(path)).hexdigest()[:24]
+    return base / ('orrery-target-%s-%s' % (os.getuid(), name)) / 'host.sock'
+
+
+def fresh_host_identity(path):
+    path = Path(path)
+    parent = path.parent.lstat()
+    info = path.lstat()
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o077
+            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise TargetError('FRESH_HOST_UNSAFE')
+    return (parent.st_dev, parent.st_ino, info.st_dev, info.st_ino)
+
+
+def fresh_host_call(path, payload, *, expected_socket=None):
+    raw = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode() + b'\n'
+    if len(raw) > 16384:
+        raise TargetError('FRESH_TARGET_QUERY_INVALID')
+    try:
+        identity = fresh_host_identity(path)
+        if expected_socket is not None and identity != expected_socket:
+            raise TargetError('FRESH_HOST_CHANGED')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(7)
+            conn.connect(os.fspath(path))
+            if fresh_host_identity(path) != identity:
+                raise TargetError('FRESH_HOST_CHANGED')
+            conn.sendall(raw)
+            chunks = bytearray()
+            while len(chunks) <= 262144 and b'\n' not in chunks:
+                chunk = conn.recv(min(8192, 262145-len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            if len(chunks) > 262144 or not chunks.endswith(b'\n'):
+                raise TargetError('FRESH_HOST_RESPONSE_INVALID')
+            def unique(pairs):
+                value = {}
+                for key, item in pairs:
+                    if key in value:raise ValueError('duplicate key')
+                    value[key] = item
+                return value
+            value = json.loads(chunks, object_pairs_hook=unique)
+            if not isinstance(value, dict) or fresh_host_identity(path) != identity:
+                raise TargetError('FRESH_HOST_RESPONSE_INVALID')
+            return identity, value
+    except (OSError, ValueError, TypeError) as exc:
+        raise TargetError('FRESH_HOST_UNAVAILABLE') from exc
 
 
 def result_schema(name):
@@ -178,6 +235,9 @@ class Transport:
         if timeout <= 0:
             raise TargetError('TMUX_TARGET_UNAVAILABLE')
         env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')}
+        # Only the tmux client needs UTF-8; C clients sanitize TAB in formats.
+        env.pop('LC_ALL', None)
+        env['LC_CTYPE'] = 'C.UTF-8'
         try:
             result = self.run([*self.argv, *args], capture_output=True, text=True,
                               timeout=timeout, env=env, **({'input':input} if input is not None else {}))
@@ -233,12 +293,13 @@ def legacy_transport(*, run=None, binary=None, environ=None):
     if transport.identity is None:
         # Read-only bootstrap of an actually absent default endpoint.
         return transport
-    result = transport.command('display-message', '-p', '#{socket_path}\t#{pid}')
+    # tmux replaces control characters (including TAB) under a C-locale client.
+    result = transport.command('display-message', '-p', '#{socket_path}|#{pid}')
     if module_api('legacy_consumer')['server_absent'](result):
         # A safe stale socket is an empty server, not an unknown transport.
         # Only inventory reads consume this result; targets still need proof.
         return transport
-    fields = result.stdout.strip().split('\t')
+    fields = result.stdout.strip().rsplit('|', 1)
     if (result.returncode or len(fields) != 2 or not fields[1].isdigit()
             or Path(fields[0]) != path or (server_pid and fields[1] != server_pid)):
         raise TargetError('LEGACY_TMUX_TRANSPORT_UNAVAILABLE')
@@ -246,10 +307,12 @@ def legacy_transport(*, run=None, binary=None, environ=None):
     return transport
 
 
-def panes(transport, *, session=None, pane=None, window=None, deadline=None):
-    if sum(value is not None for value in (session,pane,window)) != 1:
+def panes(transport, *, session=None, pane=None, window=None, all_panes=False, deadline=None):
+    if sum(value is not None for value in (session,pane,window)) + bool(all_panes) != 1:
         raise TargetError('TMUX_TARGET_INPUT_INVALID')
-    if session is not None:
+    if all_panes:
+        args = ['list-panes', '-a']
+    elif session is not None:
         if not isinstance(session, str) or not session or any(c in session for c in '\r\n\0:'):
             raise TargetError('TMUX_TARGET_INPUT_INVALID')
         args = ['list-panes', '-s', '-t', session if re.fullmatch(r'\$[0-9]+',session) else '=' + session]
@@ -524,6 +587,127 @@ def compact_readiness(text,provider):
 
 def compact_refusal(readiness):
     return module_api('terminal_state')['compact_refusal'](readiness)
+
+
+EXIT_INPUT_UNCONFIRMED = (
+    "Cannot confirm an empty agent input. Close any selection or approval, "
+    "clear the draft, and try Exit again.")
+EXIT_COMMAND_UNCONFIRMED = (
+    "Cannot confirm /exit in the agent input. Check the terminal before trying Exit again.")
+
+
+def terminal_exit_guard(view, plain, *, activity=None, modal_activity=None,
+                        interrupt_key=None, prepared=False, running=None, state=None):
+    """Return the reason to keep /exit out of a captured editor, or None.
+
+    This is the shared refusal policy used by the dashboard exit path and by
+    the redacted replay tests. ``view`` is the pane parser frame, ``plain`` the
+    SGR-stripped screen rows.
+    """
+    if view is None or not view.editor:
+        return 'input-not-found'
+    if view.scrolled:
+        return 'editor-scrolled'
+    if view.draft_continues:
+        return 'draft-continues'
+    if state is None and activity is not None:
+        state = activity('\n'.join(plain))
+    if running is None:
+        running = bool(view.running) or state == 'work'
+    if modal_activity is not None and modal_activity(plain):
+        return 'modal-open'
+    if state in ('ask', 'question'):
+        return 'agent-waiting'
+    if running and (not interrupt_key or prepared):
+        return 'agent-working'
+    return None
+
+
+def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=None, on_refusal=None):
+    """Send Enter only when the shared input protocol confirms /exit."""
+    submission = module_api('pane_submission')
+    modal_activity = module_api('terminal_state')['current_modal_activity']
+    entered = interrupted = prepared = running = False
+    reason = 'input_not_found'
+    last_capture = refused_capture = None
+
+    def guarded_command(*args, **kwargs):
+        nonlocal entered, running, last_capture
+        if on_refusal and args[0] == 'display-message':
+            last_capture = None
+            diagnostic_format = args[4] + '\t#{pane_width}\t#{pane_height}'
+            diagnostic_columns = len(diagnostic_format.split('\t'))
+            args = (*args[:4], diagnostic_format, *args[5:])
+        result = command(*args, **kwargs)
+        if args[0] == 'send-keys' and args[-1] == 'C-m' and not result.returncode:
+            entered = True
+        if args[0] == 'display-message' and not result.returncode:
+            metadata, separator, screen = result.stdout.partition('\n')
+            fields = metadata.split('\t')
+            # The shared parser accepts capture metadata from before and after
+            # the final MCP preparation column was added.
+            if on_refusal and separator and len(fields) in (diagnostic_columns - 1, diagnostic_columns):
+                width, height = fields[-2:]
+                fields = fields[:-2]
+                metadata = '\t'.join(fields)
+                result = subprocess.CompletedProcess(result.args, 0, metadata + '\n' + screen, result.stderr)
+                if (fields[2] == pane
+                        and all(value.isdigit() for value in (width, height, fields[4], fields[5], fields[6]))):
+                    last_capture = dict(pane=pane, width=int(width), height=int(height),
+                                        cursor_x=int(fields[6]), cursor_y=int(fields[4]),
+                                        pane_in_mode=int(fields[5]), ansi=screen)
+            lines = screen.splitlines()
+            view = submission['frame'](metadata, lines, pane)
+            plain = [submission['SGR'].sub('', line) for line in lines]
+            state = activity('\n'.join(plain)) if activity else None
+            running = bool(view and view.running) or state == 'work'
+            refused = terminal_exit_guard(
+                view, plain, activity=activity, modal_activity=modal_activity,
+                interrupt_key=interrupt_key, prepared=prepared, running=running, state=state)
+            if refused:
+                return subprocess.CompletedProcess(args, 1, '', '')
+        return result
+
+    def admitted():
+        nonlocal interrupted, prepared
+        if not admit():
+            return False
+        if interrupt_key and not prepared:
+            view = submission['capture'](guarded_command, pane)
+            if not view or not view.empty:
+                return False
+            prepared = True
+            if running:
+                if command('send-keys', '-t', pane, interrupt_key).returncode:
+                    return False
+                interrupted = True
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    idle = submission['capture'](guarded_command, pane)
+                    if idle and idle.identity == view.identity and idle.empty:
+                        return True
+                    time.sleep(submission['POLL'])
+                return False
+        return True
+
+    def on_wait(value):
+        nonlocal reason, refused_capture
+        reason = value
+        refused_capture = last_capture
+
+    status = submission['submit'](guarded_command, admitted, pane, '/exit', on_wait=on_wait,
+                                  discard_unsubmitted=True)
+    if entered:
+        return None, interrupted
+    if on_refusal:
+        on_refusal(reason, refused_capture)
+    if status == 'unknown':
+        return EXIT_COMMAND_UNCONFIRMED, interrupted
+    if reason == 'pane_locked':
+        return "The agent input is in use. Try Exit again.", interrupted
+    if running:
+        return "The agent is working. Wait for its input prompt and try Exit again.", interrupted
+    return EXIT_INPUT_UNCONFIRMED, interrupted
 
 def identity_digest(target,principal,proof):
     return module_api('runtime_delivery')['digest'](

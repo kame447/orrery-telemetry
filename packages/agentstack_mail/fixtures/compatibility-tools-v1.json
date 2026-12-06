@@ -86,6 +86,9 @@
     "reserve_files",
     "runtime_status"
   ],
+  "direct_local_published": [
+    "show_files"
+  ],
   "non_compatibility_upstream": [
     "archive_project",
     "create_agent_identity",

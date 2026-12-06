@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import uuid
 import pytest
+import runpy
 
 from test_global_runtime_client_s2a import api, context as unconfigured_context
 from service_teardown import TEST_LABEL_PREFIX
@@ -121,8 +122,28 @@ def test_proxy_schema_injects_owner_and_has_no_bootstrap_side_effects(launch):
     output=io.StringIO();delivery.proxy(source,output)
     result=json.loads(output.getvalue())['result']['tools']
     names={x['name'] for x in result}
-    assert len(names)==27 and 'bind_window_identity' not in names and 'runtime_status' in names
+    assert len(names)==28 and 'bind_window_identity' not in names and 'runtime_status' in names and 'show_files' in names
     assert all('registration_token' not in x['inputSchema']['properties'] for x in result)
+
+def test_proxy_show_files_needs_bootstrap_and_never_calls_upstream(launch, monkeypatch, tmp_path):
+    import io
+    client,delivery,row=launch
+    calls=[]
+    monkeypatch.setattr(delivery.client,'call',lambda name,args:calls.append(name) or {})
+    monkeypatch.setattr(delivery,'process_binding',lambda session_id=None:{'launch_id':'fixture'})
+    monkeypatch.setenv('AGENTSTACK_LAUNCH_ID','fixture')
+    (tmp_path/'report.md').write_text('# private body\n')
+    show=lambda n,paths:{'id':n,'method':'tools/call','params':{'name':'show_files','arguments':{'paths':paths}}}
+    lines=[show(1,['report.md']),{'id':2,'method':'tools/call','params':{'name':'bootstrap','arguments':{'session_id':'s'}}},
+           show(3,[str(tmp_path/'report.md'),'report.md'])]
+    output=io.StringIO();delivery.proxy(io.StringIO(''.join(json.dumps(x)+'\n' for x in lines)),output)
+    replies=[json.loads(x) for x in output.getvalue().splitlines()]
+    assert replies[0]['error']['message']=='BOOTSTRAP_REQUIRED'
+    value=json.loads(replies[2]['result']['content'][0]['text'])
+    assert value['present']==[str(tmp_path/'report.md')]
+    assert value['files'][1]=={'path':'report.md','checked':False}
+    assert 'private body' not in output.getvalue()
+    assert calls==[]
 
 @pytest.mark.parametrize('relation', ['ancestor', 'descendant'])
 def test_consumer_rejects_different_server_isolation_before_output(server, relation):
@@ -328,15 +349,27 @@ def test_codex_launch_reads_approved_fixed_plan_without_approving(server,monkeyp
     hooks={'hooks':{'SessionStart':[]}}
     (plugin/'hooks/hooks.json').write_text(json.dumps(hooks));(plugin/'hooks/hooks.json').chmod(0o600)
     trust=delivery.plugin_helpers()[0]
+    hook_hash='sha256:'+'a'*64
     plan={'schema_version':1,'approved':True,'enable_hooks':True,'shared_codex_home':str(home),
         'cwd':str(client.isolation),'plugin_id':'agentstack-codex-app@agentstack-global','plugin_root':str(plugin),'payload_digest':trust['payload_digest'](plugin),
-        'declared_hooks':hooks,'hooks':[{'key':'fixture-key','currentHash':'sha256:fixture'}]}
+        'declared_hooks':hooks,'hooks':[{'key':'fixture-key','currentHash':hook_hash}]}
     api['atomic_json'](home/'hook-plan.json',plan)
-    (home/'config.toml').write_text('[plugins."agentstack-codex-app@agentstack-global"]\nenabled = true\n[hooks.state."fixture-key"]\nenabled = true\ntrusted_hash = "sha256:fixture"\n')
+    (home/'config.toml').write_text('[plugins."agentstack-codex-app@agentstack-global"]\nenabled = true\n[hooks.state."fixture-key"]\nenabled = true\ntrusted_hash = "'+hook_hash+'"\n')
     (home/'config.toml').chmod(0o600)
     assert delivery.codex_trust()==plan
     row=delivery.prepare_launch('codex',cwd=client.isolation)
     assert delivery.provider_command(row)[0]=='/usr/bin/true'
+    import runpy
+    expected = runpy.run_path(str(ROOT / 'hooks/child_resume.py'))['codex_child_exec_rules']()
+    generated = home / 'rules/orrery-child-shell-guard.rules'
+    if expected is None:
+        assert not generated.exists()
+    else:
+        assert generated.read_bytes() == expected
+        generated.unlink()
+        assert delivery.provider_command(row)[0] == '/usr/bin/true'
+        assert generated.read_bytes() == expected
+    assert delivery.codex_trust() == plan
     (plugin/'hooks/hooks.json').write_text(json.dumps({'hooks':{'Stop':[]}}))
     with pytest.raises(api['ClientError'],match='CODEX_HOOK_CONFIGURE_REQUIRED'):
         delivery.provider_command(row)
@@ -538,16 +571,23 @@ def test_real_tmux_notification_uses_only_own_socket_and_completes_fact(launch,s
     session='orrery-'+row['launch_id']
     worker=client.isolation/'synthetic-terminal-provider.py'
     output=client.isolation/'terminal-notification.txt'
-    worker.write_text('import os,sys,termios,tty\n'
-        'tty.setraw(0)\n'
-        'raw=b""\n'
-        'while b"\\r" not in raw and b"\\n" not in raw:\n'
-        ' raw+=os.read(0,4096)\n'
-        'open(sys.argv[1],"wb").write(raw)\n'
-        'import time;time.sleep(30)\n')
+    worker.write_text(r"""
+import os,sys,tty
+tty.setraw(0)
+os.write(1,b'\x1b[?2004h'+'❯ '.encode())
+raw=b''
+while not raw.endswith(b'\x1b[201~'):
+    raw+=os.read(0,1)
+draft=raw.removeprefix(b'\x1b[200~').removesuffix(b'\x1b[201~')
+os.write(1,draft.replace(b'\n',b'\r\n'))
+assert os.read(0,1)==b'\r'
+open(sys.argv[1],'wb').write(draft)
+os.write(1,'\r\n❯ '.encode())
+import time;time.sleep(30)
+""")
     def tmux(*args):
         return subprocess.run(['tmux','-L',socket_name,*args],capture_output=True,text=True,timeout=10,check=True)
-    tmux('new-session','-d','-s',session,shlex.join([sys.executable,str(worker),str(output)]))
+    tmux('new-session','-d','-x','150','-s',session,shlex.join([sys.executable,str(worker),str(output)]))
     try:
         pane,pid,socket_path,server_pid=tmux('display-message','-p','-t',session,
             '#{pane_id} #{pane_pid} #{socket_path} #{pid}').stdout.strip().split()
@@ -558,7 +598,7 @@ def test_real_tmux_notification_uses_only_own_socket_and_completes_fact(launch,s
               'pane_id':pane,'pid':int(pid),'process_start':start}
         monkeypatch.setattr(delivery,'live_rows',lambda launch_id:[['session.json',live]])
         deadline=time.monotonic()+5
-        while delivery.tmux_target() is None:
+        while delivery.tmux_target() is None or '❯' not in tmux('capture-pane','-p','-t',pane).stdout:
             assert time.monotonic()<deadline, 'synthetic provider did not become the pane process'
             time.sleep(.03)
         mid=send(server)
@@ -596,6 +636,28 @@ def test_child_tool_selection_uses_existing_policy_and_fixed_provider_home(serve
     child.write_output(child.outputs['child'],state,'child')
     servers,_,_=delivery.child_tool_plan('claude',home,str(child.isolation))
     assert servers=={'fixture-server':definition}
+
+
+def test_codex_child_only_enables_chrome_extension_when_selected(server):
+    parent=context(server,'chrome-parent',window=False)
+    prepared=parent.prepare_child({'child_client_name':'chrome-child','name':'ChromeChild',
+        'program':'codex','model':'fixture','task_description':'fixture','prepare_only':True})
+    child=api['RuntimeClient'](Path(prepared['client_config']))
+    delivery=api['runtime_delivery'](child)
+    home=delivery.directory(child.runtime_dir/'provider-home/codex')
+    config=home/'config.toml'
+    source='[plugins."chrome@openai-bundled"]\nenabled=true\n[plugins."browser@openai-bundled"]\nenabled=true\n'
+    api['atomic_bytes'](config,source.encode())
+    _, flags, _ = delivery.child_tool_plan('codex',home,str(child.isolation))
+    assert flags == ['-c', 'plugins."chrome@openai-bundled".enabled=false']
+
+    state=api['read_json'](child.outputs['child'])
+    state['tools_selection']={'base':'default','tools':{'chrome_extension':True}}
+    child.write_output(child.outputs['child'],state,'child')
+    _, flags, prompt = delivery.child_tool_plan('codex',home,str(child.isolation))
+    assert flags == ['-c', 'plugins."chrome@openai-bundled".enabled=true']
+    assert 'Chrome extension plugin' in prompt
+    assert config.read_text() == source
 
 
 def test_mail_task_replay_uses_single_parent_intent_and_never_embeds_body(server,monkeypatch):
@@ -1066,10 +1128,10 @@ def test_notification_formatter_preserves_legacy_line_markers_and_complete_bound
     assert 'Body (complete; no inbox fetch needed): first ⏎ second ⏎ third' in complete
     message['body_md'] = 'x' * 2001
     preview = formatter(message)
-    assert 'Body preview:' in preview and 'Fetch inbox to read the rest.' in preview
+    assert 'Body preview:' in preview and 'Fetch inbox to read the rest (pass include_bodies=true' in preview
     assert 'x' * 2001 not in preview
     message.pop('body_md')
-    assert formatter(message).endswith('Please call fetch_inbox to read it.')
+    assert 'Please call fetch_inbox to read it (pass include_bodies=true' in formatter(message)
 
 
 def test_app_respects_shared_execution_switches_before_cold_handoff(launch, monkeypatch):
@@ -1130,3 +1192,16 @@ def test_provider_instruction_configuration_is_explicit_and_stale_launch_is_read
     assert target.read_bytes()==stale
     delivery.instruction_configure(provider)
     assert target.read_bytes()==before
+
+
+def test_notification_formatter_carries_the_message_id_before_from():
+    api = runpy.run_path(str(ROOT / 'bin/lib/runtime_delivery.py'))
+    formatter = api['format_notification']
+    message = {'id': 44060, 'sender': {'name': 'Sender'}, 'subject': 'Topic',
+               'importance': 'high', 'body_md': 'Body.'}
+    assert formatter(message).startswith(
+        'ORRERY Mail notification: message #44060 from Sender [high]: Topic. Body ')
+    message['id'] = '44061'
+    assert formatter(message).startswith('ORRERY Mail notification: message #44061 from ')
+    message.pop('id')
+    assert formatter(message).startswith('ORRERY Mail notification: message from ')

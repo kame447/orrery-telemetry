@@ -1,5 +1,11 @@
 #!/bin/bash
 
+if [[ "${AGENTSTACK_FRESH_CLIENT_CONTEXT+x}" == x || "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
+  _ags_fresh_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  exec "${AGENTSTACK_PYTHON:-python3}" -m agentstack_mail.fresh_client child-spawn \
+    --wrapper-root "$_ags_fresh_root" "$@"
+fi
+
 # Decide explicit global context before loading any legacy environment/state.
 _ags_global_loader="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin/lib" && pwd)/global-client-loader.sh"
 . "$_ags_global_loader"
@@ -38,10 +44,11 @@ fi
 #   chrome を要求した子は warm pool を使わず cold start する。
 #
 # 子に渡す道具（base / tools。hooks/child_tools.py が解釈する）:
-#   --base default|mail-only   省略・default は今までと同じ起動。mail-only は ORRERY Mail と
+#   --base default|mail-only   default の明示は installer の既定を抑止。mail-only は ORRERY Mail と
 #                              --tools で選んだものだけを渡す（Claude は --no-chrome も付ける）
 #   --tools SPEC               繰り返し・カンマ区切り可: browser[:deviceId] / screen[:read|:operate]
-#                              / screen:<read|operate>:<server> / mcp:<server>
+#                              / screen:<read|operate>:<server> / mcp:<server> / chrome-extension (Codex)
+#   base・tools・MCP profile の省略時は installer の既定から使える項目を選ぶ。
 #   選択（mail-only かいずれかの tools）がある子は fail closed: Mail の proxy が作れない、
 #   選んだ server を写せない、computer use が有効な project での mail-only などは起動しない。
 #   これは子への方針であって、技術的な隔離ではない。
@@ -58,7 +65,7 @@ fi
 #   --model sonnet-5-5 / sonnet55 → claude-sonnet-5-5、sonnet-5 / sonnet5 → claude-sonnet-5（版つき）
 #   --model haiku/fable  → 現行の Haiku / Fable（同じ解決）。haiku-4-5 / fable-5-1 は版つき
 #   版の区切りは . でもよい（sonnet-5.5 / sonnet5.5 / opus-5.5 → それぞれ 5-5 と同じ）
-#   --codex --model 省略 → gpt-6.1-sol（CLI が古ければ gpt-6-sol、版不明なら catalog 判定）。sol も同じ。luna / astra → GPT-6、terra → GPT-5.6。
+#   --codex --model 省略 → 設定された既定、なければ従来の CLI/catalog 判定。sol / luna / astra / terra は新鮮な catalog の各系統の最新版。
 #   未知の形             → 明確なエラーで停止（claude-* 接頭の正式 ID は前方互換で素通り）
 #   ※ 正規化は normalize_claude_model() / normalize_codex_model() が担当。warm pool は要求モデルが
 #     事前起動モデル（opus / sonnet の別名の解決結果）と
@@ -101,8 +108,9 @@ set -euo pipefail
 
 HOOKS_DIR="${AGENTSTACK_HOOKS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 # Policy belongs to this launcher version, not an optional hooks override.
-CODEX_MODEL_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/dashboard/codex_models.py"
-CLAUDE_MODEL_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/dashboard/claude_models.py"
+LAUNCHER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CODEX_MODEL_HELPER="$LAUNCHER_ROOT/dashboard/codex_models.py"
+CLAUDE_MODEL_HELPER="$LAUNCHER_ROOT/dashboard/claude_models.py"
 RUNTIME_DIR="${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}"
 MANAGED_FILE="${AGENTSTACK_MANAGED_AGENTS_FILE:-$RUNTIME_DIR/managed_agents.txt}"
 MAIL_ENV="${AGENTSTACK_MAIL_ENV:-$HOME/.agentstack/mail/.env}"
@@ -226,33 +234,25 @@ _open_child_terminal() {
                 echo "[spawn_child] Opened terminal window (${child_name}, adapter: ghostty)" >&2
             fi
             ;;
-        iterm)
-            if command -v osascript >/dev/null 2>&1; then
-                # `activate` is what pulls the app in front, so it is applied
-                # only when the user asked for the child to take focus.
-                local iterm_activate=""
-                [[ "${AGENTSTACK_FOCUS_CHILD:-}" == "1" ]] && iterm_activate="activate"
-                osascript -e 'on run argv
-                  set cmd to item 1 of argv
-                  tell application "iTerm2"
-                    '"$iterm_activate"'
-                    create window with default profile command cmd
-                  end tell
-                end run' "$shell_cmd" >/dev/null 2>&1 || true
-            fi
-            ;;
-        terminal)
-            if command -v osascript >/dev/null 2>&1; then
-                local terminal_activate=""
-                [[ "${AGENTSTACK_FOCUS_CHILD:-}" == "1" ]] && terminal_activate="activate"
-                osascript -e 'on run argv
-                  set cmd to item 1 of argv
-                  tell application "Terminal"
-                    '"$terminal_activate"'
-                    do script cmd
-                  end tell
-                end run' "$shell_cmd" >/dev/null 2>&1 || true
-            fi
+        iterm|terminal)
+            # Open a one-shot .command file through LaunchServices instead of
+            # AppleScript. `open` sends no Apple Event, so an agent running in
+            # tmux never raises a macOS Automation consent dialog, and the
+            # consent guard has nothing to refuse in this script.
+            local bundle="com.apple.Terminal" open_dir open_file shell_dir
+            [[ "$adapter" == "iterm" ]] && bundle="com.googlecode.iterm2"
+            # The name becomes a file name (it titles the window), so it may
+            # not carry a path: a registered name never has a slash or a dot.
+            [[ "$child_name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || return 0
+            open_dir="$(mktemp -d "${TMPDIR:-/tmp}/orrery-attach.XXXXXX" 2>/dev/null)" || return 0
+            open_dir="$(cd "$open_dir" && pwd -P)" || return 0
+            open_file="$open_dir/$child_name.command"
+            printf -v shell_dir '%q' "$open_dir"
+            printf '#!/bin/bash\nrm -rf %s\nexec %s\n' "$shell_dir" "$shell_cmd" > "$open_file" \
+                && chmod 700 "$open_file" \
+                && env -u TMUX -u TMUX_PANE open ${open_bg[@]+"${open_bg[@]}"} -b "$bundle" "$open_file" 2>/dev/null \
+                && echo "[spawn_child] Opened terminal window (${child_name}, adapter: ${adapter})" >&2 \
+                || rm -rf "$open_dir"
             ;;
     esac
     return 0
@@ -265,6 +265,8 @@ _open_child_terminal() {
 # after the tmux child was already alive. Detach it from the launcher's critical
 # path; failures remain best-effort diagnostics from the worker above.
 open_child_terminal() {
+    # A target observation refusal must not be followed by an attach attempt.
+    [[ "${CODEX_TARGET_OBSERVATION_UNAVAILABLE:-false}" != true ]] || return 0
     [[ "$AUTO_OPEN_CHILD" == "1" ]] || return 0
     (_open_child_terminal "$1") </dev/null >/dev/null 2>&1 &
     return 0
@@ -274,7 +276,10 @@ open_child_terminal() {
 USE_CODEX=false
 HARNESS=""
 HARNESS_BACKEND=""
+HARNESS_URL_INDEX=""
+HARNESS_URL_KEY=""
 HARNESS_HELPER_MODEL=""
+HARNESS_WEB_SEARCH=""
 HARNESS_STATE=""
 HARNESS_HELPER="${AGENTSTACK_HARNESS_CHILD_HELPER:-$HOOKS_DIR/harness_child.py}"
 CLAUDE_MODEL=""
@@ -337,6 +342,30 @@ while [[ "${1:-}" == --* ]]; do
                 exit 1
             fi
             HARNESS_HELPER_MODEL="$2"
+            shift 2
+            ;;
+        --web-search)
+            if [[ $# -lt 2 || ( "${2:-}" != exa && "${2:-}" != searxng ) ]]; then
+                echo "Error: --web-search は exa または searxng を指定してください" >&2
+                exit 1
+            fi
+            HARNESS_WEB_SEARCH="$2"
+            shift 2
+            ;;
+        --url-index)
+            if [[ $# -lt 2 || ! "${2:-}" =~ ^[0-9]+$ ]]; then
+                echo "Error: --url-index requires a nonnegative integer" >&2
+                exit 1
+            fi
+            HARNESS_URL_INDEX="$2"
+            shift 2
+            ;;
+        --url-key)
+            if [[ $# -lt 2 || ! "${2:-}" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "Error: --url-key requires a configured URL fingerprint" >&2
+                exit 1
+            fi
+            HARNESS_URL_KEY="$2"
             shift 2
             ;;
         --model)
@@ -441,8 +470,8 @@ done
 
 if [[ -n "$HARNESS" || -n "$HARNESS_BACKEND" ]]; then
     case "$HARNESS:$HARNESS_BACKEND" in
-        dsh:deepseek|dsh:strata|hermes:deepseek|hermes:strata) ;;
-        *) echo "Error: --harness dsh|hermes requires --backend deepseek|strata" >&2; exit 1 ;;
+        dsh:?*|hermes:?*) ;; # The shared helper validates the declared connection below.
+        *) echo "Error: --harness dsh|hermes requires --backend CONNECTION_ID" >&2; exit 1 ;;
     esac
     if [[ "$USE_CODEX" == true || "$CODEX_MCP_PROFILE_CLI" == true \
         || "$CLAUDE_CHILD_CHROME_CLI" == true ]]; then
@@ -451,11 +480,22 @@ if [[ -n "$HARNESS" || -n "$HARNESS_BACKEND" ]]; then
     fi
     "${AGENTSTACK_PYTHON:-python3}" "$HARNESS_HELPER" validate --harness "$HARNESS" \
         --backend "$HARNESS_BACKEND" --model "$CLAUDE_MODEL" \
-        --manifest "${AGENTSTACK_MANAGED_SPAWN_CONFIG:-}" ${CODEX_EFFORT:+--effort "$CODEX_EFFORT"} || exit 1
+        --manifest "${AGENTSTACK_MANAGED_SPAWN_CONFIG:-}" ${HARNESS_URL_INDEX:+--url-index "$HARNESS_URL_INDEX"} \
+        ${HARNESS_URL_KEY:+--url-key "$HARNESS_URL_KEY"} \
+        ${CODEX_EFFORT:+--effort "$CODEX_EFFORT"} || exit 1
+fi
+
+if [[ ( -n "$HARNESS_URL_INDEX" || -n "$HARNESS_URL_KEY" ) && -z "$HARNESS" ]]; then
+    echo "Error: --url-index requires --harness" >&2
+    exit 1
 fi
 
 if [[ -n "$HARNESS_HELPER_MODEL" && -z "$HARNESS" ]]; then
     echo "Error: --helper-model requires --harness" >&2
+    exit 1
+fi
+if [[ -n "$HARNESS_WEB_SEARCH" && -z "$HARNESS" ]]; then
+    echo "Error: --web-search には --harness が必要です" >&2
     exit 1
 fi
 
@@ -499,12 +539,7 @@ fi
 # Tools selection. Parsed here so that an invalid request stops before any
 # registration or tmux work; what can only be checked in the child's final
 # directory (servers, computer use) is checked again just before launch.
-if [[ -n "$HARNESS" && -n "${AGENTSTACK_CHILD_DEFAULT_TOOLS:-}" \
-        && -z "$CHILD_TOOLS_BASE" && ${#CHILD_TOOLS_ARGS[@]} -eq 0 ]]; then
-    echo "Error: native_default_tools_unsupported: choose explicit --base and --tools for this harness" >&2
-    exit 1
-fi
-if [[ -n "${AGENTSTACK_CHILD_DEFAULT_TOOLS:-}" && -z "$HARNESS" ]]; then
+if [[ -n "${AGENTSTACK_CHILD_DEFAULT_TOOLS:-}" ]]; then
     # Resolve defaults only after the final directory is known. Explicit base
     # or tools/profile bypass them entirely, including --base default and the
     # legacy --codex-mcp reduction. Defaults must never widen that reduction.
@@ -920,6 +955,7 @@ prepare_codex_child_resume_state() {
         --runtime-dir "$RUNTIME_DIR" \
         --agent-name "$agent_name" \
         --project-key "$PROJECT_KEY" \
+        --codex-standalone "$STANDALONE" \
         --mcp-profile "$mcp_profile" --program codex --parent-agent "$(recordable_parent_name)" ${generation_args[@]+"${generation_args[@]}"}
 }
 
@@ -1029,6 +1065,9 @@ resolve_claude_child_bin() {
     fi
     declare -F claude_child_bin >/dev/null || return 0
     CLAUDE_CHILD_BIN="$(claude_child_bin "$CHILD_SHELL")"
+    if [[ -z "$CLAUDE_CHILD_BIN" ]]; then
+        echo "Error: Claude Code CLI (claude) not found in the child shell. See https://github.com/gyroid-eth/orrery/blob/master/docs/install.md" >&2
+    fi
 }
 
 # A warm session may have been started before the catalog changed. The status
@@ -1216,11 +1255,13 @@ maybe_create_worktree() {
     fi
 
     echo "[spawn_child] Creating git worktree: $worktree_dir (branch: $branch_name, base: $base_label)" >&2
+    agentstack_record_spawn_phase checkout
     # set -u 下で空配列展開を許容する慣用句: ${base_args[@]+"${base_args[@]}"}
     if ! git -C "$source_dir" worktree add "$worktree_dir" -b "$branch_name" ${base_args[@]+"${base_args[@]}"} >&2; then
         echo "Error: git worktree add failed" >&2
         return 1
     fi
+    agentstack_record_spawn_phase startup
 
     WORKTREE_DIR="$worktree_dir"
     WORKTREE_SOURCE="$source_dir"
@@ -1255,13 +1296,12 @@ cleanup_worktree() {
 # the child's login shell can word-split it (unquoted command substitution,
 # which zsh and bash both expand).
 #
-# The policy comes from AGENTSTACK_CODEX_CHILD_APPROVAL (installer setting,
-# default `never`): a spawned child works unattended, so every "may I run this"
-# prompt is a stall nobody is watching. The probe resolves the binary the same
-# way the child will (PATH plus ~/.local/bin, or AGENTSTACK_CODEX_BIN); when
-# the dashboard's minimal launchd PATH cannot find codex at all, the modern flag
-# is emitted instead of nothing — an empty result silently reverted every child
-# to Codex's own `on-request` default (2026-09-04).
+# A standalone Codex uses its configured approval policy. A parented Codex
+# uses AGENTSTACK_CODEX_CHILD_APPROVAL (installer setting, default `never`)
+# because an unattended child has nobody to answer prompts. The probe resolves
+# it the same way as the child (PATH plus ~/.local/bin or AGENTSTACK_CODEX_BIN).
+# If the dashboard's minimal launchd PATH cannot find Codex, the launcher emits
+# the modern flag to preserve the child policy (2026-09-04).
 # The child's tmux session runs `<shell> -lc '<launch>'`. This used to be a
 # hard-coded zsh path, which does not exist on a stock Ubuntu (WSL2 included):
 # the session died two seconds after spawn with nothing in the pane. Prefer zsh
@@ -1319,8 +1359,113 @@ CODEX_WATCH_END_BY=105
 # installer now persists AGENTSTACK_CODEX_BIN; this is the fallback for
 # installs that predate it and for hosts where the setting is empty.
 # The env.sh reader defines functions only; binary rules are loaded above.
+# Workspace policy belongs to this launcher version, not an unrelated hooks
+# override (which may only customize cleanup or reminders).
+PROJECT_CONTEXT_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/project-context.sh"
+[[ -f "$PROJECT_CONTEXT_HELPER" ]] || PROJECT_CONTEXT_HELPER="$HOOKS_DIR/project-context.sh"
 # shellcheck disable=SC1090
-[[ -f "$HOOKS_DIR/project-context.sh" ]] && . "$HOOKS_DIR/project-context.sh"
+[[ -f "$PROJECT_CONTEXT_HELPER" ]] && . "$PROJECT_CONTEXT_HELPER"
+export AGENTSTACK_CHILD_SANDBOX="$(agentstack_resolve_setting AGENTSTACK_CHILD_SANDBOX \
+    "${AGENTSTACK_CHILD_SANDBOX:-}" off "${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}/env.sh")"
+
+# A delegated child keeps its parent's Mail namespace, but its workspace is
+# always the directory it will actually launch in. Runtime roots from a parent
+# or a previous tmux server are outputs, never extra-root configuration.
+prepare_child_workspace_context() {
+    if ! declare -F agentstack_apply_workspace_context >/dev/null; then
+        echo "Error: workspace context helper is unavailable; refusing child launch" >&2
+        return 1
+    fi
+    agentstack_apply_workspace_context "$WORK_DIR" "$PROJECT_KEY" || return 1
+    WORK_DIR="$AGENTSTACK_PROJECT_WORK_DIR"
+}
+
+append_child_workspace_environment() {
+    local name
+    for name in AGENTSTACK_PROJECT_REPOSITORY AGENTSTACK_PROJECT_WORK_DIR \
+        AGENTSTACK_PROJECT_WORKTREE_ROOT AGENTSTACK_PROTECTED_ROOTS AGENTSTACK_EXTRA_PROTECTED_ROOTS \
+        AGENTSTACK_PROTECTION_CONTEXT; do
+        TMUX_ENV_ARGS+=(-e "$name=${!name:-}")
+    done
+    TMUX_ENV_ARGS+=(-e "AGENTSTACK_PROJECT_CONTEXT=" -e "AGENTSTACK_LOOKUP_PROJECT_KEY=")
+    # Separate launch snapshots survive env.sh loaded by a login profile.
+    TMUX_ENV_ARGS+=(-e "AGENTSTACK_LAUNCH_WORK_DIR=$WORK_DIR"
+        -e "AGENTSTACK_LAUNCH_PROJECT_KEY=$PROJECT_KEY"
+        -e "AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS=$AGENTSTACK_EXTRA_PROTECTED_ROOTS"
+        -e "AGENTSTACK_LAUNCH_CONTEXT_HELPER=$PROJECT_CONTEXT_HELPER")
+    # The private note is optional and belongs to this launch attempt.
+    CHILD_SHELL_LOG="$(mktemp "$CHILD_STATE_DIR/$CHILD_NAME.launch-note.XXXXXX" 2>/dev/null)" || CHILD_SHELL_LOG=""
+    TMUX_ENV_ARGS+=(-e "AGENTSTACK_LAUNCH_SHELL_LOG=$CHILD_SHELL_LOG")
+}
+
+# Record only the stage and exit status. The workspace helper can add a fixed
+# Git failure code. The original commands keep their stderr and status.
+# Double quotes only: the launch commands embed this in single quotes.
+CHILD_WORKSPACE_PRELUDE='_ags_note="${AGENTSTACK_LAUNCH_SHELL_LOG:-}"; _ags_record() { if [ -f "$_ags_note" ]; then (printf "%s\n" "$1" >>"$_ags_note") 2>/dev/null || :; fi; }; _ags_record "stage=entered"; cd "$AGENTSTACK_LAUNCH_WORK_DIR" || { _ags_rc=$?; _ags_record "stage=cd exit=$_ags_rc"; exit "$_ags_rc"; }; _ags_workspace_context="$(AGENTSTACK_EXTRA_PROTECTED_ROOTS="$AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS" /bin/bash "$AGENTSTACK_LAUNCH_CONTEXT_HELPER" workspace-context-exports "$PWD" "$AGENTSTACK_LAUNCH_PROJECT_KEY")" || { _ags_rc=$?; _ags_record "stage=workspace exit=$_ags_rc"; exit "$_ags_rc"; }; eval "$_ags_workspace_context"; unset -f _ags_record; unset _ags_workspace_context _ags_note _ags_rc AGENTSTACK_LAUNCH_SHELL_LOG AGENTSTACK_LAUNCH_WORK_DIR AGENTSTACK_LAUNCH_PROJECT_KEY AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS AGENTSTACK_LAUNCH_CONTEXT_HELPER;'
+
+# One machine-readable cause for the dashboard (dashboard/spawn_failure.py).
+# Only a fixed code, integers and a fixed CLI name; never launcher text.
+launch_failure() {
+    echo "[launch-failure] $*" >&2
+}
+
+require_codex_hook_approval() {
+    local status=0
+    "${AGENTSTACK_PYTHON:-python3}" -B "$LAUNCHER_ROOT/scripts/codex_plugin_trust.py" check \
+        --codex-binary "$CHILD_CODEX_BIN" --shared-codex-home "${CHILD_CODEX_HOME:-${CODEX_HOME:-$HOME/.codex}}" \
+        --cwd "$WORK_DIR" >&2 || status=$?
+    case "$status" in
+        0) return 0 ;;
+        20) launch_failure "code=codex_hook_review cli=Codex" ;;
+        *) launch_failure "code=codex_hook_status cli=Codex" ;;
+    esac
+    return 1
+}
+
+discard_child_shell_log() {
+    [[ -z "${CHILD_SHELL_LOG:-}" ]] || rm -f "$CHILD_SHELL_LOG" 2>/dev/null || true
+}
+
+# A child whose session ended before its CLI was ready. The login shell's own
+# note comes first; otherwise how long the session lived.
+report_child_early_exit() {
+    local cli="$1" waited="$2" line stage="" status="" kind="" code=early_exit
+    if [[ -n "${CHILD_SHELL_LOG:-}" && -f "$CHILD_SHELL_LOG" ]]; then
+        [[ -s "$CHILD_SHELL_LOG" ]] || code=login_exit
+        while IFS= read -r line; do
+            if [[ "$line" == kind=git_metadata ]]; then
+                kind=git_metadata
+            elif [[ "$line" =~ ^stage=(cd|workspace)\ exit=([0-9]{1,3})$ ]]; then
+                stage="${BASH_REMATCH[1]}" status="${BASH_REMATCH[2]}"
+            fi
+        done < <(head -c 128 "$CHILD_SHELL_LOG" 2>/dev/null)
+    fi
+    discard_child_shell_log
+    if [[ "$stage" == cd ]]; then
+        code=cd_failed
+    elif [[ "$stage" == workspace ]]; then
+        code="${kind:-workspace}"
+    fi
+    launch_failure "code=$code cli=$cli seconds=$waited${status:+ exit=$status}"
+}
+
+codex_child_environment_exports_quoted() {
+    # Login profiles can reload the default install. Restore the launcher
+    # settings inside the login command, before workspace resolution or hooks.
+    local setting assignment exports="" single_quote="'" quote_escape="'\"'\"'"
+    for setting in "${TMUX_ENV_ARGS[@]}"; do
+        case "${setting%%=*}" in
+            PROJECT_KEY|AGENTSTACK_PROJECT_KEY|AGENTSTACK_HOME|AGENTSTACK_HOOKS_DIR|AGENTSTACK_RUNTIME_DIR|\
+            AGENTSTACK_MCP_URL|AGENTSTACK_MAIL_ENV|AGENTSTACK_MAIL_HTTP_BEARER_MODE|\
+            AGENTSTACK_PYTHON|AGENTSTACK_CHILD_RESUME_RETENTION_DAYS)
+                printf -v assignment 'export %s=%q; ' "${setting%%=*}" "${setting#*=}"
+                exports+="$assignment"
+                ;;
+        esac
+    done
+    # tmux evaluates the single-quoted login command in an outer shell.
+    printf '%s' "${exports//$single_quote/$quote_escape}"
+}
 
 codex_search_path() {
     codex_launch_search_path "$@"
@@ -1352,13 +1497,16 @@ resolve_codex_bin() {
     local codex_bin
     codex_bin="$(find_codex_bin)"
     if [[ -z "$codex_bin" ]]; then
-        echo "Error: no usable Codex CLI found (reasons above, if any candidate was found). Install Codex where this shell can run it, or set AGENTSTACK_CODEX_BIN to its path (on WSL, a codex under /mnt is the Windows install and cannot run here)." >&2
+        echo "Error: no usable Codex CLI found (reasons above, if any candidate was found). Install Codex where this shell can run it, or set AGENTSTACK_CODEX_BIN to its path (on WSL, a codex under /mnt is the Windows install and cannot run here). See https://github.com/gyroid-eth/orrery/blob/master/docs/install.md" >&2
         return 1
     fi
     printf '%s\n' "$codex_bin"
 }
 
 codex_approval_flags() {
+    if [[ "${USE_CODEX:-false}" == true && "${STANDALONE:-false}" == true ]]; then
+        return 0
+    fi
     local help_text codex_bin policy
     policy="${AGENTSTACK_CODEX_CHILD_APPROVAL:-never}"
     codex_bin="$(find_codex_bin)"
@@ -1388,6 +1536,25 @@ codex_approval_flags() {
     fi
     # Help answered and names neither flag: emit nothing and let codex use its
     # own defaults rather than passing an argument this build will reject.
+}
+
+codex_permission_flags() {
+    local sandbox approval
+    if [[ "$STANDALONE" != true ]]; then
+        approval="$(codex_approval_flags)"
+        sandbox=workspace-write
+        [[ "${AGENTSTACK_CHILD_SANDBOX:-off}" != off ]] || sandbox=danger-full-access
+        printf '%s\n' "--sandbox $sandbox${approval:+ $approval}"
+        return
+    fi
+    sandbox="$(agentstack_resolve_setting AGENTSTACK_CODEX_SANDBOX \
+        "${AGENTSTACK_CODEX_SANDBOX:-}" workspace-write "${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}/env.sh")"
+    if [[ "$sandbox" == danger-full-access ]]; then
+        printf '%s\n' '--sandbox danger-full-access --ask-for-approval never'
+    else
+        approval="$(codex_approval_flags)"
+        printf '%s\n' "--sandbox workspace-write${approval:+ $approval}"
+    fi
 }
 
 # Writable roots for a Codex child, ':'-separated, handed to the child through
@@ -1453,11 +1620,30 @@ codex_network_flags() {
     esac
 }
 
-# True while the child's tmux session still exists. A child that died (bad
-# flag, crash, sign-in failure) must fail fast instead of burning the whole
-# readiness timeout.
+# 0 = present, 1 = explicit absence, 2 = observation unavailable. An admitted
+# target read can fail because process evidence is unavailable in the parent's
+# sandbox; that does not mean the child died. Never fall back to raw tmux.
 codex_session_alive() {
-    tmux has-session -t "=$1" 2>/dev/null
+    local reply rc
+    CODEX_SESSION_OBSERVATION_REASON=unknown
+    CODEX_SESSION_OBSERVATION_RC=0
+    if reply="$(tmux has-session -t "=$1" 2>&1)"; then
+        return 0
+    else
+        rc=$?
+    fi
+    CODEX_SESSION_OBSERVATION_RC="$rc"
+    if [[ "$rc" == 1 ]]; then
+        case "$reply" in
+            "can't find session: "*|"no sessions"|"no server running on "*|"error connecting to "*" (No such file or directory)") return 1 ;;
+        esac
+    fi
+    # Persist only a fixed diagnostic code, never arbitrary stderr, screen
+    # contents, task text, socket paths or credentials in the incident log.
+    if [[ "$reply" =~ ^[A-Z][A-Z_]{1,63}$ ]]; then
+        CODEX_SESSION_OBSERVATION_REASON="$reply"
+    fi
+    return 2
 }
 
 # Last N non-blank lines of a pane capture. `capture-pane` pads the output to
@@ -1500,42 +1686,34 @@ codex_accept_trust_dialog() {
     local attempt="$2"
     local max_attempts="$3"
     local log_prefix="${4:-spawn_child}"
+    local detected_screen="$5"
     if (( attempt > max_attempts )); then
         echo "[$log_prefix] Trust dialog persisted after ${max_attempts} attempts; aborting" >&2
         return 1
     fi
-    local pane_text
-    pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
-    # The legacy C-m is allowed only for a screen positively identified as the
-    # old dialog. The new dialog, an empty capture, or anything unrecognised
-    # gets Enter only once the "1. Trust ..." row is seen selected: a narrow
-    # pane can wrap the label ("1. Trust and" / "continue"), and Enter on
-    # "Quit" ends the child.
-    if printf '%s' "$pane_text" | grep -q "Do you trust" \
-        && ! printf '%s' "$pane_text" | grep -qE "Trust this folder|Trust and|enter continue"; then
+    local pane_text selected
+    pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null)" || return 0
+    [[ "$pane_text" == "$detected_screen" ]] || return 0
+    selected="$(codex_trust_screen_up "$pane_text" selection)" || return 0
+    if [[ "$selected" == 2 ]]; then
+        tmux send-keys -t "$session_name" Up || return 0
+        sleep 1
+        pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null)" || return 0
+        selected="$(codex_trust_screen_up "$pane_text" selection)" || return 0
+        [[ "$(codex_trust_without_selection "$pane_text")" == "$(codex_trust_without_selection "$detected_screen")" ]] || return 0
+    fi
+    if [[ "$selected" == 1 ]]; then
         echo "[$log_prefix] Trust dialog detected; accepting with C-m (${attempt}/${max_attempts})" >&2
         tmux send-keys -t "$session_name" C-m
-        return 0
-    fi
-    if ! codex_trust_row_selected "$pane_text"; then
-        tmux send-keys -t "$session_name" Up
-        sleep 1
-        pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
-    fi
-    if codex_trust_row_selected "$pane_text"; then
-        echo "[$log_prefix] Trust dialog detected; selecting 'Trust and continue' with C-m (${attempt}/${max_attempts})" >&2
-        tmux send-keys -t "$session_name" C-m
-    else
-        echo "[$log_prefix] Trust dialog detected but 'Trust and continue' is not selected; not pressing Enter (${attempt}/${max_attempts})" >&2
     fi
     return 0
 }
 
-# The selected row is the cursor glyph followed by "1. Trust"; the rest of the
-# label may have wrapped onto the next line.
-codex_trust_row_selected() {
-    printf '%s' "$1" | pane_normalize_nbsp \
-        | grep -qE '^[[:space:]]*(›|❯|>)[[:space:]]*1\.[[:space:]]*Trust([[:space:]]|$)'
+# Up may move the selection cursor. Every other line, including the directory
+# being trusted, must still match the original screen.
+codex_trust_without_selection() {
+    printf '%s\n' "$1" | pane_normalize_nbsp \
+        | sed -E 's/^[[:space:]]*(›|❯|>)?[[:space:]]*([12]\.[[:space:]]+(Trust and( continue)?|Yes, continue|Quit|Back to Agent Command Center|No, quit))[[:space:]]*$/\2/'
 }
 
 # Claude Code shows the same trust gate on a directory it has never opened.
@@ -1700,15 +1878,22 @@ claude_accept_trust_dialog() {
 # "Claude in Chrome extension detected" (first start after the extension was
 # installed) decides the user's default browser setting, so answering it --
 # even with its default "No" or Esc -- may change every later Claude session,
-# the parent's included. The launcher never answers it: it stops at once, saves
-# the screen and tells the operator to answer it themselves. Two cues are
-# required so a wording change is not mistaken for another screen.
+# the parent's included. Never answer it automatically. This broad guard also
+# protects unusual variants from trust-key handling. The shared screen parser
+# recognizes the current choice when it can be left open for the operator.
 claude_user_prompt_present() {
     local text
     text="$(printf '%s' "$1" | pane_normalize_nbsp)"
     printf '%s' "$text" | grep -qiF "Claude in Chrome extension detected" && return 0
     printf '%s' "$text" | grep -qiF "keep browser tools off" \
         && printf '%s' "$text" | grep -qiF "use my browser"
+}
+
+claude_chrome_question_current() {
+    local reader
+    reader="$(dirname "$_ags_global_loader")/terminal_state.py"
+    if [[ ! -f "$reader" ]]; then reader="$(dirname "$_ags_global_loader")/../../dashboard/terminal_state.py"; fi
+    printf '%s' "$1" | python3 "$reader" claude-chrome-question
 }
 
 # Claude Code's first-run setup appears in every new session until it has been
@@ -1734,14 +1919,26 @@ claude_onboarding_present() {
         && printf '%s' "$text" | grep -qiE "Security notes|Login successful"
 }
 
-# Another one-time question for the user, seen on a fresh Windows/WSL machine
-# with 2.1.289 (2026-10-04): "Try the new fullscreen renderer?" with "Yes" and
-# "Not now". Like the Chrome question its answer is the user's setting.
-claude_renderer_question_present() {
-    local text
-    text="$(printf '%s' "$1" | pane_normalize_nbsp)"
-    printf '%s' "$text" | grep -qiF "fullscreen renderer" \
-        && printf '%s' "$text" | grep -qiF "Not now"
+# A notice can be modal without a selected row. Match the active footer and
+# get the first line of its block, using the footer's indentation to stay
+# inside the dialog when an earlier prompt or reply is still visible.
+claude_notice_title() {
+    printf '%s\n' "$1" | pane_normalize_nbsp | LC_ALL=C awk '
+        function trim(t) { sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t); return t }
+        { line[NR] = $0 }
+        END {
+            n = NR
+            while (n > 0 && trim(line[n]) == "") n--
+            footer = trim(line[n])
+            if (footer !~ /^Enter to (continue|confirm)[[:space:]]+·[[:space:]]+Esc to (close|cancel)$/) exit
+            column = match(line[n], /[^[:space:]]/)
+            first = n
+            for (i = n - 1; i >= 1; i--) {
+                if (trim(line[i]) == "" || match(line[i], /[^[:space:]]/) < column) break
+                first = i
+            }
+            print (first < n ? substr(trim(line[first]), 1, 120) : "startup notice")
+        }'
 }
 
 # The child has already answered its launch prompt: the prompt's echo
@@ -1793,6 +1990,14 @@ claude_failure_screen() {
 # screen survives the cleanup that removes the session.
 claude_record_failure() {
     local session_name="$1" reason="$2" fallback="$3" screen
+    case "$reason" in
+        "Claude asked the user about Claude in Chrome"*|"Claude Code is asking a one-time question"*)
+            launch_failure "code=cli_question cli=Claude" ;;
+        "Claude Code's first-run setup"*) launch_failure "code=cli_setup cli=Claude" ;;
+        "Claude trust dialog persisted"*|"Claude showed an unrecognised choice screen"*)
+            launch_failure "code=cli_screen cli=Claude" ;;
+        "Claude readiness timeout"*) launch_failure "code=not_ready cli=Claude" ;;
+    esac
     screen="$(claude_failure_screen "$session_name" "$fallback")"
     spawn_note "$reason ($session_name). Last screen (up to 40 non-blank lines):
 $(printf '%s\n' "${screen:-<empty>}" | sed 's/^/    | /')"
@@ -1850,6 +2055,7 @@ claude_prompt_echo_head() {
 wait_for_claude_ready() {
     local session_name="$1" log_prefix="$2"
     local waited=0 pane_text="" last_seen="" trust_attempts=0 trust_max=5 choice_since=-1 state last choice_kind
+    local answered notice_title
     # Each failure records the screen first and prints its short reason and
     # what to do last: the dashboard shows only the tail of the launcher log.
     while [[ $waited -lt $CLAUDE_READY_WAIT_MAX ]]; do
@@ -1860,24 +2066,29 @@ wait_for_claude_ready() {
         # Keep the last screen actually seen: once the session is gone, the
         # capture fails and would leave an empty record.
         [[ -n "$pane_text" ]] && last_seen="$pane_text"
-        if claude_answered_launch_prompt "$pane_text"; then
-            if claude_user_prompt_present "$pane_text" || claude_renderer_question_present "$pane_text" \
-                || [[ "$(claude_choice_block_kind "$(claude_strip_prompt_echo "$pane_text")")" != none ]]; then
+        answered=false
+        claude_answered_launch_prompt "$pane_text" && answered=true
+        pane_text="$(claude_strip_prompt_echo "$pane_text")"
+        choice_kind="$(claude_choice_block_kind "$pane_text")"
+        notice_title=""
+        if [[ "$choice_kind" != trust-* ]]; then
+            notice_title="$(claude_notice_title "$pane_text")"
+        fi
+        if [[ "$answered" == true ]]; then
+            if claude_user_prompt_present "$pane_text" || [[ -n "$notice_title" || "$choice_kind" != none ]]; then
                 echo "[$log_prefix] Claude has answered its first prompt and is now showing a question for you; it is left unanswered in the child's pane: $(printf '%s' "$pane_text" | pane_normalize_nbsp | pane_nonblank_tail 1 | cut -c1-120)" >&2
             fi
             return 0
         fi
-        pane_text="$(claude_strip_prompt_echo "$pane_text")"
         if claude_user_prompt_present "$pane_text"; then
+            if claude_chrome_question_current "$pane_text"; then
+                CLAUDE_WAITING_FOR_CHROME=true
+                echo "[$log_prefix] Waiting for your Claude in Chrome choice. Answer it in the child's terminal. No key was sent." >&2
+                return 0
+            fi
             claude_record_failure "$session_name" "Claude asked the user about Claude in Chrome; not answered by the launcher" "$last_seen"
             echo "[$log_prefix] Aborting: Claude Code is asking the user a one-time question about Claude in Chrome (\"Claude in Chrome extension detected\"). No key was sent: the answer may become the default for all later Claude sessions, so ORRERY leaves it to you. Open 'claude' once in a normal terminal and answer it yourself (or choose with /chrome), then launch the child again." >&2
             spawn_reason "Claude Code is asking a one-time question about Claude in Chrome. Run 'claude' once in a terminal and answer it, then launch the child again."
-            return 1
-        fi
-        if claude_renderer_question_present "$pane_text"; then
-            claude_record_failure "$session_name" "Claude asked the user about the fullscreen renderer; not answered by the launcher" "$last_seen"
-            echo "[$log_prefix] Aborting: Claude Code is asking a one-time question (\"Try the new fullscreen renderer?\"). No key was sent: the answer is your setting, so ORRERY leaves it to you." >&2
-            spawn_reason "Claude Code is asking a one-time question (Try the new fullscreen renderer?). Run 'claude' once in a terminal and answer it, then launch the child again."
             return 1
         fi
         if claude_onboarding_present "$pane_text"; then
@@ -1886,7 +2097,12 @@ wait_for_claude_ready() {
             spawn_reason "Claude Code's first-run setup is not finished on this machine. Run 'claude' once in a terminal and go through text style, login, Security notes and trusting the folder until the normal input prompt appears, then /exit (if a 'claude' window is still on those screens, finish it there). Then launch the child again."
             return 1
         fi
-        choice_kind="$(claude_choice_block_kind "$pane_text")"
+        if [[ -n "$notice_title" ]]; then
+            claude_record_failure "$session_name" "Claude Code is asking a one-time question ($notice_title); not answered by the launcher" "$last_seen"
+            echo "[$log_prefix] Aborting: Claude Code is asking a one-time question ($notice_title). No key was sent." >&2
+            spawn_reason "Claude Code is asking a one-time question ($notice_title). Run 'claude' once in a terminal and answer it, then launch the child again."
+            return 1
+        fi
         if [[ "$choice_kind" == trust-* ]]; then
             trust_attempts=$((trust_attempts + 1))
             if ! claude_accept_trust_dialog \
@@ -1918,6 +2134,7 @@ wait_for_claude_ready() {
         fi
         if ! tmux has-session -t "=$session_name" 2>/dev/null; then
             claude_record_failure "$session_name" "Claude terminated before readiness" "$last_seen"
+            report_child_early_exit Claude "$waited"
             echo "[$log_prefix] Claude session '$session_name' died after ${waited}s (last screen above and in $SPAWN_INCIDENT_LOG)." >&2
             echo "[$log_prefix] Aborting: Claude terminated before readiness." >&2
             return 1
@@ -2148,30 +2365,42 @@ codex_initial_task_status() {
 # - Codex 0.158: "Trust this folder?" (under "Folder access"), the option pair
 #   "1. Trust and continue" / "2. Quit" with the selection cursor on one of
 #   them, and "enter continue · esc quit" as the last line.
+# - Codex 0.167.2 and 0.171: the same trust choice, but "2. Back to Agent
+#   Command Center" and "enter continue · esc back". Match the option/footer
+#   as a pair; the separate "Open restricted" screen must get no keys.
 # - Older Codex: "Do you trust the contents of this directory?", the pair
 #   "1. Yes, continue" / "2. No, quit" with the cursor, and "Press enter to
 #   continue" as the last line.
 # Model and sign-in screens get no keys: their current layouts have not been
 # seen on a real screen, and a guess could answer a quoted phrase instead.
 codex_trust_screen_up() {
-    local region last
+    local region last title trust_row exit_row first second selected
     region="$(printf '%s\n' "$1" | pane_normalize_nbsp | pane_nonblank_tail 12)"
     printf '%s' "$region" | grep -qE 'Ask Codex to do anything|\? for shortcuts|esc to interrupt' && return 1
-    printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)[[:space:]]*[12]\.' || return 1
     last="$(printf '%s' "$region" | tail -n 1)"
-    if [[ "$last" =~ ^[[:space:]]*enter\ continue\ ·\ esc\ quit[[:space:]]*$ ]]; then
-        printf '%s' "$region" | grep -qE '^[[:space:]]*Trust this folder\?' \
-            && printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)?[[:space:]]*1\.[[:space:]]*Trust and( continue)?[[:space:]]*$' \
-            && printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)?[[:space:]]*2\.[[:space:]]*Quit[[:space:]]*$'
-        return
+    if [[ "$last" =~ ^[[:space:]]*enter\ continue\ ·\ esc\ (quit|back)[[:space:]]*$ ]]; then
+        title='^[[:space:]]*Trust this folder\?'
+        trust_row='Trust and( continue)?'
+        case "${BASH_REMATCH[1]}" in
+            quit) exit_row='Quit' ;;
+            back) exit_row='Back to Agent Command Center' ;;
+        esac
+    elif [[ "$last" =~ ^[[:space:]]*Press\ enter\ to\ continue[[:space:]]*$ ]]; then
+        title='Do you trust the contents of this directory\?'
+        trust_row='Yes, continue'
+        exit_row='No, quit'
+    else
+        return 1
     fi
-    if [[ "$last" =~ ^[[:space:]]*Press\ enter\ to\ continue[[:space:]]*$ ]]; then
-        printf '%s' "$region" | grep -qE 'Do you trust the contents of this directory\?' \
-            && printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)?[[:space:]]*1\.[[:space:]]*Yes, continue[[:space:]]*$' \
-            && printf '%s' "$region" | grep -qE '^[[:space:]]*(›|❯|>)?[[:space:]]*2\.[[:space:]]*No, quit[[:space:]]*$'
-        return
+    printf '%s\n' "$region" | grep -qE "$title" || return 1
+    first="$(printf '%s\n' "$region" | grep -E "^[[:space:]]*(›|❯|>)?[[:space:]]*1\.[[:space:]]*$trust_row[[:space:]]*$")" || return 1
+    second="$(printf '%s\n' "$region" | grep -E "^[[:space:]]*(›|❯|>)?[[:space:]]*2\.[[:space:]]*$exit_row[[:space:]]*$")" || return 1
+    [[ "$first$second" != *$'\n'* ]] || return 1
+    selected="$(printf '%s\n' "$first" "$second" | sed -nE 's/^[[:space:]]*(›|❯|>)[[:space:]]*([12])\..*/\2/p')"
+    [[ "$selected" == 1 || "$selected" == 2 ]] || return 1
+    if [[ "${2:-}" == selection ]]; then
+        printf '%s\n' "$selected"
     fi
-    return 1
 }
 
 # Whether Codex shows a turn in progress: its status line "<verb> (<elapsed> •
@@ -2265,12 +2494,14 @@ codex_task_pinned_on_screen() {
 # 90 s where the binding is not installed (WSL, 2026-09-29). Nothing is typed
 # into the composer and nothing is resent.
 # Returns 0 when the task has started, 1 when the trust screen could not be
-# accepted, 2 when the session died, 3 when the start could not be confirmed
+# accepted, 2 for explicit session absence, 3 when observation or the start
+# could not be confirmed
 # in time (the child is left running; the caller only records a diagnostic).
 codex_watch_initial_task() {
     local session_name="$1" prompt_text="$2" log_prefix="$3" launch_path="$4" launch_id="$5"
     local waited=0 wait_max=90 trust_attempts=0 trust_max=10 pane_text
     local status=unknown bound=false turn_seen=false
+    CODEX_TARGET_OBSERVATION_UNAVAILABLE=false
     # Counted polls and wall-clock time both end the watch: the dialog handlers
     # sleep too, and the dashboard signals a launcher after 120s, whose exit
     # trap would then remove the child this watch means to leave running. So
@@ -2282,18 +2513,9 @@ codex_watch_initial_task() {
     while (( waited < wait_max && SECONDS < deadline )); do
         sleep 3
         waited=$((waited + 3))
-        # A successful admitted capture already proves this exact session is
-        # present. Reuse that read within this poll; a second has-session
-        # would repeat the same socket/PID/root proof without adding an effect.
-        local captured_alive=false
-        if pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null)"; then
-            captured_alive=true
-        fi
-        if [[ "$captured_alive" != true ]] && ! codex_session_alive "$session_name"; then
-            echo "[$log_prefix] Codex session '$session_name' died after ${waited}s; last pane output:" >&2
-            printf '%s\n' "$pane_text" | tail -15 >&2
-            return 2
-        fi
+        # This launch's verified receipt/rollout does not need process or pane
+        # access. Check it before any target observation, including in a parent
+        # sandbox that cannot run ps. A screen is never a substitute receipt.
         status="$(codex_initial_task_status "$session_name" "$prompt_text" "$launch_path" "$launch_id")"
         case "$status" in
             started)
@@ -2305,13 +2527,38 @@ codex_watch_initial_task() {
                 bound=true
                 ;;
         esac
+        # Once target observation is unavailable, never retry it or answer a
+        # trust screen. Only this launch's receipt is checked until deadline.
+        [[ "$CODEX_TARGET_OBSERVATION_UNAVAILABLE" == true ]] && continue
+        # A successful admitted capture proves presence for this poll; do not
+        # repeat the same socket/PID/root proof through has-session.
+        local captured_alive=false capture_rc=0 session_rc=0
+        if pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null)"; then
+            captured_alive=true
+        else
+            capture_rc=$?
+        fi
+        if [[ "$captured_alive" != true ]]; then
+            codex_session_alive "$session_name" || session_rc=$?
+            if [[ "$session_rc" == 1 ]]; then
+                echo "[$log_prefix] Codex session '$session_name' died after ${waited}s (explicit session absence)." >&2
+                report_child_early_exit Codex "$waited"
+                return 2
+            fi
+            # A valid has-session observation can outlive a transient capture
+            # failure. Skip pane parsing for this poll, then observe normally.
+            [[ "$session_rc" == 0 ]] && continue
+            CODEX_TARGET_OBSERVATION_UNAVAILABLE=true
+            spawn_note "WARNING: first-task confirmation unknown ($session_name): target observation unavailable; capture_rc=$capture_rc has_session_rc=${CODEX_SESSION_OBSERVATION_RC:-$session_rc} reason=${CODEX_SESSION_OBSERVATION_REASON:-unknown}. The child identity and recovery state are retained; no cleanup, task resend, replacement spawn or alternate transport. Only this launch's history receipt will be checked until the deadline; trust-screen handling and automatic attach are unavailable. Check the existing child's ORRERY Mail report."
+            continue
+        fi
         [[ "$bound" == true ]] && continue
         # A trust screen on the current screen comes first, whatever was seen
         # before: it is answered and the early end starts over.
         if codex_trust_screen_up "$pane_text"; then
             turn_seen=false
             trust_attempts=$((trust_attempts + 1))
-            codex_accept_trust_dialog "$session_name" "$trust_attempts" "$trust_max" "$log_prefix" || return 1
+            codex_accept_trust_dialog "$session_name" "$trust_attempts" "$trust_max" "$log_prefix" "$pane_text" || return 1
             sleep 3
             continue
         fi
@@ -2332,6 +2579,10 @@ codex_watch_initial_task() {
             return 3
         fi
     done
+    if [[ "$CODEX_TARGET_OBSERVATION_UNAVAILABLE" == true ]]; then
+        spawn_note "WARNING: first-task confirmation unknown ($session_name) at the startup deadline: target observation was unavailable and no verified task-start receipt arrived; child identity and recovery state retained."
+        return 3
+    fi
     local last_screen
     last_screen="$(printf '%s' "$pane_text" | pane_nonblank_tail 6 | tr '\n' '|')"
     if [[ "$bound" == true ]]; then
@@ -2459,6 +2710,9 @@ write_child_mcp_config() {
     if [[ -n "${CHILD_TOOLS_SPEC:-}" && -z "$HARNESS" ]]; then
         spec_args=(--spec "$CHILD_TOOLS_SPEC")
     fi
+    if [[ -z "$HARNESS" && -n "${CHILD_REGISTRATION_GENERATION:-}" ]]; then
+        spec_args+=(--screen-generation "$CHILD_REGISTRATION_GENERATION")
+    fi
     python3 "$HOOKS_DIR/child_tools.py" claude-config \
         ${spec_args[@]+"${spec_args[@]}"} --cwd "${WORK_DIR:-$PWD}" \
         --chrome "$([[ "${CLAUDE_CHILD_CHROME:-false}" == true ]] && echo 1 || echo 0)" \
@@ -2505,7 +2759,7 @@ write_child_codex_home() {
     [[ -n "$token_file" && -f "$token_file" && -x "$runner" && -d "$source_home" && -f "$helper" ]] || return 0
 
     local home_dir="$RUNTIME_DIR/child-agents/${child_name}.codex-home"
-    "${AGENTSTACK_PYTHON:-python3}" "$helper" build-home \
+    AGENTSTACK_CODEX_BIN="$CHILD_CODEX_BIN" "${AGENTSTACK_PYTHON:-python3}" "$helper" build-home \
         --runtime-dir "$RUNTIME_DIR" \
         --home "$home_dir" \
         --source "$source_home" \
@@ -2517,6 +2771,7 @@ write_child_codex_home() {
         --mail-env "$MAIL_ENV" \
         --bearer-mode "$HTTP_BEARER_MODE" \
         --python-bin "${AGENTSTACK_PYTHON:-}" \
+        --screen-generation "${CHILD_REGISTRATION_GENERATION:-}" \
         --mcp-profile "$mcp_profile" \
         --parent-agent "${PARENT_NAME:-}" \
         --work-dir "$WORK_DIR" \
@@ -2714,6 +2969,7 @@ CLAUDE_START_POLL_SECONDS="${AGENTSTACK_CHILD_START_POLL_SECONDS:-5}"
 CLAUDE_CHILD_ARGV_PROMPT=false
 CLAUDE_CHILD_PROMPT_FILE=""
 CLAUDE_START_CHECK=false
+CLAUDE_WAITING_FOR_CHROME=false
 # Taken just before the child is started (or its warm session gets the task):
 # the transcript of this launch begins after it.
 CLAUDE_LAUNCH_EPOCH=""
@@ -2756,17 +3012,22 @@ claude_argv_prompt() {
 # than claimed inside the conversation, where a careful model treats an identity
 # and a "no registration needed" as an injection (2026-10-01).
 claude_child_system_prompt() {
-    local child_name="$1" parent_name="$2" mcp_config="${3:-}" mail
+    local child_name="$1" parent_name="$2" mcp_config="${3:-}" embedded_task="$4" mail initial_task
     # Say how this session really reaches ORRERY Mail: only a per-child proxy
     # is "bound", and only it answers runtime_status.
     if [[ -n "$mcp_config" ]]; then
-        mail="Your ORRERY Mail connection is already bound to the name ${child_name} (mcp__orrery-mail__runtime_status shows it), so no registration or inbox check is needed first."
+        mail="Your ORRERY Mail connection is already bound to the name ${child_name} (mcp__orrery-mail__runtime_status shows it). Use this identity without registering again."
     else
         mail="The ORRERY Mail identity ${child_name} is already registered. This session has no per-child Mail proxy and reaches ORRERY Mail directly, so use the coordination route for an already-registered identity on a raw/direct connection instead of registering again."
     fi
     if [[ -n "$parent_name" ]]; then
-        printf 'This Claude Code session is the ORRERY child agent %s. The ORRERY launcher (spawn_child.sh) started it on this machine because its parent agent %s delegated a task to it; ORRERY delegation is set up on this machine by the person who runs it. The first user message is the task %s delegated. Carry it out, using your usual judgment. %s Report to %s with mcp__orrery-mail__send_message, not with any other messaging tool.' \
-            "$child_name" "$parent_name" "$parent_name" "$mail" "$parent_name"
+        if [[ "$embedded_task" == true ]]; then
+            initial_task="The first user message contains the task from ${parent_name}."
+        else
+            initial_task="The first user message tells you how to fetch the task from ${parent_name}. Fetch the task with include_bodies set to true."
+        fi
+        printf 'This Claude Code session is the ORRERY child agent %s. The ORRERY launcher (spawn_child.sh) started it on this machine because its parent agent %s delegated a task to it; ORRERY delegation is set up on this machine by the person who runs it. %s Carry out the task using your usual judgment. %s Report to %s with mcp__orrery-mail__send_message, not with any other messaging tool.' \
+            "$child_name" "$parent_name" "$initial_task" "$mail" "$parent_name"
     else
         printf 'This Claude Code session is the standalone ORRERY agent %s. The ORRERY launcher (spawn_child.sh) started it on this machine; ORRERY is set up on this machine by the person who runs it. The first user message is its task. Carry it out, using your usual judgment. %s' \
             "$child_name" "$mail"
@@ -2803,6 +3064,7 @@ claude_watch_initial_task() {
     CHILD_START_PROJECT_KEY="$PROJECT_KEY" \
     CHILD_START_WAIT_SECONDS="$CLAUDE_START_WAIT_SECONDS" \
     CHILD_START_POLL_SECONDS="$CLAUDE_START_POLL_SECONDS" \
+    CHILD_START_WAITING_FOR_CHROME="${CLAUDE_WAITING_FOR_CHROME:-false}" \
     AGENTSTACK_SPAWN_INCIDENT_LOG="$SPAWN_INCIDENT_LOG" \
         nohup "${AGENTSTACK_PYTHON:-python3}" "$HOOKS_DIR/claude-initial-task-status.py" \
         watch "$child_name" "$parent_name" "$(claude_prompt_head "$prompt_text")" "${CLAUDE_LAUNCH_EPOCH:-}" \
@@ -2816,16 +3078,13 @@ build_embedded_task_prompt() {
     local spawned_at="$3"
     local project_key="$4"
     local task_text="$5"
-    printf 'あなたは %s（親: %s）。この起動は --embed-task mode です。ORRERY Mail への登録は親が完了済み・儀式不要です。ensure_project・register_agent・fetch_inbox は実行しないでください。現在時刻: %s。project_key は %s。以下のタスクが正本です。直ちに開始し、完了したら ORRERY Mail の send_message（Claude Code の SendMessage ではない）で %s に報告してください:\n\n%s' \
+    printf 'あなたは %s（親: %s）。この起動は --embed-task mode です。ORRERY Mail への登録は親が完了済み・儀式不要です。ensure_project・register_agent は実行しないでください。起動時の確認として fetch_inbox を実行する必要はありません。後から届く ORRERY Mail の通知が途中で切れているか本文を含まず、本文を読む必要がある場合は fetch_inbox を使ってください。現在時刻: %s。project_key は %s。以下のタスクが正本です。直ちに開始し、完了したら ORRERY Mail の send_message（Claude Code の SendMessage ではない）で %s に報告してください:\n\n%s' \
         "$child_name" "$parent_name" "$spawned_at" "$project_key" \
         "$parent_name" "$task_text"
 }
 
-# The Claude child's tmux command. With chrome off, no tools selected and no
-# first prompt this must stay byte-for-byte the command used before
-# --claude-chrome existed; the tool flags (checked to hold only
-# [A-Za-z0-9_,.:-] words), --chrome and the first prompt are the only
-# additions.
+# The Claude child's tmux command. Resolve the pinned launch target after the
+# login profile, then preserve the same provider flags and cleanup policy.
 #
 # The first prompt goes in as the `claude [prompt]` argument, so it is the
 # user's first message. Pasted into the input box it arrived wrapped in
@@ -2835,7 +3094,7 @@ build_embedded_task_prompt() {
 # text travels in a private file (a tmux environment value has a size limit)
 # that the child's shell reads once and removes.
 claude_child_launch_command() {
-    local inner='export PATH="$HOME/.local/bin:$PATH"; MCP_ARGS=(); [[ -n "$CLAUDE_CHILD_MCP_CONFIG" ]] && MCP_ARGS=(--mcp-config "$CLAUDE_CHILD_MCP_CONFIG" --strict-mcp-config); "${CLAUDE_CHILD_BIN:-claude}" --model "$CLAUDE_CHILD_MODEL" "${MCP_ARGS[@]}"'
+    local inner="$CHILD_WORKSPACE_PRELUDE"' export PATH="$HOME/.local/bin:$PATH"; MCP_ARGS=(); [[ -n "$CLAUDE_CHILD_MCP_CONFIG" ]] && MCP_ARGS=(--mcp-config "$CLAUDE_CHILD_MCP_CONFIG" --strict-mcp-config); "${CLAUDE_CHILD_BIN:-claude}" --model "$CLAUDE_CHILD_MODEL" "${MCP_ARGS[@]}"'
     if [[ -n "${CLAUDE_CHILD_TOOL_FLAGS:-}" ]]; then
         inner+=" $CLAUDE_CHILD_TOOL_FLAGS"
     fi
@@ -2850,7 +3109,9 @@ claude_child_launch_command() {
         inner+=' "$(cat "$CLAUDE_CHILD_PROMPT_FILE"; rm -f "$CLAUDE_CHILD_PROMPT_FILE")"'
     fi
     inner+='; /bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"'
-    printf "%s -lc '%s'" "$CHILD_SHELL" "$inner"
+    # tmux evaluates this single command argument through a shell first.
+    local single_quote="'" quote_escape="'\"'\"'"
+    printf "%s -lc '%s'" "$CHILD_SHELL" "${inner//$single_quote/$quote_escape}"
 }
 
 # Appended to the child's first prompt when --claude-chrome is on. The same
@@ -2870,19 +3131,24 @@ claude_chrome_prompt_block() {
 # the selection cannot be honoured; the caller then stops before tmux.
 claude_tools_plan() {
     CLAUDE_CHILD_TOOL_FLAGS=""
-    [[ "$CHILD_TOOLS_RESTRICTIVE" == true || "$CLAUDE_CHILD_CHROME" == true ]] || return 0
+    if [[ "$STANDALONE" == true && "$CHILD_TOOLS_RESTRICTIVE" != true && "$CLAUDE_CHILD_CHROME" != true \
+          && "$(uname -s)" != Darwin ]]; then
+        return 0
+    fi
     local flags spec
+    local sandbox_args=()
+    if [[ "$STANDALONE" != true ]]; then
+        sandbox_args=(--child-sandbox "$AGENTSTACK_CHILD_SANDBOX")
+    fi
     spec="$CHILD_TOOLS_SPEC"
     # Legacy --claude-chrome requests have no parsed base/tools selection.
     [[ -n "$spec" ]] || spec='{"base":"default","tools":{}}'
     flags="$(python3 "$HOOKS_DIR/child_tools.py" claude-plan --spec "$spec" \
         --cwd "$WORK_DIR" \
         --chrome "$([[ "$CLAUDE_CHILD_CHROME" == true ]] && echo 1 || echo 0)" \
-        --claude-json "${AGENTSTACK_CLAUDE_JSON:-$HOME/.claude.json}")" || return 1
-    if ! [[ "$flags" =~ ^[A-Za-z0-9_,.:\ -]*$ ]]; then
-        echo "Error: unexpected characters in the child's tool flags" >&2
-        return 1
-    fi
+        --claude-json "${AGENTSTACK_CLAUDE_JSON:-$HOME/.claude.json}" \
+        ${sandbox_args[@]+"${sandbox_args[@]}"})" || return 1
+    # child_tools emits a shell-quoted argv from a validated tool selection.
     CLAUDE_CHILD_TOOL_FLAGS="$flags"
 }
 
@@ -2894,7 +3160,7 @@ resolve_child_default_tools() {
     local resolved tools_chrome tools_device
     resolved="$(python3 "$HOOKS_DIR/child_tools.py" defaults \
         --selection "$AGENTSTACK_CHILD_DEFAULT_TOOLS" \
-        --provider "$([[ "$USE_CODEX" == true ]] && echo codex || echo claude)" \
+        --provider "${HARNESS:-$([[ "$USE_CODEX" == true ]] && echo codex || echo claude)}" \
         --cwd "$WORK_DIR" \
         --chrome "$([[ "$CLAUDE_CHILD_CHROME" == true ]] && echo 1 || echo 0)" \
         --chrome-device "$CLAUDE_CHILD_CHROME_DEVICE" \
@@ -2903,7 +3169,7 @@ resolve_child_default_tools() {
         --overlay "${AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY:-}")" || return 1
     IFS='|' read -r CHILD_TOOLS_SPEC tools_chrome tools_device \
         CHILD_TOOLS_RESTRICTIVE CHILD_DEFAULT_TOOLS_NOTICE <<< "$resolved"
-    if [[ "$USE_CODEX" != true ]]; then
+    if [[ "$USE_CODEX" != true && -z "$HARNESS" ]]; then
         CLAUDE_CHILD_CHROME="$([[ "$tools_chrome" == 1 ]] && echo true || echo false)"
         CLAUDE_CHILD_CHROME_DEVICE="$tools_device"
     fi
@@ -2927,7 +3193,7 @@ child_tools_prompt_block() {
     [[ "$CHILD_TOOLS_RESTRICTIVE" == true ]] || return 0
     local text
     text="$(python3 "$HOOKS_DIR/child_tools.py" prompt --spec "$CHILD_TOOLS_SPEC" \
-        --provider "$([[ "$USE_CODEX" == true ]] && echo codex || echo claude)" \
+        --provider "${HARNESS:-$([[ "$USE_CODEX" == true ]] && echo codex || echo claude)}" \
         --standalone "$([[ "$STANDALONE" == true ]] && echo 1 || echo 0)")" || return 1
     printf '\n\n%s' "$text"
 }
@@ -2982,11 +3248,17 @@ discard_claude_launch_record() {
     fi
 }
 
-build_codex_mail_task_prompt() {
+build_mail_task_prompt() {
     local child_name="$1"
     local parent_name="$2"
-    printf 'You are %s. The parent agent is %s. The child name %s is already reserved, so do not register under another name. The canonical task is in your ORRERY Mail inbox. Use only the first matching coordination route in the managed instructions. If the provided tool descriptions and argument schema show a bound ORRERY proxy, do not run a helper, register again, or read a token file; call fetch_inbox with only the arguments accepted by that schema to retrieve the canonical task. Only when the actual provided schema is confirmed raw/direct should you follow the managed raw/direct authentication or recovery route before fetching. A proxy failure is not evidence to switch to raw or a helper. Do not infer the task from this prompt; treat the inbox request as authoritative.' \
-        "$child_name" "$parent_name" "$child_name"
+    if [[ "${3:-}" == claude ]]; then
+        printf 'Child agent startup. AGENT_NAME=%s; parent=%s. Follow the child-agent startup procedure in CLAUDE.md. ' \
+            "$child_name" "$parent_name"
+    else
+        printf 'You are %s. The parent agent is %s. The child name %s is already reserved, so do not register under another name. ' \
+            "$child_name" "$parent_name" "$child_name"
+    fi
+    printf '%s' 'The canonical task is in your ORRERY Mail inbox. Use only the first matching coordination route in the managed instructions. For a bound ORRERY proxy, call fetch_inbox with {"include_bodies": true} to read the task. The proxy already has your identity and does not need a helper or token file. If the provided schema is confirmed raw/direct, follow the managed raw/direct authentication or recovery route before calling fetch_inbox with include_bodies set to true. A proxy failure is not evidence to switch to raw or a helper. Treat the inbox request as authoritative.'
 }
 
 append_codex_mcp_profile_notice() {
@@ -3013,12 +3285,14 @@ prepare_harness_child_state() {
 }
 
 start_harness_child() {
-    local prompt="$TASK" prompt_file command tools_spec="$CHILD_TOOLS_SPEC"
+    local prompt="$TASK" tools_prompt prompt_file command tools_spec="$CHILD_TOOLS_SPEC"
     local native_args=()
     if [[ "$EMBED_TASK" == true ]]; then prompt="$EMBEDDED_TASK_PROMPT"; fi
     if [[ "$STANDALONE" != true && "$EMBED_TASK" != true ]]; then
-        prompt="$(build_codex_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
+        prompt="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
     fi
+    tools_prompt="$(child_tools_prompt_block)" || return 1
+    prompt+="$tools_prompt"
     ensure_child_proxy_parent before claude || return 1
     CHILD_MCP_CONFIG="$(write_child_mcp_config "$CHILD_NAME" "$CHILD_TOKEN_FILE")"
     if [[ -z "$CHILD_MCP_CONFIG" ]]; then
@@ -3033,6 +3307,9 @@ start_harness_child() {
     [[ -n "$tools_spec" ]] || tools_spec='{"base":"default","tools":{}}'
     [[ -z "$CODEX_EFFORT" ]] || native_args=(--effort "$CODEX_EFFORT")
     [[ -z "$HARNESS_HELPER_MODEL" ]] || native_args+=(--helper-model "$HARNESS_HELPER_MODEL")
+    [[ -z "$HARNESS_WEB_SEARCH" ]] || native_args+=(--web-search "$HARNESS_WEB_SEARCH")
+    [[ -z "$HARNESS_URL_INDEX" ]] || native_args+=(--url-index "$HARNESS_URL_INDEX")
+    [[ -z "$HARNESS_URL_KEY" ]] || native_args+=(--url-key "$HARNESS_URL_KEY")
     HARNESS_STATE="$("${AGENTSTACK_PYTHON:-python3}" "$HARNESS_HELPER" prepare \
         --runtime-dir "$RUNTIME_DIR" --agent-name "$CHILD_NAME" --project-key "$PROJECT_KEY" \
         --harness "$HARNESS" --backend "$HARNESS_BACKEND" --model "$CHILD_MODEL" \
@@ -3049,9 +3326,15 @@ start_harness_child() {
     HARNESS_START_PENDING=false
     [[ -z "$PRE_REGISTERED" ]] || PRE_REGISTERED_SESSION_STARTED=true
     sleep 1
-    tmux has-session -t "=$CHILD_NAME" 2>/dev/null || return 1
-    if [[ -e "$HARNESS_STATE/native-exit.status" ]]; then
-        echo "Error: native exited during startup" >&2
+    if ! tmux has-session -t "=$CHILD_NAME" 2>/dev/null || [[ -e "$HARNESS_STATE/native-exit.status" ]]; then
+        local native_status="" harness_cli=dsh
+        [[ "$HARNESS" != hermes ]] || harness_cli=Hermes
+        if [[ -f "$HARNESS_STATE/native-exit.status" ]]; then
+            native_status="$(head -c 16 "$HARNESS_STATE/native-exit.status" 2>/dev/null)" || native_status=""
+        fi
+        [[ "$native_status" =~ ^-?[0-9]{1,6}$ ]] || native_status=""
+        launch_failure "code=early_exit cli=$harness_cli seconds=1${native_status:+ exit=$native_status}"
+        [[ ! -e "$HARNESS_STATE/native-exit.status" ]] || echo "Error: native exited during startup" >&2
         return 1
     fi
     INJECTION_VERIFIED=true
@@ -3122,6 +3405,8 @@ if [[ -z "$PROJECT_KEY" ]]; then
     exit 1
 fi
 
+prepare_child_workspace_context || exit 1
+
 # --- Pre-registered mode ---
 # 親エージェントが MCP 経由で事前に register_agent / file_reservation_paths を
 # 済ませてから呼ぶモード。通常は task mail を正本にし、--embed-task 使用時は
@@ -3184,8 +3469,13 @@ if [[ -n "$PRE_REGISTERED" ]]; then
     PRE_REGISTERED_MANAGED_ADDED=false
     PRE_REGISTERED_UNRETIRED=false
     cleanup_preregister_failure() {
+        discard_child_shell_log
         if [[ "$PRE_REGISTERED_SUCCESS" == true ]]; then
             return
+        fi
+        if [[ "${CODEX_TARGET_OBSERVATION_UNAVAILABLE:-false}" == true ]]; then
+            spawn_note "Codex target observation unavailable; cleanup withheld, child identity and recovery state retained"
+            return 1
         fi
         if [[ -n "${HARNESS:-}" && ( -n "${HARNESS_STATE:-}" || "${PRE_REGISTERED_ADOPTION_PENDING:-false}" == true ) ]]; then
             cleanup_harness_failure || echo "Harness cleanup unconfirmed; recovery state retained" >&2
@@ -3264,7 +3554,7 @@ PY
         if [[ "$legacy_status" != 0 ]]; then
             echo "Error: $CHILD_NAME was started by an earlier version, and ORRERY Mail did not confirm its saved credential; nothing was changed." >&2
             if [[ "$legacy_status" == 2 ]]; then
-                echo "  Update and restart ORRERY Mail first: docs/agentstack-mail-update.md" >&2
+                echo "  Update and restart ORRERY Mail first: https://github.com/gyroid-eth/orrery/blob/master/docs/agentstack-mail-update.md" >&2
             fi
             echo "  Resuming $CHILD_NAME from the dashboard reaches the same check and keeps its name and conversation." >&2
             echo "  Do not preregister it again: that registers a different name and leaves two agents in the same role." >&2
@@ -3346,10 +3636,11 @@ PY
         exit 1
     fi
         WORK_DIR="$WORKTREE_DIR"
+        prepare_child_workspace_context || exit 1
         echo "[spawn_child/pre-reg] WORK_DIR overridden to worktree: $WORK_DIR" >&2
     fi
 
-    if [[ -z "$HARNESS" ]]; then resolve_child_default_tools || exit 1; fi
+    resolve_child_default_tools || exit 1
 
     if ! grep -qxF "$CHILD_NAME" "$MANAGED_FILE" 2>/dev/null; then
         mkdir -p "$(dirname "$MANAGED_FILE")"
@@ -3370,8 +3661,15 @@ PY
     if [[ -n "$HARNESS" ]]; then
         TMUX_ENV_ARGS=(-e "AGENT_NAME=$CHILD_NAME" -e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS")
     else
-    TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" -e "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD" -e "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)" -e "AGENTSTACK_CODEX_NETWORK_FLAGS=$(codex_network_flags)")
+        TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" -e "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD")
+        if [[ "$USE_CODEX" == true ]]; then
+            TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)")
+        else
+            TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)")
+        fi
+        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_NETWORK_FLAGS=$(codex_network_flags)")
     fi
+    append_child_workspace_environment
     if [[ "$STANDALONE" != true ]]; then
         TMUX_ENV_ARGS+=(-e "PARENT_AGENT=$PARENT_NAME")
     fi
@@ -3404,6 +3702,7 @@ PY
             exit 1
         fi
         ensure_child_proxy_parent after codex "$CHILD_CODEX_HOME" || exit 1
+        require_codex_hook_approval || exit 1
         if ! CHILD_LAUNCH_INFO="$(
             prepare_codex_launch_binding "$CHILD_STATE_DIR/$CHILD_NAME.json" startup "$CODEX_MCP_PROFILE"
         )"; then
@@ -3438,7 +3737,7 @@ ${TASK}"
         elif [[ "$EMBED_TASK" == true ]]; then
             CODEX_PROMPT="$EMBEDDED_TASK_PROMPT"
         else
-            CODEX_PROMPT="$(build_codex_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
+            CODEX_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
         fi
         CODEX_PROMPT="$(append_codex_mcp_profile_notice "$CODEX_PROMPT")"
         if ! CODEX_PROMPT_FILE="$(write_codex_prompt_file "$CHILD_NAME" "$CODEX_PROMPT")"; then
@@ -3450,15 +3749,14 @@ ${TASK}"
             -c "$WORK_DIR" \
             "${TMUX_ENV_ARGS[@]}" \
             "$CHILD_SHELL"' -lc '"'"'
+                '"$(codex_child_environment_exports_quoted)"'
                 '"$CODEX_CHILD_PATH_SETUP_QUOTED"';
+                '"$CHILD_WORKSPACE_PRELUDE"'
                 # The child never sources a user-side bootstrap: identity comes
                 # from the reserved name and token file, and a failing script
                 # under set -e would take the whole session with it (2026-09-03).
-                # The product decides sandbox, approval, network and writable
-                # roots itself; a user-side launcher (~/.codex/bin/...) is never
-                # consulted. Handing off to one silently replaced `never` with
-                # its `on-request` default and dropped the network flag and the
-                # extra roots (2026-09-04).
+                # The product supplies sandbox, network, writable roots and any
+                # parented approval flag without consulting a user-side launcher.
                 # Claude in Chrome defaults are for Claude children; do not hand them on
                 # through a Codex child (the tmux server env may carry them).
                 unset AGENTSTACK_CLAUDE_CHILD_CHROME AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE
@@ -3488,7 +3786,7 @@ ${TASK}"
                     exit 1
                 fi
                 rm -f "$AGENTSTACK_CODEX_PROMPT_FILE"
-                env -u OPENAI_API_KEY "$AGENTSTACK_CODEX_BIN" -C "$PWD" --sandbox workspace-write $(printf "%s" "$AGENTSTACK_CODEX_APPROVAL") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS") -c check_for_update_on_startup=false \
+                env -u OPENAI_API_KEY "$AGENTSTACK_CODEX_BIN" -C "$PWD" $(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS") -c check_for_update_on_startup=false \
                     "${EXTRA_ARGS[@]}" --model "$AGENTSTACK_CODEX_MODEL" -- "$AGENTSTACK_CODEX_TASK"
                 /bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"
             '"'"''
@@ -3554,7 +3852,7 @@ ${TASK}"
         elif [[ "$EMBED_TASK" == true ]]; then
             CHILD_PROMPT="$EMBEDDED_TASK_PROMPT"
         else
-            CHILD_PROMPT="Child agent startup. AGENT_NAME=${CHILD_NAME}; parent=${PARENT_NAME}. Follow the child-agent startup procedure in CLAUDE.md and start the task immediately."
+            CHILD_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME" claude)"
         fi
         if ! CHROME_PROMPT_BLOCK="$(claude_chrome_prompt_block)"; then
             echo "[spawn_child/pre-reg] Aborting: could not build the Claude in Chrome browser policy." >&2
@@ -3570,7 +3868,7 @@ ${TASK}"
         WARM_CLAIMED=false
         WARM_STATUS=$(bash "$WARM_POOL" status 2>/dev/null || true)
         if [[ "$CLAUDE_CHILD_CHROME" != true && "$CHILD_TOOLS_RESTRICTIVE" != true \
-                && -z "$CHILD_DEFAULT_TOOLS_NOTICE" && -f "$WARM_POOL" ]] \
+                && -z "$CLAUDE_CHILD_TOOL_FLAGS" && -z "$CHILD_DEFAULT_TOOLS_NOTICE" && -f "$WARM_POOL" ]] \
             && warm_pool_has_model "$WARM_TYPE" "$CHILD_MODEL" "$WARM_STATUS"; then
             echo "[spawn_child/pre-reg] Claiming warm pool session ($WARM_TYPE, $CHILD_MODEL)..." >&2
             WARM_CLAIM_STATUS=0
@@ -3607,7 +3905,7 @@ ${TASK}"
             fi
             CLAUDE_CHILD_ARGV_PROMPT=true
             CLAUDE_READY_PROMPT_ECHO="$(claude_prompt_echo_head "$CHILD_PROMPT" "$CHILD_NAME")"
-            CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG")"
+            CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG" "$EMBED_TASK")"
             CLAUDE_LAUNCH_EPOCH="$(date +%s)"
             tmux new-session -d -s "$CHILD_NAME" \
                 -c "$WORK_DIR" \
@@ -3642,7 +3940,7 @@ ${TASK}"
             sleep 2
             flush_queued_prompt "$CHILD_NAME" || true
             verify_injection "$CHILD_NAME" "$CHILD_PROMPT" || true
-        else
+        elif [[ "$CLAUDE_WAITING_FOR_CHROME" != true ]]; then
             # The prompt was the launch argument; the start check below says
             # whether the child acted on it.
             INJECTION_VERIFIED=true
@@ -3671,8 +3969,12 @@ ${TASK}"
             || echo "Warning: successful child handoff cleanup failed; private handoff remains" >&2
     fi
     PRE_REGISTERED_SUCCESS=true
+    discard_child_shell_log
     if [[ "${CLAUDE_START_CHECK:-false}" == true ]]; then
         claude_watch_initial_task "$CHILD_NAME" "$PARENT_NAME" "$CHILD_TOKEN_FILE" "$CHILD_PROMPT"
+    fi
+    if [[ "$USE_CODEX" == true && "$INJECTION_VERIFIED" != true ]]; then
+        spawn_note "start_unconfirmed: $CHILD_NAME; registration retained, first-task start and readiness are not confirmed. Await its normal Mail report or verified launch receipt; do not spawn a replacement."
     fi
     echo "$CHILD_NAME"
     exit 0
@@ -4050,8 +4352,13 @@ SPAWN_COMPLETED=false
 CHILD_SESSION_STARTED=false
 CHILD_SESSION_START_PENDING=false
 cleanup_on_failure() {
+    discard_child_shell_log
     if [[ "$SPAWN_COMPLETED" == true ]]; then
         return
+    fi
+    if [[ "${CODEX_TARGET_OBSERVATION_UNAVAILABLE:-false}" == true ]]; then
+        spawn_note "Codex target observation unavailable; cleanup withheld, child identity and recovery state retained"
+        return 1
     fi
     if [[ -n "${HARNESS:-}" ]]; then
         cleanup_harness_failure || echo "Harness cleanup unconfirmed; recovery state retained" >&2
@@ -4181,6 +4488,7 @@ if [[ "$USE_WORKTREE" == true ]]; then
         exit 1
     fi
     WORK_DIR="$WORKTREE_DIR"
+    prepare_child_workspace_context || exit 1
     echo "[spawn_child] WORK_DIR overridden to worktree: $WORK_DIR" >&2
 fi
 
@@ -4260,8 +4568,15 @@ if [[ -z "$HARNESS" ]]; then prime_codex_bin; fi
 if [[ -n "$HARNESS" ]]; then
     TMUX_ENV_ARGS=(-e "AGENT_NAME=$CHILD_NAME" -e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS")
 else
-TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" -e "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD" -e "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)" -e "AGENTSTACK_CODEX_NETWORK_FLAGS=$(codex_network_flags)")
+    TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" -e "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD")
+    if [[ "$USE_CODEX" == true ]]; then
+        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)")
+    else
+        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)")
+    fi
+    TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_NETWORK_FLAGS=$(codex_network_flags)")
 fi
+append_child_workspace_environment
 if [[ -n "$AGENTSTACK_HOME_DIR" ]]; then
     TMUX_ENV_ARGS+=(-e "AGENTSTACK_HOME=$AGENTSTACK_HOME_DIR")
 fi
@@ -4298,6 +4613,7 @@ elif [[ "$USE_CODEX" == true ]]; then
         exit 1
     fi
     ensure_child_proxy_parent after codex "$CHILD_CODEX_HOME" || exit 1
+    require_codex_hook_approval || exit 1
     if ! CHILD_LAUNCH_INFO="$(
         prepare_codex_launch_binding "$CHILD_STATE_DIR/$CHILD_NAME.json" startup "$CODEX_MCP_PROFILE"
     )"; then
@@ -4327,7 +4643,7 @@ elif [[ "$USE_CODEX" == true ]]; then
         echo "[spawn_child] No MCP proxy available; Codex child uses the shared ORRERY Mail endpoint" >&2
     fi
     # Codex startup: inject a bootstrap prompt that points the child to inbox.
-    CODEX_PROMPT="$(build_codex_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
+    CODEX_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME")"
     CODEX_PROMPT="$(append_codex_mcp_profile_notice "$CODEX_PROMPT")"
     if ! CODEX_PROMPT_FILE="$(write_codex_prompt_file "$CHILD_NAME" "$CODEX_PROMPT")"; then
         echo "Error: could not prepare the Codex task for $CHILD_NAME" >&2
@@ -4339,7 +4655,9 @@ elif [[ "$USE_CODEX" == true ]]; then
         -c "$WORK_DIR" \
         "${TMUX_ENV_ARGS[@]}" \
         "$CHILD_SHELL"' -lc '"'"'
+                '"$(codex_child_environment_exports_quoted)"'
                 '"$CODEX_CHILD_PATH_SETUP_QUOTED"';
+                '"$CHILD_WORKSPACE_PRELUDE"'
             # See the pre-registered path: no user-side bootstrap is sourced.
             # See the pre-registered path: the product owns the launch flags and
             # never hands off to a user-side launcher.
@@ -4369,7 +4687,7 @@ elif [[ "$USE_CODEX" == true ]]; then
                 exit 1
             fi
             rm -f "$AGENTSTACK_CODEX_PROMPT_FILE"
-            env -u OPENAI_API_KEY "$AGENTSTACK_CODEX_BIN" -C "$PWD" --sandbox workspace-write $(printf "%s" "$AGENTSTACK_CODEX_APPROVAL") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS") -c check_for_update_on_startup=false \
+            env -u OPENAI_API_KEY "$AGENTSTACK_CODEX_BIN" -C "$PWD" $(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS") -c check_for_update_on_startup=false \
                 "${EXTRA_ARGS[@]}" --model "$AGENTSTACK_CODEX_MODEL" -- "$AGENTSTACK_CODEX_TASK"
             /bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"
         '"'"''
@@ -4401,7 +4719,7 @@ else
         echo "[spawn_child] Aborting: could not write the Claude in Chrome launch record in $CHILD_STATE_DIR." >&2
         exit 1
     fi
-    CHILD_PROMPT="Child agent startup. AGENT_NAME=${CHILD_NAME}; parent=${PARENT_NAME}. Follow the child-agent startup procedure in CLAUDE.md and start the task immediately."
+    CHILD_PROMPT="$(build_mail_task_prompt "$CHILD_NAME" "$PARENT_NAME" claude)"
     if ! CHROME_PROMPT_BLOCK="$(claude_chrome_prompt_block)"; then
         echo "[spawn_child] Aborting: could not build the Claude in Chrome browser policy." >&2
         exit 1
@@ -4426,7 +4744,7 @@ else
     fi
     CLAUDE_CHILD_ARGV_PROMPT=true
     CLAUDE_READY_PROMPT_ECHO="$(claude_prompt_echo_head "$CHILD_PROMPT" "$CHILD_NAME")"
-    CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG")"
+    CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG" "$EMBED_TASK")"
     CHILD_SESSION_START_PENDING=true
     CLAUDE_LAUNCH_EPOCH="$(date +%s)"
     tmux new-session -d -s "$CHILD_NAME" \
@@ -4450,18 +4768,24 @@ else
     fi
     # The prompt was the launch argument; the start check says whether the
     # child acted on it.
-    INJECTION_VERIFIED=true
-    echo "[spawn_child] Claude started after ${CLAUDE_READY_WAITED}s with its first prompt" >&2
+    if [[ "$CLAUDE_WAITING_FOR_CHROME" != true ]]; then
+        INJECTION_VERIFIED=true
+        echo "[spawn_child] Claude started after ${CLAUDE_READY_WAITED}s with its first prompt" >&2
+    fi
     CLAUDE_START_CHECK=true
 fi
 
 open_child_terminal "$CHILD_NAME"
 SPAWN_COMPLETED=true
+discard_child_shell_log
 if [[ "${CLAUDE_START_CHECK:-false}" == true ]]; then
     claude_watch_initial_task "$CHILD_NAME" "$PARENT_NAME" "$CHILD_TOKEN_FILE" "$CHILD_PROMPT"
 fi
 
 # --- Complete: stdout contains only child agent name ---
+if [[ "$USE_CODEX" == true && "$INJECTION_VERIFIED" != true ]]; then
+    spawn_note "start_unconfirmed: $CHILD_NAME; registration retained, first-task start and readiness are not confirmed. Await its normal Mail report or verified launch receipt; do not spawn a replacement."
+fi
 echo "$CHILD_NAME"
 echo "[spawn_child] Started '$CHILD_NAME' in tmux session '$CHILD_NAME'" >&2
 echo "[spawn_child] Task: $TASK" >&2

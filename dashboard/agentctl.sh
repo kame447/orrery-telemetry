@@ -1,23 +1,74 @@
 #!/bin/bash
-# Agent Dashboard service control for launchd and headless/background installs.
+# Agent Dashboard service control for launchd, systemd and background installs.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${AGENTSTACK_ENV_FILE:-$HERE/../env.sh}"
+# Keep presence separate from value: sourcing an old env.sh must not turn an
+# absent EXTRAS into an empty process override before an installer update.
+EXTRA_PROTECTED_ROOTS_GIVEN="${AGENTSTACK_EXTRA_PROTECTED_ROOTS+x}"
+EXTRA_PROTECTED_ROOTS_LIVE="${AGENTSTACK_EXTRA_PROTECTED_ROOTS-}"
 _ags_mode_loader="$HERE/../bin/lib/global-client-loader.sh"
 if [[ -f "$_ags_mode_loader" ]]; then
   . "$_ags_mode_loader"
-  ags_client_bootstrap "$ENV_FILE" --system "$@" || exit $?
+  _ags_reader="$HERE/../hooks/project-context.sh"
+  _ags_saved_mode=""
+  if [[ -f "$_ags_reader" && -f "$ENV_FILE" ]]; then
+    "${AGENTSTACK_PYTHON:-python3}" - "$ENV_FILE" "$_ags_reader" <<'PY_SAFE' || exit 2
+import os,stat,sys
+from pathlib import Path
+for raw in sys.argv[1:]:
+    p=Path(os.path.abspath(raw));info=p.lstat()
+    if p.resolve()!=p or not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o022:
+        raise SystemExit('FRESH_STARTUP_SETTINGS_UNAVAILABLE')
+PY_SAFE
+    . "$_ags_reader"
+    _ags_saved_mode="$(agentstack_installed_env_value AGENTSTACK_RUNTIME_MODE "$ENV_FILE")"
+  fi
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-$_ags_saved_mode}" == fresh ]]; then
+    [[ -z "$_ags_saved_mode" || "$_ags_saved_mode" == fresh ]] || { printf '%s\n' FRESH_CONTEXT_CONFLICT >&2; exit 2; }
+    [[ -f "$_ags_reader" && -f "$ENV_FILE" ]] || { printf '%s\n' FRESH_STARTUP_SETTINGS_UNAVAILABLE >&2; exit 2; }
+    [[ -z "${AGENTSTACK_CLIENT_CONFIG:-}" && -z "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}" ]] || { printf '%s\n' FRESH_CONTEXT_CONFLICT >&2; exit 2; }
+    for _ags_setting in $AGENTSTACK_INHERITED_SETTINGS; do
+      if [[ -z "${!_ags_setting:-}" ]]; then
+        _ags_assignment="$(agentstack_installed_env_value "$_ags_setting" "$ENV_FILE" --shell)" || exit 2
+        [[ -z "$_ags_assignment" ]] || eval "$_ags_assignment"
+      fi
+    done
+    for _ags_setting in AGENTSTACK_HOME AGENTSTACK_RUNTIME_MODE AGENTSTACK_FRESH_CLIENT_CONTEXT \
+        AGENTSTACK_FRESH_DASHBOARD_SOCKET AGENTSTACK_FRESH_SERVER_CONFIG ORRERY_FRESH_MAIL_INSTANCE_ID; do
+      _ags_assignment="$(agentstack_installed_env_value "$_ags_setting" "$ENV_FILE" --shell)" || exit 2
+      [[ -z "$_ags_assignment" ]] || eval "$_ags_assignment"
+    done
+    "${AGENTSTACK_PYTHON:-python3}" - "${AGENTSTACK_FRESH_CLIENT_CONTEXT:-}" \
+        "${ORRERY_FRESH_MAIL_INSTANCE_ID:-}" "${AGENTSTACK_FRESH_SERVER_CONFIG:-}" <<'PY_PLAN' || exit 2
+import sys
+from agentstack_mail.fresh_client import startup_projection
+try:
+    value=startup_projection(sys.argv[1])
+    if (value['mail_instance_id'],value['server_config'])!=tuple(sys.argv[2:]):raise ValueError
+except Exception:raise SystemExit('FRESH_STARTUP_SETTINGS_UNAVAILABLE') from None
+PY_PLAN
+  else
+    ags_client_bootstrap "$ENV_FILE" --system "$@" || exit $?
+  fi
 else
   printf '%s\n' GLOBAL_ENTRY_UNAVAILABLE >&2
   exit 2
+fi
+
+if [[ "$EXTRA_PROTECTED_ROOTS_GIVEN" == x ]]; then
+  export AGENTSTACK_EXTRA_PROTECTED_ROOTS="$EXTRA_PROTECTED_ROOTS_LIVE"
 fi
 
 LABEL_PREFIX="${AGENTSTACK_LABEL_PREFIX:-org.agentstack}"
 LABEL="$LABEL_PREFIX.agentdashboard"
 PLIST_TEMPLATE="$HERE/agentdashboard.plist.template"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
+SYSTEMD_UNIT="$LABEL.service"
+SYSTEMD_UNIT_PATH="$HOME/.config/systemd/user/$SYSTEMD_UNIT"
 PORT="${AGENTSTACK_PORT:-8770}"
+DASHBOARD_ALLOWED_ORIGINS_SETTING="${AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS:-}"
 PYTHON="${AGENTSTACK_PYTHON:-/usr/bin/python3}"
 TERMINAL="${AGENTSTACK_TERMINAL:-auto}"
 AUTO_OPEN_CHILD_SETTING="${AGENTSTACK_AUTO_OPEN_CHILD:-1}"
@@ -28,13 +79,14 @@ MAIL_HTTP_BEARER_MODE="${AGENTSTACK_MAIL_HTTP_BEARER_MODE:-auto}"
 SIGNALS_DIR="${AGENTSTACK_SIGNALS_DIR:-$MAIL_HOME/signals}"
 MCP_URL="${AGENTSTACK_MCP_URL:-http://127.0.0.1:18765/mcp}"
 PROJECT_KEY="${AGENTSTACK_PROJECT_KEY:-}"
-PROTECTED_ROOTS="${AGENTSTACK_PROTECTED_ROOTS:-$PROJECT_KEY}"
+EXTRA_PROTECTED_ROOTS="${AGENTSTACK_EXTRA_PROTECTED_ROOTS-}"
 DELIVERABLE_ROOTS="${AGENTSTACK_DELIVERABLE_ROOTS:-}"
 LANG_SETTING="${AGENTSTACK_LANG:-}"
 MURMUR_SETTING="${AGENTSTACK_MURMUR:-}"
 SPAWN_DIRS_SETTING="${AGENTSTACK_SPAWN_DIRS:-}"
 SPAWN_ROOTS_SETTING="${AGENTSTACK_SPAWN_ROOTS:-}"
 WORKTREE_ROOT_SETTING="${AGENTSTACK_WORKTREE_ROOT:-$HERE/../worktrees}"
+CHILD_SANDBOX_SETTING="${AGENTSTACK_CHILD_SANDBOX:-off}"
 CODEX_CHILD_APPROVAL_SETTING="${AGENTSTACK_CODEX_CHILD_APPROVAL:-}"
 CODEX_NETWORK_SETTING="${AGENTSTACK_CODEX_NETWORK:-}"
 CHILD_DEFAULT_TOOLS_SETTING="${AGENTSTACK_CHILD_DEFAULT_TOOLS:-}"
@@ -43,6 +95,8 @@ PORTRAITS_DIR_SETTING="${AGENTSTACK_PORTRAITS_DIR:-}"
 CUSTOM_PORTRAITS_SETTING="${AGENTSTACK_CUSTOM_PORTRAITS:-}"
 CLAUDE_MODELS_SETTING="${AGENTSTACK_CLAUDE_MODELS:-}"
 CODEX_MODELS_SETTING="${AGENTSTACK_CODEX_MODELS:-}"
+CODEX_DEFAULT_MODEL_SETTING="${AGENTSTACK_CODEX_DEFAULT_MODEL:-}"
+CODEX_DEFAULT_EFFORT_SETTING="${AGENTSTACK_CODEX_DEFAULT_EFFORT:-}"
 DSH_NODE_SETTING="${AGENTSTACK_DSH_NODE:-}"
 MANAGED_SPAWN_CONFIG_SETTING="${AGENTSTACK_MANAGED_SPAWN_CONFIG:-}"
 HOOKS_DIR="${AGENTSTACK_HOOKS_DIR:-$HOME/.agentstack/hooks}"
@@ -80,6 +134,7 @@ render_plist() {
     -e "s|__RUNTIME_MODE__|$(xml_sed_escape "${AGENTSTACK_RUNTIME_MODE:-legacy}")|g" \
     -e "s|__GLOBAL_SERVER_CONFIG__|$(xml_sed_escape "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}")|g" \
     -e "s|__PORT__|$(sed_escape "$PORT")|g" \
+    -e "s|__DASHBOARD_ALLOWED_ORIGINS__|$(xml_sed_escape "${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}")|g" \
     -e "s|__MAIL_DB__|$(sed_escape "$MAIL_DB")|g" \
     -e "s|__MAIL_ENV__|$(sed_escape "$MAIL_ENV")|g" \
     -e "s|__MAIL_HOME__|$(sed_escape "$MAIL_HOME")|g" \
@@ -89,12 +144,13 @@ render_plist() {
     -e "s|__TERMINAL__|$(sed_escape "$TERMINAL")|g" \
     -e "s|__AUTO_OPEN_CHILD__|$(sed_escape "$AUTO_OPEN_CHILD_SETTING")|g" \
     -e "s|__PROJECT_KEY__|$(sed_escape "$PROJECT_KEY")|g" \
-    -e "s|__PROTECTED_ROOTS__|$(sed_escape "$PROTECTED_ROOTS")|g" \
+    -e "s|__EXTRA_PROTECTED_ROOTS__|$(xml_sed_escape "$EXTRA_PROTECTED_ROOTS")|g" \
     -e "s|__DELIVERABLE_ROOTS__|$(sed_escape "$DELIVERABLE_ROOTS")|g" \
     -e "s|__LANG__|$(sed_escape "$LANG_SETTING")|g" \
     -e "s|__MURMUR__|$(sed_escape "$MURMUR_SETTING")|g" \
     -e "s|__SPAWN_DIRS__|$(xml_sed_escape "$SPAWN_DIRS_SETTING")|g" \
     -e "s|__SPAWN_ROOTS__|$(xml_sed_escape "$SPAWN_ROOTS_SETTING")|g" \
+    -e "s|__CHILD_SANDBOX__|$(xml_sed_escape "$CHILD_SANDBOX_SETTING")|g" \
     -e "s|__CODEX_CHILD_APPROVAL__|$(xml_sed_escape "$CODEX_CHILD_APPROVAL_SETTING")|g" \
     -e "s|__CODEX_NETWORK__|$(xml_sed_escape "$CODEX_NETWORK_SETTING")|g" \
     -e "s|__CODEX_ADD_DIRS__|$(xml_sed_escape "$CODEX_ADD_DIRS_SETTING")|g" \
@@ -103,6 +159,8 @@ render_plist() {
     -e "s|__PORTRAITS_DIR__|$(xml_sed_escape "$PORTRAITS_DIR_SETTING")|g" \
     -e "s|__CUSTOM_PORTRAITS__|$(xml_sed_escape "$CUSTOM_PORTRAITS_SETTING")|g" \
     -e "s|__CODEX_MODELS__|$(xml_sed_escape "$CODEX_MODELS_SETTING")|g" \
+    -e "s|__CODEX_DEFAULT_MODEL__|$(xml_sed_escape "$CODEX_DEFAULT_MODEL_SETTING")|g" \
+    -e "s|__CODEX_DEFAULT_EFFORT__|$(xml_sed_escape "$CODEX_DEFAULT_EFFORT_SETTING")|g" \
     -e "s|__CLAUDE_MODELS__|$(xml_sed_escape "$CLAUDE_MODELS_SETTING")|g" \
     -e "s|__CHILD_DEFAULT_TOOLS__|$(xml_sed_escape "$CHILD_DEFAULT_TOOLS_SETTING")|g" \
     -e "s|__WORKTREE_ROOT__|$(sed_escape "$WORKTREE_ROOT_SETTING")|g" \
@@ -119,6 +177,17 @@ render_plist() {
     -e "s|__VAULT__|$(sed_escape "$VAULT")|g" \
     -e "s|__PATH__|$(sed_escape "$PATH_VALUE")|g" \
     "$PLIST_TEMPLATE" > "$PLIST_DST"
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
+    "$PYTHON" - "$PLIST_DST" <<'PY_FRESH'
+import os,plistlib,sys
+from pathlib import Path
+p=Path(sys.argv[1]);value=plistlib.loads(p.read_bytes())
+for key in ('AGENTSTACK_HOME','AGENTSTACK_RUNTIME_MODE','AGENTSTACK_FRESH_CLIENT_CONTEXT',
+            'AGENTSTACK_FRESH_DASHBOARD_SOCKET','AGENTSTACK_FRESH_SERVER_CONFIG','ORRERY_FRESH_MAIL_INSTANCE_ID'):
+    value['EnvironmentVariables'][key]=os.environ[key]
+p.write_bytes(plistlib.dumps(value))
+PY_FRESH
+  fi
 }
 
 background_pid() {
@@ -150,6 +219,7 @@ wait_for_launchd_unload() {
 
 export_background_env() {
   export AGENTSTACK_PORT="$PORT"
+  export AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS="$DASHBOARD_ALLOWED_ORIGINS_SETTING"
   export AGENTSTACK_LABEL_PREFIX="$LABEL_PREFIX"
   export AGENTSTACK_MAIL_DB="$MAIL_DB"
   export AGENTSTACK_MAIL_ENV="$MAIL_ENV"
@@ -160,13 +230,17 @@ export_background_env() {
   export AGENTSTACK_TERMINAL="$TERMINAL"
   export AGENTSTACK_AUTO_OPEN_CHILD="$AUTO_OPEN_CHILD_SETTING"
   export AGENTSTACK_PROJECT_KEY="$PROJECT_KEY"
-  export AGENTSTACK_PROTECTED_ROOTS="$PROTECTED_ROOTS"
+  # Managed children compute their own roots. Only explicit extras are service
+  # configuration; do not export a cached session ROOTS value from env.sh.
+  unset AGENTSTACK_PROTECTED_ROOTS
+  export AGENTSTACK_EXTRA_PROTECTED_ROOTS="$EXTRA_PROTECTED_ROOTS"
   export AGENTSTACK_DELIVERABLE_ROOTS="$DELIVERABLE_ROOTS"
   export AGENTSTACK_LANG="$LANG_SETTING"
   export AGENTSTACK_MURMUR="$MURMUR_SETTING"
   export AGENTSTACK_SPAWN_DIRS="$SPAWN_DIRS_SETTING"
   export AGENTSTACK_SPAWN_ROOTS="$SPAWN_ROOTS_SETTING"
   export AGENTSTACK_WORKTREE_ROOT="$WORKTREE_ROOT_SETTING"
+  export AGENTSTACK_CHILD_SANDBOX="$CHILD_SANDBOX_SETTING"
   export AGENTSTACK_CODEX_CHILD_APPROVAL="$CODEX_CHILD_APPROVAL_SETTING"
   export AGENTSTACK_CODEX_NETWORK="$CODEX_NETWORK_SETTING"
   export AGENTSTACK_CHILD_DEFAULT_TOOLS="$CHILD_DEFAULT_TOOLS_SETTING"
@@ -175,6 +249,8 @@ export_background_env() {
   export AGENTSTACK_CUSTOM_PORTRAITS="$CUSTOM_PORTRAITS_SETTING"
   export AGENTSTACK_CLAUDE_MODELS="$CLAUDE_MODELS_SETTING"
   export AGENTSTACK_CODEX_MODELS="$CODEX_MODELS_SETTING"
+  export AGENTSTACK_CODEX_DEFAULT_MODEL="$CODEX_DEFAULT_MODEL_SETTING"
+  export AGENTSTACK_CODEX_DEFAULT_EFFORT="$CODEX_DEFAULT_EFFORT_SETTING"
   export AGENTSTACK_DSH_NODE="$DSH_NODE_SETTING"
   export AGENTSTACK_MANAGED_SPAWN_CONFIG="$MANAGED_SPAWN_CONFIG_SETTING"
   export AGENTSTACK_HOOKS_DIR="$HOOKS_DIR"
@@ -222,6 +298,11 @@ stop_background() {
 }
 
 start_any() {
+  if systemd_unit_installed; then
+    systemd_start start
+    echo "started in systemd-user mode -> $URL"
+    return
+  fi
   if background_running; then
     echo "already running in supervised-background mode (pid $(background_pid))"
     return 0
@@ -249,7 +330,32 @@ start_any() {
   start_background
 }
 
+systemd_unit_installed() {
+  [[ "$(uname -s)" == Linux ]] || return 1
+  if [[ ! -e "$SYSTEMD_UNIT_PATH" && ! -L "$SYSTEMD_UNIT_PATH" ]] && \
+     ! systemctl --user show-environment >/dev/null 2>&1; then
+    return 1
+  fi
+  local rc=0
+  "$PYTHON" "$HERE/systemd_dashboard.py" inspect "$SYSTEMD_UNIT_PATH" "$HERE/service_runner.py" "$PYTHON" >/dev/null || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) return 1 ;;
+    *) echo "refusing to operate on the unverified systemd dashboard $SYSTEMD_UNIT" >&2; exit 1 ;;
+  esac
+}
+
+systemd_start() {
+  systemctl --user "$1" -- "$SYSTEMD_UNIT"
+  "$PYTHON" "$HERE/systemd_dashboard.py" ready "$PORT"
+  systemctl --user is-active --quiet -- "$SYSTEMD_UNIT"
+}
+
 stop_all() {
+  if systemd_unit_installed; then
+    systemctl --user stop -- "$SYSTEMD_UNIT"
+    return
+  fi
   stop_background
   # Only unload a label whose plist we wrote under this HOME. launchd labels
   # live in the user domain and ignore HOME, so a run pointed at a scratch
@@ -267,6 +373,9 @@ status_service() {
   if launchd_loaded; then
     echo "service mode: launchd"
     launchctl print "$GUI/$LABEL" 2>/dev/null | grep -E "state =|pid =" || true
+  elif systemd_unit_installed; then
+    echo "service mode: systemd-user"
+    systemctl --user show -p ActiveState -p MainPID -- "$SYSTEMD_UNIT"
   elif background_running; then
     echo "service mode: supervised-background"
     echo "pid = $(background_pid)"
@@ -291,12 +400,21 @@ case "${1:-status}" in
     echo "stopped"
     ;;
   uninstall)
-    stop_all
-    rm -f "$PLIST_DST"
+    if systemd_unit_installed; then
+      systemctl --user disable --now -- "$SYSTEMD_UNIT"
+      rm -f "$SYSTEMD_UNIT_PATH"
+      systemctl --user daemon-reload
+    else
+      stop_all
+      rm -f "$PLIST_DST"
+    fi
     echo "uninstalled"
     ;;
   restart)
-    if background_running; then
+    if systemd_unit_installed; then
+      systemd_start restart
+      echo "restarted in systemd-user mode -> $URL"
+    elif background_running; then
       stop_background
       start_background
     elif [[ ! -f "$PLIST_DST" ]] && launchd_loaded; then
@@ -316,6 +434,7 @@ case "${1:-status}" in
     open "$URL"
     ;;
   fg)
+    export_background_env
     SERVER="$HERE/provider_server.py"
     [[ -f "$SERVER" ]] || SERVER="$HERE/server.py"
     exec "$PYTHON" "$SERVER"

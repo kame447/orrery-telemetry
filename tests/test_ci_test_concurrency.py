@@ -1,0 +1,14 @@
+"""The queue key covers immutable inputs to the fork's test plan."""
+
+from pathlib import Path
+
+
+def test_queue_does_not_read_the_legacy_repository_switch():
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/tests.yml").read_text()
+    concurrency = workflow.split("\nconcurrency:\n", 1)[1].split("\nenv:\n", 1)[0]
+    assert "vars.ORRERY_CI_SHADOW" not in workflow
+    for key in ("github.workflow", "github.event_name", "github.ref", "github.sha",
+                "github.event.pull_request.base.sha", "github.event.pull_request.head.sha",
+                "github.event_name == 'schedule' && github.run_id", "cancel-in-progress: false"):
+        assert key in concurrency

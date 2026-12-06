@@ -4,11 +4,21 @@
 Covers the 2026-07-24 tester report, defect C (sections 6.3 and 6.5) and the
 2026-07-22 UX question about the child window stealing focus.
 
-Runnable two ways (no third-party dependency required):
+Runnable two ways (pytest and the repository test dependencies required):
     python3 tests/test_codex_launch.py
     pytest tests/test_codex_launch.py
 """
 from __future__ import annotations
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 
 import hashlib
 import os
@@ -191,6 +201,14 @@ def test_approval_policy_comes_from_the_installer_setting():
         "--ask-for-approval never"
 
 
+@pytest.mark.parametrize("policy", [None, "never", "untrusted"])
+def test_standalone_codex_has_no_approval_arguments(policy):
+    env = {"USE_CODEX": "true", "STANDALONE": "true"}
+    if policy is not None:
+        env["AGENTSTACK_CODEX_CHILD_APPROVAL"] = policy
+    assert _flags_with_env(_MODERN_HELP, env) == ""
+
+
 def test_missing_codex_on_the_spawner_path_still_pins_the_policy():
     # The dashboard runs under launchd's minimal PATH. Probing `codex --help`
     # there used to yield an empty string, and the child silently fell back to
@@ -343,6 +361,7 @@ def test_default_worktree_is_created_below_install_root(tmp_path):
             "WORKTREE_BASE_RESOLVED=",
             "WORKTREE_DIR=",
             "WORKTREE_SOURCE=",
+            f'. {shlex.quote(str(_SPAWN.with_name("project-context.sh")))}',
             _extract("maybe_create_worktree"),
             f"maybe_create_worktree {shlex.quote(child)} {shlex.quote(str(source))}",
             'printf "%s\\n" "$WORKTREE_DIR"',
@@ -395,6 +414,7 @@ def test_worktree_root_override_is_used_and_synced_roots_stay_rejected(tmp_path)
             "WORKTREE_BASE_RESOLVED=",
             "WORKTREE_DIR=",
             "WORKTREE_SOURCE=",
+            f'. {shlex.quote(str(_SPAWN.with_name("project-context.sh")))}',
             _extract("maybe_create_worktree"),
             f"maybe_create_worktree {shlex.quote(child)} {shlex.quote(str(source))}",
             'printf "%s\\n" "$WORKTREE_DIR"',
@@ -436,7 +456,7 @@ def test_launcher_owns_the_codex_flags_and_never_hands_off_to_a_user_launcher():
     ), "spawn_child.sh still defers to the user's ~/.codex/bin launcher"
     # Both launch paths apply network flags and the resolved writable roots.
     # (Written in the zsh/bash-shared subset: see test_child_shell_portability.)
-    assert text.count('$(printf "%s" "$AGENTSTACK_CODEX_APPROVAL") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS")') == 2
+    assert text.count('$(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS")') == 2
     assert text.count('for d in $(printf "%s" "$AGENTSTACK_CODEX_ADD_DIRS_RESOLVED"); do') == 2
     assert text.count('-e "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=$(codex_child_add_dirs "$CHILD_CODEX_HOME")"') == 2
     assert text.count('CHILD_CODEX_BIN="$(resolve_codex_bin)"') == 2
@@ -549,14 +569,16 @@ def test_warm_pool_identities_and_report_follow_the_same_resolution(tmp_path):
     assert "Claude model sonnet -> claude-sonnet-6 (local_catalog: catalog is stale)" in result.stderr
 
 
-def test_alias_report_names_the_bundled_table_and_why():
+def test_alias_report_names_the_bundled_table_and_why(tmp_path):
+    _versioned_claude(tmp_path / ".local/bin/claude", "2.1.280")
+    env = {"HOME": str(tmp_path), "CHILD_SHELL": "/bin/bash", "PATH": "/usr/bin:/bin"}
     result = _model_call("report_claude_alias", "", "claude-opus-5-5",
-                         prelude="load_claude_aliases || exit 1")
+                         extra_env=env, prelude="load_claude_aliases || exit 1")
     assert result.returncode == 0, result.stderr
     assert ("Claude model (default opus) -> claude-opus-5-5 "
             "(bundled: no readable local Claude Code model catalog)") in result.stderr
     pinned = _model_call("report_claude_alias", "sonnet-5", "claude-sonnet-5",
-                         prelude="load_claude_aliases || exit 1")
+                         extra_env=env, prelude="load_claude_aliases || exit 1")
     assert pinned.stderr == ""
 
 
@@ -667,8 +689,8 @@ def test_launcher_no_longer_hardcodes_full_auto():
     text = _SPAWN.read_text(encoding="utf-8")
     assert "--full-auto \\" not in text, "hardcoded --full-auto still in a launch line"
     # Both launch paths take the probed flags from the child environment.
-    assert text.count('--sandbox workspace-write $(printf "%s" "$AGENTSTACK_CODEX_APPROVAL")') == 2
-    assert text.count('-e "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)"') == 2
+    assert text.count('$(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS")') == 2
+    assert text.count('-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)"') == 2
 
 
 def test_dead_child_fails_fast_instead_of_waiting_out_the_timeout():
@@ -678,43 +700,38 @@ def test_dead_child_fails_fast_instead_of_waiting_out_the_timeout():
     assert text.count("exited before starting its task") == 2
 
 
-def test_required_mcp_initialization_failure_is_a_failed_start():
-    # No native Codex or live tmux: replay a required-server startup failure.
+def test_unproven_mcp_error_is_not_explicit_session_absence():
+    # An error string alone proves neither process death nor task startup.
     script = (
         'sleep() { :; }\n'
         'tmux() { echo "Error: required MCP server chosen failed to initialize"; return 1; }\n'
-        'codex_session_alive() { return 1; }\n'
+        'codex_initial_task_status() { echo unknown; }\n'
+        'spawn_note() { printf "%s\\n" "$*"; }\n'
+        + _extract("codex_session_alive") + "\n"
         + _extract("codex_watch_initial_task")
         + '\nSECONDS=0; codex_watch_initial_task Child task test /l id\n'
     )
     result = _run_bash(script)
-    assert result.returncode == 2
-    assert "died after 3s" in result.stderr
-    assert "required MCP server chosen failed to initialize" in result.stderr
+    assert result.returncode == 3
+    assert "died" not in result.stderr
+    assert "confirmation unknown" in result.stdout
 
 
 def test_trust_dialog_uses_carriage_return_and_has_a_hard_attempt_limit():
     helper = _extract("codex_accept_trust_dialog")
-    # capture-pane shows the legacy dialog; send-keys is echoed.
-    fake_tmux = """
-tmux() {
-    case "$1" in
-        capture-pane) printf '%s\\n' "  Do you trust the contents of this directory?" "› 1. Yes, continue" ;;
-        *) printf '%s\\n' "$*" ;;
-    esac
-}
-"""
+    script = _accept_script_with_screens(
+        [_CODEX_TRUST_OLD], "codex_accept_trust_dialog",
+        extra=_CODEX_TRUST_HELPERS, detected=True,
+    )
     accepted = _run_bash(
-        helper + fake_tmux
-        + '\ncodex_accept_trust_dialog Child 1 10 test-prefix\n'
+        script, {"SCREEN_0": _CODEX_TRUST_OLD, "DETECTED_SCREEN": _CODEX_TRUST_OLD},
     )
     assert accepted.returncode == 0
-    assert accepted.stdout.strip() == "send-keys -t Child C-m"
+    assert accepted.stdout.strip() == "KEYS:send-keys -t Child C-m"
     assert "(1/10)" in accepted.stderr
 
     exhausted = _run_bash(
-        helper + fake_tmux
-        + '\ncodex_accept_trust_dialog Child 11 10 test-prefix\n'
+        helper + '\ncodex_accept_trust_dialog Child 11 10 test-prefix ""\n'
     )
     assert exhausted.returncode != 0
     assert exhausted.stdout == ""
@@ -1058,14 +1075,10 @@ def test_child_window_opens_in_the_background_by_default():
     assert "open -na Ghostty.app" not in text, "child window still steals focus"
     assert "open ${open_bg[@]+\"${open_bg[@]}\"} -na Ghostty.app" in text
     assert 'AGENTSTACK_FOCUS_CHILD' in text
-    # The AppleScript adapters must not unconditionally activate either:
-    # 'activate' is now interpolated from a variable that stays empty unless
-    # the user opted into focus.
-    for var in ("iterm_activate", "terminal_activate"):
-        assert f'local {var}=""' in text, var
-        assert f'{var}="activate"' in text, var
-        assert f'\'"${var}"\'' in text, var
-
+    # iTerm and Terminal open the same way, through LaunchServices with the
+    # same background flag, and never through an Apple Event.
+    assert 'open ${open_bg[@]+"${open_bg[@]}"} -b "$bundle" "$open_file"' in text
+    assert "osascript -e" not in text
 
 
 def test_proxy_recovers_python_from_agentstack_mail_env_when_caller_omits_it():
@@ -1111,19 +1124,6 @@ def test_proxy_recovers_python_from_agentstack_mail_env_when_caller_omits_it():
         assert result.returncode == 0, result.stderr
         assert log.read_text(encoding="utf-8").startswith(f"{selected}|")
 
-def _main() -> int:
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"PASS {name}")
-            except AssertionError as exc:
-                failures += 1
-                print(f"FAIL {name}: {exc}")
-    print("\n" + ("ALL PASSED" if not failures else f"{failures} FAILED"))
-    return 1 if failures else 0
-
 
 def test_launcher_normalization_uses_configured_cli_version():
     for version, expected in [("0.158.0", "gpt-6-sol"), ("0.159.0", "gpt-6.1-sol"), ("0.159.1", "gpt-6.1-sol")]:
@@ -1136,9 +1136,6 @@ def test_launcher_normalization_uses_configured_cli_version():
                 assert result.returncode == 0, result.stderr
                 assert result.stdout.strip() == expected
 
-
-if __name__ == "__main__":
-    sys.exit(_main())
 
 
 # --- 2026-09-03: trust dialogs and padded panes -------------------------------
@@ -1317,7 +1314,13 @@ def test_child_proxy_configs_carry_the_bearer_mode():
     assert "  AGENTSTACK_PYTHON\n" in run_mcp
 
 
-def test_actual_codex_launch_commands_keep_models_and_optional_efforts():
+@pytest.mark.parametrize("permissions", [
+    "--sandbox workspace-write",
+    "--sandbox workspace-write --ask-for-approval never",
+    "--sandbox danger-full-access --ask-for-approval never",
+])
+def test_actual_codex_launch_commands_keep_models_and_optional_efforts(permissions, monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTSTACK_HOME", str(tmp_path / "agentstack"))
     text = _SPAWN.read_text(encoding="utf-8")
     snippets = re.findall(r'EXTRA_ARGS=\(\)\n.*?--model "\$AGENTSTACK_CODEX_MODEL" -- "\$AGENTSTACK_CODEX_TASK"', text, re.S)
     assert len(snippets) == 2
@@ -1341,11 +1344,12 @@ def test_actual_codex_launch_commands_keep_models_and_optional_efforts():
                     "AGENTSTACK_CODEX_MODEL": model,
                     "AGENTSTACK_CODEX_EFFORT": validated.stdout.strip(),
                     "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED": "",
-                    "AGENTSTACK_CODEX_APPROVAL": "--ask-for-approval never",
+                    "AGENTSTACK_CODEX_PERMISSION_FLAGS": permissions,
                     "AGENTSTACK_CODEX_NETWORK_FLAGS": "",
                 })
                 assert result.returncode == 0, result.stderr
                 argv = json.loads(result.stdout)
+                assert argv[2:argv.index("-c")] == permissions.split()
                 assert argv[argv.index("--model")+1] == model
                 assert [x for x in argv if x.startswith("model_reasoning_effort=")] == (
                     ["model_reasoning_effort="+effort] if effort else [])
@@ -1379,13 +1383,19 @@ def test_codex_trust_detector_sees_old_and_new_wordings():
     assert _run_bash(detector + '\ncodex_trust_dialog_present "$PANE"\n', {"PANE": _CODEX_FOOTER_PADDED}).returncode != 0
 
 
-def _codex_accept_with_screens(screens: list[str]) -> list[str]:
-    script = _accept_script_with_screens(screens, "codex_accept_trust_dialog", extra=("codex_trust_row_selected",))
-    return [line for line in _run_bash(script, {f"SCREEN_{i}": x for i, x in enumerate(screens)}).stdout.splitlines()
-            if line.startswith("KEYS:")]
+_CODEX_TRUST_HELPERS = ("pane_nonblank_tail", "codex_trust_screen_up", "codex_trust_without_selection")
+
+def _codex_accept_with_screens(screens: list[str], *, detected_screen: str | None = None) -> list[str]:
+    script = _accept_script_with_screens(screens, "codex_accept_trust_dialog",
+                                         extra=_CODEX_TRUST_HELPERS, detected=True)
+    env = {f"SCREEN_{i}": x for i, x in enumerate(screens)}
+    env["DETECTED_SCREEN"] = screens[0] if detected_screen is None else detected_screen
+    result = _run_bash(script, env)
+    assert result.returncode == 0, result.stderr
+    return [line for line in result.stdout.splitlines() if line.startswith("KEYS:")]
 
 
-def _accept_script_with_screens(screens, func, extra=()):
+def _accept_script_with_screens(screens, func, extra=(), *, detected=False):
     """The same capture-pane / send-keys stub as _accept_with_screens, for any accept helper."""
     lines = [
         'SCREEN_IDX_FILE="$(mktemp)"; printf 0 > "$SCREEN_IDX_FILE"',
@@ -1403,11 +1413,12 @@ def _accept_script_with_screens(screens, func, extra=()):
         "}",
         "sleep() { :; }",
     ]
+    detected_arg = ' "$(printf %s "$DETECTED_SCREEN")"' if detected else ""
     return (
         "SCREENS=(" + " ".join(f'"$SCREEN_{i}"' for i in range(len(screens))) + ")\n"
         + "\n".join(lines) + "\n"
         + "\n".join(_extract(name) for name in ("pane_normalize_nbsp", *extra, func))
-        + f"\n{func} Child 1 10 test-prefix\n"
+        + f"\n{func} Child 1 10 test-prefix{detected_arg}\n"
     )
 
 
@@ -1423,6 +1434,14 @@ def test_codex_new_trust_dialog_moves_off_quit_before_confirming():
 def test_codex_new_trust_dialog_never_presses_enter_on_quit():
     keys = _codex_accept_with_screens([_CODEX_TRUST_NEW_QUIT_SELECTED, _CODEX_TRUST_NEW_QUIT_SELECTED])
     assert keys == ["KEYS:send-keys -t Child Up"]
+
+
+def test_codex_back_dialog_confirms_only_the_trust_row():
+    trust = _CODEX_TRUST_NEW.replace("2. Quit", "2. Back to Agent Command Center").replace("esc quit", "esc back")
+    back = trust.replace("› 1.", "  1.").replace("  2.", "› 2.")
+    assert _codex_accept_with_screens([trust]) == ["KEYS:send-keys -t Child C-m"]
+    assert _codex_accept_with_screens([back, trust]) == ["KEYS:send-keys -t Child Up", "KEYS:send-keys -t Child C-m"]
+    assert _codex_accept_with_screens([back, back]) == ["KEYS:send-keys -t Child Up"]
 
 
 def test_codex_old_trust_dialog_keeps_the_plain_carriage_return():
@@ -1450,13 +1469,40 @@ def test_codex_wrapped_label_with_trust_selected_is_confirmed():
 
 
 def test_codex_empty_or_unrecognised_capture_is_never_confirmed():
-    assert "KEYS:send-keys -t Child C-m" not in _codex_accept_with_screens(["", ""])
-    assert "KEYS:send-keys -t Child C-m" not in _codex_accept_with_screens(["Trust this folder?\n", "Trust this folder?\n"])
+    assert _codex_accept_with_screens([""]) == []
+    assert _codex_accept_with_screens(["Trust this folder?\n"]) == []
+
+
+_TRUST_172 = (_ROOT / "tests/fixtures/codex-0.172-trust-frame.txt").read_text(encoding="utf-8")
+_RESTRICTED_172 = (_ROOT / "tests/fixtures/codex-0.172-restricted-frame.txt").read_text(encoding="utf-8")
+_TRUST_172_BACK_SELECTED = _TRUST_172.replace("› 1.", "  1.").replace("  2.", "› 2.")
+
+
+@pytest.mark.parametrize("next_screen", [
+    _RESTRICTED_172,
+    _CODEX_FOOTER_PADDED,
+    _TRUST_172.replace("/fixture/repository", "/fixture/other-repository"),
+], ids=["open-restricted", "composer", "different-trust-target"])
+def test_codex_trust_screen_change_stops_sending_keys(next_screen):
+    assert _codex_accept_with_screens([next_screen], detected_screen=_TRUST_172) == []
+    assert _codex_accept_with_screens([_TRUST_172_BACK_SELECTED, next_screen]) == [
+        "KEYS:send-keys -t Child Up",
+    ]
+
+
+def test_codex_trust_screen_allows_selecting_then_accepting_the_same_folder():
+    assert _codex_accept_with_screens([_TRUST_172_BACK_SELECTED, _TRUST_172]) == [
+        "KEYS:send-keys -t Child Up", "KEYS:send-keys -t Child C-m",
+    ]
+
+
+def test_codex_trust_screen_with_two_selections_gets_no_keys():
+    assert _codex_accept_with_screens([_TRUST_172.replace("  2.", "› 2.")]) == []
 
 
 def test_codex_trust_heading_is_not_mistaken_for_the_selected_row():
-    heading = "> Trust this folder?\n  1. Trust and continue\n› 2. Quit\n"
-    assert _codex_accept_with_screens([heading, heading]) == ["KEYS:send-keys -t Child Up"]
+    heading = "  Trust this folder?\n  1. Trust and continue\n› 2. Quit\n  enter continue · esc quit\n"
+    assert _codex_accept_with_screens([heading]) == ["KEYS:send-keys -t Child Up"]
 
 
 # --- #60: no startup update screen in a product-launched Codex ----------------
@@ -1549,11 +1595,18 @@ def test_delegate_launcher_default_falls_back_and_prints_notice(tmp_path, age):
     env = {"AGENTSTACK_CODEX_BIN": str(binary), "CODEX_HOME": str(tmp_path)}
     for requested in ("", "sol"):
         result = _model_call("normalize_codex_model", requested, extra_env=env)
+        if requested == "sol" and age == 0:
+            assert result.returncode != 0 and "no eligible sol" in result.stderr
+            continue
         assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == "gpt-6-luna"
-        assert "from gpt-6.1-sol to gpt-6-luna" in result.stderr
-        if age:
-            assert fetched in result.stderr and "Start codex once" in result.stderr
+        if requested == "sol":
+            assert result.stdout.strip() == "gpt-6.1-sol"
+            assert result.stderr == ""
+        else:
+            assert result.stdout.strip() == "gpt-6-luna"
+            assert "from gpt-6.1-sol to gpt-6-luna" in result.stderr
+            if age:
+                assert fetched in result.stderr and "Start codex once" in result.stderr
     explicit = _model_call("normalize_codex_model", "gpt-6.1-sol", extra_env=env)
     assert explicit.stdout.strip() == "gpt-6.1-sol"
     assert explicit.stderr == ""
@@ -1564,11 +1617,32 @@ def test_delegate_launcher_default_falls_back_and_prints_notice(tmp_path, age):
         result = subprocess.run([sys.executable, str(_ROOT / "dashboard/codex_models.py"),
                                  "resolve", requested], env=resolve_env,
                                 capture_output=True, text=True, timeout=20)
+        if requested == "sol" and age == 0:
+            assert result.returncode != 0 and "no eligible sol" in result.stderr
+            continue
         assert result.returncode == 0, result.stderr
         policy = json.loads(result.stdout)
-        if requested.startswith("gpt-"):
-            assert policy["model"] == requested
+        if requested:
+            assert policy["model"] == ("gpt-6.1-sol" if requested == "sol" else requested)
             assert "model_note" not in policy and result.stderr == ""
         else:
             assert policy["model"] == "gpt-6-luna"
             assert policy["model_note"] in result.stderr
+
+
+def test_delegate_example_omits_effort_and_launcher_resolves_configured_default(tmp_path):
+    skill = (_ROOT / 'skills/delegate/SKILL.md').read_text()
+    example = skill.split('AGENTSTACK_CODEX_BIN="$CODEX_BIN" PARENT_AGENT=', 1)[1].split('```', 1)[0]
+    assert '--model "$CODEX_MODEL"' in example
+    assert '--effort' not in example
+    stack = tmp_path / 'stack'
+    stack.mkdir()
+    (stack / 'env.sh').write_text('export AGENTSTACK_CODEX_DEFAULT_EFFORT=high\n')
+    result = _model_call('validate_codex_effort', 'gpt-6-sol', '',
+                         extra_env={'AGENTSTACK_HOME': str(stack), 'AGENTSTACK_LABEL_PREFIX': 'org.agentstack.test.codex-default-effort'})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'high'
+    explicit = _model_call('validate_codex_effort', 'gpt-6-sol', 'medium',
+                           extra_env={'AGENTSTACK_HOME': str(stack), 'AGENTSTACK_LABEL_PREFIX': 'org.agentstack.test.codex-default-effort'})
+    assert explicit.returncode == 0, explicit.stderr
+    assert explicit.stdout.strip() == 'medium'

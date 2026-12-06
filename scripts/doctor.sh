@@ -7,10 +7,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   cat <<'EOF'
-Usage: doctor.sh [--install-dir PATH] [--report]
+Usage: doctor.sh [--install-dir PATH] [--core-only] [--report]
 
 Checks the core ORRERY Telemetry install footprint without modifying files.
 
+  --core-only  Report watcher health without including it in the exit status.
   --report   Also print a paste-ready environment report for a bug report.
              Every failure this project has had came from an environment
              difference, and each one cost several rounds of asking. Values
@@ -19,6 +20,7 @@ EOF
 }
 
 REPORT="${AGENTSTACK_DOCTOR_REPORT:-0}"
+core_only=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,6 +31,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --report)
       REPORT=1
+      shift
+      ;;
+    --core-only)
+      core_only=true
       shift
       ;;
     -h|--help)
@@ -44,6 +50,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 status=0
+watcher_status=0
 
 if [[ -f "$INSTALL_DIR/env.sh" ]]; then
   echo "ok: env $INSTALL_DIR/env.sh"
@@ -278,11 +285,13 @@ PY
 )"
 if [[ "$CLAUDE_MCP_STATE" == "configured" ]]; then
   echo "ok: Claude MCP orrery-mail registered in $CLAUDE_JSON"
+  echo "claude-mcp: configured"
 elif [[ "$CLAUDE_MCP_STATE" == "unavailable" ]]; then
   echo "warn: cannot check the Claude MCP entry: $SCRIPT_DIR/lib/mcp_endpoint.py is missing" >&2
   echo "      This is an incomplete install, not a problem with $CLAUDE_JSON." >&2
   status=1
 else
+  echo "claude-mcp: needs setup if you use Claude Code"
   echo "warn: Claude MCP orrery-mail is not registered for $MCP_URL in $CLAUDE_JSON" >&2
   echo "      /delegate cannot use ORRERY Mail until this fixed-name entry exists." >&2
   MCP_MERGE_HELPER="$INSTALL_DIR/bin/agentstack-merge-claude-mcp"
@@ -377,8 +386,8 @@ PY
 }
 
 # Fetches /api/mail-watcher-health from the already-serving dashboard and
-# warns using the exact same watcher_running / status fields the cockpit
-# shows, so doctor cannot report "ok" while the cockpit shows the watcher red.
+# warns using the exact same watcher_running / status fields the desktop client
+# shows, so doctor cannot report "ok" while the desktop client shows the watcher red.
 report_mail_watcher_health() {
   local python_bin="$1"
   local port="$2"
@@ -406,26 +415,33 @@ print("|".join((
     str(health.get("signal_count", 0)),
     str(health.get("actionable_signal_count", health.get("signal_count", 0))),
     str(health.get("orphan_signal_count", 0)),
+    str(health.get("notification_state_entries", 0)),
+    str(health.get("notification_state_limit", 0)),
+    "1" if health.get("notification_state_over_limit") else "0",
 )))
 PY
 )"
-  local running hstatus age signals actionable orphans
-  IFS='|' read -r running hstatus age signals actionable orphans <<< "$record"
+  local running hstatus age signals actionable orphans state_entries state_limit state_over
+  IFS='|' read -r running hstatus age signals actionable orphans \
+    state_entries state_limit state_over <<< "$record"
   # Judge by status, not just watcher_running: the same /api/mail-watcher-health
   # can report watcher_running=true with status=red (>50 pending signals) or
   # status=yellow (signals pending with no recent delivery) when the watcher
   # process is alive but not actually draining mail. Checking watcher_running
-  # alone left doctor reporting "ok" in exactly the case the cockpit shows red.
+  # alone left doctor reporting "ok" in exactly the case the desktop client shows red.
   if [[ "${orphans:-0}" != "0" ]]; then
     echo "warn: ${orphans} old Mail signals have no session (total=${signals}, actionable=${actionable}); notification files retained, Mail inbox unchanged" >&2
     printf '      preview with the installed env: source %q; %q %q; add --prune to remove only old signals whose sessions are still absent\n' "$INSTALL_DIR/env.sh" "$python_bin" "$INSTALL_DIR/dashboard/mail_signals.py" >&2
+  fi
+  if [[ "${state_over:-0}" == "1" ]]; then
+    echo "warn: Mail notification state has ${state_entries:-0} entries (watcher cap ${state_limit:-0}); old delivered rows are no longer being pruned fast enough" >&2
   fi
   if [[ "$hstatus" == "green" ]]; then
     echo "ok: mail watcher healthy (status: green, watcher_running=${running:-0})"
   else
     echo "warn: mail watcher health is ${hstatus:-unknown} (dashboard /api/mail-watcher-health: watcher_running=${running:-0}${age:+, last success ${age}s ago}, signals=${signals:-0}, actionable=${actionable:-0}, orphan=${orphans:-0})" >&2
     echo "      mail delivered to an agent waiting for input may not wake it; see docs/troubleshooting*.md (mail watcher)" >&2
-    status=1
+    watcher_status=1
   fi
 }
 
@@ -443,7 +459,7 @@ report_dashboard_service() {
   fi
 
   # Reuse the dashboard's own /api/mail-watcher-health judgment (same code the
-  # cockpit reads) instead of re-deriving it here: all items can be "ok" while
+  # desktop client reads) instead of re-deriving it here: all items can be "ok" while
   # the watcher is actually down, which is exactly what went unreported in the
   # 2026-10-05 two-user-on-one-Mac lock collision.
   if [[ "$endpoint_serving" -eq 1 ]]; then
@@ -639,48 +655,60 @@ report_codex_history_binding_prereqs() {
 
   # Query only the public registry. A failed/changed response is unknown, not
   # evidence that the plugin is absent. Bound the CLI so doctor cannot hang.
+  # The full listing also contacts remote marketplaces, which can take more
+  # than a minute, so ask the default local marketplace first. Only a found
+  # plugin is decisive there; absence is confirmed by the full listing.
   plugin_result="$("$PYTHON_BIN" - "$codex_bin" "$codex_home" "$CHILD_SHELL" "$CODEX_CHILD_PATH_SETUP" <<'PYPLUGIN' 2>/dev/null || true
 import json
 import os
 import subprocess
 import sys
 
-try:
-    result = subprocess.run(
-        [sys.argv[3], "-lc", sys.argv[4] + '; exec "$0" "$@"',
-         sys.argv[1], "plugin", "list", "--json"],
-        env=dict(os.environ, CODEX_HOME=sys.argv[2], AGENTSTACK_CODEX_BIN=sys.argv[1],
-                 CLAUDECODE="1", AGENTSTACK_RESERVED_IDENTITY="1"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        check=True,
-        timeout=5,
-    )
-    data = json.loads(result.stdout)
-    installed = data["installed"]
-    if not isinstance(installed, list) or any(
-        not isinstance(item, dict) or not isinstance(item.get("pluginId"), str)
-        for item in installed
-    ):
-        raise ValueError("unrecognised registry shape")
-    items = [
-        item for item in installed
-        if isinstance(item.get("pluginId"), str)
-        and item["pluginId"].startswith("agentstack-codex-app@")
-    ]
-    if not items:
-        print("absent")
-    else:
+
+def query(*extra):
+    try:
+        result = subprocess.run(
+            [sys.argv[3], "-lc", sys.argv[4] + '; exec "$0" "$@"',
+             sys.argv[1], "plugin", "list", "--json", *extra],
+            env=dict(os.environ, CODEX_HOME=sys.argv[2], AGENTSTACK_CODEX_BIN=sys.argv[1],
+                     CLAUDECODE="1", AGENTSTACK_RESERVED_IDENTITY="1"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        data = json.loads(result.stdout)
+        installed = data["installed"]
+        if not isinstance(installed, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("pluginId"), str)
+            for item in installed
+        ):
+            raise ValueError("unrecognised registry shape")
+        items = [
+            item for item in installed
+            if isinstance(item.get("pluginId"), str)
+            and item["pluginId"].startswith("agentstack-codex-app@")
+        ]
+        if not items:
+            return "absent"
         item = next((item for item in items if item.get("enabled") is True), None)
         if item is not None:
-            print("enabled", item["pluginId"], sep="\t")
-        elif all(item.get("enabled") is False for item in items):
-            print("disabled", items[0]["pluginId"], sep="\t")
-        else:
-            print("unknown")
-except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-    print("unknown")
+            return "enabled\t" + item["pluginId"]
+        if all(item.get("enabled") is False for item in items):
+            return "disabled\t" + items[0]["pluginId"]
+        return "unknown"
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return "unknown"
+
+
+# A CLI that stalls on the local query would stall again, so wait only once.
+state = query("--marketplace", "agentstack-local")
+if state != "timeout" and not state.startswith(("enabled\t", "disabled\t")):
+    state = query()
+print("unknown" if state == "timeout" else state)
 PYPLUGIN
 )"
   plugin_state="${plugin_result%%$'\t'*}"
@@ -689,16 +717,26 @@ PYPLUGIN
   case "$plugin_state" in
     enabled)
       echo "ok: Codex history binding plugin installed and enabled ($plugin_id)"
-      echo "note: Codex lifecycle hook approval is unknown; open /hooks in Codex to review/approve the AgentStack hooks, then start a new Codex process before expecting BOUND history."
+      local lifecycle_unknown="note: Codex lifecycle hook approval is unknown; open /hooks in Codex to review/approve the AgentStack hooks, then start a new Codex process before expecting BOUND history."
+      local core_home="${INSTALL_DIR:-${AGENTSTACK_HOME:-$HOME/.agentstack}}"
       local reservation_diagnostic="${SCRIPT_DIR:-}/codex-reservation-status.py"
-      [[ -f "$reservation_diagnostic" ]] || reservation_diagnostic="${INSTALL_DIR:-${AGENTSTACK_HOME:-$HOME/.agentstack}}/bin/lib/codex-reservation-status.py"
+      [[ -f "$reservation_diagnostic" ]] || reservation_diagnostic="$core_home/bin/lib/codex-reservation-status.py"
       if [[ -f "$reservation_diagnostic" ]]; then
-        "$PYTHON_BIN" "$reservation_diagnostic" \
+        # Start the app-server under the child's login PATH, as the plugin
+        # listing above does; doctor's own PATH may find a different node.
+        set -- "$PYTHON_BIN" "$reservation_diagnostic" \
           --codex-binary "$codex_bin" --codex-home "$codex_home" \
-          --cwd "${AGENTSTACK_PROJECT_KEY:-$PWD}" --plugin-id "$plugin_id"
-      else
-        echo "warn: Codex apply_patch reservation guard status is unknown; refresh core/plugin and review /hooks before relying on guarded edits."
+          --cwd "${AGENTSTACK_PROJECT_KEY:-$PWD}" --plugin-id "$plugin_id" --core-home "$core_home"
+        if [[ -n "${CHILD_SHELL:-}" ]]; then
+          set -- env CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 AGENTSTACK_CODEX_BIN="$codex_bin" \
+            "$CHILD_SHELL" -lc "${CODEX_CHILD_PATH_SETUP:-}"'; exec "$0" "$@"' "$@"
+        fi
+        if "$@"; then
+          return 0
+        fi
       fi
+      echo "$lifecycle_unknown"
+      echo "warn: Codex apply_patch reservation guard status is unknown; refresh core/plugin and review /hooks before relying on guarded edits."
       ;;
     disabled)
       echo "warn: Codex apply_patch reservation guard is disabled; edits may be unguarded. Enable the plugin and review /hooks."
@@ -706,7 +744,7 @@ PYPLUGIN
       ;;
     absent)
       echo "warn: Codex apply_patch reservation guard is not installed; edits may be unguarded. Install the optional plugin and review /hooks."
-      echo "note: Codex history binding plugin is not installed in $codex_home; Codex CLI history requires this optional plugin; see docs/codex-app.md for setup and /hooks approval. Claude-only use is unaffected."
+      echo "note: Codex history binding plugin is not installed in $codex_home; Codex CLI history requires this optional plugin; see https://github.com/gyroid-eth/orrery/blob/master/docs/codex-app.md for setup and /hooks approval. Claude-only use is unaffected."
       ;;
     *)
       echo "warn: Codex apply_patch reservation guard status is unknown; inspect the plugin and /hooks before relying on guarded edits."
@@ -740,6 +778,26 @@ report_claude_model_aliases "$INSTALL_DIR/dashboard/claude_models.py"
 PROJECT_KEY="${AGENTSTACK_PROJECT_KEY:-}"
 WORKTREE_ROOT="${AGENTSTACK_WORKTREE_ROOT:-$INSTALL_DIR/worktrees}"
 CLAUDE_SCOPE="${AGENTSTACK_CLAUDE_MD_SCOPE:-global}"
+
+report_diagnostic_scope() {
+  if [[ "$CLAUDE_SCOPE" == global ]]; then
+    echo 'note: Claude managed block is checked in the user configuration'
+    echo '      ($CLAUDE_CONFIG_DIR/CLAUDE.md, default ~/.claude/CLAUDE.md)'
+    echo 'note: Claude migration checks look for old blocks in CLAUDE.md for the configured and legacy projects'
+    echo '      and in CLAUDE.md and AGENTS.md in the invocation directory and its ancestors'
+  elif [[ "$CLAUDE_SCOPE" == project || "$CLAUDE_SCOPE" == both ]]; then
+    echo "note: Claude CLAUDE.md check requires user-global scope; legacy project scope requires migration"
+  else
+    echo "note: unsupported Claude CLAUDE.md scope; the managed-block check requires user-global scope"
+  fi
+  if [[ -n "$PROJECT_KEY" ]]; then
+    echo "note: worktree registration checks use the configured project key (AGENTSTACK_PROJECT_KEY)"
+  else
+    echo "note: no configured project key; project-scoped diagnostics may be unavailable"
+  fi
+}
+
+report_diagnostic_scope
 check_managed_block "Claude CLAUDE.md" agentstack-claude-setup \
   AGENTSTACK_CLAUDE_MD_SCOPE="$CLAUDE_SCOPE" \
   AGENTSTACK_PROJECT_KEY="$PROJECT_KEY"
@@ -931,6 +989,185 @@ if tmux info >/dev/null 2>&1; then
   fi
 fi
 
+# A tmux server can keep a removed worktree as its cwd, even when a
+# subsequent new-session supplies a valid -c. Inspect only; never stop a
+# server or session from doctor. Paths may be unavailable for other reasons
+# (permissions, a concurrent rename), so do not assert they were deleted.
+report_tmux_stale_cwd() {
+  local panes server_pid
+  if ! panes="$(tmux list-panes -a -F '#{pane_id} #{pane_pid}' 2>/dev/null)"; then
+    echo "warn: tmux pane working directories could not be inspected" >&2
+    return 0
+  fi
+  [[ -x "$PYTHON_BIN" ]] || return 0
+  server_pid="$(tmux display-message -p '#{pid}' 2>/dev/null || true)"
+  "$PYTHON_BIN" - "$panes" "$server_pid" <<'PYTMUXCWD' || true
+import codecs
+import os
+import re
+import subprocess
+import sys
+
+
+def observe(argv, **kwargs):
+    try:
+        return subprocess.check_output(argv, stderr=subprocess.DEVNULL, timeout=3, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return b""
+
+
+def lsof_cwd(pid):
+    # In the C locale lsof escapes non-ASCII bytes and literal backslashes.
+    # Decode the field before using it as a filesystem path.
+    data = observe(["lsof", "-a", "-p", pid, "-d", "cwd", "-FpfiDn"],
+                   env={**os.environ, "LC_ALL": "C"})
+    lines = data.splitlines()
+    fields = {line[:1]: line[1:] for line in lines}
+    if len(lines) != 5 or fields.get(b"p") != pid.encode() or fields.get(b"f") != b"cwd":
+        return None
+    try:
+        name = fields[b"n"]
+        if not re.fullmatch(rb"(?:[^\\]|\\(?:[\\abfnrtv]|x[0-9a-fA-F]{2}))*", name):
+            return None
+        path = codecs.escape_decode(name)[0]
+        return path, int(fields[b"D"], 16), int(fields[b"i"])
+    except (KeyError, ValueError):
+        return None
+
+
+def process_cwd(pid):
+    # On Linux the descriptor keeps the pathname and inode observation tied
+    # to the same directory even if the process changes cwd.
+    try:
+        fd = os.open(f"/proc/{pid}/cwd", os.O_PATH | os.O_DIRECTORY)
+        try:
+            held = os.fstat(fd)
+            path = os.readlink(f"/proc/self/fd/{fd}".encode())
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError):
+        return lsof_cwd(pid)
+    if held.st_nlink == 0:
+        path = path.removesuffix(b" (deleted)")
+    return path, held.st_dev, held.st_ino
+
+
+def report(label, pid):
+    if not pid.isascii() or not pid.isdecimal() or int(pid) == 0:
+        return False
+    observation = process_cwd(pid)
+    if observation is None:
+        return False
+    path, device, inode = observation
+    if not path.startswith(b"/") or b"\0" in path or device < 0 or inode <= 0:
+        return False
+    try:
+        current = os.stat(path)
+        if (current.st_dev, current.st_ino) == (device, inode):
+            return False
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return False
+    print(f"warn: tmux {label} working directory unavailable: {os.fsdecode(path)!r}", file=sys.stderr)
+    return True
+
+
+for line in sys.argv[1].splitlines():
+    pane = re.fullmatch(r"(%[0-9]+) ([0-9]+)", line)
+    if pane:
+        pane_id, pane_pid = pane.groups()
+        # tmux displays the working directory of the foreground process
+        # group, which can be different from the pane's original process.
+        foreground = observe(["ps", "-p", pane_pid, "-o", "tpgid="]).strip()
+        if foreground.isdigit():
+            report(f"pane {pane_id}", foreground.decode())
+if report("server", sys.argv[2]):
+    print("      Inspect the affected sessions before starting new agents; doctor does not restart tmux.",
+          file=sys.stderr)
+PYTMUXCWD
+}
+
+if tmux info >/dev/null 2>&1; then
+  report_tmux_stale_cwd
+fi
+
+# --- WSL anchor (tests extract from here to the end marker) ---
+# Under WSL the dashboard keeps the distro running while agents work and lets
+# it stop by itself afterwards (dashboard/wsl_anchor.py). Doctor shows what it
+# is doing, and explains idle settings in the Windows .wslconfig that keep
+# WSL up regardless (an earlier ORRERY build wrote instanceIdleTimeout=-1).
+report_wsl_anchor() {
+  running_under_wsl || return 0
+  if [[ ! -x "$PYTHON_BIN" ]]; then
+    echo "warn: WSL anchor not checked: needs Python 3.11+"
+    return 0
+  fi
+  local status_file="${AGENTSTACK_RUNTIME_DIR:-$INSTALL_DIR/runtime}/wsl-anchor/status.json"
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != legacy ]]; then
+    echo "note: WSL anchor is available in legacy dashboard mode"
+  elif [[ "${AGENTSTACK_WSL_ANCHOR:-1}" == "0" ]]; then
+    echo "note: WSL anchor is off (AGENTSTACK_WSL_ANCHOR=0); keep an Ubuntu window open while agents work"
+  else
+    "$PYTHON_BIN" - "$status_file" <<'PYANCHOR'
+import json, sys, time
+try:
+    s = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, ValueError):
+    print("warn: WSL anchor: no status yet (" + sys.argv[1] + "); is the dashboard running? Keep an Ubuntu window open while agents work")
+    raise SystemExit
+age = int(time.time() - float(s.get("updated") or 0))
+reasons = ", ".join(f"{k} {v}" for k, v in sorted((s.get("reasons") or {}).items())) or "nothing"
+state = s.get("state")
+if age > 60:
+    print(f"warn: WSL anchor: status is {age} s old; the dashboard is not updating it (is it running?)")
+elif state == "starting":
+    print("note: WSL anchor: starting a detached Windows client; keep an Ubuntu window open until holding is confirmed")
+elif state == "failed":
+    print(f"warn: WSL anchor: cannot keep WSL running for the agents: {s.get('error') or 'unknown error'}")
+    print("      keep an Ubuntu window open while agents work; the dashboard retries on its own")
+elif state == "error":
+    print(f"warn: WSL anchor: the hold check fails: {s.get('error') or 'unknown error'}; the anchor keeps its last hold")
+elif state == "unknown":
+    print("warn: WSL anchor: cannot tell which agents run (tmux or ps did not answer); keeping WSL for the agents last seen")
+elif state == "holding":
+    print(f"ok: WSL anchor: keeping WSL running for {reasons} (Windows wsl.exe PID {s.get('windows_pid') or '?'}); the dashboard releases its hold after 60 idle seconds")
+elif state == "releasing":
+    print(f"ok: WSL anchor: no agent running; releasing WSL in {s.get('grace_seconds_left', 0)} s")
+else:
+    print("ok: WSL anchor: idle (the dashboard is not holding WSL)")
+PYANCHOR
+  fi
+  local config parsed
+  if ! config="$("$PYTHON_BIN" "$SCRIPT_DIR/lib/wslconfig.py" path 2>/dev/null)"; then
+    echo "note: Windows .wslconfig not checked: cannot find the Windows user folder (cmd.exe or wslpath unavailable)"
+    return 0
+  fi
+  if ! parsed="$("$PYTHON_BIN" "$SCRIPT_DIR/lib/wslconfig.py" read "$config" 2>/dev/null)"; then
+    echo "note: Windows .wslconfig not checked: cannot read $config"
+    return 0
+  fi
+  "$PYTHON_BIN" - "$config" "$parsed" <<'PYCONFIG'
+import json, sys
+config, parsed = sys.argv[1], json.loads(sys.argv[2])
+fix = (f"after verifying the automatic hold with your way of closing Ubuntu, delete that line from {config} "
+       "(in PowerShell: notepad $env:USERPROFILE\\.wslconfig), then run 'wsl --shutdown' once when no agent is working")
+inst, vm = parsed["instanceIdleTimeout"], parsed["vmIdleTimeout"]
+if inst["state"] == "set" and inst["value"] < 0:
+    print(f"note: {config} has [general] instanceIdleTimeout={inst['value']}: every distro keeps running until 'wsl --shutdown'. ORRERY no longer needs it")
+    print(f"      {fix}")
+if vm["state"] == "set" and vm["value"] < 0:
+    print(f"note: {config} has [wsl2] vmIdleTimeout={vm['value']}: the WSL VM keeps running (and can keep using memory) after every distro stops. ORRERY does not need it")
+    print(f"      {fix}")
+for name, entry in (("instanceIdleTimeout", inst), ("vmIdleTimeout", vm)):
+    if entry["state"] == "unknown":
+        print(f"note: {config}: cannot tell how WSL reads {name} ({entry['value']}); left as is")
+PYCONFIG
+}
+# --- end WSL anchor ---
+
+report_wsl_anchor
+
 # --- paste-ready environment report -------------------------------------------
 # Every defect this project has had so far came from a difference between the
 # reporter's machine and the developer's, and each one cost several rounds of
@@ -1029,4 +1266,12 @@ for item in json.loads(sys.argv[1]):
   fi
 fi
 
+if [[ "$status" == 0 ]]; then
+  echo "shared-services: OK (install, Mail health and dashboard checks)"
+else
+  echo "shared-services: FAILED (see diagnostics above)"
+fi
+if [[ "$core_only" == false && "$watcher_status" == 1 ]]; then
+  status=1
+fi
 exit "$status"

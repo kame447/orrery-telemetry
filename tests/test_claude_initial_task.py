@@ -13,11 +13,13 @@ import http.server
 import json
 import os
 import pathlib
+import runpy
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,6 +58,8 @@ def _assistant(*blocks: dict, stop: str | None, message_id: str | None = None) -
 
 THINKING = {"type": "thinking", "thinking": "..."}
 TOOL = {"type": "tool_use", "name": "Bash", "input": {"command": "ps"}}
+ASK = {"type": "tool_use", "id": "ask1", "name": "AskUserQuestion",
+       "input": {"questions": [{"question": "Which one?", "options": []}]}}
 QUESTION = {"type": "text", "text": "Before I run anything: did you set this up?"}
 REPORT = {"type": "tool_use", "id": "report1", "name": "mcp__orrery-mail__send_message",
           "input": {"to": ["ParentAgent"], "subject": "done", "body_md": "done"}}
@@ -149,6 +153,60 @@ def test_a_report_to_someone_else_is_not_the_report(tmp_path):
 def test_a_first_turn_still_being_written_is_thinking(tmp_path):
     _transcript(tmp_path / "p" / "a.jsonl", _assistant(THINKING, stop=None))
     assert _status(tmp_path)["status"] == "thinking"
+
+
+def test_a_complete_question_row_is_read_before_its_newline_arrives(tmp_path):
+    """A turn waiting on AskUserQuestion can be flushed without its newline.
+
+    The row is complete JSON, so holding it as an unfinished line made the
+    watcher call the child silent until the person answered and the next write
+    completed the line: a false 180s timeout, then a "started" correction.
+    """
+    path = tmp_path / "p" / "a.jsonl"
+    path.parent.mkdir(parents=True)
+    rows = [
+        {"type": "user", "timestamp": _now_stamp(),
+         "message": {"role": "user", "content": HEAD + " procedure"}},
+        _assistant(ASK, stop="tool_use"),
+    ]
+    path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    status = _status(tmp_path)
+    assert status["status"] == "working"
+    assert status["tools"] == ["AskUserQuestion"]
+
+
+def test_an_incomplete_last_row_stays_pending_until_it_is_complete(tmp_path):
+    """Only a whole JSON object is read early; a half-written row still waits."""
+    path = tmp_path / "p" / "a.jsonl"
+    path.parent.mkdir(parents=True)
+    prompt = {"type": "user", "timestamp": _now_stamp(),
+              "message": {"role": "user", "content": HEAD + " procedure"}}
+    path.write_text(json.dumps(prompt) + "\n" + '{"type":"assistant","message":',
+                    encoding="utf-8")
+    assert _status(tmp_path)["status"] == "pending"
+    path.write_text(json.dumps(prompt) + "\n"
+                    + json.dumps(_assistant(ASK, stop="tool_use")) + "\n",
+                    encoding="utf-8")
+    assert _status(tmp_path)["status"] == "working"
+
+
+def test_a_row_read_before_its_newline_is_not_read_again(tmp_path):
+    """The incremental reader advances past the row it consumed early."""
+    module = runpy.run_path(str(HELPER))
+    turn = module["FirstTurn"](HEAD)
+    path = tmp_path / "p" / "a.jsonl"
+    path.parent.mkdir(parents=True)
+    prompt = {"type": "user", "timestamp": _now_stamp(),
+              "message": {"role": "user", "content": HEAD + " procedure"}}
+    path.write_text(json.dumps(prompt) + "\n" + json.dumps(_assistant(ASK, stop="tool_use")),
+                    encoding="utf-8")
+    stream = module["Transcript"](path, turn)
+    stream.update()
+    assert turn.status() == "working" and turn.tools == ["AskUserQuestion"]
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("\n" + json.dumps(RESULT) + "\n")
+    stream.update()
+    assert turn.tools == ["AskUserQuestion"]
 
 
 def test_a_first_turn_of_text_alone_is_declined_with_its_words(tmp_path):
@@ -392,6 +450,8 @@ def test_the_launch_says_who_started_the_session_in_the_system_prompt(tmp_path):
     # person asked for this task, so it must not say so.
     assert "at the request" not in system and "person who runs both" not in system
     assert "using your usual judgment" in system
+    assert "include_bodies set to true" in system
+    assert 'call fetch_inbox with {"include_bodies": true}' in log
     assert '--append-system-prompt "$CLAUDE_CHILD_SYSTEM_PROMPT"' in args[-1]
 
 
@@ -429,13 +489,17 @@ def test_the_system_prompt_says_bound_only_with_a_proxy():
     start = text.index("claude_child_system_prompt() {")
     builder = text[start:text.index("\n}\n", start) + 3]
 
-    def render(config: str) -> str:
-        return subprocess.run(["/bin/bash", "-c", builder + 'claude_child_system_prompt Kid Dad "$1"', "_", config],
+    def render(config: str, embed: str = "true") -> str:
+        return subprocess.run(["/bin/bash", "-c", builder + 'claude_child_system_prompt Kid Dad "$1" "$2"', "_", config, embed],
                               text=True, capture_output=True, check=True).stdout
 
     with_proxy, without = render("/tmp/kid-mcp.json"), render("")
     assert "already bound to the name Kid" in with_proxy and "runtime_status" in with_proxy
     assert "already bound" not in without and "runtime_status" not in without
+    assert "The first user message contains the task" in with_proxy
+    by_mail = render("/tmp/kid-mcp.json", "false")
+    assert "The first user message tells you how to fetch the task" in by_mail
+    assert "include_bodies set to true" in by_mail
 
 
 def test_the_watch_counts_from_the_launch_not_from_its_own_start(tmp_path, mail):
@@ -472,3 +536,153 @@ def test_the_launcher_takes_the_launch_time_before_starting_the_child():
     for i in taken:
         if lines[i + 1].strip().startswith("tmux new-session"):
             assert "CLAUDE_CHILD_MODEL" in "\n".join(lines[i + 1:i + 6])
+
+
+def test_a_chrome_choice_delays_the_first_task_warning_until_after_the_answer(monkeypatch):
+    watch = runpy.run_path(str(HELPER))["watch"]
+    code = watch.__globals__
+    clock = [100]
+    screens = iter([True, None, True, False])
+    sent = []
+    monkeypatch.setenv("CHILD_START_WAITING_FOR_CHROME", "true")
+    monkeypatch.setenv("CHILD_START_WAIT_SECONDS", "10")
+    monkeypatch.setenv("CHILD_START_POLL_SECONDS", "5")
+    monkeypatch.setitem(code, "time", SimpleNamespace(
+        time=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setitem(code, "find_transcript", lambda *args: None)
+    monkeypatch.setitem(code, "_chrome_question_open", lambda child: next(screens))
+    monkeypatch.setitem(code, "_session_alive", lambda child: clock[0] < 130)
+    monkeypatch.setitem(code, "send_notice", lambda kind, *args: sent.append((clock[0], kind)))
+    monkeypatch.setitem(code, "_note", lambda message: None)
+
+    assert watch("Watched", "ParentAgent", HEAD, launched=25) == 0
+    assert sent == [(125, "unverified")]
+
+
+def test_an_open_question_defers_the_start_warning_until_it_is_answered(monkeypatch, tmp_path):
+    """The pane shows a question before its transcript row is flushed."""
+    watch = runpy.run_path(str(HELPER))["watch"]
+    code = watch.__globals__
+    clock = [100]
+    path = tmp_path / "p" / "a.jsonl"
+    _transcript(path)
+    calls = [0]
+
+    def question_open(child):
+        calls[0] += 1
+        if calls[0] == 4:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(_assistant(ASK, stop="tool_use")) + "\n")
+        return calls[0] < 4
+
+    sent = []
+    monkeypatch.setenv("CHILD_START_WAIT_SECONDS", "10")
+    monkeypatch.setenv("CHILD_START_POLL_SECONDS", "5")
+    monkeypatch.setitem(code, "time", SimpleNamespace(
+        time=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setitem(code, "find_transcript", lambda *args: path)
+    monkeypatch.setitem(code, "_input_question_open", question_open)
+    monkeypatch.setitem(code, "_session_alive", lambda child: clock[0] < 160)
+    monkeypatch.setitem(code, "send_notice", lambda kind, *args: sent.append((clock[0], kind)))
+    monkeypatch.setitem(code, "_note", lambda message: None)
+
+    assert watch("Watched", "ParentAgent", HEAD, launched=25) == 0
+    assert sent == []
+    assert calls[0] == 4
+
+
+def test_a_silent_child_without_a_question_still_times_out(monkeypatch, tmp_path):
+    """Suppressing the warning for a question must not hide a silent start."""
+    watch = runpy.run_path(str(HELPER))["watch"]
+    code = watch.__globals__
+    clock = [100]
+    path = tmp_path / "p" / "a.jsonl"
+    _transcript(path)
+
+    sent = []
+    monkeypatch.setenv("CHILD_START_WAIT_SECONDS", "10")
+    monkeypatch.setenv("CHILD_START_POLL_SECONDS", "5")
+    monkeypatch.setitem(code, "time", SimpleNamespace(
+        time=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setitem(code, "find_transcript", lambda *args: path)
+    monkeypatch.setitem(code, "_input_question_open", lambda child: False)
+    monkeypatch.setitem(code, "_session_alive", lambda child: clock[0] < 200)
+    monkeypatch.setitem(code, "send_notice", lambda kind, *args: sent.append((clock[0], kind)))
+    monkeypatch.setitem(code, "_note", lambda message: None)
+
+    assert watch("Watched", "ParentAgent", HEAD, launched=25) == 0
+    assert sent == [(100, "timeout")]
+
+
+def test_an_open_question_also_defers_a_thinking_notice(monkeypatch, tmp_path):
+    """A flushed thinking row must not outrun the question row behind it."""
+    watch = runpy.run_path(str(HELPER))["watch"]
+    code = watch.__globals__
+    clock = [100]
+    path = tmp_path / "p" / "a.jsonl"
+    _transcript(path, _assistant(THINKING, stop=None))
+    calls = [0]
+
+    def question_open(child):
+        calls[0] += 1
+        if calls[0] == 4:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(_assistant(ASK, stop="tool_use")) + "\n")
+        return calls[0] < 4
+
+    sent = []
+    monkeypatch.setenv("CHILD_START_WAIT_SECONDS", "10")
+    monkeypatch.setenv("CHILD_START_POLL_SECONDS", "5")
+    monkeypatch.setitem(code, "time", SimpleNamespace(
+        time=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setitem(code, "find_transcript", lambda *args: path)
+    monkeypatch.setitem(code, "_input_question_open", question_open)
+    monkeypatch.setitem(code, "_session_alive", lambda child: clock[0] < 160)
+    monkeypatch.setitem(code, "send_notice", lambda kind, *args: sent.append((clock[0], kind)))
+    monkeypatch.setitem(code, "_note", lambda message: None)
+
+    assert watch("Watched", "ParentAgent", HEAD, launched=25) == 0
+    assert sent == []
+    assert calls[0] == 4
+
+
+def test_a_thinking_child_without_a_question_still_gets_the_thinking_notice(monkeypatch, tmp_path):
+    watch = runpy.run_path(str(HELPER))["watch"]
+    code = watch.__globals__
+    clock = [100]
+    path = tmp_path / "p" / "a.jsonl"
+    _transcript(path, _assistant(THINKING, stop=None))
+
+    sent = []
+    monkeypatch.setenv("CHILD_START_WAIT_SECONDS", "10")
+    monkeypatch.setenv("CHILD_START_POLL_SECONDS", "5")
+    monkeypatch.setitem(code, "time", SimpleNamespace(
+        time=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setitem(code, "find_transcript", lambda *args: path)
+    monkeypatch.setitem(code, "_input_question_open", lambda child: False)
+    monkeypatch.setitem(code, "_session_alive", lambda child: clock[0] < 200)
+    monkeypatch.setitem(code, "send_notice", lambda kind, *args: sent.append((clock[0], kind)))
+    monkeypatch.setitem(code, "_note", lambda message: None)
+
+    assert watch("Watched", "ParentAgent", HEAD, launched=25) == 0
+    assert sent == [(100, "thinking")]
+
+
+def test_the_input_question_helper_reads_the_current_pane(monkeypatch):
+    helper = runpy.run_path(str(HELPER))["_input_question_open"]
+    code = helper.__globals__
+    question = "\n".join([
+        "Which database should I use?",
+        "❯ 1. SQLite",
+        "  2. Postgres",
+        "Enter to select · ↑/↓ to navigate · Esc to cancel",
+    ])
+    monkeypatch.setitem(code, "subprocess", SimpleNamespace(
+        run=lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=question)))
+    assert helper("Watched") is True
+    monkeypatch.setitem(code, "subprocess", SimpleNamespace(
+        run=lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="❯ \n")))
+    assert helper("Watched") is False
+    monkeypatch.setitem(code, "subprocess", SimpleNamespace(
+        run=lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=question)))
+    assert helper("Watched") is None

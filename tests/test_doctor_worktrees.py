@@ -137,3 +137,45 @@ def test_doctor_reports_expired_resume_material_without_purging(tmp_path):
     assert "reports only" in result.stderr
     assert expired.is_file()
     assert future.is_file()
+
+
+def test_doctor_scope_note_distinguishes_global_and_configured_project(tmp_path):
+    project = tmp_path / "configured project"
+    invocation = tmp_path / "invocation repo"
+    project.mkdir()
+    invocation.mkdir()
+    for scope, key, expected in (
+        ("global", str(project), "worktree registration checks use the configured project key (AGENTSTACK_PROJECT_KEY)"),
+        ("global", "", "no configured project key"),
+        ("project", str(project), "legacy project scope requires migration"),
+        ("both", str(project), "legacy project scope requires migration"),
+        ("invalid", str(project), "unsupported Claude CLAUDE.md scope"),
+    ):
+        script = "\n".join((
+            "set -euo pipefail",
+            _extract_function("report_diagnostic_scope"),
+            "report_diagnostic_scope",
+        ))
+        result = subprocess.run(
+            ["bash", "-c", script],
+            cwd=invocation,
+            env={"PATH": "/usr/bin:/bin", "CLAUDE_SCOPE": scope, "PROJECT_KEY": key},
+            text=True, capture_output=True, check=True,
+        )
+        assert expected in result.stdout
+        if scope == "global":
+            assert "Claude managed block is checked in the user configuration" in result.stdout
+            assert "$CLAUDE_CONFIG_DIR/CLAUDE.md, default ~/.claude/CLAUDE.md" in result.stdout
+        assert str(project) not in result.stdout
+        assert str(invocation) not in result.stdout
+        assert not result.stderr
+
+
+def test_doctor_scope_note_precedes_managed_block_check():
+    source = DOCTOR.read_text(encoding="utf-8")
+    assert source.index("\nreport_diagnostic_scope\n") < source.index(
+        '\ncheck_managed_block "Claude CLAUDE.md" agentstack-claude-setup'
+    )
+    assert source.index("\nreport_diagnostic_scope\n") < source.index(
+        "\nreport_orphan_worktrees\n"
+    )

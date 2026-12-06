@@ -228,7 +228,8 @@ def test_graph_payload_and_spawn_only_preserve_timestamp_health(monkeypatch):
         },
         "degraded": True,
     }
-    monkeypatch.setattr(server, "_raw_graph", lambda: unhealthy)
+    monkeypatch.setattr(server, "_raw_graph", lambda **kwargs: unhealthy)
+    server.invalidate_display_reuse()  # an answer another test left must not stand in
     payload = server.graph_payload(4, True)
     assert payload["degraded"] is True
     assert payload["timestamp_diagnostics"]["invalid_count"] == 1
@@ -254,12 +255,38 @@ def test_graph_payload_and_spawn_only_preserve_timestamp_health(monkeypatch):
             raise RuntimeError("timestamp fixture failed")
 
         monkeypatch.setattr(server, "graph_spawn_payload", failing)
+        server.invalidate_display_reuse()  # the second request must compute again
         spawn_only = get_spawn_only()
     finally:
         httpd.shutdown()
         thread.join()
     assert spawn_only["error"] == "RuntimeError: timestamp fixture failed"
     assert spawn_only["degraded"] is True and spawn_only["spawn_only"] is True
+
+
+def test_lineage_only_skips_aggregation_and_preserves_mixed_timestamp_health(monkeypatch, tmp_path):
+    database = _make_db(tmp_path / "lineage.sqlite3", "mixed", retired_at=True)
+    monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
+    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
+    statements = []
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE agents SET retired_at = 'retired' WHERE id = 4")
+        connection.execute("INSERT INTO messages VALUES (3, 1, 1, 'malformed', 'normal')")
+        connection.execute("INSERT INTO message_recipients VALUES (3, 2, 'to')")
+        full = graph_data.build_graph(connection=connection)
+        connection.set_trace_callback(statements.append)
+        lineage = graph_data.build_graph(connection=connection, lineage_only=True)
+
+    assert full["edges"] and lineage["edges"] == []
+    assert lineage["spawn"] == full["spawn"]
+    assert lineage["degraded"] is full["degraded"] is True
+    assert lineage["timestamp_diagnostics"] == full["timestamp_diagnostics"]
+    projection = lambda data: [
+        (node["name"], node["program"], node["last_active"], node["retired"])
+        for node in data["nodes"]
+    ]
+    assert projection(lineage) == projection(full)
+    assert all("GROUP BY" not in sql for sql in statements)
 
 
 def test_dashboard_startup_never_analyzes_the_foreign_mail_database():
@@ -292,7 +319,7 @@ def test_explicit_project_never_falls_back_to_another_project(
     monkeypatch.setattr(graph_data, "DB_PATH", str(database))
     monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", project_key)
     monkeypatch.setattr(graph_data, "PROJECT_ID", 1)
-    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
 
     data = graph_data.build_graph()
 
@@ -321,7 +348,7 @@ def test_project_resolution_errors_survive_graph_http_wrapper(
     monkeypatch.setattr(graph_data, "DB_PATH", str(database))
     monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", "/missing-project")
     monkeypatch.setattr(graph_data, "PROJECT_ID", 1)
-    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
     data = graph_data.build_graph()
     assert data["nodes"] == data["edges"] == data["spawn"] == []
     assert data["degraded"] is True
@@ -330,7 +357,7 @@ def test_project_resolution_errors_survive_graph_http_wrapper(
         if failure == "sqlite-error" else "Mail project not found"
     )
     assert data["error"] == expected_error
-    monkeypatch.setattr(server, "_raw_graph", lambda: data)
+    monkeypatch.setattr(server, "_raw_graph", lambda **kwargs: data)
     payload = server._graph_response(4, True, spawn_only)
     assert payload["nodes"] == payload["edges"] == payload["spawn"] == []
     assert payload["degraded"] is True

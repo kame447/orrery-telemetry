@@ -14,10 +14,14 @@ import fnmatch
 import logging
 import os
 import re
+import selectors
+import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unicodedata
 from typing import Any
 
@@ -28,9 +32,10 @@ _DEFAULT_MODELS = (
     "gemini-3.8-flash-medium",
     "gemini-3.8-flash-low",
 )
-_EFFORTS = ("low", "medium", "high")
-# Dashboard launches require an explicit effort.  The direct CLI launchers keep
-# their historical ``high`` fallback; this declaration does not reach them.
+_UNSUFFIXED_EFFORTS = ("low", "medium", "high")
+_EFFORTS = (*_UNSUFFIXED_EFFORTS, "xhigh")
+_CLI_CROSS_PROVIDER_PREFIXES = ("claude-", "gpt-oss-")
+# Adjustable Dashboard models require an explicit effort.
 CAPABILITIES = {
     "effort": True,
     "effort_required": True,
@@ -38,8 +43,6 @@ CAPABILITIES = {
     "resume": False,
     "runtime": True,
     "transcript": False,
-    "standalone": False,
-    "worktree_required": True,
     "resources_required": True,
 }
 _ADAPTER_NAME = "spawn_gemini_preregistered.sh"
@@ -60,18 +63,128 @@ _MAX_SYMLINK_HOPS = 40
 
 _log = logging.getLogger("agentstack.dashboard.gemini")
 
+_CLI_CATALOG_TIMEOUT = 5
+_CLI_CATALOG_TTL = 300
+_CLI_CATALOG_RETRY = 5
+_CLI_CATALOG_MAX_BYTES = 64 * 1024
+_CLI_CATALOG_MAX_MODELS = 128
+_CLI_CATALOG_LOCK = threading.Lock()
+_CLI_CATALOG_CACHE: tuple[tuple[str, int, int], float, tuple[str, ...]] | None = None
+
+
+def _cli_models(binary: str) -> tuple[str, ...]:
+    """Read a bounded, non-secret Gemini model list from the installed CLI."""
+    process = None
+    reaped = False
+    output = bytearray()
+    deadline = time.monotonic() + _CLI_CATALOG_TIMEOUT
+    try:
+        process = subprocess.Popen(
+            [binary, "models"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=os.name == "posix",
+            env={**os.environ, "PATH": _launch_path()},
+        )
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    return ()
+                chunk = os.read(process.stdout.fileno(),
+                                min(8192, _CLI_CATALOG_MAX_BYTES + 1 - len(output)))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > _CLI_CATALOG_MAX_BYTES:
+                    return ()
+        code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+        reaped = True
+        if code != 0:
+            return ()
+        decoded = output.decode("utf-8")
+    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
+        return ()
+    finally:
+        if process is not None:
+            if os.name == "posix" and not reaped:
+                # The wrapper may have exited while a child still holds stdout.
+                # Signal our isolated group before wait/poll can reap its leader.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            elif os.name != "posix" and process.poll() is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                _log.warning("Antigravity model catalog CLI did not exit after cleanup")
+            if process.stdout:
+                process.stdout.close()
+
+    models: list[str] = []
+    for line in decoded.splitlines():
+        model, separator, _label = line.partition("\t")
+        if not separator or not _MODEL_RE.fullmatch(model):
+            continue
+        if not (model.startswith("gemini-") or
+                (model.startswith(_CLI_CROSS_PROVIDER_PREFIXES) and
+                 model.rpartition("-")[2] in _EFFORTS)):
+            continue
+        if model not in models:
+            models.append(model)
+        if len(models) > _CLI_CATALOG_MAX_MODELS:
+            return ()
+    return tuple(models)
+
+
+def _discover_models() -> tuple[str, ...]:
+    # Use the same path as launch preflight. Services may exclude the CLI
+    # installer's standard ~/.local/bin from their own PATH.
+    binary = _gemini_cli()
+    if not binary:
+        return ()
+    try:
+        info = os.stat(binary)
+    except OSError:
+        return ()
+    key = (binary, info.st_mtime_ns, info.st_size)
+    global _CLI_CATALOG_CACHE
+    with _CLI_CATALOG_LOCK:
+        now = time.monotonic()
+        cached = _CLI_CATALOG_CACHE
+        if cached is not None and cached[0] == key and now < cached[1]:
+            return cached[2]
+        discovered = _cli_models(binary)
+        # Keep the last successful list during a temporary CLI outage; retry
+        # shortly instead of caching a failure for the full five minutes.
+        models = discovered or (cached[2] if cached is not None and cached[0] == key else ())
+        ttl = _CLI_CATALOG_TTL if discovered else _CLI_CATALOG_RETRY
+        _CLI_CATALOG_CACHE = (key, time.monotonic() + ttl, models)
+        return models
+
 
 # --------------------------------------------------------------------------- #
 # Catalog / model policy
 # --------------------------------------------------------------------------- #
-def _gemini_models(base: Any) -> tuple[list[str], str]:
-    """Return the Gemini model allow-list, or an error that disables it."""
+def _gemini_models(base: Any, *, discover: bool = True) -> tuple[list[str], str]:
+    """Return suggested models, or the explicit operator allow-list."""
     values: list[str] = []
     for raw in os.environ.get("AGENTSTACK_GEMINI_MODELS", "").split(","):
         value = raw.strip()
         if value and value not in values:
             values.append(value)
-    models = values or list(_DEFAULT_MODELS)
+    discovered = _discover_models() if discover and not values else ()
+    if discovered:
+        # Keep the familiar default first when the CLI offers it. The account
+        # catalog is authoritative when a fallback model has been withdrawn.
+        preferred = (model for model in _DEFAULT_MODELS if model in discovered)
+        discovered = tuple(dict.fromkeys((*preferred, *discovered)))
+    models = values or list(discovered or _DEFAULT_MODELS)
+    trusted_external = set(discovered) if not values else set()
     native = (
         ("claude", set(base._SPAWN_MODELS)),
         ("codex", set(base._codex_models())),
@@ -79,15 +192,16 @@ def _gemini_models(base: Any) -> tuple[list[str], str]:
     for model in models:
         if _MODEL_RE.fullmatch(model) is None:
             return [], f"invalid model id for provider gemini: {model!r}"
-        if model.startswith("gpt-"):
+        # The CLI gives exact effort-qualified IDs. Keep explicit overrides
+        # from stealing Claude/Codex namespaces or shadowing native IDs.
+        trusted = model in trusted_external and model.startswith(_CLI_CROSS_PROVIDER_PREFIXES)
+        if model.startswith("gpt-") and not trusted:
             return [], (
                 "model allow-list for provider gemini collides with "
                 f"provider codex: {model}"
             )
         for provider, ids in native:
-            if model in ids or (provider == "claude" and model.startswith("claude-")):
-                # A shared id would make the model string ambiguous for every
-                # consumer that infers a provider from it.
+            if model in ids or (provider == "claude" and model.startswith("claude-") and not trusted):
                 return [], (
                     "model allow-list for provider gemini collides with "
                     f"provider {provider}: {model}"
@@ -95,17 +209,37 @@ def _gemini_models(base: Any) -> tuple[list[str], str]:
     return models, ""
 
 
+def _fixed_effort(model: str) -> bool:
+    return model == "gemini-pro-orchestrator" or model.startswith("gemini-pro-orchestrator-")
+
+
 def _catalog_item(models: list[str]) -> dict:
+    available = set(models)
+    cli_available = bool(_gemini_cli())
+    model_efforts = {}
+    for model in models:
+        if _fixed_effort(model):
+            model_efforts[model] = []
+            continue
+        family, separator, level = model.rpartition("-")
+        model_efforts[model] = ([effort for effort in _EFFORTS
+                                 if f"{family}-{effort}" in available]
+                                if separator and level in _EFFORTS else list(_UNSUFFIXED_EFFORTS))
     return {
         "id": PROVIDER_ID,
         "label": "Antigravity",
         "program": "antigravity",
+        "harnesses": [{"id": "antigravity", "label": "Antigravity", "available": cli_available,
+                       "default": cli_available, "reason": None if cli_available else "runtime_not_prepared"}],
         "models": list(models),
         "default_model": models[0],
-        "efforts": list(_EFFORTS),
+        "efforts": [effort for effort in _EFFORTS
+                    if any(effort in levels for levels in model_efforts.values())],
+        "model_efforts": model_efforts,
         "effort_default": "" if CAPABILITIES["effort_required"] else "high",
         "provider_key": "google",
-        "capabilities": dict(CAPABILITIES),
+        "capabilities": {**CAPABILITIES, "standalone": sys.platform in {"darwin", "linux"},
+                         "worktree_required": sys.platform not in {"darwin", "linux"}},
     }
 
 
@@ -468,6 +602,10 @@ def _which(command: str, path: str) -> str:
     return shutil.which(command, path=path) or ""
 
 
+def _gemini_cli() -> str:
+    return _which(os.environ.get("AGENTSTACK_GEMINI_BIN") or "agy", _launch_path())
+
+
 def _git(git: str, *args: str) -> str:
     try:
         result = subprocess.run(
@@ -478,12 +616,7 @@ def _git(git: str, *args: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def _preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
-    """Check what the adapter needs before an identity is registered.
-
-    The adapter repeats these checks; failing here first avoids leaving a
-    retained registration behind for a launch that could never start.
-    """
+def _runtime_requirements(base: Any) -> tuple[dict, str]:
     hooks_dir = os.path.abspath(os.path.expanduser(base.HOOKS_DIR))
     adapter = os.path.join(hooks_dir, _ADAPTER_NAME)
     if not _executable(adapter):
@@ -496,38 +629,50 @@ def _preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
         if not _executable(helper):
             return {}, f"Gemini provider helper is not installed: {helper}"
     path = _launch_path()
-    if not _which(os.environ.get("AGENTSTACK_GEMINI_BIN") or "agy", path):
-        return {}, "Antigravity CLI not found for provider gemini (expected agy)"
+    if not _gemini_cli():
+        return {}, ("Antigravity CLI not found for provider gemini (expected agy). "
+                    "See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md")
     for command, label in (
         (os.environ.get("AGENTSTACK_PYTHON") or "python3", "selected Python"),
         ("tmux", "tmux"),
     ):
         if not _which(command, path):
             return {}, f"{label} not found for provider gemini"
-    git = _which("git", path)
-    if not git:
-        return {}, "git not found for provider gemini"
+    return {"adapter": adapter, "hooks_dir": hooks_dir, "home": home}, ""
 
-    base_rev = request["worktree_base"] or "HEAD"
-    if base_rev.startswith("-"):
-        return {}, f"worktree base must not start with '-': {base_rev}"
+
+def _preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
+    """Check what the adapter needs before an identity is registered."""
+    context, error = _runtime_requirements(base)
+    if error:
+        return {}, error
     work_dir = request["work_dir"]
     if not os.path.isdir(work_dir):
         return {}, f"dir does not exist: {work_dir}"
-    source_repo = _git(git, "-C", work_dir, "rev-parse", "--show-toplevel")
-    if not source_repo:
-        return {}, "provider gemini requires a git repository"
-    if not _git(git, "-C", source_repo, "rev-parse", "--verify", "--quiet",
-                f"{base_rev}^{{commit}}"):
-        return {}, f"could not resolve worktree base for provider gemini: {base_rev}"
-    boundary = resource_boundary_error(source_repo, resources)
-    if boundary:
-        return {}, boundary
+    resource_root = os.path.realpath(work_dir)
+    if request["worktree"]:
+        git = _which("git", _launch_path())
+        if not git:
+            return {}, "git not found for provider gemini"
+        base_rev = request["worktree_base"] or "HEAD"
+        if base_rev.startswith("-"):
+            return {}, f"worktree base must not start with '-': {base_rev}"
+        source_repo = _git(git, "-C", work_dir, "rev-parse", "--show-toplevel")
+        if not source_repo:
+            return {}, "provider gemini requires a git repository"
+        if not _git(git, "-C", source_repo, "rev-parse", "--verify", "--quiet",
+                    f"{base_rev}^{{commit}}"):
+            return {}, f"could not resolve worktree base for provider gemini: {base_rev}"
+        resource_root = source_repo
+    if resources:
+        boundary = resource_boundary_error(resource_root, resources)
+        if boundary:
+            return {}, boundary
     if not base._project_key():
         return {}, "AGENTSTACK_PROJECT_KEY or AGENTSTACK_VAULT is not configured"
-    if not request["dry_run"] and not base._runtime_agent_token(request["parent"]):
+    if not (request["standalone"] or request["dry_run"]) and not base._runtime_agent_token(request["parent"]):
         return {}, f"parent registration token unavailable for '{request['parent']}'"
-    return {"adapter": adapter, "hooks_dir": hooks_dir, "home": home}, ""
+    return context, ""
 
 
 def _write_task_file(base: Any, task: str) -> str:
@@ -592,9 +737,9 @@ class _Integration:
             self._ui_key, self._ui_error = key, error
         return error
 
-    def availability(self) -> tuple[list[str], str]:
-        """Return the model allow-list, or why Gemini fails closed."""
-        models, error = _gemini_models(self.base)
+    def availability(self, *, discover: bool = True) -> tuple[list[str], str]:
+        """Return the models, or why Gemini fails closed."""
+        models, error = _gemini_models(self.base, discover=discover)
         if not error:
             error = self.ui_error()
         if error:
@@ -618,7 +763,12 @@ def _install_catalog(base: Any, integration: _Integration) -> None:
         models, error = integration.availability()
         if error:
             return payload
-        payload["providers"] = [*providers, _catalog_item(models)]
+        provider = _catalog_item(models)
+        if provider["harnesses"][0]["available"]:
+            _, reason = _runtime_requirements(base)
+            if reason:
+                provider["harnesses"] = [{"id": "antigravity", "available": False, "reason": "runtime_not_prepared"}]
+        payload["providers"] = [*providers, provider]
         return payload
 
     base.spawn_names_payload = spawn_names_payload
@@ -636,41 +786,86 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
         unavailable = base._spawn_unavailable_error()
         if unavailable:
             return unavailable
+        if "worktree" in payload and not isinstance(payload["worktree"], bool):
+            return {"ok": False, "error": "worktree must be boolean"}
+        if "worktree" not in payload and not payload.get("standalone"):
+            payload = {**payload, "worktree": True}
         request, error = base._spawn_request(payload)
         if error:
             return error
-        if request["standalone"] and not CAPABILITIES["standalone"]:
+        standalone_supported = sys.platform in {"darwin", "linux"}
+        if request["standalone"] and not standalone_supported:
             return {"ok": False, "error": "standalone not supported for provider gemini"}
-        models, error = integration.availability()
+        if not request["worktree"] and request["worktree_base"]:
+            return {"ok": False, "error": "worktree_base requires worktree for provider gemini"}
+        shared_workspace = not request["standalone"] and not request["worktree"]
+        if shared_workspace and not standalone_supported:
+            return {"ok": False, "error": "Antigravity without a worktree requires macOS or Linux"}
+        tools_args, tools_error = base._spawn_tools_args(payload, PROVIDER_ID, False, "")
+        if tools_error:
+            return {"ok": False, "error": tools_error}
+        requested_model = str(payload.get("model") or "").strip()
+        # Foreign engine IDs must come from the installed CLI, not a prefix.
+        # Explicit Gemini IDs retain upstream's no-discovery dry-run behavior.
+        models, error = integration.availability(
+            discover=requested_model.startswith(_CLI_CROSS_PROVIDER_PREFIXES))
         if error:
             return {"ok": False, "error": f"provider gemini unavailable: {error}"}
-        model = str(payload.get("model") or models[0]).strip()
-        if model not in models:
+        model = requested_model or models[0]
+        explicit = bool(os.environ.get("AGENTSTACK_GEMINI_MODELS", "").strip())
+
+        def permitted(candidate: str) -> bool:
+            # Explicit allow-lists and CLI-discovered foreign IDs are exact;
+            # Gemini keeps the existing validated-prefix launch behavior.
+            return (candidate in models if explicit or candidate.startswith(_CLI_CROSS_PROVIDER_PREFIXES) else
+                    candidate.startswith("gemini-") and _MODEL_RE.fullmatch(candidate) is not None)
+
+        if not permitted(model):
             return {"ok": False, "error": f"model not allowed for provider gemini: {model}"}
         effort = str(payload.get("effort") or "").strip().lower()
-        if not effort:
-            if CAPABILITIES["effort_required"]:
-                return {"ok": False, "error": "effort required for provider gemini"}
-            effort = "high"
-        if effort not in _EFFORTS:
-            return {"ok": False, "error": f"effort not allowed for provider gemini: {effort}"}
-        # The UI groups effort-qualified ids into one model family. Resolve
-        # the selected effort before registration so roster, log, and agy agree.
-        family, separator, model_effort = model.rpartition("-")
-        if separator and model_effort in _EFFORTS:
-            resolved_model = f"{family}-{effort}"
-            if resolved_model not in models:
-                return {"ok": False, "error": (
-                    f"model not allowed for provider gemini at effort {effort}: {resolved_model}"
-                )}
-            model = resolved_model
-        try:
-            resources = normalize_resources(payload.get("resources"))
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
+        if _fixed_effort(model):
+            if effort:
+                return {"ok": False, "error": f"effort is fixed for Gemini model: {model}"}
+        else:
+            if not effort:
+                if CAPABILITIES["effort_required"]:
+                    return {"ok": False, "error": "effort required for provider gemini"}
+                effort = "high"
+            family, separator, model_effort = model.rpartition("-")
+            suffixed = bool(separator) and model_effort in _EFFORTS
+            if effort not in (_EFFORTS if suffixed else _UNSUFFIXED_EFFORTS):
+                return {"ok": False, "error": f"effort not allowed for provider gemini: {effort}"}
+            # The UI keeps a native catalog ID for each model family.
+            if suffixed:
+                resolved_model = f"{family}-{effort}"
+                if not permitted(resolved_model):
+                    return {"ok": False, "error": (
+                        f"model not allowed for provider gemini at effort {effort}: {resolved_model}"
+                    )}
+                model = resolved_model
+        if request["standalone"]:
+            if payload.get("resources") not in (None, ""):
+                return {"ok": False, "error": "resources require a parent for provider gemini"}
+            resources = ""
+        else:
+            try:
+                resources = normalize_resources(payload.get("resources"))
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         context, error = _preflight(base, request, resources)
         if error:
             return {"ok": False, "error": error}
+        if tools_args or shared_workspace:
+            tools = base._child_tools_module()
+            try:
+                selection = tools.normalize(tools=payload.get("tools"))
+                cwd = request["work_dir"] if not request["worktree"] else None
+                tools.agy_validate_selection(selection, cwd=cwd)
+                mode = selection["tools"].get("browser_mode")
+                if mode in ("temporary", "personal"):
+                    tools._browser_mcp(mode)
+            except (OSError, tools.ToolsError) as exc:
+                return {"ok": False, "error": str(exc)}
 
         task_file = ("<gemini-task-file>" if request["dry_run"]
                      else _write_task_file(base, request["task"]))
@@ -680,9 +875,9 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
                 program="antigravity",
                 model=model,
                 script=context["adapter"],
+                provider_args=(*tools_args, "--no-worktree") if shared_workspace else tools_args,
                 effort=effort,
-                standalone_supported=CAPABILITIES["standalone"],
-                worktree_required=CAPABILITIES["worktree_required"],
+                standalone_supported=standalone_supported,
                 # The adapter hands the full task to Antigravity and reports the
                 # result itself; a task mail would be a second, conflicting copy.
                 task_mail=False,

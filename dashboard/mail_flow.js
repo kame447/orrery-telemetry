@@ -4,7 +4,7 @@
 function element(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=String(text);return e;}
 function button(text,fn,cls){const e=element('button',cls,text);e.type='button';e.onclick=fn;return e;}
 function link(text,url){const e=element('a','',text);e.href=url;e.target='_blank';e.rel='noopener';return e;}
-function details(parent){parent.append(' Details: ',link('English','https://github.com/gyroid-eth/orrery-telemetry/blob/master/docs/instruction-migration.en.md#legacy-blocks'),' / ',link('日本語','https://github.com/gyroid-eth/orrery-telemetry/blob/master/docs/instruction-migration.md#legacy-blocks'));}
+function details(parent){parent.append(' Details: ',link('English','https://github.com/gyroid-eth/orrery/blob/master/docs/en/instruction-migration.md#legacy-blocks'),' / ',link('日本語','https://github.com/gyroid-eth/orrery/blob/master/docs/instruction-migration.md#legacy-blocks'));}
 function fingerprint(row){return JSON.stringify([row.provider,row.target_path,row.disk_state,row.session_state,(row.findings||[]).map(f=>[f.source_path,f.kind,f.block_sha256,f.template_id])]);}
 function dismissed(row){try{return sessionStorage.getItem('orrery.instruction-dismiss')===fingerprint(row);}catch(_){return false;}}
 function notice(row,{force=false}={}){
@@ -43,7 +43,11 @@ function render(root,{messages=[],selected=null,incomplete=false,next=null,onSel
   const reference=element('div','reply-to');
   if(m.reply_to!=null)reference.append(button('↳ Reply to #'+m.reply_to,()=>onSelect(m.reply_to),'reply-link'));
   else reference.textContent='#'+m.id+' · visible conversation starts here';
-  item.append(reference,element('h3','reply-subject',m.subject||'(no subject)'),element('div','reply-body',m.body_md??'Body not loaded.'));
+  const body=element('div','reply-body'),markdown=window.OrreryConversationMarkdown;
+  if(selected===m.id&&typeof m.body_md==='string'&&markdown){
+   body.classList.add('mail-markdown');markdown.renderDocument(m.body_md,body,{codeControls:true});
+  }else body.textContent=m.body_md??'Body not loaded.';
+  item.append(reference,element('h3','reply-subject',m.subject||'(no subject)'),body);
   const more=element('div','reply-more');more.append(button(selected===m.id?'Collapse message':'Read message',()=>onSelect(selected===m.id?null:m.id),'reply-link'));item.append(more);flow.append(item);
  }
  if(next&&onMore)root.append(button('Load more visible mail',onMore,'reply-load'));

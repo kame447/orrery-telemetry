@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import time
 from dataclasses import dataclass
@@ -23,6 +24,9 @@ if __package__ in {None, ""}:
         AgentMailClient,
         AgentMailError,
         HttpJsonRpcTransport,
+        INBOX_CURSOR_ERROR,
+        INBOX_CURSOR_MAX,
+        valid_inbox_cursor,
     )
     from agentstack_codex_app.hook_entry import runtime_dir_from_env  # type: ignore
     from agentstack_codex_app.identity_store import (  # type: ignore
@@ -35,6 +39,9 @@ else:
         AgentMailClient,
         AgentMailError,
         HttpJsonRpcTransport,
+        INBOX_CURSOR_ERROR,
+        INBOX_CURSOR_MAX,
+        valid_inbox_cursor,
     )
     from .hook_entry import runtime_dir_from_env
     from .identity_store import IdentityStore, external_id_for
@@ -216,12 +223,15 @@ class AgentStackProxy:
         include_bodies: bool = False,
         since_ts: str | None = None,
         topic: str | None = None,
+        since_id: int | None = None,
     ) -> list[dict[str, Any]]:
         binding, owner_token = self._resolve(session_id, agent_id)
         if not _is_integer(limit) or not 1 <= limit <= 100:
             raise ProxyError("limit must be between 1 and 100")
         _optional_text(since_ts, "since_ts", 128)
         _optional_text(topic, "topic", 64)
+        if not valid_inbox_cursor(since_id):
+            raise ProxyError(INBOX_CURSOR_ERROR)
         return self.agent_mail.fetch_inbox(
             project_key=binding["project_key"],
             agent_name=binding["agent_name"],
@@ -231,6 +241,7 @@ class AgentStackProxy:
             include_bodies=_boolean(include_bodies, "include_bodies"),
             since_ts=since_ts,
             topic=topic,
+            since_id=since_id,
         )
 
     def send_message(
@@ -378,6 +389,21 @@ class AgentStackProxy:
             agent_name=target,
             registration_token=owner_token,
         )
+
+    def show_files(
+        self, session_id: str, paths: list[str], *, agent_id: str | None = None
+    ) -> dict[str, Any]:
+        """Name files for the cockpit's History; nothing is sent, written or read.
+
+        The recorded call itself is what the cockpit turns into preview chips,
+        under its own checks (working folder, kind, size). This only tells the
+        agent whether each path is there, so it can fix a typo at once.
+        """
+        binding = self._resolve(session_id, agent_id)[0]  # identity only; no token use
+        # Only a Bridge-observed snapshot knows the agent's working folder.
+        snapshot = self.snapshots.get(binding["external_id"])
+        base = snapshot.get("cwd") if isinstance(snapshot, dict) else None
+        return show_files_result(paths, base if isinstance(base, str) else None)
 
     def runtime_status(
         self, session_id: str, agent_id: str | None = None
@@ -589,6 +615,7 @@ def _dispatch(
         "renew_reservations": proxy.renew_reservations,
         "release_reservations": proxy.release_reservations,
         "runtime_status": proxy.runtime_status,
+        "show_files": proxy.show_files,
         "whois": proxy.whois,
     }
     handler = handlers.get(name)
@@ -764,6 +791,11 @@ def _agent_names(
 def _reservation_paths(
     values: Any, *, required: bool = False
 ) -> list[str]:
+    """Keep Mail patterns unchanged; managed callers supply physical absolute paths.
+
+    Relative patterns remain available for legacy sessions. Neither the Mail
+    namespace nor a protected root is a reliable cwd for converting them.
+    """
     if values is None:
         if required:
             raise ProxyError("paths is required")
@@ -777,10 +809,81 @@ def _reservation_paths(
     normalized: list[str] = []
     for value in values:
         _required_text(value, "path", 1024)
-        if Path(value).is_absolute() or ".." in Path(value).parts:
-            raise ProxyError("reservation paths must stay project-relative")
+        if ".." in Path(value).parts:
+            raise ProxyError("reservation paths must not contain '..' components")
         normalized.append(value)
     return normalized
+
+
+# show_files: the cockpit's History turns the paths of this recorded call into
+# preview chips. Keep the wording and the result identical to
+# agentstack_mail/show_files.py (tests compare them). `base` is the agent's
+# working folder only when the binding knows it (a Codex App snapshot); the
+# proxy's own cwd is never used, so without a base relative paths are not
+# checked here. Relative paths must stay inside the working folder.
+SHOW_FILES_DESCRIPTION = (
+    "Show files or images to the person in the ORRERY cockpit: each path becomes "
+    "a chip in the conversation's History that opens a preview (Markdown is "
+    "drawn, images are shown). Call it when you created or changed a file or "
+    "image the person should look at (a report, a figure, a screenshot, a log), "
+    "usually right before your final message. Use an absolute path for files "
+    "outside your working folder. Nothing is sent or written, and the file is "
+    "not read into your context."
+)
+_SHOW_FILES_NOTE = (
+    "The cockpit uses the recorded call to show file chips. "
+    "Previews check the file type, size, path and read permissions. checked:false means this connection does "
+    "not know your working folder, so a relative path was not checked here; an absolute path is."
+)
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+_READ_DENIED = "OS permissions do not allow reading this path."
+
+
+def _inside(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def show_files_result(values: Any, base: str | None = None) -> dict[str, Any]:
+    """Check metadata and readability without opening files."""
+    if not isinstance(values, list) or not 1 <= len(values) <= 8:
+        raise ProxyError("paths must be a list of 1 to 8 paths")
+    for value in values:
+        _required_text(value, "path", 4096)
+        if re.search(r"[\x00-\x1f\x7f]", value) or "://" in value or value.startswith("~"):
+            raise ProxyError("paths must be plain file paths (no URL, ~ or control character)")
+    root = os.path.normpath(base) if isinstance(base, str) and os.path.isabs(base) else None
+    roots = {root, os.path.realpath(root)} if root else set()
+    files: list[dict[str, Any]] = []
+    for value in values:
+        if os.path.isabs(value):
+            target = os.path.normpath(value)
+        elif root:
+            target = os.path.normpath(os.path.join(root, value))
+        else:
+            files.append({"path": value, "checked": False})
+            continue
+        if not os.path.isabs(value) and not any(_inside(target, item) for item in roots):
+            files.append({"path": value, "outside_working_folder": True})
+            continue
+        try:
+            info = os.lstat(target)
+        except PermissionError:
+            files.append({"path": value, "reason": _READ_DENIED})
+            continue
+        except OSError:
+            files.append({"path": value, "exists": False})
+            continue
+        regular = stat.S_ISREG(info.st_mode)
+        kind = ("image" if os.path.splitext(target)[1].lower() in _IMAGE_SUFFIXES else "file") if regular else "other"
+        item = {"path": value, "exists": True, "kind": kind, "bytes": info.st_size if regular else None}
+        if regular and not os.access(target, os.R_OK):
+            item["reason"] = _READ_DENIED
+        files.append(item)
+    return {
+        "present": [item["path"] for item in files if item.get("kind") in {"file", "image"} and "reason" not in item],
+        "files": files,
+        "note": _SHOW_FILES_NOTE,
+    }
 
 
 def _positive_ids(values: Any, field: str) -> list[int]:
@@ -860,6 +963,7 @@ TOOL_DEFINITIONS = [
                 "urgent_only": {"type": "boolean"},
                 "include_bodies": {"type": "boolean"},
                 "since_ts": {"type": ["string", "null"]},
+                "since_id": {"type": ["integer", "null"], "minimum": 0, "maximum": INBOX_CURSOR_MAX},
                 "topic": {"type": ["string", "null"]},
             },
             [],
@@ -895,7 +999,12 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "reserve_files",
-        "description": "Reserve project-relative files for this bound agent.",
+        "description": (
+            "Reserve files for this bound agent. Managed workspace-v1 sessions "
+            "must supply physical absolute paths (resolve symlinks first). "
+            "Legacy relative paths and glob patterns are accepted unchanged; "
+            "no cwd or project-key conversion is performed."
+        ),
         "inputSchema": _schema(
             {
                 "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -908,7 +1017,11 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "renew_reservations",
-        "description": "Renew selected reservations owned by this bound agent.",
+        "description": (
+            "Renew selected reservations owned by this bound agent. Use the same "
+            "physical absolute paths as acquisition in managed workspace-v1 "
+            "sessions; legacy relative paths and globs are accepted unchanged."
+        ),
         "inputSchema": _schema(
             {
                 "extend_seconds": {
@@ -927,7 +1040,11 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "release_reservations",
-        "description": "Release selected or all reservations owned by this bound agent.",
+        "description": (
+            "Release selected or all reservations owned by this bound agent. "
+            "Use the same physical absolute paths as acquisition in managed "
+            "workspace-v1 sessions; legacy relative paths and globs are accepted unchanged."
+        ),
         "inputSchema": _schema(
             {
                 "paths": {"type": ["array", "null"], "items": {"type": "string"}},
@@ -951,6 +1068,21 @@ TOOL_DEFINITIONS = [
         "inputSchema": _schema({}, []),
     },
     {
+        "name": "show_files",
+        "description": SHOW_FILES_DESCRIPTION,
+        "inputSchema": _schema(
+            {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "minItems": 1,
+                    "maxItems": 8,
+                },
+            },
+            ["paths"],
+        ),
+    },
+    {
         "name": "whois",
         "description": (
             "Look up one agent's profile by exact name, e.g. to confirm a "
@@ -967,6 +1099,14 @@ TOOL_DEFINITIONS = [
 def serve() -> None:
     """Start the allowlisted MCP proxy over stdio."""
 
+    if 'AGENTSTACK_FRESH_CLIENT_CONTEXT' in os.environ or os.environ.get('AGENTSTACK_RUNTIME_MODE')=='fresh':
+        if __package__ in {None, ''}:
+            from agentstack_codex_app.fresh_bridge import selected, proxy
+        else:
+            from .fresh_bridge import selected, proxy
+        selected()
+        proxy()
+        return
     if __package__ in {None, ''}:
         from agentstack_codex_app.global_runtime import selected_client
     else:
