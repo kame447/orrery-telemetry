@@ -95,13 +95,17 @@ class DashboardClient:
             raise DashboardError("unexpected /api/version answer", status=status)
         return body
 
-    def agents(self) -> list[dict]:
+    def agents_snapshot(self) -> dict:
+        """Keep roster scope and identity together with its rows."""
         status, body = self._request("GET", "/api/agents")
         if status == 503:
             raise DashboardError("dashboard busy; retry shortly", status=status)
         if status != 200 or not isinstance(body, dict) or not isinstance(body.get("agents"), list):
             raise DashboardError("unexpected /api/agents answer", status=status)
-        return [row for row in body["agents"] if isinstance(row, dict)]
+        return body
+
+    def agents(self) -> list[dict]:
+        return [row for row in self.agents_snapshot()["agents"] if isinstance(row, dict)]
 
     def spawn_status(self, name: str) -> tuple[int, dict | None]:
         status, body = self._request("GET", "/api/spawn-status", {"name": name})

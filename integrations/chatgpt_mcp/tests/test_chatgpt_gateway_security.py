@@ -383,3 +383,58 @@ def test_display_only_child_cannot_be_read_as_agent(make_gateway, keys, dashboar
     result = call(config, token, "orrery_get_agent", {"name": "RegisteredChild"})
     assert result["structuredContent"]["agent"]["name"] == "RegisteredChild"
     assert dashboard.posts(real_only=False) == []
+
+
+
+def _instance_roster(dashboard):
+    instance = "8a4c1f43-6a43-4f2e-9a39-0f6c2b0a7d11"
+    dashboard.roster_scope = {"scope_mode": "instance", "mail_instance_id": instance}
+    dashboard.version_scope = dict(dashboard.roster_scope)
+    dashboard.agents = [
+        {"name": "WindyFermi", "category": "agent", "mail_instance_id": instance,
+         "mail_agent_id": 7, "running": True, "observation": {"state": "observed"}},
+        {"name": "IdleBohr", "category": "agent", "mail_instance_id": instance,
+         "mail_agent_id": 8, "running": True, "observation": {"state": "unknown"}},
+        {"name": "DisplayOnly", "category": "gone", "display_only": True},
+    ]
+    return instance
+
+
+def test_full_gateway_reads_instance_identity_without_project_key(make_gateway, keys, dashboard):
+    instance = _instance_roster(dashboard)
+    config, _ = make_gateway()
+    token = keys.mint()
+    result = call(config, token, "orrery_list_agents", {"running_only": False})["structuredContent"]
+    assert result["scope_mode"] == "instance" and result["mail_instance_id"] == instance
+    assert result["count"] == 2
+    agents = {a["name"]: a for a in result["agents"]}
+    assert agents["WindyFermi"]["mail_agent_id"] == 7
+    assert agents["IdleBohr"]["running"] is None
+    running = call(config, token, "orrery_list_agents")["structuredContent"]
+    assert [a["name"] for a in running["agents"]] == ["WindyFermi"]
+    exact = call(config, token, "orrery_get_agent",
+                 {"mail_instance_id": instance, "mail_agent_id": 8})["structuredContent"]
+    assert exact["agent"]["name"] == "IdleBohr"
+    stale_name = call(config, token, "orrery_get_agent",
+                      {"name": "WindyFermi", "mail_instance_id": instance, "mail_agent_id": 8})
+    assert stale_name["isError"]
+    status = call(config, token, "orrery_status")["structuredContent"]
+    assert status["dashboard"]["scope_mode"] == "instance"
+    assert status["capabilities"]["instance_message_supported"] is False
+    assert dashboard.posts(real_only=False) == []
+
+
+@pytest.mark.parametrize("corruption", ["duplicate", "foreign_instance", "boolean_id", "missing_observation"])
+def test_full_gateway_rejects_unverified_instance_identity(make_gateway, keys, dashboard, corruption):
+    _instance_roster(dashboard)
+    if corruption == "duplicate":
+        dashboard.agents[1]["mail_agent_id"] = 7
+    elif corruption == "foreign_instance":
+        dashboard.agents[1]["mail_instance_id"] = "8a4c1f43-6a43-4f2e-9a39-0f6c2b0a7d12"
+    elif corruption == "boolean_id":
+        dashboard.agents[1]["mail_agent_id"] = True
+    else:
+        del dashboard.agents[1]["observation"]
+    config, _ = make_gateway()
+    result = call(config, keys.mint(), "orrery_list_agents")
+    assert result["isError"] and result["structuredContent"]["error"]["code"] == "dashboard_unavailable"

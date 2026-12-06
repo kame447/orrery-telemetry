@@ -314,11 +314,15 @@ class MessageTools:
             "orrery_message_commit": (SCOPE_MESSAGE, self.commit),
         }
 
-    def recipients(self) -> list[str]:
+    def recipient_snapshot(self) -> list[str] | None:
+        """Configured pins, not proof of a live Mail identity; None means unreadable."""
         try:
             return sorted(self._sender.allowed())
         except SenderError:
-            return []
+            return None
+
+    def recipients(self) -> list[str]:
+        return self.recipient_snapshot() or []
 
     def definitions(self) -> list[dict]:
         key_prop = {"type": "string", "pattern": f"^{IDEMPOTENCY_RE.pattern}$", "description": "Caller-chosen unique key for this message"}
@@ -334,8 +338,7 @@ class MessageTools:
             {
                 "name": "orrery_message_preview",
                 "title": "Preview a message to an ORRERY agent",
-                "description": "Check one additional instruction for an existing agent that the operator allowed, and show the exact Mail message without sending it. Returns preview_id and content_sha256; show the message to the user and commit only after they confirm. Recipients: " + ("Use orrery_status to obtain the current authorized recipients."
-                    if self._config.auto_register_spawned else ", ".join(self.recipients() or ["(none configured)"]) + "."),
+                "description": "Check one additional instruction for an existing agent that the operator allowed, and show the exact Mail message without sending it. Returns preview_id and content_sha256; show the message to the user and commit only after they confirm. Use orrery_status to obtain the current configured recipient names; a name alone is not proof of a valid Mail identity.",
                 "inputSchema": _schema(
                     {
                         "recipient": {"type": "string", "pattern": f"^{RECIPIENT_RE_TEXT}$", "description": "Allowed ORRERY agent name"},

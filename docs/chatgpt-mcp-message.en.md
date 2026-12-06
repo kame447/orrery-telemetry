@@ -30,7 +30,9 @@ ChatGPT ─ Secure MCP Tunnel ─ orrery-chatgpt-mcp (127.0.0.1)
 | `orrery_message_commit` | write | Sends once, only with `preview_id`, `idempotency_key` and `content_sha256`. It is `accepted` only when Mail's receipt (message ID, sender, recipient, project, thread, subject) matches |
 | `orrery_message_status` | reconcile | The recorded outcome (accepted / rejected / unknown) and read / ACK in Mail; updates the local ledger when verified receipt evidence is found |
 
-`orrery_status` lists the allowed recipient names in `capabilities.message_recipients`.
+`orrery_status` lists configured recipient names in `capabilities.message_recipients`, not proof of a current Mail identity; preview and commit still verify the identity. `message_recipient_profile` distinguishes disabled, unavailable and missing-scope configurations. `server_tool_names` and `scope_authorized_tool_names` distinguish server discovery from connection scopes. If ChatGPT exposes fewer tools, its connection must refresh discovery too.
+
+With legacy Mail in instance scope, `orrery_get_agent` accepts the `mail_instance_id` and `mail_agent_id` pair returned by `orrery_list_agents`. Unobserved running state remains unknown (null). This is read support, not automatic migration of the old sender profile. While `instance_message_supported` is false, the authenticated instance-mode sending contract is not implemented.
 
 `orrery_message_status` does not resend a message or change the recipient's read/ACK state. Its MCP `readOnlyHint` is false because reconciling an unknown outcome can update the local ledger.
 
