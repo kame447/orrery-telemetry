@@ -435,6 +435,22 @@ class ToolRegistry:
             raise ToolError("dashboard_unavailable", f"ORRERY dashboard did not answer usably: {exc}", data={"http_status": exc.status}) from None
 
     # -- read tools ----------------------------------------------------------
+    def _recipient_snapshot(self, principal: Principal) -> tuple[str, list[str]]:
+        if self._messages is None:
+            return "disabled", []
+        if SCOPE_MESSAGE not in principal.scopes:
+            return "scope_missing", []
+        names = self._messages.recipient_snapshot()
+        return ("profile_unavailable", []) if names is None else ("configured", names)
+
+    @staticmethod
+    def _recipient_state(agent: dict, profile_state: str, names: set[str]) -> str:
+        if profile_state != "configured":
+            return profile_state
+        # Roster names are not canonical Mail IDs. Preview/commit still perform
+        # the authoritative identity and retirement checks under the daemon lock.
+        return "configured_unverified" if agent.get("name") in names else "not_configured"
+
     def _status(self, principal: Principal, args: dict) -> dict:
         self._only(args, set())
         try:
@@ -442,6 +458,7 @@ class ToolRegistry:
             dashboard = {"reachable": True, "version": _clip(version.get("version"), 32), "api": _int_or_none(version.get("api"))}
         except DashboardError as exc:
             dashboard = {"reachable": False, "error": str(exc)}
+        profile_state, recipient_names = self._recipient_snapshot(principal)
         return {
             "gateway": {"name": "orrery-chatgpt-mcp", "version": __version__},
             "dashboard": dashboard,
@@ -454,8 +471,13 @@ class ToolRegistry:
                 "message_existing_agent": self._messages is not None and SCOPE_MESSAGE in principal.scopes,
                 "message_enabled_on_server": self._messages is not None,
                 "message_approval": self._config.message_approval if self._messages is not None else None,
-                "message_recipients": self._messages.recipients() if self._messages is not None else [],
+                "message_recipients": recipient_names,
                 "message_recipient_policy": self._messages.recipient_policy() if self._messages is not None else None,
+                "message_recipient_profile": profile_state,
+                "message_recipient_count": len(recipient_names) if profile_state == "configured" else None,
+                "server_tool_names": sorted(self._handlers),
+                "scope_authorized_tool_names": sorted(name for name, (scope, _) in self._handlers.items()
+                                                      if scope in principal.scopes),
                 "auto_register_spawned": self._config.auto_register_spawned and {SCOPE_SPAWN, SCOPE_MESSAGE} <= principal.scopes,
                 "message_sender": "a dedicated orrery-daemon Mail identity configured by the operator; agent owner tokens are never used",
             },
@@ -474,7 +496,13 @@ class ToolRegistry:
         if running_only:
             agents = [a for a in agents if a["running"] is True]
         agents.sort(key=lambda a: (a["running"] is not True, -(a["last_active"] or 0)))
-        return {"count": len(agents), "agents": agents[:200], "note": UNTRUSTED_NOTE}
+        total = len(agents)
+        agents = agents[:200]
+        profile_state, recipient_names = self._recipient_snapshot(principal)
+        configured = set(recipient_names)
+        for agent in agents:
+            agent["message_recipient_state"] = self._recipient_state(agent, profile_state, configured)
+        return {"count": total, "agents": agents, "note": UNTRUSTED_NOTE}
 
     def _get_agent(self, principal: Principal, args: dict) -> dict:
         self._only(args, {"name"})
@@ -482,7 +510,10 @@ class ToolRegistry:
         rows = self._dash(self._dashboard.agents)
         for row in rows:
             if row.get("display_only") is not True and row.get("name") == name:
-                return {"agent": project_agent(row), "note": UNTRUSTED_NOTE}
+                agent = project_agent(row)
+                profile_state, recipient_names = self._recipient_snapshot(principal)
+                agent["message_recipient_state"] = self._recipient_state(agent, profile_state, set(recipient_names))
+                return {"agent": agent, "note": UNTRUSTED_NOTE}
         raise ToolError("not_found", f"no agent named {name}")
 
     def _spawn_status(self, principal: Principal, args: dict) -> dict:

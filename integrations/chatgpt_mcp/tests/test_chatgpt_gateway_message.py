@@ -183,13 +183,66 @@ def test_registry_with_messages_lists_tools_and_recipients(env, dashboard):
     }
     assert status["title"] == "Reconcile ORRERY message status"
     assert "local outcome ledger" in status["description"]
-    assert "ExampleWorker" in defs["orrery_message_preview"]["description"]
+    assert "orrery_status" in defs["orrery_message_preview"]["description"]
+    assert "ExampleWorker" not in defs["orrery_message_preview"]["description"]
     caps = registry.call(ME, "orrery_status", {})["capabilities"]
     assert caps["message_existing_agent"] is True and caps["message_recipients"] == ["ExampleWorker"]
     # Read scope alone cannot preview or send.
     with pytest.raises(ToolError) as exc:
         registry.call(Principal("x", frozenset({SCOPE_READ}), None, 0), "orrery_message_preview", {})
     assert exc.value.code == "insufficient_scope"
+
+
+def test_recipient_discovery_tracks_profile_without_changing_tool_schema(env, dashboard):
+    from orrery_chatgpt_mcp.dashboard import DashboardClient
+
+    config = env["make"](dashboard_url=dashboard.url)
+    registry = ToolRegistry(config, DashboardClient(dashboard.url), message_tools=env["tools"](config))
+    dashboard.agents = [
+        {"name": "ExampleWorker", "category": "agent", "running": True},
+        {"name": "NextWorker", "category": "agent", "running": True},
+        {"name": "DisplayOnly", "category": "agent", "running": True, "display_only": True},
+    ]
+    schema = registry.definitions()
+    caps = registry.call(ME, "orrery_status", {})["capabilities"]
+    assert caps["message_recipient_profile"] == "configured"
+    assert caps["message_recipient_count"] == 1
+    assert caps["server_tool_names"] == sorted(t["name"] for t in schema)
+    assert caps["scope_authorized_tool_names"] == caps["server_tool_names"]
+    states = {a["name"]: a["message_recipient_state"]
+              for a in registry.call(ME, "orrery_list_agents", {})["agents"]}
+    assert states == {"ExampleWorker": "configured_unverified", "NextWorker": "not_configured"}
+
+    env["sender"].pinned = {"NextWorker": 8}
+    assert registry.definitions() == schema
+    assert registry.call(ME, "orrery_status", {})["capabilities"]["message_recipients"] == ["NextWorker"]
+    assert registry.call(ME, "orrery_get_agent", {"name": "NextWorker"})["agent"]["message_recipient_state"] == "configured_unverified"
+    assert registry.call(ME, "orrery_get_agent", {"name": "ExampleWorker"})["agent"]["message_recipient_state"] == "not_configured"
+    assert env["sender"].sent == []
+
+
+def test_recipient_diagnostics_distinguish_scope_and_unreadable_profile(env, dashboard):
+    from orrery_chatgpt_mcp.dashboard import DashboardClient
+
+    config = env["make"](dashboard_url=dashboard.url)
+    registry = ToolRegistry(config, DashboardClient(dashboard.url), message_tools=env["tools"](config))
+    read_only = Principal("read-only", frozenset({SCOPE_READ}), None, 0)
+    caps = registry.call(read_only, "orrery_status", {})["capabilities"]
+    assert caps["message_recipient_profile"] == "scope_missing"
+    assert caps["message_recipients"] == []
+    assert caps["message_recipient_count"] is None
+    assert "orrery_message_commit" in caps["server_tool_names"]
+    assert "orrery_message_commit" not in caps["scope_authorized_tool_names"]
+    assert all(a["message_recipient_state"] == "scope_missing"
+               for a in registry.call(read_only, "orrery_list_agents", {})["agents"])
+
+    env["sender"].unavailable = "profile-unreadable"
+    caps = registry.call(ME, "orrery_status", {})["capabilities"]
+    assert caps["message_recipient_profile"] == "profile_unavailable"
+    assert caps["message_recipient_count"] is None
+    assert all(a["message_recipient_state"] == "profile_unavailable"
+               for a in registry.call(ME, "orrery_list_agents", {})["agents"])
+    assert env["sender"].sent == []
 
 
 # -- preview -----------------------------------------------------------------------
