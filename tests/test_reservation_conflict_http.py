@@ -79,6 +79,50 @@ def test_mail_failure_diagnostics_missing_log_and_exit(tmp_path):
     assert 'log unavailable (FileNotFoundError)' in report
 
 
+def _pattern_guard(reserved, target, expected):
+    service, _ = reserved
+    started = time.monotonic()
+    try:
+        result = guard(reserved, 'codex', target=target)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(
+            f'guard timeout; elapsed={time.monotonic() - started:.3f}s; '
+            + _mail_failure_diagnostics(service)
+        ) from None
+    assert result.returncode==expected, (
+        result.stderr + result.stdout + '\n'
+        + f'guard elapsed={time.monotonic() - started:.3f}s; '
+        + _mail_failure_diagnostics(service)
+    )
+    return result
+
+
+def test_pattern_guard_timeout_reports_fixture_without_raw_output(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    service = {'root': tmp_path, 'process': SimpleNamespace(poll=lambda: None)}
+    (tmp_path / 'server.log').write_bytes(b'Database is locked\nsynthetic-secret')
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(['synthetic-secret'], 20, output=b'synthetic-secret')
+    monkeypatch.setattr(sys.modules[__name__], 'guard', timeout)
+    with pytest.raises(AssertionError) as exc:
+        _pattern_guard((service, tmp_path), 'docs/note.md', 2)
+    report = str(exc.value)
+    assert 'guard timeout' in report and 'state=running' in report
+    assert 'database_locked' in report and 'synthetic-secret' not in report
+
+
+def test_pattern_guard_wrong_exit_retains_original_output(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    service = {'root': tmp_path, 'process': SimpleNamespace(poll=lambda: 7)}
+    monkeypatch.setattr(sys.modules[__name__], 'guard',
+                        lambda *a, **kw: SimpleNamespace(returncode=0, stderr='original stderr', stdout='original stdout'))
+    with pytest.raises(AssertionError) as exc:
+        _pattern_guard((service, tmp_path), 'docs/note.md', 2)
+    report = str(exc.value)
+    assert 'original stderr' in report and 'original stdout' in report
+    assert 'state=exited(7)' in report and 'guard elapsed=' in report
+
+
 def clean_env():
     return {k:v for k,v in os.environ.items() if not k.startswith(('AGENTSTACK_','MCP_AGENT_'))
         and k not in ('TMUX','TMUX_PANE','CODEX_HOME','CLAUDE_CONFIG_DIR')}
@@ -378,13 +422,7 @@ def test_real_mail_pattern_decision_reaches_guard(reserved,pattern,target,expect
         db.execute('UPDATE file_reservations SET path_pattern=? WHERE project_id=?',(target,pid))
         db.execute('INSERT INTO file_reservations(project_id,agent_id,path_pattern,exclusive,reason,created_ts,expires_ts) VALUES (?,?,?,1,?,?,?)',
             (pid,aid,pattern,'fixture','2026-01-01','2999-01-01'))
-    started = time.monotonic()
-    result=guard(reserved,'codex',target=target)
-    assert result.returncode==expected, (
-        result.stderr + result.stdout + '\n'
-        + f'guard elapsed={time.monotonic() - started:.3f}s; '
-        + _mail_failure_diagnostics(service)
-    )
+    result = _pattern_guard(reserved, target, expected)
     if expected and pattern[0] not in '!#':assert 'EditorBeta' in result.stderr
 
 
