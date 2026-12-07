@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""Aggregate dedicated benchmark runs of coding agents from their own transcripts.
+
+Input is a run manifest (see bench/README.md, "Agent run telemetry"). For every
+run the transcript is bound to the stated session, read once with a size cap,
+and reduced to counts, timings, token numbers and tool *names*. Message text,
+tool arguments and file contents are never stored. A metric is a value, or
+``null`` plus a reason code: unsupported|missing|truncated|unbound|ambiguous|invalid.
+
+    python bench/agent_runs.py manifest.json [--json] [--out result.json]
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+import os
+import re
+import statistics
+import stat
+import sys
+
+SCHEMA_VERSION = 1
+MAX_BYTES = 64 * 1024 * 1024
+MAX_LINE = 16 * 1024 * 1024
+MAX_MANIFEST = 4 * 1024 * 1024
+MAX_RUNS = 5000
+HARNESSES = ("claude-code", "codex", "agy")
+REASONS = ("unsupported", "missing", "truncated", "unbound", "ambiguous", "invalid")
+SESSION_ID = re.compile(r"[A-Za-z0-9-]{8,128}\Z")
+UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
+AGY_LOG = re.compile(r"transcript(?:_full)?\.jsonl\Z")
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.:\-]{1,80}\Z")
+PILOT_BELOW = 3
+TOKEN_FIELDS = ("output", "uncached_input", "cache_read", "cache_write", "cumulative_input", "max_context")
+SUMMARY_METRICS = ("startup_seconds", "work_seconds", "tool_calls_total", "model_requests", "tool_errors", "api_error_count",
+                   *("tokens." + name for name in TOKEN_FIELDS))
+STR_FIELDS = ("run_id", "task_id", "condition", "execution_mode", "pair_id", "model", "effort", "agent_name", "session_id",
+              "transcript_path", "workdir")
+TIME_FIELDS = ("spawn_requested_at", "ready_at", "report_sent_at")
+OUTCOME_INTS = ("tests_passed", "tests_total", "missing_changes", "extra_changes")
+
+
+class ManifestError(ValueError):
+    """The manifest as a whole cannot be used."""
+
+
+def ok(value):
+    return {"value": value, "reason": None}
+
+
+def null(reason):
+    assert reason in REASONS
+    return {"value": None, "reason": reason}
+
+
+def parse_time(value):
+    """ISO-8601 with an explicit offset, as epoch seconds; otherwise None."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _int(value):
+    return type(value) is int and value >= 0
+
+
+# --------------------------------------------------------------------- manifest
+
+def load_manifest(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ManifestError("manifest is not a regular file")
+            raw = handle.read(MAX_MANIFEST + 1)
+    except OSError as error:
+        raise ManifestError(f"cannot read manifest: {error.strerror}") from None
+    if len(raw) > MAX_MANIFEST:
+        raise ManifestError("manifest is too large")
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ManifestError("manifest is not valid JSON") from None
+
+
+def validate_manifest(manifest):
+    """Return normalized runs; raise ManifestError for structural problems.
+
+    A bad individual run does not abort the file: it is returned with an
+    ``errors`` list and every metric reported as ``invalid``.
+    """
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA_VERSION:
+        raise ManifestError(f"manifest must be an object with schema_version {SCHEMA_VERSION}")
+    runs = manifest.get("runs")
+    if not isinstance(runs, list) or not runs or len(runs) > MAX_RUNS:
+        raise ManifestError("manifest.runs must be a non-empty list")
+    seen, result = set(), []
+    for index, entry in enumerate(runs):
+        errors = []
+        if not isinstance(entry, dict):
+            entry, errors = {}, ["run is not an object"]
+        run = {"index": index}
+        for name in STR_FIELDS:
+            value = entry.get(name)
+            required = name in ("run_id", "task_id", "condition", "model", "session_id", "transcript_path")
+            if value is None and not required:
+                run[name] = None
+            elif isinstance(value, str) and value and len(value) <= 4096:
+                run[name] = value
+            else:
+                run[name] = None
+                errors.append(f"{name} must be a non-empty string" if required else f"{name} must be a string")
+        harness = entry.get("harness")
+        run["harness"] = harness if harness in HARNESSES else None
+        if run["harness"] is None:
+            errors.append("harness must be one of " + "|".join(HARNESSES))
+        for name in ("order",):
+            value = entry.get(name)
+            run[name] = value if value is None or _int(value) else None
+            if value is not None and not _int(value):
+                errors.append(f"{name} must be a non-negative integer")
+        run["concurrent"] = entry.get("concurrent") if type(entry.get("concurrent")) is bool else None
+        if entry.get("concurrent") is not None and run["concurrent"] is None:
+            errors.append("concurrent must be a boolean")
+        for name in TIME_FIELDS:
+            value = entry.get(name)
+            run[name] = value
+            if value is not None and parse_time(value) is None:
+                errors.append(f"{name} must be ISO-8601 with a timezone offset")
+        run["mail_wait"] = entry.get("mail_wait") if entry.get("mail_wait") is not None else []
+        if not isinstance(run["mail_wait"], list) or any(
+                not isinstance(span, dict) or parse_time(span.get("start")) is None
+                or parse_time(span.get("end")) is None or parse_time(span["end"]) < parse_time(span["start"])
+                for span in run["mail_wait"]):
+            errors.append("mail_wait must be a list of {start,end} ISO-8601 spans with end >= start")
+            run["mail_wait"] = []
+        outcome = entry.get("outcome")
+        if outcome is not None and (not isinstance(outcome, dict)
+                                    or any(outcome.get(k) is not None and not _int(outcome.get(k)) for k in OUTCOME_INTS)
+                                    or not isinstance(outcome.get("oracle_version", ""), str)):
+            errors.append("outcome must hold non-negative integers and a string oracle_version")
+            outcome = None
+        run["outcome"] = outcome
+        if run["run_id"] in seen:
+            errors.append("duplicate run_id")
+        seen.add(run["run_id"])
+        if run["session_id"] and not SESSION_ID.fullmatch(run["session_id"]):
+            errors.append("session_id has an unexpected shape")
+        if run["transcript_path"] and not os.path.isabs(run["transcript_path"]):
+            errors.append("transcript_path must be absolute")
+        run["errors"] = errors
+        result.append(run)
+    return result
+
+
+# ------------------------------------------------------------------ bounded read
+
+class Reader:
+    """One forward pass over a regular file, capped in total and per line."""
+
+    def __init__(self, path, max_bytes):
+        self.path, self.max_bytes = path, max_bytes
+        self.size = 0
+        self.truncated = False
+        self.oversize_lines = 0
+        self.bad_lines = 0
+        self.partial_tail = False
+
+    def records(self):
+        try:
+            fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            raise FileNotFoundError(self.path) from None
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise FileNotFoundError(self.path)
+        with os.fdopen(fd, "rb") as handle:
+            remaining = self.max_bytes
+            while True:
+                line = handle.readline(min(MAX_LINE, remaining) + 1)
+                if not line:
+                    return
+                complete = line.endswith(b"\n")
+                if len(line) > remaining:
+                    # Cap reached mid-file: the unread rest is unknown, not zero.
+                    self.truncated = True
+                    return
+                remaining -= len(line)
+                self.size += len(line)
+                if not complete and len(line) > MAX_LINE:
+                    self.oversize_lines += 1
+                    while True:  # drain, still inside the total cap
+                        rest = handle.readline(min(MAX_LINE, remaining) + 1)
+                        if not rest or len(rest) > remaining:
+                            self.truncated = self.truncated or bool(rest)
+                            break
+                        remaining -= len(rest)
+                        self.size += len(rest)
+                        if rest.endswith(b"\n"):
+                            break
+                    self.bad_lines += 1
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, RecursionError):
+                    if complete:
+                        self.bad_lines += 1
+                    else:
+                        self.partial_tail = True
+                    continue
+                if isinstance(record, dict):
+                    yield record
+                else:
+                    self.bad_lines += 1
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _tool(name):
+    return name if isinstance(name, str) and TOOL_NAME.fullmatch(name) else "<other>"
+
+
+# ------------------------------------------------------------------- collectors
+# Each collector returns the same neutral dict:
+#   bound (bool|reason str), first_request, last_assistant (epoch|None),
+#   tools {name: n}, errors (int|None), usage [per-request dicts] | None,
+#   requests (int|None), models [str], warnings [str], reasons {metric: code}
+
+def _usage_row(input_, cached, written, output):
+    return {"input": input_, "cache_read": cached, "cache_write": written, "output": output}
+
+
+def collect_claude(reader, session_id, path):
+    out = {"bound": True, "first_request": None, "last_assistant": None, "tools": {}, "errors": 0,
+           "usage": None, "requests": 0, "models": [], "warnings": [], "reasons": {}, "api_errors": None}
+    if os.path.basename(path) != session_id + ".jsonl":
+        out["bound"] = "unbound"
+        out["warnings"].append("filename does not match session id")
+        return out
+    requests, seen_tools, seen_results, models = {}, set(), set(), set()
+    api_errors = {}
+    ambiguous = foreign = matched = 0
+    first_identity = None
+    api_first = assistant_first = None
+    for record in reader.records():
+        kind = record.get("type")
+        if record.get("isSidechain") is True or kind not in ("user", "assistant", "api-request"):
+            continue
+        if kind in ("user", "assistant") and first_identity is None and "sessionId" in record:
+            first_identity = record["sessionId"]
+        if record.get("sessionId") != session_id:
+            foreign += 1
+            continue
+        matched += 1
+        stamp = parse_time(record.get("timestamp"))
+        message = _mapping(record.get("message"))
+        if kind == "api-request":
+            if stamp is not None and (api_first is None or stamp < api_first):
+                api_first = stamp
+        elif kind == "assistant":
+            if message.get("model") == "<synthetic>":
+                if record.get("isApiErrorMessage") is True:
+                    label = record.get("error")
+                    label = label if isinstance(label, str) and TOOL_NAME.fullmatch(label) else "<other>"
+                    api_errors[label] = api_errors.get(label, 0) + 1
+                continue
+            if stamp is not None:
+                assistant_first = stamp if assistant_first is None else min(assistant_first, stamp)
+                out["last_assistant"] = stamp if out["last_assistant"] is None else max(out["last_assistant"], stamp)
+            if isinstance(message.get("model"), str):
+                models.add(message["model"][:80])
+            content = message.get("content")
+            for block in content if isinstance(content, list) else ():
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    key = block.get("id") if isinstance(block.get("id"), str) else None
+                    if key is not None and key in seen_tools:
+                        continue
+                    seen_tools.add(key)
+                    name = _tool(block.get("name"))
+                    out["tools"][name] = out["tools"].get(name, 0) + 1
+            request = record.get("requestId")
+            if not isinstance(request, str) or not request:
+                ambiguous += 1
+                continue
+            usage = _mapping(message.get("usage"))
+            entry = requests.setdefault(request, {})
+            # One request streams several records that repeat usage: keep the max.
+            for key, name in (("input_tokens", "input"), ("cache_read_input_tokens", "cache_read"),
+                              ("cache_creation_input_tokens", "cache_write"), ("output_tokens", "output")):
+                if _int(usage.get(key)):
+                    entry[name] = max(entry.get(name, 0), usage[key])
+        else:
+            content = message.get("content")
+            for block in content if isinstance(content, list) else ():
+                if (isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True):
+                    seen_results.add(block.get("tool_use_id") if isinstance(block.get("tool_use_id"), str) else object())
+    if first_identity is not None and first_identity != session_id or matched == 0:
+        out["bound"] = "unbound"
+        out["warnings"].append("transcript sessionId does not match the stated session")
+        return out
+    if foreign:
+        out["warnings"].append(f"foreign_session_records_ignored:{foreign}")
+    out["first_request"] = api_first if api_first is not None else assistant_first
+    out["first_request_source"] = "api-request" if api_first is not None else "first_assistant_record"
+    out["models"] = sorted(models)
+    out["errors"] = len(seen_results)
+    out["api_errors"] = api_errors
+    out["requests"] = len(requests)
+    if ambiguous:
+        out["reasons"].update(model_requests="ambiguous", tokens="ambiguous")
+        out["warnings"].append(f"assistant_records_without_request_id:{ambiguous}")
+    elif requests:
+        out["usage"] = [_usage_row(r.get("input"), r.get("cache_read"), r.get("cache_write"), r.get("output"))
+                        for r in requests.values()]
+    return out
+
+
+def collect_codex(reader, session_id, path):
+    out = {"bound": True, "first_request": None, "last_assistant": None, "tools": {}, "errors": None,
+           "usage": [], "requests": 0, "models": [], "warnings": [], "reasons": {"tool_errors": "unsupported"}}
+    first, seen_calls = True, set()
+    previous = {}
+    for record in reader.records():
+        if first:
+            first = False
+            payload = _mapping(record.get("payload"))
+            if record.get("type") != "session_meta" or payload.get("id") != session_id:
+                out["bound"] = "unbound"
+                out["warnings"].append("first line is not this session's session_meta")
+                return out
+            continue
+        kind, payload = record.get("type"), _mapping(record.get("payload"))
+        stamp = parse_time(record.get("timestamp"))
+        if kind == "event_msg" and payload.get("type") == "task_started" and out["first_request"] is None:
+            out["first_request"] = stamp
+        elif kind == "response_item" and payload.get("type") in ("function_call", "custom_tool_call",
+                                                                  "local_shell_call"):
+            call = payload.get("call_id") if isinstance(payload.get("call_id"), str) else None
+            if call is not None and call in seen_calls:
+                continue
+            seen_calls.add(call)
+            name = _tool(payload.get("name") if payload.get("type") != "local_shell_call" else "local_shell")
+            out["tools"][name] = out["tools"].get(name, 0) + 1
+        elif kind == "event_msg" and payload.get("type") == "token_count":
+            info = _mapping(payload.get("info"))
+            total = _mapping(info.get("total_token_usage"))
+            cumulative = {k: total[k] for k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                                                "output_tokens", "total_tokens") if _int(total.get(k))}
+            keys = previous.keys() & cumulative.keys()
+            if not cumulative or (keys and not any(cumulative[k] > previous[k] for k in keys)):
+                continue  # quota-only / repeated / regressed event: not a new request
+            last = _mapping(info.get("last_token_usage"))
+            source = last if _int(last.get("input_tokens")) and _int(last.get("output_tokens")) else None
+            if source is None:  # derive from the cumulative difference
+                source = {k: cumulative[k] - previous.get(k, 0) for k in cumulative
+                          if k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
+                          and (k in previous or not previous)}
+            for k, v in cumulative.items():
+                previous[k] = max(v, previous.get(k, 0))
+            out["requests"] += 1
+            out["last_assistant"] = stamp if stamp is not None else out["last_assistant"]
+            row = _usage_row(source.get("input_tokens"), source.get("cached_input_tokens"),
+                             source.get("cache_write_input_tokens"), source.get("output_tokens"))
+            row["codex"] = True
+            out["usage"].append(row)
+    if first:
+        out["bound"] = "unbound"
+        out["warnings"].append("empty transcript")
+    return out
+
+
+def collect_agy(reader, session_id, path):
+    out = {"bound": True, "first_request": None, "last_assistant": None, "tools": {}, "errors": 0,
+           "usage": [], "requests": 0, "models": [], "warnings": [],
+           "reasons": {}}
+    steps, models, first, last = {}, set(), None, None
+    for record in reader.records():
+        index = record.get("step_index")
+        if not _int(index):
+            continue
+        steps[index] = record  # later records for a step supersede earlier ones
+    planner_without_usage = 0
+    for index in sorted(steps):
+        step = steps[index]
+        stamp = parse_time(step.get("created_at"))
+        if stamp is not None:
+            first = stamp if first is None else min(first, stamp)
+        if step.get("source") == "MODEL" and step.get("status") == "ERROR":
+            out["errors"] += 1
+        if step.get("type") != "PLANNER_RESPONSE" or step.get("source") != "MODEL":
+            continue
+        if stamp is not None:
+            last = stamp if last is None else max(last, stamp)
+        if isinstance(step.get("model"), str):
+            models.add(step["model"][:80])
+        calls = step.get("tool_calls")
+        for call in calls if isinstance(calls, list) else ():
+            name = _tool(_mapping(call).get("name"))
+            out["tools"][name] = out["tools"].get(name, 0) + 1
+        if not (_int(step.get("input_tokens")) and _int(step.get("output_tokens"))):
+            planner_without_usage += 1
+            continue
+        out["requests"] += 1
+        # input_tokens is the uncached remainder here: cache_read_tokens is reported separately.
+        out["usage"].append(_usage_row(step["input_tokens"], step.get("cache_read_tokens"), None, step["output_tokens"]))
+    out["first_request"], out["last_assistant"] = first, last
+    out["first_request_source"] = "first_step"
+    out["models"] = sorted(models)
+    if planner_without_usage:
+        out["reasons"].update(model_requests="missing", tokens="missing")
+        out["warnings"].append(f"planner_steps_without_usage:{planner_without_usage}")
+    return out
+
+
+def check_agy_path(path, session_id, home):
+    folder = os.path.join(home, ".gemini", "antigravity-cli", "brain", session_id, ".system_generated", "logs")
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return False
+    return (UUID.fullmatch(session_id) is not None and real == os.path.abspath(path)
+            and os.path.dirname(real) == os.path.realpath(folder)
+            and AGY_LOG.fullmatch(os.path.basename(real)) is not None)
+
+
+COLLECTORS = {"claude-code": collect_claude, "codex": collect_codex, "agy": collect_agy}
+
+
+# ---------------------------------------------------------------------- metrics
+
+def _all_null(reason):
+    metrics = {name: null(reason) for name in ("startup_seconds", "work_seconds", "mail_wait_seconds",
+                                               "tool_calls_total", "model_requests", "tool_errors", "test_reruns", "api_retry_count",
+                                               "api_error_count", "api_errors_by_type")}
+    metrics["tool_calls_by_name"] = null(reason)
+    metrics["tokens"] = {name: null(reason) for name in TOKEN_FIELDS}
+    metrics["test_reruns"] = null("unsupported")
+    return metrics
+
+
+def _merge_wait(spans, lo, hi):
+    clipped = sorted((max(a, lo), min(b, hi)) for a, b in spans if min(b, hi) > max(a, lo))
+    total, end = 0.0, None
+    for a, b in clipped:
+        if end is None or a > end:
+            total += b - a
+            end = b
+        elif b > end:
+            total += b - end
+            end = b
+    return total
+
+
+def _tokens(collected):
+    """Token metrics from provider usage evidence only; never estimated."""
+    reason = collected["reasons"].get("tokens")
+    rows = collected["usage"]
+    if reason or not rows:
+        return {name: null(reason or "missing") for name in TOKEN_FIELDS}
+    harness = collected["harness"]
+
+    def column(key):
+        values = [row.get(key) for row in rows]
+        return None if any(v is None for v in values) else values
+    out_, in_, cr, cw = column("output"), column("input"), column("cache_read"), column("cache_write")
+    if harness == "codex":
+        # Codex input_tokens already includes cached (and cache-write) input.
+        uncached = None if in_ is None or cr is None else [
+            i - c - (w or 0) for i, c, w in zip(in_, cr, cw or [0] * len(in_))]
+        context = in_
+    else:
+        uncached = in_
+        # agy has no cache-write concept in its logs: context is input + cache read.
+        cw_part = [0] * len(rows) if harness == "agy" else cw
+        context = None if None in (in_, cr, cw_part) else [a + b + c for a, b, c in zip(in_, cr, cw_part)]
+    results = {"output": out_, "uncached_input": uncached, "cache_read": cr, "cache_write": cw,
+               "cumulative_input": None if context is None else sum(context),
+               "max_context": None if context is None else max(context)}
+    metrics = {}
+    for name in TOKEN_FIELDS:
+        value = results[name]
+        if value is None:
+            metrics[name] = null("unsupported" if harness == "agy" and name == "cache_write" else "missing")
+        else:
+            metrics[name] = ok(sum(value) if isinstance(value, list) else value)
+    return metrics
+
+
+def analyze_run(run, *, home, max_bytes=MAX_BYTES):
+    result = {key: run[key] for key in ("run_id", "task_id", "condition", "order", "pair_id", "concurrent",
+                                        "model", "harness", "effort", "agent_name", "session_id",
+                                        "transcript_path", "workdir", "execution_mode")}
+    result["outcome"] = run["outcome"]
+    result["success"] = _success(run["outcome"])
+    result["errors"], result["warnings"] = list(run["errors"]), []
+    result["binding"] = {"status": "invalid" if run["errors"] else "unchecked", "reason": None}
+    if run["errors"]:
+        result["metrics"] = _all_null("invalid")
+        return result
+    path, sid, harness = run["transcript_path"], run["session_id"], run["harness"]
+
+    def refuse(status, reason, why):
+        result["binding"] = {"status": status, "reason": why}
+        result["metrics"] = _all_null(reason)
+        return result
+    if harness == "agy" and not check_agy_path(path, sid, home):
+        return refuse("unbound", "unbound", "agy transcript path is not brain/<session>/.system_generated/logs")
+    reader = Reader(path, max_bytes)
+    try:
+        collected = COLLECTORS[harness](reader, sid, path)
+    except FileNotFoundError:
+        return refuse("missing", "missing", "transcript is missing or not a regular file")
+    if collected["bound"] is not True:
+        return refuse("unbound", "unbound", collected["warnings"][0] if collected["warnings"] else "unbound")
+    collected["harness"] = harness
+    if reader.truncated or reader.partial_tail:
+        why = "size cap reached" if reader.truncated else "final line is incomplete"
+        result["binding"] = {"status": "bound", "reason": None}
+        result["metrics"] = _all_null("truncated")
+        result["metrics"]["test_reruns"] = null("unsupported")
+        result["warnings"].append("truncated: " + why)
+        result["transcript"] = {"bytes_read": reader.size, "bad_lines": reader.bad_lines}
+        return result
+    result["binding"] = {"status": "bound", "reason": None}
+    result["transcript"] = {"bytes_read": reader.size, "bad_lines": reader.bad_lines,
+                            "observed_models": collected["models"],
+                            "first_request_source": collected.get("first_request_source")}
+    result["warnings"] += collected["warnings"]
+    if reader.bad_lines:
+        result["warnings"].append(f"bad_json_lines:{reader.bad_lines}")
+    reasons = collected["reasons"]
+    metrics = {}
+    spawn, ready, report = (parse_time(run[k]) for k in TIME_FIELDS)
+    begin = collected["first_request"]
+    end = report if report is not None else collected["last_assistant"]
+    if spawn is None or begin is None:
+        metrics["startup_seconds"] = null("missing")
+    elif begin < spawn:
+        metrics["startup_seconds"] = null("invalid")
+    else:
+        metrics["startup_seconds"] = ok(round(begin - spawn, 3))
+    waits = [(parse_time(s["start"]), parse_time(s["end"])) for s in run["mail_wait"]]
+    if begin is None or end is None:
+        metrics["work_seconds"] = null("missing")
+        metrics["mail_wait_seconds"] = null("missing")
+    elif end < begin:
+        metrics["work_seconds"] = metrics["mail_wait_seconds"] = null("invalid")
+    else:
+        waited = _merge_wait(waits, begin, end)
+        metrics["mail_wait_seconds"] = ok(round(waited, 3))
+        metrics["work_seconds"] = ok(round(end - begin - waited, 3))
+    result["timing"] = {"work_end_source": "report_sent_at" if report is not None else "last_assistant_record",
+                        "spawn_to_ready_seconds": round(ready - spawn, 3)
+                        if ready is not None and spawn is not None and ready >= spawn else None}
+    metrics["tool_calls_total"] = ok(sum(collected["tools"].values()))
+    metrics["tool_calls_by_name"] = ok(dict(sorted(collected["tools"].items())))
+    metrics["model_requests"] = null(reasons["model_requests"]) if "model_requests" in reasons else ok(collected["requests"])
+    metrics["tool_errors"] = null(reasons["tool_errors"]) if "tool_errors" in reasons or collected["errors"] is None \
+        else ok(collected["errors"])
+    metrics["test_reruns"] = null("unsupported")
+    # Claude records only the final, post-retry failure as a synthetic assistant
+    # record with an `error` enum; retries themselves are not logged anywhere.
+    metrics["api_retry_count"] = null("unsupported")
+    if collected.get("api_errors") is None:
+        metrics["api_error_count"] = metrics["api_errors_by_type"] = null("unsupported")
+    else:
+        metrics["api_error_count"] = ok(sum(collected["api_errors"].values()))
+        metrics["api_errors_by_type"] = ok(dict(sorted(collected["api_errors"].items())))
+    metrics["tokens"] = _tokens(collected)
+    result["metrics"] = metrics
+    return result
+
+
+def _success(outcome):
+    if not outcome or not _int(outcome.get("tests_total")) or not _int(outcome.get("tests_passed")):
+        return None
+    return (outcome["tests_total"] > 0 and outcome["tests_passed"] == outcome["tests_total"]
+            and outcome.get("missing_changes", 0) == 0 and outcome.get("extra_changes", 0) == 0)
+
+
+# ------------------------------------------------------------------ aggregation
+
+def _value(metrics, name):
+    node = metrics
+    for part in name.split("."):
+        node = node.get(part) if isinstance(node, dict) else None
+    return node.get("value") if isinstance(node, dict) else None
+
+
+def summarize(results):
+    groups = {}
+    for run in results:
+        key = (run["model"], run["task_id"], run["condition"], run["execution_mode"])
+        groups.setdefault(key, []).append(run)
+    out = []
+    for (model, task, condition, mode), runs in sorted(groups.items(), key=lambda item: tuple(map(str, item[0]))):
+        stats = {}
+        for name in SUMMARY_METRICS:
+            values = [v for v in (_value(r["metrics"], name) for r in runs) if isinstance(v, (int, float))]
+            stats[name] = ({"n": len(values), "median": statistics.median(values), "min": min(values),
+                            "max": max(values)} if values else {"n": 0, "median": None, "min": None, "max": None})
+        outcomes = [r["success"] for r in runs if r["success"] is not None]
+        out.append({"model": model, "task_id": task, "condition": condition, "execution_mode": mode, "n": len(runs),
+                    "status": "ok" if len(runs) >= PILOT_BELOW else "pilot/insufficient",
+                    "concurrent_runs": sum(1 for r in runs if r["concurrent"]),
+                    "oracle_success": {"passed": sum(outcomes), "judged": len(outcomes)}, "metrics": stats})
+    return out
+
+
+def analyze_manifest(manifest, *, home=None, max_bytes=MAX_BYTES, execution_mode=None):
+    runs = validate_manifest(manifest)
+    if execution_mode is not None:
+        runs = [run for run in runs if run["execution_mode"] == execution_mode]
+    home = os.path.abspath(home or os.path.expanduser("~"))
+    results = [analyze_run(run, home=home, max_bytes=max_bytes) for run in runs]
+    return {"schema_version": SCHEMA_VERSION, "runs": results, "groups": summarize(results)}
+
+
+def _fmt(stat):
+    if not stat or stat["n"] == 0:
+        return "-"
+    def num(x):
+        return f"{x:.1f}" if isinstance(x, float) and not x.is_integer() else f"{int(x)}"
+    return f"{num(stat['median'])} [{num(stat['min'])}-{num(stat['max'])}]"
+
+
+def render_table(result):
+    columns = (("startup_seconds", "startup s"), ("work_seconds", "work s"), ("tool_calls_total", "tools"),
+               ("model_requests", "reqs"), ("tool_errors", "tool err"), ("tokens.output", "out tok"),
+               ("tokens.max_context", "max ctx"), ("tokens.cumulative_input", "cum in"), ("api_error_count", "api err"))
+    header = ["model", "task", "condition", "mode", "n", "ok"] + [title for _, title in columns] + ["note"]
+    rows = [header]
+    for group in result["groups"]:
+        judged = group["oracle_success"]
+        rows.append([str(group["model"]), str(group["task_id"]), str(group["condition"]), str(group["execution_mode"] or "-"), str(group["n"]),
+                     f"{judged['passed']}/{judged['judged']}"] + [_fmt(group["metrics"][m]) for m, _ in columns]
+                    + ["PILOT n<%d" % PILOT_BELOW if group["status"] != "ok" else ""])
+    widths = [max(len(row[i]) for row in rows) for i in range(len(header))]
+    lines = ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows]
+    lines.insert(1, "  ".join("-" * w for w in widths))
+    lines.append("cells: median [min-max] over runs with a value; '-' = no run had one. "
+                 "Runs with a null (non-unsupported) metric: " + str(sum(1 for r in result["runs"] if any(
+                     v["value"] is None and v["reason"] != "unsupported" for v in r["metrics"].values() if "value" in v))))
+    return "\n".join(lines)
+
+
+def write_json(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("manifest")
+    parser.add_argument("--json", action="store_true", help="print the full JSON result instead of the table")
+    parser.add_argument("--out", help="also write the JSON result here (the only file this tool writes)")
+    parser.add_argument("--max-bytes", type=int, default=MAX_BYTES, help="read cap per transcript")
+    parser.add_argument("--execution-mode", help="only analyze runs with this execution_mode")
+    parser.add_argument("--home", help="home directory that holds .gemini (default: $HOME)")
+    args = parser.parse_args(argv)
+    if args.max_bytes <= 0:
+        parser.error("--max-bytes must be positive")
+    try:
+        result = analyze_manifest(load_manifest(args.manifest), home=args.home, max_bytes=args.max_bytes,
+                                  execution_mode=args.execution_mode)
+    except ManifestError as error:
+        print(f"agent_runs: {error}", file=sys.stderr)
+        return 2
+    if args.out:
+        try:
+            write_json(args.out, result)
+        except OSError as error:
+            print(f"agent_runs: cannot write --out: {error.strerror}", file=sys.stderr)
+            return 2
+    if args.json:
+        json.dump(result, sys.stdout, ensure_ascii=False, indent=2, sort_keys=True)
+        sys.stdout.write("\n")
+    else:
+        print(render_table(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
