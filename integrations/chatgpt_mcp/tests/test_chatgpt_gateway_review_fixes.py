@@ -419,14 +419,14 @@ def test_rr01_slow_dashboard_work_is_not_cut_by_the_receive_deadline(local_gatew
     monkeypatch.setattr(server, "REQUEST_DEADLINE", 0.5)
     config = local_gateway()
     slow = threading.Event()
-    real_agents = __import__("orrery_chatgpt_mcp.dashboard", fromlist=["DashboardClient"]).DashboardClient.agents
+    real_snapshot = __import__("orrery_chatgpt_mcp.dashboard", fromlist=["DashboardClient"]).DashboardClient.agents_snapshot
 
-    def slow_agents(self):
+    def slow_snapshot(self):
         time.sleep(1.0)
         slow.set()
-        return real_agents(self)
+        return real_snapshot(self)
 
-    monkeypatch.setattr("orrery_chatgpt_mcp.dashboard.DashboardClient.agents", slow_agents)
+    monkeypatch.setattr("orrery_chatgpt_mcp.dashboard.DashboardClient.agents_snapshot", slow_snapshot)
     r = tool(config, "orrery_list_agents")
     assert slow.is_set() and r["isError"] is False
 
