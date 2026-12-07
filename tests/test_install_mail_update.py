@@ -154,13 +154,109 @@ def _ensure_project(url: str, project_key: str) -> None:
         assert b'"isError":true' not in response.read()
 
 
+def _bootstrap_failure_diagnostics(stack: Stack, elapsed: float) -> str:
+    # Read only the isolated fixture's bounded log tail, never its raw contents,
+    # environment, credentials, or the response of a possibly foreign listener.
+    log = stack.service_root / "runtime" / "agentstack-mail.log"
+    state = (
+        f"elapsed={elapsed:.3f}s; "
+        f"database_created={(stack.state_root / 'storage.sqlite3').is_file()}; "
+        f"archive_created={(stack.state_root / 'archive').is_dir()}; "
+        f"pidfile_created={stack.pidfile.is_file()}"
+    )
+    try:
+        with log.open("rb") as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - 16384))
+            tail = stream.read(16384).lower()
+    except OSError as exc:
+        return f"Mail bootstrap fixture: {state}; log unavailable ({type(exc).__name__})"
+    markers = {
+        "address_in_use": (b"address already in use", b"eaddrinuse"),
+        "connection_refused": (b"connection refused", b"connectionrefusederror"),
+        "timeout": (b"timed out", b"timeouterror"),
+        "database_locked": (b"database is locked",),
+        "traceback": (b"traceback (most recent call last)",),
+        "startup_complete": (b"application startup complete",),
+        "shutdown_complete": (b"application shutdown complete",),
+    }
+    observed = ", ".join(
+        name for name, patterns in markers.items()
+        if any(pattern in tail for pattern in patterns)
+    ) or "none"
+    return f"Mail bootstrap fixture: {state}; log_bytes={size}; recent markers={observed}"
+
+
 def _first_install(stack: Stack) -> tuple[dict, pathlib.Path]:
-    first = stack.install("fixture-old")
-    assert first.returncode == 0, first.stdout + first.stderr
+    started = time.monotonic()
+    try:
+        first = stack.install("fixture-old")
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            "Initial Mail fixture install timed out; "
+            + _bootstrap_failure_diagnostics(stack, time.monotonic() - started),
+            pytrace=False,
+        )
+    assert first.returncode == 0, (
+        first.stdout + first.stderr + "\n"
+        + _bootstrap_failure_diagnostics(stack, time.monotonic() - started)
+    )
     health = _wait_health(stack.mail_url)
     old_render = stack.render_of("fixture-old")
     assert stack.runner() == str(old_render / "run-agentstack-mail.sh")
     return health, old_render
+
+
+def test_bootstrap_failure_diagnostics_bounded_and_redacted(tmp_path):
+    stack = Stack(tmp_path)
+    log = stack.service_root / "runtime" / "agentstack-mail.log"
+    log.parent.mkdir(parents=True)
+    stack.state_root.mkdir()
+    (stack.state_root / "storage.sqlite3").touch()
+    log.write_bytes(
+        b"Application startup complete\n" + b"x" * 17000
+        + b"\nAuthorization: Bearer synthetic-secret\nOSError: Address already in use\n"
+    )
+    report = _bootstrap_failure_diagnostics(stack, 1.25)
+    assert "elapsed=1.250s" in report
+    assert "database_created=True" in report
+    assert "archive_created=False" in report
+    assert "pidfile_created=False" in report
+    assert "address_in_use" in report
+    assert "startup_complete" not in report
+    assert "synthetic-secret" not in report
+
+
+def test_bootstrap_failure_diagnostics_missing_log(tmp_path):
+    report = _bootstrap_failure_diagnostics(Stack(tmp_path), 0)
+    assert "database_created=False" in report
+    assert "log unavailable (FileNotFoundError)" in report
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_first_install_failure_retains_bootstrap_diagnostics(tmp_path, monkeypatch, timeout):
+    stack = Stack(tmp_path)
+    log = stack.service_root / "runtime" / "agentstack-mail.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("Address already in use\nBearer synthetic-secret\n")
+
+    def fail(source):
+        assert source == "fixture-old"
+        if timeout:
+            raise subprocess.TimeoutExpired(["synthetic-command"], 100)
+        return subprocess.CompletedProcess([], 1, "original stdout", "original stderr")
+
+    monkeypatch.setattr(stack, "install", fail)
+    expected = pytest.fail.Exception if timeout else AssertionError
+    with pytest.raises(expected) as raised:
+        _first_install(stack)
+    report = str(raised.value)
+    assert "address_in_use" in report
+    assert "synthetic-secret" not in report
+    if timeout:
+        assert "timed out" in report
+    else:
+        assert "original stdout" in report and "original stderr" in report
 
 
 @pytest.mark.parametrize("keep,code", [
