@@ -13,7 +13,7 @@ EXCLUDED_DIRS = frozenset({"__pycache__", "node_modules"})
 # These files already run on Ubuntu in the fork.
 EXCLUDED_FILES = frozenset(PANE_REPLAY_TESTS)
 EXCLUDED_PREFIXES = ("tests/windows/",)
-# Advisory phase milliseconds from the fork's successful full CI 47749567886.
+# Advisory phase milliseconds: per-file maximum across two successful full CI runs.
 # The discovered file set and exact OS-lane case plan, not weights, define coverage.
 WEIGHTS_FILE = Path(__file__).with_name("ci_macos_shard_weights.json")
 
