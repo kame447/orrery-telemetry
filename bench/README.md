@@ -255,6 +255,20 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
   (`created_at`). These are send-side events recorded in `transcript.first_request_source`
   (`api-request`, `first_assistant_record`, `task_started`, `first_step`), proxies
   for "first HTTP request", not packet times. Compare runs only within one source.
+- **Measured window.** With `report_sent_at` set, only records *before the first
+  inbound input after it* count — for every metric (tools, requests, tokens, tool
+  errors, API errors, subagent files) as well as `work_seconds`. Inbound input is a
+  Claude `user` record that is not a `tool_result`, a Codex user message or
+  turn start (`task_started`, `user_message`), an agy `USER_INPUT` step, whose
+  timestamp is later than `report_sent_at`. The turn that sends the report and its
+  closing response stay in; later conversations (e.g. a post-task manipulation
+  check) are dropped. Subagent records at or after the cut are dropped too. Without
+  `report_sent_at`, or when no input follows it, the whole transcript counts. Each run
+  reports `window: {end_rule, records_excluded_after_window}` where `end_rule` is
+  `first_inbound_input_after_report_sent_at`,
+  `whole_transcript:no_report_sent_at` or
+  `whole_transcript:no_inbound_input_after_report`. A truncated or half-written
+  tail *after* the window does not null the metrics.
 - `work_seconds`: first request → `report_sent_at` (else last assistant record;
   see `timing.work_end_source`), **minus** merged `mail_wait` spans.
   `mail_wait_seconds` is reported separately.

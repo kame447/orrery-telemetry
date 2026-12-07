@@ -244,15 +244,33 @@ def _tool(name):
 #   tools {name: n}, errors (int|None), usage [per-request dicts] | None,
 #   requests (int|None), models [str], warnings [str], reasons {metric: code}
 
+class Window:
+    """Measured window: everything before the first inbound input that arrives after report_sent_at."""
+
+    def __init__(self, cutoff):
+        self.cutoff, self.closed, self.end_ts, self.excluded = cutoff, False, None, 0
+
+    def outside(self, inbound, stamp):
+        if not self.closed and inbound and self.cutoff is not None and stamp is not None and stamp > self.cutoff:
+            self.closed, self.end_ts = True, stamp
+        if self.closed:
+            self.excluded += 1
+        return self.closed
+
+    def info(self):
+        return {"closed": self.closed, "end_ts": self.end_ts, "excluded": self.excluded}
+
+
 def _usage_row(input_, cached, written, output, reasoning=None):
     return {"input": input_, "cache_read": cached, "cache_write": written, "output": output,
             "reasoning": reasoning}
 
 
-def collect_claude(reader, session_id, path, sub=False):
+def collect_claude(reader, session_id, path, sub=False, cutoff=None, until=None):
     """Parent transcript, or (sub=True) one built-in subagent file of that session."""
     out = {"bound": True, "first_request": None, "last_assistant": None, "tools": {}, "errors": 0,
-           "usage": None, "requests": 0, "models": [], "warnings": [], "reasons": {}, "api_errors": None}
+           "usage": None, "requests": 0, "models": [], "warnings": [], "reasons": {}, "api_errors": None,
+           "window": {"closed": False, "end_ts": None, "excluded": 0}}
     if not sub and os.path.basename(path) != session_id + ".jsonl":
         out["bound"] = "unbound"
         out["warnings"].append("filename does not match session id")
@@ -262,10 +280,25 @@ def collect_claude(reader, session_id, path, sub=False):
     ambiguous = foreign = matched = 0
     first_identity = None
     api_first = assistant_first = None
+    window = Window(None if sub else cutoff)
     for record in reader.records():
         kind = record.get("type")
+        if window.closed:
+            window.excluded += 1
+            continue
+        if kind == "user" and not sub and record.get("isSidechain") is not True:
+            content = _mapping(record.get("message")).get("content")
+            inbound = isinstance(content, str) or (isinstance(content, list) and any(
+                not isinstance(b, dict) or b.get("type") != "tool_result" for b in content))
+            if window.outside(inbound, parse_time(record.get("timestamp"))):
+                continue
         if kind not in ("user", "assistant", "api-request"):
             continue
+        if sub and until is not None:
+            moment = parse_time(record.get("timestamp"))
+            if moment is not None and moment >= until:
+                window.excluded += 1
+                continue
         if sub:
             # Every message record must be this session's own sidechain; one stranger voids the file.
             if record.get("sessionId") != session_id or (
@@ -339,6 +372,7 @@ def collect_claude(reader, session_id, path, sub=False):
         return out
     if foreign:
         out["warnings"].append(f"foreign_session_records_ignored:{foreign}")
+    out["window"] = window.info()
     out["first_request"] = api_first if api_first is not None else assistant_first
     out["first_request_source"] = "api-request" if api_first is not None else "first_assistant_record"
     out["models"] = sorted(models)
@@ -355,9 +389,11 @@ def collect_claude(reader, session_id, path, sub=False):
     return out
 
 
-def collect_codex(reader, session_id, path):
+def collect_codex(reader, session_id, path, cutoff=None, until=None):
     out = {"bound": True, "first_request": None, "last_assistant": None, "tools": {}, "errors": None,
-           "usage": [], "requests": 0, "models": [], "warnings": [], "reasons": {"tool_errors": "unsupported"}}
+           "usage": [], "requests": 0, "models": [], "warnings": [], "reasons": {"tool_errors": "unsupported"},
+           "window": {"closed": False, "end_ts": None, "excluded": 0}}
+    window = Window(cutoff)
     first, seen_calls = True, set()
     previous = {}
     for record in reader.records():
@@ -371,6 +407,10 @@ def collect_codex(reader, session_id, path):
             continue
         kind, payload = record.get("type"), _mapping(record.get("payload"))
         stamp = parse_time(record.get("timestamp"))
+        inbound = (kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "user"
+                   ) or (kind == "event_msg" and payload.get("type") in ("task_started", "user_message"))
+        if window.outside(inbound, stamp):
+            continue
         if kind == "event_msg" and payload.get("type") == "task_started" and out["first_request"] is None:
             out["first_request"] = stamp
         elif kind == "response_item" and payload.get("type") in ("function_call", "custom_tool_call",
@@ -406,22 +446,32 @@ def collect_codex(reader, session_id, path):
                              source.get("reasoning_output_tokens"))
             row["codex"] = True
             out["usage"].append(row)
+    out["window"] = window.info()
     if first:
         out["bound"] = "unbound"
         out["warnings"].append("empty transcript")
     return out
 
 
-def collect_agy(reader, session_id, path):
+def collect_agy(reader, session_id, path, cutoff=None, until=None):
     out = {"bound": True, "first_request": None, "last_assistant": None, "tools": {}, "errors": 0,
            "usage": [], "requests": 0, "models": [], "warnings": [],
-           "reasons": {}}
+           "reasons": {}, "window": {"closed": False, "end_ts": None, "excluded": 0}}
     steps, models, first, last = {}, set(), None, None
     for record in reader.records():
         index = record.get("step_index")
         if not _int(index):
             continue
         steps[index] = record  # later records for a step supersede earlier ones
+    window, cut = Window(cutoff), None
+    for index in sorted(steps):
+        if window.outside(steps[index].get("type") == "USER_INPUT", parse_time(steps[index].get("created_at"))):
+            cut = index
+            break
+    if cut is not None:
+        window.excluded = sum(1 for i in steps if i >= cut)
+        steps = {i: step for i, step in steps.items() if i < cut}
+    out["window"] = window.info()
     planner_without_usage = 0
     for index in sorted(steps):
         step = steps[index]
@@ -573,7 +623,7 @@ def _merge(parts, harness):
             "harness": harness}
 
 
-def collect_claude_subagents(path, session_id, max_bytes):
+def collect_claude_subagents(path, session_id, max_bytes, until=None):
     """Built-in subagent files of one session: <dir>/<sid>/subagents/agent-*.jsonl, strictly bound."""
     result = {"collected": [], "ignored": 0, "problem": None, "warnings": []}
     folder = os.path.join(os.path.dirname(path), session_id, "subagents")
@@ -597,7 +647,7 @@ def collect_claude_subagents(path, session_id, max_bytes):
         try:
             if not entry.is_file(follow_symlinks=False):
                 raise FileNotFoundError(entry.path)
-            collected = collect_claude(reader, session_id, entry.path, sub=True)
+            collected = collect_claude(reader, session_id, entry.path, sub=True, until=until)
         except FileNotFoundError:
             result["ignored"] += 1
             result["warnings"].append("subagent entry is not a regular file; ignored")
@@ -616,13 +666,14 @@ def collect_claude_subagents(path, session_id, max_bytes):
 
 def _nothing(result, reason):
     result["metrics"] = _all_null(reason)
+    result.setdefault("window", None)
     result["subagents"] = None
     result["total_including_subagents"] = _scope_null(reason)
     result["scope"] = {"total": "unavailable", "subagent_files": None}
     return result
 
 
-def _subagent_scope(collected, parent, harness, path, sid, max_bytes, warnings):
+def _subagent_scope(collected, parent, harness, path, sid, max_bytes, warnings, result=None):
     """(subagents, total_including_subagents, scope) next to the parent-only metrics."""
     spawned = sum(collected["tools"].get(name, 0) for name in (CLAUDE_SPAWN if harness == "claude-code" else SPAWN_TOOLS))
     if harness != "claude-code":
@@ -630,7 +681,9 @@ def _subagent_scope(collected, parent, harness, path, sid, max_bytes, warnings):
             warnings.append("subagent_scope_unsupported")
             return None, _scope_null("unsupported"), {"total": "unavailable", "subagent_files": None}
         return None, parent, {"total": "parent_only", "subagent_files": None}
-    found = collect_claude_subagents(path, sid, max_bytes)
+    found = collect_claude_subagents(path, sid, max_bytes, until=collected["window"]["end_ts"])
+    if result is not None:
+        result["window"]["records_excluded_after_window"] += sum(c["window"]["excluded"] for c in found["collected"])
     warnings += found["warnings"]
     files = found["collected"]
     for c in files:
@@ -668,13 +721,13 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
         return refuse("unbound", "unbound", "agy transcript path is not brain/<session>/.system_generated/logs")
     reader = Reader(path, max_bytes)
     try:
-        collected = COLLECTORS[harness](reader, sid, path)
+        collected = COLLECTORS[harness](reader, sid, path, cutoff=parse_time(run["report_sent_at"]))
     except FileNotFoundError:
         return refuse("missing", "missing", "transcript is missing or not a regular file")
     if collected["bound"] is not True:
         return refuse("unbound", "unbound", collected["warnings"][0] if collected["warnings"] else "unbound")
     collected["harness"] = harness
-    if reader.truncated or reader.partial_tail:
+    if (reader.truncated or reader.partial_tail) and not collected["window"]["closed"]:
         why = "size cap reached" if reader.truncated else "final line is incomplete"
         result["binding"] = {"status": "bound", "reason": None}
         _nothing(result, "truncated")
@@ -682,6 +735,12 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
         result["transcript"] = {"bytes_read": reader.size, "bad_lines": reader.bad_lines}
         return result
     result["binding"] = {"status": "bound", "reason": None}
+    win = collected["window"]
+    result["window"] = {
+        "end_rule": ("first_inbound_input_after_report_sent_at" if win["closed"] else
+                     "whole_transcript:no_inbound_input_after_report" if run["report_sent_at"] else
+                     "whole_transcript:no_report_sent_at"),
+        "records_excluded_after_window": win["excluded"]}
     result["transcript"] = {"bytes_read": reader.size, "bad_lines": reader.bad_lines,
                             "observed_models": collected["models"],
                             "first_request_source": collected.get("first_request_source")}
@@ -722,7 +781,7 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
     metrics.update(scope)
     result["metrics"] = metrics  # scope: parent transcript only
     result["subagents"], result["total_including_subagents"], result["scope"] = _subagent_scope(
-        collected, scope, harness, path, sid, max_bytes, result["warnings"])
+        collected, scope, harness, path, sid, max_bytes, result["warnings"], result)
     return result
 
 

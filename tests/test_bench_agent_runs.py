@@ -576,3 +576,91 @@ def test_codex_and_agy_spawn_tools_make_total_unsupported(tmp_path):
     plain = one(codex_run(tmp_path), tmp_path)
     assert plain["scope"]["total"] == "parent_only"
     assert plain["total_including_subagents"]["model_requests"]["value"] == 2
+
+
+def late_claude():
+    return claude_records() + [
+        {"type": "user", "sessionId": SID, "timestamp": ts(40), "message": {"content": "post-task question"}},
+        assistant(41, "req_late", usage(7, 7, 7, 7), [tool_use("Grep", "late1")]),
+        {"type": "user", "sessionId": SID, "timestamp": ts(42), "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "late1", "is_error": True}]}},
+    ]
+
+
+def test_claude_window_drops_post_report_conversation(tmp_path):
+    run = one(claude_run(tmp_path, late_claude()), tmp_path)  # report_sent_at = :30
+    assert val(run, "model_requests") == (2, None)
+    assert val(run, "tool_calls_total") == (3, None) and val(run, "tool_errors") == (1, None)
+    assert val(run, "tokens.output") == (70, None)
+    assert run["window"] == {"end_rule": "first_inbound_input_after_report_sent_at",
+                             "records_excluded_after_window": 3}
+    # the turn that sends the report keeps its tool results: a tool_result user record is not inbound input
+    inside = claude_records() + [{"type": "user", "sessionId": SID, "timestamp": ts(31), "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t3", "is_error": True}]}}]
+    run = one(claude_run(tmp_path, inside), tmp_path)
+    assert val(run, "tool_errors") == (2, None) and run["window"]["records_excluded_after_window"] == 0
+
+
+def test_claude_window_without_report_or_later_input_is_unchanged(tmp_path):
+    no_report = one(claude_run(tmp_path, late_claude(), report_sent_at=None), tmp_path)
+    assert val(no_report, "model_requests") == (3, None)
+    assert no_report["window"] == {"end_rule": "whole_transcript:no_report_sent_at",
+                                   "records_excluded_after_window": 0}
+    none_later = one(claude_run(tmp_path), tmp_path)
+    assert val(none_later, "model_requests") == (2, None)
+    assert none_later["window"]["end_rule"] == "whole_transcript:no_inbound_input_after_report"
+
+
+def test_claude_window_also_cuts_subagent_records(tmp_path):
+    run = claude_run(tmp_path, late_claude())
+    late_sub = sub_records() + [dict(assistant(50, "sub_late", usage(1, 1, 1, 1), [tool_use("Bash", "sl")]),
+                                     isSidechain=True)]
+    write(sub_dir(run) / "agent-a1.jsonl", late_sub)
+    result = one(dict(run, report_sent_at="2026-12-07T06:00:30Z"), tmp_path)
+    assert result["subagents"]["model_requests"]["value"] == 1
+    assert result["window"]["records_excluded_after_window"] == 3 + 1
+
+
+def test_codex_window_drops_post_report_turns(tmp_path):
+    body = [
+        {"type": "event_msg", "timestamp": ts(4), "payload": {"type": "task_started"}},
+        {"type": "response_item", "timestamp": ts(5), "payload": {"type": "function_call", "name": "apply_patch",
+                                                                 "call_id": "c2"}},
+        codex_token(7, usage_codex(1000, 400, 50), usage_codex(1000, 400, 50)),
+        {"type": "event_msg", "timestamp": ts(30), "payload": {"type": "task_started"}},
+        {"type": "response_item", "timestamp": ts(30), "payload": {"type": "message", "role": "user"}},
+        {"type": "response_item", "timestamp": ts(31), "payload": {"type": "function_call", "name": "exec_command",
+                                                                  "call_id": "late"}},
+        codex_token(32, usage_codex(2500, 1300, 120), usage_codex(1500, 900, 70)),
+    ]
+    report = "2026-12-07T06:00:10Z"
+    run = one(codex_run(tmp_path, body, report_sent_at=report), tmp_path)
+    assert val(run, "model_requests") == (1, None) and val(run, "tool_calls_by_name") == ({"apply_patch": 1}, None)
+    assert val(run, "tokens.output") == (50, None)
+    assert run["window"]["records_excluded_after_window"] == 4
+    assert val(one(codex_run(tmp_path, body), tmp_path), "model_requests") == (2, None)  # no report
+    assert val(one(codex_run(tmp_path, body[:3], report_sent_at=report), tmp_path), "model_requests") == (1, None)
+
+
+def test_agy_window_drops_post_report_steps(tmp_path):
+    steps = [agy_step(0, "USER_INPUT", 3, None, source="USER_EXPLICIT"),
+             agy_step(2, sec=10, usage_=(100, 0), out=20, tools=["read_file"]),
+             agy_step(3, "GENERIC", 11, None, status="ERROR"),
+             agy_step(20, "USER_INPUT", 40, None, source="USER_EXPLICIT"),
+             agy_step(22, sec=41, usage_=(30, 100), out=10, tools=["run_command"]),
+             agy_step(23, "GENERIC", 42, None, status="ERROR")]
+    report = "2026-12-07T06:00:20Z"
+    run = one(agy_run(tmp_path, steps, report_sent_at=report), tmp_path)
+    assert val(run, "model_requests") == (1, None) and val(run, "tool_errors") == (1, None)
+    assert val(run, "tool_calls_by_name") == ({"read_file": 1}, None)
+    assert run["window"] == {"end_rule": "first_inbound_input_after_report_sent_at",
+                             "records_excluded_after_window": 3}
+    assert val(one(agy_run(tmp_path, steps), tmp_path), "model_requests") == (2, None)
+    assert val(one(agy_run(tmp_path, steps[:3], report_sent_at=report), tmp_path), "model_requests") == (1, None)
+
+
+def test_partial_tail_after_the_window_does_not_truncate(tmp_path):
+    run = claude_run(tmp_path)
+    write(Path(run["transcript_path"]), late_claude(), tail=b'{"type":"assistant","ses')
+    result = one(run, tmp_path)
+    assert val(result, "model_requests") == (2, None)
