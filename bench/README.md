@@ -284,6 +284,13 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
   (agy logs every MCP call as `call_mcp_tool`; it is renamed
   `mcp__<ServerName>__<ToolName>` from `args.ServerName`/`args.ToolName` so the same
   prefixes apply; without those names it stays `call_mcp_tool`, a task tool)
+  Codex code mode: an `exec` `custom_tool_call` is a JavaScript cell; each nested
+  `tools.<name>(` in its source (names only, `Promise.all` members each count) is one
+  tool call under `<name>` (so `mcp__orrery_mail__*` is coordination), and the cell
+  itself is reported in `tool_cells` (Codex only, else `unsupported`), not in the tool
+  counts. Other Codex calls (`function_call`, non-exec `custom_tool_call`) count as
+  before. The match is textual, so a literal `tools.x(` inside a string would also count.
+  `first_request_source` / `work_start_source` for Codex is `task_started`.
   (the table shows `task_tool_calls`), deduplicated by
   tool-use / `call_id`. Claude `tool_use` blocks (top level), Codex
   `function_call`/`custom_tool_call`/`local_shell_call`, agy `tool_calls[].name`.

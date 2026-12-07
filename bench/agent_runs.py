@@ -38,8 +38,9 @@ MAX_SUBAGENT_FILES = 256
 CLAUDE_SPAWN = ("Agent", "Task")
 SPAWN_TOOLS = frozenset(CLAUDE_SPAWN + ("spawn_agent", "spawn_agents"))
 SCOPE_KEYS = ("model_requests", "tool_calls_total", "task_tool_calls", "coordination_tool_calls",
-              "tool_calls_by_name", "api_error_count")
+              "tool_calls_by_name", "api_error_count", "tool_cells")
 COORDINATION_PREFIXES = ("mcp__orrery-mail__", "mcp__orrery_mail__", "agentstack.")
+NESTED_TOOL = re.compile(r"\btools\.(\w{1,80})\(")
 TOKEN_FIELDS = ("output", "output_incl_reasoning", "reasoning", "uncached_input", "cache_read", "cache_write",
                "cumulative_input", "max_context")
 SUMMARY_METRICS = ("startup_seconds", "work_seconds", "tool_calls_total", "task_tool_calls", "coordination_tool_calls", "model_requests", "tool_errors", "api_error_count",
@@ -400,6 +401,7 @@ def collect_codex(reader, session_id, path, cutoff=None, until=None):
     out = {"bound": True, "first_request": None, "last_assistant": None, "tools": {}, "errors": None,
            "usage": [], "requests": 0, "models": [], "warnings": [], "reasons": {"tool_errors": "unsupported"},
            "window": {"closed": False, "end_ts": None, "excluded": 0}}
+    out["tool_cells"] = 0
     window = Window(cutoff)
     first, seen_calls = True, set()
     previous = {}
@@ -419,7 +421,7 @@ def collect_codex(reader, session_id, path, cutoff=None, until=None):
         if window.outside(inbound, stamp):
             continue
         if kind == "event_msg" and payload.get("type") == "task_started" and out["first_request"] is None:
-            out["first_request"] = stamp
+            out["first_request"], out["first_request_source"] = stamp, "task_started"
         elif kind == "response_item" and payload.get("type") in ("function_call", "custom_tool_call",
                                                                   "local_shell_call"):
             call = payload.get("call_id") if isinstance(payload.get("call_id"), str) else None
@@ -427,6 +429,13 @@ def collect_codex(reader, session_id, path, cutoff=None, until=None):
                 continue
             seen_calls.add(call)
             name = _tool(payload.get("name") if payload.get("type") != "local_shell_call" else "local_shell")
+            cell = payload.get("input")
+            if payload.get("type") == "custom_tool_call" and name == "exec" and isinstance(cell, str):
+                # Code-mode cell: JavaScript whose nested tools.<name>(...) calls are the real tool calls.
+                out["tool_cells"] += 1
+                for nested in NESTED_TOOL.findall(cell):
+                    out["tools"][nested] = out["tools"].get(nested, 0) + 1
+                continue
             out["tools"][name] = out["tools"].get(name, 0) + 1
         elif kind == "event_msg" and payload.get("type") == "token_count":
             info = _mapping(payload.get("info"))
@@ -607,6 +616,7 @@ def _scope_metrics(c):
            "task_tool_calls": ok(sum(c["tools"].values()) - coordination),
            "coordination_tool_calls": ok(coordination),
            "tool_calls_by_name": ok(dict(sorted(c["tools"].items()))),
+           "tool_cells": ok(c["tool_cells"]) if c.get("tool_cells") is not None else null("unsupported"),
            "model_requests": null(reasons["model_requests"]) if "model_requests" in reasons else ok(c["requests"])}
     if c.get("api_errors") is None:
         out["api_error_count"] = out["api_errors_by_type"] = null("unsupported")

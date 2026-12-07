@@ -251,7 +251,8 @@ def test_codex_cumulative_repeated_and_quota_only_events(tmp_path):
     assert val(run, "tokens.cumulative_input") == (2500, None)
     assert val(run, "tokens.max_context") == (1500, None)
     assert val(run, "tokens.cache_write") == (0, None)
-    assert val(run, "tool_calls_by_name") == ({"apply_patch": 1, "exec": 1}, None)  # call_id dedupe
+    assert val(run, "tool_calls_by_name") == ({"apply_patch": 1}, None)  # the exec cell has no nested call
+    assert val(run, "tool_cells") == (1, None)  # call_id dedupe
     assert val(run, "tool_errors") == (None, "unsupported")
     assert val(run, "api_error_count") == (None, "unsupported")
     assert val(run, "startup_seconds") == (4.0, None)  # spawn -> task_started
@@ -702,3 +703,30 @@ def test_codex_cache_write_is_passed_through(tmp_path):
     run = one(codex_run(tmp_path, records=records), tmp_path)
     assert val(run, "tokens.cache_write") == (100, None)
     assert val(run, "tokens.uncached_input") == (500, None)  # input - cached - cache_write
+
+
+def test_codex_exec_cells_count_nested_tool_calls(tmp_path):
+    cell1 = ("const r = await Promise.all([tools.exec_command({cmd: `ls ${SECRET}`}),\\n"
+             "  tools.exec_command({cmd: 'pwd'})]);\\n"
+             "await tools.mcp__orrery_mail__send_message({body_md: 'SECRET'});")
+    cell2 = "text(JSON.stringify(1 + 1));"  # a cell with no nested tool call
+    records = [
+        {"type": "event_msg", "timestamp": ts(4), "payload": {"type": "task_started"}},
+        {"type": "response_item", "timestamp": ts(5), "payload": {
+            "type": "custom_tool_call", "name": "exec", "call_id": "c1", "input": cell1}},
+        {"type": "response_item", "timestamp": ts(6), "payload": {
+            "type": "custom_tool_call", "name": "exec", "call_id": "c2", "input": cell2}},
+        {"type": "response_item", "timestamp": ts(7), "payload": {
+            "type": "function_call", "name": "apply_patch", "call_id": "c3"}},
+        codex_token(8, usage_codex(1000, 400, 50), usage_codex(1000, 400, 50))]
+    run = one(codex_run(tmp_path, records=records), tmp_path)
+    assert val(run, "tool_calls_by_name") == (
+        {"apply_patch": 1, "exec_command": 2, "mcp__orrery_mail__send_message": 1}, None)
+    assert val(run, "coordination_tool_calls") == (1, None)
+    assert val(run, "task_tool_calls") == (3, None)
+    assert val(run, "tool_cells") == (2, None)
+    assert run["transcript"]["first_request_source"] == "task_started"
+    assert run["timing"]["work_start_source"] == "task_started"
+    assert "SECRET" not in json.dumps(run)
+    other = one(claude_run(tmp_path), tmp_path)
+    assert val(other, "tool_cells") == (None, "unsupported")
