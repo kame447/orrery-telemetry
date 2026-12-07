@@ -69,6 +69,11 @@ aggregate check records the results of the other platform jobs. After reviewing
 those comparisons, maintainers can set the repository Actions variable
 `ORRERY_CI_SHADOW` to `off` to use the selected scope for PRs.
 
+Full macOS Python 3.12 runs are divided into four deterministic, disjoint file
+shards. Files are assigned by measured macOS file phase durations in
+`scripts/ci_macos_shard_weights.json` as scheduling hints (unknown files use a
+fixed median estimate); the weights never decide which cases run.
+
 Caveats learned by measurement:
 
 - Do not pipe pytest through `tail` without `pipefail`: the pipeline exits
