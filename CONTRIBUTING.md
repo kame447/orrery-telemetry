@@ -45,54 +45,33 @@ checks.
 | --- | --- | --- |
 | Quotas | Dashboard quota adapters | Dashboard quota HTTP and provider credential reasons |
 | Mail | Archive CLI | Fresh installer payload and Mail runtime contract |
-| Dashboard | Chrome readiness probe | Gemini and Codex child launch, resume, and Phone Reader spawn |
-| MCP | Codex App MCP server | Native child resume, proxy config, fresh installer payload and integration protocol |
+| Dashboard | Chrome readiness probe | Chrome readiness, agent cards, child launch, resume and mobile spawn |
+| MCP | Codex App MCP server tests | Native child resume, proxy config, fresh installer payload and integration protocol |
 | Hooks | macOS consent guard | LLM-key guard, Gemini hooks and the fresh guard |
 | Provider | Human wait, provider/turn stall, and turn outcome readers | Dashboard tmux observation, runtime HTTP and operator confirmation |
 | Installer | Claude settings and MCP config mergers | Install, uninstall, runtime defaults and permissions |
-| OS contracts | WSL config/anchor and Windows process/catalog helpers | Portable startup on Windows, WSL dashboard and Mail service |
+| OS contracts | Windows process and spawn catalog helpers | Portable startup on Windows, dashboard and mobile spawn |
 
 The full workflow covers mixed areas, additions other than documentation,
 renames or deletions, changed file types, runtime instructions, shared code,
-and unavailable or ambiguous diffs or test paths. Changes under `docs/` also
-run the full workflow because contract and anchor tests read these files.
-The `selected tests passed` check reports whether each planned job passed.
-It verifies the test steps for each expected Python version. PRs and pushes
-to master use Python 3.12 for the macOS and Ubuntu pane replay matrices.
-The daily run at 18:17 UTC and manual dispatch retain all three versions
-(3.11, 3.12 and 3.14). Pushes to master, scheduled runs and manual dispatch
-run the full test plan; release acceptance requires the full compatibility run.
+and unavailable or ambiguous diffs or test paths. README files, contributor
+instructions and `docs/` run the full workflow because they contain commands
+and contracts. The WSL anchor and configuration helpers, the Codex App MCP
+server and its launcher also use the full workflow because they support
+multiple components.
+The `selected tests passed` check verifies each planned job, including each
+macOS Python version individually.
+PRs and pushes to `master` use Python 3.12 on macOS when that job runs.
+Pushes to `master`, the daily run at 18:17 UTC, and manual dispatch run all
+suites on the existing platforms. The daily and manual runs test Python 3.11,
+3.12 and 3.14 on macOS.
 
-The full Python 3.12 plan partitions only the reviewed exact test cases in
-`scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
-(except the separately reviewed pane replay lane). Full macOS Python 3.12
-runs are divided into four deterministic, disjoint file shards. The reviewed
-Ubuntu cases are divided into two intact-file shards using measured phase
-timings as scheduling hints; new files receive a deterministic per-case
-estimate. Both Ubuntu shards keep three xdist workers and file grouping.
-The exact reviewed case list, not the timing data, defines coverage.
-Each shard uploads a separately named ledger and timing artifact. The split
-gate requires all four macOS and both Ubuntu ledgers and rejects missing,
-misassigned, duplicated or failed cases. The distribution build runs once
-on shard 1. Python 3.11 and 3.14 retain their unsharded full macOS suite
-outside the pane replay lane. Shadow comparisons remain unsharded so the
-selected and full reports are compared without weakening their coverage.
-
-The four pane replay test files run on Ubuntu. Same-repository PRs in
-`kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129`,
-or targeting master after `ORRERY_CI_PANE_SELECTED=on` is set, run
-pane replay and the Ubuntu publication and release checks when the PR only
-modifies existing `case.json` or `frame.ansi` pane replay fixtures. It may
-also add one numbered release fragment. Changes to Python test code, runtime
-code, or any other file keep the full workflow. To restore full PR coverage
-for pane changes, set the workflow's `PANE_ELIGIBLE` environment value to
-`"false"` in `tests.yml`.
-
-For a scoped code change outside pane replay, the macOS runner still runs
-both selected and full pytest and records their timings and the number of
-failures outside the selection. Keep the legacy repository Actions variable
-`ORRERY_CI_SHADOW` unset. Older workflow versions can use `off` to select
-every mapped area before shadow comparisons have validated them.
+Shadow verification is on by default. For a scoped code change, the macOS
+runner records both pytest timings and failures outside the selection in the
+workflow summary. Cases recorded only as skipped are excluded. The
+aggregate check records the results of the other platform jobs. After reviewing
+those comparisons, maintainers can set the repository Actions variable
+`ORRERY_CI_SHADOW` to `off` to use the selected scope for PRs.
 
 Caveats learned by measurement:
 
@@ -128,6 +107,38 @@ browser. It always passes `--use-mock-keychain --password-store=basic`, so
 macOS does not ask for the Chrome Safe Storage keychain password. It never
 reads or writes your normal Chrome profile, and `stop` removes the temporary
 profile. Set `ORRERY_TEST_BROWSER_BIN` to choose a specific browser executable.
+
+## S1 terminal submission tests
+
+Run the five-profile terminal regression on macOS, Linux, or WSL with tmux installed.
+The fixture runs a keyboard-driven editor in a fresh PTY for each case. It
+checks notification submission, retained drafts and retries, approval modals,
+and slash-command selection through the production pane protocol.
+S1 checks that a verified `/exit` completion sends exactly one Enter. With an
+empty `pane_output_generation` field, dsh and Antigravity require a stable,
+fully visible single candidate that exactly matches the draft. Ambiguous or
+incomplete menus are refused.
+
+```bash
+PYTHONPATH=. .venv/bin/python -m pytest --noconftest -q -n 0 tests/test_real_tui_s1.py
+```
+
+On Linux or WSL, set `ORRERY_S1_NATIVE=1` on the same command to add probes for installed
+`claude`, `codex`, `dsh`, `hermes`, and `agy` executables. The probes require
+bubblewrap and Linux user, network, and PID namespaces. Each CLI gets a fresh
+home, work directory, and network namespace, with its executable mounted
+read-only. Missing binaries, unavailable isolation, and a recognized sign-in
+screen are reported as skips. Executables from the managed installation are
+excluded from lookup. CLI launchers that require an installation tree outside
+the mounted system directories also skip. The deterministic PTY cases run
+independently of those prerequisites.
+
+Each case uses a unique tmux socket and ignores user tmux configuration.
+Each pane starts a watchdog that stays in its process group until the fixture
+releases a private lock. The watchdog signals its own group at teardown.
+Teardown also stops and reaps the tmux server and checks that the socket no
+longer answers. Fault injection covers missing pane PID replies and server
+shutdown timeouts.
 
 ## Regression priority: a truly fresh install first
 

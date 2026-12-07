@@ -216,9 +216,8 @@ def test_agents_roster_exports_the_verified_dsh_binding(binding, monkeypatch, cr
 
 
 def test_deferred_history_keeps_the_observed_owner_on_same_name_reregistration(binding, monkeypatch):
-    for name in ("tmux_state", "_display_tmux_state", "_codex_app_runtimes",
-                 "_deliverables_index", "_name_substitutions", "_annotations",
-                 "_persistent_profiles"):
+    for name in ("tmux_state", "_codex_app_runtimes", "_deliverables_index",
+                 "_name_substitutions", "_annotations", "_persistent_profiles"):
         monkeypatch.setattr(server, name, lambda: {})
     monkeypatch.setattr(server, "_resume_capability", lambda *args, **kwargs: "not_required")
     monkeypatch.setattr(server, "_STOPPED_BINDING_REUSE", server._TimedReuse(60))
@@ -256,9 +255,8 @@ def test_deferred_history_keeps_the_observed_owner_on_same_name_reregistration(b
 
 
 def test_deferred_history_requires_a_loaded_registration_snapshot(binding, monkeypatch):
-    for name in ("tmux_state", "_display_tmux_state", "_codex_app_runtimes",
-                 "_deliverables_index", "_name_substitutions", "_annotations",
-                 "_persistent_profiles"):
+    for name in ("tmux_state", "_codex_app_runtimes", "_deliverables_index",
+                 "_name_substitutions", "_annotations", "_persistent_profiles"):
         monkeypatch.setattr(server, name, lambda: {})
     monkeypatch.setattr(server, "_resume_capability", lambda *args, **kwargs: "not_required")
     monkeypatch.setattr(server, "_STOPPED_BINDING_REUSE", server._TimedReuse(60))

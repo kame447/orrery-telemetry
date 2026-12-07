@@ -93,6 +93,7 @@ def _default_mail_db() -> str:
 
 
 DB_PATH = _env_path("AGENTSTACK_MAIL_DB") or _default_mail_db()
+RUNTIME_DIR = _env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")
 # ORRERY Mail project human_key。未設定なら PROJECT_ID fallback で degrade する。
 PROJECT_HUMAN_KEY = (
     os.environ.get("AGENTSTACK_PROJECT_KEY", "").strip()
@@ -108,6 +109,7 @@ _LIVE_PARENT_CACHE: dict[str, object] = {"ts": 0.0, "value": None, "generations"
 _PARENT_CACHE_LOCK = threading.Lock()
 _PARENT_CACHE_EPOCH = 0
 _LIVE_PARENT_TTL = 10.0
+_LIVE_PARENT_LOCK = threading.Lock()
 # PARENT_AGENT is read once per session generation (name, id, creation time, server pid)
 # rather than on every refresh, and asked again after this long, whether it was
 # found or not: a variable set just after the session appeared, or set again
@@ -759,8 +761,9 @@ def mail_mark(*, connection: sqlite3.Connection | None = None):
             con.close()
 
 
-def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: bool = False) -> dict:
-    """Build Mail graph data, skipping communication details for lineage reads."""
+def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: bool = False,
+                lineage: dict | None = None) -> dict:
+    """Build Mail graph data, or complete lineage from the same verified snapshot."""
     diagnostics = _TimestampDiagnostics()
     owned = connection is None
     con = connection
@@ -794,20 +797,19 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         # MAX/filter する。raw MAX は mixed DB で TEXT を必ず勝たせてしまう。
         act_map: dict[str, int] = {}
         created_epoch = _sql_epoch("created_ts")
-        created_invalid = _sql_invalid("created_ts")
         latest_select = "NULL" if lineage_only else f"MAX({created_epoch})"
+        diagnostics_select = (
+            f", SUM({_sql_invalid('created_ts')}) AS invalid_cnt" if lineage is None else ""
+        )
         cur.execute(
-            f"""SELECT {latest_select} AS mx,
-                       SUM({created_invalid}) AS invalid_cnt
+            f"""SELECT {latest_select} AS mx{diagnostics_select}
                 FROM messages WHERE project_id = ?""",
             (PROJECT_ID,),
         )
         mx_row = cur.fetchone()
-        latest = mx_row["mx"] if mx_row and mx_row["mx"] is not None else None
-        diagnostics.invalid(
-            "messages.created_ts",
-            int(mx_row["invalid_cnt"] or 0) if mx_row else 0,
-        )
+        latest = mx_row["mx"]
+        if lineage is None:
+            diagnostics.invalid("messages.created_ts", int(mx_row["invalid_cnt"] or 0))
         if latest is not None:
             cutoff = latest - ACT_WINDOW_SEC
             message_epoch = _sql_epoch("m.created_ts")
@@ -837,47 +839,48 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
             )
             act_map = {r["nm"]: r["c"] for r in cur.fetchall()}
 
-        # nodes
-        retired_select = (
-            "retired_at" if _has_column(con, "agents", "retired_at")
-            else "NULL AS retired_at"
-        )
-        details = "NULL AS model, NULL AS task_description" if lineage_only else "model, task_description"
-        cur.execute(
-            f"""
-            SELECT id, name, program, {details},
-                   {retired_select}, last_active_ts, inception_ts
-            FROM agents
-            WHERE project_id = ?
-            """,
-            (PROJECT_ID,),
-        )
-        nodes = []
-        registrations = []
-        for r in cur.fetchall():
-            registrations.append({"id": r["id"], "name": r["name"], "program": r["program"]})
-            last_active = _to_epoch(
-                r["last_active_ts"],
-                field="agents.last_active_ts",
-                diagnostics=diagnostics,
+        if lineage is not None:
+            nodes = [dict(node, act=act_map.get(node["name"], 0)) for node in lineage["nodes"]]
+        else:
+            # nodes
+            retired_select = (
+                "retired_at" if _has_column(con, "agents", "retired_at")
+                else "NULL AS retired_at"
             )
-            # Spawn uses SQL-normalized inception values below. Parse each agent
-            # once here solely so a malformed value remains observable rather
-            # than disappearing from the lineage without explanation.
-            _to_epoch(
-                r["inception_ts"],
-                field="agents.inception_ts",
-                diagnostics=diagnostics,
+            cur.execute(
+                f"""
+                SELECT id, name, program, model, task_description,
+                       {retired_select}, last_active_ts, inception_ts
+                FROM agents
+                WHERE project_id = ?
+                """,
+                (PROJECT_ID,),
             )
-            nodes.append({
-                "name": r["name"],
-                "model": r["model"],
-                "program": r["program"],
-                "task": r["task_description"] or "",
-                "retired": r["retired_at"] is not None,
-                "last_active": last_active,
-                "act": act_map.get(r["name"], 0),
-            })
+            nodes = []
+            for r in cur.fetchall():
+                last_active = _to_epoch(
+                    r["last_active_ts"],
+                    field="agents.last_active_ts",
+                    diagnostics=diagnostics,
+                )
+                # Spawn uses SQL-normalized inception values below. Parse each agent
+                # once here solely so a malformed value remains observable rather
+                # than disappearing from the lineage without explanation.
+                _to_epoch(
+                    r["inception_ts"],
+                    field="agents.inception_ts",
+                    diagnostics=diagnostics,
+                )
+                nodes.append({
+                    "_mail_agent_id": r["id"],
+                    "name": r["name"],
+                    "model": r["model"],
+                    "program": r["program"],
+                    "task": r["task_description"] or "",
+                    "retired": r["retired_at"] is not None,
+                    "last_active": last_active,
+                    "act": act_map.get(r["name"], 0),
+                })
 
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow
@@ -919,6 +922,9 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                 for r in cur.fetchall()
             ]
 
+        if lineage is not None:
+            return {**lineage, "nodes": nodes, "edges": edges}
+
         # spawn(親子): 各エージェントの「最古の inbound メッセージ」を見て、
         # それが high/urgent かつ 送信者が自分より古い(inception_ts が前)
         # なら その送信者を親とみなす。
@@ -926,6 +932,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         #   - high/urgent 限定 → 通常のやり取りを除外
         #   - 親 inception < 子 inception → 逆向き/相互エッジを構造的に排除
         #     （親は必ず子より先に存在する）
+        #   - 子の状態ファイル → 単独起動のエージェントに親を誤認しない
         message_epoch = _sql_epoch("m.created_ts")
         child_epoch = _sql_epoch("ra.inception_ts")
         parent_epoch = _sql_epoch("sa.inception_ts")
@@ -957,6 +964,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         ).fetchone()["human_key"]
         # Saved launch identity survives a resumed or stopped session. Current
         # session-local parent metadata wins; ordinary mail never replaces either.
+        registrations = [{"id": node["_mail_agent_id"], "name": node["name"], "program": node["program"]} for node in nodes]
         parents = _recorded_parents(registrations, project_key)
         parents.update(_live_parents(project_key))
         node_names = {n["name"] for n in nodes}
@@ -968,6 +976,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                 spawn.append(
                     {"source": parent, "target": child, "type": "spawn"}
                 )
+        child_state_dir = os.path.join(RUNTIME_DIR, "child-agents")
         for r in cur:
             child = r["child"]
             if child in seen:
@@ -977,6 +986,8 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                 (r["imp"] or "").lower() in ("high", "urgent")
                 and r["p_inc"] and r["c_inc"]
                 and r["p_inc"] < r["c_inc"]
+                and os.path.basename(child) == child
+                and os.path.isfile(os.path.join(child_state_dir, f"{child}.json"))
             ):
                 spawn.append(
                     {"source": r["parent"], "target": child,
@@ -998,4 +1009,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
 
 
 if __name__ == "__main__":
-    print(json.dumps(build_graph(), ensure_ascii=False))
+    graph = build_graph()
+    for node in graph["nodes"]:
+        node.pop("_mail_agent_id", None)
+    print(json.dumps(graph, ensure_ascii=False))

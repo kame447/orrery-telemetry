@@ -17,6 +17,9 @@ set -euo pipefail
 
 PROG="spawn_gemini_preregistered.sh"
 HOOKS_DIR="${AGENTSTACK_HOOKS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+EGO_LAUNCH_ENV_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ego_launch_environment.sh"
+. "$EGO_LAUNCH_ENV_HELPER" || exit 1
+ags_ego_launch_environment interop
 AGENTSTACK_HOME_DIR="${AGENTSTACK_HOME:-$(cd "$HOOKS_DIR/.." && pwd)}"
 # Use this launcher version's workspace policy even when cleanup hooks differ.
 PROJECT_CONTEXT_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/project-context.sh"
@@ -86,6 +89,8 @@ WORK_DIR="${2:-$PWD}"
 if [[ "$STANDALONE" == true ]]; then
   [[ "$INTERACTIVE" == 1 ]] || { echo "$PROG: standalone Antigravity requires macOS or Linux" >&2; exit 2; }
   [[ -z "$RESOURCES" ]] || { echo "$PROG: declared resources require a parent" >&2; exit 2; }
+  GEMINI_STANDALONE_SANDBOX="$(agentstack_resolve_setting AGENTSTACK_GEMINI_STANDALONE_SANDBOX \
+    "${AGENTSTACK_GEMINI_STANDALONE_SANDBOX:-}" "" "$AGENTSTACK_HOME_DIR/env.sh")"
   export PARENT_AGENT=""
   USE_WORKTREE="${USE_WORKTREE:-false}"
 else
@@ -109,8 +114,15 @@ EFFORT_OPTION=""
 if [[ -n "$EFFORT" ]]; then
   EFFORT_OPTION="--effort $(printf '%q' "$EFFORT")"
 fi
+INTEROP_MODE=""
 if [[ ${#GEMINI_TOOLS[@]} -gt 0 ]]; then
-  "$PYTHON_BIN" "$HOOKS_DIR/child_tools.py" parse --provider gemini "${GEMINI_TOOLS[@]}" >/dev/null || exit 2
+  interactive_options=()
+  [[ "$INTERACTIVE" != 1 ]] || interactive_options=(--gemini-interactive)
+  selection="$("$PYTHON_BIN" "$HOOKS_DIR/child_tools.py" parse --provider gemini \
+    ${interactive_options[@]+"${interactive_options[@]}"} "${GEMINI_TOOLS[@]}")" || exit 2
+  if [[ "$INTERACTIVE" == 1 ]]; then
+    INTEROP_MODE="$(ags_ego_interop_mode "$selection")"
+  fi
 fi
 
 command -v tmux >/dev/null 2>&1 || { echo "$PROG: tmux not found" >&2; exit 1; }
@@ -399,6 +411,7 @@ WORKTREE_CREATED=false
 RESERVED=false
 TMUX_STARTED=false
 INTERACTIVE_PREPARED=false
+AGY_CONFIG_PREEXISTED=false
 RESERVATION_SCOPE=()
 RESERVATION_TOKEN="$DURABLE_TOKEN"
 if [[ "$INTERACTIVE" == 1 ]]; then
@@ -445,7 +458,9 @@ cleanup_failure() {
     if [[ "$INTERACTIVE_PREPARED" == true ]]; then
       rm -f "$RUNTIME_DIR/child-agents/$CHILD_NAME.json" "$RUNTIME_DIR/child-agents/$CHILD_NAME.agy-status.startup"
       if [[ "$STANDALONE" == true || "$USE_WORKTREE" == false ]]; then
-        rm -rf "$RUNTIME_DIR/child-agents/$CHILD_NAME.agy-config"
+        if [[ "$AGY_CONFIG_PREEXISTED" == false && -d "$RUNTIME_DIR/child-agents/$CHILD_NAME.agy-config" && ! -L "$RUNTIME_DIR/child-agents/$CHILD_NAME.agy-config" && -O "$RUNTIME_DIR/child-agents/$CHILD_NAME.agy-config" ]]; then
+          rm -rf "$RUNTIME_DIR/child-agents/$CHILD_NAME.agy-config"
+        fi
       fi
     fi
     if [[ "$INTERACTIVE" == 1 ]]; then
@@ -577,7 +592,11 @@ if [[ "$INTERACTIVE" == 1 ]]; then
     interactive_args+=(--no-worktree)
   fi
   AGENT_NAME="$CHILD_NAME" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" AGENTSTACK_RUNTIME_DIR="$RUNTIME_DIR" \
+    AGENTSTACK_CHILD_SANDBOX="$CHILD_SANDBOX" AGENTSTACK_GEMINI_STANDALONE_SANDBOX="${GEMINI_STANDALONE_SANDBOX:-}" \
     "$PYTHON_BIN" "$INTERACTIVE_HELPER" prepare "$CHILD_TOKEN_FILE" "$WORKSPACE_DIR" "$GEMINI_BIN" "$MODEL" "$EFFORT" ${interactive_args[@]+"${interactive_args[@]}"}
+  if [[ -e "$RUNTIME_DIR/child-agents/$CHILD_NAME.agy-config" || -L "$RUNTIME_DIR/child-agents/$CHILD_NAME.agy-config" ]]; then
+    AGY_CONFIG_PREEXISTED=true
+  fi
   INTERACTIVE_PREPARED=true
   RESERVATION_TOKEN="$DURABLE_TOKEN"
   rm -f "$CHILD_TOKEN_FILE" "$CHILD_TOKEN_FILE.binding.json"
@@ -588,6 +607,7 @@ LAUNCH_NOTE="$(mktemp "$RUNTIME_DIR/gemini-$CHILD_NAME.launch-note.XXXXXX" 2>/de
 cat > "$RUNNER_FILE" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
+unset NO_COLOR
 _ags_note() {
   local note=$(printf '%q' "$LAUNCH_NOTE")
   if [[ -f "\$note" ]]; then
@@ -601,6 +621,10 @@ export AGENTSTACK_RESERVED_IDENTITY=1
 export AGENTSTACK_PROJECT_KEY=$(printf '%q' "$PROJECT_KEY")
 export AGENTSTACK_HOME=$(printf '%q' "$AGENTSTACK_HOME_DIR")
 export AGENTSTACK_CHILD_SANDBOX=$(printf '%q' "$CHILD_SANDBOX")
+if [[ "$STANDALONE" == true ]]; then
+  # An empty setting clears any value inherited from the tmux server.
+  export AGENTSTACK_GEMINI_STANDALONE_SANDBOX=$(printf '%q' "${GEMINI_STANDALONE_SANDBOX:-}")
+fi
 export AGENTSTACK_HOOKS_DIR=$(printf '%q' "$HOOKS_DIR")
 export AGENTSTACK_RUNTIME_DIR=$(printf '%q' "$RUNTIME_DIR")
 export AGENTSTACK_WORKTREE_ROOT=$(printf '%q' "$WORKTREE_ROOT")
@@ -610,12 +634,13 @@ export AGENTSTACK_MAIL_ENV=$(printf '%q' "$MAIL_ENV")
 export AGENTSTACK_MAIL_HTTP_BEARER_MODE=$(printf '%q' "$HTTP_BEARER_MODE")
 export AGENTSTACK_PYTHON=$(printf '%q' "$PYTHON_BIN")
 ${AGENTSTACK_DSH_NODE:+export AGENTSTACK_DSH_NODE=$(printf '%q' "$AGENTSTACK_DSH_NODE")}
-${WSL_INTEROP:+export WSL_INTEROP=$(printf '%q' "$WSL_INTEROP")}
 ${WSL_DISTRO_NAME:+export WSL_DISTRO_NAME=$(printf '%q' "$WSL_DISTRO_NAME")}
 export AGENTSTACK_EXTRA_PROTECTED_ROOTS=$(printf '%q' "$AGENTSTACK_EXTRA_PROTECTED_ROOTS")
 . $(printf '%q' "$PROJECT_CONTEXT_HELPER") || { _ags_note workspace "\$?"; exit 1; }
 AGENTSTACK_LAUNCH_SHELL_LOG=$(printf '%q' "$LAUNCH_NOTE") \
   agentstack_apply_workspace_context "\$PWD" "\$AGENTSTACK_PROJECT_KEY" || { _ags_note workspace "\$?"; exit 1; }
+. $(printf '%q' "$EGO_LAUNCH_ENV_HELPER") && ags_ego_launch_environment $(printf '%q' "$INTEROP_MODE") || exit 1
+$(if [[ "$INTEROP_MODE" == interop && -n "${WSL_INTEROP:-}" ]]; then printf 'export WSL_INTEROP=%q' "$WSL_INTEROP"; fi)
 git_excludes_file=$(printf '%q' "$GIT_EXCLUDES_FILE")
 git_config_count="\${GIT_CONFIG_COUNT:-0}"
 case "\$git_config_count" in
@@ -679,6 +704,7 @@ exit "\$child_status"
 EOF
 chmod 700 "$RUNNER_FILE"
 
+unset NO_COLOR
 tmux new-session -d -s "$CHILD_NAME" -c "$WORKSPACE_DIR" \
   -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_AGENT" \
   -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" \

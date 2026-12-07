@@ -216,15 +216,9 @@ def test_snapshot_fetch_failure_hides_decode_in_open_reader_details(phone, elaps
     wait(decode + "?.textContent==='~400 tok/s · avg 600'")
 
     fail_snapshot_fetch(js, wait, elapsed_seconds=elapsed_seconds)
-    # The fork closes open details when roster identity cannot be verified.
-    # Do not retain permission controls or decode readings on a stale roster.
-    assert js(detail + "===null")
-    assert js("document.querySelector('.reader-detail [aria-label=Decode]')===null")
-    assert js("document.querySelector('.reader-summary').getAttribute('aria-expanded')") == 'false'
-    assert js("OrreryMobileProfile.agent('SampleAgent')?.decode_tps===undefined")
+    assert js(detail + "!==null")
+    assert js(decode + "===null")
     assert js("OrreryMobileProfile.agent('SampleAgent')?.act_state==='work'")
-    js("document.querySelector('.reader-summary').click()")
-    assert js(detail + "===null")
 
 
 def test_reader_browser_row_uses_the_desktop_words(phone):

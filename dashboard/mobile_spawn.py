@@ -156,6 +156,8 @@ def _catalog_choices(value):
         raise SpawnError('catalog_unavailable', 503)
     models = []
     browser_modes = value.get('browser_modes')
+    ego = ((value.get('browser') or {}).get('ego') or {})
+    ego_reasons = ego.get('harness_reasons') or {}
     personal_browser_status = value.get('personal_browser_status')
     computer_modes = value.get('computer_modes')
     managed_screen = value.get('computer_use_transport') == 'orrery-screen'
@@ -169,9 +171,17 @@ def _catalog_choices(value):
         options = provider.get('models')
         if not isinstance(options, list):
             continue
+        effort_required = isinstance(capabilities, dict) and capabilities.get('effort_required') is True
+        model_efforts = provider.get('model_efforts')
+        efforts = provider.get('efforts')
+        overflow = provider.get('overflow_models')
+        overflow = {item for item in overflow if isinstance(item, str)} if isinstance(overflow, list) else set()
+        families = {}
+        ungrouped_ids = set()
         for model in options:
             if not isinstance(model, dict) or not _text(model.get('id'), 256):
                 continue
+            model_id = model['id']
             harnesses = model.get('harnesses', provider.get('harnesses'))
             if not isinstance(harnesses, list):
                 continue
@@ -196,6 +206,13 @@ def _catalog_choices(value):
                     modes = browser_modes.get(key)
                     routes[-1]['browser_modes'] = [mode for mode in _BROWSER_MODES
                                                     if isinstance(modes, list) and mode in modes]
+                    reason = ego_reasons.get(key)
+                    if reason and key == 'dsh' and ego.get('dsh_full_access_reason') == '':
+                        reason = 'ego lite for dsh requires Full access in Desktop New agent.'
+                    elif reason and key == 'hermes' and 'hermes' not in (ego.get('parented_harness_reasons') or {}):
+                        reason = 'ego lite for Hermes requires a parent agent in Desktop New agent.'
+                    if _text(reason, 240):
+                        routes[-1]['browser_ego_reason'] = reason
                 if isinstance(personal_browser_status, dict):
                     status = personal_browser_status.get(key)
                     if isinstance(status, dict) and _text(status.get('reason'), 240):
@@ -220,12 +237,30 @@ def _catalog_choices(value):
             if url_key is not None and not _text(url_key, 256):
                 continue
             locality = model.get('locality') or provider.get('locality')
-            models.append({'provider': provider_id, 'provider_label': label,
-                           **({'locality': 'local'} if locality == 'local' else {}),
-                           **({'workspace_restricted': True} if provider.get('workspace_restricted') is True else {}),
-                           **({'relayed': True} if provider.get('relayed') is True else {}),
-                           'model': model['id'], 'default': model.get('default') is True,
-                           'harnesses': routes, 'url_index': index, 'url_key': url_key})
+            choice = {'provider': provider_id, 'provider_label': label,
+                      **({'locality': 'local'} if locality == 'local' else {}),
+                      **({'workspace_restricted': True} if provider.get('workspace_restricted') is True else {}),
+                      **({'relayed': True} if provider.get('relayed') is True else {}),
+                      'model': model_id, 'default': model.get('default') is True,
+                      'harnesses': routes, 'url_index': index, 'url_key': url_key}
+            if model_id in overflow or model.get('overflow') is True:
+                choice['overflow'] = True
+            fixed = isinstance(model_efforts, dict) and model_efforts.get(model_id) == []
+            family, _, suffix = model_id.rpartition('-')
+            if effort_required and not fixed and family and isinstance(efforts, list) and suffix in efforts:
+                choice['label'] = family
+                key = (family, index, url_key)
+                if key in families:
+                    if choice['default']:
+                        families[key]['default'] = True
+                    continue
+                families[key] = choice
+            else:
+                ungrouped_ids.add(model_id)
+            models.append(choice)
+        for (family, _, _), choice in families.items():
+            if family in ungrouped_ids:
+                choice['label'] = f'{family} (per-effort)'
     native_browser = value.get('native_browser_dirs')
     native_browser = {path for path in native_browser if isinstance(path, str)} if isinstance(native_browser, list) else set()
     dirs = []
@@ -288,14 +323,19 @@ def _options(model, route, directory, task, role, effort, computer, browser, con
 def _failure_detail(response):
     """The stage and fixed sentence of a failed launch, rebuilt here.
 
-    Only the record's code, integers and fixed names are used; an older
-    Telemetry without the record is mapped from its error by fixed patterns.
+    Only the record's code, integers and fixed names are used. An older
+    Telemetry's generic failure can be refined by fixed error patterns.
     Launcher text never reaches the phone.
     """
     result = response.get('result')
     if isinstance(result, dict):
         response = {**response, **result}
-    record = spawn_failure.public(response.get('failure'), legacy_result=response)
+    failure = response.get('failure')
+    if isinstance(failure, dict) and failure.get('code') == 'launcher_exit':
+        inferred = spawn_failure.describe(response)
+        if inferred['code'] != 'launcher_exit':
+            return inferred['stage'], inferred['text']
+    record = spawn_failure.public(failure, legacy_result=response)
     return record['stage'], record['text']
 
 
@@ -316,20 +356,20 @@ def _failure_reason(response):
         return 'model_unavailable'
     if code == 'launch_directory':
         return 'launch_directory'
+    for code in (failure.get('code') if isinstance(failure, dict) else None,
+                 spawn_failure.describe(response)['code']):
+        if code in ('browser_setup', 'ego_profile_setup', 'codex_browser_config'):
+            return 'browser_setup'
+        if code == 'launch_folder':
+            return 'launch_directory'
     error = response.get('error')
     error = error if isinstance(error, str) else ''
     detail = response.get('detail')
     lines = detail.splitlines() if isinstance(detail, str) else []
     if error == 'unsupported_mcp_selection' or 'Harness prepare failed: unsupported_mcp_selection' in lines:
         return 'unsupported_tools'
-    if error.startswith(('My Chrome requires ', 'Install Node.js to use Chrome DevTools')):
-        return 'browser_setup'
-    if any(line.startswith('child_resume: tools.browser for a Codex child needs ') for line in [error, *lines]):
-        return 'browser_setup'
     if error.startswith(('configured URL/model selection is unavailable', 'model not allowed', 'unsupported model')):
         return 'model_unavailable'
-    if error.startswith(('dir must ', 'dir does not exist:', 'working directory ', 'work_dir ')):
-        return 'launch_directory'
     if error.startswith('spawn launcher did not finish readiness checks'):
         return 'check_graph'
     return 'check_settings'
@@ -451,7 +491,16 @@ class MobileSpawn:
                 _, roots, home = _directory_scope(self._directories(None, 'scope'))
             presets = [{'path': root, 'label': posixpath.basename(root) or root} for root in roots]
             preset_paths = roots
-        reason = ((source.get('browser') or {}).get('ego') or {}).get('reason') or ''
+        browser = source.get('browser') or {}
+        reason = (browser.get('ego') or {}).get('reason') or ''
+        ego_profiles = None
+        if any(key in browser for key in ('public_profile', 'login_profile_count', 'login_profiles')):
+            login_count = browser.get('login_profile_count')
+            if type(login_count) is not int or login_count < 0:
+                logins = browser.get('login_profiles')
+                login_count = len(logins) if isinstance(logins, list) else 0
+            ego_profiles = {'public': bool(browser.get('public_profile')), 'login': login_count == 1,
+                            'login_count': login_count}
         token = secrets.token_hex(16)
         with self._lock:
             last_path = self._last_directory
@@ -476,7 +525,7 @@ class MobileSpawn:
             'configurable':configurable,
             'models':[{key:value for key, value in model.items()
                        if key in {'model','provider','provider_label','locality','default','harnesses',
-                                  'url_index','workspace_restricted','relayed'}} for model in models],
+                                  'url_index','workspace_restricted','relayed','label','overflow'}} for model in models],
             'directories':[
                 {**item, 'path': path, **({'label': '~', 'home': True} if path == home else
                  {'label': path if item['label'] == item['path'] else item['label']})}
@@ -485,6 +534,7 @@ class MobileSpawn:
             **({'folder_picker': True} if self._directories is not None and self._search is not None else {}),
             **({'last_directory': last} if last is not None else {}),
             'browser_ego_reason':reason if isinstance(reason, str) else '',
+            **({'browser_ego_profiles': ego_profiles} if ego_profiles is not None else {}),
         }
 
     def folders(self, epoch, token, index=None, *, query=None, validate_only=False):

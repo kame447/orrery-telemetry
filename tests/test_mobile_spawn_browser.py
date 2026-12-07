@@ -20,6 +20,11 @@ def open_local_editor(phone, source=local_catalog):
         task.dispatchEvent(new Event('input'));""")
 
 
+def browser_choice(label):
+    return ("[...document.querySelectorAll('#spawn-browser-menu > button:not([hidden])')]"
+            f".find(button => button.textContent === {json.dumps(label)})")
+
+
 NO_CAUSE = 'No cause was recorded. See dashboard/logs/spawn.log on the computer.\n'
 
 
@@ -144,9 +149,89 @@ def test_open_code_go_icon_and_provider_order(phone):
     ]
 
 
+@pytest.mark.parametrize('current_default', [False, True])
+def test_model_picker_folds_old_generations_and_prefers_a_current_default(phone, current_default):
+    _, js, wait, state = phone
+    source = {
+        'dirs':[{'path':'/workspace','label':'Workspace'}],
+        'providers':[
+            {'id':'codex', 'label':'Codex', 'overflow_models':['gpt-5.5'],
+             'harnesses':[{'id':'codex-cli', 'available':True}],
+             'models':[{'id':'gpt-6-astra', 'default':current_default}, {'id':'gpt-6.2-sol'},
+                       {'id':'gpt-6.1-sol', 'default':True},
+                       {'id':'gpt-5.5'}, {'id':'gpt-5.4-preview', 'overflow':True}]},
+            {'id':'claude', 'label':'Claude',
+             'harnesses':[{'id':'claude-code', 'available':True}],
+             'models':[{'id':'claude-4-6-opus'}, {'id':'claude-opus-4-10'},
+                       {'id':'claude-opus-4-10-20251001'}, {'id':'claude-opus-4-5'}]},
+        ],
+    }
+    state['spawn_catalog'] = MobileSpawn(lambda: source, None, None).catalog('fixture', configurable=True)
+    js("OrreryMobileTerminal.close();document.querySelector('#mobile-new-agent').click()")
+    wait("!document.querySelector('#spawn-editor').hidden")
+    js("""const launch = id => document.getElementById('spawn-' + id);
+      const list = launch('model-list'), search = launch('model-search');
+      const names = (selector) => [...list.querySelectorAll(selector)].map(node =>
+        node.querySelector('.spawn-model-label').textContent);
+      const overflow = () => list.querySelector('.spawn-model-overflow');
+      const selectedName = () => launch('model-name').textContent;
+      const tab = name => launch('provider-tabs').querySelector('[aria-label="' + name + '"]');
+      const findModel = query => { search.value = query; search.dispatchEvent(new Event('input')); };
+      launch('model-chip').click();""")
+    expected = 'gpt-6-astra' if current_default else 'gpt-6.2-sol'
+    assert js('selectedName()') == expected
+    assert js("names(':scope > .spawn-model-choice')") == ['gpt-6-astra', 'gpt-6.2-sol']
+    assert js("names('details .spawn-model-choice')") == ['gpt-6.1-sol', 'gpt-5.5', 'gpt-5.4-preview']
+    assert js("!overflow().open && overflow().querySelector('summary').textContent === 'More models (3)'")
+    js("overflow().querySelector('summary').click()")
+    assert js('overflow().open')
+    js("findModel('sol')")
+    assert js("overflow() === null")
+    assert js("names('.spawn-model-choice')") == ['gpt-6.2-sol', 'gpt-6.1-sol']
+    js("list.querySelector('.spawn-model-choice:last-child input').click();findModel('')")
+    assert js("selectedName() === 'gpt-6.1-sol' && overflow().open")
+    js("launch('settings-close').click();launch('model-chip').click()")
+    assert js("selectedName() === 'gpt-6.1-sol' && overflow().open")
+    js("tab('Claude').click()")
+    assert js("names(':scope > .spawn-model-choice')") == ['claude-opus-4-10', 'claude-opus-4-10-20251001']
+    assert js("names('details .spawn-model-choice')") == ['claude-4-6-opus', 'claude-opus-4-5']
+    js("tab('Codex').click()")
+    assert js('selectedName()') == expected
+    assert js('!overflow().open')
+
+
+@pytest.mark.parametrize('provider_id', ['local', 'opencode-go'])
+def test_local_urls_and_opencode_go_keep_their_full_model_list_and_default(phone, provider_id):
+    _, js, wait, state = phone
+    models = [{'id':'gpt-6.1-sol', 'default':True}, {'id':'gpt-6.2-sol'}, {'id':'gpt-fixture'}]
+    expected = [model['id'] for model in models]
+    if provider_id == 'local':
+        for index, model in enumerate(models[:2]):
+            model['url_index'] = index
+            expected[index] += f' (URL {index + 1})'
+    provider = {'id':provider_id, 'label':provider_id, 'models':models,
+                'overflow_models':['gpt-fixture'], 'harnesses':[{'id':'hermes', 'available':True}]}
+    if provider_id == 'local':
+        provider.update(id='fixture-connection', locality='local')
+    source = {**local_catalog(), 'providers':[provider]}
+    state['spawn_catalog'] = MobileSpawn(lambda: source, None, None).catalog('fixture', configurable=True)
+    js("OrreryMobileTerminal.close();document.querySelector('#mobile-new-agent').click()")
+    wait("!document.querySelector('#spawn-editor').hidden")
+    js("document.querySelector('#spawn-model-chip').click()")
+    assert js("document.querySelector('#spawn-model-list .spawn-model-overflow') === null")
+    assert js("""[...document.querySelectorAll('#spawn-model-list .spawn-model-label')]
+                 .map(label=>label.textContent)""") == expected
+    assert js("document.querySelector('#spawn-model-name').textContent") == expected[0]
+    assert js("""document.querySelector('#spawn-model-list input:checked').nextElementSibling.textContent""") == expected[0]
+
+
 @pytest.mark.parametrize('reason, message', [
     ('unsupported_tools', NO_CAUSE + 'Turn off optional tools or choose another harness.'),
     ('model_unavailable', NO_CAUSE + 'Choose another model or harness.'),
+    ({'failure_reason':'browser_setup', 'failure_stage':'settings',
+      'failure_text':'ego lite needs a configured profile in Telemetry Settings for this sign-in choice.'},
+     'Launch settings: ego lite needs a configured profile in Telemetry Settings for this sign-in choice.\n'
+     'Check Browser settings on your computer or turn off Browser.'),
     ('/fixture/private configuration', NO_CAUSE + 'Check the launch settings and try again.'),
     ({'failure_reason':'check_settings', 'failure_stage':'workspace',
       'failure_text':'agentstack: cannot resolve repository metadata for invocation target'},
@@ -182,23 +267,121 @@ def test_local_tool_selection_and_launch_failure(phone, reason, message):
     assert js("document.querySelector('#spawn-task').value") == posted[0]['task']
 
 
-def test_browser_icon_opens_three_modes_and_posts_the_choice(phone):
+@pytest.mark.parametrize('offer_ego', [False, True], ids=['three-modes', 'four-modes'])
+def test_browser_icon_opens_offered_modes_and_posts_the_choice(phone, offer_ego):
     _, js, wait, state = phone
-    open_local_editor(phone, lambda: {**local_catalog(), 'browser_modes':{'hermes':['off','temporary','personal']}})
-    assert js("document.querySelector('#spawn-browser').getAttribute('aria-label')") == 'Browser: My Chrome'
+    modes = ['off', 'temporary', 'personal']
+    labels = ['Off', 'Temporary Chrome', 'My Chrome']
+    if offer_ego:
+        modes.append('ego')
+        labels.append('ego lite')
+    open_local_editor(phone, lambda: {**local_catalog(), 'browser_modes':{'hermes':modes}})
+    hint = '' if offer_ego else '. Other modes need a compatible Chrome setup.'
+    assert js("document.querySelector('#spawn-browser').ariaLabel") == 'Browser: My Chrome' + hint
     js("document.querySelector('#spawn-browser').click()")
     wait("document.querySelector('#spawn-browser-menu').matches(':popover-open')")
-    assert js("[...document.querySelectorAll('#spawn-browser-menu button:not([hidden])')].map(b=>b.textContent)") == [
-        'Off','Temporary Chrome','My Chrome']
-    js("document.querySelectorAll('#spawn-browser-menu button')[1].click()")
+    assert js("[...document.querySelectorAll('#spawn-browser-menu > button:not([hidden])')].map(b=>b.textContent)") == labels
+    assert js("document.querySelector('#spawn-ego-auth').hidden")
+    if offer_ego:
+        js(f"{browser_choice('ego lite')}.click()")
+        assert not js("document.querySelector('#spawn-ego-auth').hidden")
+        js("document.querySelector('#spawn-ego-auth [data-ego-auth=public]').click()")
+    js(f"{browser_choice('Temporary Chrome')}.click()")
     assert js("document.querySelector('#spawn-browser').dataset.browserMode") == 'temporary'
+    assert js("document.querySelector('#spawn-ego-auth').hidden")
     js("document.querySelector('#spawn-editor').requestSubmit()")
     assert js("document.querySelector('#spawn-summary').textContent.includes('Temporary Chrome')")
     state['spawn_receipt'] = {'state':'ready','name':'FixtureCurie'}
     js("document.querySelector('#spawn-confirm').click()")
     wait("document.querySelector('#spawn-notice').textContent.includes('is ready')")
-    posted = [body for operation, body in state['calls'] if operation == 'spawn']
-    assert posted[0]['browser_mode'] == 'temporary' and 'browser' not in posted[0]
+    [posted] = [body for operation, body in state['calls'] if operation == 'spawn']
+    assert posted['browser_mode'] == 'temporary' and 'browser' not in posted and 'browser_auth' not in posted
+
+
+def open_ego_profile_choices(js, wait):
+    js("document.querySelector('#spawn-browser').click()")
+    wait("document.querySelector('#spawn-browser-menu').matches(':popover-open')")
+    js(f"{browser_choice('ego lite')}.click()")
+
+
+@pytest.mark.parametrize(('public', 'login_count', 'available', 'login_hint'), [
+    (False, 0, None, 'Configure a login profile in Settings'),
+    (False, 1, 'login', 'acts as you'),
+    (True, 2, 'public', 'Multiple profiles — use Desktop'),
+])
+def test_ego_profile_choices_follow_mobile_catalog(phone, public, login_count, available, login_hint):
+    _, js, wait, state = phone
+    shim_notice = 'On WSL2, ego lite uses a private Windows shim for each managed child.'
+    browser = {'public_profile': {'id':'fixture-public'} if public else None, 'login_profile_count': login_count,
+               'ego': {'state':'ready', 'reason':shim_notice}}
+    open_local_editor(phone, lambda: {**local_catalog(), 'browser_modes':{'hermes':['off', 'ego']},
+                                      'browser':browser})
+    open_ego_profile_choices(js, wait)
+    for auth, disabled, hint in (
+        ('public', not public, 'public profile' if public else 'Set public profile in Settings'),
+        ('login', login_count != 1, login_hint),
+    ):
+        button = f"document.querySelector('[data-ego-auth={auth}]')"
+        assert js(f"{button}.disabled") is disabled
+        assert js(f"{button}.querySelector('small').textContent") == hint
+        if disabled:
+            js(f"{button}.click()")
+    assert js("document.querySelector('#spawn-review-button').disabled")
+    if available is None:
+        assert js("document.querySelector('#spawn-ego-reason').textContent") == 'Configure an ego lite profile in Settings.'
+        js("document.querySelector('#spawn-editor').requestSubmit()")
+        assert js("document.querySelector('#spawn-review').hidden")
+        assert not [body for operation, body in state['calls'] if operation == 'spawn']
+    else:
+        assert js("document.querySelector('#spawn-ego-reason').textContent") == shim_notice
+        js(f"document.querySelector('[data-ego-auth={available}]').click()")
+        assert not js("document.querySelector('#spawn-review-button').disabled")
+        js("document.querySelector('#spawn-editor').requestSubmit()")
+        state['spawn_receipt'] = {'state':'ready', 'name':'FixtureCurie'}
+        js("document.querySelector('#spawn-confirm').click()")
+        wait("document.querySelector('#spawn-notice').textContent.includes('is ready')")
+        [posted] = [body for operation, body in state['calls'] if operation == 'spawn']
+        assert (posted['browser_mode'], posted['browser_auth']) == ('ego', available)
+        assert 'browser_profile' not in posted
+
+
+def test_ego_public_default_and_hints_follow_catalog_reload(phone):
+    _, js, wait, state = phone
+    source = local_catalog()
+    source['providers'][0].update(id='opencode-go', label='OpenCode Go')
+    source['browser_modes'] = {'hermes':['off', 'ego']}
+    source['browser'] = {'public_profile':None, 'login_profile_count':1}
+    public = "document.querySelector('[data-ego-auth=public]')"
+
+    def reload_catalog():
+        state['spawn_catalog'] = MobileSpawn(lambda: source, None, None).catalog('fixture', configurable=True)
+        js("""new Promise(resolve => {
+          const sheet = document.querySelector('#spawn-sheet');
+          if (!sheet.open) return resolve(true);
+          sheet.addEventListener('close', () => resolve(true), {once:true});
+          document.querySelector('#spawn-close').click();
+        })""")
+        js("OrreryMobileTerminal.close();document.querySelector('#mobile-new-agent').click()")
+        wait("!document.querySelector('#spawn-editor').hidden")
+
+    reload_catalog()
+    js("""const task=document.querySelector('#spawn-task');task.value='Review the benchmark.';
+      task.dispatchEvent(new Event('input'));""")
+    open_ego_profile_choices(js, wait)
+    assert js(f"{public}.getAttribute('aria-pressed')") == 'false'
+    assert js("document.querySelector('#spawn-review-button').disabled")
+
+    source['browser']['public_profile'] = {'id':'fixture-public'}
+    reload_catalog()
+    open_ego_profile_choices(js, wait)
+    assert js(f"{public}.querySelector('small').textContent") == 'public profile'
+    assert js(f"{public}.getAttribute('aria-pressed')") == 'true'
+    assert not js("document.querySelector('#spawn-review-button').disabled")
+
+    source['browser']['public_profile'] = None
+    reload_catalog()
+    assert js(f"{public}.getAttribute('aria-pressed')") == 'false'
+    assert js(f"{public}.disabled&&document.querySelector('#spawn-review-button').disabled")
 
 
 @pytest.mark.parametrize(('modes', 'fallback'), [
@@ -216,41 +399,64 @@ def test_my_chrome_diagnosis_controls_default_and_manual_choice(phone, modes, fa
     assert js("document.querySelector('#spawn-notice').textContent") == 'My Chrome: ' + reason
     js("document.querySelector('#spawn-browser').click()")
     wait("document.querySelector('#spawn-browser-menu').matches(':popover-open')")
-    assert js("document.querySelector('#spawn-browser-menu button:last-child').disabled") is unavailable
+    personal = browser_choice('My Chrome')
+    assert js(f"{personal}.disabled") is unavailable
     if not unavailable:
-        js("document.querySelector('#spawn-browser-menu button:last-child').click()")
+        js(f"{personal}.click()")
         assert js("document.querySelector('#spawn-browser').dataset.browserMode") == 'personal'
     js("document.querySelector('#spawn-editor').requestSubmit()")
     assert js("document.querySelector('#spawn-notice').textContent") == 'My Chrome: ' + reason
 
 
-def test_switching_to_antigravity_hides_tools_and_clears_the_launch_selection(phone):
+@pytest.mark.parametrize('mixed_catalog', [False, True])
+def test_switching_to_antigravity_hides_tools_and_labels_effort_choices(phone, mixed_catalog):
     _, js, wait, state = phone
     catalog = local_catalog()
     catalog['browser_modes'] = {'hermes':['off','temporary','personal']}
+    base = 'gemini-4-neon'
+    models = [{'id':base + '-high'}, {'id':base + '-low', 'default':True}]
+    if mixed_catalog:
+        models.insert(0, {'id':base})
     catalog['providers'].append({
         'id':'gemini', 'label':'Antigravity', 'efforts':['low','high'],
         'capabilities':{'standalone':True, 'effort_required':True},
-        'models':[{'id':'gemini-fixture'}],
+        'models':models,
         'harnesses':[{'id':'antigravity', 'available':True, 'default':True}],
     })
     open_local_editor(phone, lambda: catalog)
-    js("""document.querySelector('#spawn-browser').click();
-        document.querySelectorAll('#spawn-browser-menu button')[1].click();
+    js(f"""document.querySelector('#spawn-browser').click();
+        {browser_choice('Temporary Chrome')}.click();
         document.querySelector('#spawn-model-chip').click();
         document.querySelector('#spawn-provider-tabs [aria-label=Antigravity]').click();""")
     assert js("document.querySelector('#spawn-tools').hidden")
     assert not js("document.querySelector('#spawn-browser-menu').matches(':popover-open')")
+    grouped = base + ' (per-effort)' if mixed_catalog else base
+    choices = [base, grouped] if mixed_catalog else [grouped]
+    labels = "[...document.querySelectorAll('#spawn-model-list .spawn-model-label')].map(node=>node.textContent)"
+    assert js(labels) == choices
+    assert js("[...document.querySelectorAll('#spawn-model-list .spawn-model-choice')].map(node=>node.title)") == choices
+    assert js("document.querySelector('#spawn-model-name').textContent") == grouped
+    js("""const agySearch=document.querySelector('#spawn-model-search');
+        const findAgy = query => { agySearch.value=query; agySearch.dispatchEvent(new Event('input')); };""")
+    js(f"findAgy({json.dumps(base)})")
+    assert js(labels) == choices
+    js("findAgy('neon-high')")
+    assert js(labels) == [grouped]
     js("""const effort=document.querySelector('#spawn-effort');
-        effort.value='low';effort.dispatchEvent(new Event('change'));
+        const slider=document.querySelector('#spawn-effort-range');
+        slider.value=[...effort.options].findIndex(option=>option.value==='low');
+        slider.dispatchEvent(new Event('input'));
         document.querySelector('#spawn-settings-close').click();
         document.querySelector('#spawn-editor').requestSubmit();""")
+    assert js("document.querySelector('#spawn-summary [aria-label^=Model]').textContent") == grouped + ' with Antigravity'
     assert not js("Boolean(document.querySelector('#spawn-summary [aria-label^=Browser],#spawn-summary [aria-label^=Computer]'))")
     state['spawn_receipt'] = {'state':'ready','name':'FixtureCurie'}
     js("document.querySelector('#spawn-confirm').click()")
     wait("document.querySelector('#spawn-notice').textContent.includes('is ready')")
     [posted] = [body for operation, body in state['calls'] if operation == 'spawn']
     assert posted['harness'] == 'antigravity' and posted['computer'] is False
+    selected = state['spawn_catalog']['models'][posted['model']]
+    assert selected['model'] == 'gemini-4-neon-high' and posted['effort'] == 'low'
     assert 'browser' not in posted and 'browser_mode' not in posted
 
 
@@ -279,8 +485,8 @@ def test_five_harnesses_offer_the_three_computer_use_modes(phone, provider, harn
             'Off','View','Control']
         js("([...document.querySelectorAll('#spawn-computer-menu button')].find(b=>b.textContent==="+json.dumps(label)+")).click()")
         assert js("document.querySelector('#spawn-computer').dataset.computerMode") == mode
-    js("""document.querySelector('#spawn-browser').click();
-        document.querySelectorAll('#spawn-browser-menu button')[1].click();
+    js(f"""document.querySelector('#spawn-browser').click();
+        {browser_choice('Temporary Chrome')}.click();
         const task=document.querySelector('#spawn-task');task.value='Review the workspace.';
         task.dispatchEvent(new Event('input'));document.querySelector('#spawn-editor').requestSubmit();""")
     assert js("document.querySelector('#spawn-summary').textContent.includes('View')")

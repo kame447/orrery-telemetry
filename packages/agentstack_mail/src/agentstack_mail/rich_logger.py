@@ -16,6 +16,7 @@ from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
+from io import StringIO
 from typing import Any, Optional
 
 from rich import box
@@ -217,7 +218,10 @@ def _create_result_display(ctx: ToolCallContext) -> Panel:
             padding=(0, 1),
         )
 
-    # Format result with enhanced styling
+    # Inbox responses can carry many large private message bodies. Avoid
+    # serializing the response or including any of those bodies in the log.
+    if ctx.tool_name in {"fetch_inbox", "fetch_inbox_product"}:
+        return Panel("Inbox response omitted", title="Result")
     result_str = _safe_json_format(ctx.result)
     return _create_syntax_panel(
         "📤 Result",
@@ -431,22 +435,12 @@ def _build_tool_call_end_panel(ctx: ToolCallContext) -> Panel:
 
 
 def _render_panel_to_text(panel: Panel) -> str:
-    """Render a Rich panel to plain text (no ANSI color codes).
-
-    The capture console writes to memory: a recording console still prints, and
-    the panel carries full tool results (message bodies), which must not reach
-    stderr when tool logging is off. The width matches the stderr console.
-    """
-    capture_console = Console(
-        file=io.StringIO(),
-        width=Console(stderr=True).width,
-        force_terminal=True,
-        record=True,
-        color_system=None,
-    )
+    """Render a Rich panel to plain text (no ANSI color codes)."""
+    capture = StringIO()
+    capture_console = Console(file=capture, force_terminal=True, color_system=None)
     capture_console.print(panel)
     capture_console.print()
-    return capture_console.export_text(clear=True)
+    return capture.getvalue()
 
 
 def log_tool_call_complete(

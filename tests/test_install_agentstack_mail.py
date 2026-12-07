@@ -359,6 +359,7 @@ def test_default_provisions_isolated_state_and_serves_health(tmp_path):
             "service_env": str(service_env_path),
             "state_root": str(destination_state.resolve()),
             "mcp_url": mail_url,
+            "installed_capabilities": {"instance_origin_key_v1": False},
         }
         assert deployment_path.stat().st_mode & 0o777 == 0o600
 
@@ -371,11 +372,22 @@ def test_default_provisions_isolated_state_and_serves_health(tmp_path):
             "mcp_url": mail_url,
             "mail_env": str(service_env_path),
             "http_bearer_mode": "disabled",
+            # A fresh installation starts in instance scope.
+            "scope_mode": "instance",
+            "canonical_project_key": env["AGENTSTACK_PROJECT_KEY"],
+            "legacy_project_keys": [],
+            "expected_server_instance_id": health["server_instance_id"],
         }
         assert connection_profile_path.stat().st_mode & 0o777 == 0o600
 
-        pinned_instance = "11111111-2222-4333-8444-555555555555"
-        connection_profile["expected_server_instance_id"] = pinned_instance
+        retained_scope = {
+            "scope_mode": "instance",
+            "expected_server_instance_id": health["server_instance_id"],
+            "canonical_project_key": env["AGENTSTACK_PROJECT_KEY"],
+            "legacy_project_keys": [],
+            "legacy_deliverable_roots": [str(home / "deliverables")],
+        }
+        connection_profile.update(retained_scope)
         connection_profile_path.write_text(
             json.dumps(connection_profile) + "\n", encoding="utf-8"
         )
@@ -390,12 +402,31 @@ def test_default_provisions_isolated_state_and_serves_health(tmp_path):
             timeout=180,
         )
         assert reinstalled.returncode == 0, reinstalled.stdout + reinstalled.stderr
-        assert (
-            json.loads(connection_profile_path.read_text(encoding="utf-8"))[
-                "expected_server_instance_id"
-            ]
-            == pinned_instance
+        refreshed = json.loads(connection_profile_path.read_text(encoding="utf-8"))
+        assert {key: refreshed[key] for key in retained_scope} == retained_scope
+
+        # A profile that disagrees with the database must be refused before
+        # the installer rewrites it, and the existing profile must survive.
+        mismatched = dict(refreshed)
+        mismatched["expected_server_instance_id"] = (
+            "11111111-2222-4333-8444-555555555555")
+        connection_profile_path.write_text(
+            json.dumps(mismatched) + "\n", encoding="utf-8"
         )
+        connection_profile_path.chmod(0o600)
+        refused = subprocess.run(
+            ["/bin/bash", str(INSTALLER), "--assume-yes"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=180,
+        )
+        assert refused.returncode != 0
+        assert "FRESH_SCOPE_VERIFICATION_FAILED" in refused.stderr
+        assert json.loads(connection_profile_path.read_text(encoding="utf-8"))[
+            "expected_server_instance_id"] == mismatched["expected_server_instance_id"]
 
         manifest = json.loads(
             (home / ".agentstack" / "install-state.json").read_text(
@@ -606,8 +637,22 @@ def test_default_installer_owns_serves_updates_and_removes_gemini(tmp_path):
     fake_bin.mkdir()
     # Use the host's platform logic without talking to its service manager
     # or tmux server. Dashboard and Mail use only this test's free ports.
-    for command in ("launchctl", "systemctl", "tmux"):
+    for command in ("systemctl", "tmux"):
         _write_command(fake_bin, command, "#!/bin/sh\nexit 1\n")
+    _write_command(
+        fake_bin, "launchctl",
+        r"""#!/bin/sh
+case "$1:$2" in
+  print:gui/*/*.agentdashboard)
+    service=${2#gui/}
+    printf 'Could not find service "%s" in domain for user gui: %s\n' \
+      "${service#*/}" "${service%%/*}" >&2
+    exit 113
+    ;;
+esac
+exit 1
+""",
+    )
     env = _base_env(tmp_path, home, fake_bin)
     mail_port, dashboard_port = _free_port(), _free_port()
     assert mail_port != dashboard_port
@@ -1078,6 +1123,13 @@ def test_bundled_watcher_reads_agentstack_per_message_signal(tmp_path):
 printf '%s\n' "$*" >> "$FAKE_TMUX_LOG"
 buffer="$FAKE_TMUX_LOG.buffer"
 draft="$FAKE_TMUX_LOG.draft"
+if [[ "$1" == if-shell ]]; then
+  [[ "$2" == -F && "$3" == -t && "$4" == %1 &&
+     "$5" == '#{==:#{pid}|#{session_id}|#{session_name}|#{session_created}|#{pane_id}|#{pane_pid},300|$1|BreezyMaxwell|1700000000|%1|400}' ]] || exit 1
+  read -r -a effect <<< "$6"
+  set -- "${effect[@]}"
+  printf '%s\n' "$*" >> "$FAKE_TMUX_LOG"
+fi
 case "$1" in
   list-sessions) cat "$FAKE_TMUX_SESSION_FILE"; printf '\n'; exit 0 ;;
   has-session) exit 0 ;;

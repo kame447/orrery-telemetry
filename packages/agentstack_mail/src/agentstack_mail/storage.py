@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -33,13 +34,14 @@ import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Iterable, Sequence, TypeVar, cast
 
+import anyio
 from filelock import FileLock, SoftFileLock, Timeout
-from git import Actor, Repo
+from git import Actor, Commit, Repo
 from git.index.fun import run_commit_hook
 from git.exc import GitCommandError
 from git.objects.tree import Tree
@@ -55,6 +57,9 @@ _ARCHIVE_GC_INTERVAL_SECONDS = 24 * 60 * 60
 _ARCHIVE_GC_MARKER_NAME = "agentstack-gc-auto.last"
 _ARCHIVE_GC_LOCK_NAME = "agentstack-gc-auto.guard"
 _GITPYTHON_INDEX_OPERATION_LOCK = threading.Lock()
+_BATCH_COMMIT_SUBJECT = re.compile(r"batch: ([0-9]+) commits")
+_BATCH_PATHS_PREFIX = "Archive-Paths: "
+_BATCH_MESSAGE_INDENT = "    "
 
 
 def _windows_extended_path(path: Path) -> Path:
@@ -98,15 +103,50 @@ def _windows_git_path(path: Path) -> Path:
 # Commit Queue - Batches multiple commits to reduce lock contention
 # =============================================================================
 
-@dataclass
+async def _wait_for_cleanup(task: asyncio.Task[Any]) -> Any:
+    """Preserve cancellation after the operation is safe to leave."""
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
+class _CommitQueueUnavailable(RuntimeError):
+    pass
+
+
+@dataclass(slots=True)
 class _CommitRequest:
     """A pending commit request in the queue."""
     repo_root: Path
     settings: Settings
     message: str
     rel_paths: list[str]
-    future: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
-    created_at: float = field(default_factory=time.monotonic)
+    future: asyncio.Future[None] | None = None
+    finished: bool = False
+
+    def finish(self, error: Exception | None = None) -> None:
+        if self.finished:
+            return
+        self.finished = True
+        if self.future is None:
+            if error is not None:
+                _logger.error("commit_async.failed", extra={"error": str(error)})
+        else:
+            if error is None:
+                self.future.set_result(None)
+            else:
+                self.future.set_exception(error)
 
 
 class _CommitQueue:
@@ -118,10 +158,9 @@ class _CommitQueue:
     high concurrency.
 
     Design:
-    - Commits are queued with asyncio.Future for result notification
-    - A background task processes the queue periodically or when full
-    - Non-conflicting commits (different file paths) are batched together
-    - Conflicting commits are processed sequentially
+    - One background task drains queued and overflow requests in FIFO order
+    - Consecutive requests with distinct paths can share a Git commit
+    - Only callers waiting for a commit need a Future
 
     Usage:
         queue = _CommitQueue()
@@ -137,17 +176,23 @@ class _CommitQueue:
         max_queue_size: int = 100,
     ) -> None:
         self._queue: asyncio.Queue[_CommitRequest] = asyncio.Queue(maxsize=max_queue_size)
-        # The same worker also handles overflow in FIFO order. The archive
-        # bytes are already on disk, so only commit requests wait here.
+        # Keep the on-disk audit writes off the Git latency path. Overflow
+        # stores the commit metadata until the worker can drain a bounded batch.
         self._overflow: deque[_CommitRequest] = deque()
         self._accepting = False
         self._max_batch_size = max_batch_size
         self._max_wait_ms = max_wait_ms
         self._task: asyncio.Task[None] | None = None
+        self._stop_task: asyncio.Task[None] | None = None
         self._stopped = False
         self._enqueued = 0
         self._batched = 0
         self._commits = 0
+        self._pending = 0
+        self._peak_pending = 0
+        self._coalesced_count = 0
+        self._retry_count = 0
+        self._workers_started = 0
         self._batch_sizes: list[int] = []  # Rolling window of last 100 batch sizes
 
     @property
@@ -162,6 +207,10 @@ class _CommitQueue:
             "avg_batch_size": round(avg_batch, 2),
             "queue_size": self._queue.qsize(),
             "overflow_size": len(self._overflow),
+            "peak_pending": self._peak_pending,
+            "coalesced_count": self._coalesced_count,
+            "retry_count": self._retry_count,
+            "workers_started": self._workers_started,
             "running": self._task is not None and not self._task.done(),
         }
 
@@ -171,16 +220,27 @@ class _CommitQueue:
             return
         self._stopped = False
         self._accepting = True
+        self._stop_task = None
         self._task = asyncio.create_task(self._process_loop())
+        self._workers_started += 1
+
+    async def flush(self) -> None:
+        """Wait for the worker to finish queued, in-flight, and overflow work."""
+        await self._queue.join()
 
     async def stop(self, timeout_seconds: float = 5.0) -> None:
         """Stop the queue processor, draining pending commits."""
-        if self._task is None:
-            return
-        self._accepting = False
+        if self._stop_task is None:
+            if self._task is None:
+                return
+            self._accepting = False
+            self._stop_task = asyncio.create_task(self._stop_worker(self._task, timeout_seconds))
+        await _wait_for_cleanup(self._stop_task)
+
+    async def _stop_worker(self, worker: asyncio.Task[None], timeout_seconds: float) -> None:
         try:
             async with asyncio.timeout(timeout_seconds):
-                await self._queue.join()
+                await self.flush()
         except TimeoutError:
             _logger.warning(
                 "commit_queue.drain_timeout",
@@ -188,19 +248,21 @@ class _CommitQueue:
             )
         finally:
             self._stopped = True
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
-            # A timed-out drain must not leave admitted synchronous callers
-            # waiting on futures that the cancelled worker can never resolve.
-            while not self._queue.empty():
-                request = self._queue.get_nowait()
-                request.future.set_exception(RuntimeError("archive commit queue stopped before commit"))
-                self._queue.task_done()
-            while self._overflow:
-                request = self._overflow.popleft()
-                request.future.set_exception(RuntimeError("archive commit queue stopped before commit"))
+            worker.cancel()
+            try:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+            finally:
+                self._task = None
+                # Resolve every request whose commit did not start.
+                while not self._queue.empty():
+                    request = self._queue.get_nowait()
+                    request.finish(RuntimeError("archive commit queue stopped before commit"))
+                    self._queue.task_done()
+                while self._overflow:
+                    request = self._overflow.popleft()
+                    request.finish(RuntimeError("archive commit queue stopped before commit"))
+                self._pending = 0
 
     async def enqueue(
         self,
@@ -230,31 +292,37 @@ class _CommitQueue:
             return
 
         if not self._accepting or self._task is None or self._task.done():
-            raise RuntimeError("archive commit queue is not accepting requests")
+            raise _CommitQueueUnavailable("archive commit queue is not accepting requests")
 
+        future = asyncio.get_running_loop().create_future() if wait else None
         request = _CommitRequest(
             repo_root=repo_root,
             settings=settings,
             message=message,
             rel_paths=list(rel_paths),
+            future=future,
         )
         if self._overflow or self._queue.full():
             self._overflow.append(request)
         else:
             self._queue.put_nowait(request)
         self._enqueued += 1
+        self._pending += 1
+        self._peak_pending = max(self._peak_pending, self._pending)
 
-        if wait:
+        if future is not None:
             # Wait for the commit to complete
             try:
-                await asyncio.shield(request.future)
+                await asyncio.shield(future)
             except asyncio.CancelledError:
                 # A cancelled caller does not cancel the pending audit write.
-                request.future.add_done_callback(_log_unawaited_commit_result)
+                future.add_done_callback(_log_unawaited_commit_result)
                 raise
-        else:
-            # Consume the future so failures are logged, not "never retrieved"
-            request.future.add_done_callback(_log_unawaited_commit_result)
+
+    def _refill_queue(self) -> None:
+        # Refill before yielding so Queue.join() also covers overflow.
+        while self._overflow and not self._queue.full():
+            self._queue.put_nowait(self._overflow.popleft())
 
     def _refill_queue(self) -> None:
         # Refill before yielding so Queue.join() also covers overflow.
@@ -290,95 +358,81 @@ class _CommitQueue:
 
             except asyncio.CancelledError:
                 for request in batch:
-                    if not request.future.done():
-                        request.future.set_exception(RuntimeError("archive commit interrupted during shutdown"))
+                    request.finish(RuntimeError("archive commit interrupted during shutdown"))
                 raise
             except Exception as e:
                 for request in batch:
-                    if not request.future.done():
-                        request.future.set_exception(e)
+                    request.finish(e)
                 _logger.exception("commit_queue.error", extra={"error": str(e)})
                 await asyncio.sleep(0.1)  # Back off on errors
             finally:
+                self._pending -= len(batch)
                 for _request in batch:
                     self._queue.task_done()
 
     async def _process_batch(self, batch: list[_CommitRequest]) -> None:
-        """Process a batch of commit requests.
-
-        Attempts to merge non-conflicting commits into a single git operation.
-        Falls back to sequential commits for conflicts.
-        """
-        if not batch:
-            return
-
+        """Drain in FIFO order using small, non-conflicting Git commits."""
         self._batched += len(batch)
-
-        # Group by repo root (commits to same repo can potentially be batched)
-        by_repo: dict[str, list[_CommitRequest]] = {}
+        group: list[_CommitRequest] = []
+        paths: set[str] = set()
         for req in batch:
-            key = str(req.repo_root)
-            by_repo.setdefault(key, []).append(req)
+            if group and (
+                len(group) == 5
+                or req.repo_root != group[0].repo_root
+                or req.settings is not group[0].settings
+                or not paths.isdisjoint(req.rel_paths)
+            ):
+                await self._commit_group(group)
+                group = []
+                paths.clear()
+            group.append(req)
+            paths.update(req.rel_paths)
+        if group:
+            await self._commit_group(group)
 
-        for _repo_path, requests in by_repo.items():
-            if len(requests) == 1:
-                # Single request - just commit it directly
-                req = requests[0]
-                try:
-                    await _commit_direct(req.repo_root, req.settings, req.message, req.rel_paths)
-                    req.future.set_result(None)
-                    self._commits += 1
-                except Exception as e:
-                    req.future.set_exception(e)
-            else:
-                # Multiple requests to same repo - try to batch if no path conflicts
-                all_paths: set[str] = set()
-                can_batch = True
+    async def _commit_group(self, requests: list[_CommitRequest]) -> None:
+        first = requests[0]
+        size = len(requests)
+        message = first.message
+        rel_paths = first.rel_paths
+        if size > 1:
+            entries = []
+            for req in requests:
+                paths_header = _BATCH_PATHS_PREFIX + json.dumps(req.rel_paths)
+                entry_lines = req.message.rstrip("\n").split("\n")
+                body = "\n".join(_BATCH_MESSAGE_INDENT + line for line in entry_lines)
+                entries.append(f"{paths_header}\n{body}")
+            message = f"batch: {size} commits\n\n" + "\n\n".join(entries)
+            rel_paths = [path for req in requests for path in req.rel_paths]
+
+        try:
+            try:
+                await _commit_direct(first.repo_root, first.settings, message, rel_paths)
+            except (GitIndexLockError, OSError) as exc:
+                if not isinstance(exc, (GitIndexLockError, TimeoutError)) and not _is_git_index_lock_error(exc):
+                    raise
+                # Keep this group ahead of later requests if a lock outlasts
+                # the lower-level retry. Limit the extra attempt to lock errors.
+                self._retry_count += 1
+                await asyncio.sleep(0.1)
+                await _commit_direct(first.repo_root, first.settings, message, rel_paths)
+        except Exception as exc:
+            if size > 1 and _is_missing_archive_path(exc, rel_paths):
+                # A missing audit file must not strand its batch neighbors.
                 for req in requests:
-                    path_set = set(req.rel_paths)
-                    if all_paths & path_set:  # Overlap detected
-                        can_batch = False
-                        break
-                    all_paths.update(path_set)
-
-                if can_batch and len(requests) <= 5:  # Only batch small groups
-                    # Merge into single commit
-                    merged_paths: list[str] = []
-                    merged_messages: list[str] = []
-                    for req in requests:
-                        merged_paths.extend(req.rel_paths)
-                        merged_messages.append(req.message.split("\n")[0])  # First line only
-
-                    combined_message = f"batch: {len(requests)} commits\n\n" + "\n".join(
-                        f"- {msg}" for msg in merged_messages
-                    )
-
-                    try:
-                        await _commit_direct(
-                            requests[0].repo_root,
-                            requests[0].settings,
-                            combined_message,
-                            merged_paths,
-                        )
-                        for req in requests:
-                            req.future.set_result(None)
-                        self._commits += 1
-                        # Record batch size
-                        self._batch_sizes.append(len(requests))
-                        if len(self._batch_sizes) > 100:
-                            self._batch_sizes.pop(0)
-                    except Exception as e:
-                        for req in requests:
-                            req.future.set_exception(e)
-                else:
-                    # Process sequentially (conflicts or large batch)
-                    for req in requests:
-                        try:
-                            await _commit_direct(req.repo_root, req.settings, req.message, req.rel_paths)
-                            req.future.set_result(None)
-                            self._commits += 1
-                        except Exception as e:
-                            req.future.set_exception(e)
+                    await self._commit_group([req])
+            else:
+                for req in requests:
+                    req.finish(exc)
+        else:
+            for req in requests:
+                req.finish()
+            self._commits += 1
+            if size > 1:
+                self._coalesced_count += size - 1
+                self._batch_sizes.append(size)
+                if len(self._batch_sizes) > 100:
+                    self._batch_sizes.pop(0)
 
 
 # Global commit queue instance (lazily initialized)
@@ -438,11 +492,13 @@ async def shutdown_commit_queue(timeout_seconds: float = 5.0) -> None:
 
     global _COMMIT_QUEUE, _COMMIT_QUEUE_LOCK
     queue = _COMMIT_QUEUE
-    if queue is not None:
-        await queue.stop(timeout_seconds=timeout_seconds)
+    try:
+        if queue is not None:
+            await queue.stop(timeout_seconds=timeout_seconds)
+    finally:
         if _COMMIT_QUEUE is queue:
             _COMMIT_QUEUE = None
-    _COMMIT_QUEUE_LOCK = None
+            _COMMIT_QUEUE_LOCK = None
 
     tasks = list(_BACKGROUND_COMMIT_TASKS)
     if not tasks:
@@ -820,6 +876,16 @@ class AsyncFileLock:
         self._process_lock: asyncio.Lock | None = None
         self._process_lock_held = False
 
+    async def _acquire(self, *args: float) -> None:
+        def acquire_and_record() -> None:
+            self._lock.acquire(*args)
+            self._held = True
+            self._write_metadata()
+
+        # The executor can take ownership even after its caller is cancelled.
+        # Wait for that result so the cancellation path can release the lock.
+        await _wait_for_cleanup(asyncio.create_task(_to_thread(acquire_and_record)))
+
     async def __aenter__(self) -> None:
         """Acquire the file lock with adaptive retry and stale lock detection.
 
@@ -873,11 +939,9 @@ class AsyncFileLock:
 
                 try:
                     if self._timeout <= 0:
-                        await _to_thread(self._lock.acquire)
+                        await self._acquire()
                     else:
-                        await _to_thread(self._lock.acquire, per_attempt_timeout)
-                    self._held = True
-                    await _to_thread(self._write_metadata)
+                        await self._acquire(per_attempt_timeout)
 
                     # Log successful acquisition if it took retries
                     if attempt > 0:
@@ -902,9 +966,7 @@ class AsyncFileLock:
                         if cleaned:
                             # Stale lock was cleaned - try once more with short timeout
                             try:
-                                await _to_thread(self._lock.acquire, 1.0)
-                                self._held = True
-                                await _to_thread(self._write_metadata)
+                                await self._acquire(1.0)
                                 _logger.info(
                                     "file_lock.acquired_after_stale_cleanup",
                                     extra={"path": str(self._path)},
@@ -1957,6 +2019,20 @@ class GitIndexLockError(Exception):
         self.attempts = attempts
 
 
+def _is_missing_archive_path(error: Exception, rel_paths: Sequence[str]) -> bool:
+    if isinstance(error, FileNotFoundError):
+        return True
+    # Windows stages with native git add. GitPython requests C-locale output;
+    # only its missing pathspec diagnostic warrants splitting the batch.
+    return (
+        sys.platform == "win32"
+        and isinstance(error, GitCommandError)
+        and error.status == 128
+        and error.command[1:3] == ["add", "--"]
+        and any(f"fatal: pathspec '{path}' did not match any files" in error.stderr for path in rel_paths)
+    )
+
+
 def _native_archive_git(repo: Repo, command: str, *args: str, **kwargs: Any) -> Any:
     """Use the selected Git binary, preserving the existing index-lock retry."""
     try:
@@ -2146,13 +2222,8 @@ async def _commit_direct(
             for attempt in range(max(2, max_index_lock_retries + 2)):
                 try:
                     commit_task = asyncio.create_task(_to_thread(_perform_commit, attempt_repo))
-                    try:
-                        await asyncio.shield(commit_task)
-                    except asyncio.CancelledError:
-                        # Cancelling to_thread does not stop its native Git work.
-                        # Keep the archive lock and Repo alive until it finishes.
-                        await asyncio.gather(commit_task, return_exceptions=True)
-                        raise
+                    # Native Git keeps running after the awaiting task is cancelled.
+                    await _wait_for_cleanup(commit_task)
                     break
                 except OSError as exc:
                     # Handle EMFILE (too many open files)
@@ -2272,7 +2343,14 @@ async def _commit(
     if use_queue:
         # Use commit queue for batching under high load
         queue = await _get_commit_queue()
-        await queue.enqueue(repo_root, settings, message, rel_paths, wait=wait)
+        try:
+            await queue.enqueue(repo_root, settings, message, rel_paths, wait=wait)
+        except _CommitQueueUnavailable:
+            if wait:
+                raise
+            # Audit files already exist. Let startup repair them without
+            # making a completed asynchronous archive write look like a failure.
+            _logger.warning("commit_async.deferred_until_startup")
     elif wait:
         # Direct commit without queue
         await _commit_direct(repo_root, settings, message, rel_paths)
@@ -2948,6 +3026,104 @@ async def get_file_content(
     return result
 
 
+def _archive_message_subjects(commit: Commit, paths: Iterable[str], messages_path: str) -> list[str]:
+    """Read mail metadata from the canonical files in the selected Git commit."""
+    subjects = []
+    prefix = messages_path + "/"
+    for path in paths:
+        relative = path.removeprefix(prefix)
+        if relative == path or not re.fullmatch(r"[0-9]+/[0-9]{2}/[^/]+\.md", relative):
+            continue
+        try:
+            blob = commit.tree / path
+            if blob.type != "blob":
+                continue
+            content = blob.data_stream.read()
+            start = content.find(b"\n") + 1
+            marker = content[:start]
+            if marker not in (b"---json\n", b"---json\r\n"):
+                continue
+            separator = b"\r\n---\r\n" if marker.endswith(b"\r\n") else b"\n---\n"
+            end = content.find(separator, start)
+            if end == -1:
+                continue
+            metadata = json.loads(content[start:end])
+        except (KeyError, OSError, ValueError, RecursionError):
+            continue
+
+        if not isinstance(metadata, dict):
+            continue
+        sender = metadata.get("from")
+        subject = metadata.get("subject")
+        if not isinstance(sender, str) or not sender or not isinstance(subject, str):
+            continue
+        recipients = []
+        for key in ("to", "cc", "bcc"):
+            addresses = metadata.get(key)
+            if isinstance(addresses, list):
+                recipients.extend(address for address in addresses if isinstance(address, str))
+        subjects.append(f"mail: {sender} -> {', '.join(recipients)} | {subject}")
+    return subjects
+
+
+def _archive_batch_entries(body: str) -> list[tuple[str, list[str]]]:
+    lines = body.split("\n")
+    entries: list[tuple[str, list[str]]] = []
+    for line, entry in zip(lines, lines[1:]):
+        if not (line.startswith(_BATCH_PATHS_PREFIX) and entry.startswith(_BATCH_MESSAGE_INDENT)):
+            continue
+        try:
+            paths = json.loads(line[len(_BATCH_PATHS_PREFIX):])
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(paths, list) and all(isinstance(path, str) for path in paths):
+            entries.append((entry[len(_BATCH_MESSAGE_INDENT):], paths))
+    return entries
+
+
+def _archive_history_subjects(commit: Commit, project_path: str, *, messages_only: bool = False) -> list[str]:
+    """Project original subjects, including messages stored with rendered panels."""
+    subject, _, body = _ensure_str(commit.message).partition("\n")
+    batch = _BATCH_COMMIT_SUBJECT.fullmatch(subject)
+    entries: Sequence[tuple[str, Sequence[str] | None]] = [(subject, None)]
+    if batch is not None:
+        recorded = _archive_batch_entries(body)
+        if str(len(recorded)) == batch[1]:
+            entries = recorded
+
+    messages_path = project_path + "/messages"
+    path_spec = messages_path if messages_only else project_path
+    prefix = path_spec + "/"
+    subjects = []
+    for entry, paths in entries:
+        if paths is not None and not any(path == path_spec or path.startswith(prefix) for path in paths):
+            continue
+        if entry.startswith(("mail: ", "file_reservation: ", "chore: ", "agent: ")):
+            subjects.append(entry)
+            continue
+        # Rich panels can wrap or truncate fields. The Git snapshot has the
+        # complete metadata, even for older commits without per-entry paths.
+        if paths is None:
+            try:
+                paths = commit.repo.git.diff_tree(
+                    "--root", "--no-commit-id", "--name-only", "--diff-filter=A", "-r", "-z",
+                    commit.hexsha, "--", messages_path,
+                ).split("\0")
+            except GitCommandError:
+                paths = []
+        subjects.extend(_archive_message_subjects(commit, paths, messages_path) or [entry])
+    return subjects
+
+
+def _parse_mail_subject(subject: str) -> tuple[str | None, list[str]]:
+    if subject.startswith("mail: "):
+        participants = subject[len("mail: "):].partition(" | ")[0]
+        sender, arrow, recipients = participants.partition(" -> ")
+        if arrow:
+            return sender.strip(), [recipient.strip() for recipient in recipients.split(",")]
+    return None, []
+
+
 async def get_agent_communication_graph(
     repo: Repo,
     project_slug: str,
@@ -2965,32 +3141,18 @@ async def get_agent_communication_graph(
         Dict with keys: nodes (list of agent dicts), edges (list of connection dicts)
     """
     def _analyze_graph() -> dict[str, Any]:
-        path_spec = f"projects/{project_slug}/messages"
+        project_path = f"projects/{project_slug}"
+        path_spec = project_path + "/messages"
 
         # Track agent message counts and connections
         agent_stats: dict[str, dict[str, int]] = {}
         connections: dict[tuple[str, str], int] = {}
 
         for commit in repo.iter_commits(paths=[path_spec], max_count=limit):
-            # Parse commit message to extract sender and recipients
-            # Format: "mail: Sender -> Recipient1, Recipient2 | Subject"
-            message_str = _ensure_str(commit.message)
-            subject = message_str.split("\n")[0]
-
-            if not subject.startswith("mail: "):
-                continue
-
-            # Extract sender and recipients
-            try:
-                rest = subject[len("mail: "):]
-                sender_part, _ = rest.split(" | ", 1) if " | " in rest else (rest, "")
-
-                if " -> " not in sender_part:
+            for subject in _archive_history_subjects(commit, project_path, messages_only=True):
+                sender, recipients = _parse_mail_subject(subject)
+                if sender is None:
                     continue
-
-                sender, recipients_str = sender_part.split(" -> ", 1)
-                sender = str(sender).strip()
-                recipients = [r.strip() for r in recipients_str.split(",")]
 
                 # Update sender stats
                 if sender not in agent_stats:
@@ -3002,7 +3164,6 @@ async def get_agent_communication_graph(
                     if not recipient:
                         continue
 
-                    recipient = str(recipient)
                     if recipient not in agent_stats:
                         agent_stats[recipient] = {"sent": 0, "received": 0}
                     agent_stats[recipient]["received"] = agent_stats[recipient].get("received", 0) + 1
@@ -3010,10 +3171,6 @@ async def get_agent_communication_graph(
                     # Track connection
                     conn_key: tuple[str, str] = (sender, recipient)
                     connections[conn_key] = int(connections.get(conn_key, 0)) + 1
-
-            except Exception:
-                # Skip malformed commit messages
-                continue
 
         # Build nodes list
         nodes = []
@@ -3056,7 +3213,7 @@ async def get_timeline_commits(
     Args:
         repo: GitPython Repo object
         project_slug: Project slug to analyze
-        limit: Maximum number of commits
+        limit: Maximum number of timeline entries
 
     Returns:
         List of commit dicts with timeline-specific metadata
@@ -3066,45 +3223,35 @@ async def get_timeline_commits(
 
         timeline = []
         for commit in repo.iter_commits(paths=[path_spec], max_count=limit):
-            message_str = _ensure_str(commit.message)
-            subject = message_str.split("\n")[0]
             commit_time = datetime.fromtimestamp(commit.authored_date, tz=timezone.utc)
+            for subject in reversed(_archive_history_subjects(commit, path_spec)):
+                commit_type = "other"
+                if subject.startswith("mail: "):
+                    commit_type = "message"
+                elif subject.startswith("file_reservation: "):
+                    commit_type = "file_reservation"
+                elif subject.startswith("chore: "):
+                    commit_type = "chore"
 
-            # Classify commit type
-            commit_type = "other"
-            sender = None
-            recipients = []
-
-            if subject.startswith("mail: "):
-                commit_type = "message"
-                # Parse sender and recipients
-                try:
-                    rest = subject[len("mail: "):]
-                    sender_part, _ = rest.split(" | ", 1) if " | " in rest else (rest, "")
-                    if " -> " in sender_part:
-                        sender, recipients_str = sender_part.split(" -> ", 1)
-                        sender = sender.strip()
-                        recipients = [r.strip() for r in recipients_str.split(",")]
-                except Exception:
-                    pass
-            elif subject.startswith("file_reservation: "):
-                commit_type = "file_reservation"
-            elif subject.startswith("chore: "):
-                commit_type = "chore"
-
-            timeline.append({
-                "sha": commit.hexsha,
-                "short_sha": commit.hexsha[:8],
-                "date": commit_time.isoformat(),
-                "timestamp": commit.authored_date,
-                "subject": subject,
-                "type": commit_type,
-                "sender": sender,
-                "recipients": recipients,
-                "author": commit.author.name,
-            })
+                sender, recipients = _parse_mail_subject(subject)
+                timeline.append({
+                    "sha": commit.hexsha,
+                    "short_sha": commit.hexsha[:8],
+                    "date": commit_time.isoformat(),
+                    "timestamp": commit.authored_date,
+                    "subject": subject,
+                    "type": commit_type,
+                    "sender": sender,
+                    "recipients": recipients,
+                    "author": commit.author.name,
+                })
+            if limit > 0 and len(timeline) >= limit:
+                timeline = timeline[:limit]
+                break
 
         # Sort by timestamp (oldest first for timeline)
+        timeline.reverse()
+
         def _get_timestamp(x: dict[str, Any]) -> int:
             ts = x.get("timestamp", 0)
             return int(ts) if isinstance(ts, (int, float)) else 0
@@ -3327,6 +3474,316 @@ async def get_historical_inbox_snapshot(
 # (Prior behavior used (project_slug, agent_name) which dropped 47% of inject events
 #  in 3-parallel-send bursts to the same recipient during the 2026-05-21 werewolf demo.)
 _SIGNAL_DEBOUNCE: dict[tuple[str, str, Any], float] = {}
+_SIGNAL_WRITE_WARNING_LIMIT = 256
+_SIGNAL_WRITE_WARNED: set[tuple[type[Exception], int | None, Path, Path]] = set()
+_SIGNAL_WRITE_WARNING_LOCK = threading.Lock()
+
+
+def _signal_component(value: Any, what: str) -> str:
+    """Return one safe path component for the signal tree.
+
+    Signal names come from project slugs, agent names and message ids.  A
+    separator or a dot component would escape the intended directory, and an
+    empty name would address its parent, so those are refused rather than
+    silently normalised.
+    """
+
+    text = str(value)
+    if not text or text in {".", ".."} or "/" in text or "\\" in text or "\x00" in text:
+        raise ValueError(f"unsafe {what} for a notification signal: {text!r}")
+    return text
+
+
+def _signal_dir_fd_supported() -> bool:
+    return (
+        os.name != "nt"
+        and os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and hasattr(os, "O_DIRECTORY")
+    )
+
+
+_SIGNAL_SYSTEM_SYMLINKS = {
+    "/tmp",
+    "/var",
+    "/etc",
+    "/home",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/opt",
+}
+
+
+def _verify_signal_ancestors(path: Path) -> None:
+    """Reject a write path whose ancestors are replaceable or redirected.
+
+    A directory owned by someone else, or writable by group/other without the
+    sticky bit, lets another account swap a component between the check and the
+    write.  A symlink below a user-controlled directory is refused outright;
+    the few system symlinks macOS uses (``/tmp`` and friends) are followed only
+    because they are root-owned, sticky or read-only anchors.
+    """
+
+    current = Path(path.anchor or "/")
+    for part in path.parts[1:]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            raise
+        if stat.S_ISLNK(info.st_mode):
+            if str(current) not in _SIGNAL_SYSTEM_SYMLINKS:
+                raise OSError(errno.ELOOP, "signal path contains a symlink", str(current))
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(errno.ENOTDIR, "signal path ancestor is not a directory", str(current))
+        if info.st_uid not in (0, os.getuid()):
+            raise OSError(errno.EPERM, "signal path ancestor is owned by another user", str(current))
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            raise OSError(errno.EPERM, "signal path ancestor is writable by others", str(current))
+
+
+def _ensure_signal_parent_dir(parent: Path) -> int:
+    """Create missing parent components one at a time and return the deepest fd.
+
+    ``Path.mkdir(parents=True, mode=0o700)`` applies the mode to the final
+    component only; under ``umask 0002`` the intermediate directories become
+    0775 and a second attempt fails the ownership/mode check.  Walk from the
+    deepest verified directory and create each missing component relative to
+    its parent, then fchmod the child before advancing.
+    """
+
+    parent = Path(os.path.abspath(os.fspath(parent)))
+    missing: list[str] = []
+    probe = parent
+    while True:
+        try:
+            probe.lstat()
+            break
+        except FileNotFoundError:
+            if probe == probe.parent:
+                raise OSError(errno.ENOENT, "no existing signal parent directory", str(parent))
+            missing.append(probe.name)
+            probe = probe.parent
+    _verify_signal_ancestors(probe)
+    # An allowed OS alias can be an ancestor of the deepest existing
+    # directory, not only the leaf.  Always verify the physical path too.
+    physical = probe.resolve(strict=True)
+    _verify_signal_ancestors(physical)
+    descriptor = _open_signal_parent_dir(probe)
+    try:
+        for name in reversed(missing):
+            created = False
+            try:
+                os.mkdir(name, 0o700, dir_fd=descriptor)
+                created = True
+            except FileExistsError:
+                pass
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            child = os.open(name, flags, dir_fd=descriptor)
+            try:
+                info = os.fstat(child)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                    raise OSError(errno.EPERM, "signal parent is not owned by this user", name)
+                if info.st_mode & 0o022:
+                    raise OSError(errno.EPERM, "signal parent is writable by others", name)
+                if created:
+                    os.fchmod(child, 0o700)
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _open_signal_parent_dir(parent: Path) -> int:
+    target = parent
+    try:
+        info = parent.lstat()
+    except OSError:
+        raise
+    if stat.S_ISLNK(info.st_mode):
+        # macOS ships /tmp as a symlink to /private/tmp. The alias itself is an
+        # allowed, root-owned anchor; resolve exactly that anchor to its real
+        # directory before O_NOFOLLOW would reject it. Every deeper component
+        # is still created and opened relative to this fd with O_NOFOLLOW.
+        if str(parent) not in _SIGNAL_SYSTEM_SYMLINKS:
+            raise OSError(errno.ELOOP, "signal parent is a symlink", str(parent))
+        target = parent.resolve(strict=True)
+        # The logical path was checked by _verify_signal_ancestors, but the
+        # real side has its own ancestry (for example /private/tmp).  Verify
+        # that too before creating anything under the fd.
+        _verify_signal_ancestors(target)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(target, flags)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()):
+            raise OSError(errno.EPERM, "signal parent is not a directory owned by this user", str(target))
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            raise OSError(errno.EPERM, "signal parent is writable by others", str(target))
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _signal_open_child_dir(parent_fd: int, name: str) -> int:
+    """Open a child directory relative to *parent_fd*, creating it 0700 if new.
+
+    ``O_NOFOLLOW`` is essential: a symlink planted at ``projects`` or at an
+    agent directory must not redirect signal writes outside the state tree.
+    An existing directory is accepted only when it is a real directory owned by
+    this user; it is never chmod'ed, because a writer does not get to change
+    permissions it did not create.
+    """
+
+    created = False
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+        created = True
+    except FileExistsError:
+        pass
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    child = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        info = os.fstat(child)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError(errno.EPERM, "signal directory is not owned by this user", name)
+        if info.st_mode & 0o022:
+            raise OSError(errno.EPERM, "signal directory is writable by others", name)
+        if created:
+            # umask may have removed owner bits; this directory is ours.
+            os.fchmod(child, 0o700)
+    except BaseException:
+        os.close(child)
+        raise
+    return child
+
+
+def _write_signal_file_at(directory_fd: int, name: str, payload: str) -> None:
+    """Atomically write a 0600 signal file relative to *directory_fd*."""
+
+    temporary = f".{name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(temporary, flags, 0o600, dir_fd=directory_fd)
+    try:
+        try:
+            os.fchmod(descriptor, 0o600)
+            data = payload.encode("utf-8")
+            offset = 0
+            while offset < len(data):
+                offset += os.write(descriptor, data[offset:])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    except BaseException:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _write_notification_signal_fd_relative(
+    signals_dir: Path,
+    project_slug: str,
+    agent_name: str,
+    msg_id: Any,
+    payload: str,
+) -> None:
+    """Create the signal tree and file by verified, fd-relative operations."""
+
+    project = _signal_component(project_slug, "project")
+    agent = _signal_component(agent_name, "agent")
+    message = _signal_component(msg_id, "message id") if msg_id is not None else None
+
+    root = signals_dir
+    if not root.is_absolute():
+        root = Path.cwd() / root
+    if not root.name:
+        raise ValueError("signals directory has no final component")
+    parent_fd = _ensure_signal_parent_dir(root.parent)
+    open_fds: list[int] = [parent_fd]
+    try:
+        root_fd = _signal_open_child_dir(parent_fd, root.name)
+        open_fds.append(root_fd)
+        projects_fd = _signal_open_child_dir(root_fd, "projects")
+        open_fds.append(projects_fd)
+        project_fd = _signal_open_child_dir(projects_fd, project)
+        open_fds.append(project_fd)
+        agents_fd = _signal_open_child_dir(project_fd, "agents")
+        open_fds.append(agents_fd)
+        if message is None:
+            _write_signal_file_at(agents_fd, f"{agent}.signal", payload)
+        else:
+            agent_fd = _signal_open_child_dir(agents_fd, agent)
+            open_fds.append(agent_fd)
+            _write_signal_file_at(agent_fd, f"{message}.signal", payload)
+    finally:
+        for descriptor in reversed(open_fds):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+def _write_notification_signal_portable(
+    signals_dir: Path,
+    project_slug: str,
+    agent_name: str,
+    msg_id: Any,
+    payload: str,
+) -> None:
+    """Fallback for platforms without the directory-fd primitives."""
+
+    project = _signal_component(project_slug, "project")
+    agent = _signal_component(agent_name, "agent")
+    message = _signal_component(msg_id, "message id") if msg_id is not None else None
+    base = signals_dir / "projects" / project / "agents"
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if message is None:
+        target = base / f"{agent}.signal"
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    else:
+        target = base / agent / f"{message}.signal"
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    descriptor = -1
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # Windows Python 3.11/3.12 has no os.fchmod. The mode passed to open()
+        # is the only permission control there; never turn that absence into a
+        # failed (or unlinked) signal.
+        chmod = getattr(os, "fchmod", None)
+        if chmod is not None:
+            chmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 async def emit_notification_signal(
@@ -3347,7 +3804,7 @@ async def emit_notification_signal(
         message_metadata: Optional dict with message info (id, from, subject, importance)
 
     Returns:
-        True if signal was emitted, False if notifications disabled or debounced
+        True if signal was emitted, False if disabled, debounced, or writing failed.
     """
     if not settings.notifications.enabled:
         return False
@@ -3365,17 +3822,10 @@ async def emit_notification_signal(
 
     _SIGNAL_DEBOUNCE[debounce_key] = now_ms
 
-    # Build signal file path. Per-message file under agents/{agent}/{msg_id}.signal
-    # so concurrent emits to the same recipient don't overwrite each other (the
-    # historical single-file model lost intermediate messages in burst scenarios).
-    # When msg_id is unavailable (legacy/no-metadata callers), fall back to the
-    # original single-file path to preserve compatibility.
-    signals_dir = Path(settings.notifications.signals_dir).expanduser().resolve()
-    base_dir = signals_dir / "projects" / project_slug / "agents"
-    if msg_id is not None:
-        signal_path = base_dir / agent_name / f"{msg_id}.signal"
-    else:
-        signal_path = base_dir / f"{agent_name}.signal"
+    # The signal tree is created below with verified, fd-relative operations.
+    # Keep the configured path unresolved here: following a symlink before the
+    # write is exactly what would let a planted link redirect the signal.
+    signals_dir = Path(settings.notifications.signals_dir).expanduser()
 
     # Prepare signal content
     signal_data: dict[str, Any] = {
@@ -3400,15 +3850,50 @@ async def emit_notification_signal(
             )
 
     # Write signal file
+    payload = json.dumps(signal_data, indent=2)
+
     def _write_signal() -> None:
-        signal_path.parent.mkdir(parents=True, exist_ok=True)
-        signal_path.write_text(json.dumps(signal_data, indent=2), encoding="utf-8")
+        if _signal_dir_fd_supported():
+            _write_notification_signal_fd_relative(
+                signals_dir, project_slug, agent_name, msg_id, payload
+            )
+        else:
+            _write_notification_signal_portable(
+                signals_dir, project_slug, agent_name, msg_id, payload
+            )
 
     try:
         await _to_thread(_write_signal)
         return True
-    except Exception:
-        # Signal emission is best-effort; don't fail message delivery
+    except Exception as exc:
+        # Signal emission is best-effort. Deduplicate by destination directory
+        # because the temporary filename changes on every write attempt.
+        kind = type(exc)
+        error_number, reason, filename = (
+            (exc.errno, exc.strerror, exc.filename) if isinstance(exc, OSError) else (None, None, None)
+        )
+        failed_path = Path(os.fsdecode(filename)) if filename else None
+        if failed_path is None:
+            destination = signals_dir
+        elif failed_path.is_absolute():
+            destination = failed_path.parent
+        else:
+            # An fd-relative failure may only report the temporary basename.
+            destination = signals_dir / "projects" / project_slug / "agents"
+            if msg_id is not None:
+                destination /= agent_name
+        failure = (kind, error_number, signals_dir, destination)
+        with _SIGNAL_WRITE_WARNING_LOCK:
+            if (
+                failure in _SIGNAL_WRITE_WARNED
+                or len(_SIGNAL_WRITE_WARNED) >= _SIGNAL_WRITE_WARNING_LIMIT
+            ):
+                return False
+            _SIGNAL_WRITE_WARNED.add(failure)
+        _logger.warning(
+            "Could not write notification signal: %s (errno=%s, path=%r, signals_dir=%r): %s",
+            kind.__name__, error_number, str(failed_path or signals_dir), str(signals_dir), reason or "write failed",
+        )
         return False
 
 
@@ -3472,10 +3957,8 @@ async def clear_notification_signal(
                     cleared = True
                 except FileNotFoundError:
                     pass
-            try:
-                per_msg_dir.rmdir()
-            except OSError:
-                pass  # not empty (raced with new emit or grace) or already gone
+            # Keep the directory identity available for the Bridge to verify
+            # that an absent signal was consumed from the same directory.
         return cleared
 
     try:

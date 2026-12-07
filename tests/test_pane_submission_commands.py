@@ -1,5 +1,6 @@
 """Selection evidence for the terminal submission used by the Mail watcher."""
 
+import hashlib
 import itertools
 import json
 import os
@@ -10,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from test_pane_submission_pickers import FIXTURE_SOCKET, capture_reply, effect_key
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,9 +73,11 @@ def test_dsh_exit_picker_ignores_stale_text_outside_the_box():
     assert submission['completion_problem'](view, '/exit', operator=True) == 'completion-mismatch'
 
 
-def test_dsh_exit_enter_is_sent_for_the_frame_that_used_to_refuse(tmp_path, monkeypatch):
+@pytest.mark.parametrize('guard_changed', [False, True])
+def test_dsh_exit_enter_is_sent_only_with_current_picker_generation(tmp_path, monkeypatch, guard_changed):
     """The first attempt pastes /exit, confirms the boxed picker, and sends Enter."""
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    runtime = runpy.run_path(str(ROOT / 'bin/lib/runtime_tmux.py'))
+    submission = runtime['module_api']('pane_submission')
     fixture = Path(__file__).with_name('fixtures') / 'dsh-exit-menu-outside-text.ansi'
     meta_line, _, body = fixture.read_text(encoding='utf-8').partition('\n')
     meta = json.loads(meta_line)
@@ -80,9 +85,9 @@ def test_dsh_exit_enter_is_sent_for_the_frame_that_used_to_refuse(tmp_path, monk
     with_picker = body.splitlines()
     empty = (Path(__file__).with_name('fixtures') / 'dsh-exit-after-refusal.txt').read_text(
         encoding='utf-8').splitlines()
-    picker_metadata = (f"/private/tmp/tmux-501/default\t1138\t{pane}\t19281\t{meta['cursor_y']}"
+    picker_metadata = (f"{FIXTURE_SOCKET}\t1138\t{pane}\t19281\t{meta['cursor_y']}"
                        f"\t0\t{meta['cursor_x']}\t1\tdsh")
-    empty_metadata = (f"/private/tmp/tmux-501/default\t1138\t{pane}\t19281\t18"
+    empty_metadata = (f"{FIXTURE_SOCKET}\t1138\t{pane}\t19281\t18"
                       f"\t0\t6\t1\tdsh")
     state = {'pasted': False, 'entered': False}
 
@@ -94,10 +99,12 @@ def test_dsh_exit_enter_is_sent_for_the_frame_that_used_to_refuse(tmp_path, monk
                 metadata, screen = picker_metadata, with_picker
             else:
                 metadata, screen = empty_metadata, empty
-            return subprocess.CompletedProcess(args, 0, metadata + '\n' + '\n'.join(screen) + '\n', '')
+            return subprocess.CompletedProcess(args, 0, capture_reply(args, metadata, screen), '')
         if args[0] == 'paste-buffer':
             state['pasted'] = True
-        elif args[0] == 'send-keys' and args[-1] == 'C-m':
+        elif args[0] == 'if-shell' and effect_key(args) == 'C-m':
+            if guard_changed:
+                return subprocess.CompletedProcess(args, 0, submission['KEY_REFUSED'] + '\n', '')
             state['entered'] = True
         return subprocess.CompletedProcess(args, 0, '', '')
 
@@ -105,10 +112,18 @@ def test_dsh_exit_enter_is_sent_for_the_frame_that_used_to_refuse(tmp_path, monk
     monkeypatch.setitem(submission['submit'].__globals__, 'try_lock',
                         lambda _view: os.open(lock, os.O_RDWR | os.O_CREAT, 0o600))
     reasons = []
-    status = submission['submit'](command, lambda: True, pane, '/exit',
-                                  discard_unsubmitted=True, on_wait=reasons.append)
-    assert status == 'accepted', reasons
-    assert state['pasted'] and state['entered']
+    error, interrupted = runtime['submit_terminal_exit'](
+        command, lambda: True, pane, on_refusal=lambda reason, frame: reasons.append((reason, frame)))
+    assert not interrupted and state['pasted']
+    assert state['entered'] is not guard_changed
+    if guard_changed:
+        assert error == runtime['EXIT_COMMAND_UNCONFIRMED']
+        (reason, captured), = reasons
+        assert reason == 'screen_changed_before_key'
+        assert captured['ansi'].splitlines() == with_picker
+        assert captured['width'] == 120 and captured['cursor_y'] == int(meta['cursor_y'])
+    else:
+        assert error is None and reasons == []
 
 
 @pytest.mark.parametrize(("prompt", "footer"), [
@@ -239,7 +254,7 @@ def test_claude_pastes_only_the_notice_that_fits_the_viewport(monkeypatch, tmp_p
     if layout == 'room-for-full':
         assert pasted == notice
         return
-    assert 'Body preview: ' in pasted and pasted.endswith('Fetch inbox to read the rest.')
+    assert 'Body preview: ' in pasted and pasted.endswith(submission['NOTICE_PREVIEW_END'])
     assert len(pasted) < len(notice)
 
     # Retain the receipt from a paste whose last admission check was interrupted.
@@ -603,14 +618,14 @@ def test_watcher_submits_matching_or_picker_free_slash_draft(monkeypatch, editor
                 lines = [*options, f'› {draft}', '  Context 100% left']
                 cursor = len(options)
             command_name = 'claude' if editor.startswith('claude') else editor
-            screen = (f'/tmp/fixture.sock\t11\t%1\t12\t{cursor}\t0\t{len(draft)+2}\t1\t{command_name}\n'
-                      + '\n'.join(lines) + '\n')
+            metadata = f'{FIXTURE_SOCKET}\t11\t%1\t12\t{cursor}\t0\t{len(draft)+2}\t1\t{command_name}'
+            screen = capture_reply(args, metadata, lines)
         elif args[0] == 'load-buffer':
             assert input == editor_text
         elif args[0] == 'paste-buffer':
             paste = True
-        elif args[0] == 'send-keys':
-            assert not sent and args[-1] == 'C-m'
+        elif args[0] in ('send-keys', 'if-shell'):
+            assert not sent and effect_key(args) == 'C-m'
             sent = True
         else:
             assert args[0] == 'delete-buffer'
@@ -639,6 +654,57 @@ def test_watcher_treats_claude_prompt_suggestion_as_empty(styled, column, empty)
     lines = [border, styled, border, '  fixture | Opus | ctx: 22% used']
     metadata = f'/tmp/fixture.sock\t100\t%1\t200\t1\t0\t{column}\t1\tclaude'
     assert submission['frame'](metadata, lines, '%1').empty is empty
+
+
+@pytest.mark.parametrize('preexisting_hint', [
+    pytest.param(True, id='protect-existing-draft'),
+    pytest.param(False, id='confirm-after-enter'),
+])
+def test_watcher_handles_colorless_claude_queue_hint(monkeypatch, preexisting_hint):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submit = submission['submit']
+    monkeypatch.setitem(submit.__globals__, 'try_lock', lambda view: os.open(os.devnull, os.O_RDONLY))
+    ticks = itertools.count()
+    monkeypatch.setitem(submit.__globals__, 'time', SimpleNamespace(
+        monotonic=lambda: next(ticks) * .01, sleep=lambda _: None))
+    notice = 'ORRERY Mail notification: message from FixtureSender [normal]: Ready.'
+    hint = 'Press up to edit queued messages'
+    border = '─' * 80
+    draft = hint if preexisting_hint else ''
+    effects = []
+    phases = []
+    waits = []
+
+    def tmux(*args, input=None):
+        nonlocal draft
+        operation = args[0]
+        if operation == 'display-message':
+            column = len(draft) + 2 if draft != hint else 2
+            metadata = f'{FIXTURE_SOCKET}\t100\t%1\t200\t2\t0\t{column}\t1\tclaude'
+            rows = ['✻ Working…', border, f'❯ {draft}', border, '  esc to interrupt']
+            return subprocess.CompletedProcess(args, 0, capture_reply(args, metadata, rows), '')
+        effects.append(operation)
+        if operation == 'load-buffer':
+            assert input == notice
+        elif operation == 'paste-buffer':
+            draft = notice
+        elif operation == 'send-keys':
+            assert args[-1] == 'C-m'
+            draft = hint
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    result = submit(tmux, lambda: True, '%1', notice, on_wait=waits.append,
+                    on_trace=lambda *args: phases.append(args))
+    assert draft == hint
+    if preexisting_hint:
+        assert result == 'refused'
+        assert not effects
+        assert waits == ['editor_not_empty']
+    else:
+        assert result == 'accepted'
+        assert not waits
+        assert effects == ['load-buffer', 'paste-buffer', 'send-keys', 'delete-buffer']
+        assert phases[-1] == ('confirm', 'empty_stable')
 
 
 @pytest.mark.parametrize(('editor', 'busy', 'multiline'), [
@@ -1131,7 +1197,7 @@ def test_watcher_cannot_claim_or_send_a_scrolled_draft_with_a_matching_tail(monk
 
 
 @pytest.mark.parametrize('case', [
-    'fresh', 'retry', 'different', 'typed-marker', 'cursor-inside', 'more-below', 'no-agy-footer',
+    'fresh', 'colorless', 'retry', 'different', 'typed-marker', 'cursor-inside', 'more-below', 'no-agy-footer',
 ])
 def test_watcher_submits_a_scrolled_agy_mail_notice(monkeypatch, tmp_path, case):
     submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
@@ -1166,7 +1232,10 @@ def test_watcher_submits_a_scrolled_agy_mail_notice(monkeypatch, tmp_path, case)
     elif case == 'no-agy-footer':
         after[1] = 'Unrelated status'
     scrolled = [border, marker, *tail, *after]
-    screen = idle if case == 'fresh' else scrolled
+    if case == 'colorless':
+        idle = [submission['SGR'].sub('', row) for row in idle]
+        scrolled = [submission['SGR'].sub('', row) for row in scrolled]
+    screen = idle if case in ('fresh', 'colorless') else scrolled
     effects = []
 
     def tmux(*args, input=None):
@@ -1187,7 +1256,7 @@ def test_watcher_submits_a_scrolled_agy_mail_notice(monkeypatch, tmp_path, case)
         return subprocess.CompletedProcess(args, 0, '', '')
 
     result = submit(tmux, lambda: True, '%1', notice)
-    if case == 'fresh':
+    if case in ('fresh', 'colorless'):
         assert result == 'accepted' and effects == ['load-buffer', 'paste-buffer', 'send-keys', 'delete-buffer']
     else:
         assert result == 'refused' and not effects
@@ -1343,6 +1412,37 @@ def _clipped_hermes_fixture(submission, notice, *, width=64):
     pending = [status, border, *visible, border]
     idle = [status, border, '❯ ', border]
     return pending, idle
+
+
+@pytest.mark.parametrize(('separator', 'hint_name', 'visible_body_cells'), [
+    (' ... ', 'NOTICE_PREVIEW_HINT', 0),
+    (' ... ', 'NOTICE_PREVIEW_HINT', 25),
+    ('. ', 'NOTICE_FETCH_HINT', 23),
+    ('. ', 'NOTICE_FETCH_HINT', 24),
+])
+def test_hermes_needs_identity_evidence_before_a_clipped_notice_trailer(
+        separator, hint_name, visible_body_cells):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    width = 44
+    head = 'ORRERY Mail notification: message #42 from Sender [normal]: Subject'
+    if hint_name == 'NOTICE_PREVIEW_HINT':
+        head += submission['NOTICE_PREVIEW']
+    hint = submission[hint_name]
+    hint_column = visible_body_cells + len(separator) if visible_body_cells else 0
+    padding = (hint_column - 2 - len(head) - len(separator)) % width
+    body = 'A' * (width + padding)
+    notice = head + body + separator + hint
+    other = notice.replace('#42', '#43').replace(body, 'B' * len(body))
+    visible = _wrapped_hermes_rows(notice, width)[-2].strip()
+    assert len(visible) - len(visible.lstrip('A')) == visible_body_cells
+    assert hint[:12] in visible and hint not in visible
+    screen = [' ☤ fixture · 2%', '─' * width, visible, '─' * width]
+    metadata = f'{FIXTURE_SOCKET}\t100\t%1\t200\t0\t0\t0\t1\thermes'
+    view = submission['frame'](metadata, screen, '%1')
+    assert view is not None and view.hermes and view.bottom_clipped
+    assert not submission['same_notice'](view, other, allow_clipped=True)
+    assert not submission['ready'](view, other)
+    assert submission['ready'](view, notice) is (visible_body_cells >= 24)
 
 
 @pytest.mark.parametrize('owned', [True, False])
@@ -1775,7 +1875,7 @@ def test_claude_keeps_a_400_character_japanese_mail_long_at_85_columns(monkeypat
     assert result == 'accepted' and not waits and pasted
     if pasted[0] != CLAUDE_400:
         assert 'Body preview: ' in pasted[0]
-        body = pasted[0].split('Body preview: ', 1)[1].rsplit(' ... Fetch', 1)[0]
+        body = pasted[0].split('Body preview: ', 1)[1].removesuffix(submission['NOTICE_PREVIEW_END'])
         assert len(body) >= 120
     # The same text is wrapped over several rows and the prompt moves up; a
     # one-line, fixed-prompt screen would not exercise the height estimate.
@@ -1789,6 +1889,118 @@ def test_claude_keeps_a_400_character_japanese_mail_long_at_85_columns(monkeypat
     result, pasted, waits = _submit_claude_at(
         monkeypatch, tmp_path, 85, 32, 3, short)
     assert result == 'accepted' and not waits and pasted == [short]
+
+
+@pytest.mark.parametrize(('height', 'start', 'rows'), [
+    (20, 16, 5),
+    (24, 20, 6),
+    (32, 28, 6),
+])
+def test_claude_notice_rows_uses_the_composer_share_in_a_short_window(height, start, rows):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    assert submission['_claude_notice_rows'](height, start) == rows
+
+
+@pytest.mark.parametrize(('height', 'rows'), [(20, 5), (24, 6)])
+def test_claude_notice_rows_does_not_trust_a_high_prompt_in_a_short_window(height, rows):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    # The prompt sits near the top, so the rows below it are far more than the
+    # composer can draw in a window this short.
+    assert submission['_claude_notice_rows'](height, 2) == rows
+
+
+def test_a_nine_row_window_keeps_the_space_below_the_prompt():
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    # The quarter rule only applies to the 10-27 row windows where the
+    # composer's share is at most the measured minimum.  A 9-row window still
+    # uses the rows below the prompt, as before.
+    assert submission['_claude_notice_rows'](9, 6) == 5
+
+
+def test_a_nine_row_window_accepts_the_shortest_fetch_notice(monkeypatch, tmp_path):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    head = 'ORRERY Mail notification: message #1 from Sender [high]: '
+    notice = head + '件名' + submission['NOTICE_FETCH']
+
+    result, pasted, waits = _submit_claude_at(monkeypatch, tmp_path, 39, 9, 2, notice)
+
+    assert result == 'accepted' and not waits
+    [short] = pasted
+    assert short.endswith(submission['NOTICE_FETCH'])
+
+
+def test_a_six_row_claude_notice_does_not_fit_a_20_row_window():
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    head = 'ORRERY Mail notification: message #1 from Sender [high]: '
+    notice = head + '件名です。' + submission['NOTICE_COMPLETE'] + '本文です。' * 25
+
+    def fits(rows):
+        view = SimpleNamespace(claude_notice_size=(78, rows), claude_bottom_visible=True)
+        return submission['_claude_notice_fits'](view, notice)
+
+    assert submission['_claude_notice_rows'](20, 16) == 5
+    assert not fits(5) and fits(6)
+    assert not fits(submission['_claude_notice_rows'](20, 16))
+
+
+def test_claude_shortens_a_six_row_notice_in_a_20_row_window(monkeypatch, tmp_path):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    head = 'ORRERY Mail notification: message #1 from Sender [high]: '
+    notice = head + '件名です。' + submission['NOTICE_COMPLETE'] + '本文です。' * 25
+
+    result, pasted, waits = _submit_claude_at(monkeypatch, tmp_path, 78, 20, 4, notice)
+
+    assert result == 'accepted' and not waits
+    [short] = pasted
+    assert short != notice
+    assert submission['_claude_notice_fits'](
+        SimpleNamespace(claude_notice_size=(78, 5), claude_bottom_visible=True), short)
+
+
+def test_claude_notice_rows_keeps_the_larger_space_in_a_tall_window():
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    # A tall window still uses the rows below a high prompt, up to the cap.
+    assert submission['_claude_notice_rows'](30, 9) == submission['CLAUDE_NOTICE_MAX_ROWS']
+    assert submission['_claude_notice_rows'](32, 2) == submission['CLAUDE_NOTICE_MAX_ROWS']
+
+
+def test_claude_shortens_the_subject_of_a_bodyless_notice_to_fit(monkeypatch, tmp_path):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    head = 'ORRERY Mail notification: message #44060 from Sender [high]: '
+    subject = '件' * 73
+    notice = head + subject + submission['NOTICE_FETCH']
+
+    result, pasted, waits = _submit_claude_at(monkeypatch, tmp_path, 55, 6, 2, notice)
+
+    assert result == 'accepted' and not waits
+    [short] = pasted
+    assert short.startswith(head + '件')
+    assert short.endswith('…' + submission['NOTICE_FETCH'])
+    assert subject not in short
+
+
+@pytest.mark.parametrize('hint_name', [None, 'NOTICE_PREVIEW_HINT', 'LEGACY_NOTICE_PREVIEW_HINT'])
+def test_claude_keeps_a_literal_preview_marker_in_a_complete_notice_subject(monkeypatch, tmp_path, hint_name):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    formatter = runpy.run_path(str(ROOT / 'bin/lib/runtime_delivery.py'))['format_notification']
+    subject = 'Parser. Body preview: fixture'
+    body = '確認してください。' * 100
+    if hint_name:
+        body += ' ' + submission[hint_name]
+    notice = formatter({'id':42, 'from':'Sender', 'importance':'high', 'subject':subject, 'body_md':body})
+    head = 'ORRERY Mail notification: message #42 from Sender [high]: ' + subject
+    assert notice == head + submission['NOTICE_COMPLETE'] + body
+
+    original, *shortened = submission['_claude_notice_variants'](notice)
+    assert original == notice and shortened
+    assert all(submission['NOTICE_COMPLETE'] not in candidate for candidate in shortened)
+
+    result, pasted, waits = _submit_claude_at(monkeypatch, tmp_path, 85, 32, 3, notice)
+
+    assert result == 'accepted' and not waits
+    [short] = pasted
+    assert short.startswith(head + submission['NOTICE_PREVIEW'] + '確認')
+    assert short.endswith(submission['NOTICE_PREVIEW_END'])
 
 
 @pytest.mark.parametrize('editor', ['claude', 'codex', 'dsh', 'hermes', 'agy'])
@@ -1822,11 +2034,14 @@ def test_claude_short_forms_keep_the_message_id_and_old_receipts_still_work():
     def body_cut(variant):
         if 'Body preview: ' not in variant:
             return None
-        return len(variant.split('Body preview: ', 1)[1].rsplit(' ... Fetch', 1)[0])
+        return len(submission['NOTICE_TRAILER'].sub('', variant.split('Body preview: ', 1)[1]))
 
     assert 24 not in {body_cut(variant) for variant in variants}
     resumed = submission['_claude_notice_variants'](notice, resuming=True)
-    assert 24 in {body_cut(variant) for variant in resumed}
+    oldest = [variant for variant in resumed if body_cut(variant) == 24]
+    assert any(variant.endswith(submission['LEGACY_NOTICE_PREVIEW_HINT']) for variant in oldest)
+    assert all(not variant.endswith((submission['LEGACY_NOTICE_PREVIEW_HINT'],
+                                     submission['LEGACY_NOTICE_FETCH_HINT'])) for variant in variants)
     old = notice.replace('message #44060 from', 'message from')
     assert all(variant.startswith('ORRERY Mail notification: message from ')
                for variant in submission['_claude_notice_variants'](old))
@@ -1835,8 +2050,96 @@ def test_claude_short_forms_keep_the_message_id_and_old_receipts_still_work():
                             editor='claude'), notice)
 
 
+@pytest.mark.parametrize('hint_name', [
+    'LEGACY_NOTICE_PREVIEW_HINT', 'LEGACY_NOTICE_FETCH_HINT', 'NOTICE_PREVIEW_HINT', 'NOTICE_FETCH_HINT',
+])
+def test_notice_hints_do_not_prove_clipped_draft_identity(hint_name):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    hint = submission[hint_name]
+    unique = 'A specific notification with enough identifying content'
+    notice = f'ORRERY Mail notification: message #12 from Sender. {unique} {hint}'
+    frame = submission['Frame']
+
+    def capture(draft):
+        return frame(FIXTURE_SOCKET, 100, '%1', 200, draft, False,
+                     editor='claude', bracketed=True, scrolled=True)
+
+    assert submission['NOTICE_TRAILER'].sub('', notice).endswith(unique)
+    assert not submission['same_notice'](capture(hint), notice, allow_clipped=True)
+    assert submission['same_notice'](capture(f'{unique} {hint}'), notice, allow_clipped=True)
+
+
+@pytest.mark.parametrize('shape', [
+    'complete-to-24', 'watcher-preview', 'runtime-preview', 'runtime-preview-quoted-complete', 'fetch-only',
+])
+@pytest.mark.parametrize('receipt_matches', [True, False])
+def test_notice_retry_can_verify_pre_upgrade_receipts(monkeypatch, tmp_path, shape, receipt_matches):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submit = submission['submit']
+    frame = submission['Frame']
+    editor = 'codex' if shape == 'fetch-only' else 'claude'
+    header = 'ORRERY Mail notification: message #12 from Sender [normal]: Subject'
+    preview = header + '. Body preview: ' + 'The identifying content is more than 24 cells.'
+    old_hint = submission['LEGACY_NOTICE_PREVIEW_HINT']
+    new_hint = submission['NOTICE_PREVIEW_HINT']
+    if shape == 'complete-to-24':
+        body = 'Unique data for message number 12. ' * 20
+        current_source = header + submission['NOTICE_COMPLETE'] + body
+        old_source = current_source
+        old_text = header + '. Body preview: ' + body[:24].rstrip() + ' ... ' + old_hint
+    elif shape == 'fetch-only':
+        old_source = old_text = header + '. ' + submission['LEGACY_NOTICE_FETCH_HINT']
+        current_source = header + submission['NOTICE_FETCH']
+    elif shape == 'runtime-preview-quoted-complete':
+        formatter = runpy.run_path(str(ROOT / 'bin/lib/runtime_delivery.py'))['format_notification']
+        body = submission['NOTICE_COMPLETE'].strip() + ' ' + '確認してください。' * 300
+        current_source = formatter({'id':12, 'from':'Sender', 'subject':'Subject', 'body_md':body})
+        assert current_source.startswith(header + submission['NOTICE_PREVIEW'] + submission['NOTICE_COMPLETE'])
+        assert current_source.endswith(' ' + new_hint)
+        old_source = old_text = current_source.removesuffix(new_hint) + old_hint
+    else:
+        separator = ' ... ' if shape == 'watcher-preview' else ' '
+        old_source = old_text = preview + separator + old_hint
+        current_source = preview + separator + new_hint
+
+    pending = frame(FIXTURE_SOCKET, 100, '%1', 200, old_text, False, editor=editor, bracketed=True)
+    empty = frame(FIXTURE_SOCKET, 100, '%1', 200, '', False, editor=editor, bracketed=True)
+    lock = tmp_path / 'pane.lock'
+    receipt_text = old_text if old_text == old_source else f'{old_source}\0{old_text}'
+    provider = '' if editor == 'codex' else 'claude\0'
+    receipt = hashlib.sha256(f'{provider}{pending.process}\0{receipt_text}'.encode()).digest()
+    lock.write_bytes(receipt if receipt_matches else bytes(len(receipt)))
+
+    keys = []
+    waits = []
+    clock = itertools.count()
+    monkeypatch.setitem(submit.__globals__, 'try_lock', lambda _: os.open(lock, os.O_RDWR))
+    monkeypatch.setitem(submit.__globals__, 'capture', lambda *_, **__: empty if keys else pending)
+    monkeypatch.setitem(submit.__globals__, 'time', SimpleNamespace(
+        monotonic=lambda: next(clock) * .05, sleep=lambda _: None))
+
+    def command(*args):
+        assert args == ('send-keys', '-t', '%1', 'C-m')
+        keys.append(args[-1])
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    result = submit(command, lambda: True, '%1', current_source, on_wait=waits.append,
+                    claim_handoff=lambda *, resuming: resuming)
+    assert (result, keys, waits) == (('accepted', ['C-m'], []) if receipt_matches
+                                    else ('refused', [], ['editor_not_empty']))
+    if shape == 'runtime-preview-quoted-complete':
+        for source in (current_source, old_source):
+            _, *shortened = submission['_claude_notice_variants'](source)
+            previews = [candidate for candidate in shortened if submission['NOTICE_PREVIEW'] in candidate]
+            assert previews
+            for candidate in previews:
+                assert candidate.count(submission['NOTICE_PREVIEW']) == 1
+                assert candidate.startswith(header + submission['NOTICE_PREVIEW'] + submission['NOTICE_COMPLETE'])
+
+
 @pytest.mark.parametrize('delayed', ['paste', 'enter'])
-def test_codex_notice_waits_for_queued_input_without_replaying_it(monkeypatch, tmp_path, delayed):
+@pytest.mark.parametrize('output_generation', [None, '10', 'invalid'])
+def test_codex_notice_waits_for_queued_input_without_replaying_it(monkeypatch, tmp_path, delayed, output_generation):
     submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
     adapter = runpy.run_path(str(ROOT / 'bin/lib/runtime_tmux_consumer.py'))
     submit = submission['submit']
@@ -1868,8 +2171,11 @@ def test_codex_notice_waits_for_queued_input_without_replaying_it(monkeypatch, t
         op = args[0]
         if op == 'display-message':
             width = 2 + len(submission['SGR'].sub('', draft))
-            metadata = f'/tmp/fixture.sock\t100\t%1\t200\t0\t0\t{width}\t1\tcodex\t82\t24'
-            return subprocess.CompletedProcess(args, 0, f'{metadata}\n› {draft}\n\n  ? for shortcuts\n', '')
+            metadata = f'{FIXTURE_SOCKET}\t100\t%1\t200\t0\t0\t{width}\t1\tcodex'
+            screen = capture_reply(args, metadata, [f'› {draft}', '', '  ? for shortcuts'],
+                                   generation=output_generation)
+            return subprocess.CompletedProcess(args, 0, screen, '')
+        assert op != 'if-shell'  # A Mail notice keeps the existing submit and retry path.
         if op == 'paste-buffer':
             effects.append(op)
             if delayed != 'paste':
@@ -1901,3 +2207,76 @@ def test_codex_notice_waits_for_queued_input_without_replaying_it(monkeypatch, t
         assert waits[-1] == 'editor_not_empty'
         assert attempt(old, text, received='read') == 'accepted'
     assert effects == ['paste-buffer', 'C-m']
+
+
+def test_codex_hidden_paste_cannot_be_counted_as_the_next_notice(monkeypatch, tmp_path):
+    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    adapter = runpy.run_path(str(ROOT / 'bin/lib/runtime_tmux_consumer.py'))
+    submit = submission['submit']
+    scope = submit.__globals__
+    monkeypatch.setitem(scope, 'try_lock',
+                        lambda view: os.open(tmp_path / 'pane.lock', os.O_RDWR | os.O_CREAT, 0o600))
+    ticks = itertools.count()
+    monkeypatch.setitem(scope, 'time', SimpleNamespace(
+        monotonic=lambda: next(ticks) * .05, sleep=lambda _: None))
+    monkeypatch.setenv('AGENTSTACK_RUNTIME_DIR', str(tmp_path))
+    signals = tmp_path / 'agents' / 'Fixture'
+    signals.mkdir(parents=True)
+    notices = {}
+    for key in (747, 748):
+        signal = signals / f'{key}.signal'
+        signal.write_text('{}')
+        identity = adapter['_signal_identity'](signal)
+        handoff = adapter['_NotificationHandoff'](signal, identity, f'Fixture:{key}')
+        text = f'ORRERY Mail notification: message #{key} from Fixture [normal]: ' + 'x' * 300
+        notices[key] = handoff, text
+
+    active = 747
+    draft = ''
+    echo = False
+    queued, accepted, effects = [], [], []
+
+    def capsule(key):
+        return f"\x1b[36m[Pasted Content {len(notices[key][1])} chars]\x1b[39m"
+
+    def command(*args, input=None):
+        nonlocal draft
+        op = args[0]
+        if op == 'display-message':
+            width = 2 + len(submission['SGR'].sub('', draft))
+            metadata = f'/tmp/fixture.sock\t100\t%1\t200\t0\t0\t{width}\t1\tcodex\t82\t24'
+            return subprocess.CompletedProcess(args, 0, f'{metadata}\n› {draft}\n\n  ? for shortcuts\n', '')
+        if op == 'paste-buffer':
+            effects.append(('paste', active))
+            queued.append(active)
+            if echo:
+                draft = capsule(queued[0])
+        if op == 'send-keys':
+            effects.append(('enter', active))
+            accepted.append(queued.pop(0))
+            draft = ''
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    def attempt(key, *, retry=False):
+        nonlocal active
+        active = key
+        handoff, text = notices[key]
+        return submit(command, handoff.current, '%1', text, claim_handoff=handoff.claim,
+                      enter_handoff=handoff, retry_pending=retry, message_read=lambda: 'unread')
+
+    assert attempt(747) == 'unknown'
+    echo = True
+    assert attempt(748) == 'unknown'
+    assert effects == [('paste', 747)]
+    state_path = tmp_path / 'notify-state.json'
+    state = json.loads(state_path.read_text())
+    state['Fixture:747']['codex_paste']['observed'] -= 121
+    state_path.write_text(json.dumps(state))
+    assert attempt(748) == 'unknown'  # Expired, but the equal-sized capsule is ambiguous.
+    draft = capsule(747)
+    assert attempt(747, retry=True) == 'accepted'
+    state['Fixture:747']['last_result'] = 'success'
+    state_path.write_text(json.dumps(state))
+    assert attempt(748) == 'accepted'
+    assert accepted == [747, 748]
+    assert effects == [('paste', 747), ('enter', 747), ('paste', 748), ('enter', 748)]

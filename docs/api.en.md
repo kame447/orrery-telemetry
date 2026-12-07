@@ -92,7 +92,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"project","api":69}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"project","api":72}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -102,7 +102,7 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 - `scope_mode` from legacy Dashboard API 62 describes the Mail scope. `project` uses the existing project and `instance` identifies a single Mail roster with `mail_instance_id`. Clients can treat a missing field on older legacy responses as `project`. Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
-The ChatGPT read-only adapter supports legacy API generations 37–50, 52, 53 and 55–69, and fresh generations 34–50, 52, 53 and 55–69. In legacy mode it checks the generation before reading the selected scope.
+The ChatGPT read-only adapter supports legacy API generations 37–50, 52, 53 and 55–72, and fresh generations 34–50, 52, 53 and 55–72. In legacy mode it checks the generation before reading the selected scope.
 
 | Adapter and Dashboard | Result |
 |---|---|
@@ -121,7 +121,7 @@ This path requires `AGENTSTACK_RUNTIME_MODE=fresh` and the protected `AGENTSTACK
 | `GET /api/agents?days=&scope=live` | `{mail_instance_id,agents:[…]}`: bounded current directory, including retired rows, maximum5000. Rows carry mail_instance_id/mail_agent_id/name/program/provider/model/retired/state/running/last_active. days/scope are accepted for caller compatibility; no legacy history DB is consulted |
 | `GET /api/spawn-names` | Preserve names/adjectives/dirs/providers/models and Local URL index/key, harness and model. Default folders use configured SPAWN_DIRS or home, never a project key. Unconnected features have capabilities=false |
 | `GET /api/name-status?name=` / `GET /api/suggest-name?scientist=` | Existing `{name,status}` / `{name}` shapes, occupancy from the fresh directory including retired rows. Portraits are decorative |
-| `POST /api/spawn` | Existing task/dir/name/provider/model/harness/effort/helper_model/url_index/url_key/async and optional resources. Use standalone:true for no logical parent, or parent / parent_ref:{mail_instance_id,mail_agent_id} |
+| `POST /api/spawn` | Existing task/dir/name/provider/model/harness/effort/helper_model/url_index/url_key/async, optional resources and dsh-only `dsh_approval_mode`. Use standalone:true for no logical parent, or parent / parent_ref:{mail_instance_id,mail_agent_id} |
 | `GET /api/spawn-status?name=` | `{ok,name,state,age,error,detail,result,job_id,mail_instance_id,mail_agent_id}`; optional I/A query selector. A status read never restarts a job |
 
 A parent name must be unique across the whole directory, including retired rows. Ambiguity returns candidate IDs; newest row, largest ID and folder never select an owner. An explicit I/A can select an active target. Missing, ambiguous or revoked protected parent contexts stop launch. A standalone task's technical preparation client is not its logical parent or report recipient. Registration, preparation and handoff reuse the common fresh child path for Claude/Codex/dsh/Hermes/Local. Hermes retains its HTTPS requirement.
@@ -146,6 +146,8 @@ The following retain existing URLs and primary JSON shapes. Select a target by S
 | `GET /api/history?session=&limit=` | History for Claude, Codex or Hermes selected by a verified native receipt. `limit` defaults to 100 and is clamped to 1–200. Returns user and assistant `kind:text`, up to 64 KiB per event and 256 KiB total in UTF-8, with `has_more/truncated`. dsh returns `FRESH_HISTORY_PROVIDER_UNAVAILABLE` |
 | `POST /api/jump` | Selector plus optional boolean open. Active targets focus the current pane (open:false only verifies). Only ended targets hand off once to the existing resume entry with the same context/provider/cwd/native session. `ok:true,execution:unknown,native_ready:false,actions:[resume-command-accepted]` means command acceptance, not a new confirmed native session |
 | `POST /api/exit` | Selector only. Send the existing `/exit` once to the current active/ready pane. execution:accepted means command ACK, not provider termination, understanding or task completion. An ended husk uses the same-pane cleanup below without retiring Mail. Repeat/uncertain handoffs stop with ok:false,execution:unknown |
+
+Sending `/exit` to an active Claude Code, Codex, or Hermes pane requires tmux 3.8 or later, which can report the pane's output generation before submission. When the server version is confirmed below 3.8, it refuses without sending `/exit` and tells the operator in English to update tmux and restart its server, or close the child from its terminal. When the version is unknown, or the pane's output generation cannot be verified on 3.8 or later, it says that Exit could not verify the pane's output generation and asks the operator to try Exit again. An ended child uses the same-pane cleanup below, which does not send `/exit` or show this message. dsh and Antigravity use different checks; this is not the product's overall tmux requirement.
 
 Claude and Codex use the existing parsers to read the final 2 MiB of the transcript named by the receipt. For Hermes, the dashboard opens `state.db` in the target client's private HOME in read-only mode and reads the `source=tui` conversation with the receipt's native ID. An unmatched session or unreadable database returns `FRESH_NATIVE_SESSION_MISMATCH`. If a Telegram reply appears only as a `telegram_reply` call, the dashboard matches it to a successful result in the same conversation and returns the sent text as an assistant message. Other tool contents and reasoning are omitted.
 
@@ -236,6 +238,12 @@ Same-origin `GET /api/spawn-workspace?provider=…&dir=…` returns only `{"allo
 API 49 adds per-harness `browser_modes` to `GET /api/spawn-names`. Set `tools.browser_mode` to `off`, `temporary`, or `personal` when launching. This selection is exclusive with legacy browser options.
 
 API 58 can return a `personal_browser_status` entry `{reason, unavailable}` per harness that uses Chrome DevTools MCP for My Chrome on macOS or WSL. When the entry carries a reason, the launch form defaults to Temporary Chrome if offered, or Off otherwise. The form only disables My Chrome when `unavailable: true` confirms that Chrome is stopped or its debugging endpoint is unreachable. On macOS, when Chrome is stopped, the check looks for Google Chrome in `/Applications` and `~/Applications` and shows installation guidance if neither contains it. A new check preserves any mode the user has selected.
+
+API 72 adds `browser.personal` to `GET /api/spawn-names` on macOS and WSL2 in standard project and Mail instance scopes. The object has `id` (the saved preference), `choices` (verified browser IDs and labels for this OS), and `status_by_harness`. Each status has `state`, `reason`, and `unavailable`. States are `absent`, `stopped`, `debugging`, `approval`, `ready`, `permission`, `interop`, `timeout`, and `unknown`. Approval allows the launch and asks the operator to respond in the browser. Use the capability to show My Browser. API 58's catalog and requests without a browser ID retain their legacy behavior.
+
+`GET /api/browser-prefs` returns `personal_browser`, `public_profile`, `login_profiles`, and the read-only `managed_personal_browser` capability. Existing-session permission changes send a browser ID for a new personal-browser selection only when this capability is `true`. The browser defaults to `chrome`. Same-origin `POST /api/browser-prefs` accepts partial JSON updates and returns the saved fields with `ok: true` and `version: 3`. The supported IDs are `chrome`, `brave`, and `edge`. Updates to the browser preference work when ego lite is offline. Ego profile updates still validate against live profiles.
+
+Send `tools: {"browser_mode":"personal","personal_browser":"brave"}` to select the displayed browser for `POST /api/spawn`. The server rejects a stale ID or an unavailable browser before launch. This selection uses the shared DevTools MCP for Claude Code, Codex, dsh, Hermes and Antigravity. Managed permission changes use the same `personal_browser` field in `permission` with `browser_mode: "personal"`. An existing conversation reuses the browser ID in its launch record even if Settings changes later.
 
 On macOS, the API 53 catalog lists `off`, `view`, and `control` in `computer_modes`. View uses `tools.screen.access: "read"` and Control uses `tools.screen.access: "operate"`. For Off, omit the screen selection from the explicit `tools` object. Mobile `/view/spawn` sends one of the modes as `computer` and still accepts the boolean from older clients. See `browser_modes.antigravity` for the available Antigravity browser modes.
 
@@ -390,13 +398,15 @@ The optional `under` parameter sets the starting directory. It accepts an existi
 
 Legacy agent rows include these display fields in both the full roster and `scope=live`. Values without evidence are `null`. Read the existing `annot.role` for the role and `ctx_used` for context usage.
 
+For running Claude Code and Codex CLI, the roster and graph prefer an observation tied to the verified conversation and launch. Claude's status-line sample must match the current transcript version. Codex reads the latest valid `token_count` from the current launch and discards earlier counts after compaction or rollback. The pane remains the fallback when provider context is unavailable.
+
 | Field | Value | Source |
 |---|---|---|
 | `cwd` | Absolute path or `null` | The active tmux pane takes priority. Verified history and launch records provide fallbacks. |
 | `model_id` | Canonical ID or `null` | Claude Code uses the last assistant record from the bound transcript. Codex CLI uses the footer below the composer and resolves a display name only when it has one match in the local catalog. dsh and Hermes use their verified launch records. |
 | `effort` | String or `null` | Claude Code uses the last recorded turn or session effort. Codex CLI and dsh use the current footer when legible. Hermes does not report its current effort here. |
 | `harness_kind` | `claude`, `codex`, `dsh`, `hermes`, or `null` | Normalized CLI name from the registered `program`. |
-| `ctx_window_tokens` | Positive integer or `null` | Observed `ctx_window` converted to tokens at the precision of the reported count. |
+| `ctx_window_tokens` | Positive integer or `null` | The window size from the verified conversation when available. Otherwise, the observed `ctx_window` converted to tokens at the precision of the reported count. |
 | `computer_use` | `off`, `view`, `control`, or `null` | The current `orrery-screen` launch permission for a running Claude session, or a recorded screen selection or standard Cua Driver configuration for other screen tools. |
 | `browser_use` | Boolean or `null` | Recorded browser selection or an enabled Chrome MCP configuration. Conversation-only Claude sessions use the choice for that launch. |
 | `parent_state` | `child`, `top`, or `null` | Explicit tmux parent metadata, records tied to the launch, or a verified persistent profile. |
@@ -442,6 +452,37 @@ average is unavailable, `decode_avg_tps` is `null`.
   its timing is observed. Headless samples are saved separately from the
   legacy interactive roster.
 
+### Context rotation evidence (legacy, envelope version 1)
+
+`GET /api/agents?scope=live` accepts the optional `X-Orrery-Context-Rotation: 1` header on the legacy POSIX dashboard. It adds `context_rotation_evidence_version: 1` to the response. Without the exact opt-in header, the roster keeps its ordinary fields and observation path. The envelope advertises its version independently of the dashboard API generation. Fresh and global modes leave this envelope unavailable.
+
+A row carries `context_rotation_evidence` only when the dashboard can verify a live, managed temporary child, its current parent, Mail owner, process generation, and a local declaration of a safe checkpoint for unfinished work. Persistent agents, independent sessions, and parents with descendants are excluded. Busy, stopped, retired, stalled, compacting, approval and question states exclude a child. A waiting prompt by itself supplies no checkpoint or assignment evidence.
+
+| Fields | Meaning |
+| --- | --- |
+| `managed_ephemeral_child`, `has_children` | `true` and `false` respectively. A known descendant invalidates the declaration. |
+| `mail_instance_id`, `mail_agent_id` | Current Mail instance and the positive numeric registration ID in that instance. |
+| `assignment_id`, `assignment_state` | Operator-supplied stable ID and `unfinished`. |
+| `generation` | The current row's `session_action_revision`. |
+| `checkpoint_safe`, `checkpoint_at` | `true` and the declaration's Unix timestamp. The checkpoint expires after 15 seconds. A change to the native transcript or withdrawal of the receipt also invalidates it. |
+| `context` | `source` (`claude_statusline` or `codex_rollout`), `used_percent` equal to `ctx_used`, original Unix `observed_at`, bound `session_id`, and matching `generation`. Samples expire after 120 seconds. |
+| `git`, `reservation_paths` | Optional Git snapshot with `branch`, `head`, and `has_uncommitted_changes`, and absolute active reservation paths or patterns verified for the current Mail owner. An empty reservation list means there are none. Unverified fields are omitted. |
+
+Pane fallback can still populate the ordinary `ctx_used` field while the envelope is absent. Repeated polling preserves the original native observation time. An idle harness such as Codex CLI can keep returning the same last sample, so consumers that require two distinct observations can remain without a candidate.
+
+An operator records a checkpoint after confirming that the assignment is still needed, the child has no descendants, and there is no active work, pending question, approval, or unconfirmed external write. Use the current row's `session_action_revision`, `history_session_id`, and bound `transcript_path`. Get the Mail instance and agent ID from the instance roster or authorized Mail reads such as `health_check` and `whois` in project mode. Keep the same assignment ID for the same work.
+
+```bash
+python3 -m dashboard.context_rotation_evidence \
+  --runtime-dir "$TELEMETRY_RUNTIME_DIR" \
+  --mail-instance-id "$MAIL_INSTANCE_ID" --mail-agent-id "$MAIL_AGENT_ID" \
+  --generation "$SESSION_ACTION_REVISION" --session-id "$NATIVE_SESSION_ID" \
+  --assignment-id "$ASSIGNMENT_ID" --transcript "$NATIVE_TRANSCRIPT" \
+  --confirm-safe-unfinished-leaf
+```
+
+Run this from the checkout or installed package root. Use the physical absolute path of the existing runtime directory. The helper atomically records a mode-`0600` receipt in the owner-only `context-rotation-checkpoints` subdirectory of the runtime. Deleting that numeric-agent receipt withdraws the checkpoint. Pass `--workdir` with a trusted local Git working directory to include its Git snapshot. The Git flag covers worktree and index changes. Unsaved editor buffers require separate confirmation. The roster request only reads evidence.
+
 ### Instance-scope reads (legacy, API 62)
 
 `/api/agents` reports `scope_mode` in the full response and with `scope=live`. Instance responses carry `mail_instance_id` at the top level and on each row. Rows also carry `mail_agent_id` and `observation`. The full response includes unregistered tmux rows with `mail_agent_id: null`. A same-name pane leaves a registered ID visible. Its observation remains `unknown` until the pane is linked to that registration. The live roster and per-agent `history-binding` check the same launch evidence. Read clients check that the roster and `/api/version` identify the same Mail instance and look up a numeric ID only when it identifies a unique registration. The `days` query still selects the history window.
@@ -477,6 +518,8 @@ Reason codes are `binding_missing` (no receipt), `invalid_binding` (invalid self
 A receipt timestamp older than the current tmux `session_created` returns `stale` / `receipt_predates_session`, retaining native ID and receipt time with a null path. Offset-free timestamps are compared in dashboard host local time, assuming its timezone has not changed. Hook receipt replacements are reflected by the next roster computation, without restoring a cached old path. This comparison cannot distinguish CLI replacement inside the same tmux session, same-second restarts or a missing receipt time: until a new hook completes, the last self-registered conversation may remain visible. Retirement alone preserves exact archival binding. Binding identifies the last self-registered conversation; it does not prove process liveness. Existing Codex states and the protected fresh `/api/history` path are unchanged.
 
 #### Codex CLI
+
+In API 70, Telemetry's legacy `GET /api/history` verifies the `.jsonl.zst` representation at the exact location and basename recorded in the receipt, decompresses it on the server, and returns normalized events. Clients that read `transcript_path` directly handle their own decompression. When both forms exist, the plain `.jsonl` takes precedence and the session appears once. The reader uses the first available decoder among Python's `compression.zstd`, `zstandard`, and the `zstd` command. `history_binding_reason_code` and `resume_capability` report `zstd_unavailable` when no decoder is available and `compressed_history_invalid` when the archive is damaged or unreadable.
 
 A verified Codex rollout supplies `history_session_id` while `history_binding` is `bound`. During a resume awaiting its own hook, the ID comes from the exact prior receipt and rollout verified for that resume.
 
@@ -526,6 +569,8 @@ Response:
 Actual rows also include display fields such as pane title, state, elapsed, context, attach, and latest message. The frontend ignores unknown fields.
 
 Each row's `resume_capability` is a fixed reason code decided by the backend. A pre-verified row is `ready`. When a finished Claude row has neither an exact index nor a confirmed cache entry matching the transcript-directory mtime, display APIs return `verification_required` without reading every transcript. This code is excluded from NETWORK bulk resume, but one `/api/jump` call from the DECK action performs the full check and continues through resume in the same request if it becomes `ready`. The confirmed result is reused until the directory mtime changes. A live row that needs no resume is `not_required`; an unconfirmed provider is `unsupported_provider`; failures to verify history, cwd, CLI, formal registration, Codex launch provenance, credential, identity, or configuration are `no_history`, `cwd_missing`, `cli_missing`, `registration_missing`, `provenance_missing`, `credential_missing` / `credential_permission`, `identity_mismatch`, and `config_unrestorable`, respectively. Codex provenance accepts only product-launched `child` or `standalone`; older rows with unknown origin fail closed. Expired retained material reports `retention_expired`; an explicitly purged entry reports `purged`. DECK and NETWORK share a short display cache, but `/api/jump` bypasses it and rechecks immediately before acting.
+
+API 70 legacy rosters also report `legacy_state_incomplete` for a child record in the current project that lacks metadata required for resume. Where there is no matching Mail registration or terminal, the record appears as a `gone` row with `display_only: true` and an empty `program`. The history window uses the file's modification time for these rows. The read-only MCP adapter excludes display-only rows from registration counts, lists, and lookups. Existing Claude migration remains available when its normal checks pass.
 
 Conversation-only resume returns `resume_mode: conversation_only`, `mail_status: unavailable`, a fixed `mail_reason` (`credential_absent` / `retention_expired` / `mail_schema_unsupported`), and `mail_message` stating that this agent cannot send or receive ORRERY Mail. The DECK chip, NETWORK label/details and an initial terminal line show the warning. `resume_capability: ready` verifies conversation-resume prerequisites; it does not prove successful Mail owner authentication.
 
@@ -592,7 +637,7 @@ ORRERY Mail timestamps are normalized to epoch seconds before comparison, whethe
 
 `/api/agents` and `/api/graph` run at most one computation per query at a time. A request that arrives during one receives the next computation, which starts right after it, so nothing shown gets older. A request that has waited 30 seconds for another request's computation without a result is answered `503` with `Retry-After: 1` and `{"error":"busy","retry":true}`; keep the previous view and poll again. The 30 seconds bound the wait only: a request that starts the computation itself is not limited, and one that waited and then computes can take longer than 30 seconds in total. This response exists from API generation 6.
 
-When the data source cannot be read, it still returns HTTP 200 with empty `nodes / edges / spawn`, an `error`, and `degraded: true`, so that the failure does not take down the entire DECK.
+When the Mail data source cannot be read, the response is HTTP 200 with an `error`, `degraded: true`, and empty `edges / spawn`. `nodes` can still include display-only rows from local legacy child records.
 
 ## GET `/api/history`
 
@@ -886,6 +931,16 @@ On WSL in legacy instance mode, a launch requires an existing `dir` within `AGEN
 
 To start a standard child with the browser integration off, keep the default `base` and send `tools.browser_off: true` (`--tools no-browser` on the CLI). Built-in harness tools remain available. `GET /api/spawn-names` advertises this option with `supports_browser_off: true`.
 
+API 71 adds optional `dsh_approval_mode` to New Agent and `POST /api/spawn` for `harness: "dsh"`. Values outside the three below, including `null`, are rejected before launch. The field requires dsh.
+
+- `workspace-write` is the default. dsh asks for approval when a tool needs to widen its sandbox, for example to write outside the working directory.
+- `auto-review` loads the experimental reviewer and starts in Workspace mode. Run `/permission auto` in dsh to activate it. The reviewer adds a model request per supported tool call. Approved calls execute without the dsh sandbox. A reviewer denial asks the operator for approval.
+- `danger-full-access` requires explicit selection. It disables the dsh sandbox and approval prompts. Tools run with the OS user's permissions.
+
+Managed resume restores the saved launch choice. Auto review resumes active when the native session recorded Auto as its current preset. Otherwise it starts in Workspace mode. Run `/permission auto` again in a new session.
+
+Set `dir` to the folder containing the files the child will actually change. If it needs to edit across a repository, the repository root helps reduce requests to widen the sandbox.
+
 Claude child with a parent:
 
 ```bash
@@ -1003,6 +1058,8 @@ Success:
 With `standalone: true`, `parent` is fixed as empty and `PARENT_AGENT` is removed from subprocess environment. No synthetic self-mail is created; the first 4,000 task characters are passed directly to the launcher. A normal child creates an inbox message with the parent as sender plus a BCC audit copy for the parent (BCC raises no notification, so the parent is not woken by its own task); the registration summary / launcher prompt uses the first 80 characters. The Antigravity launcher passes the task directly to its CLI without separate task Mail.
 
 On macOS and WSL, the `gemini` entry from `/api/spawn-names` advertises `capabilities.standalone: true` and `capabilities.worktree_required: false`. Delegated launches require `resources` and create a worktree when `worktree` is omitted. With `worktree: false`, the child uses `dir` directly and checks and reserves resources against that directory. Managed MCP and hook files are loaded from a private launch directory. Git and `worktree_base` apply when creating a worktree.
+
+Standalone `gemini` agents inherit Antigravity's mode and terminal sandbox settings on launch and resume by default. Optional overrides are configured on the Dashboard host. [Dashboard standalone permissions](antigravity.en.md#dashboard-new-agent)
 
 Claude rejects `effort`. Codex accepts formal `gpt-*` IDs even when absent from cache; only an explicit `AGENTSTACK_CODEX_MODELS` restricts membership. The UI uses per-model effort metadata for choices and omitted defaults; explicit effort is passed through to Codex CLI for final validation. Omitted model and effort use the configured defaults, or the built-in policy when unset. Family aliases follow the newest eligible version in the fresh catalog, rejecting an absent family in a fresh catalog and using bundled fallback for unavailable or stale catalogs. Claude accepts well-formed formal IDs independently of local catalog membership or expiry; an explicit `AGENTSTACK_CLAUDE_MODELS` remains a strict allow-list, and invalid configuration blocks Claude launch. The fixed Claude default is `claude-opus-5-5`; it is rejected if an override excludes it and the request omits a model. Orrery never substitutes another model. See [Claude model catalog](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-configuration.md#claude-model-catalog).
 
@@ -1128,7 +1185,13 @@ External JSON is `targets:{epoch,name}`, `preview:{epoch,choice}`, `prepare:{epo
 
 Preview uses fresh shared-helper legacy admission and kernel birth, comparing socket/server/session/pane/UID/bridge incarnation before and after capture. Unknown helpers, OS facts or targets are refused; no Codex launch binding or registration DB is used. Fixed capture is limited to the last 120 lines/12 KiB displayed UTF-8, 64 KiB collected and 3 seconds overall. The actual serialized JSON response is capped at 16 KiB. ANSI/OSC/C0/C1/directional controls are removed; literal text, observation time and removal/truncation flags are returned. No preview body is cached. Collection overflow discards the body while preserving the ACK queue position. Missing termination after 3 seconds quarantines that control stream rather than reusing uncertain synchronization.
 
-Expanded terminal previews require `X-ORRERY-Mobile-Preview: 120/12288` on the loopback request. If either side is older, previews keep the 40-line/6-KiB limits; the newer reader validates text against the declared limits. Expanded responses still fit within 16 KiB of serialized JSON, shortening the tail further when quote escaping requires it. The relay sends UTF-8 without expanding non-ASCII characters into `\uXXXX`.
+Expanded terminal previews require `X-ORRERY-Mobile-Preview: <lines>/<bytes>` (at most 200 lines/16384 bytes, with `bytes` at least 4) on the loopback request. If either side is older, previews keep the 40-line/6-KiB limits; the newer reader validates text against the declared limits. A tail whose body carries `lines` or `bytes` also carries `history` (whether the pane has scrollback). A page request with `offset` (starting at 0) and, from the second page, the previous reply's `snapshot` returns `text`, `snapshot`, `offset`, `at_top`, `clipped`, and `truncated` from the copy taken when the reader first asked. If `snapshot` changes, the copy was rebuilt and the reader rebuilds its view. `clipped` means the copy dropped older rows. Expanded responses still fit within 16 KiB of serialized JSON, shortening the tail further when quote escaping requires it. The relay sends UTF-8 without expanding non-ASCII characters into `\uXXXX`.
+
+### Mobile current-turn input
+
+The reader opts in with `X-ORRERY-Mobile-Steer: 1` on `GET /view/terminal`. It offers **Current turn** when the response contains `enabled: true` and `steer: true`, the selected pane is verified, and the roster identifies a supported running editor. **Queue** remains the default. A Current turn review adds `mode: "steer"` to `prepare` and accepts an intent only when the response echoes that mode. The text must be one plain line of at most 4 KiB, with no attachments, references or approval selections.
+
+The relay accepts and forwards the single opt-in header only for capability, prepare, commit, status and cancel. A Steer intent retains its mode through commit, receipt checks and cancellation. The host verifies the live pane before attempting delivery. A refusal keeps the draft. An unknown outcome can be checked by receipt. Neither outcome automatically sends the text again.
 
 Prepare binds an unchanged UTF-8 line of at most 4 KiB. Limits are 16 pending confirmations, 256 result metadata entries/10 minutes, one simultaneous send per pane and 6 sends/minute per pane. Commit claims once and holds the same write lock from fresh pane validation through every chunk/Enter write, then releases it before awaiting all tmux ACKs. All ACKs within 5 seconds mean accepted; partial failure/timeout/error means unknown with no retries or remaining-chunk compensation. Status only queries. Program identity or task completion is not guaranteed: return to a shell, existing input, external writers and races after the final check remain possible. See the [mobile guide](https://github.com/gyroid-eth/orrery/blob/master/docs/en/mobile.md#inspect-a-pane-and-send-input-from-your-phone) for UI, enabling and disabling.
 

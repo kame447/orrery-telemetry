@@ -161,8 +161,8 @@ def test_mobile_preserves_workspace_restriction_and_uses_fixed_rejection_reason(
     value = dict(payload(catalog), harness='hermes', effort=None, computer=False, browser=False)
     assert store.launch('a'*32, value) == {
         'state':'failed', 'failure_reason':'workspace_not_allowed',
-        'failure_stage':'launcher',
-        'failure_text':'The launcher stopped. Details are in dashboard/logs/spawn.log on the computer.'}
+        'failure_stage':'settings',
+        'failure_text':'The launch folder cannot be used. Choose another folder.'}
     assert launches[0]['tools'] == {'screen_off':True, 'browser_off':True}
 
 
@@ -184,6 +184,86 @@ def test_standalone_antigravity_lists_and_launches_fixed_effort_models():
     request = dict(payload(catalog, configurable=False), harness='antigravity', effort=None)
     assert store.launch('a'*32, request) == {'state':'ready','name':'FixtureCurie'}
     assert submitted[0]['model'] == model and 'effort' not in submitted[0]
+
+
+def test_antigravity_catalog_groups_effort_variants_and_keeps_the_native_launch_id():
+    first = 'gemini-4-neon-high'
+    fixed = 'gemini-pro-orchestrator-low'
+    provider = {
+        'id':'gemini', 'efforts':['low','high'], 'model_efforts':{fixed:[]},
+        'capabilities':{'standalone':True, 'effort_required':True},
+        'models':[{'id':first}, {'id':'gemini-4-neon-low', 'default':True},
+                  {'id':fixed}, {'id':'gemini-fixture-extra'}],
+        'overflow_models':[fixed],
+        'harnesses':[{'id':'antigravity', 'available':True, 'default':True}],
+    }
+    submitted = []
+    def launch(body):
+        submitted.append(body)
+        return {'ok':True, 'child_name':'FixtureCurie'}
+
+    store = MobileSpawn(lambda: {**CATALOG, 'providers':[provider]}, launch, lambda _: {})
+    catalog = store.catalog('a'*32, configurable=False)
+    neon, pinned, other = catalog['models']
+    assert (neon['model'], neon['label'], neon['default']) == (first, 'gemini-4-neon', True)
+    assert 'overflow' not in neon
+    assert pinned['model'] == fixed and pinned['overflow'] is True and 'label' not in pinned
+    assert pinned['harnesses'][0]['effort_required'] is False
+    assert other['model'] == 'gemini-fixture-extra' and 'label' not in other
+    request = dict(payload(catalog, configurable=False), harness='antigravity', effort='low')
+    assert store.launch('a'*32, request) == {'state':'ready', 'name':'FixtureCurie'}
+    assert submitted[0]['model'] == first and submitted[0]['effort'] == 'low'
+
+
+@pytest.mark.parametrize('unsuffixed_first', [True, False])
+def test_antigravity_keeps_unsuffixed_and_effort_family_launches_separate(unsuffixed_first):
+    base = 'gemini-4-neon'
+    representative = base + '-xhigh'
+    other_variant = base + '-medium'
+    provider = {
+        'id':'gemini', 'capabilities':{'standalone':True, 'effort_required':True},
+        'efforts':['low','high','medium','xhigh'],
+        'model_efforts':{base:['low','high'], representative:['medium','xhigh'],
+                         other_variant:['medium','xhigh']},
+        'harnesses':[{'id':'antigravity', 'available':True, 'default':True}],
+    }
+    ids = [base, representative, other_variant] if unsuffixed_first else [representative, base, other_variant]
+    provider['models'] = [{'id':model, 'default':model == other_variant} for model in ids]
+    submitted = []
+
+    def launch(body):
+        submitted.append(body)
+        return {'ok':True, 'child_name':'FixtureCurie'}
+
+    store = MobileSpawn(lambda: {**CATALOG, 'providers':[provider]}, launch, lambda _: {})
+    catalog = store.catalog('a'*32, configurable=False)
+    assert [model['model'] for model in catalog['models']] == ids[:2]
+    native = next(model for model in catalog['models'] if model['model'] == base)
+    grouped = next(model for model in catalog['models'] if model['model'] == representative)
+    assert 'label' not in native and native['default'] is False
+    assert grouped['label'] == f'{base} (per-effort)' and grouped['default'] is True
+    assert native['harnesses'][0]['efforts'] == ['low','high']
+    assert grouped['harnesses'][0]['efforts'] == ['medium','xhigh']
+
+    chosen_efforts = {base:'high', representative:'medium'}
+    for index, model in enumerate(ids[:2]):
+        request = dict(payload(catalog, configurable=False), harness='antigravity',
+                       model=index, effort=chosen_efforts[model], receipt=f'{index + 1:032x}')
+        assert store.launch('a'*32, request) == {'state':'ready', 'name':'FixtureCurie'}
+    assert [(body['model'], body['effort']) for body in submitted] == [
+        (model, chosen_efforts[model]) for model in ids[:2]
+    ]
+
+
+def test_catalog_serializes_only_true_overflow_flags():
+    provider = {**CATALOG['providers'][0],
+                'models':[{'id':'fixture-listed'}, {'id':'fixture-marked', 'overflow':True},
+                          {'id':'fixture-current', 'overflow':False}],
+                'overflow_models':['fixture-listed']}
+    store = MobileSpawn(lambda: {**CATALOG, 'providers':[provider]}, None, None)
+    listed, marked, current = store.catalog('a'*32, configurable=False)['models']
+    assert listed['overflow'] is True and marked['overflow'] is True
+    assert 'overflow' not in current
 
 
 def test_standalone_antigravity_forwards_only_offered_managed_tools():
@@ -455,3 +535,42 @@ def test_catalog_carries_the_ego_unavailable_reason():
     store = MobileSpawn(lambda: source, lambda _: {'ok': True}, lambda _: {})
     catalog = store.catalog('a' * 32, configurable=True)
     assert catalog['browser_ego_reason'].startswith('ego lite is waiting')
+    assert 'browser_ego_profiles' not in catalog
+
+
+@pytest.mark.parametrize(('browser', 'expected'), [
+    ({'public_profile': None}, {'public':False, 'login':False, 'login_count':0}),
+    ({'public_profile': {'id':'fixture-profile'}, 'login_profile_count':2},
+     {'public':True, 'login':False, 'login_count':2}),
+    ({'login_profiles': [{'id':'fixture-profile'}]}, {'public':False, 'login':True, 'login_count':1}),
+    ({'login_profile_count': True}, {'public':False, 'login':False, 'login_count':0}),
+])
+def test_catalog_exposes_only_ego_profile_availability(browser, expected):
+    store = MobileSpawn(lambda: {**local_catalog(), 'browser':browser}, None, None)
+    catalog = store.catalog('a' * 32, configurable=True)
+    assert catalog['browser_ego_profiles'] == expected
+    assert 'fixture-profile' not in json.dumps(catalog)
+
+
+@pytest.mark.parametrize(('result', 'reason'), [
+    ({'failure': {'code':'browser_setup'}}, 'browser_setup'),
+    ({'failure': {'code':'ego_profile_setup'}}, 'browser_setup'),
+    ({'failure': {'code':'launch_folder'}}, 'launch_directory'),
+    ({'error':'ego_public_profile_required: set the public profile in Settings'}, 'browser_setup'),
+    ({'error':'ego_public_profile_required: set the public profile in Settings',
+      'failure':{'code':'launcher_exit'}}, 'browser_setup'),
+    ({'result':{'error':'ego_public_profile_required: set the public profile in Settings',
+                'failure':{'code':'launcher_exit', 'registration_retained':True}}}, 'check_graph'),
+    ({'error':'ego_public_profile_required: set the public profile in Settings',
+      'failure':{'code':'launcher_exit'}, 'cleanup_incomplete':True}, 'check_graph'),
+    ({'error':'ego_not_running'}, 'browser_setup'),
+    ({'error':'My Browser changed in Settings.'}, 'browser_setup'),
+    ({'error':'Choose a directory allowed by AGENTSTACK_SPAWN_ROOTS'}, 'launch_directory'),
+])
+def test_mobile_receipt_classifies_preflight_without_launcher_details(result, reason):
+    receipt = relay.mobile_spawn.Receipt('a' * 32, 0.0, state='failed')
+    receipt.failed({**result, 'detail':'private fixture detail'})
+    public = receipt.public()
+    assert (public['failure_reason'], public['failure_stage']) == (reason, 'settings')
+    assert 'spawn.log' not in public['failure_text']
+    assert 'private fixture detail' not in json.dumps(public)

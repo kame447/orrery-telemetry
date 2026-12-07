@@ -22,14 +22,14 @@ import subprocess
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
-from typing import Annotated, Any, AsyncContextManager, Callable, Optional, Protocol, cast
+from typing import Annotated, Any, AsyncContextManager, Callable, Literal, Optional, Protocol, cast
 from urllib.parse import parse_qsl
 import uuid
 
@@ -38,7 +38,7 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from git import Repo
 from git.exc import InvalidGitRepositoryError, NoSuchPathError
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import asc as _sa_asc, bindparam, delete as _sa_delete, desc as _sa_desc, func, or_ as _sa_or, select as _sa_select, text, update as _sa_update
 from sqlalchemy.exc import IntegrityError, NoResultFound, OperationalError, TimeoutError as SATimeoutError
 from sqlalchemy.orm import aliased, defer
@@ -66,7 +66,9 @@ from .search_query import (
     _quote_hyphenated_tokens as _quote_hyphenated_tokens,
     _sanitize_fts_query,
 )
-from .single_scope import InstanceScope, ScopeError, SINGLE_SCOPE_KEY, read_instance_scope
+from .single_scope import (
+    InstanceScope, ScopeError, SINGLE_SCOPE_KEY, read_instance_scope, read_legacy_attachment_paths,
+)
 from .model_normalize import display_model, normalize_model
 from .db import (
     NEXT_MESSAGE_ID,
@@ -112,6 +114,30 @@ from .storage import (
     write_file_reservation_records,
     write_message_bundle,
 )
+from .peer_mail_service import (
+    MAIL_CAPABILITY_PEER_V1,
+    PeerMailService,
+    PeerMailServiceError,
+    parse_peer_address,
+)
+from .peer_mail_store import PeerMailStoreError, verify_peer_mail_db_binding
+from .tool_descriptions import PEER_MAIL_TOOL_DESCRIPTIONS
+
+
+class PeerOpaqueRef(BaseModel):
+    """Strict versioned opaque reference object {'v': 1, 'ref': '<opaque>'} for Peer-Mail v1."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    v: Literal[1]
+    ref: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]{16,128}$")
+
+    @field_validator("v", mode="before")
+    @classmethod
+    def _validate_strict_version(cls, value: Any) -> int:
+        if type(value) is not int or value != 1:
+            raise ValueError("v must be integer 1")
+        return value
 from .utils import (
     generate_agent_name,
     sanitize_agent_name,
@@ -187,6 +213,17 @@ def asc(value: Any) -> Any:
 
 def desc(value: Any) -> Any:
     return _sa_desc(value)
+
+
+# SQLite has shipped 999, 32,766 and 250,000 as its per-statement variable
+# ceiling. Keep one IN list below all of them so a recipient batch can never
+# depend on which build is serving Mail.
+_SQL_IN_BIND_LIMIT = 500
+
+
+def _sql_chunks(values: Sequence[Any], size: int = _SQL_IN_BIND_LIMIT) -> Iterator[Sequence[Any]]:
+    for start in range(0, len(values), size):
+        yield values[start:start + size]
 
 
 @contextlib.contextmanager
@@ -3235,7 +3272,9 @@ async def _generate_unique_agent_name(
     archive = await ensure_archive(settings, project.slug)
 
     async def available(candidate: str) -> bool:
-        return not await _agent_name_exists(project, candidate) and not (archive.root / "agents" / candidate).exists()
+        return (not _is_cutover_name(project, candidate)
+                and not await _agent_name_exists(project, candidate)
+                and not (archive.root / "agents" / candidate).exists())
 
     mode = getattr(settings, "agent_name_enforcement_mode", "coerce").lower()
     if name_hint:
@@ -3333,8 +3372,11 @@ async def _get_or_create_agent(
 ) -> Agent:
     if project.id is None:
         raise ValueError("Project must have an id before creating agents.")
-    legacy = (await _get_agent(project, name or "")
-              if getattr(project, "_origin_agents", None) is not None else None)
+    origin = getattr(project, "_origin_agents", None)
+    # With a retained key, a name nobody holds registers a new agent like an
+    # omitted key does; the loop below still refuses every agent from the cutover.
+    legacy = (await _find_origin_agent(project, name, origin)
+              if origin is not None and name and sanitize_agent_name(name) else None)
     mode = getattr(settings, "agent_name_enforcement_mode", "coerce").lower()
     if create_only:
         # The approved name must be the exact name inserted, never an alias
@@ -3493,7 +3535,7 @@ async def _get_or_create_agent(
             if legacy is not None:
                 agent = await session.get(Agent, legacy.id)
                 if agent is None or agent.project_id != project.id:
-                    raise ToolExecutionError("NOT_FOUND", "The agent does not match the original Mail project.")
+                    raise _origin_mismatch()
                 agent = await update_existing_agent(session, agent)
                 break
             # Preserve exact legacy names, then detect their normalized aliases.
@@ -3511,8 +3553,20 @@ async def _get_or_create_agent(
             if agent:
                 if create_only:
                     raise ValueError("Create-only registration refuses an existing identity")
+                if origin is not None and _is_cutover_agent(project, agent):
+                    raise _origin_mismatch()
                 agent = await update_existing_agent(session, agent)
                 break
+
+            if _is_cutover_name(project, desired_name):
+                # A name from any retained roster keeps pointing at its cutover
+                # agent, so a new row with that name would shadow the lookup.
+                raise ToolExecutionError(
+                    "INVALID_ARGUMENT",
+                    f"Agent name '{desired_name}' was used at the Mail scope cutover and cannot be reused.",
+                    recoverable=True,
+                    data={"provided_name": desired_name},
+                )
 
             candidate = Agent(
                 project_id=project.id,
@@ -3646,17 +3700,63 @@ def _resolve_agent_from_rows(agents: Sequence[Agent], name: str) -> Optional[Age
     )
 
 
-async def _get_origin_agent(project: Project, name: str, origin: dict[str, int]) -> Agent:
-    from_id = next(
-        (origin[key] for key in _agent_name_lookup_values(name) if key in origin),
-        None,
-    )
-    if from_id is not None:
-        async with get_session() as session:
+def _origin_mismatch() -> ToolExecutionError:
+    return ToolExecutionError("NOT_FOUND", "The agent does not match the original Mail project.")
+
+
+def _is_cutover_agent(project: Project, agent: Agent) -> bool:
+    return agent.id in project.__dict__["_instance_scope"].cutover_agent_ids
+
+
+def _cutover_agent_names(project: Project) -> frozenset[str]:
+    """Names that must not be taken by a new agent in instance scope."""
+    scope = project.__dict__.get("_instance_scope")
+    return scope.cutover_agent_names if scope is not None else frozenset()
+
+
+def _is_cutover_name(project: Project, name: str) -> bool:
+    """True when a raw or sanitized spelling was a retained roster name."""
+    reserved = _cutover_agent_names(project)
+    if name.lower() in reserved:
+        return True
+    normalized = sanitize_agent_name(name)
+    return normalized is not None and normalized.lower() in reserved
+
+
+async def _find_origin_agent(project: Project, name: str, origin: dict[str, int]) -> Optional[Agent]:
+    """Resolve a name given with a retained project key; None when no agent has it.
+
+    A name the key had at the cutover keeps its original agent, and any other
+    agent from the cutover is refused, so a name cannot reach another
+    project's agent. An agent registered after the cutover is in no origin
+    list and every retained key reaches it: bindings written before the
+    cutover keep sending these keys.
+    """
+    lookup_values = _agent_name_lookup_values(name)
+    from_id = next((origin[key] for key in lookup_values if key in origin), None)
+    async with get_session() as session:
+        if from_id is not None:
             agent = await session.get(Agent, from_id)
-        if agent is not None and agent.project_id == project.id:
-            return agent
-    raise ToolExecutionError("NOT_FOUND", "The agent does not match the original Mail project.")
+            if agent is not None and agent.project_id == project.id:
+                return agent
+            raise _origin_mismatch()
+        result = await session.execute(
+            select(Agent).where(
+                Agent.project_id == project.id,
+                func.lower(Agent.name).in_(lookup_values),
+            )
+        )
+        agent = _resolve_agent_from_rows(result.scalars().all(), name)
+    if agent is not None and _is_cutover_agent(project, agent):
+        raise _origin_mismatch()
+    return agent
+
+
+async def _get_origin_agent(project: Project, name: str, origin: dict[str, int]) -> Agent:
+    agent = await _find_origin_agent(project, name, origin)
+    if agent is None:
+        raise _origin_mismatch()
+    return agent
 
 
 def _split_qualified_recipient(name: str) -> tuple[str | None, str]:
@@ -3764,15 +3864,32 @@ async def _approve_planned_local_contacts(
 async def _instance_recipients(project: Project, names: Sequence[str]) -> list[str]:
     """Resolve every address before contact automation can change any state."""
     scope = project.__dict__["_instance_scope"]
-    resolved = []
-    for name in names:
-        key, agent_name = _split_qualified_recipient(name)
-        target_project = project if key is None else _select_instance_project(scope, key)
-        agent = await _get_agent(target_project, agent_name)
-        if agent.retired_at is not None:
-            raise ToolExecutionError("RECIPIENT_RETIRED", "The addressed agent is retired.")
-        resolved.append(agent.name)
-    return resolved
+    if not names:
+        return []
+    # Group by the key that selects a project: with many addresses, one batch
+    # per group replaces one query per recipient. Each caller (TO, CC and BCC
+    # are separate calls) gets its own batches. The roster is unchanged for the
+    # lifetime of the scope, so the cutover checks are cached as well.
+    groups: dict[str | None, list[tuple[int, str]]] = {}
+    targets: dict[str | None, Project] = {}
+    for index, address in enumerate(names):
+        key, agent_name = _split_qualified_recipient(address)
+        # Only caller-supplied addresses are checked here; expanded names from
+        # the roster or a broadcast are already stored identities.
+        _reject_placeholder_agent_name(agent_name)
+        if key not in groups:
+            groups[key] = []
+            targets[key] = project if key is None else _select_instance_project(scope, key)
+        groups[key].append((index, agent_name))
+    resolved: dict[int, str] = {}
+    for key, group in groups.items():
+        agents = await _get_agents_batch(targets[key], [agent_name for _, agent_name in group])
+        for index, agent_name in group:
+            agent = agents[agent_name]
+            if agent.retired_at is not None:
+                raise ToolExecutionError("RECIPIENT_RETIRED", "The addressed agent is retired.")
+            resolved[index] = agent.name
+    return [resolved[index] for index in range(len(names))]
 
 
 def _instance_contact_key(scope: InstanceScope, key: str | None, qualifier: str | None) -> str | None:
@@ -3806,6 +3923,37 @@ async def _get_unique_project_by_agent_name(name: str) -> Optional[Project]:
     return None
 
 
+_AGENT_PLACEHOLDER_PATTERNS = (
+    "YOUR_AGENT",
+    "YOUR_AGENT_NAME",
+    "AGENT_NAME",
+    "PLACEHOLDER",
+    "<AGENT>",
+    "{AGENT}",
+    "$AGENT",
+)
+
+
+def _reject_placeholder_agent_name(name: str) -> None:
+    """Refuse a name that means an unconfigured template, before any lookup."""
+    name_upper = name.upper().strip()
+    for pattern in _AGENT_PLACEHOLDER_PATTERNS:
+        if pattern in name_upper:
+            raise ToolExecutionError(
+                "CONFIGURATION_ERROR",
+                f"Detected placeholder value '{name}' instead of a real agent name. "
+                f"This typically means a hook or integration script hasn't been configured yet. "
+                f"Replace placeholder values with your actual agent name (e.g., 'BlueMountain').",
+                recoverable=True,
+                data={
+                    "parameter": "agent_name",
+                    "provided": name,
+                    "detected_placeholder": pattern,
+                    "fix_hint": "Update AGENT_MAIL_AGENT or agent_name in your configuration",
+                },
+            )
+
+
 async def _get_agent(project: Project, name: str) -> Agent:
     """Get agent by name with helpful error messages and suggestions."""
     await ensure_schema()
@@ -3820,31 +3968,7 @@ async def _get_agent(project: Project, name: str) -> Agent:
         )
 
     # Detect placeholder values (indicates unconfigured hooks/settings)
-    _agent_placeholder_patterns = [
-        "YOUR_AGENT",
-        "YOUR_AGENT_NAME",
-        "AGENT_NAME",
-        "PLACEHOLDER",
-        "<AGENT>",
-        "{AGENT}",
-        "$AGENT",
-    ]
-    name_upper = name.upper().strip()
-    for pattern in _agent_placeholder_patterns:
-        if pattern in name_upper or name_upper == pattern:
-            raise ToolExecutionError(
-                "CONFIGURATION_ERROR",
-                f"Detected placeholder value '{name}' instead of a real agent name. "
-                f"This typically means a hook or integration script hasn't been configured yet. "
-                f"Replace placeholder values with your actual agent name (e.g., 'BlueMountain').",
-                recoverable=True,
-                data={
-                    "parameter": "agent_name",
-                    "provided": name,
-                    "detected_placeholder": pattern,
-                    "fix_hint": "Update AGENT_MAIL_AGENT or agent_name in your configuration",
-                },
-            )
+    _reject_placeholder_agent_name(name)
 
     lookup_values = _agent_name_lookup_values(name)
     normalized_name = sanitize_agent_name(name)
@@ -3952,20 +4076,49 @@ async def _get_agents_batch(project: Project, names: Sequence[str]) -> dict[str,
             seen.add(lowered)
             lowered_names.append(lowered)
 
+    origin = getattr(project, "_origin_agents", None)
+    origin_ids: dict[str, int] = {}
+    if origin is not None:
+        for name, lookup_values in lookup_values_by_name.items():
+            from_id = next((origin[value] for value in lookup_values if value in origin), None)
+            if from_id is not None:
+                origin_ids[name] = from_id
+
+    agents: list[Agent] = []
     async with get_session() as session:
-        result = await session.execute(
-            select(Agent).where(Agent.project_id == project.id, func.lower(Agent.name).in_(lowered_names))
-        )
-        agents = result.scalars().all()
+        # One name can contribute two lookup spellings and a roster-mapped
+        # name adds an id, so keep each statement's bind list under the
+        # smallest SQLite ceiling instead of combining them into one query.
+        for chunk in _sql_chunks(sorted(set(origin_ids.values()))):
+            result = await session.execute(
+                select(Agent).where(Agent.project_id == project.id, Agent.id.in_(chunk))
+            )
+            agents.extend(result.scalars().all())
+        for chunk in _sql_chunks(lowered_names):
+            result = await session.execute(
+                select(Agent).where(
+                    Agent.project_id == project.id,
+                    func.lower(Agent.name).in_(chunk),
+                )
+            )
+            agents.extend(result.scalars().all())
 
     by_lower = {agent.name.lower(): agent for agent in agents}
+    by_id = {agent.id: agent for agent in agents}
     resolved: dict[str, Agent] = {}
     missing: list[str] = []
     for name in names:
-        agent = next(
-            (by_lower[value] for value in lookup_values_by_name.get(name, ()) if value in by_lower),
-            None,
-        )
+        if name in origin_ids:
+            agent = by_id.get(origin_ids[name])
+            if agent is None or agent.project_id != project.id:
+                raise _origin_mismatch()
+        else:
+            agent = next(
+                (by_lower[value] for value in lookup_values_by_name.get(name, ()) if value in by_lower),
+                None,
+            )
+            if agent is not None and origin is not None and _is_cutover_agent(project, agent):
+                raise _origin_mismatch()
         if agent is None:
             missing.append(name)
         else:
@@ -4018,11 +4171,16 @@ async def _get_agents_batch_lenient(project: Project, names: Sequence[str]) -> d
             seen.add(lowered)
             lowered_names.append(lowered)
 
+    agents: list[Agent] = []
     async with get_session() as session:
-        result = await session.execute(
-            select(Agent).where(Agent.project_id == project.id, func.lower(Agent.name).in_(lowered_names))
-        )
-        agents = result.scalars().all()
+        for chunk in _sql_chunks(lowered_names):
+            result = await session.execute(
+                select(Agent).where(
+                    Agent.project_id == project.id,
+                    func.lower(Agent.name).in_(chunk),
+                )
+            )
+            agents.extend(result.scalars().all())
 
     # Build lookup by lowercase name
     by_lower = {agent.name.lower(): agent for agent in agents}
@@ -4807,9 +4965,20 @@ async def _list_inbox(
             stmt = stmt.where(cast(Any, func.lower(Message.topic)) == topic.lower())
         result = await session.execute(stmt)
         rows = result.all()
+        mapped = {}
+        if project.__dict__.get("_instance_scope") is not None:
+            mapped = await read_legacy_attachment_paths(
+                session, [message.id for message, _, _ in rows if message.id is not None and message.attachments],
+            )
     messages: list[dict[str, Any]] = []
     for message, recipient_kind, sender_name in rows:
         payload = _message_to_dict(message, include_body=include_bodies)
+        if paths := mapped.get(message.id):
+            payload["attachments"] = [
+                {key: paths.get(value, value) if key in ("path", "original_path") and isinstance(value, str)
+                 else value for key, value in item.items()}
+                for item in message.attachments
+            ]
         payload["from"] = sender_name
         payload["kind"] = recipient_kind
         messages.append(payload)
@@ -5203,7 +5372,7 @@ async def _update_recipient_timestamp(
     return now
 
 
-def build_mcp_server() -> FastMCP:
+def build_mcp_server(peer_mail_service: PeerMailService | None = None) -> FastMCP:
     """Create and configure the FastMCP server instance."""
     settings: Settings = get_settings()
     lifespan = _lifespan_factory(settings)
@@ -5214,6 +5383,11 @@ def build_mcp_server() -> FastMCP:
         "Outputs are JSON by default; pass format='toon' (or set AGENTSTACK_MAIL_OUTPUT_FORMAT=toon) to receive "
         "{format:'toon', data:'<TOON>'}."
     )
+    if peer_mail_service is not None:
+        instructions += (
+            ' For new remote peer messages use to: ["Name@machine"] with mail_capability="peer_mail_v1" and request_uuid; '
+            "reply_message with peer_message_ref automatically returns to the original remote sender and machine."
+        )
 
     mcp = CompatibilityFastMCP(
         name=SERVICE_IDENTITY["display_name"], instructions=instructions, lifespan=lifespan
@@ -5541,16 +5715,21 @@ def build_mcp_server() -> FastMCP:
         from .enrollment import ensure_mail_instance
         scope = await _current_instance_scope()
         instance = await ensure_mail_instance()
-        return {
+        capabilities: dict[str, Any] = {"single_scope_v1": True}
+        payload: dict[str, Any] = {
             "status": "ok",
             "server_instance_id": instance.instance_id,
             "scope_mode": "instance" if scope is not None else "project",
-            "capabilities": {"single_scope_v1": True},
+            "capabilities": capabilities,
             "environment": settings.environment,
             "http_host": settings.http.host,
             "http_port": settings.http.port,
             "database_url": settings.database.url,
         }
+        if peer_mail_service is not None and scope is not None:
+            capabilities[MAIL_CAPABILITY_PEER_V1] = True
+            payload["mail_capability"] = MAIL_CAPABILITY_PEER_V1
+        return payload
 
     @mcp.tool(name="ensure_project")
     @_instrument_tool("ensure_project", cluster=CLUSTER_SETUP, capabilities={"infrastructure", "storage"}, complexity="low", project_arg="human_key")
@@ -6885,6 +7064,18 @@ def build_mcp_server() -> FastMCP:
         """
         project = await _get_project_by_identifier(project_key)
 
+        # Caller-supplied destinations are checked before broadcast expansion
+        # or contact automation can act on them. Names expanded from stored
+        # identities (a broadcast) are not checked here.
+        for value in (to, cc, bcc):
+            addresses = ([value] if isinstance(value, str)
+                         else value if isinstance(value, list) else [])
+            for address in addresses:
+                if not isinstance(address, str):
+                    continue
+                _, agent_name = _split_qualified_recipient(address)
+                _reject_placeholder_agent_name(agent_name)
+
         # Validate topic format if provided
         instance_scope = getattr(project, "_instance_scope", None)
         if topic is not None:
@@ -6911,21 +7102,27 @@ def build_mcp_server() -> FastMCP:
             await ensure_schema()
             async with get_session() as _bcast_session:
                 _bcast_cutoff = _aware_utc() - timedelta(days=30)
-                eligible = select(Agent.name, Agent.contact_policy, Agent.retired_at).where(
+                eligible = select(Agent.id, Agent.name, Agent.contact_policy, Agent.retired_at).where(
                     cast(Any, Agent.project_id == project.id),
                     cast(Any, Agent.last_active_ts > _bcast_cutoff),
                 )
                 origin = getattr(project, "_origin_agents", None)
-                if origin is not None:
-                    eligible = eligible.where(cast(Any, Agent.id).in_(origin.values()))
                 _bcast_result = await _bcast_session.execute(eligible)
                 _bcast_rows = _bcast_result.all()
+                if origin is not None:
+                    # The key's own agents from the cutover, and everyone
+                    # registered since. Filtering here keeps a roster of any
+                    # size out of the SQL variable list.
+                    cutover = project.__dict__["_instance_scope"].cutover_agent_ids
+                    own = set(origin.values())
+                    _bcast_rows = [row for row in _bcast_rows
+                                   if row[0] in own or row[0] not in cutover]
             sender_lower = sender_name.lower().strip()
             to = [
-                row[0] for row in _bcast_rows
-                if row[0].lower() != sender_lower
-                and (row[1] or "auto").lower() != "block_all"
-                and row[2] is None  # skip retired agents
+                row[1] for row in _bcast_rows
+                if row[1].lower() != sender_lower
+                and (row[2] or "auto").lower() != "block_all"
+                and row[3] is None  # skip retired agents
             ]
             if not to:
                 await ctx.info("[warn] Broadcast: no eligible recipients found (sender is the only active agent).")
@@ -7419,10 +7616,15 @@ def build_mcp_server() -> FastMCP:
 
             unknown_local: set[str] = set()
 
-            async def _route(name_list: list[str], kind: str) -> None:
+            async def _route(name_list: list[str], kind: str, *, validate: bool = True) -> None:
                 local = local_recipients[kind]
                 for raw in name_list:
                     name = raw.strip()
+                    # Only caller-provided names are checked. A broadcast
+                    # expands stored identities, including names that contain
+                    # a template word, into this list.
+                    if validate:
+                        _reject_placeholder_agent_name(name)
                     keys = _agent_name_lookup_values(name)
                     if not keys:
                         unknown_local.add(raw)
@@ -7466,7 +7668,7 @@ def build_mcp_server() -> FastMCP:
                     )
                     bucket[kind].append(target_agent.name)
 
-            await _route(to, "to")
+            await _route(to, "to", validate=not broadcast)
             await _route(cc or [], "cc")
             await _route(bcc or [], "bcc")
 
@@ -7482,7 +7684,7 @@ def build_mcp_server() -> FastMCP:
                         logger.exception("Failed to auto-register recipient %r in project %r", missing, project.human_key)
                 unknown_local.difference_update(newly_registered)
                 if newly_registered:
-                    await _route(list(newly_registered), "to")
+                    await _route(list(newly_registered), "to", validate=False)
 
             if unknown_local:
                 missing_local = sorted(name for name in unknown_local if name)
@@ -7772,6 +7974,9 @@ def build_mcp_server() -> FastMCP:
         to_names = to or [original_sender.name]
         cc_list = cc or []
         bcc_list = bcc or []
+        for address in (to or []) + (cc or []) + (bcc or []):
+            _, agent_name = _split_qualified_recipient(address)
+            _reject_placeholder_agent_name(agent_name)
         if getattr(project, "_instance_scope", None) is not None:
             if to:
                 to_names = await _instance_recipients(project, to_names)
@@ -12655,6 +12860,487 @@ def build_mcp_server() -> FastMCP:
         )
 
     # No explicit output-schema transform; the tool returns ToolResult with {"result": ...}
+
+    if peer_mail_service is not None:
+        # Enforce mandatory instance-scope + isolated-DB + peer-table/trigger gate
+        # AND exact DB/instance_id binding with normal Mail settings BEFORE exposing any remote schema!
+        peer_mail_service.store.verify_ready()
+        verify_peer_mail_db_binding(settings.database.url, peer_mail_service.store)
+
+        _local_whois = whois
+        _local_send_message = send_message
+        _local_reply_message = reply_message
+        _local_fetch_inbox = fetch_inbox
+
+        async def _require_peer_instance_scope() -> InstanceScope:
+            scope = await _current_instance_scope()
+            if scope is None:
+                raise ToolExecutionError(
+                    "PREFLIGHT_FAILED",
+                    "PREFLIGHT_FAILED: Peer-Mail v1 requires instance scope on both endpoints "
+                    "(local scope_mode='project'). Verify health_check.scope_mode == 'instance' "
+                    "on both Mail servers before using remote peer mail.",
+                    recoverable=True,
+                )
+            return scope
+
+        def _validate_mail_capability(value: Optional[str]) -> bool:
+            if value is None:
+                return False
+            if value != MAIL_CAPABILITY_PEER_V1:
+                raise ToolExecutionError(
+                    "PEER_MAIL_UNSUPPORTED",
+                    f"PEER_MAIL_UNSUPPORTED: Unsupported mail_capability {value!r}; expected {MAIL_CAPABILITY_PEER_V1!r}.",
+                    recoverable=True,
+                )
+            return True
+
+        def _require_explicit_peer_capability(wants_peer: bool, *, tool_name: str) -> None:
+            if not wants_peer:
+                raise ToolExecutionError(
+                    "PEER_MAIL_UNSUPPORTED",
+                    f"PEER_MAIL_UNSUPPORTED: Remote peer {tool_name} requires explicit mail_capability='{MAIL_CAPABILITY_PEER_V1}'.",
+                    recoverable=True,
+                )
+
+        def _require_authenticated_owner(agent_obj: Agent, token: Optional[str], *, tool_name: str) -> None:
+            if token is None:
+                return
+            if not agent_obj.registration_token:
+                raise ToolExecutionError(
+                    "NOT_AUTHORIZED",
+                    f"NOT_AUTHORIZED: Remote {tool_name} requires agent '{agent_obj.name}' to have a persisted owner token.",
+                    recoverable=False,
+                )
+            if not isinstance(token, str) or not token or not hmac.compare_digest(token, agent_obj.registration_token):
+                raise ToolExecutionError(
+                    "NOT_AUTHORIZED",
+                    f"NOT_AUTHORIZED: Remote {tool_name} requires a valid sender_token for agent '{agent_obj.name}'.",
+                    recoverable=False,
+                )
+
+        def _is_peer_recipient(address: str, project_obj: Project) -> bool:
+            parsed = parse_peer_address(address)
+            if parsed is None:
+                return False
+            _, label = parsed
+            if peer_mail_service.is_remote_address(address):
+                return True
+            inst = getattr(project_obj, "_instance_scope", None)
+            if inst is not None and label not in inst.legacy_agents and label != project_obj.slug:
+                return True
+            return False
+
+        mcp.remove_tool("whois")
+
+        @mcp.tool(name="whois")
+        @_instrument_tool("whois", cluster=CLUSTER_IDENTITY, capabilities={"identity", "audit"}, project_arg="project_key", agent_arg="agent_name")
+        async def whois_peer_v1(
+            ctx: Context,
+            *,
+            project_key: PublishedScopeArgument = None,
+            agent_name: str,
+            include_recent_commits: bool = True,
+            commit_limit: int = 5,
+            format: Optional[str] = None,
+            caller_agent_name: Optional[str] = None,
+            sender_token: Optional[str] = None,
+            mail_capability: Optional[str] = None,
+        ) -> dict[str, Any]:
+            wants_peer = _validate_mail_capability(mail_capability)
+            parsed = parse_peer_address(agent_name)
+            project = await _get_project_by_identifier(project_key) if (wants_peer or parsed is not None or caller_agent_name is not None) else None
+            is_remote_target = parsed is not None and project is not None and _is_peer_recipient(agent_name, project)
+            has_remote_indicator = is_remote_target or (caller_agent_name is not None)
+            if has_remote_indicator and not wants_peer:
+                _require_explicit_peer_capability(False, tool_name="whois")
+            if wants_peer:
+                await _require_peer_instance_scope()
+                if parsed is None:
+                    raise ToolExecutionError(
+                        "INVALID_ARGUMENT",
+                        f"INVALID_ARGUMENT: Remote whois expects '@Name@machine' or 'Name@machine', got {agent_name!r}.",
+                        recoverable=True,
+                    )
+                if not caller_agent_name:
+                    raise ToolExecutionError(
+                        "INVALID_ARGUMENT",
+                        "INVALID_ARGUMENT: caller_agent_name is required for remote peer whois on a direct server.",
+                        recoverable=True,
+                    )
+                assert project is not None
+                caller = await _get_agent(project, caller_agent_name)
+                _require_authenticated_owner(caller, sender_token, tool_name="whois")
+                if caller.id is None:
+                    raise ToolExecutionError("NOT_AUTHORIZED", "NOT_AUTHORIZED: Caller agent has no persistent id.")
+                try:
+                    return peer_mail_service.remote_whois(
+                        caller_agent_id=int(caller.id),
+                        address=agent_name,
+                    )
+                except (PeerMailServiceError, PeerMailStoreError) as exc:
+                    raise ToolExecutionError(exc.code, f"{exc.code}: {exc}", recoverable=True) from exc
+            return await _local_whois.fn(
+                ctx,
+                project_key=project_key,
+                agent_name=agent_name,
+                include_recent_commits=include_recent_commits,
+                commit_limit=commit_limit,
+                format=format,
+            )
+
+        mcp.remove_tool("send_message")
+
+        @mcp.tool(name="send_message")
+        @_instrument_tool(
+            "send_message",
+            cluster=CLUSTER_MESSAGING,
+            capabilities={"messaging", "write"},
+            project_arg="project_key",
+            agent_arg="sender_name",
+        )
+        async def send_message_peer_v1(
+            ctx: Context,
+            *,
+            project_key: PublishedScopeArgument = None,
+            sender_name: Optional[str] = None,
+            to: Optional[list[str]] = None,
+            subject: str,
+            body_md: str,
+            cc: Optional[list[str]] = None,
+            bcc: Optional[list[str]] = None,
+            attachment_paths: Optional[list[str]] = None,
+            convert_images: Optional[bool] = None,
+            importance: str = "normal",
+            ack_required: bool = False,
+            thread_id: Optional[str] = None,
+            broadcast: bool = False,
+            topic: Optional[str] = None,
+            auto_contact_if_blocked: bool = False,
+            sender_token: Optional[str] = None,
+            format: Optional[str] = None,
+            caller_agent_name: Optional[str] = None,
+            peer_recipient_ref: Optional[PeerOpaqueRef] = None,
+            request_uuid: Optional[str] = None,
+            mail_capability: Optional[str] = None,
+        ) -> dict[str, Any]:
+            wants_peer = _validate_mail_capability(mail_capability)
+            project = await _get_project_by_identifier(project_key)
+            to_list = to if isinstance(to, list) else []
+            all_addrs = [
+                addr
+                for group in (to_list, cc or [], bcc or [])
+                if isinstance(group, list)
+                for addr in group
+                if isinstance(addr, str)
+            ]
+            has_remote_indicator = (
+                (peer_recipient_ref is not None)
+                or (request_uuid is not None)
+                or (caller_agent_name is not None)
+                or any(_is_peer_recipient(addr, project) for addr in all_addrs)
+            )
+            if has_remote_indicator and not wants_peer:
+                _require_explicit_peer_capability(False, tool_name="send_message")
+            if wants_peer:
+                await _require_peer_instance_scope()
+                if broadcast:
+                    raise ToolExecutionError(
+                        "INVALID_ARGUMENT",
+                        "INVALID_ARGUMENT: peer_mail_v1 does not allow broadcast with remote recipients.",
+                        recoverable=True,
+                    )
+                if topic is not None:
+                    topic = topic.strip()
+                    if not topic or len(topic) > 64 or not re.fullmatch(r"[A-Za-z0-9_-]+", topic):
+                        raise ToolExecutionError(
+                            "INVALID_TOPIC",
+                            f"INVALID_TOPIC: Topic must be 1-64 alphanumeric/hyphen/underscore characters. Got: {topic!r}",
+                            recoverable=True,
+                        )
+                effective_caller = caller_agent_name or sender_name
+                if not effective_caller:
+                    raise ToolExecutionError(
+                        "INVALID_ARGUMENT",
+                        "INVALID_ARGUMENT: caller_agent_name or sender_name is required for remote send_message on a direct server.",
+                        recoverable=True,
+                    )
+                if caller_agent_name is not None and sender_name is not None and sender_name != caller_agent_name:
+                    raise ToolExecutionError(
+                        "NOT_AUTHORIZED",
+                        "NOT_AUTHORIZED: sender_name must match caller_agent_name for remote send_message.",
+                        recoverable=False,
+                    )
+                sender = await _get_agent(project, effective_caller)
+                _require_authenticated_owner(sender, sender_token, tool_name="send_message")
+                if sender.id is None:
+                    raise ToolExecutionError("NOT_AUTHORIZED", "NOT_AUTHORIZED: Sender agent has no persistent id.")
+                try:
+                    return peer_mail_service.send_remote_message(
+                        sender_agent_id=int(sender.id),
+                        to=to,
+                        peer_recipient_ref=(
+                            peer_recipient_ref.model_dump()
+                            if isinstance(peer_recipient_ref, PeerOpaqueRef)
+                            else peer_recipient_ref
+                        ),
+                        subject=subject,
+                        body_md=body_md,
+                        cc=cc,
+                        bcc=bcc,
+                        attachment_paths=attachment_paths,
+                        thread_id=thread_id,
+                        importance=importance,
+                        ack_required=ack_required,
+                        topic=topic,
+                        request_uuid=request_uuid,
+                    )
+                except (PeerMailServiceError, PeerMailStoreError) as exc:
+                    raise ToolExecutionError(exc.code, f"{exc.code}: {exc}", recoverable=True) from exc
+            if not sender_name:
+                raise ToolExecutionError("INVALID_ARGUMENT", "INVALID_ARGUMENT: sender_name is required for local send_message.", recoverable=True)
+            if to is None:
+                raise ToolExecutionError("INVALID_ARGUMENT", "INVALID_ARGUMENT: to is required for local send_message.", recoverable=True)
+            return await _local_send_message.fn(
+                ctx,
+                project_key=project_key,
+                sender_name=sender_name,
+                to=to,
+                subject=subject,
+                body_md=body_md,
+                cc=cc,
+                bcc=bcc,
+                attachment_paths=attachment_paths,
+                convert_images=convert_images,
+                importance=importance,
+                ack_required=ack_required,
+                thread_id=thread_id,
+                broadcast=broadcast,
+                topic=topic,
+                auto_contact_if_blocked=auto_contact_if_blocked,
+                sender_token=sender_token,
+                format=format,
+            )
+
+        mcp.remove_tool("reply_message")
+
+        @mcp.tool(name="reply_message")
+        @_instrument_tool(
+            "reply_message",
+            cluster=CLUSTER_MESSAGING,
+            capabilities={"messaging", "write"},
+            project_arg="project_key",
+            agent_arg="sender_name",
+        )
+        async def reply_message_peer_v1(
+            ctx: Context,
+            *,
+            project_key: PublishedScopeArgument = None,
+            message_id: Optional[int] = None,
+            sender_name: Optional[str] = None,
+            body_md: str,
+            to: Optional[list[str]] = None,
+            cc: Optional[list[str]] = None,
+            bcc: Optional[list[str]] = None,
+            subject_prefix: str = "Re:",
+            format: Optional[str] = None,
+            caller_agent_name: Optional[str] = None,
+            sender_token: Optional[str] = None,
+            peer_message_ref: Optional[PeerOpaqueRef] = None,
+            request_uuid: Optional[str] = None,
+            mail_capability: Optional[str] = None,
+        ) -> dict[str, Any]:
+            wants_peer = _validate_mail_capability(mail_capability)
+            has_remote_indicator = (
+                (peer_message_ref is not None)
+                or (request_uuid is not None)
+                or (caller_agent_name is not None)
+            )
+            if has_remote_indicator and not wants_peer:
+                _require_explicit_peer_capability(False, tool_name="reply_message")
+            if message_id is not None and (peer_message_ref is not None or wants_peer):
+                raise ToolExecutionError(
+                    "INVALID_ARGUMENT",
+                    "INVALID_ARGUMENT: Specify either a local message_id or a remote peer_message_ref, not both.",
+                    recoverable=True,
+                )
+            if wants_peer:
+                await _require_peer_instance_scope()
+                if peer_message_ref is None:
+                    raise ToolExecutionError(
+                        "INVALID_ARGUMENT",
+                        "INVALID_ARGUMENT: Remote reply_message requires peer_message_ref.",
+                        recoverable=True,
+                    )
+                effective_caller = caller_agent_name or sender_name
+                if not effective_caller:
+                    raise ToolExecutionError(
+                        "INVALID_ARGUMENT",
+                        "INVALID_ARGUMENT: caller_agent_name or sender_name is required for remote reply_message on a direct server.",
+                        recoverable=True,
+                    )
+                if caller_agent_name is not None and sender_name is not None and sender_name != caller_agent_name:
+                    raise ToolExecutionError(
+                        "NOT_AUTHORIZED",
+                        "NOT_AUTHORIZED: sender_name must match caller_agent_name for remote reply_message.",
+                        recoverable=False,
+                    )
+                project = await _get_project_by_identifier(project_key)
+                sender = await _get_agent(project, effective_caller)
+                _require_authenticated_owner(sender, sender_token, tool_name="reply_message")
+                if sender.id is None:
+                    raise ToolExecutionError("NOT_AUTHORIZED", "NOT_AUTHORIZED: Sender agent has no persistent id.")
+                try:
+                    return peer_mail_service.reply_remote_message(
+                        sender_agent_id=int(sender.id),
+                        peer_message_ref=(
+                            peer_message_ref.model_dump()
+                            if isinstance(peer_message_ref, PeerOpaqueRef)
+                            else peer_message_ref
+                        ),
+                        body_md=body_md,
+                        to=to,
+                        cc=cc,
+                        bcc=bcc,
+                        subject_prefix=subject_prefix,
+                        request_uuid=request_uuid,
+                    )
+                except (PeerMailServiceError, PeerMailStoreError) as exc:
+                    raise ToolExecutionError(exc.code, f"{exc.code}: {exc}", recoverable=True) from exc
+            if not sender_name:
+                raise ToolExecutionError("INVALID_ARGUMENT", "INVALID_ARGUMENT: sender_name is required for local reply_message.", recoverable=True)
+            if message_id is None:
+                raise ToolExecutionError(
+                    "INVALID_ARGUMENT",
+                    "INVALID_ARGUMENT: reply_message requires message_id (local) or peer_message_ref (remote).",
+                    recoverable=True,
+                )
+            return await _local_reply_message.fn(
+                ctx,
+                project_key=project_key,
+                message_id=message_id,
+                sender_name=sender_name,
+                body_md=body_md,
+                to=to,
+                cc=cc,
+                bcc=bcc,
+                subject_prefix=subject_prefix,
+                format=format,
+            )
+
+        mcp.remove_tool("fetch_inbox")
+
+        @mcp.tool(name="fetch_inbox")
+        @_instrument_tool(
+            "fetch_inbox",
+            cluster=CLUSTER_MESSAGING,
+            capabilities={"messaging", "read"},
+            project_arg="project_key",
+            agent_arg="agent_name",
+        )
+        async def fetch_inbox_peer_v1(
+            ctx: Context,
+            *,
+            project_key: PublishedScopeArgument = None,
+            agent_name: Optional[str] = None,
+            limit: int = 20,
+            urgent_only: bool = False,
+            include_bodies: bool = False,
+            since_ts: Optional[str] = None,
+            topic: Optional[str] = None,
+            format: Optional[str] = None,
+            since_id: Optional[InboxCursor] = None,
+            caller_agent_name: Optional[str] = None,
+            sender_token: Optional[str] = None,
+            peer_cursor: Optional[str] = None,
+            peer_message_ref: Optional[PeerOpaqueRef] = None,
+            mail_capability: Optional[str] = None,
+        ) -> list[dict[str, Any]] | dict[str, Any]:
+            wants_peer = _validate_mail_capability(mail_capability)
+            has_remote_indicator = (
+                (peer_cursor is not None)
+                or (peer_message_ref is not None)
+                or (caller_agent_name is not None)
+            )
+            if has_remote_indicator and not wants_peer:
+                _require_explicit_peer_capability(False, tool_name="fetch_inbox")
+            if not wants_peer:
+                if not agent_name:
+                    raise ToolExecutionError("INVALID_ARGUMENT", "INVALID_ARGUMENT: agent_name is required for local fetch_inbox.", recoverable=True)
+                return await _local_fetch_inbox.fn(
+                    ctx,
+                    project_key=project_key,
+                    agent_name=agent_name,
+                    limit=limit,
+                    urgent_only=urgent_only,
+                    include_bodies=include_bodies,
+                    since_ts=since_ts,
+                    topic=topic,
+                    format=format,
+                    since_id=since_id,
+                )
+            await _require_peer_instance_scope()
+            if since_id is not None or since_ts is not None or urgent_only or topic is not None:
+                raise ToolExecutionError(
+                    "INVALID_ARGUMENT",
+                    "INVALID_ARGUMENT: Remote fetch_inbox cannot be combined with since_id, since_ts, urgent_only, or topic.",
+                    recoverable=True,
+                )
+            if peer_cursor is not None and peer_message_ref is not None:
+                raise ToolExecutionError(
+                    "INVALID_ARGUMENT",
+                    "INVALID_ARGUMENT: peer_cursor and peer_message_ref are mutually exclusive.",
+                    recoverable=True,
+                )
+            effective_caller = caller_agent_name or agent_name
+            if not effective_caller:
+                raise ToolExecutionError(
+                    "INVALID_ARGUMENT",
+                    "INVALID_ARGUMENT: caller_agent_name or agent_name is required for remote fetch_inbox on a direct server.",
+                    recoverable=True,
+                )
+            if caller_agent_name is not None and agent_name is not None and agent_name != caller_agent_name:
+                raise ToolExecutionError(
+                    "NOT_AUTHORIZED",
+                    "NOT_AUTHORIZED: agent_name must match caller_agent_name for remote fetch_inbox.",
+                    recoverable=False,
+                )
+            project = await _get_project_by_identifier(project_key)
+            agent = await _get_agent(project, effective_caller)
+            _require_authenticated_owner(agent, sender_token, tool_name="fetch_inbox")
+            if agent.id is None:
+                raise ToolExecutionError("NOT_AUTHORIZED", "NOT_AUTHORIZED: Agent has no persistent id.")
+            try:
+                if peer_message_ref is not None:
+                    return peer_mail_service.read_remote_message(
+                        target_agent_id=int(agent.id),
+                        peer_message_ref=(
+                            peer_message_ref.model_dump()
+                            if isinstance(peer_message_ref, PeerOpaqueRef)
+                            else peer_message_ref
+                        ),
+                        include_bodies=include_bodies,
+                    )
+                if type(limit) is not int or not 1 <= limit <= 100:
+                    raise ToolExecutionError(
+                        "INVALID_ARGUMENT",
+                        "INVALID_ARGUMENT: Remote fetch_inbox limit must be between 1 and 100.",
+                        recoverable=True,
+                    )
+                return peer_mail_service.fetch_remote_inbox(
+                    target_agent_id=int(agent.id),
+                    peer_cursor=peer_cursor,
+                    limit=limit,
+                    include_bodies=include_bodies,
+                )
+            except (PeerMailServiceError, PeerMailStoreError) as exc:
+                raise ToolExecutionError(exc.code, f"{exc.code}: {exc}", recoverable=True) from exc
+
+        registry = getattr(getattr(mcp, "_tool_manager", None), "_tools", None)
+        if isinstance(registry, dict):
+            for tool_name, desc in PEER_MAIL_TOOL_DESCRIPTIONS.items():
+                if tool_name in registry:
+                    registry[tool_name].description = desc
 
     # -------------------------------------------------------------------------------------------------
     # Tool Filtering: Remove tools that shouldn't be exposed based on settings

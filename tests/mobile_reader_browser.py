@@ -68,9 +68,10 @@ def assert_mail_markdown(js, selector):
 
 
 @contextmanager
-def serve_reader(session=None):
-    assets = static_assets(ROOT / 'dashboard')
-    css = re.search(r'<style id="agentstack-dashboard-styles">(.*?)</style>', (ROOT / 'dashboard/index.html').read_text(), re.S)[1].encode()
+def serve_reader(session=None, root=None):
+    base = Path(root) if root else ROOT
+    assets = static_assets(base / 'dashboard')
+    css = re.search(r'<style id="agentstack-dashboard-styles">(.*?)</style>', (base / 'dashboard/index.html').read_text(), re.S)[1].encode()
     agent = dict(name='SampleAgent', provider='openai', model='', running=True, state='run', act_state='work', retired=False, ctx_used=30, last_active=None)
     source = dict(status='available', observed_at=time.time(), age_seconds=0)
     snapshot = dict(schema=1, window='day', observed_at=time.time(), sources={k: source for k in ['agents', 'graph', 'mail']}, agents=[agent], period=dict(seconds=86400, activity_unknown=0), graph=dict(nodes=[agent], edges=[], spawn=[], degraded=False, unrepresented_edges=0), timeline=dict(scope='0'*32, mail=[], states=[], events_truncated=False, edges_truncated=False, states_truncated=False))
@@ -127,7 +128,7 @@ def serve_reader(session=None):
             if path == '/view/mail' and state['mail']:
                 return self.send(dict(window='day', direction='both', events=[state['mail']], next_cursor=None))
             if path == '/view/history':
-                return self.send(dict(enabled=True))
+                return self.send(dict(enabled=state.get('history_enabled', True)))
             if path == '/view/quotas':
                 payload = state.get('usage')
                 return self.send(payload or {}, status=200 if payload else 503)
@@ -158,6 +159,7 @@ def serve_reader(session=None):
             if path == '/view/terminal':
                 features = {'session_controls':True} if state.get('session') else {}
                 if state.get('resume'):features['session_resume']=True
+                if state.get('steer') and self.headers.get('X-ORRERY-Mobile-Steer')=='1':features['steer']=True
                 return self.send(dict(terminal_contract(), api=31, supported='legacy-managed-pane',
                                       enabled=not state.get('read_only'), ack='tmux-command-accepted', **features))
             if path == '/view/conversation/preview':
@@ -246,7 +248,38 @@ def serve_reader(session=None):
                 if state.get('preview_failures',0):
                     state['preview_failures'] -= 1
                     return self.send(dict(error='input_unavailable'),status=503)
+                request_data=payload
                 payload=dict(contract, target=selected, text=state.get('preview_text', 'Generated terminal tail\nReady.'), max_lines=state.get('preview_lines',120), max_bytes=state.get('preview_bytes',12288), observed_at=time.time())
+                history=state.get('preview_history')
+                if history is not None:
+                    take=request_data.get('lines',state.get('preview_lines',200))
+                    payload['max_lines'],payload['max_bytes']=take,state.get('preview_bytes',16384)
+                    if 'offset' in request_data:
+                        rows=state.get('preview_snapshot_rows')
+                        if request_data['offset']==0 or request_data.get('snapshot')!=state.get('preview_snapshot'):
+                            rows=list(history)
+                            state['preview_snapshot']='snap%d' % (state.get('preview_snapshot_seq',0)+1)
+                            state['preview_snapshot_seq']=state.get('preview_snapshot_seq',0)+1
+                            state['preview_snapshot_rows']=rows
+                        offset=request_data['offset']
+                        start=max(0,len(rows)-offset-take)
+                        end=max(0,len(rows)-offset)
+                        payload['text']='\n'.join(rows[start:end])
+                        payload['snapshot']=state['preview_snapshot']
+                        payload['offset']=min(len(rows),offset+(end-start))
+                        payload['at_top']=start==0
+                        payload['clipped']=bool(state.get('preview_clipped'))
+                        if state.get('preview_page_empty') and offset>0 and take>22:
+                            payload['text']='';payload['truncated']=True;payload['at_top']=False
+                        else:
+                            payload['truncated']=False
+                    else:
+                        rows=list(history)
+                        payload['text']='\n'.join(rows[-take:])
+                        payload['history']=bool(state.get('preview_tail_history',True))
+                        payload['truncated']=False
+                    payload['controls_removed']=False
+                if state.get('question') is not None:payload['question']=state['question']
                 if state.get('approval') is not None:payload['approval']=state['approval']
                 return self.send(payload, status=503 if state['preview_error'] else 200)
             if operation == 'image':
@@ -269,11 +302,19 @@ def serve_reader(session=None):
             if operation == 'prepare':
                 state['draft'] = payload['text']
                 state['prepared_target'] = selected
-                return self.send(dict(contract, state='prepared', target=selected, text=payload['text'], expires_in=30, intent='fixture-intent', confirmation='fixture-confirmation'))
+                state['prepared_mode'] = {'mode':'steer'} if payload.get('mode')=='steer' else {}
+                if state['prepared_mode']:
+                    assert self.headers.get('X-ORRERY-Mobile-Steer')=='1'
+                return self.send(dict(contract, state='prepared', target=selected, text=payload['text'], expires_in=30,
+                                      intent='fixture-intent', confirmation='fixture-confirmation', **state['prepared_mode']))
             if operation == 'commit':
-                return self.send(dict(contract, state=state.get('commit_state','accepted'), target=state.get('prepared_target',choice), intent='fixture-intent'))
+                mode=state.get('prepared_mode',{})
+                if mode:assert self.headers.get('X-ORRERY-Mobile-Steer')=='1'
+                return self.send(dict(contract, state=state.get('commit_state','accepted'), target=state.get('prepared_target',choice), intent='fixture-intent', **mode))
             if operation == 'status' and state.get('receipt_state'):
-                return self.send(dict(contract, state=state['receipt_state'], target=state.get('prepared_target',choice), intent='fixture-intent'))
+                mode=state.get('prepared_mode',{})
+                if mode:assert self.headers.get('X-ORRERY-Mobile-Steer')=='1'
+                return self.send(dict(contract, state=state['receipt_state'], target=state.get('prepared_target',choice), intent='fixture-intent', **mode))
             return self.send(dict(contract, state='cancelled'))
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -342,7 +383,7 @@ def cdp_reader(cdp, origin, size, state):
             raise AssertionError(expression + ': ' + str(js("document.querySelector('#terminal-sheet').innerText")))
 
         header = 'History enabled' if state.get('read_only') else 'History · Terminal'
-        wait("typeof OrreryMobileTerminal!=='undefined'&&document.querySelector('body>header>span').textContent===" + repr(header))
+        wait("typeof OrreryMobileTerminal!=='undefined'&&document.querySelector('body>header>span').textContent===" + repr(header), timeout=15)
         js("OrreryMobileTerminal.open('SampleAgent')")
         wait("document.querySelector('[data-id=question]')!==null")
         js('document.fonts.ready')

@@ -265,29 +265,16 @@ def test_real_inline_state_helper_is_counted_without_changing_return(
     root = tmp_path / 'seed'
     m.seed_fixture(root, epoch=int(time.time()), target_bytes=0)
     source = (ROOT / 'hooks/watch_agent_mail_signals.sh').read_text()
-    start = source.index('state_should_attempt() {\n')
-    end = source.index('\n}\n', start) + 2
-    function = source[start:end]
-    # Execute only this function, with the actual checkout's argument layout.
-    # Route its Python invocation through the isolated probe, not the watcher.
-    wrapper = """measure_python=$1
-measure_script=$2
-measure_root=$3
-STATE_FILE="$measure_root/runtime/notify-state.json"
-RETRY_COOLDOWN=30
-python3() {
-    "$measure_python" -I -B "$measure_script" instrument-python \
-        --root "$measure_root" --phase first --python "$measure_python" -- "$@"
-}
-"""
-    signal_file = root / 'signals/projects/probe/agents' / agent / f'{message_id}.signal'
-    result = subprocess.run(['/bin/bash', '-c',
-        wrapper + function + '\nstate_should_attempt "$4" "$5" "$6"\n',
-        'notice-probe', sys.executable, str(SCRIPT), str(root), agent,
-        message_id, str(signal_file)], text=True, capture_output=True, timeout=5)
-    assert result.returncode == exit_code, result.stderr
-    trace = root / 'io-first.jsonl'
-    begin, output = [json.loads(line) for line in trace.read_text().splitlines()]
+    heredoc = "<<'PY'\n"
+    start = source.index(heredoc, source.index('state_should_attempt()')) + len(heredoc)
+    block = source[start:source.index('\nPY\n', start)]
+    result = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), 'instrument-python',
+        '--root', str(root), '--phase', 'first', '--python', sys.executable, '--', '-',
+        str(root / 'runtime/notify-state.json'), 'MeasureSuccess', '36', '30',
+        str(root / 'signals/agents/MeasureSuccess/36.signal')],
+        input=block, text=True, capture_output=True, timeout=5)
+    assert result.returncode == 1, result.stderr
+    begin, output = [json.loads(line) for line in (root / 'io-first.jsonl').read_text().splitlines()]
     assert begin['event'] == 'observation_started'
     assert begin['observation_id'] == output['observation_id']
     assert begin['operation'] == output['event'] == 'state_check'

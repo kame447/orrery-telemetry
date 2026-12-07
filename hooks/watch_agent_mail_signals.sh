@@ -267,9 +267,8 @@ last_attempt = int(entry.get("last_attempt_epoch", 0) or 0)
 if now - last_attempt < cooldown:
     sys.exit(1)
 
-# The oldest notice with a verified draft probes the pane on the normal
-# schedule. Later notices stay pending until that owner settles or its
-# evidence changes. Limit this to the per-message layout with known IDs.
+# The oldest notice with a queued Codex paste or a verified draft probes
+# on the normal schedule. Later notices wait while the evidence is current.
 signal = Path(signal_file)
 message_id = re.compile(r"[1-9][0-9]{0,18}")
 if (signal.name == f"{msg_key}.signal" and message_id.fullmatch(msg_key)
@@ -283,18 +282,23 @@ if (signal.name == f"{msg_key}.signal" and message_id.fullmatch(msg_key)
         if (not isinstance(previous_key, str) or not message_id.fullmatch(previous_key)
                 or int(previous_key) >= int(msg_key)):
             continue
-        episode = previous.get("owned_draft")
-        observed = previous.get("last_attempt_epoch")
-        ttl = episode.get("observation_ttl", 120) if isinstance(episode, dict) else None
-        if type(observed) is not int or type(ttl) is not int or not 0 <= now - observed <= ttl:
-            continue
         try:
             info = signal.with_name(f"{previous_key}.signal").lstat()
         except OSError:
             continue
         identity = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
-        if stat.S_ISREG(info.st_mode) and episode.get("signal") == identity:
-            sys.exit(1)
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        for episode, observed in (
+            (previous.get("owned_draft"), previous.get("last_attempt_epoch")),
+            (previous.get("codex_paste"), None),
+        ):
+            if not isinstance(episode, dict) or episode.get("signal") != identity:
+                continue
+            observed = episode.get("observed", observed)
+            ttl = episode.get("observation_ttl", 120)
+            if type(observed) is int and type(ttl) is int and 0 <= now - observed <= ttl:
+                sys.exit(1)
 sys.exit(0)
 PY
 }
@@ -505,6 +509,7 @@ try:
     if result == "success" or entry.get("terminal"):
         entry.pop("editor_handoff_epoch", None)
         entry.pop("editor_submit_attempted", None)
+        entry.pop("codex_paste", None)
     if pane_owner and signal_identity and entry.get("editor_handoff_epoch"):
         episode = entry.get("owned_draft") or {}
         if (episode.get("pane_owner"), episode.get("signal")) != (pane_owner, signal_identity):
@@ -769,8 +774,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 0' INT TERM
 
-# Ensure signals directory exists
-mkdir -p "$SIGNALS_DIR"
+# Ensure signals directory exists.  The watcher may be the first writer after a
+# login whose inherited umask is group-writable, so create only what is missing
+# under a private umask; never chmod a directory someone else already made.
+if [[ ! -d "$SIGNALS_DIR" ]]; then
+  (umask 077 && mkdir -p "$SIGNALS_DIR")
+fi
 acquire_lock
 
 handle_signal_file() {
@@ -960,26 +969,65 @@ deliver_worker() {
         fi
     fi
 
-    # bare shell には inject しない (Claude REPL でないため)。
-    # busy 判定はあえて行わない: 2026-05-22 に busy-skip を入れたところ、busy な
-    # agent (特に game 進行役の NavyMaxwell は "Running scheduled task" 等で常時
-    # busy 表示) へ通知が届かず game が止まる副作用が出た。hang は run_to timeout +
-    # worker 切り離しで構造的に防げており、busy pane への send-keys はもう安全
-    # (Claude が input をキューし、ターン完了後に処理する = むしろ望ましい挙動)。
-    # したがって busy でも inject する (旧 watcher と同じ配送方針に戻す)。
+    # Keep the observed session and process with the pane ID. tmux keeps the
+    # ID when a pane joins another session.
+    local pane_identity observed_session pane_id
+    pane_identity=$(run_to "$TMUX_TIMEOUT" tmux display-message -p -t "=$session_name:" \
+        '#{pid}|#{session_id}|#{session_name}|#{session_created}|#{pane_id}|#{pane_pid}' 2>/dev/null) || pane_identity=""
+    IFS='|' read -r _ _ observed_session _ pane_id _ <<< "$pane_identity"
+    if [[ "$observed_session" != "$session_name" || ! "$pane_id" =~ ^%[0-9]+$ ]]; then
+        state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher" "pane_not_found"
+        release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+        return 0
+    fi
+
+    # Leave editor readiness and busy handling to the submission protocol.
     local last_lines rc=0
-    last_lines=$(run_to "$TMUX_TIMEOUT" tmux capture-pane -t "$session_name" -p -S -5 2>/dev/null) || rc=$?
+    last_lines=$(run_to "$TMUX_TIMEOUT" tmux capture-pane -t "$pane_id" -p -S -5 2>/dev/null) || rc=$?
     if [ "$rc" -ne 0 ]; then
         # capture が時間内に返らない = server stall。inject せず後で再試行。
         state_mark_result "$agent_name" "$msg_key" "capture_timeout" "watcher" "capture_timeout"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
-    if echo "$last_lines" | grep -qE '(\$ ?$|% ?$)' && \
-       ! echo "$last_lines" | grep -qE '(❯|Claude|claude|ctx:|Sonnet|Opus|Haiku|›)'; then
-        state_mark_result "$agent_name" "$msg_key" "bare_shell" "watcher" "bare_shell"
-        release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
-        return 0
+    local shell_prompt='[$%][[:blank:]]*$'
+    if grep -qE "$shell_prompt" <<< "$last_lines"; then
+        # Transcript lines can end in $ or %. An exact foreground executable
+        # identifies a known editor. Wrappers can report node, Python or even
+        # a shell, so check the editor markers and the actual cursor row.
+        local pane_metadata foreground_command cursor_row cursor_lines cursor_line cursor_tail
+        pane_metadata=$(run_to "$TMUX_TIMEOUT" tmux display-message -p -t "$pane_id" \
+            '#{pane_current_command}|#{cursor_y}' 2>/dev/null) || pane_metadata=""
+        IFS='|' read -r foreground_command cursor_row <<< "$pane_metadata"
+        case "${foreground_command##*/}" in
+            agy|gemini|dsh|hermes|claude|codex) ;;
+            *)
+                local bare_shell=true
+                if [[ "$cursor_row" =~ ^[0-9]+$ ]] &&
+                   cursor_lines=$(run_to "$TMUX_TIMEOUT" tmux capture-pane -t "$pane_id" \
+                       -p -S "$cursor_row" 2>/dev/null); then
+                    cursor_line="${cursor_lines%%$'\n'*}"
+                    cursor_tail="${cursor_lines#*$'\n'}"
+                    # The active shell prompt overrides stale scrollback.
+                    # A mode footer without a model only counts below a
+                    # framed Antigravity prompt, never by itself.
+                    local agy_footer='^[[:blank:]]*((\? for shortcuts|esc to cancel)[[:blank:]]{2,})?(auto|plan|accept[- ]edits)([[:blank:]]+·[[:blank:]]+.+)?[[:blank:]]*$'
+                    local agy_prompt='^[[:blank:]]*>([[:blank:]]|$)'
+                    if [[ ! "$cursor_line" =~ $shell_prompt ]] &&
+                       { grep -qE '(❯|Claude|claude|ctx:|Sonnet|Opus|Haiku|›|»|Gemini|Antigravity|⌘|☤)' <<< "$last_lines" ||
+                         { [[ "$cursor_line" =~ $agy_prompt ]] &&
+                           grep -qE '^[[:blank:]]*[╭╰]?[─━]{8,}[╮╯]?[[:blank:]]*$' <<< "${cursor_tail%%$'\n'*}" &&
+                           grep -iqE "$agy_footer" <<< "$cursor_tail"; }; }; then
+                        bare_shell=false
+                    fi
+                fi
+                if [[ "$bare_shell" == true ]]; then
+                    state_mark_result "$agent_name" "$msg_key" "bare_shell" "watcher" "bare_shell"
+                    release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+                    return 0
+                fi
+                ;;
+        esac
     fi
 
     local prompt notice_id=""
@@ -993,7 +1041,7 @@ deliver_worker() {
     elif [[ -n "$body_snippet" ]]; then
         prompt="ORRERY Mail notification: message${notice_id} from ${from} [${importance}]: ${subject}. Body preview: ${body_snippet} ... Fetch inbox to read the rest (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default)."
     else
-        prompt="ORRERY Mail notification: message${notice_id} from ${from} [${importance}]: ${subject}. Please call fetch_inbox to read it (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default)."
+        prompt="ORRERY Mail notification: message${notice_id} from ${from} [${importance}]: ${subject}. Please call the ORRERY Mail fetch_inbox tool to read it."
     fi
 
     # 本文は bracketed paste で渡す。send-keys -l は 1 文字ずつの打鍵として届くため、
@@ -1014,15 +1062,6 @@ deliver_worker() {
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
-    # Pin the pane once. Both commands must address the same pane even if the
-    # active pane changes. The tmux admission wrapper checks that pane again.
-    local pane_id
-    pane_id=$(run_to "$TMUX_TIMEOUT" tmux display-message -p -t "=$session_name:" '#{pane_id}' 2>/dev/null) || pane_id=""
-    if [[ ! "$pane_id" =~ ^%[0-9]+$ ]]; then
-        state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher" "pane_not_found"
-        release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
-        return 0
-    fi
     local paste_file submit_rc=0 diagnostic_file submit_reason="" pane_owner=""
     local diagnostic attempt paste_stage=not_reached submit_stage=not_reached confirm_stage=not_reached
     paste_file=$(mktemp "${TMPDIR:-/tmp}/agentstack-notify.XXXXXX") || paste_file=""
@@ -1038,7 +1077,7 @@ deliver_worker() {
     # captures its diagnostic without making the watcher wait for pipe EOF.
     local retry waiting_for_echo=false timeout=$((TMUX_TIMEOUT + 2))
     local -a submit_args
-    submit_args=(submit-input "$pane_id" "$paste_file")
+    submit_args=(submit-input "$pane_id" "$paste_file" --mail-target "$pane_identity")
     if [[ -n "$signal_identity" ]]; then
         submit_args+=(--notice "$signal_file" "$signal_identity" "$agent_name:$msg_key")
         timeout=$((TMUX_TIMEOUT + 9))
