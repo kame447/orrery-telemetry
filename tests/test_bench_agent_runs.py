@@ -250,7 +250,7 @@ def test_codex_cumulative_repeated_and_quota_only_events(tmp_path):
     assert val(run, "tokens.uncached_input") == (600 + 600, None)  # input minus cached subset
     assert val(run, "tokens.cumulative_input") == (2500, None)
     assert val(run, "tokens.max_context") == (1500, None)
-    assert val(run, "tokens.cache_write") == (None, "unsupported")  # field exists but is a constant 0
+    assert val(run, "tokens.cache_write") == (0, None)
     assert val(run, "tool_calls_by_name") == ({"apply_patch": 1, "exec": 1}, None)  # call_id dedupe
     assert val(run, "tool_errors") == (None, "unsupported")
     assert val(run, "api_error_count") == (None, "unsupported")
@@ -694,3 +694,11 @@ def test_work_start_source_and_operator_invalid_metrics(tmp_path):
     assert any("unknown metric" in w for w in run["warnings"])
     bad = one(dict(base, invalid_metrics={"work_seconds": 5}), tmp_path)
     assert bad["binding"]["status"] == "invalid"
+
+
+def test_codex_cache_write_is_passed_through(tmp_path):
+    records = [{"type": "event_msg", "timestamp": ts(4), "payload": {"type": "task_started"}},
+               codex_token(7, usage_codex(1000, 400, 50, 100), usage_codex(1000, 400, 50, 100))]
+    run = one(codex_run(tmp_path, records=records), tmp_path)
+    assert val(run, "tokens.cache_write") == (100, None)
+    assert val(run, "tokens.uncached_input") == (500, None)  # input - cached - cache_write

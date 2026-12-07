@@ -307,9 +307,9 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
     difference if absent). `input_tokens` **includes** `cached_input_tokens`
     (verified: `total = input + output`), so `uncached_input = input − cached −
     cache_write`, `cumulative_input = Σ input`, `max_context = max input`.
-    `output_tokens` already includes reasoning tokens. `cache_write` is `unsupported`:
-    `cache_write_input_tokens` exists in `token_count` but was 0 in every observed event
-    (no cache-write billing), so it is not treated as a measurement.
+    `output_tokens` already includes reasoning tokens. Codex logs
+    `cache_write_input_tokens`; it was 0 in every observed event (provider-reported,
+    not inferred), and `tokens.cache_write` passes the logged value through.
   - agy: `input_tokens` is the uncached part (`cache_read_tokens` grows
     separately); `cache_write` is `unsupported`.
   **Reasoning**: in every harness `output` already contains reasoning/thinking, so

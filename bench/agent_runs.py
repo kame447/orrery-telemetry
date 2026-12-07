@@ -570,10 +570,6 @@ def _tokens(collected):
         values = [row.get(key) for row in rows]
         return None if any(v is None for v in values) else values
     out_, in_, cr, cw = column("output"), column("input"), column("cache_read"), column("cache_write")
-    if harness == "codex":
-        # token_count carries a cache_write_input_tokens field, but it is 0 in every observed
-        # event and Codex has no cache-write billing: not a measurement, so not reported.
-        cw = None
     # Every harness reports `output` with reasoning/thinking already inside it (Claude:
     # thinking billed in output_tokens, thinking_tokens is a subset; Codex: reasoning_output_tokens
     # is a subset, total = input + output; agy: no separate thinking count exists in the logs, so
@@ -596,8 +592,7 @@ def _tokens(collected):
     for name in TOKEN_FIELDS:
         value = results[name]
         if value is None:
-            metrics[name] = null("unsupported" if (harness == "agy" and name in ("cache_write", "reasoning"))
-                                 or (harness == "codex" and name == "cache_write")
+            metrics[name] = null("unsupported" if harness == "agy" and name in ("cache_write", "reasoning")
                                  else "missing")
         else:
             metrics[name] = ok(sum(value) if isinstance(value, list) else value)
