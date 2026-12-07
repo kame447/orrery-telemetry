@@ -30,6 +30,99 @@ def call(service,tool_name,**arguments):
     return document['result']['structuredContent']
 
 
+def _mail_failure_diagnostics(service):
+    # Fixture-only data. Never print raw log lines, request bodies or environment.
+    process = service['process']
+    exit_code = process.poll()
+    state = 'running' if exit_code is None else f'exited({exit_code})'
+    log = service['root'] / 'server.log'
+    try:
+        with log.open('rb') as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - 16384))
+            tail = stream.read(16384).lower()
+    except OSError as exc:
+        return f'Mail fixture state={state}; log unavailable ({type(exc).__name__})'
+    markers = {
+        'address_in_use': (b'address already in use',),
+        'connection_refused': (b'connectionrefusederror', b'connection refused'),
+        'timeout': (b'timeouterror', b'timed out'),
+        'database_locked': (b'database is locked',),
+        'traceback': (b'traceback (most recent call last)',),
+        'startup_complete': (b'application startup complete',),
+        'shutdown': (b'application shutdown complete',),
+    }
+    observed = ', '.join(name for name, patterns in markers.items()
+                         if any(pattern in tail for pattern in patterns)) or 'none'
+    return f'Mail fixture state={state}; log_bytes={size}; recent markers={observed}'
+
+
+def test_mail_failure_diagnostics_bounded_and_redacted(tmp_path):
+    from types import SimpleNamespace
+    log = tmp_path / 'server.log'
+    log.write_bytes(b'Address already in use\n' + b'x' * 17000
+                    + b'\nAuthorization: Bearer synthetic-secret\nTimeoutError\n')
+    service = {'root': tmp_path, 'process': SimpleNamespace(poll=lambda: None)}
+    report = _mail_failure_diagnostics(service)
+    assert 'state=running' in report
+    assert 'timeout' in report
+    assert 'address_in_use' not in report
+    assert 'synthetic-secret' not in report
+    assert 'log_bytes=' in report
+
+
+def test_mail_failure_diagnostics_missing_log_and_exit(tmp_path):
+    from types import SimpleNamespace
+    service = {'root': tmp_path, 'process': SimpleNamespace(poll=lambda: 7)}
+    report = _mail_failure_diagnostics(service)
+    assert 'state=exited(7)' in report
+    assert 'log unavailable (FileNotFoundError)' in report
+
+
+def _pattern_guard(reserved, target, expected):
+    service, _ = reserved
+    started = time.monotonic()
+    try:
+        result = guard(reserved, 'codex', target=target)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(
+            f'guard timeout; elapsed={time.monotonic() - started:.3f}s; '
+            + _mail_failure_diagnostics(service)
+        ) from None
+    assert result.returncode==expected, (
+        result.stderr + result.stdout + '\n'
+        + f'guard elapsed={time.monotonic() - started:.3f}s; '
+        + _mail_failure_diagnostics(service)
+    )
+    return result
+
+
+def test_pattern_guard_timeout_reports_fixture_without_raw_output(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    service = {'root': tmp_path, 'process': SimpleNamespace(poll=lambda: None)}
+    (tmp_path / 'server.log').write_bytes(b'Database is locked\nsynthetic-secret')
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(['synthetic-secret'], 20, output=b'synthetic-secret')
+    monkeypatch.setattr(sys.modules[__name__], 'guard', timeout)
+    with pytest.raises(AssertionError) as exc:
+        _pattern_guard((service, tmp_path), 'docs/note.md', 2)
+    report = str(exc.value)
+    assert 'guard timeout' in report and 'state=running' in report
+    assert 'database_locked' in report and 'synthetic-secret' not in report
+
+
+def test_pattern_guard_wrong_exit_retains_original_output(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    service = {'root': tmp_path, 'process': SimpleNamespace(poll=lambda: 7)}
+    monkeypatch.setattr(sys.modules[__name__], 'guard',
+                        lambda *a, **kw: SimpleNamespace(returncode=0, stderr='original stderr', stdout='original stdout'))
+    with pytest.raises(AssertionError) as exc:
+        _pattern_guard((service, tmp_path), 'docs/note.md', 2)
+    report = str(exc.value)
+    assert 'original stderr' in report and 'original stdout' in report
+    assert 'state=exited(7)' in report and 'guard elapsed=' in report
+
+
 def clean_env():
     return {k:v for k,v in os.environ.items() if not k.startswith(('AGENTSTACK_','MCP_AGENT_'))
         and k not in ('TMUX','TMUX_PANE','CODEX_HOME','CLAUDE_CONFIG_DIR')}
@@ -52,6 +145,7 @@ def mail(tmp_path_factory):
         + 'def overlap(a,b):\n if gate.exists() and a=="foreign-only/**":\n  gate.with_name("reached").touch()\n  deadline=time.monotonic()+8\n  while gate.exists() and time.monotonic()<deadline: time.sleep(.01)\n return original(a,b)\napp._patterns_overlap=overlap\nmain()\n')
     with (root/'server.log').open('w') as log:
         process=subprocess.Popen([sys.executable,str(launcher),'--port',str(port)],env=env,cwd=root,stdout=log,stderr=subprocess.STDOUT)
+        service['process'] = process
         try:
             deadline=time.monotonic()+25
             while True:
@@ -328,8 +422,7 @@ def test_real_mail_pattern_decision_reaches_guard(reserved,pattern,target,expect
         db.execute('UPDATE file_reservations SET path_pattern=? WHERE project_id=?',(target,pid))
         db.execute('INSERT INTO file_reservations(project_id,agent_id,path_pattern,exclusive,reason,created_ts,expires_ts) VALUES (?,?,?,1,?,?,?)',
             (pid,aid,pattern,'fixture','2026-01-01','2999-01-01'))
-    result=guard(reserved,'codex',target=target)
-    assert result.returncode==expected,result.stderr+result.stdout
+    result = _pattern_guard(reserved, target, expected)
     if expected and pattern[0] not in '!#':assert 'EditorBeta' in result.stderr
 
 
