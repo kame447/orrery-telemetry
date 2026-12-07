@@ -13,6 +13,12 @@ MACOS_CASES = frozenset({
     "tests/test_install_mail_update.py::test_reinstalling_the_same_build_with_mail_stopped_reuses_its_render",
 })
 PLAN = Path(__file__).with_suffix(".txt")
+UBUNTU_SHARDS = 2
+# Mean phase milliseconds per case by file, measured on the first successful
+# four-macOS-shard master push (47743992207, 2026-12-07). Scheduling hints
+# only: the exact reviewed case plan remains the source of coverage truth.
+UBUNTU_WEIGHTS = Path(__file__).with_name("ci_ubuntu_shard_weights.json")
+DEFAULT_UBUNTU_CASE_MS = 1851
 
 
 def ubuntu_cases():
@@ -22,6 +28,30 @@ def ubuntu_cases():
     if not keys or len(keys) != len(cases) or keys & MACOS_CASES:
         raise ValueError("The Ubuntu test plan is empty, repeats a case, or includes a protected macOS case")
     return keys
+
+
+def ubuntu_shard_files(shard):
+    """Balance intact file groups; never move a case between OS lanes."""
+    if type(shard) is not int or not 1 <= shard <= UBUNTU_SHARDS:
+        raise ValueError(f"Invalid Ubuntu shard {shard!r}/{UBUNTU_SHARDS}")
+    counts = Counter(case.split("::", 1)[0] for case in ubuntu_cases())
+    weights = json.loads(UBUNTU_WEIGHTS.read_text(encoding="utf-8"))
+    if not isinstance(weights, dict) or any(
+        not isinstance(path, str) or type(value) is not int or value <= 0
+        for path, value in weights.items()
+    ):
+        raise ValueError("Invalid Ubuntu shard scheduling weights")
+    costs = {path: count * weights.get(path, DEFAULT_UBUNTU_CASE_MS)
+             for path, count in counts.items()}
+    bins = [[] for _ in range(UBUNTU_SHARDS)]
+    loads = [0] * UBUNTU_SHARDS
+    for path in sorted(costs, key=lambda name: (-costs[name], name)):
+        index = min(range(UBUNTU_SHARDS), key=lambda i: (loads[i], i))
+        bins[index].append(path)
+        loads[index] += costs[path]
+    if any(not files for files in bins):
+        raise ValueError("Ubuntu shard is empty")
+    return sorted(bins[shard - 1])
 
 
 def case_key(nodeid):
@@ -45,9 +75,36 @@ def read_reports(path):
     return reports
 
 
-def verify_evidence(directory):
+def verify_evidence(directory, *, sharded=False):
     expected = {"macos": MACOS_CASES, "ubuntu": ubuntu_cases()}
-    reports = {lane: read_reports(directory / f"{lane}.json") for lane in expected}
+    if sharded:
+        for lane in expected:
+            if (directory / f"{lane}.json").exists():
+                raise ValueError(f"Unexpected unsharded {lane} evidence")
+        from scripts.ci_shard_files import select_shard
+        reports = {"macos": [], "ubuntu": []}
+        paths = {path.name for path in directory.glob("macos-*.json")}
+        required = {f"macos-{index}.json" for index in range(1, 5)}
+        if paths != required:
+            raise ValueError(f"Missing or unexpected macOS shard evidence: {sorted(required ^ paths)}")
+        for index in range(1, 5):
+            records = read_reports(directory / f"macos-{index}.json")
+            files = set(select_shard(index, 4))
+            if any(case.split("::", 1)[0] not in files for case, _ in records):
+                raise ValueError(f"macOS shard {index}: evidence outside assigned files")
+            reports["macos"].extend(records)
+        paths = {path.name for path in directory.glob("ubuntu-*.json")}
+        required = {f"ubuntu-{index}.json" for index in range(1, UBUNTU_SHARDS + 1)}
+        if paths != required:
+            raise ValueError(f"Missing or unexpected Ubuntu shard evidence: {sorted(required ^ paths)}")
+        for index in range(1, UBUNTU_SHARDS + 1):
+            records = read_reports(directory / f"ubuntu-{index}.json")
+            files = set(ubuntu_shard_files(index))
+            if any(case.split("::", 1)[0] not in files for case, _ in records):
+                raise ValueError(f"Ubuntu shard {index}: evidence outside assigned files")
+            reports["ubuntu"].extend(records)
+    else:
+        reports = {lane: read_reports(directory / f"{lane}.json") for lane in expected}
     counts = Counter(case for records in reports.values() for case, _ in records)
     repeated = sorted(case for case, count in counts.items() if count > 1)
     if repeated:
@@ -69,9 +126,26 @@ def pytest_addoption(parser):
     parser.addoption("--ci-linux-lane", choices=("macos", "ubuntu"))
     parser.addoption("--ci-linux-evidence", type=Path)
     parser.addoption("--ci-linux-timing", type=Path)
+    parser.addoption("--ci-macos-shard", type=int, choices=range(1, 5))
+    parser.addoption("--ci-ubuntu-shard", type=int, choices=range(1, UBUNTU_SHARDS + 1))
 
 
 def pytest_collection_modifyitems(config, items):
+    shard = config.getoption("--ci-macos-shard")
+    if shard is not None:
+        from scripts.ci_shard_files import select_shard
+        import pytest
+        files = set(select_shard(shard, 4, config.rootpath))
+        unexpected = sorted({item.nodeid.split("::", 1)[0] for item in items} - files)
+        if unexpected:
+            raise pytest.UsageError(f"macOS shard {shard}: collected files outside plan: {unexpected[:5]}")
+    ubuntu_shard = config.getoption("--ci-ubuntu-shard")
+    if ubuntu_shard is not None:
+        import pytest
+        files = set(ubuntu_shard_files(ubuntu_shard))
+        unexpected = sorted({item.nodeid.split("::", 1)[0] for item in items} - files)
+        if unexpected:
+            raise pytest.UsageError(f"Ubuntu shard {ubuntu_shard}: collected files outside plan: {unexpected[:5]}")
     ubuntu = ubuntu_cases()
     keep_ubuntu = config.getoption("--ci-linux-lane") == "ubuntu"
     # New cases stay in the macOS full suite until measured and added to the plan.
@@ -128,6 +202,12 @@ def pytest_configure(config):
     if lane is None or path is None:
         import pytest
         raise pytest.UsageError("--ci-linux-lane and --ci-linux-evidence are both required")
+    if config.getoption("--ci-macos-shard") is not None and lane != "macos":
+        import pytest
+        raise pytest.UsageError("--ci-macos-shard requires the macos lane")
+    if config.getoption("--ci-ubuntu-shard") is not None and lane != "ubuntu":
+        import pytest
+        raise pytest.UsageError("--ci-ubuntu-shard requires the ubuntu lane")
     timing_path = config.getoption("--ci-linux-timing")
     if timing_path is not None and timing_path.resolve() == path.resolve():
         import pytest
@@ -140,10 +220,12 @@ def main(args):
     try:
         if args == ["files"]:
             print("\n".join(sorted({case.split("::", 1)[0] for case in ubuntu_cases()})))
-        elif len(args) == 2 and args[0] == "verify":
-            verify_evidence(Path(args[1]))
+        elif len(args) == 2 and args[0] == "files":
+            print("\n".join(ubuntu_shard_files(int(args[1]))))
+        elif len(args) == 2 and args[0] in {"verify", "verify-sharded"}:
+            verify_evidence(Path(args[1]), sharded=args[0] == "verify-sharded")
         else:
-            raise ValueError("Usage: ci_linux_test_plan files | verify EVIDENCE_DIR")
+            raise ValueError("Usage: ci_linux_test_plan files [SHARD] | verify EVIDENCE_DIR | verify-sharded EVIDENCE_DIR")
     except (OSError, ValueError) as error:
         print(f"Linux test plan failed: {error}", file=sys.stderr)
         return 1

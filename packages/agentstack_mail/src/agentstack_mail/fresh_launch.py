@@ -90,25 +90,101 @@ def provider_setup(client, root, provider, *, persistent=None):
         raise B1Error('INSTRUCTION_PROVIDER_CONFIG_REQUIRED') from None
     plan = None
     if provider == 'codex':
-        plan = _read_private(home / 'hook-plan.json')
         trust = runpy.run_path(str(root / 'scripts/codex_plugin_trust.py'))
         try:
+            plan = _read_private(home / 'hook-plan.json')
             if (plan.get('shared_codex_home') != str(home) or plan.get('cwd') != client.context['root']
                     or plan.get('codex_binary') != binary):raise ValueError
             trust['verify_approved_plan'](plan)
             # A stale installed hook payload cannot silently keep the old route.
-            if ((Path(plan['plugin_root']) / 'scripts/run-hook.sh').read_bytes()
-                    != (root / 'integrations/codex_app/plugin/scripts/run-hook.sh').read_bytes()
-                    or (Path(plan['plugin_root']) / 'scripts/run-reservation-guard.sh').read_bytes()
-                    != (root / 'integrations/codex_app/plugin/scripts/run-reservation-guard.sh').read_bytes()
-                    or (Path(plan['plugin_root']) / 'scripts/fresh-cli-env.sh').read_bytes()
-                    != (root / 'integrations/codex_app/plugin/scripts/fresh-cli-env.sh').read_bytes()
-                    or (Path(plan['plugin_root']) / 'hooks/hooks.json').read_bytes()
-                    != (root / 'integrations/codex_app/plugin/hooks/hooks.json').read_bytes()):
+            installed = Path(plan['plugin_root'])
+            current = root / 'integrations/codex_app/plugin'
+            shell_runners = (
+                'scripts/run-shell-reservation-guard.sh',
+                'scripts/run-key-read-guard.sh',
+            )
+            for path in shell_runners:
+                runner = installed / path
+                mode = runner.lstat().st_mode
+                if not stat.S_ISREG(mode) or not mode & 0o111 or not os.access(runner, os.X_OK):
+                    raise ValueError
+            required = (
+                'hooks/hooks.json',
+                'scripts/fresh-cli-env.sh',
+                'scripts/run-hook.sh',
+                'scripts/run-reservation-guard.sh',
+                *shell_runners,
+            )
+            if any((installed / path).read_bytes() != (current / path).read_bytes()
+                   for path in required):
                 raise ValueError
+
+            # These core files are imported, sourced, or invoked via an interpreter.
+            for path in (
+                'hooks/check-codex-file-reservation.py',
+                'hooks/check-file-reservation.sh',
+                'hooks/reservation-common.sh',
+                'hooks/codex_shell_targets.py',
+                'hooks/deny-llm-key-read.py',
+                'bin/lib/global-client-loader.sh',
+                'bin/lib/protected_roots.py',
+            ):
+                core_file = root / path
+                mode = core_file.lstat().st_mode
+                if not stat.S_ISREG(mode) or not mode & 0o444 or not os.access(core_file, os.R_OK):
+                    raise ValueError
         except (OSError, ValueError, KeyError, TypeError, trust['TrustUnavailable']):
             raise B1Error('CODEX_HOOK_CONFIGURE_REQUIRED') from None
     return home, binary, plan
+
+
+def _has_executable_node(directory):
+    node = directory / 'node'
+    return os.path.isfile(node) and os.access(node, os.X_OK)
+
+
+def _uses_env_node(binary):
+    """Recognize the npm entrypoint by its shebang without executing it."""
+    try:
+        with os.fdopen(os.open(binary, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            shebang = stream.readline(256)
+    except OSError:
+        return False
+    return re.fullmatch(rb'#![ \t]*/usr/bin/env[ \t]+node[ \t]*\n?', shebang) is not None
+
+
+def _prepare_codex_node_path(binary, cwd, environment):
+    """Select the paired nvm Node, or use the inherited PATH and a sibling fallback."""
+    selected = cwd / binary
+    try:
+        target = selected.resolve(strict=True)
+        shim_dir = selected.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return
+
+    path = environment.get('PATH', os.defpath)
+    path_dirs = (cwd / entry for entry in path.split(os.pathsep))
+    inherited_node_dir = next((directory for directory in path_dirs if _has_executable_node(directory)), None)
+    nvm_dir = environment.get('NVM_DIR')
+    if not nvm_dir and environment.get('HOME'):
+        nvm_dir = Path(environment['HOME']) / '.nvm'
+    nvm_versions = Path(os.path.realpath(cwd / nvm_dir)) / 'versions/node' if nvm_dir else None
+
+    # npm may put the resolved script under lib/node_modules and Node beside the shim.
+    for directory in (target.parent, shim_dir):
+        entry = str(directory)
+        if os.pathsep in entry or not _has_executable_node(directory):
+            continue
+        if nvm_versions in directory.parents:
+            if inherited_node_dir is None or os.path.realpath(inherited_node_dir) != entry:
+                environment['PATH'] = os.pathsep.join((entry, path))
+        elif inherited_node_dir is None:
+            environment['PATH'] = os.pathsep.join((path, entry))
+        return
+    if inherited_node_dir is None and _uses_env_node(target):
+        raise B1Error('FRESH_CODEX_NODE_UNAVAILABLE')
 
 
 def command(root, home, binary, provider, plan, run, cwd, session_id, *,
@@ -379,6 +455,7 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
             environment.update(AGENTSTACK_FRESH_WRAPPER_ROOT=str(root),
                 AGENTSTACK_FRESH_RUNTIME_DIR=str(runtime), AGENTSTACK_FRESH_CODEX_HOME=str(home),
                 AGENTSTACK_FRESH_CODEX_BIN=binary)
+            _prepare_codex_node_path(binary, cwd, environment)
             args += codex_effective_overrides(root, home, binary, plan, cwd, config_args, environment)
         if task is not None and not managed:args += ['--', prompt]
         from .fresh_delivery import capture, publish

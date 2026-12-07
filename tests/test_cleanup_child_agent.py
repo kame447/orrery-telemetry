@@ -3,6 +3,16 @@
 
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 import json
 import os
 from pathlib import Path
@@ -207,22 +217,3 @@ def test_invalid_child_state_fails_loudly_without_partial_cleanup(
         assert result.returncode != 0
         assert "could not read child state" in result.stderr
         assert all(path.exists() for path in artifacts)
-
-
-def _main() -> int:
-    failures = 0
-    for name, function in sorted(globals().items()):
-        if not name.startswith("test_") or not callable(function):
-            continue
-        with tempfile.TemporaryDirectory() as tmp:
-            try:
-                function(Path(tmp))
-                print(f"PASS {name}")
-            except AssertionError as exc:
-                failures += 1
-                print(f"FAIL {name}: {exc}")
-    return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())

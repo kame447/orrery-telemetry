@@ -1291,7 +1291,7 @@ run_to() {{
         capture-pane) printf 'Claude ❯\n'; return 0 ;;
         show-environment) return 0 ;;
         display-message)
-            [[ "$*" == "tmux display-message -p -t =$TEST_AGENT #{{pane_id}}" ]] || return 98
+            [[ "$*" == "tmux display-message -p -t =$TEST_AGENT: #{{pane_id}}" ]] || return 98
             printf '%%1\n'
             ;;
         submit-input)

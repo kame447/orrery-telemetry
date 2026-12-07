@@ -1,4 +1,14 @@
 """Thin generation: private synthetic trees, no upstream import or credential call."""
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
 import hashlib
 import importlib.util
 import io
@@ -279,6 +289,10 @@ class ThinConfig(unittest.TestCase):
             native_profile_env={'HERMES_HOME': first['profile_home']})
         self.assertEqual(plan['argv'][-2:], ['--resume', 'session-exact-123'])
         self.assertNotIn('--query-file', plan['argv'])
+        self.assertEqual(first['env']['AGENTSTACK_NATIVE_SESSION_FILE'], plan['env']['AGENTSTACK_NATIVE_SESSION_FILE'])
+        for launch in (first, plan):
+            self.assertRegex(launch['env']['AGENTSTACK_DECODE_LAUNCH_ID'], '^[a-f0-9]{32}$')
+        self.assertNotEqual(first['env']['AGENTSTACK_DECODE_LAUNCH_ID'], plan['env']['AGENTSTACK_DECODE_LAUNCH_ID'])
         for value in ('', 'latest', '-c'):
             with self.assertRaisesRegex(ValueError, '^invalid_resume_session_id$'):
                 self.generate(resume_session_id=value)
@@ -655,7 +669,3 @@ def test_secret_service_ref_projects_to_native_route_and_guard_without_lookup(mo
         fixture.assertEqual(shlex.split(native['key_cmd']), command)
     finally:
         fixture.doCleanups()
-
-
-if __name__ == '__main__':
-    unittest.main()

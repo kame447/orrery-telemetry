@@ -8,6 +8,7 @@ import pytest
 from scripts import ci_linux_test_plan as plan
 
 
+EXPECTED_UBUNTU_CASES = 2390
 REQUIRED_MACOS_CASES = {
     "tests/test_install_mail_update.py::test_update_back_to_the_previous_candidate_reuses_its_render",
     "tests/test_install_mail_update.py::test_reinstalling_the_same_build_with_mail_stopped_reuses_its_render",
@@ -27,7 +28,7 @@ def evidence(tmp_path):
 
 def test_verified_split_accepts_exactly_the_measured_batch(evidence):
     ubuntu = plan.ubuntu_cases()
-    assert len(ubuntu) == 2390
+    assert len(ubuntu) == EXPECTED_UBUNTU_CASES
     assert sum(case.startswith("tests/test_install_mail_update.py::") for case in ubuntu) == 48
     assert plan.MACOS_CASES == REQUIRED_MACOS_CASES
     assert plan.MACOS_CASES.isdisjoint(ubuntu)
@@ -181,3 +182,174 @@ def test_macos_timing_does_not_add_untracked_failed_or_skipped_cases_to_gate(tmp
         protected: {"call": 125}, plan.case_key(failed): {"call": 125}, skipped: {"setup": 125},
     }
     assert "private-value" not in timing.read_text()
+
+@pytest.fixture
+def sharded_evidence(tmp_path):
+    from scripts.ci_shard_files import select_shard
+    for index in range(1, 5):
+        files = set(select_shard(index, 4))
+        records = [[case, "passed"] for case in sorted(plan.MACOS_CASES)
+                   if case.split("::", 1)[0] in files]
+        (tmp_path / f"macos-{index}.json").write_text(json.dumps(records))
+    for index in range(1, plan.UBUNTU_SHARDS + 1):
+        files = set(plan.ubuntu_shard_files(index))
+        records = [[case, "passed"] for case in sorted(plan.ubuntu_cases())
+                   if case.split("::", 1)[0] in files]
+        (tmp_path / f"ubuntu-{index}.json").write_text(json.dumps(records))
+    return tmp_path
+
+
+def test_sharded_evidence_preserves_exact_os_assignment(sharded_evidence):
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 0
+
+
+@pytest.mark.parametrize("index", range(1, 5))
+def test_sharded_evidence_rejects_every_missing_shard(sharded_evidence, index):
+    (sharded_evidence / f"macos-{index}.json").unlink()
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+def test_sharded_evidence_rejects_misassigned_protected_case(sharded_evidence):
+    paths = sorted(sharded_evidence.glob("macos-*.json"))
+    source = next(path for path in paths if json.loads(path.read_text()))
+    destination = next(path for path in paths if path != source)
+    destination.write_text(source.read_text())
+    source.write_text("[]")
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+@pytest.mark.parametrize("name", ["macos.json", "macos-5.json", "ubuntu.json", "ubuntu-3.json"])
+def test_sharded_evidence_rejects_unexpected_ledger(sharded_evidence, name):
+    (sharded_evidence / name).write_text("[]")
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+def test_sharded_evidence_rejects_duplicate_and_failed_records(sharded_evidence):
+    source = next(path for path in sharded_evidence.glob("macos-*.json") if json.loads(path.read_text()))
+    records = json.loads(source.read_text())
+    source.write_text(json.dumps(records + records[:1]))
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+    records[0][1] = "failed"
+    source.write_text(json.dumps(records))
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+def test_collection_guard_rejects_item_outside_its_shard(monkeypatch):
+    from types import SimpleNamespace
+    from scripts import ci_shard_files
+    monkeypatch.setattr(ci_shard_files, "select_shard", lambda *args: ["tests/test_assigned.py"])
+    config = SimpleNamespace(getoption=lambda option: 1 if option == "--ci-macos-shard" else None, rootpath=Path("."))
+    with pytest.raises(pytest.UsageError, match="outside plan"):
+        plan.pytest_collection_modifyitems(config, [SimpleNamespace(nodeid="tests/test_other.py::test_case")])
+
+
+def test_ubuntu_file_partition_keeps_every_reviewed_case_and_protected_macos_case():
+    files = [set(plan.ubuntu_shard_files(i)) for i in range(1, plan.UBUNTU_SHARDS + 1)]
+    assert all(files)
+    assert files[0].isdisjoint(files[1])
+    expected = {case.split("::", 1)[0] for case in plan.ubuntu_cases()}
+    assert set.union(*files) == expected
+    assert sum(sum(case.split("::", 1)[0] in shard for case in plan.ubuntu_cases())
+               for shard in files) == EXPECTED_UBUNTU_CASES
+    assert plan.ubuntu_cases().isdisjoint(plan.MACOS_CASES)
+    assert [set(plan.ubuntu_shard_files(i)) for i in (1, 2)] == files
+
+
+@pytest.mark.parametrize("index", (1, 2))
+def test_sharded_evidence_rejects_missing_ubuntu_shard(sharded_evidence, index):
+    (sharded_evidence / f"ubuntu-{index}.json").unlink()
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+def test_sharded_evidence_rejects_ubuntu_cross_shard_assignment(sharded_evidence):
+    first = sharded_evidence / "ubuntu-1.json"
+    second = sharded_evidence / "ubuntu-2.json"
+    a, b = json.loads(first.read_text()), json.loads(second.read_text())
+    second.write_text(json.dumps(b + a[:1]))
+    first.write_text(json.dumps(a[1:]))
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+@pytest.mark.parametrize("outcome", ("failed", "skipped"))
+def test_sharded_evidence_rejects_nonpassing_ubuntu_case(sharded_evidence, outcome):
+    path = sharded_evidence / "ubuntu-1.json"
+    records = json.loads(path.read_text())
+    records[0][1] = outcome
+    path.write_text(json.dumps(records))
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+def test_sharded_evidence_rejects_missing_or_duplicate_ubuntu_case(sharded_evidence):
+    path = sharded_evidence / "ubuntu-1.json"
+    records = json.loads(path.read_text())
+    path.write_text(json.dumps(records[1:]))
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+    path.write_text(json.dumps(records + records[:1]))
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+def test_ubuntu_collection_guard_rejects_unassigned_file():
+    from types import SimpleNamespace
+    unassigned = plan.ubuntu_shard_files(2)[0]
+    config = SimpleNamespace(getoption=lambda option: 1 if option == "--ci-ubuntu-shard" else None)
+    with pytest.raises(pytest.UsageError, match="outside plan"):
+        plan.pytest_collection_modifyitems(config, [SimpleNamespace(nodeid=f"{unassigned}::test_case")])
+
+
+@pytest.mark.parametrize("invalid", (0, 3, True, "1"))
+def test_ubuntu_shard_index_is_validated(invalid):
+    with pytest.raises(ValueError, match="Invalid Ubuntu shard"):
+        plan.ubuntu_shard_files(invalid)
+
+
+def test_ubuntu_shards_use_weights_and_fallback_deterministically(tmp_path, monkeypatch):
+    weights = tmp_path / "weights.json"
+    weights.write_text(json.dumps({"test_a.py": 10000, "test_b.py": 100}))
+    monkeypatch.setattr(plan, "UBUNTU_WEIGHTS", weights)
+    monkeypatch.setattr(plan, "ubuntu_cases", lambda: frozenset({
+        "test_a.py::test_a", "test_b.py::test_b", "test_c.py::test_c",
+    }))
+    assert plan.ubuntu_shard_files(1) == ["test_a.py"]
+    assert plan.ubuntu_shard_files(2) == ["test_b.py", "test_c.py"]
+    weights.write_text(json.dumps({"test_a.py": True}))
+    with pytest.raises(ValueError, match="Invalid Ubuntu shard scheduling weights"):
+        plan.ubuntu_shard_files(1)
+
+
+def test_real_xdist_ubuntu_shards_keep_reviewed_cases_exactly(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    keys = set()
+    for name in ("test_alpha.py", "test_beta.py"):
+        (tmp_path / name).write_text(
+            "import pytest\n"
+            "@pytest.mark.parametrize('value', ['a', 'b'])\n"
+            "def test_case(value): pass\n"
+            "def test_unreviewed(): pass\n",
+            encoding="utf-8",
+        )
+        keys.add(plan.case_key(f"{name}::test_case[a]"))
+    (tmp_path / "plan.txt").write_text("\n".join(sorted(keys)) + "\n")
+    (tmp_path / "conftest.py").write_text(
+        "from pathlib import Path\n"
+        "from scripts import ci_linux_test_plan as plan\n"
+        "plan.PLAN = Path(__file__).with_name('plan.txt')\n",
+        encoding="utf-8",
+    )
+    # Both synthetic files have the same fallback weight. The file-name tie
+    # break puts alpha in shard 1 and beta in shard 2.
+    results = []
+    for shard, name in enumerate(("test_alpha.py", "test_beta.py"), 1):
+        evidence = tmp_path / f"ubuntu-{shard}.json"
+        run = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-n", "2", "--dist", "loadfile",
+             "-p", "scripts.ci_linux_test_plan", "--ci-linux-lane=ubuntu",
+             f"--ci-ubuntu-shard={shard}", f"--ci-linux-evidence={evidence}", name],
+            cwd=tmp_path, capture_output=True, text=True,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+        records = plan.read_reports(evidence)
+        assert records == [[plan.case_key(f"{name}::test_case[a]"), "passed"]]
+        results.extend(case for case, _ in records)
+    assert set(results) == keys
+    assert len(results) == len(keys)

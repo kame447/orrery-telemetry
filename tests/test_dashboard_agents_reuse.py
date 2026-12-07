@@ -184,6 +184,8 @@ def test_stopped_row_bindings_are_reused_until_invalidated(monkeypatch):
     # The provider lookup the real function falls through to, counted.
     monkeypatch.setattr(server, "_codex_history_binding",
                         lambda name, now=None: calls.append(name) or {"history_binding": "bound"})
+    monkeypatch.setattr(server, "_resume_registration",
+                        lambda name, programs: {"project_key": "/fixture", "agent_id": 7})
     stopped = {"name": "Old", "program": "codex", "category": "gone", "running": False, "created": 0}
     running = dict(stopped, name="Live", running=True)
     assert server._history_binding_fields(stopped, now=0, reuse_stopped=True) == server._history_binding_fields(stopped, now=0, reuse_stopped=True)
@@ -199,6 +201,40 @@ def test_stopped_row_bindings_are_reused_until_invalidated(monkeypatch):
     clock[0] += 31
     server._history_binding_fields(stopped, now=0, reuse_stopped=True)
     assert len(calls) == 6
+
+
+def test_stopped_binding_cache_is_scoped_to_the_mail_owner(monkeypatch):
+    calls = []
+    owner = {"project_key": "/fixture", "agent_id": 7}
+    monkeypatch.setattr(server, "_STOPPED_BINDING_REUSE",
+                        server._TimedReuse(30.0, lambda: 0.0))
+    monkeypatch.setattr(server, "_resume_registration",
+                        lambda name, programs: owner)
+    monkeypatch.setattr(server, "_codex_history_binding",
+                        lambda name, now=None: calls.append(name) or {
+                            "history_binding": "bound", "call": len(calls)})
+    monkeypatch.setattr(server, "FRESH_MODE", False)
+    monkeypatch.setattr(server, "GLOBAL_MODE", False)
+    monkeypatch.setattr(server, "DB_PATH", "/fixture/mail-a.sqlite3")
+    stopped = {"name": "Old", "program": "codex", "category": "gone",
+               "running": False, "created": 0, "mail_instance_id": "instance-a"}
+
+    first = server._history_binding_fields(stopped, now=0, reuse_stopped=True)
+    assert server._history_binding_fields(stopped, now=0, reuse_stopped=True) == first
+    assert calls == ["Old"]
+
+    owner = {"project_key": "/fixture-other", "agent_id": 8}
+    assert server._history_binding_fields(stopped, now=0, reuse_stopped=True)["call"] == 2
+
+    owner = {"project_key": "/fixture", "agent_id": 7}
+    monkeypatch.setattr(server, "DB_PATH", "/fixture/mail-b.sqlite3")
+    assert server._history_binding_fields(stopped, now=0, reuse_stopped=True)["call"] == 3
+
+    assert server._history_binding_fields(dict(stopped, mail_instance_id="instance-b"),
+                                          now=0, reuse_stopped=True)["call"] == 4
+    assert server._history_binding_fields(dict(stopped, mail_instance_id="instance-b"),
+                                          now=0, reuse_stopped=True)["call"] == 4
+    assert calls == ["Old"] * 4
 
 
 def test_mail_database_signature_is_withheld_while_the_database_is_fresh(monkeypatch, tmp_path):
@@ -290,8 +326,12 @@ def test_last_instruction_query_only_aggregates_requested_names(monkeypatch, tmp
         """)
     os.utime(database, (1, 1))
     statements = []
+    bind_limit = None
+
     def connect():
         con = sqlite3.connect(database)
+        if bind_limit is not None:
+            con.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, bind_limit)
         con.set_trace_callback(statements.append)
         return con
     monkeypatch.setattr(server, "DB_PATH", str(database))
@@ -312,3 +352,52 @@ def test_last_instruction_query_only_aggregates_requested_names(monkeypatch, tmp
     assert all_instructions["History"]["subject"] == "historical"
     assert server.agentmail_state(instruction_names=["History"])[1] == {
         "History": all_instructions["History"]}
+
+    # A limit too small to chunk usefully falls back to the unfiltered read.
+    bind_limit = 1
+    statements.clear()
+    _, limited = server.agentmail_state(instruction_names=["Worker", "History"])
+    assert limited == all_instructions
+    instruction_queries = [sql for sql in statements if "MAX(m2.created_ts)" in sql]
+    assert len(instruction_queries) == 1
+    assert "WHERE a2.name IN" not in instruction_queries[0]
+
+
+def test_instruction_query_chunks_more_names_than_sqlite_can_bind(monkeypatch, tmp_path):
+    import os
+    import sqlite3
+    names = [f"Worker{index:04d}" for index in range(1000)]
+    database = tmp_path / "mail.sqlite3"
+    with sqlite3.connect(database) as con:
+        con.executescript("""
+            CREATE TABLE agents(id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY, sender_id INT,
+                subject TEXT, created_ts TEXT, importance TEXT);
+            CREATE TABLE message_recipients(message_id INT, agent_id INT);
+            INSERT INTO agents VALUES (1, 'Boss');
+        """)
+        con.executemany("INSERT INTO agents VALUES (?, ?)",
+                        [(index + 2, name) for index, name in enumerate(names)])
+        con.executemany("INSERT INTO messages VALUES (?, 1, ?, ?, 'normal')",
+                        [(index + 1, f"subject-{name}",
+                          f"2026-01-{index % 28 + 1:02d} 00:00:{index % 60:02d}")
+                         for index, name in enumerate(names)])
+        con.executemany("INSERT INTO message_recipients VALUES (?, ?)",
+                        [(index + 1, index + 2) for index in range(len(names))])
+    os.utime(database, (1, 1))
+    statements = []
+
+    def connect():
+        con = sqlite3.connect(database)
+        con.set_trace_callback(statements.append)
+        return con
+
+    monkeypatch.setattr(server, "DB_PATH", str(database))
+    monkeypatch.setattr(server, "_db", connect)
+    monkeypatch.setattr(server, "_mail_registrations", lambda _: {name: {} for name in names})
+    monkeypatch.setattr(server, "_INSTRUCTION_MEMO", {})
+    _, scoped = server.agentmail_state(instruction_names=names)
+    assert set(scoped) == set(names)
+    queries = [sql for sql in statements if "MAX(m2.created_ts)" in sql]
+    assert len(queries) == 3  # 450 + 450 + 100 under the default bind limit.
+    assert all("too many SQL variables" not in sql for sql in statements)
