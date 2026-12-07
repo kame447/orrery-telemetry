@@ -393,7 +393,7 @@ class MessageTools:
                 return sorted(self._running_candidates())
             if policy == "fixed":
                 return sorted(self._sender.allowed())
-            return []
+            return None  # policy "unavailable": no list can be given
         except SenderError:
             return None
 
