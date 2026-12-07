@@ -192,7 +192,11 @@ jobs:
     needs: docs
     if: ${{ !cancelled() && needs.docs.outputs.scope == 'all' }}
     runs-on: ubuntu-latest
-    name: portable full cases (Ubuntu, Python 3.12)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    name: portable full cases (Ubuntu, Python 3.12, shard ${{ matrix.shard }}/2)
     steps:
       - uses: actions/checkout@v4
         with:
@@ -214,20 +218,27 @@ jobs:
       - name: Run the migrated full cases
         env:
           PYTHONPATH: .:packages/agentstack_mail/src
+          UBUNTU_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          files=$(python3 -m scripts.ci_linux_test_plan files)
+          files=$(python3 -m scripts.ci_linux_test_plan files "$UBUNTU_SHARD")
           mapfile -t test_paths <<< "$files"
           python3 -m pytest -q -n 3 --dist loadfile -p scripts.ci_linux_test_plan \
-            --ci-linux-lane=ubuntu --ci-linux-evidence="$RUNNER_TEMP/ubuntu.json" \
-            --ci-linux-timing="$RUNNER_TEMP/ubuntu-timing.json" "${test_paths[@]}"
+            --ci-linux-lane=ubuntu --ci-ubuntu-shard="$UBUNTU_SHARD" \
+            --ci-linux-evidence="$RUNNER_TEMP/ubuntu-$UBUNTU_SHARD.json" \
+            --ci-linux-timing="$RUNNER_TEMP/ubuntu-timing-$UBUNTU_SHARD.json" "${test_paths[@]}"
       - name: Upload Linux split case evidence
         uses: actions/upload-artifact@v4
         with:
-          name: linux-split-evidence-ubuntu
-          path: |
-            ${{ runner.temp }}/ubuntu.json
-            ${{ runner.temp }}/ubuntu-timing.json
+          name: linux-split-evidence-ubuntu-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ubuntu-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload advisory Ubuntu phase timings
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-full-timing-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ubuntu-timing-${{ matrix.shard }}.json
           if-no-files-found: error
           overwrite: true
 
