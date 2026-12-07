@@ -401,3 +401,108 @@ def test_cli_json_out_and_only_out_is_written(tmp_path, capsys):
     assert {p for p in tmp_path.rglob("*")} - before == {out}
     assert ar.main([str(manifest), "--home", str(tmp_path)]) == 0
     assert "pilot" in capsys.readouterr().out.lower()
+
+
+def sub_records(sid=SID, sidechain=True):
+    def mark(record):
+        return dict(record, isSidechain=sidechain, agentId="a1")
+    return [
+        mark({"type": "user", "sessionId": sid, "timestamp": ts(11), "message": {"content": "x"}}),
+        {"type": "api-request", "sessionId": sid, "timestamp": ts(12)},
+        {"type": "attachment"},
+        mark(assistant(13, "sub_1", usage(1, 10, 5, 7), [tool_use("Grep", "s1")], sid=sid)),
+        mark(assistant(13, "sub_1", usage(1, 10, 5, 7), [tool_use("Read", "s2")], sid=sid)),
+    ]
+
+
+def with_agent_call(tmp_path):
+    records = claude_records() + [assistant(27, "req_3", usage(1, 1, 1, 1), [tool_use("Agent", "t4")])]
+    return claude_run(tmp_path, records)
+
+
+def sub_dir(run):
+    return Path(run["transcript_path"]).parent / SID / "subagents"
+
+
+def test_subagent_file_is_added_to_total_and_parent_only_is_kept(tmp_path):
+    run = with_agent_call(tmp_path)
+    write(sub_dir(run) / "agent-a1.jsonl", sub_records())
+    result = one(run, tmp_path)
+    assert val(result, "model_requests") == (3, None)  # metrics = parent only
+    assert result["scope"] == {"total": "including_subagents", "subagent_files": 1}
+    sub = result["subagents"]
+    assert sub["files"] == 1 and sub["model_requests"]["value"] == 1
+    assert sub["tool_calls_by_name"]["value"] == {"Grep": 1, "Read": 1}
+    assert sub["tokens"]["output"]["value"] == 7  # duplicated usage not summed
+    total = result["total_including_subagents"]
+    assert total["model_requests"]["value"] == 4
+    assert total["tool_calls_total"]["value"] == 4 + 2
+    assert total["tokens"]["output"]["value"] == 70 + 1 + 7
+    assert total["tokens"]["max_context"]["value"] == 203
+    assert total["tokens"]["cumulative_input"]["value"] == 355 + 3 + 16
+    group = analyze([run], tmp_path)["groups"][0]
+    assert group["metrics"]["model_requests"]["median"] == 4
+    assert group["scope"]["including_subagents"] == 1
+    assert "incl.sub" in ar.render_table(analyze([run], tmp_path))
+
+
+def test_foreign_session_subagent_file_is_ignored_with_warning(tmp_path):
+    run = claude_run(tmp_path)
+    write(sub_dir(run) / "agent-a1.jsonl", sub_records(sid="99999999-2222-3333-4444-555555555555"))
+    write(sub_dir(run) / "agent-a2.jsonl", sub_records(sidechain=False))  # not a sidechain
+    result = one(run, tmp_path)
+    assert result["scope"]["subagent_files"] == 0 and result["subagents"]["ignored_files"] == 2
+    assert "subagent_file_ignored_foreign" in result["warnings"]
+    assert result["total_including_subagents"]["model_requests"]["value"] == 2  # no Agent call: parent total
+
+
+def test_agent_call_without_subagent_file_has_missing_total(tmp_path):
+    result = one(with_agent_call(tmp_path), tmp_path)
+    assert result["total_including_subagents"]["model_requests"] == {"value": None, "reason": "missing"}
+    assert result["total_including_subagents"]["tokens"]["output"]["reason"] == "missing"
+    assert "subagent_files_missing" in result["warnings"]
+    assert val(result, "model_requests") == (3, None)
+    run = with_agent_call(tmp_path)
+    write(sub_dir(run) / "agent-a1.jsonl", sub_records(sid="99999999-2222-3333-4444-555555555555"))
+    assert one(run, tmp_path)["total_including_subagents"]["model_requests"]["reason"] == "missing"
+
+
+def test_truncated_or_broken_subagent_file_nulls_the_total(tmp_path):
+    run = with_agent_call(tmp_path)
+    write(sub_dir(run) / "agent-a1.jsonl", sub_records(), tail=b'{"type":"assistant","ses')
+    result = one(run, tmp_path)
+    assert result["total_including_subagents"]["model_requests"] == {"value": None, "reason": "truncated"}
+    assert result["total_including_subagents"]["tokens"]["output"]["reason"] == "truncated"
+    assert val(result, "model_requests") == (3, None)  # the parent-only number stays, labelled by its own key
+    run = claude_run(tmp_path)
+    write(sub_dir(run) / "agent-a1.jsonl", sub_records()[:3] + [b"{broken"] + sub_records()[3:])
+    assert one(run, tmp_path)["total_including_subagents"]["model_requests"]["reason"] == "invalid"
+
+
+def test_subagent_symlink_dir_and_entries_are_not_followed(tmp_path):
+    run = claude_run(tmp_path)
+    real = tmp_path / "elsewhere"
+    write(real / "agent-a1.jsonl", sub_records())
+    (Path(run["transcript_path"]).parent / SID).mkdir()
+    (Path(run["transcript_path"]).parent / SID / "subagents").symlink_to(real)
+    result = one(run, tmp_path)
+    assert result["scope"]["subagent_files"] == 0 and result["subagents"]["ignored_files"] == 1
+    (Path(run["transcript_path"]).parent / SID / "subagents").unlink()
+    (Path(run["transcript_path"]).parent / SID / "subagents").mkdir()
+    (sub_dir(run) / "agent-a1.jsonl").symlink_to(real / "agent-a1.jsonl")
+    assert one(run, tmp_path)["scope"]["subagent_files"] == 0
+
+
+def test_codex_and_agy_spawn_tools_make_total_unsupported(tmp_path):
+    body = [{"type": "response_item", "timestamp": ts(5),
+             "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "s"}},
+            codex_token(7, usage_codex(1000, 400, 50), usage_codex(1000, 400, 50))]
+    result = one(codex_run(tmp_path, body), tmp_path)
+    assert "subagent_scope_unsupported" in result["warnings"]
+    assert result["total_including_subagents"]["model_requests"] == {"value": None, "reason": "unsupported"}
+    assert val(result, "model_requests") == (1, None)
+    result = one(agy_run(tmp_path, [agy_step(2, tools=["spawn_agent"])]), tmp_path)
+    assert result["total_including_subagents"]["tokens"]["output"]["reason"] == "unsupported"
+    plain = one(codex_run(tmp_path), tmp_path)
+    assert plain["scope"]["total"] == "parent_only"
+    assert plain["total_including_subagents"]["model_requests"]["value"] == 2

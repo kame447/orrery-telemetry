@@ -293,9 +293,38 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
 - `test_reruns`: `unsupported` (deriving it needs command text). Leave to the
   oracle.
 
+### Subagent scope
+
+Claude Code's built-in Agent/Task tool writes each subagent to its own file,
+`<dir of transcript>/<session_id>/subagents/agent-*.jsonl`. The parent transcript
+alone undercounts a run that delegates, so each run reports three scopes:
+
+- `metrics` — the **parent transcript only** (`parent_only`).
+- `subagents` — file count and the same request / tool / token / API-error
+  metrics over the subagent files.
+- `total_including_subagents` — `model_requests`, `tool_calls_total`,
+  `tool_calls_by_name`, `api_error_count`, and every `tokens.*` field, parent plus
+  subagents. `scope.total` says `including_subagents`, `parent_only` or `unavailable`.
+
+Subagent files are accepted strictly: the `<sid>` and `subagents` directories must
+be real directories (not symlinks), entries regular files matching
+`agent-*.jsonl` (opened `O_NOFOLLOW`, same size caps), and every user/assistant
+record must carry `sessionId == session_id` and `isSidechain: true` (`api-request`
+records carry no sidechain flag and need only the `sessionId`). A file that fails
+this is ignored with a warning (`subagent_file_ignored_foreign`). Requests,
+tool uses and API errors are deduplicated exactly as for the parent.
+
+The total is never a silent parent-only number: a truncated subagent file →
+`truncated`, an unparseable line in one → `invalid`, the parent called `Agent`/`Task`
+but no valid subagent file exists → `missing` (warning `subagent_files_missing`).
+For Codex and agy, a tool named `spawn_agent`/`spawn_agents`/`Agent`/`Task` yields
+warning `subagent_scope_unsupported` and a total of `unsupported`: their spawned
+agents' logs are not located or guessed. `tool_errors` stays parent-only.
+
 Groups are `(model, task_id, condition, execution_mode)` with `n`, median/min/max
-per metric over runs that have a value, concurrent-run count and oracle
-successes; `n < 3` is flagged `pilot/insufficient`.
+per metric over runs that have a value (requests, tools, tokens and API errors
+use `total_including_subagents`; the table note shows the scope), concurrent-run
+count and oracle successes; `n < 3` is flagged `pilot/insufficient`.
 
 ### What was verified
 

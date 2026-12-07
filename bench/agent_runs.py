@@ -32,9 +32,16 @@ UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 AGY_LOG = re.compile(r"transcript(?:_full)?\.jsonl\Z")
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.:\-]{1,80}\Z")
 PILOT_BELOW = 3
+SUBAGENT_FILE = re.compile(r"agent-[A-Za-z0-9_-]{1,128}\.jsonl\Z")
+MAX_SUBAGENT_FILES = 256
+CLAUDE_SPAWN = ("Agent", "Task")
+SPAWN_TOOLS = frozenset(CLAUDE_SPAWN + ("spawn_agent", "spawn_agents"))
+SCOPE_KEYS = ("model_requests", "tool_calls_total", "tool_calls_by_name", "api_error_count")
 TOKEN_FIELDS = ("output", "uncached_input", "cache_read", "cache_write", "cumulative_input", "max_context")
 SUMMARY_METRICS = ("startup_seconds", "work_seconds", "tool_calls_total", "model_requests", "tool_errors", "api_error_count",
                    *("tokens." + name for name in TOKEN_FIELDS))
+TOTAL_METRICS = frozenset(("tool_calls_total", "model_requests", "api_error_count",
+                           *("tokens." + name for name in TOKEN_FIELDS)))
 STR_FIELDS = ("run_id", "task_id", "condition", "execution_mode", "pair_id", "model", "effort", "agent_name", "session_id",
               "transcript_path", "workdir")
 TIME_FIELDS = ("spawn_requested_at", "ready_at", "report_sent_at")
@@ -237,10 +244,11 @@ def _usage_row(input_, cached, written, output):
     return {"input": input_, "cache_read": cached, "cache_write": written, "output": output}
 
 
-def collect_claude(reader, session_id, path):
+def collect_claude(reader, session_id, path, sub=False):
+    """Parent transcript, or (sub=True) one built-in subagent file of that session."""
     out = {"bound": True, "first_request": None, "last_assistant": None, "tools": {}, "errors": 0,
            "usage": None, "requests": 0, "models": [], "warnings": [], "reasons": {}, "api_errors": None}
-    if os.path.basename(path) != session_id + ".jsonl":
+    if not sub and os.path.basename(path) != session_id + ".jsonl":
         out["bound"] = "unbound"
         out["warnings"].append("filename does not match session id")
         return out
@@ -251,9 +259,19 @@ def collect_claude(reader, session_id, path):
     api_first = assistant_first = None
     for record in reader.records():
         kind = record.get("type")
-        if record.get("isSidechain") is True or kind not in ("user", "assistant", "api-request"):
+        if kind not in ("user", "assistant", "api-request"):
             continue
-        if kind in ("user", "assistant") and first_identity is None and "sessionId" in record:
+        if sub:
+            # Every message record must be this session's own sidechain; one stranger voids the file.
+            if record.get("sessionId") != session_id or (
+                    record.get("isSidechain") is not True if kind != "api-request"
+                    else record.get("isSidechain") is False):
+                out["bound"] = "foreign"
+                out["warnings"].append("subagent file holds records of another session or a non-sidechain")
+                return out
+        elif record.get("isSidechain") is True:
+            continue
+        if not sub and kind in ("user", "assistant") and first_identity is None and "sessionId" in record:
             first_identity = record["sessionId"]
         if record.get("sessionId") != session_id:
             foreign += 1
@@ -301,9 +319,15 @@ def collect_claude(reader, session_id, path):
             for block in content if isinstance(content, list) else ():
                 if (isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True):
                     seen_results.add(block.get("tool_use_id") if isinstance(block.get("tool_use_id"), str) else object())
-    if first_identity is not None and first_identity != session_id or matched == 0:
+    if sub:
+        pass
+    elif first_identity is not None and first_identity != session_id or matched == 0:
         out["bound"] = "unbound"
         out["warnings"].append("transcript sessionId does not match the stated session")
+        return out
+    if sub and matched == 0:
+        out["bound"] = "foreign"
+        out["warnings"].append("subagent file has no records")
         return out
     if foreign:
         out["warnings"].append(f"foreign_session_records_ignored:{foreign}")
@@ -493,6 +517,117 @@ def _tokens(collected):
     return metrics
 
 
+def _scope_metrics(c):
+    """Request, tool, API-error and token metrics for one (merged) collection."""
+    reasons = c["reasons"]
+    out = {"tool_calls_total": ok(sum(c["tools"].values())),
+           "tool_calls_by_name": ok(dict(sorted(c["tools"].items()))),
+           "model_requests": null(reasons["model_requests"]) if "model_requests" in reasons else ok(c["requests"])}
+    if c.get("api_errors") is None:
+        out["api_error_count"] = out["api_errors_by_type"] = null("unsupported")
+    else:
+        out["api_error_count"] = ok(sum(c["api_errors"].values()))
+        out["api_errors_by_type"] = ok(dict(sorted(c["api_errors"].items())))
+    out["tokens"] = _tokens(c)
+    return out
+
+
+def _scope_null(reason):
+    out = {key: null(reason) for key in SCOPE_KEYS + ("api_errors_by_type",)}
+    out["tokens"] = {name: null(reason) for name in TOKEN_FIELDS}
+    return out
+
+
+def _merge(parts, harness):
+    rows, tools, errors, requests, reasons = [], {}, {}, 0, {}
+    for c in parts:
+        rows += c["usage"] or []
+        requests += c["requests"]
+        for name, n in c["tools"].items():
+            tools[name] = tools.get(name, 0) + n
+        for name, n in (c.get("api_errors") or {}).items():
+            errors[name] = errors.get(name, 0) + n
+        reasons.update(c["reasons"])
+    return {"usage": rows, "tools": tools, "api_errors": errors, "requests": requests, "reasons": reasons,
+            "harness": harness}
+
+
+def collect_claude_subagents(path, session_id, max_bytes):
+    """Built-in subagent files of one session: <dir>/<sid>/subagents/agent-*.jsonl, strictly bound."""
+    result = {"collected": [], "ignored": 0, "problem": None, "warnings": []}
+    folder = os.path.join(os.path.dirname(path), session_id, "subagents")
+    try:
+        for part in (os.path.dirname(folder), folder):
+            if not stat.S_ISDIR(os.lstat(part).st_mode):
+                raise NotADirectoryError(part)
+        entries = sorted((entry for entry in os.scandir(folder) if SUBAGENT_FILE.fullmatch(entry.name)),
+                         key=lambda entry: entry.name)
+    except FileNotFoundError:
+        return result  # no subagents were spawned
+    except OSError:
+        result["ignored"] = 1
+        result["warnings"].append("subagent directory is not a plain directory; ignored")
+        return result
+    if len(entries) > MAX_SUBAGENT_FILES:
+        entries = entries[:MAX_SUBAGENT_FILES]
+        result["problem"] = "truncated"
+    for entry in entries:
+        reader = Reader(entry.path, max_bytes)
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                raise FileNotFoundError(entry.path)
+            collected = collect_claude(reader, session_id, entry.path, sub=True)
+        except FileNotFoundError:
+            result["ignored"] += 1
+            result["warnings"].append("subagent entry is not a regular file; ignored")
+            continue
+        if collected["bound"] != True:  # noqa: E712 - foreign session / non-sidechain: ignored
+            result["ignored"] += 1
+            result["warnings"].append("subagent_file_ignored_foreign")
+            continue
+        if reader.truncated or reader.partial_tail:
+            result["problem"] = "truncated"
+        elif reader.bad_lines and result["problem"] is None:
+            result["problem"] = "invalid"
+        result["collected"].append(collected)
+    return result
+
+
+def _nothing(result, reason):
+    result["metrics"] = _all_null(reason)
+    result["subagents"] = None
+    result["total_including_subagents"] = _scope_null(reason)
+    result["scope"] = {"total": "unavailable", "subagent_files": None}
+    return result
+
+
+def _subagent_scope(collected, parent, harness, path, sid, max_bytes, warnings):
+    """(subagents, total_including_subagents, scope) next to the parent-only metrics."""
+    spawned = sum(collected["tools"].get(name, 0) for name in (CLAUDE_SPAWN if harness == "claude-code" else SPAWN_TOOLS))
+    if harness != "claude-code":
+        if spawned:
+            warnings.append("subagent_scope_unsupported")
+            return None, _scope_null("unsupported"), {"total": "unavailable", "subagent_files": None}
+        return None, parent, {"total": "parent_only", "subagent_files": None}
+    found = collect_claude_subagents(path, sid, max_bytes)
+    warnings += found["warnings"]
+    files = found["collected"]
+    for c in files:
+        c["harness"] = harness
+        warnings += c["warnings"]
+    sub_merged = _merge(files, harness)
+    subagents = {"files": len(files), "ignored_files": found["ignored"], **_scope_metrics(sub_merged)}
+    if found["problem"]:
+        warnings.append(f"subagent_files_{found['problem']}")
+        return subagents, _scope_null(found["problem"]), {"total": "unavailable", "subagent_files": len(files)}
+    if spawned and not files:
+        warnings.append("subagent_files_missing")
+        return subagents, _scope_null("missing"), {"total": "unavailable", "subagent_files": 0}
+    total = _scope_metrics(_merge([collected] + files, harness))
+    return subagents, total, {"total": "including_subagents" if files else "parent_only",
+                              "subagent_files": len(files)}
+
+
 def analyze_run(run, *, home, max_bytes=MAX_BYTES):
     result = {key: run[key] for key in ("run_id", "task_id", "condition", "order", "pair_id", "concurrent",
                                         "model", "harness", "effort", "agent_name", "session_id",
@@ -502,14 +637,12 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
     result["errors"], result["warnings"] = list(run["errors"]), []
     result["binding"] = {"status": "invalid" if run["errors"] else "unchecked", "reason": None}
     if run["errors"]:
-        result["metrics"] = _all_null("invalid")
-        return result
+        return _nothing(result, "invalid")
     path, sid, harness = run["transcript_path"], run["session_id"], run["harness"]
 
     def refuse(status, reason, why):
         result["binding"] = {"status": status, "reason": why}
-        result["metrics"] = _all_null(reason)
-        return result
+        return _nothing(result, reason)
     if harness == "agy" and not check_agy_path(path, sid, home):
         return refuse("unbound", "unbound", "agy transcript path is not brain/<session>/.system_generated/logs")
     reader = Reader(path, max_bytes)
@@ -523,8 +656,7 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
     if reader.truncated or reader.partial_tail:
         why = "size cap reached" if reader.truncated else "final line is incomplete"
         result["binding"] = {"status": "bound", "reason": None}
-        result["metrics"] = _all_null("truncated")
-        result["metrics"]["test_reruns"] = null("unsupported")
+        _nothing(result, "truncated")
         result["warnings"].append("truncated: " + why)
         result["transcript"] = {"bytes_read": reader.size, "bad_lines": reader.bad_lines}
         return result
@@ -559,22 +691,17 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
     result["timing"] = {"work_end_source": "report_sent_at" if report is not None else "last_assistant_record",
                         "spawn_to_ready_seconds": round(ready - spawn, 3)
                         if ready is not None and spawn is not None and ready >= spawn else None}
-    metrics["tool_calls_total"] = ok(sum(collected["tools"].values()))
-    metrics["tool_calls_by_name"] = ok(dict(sorted(collected["tools"].items())))
-    metrics["model_requests"] = null(reasons["model_requests"]) if "model_requests" in reasons else ok(collected["requests"])
+    scope = _scope_metrics(collected)
     metrics["tool_errors"] = null(reasons["tool_errors"]) if "tool_errors" in reasons or collected["errors"] is None \
         else ok(collected["errors"])
     metrics["test_reruns"] = null("unsupported")
     # Claude records only the final, post-retry failure as a synthetic assistant
     # record with an `error` enum; retries themselves are not logged anywhere.
     metrics["api_retry_count"] = null("unsupported")
-    if collected.get("api_errors") is None:
-        metrics["api_error_count"] = metrics["api_errors_by_type"] = null("unsupported")
-    else:
-        metrics["api_error_count"] = ok(sum(collected["api_errors"].values()))
-        metrics["api_errors_by_type"] = ok(dict(sorted(collected["api_errors"].items())))
-    metrics["tokens"] = _tokens(collected)
-    result["metrics"] = metrics
+    metrics.update(scope)
+    result["metrics"] = metrics  # scope: parent transcript only
+    result["subagents"], result["total_including_subagents"], result["scope"] = _subagent_scope(
+        collected, scope, harness, path, sid, max_bytes, result["warnings"])
     return result
 
 
@@ -587,8 +714,8 @@ def _success(outcome):
 
 # ------------------------------------------------------------------ aggregation
 
-def _value(metrics, name):
-    node = metrics
+def _value(run, name):
+    node = run["total_including_subagents"] if name in TOTAL_METRICS else run["metrics"]
     for part in name.split("."):
         node = node.get(part) if isinstance(node, dict) else None
     return node.get("value") if isinstance(node, dict) else None
@@ -603,14 +730,17 @@ def summarize(results):
     for (model, task, condition, mode), runs in sorted(groups.items(), key=lambda item: tuple(map(str, item[0]))):
         stats = {}
         for name in SUMMARY_METRICS:
-            values = [v for v in (_value(r["metrics"], name) for r in runs) if isinstance(v, (int, float))]
+            values = [v for v in (_value(r, name) for r in runs) if isinstance(v, (int, float))]
             stats[name] = ({"n": len(values), "median": statistics.median(values), "min": min(values),
                             "max": max(values)} if values else {"n": 0, "median": None, "min": None, "max": None})
         outcomes = [r["success"] for r in runs if r["success"] is not None]
         out.append({"model": model, "task_id": task, "condition": condition, "execution_mode": mode, "n": len(runs),
                     "status": "ok" if len(runs) >= PILOT_BELOW else "pilot/insufficient",
                     "concurrent_runs": sum(1 for r in runs if r["concurrent"]),
-                    "oracle_success": {"passed": sum(outcomes), "judged": len(outcomes)}, "metrics": stats})
+                    "oracle_success": {"passed": sum(outcomes), "judged": len(outcomes)},
+                    "scope": {kind: sum(1 for r in runs if r["scope"]["total"] == kind)
+                              for kind in ("including_subagents", "parent_only", "unavailable")},
+                    "metrics": stats})
     return out
 
 
@@ -631,6 +761,14 @@ def _fmt(stat):
     return f"{num(stat['median'])} [{num(stat['min'])}-{num(stat['max'])}]"
 
 
+def _scope_note(group):
+    scope = group["scope"]
+    parts = [f"{scope[kind]}/{group['n']} {label}" for kind, label in (
+        ("including_subagents", "incl.sub"), ("parent_only", "parent-only"), ("unavailable", "total n/a"))
+        if scope[kind]]
+    return "scope " + ", ".join(parts)
+
+
 def render_table(result):
     columns = (("startup_seconds", "startup s"), ("work_seconds", "work s"), ("tool_calls_total", "tools"),
                ("model_requests", "reqs"), ("tool_errors", "tool err"), ("tokens.output", "out tok"),
@@ -641,11 +779,12 @@ def render_table(result):
         judged = group["oracle_success"]
         rows.append([str(group["model"]), str(group["task_id"]), str(group["condition"]), str(group["execution_mode"] or "-"), str(group["n"]),
                      f"{judged['passed']}/{judged['judged']}"] + [_fmt(group["metrics"][m]) for m, _ in columns]
-                    + ["PILOT n<%d" % PILOT_BELOW if group["status"] != "ok" else ""])
+                    + [" ".join(filter(None, ["PILOT n<%d" % PILOT_BELOW if group["status"] != "ok" else "", _scope_note(group)]))])
     widths = [max(len(row[i]) for row in rows) for i in range(len(header))]
     lines = ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows]
     lines.insert(1, "  ".join("-" * w for w in widths))
-    lines.append("cells: median [min-max] over runs with a value; '-' = no run had one. "
+    lines.append("tools/reqs/tokens/api err use total_including_subagents (runs whose total is n/a have no value). "
+                 "cells: median [min-max] over runs with a value; '-' = no run had one. "
                  "Runs with a null (non-unsupported) metric: " + str(sum(1 for r in result["runs"] if any(
                      v["value"] is None and v["reason"] != "unsupported" for v in r["metrics"].values() if "value" in v))))
     return "\n".join(lines)
