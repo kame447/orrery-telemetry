@@ -78,6 +78,7 @@ const context={document:doc,console,TextEncoder,AbortController,MutationObserver
   return {ok:true,text:async()=>JSON.stringify(value)};
  }};
 context.window=context;context.addEventListener=()=>{};context.scrollTo=()=>{};context.AGENTSTACK_DEMO={portraitURL:()=>'/fixture.svg'};context.getComputedStyle=()=>({lineHeight:rowHeight+'px',paddingTop:'0px',paddingBottom:'0px'});
+vm.runInNewContext(NETWORK_NODE,context);
 vm.runInNewContext(SOURCE,context);
 const settle=async()=>{for(let i=0;i<15;i++)await new Promise(r=>setImmediate(r));};
 function flushFrames(){frames.splice(0).forEach(fn=>fn());}

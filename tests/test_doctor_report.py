@@ -142,19 +142,3 @@ def test_tmux_no_color_warning_is_non_fatal_and_only_printed_when_set(tmp_path):
         assert ("NO_COLOR is set in the tmux global environment" in output) == is_set
         assert ("tmux set-environment -g -u NO_COLOR" in output) == is_set
     assert "NO_COLOR" not in absent.stdout + absent.stderr
-
-
-if __name__ == "__main__":
-    import tempfile
-
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            with tempfile.TemporaryDirectory() as directory:
-                try:
-                    fn(pathlib.Path(directory))
-                    print(f"PASS {name}")
-                except AssertionError as exc:
-                    failures += 1
-                    print(f"FAIL {name}: {exc}")
-    raise SystemExit(1 if failures else 0)

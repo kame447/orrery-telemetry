@@ -147,13 +147,22 @@ NOTICE_PREVIEW_HINT = 'Call the ORRERY Mail fetch_inbox tool to read the rest.'
 NOTICE_FETCH_HINT = 'Please call the ORRERY Mail fetch_inbox tool to read it.'
 LEGACY_NOTICE_PREVIEW_HINT = 'Fetch inbox to read the rest.'
 LEGACY_NOTICE_FETCH_HINT = 'Please call fetch_inbox to read it.'
+NOTICE_GUIDANCE = ' When supported, pass include_bodies=true.'
+GUIDED_NOTICE_PREVIEW_HINT = NOTICE_PREVIEW_HINT + NOTICE_GUIDANCE
+GUIDED_NOTICE_FETCH_HINT = NOTICE_FETCH_HINT + NOTICE_GUIDANCE
+_FORK_NOTICE_PREVIEW_HINT = 'Fetch inbox to read the rest (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default).'
+_FORK_NOTICE_FETCH_HINT = 'Please call fetch_inbox to read it (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default).'
+_NOTICE_PREVIEW_HINTS = (GUIDED_NOTICE_PREVIEW_HINT, _FORK_NOTICE_PREVIEW_HINT,
+                         NOTICE_PREVIEW_HINT, LEGACY_NOTICE_PREVIEW_HINT)
+_NOTICE_FETCH_HINTS = (GUIDED_NOTICE_FETCH_HINT, _FORK_NOTICE_FETCH_HINT,
+                       NOTICE_FETCH_HINT, LEGACY_NOTICE_FETCH_HINT)
 NOTICE_PREVIEW_END = ' ... ' + NOTICE_PREVIEW_HINT
 NOTICE_FETCH = '. ' + NOTICE_FETCH_HINT
 NOTICE_TRAILER = re.compile(
     r'\s*(?:\.{3}\s+)?(?:(?:'
-    + '|'.join(map(re.escape, (NOTICE_PREVIEW_HINT, LEGACY_NOTICE_PREVIEW_HINT)))
+    + '|'.join(map(re.escape, _NOTICE_PREVIEW_HINTS))
     + r')|(?:\.\s+)?(?:'
-    + '|'.join(map(re.escape, (NOTICE_FETCH_HINT, LEGACY_NOTICE_FETCH_HINT)))
+    + '|'.join(map(re.escape, _NOTICE_FETCH_HINTS))
     + r'))$'
 )
 NOTICE_BODY = re.compile('|'.join(map(re.escape, (NOTICE_COMPLETE, NOTICE_PREVIEW))))
@@ -1432,20 +1441,29 @@ def _notice_body_marker(text):
                          if match[0] == NOTICE_COMPLETE), None)
         # A preview can open with a quote of the complete body marker.
         if complete is not None and (
-                not text.endswith((' ' + NOTICE_PREVIEW_HINT, ' ' + LEGACY_NOTICE_PREVIEW_HINT))
+                not text.endswith(tuple(' ' + hint for hint in _NOTICE_PREVIEW_HINTS))
                 or text[marker.end():complete.start()].strip()):
             return complete
     return marker
 
 
-def _legacy_notice_text(text):
+def _notice_text_versions(text):
     if not NOTICE_HEAD.match(text):
-        return text
-    if text.endswith(NOTICE_FETCH):
-        return text.removesuffix(NOTICE_FETCH_HINT) + LEGACY_NOTICE_FETCH_HINT
-    if NOTICE_PREVIEW in text and text.endswith(' ' + NOTICE_PREVIEW_HINT):
-        return text.removesuffix(NOTICE_PREVIEW_HINT) + LEGACY_NOTICE_PREVIEW_HINT
-    return text
+        return (text,)
+    for hints in (_NOTICE_FETCH_HINTS, _NOTICE_PREVIEW_HINTS):
+        if hints is _NOTICE_PREVIEW_HINTS and NOTICE_PREVIEW not in text:
+            continue
+        suffix = next((hint for hint in hints if text.endswith(' ' + hint)), None)
+        if suffix is not None:
+            prefix = text.removesuffix(suffix)
+            return tuple(dict.fromkeys((text, *(prefix + hint for hint in hints))))
+    return (text,)
+
+
+def _legacy_notice_text(text):
+    versions = _notice_text_versions(text)
+    return next((value for value in versions
+                 if value.endswith((LEGACY_NOTICE_PREVIEW_HINT, LEGACY_NOTICE_FETCH_HINT))), text)
 
 
 def _claude_notice_variants(text, *, resuming=False):
@@ -1453,12 +1471,12 @@ def _claude_notice_variants(text, *, resuming=False):
     if not base:
         return ()
     marker = _notice_body_marker(text)
-    fetch_trailer = next((trailer for trailer in (NOTICE_FETCH, '. ' + LEGACY_NOTICE_FETCH_HINT)
+    fetch_trailer = next((trailer for trailer in tuple('. ' + hint for hint in _NOTICE_FETCH_HINTS)
                           if text.endswith(trailer)), '')
     if fetch_trailer and (marker is None or marker[0] == NOTICE_PREVIEW):
         head, body = text.removesuffix(fetch_trailer), ''
     elif marker is not None and (marker[0] == NOTICE_COMPLETE or
-                                 text.endswith((NOTICE_PREVIEW_HINT, LEGACY_NOTICE_PREVIEW_HINT))):
+                                 text.endswith(_NOTICE_PREVIEW_HINTS)):
         head, body = text[:marker.start()], text[marker.end():]
         if marker[0] == NOTICE_PREVIEW:
             body = NOTICE_TRAILER.sub('', body)
@@ -1496,7 +1514,7 @@ def _claude_notice_variants(text, *, resuming=False):
         # Only an existing receipt can name this older, shorter shape.
         variants.append(head + NOTICE_PREVIEW + body[:24].rstrip() + NOTICE_PREVIEW_END)
     if resuming:
-        variants.extend(map(_legacy_notice_text, tuple(variants)))
+        variants.extend(candidate for variant in tuple(variants) for candidate in _notice_text_versions(variant))
     return tuple(dict.fromkeys(variants))
 
 
@@ -1738,10 +1756,9 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         variants = (_claude_notice_variants(text, resuming=resuming)
                     if before.editor == 'claude' and claim_handoff is not None else ())
         if resuming and NOTICE_HEAD.match(original):
-            legacy = _legacy_notice_text(original)
-            if (variants or legacy != original) and (stored := stored_digest()):
-                originals = dict.fromkeys((original, legacy))
-                candidates = dict.fromkeys((original, legacy, *variants))
+            originals = _notice_text_versions(original)
+            if (variants or len(originals) > 1) and (stored := stored_digest()):
+                candidates = dict.fromkeys((*originals, *variants))
                 for source in originals:
                     matching = next((candidate for candidate in candidates if
                                      _notice_paste_digest(before, candidate, original=source) == stored), None)

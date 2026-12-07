@@ -1120,7 +1120,10 @@ def test_a_later_start_finds_the_runner_instead_of_racing_a_second_one(
     assert first.returncode != 0
     pid = _runner_pid(pidfile)
     first_pids = _wait_for_ledger_count(env, 2)
-    assert len(first_pids) == 2 and first_pids[0] == pid
+    # The bounded-log supervisor owns the pidfile; the ledger records its
+    # runner child and startup gate, not the supervisor itself.
+    assert len(first_pids) == 2 and len(set(first_pids)) == 2
+    assert pid not in first_pids and _alive(pid) and _alive(first_pids[0])
     assert _alive(first_pids[1]), "startup gate exited before the sweep"
     sweep_env = dict(
         env,

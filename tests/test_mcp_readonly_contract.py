@@ -333,7 +333,7 @@ def test_instance_mixed_graph_promotes_one_verified_snapshot(instance_roster, mo
     from dashboard import graph_data
 
     monkeypatch.setitem(sys.modules, "graph_data", graph_data)
-    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda _project_key: {})
     statements = []
     open_verified = server._db
 
@@ -353,8 +353,8 @@ def test_instance_mixed_graph_promotes_one_verified_snapshot(instance_roster, mo
     assert sum("WITH inbound AS" in sql for sql in statements) == 1
 
 
-@pytest.mark.parametrize("spawn_only", [False, True])
-def test_graph_rejects_a_mail_scope_change_between_verification_and_read(instance_roster, monkeypatch, spawn_only):
+@pytest.mark.parametrize(("spawn_only", "topology_only"), [(False, False), (True, False), (False, True)])
+def test_graph_rejects_a_mail_scope_change_between_verification_and_read(instance_roster, monkeypatch, spawn_only, topology_only):
     from dashboard import graph_data
 
     monkeypatch.setitem(sys.modules, "graph_data", graph_data)

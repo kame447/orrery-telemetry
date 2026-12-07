@@ -213,11 +213,6 @@ def main(argv: list[str] | None = None) -> int:
     with suppress(OSError, RuntimeError, ValueError):
         context_observation.observe_claude(_runtime_dir(), payload)
 
-    runtime = pathlib.Path(
-        os.environ.get("AGENTSTACK_RUNTIME_DIR", "").strip() or "~/.agentstack/runtime"
-    ).expanduser()
-    context_observation.observe_claude(runtime, payload)
-
     if delegate:
         return _delegate(delegate, raw)
 

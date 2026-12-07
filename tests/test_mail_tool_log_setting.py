@@ -18,7 +18,7 @@ VARIABLE = "MAIL_TOOLS_LOG_ENABLED_SETTING"
 
 
 def previous_logging_install(tmp_path, value="false", *, chosen=True):
-    home, values = _previous_install(tmp_path, **{VARIABLE: value})
+    home, values = _previous_install(tmp_path, not_chosen=(VARIABLE,), **{VARIABLE: value})
     if chosen:
         values["CHOSEN_SETTINGS"] += " " + KEY
         _write_env_sh_like_the_installer(home, values)

@@ -976,7 +976,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                 spawn.append(
                     {"source": parent, "target": child, "type": "spawn"}
                 )
-        child_state_dir = os.path.join(RUNTIME_DIR, "child-agents")
+        child_state_dir = os.path.join(_env_path("AGENTSTACK_RUNTIME_DIR", RUNTIME_DIR), "child-agents")
         for r in cur:
             child = r["child"]
             if child in seen:

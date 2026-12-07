@@ -2095,8 +2095,8 @@ def test_notice_retry_can_verify_pre_upgrade_receipts(monkeypatch, tmp_path, sha
         body = submission['NOTICE_COMPLETE'].strip() + ' ' + '確認してください。' * 300
         current_source = formatter({'id':12, 'from':'Sender', 'subject':'Subject', 'body_md':body})
         assert current_source.startswith(header + submission['NOTICE_PREVIEW'] + submission['NOTICE_COMPLETE'])
-        assert current_source.endswith(' ' + new_hint)
-        old_source = old_text = current_source.removesuffix(new_hint) + old_hint
+        assert current_source.endswith(' ' + submission['GUIDED_NOTICE_PREVIEW_HINT'])
+        old_source = old_text = current_source.removesuffix(submission['GUIDED_NOTICE_PREVIEW_HINT']) + old_hint
     else:
         separator = ' ... ' if shape == 'watcher-preview' else ' '
         old_source = old_text = preview + separator + old_hint
