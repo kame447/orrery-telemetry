@@ -235,7 +235,7 @@ metrics `invalid`.
 |---|---|
 | claude-code | filename is `<session_id>.jsonl`, and the first top-level user/assistant record has `sessionId == session_id` (records of another `sessionId` are ignored; none matching → refused) |
 | codex | line 1 is `session_meta` with `payload.id == session_id` |
-| agy | path is `<home>/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript[_full].jsonl`, no symlink (`--home` overrides `$HOME`) |
+| agy | the manifest names **one file** (prefer `transcript_full.jsonl`; never a glob or directory). Path is `<home>/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript[_full].jsonl`, no symlink (`--home` overrides `$HOME`) |
 
 Files are opened `O_NOFOLLOW`, must be regular files, and are read in one
 forward pass, capped at `--max-bytes` (default 64 MiB) and 16 MiB per line.
@@ -252,11 +252,16 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
 - `startup_seconds`: `spawn_requested_at` → first model request. Claude: first
   top-level `api-request` record (else first assistant record; see
   `transcript.first_request_source`). Codex: first `task_started`. agy: first step
-  (`created_at`). These are proxies for "first HTTP request", not packet times.
+  (`created_at`). These are send-side events recorded in `transcript.first_request_source`
+  (`api-request`, `first_assistant_record`, `task_started`, `first_step`), proxies
+  for "first HTTP request", not packet times. Compare runs only within one source.
 - `work_seconds`: first request → `report_sent_at` (else last assistant record;
   see `timing.work_end_source`), **minus** merged `mail_wait` spans.
   `mail_wait_seconds` is reported separately.
-- `tool_calls_total`, `tool_calls_by_name`: tool *names* only, deduplicated by
+- `tool_calls_total`, `task_tool_calls`, `coordination_tool_calls`,
+  `tool_calls_by_name`: tool *names* only; coordination = names starting with
+  `mcp__orrery-mail__`, `mcp__orrery_mail__` or `agentstack.`, task = the rest
+  (the table shows `task_tool_calls`), deduplicated by
   tool-use / `call_id`. Claude `tool_use` blocks (top level), Codex
   `function_call`/`custom_tool_call`/`local_shell_call`, agy `tool_calls[].name`.
 - `model_requests` — **definition per harness**:
@@ -269,7 +274,8 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
     "turns with usage", i.e. one per model response, not a count of HTTP attempts.
   - agy: `PLANNER_RESPONSE` steps from `MODEL` (deduplicated by `step_index`,
     last record wins). If any lacks usage fields → `missing` (no guess).
-- `tokens.*` (provider usage only): `output`, `uncached_input`, `cache_read`,
+- `tokens.*` (provider usage only): `output`, `output_incl_reasoning`, `reasoning`,
+  `uncached_input`, `cache_read`,
   `cache_write`, `cumulative_input` (sum over requests of input incl. cache),
   `max_context` (largest single request: input + cache read + cache write).
   - Claude: `input_tokens` is uncached; `cache_read_input_tokens`,
@@ -281,6 +287,15 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
     `output_tokens` already includes reasoning tokens.
   - agy: `input_tokens` is the uncached part (`cache_read_tokens` grows
     separately); `cache_write` is `unsupported`.
+  **Reasoning**: in every harness `output` already contains reasoning/thinking, so
+  `output_incl_reasoning == output` (comparable across harnesses) and `reasoning`
+  is only the separately reported subset, never added again. Claude:
+  `usage.output_tokens_details.thinking_tokens` (≤ `output_tokens` in every
+  request seen; per-request max), `missing` if a request lacks it. Codex:
+  `reasoning_output_tokens` (a subset of `output_tokens`; `total = input + output`).
+  agy: no token count exists (`thinking` is text, not a number) so `reasoning` is
+  `unsupported` and inclusion in `output_tokens` is an **assumption** (its
+  `output_tokens` is well above the visible text size, which fits it).
   A field absent from any request → that metric is `missing` (null, never 0).
 - `tool_errors`: Claude `tool_result.is_error` (deduplicated); agy `MODEL` steps
   with `status: ERROR`; Codex → `unsupported` (outputs are free text; no
@@ -321,10 +336,21 @@ For Codex and agy, a tool named `spawn_agent`/`spawn_agents`/`Agent`/`Task` yiel
 warning `subagent_scope_unsupported` and a total of `unsupported`: their spawned
 agents' logs are not located or guessed. `tool_errors` stays parent-only.
 
-Groups are `(model, task_id, condition, execution_mode)` with `n`, median/min/max
-per metric over runs that have a value (requests, tools, tokens and API errors
-use `total_including_subagents`; the table note shows the scope), concurrent-run
+### Groups and pairs
+
+Groups are `(model, task_id, condition)` with `n`, median/min/max per metric over
+runs that have a value (requests, tools, tokens and API errors use
+`total_including_subagents`; the table note shows the scope), concurrent-run
 count and oracle successes; `n < 3` is flagged `pilot/insufficient`.
+`execution_mode` does **not** split a group (an AB/BA/parallel design would make
+every cell n=1): each group lists `execution_modes` (run counts per mode) as a
+stratification breakdown, and `--execution-mode` filters the runs beforehand.
+
+`pairs` reports, for every `pair_id` that has exactly two runs of two different
+conditions in the same `(model, task_id)`, the per-metric delta **second label
+minus first label** in sorted label order (the labels are named in the entry),
+plus the median of those deltas per `(model, task, label pair)`. A delta is null
+when either side is null. Other `pair_id`s are listed under `pairs.skipped`.
 
 ### What was verified
 

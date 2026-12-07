@@ -372,22 +372,92 @@ def test_manifest_structural_errors_and_duplicates(tmp_path):
     assert ar.main([str(path)]) == 2
 
 
-def test_groups_pilot_flag_modes_and_filter(tmp_path):
+def test_groups_pool_execution_modes_and_filter(tmp_path):
     runs = []
-    for i in range(3):
-        runs.append(claude_run(tmp_path, run_id=f"a{i}", condition="A", execution_mode="seq_AB"))
-    runs.append(claude_run(tmp_path, run_id="b0", condition="B", execution_mode="parallel", concurrent=True))
+    for i, mode in enumerate(("seq_AB", "seq_BA", "parallel")):
+        runs.append(claude_run(tmp_path, run_id=f"a{i}", condition="A", execution_mode=mode, concurrent=mode == "parallel"))
+    runs.append(claude_run(tmp_path, run_id="b0", condition="B", execution_mode="parallel"))
     result = analyze(runs, tmp_path)
-    groups = {(g["condition"], g["execution_mode"]): g for g in result["groups"]}
-    assert groups[("A", "seq_AB")]["status"] == "ok" and groups[("A", "seq_AB")]["n"] == 3
-    assert groups[("B", "parallel")]["status"] == "pilot/insufficient"
-    assert groups[("B", "parallel")]["concurrent_runs"] == 1
-    stats = groups[("A", "seq_AB")]["metrics"]["model_requests"]
+    groups = {g["condition"]: g for g in result["groups"]}
+    assert groups["A"]["n"] == 3 and groups["A"]["status"] == "ok"  # modes do not split the cell
+    assert groups["A"]["execution_modes"] == {"parallel": 1, "seq_AB": 1, "seq_BA": 1}
+    assert groups["A"]["concurrent_runs"] == 1
+    assert groups["B"]["status"] == "pilot/insufficient"
+    stats = groups["A"]["metrics"]["model_requests"]
     assert (stats["n"], stats["median"], stats["min"], stats["max"]) == (3, 2, 2, 2)
     filtered = analyze(runs, tmp_path, execution_mode="parallel")
-    assert [r["run_id"] for r in filtered["runs"]] == ["b0"]
+    assert sorted(r["run_id"] for r in filtered["runs"]) == ["a2", "b0"]
     table = ar.render_table(result)
-    assert "PILOT n<3" in table and "seq_AB" in table
+    assert "PILOT n<3" in table and "seq_AB:1" in table
+
+
+def paired(tmp_path, pair_id, a_out, b_out, mode="seq_AB", model="m", extra_b=False):
+    def build(label, rid, out):
+        records = [assistant(8, rid + "x", usage(1, 0, 0, out), [tool_use("Bash", rid + "t")])]
+        if label == "B" and extra_b:
+            records.append(assistant(9, rid + "y", usage(1, 0, 0, out), []))
+        run = claude_run(tmp_path, records, run_id=rid, condition=label, pair_id=pair_id, execution_mode=mode,
+                         model=model)
+        run["transcript_path"] = write(tmp_path / rid / f"{SID}.jsonl", records)
+        return run
+    return [build("A", f"{pair_id}a", a_out), build("B", f"{pair_id}b", b_out)]
+
+
+def test_pairs_deltas_second_label_minus_first_and_median(tmp_path):
+    runs = paired(tmp_path, "p1", 10, 25) + paired(tmp_path, "p2", 10, 15, mode="seq_BA", extra_b=True)
+    runs.reverse()  # input order must not matter: labels are sorted
+    pairs = analyze(runs, tmp_path)["pairs"]
+    assert [i["pair_id"] for i in pairs["items"]] == ["p1", "p2"]
+    first = pairs["items"][0]
+    assert first["labels"] == ["A", "B"] and first["deltas"]["tokens.output"] == 15
+    assert first["deltas"]["model_requests"] == 0 and pairs["items"][1]["deltas"]["model_requests"] == 1
+    cell = pairs["medians"][0]
+    assert cell["delta"] == "B - A" and cell["n_pairs"] == 2
+    assert cell["metrics"]["tokens.output"] == {"n": 2, "median": (15 + 20) / 2}
+    assert "pairs m t (B - A, n=2)" in ar.render_table(analyze(runs, tmp_path))
+
+
+def test_pairs_null_when_a_side_is_null_and_bad_pairs_skipped(tmp_path):
+    runs = paired(tmp_path, "p1", 10, 25)
+    runs[1]["transcript_path"] = str(tmp_path / "gone" / f"{SID}.jsonl")  # B side missing
+    triple = paired(tmp_path, "p3", 1, 2) + [claude_run(tmp_path, run_id="p3c", condition="C", pair_id="p3")]
+    same = [claude_run(tmp_path, run_id=f"s{i}", condition="A", pair_id="p4") for i in range(2)]
+    result = analyze(runs + triple + same, tmp_path)["pairs"]
+    assert result["items"][0]["deltas"]["tokens.output"] is None
+    assert result["medians"][0]["metrics"]["tokens.output"] == {"n": 0, "median": None}
+    assert {s["pair_id"] for s in result["skipped"]} == {"p3", "p4"}
+
+
+def test_coordination_tool_calls_are_split_from_task_tools(tmp_path):
+    blocks = [tool_use(n, f"i{k}") for k, n in enumerate(
+        ["Bash", "mcp__orrery-mail__send_message", "mcp__orrery_mail__fetch_inbox", "agentstack.x", "Edit"])]
+    run = one(claude_run(tmp_path, [assistant(8, "r", usage(1, 0, 0, 1), blocks)]), tmp_path)
+    assert val(run, "tool_calls_total") == (5, None)
+    assert val(run, "task_tool_calls") == (2, None) and val(run, "coordination_tool_calls") == (3, None)
+    assert val(run, "tool_calls_by_name")[0]["mcp__orrery-mail__send_message"] == 1
+    assert run["total_including_subagents"]["task_tool_calls"]["value"] == 2
+    table = ar.render_table(analyze([claude_run(tmp_path, [assistant(8, "r", usage(1, 0, 0, 1), blocks)])], tmp_path))
+    assert "task tools" in table
+
+
+def test_reasoning_tokens_per_harness(tmp_path):
+    rec = assistant(8, "r", dict(usage(1, 0, 0, 100), output_tokens_details={"thinking_tokens": 60}), [])
+    again = assistant(9, "r", dict(usage(1, 0, 0, 100), output_tokens_details={"thinking_tokens": 60}), [])
+    run = one(claude_run(tmp_path, [rec, again]), tmp_path)
+    assert val(run, "tokens.reasoning") == (60, None)  # per-request max, a subset of output
+    assert val(run, "tokens.output") == (100, None) and val(run, "tokens.output_incl_reasoning") == (100, None)
+    assert val(one(claude_run(tmp_path, [assistant(8, "r", usage(1, 0, 0, 100), [])]), tmp_path),
+               "tokens.reasoning") == (None, "missing")
+    codex = one(codex_run(tmp_path, [
+        codex_token(7, dict(usage_codex(1000, 400, 50), reasoning_output_tokens=20),
+                    dict(usage_codex(1000, 400, 50), reasoning_output_tokens=20)),
+        codex_token(9, dict(usage_codex(2200, 1000, 90), reasoning_output_tokens=45), {})]), tmp_path)
+    assert val(codex, "tokens.reasoning") == (45, None)  # 20 + (45 - 20) from the cumulative difference
+    assert val(codex, "tokens.output_incl_reasoning") == (90, None)
+    agy = one(agy_run(tmp_path, [agy_step(2, usage_=(100, 0), out=20)]), tmp_path)
+    assert val(agy, "tokens.reasoning") == (None, "unsupported")
+    assert val(agy, "tokens.output_incl_reasoning") == (20, None)
+    assert val(agy, "tokens.output") == (20, None)
 
 
 def test_cli_json_out_and_only_out_is_written(tmp_path, capsys):

@@ -12,6 +12,7 @@ tool arguments and file contents are never stored. A metric is a value, or
 from __future__ import annotations
 
 import argparse
+import collections
 from datetime import datetime
 import json
 import os
@@ -36,11 +37,14 @@ SUBAGENT_FILE = re.compile(r"agent-[A-Za-z0-9_-]{1,128}\.jsonl\Z")
 MAX_SUBAGENT_FILES = 256
 CLAUDE_SPAWN = ("Agent", "Task")
 SPAWN_TOOLS = frozenset(CLAUDE_SPAWN + ("spawn_agent", "spawn_agents"))
-SCOPE_KEYS = ("model_requests", "tool_calls_total", "tool_calls_by_name", "api_error_count")
-TOKEN_FIELDS = ("output", "uncached_input", "cache_read", "cache_write", "cumulative_input", "max_context")
-SUMMARY_METRICS = ("startup_seconds", "work_seconds", "tool_calls_total", "model_requests", "tool_errors", "api_error_count",
+SCOPE_KEYS = ("model_requests", "tool_calls_total", "task_tool_calls", "coordination_tool_calls",
+              "tool_calls_by_name", "api_error_count")
+COORDINATION_PREFIXES = ("mcp__orrery-mail__", "mcp__orrery_mail__", "agentstack.")
+TOKEN_FIELDS = ("output", "output_incl_reasoning", "reasoning", "uncached_input", "cache_read", "cache_write",
+               "cumulative_input", "max_context")
+SUMMARY_METRICS = ("startup_seconds", "work_seconds", "tool_calls_total", "task_tool_calls", "coordination_tool_calls", "model_requests", "tool_errors", "api_error_count",
                    *("tokens." + name for name in TOKEN_FIELDS))
-TOTAL_METRICS = frozenset(("tool_calls_total", "model_requests", "api_error_count",
+TOTAL_METRICS = frozenset(("tool_calls_total", "task_tool_calls", "coordination_tool_calls", "model_requests", "api_error_count",
                            *("tokens." + name for name in TOKEN_FIELDS)))
 STR_FIELDS = ("run_id", "task_id", "condition", "execution_mode", "pair_id", "model", "effort", "agent_name", "session_id",
               "transcript_path", "workdir")
@@ -240,8 +244,9 @@ def _tool(name):
 #   tools {name: n}, errors (int|None), usage [per-request dicts] | None,
 #   requests (int|None), models [str], warnings [str], reasons {metric: code}
 
-def _usage_row(input_, cached, written, output):
-    return {"input": input_, "cache_read": cached, "cache_write": written, "output": output}
+def _usage_row(input_, cached, written, output, reasoning=None):
+    return {"input": input_, "cache_read": cached, "cache_write": written, "output": output,
+            "reasoning": reasoning}
 
 
 def collect_claude(reader, session_id, path, sub=False):
@@ -314,6 +319,9 @@ def collect_claude(reader, session_id, path, sub=False):
                               ("cache_creation_input_tokens", "cache_write"), ("output_tokens", "output")):
                 if _int(usage.get(key)):
                     entry[name] = max(entry.get(name, 0), usage[key])
+            thinking = _mapping(usage.get("output_tokens_details")).get("thinking_tokens")
+            if _int(thinking):  # a subset of output_tokens, not an addition
+                entry["reasoning"] = max(entry.get("reasoning", 0), thinking)
         else:
             content = message.get("content")
             for block in content if isinstance(content, list) else ():
@@ -341,7 +349,8 @@ def collect_claude(reader, session_id, path, sub=False):
         out["reasons"].update(model_requests="ambiguous", tokens="ambiguous")
         out["warnings"].append(f"assistant_records_without_request_id:{ambiguous}")
     elif requests:
-        out["usage"] = [_usage_row(r.get("input"), r.get("cache_read"), r.get("cache_write"), r.get("output"))
+        out["usage"] = [_usage_row(r.get("input"), r.get("cache_read"), r.get("cache_write"), r.get("output"),
+                                   r.get("reasoning"))
                         for r in requests.values()]
     return out
 
@@ -376,7 +385,8 @@ def collect_codex(reader, session_id, path):
             info = _mapping(payload.get("info"))
             total = _mapping(info.get("total_token_usage"))
             cumulative = {k: total[k] for k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
-                                                "output_tokens", "total_tokens") if _int(total.get(k))}
+                                                "output_tokens", "reasoning_output_tokens", "total_tokens")
+                          if _int(total.get(k))}
             keys = previous.keys() & cumulative.keys()
             if not cumulative or (keys and not any(cumulative[k] > previous[k] for k in keys)):
                 continue  # quota-only / repeated / regressed event: not a new request
@@ -384,14 +394,16 @@ def collect_codex(reader, session_id, path):
             source = last if _int(last.get("input_tokens")) and _int(last.get("output_tokens")) else None
             if source is None:  # derive from the cumulative difference
                 source = {k: cumulative[k] - previous.get(k, 0) for k in cumulative
-                          if k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
+                          if k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
+                                   "reasoning_output_tokens")
                           and (k in previous or not previous)}
             for k, v in cumulative.items():
                 previous[k] = max(v, previous.get(k, 0))
             out["requests"] += 1
             out["last_assistant"] = stamp if stamp is not None else out["last_assistant"]
             row = _usage_row(source.get("input_tokens"), source.get("cached_input_tokens"),
-                             source.get("cache_write_input_tokens"), source.get("output_tokens"))
+                             source.get("cache_write_input_tokens"), source.get("output_tokens"),
+                             source.get("reasoning_output_tokens"))
             row["codex"] = True
             out["usage"].append(row)
     if first:
@@ -494,6 +506,11 @@ def _tokens(collected):
         values = [row.get(key) for row in rows]
         return None if any(v is None for v in values) else values
     out_, in_, cr, cw = column("output"), column("input"), column("cache_read"), column("cache_write")
+    # Every harness reports `output` with reasoning/thinking already inside it (Claude:
+    # thinking billed in output_tokens, thinking_tokens is a subset; Codex: reasoning_output_tokens
+    # is a subset, total = input + output; agy: no separate thinking count exists in the logs, so
+    # inclusion is an assumption). `reasoning` is the separately reported subset, where one exists.
+    reasoning = None if harness == "agy" else column("reasoning")
     if harness == "codex":
         # Codex input_tokens already includes cached (and cache-write) input.
         uncached = None if in_ is None or cr is None else [
@@ -504,14 +521,15 @@ def _tokens(collected):
         # agy has no cache-write concept in its logs: context is input + cache read.
         cw_part = [0] * len(rows) if harness == "agy" else cw
         context = None if None in (in_, cr, cw_part) else [a + b + c for a, b, c in zip(in_, cr, cw_part)]
-    results = {"output": out_, "uncached_input": uncached, "cache_read": cr, "cache_write": cw,
+    results = {"output": out_, "output_incl_reasoning": out_, "reasoning": reasoning, "uncached_input": uncached, "cache_read": cr, "cache_write": cw,
                "cumulative_input": None if context is None else sum(context),
                "max_context": None if context is None else max(context)}
     metrics = {}
     for name in TOKEN_FIELDS:
         value = results[name]
         if value is None:
-            metrics[name] = null("unsupported" if harness == "agy" and name == "cache_write" else "missing")
+            metrics[name] = null("unsupported" if harness == "agy" and name in ("cache_write", "reasoning")
+                                 else "missing")
         else:
             metrics[name] = ok(sum(value) if isinstance(value, list) else value)
     return metrics
@@ -520,7 +538,10 @@ def _tokens(collected):
 def _scope_metrics(c):
     """Request, tool, API-error and token metrics for one (merged) collection."""
     reasons = c["reasons"]
+    coordination = sum(n for name, n in c["tools"].items() if name.startswith(COORDINATION_PREFIXES))
     out = {"tool_calls_total": ok(sum(c["tools"].values())),
+           "task_tool_calls": ok(sum(c["tools"].values()) - coordination),
+           "coordination_tool_calls": ok(coordination),
            "tool_calls_by_name": ok(dict(sorted(c["tools"].items()))),
            "model_requests": null(reasons["model_requests"]) if "model_requests" in reasons else ok(c["requests"])}
     if c.get("api_errors") is None:
@@ -724,17 +745,19 @@ def _value(run, name):
 def summarize(results):
     groups = {}
     for run in results:
-        key = (run["model"], run["task_id"], run["condition"], run["execution_mode"])
+        key = (run["model"], run["task_id"], run["condition"])
         groups.setdefault(key, []).append(run)
     out = []
-    for (model, task, condition, mode), runs in sorted(groups.items(), key=lambda item: tuple(map(str, item[0]))):
+    for (model, task, condition), runs in sorted(groups.items(), key=lambda item: tuple(map(str, item[0]))):
         stats = {}
         for name in SUMMARY_METRICS:
             values = [v for v in (_value(r, name) for r in runs) if isinstance(v, (int, float))]
             stats[name] = ({"n": len(values), "median": statistics.median(values), "min": min(values),
                             "max": max(values)} if values else {"n": 0, "median": None, "min": None, "max": None})
         outcomes = [r["success"] for r in runs if r["success"] is not None]
-        out.append({"model": model, "task_id": task, "condition": condition, "execution_mode": mode, "n": len(runs),
+        out.append({"model": model, "task_id": task, "condition": condition, "n": len(runs),
+                    "execution_modes": dict(sorted(collections.Counter(
+                        str(r["execution_mode"] or "-") for r in runs).items())),
                     "status": "ok" if len(runs) >= PILOT_BELOW else "pilot/insufficient",
                     "concurrent_runs": sum(1 for r in runs if r["concurrent"]),
                     "oracle_success": {"passed": sum(outcomes), "judged": len(outcomes)},
@@ -750,7 +773,44 @@ def analyze_manifest(manifest, *, home=None, max_bytes=MAX_BYTES, execution_mode
         runs = [run for run in runs if run["execution_mode"] == execution_mode]
     home = os.path.abspath(home or os.path.expanduser("~"))
     results = [analyze_run(run, home=home, max_bytes=max_bytes) for run in runs]
-    return {"schema_version": SCHEMA_VERSION, "runs": results, "groups": summarize(results)}
+    return {"schema_version": SCHEMA_VERSION, "runs": results, "groups": summarize(results),
+            "pairs": pair_deltas(results)}
+
+
+def pair_deltas(results):
+    """Within-pair deltas (second label minus first, labels sorted) for pairs of exactly two conditions."""
+    pairs, skipped = {}, []
+    for run in results:
+        if run["pair_id"] is not None:
+            pairs.setdefault((run["model"], run["task_id"], run["pair_id"]), []).append(run)
+    items = []
+    for (model, task, pair_id), runs in sorted(pairs.items(), key=lambda item: tuple(map(str, item[0]))):
+        conditions = sorted({r["condition"] for r in runs})
+        if len(runs) != 2 or len(conditions) != 2:
+            skipped.append({"model": model, "task_id": task, "pair_id": pair_id,
+                            "reason": f"need exactly two runs of two conditions, got {len(runs)} runs / {len(conditions)} conditions"})
+            continue
+        first, second = (next(r for r in runs if r["condition"] == c) for c in conditions)
+        deltas = {}
+        for name in SUMMARY_METRICS:
+            a, b = _value(first, name), _value(second, name)
+            numeric = isinstance(a, (int, float)) and isinstance(b, (int, float))
+            deltas[name] = b - a if numeric else None
+        items.append({"model": model, "task_id": task, "pair_id": pair_id, "labels": conditions,
+                      "execution_mode": first["execution_mode"] if first["execution_mode"] == second["execution_mode"] else None,
+                      "deltas": deltas})
+    medians = []
+    by_cell = {}
+    for item in items:
+        by_cell.setdefault((item["model"], item["task_id"], tuple(item["labels"])), []).append(item)
+    for (model, task, labels), group in sorted(by_cell.items(), key=lambda kv: tuple(map(str, kv[0]))):
+        metrics = {}
+        for name in SUMMARY_METRICS:
+            values = [i["deltas"][name] for i in group if i["deltas"][name] is not None]
+            metrics[name] = {"n": len(values), "median": statistics.median(values) if values else None}
+        medians.append({"model": model, "task_id": task, "labels": list(labels), "n_pairs": len(group),
+                        "delta": f"{labels[1]} - {labels[0]}", "metrics": metrics})
+    return {"items": items, "medians": medians, "skipped": skipped}
 
 
 def _fmt(stat):
@@ -769,17 +829,22 @@ def _scope_note(group):
     return "scope " + ", ".join(parts)
 
 
+def _mode_note(group):
+    modes = group["execution_modes"]
+    return "modes " + " ".join(f"{m}:{n}" for m, n in modes.items()) if set(modes) != {"-"} else ""
+
+
 def render_table(result):
-    columns = (("startup_seconds", "startup s"), ("work_seconds", "work s"), ("tool_calls_total", "tools"),
+    columns = (("startup_seconds", "startup s"), ("work_seconds", "work s"), ("task_tool_calls", "task tools"),
                ("model_requests", "reqs"), ("tool_errors", "tool err"), ("tokens.output", "out tok"),
                ("tokens.max_context", "max ctx"), ("tokens.cumulative_input", "cum in"), ("api_error_count", "api err"))
-    header = ["model", "task", "condition", "mode", "n", "ok"] + [title for _, title in columns] + ["note"]
+    header = ["model", "task", "condition", "n", "ok"] + [title for _, title in columns] + ["note"]
     rows = [header]
     for group in result["groups"]:
         judged = group["oracle_success"]
-        rows.append([str(group["model"]), str(group["task_id"]), str(group["condition"]), str(group["execution_mode"] or "-"), str(group["n"]),
+        rows.append([str(group["model"]), str(group["task_id"]), str(group["condition"]), str(group["n"]),
                      f"{judged['passed']}/{judged['judged']}"] + [_fmt(group["metrics"][m]) for m, _ in columns]
-                    + [" ".join(filter(None, ["PILOT n<%d" % PILOT_BELOW if group["status"] != "ok" else "", _scope_note(group)]))])
+                    + [" ".join(filter(None, ["PILOT n<%d" % PILOT_BELOW if group["status"] != "ok" else "", _scope_note(group), _mode_note(group)]))])
     widths = [max(len(row[i]) for row in rows) for i in range(len(header))]
     lines = ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows]
     lines.insert(1, "  ".join("-" * w for w in widths))
@@ -787,7 +852,17 @@ def render_table(result):
                  "cells: median [min-max] over runs with a value; '-' = no run had one. "
                  "Runs with a null (non-unsupported) metric: " + str(sum(1 for r in result["runs"] if any(
                      v["value"] is None and v["reason"] != "unsupported" for v in r["metrics"].values() if "value" in v))))
+    for cell in result["pairs"]["medians"]:
+        shown = ", ".join(f"{title} {_fmt_delta(cell['metrics'][m])}" for m, title in (
+            ("work_seconds", "work s"), ("task_tool_calls", "task tools"), ("model_requests", "reqs"),
+            ("tokens.output_incl_reasoning", "out tok"), ("tokens.max_context", "max ctx")))
+        lines.append(f"pairs {cell['model']} {cell['task_id']} ({cell['delta']}, n={cell['n_pairs']}): "
+                     f"median delta {shown}")
     return "\n".join(lines)
+
+
+def _fmt_delta(stat):
+    return "-" if stat["n"] == 0 else f"{stat['median']:+g} (n={stat['n']})"
 
 
 def write_json(path, data):
