@@ -271,10 +271,19 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
   tail *after* the window does not null the metrics.
 - `work_seconds`: first request → `report_sent_at` (else last assistant record;
   see `timing.work_end_source`), **minus** merged `mail_wait` spans.
-  `mail_wait_seconds` is reported separately.
+  `timing.work_start_source` names where the start came from (same value as
+  `transcript.first_request_source`). `mail_wait_seconds` is reported separately.
+- Optional per-run manifest field `invalid_metrics: {"work_seconds": "<reason>"}`
+  (reason ≤ 200 chars, operator text): each listed metric (also its
+  `total_including_subagents` twin) becomes `null` with `reason: invalid` and the text
+  in `detail`; unknown names only add a warning. Use it for known-bad measurements
+  (e.g. a network outage).
 - `tool_calls_total`, `task_tool_calls`, `coordination_tool_calls`,
   `tool_calls_by_name`: tool *names* only; coordination = names starting with
   `mcp__orrery-mail__`, `mcp__orrery_mail__` or `agentstack.`, task = the rest
+  (agy logs every MCP call as `call_mcp_tool`; it is renamed
+  `mcp__<ServerName>__<ToolName>` from `args.ServerName`/`args.ToolName` so the same
+  prefixes apply; without those names it stays `call_mcp_tool`, a task tool)
   (the table shows `task_tool_calls`), deduplicated by
   tool-use / `call_id`. Claude `tool_use` blocks (top level), Codex
   `function_call`/`custom_tool_call`/`local_shell_call`, agy `tool_calls[].name`.
@@ -298,7 +307,9 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
     difference if absent). `input_tokens` **includes** `cached_input_tokens`
     (verified: `total = input + output`), so `uncached_input = input − cached −
     cache_write`, `cumulative_input = Σ input`, `max_context = max input`.
-    `output_tokens` already includes reasoning tokens.
+    `output_tokens` already includes reasoning tokens. `cache_write` is `unsupported`:
+    `cache_write_input_tokens` exists in `token_count` but was 0 in every observed event
+    (no cache-write billing), so it is not treated as a measurement.
   - agy: `input_tokens` is the uncached part (`cache_read_tokens` grows
     separately); `cache_write` is `unsupported`.
   **Reasoning**: in every harness `output` already contains reasoning/thinking, so

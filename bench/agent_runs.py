@@ -150,6 +150,13 @@ def validate_manifest(manifest):
                 for span in run["mail_wait"]):
             errors.append("mail_wait must be a list of {start,end} ISO-8601 spans with end >= start")
             run["mail_wait"] = []
+        invalid = entry.get("invalid_metrics")
+        if invalid is not None and (not isinstance(invalid, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str) or not v or len(v) > 200
+                for k, v in invalid.items())):
+            errors.append("invalid_metrics must map metric names to a reason string of at most 200 characters")
+            invalid = None
+        run["invalid_metrics"] = invalid or {}
         outcome = entry.get("outcome")
         if outcome is not None and (not isinstance(outcome, dict)
                                     or any(outcome.get(k) is not None and not _int(outcome.get(k)) for k in OUTCOME_INTS)
@@ -488,7 +495,14 @@ def collect_agy(reader, session_id, path, cutoff=None, until=None):
             models.add(step["model"][:80])
         calls = step.get("tool_calls")
         for call in calls if isinstance(calls, list) else ():
-            name = _tool(_mapping(call).get("name"))
+            call = _mapping(call)
+            name = _tool(call.get("name"))
+            if name == "call_mcp_tool":  # name the MCP server and tool, as Claude's mcp__<server>__<tool> does
+                args = _mapping(call.get("args"))
+                server, tool = args.get("ServerName"), args.get("ToolName")
+                if isinstance(server, str) and isinstance(tool, str) and TOOL_NAME.fullmatch(server) \
+                        and TOOL_NAME.fullmatch(tool):
+                    name = f"mcp__{server}__{tool}"
             out["tools"][name] = out["tools"].get(name, 0) + 1
         if not (_int(step.get("input_tokens")) and _int(step.get("output_tokens"))):
             planner_without_usage += 1
@@ -556,6 +570,10 @@ def _tokens(collected):
         values = [row.get(key) for row in rows]
         return None if any(v is None for v in values) else values
     out_, in_, cr, cw = column("output"), column("input"), column("cache_read"), column("cache_write")
+    if harness == "codex":
+        # token_count carries a cache_write_input_tokens field, but it is 0 in every observed
+        # event and Codex has no cache-write billing: not a measurement, so not reported.
+        cw = None
     # Every harness reports `output` with reasoning/thinking already inside it (Claude:
     # thinking billed in output_tokens, thinking_tokens is a subset; Codex: reasoning_output_tokens
     # is a subset, total = input + output; agy: no separate thinking count exists in the logs, so
@@ -578,7 +596,8 @@ def _tokens(collected):
     for name in TOKEN_FIELDS:
         value = results[name]
         if value is None:
-            metrics[name] = null("unsupported" if harness == "agy" and name in ("cache_write", "reasoning")
+            metrics[name] = null("unsupported" if (harness == "agy" and name in ("cache_write", "reasoning"))
+                                 or (harness == "codex" and name == "cache_write")
                                  else "missing")
         else:
             metrics[name] = ok(sum(value) if isinstance(value, list) else value)
@@ -768,7 +787,8 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
         waited = _merge_wait(waits, begin, end)
         metrics["mail_wait_seconds"] = ok(round(waited, 3))
         metrics["work_seconds"] = ok(round(end - begin - waited, 3))
-    result["timing"] = {"work_end_source": "report_sent_at" if report is not None else "last_assistant_record",
+    result["timing"] = {"work_start_source": collected.get("first_request_source"),
+                        "work_end_source": "report_sent_at" if report is not None else "last_assistant_record",
                         "spawn_to_ready_seconds": round(ready - spawn, 3)
                         if ready is not None and spawn is not None and ready >= spawn else None}
     scope = _scope_metrics(collected)
@@ -782,6 +802,14 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
     result["metrics"] = metrics  # scope: parent transcript only
     result["subagents"], result["total_including_subagents"], result["scope"] = _subagent_scope(
         collected, scope, harness, path, sid, max_bytes, result["warnings"], result)
+    for name, why in run["invalid_metrics"].items():  # operator-declared: measurement known to be unusable
+        hit = False
+        for node in (metrics, result["total_including_subagents"]):
+            if isinstance(node, dict) and name in node:
+                node[name] = {"value": None, "reason": "invalid", "detail": why}
+                hit = True
+        if not hit:
+            result["warnings"].append(f"invalid_metrics names an unknown metric: {name[:40]}")
     return result
 
 

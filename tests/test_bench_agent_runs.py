@@ -250,7 +250,7 @@ def test_codex_cumulative_repeated_and_quota_only_events(tmp_path):
     assert val(run, "tokens.uncached_input") == (600 + 600, None)  # input minus cached subset
     assert val(run, "tokens.cumulative_input") == (2500, None)
     assert val(run, "tokens.max_context") == (1500, None)
-    assert val(run, "tokens.cache_write") == (0, None)
+    assert val(run, "tokens.cache_write") == (None, "unsupported")  # field exists but is a constant 0
     assert val(run, "tool_calls_by_name") == ({"apply_patch": 1, "exec": 1}, None)  # call_id dedupe
     assert val(run, "tool_errors") == (None, "unsupported")
     assert val(run, "api_error_count") == (None, "unsupported")
@@ -664,3 +664,33 @@ def test_partial_tail_after_the_window_does_not_truncate(tmp_path):
     write(Path(run["transcript_path"]), late_claude(), tail=b'{"type":"assistant","ses')
     result = one(run, tmp_path)
     assert val(result, "model_requests") == (2, None)
+
+
+def test_agy_mcp_calls_are_classified_by_server(tmp_path):
+    steps = [agy_step(1, sec=10, usage_=(10, 0), out=5)]
+    steps[0]["tool_calls"] = [
+        {"name": "call_mcp_tool", "args": {"ServerName": "orrery-mail", "ToolName": "send_message",
+                                           "Arguments": {"body_md": "SECRET"}}},
+        {"name": "call_mcp_tool", "args": {"ServerName": "other-server", "ToolName": "lookup"}},
+        {"name": "call_mcp_tool", "args": {"Arguments": {}}},  # no server/tool names: stays a task tool
+        {"name": "run_command", "args": {"x": "SECRET"}}]
+    run = one(agy_run(tmp_path, steps), tmp_path)
+    assert val(run, "coordination_tool_calls") == (1, None)
+    assert val(run, "task_tool_calls") == (3, None)
+    assert val(run, "tool_calls_by_name")[0]["mcp__orrery-mail__send_message"] == 1
+    assert val(run, "tool_calls_by_name")[0]["mcp__other-server__lookup"] == 1
+    assert "SECRET" not in json.dumps(run)
+
+
+def test_work_start_source_and_operator_invalid_metrics(tmp_path):
+    base = claude_run(tmp_path, report_sent_at="2026-12-07T06:10:00Z")
+    run = one(base, tmp_path)
+    assert run["timing"]["work_start_source"] == run["transcript"]["first_request_source"]
+    assert val(run, "work_seconds")[1] is None
+    flagged = dict(base, invalid_metrics={"work_seconds": "network outage", "nonsense": "x"})
+    run = one(flagged, tmp_path)
+    assert run["metrics"]["work_seconds"] == {"value": None, "reason": "invalid", "detail": "network outage"}
+    assert val(run, "startup_seconds")[1] is None
+    assert any("unknown metric" in w for w in run["warnings"])
+    bad = one(dict(base, invalid_metrics={"work_seconds": 5}), tmp_path)
+    assert bad["binding"]["status"] == "invalid"
