@@ -408,16 +408,42 @@ def test_a_failed_start_is_reported_and_retries_are_bounded(tmp_path):
 def test_the_windows_pid_is_shown_even_when_ready_came_late(tmp_path, monkeypatch):
     monkeypatch.setattr(wsl_anchor, "READY_TIMEOUT_SECONDS", 0)  # ready "times out"
     clock, starter = Clock(), LocalStarter()
-    controller = _controller(tmp_path, lambda: ({"agents": 1}, [], True), starter, clock)
+    pending = []
+
+    def deferred_start(distro, argv):
+        # Windows has returned its PID, but the Linux anchor is not ready yet.
+        pending.append((distro, argv))
+        return 4242, ""
+
+    controller = _controller(tmp_path, lambda: ({"agents": 1}, [], True), deferred_start, clock)
     try:
-        controller.tick()
-        assert _wait(lambda: wsl_anchor.anchor_running(tmp_path))
+        status = controller.tick()
+        assert status["state"] == "failed" and status["windows_pid"] is None
+        assert len(pending) == 1
+        receipt = wsl_anchor._read_json(tmp_path / "client.json")
+        assert receipt["windows_pid"] == 4242
+        # The anchor acquires its lock before publishing anchor.json. A held
+        # lock alone cannot establish readiness or bind the Windows PID.
+        with (tmp_path / "lock").open("wb") as lock:
+            wsl_anchor.fcntl.flock(lock, wsl_anchor.fcntl.LOCK_EX)
+            status = controller.tick()
+            assert status["anchor_running"] is True
+            assert status["state"] == "failed" and status["windows_pid"] is None
+            assert len(pending) == 1
+
+        starter(*pending[0])
+        assert _wait(lambda: (
+            wsl_anchor._read_json(tmp_path / "anchor.json").get("nonce") == receipt["nonce"]
+            and wsl_anchor.anchor_running(tmp_path)
+        ))
         clock.now += 5
         status = controller.tick()
         assert status["state"] == "holding" and status["windows_pid"] == 4242
+        assert len(pending) == 1
         # A new dashboard finds the same client on record.
         fresh = _controller(tmp_path, lambda: ({"agents": 1}, [], True), starter, clock)
         assert fresh.tick()["windows_pid"] == 4242
+        assert len(starter.calls) == 1
     finally:
         starter.stop()
 
