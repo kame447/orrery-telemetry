@@ -38,13 +38,15 @@ def mac_shards(*, split=True):
 
 
 def full_jobs(versions):
-    return [*auxiliary_jobs(), portable_job(),
+    return [*auxiliary_jobs(), *portable_jobs(),
             *(pane_job(version) for version in versions),
             *mac_shards(), *(mac_job(version) for version in versions if version != "3.12")]
 
 
-def portable_job():
-    return job(ci_runner_plan.PORTABLE_JOB, ci_runner_plan.PORTABLE_TEST_STEP, ci_runner_plan.SPLIT_EVIDENCE_STEP)
+def portable_jobs(*, split=True):
+    return [job(ci_runner_plan.portable_job_name(shard), ci_runner_plan.PORTABLE_TEST_STEP,
+                *([ci_runner_plan.SPLIT_EVIDENCE_STEP] if split else []))
+            for shard in range(1, ci_runner_plan.UBUNTU_SHARDS + 1)]
 
 
 def auxiliary_jobs():
@@ -69,17 +71,17 @@ def test_each_expected_python_shard_must_have_run(event, versions):
 def test_full_gate_fails_if_a_required_lane_was_skipped(lane):
     with pytest.raises(ValueError, match="Expected lane results"):
         ci_runner_plan.verify("all", "false", "pull_request", False, {**FULL, lane: "skipped"},
-                              [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), portable_job()])
+                              [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), *portable_jobs()])
 
 
 def test_successful_python312_jobs_must_upload_case_evidence():
     with pytest.raises(ValueError, match=ci_runner_plan.SPLIT_EVIDENCE_STEP):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
-                              [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(split=False), portable_job()])
+                              [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(split=False), *portable_jobs()])
     with pytest.raises(ValueError, match=ci_runner_plan.SPLIT_EVIDENCE_STEP):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
                               [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(),
-                               job(ci_runner_plan.PORTABLE_JOB, ci_runner_plan.PORTABLE_TEST_STEP)])
+                               *portable_jobs(split=False)])
 
 
 def test_shadow_still_requires_the_full_macos_step_and_build():
@@ -128,7 +130,7 @@ def test_older_success_cannot_hide_a_failed_rerun():
     failure = job("tests (python 3.12, shard 3/4)", attempt=2, conclusion="failure")
     with pytest.raises(ValueError, match="Required shard"):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
-                              [*auxiliary_jobs(), failure, pane_job("3.12"), *mac_shards(), portable_job()])
+                              [*auxiliary_jobs(), failure, pane_job("3.12"), *mac_shards(), *portable_jobs()])
 
 
 @pytest.mark.parametrize(("scope", "version", "split"), [
@@ -232,7 +234,7 @@ def test_daily_and_manual_full_compatibility_remain_scheduled():
 @pytest.mark.parametrize("name", ci_runner_plan.AUXILIARY_JOBS)
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped"])
 def test_auxiliary_lane_requires_actual_successful_job_record(name, conclusion):
-    jobs = [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), portable_job(),
+    jobs = [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), *portable_jobs(),
             job(name, attempt=2, conclusion=conclusion)]
     with pytest.raises(ValueError, match="Required shard"):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL, jobs)
@@ -244,7 +246,7 @@ def test_auxiliary_lane_requires_actual_successful_job_record(name, conclusion):
 ])
 @pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled"])
 def test_pr_rejects_unexpected_compatibility_jobs_but_accepts_skipped(extra, conclusion):
-    jobs = [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), portable_job()]
+    jobs = [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), *portable_jobs()]
     ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
                           [*jobs, job(extra, conclusion="skipped")])
     with pytest.raises(ValueError, match="Unexpected compatibility jobs"):
@@ -273,3 +275,39 @@ def test_first_shard_requires_build_but_other_shards_do_not():
     first["steps"] = [s for s in first["steps"] if s["name"] != ci_runner_plan.MACOS_BUILD_STEP]
     with pytest.raises(ValueError, match=ci_runner_plan.MACOS_BUILD_STEP):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL, jobs)
+
+
+@pytest.mark.parametrize("shard", (1, 2))
+@pytest.mark.parametrize("conclusion", ("failure", "cancelled", "skipped"))
+def test_ubuntu_shard_latest_attempt_must_pass(shard, conclusion):
+    jobs = full_jobs(("3.12",))
+    jobs.append(job(ci_runner_plan.portable_job_name(shard), attempt=2, conclusion=conclusion))
+    with pytest.raises(ValueError, match="Required shard"):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL, jobs)
+
+
+@pytest.mark.parametrize("extra", ("portable full cases (Ubuntu, Python 3.12)",
+                                    "portable full cases (Ubuntu, Python 3.12, shard 3/2)"))
+def test_full_gate_rejects_unplanned_ubuntu_jobs(extra):
+    jobs = full_jobs(("3.12",))
+    with pytest.raises(ValueError, match="Unexpected compatibility jobs"):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL, [*jobs, job(extra)])
+
+
+def test_ubuntu_matrix_keeps_full_scope_and_distinct_evidence():
+    import yaml
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    lane = workflow["jobs"]["portable-full-linux"]
+    assert lane["strategy"] == {"fail-fast": False, "matrix": {"shard": [1, 2]}}
+    assert lane["if"] == "${{ !cancelled() && needs.docs.outputs.scope == 'all' }}"
+    steps = {s["name"]: s for s in lane["steps"] if "name" in s}
+    run = steps[ci_runner_plan.PORTABLE_TEST_STEP]["run"]
+    assert '--dist loadfile' in run and '-n 3' in run
+    assert 'ci_linux_test_plan files "$UBUNTU_SHARD"' in run
+    assert '--ci-ubuntu-shard="$UBUNTU_SHARD"' in run
+    assert 'ubuntu-$UBUNTU_SHARD.json' in run
+    evidence = steps[ci_runner_plan.SPLIT_EVIDENCE_STEP]["with"]
+    assert evidence["name"] == "linux-split-evidence-ubuntu-${{ matrix.shard }}"
+    assert evidence["path"] == "${{ runner.temp }}/ubuntu-${{ matrix.shard }}.json"
+    assert evidence["if-no-files-found"] == "error"
+    assert steps["Upload advisory Ubuntu phase timings"]["with"]["name"] == "ubuntu-full-timing-${{ matrix.shard }}"
