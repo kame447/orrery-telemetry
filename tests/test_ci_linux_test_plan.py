@@ -181,3 +181,58 @@ def test_macos_timing_does_not_add_untracked_failed_or_skipped_cases_to_gate(tmp
         protected: {"call": 125}, plan.case_key(failed): {"call": 125}, skipped: {"setup": 125},
     }
     assert "private-value" not in timing.read_text()
+
+@pytest.fixture
+def sharded_evidence(tmp_path):
+    from scripts.ci_shard_files import select_shard
+    for index in range(1, 5):
+        files = set(select_shard(index, 4))
+        records = [[case, "passed"] for case in sorted(plan.MACOS_CASES)
+                   if case.split("::", 1)[0] in files]
+        (tmp_path / f"macos-{index}.json").write_text(json.dumps(records))
+    (tmp_path / "ubuntu.json").write_text(json.dumps([[case, "passed"] for case in sorted(plan.ubuntu_cases())]))
+    return tmp_path
+
+
+def test_sharded_evidence_preserves_exact_os_assignment(sharded_evidence):
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 0
+
+
+@pytest.mark.parametrize("index", range(1, 5))
+def test_sharded_evidence_rejects_every_missing_shard(sharded_evidence, index):
+    (sharded_evidence / f"macos-{index}.json").unlink()
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+def test_sharded_evidence_rejects_misassigned_protected_case(sharded_evidence):
+    paths = sorted(sharded_evidence.glob("macos-*.json"))
+    source = next(path for path in paths if json.loads(path.read_text()))
+    destination = next(path for path in paths if path != source)
+    destination.write_text(source.read_text())
+    source.write_text("[]")
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+@pytest.mark.parametrize("name", ["macos.json", "macos-5.json"])
+def test_sharded_evidence_rejects_unexpected_ledger(sharded_evidence, name):
+    (sharded_evidence / name).write_text("[]")
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+def test_sharded_evidence_rejects_duplicate_and_failed_records(sharded_evidence):
+    source = next(path for path in sharded_evidence.glob("macos-*.json") if json.loads(path.read_text()))
+    records = json.loads(source.read_text())
+    source.write_text(json.dumps(records + records[:1]))
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+    records[0][1] = "failed"
+    source.write_text(json.dumps(records))
+    assert plan.main(["verify-sharded", str(sharded_evidence)]) == 1
+
+
+def test_collection_guard_rejects_item_outside_its_shard(monkeypatch):
+    from types import SimpleNamespace
+    from scripts import ci_shard_files
+    monkeypatch.setattr(ci_shard_files, "select_shard", lambda *args: ["tests/test_assigned.py"])
+    config = SimpleNamespace(getoption=lambda option: 1, rootpath=Path("."))
+    with pytest.raises(pytest.UsageError, match="outside plan"):
+        plan.pytest_collection_modifyitems(config, [SimpleNamespace(nodeid="tests/test_other.py::test_case")])

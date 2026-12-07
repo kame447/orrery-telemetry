@@ -29,6 +29,20 @@ def mac_job(version, *, split=True):
     return job(f"tests (python {version})", *steps)
 
 
+def mac_shards(*, split=True):
+    return [job(f"tests (python 3.12, shard {i}/4)",
+                ci_runner_plan.MACOS_TEST_STEP,
+                *([ci_runner_plan.MACOS_BUILD_STEP] if i == 1 else []),
+                *([ci_runner_plan.SPLIT_EVIDENCE_STEP] if split else []))
+            for i in range(1, 5)]
+
+
+def full_jobs(versions):
+    return [*auxiliary_jobs(), portable_job(),
+            *(pane_job(version) for version in versions),
+            *mac_shards(), *(mac_job(version) for version in versions if version != "3.12")]
+
+
 def portable_job():
     return job(ci_runner_plan.PORTABLE_JOB, ci_runner_plan.PORTABLE_TEST_STEP, ci_runner_plan.SPLIT_EVIDENCE_STEP)
 
@@ -44,7 +58,7 @@ def auxiliary_jobs():
     ("workflow_dispatch", ("3.11", "3.12", "3.14")),
 ])
 def test_each_expected_python_shard_must_have_run(event, versions):
-    jobs = [*auxiliary_jobs(), portable_job(), *(make_job(version) for version in versions for make_job in (pane_job, mac_job))]
+    jobs = full_jobs(versions)
     ci_runner_plan.verify("all", "false", event, False, FULL, jobs)
     for index in range(len(jobs)):
         with pytest.raises(ValueError, match="Required shard"):
@@ -55,16 +69,16 @@ def test_each_expected_python_shard_must_have_run(event, versions):
 def test_full_gate_fails_if_a_required_lane_was_skipped(lane):
     with pytest.raises(ValueError, match="Expected lane results"):
         ci_runner_plan.verify("all", "false", "pull_request", False, {**FULL, lane: "skipped"},
-                              [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12"), portable_job()])
+                              [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), portable_job()])
 
 
 def test_successful_python312_jobs_must_upload_case_evidence():
     with pytest.raises(ValueError, match=ci_runner_plan.SPLIT_EVIDENCE_STEP):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
-                              [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12", split=False), portable_job()])
+                              [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(split=False), portable_job()])
     with pytest.raises(ValueError, match=ci_runner_plan.SPLIT_EVIDENCE_STEP):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
-                              [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12"),
+                              [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(),
                                job(ci_runner_plan.PORTABLE_JOB, ci_runner_plan.PORTABLE_TEST_STEP)])
 
 
@@ -111,10 +125,10 @@ def test_pane_publication_uses_full_history_and_the_release_and_identifier_check
 
 
 def test_older_success_cannot_hide_a_failed_rerun():
-    failure = job("tests (python 3.12)", attempt=2, conclusion="failure")
+    failure = job("tests (python 3.12, shard 3/4)", attempt=2, conclusion="failure")
     with pytest.raises(ValueError, match="Required shard"):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
-                              [*auxiliary_jobs(), failure, pane_job("3.12"), mac_job("3.12"), portable_job()])
+                              [*auxiliary_jobs(), failure, pane_job("3.12"), *mac_shards(), portable_job()])
 
 
 @pytest.mark.parametrize(("scope", "version", "split"), [
@@ -131,8 +145,8 @@ def test_only_python312_full_scope_splits_macos_pytest(scope, version, split):
     script = "\n".join(line[10:] for line in full.split("      - name:", 1)[0].splitlines())
     stub = (
         'python() { printf "%s\\n" tests/test_pane.py; }\n'
-        'python3() { printf "%s\\n" "$@"; }\n'
-        'TEST_SCOPE="$1" PYTHON_VERSION="$2" RUNNER_TEMP=/tmp/ci-plan-test\n'
+        'python3() { if [[ "$1 $2 $3" == "-m scripts.ci_shard_files --ignore" ]]; then printf "%s\\n" tests/test_other.py; return; fi; printf "%s\\n" "$@"; }\n'
+        'TEST_SCOPE="$1" PYTHON_VERSION="$2" MACOS_SHARD=2 RUNNER_TEMP=/tmp/ci-plan-test\n'
     )
     arguments = subprocess.check_output(["bash", "-c", stub + script, "full", scope, version], text=True)
     assert ("--ci-linux-lane=macos\n" in arguments) == split
@@ -166,7 +180,8 @@ def test_pane_cases_are_disjoint_from_the_macos_shards():
     for platform in (pane, macos):
         assert "scripts.ci_test_scope --pane-replay-tests" in platform
         assert "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" in platform
-        assert '\'["3.11", "3.12", "3.14"]\' || \'["3.12"]\'' in platform
+        if platform == pane:
+            assert '\'["3.11", "3.12", "3.14"]\' || \'["3.12"]\'' in platform
     assert 'pytest -q "${test_paths[@]}"' in pane
     assert 'replay_args+=("--ignore=$file")' in macos
     assert '${replay_args[@]}' in macos
@@ -195,8 +210,8 @@ def test_master_pane_selection_requires_opt_in_and_exact_merge_evidence():
 @pytest.mark.parametrize("version", ["3.11", "3.12", "3.14"])
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped"])
 def test_daily_manual_compatibility_cannot_pass_if_one_version_fails(event, version, conclusion):
-    jobs = [*auxiliary_jobs(), portable_job(), *(make_job(v) for v in ci_runner_plan.FULL_PYTHONS for make_job in (pane_job, mac_job))]
-    failed = next(j for j in jobs if j["name"] == f"tests (python {version})")
+    jobs = full_jobs(ci_runner_plan.FULL_PYTHONS)
+    failed = next(j for j in jobs if j["name"] == (f"tests (python {version})" if version != "3.12" else "tests (python 3.12, shard 4/4)"))
     failed["conclusion"] = conclusion
     with pytest.raises(ValueError, match="Required shard"):
         ci_runner_plan.verify("all", "false", event, False, FULL, jobs)
@@ -217,7 +232,7 @@ def test_daily_and_manual_full_compatibility_remain_scheduled():
 @pytest.mark.parametrize("name", ci_runner_plan.AUXILIARY_JOBS)
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped"])
 def test_auxiliary_lane_requires_actual_successful_job_record(name, conclusion):
-    jobs = [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12"), portable_job(),
+    jobs = [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), portable_job(),
             job(name, attempt=2, conclusion=conclusion)]
     with pytest.raises(ValueError, match="Required shard"):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL, jobs)
@@ -229,9 +244,32 @@ def test_auxiliary_lane_requires_actual_successful_job_record(name, conclusion):
 ])
 @pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled"])
 def test_pr_rejects_unexpected_compatibility_jobs_but_accepts_skipped(extra, conclusion):
-    jobs = [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12"), portable_job()]
+    jobs = [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), portable_job()]
     ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
                           [*jobs, job(extra, conclusion="skipped")])
     with pytest.raises(ValueError, match="Unexpected compatibility jobs"):
         ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
                               [*jobs, job(extra, conclusion=conclusion)])
+
+
+def test_macos_matrix_keeps_shadow_and_compatibility_and_shards_full_scope():
+    import json
+    import re
+    workflow = WORKFLOW.read_text()
+    macos = workflow.split("  tests:\n", 1)[1].split("  test-plan:\n", 1)[0]
+    matrix = next(line for line in macos.splitlines() if "include:" in line)
+    daily, full, shadow = [json.loads(value) for value in re.findall(r"'(\[.*?\])'", matrix)]
+    assert [(v["python-version"], v["shard"]) for v in full] == [("3.12", i) for i in range(1, 5)]
+    assert daily == [{"python-version": "3.11", "shard": 0}, *full, {"python-version": "3.14", "shard": 0}]
+    assert shadow == [{"python-version": "3.12", "shard": 0}]
+    assert 'scripts.ci_shard_files --ignore "$MACOS_SHARD" 4' in macos
+    assert 'scripts.ci_linux_test_plan verify-sharded' in workflow
+    assert "matrix.shard == 0 || matrix.shard == 1" in macos
+
+
+def test_first_shard_requires_build_but_other_shards_do_not():
+    jobs = full_jobs(("3.12",))
+    first = next(j for j in jobs if j["name"] == "tests (python 3.12, shard 1/4)")
+    first["steps"] = [s for s in first["steps"] if s["name"] != ci_runner_plan.MACOS_BUILD_STEP]
+    with pytest.raises(ValueError, match=ci_runner_plan.MACOS_BUILD_STEP):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL, jobs)

@@ -49,7 +49,12 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
         expected_jobs.update({f"tests (python {version})": (MACOS_TEST_STEP, MACOS_BUILD_STEP)
                               for version in versions})
     if scope == "all":
-        expected_jobs["tests (python 3.12)"] += (SPLIT_EVIDENCE_STEP,)
+        del expected_jobs["tests (python 3.12)"]
+        for shard in range(1, 5):
+            steps = (MACOS_TEST_STEP, SPLIT_EVIDENCE_STEP)
+            if shard == 1:
+                steps += (MACOS_BUILD_STEP,)
+            expected_jobs[f"tests (python 3.12, shard {shard}/4)"] = steps
         expected_jobs[PORTABLE_JOB] = (PORTABLE_TEST_STEP, SPLIT_EVIDENCE_STEP)
 
     # Partial reruns can leave successful shards in a prior attempt. Keep the
