@@ -455,6 +455,7 @@ class ToolRegistry:
                 "message_enabled_on_server": self._messages is not None,
                 "message_approval": self._config.message_approval if self._messages is not None else None,
                 "message_recipients": self._messages.recipients() if self._messages is not None else [],
+                "message_recipient_policy": self._messages.recipient_policy() if self._messages is not None else None,
                 "auto_register_spawned": self._config.auto_register_spawned and {SCOPE_SPAWN, SCOPE_MESSAGE} <= principal.scopes,
                 "message_sender": "a dedicated orrery-daemon Mail identity configured by the operator; agent owner tokens are never used",
             },

@@ -144,7 +144,10 @@ def check_profile(path: Path) -> None:
     except (OSError, json.JSONDecodeError, UnicodeError):
         raise ConfigError("message profile cannot be read safely") from None
     fields = {"kind", "name", "agent_id", "project_key", "connection", "peers", "pause_path", "lock_path"}
-    if not isinstance(data, dict) or set(data) != fields or data.get("kind") != "orrery-daemon-binding-v2":
+    running_policy = isinstance(data, dict) and data.get("recipient_policy") == "running_agents"
+    if (not isinstance(data, dict)
+            or set(data) != (fields | {"recipient_policy"} if running_policy else fields)
+            or data.get("kind") != "orrery-daemon-binding-v2"):
         raise ConfigError("message profile must be a canonical daemon v2 binding")
     if not isinstance(data["name"], str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,127}", data["name"]):
         raise ConfigError("invalid sender name")
@@ -154,7 +157,7 @@ def check_profile(path: Path) -> None:
         if not isinstance(data[key], str) or not Path(data[key]).is_absolute():
             raise ConfigError("invalid message profile path")
     peers = data.get("peers")
-    if not isinstance(peers, list) or not 1 <= len(peers) <= 16:
+    if not isinstance(peers, list) or (len(peers) != 0 if running_policy else not 1 <= len(peers) <= 16):
         raise ConfigError("message profile needs an explicitly approved allowlist")
     names, ids = {data["name"]}, {data["agent_id"]}
     for peer in peers:

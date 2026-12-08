@@ -17,7 +17,7 @@ ChatGPT ─ Secure MCP Tunnel ─ orrery-chatgpt-mcp（127.0.0.1）
 ```
 
 - **送信者は専用の Mail identity です。** 運用者が `agentstack-daemon create --operator` で作る `program=orrery-daemon` の登録を使います（[決定的 daemon](daemon-agents.md)）。既存エージェントの owner token を借りること、送信者名を偽ること、tmux への打鍵、Mail DB の直接操作は一切しません。
-- **宛先の許可リストは daemon のプロファイル（`orrery-daemon-binding-v2`）の `peers` です。** 名前と数値 Mail ID の組を 1〜16 件、運用者が書きます。ChatGPT から許可リストを変える手段はありません。
+- **宛先の許可リストは daemon のプロファイル（`orrery-daemon-binding-v2`）の `peers` です。** 固定方式では名前と数値 Mail ID の組を 1〜16 件、運用者が書きます。運用者は下記の稼働中エージェント方式も明示的に選べます。ChatGPT から方式や許可リストを変える手段はありません。
 - **確認すること。** 送信の直前ごとに、Mail の管理ソケットと HTTP の両方で Mail インスタンスの UUID、送信者自身の行・credential の指紋と世代・`program`、宛先の数値 ID・プロジェクト・退役状態を照合します（`DaemonRuntime`）。ゲートウェイはさらに、プレビュー時に見た宛先の ID・program・プロジェクト ID・登録時刻と、送信者・インスタンスが変わっていないことを確かめます。名前の再利用、同名の別プロジェクト、退役、存在しない宛先は送らずに拒否します。
 - **照合の限界。** これらは送信要求の直前の照合で、Mail の配送トランザクションと一体ではありません。見つけられるのは、最後の照合の時点で既に起きている変更だけです（数値 ID・プロジェクト・退役・program・登録時刻のすべてについて）。最後の照合と送信のあいだに起きた変更は、宛先が自分の owner token で program を変える再登録も含めて防げません。送信と一体の照合が必要なら、Mail サーバー側の配送処理での照合が別途必要です。
 - **本文の検査。** 制御文字（C0/C1）、双方向上書き、ゼロ幅・不可視の書式文字、タグ文字、私用領域、行/段落区切り文字を含む本文や件名はプレビューで拒否します。Mail は Markdown の画像参照 `![..](..)` を書き換え（参照先のファイルも読みます）、重要度も送信者の経路では指定できないため、画像参照は拒否し、重要度は常に `normal` です。ChatGPT に見せた件名・本文と受信箱に届く件名・本文は一致します（E2E で確認）。
@@ -30,7 +30,7 @@ ChatGPT ─ Secure MCP Tunnel ─ orrery-chatgpt-mcp（127.0.0.1）
 | `orrery_message_commit` | 書き込み | `preview_id`・`idempotency_key`・`content_sha256` が揃ったときだけ 1 回送ります。Mail の受領記録（メッセージ ID、送信者、宛先、プロジェクト、スレッド、件名）が一致したときだけ accepted です |
 | `orrery_message_status` | 結果の照合 | 記録した結果（accepted / rejected / unknown）とMail上の既読・ACK。確かな受領記録が見つかるとローカル台帳も更新 |
 
-`orrery_status` の `capabilities.message_recipients` に許可された宛先名が出ます。
+`orrery_status` の `capabilities.message_recipients` に固定方式の許可宛先、または稼働中方式の候補名が出ます。
 
 `orrery_message_status` はメッセージを再送せず、相手の既読・ACKも変更しません。ただし結果不明だった記録を照合してローカル台帳を更新するため、MCPの `readOnlyHint` はfalseです。
 
@@ -49,7 +49,7 @@ Sent by the operator from ChatGPT through orrery-chatgpt-mcp as <送信者名>. 
 
 既定の `ORRERY_MCP_MESSAGE_APPROVAL=chat` では、毎回 Mac に戻る必要はありません。境界は次の組み合わせです。
 
-1. 送れる相手は、運用者が Mac で書いたプロファイルの宛先だけ。
+1. 送れる相手は、運用者が Mac で選んだプロファイルの宛先ポリシーに合う相手だけ。
 2. コミットにはプレビューの `content_sha256` が必要です。ChatGPT がユーザーに見せたプレビューと違う内容は送れません。`orrery_message_commit` は `destructiveHint: true` なので、ChatGPT は実行前にユーザーの確認を求めます。
 3. 1 時間あたりの送信数の上限（既定 20、`ORRERY_MCP_MESSAGE_MAX_PER_HOUR`）。
 4. 送信の監査記録 `message-audit.jsonl`（0600、本文なし）。
@@ -103,6 +103,12 @@ Sent by the operator from ChatGPT through orrery-chatgpt-mcp as <送信者名>. 
 ゲートウェイの Python に SQLAlchemy は要りません（管理ソケットの定数を `agentstack_mail.enrollment_protocol` に分けました）。
 
 `ORRERY_MCP_MESSAGE_HELPER_ROOT` は、読み込む前に次をすべて確かめます。チェックアウトの上位ディレクトリが他人に書き込めないこと（root 所有の sticky ディレクトリは可）、`integrations/codex_app/src` と `packages/agentstack_mail/src` の中のすべてのディレクトリ・ファイルが本人か root の所有で group/other 書き込み不可、シンボリックリンクなし。2 つのパッケージがその場所から読まれること、別の場所の同名パッケージが読み込み済みでないこと。満たさなければ何も実行せずに拒否します。
+
+### 稼働中の全エージェントを自動的に送信対象にする（任意）
+
+専用 sender の既存プロファイルをバックアップし、本人が一度だけ `recipient_policy` を `"running_agents"` に設定し、`peers` を空配列にします。他のフィールド、接続、送信者の資格情報、承認方式、時間上限は変更しません。このプロファイルは ChatGPT MCP 専用です。固定リスト方式との併用や `--auto-register-spawned 1` との併用は不可です。
+
+`orrery_status` は、その時点の稼働中・Mail 連携済みエージェントを候補として表示します。起動経路や固定リストの件数に依存せず、退役・停止・不明・重複した観測を除外します。選択した相手の正規 Mail ID、program、登録時刻、同一 Mail インスタンス・プロジェクトをプレビューで確認し、コミット時に再確認します。新しいダッシュボードが ID/インスタンスを返す場合は両者の一致も必須です。旧ダッシュボードでは名前と program の稼働観測と、正規 Mail の本人照合を組み合わせます。最後の照合と配送の間の競合は従来どおり残ります。送信先のプロファイル書換え、定期ポーリング、全員への自動送信は行いません。送信内容の承認は従来どおりです。
 
 ### ログについて
 

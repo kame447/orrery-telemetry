@@ -316,3 +316,20 @@ def test_cli_omitted_controls_are_not_implicit_downgrade(tmp_path, helper, monke
                                 "--message-profile", str(profile), "--message-helper-from", str(ROOT)], state) == 0
     assert len(seen) == 1
     assert seen[0].message_approval is None and seen[0].message_max_per_hour is None
+
+
+def test_dynamic_profile_requires_explicit_policy_and_empty_peers(tmp_path):
+    p = profile_file(tmp_path, peers=[])
+    value = json.loads(p.read_text())
+    value["recipient_policy"] = "running_agents"
+    p.write_text(json.dumps(value))
+    check_profile(p)
+    value["recipient_policy"] = "unknown"
+    p.write_text(json.dumps(value))
+    with pytest.raises(ConfigError):
+        check_profile(p)
+    value["recipient_policy"] = "running_agents"
+    value["peers"] = [{"name": "ExampleAgent", "id": 101}]
+    p.write_text(json.dumps(value))
+    with pytest.raises(ConfigError):
+        check_profile(p)

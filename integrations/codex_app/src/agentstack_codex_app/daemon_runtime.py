@@ -118,7 +118,9 @@ def profile_at(path):
         "pause_path",
         "lock_path",
     }
-    if set(value) != fields or value.get("kind") != KIND:
+    running_policy = value.get("recipient_policy") == "running_agents"
+    if (set(value) != (fields | {"recipient_policy"} if running_policy else fields)
+            or value.get("kind") != KIND):
         raise DaemonError("profile-invalid")
     if not isinstance(value["name"], str) or NAME.fullmatch(value["name"]) is None:
         raise DaemonError("profile-invalid")
@@ -128,7 +130,7 @@ def profile_at(path):
         if not isinstance(value[key], str) or not Path(value[key]).is_absolute():
             raise DaemonError("profile-invalid")
     peers = value["peers"]
-    if not isinstance(peers, list) or not 1 <= len(peers) <= MAX_PEERS:
+    if not isinstance(peers, list) or (len(peers) != 0 if running_policy else not 1 <= len(peers) <= MAX_PEERS):
         raise DaemonError("profile-invalid")
     names, ids = set(), set()
     for peer in peers:
@@ -441,6 +443,35 @@ class DaemonRuntime:
             self._pinned_peer(to[0], project_id)
             self._active()
             return self.proxy.send_message(self.sid, **arguments)
+
+    def pin_running_peer(self, name, program):
+        """Local gateway only: resolve one live candidate under an explicit
+        operator policy. This is not a daemon RPC operation. The gateway checks
+        the running roster; the helper authenticates the Mail identity and
+        pins its numeric ID for all subsequent calls in this session.
+        """
+        with self._calls:
+            if (self.profile.get("recipient_policy") != "running_agents"
+                    or self._peers or not isinstance(name, str) or not NAME.fullmatch(name)
+                    or name == self.profile["name"] or not isinstance(program, str)
+                    or not program or program == "orrery-daemon"):
+                raise DaemonError("daemon-peer-denied")
+            project_id = self._verify()
+            self._active()
+            try:
+                row = self.proxy.whois(self.sid, name=name)
+            except AgentNotFoundError:
+                raise DaemonError("daemon-peer-missing") from None
+            if (not isinstance(row, dict) or row.get("name") != name
+                    or type(row.get("id")) is not int or row["id"] <= 0
+                    or row["id"] == self.profile["agent_id"]
+                    or row.get("project_id") != project_id or row.get("retired_at")
+                    or row.get("program") != program
+                    or not isinstance(row.get("inception_ts"), str)
+                    or not row["inception_ts"].strip()):
+                raise DaemonError("daemon-peer-changed")
+            self._peers = {name: row["id"]}
+            return row
 
     def _pinned_peer(self, name, project_id):
         self._active()

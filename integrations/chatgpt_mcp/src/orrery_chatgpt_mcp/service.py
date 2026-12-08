@@ -437,6 +437,8 @@ def _preflight_message_sender(plan: ServicePlan) -> None:
     from .messaging import DaemonSender, SenderError
     sender = DaemonSender(plan.message_profile, plan.message_helper_root)
     try:
+        if plan.auto_register_spawned and sender.policy() == "running_agents":
+            raise ConfigError("running_agents policy cannot be combined with fixed-list auto registration")
         allowed = sender.allowed()
         with sender.session() as runtime:
             runtime.identity()
