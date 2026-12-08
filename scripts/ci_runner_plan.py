@@ -60,6 +60,15 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
             if shard == 1:
                 steps += (MACOS_BUILD_STEP,)
             expected_jobs[f"tests (python 3.12, shard {shard}/4)"] = steps
+        for version in versions:
+            if version == "3.12":
+                continue
+            del expected_jobs[f"tests (python {version})"]
+            for shard in (1, 2):
+                steps = (MACOS_TEST_STEP,)
+                if shard == 1:
+                    steps += (MACOS_BUILD_STEP,)
+                expected_jobs[f"tests (python {version}, shard {shard}/2)"] = steps
         for shard in range(1, UBUNTU_SHARDS + 1):
             expected_jobs[portable_job_name(shard)] = (PORTABLE_TEST_STEP, SPLIT_EVIDENCE_STEP)
 
