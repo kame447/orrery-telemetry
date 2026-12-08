@@ -53,7 +53,7 @@ from collections.abc import Callable
 from urllib.parse import urlparse, parse_qs
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 68
+API_GENERATION = 69
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -1685,6 +1685,19 @@ def _mail_db_signature() -> tuple | None:
     return (DB_PATH, *parts)
 
 
+def _instruction_chunks(names, limit):
+    """Split requested names into IN() chunks below SQLite's bind limit.
+
+    ``None`` means every recipient, which needs no bound names. A limit too
+    small to chunk usefully falls back to the unfiltered indexed query; the
+    caller still filters the rows it returns.
+    """
+    if names is None or limit <= 1:
+        return ((),)
+    size = min(450, limit)
+    return tuple(names[start:start + size] for start in range(0, len(names), size))
+
+
 def agentmail_state(*, instruction_names=None) -> tuple[dict, dict]:
     """Return registrations and latest instructions for requested session names.
 
@@ -1715,43 +1728,48 @@ def agentmail_state(*, instruction_names=None) -> tuple[dict, dict]:
         # The roster only exposes instruction fields for observed tmux
         # sessions, not stopped Mail-only agents. Restrict the inner aggregate
         # as well as its output, so recipient indexes can narrow the scan.
-        # A large roster keeps a single query instead of an N+1 fallback.
-        params = names if names is not None and len(names) <= 900 else ()
-        recipient_join = (
-            "JOIN agents a2 ON a2.id = mr2.agent_id" if params else ""
-        )
-        recipient_where = (
-            "WHERE a2.name IN (" + ",".join("?" for _ in params) + ")" if params else ""
-        )
-        cur.execute(
-            f"""
-            SELECT a.name AS aname, m.subject, m.created_ts, m.importance,
-                   sn.name AS sender
-            FROM message_recipients mr
-            JOIN agents a   ON a.id  = mr.agent_id
-            JOIN messages m ON m.id  = mr.message_id
-            JOIN agents sn  ON sn.id = m.sender_id
-            JOIN (
-                SELECT mr2.agent_id, MAX(m2.created_ts) mc
-                FROM message_recipients mr2
-                JOIN messages m2 ON m2.id = mr2.message_id
-                {recipient_join}
-                {recipient_where}
-                GROUP BY mr2.agent_id
-            ) last ON last.agent_id = mr.agent_id AND last.mc = m.created_ts
-            """,
-            params,
-        )
+        # SQLite binds at most SQLITE_LIMIT_VARIABLE_NUMBER parameters, so split
+        # a large roster into bounded chunks instead of one oversized IN.
+        try:
+            limit = con.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        except (AttributeError, sqlite3.Error):
+            limit = 999
         requested = None if names is None else set(names)
-        for r in cur:
-            if requested is not None and r["aname"] not in requested:
-                continue
-            instr[r["aname"]] = {
-                "subject": r["subject"],
-                "sender": r["sender"],
-                "importance": r["importance"],
-                "ts": _iso_to_epoch(r["created_ts"]),
-            }
+        for params in _instruction_chunks(names, limit):
+            recipient_join = (
+                "JOIN agents a2 ON a2.id = mr2.agent_id" if params else ""
+            )
+            recipient_where = (
+                "WHERE a2.name IN (" + ",".join("?" for _ in params) + ")" if params else ""
+            )
+            cur.execute(
+                f"""
+                SELECT a.name AS aname, m.subject, m.created_ts, m.importance,
+                       sn.name AS sender
+                FROM message_recipients mr
+                JOIN agents a   ON a.id  = mr.agent_id
+                JOIN messages m ON m.id  = mr.message_id
+                JOIN agents sn  ON sn.id = m.sender_id
+                JOIN (
+                    SELECT mr2.agent_id, MAX(m2.created_ts) mc
+                    FROM message_recipients mr2
+                    JOIN messages m2 ON m2.id = mr2.message_id
+                    {recipient_join}
+                    {recipient_where}
+                    GROUP BY mr2.agent_id
+                ) last ON last.agent_id = mr.agent_id AND last.mc = m.created_ts
+                """,
+                params,
+            )
+            for r in cur:
+                if requested is not None and r["aname"] not in requested:
+                    continue
+                instr[r["aname"]] = {
+                    "subject": r["subject"],
+                    "sender": r["sender"],
+                    "importance": r["importance"],
+                    "ts": _iso_to_epoch(r["created_ts"]),
+                }
         if cache_key and _mail_db_signature() == signature:
             _INSTRUCTION_MEMO.clear()
             _INSTRUCTION_MEMO[cache_key] = {name: dict(value) for name, value in instr.items()}
@@ -2148,7 +2166,8 @@ def lookup_agent(name: str, history_days: float | None = None, *, sessions: dict
 
 
 def _history_binding_fields(row: dict, *, now: float, claude_index=None, session_state=None,
-                            reuse_stopped: bool = False, include_activity: bool = False) -> dict:
+                            reuse_stopped: bool = False, include_activity: bool = False,
+                            include_decode: bool = False) -> dict:
     """The conversation-record binding fields of one roster row.
 
     The single place build_agents() and history_binding_row() take them from,
@@ -2161,7 +2180,8 @@ def _history_binding_fields(row: dict, *, now: float, claude_index=None, session
         if FRESH_MODE or GLOBAL_MODE:
             return agy_history.unbound("protected_history_required")
         return agy_history.binding(RUNTIME_DIR, row["name"],
-                                   _resume_registration(row["name"], agy_history.PROGRAMS), session_state)
+                                   _resume_registration(row["name"], agy_history.PROGRAMS), session_state,
+                                   include_decode=include_decode)
     if reuse_stopped and program and row.get("running") is False and not (FRESH_MODE or GLOBAL_MODE):
         # A new Mail registration may have the same display name, category
         # and created=0. Check the poll's registration before reusing a path.
@@ -2191,7 +2211,7 @@ def _history_binding_fields(row: dict, *, now: float, claude_index=None, session
         return _dsh_history_binding(row["name"], session_created=row.get("created"))
     if program == "hermes":
         return _hermes_history_binding(row["name"], session_created=row.get("created"),
-                                       include_activity=include_activity)
+                                       include_activity=include_activity, include_decode=include_decode)
     return {}
 
 
@@ -2404,7 +2424,8 @@ def _card_session_env(name, session, key, candidate):
     return _card_local_tmux_value(name, key, candidate, generation, int(time.monotonic() // 10))
 
 
-def _instance_pane_binding(row: dict, session: dict, mail_agent_id: int | None, *, now, claude_index=None) -> dict | None:
+def _instance_pane_binding(row: dict, session: dict, mail_agent_id: int | None, *, now, claude_index=None,
+                           include_decode=False) -> dict | None:
     """Bind a pane to its canonical registration using the harness's launch evidence."""
     if type(mail_agent_id) is not int:
         return None
@@ -2418,7 +2439,8 @@ def _instance_pane_binding(row: dict, session: dict, mail_agent_id: int | None, 
     if not codex and (type(session.get("created")) is not int or session["created"] <= 0):
         return None
     binding = _history_binding_fields(row, now=now, claude_index=claude_index,
-                                      session_state=session, include_activity=row["running"])
+                                      session_state=session, include_activity=row["running"],
+                                      include_decode=include_decode and row["running"])
     # A Codex launch marker identifies the pane even before a transcript is
     # recorded. Other harnesses require their verified receipt for this pane.
     if codex or (binding.get("history_binding") == "bound" and binding.get("history_receipt_ts")):
@@ -3021,7 +3043,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 if program in {"claude", "claude-code"} and claude_history_index is None:
                     claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR)
                 binding = _instance_pane_binding(rows[-1], s, agent_id, now=time.time(),
-                                                 claude_index=claude_history_index)
+                                                 claude_index=claude_history_index, include_decode=True)
             if binding is not None:
                 pane_bindings[name] = binding
             _add_mail_observation(rows[-1], agent_id if binding is not None else None,
@@ -3159,14 +3181,16 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         if binding is None:
             binding = _history_binding_fields(row, now=observed_now, claude_index=claude_history_index,
                                               session_state=session, reuse_stopped=not deferred,
-                                              include_activity=live_tmux)
+                                              include_activity=live_tmux, include_decode=live_tmux)
         if live_tmux:
             transcript_at = _transcript_active_at(row["program"], binding, observed_now)
             if transcript_at > row["last_active"]:
                 row["last_active"] = transcript_at
                 row["last_active_rel"] = _rel(transcript_at, int(observed_now))
         binding.pop("_transcript_activity", None)
+        sample = binding.pop("_decode_sample", None)
         row.update(binding)
+        row.update(_decode_card(sample, running=row["running"]))
         if not deferred:
             record_timing("transcripts")
         registration = None
@@ -6397,14 +6421,15 @@ def _native_resume_launcher_ready():
         return False
 
 
-def _hermes_history_binding(session, *, session_created=None, tools_generation=None, include_activity=False):
+def _hermes_history_binding(session, *, session_created=None, tools_generation=None, include_activity=False,
+                            include_decode=False):
     # Fresh history remains receipt-mediated; never expose legacy provider paths.
     if FRESH_MODE:
         return hermes_history.unbound('fresh_history_provider_unavailable')
     return hermes_history.history_binding(RUNTIME_DIR, Path(HOOKS_DIR).parent, session,
                                          _resume_registration(session, {'hermes'}),
                                          session_created=session_created, tools_generation=tools_generation,
-                                         include_activity=include_activity)
+                                         include_activity=include_activity, include_decode=include_decode)
 
 
 def _native_resume_material(session, program, *, allow_active=False):
