@@ -145,11 +145,33 @@ def test_dns_rebinding_host_and_cross_origin_are_refused(make_gateway, keys):
     assert status == 200
 
 
-def test_body_limits_batches_and_protocol_versions(make_gateway, keys):
+@pytest.mark.parametrize("length", [64 * 1024 + 1, 70 * 1024 + 2, 2**32])
+def test_oversized_body_is_refused_before_upload(make_gateway, keys, dashboard, length):
+    config, _ = make_gateway()
+    # Send only headers: an early refusal can reset a simultaneous body upload
+    # on macOS. The server must reject the length without waiting for any body.
+    status, headers, body = post(
+        config, None, token=keys.mint(), raw=b"",
+        headers={"Content-Length": str(length)},
+    )
+    assert status == 413
+    assert headers["Connection"] == "close"
+    assert body == {"error": "payload_too_large"}
+    assert dashboard.requests == []
+
+
+def test_body_at_limit_is_accepted(make_gateway, keys, dashboard):
+    config, _ = make_gateway()
+    payload = json.dumps(rpc("ping")).encode()
+    status, _, body = post(config, None, token=keys.mint(), raw=payload.ljust(64 * 1024, b" "))
+    assert status == 200
+    assert body == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    assert dashboard.requests == []
+
+
+def test_batches_and_protocol_versions(make_gateway, keys):
     config, _ = make_gateway()
     token = keys.mint()
-    status, _, _ = post(config, None, token=token, raw=b"{" + b" " * (70 * 1024) + b"}")
-    assert status == 413
     status, _, body = post(config, [rpc("ping"), rpc("ping", id=2)], token=token)
     assert body["error"]["code"] == -32600
     status, _, _ = post(config, rpc("ping"), token=token, headers={"MCP-Protocol-Version": "1999-01-01"})
@@ -162,6 +184,86 @@ def test_body_limits_batches_and_protocol_versions(make_gateway, keys):
     assert status == 400 and body["error"]["code"] == -32700
     status, _, _ = post(config, rpc("ping"), token=token, headers={"Content-Type": "text/plain"})
     assert status == 415
+
+
+
+@pytest.mark.parametrize("request_id", ["openai-mcp-discover", 0])
+def test_unsupported_protocol_preserves_id_and_allows_legacy_fallback(
+    make_gateway, keys, dashboard, request_id,
+):
+    config, _ = make_gateway()
+    token = keys.mint()
+    status, _, body = post(
+        config, rpc("server/discover", id=request_id), token=token,
+        headers={"MCP-Protocol-Version": "2026-07-28"},
+    )
+    assert status == 400
+    assert body["id"] == request_id
+    assert body["error"]["code"] == -32600
+
+    for headers in ({}, {"MCP-Protocol-Version": "2025-11-25"}):
+        status, _, body = post(
+            config, rpc("server/discover", id=request_id), token=token, headers=headers,
+        )
+        assert status == 200
+        assert body["id"] == request_id
+        assert body["error"]["code"] == -32601
+
+    status, _, body = post(
+        config, rpc("initialize", {"protocolVersion": "2025-11-25"}), token=token,
+    )
+    assert status == 200
+    assert body["result"]["protocolVersion"] == "2025-11-25"
+    status, _, body = post(
+        config, rpc("tools/list"), token=token,
+        headers={"MCP-Protocol-Version": "2025-11-25"},
+    )
+    assert status == 200
+    assert {tool["name"] for tool in body["result"]["tools"]} == {
+        "orrery_status", "orrery_list_agents", "orrery_get_agent", "orrery_spawn_status",
+    }
+    assert dashboard.requests == []
+
+
+def test_unsupported_protocol_rejects_invalid_envelopes_and_keeps_auth_first(make_gateway, keys):
+    config, _ = make_gateway()
+    token = keys.mint()
+    headers = {"MCP-Protocol-Version": "2026-07-28"}
+    invalid = [rpc("server/discover", id=value) for value in (True, None, 1.5, [], {})]
+    invalid.extend([
+        [rpc("server/discover")],
+        {"jsonrpc": "1.0", "method": "server/discover", "id": "wrong-version"},
+        {"jsonrpc": "2.0", "method": 3, "id": "wrong-method"},
+        {"jsonrpc": "2.0", "result": {}, "id": "response"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    ])
+    for message in invalid:
+        status, _, body = post(config, message, token=token, headers=headers)
+        assert status == 400
+        assert body["id"] is None
+        assert body["error"]["code"] == -32600
+    for raw in (b"{", b"\xff"):
+        status, _, body = post(config, None, token=token, headers=headers, raw=raw)
+        assert status == 400
+        assert body["id"] is None
+        assert body["error"]["code"] == -32700
+    assert post(config, None, headers=headers, raw=b"{")[0] == 401
+
+
+def test_unsupported_protocol_does_not_dispatch_write_tools(make_gateway, keys, dashboard, tmp_path):
+    config, _ = make_gateway(spawn_enabled=True, spawn_dirs={"fixture": str(tmp_path)})
+    message = rpc("tools/call", {
+        "name": "orrery_spawn_preview",
+        "arguments": {"task": "isolated fixture", "directory": "fixture", "name": "ProtocolProbe"},
+    }, id="write-probe")
+    status, _, body = post(
+        config, message, token=keys.mint(scope="orrery.read orrery.spawn"),
+        headers={"MCP-Protocol-Version": "2026-07-28"},
+    )
+    assert status == 400
+    assert body["id"] == "write-probe"
+    assert body["error"]["code"] == -32600
+    assert dashboard.requests == []
 
 
 def test_get_on_mcp_is_405_and_unknown_paths_404(make_gateway, keys):
