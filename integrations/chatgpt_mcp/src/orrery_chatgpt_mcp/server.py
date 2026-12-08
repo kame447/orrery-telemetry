@@ -368,14 +368,21 @@ def make_handler(gateway: Gateway):
             if "application/json" not in accept and "*/*" not in accept:
                 self._send(406, {"error": "not_acceptable"})
                 return
-            proto = self.headers.get("MCP-Protocol-Version")
-            if proto is not None and proto not in SUPPORTED_PROTOCOL_VERSIONS:
-                self._send(400, _rpc_error(None, -32600, f"unsupported MCP-Protocol-Version {proto}"))
-                return
             try:
                 message = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
                 self._send(400, _rpc_error(None, -32700, "parse error"))
+                return
+            proto = self.headers.get("MCP-Protocol-Version")
+            if proto is not None and proto not in SUPPORTED_PROTOCOL_VERSIONS:
+                # Tunnels need the request ID to preserve this error for legacy fallback.
+                req_id = None
+                if (isinstance(message, dict) and message.get("jsonrpc") == "2.0"
+                        and isinstance(message.get("method"), str)):
+                    candidate = message.get("id")
+                    if isinstance(candidate, (str, int)) and not isinstance(candidate, bool):
+                        req_id = candidate
+                self._send(400, _rpc_error(req_id, -32600, f"unsupported MCP-Protocol-Version {proto}"))
                 return
             status, reply = gateway.handle_rpc(principal, message)
             self._send(status, reply)

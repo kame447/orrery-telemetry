@@ -69,6 +69,22 @@ def test_secret_path_is_the_only_entrance(local_gateway):
     assert send(config, None, path="/.well-known/oauth-protected-resource", method="GET")[0] == 404
 
 
+
+def test_pairing_protocol_error_preserves_request_id_without_dispatch(local_gateway, dashboard):
+    config = local_gateway()
+    status, body = send(
+        config, rpc("server/discover", id="openai-mcp-discover"),
+        headers={"MCP-Protocol-Version": "2026-07-28"},
+    )
+    assert status == 400
+    assert body["id"] == "openai-mcp-discover"
+    assert body["error"]["code"] == -32600
+    assert dashboard.requests == []
+    status, body = send(config, rpc("tools/list"))
+    assert status == 200
+    assert len(body["result"]["tools"]) == 6
+
+
 def test_secret_guessing_is_rate_limited(local_gateway):
     config = local_gateway()
     codes = [send(config, rpc("ping"), path=f"/mcp/guess{i}")[0] for i in range(40)]

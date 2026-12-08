@@ -164,6 +164,86 @@ def test_body_limits_batches_and_protocol_versions(make_gateway, keys):
     assert status == 415
 
 
+
+@pytest.mark.parametrize("request_id", ["openai-mcp-discover", 0])
+def test_unsupported_protocol_preserves_id_and_allows_legacy_fallback(
+    make_gateway, keys, dashboard, request_id,
+):
+    config, _ = make_gateway()
+    token = keys.mint()
+    status, _, body = post(
+        config, rpc("server/discover", id=request_id), token=token,
+        headers={"MCP-Protocol-Version": "2026-07-28"},
+    )
+    assert status == 400
+    assert body["id"] == request_id
+    assert body["error"]["code"] == -32600
+
+    for headers in ({}, {"MCP-Protocol-Version": "2025-11-25"}):
+        status, _, body = post(
+            config, rpc("server/discover", id=request_id), token=token, headers=headers,
+        )
+        assert status == 200
+        assert body["id"] == request_id
+        assert body["error"]["code"] == -32601
+
+    status, _, body = post(
+        config, rpc("initialize", {"protocolVersion": "2025-11-25"}), token=token,
+    )
+    assert status == 200
+    assert body["result"]["protocolVersion"] == "2025-11-25"
+    status, _, body = post(
+        config, rpc("tools/list"), token=token,
+        headers={"MCP-Protocol-Version": "2025-11-25"},
+    )
+    assert status == 200
+    assert {tool["name"] for tool in body["result"]["tools"]} == {
+        "orrery_status", "orrery_list_agents", "orrery_get_agent", "orrery_spawn_status",
+    }
+    assert dashboard.requests == []
+
+
+def test_unsupported_protocol_rejects_invalid_envelopes_and_keeps_auth_first(make_gateway, keys):
+    config, _ = make_gateway()
+    token = keys.mint()
+    headers = {"MCP-Protocol-Version": "2026-07-28"}
+    invalid = [rpc("server/discover", id=value) for value in (True, None, 1.5, [], {})]
+    invalid.extend([
+        [rpc("server/discover")],
+        {"jsonrpc": "1.0", "method": "server/discover", "id": "wrong-version"},
+        {"jsonrpc": "2.0", "method": 3, "id": "wrong-method"},
+        {"jsonrpc": "2.0", "result": {}, "id": "response"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    ])
+    for message in invalid:
+        status, _, body = post(config, message, token=token, headers=headers)
+        assert status == 400
+        assert body["id"] is None
+        assert body["error"]["code"] == -32600
+    for raw in (b"{", b"\xff"):
+        status, _, body = post(config, None, token=token, headers=headers, raw=raw)
+        assert status == 400
+        assert body["id"] is None
+        assert body["error"]["code"] == -32700
+    assert post(config, None, headers=headers, raw=b"{")[0] == 401
+
+
+def test_unsupported_protocol_does_not_dispatch_write_tools(make_gateway, keys, dashboard, tmp_path):
+    config, _ = make_gateway(spawn_enabled=True, spawn_dirs={"fixture": str(tmp_path)})
+    message = rpc("tools/call", {
+        "name": "orrery_spawn_preview",
+        "arguments": {"task": "isolated fixture", "directory": "fixture", "name": "ProtocolProbe"},
+    }, id="write-probe")
+    status, _, body = post(
+        config, message, token=keys.mint(scope="orrery.read orrery.spawn"),
+        headers={"MCP-Protocol-Version": "2026-07-28"},
+    )
+    assert status == 400
+    assert body["id"] == "write-probe"
+    assert body["error"]["code"] == -32600
+    assert dashboard.requests == []
+
+
 def test_get_on_mcp_is_405_and_unknown_paths_404(make_gateway, keys):
     config, _ = make_gateway()
     assert get(config, "/mcp")[0] == 405
