@@ -1,4 +1,4 @@
-// Source: gyroid-eth/orrery bridge/conversation_document.js @ blob 0c063a2909cac4926d5d6f3cfb0bef92cefa0d6d (PolyForm Perimeter License 1.0.1)
+// Source: gyroid-eth/orrery bridge/conversation_document.js @ blob f550de3118b5afc18c6da68f058333d370f87a1c; bridge/conversation_document_quote.js @ blob 769e7fe93e3f199f20ff6a56c990e3457f9d8fe7 (PolyForm Perimeter License 1.0.1); mobile quote adapter v2.
 /* Document presentation shared by the cockpit and Phone Reader. */
 (function(root){
   'use strict';

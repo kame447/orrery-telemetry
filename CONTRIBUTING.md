@@ -65,9 +65,18 @@ run the full test plan; release acceptance requires the full compatibility run.
 
 The full Python 3.12 plan partitions only the reviewed exact test cases in
 `scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
-(except the separately reviewed pane replay lane); the split gate verifies
-both artifacts and rejects omitted, duplicated or failed cases. Python
-3.11 and 3.14 retain their full macOS suite outside the pane replay lane.
+(except the separately reviewed pane replay lane). Full macOS Python 3.12
+runs are divided into four deterministic, disjoint file shards. The reviewed
+Ubuntu cases are divided into two intact-file shards using measured phase
+timings as scheduling hints; new files receive a deterministic per-case
+estimate. Both Ubuntu shards keep three xdist workers and file grouping.
+The exact reviewed case list, not the timing data, defines coverage.
+Each shard uploads a separately named ledger and timing artifact. The split
+gate requires all four macOS and both Ubuntu ledgers and rejects missing,
+misassigned, duplicated or failed cases. The distribution build runs once
+on shard 1. Python 3.11 and 3.14 retain their unsharded full macOS suite
+outside the pane replay lane. Shadow comparisons remain unsharded so the
+selected and full reports are compared without weakening their coverage.
 
 The four pane replay test files run on Ubuntu. Same-repository PRs in
 `kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129`,

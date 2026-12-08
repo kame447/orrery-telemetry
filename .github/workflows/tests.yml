@@ -192,7 +192,11 @@ jobs:
     needs: docs
     if: ${{ !cancelled() && needs.docs.outputs.scope == 'all' }}
     runs-on: ubuntu-latest
-    name: portable full cases (Ubuntu, Python 3.12)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    name: portable full cases (Ubuntu, Python 3.12, shard ${{ matrix.shard }}/2)
     steps:
       - uses: actions/checkout@v4
         with:
@@ -214,20 +218,27 @@ jobs:
       - name: Run the migrated full cases
         env:
           PYTHONPATH: .:packages/agentstack_mail/src
+          UBUNTU_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          files=$(python3 -m scripts.ci_linux_test_plan files)
+          files=$(python3 -m scripts.ci_linux_test_plan files "$UBUNTU_SHARD")
           mapfile -t test_paths <<< "$files"
           python3 -m pytest -q -n 3 --dist loadfile -p scripts.ci_linux_test_plan \
-            --ci-linux-lane=ubuntu --ci-linux-evidence="$RUNNER_TEMP/ubuntu.json" \
-            --ci-linux-timing="$RUNNER_TEMP/ubuntu-timing.json" "${test_paths[@]}"
+            --ci-linux-lane=ubuntu --ci-ubuntu-shard="$UBUNTU_SHARD" \
+            --ci-linux-evidence="$RUNNER_TEMP/ubuntu-$UBUNTU_SHARD.json" \
+            --ci-linux-timing="$RUNNER_TEMP/ubuntu-timing-$UBUNTU_SHARD.json" "${test_paths[@]}"
       - name: Upload Linux split case evidence
         uses: actions/upload-artifact@v4
         with:
-          name: linux-split-evidence-ubuntu
-          path: |
-            ${{ runner.temp }}/ubuntu.json
-            ${{ runner.temp }}/ubuntu-timing.json
+          name: linux-split-evidence-ubuntu-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ubuntu-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload advisory Ubuntu phase timings
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-full-timing-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ubuntu-timing-${{ matrix.shard }}.json
           if-no-files-found: error
           overwrite: true
 
@@ -245,9 +256,10 @@ jobs:
         # 下限は誰も踏まないし、新しい Python が出た日に上限が黙って動く。
         # 3.10 は 2026-09-04 に対応から外した（import は通るが mail のテストが 38 件落ちる）。
         # macOS の job は同時に 5 つまでで、1 本に約 1 時間かかる。PR ごとに 3 本回すと
-        # PR と master push は 3.12 のみ。3.11・3.14 は日次と手動の全件検証で必ず回す。
-        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["3.11", "3.12", "3.14"]' || '["3.12"]') }}
-    name: tests (python ${{ matrix.python-version }})
+        # PR と master push は 3.12 のみ。全件は4シャード、shadowは比較用に単一job。
+        # 3.11・3.14 は日次と手動の全件検証で必ず回す。
+        include: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[{"python-version":"3.11","shard":0},{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4},{"python-version":"3.14","shard":0}]' || (needs.docs.outputs.scope == 'all' && '[{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4}]' || '[{"python-version":"3.12","shard":0}]')) }}
+    name: tests (python ${{ matrix.python-version }}${{ matrix.shard != 0 && format(', shard {0}/4', matrix.shard) || '' }})
     steps:
       - uses: actions/checkout@v4
         with:
@@ -302,6 +314,7 @@ jobs:
         env:
           TEST_SCOPE: ${{ needs.docs.outputs.scope }}
           PYTHON_VERSION: ${{ matrix.python-version }}
+          MACOS_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           # tests/windows/ is the community Windows lane; its conftest already skips collection off win32,
@@ -312,8 +325,17 @@ jobs:
           while IFS= read -r file; do replay_args+=("--ignore=$file"); done <<< "$files"
           set --
           if [[ "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 ]]; then
-            set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-linux-evidence="$RUNNER_TEMP/macos.json" \
-              --ci-linux-timing="$RUNNER_TEMP/macos-timing.json"
+            case "${MACOS_SHARD:-0}" in
+              1|2|3|4) ;;
+              *) echo "Invalid macOS shard" >&2; exit 1 ;;
+            esac
+            ignored=$(python3 -m scripts.ci_shard_files --ignore "$MACOS_SHARD" 4)
+            while IFS= read -r file; do
+              [[ -z "$file" ]] || replay_args+=("--ignore=$file")
+            done <<< "$ignored"
+            set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-macos-shard="$MACOS_SHARD" \
+              --ci-linux-evidence="$RUNNER_TEMP/macos-$MACOS_SHARD.json" \
+              --ci-linux-timing="$RUNNER_TEMP/macos-timing-$MACOS_SHARD.json"
           fi
           # -n auto: the suite is a long tail of process-spawning rehearsals (12 min serial on
           # this runner); --dist loadfile keeps one file's tests on one worker, since files
@@ -327,7 +349,7 @@ jobs:
           set -o pipefail
           python3 scripts/ci_shadow_report.py "$RUNNER_TEMP/ci-selected.xml" "$RUNNER_TEMP/ci-full.xml" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build and inspect agentstack-mail distribution
-        if: ${{ !cancelled() && steps.full.outcome == 'success' }}
+        if: ${{ !cancelled() && (matrix.shard == 0 || matrix.shard == 1) && steps.full.outcome == 'success' }}
         run: |
           set -euo pipefail
           python3 -m build packages/agentstack_mail --outdir /tmp/agentstack-mail-dist
@@ -339,16 +361,16 @@ jobs:
         if: ${{ needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
         uses: actions/upload-artifact@v4
         with:
-          name: linux-split-evidence-macos
-          path: ${{ runner.temp }}/macos.json
+          name: linux-split-evidence-macos-${{ matrix.shard }}
+          path: ${{ runner.temp }}/macos-${{ matrix.shard }}.json
           if-no-files-found: error
           overwrite: true
       - name: Upload advisory macOS phase timings
         if: ${{ !cancelled() && steps.full.outcome == 'success' && needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
         uses: actions/upload-artifact@v4
         with:
-          name: macos-full-timing
-          path: ${{ runner.temp }}/macos-timing.json
+          name: macos-full-timing-${{ matrix.shard }}
+          path: ${{ runner.temp }}/macos-timing-${{ matrix.shard }}.json
           if-no-files-found: warn
           overwrite: true
 
@@ -400,4 +422,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m scripts.ci_linux_test_plan verify "$RUNNER_TEMP/linux-split-evidence" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -m scripts.ci_linux_test_plan verify-sharded "$RUNNER_TEMP/linux-split-evidence" | tee -a "$GITHUB_STEP_SUMMARY"

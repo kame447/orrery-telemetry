@@ -5,12 +5,13 @@ import os
 import sys
 
 from scripts.ci_test_scope import MACOS_TESTS
+from scripts.ci_linux_test_plan import UBUNTU_SHARDS
 
 
 FULL_PYTHONS = ("3.11", "3.12", "3.14")
 MACOS_TEST_STEP = "Run full tests"
 MACOS_BUILD_STEP = "Build and inspect agentstack-mail distribution"
-PORTABLE_JOB = "portable full cases (Ubuntu, Python 3.12)"
+PORTABLE_JOB_PREFIX = "portable full cases (Ubuntu, Python "
 PORTABLE_TEST_STEP = "Run the migrated full cases"
 SPLIT_EVIDENCE_STEP = "Upload Linux split case evidence"
 PANE_TEST_STEP = "Replay real frames and the mutation matrix"
@@ -19,6 +20,10 @@ PUBLICATION_STEP = "Check documentation and publication hygiene"
 FULL_LANES = ("MACOS", "WINDOWS", "SECRET", "WATCHER")
 AUXILIARY_JOBS = ("native credential references (Ubuntu)",
                   "portable startup (Windows)", "mail watcher (Linux)")
+
+
+def portable_job_name(shard):
+    return f"{PORTABLE_JOB_PREFIX}3.12, shard {shard}/{UBUNTU_SHARDS})"
 
 
 def verify(scope, shadow, event, pane_eligible, results, jobs):
@@ -49,8 +54,14 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
         expected_jobs.update({f"tests (python {version})": (MACOS_TEST_STEP, MACOS_BUILD_STEP)
                               for version in versions})
     if scope == "all":
-        expected_jobs["tests (python 3.12)"] += (SPLIT_EVIDENCE_STEP,)
-        expected_jobs[PORTABLE_JOB] = (PORTABLE_TEST_STEP, SPLIT_EVIDENCE_STEP)
+        del expected_jobs["tests (python 3.12)"]
+        for shard in range(1, 5):
+            steps = (MACOS_TEST_STEP, SPLIT_EVIDENCE_STEP)
+            if shard == 1:
+                steps += (MACOS_BUILD_STEP,)
+            expected_jobs[f"tests (python 3.12, shard {shard}/4)"] = steps
+        for shard in range(1, UBUNTU_SHARDS + 1):
+            expected_jobs[portable_job_name(shard)] = (PORTABLE_TEST_STEP, SPLIT_EVIDENCE_STEP)
 
     # Partial reruns can leave successful shards in a prior attempt. Keep the
     # newest record of each job, even when a previous attempt had succeeded.
@@ -64,7 +75,7 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
             raise ValueError(f"Required shard {name!r} did not pass all steps: {', '.join(steps)}")
     unexpected = [
         name for name, job in latest.items()
-        if name.startswith(("tests (python ", "pane frame replay (Ubuntu, Python "))
+        if name.startswith(("tests (python ", "pane frame replay (Ubuntu, Python ", PORTABLE_JOB_PREFIX))
         and name not in expected_jobs and job.get("conclusion") != "skipped"
     ]
     if unexpected:

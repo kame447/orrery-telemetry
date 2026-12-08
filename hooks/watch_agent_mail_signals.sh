@@ -1017,7 +1017,7 @@ deliver_worker() {
     # Pin the pane once. Both commands must address the same pane even if the
     # active pane changes. The tmux admission wrapper checks that pane again.
     local pane_id
-    pane_id=$(run_to "$TMUX_TIMEOUT" tmux display-message -p -t "=$session_name" '#{pane_id}' 2>/dev/null) || pane_id=""
+    pane_id=$(run_to "$TMUX_TIMEOUT" tmux display-message -p -t "=$session_name:" '#{pane_id}' 2>/dev/null) || pane_id=""
     if [[ ! "$pane_id" =~ ^%[0-9]+$ ]]; then
         state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher" "pane_not_found"
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"

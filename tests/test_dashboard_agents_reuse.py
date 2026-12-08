@@ -1,5 +1,7 @@
 """Reuse a roster during refresh, unless an operation invalidated it."""
 from __future__ import annotations
+from dashboard import display_cache
+
 
 import json
 import threading
@@ -125,7 +127,7 @@ def test_a_computation_overlapping_a_state_change_is_not_kept(roster, clock, mon
     assert reuse.get(key, lambda: "first") == "first"
     clock[0] += 4.0
     entered, release, waiting = [threading.Event() for _ in range(3)]
-    original_wait = server.wait
+    original_wait = display_cache.wait
 
     def observe_wait(*args, **kwargs):
         waiting.set()
@@ -136,7 +138,7 @@ def test_a_computation_overlapping_a_state_change_is_not_kept(roster, clock, mon
         assert release.wait(5)
         return "old operation"
 
-    monkeypatch.setattr(server, "wait", observe_wait)
+    monkeypatch.setattr(display_cache, "wait", observe_wait)
     assert reuse.get(key, stale_build) == "first"
     assert entered.wait(5)
     server.invalidate_display_reuse()
@@ -326,8 +328,12 @@ def test_last_instruction_query_only_aggregates_requested_names(monkeypatch, tmp
         """)
     os.utime(database, (1, 1))
     statements = []
+    bind_limit = None
+
     def connect():
         con = sqlite3.connect(database)
+        if bind_limit is not None:
+            con.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, bind_limit)
         con.set_trace_callback(statements.append)
         return con
     monkeypatch.setattr(server, "DB_PATH", str(database))
@@ -348,3 +354,52 @@ def test_last_instruction_query_only_aggregates_requested_names(monkeypatch, tmp
     assert all_instructions["History"]["subject"] == "historical"
     assert server.agentmail_state(instruction_names=["History"])[1] == {
         "History": all_instructions["History"]}
+
+    # A limit too small to chunk usefully falls back to the unfiltered read.
+    bind_limit = 1
+    statements.clear()
+    _, limited = server.agentmail_state(instruction_names=["Worker", "History"])
+    assert limited == all_instructions
+    instruction_queries = [sql for sql in statements if "MAX(m2.created_ts)" in sql]
+    assert len(instruction_queries) == 1
+    assert "WHERE a2.name IN" not in instruction_queries[0]
+
+
+def test_instruction_query_chunks_more_names_than_sqlite_can_bind(monkeypatch, tmp_path):
+    import os
+    import sqlite3
+    names = [f"Worker{index:04d}" for index in range(1000)]
+    database = tmp_path / "mail.sqlite3"
+    with sqlite3.connect(database) as con:
+        con.executescript("""
+            CREATE TABLE agents(id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY, sender_id INT,
+                subject TEXT, created_ts TEXT, importance TEXT);
+            CREATE TABLE message_recipients(message_id INT, agent_id INT);
+            INSERT INTO agents VALUES (1, 'Boss');
+        """)
+        con.executemany("INSERT INTO agents VALUES (?, ?)",
+                        [(index + 2, name) for index, name in enumerate(names)])
+        con.executemany("INSERT INTO messages VALUES (?, 1, ?, ?, 'normal')",
+                        [(index + 1, f"subject-{name}",
+                          f"2026-01-{index % 28 + 1:02d} 00:00:{index % 60:02d}")
+                         for index, name in enumerate(names)])
+        con.executemany("INSERT INTO message_recipients VALUES (?, ?)",
+                        [(index + 1, index + 2) for index in range(len(names))])
+    os.utime(database, (1, 1))
+    statements = []
+
+    def connect():
+        con = sqlite3.connect(database)
+        con.set_trace_callback(statements.append)
+        return con
+
+    monkeypatch.setattr(server, "DB_PATH", str(database))
+    monkeypatch.setattr(server, "_db", connect)
+    monkeypatch.setattr(server, "_mail_registrations", lambda _: {name: {} for name in names})
+    monkeypatch.setattr(server, "_INSTRUCTION_MEMO", {})
+    _, scoped = server.agentmail_state(instruction_names=names)
+    assert set(scoped) == set(names)
+    queries = [sql for sql in statements if "MAX(m2.created_ts)" in sql]
+    assert len(queries) == 3  # 450 + 450 + 100 under the default bind limit.
+    assert all("too many SQL variables" not in sql for sql in statements)

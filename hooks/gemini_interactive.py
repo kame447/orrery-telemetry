@@ -32,6 +32,7 @@ if "child_tools" not in globals():
 
 PROGRAM = "antigravity"
 TMUX_FORMAT = "#{session_name}|#{session_id}|#{session_created}|#{pid}"
+TMUX_PANE_OWNER_FORMAT = "#{pane_id}|#{pane_pid}"
 MCP_PREPARING = "@orrery-agy-mcp-preparing"
 STARTUP_TIMEOUT = 22
 GUARD_HOOK_TIMEOUT = 10
@@ -131,11 +132,14 @@ def _configured_hooks(python, *, suffix="", matcher=GUARD_MATCHER, post=None,
     history = _history()
     reader = {"type": "command", "command": shlex.join([python, str(history_helper()), "hook"]),
               "timeout": 2}
-    return {
+    groups = {
         history["GROUP"] + suffix: {event: [reader] for event in history["HOOKS"]},
         "orrery-child" + suffix: _guard_events(
             python, matcher=matcher, post=post, pre_timeout=pre_timeout),
     }
+    if "decode_hooks" in history:
+        groups[history["DECODE_GROUP"] + suffix] = history["decode_hooks"](python, history_helper(), "managed")
+    return groups
 
 
 def _guard_config(cwd):
@@ -193,8 +197,12 @@ def validate_plan(plan, *, refresh_hooks=False):
         python = plan["python"]
         current = _configured_hooks(python)
         if saved != current:
+            # An older exact declaration can lack the independent observer.
+            key = _history().get("DECODE_GROUP")
+            if key in current and key not in saved:
+                saved = {**saved, key: current[key]}
             # Only upgrade declarations that a managed launcher wrote.
-            if saved not in (
+            if saved != current and saved not in (
                 _configured_hooks(python, post=False),
                 _configured_hooks(python, pre_timeout=PREVIOUS_PRE_TOOL_TIMEOUT),
                 _configured_hooks(python, post=False, pre_timeout=PREVIOUS_PRE_TOOL_TIMEOUT),
@@ -644,9 +652,10 @@ def run(runtime, name, task_file=None, conversation=None):
         raise ValueError("Antigravity child identity changed")
     plan = state["gemini_launch"]
     cwd = validate_plan(plan, refresh_hooks=True)
-    identity = subprocess.check_output(
-        ["tmux", "display-message", "-p", "-t", os.environ["TMUX_PANE"], TMUX_FORMAT],
+    observation = subprocess.check_output(
+        ["tmux", "display-message", "-p", "-t", os.environ["TMUX_PANE"], f"{TMUX_FORMAT}\t{TMUX_PANE_OWNER_FORMAT}"],
         text=True, timeout=5).strip()
+    identity, _, pane_owner = observation.partition("\t")
     if identity.split("|", 1)[0] != name:
         raise ValueError("Antigravity child is in a different tmux session")
 
@@ -662,7 +671,8 @@ def run(runtime, name, task_file=None, conversation=None):
             raise ValueError("Antigravity resume was not prepared")
 
     env = dict(os.environ, AGENT_NAME=name, AGENTSTACK_RESERVED_IDENTITY="1",
-               AGENTSTACK_GEMINI_TMUX_IDENTITY=identity)
+               AGENTSTACK_GEMINI_TMUX_IDENTITY=identity, AGENTSTACK_GEMINI_TMUX_PANE_OWNER=pane_owner,
+               AGENTSTACK_GEMINI_DECODE_MODE="managed")
     parent = launch_parent(state)
     if parent:
         env["PARENT_AGENT"] = parent
