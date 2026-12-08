@@ -101,6 +101,15 @@ def _run_bash(script: str, env: dict[str, str] | None = None,
     return result
 
 
+@pytest.fixture
+def configured_launcher_python(tmp_path, monkeypatch):
+    python3 = tmp_path / "python3"
+    python3.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+    python3.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("AGENTSTACK_PYTHON", sys.executable)
+
+
 # Everything claude_accept_trust_dialog needs, in one place, so a new guard it
 # calls cannot be left out of the extraction.
 def _claude_trust_helpers() -> str:
@@ -329,6 +338,167 @@ def test_child_add_dirs_cover_project_presets_roots_and_operator_extras():
     # Missing entries are dropped, and the project appears once even though
     # it is also listed as a preset.
     assert "/does/not/exist" not in out
+
+
+def test_worktree_child_add_dirs_include_only_the_shared_git_common_dir():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        source = root / "source repo"
+        worktree = root / "linked worktree"
+        worktree_root = root / "worktrees"
+        child_home = root / "child.codex-home"
+        for d in (source, worktree_root, child_home, root / ".agentstack"):
+            d.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        (source / "fixture.txt").write_text("fixture\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(source), "add", "fixture.txt"], check=True)
+        subprocess.run([
+            "git", "-C", str(source), "-c", "user.name=Fixture",
+            "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "initial",
+        ], check=True)
+        subprocess.run([
+            "git", "-C", str(source), "worktree", "add", "-q",
+            "-b", "exp/Fixture", str(worktree),
+        ], check=True)
+
+        script = (
+            f"HOME={shlex.quote(tmp)}\n"
+            f"PROJECT_KEY={shlex.quote(str(worktree))}\n"
+            f"WORKTREE_BASE={shlex.quote(str(worktree_root))}\n"
+            f"WORKTREE_DIR={shlex.quote(str(worktree))}\n"
+            f"AGENTSTACK_HOME_DIR={shlex.quote(str(root / '.agentstack'))}\n"
+            + _extract("codex_child_add_dirs")
+            + f"\ncodex_child_add_dirs {shlex.quote(str(child_home))}\n"
+        )
+        out = _run_bash(script, {"HOME": tmp}).stdout.strip()
+    got = out.split(":")
+    assert os.path.realpath(str(source / ".git")) in got
+    assert os.path.realpath(str(worktree)) in got
+    # The shared common dir is narrow: the source checkout's working tree and
+    # the rest of the repository stay outside the child's writable roots.
+    assert os.path.realpath(str(source)) not in got
+
+
+def _bare_clone_and_worktree(base, common, worktree):
+    origin = base / "origin"
+    origin.mkdir()
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    (origin / "fixture.txt").write_text("fixture\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(origin), "add", "fixture.txt"], check=True)
+    subprocess.run([
+        "git", "-C", str(origin), "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "initial",
+    ], check=True)
+    subprocess.run(["git", "clone", "-q", "--bare", str(origin), str(common)], check=True)
+    worktree.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([
+        "git", "-C", str(common), "worktree", "add", "-q",
+        "-b", "exp/Fixture", str(worktree),
+    ], check=True)
+
+
+def _run_codex_add_dirs(script_env, worktree, root):
+    child_home = root / "child.codex-home"
+    child_home.mkdir(parents=True, exist_ok=True)
+    (root / ".agentstack").mkdir(parents=True, exist_ok=True)
+    script = (
+        f"HOME={shlex.quote(str(script_env['home']))}\n"
+        f"PROJECT_KEY={shlex.quote(str(worktree))}\n"
+        f"WORKTREE_BASE={shlex.quote(str(script_env['worktree_root']))}\n"
+        f"WORKTREE_DIR={shlex.quote(str(worktree))}\n"
+        f"AGENTSTACK_HOME_DIR={shlex.quote(str(script_env['agentstack_home']))}\n"
+        + _extract("codex_child_add_dirs")
+        + f"\ncodex_child_add_dirs {shlex.quote(str(child_home))}\n"
+    )
+    out = _run_bash(script, {"HOME": str(script_env['home'])}).stdout.strip()
+    return out.split(":")
+
+
+def test_worktree_child_add_dirs_reject_home_common_dir():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        home = base / "home"
+        home.mkdir()
+        _bare_clone_and_worktree(base, home, home / "linked")
+        got = _run_codex_add_dirs({
+            "home": home,
+            "worktree_root": base / "worktrees",
+            "agentstack_home": base / ".agentstack",
+        }, home / "linked", base)
+    assert os.path.realpath(str(home)) not in got
+
+
+def test_worktree_child_add_dirs_reject_home_parent_common_dir():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        parent = base / "parent"
+        parent.mkdir()
+        home = parent / "home"
+        _bare_clone_and_worktree(base, parent, home / "linked")
+        got = _run_codex_add_dirs({
+            "home": home,
+            "worktree_root": base / "worktrees",
+            "agentstack_home": base / ".agentstack",
+        }, home / "linked", base)
+    assert os.path.realpath(str(parent)) not in got
+
+
+def test_worktree_child_add_dirs_reject_colon_common_dir():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        source = base / "source:with-colon"
+        source.mkdir()
+        _bare_clone_and_worktree(base, source, base / "linked")
+        prefix = base / "source"
+        prefix.mkdir()
+        got = _run_codex_add_dirs({
+            "home": base,
+            "worktree_root": base / "worktrees",
+            "agentstack_home": base / ".agentstack",
+        }, base / "linked", base)
+    assert os.path.realpath(str(source)) not in got
+    # Before the colon guard the list split at ':' and granted the unrelated
+    # 'source' directory that happened to exist next to it.
+    assert os.path.realpath(str(prefix)) not in got
+
+
+def test_worktree_child_add_dirs_reject_case_insensitive_home_common_dir():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        home = base / "probe-home"
+        other_spelling = base / "Probe-Home"
+        home.mkdir()
+        _bare_clone_and_worktree(base, home, home / "linked")
+        try:
+            same = os.path.samefile(home, other_spelling)
+        except OSError:
+            same = False
+        if not same:
+            pytest.skip("requires a case-insensitive filesystem")
+        got = _run_codex_add_dirs({
+            "home": other_spelling,
+            "worktree_root": base / "worktrees",
+            "agentstack_home": base / ".agentstack",
+        }, home / "linked", base)
+    assert os.path.realpath(str(home)) not in got
+
+
+def test_worktree_child_add_dirs_reject_symlinked_home_ancestor():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        real = base / "real-ancestor"
+        real.mkdir()
+        link = base / "ancestor-link"
+        link.symlink_to(real, target_is_directory=True)
+        _bare_clone_and_worktree(base, real, real / "home" / "linked")
+        got = _run_codex_add_dirs({
+            "home": link / "home",
+            "worktree_root": base / "worktrees",
+            "agentstack_home": base / ".agentstack",
+        }, real / "home" / "linked", base)
+    assert os.path.realpath(str(real)) not in got
 
 
 def test_default_worktree_is_created_below_install_root(tmp_path):
@@ -688,9 +858,11 @@ def test_both_launch_paths_use_the_shared_model_catalog():
 def test_launcher_no_longer_hardcodes_full_auto():
     text = _SPAWN.read_text(encoding="utf-8")
     assert "--full-auto \\" not in text, "hardcoded --full-auto still in a launch line"
-    # Both launch paths take the probed flags from the child environment.
+    # Both launch paths share one permission snapshot between ego setup and Codex.
+    assert text.count('CODEX_CHILD_PERMISSION_FLAGS="$(codex_permission_flags)"') == 2
+    assert text.count('prepare_codex_ego "$CODEX_CHILD_PERMISSION_FLAGS"') == 2
+    assert text.count('-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$CODEX_CHILD_PERMISSION_FLAGS"') == 2
     assert text.count('$(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS")') == 2
-    assert text.count('-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)"') == 2
 
 
 def test_dead_child_fails_fast_instead_of_waiting_out_the_timeout():
@@ -1081,6 +1253,37 @@ def test_child_window_opens_in_the_background_by_default():
     assert "osascript -e" not in text
 
 
+@pytest.mark.parametrize("terminal", ["ghostty", "terminal"])
+def test_child_terminal_uses_configured_python(tmp_path, configured_launcher_python, terminal):
+    interpreter = tmp_path / "selected python"
+    interpreter.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    interpreter.chmod(0o755)
+    open_stub = tmp_path / "open"
+    open_stub.write_text(
+        "#!/bin/bash\n"
+        'for arg in "$@"; do\n'
+        '    if [[ "$arg" == -e ]]; then shift; exec "$@"; fi\n'
+        '    shift\n'
+        'done\n'
+        'exec /bin/bash "$arg"\n',
+        encoding="utf-8",
+    )
+    open_stub.chmod(0o755)
+    script = "\n".join((
+        _extract("terminal_adapter"),
+        _extract("_open_child_terminal"),
+        "_open_child_terminal Child",
+    ))
+    result = _run_bash(script, {
+        "AGENTSTACK_PYTHON": str(interpreter),
+        "TERMINAL_SETTING": terminal,
+        "TMPDIR": str(tmp_path),
+    })
+    assert result.returncode == 0, result.stderr
+    consumer = _ROOT / "bin/lib/runtime_tmux_consumer.py"
+    assert result.stdout.splitlines() == [str(consumer), "attach-session", "-t", "Child"]
+
+
 def test_proxy_recovers_python_from_agentstack_mail_env_when_caller_omits_it():
     runner = _ROOT / "integrations" / "codex_app" / "plugin" / "scripts" / "run-mcp.sh"
     with tempfile.TemporaryDirectory() as tmp:
@@ -1125,6 +1328,7 @@ def test_proxy_recovers_python_from_agentstack_mail_env_when_caller_omits_it():
         assert log.read_text(encoding="utf-8").startswith(f"{selected}|")
 
 
+
 def test_launcher_normalization_uses_configured_cli_version():
     for version, expected in [("0.158.0", "gpt-6-sol"), ("0.159.0", "gpt-6.1-sol"), ("0.159.1", "gpt-6.1-sol")]:
         with tempfile.TemporaryDirectory() as directory:
@@ -1135,6 +1339,7 @@ def test_launcher_normalization_uses_configured_cli_version():
                 result = _model_call("normalize_codex_model", requested, extra_env={"AGENTSTACK_CODEX_BIN": str(binary)})
                 assert result.returncode == 0, result.stderr
                 assert result.stdout.strip() == expected
+
 
 
 
@@ -1207,6 +1412,67 @@ def test_claude_2_1_282_placeholder_prompt_is_readiness():
     # The dialogs stay not ready even though their selected row starts with ❯.
     assert _run_bash(ready + '\nclaude_pane_ready "$PANE"\n', {"PANE": _CLAUDE_SAFETY_CHECK}).returncode != 0
     assert _run_bash(ready + '\nclaude_pane_ready "$PANE"\n', {"PANE": _CLAUDE_SAFETY_CHECK_YES_SELECTED}).returncode != 0
+
+
+def test_claude_terminal_readers_use_configured_python(configured_launcher_python):
+    chrome_choice = (
+        "❯ No, keep browser tools off\n"
+        "  Yes, use my browser\n"
+        "Enter to confirm · Esc to keep browser tools off"
+    )
+    helpers = "\n".join((
+        _helpers(),
+        _extract("claude_pane_ready"),
+        _extract("claude_chrome_question_current"),
+    ))
+    for function, screen, expected in (
+        ("claude_pane_ready", _CLAUDE_2_1_282_STARTUP, 0),
+        ("claude_pane_ready", chrome_choice, 1),
+        ("claude_chrome_question_current", chrome_choice, 0),
+        ("claude_chrome_question_current", _CLAUDE_2_1_282_STARTUP, 1),
+    ):
+        result = _run_bash(helpers + f'\n{function} "$PANE"\n', {"PANE": screen})
+        assert result.returncode == expected, (function, result)
+
+
+def test_spawn_child_global_dispatch_uses_configured_python(tmp_path, configured_launcher_python):
+    context = tmp_path / "runtime-client.json"
+    context.write_text('{"kind":"orrery-runtime-client-s1","mode":"global"}', encoding="utf-8")
+    context.chmod(0o600)
+    # Global entry parses its own flags before loading credentials or launching.
+    result = _run_bash(
+        '/bin/bash "$SPAWN" --context "$CONTEXT" --help',
+        {"SPAWN": str(_SPAWN), "CONTEXT": str(context)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("usage: spawn-child ")
+    assert "--child-client-name" in result.stdout
+
+
+def test_spawn_child_parses_tools_with_configured_python(configured_launcher_python):
+    # Tools are parsed before argument validation, registration, or launch.
+    result = _run_bash(
+        '/bin/bash "$SPAWN" --base default --standalone "example task"',
+        {"SPAWN": str(_SPAWN)},
+    )
+    assert result.returncode == 1
+    assert "--standalone requires --pre-registered" in result.stderr
+
+
+def test_spawn_child_policy_and_json_use_configured_python(configured_launcher_python):
+    script = "\n".join((
+        "set -eu",
+        _extract("claude_chrome_prompt_block"),
+        _extract("parse_resource_paths_json"),
+        "CLAUDE_CHILD_CHROME=true CLAUDE_CHILD_CHROME_DEVICE=test-device STANDALONE=true",
+        "claude_chrome_prompt_block",
+        r"printf '\n'",
+        """parse_resource_paths_json 'src/file.sh, "docs/a,b.md"'""",
+    ))
+    result = _run_bash(script, {"HOOKS_DIR": str(_ROOT / "hooks")})
+    assert result.returncode == 0, result.stderr
+    assert "deviceId test-device" in result.stdout
+    assert json.loads(result.stdout.splitlines()[-1]) == ["src/file.sh", "docs/a,b.md"]
 
 
 def test_claude_safety_check_detector_sees_both_wordings():

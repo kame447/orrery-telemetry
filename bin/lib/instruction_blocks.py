@@ -156,16 +156,56 @@ def render(provider, template, install, project, renderer=CURRENT_RENDERER, *, i
     return BEGIN[provider] + b'\n' + body + (b'' if body.endswith(b'\n') else b'\n') + END + b'\n'
 
 
-def _instance_provider_template(catalog, provider):
-    template = next(item['template'].encode() for item in catalog
-                    if item['provider'] == provider and item.get('scope_mode') == 'instance')
-    # Keep the catalog snapshot intact for provenance and omit its diagnostic
-    # paragraphs when generating current instance-scoped instructions.
+def _without_identity_diagnostics(template):
     return re.sub(
         rb'^If [^\n]+\nan ORRERY hook can report this diagnostic:\n\n'
         rb'> `__ORRERY_IDENTITY_(?:UNAVAILABLE|BINDING_UNRESOLVED)__`\n{2,}',
         b'', template, flags=re.M,
     )
+
+
+_COORDINATION = (b'## Coordination (ORRERY Mail)\n', b'### Shared boundaries\n')
+_READING_NOTIFICATIONS = (b'## Reading Notifications\n', b'## Showing Files\n')
+
+
+def _section_slice(template, headings):
+    start, end = headings
+    begin = template.index(start)
+    return slice(begin, template.index(end, begin + len(start)))
+
+
+def _replace_section(template, headings, content):
+    section = _section_slice(template, headings)
+    return template[:section.start] + content + template[section.stop:]
+
+
+def _instance_provider_template(catalog, provider, project_template):
+    archived = next(item['template'].encode() for item in catalog
+                    if item['provider'] == provider and item.get('scope_mode') == 'instance')
+    template = _without_identity_diagnostics(archived)
+    guidance = project_template[_section_slice(project_template, _COORDINATION)]
+    guidance = guidance.replace(b'AGENTSTACK_PROJECT_KEY="__AGENTSTACK_PROJECT_KEY__" ', b'')
+    template = _replace_section(template, _COORDINATION, guidance)
+    reading = project_template[_section_slice(project_template, _READING_NOTIFICATIONS)]
+    return _replace_section(template, _READING_NOTIFICATIONS, reading)
+
+
+def _archived_coordination_templates(catalog, item):
+    # These releases changed only coordination guidance from the earlier
+    # literal-v3 blocks. Reuse the archived bytes and verify both scope IDs.
+    provider = item['provider']
+    base = next(record['template'].encode() for record in catalog
+                if record['provider'] == provider and record['template_id'] == item['base_template_id'])
+    project = _replace_section(_without_identity_diagnostics(base), _COORDINATION,
+                               item['coordination'].encode())
+    instance = _instance_provider_template(catalog, provider, project)
+    templates = []
+    for template, expected in ((project, item['template_id']), (instance, item['instance_template_id'])):
+        if sha(template) != expected:
+            raise Refused('INSTRUCTION_ARCHIVE_INVALID', expected)
+        templates.append({'template_id': expected, 'template': template.decode(),
+                          'renderer_id': item['renderer_id']})
+    return templates
 
 
 def acl(path):
@@ -189,18 +229,6 @@ def set_attr(path, name, value):
     data=base64.b64decode(value)
     if hasattr(os, 'setxattr'):os.setxattr(path,name,data)
     else:subprocess.run(['/usr/bin/xattr','-wx',name,data.hex(),str(path)],check=True,capture_output=True)
-
-
-def attrs_match_recorded(recorded_sha, actual):
-    if sha(canonical(actual)) == recorded_sha:
-        return True
-    # macOS may attach this OS-owned attribute to every newly created file,
-    # including atomic replacements of older files which did not have it.
-    # Allow only that addition; other existing xattrs must still match exactly.
-    if sys.platform == 'darwin' and 'com.apple.provenance' in actual:
-        without_provenance = {k: v for k, v in actual.items() if k != 'com.apple.provenance'}
-        return sha(canonical(without_provenance)) == recorded_sha
-    return False
 
 
 def has_marker(data):
@@ -308,17 +336,13 @@ def verify(entry, expected, *, completed=False):
     if now['resolved_path'] != entry['resolved_path'] or now['link_chain'] != entry['link_chain'] or (sha(data) if data is not None else None) != expected:
         raise Refused('INSTRUCTION_PLAN_CHANGED', entry['requested_path'])
     old, new = entry['metadata'], now['metadata']
-    keys = ('mode', 'nlink', 'acl_sha256') if completed else tuple(old)
+    keys = ('mode', 'nlink', 'acl_sha256', 'xattr_sha256') if completed else tuple(old)
     # An originally absent file acquires ordinary private metadata on first write.
     if completed and old['ino'] is None:
         if new['mode'] != 0o600 or new['nlink'] != 1:
             raise Refused('INSTRUCTION_PLAN_CHANGED', entry['requested_path'])
     elif any(old[k] != new[k] for k in keys):
         raise Refused('INSTRUCTION_PLAN_CHANGED', entry['requested_path'])
-    if completed and old['ino'] is not None:
-        current_attrs = attrs(now['resolved_path'])
-        if sha(canonical(current_attrs)) != new['xattr_sha256'] or not attrs_match_recorded(old['xattr_sha256'], current_attrs):
-            raise Refused('INSTRUCTION_PLAN_CHANGED', entry['requested_path'])
     return data
 
 
@@ -402,13 +426,6 @@ def atomic(path, data, *, entry=None, backup=None):
             return
         old_acl = acl(path) if old is not None else b''
         old_attrs = attrs(path) if old is not None else {}
-        if old is not None and (
-            sha(canonical(old_attrs)) != entry['metadata']['xattr_sha256']
-            or sha(old_acl) != entry['metadata']['acl_sha256']
-        ):
-            # Bind the metadata used for copying to the recorded source, not
-            # to a potentially inconsistent observation between verifications.
-            raise Refused('INSTRUCTION_PLAN_CHANGED', entry['requested_path'])
         mode = entry['metadata']['mode'] if old is not None else 0o600
     else:
         private_dir(path.parent); old_acl, old_attrs, mode = b'', {}, 0o600
@@ -423,10 +440,7 @@ def atomic(path, data, *, entry=None, backup=None):
             set_attr(tmp, key, value)
         if old_acl:
             subprocess.run(['/bin/chmod', '-E', str(tmp)], input=old_acl + b'\n', check=True, capture_output=True)
-        if entry and old is not None and (
-            not attrs_match_recorded(entry['metadata']['xattr_sha256'], attrs(tmp))
-            or sha(acl(tmp)) != entry['metadata']['acl_sha256']
-        ):
+        if entry and old is not None and (attrs(tmp) != old_attrs or acl(tmp) != old_acl):
             raise Refused('INSTRUCTION_PATH_UNSAFE', 'metadata transfer failed')
         sync_fd=os.open(tmp,os.O_RDONLY)
         try:os.fsync(sync_fd)
@@ -519,7 +533,7 @@ class Engine:
         self.template = self.project_template
         self.catalog = json.loads(Path(__file__).with_name('instruction_templates.json').read_bytes())
         if instance_scope_active(self.install):
-            self.template = _instance_provider_template(self.catalog, provider)
+            self.template = _instance_provider_template(self.catalog, provider, self.project_template)
             self.project = ''
         self.block = render(provider, self.template, str(self.install), self.project)
         self.target_entry, _ = snapshot(self.target)
@@ -553,7 +567,19 @@ class Engine:
                        'renderer_id': CURRENT_RENDERER}
                       for template in dict.fromkeys((self.template, self.project_template))]
                      if provider == self.provider else [])
-        templates += [item for item in self.catalog if item['provider'] == provider]
+        for item in self.catalog:
+            if item['provider'] != provider:
+                continue
+            if 'base_template_id' in item:
+                templates.extend(_archived_coordination_templates(self.catalog, item))
+                continue
+            templates.append(item)
+            if item['renderer_id'] == 'literal-v2':
+                # The first literal-v3 blocks were these snapshots with their
+                # static identity diagnostics removed.
+                archived = _without_identity_diagnostics(item['template'].encode())
+                templates.append({'template_id': sha(archived), 'template': archived.decode(),
+                                  'renderer_id': 'literal-v3'})
         for item in templates:
             for project in candidates:
                 try:
@@ -934,7 +960,7 @@ def provider_instructions(home, provider, wrapper, project, *, configure=False, 
     template=(Path(template_home if template_home is not None else wrapper)/provider/name).read_bytes()
     if instance_scope_active(wrapper):
         catalog = json.loads(Path(__file__).with_name('instruction_templates.json').read_bytes())
-        template = _instance_provider_template(catalog, provider)
+        template = _instance_provider_template(catalog, provider, template)
         project = ''
     block=render(provider,template,str(wrapper),project)
     path=Path(home)/name

@@ -61,6 +61,13 @@ if [[ "$EXTRA_PROTECTED_ROOTS_GIVEN" == x ]]; then
   export AGENTSTACK_EXTRA_PROTECTED_ROOTS="$EXTRA_PROTECTED_ROOTS_LIVE"
 fi
 
+# Like the installed systemd unit, the controller uses the saved sandbox
+# setting even when the invoking shell still exports a value from before a reset.
+if declare -F agentstack_installed_env_value >/dev/null; then
+  _ags_saved_sandbox="$(agentstack_installed_env_value AGENTSTACK_GEMINI_STANDALONE_SANDBOX "$ENV_FILE" --shell)" || exit 2
+  [[ -z "$_ags_saved_sandbox" ]] || eval "$_ags_saved_sandbox"
+fi
+
 LABEL_PREFIX="${AGENTSTACK_LABEL_PREFIX:-org.agentstack}"
 LABEL="$LABEL_PREFIX.agentdashboard"
 PLIST_TEMPLATE="$HERE/agentdashboard.plist.template"
@@ -87,6 +94,7 @@ SPAWN_DIRS_SETTING="${AGENTSTACK_SPAWN_DIRS:-}"
 SPAWN_ROOTS_SETTING="${AGENTSTACK_SPAWN_ROOTS:-}"
 WORKTREE_ROOT_SETTING="${AGENTSTACK_WORKTREE_ROOT:-$HERE/../worktrees}"
 CHILD_SANDBOX_SETTING="${AGENTSTACK_CHILD_SANDBOX:-off}"
+GEMINI_STANDALONE_SANDBOX_SETTING="${AGENTSTACK_GEMINI_STANDALONE_SANDBOX:-}"
 CODEX_CHILD_APPROVAL_SETTING="${AGENTSTACK_CODEX_CHILD_APPROVAL:-}"
 CODEX_NETWORK_SETTING="${AGENTSTACK_CODEX_NETWORK:-}"
 CHILD_DEFAULT_TOOLS_SETTING="${AGENTSTACK_CHILD_DEFAULT_TOOLS:-}"
@@ -126,7 +134,8 @@ sys.stdout.write(text.replace("\\", "\\\\").replace("&", r"\&").replace("|", r"\
 }
 
 render_plist() {
-  mkdir -p "$HOME/Library/LaunchAgents"
+  local destination="${1:-$PLIST_DST}"
+  [[ -d "${destination%/*}" ]] || mkdir -p "${destination%/*}" || return 1
   sed \
     -e "s|__LABEL_PREFIX__|$(sed_escape "$LABEL_PREFIX")|g" \
     -e "s|__INSTALL_DIR__|$(sed_escape "$HERE")|g" \
@@ -151,6 +160,7 @@ render_plist() {
     -e "s|__SPAWN_DIRS__|$(xml_sed_escape "$SPAWN_DIRS_SETTING")|g" \
     -e "s|__SPAWN_ROOTS__|$(xml_sed_escape "$SPAWN_ROOTS_SETTING")|g" \
     -e "s|__CHILD_SANDBOX__|$(xml_sed_escape "$CHILD_SANDBOX_SETTING")|g" \
+    -e "s|__GEMINI_STANDALONE_SANDBOX__|$(xml_sed_escape "${GEMINI_STANDALONE_SANDBOX_SETTING:-}")|g" \
     -e "s|__CODEX_CHILD_APPROVAL__|$(xml_sed_escape "$CODEX_CHILD_APPROVAL_SETTING")|g" \
     -e "s|__CODEX_NETWORK__|$(xml_sed_escape "$CODEX_NETWORK_SETTING")|g" \
     -e "s|__CODEX_ADD_DIRS__|$(xml_sed_escape "$CODEX_ADD_DIRS_SETTING")|g" \
@@ -176,9 +186,9 @@ render_plist() {
     -e "s|__MANAGED_SPAWN_CONFIG__|$(xml_sed_escape "$MANAGED_SPAWN_CONFIG_SETTING")|g" \
     -e "s|__VAULT__|$(sed_escape "$VAULT")|g" \
     -e "s|__PATH__|$(sed_escape "$PATH_VALUE")|g" \
-    "$PLIST_TEMPLATE" > "$PLIST_DST"
+    "$PLIST_TEMPLATE" > "$destination" || return 1
   if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
-    "$PYTHON" - "$PLIST_DST" <<'PY_FRESH'
+    "$PYTHON" - "$destination" <<'PY_FRESH'
 import os,plistlib,sys
 from pathlib import Path
 p=Path(sys.argv[1]);value=plistlib.loads(p.read_bytes())
@@ -205,16 +215,15 @@ launchd_loaded() {
     launchctl print "$GUI/$LABEL" >/dev/null 2>&1
 }
 
-wait_for_launchd_unload() {
-  local attempts=0
-  while launchctl print "$GUI/$LABEL" >/dev/null 2>&1; do
-    if [[ "$attempts" -ge 50 ]]; then
-      return 1
-    fi
-    sleep 0.1
-    attempts=$((attempts + 1))
-  done
-  return 0
+require_launchd_unloaded() {
+  local status=0
+  agentstack_wait_launchd_unloaded "$GUI" "$LABEL" || status=$?
+  case "$status" in
+    0) return 0 ;;
+    1) echo "dashboard job $LABEL is still loaded after bootout" >&2 ;;
+    *) echo "could not confirm dashboard job $LABEL unloaded from $GUI" >&2 ;;
+  esac
+  return 1
 }
 
 export_background_env() {
@@ -241,6 +250,7 @@ export_background_env() {
   export AGENTSTACK_SPAWN_ROOTS="$SPAWN_ROOTS_SETTING"
   export AGENTSTACK_WORKTREE_ROOT="$WORKTREE_ROOT_SETTING"
   export AGENTSTACK_CHILD_SANDBOX="$CHILD_SANDBOX_SETTING"
+  export AGENTSTACK_GEMINI_STANDALONE_SANDBOX="${GEMINI_STANDALONE_SANDBOX_SETTING:-}"
   export AGENTSTACK_CODEX_CHILD_APPROVAL="$CODEX_CHILD_APPROVAL_SETTING"
   export AGENTSTACK_CODEX_NETWORK="$CODEX_NETWORK_SETTING"
   export AGENTSTACK_CHILD_DEFAULT_TOOLS="$CHILD_DEFAULT_TOOLS_SETTING"
@@ -307,25 +317,48 @@ start_any() {
     echo "already running in supervised-background mode (pid $(background_pid))"
     return 0
   fi
-  if [[ "$(uname -s)" == "Darwin" ]] && command -v launchctl >/dev/null 2>&1; then
-    render_plist
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    if ! command -v launchctl >/dev/null 2>&1; then
+      echo "launchctl is unavailable; cannot verify dashboard unload" >&2
+      return 1
+    fi
+    local helper staging
+    for helper in "$HERE/../bin/lib/launchd_helpers.sh" "$HERE/../scripts/lib/launchd_helpers.sh"; do
+      if [[ -f "$helper" ]]; then
+        . "$helper"
+        break
+      fi
+    done
+    if ! declare -F agentstack_wait_launchd_unloaded >/dev/null; then
+      echo "shared launchd helper is unavailable; cannot verify dashboard unload" >&2
+      return 1
+    fi
     # A disabled label makes bootstrap fail with EIO, and bootout completes
     # asynchronously. Clear both states before using bootstrap as the GUI-domain
     # capability probe.
     if launchctl enable "$GUI/$LABEL"; then
+      mkdir -p "$HOME/Library/LaunchAgents"
+      staging="$(mktemp "$PLIST_DST.staging.XXXXXX")" || return 1
+      if ! render_plist "$staging"; then
+        rm -f "$staging"
+        return 1
+      fi
       launchctl bootout "$GUI/$LABEL" 2>/dev/null || true
-      if wait_for_launchd_unload && \
-         launchctl bootstrap "$GUI" "$PLIST_DST" && \
+      if ! require_launchd_unloaded || ! mv -f "$staging" "$PLIST_DST"; then
+        rm -f "$staging"
+        return 1
+      fi
+      if launchctl bootstrap "$GUI" "$PLIST_DST" && \
          launchctl kickstart "$GUI/$LABEL"
       then
         echo "started in launchd mode -> $URL"
         return 0
       fi
     fi
-    echo "warning: launchd bootstrap failed; using supervised-background mode" >&2
     launchctl bootout "$GUI/$LABEL" 2>/dev/null || true
-    wait_for_launchd_unload || true
+    require_launchd_unloaded || return 1
     rm -f "$PLIST_DST"
+    echo "warning: launchd registration failed; using supervised-background mode" >&2
   fi
   start_background
 }

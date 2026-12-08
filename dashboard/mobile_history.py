@@ -124,6 +124,15 @@ def _label(value, limit=160):
     return ''.join(c for c in text if c >= ' ' and c != '\x7f')
 
 
+_MAIL_PREVIEW_PREFIX = re.compile(r'^\s*Body preview:\s*')
+_MAIL_PREVIEW_TRAILER = re.compile(
+    r'\s*(?:(?:\.{3}|…)\s*)?(?:Call the ORRERY Mail fetch_inbox tool to read the rest\.|Fetch inbox to read the rest\.)\s*\Z'
+)
+_MAIL_FETCH_ONLY = re.compile(
+    r'^\s*(?:Please call the ORRERY Mail fetch_inbox tool to read it\.|Please call fetch_inbox to read it\.)\s*\Z'
+)
+
+
 def project_mail(item, body_limit=MAX_MAIL_BODY):
     if not isinstance(item, dict) or item.get('direction') not in {'received', 'sent'}:
         return None
@@ -131,10 +140,24 @@ def project_mail(item, body_limit=MAX_MAIL_BODY):
     recipients = item.get('recipients') if isinstance(item.get('recipients'), list) else []
     importance = item.get('importance') if item.get('importance') in {'low', 'normal', 'high', 'urgent'} else 'normal'
     coverage = item.get('coverage') if item.get('coverage') in {'complete', 'preview', 'unavailable', 'request'} else 'unavailable'
+    truncated = cut or item.get('truncated') is True or item.get('body_truncated') is True
+    if _MAIL_FETCH_ONLY.match(body):
+        body = ''
+        coverage = 'unavailable'
+    else:
+        preview_hit = False
+        if _MAIL_PREVIEW_PREFIX.match(body):
+            body = _MAIL_PREVIEW_PREFIX.sub('', body, count=1)
+            preview_hit = True
+        if _MAIL_PREVIEW_TRAILER.search(body):
+            body = _MAIL_PREVIEW_TRAILER.sub('', body)
+            preview_hit = True
+        if preview_hit or (item.get('body_truncated') is True and coverage == 'complete'):
+            coverage = 'preview'
     return {'direction': item['direction'], 'sender': _label(item.get('sender')),
             'recipients': [_label(r) for r in recipients[:24] if isinstance(r, str) and r][:24],
             'subject': _label(item.get('subject'), 512), 'importance': importance, 'coverage': coverage,
-            'body': body, 'truncated': cut or item.get('truncated') is True}
+            'body': body, 'truncated': truncated}
 
 
 def _step_time(value):
@@ -572,6 +595,45 @@ class HistoryClient:
         if len(encode(result)) > MAX_WIRE_BYTES:
             raise HistoryUnavailable('record_too_large')
         return result
+
+    def probe_paths(self, name, texts):
+        """Link candidates from literal text; only existence is disclosed."""
+        if (not isinstance(name, str) or not NAME.fullmatch(name)
+                or not isinstance(texts, list) or not 1 <= len(texts) <= 32
+                or any(not isinstance(text, str) or not 0 < len(text) <= 2000
+                       or re.search(r'[\x00-\x1f\x7f]', text) for text in texts)
+                or sum(map(len, texts)) > 32768):
+            raise HistoryUnavailable('preview_path_denied')
+        status, raw = self._get('/telemetry/conversation/path-probe', body={'texts': texts},
+                                limit=256 * 1024)
+        paths = (raw.get('paths') if status == 200 and isinstance(raw, dict)
+                 and raw.get('ok') is True else None)
+        if not isinstance(paths, list) or len(paths) != len(texts):
+            raise HistoryUnavailable('preview_unavailable')
+        result = []
+        for text, item in zip(texts, paths):
+            if item is None:
+                result.append(None)
+                continue
+            shown, path = (item.get('shown'), item.get('path')) if isinstance(item, dict) else (None, None)
+            if (not isinstance(shown, str) or not isinstance(path, str) or not shown
+                    or not text.startswith(shown) or not path.startswith('/')
+                    or len(shown) > 2000 or len(path) > 4096
+                    or re.search(r'[\x00-\x1f\x7f]', shown + path)):
+                raise HistoryUnavailable('preview_unavailable')
+            result.append({'shown': shown, 'path': path})
+        return {'ok': True, 'paths': result}
+
+    def path(self, name, value):
+        """Preview one literal local path through cockpit's clicked-path policy."""
+        if (not isinstance(name, str) or not NAME.fullmatch(name)
+                or not isinstance(value, str) or not 0 < len(value) <= 2000
+                or not value.startswith(('/', '~/')) or re.search(r'[\x00-\x1f\x7f]', value)):
+            raise HistoryUnavailable('preview_path_denied')
+        status, raw = self._get('/telemetry/conversation/path-image', body={'path': value},
+                                limit=MAX_PREVIEW_UPSTREAM, too_large='preview_too_large')
+        self._require_preview(status, raw)
+        return self._project_file(name, raw)
 
     def preview(self, name, ref, *, thumbnail=False):
         """One previewable file named by an ID this reader issued for ``name``."""

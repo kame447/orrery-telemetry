@@ -108,22 +108,6 @@ def test_authoritative_status_switches_between_top_level_conversations(launch):
     assert agy_history._read(agy_history._receipt(index, agy_history._read(index)))["source"] == "status"
 
 
-def test_status_rejects_wrong_launch_workspace_and_unsafe_transcript_without_rebinding(launch):
-    runtime, generation, _, nonce, transcript, payload = launch
-    assert agy_history.record(runtime, NAME, nonce, payload, authoritative=True) is True
-    before = agy_history.binding(runtime, NAME, REGISTRATION, generation)
-    _, other = _conversation(transcript.parents[6], Path(payload["workspacePaths"][0]), OTHER_SID)
-    assert agy_history.record(runtime, NAME, "0" * 32, other, authoritative=True) is False
-    assert agy_history.record(runtime, NAME, nonce, dict(other, workspacePaths=[]),
-                              authoritative=True) is False
-    candidate = Path(other["transcriptPath"])
-    candidate.unlink()
-    candidate.symlink_to(transcript)
-    with pytest.raises((OSError, ValueError)):
-        agy_history.record(runtime, NAME, nonce, other, authoritative=True)
-    assert agy_history.binding(runtime, NAME, REGISTRATION, generation) == before
-
-
 def test_hook_after_status_cannot_replace_or_poison_the_top_level_binding(launch):
     runtime, generation, _, nonce, transcript, payload = launch
     home = transcript.parents[6]

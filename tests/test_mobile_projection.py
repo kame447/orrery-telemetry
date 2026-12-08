@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import copy
+import threading
+
 import pytest
 from dashboard.mobile_projection import SnapshotStore, project_agents, project_graph, project_mail
 
@@ -92,7 +95,8 @@ def test_fresh_identity_projection_and_same_name_instance_change_do_not_merge():
     clock[0]+=11
     assert len(store.snapshot()['agents'])==2
     duplicate['mail_agent_id']=True
-    with pytest.raises(ValueError):project_agents({'agents':[duplicate]})
+    degraded=project_agents({'agents':[duplicate]})[0]
+    assert 'mail_instance_id' not in degraded and 'mail_agent_id' not in degraded
 
 
 def test_actual_fresh_instance_roster_projection_preserves_identity_bytes(tmp_path):
@@ -110,8 +114,11 @@ def test_actual_fresh_instance_roster_projection_preserves_identity_bytes(tmp_pa
                 mail_instance_id=instance,mail_agent_id=registered['agent_id'],state='unknown',running=None,retired=False)
             result=project_agents({'mail_instance_id':instance,'agents':[row]})[0]
             assert result['mail_instance_id']==instance and result['mail_agent_id']==registered['agent_id']
-            for invalid in (str(UUID(instance)),'A'+instance[1:],'g'*32,'x',instance+'0'):
-                with pytest.raises(ValueError):project_agents({'agents':[{**row,'mail_instance_id':invalid}]})
+            hyphenated=project_agents({'mail_instance_id':str(UUID(instance)),'agents':[{**row,'mail_instance_id':str(UUID(instance))}]})[0]
+            assert hyphenated['mail_instance_id']==instance and hyphenated['mail_agent_id']==registered['agent_id']
+            for invalid in (str(UUID(instance)).upper(),'A'+instance[1:],'g'*32,'x',instance+'0',instance[:8]+'-'+instance[8:]):
+                degraded=project_agents({'agents':[{**row,'mail_instance_id':invalid}]})[0]
+                assert 'mail_instance_id' not in degraded and 'mail_agent_id' not in degraded
         finally:await runtime.close()
     asyncio.run(run())
 
@@ -213,6 +220,257 @@ def test_failed_poll_retains_stale_values_without_state_events():
     fresh=SnapshotStore(fetch,clock=lambda:clock[0]).snapshot()
     assert all(v['status']=='unavailable' for v in fresh['sources'].values())
     assert fresh['agents']==[]
+
+
+class AgentReadAborted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize('exception_type', [RuntimeError, AgentReadAborted])
+def test_unexpected_agents_failure_propagates_and_marks_retained_roster_stale(exception_type):
+    data = inputs()
+    clock = [100]
+    failure = exception_type('fixture read failed')
+    failed_workers = []
+
+    def fetch(key):
+        if key == 'agents' and clock[0] == 111:
+            failed_workers.append(threading.current_thread())
+            raise failure
+        return data[key]
+
+    store = SnapshotStore(fetch, clock=lambda: clock[0])
+    published = {window: store.snapshot(window) for window in ('day', 'all')}
+    assert published['day']['sources']['agents']['status'] == 'available'
+
+    clock[0] = 111
+    with pytest.raises(exception_type) as raised:
+        store.snapshot()
+    assert raised.value is failure
+    assert len(failed_workers) == 1 and not failed_workers[0].is_alive()
+    assert not store._lock.locked()
+
+    clock[0] = 112
+    expected = dict(status='stale', observed_at=100, age_seconds=12, error='upstream_unavailable')
+    with store._lock:
+        for window, prior in published.items():
+            cached = store.snapshot(window)
+            assert cached['refreshing'] is True
+            assert cached['agents'] == prior['agents']
+            assert cached['sources']['agents'] == expected
+
+    snapshot = store.snapshot()
+    assert 'refreshing' not in snapshot
+    assert snapshot['agents'] == published['day']['agents']
+    assert snapshot['sources']['agents'] == expected
+
+
+@pytest.mark.parametrize('foreground_key', ['graph', 'mail:day'])
+@pytest.mark.parametrize('foreground_type, roster_type', [
+    (RuntimeError, AgentReadAborted), (RuntimeError, None), (OSError, AgentReadAborted),
+    (RuntimeError, OSError), (AgentReadAborted, OSError),
+])
+def test_overlapping_source_outcomes_are_published_before_propagating_errors(
+        foreground_key, foreground_type, roster_type):
+    data = inputs()
+    clock = [100]
+    started, release = threading.Event(), threading.Event()
+    roster_threads = []
+    foreground_error = foreground_type('fixture foreground read failed')
+    roster_error = roster_type('fixture roster read failed') if roster_type else None
+
+    def fetch(key):
+        if clock[0] == 111:
+            if key == 'agents':
+                roster_threads.append(threading.current_thread())
+                started.set()
+                assert release.wait(5)
+                if roster_error is not None:
+                    raise roster_error
+            elif key == foreground_key:
+                assert started.wait(5)
+                release.set()
+                raise foreground_error
+        return data[key]
+
+    store = SnapshotStore(fetch, clock=lambda: clock[0])
+    for window in ('day', 'all'):
+        store.snapshot(window)
+    clock[0] = 111
+    data['agents']['agents'][0]['act_state'] = 'wait'
+    primary = roster_error if foreground_type is OSError else foreground_error
+    with pytest.raises(type(primary)) as raised:
+        store.snapshot('day')
+    assert raised.value is primary
+    if primary is foreground_error and roster_error is not None:
+        assert raised.value.__cause__ is roster_error
+    assert len(roster_threads) == 1 and not roster_threads[0].is_alive()
+    assert not store._lock.locked()
+
+    clock[0] = 112
+    stale = dict(status='stale', observed_at=100, age_seconds=12, error='upstream_unavailable')
+    available = dict(status='available', observed_at=111, age_seconds=1, error=None)
+    roster_fails = roster_error is not None
+    with store._lock:
+        for window in ('day', 'all'):
+            snapshot = store.snapshot(window)
+            assert snapshot['refreshing'] is True
+            assert snapshot['sources']['agents'] == (stale if roster_fails else available)
+            assert snapshot['agents'][0]['act_state'] == ('work' if roster_fails else 'wait')
+            if foreground_key == 'graph':
+                assert snapshot['sources']['graph'] == stale
+            elif window == 'day':
+                assert snapshot['sources']['mail'] == stale
+            else:
+                assert snapshot['sources']['mail']['status'] == 'available'
+    assert store.snapshot('all')['sources']['agents'] == (stale if roster_fails else available)
+
+
+def test_handled_agents_failure_stales_other_windows_during_next_refresh():
+    data = inputs()
+    data['mail:15m'] = {**data['mail:day'], 'window': '15m'}
+    clock = [100]
+    started, release = threading.Event(), threading.Event()
+
+    def fetch(key):
+        if key == 'agents' and clock[0] == 111:
+            raise OSError('fixture roster read failed')
+        if key == 'mail:15m':
+            started.set()
+            assert release.wait(5)
+        return data[key]
+
+    store = SnapshotStore(fetch, clock=lambda: clock[0])
+    previous = store.snapshot('all')
+    assert previous['sources']['agents']['status'] == 'available'
+    clock[0] = 111
+    assert store.snapshot('day')['sources']['agents']['status'] == 'stale'
+
+    clock[0] = 112
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        refreshing = worker.submit(store.snapshot, '15m')
+        try:
+            assert started.wait(5)
+            cached = store.snapshot('all')
+            assert cached['refreshing'] is True
+            assert cached['agents'] == previous['agents']
+            assert cached['sources']['agents'] == dict(
+                status='stale', observed_at=100, age_seconds=12, error='upstream_unavailable')
+        finally:
+            release.set()
+        assert refreshing.result(timeout=5)['sources']['agents']['status'] == 'stale'
+
+
+def test_aborted_new_windows_do_not_retain_mail_parts():
+    data = inputs()
+    clock = [100]
+    fail_roster = False
+    mail_reads = []
+    edge = dict(source='Alpha', target='Alpha', kind='to', count=1, last_ts=90)
+
+    def fetch(key):
+        if key.startswith('mail:'):
+            mail_reads.append(key[5:])
+            return {**data['mail:day'], 'window': key[5:], 'edges': [edge]}
+        if key == 'agents' and fail_roster:
+            raise RuntimeError('fixture roster read failed')
+        return data[key]
+
+    store = SnapshotStore(fetch, clock=lambda: clock[0])
+    published = ['day', 'all', '15m', 'm15']
+    for window in published:
+        assert store.snapshot(window)['graph']['edges'] == [edge]
+
+    fail_roster = True
+    aborted = [f'm{minutes}' for minutes in range(30, 150, 15)]
+    retained_counts = []
+    for window in aborted:
+        clock[0] += 11
+        with pytest.raises(RuntimeError, match='fixture roster read failed'):
+            store.snapshot(window)
+        retained_counts.append(len(store._parts))
+
+    assert mail_reads == published + aborted
+    assert list(store._published) == published
+    fail_roster = False
+    for window in ('m150', 'm165'):
+        clock[0] += 11
+        assert store.snapshot(window)['sources']['mail']['status'] == 'available'
+        retained_counts.append(len(store._parts))
+
+    assert max(retained_counts) == 6
+    assert set(store._parts) == {'agents', 'graph', 'mail:15m', 'mail:m15', 'mail:m150', 'mail:m165'}
+
+
+def test_composition_error_rolls_back_roster_and_recovers_on_the_next_poll(monkeypatch):
+    data = inputs()
+    clock = [89]
+    roster_reads = []
+
+    def fetch(key):
+        if key == 'agents':
+            roster_reads.append(clock[0])
+        if key == 'graph' and clock[0] == 111:
+            raise OSError('fixture graph read failed')
+        if key.startswith('mail:'):
+            return {**data['mail:day'], 'window': key[5:]}
+        return data[key]
+
+    store = SnapshotStore(fetch, clock=lambda: clock[0])
+    store.snapshot('day')
+    clock[0] = 100
+    data['agents']['agents'][0]['act_state'] = 'wait'
+    published = {window: store.snapshot(window) for window in ('day', 'all', '15m', 'm15')}
+    roster = copy.deepcopy(store._parts['agents']['value'])
+    assert published['day']['timeline']['states'][0]['to'] == 'wait'
+    original_compose = store._compose
+
+    def failing_compose(window, now):
+        if clock[0] == 111:
+            raise RuntimeError('fixture composition failed')
+        return original_compose(window, now)
+
+    monkeypatch.setattr(store, '_compose', failing_compose)
+    data['agents']['agents'][0]['act_state'] = 'work'
+    clock[0] = 111
+    with pytest.raises(RuntimeError, match='fixture composition failed'):
+        store.snapshot('m30')
+    assert not store._lock.locked()
+    assert list(store._published) == list(published)
+    part = store._parts['agents']
+    assert part['value'] == roster
+    assert (part['attempted'], part['observed'], part['error']) == (111, 100, 'upstream_unavailable')
+
+    clock[0] = 112
+    with store._lock:
+        for window, prior in published.items():
+            expected = copy.deepcopy(prior)
+            expected['refreshing'] = True
+            for source in expected['sources'].values():
+                source['age_seconds'] = 12
+            for source in ('agents', 'graph'):
+                expected['sources'][source].update(status='stale', error='upstream_unavailable')
+            assert store.snapshot(window) == expected
+    assert 'mail:m30' not in store._parts
+
+    recovered = store.snapshot('all')
+    assert roster_reads == [89, 100, 111, 112]
+    assert recovered['sources']['agents'] == dict(
+        status='available', observed_at=112, age_seconds=0, error=None)
+    assert recovered['sources']['graph'] == dict(
+        status='stale', observed_at=100, age_seconds=12, error='upstream_unavailable')
+    assert [agent['name'] for agent in recovered['agents']] == ['Alpha']
+    assert recovered['agents'][0]['act_state'] == 'work'
+    assert [(event['from'], event['to']) for event in recovered['timeline']['states']] == [
+        ('wait', 'work'), ('work', 'wait')]
+    with store._lock:
+        for window, prior in published.items():
+            cached = store.snapshot(window)
+            assert cached['agents'] == recovered['agents']
+            assert cached['timeline']['states'] == recovered['timeline']['states']
+            assert cached['sources']['agents'] == recovered['sources']['agents']
+            expected_mail_time = 112 if window == 'all' else prior['sources']['mail']['observed_at']
+            assert cached['sources']['mail']['observed_at'] == expected_mail_time
 
 
 def test_stopped_agent_cannot_keep_work_or_context():
@@ -328,22 +586,34 @@ def test_real_roster_category_without_graph_state_remains_running():
 
 
 def test_concurrent_poll_does_not_repeat_or_iterate_partial_refresh():
-    import threading
-    started,release=threading.Event(),threading.Event();data=inputs();calls=[]
+    started, release, mail_read = threading.Event(), threading.Event(), threading.Event()
+    data = inputs()
+    calls = []
+
     def fetch(key):
         calls.append(key)
-        if key=='agents':started.set();assert release.wait(2)
+        if key == 'agents':
+            started.set()
+            assert release.wait(2)
+        if key == 'mail:day':
+            mail_read.set()
         return data[key]
-    store=SnapshotStore(fetch);worker=threading.Thread(target=store.snapshot)
+
+    store = SnapshotStore(fetch)
+    worker = threading.Thread(target=store.snapshot)
     worker.start()
     try:
         assert started.wait(2)
-        pending=store.snapshot()
-        assert pending['refreshing'] and pending['sources']['agents']['status']=='unavailable'
-        assert calls==['agents']
+        assert mail_read.wait(2)
+        pending = store.snapshot()
+        assert pending['refreshing'] and pending['sources']['agents']['status'] == 'unavailable'
+        assert sorted(calls) == ['agents', 'graph', 'mail:day']
     finally:
-        release.set();worker.join(3)
-    assert not worker.is_alive() and len(calls)==3
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive()
+    assert store.snapshot()['sources']['agents']['status'] == 'available'
+    assert len(calls) == 3
 
 
 def test_metadata_keys_deduplicate_only_same_delivery_row():
@@ -663,3 +933,465 @@ def test_model_display_and_effort_step_cross_as_bounded_values():
     for invalid in ('/Users/someone/model','C:/models/x','Opus\n4','x'*41,' Opus 4.5'):
         projected=project_agent(dict(row,model_display=invalid))
         assert 'model_display' not in projected, invalid
+
+
+def test_hyphenated_uuid_instance_id_normalizes_and_bad_rows_do_not_drop_roster():
+    from dashboard.mobile_projection import normalize_mail_instance_id, project_agent
+    uuid_str='4ae7652e-8db9-4382-888b-a2b966981be8'
+    hex_str='4ae7652e8db94382888ba2b966981be8'
+    assert normalize_mail_instance_id(uuid_str)==hex_str
+    assert normalize_mail_instance_id(hex_str)==hex_str
+    for bad in (None,123,True,'',uuid_str.upper(),hex_str.upper(),
+                '4ae7652e8db9-4382-888b-a2b966981be8',uuid_str+'\n','g'*32):
+        assert normalize_mail_instance_id(bad) is None
+
+    raw={
+        'scope_mode':'instance',
+        'mail_instance_id':uuid_str,
+        'agents':[
+            {'name':'Alpha','running':True,'act_state':'work','mail_instance_id':uuid_str,'mail_agent_id':1},
+            {'name':'HelperSession','running':True,'mail_instance_id':uuid_str,'mail_agent_id':None},
+            {'name':'TunnelSession','running':True,'mail_instance_id':uuid_str},
+            {'name':'BrokenUuid','running':True,'mail_instance_id':'NOT-A-UUID','mail_agent_id':2},
+            {'name':'BrokenAgentId','running':True,'mail_instance_id':uuid_str,'mail_agent_id':True},
+            {'name':'OtherInstance','running':True,'mail_instance_id':'f'*32,'mail_agent_id':3},
+        ],
+    }
+    projected=project_agents(raw)
+    by_name={row['name']:row for row in projected}
+    assert set(by_name)=={'Alpha','HelperSession','TunnelSession','BrokenUuid','BrokenAgentId','OtherInstance'}
+    assert by_name['Alpha']['mail_instance_id']==hex_str and by_name['Alpha']['mail_agent_id']==1
+    for non_mail in ('HelperSession','TunnelSession','BrokenUuid','BrokenAgentId','OtherInstance'):
+        assert 'mail_instance_id' not in by_name[non_mail]
+        assert 'mail_agent_id' not in by_name[non_mail]
+    assert project_agent({'name':'Solo','mail_instance_id':uuid_str,'mail_agent_id':9})['mail_instance_id']==hex_str
+
+
+def test_instance_scoped_snapshot_merges_uuid_agents_with_graph_mail_and_non_mail_sessions():
+    uuid_str='4ae7652e-8db9-4382-888b-a2b966981be8'
+    hex_str='4ae7652e8db94382888ba2b966981be8'
+    data=inputs()
+    clock=[100.0]
+    data['agents']={
+        'scope_mode':'instance',
+        'mail_instance_id':uuid_str,
+        'agents':[
+            {**data['agents']['agents'][0],'name':'Alpha','last_active':None,
+             'mail_instance_id':uuid_str,'mail_agent_id':7},
+            {'name':'HelperSession','running':True,'state':'run','last_active':95,
+             'mail_instance_id':uuid_str,'mail_agent_id':None},
+        ],
+    }
+    data['graph']={'scope_mode':'instance','mail_instance_id':uuid_str,
+                   'nodes':[{'name':'Alpha','last_active':92,'running':True}],'spawn':[]}
+    data['mail:day']={
+        **data['mail:day'],
+        'scope_mode':'instance',
+        'mail_instance_id':uuid_str,
+        'edges':[{'source':'Alpha','target':'Alpha','kind':'to','count':2,'last_ts':98}],
+        'events':[{'key':'a'*32,'source':'Alpha','target':'Alpha','kind':'to','count':1,'event_at':98}],
+    }
+    store=SnapshotStore(lambda key:data[key],clock=lambda:clock[0])
+    first=store.snapshot()
+    assert all(source['status']=='available' for source in first['sources'].values())
+    by_name={a['name']:a for a in first['agents']}
+    assert len(first['agents'])==2 and set(by_name)=={'Alpha','HelperSession'}
+    assert by_name['Alpha']['mail_instance_id']==hex_str and by_name['Alpha']['mail_agent_id']==7
+    assert by_name['Alpha']['last_active']==98
+    assert 'mail_instance_id' not in by_name['HelperSession']
+    assert len(first['graph']['edges'])==1 and len(first['timeline']['mail'])==1
+
+    # State transitions persist across polls even when non-Mail rows coexist in the roster.
+    clock[0]+=11
+    data['agents']['agents'][0]['act_state']='wait'
+    second=store.snapshot()
+    assert len(second['timeline']['states'])==1 and second['timeline']['states'][0]['to']=='wait'
+    clock[0]+=11
+    data['agents']['agents'][0]['act_state']='work'
+    third=store.snapshot()
+    assert len(third['timeline']['states'])==2
+
+
+def test_fresh_graph_and_mail_accept_hyphenated_uuid_and_normalize_to_hex():
+    uuid_str='4ae7652e-8db9-4382-888b-a2b966981be8'
+    hex_str='4ae7652e8db94382888ba2b966981be8'
+    agent={'name':'Alpha','last_active':90,'running':True,'mail_instance_id':uuid_str,'mail_agent_id':7}
+    edge={'source':'Alpha','target':'Alpha','kind':'to','count':1,'last_ts':90,
+          'mail_instance_id':uuid_str,'source_agent_id':7,'target_agent_id':7}
+    event={'key':'a'*32,'source':'Alpha','target':'Alpha','kind':'to','count':1,'event_at':90,
+           'mail_instance_id':uuid_str,'source_agent_id':7,'target_agent_id':7}
+    graph=project_graph({'mail_instance_id':uuid_str,'nodes':[agent],'spawn':[edge]})
+    mail=project_mail({**inputs()['mail:day'],'mail_instance_id':uuid_str,'edges':[edge],'events':[event]},'day')
+    assert graph['mail_instance_id']==hex_str
+    assert graph['nodes'][0]['mail_instance_id']==hex_str
+    assert graph['spawn'][0]['mail_instance_id']==hex_str
+    assert mail['mail_instance_id']==hex_str
+    assert mail['edges'][0]['mail_instance_id']==hex_str
+    assert mail['events'][0]['mail_instance_id']==hex_str
+
+
+def test_duplicate_mail_identity_quarantines_only_colliding_rows():
+    uuid_str='4ae7652e-8db9-4382-888b-a2b966981be8'
+    hex_str='4ae7652e8db94382888ba2b966981be8'
+    raw={
+        'scope_mode':'instance',
+        'mail_instance_id':uuid_str,
+        'agents':[
+            {'name':'Alpha','running':True,'mail_instance_id':uuid_str,'mail_agent_id':7},
+            {'name':'Broken','running':True,'mail_instance_id':uuid_str,'mail_agent_id':7},
+            {'name':'Beta','running':True,'mail_instance_id':uuid_str,'mail_agent_id':8},
+        ],
+    }
+    by_name={a['name']:a for a in project_agents(raw)}
+    assert set(by_name)=={'Alpha','Broken','Beta'}
+    assert 'mail_instance_id' not in by_name['Alpha'] and 'mail_agent_id' not in by_name['Alpha']
+    assert 'mail_instance_id' not in by_name['Broken'] and 'mail_agent_id' not in by_name['Broken']
+    assert by_name['Beta']['mail_instance_id']==hex_str and by_name['Beta']['mail_agent_id']==8
+
+    same_name_collision=project_agents({
+        'scope_mode':'instance',
+        'mail_instance_id':uuid_str,
+        'agents':[
+            {'name':'Alpha','running':True,'mail_instance_id':uuid_str,'mail_agent_id':7},
+            {'name':'Alpha','running':True,'mail_instance_id':uuid_str,'mail_agent_id':7},
+            {'name':'Beta','running':True,'mail_instance_id':uuid_str,'mail_agent_id':8},
+        ],
+    })
+    assert len(same_name_collision)==3
+    assert all('mail_instance_id' not in row for row in same_name_collision if row['name']=='Alpha')
+    assert next(row for row in same_name_collision if row['name']=='Beta')['mail_agent_id']==8
+
+    with pytest.raises(ValueError,match='duplicate_public_name'):
+        project_agents({'agents':[{'name':'Alpha'},{'name':'Alpha'}]})
+
+
+def test_instance_switch_does_not_overwrite_new_instance_last_active_from_stale_mail_or_graph():
+    inst_a='11111111-1111-4111-8111-111111111111'
+    inst_b='22222222-2222-4222-8222-222222222222'
+    hex_b='22222222222242228222222222222222'
+    clock=[100.0]
+    fail_mail=[False]
+    fail_graph=[False]
+    data=inputs()
+    data['agents']={
+        'scope_mode':'instance',
+        'mail_instance_id':inst_a,
+        'agents':[{'name':'Alpha','running':True,'act_state':'work','last_active':90,
+                   'mail_instance_id':inst_a,'mail_agent_id':1}],
+    }
+    data['graph']={'scope_mode':'instance','mail_instance_id':inst_a,
+                   'nodes':[{'name':'Alpha','running':True,'last_active':92}],'spawn':[]}
+    data['mail:day']={
+        **data['mail:day'],
+        'scope_mode':'instance',
+        'mail_instance_id':inst_a,
+        'edges':[{'source':'Alpha','target':'Alpha','kind':'to','count':1,'last_ts':99}],
+        'events':[{'key':'a'*32,'source':'Alpha','target':'Alpha','kind':'to','count':1,'event_at':99}],
+    }
+
+    def fetch(key):
+        if key.startswith('mail:') and fail_mail[0]:
+            raise OSError('mail unavailable')
+        if key=='graph' and fail_graph[0]:
+            raise OSError('graph unavailable')
+        return data[key]
+
+    store=SnapshotStore(fetch,clock=lambda:clock[0])
+    first=store.snapshot('day')
+    assert first['agents'][0]['last_active']==99
+    assert first['sources']['mail']['status']=='available'
+
+    # Switch to instance B with a lower last_active while Mail refresh fails:
+    # cached instance-A Mail must not overwrite instance-B's last_active or leak edges,
+    # while instance-B graph with matching DB-verified mail_instance_id stays available.
+    clock[0]=111.0
+    fail_mail[0]=True
+    data['agents']={
+        'scope_mode':'instance',
+        'mail_instance_id':inst_b,
+        'agents':[{'name':'Alpha','running':True,'act_state':'work','last_active':80,
+                   'mail_instance_id':inst_b,'mail_agent_id':1}],
+    }
+    data['graph']={'scope_mode':'instance','mail_instance_id':inst_b,
+                   'nodes':[{'name':'Alpha','running':True,'last_active':80}],'spawn':[]}
+    switched=store.snapshot('day')
+    assert switched['agents'][0]['mail_instance_id']==hex_b
+    assert switched['agents'][0]['last_active']==80
+    assert switched['graph']['edges']==[] and switched['timeline']['mail']==[]
+    assert switched['sources']['mail']['status']=='unavailable'
+    assert switched['sources']['graph']['status']=='available'
+
+    # When Mail recovers under instance B, its timestamps apply normally.
+    clock[0]=122.0
+    fail_mail[0]=False
+    data['mail:day']={
+        **data['mail:day'],
+        'scope_mode':'instance',
+        'mail_instance_id':inst_b,
+        'edges':[{'source':'Alpha','target':'Alpha','kind':'to','count':1,'last_ts':120}],
+        'events':[{'key':'b'*32,'source':'Alpha','target':'Alpha','kind':'to','count':1,'event_at':120}],
+    }
+    recovered=store.snapshot('day')
+    assert recovered['agents'][0]['last_active']==120
+    assert recovered['sources']['mail']['status']=='available'
+    assert recovered['sources']['graph']['status']=='available'
+    assert len(recovered['graph']['edges'])==1
+
+
+def test_same_poll_instance_switch_and_unknown_instance_do_not_attach_unscoped_graph_or_mail():
+    inst_a='11111111-1111-4111-8111-111111111111'
+    inst_b='22222222-2222-4222-8222-222222222222'
+    hex_a='11111111111141118111111111111111'
+    hex_b='22222222222242228222222222222222'
+
+    # 1. Cold start: graph/Mail from instance A + roster from instance B -> zero bleed.
+    cold_data=inputs()
+    cold_data['agents']={
+        'scope_mode':'instance',
+        'mail_instance_id':inst_b,
+        'agents':[{'name':'Alpha','running':True,'act_state':'work','last_active':80,
+                   'mail_instance_id':inst_b,'mail_agent_id':1}],
+    }
+    cold_data['graph']={'scope_mode':'instance','mail_instance_id':inst_a,
+                        'nodes':[{'name':'Alpha','running':True,'last_active':95}],'spawn':[]}
+    cold_data['mail:day']={
+        **cold_data['mail:day'],
+        'scope_mode':'instance','mail_instance_id':inst_a,
+        'edges':[{'source':'Alpha','target':'Alpha','kind':'to','count':1,'last_ts':99}],
+        'events':[{'key':'a'*32,'source':'Alpha','target':'Alpha','kind':'to','count':1,'event_at':99}],
+    }
+    cold=SnapshotStore(lambda key:cold_data[key],clock=lambda:100.0).snapshot('day')
+    assert cold['agents'][0]['mail_instance_id']==hex_b and cold['agents'][0]['last_active']==80
+    assert cold['graph']['edges']==[] and cold['timeline']['mail']==[]
+    assert cold['sources']['graph']['status']=='unavailable' and cold['sources']['mail']['status']=='unavailable'
+
+    # 2. Same poll reversed (roster A + graph/Mail B), then roster failure retaining A while B arrives.
+    clock=[100.0]
+    fail_agents=[False]
+    data=inputs()
+    data['agents']={
+        'scope_mode':'instance',
+        'mail_instance_id':inst_a,
+        'agents':[{'name':'Alpha','running':True,'act_state':'work','last_active':85,
+                   'mail_instance_id':inst_a,'mail_agent_id':1}],
+    }
+    data['graph']={'scope_mode':'instance','mail_instance_id':inst_a,
+                   'nodes':[{'name':'Alpha','running':True,'last_active':86}],'spawn':[]}
+    data['mail:day']={
+        **data['mail:day'],
+        'scope_mode':'instance','mail_instance_id':inst_a,
+        'edges':[{'source':'Alpha','target':'Alpha','kind':'to','count':1,'last_ts':88}],
+        'events':[{'key':'a'*32,'source':'Alpha','target':'Alpha','kind':'to','count':1,'event_at':88}],
+    }
+    def fetch(key):
+        if key=='agents' and fail_agents[0]:
+            raise OSError('agents unavailable')
+        return data[key]
+    store=SnapshotStore(fetch,clock=lambda:clock[0])
+    assert store.snapshot('day')['agents'][0]['last_active']==88
+
+    # Roster stays A while graph/Mail return B in the same poll.
+    clock[0]=111.0
+    data['graph']={'scope_mode':'instance','mail_instance_id':inst_b,
+                   'nodes':[{'name':'Alpha','running':True,'last_active':109}],'spawn':[]}
+    data['mail:day']={
+        **data['mail:day'],
+        'scope_mode':'instance','mail_instance_id':inst_b,
+        'edges':[{'source':'Alpha','target':'Alpha','kind':'to','count':1,'last_ts':110}],
+        'events':[{'key':'b'*32,'source':'Alpha','target':'Alpha','kind':'to','count':1,'event_at':110}],
+    }
+    reversed_snap=store.snapshot('day')
+    assert reversed_snap['agents'][0]['mail_instance_id']==hex_a and reversed_snap['agents'][0]['last_active']==85
+    assert reversed_snap['graph']['edges']==[] and reversed_snap['timeline']['mail']==[]
+    assert reversed_snap['sources']['graph']['status']=='unavailable'
+    assert reversed_snap['sources']['mail']['status']=='unavailable'
+
+    # Roster fails (retaining A as stale) while graph/Mail still serve B -> still isolated.
+    clock[0]=122.0
+    fail_agents[0]=True
+    stale_snap=store.snapshot('day')
+    assert stale_snap['sources']['agents']['status']=='stale'
+    assert stale_snap['agents'][0]['mail_instance_id']==hex_a and stale_snap['agents'][0]['last_active']==85
+    assert stale_snap['graph']['edges']==[] and stale_snap['timeline']['mail']==[]
+    assert stale_snap['sources']['graph']['status']=='unavailable'
+    assert stale_snap['sources']['mail']['status']=='unavailable'
+
+    # Unscoped (missing mail_instance_id) graph/Mail under instance-scoped roster -> excluded.
+    clock[0]=133.0
+    fail_agents[0]=False
+    data['graph']={'nodes':[{'name':'Alpha','running':True,'last_active':130}],'spawn':[]}
+    data['mail:day']={
+        **inputs()['mail:day'],
+        'edges':[{'source':'Alpha','target':'Alpha','kind':'to','count':1,'last_ts':131}],
+        'events':[{'key':'c'*32,'source':'Alpha','target':'Alpha','kind':'to','count':1,'event_at':131}],
+    }
+    unscoped_snap=store.snapshot('day')
+    assert unscoped_snap['agents'][0]['last_active']==85
+    assert unscoped_snap['graph']['edges']==[] and unscoped_snap['timeline']['mail']==[]
+    assert unscoped_snap['sources']['graph']['status']=='unavailable'
+    assert unscoped_snap['sources']['mail']['status']=='unavailable'
+
+    # Explicit scope_mode=instance with invalid/unknown instance ID on roster -> excluded.
+    clock[0]=144.0
+    data['agents']={
+        'scope_mode':'instance',
+        'mail_instance_id':'INVALID-UUID',
+        'agents':[{'name':'Alpha','running':True,'act_state':'work','last_active':70,
+                   'mail_instance_id':'INVALID-UUID','mail_agent_id':1}],
+    }
+    unknown=store.snapshot('day')
+    assert unknown['agents'][0]['last_active']==70
+    assert 'mail_instance_id' not in unknown['agents'][0]
+    assert unknown['graph']['edges']==[] and unknown['timeline']['mail']==[]
+    assert unknown['sources']['graph']['status']=='unavailable'
+    assert unknown['sources']['mail']['status']=='unavailable'
+
+
+def test_instance_tagged_graph_and_mail_are_excluded_when_roster_is_absent_or_project_scoped():
+    inst_a='11111111-1111-4111-8111-111111111111'
+    inst_b='22222222-2222-4222-8222-222222222222'
+
+    # 1. Cold start: /api/agents fails (503) while graph returns A and Mail returns B.
+    # Neither instance-scoped source may compose without a verified matching roster.
+    graph_a={'scope_mode':'instance','mail_instance_id':inst_a,
+             'nodes':[{'name':'Alpha','running':True,'last_active':95}],'spawn':[]}
+    mail_b={**inputs()['mail:day'],'scope_mode':'instance','mail_instance_id':inst_b,
+            'edges':[{'source':'Alpha','target':'Alpha','kind':'to','count':1,'last_ts':99}],
+            'events':[{'key':'a'*32,'source':'Alpha','target':'Alpha','kind':'to','count':1,'event_at':99}]}
+
+    def cold_fetch(key):
+        if key=='agents':
+            raise OSError('agents 503')
+        if key=='graph':
+            return graph_a
+        return mail_b
+
+    cold=SnapshotStore(cold_fetch,clock=lambda:100.0).snapshot('day')
+    assert cold['agents']==[] and cold['graph']['edges']==[] and cold['timeline']['mail']==[]
+    assert all(src['status']=='unavailable' for src in cold['sources'].values())
+
+    # 2. Pure project roster (instance is None) while graph/Mail declare instances -> excluded.
+    project_data={
+        'agents':{'scope_mode':'project','agents':[{'name':'Alpha','running':True,'last_active':80}]},
+        'graph':graph_a,
+        'mail:day':mail_b,
+    }
+    proj=SnapshotStore(lambda key:project_data[key],clock=lambda:100.0).snapshot('day')
+    assert len(proj['agents'])==1 and proj['agents'][0]['last_active']==80
+    assert proj['graph']['edges']==[] and proj['timeline']['mail']==[]
+    assert proj['sources']['agents']['status']=='available'
+    assert proj['sources']['graph']['status']=='unavailable'
+    assert proj['sources']['mail']['status']=='unavailable'
+
+
+def test_state_history_survives_unknown_transitions_and_isolates_agent_id_changes():
+    uuid_str='4ae7652e-8db9-4382-888b-a2b966981be8'
+    hex_str='4ae7652e8db94382888ba2b966981be8'
+    clock=[100.0]
+    data=inputs()
+    data['agents']={
+        'scope_mode':'instance',
+        'mail_instance_id':uuid_str,
+        'agents':[
+            {'name':'Alpha','running':True,'state':'run','act_state':'work','last_active':100,
+             'mail_instance_id':uuid_str,'mail_agent_id':7},
+            {'name':'Helper','running':True,'state':'run','act_state':'','last_active':100,
+             'mail_instance_id':uuid_str,'mail_agent_id':None},
+        ],
+    }
+    data['graph']={'nodes':[],'spawn':[]}
+    store=SnapshotStore(lambda key:data[key],clock=lambda:clock[0])
+    store.snapshot('day')
+
+    clock[0]+=11
+    data['agents']['agents'][0]['act_state']='wait'
+    wait_snap=store.snapshot('day')
+    assert [(s['from'],s['to'],s.get('mail_agent_id')) for s in wait_snap['timeline']['states']]==[('work','wait',7)]
+
+    # Two consecutive unknown observations with Helper still running must keep Alpha's history.
+    for _ in range(2):
+        clock[0]+=11
+        data['agents']['agents'][0].update(running=None,state='unknown',act_state='')
+        unknown_snap=store.snapshot('day')
+        assert [(s['from'],s['to'],s.get('mail_agent_id')) for s in unknown_snap['timeline']['states']]==[('work','wait',7)]
+
+    # Replacing Alpha with a new mail_agent_id under the same instance must not leak ID 7's history.
+    clock[0]+=11
+    data['agents']['agents'][0].update(running=True,state='run',act_state='work',mail_agent_id=8)
+    replaced=store.snapshot('day')
+    assert replaced['timeline']['states']==[]
+    clock[0]+=11
+    data['agents']['agents'][0]['act_state']='wait'
+    replaced_wait=store.snapshot('day')
+    assert [(s['mail_instance_id'],s['mail_agent_id'],s['from'],s['to']) for s in replaced_wait['timeline']['states']]==[
+        (hex_str,8,'work','wait')
+    ]
+
+
+def test_row_scoped_fresh_snapshot_scans_past_leading_null_mail_agent_id():
+    uuid_str='4ae7652e-8db9-4382-888b-a2b966981be8'
+    hex_str='4ae7652e8db94382888ba2b966981be8'
+    data=inputs()
+    data['agents']={
+        'agents':[
+            {'name':'HelperSession','running':True,'state':'run','last_active':95,
+             'mail_instance_id':uuid_str,'mail_agent_id':None},
+            {'name':'Alpha','running':True,'state':'run','act_state':'work','last_active':96,
+             'mail_instance_id':uuid_str,'mail_agent_id':7},
+        ],
+    }
+    edge={'source':'Alpha','target':'Alpha','kind':'to','count':1,'last_ts':96,
+          'mail_instance_id':uuid_str,'source_agent_id':7,'target_agent_id':7}
+    data['graph']={'mail_instance_id':uuid_str,'nodes':[data['agents']['agents'][1]],'spawn':[edge]}
+    data['mail:day']={**data['mail:day'],'mail_instance_id':uuid_str,'edges':[edge],'events':[]}
+    store=SnapshotStore(lambda key:data[key],clock=lambda:100.0)
+    snap=store.snapshot('day')
+    by_name={a['name']:a for a in snap['agents']}
+    assert set(by_name)=={'HelperSession','Alpha'}
+    assert 'mail_instance_id' not in by_name['HelperSession']
+    assert by_name['Alpha']['mail_instance_id']==hex_str and by_name['Alpha']['mail_agent_id']==7
+    assert snap['sources']['graph']['status']=='available' and snap['sources']['mail']['status']=='available'
+    assert len(snap['graph']['edges'])==1 and len(snap['graph']['spawn'])==1
+
+
+def test_projection_skips_peer_mail_shadow_rows_while_preserving_local_edges():
+    data = inputs()
+    alpha = {**data['agents']['agents'][0], 'name': 'Alpha', 'last_active': 96}
+    beta = {**alpha, 'name': 'Beta', 'last_active': 95}
+    gamma = {**alpha, 'name': 'Gamma', 'last_active': 94}
+    shadow = {'name': 'RemoteOne@host-b', 'program': 'peer-mail', 'running': False, 'last_active': 96}
+    shadow_plain = {'name': 'ShadowRelay', 'program': 'peer-mail', 'running': False, 'last_active': 96}
+    data['agents'] = {'agents': [alpha, beta, gamma]}
+    data['graph'] = {
+        'nodes': [alpha, beta, gamma, shadow, shadow_plain],
+        'spawn': [
+            {'source': 'Alpha', 'target': 'Beta'},
+            {'source': 'RemoteOne@host-b', 'target': 'Alpha'},
+        ],
+    }
+    data['mail:day'] = {
+        **data['mail:day'],
+        'edges': [
+            {'source': 'Alpha', 'target': 'Beta', 'kind': 'to', 'count': 2, 'last_ts': 95},
+            {'source': 'Alpha', 'target': 'Gamma', 'kind': 'to', 'count': 1, 'last_ts': 94},
+            {'source': 'RemoteOne@host-b', 'target': 'Alpha', 'kind': 'to', 'count': 3, 'last_ts': 96},
+        ],
+        'events': [
+            {'key': 'a' * 32, 'source': 'Alpha', 'target': 'Beta', 'kind': 'to', 'count': 1, 'event_at': 95},
+            {'key': 'b' * 32, 'source': 'RemoteOne@host-b', 'target': 'Alpha', 'kind': 'to', 'count': 1, 'event_at': 96},
+        ],
+    }
+    store = SnapshotStore(lambda key: data[key], clock=lambda: 100.0)
+    snap = store.snapshot('day')
+    assert snap['sources']['graph']['status'] == 'available'
+    assert snap['sources']['mail']['status'] == 'available'
+    assert [a['name'] for a in snap['agents']] == ['Alpha', 'Beta', 'Gamma']
+    assert {(e['source'], e['target']) for e in snap['graph']['edges']} == {('Alpha', 'Beta'), ('Alpha', 'Gamma')}
+    assert [(e['source'], e['target']) for e in snap['graph']['spawn']] == [('Alpha', 'Beta')]
+    assert [(e['source'], e['target']) for e in snap['timeline']['mail']] == [('Alpha', 'Beta')]
+
+    # Malformed non-shadow names must still be rejected by NAME validation.
+    with pytest.raises(ValueError, match='invalid_public_name'):
+        project_graph({'nodes': [{'name': '<img-onerror>'}], 'spawn': []})
+    with pytest.raises(ValueError, match='invalid_public_name'):
+        project_mail({**data['mail:all'], 'edges': [{'source': '<img-onerror>@host-b', 'target': 'Alpha', 'kind': 'to', 'count': 1, 'last_ts': 90}]}, 'all')

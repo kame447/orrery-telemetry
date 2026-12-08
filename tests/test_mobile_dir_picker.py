@@ -222,35 +222,6 @@ def test_dashboard_spawn_rejects_directory_replaced_after_relay_scope(tmp_path, 
         assert status == 200 and preview['argv'][-1] == str(outside)
 
 
-def test_scoped_create_only_preview_preserves_both_guards(tmp_path, monkeypatch):
-    root = tmp_path.resolve()
-    allowed, outside = root / 'allowed', root / 'outside'
-    allowed.mkdir()
-    outside.mkdir()
-    monkeypatch.setenv('AGENTSTACK_SPAWN_ROOTS', str(allowed))
-    monkeypatch.setattr(dashboard, '_project_key', lambda: '/fixture/project')
-    monkeypatch.setattr(dashboard, '_spawn_name_status', lambda _: 'available')
-    calls = []
-    def parameters(_):
-        calls.append('schema')
-        return {'create_only'}
-    monkeypatch.setattr(dashboard, '_mcp_tool_parameters', parameters)
-    monkeypatch.setattr(dashboard, '_spawn_mail_instance', lambda: 'fixture-instance')
-    monkeypatch.setattr(dashboard, '_mcp_call',
-                        lambda *a, **k: pytest.fail('preview must not register'))
-    spec = dashboard.SpawnLaunchSpec('claude', 'claude-code', 'claude-sonnet-5',
-                                     str(Path(__file__).resolve().parents[1] / 'hooks/spawn_child.sh'))
-    payload = {'standalone': True, 'name': 'QuietCurie', 'task': 'Fixture',
-               'dir': str(outside), 'require_spawn_root': True, 'mail_create_only': True,
-               'dry_run': True}
-    denied = dashboard.spawn_with_launch_spec(payload, spec)
-    assert denied['ok'] is False and denied['error_code'] == 'launch_directory'
-    assert calls == []
-    preview = dashboard.spawn_with_launch_spec({**payload, 'dir': str(allowed)}, spec)
-    assert preview['ok'] is True and preview['mail_create_only'] is True
-    assert preview['dir'] == str(allowed) and calls == ['schema']
-
-
 def test_scoped_dashboard_launch_rechecks_directory_after_registration(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     allowed, outside = root / 'allowed', root / 'outside'

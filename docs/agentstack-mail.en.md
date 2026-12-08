@@ -95,13 +95,16 @@ The service helper/controller and copy/verify/rollback-assess migration
 commands are implemented. The installer provisions this provider by default
 with the fixed `orrery-mail` client key.
 
-### Migration preflight
+### Mail scope (`instance scope` and legacy `project scope`)
 
-`agentstack-scope-migrate plan [--json]` checks whether the project → instance
-switch is possible, reading only. It reports Mail management, project
-collisions, protections to carry and writers to stop, and returns `ready` /
-`blocked` / `unknown` with exit code 0 / 2 / 3. It writes nothing. See
-[the project → instance preflight](scope-migration-preflight.en.md).
+**instance scope** (new) is the standard mode for ORRERY Mail. New installations start in **instance scope**: when the installer initializes an empty Mail database it writes one canonical project and `namespace_metadata.scope_mode=instance`, so no cutover is needed.
+
+- **instance scope (new, default for fresh installs)**:
+  - One shared Mail roster per machine (`scope_mode: "instance"`, public key `/__orrery_global__`). Mail tools can omit `project_key` (`human_key` on `ensure_project` / `macro_start_session`).
+  - Reservation hooks read `$AGENTSTACK_HOME/protected-roots.json` (managed via `agentstack-protected-roots`) immediately before edits and match physical absolute paths.
+- **project scope (legacy, preserved on existing installs)**:
+  - Existing **project scope** installations (`scope_mode: "project"`) are left unchanged by normal installs and updates. Omitting `project_key` returns `MIGRATION_REQUIRED`, and legacy protection settings continue to apply until cutover.
+  - To switch an existing `project scope` installation to `instance scope`, use `agentstack-cutover` (`preflight` / `run --dry-run` / `run` / `rollback`) — see [Switch from project scope to instance scope](instance-scope-cutover.en.md). For read-only low-level inspection you can also run `agentstack-scope-migrate plan [--json]`, which writes nothing and returns `ready` / `blocked` / `unknown` (exit code 0 / 2 / 3); see [Preflight and low-level scope migration reference](scope-migration-preflight.en.md).
 
 ## Installation and lifecycle
 
@@ -120,10 +123,69 @@ database health check, and a short-lived operation lock:
 ~/.agentstack/bin/agentstack-mailctl restart
 ```
 
-The controller deliberately does not add a second supervision layer of its own.
-A live PID with the wrong command, a healthy endpoint without the owned PID
+The rendered runner owns crash recovery. A live PID with the wrong command,
+a healthy endpoint without the owned PID
 file, or an endpoint reporting another database is refused rather than stopped
 or reused.
+
+### Daemon logs
+
+Managed service renders default `AGENTSTACK_MAIL_LOG_RICH_ENABLED` and
+`AGENTSTACK_MAIL_TOOLS_LOG_ENABLED` to `false`. Inbox responses are omitted
+from tool logs. For supervised-background starts and restarts, including the
+macOS StartInterval sweep, precedence is the caller environment, installed
+`env.sh`, then rendered `service.env`.
+
+A direct launchd service starts `agentstack-mail-service foreground` itself.
+Its precedence is the job's `EnvironmentVariables`, then `service.env`, then
+`false`. It does not read `env.sh`, and `mailctl restart` cannot forward its
+caller environment through `launchctl kickstart`. Enable verbose logging via
+the job's environment or its rendered service environment. These artifacts
+are ownership-checked: make changes through the documented render and
+operator-approved cutover process, rather than editing a sealed live artifact.
+
+For the supervised-background service, the active `agentstack-mail.log` and
+three backups each hold up to 5 MiB. Standard output and standard error rotate
+as bytes arrive, including output without newlines. Set
+`AGENTSTACK_MAIL_LOG_MAX_BYTES` (1,024 through 67,108,864 bytes) and
+`AGENTSTACK_MAIL_LOG_BACKUPS` (1 through 10) to change these limits. Out-of-range
+or invalid settings use the defaults. At startup, the logger keeps the newest
+bytes of oversized logs and removes generations beyond the configured count.
+Log files have mode `0600`.
+
+### Recover a hung managed Mail server
+
+Set `AGENTSTACK_MAIL_HEALTH_WATCHDOG=1` for the managed service and restart it
+to enable recovery. The default is `0`. The foreground supervisor uses the
+same watchdog for a direct launchd job and for background starts from
+`agentstack-mailctl`, including the launchd and systemd timers. For a
+background start, settings come from the caller environment, installed
+`env.sh`, then rendered `service.env`. For a direct launchd job, use the job
+environment or the rendered `service.env` through the approved render process.
+
+The watchdog probes the managed child on loopback at `/health/liveness`.
+The probe checks HTTP responsiveness without opening the database or sending
+credentials. For `localhost`, it shares the timeout across IPv4 and IPv6.
+A successful response from the current child resets the
+consecutive failure count. On restart the supervisor sends SIGTERM and gives
+the child's process group up to 10 seconds to shut down before sending SIGKILL.
+
+| Setting | Default |
+| --- | --- |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_START_GRACE` | 210 seconds after each child start |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_INTERVAL` | 10 seconds between probes |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_TIMEOUT` | 2 seconds per probe |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_FAILURES` | 3 consecutive failures, with a minimum of 2 |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_COOLDOWN` | 60 seconds between automatic restarts |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_MAX_RESTARTS` | 3 automatic restarts per incident |
+
+The supervisor logs `mail_health_watchdog` events for failures and recovery
+decisions. If the budget runs out, the watchdog keeps probing and resumes
+automatic recovery after five minutes of consecutive healthy probes. If a
+replacement child exits before the budget resets, the supervisor holds the
+service until an operator restarts it. If the operating system refuses to
+start a replacement, the supervisor retries after the cooldown within the
+same restart budget, then waits for an operator restart if the budget runs out.
 
 ### Restart after a reboot
 
@@ -303,6 +365,9 @@ returning. The Git commit for those files is queued asynchronously by default.
 If the 100-entry queue fills, the same worker drains the excess commit
 requests from memory in arrival order. Asynchronous requests still return
 after enqueueing, and the excess can grow while demand exceeds Git throughput.
+If shutdown has already closed the queue, a completed asynchronous archive
+write leaves its audit files for startup repair and logs the deferral.
+Synchronous commits still report a closed queue as an error.
 Set
 `AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC=false` to restore the old synchronous
 behavior; this kill switch remains available if a deployment observes queue or
@@ -424,3 +489,62 @@ follow-up may remain `no_go` without reversing that approval.
 - [Performance gate design](agentstack-mail-performance-gate.en.md) specifies the
   separate measurement boundary needed to close the timing-normalization blind
   spot. It is a design, not an implemented budget or release gate.
+
+## Measuring latency to the notification terminal
+
+`scripts/measure_mail_notice.py` is a manual measurement utility. It does not change watcher delivery, timers, state schemas, or product defaults. Without calling any model or provider, it records when a notification is submitted to the measurement terminal’s input; it is not a guarantee of live CLI turn-start or response speed. Operators are responsible for preparing live services/identities and running collection.
+
+### Setup and observation points
+
+Register one disposable sender and one disposable recipient via the canonical registration flow, both with `program=mail-notice-measure` (never impersonate Claude or Codex). Prepare the sender’s bound proxy environment the same way the standard launcher does. The utility uses `integrations/codex_app/plugin/scripts/run-mcp.sh`, verifies the program and recipient with `runtime_status` and `whois`, and then calls `send_message`. It does not implement registration, fetching, reading token files, or a custom Mail HTTP transport; if required bindings are unavailable, it stops nonzero with a fixed reason code rather than falling back. Direct proxy handoff uses `AGENTSTACK_PROXY_AGENT_NAME`, `AGENTSTACK_PROXY_TOKEN_FILE`, `AGENTSTACK_PROXY_PROGRAM=mail-notice-measure`, `AGENTSTACK_PROJECT_KEY`, and the canonical `AGENTSTACK_MCP_URL`. Only the proxy reads the sender’s canonically registered token file; the utility passes the file path via environment and never reads the token value or places it in arguments. Do not reuse ordinary Claude/Codex identities or credentials, and do not substitute synthetic proxy tests for operator verification and cleanup.
+
+Pass the same run UUID and clock-domain UUID generated on the same host and boot to both sides, where `MEASURE_SENDER` / `MEASURE_RECIPIENT` are the canonical registered names and `MEASURE_DIR` is a fresh measurement directory. Never pass credential values as arguments.
+
+Start the collector first (390 seconds below is an example for 100 messages, not a product lifetime):
+
+```sh
+python3 scripts/measure_mail_notice.py collect \
+  --run-id "$MEASURE_RUN" --clock-id "$MEASURE_CLOCK" \
+  --sender "$MEASURE_SENDER" --recipient "$MEASURE_RECIPIENT" \
+  --fifo "$MEASURE_DIR/notice.fifo" --out "$MEASURE_DIR/receiver.jsonl" --seconds 390
+```
+
+After the collector creates the file and FIFO, start the sink inside a measurement tmux session named identically to the recipient, matching the canonical delivery target (this does not start a new watcher):
+
+```sh
+python3 scripts/measure_mail_notice.py sink \
+  --run-id "$MEASURE_RUN" --clock-id "$MEASURE_CLOCK" \
+  --sender "$MEASURE_SENDER" --recipient "$MEASURE_RECIPIENT" \
+  --event-fifo "$MEASURE_DIR/notice.fifo"
+```
+
+The sink displays `measurement-ready` and an empty input line with raw/no-echo and bracketed paste enabled. Once paste completes, it renders `[Pasted text #1]` in place of the body; the watcher confirms that indicator and sends Enter, and the utility records arrival on the CR following the closed paste frame and clears the line. Notification bodies are never printed to the screen, and stdout is separated from the event FD (`--event-fd` is only for an already-inherited dedicated pipe; do not assume tmux client FDs inherit into panes). After confirming the collector’s `sink_ready` event, send messages:
+
+```sh
+python3 scripts/measure_mail_notice.py send \
+  --run-id "$MEASURE_RUN" --clock-id "$MEASURE_CLOCK" \
+  --sender "$MEASURE_SENDER" --recipient "$MEASURE_RECIPIENT" \
+  --receiver-events "$MEASURE_DIR/receiver.jsonl" --out "$MEASURE_DIR/sender.jsonl" \
+  --phase normal --count 100 --interval 3 --jitter 0.5 --seed 0
+```
+
+`send` requires a matching `sink_ready` event and stops without auto-retrying if a send is unconfirmed. Separate warmup (`--phase warmup --count 5`) and burst (`--phase burst --count 30 --interval 0.25 --jitter 0`) into distinct output files without re-registering. The receiver does not fetch before notification and does not use `agentstack-await-reply` to observe arrival.
+
+After the collector exits, analyze results (always writing to new files without overwriting):
+
+```sh
+python3 scripts/measure_mail_notice.py analyze \
+  "$MEASURE_DIR/sender.jsonl" "$MEASURE_DIR/receiver.jsonl"
+```
+
+The analyzer reports monotonic-clock p50/p95/max separately for call-to-notice and response-to-notice (negative ack deltas are preserved when notice precedes the response; response time is not DB commit time), along with `attempted`, `accepted`, `not_attempted`, `unconfirmed`, `missing-at-deadline`, `late`, and `duplicate` counts. Missing collector completion evidence marks observation incomplete rather than reporting 0 seconds; nonzero exit indicates either latency regression or insufficient evidence. Raw MCP responses, bodies, tokens, and full pane contents are never saved.
+
+### Synthetic seed and JSON I/O volume
+
+`seed --root NEW_ROOT --epoch T` creates a fresh directory containing 61 signals across 4 recipients (20 `session_not_found` past retry expiry, 15 within cooldown, 15 `success`, 11 pending) plus synthetic success history totaling at least 4,900,000 UTF-8 bytes, recording exact counts, byte totals, and a normalized digest in `seed.json`. `--empty` creates an empty control, and `verify-seed --root ROOT` verifies both content and stored byte size (rejecting one-sided JSON compaction). This is a historical fixture, not live counts, and never copies real runtime state.
+
+Create before/after arms from separate fresh roots with epoch-normalized digests, run warmup in a separate empty root, keep initial and follow-up scans in distinct phases, and avoid runs that straddle cooldown boundaries.
+
+`io-wrappers --root ROOT --phase first --python PYTHON` generates isolated fixture Python wrappers that observe only inline state helpers under the target root and `exec` all other Python invocations unchanged. Point the fixture’s leading `PATH` to the returned `path_prefix` and `AGENTSTACK_PERSISTENT_DELIVER` to `persistent_deliver`. Mark phase boundaries around worker completion with `io-mark --root ROOT --phase first --edge begin/end` and aggregate with `io-summary --root ROOT --phase first`. Runs remain incomplete if `begin`/`end` are unmatched, helpers end past `end`, inline observations are unfinished (`observations_unfinished`) or mismatched (`observation_pair_invalid`), or the initial scan observes zero candidates. Because `io-worker` observes only handoff entry before the persistent helper, runs with observed worker starts (`worker_unconfirmed`) or unconfirmed dispatches (`worker_dispatch_unconfirmed`) remain incomplete and must not be used as complete before/after I/O reduction evidence; latency measurement is independent.
+
+This I/O probe targets the fixed baseline inline helpers; if the watcher source hash changes, it stops with `io_coverage_requires_new_helper_probe`. It counts logical state reads and pre-atomic temp writes (excluding rename, lock, signal, log, and source bytes; this is not physical disk I/O). Keep mode, source, Python/OS, signal watcher backend, consumer, terminal, notification settings, body length, and seed fixed across before/after runs, and have the operator run canonical cleanup/retire afterward. The utility itself never creates or removes real identities or services.

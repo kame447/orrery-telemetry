@@ -432,14 +432,6 @@ print(json.dumps(hooks('SessionEnd')),flush=True)
         assert started[0]['runtime_ready'] is True
         assert api['runtime_delivery'](client).launch()['phase']=='running'
         mid=send(server)
-        # send_message commits the dirty fact; the server worker materializes
-        # its signal asynchronously. Wait for the real hint before the hook.
-        import time
-        delivery=api['runtime_delivery'](client)
-        deadline=time.monotonic()+10
-        while mid not in delivery.hints():
-            assert time.monotonic()<deadline, 'server signal worker did not materialize the fixture hint'
-            time.sleep(.03)
         process.stdin.write('post\n');process.stdin.flush()
         raw=process.stdout.readline()
         assert raw,process.stderr.read()
@@ -1134,12 +1126,14 @@ def test_notification_formatter_preserves_legacy_line_markers_and_complete_bound
                'body_md': 'first\nsecond\r\nthird'}
     complete = formatter(message)
     assert 'Body (complete; no inbox fetch needed): first ⏎ second ⏎ third' in complete
-    message['body_md'] = 'x' * 2001
+    message['body_md'] = 'x' * 2000
+    assert formatter(message).endswith('Body (complete; no inbox fetch needed): ' + message['body_md'])
+    message['body_md'] += 'x'
     preview = formatter(message)
-    assert 'Body preview:' in preview and 'Fetch inbox to read the rest (pass include_bodies=true' in preview
-    assert 'x' * 2001 not in preview
+    hint = 'Call the ORRERY Mail fetch_inbox tool to read the rest.'
+    assert preview.endswith('Body preview: ' + 'x' * 2000 + ' ' + hint)
     message.pop('body_md')
-    assert 'Please call fetch_inbox to read it (pass include_bodies=true' in formatter(message)
+    assert formatter(message).endswith('Please call the ORRERY Mail fetch_inbox tool to read it.')
 
 
 def test_app_respects_shared_execution_switches_before_cold_handoff(launch, monkeypatch):

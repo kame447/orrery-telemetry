@@ -6,8 +6,8 @@ import sys
 from pathlib import Path
 
 
-DOCUMENTS = {b"README.md", b"README.en.md", b"CONTRIBUTING.md", b"CHANGELOG.md"}
-DOC_SUFFIXES = (b".md", b".png", b".jpg", b".jpeg", b".gif", b".webp", b".svg")
+COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+RELEASE_NOTE = re.compile(rb"changelog\.d/[0-9]{6}-[a-z0-9][a-z0-9-]*\.md")
 QUOTA_ADAPTERS = {
     b"dashboard/quotas/antigravity.py",
     b"dashboard/quotas/claude.py",
@@ -15,14 +15,6 @@ QUOTA_ADAPTERS = {
     b"dashboard/quotas/claude_route.py",
     b"dashboard/quotas/codex.py",
 }
-PANE_REPLAY_TESTS = (
-    "tests/test_pane_frame_replay.py",
-    "tests/test_pane_frame_mutations.py",
-    "tests/test_pane_frame_redact.py",
-    "tests/test_terminal_exit_guard.py",
-)
-PANE_REPLAY_FIXTURE = re.compile(rb"tests/fixtures/pane-frames/[a-z0-9-]+/(case\.json|frame\.ansi)")
-PANE_CHANGELOG_FRAGMENT = re.compile(rb"changelog\.d/[0-9]{6}-[a-z0-9][a-z0-9-]*\.md")
 # Scope only reviewed leaf code and its dedicated tests. Shared entry points,
 # fixtures, contracts and dependencies keep the default full suite.
 CHANGED_PATHS = {
@@ -31,11 +23,8 @@ CHANGED_PATHS = {
         b"packages/agentstack_mail/src/agentstack_mail/archive_cli.py",
         b"packages/agentstack_mail/tests/test_archive_cli.py",
     },
-    "dashboard": {b"dashboard/chrome_readiness.py"},
-    "mcp": {
-        b"integrations/codex_app/src/agentstack_codex_app/mcp_server.py",
-        b"integrations/codex_app/tests/test_mcp_server.py",
-    },
+    "dashboard": {b"dashboard/chrome_readiness.py", b"tests/test_chrome_readiness.py"},
+    "mcp": {b"integrations/codex_app/tests/test_mcp_server.py"},
     "hooks": {b"hooks/macos_consent_guard.py", b"tests/test_macos_consent_guard.py"},
     "provider": {
         b"dashboard/human_wait.py", b"dashboard/provider_stalls.py", b"dashboard/turn_outcome.py",
@@ -48,15 +37,16 @@ CHANGED_PATHS = {
         b"tests/test_settings_removal_is_respected.py",
     },
     "os": {
-        b"dashboard/wsl_anchor.py", b"scripts/lib/wslconfig.py", b"scripts/windows/owned_job.py",
-        b"scripts/windows/spawn_catalog.py", b"tests/test_wsl_anchor.py", b"tests/windows/test_spawn_catalog.py",
+        b"scripts/windows/owned_job.py", b"scripts/windows/spawn_catalog.py",
+        b"tests/windows/test_spawn_catalog.py",
     },
 }
 SCOPE_FOR_PATH = {path: scope for scope, paths in CHANGED_PATHS.items() for path in paths}
 
 SMOKE_TESTS = (
     "tests/test_dashboard_startup.py", "tests/test_ci_test_scope.py", "tests/test_ci_shadow_report.py",
-    "tests/test_docs_consistency.py", "tests/test_changelog_release.py", "tests/test_no_personal_identifiers.py",
+    "tests/test_docs_consistency.py", "tests/test_doc_anchor_links.py", "tests/test_changelog_release.py",
+    "tests/test_no_personal_identifiers.py",
 )
 MACOS_TESTS = {
     "quota": (
@@ -66,15 +56,18 @@ MACOS_TESTS = {
     "mail": (
         "packages/agentstack_mail/tests/test_archive*.py",
         "packages/agentstack_mail/tests/test_native_archive_commit.py",
-        "packages/agentstack_mail/tests/test_runtime_contract.py", "tests/test_fresh_install_payload.py",
+        "packages/agentstack_mail/tests/test_runtime_contract.py", "tests/test_agentstack_mail_contract.py",
+        "tests/test_fresh_install_payload.py",
     ),
     "dashboard": (
+        "tests/test_chrome_readiness.py", "tests/test_dashboard_agent_card.py",
+        "tests/test_claude_child_chrome.py", "tests/test_claude_chrome_local_browser.py",
         "tests/test_spawn_v2.py", "tests/test_resume_tools_change.py", "tests/test_gemini_new_agent.py",
-        "tests/test_gemini_interactive.py", "tests/test_mobile_spawn*.py",
+        "tests/test_gemini_interactive.py", "tests/test_mobile_spawn*.py", "tests/test_mobile_workspace.py",
     ),
     "mcp": (
-        "integrations/codex_app/tests", "tests/test_codex_app*.py", "tests/test_child_mcp_config.py",
-        "integrations/chatgpt_mcp/tests/test_chatgpt_gateway_message_e2e.py",
+        "integrations/codex_app/tests/test_*.py", "tests/test_codex_app*.py", "tests/test_child_mcp_config.py",
+        "tests/test_child_tools*.py", "tests/test_codex_reservation_guard.py", "tests/test_mcp_readonly_contract.py",
         "tests/test_native_child_resume.py", "tests/test_daemon_service.py", "tests/test_fresh_install_payload.py",
         "tests/test_mail_notice_measure.py", "tests/test_reservation_conflict_http.py",
         "tests/test_runtime_defaults.py", "tests/test_spawn_child_parent_lineage.py",
@@ -83,12 +76,13 @@ MACOS_TESTS = {
     "hooks": (
         "tests/test_macos_consent_guard.py", "tests/test_llm_key_read_guard.py",
         "tests/test_gemini_interactive.py", "tests/test_runtime_defaults.py",
+        "tests/test_global_runtime_delivery.py", "tests/test_native_child_resume.py",
         "packages/agentstack_mail/tests/test_fresh_guard.py",
     ),
     "provider": (
         "tests/test_human_wait.py", "tests/test_provider_stall*.py", "tests/test_turn_*.py",
         "tests/test_harness_activity.py", "tests/test_dashboard_tmux_reuse.py",
-        "tests/test_runtime_target_http.py", "tests/test_runtime_tmux_target.py",
+        "tests/test_runtime_provider.py", "tests/test_runtime_target_http.py", "tests/test_runtime_tmux_target.py",
         "tests/r2_tb_v3/test_operator_confirmation.py",
     ),
     "installer": (
@@ -98,7 +92,8 @@ MACOS_TESTS = {
     ),
     "os": (
         "tests/test_wsl_*.py", "tests/test_mobile_wsl.py", "tests/test_screen_http.py",
-        "tests/test_gemini_new_agent.py", "tests/test_runtime_tmux_consumer.py",
+        "tests/test_gemini_new_agent.py", "tests/test_chrome_readiness.py", "tests/test_runtime_tmux_consumer.py",
+        "tests/test_spawn_parity.py", "tests/test_spawn_v2.py", "tests/test_mobile_spawn.py",
         "tests/test_spawn_failure_reason.py", "tests/test_install_service_path.py",
         "packages/agentstack_mail/tests/test_service.py",
     ),
@@ -114,23 +109,11 @@ def classify(raw_diff: bytes) -> tuple[str, str]:
         return "all", "empty or incomplete Git diff"
 
     focused = set()
-    has_documentation = False
-    added_fragments = 0
     for change, path in zip(records[::2], records[1::2]):
-        # Contract and anchor tests read docs directly, including dynamic paths.
-        if path.startswith(b"docs/"):
-            return "all", f"contract and anchor tests use documentation: {path!r}"
         regular = REGULAR_CHANGE.fullmatch(change)
-        if DOCUMENT_ADD.fullmatch(change) and PANE_CHANGELOG_FRAGMENT.fullmatch(path):
-            added_fragments += 1
-            continue
-        doc = (path in DOCUMENTS or path == b"changelog.d/README.txt"
-               or path.startswith(b"changelog.d/") and path.endswith(DOC_SUFFIXES))
-        if doc and (regular or DOCUMENT_ADD.fullmatch(change)):
-            has_documentation = True
-            continue
-        if regular and PANE_REPLAY_FIXTURE.fullmatch(path):
-            focused.add("pane")
+        # Guides, README files and runtime instructions can contain executable
+        # examples or contract inputs. Only release fragments are docs-only.
+        if RELEASE_NOTE.fullmatch(path) and (regular or DOCUMENT_ADD.fullmatch(change)):
             continue
         if regular and path in SCOPE_FOR_PATH:
             focused.add(SCOPE_FOR_PATH[path])
@@ -141,18 +124,22 @@ def classify(raw_diff: bytes) -> tuple[str, str]:
         return "all", "changes span more than one test scope"
     if focused:
         scope, = focused
-        if scope == "pane" and (has_documentation or added_fragments > 1):
-            return "all", "pane replay allows at most one newly added release fragment"
         return scope, f"mapped {scope} inputs and reverse dependencies"
-    return "docs", "documentation only"
+    return "docs", "release-note fragments only"
 
 
 def pull_request_scope(base: str, head: str) -> tuple[str, str]:
-    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)):
+    if not all(COMMIT_ID.fullmatch(sha) for sha in (base, head)):
         return "all", "missing or invalid PR commit IDs"
     try:
+        merge_bases = subprocess.check_output(
+            ["git", "merge-base", "--all", base, head], encoding="ascii", errors="replace",
+        ).splitlines()
+        if len(merge_bases) != 1 or not COMMIT_ID.fullmatch(merge_bases[0]):
+            return "all", "Git did not find a unique PR merge base"
         diff = subprocess.run(
-            ["git", "diff", "--raw", "--no-renames", "--no-ext-diff", "-z", f"{base}...{head}", "--"],
+            ["git", "diff", "--raw", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+             "-z", merge_bases[0], head, "--"],
             check=True, stdout=subprocess.PIPE,
         )
     except (OSError, subprocess.CalledProcessError):
@@ -160,42 +147,18 @@ def pull_request_scope(base: str, head: str) -> tuple[str, str]:
     return classify(diff.stdout)
 
 
-def verified_pane_merge(base: str, head: str, checkout: str) -> bool:
-    """Permit pane-only selection only for the exact, up-to-date merge tree."""
-    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head, checkout)):
-        return False
-
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args])
-
-    try:
-        if git("rev-list", "--parents", "-n", "1", "HEAD").decode().split() != [checkout, base, head]:
-            return False
-        if subprocess.run(["git", "merge-base", "--is-ancestor", base, head]).returncode != 0:
-            return False
-        if git("rev-parse", "HEAD^{tree}") != git("rev-parse", f"{head}^{{tree}}"):
-            return False
-        changes = git("diff", "--raw", "--no-renames", "--no-ext-diff", "-z", base, checkout, "--")
-        return classify(changes)[0] == "pane" and planned_scope(base, head)[0] == "pane"
-    except (OSError, subprocess.CalledProcessError, UnicodeError):
-        return False
-
-
 def selected_paths(scope: str, root: Path = Path(".")) -> list[str]:
     paths = set()
     for pattern in (*SMOKE_TESTS, *MACOS_TESTS[scope]):
-        matches = [path for path in root.glob(pattern) if path.exists() and not path.is_symlink()]
-        if not matches:
-            raise ValueError(f"no selected tests matched {pattern}")
+        matches = list(root.glob(pattern))
+        if not matches or any(not path.is_file() or path.is_symlink() for path in matches):
+            raise ValueError(f"expected regular test files for {pattern}")
         paths.update(path.relative_to(root).as_posix() for path in matches)
     return sorted(paths)
 
 
 def planned_scope(base: str, head: str, root: Path = Path(".")) -> tuple[str, str]:
     scope, reason = pull_request_scope(base, head)
-    if scope == "pane" and not all((root / path).is_file() and not (root / path).is_symlink()
-                                   for path in PANE_REPLAY_TESTS):
-        return "all", "pane replay tests unavailable"
     if scope in MACOS_TESTS:
         try:
             selected_paths(scope, root)
@@ -205,11 +168,6 @@ def planned_scope(base: str, head: str, root: Path = Path(".")) -> tuple[str, st
 
 
 def main(args: list[str]) -> int:
-    if len(args) == 4 and args[0] == "--verify-pane-merge":
-        return 0 if verified_pane_merge(*args[1:]) else 1
-    if args == ["--pane-replay-tests"]:
-        print("\n".join(PANE_REPLAY_TESTS))
-        return 0
     if len(args) == 3 and args[0] == "--run-selected":
         _, scope, report = args
         try:

@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from agentstack_mail import enrollment_cli as enroll
-from agentstack_mail.enrollment_protocol import credential_fingerprint, PROTOCOL_VERSION
+from agentstack_mail.enrollment import credential_fingerprint, PROTOCOL_VERSION
 from .agent_mail_client import AgentMailClient, AgentNotFoundError, HttpJsonRpcTransport, valid_inbox_cursor
 from .mcp_server import AgentStackProxy
 
@@ -34,6 +34,12 @@ MAX_PEERS = 16
 # The only codes that mean "this one peer cannot be used"; any other failure is
 # an outage. Consumers map these codes, never the exception text of Mail.
 PEER_STATUS = {"daemon-peer-changed": "changed", "daemon-peer-missing": "missing"}
+# How long a successful HTTP identity proof (health_check plus the daemon's own
+# whois) is reused.  The management-socket inspect still runs on every
+# operation, so a changed binding, credential generation or instance ID is
+# rejected immediately.  Only the two Mail HTTP checks may lag by this window,
+# and runtime_status answers from local profile data while the proof is fresh.
+VERIFY_TTL_SECONDS = 5.0
 
 
 class DaemonError(RuntimeError):
@@ -208,7 +214,15 @@ class GlobalDaemonRuntime:
 
 class DaemonRuntime:
     def __init__(
-        self, profile, connection, token, *, client=None, inspect=None, wait=None
+        self,
+        profile,
+        connection,
+        token,
+        *,
+        client=None,
+        inspect=None,
+        wait=None,
+        verify_interval=VERIFY_TTL_SECONDS,
     ):
         self.profile, self.connection = dict(profile), dict(connection)
         self._peers = peer_ids(profile)
@@ -220,6 +234,17 @@ class DaemonRuntime:
         self._after_id = 0
         self._generation = None
         self._lock_fd = None
+        if (
+            isinstance(verify_interval, bool)
+            or not isinstance(verify_interval, (int, float))
+            or verify_interval < 0
+        ):
+            raise DaemonError("daemon-verify-interval-invalid")
+        self._verify_interval = float(verify_interval)
+        # Successful HTTP proof: the Mail instance ID observed by health_check
+        # and the numeric project ID returned by the daemon's own whois.
+        self._proof_at = None
+        self._project_id = None
         self._inspect = inspect or self._management_inspect
         if client is None:
             transport = HttpJsonRpcTransport(
@@ -299,7 +324,28 @@ class DaemonRuntime:
             timeout=2,
         )
 
+    def _proof_is_fresh(self, now):
+        return (
+            self._verify_interval > 0
+            and self._proof_at is not None
+            and self._project_id is not None
+            and now - self._proof_at < self._verify_interval
+        )
+
+    def _drop_proof(self):
+        self._proof_at = None
+        self._project_id = None
+
     def _verify(self):
+        try:
+            return self._verify_binding()
+        except BaseException:
+            # A failed check must never leave a memo that could mask the next
+            # attempt (for example a generation change followed by a retry).
+            self._drop_proof()
+            raise
+
+    def _verify_binding(self):
         self._active()
         inspected = self._inspect()
         expected = {
@@ -327,6 +373,8 @@ class DaemonRuntime:
         if self._generation is not None and self._generation != generation:
             raise DaemonError("daemon-credential-mismatch")
         self._active()
+        if self._proof_is_fresh(time.monotonic()):
+            return self._project_id
         health = self.client._call_tool_object("health_check", {})
         if (
             health.get("status") != "ok"
@@ -346,7 +394,9 @@ class DaemonRuntime:
         ):
             raise DaemonError("daemon-row-mismatch")
         self._generation = generation
-        return own["project_id"]
+        self._project_id = own["project_id"]
+        self._proof_at = time.monotonic()
+        return self._project_id
 
     def call(self, name, arguments):
         try:
@@ -371,15 +421,22 @@ class DaemonRuntime:
         ):
             raise DaemonError("daemon-call-denied")
         with self._calls:
-            project_id = self._verify()
             self._active()
+            # runtime_status carries only profile and connection values.  While
+            # the HTTP proof is fresh it needs no Mail request at all; once the
+            # proof expires the normal inspect plus HTTP checks run again.
             if name == "runtime_status":
+                if not self._proof_is_fresh(time.monotonic()):
+                    self._verify()
+                self._active()
                 return {
                     "name": self.profile["name"],
                     "project": self.profile["project_key"],
                     "agent_id": self.profile["agent_id"],
                     "instance": self.connection["expected_server_instance_id"],
                 }
+            project_id = self._verify()
+            self._active()
             if name == "whois":
                 peer = arguments.get("agent_name")
                 if peer not in self._peers:

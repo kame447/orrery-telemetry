@@ -21,6 +21,16 @@ PROJECT = "/timestamp-fixture"
 BASE = int(datetime(2026, 8, 5, tzinfo=timezone.utc).timestamp())
 
 
+@pytest.fixture(autouse=True)
+def _local_lineage_state(monkeypatch, tmp_path):
+    runtime = tmp_path / "runtime"
+    state = runtime / "child-agents" / "Child.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"agent_name": "Child"}', encoding="utf-8")
+    monkeypatch.setattr(graph_data, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
+
+
 def _iso(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).strftime(
         "%Y-%m-%d %H:%M:%S.%f"
@@ -267,7 +277,7 @@ def test_graph_payload_and_spawn_only_preserve_timestamp_health(monkeypatch):
 def test_lineage_only_skips_aggregation_and_preserves_mixed_timestamp_health(monkeypatch, tmp_path):
     database = _make_db(tmp_path / "lineage.sqlite3", "mixed", retired_at=True)
     monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
-    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
     statements = []
     with sqlite3.connect(database) as connection:
         connection.execute("UPDATE agents SET retired_at = 'retired' WHERE id = 4")
@@ -287,6 +297,54 @@ def test_lineage_only_skips_aggregation_and_preserves_mixed_timestamp_health(mon
     ]
     assert projection(lineage) == projection(full)
     assert all("GROUP BY" not in sql for sql in statements)
+
+
+@pytest.mark.parametrize("change", [None, "contents", "during_upgrade", "no_mark"])
+def test_cold_mixed_mode_reuses_lineage_only_with_a_verified_snapshot(monkeypatch, tmp_path, change):
+    import os
+
+    database = _make_db(tmp_path / "mixed-cache.sqlite3", "mixed", retired_at=True)
+    monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
+    monkeypatch.setattr(graph_data, "DB_PATH", str(database))
+    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
+    monkeypatch.setattr(server, "_GRAPH_CACHE", {"ts": 0, "data": None, "mail": None})
+    os.utime(database, (1, 1))
+    build = graph_data.build_graph
+    connect = sqlite3.connect
+    statements = []
+
+    def read_connection(*args, **kwargs):
+        con = connect(*args, **kwargs)
+        con.set_trace_callback(statements.append)
+        return con
+
+    monkeypatch.setattr(graph_data.sqlite3, "connect", read_connection)
+    def update_mail():
+        with connect(database) as con:
+            con.execute("UPDATE messages SET importance='normal' WHERE id=1")
+
+    partial = server._cached_raw_graph(graph_data, lineage_only=True)
+    if change == "contents":
+        update_mail()
+    if change == "during_upgrade":
+        def build_while_mail_changes(**kwargs):
+            if "lineage" in kwargs:
+                update_mail()
+            return build(**kwargs)
+
+        monkeypatch.setattr(graph_data, "build_graph", build_while_mail_changes)
+    if change == "no_mark":
+        monkeypatch.setattr(graph_data, "mail_mark", lambda **_: None)
+    full = server._cached_raw_graph(graph_data)
+
+    history_queries = [sql for sql in statements if "WITH inbound AS" in sql]
+    assert len(history_queries) == (1 if change is None else 2)
+    assert full == build()
+    if change in ("contents", "during_upgrade"):
+        assert full["spawn"] != partial["spawn"]
+    else:
+        assert full["spawn"] == partial["spawn"]
+        assert full["timestamp_diagnostics"] == partial["timestamp_diagnostics"]
 
 
 def test_dashboard_startup_never_analyzes_the_foreign_mail_database():
@@ -319,7 +377,7 @@ def test_explicit_project_never_falls_back_to_another_project(
     monkeypatch.setattr(graph_data, "DB_PATH", str(database))
     monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", project_key)
     monkeypatch.setattr(graph_data, "PROJECT_ID", 1)
-    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
 
     data = graph_data.build_graph()
 
@@ -348,7 +406,7 @@ def test_project_resolution_errors_survive_graph_http_wrapper(
     monkeypatch.setattr(graph_data, "DB_PATH", str(database))
     monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", "/missing-project")
     monkeypatch.setattr(graph_data, "PROJECT_ID", 1)
-    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
     data = graph_data.build_graph()
     assert data["nodes"] == data["edges"] == data["spawn"] == []
     assert data["degraded"] is True

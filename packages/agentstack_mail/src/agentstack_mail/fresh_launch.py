@@ -126,6 +126,7 @@ def provider_setup(client, root, provider, *, persistent=None):
                 'hooks/reservation-common.sh',
                 'hooks/codex_shell_targets.py',
                 'hooks/deny-llm-key-read.py',
+                'hooks/tmux_server_guard.py',
                 'bin/lib/global-client-loader.sh',
                 'bin/lib/protected_roots.py',
             ):
@@ -204,12 +205,14 @@ def command(root, home, binary, provider, plan, run, cwd, session_id, *,
             _write_private(config, {'mcpServers': {**extra, 'orrery-mail': {'command': proxy[0], 'args': proxy[1:]}}})
         session_hook = shlex.join(['/bin/bash', str(root / 'bin/agentstack-runtime-client'), 'notifications'])
         guard = shlex.join(['/bin/bash', str(root / 'hooks/check-file-reservation.sh')])
+        shell_guard = shlex.join([sys.executable, str(root / 'hooks/tmux_server_guard.py')])
         settings = run / 'hooks.json'
         hooks = {
             'SessionStart': [{'hooks': [{'type': 'command', 'command': session_hook}]}],
             'PostToolUse': [{'hooks': [{'type': 'command', 'command': session_hook}]}],
             'PreToolUse': [{'matcher': 'Edit|Write|MultiEdit|NotebookEdit|Delete|MoveSource',
-                           'hooks': [{'type': 'command', 'command': guard}]}]}
+                           'hooks': [{'type': 'command', 'command': guard}]},
+                           {'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': shell_guard}]}]}
         if persistent is not None:
             from .fresh_persistent import claude_command
             api = runpy.run_path(str(root / 'bin/agentstack-persistent'))
@@ -432,7 +435,7 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
             environment = {key: value for key, value in environment.items() if not SECRET_ENV.search(key)}
         for key in list(environment):
             if (key in {'AGENTSTACK_PROJECT_KEY', 'PROJECT_KEY', 'PARENT_AGENT', 'CHILD_REGISTRATION_TOKEN',
-                        'AGENTSTACK_RESERVED_IDENTITY', 'MCP_URL', 'MCP_AGENT_MAIL_TOKEN', 'OPENAI_API_KEY',
+                        'AGENTSTACK_RESERVED_IDENTITY', 'MCP_URL', 'MCP_AGENT_MAIL_TOKEN', 'OPENAI_API_KEY', 'NO_COLOR',
                         'AGENTSTACK_CLIENT_CONFIG', 'AGENTSTACK_GLOBAL_SERVER_CONFIG', 'AGENTSTACK_MCP_URL',
                         'AGENTSTACK_MAIL_ENV', 'AGENTSTACK_MANAGED_AGENTS_FILE',
                         'AGENTSTACK_CODEX_LAUNCH_BINDING', 'AGENTSTACK_CODEX_LAUNCH_ID', 'AGENTSTACK_CODEX_LAUNCH_KIND'}

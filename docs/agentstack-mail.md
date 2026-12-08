@@ -99,38 +99,29 @@ Service helper/controller と copy/verify/rollback-assess の migration
 command は実装済みです。Installer は既定でこの provider を、固定された
 `orrery-mail` の client key で provision します。
 
-### Mail スコープの互換機能
+### Mail のスコープ（instance scope と旧 project scope）
 
-`health_check` は `capabilities.single_scope_v1` と現在の `scope_mode` を返します。
-既存環境では `scope_mode` は `project` です。対象の Mail ツールは schema 上
-`project_key`（`ensure_project` と `macro_start_session` は `human_key`）を省略できますが、
-project モードで省略または空を指定すると `MIGRATION_REQUIRED` を返します。
-従来の明示指定を引き続き使えます。この版の更新で DB は統合されません。
+ORRERY Mail は **instance scope**（新しい方式）を本線とします。新規 install では、installer が空の Mail DB を初期化する時点で単一の canonical project と `namespace_metadata.scope_mode=instance` を書き込み、最初から **instance scope** で始まります（切り替え作業は不要です）。
 
-今後の切替処理は単一の canonical project と `namespace_metadata.scope_mode=instance`
-を揃えてから公開します。旧 project の識別子一覧は `legacy_project_keys_json`、
-各識別子の旧 agent 名と永続 agent ID の組は `legacy_agent_ids_json` に記録します。
-instance モードの `ensure_project` は、インスタンス全体を指す公開キー
-`/__orrery_global__` を `human_key` として返します。旧 project のキーを明示した
-宛先は移行時の由来表で解決し、DB やアーカイブの内部キーは保持します。
-未知の宛先を含む送信は、連絡先の変更や配送を始める前に拒否されます。
+- **instance scope（新しい方式・新規 install の既定）**:
+  - 1 台のコンピューター（1 つの ORRERY Mail instance）で単一の共有名簿を扱います。`health_check` は `capabilities.single_scope_v1` と `scope_mode: "instance"` を返します。
+  - `ensure_project` はインスタンス全体を指す公開キー `/__orrery_global__` を `human_key` として返し、Mail ツールは `project_key`（`ensure_project` / `macro_start_session` は `human_key`）を省略できます。
+  - 切り替え済み DB では、旧 project の識別子一覧を `legacy_project_keys_json`、各識別子の旧 agent 名と永続 agent ID の組を `legacy_agent_ids_json` に記録し、旧キーを明示した宛先は由来表で解決します。切り替え後に登録した agent は由来表に無いためどの旧キーでも届きますが、由来表にある別の旧 project の agent にはそのキーから届きません。未知の宛先を含む送信は配送前に拒否されます。
+  - ファイル予約の保護範囲は `$AGENTSTACK_HOME/protected-roots.json`（下の `agentstack-protected-roots`）を編集フックが編集直前に読み、物理絶対パスで判定します。
+- **project scope（古い方式・既存環境で維持）**:
+  - 既存の **project scope** 環境（`install-state.json` がある、`--update-mail`、`connections/local.json` が `project`）は通常の installer / updater では変更せず、`scope_mode: "project"` のまま維持します。
+  - project scope で `project_key` / `human_key` を省略または空にすると `MIGRATION_REQUIRED` を返します。従来の明示指定と従来の保護フォルダ設定が引き続き適用されます。
+  - 既存の project scope 環境を instance scope へ切り替えるには `agentstack-cutover` を使います。
 
-### 保護フォルダ台帳の準備
+### 保護フォルダ台帳（`agentstack-protected-roots`）
 
-`agentstack-protected-roots list`、`add <dir>`、`remove <dir>`、
-`status --json [--check-path <file>]` でローカル台帳を確認・編集できます。
-`add` は実在するディレクトリの物理パスを記録し、`/` を拒否します。
-ホーム、インストール先、`/tmp` を追加すると実効パスと広い範囲の警告が出ます。
-変更先は `$AGENTSTACK_HOME/protected-roots.json` です。今回の版では台帳を
-予約フックから参照しないため、編集の保護設定には現在の起動・設定方法が適用されます。
+`agentstack-protected-roots list`、`add <dir>`、`remove <dir>`、`status --json [--check-path <file>]` でローカル台帳（`$AGENTSTACK_HOME/protected-roots.json`）を確認・編集できます。`add` は実在するディレクトリの物理パスを記録し、`/` を拒否します。ホーム、インストール先、`/tmp` を追加すると実効パスと広い範囲の警告が出ます。
 
-### 移行の事前検査
+**instance scope**（新しい方式）では通常ランタイムの予約フックがこの台帳を編集直前に参照します。**project scope**（古い方式・切替前）では従来の `AGENTSTACK_EXTRA_PROTECTED_ROOTS` と起動ディレクトリの保護設定が引き続き適用されます。
 
-`agentstack-scope-migrate plan [--json]` は、project → instance の切替が可能かを
-読むだけで調べます。Mail の管理形態、project の衝突、引き継ぐ保護、止める writer を
-出し、`ready` / `blocked` / `unknown` と終了コード 0 / 2 / 3 を返します。何も
-書き換えません。詳しくは [project → instance の事前検査](scope-migration-preflight.md)
-を参照してください。
+### project scope からの切り替えと事前検査
+
+既存の **project scope**（古い方式）から **instance scope**（新しい方式）へ切り替えるには、`agentstack-cutover`（`preflight` / `run --dry-run` / `run` / `rollback`）を使います。手順と中断時の復旧は [project scope から instance scope へ切り替える](instance-scope-cutover.md) を参照してください。低レベルの読み取り専用検査は `agentstack-scope-migrate plan [--json]` でも直接実行でき、Mail の管理形態、project の衝突、引き継ぐ保護、止める writer を確認して `ready` / `blocked` / `unknown`（終了コード 0 / 2 / 3）を返します（[事前検査と低レベル仕様](scope-migration-preflight.md)）。
 
 ## Install と lifecycle
 
@@ -150,10 +141,65 @@ health check、短命な operation lock を追加します。
 ~/.agentstack/bin/agentstack-mailctl restart
 ```
 
-controller は意図的に、自前の 2 段目の supervision layer を追加しません。
+クラッシュ後の再起動は、render された runner が担当します。
 command の異なる live な PID、owned PID file のない健全な endpoint、
 別の database を報告する endpoint は、止められたり再利用されたりせず、
 拒否されます。
+
+### 常駐サービスのログ
+
+管理下の service.env では `AGENTSTACK_MAIL_LOG_RICH_ENABLED` と
+`AGENTSTACK_MAIL_TOOLS_LOG_ENABLED` の既定値は `false` です。受信箱の応答内容は
+ツールログに記録しません。supervised-background の起動・再起動では、macOS の
+StartInterval による定期起動も含め、呼び出し元の環境変数、インストール済みの
+`env.sh`、render 済み `service.env` の順に優先します。
+
+直接 launchd が管理するサービスは `agentstack-mail-service foreground` を起動し、
+ジョブの `EnvironmentVariables`、`service.env`、既定値 `false` の順に優先します。
+`env.sh` は読み込まず、`mailctl restart` の呼び出し元環境変数も
+`launchctl kickstart` には渡りません。詳細ログを有効にするにはジョブの環境または
+render 済み service environment に値を設定します。これらは所有権を検証するため、
+封印済みの稼働中ファイルを直接編集せず、文書化された render と人が承認する
+切り替え手順を使ってください。
+
+supervised-background サービスの `agentstack-mail.log` は、使用中の 1 本と
+バックアップ 3 世代をそれぞれ 5 MiB に制限します。標準出力と標準エラーは改行が
+なくても、受信したバイト数に応じてローテーションします。
+`AGENTSTACK_MAIL_LOG_MAX_BYTES`（1,024〜67,108,864 バイト）と
+`AGENTSTACK_MAIL_LOG_BACKUPS`（1〜10 世代）で上限を変更できます。無効な値や
+範囲外の値には既定値を使います。起動時には上限を超えたログの末尾を残し、世代数を
+超えたバックアップを削除します。ログファイルのパーミッションは `0600` です。
+
+### 応答しなくなった管理下の Mail を自動復旧する
+
+`AGENTSTACK_MAIL_HEALTH_WATCHDOG=1` を設定してサービスを再起動すると、
+自動復旧が有効になります。既定値は `0` です。直接 launchd が起動する場合も、
+launchd や systemd のタイマーを含め `agentstack-mailctl` がバックグラウンドで
+起動する場合も、foreground supervisor が同じ監視を行います。
+バックグラウンド起動では、呼び出し元の環境変数、インストール済みの `env.sh`、
+render 済みの `service.env` の順に優先します。直接 launchd が起動する場合は、
+承認済みの render 手順を通じてジョブの環境または `service.env` に設定します。
+
+監視は loopback の `/health/liveness` で管理下の子プロセスの HTTP 応答を確認します。
+データベースへのアクセスや認証情報の送信は行いません。`localhost` では IPv4 と
+IPv6 に確認時間を配分します。現在の子プロセスから正常な
+応答があれば連続失敗回数をリセットします。再起動時は子プロセスグループに
+SIGTERM を送り、最大 10 秒待ってから、終了していなければ SIGKILL を送ります。
+
+| 設定 | 既定値 |
+| --- | --- |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_START_GRACE` | 子プロセス起動後 210 秒 |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_INTERVAL` | 確認間隔 10 秒 |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_TIMEOUT` | 1 回の確認につき 2 秒 |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_FAILURES` | 連続 3 回の失敗（最小 2 回） |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_COOLDOWN` | 自動再起動の間隔 60 秒 |
+| `AGENTSTACK_MAIL_HEALTH_WATCHDOG_MAX_RESTARTS` | 障害ごとに 3 回まで自動再起動 |
+
+失敗と復旧判断は `mail_health_watchdog` イベントとしてログに記録されます。
+再起動回数が上限に達した後も確認を続け、5 分間正常な応答が続けば自動復旧を再開します。
+回数がリセットされる前に再起動した子プロセスが終了した場合は、運用者が手動で
+サービスを再起動するまで待機します。OS が子プロセスの起動を拒否した場合は、
+同じ再起動回数の上限内で間隔を空けて再試行し、上限に達したら手動再起動を待ちます。
 
 ### reboot 後の再起動
 
@@ -342,6 +388,8 @@ archive を書く tool は、返る前に SQLite を確実に更新し、audit f
 queue が上限の100件に達すると、超過分をメモリに保持し、同じワーカーが
 投入順に処理します。非同期モードでは投入後に応答を返し、要求が Git の
 処理能力を上回る間はメモリ上の超過分が増えることがあります。
+終了処理がキューの受付を閉じた場合、非同期の書き込みは監査ファイルを残し、
+起動時の修復へ回すことをログに記録します。同期 mode では受付終了をエラーとして返します。
 `AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC=false` を設定すると旧来の同期的な
 挙動に戻せます。この kill switch は、deployment で queue や commit の
 失敗が観測された場合に備えて残してあります。
@@ -594,6 +642,6 @@ latencyの採取・集計は別の観測なので、この制約から成功や�
 rename・lock・signal/log/sourceのbyteは混ぜません。これは物理ディスクI/Oではありません。
 latencyしか採れなかったrunでJSON処理量の削減や支配要因を確定しないでください。
 
-前後はmode、source、Python/OS、fswatch、consumer、端末、通知設定、本文長、seedを固定し、
+前後はmode、source、Python/OS、signal の監視方式、consumer、端末、通知設定、本文長、seedを固定し、
 同時にtimerやlog/state/guardのcleanupを変えません。最後にoperatorが正規のcleanup/retireを確認します。
 この計測器自身は実identityや実サービスを作成・撤去しません。

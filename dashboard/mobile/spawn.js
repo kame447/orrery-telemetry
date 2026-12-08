@@ -22,8 +22,10 @@
   const computerMenu = $('spawn-computer-menu');
   const browserMenu = $('spawn-browser-menu');
   const egoReason = $('spawn-ego-reason');
+  const machineRow = $('spawn-machines');
   const computerLabels = {off:'Off', view:'View', control:'Control'};
-  const browserLabels = {off:'Off', temporary:'Temporary Chrome', personal:'My Chrome', ego:'ego lite'};
+  const browserLabels = {off:'Off', temporary:'Temporary Chrome', personal:'My Browser', ego:'ego lite'};
+  const personalBrowserNames = {chrome:'Google Chrome', brave:'Brave Browser', edge:'Microsoft Edge'};
   let computerMode = 'off';
   let browserMode = 'off';
   let browserAuth = '';
@@ -54,9 +56,10 @@
       browserMode = mode;
       browserChosen = true;
       if (mode === 'ego') {
-        if (!browserAuth && selectedModel()?.provider === 'opencode-go') browserAuth = 'public';
+        if (!browserAuth && selectedModel()?.provider === 'opencode-go' && egoAuthAvailable('public')) {
+          browserAuth = 'public';
+        }
         syncBrowser(chosenRoute());
-        paintEgoAuth();
         canReview();
         return;
       }
@@ -73,16 +76,24 @@
   if (egoAuth) browserMenu.append(egoAuth);
   for (const button of egoAuth?.querySelectorAll('[data-ego-auth]') || []) {
     button.onclick = () => {
+      if (!egoAuthAvailable(button.dataset.egoAuth)) return;
       browserAuth = button.dataset.egoAuth;
       paintEgoAuth();
       canReview();
     };
   }
+  function egoAuthAvailable(auth) {
+    const profiles = catalog?.browser_ego_profiles;
+    return Boolean(auth) && (!profiles || profiles[auth] === true);
+  }
   function paintEgoAuth() {
     if (!egoAuth) return;
+    if (!egoAuthAvailable(browserAuth)) browserAuth = '';
     egoAuth.hidden = browserMode !== 'ego';
     for (const button of egoAuth.querySelectorAll('[data-ego-auth]')) {
-      const selected = button.dataset.egoAuth === browserAuth;
+      const auth = button.dataset.egoAuth;
+      const selected = auth === browserAuth;
+      button.disabled = !egoAuthAvailable(auth);
       button.setAttribute('aria-pressed', String(selected));
       button.style.background = selected ? 'var(--control-active)' : '';
       button.style.boxShadow = selected ? 'inset 0 0 0 1px var(--amber)' : '';
@@ -90,6 +101,14 @@
       if (label) {
         if (button.dataset.label === undefined) button.dataset.label = label.textContent;
         label.textContent = button.dataset.label + (selected ? ' ✓' : '');
+      }
+      const hint = button.querySelector('small');
+      if (hint) {
+        if (hint.dataset.defaultText === undefined) hint.dataset.defaultText = hint.textContent;
+        hint.textContent = !button.disabled ? hint.dataset.defaultText
+          : auth === 'public' ? 'Set public profile in Settings'
+          : catalog.browser_ego_profiles.login_count > 1 ? 'Multiple profiles — use Desktop'
+          : 'Configure a login profile in Settings';
       }
     }
   }
@@ -126,12 +145,13 @@
   }
 
   const receiptKey = 'orrery-mobile-launch-receipt';
+  const receiptMachineKey = 'orrery-mobile-launch-machine';
   const providerIcons = new Map([['claude', 'anthropic'], ['codex', 'openai'], ['gemini', 'google'],
     ['opencode-go', 'opencode-go-dark'], ['deepseek', 'deepseek']]);
   const providerOrder = [...providerIcons.keys()];
   const failureReasons = new Map([
     ['unsupported_tools', 'Turn off optional tools or choose another harness.'],
-    ['browser_setup', 'Turn off Browser or set up Chrome on your computer.'],
+    ['browser_setup', 'Check Browser settings on your computer or turn off Browser.'],
     ['model_unavailable', 'Choose another model or harness.'],
     ['launch_directory', 'Choose another launch folder.'],
     ['workspace_not_allowed', 'This connection cannot launch in that folder. Choose an allowed workspace.'],
@@ -151,18 +171,114 @@
   let catalog, route, selection, receipt = '', submitting = false, timer = 0, catalogRequest;
   let folderBrowse, folderMatches, folderRequest, folderTimer, folderRetryAction;
   let folderRootsOpen = false;
+  let machines = [], machineSlug = '', launchMachine = '', lastResult = null;
 
   try {
     const saved = sessionStorage.getItem(receiptKey);
-    if (/^[a-f0-9]{32}$/.test(saved || '')) receipt = saved;
+    if (/^[a-f0-9]{32}$/.test(saved || '')) {
+      receipt = saved;
+      launchMachine = sessionStorage.getItem(receiptMachineKey) || '';
+    }
   } catch (_) {}
 
-  function saveReceipt(value) {
+  function saveReceipt(value, machine = machineSlug) {
     receipt = value;
+    launchMachine = value ? machine : '';
     try {
-      if (value) sessionStorage.setItem(receiptKey, value);
-      else sessionStorage.removeItem(receiptKey);
+      if (value) {
+        sessionStorage.setItem(receiptKey, value);
+        if (machine) sessionStorage.setItem(receiptMachineKey, machine);
+        else sessionStorage.removeItem(receiptMachineKey);
+      } else {
+        sessionStorage.removeItem(receiptKey);
+        sessionStorage.removeItem(receiptMachineKey);
+      }
     } catch (_) {}
+  }
+
+  function machinePrefix(slug) {
+    return slug ? '/view/peer-relay/' + encodeURIComponent(slug) + '/view/spawn' : '/view/spawn';
+  }
+
+  function machineEntry(slug) {
+    return slug ? machines.find(item => item.slug === slug) : machines.find(item => item.isLocal);
+  }
+
+  function machineName(slug) {
+    return machineEntry(slug)?.name || '';
+  }
+
+  // Machine colour carries the identity; shape glyphs are not shown here.
+  // A machine that declares a chosen emoji still shows that emoji.
+  function machineText(item) {
+    const badge = document.createElement('span');
+    badge.className = 'machine-badge';
+    if (item?.color) {
+      badge.style.setProperty('--machine-color', item.color);
+      badge.style.color = item.color;
+    }
+    const emoji = item?.emoji || (item?.glyph_id === 'emoji' ? item.glyph : '');
+    if (emoji) {
+      const mark = document.createElement('span');
+      mark.className = 'machine-badge-emoji';
+      mark.textContent = emoji;
+      badge.append(mark);
+    }
+    const name = document.createElement('span');
+    name.className = 'machine-badge-name';
+    name.textContent = item?.name || '';
+    badge.append(name);
+    return badge;
+  }
+
+  function readMachines() {
+    return fetch('/view/peer-snapshot', {credentials:'same-origin', cache:'no-store', referrerPolicy:'no-referrer'})
+      .then(response => response.ok ? response.json() : null)
+      .then(snapshot => {
+        const list = snapshot?.configured === true && Array.isArray(snapshot.machines) ? snapshot.machines : [];
+        machines = list.filter(item => item && typeof item.slug === 'string' && item.slug
+          && item.shareable !== false).map(item => ({
+            ...item, name:item.name || item.slug, isLocal:item.isLocal === true,
+            usable:item.connection?.state !== 'offline',
+            reason:item.connection?.label || '',
+          }));
+        paintMachines();
+      })
+      .catch(() => { machines = []; paintMachines(); });
+  }
+
+  function paintMachines() {
+    machineRow.hidden = machines.length < 2;
+    machineRow.replaceChildren(...machines.map(item => {
+      const slug = item.isLocal ? '' : item.slug;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'spawn-machine';
+      button.dataset.machineSlug = slug;
+      button.title = item.usable ? item.name : item.name + ' — ' + (item.reason || 'Unavailable');
+      button.setAttribute('role', 'radio');
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-checked', String(slug === machineSlug));
+      button.setAttribute('aria-disabled', String(!item.usable));
+      if (item.usable) button.onclick = () => chooseMachine(slug);
+      button.append(machineText(item));
+      return button;
+    }));
+    if (machineSlug && !machineEntry(machineSlug)) machineSlug = '';
+    if (!result.hidden && lastResult && !['launching', 'submitting'].includes(lastResult.state)) paintResult(lastResult);
+  }
+
+  function chooseMachine(slug) {
+    if (slug === machineSlug) return;
+    machineSlug = slug;
+    catalog = undefined;
+    modelIndex = -1;
+    selection = null;
+    folderChoices.clear();
+    folderBrowse = folderMatches = null;
+    closeFolderPicker();
+    paintMachines();
+    loadCatalog();
   }
 
   function show(view, message = '') {
@@ -204,16 +320,83 @@
 
   const selectedModel = () => catalog?.models[modelIndex];
   const providerFor = item => item.locality === 'local' ? 'local' : item.provider;
-  const modelLabel = item => item.model + (Number.isInteger(item.url_index) ? ' (URL ' + (item.url_index + 1) + ')' : '');
+  const modelLabel = item => (item.label || item.model) + (Number.isInteger(item.url_index) ? ' (URL ' + (item.url_index + 1) + ')' : '');
   const modelSource = item => providerFor(item) === 'local' && item.provider !== 'local' ? item.provider_label : '';
+
+  function modelGeneration(id) {
+    const gpt = id.match(/^gpt-(\d+(?:\.\d+)*)-([a-z][a-z0-9-]*)$/);
+    if (gpt) return ['gpt-' + gpt[2], gpt[1].split('.').map(Number)];
+    // Claude supports both ID layouts. A dated snapshot shares its generation.
+    const familyFirst = id.match(/^claude-([a-z][a-z0-9]*)-(\d+(?:[.-]\d+)*?)(?:-\d{8})?$/);
+    if (familyFirst) return ['claude-' + familyFirst[1], familyFirst[2].split(/[.-]/).map(Number)];
+    const versionFirst = id.match(/^claude-(\d+(?:[.-]\d+)*)-([a-z][a-z0-9]*)(?:-\d{8})?$/);
+    if (versionFirst) return ['claude-' + versionFirst[2], versionFirst[1].split(/[.-]/).map(Number)];
+    return [];
+  }
+
+  function compareGenerations(left, right) {
+    for (let i = 0; i < Math.max(left.length, right.length); i++) {
+      const difference = (left[i] ?? 0) - (right[i] ?? 0);
+      if (difference) return difference;
+    }
+    return 0;
+  }
+
+  function buildModelGroups() {
+    modelGroups.clear();
+    for (const [index, item] of catalog.models.entries()) {
+      const key = providerFor(item);
+      if (!modelGroups.has(key)) modelGroups.set(key, {
+        label:key === 'local' ? 'Local' : item.provider_label, entries:[], current:[], older:[],
+      });
+      const group = modelGroups.get(key);
+      if (key === 'local' || key === 'opencode-go') {
+        group.current.push(index);
+        continue;
+      }
+      const [family, version] = modelGeneration(item.model);
+      group.entries.push({index, family, version});
+    }
+    for (const group of modelGroups.values()) {
+      const newest = new Map();
+      for (const {family, version} of group.entries) {
+        if (family && (!newest.has(family) || compareGenerations(version, newest.get(family)) > 0)) {
+          newest.set(family, version);
+        }
+      }
+      for (const {index, family, version} of group.entries) {
+        const older = catalog.models[index].overflow === true
+          || (family && compareGenerations(version, newest.get(family)) < 0);
+        (older ? group.older : group.current).push(index);
+      }
+    }
+  }
+
+  function defaultModelFor(group) {
+    const choices = group.current.length ? group.current : group.older;
+    const preferred = choices.find(index => catalog.models[index].default);
+    if (preferred !== undefined) return preferred;
+    const family = group.entries.find(({index}) => catalog.models[index].default)?.family;
+    const replacement = family && group.entries.find(entry =>
+      entry.family === family && group.current.includes(entry.index));
+    return replacement?.index ?? choices[0];
+  }
 
   function renderModels() {
     const group = modelGroups.get(providerFor(selectedModel()));
     const query = modelSearch.value.trim().toLowerCase();
     const list = document.createDocumentFragment();
-    for (const index of group.indices) {
+    const overflow = !query && group.older.length ? document.createElement('details') : null;
+    if (overflow) {
+      overflow.className = 'spawn-model-overflow';
+      overflow.open = group.older.includes(modelIndex);
+      const summary = document.createElement('summary');
+      summary.textContent = `More models (${group.older.length})`;
+      overflow.append(summary);
+    }
+    for (const [position, index] of [...group.current, ...group.older].entries()) {
       const item = catalog.models[index], name = modelLabel(item), source = modelSource(item);
-      if (query && !`${name} ${source}`.toLowerCase().includes(query)) continue;
+      if (query && !`${name} ${item.model} ${source}`.toLowerCase().includes(query)) continue;
       const row = document.createElement('label');
       row.className = 'spawn-model-choice';
       row.title = source ? `${name} — ${source}` : name;
@@ -236,8 +419,10 @@
         detail.textContent = source;
         row.append(detail);
       }
-      list.append(row);
+      const target = overflow && position >= group.current.length ? overflow : list;
+      target.append(row);
     }
+    if (overflow) list.append(overflow);
     modelList.setAttribute('aria-label', group.label + ' models');
     modelEmpty.hidden = list.childElementCount !== 0;
     modelList.replaceChildren(list);
@@ -245,12 +430,6 @@
   }
 
   function renderProviders() {
-    modelGroups.clear();
-    for (const [index, item] of catalog.models.entries()) {
-      const key = providerFor(item);
-      if (!modelGroups.has(key)) modelGroups.set(key, {label:key === 'local' ? 'Local' : item.provider_label, indices:[]});
-      modelGroups.get(key).indices.push(index);
-    }
     const order = [...providerOrder.filter(key => modelGroups.has(key)),
       ...[...modelGroups.keys()].filter(key => key !== 'local' && !providerOrder.includes(key))];
     if (modelGroups.has('local')) order.push('local');
@@ -280,7 +459,7 @@
         if (key === providerFor(selectedModel())) return;
         providerTabs.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed', 'false');
         tab.setAttribute('aria-pressed', 'true');
-        modelIndex = group.indices.find(index => catalog.models[index].default) ?? group.indices[0];
+        modelIndex = defaultModelFor(group);
         modelSearch.value = '';
         renderModels();
         updateModel();
@@ -350,24 +529,36 @@
       ? next.browser_modes : null;
   }
 
-  function paintEgoReason() {
+  function paintEgoReason(next) {
     if (!egoReason) return;
-    const reason = catalog?.browser_ego_reason || '';
+    const profiles = catalog?.browser_ego_profiles;
+    const profilesMissing = browserModes(next)?.includes('ego') && profiles && !profiles.public && !profiles.login;
+    const reason = next?.browser_ego_reason ||
+      (profilesMissing ? 'Configure an ego lite profile in Settings.' : catalog?.browser_ego_reason || '');
     egoReason.hidden = !reason;
     egoReason.textContent = reason;
   }
 
+  function personalBrowserStatus(next) {
+    return next?.personal_browser ?? next?.personal_browser_status;
+  }
+
+  function browserLabel(mode, next) {
+    const name = personalBrowserNames[next?.personal_browser?.id];
+    return mode === 'personal' && name ? browserLabels.personal + ' · ' + name : browserLabels[mode];
+  }
+
   function personalBrowserNotice(next) {
-    const why = browserModes(next)?.includes('personal') && next.personal_browser_status?.reason;
-    return why ? 'My Chrome: ' + why : '';
+    const why = browserModes(next)?.includes('personal') && personalBrowserStatus(next)?.reason;
+    return why ? browserLabel('personal', next) + ': ' + why : '';
   }
 
   function syncBrowser(next, reset = false) {
-    paintEgoReason();
+    paintEgoReason(next);
     if (reset) { browserChosen = false; browserAuth = ''; }
     const modes = browserModes(next);
     if (modes) {
-      const status = next.personal_browser_status;
+      const status = personalBrowserStatus(next);
       const unavailable = status?.unavailable === true;
       if (!browserChosen) {
         browserMode = selectedModel()?.relayed ? 'off'
@@ -388,12 +579,13 @@
       const limited = next.computer_use_transport === 'orrery-screen' && !modes.includes('temporary')
         ? '. Install Google Chrome or Chromium and Node.js inside WSL to use Temporary Chrome.'
         : '. Other modes need a compatible Chrome setup.';
-      browser.title = extra || 'Browser: ' + browserLabels[browserMode]
+      browser.title = extra || 'Browser: ' + browserLabel(browserMode, next)
         + (modes.length < browserChoices.length ? limited : '');
       browser.setAttribute('aria-label', browser.title);
       for (const [mode, button] of browserChoices) {
         button.hidden = !modes.includes(mode);
         button.disabled = mode === 'personal' && unavailable;
+        if (mode === 'personal') button.textContent = browserLabel(mode, next);
         button.title = mode === 'personal' ? status?.reason || '' : '';
         button.setAttribute('aria-pressed', String(mode === browserMode));
       }
@@ -402,6 +594,8 @@
       return;
     }
     if ('browserMode' in browser.dataset) {
+      browserMode = 'off';
+      browserAuth = '';
       delete browser.dataset.browserMode;
       browser.setAttribute('role', 'switch');
       browser.setAttribute('aria-label', 'Browser');
@@ -446,8 +640,8 @@
     }
     reviewButton.disabled = !task.value.trim() || !next || next.launch_blocked || !chosenFolder()
       || (next.effort_required && !effort.value)
-      || (browserMode === 'personal' && next.personal_browser_status?.unavailable === true)
-      || (browserMode === 'ego' && !browserAuth);
+      || (browserMode === 'personal' && personalBrowserStatus(next)?.unavailable === true)
+      || (browserMode === 'ego' && !egoAuthAvailable(browserAuth));
   }
 
   function updateRoute() {
@@ -501,14 +695,20 @@
   }
 
   function paintResult(data) {
+    lastResult = data;
     const {state, name} = data;
     result.replaceChildren();
     if (state === 'ready') {
-      show('result', name + ' is ready.');
-      resultButton('Open Reading View', () => {
+      const remote = Boolean(launchMachine);
+      const onMachine = machineName(launchMachine);
+      show('result', name + ' is ready' + (onMachine ? ' on ' + onMachine : '') + '.');
+      const open = tab => {
+        const qualified = remote ? name + '@' + launchMachine : name;
         dismissResult();
-        window.OrreryMobileTerminal.open(name, window.OrreryMobileIdentity?.forName(name), 'conversation');
-      });
+        window.OrreryMobileTerminal.open(qualified, window.OrreryMobileIdentity?.forName(qualified), tab);
+      };
+      resultButton(remote ? 'Open conversation' : 'Open Reading View', () => open('conversation'));
+      if (remote) resultButton('Open terminal', () => open('terminal'));
       resultButton('Done', dismissResult);
     } else if (state === 'failed') {
       saveReceipt('');
@@ -539,7 +739,7 @@
     if (!receipt || !sheet.open) return;
     const id = receipt;
     try {
-      const state = await request('/view/spawn/status?receipt=' + id);
+      const state = await request(machinePrefix(launchMachine) + '/status?receipt=' + id);
       if (receipt === id && sheet.open) paintResult(state);
     } catch (_) {
       if (receipt === id && sheet.open) paintResult({state:'unknown'});
@@ -711,7 +911,7 @@
     folderRequest = controller;
     folderUse.disabled = true;
     try {
-      const data = await request('/view/spawn/' + (searching ? 'dir-search?' : 'dirs?') + params,
+      const data = await request(machinePrefix(machineSlug) + '/' + (searching ? 'dir-search?' : 'dirs?') + params,
         {signal:controller.signal});
       if (folderRequest !== controller) return;
       folderRequest = null;
@@ -790,17 +990,18 @@
     catalogRequest = controller;
     result.replaceChildren();
     show('result', 'Loading launch options…');
+    const targetMachine = machineSlug;
     try {
-      const next = await request('/view/spawn', {signal:controller.signal});
-      if (catalogRequest !== controller || !sheet.open) return;
+      const next = await request(machinePrefix(targetMachine), {signal:controller.signal});
+      if (catalogRequest !== controller || !sheet.open || targetMachine !== machineSlug) return;
       if (!next.models?.length || !next.directories?.length) {
         show('result', 'No available models or launch directories.');
         resultButton('Retry', loadCatalog);
         return;
       }
-      const previousModel = selectedModel();
-      const previousDir = chosenFolder()?.path;
-      catalog = next;
+      const previousModel = catalog ? selectedModel() : undefined;
+      const previousDir = catalog ? chosenFolder()?.path : undefined;
+      catalog = {...next, machine:targetMachine};
       paintEgoReason();
       folderChoices.clear();
       for (const [index, item] of catalog.directories.entries()) folderChoices.set(index, {...item, index});
@@ -809,8 +1010,9 @@
       const restoreModel = catalog.models.findIndex(item => item.provider === previousModel?.provider
         && item.model === previousModel.model && item.url_index === previousModel.url_index);
       const restoreDir = previousDir && [...folderChoices.values()].find(item => item.path === previousDir);
-      const defaultModel = catalog.models.findIndex(item => item.default);
-      modelIndex = restoreModel >= 0 ? restoreModel : Math.max(0, defaultModel);
+      buildModelGroups();
+      const defaultProvider = providerFor(catalog.models.find(item => item.default) ?? catalog.models[0]);
+      modelIndex = restoreModel >= 0 ? restoreModel : defaultModelFor(modelGroups.get(defaultProvider));
       if (restoreDir) directory.value = String(restoreDir.index);
       renderProviders();
       paintFolderSelection();
@@ -843,6 +1045,17 @@
     chip.setAttribute('aria-label', label + ': ' + value);
     chip.title = label + ': ' + value;
     chip.append(spawnIcon(icon), document.createTextNode(value));
+    return chip;
+  }
+
+  function machineSummary() {
+    const item = machineEntry(machineSlug);
+    const name = item?.name || 'This machine';
+    const chip = document.createElement('div');
+    chip.className = 'spawn-value spawn-summary-machine';
+    chip.title = 'Machine: ' + name;
+    chip.setAttribute('aria-label', chip.title);
+    chip.append(machineText(item || {name, isLocal:true}));
     return chip;
   }
 
@@ -881,12 +1094,13 @@
       summaryValue('Model and harness', 'launch-model', name + ' with ' + route.label),
       directorySummary(selectedDirectory),
     ];
+    if (machines.length > 1) labels.unshift(machineSummary());
     if (route.efforts.length) labels.push(summaryValue('Effort', 'working', effortLabel(selection.effort || route.default_effort)));
     if (selection.role) labels.push(summaryValue('Role', 'agents', selection.role));
     if (!tools.hidden) {
       if (!computerTool.hidden) labels.push(summaryValue('Computer use', 'launch-computer',
         screens ? computerLabels[selection.computer] || 'Unavailable' : selection.computer ? 'On' : 'Off'));
-      if (selection.browser_mode) labels.push(summaryValue('Browser', 'launch-browser', browserLabels[selection.browser_mode]));
+      if (selection.browser_mode) labels.push(summaryValue('Browser', 'launch-browser', browserLabel(selection.browser_mode, route)));
       else if (!modes && canUseBrowser) labels.push(summaryValue('Browser', 'launch-browser', selection.browser ? 'On' : 'Off'));
     }
     $('spawn-summary').replaceChildren(...labels);
@@ -898,12 +1112,13 @@
   async function launch() {
     if (!selection || submitting || receipt) return;
     submitting = true;
+    const targetMachine = machineSlug;
     const id = [...crypto.getRandomValues(new Uint8Array(16))].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    saveReceipt(id);
+    saveReceipt(id, targetMachine);
     paintResult({state:'submitting'});
     let state;
     try {
-      state = await request('/view/spawn', {
+      state = await request(machinePrefix(targetMachine), {
         method:'POST', headers:{'Content-Type':'application/json'},
         body:JSON.stringify({...selection, receipt:id,
           ...(catalog.folder_picker ? {remember_directory:true} : {}),
@@ -928,6 +1143,7 @@
     if (!enabled()) return;
     sheet.showModal();
     resizeLaunch();
+    if (!machines.length) readMachines();
     if (receipt) checkReceipt();
     else loadCatalog();
   };
@@ -986,10 +1202,8 @@
 
   modelChip.onclick = () => {
     dismissToolHelp();
-    if (modelSearch.value) {
-      modelSearch.value = '';
-      renderModels();
-    }
+    modelSearch.value = '';
+    renderModels();
     settings.showModal();
     modelChip.setAttribute('aria-expanded', 'true');
     const anchor = positionModelSheet();

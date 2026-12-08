@@ -616,14 +616,18 @@ def _git(git: str, *args: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def _install_home(hooks_dir):
+    return os.path.abspath(os.path.expanduser(
+        os.environ.get("AGENTSTACK_HOME") or os.path.dirname(hooks_dir)
+    ))
+
+
 def _runtime_requirements(base: Any) -> tuple[dict, str]:
     hooks_dir = os.path.abspath(os.path.expanduser(base.HOOKS_DIR))
     adapter = os.path.join(hooks_dir, _ADAPTER_NAME)
     if not _executable(adapter):
         return {}, f"spawn adapter missing for provider gemini: {adapter}"
-    home = os.path.abspath(os.path.expanduser(
-        os.environ.get("AGENTSTACK_HOME") or os.path.dirname(hooks_dir)
-    ))
+    home = _install_home(hooks_dir)
     for name in _HELPER_NAMES:
         helper = os.path.join(home, "bin", name)
         if not _executable(helper):
@@ -670,7 +674,9 @@ def _preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
             return {}, boundary
     if not base._project_key():
         return {}, "AGENTSTACK_PROJECT_KEY or AGENTSTACK_VAULT is not configured"
-    if not (request["standalone"] or request["dry_run"]) and not base._runtime_agent_token(request["parent"]):
+    parent = request["parent"]
+    if (not (request["standalone"] or request["dry_run"] or base.agent_card.peer_parent_address(parent))
+            and not base._runtime_agent_token(parent)):
         return {}, f"parent registration token unavailable for '{request['parent']}'"
     return context, ""
 
@@ -801,7 +807,8 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
         shared_workspace = not request["standalone"] and not request["worktree"]
         if shared_workspace and not standalone_supported:
             return {"ok": False, "error": "Antigravity without a worktree requires macOS or Linux"}
-        tools_args, tools_error = base._spawn_tools_args(payload, PROVIDER_ID, False, "")
+        install_home = _install_home(os.path.abspath(os.path.expanduser(base.HOOKS_DIR)))
+        tools_args, tools_error = base._spawn_tools_args(payload, PROVIDER_ID, False, "", install_home=install_home)
         if tools_error:
             return {"ok": False, "error": tools_error}
         requested_model = str(payload.get("model") or "").strip()
@@ -863,7 +870,7 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
                 tools.agy_validate_selection(selection, cwd=cwd)
                 mode = selection["tools"].get("browser_mode")
                 if mode in ("temporary", "personal"):
-                    tools._browser_mcp(mode)
+                    tools.browser_mcp_for_tools(selection["tools"])
             except (OSError, tools.ToolsError) as exc:
                 return {"ok": False, "error": str(exc)}
 

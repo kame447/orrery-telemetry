@@ -24,19 +24,63 @@ runtime を改変・迂回すること、harness をただのモデルの中継�
 ## 同梱する skill
 
 installer は同梱の `delegate` と `log` を `~/.agentstack/skills` から
-`~/.gemini/config/skills/<name>` へ symlink します。置き場所は
-`AGENTSTACK_GEMINI_SKILLS_DIR` で変更できます。既に同名の skill があれば
-触りません。uninstall は `~/.agentstack/skills/<name>` を指す link を外し、
-別の場所を指す同名の skill・directory・file は残します。
-Antigravity は `SKILL.md` の `name` と `description` を読み、skill を slash
-command としても表示します。
+Antigravity の標準ディレクトリ `~/.gemini/config/skills/<name>` へ symlink
+します。CLI の `/skills` で読み込まれたパスを確認できます。Antigravity は
+`SKILL.md` の `name` と `description` を読み、slash command も提供します。
+
+symlink の配置先は `AGENTSTACK_GEMINI_SKILLS_DIR` で変更できます。標準の
+探索先以外に置く場合は、配置先を Antigravity の探索用 manifest に追加します。
+[Antigravity の探索ルール](https://antigravity.google/docs/customization-discovery?tab=cli)を参照してください。
+
+個人用 `skills.json` の項目や `inherits` で読み込む manifest から、同名の
+`delegate` や `log` が追加される場合があります。Google はスコープ間の優先順を
+定めています。同じ個人スコープ内の探索元どうしの優先順は未規定です。
+`/skills` で該当スキルを開いてパスを確認します。意図しない重複がある場合は、該当する
+manifest 項目を `include_only` や `exclude` で絞るか、スキル名を変更します。
+`/skills reload` で一覧を更新し、パスを再確認してください。
+
+installer は既存の同名ファイルやディレクトリを保持します。uninstall は記録と
+同一の同梱 skill への symlink を削除します。再インストール前の配置先も対象です。
+旧形式の manifest にある、リンクの同一性を確認できない項目は保持します。
 
 CLI の既定値を `AGENTSTACK_GEMINI_MODEL` / `AGENTSTACK_GEMINI_EFFORT` で明示すると、core installer が env.sh に保存し、再インストールでも引き継ぎます。
 共有の effort に保存できるのは `low`、`medium`、`high` です。従来の `xhigh` が保存されている場合は、有効な値を指定するか、installer を `AGENTSTACK_GEMINI_EFFORT=` 付きで再実行してこの設定だけをクリアできます。空欄なら通常の CLI は既定の `high` を使います。`--reset-settings` は保存済みの既定値をまとめて初期化します。
 起動コマンドで指定した有効な値は保存値より優先します。対応モデルで事前登録済み adapter に明示的に渡す `xhigh` は利用できます。
 
+## 稼働中のターンへの入力証明
+
+管理ランチャーで `agy` 1.5.21 または 1.5.22 を起動・再開し、標準のプロンプトエディタとキー割り当てを使用している場合は、実行中のターンに追加入力できます。ランチャーは `~/.gemini/antigravity-cli/settings.json` の `queuedMessages` をセッション設定として渡します。省略時は `queue` を使います。ホストはフォアグラウンドのエディタと入力欄の表示を確認し、`queue` では `Alt+M`、`send-immediately` では `Enter` を送ります。[Antigravity CLI の設定とキー割り当て](https://antigravity.google/docs/settings)
+
+ステータスラインの直近 5 秒未満の観測で、ターンの実行中に未送信の入力やツール承認待ちがないことを確認できる間、ランチャーはペイン固有の `@orrery-agy-steer-state` を更新します。形式は `v1:<editor-pid>:<queue|send-immediately>:defaults:0:<expiry-unix-ms>` で、観測の有効期限までに失効します。ステータスラインの更新が途切れた場合、条件を満たす次の観測が届くまで追加入力は利用できません。`keybindings.json` がある場合、Vim 編集モードの場合、設定が読み取れない場合や曖昧な場合は発行を控えます。同じ実効設定の書き戻し後も利用できます。実効配送モードやプロンプトエディタが変わると次回の確認時に証明を取り消し、再度利用するには管理ランチャーでの起動または再開が必要です。終了時にも証明を削除します。[Antigravity CLI のステータスライン](https://antigravity.google/docs/cli/statusline)
+
+ホストは送信直前にペイン固有のオプションを確認するため、tmux 3.8 以降が必要です。[tmux 3.8 の変更点](https://github.com/tmux/tmux/blob/3.8/CHANGES)
+
+<a id="dashboard-new-agent"></a>
+## Dashboard の親なし起動で使う権限
+
+Dashboard から親なしで起動する Antigravity は、既定で
+`~/.gemini/antigravity-cli/settings.json` のモードと端末サンドボックス設定を
+引き継ぎます。`enableTerminalSandbox` が未設定なら Antigravity の既定値が
+使われます。ORRERY が追加で許可するのは、管理対象の ORRERY Mail・画面・
+ブラウザーのツールだけです。ユーザーの `allow`・`deny`・`ask` は保持されます。
+
+`scripts/install.sh --gemini-standalone-sandbox MODE` で Dashboard の親なし起動と
+再開に使う端末サンドボックスを設定できます。
+
+- `on` は `auto` モードで端末サンドボックスを有効にします。
+- `off` は `accept-edits` モードで端末サンドボックスを無効にし、`command(*)` を追加で許可します。`AGENTSTACK_CHILD_SANDBOX=on` はこの指定より優先します。
+- `inherit` は上書きをクリアし、Antigravity 自身の設定を使います。初回インストール時の既定値です。
+
+installer はオプション、実行時の `AGENTSTACK_GEMINI_STANDALONE_SANDBOX`、既存の
+`env.sh`、既定値の順に参照します。`AGENTSTACK_GEMINI_STANDALONE_SANDBOX=` で
+この設定だけをクリアできます。`--reset-settings` は保存済みの設定をまとめて初期化します。
+設定はインストール先の `env.sh` と Dashboard のサービス環境に保存され、再インストール、
+更新、`agentctl.sh restart` で引き継がれます。
+起動と再開の両方で、Dashboard プロセスの環境変数が優先され、空または
+未設定の場合はインストール先の `env.sh` の `export` 設定を参照します。
+
 このページは ORRERY の文書に移りました。[ORRERY でこのガイドを読む](https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md)。
 
 <a id="prerequisites"></a><a id="gemini-を使うための設定"></a><a id="usage-left-に利用枠を表示"></a><a id="top-level-launcher"></a>
-<a id="reader"></a><a id="delegated-child"></a><a id="dashboard-new-agent"></a><a id="dashboard-controls"></a>
+<a id="reader"></a><a id="delegated-child"></a><a id="dashboard-controls"></a>
 <a id="headless-permission-caveat"></a><a id="credential-boundary"></a><a id="design-boundary"></a><a id="measured-macos-e2e"></a>

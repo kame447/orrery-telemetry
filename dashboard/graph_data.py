@@ -1,6 +1,4 @@
 import json
-import functools
-import importlib.util
 import hashlib
 import math
 import secrets
@@ -10,9 +8,6 @@ from contextlib import contextmanager
 import os
 import shutil
 import sqlite3
-import stat
-import re
-from pathlib import Path
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -93,6 +88,7 @@ def _default_mail_db() -> str:
 
 
 DB_PATH = _env_path("AGENTSTACK_MAIL_DB") or _default_mail_db()
+RUNTIME_DIR = _env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")
 # ORRERY Mail project human_key。未設定なら PROJECT_ID fallback で degrade する。
 PROJECT_HUMAN_KEY = (
     os.environ.get("AGENTSTACK_PROJECT_KEY", "").strip()
@@ -104,28 +100,26 @@ PROJECT_ID = 1  # フォールバック既定（projects に human_key 不一致
 ACT_WINDOW_SEC = 6 * 3600
 
 
-_LIVE_PARENT_CACHE: dict[str, object] = {"ts": 0.0, "value": None, "generations": None}
-_PARENT_CACHE_LOCK = threading.Lock()
-_PARENT_CACHE_EPOCH = 0
+_LIVE_PARENT_CACHE: dict[str, object] = {"ts": 0.0, "value": None}
 _LIVE_PARENT_TTL = 10.0
+_LIVE_PARENT_LOCK = threading.Lock()
 # PARENT_AGENT is read once per session generation (name, id, creation time, server pid)
 # rather than on every refresh, and asked again after this long, whether it was
 # found or not: a variable set just after the session appeared, or set again
 # later, is picked up. Any POST drops the memo too (forget_parents).
 _PARENT_MISS_TTL = 60.0
-_PARENT_BY_SESSION: dict[str, tuple[tuple[str, ...], str, str, float]] = {}
+_PARENT_BY_SESSION: dict[str, tuple[tuple[str, ...], str, float]] = {}
 
 
 def forget_parents() -> None:
-    global _PARENT_CACHE_EPOCH
-    with _PARENT_CACHE_LOCK:
-        _PARENT_CACHE_EPOCH += 1
-        _PARENT_BY_SESSION.clear()
-        _LIVE_PARENT_CACHE.update(ts=0.0, value=None, generations=None)
+    global _LIVE_PARENT_CACHE, _PARENT_BY_SESSION
+    with _LIVE_PARENT_LOCK:
+        _LIVE_PARENT_CACHE = {"ts": 0.0, "value": None}
+        _PARENT_BY_SESSION = {}
 
 
-def _live_parents(project_key: str) -> dict[str, str]:
-    """Child -> parent from live tmux sessions bound to the resolved project.
+def _live_parents() -> dict[str, str]:
+    """child session name -> parent agent name, read from live tmux sessions.
 
     The message-derived lineage below infers a parent from the child's oldest
     high-importance inbound message, which was the delegation mail. Spawning
@@ -136,25 +130,27 @@ def _live_parents(project_key: str) -> dict[str, str]:
     directly and is available the moment the session exists.
 
     Reading it costs one tmux call per session -- 238ms of a 326ms graph build
-    on a machine with 42 of them -- so the answer is cached briefly. Every
-    lookup still lists session generations: a replaced server or session must
-    not inherit a cached edge. Environment changes within a single generation
-    are picked up on the existing per-session memo expiry or invalidation.
+    on a machine with 42 of them -- so the answer is cached briefly. Lineage
+    only changes when something is spawned, and the node itself appears without
+    waiting for this.
     """
+    with _LIVE_PARENT_LOCK:
+        cache, by_session = _LIVE_PARENT_CACHE, _PARENT_BY_SESSION
     now = time.monotonic()
-    with _PARENT_CACHE_LOCK:
-        epoch = _PARENT_CACHE_EPOCH
+    cached = cache["value"]
+    if cached is not None and now - float(cache["ts"]) < _LIVE_PARENT_TTL:
+        return dict(cached)  # type: ignore[arg-type]
     tmux = shutil.which("tmux")
     if not tmux:
+        cache.update(ts=now, value={})
         return {}
-    listing_args = [tmux, "list-sessions", "-F",
-                    "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}"]
     try:
         listing = subprocess.run(
-            listing_args,
+            [tmux, "list-sessions", "-F",
+             "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}"],
             capture_output=True, text=True, timeout=5,
         )
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+    except (OSError, subprocess.SubprocessError):
         return {}
     if listing.returncode != 0:
         # No server, or one that was briefly unreachable -- the exit code does
@@ -163,236 +159,43 @@ def _live_parents(project_key: str) -> dict[str, str]:
         # one `list-sessions`; the expensive part is the per-session lookup
         # below, which this path never reaches.
         return {}
-    # The cheap listing is required even during the aggregate cache TTL.
-    # Never reuse a cached result for an incomplete (old/demo) listing.
-    rows = [line.rsplit("\t", 3) for line in listing.stdout.splitlines() if line.strip()]
-    def valid_generation(fields):
-        return (len(fields) == 4 and fields[0].strip()
-                and re.fullmatch(r"\$[0-9]+", fields[1])
-                and re.fullmatch(r"[0-9]+", fields[2])
-                and re.fullmatch(r"[0-9]+", fields[3])
-                and any(d != "0" for d in fields[3]))
-
-    generations = {fields[0].strip(): tuple(fields[1:]) for fields in rows
-                   if valid_generation(fields)}
-    complete = len(generations) == len(rows)
-    with _PARENT_CACHE_LOCK:
-        if epoch != _PARENT_CACHE_EPOCH:
-            return {}
-        cache = _LIVE_PARENT_CACHE
-        cached = cache["value"]
-        if (complete and cached is not None and cache.get("generations") == generations
-                and now - float(cache["ts"]) < _LIVE_PARENT_TTL):
-            return {child: parent for child, (parent, scope) in cached.items()
-                    if scope == project_key} if project_key else {}
-        memo = _PARENT_BY_SESSION.copy()
-    # Accumulate observations locally. A POST can invalidate while tmux is
-    # running; never publish any pre-invalidation observations afterwards.
-    pending_memo = {}
-    invalid_generations = set()
-    parents: dict[str, tuple[str, str]] = {}
+    parents: dict[str, str] = {}
     seen: set[str] = set()
-    observed_generations: dict[str, tuple[str, ...]] = {}
-    queried_generation = False
-    read_failed = False
-    for fields in rows:
+    for line in listing.stdout.split("\n"):
         # name, id, creation time, server pid. The pid tells apart a session of
         # a restarted tmux server that got the same id in the same second.
+        fields = line.rsplit("\t", 3)
         session = fields[0].strip()
-        generation = tuple(fields[1:]) if valid_generation(fields) else None
+        generation = tuple(fields[1:]) if len(fields) == 4 else None
         if not session:
             continue
         seen.add(session)
-        # Partial rows cannot be cached, but retain the available fields for
-        # the post-read check when targeting a session ID.
-        row_identity = tuple(fields[1:]) if len(fields) == 4 else None
-        if row_identity is not None:
-            observed_generations[session] = row_identity
-        if generation is None:
-            invalid_generations.add(session)
-        known = memo.get(session)
+        known = by_session.get(session)
         if (generation is not None and known is not None and known[0] == generation
-                and now - known[3] < _PARENT_MISS_TTL):
-            if known[1] and known[2]:
-                parents[session] = (known[1], known[2])
+                and now - known[2] < _PARENT_MISS_TTL):
+            if known[1]:
+                parents[session] = known[1]
             continue
-        # Read only the two named values in one tmux command queue, using the
-        # session ID where available rather than a potentially reused name.
-        target = (fields[1] if len(fields) == 4 and re.fullmatch(r"\$[0-9]+", fields[1])
-                  else "=" + session)
-        queried_generation |= row_identity is not None
         try:
             shown = subprocess.run(
-                [tmux, "show-environment", "-t", target, "PARENT_AGENT", ";",
-                 "show-environment", "-t", target, "AGENTSTACK_PROJECT_KEY"],
+                [tmux, "show-environment", "-t", session, "PARENT_AGENT"],
                 capture_output=True, text=True, timeout=5,
             )
-        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
-            # An unavailable or undecodable read is not a negative observation.
-            # Retry next poll instead of caching a missing edge.
-            read_failed = True
-            invalid_generations.add(session)
+        except (OSError, subprocess.SubprocessError):
             continue
-        parent = scope = ""
-        if shown.returncode == 0:
-            lines = shown.stdout.splitlines()
-            if (len(lines) == 2 and lines[0].startswith("PARENT_AGENT=")
-                    and lines[1].startswith("AGENTSTACK_PROJECT_KEY=")):
-                parent = lines[0].split("=", 1)[1].strip()
-                scope = lines[1].split("=", 1)[1]
-        if parent and scope:
-            parents[session] = (parent, scope)
+        parent = ""
+        if shown.returncode == 0:      # otherwise unset for this session
+            value = shown.stdout.strip()
+            # "-PARENT_AGENT" marks the variable as removed; only NAME=VALUE counts.
+            if value.startswith("PARENT_AGENT="):
+                parent = value.split("=", 1)[1].strip()
+        if parent:
+            parents[session] = parent
         if generation is not None and (shown.returncode == 0 or shown.returncode == 1):
-            pending_memo[session] = (generation, parent, scope, now)
-    # A new tmux server can reuse a session ID between list-sessions and the
-    # environment lookup. Recheck the whole generation before adopting a new
-    # observation; never associate the replacement server's metadata with the
-    # old name. A failed recheck is not evidence of an empty server.
-    stable = not read_failed
-    if queried_generation:
-        current: dict[str, tuple[str, ...]] = {}
-        try:
-            verified = subprocess.run(listing_args, capture_output=True, text=True, timeout=5)
-            if verified.returncode == 0:
-                for line in verified.stdout.splitlines():
-                    fields = line.rsplit("\t", 3)
-                    if len(fields) == 4:
-                        current[fields[0].strip()] = tuple(fields[1:])
-        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
-            pass
-        for session, generation in observed_generations.items():
-            if current.get(session) != generation:
-                parents.pop(session, None)
-                invalid_generations.add(session)
-                stable = False
-    with _PARENT_CACHE_LOCK:
-        if epoch != _PARENT_CACHE_EPOCH:
-            return {}
-        _PARENT_BY_SESSION.update(pending_memo)
-        for gone in (set(_PARENT_BY_SESSION) - seen) | invalid_generations:
-            _PARENT_BY_SESSION.pop(gone, None)
-        if stable and complete:
-            _LIVE_PARENT_CACHE.update(ts=now, value=dict(parents), generations=generations)
-        else:
-            _LIVE_PARENT_CACHE.update(ts=0.0, value=None, generations=None)
-    return {child: parent for child, (parent, scope) in parents.items()
-            if scope == project_key} if project_key else {}
-
-
-# Child filenames follow child_resume.SAFE_NAME; parent names follow the proxy rule.
-_LINEAGE_CHILD_NAME = re.compile(r"[A-Za-z0-9_.-]+")
-_LINEAGE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,127}")
-_LINEAGE_PROVIDERS = {
-    "claude": "claude", "claude-code": "claude",
-    "codex": "codex", "codex-cli": "codex", "dsh": "dsh", "hermes": "hermes",
-}
-
-
-def _lineage_private_json(path: Path) -> dict:
-    """Read bounded, owner-private JSON without following the file's symlink."""
-    try:
-        if path.is_symlink():
-            return {}
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                             | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(descriptor, "rb") as source:
-            info = os.fstat(source.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > 65536):
-                return {}
-            raw = source.read(65537)
-        if len(raw) > 65536:
-            return {}
-        state = json.loads(raw)
-    except (OSError, ValueError, RecursionError):
-        return {}
-    return state if isinstance(state, dict) else {}
-
-
-def _lineage_state(directory: Path, name: str) -> dict:
-    if directory.is_symlink() or any(
-        (directory / filename).exists() or (directory / filename).is_symlink()
-        for filename in (f".{name}.registration-pending.json", f".{name}.legacy-migration.json")
-    ):
-        return {}
-    return _lineage_private_json(directory / f"{name}.json")
-
-
-@functools.lru_cache(maxsize=1)
-def _lineage_native_connections():
-    path = Path(__file__).resolve().parents[1] / "hooks" / "native_connections.py"
-    spec = importlib.util.spec_from_file_location("agentstack_graph_native_connections", path)
-    if spec is None or spec.loader is None:
-        raise ValueError("Native connection validator is unavailable")
-    module = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(module)
-    except Exception as exc:
-        raise ValueError("Native connection validator is unavailable") from exc
-    return module
-
-
-def _native_recorded_standalone(directory: Path, state: dict) -> bool:
-    """Verify selected launch identity without requiring a resumable session."""
-    if state.get("harness") != state.get("program"):
-        return False
-    raw_directory = state.get("harness_state_dir")
-    if not isinstance(raw_directory, str):
-        return False
-    try:
-        runtime = directory.parent.resolve()
-        owned = runtime / "child-agents" / (state["agent_name"] + ".harness")
-        selected = Path(raw_directory)
-        if (not selected.is_absolute() or selected.is_symlink() or owned.is_symlink()
-                or not selected.is_dir() or not owned.is_dir()
-                or (selected != owned and selected.parent != owned)):
-            return False
-        kind_args = {"kind": state["harness_backend_kind"]} if "harness_backend_kind" in state else {}
-        kind = _lineage_native_connections().connection_kind(state.get("harness_backend"), **kind_args)
-        launch = _lineage_private_json(selected / "input.json")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError):
-        return False
-    return (launch.get("agent_name") == state["agent_name"]
-            and launch.get("program") == state["program"]
-            and launch.get("project_key") == state["project_key"]
-            and launch.get("backend_id") == state["harness_backend"]
-            and launch.get("backend_kind", kind) == kind
-            and launch.get("runtime_dir") == str(runtime)
-            and launch.get("state_dir") == str(selected)
-            and "parent_agent" in launch and launch["parent_agent"] is None)
-
-
-def _recorded_parents(registrations: list[dict], project_key: str) -> dict[str, str]:
-    """Recover explicit launch lineage after resume loses its tmux environment."""
-    directory = Path(_env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")) / "child-agents"
-    parents = {}
-    for registration in registrations:
-        name = registration["name"]
-        provider = _LINEAGE_PROVIDERS.get(registration["program"])
-        if not isinstance(name, str) or not _LINEAGE_CHILD_NAME.fullmatch(name) or not provider:
-            continue
-        state = _lineage_state(directory, name)
-        if (type(state.get("schema_version")) is not int or state["schema_version"] != 1
-                or type(state.get("agent_id")) is not int
-                or state["agent_id"] <= 0 or state["agent_id"] != registration["id"]
-                or state.get("agent_name") != name or state.get("project_key") != project_key
-                or state.get("provider") != provider
-                or not isinstance(state.get("program"), str)
-                or _LINEAGE_PROVIDERS.get(state["program"]) != provider
-                or state.get("launch_origin") not in ("child", "standalone")
-                or state.get("tools_change_generation")):
-            continue
-        if (state.get("launch_origin") == "standalone"
-                or provider == "codex" and state.get("codex_standalone") is True):
-            parents[name] = ""
-            continue
-        if state.get("launch_origin") != "child":
-            continue
-        parent = state.get("parent_agent")
-        if isinstance(parent, str) and parent != name and _LINEAGE_NAME.fullmatch(parent):
-            parents[name] = parent
-        elif parent is None and provider in ("dsh", "hermes") and _native_recorded_standalone(directory, state):
-            parents[name] = ""
+            by_session[session] = (generation, parent, now)
+    for gone in set(by_session) - seen:
+        by_session.pop(gone, None)  # a POST may have cleared it meanwhile
+    cache.update(ts=now, value=dict(parents))
     return parents
 
 
@@ -473,6 +276,31 @@ def _has_column(con: sqlite3.Connection, table: str, column: str) -> bool:
     return any(row[1] == column for row in con.execute(f"PRAGMA table_info({table})"))
 
 
+def _local_agent_filter(con: sqlite3.Connection, alias: str = "") -> str:
+    """SQL predicate excluding peer-mail shadow rows from local graph/mail reads."""
+    prefix = f"{alias}." if alias else ""
+    clause = f"instr({prefix}name, '@') = 0"
+    if _has_column(con, "agents", "program"):
+        clause += f" AND COALESCE({prefix}program, '') != 'peer-mail'"
+    return clause
+
+
+def _mobile_party_filter(con: sqlite3.Connection, alias: str, allowed) -> tuple[str, list]:
+    """Local-party predicate; an explicitly paired peer name is let through."""
+    prefix = f"{alias}."
+    clause = _local_agent_filter(con, alias)
+    values = list(allowed)
+    if values:
+        clause = (f"({clause} OR lower({prefix}name) IN "
+                  f"({','.join('lower(?)' for _ in values)}))")
+    return clause, values
+
+
+def _mobile_match(column: str, value: str) -> str:
+    """Shadow names match case-insensitively; local names keep exact matching."""
+    return f"lower({column})=lower(?)" if "@" in value else f"{column}=?"
+
+
 def _resolve_project_id(con) -> int:
     """明示keyを解決し、未指定の場合だけ既定projectを使う。"""
     verified_id = getattr(con, "mail_project_id", None)
@@ -508,15 +336,16 @@ def mobile_mail_metadata(
     checked = int(time.time() if now is None else now)
     lower = checked - windows[window] if windows[window] is not None else None
     epoch = _sql_epoch('m.created_ts')
+    local_filter = f"{_local_agent_filter(con, 'sa')} AND {_local_agent_filter(con, 'ra')}"
     cte = f'''WITH delivery AS (
         SELECT m.id AS message_id, mr.agent_id AS recipient_id,
                sa.name AS source, ra.name AS target, mr.kind AS kind,
                {epoch} AS event_at
         FROM messages m
-        JOIN message_recipients mr ON mr.message_id=m.id
-        JOIN agents sa ON sa.id=m.sender_id AND sa.project_id=m.project_id
-        JOIN agents ra ON ra.id=mr.agent_id AND ra.project_id=m.project_id
-        WHERE m.project_id=? AND mr.kind IN ('to','cc')
+        CROSS JOIN message_recipients mr ON mr.message_id=m.id
+        CROSS JOIN agents sa ON sa.id=m.sender_id AND sa.project_id=m.project_id
+        CROSS JOIN agents ra ON ra.id=mr.agent_id AND ra.project_id=m.project_id
+        WHERE m.project_id=? AND mr.kind IN ('to','cc') AND {local_filter}
     ) '''
     bounds = 'event_at IS NOT NULL AND event_at<=?'
     args = [project_id, checked]
@@ -609,22 +438,32 @@ def _mobile_scope(con,pid):
     return hashlib.sha256(repr((_MOBILE_NONCE,pid,identity)).encode()).hexdigest()[:32]
 
 
-def _mobile_delivery(con,pid,window,now,pair=None,direction='both'):
-    try:from dashboard.mobile_projection import WINDOWS, name
-    except ModuleNotFoundError:from mobile_projection import WINDOWS, name
+def _mobile_delivery(con,pid,window,now,pair=None,direction='both',shadow=None,include_shadow=False):
+    try:from dashboard.mobile_projection import WINDOWS, endpoint
+    except ModuleNotFoundError:from mobile_projection import WINDOWS, endpoint
     if window not in WINDOWS:raise ValueError('invalid_window')
     if direction not in {'both','forward','reverse'}:raise ValueError('invalid_direction')
-    args=[pid,int(now)]
+    allowed=[n for n in (pair or ()) if '@' in n]
+    if shadow is not None:allowed.append(endpoint(shadow,shadow=True))
+    if include_shadow:
+        # The activity list asks for the other machine's rows as well; this is
+        # not an ordinary local read and never feeds the graph aggregates.
+        local_filter='1=1';filter_args=[]
+    else:
+        sa,sargs=_mobile_party_filter(con,'sa',allowed);ra,rargs=_mobile_party_filter(con,'ra',allowed)
+        local_filter=f'{sa} AND {ra}';filter_args=[*sargs,*rargs]
+    args=[pid,*filter_args,int(now)]
     bounds='event_at IS NOT NULL AND event_at<=?'
     if WINDOWS[window] is not None:
         bounds+=' AND event_at>=?';args.append(int(now)-WINDOWS[window])
     if pair is not None:
         if len(pair)!=2:raise ValueError('invalid_pair')
-        a,b=map(name,pair)
+        a,b=(endpoint(n,shadow=True) for n in pair)
         if a==b and direction!='both':raise ValueError('invalid_direction')
-        if direction=='both':bounds+=' AND ((source=? AND target=?) OR (source=? AND target=?))';args.extend((a,b,b,a))
+        if direction=='both':bounds+=f' AND (({_mobile_match("source",a)} AND {_mobile_match("target",b)}) OR ({_mobile_match("source",b)} AND {_mobile_match("target",a)}))';args.extend((a,b,b,a))
         else:
-            bounds+=' AND source=? AND target=?';args.extend((a,b) if direction=='forward' else (b,a))
+            s,t=(a,b) if direction=='forward' else (b,a)
+            bounds+=f' AND {_mobile_match("source",s)} AND {_mobile_match("target",t)}';args.extend((s,t))
     elif direction!='both':raise ValueError('invalid_pair')
     cte=f'''WITH delivery AS (
         SELECT m.id AS message_id,mr.agent_id AS recipient_id,sa.name AS source,ra.name AS target,
@@ -632,7 +471,7 @@ def _mobile_delivery(con,pid,window,now,pair=None,direction='both'):
         FROM messages m JOIN message_recipients mr ON mr.message_id=m.id
         JOIN agents sa ON sa.id=m.sender_id AND sa.project_id=m.project_id
         JOIN agents ra ON ra.id=mr.agent_id AND ra.project_id=m.project_id
-        WHERE m.project_id=? AND mr.kind IN ('to','cc')) '''
+        WHERE m.project_id=? AND mr.kind IN ('to','cc') AND {local_filter}) '''
     return cte,bounds,args
 
 
@@ -642,11 +481,11 @@ def _mobile_event(pid,row):
             'source':source,'target':target,'kind':kind,'event_at':stamp,'count':1}
 
 
-def mobile_mail_page(con,pid,window,cursor=None,*,now=None,cursors=None,pair=None,direction='both'):
+def mobile_mail_page(con,pid,window,cursor=None,*,now=None,cursors=None,pair=None,direction='both',include_shadow=False):
     now=time.time() if now is None else now
     registry=MOBILE_MAIL_CURSORS if cursors is None else cursors
     scope=_mobile_scope(con,pid)
-    cte,bounds,args=_mobile_delivery(con,pid,window,now,pair,direction)
+    cte,bounds,args=_mobile_delivery(con,pid,window,now,pair,direction,include_shadow=include_shadow)
     size=200
     if cursor is not None:
         (mid,rid,stamp),size,_=registry.resolve(cursor,scope,window,pair=pair,direction=direction)
@@ -679,12 +518,12 @@ def _mobile_content(con,pid,mid):
     return value,revision
 
 
-def mobile_mail_detail(con,pid,window,key,*,mode='content',now=None):
+def mobile_mail_detail(con,pid,window,key,*,mode='content',now=None,shadow=None):
     try:from dashboard.mobile_projection import EVENT_KEY
     except ModuleNotFoundError:from mobile_projection import EVENT_KEY
     if not isinstance(key,str) or not EVENT_KEY.fullmatch(key) or mode not in {'content','revision','subject'}:raise ValueError('invalid_event')
     now=time.time() if now is None else now
-    cte,bounds,args=_mobile_delivery(con,pid,window,now)
+    cte,bounds,args=_mobile_delivery(con,pid,window,now,shadow=shadow)
     scope=_mobile_scope(con,pid)
     con.create_function('mobile_event_key',2,lambda mid,rid:hashlib.sha256(f'{pid}:{mid}:{rid}'.encode()).hexdigest()[:32],deterministic=True)
     with mobile_mail_read(con):
@@ -759,8 +598,9 @@ def mail_mark(*, connection: sqlite3.Connection | None = None):
             con.close()
 
 
-def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: bool = False) -> dict:
-    """Build Mail graph data, skipping communication details for lineage reads."""
+def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: bool = False,
+                lineage: dict | None = None) -> dict:
+    """Build Mail graph data, or complete lineage from the same verified snapshot."""
     diagnostics = _TimestampDiagnostics()
     owned = connection is None
     con = connection
@@ -794,20 +634,19 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         # MAX/filter する。raw MAX は mixed DB で TEXT を必ず勝たせてしまう。
         act_map: dict[str, int] = {}
         created_epoch = _sql_epoch("created_ts")
-        created_invalid = _sql_invalid("created_ts")
         latest_select = "NULL" if lineage_only else f"MAX({created_epoch})"
+        diagnostics_select = (
+            f", SUM({_sql_invalid('created_ts')}) AS invalid_cnt" if lineage is None else ""
+        )
         cur.execute(
-            f"""SELECT {latest_select} AS mx,
-                       SUM({created_invalid}) AS invalid_cnt
+            f"""SELECT {latest_select} AS mx{diagnostics_select}
                 FROM messages WHERE project_id = ?""",
             (PROJECT_ID,),
         )
         mx_row = cur.fetchone()
-        latest = mx_row["mx"] if mx_row and mx_row["mx"] is not None else None
-        diagnostics.invalid(
-            "messages.created_ts",
-            int(mx_row["invalid_cnt"] or 0) if mx_row else 0,
-        )
+        latest = mx_row["mx"]
+        if lineage is None:
+            diagnostics.invalid("messages.created_ts", int(mx_row["invalid_cnt"] or 0))
         if latest is not None:
             cutoff = latest - ACT_WINDOW_SEC
             message_epoch = _sql_epoch("m.created_ts")
@@ -837,47 +676,49 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
             )
             act_map = {r["nm"]: r["c"] for r in cur.fetchall()}
 
-        # nodes
-        retired_select = (
-            "retired_at" if _has_column(con, "agents", "retired_at")
-            else "NULL AS retired_at"
-        )
-        details = "NULL AS model, NULL AS task_description" if lineage_only else "model, task_description"
-        cur.execute(
-            f"""
-            SELECT id, name, program, {details},
-                   {retired_select}, last_active_ts, inception_ts
-            FROM agents
-            WHERE project_id = ?
-            """,
-            (PROJECT_ID,),
-        )
-        nodes = []
-        registrations = []
-        for r in cur.fetchall():
-            registrations.append({"id": r["id"], "name": r["name"], "program": r["program"]})
-            last_active = _to_epoch(
-                r["last_active_ts"],
-                field="agents.last_active_ts",
-                diagnostics=diagnostics,
+        if lineage is not None:
+            nodes = [dict(node, act=act_map.get(node["name"], 0)) for node in lineage["nodes"]]
+        else:
+            # nodes
+            retired_select = (
+                "retired_at" if _has_column(con, "agents", "retired_at")
+                else "NULL AS retired_at"
             )
-            # Spawn uses SQL-normalized inception values below. Parse each agent
-            # once here solely so a malformed value remains observable rather
-            # than disappearing from the lineage without explanation.
-            _to_epoch(
-                r["inception_ts"],
-                field="agents.inception_ts",
-                diagnostics=diagnostics,
+            local_node_filter = _local_agent_filter(con)
+            cur.execute(
+                f"""
+                SELECT id, name, program, model, task_description,
+                       {retired_select}, last_active_ts, inception_ts
+                FROM agents
+                WHERE project_id = ? AND {local_node_filter}
+                """,
+                (PROJECT_ID,),
             )
-            nodes.append({
-                "name": r["name"],
-                "model": r["model"],
-                "program": r["program"],
-                "task": r["task_description"] or "",
-                "retired": r["retired_at"] is not None,
-                "last_active": last_active,
-                "act": act_map.get(r["name"], 0),
-            })
+            nodes = []
+            for r in cur.fetchall():
+                last_active = _to_epoch(
+                    r["last_active_ts"],
+                    field="agents.last_active_ts",
+                    diagnostics=diagnostics,
+                )
+                # Spawn uses SQL-normalized inception values below. Parse each agent
+                # once here solely so a malformed value remains observable rather
+                # than disappearing from the lineage without explanation.
+                _to_epoch(
+                    r["inception_ts"],
+                    field="agents.inception_ts",
+                    diagnostics=diagnostics,
+                )
+                nodes.append({
+                    "_mail_agent_id": r["id"],
+                    "name": r["name"],
+                    "model": r["model"],
+                    "program": r["program"],
+                    "task": r["task_description"] or "",
+                    "retired": r["retired_at"] is not None,
+                    "last_active": last_active,
+                    "act": act_map.get(r["name"], 0),
+                })
 
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow
@@ -886,6 +727,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         if not lineage_only:
             edge_epoch = _sql_epoch("m.created_ts")
             edge_invalid = _sql_invalid("m.created_ts")
+            local_pair_filter = f"{_local_agent_filter(con, 'sa')} AND {_local_agent_filter(con, 'ra')}"
             cur.execute(
                 f"""
                 WITH pair AS (
@@ -904,6 +746,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                 FROM pair p
                 JOIN agents sa ON sa.id = p.s AND sa.project_id = ?
                 JOIN agents ra ON ra.id = p.r AND ra.project_id = ?
+                WHERE {local_pair_filter}
                 GROUP BY sa.name, ra.name, p.kind
                 """,
                 (PROJECT_ID, PROJECT_ID, PROJECT_ID),
@@ -919,6 +762,9 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                 for r in cur.fetchall()
             ]
 
+        if lineage is not None:
+            return {**lineage, "nodes": nodes, "edges": edges}
+
         # spawn(親子): 各エージェントの「最古の inbound メッセージ」を見て、
         # それが high/urgent かつ 送信者が自分より古い(inception_ts が前)
         # なら その送信者を親とみなす。
@@ -926,9 +772,11 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         #   - high/urgent 限定 → 通常のやり取りを除外
         #   - 親 inception < 子 inception → 逆向き/相互エッジを構造的に排除
         #     （親は必ず子より先に存在する）
+        #   - 子の状態ファイル → 単独起動のエージェントに親を誤認しない
         message_epoch = _sql_epoch("m.created_ts")
         child_epoch = _sql_epoch("ra.inception_ts")
         parent_epoch = _sql_epoch("sa.inception_ts")
+        local_spawn_filter = f"{_local_agent_filter(con, 'sa')} AND {_local_agent_filter(con, 'ra')}"
         cur.execute(
             f"""
             WITH inbound AS (
@@ -942,6 +790,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
             JOIN agents sa ON sa.id = m.sender_id
             WHERE m.project_id = ?
               AND sa.id <> mr.agent_id
+              AND {local_spawn_filter}
             )
             SELECT child, parent, ts, imp, c_inc, p_inc
             FROM inbound
@@ -952,22 +801,16 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         )
         spawn = []
         seen = set()
-        project_key = con.execute(
-            "SELECT human_key FROM projects WHERE id = ?", (PROJECT_ID,)
-        ).fetchone()["human_key"]
-        # Saved launch identity survives a resumed or stopped session. Current
-        # session-local parent metadata wins; ordinary mail never replaces either.
-        parents = _recorded_parents(registrations, project_key)
-        parents.update(_live_parents(project_key))
+        # Live sessions first: PARENT_AGENT is the spawn relationship itself,
+        # not a trace of it, so it holds for a child that has not spoken yet.
         node_names = {n["name"] for n in nodes}
-        for child, parent in parents.items():
-            if child not in node_names:
-                continue
-            seen.add(child)
-            if parent in node_names and child != parent:
+        for child, parent in _live_parents().items():
+            if child in node_names and parent in node_names and child != parent:
+                seen.add(child)
                 spawn.append(
                     {"source": parent, "target": child, "type": "spawn"}
                 )
+        child_state_dir = os.path.join(RUNTIME_DIR, "child-agents")
         for r in cur:
             child = r["child"]
             if child in seen:
@@ -977,6 +820,8 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                 (r["imp"] or "").lower() in ("high", "urgent")
                 and r["p_inc"] and r["c_inc"]
                 and r["p_inc"] < r["c_inc"]
+                and os.path.basename(child) == child
+                and os.path.isfile(os.path.join(child_state_dir, f"{child}.json"))
             ):
                 spawn.append(
                     {"source": r["parent"], "target": child,
@@ -998,4 +843,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
 
 
 if __name__ == "__main__":
-    print(json.dumps(build_graph(), ensure_ascii=False))
+    graph = build_graph()
+    for node in graph["nodes"]:
+        node.pop("_mail_agent_id", None)
+    print(json.dumps(graph, ensure_ascii=False))

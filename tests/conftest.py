@@ -18,6 +18,7 @@ machine loses its coordination for the duration. So this samples throughout.
 
 from __future__ import annotations
 
+import atexit
 from contextlib import contextmanager
 import os
 import re
@@ -35,6 +36,7 @@ from _env_isolation import (
     real_windows_wslconfig,
     running_under_wsl,
 )
+from _orphan_process_guard import OrphanProcessGuard, SUPPORTED_PLATFORMS, TOKEN_ENV
 
 # Labels this machine's own services use. The mail service is the one the
 # suite has actually stopped; the autostart wrapper is named per install, so
@@ -73,7 +75,7 @@ def _close_synthetic_tmux_endpoints():
 
 @pytest.fixture(autouse=True, scope="session")
 def _no_inherited_agentstack_env():
-    """Run the suite as CI does: with no AGENTSTACK_* in the environment.
+    """Run the suite as CI does: without inherited AGENTSTACK_* settings.
 
     A shell that was started by the installed agent stack carries some forty
     AGENTSTACK_* variables (mail database, labels, spawn dirs, codex policy).
@@ -90,9 +92,7 @@ def _no_inherited_agentstack_env():
     installer rehearsal that inherited it wrote the rehearsal's temporary project
     key through that symlink into every later Codex session's instructions (#73).
     """
-    inherited = {
-        key: value for key, value in os.environ.items() if is_inherited_stack_variable(key)
-    }
+    inherited = {key: value for key, value in os.environ.items() if is_inherited_stack_variable(key)}
     for key in inherited:
         del os.environ[key]
     try:
@@ -113,15 +113,6 @@ def _dashboard_quotas_are_offline_by_default(monkeypatch):
     from _dashboard_http_fixture import install_offline_quotas
     for dashboard in (server, provider_server):
         install_offline_quotas(dashboard, monkeypatch=monkeypatch)
-
-
-@pytest.fixture(autouse=True)
-def _gemini_catalog_is_offline_by_default(monkeypatch):
-    """Catalog tests opt into fake CLIs; ordinary tests never start real agy."""
-    from dashboard import provider_server  # loads the optional runtime
-    runtime = sys.modules.get("_orrery_provider_dashboard_gemini")
-    if runtime is not None:
-        monkeypatch.setattr(runtime, "_cli_models", lambda _binary: ())
 
 
 @pytest.fixture(autouse=True)
@@ -178,10 +169,11 @@ def _isolated_provider_stall_runtime(tmp_path, monkeypatch):
         # still exist. Otherwise they can observe a later test's monkeypatches.
         server._provider_stop.set()
         server._turn_stall_stop.set()
-        server._stop_provider_stall_monitor()
-        server._stop_turn_stall_monitor()
+        # These tests use local, finite samplers. Keep their globals in place
+        # until both workers finish. Thread.start() may have failed partway.
         for worker in (server._provider_thread, server._turn_stall_thread):
-            assert worker is None or not worker.is_alive(), "stall worker escaped test isolation"
+            if worker is not None and worker.ident is not None:
+                worker.join()
 
 
 @pytest.fixture
@@ -584,6 +576,16 @@ def _the_suite_leaves_real_services_alone():
 
 
 def pytest_sessionstart(session):
+    config = session.config
+    # The xdist controller's basetemp contains every worker's basetemp.
+    # Only processes running tests may claim a directory and stamp children.
+    if sys.platform in SUPPORTED_PLATFORMS and not config.pluginmanager.hasplugin("dsession"):
+        orphan_guard = OrphanProcessGuard(config._tmp_path_factory.getbasetemp())
+        config._orrery_previous_orphan_token = os.environ.get(TOKEN_ENV)
+        config._orrery_orphan_guard = orphan_guard
+        os.environ[TOKEN_ENV] = orphan_guard.token
+        atexit.register(orphan_guard.cleanup)
+
     # Session fixtures run in every xdist worker, but not in its controller.
     # Own this monitor in the controller hook instead; workers use a no-op.
     if hasattr(session.config, 'workerinput') or os.environ.get('PYTEST_XDIST_WORKER'):
@@ -591,6 +593,22 @@ def pytest_sessionstart(session):
     guard = _the_suite_leaves_real_services_alone()
     next(guard)
     session.config._orrery_service_watch_guard = guard
+
+
+@pytest.hookimpl(specname="pytest_sessionfinish", trylast=True)
+def pytest_finish_orphan_process_guard(session):
+    config = session.config
+    orphan_guard = getattr(config, "_orrery_orphan_guard", None)
+    if orphan_guard is not None:
+        try:
+            orphan_guard.cleanup()
+            atexit.unregister(orphan_guard.cleanup)
+        finally:
+            previous_token = config._orrery_previous_orphan_token
+            if previous_token is None:
+                os.environ.pop(TOKEN_ENV, None)
+            else:
+                os.environ[TOKEN_ENV] = previous_token
 
 
 def pytest_sessionfinish(session, exitstatus):

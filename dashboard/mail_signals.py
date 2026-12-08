@@ -4,10 +4,8 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import lru_cache
-import inspect
+from functools import cache
 import json
-import logging
 import os
 import runpy
 from pathlib import Path
@@ -49,12 +47,18 @@ class Signal:
         return f'{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}'
 
 
+@cache
+def _tmux_api(path: str):
+    """Compile the tmux helper once; its own _SETTINGS cache still checks stamps."""
+    return runpy.run_path(path)
+
+
 def session_names() -> set[str] | None:
     """Unknown is not absent: tool errors/timeouts must retain backlog."""
     try:
         helper=Path(__file__).resolve().parents[1]/'bin/lib/runtime_tmux.py'
         if not helper.is_file():return None
-        api=runpy.run_path(str(helper))
+        api=_tmux_api(str(helper))
         home=Path(os.environ.get('AGENTSTACK_HOME',str(Path(__file__).resolve().parents[1])))
         consumer=api['LegacyConsumer'](home)
         if not api['global_inventory'](home)['global_complete']:return None
@@ -189,83 +193,33 @@ STALLED_OBSERVATION_TTL = _positive_env("AGENTSTACK_MAIL_STALL_TTL", 600)
 DRAFT_REASONS = frozenset({'draft_not_confirmed', 'editor_not_empty'})
 
 
-def _stalled_key(entry, now):
-    if not isinstance(entry, dict) or entry.get('terminal') or entry.get('last_result') == 'success':
-        return None
-    agent, message = entry.get('agent'), entry.get('msg_key')
-    count, attempted = entry.get('wait_count'), entry.get('last_attempt_epoch')
-    since = entry.get('editor_blocked_since_epoch')
-    if (not isinstance(agent, str) or not isinstance(message, str)
-            or not isinstance(count, int) or count < STALLED_WAIT_COUNT
-            or not isinstance(attempted, int)
-            or not (now - STALLED_OBSERVATION_TTL <= attempted <= now)
-            or not isinstance(since, int) or not 0 < since <= attempted):
-        return None
-    return agent, message
-
-
-@lru_cache(maxsize=1)
-def _notification_key_api():
-    # Same helper as the watcher and the state-pruning pass.
-    api = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'hooks/notification_key.py'))
-    try:
-        inspect.signature(api['read_signal']).bind(None, expected_info=None)
-        inspect.signature(api['notification_key']).bind(None, None)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError('incompatible Mail notification key helper') from exc
-    return api
-
-
-def _current_signal(signal):
-    try:
-        current = Signal(signal.path, signal.agent, signal.path.lstat(), signal.message_key)
-    except OSError:
-        return False
-    return stat.S_ISREG(current.info.st_mode) and current.identity == signal.identity
-
-
-def _canonical_signal_key(signal, api):
-    if not _current_signal(signal):
-        return None
-    try:
-        message, info = api['read_signal'](signal.path, expected_info=signal.info)
-        return (signal.agent, api['notification_key'](message, info)) if _current_signal(signal) else None
-    except (OSError, ValueError):
-        return None
-
-
-def _stalled_key_api():
-    try:
-        return _notification_key_api()
-    except (OSError, ImportError, SyntaxError, ValueError):
-        # A partial installation must not silently look like no stalled mail.
-        logging.getLogger(__name__).warning('Mail stalled notification key helper unavailable', exc_info=True)
-        return None
-
-
 def stalled_attempts(signals, state, now, *, read_receipt=None):
-    """Repeated failures for a notification whose signal still exists."""
+    """Repeated failures for a notification whose signal still exists.
 
-    eligible = [(key, entry, identity) for key, entry in state.items()
-                if (identity := _stalled_key(entry, now)) is not None]
-    if not eligible:
-        return
-    api = _stalled_key_api()
-    if api is None:
-        return
-    wanted = {identity[0] for _, _, identity in eligible}
-    by_signal = {}
-    for signal in signals:
-        if signal.agent in wanted and (identity := _canonical_signal_key(signal, api)) is not None:
-            by_signal.setdefault(identity, {})[(signal.path, signal.identity)] = signal
-    for key, entry, identity in eligible:
-        matches = by_signal.get(identity, {})
-        if len(matches) == 1:
-            signal = next(iter(matches.values()))
-            if read_receipt is not None and read_receipt(signal) == 'read':
-                continue
-            if _current_signal(signal):
-                yield key, signal, entry
+    ``read_receipt(signal)`` may return ``read``; those rows are already
+    consumed and must not produce a stale notice.  Ownership is not required:
+    a draft we could not verify still leaves the recipient unable to receive
+    mail.
+    """
+    by_signal = {(signal.agent, signal.message_key): signal for signal in signals}
+    for key, entry in state.items():
+        if not isinstance(entry, dict) or entry.get('terminal') or entry.get('last_result') == 'success':
+            continue
+        agent, message = entry.get('agent'), entry.get('msg_key')
+        count, attempted = entry.get('wait_count'), entry.get('last_attempt_epoch')
+        since = entry.get('editor_blocked_since_epoch')
+        if (not isinstance(agent, str) or not isinstance(message, str)
+                or not isinstance(count, int) or count < STALLED_WAIT_COUNT
+                or not isinstance(attempted, int)
+                or not (now - STALLED_OBSERVATION_TTL <= attempted <= now)
+                or not isinstance(since, int) or not 0 < since <= attempted):
+            continue
+        signal = by_signal.get((agent, message))
+        if signal is None:
+            continue
+        if read_receipt is not None and read_receipt(signal) == 'read':
+            continue
+        yield key, signal, entry
 
 
 def draft_evidence(entry):
@@ -282,39 +236,23 @@ def stalled_kind(entry):
     return 'unconfirmed'
 
 
-def update_stalled_alert(path, agent, since, now, *, key, signal, selected_since, read_receipt=None):
+def update_stalled_alert(path, agent, since, now):
     """Claim one repeated-failure alert for this recipient's episode."""
     import fcntl
 
-    # Parse before holding the writer lock; recheck the same regular-file
-    # snapshot and the current episode under lock before marking it claimed.
-    api = _stalled_key_api()
-    if api is None or (identity := _canonical_signal_key(signal, api)) is None:
-        return False
-    if signal.agent != agent:
-        return False
     path = Path(path)
     with path.with_suffix(path.suffix + '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = read_notification_state(path)
         active = {}
-        for row_key, entry in state.items():
+        for key, entry in state.items():
             if (not isinstance(entry, dict) or entry.get('agent') != agent
                     or entry.get('last_result') == 'success' or entry.get('terminal')):
                 continue
             attempt = entry.get('editor_blocked_since_epoch')
             if isinstance(attempt, int) and attempt > 0:
-                active[row_key] = entry
+                active[key] = entry
         if not active:
-            return False
-        selected = active.get(key)
-        if (_stalled_key(selected, now) != identity
-                or selected.get('editor_blocked_since_epoch') != selected_since
-                or not _current_signal(signal)):
-            return False
-        if read_receipt is not None and read_receipt(signal) == 'read':
-            return False
-        if not _current_signal(signal):
             return False
         # Keep one episode until every notification for this recipient clears:
         # resolving one of two messages must not produce a second notice.
@@ -325,7 +263,6 @@ def update_stalled_alert(path, agent, since, now, *, key, signal, selected_since
             return False
         for entry in active.values():
             entry['stalled_alert_since'] = episode
-
         tmp = path.with_suffix(path.suffix + '.tmp')
         tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding='utf-8')
         tmp.replace(path)

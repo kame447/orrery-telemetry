@@ -649,8 +649,7 @@ def instrument_python(args):
     if not (state_call or metadata):
         os.execv(args.python, [args.python, *argv])
     if state_call:
-        # The fork's check passes an extra signal pathname; the result
-        # helper has a longer argument list. Keep the baseline coverage gate.
+        # A state check may include the signal path after the retry cooldown.
         operation = 'state_check' if len(argv) in (5, 6) else 'state_result'
         key_tag = tag(argv[2] + ':' + argv[3])
     else:

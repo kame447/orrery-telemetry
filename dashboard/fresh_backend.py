@@ -81,12 +81,11 @@ class Backend:
         try:
             async with runtime.core.owner_transaction(context['mail_instance_id'], proof) as owner:
                 result = await self.reader.read(owner, context['mail_instance_id'], route, query)
-                graph_ids={a.id:dict(name=a.name) for a in owner.records.values()} if result.get('topology_only') else None
             if route == '/api/graph':
                 selected=result.pop('_selected')
                 # Only saved, verified logical families; never infer parenthood
                 # from a preparation root, matching name, or latest job.
-                ids=graph_ids if graph_ids is not None else {a['mail_agent_id']:a for a in (await self.roster())['agents']}
+                ids={a['mail_agent_id']:a for a in (await self.roster())['agents']}
                 for aid, clients in self._contexts().items():
                     if len(clients)!=1 or aid not in ids or aid not in selected:continue
                     try:
@@ -225,7 +224,7 @@ class Backend:
         allowed = {'parent','parent_ref','standalone','task','name','dir','provider','model','harness',
                    'url_index','url_key','effort','helper_model','web_search','async','role','group','emoji','resources',
                    'headless','worktree','worktree_base','claude_chrome','claude_chrome_device','base','tools','dry_run',
-                   'require_spawn_root'}
+                   'require_spawn_root','dsh_approval_mode'}
         if not isinstance(payload, dict) or set(payload) - allowed:raise B1Error('FRESH_SPAWN_FIELDS_INVALID')
         for key in ('standalone','async','headless','worktree','claude_chrome','dry_run','require_spawn_root'):
             if key in payload and type(payload[key]) is not bool:raise B1Error('FRESH_SPAWN_ARGUMENTS_INVALID')
@@ -281,7 +280,7 @@ class Backend:
             from agentstack_mail.fresh_harness import selection
             selected=dict(manifest_file=str(Path(os.environ['AGENTSTACK_MANAGED_SPAWN_CONFIG']).resolve(strict=True)),
                           backend_id=spec.provider)
-            for key in ('effort','helper_model','url_index','url_key','web_search'):
+            for key in ('effort','helper_model','url_index','url_key','web_search','dsh_approval_mode'):
                 if key in payload:selected[key]=payload[key]
             if spec.effort:selected['effort']=spec.effort
             _,_,pins=selection(self.root,spec.program,spec.model,selected)
