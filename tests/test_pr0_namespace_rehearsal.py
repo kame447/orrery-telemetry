@@ -546,7 +546,17 @@ def test_dashboard_fallbacks_and_adapter_startup(monkeypatch, tmp_path):
     assert server._deliverable_roots() == [str(p / "logs") for p in (project, parallel)]
     assert adapter.Config.from_env({"ORRERY_MCP_MODE": "legacy"}).project_key is None
     assert {58, 59, server.API_GENERATION} <= model.SUPPORTED_APIS["legacy"]
-    assert server.API_GENERATION + 1 not in model.SUPPORTED_APIS["legacy"]
+    # The adapter may support newer upstream generations than this dashboard.
+    unknown_api = max(model.SUPPORTED_APIS["legacy"]) + 1
+    dashboard = model.Dashboard("http://127.0.0.1:1")
+
+    def read_version(path):
+        assert path == "/api/version"
+        return {"name": "orrery-telemetry", "api": unknown_api}
+
+    monkeypatch.setattr(dashboard, "read", read_version)
+    with pytest.raises(model.DashboardError, match="unsupported dashboard API generation"):
+        model.snapshot(dashboard, "legacy")
     observe(11, open_api=server.API_GENERATION, legacy_accepts_59=True,
             log_fallbacks=["project", "vault", "cwd", "explicit-multiple"])
 
