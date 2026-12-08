@@ -11,14 +11,17 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Match the core workflow's queued-run policy. Preserve each weekly run.
+  # A new push to a PR replaces that PR's older run, running or queued.
+  # Other events keep the existing immutable-input key; preserve daily runs.
   group: >-
-    ${{ format('{0}-ubuntu-latest-windows-latest-macos-latest-{1}-{2}-{3}-{4}-{5}-{6}',
-      github.workflow, github.event_name, github.ref, github.sha,
-      github.event.pull_request.base.sha || github.event.before || 'full-history',
-      github.event.pull_request.head.sha || 'checkout',
-      github.event_name == 'schedule' && github.run_id || 'same-request') }}
-  cancel-in-progress: false
+    ${{ github.event_name == 'pull_request'
+      && format('{0}-{1}-{2}-pull-request', github.workflow, github.event_name, github.event.pull_request.number)
+      || format('{0}-ubuntu-latest-windows-latest-macos-latest-{1}-{2}-{3}-{4}-{5}-{6}',
+        github.workflow, github.event_name, github.ref, github.sha,
+        github.event.pull_request.base.sha || github.event.before || 'full-history',
+        github.event.pull_request.head.sha || 'checkout',
+        github.event_name == 'schedule' && github.run_id || 'same-request') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PANE_ELIGIBLE: >-
