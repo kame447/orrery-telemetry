@@ -28,9 +28,9 @@ from typing import Any
 
 PROVIDER_ID = "gemini"
 _DEFAULT_MODELS = (
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-low",
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
 )
 _UNSUFFIXED_EFFORTS = ("low", "medium", "high")
 _EFFORTS = (*_UNSUFFIXED_EFFORTS, "xhigh")
@@ -811,21 +811,21 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
         tools_args, tools_error = base._spawn_tools_args(payload, PROVIDER_ID, False, "", install_home=install_home)
         if tools_error:
             return {"ok": False, "error": tools_error}
-        requested_model = str(payload.get("model") or "").strip()
-        # Foreign engine IDs must come from the installed CLI, not a prefix.
-        # Explicit Gemini IDs retain upstream's no-discovery dry-run behavior.
-        models, error = integration.availability(
-            discover=requested_model.startswith(_CLI_CROSS_PROVIDER_PREFIXES))
+        # The catalog is the authority, as it is for Claude and Codex, whenever
+        # it can be read: a model the installed CLI does not list is refused
+        # here instead of being handed to Antigravity, which would silently run
+        # its own default. With no readable catalog, a formal ID keeps the
+        # same pass-through Claude and Codex allow.
+        models, error = integration.availability(discover=True)
         if error:
             return {"ok": False, "error": f"provider gemini unavailable: {error}"}
-        model = requested_model or models[0]
-        explicit = bool(os.environ.get("AGENTSTACK_GEMINI_MODELS", "").strip())
+        verified = bool(os.environ.get("AGENTSTACK_GEMINI_MODELS", "").strip()) or bool(_discover_models())
+        model = str(payload.get("model") or models[0]).strip()
 
         def permitted(candidate: str) -> bool:
-            # Explicit allow-lists and CLI-discovered foreign IDs are exact;
-            # Gemini keeps the existing validated-prefix launch behavior.
-            return (candidate in models if explicit or candidate.startswith(_CLI_CROSS_PROVIDER_PREFIXES) else
-                    candidate.startswith("gemini-") and _MODEL_RE.fullmatch(candidate) is not None)
+            if verified:
+                return candidate in models
+            return candidate.startswith("gemini-") and _MODEL_RE.fullmatch(candidate) is not None
 
         if not permitted(model):
             return {"ok": False, "error": f"model not allowed for provider gemini: {model}"}
