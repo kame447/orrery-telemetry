@@ -161,6 +161,36 @@ def test_legacy_requires_explicit_project_and_does_not_invent_mail_ids(scope_fie
     assert backend.calls == ["/api/version"]
 
 
+@pytest.mark.parametrize("api", [68, 75])
+@pytest.mark.parametrize("scope_mode", ["project", "instance"])
+def test_legacy_tools_exclude_display_only_child_records(api, scope_mode):
+    version = {**LEGACY, "api": api, "scope_mode": scope_mode}
+    roster = {**AGENTS_LEGACY, "scope_mode": scope_mode}
+    registered = {"name": "RegisteredChild", "project_key": PROJECT, "category": "gone",
+                  "program": "codex-cli", "running": False}
+    project_key = PROJECT
+    if scope_mode == "instance":
+        version["mail_instance_id"] = roster["mail_instance_id"] = INSTANCE
+        registered.update(mail_instance_id=INSTANCE, mail_agent_id=7,
+                          observation={"state": "observed", "age_ms": 0})
+        project_key = None
+    display_only = [dict(registered, name=name, mail_agent_id=None,
+                         mail_linked=False, display_only=True)
+                    for name in ("LocalChildRecord", "1LocalChildRecord")]
+    backend = FakeDashboard(version, {**roster, "agents": [*display_only, registered]})
+
+    status = invoke("orrery_status", {}, backend, "legacy", project_key=project_key)
+    assert status["observations"]["registered"] == 1
+    listed = invoke("orrery_list_agents", {}, backend, "legacy", project_key=project_key)
+    assert listed["total"] == listed["count"] == 1
+    assert [agent["name"] for agent in listed["agents"]] == ["RegisteredChild"]
+    got = invoke("orrery_get_agent", {"name": "RegisteredChild"}, backend, "legacy", project_key=project_key)
+    assert got["agent"] == listed["agents"][0]
+    with pytest.raises(ToolError) as exc:
+        invoke("orrery_get_agent", {"name": "LocalChildRecord"}, backend, "legacy", project_key=project_key)
+    assert exc.value.code == "not_found_or_ambiguous"
+
+
 @pytest.mark.parametrize("instance", [INSTANCE, "a0b1c2d3-1234-4567-abcd-123456789abc"])
 def test_legacy_instance_checks_scope_id_and_uniqueness(instance):
     version = {**LEGACY, "scope_mode": "instance", "mail_instance_id": instance}
@@ -400,7 +430,7 @@ def test_http_legacy_mode_and_mode_mismatch(tmp_path):
 
 
 @pytest.mark.parametrize("api", [
-    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
 ])
 def test_supported_fresh_generations_still_require_fresh_contract(api):
     version = {**FRESH, "api": api}
@@ -410,7 +440,7 @@ def test_supported_fresh_generations_still_require_fresh_contract(api):
     assert data.scope["includes_unobserved"] is True
 
 
-@pytest.mark.parametrize("api", [67, 68, 69])
+@pytest.mark.parametrize("api", [67, 68, 69, 70, 71, 72, 73, 74, 75])
 def test_legacy_snapshot_accepts_recent_generations(api):
     data = snapshot(FakeDashboard({**LEGACY, "api": api}, AGENTS_LEGACY), "legacy", project_key=PROJECT)
     assert data.scope["kind"] == "legacy_project"
@@ -426,7 +456,7 @@ def test_unknown_generations_are_rejected_before_roster_read(api, mode):
     assert backend.calls == ["/api/version"]
 
 
-@pytest.mark.parametrize("api", [38, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68])
+@pytest.mark.parametrize("api", [38, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68, 70, 71, 72, 73, 74, 75])
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
 @pytest.mark.parametrize("tool", ["orrery_status", "orrery_list_agents", "orrery_get_agent"])
 def test_annotations_and_tasks_never_extend_public_projection(api, mode, tool):
@@ -463,7 +493,7 @@ def test_model_projection_prefers_complete_raw_identifier_to_display(raw):
     assert data.agents[0]['model']==raw
 
 
-@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68])
+@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68, 70, 71, 72, 73, 74, 75])
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
 def test_supported_api_preserves_mode_and_scope_guards(api, mode):
     version, roster = deepcopy((LEGACY, AGENTS_LEGACY) if mode == "legacy" else (FRESH, AGENTS_FRESH))
