@@ -28,6 +28,12 @@ class FakeSession:
     def identity(self):
         return dict(self.s.identity)
 
+    def pin_running_peer(self, name, program):
+        row = self.lookup(name)
+        if row["program"] != program or row["retired"]:
+            raise SenderError("daemon-peer-changed", sent=False)
+        return row
+
     def lookup(self, name):
         if self.s.lookup_error:
             raise SenderError(self.s.lookup_error, sent=False)
@@ -55,11 +61,15 @@ class FakeSender:
         self.identity = {"name": "ChatRelay", "agent_id": 9, "project_key": "/Users/x/proj", "instance": INSTANCE}
         self.peers = {"ExampleWorker": dict(WORKER)}
         self.pinned = {"ExampleWorker": 7}
+        self.recipient_policy = "fixed"
         self.sent: list[dict] = []
         self.send_error = None
         self.lookup_error = None
         self.unavailable = None
         self.receipt = None
+
+    def policy(self):
+        return self.recipient_policy
 
     def allowed(self):
         if self.unavailable:
@@ -76,7 +86,13 @@ class FakeSender:
 class StubDashboard:
     def __init__(self):
         self.rows: list[dict] = []
+        self.roster: list[dict] = []
         self.down = False
+
+    def agents(self):
+        if self.down:
+            raise DashboardError("down")
+        return list(self.roster)
 
     def edge_messages(self, a, b, limit=200):
         if self.down:
@@ -653,3 +669,121 @@ def test_f1_unsafe_helper_code_is_refused_before_it_runs(tmp_path, damage):
     else:
         assert result == "helper-root-unsafe", result
         assert not marker.exists()
+
+
+def running_row(name="ExampleWorker", **changes):
+    return {"name": name, "program": "claude-code", "category": "agent",
+            "running": True, "mail_linked": True, **changes}
+
+
+def running_tools(env):
+    env["sender"].recipient_policy = "running_agents"
+    env["sender"].pinned = {}
+    env["dash"].roster = [running_row()]
+    return env["tools"]()
+
+
+def test_running_policy_admits_new_agents_without_editing_fixed_list(env):
+    t = running_tools(env)
+    for n in range(20):
+        name = f"NewWorker{n}"
+        env["dash"].roster.append(running_row(name))
+        env["sender"].peers[name] = {**WORKER, "name": name, "id": 100 + n}
+    assert len(t.recipients()) == 21
+    p = preview(t, recipient="NewWorker19")
+    assert p["message"]["to"]["mail_id"] == 119
+    assert not env["sender"].sent
+    assert commit(t, p)["outcome"] == "accepted"
+    assert env["sender"].pinned == {}
+    assert len(env["sender"].sent) == 1
+    assert commit(t, p)["replayed"] is True
+    assert len(env["sender"].sent) == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"running": False}, {"category": "finished"}, {"mail_linked": False},
+    {"retired": True}, {"retired_but_alive": True}, {"display_only": True},
+    {"program": "orrery-daemon"},
+])
+def test_running_policy_excludes_noneligible_agents(env, changes):
+    t = running_tools(env)
+    env["dash"].roster = [running_row(**changes)]
+    assert t.recipients() == []
+    with pytest.raises(ToolError) as exc:
+        preview(t)
+    assert exc.value.code == "recipient_not_allowed"
+    assert not env["sender"].sent
+
+
+@pytest.mark.parametrize("change", ["retired", "stopped", "new_id", "program", "outage", "duplicate", "revoked"])
+def test_running_policy_rechecks_after_preview(env, change):
+    t = running_tools(env)
+    p = preview(t)
+    if change == "retired":
+        env["sender"].peers["ExampleWorker"]["retired"] = True
+    elif change == "stopped":
+        env["dash"].roster.clear()
+    elif change == "new_id":
+        env["sender"].peers["ExampleWorker"]["id"] += 1
+    elif change == "program":
+        env["dash"].roster[0]["program"] = "codex-cli"
+    elif change == "outage":
+        env["dash"].down = True
+    elif change == "duplicate":
+        env["dash"].roster.append(running_row(running=False))
+    elif change == "revoked":
+        env["sender"].recipient_policy = "fixed"
+    with pytest.raises(ToolError):
+        commit(t, p)
+    assert not env["sender"].sent
+
+
+def test_running_policy_catalog_stays_stable_and_status_tracks_roster(env):
+    t = running_tools(env)
+    before = t.definitions()
+    env["dash"].roster = [running_row("AnotherAgent")]
+    assert t.recipients() == ["AnotherAgent"]
+    assert t.definitions() == before
+    assert "AnotherAgent" not in json.dumps(before)
+
+
+def test_running_policy_conflicts_with_spawn_only_registration(env):
+    t = running_tools(env)
+    cfg = env["make"](auto_register_spawned=True)
+    t = env["tools"](cfg)
+    assert t.recipient_policy() == "unavailable"
+    with pytest.raises(ToolError):
+        preview(t)
+    assert not env["sender"].sent
+
+
+@pytest.mark.parametrize("binding", [
+    {"mail_agent_id": 8, "mail_instance_id": INSTANCE},
+    {"mail_agent_id": 7, "mail_instance_id": "different"},
+    {"project_key": "/other/project"},
+])
+def test_running_policy_refuses_conflicting_roster_binding(env, binding):
+    t = running_tools(env)
+    env["dash"].roster = [running_row(**binding)]
+    with pytest.raises(ToolError) as exc:
+        preview(t)
+    assert exc.value.code == "recipient_changed"
+    assert not env["sender"].sent
+
+
+def test_running_policy_accepts_instance_binding_and_rechecks_it(env):
+    t = running_tools(env)
+    env["dash"].roster = [running_row(mail_agent_id=7, mail_instance_id=INSTANCE)]
+    p = preview(t)
+    env["dash"].roster[0]["mail_agent_id"] = 8
+    with pytest.raises(ToolError):
+        commit(t, p)
+    assert not env["sender"].sent
+
+
+def test_running_policy_excludes_unobserved_instance_and_includes_codex_app(env):
+    t = running_tools(env)
+    env["dash"].roster = [running_row(mail_agent_id=None, mail_instance_id=INSTANCE)]
+    assert not t.recipients()
+    env["dash"].roster = [running_row(mail_linked=False, surface="codex-app")]
+    assert t.recipients() == ["ExampleWorker"]

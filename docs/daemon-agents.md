@@ -55,6 +55,8 @@ startupと各callでmanagement socketの同一UID/private owner credentialと現
 
 exportはcall(name,args)、wait_for_notification(timeout)、closeのみ。allowlistはnormalized runtime_status、一覧のpeerのwhois、自分のfetch_inbox、ACK、一覧のpeer 1人宛てのsend_message（送信直前にそのpeerの数値rowをwhoisで確認し、不一致なら `daemon-peer-changed`、Mailがそのagentは無いと答えれば `daemon-peer-missing`）。missingの判定はclientの `AgentMailClient.whois` の1か所で、Mailのnot-found定型文面だけを読む（Mailは種別を文面でしか返さないため。native Mailの契約試験で固定し、文面が変わればoutage側に倒れる。Mailが種別を構造化して返すようになったら種別に置き換える）。この2つだけが「そのpeerだけ使えない」を表す固定codeで、`PEER_STATUS` に定義する。consumerはこのmapだけで判定し、Mailの例外文面は照合しない。他の失敗（Mailへ届かない等）は `daemon-operation-failed` のまま障害として扱う。caller/project/token変更、registration/enrollment/retirement、他者inbox、signal/DB読取は不可。sender_id/project_idを保持し、一覧外のsender・別projectはACK前に拒否。一覧のnameで数値IDが違うMailは拒否せずそのまま返し、consumerが保存・ACKせず保留する。1人の入替で他のpeerの受信を止めないため。数値agent IDはCodex Appのsession/subagent IDと別。
 
+ChatGPT MCP 専用の例外: 運用者が `recipient_policy: "running_agents"` と `peers: []` を明示した v2 プロファイルでは、ゲートウェイのローカル呼出し `pin_running_peer` が1セッションにつき1体の Mail ID を固定します。通常の daemon RPC の許可コマンドには追加されず、他のプロファイルでは利用不可です。詳しくは [ChatGPT MCP](chatgpt-mcp-message.md) を参照してください。
+
 ## 通知と停止
 
 既存agentstack-await-reply.wait_for_replyを共通primitiveとして再利用。認証済みbound fetchを注入し、本文無し・最大1,000件の自分のinboxだけを照合する。独自watcher/別transport/signal scannerは作らない。待機はACK/readを変更せず、本文取得・保存・ACKはconsumerの仕事。

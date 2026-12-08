@@ -135,6 +135,7 @@ def gateway(mail, tmp_path):
         servers.append(server)
         return config
 
+    make.dashboard = dash
     yield make
     for s in servers:
         s.shutdown()
@@ -671,3 +672,40 @@ def test_pinned_gateway_auto_admits_only_approved_spawn_after_restart(mail, tmp_
         stop()
         log.close()
         dashboard.close()
+
+
+def test_running_policy_delivers_to_new_agent_without_individual_registration(mail, gateway):
+    profile = json.loads(mail["profile"].read_text())
+    profile.update(recipient_policy="running_agents", peers=[])
+    _write(mail["profile"], profile)
+    gateway.dashboard.agents = [
+        {"name": "ExampleWorker", "category": "agent", "running": True,
+         "program": "fixture-worker", "mail_linked": True},
+    ]
+    config = gateway()
+    caps = call(config, "orrery_status", {})["structuredContent"]["capabilities"]
+    assert caps["message_recipient_policy"] == "running_agents"
+    assert caps["message_recipients"] == ["ExampleWorker"]
+    gateway.dashboard.agents.append({
+        "name": "ExampleOther", "category": "agent", "running": True,
+        "program": "fixture-worker", "mail_linked": True,
+    })
+    caps = call(config, "orrery_status", {})["structuredContent"]["capabilities"]
+    assert caps["message_recipients"] == ["ExampleOther", "ExampleWorker"]
+    out = call(config, "orrery_message_preview", {"recipient": "ExampleOther", "instruction": "synthetic test"})
+    assert not out["isError"], out
+    p = out["structuredContent"]
+    assert inbox(mail, "ExampleOther", OTHER_TOKEN) == []
+    args = {"preview_id": p["preview_id"], "idempotency_key": "running-e2e-0001",
+            "content_sha256": p["content_sha256"]}
+    out = call(config, "orrery_message_commit", args)
+    assert not out["isError"], out
+    assert out["structuredContent"]["outcome"] == "accepted"
+    assert len(inbox(mail, "ExampleOther", OTHER_TOKEN)) == 1
+    assert call(config, "orrery_message_commit", args)["structuredContent"]["replayed"]
+    assert len(inbox(mail, "ExampleOther", OTHER_TOKEN)) == 1
+    assert inbox(mail) == []
+    assert json.loads(mail["profile"].read_text()) == profile
+    gateway.dashboard.agents[1]["running"] = False
+    out = call(config, "orrery_message_preview", {"recipient": "ExampleOther", "instruction": "do not deliver"})
+    assert out["isError"] and out["structuredContent"]["error"]["code"] == "recipient_not_allowed"

@@ -17,7 +17,7 @@ ChatGPT ─ Secure MCP Tunnel ─ orrery-chatgpt-mcp (127.0.0.1)
 ```
 
 - **The sender is a dedicated Mail identity.** It is the `program=orrery-daemon` registration the operator creates with `agentstack-daemon create --operator` ([deterministic daemons](daemon-agents.en.md)). The gateway never borrows an existing agent's owner token, never claims another sender name, never types into tmux and never touches the Mail database.
-- **The recipient allowlist is the `peers` list of the daemon profile (`orrery-daemon-binding-v2`)**: 1–16 name / numeric Mail ID pairs written by the operator. ChatGPT cannot change it.
+- **The recipient allowlist is the `peers` list of the daemon profile (`orrery-daemon-binding-v2`)**: 1–16 name / numeric Mail ID pairs in fixed mode. The operator may instead explicitly choose the running-agent policy below. ChatGPT cannot change either policy.
 - **What is checked.** Right before every send, `DaemonRuntime` checks the Mail instance UUID over both the management socket and HTTP, the sender's own row, credential fingerprint and generation and `program`, and the recipient's numeric ID, project and retirement. The gateway also checks that the recipient's ID, program, project ID and registration time, and the sender and instance, are what the preview showed. A recycled name, the same name in another project, a retired agent or a missing agent is refused without sending.
 - **Limits of those checks.** They run just before the send request and are not part of Mail's delivery transaction. They detect only changes already present at the last check, for every field (numeric ID, project, retirement, program, registration time). A change between the last check and the send, including the recipient re-registering with its own owner token under another program, is not prevented. Binding that is atomic with delivery would need a check inside Mail's own delivery transaction.
 - **Body checks.** A body or subject with control characters (C0/C1), bidirectional overrides, zero-width or other invisible format characters, tag characters, private-use characters or line/paragraph separators is refused at preview. Mail rewrites Markdown image references `![..](..)` (and reads the files they name), and the sender path cannot set importance, so image references are refused and importance is always `normal`. The subject and body ChatGPT shows are the subject and body that reach the inbox (checked end to end).
@@ -30,7 +30,7 @@ ChatGPT ─ Secure MCP Tunnel ─ orrery-chatgpt-mcp (127.0.0.1)
 | `orrery_message_commit` | write | Sends once, only with `preview_id`, `idempotency_key` and `content_sha256`. It is `accepted` only when Mail's receipt (message ID, sender, recipient, project, thread, subject) matches |
 | `orrery_message_status` | reconcile | The recorded outcome (accepted / rejected / unknown) and read / ACK in Mail; updates the local ledger when verified receipt evidence is found |
 
-`orrery_status` lists the allowed recipient names in `capabilities.message_recipients`.
+`orrery_status` lists fixed allowed recipients or running candidates in `capabilities.message_recipients`.
 
 `orrery_message_status` does not resend a message or change the recipient's read/ACK state. Its MCP `readOnlyHint` is false because reconciling an unknown outcome can update the local ledger.
 
@@ -49,7 +49,7 @@ The subject is `[ChatGPT] <subject>` and the thread is `orrery-mcp-<reference>`.
 
 With the default `ORRERY_MCP_MESSAGE_APPROVAL=chat` you do not have to go back to the Mac each time. The boundary is the combination of:
 
-1. Only recipients in the profile the operator wrote on the Mac.
+1. Only recipients admitted by the operator-selected profile policy.
 2. A commit needs the preview's `content_sha256`, so nothing other than the preview ChatGPT showed can be sent. `orrery_message_commit` carries `destructiveHint: true`, so ChatGPT asks the user before running it.
 3. An hourly cap (default 20, `ORRERY_MCP_MESSAGE_MAX_PER_HOUR`).
 4. A send audit file, `message-audit.jsonl` (0600, no bodies).
@@ -103,6 +103,12 @@ To approve every message on the Mac, set `ORRERY_MCP_MESSAGE_APPROVAL=local`. Th
 The gateway's Python does not need SQLAlchemy: the management-socket constants moved to `agentstack_mail.enrollment_protocol`.
 
 Before importing from `ORRERY_MCP_MESSAGE_HELPER_ROOT`, the gateway checks all of the following: no directory above the checkout is writable by others (a root-owned sticky directory is fine); every directory and file in `integrations/codex_app/src` and `packages/agentstack_mail/src` is owned by you or root, not group/other writable, and not a symlink; both packages resolve to those locations; and no same-named package from elsewhere is already loaded. Otherwise it refuses without running anything.
+
+### Optional automatic access to all running agents
+
+Back up the dedicated sender profile; the operator sets `recipient_policy` to `"running_agents"` and `peers` to an empty array once. Keep every other field, connection, credential, approval mode and rate cap unchanged. This profile is for ChatGPT MCP only. Do not combine it with a fixed peer list or `--auto-register-spawned 1`.
+
+Status lists running, Mail-linked candidates, independently of launch route and the fixed list size; stopped, retired, unobserved and ambiguous rows are excluded. Preview and commit authenticate the selected canonical Mail identity, numeric ID, program, registration time, instance and project. Where the Dashboard returns Mail IDs and instance IDs, they must match too. Legacy dashboards combine name/program runtime observations with canonical Mail identity checks. The existing race between the final check and delivery remains. No periodic polling, per-agent profile mutation or automatic broadcast is performed. Per-message approval remains unchanged.
 
 ### Logs
 

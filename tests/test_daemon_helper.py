@@ -542,3 +542,48 @@ def test_peer_names_are_mail_canonical(name):
 
     canonical = sanitize_agent_name(name) == name and name[0].isalpha()
     assert (NAME.fullmatch(name) is not None) is canonical
+
+
+def test_running_policy_requires_explicit_private_profile(binding):
+    b = binding
+    assert profile_at(b["path"])["peers"]
+    with pytest.raises(DaemonError, match="daemon-peer-denied"):
+        b["runtime"].pin_running_peer("GreenCastle", "claude-code")
+    profile = {**b["profile"], "recipient_policy": "running_agents", "peers": []}
+    write(b["path"], profile)
+    assert profile_at(b["path"]) == profile
+    write(b["path"], {**profile, "peers": b["profile"]["peers"]})
+    with pytest.raises(DaemonError, match="profile-invalid"):
+        profile_at(b["path"])
+    write(b["path"], {**profile, "recipient_policy": "anything"})
+    with pytest.raises(DaemonError, match="profile-invalid"):
+        profile_at(b["path"])
+
+
+def test_running_policy_pins_one_verified_peer_and_preserves_mail_checks(binding):
+    b = binding
+    profile = {**b["profile"], "recipient_policy": "running_agents", "peers": []}
+    runtime = DaemonRuntime(profile, b["connection"], TOKEN,
+                            client=b["client"], inspect=lambda: b["inspect"].copy())
+    # The fixture proxy normally omits registration timestamp. Supply real-shaped
+    # synthetic rows while still exercising authenticated runtime checks.
+    orig = runtime.proxy.whois
+    def whois(sid, *, name):
+        return {**orig(sid, name=name), "inception_ts": "2026-12-08T00:00:00"}
+    runtime.proxy.whois = whois
+    try:
+        with pytest.raises(DaemonError, match="daemon-peer-denied"):
+            runtime.call("whois", {"agent_name": "RedRiver"})
+        assert runtime.pin_running_peer("RedRiver", "claude-code")["id"] == 3
+        with pytest.raises(DaemonError, match="daemon-peer-denied"):
+            runtime.pin_running_peer("GreenCastle", "claude-code")
+        assert runtime.call("whois", {"agent_name": "RedRiver"})["id"] == 3
+        runtime.proxy.whois = lambda sid, *, name: {
+            **whois(sid, name=name), **({"id": 999} if name == "RedRiver" else {})
+        }
+        with pytest.raises(DaemonError, match="daemon-peer-changed"):
+            runtime.call("send_message", {"to": ["RedRiver"], "subject": "test",
+                         "body_md": "test", "thread_id": "test"})
+        assert not any(name == "send_message" for name, _ in b["calls"])
+    finally:
+        runtime.close()

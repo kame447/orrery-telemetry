@@ -205,6 +205,14 @@ class DaemonSession:
     def lookup(self, name: str) -> dict:
         return project_peer(self._call("whois", {"agent_name": name}))
 
+    def pin_running_peer(self, name: str, program: str) -> dict:
+        try:
+            return project_peer(self._runtime.pin_running_peer(name, program))
+        except self._module.DaemonError as exc:
+            raise SenderError(str(exc), sent=False) from None
+        except Exception:
+            raise SenderError("daemon-operation-failed", sent=False) from None
+
     def send(self, *, to: str, subject: str, body_md: str, thread_id: str) -> dict:
         return self._call("send_message", {"to": [to], "subject": subject, "body_md": body_md, "thread_id": thread_id}, sending=True)
 
@@ -224,7 +232,7 @@ class DaemonSender:
     def _module(self):
         return load_daemon_module(self._helper_root)
 
-    def allowed(self) -> dict[str, int]:
+    def _profile(self):
         module = self._module()
         try:
             data = module.private_json(self._profile_path)
@@ -237,6 +245,14 @@ class DaemonSender:
             raise SenderError(str(exc), sent=False) from None
         except (OSError, ValueError):
             raise SenderError("profile-unreadable", sent=False) from None
+        return module, profile
+
+    def policy(self) -> str:
+        _, profile = self._profile()
+        return profile.get("recipient_policy", "fixed")
+
+    def allowed(self) -> dict[str, int]:
+        module, profile = self._profile()
         return module.peer_ids(profile)
 
     @contextlib.contextmanager
@@ -314,9 +330,69 @@ class MessageTools:
             "orrery_message_commit": (SCOPE_MESSAGE, self.commit),
         }
 
+    def recipient_policy(self) -> str:
+        try:
+            policy = self._sender.policy()
+            if policy == "running_agents" and self._config.auto_register_spawned:
+                return "unavailable"
+            return policy
+        except SenderError:
+            return "unavailable"
+
+    def _running_candidates(self) -> dict[str, dict]:
+        # One roster read, no periodic profile mutation or per-agent Mail RPCs.
+        try:
+            rows = self._dashboard.agents()
+        except DashboardError:
+            raise SenderError("dashboard-unavailable", sent=False) from None
+        candidates = {}
+        seen = set()
+        ambiguous = set()
+        for row in rows:
+            name = row.get("name")
+            if not isinstance(name, str) or not re.fullmatch(RECIPIENT_RE_TEXT, name):
+                continue
+            if name in seen:
+                ambiguous.add(name)
+            seen.add(name)
+            program = row.get("program")
+            if (row.get("running") is True and row.get("category") == "agent"
+                    and (row.get("mail_linked") is True or row.get("surface") == "codex-app")
+                    and not row.get("display_only") and not row.get("retired")
+                    and not row.get("retired_but_alive") and not row.get("retired_at")
+                    and isinstance(program, str) and program and program != "orrery-daemon"):
+                # Instance-scope dashboards expose a stronger binding; refuse
+                # unknown observations instead of falling back to a name match.
+                if "mail_agent_id" in row and (
+                        type(row["mail_agent_id"]) is not int or row["mail_agent_id"] <= 0
+                        or not isinstance(row.get("mail_instance_id"), str)
+                        or not row["mail_instance_id"]):
+                    continue
+                candidates[name] = {"program": program, "project_key": row.get("project_key"),
+                                    "mail_agent_id": row.get("mail_agent_id"),
+                                    "mail_instance_id": row.get("mail_instance_id")}
+        return {name: program for name, program in candidates.items() if name not in ambiguous}
+
+    @staticmethod
+    def _matches_candidate(candidate: dict | None, sender: dict, peer: dict) -> bool:
+        if not candidate or candidate["program"] != peer["program"]:
+            return False
+        # Legacy project-scope dashboards do not expose numeric IDs.
+        # In that case the canonical helper supplies the identity; if the
+        # dashboard does expose an ID/instance, both observations must agree.
+        return ((candidate["project_key"] is None or candidate["project_key"] == sender["project_key"])
+                and (candidate["mail_agent_id"] is None
+                     or (candidate["mail_agent_id"] == peer["id"]
+                         and candidate["mail_instance_id"] == sender["instance"])))
+
     def recipients(self) -> list[str]:
         try:
-            return sorted(self._sender.allowed())
+            policy = self.recipient_policy()
+            if policy == "running_agents":
+                return sorted(self._running_candidates())
+            if policy == "fixed":
+                return sorted(self._sender.allowed())
+            return []
         except SenderError:
             return []
 
@@ -335,7 +411,7 @@ class MessageTools:
                 "name": "orrery_message_preview",
                 "title": "Preview a message to an ORRERY agent",
                 "description": "Check one additional instruction for an existing agent that the operator allowed, and show the exact Mail message without sending it. Returns preview_id and content_sha256; show the message to the user and commit only after they confirm. Recipients: " + ("Use orrery_status to obtain the current authorized recipients."
-                    if self._config.auto_register_spawned else ", ".join(self.recipients() or ["(none configured)"]) + "."),
+                    if self._config.auto_register_spawned else ("Use orrery_status to obtain current running candidates; their canonical Mail identity is verified before preview and commit." if self.recipient_policy() == "running_agents" else ", ".join(self.recipients() or ["(none configured)"]) + ".")),
                 "inputSchema": _schema(
                     {
                         "recipient": {"type": "string", "pattern": f"^{RECIPIENT_RE_TEXT}$", "description": "Allowed ORRERY agent name"},
@@ -415,22 +491,34 @@ class MessageTools:
             subject = text.strip().split("\n", 1)[0].strip()[:60] or "instruction"
         if not isinstance(subject, str) or not subject.strip() or len(subject) > MAX_SUBJECT_CHARS or unsafe_text(subject, multiline=False) or "\t" in subject:
             raise ToolError("invalid_arguments", f"subject must be one line of 1..{MAX_SUBJECT_CHARS} visible characters")
+        policy = self.recipient_policy()
         try:
-            allowed = self._sender.allowed()
+            if policy == "running_agents":
+                allowed = self._running_candidates()
+            elif policy == "fixed":
+                allowed = self._sender.allowed()
+            else:
+                raise SenderError("recipient-policy-unavailable", sent=False)
         except SenderError as exc:
             raise self._sender_failure(exc) from None
         if recipient not in allowed:
-            raise ToolError("recipient_not_allowed", "the operator has not allowed messages to this agent", data={"allowed": sorted(allowed)})
+            raise ToolError("recipient_not_allowed", "the operator has not allowed messages to this agent or it is not a current running agent", data={"allowed": sorted(allowed)})
         try:
             with self._sender.session() as session:
                 sender = session.identity()
-                peer = session.lookup(recipient)
+                if policy == "running_agents":
+                    peer = session.pin_running_peer(recipient, allowed[recipient]["program"])
+                else:
+                    peer = session.lookup(recipient)
         except SenderError as exc:
             if exc.code in ("daemon-peer-changed", "daemon-peer-missing"):
                 raise ToolError("recipient_changed", "this agent's Mail identity is not the one the operator allowed (renamed, re-registered, retired, other project or missing); nothing was sent",
                                 data={"reason": exc.code}) from None
             raise self._sender_failure(exc) from None
-        if peer["id"] != allowed[recipient] or peer["retired"] or peer["name"] != recipient:
+        if ((policy == "fixed" and peer["id"] != allowed[recipient])
+                or (policy == "running_agents" and not self._matches_candidate(allowed[recipient], sender, peer))
+                or peer["retired"] or peer["name"] != recipient
+                or type(peer["id"]) is not int or peer["id"] <= 0):
             raise ToolError("recipient_changed", "this agent's Mail identity is not the one the operator allowed; nothing was sent")
         ref = secrets.token_hex(8)
         body = (f"{text.rstrip()}\n\n---\n"
@@ -441,6 +529,7 @@ class MessageTools:
             "sender_id": sender["agent_id"],
             "project": sender["project_key"],
             "recipient": recipient,
+            "recipient_policy": policy,
             "recipient_id": peer["id"],
             "recipient_project_id": peer["project_id"],
             "recipient_program": peer["program"],
@@ -542,13 +631,28 @@ class MessageTools:
 
     def _dispatch(self, ledger_key: str, record: dict, env: dict) -> dict:
         try:
+            policy = self.recipient_policy()
+            if policy != env["recipient_policy"] or policy not in ("fixed", "running_agents"):
+                raise SenderError("recipient-changed", sent=False)
             with self._sender.session() as session:
                 sender = session.identity()
                 if (sender["instance"], sender["name"], sender["agent_id"]) != (env["mail_instance"], env["sender"], env["sender_id"]):
                     raise SenderError("sender-changed", sent=False)
-                peer = session.lookup(env["recipient"])
+                if policy == "running_agents":
+                    candidate = self._running_candidates().get(env["recipient"])
+                    if not candidate or candidate["program"] != env["recipient_program"]:
+                        raise SenderError("recipient-changed", sent=False)
+                    peer = session.pin_running_peer(env["recipient"], candidate["program"])
+                    if not self._matches_candidate(candidate, sender, peer):
+                        raise SenderError("recipient-changed", sent=False)
+                else:
+                    peer = session.lookup(env["recipient"])
                 if (peer["id"], peer["project_id"], peer["program"], peer["registered_at"], peer["retired"]) != (
                         env["recipient_id"], env["recipient_project_id"], env["recipient_program"], env["recipient_registered_at"], False):
+                    raise SenderError("recipient-changed", sent=False)
+                if policy == "running_agents" and (
+                        self.recipient_policy() != policy
+                        or not self._matches_candidate(self._running_candidates().get(env["recipient"]), sender, peer)):
                     raise SenderError("recipient-changed", sent=False)
                 result = session.send(to=env["recipient"], subject=env["subject"], body_md=env["body_md"], thread_id=env["thread_id"])
         except SenderError as exc:
