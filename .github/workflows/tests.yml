@@ -254,15 +254,17 @@ jobs:
     runs-on: macos-latest
     strategy:
       fail-fast: false
+      max-parallel: 5
       matrix:
         # README が「3.11 以上」と書く以上、両端を機械で押さえる。"3.x" 単独だと
         # 下限は誰も踏まないし、新しい Python が出た日に上限が黙って動く。
         # 3.10 は 2026-09-04 に対応から外した（import は通るが mail のテストが 38 件落ちる）。
         # macOS の job は同時に 5 つまでで、1 本に約 1 時間かかる。PR ごとに 3 本回すと
         # PR と master push は 3.12 のみ。全件は4シャード、shadowは比較用に単一job。
-        # 3.11・3.14 は日次と手動の全件検証で必ず回す。
-        include: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[{"python-version":"3.11","shard":0},{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4},{"python-version":"3.14","shard":0}]' || (needs.docs.outputs.scope == 'all' && '[{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4}]' || '[{"python-version":"3.12","shard":0}]')) }}
-    name: tests (python ${{ matrix.python-version }}${{ matrix.shard != 0 && format(', shard {0}/4', matrix.shard) || '' }})
+        # 3.11・3.14 は日次と手動の全件検証で必ず回す。各2分割し、
+        # 3.12 の Ubuntu 移管とは独立に macOS の全件を保持する。
+        include: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[{"python-version":"3.11","shard":1},{"python-version":"3.11","shard":2},{"python-version":"3.14","shard":1},{"python-version":"3.14","shard":2},{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4}]' || (needs.docs.outputs.scope == 'all' && '[{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4}]' || '[{"python-version":"3.12","shard":0}]')) }}
+    name: tests (python ${{ matrix.python-version }}${{ matrix.shard != 0 && format(', shard {0}/{1}', matrix.shard, matrix.python-version == '3.12' && 4 || 2) || '' }})
     steps:
       - uses: actions/checkout@v4
         with:
@@ -327,15 +329,20 @@ jobs:
           replay_args=()
           while IFS= read -r file; do replay_args+=("--ignore=$file"); done <<< "$files"
           set --
-          if [[ "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 ]]; then
-            case "${MACOS_SHARD:-0}" in
-              1|2|3|4) ;;
-              *) echo "Invalid macOS shard" >&2; exit 1 ;;
+          if [[ "$TEST_SCOPE" == all ]]; then
+            case "$PYTHON_VERSION:${MACOS_SHARD:-0}" in
+              3.12:[1-4]) shard_total=4 ;;
+              3.11:[12]|3.14:[12]) shard_total=2 ;;
+              *) echo "Invalid macOS compatibility shard" >&2; exit 1 ;;
             esac
-            ignored=$(python3 -m scripts.ci_shard_files --ignore "$MACOS_SHARD" 4)
+            ignored=$(python3 -m scripts.ci_shard_files --ignore "$MACOS_SHARD" "$shard_total")
             while IFS= read -r file; do
               [[ -z "$file" ]] || replay_args+=("--ignore=$file")
             done <<< "$ignored"
+          elif [[ "$PYTHON_VERSION:${MACOS_SHARD:-0}" != 3.12:0 ]]; then
+            echo "Invalid macOS shadow shard" >&2; exit 1
+          fi
+          if [[ "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 ]]; then
             set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-macos-shard="$MACOS_SHARD" \
               --ci-linux-evidence="$RUNNER_TEMP/macos-$MACOS_SHARD.json" \
               --ci-linux-timing="$RUNNER_TEMP/macos-timing-$MACOS_SHARD.json"
