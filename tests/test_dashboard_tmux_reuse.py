@@ -67,20 +67,20 @@ def test_an_inflight_lineage_observation_cannot_restore_invalidated_parents(monk
         if snapshot == "Before":
             entered.set()
             assert release.wait(5)
-        return SimpleNamespace(returncode=0, stdout=f"PARENT_AGENT={snapshot}")
+        return SimpleNamespace(returncode=0, stdout=f"PARENT_AGENT={snapshot}\nAGENTSTACK_PROJECT_KEY=/scope\n")
 
     monkeypatch.setattr(graph_data.shutil, "which", lambda _: "fixture-tmux")
     monkeypatch.setattr(graph_data.subprocess, "run", tmux)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        old = pool.submit(graph_data._live_parents)
+        old = pool.submit(graph_data._live_parents, "/scope")
         try:
             assert entered.wait(2)
             parent[0] = "After"
             server.invalidate_display_reuse()
         finally:
             release.set()
-        assert old.result(timeout=2) == {"Child": "Before"}
-    assert graph_data._live_parents() == {"Child": "After"}
+        assert old.result(timeout=2) == {}
+    assert graph_data._live_parents("/scope") == {"Child": "After"}
 
 
 def _fake_tmux(tmp_path, sessions, pid="100"):

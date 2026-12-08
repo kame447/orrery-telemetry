@@ -294,7 +294,7 @@ def test_instance_graph_and_mobile_mail_use_the_verified_project_id(instance_ros
     monkeypatch.setattr(graph_data, "DB_PATH", str(tmp_path / "unused-legacy-graph.sqlite3"))
     monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", "")
     monkeypatch.setattr(graph_data, "PROJECT_ID", 1)
-    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
     monkeypatch.setattr(server, "_GRAPH_CACHE", {"ts": 0, "data": None, "mail": None})
     with real_dashboard() as dashboard:
         def get(route):
@@ -327,7 +327,7 @@ def test_instance_mixed_graph_promotes_one_verified_snapshot(instance_roster, mo
     from dashboard import graph_data
 
     monkeypatch.setitem(sys.modules, "graph_data", graph_data)
-    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
     statements = []
     open_verified = server._db
 

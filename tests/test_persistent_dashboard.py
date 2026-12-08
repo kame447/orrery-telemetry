@@ -685,7 +685,7 @@ def test_network_keeps_a_running_bridge_past_the_activity_cutoff(bridge_roster, 
             """)
     monkeypatch.setattr(graph_data, "DB_PATH", server.DB_PATH)
     monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", "/fixture/project")
-    monkeypatch.setattr(graph_data, "_live_parents", lambda: {})
+    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
     monkeypatch.setattr(server, "_raw_graph", graph_data.build_graph)
     assert "BridgeBot" not in {row["name"] for row in server.graph_payload(1, False)["nodes"]}
     with _bridge_process(profiles):

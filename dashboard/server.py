@@ -5553,13 +5553,17 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool,
     return keep, mx, sessions, codex_apps, process_tree
 
 
-def _graph_response(days: float, show_all: bool, spawn_only: bool) -> dict:
-    """The /api/graph body. spawn_only computes nothing per row."""
+def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only: bool = False) -> dict:
+    """Graph projections omit per-row enrichment; spawn takes precedence."""
+    topology_only = topology_only and not spawn_only
     try:
         with _display_observation_scope():
             if spawn_only:
                 payload = {"nodes": [], "edges": [], "spawn_only": True,
                            **graph_spawn_payload(days, show_all)}
+            elif topology_only:
+                payload = {"nodes": [], "topology_only": True,
+                           **graph_spawn_payload(days, show_all, include_communication=True)}
             else:
                 payload = graph_payload(days, show_all)
     except _GraphMailScopeUnavailable:
@@ -5571,18 +5575,19 @@ def _graph_response(days: float, show_all: bool, spawn_only: bool) -> dict:
                        "invalid_count": 0, "fields": {},
                    },
                    "degraded": True,
-                   **({"spawn_only": True} if spawn_only else {})}
+                   **({"spawn_only": True} if spawn_only else
+                      {"topology_only": True} if topology_only else {})}
     payload["ts"] = int(time.time())
     return payload
 
 
-def graph_spawn_payload(days: float, show_all: bool) -> dict:
+def graph_spawn_payload(days: float, show_all: bool, *, include_communication: bool = False) -> dict:
     """Only the parent/child lineage, for `spawn_only` callers (the cockpit).
 
     The cockpit polls this every 6 s. It never needed the per-row resume
     capability, Mail fields or runtime reads of the full payload, which cost
     one or two SQLite connections per row (AUDIT 2026-10-01)."""
-    g = _raw_graph(lineage_only=True)
+    g = _raw_graph() if include_communication else _raw_graph(lineage_only=True)
     nodes = g.get("nodes", [])
     if show_all:
         keep = {n["name"] for n in nodes}
@@ -5596,11 +5601,16 @@ def graph_spawn_payload(days: float, show_all: bool) -> dict:
         if _INSTANCE_SCOPE is not None and isinstance(g.get("mail_instance_id"), str) and not g.get("error")
         else {}
     )
-    return {
+    payload = {
         "spawn": [s for s in g.get("spawn", []) if s["source"] in keep and s["target"] in keep],
         **_graph_health(g),
         **graph_scope,
     }
+    if include_communication:
+        pairs = {(e["source"], e["target"]) for e in g.get("edges", [])
+                 if e["source"] in keep and e["target"] in keep}
+        payload["edges"] = [{"source": a, "target": b} for a, b in sorted(pairs)]
+    return payload
 
 
 @_with_registration_batch
@@ -18350,10 +18360,11 @@ class Handler(BaseHTTPRequestHandler):
             # lineage.  The ORRERY cockpit is one — it was pulling the full
             # node+edge payload every 6s just to read `spawn` out of it.
             spawn_only = (q.get("spawn_only") or ["0"])[0] in ("1", "true")
-            key = ("graph", days, show_all, spawn_only)
+            topology_only = not spawn_only and (q.get("topology_only") or ["0"])[0] in ("1", "true")
+            key = ("graph", days, show_all, spawn_only, topology_only)
 
             def compute_graph():
-                return json.dumps(_graph_response(days, show_all, spawn_only),
+                return json.dumps(_graph_response(days, show_all, spawn_only, topology_only),
                                   ensure_ascii=False).encode()
 
             try:
