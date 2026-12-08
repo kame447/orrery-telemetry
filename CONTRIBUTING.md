@@ -74,9 +74,13 @@ The exact reviewed case list, not the timing data, defines coverage.
 Each shard uploads a separately named ledger and timing artifact. The split
 gate requires all four macOS and both Ubuntu ledgers and rejects missing,
 misassigned, duplicated or failed cases. The distribution build runs once
-on shard 1. Python 3.11 and 3.14 retain their unsharded full macOS suite
-outside the pane replay lane. Shadow comparisons remain unsharded so the
-selected and full reports are compared without weakening their coverage.
+on shard 1. Python 3.11 and 3.14 each run two deterministic, disjoint file shards
+of the full macOS suite outside the pane replay lane, with the distribution
+build on shard 1. The aggregate requires both shards for each version; the
+exact OS case ledger applies only to Python 3.12. Scheduled and manual
+macOS matrices allow at most five concurrent jobs. Shadow comparisons
+remain unsharded so the selected and full reports are compared without
+weakening their coverage.
 
 The four pane replay test files run on Ubuntu. Same-repository PRs in
 `kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129`,
