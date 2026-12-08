@@ -145,11 +145,33 @@ def test_dns_rebinding_host_and_cross_origin_are_refused(make_gateway, keys):
     assert status == 200
 
 
-def test_body_limits_batches_and_protocol_versions(make_gateway, keys):
+@pytest.mark.parametrize("length", [64 * 1024 + 1, 70 * 1024 + 2, 2**32])
+def test_oversized_body_is_refused_before_upload(make_gateway, keys, dashboard, length):
+    config, _ = make_gateway()
+    # Send only headers: an early refusal can reset a simultaneous body upload
+    # on macOS. The server must reject the length without waiting for any body.
+    status, headers, body = post(
+        config, None, token=keys.mint(), raw=b"",
+        headers={"Content-Length": str(length)},
+    )
+    assert status == 413
+    assert headers["Connection"] == "close"
+    assert body == {"error": "payload_too_large"}
+    assert dashboard.requests == []
+
+
+def test_body_at_limit_is_accepted(make_gateway, keys, dashboard):
+    config, _ = make_gateway()
+    payload = json.dumps(rpc("ping")).encode()
+    status, _, body = post(config, None, token=keys.mint(), raw=payload.ljust(64 * 1024, b" "))
+    assert status == 200
+    assert body == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    assert dashboard.requests == []
+
+
+def test_batches_and_protocol_versions(make_gateway, keys):
     config, _ = make_gateway()
     token = keys.mint()
-    status, _, _ = post(config, None, token=token, raw=b"{" + b" " * (70 * 1024) + b"}")
-    assert status == 413
     status, _, body = post(config, [rpc("ping"), rpc("ping", id=2)], token=token)
     assert body["error"]["code"] == -32600
     status, _, _ = post(config, rpc("ping"), token=token, headers={"MCP-Protocol-Version": "1999-01-01"})
