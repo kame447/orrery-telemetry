@@ -381,3 +381,19 @@ def test_sender_requires_a_complete_current_registration(monkeypatch, field, val
     _, registration, _ = _sender_rig(monkeypatch)
     registration[field] = value
     assert server._idle_watch_sender(P, "Parent", EV) == ("", "")
+
+
+@pytest.mark.parametrize("field,value", [("created", None), ("session_id", ""),
+                                         ("pane_pid", 0), ("server_pid", "")])
+def test_sender_rejects_unknown_tmux_generation(monkeypatch, field, value):
+    _, _, session = _sender_rig(monkeypatch)
+    session[field] = value
+    assert server._idle_watch_sender(P, "Parent", EV) == ("", "")
+
+
+@pytest.mark.parametrize("disabled_before_recheck", [False, True])
+def test_sender_respects_disabled_mail_before_and_after_recheck(monkeypatch, disabled_before_recheck):
+    _, _, session = _sender_rig(monkeypatch)
+    prior = {"Kid": {**session, "mail_disabled": "1" if disabled_before_recheck else ""}}
+    session["mail_disabled"] = "" if disabled_before_recheck else "1"
+    assert server._idle_watch_sender(P, "Parent", EV, sessions=prior) == ("", "")

@@ -11335,6 +11335,18 @@ def _idle_watch_evidence(evidence: dict) -> str:
     return "\n".join(f"- {n}: {e['state']} ({e['seconds']}s)" for n, e in evidence.items())
 
 
+def _idle_watch_generation(session):
+    if not session or session.get("mail_disabled") == "1":
+        return None
+    if (type(session.get("created")) is not int or session["created"] <= 0
+            or type(session.get("pane_pid")) is not int or session["pane_pid"] <= 0
+            or not isinstance(session.get("session_id"), str)
+            or re.fullmatch(r"\$[0-9]+", session["session_id"]) is None
+            or re.fullmatch(r"[1-9][0-9]*", str(session.get("server_pid", ""))) is None):
+        return None
+    return _human_wait_generation(session)
+
+
 def _idle_watch_sender(project, parent, evidence, *, sessions=None):
     """Select a current child registration and recheck its exact tmux generation."""
     sessions = tmux_state() if sessions is None else sessions
@@ -11351,7 +11363,9 @@ def _idle_watch_sender(project, parent, evidence, *, sessions=None):
         if (type(registration["id"]) is not int or registration["id"] <= 0
                 or not isinstance(registration["program"], str) or not registration["program"]):
             continue
-        generation = _human_wait_generation(session)
+        generation = _idle_watch_generation(session)
+        if generation is None:
+            continue
         env = _tmux(["show-environment", "-t", "=" + name, "PARENT_AGENT"]).strip()
         if env != "PARENT_AGENT=" + parent:
             continue
@@ -11364,7 +11378,7 @@ def _idle_watch_sender(project, parent, evidence, *, sessions=None):
             current = tmux_state().get(name)
             if (state.get("parent_agent") == parent and token
                     and secrets.compare_digest(token, state.get("registration_token", ""))
-                    and current and _human_wait_generation(current) == generation):
+                    and _idle_watch_generation(current) == generation):
                 return name, token
         except Exception:
             continue
