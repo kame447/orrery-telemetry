@@ -219,6 +219,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
           "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist uv -e ./packages/agentstack_mail
           echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Check every planned case of this shard is still collected
+        env:
+          PYTHONPATH: .:packages/agentstack_mail/src
+          UBUNTU_SHARD: ${{ matrix.shard }}
+        run: python3 -m scripts.ci_linux_test_plan check-collected "$UBUNTU_SHARD"
       - name: Run the migrated full cases
         env:
           PYTHONPATH: .:packages/agentstack_mail/src
