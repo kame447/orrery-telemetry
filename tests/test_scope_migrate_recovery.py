@@ -145,7 +145,8 @@ class MailFixture:
         try:
             result = self.controller("start")
         except AssertionError as exc:
-            raise AssertionError(self.log.read_text() if self.log.exists() else str(exc)) from exc
+            log = self.log.read_text() if self.log.exists() else ""
+            raise AssertionError(log or str(exc)) from exc
         assert not self.marker.exists()
         started = re.search(r"^ORRERY Mail started \(pid (\d+),", result.stdout, re.MULTILINE)
         return int(started.group(1)) if started else None
@@ -168,6 +169,19 @@ class MailFixture:
             socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
         with (self.source.mail.parent / "runtime/authority.lock").open() as authority:
             fcntl.flock(authority, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_mail_start_preserves_controller_failure_when_log_is_empty(tmp_path):
+    mail = MailFixture.__new__(MailFixture)
+    mail.log = tmp_path / "mail.log"
+    mail.log.write_text("")
+
+    def fail(command):
+        raise AssertionError(("", "fixture runner still starting; endpoint port closed"))
+
+    mail.controller = fail
+    with pytest.raises(AssertionError, match="fixture runner still starting; endpoint port closed"):
+        mail.start()
 
 
 class BridgeFixture:

@@ -13,7 +13,8 @@ DRIVER_INCOMPATIBLE = 4
 
 async def probe(parameters):
     relay = Relay(SCHEMAS["windows"], None, lambda: parameters, timeout=3)
-    async with AsyncExitStack() as stack:
+    stack = AsyncExitStack()
+    try:
         try:
             await relay._open(stack)
         except ScreenError:
@@ -25,6 +26,10 @@ async def probe(parameters):
         if result.isError or effect in ("refused", "partial", "suspected_noop", "unverifiable"):
             return DRIVER_UNAVAILABLE
         return 0
+    finally:
+        # Drain/close the relay through its guarded cleanup path. A pending
+        # stdio notification must not replace a known schema result on exit.
+        await relay._stop(stack, "driver-probe-finished")
 
 
 def main():
