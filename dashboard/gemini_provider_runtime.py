@@ -233,8 +233,7 @@ def _catalog_item(models: list[str]) -> dict:
                        "default": cli_available, "reason": None if cli_available else "runtime_not_prepared"}],
         "models": list(models),
         "default_model": models[0],
-        "efforts": [effort for effort in _EFFORTS
-                    if any(effort in levels for levels in model_efforts.values())],
+        "efforts": list(_EFFORTS),
         "model_efforts": model_efforts,
         "effort_default": "" if CAPABILITIES["effort_required"] else "high",
         "provider_key": "google",
