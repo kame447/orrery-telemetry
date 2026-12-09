@@ -58,6 +58,9 @@ multiple components.
 The `selected tests passed` check verifies each planned job, including each
 macOS Python version individually.
 PRs and pushes to `master` use Python 3.12 on macOS when that job runs.
+PRs, master pushes and manual runs use `macos-26-intel`; the existing daily
+schedule keeps `macos-latest` ARM coverage. All macOS test shards and evidence
+gates remain required. This separates PR progress from ARM runner capacity.
 Pushes to `master`, the daily run at 18:17 UTC, and manual dispatch run all
 suites on the existing platforms. The daily and manual runs test Python 3.11,
 3.12 and 3.14 on macOS.
