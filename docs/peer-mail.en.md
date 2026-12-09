@@ -74,7 +74,7 @@ No extra tools or special arguments are required:
 - **Reply**:
   - Agents with `reply_message(message_id=...)` reply directly to `Alpha@machine-a` and the server routes it back to `machine-a`.
   - Bound-proxy agents without `reply_message` (child Claude, Codex, Antigravity) reply with normal `send_message(to=["Alpha@machine-a"], thread_id=..., ...)`.
-- **Sleeping or Unreachable Peers**: Transient network/connection errors retry once after 1.0s with the exact same `delivery_id`, then fail fast (no outbox queue) with `PEER_UNREACHABLE` so the agent knows the peer machine may be asleep or disconnected and can retry later. Missing or retired remote recipients return `RECIPIENT_NOT_FOUND` or `AGENT_RETIRED`.
+- **Remote delivery results**. Mail delivers to local recipients first and sends to remote machines in parallel. Each machine receives one recipient at a time, with a shared five-second budget for remote delivery. Transient connection errors before the POST are retried once with the same `delivery_id` if time remains. If the connection fails, Mail also returns `PEER_UNREACHABLE` for the remaining recipients on that machine. Recipients whose POST cannot start before the deadline get `PEER_DELIVERY_NOT_SENT`. If the POST starts and the sender cannot confirm receipt, it returns `PEER_DELIVERY_UNCONFIRMED` without retry advice because the message may have arrived. Missing or retired remote recipients return `RECIPIENT_NOT_FOUND` or `AGENT_RETIRED`.
 
 ---
 
@@ -123,6 +123,21 @@ Run a self-contained two-server mTLS loopback check (never touching `~/.agentsta
 
 ---
 
-## 7. Known limitations
+## 7. Operating agents on another machine, and what needs updating
+
+These features need the other machine's Mail to allow the relay they use. Update ORRERY Telemetry on both machines and restart Mail ([Update a running ORRERY Mail service](agentstack-mail-update.en.md)). When the other machine is older, the right-hand column applies. API 73 is Telemetry's API generation (`api` in `GET /api/version`).
+
+| Feature | Machines to update | When the other machine is older |
+| --- | --- | --- |
+| Make an agent on another machine the parent of a child (`parent` set to `name@machine` in the launch API) | The machine that starts the child (API 73 or later) and the parent machine's Mail | The launch is refused (`remote_parent_upgrade_required`) |
+| Change the role of an agent on another machine | Both (API 73 or later) | The relay is refused and the role stays as it was |
+| Exit an agent on another machine | Both | As before, it cannot be stopped from another machine. The agent's own machine decides whether it may stop, with the same one-use permission as the phone |
+| Send Tab, Backspace, Ctrl-C and characters to a terminal on another machine; a refused key comes back with its reason | The agent's machine | Only arrows, Enter and Esc arrive |
+| Fit a terminal on another machine to the viewer's size, and scroll back with PageUp, PageDown and the wheel | ORRERY and Telemetry on the agent's machine, ORRERY on the viewer's machine | As before, the size is not fitted and the scroll keys are not sent |
+| Open Mail from the line between two agents on the same other machine, in the network graph or the phone graph | Both | That Mail does not open |
+
+---
+
+## 8. Known limitations
 
 A Reader on another machine cannot open PDFs or videos larger than 16 MiB.

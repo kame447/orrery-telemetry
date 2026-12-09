@@ -12,9 +12,12 @@ SOURCE = (Path(__file__).resolve().parents[1] / "dashboard/mobile/mobile.js").re
 
 def test_status_runs_only_while_the_receipt_is_unknown():
     body = SOURCE[SOURCE.index("async function status(){"):]
-    assert body.split("\n", 2)[1].lstrip().startswith("if(phase!=='unknown'||!receipt||operationController)return;")
+    assert body.split("\n", 2)[1].lstrip().startswith(
+        "if(phase!=='unknown'||!receipt||receipt.nativeQueue||operationController)return;")
 
 
 def test_a_check_receipt_button_only_acts_for_the_receipt_it_was_drawn_for():
     assert ("{const shown=receipt;actions.append(action('Check receipt','terminal-primary',"
-            "()=>{if(receipt===shown&&phase==='unknown')status();}));}") in SOURCE
+            "()=>{if(receipt===shown&&!shown?.nativeQueue&&phase==='unknown')status();}));}") in SOURCE
+    assert ("{const shown=receipt;box.append(action('Check receipt','',"
+            "()=>{if(receipt===shown&&!shown?.nativeQueue&&phase==='unknown')status();}));}") in SOURCE
