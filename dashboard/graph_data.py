@@ -153,8 +153,11 @@ def _live_parents(project_key: str) -> dict[str, str]:
     env = {**os.environ, "LC_ALL": "C.UTF-8"}
     try:
         listing = subprocess.run(
-            listing_args,
-            capture_output=True, text=True, timeout=5, env=env,
+            [tmux, "list-sessions", "-F",
+             "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}"],
+            capture_output=True, text=True, timeout=5,
+            # A C-locale client gets the TABs back as "_".
+            env={**os.environ, "LC_ALL": "C.UTF-8"},
         )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return {}

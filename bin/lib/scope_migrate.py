@@ -894,7 +894,9 @@ def _legacy_inspect_sessions(settings: dict, *, offline: bool = False
         done = subprocess.run(
             [tmux, "list-panes", "-a", "-F",
              "#{session_name}\t#{pane_current_command}\t#{pane_current_path}"],
-            capture_output=True, text=True, timeout=5, env={**os.environ, "LC_ALL": "C.UTF-8"})
+            capture_output=True, text=True, timeout=5,
+            # UTF-8 keeps the TABs; the C part keeps tmux's errors in English.
+            **({"env": dict(os.environ, LC_ALL="C.UTF-8")} if offline else {}))
     except (OSError, subprocess.SubprocessError):
         done = None
     if done is None or done.returncode != 0:
