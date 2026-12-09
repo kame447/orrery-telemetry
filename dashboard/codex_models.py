@@ -92,9 +92,31 @@ def _capture(command: list[str], timeout: float) -> bytes | None:
                     os.killpg(process.pid, signal.SIGKILL)
                 else:
                     process.kill()
-            except ProcessLookupError:
-                pass
-            process.communicate()
+            except OSError:
+                # A group can disappear or reject a signal while the probe exits.
+                # Popen owns this direct child and guards against a reaped PID.
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                process.communicate(timeout=timeout)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                # An escaped descendant can still hold stdout open. Never let
+                # cleanup turn a bounded version probe into an unbounded wait.
+                # Windows communicate() leaves reader threads holding the
+                # stream locks; let those threads close their own handles.
+                if os.name == "posix":
+                    for stream in (process.stdout, process.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                try:
+                    process.wait(timeout=timeout)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         return None
 
 
