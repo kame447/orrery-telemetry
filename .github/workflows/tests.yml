@@ -263,7 +263,9 @@ jobs:
     # 対応 OS は macOS（README「対応環境」）。ubuntu で回すと launchd / launchctl /
     # mailctl の rehearsal が環境不在で落ち、対応外の失敗と本物の回帰が混ざる。
     # 2026-09-03 の公開まで ubuntu で 22 run 連続赤だったのはこれ。
-    runs-on: macos-latest
+    # Keep ARM coverage in the existing scheduled lane; avoid its exhausted
+    # hosted capacity blocking every PR and master push. No test gate is skipped.
+    runs-on: ${{ github.event_name == 'schedule' && 'macos-latest' || 'macos-26-intel' }}
     strategy:
       fail-fast: false
       max-parallel: 5
