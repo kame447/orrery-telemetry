@@ -14394,10 +14394,13 @@ _SPAWN_REASON_PREFIX = "[spawn_child] reason: "
 _SPAWN_LOG_LOCK = threading.Lock()
 
 
-def _archive_spawn_log(log):
-    """Append one completed launch to the existing dashboard history."""
+def _archive_spawn_log(log, *, completed: bool):
+    """Retain private per-launch output until the launcher has been reaped."""
     path = Path(log.name)
     log.close()
+    if not completed:
+        logging.warning("Launcher completion or cleanup unconfirmed; retained output at %s", path)
+        return
     try:
         with _SPAWN_LOG_LOCK, path.open("rb") as source, (path.parent / "spawn.log").open("ab") as history:
             shutil.copyfileobj(source, history)
@@ -15596,6 +15599,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     token_created = False
     log_fh = None
     log_path = None
+    launcher_completed = False
 
     token_key = re.sub(r"[^A-Za-z0-9_.-]", "_", child_name)
     owner_credential = os.path.join(RUNTIME_DIR, f"agent_token_{token_key}")
@@ -15874,9 +15878,11 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
 
         def stop_launcher(*, process_group: bool) -> bool:
             """TERM the launcher; True when it exited within its grace."""
+            nonlocal launcher_completed
             try:
                 signal_launcher(signal.SIGTERM, process_group=process_group)
                 proc.wait(timeout=grace)
+                launcher_completed = True
                 return True
             except Exception:  # noqa: BLE001
                 pass
@@ -15886,6 +15892,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 pass
             try:
                 proc.wait(timeout=_SPAWN_KILL_REAP_SECONDS)
+                # Forced cleanup may leave descendant writers; retain the evidence.
             except Exception:  # noqa: BLE001
                 pass
             return False
@@ -15897,10 +15904,12 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 _spawn_launch_record(child_name, {**pending, "phase": value})
 
         def settle() -> dict:
+            nonlocal launcher_completed
             if hasattr(proc, "wait"):
                 try:
                     returncode = (_wait_spawn_with_checkout(proc, phase_file, set_phase) if phase_file
                                   else proc.wait(timeout=_SPAWN_READINESS_TIMEOUT_SECONDS))
+                    launcher_completed = True
                 except subprocess.TimeoutExpired:
                     process_group = spec.signal_process_group or phase == "checkout"
                     stopped = stop_launcher(process_group=process_group)
@@ -15990,7 +15999,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                     kill_spawn_session()
                     verdict = failed_spawn_result(f"spawn launch failed: {e}")
                 finally:
-                    _archive_spawn_log(owned_log)
+                    _archive_spawn_log(owned_log, completed=launcher_completed)
                     discard_handoff()
                 _spawn_launch_record(child_name, verdict)
 
@@ -16005,7 +16014,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         return failed_spawn_result(f"spawn launch failed: {e}")
     finally:
         if log_fh is not None:
-            _archive_spawn_log(log_fh)
+            _archive_spawn_log(log_fh, completed=launcher_completed)
 
     return result
 
