@@ -133,4 +133,32 @@ The first turn is initialization only. The real CLI init and a real hook must ag
 
 A protected private socket wakes the runner, which reads its authenticated pending notifications and submits a subsequent stream turn. Submission, notification handoff, read, ACK and completed work remain separate facts. Notification handoff does not mark a message read or acknowledged. A wake received while busy is reconsidered after the current turn.
 
-Shutdown verifies that this launch's native process group has ended before releasing only the child's declared reservations. Unknown shutdown retains reservations for explicit `resolve-ended` recovery. If the runner is force-killed (for example SIGKILL), shutdown does not run: reservations stay until they expire and the run remains of unknown end (SIGINT, SIGTERM and SIGHUP do run shutdown). To recover, confirm that no native process group remains, stop it if one does, then run `resolve-ended`. Other processes, existing services and legacy Mail are not stopped. Acceptance must distinguish real CLI, MCP, continuation, guard and shutdown observations from synthetic-provider regression tests.
+### Shutdown and declared reservations
+
+A separate supervisor is the direct parent of the native CLI. It verifies PID, birth time, UID and process group and publishes the launch record before releasing a private execution gate. Losing the runner's private lifetime channel starts cleanup. Inconclusive observation retains the unreaped direct child as an identity anchor; a runner timeout does not force-kill the supervisor. Persistent ambiguity requires investigation. The runner still handles SIGINT, SIGTERM and SIGHUP through normal shutdown.
+
+Native process-group termination and termination of every descendant are separate facts. A child that calls setsid and forks can already have been reparented before a later process snapshot. The guardian acknowledgement, supervisor cleanup receipt and `native-ended.json` prove cleanup of the recorded group; they do not prove that arbitrary detached work stopped.
+
+| Shutdown state | Declared reservations |
+| --- | --- |
+| A new launch provably never started native code | Automatically release only the exact owned row IDs pinned before launch |
+| Native code started and normal group-closure evidence exists | Retain reservations until the operator confirms detached work stopped and explicitly releases them |
+| A non-started resume, guard loss, missing/invalid receipt or observed group escape | Do not automatically release or turn group emptiness into normal closure |
+
+The ordinary reservation expiry still applies; this change does not extend leases indefinitely. An authenticated pre-launch check captures the bounded set of active owned rows whose paths exactly match the task. A later release-and-reacquire by the same actor creates different IDs and is not released. Another actor's rows are never selected by path. Renewal of the same row is not a new generation. Empty snapshots release nothing; missing, malformed or truncated snapshots are refused.
+
+After normal closure of a started native group, `launch/runs/<launch-id>/antigravity/reservation-hold.json` records the reason, `termination_scope=recorded-native-process-group`, exact IDs, owner context/intent/task digests and a stable manual request ID. The terminal prints its location. `retained-at-exit` is historical evidence, not a claim that those leases remain active after an explicit release or expiry.
+
+After checking that detached background work has stopped, the operator explicitly runs the following with the real context, repository and launch ID. This command does not discover or terminate arbitrary descendants.
+
+```sh
+python -P -m agentstack_mail.fresh_client release-native-reservations \
+  --context /absolute/client/context.json \
+  --wrapper-root /absolute/orrery-telemetry \
+  --launch-id LAUNCH_ID \
+  --confirm-descendants-stopped
+```
+
+The command revalidates the current launch, authenticated owner, context/intent/task, closure evidence and pinned IDs before calling the regular `release_reservations` operation. It refuses stale launches and changed records. An uncertain result is never automatically retried. A later explicit invocation uses the same saved request ID, without selecting paths again or inventing another request. It neither closes an unknown run nor fabricates a supervisor cleanup receipt.
+
+`resolve-ended` still requires the original cleanup receipt for a native-started run. Safe closure after owner/guardian loss without that receipt remains unimplemented at this stage. Do not guess a process target or rewrite evidence to pretend recovery succeeded. Other processes, existing services and legacy Mail are not stopped. Distinguish real CLI acceptance from synthetic-provider regression tests.
