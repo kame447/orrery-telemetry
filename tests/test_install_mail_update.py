@@ -1028,8 +1028,11 @@ def test_auto_that_cannot_switch_keeps_the_running_build_and_succeeds(tmp_path, 
         assert run.returncode == 0, run.stdout + run.stderr
         assert "ORRERY Mail was not updated" in run.stderr
         assert "install.sh --update-mail" in run.stderr
-        assert _result_line(run.stdout)["result"] == result
-        assert _result_line(run.stdout)["reason"] == reason
+        # Show the installer's own refusal text so an intermittent failure names its cause.
+        shown = "\n".join(line for line in (run.stdout + run.stderr).splitlines()
+                          if line.startswith(("mail-result: ", "warning: ORRERY Mail was not")))
+        assert _result_line(run.stdout)["result"] == result, shown
+        assert _result_line(run.stdout)["reason"] == reason, shown
         assert _result_line(run.stdout)["running"] == "fixture-old"
         assert stack.runner() == str(old_render / "run-agentstack-mail.sh")
         _wait_health(stack.mail_url)
