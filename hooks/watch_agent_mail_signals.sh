@@ -448,16 +448,31 @@ def prune_state(data, inventory, now):
 compound = f"{agent}:{msg_key}"
 p = Path(path)
 p.parent.mkdir(parents=True, exist_ok=True)
-# Read the signal tree before taking the state lock: a slow or failing scan
-# must never delay or prevent storing this delivery result. The snapshot is
-# only used to protect live rows; a notification created concurrently has a
-# different id and cannot match an old row.
+# A worker can publish a newly delivered row after this inventory was read.
+# Pin the state generation before scanning and prune only if it is unchanged
+# under the writer lock. Atomic state replacement changes the file identity;
+# an open handle also prevents reuse of its inode during the scan.
 inventory = None
+inventory_state = None
 if signals_dir:
     try:
+        try:
+            inventory_state = p.open("rb")
+        except FileNotFoundError:
+            pass
         inventory = signal_inventory(Path(signals_dir), key_helper)
     except Exception:
         inventory = None
+
+
+def inventory_matches_state():
+    try:
+        current = p.stat()
+    except FileNotFoundError:
+        return inventory_state is None
+    if inventory_state is None:
+        return False
+    return os.path.samestat(current, os.fstat(inventory_state.fileno()))
 # 配送 worker を background 化したため複数プロセスが同時に state を read-modify-
 # write する。flock で直列化しないと key の lost-update が起きる (success が消え
 # て二重 inject)。lock は同一 fd close / プロセス死で自動解放されるので hang し
@@ -514,7 +529,8 @@ try:
     data[compound] = entry
     if inventory is not None:
         try:
-            data = prune_state(data, inventory, now)
+            if inventory_matches_state():
+                data = prune_state(data, inventory, now)
         except Exception:
             # Pruning is housekeeping; the delivery result above still lands.
             pass
@@ -524,6 +540,8 @@ try:
     if waiting:
         print(waiting)
 finally:
+    if inventory_state is not None:
+        inventory_state.close()
     fcntl.flock(lock, fcntl.LOCK_UN)
     lock.close()
 PY
