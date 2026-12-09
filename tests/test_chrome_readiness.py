@@ -91,7 +91,7 @@ def _patch_running_codex(monkeypatch):
     monkeypatch.setattr(
         server,
         "agentmail_state",
-        lambda: (
+        lambda *, instruction_names=None: (
             {
                 AGENT: {
                     "model": "GPT 5.6",
