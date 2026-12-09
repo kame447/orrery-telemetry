@@ -22,6 +22,7 @@ import pytest
 
 from dashboard import mobile_relay as relay
 from test_dashboard_help_map import _WebSocket
+from browser_startup import throwaway_chrome_argv
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -669,16 +670,15 @@ def _mobile_chromium_page(origin: str, width: int = 412, height: int = 860):
     cdp_port = _free_port()
     profile = tempfile.mkdtemp(prefix="orrery-mobile-physics-")
     proc = subprocess.Popen(
-        [
+        throwaway_chrome_argv(
             chrome,
+            profile,
             "--headless=new",
             "--no-sandbox",
             "--disable-gpu",
-            "--password-store=basic",
             f"--remote-debugging-port={cdp_port}",
-            f"--user-data-dir={profile}",
             "about:blank",
-        ],
+        ),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

@@ -17,6 +17,7 @@ import pytest
 
 from mobile_reader_browser import serve_reader
 from test_dashboard_help_map import _WebSocket
+from browser_startup import throwaway_chrome_argv
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_PORTS = {8765, 8770, 8791}
@@ -86,14 +87,12 @@ def _cdp_endpoint(tmp_path: Path):
     port = _free_port()
     profile = tmp_path / "chrome-profile"
     profile.mkdir(parents=True, exist_ok=True)
-    cmd = [
+    cmd = throwaway_chrome_argv(
         binary,
+        profile,
         "--headless=new",
         "--remote-debugging-address=127.0.0.1",
         f"--remote-debugging-port={port}",
-        f"--user-data-dir={profile}",
-        "--use-mock-keychain",
-        "--password-store=basic",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",
@@ -102,7 +101,7 @@ def _cdp_endpoint(tmp_path: Path):
         "--disable-default-apps",
         "--disable-extensions",
         "--disable-dev-shm-usage",
-    ]
+    )
     if os.geteuid() == 0:
         cmd.append("--no-sandbox")
     env = dict(os.environ)

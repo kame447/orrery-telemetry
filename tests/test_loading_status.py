@@ -20,6 +20,7 @@ import pytest
 from dashboard import global_page, mobile_relay as relay, server as dashboard
 from test_dashboard_help_map import _WebSocket
 from test_multimachine_physics_controls import _find_chrome, _free_port
+from browser_startup import throwaway_chrome_argv
 
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_DIR = ROOT / "dashboard"
@@ -382,16 +383,15 @@ def _chromium_page(url: str, *, mobile: bool = False, init_script: str = ""):
     cdp_port = _free_port()
     profile = tempfile.mkdtemp(prefix="orrery-loading-status-")
     proc = subprocess.Popen(
-        [
+        throwaway_chrome_argv(
             chrome,
+            profile,
             "--headless=new",
             "--no-sandbox",
             "--disable-gpu",
-            "--password-store=basic",
             f"--remote-debugging-port={cdp_port}",
-            f"--user-data-dir={profile}",
             "about:blank",
-        ],
+        ),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
