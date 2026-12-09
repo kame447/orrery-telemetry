@@ -1423,7 +1423,7 @@ def _clipped_hermes_fixture(submission, notice, *, width=64):
 def test_hermes_needs_identity_evidence_before_a_clipped_notice_trailer(
         separator, hint_name, visible_body_cells):
     submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
-    width = 44
+    width = 60  # narrower than the hinted trailer, so it wraps
     head = 'ORRERY Mail notification: message #42 from Sender [normal]: Subject'
     if hint_name == 'NOTICE_PREVIEW_HINT':
         head += submission['NOTICE_PREVIEW']
@@ -1950,7 +1950,7 @@ def test_claude_shortens_the_subject_of_a_bodyless_notice_to_fit(monkeypatch, tm
     subject = '件' * 73
     notice = head + subject + submission['NOTICE_FETCH']
 
-    result, pasted, waits = _submit_claude_at(monkeypatch, tmp_path, 55, 6, 2, notice)
+    result, pasted, waits = _submit_claude_at(monkeypatch, tmp_path, 70, 6, 2, notice)
 
     assert result == 'accepted' and not waits
     [short] = pasted

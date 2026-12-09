@@ -143,17 +143,21 @@ NOTICE_HEAD = re.compile(r'^ORRERY Mail notification: message (?:#(?P<id>[1-9][0
 NOTICE_PREFIX = 'ORRERY Mail notification: message from '  # older captures
 NOTICE_COMPLETE = '. Body (complete; no inbox fetch needed): '
 NOTICE_PREVIEW = '. Body preview: '
-NOTICE_PREVIEW_HINT = 'Call the ORRERY Mail fetch_inbox tool to read the rest.'
-NOTICE_FETCH_HINT = 'Please call the ORRERY Mail fetch_inbox tool to read it.'
+BODIES_HINT = ' (pass include_bodies=true)'
+# The hinted forms are what a sender emits; the plain forms are older notices.
+NOTICE_PREVIEW_HINT = 'Call the ORRERY Mail fetch_inbox tool to read the rest' + BODIES_HINT + '.'
+NOTICE_FETCH_HINT = 'Please call the ORRERY Mail fetch_inbox tool to read it' + BODIES_HINT + '.'
+PLAIN_NOTICE_PREVIEW_HINT = 'Call the ORRERY Mail fetch_inbox tool to read the rest.'
+PLAIN_NOTICE_FETCH_HINT = 'Please call the ORRERY Mail fetch_inbox tool to read it.'
 LEGACY_NOTICE_PREVIEW_HINT = 'Fetch inbox to read the rest.'
 LEGACY_NOTICE_FETCH_HINT = 'Please call fetch_inbox to read it.'
 NOTICE_PREVIEW_END = ' ... ' + NOTICE_PREVIEW_HINT
 NOTICE_FETCH = '. ' + NOTICE_FETCH_HINT
 NOTICE_TRAILER = re.compile(
     r'\s*(?:\.{3}\s+)?(?:(?:'
-    + '|'.join(map(re.escape, (NOTICE_PREVIEW_HINT, LEGACY_NOTICE_PREVIEW_HINT)))
+    + '|'.join(map(re.escape, (NOTICE_PREVIEW_HINT, PLAIN_NOTICE_PREVIEW_HINT, LEGACY_NOTICE_PREVIEW_HINT)))
     + r')|(?:\.\s+)?(?:'
-    + '|'.join(map(re.escape, (NOTICE_FETCH_HINT, LEGACY_NOTICE_FETCH_HINT)))
+    + '|'.join(map(re.escape, (NOTICE_FETCH_HINT, PLAIN_NOTICE_FETCH_HINT, LEGACY_NOTICE_FETCH_HINT)))
     + r'))$'
 )
 NOTICE_BODY = re.compile('|'.join(map(re.escape, (NOTICE_COMPLETE, NOTICE_PREVIEW))))
@@ -1460,7 +1464,7 @@ def _notice_body_marker(text):
                          if match[0] == NOTICE_COMPLETE), None)
         # A preview can open with a quote of the complete body marker.
         if complete is not None and (
-                not text.endswith((' ' + NOTICE_PREVIEW_HINT, ' ' + LEGACY_NOTICE_PREVIEW_HINT))
+                not text.endswith((' ' + NOTICE_PREVIEW_HINT, ' ' + PLAIN_NOTICE_PREVIEW_HINT, ' ' + LEGACY_NOTICE_PREVIEW_HINT))
                 or text[marker.end():complete.start()].strip()):
             return complete
     return marker
@@ -1481,12 +1485,12 @@ def _claude_notice_variants(text, *, resuming=False):
     if not base:
         return ()
     marker = _notice_body_marker(text)
-    fetch_trailer = next((trailer for trailer in (NOTICE_FETCH, '. ' + LEGACY_NOTICE_FETCH_HINT)
+    fetch_trailer = next((trailer for trailer in (NOTICE_FETCH, '. ' + PLAIN_NOTICE_FETCH_HINT, '. ' + LEGACY_NOTICE_FETCH_HINT)
                           if text.endswith(trailer)), '')
     if fetch_trailer and (marker is None or marker[0] == NOTICE_PREVIEW):
         head, body = text.removesuffix(fetch_trailer), ''
     elif marker is not None and (marker[0] == NOTICE_COMPLETE or
-                                 text.endswith((NOTICE_PREVIEW_HINT, LEGACY_NOTICE_PREVIEW_HINT))):
+                                 text.endswith((NOTICE_PREVIEW_HINT, PLAIN_NOTICE_PREVIEW_HINT, LEGACY_NOTICE_PREVIEW_HINT))):
         head, body = text[:marker.start()], text[marker.end():]
         if marker[0] == NOTICE_PREVIEW:
             body = NOTICE_TRAILER.sub('', body)
