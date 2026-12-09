@@ -83,7 +83,12 @@ _ACT_STATES = {"work", "wait", "question", "ask", "stalled"}
 
 
 def project_agent(row: dict) -> dict:
-    """Fixed projection: no pane titles, commands, paths, transcripts or Mail internals."""
+    """Fixed projection: no pane titles, commands, paths or transcripts.
+
+    Instance-scope rows additionally carry the verified Mail identifiers
+    (``mail_instance_id``, ``mail_agent_id``) added by the caller. They are
+    identifiers, not credentials; no token or private Mail state is exposed.
+    """
     stall = row.get("provider_stall")
     act = row.get("act_state")
     return {

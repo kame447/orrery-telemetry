@@ -810,6 +810,36 @@ def test_running_policy_conflicts_with_spawn_only_registration(env):
     assert not env["sender"].sent
 
 
+def test_unavailable_policy_is_unreadable_not_empty_or_configured(env, dashboard):
+    """running_agents + auto_register_spawned: the policy is 'unavailable'.
+
+    The status snapshot must say the profile is unreadable (not a configured
+    empty list, and not any allowlist), no names are offered, and a preview
+    stops on recipient-policy-unavailable even for a live, pinned agent.
+    """
+    from orrery_chatgpt_mcp.dashboard import DashboardClient
+
+    running_tools(env)
+    env["sender"].pinned = {"ExampleWorker": 7}      # a list that must never be returned
+    cfg = env["make"](dashboard_url=dashboard.url, auto_register_spawned=True)
+    t = env["tools"](cfg)
+    assert t.recipient_policy() == "unavailable"
+    assert t.recipient_snapshot() is None
+    assert t.recipients() == []
+    registry = ToolRegistry(cfg, DashboardClient(dashboard.url), message_tools=t)
+    caps = registry.call(ME, "orrery_status", {})["capabilities"]
+    assert caps["message_recipient_profile"] == "profile_unavailable"
+    assert caps["message_recipients"] == []
+    assert caps["message_recipient_count"] is None
+    assert all(a["message_recipient_state"] == "profile_unavailable"
+               for a in registry.call(ME, "orrery_list_agents", {})["agents"])
+    with pytest.raises(ToolError) as exc:
+        preview(t)
+    assert exc.value.code == "sender_unavailable"
+    assert exc.value.data == {"reason": "recipient-policy-unavailable"}
+    assert env["sender"].sent == []
+
+
 @pytest.mark.parametrize("binding", [
     {"mail_agent_id": 8, "mail_instance_id": INSTANCE},
     {"mail_agent_id": 7, "mail_instance_id": "different"},
