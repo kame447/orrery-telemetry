@@ -194,7 +194,9 @@ def test_real_mail_cleanup_resume_receive_and_reply(resume, monkeypatch, tmp_pat
     monkeypatch.setenv("AGENTSTACK_MAIL_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'fixture.sqlite3'}")
     monkeypatch.setenv("AGENTSTACK_MAIL_STORAGE_ROOT", str(tmp_path / "archive"))
     monkeypatch.setenv("AGENTSTACK_MAIL_NOTIFICATIONS_SIGNALS_DIR", str(tmp_path / "signals"))
-    management = Path(tempfile.gettempdir()) / f"claude-resume-tests-{os.getpid()}"
+    # The product refuses a management socket path over 100 bytes, so this one
+    # lives under a short root; a long TMPDIR must not decide the outcome.
+    management = Path("/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()) / f"claude-resume-tests-{os.getpid()}"
     management.mkdir(mode=0o700, exist_ok=True)
     socket_id = hashlib.sha256(os.fsencode(tmp_path)).hexdigest()[:12]
     socket_path = management / f"{socket_id}.sock"
