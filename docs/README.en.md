@@ -32,6 +32,7 @@ Background architecture notes, provider/platform design decisions, and third-par
 
 ### Design & Provenance
 - [Design language](design.en.md) — Visual tokens, typography, and UI principles for the Telemetry dashboard
+- [Experimental persistent graph aggregation (disabled by default)](experimental-graph-aggregate.md) — Opt-in transaction-maintained Mail summaries
 - [第三者コンポーネント (Japanese)](third-party.md) — Provenance and licenses for bundled ORRERY Mail and third-party components
 
 ### ORRERY Mail Design Notes

@@ -62,12 +62,44 @@ Pushes to `master`, the daily run at 18:17 UTC, and manual dispatch run all
 suites on the existing platforms. The daily and manual runs test Python 3.11,
 3.12 and 3.14 on macOS.
 
-Shadow verification is on by default. For a scoped code change, the macOS
-runner records both pytest timings and failures outside the selection in the
-workflow summary. Cases recorded only as skipped are excluded. The
-aggregate check records the results of the other platform jobs. After reviewing
-those comparisons, maintainers can set the repository Actions variable
-`ORRERY_CI_SHADOW` to `off` to use the selected scope for PRs.
+The full Python 3.12 plan partitions only the reviewed exact test cases in
+`scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
+(except the separately reviewed pane replay lane). Full macOS Python 3.12
+runs are divided into four deterministic, disjoint file shards using measured
+macOS file phase durations as scheduling hints. Each file uses the maximum
+observed phase total across the two recorded successful runs; unknown files
+use the fixed median weight. Timing estimates do not guarantee wall-clock
+performance because runner worker counts and contention vary. The reviewed
+Ubuntu cases are divided into two intact-file shards using measured phase
+timings as scheduling hints; new files receive a deterministic per-case
+estimate. Both Ubuntu shards keep three xdist workers and file grouping.
+The exact reviewed case list, not the timing data, defines coverage.
+Each shard uploads a separately named ledger and timing artifact. The split
+gate requires all four macOS and both Ubuntu ledgers and rejects missing,
+misassigned, duplicated or failed cases. The distribution build runs once
+on shard 1. Python 3.11 and 3.14 each run two deterministic, disjoint file shards
+of the full macOS suite outside the pane replay lane, with the distribution
+build on shard 1. The aggregate requires both shards for each version; the
+exact OS case ledger applies only to Python 3.12. Scheduled and manual
+macOS matrices allow at most five concurrent jobs. Shadow comparisons
+remain unsharded so the selected and full reports are compared without
+weakening their coverage.
+
+The four pane replay test files run on Ubuntu. Same-repository PRs in
+`kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129`,
+or targeting master after `ORRERY_CI_PANE_SELECTED=on` is set, run
+pane replay and the Ubuntu publication and release checks when the PR only
+modifies existing `case.json` or `frame.ansi` pane replay fixtures. It may
+also add one numbered release fragment. Changes to Python test code, runtime
+code, or any other file keep the full workflow. To restore full PR coverage
+for pane changes, set the workflow's `PANE_ELIGIBLE` environment value to
+`"false"` in `tests.yml`.
+
+For a scoped code change outside pane replay, the macOS runner still runs
+both selected and full pytest and records their timings and the number of
+failures outside the selection. Keep the legacy repository Actions variable
+`ORRERY_CI_SHADOW` unset. Older workflow versions can use `off` to select
+every mapped area before shadow comparisons have validated them.
 
 Caveats learned by measurement:
 

@@ -1,5 +1,6 @@
-"""Deterministic pytest test-file sharding for CI."""
+"""Deterministic duration-balanced pytest test-file sharding for CI."""
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -12,6 +13,37 @@ EXCLUDED_DIRS = frozenset({"__pycache__", "node_modules"})
 # These files already run on Ubuntu in the fork.
 EXCLUDED_FILES = frozenset(PANE_REPLAY_TESTS)
 EXCLUDED_PREFIXES = ("tests/windows/",)
+# Advisory phase milliseconds: per-file maximum across two successful full CI runs.
+# The discovered file set and exact OS-lane case plan, not weights, define coverage.
+WEIGHTS_FILE = Path(__file__).with_name("ci_macos_shard_weights.json")
+
+
+def load_weights(path: Path = WEIGHTS_FILE) -> tuple[dict[str, int], int]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Invalid macOS shard weights")
+    weights = data.get("weights")
+    fallback = data.get("default_weight")
+    if (type(fallback) is not int or fallback <= 0 or not isinstance(weights, dict)
+        or any(not isinstance(key, str) or type(value) is not int or value <= 0
+               for key, value in weights.items())):
+        raise ValueError("Invalid macOS shard weights")
+    return weights, fallback
+
+
+def partition_shards(files, total: int, weights: dict[str, int], default_weight: int) -> list[list[str]]:
+    """Assign intact files by longest estimated duration first, with stable ties."""
+    if total < 1:
+        raise ValueError(f"invalid total shards {total}")
+    unique = set(files)
+    costs = {path: weights.get(path, default_weight) for path in unique}
+    bins: list[list[str]] = [[] for _ in range(total)]
+    loads = [0] * total
+    for path in sorted(costs, key=lambda name: (-costs[name], name)):
+        index = min(range(total), key=lambda i: (loads[i], len(bins[i]), i))
+        bins[index].append(path)
+        loads[index] += costs[path]
+    return bins
 
 
 def discover_test_files(root: Path = Path(".")) -> list[str]:
@@ -43,7 +75,8 @@ def discover_test_files(root: Path = Path(".")) -> list[str]:
 def select_shard(shard: int, total: int, root: Path = Path(".")) -> list[str]:
     if total < 1 or shard < 1 or shard > total:
         raise ValueError(f"invalid shard {shard}/{total}")
-    return [p for i, p in enumerate(discover_test_files(root)) if i % total == shard - 1]
+    weights, fallback = load_weights()
+    return partition_shards(discover_test_files(root), total, weights, fallback)[shard - 1]
 
 
 def main(args: list[str], root: Path = Path(".")) -> int:

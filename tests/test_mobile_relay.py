@@ -704,7 +704,8 @@ def test_named_portrait_requires_owner_and_published_period_roster(reader,monkey
     monkeypatch.setattr(relay.Upstream,'portrait',portrait,raising=False)
     status,headers,body=request(port,'/view/portrait?name=FixtureBot')
     assert status==200 and body==png and headers['Content-Type']=='image/png'
-    assert headers['Cache-Control'] == 'private, max-age=3600, stale-while-revalidate=604800'
+    assert headers['Cache-Control'] == 'private, no-cache, must-revalidate'
+    assert headers['ETag']
     status, headers, body = request(port, '/view/portrait?name=FixtureBot', method='HEAD')
     assert status == 200 and headers['Cache-Control'] == 'no-store' and not body
     assert calls == ['FixtureBot']
@@ -724,6 +725,49 @@ def test_named_portrait_requires_owner_and_published_period_roster(reader,monkey
     monkeypatch.setattr(relay.Upstream, 'portrait', unavailable)
     status, headers, _ = request(port, '/view/portrait?name=FixtureBot')
     assert status == 503 and headers['Cache-Control'] == 'no-store'
+
+
+def test_named_portrait_revalidates_before_conditional_response(reader, monkeypatch):
+    from test_portraits import _fixture_png
+    import hashlib
+    port, store = reader
+    known = [True]
+    png = [_fixture_png()]
+    calls = []
+    store.known_agent = lambda window, name: known[0] and window == 'day' and name == 'FixtureBot'
+    def portrait(self, name):
+        calls.append(name)
+        if png[0] is None:
+            raise OSError('fixture unavailable')
+        return png[0]
+    monkeypatch.setattr(relay.Upstream, 'portrait', portrait)
+    path = '/view/portrait?name=FixtureBot'
+    owner = {'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test'}
+    status, headers, body = request(port, path, headers=owner)
+    etag = '"' + hashlib.sha256(png[0]).hexdigest() + '"'
+    assert (status, headers['ETag'], body) == (200, etag, png[0])
+    for validator in (etag, 'W/'+etag, '"other", W/'+etag, '*'):
+        status, headers, body = request(port, path, headers=dict(owner, **{'If-None-Match':validator}))
+        assert (status, headers['ETag'], body) == (304, etag, b'')
+        assert headers['Cache-Control'] == 'private, no-cache, must-revalidate'
+        assert int(headers['Content-Length']) == len(png[0])
+    conditional = dict(owner, **{'If-None-Match':etag})
+    status, headers, body = request(port, path, headers=dict(owner, **{'If-None-Match':'"other"'}))
+    assert (status, body) == (200, png[0])
+    before = len(calls)
+    known[0] = False
+    status, headers, _ = request(port, path, headers=conditional)
+    assert status == 404 and headers['Cache-Control'] == 'no-store' and 'ETag' not in headers
+    known[0] = True
+    status, headers, _ = request(port, path, headers=dict(conditional, **{'Tailscale-User-Login':'other@example.test'}))
+    assert status == 403 and headers['Cache-Control'] == 'no-store' and 'ETag' not in headers
+    assert len(calls) == before
+    png[0] = png[0] + b'changed'
+    status, headers, body = request(port, path, headers=conditional)
+    assert status == 200 and headers['ETag'] != etag and body == png[0]
+    png[0] = None
+    status, headers, _ = request(port, path, headers=conditional)
+    assert status == 503 and headers['Cache-Control'] == 'no-store' and 'ETag' not in headers
 
 
 def test_only_allowlisted_fixed_portraits_get_private_caching(reader):

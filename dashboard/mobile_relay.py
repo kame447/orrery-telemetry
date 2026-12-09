@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import http.client
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -47,6 +48,7 @@ PORTRAIT_CACHE_CONTROL = "private, max-age=3600, stale-while-revalidate=604800"
 # Leave room to compose and return the snapshot before the phone's 8s deadline.
 AGENTS_TIMEOUT = 6
 PUSH_AGENTS_TIMEOUT = 20
+NAMED_PORTRAIT_CACHE_CONTROL = "private, no-cache, must-revalidate"
 USAGE_TIMEOUT = 30
 SPAWN_FOLDER_ROUTES = {'/view/spawn/dirs', '/view/spawn/dir-search'}
 SPAWN_ROUTES = frozenset({'/view/spawn', '/view/spawn/dirs', '/view/spawn/dir-search', '/view/spawn/status'})
@@ -878,7 +880,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.command=='HEAD':self._send(200,b'','image/png');return
             try:
                 data=Upstream(self.server.mobile_config.upstream_port).portrait(nm)
-                self._send(200,data,'image/png',cache_control=PORTRAIT_CACHE_CONTROL)
+                # Never reuse a named portrait without current owner, roster and
+                # upstream checks. Only the already-authorized response body is
+                # eligible for conditional transfer.
+                etag = '"' + hashlib.sha256(data).hexdigest() + '"'
+                validators = ','.join(self.headers.get_all('If-None-Match', []))
+                tag_pattern = r'(?:W/)?"[\x21\x23-\x7e\x80-\xff]*"'
+                matches = validators.strip() == '*' or (
+                    re.fullmatch(r'\s*' + tag_pattern + r'(?:\s*,\s*' + tag_pattern + r')*\s*', validators)
+                    and etag in [tag.removeprefix('W/') for tag in re.findall(tag_pattern, validators)]
+                )
+                self._send_headers(304 if matches else 200, len(data), 'image/png',
+                                   extra=(('ETag', etag),),
+                                   cache_control=NAMED_PORTRAIT_CACHE_CONTROL)
+                if not matches:
+                    self.wfile.write(data)
             except (OSError,ValueError):self._send(503,{'ok':False,'error':'portrait_unavailable'})
             return
         if parts.query:

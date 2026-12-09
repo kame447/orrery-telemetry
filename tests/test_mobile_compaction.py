@@ -48,7 +48,7 @@ def test_runtime_and_mobile_use_one_capture_and_clear_on_finish(monkeypatch, tmp
     monkeypatch.setattr(server, '_NATIVE_CONTEXT_CACHE', {})
     monkeypatch.setattr(server, '_provider_captures', {})
     monkeypatch.setattr(server, 'tmux_state', lambda: {name: session})
-    monkeypatch.setattr(server, 'agentmail_state', lambda: ({}, {}))
+    monkeypatch.setattr(server, 'agentmail_state', lambda **_: ({}, {}))
     monkeypatch.setattr(server, '_tmux_row_state', lambda *a: (program, 'agent', running[0], None))
     monkeypatch.setattr(server, '_tmux_run', tmux)
     for function in ('_codex_app_runtimes', '_deliverables_index', '_name_substitutions',
