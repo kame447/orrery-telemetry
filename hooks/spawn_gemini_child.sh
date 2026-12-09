@@ -75,7 +75,7 @@ Usage: spawn_gemini_child.sh [options] --resources "path1,path2" "<task>" [WORKD
 Options:
   --model MODEL           Antigravity model slug (default gemini-4-neon-high)
   --tools SPEC            macOS Computer use (screen, screen:read, or mcp:orrery-screen)
-  --effort LEVEL          low, medium, or high (default high)
+  --effort LEVEL          low, medium, high, or xhigh (default high)
   --resources CSV         resources to reserve before launch (required)
   --resource-ttl SEC      reservation TTL (default 14400)
   --worktree-base REV     worktree base revision (default current HEAD)
@@ -139,8 +139,8 @@ if [[ "$USE_WORKTREE" == false ]]; then
   fi
 fi
 case "$EFFORT" in
-  low|medium|high) ;;
-  *) echo "$PROG: invalid effort '$EFFORT' (expected low, medium, or high)" >&2; exit 2 ;;
+  low|medium|high|xhigh) ;;
+  *) echo "$PROG: invalid effort '$EFFORT' (expected low, medium, high, or xhigh)" >&2; exit 2 ;;
 esac
 case "$RESOURCE_TTL" in
   ''|*[!0-9]*) echo "$PROG: --resource-ttl must be an integer" >&2; exit 2 ;;
@@ -518,7 +518,7 @@ chmod 700 "$RUNNER_FILE"
 unset NO_COLOR
 tmux new-session -d -s "$CHILD_NAME" -c "$WORKTREE_DIR" \
   -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_NAME" \
-  -e "AGENTSTACK_RESERVED_IDENTITY=1" \
+  -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_RESERVED_IDENTITY=1" \
   -e "AGENTSTACK_AGY_HEADLESS_DECODE_LAUNCH=$DECODE_LAUNCH_ID" \
   "/bin/bash $(printf '%q' "$RUNNER_FILE")"
 TMUX_STARTED=true
