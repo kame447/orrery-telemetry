@@ -225,7 +225,7 @@ class Backend:
         allowed = {'parent','parent_ref','standalone','task','name','dir','provider','model','harness',
                    'url_index','url_key','effort','helper_model','web_search','async','role','group','emoji','resources',
                    'headless','worktree','worktree_base','claude_chrome','claude_chrome_device','base','tools','dry_run',
-                   'require_spawn_root'}
+                   'require_spawn_root','dsh_approval_mode'}
         if not isinstance(payload, dict) or set(payload) - allowed:raise B1Error('FRESH_SPAWN_FIELDS_INVALID')
         for key in ('standalone','async','headless','worktree','claude_chrome','dry_run','require_spawn_root'):
             if key in payload and type(payload[key]) is not bool:raise B1Error('FRESH_SPAWN_ARGUMENTS_INVALID')
@@ -261,6 +261,8 @@ class Backend:
 
     async def spawn(self, payload, spec, roots, *, cwd_allowed=None):
         request=self.validate(payload,roots)
+        if spec.program=='antigravity' and not request['resources']:
+            raise B1Error('FRESH_CHILD_RESOURCES_REQUIRED')
         if payload.get('require_spawn_root'):
             if cwd_allowed is None:
                 raise B1Error('FRESH_SPAWN_DIRECTORY_OUTSIDE_ROOTS')
@@ -281,7 +283,7 @@ class Backend:
             from agentstack_mail.fresh_harness import selection
             selected=dict(manifest_file=str(Path(os.environ['AGENTSTACK_MANAGED_SPAWN_CONFIG']).resolve(strict=True)),
                           backend_id=spec.provider)
-            for key in ('effort','helper_model','url_index','url_key','web_search'):
+            for key in ('effort','helper_model','url_index','url_key','web_search','dsh_approval_mode'):
                 if key in payload:selected[key]=payload[key]
             if spec.effort:selected['effort']=spec.effort
             _,_,pins=selection(self.root,spec.program,spec.model,selected)

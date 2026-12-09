@@ -16,11 +16,6 @@ PYTHONPATH=. .venv/bin/python -m pytest -q -n auto --dist loadfile
 `~/.agentstack/` — those are production artifacts whose contents are pinned
 by cutover receipts.
 
-Use `python -m pytest` (optionally followed by a test file or node ID) rather
-than executing arbitrary test files as Python scripts. Only files with an
-explicit standalone entrypoint support direct execution; the pytest delegates
-forward arguments and preserve fixture injection, collection and exit status.
-
 The full suite is about 1,650 tests. Serially it takes 20 minutes on a
 laptop; most of that is a long tail of installer and service rehearsals that
 each spawn real processes, not any one slow test. `-n auto --dist loadfile`
@@ -32,9 +27,10 @@ note that `tests/conftest.py` strips `AGENTSTACK_*` from the environment for
 the whole session, so a shell started by an installed stack runs the suite
 the way CI does.
 
-Pull requests limited to the top-level README files, this guide, or release
-notes run the documentation, release-note and publication checks on Ubuntu
-along with the full workflow.
+With `ORRERY_CI_SHADOW=off`, pull requests limited to release-note fragments
+run the documentation, anchor, release-note and publication checks on Ubuntu.
+The default shadow mode runs those checks and the full workflow on all
+platforms.
 The exact paths and test suites in
 `scripts/ci_test_scope.py` cover reviewed changes in one area at a time.
 Each area includes macOS startup and publication smoke tests and the Windows
@@ -45,23 +41,26 @@ checks.
 | --- | --- | --- |
 | Quotas | Dashboard quota adapters | Dashboard quota HTTP and provider credential reasons |
 | Mail | Archive CLI | Fresh installer payload and Mail runtime contract |
-| Dashboard | Chrome readiness probe | Gemini and Codex child launch, resume, and Phone Reader spawn |
-| MCP | Codex App MCP server | Native child resume, proxy config, fresh installer payload and integration protocol |
+| Dashboard | Chrome readiness probe | Chrome readiness, agent cards, child launch, resume and mobile spawn |
+| MCP | Codex App MCP server tests | Native child resume, proxy config, fresh installer payload and integration protocol |
 | Hooks | macOS consent guard | LLM-key guard, Gemini hooks and the fresh guard |
 | Provider | Human wait, provider/turn stall, and turn outcome readers | Dashboard tmux observation, runtime HTTP and operator confirmation |
 | Installer | Claude settings and MCP config mergers | Install, uninstall, runtime defaults and permissions |
-| OS contracts | WSL config/anchor and Windows process/catalog helpers | Portable startup on Windows, WSL dashboard and Mail service |
+| OS contracts | Windows process and spawn catalog helpers | Portable startup on Windows, dashboard and mobile spawn |
 
 The full workflow covers mixed areas, additions other than documentation,
 renames or deletions, changed file types, runtime instructions, shared code,
-and unavailable or ambiguous diffs or test paths. Changes under `docs/` also
-run the full workflow because contract and anchor tests read these files.
-The `selected tests passed` check reports whether each planned job passed.
-It verifies the test steps for each expected Python version. PRs and pushes
-to master use Python 3.12 for the macOS and Ubuntu pane replay matrices.
-The daily run at 18:17 UTC and manual dispatch retain all three versions
-(3.11, 3.12 and 3.14). Pushes to master, scheduled runs and manual dispatch
-run the full test plan; release acceptance requires the full compatibility run.
+and unavailable or ambiguous diffs or test paths. README files, contributor
+instructions and `docs/` run the full workflow because they contain commands
+and contracts. The WSL anchor and configuration helpers, the Codex App MCP
+server and its launcher also use the full workflow because they support
+multiple components.
+The `selected tests passed` check verifies each planned job, including each
+macOS Python version individually.
+PRs and pushes to `master` use Python 3.12 on macOS when that job runs.
+Pushes to `master`, the daily run at 18:17 UTC, and manual dispatch run all
+suites on the existing platforms. The daily and manual runs test Python 3.11,
+3.12 and 3.14 on macOS.
 
 The full Python 3.12 plan partitions only the reviewed exact test cases in
 `scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
@@ -136,6 +135,38 @@ browser. It always passes `--use-mock-keychain --password-store=basic`, so
 macOS does not ask for the Chrome Safe Storage keychain password. It never
 reads or writes your normal Chrome profile, and `stop` removes the temporary
 profile. Set `ORRERY_TEST_BROWSER_BIN` to choose a specific browser executable.
+
+## S1 terminal submission tests
+
+Run the five-profile terminal regression on macOS, Linux, or WSL with tmux installed.
+The fixture runs a keyboard-driven editor in a fresh PTY for each case. It
+checks notification submission, retained drafts and retries, approval modals,
+and slash-command selection through the production pane protocol.
+S1 checks that a verified `/exit` completion sends exactly one Enter. With an
+empty `pane_output_generation` field, dsh and Antigravity require a stable,
+fully visible single candidate that exactly matches the draft. Ambiguous or
+incomplete menus are refused.
+
+```bash
+PYTHONPATH=. .venv/bin/python -m pytest --noconftest -q -n 0 tests/test_real_tui_s1.py
+```
+
+On Linux or WSL, set `ORRERY_S1_NATIVE=1` on the same command to add probes for installed
+`claude`, `codex`, `dsh`, `hermes`, and `agy` executables. The probes require
+bubblewrap and Linux user, network, and PID namespaces. Each CLI gets a fresh
+home, work directory, and network namespace, with its executable mounted
+read-only. Missing binaries, unavailable isolation, and a recognized sign-in
+screen are reported as skips. Executables from the managed installation are
+excluded from lookup. CLI launchers that require an installation tree outside
+the mounted system directories also skip. The deterministic PTY cases run
+independently of those prerequisites.
+
+Each case uses a unique tmux socket and ignores user tmux configuration.
+Each pane starts a watchdog that stays in its process group until the fixture
+releases a private lock. The watchdog signals its own group at teardown.
+Teardown also stops and reaps the tmux server and checks that the socket no
+longer answers. Fault injection covers missing pane PID replies and server
+shutdown timeouts.
 
 ## Regression priority: a truly fresh install first
 

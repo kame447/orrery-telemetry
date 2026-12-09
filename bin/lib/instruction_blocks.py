@@ -156,16 +156,56 @@ def render(provider, template, install, project, renderer=CURRENT_RENDERER, *, i
     return BEGIN[provider] + b'\n' + body + (b'' if body.endswith(b'\n') else b'\n') + END + b'\n'
 
 
-def _instance_provider_template(catalog, provider):
-    template = next(item['template'].encode() for item in catalog
-                    if item['provider'] == provider and item.get('scope_mode') == 'instance')
-    # Keep the catalog snapshot intact for provenance and omit its diagnostic
-    # paragraphs when generating current instance-scoped instructions.
+def _without_identity_diagnostics(template):
     return re.sub(
         rb'^If [^\n]+\nan ORRERY hook can report this diagnostic:\n\n'
         rb'> `__ORRERY_IDENTITY_(?:UNAVAILABLE|BINDING_UNRESOLVED)__`\n{2,}',
         b'', template, flags=re.M,
     )
+
+
+_COORDINATION = (b'## Coordination (ORRERY Mail)\n', b'### Shared boundaries\n')
+_READING_NOTIFICATIONS = (b'## Reading Notifications\n', b'## Showing Files\n')
+
+
+def _section_slice(template, headings):
+    start, end = headings
+    begin = template.index(start)
+    return slice(begin, template.index(end, begin + len(start)))
+
+
+def _replace_section(template, headings, content):
+    section = _section_slice(template, headings)
+    return template[:section.start] + content + template[section.stop:]
+
+
+def _instance_provider_template(catalog, provider, project_template):
+    archived = next(item['template'].encode() for item in catalog
+                    if item['provider'] == provider and item.get('scope_mode') == 'instance')
+    template = _without_identity_diagnostics(archived)
+    guidance = project_template[_section_slice(project_template, _COORDINATION)]
+    guidance = guidance.replace(b'AGENTSTACK_PROJECT_KEY="__AGENTSTACK_PROJECT_KEY__" ', b'')
+    template = _replace_section(template, _COORDINATION, guidance)
+    reading = project_template[_section_slice(project_template, _READING_NOTIFICATIONS)]
+    return _replace_section(template, _READING_NOTIFICATIONS, reading)
+
+
+def _archived_coordination_templates(catalog, item):
+    # These releases changed only coordination guidance from the earlier
+    # literal-v3 blocks. Reuse the archived bytes and verify both scope IDs.
+    provider = item['provider']
+    base = next(record['template'].encode() for record in catalog
+                if record['provider'] == provider and record['template_id'] == item['base_template_id'])
+    project = _replace_section(_without_identity_diagnostics(base), _COORDINATION,
+                               item['coordination'].encode())
+    instance = _instance_provider_template(catalog, provider, project)
+    templates = []
+    for template, expected in ((project, item['template_id']), (instance, item['instance_template_id'])):
+        if sha(template) != expected:
+            raise Refused('INSTRUCTION_ARCHIVE_INVALID', expected)
+        templates.append({'template_id': expected, 'template': template.decode(),
+                          'renderer_id': item['renderer_id']})
+    return templates
 
 
 def acl(path):
@@ -519,7 +559,7 @@ class Engine:
         self.template = self.project_template
         self.catalog = json.loads(Path(__file__).with_name('instruction_templates.json').read_bytes())
         if instance_scope_active(self.install):
-            self.template = _instance_provider_template(self.catalog, provider)
+            self.template = _instance_provider_template(self.catalog, provider, self.project_template)
             self.project = ''
         self.block = render(provider, self.template, str(self.install), self.project)
         self.target_entry, _ = snapshot(self.target)
@@ -553,7 +593,19 @@ class Engine:
                        'renderer_id': CURRENT_RENDERER}
                       for template in dict.fromkeys((self.template, self.project_template))]
                      if provider == self.provider else [])
-        templates += [item for item in self.catalog if item['provider'] == provider]
+        for item in self.catalog:
+            if item['provider'] != provider:
+                continue
+            if 'base_template_id' in item:
+                templates.extend(_archived_coordination_templates(self.catalog, item))
+                continue
+            templates.append(item)
+            if item['renderer_id'] == 'literal-v2':
+                # The first literal-v3 blocks were these snapshots with their
+                # static identity diagnostics removed.
+                archived = _without_identity_diagnostics(item['template'].encode())
+                templates.append({'template_id': sha(archived), 'template': archived.decode(),
+                                  'renderer_id': 'literal-v3'})
         for item in templates:
             for project in candidates:
                 try:
@@ -934,7 +986,7 @@ def provider_instructions(home, provider, wrapper, project, *, configure=False, 
     template=(Path(template_home if template_home is not None else wrapper)/provider/name).read_bytes()
     if instance_scope_active(wrapper):
         catalog = json.loads(Path(__file__).with_name('instruction_templates.json').read_bytes())
-        template = _instance_provider_template(catalog, provider)
+        template = _instance_provider_template(catalog, provider, template)
         project = ''
     block=render(provider,template,str(wrapper),project)
     path=Path(home)/name

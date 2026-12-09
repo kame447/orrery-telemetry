@@ -90,10 +90,32 @@ def test_setup_output_is_current(tmp_path, install):
     assert "matches the installed template" in result.stdout
 
 
+def test_the_previous_codex_template_stays_legacy_until_replaced(tmp_path, install):
+    lib = install / "bin/lib"
+    renderer = runpy.run_path(str(lib / "instruction_blocks.py"))
+    catalog = json.loads((lib / "instruction_templates.json").read_bytes())
+    old = next(item for item in catalog
+               if item["provider"] == "codex"
+               and item["template_id"] == "5a2ce521961c9bdc941136f10cf58d733a6d0f015ab9267577f9a317c1b1ac0d")
+    env = _env(tmp_path, install)
+    old_block = renderer["render"]("codex", old["template"].encode(), str(install), PROJECT)
+    target = _write_codex(tmp_path, "Personal note\n" + old_block.decode())
+
+    checked = _run(install, "agentstack-codex-setup", env, "--check", "--json")
+    assert checked.returncode == 1
+    findings = json.loads(checked.stdout.strip().splitlines()[-1])["findings"]
+    assert next(f for f in findings if f["source_path"] == str(target))["kind"] == "legacy"
+
+    assert _run(install, "agentstack-codex-setup", env).returncode == 0
+    assert "Personal note" in target.read_text(encoding="utf-8")
+    assert _run(install, "agentstack-codex-setup", env, "--check").returncode == 0
+
+
 @pytest.mark.parametrize("provider,filename", [("claude", "CLAUDE.md"), ("codex", "AGENTS.md")])
 @pytest.mark.parametrize("scope", ["project", "instance"])
+@pytest.mark.parametrize("archive_renderer", ["literal-v2", "literal-v3", "before-notice-tool"])
 def test_apply_replaces_archived_block_without_receipt_or_personal_text_changes(
-    tmp_path, install, provider, filename, scope,
+    tmp_path, install, provider, filename, scope, archive_renderer,
 ):
     if scope == "instance":
         descriptor = install / "connections/local.json"
@@ -106,16 +128,26 @@ def test_apply_replaces_archived_block_without_receipt_or_personal_text_changes(
     lib = install / "bin/lib"
     renderer = runpy.run_path(str(lib / "instruction_blocks.py"))
     catalog = json.loads((lib / "instruction_templates.json").read_bytes())
-    archived = next(
-        item for item in catalog
-        if item["provider"] == provider and item["renderer_id"] == "literal-v2"
-        and item.get("scope_mode", "project") == scope
-    )
     project = PROJECT if scope == "project" else ""
-    old_block = renderer["render"](provider, archived["template"].encode(),
-                                   str(install), project, archived["renderer_id"])
+    if archive_renderer == "before-notice-tool":
+        archived = next(item for item in catalog if item["provider"] == provider and "base_template_id" in item)
+        templates = renderer["_archived_coordination_templates"](catalog, archived)
+        template = templates[0 if scope == "project" else 1]["template"].encode()
+        old_block = renderer["render"](provider, template, str(install), project, "literal-v3")
+        assert b"Fetch inbox to read the rest." in old_block
+    else:
+        archived = next(
+            item for item in catalog
+            if item["provider"] == provider and item["renderer_id"] == "literal-v2"
+            and item.get("scope_mode", "project") == scope
+        )
+        template = archived["template"].encode()
+        if archive_renderer == "literal-v3":
+            template = renderer["_without_identity_diagnostics"](template)
+        old_block = renderer["render"](provider, template, str(install), project, archive_renderer)
+        assert b"On the first raw" in old_block
     messages = [message.encode() for message in renderer["MESSAGES"].values()]
-    assert all(message in old_block for message in messages)
+    assert all((message in old_block) == (archive_renderer == "literal-v2") for message in messages)
 
     env = _env(tmp_path, install, CLAUDE_CONFIG_DIR=str(tmp_path / "claude"))
     target = tmp_path / provider / filename
@@ -130,7 +162,7 @@ def test_apply_replaces_archived_block_without_receipt_or_personal_text_changes(
     assert state["stage"] is None
     finding = next(item for item in state["findings"] if item["source_path"] == str(target))
     assert finding["kind"] == "legacy"
-    assert finding["template_id"] == archived["template_id"]
+    assert finding["template_id"] == renderer["sha"](template)
     applied = _run(install, script, env, "--apply", "--assume-yes")
     assert applied.returncode == 0, applied.stdout + applied.stderr
     printed = _run(install, script, env, "--print")
@@ -138,6 +170,11 @@ def test_apply_replaces_archived_block_without_receipt_or_personal_text_changes(
     block = printed.stdout.encode()
     assert all(message not in block for message in messages)
     assert b"__ORRERY_IDENTITY_" not in block
+    assert b"`FetchInboxMessage` reads the Remote Control `session-inbox`" in block
+    assert b"legacy ORRERY Mail tools do not accept `registration_token`" in block
+    assert b"Only if the provided raw tool schema accepts `registration_token`, read" in block
+    recovery = block.split(b"### 4. Recovering", 1)[1].split(b"### 5. Sessions", 1)[0]
+    assert (b'AGENTSTACK_PROJECT_KEY="' in recovery) == (scope == "project")
     assert target.read_bytes() == prefix + block + suffix
     assert _run(install, script, env, "--check").returncode == 0
 
@@ -266,53 +303,6 @@ def test_doctor_reports_the_old_block_instead_of_ok(tmp_path, install):
     assert "doctor continued" in result.stdout  # a stale block is a warning, not a stop
 
 
-@pytest.mark.parametrize("legacy_copy", [True, False], ids=["invocation-copy", "clean-invocation"])
-def test_doctor_report_explains_claude_migration_scope(tmp_path, install, legacy_copy):
-    configured = tmp_path / "configured project"
-    invocation = tmp_path / "invocation repo"
-    configured.mkdir()
-    invocation.mkdir()
-    (install / "env.sh").write_text(
-        f"export AGENTSTACK_PROJECT_KEY={shlex.quote(str(configured))}\n", encoding="utf-8"
-    )
-    env = _env(tmp_path, install, AGENTSTACK_PROJECT_KEY="", AGENTSTACK_CLAUDE_MD_SCOPE="global",
-               AGENTSTACK_MCP_URL="http://127.0.0.1:0/mcp")
-    subprocess.run(["git", "init", "--quiet", str(invocation)], env=env, check=True, capture_output=True)
-    rendered = _run(install, "agentstack-claude-setup",
-                    {**env, "AGENTSTACK_PROJECT_KEY": str(configured)}, "--print")
-    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
-    target = tmp_path / "userhome" / ".claude" / "CLAUDE.md"
-    target.parent.mkdir(parents=True)
-    target.write_text(rendered.stdout, encoding="utf-8")
-    old = invocation / "CLAUDE.md"
-    if legacy_copy:
-        old.write_text(rendered.stdout, encoding="utf-8")
-
-    result = subprocess.run(
-        ["/bin/bash", str(ROOT / "scripts" / "doctor.sh"), "--report"],
-        cwd=invocation, env=env, capture_output=True, text=True, check=False,
-    )
-    output = result.stdout
-    target_ok = f"ok: Claude CLAUDE.md managed block in {target}"
-    legacy_warning = f"warn: Claude CLAUDE.md managed block in {old.resolve()}"
-    assert "--- copy from here ---" in output, output + result.stderr
-    assert target_ok in output
-    assert (legacy_warning in output) is legacy_copy
-    assert target.read_text(encoding="utf-8") == rendered.stdout
-    if legacy_copy:
-        assert old.read_text(encoding="utf-8") == rendered.stdout
-
-    notes = (
-        "old blocks in CLAUDE.md for the configured and legacy projects",
-        "CLAUDE.md and AGENTS.md in the invocation directory and its ancestors",
-        "Claude managed block is checked in the user configuration",
-        "worktree registration checks use the configured project key",
-    )
-    for note in notes:
-        assert note in output, note
-        assert output.index(note) < output.index(target_ok)
-
-
 def test_doctor_without_the_setup_script_says_so(tmp_path, install):
     (install / "bin" / "agentstack-codex-setup").unlink()
     script = "\n".join((
@@ -359,3 +349,50 @@ def test_the_printed_update_command_updates_the_checked_install(tmp_path, instal
     again = _run(install, script, env, "--check")
     assert again.returncode == 0, again.stdout
     assert "WRONG TEMPLATE" not in (tmp_path / ("codex/AGENTS.md" if "codex" in script else "claude/CLAUDE.md")).read_text()
+
+
+@pytest.mark.parametrize("legacy_copy", [True, False], ids=["invocation-copy", "clean-invocation"])
+def test_doctor_report_explains_claude_migration_scope(tmp_path, install, legacy_copy):
+    configured = tmp_path / "configured project"
+    invocation = tmp_path / "invocation repo"
+    configured.mkdir()
+    invocation.mkdir()
+    (install / "env.sh").write_text(
+        f"export AGENTSTACK_PROJECT_KEY={shlex.quote(str(configured))}\n", encoding="utf-8"
+    )
+    env = _env(tmp_path, install, AGENTSTACK_PROJECT_KEY="", AGENTSTACK_CLAUDE_MD_SCOPE="global",
+               AGENTSTACK_MCP_URL="http://127.0.0.1:0/mcp")
+    subprocess.run(["git", "init", "--quiet", str(invocation)], env=env, check=True, capture_output=True)
+    rendered = _run(install, "agentstack-claude-setup",
+                    {**env, "AGENTSTACK_PROJECT_KEY": str(configured)}, "--print")
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    target = tmp_path / "userhome" / ".claude" / "CLAUDE.md"
+    target.parent.mkdir(parents=True)
+    target.write_text(rendered.stdout, encoding="utf-8")
+    old = invocation / "CLAUDE.md"
+    if legacy_copy:
+        old.write_text(rendered.stdout, encoding="utf-8")
+
+    result = subprocess.run(
+        ["/bin/bash", str(ROOT / "scripts" / "doctor.sh"), "--report"],
+        cwd=invocation, env=env, capture_output=True, text=True, check=False,
+    )
+    output = result.stdout
+    target_ok = f"ok: Claude CLAUDE.md managed block in {target}"
+    legacy_warning = f"warn: Claude CLAUDE.md managed block in {old.resolve()}"
+    assert "--- copy from here ---" in output, output + result.stderr
+    assert target_ok in output
+    assert (legacy_warning in output) is legacy_copy
+    assert target.read_text(encoding="utf-8") == rendered.stdout
+    if legacy_copy:
+        assert old.read_text(encoding="utf-8") == rendered.stdout
+
+    notes = (
+        "old blocks in CLAUDE.md for the configured and legacy projects",
+        "CLAUDE.md and AGENTS.md in the invocation directory and its ancestors",
+        "Claude managed block is checked in the user configuration",
+        "worktree registration checks use the configured project key",
+    )
+    for note in notes:
+        assert note in output, note
+        assert output.index(note) < output.index(target_ok)

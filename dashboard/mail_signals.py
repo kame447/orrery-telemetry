@@ -4,10 +4,10 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache, lru_cache
 import inspect
-import json
 import logging
+import json
 import os
 import runpy
 from pathlib import Path
@@ -49,12 +49,18 @@ class Signal:
         return f'{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}'
 
 
+@cache
+def _tmux_api(path: str):
+    """Compile the tmux helper once; its own _SETTINGS cache still checks stamps."""
+    return runpy.run_path(path)
+
+
 def session_names() -> set[str] | None:
     """Unknown is not absent: tool errors/timeouts must retain backlog."""
     try:
         helper=Path(__file__).resolve().parents[1]/'bin/lib/runtime_tmux.py'
         if not helper.is_file():return None
-        api=runpy.run_path(str(helper))
+        api=_tmux_api(str(helper))
         home=Path(os.environ.get('AGENTSTACK_HOME',str(Path(__file__).resolve().parents[1])))
         consumer=api['LegacyConsumer'](home)
         if not api['global_inventory'](home)['global_complete']:return None

@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
-from pathlib import Path
+from functools import cached_property
+from pathlib import Path, PurePosixPath
 
-from sqlalchemy import select, text
+from sqlalchemy import bindparam, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import Project
+from .namespace_plan import SINGLE_SCOPE_KEY, PlanningError, instance_scope_aliases
 from .reservation_paths import matches_stored_directory
-
-
-SINGLE_SCOPE_KEY = "/__orrery_global__"
+from .utils import sanitize_agent_name
 
 
 class ScopeError(ValueError):
@@ -26,6 +25,39 @@ def _invalid_state() -> ScopeError:
     return ScopeError(
         "SCOPE_STATE_INVALID", "Mail instance scope metadata or project layout is invalid.",
     )
+
+
+def legacy_attachment_archive_path(legacy_path: str, mapped_path: str) -> str:
+    """Return the storage-root-relative path used by current Mail attachments."""
+    path = PurePosixPath(mapped_path)
+    if (
+        len(path.parts) < 5 or path.parts[:2] != ("archive", "projects")
+        or path.parts[3] != "attachments" or ".." in path.parts
+        or "\\" in mapped_path or "\x00" in mapped_path or path.as_posix() != mapped_path
+    ):
+        raise ScopeError("ATTACHMENT_MAP_INVALID", "The migrated attachment path is invalid.")
+    relative = PurePosixPath(*path.parts[1:]).as_posix()
+    if legacy_path not in {relative, PurePosixPath(*path.parts[3:]).as_posix()}:
+        raise ScopeError("ATTACHMENT_MAP_INVALID", "The migrated attachment does not match the stored path.")
+    return relative
+
+
+async def read_legacy_attachment_paths(
+    session: AsyncSession, message_ids: list[int],
+) -> dict[int, dict[str, str]]:
+    if not message_ids or not await session.scalar(text(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='namespace_attachment_map'"
+    )):
+        return {}
+    statement = text(
+        "SELECT message_id, legacy_path, path FROM namespace_attachment_map WHERE message_id IN :ids"
+    ).bindparams(bindparam("ids", expanding=True))
+    paths: dict[int, dict[str, str]] = {}
+    for offset in range(0, len(message_ids), 500):
+        entries = await session.execute(statement, {"ids": message_ids[offset:offset + 500]})
+        for message_id, legacy_path, mapped_path in entries:
+            paths.setdefault(message_id, {})[legacy_path] = legacy_attachment_archive_path(legacy_path, mapped_path)
+    return paths
 
 
 @dataclass(frozen=True)
@@ -63,6 +95,27 @@ class InstanceScope:
         key = self.resolve_identifier(identifier)
         return self.legacy_agents.get(key) if key is not None else None
 
+    @cached_property
+    def cutover_agent_ids(self) -> frozenset[int]:
+        """Every agent that one of the retained projects had at the cutover."""
+        return frozenset(agent_id for names in self.legacy_agents.values() for agent_id in names.values())
+
+    @cached_property
+    def cutover_agent_names(self) -> frozenset[str]:
+        """Every name spelling a retained project had at the cutover.
+
+        The cutover planner treats a name and its sanitized form as the same
+        lookup key, so a new registration must not take either spelling.
+        """
+        names: set[str] = set()
+        for rosters in self.legacy_agents.values():
+            for name in rosters:
+                names.add(name.lower())
+                normalized = sanitize_agent_name(name)
+                if normalized:
+                    names.add(normalized.lower())
+        return frozenset(names)
+
     def contact_key(self, explicit: str | None, qualifier: str | None) -> str | None:
         explicit = self.resolve_identifier(explicit)
         qualifier = self.resolve_identifier(qualifier)
@@ -90,31 +143,9 @@ async def read_instance_scope(session: AsyncSession) -> InstanceScope | None:
     mode = metadata.get("scope_mode", "project")
     if mode == "project":
         return None
-    if mode != "instance":
-        raise _invalid_state()
-
     projects = (await session.scalars(select(Project).limit(2))).all()
-    if len(projects) != 1:
-        raise _invalid_state()
     try:
-        keys = json.loads(metadata.get("legacy_project_keys_json", "[]"))
-        agents = json.loads(metadata.get("legacy_agent_ids_json", "{}"))
-    except (TypeError, ValueError) as exc:
+        aliases = instance_scope_aliases(metadata, len(projects))
+    except PlanningError as exc:
         raise _invalid_state() from exc
-    if (
-        not isinstance(keys, list)
-        or any(not isinstance(key, str) or not key or key != key.strip() or key == SINGLE_SCOPE_KEY for key in keys)
-        or not isinstance(agents, dict)
-        or set(keys) != set(agents)
-        or any(
-            not isinstance(names, dict)
-            or any(not name or type(agent_id) is not int or agent_id < 1 for name, agent_id in names.items())
-            or len({name.lower() for name in names}) != len(names)
-            for names in agents.values()
-        )
-    ):
-        raise _invalid_state()
-    return InstanceScope(projects[0], {
-        key: {name.lower(): agent_id for name, agent_id in names.items()}
-        for key, names in agents.items()
-    })
+    return InstanceScope(projects[0], aliases)

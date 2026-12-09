@@ -11,18 +11,23 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A new push to a PR replaces that PR's older run, running or queued.
-  # Other events keep the existing immutable-input key; preserve daily runs.
+  # A new push to a PR replaces that PR's previous run, running or queued. A new
+  # push to a branch replaces that branch's older push run: the newer commit
+  # contains the older one, so its run covers it, and every run holds four macOS
+  # shards that are the scarce capacity. Other events (schedule, manual dispatch)
+  # keep the queue key: identical inputs coalesce and distinct revisions do not
+  # cancel each other. Preserve each weekly run.
   group: >-
     ${{ github.event_name == 'pull_request'
       && format('{0}-{1}-{2}-pull-request', github.workflow, github.event_name, github.event.pull_request.number)
+      || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
+      && format('{0}-push-{1}', github.workflow, github.ref)
       || format('{0}-ubuntu-latest-windows-latest-macos-latest-{1}-{2}-{3}-{4}-{5}-{6}',
         github.workflow, github.event_name, github.ref, github.sha,
         github.event.pull_request.base.sha || github.event.before || 'full-history',
         github.event.pull_request.head.sha || 'checkout',
         github.event_name == 'schedule' && github.run_id || 'same-request') }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')) }}
 env:
   PIP_INDEX_URL: https://pypi.flatt.tech/simple/
   UV_DEFAULT_INDEX: https://pypi.flatt.tech/simple/
@@ -220,6 +225,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
           "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist uv -e ./packages/agentstack_mail
           echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Check every planned case of this shard is still collected
+        env:
+          PYTHONPATH: .:packages/agentstack_mail/src
+          UBUNTU_SHARD: ${{ matrix.shard }}
+        run: python3 -m scripts.ci_linux_test_plan check-collected "$UBUNTU_SHARD"
       - name: Run the migrated full cases
         env:
           PYTHONPATH: .:packages/agentstack_mail/src
@@ -369,6 +379,12 @@ jobs:
           python3 packages/agentstack_mail/tests/verify_artifact.py /tmp/agentstack-mail-dist/agentstack_mail-0.0.0.tar.gz
           python3 -m pip install --force-reinstall --no-deps /tmp/agentstack-mail-dist/agentstack_mail-0.0.0-py3-none-any.whl
           python3 packages/agentstack_mail/tests/verify_installed_contract.py
+      - name: Test atomic Mail signal renames with FSEvents
+        if: ${{ matrix.python-version == '3.12' && matrix.shard == 1 && needs.docs.outputs.scope != 'quota' }}
+        run: |
+          brew install fswatch
+          env -u TMUX -u TMUX_PANE PYTHONPATH=. python3 -m pytest -q -n 1 \
+            tests/test_mail_watcher_recovery_scan.py::test_real_event_backend_watches_atomic_renames_after_delivery
       - name: Upload Linux split case evidence
         if: ${{ needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
         uses: actions/upload-artifact@v4

@@ -62,10 +62,10 @@ def _database(root: Path, *, create: bool):
         raise
 
 
-def append(root: Path, message: str, paths: list[str]) -> None:
+def append(root: Path, message: str, paths: list[str]) -> int:
     payload = json.dumps(_paths(paths), ensure_ascii=False)
     with closing(_database(root, create=True)) as con, con:
-        con.execute("INSERT INTO pending(message, paths) VALUES (?, ?)", (message, payload))
+        return con.execute("INSERT INTO pending(message, paths) VALUES (?, ?)", (message, payload)).lastrowid
 
 
 def peek(root: Path):

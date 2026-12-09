@@ -54,7 +54,7 @@ if [[ ! -f "$MANIFEST" ]]; then
   exit 1
 fi
 
-if [[ ! -x "$MERGE_TOOL" && -f "$SCRIPT_DIR/lib/merge_settings.py" ]]; then
+if [[ -f "$SCRIPT_DIR/lib/merge_settings.py" ]]; then
   MERGE_TOOL="$SCRIPT_DIR/lib/merge_settings.py"
 fi
 if [[ ! -x "$MCP_MERGE_TOOL" && -f "$SCRIPT_DIR/lib/merge_claude_mcp.py" ]]; then
@@ -66,11 +66,13 @@ fi
 PROJECT_FOLDER="$({ sed -n 's/^export AGENTSTACK_PROJECT_KEY=//p' "$INSTALL_DIR/env.sh" 2>/dev/null | head -n 1 | tr -d "'\"" ; } || true)"
 
 python3 - "$MANIFEST" "$DRY_RUN" "$PURGE_DATA" "$MERGE_TOOL" \
-  "$MCP_MERGE_TOOL" "$SCRIPT_DIR/lib/install_examples.py" "$SCRIPT_DIR/../dashboard/systemd_dashboard.py" <<'PY'
+  "$MCP_MERGE_TOOL" "$SCRIPT_DIR/lib/install_examples.py" "$SCRIPT_DIR/../dashboard/systemd_dashboard.py" \
+  "$SCRIPT_DIR/../bin/lib/bundled_skill_links.py" <<'PY'
 import importlib.util
 import json
 import os
 import pathlib
+import runpy
 import shutil
 import signal
 import subprocess
@@ -102,49 +104,56 @@ def safe_path(path):
         raise RuntimeError(f"refusing unsafe path from manifest: {s!r}")
     return p
 
-def settings_merge_data():
-    merge = data.get("settings_merge")
-    if isinstance(merge, dict):
-        return merge
-    install_dir = pathlib.Path(data.get("install_dir", "")).expanduser()
-    fallback = install_dir / "runtime" / "settings-merge-result.json"
-    if fallback.exists():
-        loaded = json.loads(fallback.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            return loaded
-    return None
-
-def remove_settings_hooks():
-    merge = settings_merge_data()
-    if not merge or not merge.get("changed") or merge.get("operation") != "merge":
-        return
-    settings_path = merge.get("settings_path")
-    hooks_dir = merge.get("hooks_dir")
-    if not isinstance(settings_path, str) or not isinstance(hooks_dir, str):
-        raise RuntimeError("manifest settings_merge is missing settings_path/hooks_dir")
+def remove_claude_settings():
+    install_dir = manifest_path.parent
+    runtime = install_dir / "runtime"
+    merge_result = runtime / "settings-merge-result.json"
+    history = runtime / "settings-installed-entries.json"
+    if not data.get("settings_merge") and not merge_result.is_file() and not history.is_file():
+        return None
     if not merge_tool.exists():
         raise RuntimeError(f"missing settings merge helper: {merge_tool}")
-    install_dir = pathlib.Path(data.get("install_dir", "")).expanduser()
-    backup_dir = install_dir / "backups"
-    result_json = install_dir / "runtime" / "settings-remove-result.json"
-    argv = [
-        sys.executable,
-        str(merge_tool),
-        "--remove",
-        "--settings",
-        settings_path,
-        "--hooks-dir",
-        hooks_dir,
-        "--backup-dir",
-        str(backup_dir),
-        "--manifest",
-        str(manifest_path),
-        "--result-json",
-        str(result_json),
-    ]
-    if dry_run:
-        argv.append("--dry-run")
-    subprocess.run(argv, check=True)
+    import runpy
+    helper = runpy.run_path(str(merge_tool))
+    read_records = helper["read_merge_records"]
+    manifest_records = read_records(str(manifest_path), manifest=True)
+    runtime_records = read_records(str(merge_result), missing_ok=True)
+    records = manifest_records + runtime_records
+    targets = helper["records_by_target"](records)
+    for target in sorted(helper["status_line_history_targets"](history, install_dir / "hooks")):
+        targets.setdefault(target, [])
+    if any(helper["settings_target"](record) is None for record in records):
+        raise RuntimeError("manifest or runtime settings record is missing settings_path/hooks_dir")
+    try:
+        for settings_path, _ in targets:
+            helper["require_physical_settings_path"](settings_path)
+    except helper["MergeError"] as exc:
+        raise SystemExit(str(exc)) from exc
+    for settings_path, hooks_dir in targets:
+        argv = [
+            sys.executable,
+            str(merge_tool),
+            "--remove",
+            "--pinned-settings",
+            "--settings",
+            str(settings_path),
+            "--hooks-dir",
+            str(hooks_dir),
+            "--backup-dir",
+            str(install_dir / "backups"),
+            "--manifest",
+            str(manifest_path),
+            "--existing-result",
+            str(merge_result),
+            "--installed-entries",
+            str(history),
+            "--result-json",
+            str(runtime / "settings-remove-result.json"),
+        ]
+        if dry_run:
+            argv.append("--dry-run")
+        subprocess.run(argv, check=True)
+    return merge_result if runtime_records else None
 
 def remove_claude_mcp():
     merge = data.get("claude_mcp_merge")
@@ -172,6 +181,43 @@ def remove_claude_mcp():
     if dry_run:
         argv.append("--dry-run")
     subprocess.run(argv, check=True)
+
+def remove_gemini():
+    install_dir = pathlib.Path(data.get("install_dir", "")).expanduser()
+    setup = install_dir / "bin" / "agentstack-gemini-setup"
+    if not setup.is_file():
+        return
+    config = pathlib.Path(os.environ.get("AGENTSTACK_GEMINI_MCP_CONFIG")
+                          or pathlib.Path.home() / ".gemini/config/mcp_config.json")
+    hooks = config.with_name("hooks.json")
+    agents = config.with_name("AGENTS.md")
+    present = False
+    try:
+        present = "orrery-mail" in json.loads(config.read_text(encoding="utf-8")).get("mcpServers", {})
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not present:
+        try:
+            text = hooks.read_text(encoding="utf-8")
+            present = "orrery-user-guard" in text or "orrery-reader" in text
+        except OSError:
+            pass
+    if not present:
+        try:
+            present = "managed: agentstack-gemini-setup" in agents.read_text(encoding="utf-8")
+        except OSError:
+            pass
+    if not present:
+        return
+    if dry_run:
+        print(f"DRY-RUN would run: {setup} --uninstall")
+        return
+    result = subprocess.run([str(setup), "--uninstall"],
+                            env={**os.environ, "AGENTSTACK_HOME": str(install_dir)},
+                            check=False)
+    if result.returncode:
+        print(f"warning: Gemini setup cleanup failed ({result.returncode}); run {setup} --uninstall",
+              file=sys.stderr)
 
 # Before removing services/files, validate and remove only recorded marker spans.
 # Older installs without receipts retain the old manual-cleanup notice.
@@ -306,11 +352,11 @@ if mobile_plist.is_file() and not mobile_plist.is_symlink() and mobile_job_belon
 if sys.platform == "linux":
     mobile_systemd = manifest_path.parent / "dashboard/mobile_systemd.py"
     if mobile_systemd.is_file():
-        import runpy
         runpy.run_path(str(mobile_systemd))["uninstall"](manifest_path.parent, dry_run=dry_run)
 
 remove_claude_mcp()
-remove_settings_hooks()
+settings_result = remove_claude_settings()
+remove_gemini()
 
 # Examples have separate content ownership. Run before the library itself is
 # removed with the ordinary bin payload; never recursively purge this subtree.
@@ -326,30 +372,24 @@ if data.get("example_files") or data.get("example_dirs"):
 owned_files = [safe_path(p) for p in data.get("owned_files", [])]
 if manifest_path not in owned_files:
     owned_files.append(manifest_path)
+if settings_result is not None and settings_result not in owned_files:
+    owned_files.append(settings_result)
 
-skill_link_paths = set()
-for record in data.get("skill_links", []):
-    if not isinstance(record, dict):
-        raise RuntimeError("manifest skill_links entries must be objects")
-    raw_path = record.get("path")
-    raw_target = record.get("target")
-    if not isinstance(raw_path, str) or not isinstance(raw_target, str):
-        raise RuntimeError("manifest skill_links entries require string path and target")
-    path = safe_path(raw_path)
-    target = pathlib.Path(raw_target).expanduser().resolve(strict=False)
-    skill_link_paths.add(path)
-    if not path.is_symlink():
-        if path.exists():
-            print(f"kept modified skill path: {path}", file=sys.stderr)
-        continue
-    raw_actual = pathlib.Path(os.readlink(path))
-    actual = raw_actual if raw_actual.is_absolute() else path.parent / raw_actual
-    if actual.resolve(strict=False) != target:
-        print(f"kept retargeted skill link: {path}", file=sys.stderr)
-        continue
-    say("remove owned skill link", path)
-    if not dry_run:
-        path.unlink()
+skills = runpy.run_path(sys.argv[8])
+skill_link_paths = {alias for raw in data.get("protected_skill_paths", [])
+                   for alias in skills["path_aliases"](safe_path(raw))}
+manifest_skill_links = data.get("skill_links", [])
+for record in manifest_skill_links:
+    skill_link_paths.update(skills["record_paths"](record))
+for record in skills["records"](manifest_path.parent, manifest_skill_links):
+    path = safe_path(record["path"])
+    skill_link_paths.update(skills["record_paths"](record))
+    state = skills["check"](manifest_path.parent, record, remove=not dry_run)
+    if state == "owned":
+        say("remove owned skill link", path)
+    elif state != "missing":
+        kind = "path" if state == "modified" else "link"
+        print(f"kept {state} skill {kind}: {path}", file=sys.stderr)
 
 for raw in data.get("managed_harness_roots", []):
     path = safe_path(raw)
@@ -387,7 +427,7 @@ for raw in data.get("managed_harness_roots", []):
                 pass
 
 for path in owned_files:
-    if path in skill_link_paths:
+    if skills["protected_path"](path, skill_link_paths):
         continue
     say("remove file", path)
     if not dry_run:

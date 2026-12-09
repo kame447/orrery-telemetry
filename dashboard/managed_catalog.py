@@ -17,6 +17,93 @@ import types
 CONNECTIONS = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'hooks/native_connections.py'))
 GO_MODEL_SOURCE = CONNECTIONS['GO_MODEL_SOURCE']
 DISCOVERED_MODEL_SOURCES = ('server', GO_MODEL_SOURCE)
+declared_efforts = CONNECTIONS['declared_efforts']
+
+# Existing launches predate discovery snapshots. These exact API model IDs
+# have documented effort controls on their respective connections.
+_DEEPSEEK_EFFORTS = ('none', 'low', 'high', 'max')
+_GO_EFFORTS = {'deepseek-v4.1-flash': ('low', 'high', 'max'),
+               'deepseek-v4-pro': ('high', 'max')}
+_STRATA_QWEN_EFFORTS = ('none', 'low', 'medium', 'high')
+# YASAKANI v0.7.1 Qwen4. The native alias table folds medium/max into these
+# four wire levels; `off` disables thinking, and omitted effort means high.
+# dsh's Anthropic Messages route carries output_config.effort including xhigh;
+# Hermes' native vocabulary spells the disabled level `none`.
+_QWEN4_MODEL = 'yasakani-qwen4-35b-a3b'
+_QWEN4_EFFORTS = ('off', 'low', 'high', 'xhigh')
+_QWEN4_DEFAULT = 'high'
+_QWEN4_DSH_WIRE = ('off', 'low', 'high', 'xhigh')
+_NATIVE_WIRE_EFFORTS = {'dsh': ('off', 'low', 'high', 'max'),
+                        'hermes': ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')}
+
+
+def known_model_efforts(model):
+    """Reviewed effort levels for a model whose endpoint reports none.
+
+    Only models with a checked native declaration belong here. Returning
+    (None, None) means unreported, never "no effort".
+    """
+    if model == _QWEN4_MODEL:
+        return list(_QWEN4_EFFORTS), _QWEN4_DEFAULT
+    return None, None
+
+
+def native_live_efforts(manifest, launch):
+    """Efforts supported by both the saved route and its native adapter.
+
+    None means unreported. An empty list means the route offers no compatible
+    levels. Discovery is performed at launch, never while building the roster.
+    """
+    harness, backend, model = (launch.get(key) for key in ('program', 'backend_id', 'model'))
+    wire = _QWEN4_DSH_WIRE if harness == 'dsh' and model == _QWEN4_MODEL else _NATIVE_WIRE_EFFORTS[harness]
+    try:
+        kind, spec = CONNECTIONS['resolve_connection'](manifest, backend)
+    except (ValueError, TypeError, KeyError):
+        kind, spec = None, {}
+    declared, default = declared_efforts(spec, model)
+    reported = launch.get('server_efforts')
+    if reported is None:
+        known_levels, known_default = known_model_efforts(model)
+        if known_levels:
+            reported = known_levels
+            if declared is None and default is None:
+                default = known_default
+        elif spec.get('model_source') == GO_MODEL_SOURCE:
+            reported = _GO_EFFORTS.get(model)
+        elif backend == 'deepseek' and model in ('deepseek-flash', 'deepseek-v4-pro'):
+            reported = _DEEPSEEK_EFFORTS
+            if harness == 'dsh' and not declared:
+                default = 'high'
+        elif backend == 'strata' and kind == 'strata' and model == 'qwen3.8-flash-next-iq3_xxs':
+            reported = _STRATA_QWEN_EFFORTS
+    if declared is None and reported is None:
+        return None, None
+    if harness == 'hermes' and kind and spec.get('model_source') not in DISCOVERED_MODEL_SOURCES:
+        try:
+            template = _read(manifest['harnesses']['hermes']['config_file'])
+            checked = load_effort_capability(template, harness=harness, backend_id=backend,
+                                            model=model, backend_kind=kind)['efforts']
+            if checked is not None:
+                wire = checked
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+
+    def canonical(level):
+        return wire[0] if level in ('off', 'none') and wire and wire[0] in ('off', 'none') else level
+
+    supported = {canonical(level) for level in reported} if isinstance(reported, (list, tuple)) else set(wire)
+    allowed = supported if declared is None else supported.intersection(map(canonical, declared))
+    levels = [level for level in wire if level in allowed]
+    default = canonical(default)
+    return levels, default if default in levels else None
+
+
+def ego_native_sandboxes(*, standalone, child_sandbox, dsh_approval_mode=None):
+    """Effective terminal policies for the two managed native harnesses."""
+    return {
+        "dsh": dsh_approval_mode or CONNECTIONS['DSH_DEFAULT_APPROVAL_MODE'],
+        "hermes": "local" if not standalone and child_sandbox == "off" else "inherit",
+    }
 
 
 if __package__:
@@ -29,50 +116,6 @@ else:
 
 def _read(file):
     return json.loads(Path(file).read_text())
-
-
-EFFORT_LEVEL = re.compile(r'[a-z][a-z0-9_-]{0,31}\Z')
-
-
-def _effort_levels(value):
-    """A declared level list, or None when it is not one. Never guesses."""
-    if not isinstance(value, list) or len(value) > 32:
-        return None
-    if not all(isinstance(level, str) and EFFORT_LEVEL.fullmatch(level) for level in value):
-        return None
-    if len(set(value)) != len(value):
-        return None
-    return list(value)
-
-
-def declared_efforts(spec, model):
-    """(levels, default) a connection declares for one model, or (None, None).
-
-    ``model_efforts`` is the per-model override; ``efforts`` is the connection
-    default. ``[]`` means "declared, none" and behaves like an absent list: the
-    launch sends no effort and the picker offers no slider.
-    """
-    if not isinstance(spec, dict) or not isinstance(model, str) or not model:
-        return None, None
-    overrides = spec.get('model_efforts')
-    levels = None
-    if isinstance(overrides, dict) and model in overrides:
-        # A malformed override is not a reason to fall back to a broader list.
-        levels = _effort_levels(overrides[model])
-    elif 'efforts' in spec:
-        levels = _effort_levels(spec['efforts'])
-    if not levels:
-        return None, None
-    defaults = spec.get('model_effort_defaults')
-    # An explicit model-level null means "this model has no default"; it must
-    # not fall through to the connection-wide value.
-    if isinstance(defaults, dict) and model in defaults:
-        default = defaults[model]
-    else:
-        default = spec.get('default_effort')
-    if default not in levels:
-        default = None
-    return levels, default
 
 
 def declared_efforts_for(config_file, backend, model):
@@ -216,12 +259,16 @@ def standard_catalog(config_file, *, mode):
         # A declared list fills only what the harness did not report.
         for row in provider['models']:
             levels, default_effort = declared_efforts(backends[backend], row['id'])
+            source = 'config'
+            if not levels:
+                levels, default_effort = known_model_efforts(row['id'])
+                source = 'harness'
             if not levels:
                 continue
             for harness in row['harnesses']:
                 if harness.get('efforts') is None:
                     harness.update({'efforts': levels, 'default_effort': default_effort,
-                                    'effort_source': 'config'})
+                                    'effort_source': source})
     result = [provider for provider in providers if provider['models']]
     for backend, kind, spec in CONNECTIONS['declared_connections'](manifest):
         source = spec.get('model_source')
@@ -238,7 +285,8 @@ def standard_catalog(config_file, *, mode):
     return result
 
 
-def dynamic_selection(config_file, *, mode, backend, harness, model, url_index=None, url_key=None):
+def dynamic_selection(config_file, *, mode, backend, harness, model, url_index=None, url_key=None,
+                      effort=None, dsh_approval_mode=None):
     """Static POST admission; the actual command checks the selected server."""
     manifest = CONNECTIONS['read_manifest'](config_file)
     _, spec = CONNECTIONS['resolve_connection'](manifest, backend)
@@ -253,7 +301,9 @@ def dynamic_selection(config_file, *, mode, backend, harness, model, url_index=N
     opt_in = Path(__file__).with_name(harness + '-provider.json')
     if opt_in.exists() and _read(opt_in).get('enabled') is not True:
         raise ValueError('disabled_by_opt_in')
-    return thin_launcher().selection(config_file, harness, backend, model, None, url_index, None, url_key)
+    return thin_launcher().selection(config_file, harness, backend, model,
+                                     effort=effort, url_index=url_index, url_key=url_key,
+                                     dsh_approval_mode=dsh_approval_mode)
 
 
 def _go_catalog(provider, config, config_file, *, mode):
@@ -279,9 +329,16 @@ def _go_catalog(provider, config, config_file, *, mode):
                'context_source': 'server' if model['context'] else 'unreported',
                'vision': model['vision'], 'harnesses': harnesses}
         levels, default_effort = declared_efforts(config, model['id'])
+        if not levels:
+            levels, default_effort = known_model_efforts(model['id'])
+            source = 'harness'
+        else:
+            source = 'config'
         if levels:
-            row.update({'efforts': levels, 'effort_default': default_effort,
-                        'effort_source': 'config'})
+            row.update({'efforts': levels, 'default_effort': default_effort,
+                        'effort_source': source})
+            if source == 'config':
+                row['effort_default'] = default_effort
             for harness in harnesses:
                 if harness.get('efforts') is None:
                     harness.update({'efforts': levels, 'default_effort': default_effort,
@@ -352,9 +409,16 @@ def discover_catalog(providers, config_file, *, mode):
                         'model_state': model['model_state'], 'context': context,
                         'context_source': source, 'harnesses': harnesses}
                     levels, default_effort = declared_efforts(config, model['id'])
+                    if not levels:
+                        levels, default_effort = known_model_efforts(model['id'])
+                        source = 'harness'
+                    else:
+                        source = 'config'
                     if levels:
-                        row.update({'efforts': levels, 'effort_default': default_effort,
-                                    'effort_source': 'config'})
+                        row.update({'efforts': levels, 'default_effort': default_effort,
+                                    'effort_source': source})
+                        if source == 'config':
+                            row['effort_default'] = default_effort
                         for harness in harnesses:
                             if harness.get('efforts') is None:
                                 harness.update({'efforts': levels, 'default_effort': default_effort,

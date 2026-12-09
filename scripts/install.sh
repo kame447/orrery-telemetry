@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/launchd_helpers.sh
+. "$SCRIPT_DIR/lib/launchd_helpers.sh"
 MERGE_SETTINGS_SCRIPT="$SCRIPT_DIR/lib/merge_settings.py"
 MERGE_CLAUDE_MCP_SCRIPT="$SCRIPT_DIR/lib/merge_claude_mcp.py"
 
@@ -25,6 +27,7 @@ MAIL_UPDATE_MODE_FLAG=""
 UPDATE_MAIL=false
 PRINT_MAIL_PLAN=false
 PRINT_MAIL_ADVICE=false
+SCOPE_MIGRATION_PREFLIGHT=false
 MAIL_UPDATE_PLANNED=false
 MAIL_UPDATE_RESULT=""
 MAIL_UPDATE_REASON=""
@@ -39,6 +42,11 @@ LEGACY_MAIL_SCAN_COMPLETE=false
 LEGACY_MAIL_DETECTED_LABELS=""
 LEGACY_MAIL_RETIRE_PLANNED=false
 ASSUME_YES="${AGENTSTACK_ASSUME_YES:-0}"
+GEMINI_MCP_CONFIG="${AGENTSTACK_GEMINI_MCP_CONFIG:-$HOME/.gemini/config/mcp_config.json}"
+GEMINI_HOOKS="$(dirname "$GEMINI_MCP_CONFIG")/hooks.json"
+CLAUDE_MCP_ALREADY_CONFIGURED=false
+CLAUDE_MCP_ASKED=false
+CLAUDE_MCP_APPROVED=false
 TIER="tier1"
 TIER_OPTION=""
 DSH_OPT_IN=""
@@ -83,6 +91,7 @@ WORKTREE_ROOT_SETTING="${AGENTSTACK_WORKTREE_ROOT:-}"
 # nobody is there to answer.
 CODEX_SANDBOX_SETTING="${AGENTSTACK_CODEX_SANDBOX:-}"
 CHILD_SANDBOX_SETTING="${AGENTSTACK_CHILD_SANDBOX:-}"
+GEMINI_STANDALONE_SANDBOX_SETTING="${AGENTSTACK_GEMINI_STANDALONE_SANDBOX:-}"
 CODEX_CHILD_APPROVAL_SETTING="${AGENTSTACK_CODEX_CHILD_APPROVAL:-}"
 CODEX_CHILD_CONFIG_OVERLAY_SETTING="${AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY:-}"
 CODEX_NETWORK_SETTING="${AGENTSTACK_CODEX_NETWORK:-}"
@@ -146,6 +155,8 @@ only the managed marker block in project/global CLAUDE.md.
 
 Options:
   --dry-run              Print planned actions without writing files
+  --scope-migration-preflight
+                         Print JSON cutover admission and exit before installing
   -y, --assume-yes       Pre-approve MCP/settings/managed-block prompts only
   --dashboard-only       Tier0 footprint; install dashboard assets only
   --with-mobile-push     Prepare optional phone notification dependencies (no permission or delivery)
@@ -216,6 +227,10 @@ Options:
                          Append ;claude=SPEC, ;codex=SPEC, ;dsh=SPEC or ;hermes=SPEC to override.
   --child-sandbox MODE   on or off: use provider sandbox settings for delegated children
                          (default: existing env.sh, else off)
+  --gemini-standalone-sandbox MODE
+                         on, off, or inherit: terminal sandbox for standalone
+                         Antigravity in the Dashboard (default: existing env.sh,
+                         else inherit Antigravity settings)
   --codex-network MODE   on or off: sandbox network access for Codex children
                          (default: existing env.sh, else on)
   --codex-bin PATH       Codex CLI executable used by the dashboard and child
@@ -271,6 +286,10 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       MAIL_UPDATE_MODE_FLAG="$wanted"
+      shift
+      ;;
+    --scope-migration-preflight)
+      SCOPE_MIGRATION_PREFLIGHT=true
       shift
       ;;
     --print-mail-plan)
@@ -397,6 +416,15 @@ while [[ $# -gt 0 ]]; do
       OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_CHILD_SANDBOX"
       shift 2
       ;;
+    --gemini-standalone-sandbox)
+      case "${2-}" in
+        on|off) GEMINI_STANDALONE_SANDBOX_SETTING="$2" ;;
+        inherit) GEMINI_STANDALONE_SANDBOX_SETTING="" ;;
+        *) echo "error: --gemini-standalone-sandbox requires on, off, or inherit" >&2; exit 2 ;;
+      esac
+      OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_GEMINI_STANDALONE_SANDBOX"
+      shift 2
+      ;;
     --codex-network)
       CODEX_NETWORK_SETTING="$2"
       OPTION_GIVEN="$OPTION_GIVEN AGENTSTACK_CODEX_NETWORK"
@@ -447,6 +475,17 @@ case "$MAIL_UPDATE_MODE" in
   update) UPDATE_MAIL=true ;;
   *) echo "error: AGENTSTACK_MAIL_UPDATE must be auto, update or keep (got: $MAIL_UPDATE_MODE)" >&2; exit 2 ;;
 esac
+
+# Updaters can check the scope boundary before any install or service action.
+if [[ "$SCOPE_MIGRATION_PREFLIGHT" == true ]]; then
+  scope_args=(plan --json --for-cutover --home "$INSTALL_DIR" --mail-mode "$MAIL_UPDATE_MODE")
+  if [[ -n "$MAIL_UPDATE_MODE_EXPLICIT" && "$MAIL_UPDATE_MODE" == keep ]]; then
+    scope_args+=(--keep-explicit)
+  fi
+  [[ -z "${AGENTSTACK_MAIL_DB:-}" ]] || scope_args+=(--mail-db "$AGENTSTACK_MAIL_DB")
+  [[ -z "${AGENTSTACK_MCP_URL:-}" ]] || scope_args+=(--fresh-mcp-url "$AGENTSTACK_MCP_URL")
+  exec "$REPO_ROOT/bin/agentstack-scope-migrate" "${scope_args[@]}"
+fi
 
 # --print-mail-plan: one line for setup.sh's plan, before anything else runs.
 # It reads the pidfile, the render it names and git; it never probes Codex,
@@ -662,7 +701,7 @@ esac
 #   equal to today's default remains a choice; removing a value or explicitly
 #   clearing it still returns that setting to its default.
 # - A value in the environment equal to what env.sh recorded is an echo of
-#   env.sh (cockpit's update.sh and some shell profiles source it), not a new
+#   env.sh (the updater and some shell profiles source it), not a new
 #   choice: normal inheritance or reset applies. An option is always a request. Only
 #   an env.sh with the record can be echoed; before it, the value is explicit.
 # - --reset-settings drops the previous choices. What names the data and the
@@ -783,6 +822,7 @@ resolve_setting SPAWN_ROOTS_SETTING AGENTSTACK_SPAWN_ROOTS
 resolve_setting WORKTREE_ROOT_SETTING AGENTSTACK_WORKTREE_ROOT "$INSTALL_DIR/worktrees"
 resolve_setting CODEX_SANDBOX_SETTING AGENTSTACK_CODEX_SANDBOX workspace-write
 resolve_setting CHILD_SANDBOX_SETTING AGENTSTACK_CHILD_SANDBOX off
+resolve_setting GEMINI_STANDALONE_SANDBOX_SETTING AGENTSTACK_GEMINI_STANDALONE_SANDBOX ""
 resolve_setting CODEX_CHILD_APPROVAL_SETTING AGENTSTACK_CODEX_CHILD_APPROVAL never
 resolve_setting CODEX_CHILD_CONFIG_OVERLAY_SETTING AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY
 resolve_setting CODEX_NETWORK_SETTING AGENTSTACK_CODEX_NETWORK on
@@ -954,6 +994,20 @@ DASHBOARD_LOG_BACKUPS="${AGENTSTACK_DASHBOARD_LOG_BACKUPS:-}"
 resolve_setting DASHBOARD_LOG_BACKUPS AGENTSTACK_DASHBOARD_LOG_BACKUPS 3
 DASHBOARD_RESTART_DELAY="${AGENTSTACK_DASHBOARD_RESTART_DELAY:-}"
 resolve_setting DASHBOARD_RESTART_DELAY AGENTSTACK_DASHBOARD_RESTART_DELAY 5
+# Keep only explicit Mail overrides in env.sh. The immutable Mail service
+# env supplies its own defaults, including for the offline candidate check.
+MAIL_ENV_OVERRIDE_KEYS="AGENTSTACK_MAIL_LOG_RICH_ENABLED AGENTSTACK_MAIL_LOG_MAX_BYTES AGENTSTACK_MAIL_LOG_BACKUPS
+AGENTSTACK_MAIL_HEALTH_WATCHDOG AGENTSTACK_MAIL_HEALTH_WATCHDOG_START_GRACE AGENTSTACK_MAIL_HEALTH_WATCHDOG_INTERVAL
+AGENTSTACK_MAIL_HEALTH_WATCHDOG_TIMEOUT AGENTSTACK_MAIL_HEALTH_WATCHDOG_FAILURES AGENTSTACK_MAIL_HEALTH_WATCHDOG_COOLDOWN
+AGENTSTACK_MAIL_HEALTH_WATCHDOG_MAX_RESTARTS"
+for mail_setting in $MAIL_ENV_OVERRIDE_KEYS; do
+  resolve_setting "$mail_setting" "$mail_setting" ""
+  if [[ -n "${!mail_setting}" ]]; then
+    export "$mail_setting"
+  else
+    unset "$mail_setting"
+  fi
+done
 LABEL="$LABEL_PREFIX.agentdashboard"
 URL="http://127.0.0.1:$PORT/"
 ACTIVE_SERVICE_KIND=""
@@ -1060,6 +1114,27 @@ say() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+# ssh の非 login shell では uv が PATH に無いことがある。preflight と
+# provisioning の両方がこの 1 つの解決結果を使う。
+UV_BIN=""
+find_uv() {
+  [[ -n "$UV_BIN" ]] && return 0
+  local found
+  found="$(command -v uv 2>/dev/null || true)"
+  if [[ -z "$found" ]]; then
+    local candidate
+    for candidate in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
+      if [[ -x "$candidate" ]]; then
+        found="$candidate"
+        say "uv: $found (not on PATH)"
+        break
+      fi
+    done
+  fi
+  [[ -n "$found" ]] || return 1
+  UV_BIN="$found"
+}
+
 # Show actual changes only for these documented, non-secret settings. Never
 # dump arbitrary saved settings: other values may contain credentials.
 report_setting_changes() {
@@ -1126,6 +1201,10 @@ esac
 case "$CHILD_SANDBOX_SETTING" in
   on|off) ;;
   *) die "AGENTSTACK_CHILD_SANDBOX must be on or off" ;;
+esac
+case "$GEMINI_STANDALONE_SANDBOX_SETTING" in
+  on|off|"") ;;
+  *) die "AGENTSTACK_GEMINI_STANDALONE_SANDBOX must be on, off, or empty" ;;
 esac
 case "$CODEX_CHILD_APPROVAL_SETTING" in
   never|on-request|on-failure|untrusted) ;;
@@ -1349,10 +1428,22 @@ run() {
 }
 
 resolve_python_candidate() {
-  case "$1" in
-    */*) printf '%s\n' "$1" ;;
-    *) command -v "$1" 2>/dev/null || true ;;
-  esac
+  local candidate="$1"
+  local normalized
+  if [[ "$candidate" != */* ]]; then
+    candidate="$(command -v "$candidate" 2>/dev/null)" || return 0
+  fi
+  # Resolve directory symlinks before processing .., but keep the venv executable.
+  if [[ -x "$candidate" ]] && normalized="$("$candidate" -c '
+import os, sys
+
+parent, name = os.path.split(sys.argv[1])
+print(os.path.join(os.path.realpath(parent), name))
+' "$candidate" 2>/dev/null)" && [[ "$normalized" == /* ]]; then
+    printf '%s\n' "$normalized"
+  elif [[ "$candidate" == /* ]]; then
+    printf '%s\n' "$candidate"
+  fi
 }
 
 python_version() {
@@ -1818,6 +1909,27 @@ import sys
 import urllib.error
 import urllib.request
 
+
+def health_payload(result):
+    # An explicit structuredContent is authoritative even when empty or not a
+    # dict: never smuggle health fields in through content[0].text after it.
+    if "structuredContent" in result and result["structuredContent"] is not None:
+        value = result["structuredContent"]
+        return value if isinstance(value, dict) else None
+    if "status" in result:
+        return result
+    blocks = result.get("content")
+    if isinstance(blocks, list) and blocks:
+        block = blocks[0]
+        if isinstance(block, dict) and block.get("type") == "text":
+            try:
+                value = json.loads(block.get("text") or "{}")
+            except (TypeError, ValueError):
+                return None
+            return value if isinstance(value, dict) else None
+    return None
+
+
 url = sys.argv[1]
 tokens = [None]
 for raw_path in sys.argv[2:]:
@@ -1859,13 +1971,14 @@ for token in tokens:
             break
     try:
         data = json.loads(raw)
-        result = data.get("result") or {}
-        health = result.get("structuredContent") or {}
-        if not health:
-            for block in result.get("content") or []:
-                if block.get("type") == "text":
-                    health = json.loads(block.get("text") or "{}")
-                    break
+        if not isinstance(data, dict) or "error" in data:
+            continue
+        result = data.get("result")
+        if not isinstance(result, dict) or result.get("isError") is True:
+            continue
+        health = health_payload(result)
+        if not isinstance(health, dict) or health.get("status") != "ok":
+            continue
         database_url = health.get("database_url")
     except (TypeError, ValueError, AttributeError):
         continue
@@ -2008,7 +2121,7 @@ resolve_native_mail_connection() {
       NATIVE_MAIL_MANAGEMENT_SOCKET="$(normalize_path "$NATIVE_MAIL_MANAGEMENT_SOCKET")"
     fi
   else
-    NATIVE_MAIL_MANAGEMENT_SOCKET="$($PYTHON_BIN - "$NATIVE_MAIL_STATE_ROOT" <<'PY'
+    NATIVE_MAIL_MANAGEMENT_SOCKET="$("$PYTHON_BIN" - "$NATIVE_MAIL_STATE_ROOT" <<'PY'
 import hashlib
 import os
 import sys
@@ -2116,7 +2229,29 @@ PY
 
   PROVISION_NATIVE_MAIL=true
   if [[ -f "$expected_db" && -d "$NATIVE_MAIL_STATE_ROOT/archive" ]]; then
-    say "no native listener found; installer will start existing ORRERY Mail state at $NATIVE_MAIL_STATE_ROOT"
+    # Report the action this run will actually take. The decision is read-only
+    # and falls back to the conservative wording when it cannot be inspected.
+    local -a scope_args=(
+      --home "$INSTALL_DIR"
+      --mail-db "$expected_db"
+      --project-key "$PROJECT_KEY"
+      --inspect-only
+    )
+    [[ "$UPDATE_MAIL" != true ]] || scope_args+=(--update-mail)
+    local scope_action
+    scope_action="$("$PYTHON_BIN" "$SCRIPT_DIR/lib/fresh_instance_scope.py" \
+      "${scope_args[@]}" 2>/dev/null || true)"
+    case "$scope_action" in
+      initialize)
+        say "no native listener found; installer will initialize empty ORRERY Mail state in instance scope at $NATIVE_MAIL_STATE_ROOT"
+        ;;
+      resume-incomplete)
+        say "no native listener found; installer will resume incomplete instance-scope ORRERY Mail state at $NATIVE_MAIL_STATE_ROOT"
+        ;;
+      *)
+        say "no native listener found; installer will start existing ORRERY Mail state at $NATIVE_MAIL_STATE_ROOT"
+        ;;
+    esac
   else
     say "no native listener or state found; installer will provision ORRERY Mail at $MCP_URL"
   fi
@@ -2329,8 +2464,10 @@ mail_update_decide() {
 }
 
 check_dependencies() {
-  if ! command -v fswatch >/dev/null 2>&1; then
-    warn "optional dependency 'fswatch' not found; mail watcher will use polling"
+  local mail_event_tool=fswatch
+  if [[ "$PREFLIGHT_OS" == "Linux" ]]; then mail_event_tool=inotifywait; fi
+  if ! command -v "$mail_event_tool" >/dev/null 2>&1; then
+    warn "optional dependency '$mail_event_tool' not found; mail watcher will use polling"
   fi
   if [[ "$PREFLIGHT_OS" == "Darwin" ]] && [[ "$TERMINAL" != "none" ]]; then
     if [[ ! -d /Applications/Ghostty.app && ! -d "$HOME/Applications/Ghostty.app" ]] && ! command -v ghostty >/dev/null 2>&1; then
@@ -2347,7 +2484,7 @@ check_agent_mail_provisioning_dependencies() {
      [[ -n "$NATIVE_MAIL_VENV_EXPLICIT" ]]; then
     return 0
   fi
-  if ! command -v uv >/dev/null 2>&1; then
+  if ! find_uv; then
     PREFLIGHT_ERRORS=()
     preflight_error "uv is required to provision ORRERY Mail. Install it from https://docs.astral.sh/uv/getting-started/installation/ and re-run install.sh."
     preflight_finish
@@ -2385,6 +2522,8 @@ validate_repo_assets() {
   [[ -f "$REPO_ROOT/dashboard/systemd_dashboard.py" ]] || die "missing dashboard/systemd_dashboard.py"
   [[ -f "$SCRIPT_DIR/lib/mail_required_features.json" ]] || die "missing scripts/lib/mail_required_features.json"
   [[ -f "$SCRIPT_DIR/lib/mail_update_notice.py" ]] || die "missing scripts/lib/mail_update_notice.py"
+  [[ -f "$SCRIPT_DIR/lib/fresh_instance_scope.py" ]] || \
+    die "missing scripts/lib/fresh_instance_scope.py"
   [[ -f "$SCRIPT_DIR/lib/agentstack-persistent-launcher.sh" ]] || \
     die "missing scripts/lib/agentstack-persistent-launcher.sh"
   [[ -f "$SCRIPT_DIR/selftest.py" ]] || die "missing scripts/selftest.py"
@@ -2723,6 +2862,7 @@ copy_tree() {
 RUNTIME_SCHEMA_SOURCE="$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/schema_contract.py"
 RUNTIME_FIXTURE_SOURCE="$REPO_ROOT/packages/agentstack_mail/fixtures/global-server-s2a.json"
 RUNTIME_CLIENT_CONTRACT_SOURCES=(
+  "$REPO_ROOT/bin/lib/bundled_skill_links.py"
   "$REPO_ROOT/bin/lib/instruction_blocks.py"
   "$REPO_ROOT/bin/lib/harness_instructions.md"
   "$REPO_ROOT/bin/lib/instruction_contract.json"
@@ -2907,14 +3047,18 @@ install_payload() {
   else
     plan "skip hooks copy for --dashboard-only"
     plan "skip skills copy for --dashboard-only"
-    # Balance and native credential readers use the same internal reference.
+    # Dashboard catalog imports both native generators when configured.
     plan "copy internal credential reader -> $HOOKS_DIR/llm_secret_reader.py"
+    plan "copy native catalog helpers -> $HOOKS_DIR"
+    plan "copy cutover settings reader -> $HOOKS_DIR/installed-env.py"
     plan "copy Mail notification key helper -> $HOOKS_DIR/notification_key.py"
     if [[ "$DRY_RUN" != true ]]; then
       mkdir -p "$HOOKS_DIR"
       cp "$REPO_ROOT/hooks/llm_secret_reader.py" "$HOOKS_DIR/llm_secret_reader.py"
       cp "$REPO_ROOT/hooks/native_connections.py" "$HOOKS_DIR/native_connections.py"
+      cp "$REPO_ROOT/hooks/native_server_models.py" "$HOOKS_DIR/native_server_models.py"
       cp "$REPO_ROOT/hooks/notification_key.py" "$HOOKS_DIR/notification_key.py"
+      cp "$REPO_ROOT/hooks/installed-env.py" "$HOOKS_DIR/installed-env.py"
     fi
   fi
   copy_core_tree "$REPO_ROOT/dashboard" "$DASHBOARD_DIR" "dashboard"
@@ -2941,6 +3085,7 @@ install_payload() {
     cp "$SCRIPT_DIR/lib/wslconfig.py" "$BIN_DIR/lib/wslconfig.py"
     cp "$SCRIPT_DIR/lib/mail_required_features.json" "$BIN_DIR/lib/mail_required_features.json"
     cp "$SCRIPT_DIR/lib/mail_update_notice.py" "$BIN_DIR/lib/mail_update_notice.py"
+    cp "$REPO_ROOT/bin/lib/mail_log_runner.py" "$BIN_DIR/lib/mail_log_runner.py"
     cp "$SCRIPT_DIR/lib/install_examples.py" "$BIN_DIR/lib/install_examples.py"
     cp "$REPO_ROOT/bin/lib/agentstack-launch.sh" "$BIN_DIR/lib/agentstack-launch.sh"
     cp "$REPO_ROOT/bin/lib/agentstack-register.sh" "$BIN_DIR/lib/agentstack-register.sh"
@@ -2961,11 +3106,25 @@ install_payload() {
     cp "$REPO_ROOT/bin/agentstack-protected-roots" "$BIN_DIR/agentstack-protected-roots"
     cp "$REPO_ROOT/bin/agentstack-scope-migrate" "$BIN_DIR/agentstack-scope-migrate"
     cp "$REPO_ROOT/bin/lib/scope_migrate.py" "$BIN_DIR/lib/scope_migrate.py"
+    cp "$REPO_ROOT/bin/lib/sqlite_snapshot.py" "$BIN_DIR/lib/sqlite_snapshot.py"
+    if [[ -f "$REPO_ROOT/bin/lib/scope_migrate_checks.py" ]]; then
+      cp "$REPO_ROOT/bin/lib/scope_migrate_checks.py" "$BIN_DIR/lib/scope_migrate_checks.py"
+    fi
+    # apply/rollback publish the converted pair from the installed payload, so
+    # the matching checkout-only modules ship beside the CLI. The recorded Mail
+    # virtualenv supplies agentstack_mail and its dependencies.
+    cp "$REPO_ROOT/bin/lib/scope_migrate_data.py" "$BIN_DIR/lib/scope_migrate_data.py"
+    cp "$REPO_ROOT/bin/lib/scope_migrate_signals.py" "$BIN_DIR/lib/scope_migrate_signals.py"
+    mkdir -p "$INSTALL_DIR/scripts/lib"
+    cp "$REPO_ROOT/scripts/lib/scope_migrate_apply.py" "$INSTALL_DIR/scripts/lib/scope_migrate_apply.py"
+    cp "$REPO_ROOT/bin/agentstack-cutover" "$BIN_DIR/agentstack-cutover"
+    cp "$REPO_ROOT/bin/lib/cutover_wrapper.py" "$BIN_DIR/lib/cutover_wrapper.py"
+    cp "$REPO_ROOT/scripts/lib/launchd_helpers.sh" "$BIN_DIR/lib/launchd_helpers.sh"
     mkdir -p "$BIN_DIR/lib/scope_namespace"
     cp "$REPO_ROOT/bin/lib/scope_namespace/__init__.py" "$BIN_DIR/lib/scope_namespace/__init__.py"
     cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/namespace_plan.py" "$BIN_DIR/lib/scope_namespace/namespace_plan.py"
     cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/utils.py" "$BIN_DIR/lib/scope_namespace/utils.py"
-    chmod +x "$BIN_DIR/agentstack-scope-migrate"
+    chmod +x "$BIN_DIR/agentstack-scope-migrate" "$BIN_DIR/agentstack-cutover"
     cp "$REPO_ROOT/bin/lib/agentstack-scientists.sh" "$BIN_DIR/lib/agentstack-scientists.sh"
     rm -f "$BIN_DIR/lib/agentstack-managed-block.sh"
     cp "$REPO_ROOT/bin/agent-start" "$BIN_DIR/agent-start"
@@ -2983,7 +3142,7 @@ install_payload() {
     cp "$REPO_ROOT/bin/agentstack-preregister-child" "$BIN_DIR/agentstack-preregister-child"
     cp "$REPO_ROOT/bin/agentstack-await-reply" "$BIN_DIR/agentstack-await-reply"
     # Phone access helper; it creates no launchd job until the person turns
-    # Phone access on (cockpit Settings or `agentstack-mobile apply`).
+    # Phone access on (in Settings or with `agentstack-mobile apply`).
     cp "$REPO_ROOT/bin/agentstack-mobile" "$BIN_DIR/agentstack-mobile"
     cp "$REPO_ROOT/bin/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-codex-bootstrap"
     cp "$REPO_ROOT/bin/agentstack-resume" "$BIN_DIR/agentstack-resume"
@@ -3012,11 +3171,12 @@ link = pathlib.Path(sys.argv[1])
 expected = pathlib.Path(sys.argv[2])
 try:
     target = pathlib.Path(os.readlink(link))
-except OSError:
+    if not target.is_absolute():
+        target = link.parent / target
+    matches = target.resolve(strict=False) == expected.resolve(strict=False)
+except (OSError, RuntimeError):
     raise SystemExit(1)
-if not target.is_absolute():
-    target = link.parent / target
-raise SystemExit(0 if target.resolve(strict=False) == expected.resolve(strict=False) else 1)
+raise SystemExit(0 if matches else 1)
 PY
 }
 
@@ -3055,7 +3215,7 @@ install_skill_links_for() {
     fi
 
     plan "link $host skill $link_path -> $source_path"
-    run ln -s "$source_path" "$link_path"
+    run "$PYTHON_BIN" "$REPO_ROOT/bin/lib/bundled_skill_links.py" "$INSTALL_DIR" "$link_path" "$source_path"
   done < <(find "$discovery_root" -mindepth 2 -maxdepth 2 -name SKILL.md -type f -print0)
 }
 
@@ -3117,10 +3277,14 @@ safe_merge_settings() {
     --settings "$CLAUDE_SETTINGS"
     --template "$template"
     --hooks-dir "$HOOKS_DIR"
+    --dashboard-dir "$DASHBOARD_DIR"
+    --python-bin "$PYTHON_BIN"
     --bin-dir "$BIN_DIR"
     --skills-dir "$SKILLS_DIR"
     --claude-skills-dir "$CLAUDE_SKILLS_DIR"
     --backup-dir "$BACKUPS_DIR"
+    --manifest "$MANIFEST"
+    --existing-result "$SAFE_MERGE_RESULT_FILE"
     --installed-entries "$RUNTIME_DIR/settings-installed-entries.json"
   )
 
@@ -3150,19 +3314,54 @@ print_claude_mcp_registration_instructions() {
   printf '  %q %q --config %q --mcp-url %q --mail-env %q --backup-dir %q --existing-result %q\n' \
     "$PYTHON_BIN" "$helper" "$CLAUDE_JSON" "$MCP_URL" "$MAIL_ENV" "$BACKUPS_DIR" \
     "$MCP_MERGE_RESULT_FILE" >&2
+  if [[ -x "$BIN_DIR/agentstack-gemini-setup" ]]; then
+    printf '  %q --mcp\n' "$BIN_DIR/agentstack-gemini-setup" >&2
+  fi
 }
 
-confirm_claude_mcp_merge() {
+print_gemini_mcp_registration_instructions() {
+  local helper="$BIN_DIR/agentstack-gemini-setup"
+  warn "Antigravity cannot use Mail until the fixed 'orrery-mail' MCP entry is registered."
+  if [[ -x "$helper" ]]; then
+    printf '  %q --mcp\n' "$helper" >&2
+  else
+    printf '  re-run scripts/install.sh, then: %q --mcp\n' "$helper" >&2
+  fi
+}
+
+print_gemini_mcp_preview() {
+  local setup="$BIN_DIR/agentstack-gemini-setup"
+  [[ -x "$setup" ]] || setup="$REPO_ROOT/bin/agentstack-gemini-setup"
+  if [[ -x "$setup" ]]; then
+    AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" \
+      "$setup" --print-entry >&2 || true
+  fi
+  if [[ -f "$GEMINI_HOOKS" ]]; then
+    "$PYTHON_BIN" - "$GEMINI_HOOKS" >&2 <<'PY' || true
+import json, pathlib, sys
+try:
+    data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    print("Gemini hooks groups: unreadable")
+else:
+    print("Gemini hooks groups: " + (", ".join(sorted(data)) if isinstance(data, dict) else "invalid"))
+PY
+  fi
+}
+
+confirm_mcp_merge() {
+  local label="$1" target="$2" printer="$3" preview="${4:-}"
   if [[ "$ASSUME_YES" == "1" ]]; then
     return 0
   fi
   if [[ ! -t 0 ]]; then
-    warn "non-interactive shell; skipping Claude MCP user-config merge"
-    print_claude_mcp_registration_instructions
+    warn "non-interactive shell; skipping $label MCP user-config merge"
+    "$printer"
     return 1
   fi
-  printf "Register the fixed 'orrery-mail' entry in %s? Type yes to continue: " \
-    "$CLAUDE_JSON" >&2
+  [[ -z "$preview" ]] || "$preview" || true
+  printf "Register the fixed 'orrery-mail' entry for %s? Type yes to continue: " \
+    "$target" >&2
   local reply
   read -r reply
   [[ "$reply" == "yes" ]]
@@ -3189,15 +3388,28 @@ safe_merge_claude_mcp() {
   merge_status="$("$PYTHON_BIN" "${merge_args[@]}" --check)"
   if [[ "$merge_status" == "configured" ]]; then
     say "Claude MCP already registered as orrery-mail in $CLAUDE_JSON"
+    CLAUDE_MCP_ALREADY_CONFIGURED=true
+    CLAUDE_MCP_APPROVED=true
     return
   fi
   say "Claude MCP user-config safe-merge dry-run: $CLAUDE_JSON"
   "$PYTHON_BIN" "${merge_args[@]}" --dry-run
   if [[ "$DRY_RUN" == true ]]; then
+    CLAUDE_MCP_APPROVED=true
     return
   fi
 
-  if confirm_claude_mcp_merge; then
+  CLAUDE_MCP_ASKED=true
+  local mcp_label="Claude" mcp_target="$CLAUDE_JSON" gemini_preview=""
+  if [[ ! -x "$BIN_DIR/agentstack-gemini-setup" ]] || \
+     ! AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" \
+       "$BIN_DIR/agentstack-gemini-setup" --check-mcp >/dev/null 2>&1; then
+    mcp_label="Claude and Gemini"
+    mcp_target="$CLAUDE_JSON and $GEMINI_MCP_CONFIG"
+    gemini_preview=print_gemini_mcp_preview
+  fi
+  if confirm_mcp_merge "$mcp_label" "$mcp_target" print_claude_mcp_registration_instructions "$gemini_preview"; then
+    CLAUDE_MCP_APPROVED=true
     "$PYTHON_BIN" "${merge_args[@]}" --result-json "$MCP_MERGE_RESULT_FILE"
     if [[ "$ASSUME_YES" == "1" ]]; then
       say "assume-yes: registered orrery-mail in $CLAUDE_JSON"
@@ -3207,9 +3419,59 @@ safe_merge_claude_mcp() {
   fi
 }
 
+safe_merge_gemini_mcp() {
+  if [[ "$TIER" != "tier1" ]]; then
+    return
+  fi
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == "fresh" ]]; then
+    return
+  fi
+  local configured=false approved=false
+  if [[ -x "$BIN_DIR/agentstack-gemini-setup" ]] && \
+     AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" \
+       "$BIN_DIR/agentstack-gemini-setup" --check-mcp >/dev/null 2>&1; then
+    configured=true
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    if [[ "$configured" == true ]]; then
+      say "Gemini MCP already registered as orrery-mail in $GEMINI_MCP_CONFIG; would update it"
+    else
+      say "Gemini MCP: would ask with the Claude registration approval, or reuse that answer"
+    fi
+    return
+  fi
+  if [[ "$configured" == true ]]; then
+    say "Gemini MCP already registered as orrery-mail in $GEMINI_MCP_CONFIG"
+    AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" \
+      "$BIN_DIR/agentstack-gemini-setup" --mcp || return
+    return
+  fi
+  if [[ "$ASSUME_YES" == "1" ]]; then
+    approved=true
+  elif [[ "$CLAUDE_MCP_ALREADY_CONFIGURED" != true && "$CLAUDE_MCP_ASKED" == true ]]; then
+    approved="$CLAUDE_MCP_APPROVED"
+  elif confirm_mcp_merge "Gemini" "$GEMINI_MCP_CONFIG" print_gemini_mcp_registration_instructions print_gemini_mcp_preview; then
+    approved=true
+  fi
+  if [[ "$approved" == true ]]; then
+    AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" \
+      "$BIN_DIR/agentstack-gemini-setup" --mcp || return
+    if [[ "$ASSUME_YES" == "1" ]]; then
+      say "assume-yes: registered orrery-mail in $GEMINI_MCP_CONFIG"
+    fi
+  else
+    if [[ ! -t 0 ]]; then
+      print_gemini_mcp_registration_instructions
+    fi
+    say "Skipped Gemini MCP user-config merge."
+  fi
+}
+
 run_managed_setup() {
-  local label="$1" script_name="$2"
+  local label="$1" script_name="$2" preview_flag="${3:---print}" apply_flag="${4:-}"
   local script_path setup_home
+  local -a apply_args=()
+  [[ -z "$apply_flag" ]] || apply_args+=("$apply_flag")
   if [[ "$DRY_RUN" == true ]]; then
     script_path="$REPO_ROOT/bin/$script_name"
     setup_home="$INSTALL_DIR"
@@ -3219,17 +3481,18 @@ run_managed_setup() {
   fi
 
   say "$label managed setup dry-run:"
-  AGENTSTACK_HOME="$setup_home" AGENTSTACK_TEMPLATE_HOME="$REPO_ROOT" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" --print
+  AGENTSTACK_HOME="$setup_home" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" AGENTSTACK_TEMPLATE_HOME="$REPO_ROOT" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" "$preview_flag"
   if [[ "$DRY_RUN" == true ]]; then
     return
   fi
 
-  # The engine owns the single consent prompt (including old shared sources).
+  # The engine owns the single consent prompt (including old shared sources); a
+  # non-engine setup script prompts for its own block instead.
   if [[ "$ASSUME_YES" == "1" ]]; then
-    AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" --assume-yes || [[ "$?" == 1 ]]
+    AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" ${apply_args[@]+"${apply_args[@]}"} --assume-yes || [[ "$?" == 1 ]] || return
     say "assume-yes: applied $label managed setup"
   elif [[ -t 0 ]]; then
-    AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" || [[ "$?" == 1 ]]
+    AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" ${apply_args[@]+"${apply_args[@]}"} || [[ "$?" == 1 ]] || return
   else
     warn "non-interactive shell; skipping $label managed setup"
     say "Skipped $label managed setup."
@@ -3250,13 +3513,26 @@ safe_managed_doc_setups() {
 # which of them still differ from the installed templates, with the command
 # that updates each, instead of a generic recommendation that reads as done.
 # Same comparison as agentstack-doctor (the setup scripts' --check).
+gemini_in_use() {
+  command -v agy >/dev/null 2>&1 && return 0
+  [[ -x "$BIN_DIR/agentstack-gemini-setup" ]] || return 1
+  AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" \
+    "$BIN_DIR/agentstack-gemini-setup" --check-mcp >/dev/null 2>&1
+}
+
 report_managed_instructions() {
-  local label script out status all_current=true
+  local label spec script check_flag out status all_current=true
   local -a lines=()
-  for script in agentstack-codex-setup agentstack-claude-setup; do
+  local -a specs=(agentstack-codex-setup:--check agentstack-claude-setup:--check)
+  if gemini_in_use; then
+    specs+=(agentstack-gemini-setup:--check-instructions)
+  fi
+  for spec in "${specs[@]}"; do
+    script="${spec%%:*}"
+    check_flag="${spec#*:}"
     status=0
     out="$(AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" \
-      "$BIN_DIR/$script" --check 2>&1)" || status=$?
+      "$BIN_DIR/$script" "$check_flag" 2>&1)" || status=$?
     [[ "$status" -eq 0 ]] || all_current=false
     while IFS= read -r label; do
       [[ -n "$label" ]] && lines+=("$label")
@@ -3265,7 +3541,9 @@ $out
 MANAGED_CHECK
   done
   if [[ "$all_current" == true ]]; then
-    say "Managed instructions: current (Codex AGENTS.md and Claude CLAUDE.md match the installed templates)"
+    local current="Codex AGENTS.md and Claude CLAUDE.md"
+    if gemini_in_use; then current+=" and Gemini AGENTS.md"; fi
+    say "Managed instructions: current ($current match the installed templates)"
     return 0
   fi
   say "Runtime updated; managed instructions differ. Agents started now still read the old block:"
@@ -3291,7 +3569,7 @@ write_env_file() {
   AGENTSTACK_INSTALL_GEMINI_MODEL="${GEMINI_MODEL_SETTING:-}" \
   AGENTSTACK_INSTALL_GEMINI_EFFORT="${GEMINI_EFFORT_SETTING:-}" \
   AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
-  "$PYTHON_BIN" - "$ENV_FILE" <<PY
+  "$PYTHON_BIN" - "$ENV_FILE" "$PYTHON_BIN" <<PY
 import os
 import pathlib
 import shlex
@@ -3325,6 +3603,7 @@ values = {
     "AGENTSTACK_WORKTREE_ROOT": "$WORKTREE_ROOT_SETTING",
     "AGENTSTACK_CODEX_SANDBOX": "$CODEX_SANDBOX_SETTING",
     "AGENTSTACK_CHILD_SANDBOX": "$CHILD_SANDBOX_SETTING",
+    "AGENTSTACK_GEMINI_STANDALONE_SANDBOX": "${GEMINI_STANDALONE_SANDBOX_SETTING:-}",
     "AGENTSTACK_CODEX_CHILD_APPROVAL": "$CODEX_CHILD_APPROVAL_SETTING",
     "AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY": "$CODEX_CHILD_CONFIG_OVERLAY_SETTING",
     "AGENTSTACK_CODEX_NETWORK": "$CODEX_NETWORK_SETTING",
@@ -3355,7 +3634,7 @@ values = {
     "AGENTSTACK_DASHBOARD_LOG_BACKUPS": "$DASHBOARD_LOG_BACKUPS",
     "AGENTSTACK_DASHBOARD_RESTART_DELAY": "$DASHBOARD_RESTART_DELAY",
     "AGENTSTACK_VAULT": "$VAULT_SETTING",
-    "AGENTSTACK_PYTHON": "$PYTHON_BIN",
+    "AGENTSTACK_PYTHON": sys.argv[2],
     "AGENTSTACK_MAIL_TOOLS_LOG_ENABLED": "$MAIL_TOOLS_LOG_ENABLED_SETTING",
     "AGENTSTACK_RUNTIME_MODE": "${AGENTSTACK_RUNTIME_MODE:-legacy}",
     "AGENTSTACK_GLOBAL_SERVER_CONFIG": "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}",
@@ -3369,6 +3648,9 @@ values.update({
     "AGENTSTACK_MAIL_STATE_ROOT": "$NATIVE_MAIL_STATE_ROOT",
     "AGENTSTACK_MAIL_HTTP_BEARER_MODE": "$MAIL_HTTP_BEARER_MODE",
 })
+for key in """$MAIL_ENV_OVERRIDE_KEYS""".split():
+    if os.environ.get(key):
+        values[key] = os.environ[key]
 if os.environ["AGENTSTACK_INSTALL_PRESERVE_LEGACY_PROTECTED_ROOTS"] == "true":
     values.update({"AGENTSTACK_PROTECTED_ROOTS": os.environ["AGENTSTACK_INSTALL_LEGACY_PROTECTED_ROOTS"]})
 if values['AGENTSTACK_RUNTIME_MODE']=='fresh':
@@ -3436,8 +3718,8 @@ ensure_native_mail_candidate() {
       die "bundled ORRERY Mail package is dirty; build a candidate from an exact clean commit"
   fi
   local uv_bin
-  uv_bin="$(command -v uv 2>/dev/null || true)"
-  [[ -n "$uv_bin" ]] || die "uv is required to install ORRERY Mail"
+  find_uv || die "uv is required to install ORRERY Mail"
+  uv_bin="$UV_BIN"
   mkdir -p "$(dirname "$NATIVE_MAIL_VENV")"
   if ! "$uv_bin" venv --python "$PYTHON_BIN" "$NATIVE_MAIL_VENV"; then
     die "failed to create ORRERY Mail candidate venv: $NATIVE_MAIL_VENV"
@@ -3448,10 +3730,36 @@ ensure_native_mail_candidate() {
   fi
   native_mail_binaries_ready || \
     die "ORRERY Mail installation completed without the required executables"
+  if [[ "$NATIVE_MAIL_PACKAGE_SOURCE" == "$REPO_ROOT/packages/agentstack_mail" ]]; then
+    # Record how this venv was built, at build time.  A later render may reuse
+    # the venv with different arguments; the venv's own provenance, not the
+    # current CLI flags, decides whether it is a managed checkout build.
+    "$PYTHON_BIN" - "$NATIVE_MAIL_VENV/.orrery-venv-origin.json" \
+      "$NATIVE_MAIL_SOURCE_ID" "$NATIVE_MAIL_PACKAGE_SOURCE" <<'PY'
+import json
+import pathlib
+import sys
+
+target = pathlib.Path(sys.argv[1])
+payload = {
+    "kind": "orrery-mail-venv-origin-v1",
+    "managed_checkout_build": True,
+    "source_id": sys.argv[2],
+    "package_source": sys.argv[3],
+}
+temporary = target.with_name(target.name + ".tmp")
+temporary.write_text(
+    json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",
+    encoding="utf-8",
+)
+temporary.chmod(0o600)
+temporary.replace(target)
+PY
+  fi
 }
 
 write_native_mail_env() {
-  local parts host port path
+  local parts host port path mail_env_dir
   parts="$(mcp_local_server_parts)" || \
     die "ORRERY Mail requires a local HTTP endpoint: $MCP_URL"
   IFS='|' read -r host port path <<< "$parts"
@@ -3459,8 +3767,25 @@ write_native_mail_env() {
   if [[ "$DRY_RUN" == true ]]; then
     return
   fi
-  mkdir -p "$(dirname "$NATIVE_MAIL_ENV")" "$NATIVE_MAIL_SERVICE_ROOT/runtime"
   umask 077
+  mkdir -p "$(dirname "$NATIVE_MAIL_ENV")" "$NATIVE_MAIL_SERVICE_ROOT/runtime"
+  mail_env_dir="$(dirname "$NATIVE_MAIL_ENV")"
+  if [[ ! -d "$mail_env_dir" || -L "$mail_env_dir" || ! -O "$mail_env_dir" ]]; then
+    die "refusing to use an unsafe Mail service directory: $mail_env_dir"
+  fi
+  chmod 700 "$mail_env_dir"
+  if [[ -n "${MAIL_DB:-}" && -n "${NATIVE_MAIL_STATE_ROOT:-}" && \
+        -f "$MAIL_DB" && -d "$NATIVE_MAIL_STATE_ROOT/archive" && \
+        -n "${SIGNALS_DIR:-}" && ! -d "$SIGNALS_DIR" ]]; then
+    # Existing state root: create the signal tree privately before the service
+    # restarts. A first install has no state root yet, and creating `signals`
+    # early would make initialize_native_mail_state reject it as partial.
+    (umask 077 && mkdir -p "$SIGNALS_DIR")
+    if [[ ! -d "$SIGNALS_DIR" || -L "$SIGNALS_DIR" || ! -O "$SIGNALS_DIR" ]]; then
+      die "refusing to use an unsafe signals directory: $SIGNALS_DIR"
+    fi
+    chmod 700 "$SIGNALS_DIR"
+  fi
   emit_native_mail_env "$NATIVE_MAIL_ENV" "$host" "$port" "$path" \
     "$NATIVE_MAIL_STATE_ROOT" "$NATIVE_MAIL_MANAGEMENT_SOCKET"
 }
@@ -3488,6 +3813,8 @@ values = {
     "AGENTSTACK_MAIL_NOTIFICATIONS_SIGNALS_DIR": str(root / "signals"),
     "AGENTSTACK_MAIL_AGENT_NAME_ENFORCEMENT_MODE": "passthrough",
     "AGENTSTACK_MAIL_MANAGEMENT_SOCKET": management_socket,
+    "AGENTSTACK_MAIL_LOG_RICH_ENABLED": "false",
+    "AGENTSTACK_MAIL_TOOLS_LOG_ENABLED": "false",
 }
 payload = "\n".join(f"{key}={value}" for key, value in values.items()) + "\n"
 if target.exists() and target.read_text(encoding="utf-8") != payload:
@@ -3502,6 +3829,9 @@ write_enrollment_connection_profile() {
   if [[ "$NATIVE_MAIL_ENROLL_AVAILABLE" != true ]]; then
     plan "leave local operator enrollment connection profile unchanged (enrollment unavailable)"
     return
+  fi
+  if [[ "$DRY_RUN" != true && "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]]; then
+    verify_native_mail_scope_consistency
   fi
   plan "write local operator enrollment connection profile $profile"
   if [[ "$DRY_RUN" == true ]]; then
@@ -3534,6 +3864,13 @@ if target.exists():
         if not isinstance(pinned, str) or not pinned:
             raise SystemExit(f"refusing to replace invalid enrollment authority pin: {target}")
         profile["expected_server_instance_id"] = pinned
+    mode = existing.get("scope_mode", "project")
+    if mode == "instance":
+        for name in ("scope_mode", "canonical_project_key", "legacy_project_keys", "legacy_deliverable_roots"):
+            if name in existing:
+                profile[name] = existing[name]
+    elif mode != "project":
+        raise SystemExit(f"refusing to replace an unknown Mail scope: {target}")
 payload = (
     json.dumps(
         profile,
@@ -3557,6 +3894,13 @@ PY
 
 initialize_native_mail_state() {
   if [[ -f "$MAIL_DB" && -d "$NATIVE_MAIL_STATE_ROOT/archive" ]]; then
+    if [[ "$DRY_RUN" != true && -n "${SIGNALS_DIR:-}" && ! -d "$SIGNALS_DIR" ]]; then
+      (umask 077 && mkdir -p "$SIGNALS_DIR")
+      if [[ ! -d "$SIGNALS_DIR" || -L "$SIGNALS_DIR" || ! -O "$SIGNALS_DIR" ]]; then
+        die "refusing to use an unsafe signals directory: $SIGNALS_DIR"
+      fi
+      chmod 700 "$SIGNALS_DIR"
+    fi
     return
   fi
   [[ ! -e "$NATIVE_MAIL_STATE_ROOT" ]] || \
@@ -3567,7 +3911,8 @@ initialize_native_mail_state() {
   fi
   local bootstrap_pid attempts=0
   AGENTSTACK_MAIL_ENV_FILE="$NATIVE_MAIL_ENV" \
-    "$NATIVE_MAIL_VENV/bin/agentstack-mail" >> "$NATIVE_MAIL_LOG" 2>&1 &
+    "$PYTHON_BIN" "$BIN_DIR/lib/mail_log_runner.py" "$NATIVE_MAIL_LOG" \
+    "$NATIVE_MAIL_VENV/bin/agentstack-mail" &
   bootstrap_pid=$!
   while ! mcp_endpoint_listening && [[ "$attempts" -lt 150 ]]; do
     sleep 0.2
@@ -3587,17 +3932,93 @@ initialize_native_mail_state() {
   wait "$bootstrap_pid" 2>/dev/null || true
   [[ -f "$MAIL_DB" && -d "$NATIVE_MAIL_STATE_ROOT/archive" ]] || \
     die "ORRERY Mail bootstrap did not create its canonical database/archive"
+  if [[ -n "${SIGNALS_DIR:-}" && ! -d "$SIGNALS_DIR" ]]; then
+    (umask 077 && mkdir -p "$SIGNALS_DIR")
+    if [[ ! -d "$SIGNALS_DIR" || -L "$SIGNALS_DIR" || ! -O "$SIGNALS_DIR" ]]; then
+      die "refusing to use an unsafe signals directory: $SIGNALS_DIR"
+    fi
+    chmod 700 "$SIGNALS_DIR"
+  fi
+}
+
+# A database this run just bootstrapped starts in instance scope. The helper
+# leaves project-scope installations alone: an existing install record, an
+# update run, or a project connection profile keeps everything unchanged. It
+# runs while Mail is stopped, after the empty schema exists and before the
+# service starts, so an interrupted initialization resumes on the next run.
+initialize_fresh_instance_scope() {
+  local args=(
+    --home "$INSTALL_DIR"
+    --mail-db "$MAIL_DB"
+    --project-key "$PROJECT_KEY"
+    --extra-protected-roots "${EXTRA_PROTECTED_ROOTS-}"
+    --mcp-url "$MCP_URL"
+    --mail-env "$MAIL_ENV"
+    --management-socket "$NATIVE_MAIL_MANAGEMENT_SOCKET"
+    --runtime-dir "$RUNTIME_DIR"
+    --http-bearer-mode "$MAIL_HTTP_BEARER_MODE"
+  )
+  [[ "$UPDATE_MAIL" != true ]] || args+=(--update-mail)
+  [[ "$DRY_RUN" != true ]] || args+=(--dry-run)
+  "$PYTHON_BIN" "$SCRIPT_DIR/lib/fresh_instance_scope.py" "${args[@]}" || \
+    die "refusing to start ORRERY Mail: the fresh instance scope could not be initialized"
+}
+
+# Every profile write must first prove that an existing instance database and
+# its local state still agree. The helper inspects a copy, so this check cannot
+# change the database or its sidecars. It exits zero for project scope, where
+# the installer preserves the current connection profile.
+verify_native_mail_scope_consistency() {
+  "$PYTHON_BIN" "$SCRIPT_DIR/lib/fresh_instance_scope.py" \
+    --home "$INSTALL_DIR" --mail-db "$MAIL_DB" --verify-only || \
+    die "refusing to rewrite the Mail connection profile: the instance database and local profile disagree"
+}
+
+# An existing instance profile is authoritative for the project-key spelling.
+# Reinstalling through a symlink (or its target) must not leave env.sh and the
+# database disagreeing about the same physical directory.
+align_project_key_with_instance_descriptor() {
+  local aligned
+  if ! aligned="$("$PYTHON_BIN" "$SCRIPT_DIR/lib/fresh_instance_scope.py" \
+      --home "$INSTALL_DIR" --mail-db "$MAIL_DB" \
+      --project-key "$PROJECT_KEY" --align-project-key)"; then
+    die "refusing to use a project key outside the active Mail instance: $PROJECT_KEY"
+  fi
+  if [[ "$aligned" != "$PROJECT_KEY" ]]; then
+    say "aligned project key with the existing instance descriptor: $aligned"
+    PROJECT_KEY="$aligned"
+  fi
 }
 
 write_fresh_mail_runner() {
+  local mail_env_dir
   plan "render prepared fresh Mail runner $NATIVE_MAIL_RUNNER"
   [[ "$DRY_RUN" != true ]] || return
+  umask 077
   mkdir -p "$(dirname "$NATIVE_MAIL_ENV")" "$NATIVE_MAIL_SERVICE_ROOT/runtime"
+  mail_env_dir="$(dirname "$NATIVE_MAIL_ENV")"
+  if [[ ! -d "$mail_env_dir" || -L "$mail_env_dir" || ! -O "$mail_env_dir" ]]; then
+    die "refusing to use an unsafe Mail service directory: $mail_env_dir"
+  fi
+  chmod 700 "$mail_env_dir"
+  if [[ -n "${MAIL_DB:-}" && -n "${NATIVE_MAIL_STATE_ROOT:-}" && \
+        -f "$MAIL_DB" && -d "$NATIVE_MAIL_STATE_ROOT/archive" && \
+        -n "${SIGNALS_DIR:-}" && ! -d "$SIGNALS_DIR" ]]; then
+    # Existing state root: create the signal tree privately before the service
+    # restarts. A first install has no state root yet, and creating `signals`
+    # early would make initialize_native_mail_state reject it as partial.
+    (umask 077 && mkdir -p "$SIGNALS_DIR")
+    if [[ ! -d "$SIGNALS_DIR" || -L "$SIGNALS_DIR" || ! -O "$SIGNALS_DIR" ]]; then
+      die "refusing to use an unsafe signals directory: $SIGNALS_DIR"
+    fi
+    chmod 700 "$SIGNALS_DIR"
+  fi
   "$PYTHON_BIN" - "$NATIVE_MAIL_ENV" "$AGENTSTACK_FRESH_SERVER_CONFIG" "$ORRERY_FRESH_MAIL_INSTANCE_ID" <<'PY'
 from pathlib import Path
 import sys
 path=Path(sys.argv[1])
 payload='AGENTSTACK_RUNTIME_MODE=fresh\nAGENTSTACK_FRESH_SERVER_CONFIG='+sys.argv[2]+'\nORRERY_FRESH_MAIL_INSTANCE_ID='+sys.argv[3]+'\n'
+payload+='AGENTSTACK_MAIL_LOG_RICH_ENABLED=false\nAGENTSTACK_MAIL_TOOLS_LOG_ENABLED=false\n'
 if '\n' in sys.argv[2] or '\r' in sys.argv[2]:raise SystemExit('FRESH_SERVICE_CONFIG_INVALID')
 if path.exists() and path.read_text()!=payload:raise SystemExit('FRESH_SERVICE_RENDER_CONFLICT')
 path.write_text(payload);path.chmod(0o600)
@@ -3606,12 +4027,22 @@ PY
 }
 
 render_native_mail_runner() {
+  local managed_checkout_build=false
+  if [[ -z "${NATIVE_MAIL_VENV_EXPLICIT:-}" &&
+        -n "${NATIVE_MAIL_SERVICE_ROOT:-}" &&
+        "${NATIVE_MAIL_VENV:-}" == "$NATIVE_MAIL_SERVICE_ROOT"/candidates/* &&
+        "${NATIVE_MAIL_PACKAGE_SOURCE:-}" == "${REPO_ROOT:-}/packages/agentstack_mail" &&
+        -f "$NATIVE_MAIL_VENV/.orrery-venv-origin.json" ]] &&
+     grep -Fq '"managed_checkout_build":true' "$NATIVE_MAIL_VENV/.orrery-venv-origin.json"; then
+    managed_checkout_build=true
+  fi
   "$PYTHON_BIN" - "$NATIVE_MAIL_RUNNER" \
     "$NATIVE_MAIL_VENV/bin/agentstack-mail-service" \
     "$NATIVE_MAIL_VENV/bin/agentstack-mail" "$NATIVE_MAIL_ENV" \
     "$NATIVE_MAIL_STATE_ROOT" "$NATIVE_MAIL_SOURCE_ID" "$NATIVE_MAIL_VENV" \
     "$MCP_URL" "$NATIVE_MAIL_ENROLL_BIN" "$NATIVE_MAIL_DEPLOYMENT" "$BIN_DIR/lib/runtime_client.py" "$PYTHON_BIN" "${AGENTSTACK_RUNTIME_MODE:-legacy}" \
-    "${AGENTSTACK_FRESH_SERVER_CONFIG:-}" "${ORRERY_FRESH_MAIL_INSTANCE_ID:-}" <<'PY'
+    "${AGENTSTACK_FRESH_SERVER_CONFIG:-}" "${ORRERY_FRESH_MAIL_INSTANCE_ID:-}" \
+    "$managed_checkout_build" <<'PY'
 import json
 import pathlib
 import shlex
@@ -3633,7 +4064,11 @@ import sys
     runtime_mode,
     fresh_config,
     fresh_instance,
-) = sys.argv[1:]
+) = sys.argv[1:16]
+# The origin argument is optional so the historical 15-argument fixtures keep
+# rendering; a real installer call always passes the 16th argument.
+has_origin_arg = len(sys.argv) > 16
+managed_checkout_build = sys.argv[16] if has_origin_arg else "false"
 command = [
     service, "foreground",
     "--server-executable", server,
@@ -3650,6 +4085,10 @@ elif runtime_mode == 'fresh':
 payload = "\n".join([
     "#!/usr/bin/env bash",
     "set -u",
+    # The Mail server creates its signal tree from this process. Pin the umask
+    # before the first spawn so a group-writable login umask cannot leak into
+    # `signals`; the fd-relative writer enforces 0700/0600 as well.
+    "umask 077",
     "child_pid=''",
     "stop_runner() {",
     "  trap - TERM INT",
@@ -3686,19 +4125,52 @@ deployment = {
 }
 if runtime_mode == 'fresh':
     deployment.update(runtime_mode='fresh',fresh_config=fresh_config,mail_instance_id=fresh_instance)
+# The previous installer wrote this exact JSON without a capability map. Keep
+# it as an accepted immutable record so a re-run can reuse the render; it must
+# not be rewritten to add a capability the old build never proved.
+base_deployment_payload = json.dumps(
+    deployment, sort_keys=True, separators=(",", ":")
+) + "\n"
+if has_origin_arg:
+    # Only a real installer render proves the capability. A legacy 15-argument
+    # render must not make the deployment claim a generation it never saw.
+    deployment["installed_capabilities"] = {
+        "instance_origin_key_v1": managed_checkout_build == "true",
+    }
 deployment_payload = json.dumps(
     deployment, sort_keys=True, separators=(",", ":")
 ) + "\n"
 deployment_target = pathlib.Path(deployment_file)
-if (
-    deployment_target.exists()
-    and deployment_target.read_text(encoding="utf-8") != deployment_payload
-):
-    raise SystemExit(
-        f"refusing to rewrite immutable deployment metadata: {deployment_target}"
-    )
-deployment_target.write_text(deployment_payload, encoding="utf-8")
-deployment_target.chmod(0o600)
+if deployment_target.exists():
+    existing_payload = deployment_target.read_text(encoding="utf-8")
+    if existing_payload == deployment_payload:
+        pass
+    elif has_origin_arg and existing_payload == base_deployment_payload:
+        # Same deployment written by an older installer: preserve the immutable
+        # record byte for byte instead of backfilling installed_capabilities.
+        pass
+    else:
+        raise SystemExit(
+            f"refusing to rewrite immutable deployment metadata: {deployment_target}"
+        )
+else:
+    deployment_target.write_text(deployment_payload, encoding="utf-8")
+    deployment_target.chmod(0o600)
+
+# Immutable provenance for capability decisions.  An older render has no
+# file, so capability checks treat it as "not proven managed".
+origin_target = deployment_target.with_name("mail-origin.json")
+if not origin_target.exists():
+    origin_payload = json.dumps({
+        "kind": "orrery-mail-origin-v1",
+        "source_id": source_id,
+        "candidate_venv": candidate_venv,
+        "managed_checkout_build": managed_checkout_build == "true",
+    }, sort_keys=True, separators=(",", ":")) + "\n"
+    origin_tmp = origin_target.with_name(origin_target.name + ".tmp")
+    origin_tmp.write_text(origin_payload, encoding="utf-8")
+    origin_tmp.chmod(0o600)
+    origin_tmp.replace(origin_target)
 PY
 }
 
@@ -4142,7 +4614,7 @@ mail_update_elapsed() {  # mail_update_elapsed <start from mail_update_clock>
 }
 
 # The text is scripts/lib/mail_update_notice.py, shared with doctor and the
-# cockpit's setup.sh so that the advice is worded once.
+# setup script so that the advice is worded once.
 # After any stop, whatever its length: this installer's health check and a
 # selftest prove that Mail answers, not that a session already running got its
 # connection back. Proxy-connected children and Codex reconnect on their next
@@ -4299,6 +4771,9 @@ ensure_native_agentstack_mail() {
     return
   fi
   if [[ "$NATIVE_MAIL_EXISTING" == true ]]; then
+    # The scope check is read-only, so a dry run must report a database and
+    # profile that disagree instead of exiting zero.
+    verify_native_mail_scope_consistency
     if [[ "$MAIL_UPDATE_PLANNED" == true ]]; then
       update_native_mail
       return
@@ -4309,6 +4784,10 @@ ensure_native_agentstack_mail() {
   ensure_native_mail_candidate
   write_native_mail_env
   initialize_native_mail_state
+  initialize_fresh_instance_scope
+  if [[ "$DRY_RUN" != true ]]; then
+    verify_native_mail_scope_consistency
+  fi
   start_native_mail
 }
 
@@ -4339,6 +4818,7 @@ render_mail_autostart_unit() {
   local autostart_log="$NATIVE_MAIL_SERVICE_ROOT/runtime/agentstack-mail-autostart.log"
   if [[ "$kind" == "launchd" ]]; then
     AGENT_MAIL_AUTOSTART_PATH="$HOME/Library/LaunchAgents/$MAIL_AUTOSTART_LABEL.plist"
+    local destination="${AGENT_MAIL_AUTOSTART_STAGING_PATH:-$AGENT_MAIL_AUTOSTART_PATH}"
     plan "render launchd plist $AGENT_MAIL_AUTOSTART_PATH (ORRERY Mail autostart)"
     [[ "$DRY_RUN" == true ]] && return 0
     mkdir -p "$HOME/Library/LaunchAgents"
@@ -4346,7 +4826,7 @@ render_mail_autostart_unit() {
     # this command's stdin, so a pipe would be silently discarded and the plist
     # would ship with an empty EnvironmentVariables block.
     "$PYTHON_BIN" - \
-      "$AGENT_MAIL_AUTOSTART_PATH" "$MAIL_AUTOSTART_LABEL" \
+      "$destination" "$MAIL_AUTOSTART_LABEL" \
       "$BIN_DIR/agentstack-mailctl" "$autostart_log" \
       "$(mail_autostart_environment)" <<'PY'
 import pathlib
@@ -4376,6 +4856,9 @@ plist = {
     # server already running in another group is not affected. The systemd
     # unit's KillMode=process serves the same purpose.
     "AbandonProcessGroup": True,
+    # 0077 as a decimal integer: the server and the signal tree it creates must
+    # not inherit a group-writable login umask.
+    "Umask": 63,
     # Re-check periodically instead. `start` is idempotent — it reports "already
     # running" and exits 0 — so this is a cheap liveness sweep that also covers
     # the cases RunAtLoad alone cannot: the runner being killed mid-session, and
@@ -4411,6 +4894,9 @@ PY
     # oneshot finishes (seen on WSL2 Ubuntu 26.04: health ok, then "Shutting
     # down" in the same second). Only the controller is the unit's process.
     printf '[Service]\nType=oneshot\nKillMode=process\n'
+    # The runner is started by mailctl, so this unit's umask is the one the
+    # server inherits. Keep the signal tree private at its source.
+    printf 'UMask=0077\n'
     # systemd splits unquoted values on whitespace, so a HOME or install dir
     # containing a space would silently truncate every Environment= value and
     # the ExecStart path. Quote them the way systemd expects.
@@ -4452,17 +4938,16 @@ PY_UNIT
   mv "$AGENT_MAIL_AUTOSTART_PATH.tmp" "$AGENT_MAIL_AUTOSTART_PATH"
 } # end render_mail_autostart_unit
 
+# Compatibility wrapper around the shared three-value observation contract.
+# Callers pass the full `gui/<uid>/<label>` target they always used; the
+# helper needs the domain and the bare label separately.
 wait_for_launchd_unload() {
   local target="$1"
-  local waited=0
-  while launchctl print "$target" >/dev/null 2>&1; do
-    if (( waited >= 50 )); then
-      return 1
-    fi
-    sleep 0.1
-    waited=$((waited + 1))
-  done
-  return 0
+  local timeout="${2:-30}"
+  local domain label
+  domain="${target%/*}"
+  label="${target##*/}"
+  agentstack_wait_launchd_unloaded "$domain" "$label" "$timeout"
 } # end wait_for_launchd_unload
 
 retire_legacy_mail_services() {
@@ -4559,8 +5044,13 @@ retire_legacy_mail_services() {
         die "could not retire legacy mail service '$label'; retire it by hand (launchctl bootout gui/$(id -u)/$label) and re-run"
       fi
     fi
-    wait_for_launchd_unload "gui/$(id -u)/$label" || \
-      die "legacy mail service '$label' is still loaded after bootout; retire it by hand and re-run"
+    local retire_unload_rc=0
+    wait_for_launchd_unload "gui/$(id -u)/$label" || retire_unload_rc=$?
+    case "$retire_unload_rc" in
+      0) ;;
+      1) die "legacy mail service '$label' is still loaded after bootout; retire it by hand and re-run" ;;
+      *) die "could not observe launchd domain gui/$(id -u) while retiring '$label'; refusing to assume it unloaded" ;;
+    esac
 
     # Park the plist rather than delete it. Retiring someone's running service
     # is not the kind of thing an installer should make unrecoverable.
@@ -4643,6 +5133,36 @@ legacy_mail_plist_looks_like_mail() {
   return 1
 }
 
+restore_launchd_plist() {
+  local previous="$1" destination="$2" staging="$3"
+  if ! cp "$previous" "$staging" || ! mv -f "$staging" "$destination"; then
+    rm -f "$staging"
+    die "could not restore $destination; previous definition retained at $previous"
+  fi
+}
+
+validate_launchd_plist_backup() {
+  local backup="$1" label="$2"
+  if [[ ! -f "$backup" || -L "$backup" ]] ||
+     { [[ -x /usr/bin/plutil ]] && ! /usr/bin/plutil -lint -s -- "$backup"; } ||
+     ! "$PYTHON_BIN" - "$backup" "$label" <<'PY'
+import plistlib
+import sys
+from xml.parsers.expat import ExpatError
+
+try:
+    with open(sys.argv[1], "rb") as stream:
+        plist = plistlib.load(stream)
+except (OSError, ValueError, plistlib.InvalidFileException, ExpatError):
+    raise SystemExit(1)
+if not isinstance(plist, dict) or plist.get("Label") != sys.argv[2]:
+    raise SystemExit(1)
+PY
+  then
+    die "cannot reuse launchd backup $backup: expected a valid plist for $label"
+  fi
+}
+
 enable_mail_autostart() {
   local kind=""
   if [[ "${NATIVE_MAIL_AUTOSTART_MANAGED_BY_INSTALL:-true}" != true ]]; then
@@ -4668,9 +5188,10 @@ enable_mail_autostart() {
     return 0
   fi
 
-  # Compute the path first so the existing unit can be preserved: the renderer
-  # overwrites it, and a failed re-registration would otherwise leave the machine
-  # with neither the old trigger nor the new one — visible only at the next boot.
+  # Compute the path first so the existing unit can be preserved. A launchd
+  # definition is rendered to a staging path and only replaces the live file
+  # after unload is proven; a failed re-registration must not cost the user the
+  # trigger they already had — visible only at the next boot.
   local previous=""
   if [[ "$kind" == "launchd" ]]; then
     AGENT_MAIL_AUTOSTART_PATH="$HOME/Library/LaunchAgents/$MAIL_AUTOSTART_LABEL.plist"
@@ -4678,10 +5199,17 @@ enable_mail_autostart() {
     AGENT_MAIL_AUTOSTART_PATH="$HOME/.config/systemd/user/$MAIL_AUTOSTART_LABEL.timer"
   fi
   local previous_service=""
-  if [[ "$DRY_RUN" != true && -f "$AGENT_MAIL_AUTOSTART_PATH" ]]; then
-    previous="$AGENT_MAIL_AUTOSTART_PATH.prev"
-    rm -f "$previous"
-    cp "$AGENT_MAIL_AUTOSTART_PATH" "$previous"
+  if [[ "$DRY_RUN" != true ]]; then
+    # A failed launchd rollback may leave the candidate at the live path.
+    # Keep the original definition until registration or restoration succeeds.
+    if [[ "$kind" == "launchd" && ( -e "$AGENT_MAIL_AUTOSTART_PATH.prev" || -L "$AGENT_MAIL_AUTOSTART_PATH.prev" ) ]]; then
+      previous="$AGENT_MAIL_AUTOSTART_PATH.prev"
+      validate_launchd_plist_backup "$previous" "$MAIL_AUTOSTART_LABEL"
+    elif [[ "$kind" != "launchd" && -f "$AGENT_MAIL_AUTOSTART_PATH" ]]; then
+      previous="$AGENT_MAIL_AUTOSTART_PATH.prev"
+      rm -f "$previous"
+      cp "$AGENT_MAIL_AUTOSTART_PATH" "$previous"
+    fi
   fi
   # The systemd timer is useless without the service it triggers: restoring only
   # the timer reports success while leaving nothing to activate.
@@ -4692,6 +5220,16 @@ enable_mail_autostart() {
       rm -f "$previous_service"
       cp "$existing_service" "$previous_service"
     fi
+  fi
+
+  # A launchd definition is rendered beside the live plist, not over it.  The
+  # live path is only replaced after the domain proves the old job left, so a
+  # TIMEOUT/UNOBSERVABLE retry cannot promote a new definition over the old one.
+  local autostart_staging=""
+  local AGENT_MAIL_AUTOSTART_STAGING_PATH=""
+  if [[ "$DRY_RUN" != true && "$kind" == "launchd" ]]; then
+    autostart_staging="$AGENT_MAIL_AUTOSTART_PATH.staging.$$"
+    AGENT_MAIL_AUTOSTART_STAGING_PATH="$autostart_staging"
   fi
 
   render_mail_autostart_unit "$kind"
@@ -4711,30 +5249,64 @@ enable_mail_autostart() {
 
   if [[ "$kind" == "launchd" ]]; then
     local launchd_target="gui/$(id -u)/$MAIL_AUTOSTART_LABEL"
+    local autostart_unload_rc=0
     if launchctl enable "$launchd_target"; then
+      if [[ -z "$previous" && -f "$AGENT_MAIL_AUTOSTART_PATH" ]]; then
+        previous="$AGENT_MAIL_AUTOSTART_PATH.prev"
+        restore_launchd_plist "$AGENT_MAIL_AUTOSTART_PATH" "$previous" "$previous.staging.$$"
+      fi
       launchctl bootout "$launchd_target" 2>/dev/null || true
-      # bootstrap is the capability probe only after disabled state is cleared
-      # and the previous job has actually left the domain.
-      if wait_for_launchd_unload "$launchd_target" && \
-         launchctl bootstrap "gui/$(id -u)" "$AGENT_MAIL_AUTOSTART_PATH"
-      then
+      # Publish nothing until the same domain confirms the previous job left.
+      wait_for_launchd_unload "$launchd_target" || autostart_unload_rc=$?
+      if [[ "$autostart_unload_rc" -ne 0 ]]; then
+        rm -f "$autostart_staging"
+        if [[ "$autostart_unload_rc" -eq 1 ]]; then
+          die "ORRERY Mail login trigger $MAIL_AUTOSTART_LABEL is still loaded after bootout; refusing to publish, bootstrap, or restore a second job"
+        fi
+        die "could not observe launchd domain gui/$(id -u) while unloading $MAIL_AUTOSTART_LABEL; refusing to assume it unloaded"
+      fi
+      # The old job is gone, so the live path can now be replaced atomically.
+      if ! mv -f "$autostart_staging" "$AGENT_MAIL_AUTOSTART_PATH"; then
+        rm -f "$autostart_staging"
+        die "could not publish the new ORRERY Mail login trigger at $AGENT_MAIL_AUTOSTART_PATH"
+      fi
+      if launchctl bootstrap "gui/$(id -u)" "$AGENT_MAIL_AUTOSTART_PATH"; then
         AGENT_MAIL_AUTOSTART_KIND="launchd"
         [[ -n "$previous" ]] && rm -f "$previous"
         say "ORRERY Mail will restart at login ($MAIL_AUTOSTART_LABEL)"
         return 0
       fi
+    else
+      rm -f "$autostart_staging"
+      AGENT_MAIL_AUTOSTART_PATH=""
+      warn "could not enable the ORRERY Mail login trigger in launchd; the running Mail service continues without updating its login trigger"
+      return 0
     fi
+
+    # Registration failed.  Keep the old definition on disk and only put the
+    # old job back after the domain proves it is unloaded.
     launchctl bootout "$launchd_target" 2>/dev/null || true
-    wait_for_launchd_unload "$launchd_target" || true
-    rm -f "$AGENT_MAIL_AUTOSTART_PATH"
+    local autostart_restore_rc=0
+    wait_for_launchd_unload "$launchd_target" || autostart_restore_rc=$?
+    if [[ "$autostart_restore_rc" -ne 0 ]]; then
+      if [[ -n "$previous" && -f "$previous" ]]; then
+        restore_launchd_plist "$previous" "$AGENT_MAIL_AUTOSTART_PATH" "$autostart_staging"
+      fi
+      rm -f "$autostart_staging"
+      die "could not confirm $MAIL_AUTOSTART_LABEL unloaded (status $autostart_restore_rc); preserved the previous definition without rebooting it"
+    fi
+    rm -f "$autostart_staging"
     if [[ -n "$previous" ]]; then
-      mv "$previous" "$AGENT_MAIL_AUTOSTART_PATH"
+      restore_launchd_plist "$previous" "$AGENT_MAIL_AUTOSTART_PATH" "$autostart_staging"
       if launchctl enable "$launchd_target" 2>/dev/null && \
          launchctl bootstrap "gui/$(id -u)" "$AGENT_MAIL_AUTOSTART_PATH" 2>/dev/null; then
         warn "kept the previous ORRERY Mail login trigger; the new one could not be registered"
+        rm -f "$previous"
         AGENT_MAIL_AUTOSTART_KIND="launchd"
         return 0
       fi
+    else
+      rm -f "$AGENT_MAIL_AUTOSTART_PATH"
     fi
   else
     # `enable` (not `enable --now`): the server is already running from
@@ -4804,11 +5376,12 @@ render_mail_watcher_unit() {
   local watcher_log="$RUNTIME_DIR/mail-watcher.log"
   if [[ "$kind" == "launchd" ]]; then
     AGENT_MAIL_WATCHER_PATH="$HOME/Library/LaunchAgents/$MAIL_WATCHER_LABEL.plist"
+    local destination="${AGENT_MAIL_WATCHER_STAGING_PATH:-$AGENT_MAIL_WATCHER_PATH}"
     plan "render launchd plist $AGENT_MAIL_WATCHER_PATH (ORRERY Mail watcher)"
     [[ "$DRY_RUN" == true ]] && return 0
     mkdir -p "$HOME/Library/LaunchAgents"
     "$PYTHON_BIN" - \
-      "$AGENT_MAIL_WATCHER_PATH" "$MAIL_WATCHER_LABEL" \
+      "$destination" "$MAIL_WATCHER_LABEL" \
       "$watcher_script" "$watcher_log" \
       "$(mail_watcher_environment)" <<'PY'
 import pathlib
@@ -4943,10 +5516,21 @@ enable_mail_watcher() {
     AGENT_MAIL_WATCHER_PATH="$HOME/.config/systemd/user/$MAIL_WATCHER_LABEL.service"
   fi
   local previous=""
-  if [[ "$DRY_RUN" != true && -f "$AGENT_MAIL_WATCHER_PATH" ]]; then
-    previous="$AGENT_MAIL_WATCHER_PATH.prev"
-    rm -f "$previous"
-    cp "$AGENT_MAIL_WATCHER_PATH" "$previous"
+  if [[ "$DRY_RUN" != true ]]; then
+    if [[ "$kind" == "launchd" && ( -e "$AGENT_MAIL_WATCHER_PATH.prev" || -L "$AGENT_MAIL_WATCHER_PATH.prev" ) ]]; then
+      previous="$AGENT_MAIL_WATCHER_PATH.prev"
+      validate_launchd_plist_backup "$previous" "$MAIL_WATCHER_LABEL"
+    elif [[ "$kind" != "launchd" && -f "$AGENT_MAIL_WATCHER_PATH" ]]; then
+      previous="$AGENT_MAIL_WATCHER_PATH.prev"
+      rm -f "$previous"
+      cp "$AGENT_MAIL_WATCHER_PATH" "$previous"
+    fi
+  fi
+  local watcher_staging=""
+  local AGENT_MAIL_WATCHER_STAGING_PATH=""
+  if [[ "$DRY_RUN" != true && "$kind" == "launchd" ]]; then
+    watcher_staging="$AGENT_MAIL_WATCHER_PATH.staging.$$"
+    AGENT_MAIL_WATCHER_STAGING_PATH="$watcher_staging"
   fi
 
   render_mail_watcher_unit "$kind"
@@ -4962,15 +5546,30 @@ enable_mail_watcher() {
     return 0
   fi
 
-  stop_tmux_mail_watcher
-
   if [[ "$kind" == "launchd" ]]; then
     local launchd_target="gui/$(id -u)/$MAIL_WATCHER_LABEL"
+    local watcher_unload_rc=0
     if launchctl enable "$launchd_target"; then
+      if [[ -z "$previous" && -f "$AGENT_MAIL_WATCHER_PATH" ]]; then
+        previous="$AGENT_MAIL_WATCHER_PATH.prev"
+        restore_launchd_plist "$AGENT_MAIL_WATCHER_PATH" "$previous" "$previous.staging.$$"
+      fi
+      stop_tmux_mail_watcher
       launchctl bootout "$launchd_target" 2>/dev/null || true
-      if wait_for_launchd_unload "$launchd_target" && \
-         launchctl bootstrap "gui/$(id -u)" "$AGENT_MAIL_WATCHER_PATH"
-      then
+      # Publish the new watcher definition only after the old job is proven gone.
+      wait_for_launchd_unload "$launchd_target" || watcher_unload_rc=$?
+      if [[ "$watcher_unload_rc" -ne 0 ]]; then
+        rm -f "$watcher_staging"
+        if [[ "$watcher_unload_rc" -eq 1 ]]; then
+          die "ORRERY Mail watcher $MAIL_WATCHER_LABEL is still loaded after bootout; refusing to publish, bootstrap, or restore a second job"
+        fi
+        die "could not observe launchd domain gui/$(id -u) while unloading $MAIL_WATCHER_LABEL; refusing to assume it unloaded"
+      fi
+      if ! mv -f "$watcher_staging" "$AGENT_MAIL_WATCHER_PATH"; then
+        rm -f "$watcher_staging"
+        die "could not publish the new ORRERY Mail watcher at $AGENT_MAIL_WATCHER_PATH"
+      fi
+      if launchctl bootstrap "gui/$(id -u)" "$AGENT_MAIL_WATCHER_PATH"; then
         # RunAtLoad does not fire when the bootstrap comes from a non-GUI
         # context (an ssh session on the Air: loaded, runs = 0, never started).
         # kickstart is idempotent for a job that is already running.
@@ -4980,20 +5579,38 @@ enable_mail_watcher() {
         say "ORRERY Mail watcher runs under launchd ($MAIL_WATCHER_LABEL)"
         return 0
       fi
+    else
+      rm -f "$watcher_staging"
+      AGENT_MAIL_WATCHER_PATH=""
+      warn "could not enable the ORRERY Mail watcher in launchd; Mail notifications can continue through the tmux watcher started by $BIN_DIR/agent-start"
+      return 0
     fi
+
     launchctl bootout "$launchd_target" 2>/dev/null || true
-    wait_for_launchd_unload "$launchd_target" || true
-    rm -f "$AGENT_MAIL_WATCHER_PATH"
+    local watcher_restore_rc=0
+    wait_for_launchd_unload "$launchd_target" || watcher_restore_rc=$?
+    if [[ "$watcher_restore_rc" -ne 0 ]]; then
+      if [[ -n "$previous" && -f "$previous" ]]; then
+        restore_launchd_plist "$previous" "$AGENT_MAIL_WATCHER_PATH" "$watcher_staging"
+      fi
+      rm -f "$watcher_staging"
+      die "could not confirm $MAIL_WATCHER_LABEL unloaded (status $watcher_restore_rc); preserved the previous definition without rebooting it"
+    fi
+    rm -f "$watcher_staging"
     if [[ -n "$previous" ]]; then
-      mv "$previous" "$AGENT_MAIL_WATCHER_PATH"
+      restore_launchd_plist "$previous" "$AGENT_MAIL_WATCHER_PATH" "$watcher_staging"
       if launchctl enable "$launchd_target" 2>/dev/null && \
          launchctl bootstrap "gui/$(id -u)" "$AGENT_MAIL_WATCHER_PATH" 2>/dev/null; then
         warn "kept the previous ORRERY Mail watcher unit; the new one could not be registered"
+        rm -f "$previous"
         AGENT_MAIL_WATCHER_KIND="launchd"
         return 0
       fi
+    else
+      rm -f "$AGENT_MAIL_WATCHER_PATH"
     fi
   else
+    stop_tmux_mail_watcher
     # `enable --now` leaves an already-running service on the old unit file;
     # restart so the rendered one is what actually runs.
     if systemctl --user daemon-reload && \
@@ -5026,6 +5643,7 @@ enable_mail_watcher() {
 
 render_launchd_plist() {
   local plist="$HOME/Library/LaunchAgents/$LABEL.plist"
+  local destination="${AGENTSTACK_DASHBOARD_STAGING_PATH:-$plist}"
   plan "render launchd plist $plist"
   if [[ "$DRY_RUN" != true ]]; then
     mkdir -p "$HOME/Library/LaunchAgents"
@@ -5057,6 +5675,7 @@ render_launchd_plist() {
       __SPAWN_ROOTS__ "$SPAWN_ROOTS_SETTING"
       __WORKTREE_ROOT__ "$WORKTREE_ROOT_SETTING"
       __CHILD_SANDBOX__ "$CHILD_SANDBOX_SETTING"
+      __GEMINI_STANDALONE_SANDBOX__ "${GEMINI_STANDALONE_SANDBOX_SETTING:-}"
       __CODEX_CHILD_APPROVAL__ "$CODEX_CHILD_APPROVAL_SETTING"
       __CODEX_NETWORK__ "$CODEX_NETWORK_SETTING"
       __CHILD_DEFAULT_TOOLS__ "$CHILD_DEFAULT_TOOLS_SETTING"
@@ -5081,7 +5700,7 @@ render_launchd_plist() {
       __VAULT__ "$VAULT_SETTING"
       __PATH__ "$PATH_VALUE"
     )
-    "$PYTHON_BIN" - "$REPO_ROOT/dashboard/agentdashboard.plist.template" "$plist" \
+    "$PYTHON_BIN" - "$REPO_ROOT/dashboard/agentdashboard.plist.template" "$destination" \
       "$CODEX_CHILD_CONFIG_OVERLAY_SETTING" "${pairs[@]}" <<'PY'
 import os
 import pathlib
@@ -5161,6 +5780,7 @@ env = {
     "AGENTSTACK_SPAWN_ROOTS": "$SPAWN_ROOTS_SETTING",
     "AGENTSTACK_WORKTREE_ROOT": "$WORKTREE_ROOT_SETTING",
     "AGENTSTACK_CHILD_SANDBOX": "$CHILD_SANDBOX_SETTING",
+    "AGENTSTACK_GEMINI_STANDALONE_SANDBOX": "${GEMINI_STANDALONE_SANDBOX_SETTING:-}",
     "AGENTSTACK_CODEX_CHILD_APPROVAL": "$CODEX_CHILD_APPROVAL_SETTING",
     "AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY": "$CODEX_CHILD_CONFIG_OVERLAY_SETTING",
     "AGENTSTACK_CODEX_NETWORK": "$CODEX_NETWORK_SETTING",
@@ -5270,6 +5890,12 @@ start_service() {
   local launchd_target=""
   case "$kind" in
     launchd)
+      local dashboard_staging=""
+      local AGENTSTACK_DASHBOARD_STAGING_PATH=""
+      if [[ "$DRY_RUN" != true ]]; then
+        dashboard_staging="$HOME/Library/LaunchAgents/$LABEL.plist.staging.$$"
+        AGENTSTACK_DASHBOARD_STAGING_PATH="$dashboard_staging"
+      fi
       render_launchd_plist
       launchd_target="gui/$(id -u)/$LABEL"
       if [[ "$DRY_RUN" == true ]]; then
@@ -5278,8 +5904,8 @@ start_service() {
         say "DRY-RUN would wait for launchctl unload: $launchd_target"
         say "DRY-RUN would run: launchctl bootstrap gui/$(id -u) $SERVICE_PATH"
         say "DRY-RUN would run: launchctl kickstart $launchd_target"
-        say "DRY-RUN note: a real run treats those commands as the probe; if the"
-        say "  gui/$(id -u) domain refuses them it switches to supervised background mode."
+        say "DRY-RUN note: supervised background mode requires confirmation that"
+        say "  $LABEL is unloaded from gui/$(id -u). An unreachable domain stops the install."
         ACTIVE_SERVICE_KIND="launchd"
         return
       fi
@@ -5288,20 +5914,41 @@ start_service() {
       # capability probe. Never infer availability from login metadata.
       if launchctl enable "$launchd_target"; then
         launchctl bootout "$launchd_target" 2>/dev/null || true
-        if wait_for_launchd_unload "$launchd_target" && \
-           launchctl bootstrap "gui/$(id -u)" "$SERVICE_PATH" && \
+        local dashboard_unload_rc=0
+        wait_for_launchd_unload "$launchd_target" || dashboard_unload_rc=$?
+        if [[ "$dashboard_unload_rc" -ne 0 ]]; then
+          rm -f "$dashboard_staging"
+          if [[ "$dashboard_unload_rc" -eq 1 ]]; then
+            die "dashboard job $LABEL is still loaded after bootout; refusing to publish, bootstrap, or start a second supervisor"
+          fi
+          die "could not observe launchd domain gui/$(id -u) while unloading $LABEL; refusing to publish its plist or start supervised background beside an unknown job"
+        fi
+        if ! mv -f "$dashboard_staging" "$SERVICE_PATH"; then
+          rm -f "$dashboard_staging"
+          die "could not publish the dashboard plist at $SERVICE_PATH"
+        fi
+        if launchctl bootstrap "gui/$(id -u)" "$SERVICE_PATH" && \
            launchctl kickstart "$launchd_target"
         then
           ACTIVE_SERVICE_KIND="launchd"
           return
         fi
+      else
+        rm -f "$dashboard_staging"
       fi
-      warn "launchd could not bootstrap $LABEL in gui/$(id -u); falling back to supervised background mode"
       launchctl bootout "$launchd_target" 2>/dev/null || true
-      wait_for_launchd_unload "$launchd_target" || true
+      local dashboard_fallback_rc=0
+      wait_for_launchd_unload "$launchd_target" || dashboard_fallback_rc=$?
+      if [[ "$dashboard_fallback_rc" -ne 0 ]]; then
+        die "could not confirm dashboard job $LABEL unloaded (status $dashboard_fallback_rc); refusing to remove its plist or start supervised background beside it"
+      fi
+      # The domain just proved the job gone; remove the live plist before
+      # starting supervised background, or the next login starts launchd's copy
+      # beside the background process.
       rm -f "$SERVICE_PATH"
+      warn "launchd could not bootstrap $LABEL in gui/$(id -u); falling back to supervised background mode"
       SERVICE_FALLBACK_USED=true
-      start_supervised_background || true
+      start_supervised_background || die "dashboard could not be started in supervised background mode"
       ;;
     systemd-user)
       require_systemd_dashboard_slot
@@ -5439,13 +6086,13 @@ stop_supervised_background() {
 }
 
 verify_dashboard_service() {
-  plan "verify dashboard API responds at http://127.0.0.1:$PORT/api/agents"
+  plan "verify dashboard API responds at http://127.0.0.1:$PORT/api/version"
   if [[ "$DRY_RUN" == true ]]; then
     return
   fi
   if "$PYTHON_BIN" "$REPO_ROOT/dashboard/systemd_dashboard.py" ready "$PORT"; then
     SERVICE_HEALTHY=true
-    say "dashboard healthy: http://127.0.0.1:$PORT/api/agents"
+    say "dashboard healthy: http://127.0.0.1:$PORT/api/version"
   else
     SERVICE_HEALTHY=false
     warn "dashboard service did not become healthy; install files and managed blocks were still completed"
@@ -5454,12 +6101,22 @@ verify_dashboard_service() {
   fi
 }
 
+configure_gemini_after_provider() {
+  safe_merge_gemini_mcp || \
+    warn "Gemini Mail MCP setup failed; install continues. Run $BIN_DIR/agentstack-gemini-setup --mcp after fixing the reported error."
+  run_managed_setup "Gemini AGENTS.md" "agentstack-gemini-setup" --print-instructions --instructions-only || \
+    warn "Gemini AGENTS.md setup failed; install continues. Run $BIN_DIR/agentstack-gemini-setup --instructions-only after fixing the reported error."
+}
+
 install_gemini_provider() {
   if [[ "$TIER" == tier0 ]]; then
     return 0
   fi
   plan "install Gemini integration files and record ownership"
   if [[ "$DRY_RUN" == true ]]; then
+    if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]]; then
+      plan "Gemini Mail uses its own consent, or reuses the Claude answer when both are new; AGENTS.md uses the normal managed-setup preview and prompt"
+    fi
     return 0
   fi
   # Gemini records ownership before activating its entry point. On a fresh
@@ -5470,6 +6127,9 @@ install_gemini_provider() {
   fi
   AGENTSTACK_PYTHON="$PYTHON_BIN" /bin/bash "$SCRIPT_DIR/install-gemini-provider.sh" \
     --install-dir "$INSTALL_DIR"
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]]; then
+    configure_gemini_after_provider
+  fi
 }
 
 write_manifest() {
@@ -5483,6 +6143,35 @@ write_manifest() {
   local mail_service_kind="${3:-}"
   local mail_service_path="${4:-}"
   local tmp="$MANIFEST.tmp" mail_update=""
+  # `instance_origin_key_v1` describes the Mail build that is running (or is
+  # about to run), not the checkout.  A kept/reused/rolled-back old build is
+  # compared against this checkout's Mail package tree; anything we cannot
+  # prove is recorded as absent rather than assumed.
+  local mail_origin_capable=false repo_head="" mail_origin_metadata=""
+  mail_origin_metadata="$(dirname "${NATIVE_MAIL_DEPLOYMENT:-/nonexistent}")/mail-origin.json"
+  repo_head="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+  # The source id defaults to HEAD even when the running deployment could not
+  # be identified, and an explicit venv or an external package tree is not this
+  # checkout just because its id happens to match HEAD.  Require all three
+  # proofs before claiming the origin rule.
+  if [[ "${NATIVE_MAIL_DEPLOYMENT_IDENTIFIED:-false}" == true &&
+        -z "${NATIVE_MAIL_VENV_EXPLICIT:-}" &&
+        "${NATIVE_MAIL_PACKAGE_SOURCE:-}" == "$REPO_ROOT/packages/agentstack_mail" &&
+        -n "${NATIVE_MAIL_SERVICE_ROOT:-}" &&
+        "${NATIVE_MAIL_VENV:-}" == "$NATIVE_MAIL_SERVICE_ROOT"/candidates/* &&
+        -f "${NATIVE_MAIL_DEPLOYMENT:-}" &&
+        -n "${NATIVE_MAIL_VENV:-}" &&
+        -f "$NATIVE_MAIL_VENV/.orrery-venv-origin.json" &&
+        -n "$repo_head" ]] &&
+     grep -Fq '"managed_checkout_build":true' "$mail_origin_metadata" &&
+     grep -Fq '"managed_checkout_build":true' "$NATIVE_MAIL_VENV/.orrery-venv-origin.json"; then
+    if [[ "${NATIVE_MAIL_SOURCE_ID:-}" == "$repo_head" ]]; then
+      mail_origin_capable=true
+    elif declare -F mail_package_unchanged >/dev/null 2>&1 && \
+         mail_package_unchanged "${NATIVE_MAIL_SOURCE_ID:-}" "$repo_head"; then
+      mail_origin_capable=true
+    fi
+  fi
   if [[ -n "$MAIL_UPDATE_RESULT" ]]; then
     # Through the environment as JSON: the reason is free text and must not
     # be spliced into the Python source below.
@@ -5494,6 +6183,7 @@ write_manifest() {
       database_backup "$MAIL_UPDATE_BACKUP")"
   fi
   AGENTSTACK_INSTALL_EXTRA_PROTECTED_ROOTS="${EXTRA_PROTECTED_ROOTS-}" \
+  AGENTSTACK_INSTALL_MAIL_ORIGIN_CAPABLE="$mail_origin_capable" \
   AGENTSTACK_INSTALL_MAIL_UPDATE="$mail_update" \
   AGENTSTACK_INSTALL_FRESH_ENV="${AGENTSTACK_INSTALL_FRESH_ENV:-}" \
   AGENTSTACK_INSTALL_DASHBOARD_PYTHON="$PYTHON_BIN" \
@@ -5515,10 +6205,13 @@ import importlib.util
 import json
 import os
 import pathlib
+import runpy
+import shutil
 import time
 import sys
 
 out = pathlib.Path(sys.argv[1])
+manifest_path = pathlib.Path(sys.argv[22])
 service_kind = sys.argv[2]
 service_path = sys.argv[3]
 mail_service_kind = sys.argv[4]
@@ -5553,7 +6246,8 @@ for rel in ("hooks", "skills", "dashboard", "bin", "codex", "claude", "integrati
 # Only these fresh preparation files are core-owned; other templates/scripts
 # under the install root may belong to the operator or optional installers.
 for rel in ("templates/fresh/claude/CLAUDE.md", "templates/fresh/codex/AGENTS.md",
-            "scripts/codex_plugin_trust.py", "scripts/build-codex-app-marketplace.py"):
+            "scripts/codex_plugin_trust.py", "scripts/build-codex-app-marketplace.py",
+            "scripts/lib/scope_migrate_apply.py"):
     path = install_dir / rel
     if path.is_file() or path.is_symlink():
         owned_files.append(str(path))
@@ -5573,9 +6267,12 @@ for raw in ("$NATIVE_MAIL_ENV", "$NATIVE_MAIL_RUNNER", "$NATIVE_MAIL_DEPLOYMENT"
     path = pathlib.Path(raw)
     if path.is_file() or path.is_symlink():
         owned_files.append(str(path))
+previous = (json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest_path.is_file() and not manifest_path.is_symlink() else {})
 merge_result_path = pathlib.Path("$SAFE_MERGE_RESULT_FILE")
-settings_merge = None
+settings_merge = previous.get("settings_merge")
 if merge_result_path.exists():
+    # The merge result includes ownership for earlier settings targets.
     settings_merge = json.loads(merge_result_path.read_text(encoding="utf-8"))
     owned_files.append(str(merge_result_path))
 mcp_merge_result_path = pathlib.Path("$MCP_MERGE_RESULT_FILE")
@@ -5585,21 +6282,30 @@ if mcp_merge_result_path.exists():
         mcp_merge_result_path.read_text(encoding="utf-8")
     )
     owned_files.append(str(mcp_merge_result_path))
-skill_links = []
-skills_root = install_dir / "skills"
-if skills_root.is_dir():
-    for skill_dir in skill_dirs:
-        for skill_file in sorted(skills_root.glob("*/SKILL.md")):
-            source = skill_file.parent
-            link = skill_dir / source.name
-            if not link.is_symlink():
-                continue
-            raw_target = pathlib.Path(os.readlink(link))
-            target = raw_target if raw_target.is_absolute() else link.parent / raw_target
-            if target.resolve(strict=False) != source.resolve(strict=False):
-                continue
-            skill_links.append({"path": str(link), "target": str(source)})
-            owned_files.append(str(link))
+skills = runpy.run_path(str(pathlib.Path(sys.argv[21]) / "bin/lib/bundled_skill_links.py"))
+previous_skill_records = previous.get("skill_links", [])
+skill_records = list(skills["records"](install_dir, previous_skill_records))
+skill_paths = set(previous.get("protected_skill_paths", []))
+# Existing discovery entries without receipts include user skills and links
+# replaced while being published. Keep them outside generic payload ownership.
+skill_names = [file.parent.name for file in (install_dir / "skills").glob("*/SKILL.md") if file.is_file()]
+for directory in skill_dirs:
+    for name in skill_names:
+        path = directory / name
+        if path.is_symlink() or path.exists():
+            skill_paths.add(str(path))
+skill_paths = {alias for path in skill_paths for alias in skills["path_aliases"](path)}
+for record in [*previous_skill_records, *skill_records]:
+    skill_paths.update(skills["record_paths"](record))
+owned_files = [raw for raw in owned_files if not skills["protected_path"](raw, skill_paths)]
+skill_links = [record for record in skill_records if skills["check"](install_dir, record) == "owned"]
+# Clear protection only for the current verified location of each link.
+verified = {alias for record in skill_links for alias in skills["path_aliases"](record["path"])}
+protected_skill_paths = sorted(str(path) for path in skill_paths - verified)
+discovery_order = {directory.absolute(): index for index, directory in enumerate(skill_dirs)}
+skill_links.sort(key=lambda row: (discovery_order.get(pathlib.Path(row["path"]).parent, len(skill_dirs)),
+                                  row["path"]))
+owned_files.extend(record["path"] for record in skill_links if not record.get("native"))
 owned_files = sorted(dict.fromkeys(owned_files))
 owned_dir_paths = {
     install_dir / rel
@@ -5677,6 +6383,7 @@ manifest = {
         "AGENTSTACK_WORKTREE_ROOT": "$WORKTREE_ROOT_SETTING",
         "AGENTSTACK_CODEX_SANDBOX": "$CODEX_SANDBOX_SETTING",
         "AGENTSTACK_CHILD_SANDBOX": "$CHILD_SANDBOX_SETTING",
+        "AGENTSTACK_GEMINI_STANDALONE_SANDBOX": "${GEMINI_STANDALONE_SANDBOX_SETTING:-}",
         "AGENTSTACK_CODEX_CHILD_APPROVAL": "$CODEX_CHILD_APPROVAL_SETTING",
         "AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY": "$CODEX_CHILD_CONFIG_OVERLAY_SETTING",
         "AGENTSTACK_CODEX_NETWORK": "$CODEX_NETWORK_SETTING",
@@ -5718,6 +6425,7 @@ manifest = {
                               for p in (install_dir / "harnesses" / h).glob("*/.orrery-managed-install.json")
                               if json.loads(p.read_text()).get("complete") is True],
     "skill_links": skill_links,
+    "protected_skill_paths": protected_skill_paths,
     "services": services,
     "backups": [
         merge.get("backup")
@@ -5745,7 +6453,7 @@ manifest = {
     ],
     "notes": [
         "Tier1 user-settings merge is JSON-parser based, explicit-confirm only, and manifest recorded.",
-        "Claude and Codex skills use manifest-owned symlinks; existing conflicts are preserved.",
+        "Claude, Codex, and Antigravity skills use manifest-owned symlinks. Existing conflicts are preserved.",
         "Dashboard service logs persist under runtime with bounded rotation and crash restart diagnostics.",
         "Claude MCP user config uses an explicit-confirm, fixed-name structural merge.",
     ],
@@ -5766,6 +6474,77 @@ if mail_update:
     # The last --update-mail outcome. "rolled-back" and "not-switched" mean the
     # deployment above is the one that was already running.
     manifest["agent_mail"]["update"] = mail_update
+# Capabilities this deployment actually provides.  The Dashboard code is
+# installed from this checkout, but the Mail origin rule belongs to the build
+# that is running or will start next; an unproven old build must not claim it.
+origin_capable = os.environ.get("AGENTSTACK_INSTALL_MAIL_ORIGIN_CAPABLE") == "true"
+manifest["installed_capabilities"] = {
+    "instance_origin_key_v1": origin_capable,
+    "dashboard_instance_resume_v1": True,
+}
+# The Dashboard is installed from this checkout, so its next start carries the
+# resume generation. Record it on the component so the reader does not have to
+# trust a Mail-owned map for a Dashboard-owned capability.
+manifest.setdefault("components", {})["dashboard"] = {
+    "installed_capabilities": {
+        "dashboard_instance_resume_v1": True,
+    },
+}
+
+
+def _resolved_tool(name):
+    import shutil
+
+    found = shutil.which(name)
+    if not found:
+        return None
+    try:
+        candidate = pathlib.Path(found)
+        real = candidate.resolve(strict=True)
+        info = real.stat()
+    except OSError:
+        return None
+    if not real.is_file() or not os.access(real, os.X_OK):
+        return None
+    if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+        return None
+    # A world-writable ancestor lets another account replace the whole
+    # directory, so a safe 0755 file under a 0777 parent is still not a
+    # trusted tool. Standard Homebrew directories (0775, owned by the user or
+    # root) and sticky system directories such as /tmp are allowed.
+    for start in (candidate.parent, real.parent):
+        ancestor = start
+        while True:
+            try:
+                parent_info = ancestor.stat()
+            except OSError:
+                return None
+            if ancestor != ancestor.parent and parent_info.st_uid not in (0, os.getuid()):
+                return None
+            if parent_info.st_mode & 0o002 and not parent_info.st_mode & 0o1000:
+                return None
+            if ancestor == ancestor.parent:
+                break
+            ancestor = ancestor.parent
+    return str(real)
+
+
+manifest["resolved_tools"] = {
+    # Only tools that this platform actually uses. An inapplicable manager
+    # (launchctl on Linux, systemd on macOS) must not look like a broken path.
+    name: _resolved_tool(name)
+    for name in (("tmux", "lsof", "launchctl") if sys.platform == "darwin"
+                 else ("tmux", "lsof", "systemd-run", "systemctl"))
+    if shutil.which(name)
+}
+codex_app_dir = install_dir / "integrations" / "codex_app"
+if codex_app_dir.is_dir() and not codex_app_dir.is_symlink():
+    bridge_manifest = codex_app_dir / "install-state.json"
+    manifest.setdefault("integrations", {})["codex_app"] = {
+        "install_dir": str(codex_app_dir),
+        "mode": "bridge" if bridge_manifest.is_file() else "child-mcp-proxy",
+        "bridge_manifest": str(bridge_manifest) if bridge_manifest.is_file() else "",
+    }
 manifest["env"].update({
     "AGENTSTACK_MAIL_DIR": "$NATIVE_MAIL_SERVICE_ROOT",
     "AGENTSTACK_MAIL_STATE_ROOT": "$NATIVE_MAIL_STATE_ROOT",
@@ -5780,7 +6559,7 @@ example_module = importlib.util.module_from_spec(example_spec)
 example_spec.loader.exec_module(example_module)
 if os.environ.get('AGENTSTACK_INSTALL_FRESH_ENV'):
     manifest['env'].update(json.loads(os.environ['AGENTSTACK_INSTALL_FRESH_ENV']))
-example_module.write_manifest(manifest, sys.argv[22], repo=sys.argv[21], python=sys.executable)
+example_module.write_manifest(manifest, manifest_path, repo=sys.argv[21], python=sys.executable)
 PY
 }
 
@@ -5802,6 +6581,80 @@ protection_restart_guidance() {
     return 0
   fi
   warn "Protection cutover: finish work or release active reservations before changing roots; restart affected coordinated sessions together because relative reservation names can change."
+}
+
+ensure_peer_mail_created_at_file() {
+  local cfg_path="$1"
+  [[ -n "$cfg_path" && -f "$cfg_path" && ! -L "$cfg_path" ]] || return 0
+  local mode="apply"
+  if [[ "${DRY_RUN:-false}" == true ]]; then
+    mode="dry-run"
+  fi
+  local rc=0
+  "$PYTHON_BIN" - "$cfg_path" "$mode" <<'PY' || rc=$?
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import time
+
+cfg_path = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
+try:
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+if not isinstance(data, dict):
+    sys.exit(0)
+existing = data.get("created_at")
+if type(existing) is int and existing >= 0:
+    sys.exit(0)
+if mode == "dry-run":
+    sys.exit(10)
+data["created_at"] = int(time.time())
+try:
+    file_mode = cfg_path.stat().st_mode & 0o777
+except OSError:
+    file_mode = 0o600
+payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+fd, tmp_name = tempfile.mkstemp(dir=str(cfg_path.parent), prefix=f".{cfg_path.name}.", suffix=".tmp")
+try:
+    try:
+        os.fchmod(fd, file_mode)
+    except AttributeError:
+        os.chmod(tmp_name, file_mode)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_name, cfg_path)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+  if [[ "$rc" -eq 10 ]]; then
+    plan "record created_at timestamp in $cfg_path"
+    return 0
+  fi
+  return "$rc"
+}
+
+ensure_peer_mail_created_at() {
+  local explicit_cfg="${AGENTSTACK_MAIL_PEER_CONFIG:-}"
+  local default_cfg=""
+  if [[ -n "$explicit_cfg" ]]; then
+    ensure_peer_mail_created_at_file "$explicit_cfg"
+  fi
+  if [[ -n "${MAIL_DB:-}" ]]; then
+    default_cfg="$(dirname "$MAIL_DB")/peer-mail.json"
+    if [[ "$default_cfg" != "$explicit_cfg" ]]; then
+      ensure_peer_mail_created_at_file "$default_cfg"
+    fi
+  fi
 }
 
 main() {
@@ -5841,6 +6694,7 @@ main() {
   say "automatically open child terminals: $AUTO_OPEN_CHILD_SETTING (set AGENTSTACK_AUTO_OPEN_CHILD=0 on reinstall to disable auto-open while keeping Deck Open tmux)"
   report_setting_changes
   say "child sandbox: $CHILD_SANDBOX_SETTING"
+  say "Gemini standalone sandbox: ${GEMINI_STANDALONE_SANDBOX_SETTING:-inherit}"
   say "codex child approval: $CODEX_CHILD_APPROVAL_SETTING"
   say "codex child config overlay: ${CODEX_CHILD_CONFIG_OVERLAY_SETTING:-(disabled)}"
   say "codex network: $CODEX_NETWORK_SETTING"
@@ -5885,6 +6739,9 @@ PY
   # treating that listener as a reusable ORRERY Mail service.
   if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]]; then retire_legacy_mail_services; fi
   resolve_native_mail_connection
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]]; then
+    align_project_key_with_instance_descriptor
+  fi
   if ! check_agent_mail_provisioning_dependencies; then
     exit 1
   fi
@@ -5910,6 +6767,7 @@ PY
   install_gemini_skill_links
   render_installed_templates
   ensure_native_agentstack_mail
+  ensure_peer_mail_created_at
   say "ORRERY Mail requested-name handling: honored (passthrough)"
   write_enrollment_connection_profile
   write_env_file
@@ -5999,9 +6857,8 @@ print_mail_stale_notice() {
   echo
 }
 
-# PR5a: a dry run prints the read-only project -> instance migration plan.
-# Nothing is enabled here; a blocked plan is reported and the dry run still
-# exits 0 so this preview cannot become the gate before PR5c wires it.
+# An ordinary dry run previews the scope plan and preserves its install exit
+# policy. Updaters use --scope-migration-preflight for the strict exit code.
 report_scope_migration_plan() {
   [[ "$DRY_RUN" == true ]] || return 0
   [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" != fresh ]] || return 0

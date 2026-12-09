@@ -18,8 +18,11 @@ import atexit
 import contextlib
 import functools
 import hashlib
-from html import escape as escape_html
+import hmac
+import http.client
 import importlib.util
+import inspect
+import ipaddress
 import json
 import logging
 import math
@@ -32,6 +35,7 @@ import signal
 import shlex
 import shutil
 import sqlite3
+import ssl
 import asyncio
 import stat
 import subprocess
@@ -41,19 +45,21 @@ import threading
 import time
 import tomllib
 import unicodedata
-import uuid
-from dataclasses import dataclass, replace as _dataclass_replace
+from dataclasses import dataclass, field, replace as _dataclass_replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 import urllib.parse
+from html import escape as escape_html
 import urllib.request
-from collections import defaultdict, deque
-from collections.abc import Callable
-from urllib.parse import urlparse, parse_qs
+import uuid
+from collections import defaultdict, deque, OrderedDict
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from urllib.parse import urlparse, parse_qs, urlencode
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 69
+API_GENERATION = 75
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -84,9 +90,9 @@ if __name__ == '__main__':
 try:
     from dashboard import decode_rate
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
-    from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse
+    from dashboard.display_cache import _DisplayBusy, _DisplayReuse as _BaseDisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
-    from dashboard import context_observation
+    from dashboard import context_observation, context_rotation_evidence
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
     import chrome_readiness
@@ -99,12 +105,13 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import harness_helpers
     import harness_context
     import context_observation
+    import context_rotation_evidence
     import harness_activity
     import dsh_history
     import hermes_history
     import spawn_failure
     import turn_outcome
-    from display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse
+    from display_cache import _DisplayBusy, _DisplayReuse as _BaseDisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from local_model_makers import LOCAL_MAKER_ASSETS
 
 try:
@@ -242,7 +249,7 @@ BIND_HOST = _env_text("AGENTSTACK_BIND_HOST", "127.0.0.1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX_HTML = os.path.join(HERE, "index.html")
 THEME_ASSETS = {
-    **{"/"+name:(os.path.join(HERE,name),"text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8") for name in ("global_ui.js","global_ui.css","mail_flow.js","mail_flow.css","local_model_makers.js","network_node.js","network_core.js","runtime_node.js","operator_session.js","mail_controller.js","operation_controller.js")},
+    **{"/"+name:(os.path.join(HERE,name),"text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8") for name in ("global_ui.js","global_ui.css","mail_flow.js","mail_flow.css","local_model_makers.js","network_node.js","network_core.js","network_graph.css","runtime_node.js","operator_session.js","mail_controller.js","operation_controller.js")},
     **{"/assets/"+name: (os.path.join(HERE,"assets",name), "image/svg+xml") for name in ("anthropic.svg","openai.svg","google.svg","orbit.svg","orbit-light.svg",*LOCAL_MAKER_ASSETS)},
     "/theme_core.js": (os.path.join(HERE, "theme_core.js"), "text/javascript; charset=utf-8"),
     "/theme_controller.js": (
@@ -846,6 +853,10 @@ def _build_legacy_tmux_consumer(entry=None):
     raise RuntimeError('GLOBAL_TARGET_HELPER_UNAVAILABLE')
 
 def _tmux_run(args,**kwargs):
+    if args and args[0] == 'new-session':
+        env = kwargs.get('env')
+        kwargs['env'] = dict(os.environ if env is None else env)
+        kwargs['env'].pop('NO_COLOR', None)
     consumer=_legacy_tmux_consumer()
     if consumer is None:return subprocess.run(['tmux',*args],**kwargs)
     return consumer.command(args,**kwargs)
@@ -881,6 +892,20 @@ def _display_observation_scope():
         yield
     finally:
         _DISPLAY_OBSERVATION_CONTEXT.active = previous
+
+
+@contextlib.contextmanager
+def _fresh_roster_observation_scope():
+    previous = _fresh_roster_observation()
+    _DISPLAY_OBSERVATION_CONTEXT.fresh_roster = True
+    try:
+        yield
+    finally:
+        _DISPLAY_OBSERVATION_CONTEXT.fresh_roster = previous
+
+
+def _fresh_roster_observation():
+    return getattr(_DISPLAY_OBSERVATION_CONTEXT, "fresh_roster", False)
 
 
 def _display_tmux_identity():
@@ -926,6 +951,7 @@ def _display_tmux_state() -> dict:
         return tmux_state()
     return _DISPLAY_SESSION_OBSERVATION.read(
         _observe_display_tmux, identity=_display_tmux_identity, fallback=tmux_state,
+        allow_reuse=not _fresh_roster_observation(),
     )
 
 
@@ -1091,6 +1117,22 @@ def _parse_process_tree(
     return (names, children) if names else None
 
 
+def _read_process_tree():
+    if sys.platform != "win32":
+        try:
+            result = subprocess.run(
+                ["ps", "-axo", "pid=,ppid=,comm="],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if result.returncode == 0:
+                return _parse_process_tree(result.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
 def _process_tree_snapshot(*, fresh: bool = False) -> tuple[dict[int, str], dict[int, list[int]]] | None:
     """Return one cached host process tree, or None when it cannot be measured.
 
@@ -1101,23 +1143,10 @@ def _process_tree_snapshot(*, fresh: bool = False) -> tuple[dict[int, str], dict
     with _PROCESS_TREE_LOCK:
         now = time.monotonic()
         cached_at = float(_PROCESS_TREE_CACHE.get("ts") or 0.0)
-        if not fresh and cached_at and now - cached_at < _PROCESS_TREE_TTL:
+        if not fresh and not _fresh_roster_observation() and cached_at and now - cached_at < _PROCESS_TREE_TTL:
             return _PROCESS_TREE_CACHE.get("tree")  # type: ignore[return-value]
 
-        tree = None
-        if sys.platform != "win32":
-            try:
-                result = subprocess.run(
-                    ["ps", "-axo", "pid=,ppid=,comm="],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                )
-                if result.returncode == 0:
-                    tree = _parse_process_tree(result.stdout)
-            except (OSError, subprocess.SubprocessError):
-                tree = None
-
+        tree = _read_process_tree()
         _PROCESS_TREE_CACHE.update(ts=now, tree=tree)
         return tree
 
@@ -1235,19 +1264,22 @@ def _agent_process_pid(
     return None
 
 
-def _action_process_births(pids):
+def _action_process_births(pids, *, require_running=False):
     if not pids:
         return {}
+    columns = "pid=,stat=,lstart=" if require_running else "pid=,lstart="
     try:
-        out = subprocess.run(["ps", "-p", ",".join(map(str, sorted(pids))), "-o", "pid=,lstart="],
+        out = subprocess.run(["ps", "-p", ",".join(map(str, sorted(pids))), "-o", columns],
                              env={**os.environ, "LC_ALL": "C"}, capture_output=True, text=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
         return {}
     births = {}
     for line in out.stdout.splitlines():
-        parts = line.split(maxsplit=1)
-        if len(parts) == 2 and parts[0].isascii() and parts[0].isdigit():
-            births[int(parts[0])] = parts[1].strip()
+        parts = line.split(maxsplit=2 if require_running else 1)
+        if require_running and (len(parts) != 3 or parts[1].startswith(("T", "t", "Z", "X"))):
+            continue
+        if len(parts) >= 2 and parts[0].isascii() and parts[0].isdigit():
+            births[int(parts[0])] = parts[-1].strip()
     return births
 
 
@@ -1305,6 +1337,58 @@ def _agent_process_alive(
     return _agent_process_pid(root, process_tree, program) is not None
 
 
+def _rotation_active_panes(names):
+    fmt = SEP.join(("#{session_name}", "#{window_active}#{pane_active}", "#{pane_dead}",
+                    "#{session_id}", "#{pid}", "#{session_created}", "#{pane_id}", "#{pane_pid}",
+                    "#{AGENTSTACK_CODEX_LAUNCH_ID}"))
+    output = _tmux_stdout(["list-panes", "-a", "-F", fmt])
+    if not output:
+        return {}
+    sessions = {}
+    seen = set()
+    for line in output.splitlines():
+        parts = _split_tmux_fields(line)
+        if len(parts) != 9:
+            return {}
+        name, active, dead, sid, server, created, pane_id, pane_pid, marker = parts
+        if active != "11" or name not in names:
+            continue
+        if name in seen:
+            return {}
+        seen.add(name)
+        if dead == "0" and re.fullmatch(r"%[0-9]+", pane_id):
+            sessions[name] = dict(session_id=sid, server_pid=server, created=_to_int(created),
+                                  pane_id=pane_id, pane_pid=_to_int(pane_pid), codex_launch_id=marker)
+    return sessions
+
+
+def _rotation_launch_revisions(rows):
+    """Return process revisions and the active panes they were measured from."""
+    names = {row["name"]: row.get("program") for row in rows}
+    sessions = _rotation_active_panes(names)
+    if not sessions:
+        return {}
+    tree = _read_process_tree()
+    launches = {}
+    for name, session in sessions.items():
+        program = names[name]
+        if _agent_process_alive(session["pane_pid"], tree, program) is True:
+            fields = _action_launch_fields(session, program, tree)
+            if fields is not None:
+                launches[name] = fields
+    births = _action_process_births({pid for fields in launches.values() for pid in fields[3:5]}, require_running=True)
+    if not births:
+        return {}
+    # The old process can stay live after tmux selects a different pane.
+    current = _rotation_active_panes(launches)
+    return {
+        name: (revision, current[name])
+        for name, fields in launches.items()
+        if current.get(name) == sessions[name]
+        and (revision := _action_launch_revision(fields, births)) is not None
+    }
+
+
 def _codex_process_alive(
     pane_pid: object,
     process_tree: tuple[dict[int, str], dict[int, list[int]]] | None,
@@ -1351,6 +1435,7 @@ def _db():
                     or len(projects) != 1 or projects[0][1] != _INSTANCE_SCOPE.canonical_project_key):
                 raise sqlite3.OperationalError("Dashboard Mail instance scope mismatch")
             con.mail_project_id = projects[0][0]
+            con.mail_instance_id = identity[0]
         except sqlite3.Error:
             con.close()
             raise
@@ -1426,6 +1511,91 @@ def _batched_registrations() -> _RegistrationIndex | None:
     return index if index is not None and index.load() else None
 
 
+class _RotationAnswerExpired(Exception):
+    """A roster's opt-in evidence changed before delivery."""
+
+
+class _DisplayReuse(_BaseDisplayReuse):
+    """The shared display cache, waiting through this module's `wait`."""
+
+    @staticmethod
+    def _wait(futures, *, timeout):
+        return wait(futures, timeout=timeout)
+
+
+@dataclass
+class _RosterFlight:
+    answer: Future
+    waiters: int = 0
+
+
+@dataclass
+class _RosterQueue:
+    active: bool = False
+    queued: _RosterFlight | None = None
+
+
+class _RosterReuse:
+    """Serialize captures per query and group requests before each capture."""
+
+    WAIT_LIMIT = _DisplayReuse.WAIT_LIMIT
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._ready = threading.Condition(self._lock)
+        self._generation = 0
+        self._queues: dict[tuple, _RosterQueue] = {}
+
+    def invalidate(self):
+        with self._lock:
+            # An active capture still owns its slot while the new generation waits.
+            self._generation += 1
+
+    def capture(self, key, compute, *, deadline):
+        generation = None
+        with self._ready:
+            queue = self._queues.setdefault(key, _RosterQueue())
+            if queue.queued is None:
+                queue.queued = _RosterFlight(Future())
+            flight = queue.queued
+            flight.waiters += 1
+            try:
+                while queue.queued is flight:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise _DisplayBusy()
+                    if not queue.active:
+                        # Close admission before observing any inputs. A later
+                        # request joins the next batch, including during projection.
+                        queue.queued = None
+                        queue.active = True
+                        generation = self._generation
+                        break
+                    self._ready.wait(timeout=remaining)
+            finally:
+                flight.waiters -= 1
+                if queue.queued is flight and not flight.waiters:
+                    queue.queued = None
+                    if not queue.active:
+                        del self._queues[key]
+
+        if generation is not None:
+            try:
+                with _fresh_roster_observation_scope():
+                    answer = compute()
+                flight.answer.set_result((generation, answer))
+            except BaseException as error:
+                flight.answer.set_exception(error)
+            finally:
+                with self._ready:
+                    queue.active = False
+                    if queue.queued is None:
+                        del self._queues[key]
+                    self._ready.notify_all()
+
+        if not wait((flight.answer,), timeout=max(0, deadline - time.monotonic())).done:
+            raise _DisplayBusy()
+        return flight.answer.result()
 
 
 def _is_live_roster_row(row: dict) -> bool:
@@ -1436,25 +1606,47 @@ def _is_live_roster_row(row: dict) -> bool:
         and row.get("category") != "warmup"
 
 
-def _roster_response_body(reuse, history_days, scope):
+def _roster_reuse_key(reuse, history_days, scope):
+    if scope == "live" and isinstance(reuse, _RosterReuse):
+        return ("agents", history_days, "live")
+    return ("agents", history_days)
+
+
+def _roster_response_body(reuse, history_days, scope, *, rotation=False, startup=None):
     """Keep deferred enrichment inside the display generation contract.
 
-    An answer can be invalidated after get() returns but before its lazy
+    An answer can be invalidated after capture returns but before its lazy
     history is ready. Never return a projection of that invalidated answer.
     """
+    if scope != "live" or history_days != HISTORY_DAYS_DEFAULT or rotation:
+        startup = None
+
     deadline = time.monotonic() + reuse.WAIT_LIMIT
-    key = ("agents", history_days)
+    key = _roster_reuse_key(reuse, history_days, scope)
+
+    def compute():
+        if rotation:
+            return _AgentsAnswer(history_days, live_first=True, rotation=True)
+        return _AgentsAnswer(history_days, scope == "live")
+
     while True:
-        with reuse._lock:
-            generation = reuse._generation
-        answer = reuse.get(key, lambda: _AgentsAnswer(history_days, scope == "live"), deadline=deadline)
+        if startup is None:
+            generation, answer = reuse.capture(key, compute, deadline=deadline)
+        else:
+            generation, answer = startup.capture_request(reuse, key, compute, deadline=deadline)
+            startup = None
         with reuse._lock:
             current = generation == reuse._generation
         if current:
-            body = answer.body(scope, deadline=deadline)
-            with reuse._lock:
-                if generation == reuse._generation:
-                    return body
+            try:
+                body = answer.body(scope, deadline=deadline)
+            except _RotationAnswerExpired:
+                if isinstance(reuse, _DisplayReuse):
+                    reuse.discard(key, answer)
+            else:
+                with reuse._lock:
+                    if generation == reuse._generation:
+                        return body
         if time.monotonic() >= deadline:
             raise _DisplayBusy()
 
@@ -1478,26 +1670,43 @@ class _AgentsAnswer:
     rows, not projects.
     """
 
-    def __init__(self, history_days: float | None, live_first: bool = False) -> None:
-        defer = live_first and _INSTANCE_SCOPE is None and not GLOBAL_MODE and not FRESH_MODE
+    rotation = None
+
+    def __init__(self, history_days: float | None, live_first: bool = False, *, rotation: bool = False) -> None:
+        defer = live_first and not GLOBAL_MODE and not FRESH_MODE
+        if rotation:
+            self.rotation = context_rotation_evidence.Evidence(
+                RUNTIME_DIR, open_mail=_db, read_private=_card_private_mapping,
+                read_claude=context_observation.claude_context, read_launches=_rotation_launch_revisions,
+                read_panes=_rotation_active_panes, clock=time.time,
+            )
         with _display_observation_scope():
-            self.payload = {
-                "ts": int(time.time()),
-                "history_days": history_days,
-                "agents": build_agents(history_days, defer_history=True) if defer else build_agents(history_days),
-            }
+            self.payload = {"ts": int(time.time()), "history_days": history_days}
+            if self.rotation is not None:
+                self.payload.update(
+                    agents=build_agents(history_days, defer_history=defer, rotation_evidence=self.rotation),
+                    context_rotation_evidence_version=context_rotation_evidence.VERSION,
+                )
+            else:
+                self.payload["agents"] = (build_agents(history_days, defer_history=True)
+                                          if defer else build_agents(history_days))
         if _INSTANCE_SCOPE is None:
             self.payload.update(scope_mode="project", project_key=_project_key() or None)
         else:
             self.payload.update(scope_mode="instance", mail_instance_id=_INSTANCE_SCOPE.mail_instance_id)
-            for row in self.payload["agents"]:
-                row.pop("project_key", None)
         self._lock = threading.Lock()
         self._bodies: dict[str, bytes] = {}
         self._full_lock = threading.Lock()
 
     def body(self, scope: str, *, deadline: float | None = None) -> bytes:
         scope = "live" if scope == "live" else ""
+        if self.rotation is not None:
+            payload = self._view("live")
+            rows = self.rotation.current_rows(payload["agents"], payload["ts"])
+            if rows is None:
+                raise _RotationAnswerExpired()
+            payload["agents"] = rows
+            return json.dumps(payload, ensure_ascii=False).encode()
         # Do not hold the serialization lock while enriching historical rows:
         # live followers can still consume the original lightweight snapshot.
         if scope != "live" and isinstance(self.payload["agents"], _DeferredAgentRows):
@@ -1520,20 +1729,22 @@ class _AgentsAnswer:
             return body
 
     def _view(self, scope: str) -> dict:
-        if scope != "live":
-            return self.payload
-        rows = self.payload["agents"]
-        return {
-            **self.payload,
-            "scope": "live",
-            "agents": [row for row in rows if _is_live_roster_row(row)],
-            "retired": [row["name"] for row in rows if row.get("category") == "retired"],
-        }
+        payload = self.payload
+        if scope == "live":
+            rows = payload["agents"]
+            payload = {
+                **payload,
+                "scope": "live",
+                "agents": [row for row in rows if _is_live_roster_row(row)],
+                "retired": [row["name"] for row in rows if row.get("category") == "retired"],
+            }
+        if payload.get("scope_mode") == "instance":
+            # Deferred card enrichment still needs each row's internal project.
+            return {**payload, "agents": [{key: value for key, value in row.items() if key != "project_key"}
+                                          for row in payload["agents"]]}
+        return payload
 
 
-# Time between successful refreshes under continuous display polling. An expired
-# result is available during refresh. A POST invalidates it immediately.
-AGENTS_REUSE_SECONDS = 4.0
 # Polls can reuse a stopped conversation binding for the same Mail registration.
 # Known limit: a resume followed by an exit that happens outside this server's
 # POST routes does not drop the memo, so for at most this many seconds plus
@@ -1542,16 +1753,162 @@ AGENTS_REUSE_SECONDS = 4.0
 _STOPPED_BINDING_REUSE_SECONDS = 30.0
 
 
-_AGENTS_REUSE = _DisplayReuse(AGENTS_REUSE_SECONDS)
-# /api/graph is reused the same way, for the same time.
-_GRAPH_REUSE = _DisplayReuse(AGENTS_REUSE_SECONDS)
+_AGENTS_REUSE = _RosterReuse()
+_AGENTS_ROTATION_REUSE = _RosterReuse()
+_GRAPH_REUSE = _DisplayReuse(4.0)
 _STOPPED_BINDING_REUSE = _TimedReuse(_STOPPED_BINDING_REUSE_SECONDS)
+
+_TURN_STALL_STARTUP_GRACE = 0.25
+_TURN_STALL_INTERVAL = 20
+
+
+class _TurnStallStartup:
+    """Share the first ordinary live poll with the first stalled-turn scan."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._started = threading.Event()
+        self._answer = Future()
+        self._monitor_is_capturing = False
+
+    def capture_request(self, reuse, key, compute, *, deadline):
+        with self._lock:
+            first = not self._started.is_set()
+            self._started.set()
+            # After the grace period the monitor can own the default capture.
+            # A matching request can join it while it is still in flight.
+            join = (self._monitor_is_capturing and reuse is _AGENTS_REUSE
+                    and key == _roster_reuse_key(reuse, HISTORY_DAYS_DEFAULT, "live")
+                    and not self._answer.done())
+        if join:
+            if not wait((self._answer,), timeout=max(0, deadline - time.monotonic())).done:
+                raise _DisplayBusy()
+            result = self._answer.result()
+            if result is not None:
+                return result[1:]
+        capture = functools.partial(reuse.capture, key, compute, deadline=deadline)
+        return self._publish(reuse, capture) if first else capture()
+
+    def first_rows(self, stop):
+        started = time.monotonic()
+        self._started.wait(_TURN_STALL_STARTUP_GRACE)
+        grace = min(time.monotonic() - started, _TURN_STALL_STARTUP_GRACE)
+        if stop.is_set():
+            self.stop()
+            return None, grace
+        with self._lock:
+            self._monitor_is_capturing = not self._started.is_set()
+            self._started.set()
+        reuse = _AGENTS_REUSE
+        if self._monitor_is_capturing:
+            self._publish(reuse, lambda: reuse.capture(
+                _roster_reuse_key(reuse, HISTORY_DAYS_DEFAULT, "live"),
+                lambda: _AgentsAnswer(HISTORY_DAYS_DEFAULT, live_first=True),
+                deadline=time.monotonic() + reuse.WAIT_LIMIT,
+            ))
+        if wait((self._answer,), timeout=reuse.WAIT_LIMIT).done:
+            result = self._answer.result()
+            if result is not None:
+                source, generation, answer = result
+                with source._lock:
+                    if generation == source._generation:
+                        return answer.payload["agents"], grace
+        return None, grace
+
+    def _publish(self, reuse, capture):
+        result = None
+        try:
+            result = capture()
+            return result
+        finally:
+            with self._lock:
+                if not self._answer.done():
+                    self._answer.set_result((reuse, *result) if result is not None else None)
+
+    def stop(self):
+        with self._lock:
+            self._started.set()
+            if not self._answer.done():
+                self._answer.set_result(None)
+
+
+def _copy_roster_value(value):
+    if type(value) is dict:
+        copied = value.copy()
+        for key, item in value.items():
+            if type(item) in (dict, list, tuple):
+                copied[key] = _copy_roster_value(item)
+        return copied
+    if type(value) is list:
+        return [_copy_roster_value(item) for item in value]
+    if type(value) is tuple:
+        return tuple(map(_copy_roster_value, value))
+    return value
+
+
+class _RosterFieldCache(_VersionedDisplayCache):
+    """Keep nested row data independent of producers and callers."""
+
+    def get(self, key, version, compute):
+        saved = super().get(key, version, lambda: _copy_roster_value(compute()))
+        return _copy_roster_value(saved)
+
+
+class _StoppedBindingCache:
+    """Bounded cache of stopped-row history bindings keyed on their files."""
+
+    def __init__(self, max_entries: int):
+        self._max_entries = max_entries
+        self._entries: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+        self._generation = 0
+
+    def get(self, key, version_for, compute, *, fs=None, cacheable=None):
+        with self._lock:
+            generation = self._generation
+            entry = self._entries.get(key)
+        if entry is not None:
+            saved_ver, saved_result = entry
+            if version_for(saved_result.get("transcript_path"), fs) == saved_ver:
+                with self._lock:
+                    if self._generation == generation and key in self._entries:
+                        self._entries.move_to_end(key)
+                return dict(saved_result)
+        before = version_for(None, None)
+        result = compute()
+        if isinstance(result, dict) and (cacheable is None or cacheable(result)):
+            after = version_for(result.get("transcript_path"), None)
+            if before == version_for(None, None):
+                with self._lock:
+                    if self._generation == generation:
+                        self._entries[key] = (after, dict(result))
+                        self._entries.move_to_end(key)
+                        if len(self._entries) > self._max_entries:
+                            self._entries.popitem(last=False)
+        return dict(result) if isinstance(result, dict) else result
+
+    def invalidate(self):
+        with self._lock:
+            self._generation += 1
+            self._entries.clear()
+
+
+_STOPPED_BINDINGS = _StoppedBindingCache(4096)
+_FINISHED_CARDS = _RosterFieldCache(2048)
+_FINISHED_HARNESS_METADATA = _VersionedDisplayCache(2048)
+_ROSTER_HISTORY_FILES = _VersionedDisplayCache(4096)
+_FINISHED_CLAUDE_CWDS = _VersionedDisplayCache(2048)
+_FINISHED_RESUME = _RosterFieldCache(2048)
+_FINISHED_PERMISSION_CONTROLS = _RosterFieldCache(2048)
+_LEGACY_CHILD_DISPLAY = _VersionedDisplayCache(2048)
+_CLAUDE_CANDIDATE_INVENTORIES = _VersionedDisplayCache(4)
 
 
 def invalidate_display_reuse() -> None:
     """Forget every reused display answer; call after any state change."""
     _DISPLAY_SESSION_OBSERVATION.invalidate()
     _AGENTS_REUSE.invalidate()
+    _AGENTS_ROTATION_REUSE.invalidate()
     try:
         _card_local_tmux_value.cache_clear()
         with _parent_env_lock:
@@ -1561,12 +1918,27 @@ def invalidate_display_reuse() -> None:
             if module is not None and hasattr(module, "forget_parents"):
                 module.forget_parents()
     finally:
+        # A failure while clearing a memo must not leave a stale graph or
+        # stopped-binding answer behind.
         _invalidate_graph_reuse()
         _STOPPED_BINDING_REUSE.invalidate()
+        _STOPPED_BINDINGS.invalidate()
+        _FINISHED_CARDS.invalidate()
+        _FINISHED_HARNESS_METADATA.invalidate()
+        _ROSTER_HISTORY_FILES.invalidate()
+        _FINISHED_CLAUDE_CWDS.invalidate()
+        _FINISHED_RESUME.invalidate()
+        _FINISHED_PERMISSION_CONTROLS.invalidate()
+        _LEGACY_CHILD_DISPLAY.invalidate()
+        _CLAUDE_SETTINGS_CACHE.invalidate()
+        _clear_claude_transcript_reuse()
+        claude_history.invalidate_roster_cache()
 
 
 def _invalidate_graph_reuse() -> None:
-    _invalidate_raw_graph()
+    """Drop the raw graph holder and the HTTP graph answers."""
+    global _GRAPH_CACHE
+    _GRAPH_CACHE = {}
     _GRAPH_REUSE.invalidate()
 
 
@@ -1660,7 +2032,7 @@ def _retired_names(project_key: str) -> set[str]:
 _INSTRUCTION_MEMO: dict[tuple, dict] = {}
 
 
-def _mail_db_signature() -> tuple | None:
+def _mail_db_signature(path: str | None = None) -> tuple | None:
     """Identity of the Mail database's committed content, or None to not reuse.
 
     The last-instruction query is the heaviest read of a roster build and is a
@@ -1668,11 +2040,15 @@ def _mail_db_signature() -> tuple | None:
     unchanged and have been quiet for two seconds, so a fresh write (whose
     mtime may not have moved enough to tell) always recomputes.
     """
+    source = DB_PATH if path is None else path
+    if not source:
+        return None
+    db_path = os.path.realpath(source)
     parts = []
     newest = 0.0
-    for path in (DB_PATH, DB_PATH + "-wal"):
+    for file in (db_path, db_path + "-wal"):
         try:
-            info = os.stat(path)
+            info = os.stat(file)
         except FileNotFoundError:
             parts.append(None)
             continue
@@ -1682,7 +2058,7 @@ def _mail_db_signature() -> tuple | None:
         newest = max(newest, info.st_mtime)
     if parts[0] is None or time.time() - newest < 2.0:
         return None
-    return (DB_PATH, *parts)
+    return (db_path, *parts)
 
 
 def _instruction_chunks(names, limit):
@@ -1850,7 +2226,7 @@ HISTORY_DAYS_DEFAULT = 30.0
 
 
 def _owned_private_json(path: pathlib.Path, *, limit: int = 1_048_576) -> dict:
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags)
@@ -1873,17 +2249,21 @@ def _owned_private_json(path: pathlib.Path, *, limit: int = 1_048_576) -> dict:
     return value
 
 
-def _persistent_profiles() -> dict[str, dict]:
-    """Return only non-secret, independently typed persistent profile fields.
+def _persistent_profiles() -> dict[str, list[dict]]:
+    """Return validated persistent profiles for display and bridge liveness.
 
     ``surface`` describes the display/runtime carrier (tmux, Codex App) and is
-    intentionally not part of this result.  Existing rows therefore keep
-    their current surface while receiving ``interaction=unknown`` below.
-    Invalid, non-owned, or group/world-readable profiles are ignored rather
-    than weakening the whole dashboard response.
+    independent of the profile. Manifest paths and agent IDs are internal fields.
     """
     project_key = _project_key()
     if not project_key:
+        return {}
+    root = pathlib.Path(PERSISTENT_PROFILES_DIR)
+    try:
+        entries = list(root.glob("*.json"))
+    except OSError:
+        return {}
+    if not entries:
         return {}
     try:
         with _db() as connection:
@@ -1914,16 +2294,11 @@ def _persistent_profiles() -> dict[str, dict]:
         if type(row[0]) is int and isinstance(row[1], str)
     }
 
-    root = pathlib.Path(PERSISTENT_PROFILES_DIR)
-    try:
-        entries = list(root.glob("*.json"))
-    except OSError:
-        return {}
-    profiles: dict[str, dict] = {}
+    profiles: dict[str, list[dict]] = defaultdict(list)
     for path in entries:
         try:
             value = _owned_private_json(path)
-        except (OSError, ValueError):
+        except (OSError, RuntimeError, ValueError):
             continue
         if value.get("kind") != "orrery-persistent-agent-v1":
             continue
@@ -1931,14 +2306,20 @@ def _persistent_profiles() -> dict[str, dict]:
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
             continue
         agent_id = value.get("agent_id")
+        interaction = value.get("interaction")
+        saved_project = value.get("project_key")
+        project_matches = (
+            _INSTANCE_SCOPE.project_matches(saved_project, project_key)
+            if _INSTANCE_SCOPE is not None and interaction == "headless"
+            else saved_project == project_key
+        )
         if (
             type(agent_id) is not int
             or (agent_id, name) not in valid_agents
-            or value.get("project_key") != project_key
+            or not project_matches
         ):
             continue
         provider = value.get("provider")
-        interaction = value.get("interaction")
         if (
             not isinstance(provider, str)
             or provider not in {"claude", "codex"}
@@ -1951,27 +2332,160 @@ def _persistent_profiles() -> dict[str, dict]:
         connection_value = value.get("connection")
         if not isinstance(connection_value, str) or not connection_value:
             continue
-        connection_path = pathlib.Path(
-            os.path.expandvars(connection_value)
-        ).expanduser()
-        if not connection_path.is_absolute():
-            connection_path = path.parent / connection_path
         try:
-            authority = _owned_private_json(connection_path.absolute())
-        except (OSError, ValueError):
+            connection_path = (path.parent / Path(os.path.expandvars(connection_value)).expanduser()).absolute()
+            authority = _owned_private_json(connection_path)
+        except (OSError, RuntimeError, ValueError):
             continue
-        if (
-            authority.get("kind") != "orrery-mail-connection-v1"
-            or authority.get("expected_server_instance_id") != server_instance_id
-        ):
+        if (authority.get("kind") != "orrery-mail-connection-v1"
+                or authority.get("expected_server_instance_id") != server_instance_id):
             continue
-        profiles[name] = {
+
+        profile = {
             "profile_provider": provider,
             "parentless": True,
             "lifecycle": "persistent",
             "interaction": interaction,
         }
-    return profiles
+        if interaction == "headless":
+            profile.update(agent_id=agent_id, profile_path=path.absolute(),
+                           server_instance_id=server_instance_id, project_key=saved_project)
+            runtime_dir = authority.get("runtime_dir")
+            if isinstance(runtime_dir, str) and runtime_dir:
+                try:
+                    runtime_path = connection_path.parent / Path(os.path.expandvars(runtime_dir)).expanduser()
+                    profile["manifest_path"] = runtime_path / "persistent" / f"{name}.json"
+                except RuntimeError:
+                    pass  # An unresolved runtime path cannot supply liveness.
+        profiles[name].append(profile)
+    return dict(profiles)
+
+
+def _persistent_profile_display(profiles: list[dict], *, bridge_running: bool = False) -> dict:
+    if bridge_running:
+        return next((profile for profile in reversed(profiles) if profile["interaction"] == "headless"), {})
+    project_key = _project_key()
+    return next((profile for profile in reversed(profiles)
+                 if profile.get("project_key", project_key) == project_key), {})
+
+
+def _persistent_bridge_manifests(name: str, profiles: list[dict]) -> Iterator[tuple[Path, dict]]:
+    """Yield each distinct manifest that matches a verified profile."""
+    by_path: dict[str, list[dict]] = defaultdict(list)
+    for profile in profiles:
+        path = profile.get("manifest_path")
+        if path is not None:
+            try:
+                by_path[os.path.realpath(path)].append(profile)
+            except (OSError, ValueError):
+                continue
+
+    for candidates in by_path.values():
+        path = candidates[0]["manifest_path"]
+        try:
+            manifest = _owned_private_json(path)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        pid = manifest.get("pid")
+        saved_path = manifest.get("profile_path")
+        if (manifest.get("kind") != "orrery-persistent-runtime-v1"
+                or manifest.get("interaction") != "headless" or manifest.get("name") != name
+                or type(manifest.get("agent_id")) is not int
+                or type(pid) is not int or not 0 < pid < 2**31
+                or not isinstance(saved_path, str)):
+            continue
+        identity_fields = ("agent_id", "project_key", "server_instance_id")
+        if not any(agent_process.same_path(saved_path, profile["profile_path"])
+                   and all(manifest.get(field) == profile[field] for field in identity_fields)
+                   for profile in candidates):
+            continue
+        yield path, manifest
+
+
+def _live_persistent_pids(pids: set[int]) -> set[int]:
+    if not pids or not hasattr(os, "getuid"):
+        return set()
+    try:
+        result = subprocess.run(["ps", "-axo", "pid=,uid=,stat="],
+                                capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return set()
+    if result.returncode:
+        return set()
+
+    uid = str(os.getuid())
+    live = set()
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 3 or fields[1] != uid or fields[2].startswith(("Z", "X")):
+            continue
+        if fields[0].isascii() and fields[0].isdigit():
+            pid = int(fields[0])
+            if pid in pids:
+                live.add(pid)
+    return live
+
+
+@dataclass(frozen=True)
+class _RunningPersistentBridge:
+    agent_id: int
+    pid: int
+
+
+def _verified_persistent_bridges(profiles: dict[str, list[dict]]) -> dict[str, list[_RunningPersistentBridge]]:
+    """Return all live bridges with matching launcher markers for each name."""
+    manifests = {
+        name: list(_persistent_bridge_manifests(
+            name, [profile for profile in records if profile["interaction"] == "headless"],
+        ))
+        for name, records in profiles.items()
+    }
+    live = _live_persistent_pids({
+        manifest["pid"] for candidates in manifests.values() for _, manifest in candidates
+    })
+    bridges: dict[str, list[_RunningPersistentBridge]] = defaultdict(list)
+    for name, candidates in manifests.items():
+        for path, manifest in candidates:
+            pid = manifest["pid"]
+            if pid in live and agent_process.environment_matches(pid, {
+                "AGENTSTACK_PERSISTENT_PROFILE": manifest["profile_path"],
+                "AGENTSTACK_PERSISTENT_RUNTIME_MANIFEST": str(path),
+            }) is True:
+                bridges[name].append(_RunningPersistentBridge(manifest["agent_id"], pid))
+    return dict(bridges)
+
+
+def _running_persistent_bridges(profiles: dict[str, list[dict]]) -> dict[str, _RunningPersistentBridge]:
+    """Use a bridge for display only when its live process is unambiguous."""
+    return {name: matches[0] for name, matches in _verified_persistent_bridges(profiles).items()
+            if len(matches) == 1}
+
+
+def _bridge_pid_in_pane(pid: int, session: dict, process_tree) -> bool:
+    """Check the active pane process and its descendants for a verified PID."""
+    root = session.get("pane_pid")
+    if not root or process_tree is None:
+        return False
+    names, children = process_tree
+    if root not in names or pid not in names:
+        return False
+    pending, seen = [root], set()
+    while pending:
+        current = pending.pop()
+        if current == pid:
+            return True
+        if current not in seen:
+            seen.add(current)
+            pending.extend(children.get(current, ()))
+    return False
+
+
+def _persistent_bridges_for_display(bridges: dict[str, _RunningPersistentBridge], sessions: dict,
+                                    process_tree) -> dict[str, _RunningPersistentBridge]:
+    return {
+        name: bridge for name, bridge in bridges.items()
+        if name not in sessions or _bridge_pid_in_pane(bridge.pid, sessions[name], process_tree)
+    }
 
 
 def _parse_history_days(raw: str | None) -> float | None:
@@ -1991,23 +2505,24 @@ def _parse_history_days(raw: str | None) -> float | None:
     return days
 
 
-def _history_cutoff(days: float | None) -> tuple[str, tuple]:
+def _history_cutoff(days: float | None, *, live_ids: tuple[int, ...] = ()) -> tuple[str, tuple]:
     """SQL fragment + params that bound `agents.last_active_ts` to the window.
 
     `None` means no bound: the DECK's `all` history and the by-name lookups
     behind jump / kill / exit, which must find an agent however old it is."""
     if days is None:
         return "", ()
-    return "AND a.last_active_ts > datetime('now', ?)", (f"-{days:g} days",)
+    window = (f"-{days:g} days",)
+    if live_ids:
+        placeholders = ",".join("?" for _ in live_ids)
+        return f"AND (a.last_active_ts > datetime('now', ?) OR a.id IN ({placeholders}))", (*window, *live_ids)
+    return "AND a.last_active_ts > datetime('now', ?)", window
 
 
 def _tmux_row_state(name: str, s: dict, m: dict | None, process_tree) -> tuple[str, str, bool, dict | None]:
     """(program, category, running, watcher health) of one live tmux session.
 
-    The one place that decides whether a session is running. build_agents()
-    and lookup_agent() both call it, so exit/kill/jump judge an agent exactly
-    as the DECK shows it (2026-05-20: a second, simpler running check in
-    do_kill killed a live session).
+    The DECK and by-name lookup share the provider process checks.
     """
     program = (m or {}).get("program") or ""
     if not program and s.get("mail_disabled") == "1" and s.get("claude_conversation_receipt"):
@@ -2068,7 +2583,7 @@ def _mail_registrations(con, name: str | None = None) -> dict[str, dict]:
     rows = con.execute(
         f"""
         SELECT id, name, model, program, task_description, last_active_ts
-        FROM agents WHERE {retired_filter}{" AND name = ?" if name is not None else ""}
+        FROM agents WHERE {retired_filter} AND COALESCE(program, '') != 'peer-mail'{" AND name = ?" if name is not None else ""}
         ORDER BY name, last_active_ts, id
         """,
         (name,) if name is not None else (),
@@ -2105,14 +2620,10 @@ def _mail_agent_for(name: str) -> dict | None:
 
 
 def lookup_agent(name: str, history_days: float | None = None, *, sessions: dict | None = None) -> dict | None:
-    """One agent's name, category, running, attached and program, by name and
-    however old it is: the same verdict build_agents(None) gives that row,
-    without building every row of the whole history (each with its resume
-    capability and Mail fields). It still reads the tmux snapshot (every
-    session, as the roster does) and one Mail registration; what it no longer
-    does is the per-row work for every agent ever registered. exit/kill/jump need only this; under load the
-    whole history took over ten seconds (2026-10-02, a bulk exit reported
-    failed while the cockpit's relay gave up after six).
+    """Look up the terminal or provider status of one agent.
+
+    Jump and Exit use this status to select their runtime. Kill also checks
+    for a verified bridge before acting on a stopped row.
 
     `history_days` limits an agent without a tmux session to the same window
     as build_agents(history_days); the default, None, is the whole history."""
@@ -2141,6 +2652,7 @@ def lookup_agent(name: str, history_days: float | None = None, *, sessions: dict
             SELECT a.id, a.name, a.model, a.program, {retired_flag} AS retired
             FROM agents a JOIN projects p ON a.project_id = p.id
             WHERE p.human_key = ? AND a.name = ?
+              AND COALESCE(a.program, '') != 'peer-mail'
               {cutoff_sql}
             ORDER BY a.last_active_ts DESC LIMIT 1
             """,
@@ -2153,21 +2665,116 @@ def lookup_agent(name: str, history_days: float | None = None, *, sessions: dict
         return None
     row = {"name": name, "category": "retired" if r["retired"] else "gone",
            "running": False, "attached": False, "program": r["program"] or "",
-           "model": r["model"]}
+           "model": r["model"], "mail_agent_id": r["id"]}
     runtime = None if r["retired"] else _codex_app_runtimes().get(name)
-    if _INSTANCE_SCOPE is not None:
-        row["mail_agent_id"] = r["id"]
-        if runtime and not _instance_app_matches(runtime, r["id"], project_key):
-            runtime = None
+    if _INSTANCE_SCOPE is not None and runtime and not _instance_app_matches(runtime, r["id"], project_key):
+        runtime = None
     if runtime:
         _apply_codex_app_runtime(row, runtime)
     row.update(harness_runtime.metadata(RUNTIME_DIR, name, row["program"]))
     return row
 
 
+def _cached_binding_json(path: str, *, fs=None) -> dict:
+    def read():
+        try:
+            with open(path, "rb") as stream:
+                data = json.loads(stream.read(65537))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, RecursionError):
+            return {}
+
+    ver = (fs.version_reader(lambda: fs.file_version(path), lambda: file_version(path))
+           if fs is not None else lambda: file_version(path))
+    return _ROSTER_HISTORY_FILES.get(("binding-json", path), ver, read)
+
+
+def _stopped_binding_version(program: str, name: str, reg: dict, *, claude_index,
+                             transcript_path: str | None, fs=None) -> tuple:
+    fv = fs.file_version if fs is not None else file_version
+    di = fs.directory_identity if fs is not None else directory_identity
+    rp = fs.realpath if fs is not None else os.path.realpath
+    aid = reg["agent_id"]
+    if program in {"claude", "claude-code"}:
+        index_ver = getattr(claude_index, "version", None)
+        rec = claude_index.records.get(aid) if claude_index is not None else None
+        tpath = transcript_path or (rec.get("transcript_path") if isinstance(rec, dict) else None)
+        return (index_ver, CLAUDE_PROJECTS, fv(tpath) if isinstance(tpath, str) else None)
+    if program in {"codex", "codex-cli"}:
+        launch_path = os.path.join(CODEX_LAUNCH_DIR, f"{aid}.json")
+        index_path = os.path.join(SESSION_INDEX_DIR, f"{aid}.json")
+        index_ver = fv(index_path)
+        tpath = transcript_path
+        if tpath is None and index_ver is not None:
+            rec = _cached_binding_json(index_path, fs=fs)
+            if isinstance(rec.get("transcript_path"), str):
+                tpath = rec["transcript_path"]
+        return (fv(launch_path), index_ver, fv(tpath) if tpath else None)
+    install = os.environ.get("AGENTSTACK_HOME") or os.path.expanduser("~/.agentstack")
+    local_conn = fv(os.path.join(install, "connections", "local.json"))
+    if program == "dsh":
+        index = os.path.join(RUNTIME_DIR, "dsh-history", f"{name}.json")
+        index_ver = fv(index)
+        launch = _cached_binding_json(index, fs=fs) if index_ver is not None else {}
+        state_dir = launch.get("state_dir") if isinstance(launch.get("state_dir"), str) else None
+        launch_id = launch.get("launch_id") if isinstance(launch.get("launch_id"), str) else None
+        receipt_path = os.path.join(state_dir, "dsh-history.json") if state_dir else None
+        receipt = fv(receipt_path) if receipt_path else None
+        tpath = transcript_path
+        if tpath is None and receipt is not None:
+            claim = _cached_binding_json(receipt_path, fs=fs)
+            if isinstance(claim.get("transcript_path"), str):
+                tpath = claim["transcript_path"]
+        lock = fv(os.path.join(state_dir, f"dsh-history-{launch_id}.lock")) if (state_dir and launch_id) else None
+        conflict = fv(os.path.join(state_dir, f"dsh-history-{launch_id}.conflict")) if (state_dir and launch_id) else None
+        return (di(RUNTIME_DIR), local_conn, index_ver, receipt, lock, conflict,
+                fv(tpath) if tpath else None)
+    if program == "hermes":
+        children = os.path.join(RUNTIME_DIR, "child-agents")
+        state_path = os.path.join(children, f"{name}.json")
+        state_ver = fv(state_path)
+        native_dir = _retained_display_state(state_path, fs=fs).native_dir if state_ver is not None else None
+        native_vers = (tuple(fv(os.path.join(native_dir, f)) for f in ("input.json", "launch.json", "native-session.json"))
+                       if native_dir else ())
+        db_path = transcript_path
+        if db_path is None and native_dir:
+            source = _cached_binding_json(os.path.join(native_dir, "input.json"), fs=fs) if native_vers[0] is not None else {}
+            proj = source.get("project_key") if isinstance(source.get("project_key"), str) else reg["project_key"]
+            profiles = rp(os.path.join(install, "harnesses", "hermes", "profiles"))
+            project_hash = hashlib.sha256(proj.encode()).hexdigest()
+            db_path = os.path.join(profiles, "children", project_hash, name, "state.db")
+        db_vers = (fv(db_path), fv(db_path + "-wal"), fv(db_path + "-journal")) if db_path else ()
+        pending = (fv(os.path.join(children, f".{name}.registration-pending.json")),
+                   fv(os.path.join(children, f".{name}.legacy-migration.json")))
+        return (di(RUNTIME_DIR), local_conn,
+                os.environ.get("AGENTSTACK_TOOLS_CHANGE_GENERATION", ""),
+                state_ver, pending, native_dir, native_vers, db_vers)
+    if program in agy_history.PROGRAMS:
+        index = os.path.join(RUNTIME_DIR, "agy-history", f"{name}.json")
+        index_ver = fv(index)
+        launch = _cached_binding_json(index, fs=fs) if index_ver is not None else {}
+        launch_id = launch.get("launch_id") if isinstance(launch.get("launch_id"), str) else None
+        receipt_path = os.path.join(RUNTIME_DIR, "agy-history", f"{name}-{launch_id}.json") if launch_id else None
+        proof_path = os.path.join(RUNTIME_DIR, "agy-history", f"{name}-{launch_id}.resume.json") if launch_id else None
+        receipt = fv(receipt_path) if receipt_path else None
+        proof = fv(proof_path) if proof_path else None
+        tpath = transcript_path
+        if tpath is None:
+            active = receipt_path if receipt is not None else (proof_path if proof is not None else None)
+            if active is not None:
+                claim = _cached_binding_json(active, fs=fs)
+                if isinstance(claim.get("transcript_path"), str):
+                    tpath = claim["transcript_path"]
+        return (di(RUNTIME_DIR), local_conn, index_ver, receipt, proof,
+                fv(tpath) if tpath else None)
+    return ()
+
+
 def _history_binding_fields(row: dict, *, now: float, claude_index=None, session_state=None,
                             reuse_stopped: bool = False, include_activity: bool = False,
-                            include_decode: bool = False) -> dict:
+                            include_decode: bool = False, cache_files: bool = False,
+                            versioned_stopped: bool = False, registration: dict | None = None,
+                            fs=None) -> dict:
     """The conversation-record binding fields of one roster row.
 
     The single place build_agents() and history_binding_row() take them from,
@@ -2176,6 +2783,27 @@ def _history_binding_fields(row: dict, *, now: float, claude_index=None, session
     running for a short while; the light route never does.
     """
     program = row.get("program")
+    if (versioned_stopped and registration is not None and program and row.get("running") is False
+            and session_state is None and row.get("category") in {"gone", "retired"}
+            and not include_activity and not include_decode and not (FRESH_MODE or GLOBAL_MODE)):
+        key = (DB_PATH, row.get("mail_instance_id"), registration["project_key"], registration["agent_id"],
+               registration["program"], registration.get("model"), row["name"], program, row.get("category"),
+               row.get("created"), row.get("retired"), row.get("surface"),
+               RUNTIME_DIR, SESSION_INDEX_DIR, CODEX_LAUNCH_DIR, CLAUDE_PROJECTS)
+        cacheable = (None if program not in {"codex", "codex-cli"} else
+                     lambda res: res.get("history_binding_reason_code") != "rollout_pending")
+        return _STOPPED_BINDINGS.get(
+            key,
+            lambda tpath, cur_fs: _stopped_binding_version(
+                program, row["name"], registration, claude_index=claude_index,
+                transcript_path=tpath, fs=cur_fs),
+            lambda: _history_binding_fields(
+                row, now=now, claude_index=claude_index, session_state=None,
+                reuse_stopped=False, include_activity=False, include_decode=False,
+                cache_files=cache_files, versioned_stopped=False),
+            fs=fs,
+            cacheable=cacheable,
+        )
     if program in agy_history.PROGRAMS:
         if FRESH_MODE or GLOBAL_MODE:
             return agy_history.unbound("protected_history_required")
@@ -2196,6 +2824,8 @@ def _history_binding_fields(row: dict, *, now: float, claude_index=None, session
                 _STOPPED_BINDING_REUSE.put(key, cached, mark)
             return dict(cached)
     if program in {"codex", "codex-cli"}:
+        if cache_files:
+            return _codex_history_binding(row["name"], now=now, cache_files=True)
         return _codex_history_binding(row["name"], now=now)
     if program in {"claude", "claude-code"}:
         if claude_index is None:
@@ -2205,7 +2835,8 @@ def _history_binding_fields(row: dict, *, now: float, claude_index=None, session
             receipt = session_state.get("claude_conversation_receipt")
             if receipt:
                 conversation_resume = (session_state["session_id"], session_state["tmux_pid"], receipt)
-        return _claude_history_binding(row["name"], index=claude_index,
+        stopped = session_state is None and row.get("category") in {"gone", "retired"}
+        return _claude_history_binding(row["name"], index=claude_index, stopped=stopped,
                                        session_created=row.get("created"), conversation_resume=conversation_resume)
     if program == "dsh":
         return _dsh_history_binding(row["name"], session_created=row.get("created"))
@@ -2270,14 +2901,76 @@ def history_binding_row(name: str) -> dict | None:
 
 
 def _card_private_mapping(path: Path, *, limit: int = 65536) -> dict:
+    return _read_card_mapping(path, limit=limit) or {}
+
+
+def _read_card_mapping(path: Path, *, limit: int = 65536) -> dict | None:
     try:
         if path.parent.is_symlink():
-            return {}
+            return None
         raw = _read_private_regular(str(path), "Agent card metadata", limit)
         data = tomllib.loads(raw.decode()) if path.suffix == ".toml" else json.loads(raw)
     except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _is_legacy_child_state(state: dict, name: str, project_key: str) -> bool:
+    return (state.get("agent_name") == name and state.get("project_key") == project_key
+            and not {"agent_id", "program"}.issubset(state))
+
+
+def _legacy_child_state(path: Path, project_key: str) -> dict:
+    if not _valid(path.stem) or not project_key or FRESH_MODE or GLOBAL_MODE:
         return {}
-    return data if isinstance(data, dict) else {}
+    state = _card_private_mapping(path)
+    return state if _is_legacy_child_state(state, path.stem, project_key) else {}
+
+
+def _incomplete_legacy_resume_state(name: str, program: str) -> bool:
+    path = Path(RUNTIME_DIR) / "child-agents" / f"{name}.json"
+    if not os.path.lexists(path):
+        return False
+    state = _legacy_child_state(path, _project_key())
+    # Claude's supported three-field migration still has its own proof and
+    # credential checks. A two-field record provides no restorable ownership.
+    return bool(state and not (program in {"claude", "claude-code"}
+                               and set(state) == {"agent_name", "project_key", "registration_token"}))
+
+
+def _unregistered_legacy_children(project_key: str, excluded: set[str], *, cutoff: float | None = None):
+    """Display local records without introducing a Mail or launch identity."""
+    if not project_key or FRESH_MODE or GLOBAL_MODE:
+        return
+    directory = Path(RUNTIME_DIR) / "child-agents"
+    if directory.is_symlink():
+        return
+    registrations = _batched_registrations()
+
+    def check(path, name):
+        state = _read_card_mapping(path)
+        return _is_legacy_child_state(state, name, project_key) if state is not None else None
+
+    try:
+        for path in directory.glob("*.json"):
+            name = path.stem
+            if (not _valid(name) or name in excluded
+                    or (registrations is not None and (project_key, name) in registrations.by_project)):
+                continue
+
+            def version():
+                return file_version(path)
+
+            info = version()
+            if info is None:
+                continue
+            stamp = info[3] / 1_000_000_000
+            if cutoff is not None and stamp <= cutoff:
+                continue
+            if _LEGACY_CHILD_DISPLAY.get((path, project_key), version, lambda: check(path, name)):
+                yield name, int(stamp)
+    except OSError:
+        return
 
 
 def _effort_record(state: dict, name: str) -> dict:
@@ -2303,72 +2996,119 @@ def _effort_value(data: dict):
     return value, True
 
 
+def _effort_timestamp(value):
+    if not isinstance(value, (int, float)):
+        return None
+    try:
+        stamp = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return stamp if math.isfinite(stamp) else None
+
+
+def _dsh_tui_effort(state: dict):
+    """The dsh TUI's persisted /effort choice (`<state>/tui/effort.json`).
+
+    dsh writes this itself when the user runs /effort in the pane. It is not
+    the dashboard override (`<state>/effort.json`), so the dashboard's slider
+    evidence wins when that override exists.
+    """
+    directory = state.get("harness_state_dir")
+    if not isinstance(directory, str) or not os.path.isabs(directory):
+        return None
+    try:
+        raw = _read_private_regular(
+            os.path.join(directory, "tui", "effort.json"), "dsh effort preference", 4096,
+            require_private=False)
+        data = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return None
+    value = data.get("effort") if isinstance(data, dict) else None
+    if value is not None and (not isinstance(value, str)
+                              or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", value)):
+        return None
+    return value
+
+
 def _effort_evidence(state: dict) -> dict:
     """The newer of pending and applied, with the plugin's confirmation.
 
-    Pending has no clock: an idle child may take minutes to make its next
-    request. Applied is evidence only while it is fresh; a stale record from a
-    previous launch must not describe the current one.
+    An idle child may take minutes to make its next request. A matching
+    acknowledgment stays current for the lifetime of that override.
     """
     applied = _effort_record(state, "effort-applied.json")
     pending = _effort_record(state, "effort-pending.json")
     capability = _effort_record(state, "effort-capability.json")
     live = capability.get("version") == 1
     applied_value, applied_ok = _effort_value(applied)
-    applied_at = applied.get("at")
+    applied_at = _effort_timestamp(applied.get("at")) if applied_ok else None
     applied_revision = applied.get("revision") if isinstance(applied.get("revision"), int) else 0
-    fresh_applied = (applied_ok and isinstance(applied_at, (int, float))
-                     and time.time() - float(applied_at) < 300)
+    fresh_applied = applied_at is not None and time.time() - applied_at < 300
     pending_value, pending_ok = _effort_value(pending)
     pending_revision = pending.get("revision") if isinstance(pending.get("revision"), int) else 0
-    pending_at = pending.get("at")
-    if (pending_ok and isinstance(pending_at, (int, float)) and pending_revision > 0
-            and (not fresh_applied or applied_revision < pending_revision)):
-        return {"live": live, "kind": "pending", "value": pending_value,
-                "at": float(pending_at)}
+    pending_at = _effort_timestamp(pending.get("at")) if pending_ok else None
+    if pending_at is not None and pending_revision > 0:
+        if (applied_at is not None and applied_revision == pending_revision
+                and applied_value == pending_value):
+            return {"live": live, "kind": "applied", "value": applied_value, "at": applied_at}
+        if applied_at is None or applied_revision <= pending_revision:
+            return {"live": live, "kind": "pending", "value": pending_value, "at": pending_at}
     if fresh_applied:
         return {"live": live, "kind": "applied", "value": applied_value,
-                "at": float(applied_at)}
+                "at": applied_at}
     return {"live": live, "kind": "", "value": None, "at": None}
 
 
 @functools.lru_cache(maxsize=8)
-def _effort_manifest(path, mtime_ns, size):
+def _effort_manifest(path, version):
     return _standard_catalog_module().CONNECTIONS["read_manifest"](path)
 
 
-def _agent_effort_meta(state: dict, backend_id, model):
-    """Declared levels for this model plus the plugin's evidence."""
-    levels = default = None
+def _native_effort_levels(launch, *, live=True):
+    manifest = None
     path = os.environ.get("AGENTSTACK_MANAGED_SPAWN_CONFIG")
-    if path and isinstance(backend_id, str) and isinstance(model, str) and model:
+    if path:
         try:
-            info = os.stat(path)
-            manifest = _effort_manifest(path, info.st_mtime_ns, info.st_size)
-            _, spec = _standard_catalog_module().CONNECTIONS["resolve_connection"](manifest, backend_id)
-            levels, default = _standard_catalog_module().declared_efforts(spec, model)
+            version = file_version(path, follow_symlinks=True)
+            manifest = _effort_manifest(path, version) if version is not None else None
         except (OSError, ValueError, KeyError, TypeError):
-            levels = default = None
-    return levels, default, _effort_evidence(state)
+            pass
+    catalog = _standard_catalog_module()
+    if live:
+        return catalog.native_live_efforts(manifest, launch)
+    try:
+        _, connection = catalog.CONNECTIONS["resolve_connection"](manifest, launch.get("backend_id"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+    return catalog.declared_efforts(connection, launch.get("model"))
 
 
-@functools.lru_cache(maxsize=512)
+@functools.lru_cache(maxsize=2048)
 def _decode_cached(kind, path, session_id, file_version):
     reader = decode_rate.claude if kind == "claude" else decode_rate.codex
     return reader(path, session_id)
 
 
-def _decode_for(kind, path, session_id):
+def _decode_for(kind, path, session_id, *, fs=None):
     if not isinstance(path, str) or not path or not isinstance(session_id, str) or not session_id:
         return None
-    try:
-        info = os.stat(path, follow_symlinks=False)
-    except (OSError, ValueError):
-        return None
-    now = time.time()
-    if not stat.S_ISREG(info.st_mode) or now - info.st_mtime > decode_rate.FRESH_SECONDS:
-        return None
-    version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    if fs is not None:
+        info = fs.file_version(path)
+        if info is None:
+            return None
+        now = time.time()
+        if not stat.S_ISREG(info[5]) or now - info[3] / 1_000_000_000 > decode_rate.FRESH_SECONDS:
+            return None
+        version = (info[0], info[1], info[3], info[4], info[2])
+    else:
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except (OSError, ValueError):
+            return None
+        now = time.time()
+        if not stat.S_ISREG(info.st_mode) or now - info.st_mtime > decode_rate.FRESH_SECONDS:
+            return None
+        version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
     result = _decode_cached(kind, path, session_id, version)
     return result if result and decode_rate.is_fresh(result["at"], now) else None
 
@@ -2425,7 +3165,7 @@ def _card_session_env(name, session, key, candidate):
 
 
 def _instance_pane_binding(row: dict, session: dict, mail_agent_id: int | None, *, now, claude_index=None,
-                           include_decode=False) -> dict | None:
+                           include_decode=False, cache_files=False) -> dict | None:
     """Bind a pane to its canonical registration using the harness's launch evidence."""
     if type(mail_agent_id) is not int:
         return None
@@ -2434,13 +3174,13 @@ def _instance_pane_binding(row: dict, session: dict, mail_agent_id: int | None, 
     if not registration or registration["agent_id"] != mail_agent_id:
         return None
     codex = program in {"codex", "codex-cli"}
-    if codex and not _instance_codex_launch_matches(name, session, registration):
+    if codex and not _codex_pane_launch_matches(name, session, registration):
         return None
     if not codex and (type(session.get("created")) is not int or session["created"] <= 0):
         return None
     binding = _history_binding_fields(row, now=now, claude_index=claude_index,
                                       session_state=session, include_activity=row["running"],
-                                      include_decode=include_decode and row["running"])
+                                      include_decode=include_decode and row["running"], cache_files=cache_files)
     # A Codex launch marker identifies the pane even before a transcript is
     # recorded. Other harnesses require their verified receipt for this pane.
     if codex or (binding.get("history_binding") == "bound" and binding.get("history_receipt_ts")):
@@ -2448,16 +3188,18 @@ def _instance_pane_binding(row: dict, session: dict, mail_agent_id: int | None, 
     return None
 
 
-def _instance_codex_launch_matches(name: str, session: dict, registration: dict) -> bool:
+def _codex_pane_launch_matches(name: str, session: dict, registration: dict) -> bool:
+    """Verify the current pane's session-local launch against its registration."""
     marker = session.get("codex_launch_id", "")
-    if not re.fullmatch(r"[a-f0-9]{32}", marker):
+    if not isinstance(marker, str) or not re.fullmatch(r"[a-f0-9]{32}", marker):
         return False
     launch = _card_private_mapping(Path(CODEX_LAUNCH_DIR) / f"{registration['agent_id']}.json")
+    project_matches = _INSTANCE_SCOPE.project_matches if _INSTANCE_SCOPE is not None else lambda a, b: a == b
     if (launch.get("schema_version") != 1 or launch.get("provider") != "codex"
             or type(launch.get("agent_id")) is not int
             or launch.get("agent_id") != registration["agent_id"] or launch.get("agent_name") != name
             or launch.get("program") != registration["program"] or launch.get("binding_conflicted") is not False
-            or not _INSTANCE_SCOPE.project_matches(launch.get("project_key"), registration["project_key"])
+            or not project_matches(launch.get("project_key"), registration["project_key"])
             or launch.get("launch_id") != marker):
         return False
     return bool(_card_session_env(name, session, "AGENTSTACK_CODEX_LAUNCH_ID", marker))
@@ -2578,7 +3320,7 @@ def _card_antigravity_permissions(plan, screen_launch, project, identity, *, sel
     return {**agent_card.antigravity_tool_permissions(spec, mode), "browser_mode": browser_mode}
 
 
-def _session_context_fields(row, session, registration, provenance):
+def _session_context_fields(row, session, registration, provenance, *, include_observed_at=False):
     """Overlay provider data on the pane fields after live-history verification."""
     if (row.get("running") is not True or not session or not registration
             or row.get("history_binding") != "bound" or row.get("reader_phase") == "compacting"):
@@ -2586,16 +3328,23 @@ def _session_context_fields(row, session, registration, provenance):
     sid, transcript = row.get("history_session_id"), row.get("transcript_path")
     program, created = row.get("program"), session.get("created")
     if program in ("claude", "claude-code"):
+        if include_observed_at:
+            return context_observation.claude_context(RUNTIME_DIR, sid, transcript, created, include_observed_at=True)
         return context_observation.claude_context(RUNTIME_DIR, sid, transcript, created)
-    if program in _CODEX_PROGRAMS and provenance and type(created) in (int, float):
+    if program in _CODEX_PROGRAMS and provenance:
         expected_at = provenance.get("expected_at")
-        if type(expected_at) in (int, float) and created < expected_at <= time.time():
-            created = expected_at
-        return context_observation.codex_context(sid, transcript, created)
+        now = time.time()
+        if (type(expected_at) in (int, float) and 0 < expected_at <= now
+                and type(created) in (int, float) and 0 < created <= now):
+            # Resume can temporarily retain the preceding history receipt.
+            if include_observed_at:
+                return context_observation.codex_context(sid, transcript, max(created, expected_at), include_observed_at=True)
+            return context_observation.codex_context(sid, transcript, max(created, expected_at))
     return {}
 
 
-def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, screen_launch=None, process_tree=None):
+def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, screen_launch=None, process_tree=None,
+                       rotation_evidence=None, include_decode=True, include_codex_cwd=True):
     name, program = row["name"], row.get("program")
     channels = (program in {"claude", "claude-code"}
                 and _uses_claude_channels(session.get("pane_pid"), process_tree))
@@ -2629,9 +3378,13 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
             size = size if type(size) is int and size > 0 else None
             used = status.get("ctx_used")
             used = used if size is not None and type(used) is int and 0 <= used <= 100 else None
+            levels = _live_effort_levels("antigravity", plan.get("model") or status.get("model_id"))
             return {"cwd": agent_card.absolute_cwd(plan.get("cwd")),
                     "model_id": agent_card.native_model_id(status.get("model_id")) or plan.get("model"),
                     "effort": status.get("effort") or plan.get("effort"),
+                    "efforts": levels,
+                    "effort_live": bool(levels and row.get("running") is True
+                                        and not (FRESH_MODE or GLOBAL_MODE)),
                     "act_state": status.get("activity"),
                     "parent_state": "top" if plan.get("standalone") is True else "child",
                     "parent_agent": state.get("parent_agent"),
@@ -2645,12 +3398,16 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
     cwd = agent_card.absolute_cwd(session.get("cwd")) if kind else None
     candidate_parent = agent_card.parent_name(session.get("parent_agent"), name) if kind else None
     parent = _card_session_env(name, session, "PARENT_AGENT", candidate_parent) or None
+    live_parent = parent
     parent_state = "child" if parent else "top" if row.get("parentless") is True else None
     model = effort = computer = browser = spec = None
     managed_screen = adoption = False
     effort_extra = {}
+    if kind in harness_runtime.HARNESSES and row.get("running") is True:
+        effort_extra["effort_unavailable"] = "unreported"
     decode = None
     provenance = {}
+    state = None
     permission_reason = (_PERMISSION_SETTINGS_MISSING if kind in {"claude", "codex", "antigravity", *harness_runtime.HARNESSES}
                          else _PERMISSION_UNSUPPORTED)
     if kind == "codex":
@@ -2670,12 +3427,14 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
         if kind == "claude":
             sid = row.get("history_session_id")
             model, effort, last_cwd = agent_card.claude_turn(transcript, sid)
-            decode = _decode_for(kind, transcript, sid)
+            if include_decode:
+                decode = _decode_for(kind, transcript, sid)
             cwd = cwd or last_cwd
             launch = None
             if sid:
                 try:
-                    launch = _claude_chrome_policy_module().session_record(str(children), name, sid)
+                    launch = _claude_chrome_policy_module().session_record(
+                        str(children), name, _claude_launch_sid(name, sid, transcript))
                 except (OSError, ValueError, RuntimeError):
                     pass
             if launch is None and row.get("running"):
@@ -2709,9 +3468,10 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
                 parent, parent_state = state_parent, "child"
         elif kind == "codex":
             provenance = _card_codex_provenance(row, session, registration)
-            decode = _decode_for(kind, transcript, row.get("history_session_id"))
-            if not cwd and (provenance or not session):
-                cwd = agent_card.absolute_cwd(_codex_meta(transcript)[1])
+            if include_decode:
+                decode = _decode_for(kind, transcript, row.get("history_session_id"))
+            if include_codex_cwd and not cwd and (provenance or not session):
+                cwd = agent_card.absolute_cwd(_codex_meta(transcript, cache_files=True)[1])
             origin = provenance.get("launch_origin")
             if origin == "standalone" and not parent:
                 parent_state = "top"
@@ -2743,28 +3503,20 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
             try:
                 resume = _child_resume_module()
                 launch = resume.native_resume_input(Path(RUNTIME_DIR), state)
-                selection = resume.native_tools_selection(Path(RUNTIME_DIR), state, launch)
-                spec = _child_tools_module().normalize(selection.get("base"), selection.get("tools"))
             except (OSError, ValueError, TypeError):
                 launch = {}
             if launch.get("resume_session_id") == row.get("history_session_id") and launch:
                 cwd = cwd or agent_card.absolute_cwd(launch.get("cwd"))
                 model = agent_card.native_model_id(launch.get("model") or registration.get("model"))
-                levels, default, evidence = _agent_effort_meta(
-                    state, launch.get("backend_id"), model)
-                if levels:
-                    effort_extra = {"efforts": levels, "effort_default": default,
-                                    "effort_source": "observed" if effort else "config"}
-                if evidence.get("kind"):
-                    # Pending means the file is written but no request has used
-                    # it yet. Applied is the plugin's proof of the value it sent.
-                    effort = evidence.get("value")
-                    effort_extra.update({"effort_source": evidence["kind"],
-                                         "effort_sent_at": evidence["at"]})
-                if kind == "dsh" and levels and evidence.get("live"):
-                    effort_extra["effort_live"] = True
+                effort, effort_extra = _native_effort_card(launch, state, effort, row.get("running"))
                 if kind == "dsh":
                     decode = _decode_dsh(state, row.get("history_session_id"))
+                try:
+                    selection = resume.native_tools_selection(Path(RUNTIME_DIR), state, launch)
+                    spec = _child_tools_module().normalize(selection.get("base"), selection.get("tools"))
+                except (OSError, ValueError, TypeError):
+                    launch = {}
+            if launch.get("resume_session_id") == row.get("history_session_id") and launch:
                 if launch.get("parent_agent", state_parent) == state_parent and (not parent or parent == state_parent):
                     parent = state_parent
                     parent_state = "child" if parent else "top"
@@ -2788,6 +3540,11 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
             computer = _card_claude_screen_mode(
                 screen_launch, servers.get("orrery-screen"), registration["project_key"])
 
+    if kind in {"claude", "codex", "antigravity"} and row.get("running") is True:
+        levels = _live_effort_levels(kind, model or row.get("model"))
+        if levels:
+            effort_extra.update({"efforts": list(levels), "effort_live":
+                                 not (FRESH_MODE or GLOBAL_MODE)})
     if (row.get("running") and kind in (None, "claude") and session.get("mail_disabled") == "1"
             and session.get("mail_disabled_reason") in _CLAUDE_MAIL_UNAVAILABLE):
         marker = session.get("claude_conversation_tools", "")
@@ -2833,6 +3590,20 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
     elif session.get("mail_disabled") == "1":
         permission_reason = "Conversation-only resume has no saved permissions"
 
+    checkpoint = (rotation_evidence.checkpoint(row, registration, state, live_parent, resident_reason, kind, provenance)
+                  if rotation_evidence is not None else None)
+    if checkpoint is not None and not _card_session_env(name, session, "AGENTSTACK_RESERVED_IDENTITY", "1"):
+        checkpoint = None
+    if checkpoint is not None and kind == "codex":
+        marker = session.get("codex_launch_id", "")
+        if not (isinstance(marker, str) and re.fullmatch(r"[0-9a-f]{32}", marker)
+                and _card_session_env(name, session, "AGENTSTACK_CODEX_LAUNCH_ID", marker)):
+            checkpoint = None
+    if checkpoint is None:
+        context_fields = _session_context_fields(row, session, registration, provenance)
+    else:
+        context_fields = _session_context_fields(row, session, registration, provenance, include_observed_at=True)
+        rotation_evidence.record(row, registration, live_parent, kind, checkpoint, context_fields)
     return {
         **({"permission_resume_supported": not permission_reason, "permission_resume_reason": permission_reason}
            if permission_reason != _PERMISSION_UNSUPPORTED else {}),
@@ -2840,7 +3611,7 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
         "cwd": cwd, "model_id": model, "effort": effort, "harness_kind": kind, **effort_extra,
         **_decode_card(decode, running=row.get("running")),
         "ctx_window_tokens": harness_context.window_tokens(row.get("ctx_window")) if kind else None,
-        **_session_context_fields(row, session, registration, provenance),
+        **context_fields,
         **({"ctx_used": None, "ctx_window": None, "ctx_window_tokens": None} if kind == "antigravity" else {}),
         "computer_use": computer, "browser_use": browser, **observed,
         "parent_state": parent_state, "parent_agent": parent,
@@ -2849,10 +3620,22 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
 
 _CUA_MISSING_REASON = ("cua-driver is not defined; add it to ~/.claude.json "
                        "or choose Off (docs/computer-use.md)")
+_CLAUDE_SETTINGS_CACHE = _VersionedDisplayCache(8)
+
+
+def _claude_settings(path=None):
+    """One parse per ~/.claude.json version, shared by every roster build."""
+    path = path or _env_path("AGENTSTACK_CLAUDE_JSON", "~/.claude.json")
+    try:
+        return _CLAUDE_SETTINGS_CACHE.get(
+            path, lambda: _file_target_version(path),
+            lambda: _child_tools_module()._load_claude_settings(path))
+    except Exception:
+        return {}
 
 
 @functools.lru_cache(maxsize=128)
-def _cua_definition_reason(claude_json: str, mtime_ns: int, size: int, cwd: str) -> str | None:
+def _cua_definition_reason(claude_json: str, config_version, cwd: str, physical_cwd: str) -> str | None:
     """One read/parse per ~/.claude.json version, not per roster row."""
     try:
         module = _child_tools_module()
@@ -2863,7 +3646,7 @@ def _cua_definition_reason(claude_json: str, mtime_ns: int, size: int, cwd: str)
     return None
 
 
-def _computer_use_unavailable(row: dict) -> dict | None:
+def _computer_use_unavailable(row: dict, *, definition_reason=None) -> dict | None:
     """Why a direct Cua Driver choice cannot be offered for this child."""
     if (row.get("harness_kind") != "claude" or sys.platform == "darwin"
             or row.get("computer_use_source") == "relay"):
@@ -2871,14 +3654,350 @@ def _computer_use_unavailable(row: dict) -> dict | None:
     cwd = row.get("cwd")
     if not isinstance(cwd, str) or not cwd:
         return None
+    if definition_reason is not None:
+        reason = definition_reason(cwd)
+        return {mode: {"reason": reason} for mode in ("view", "control")} if reason else None
     path = _env_path("AGENTSTACK_CLAUDE_JSON", "~/.claude.json")
-    try:
-        info = os.stat(path)  # the settings reader follows symlinks, so the cache must too
-        mtime_ns, size = info.st_mtime_ns, info.st_size
-    except OSError:
-        mtime_ns, size = 0, 0
-    reason = _cua_definition_reason(path, mtime_ns, size, cwd)
+    reason = _cua_definition_reason(path, _file_target_version(path), cwd, os.path.realpath(cwd))
     return {mode: {"reason": reason} for mode in ("view", "control")} if reason else None
+
+
+def _file_target_version(path):
+    """Version a file read through its path, including a symlink's target."""
+    if not path:
+        return None
+    version = file_version(path)
+    if version is not None and stat.S_ISLNK(version[5]):
+        return version, file_version(path, follow_symlinks=True)
+    return version
+
+
+class _PollFsCache:
+    """Per-poll memo of stat/realpath lookups shared across stopped rows."""
+
+    def __init__(self):
+        self._versions = {}
+        self._targets = {}
+        self._realpaths = {}
+        self._isdirs = {}
+
+    def file_version(self, path, *, follow_symlinks=False):
+        if not path:
+            return None
+        key = (path, follow_symlinks)
+        if key not in self._versions:
+            self._versions[key] = file_version(path, follow_symlinks=follow_symlinks)
+        return self._versions[key]
+
+    def target_version(self, path):
+        if not path:
+            return None
+        if path not in self._targets:
+            version = self.file_version(path)
+            if version is not None and stat.S_ISLNK(version[5]):
+                self._targets[path] = (version, self.file_version(path, follow_symlinks=True))
+            else:
+                self._targets[path] = version
+        return self._targets[path]
+
+    def directory_identity(self, path):
+        version = self.file_version(path)
+        return (version[:2], version[5:]) if version is not None else None
+
+    def realpath(self, path):
+        if path not in self._realpaths:
+            self._realpaths[path] = os.path.realpath(path)
+        return self._realpaths[path]
+
+    def lexists(self, path):
+        return self.file_version(path) is not None
+
+    def isdir(self, path):
+        if path not in self._isdirs:
+            self._isdirs[path] = os.path.isdir(path)
+        return self._isdirs[path]
+
+    def version_reader(self, cached, fresh):
+        """Use the poll memo for the lookup, then re-stat fresh on a miss."""
+        first = True
+
+        def read():
+            nonlocal first
+            if first:
+                first = False
+                return cached()
+            return fresh()
+
+        return read
+
+
+@dataclass(frozen=True)
+class _RetainedDisplayState:
+    native_dir: str | None = None
+    gemini_cwd: str | None = None
+    gemini_binary: str | None = None
+    gemini_python: str | None = None
+    expires_at: float | None = None
+    legacy_claude: bool = False
+    gemini_legacy_workspace: bool = False
+
+
+def _display_private_json(path, label, limit):
+    try:
+        record = json.loads(_read_private_regular(path, label, limit))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _retained_display_state(path, *, fs=None):
+    """Only the paths and deadlines needed to version stopped-row reads."""
+    def read():
+        state = _display_private_json(path, "Retained child state", 65536)
+        plan = state.get("gemini_launch")
+        plan = plan if isinstance(plan, dict) else {}
+        try:
+            expiry = datetime.fromisoformat(state["resume_expires_at"])
+            expiry = expiry.timestamp() if expiry.tzinfo else None
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            expiry = None
+
+        def string(value):
+            if not isinstance(value, str) or "\0" in value:
+                return None
+            try:
+                os.fsencode(value)
+            except UnicodeError:
+                return None
+            return value
+
+        directory = string(state.get("harness_state_dir"))
+        return _RetainedDisplayState(
+            native_dir=os.fspath(Path(directory)) if directory else None,
+            gemini_cwd=string(plan.get("cwd")),
+            gemini_binary=string(plan.get("binary")),
+            gemini_python=string(plan.get("python")),
+            expires_at=expiry,
+            legacy_claude=set(state) == {"agent_name", "project_key", "registration_token"},
+            gemini_legacy_workspace=bool(plan) and plan.get("standalone") is not True
+            and plan.get("worktree") is not False and plan.get("workspace_mcp_hashes") is None,
+        )
+
+    version = (fs.version_reader(lambda: fs.file_version(path), lambda: file_version(path))
+               if fs is not None else lambda: file_version(path))
+    return _ROSTER_HISTORY_FILES.get(("retained-display-state", path), version, read)
+
+
+def _native_display_inputs(directory, *, fs=None):
+    def read():
+        source = _card_private_mapping(Path(directory) / "input.json")
+        applied = _effort_record({"harness_state_dir": directory}, "effort-applied.json")
+        _, applied_ok = _effort_value(applied)
+        applied_at = _effort_timestamp(applied.get("at")) if applied_ok else None
+        decode = _card_private_mapping(Path(directory) / "decode.json", limit=4096)
+        return source.get("cwd"), applied_at, decode.get("at")
+
+    def version(fv):
+        return tuple(fv(os.path.join(directory, name))
+                     for name in ("input.json", "effort-applied.json", "decode.json"))
+
+    reader = (fs.version_reader(lambda: version(fs.file_version), lambda: version(file_version))
+              if fs is not None else lambda: version(file_version))
+    return _ROSTER_HISTORY_FILES.get(("native-display-inputs", directory), reader, read)
+
+
+def _saved_browser_mode(path, *, fs=None):
+    def read():
+        record = _display_private_json(path, "Saved tools", 65536)
+        tools = record.get("tools")
+        mode = tools.get("browser_mode") if isinstance(tools, dict) else None
+        return mode if isinstance(mode, str) else ""
+
+    version = (fs.version_reader(lambda: fs.file_version(path), lambda: file_version(path))
+               if fs is not None else lambda: file_version(path))
+    return _ROSTER_HISTORY_FILES.get(("saved-browser-mode", path), version, read)
+
+
+class _FinishedRosterRow:
+    """Version the files used by display cards and resume preflight.
+
+    Each roster validates provider history and runtime ownership. Cached
+    enrichment takes the current binding verdict as an input.
+    """
+
+    def __init__(self, row, registration, scope, config, physical_children, *, fs=None):
+        self.name = name = row["name"]
+        self.kind = agent_card.HARNESS_KIND.get(row.get("program"))
+        self.children = children = os.path.join(RUNTIME_DIR, "child-agents")
+        self.physical_children = physical_children
+        self.fs = fs
+        self.state = os.path.join(children, f"{name}.json")
+        self.token = os.path.join(RUNTIME_DIR, f"agent_token_{name}")
+        self.tombstone = os.path.join(RUNTIME_DIR, "child-resume-tombstones", f"{registration['agent_id']}.json")
+        self.tools = os.path.join(children, f"{name}.tools.json")
+        self.home = os.path.join(children, f"{name}.codex-home")
+        self.sid = row.get("history_session_id")
+        self.transcript = row.get("transcript_path") if row.get("history_binding") == "bound" else None
+        self.index = os.path.join(SESSION_INDEX_DIR, f"{registration['agent_id']}.json")
+        self.codex_launch = os.path.join(CODEX_LAUNCH_DIR, f"{registration['agent_id']}.json")
+        self.pending = tuple(os.path.join(children, f".{name}.{suffix}.json")
+                             for suffix in ("registration-pending", "legacy-migration"))
+        self.key = (*scope, name, tuple(registration.items()), config,
+                    *(row.get(field) for field in ("category", "surface", "parentless", "standalone",
+                                                   "lifecycle", "ctx_window", "history_binding",
+                                                   "history_binding_reason_code", "history_session_id", "transcript_path")))
+
+    def _claude_launch(self, session_id):
+        return os.path.join(self.children, f"{self.name}.claude-launch.{session_id}.json")
+
+    def _permission_files(self, *, fs=None):
+        fv = fs.file_version if fs is not None else file_version
+        return (fv(self.state), *map(fv, self.pending),
+                fv(self.token), fv(self.tombstone))
+
+    @functools.cached_property
+    def _observed_permission_files(self):
+        return self._permission_files(fs=self.fs)
+
+    def version_reader(self, version, *args):
+        # Card and resume cache lookups start from one observation per row.
+        # A cache miss reads the files again before publishing its result.
+        observed = True
+
+        def read():
+            nonlocal observed
+            if observed:
+                observed = False
+                return version(*args, read_permissions=lambda: self._observed_permission_files, fs=self.fs)
+            return version(*args, read_permissions=self._permission_files, fs=None)
+
+        return read
+
+    def _retained_state(self, version, *, fs=None):
+        return _retained_display_state(self.state, fs=fs) if version is not None else _RetainedDisplayState()
+
+    def _native_version(self, directory, *, card, fs=None):
+        owned = os.path.join(self.physical_children, self.name + ".harness")
+        if not directory or (directory != owned and os.path.dirname(directory) != owned):
+            return ()
+        fv = fs.file_version if fs is not None else file_version
+        ftv = fs.target_version if fs is not None else _file_target_version
+        di = fs.directory_identity if fs is not None else directory_identity
+        cwd, applied, decode = _native_display_inputs(directory, fs=fs)
+        now = time.time()
+        files = ("input.json", "native-session.json")
+        if card:
+            files += ("effort-applied.json", "effort-pending.json", "effort-capability.json", "decode.json")
+        return (directory, di(owned), di(directory),
+                ftv(cwd if isinstance(cwd, str) else None),
+                *(fv(os.path.join(directory, file)) for file in files),
+                card and applied is not None and now - applied < 300,
+                card and decode_rate.is_fresh(decode, now))
+
+    def _gemini_version(self, state, *, fs=None):
+        fv = fs.file_version if fs is not None else file_version
+        ftv = fs.target_version if fs is not None else _file_target_version
+        di = fs.directory_identity if fs is not None else directory_identity
+        rp = fs.realpath if fs is not None else os.path.realpath
+        cwd = state.gemini_cwd
+        workspace = ()
+        if cwd and os.path.isabs(cwd):
+            agents = os.path.join(cwd, ".agents")
+            workspace = (rp(cwd), di(cwd), di(agents),
+                         fv(os.path.join(agents, "hooks.json")),
+                         ftv(os.path.join(agents, "mcp_config.json")))
+        return (workspace, *(ftv(path) for path in (state.gemini_binary, state.gemini_python)))
+
+    def card_is_dynamic(self):
+        # Older workspaces without a saved config hash reconstruct an expected
+        # MCP configuration using the current browser and screen transports.
+        return (self.kind == "antigravity" and bool(self.transcript)
+                and self._retained_state(self._observed_permission_files[0], fs=self.fs).gemini_legacy_workspace)
+
+    def card_version(self, *, read_permissions, fs=None):
+        kind = self.kind
+        if kind is None or (kind != "antigravity" and not self.transcript):
+            return ()
+        fv = fs.file_version if fs is not None else file_version
+        ftv = fs.target_version if fs is not None else _file_target_version
+        di = fs.directory_identity if fs is not None else directory_identity
+        common = read_permissions()
+        state = common[0]
+        if kind == "antigravity":
+            return (*common, fv(self.tools), self._gemini_version(self._retained_state(state, fs=fs), fs=fs))
+        if kind == "claude":
+            files = (self._claude_launch(self.sid), os.path.join(self.children, f"{self.name}.mcp.json"))
+            versions = (ftv(self.index), *map(fv, files))
+        elif kind == "codex":
+            versions = (fv(self.index), di(self.home),
+                        fv(os.path.join(self.home, "config.toml")), fv(self.tools))
+        else:
+            directory = self._retained_state(state, fs=fs).native_dir
+            versions = (fv(self.tools), self._native_version(directory, card=True, fs=fs))
+        return (*common, ftv(self.transcript), *versions)
+
+    def resume_version(self, forecast_path, launch_path, *, read_permissions, fs=None):
+        kind = self.kind
+        fv = fs.file_version if fs is not None else file_version
+        ftv = fs.target_version if fs is not None else _file_target_version
+        rp = fs.realpath if fs is not None else os.path.realpath
+        if kind is None:
+            # Unsupported providers still check for incomplete legacy state.
+            return (fv(self.state),)
+        if kind == "codex" and not self.transcript:
+            return (fv(self.state), ftv(self.codex_launch),
+                    ftv(self.index))
+        permissions = read_permissions()
+        retained = self._retained_state(permissions[0], fs=fs)
+        expiry = retained.expires_at
+        common = (*permissions, fv(os.path.join(self.children, f".{self.name}.resume.lock")),
+                  fv(os.path.join(self.children, f".{self.name}.tools-change.json")),
+                  expiry is not None and time.time() >= expiry)
+        if kind == "claude":
+            return (*common, ftv(forecast_path), fv(launch_path) if launch_path else None,
+                    fv(os.path.join(self.children, f"{self.name}.mcp.json")))
+        if kind == "codex":
+            return (*common, ftv(self.transcript), fv(self.index),
+                    ftv(self.codex_launch), rp(self.home), fv(self.tools))
+        if kind == "antigravity":
+            return (*common, fv(self.tools), self._gemini_version(retained, fs=fs))
+        return (*common, fv(self.tools), self._native_version(retained.native_dir, card=False, fs=fs))
+
+    def forecast_launch(self, path):
+        if path and path.endswith(".jsonl"):
+            sid = os.path.basename(path)[:-6]
+            if re.fullmatch(r"[0-9A-Fa-f-]{8,}", sid):
+                return self._claude_launch(sid)
+        return None
+
+    def forecast_is_dynamic(self, launch_path):
+        le = self.fs.lexists if self.fs is not None else os.path.lexists
+        if self.kind == "claude":
+            # Legacy ownership and post-expiry recovery query current Mail
+            # data. A recorded tools plan may probe the current browser stack.
+            state, _, _, _, tombstone = self._observed_permission_files
+            if tombstone is not None:
+                return True
+            if self._retained_state(state, fs=self.fs).legacy_claude:
+                return True
+            return bool(launch_path and le(launch_path)
+                        and _saved_browser_mode(launch_path, fs=self.fs) in {"temporary", "ego"})
+        if self.kind == "codex":
+            # A Codex tools plan may discover npx or Chrome at preflight time.
+            return bool(le(self.tools) and _saved_browser_mode(self.tools, fs=self.fs) in {"temporary", "personal"})
+        if self.kind == "antigravity":
+            # A changed launch plan can require a fresh relay/browser check.
+            return le(self.tools)
+        return False
+
+
+_PERMISSION_CONTROL_FIELDS = (
+    "computer_use", "browser_use", "harness_kind", "surface", "lifecycle", "mail_status",
+    "running", "category", "permission_managed_launch", "parent_state", "parentless", "standalone",
+    "permission_resume_reason", "permission_resume_supported", "history_binding", "history_session_id",
+    "resume_capability", "computer_use_source", "browser_use_source", "permission_source",
+    "computer_use_reason", "browser_use_reason", "browser_mode", "browser_change_reason",
+)
 
 
 def _stalled_turn_fields(row: dict, now: float) -> dict:
@@ -2919,7 +4038,8 @@ def _stalled_turn_fields(row: dict, now: float) -> dict:
 
 
 @_with_registration_batch
-def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_history: bool = False) -> list[dict]:
+def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_history: bool = False,
+                 rotation_evidence=None) -> list[dict]:
     """Roster rows for the DECK. Live tmux sessions always appear; agents known
     only to ORRERY Mail (gone / retired) appear when their last activity falls
     within `history_days` (None = every agent ever registered)."""
@@ -2934,7 +4054,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
 
     sessions = _display_tmux_state()
     record_timing("tmux")
-    mail_agents, mail_instr = agentmail_state(instruction_names=sessions)
+    try:
+        mail_agents, mail_instr = agentmail_state(instruction_names=sessions)
+    except TypeError:
+        mail_agents, mail_instr = agentmail_state()
     registrations = _batched_registrations()
     record_timing("mail")
     # One `ps` snapshot per refresh (4.5s TTL) shared by every registered
@@ -2943,11 +4066,23 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     codex_apps = _codex_app_runtimes()
     now = int(time.time())
     didx = _deliverables_index()  # {agent: [...]}（60秒キャッシュ）
-    retired_names = _retired_names(_project_key())
+    retired_names = _retired_names(_project_key()) if sessions else set()
     substitutions = _name_substitutions()
     persistent_profiles = _persistent_profiles()
-    classifications = {name: _tmux_row_state(name, session, mail_agents.get(name), process_tree)
-                       for name, session in sessions.items()}
+    running_bridges = _persistent_bridges_for_display(
+        _running_persistent_bridges(persistent_profiles), sessions, process_tree,
+    )
+    classifications = {}
+    for name, session in sessions.items():
+        state = _tmux_row_state(name, session, mail_agents.get(name), process_tree)
+        if name in running_bridges:
+            program = state[0]
+            category = classify(name, session["cmd"], session["title"], True,
+                                program=program, agent_alive=True)
+            state = (program, category, True, None)
+        classifications[name] = state
+    with _TPATH_LOCK:
+        claude_path_generation = _TPATH_GENERATION
     record_timing("inputs")
     screens, environment = _roster_tmux_observations(sessions, classifications)
     record_timing("pane_runtime")
@@ -2982,7 +4117,6 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             reader_fields["reader_phase"] = "compacting"
             if phase[1]:
                 reader_fields["reader_phase_elapsed"] = phase[1]
-        pane_model = _pane_model_for(rt.get("pane_model"), (m or {}).get("program"))
         rows.append(
             {
                 "name": name,
@@ -3005,17 +4139,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "requested_name": substitutions.get(name, ""),
                 "cmd": s["cmd"],
                 "live": live,
-                # pane のステータスバー由来を優先（warm pool claim で DB
-                # の model が実 model と乖離するケースを救う）。
-                "model": _display_model(pane_model) or
-                         (m or {}).get("model", ""),
-                "model_raw": pane_model or (m or {}).get("model_raw", ""),
+                **_agent_model_fields(rt.get("pane_model"), (m or {}).get("model_raw"), program,
+                                      registered_display=(m or {}).get("model")),
                 "program": program,
-                "provider": _provider_of(
-                    pane_model
-                    or (m or {}).get("model_raw")
-                    or (m or {}).get("model")
-                    or (m or {}).get("program")),
                 "ctx_window": (rt.get("ctx_window") if program in harness_runtime.HARNESSES else
                                rt.get("ctx_window") or _ctx_window(
                                    (m or {}).get("model_raw") or (m or {}).get("model"))),
@@ -3040,9 +4166,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             agent_id = m.get("mail_agent_id") if registrations and m else None
             if agent_id is not None:
                 if program in {"claude", "claude-code"} and claude_history_index is None:
-                    claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR)
+                    claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR, roster=True)
                 binding = _instance_pane_binding(rows[-1], s, agent_id, now=time.time(),
-                                                 claude_index=claude_history_index, include_decode=True)
+                                                 claude_index=claude_history_index, include_decode=True,
+                                                 cache_files=True)
             if binding is not None:
                 pane_bindings[name] = binding
             _add_mail_observation(rows[-1], agent_id if binding is not None else None,
@@ -3053,6 +4180,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     # 検索・resume の起点が失われる (2026-05-20 ユーザー報告)。
     pane_rows = {row["name"]: i for i, row in enumerate(rows)}
     unbound_panes = set()
+    history_owners = {}
     if project_key:
         con = None
         try:
@@ -3061,17 +4189,17 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             cur = con.cursor()
             # 既定は過去30日に絞って historical noise を除外（全件出すと deck が
             # 飽和する）。DECK の history セレクタが 7d / 30d / all を選ぶ。
-            retired_flag = (
-                "a.retired_at IS NOT NULL" if _has_retired_at() else "0"
-            )
-            cutoff_sql, cutoff_params = _history_cutoff(history_days)
+            retired_at = "a.retired_at" if _has_retired_at() else "NULL"
+            live_ids = tuple(bridge.agent_id for bridge in running_bridges.values())
+            cutoff_sql, cutoff_params = _history_cutoff(history_days, live_ids=live_ids)
             cur.execute(
                 f"""
                 SELECT a.id, a.name, a.model, a.program, a.task_description, a.last_active_ts,
-                       {retired_flag} AS retired
+                       {retired_at} AS retired_at
                 FROM agents a
                 JOIN projects p ON a.project_id = p.id
                 WHERE p.human_key = ?
+                  AND COALESCE(a.program, '') != 'peer-mail'
                   {cutoff_sql}
                 ORDER BY a.last_active_ts DESC
                 """,
@@ -3083,15 +4211,15 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                     if _INSTANCE_SCOPE is None or rows[pane_row]["mail_agent_id"] == r["id"]:
                         continue
                 la = _iso_to_epoch(r["last_active_ts"])
+                retired = r["retired_at"] is not None
                 row = {
                     "name": r["name"],
                     "project_key": project_key,
-                    "category": "retired" if r["retired"] else "gone",
+                    "category": "retired" if retired else "gone",
                     "running": False, "attached": False, "mail_linked": False,
                     "cmd": "", "live": "",
-                    "model": _display_model(r["model"]), "model_raw": r["model"],
+                    **_agent_model_fields(None, r["model"], r["program"]),
                     "program": r["program"] or "",
-                    "provider": _provider_of(r["model"]),
                     "ctx_window": None if r["program"] in harness_runtime.HARNESSES else _ctx_window(r["model"]),
                     "ctx_used": None, "act_state": None,
                     "work_disp": None, "last_disp": None,
@@ -3100,19 +4228,26 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                     "deliv": len(didx.get(r["name"], [])),
                     "mail_active": la,
                     "last_active": la, "last_active_rel": _rel(la, now),
-                    "created": 0, "retired": bool(r["retired"]),
+                    "created": 0, "retired": retired,
                     "surface": "tmux",
                 }
                 # A Codex App runtime has no tmux pane.  It may still be a
                 # live dashboard agent, but only provider-validated snapshots
                 # are allowed to promote it from gone/retired.
-                runtime = None if r["retired"] else codex_apps.get(r["name"])
+                runtime = None if retired else codex_apps.get(r["name"])
                 if _INSTANCE_SCOPE is not None and runtime and not _instance_app_matches(runtime, r["id"], project_key):
                     runtime = None
                 if runtime:
                     _apply_codex_app_runtime(row, runtime)
                 if _INSTANCE_SCOPE is not None:
                     _add_mail_observation(row, r["id"], observed=runtime is not None)
+                bridge = running_bridges.get(r["name"])
+                if not row["running"] and bridge is not None and bridge.agent_id == r["id"]:
+                    row.update(category="agent", running=True)
+                    if pane_row is None:
+                        row["terminal"] = False
+                if row["category"] in {"retired", "gone"} and pane_row is None and r["name"] not in codex_apps:
+                    history_owners[id(row)] = (r["id"], r["retired_at"])
                 if pane_row is None:
                     rows.append(row)
                 else:
@@ -3126,11 +4261,23 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         finally:
             if con is not None:
                 con.close()
+        cutoff = None if history_days is None else now - history_days * 86400
+        for name, last_active in _unregistered_legacy_children(project_key, {r["name"] for r in rows}, cutoff=cutoff):
+            row = dict(name=name, project_key=project_key, category="gone", running=False,
+                       attached=False, mail_linked=False, retired=False, surface="tmux",
+                       program="", provider="", model="", model_raw="", task="", cmd="", live="",
+                       instruction=None, created=0,
+                       last_active=last_active, last_active_rel=_rel(last_active, now),
+                       deliv=0, display_only=True, resume_capability="legacy_state_incomplete")
+            if _INSTANCE_SCOPE is not None:
+                _add_mail_observation(row, None, observed=False)
+            rows.append(row)
     record_timing("mail_history")
 
     action_launches = {
         row["name"]: fields for row in rows
         if row["category"] in {"agent", "finished"} and row["name"] in sessions
+        and row["name"] not in unbound_panes
         if (fields := _action_launch_fields(sessions[row["name"]], row["program"], process_tree)) is not None
     }
     births = _action_process_births({pid for fields in action_launches.values() for pid in fields[3:5]})
@@ -3148,39 +4295,199 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     annotations = _annotations()
     observed_now = time.time()
     codex_catalog = ()
-    if any(rt.get("codex_card_model") and not codex_models.is_model_id(rt["codex_card_model"])
-           for rt in runtime_by_name.values()):
+    if any(row.get("program") in _CODEX_PROGRAMS
+           and (model := runtime_by_name.get(row["name"], {}).get("codex_card_model"))
+           and not codex_models.is_model_id(model) for row in rows):
         codex_catalog = (*codex_models.DEFAULT_MODELS, *codex_models.discover_models())
-    permission_browser_modes = None
-    permission_browser_unavailable = {}
-    permission_browser_personal = {}
+    card_fields = (_agent_card_fields if rotation_evidence is None
+                   else functools.partial(_agent_card_fields, rotation_evidence=rotation_evidence))
+    physical_db = os.path.realpath(DB_PATH) if DB_PATH else None
+    physical_children = os.path.join(os.path.realpath(RUNTIME_DIR), "child-agents")
+    poll_fs = _PollFsCache()
+    cache_scope = (DB_PATH, physical_db, poll_fs.directory_identity(physical_db) if physical_db else None, project_key,
+                   getattr(_INSTANCE_SCOPE, "mail_instance_id", None),
+                   getattr(_INSTANCE_SCOPE, "internal_keys", None),
+                   RUNTIME_DIR, SESSION_INDEX_DIR, CODEX_LAUNCH_DIR, CLAUDE_PROJECTS, FRESH_MODE, GLOBAL_MODE)
+    browser_catalog_loaded = False
+
+    @functools.cache
+    def browser_catalog():
+        try:
+            return _permission_browser_catalog()
+        except (OSError, RuntimeError, ValueError):
+            return {}, {}, {}
+
+    @functools.cache
+    def browser_controls(browser_kind, configured):
+        catalog = browser_catalog() if configured else (None, {}, {})
+        options, unavailable = _browser_control_options(browser_kind, *catalog)
+        return options, unavailable, json.dumps(unavailable, sort_keys=True)
+
+    @functools.cache
+    def saved_card_config():
+        helpers = tuple((directory, tuple(file_version(os.path.join(directory, script), follow_symlinks=True)
+                                           for script in ("claude_chrome_policy.py", "child_tools.py", "child_resume.py",
+                                                          "gemini_interactive.py", "native_connections.py")))
+                        for directory in (HOOKS_DIR, os.path.join(os.path.dirname(HERE), "hooks")))
+        descriptors = tuple(os.path.join(install, "connections", "local.json") for install in
+                            (os.environ.get("AGENTSTACK_HOME") or os.path.expanduser("~/.agentstack"),
+                             str(Path(HOOKS_DIR).parent)))
+        resume_helper = _child_resume_helper_path()
+        manifest = os.environ.get("AGENTSTACK_MANAGED_SPAWN_CONFIG")
+        return (helpers, resume_helper, file_version(resume_helper, follow_symlinks=True),
+                _file_target_version(os.path.join(os.path.dirname(resume_helper), "native_connections.py"))
+                if resume_helper else None,
+                directory_identity(os.path.join(RUNTIME_DIR, "child-agents")),
+                tuple((path, file_version(path)) for path in descriptors),
+                _env_text("AGENTSTACK_PERMISSION_RESIDENT_AGENTS"),
+                any(key.startswith("CUA_DRIVER_") for key in os.environ), codex_catalog,
+                manifest, _file_target_version(manifest), sys.platform)
+
+    @functools.cache
+    def cua_settings():
+        return _claude_settings()
+
+    @functools.lru_cache(maxsize=128)
+    def cua_reason(cwd):
+        try:
+            _child_tools_module()._copyable_definition("cua-driver", cua_settings(), cwd)
+        except Exception:
+            return _CUA_MISSING_REASON
+        return None
+
+    @functools.lru_cache(maxsize=1024)
+    def computer_controls(kind, source, cwd):
+        unavailable = _computer_use_unavailable(
+            {"harness_kind": kind, "computer_use_source": source, "cwd": cwd}, definition_reason=cua_reason)
+        return unavailable, json.dumps(unavailable, sort_keys=True) if unavailable else None
+
+    @functools.cache
+    def terminal_adapter():
+        return _terminal_adapter()
+
+    @functools.cache
+    def claude_catalog_key():
+        return _claude_transcript_catalog_key(refresh=True)
+
+    claude_candidate_versions = functools.cache(_claude_transcript_file_versions)
+
+    @functools.cache
+    def claude_search_windows(activity):
+        return claude_candidate_versions().search_windows(activity)
+
+    @functools.cache
+    def claude_negative_names():
+        return {row["name"] for row in rows if id(row) in history_owners
+                and isinstance(resolution := _TPATH_CACHE.get(row["name"]), _ClaudeTranscriptResolution)
+                and resolution.path is None}
+
+    @functools.cache
+    def claude_transcript_scores(path, version):
+        return _claude_transcript_scores(path, version, claude_negative_names())
+
+    def clear_claude_poll_caches():
+        claude_search_windows.cache_clear()
+        claude_candidate_versions.cache_clear()
+        claude_transcript_scores.cache_clear()
+        claude_negative_names.cache_clear()
+
+    @functools.cache
+    def register_parameters():
+        return _mcp_tool_parameters("register_agent", refresh=True)
+
+    @functools.cache
+    def resume_config(kind):
+        opens = _resume_opens_terminal()
+        common = (opens, terminal_adapter() if opens else None,
+                  os.environ.get("AGENTSTACK_TOOLS_CHANGE_GENERATION", ""))
+        if kind in harness_runtime.HARNESSES:
+            return (*common, SPAWN_SCRIPT, _file_target_version(SPAWN_SCRIPT))
+        if kind == "claude":
+            runner = _claude_resume_proxy_runner()
+            settings = _env_path("AGENTSTACK_CLAUDE_JSON", "~/.claude.json")
+            return (*common, ABS_CLAUDE, os.path.exists(ABS_CLAUDE), runner,
+                    _file_target_version(runner), os.access(runner, os.X_OK),
+                    _file_target_version(os.path.join(HOOKS_DIR, "cleanup-child-agent.sh")),
+                    settings, _file_target_version(settings))
+        if kind == "codex":
+            install = os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE)
+            source = os.path.expanduser(os.environ.get("CODEX_HOME", "").strip() or "~/.codex")
+            runner = os.path.expanduser(os.environ.get("AGENTSTACK_MCP_PROXY", "").strip() or os.path.join(
+                install, "integrations", "codex_app", "plugin", "scripts", "run-mcp.sh"))
+            overlay = os.environ.get("AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY", "").strip()
+            bootstrap = os.path.join(install, "bin", "agentstack-codex-bootstrap")
+            return (*common, source, os.path.realpath(source), os.path.isdir(source), runner,
+                    _file_target_version(runner), os.access(runner, os.X_OK),
+                    _file_target_version(os.path.join(source, "config.toml")), overlay,
+                    _file_target_version(overlay), bootstrap, os.path.isfile(bootstrap), shutil.which("codex"))
+        if kind == "antigravity":
+            return (*common, _is_wsl(),
+                    _file_target_version(os.path.expanduser("~/.gemini/config/mcp_config.json")))
+        return common
+
     record_timing("inputs")
     def enrich(row, *, deferred=False):
-        nonlocal claude_history_index, permission_browser_modes
-        nonlocal permission_browser_unavailable, permission_browser_personal
+        nonlocal claude_history_index, browser_catalog_loaded
+        owner = history_owners.get(id(row))
+        if deferred:
+            row = dict(row)
         name = row["name"]
+        program = row.get("program")
         session = sessions.get(name) if name not in unbound_panes else None
         if session is not None and name in environment:
             session = {**session, "_display_environment": environment[name]}
         row['annot'] = annotations.get(name)
-        row.update(harness_runtime.metadata(RUNTIME_DIR, row["name"], row.get("program")))
-        profile = persistent_profiles.get(row["name"])
-        row.update(
-            profile_provider=(profile or {}).get("profile_provider", ""),
-            parentless=(profile or {}).get("parentless"),
-            lifecycle=(profile or {}).get("lifecycle", "unknown"),
-            interaction=(profile or {}).get("interaction", "unknown"),
+        def harness_metadata():
+            return harness_runtime.metadata(RUNTIME_DIR, name, program)
+
+        if owner and program in harness_runtime.HARNESSES and _valid(name):
+            path = os.path.join(RUNTIME_DIR, "child-agents", name + ".json")
+            row.update(_FINISHED_HARNESS_METADATA.get(
+                (*cache_scope, name, owner, program),
+                poll_fs.version_reader(lambda: poll_fs.file_version(path), lambda: file_version(path)),
+                harness_metadata))
+        else:
+            row.update(harness_metadata())
+        profile = _persistent_profile_display(
+            persistent_profiles.get(name, []),
+            bridge_running=row.get("terminal") is False or (name in sessions and name in running_bridges),
         )
-        if row.get("program") in {"claude", "claude-code"} and claude_history_index is None:
-            claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR)
+        row.update(
+            profile_provider=profile.get("profile_provider", ""),
+            parentless=profile.get("parentless"),
+            lifecycle=profile.get("lifecycle", "unknown"),
+            interaction=profile.get("interaction", "unknown"),
+        )
+        if program in {"claude", "claude-code"} and claude_history_index is None:
+            claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR, roster=True)
         if not deferred:
             record_timing("cards")
         live_tmux = row["running"] and row["surface"] == "tmux"
         binding = pane_bindings.get(name)
+        registration = None
+        if registrations is not None and project_key and row.get("project_key") in (None, project_key):
+            registered = registrations.by_project.get((project_key, name))
+            if registered is not None and registered["program"] == program:
+                candidate = {"agent_id": registered["id"], "project_key": project_key,
+                             "program": registered["program"], "model": registered["model"]}
+                if row.get("project_key") == project_key:
+                    registration = candidate
+                elif (_INSTANCE_SCOPE is None and live_tmux and session and program in _CODEX_PROGRAMS
+                      and _codex_pane_launch_matches(name, session, candidate)):
+                    # Establish ownership with a private receipt for the observed
+                    # pane launch before granting the card access to its rollout.
+                    binding = _codex_history_binding(name, now=observed_now,
+                                                     pane_launch_id=session["codex_launch_id"], cache_files=True)
+                    if binding["history_binding"] == "bound":
+                        row["project_key"] = project_key
+                        registration = candidate
         if binding is None:
             binding = _history_binding_fields(row, now=observed_now, claude_index=claude_history_index,
-                                              session_state=session, reuse_stopped=not deferred,
-                                              include_activity=live_tmux, include_decode=live_tmux)
+                                              session_state=session, reuse_stopped=not deferred and owner is None,
+                                              versioned_stopped=bool(owner and registration and not deferred),
+                                              registration=registration, fs=poll_fs,
+                                              include_activity=live_tmux, include_decode=live_tmux,
+                                              cache_files=True)
         if live_tmux:
             transcript_at = _transcript_active_at(row["program"], binding, observed_now)
             if transcript_at > row["last_active"]:
@@ -3192,31 +4499,95 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         row.update(_decode_card(sample, running=row["running"]))
         if not deferred:
             record_timing("transcripts")
-        registration = None
-        if registrations is not None and project_key and row.get("project_key") == project_key:
-            registered = registrations.by_project.get((project_key, name))
-            if registered is not None and registered["program"] == row.get("program"):
-                registration = {"agent_id": registered["id"], "project_key": project_key,
-                                "program": registered["program"], "model": registered["model"]}
         screen_launch = screen_launches.get(name) if name not in unbound_panes else None
-        row.update(_agent_card_fields(row, session or {}, runtime_by_name.get(name, {}),
-                                      registration, codex_catalog, screen_launch=screen_launch,
-                                      process_tree=process_tree))
+        def read_card(**options):
+            return card_fields(row, session or {}, runtime_by_name.get(name, {}), registration, codex_catalog,
+                               screen_launch=screen_launch, process_tree=process_tree, **options)
+
+        kind = agent_card.HARNESS_KIND.get(program)
+        transcript = row.get("transcript_path")
+        stopped = None
+        if (owner and registration and owner[0] == registration["agent_id"] and _valid(name)
+                and row["running"] is False and session is None and name not in codex_apps):
+            stopped = _FinishedRosterRow(row, registration, (*cache_scope, owner), saved_card_config(),
+                                         physical_children, fs=poll_fs)
+        bound = row.get("history_binding") == "bound" and isinstance(transcript, str)
+        if stopped is not None and kind in {"claude", "codex"} and bound:
+            row.update(_FINISHED_CARDS.get(stopped.key, stopped.version_reader(stopped.card_version),
+                                           lambda: read_card(include_decode=False, include_codex_cwd=False)))
+            if kind == "codex":
+                codex_meta = (_roster_codex_meta(transcript, fs=poll_fs) if transcript.endswith(".jsonl")
+                              else _codex_meta(transcript))
+                row["cwd"] = agent_card.absolute_cwd(codex_meta[1])
+            row.update(_decode_card(_decode_for(kind, transcript, row.get("history_session_id"), fs=poll_fs),
+                                    running=False))
+        elif stopped is not None and not stopped.card_is_dynamic():
+            row.update(_FINISHED_CARDS.get(stopped.key, stopped.version_reader(stopped.card_version), read_card))
+        else:
+            row.update(read_card())
         row.update(_stalled_turn_fields(row, observed_now))
         row.setdefault("permission_resume_supported", False)
         row.setdefault("permission_resume_reason", _PERMISSION_UNSUPPORTED)
         # A deferred answer may overlap a state change. Do not publish its
         # historical verdict into the short-lived shared capability cache.
-        if deferred:
-            row["resume_capability"] = _resume_capability(
-                name, row.get("program") or "", category=row.get("category") or "",
-                verify_transcript=False,
+        read_conversation_reason = None
+        if owner is not None and program in {"claude", "claude-code"}:
+            read_conversation_reason = functools.cache(functools.partial(
+                _claude_conversation_reason, read_register_parameters=register_parameters))
+        category = row.get("category") or ""
+        claude_resolution = None
+        if kind == "claude" and bound and category in _RESUME_CATEGORIES:
+            # The scoped self receipt already proved this path. Preserve its
+            # ownership against legacy searches and reuse it in the forecast.
+            _remember_exact_claude_transcript(name, transcript, claude_path_generation)
+            claude_resolution = (True, transcript, None)
+        forecast = None
+        if deferred or owner is not None or claude_resolution is not None:
+            forecast = dict(
+                terminal_adapter=terminal_adapter,
+                read_conversation_reason=read_conversation_reason,
+                read_claude_path=lambda name: claude_resolution or _cached_claude_transcript_path(
+                    name, catalog_key=claude_catalog_key(), cache_files=True),
+                read_transcript_cwd=_finished_claude_cwd,
             )
+
+        def resume_fields():
+            capability = _resume_capability_for_row(name, program or "", category=category, fresh_inputs=forecast)
+            return {"resume_capability": capability, **_claude_row_mail_fields(
+                {**row, "resume_capability": capability}, category=category, session_state=session or {},
+                read_conversation_reason=read_conversation_reason)}
+
+        forecast_path = launch_path = None
+        resume_inputs = resume_config(kind) if stopped is not None else ()
+        if stopped is not None and kind == "claude" and resume_inputs[:2] != (True, "none"):
+            resolution = claude_resolution or _cached_claude_transcript_path(
+                name, catalog_key=claude_catalog_key(), cache_files=True,
+                read_candidates=claude_candidate_versions, read_windows=claude_search_windows,
+                read_scores=claude_transcript_scores)
+            forecast_path = resolution[1]
+            launch_path = stopped.forecast_launch(forecast_path)
+            forecast["read_claude_path"] = lambda _name: resolution
+            # A cwd can disappear without changing its conversation file.
+            cwd = _finished_claude_cwd(forecast_path, fs=poll_fs) if forecast_path else None
+            forecast["read_transcript_cwd"] = lambda _path: cwd
+            resume_inputs += (resolution[0], forecast_path, cwd)
+            if launch_path and cwd:
+                resume_inputs += (poll_fs.realpath(cwd),)
+        elif stopped is not None and kind == "codex":
+            forecast["codex_history"] = binding
+            if bound:
+                forecast["codex_meta"] = codex_meta
+                resume_inputs += (codex_meta,)
+        elif stopped is not None and kind == "antigravity" and not (FRESH_MODE or GLOBAL_MODE):
+            forecast["read_antigravity_sid"] = lambda: row.get("history_session_id") if bound else None
+        if (stopped is not None and (kind is not None or program == "selftest")
+                and not stopped.forecast_is_dynamic(launch_path)
+                and not (kind == "antigravity" and (FRESH_MODE or GLOBAL_MODE))):
+            row.update(_FINISHED_RESUME.get((*stopped.key, resume_inputs),
+                                            stopped.version_reader(stopped.resume_version, forecast_path, launch_path),
+                                            resume_fields))
         else:
-            row["resume_capability"] = _resume_capability_for_row(
-                name, row.get("program") or "", category=row.get("category") or "",
-            )
-        row.update(_claude_row_mail_fields(row, category=row.get("category") or "", session_state=session or {}))
+            row.update(resume_fields())
         if row.get("mail_status") == "unavailable":
             row.update(permission_resume_supported=False,
                        permission_resume_reason="Conversation-only resume has no saved permissions")
@@ -3224,20 +4595,24 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "ready", "verification_required", "not_required"}:
             row.update(permission_resume_supported=False,
                        permission_resume_reason=_resume_unavailable(row["resume_capability"])["error"])
-        if row["permission_resume_supported"] and permission_browser_modes is None:
-            try:
-                (permission_browser_modes, permission_browser_unavailable,
-                 permission_browser_personal) = _permission_browser_catalog()
-            except (OSError, RuntimeError, ValueError):
-                permission_browser_modes = {}
         browser_kind = "claude-code" if row.get("harness_kind") == "claude" else row.get("harness_kind")
-        browser_options, browser_unavailable = _browser_control_options(
-            browser_kind, permission_browser_modes, permission_browser_unavailable,
-            permission_browser_personal)
-        controls = agent_card.permission_controls(
-            row, browser_options, browser_unavailable=browser_unavailable,
-            computer_unavailable=_computer_use_unavailable(row))
-        if controls is not None:
+        browser_catalog_loaded |= bool(row["permission_resume_supported"])
+        browser_options, browser_unavailable, browser_version = browser_controls(browser_kind, browser_catalog_loaded)
+        cwd = row.get("cwd")
+        computer_unavailable, computer_version = computer_controls(
+            row.get("harness_kind"), row.get("computer_use_source"), cwd if isinstance(cwd, str) else None)
+
+        def read_controls():
+            return agent_card.permission_controls(row, browser_options, browser_unavailable=browser_unavailable,
+                                                  computer_unavailable=computer_unavailable) or {}
+
+        if stopped is not None:
+            inputs = (tuple(row.get(field) for field in _PERMISSION_CONTROL_FIELDS), browser_options,
+                      browser_version, computer_version)
+            controls = _FINISHED_PERMISSION_CONTROLS.get(stopped.key, lambda: inputs, read_controls)
+        else:
+            controls = read_controls()
+        if controls:
             row["permission_controls"] = controls
             if all(control["can_change"] for control in controls.values()):
                 row["permission_batch"] = True
@@ -3245,6 +4620,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 reasons = dict.fromkeys(control["change_reason"] for control in controls.values() if control["change_reason"])
                 row.update(permission_resume_supported=False,
                            permission_resume_reason=" · ".join(reasons) or _PERMISSION_UNSUPPORTED)
+        return row
+
     def observe(row):
         signature = (
             row.get("act_state"),
@@ -3254,19 +4631,33 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         row["observed_active"] = _observe_activity(row["name"], signature, observed_now)
 
     deferred_ids = set()
+    rotation_gone = []
     for row in rows:
+        if row.get("display_only"):
+            observe(row)
+            continue
         # A historical row with no current runtime cannot become live through
         # card enrichment. Preserve its category/name for the retired list.
-        if (defer_history and _INSTANCE_SCOPE is None and not GLOBAL_MODE and not FRESH_MODE
+        if (defer_history and not GLOBAL_MODE and not FRESH_MODE
                 and registrations is not None
                 and row["category"] in {"gone", "retired"} and not row["running"]
                 and row["name"] not in sessions and row["name"] not in codex_apps):
             deferred_ids.add(id(row))
+            if rotation_evidence is not None and row["category"] == "gone":
+                rotation_gone.append(row)
         else:
             enrich(row)
         observe(row)
         record_timing("cards")
     _prune_observed({row["name"] for row in rows})
+    if rotation_evidence is not None:
+        # Only a non-retired child can disqualify a rotation candidate, and
+        # its parent may only be known after reading the saved launch.
+        if rotation_evidence.pending:
+            for row in rotation_gone:
+                enrich(row)
+                deferred_ids.remove(id(row))
+        rotation_evidence.attach(rows)
 
     order = {
         "agent": 0,
@@ -3287,10 +4678,13 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     )
     record_timing("rows")
     elapsed = phase_start - started
-    if elapsed > 2:
+    if elapsed > 2 or logging.getLogger().isEnabledFor(logging.DEBUG):
         top = sorted(timings.items(), key=lambda item: item[1], reverse=True)[:4]
-        logging.warning("Slow /api/agents refresh total_ms=%.0f %s", elapsed * 1000,
-                        " ".join(f"{name}_ms={duration * 1000:.0f}" for name, duration in top))
+        log = logging.warning if elapsed > 2 else logging.debug
+        log(("Slow " if elapsed > 2 else "") + "/api/agents refresh total_ms=%.0f %s", elapsed * 1000,
+            " ".join(f"{name}_ms={duration * 1000:.0f}" for name, duration in top))
+    # Deferred enrichment starts with its own current inventory and scores.
+    clear_claude_poll_caches()
     if deferred_ids:
         def complete():
             # Build new rows rather than mutate a payload a live request is
@@ -3299,12 +4693,14 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             completed = []
             # Bind history using the same registrations as the original rows,
             # even if a name has since been registered to a different owner.
-            with _registration_batch(snapshot=registrations):
-                for row in rows:
-                    if id(row) in deferred_ids:
-                        row = dict(row)
-                        enrich(row, deferred=True)
-                    completed.append(row)
+            try:
+                with _registration_batch(snapshot=registrations):
+                    for row in rows:
+                        if id(row) in deferred_ids:
+                            row = enrich(row, deferred=True)
+                        completed.append(row)
+            finally:
+                clear_claude_poll_caches()
             return completed
 
         return _DeferredAgentRows(rows, complete)
@@ -3328,15 +4724,17 @@ def _rel(epoch: int, now: int) -> str:
 # Graph (親子 + ORRERY Mail 通信網)
 # --------------------------------------------------------------------------- #
 _CODEX_APP_PROVIDER = CodexAppRuntimeProvider()
-_CAPP_CACHE: dict = {"ts": 0.0, "map": {}}
+_CAPP_CACHE: dict = {"version": None, "map": {}}
 _CAPP_RUN_STATES = frozenset(("registering", "working", "waiting", "blocked"))
 
 
 def _codex_app_runtimes() -> dict[str, dict]:
     """Return provider-validated Codex App records keyed by agent name."""
-    now = time.time()
-    if now - _CAPP_CACHE["ts"] < 4.5:
-        return _CAPP_CACHE["map"]
+    path = _CODEX_APP_PROVIDER.snapshot_path
+    version = file_version(path, follow_symlinks=True)
+    cached = _CAPP_CACHE.copy()
+    if version is not None and (path, version) == cached["version"]:
+        return cached["map"]
     records: dict[str, dict] = {}
     for snapshot in _CODEX_APP_PROVIDER.list_runtimes():
         rec = dict(snapshot.metadata)
@@ -3347,7 +4745,8 @@ def _codex_app_runtimes() -> dict[str, dict]:
         if previous and (previous.get("last_seen_at") or "") > (rec.get("last_seen_at") or ""):
             continue
         records[name] = rec
-    _CAPP_CACHE.update(ts=now, map=records)
+    if version is not None and version == file_version(path, follow_symlinks=True):
+        _CAPP_CACHE.update(version=(path, version), map=records)
     return records
 
 
@@ -3383,25 +4782,15 @@ def _open_codex_app(name: str) -> dict:
     return {"ok": False, "error": "unknown Codex App runtime"}
 
 
-_GRAPH_CACHE: dict = {"ts": 0, "data": None, "mail": None}
+_GRAPH_CACHE: dict = {}
 _GRAPH_BUILD_LOCK = threading.Lock()
-_GRAPH_STATE_LOCK = threading.Lock()
-_GRAPH_CACHE_EPOCH = 0
-
-
-def _invalidate_raw_graph() -> None:
-    global _GRAPH_CACHE_EPOCH
-    with _GRAPH_STATE_LOCK:
-        _GRAPH_CACHE_EPOCH += 1
-        _GRAPH_CACHE.update(ts=0, data=None, mail=None, compact=False, lineage_only=False)
-
 
 
 class _GraphMailScopeUnavailable(sqlite3.OperationalError):
     """No verified Mail snapshot is available for the instance graph."""
 
 
-def _raw_graph(*, compact: bool = False, lineage_only: bool = False) -> dict:
+def _raw_graph(*, lineage_only: bool = False, compact: bool = False) -> dict:
     """graph_data.build_graph() を遅延 import + 8 秒キャッシュ。
 
     build_graph の集計をポーリングのたびに繰り返さないようにする。ただし
@@ -3412,57 +4801,84 @@ def _raw_graph(*, compact: bool = False, lineage_only: bool = False) -> dict:
     Mail の印（graph_data.mail_mark）は build の前に読み、その build の結果に
     結びつける。build の途中に着いた message は、次の要求で作り直す。作り直しは
     lock の中で1本だけ走らせ、待っていた要求はその結果を使う。"""
+    cache = _GRAPH_CACHE
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     import graph_data  # noqa: PLC0415  (lazy: 壊れても全体は落とさない)
 
     if _INSTANCE_SCOPE is not None:
+        signature = _mail_db_signature()
         try:
             con = _db()
         except sqlite3.Error as exc:
             raise _GraphMailScopeUnavailable(str(exc)) from exc
         with con:
-            return _cached_raw_graph(graph_data, con, compact=compact, lineage_only=lineage_only)
-    return _cached_raw_graph(graph_data, compact=compact, lineage_only=lineage_only)
+            return _cached_raw_graph(graph_data, con, lineage_only=lineage_only, compact=compact,
+                                     connection_signature=signature, cache=cache)
+    return _cached_raw_graph(graph_data, lineage_only=lineage_only, compact=compact, cache=cache)
 
 
-def _cached_raw_graph(graph_data, con=None, *, compact: bool = False, lineage_only: bool = False) -> dict:
-    compact = compact or lineage_only
+def _cached_raw_graph(graph_data, con=None, *, lineage_only: bool = False, compact: bool = False,
+                      connection_signature=None, cache=None) -> dict:
+    compact = compact and not lineage_only
+    detail = {"compact": True} if compact else {}
+    cache = _GRAPH_CACHE if cache is None else cache
     read_args = {"connection": con} if con is not None else {}
+    path = DB_PATH if con is not None else getattr(graph_data, "DB_PATH", DB_PATH)
+    scope = (("instance", path, _INSTANCE_SCOPE.mail_instance_id, con.mail_project_id)
+             if con is not None else ("project", path, getattr(graph_data, "PROJECT_HUMAN_KEY", "")))
 
-    def mail_mark():
-        mark = graph_data.mail_mark(**read_args)
-        if con is not None:
-            return (_INSTANCE_SCOPE.mail_instance_id, con.mail_project_id, mark)
-        return mark
+    def recent(entry):
+        return entry is not None and entry["scope"] == scope and time.time() - entry["ts"] < 8
 
-    def fresh(mark):
-        return (_GRAPH_CACHE["data"] is not None
-                and (compact or not _GRAPH_CACHE.get("compact", False))
-                and (lineage_only or not _GRAPH_CACHE.get("lineage_only", False))
-                and time.time() - _GRAPH_CACHE["ts"] < 8
-                and (mark is None or mark == _GRAPH_CACHE["mail"]))
+    def reusable(entry, mark):
+        # lineage < compact (endpoint pairs) < full: a richer entry serves a leaner request.
+        return (recent(entry) and (lineage_only or not entry["lineage_only"])
+                and (lineage_only or compact or not entry["compact"])
+                and (mark is None or mark == entry["mail"]))
 
-    mark = mail_mark()
-    with _GRAPH_STATE_LOCK:
-        if fresh(mark):
-            return _GRAPH_CACHE["data"]
+    def signature():
+        value = _mail_db_signature(path)
+        # An instance read transaction was opened after this original mark.
+        return value if con is None or value == connection_signature else None
+
+    mark = graph_data.mail_mark(**read_args)
+    entry = cache.get("entry")
+    if reusable(entry, mark):
+        return entry["data"]
     with _GRAPH_BUILD_LOCK:
-        mark = mail_mark()
-        with _GRAPH_STATE_LOCK:
-            if fresh(mark):
-                return _GRAPH_CACHE["data"]
-            epoch = _GRAPH_CACHE_EPOCH
-            now = time.time()
+        # A POST replaces the holder. An in-flight build can publish only
+        # to the holder it captured before opening the snapshot, but a waiter
+        # that queued before the POST must build against the current holder.
+        cache = _GRAPH_CACHE
+        mark = graph_data.mail_mark(**read_args)
+        entry = cache.get("entry")
+        if reusable(entry, mark):
+            return entry["data"]
+
+        now = time.time()
+        revision = signature() if lineage_only else None
         if lineage_only:
-            read_args["lineage_only"] = True
-        elif compact:
-            read_args["compact"] = True
-        data = graph_data.build_graph(**read_args)
-        with _GRAPH_STATE_LOCK:
-            if epoch == _GRAPH_CACHE_EPOCH:
-                _GRAPH_CACHE.update(ts=now, data=data, mail=mark, compact=compact,
-                                    lineage_only=lineage_only)
+            data = graph_data.build_graph(lineage_only=True, **read_args)
+            if revision is not None and signature() != revision:
+                revision = None
+        elif (mark is not None and recent(entry) and entry["lineage_only"]
+              and entry["mail"] == mark and entry["revision"] is not None
+              and entry["revision"] == signature()):
+            data = graph_data.build_graph(lineage=entry["data"], **detail, **read_args)
+            if signature() != entry["revision"]:
+                data = graph_data.build_graph(**detail, **read_args)
+        else:
+            data = graph_data.build_graph(**detail, **read_args)
+
+        # An unavailable full read must not erase a recent usable lineage.
+        unavailable = data.get("error") or (mark is None and not data.get("nodes"))
+        if con is not None and not data.get("error"):
+            data["mail_instance_id"] = getattr(con, "mail_instance_id", None) or _INSTANCE_SCOPE.mail_instance_id
+        if unavailable and recent(entry):
+            return data
+        cache["entry"] = dict(ts=now, scope=scope, mail=mark, lineage_only=lineage_only, compact=compact,
+                              data=data, revision=revision if not unavailable else None)
         return data
 
 
@@ -3485,6 +4901,12 @@ def mobile_mail_payload(window: str) -> tuple[int, dict]:
             project_id = graph_data._resolve_project_id(con)
             with graph_data.mobile_mail_read(con):
                 payload = graph_data.mobile_mail_metadata(con, project_id, window)
+            if _INSTANCE_SCOPE is not None:
+                payload = {
+                    **payload,
+                    "scope_mode": "instance",
+                    "mail_instance_id": getattr(con, "mail_instance_id", None) or _INSTANCE_SCOPE.mail_instance_id,
+                }
         return 200, payload
     except (OSError, sqlite3.Error, LookupError):
         return 503, {'status': 'unavailable', 'error': 'mail_unavailable'}
@@ -3493,25 +4915,36 @@ def mobile_mail_payload(window: str) -> tuple[int, dict]:
 def mobile_mail_content_payload(route,query):
     """Finite loopback reader API. No generic SQL, body export or ACK actions."""
     if GLOBAL_MODE:return 501,{'error':'mobile_global_unsupported'}
-    from mobile_projection import WINDOWS,EVENT_KEY,NAME
+    if HERE not in sys.path:sys.path.insert(0,HERE)
+    from mobile_projection import WINDOWS,EVENT_KEY,endpoint
     window=query.get('window',['day'])[0]
-    allowed={'window','event','mode'} if route=='message' else {'cursor'} if route=='cache' else {'window','cursor','a','b','direction'}
+    allowed={'window','event','mode','peer'} if route=='message' else {'cursor'} if route=='cache' else {'window','cursor','a','b','direction','shadow'}
     if set(query)-allowed or any(len(v)!=1 for v in query.values()) or window not in WINDOWS:return 400,{'error':'invalid_mail_query'}
     cursor=query.get('cursor',[None])[0];pair=None;direction=query.get('direction',['both'])[0]
+    shadow=query.get('peer',[None])[0] if route=='message' else None
+    include_shadow=route=='page' and query.get('shadow',[None])[0]=='1'
+    if route=='page' and 'shadow' in query and not include_shadow:return 400,{'error':'invalid_mail_query'}
     if cursor is not None and not EVENT_KEY.fullmatch(cursor):return 400,{'error':'invalid_cursor'}
     if route=='message':
         if not EVENT_KEY.fullmatch(query.get('event',[''])[0]) or query.get('mode',['content'])[0] not in {'content','revision','subject'}:return 400,{'error':'invalid_event'}
+        if shadow is not None and (endpoint(shadow,shadow=True)!=shadow or '@' not in shadow):return 400,{'error':'invalid_event'}
     if route=='page' and set(query)&{'a','b','direction'}:
         pair=(query.get('a',[''])[0],query.get('b',[''])[0])
-        if not {'a','b','direction'}<=set(query) or not all(NAME.fullmatch(n) for n in pair) or direction not in {'both','forward','reverse'}:return 400,{'error':'invalid_pair'}
+        if not {'a','b','direction'}<=set(query) or not all(endpoint(n,shadow=True) for n in pair) or direction not in {'both','forward','reverse'}:return 400,{'error':'invalid_pair'}
     if not DB_PATH or not os.path.isfile(DB_PATH):return 503,{'error':'mail_unavailable'}
     try:
         import graph_data
         with _db() as con:
             pid=graph_data._resolve_project_id(con)
-            if route=='message':value=graph_data.mobile_mail_detail(con,pid,window,query['event'][0],mode=query.get('mode',['content'])[0])
+            if route=='message':value=graph_data.mobile_mail_detail(con,pid,window,query['event'][0],mode=query.get('mode',['content'])[0],shadow=shadow)
             elif route=='cache':value=graph_data.mobile_mail_cache_page(con,pid,cursor)
-            else:value=graph_data.mobile_mail_page(con,pid,window,cursor,pair=pair,direction=direction)
+            else:value=graph_data.mobile_mail_page(con,pid,window,cursor,pair=pair,direction=direction,include_shadow=include_shadow)
+            if _INSTANCE_SCOPE is not None:
+                value={
+                    **value,
+                    "scope_mode": "instance",
+                    "mail_instance_id": getattr(con, "mail_instance_id", None) or _INSTANCE_SCOPE.mail_instance_id,
+                }
         return 200,value
     except LookupError:return 410,{'error':'mail_event_or_cursor_expired'}
     except ValueError:return 400,{'error':'invalid_mail_query'}
@@ -3609,6 +5042,43 @@ def _deliverable_signature(info):
             info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _deliverable_stat(path):
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def _deliverable_header(path, previous):
+    info = _deliverable_stat(path)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        return None
+    signature = _deliverable_signature(info) if info is not None else None
+    if signature is not None and previous is not None and previous[0] == signature:
+        return signature, previous[1], int(info.st_mtime)
+
+    observed = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(800)
+            if signature is not None:
+                try:
+                    observed = _deliverable_signature(os.fstat(fh.fileno()))
+                except OSError:
+                    pass
+    except OSError:
+        return None
+
+    match = _AGENT_FM_RE.search(head)
+    agent = match.group(1).strip().strip('"').strip("'") if match else ""
+    info = _deliverable_stat(path)
+    # A readable log still has an entry when its mtime is unavailable. Only
+    # reuse headers verified against the file version before and after the read.
+    if info is None or signature != observed or signature != _deliverable_signature(info):
+        signature = None
+    return signature, agent, int(info.st_mtime) if info is not None else 0
+
+
 _DELIV_FULL_SCAN_SECONDS = 600
 
 
@@ -3643,7 +5113,11 @@ def _deliverable_directory_entries(root, previous, current, *, force=False):
                             files.append(entry.name)
                 # Do not reuse an enumeration concurrent with a rename/write.
                 # The next refresh retries even if no further changes occur.
-                if _deliverable_signature(os.stat(directory, follow_symlinks=False)) == signature:
+                try:
+                    observed = _deliverable_signature(os.stat(directory, follow_symlinks=False))
+                except OSError:
+                    observed = None
+                if observed == signature:
                     current[directory] = (signature, tuple(dirs), tuple(files))
             yield directory, files
             pending.extend(reversed(dirs))
@@ -3690,54 +5164,41 @@ def _deliverables_index() -> dict:
                     if real_fp in seen_files:
                         continue
                     seen_files.add(real_fp)
-                    try:
-                        info = os.stat(fp)
-                        if not stat.S_ISREG(info.st_mode):
-                            continue
-                        signature = _deliverable_signature(info)
-                        old = previous.get(real_fp)
-                        if old is not None and old[0] == signature:
-                            ag = old[1]
-                        else:
-                            with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
-                                head = fh.read(800)
-                                # A concurrently changed file is not a reusable
-                                # observation. A subsequent refresh retries it.
-                                observed = _deliverable_signature(os.fstat(fh.fileno()))
-                            if observed != signature or _deliverable_signature(os.stat(fp)) != signature:
-                                continue
-                            m = _AGENT_FM_RE.search(head)
-                            ag = m.group(1).strip().strip('"').strip("'") if m else ""
-                    except OSError:
+                    header = _deliverable_header(fp, previous.get(real_fp))
+                    if header is None:
                         continue
-                    current[real_fp] = (signature, ag)
+                    signature, ag, mtime = header
+                    if signature is not None:
+                        current[real_fp] = (signature, ag)
                     if not ag:
                         continue
                     rel, vault_name = _deliverable_location(fp, real_fp, root, vault_root)
                     idx.setdefault(ag, []).append(
                         {"title": fn[:-3], "rel": rel, "vault": vault_name,
-                         "mtime": int(info.st_mtime)}
+                         "mtime": mtime}
                     )
         for v in idx.values():
             v.sort(key=lambda x: -x["mtime"])
-        _DELIV_CACHE.update(ts=now, key=cache_key, map=idx, files=current,
+        _DELIV_CACHE.update(ts=time.time(), key=cache_key, map=idx, files=current,
                             directories=current_dirs,
                             full_scan_ts=now if force_scan else last_full_scan)
         return idx
 
 
 # --------------------------------------------------------------------------- #
-# Role annotations（ノードの「タスク内役割」ラベル: 人狼デモ / delegate 構図）
+# Role annotations（ノードの「タスク内役割」ラベル: delegate 構図）
 #   $AGENTSTACK_RUNTIME_DIR/annotations.json =
-#       {agent_name: {"role": str, "emoji": str, "group": str}}
+#       {agent_name: {"role": str, "group": str, "task": str?}}
 #   tmux/agent-mail には無い情報を read-time に重ねる。色は spawn 系統に予約済
 #   なので役割は色で塗らず、ノード下のチップ文字で表現（UI 規約に従う）。
+#   Older stores may still carry an "emoji" field; readers ignore it and the
+#   next write drops it. There is no migration step.
 # --------------------------------------------------------------------------- #
 ANNOT_PATH = os.path.join(RUNTIME_DIR, "annotations.json")
 LEGACY_ANNOT_PATH = os.path.join(HERE, "annotations.json")
 _ANNOT_UNSET = object()
-_ANNOT_LIMITS = {'role': 40, 'emoji': 8, 'group': 24, 'task': 200}
-_ANNOT_CACHE: dict = {"path": "", "mtime": -1.0, "data": {}}
+_ANNOT_LIMITS = {'role': 40, 'group': 24, 'task': 200}
+_ANNOT_CACHE: dict = {"path": "", "version": None, "data": {}}
 _ANNOT_LOCK = threading.Lock()
 
 
@@ -3755,24 +5216,25 @@ def _annotation_read_path() -> str:
 
 
 def _annotations() -> dict:
-    """{agent_name: {role, emoji, group}} を返す。mtime ベースで再読込。
+    """{agent_name: {role, group, task?}} を返す。ファイル変更時に再読込。
 
     `{name: {...}}` の素形式と `{"agents": {name: {...}}}` ラッパの両対応。
-    壊れた JSON / 不在は空 dict（チップを出さないだけで全体は落とさない）。"""
+    壊れた JSON / 不在は空 dict（チップを出さないだけで全体は落とさない）。
+    A legacy "emoji" field is deliberately not read: role labels are text-only."""
     path = _annotation_read_path()
-    try:
-        mt = os.path.getmtime(path)
-    except OSError:
-        _ANNOT_CACHE.update(path="", mtime=-1.0, data={})
+    version = file_version(path, follow_symlinks=True)
+    if version is None:
+        _ANNOT_CACHE.update(path="", version=None, data={})
         return {}
-    if path == _ANNOT_CACHE.get("path") and mt == _ANNOT_CACHE["mtime"]:
-        return _ANNOT_CACHE["data"]
+    previous = _ANNOT_CACHE.copy()
+    if path == previous.get("path") and version == previous.get("version"):
+        return previous["data"]
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
     except (OSError, ValueError):
-        if path == _ANNOT_CACHE.get("path"):
-            return _ANNOT_CACHE.get("data") or {}
+        if path == previous.get("path"):
+            return previous.get("data") or {}
         return {}
     data: dict[str, dict] = {}
     if isinstance(raw, dict):
@@ -3781,14 +5243,13 @@ def _annotations() -> dict:
             if not isinstance(name, str) or not isinstance(v, dict):
                 continue
             role = str(v.get("role", "")).strip()[:40]
-            emoji = str(v.get("emoji", "")).strip()[:8]
             group = str(v.get("group", "")).strip()[:24]
             task = str(v.get("task") or "").strip()[:200]
-            if role or emoji or group or task:
-                data[name] = {"role": role, "emoji": emoji, "group": group}
+            if role or group or task:
+                data[name] = {"role": role, "group": group}
                 if task:
                     data[name]['task'] = task
-    _ANNOT_CACHE.update(path=path, mtime=mt, data=data)
+    _ANNOT_CACHE.update(path=path, version=version, data=data)
     return data
 
 
@@ -3807,6 +5268,18 @@ def _annotations() -> dict:
 SUBST_PATH = os.path.join(RUNTIME_DIR, "name-substitutions.json")
 _SUBST_CACHE: dict = {"mtime": -1.0, "data": {}}
 _SUBST_LOCK = threading.Lock()
+
+
+def _same_agent_name(left: str, right: str) -> bool:
+    """Names that differ only by separators or case are the same identity.
+
+    ORRERY Mail may hand back ``AaaBbb`` for a requested ``Aaa-Bbb``. Treating
+    that as a substitution paints a healthy agent amber and says the wrong
+    name was granted, so the comparison ignores hyphens, whitespace and case.
+    """
+    def norm(value: str) -> str:
+        return re.sub(r"[\s-]+", "", str(value or "")).casefold()
+    return norm(left) == norm(right)
 
 
 def _name_substitutions() -> dict:
@@ -3833,7 +5306,7 @@ def _name_substitutions() -> dict:
                 requested = str(entry.get("requested", "")).strip()[:128]
             elif isinstance(entry, str):
                 requested = entry.strip()[:128]
-            if requested and requested != name:
+            if requested and not _same_agent_name(requested, name):
                 data[name] = requested
     _SUBST_CACHE.update(mtime=mt, data=data)
     return data
@@ -3845,7 +5318,7 @@ def _record_name_substitution(registered: str, requested: str) -> None:
     Best effort by design: failing to write this must not fail a spawn that
     otherwise worked. It is logged either way.
     """
-    if not registered or not requested or registered == requested:
+    if not registered or not requested or _same_agent_name(registered, requested):
         return
     try:
         with _SUBST_LOCK:
@@ -3870,16 +5343,17 @@ def _record_name_substitution(registered: str, requested: str) -> None:
                         requested, registered, e)
 
 
-def _write_annotation(name: str, role=_ANNOT_UNSET, emoji=_ANNOT_UNSET,
-                      group=_ANNOT_UNSET, task=_ANNOT_UNSET) -> dict:
+def _write_annotation(name: str, role=_ANNOT_UNSET, group=_ANNOT_UNSET,
+                      task=_ANNOT_UNSET) -> dict:
     """Patch one annotation atomically; omitted fields retain their values.
 
     Explicit empty strings clear fields. Remove the entry only when every
     field is empty. Migrate the legacy store on the next successful write.
+    A legacy "emoji" field is dropped here rather than carried forward.
     """
     if not isinstance(name, str) or not name or _NAME_RE.fullmatch(name) is None:
         return {"ok": False, "error": "invalid name"}
-    updates = dict(role=role, emoji=emoji, group=group, task=task)
+    updates = dict(role=role, group=group, task=task)
     if any(value is not _ANNOT_UNSET and value is not None and not isinstance(value, str)
            for value in updates.values()):
         return {'ok': False, 'error': 'annotation fields must be strings'}
@@ -3914,10 +5388,38 @@ def _write_annotation(name: str, role=_ANNOT_UNSET, emoji=_ANNOT_UNSET,
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=2)
         os.replace(tmp, ANNOT_PATH)
-    _ANNOT_CACHE.update(path="", mtime=-1.0)  # 次回 _annotations で強制再読込
+    _ANNOT_CACHE.update(path="", version=None)  # 次回 _annotations で強制再読込
     if removed:
         return {"ok": True, "removed": name}
     return {"ok": True, "annot": {"name": name, **annotation}}
+
+
+def _update_agent_role(payload: dict) -> tuple[int, dict]:
+    name, role = payload.get("name"), payload.get("role")
+    if (not set(payload) <= {"name", "role", "task"}
+            or not {"name", "role"} <= set(payload)
+            or not isinstance(name, str) or not _valid(name)
+            or not isinstance(role, str)
+            or ("task" in payload and not isinstance(payload["task"], str))):
+        return 400, {"ok": False,
+                     "error": "expected an agent name, a role string and an optional task string"}
+    try:
+        agent = lookup_agent(name)
+        if not agent or agent.get("category") == "retired" or agent.get("program") == "peer-mail":
+            return 404, {"ok": False, "error": "agent_not_found"}
+        annotation = {"role": role}
+        if "task" in payload:
+            annotation["task"] = payload["task"]
+        result = _write_annotation(agent["name"], **annotation)
+    except (OSError, sqlite3.Error, RuntimeError):
+        return 503, {"ok": False, "error": "annotation_unavailable"}
+    if not result["ok"]:
+        return 400, result
+    if isinstance(result.get("annot"), dict):
+        # The role endpoint always reports the task slot. An empty string means
+        # the caller cleared it; the cockpit uses that to redraw the field.
+        result["annot"].setdefault("task", "")
+    return 200, result
 
 
 def _graph_health(g: dict) -> dict:
@@ -3930,7 +5432,14 @@ def _graph_health(g: dict) -> dict:
     }
 
 
-def _graph_keep(nodes: list[dict], days: float, show_all: bool):
+def _graph_running_bridges(nodes: list[dict], profiles: dict[str, list[dict]]) -> dict[str, _RunningPersistentBridge]:
+    running_bridges = _running_persistent_bridges(profiles)
+    return {n["name"]: bridge for n in nodes
+            if (bridge := running_bridges.get(n["name"])) is not None and n.get("_mail_agent_id") == bridge.agent_id}
+
+
+def _graph_keep(nodes: list[dict], days: float, show_all: bool,
+                running_bridges: dict[str, _RunningPersistentBridge]):
     """Which nodes a graph view shows: all of them, or the running and recent.
 
     Returns (keep, mx, sessions, codex_apps, process_tree) so the full payload
@@ -3942,15 +5451,16 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
     programs = {n["name"]: (n.get("program") or "") for n in nodes}
     process_tree = (
         _process_tree_snapshot()
-        if any(_supports_agent_process_liveness(program) for program in programs.values())
+        if running_bridges.keys() & sessions.keys()
+        or any(_supports_agent_process_liveness(program) for program in programs.values())
         else None
     )
     if show_all:
         keep = {n["name"] for n in nodes}
     else:
-        # running_set: claude/node プロセスが alive な tmux session のみ。
-        # zsh husk (session 残存だが claude 非稼働) は除外する。
-        running_set: set[str] = set()
+        # Running agents stay visible past the activity cutoff. A bridge in
+        # tmux must be in the active pane's process tree.
+        running_set = set(_persistent_bridges_for_display(running_bridges, sessions, process_tree))
         for nm, s in sessions.items():
             t = (s.get("title") or "").strip()
             running = s["cmd"] in ("node", "claude") or bool(
@@ -3981,7 +5491,8 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
 
 
 def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only: bool = False) -> dict:
-    """Graph projections omit the full payload's per-node enrichment."""
+    """Graph projections omit per-row enrichment; spawn takes precedence."""
+    topology_only = topology_only and not spawn_only
     try:
         with _display_observation_scope():
             if spawn_only:
@@ -4008,7 +5519,7 @@ def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only
 
 
 def graph_spawn_payload(days: float, show_all: bool, *, include_communication: bool = False) -> dict:
-    """Parent/child lineage and optional communication endpoints, without nodes.
+    """Only the parent/child lineage, for `spawn_only` callers (the cockpit).
 
     The cockpit polls this every 6 s. It never needed the per-row resume
     capability, Mail fields or runtime reads of the full payload, which cost
@@ -4017,16 +5528,25 @@ def graph_spawn_payload(days: float, show_all: bool, *, include_communication: b
     nodes = g.get("nodes", [])
     if show_all:
         keep = {n["name"] for n in nodes}
+    elif not nodes:
+        keep = set()
     else:
-        keep = _graph_keep(nodes, days, show_all)[0] if nodes else set()
+        running_bridges = _graph_running_bridges(nodes, _persistent_profiles())
+        keep = _graph_keep(nodes, days, show_all, running_bridges)[0]
+    graph_scope = (
+        {"scope_mode": "instance", "mail_instance_id": g["mail_instance_id"]}
+        if _INSTANCE_SCOPE is not None and isinstance(g.get("mail_instance_id"), str) and not g.get("error")
+        else {}
+    )
     payload = {
         "spawn": [s for s in g.get("spawn", []) if s["source"] in keep and s["target"] in keep],
         **_graph_health(g),
+        **graph_scope,
     }
     if include_communication:
         pairs = {(e["source"], e["target"]) for e in g.get("edges", [])
                  if e["source"] in keep and e["target"] in keep}
-        payload["edges"] = [{"source": source, "target": target} for source, target in sorted(pairs)]
+        payload["edges"] = [{"source": a, "target": b} for a, b in sorted(pairs)]
     return payload
 
 
@@ -4038,18 +5558,31 @@ def graph_payload(days: float, show_all: bool) -> dict:
     to UTC epoch seconds before this recency filter runs."""
     g = _raw_graph()
     graph_health = _graph_health(g)
+    graph_scope = (
+        {"scope_mode": "instance", "mail_instance_id": g["mail_instance_id"]}
+        if _INSTANCE_SCOPE is not None and isinstance(g.get("mail_instance_id"), str) and not g.get("error")
+        else {}
+    )
     nodes = g.get("nodes", [])
-    if not nodes:
-        return {
-            "nodes": [], "edges": [], "spawn": [], "total": 0,
-            **graph_health,
-        }
-    keep, mx, sessions, codex_apps, process_tree = _graph_keep(nodes, days, show_all)
+    local_candidates = list(_unregistered_legacy_children(_project_key(), {n["name"] for n in nodes}))
+    if not nodes and not local_candidates:
+        return {"nodes": [], "edges": [], "spawn": [], "total": 0, **graph_health, **graph_scope}
+    persistent_profiles = _persistent_profiles()
+    running_bridges = _graph_running_bridges(nodes, persistent_profiles)
+    keep, mx, sessions, codex_apps, process_tree = _graph_keep(nodes, days, show_all, running_bridges)
+    running_bridges = _persistent_bridges_for_display(running_bridges, sessions, process_tree)
+    profile_display = {name: _persistent_profile_display(profiles, bridge_running=name in running_bridges)
+                       for name, profiles in persistent_profiles.items()}
     now_real = int(time.time())
     claude_index = None
 
     def bound_context(name, program, session):
         nonlocal claude_index
+        index = None
+        if program in _CODEX_PROGRAMS and _INSTANCE_SCOPE is None:
+            index = _batched_registrations()
+            if index is None:
+                return {}
         registration = _resume_registration(name, {program})
         if registration is None:
             return {}
@@ -4065,22 +5598,30 @@ def graph_payload(days: float, show_all: bool) -> dict:
         if not binding or binding.get("history_binding") != "bound":
             return {}
         row.update(binding)
+        if (index is not None and name in index.project_by_name and index.project_by_name[name] is None
+                and not _codex_pane_launch_matches(name, session, registration)):
+            return {}
         provenance = _card_codex_provenance(row, session, registration) if program in _CODEX_PROGRAMS else {}
         return _session_context_fields(row, session, registration, provenance)
 
     def live(name: str, program: str | None = None) -> dict:
         s = sessions.get(name)
+        bridge_running = name in running_bridges
         if not s:
             if program == "codex-app" and (rec := codex_apps.get(name)):
-                return _codex_app_live(rec)
-            # tmux セッション無し = プロセス終了済み（DB登録のみ残る）
+                app = _codex_app_live(rec)
+                if app["running"] or not bridge_running:
+                    return app
+            if bridge_running:
+                return {"present": True, "running": True, "attached": False,
+                        "live": "", "state": "run", "sig": 0.0, "terminal": False}
             return {"present": False, "running": False, "attached": False,
                     "live": "", "state": "gone", "sig": 0.0}
         t = (s.get("title") or "").strip()
         running = s["cmd"] in ("node", "claude") or (
             bool(t) and _is_activity_glyph(t[:1])
         )
-        agent_alive = _agent_process_alive(s.get("pane_pid"), process_tree, program)
+        agent_alive = True if bridge_running else _agent_process_alive(s.get("pane_pid"), process_tree, program)
         if agent_alive is not None:
             running = agent_alive
         elif program in harness_runtime.HARNESSES:
@@ -4126,36 +5667,30 @@ def graph_payload(days: float, show_all: bool) -> dict:
             "work_disp": rt.get("work_disp"),    # work 中の経過（live）
             "work_secs": rt.get("work_secs"),
             "last_disp": rt.get("last_disp"),    # wait 中の直前ターン尺
-            "pane_model": rt.get("pane_model"),  # ステータスバー由来モデル
+            "pane_model": _pane_model_for(rt.get("pane_model"), program),
         }
 
     didx = _deliverables_index()  # {agent: [...]}（60秒キャッシュ）
-    annots = _annotations()       # {agent: {role, emoji, group}}（mtime キャッシュ）
+    annots = _annotations()       # {agent: {role, group, task?}}（mtime キャッシュ）
     substitutions = _name_substitutions()  # {registered: requested}
-    persistent_profiles = _persistent_profiles()
     fn = [
-        {**n, "rel": _rel(n["last_active"], mx) if n["last_active"] else "—",
+        {**{k: v for k, v in n.items() if k != "_mail_agent_id"},
+         "rel": _rel(n["last_active"], mx) if n["last_active"] else "—",
          "deliv": len(didx.get(n["name"], [])),
          "annot": annots.get(n["name"]),
          # 要求した名前が通らず別名で登録された場合のみ非空。肖像が出ない
          # 理由をここで名指しする（顔の不在から察させない）。
          "requested_name": substitutions.get(n["name"], ""),
-         "profile_provider": persistent_profiles.get(n["name"], {}).get("profile_provider", ""),
-         "parentless": persistent_profiles.get(n["name"], {}).get("parentless"),
-         "lifecycle": persistent_profiles.get(n["name"], {}).get("lifecycle", "unknown"),
-         "interaction": persistent_profiles.get(n["name"], {}).get("interaction", "unknown"),
+         "profile_provider": profile_display.get(n["name"], {}).get("profile_provider", ""),
+         "parentless": profile_display.get(n["name"], {}).get("parentless"),
+         "lifecycle": profile_display.get(n["name"], {}).get("lifecycle", "unknown"),
+         "interaction": profile_display.get(n["name"], {}).get("interaction", "unknown"),
          **(lv := live(n["name"], n.get("program"))),
          # 窓: 稼働中のセッションを優先し、モデル文字列で補完
          "ctx_window": (lv.get("ctx_window") if n.get("program") in harness_runtime.HARNESSES
                         else lv.get("ctx_window") or _ctx_window(n.get("model"))),
-         # モデル: pane 由来を優先 (warm pool claim で DB が乖離するケース)
-         #   display 形式に揃える (build_agents と同じ正規化)
-         "model": _display_model(_pane_model_for(lv.get("pane_model"), n.get("program")))
-                  or _display_gpt_model(n.get("model")) or n.get("model"),
-         "model_raw": _pane_model_for(lv.get("pane_model"), n.get("program")) or n.get("model") or "",
-         # provider: family ベースで anthropic / openai 等を判定（logo 用）
-         "provider": _provider_of(_pane_model_for(lv.get("pane_model"), n.get("program"))
-                                  or n.get("model") or n.get("program"))}
+         **_agent_model_fields(lv.get("pane_model"), n.get("model"), n.get("program"),
+                               registered_display=_display_gpt_model(n.get("model")) or n.get("model"))}
         for n in nodes
         if n["name"] in keep
     ]
@@ -4170,6 +5705,14 @@ def graph_payload(days: float, show_all: bool) -> dict:
             row["name"], row.get("program") or "", category=category
         )
         row.update(_claude_row_mail_fields(row, category=category, session_state=sessions.get(row["name"], {})))
+    cutoff = None if show_all else (mx or now_real) - days * 86400
+    local_children = [(name, stamp) for name, stamp in local_candidates
+                      if name not in sessions and name not in codex_apps and (cutoff is None or stamp > cutoff)]
+    fn.extend(dict(id=name, name=name, program="", model="", provider="", present=False,
+                   running=False, attached=False, retired=False, state="gone",
+                   last_active=last_active, rel=_rel(last_active, mx or now_real),
+                   display_only=True, resume_capability="legacy_state_incomplete")
+              for name, last_active in local_children)
     fe = [
         e
         for e in g.get("edges", [])
@@ -4184,9 +5727,10 @@ def graph_payload(days: float, show_all: bool) -> dict:
         "nodes": fn,
         "edges": fe,
         "spawn": fs,
-        "total": len(nodes),
+        "total": len(nodes) + len(local_children),
         "shown": len(fn),
         **graph_health,
+        **graph_scope,
     }
 
 
@@ -4377,7 +5921,8 @@ def _open_terminal_tmux(tmux_args: list[str], title: str) -> dict:
     adapter = _terminal_adapter()
     if adapter == "none":return _terminal_unsupported()
     try:
-        tmux_args = _legacy_terminal_argv(tmux_args)
+        argv = _legacy_terminal_argv(tmux_args)
+        tmux_args = ["env", "-u", "NO_COLOR", *argv] if tmux_args[:2] == ["tmux", "new-session"] else argv
         if adapter == "ghostty":
             cmd = [
                 "env", "-u", "TMUX", "-u", "TMUX_PANE",
@@ -4492,9 +6037,9 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
             launch_format += "|#{session_created}|#{pid}"
         staged[2:2] = ["-P", "-F", launch_format]
         wait_bin = shlex.quote(shutil.which("tmux") or "tmux")
-        staged[-1] = f"{wait_bin} wait-for {shlex.quote(channel)} || exit $?; " + staged[-1]
+        staged[-1] = f"unset NO_COLOR; {wait_bin} wait-for {shlex.quote(channel)} || exit $?; " + staged[-1]
         creation_attempted = True
-        result = subprocess.run(["env", "-u", "TMUX", "-u", "TMUX_PANE", *staged],
+        result = subprocess.run(["env", "-u", "TMUX", "-u", "TMUX_PANE", "-u", "NO_COLOR", *staged],
                                 capture_output=True, text=True, timeout=8)
         if result.returncode:
             raise RuntimeError("Detached Claude tmux preparation failed")
@@ -4583,7 +6128,62 @@ def _focus_existing_terminal(session: str) -> bool:
 CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
 
 
-_TPATH_CACHE: dict[str, tuple[tuple, str | None]] = {}
+@dataclass(frozen=True, eq=False)
+class _ClaudeTranscriptInventory:
+    versions: dict[str, tuple | None]
+    revision: object = field(default_factory=object)
+
+    def mtime(self, path):
+        version = self.versions[path]
+        if version is not None and len(version) == 2:
+            version = version[1]  # Symlink target.
+        if version is None:
+            return 0
+        seconds, nanos = divmod(version[3], 1_000_000_000)
+        return seconds + nanos * 1e-9
+
+    @functools.cached_property
+    def newest(self):
+        return tuple(sorted(self.versions, key=self.mtime, reverse=True))
+
+    def search_windows(self, activity):
+        inc, last = activity
+        fallback = self.newest[:120]
+        if not (inc or last):
+            return (fallback,)
+        lo = (inc or 0) - 21600
+        hi = (last or 9_999_999_999) + 172800
+        window = []
+        for path in self.newest:
+            stamp = self.mtime(path)
+            if stamp < lo:
+                break
+            if stamp <= hi:
+                window.append(path)
+                if len(window) == 80:
+                    break
+        return (tuple(window), fallback)
+
+
+@dataclass(frozen=True)
+class _ClaudeNegativeSearch:
+    revision: object
+    activity: tuple[int, int]
+    scores: dict[str, tuple[tuple | None, int]]
+
+
+@dataclass(frozen=True)
+class _ClaudeTranscriptResolution:
+    catalog_key: tuple
+    path: str | None
+    version: tuple
+    negative_search: _ClaudeNegativeSearch | None
+
+
+_TPATH_CACHE_MAX = 2048
+_TPATH_CACHE: OrderedDict[str, _ClaudeTranscriptResolution] = OrderedDict()
+_TPATH_LOCK = threading.RLock()
+_TPATH_GENERATION = 0
 _CLAUDE_TRANSCRIPT_CATALOG_CACHE: dict = {
     "checked_at": 0.0,
     "root": "",
@@ -4591,14 +6191,34 @@ _CLAUDE_TRANSCRIPT_CATALOG_CACHE: dict = {
 }
 
 
+def _clear_claude_transcript_reuse():
+    global _TPATH_GENERATION
+    with _TPATH_LOCK:
+        _TPATH_GENERATION += 1
+        _TPATH_CACHE.clear()
+        # Transcript ownership gates access to history across display refreshes.
+        _CLAUDE_CANDIDATE_INVENTORIES.invalidate()
+        _CLAUDE_TRANSCRIPT_CATALOG_CACHE.update(checked_at=0.0, root="", key=None)
+    with _RESUME_CAPABILITY_CACHE_LOCK:
+        _RESUME_CAPABILITY_CACHE.clear()
+
+
+def _remember_claude_transcript_resolution(session, resolution, generation):
+    with _TPATH_LOCK:
+        if generation != _TPATH_GENERATION:
+            return
+        _TPATH_CACHE[session] = resolution
+        _TPATH_CACHE.move_to_end(session)
+        if len(_TPATH_CACHE) > _TPATH_CACHE_MAX:
+            _TPATH_CACHE.popitem(last=False)
+
+
 def _claude_transcript_catalog_key(*, refresh: bool = False) -> tuple:
     """Cheap invalidation key for Claude transcript resolution results.
 
-    A transcript file grows while its session is live, but resume capability is
-    only requested after that session has finished.  New, removed, or renamed
-    transcripts update their project directory mtime, so statting the root and
-    its immediate project directories is enough to invalidate a completed-row
-    lookup without opening thousands of JSONL files on every dashboard poll.
+    Directory metadata tracks added, removed and renamed transcripts. File
+    versions track edits to a known result and feed the lazy check for a
+    confirmed negative search.
     """
 
     root = os.path.realpath(CLAUDE_PROJECTS)
@@ -4611,9 +6231,8 @@ def _claude_transcript_catalog_key(*, refresh: bool = False) -> tuple:
         and now - cached["checked_at"] < 1.0
     ):
         return cached["key"]
-    try:
-        root_mtime = os.stat(root).st_mtime_ns
-    except OSError:
+    root_version = file_version(root)
+    if root_version is None:
         key = (root, None, ())
         cached.update(checked_at=now, root=root, key=key)
         return key
@@ -4623,45 +6242,117 @@ def _claude_transcript_catalog_key(*, refresh: bool = False) -> tuple:
             for entry in entries:
                 try:
                     if entry.is_dir():
-                        projects.append((entry.path, entry.stat().st_mtime_ns))
+                        projects.append((entry.path, _file_target_version(entry.path)))
                 except OSError:
                     continue
     except OSError:
-        key = (root, root_mtime, ())
+        key = (root, root_version, ())
         cached.update(checked_at=now, root=root, key=key)
         return key
     projects.sort()
-    key = (root, root_mtime, tuple(projects))
+    key = (root, root_version, tuple(projects))
     cached.update(checked_at=now, root=root, key=key)
     return key
 
 
+def _heuristic_transcript_version(session, path):
+    db = os.path.realpath(DB_PATH) if DB_PATH else ""
+    db_version = _file_target_version(db)
+    registration = _claude_registration(session) or {}
+    scope = (_project_key(), getattr(_INSTANCE_SCOPE, "mail_instance_id", None), db,
+             db_version[:2] if db_version else None, registration.get("agent_id"), registration.get("program"))
+    return (scope, db_version, _file_target_version(db + "-wal") if db else None,
+            _file_target_version(path))
+
+
 def _store_claude_transcript_resolution(
-    session: str, catalog_key: tuple, path: str | None
-) -> None:
-    _TPATH_CACHE[session] = (catalog_key, path)
+    session: str, catalog_key: tuple, path: str | None, score: int, read_candidates,
+    generation, *, search=None,
+) -> str | None:
+    version = _heuristic_transcript_version(session, path)
+    if path is not None:
+        if search is not None and search.scores[path][0] != version[-1]:
+            path = None
+        elif not _claim_transcript(path, session, score, exact=False, generation=generation):
+            path = None
+    if path is None:
+        version = (*version[:-1], None)
+        if search is None:
+            search = _ClaudeNegativeSearch(read_candidates().revision, _agent_window(session), {})
+    _remember_claude_transcript_resolution(
+        session, _ClaudeTranscriptResolution(catalog_key, path, version, search if path is None else None),
+        generation)
     # A full /api/jump verification must be visible on the next DECK/NETWORK
     # poll, rather than hidden behind the short cross-view capability cache.
     _invalidate_resume_capability_cache(session)
+    return path
+
+
+def _remember_exact_claude_transcript(session, path, generation):
+    changed = False
+    with _TPATH_LOCK:
+        if generation == _TPATH_GENERATION:
+            if _TPATH_OWNER.get(path) != (session, 1 << 30, True):
+                _claim_transcript(path, session, 1 << 30, exact=True)
+                changed = True
+            if _TPATH_CACHE.pop(session, None) is not None:
+                changed = True
+    if changed:
+        _invalidate_resume_capability_cache(session)
 
 
 def _cached_claude_transcript_path(
-    session: str, *, refresh_catalog: bool = False,
+    session: str, *, refresh_catalog: bool = False, catalog_key=None, cache_files=False,
+    read_candidates=None, read_windows=None, read_scores=None,
 ) -> tuple[bool, str | None, tuple]:
-    """Return a proven cached result without entering the content scanner."""
+    """Reuse verified history and refresh a stopped row's changed negative search."""
 
-    catalog_key = _claude_transcript_catalog_key(refresh=refresh_catalog)
-    indexed = _indexed_transcript(session)
+    with _TPATH_LOCK:
+        generation = _TPATH_GENERATION
+    if catalog_key is None:
+        catalog_key = _claude_transcript_catalog_key(refresh=refresh_catalog)
+    indexed = _indexed_transcript(session, cache_files=True) if cache_files else _indexed_transcript(session)
     if indexed:
-        _claim_transcript(indexed, session, 1 << 30, exact=True)
-        _store_claude_transcript_resolution(session, catalog_key, indexed)
+        # An exact result is revalidated from the index every time. Keeping
+        # it as a heuristic answer would resurrect a removed receipt.
+        _remember_exact_claude_transcript(session, indexed, generation)
         return True, indexed, catalog_key
-    hit = _TPATH_CACHE.get(session)
-    if hit and hit[0] == catalog_key:
-        path = hit[1]
-        if path is None or os.path.isfile(path):
+    with _TPATH_LOCK:
+        hit = _TPATH_CACHE.get(session)
+        if isinstance(hit, _ClaudeTranscriptResolution):
+            _TPATH_CACHE.move_to_end(session)
+    if isinstance(hit, _ClaudeTranscriptResolution):
+        path = hit.path
+        version = _heuristic_transcript_version(session, path)
+        if path is None and hit.version[0] == version[0]:
+            read_candidates = read_candidates or functools.cache(_claude_transcript_file_versions)
+            inventory = read_candidates()
+            previous = hit.negative_search
+            if previous.revision is not inventory.revision or hit.version != version:
+                if read_windows is None:
+                    return False, None, catalog_key
+                activity = previous.activity if hit.version == version else _agent_window(session)
+                path, score, search = _scan_claude_transcript_candidates(
+                    session, inventory, activity, read_windows(activity), previous=previous.scores,
+                    read_scores=read_scores)
+                if path is None:
+                    _remember_claude_transcript_resolution(
+                        session, _ClaudeTranscriptResolution(catalog_key, None, version, search), generation)
+                else:
+                    path = _store_claude_transcript_resolution(
+                        session, catalog_key, path, score, read_candidates, generation, search=search)
+                return True, path, catalog_key
+        if (hit.catalog_key == catalog_key and hit.version == version
+                and (path is None or os.path.isfile(path))):
             return True, path, catalog_key
     return False, None, catalog_key
+
+
+_CLAUDE_OWNERSHIP_PREFIXES = tuple(
+    (f'"{field}":{space}', weight)
+    for field, weight in (("sender_name", 6), ("agent_name", 4))
+    for space in (" ", "")
+)
 
 
 def _ownership_score(text: str, name: str) -> int:
@@ -4677,14 +6368,48 @@ def _ownership_score(text: str, name: str) -> int:
     送らない)。最後に素の `"N"` 出現を弱い加点として残す。
     """
     s = 0
-    for key, w in (("sender_name", 6), ("agent_name", 4)):
-        s += w * text.count(f'"{key}": "{name}"')
-        s += w * text.count(f'"{key}":"{name}"')
+    for prefix, weight in _CLAUDE_OWNERSHIP_PREFIXES:
+        s += weight * text.count(f'{prefix}"{name}"')
     s += text.count(f'"{name}"')          # 弱い加点(mail 未使用 agent 用)
     return s
 
 
-def _scan_selfref(files: list[str], name: str, cap: int) -> tuple[str | None, int]:
+def _read_claude_selfref_prefix(path):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as handle:
+            return handle.read(3_000_000)
+    except OSError:
+        return None
+
+
+_QUOTED_CLAUDE_NAME = re.compile(r'"(?=([A-Za-z0-9_.-]+)")')
+
+
+def _claude_transcript_scores(path, version, names):
+    text = _read_claude_selfref_prefix(path)
+    if not text or _file_target_version(path) != version:
+        return {}
+    scores = defaultdict(int)
+    next_quote = {}
+    next_field = {}
+    for match in _QUOTED_CLAUDE_NAME.finditer(text):
+        name = match[1]
+        if name not in names:
+            continue
+        start, end = match.start(), match.end(1) + 1
+        # Match str.count's non-overlap rule independently for each literal.
+        if start >= next_quote.get(name, 0):
+            scores[name] += 1
+            next_quote[name] = end
+        for prefix, weight in _CLAUDE_OWNERSHIP_PREFIXES:
+            key = (name, prefix)
+            if start - len(prefix) >= next_field.get(key, 0) and text.endswith(prefix, 0, start):
+                scores[name] += weight
+                next_field[key] = end
+    return scores
+
+
+def _scan_selfref(files: list[str], name: str, cap: int, *, read_score=None) -> tuple[str | None, int]:
     """files(新しい順)を最大 cap 件、各 3MB まで読み、所有度スコア最大の
     (ファイル, スコア)を返す。スコア 0 なら (None, 0)。
 
@@ -4692,11 +6417,11 @@ def _scan_selfref(files: list[str], name: str, cap: int) -> tuple[str | None, in
     どちらが本人かを比べるため(下の _claim_transcript)。"""
     best, best_s = None, 0
     for f in files[:cap]:
-        try:
-            with open(f, encoding="utf-8", errors="ignore") as fh:
-                sc = _ownership_score(fh.read(3_000_000), name)
-        except OSError:
-            continue
+        if read_score is None:
+            transcript = _read_claude_selfref_prefix(f)
+            sc = _ownership_score(transcript, name) if transcript else 0
+        else:
+            sc = read_score(f)
         if sc > best_s:
             best, best_s = f, sc
     return (best, best_s) if best_s > 0 else (None, 0)
@@ -4711,23 +6436,26 @@ def _scan_selfref(files: list[str], name: str, cap: int) -> tuple[str | None, in
 _TPATH_OWNER: dict[str, tuple[str, int, bool]] = {}
 
 
-def _claim_transcript(path: str, name: str, score: int, *, exact: bool) -> bool:
+def _claim_transcript(path: str, name: str, score: int, *, exact: bool, generation=None) -> bool:
     """path を name のものとして主張する。通れば True。
 
     exact(登録時に焼いた session index)は常に勝ち、決して奪われない。
     ヒューリスティック同士は所有度スコアで比べ、弱いほうは諦める
     ——他人の履歴を出すくらいなら、何も出さないほうがよい。
     """
-    held = _TPATH_OWNER.get(path)
-    if held is not None and held[0] != name:
-        held_name, held_score, held_exact = held
-        if held_exact and not exact:
+    with _TPATH_LOCK:
+        if generation is not None and generation != _TPATH_GENERATION:
             return False
-        if not exact and score <= held_score:
-            return False
-        # こちらの主張のほうが強い: 相手のキャッシュを捨てて奪う。
-        _TPATH_CACHE.pop(held_name, None)
-    _TPATH_OWNER[path] = (name, score, exact)
+        held = _TPATH_OWNER.get(path)
+        if held is not None and held[0] != name:
+            held_name, held_score, held_exact = held
+            if held_exact and not exact:
+                return False
+            if not exact and score <= held_score:
+                return False
+            # こちらの主張のほうが強い: 相手のキャッシュを捨てて奪う。
+            _TPATH_CACHE.pop(held_name, None)
+        _TPATH_OWNER[path] = (name, score, exact)
     return True
 
 
@@ -4767,6 +6495,46 @@ def _all_transcripts() -> list[str]:
     return out
 
 
+def _claude_transcript_file_versions():
+    with _TPATH_LOCK:
+        generation = _TPATH_GENERATION
+    versions = {path: _file_target_version(path) for path in _all_transcripts()}
+    root = os.path.realpath(CLAUDE_PROJECTS)
+    with _TPATH_LOCK:
+        if generation == _TPATH_GENERATION:
+            return _CLAUDE_CANDIDATE_INVENTORIES.get(
+                root, lambda: versions, lambda: _ClaudeTranscriptInventory(versions))
+    return _ClaudeTranscriptInventory(versions)
+
+
+def _scan_claude_transcript_candidates(session, inventory, activity, windows, *, previous=None, read_scores=None):
+    """Score the current windows, reusing evidence for files already examined."""
+    checked = {}
+    previous = previous or {}
+
+    def read_score(path):
+        version = inventory.versions[path]
+        known = checked.get(path) or previous.get(path)
+        if known is not None and known[0] == version:
+            score = known[1]
+        elif version is None:
+            score = 0
+        elif read_scores is not None:
+            score = read_scores(path, version).get(session, 0)
+        else:
+            text = _read_claude_selfref_prefix(path)
+            score = _ownership_score(text, session) if text else 0
+        checked[path] = (version, score)
+        return score
+
+    chosen, score = None, 0
+    for window in windows:
+        chosen, score = _scan_selfref(window, session, len(window), read_score=read_score)
+        if chosen is not None:
+            break
+    return chosen, score, _ClaudeNegativeSearch(inventory.revision, activity, checked)
+
+
 SESSION_INDEX_DIR = os.path.join(RUNTIME_DIR, "session_index")
 CODEX_LAUNCH_DIR = os.path.join(RUNTIME_DIR, "codex_launches")
 CODEX_BINDING_GRACE_SECONDS = 10.0
@@ -4777,10 +6545,10 @@ def _agent_id_for_name(name: str) -> int | None:
 
     UNIQUE(project_id, name) なので 1 プロジェクト内では name→id は一意。
     プロジェクトをまたぐ同名は last_active 最新を採る。"""
-    if not os.path.exists(DB_PATH):
-        return None
     if (index := _batched_registrations()) is not None:
         return index.by_name.get(name)
+    if not os.path.exists(DB_PATH):
+        return None
     con = None
     try:
         con = _db()
@@ -4797,7 +6565,7 @@ def _agent_id_for_name(name: str) -> int | None:
             con.close()
 
 
-def _indexed_transcript(name: str) -> str | None:
+def _indexed_transcript(name: str, *, cache_files=False) -> str | None:
     """精密マップ(record-session-index.py が登録時に書く id→sessionId/
     transcript)から該当 transcript を引く。
 
@@ -4810,19 +6578,14 @@ def _indexed_transcript(name: str) -> str | None:
     aid = _agent_id_for_name(name)
     if aid is None:
         return None
-    f = os.path.join(SESSION_INDEX_DIR, f"{aid}.json")
-    try:
-        with open(f, encoding="utf-8") as fh:
-            o = json.load(fh)
-    except (OSError, ValueError):
-        return None
+    o = _read_roster_history_json(os.path.join(SESSION_INDEX_DIR, f"{aid}.json"), cache_files=cache_files)
     # Only a record that says what it is may be exact authority. Records
     # written before the schema existed, and records made when one session
     # registered a different agent, both name a transcript belonging to
     # somebody else -- a parent's transcript once appeared on a child's card
     # this way. Falling back to the heuristic is better than showing the wrong
     # session with certainty.
-    if o.get("schema_version") != 2 or o.get("binding_kind") != "self":
+    if not isinstance(o, dict) or o.get("schema_version") != 2 or o.get("binding_kind") != "self":
         return None
     if o.get("agent_name") != name:
         return None
@@ -4831,7 +6594,9 @@ def _indexed_transcript(name: str) -> str | None:
         return None
     tp = o.get("transcript_path")
     if isinstance(tp, str) and tp.endswith(".jsonl") and os.path.isfile(tp):
-        return tp
+        return claude_history.continuation_chain(
+            tp, os.path.basename(tp)[:-6], agent_id=aid,
+            index=lambda: claude_history.ReceiptIndex(SESSION_INDEX_DIR, roster=True))[-1][1]
     return None
 
 
@@ -4847,10 +6612,13 @@ def _transcript_path(session: str) -> str | None:
        last_active)で全 projects の jsonl を mtime 絞り込みし、自己参照
        最多の jsonl を選ぶ。データは DB/ディスクに残るので閲覧可能。
 
-    結果は transcript project directory の mtime が変わるまで保持する。
+    結果は transcript のファイル情報と project directory の状態で再検証する。
     """
+    with _TPATH_LOCK:
+        generation = _TPATH_GENERATION
+    read_candidates = functools.cache(_claude_transcript_file_versions)
     cached, cached_path, catalog_key = _cached_claude_transcript_path(
-        session, refresh_catalog=True
+        session, refresh_catalog=True, read_candidates=read_candidates
     )
     if cached:
         return cached_path
@@ -4883,28 +6651,14 @@ def _transcript_path(session: str) -> str | None:
     #    された)エージェントは活動期間窓が狭すぎ実ファイル(mtime が窓の
     #    上限より新しい)を取りこぼすため(NobleHubble 事例)。窓優先で同名
     #    使い回しは正しく区別しつつ、窓ミス時だけ全件で救済する。
+    search = None
     if chosen is None:
-        inc, last = _agent_window(session)
-        files = _all_transcripts()
-        files.sort(key=_safe_mtime, reverse=True)
-        if inc or last:
-            lo = (inc or 0) - 21600          # 6h 前
-            hi = (last or 9_999_999_999) + 172800  # 2d 後
-            win = [f for f in files
-                   if lo <= _safe_mtime(f) <= hi]
-            chosen, chosen_score = _scan_selfref(win, session, 80)
-        if chosen is None:
-            chosen, chosen_score = _scan_selfref(files, session, 120)
-
-    if chosen is not None and not _claim_transcript(
-        chosen, session, chosen_score, exact=False
-    ):
-        # 同じファイルを、より強く主張する別エージェントがいる。
-        # 他人の履歴を見せるより空のほうがましなので諦める。
-        chosen = None
-
-    _store_claude_transcript_resolution(session, catalog_key, chosen)
-    return chosen
+        inventory = read_candidates()
+        activity = _agent_window(session)
+        chosen, chosen_score, search = _scan_claude_transcript_candidates(
+            session, inventory, activity, inventory.search_windows(activity))
+    return _store_claude_transcript_resolution(
+        session, catalog_key, chosen, chosen_score, read_candidates, generation, search=search)
 
 
 ABS_CLAUDE = os.path.expanduser("~/.local/bin/claude")
@@ -4924,8 +6678,7 @@ def _login_shell() -> str:
     return shutil.which("zsh") or shutil.which("bash") or "bash"
 
 
-def _transcript_cwd(path: str) -> str | None:
-    """transcript JSONL から元の cwd を抽出（各イベントに `cwd` フィールド）。"""
+def _transcript_cwd_candidates(path: str):
     try:
         with open(path, encoding="utf-8", errors="ignore") as f:
             for _ in range(60):  # 先頭付近に必ず出る
@@ -4936,12 +6689,32 @@ def _transcript_cwd(path: str) -> str | None:
                     o = json.loads(line)
                 except ValueError:
                     continue
-                c = o.get("cwd")
-                if isinstance(c, str) and os.path.isdir(c):
-                    return c
+                c = o.get("cwd") if isinstance(o, dict) else None
+                if isinstance(c, str):
+                    yield c
     except OSError:
         pass
-    return None
+
+
+def _transcript_cwd(path: str) -> str | None:
+    """transcript JSONL から元の cwd を抽出（各イベントに `cwd` フィールド）。"""
+    with contextlib.closing(_transcript_cwd_candidates(path)) as candidates:
+        return next((cwd for cwd in candidates if os.path.isdir(cwd)), None)
+
+
+def _finished_claude_cwd(path, *, fs=None):
+    def first_candidate():
+        with contextlib.closing(_transcript_cwd_candidates(path)) as candidates:
+            cwd = next(candidates, None)
+        return cwd if cwd is not None and len(cwd) <= 65536 else None
+
+    version = (fs.version_reader(lambda: fs.file_version(path, follow_symlinks=True),
+                                 lambda: file_version(path, follow_symlinks=True))
+               if fs is not None else lambda: file_version(path, follow_symlinks=True))
+    cwd = _FINISHED_CLAUDE_CWDS.get(path, version, first_candidate)
+    # A directory can disappear or be recreated without touching the transcript.
+    is_dir = fs.isdir if fs is not None else os.path.isdir
+    return cwd if cwd and is_dir(cwd) else _transcript_cwd(path)
 
 
 def _agent_program(session: str) -> str:
@@ -4967,22 +6740,42 @@ def _agent_program(session: str) -> str:
         return ""
 
 
+@functools.lru_cache(maxsize=4)
+def _load_claude_chrome_policy(path, version):
+    spec = importlib.util.spec_from_file_location("agentstack_claude_chrome_policy", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _claude_chrome_policy_module():
     """Load hooks/claude_chrome_policy.py, the one validator for launch records."""
     for path in (
         os.path.join(HOOKS_DIR, "claude_chrome_policy.py"),
         os.path.join(os.path.dirname(HERE), "hooks", "claude_chrome_policy.py"),
     ):
-        if not os.path.isfile(path):
-            continue
-        spec = importlib.util.spec_from_file_location(
-            "agentstack_claude_chrome_policy", path)
-        if spec is None or spec.loader is None:
-            continue
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+        version = file_version(path, follow_symlinks=True)
+        if version and stat.S_ISREG(version[5]):
+            module = _load_claude_chrome_policy(path, version)
+            if module is not None:
+                return module
     raise RuntimeError("claude_chrome_policy.py is unavailable")
+
+
+def _claude_launch_sid(session: str, sid: str, transcript: str) -> str:
+    """The id this conversation's launch record is filed under.
+
+    A conversation Claude Code moved to a new id keeps the record of an earlier
+    one; without this a resume would drop the recorded tool restrictions.
+    """
+    def filed(step):
+        return os.path.lexists(os.path.join(RUNTIME_DIR, "child-agents", f"{session}.claude-launch.{step}.json"))
+
+    if filed(sid):
+        return sid
+    return next((step for step in claude_history.conversation_ids(transcript, sid) if filed(step)), sid)
 
 
 def _claude_child_chrome(session: str, sid: str) -> tuple[bool, str, str]:
@@ -5061,8 +6854,10 @@ def _claude_resume_tools_capability(session: str, sid: str, transcript: str) -> 
     """The forecast's view of _claude_resume_tools: None or a reason code.
 
     Conversations without a launch record (almost every row) cost one lstat."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", session or "") or not os.path.lexists(
-            os.path.join(RUNTIME_DIR, "child-agents", f"{session}.claude-launch.{sid}.json")):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session or ""):
+        return None
+    sid = _claude_launch_sid(session, sid, transcript)
+    if not os.path.lexists(os.path.join(RUNTIME_DIR, "child-agents", f"{session}.claude-launch.{sid}.json")):
         return None
     chrome, _launch_id, chrome_error = _claude_child_chrome(session, sid)
     if chrome_error:
@@ -5195,13 +6990,14 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     # A child started with --claude-chrome gets --chrome back on resume. Its
     # browser policy is repeated by session-start-reminder.sh from the same
     # launch record, so the resumed model re-checks the target browser.
-    chrome, chrome_launch_id, chrome_error = _claude_child_chrome(session, sid)
+    record_sid = _claude_launch_sid(session, sid, path)
+    chrome, chrome_launch_id, chrome_error = _claude_child_chrome(session, record_sid)
     if chrome_error:
         return {"ok": False, "error": chrome_error}
     # A child started with base/tools is resumed with the same strict config
     # and flags, rebuilt from the launch record and the current user settings,
     # or not at all.
-    tools_spec, tools_plan, tools_error = _claude_resume_tools(session, sid, cwd, chrome)
+    tools_spec, tools_plan, tools_error = _claude_resume_tools(session, record_sid, cwd, chrome)
     if tools_error:
         return {"ok": False, "resume_capability": "config_unrestorable", "error": tools_error}
     if chrome or tools_spec is not None:
@@ -5266,6 +7062,7 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
                 servers[tools.SCREEN_SERVER] = screen
             mcp_config = _write_claude_resume_mcp_config(
                 session, registration, parent=child_state.get("parent_agent"),
+                standalone=child_state.get("standalone") is True,
                 servers=servers)
             tool_flags = tools_plan["flags"] if tools_plan is not None else tools.claude_native_screen_flags()
             if child_state.get("parent_agent"):
@@ -5293,7 +7090,6 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
         return result
     resume_environment = {
         "AGENT_NAME": session, "AGENTSTACK_RESERVED_IDENTITY": "1", "CLAUDECODE": "1",
-        "PARENT_AGENT": (child_state or {}).get("parent_agent") or "",
         "AGENTSTACK_MAIL_DISABLED": "0", "AGENTSTACK_MAIL_DISABLED_REASON": "",
         "AGENTSTACK_AUTO_OPEN_CHILD": _env_text("AGENTSTACK_AUTO_OPEN_CHILD", "1"),
         "AGENTSTACK_HOME": os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE),
@@ -5312,12 +7108,17 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     # (#144). Only this session-scoped name is set: AGENTSTACK_CLAUDE_MODEL is
     # the default for agents this session later launches.
     resume_environment["CLAUDE_CHILD_MODEL"] = registration.get("model") or "claude-code"
+    # The recorded parent (local name or name@peer) reaches the pane; a child
+    # with no parent, or a token-only Claude, gets an empty value.
+    resume_environment["PARENT_AGENT"] = (child_state or {}).get("parent_agent") or ""
     if child_state is not None and chrome_launch_id:
         resume_environment["AGENTSTACK_CLAUDE_LAUNCH_ID"] = chrome_launch_id
     if child_state is not None and (generation := module.tools_change_generation()):
         resume_environment["AGENTSTACK_TOOLS_CHANGE_GENERATION"] = generation
+    _resume_windows_interop(resume_environment, tools_spec, keep_interop=chrome)
     inner = ('unset CHILD_REGISTRATION_TOKEN PARENT_AGENT CLAUDE_CHILD_MCP_CONFIG AGENTSTACK_CLAUDE_LAUNCH_ID; '
-             + "".join(f"export {key}={shlex.quote(value)}; " for key, value in resume_environment.items()) + inner)
+             + "".join(f"export {key}={shlex.quote(value)}; " for key, value in resume_environment.items())
+             + _resume_ego_shell_environment(tools_spec, keep_interop=chrome) + inner)
     cleanup = os.path.join(HOOKS_DIR, "cleanup-child-agent.sh")
     exit_warning = None
     if child_state is not None:
@@ -5330,10 +7131,27 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
         # never ran and the row this resume unretired stayed active after
         # exit (#143). Give back only the retirement; the token is kept.
         if os.path.isfile(cleanup):
+            # Match the startup call: in instance scope the canonical key is
+            # omitted, so Mail selects the instance instead of one retained
+            # project's roster. An agent from another retired project would
+            # otherwise pass startup and be refused at exit. The instance and
+            # row are also passed for exit-side verification: the same URL can
+            # later serve another instance with a same-named agent, and Mail
+            # does not check the owner token when it retires a row.
+            instance = _INSTANCE_SCOPE is not None
+            omit_key = (instance
+                        and registration["project_key"] == _INSTANCE_SCOPE.canonical_project_key)
+            scope = ("AGENTSTACK_CLEANUP_INSTANCE_SCOPE=1 " if omit_key else
+                     f'PROJECT_KEY={shlex.quote(registration["project_key"])} ')
+            if instance:
+                scope += (f'AGENTSTACK_CLEANUP_MAIL_INSTANCE_ID='
+                          f'{shlex.quote(_INSTANCE_SCOPE.mail_instance_id)} '
+                          f'AGENTSTACK_CLEANUP_AGENT_ID='
+                          f'{shlex.quote(str(registration["agent_id"]))} ')
             inner = inner.replace(f"exec {shlex.quote(ABS_CLAUDE)}", shlex.quote(ABS_CLAUDE), 1)
             inner += (f'; CLAUDE_STATUS=$?; AGENTSTACK_CLEANUP_RETIRE_ONLY=1 '
-                      f'PROJECT_KEY={shlex.quote(registration["project_key"])} '
-                      f'/bin/bash {shlex.quote(cleanup)} {shlex.quote(session)}; exit "$CLAUDE_STATUS"')
+                      f'{scope}/bin/bash {shlex.quote(cleanup)} {shlex.quote(session)}; '
+                      'exit "$CLAUDE_STATUS"')
         else:
             exit_warning = "Cleanup helper unavailable; the Mail row stays active after this agent exits"
 
@@ -5379,23 +7197,53 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     return result
 
 
-def _codex_meta(path: str) -> tuple[str | None, str | None]:
+def _codex_meta(path: str, *, cache_files=False) -> tuple[str | None, str | None]:
     """Codex rollout 1 行目 session_meta から (session_id, cwd) を返す。"""
     try:
-        with open(path, encoding="utf-8", errors="ignore") as f:
-            first = f.readline().strip()
-        o = json.loads(first)
-        if not isinstance(o, dict) or o.get("type") != "session_meta":
-            return None, None
-        p = o.get("payload")
-        if not isinstance(p, dict):
-            return None, None
-        sid = p.get("id")
-        cwd = p.get("cwd")
+        if path.endswith(".jsonl.zst"):
+            sid, cwd = _codex_rollout_api()["archive_metadata"](path)
+        elif cache_files:
+            return _roster_codex_meta(os.path.realpath(path))
+        else:
+            sid, cwd = _codex_plain_meta(path)
         if not isinstance(cwd, str) or not os.path.isdir(cwd):
             cwd = None
         return (sid if isinstance(sid, str) else None), cwd
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        return None, None
+
+
+# Match the SessionStart receipt writer and the archived rollout reader.
+_CODEX_HEADER_BYTES = 256 * 1024
+
+
+def _codex_plain_meta(path):
+    with open(path, "rb") as handle:
+        line = handle.readline(_CODEX_HEADER_BYTES + 1)
+    if len(line) > _CODEX_HEADER_BYTES:
+        return None, None
+    record = json.loads(line.decode("utf-8", errors="ignore"))
+    if not isinstance(record, dict) or record.get("type") != "session_meta":
+        return None, None
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return None, None
+    return payload.get("id"), payload.get("cwd")
+
+
+def _roster_codex_meta(path, *, fs=None):
+    """Cache the parsed header and check the current cwd separately."""
+    try:
+        version = (fs.version_reader(lambda: fs.file_version(path, follow_symlinks=True),
+                                     lambda: file_version(path, follow_symlinks=True))
+                   if fs is not None else lambda: file_version(path, follow_symlinks=True))
+        sid, cwd = _ROSTER_HISTORY_FILES.get(("header", path),
+                                            version,
+                                            lambda: _codex_plain_meta(path))
+        is_dir = fs.isdir if fs is not None else os.path.isdir
+        return (sid if isinstance(sid, str) else None,
+                cwd if isinstance(cwd, str) and is_dir(cwd) else None)
+    except (OSError, ValueError, RecursionError):
         return None, None
 
 
@@ -5410,20 +7258,70 @@ def _worktree_root() -> str:
     return os.path.abspath(os.path.expanduser(configured))
 
 
-def _codex_child_add_dirs(extra: list[str] | None = None) -> list[str]:
+def _worktree_git_common_dir(cwd: str | None) -> str | None:
+    """Return the shared Git directory of a linked worktree, else None.
+
+    A linked worktree keeps its ``.git`` metadata in the source checkout's
+    common directory. Resolving both Git paths distinguishes it from an
+    ordinary checkout, where ``--git-dir`` and ``--git-common-dir`` are the
+    same directory and the workspace already covers it."""
+    if not cwd or not os.path.isdir(cwd):
+        return None
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("GIT_")}
+
+    def git_path(flag: str) -> str:
+        try:
+            result = subprocess.run(
+                ["git", "-C", cwd, "rev-parse", "--path-format=absolute", flag],
+                capture_output=True, text=True, timeout=3, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return result.stdout.strip() if result.returncode == 0 else ""
+    git_dir = git_path("--git-dir")
+    common = git_path("--git-common-dir")
+    if not git_dir or not common:
+        return None
+    git_dir, common = os.path.realpath(git_dir), os.path.realpath(common)
+    if git_dir == common or not os.path.isdir(common):
+        return None
+    # Only a linked worktree's git dir under <common>/worktrees/ is narrow
+    # enough to grant. A separate git dir, or a common dir at HOME or an
+    # ancestor of HOME, would expose far more than the worktree.
+    worktrees = os.path.join(common, "worktrees")
+    home = os.path.realpath(os.path.expanduser("~"))
+    try:
+        if git_dir == worktrees or os.path.commonpath([git_dir, worktrees]) != worktrees:
+            return None
+        # Compare by folder identity, not spelling: a case-insensitive volume
+        # or a symlinked HOME must not hide that common is HOME or an ancestor.
+        if any(os.path.samefile(common, path)
+               for path in (home, *Path(home).parents)):
+            return None
+    except (OSError, ValueError):
+        return None
+    return common
+
+
+def _codex_child_add_dirs(extra: list[str] | None = None, *,
+                          cwd: str | None = None) -> list[str]:
     """Writable roots for a Codex agent launched by the product.
 
     Mirrors codex_child_add_dirs in hooks/spawn_child.sh: project, NEW AGENT
-    presets and typeahead roots, install dir, worktree base, the pre-#57
-    /tmp/cc-worktrees compatibility root, ~/.claude, ~/.codex, then
+    presets and typeahead roots, install dir, worktree base, the shared Git
+    common dir of a linked worktree, the pre-#57 /tmp/cc-worktrees
+    compatibility root, ~/.claude, ~/.codex, then
     AGENTSTACK_CODEX_ADD_DIRS. Missing directories are dropped and duplicates
     collapse on realpath (macOS /tmp -> /private/tmp)."""
+    worktree_common = _worktree_git_common_dir(cwd)
     raw: list[str] = [PROJECT_KEY or VAULT]
     raw += os.environ.get("AGENTSTACK_SPAWN_DIRS", "").split(":")
     raw += os.environ.get("AGENTSTACK_SPAWN_ROOTS", "").split(":")
     raw += [
         os.environ.get("AGENTSTACK_HOME") or os.path.expanduser("~/.agentstack"),
         _worktree_root(),
+        *([worktree_common] if worktree_common else []),
         "/tmp/cc-worktrees",  # #57 migration compatibility; remove later.
         os.path.expanduser("~/.claude"),
         os.path.expanduser("~/.codex"),
@@ -5450,7 +7348,8 @@ def _child_sandbox_mode() -> str:
 
 
 def _codex_child_launch_flags(extra_dirs: list[str] | None = None, *,
-                              standalone: bool = False, child: bool = True) -> str:
+                              standalone: bool = False, child: bool = True,
+                              cwd: str | None = None) -> str:
     """Sandbox / approval / network / --add-dir flags for a product-launched Codex.
 
     Parented starts use the common child sandbox setting and the configured child
@@ -5474,7 +7373,8 @@ def _codex_child_launch_flags(extra_dirs: list[str] | None = None, *,
     parts.append("-c check_for_update_on_startup=false")
     if network not in ("0", "off", "false", "no"):
         parts.append("-c sandbox_workspace_write.network_access=true")
-    parts += [f"--add-dir {shlex.quote(d)}" for d in _codex_child_add_dirs(extra_dirs)]
+    parts += [f"--add-dir {shlex.quote(d)}"
+              for d in _codex_child_add_dirs(extra_dirs, cwd=cwd)]
     return " ".join(parts)
 
 
@@ -5567,12 +7467,21 @@ def _child_resume_module():
     return module
 
 
-def _read_private_regular(path: str, label: str, limit: int) -> bytes:
-    """Read one owner-only regular file without following a final symlink."""
+def _read_private_regular(path: str, label: str, limit: int, *, dir_fd: int | None = None,
+                          require_private: bool = True) -> bytes:
+    """Read one owner-owned regular file without following a final symlink.
+
+    Private state requires mode 0600. A harness-owned preference such as dsh's
+    `~/.dsh-tui/effort.json` is written by that harness with ordinary file
+    permissions, so its caller opts out of the mode check while keeping the
+    owner, regular-file, no-symlink and size checks.
+    """
 
     try:
-        info = os.lstat(path)
+        info = os.lstat(path, dir_fd=dir_fd)
     except OSError as exc:
+        if dir_fd is not None and isinstance(exc, FileNotFoundError):
+            raise
         raise _PrivateFileError("unavailable", f"{label} is unavailable") from exc
     if not stat.S_ISREG(info.st_mode):
         raise _PrivateFileError("type", f"{label} is not a regular file")
@@ -5580,18 +7489,18 @@ def _read_private_regular(path: str, label: str, limit: int) -> bytes:
         raise _PrivateFileError(
             "ownership", f"{label} is not owned by the dashboard user"
         )
-    if stat.S_IMODE(info.st_mode) & 0o077:
+    if require_private and stat.S_IMODE(info.st_mode) & 0o077:
         raise _PrivateFileError("permissions", f"{label} permissions must be 0600")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        descriptor = os.open(path, flags)
+        descriptor = os.open(path, flags, dir_fd=dir_fd)
     except OSError as exc:
         raise _PrivateFileError("unavailable", f"{label} is unavailable") from exc
     try:
         opened = os.fstat(descriptor)
         if not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid():
             raise _PrivateFileError("changed", f"{label} changed while it was opened")
-        if stat.S_IMODE(opened.st_mode) & 0o077:
+        if require_private and stat.S_IMODE(opened.st_mode) & 0o077:
             raise _PrivateFileError(
                 "permissions", f"{label} permissions must be 0600"
             )
@@ -5612,8 +7521,8 @@ def _private_file_capability(
 
 
 def _codex_resume_child_home(
-    session: str, registration: dict, *, allow_active: bool = False
-) -> tuple[str, str, bool]:
+    session: str, registration: dict, *, allow_active: bool = False, with_state: bool = False
+) -> tuple:
     """Verify retained state and return the home target, profile and standalone flag."""
 
     if not _valid(session):
@@ -5691,7 +7600,8 @@ def _codex_resume_child_home(
                 "config_unrestorable",
                 f"the tools this Codex child was started with cannot be restored: {exc}",
             ) from exc
-    return child_home, state["codex_mcp_profile"], state.get("codex_standalone") is True
+    result = (child_home, state["codex_mcp_profile"], state.get("codex_standalone") is True)
+    return (*result, state) if with_state else result
 
 
 def _validate_codex_standalone_credential(session: str) -> None:
@@ -5849,7 +7759,7 @@ _CLAUDE_MAIL_REMEDY = {
 }
 
 
-def _claude_conversation_reason(session: str) -> tuple[dict, str | None]:
+def _claude_conversation_reason(session: str, *, read_register_parameters=None) -> tuple[dict, str | None]:
     """Inspect all existing material before classifying a known safe absence.
 
     No mutations, RPC registration, guessed identity, or exception-message matching.
@@ -5860,26 +7770,25 @@ def _claude_conversation_reason(session: str) -> tuple[dict, str | None]:
     registration = _claude_registration(session)
     if registration is None:
         raise _ResumeCapabilityError("registration_missing", "Claude registration unavailable")
-    runtime = pathlib.Path(RUNTIME_DIR)
-    root = runtime / "child-agents"
-    state_path = root / f"{session}.json"
-    token_path = runtime / f"agent_token_{session}"
+    root = os.path.join(RUNTIME_DIR, "child-agents")
+    state_path = os.path.join(root, f"{session}.json")
+    token_path = os.path.join(RUNTIME_DIR, f"agent_token_{session}")
     module = _child_resume_module()
     def read_optional(path, label, limit):
         try:
-            path.lstat()
+            os.lstat(path)
         except FileNotFoundError:
             return None
         except OSError:
             raise _ResumeCapabilityError("config_unrestorable", "Resume material cannot be inspected") from None
         try:
-            return _read_private_regular(str(path), label, limit)
+            return _read_private_regular(path, label, limit)
         except _PrivateFileError:
             raise _ResumeCapabilityError("credential_permission", "Existing resume material is unsafe or unreadable") from None
-    read_optional(root / f".{session}.resume.lock", "Claude resume lock", 4096)
+    read_optional(os.path.join(root, f".{session}.resume.lock"), "Claude resume lock", 4096)
     raw = read_optional(state_path, "Claude child state", module.MAX_STATE_BYTES)
     token_raw = read_optional(token_path, "Claude owner credential", 4096)
-    config_raw = read_optional(root / f"{session}.mcp.json", "Claude proxy config", module.MAX_STATE_BYTES)
+    config_raw = read_optional(os.path.join(root, f"{session}.mcp.json"), "Claude proxy config", module.MAX_STATE_BYTES)
     if config_raw is not None:
         try:
             config = json.loads(config_raw)
@@ -5934,9 +7843,9 @@ def _claude_conversation_reason(session: str) -> tuple[dict, str | None]:
             raise _ResumeCapabilityError(exc.code, str(exc)) from exc
     # Pending wins over missing/expiry, even when no state remains.
     for suffix in ("registration-pending", "legacy-migration"):
-        if os.path.lexists(root / f".{session}.{suffix}.json"):
+        if os.path.lexists(os.path.join(root, f".{session}.{suffix}.json")):
             raise _ResumeCapabilityError("config_unrestorable", "Claude registration or migration is pending")
-    tombstone = read_optional(runtime / "child-resume-tombstones" / f"{registration['agent_id']}.json",
+    tombstone = read_optional(os.path.join(RUNTIME_DIR, "child-resume-tombstones", f"{registration['agent_id']}.json"),
                               "Claude retention tombstone", 16384)
     if tombstone is not None:
         removed = _claude_retention_record(tombstone, registration)
@@ -5950,7 +7859,8 @@ def _claude_conversation_reason(session: str) -> tuple[dict, str | None]:
     if legacy:
         # A known older advertised schema is different from a failed tools/list.
         _legacy_claude_owned_registration(session, registration)
-        allowed = _mcp_tool_parameters("register_agent")
+        allowed = (read_register_parameters() if read_register_parameters is not None
+                   else _mcp_tool_parameters("register_agent"))
         if allowed is not None and "existing_agent_id" not in allowed:
             return registration, "mail_schema_unsupported"
     return registration, None
@@ -6046,10 +7956,12 @@ def _launch_claude_conversation(session: str, sid: str, path: str, cwd: str, rea
                        "--strict-mcp-config", "--mcp-config", config,
                        "--settings", json.dumps(settings, separators=(",", ":")), *flags,
                        *(["--chrome"] if chrome else []), "--append-system-prompt", prompt]
+            _resume_windows_interop(environment, spec)
             inner = ('unset CHILD_REGISTRATION_TOKEN PARENT_AGENT CLAUDE_CHILD_MCP_CONFIG '
                      'AGENTSTACK_CLAUDE_LAUNCH_ID MCP_AGENT_MAIL_TOKEN; '
                      'export PATH="$HOME/.local/bin:$PATH"; ' +
                      ''.join(f"export {key}={shlex.quote(value)}; " for key, value in environment.items()) +
+                     _resume_ego_shell_environment(spec) +
                      "printf '%s\n' " + shlex.quote(notice) + "; exec " + shlex.join(command))
             launch = _launch_claude_resume_tmux(
                 ["tmux", "new-session", "-A", "-s", session, "-c", cwd,
@@ -6075,7 +7987,8 @@ def _launch_claude_conversation(session: str, sid: str, path: str, cwd: str, rea
             **({"warning": launch["warning"]} if launch.get("warning") else {})}
 
 
-def _claude_row_mail_fields(row: dict, *, category: str, session_state: dict | None = None) -> dict:
+def _claude_row_mail_fields(row: dict, *, category: str, session_state: dict | None = None,
+                            read_conversation_reason=None) -> dict:
     program = row.get("program") or ""
     if program and not program.startswith("claude"):
         return {}
@@ -6102,7 +8015,7 @@ def _claude_row_mail_fields(row: dict, *, category: str, session_state: dict | N
     # `verification_required` has already passed these material checks.
     if category in _RESUME_CATEGORIES and row.get("resume_capability") in {"ready", "verification_required"}:
         try:
-            _, reason = _claude_conversation_reason(row["name"])
+            _, reason = (read_conversation_reason or _claude_conversation_reason)(row["name"])
         except _ResumeCapabilityError:
             return {}
         if reason:
@@ -6117,6 +8030,7 @@ def _claude_resume_proxy_runner() -> str:
 
 
 def _write_claude_resume_mcp_config(session: str, registration: dict, *, parent=None,
+                                    standalone: bool = False,
                                     servers: dict | None = None) -> str:
     """Regenerate the same child-owned proxy routing used on fresh spawn.
 
@@ -6126,7 +8040,7 @@ def _write_claude_resume_mcp_config(session: str, registration: dict, *, parent=
     the resumed proxy reports the child as a root with no parent.
     """
     if parent is not None and (not isinstance(parent, str)
-                               or not _child_resume_module().PROXY_AGENT_NAME.fullmatch(parent)):
+                               or not _child_resume_module().PROXY_PARENT_AGENT.fullmatch(parent)):
         raise _ResumeCapabilityError("config_unrestorable", "The recorded parent cannot be given to the Mail proxy")
     proxy = {"command": _claude_resume_proxy_runner(), "args": [], "env": {
         "AGENTSTACK_PROXY_AGENT_NAME": session,
@@ -6140,6 +8054,8 @@ def _write_claude_resume_mcp_config(session: str, registration: dict, *, parent=
     }}
     if parent:
         proxy["env"]["AGENTSTACK_PROXY_PARENT_AGENT"] = parent
+    elif standalone:
+        proxy["env"]["AGENTSTACK_PROXY_STANDALONE"] = "1"
     if os.environ.get("AGENTSTACK_PYTHON", "").strip():
         proxy["env"]["AGENTSTACK_PYTHON"] = os.environ["AGENTSTACK_PYTHON"]
     config = _child_tools_module().claude_config(
@@ -6248,13 +8164,19 @@ def _register_claude_resume(session: str, registration: dict, token: str, *, leg
 
 
 def _set_claude_mail_retired(session: str, registration: dict, *, retired: bool) -> None:
+    project_key = registration["project_key"]
     active = _mcp_call("retire_agent" if retired else "unretire_agent", {
-        "project_key": registration["project_key"], "agent_name": session,
+        "project_key": project_key, "agent_name": session,
     })
     data = active.get("data") or {}
+    accepted_keys = (project_key,)
+    if _INSTANCE_SCOPE is not None and project_key == _INSTANCE_SCOPE.canonical_project_key:
+        # _mcp_call omits the canonical key in instance scope, and Mail echoes
+        # the argument it received. Any other project key is still refused.
+        accepted_keys = (project_key, None)
     if (not active.get("ok") or data.get("status") != ("retired" if retired else "active")
             or data.get("agent_name") != session
-            or data.get("project_key") != registration["project_key"]):
+            or data.get("project_key", "") not in accepted_keys):
         raise _ResumeCapabilityError("config_unrestorable", "Claude Mail could not be unretired; refusing resume")
 
 
@@ -6274,6 +8196,9 @@ RESUME_CAPABILITY_MESSAGES = {
     "invalid_identity": "The saved agent identity is not safe to resume.",
     "unsupported_provider": "This provider does not support transcript resume.",
     "no_history": "No verified transcript is available for this agent.",
+    "zstd_unavailable": "A Zstandard decoder is required to read this Codex transcript.",
+    "compressed_history_invalid": "The compressed Codex transcript is damaged or unreadable.",
+    "legacy_state_incomplete": "This legacy child record is missing metadata required for resume.",
     "cwd_missing": "The original working directory is unavailable.",
     "terminal_unavailable": "No supported terminal adapter is configured.",
     "cli_missing": "The provider CLI or resume bootstrap is unavailable.",
@@ -6321,30 +8246,15 @@ def _codex_resume_provenance(
     registration = registration or _codex_registration(session)
     transcript_path = transcript_path or _codex_transcript_path(session)
     if registration is not None and transcript_path:
-        receipt_path = os.path.join(
-            SESSION_INDEX_DIR, f"{registration['agent_id']}.json"
-        )
         try:
-            os.lstat(receipt_path)
+            receipt = _read_codex_receipt(registration["agent_id"])
         except FileNotFoundError:
             pass
-        except OSError:
+        except _PrivateFileError as exc:
+            return None, _private_file_capability(exc, unavailable="config_unrestorable")
+        except (OSError, ValueError, RecursionError):
             return None, "config_unrestorable"
         else:
-            try:
-                receipt = json.loads(
-                    _read_private_regular(
-                        receipt_path,
-                        "Codex session receipt",
-                        _CODEX_CHILD_STATE_MAX_BYTES,
-                    ).decode("utf-8")
-                )
-            except _PrivateFileError as exc:
-                return None, _private_file_capability(
-                    exc, unavailable="config_unrestorable"
-                )
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return None, "config_unrestorable"
             identity_matches = (
                 isinstance(receipt, dict)
                 and receipt.get("schema_version") == 2
@@ -6357,8 +8267,8 @@ def _codex_resume_provenance(
                 and receipt.get("project_key") == registration["project_key"]
                 and receipt.get("registered_by") == session
                 and isinstance(receipt.get("transcript_path"), str)
-                and os.path.realpath(receipt["transcript_path"])
-                == os.path.realpath(transcript_path)
+                and (resolved_receipt := _resolve_codex_rollout(session, receipt["transcript_path"]))
+                and os.path.realpath(resolved_receipt) == os.path.realpath(transcript_path)
             )
             if not identity_matches:
                 value = receipt if isinstance(receipt, dict) else None
@@ -6456,8 +8366,58 @@ def _native_resume_material(session, program, *, allow_active=False):
     return registration, state, document
 
 
-def _native_prepare_resume(session):
-    _standard_catalog_module().thin_launcher().prepare_resume(Path(RUNTIME_DIR), session)
+def _resume_child_tools():
+    # Dashboard-only updates can run with an older (or minimal) hooks payload.
+    try:
+        return _child_tools_module()
+    except RuntimeError:
+        return None
+
+
+def _resume_tools_use_interop(tools):
+    uses_interop = getattr(_resume_child_tools(), "needs_windows_interop", None)
+    if uses_interop:
+        return uses_interop(tools)
+    selection = (tools or {}).get("tools", {})
+    return (bool(selection.get("screen")) or "browser" in selection
+            or selection.get("browser_mode") in {"ego", "personal"})
+
+
+def _resume_ego_shell_environment(tools, *, keep_interop=False):
+    # Dashboard-only updates must be able to run this without installed hooks.
+    scrub = '''if [ -n "${AGENTSTACK_EGO_SHIM_DIR:-}" ]; then
+    _ags_trim_ego_path() (
+        while [ "$1" != / ]; do
+            case "$1" in
+                */.) set -- "${1%/.}" ;;
+                */) set -- "${1%/}" ;;
+                *) break ;;
+            esac
+            [ -n "$1" ] || set -- /
+        done
+        printf '%s' "$1"
+    );
+    _ags_ego_marker=$(_ags_trim_ego_path "$AGENTSTACK_EGO_SHIM_DIR");
+    _ags_ego_rest="${PATH-}:" _ags_ego_clean='' _ags_ego_sep='';
+    while [ -n "$_ags_ego_rest" ]; do
+        _ags_ego_entry="${_ags_ego_rest%%:*}" _ags_ego_rest="${_ags_ego_rest#*:}";
+        if [ "$(_ags_trim_ego_path "${_ags_ego_entry:-.}")" = "$_ags_ego_marker" ] ||
+            [ "${_ags_ego_entry:-.}" -ef "$AGENTSTACK_EGO_SHIM_DIR" ]; then continue; fi;
+        _ags_ego_clean="$_ags_ego_clean$_ags_ego_sep$_ags_ego_entry" _ags_ego_sep=:;
+    done;
+    export PATH="$_ags_ego_clean";
+    unset _ags_ego_marker _ags_ego_rest _ags_ego_clean _ags_ego_sep _ags_ego_entry;
+    unset -f _ags_trim_ego_path;
+fi; unset AGENTSTACK_EGO_SHIM_DIR; '''
+    if not (keep_interop or _resume_tools_use_interop(tools)):
+        scrub += "unset WSL_INTEROP; "
+    return scrub
+
+
+def _resume_windows_interop(environment, tools, *, keep_interop=False):
+    if _is_wsl() and (keep_interop or _resume_tools_use_interop(tools)):
+        if interop := _screen_http().wsl_launch_interop():
+            environment["WSL_INTEROP"] = interop
 
 
 def _await_native_permission_resume(session, program, sid, identity, generation, *, timeout=30):
@@ -6497,10 +8457,32 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
             return _resume_target_changed()
         if expected_history_session_id is not None and document['resume_session_id'] != expected_history_session_id:
             raise _ResumeCapabilityError('identity_mismatch', _PERMISSION_HISTORY_UNVERIFIED)
+        tools = module.native_tools_selection(Path(RUNTIME_DIR), state, document)
+        ego_resume = (tools['tools'].get('browser_mode') == 'ego'
+                      and getattr(_resume_child_tools(), 'ego_on_wsl', _is_wsl)())
+        child_sandbox = _child_sandbox_mode()
+        launcher = _standard_catalog_module().thin_launcher()
+        prepare_resume = launcher.prepare_resume
+        # A dashboard-only update can keep the previous launcher's signature.
+        prepare_options = {'child_sandbox': child_sandbox}
+        try:
+            inspect.signature(prepare_resume).bind_partial(**prepare_options)
+        except (TypeError, ValueError):
+            prepare_options = {}
+        if ego_resume:
+            check_ego_resume = getattr(launcher, 'check_ego_resume', None)
+            if not prepare_options or check_ego_resume is None:
+                raise _ResumeCapabilityError('config_unrestorable',
+                                             'Update the installed hooks to resume a WSL2 ego lite launch.')
+            try:
+                check_ego_resume(
+                    {**document, 'parent_agent': state.get('parent_agent')}, tools, child_sandbox=child_sandbox)
+            except (OSError, ValueError) as exc:
+                raise _ResumeCapabilityError('config_unrestorable', str(exc)) from None
         module.begin_resume(Path(RUNTIME_DIR), session, agent_id=registration['agent_id'],
                             project_key=registration['project_key'], program=program)
         started = True
-        _native_prepare_resume(session)
+        prepare_resume(Path(RUNTIME_DIR), session, **prepare_options)
         # Reuse existing-owner authentication; never create a replacement identity.
         registration = {**registration, 'model': document['model']}
         was_retired = _register_claude_resume(session, registration, state['registration_token'])
@@ -6513,15 +8495,20 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
             'AGENTSTACK_MCP_URL': _env_text('AGENTSTACK_MCP_URL', 'http://127.0.0.1:18765/mcp'),
             'AGENTSTACK_MAIL_ENV': MAIL_ENV_PATH, 'AGENTSTACK_MAIL_HTTP_BEARER_MODE': MAIL_HTTP_BEARER_MODE,
             'AGENT_NAME': session, 'AGENTSTACK_RESERVED_IDENTITY': '1',
+            'AGENTSTACK_CHILD_SANDBOX': child_sandbox,
         }
+        if agent_card.peer_parent_address(state.get('parent_agent')):
+            environment['PARENT_AGENT'] = state['parent_agent']
+        _resume_windows_interop(environment, tools)
         for key in ('AGENTSTACK_PYTHON', 'AGENTSTACK_SCREEN_PYTHON'):
             if os.environ.get(key):
                 environment[key] = os.environ[key]
-        if generation := module.tools_change_generation():
+        generation = module.tools_change_generation()
+        if generation:
             environment['AGENTSTACK_TOOLS_CHANGE_GENERATION'] = generation
-        command = shlex.join(['/bin/bash', SPAWN_SCRIPT, '--resume-native', session])
-        verify_permission = expected_history_session_id is not None
-        launch_options = {'include_identity': True} if verify_permission else {}
+        command = _resume_ego_shell_environment(tools) + shlex.join(['/bin/bash', SPAWN_SCRIPT, '--resume-native', session])
+        verify_resume = ego_resume or expected_history_session_id is not None
+        launch_options = {'include_identity': True} if verify_resume else {}
         if confirmed_husk is not None:
             launch_options['expected_husk'] = confirmed_husk
         launched = _launch_claude_resume_tmux(
@@ -6531,8 +8518,8 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
             open_terminal=open_terminal, replace_husk=replace_husk, **launch_options)
         if not launched.get('ok'):
             raise _ResumeCapabilityError('config_unrestorable', 'Native resume startup failed')
-        if verify_permission and not _await_native_permission_resume(
-                session, program, expected_history_session_id, launched.get('tmux_identity', ''), generation):
+        if verify_resume and not _await_native_permission_resume(
+                session, program, document['resume_session_id'], launched.get('tmux_identity', ''), generation):
             if _child_session_live(session, module.boot_time()) is not False:
                 return {'ok': False, 'error': 'Could not confirm the conversation resumed; check its terminal',
                         'resume_confirmation_pending': True}
@@ -6540,6 +8527,8 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
     except Exception as error:
         result = {'ok': False, 'resume_capability': getattr(error, 'code', 'config_unrestorable'),
                   'error': 'Native resume prerequisites or startup could not be confirmed'}
+        if isinstance(error, _ResumeCapabilityError):
+            result['error'] = str(error)
         if started:
             try:
                 module.cancel_resume(Path(RUNTIME_DIR), session, agent_id=registration['agent_id'],
@@ -6561,7 +8550,7 @@ def _gemini_interactive_module(path):
         "child_resume": _child_resume_module(), "child_tools": _child_tools_module()})
 
 
-def _gemini_resume_material(session, *, live=None, allow_cached_screen=False):
+def _gemini_resume_material(session, *, live=None, allow_cached_screen=False, read_saved_sid=None):
     module = _child_resume_module()
     runtime = Path(RUNTIME_DIR)
     helper = Path(HOOKS_DIR) / "gemini_interactive.py"
@@ -6583,6 +8572,8 @@ def _gemini_resume_material(session, *, live=None, allow_cached_screen=False):
                 raise _ResumeCapabilityError("identity_mismatch", "The agent's parent changed")
             binding = agy_history.binding(runtime, session, registration, live)
             sid = binding.get("history_session_id") if binding.get("history_binding") == "bound" else None
+        elif read_saved_sid is not None:
+            sid = read_saved_sid()
         else:
             sid = interactive["saved_conversation"](runtime, session, registration)
         changed = interactive["permission_selection"](runtime, state, sid) if sid else None
@@ -6592,14 +8583,15 @@ def _gemini_resume_material(session, *, live=None, allow_cached_screen=False):
         raise
     except (OSError, ValueError, KeyError, TypeError):
         raise _ResumeCapabilityError("config_unrestorable", "Antigravity launch settings are unavailable") from None
-    if interactive["uses_launch_config"](state["gemini_launch"]):
+    plan = state["gemini_launch"]
+    if interactive["uses_launch_config"](plan):
         try:
             if changed:
                 interactive["validate_permission_selection"](
                     runtime, state, changed["selection"],
                     allow_cached=allow_cached_screen)
             else:
-                interactive["validate_launch_config"](state["gemini_launch"])
+                interactive["validate_launch_config"](plan)
         except ValueError as exc:
             raise _ResumeCapabilityError("config_unrestorable", str(exc)) from None
     if not isinstance(sid, str) or not re.fullmatch(
@@ -6642,6 +8634,22 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
             return _resume_target_changed()
         if expected_history_session_id is not None and sid != expected_history_session_id:
             raise _ResumeCapabilityError("identity_mismatch", _PERMISSION_HISTORY_UNVERIFIED)
+        plan = state["gemini_launch"]
+        standalone = plan.get("standalone") is True
+        tools = _child_tools_module()
+        spec = None
+        if _is_wsl() and tools.ego_on_wsl():
+            interactive = _gemini_interactive_module(str(helper))
+            changed = interactive["permission_selection"](runtime, state, sid)
+            spec = changed["selection"] if changed else interactive["_tool_selection"](plan)
+            if spec["tools"].get("browser_mode") == "ego":
+                install_home = str(Path(HOOKS_DIR).parent) if standalone else None
+                sandbox = _ego_launch_sandboxes(standalone=standalone, install_home=install_home)["antigravity"]
+                try:
+                    tools.check_ego_launch(spec, provider="antigravity", sandbox=sandbox,
+                                           standalone=standalone, managed_resume=True)
+                except (OSError, ValueError) as exc:
+                    raise _ResumeCapabilityError("config_unrestorable", str(exc)) from None
         owner_id = registration["agent_id"]
         project = registration["project_key"]
         module.begin_resume(runtime, session, agent_id=owner_id, project_key=project,
@@ -6649,7 +8657,7 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
         started = True
         auth = _mcp_call("register_agent", {
             "existing_agent_id": owner_id, "project_key": project, "name": session,
-            "program": "antigravity", "model": state["gemini_launch"]["model"],
+            "program": "antigravity", "model": plan["model"],
             "registration_token": state["registration_token"],
         })
         data = auth.get("data") or {}
@@ -6663,15 +8671,26 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
             "AGENTSTACK_HOME": str(Path(HOOKS_DIR).parent), "AGENTSTACK_HOOKS_DIR": HOOKS_DIR,
             "AGENTSTACK_WORKTREE_ROOT": _worktree_root(),
             "AGENTSTACK_RUNTIME_DIR": RUNTIME_DIR, "AGENTSTACK_PROJECT_KEY": project,
-            **({"AGENTSTACK_PORT": str(PORT)} if (state["gemini_launch"].get("standalone") is True
+            **({"AGENTSTACK_PORT": str(PORT)} if (standalone
                 or state["gemini_launch"].get("worktree") is False
                 or expected_history_session_id is not None or module.tools_record_path(runtime, session).is_file()) else {}),
             "AGENTSTACK_MCP_URL": _env_text("AGENTSTACK_MCP_URL", "http://127.0.0.1:18765/mcp"),
             "AGENTSTACK_MAIL_ENV": MAIL_ENV_PATH, "AGENTSTACK_MAIL_HTTP_BEARER_MODE": MAIL_HTTP_BEARER_MODE,
             "AGENT_NAME": session, "PARENT_AGENT": state.get("parent_agent", ""),
             "AGENTSTACK_RESERVED_IDENTITY": "1", "AGENTSTACK_GEMINI_INTERACTIVE": "1",
-            "AGENTSTACK_CHILD_SANDBOX": _child_sandbox_mode(),
         }
+        if standalone:
+            # Match the preregistered adapter's env.sh fallback and override
+            # any stale standalone setting in the tmux server environment.
+            install_home = str(Path(HOOKS_DIR).parent)
+            environment["AGENTSTACK_CHILD_SANDBOX"] = codex_models.read_launcher_setting(
+                "AGENTSTACK_CHILD_SANDBOX", install_home=install_home
+            ) or "off"
+            environment["AGENTSTACK_GEMINI_STANDALONE_SANDBOX"] = codex_models.read_launcher_setting(
+                "AGENTSTACK_GEMINI_STANDALONE_SANDBOX", install_home=install_home
+            )
+        else:
+            environment["AGENTSTACK_CHILD_SANDBOX"] = _child_sandbox_mode()
         generation = module.tools_change_generation()
         if generation:
             environment["AGENTSTACK_TOOLS_CHANGE_GENERATION"] = generation
@@ -6679,12 +8698,11 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
             environment["AGENTSTACK_SCREEN_PYTHON"] = os.environ["AGENTSTACK_SCREEN_PYTHON"]
         if node := os.environ.get("AGENTSTACK_DSH_NODE"):
             environment["AGENTSTACK_DSH_NODE"] = node
-        if _is_wsl():
-            if interop := _screen_http().wsl_launch_interop():
-                environment["WSL_INTEROP"] = interop
+        _resume_windows_interop(environment, spec)
         context = Path(HOOKS_DIR) / "project-context.sh"
         command = (
-            ". " + shlex.quote(str(context)) + ' && agentstack_apply_workspace_context "$PWD" "$AGENTSTACK_PROJECT_KEY" && exec '
+            ". " + shlex.quote(str(context)) + ' && agentstack_apply_workspace_context "$PWD" "$AGENTSTACK_PROJECT_KEY" || exit 1; '
+            + _resume_ego_shell_environment(spec) + 'exec '
             + shlex.join([state["gemini_launch"]["python"], str(helper), "run", "--conversation", sid])
         )
         verify_permission = expected_history_session_id is not None
@@ -6733,6 +8751,13 @@ def _resume_capability(
     category: str,
     verify_transcript: bool = True,
     open_terminal: bool | None = None,
+    terminal_adapter=None,
+    read_conversation_reason=None,
+    read_claude_path=None,
+    read_transcript_cwd=None,
+    codex_history=None,
+    codex_meta=None,
+    read_antigravity_sid=None,
 ) -> str:
     """Return the fixed reason code shared by every dashboard resume surface.
 
@@ -6756,15 +8781,20 @@ def _resume_capability(
         or normalized_program in _CODEX_PROGRAMS
         or normalized_program in harness_runtime.HARNESSES
     ):
+        if _incomplete_legacy_resume_state(session, normalized_program):
+            return "legacy_state_incomplete"
         return "unsupported_provider"
-    if _resume_opens_terminal(open_terminal) and _terminal_adapter() == "none":
+    if _resume_opens_terminal(open_terminal) and (terminal_adapter or _terminal_adapter)() == "none":
+        if _incomplete_legacy_resume_state(session, normalized_program):
+            return "legacy_state_incomplete"
         return "terminal_unavailable"
 
     if normalized_program.startswith("antigravity"):
         try:
             # Display forecast: it may reuse the interpreter probe. The actual
             # resume below calls _gemini_resume_material without this flag.
-            _gemini_resume_material(session, allow_cached_screen=True)
+            options = {} if read_antigravity_sid is None else {"read_saved_sid": read_antigravity_sid}
+            _gemini_resume_material(session, allow_cached_screen=True, **options)
         except _ResumeCapabilityError as exc:
             return exc.code
         return "ready"
@@ -6777,9 +8807,12 @@ def _resume_capability(
         return 'ready'
 
     if normalized_program.startswith("claude"):
+        conversation_reason = read_conversation_reason or _claude_conversation_reason
+        if _incomplete_legacy_resume_state(session, normalized_program):
+            return "legacy_state_incomplete"
         if not verify_transcript:
             try:
-                _, reason = _claude_conversation_reason(session)
+                _, reason = conversation_reason(session)
                 if not reason:
                     _claude_resume_material(session)
             except _ResumeCapabilityError as exc:
@@ -6787,7 +8820,7 @@ def _resume_capability(
         if verify_transcript:
             path = _transcript_path(session)
         else:
-            resolved, path, _catalog_key = _cached_claude_transcript_path(session)
+            resolved, path, _catalog_key = (read_claude_path or _cached_claude_transcript_path)(session)
             if not resolved:
                 if not os.path.exists(ABS_CLAUDE):
                     return "cli_missing"
@@ -6797,12 +8830,12 @@ def _resume_capability(
         sid = os.path.basename(path)[:-6] if path.endswith(".jsonl") else ""
         if not re.fullmatch(r"[0-9A-Fa-f-]{8,}", sid):
             return "no_history"
-        if not _transcript_cwd(path):
+        if not (read_transcript_cwd or _transcript_cwd)(path):
             return "cwd_missing"
         if not os.path.exists(ABS_CLAUDE):
             return "cli_missing"
         try:
-            _, reason = _claude_conversation_reason(session)
+            _, reason = conversation_reason(session)
             if not reason:
                 _claude_resume_material(session)
         except _ResumeCapabilityError as exc:
@@ -6813,10 +8846,20 @@ def _resume_capability(
                 return tools_code
         return "ready"
 
-    path = _codex_transcript_path(session)
+    if codex_history is None:
+        path = _codex_transcript_path(session)
+    else:
+        path = codex_history.get("transcript_path") if codex_history.get("history_binding") == "bound" else None
     if not path:
-        return "no_history"
-    sid, cwd = _codex_meta(path)
+        if codex_history is None:
+            reason = _codex_resume_history_reason(session)
+        else:
+            code = codex_history.get("history_binding_reason_code")
+            reason = code if code in {"zstd_unavailable", "compressed_history_invalid"} else "no_history"
+        if reason == "no_history" and _incomplete_legacy_resume_state(session, normalized_program):
+            return "legacy_state_incomplete"
+        return reason
+    sid, cwd = _codex_meta(path) if codex_meta is None else codex_meta
     if not sid or not re.fullmatch(r"[0-9A-Fa-f-]{8,}", sid):
         return "no_history"
     if not cwd:
@@ -6830,9 +8873,13 @@ def _resume_capability(
         transcript_path=path,
     )
     if provenance_error:
+        if provenance_error == "provenance_missing" and _incomplete_legacy_resume_state(session, normalized_program):
+            return "legacy_state_incomplete"
         return provenance_error
     launch_origin = provenance.get("launch_origin") if provenance else None
     if launch_origin == "child":
+        if _incomplete_legacy_resume_state(session, normalized_program):
+            return "legacy_state_incomplete"
         try:
             child_home, child_profile, _ = _codex_resume_child_home(
                 session, registration
@@ -6860,7 +8907,7 @@ def _resume_capability(
 
 
 def _resume_capability_for_row(
-    session: str, program: str, *, category: str
+    session: str, program: str, *, category: str, fresh_inputs=None,
 ) -> str:
     """Short-lived display cache around the authoritative predicate.
 
@@ -6868,6 +8915,8 @@ def _resume_capability_for_row(
     transcript/index/private-file check twice per interval.  The action API
     deliberately bypasses this cache and calls ``_resume_capability`` itself.
     """
+    if fresh_inputs is not None:
+        return _resume_capability(session, program, category=category, verify_transcript=False, **fresh_inputs)
 
     normalized_program = (program or "").strip().lower()
     transcript_catalog_key = (
@@ -6920,7 +8969,8 @@ def _resume_unavailable(capability: str) -> dict:
 
 
 def _rebuild_codex_child_home(
-    session: str, registration: dict, child_home: str, mcp_profile: str, work_dir: str = ""
+    session: str, registration: dict, child_home: str, mcp_profile: str,
+    work_dir: str = "",
 ) -> None:
     """Recreate the isolated home from current user config, never a snapshot."""
 
@@ -7081,7 +9131,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
                      confirmed_husk: str | None = None) -> dict:
     """Codex agent を `codex resume <sid>` で tmux 再開する。
 
-    rollout は ~/.codex/sessions/.../rollout-*.jsonl。session_meta.payload の
+    rollout の先頭にある session_meta.payload の
     id=session_id / cwd=作業ディレクトリ。cx と同じ起動条件を再現する:
       - installed agentstack-codex-bootstrap を source（AGENT_NAME export + ORRERY Mail
         再登録 + mail-watcher 起動 + tmux リネーム）
@@ -7090,8 +9140,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
     時刻 / cwd / selfref の推測へ落ちない（_codex_transcript_path）。"""
     path = _codex_transcript_path(session)
     if not path:
-        return {"ok": False,
-                "error": f"'{session}' の Codex rollout 対応付けを確認できず再開できません"}
+        return _resume_unavailable(_codex_resume_history_reason(session))
     sid, cwd = _codex_meta(path)
     if confirmed_history is not None and sid != confirmed_history:
         return _resume_target_changed()
@@ -7125,19 +9174,33 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
         return {"ok": False, "error": "The child's launch origin changed before resume"}
     child_home = ""
     child_profile = ""
-    parent_agent = ""
+    child_parent = ""
+    ego_prefix = ""
+    launch_tools = None
     try:
         if launch_origin == "child":
-            child_home, child_profile, codex_standalone = _codex_resume_child_home(
-                session, registration
+            child_home, child_profile, codex_standalone, child_state = _codex_resume_child_home(
+                session, registration, with_state=True
             )
+            child_parent = str(child_state.get("parent_agent") or "")
+            launch_flags = _codex_child_launch_flags(
+                [child_home], standalone=codex_standalone, cwd=cwd
+            )
+            selection = _resume_child_tools()
+            read_record = getattr(selection, "read_codex_record", None)
+            if read_record and getattr(selection, "ego_on_wsl", _is_wsl)():
+                launch_tools = read_record(str(
+                    _child_resume_module().tools_record_path(Path(RUNTIME_DIR), session)))
+                if launch_tools and launch_tools["tools"].get("browser_mode") == "ego":
+                    setup_ego = getattr(selection, "ego_shell_prefix", None)
+                    if setup_ego is None:
+                        raise ValueError("Update the installed hooks to resume a WSL2 ego lite launch.")
+                    ego_prefix = setup_ego(
+                        launch_tools, RUNTIME_DIR, provider="codex", sandbox=shlex.split(launch_flags)[1],
+                        standalone=codex_standalone, managed_resume=True)
             _rebuild_codex_child_home(
                 session, registration, child_home, child_profile, cwd or ""
             )
-            if not codex_standalone:
-                parent_agent = _child_resume_module()._recorded_parent(
-                    Path(RUNTIME_DIR) / "child-agents" / f"{session}.json"
-                )
         elif launch_origin == "standalone":
             _validate_codex_standalone_credential(session)
         else:
@@ -7159,12 +9222,12 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
     src = f'source {shlex.quote(bootstrap)} {shlex.quote(cwd)}'
     launch_prefix = (
         'export PATH="$HOME/.local/bin:$PATH"; '
-        f'export AGENT_NAME={shlex.quote(session)}; '
+        + _resume_ego_shell_environment(launch_tools)
+        + f'export AGENT_NAME={shlex.quote(session)}; '
         'export AGENTSTACK_RESERVED_IDENTITY=1; '
         'export AGENTSTACK_CODEX_LAUNCH_KIND=resume; '
         f'export AGENTSTACK_CODEX_RESUME_SESSION_ID={shlex.quote(sid)}; '
         f'export AGENTSTACK_CODEX_LAUNCH_ORIGIN={shlex.quote(launch_origin)}; '
-        f'export PARENT_AGENT={shlex.quote(parent_agent)}; '
     )
     if launch_origin == "child":
         generation = _child_resume_module().tools_change_generation()
@@ -7188,12 +9251,16 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
                 session,
             )
         )
+        resume_command = (
+            f'env -u OPENAI_API_KEY codex resume {sid} '
+            f'-C {shlex.quote(cwd)} {launch_flags}'
+        )
+        if ego_prefix:
+            resume_command = f'({ego_prefix}{resume_command})'
         inner = (
             f'{launch_prefix}{child_home_env}'
             f'if {src}; then '
-            f'env -u OPENAI_API_KEY codex resume {sid} '
-            f'-C {shlex.quote(cwd)} '
-            f'{_codex_child_launch_flags([child_home], standalone=codex_standalone)}; '
+            f'{resume_command}; '
             'CODEX_STATUS=$?; '
             f'/bin/bash {shlex.quote(cleanup)}; CLEANUP_STATUS=$?; '
             '[[ "$CODEX_STATUS" -ne 0 ]] && exit "$CODEX_STATUS"; '
@@ -7206,12 +9273,12 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
         inner = (
             f'{launch_prefix}{src} && '
             f'exec env -u OPENAI_API_KEY codex resume {sid} '
-            f'-C {shlex.quote(cwd)} {_codex_child_launch_flags(child=False)}'
+            f'-C {shlex.quote(cwd)} {_codex_child_launch_flags(child=False, cwd=cwd)}'
         )
     resume_environment = {
+        "AGENT_NAME": session,
         "AGENTSTACK_HOME": install_home,
         "AGENTSTACK_RUNTIME_DIR": RUNTIME_DIR,
-        "PARENT_AGENT": parent_agent,
         "AGENTSTACK_PROJECT_KEY": registration["project_key"],
         "AGENTSTACK_HOOKS_DIR": os.path.join(install_home, "hooks"),
         "AGENTSTACK_MCP_URL": _env_text(
@@ -7228,9 +9295,13 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
         ),
         "AGENTSTACK_AUTO_OPEN_CHILD": _env_text("AGENTSTACK_AUTO_OPEN_CHILD", "1"),
     }
+    if launch_origin == "child":
+        # The session env binds the pane to this child's Mail registration.
+        resume_environment["PARENT_AGENT"] = child_parent
     configured_python = os.environ.get("AGENTSTACK_PYTHON", "").strip()
     if configured_python:
         resume_environment["AGENTSTACK_PYTHON"] = configured_python
+    _resume_windows_interop(resume_environment, launch_tools)
     if launch_origin == "child":
         # Apply the verified child settings after the login profile runs, as
         # Claude does. The bootstrap uses the environment to locate its owner.
@@ -7241,6 +9312,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
     # Claude in Chrome defaults (possibly in the tmux server env) belong to
     # Claude children; a Codex child must not hand them on to its own spawns.
     inner = 'unset AGENTSTACK_CLAUDE_CHILD_CHROME AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE; ' + inner
+    inner = 'unset NO_COLOR; ' + inner
     tmux_environment = [
         argument
         for key, value in resume_environment.items()
@@ -7328,7 +9400,7 @@ def _resume_registration(session: str, programs: set[str] | None) -> dict | None
     include_profile = programs is not None and bool(
         programs.intersection({"claude", "antigravity", *harness_runtime.HARNESSES}))
     project_key = _project_key()
-    if not project_key or not os.path.isfile(DB_PATH):
+    if not project_key:
         return None
     if (index := _batched_registrations()) is not None:
         row = index.by_project.get((project_key, session))
@@ -7344,6 +9416,8 @@ def _resume_registration(session: str, programs: set[str] | None) -> dict | None
             "model": (row["model"] or "") if claude else "",
             "task_description": (row["task_description"] or "") if claude else "",
         }
+    if not os.path.isfile(DB_PATH):
+        return None
     try:
         with _db() as con:
             con.row_factory = sqlite3.Row
@@ -7385,12 +9459,75 @@ def _claude_registration(session: str) -> dict | None:
     return _resume_registration(session, {"claude", "claude-code"})
 
 
-def _claude_history_binding(session: str, *, index=None, session_created=None, conversation_resume=None) -> dict:
+def _claude_history_binding(session: str, *, index=None, session_created=None, conversation_resume=None,
+                            stopped=False) -> dict:
     return claude_history.history_binding(
         session, _claude_registration(session), projects=CLAUDE_PROJECTS,
         index=index if index is not None else claude_history.ReceiptIndex(SESSION_INDEX_DIR),
-        session_created=session_created, conversation_resume=conversation_resume,
+        session_created=session_created, conversation_resume=conversation_resume, stopped=stopped,
     )
+
+
+@functools.cache
+def _codex_rollout_api():
+    helper = Path(__file__).with_name("codex_rollout.py")
+    return _runtime_runpy.run_path(str(helper))
+
+
+def _resolve_codex_rollout(session: str, recorded_path: str) -> str | None:
+    if not os.path.isabs(recorded_path) or not _valid(session):
+        return None
+    if recorded_path.endswith(".jsonl") and os.path.isfile(recorded_path):
+        return recorded_path
+    path = _codex_rollout_api()["resolve_resume_rollout"](recorded_path, RUNTIME_DIR, session)
+    return str(path) if path is not None else None
+
+
+@contextlib.contextmanager
+def _codex_receipt_directory(path: Path):
+    """Pin the receipt directory, allowing only the standard Darwin root aliases."""
+    if os.name != "posix" or not path.is_absolute() or ".." in path.parts:
+        raise _PrivateFileError("type", "Codex receipt directory requires a physical absolute path")
+
+    uid = os.getuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        parts = path.parts[1:]
+        if sys.platform == "darwin" and path.anchor == "/" and parts and parts[0] in {"etc", "tmp", "var"}:
+            entry = parts[0]
+            info = os.lstat(entry, dir_fd=fd)
+            if stat.S_ISLNK(info.st_mode):
+                expected = f"private/{entry}"
+                if info.st_uid != 0 or os.readlink(entry, dir_fd=fd) not in (expected, f"/{expected}"):
+                    raise _PrivateFileError("type", "Codex receipt root alias is unsafe")
+                # Walk the known physical path with the same no-follow checks.
+                parts = ("private", *parts)
+        for part in parts:
+            info = os.fstat(fd)
+            # Root-owned sticky directories such as the system temp directory
+            # protect the entries owned by the dashboard user.
+            shared_temp = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+            if info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not shared_temp):
+                raise _PrivateFileError("permissions", "Codex receipt directory ancestor is unsafe")
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != uid or info.st_mode & 0o022:
+            raise _PrivateFileError("permissions", "Codex receipt directory is unsafe")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_codex_receipt(agent_id: int):
+    with _codex_receipt_directory(Path(SESSION_INDEX_DIR)) as directory:
+        raw = _read_private_regular(
+            f"{agent_id}.json", "Codex session receipt", _CODEX_CHILD_STATE_MAX_BYTES,
+            dir_fd=directory,
+        )
+    return json.loads(raw.decode("utf-8"))
 
 
 def _verified_codex_index(
@@ -7399,16 +9536,16 @@ def _verified_codex_index(
     expected_launch_id: str,
     expected_session_id: str,
     expected_receipt_id: str,
+    *,
+    cache_files=False,
 ) -> str | None:
-    """Validate one receipt against registration, launch, and rollout header."""
+    """Validate one private receipt against registration, launch, and rollout header."""
 
     agent_id = registration["agent_id"]
     project_key = registration["project_key"]
-    index_path = os.path.join(SESSION_INDEX_DIR, f"{agent_id}.json")
     try:
-        with open(index_path, encoding="utf-8") as handle:
-            record = json.load(handle)
-    except (OSError, ValueError):
+        record = _read_codex_receipt(agent_id)
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(record, dict):
         return None
@@ -7434,46 +9571,22 @@ def _verified_codex_index(
     transcript_path = record.get("transcript_path")
     if session_id != expected_session_id:
         return None
-    if not isinstance(transcript_path, str) or not transcript_path.endswith(".jsonl"):
+    if not isinstance(transcript_path, str):
         return None
-    real_transcript = os.path.realpath(transcript_path)
-    if not os.path.isfile(real_transcript):
-        # Receipts written before #58 kept the child CODEX_HOME route.  Normal
-        # cleanup removes that directory but leaves the shared rollout intact.
-        # Recover only this exact legacy layout; an arbitrary missing receipt
-        # path must never turn into a scan of the user's Codex history.
-        if not os.path.isabs(transcript_path) or not _valid(session):
-            return None
-        recorded_path = os.path.abspath(os.path.expanduser(transcript_path))
-        child_sessions = os.path.abspath(
-            os.path.join(
-                RUNTIME_DIR,
-                "child-agents",
-                f"{session}.codex-home",
-                "sessions",
-            )
-        )
+    transcript_path = _resolve_codex_rollout(session, transcript_path)
+    if transcript_path is None:
+        return None
+    if transcript_path.endswith(".jsonl.zst"):
+        rollout = _codex_rollout_api()
         try:
-            if os.path.commonpath([recorded_path, child_sessions]) != child_sessions:
-                return None
-            relative = os.path.relpath(recorded_path, child_sessions)
-        except ValueError:
-            return None
-        source_home = os.path.expanduser(
-            os.environ.get("CODEX_HOME") or "~/.codex"
-        )
-        source_sessions = os.path.realpath(os.path.join(source_home, "sessions"))
-        recovered = os.path.realpath(os.path.join(source_sessions, relative))
-        try:
-            if os.path.commonpath([recovered, source_sessions]) != source_sessions:
-                return None
-        except ValueError:
-            return None
-        if not os.path.isfile(recovered):
-            return None
-        real_transcript = recovered
-        transcript_path = recovered
-    header_session_id, _cwd = _codex_meta(real_transcript)
+            header_session_id, _cwd = rollout["archive_metadata"](transcript_path)
+        except rollout["ArchiveError"] as exc:
+            raise _ResumeCapabilityError(exc.code, RESUME_CAPABILITY_MESSAGES[exc.code]) from exc
+        if header_session_id != session_id:
+            raise _ResumeCapabilityError("id_mismatch", _CODEX_BINDING_REASONS["id_mismatch"])
+    else:
+        path = os.path.realpath(transcript_path)
+        header_session_id, _cwd = _roster_codex_meta(path) if cache_files else _codex_meta(path)
     if header_session_id != session_id:
         return None
     return transcript_path
@@ -7495,10 +9608,29 @@ _CODEX_BINDING_REASONS = {
     "receipt_missing": "This run's verified history receipt is unavailable.",
     "invalid_binding": "History binding is unconfirmed because this launch's registration binding is invalid.",
     "disabled": "This session is configured not to save transcript history.",
+    "zstd_unavailable": RESUME_CAPABILITY_MESSAGES["zstd_unavailable"],
+    "compressed_history_invalid": RESUME_CAPABILITY_MESSAGES["compressed_history_invalid"],
 }
 
 
-def _codex_history_binding(session: str, *, now: float | None = None) -> dict:
+def _read_roster_history_json(path, *, cache_files):
+    def read():
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return None
+
+    if cache_files:
+        version = file_version(path, follow_symlinks=True)
+        if version is not None and version[2] <= 65536:
+            return _ROSTER_HISTORY_FILES.get(("record", path),
+                                             lambda: file_version(path, follow_symlinks=True), read)
+    return read()
+
+
+def _codex_history_binding(session: str, *, now: float | None = None, cache_files=False,
+                           pane_launch_id: str | None = None) -> dict:
     """Return visible binding state for the current launch, never a guess."""
 
     registration = _codex_registration(session)
@@ -7509,11 +9641,7 @@ def _codex_history_binding(session: str, *, now: float | None = None) -> dict:
             "history_binding_reason_code": "invalid_binding",
         }
     launch_path = os.path.join(CODEX_LAUNCH_DIR, f"{registration['agent_id']}.json")
-    try:
-        with open(launch_path, encoding="utf-8") as handle:
-            launch = json.load(handle)
-    except (OSError, ValueError):
-        launch = None
+    launch = _read_roster_history_json(launch_path, cache_files=cache_files)
     launch_kind = launch.get("launch_kind") if isinstance(launch, dict) else None
     resume_session_id = (
         launch.get("resume_session_id") if isinstance(launch, dict) else None
@@ -7549,6 +9677,7 @@ def _codex_history_binding(session: str, *, now: float | None = None) -> dict:
         and launch.get("project_key") == registration["project_key"]
         and isinstance(launch.get("launch_id"), str)
         and bool(launch.get("launch_id"))
+        and (pane_launch_id is None or launch["launch_id"] == pane_launch_id)
         and launch_kind in {"startup", "resume"}
         and resume_fields_valid
         and type(launch.get("binding_conflicted")) is bool
@@ -7595,23 +9724,6 @@ def _codex_history_binding(session: str, *, now: float | None = None) -> dict:
 
     claimed_session_id = launch.get("claimed_session_id")
     receipt_id = launch.get("receipt_id")
-    transcript = None
-    if isinstance(claimed_session_id, str) and isinstance(receipt_id, str):
-        transcript = _verified_codex_index(
-            session,
-            registration,
-            launch["launch_id"],
-            claimed_session_id,
-            receipt_id,
-        )
-    if transcript:
-        return {
-            "history_binding": "bound",
-            "history_binding_reason": "",
-            "history_binding_reason_code": "bound",
-            "history_session_id": claimed_session_id,
-            "transcript_path": transcript,
-        }
 
     # Codex 0.156 emits SessionStart(resume) on the first submitted prompt,
     # not when the REPL opens.  Until that hook claims this fresh expectation,
@@ -7619,30 +9731,33 @@ def _codex_history_binding(session: str, *, now: float | None = None) -> dict:
     # The nonce pair, registration, requested ID, and rollout header are all
     # revalidated here. Any hook transition sets a current receipt nonce (or a
     # conflict), so this fallback cannot survive a failed/conflicting claim.
-    if (
+    index_target = None
+    if isinstance(claimed_session_id, str) and isinstance(receipt_id, str):
+        index_target = launch["launch_id"], claimed_session_id, receipt_id
+    elif (
         launch_kind == "resume"
         and claimed_session_id is None
         and receipt_id is None
         and launch.get("binding_conflicted") is False
     ):
-        fallback = _verified_codex_index(
-            session,
-            registration,
-            fallback_launch_id,
-            resume_session_id,
-            fallback_receipt_id,
-        )
-        if fallback:
+        index_target = fallback_launch_id, resume_session_id, fallback_receipt_id
+    if index_target is not None:
+        try:
+            transcript = _verified_codex_index(session, registration, *index_target, cache_files=cache_files)
+        except _ResumeCapabilityError as exc:
+            return {"history_binding": "unconfirmed", "history_binding_reason_code": exc.code,
+                    "history_binding_reason": str(exc)}
+        if transcript:
             return {
                 "history_binding": "bound",
                 "history_binding_reason": "",
                 "history_binding_reason_code": "bound",
-                "history_session_id": resume_session_id,
-                "transcript_path": fallback,
+                "history_session_id": index_target[1],
+                "transcript_path": transcript,
             }
 
     reason = launch.get("last_reason")
-    if reason not in _CODEX_BINDING_REASONS or reason == "disabled":
+    if not isinstance(reason, str) or reason not in _CODEX_BINDING_REASONS or reason == "disabled":
         reason = "receipt_missing" if reason == "bound" else "hook_not_observed"
     observed_at = time.time() if now is None else float(now)
     expected_at = launch.get("expected_at")
@@ -7694,6 +9809,22 @@ def _codex_transcript_path(session: str) -> str | None:
     return _codex_indexed_transcript(session)
 
 
+def _codex_resume_history_reason(session: str) -> str:
+    reason = _codex_history_binding(session)["history_binding_reason_code"]
+    return reason if reason in {"zstd_unavailable", "compressed_history_invalid"} else "no_history"
+
+
+def _codex_archive_events(path: str, session_id: str, limit: int) -> tuple[list[dict], bool]:
+    events = deque(maxlen=limit) if limit > 0 else []
+    count = 0
+    with contextlib.closing(_codex_rollout_api()["archive_lines"](path, session_id)) as lines:
+        for line in lines:
+            parsed = _codex_line_events(line.decode("utf-8", errors="replace"))
+            events.extend(parsed)
+            count += len(parsed)
+    return list(events), bool(limit > 0 and count > limit)
+
+
 def _events_from_codex_jsonl(path: str) -> list[dict]:
     """Codex rollout JSONL を Claude 互換の events list に正規化する。
 
@@ -7722,12 +9853,12 @@ def _codex_line_events(line: str) -> list[dict]:
         return []
     try:
         o = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return []
     if not isinstance(o, dict) or o.get("type") != "response_item":
         return []
-    payload = o.get("payload") or {}
-    if payload.get("type") != "message":
+    payload = o.get("payload")
+    if not isinstance(payload, dict) or payload.get("type") != "message":
         return []
     role = payload.get("role")
     if role not in ("user", "assistant"):
@@ -7745,7 +9876,7 @@ def _codex_line_events(line: str) -> list[dict]:
         btype = blk.get("type", "text")
         txt = blk.get("text", "") or ""
         # Codex は input_text / output_text を使う (Claude の text と等価)
-        if btype in ("text", "input_text", "output_text") and txt.strip():
+        if btype in ("text", "input_text", "output_text") and isinstance(txt, str) and txt.strip():
             events.append({"role": role, "kind": "text", "text": txt, "ts": ts})
         elif btype in ("image", "image_url", "input_image"):
             events.append({"role": role, "kind": "image", "text": "", "ts": ts})
@@ -7846,11 +9977,12 @@ def history_payload(session: str, limit: int) -> dict:
         }
     # codex agent は Claude 用 selfref 探索だと子の transcript を誤マッチする
     # ため、program で先に分岐する（do_resume と同じ理由）。
+    binding = {}
     if program.startswith("codex"):
-        path = _codex_transcript_path(session)
+        binding = _codex_history_binding(session)
+        path = binding.get("transcript_path")
         if not path:
             if program in {"codex", "codex-cli"}:
-                binding = _codex_history_binding(session)
                 return {"ok": False, "error": binding["history_binding_reason"], **binding}
             return {"ok": False, "error": "Codex transcript history binding is unconfirmed"}
         is_codex = True
@@ -7858,7 +9990,8 @@ def history_payload(session: str, limit: int) -> dict:
         path = _transcript_path(session)
         is_codex = False
         if not path:
-            path = _codex_transcript_path(session)
+            binding = _codex_history_binding(session)
+            path = binding.get("transcript_path")
             is_codex = bool(path)
     else:
         return {
@@ -7873,7 +10006,19 @@ def history_payload(session: str, limit: int) -> dict:
         }
     line_events = _codex_line_events if is_codex else _claude_line_events
     window = {}
-    if limit > 0:
+    if is_codex and path.endswith(".jsonl.zst"):
+        try:
+            events, has_more = _codex_archive_events(path, binding["history_session_id"], limit)
+        except _codex_rollout_api()["ArchiveError"] as exc:
+            reason = _CODEX_BINDING_REASONS[exc.code]
+            return {"ok": False, "error": reason, "history_binding": "unconfirmed",
+                    "history_binding_reason": reason, "history_binding_reason_code": exc.code}
+        total = len(events)
+        if limit > 0:
+            window = {"history_window": "tail", "has_more": has_more}
+        elif limit < 0:
+            events = events[-limit:]
+    elif limit > 0:
         # Only the newest `limit` events are shown: read them from the end.
         # The total is not counted (that needs the whole file), so `total`
         # equals `shown` and `has_more` says whether older events exist.
@@ -7921,10 +10066,20 @@ def history_payload(session: str, limit: int) -> dict:
 #   recipient 側は message_recipients 経由なので 1 message に複数 recipient
 #   ある場合は DISTINCT で重複排除しつつ「a と b が含まれる」 message を返す。
 # --------------------------------------------------------------------------- #
+_EDGE_QUALIFIED_NAME_RE = re.compile(r"[A-Za-z0-9_.\-]+@[A-Za-z0-9_.\-]+")
+
+
+def _edge_agent_name_valid(name: str) -> bool:
+    # Local Mail keeps a remote counterpart as "Name@peer-label". The edge
+    # drawer needs those names to read both directions from the local DB, but
+    # this relaxation stays local to /api/edge-messages.
+    return _valid(name) or (len(name) <= 128 and _EDGE_QUALIFIED_NAME_RE.fullmatch(name) is not None)
+
+
 def edge_messages_payload(a: str, b: str, limit: int = 60) -> dict:
     if not a or not b:
         return {"ok": False, "error": "a and b required"}
-    if not (_valid(a) and _valid(b)):
+    if not (_edge_agent_name_valid(a) and _edge_agent_name_valid(b)):
         return {"ok": False, "error": "invalid agent name"}
     project_key = _project_key()
     if not project_key:
@@ -8265,6 +10420,7 @@ def agent_history_payload(name: str = "", hours: int | None = 24,
                     FROM agents a
                     JOIN projects p ON p.id = a.project_id
                     WHERE p.human_key = ? AND a.name = ?
+                      AND COALESCE(a.program, '') != 'peer-mail'
                     ORDER BY a.last_active_ts DESC
                     LIMIT 1
                     """,
@@ -8516,15 +10672,19 @@ try:
     from dashboard.terminal_state import (
         _ASK_CODEX_RE, _ASK_Q_RE, _CTX_CODEX_LEFT_RE,
         _CTX_CODEX_USED_RE, _CTX_RE, _QUESTION_RE, _WORK_CLAUDE_TASK_RE, _WORK_CODEX_RE,
-        _WORK_RE, codex_model_effort, compact_readiness, compact_refusal,
-        current_modal_activity, reader_compaction,
+        _WORK_RE, _CODEX_WEEKLY_CONTINUATION_RE, CODEX_PROMPT_ROWS, _codex_empty_prompt,
+        CODEX_STATUS_MODEL_RE as _CODEX_MODEL_FOOTER_RE, codex_composer_footer,
+        codex_inline_weekly_valid, codex_model_effort, compact_readiness, compact_refusal,
+        current_modal_activity, normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
     )
 except ModuleNotFoundError:
     from terminal_state import (
         _ASK_CODEX_RE, _ASK_Q_RE, _CTX_CODEX_LEFT_RE,
         _CTX_CODEX_USED_RE, _CTX_RE, _QUESTION_RE, _WORK_CLAUDE_TASK_RE, _WORK_CODEX_RE,
-        _WORK_RE, codex_model_effort, compact_readiness, compact_refusal,
-        current_modal_activity, reader_compaction,
+        _WORK_RE, _CODEX_WEEKLY_CONTINUATION_RE, CODEX_PROMPT_ROWS, _codex_empty_prompt,
+        CODEX_STATUS_MODEL_RE as _CODEX_MODEL_FOOTER_RE, codex_composer_footer,
+        codex_inline_weekly_valid, codex_model_effort, compact_readiness, compact_refusal,
+        current_modal_activity, normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
     )
 # --------------------------------------------------------------------------- #
 # Agent runtime probe — コンテキスト残量(HP) + 動作状態を tmux ペインから読む
@@ -8581,48 +10741,17 @@ _WIN_TRUNC_RE = re.compile(
     r"(?im)^\s*Model:\s*[^\n]*\bwith\s+([\d.]+\s*[MK])\s+"
     r"con(?:t(?:e(?:x(?:t)?)?)?)?(?:[.…]{1,3})?\)?\s*$"
 )
-# 実モデル: pane のステータスバーに出る文字列を直読み。
-#   Claude Code: "| Opus 4.6 | ctx: 59% used"
-#   Codex:       "gpt-5.4 xhigh · Context 46% left"
-# 登録時 model 文字列は warm pool claim 等で書き換わるため信用しない。
-#   2026-09-04: Fable/Mythos を追加。未知の Claude family だと statusline を
-#   素通りし、末尾10行の会話中に出た "gpt-5.6" を実モデルと誤読して provider
-#   まで openai に化けた（ProOpus が cockpit で Codex 表示になった実害）。
-#   同時に、ctx 表示と同じ行（= statusline）を最優先で読むようにし、会話中の
-#   モデル名（"gpt-5.6-sol に委任"）を statusline より先に拾わないようにする。
-_CODEX_EFFORT = r"(?:low|medium|high|xhigh|max|ultra)"
-# Codex shows an ID ("gpt-5.6-terra medium · ~/dir") or a display name
-# ("GPT-6.1 Terra max · ~/dir"); an effort word must never be the variant.
-_CODEX_MODEL_FOOTER_RE = re.compile(
-    rf"^\s*gpt-\S+(?: (?!{_CODEX_EFFORT}\b)[a-z0-9_]+(?:-[a-z0-9_]+)*)?"
-    rf"\s+{_CODEX_EFFORT}\s+[·•]", re.IGNORECASE)
-_CODEX_WEEKLY_FIELD = r"weekly (?:100|[1-9]?\d)% left"
-_CODEX_WEEKLY_FIELD_RE = re.compile(_CODEX_WEEKLY_FIELD)
-_CODEX_INLINE_WEEKLY_RE = re.compile(r"·\s*(weekly\b[^·]*)")
-_CODEX_WRAPPED_FOOTER_RE = re.compile(
-    rf"(?:(?:~?[/\\]|[A-Za-z]:[/\\])[^·]+ · )?{_CODEX_WEEKLY_FIELD}")
-_CODEX_WEEKLY_CONTINUATION_RE = re.compile(rf"·\s*{_CODEX_WEEKLY_FIELD}")
-_CODEX_CONTEXT_FIELD = r"Context (?:100|[1-9]?\d)% (?:left|used)"
-_CODEX_CWD_FIELD = r"(?:~|(?:~?[/\\]|[A-Za-z]:[/\\])[^·]*)"
-_CODEX_STARTUP_MODEL_FIELDS_RE = re.compile(
-    rf" (?:{_CODEX_CONTEXT_FIELD}|(?:{_CODEX_CONTEXT_FIELD} · )?{_CODEX_CWD_FIELD}"
-    rf"(?: · (?:{_CODEX_WEEKLY_FIELD}|(?!weekly\b)\S.*))?)")
-_CODEX_TASK_FOOTER_FIELDS_RE = re.compile(
-    rf" (?:{_CODEX_CONTEXT_FIELD} · )?{_CODEX_CWD_FIELD} ·(?: (?!weekly\b)\S.*)?")
-_CODEX_WEEKLY_FRAGMENT_RE = re.compile(r"\bweekly(?: +\d+%|$)")
-_CODEX_SHORTCUT_ROW_RE = re.compile(
-    r"  (?:(?:← for agents(?: · \? for shortcuts)?|\? for shortcuts)"
-    r"(?: +⚠ \d+ warnings? · f2 to view)?|⚠ \d+ warnings? · f2 to view)")
-_CODEX_STARTUP_ROW = "  Waiting for startup  · esc cancel"
-_CODEX_USAGE_WARNING_RE = re.compile(r" +⚠ weekly limit: only (?:100|[1-9]?\d)% left · /status")
+_CODEX_USAGE_WINDOW = r"(?:5h|daily|weekly|monthly|annual|(?:secondary )?usage)"
+_CODEX_USAGE_PERCENT = r"(?:100|[1-9]?\d|<1)%"
+# Codex falls back to a shorter notice when the composer has less space.
+_CODEX_USAGE_WARNING_RE = re.compile(
+    rf" *⚠ {_CODEX_USAGE_WINDOW}(?:"
+    rf" limit: (?:only )?{_CODEX_USAGE_PERCENT} left"
+    r"(?: · resets at (?:(?:[01]\d|2[0-3]):[0-5]\d|(?:[1-9]|1[0-2]):[0-5]\d [AP]M)"
+    r"(?: on (?:[1-9]|[12]\d|3[01]) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec))?)?"
+    r"(?: · /status)?"
+    rf"| {_CODEX_USAGE_PERCENT} left)")
 _NUMBERED_OPTION_RE = re.compile(r"\d+[.)](?:\s|$)")
-_PANE_CODE_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
-_MODEL_PANE_RE = re.compile(
-    r"\b(Opus|Sonnet|Haiku|Fable|Mythos)\s+(\d+(?:\.\d+)?)\b"
-    r"|\b(gpt-\d+(?:\.\d+)?)(?:-([a-z0-9_]+(?:-[a-z0-9_]+)*)"
-    rf"| (?!{_CODEX_EFFORT}\b)([a-z0-9_]+(?:-[a-z0-9_]+)*)(?=\s+{_CODEX_EFFORT}\s+[·•]))?\b",
-    re.IGNORECASE,
-)
 _STATUSLINE_HINT_RE = re.compile(
     r"ctx:\s*\d+%\s*used|Context\s+\d+%\s*(?:left|used)"
     # Codex footer before any context is used: "gpt-5.6-terra medium · ~/dir"
@@ -8639,41 +10768,89 @@ _CLIPPED_CTX_STATUS_RE = re.compile(
     re.IGNORECASE)
 
 
-def _pane_model_from(tail: str) -> str | None:
-    """末尾行群から実モデル名を読む。statusline（ctx 表示・Codex footer・
-    ``Model:`` 行）だけを見る。会話本文は読まない。
+_MODEL_RULE = re.compile(r"[─━]{8,}(?: +[^─━\s][^\n]*? +[─━]+)?")
+_CLAUDE_MODEL_FIELD = re.compile(
+    r"(?:Claude )?(Opus|Sonnet|Haiku|Fable|Mythos) (\d+(?:\.\d+)?)"
+    r"(?: \([\d.]+\s*[MK] context\))?", re.IGNORECASE)
+_CLAUDE_MODEL_MODE = re.compile(r"(?:⏵⏵ (?:auto mode|accept edits) on|⏸ manual mode on)(?:\s.*)?")
+_AGY_MODEL_EFFORT = r"low|medium|high|xhigh|max"
+_AGY_MODEL_ID = r"gemini[- ]\d+(?:\.\d+)?(?:[- ][a-z][a-z0-9]{0,30}){0,4}"
+_AGY_MODEL_FOOTER = re.compile(
+    r"(?:(?:\? for shortcuts|esc to (?:cancel|interrupt))\s{2,})?"
+    r"(?:(?P<mode>auto|plan|accept[- ]edits)\s+·\s+)?"
+    rf"(?P<model>{_AGY_MODEL_ID})(?: \((?P<label_effort>{_AGY_MODEL_EFFORT})\))?"
+    rf"(?:\s+·\s+(?P<effort>{_AGY_MODEL_EFFORT}))?", re.IGNORECASE)
+_AGY_CONTROL_HINTS = {"? for shortcuts", "esc to cancel", "esc to interrupt"}
+_AGY_MENU_CONTINUATION_RE = re.compile(
+    r"(?:[2-9]|[1-9]\d+)[.)](?:\s.*)?|esc to cancel|enter to (?:select|confirm|submit)"
+    r"|↑/↓ Navigate(?: · (?:tab Amend(?: · ctrl\+g edit/expand command)?"
+    r"|enter Select(?: · (?:tab Complete|esc Skip))?|space Toggle · enter Submit · esc Skip))?",
+    re.IGNORECASE)
+_AGY_RULE = re.compile(r"[─━]{8,}")
+_AGY_PROMPT = re.compile(r">(?:[ \t]+(.*))?")
+_AGY_TIMER = re.compile(
+    r" *● \[(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\] (?:\d+[hms](?: \d+[ms]){0,2}) timer running")
+_AGY_WORK = re.compile(
+    r"[⠁-⣿] (?:Working|Running command)(?:\.{3}|…)(?: (?:\d+h )?(?:\d+m )?\d+s)?")
+_CLAUDE_WARNING_START = re.compile(r"( {2,})⚠️?[ \t]+(\S.*)")
+_CLAUDE_WRAPPED_PROGRESS = re.compile(
+    r"\((?:running [^()·]{1,80} · )?(?:(\d+)h )?(?:(\d+)m )?(\d+)s"
+    r"(?: · (?:[↑↓] [\d.,]+[kKmM]? tokens|thinking|thought for \d+s))*\)")
+_CLAUDE_UPDATE_NOTICE = re.compile(
+    r" *✔ Update installed · (?:/restart to apply|Restart to update|Restart to u…)")
+_HARNESS_MODEL_PROVIDER = {"claude": "anthropic", "codex": "openai", "antigravity": "google"}
 
-    2026-09-07 WSL2 実害: statusline 未設定の Claude Code 親が「gpt-5.6-terra
-    の子に委任」と話しただけで、末尾全体フォールバックが gpt-5.6 を実モデルと
-    誤読し、cockpit で Codex 表示になった。statusline が無いペインは None を
-    返し、ORRERY Mail の登録（program / model）に判断を委ねる。"""
-    # Prefer the actual footer below the unindented Codex composer. Quoted
-    # footer-shaped text in an unsent draft must not override the real model.
-    for src in reversed(tail.splitlines()):
-        if re.fullmatch(r"›(?:\s+.*)?", src):
-            break
-        if not _STATUSLINE_HINT_RE.search(src):
-            continue
-        mm = _MODEL_PANE_RE.search(src)
-        if not mm:
-            continue
-        if mm.group(1):  # Claude family
-            return f"{mm.group(1).title()} {mm.group(2)}"
-        base, variant = mm.group(3), mm.group(4) or mm.group(5)
-        return f"{base}-{variant}" if variant else base
+
+def _model_composer(rows, glyph):
+    """A current input box immediately before its status, including wrapped drafts."""
+    if len(rows) < 3 or not _MODEL_RULE.fullmatch(rows[-1].strip()):
+        return False
+    for index in range(len(rows) - 3, -1, -1):
+        if _MODEL_RULE.fullmatch(rows[index].strip()):
+            prompt = re.fullmatch(rf"{glyph}(?:[ \t]+(.*))?", rows[index + 1])
+            return bool(prompt and not _NUMBERED_OPTION_RE.match(prompt[1] or ""))
+    return False
+
+
+def _pane_model_from(rows):
+    """Read model fields from the current native status, outside the conversation."""
+    rows = [row.rstrip() for row in rows if row.strip()]
+    if rows and _CLAUDE_MODEL_MODE.fullmatch(rows[-1].strip()):
+        rows.pop()
+    if not rows:
+        return None
+    status = rows[-1].strip()
+    if _model_composer(rows[:-1], "❯"):
+        fields = [field.strip() for field in status.split("|")]
+        for model, metric in zip(fields, fields[1:]):
+            name = _CLAUDE_MODEL_FIELD.fullmatch(model.removeprefix("[").removesuffix("]"))
+            if name and (_CTX_RE.fullmatch(metric) or re.fullmatch(r"5h \d+% left", metric)):
+                return f"{name[1].title()} {name[2]}"
+    if (footer := _AGY_MODEL_FOOTER.fullmatch(status)) and _model_composer(rows[:-1], ">"):
+        model = footer["model"].lower().replace(" ", "-")
+        effort = (footer["effort"] or footer["label_effort"] or "").lower()
+        return model + "-" + effort if effort and not model.endswith("-" + effort) else model
     return None
 
 
 def _pane_model_for(pane_model: str | None, program: str | None) -> str | None:
-    """pane 由来モデルを採用してよいか。登録 program が示す vendor と食い違う
-    読み（claude-code の pane から gpt-*）は捨てて登録側に任せる。"""
-    if not pane_model:
-        return None
-    registered = _provider_of(program)
-    observed = _provider_of(pane_model)
-    if registered and observed and registered != observed:
-        return None
-    return pane_model
+    expected = _HARNESS_MODEL_PROVIDER.get(agent_card.HARNESS_KIND.get(program))
+    return pane_model if not expected or _provider_of(pane_model) == expected else None
+
+
+def _agent_model_fields(pane_model, registered_model, program, *, registered_display=None):
+    kind = agent_card.HARNESS_KIND.get(program)
+    expected = _HARNESS_MODEL_PROVIDER.get(kind)
+    model = _pane_model_for(pane_model, program)
+    if expected and _provider_of(registered_model) not in ("", expected):
+        registered_model = registered_display = None
+    raw = model or registered_model or ""
+    display = (_display_model(model) if model else registered_display or _display_model(raw))
+    if kind == "antigravity" and re.fullmatch(_AGY_MODEL_ID, raw, re.IGNORECASE):
+        label = re.sub(rf"[- ](?:{_AGY_MODEL_EFFORT})$", "", raw, flags=re.IGNORECASE)
+        display = label.replace("-", " ").title()
+    provider = "" if kind in harness_runtime.HARNESSES else expected or _provider_of(raw or registered_display or program)
+    return {"model": display, "model_raw": raw, "provider": provider}
 
 # 稼働経過時間。work 中: スピナー行の先頭尺。
 #   Claude: "(2m 24s · ↓ … tokens …)"（区切り · = U+00B7）
@@ -8689,11 +10866,21 @@ _CODEX_INTERRUPT_END_RE = re.compile(
     r"(?: · Running hooks)?"
     r"(?: · (?:1 background terminal|(?:[2-9]|[1-9][0-9]+) background terminals)"
     r" running · /ps to view · /stop to close)?$")
+# Codex alternates between • and ◦ in terminals without true color.
+_CODEX_WORK_GLYPHS = "•▌●◦"
+_CODEX_BACKGROUND_WAIT_LABEL = "Waiting for background terminal"
+_CODEX_BACKGROUND_WAIT_PREFIX_RE = re.compile(
+    rf"[{_CODEX_WORK_GLYPHS}]\s+{_CODEX_BACKGROUND_WAIT_LABEL}\b")
+_CODEX_WORK_CLOCK = r"(?:(\d{1,16})h )?(?:([0-5]?\d)m )?([0-5]?\d)s"
 _CODEX_NATIVE_WORK_RE = re.compile(
-    r"[•▌●] (?:Working|Thinking|Starting MCP servers|Compacting context)(?= \(|…$)")
-_CODEX_BARE_WORK_RE = re.compile(r"[•▌●] (?:Working|Thinking) \(\d+ ?s\)")
+    rf"[{_CODEX_WORK_GLYPHS}] (?:Working|Thinking|Compacting context|{_CODEX_BACKGROUND_WAIT_LABEL}|"
+    r"Starting MCP servers(?: \(\d+/\d+\): .+)?) "
+    rf"\({_CODEX_WORK_CLOCK} • " + _CODEX_INTERRUPT_END_RE.pattern)
+_CODEX_BARE_WORK_RE = re.compile(rf"[{_CODEX_WORK_GLYPHS}] (?:Working|Thinking) \(\d+ ?s\)")
+_CODEX_BARE_BACKGROUND_WAIT_RE = re.compile(
+    rf"[{_CODEX_WORK_GLYPHS}] {_CODEX_BACKGROUND_WAIT_LABEL} \({_CODEX_WORK_CLOCK}\)")
 _CODEX_TRUNCATED_WORK_RE = re.compile(
-    r"^[•▌●]\s+(?:Working|Thinking)(?: \(([^\n]*))?…$")
+    rf"^[{_CODEX_WORK_GLYPHS}]\s+(?:Working|Thinking|{_CODEX_BACKGROUND_WAIT_LABEL})(?: \(([^\n]*))?…$")
 _CODEX_ELAPSED_PREFIX_RE = re.compile(
     r"\s*(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s\s*)?(\d*)\s*")
 _LAST_T_RE = re.compile(
@@ -8770,6 +10957,7 @@ _provider_stop = threading.Event()
 _turn_stall_monitor = None
 _turn_stall_thread = None
 _turn_stall_stop = threading.Event()
+_turn_stall_startup = None
 
 
 def _provider_generation(session: dict) -> str:
@@ -8832,7 +11020,10 @@ def _stall_parent(name: str, generation: str) -> str:
 def _provider_stall_samples(human_samples=None):
     samples = []
     sessions = tmux_state()
-    agents, _ = agentmail_state(instruction_names=())
+    try:
+        agents, _ = agentmail_state(instruction_names=())
+    except TypeError:
+        agents, _ = agentmail_state()
     tree = _process_tree_snapshot() if agents else None
     for name, session in sessions.items():
         agent = agents.get(name)
@@ -8881,7 +11072,8 @@ def _child_observation_mail(row: dict, subject: str, body: str, *, human=False,
                             stalled=False) -> str:
     """Revalidate lineage and use the child's canonical owner material."""
     name, parent = row["name"], row["parent"]
-    if not _valid(name) or not _valid(parent) or parent == name:
+    peer_parent = agent_card.peer_parent_address(parent)
+    if not _valid(name) or not (_valid(parent) or peer_parent) or parent == name:
         return "parent_unverified"
     session = tmux_state().get(name)
     generation = _human_wait_generation if human else _provider_generation
@@ -8896,7 +11088,7 @@ def _child_observation_mail(row: dict, subject: str, body: str, *, human=False,
     if not registration or registration["agent_id"] != row["agent_id"] or registration["project_key"] != row["project_key"]:
         return "parent_unverified"
     parents = None if human or stalled else {"codex", "codex-cli", "claude", "claude-code"}
-    if not _resume_registration(parent, parents):
+    if not peer_parent and not _resume_registration(parent, parents):
         return "parent_unverified"
     try:
         module = _child_resume_module()
@@ -8910,8 +11102,9 @@ def _child_observation_mail(row: dict, subject: str, body: str, *, human=False,
             return "parent_unverified"
     except Exception:
         return "parent_unverified"
+    recipient = f"@{parent}" if peer_parent else parent
     result = _mcp_call("send_message", dict(project_key=row["project_key"],
-        sender_name=name, sender_token=token, to=[parent], importance="high",
+        sender_name=name, sender_token=token, to=[recipient], importance="high",
         subject=subject, body_md=body), timeout=3)
     # An HTTP failure may occur after Mail commits. Never create a second send.
     if result.get("ok"):
@@ -8932,15 +11125,19 @@ def _stalled_turn_send(row: dict) -> str:
     return _child_observation_mail(row, *turn_stalls.message(row), stalled=True)
 
 
-def _stalled_turn_samples() -> list[dict]:
+def _stalled_turn_samples(rows=None) -> list[dict]:
     """Rows #680 already marked stalled, with their current owner material."""
     sessions = tmux_state()
+    if rows is None and not sessions:
+        return []
     samples = []
-    for row in build_agents():
+    for row in build_agents(defer_history=True) if rows is None else rows:
         if row.get("act_state") != "stalled" or row.get("stall_at") is None:
             continue
         name, session = row.get("name"), sessions.get(row.get("name"))
         if not _valid(name) or not session:
+            continue
+        if rows is not None and row.get("created") != session.get("created"):
             continue
         program = row.get("program") or ""
         registration = _resume_registration(name, {program} if program else None)
@@ -9140,30 +11337,168 @@ def _stop_provider_stall_monitor():
 
 
 def _start_turn_stall_monitor():
-    global _turn_stall_monitor, _turn_stall_thread
+    global _turn_stall_monitor, _turn_stall_thread, _turn_stall_startup
     if FRESH_MODE or GLOBAL_MODE or os.name == "nt" or _turn_stall_monitor is not None:
         return
     _turn_stall_stop.clear()
     _turn_stall_monitor = turn_stalls.Monitor(Path(RUNTIME_DIR) / "turn-stalls.json",
                                               _stalled_turn_send)
+    startup = _turn_stall_startup = _TurnStallStartup()
 
     def run():
+        global _turn_stall_startup
+        nonlocal startup
         while not _turn_stall_stop.is_set():
+            grace = 0
             try:
-                _turn_stall_monitor.tick(_stalled_turn_samples())
+                rows = None
+                if startup is not None:
+                    try:
+                        rows, grace = startup.first_rows(_turn_stall_stop)
+                    finally:
+                        if _turn_stall_startup is startup:
+                            _turn_stall_startup = None
+                        startup = None
+                if not _turn_stall_stop.is_set():
+                    samples = _stalled_turn_samples() if rows is None else _stalled_turn_samples(rows)
+                    _turn_stall_monitor.tick(samples)
             except Exception:
                 logging.exception("Stalled-turn observation failed")
-            _turn_stall_stop.wait(20)
+            rows = None
+            # Give the first request a head start without adding the grace
+            # period to the two observations needed to confirm a stop.
+            _turn_stall_stop.wait(_TURN_STALL_INTERVAL - grace)
 
     _turn_stall_thread = threading.Thread(target=run, name="stalled-turns", daemon=True)
-    _turn_stall_thread.start()
+    try:
+        _turn_stall_thread.start()
+    except Exception:
+        _turn_stall_startup = None
+        raise
 
 
 @atexit.register
 def _stop_turn_stall_monitor():
+    global _turn_stall_startup
     _turn_stall_stop.set()
+    startup, _turn_stall_startup = _turn_stall_startup, None
+    if startup is not None:
+        startup.stop()
     if _turn_stall_thread and _turn_stall_thread is not threading.current_thread():
         _turn_stall_thread.join(timeout=4)
+
+
+def _model_screen_rows(text):
+    rows = normalize_terminal(text).splitlines()[-45:]
+    fenced_rows = _pane_fenced_rows(rows)
+    return rows[max(fenced_rows, default=-1) + 1:]
+
+
+def _notice_rows(rows, fenced_rows, start, pattern, *, limit, marker="⚠", wrapped_only=False):
+    """Identify complete native diagnostics with adjacent indented continuations."""
+    matched = set()
+    for index in range(start, len(rows)):
+        joined = rows[index].rstrip()
+        if index in fenced_rows or not joined.lstrip().startswith(marker):
+            continue
+        end = index if not wrapped_only and pattern.fullmatch(joined) else None
+        for continuation in range(index + 1, min(index + limit, len(rows))):
+            row = rows[continuation].rstrip()
+            if continuation in fenced_rows or not row.startswith((" ", "\t")):
+                break
+            joined += " " + row.lstrip()
+            if pattern.fullmatch(joined):
+                end = continuation
+        if end is not None:
+            matched.update(range(index, end + 1))
+    return matched
+
+
+def _activity_boundary(value):
+    """Visible prompts, replies and controls interrupt a decoration or draft."""
+    return (value.startswith(("⏺", "❯", "›", ">", "```", "~~~", "Hooks need review",
+                              "Run this command?", "Allow calling this tool?", "Allow access to this URL?"))
+            or value.lower().startswith(("esc to ", "enter to ", "↑/↓"))
+            or _NUMBERED_OPTION_RE.match(value) or _ASK_Q_RE.match(value)
+            or _QUESTION_RE.search(value) or _ASK_CODEX_RE.match(value))
+
+
+def _claude_wrapped_progress(label):
+    task, ellipsis, progress = label.partition("…")
+    if ellipsis and _WORK_CLAUDE_TASK_RE.fullmatch(task + ellipsis):
+        return _CLAUDE_WRAPPED_PROGRESS.fullmatch(progress.strip())
+    return None
+
+
+def _agy_runtime_activity(lines, fenced_rows):
+    """Read an Antigravity status only at a complete current composer."""
+    start = max(0, len(lines) - 20)
+    rows = [(index, lines[index].rstrip())
+            for index in range(start, len(lines)) if lines[index].strip()]
+    if not rows:
+        return None
+    footer_index, footer = rows.pop()
+    status = _AGY_MODEL_FOOTER.fullmatch(footer.strip())
+    if not status or not status["mode"]:
+        return None
+    if rows and rows[-1][1].strip() in _AGY_CONTROL_HINTS:
+        rows.pop()
+    if not rows or not _AGY_RULE.fullmatch(rows[-1][1].strip()):
+        return None
+    _, lower_rule = rows.pop()
+    timers = _notice_rows(lines, fenced_rows, start, _AGY_TIMER, limit=3, marker="●")
+    if rows and rows[-1][0] in timers:
+        while rows and rows[-1][0] in timers:
+            rows.pop()
+        if not rows or not _AGY_RULE.fullmatch(rows[-1][1].strip()):
+            return None
+        _, lower_rule = rows.pop()
+    # Keep the border's column and start at the outermost eligible pair.
+    for offset in range(1, len(rows)):
+        upper_index, upper_rule = rows[offset - 1]
+        prompt_index, row = rows[offset]
+        if (upper_rule != lower_rule or prompt_index != upper_index + 1
+                or upper_index in fenced_rows or prompt_index in fenced_rows):
+            continue
+        prompt = _AGY_PROMPT.fullmatch(row)
+        if prompt is None:
+            continue
+        if _NUMBERED_OPTION_RE.match(prompt[1] or ""):
+            # A past menu has a continuation before the next divider.
+            if offset + 1 < len(rows):
+                next_index, next_row = rows[offset + 1]
+                next_row = next_row.strip()
+                if next_index not in fenced_rows and (
+                    _AGY_MENU_CONTINUATION_RE.fullmatch(next_row)
+                    or (next_row.lower().startswith("esc to cancel  ")
+                        and (approval_footer := _AGY_MODEL_FOOTER.fullmatch(next_row))
+                        and approval_footer["mode"] and approval_footer["effort"])
+                ):
+                    continue
+            return None
+        break
+    else:
+        return None
+    if any(index in fenced_rows for index in range(prompt_index, footer_index + 1)):
+        return None
+    for index, draft in rows[offset + 1:]:
+        value = draft.strip()
+        if quote := _AGY_PROMPT.fullmatch(value):
+            value = quote[1] or ""
+        if (_AGY_RULE.fullmatch(value) or index in timers
+                or _AGY_WORK.fullmatch(value) or _activity_boundary(value)):
+            return None
+    del rows[offset:]
+    # A top border and a native timer can sit between the spinner and prompt.
+    for index, row in reversed(rows[-5:]):
+        if index in fenced_rows:
+            break
+        if _AGY_RULE.fullmatch(row.strip()) or index in timers:
+            continue
+        if _AGY_WORK.fullmatch(row):
+            return "work", row
+        break
+    return "wait", ""
 
 
 def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
@@ -9175,24 +11510,9 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     This is display observation only; compact admission uses terminal_state.
     """
     lines = text.splitlines()
-    fenced_rows = set()
-    fence = ""
-    opening = 0
-    explicit_opening = False
-    for index, line in enumerate(lines):
-        marker = _PANE_CODE_FENCE_RE.fullmatch(line)
-        if not marker or (marker[1][0] == "`" and "`" in marker[2]):
-            continue
-        delimiter, info = marker[1], marker[2].strip()
-        if fence and delimiter.startswith(fence) and not info:
-            fenced_rows.update(range(opening, index + 1))
-            fence = ""
-        elif not fence or (info and not explicit_opening):
-            opening, fence, explicit_opening = index, delimiter, bool(info)
-    # A clipped pane can start inside a fence. A lone, untagged delimiter
-    # may close that block. An info string identifies an unmatched opener.
-    if fence and explicit_opening:
-        fenced_rows.update(range(opening, len(lines)))
+    fenced_rows = _pane_fenced_rows(lines)
+    if agy := _agy_runtime_activity(lines, fenced_rows):
+        return agy
 
     def rule(line):
         # Newer Claude Code may label the input border with the session name
@@ -9234,123 +11554,119 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     def clipped_status(line):
         return _CLIPPED_CTX_STATUS_RE.search(line) is not None
 
-    def valid_inline_weekly_fields(row):
-        return all(_CODEX_WEEKLY_FIELD_RE.fullmatch(field.rstrip())
-                   for field in _CODEX_INLINE_WEEKLY_RE.findall(row))
+    def status_boundary(value):
+        return (_activity_boundary(value) or value.startswith(("●", "•"))
+                or (value and _is_activity_glyph(value[0])
+                    and ("…" in value or _LAST_T_RE.search(value))))
 
     def chrome(line):
         row = line.strip()
-        if _CODEX_MODEL_FOOTER_RE.match(row) and not valid_inline_weekly_fields(row):
+        if row.startswith("⚠") or status_boundary(row):
+            return False
+        if _CODEX_MODEL_FOOTER_RE.match(row) and not codex_inline_weekly_valid(row):
             return False
         return (not row or rule(row) or bool(_STATUSLINE_HINT_RE.search(row))
                 or clipped_status(row) or usage_footer(row) or mode_footer(row)
                 or _CODEX_WEEKLY_CONTINUATION_RE.fullmatch(row) is not None
                 or row.startswith(("? for shortcuts", "⏵", "←", "→")))
 
-    def codex_wrapped_chrome(suffix, *, allow_trailing_controls=True):
-        # Narrow panes can wrap the working directory and weekly usage across
-        # two extra rows. Join only indented rows after a model field separator.
-        rows = [row for row in suffix if row.strip()]
-        if (not rows or not _CODEX_MODEL_FOOTER_RE.match(rows[0]) or not rows[0].rstrip().endswith(" ·")
-                or not valid_inline_weekly_fields(rows[0])):
-            return False
-        for end in range(2, min(4, len(rows) + 1)):
-            continuation = rows[1:end]
-            if (all(row.startswith("  ") for row in continuation)
-                    and _CODEX_WRAPPED_FOOTER_RE.fullmatch(" ".join(row.strip() for row in continuation))):
-                return end == len(rows) or (allow_trailing_controls and all(chrome(row) for row in rows[end:]))
-        return False
+    def claude_footer(row):
+        return usage_footer(row) or mode_footer(row) or any(
+            _CTX_RE.fullmatch(field) or (field.startswith("ctx:") and clipped_status(field))
+            for field in (part.strip() for part in row.split("|"))
+        )
 
-    def codex_task_continuation(row):
-        # Match the footer's two-column inset and exclude terminal controls,
-        # quoted lines, fences, and numbered options from free-form task text.
-        value = row[2:]
-        return (row.startswith("  ") and value and value[0].isalnum()
-                and not _NUMBERED_OPTION_RE.match(value)
-                and "·" not in value
-                and not value.lower().startswith(("waiting for startup", "would you like to ", "hooks need review"))
-                and not _CODEX_WEEKLY_FRAGMENT_RE.search(value.rstrip())
-                and not (_ASK_Q_RE.match(value) or _QUESTION_RE.search(value) or _ASK_CODEX_RE.match(value)))
-
-    def terminal_columns(row):
-        return sum(2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1
-                   for char in row if unicodedata.category(char) not in {"Cf", "Me", "Mn"})
-
-    def plausible_task_wrap(rows, control_width):
-        # The status and control rows share the footer width. Wrapping the
-        # next word is plausible only if adding it exceeds that lower bound.
-        widths = [terminal_columns(row.rstrip()) for row in rows]
-        minimum_width = max(control_width, *widths)
-        return all(width + 1 + terminal_columns(row.split()[0]) > minimum_width
-                   for width, row in zip(widths[:-1], rows[1:]))
-
-    def codex_task_or_startup_chrome(suffix):
-        # The composer has a blank separator before the model row. Keep the
-        # expanded footer contiguous so that a separate block stays visible.
-        start = next((i for i, row in enumerate(suffix) if row.strip()), 0)
-        if start == 0:
-            return False
-        rows = suffix[start:]
-        while not rows[-1].strip():
-            rows.pop()
-        model = _CODEX_MODEL_FOOTER_RE.match(rows[0])
-        if (model is None or not rows[0].startswith("  ") or rows[0][2].isspace()
-                or any(not row.strip() for row in rows) or not valid_inline_weekly_fields(rows[0])):
-            return False
-
-        startup = shortcut = False
-        control_width = 0
-        for _ in range(2):
-            control = rows[-1].rstrip()
-            if control == _CODEX_STARTUP_ROW and not startup:
-                startup = True
-            elif _CODEX_SHORTCUT_ROW_RE.fullmatch(control) and not shortcut:
-                shortcut = True
-            else:
+    def claude_warnings(start):
+        # Accept a bounded block only between the lower rule and a real
+        # footer. Every continuation belongs to an indented warning head.
+        warning = set()
+        indent = None
+        for index in range(start, min(start + 9, len(lines))):
+            row = lines[index]
+            value = row.strip()
+            if index in fenced_rows or status_boundary(value):
                 break
-            control_width = max(control_width, terminal_columns(control))
-            rows.pop()
-        fields = rows[0][model.end():].rstrip()
-        complete_model = _CODEX_STARTUP_MODEL_FIELDS_RE.fullmatch(fields) is not None
-        if len(rows) == 1:
-            return startup and complete_model
-        if (startup and len(rows) == 2 and rows[1].startswith("  ·")
-                and _CODEX_WEEKLY_CONTINUATION_RE.fullmatch(rows[1].strip())):
-            return complete_model
-        if startup and codex_wrapped_chrome(rows, allow_trailing_controls=False):
-            head = fields.removesuffix(" ·")
-            return not head or _CODEX_STARTUP_MODEL_FIELDS_RE.fullmatch(head) is not None
-        return ((startup or shortcut) and 2 <= len(rows) <= 3
-                and _CODEX_TASK_FOOTER_FIELDS_RE.fullmatch(fields) is not None
-                and all(codex_task_continuation(row) for row in rows[1:])
-                and plausible_task_wrap(rows, control_width))
+            if not value:
+                indent = None
+                continue
+            if head := _CLAUDE_WARNING_START.fullmatch(row.rstrip()):
+                indent, value = head.groups()
+                if status_boundary(value):
+                    break
+            elif value.startswith("⚠"):
+                break
+            elif claude_footer(row):
+                return warning
+            elif indent is None or not row.startswith(indent):
+                break
+            if (rule(value) or _is_activity_glyph(value[0])
+                    or value.startswith(("●", "⏵", "⏸", "←", "→"))):
+                break
+            warning.add(index)
+        return set()
 
     # Only a complete composer suffix can supersede old modal text. Numbered
     # choices use the same pointer, but are not an ordinary input prompt.
     composer = None
-    extended_codex_footer = False
-    for index in range(len(lines) - 1, max(-1, len(lines) - 17), -1):
-        # Draft lines are indented, even when they quote a Claude or Codex prompt.
+    verified_codex = None
+    codex_warning_suffix = claude_warning_suffix = False
+    for index in range(len(lines) - 1, max(-1, len(lines) - CODEX_PROMPT_ROWS - 1), -1):
+        # Draft lines are indented, even when they quote a terminal prompt.
         prompt = re.fullmatch(r"[❯›](?:\s+(.*))?", lines[index])
         if index in fenced_rows or prompt is None or _NUMBERED_OPTION_RE.match(prompt[1] or ""):
             continue
         suffix = lines[index + 1:]
+        is_codex = lines[index].startswith("›")
+        if is_codex:
+            verified_codex = codex_composer_footer(suffix, prompt[1])
+            if verified_codex is None:
+                start = index + 1
+                if not _codex_empty_prompt(prompt[1]):
+                    # A draft's own warning-shaped lines are still draft.
+                    # Only inspect rows beyond its original blank separator.
+                    start = next((i + 1 for i in range(start, len(lines)) if not lines[i].strip()), len(lines))
+                warning = _notice_rows(lines, fenced_rows, start, _CODEX_USAGE_WARNING_RE, limit=5)
+                if warning:
+                    footer = [row for i, row in enumerate(suffix, index + 1) if i not in warning]
+                    verified_codex = codex_composer_footer(footer, prompt[1])
+                    codex_warning_suffix = verified_codex is not None
+            if verified_codex:
+                composer = index
+                break
+            # A model-shaped rejection cannot become an activity footer via
+            # the looser context-only and control-only display rules below.
+            if any(_CODEX_MODEL_FOOTER_RE.match(row) for row in suffix):
+                continue
+        if len(lines) - index > 16:
+            continue
         if not any(_STATUSLINE_HINT_RE.search(row) or clipped_status(row)
                    or usage_footer(row) or mode_footer(row)
                    or row.strip().startswith("? for shortcuts") for row in suffix):
             continue
-        extended_codex_footer = lines[index].startswith("›") and (
-            codex_task_or_startup_chrome(suffix) or codex_wrapped_chrome(suffix))
-        if extended_codex_footer or all(chrome(row) for row in suffix):
+        warning = set()
+        if (not is_codex and index > 0 and index - 1 not in fenced_rows
+                and rule(lines[index - 1]) and suffix and rule(suffix[0])):
+            warning = claude_warnings(index + 2)
+        if all(i in warning or chrome(row) for i, row in enumerate(suffix, index + 1)):
             composer = index
+            claude_warning_suffix = bool(warning)
             break
-    codex_composer = (composer is not None and lines[composer].startswith('›')
-        and any(_CTX_CODEX_LEFT_RE.search(row) or _CTX_CODEX_USED_RE.search(row)
-            or _CODEX_MODEL_FOOTER_RE.match(row)
-            for row in lines[composer + 1:]))
+    extended_codex_footer = verified_codex is not None and verified_codex.extended
+    codex_composer = (composer is not None and lines[composer].startswith("›")
+                      and (verified_codex is not None or any(
+                          _CTX_CODEX_LEFT_RE.search(row) or _CTX_CODEX_USED_RE.search(row)
+                          for row in lines[composer + 1:])))
     current = lines[:composer] if composer is not None else lines[:]
     while current and (not current[-1].strip() or (not extended_codex_footer and rule(current[-1]))):
         current.pop()
+    claude_decorated = claude_warning_suffix
+    if (composer is not None and composer > 0 and lines[composer].startswith("❯")
+            and rule(lines[composer - 1]) and current
+            and len(current) - 1 not in fenced_rows and _CLAUDE_UPDATE_NOTICE.fullmatch(current[-1])):
+        claude_decorated = True
+        current.pop()
+        while current and not current[-1].strip():
+            current.pop()
 
     # Only complete native queue chrome may expose the work block above it.
     queue_removed = False
@@ -9374,62 +11690,109 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     def timed_codex_work(row):
         return _ACTIVE_T_RE.search(row) and _WORK_RE.search(row) and _CODEX_INTERRUPT_END_RE.search(row)
 
-    if extended_codex_footer:
-        # Only native auxiliary rows may separate the spinner and composer.
-        # The first ordinary output row ends the search for current work.
-        for index in range(len(current) - 1, max(-1, len(current) - 26), -1):
+    generic_scan_stop = max(-1, len(current) - 26)
+    if codex_composer:
+        # Background waits, extended footers, and wrapped warnings require a current native status block.
+        scan_start = generic_scan_stop + 1
+        wrapped_warning_rows = (_notice_rows(current, fenced_rows, scan_start, _CODEX_USAGE_WARNING_RE,
+                                              limit=5, wrapped_only=True)
+                                if verified_codex is not None else set())
+        for index in range(len(current) - 1, scan_start - 1, -1):
             if index in fenced_rows:
                 break
             row = current[index].rstrip()
-            if not row or row.startswith("  └ Tip: ") or _CODEX_USAGE_WARNING_RE.fullmatch(row):
+            if not row or index in wrapped_warning_rows or _CODEX_USAGE_WARNING_RE.fullmatch(row):
                 continue
-            if _CODEX_NATIVE_WORK_RE.match(row) and (timed_codex_work(row)
-                    or _CODEX_BARE_WORK_RE.fullmatch(row) or _codex_truncated_work(row) is not None):
+            if extended_codex_footer and row.startswith("  └ Tip: "):
+                continue
+            if (codex_warning_suffix and row.startswith("  ") and index > scan_start
+                    and index - 1 not in fenced_rows):
+                glyph = current[index - 1].rstrip()
+                if len(glyph) == 1 and glyph in _CODEX_WORK_GLYPHS:
+                    row = f"{glyph} {row.lstrip()}"
+            # A single detail row is part of the spinner directly above it.
+            if row.startswith("  └ ") and index > scan_start and index - 1 not in fenced_rows:
+                row = current[index - 1].rstrip()
+            if (extended_codex_footer or codex_warning_suffix or wrapped_warning_rows
+                    or _CODEX_BACKGROUND_WAIT_PREFIX_RE.match(row)) and (
+                _CODEX_NATIVE_WORK_RE.fullmatch(row)
+                or _CODEX_BARE_WORK_RE.fullmatch(row)
+                or _CODEX_BARE_BACKGROUND_WAIT_RE.fullmatch(row)
+                or _codex_truncated_work(row) is not None
+            ):
                 return "work", row
             break
-        return "wait", ""
+        if extended_codex_footer or codex_warning_suffix:
+            return "wait", ""
+        # The generic scan may only see work below the newest wrapped warning.
+        generic_scan_stop = max(wrapped_warning_rows, default=generic_scan_stop)
 
     # The work marker must reach the end of this block, rather than merely
     # occur somewhere in the capture. A single exact interrupt hint remains a
     # supported minimal UI; prose mentioning that hint is not a control.
     def continuation(row):
         value = row.strip()
-        if not value:
+        if not value or (codex_composer and _CODEX_USAGE_WARNING_RE.fullmatch(row.rstrip())):
             return True
         return (row[:1].isspace()
-                and not value.startswith(("⏺", "•", "❯", "›", "```", "~~~", "Hooks need review"))
+                and value[0] not in _CODEX_WORK_GLYPHS
+                and not value.startswith(("⏺", "❯", "›", "```", "~~~", "Hooks need review"))
                 and not (_ASK_Q_RE.match(value) or _QUESTION_RE.match(value) or _ASK_CODEX_RE.match(value))
                 and not (_is_activity_glyph(value[0]) and _LAST_T_RE.search(value)))
+
+    def claude_widget_tail(rows):
+        rows = [row for row in rows if row.strip()]
+        return (not rows or (len(rows) > 1 and rows[0].startswith("  ")
+                            and rows[0].strip() == "Current tasks"
+                            and all(row.startswith("    ") and not _activity_boundary(row.strip())
+                                    for row in rows[1:])))
 
     # Retain the existing 25-line task-widget window. Only indented widget
     # continuations may follow a live work label; replies and later controls
     # end that block. The label itself still has at most two wrapped lines.
-    for start in range(len(current) - 1, max(-1, len(current) - 26), -1):
+    for start in range(len(current) - 1, generic_scan_stop, -1):
         block = current[start:]
+        # Background waits above a Codex composer were checked with the native block.
+        if codex_composer and _CODEX_BACKGROUND_WAIT_PREFIX_RE.match(block[0]):
+            continue
         if start in fenced_rows or not block[0].strip() or not all(continuation(row) for row in block[1:]):
             continue
         # Codex puts its work indicator at column zero. Indented copies may
         # appear in output immediately above a composer or queue.
         if block[0][0].isspace() and (
-                queue_removed or (codex_composer and block[0].lstrip()[0] in "•▌●")):
+                queue_removed or (codex_composer and block[0].lstrip()[0] in _CODEX_WORK_GLYPHS)):
             continue
         for width in range(1, min(3, len(block)) + 1):
             label = block[:width]
             if any(not row.strip() for row in label):
                 continue
             candidate = "\n".join(row.strip() for row in label)
-            if candidate == "esc to interrupt":
+            if claude_decorated:
+                if not claude_widget_tail(block[width:]):
+                    continue
+                if any("…" in row for row in label[:-1]):
+                    # A spinner can wrap its elapsed/token counters. Other
+                    # prose following its completed label is a boundary.
+                    joined = " ".join(row.strip() for row in label)
+                    if not _claude_wrapped_progress(joined):
+                        continue
+                    candidate = joined
+            if candidate == "esc to interrupt" and not claude_decorated:
                 return "work", candidate
-            if not (_is_activity_glyph(candidate[0]) or candidate[0] in "▌●"):
+            codex_glyph = candidate[0] in _CODEX_WORK_GLYPHS
+            if not (_is_activity_glyph(candidate[0]) or codex_glyph):
                 continue
             # Codex uses the same timed interrupt UI for MCP initialization.
             # It may append the exact background-terminal summary after the
             # hint; nothing else may follow it.
-            if width == 1 and candidate[0] in "•▌●" and timed_codex_work(candidate):
-                return "work", candidate
-            if (width == 1 and codex_composer and label[0].startswith(('•', '▌', '●'))
-                    and _codex_truncated_work(candidate) is not None):
-                return "work", candidate
+            if width == 1 and codex_glyph:
+                if timed_codex_work(candidate):
+                    return "work", candidate
+                if codex_composer and (
+                    _CODEX_BARE_WORK_RE.fullmatch(candidate)
+                    or _codex_truncated_work(candidate) is not None
+                ):
+                    return "work", candidate
             if width > 1 and len(label[0].strip()) == 1:
                 candidate = label[0].strip() + " " + " ".join(row.strip() for row in label[1:])
             match = _WORK_CODEX_RE.match(candidate) or _WORK_CLAUDE_TASK_RE.match(candidate)
@@ -9470,14 +11833,16 @@ def _parse_runtime(text: str, *, current_activity=None) -> dict:
         or _WIN_TRUNC_RE.search(tail_for_model)
     )
     ctx_window = re.sub(r"\s+", "", w.group(1)).upper() if w else None
-    # ペイン由来の実モデル (steruslineから抽出。末尾10行に限定して
-    # スクロールバッファ内のコード片やテキスト中の誤マッチを避ける)
-    pane_model = _pane_model_from(tail_for_model)
+    model_rows = _model_screen_rows(text)
+    card_model, card_effort = codex_model_effort(text)
+    pane_model = card_model.replace(" ", "-") if card_model else _pane_model_from(model_rows)
     act, work_block = current_activity or _runtime_activity(text)
     act = act or "wait"
     work_secs = work_disp = last_disp = None
     if act == "work":
-        t = _ACTIVE_T_RE.search(work_block)
+        t = _ACTIVE_T_RE.search(work_block) or _CODEX_BARE_BACKGROUND_WAIT_RE.fullmatch(work_block)
+        if t is None and "\n" in work_block:
+            t = _claude_wrapped_progress(" ".join(work_block.split()))
         if t:
             work_secs, work_disp = _dur(
                 int(t.group(1) or 0), int(t.group(2) or 0), int(t.group(3)))
@@ -9491,7 +11856,6 @@ def _parse_runtime(text: str, *, current_activity=None) -> dict:
         if ms:
             h, m, s = ms[-1]
             _, last_disp = _dur(int(h or 0), int(m or 0), int(s))
-    card_model, card_effort = codex_model_effort(tail_for_model)
     result = {"ctx_used": ctx_used, "act_state": act,
               "ctx_window": ctx_window, "work_secs": work_secs,
               "work_disp": work_disp, "last_disp": last_disp, "pane_model": pane_model}
@@ -9521,6 +11885,9 @@ def _prune_runtime_cache(sessions: dict[str, dict]) -> None:
             if generations.get(name) != generation:
                 _rt_cache.pop(name, None)
                 _provider_captures.pop(name, None)
+        for name, (_, (_, generation), _) in list(_NATIVE_CONTEXT_CACHE.items()):
+            if generations.get(name) != generation:
+                _NATIVE_CONTEXT_CACHE.pop(name, None)
         for name, (generation, _, _) in list(_human_wait_captures.items()):
             if generations.get(name) != generation:
                 _human_wait_captures.pop(name, None)
@@ -9555,7 +11922,7 @@ def _roster_tmux_observations(sessions, classifications):
             if program in harness_runtime.HARNESSES:
                 cache, generation = _NATIVE_CONTEXT_CACHE, (program, generation)
             hit = cache.get(name)
-            if not hit or hit[1] != generation or now - hit[0] >= _RT_TTL:
+            if _fresh_roster_observation() or not hit or hit[1] != generation or now - hit[0] >= _RT_TTL:
                 captures[name] = ('-J', *_runtime_capture_suffix(program))
     if captures or variables:
         try:
@@ -9583,12 +11950,13 @@ def _runtime_screen(target, program=None):
 
 
 def _native_context_runtime(session, created, session_id, program, *, screen=_READ_RUNTIME_PANE):
-    """Native context/activity from one capture; missing evidence stays unknown."""
+    """Capture current context and activity, retaining only a verified model within its generation."""
     generation = (program, _runtime_generation(created, session_id))
     now = time.monotonic()
     with _rt_lock:
         cached = _NATIVE_CONTEXT_CACHE.get(session)
-        if cached and cached[1] == generation and now - cached[0] < _RT_TTL:
+        if (not _fresh_roster_observation() and cached and cached[1] == generation
+                and now - cached[0] < _RT_TTL):
             return cached[2]
     result = {'ctx_used': None, 'ctx_window': None, 'act_state': None}
     evidence = None
@@ -9599,6 +11967,9 @@ def _native_context_runtime(session, created, session_id, program, *, screen=_RE
                 screen = _runtime_screen(f'={session}:', program)
             if screen is not None:
                 result = harness_context.parse_context(screen, program)
+                model = harness_context.parse_model(_model_screen_rows(screen), program)
+                if model:
+                    result['pane_model'] = model
                 result['act_state'], elapsed = harness_activity.observe_activity(screen, program)
                 if elapsed is not None:
                     result['work_secs'], result['work_disp'] = _dur(*elapsed)
@@ -9611,6 +11982,12 @@ def _native_context_runtime(session, created, session_id, program, *, screen=_RE
         except (OSError, subprocess.SubprocessError):
             pass
     with _rt_lock:
+        previous = _NATIVE_CONTEXT_CACHE.get(session)
+        if previous and previous[0] > now:
+            return previous[2] if previous[1] == generation else result
+        if (created and session_id and previous and previous[1] == generation
+                and not result.get('pane_model') and previous[2].get('pane_model')):
+            result['pane_model'] = previous[2]['pane_model']
         if len(_NATIVE_CONTEXT_CACHE) > 512:
             _NATIVE_CONTEXT_CACHE.clear()
         _NATIVE_CONTEXT_CACHE[session] = (now, generation, result)
@@ -9632,7 +12009,7 @@ def _agent_runtime(
         if hit and hit[1] != generation:
             _rt_cache.pop(session, None)
             hit = None
-        if hit and (now - hit[0]) < _RT_TTL:
+        if hit and not _fresh_roster_observation() and (now - hit[0]) < _RT_TTL:
             return hit[2]
     out = {"ctx_used": None, "act_state": None, "ctx_window": None,
            "work_secs": None, "work_disp": None, "last_disp": None,
@@ -9737,13 +12114,15 @@ def _valid_permission_request(permission):
         return False
     if "adopt" in permission and permission["adopt"] is not True:
         return False
-    fields = set(permission) - {"history_session_id", "adopt"}
+    fields = set(permission) - {"history_session_id", "adopt", "personal_browser"}
     if fields not in ({"computer_use"}, {"browser_mode"}, {"browser_use"}, {"computer_use", "browser_mode"}):
         return False
     sid = permission.get("history_session_id")
     return (isinstance(sid, str) and _PERMISSION_HISTORY_ID.fullmatch(sid) is not None
             and ("computer_use" not in fields or permission["computer_use"] in ("off", "view", "control"))
             and ("browser_mode" not in fields or permission["browser_mode"] in ("off", "temporary", "personal"))
+            and ("personal_browser" not in permission or (
+                permission.get("browser_mode") == "personal" and _valid_personal_browser(permission["personal_browser"])))
             and ("browser_use" not in fields or type(permission["browser_use"]) is bool))
 
 
@@ -9786,7 +12165,8 @@ def _permission_resume_material(session, sid, *, live=None):
         raise ValueError("A valid history_session_id is required")
     if session.startswith(("warm-", "pending-")):
         raise ValueError("Warmup and pending sessions cannot change permissions")
-    reason = _permission_resident_reason(session, persistent=session in _persistent_profiles())
+    profile = _persistent_profile_display(_persistent_profiles().get(session, []))
+    reason = _permission_resident_reason(session, persistent=bool(profile))
     if reason:
         raise ValueError(reason)
     if live:
@@ -9872,7 +12252,8 @@ def _permission_resume_material(session, sid, *, live=None):
         cwd = _transcript_cwd(binding["transcript_path"])
         policy = _claude_chrome_policy_module()
         record = pathlib.Path(policy.session_path(str(directory), session, sid))
-        saved = policy.session_record(str(directory), session, sid)
+        saved = policy.session_record(str(directory), session,
+                                      _claude_launch_sid(session, sid, binding["transcript_path"]))
         provider = "claude"
         if ((saved is None or saved.get("standalone") is True)
                 and not os.path.lexists(directory / f"{session}.json")):
@@ -10005,8 +12386,119 @@ def _write_effort_state(directory: str, value, revision: int) -> dict:
     return payload
 
 
+_LIVE_EFFORT_HARNESSES = {
+    "claude": "claude", "claude-code": "claude",
+    "codex": "codex", "codex-cli": "codex",
+    "antigravity": "antigravity", "dsh": "dsh", "hermes": "hermes",
+}
+
+
+def _live_effort_levels(kind, model=None):
+    """The levels the harness catalog already advertises for this harness."""
+    if kind == "claude":
+        levels, _default = claude_models_mod.effort_policy(model or "")
+        return tuple(levels or claude_models_mod.EFFORT_LEVELS)
+    if kind == "codex":
+        policy = codex_models.BUNDLED_EFFORTS.get(model or "")
+        return tuple(policy.supported if policy else
+                     ("low", "medium", "high", "xhigh", "max", "ultra"))
+    if kind == "antigravity":
+        # gemini_provider_runtime._EFFORTS, kept here as the public catalog order.
+        return ("low", "medium", "high", "xhigh")
+    return ()
+
+
+def _live_effort_command(kind, value):
+    if kind == "codex":
+        return f"/model --reasoning={value}"
+    return f"/reasoning {value}" if kind == "hermes" else f"/effort {value}"
+
+
+def _native_effort_card(launch, state, effort, running):
+    live = running is True
+    levels, default = _native_effort_levels(launch, live=live)
+    fields = {}
+    if levels is not None:
+        fields.update(efforts=levels, effort_default=default)
+    if live and len(levels or ()) < 2:
+        fields["effort_unavailable"] = "unreported" if levels is None else "unsupported"
+    evidence = _effort_evidence(state) if launch["program"] == "dsh" else {}
+    if (evidence.get("kind") and (not live or evidence["value"] is None
+            or evidence["value"] in (levels or ()))):
+        if evidence["value"] is not None:
+            effort = evidence["value"]
+        else:
+            # A reset clears the dashboard override; the current level falls
+            # back to dsh's own /effort preference, then the launch/default.
+            effort = None
+        fields.update(effort_source=evidence["kind"], effort_sent_at=evidence["at"])
+    if launch["program"] == "dsh" and levels:
+        if effort not in levels:
+            # dsh does not always print its effort in the footer. Prefer the
+            # footer, then the TUI's persisted /effort file, then the launch
+            # input, then the catalog/default high. Never invent a level
+            # outside the slider.
+            tui_effort = _dsh_tui_effort(state)
+            for candidate, source in (
+                    (effort, "observed"),
+                    (tui_effort, "observed"),
+                    (launch.get("effort"), "config"),
+                    (default, "default"),
+                    ("high" if "high" in levels else None, "default")):
+                if candidate in levels:
+                    effort = candidate
+                    fields["effort_source"] = source
+                    break
+            else:
+                effort = None
+        if effort in levels and not fields.get("effort_source"):
+            fields["effort_source"] = "observed"
+    elif levels:
+        fields["effort_source"] = "observed" if effort else "config"
+    if (live and not (FRESH_MODE or GLOBAL_MODE) and len(levels or ()) > 1
+            and (launch["program"] == "hermes" or evidence.get("live"))):
+        fields["effort_live"] = True
+    return effort, fields
+
+
+def _apply_live_effort_text(session, kind, program, value, expected):
+    """Type the harness's own effort command into the launch the user saw."""
+    if not _expected_action_launch(session, expected, program):
+        return {"ok": False, "error": "The agent changed. Refresh to continue"}
+    sessions = tmux_state()
+    live = sessions.get(session)
+    if not live or not re.fullmatch(r"\$\d+", live.get("session_id", "")):
+        return {"ok": False, "error_code": "effort_not_live",
+                "error": "Only a running agent can change effort"}
+    target_format = "#{session_name}|#{session_created}|#{pid}|#{pane_id}"
+    selector = live["session_id"]
+
+    def observed_target():
+        return _tmux(["display-message", "-t", selector, "-p", target_format]).strip()
+
+    observed = observed_target()
+    fields = observed.split("|")
+    if (len(fields) != 4 or fields[0] != session or not fields[1].isdigit()
+            or not fields[2].isdigit() or not re.fullmatch(r"%\d+", fields[3])
+            or fields[1:3] != [str(live["created"]), str(live["server_pid"])]):
+        return {"ok": False, "error": "The agent's tmux session changed before the change"}
+    pane = fields[3]
+
+    def admit():
+        return observed_target() == observed and _expected_action_launch(session, expected, program)
+
+    error = _MODE_API['runtime_tmux_api']()['submit_terminal_text'](
+        lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
+        admit, pane, _live_effort_command(kind, value),
+        activity=lambda screen: harness_activity.parse_activity(screen, program))
+    if error:
+        return {"ok": False, "error": error, "error_code": "effort_not_live"}
+    return {"ok": True, "session": session, "action": "effort",
+            "pending": True, "reset": False, "value": value}
+
+
 def apply_effort_change(session: str, value, expected=None) -> dict:
-    """Change a running dsh child's next-request effort; never restarts it."""
+    """Change a running agent's next-request effort; never restarts it."""
     if not _valid(session):
         return {"ok": False, "error": "invalid session name"}
     if value is not None and (not isinstance(value, str) or not _EFFORT_TOKEN.fullmatch(value)):
@@ -10017,11 +12509,38 @@ def apply_effort_change(session: str, value, expected=None) -> dict:
     row = lookup_agent(session)
     if not row:
         return {"ok": False, "error": "agent not found", "error_code": "effort_not_live"}
-    if row.get("running") is not True or row.get("program") != "dsh":
+    program = row.get("program") or ""
+    kind = _LIVE_EFFORT_HARNESSES.get(program)
+    if row.get("running") is not True or kind is None:
         return {"ok": False, "error_code": "effort_not_live",
-                "error": "Only a running dsh agent can change effort"}
+                "error": "This harness applies effort at launch"}
+    if kind in harness_runtime.HARNESSES:
+        if FRESH_MODE or GLOBAL_MODE:
+            return {"ok": False, "error_code": "effort_not_live",
+                    "error": "Effort changes require a legacy CLI agent"}
+        if kind == "dsh":
+            try:
+                with _child_resume_module().tools_change_lock(Path(RUNTIME_DIR), session):
+                    return _apply_native_effort(session, kind, value, expected)
+            except (OSError, ValueError):
+                return {"ok": False, "error": "Could not save the effort change"}
+        return _apply_native_effort(session, kind, value, expected)
+    declared = row.get("efforts")
+    levels = (tuple(level for level in declared if isinstance(level, str))
+              if isinstance(declared, list) and declared
+              else _live_effort_levels(kind, row.get("model")))
+    if value is None:
+        return {"ok": False, "error_code": "effort_not_declared",
+                "error": "Choose a specific effort level"}
+    if value not in levels:
+        return {"ok": False, "error_code": "effort_not_declared",
+                "error": "effort not supported for model"}
+    return _apply_live_effort_text(session, kind, program, value, expected)
+
+
+def _apply_native_effort(session, kind, value, expected):
     state = _card_private_mapping(Path(RUNTIME_DIR) / "child-agents" / f"{session}.json")
-    if (state.get("agent_name") != session or state.get("program") != "dsh"
+    if (state.get("agent_name") != session or state.get("program") != kind
             or state.get("launch_origin") != "child"):
         return {"ok": False, "error_code": "effort_not_live",
                 "error": "This harness applies effort at launch"}
@@ -10029,42 +12548,45 @@ def apply_effort_change(session: str, value, expected=None) -> dict:
     if not isinstance(directory, str):
         return {"ok": False, "error_code": "effort_not_live",
                 "error": "This agent has no saved native configuration"}
-    if _effort_record({"harness_state_dir": directory}, "effort-capability.json").get("version") != 1:
-        return {"ok": False, "error_code": "effort_not_live",
-                "error": "This agent was launched before live effort support"}
     owned = Path(RUNTIME_DIR) / "child-agents" / (session + ".harness")
-    if (not isinstance(directory, str) or not os.path.isabs(directory)
-            or not os.path.isdir(directory) or Path(directory).is_symlink()
+    if (not os.path.isabs(directory) or not os.path.isdir(directory) or Path(directory).is_symlink()
             or owned.is_symlink() or not (Path(directory) == owned or Path(directory).parent == owned)):
         return {"ok": False, "error_code": "effort_not_live",
                 "error": "This agent has no saved native configuration"}
-    try:
-        document = json.loads(_read_private_regular(os.path.join(directory, "input.json"),
-                                                   "native input", 256 * 1024))
-    except (OSError, ValueError, RecursionError):
+    document = _card_private_mapping(Path(directory) / "input.json", limit=256 * 1024)
+    if not document or document.get("program", kind) != kind or document.get("agent_name", session) != session:
         return {"ok": False, "error_code": "effort_not_live",
                 "error": "This agent has no saved native configuration"}
-    levels, _default = _standard_catalog_module().declared_efforts_for(
-        os.environ.get("AGENTSTACK_MANAGED_SPAWN_CONFIG"),
-        document.get("backend_id"), document.get("model"))
+    levels, _default = _native_effort_levels({**document, "program": kind})
+    if kind == "dsh" and value == "none":
+        value = "off"
+    elif kind == "hermes" and value == "off":
+        value = "none"
+    if len(levels or ()) < 2 or value is not None and value not in levels:
+        return {"ok": False, "error_code": "effort_not_declared",
+                "error": "effort not supported for model"}
+    if kind == "hermes":
+        if value is None:
+            return {"ok": False, "error_code": "effort_not_declared",
+                    "error": "Choose a specific effort level"}
+        return _apply_live_effort_text(session, kind, kind, value, expected)
+    if _effort_record(state, "effort-capability.json").get("version") != 1:
+        return {"ok": False, "error_code": "effort_not_live",
+                "error": "This agent was launched before live effort support"}
     reset = value is None
     if reset:
         # "Reset" means the effort this child was launched with. Only a child
         # launched without one falls through to the adapter default.
-        launch_effort = document.get("effort")
-        value = launch_effort if isinstance(launch_effort, str) and launch_effort in (levels or ()) else None
-    if value is not None and value not in (levels or ()):
-        return {"ok": False, "error_code": "effort_not_declared",
-                "error": "effort not supported for model"}
-    try:
-        previous = json.loads(_read_private_regular(os.path.join(directory, "effort.json"),
-                                                   "effort state", 4096))
-        revision = int(previous.get("revision", 0)) + 1
-    except (OSError, ValueError, TypeError, RecursionError):
-        revision = 1
+        value = document.get("effort")
+        if value == "none":
+            value = "off"
+        if value not in levels:
+            value = None
+    previous = _effort_record(state, "effort.json").get("revision")
+    revision = previous + 1 if type(previous) is int and previous > 0 else 1
     # The roster's revision is derived from the pane and process incarnation.
     # Recompute it on the current launch after reading the effort records.
-    if not _expected_action_launch(session, expected, row["program"]):
+    if not _expected_action_launch(session, expected, kind):
         return {"ok": False, "error": "The agent changed. Refresh to continue"}
     try:
         written = _write_effort_state(directory, value, revision)
@@ -10220,7 +12742,7 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
                 return {"ok": False, "error": "Tools changes require a retained child conversation"}
             policy = _claude_chrome_policy_module()
             record = pathlib.Path(policy.session_path(str(runtime / "child-agents"), session, sid))
-            saved = policy.session_record(str(record.parent), session, sid)
+            saved = policy.session_record(str(record.parent), session, _claude_launch_sid(session, sid, path))
             old = {"base": saved["base"], "tools": saved["tools"]} if saved else {"base": "default", "tools": {}}
     if (provider == "claude" and saved and saved["claude_chrome"]
             and not {"browser", "browser_mode"}.intersection(old["tools"])):
@@ -10262,10 +12784,19 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
             reason = _spawn_computer_catalog().get("computer_use_reason")
             if reason:
                 raise ValueError(reason)
+        selected_browser = permission.get("personal_browser")
+        if selected_browser:
+            browser_warning = _check_managed_personal_browser(selected_browser)["reason"]
+        elif permission.get("browser_mode") == "personal" and (browser := old["tools"].get("personal_browser")):
+            # A restart with the current permission keeps the browser recorded
+            # for this conversation. The launch planner rechecks that browser.
+            permission = {**permission, "personal_browser": browser}
         spec = selection.normalize(old["base"], selection.change_permission(
             old["tools"], permission, servers, managed_screen=wsl_agy))
+        if not selected_browser and (browser := spec["tools"].get("personal_browser")):
+            browser_warning = _check_managed_personal_browser(browser, match_preferences=False)["reason"]
         if (permission.get("browser_mode") == "personal"
-                and provider in _PERSONAL_BROWSER_HARNESSES):
+                and "personal_browser" not in permission and provider in _PERSONAL_BROWSER_HARNESSES):
             status = _personal_browser_status(
                 {provider}, selection, config if provider == "codex" else {},
                 allow_cached=False)
@@ -10279,6 +12810,23 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
                 keep_browser_off = permission["browser_mode"] == "off"
             elif "browser_use" in permission:
                 keep_browser_off = not permission["browser_use"]
+    elif tools is not _TOOLS_UNSET and (browser := spec["tools"].get("personal_browser")):
+        _check_managed_personal_browser(browser)
+    managed_ego = spec["tools"].get("browser_mode") == "ego" and selection.ego_on_wsl()
+    if managed_ego:
+        if FRESH_MODE or GLOBAL_MODE or adopt:
+            raise ValueError("ego lite on WSL2 requires an existing managed legacy launch.")
+        if provider in harness_runtime.HARNESSES:
+            document = module.native_resume_input(runtime, state)
+            standalone = not state.get("parent_agent")
+            approval_mode = document.get("dsh_approval_mode")
+        else:
+            standalone = bool(state.get("codex_standalone") or state.get("gemini_launch", {}).get("standalone"))
+            approval_mode = None
+        sandbox = _ego_launch_sandboxes(
+            standalone=standalone, dsh_approval_mode=approval_mode).get(provider)
+        selection.check_ego_launch(spec, provider=provider, sandbox=sandbox,
+                                   standalone=standalone, managed_resume=True)
     if provider == "antigravity":
         agy = _gemini_interactive_module(str(Path(HOOKS_DIR) / "gemini_interactive.py"))
         # A check_only request is the display forecast; the same call without
@@ -10291,7 +12839,8 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
                      "selection": spec, "computer_use_changed": "computer_use" in permission}
         profile = None
     elif provider in harness_runtime.HARNESSES:
-        selection.native_plan(spec, cwd=cwd, claude_json=claude_json, codex_config=config)
+        selection.native_plan(spec, cwd=cwd, claude_json=claude_json, codex_config=config,
+                              **({"managed_ego": True} if managed_ego else {}))
         if check_only:
             # Display forecast only; no launch or binding is created.
             selection.check_screen_relay(spec, allow_cached=True)
@@ -10443,7 +12992,7 @@ def _do_jump(session: str, *, open_terminal: bool | None = None,
     cat = "finished" if resume_expected is not None else None
     if resume_expected is None:
         try:
-            found = lookup_agent(session)  # by name: however old the agent is
+            found = lookup_agent(session)
             cat = found["category"] if found else None
         except Exception:  # noqa: BLE001
             cat = None
@@ -10531,16 +13080,36 @@ def do_kill(session: str, mode: str = "both") -> dict:
     # kill する事故が発生。build_agents の compound 判定 (cmd OR activity
     # glyph) を信頼源として再利用する。
     target = None
+    bridge = None
+    verified_bridges = []
     try:
-        target = lookup_agent(session)  # by name: however old the agent is
+        sessions = tmux_state()
+        has_pane = session in sessions
+        target = lookup_agent(session, sessions=sessions)  # by name: however old the agent is
+        if target is not None and not target.get("running"):
+            profiles = _persistent_profiles().get(session, [])
+            verified_bridges = _verified_persistent_bridges({session: profiles}).get(session, [])
+            bridge = verified_bridges[0] if len(verified_bridges) == 1 else None
+            if has_pane and verified_bridges and (mode != "retire" or bridge is not None):
+                pane_tree = _process_tree_snapshot(fresh=True)
+                if pane_tree is None and mode != "retire":
+                    return {"ok": False,
+                            "error": f"could not verify the process tree for '{session}' - refusing to kill",
+                            "category": target.get("category")}
+                if bridge is not None and _bridge_pid_in_pane(bridge.pid, sessions[session], pane_tree):
+                    target = {**target, "category": "agent", "running": True}
     except Exception as e:
         return {"ok": False, "error": f"failed to enumerate agents: {e}"}
     if target is None:
         return {"ok": False, "error": f"agent '{session}' not found"}
+    running_error = f"agent '{session}' is running - refusing to kill"
     if target.get("running"):
         return {"ok": False,
-                "error": f"agent '{session}' is running - refusing to kill",
+                "error": running_error,
                 "category": target.get("category")}
+    if (mode == "tmux" and not has_pane and bridge is not None
+            and target.get("mail_agent_id") == bridge.agent_id):
+        return {"ok": False, "error": running_error, "category": "agent"}
     # attached=True は「人間が現に画面で見ている tmux client がいる」状態。
     # running 判定が /compact 等で false negative になっても、attached は
     # tmux 直接シグナルで信頼できる。2026-05-20 SilverBoltzmann kill 起点の
@@ -10581,6 +13150,10 @@ def do_kill(session: str, mode: str = "both") -> dict:
             actions.append("retire-no-record")
         elif row["retired_at"]:
             actions.append("retire-already")
+        elif any(row["id"] == match.agent_id for match in verified_bridges):
+            actions.append("retire-running")
+            if mode == "retire" or not has_pane:
+                return {"ok": False, "error": running_error, "category": "agent", "actions": actions}
         else:
             # `retire_agent` is the published MCP tool; loopback callers may
             # soft-retire without the registration token. The old mail UI's
@@ -10609,7 +13182,7 @@ def do_kill(session: str, mode: str = "both") -> dict:
 # --------------------------------------------------------------------------- #
 # do_spawn — dashboard から子エージェントを spawn する control panel 入口。
 #   1) ORRERY Mail に HTTP/JSON-RPC で register_agent → child name 取得
-#   2) /api/annotate ロジックで role/emoji/group を反映 (失敗しても続行)
+#   2) /api/annotate ロジックで role/group を反映 (失敗しても続行)
 #   3) HTTP/JSON-RPC で send_message → child inbox にタスクメッセージ投函
 #   4) spawn_child.sh --pre-registered を background で起動 (tmux + terminal)
 #   観測専用だった dashboard を control plane として完結させる。
@@ -11068,6 +13641,8 @@ def _spawn_catalog_providers():
 
 
 def _spawn_harness_setup_hint(harness, reason):
+    if reason == "auto_review_unavailable":
+        return "The pinned Auto review package is unavailable. Repair the managed dsh runtime."
     if reason in ("runtime_not_prepared", "plain_generation_required", "runtime_version_mismatch",
                   "thin_config_unavailable", "harness_not_enabled"):
         return (f"{harness} runtime is unavailable. "
@@ -11096,7 +13671,8 @@ def _native_browser_directories(dirs):
 
 
 BROWSER_PREFS_PATH = Path(RUNTIME_DIR) / "browser-prefs.json"
-_BROWSER_PROFILES_CACHE: tuple[float, list] = (0.0, [])
+_BROWSER_PREFS_LOCK = threading.Lock()
+_BROWSER_PROFILES_CACHE: tuple[float, list, str] = (0.0, [], "")
 _BROWSER_PROFILE_ID = re.compile(r"[^,\"'\\\x00-\x1f]{1,64}")
 
 
@@ -11109,8 +13685,12 @@ def _browser_profile_entry(value):
     return {"id": profile_id, "name": name if isinstance(name, str) and name else profile_id}
 
 
+def _valid_personal_browser(value):
+    return isinstance(value, str) and value in chrome_readiness.PERSONAL_BROWSERS
+
+
 def _browser_prefs():
-    """{public_profile, login_profiles}; unreadable is an empty preference."""
+    """Load the private browser settings, with Chrome as the legacy default."""
     try:
         info = BROWSER_PREFS_PATH.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -11123,15 +13703,19 @@ def _browser_prefs():
         raw = {}
     public = _browser_profile_entry(raw.get("public_profile"))
     logins = []
-    for value in raw.get("login_profiles") or []:
+    raw_logins = raw.get("login_profiles")
+    for value in raw_logins if isinstance(raw_logins, list) else []:
         entry = _browser_profile_entry(value)
         if entry and entry not in logins:
             logins.append(entry)
-    return {"public_profile": public, "login_profiles": logins[:8]}
+    browser = raw.get("personal_browser")
+    return {"personal_browser": browser if _valid_personal_browser(browser) else "chrome",
+            "public_profile": public, "login_profiles": logins[:8]}
 
 
-def _save_browser_prefs(public, logins):
-    data = {"version": 2, "public_profile": public, "login_profiles": logins[:8]}
+def _save_browser_prefs(public, logins, personal_browser="chrome"):
+    data = {"version": 3, "personal_browser": personal_browser,
+            "public_profile": public, "login_profiles": logins[:8]}
     BROWSER_PREFS_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".browser-prefs-", dir=BROWSER_PREFS_PATH.parent)
     try:
@@ -11147,45 +13731,78 @@ def _save_browser_prefs(public, logins):
     return data
 
 
-def _browser_profiles_cached():
+def _patch_browser_prefs(body):
+    fields = {"personal_browser", "public_profile", "login_profiles"}
+    if not body or set(body) - fields:
+        return 400, {"ok": False, "error": "invalid_browser_prefs"}
+    if "personal_browser" in body and not _valid_personal_browser(body["personal_browser"]):
+        return 400, {"ok": False, "error": "invalid_personal_browser"}
+
+    with _BROWSER_PREFS_LOCK:
+        merged = {**_browser_prefs(), **body}
+        if {"public_profile", "login_profiles"} & body.keys():
+            public = merged["public_profile"]
+            raw_logins = merged["login_profiles"]
+            raw_logins = [] if raw_logins is None else raw_logins
+            logins = ([_browser_profile_entry(value) for value in raw_logins]
+                      if isinstance(raw_logins, list) else None)
+            if (public is not None and _browser_profile_entry(public) is None
+                    or logins is None or any(entry is None for entry in logins)):
+                return 400, {"ok": False, "error": "invalid_browser_profile"}
+            public = _browser_profile_entry(public)
+            login_ids = {entry["id"] for entry in logins}
+            if len(login_ids) != len(logins):
+                return 400, {"ok": False, "error": "invalid_browser_profile"}
+            if public and public["id"] in login_ids:
+                return 400, {"ok": False, "error": "profile_in_both_lists"}
+            known = {entry["id"] for entry in _browser_profiles_cached(refresh=True)}
+            if not known:
+                return 409, {"ok": False, "error": "ego_not_running"}
+            if login_ids - known or (public and public["id"] not in known):
+                return 400, {"ok": False, "error": "ego_profile_missing"}
+            merged.update(public_profile=public, login_profiles=logins)
+        saved = _save_browser_prefs(
+            merged["public_profile"], merged["login_profiles"], merged["personal_browser"])
+    return 200, {"ok": True, **saved}
+
+
+def _browser_profiles_cached(*, refresh=False):
     global _BROWSER_PROFILES_CACHE
     now = time.time()
-    if now - _BROWSER_PROFILES_CACHE[0] < 60:
+    if not refresh and now - _BROWSER_PROFILES_CACHE[0] < 60:
         return _BROWSER_PROFILES_CACHE[1]
     tools = _child_tools_module()
     if tools.ego_state().get("state") != "ready":
-        _BROWSER_PROFILES_CACHE = (now, [])
+        _BROWSER_PROFILES_CACHE = (now, [], "")
         return []
-    profiles = tools.browser_profiles()
-    _BROWSER_PROFILES_CACHE = (now, profiles)
+    state = ""
+    try:
+        profiles = tools.browser_profiles(strict=True)
+    except tools.EgoError as exc:
+        profiles, state = [], exc.state
+    _BROWSER_PROFILES_CACHE = (now, profiles, state)
     return profiles
 
 
-def _ego_reason(state):
-    return {
-        "not_installed": "ego lite is not installed on this Mac.",
-        "not_running": "ego lite is installed but not answering.",
-        "error": "ego lite did not answer its version check.",
-        "platform_unsupported": (
-            "ego lite is waiting for its Linux build; WSL children cannot use it yet."
-            if _is_wsl() else "ego lite is available on macOS in this build."),
-    }.get(state, "" if state == "ready" else "ego lite is unavailable.")
-
-
-def _browser_ego_state():
-    state = _child_tools_module().ego_state()
-    return {**state, "reason": _ego_reason(state.get("state"))}
+def _browser_ego_state(*, profile_status=False):
+    tools = _child_tools_module()
+    state = tools.ego_state()
+    if profile_status and state["state"] == "ready" and _BROWSER_PROFILES_CACHE[2]:
+        state["state"] = _BROWSER_PROFILES_CACHE[2]
+    return {**state, "reason": tools.ego_reason(state["state"])}
 
 
 _PERSONAL_BROWSER_HARNESSES = ("codex", "dsh", "hermes", "antigravity")
 _PERSONAL_BROWSER_CACHE_TTL = 15.0
 _PERSONAL_BROWSER_CACHE: dict[tuple[bool, object], tuple[float, tuple[str, bool]]] = {}
+_MANAGED_BROWSER_CACHE = {}
 _PERSONAL_BROWSER_CACHE_LOCK = threading.Lock()
 
 
 def _reset_personal_browser_cache():
     with _PERSONAL_BROWSER_CACHE_LOCK:
         _PERSONAL_BROWSER_CACHE.clear()
+        _MANAGED_BROWSER_CACHE.clear()
 
 
 def _personal_browser_readiness(wsl, *, allow_cached):
@@ -11204,26 +13821,135 @@ def _personal_browser_readiness(wsl, *, allow_cached):
     return result
 
 
+def _managed_personal_status(browser, *, allow_cached):
+    wsl = _is_wsl()
+    key = (wsl, browser, chrome_readiness.personal_browser_status)
+    if allow_cached:
+        with _PERSONAL_BROWSER_CACHE_LOCK:
+            hit = _MANAGED_BROWSER_CACHE.get(key)
+        if hit is not None and time.monotonic() - hit[0] < _PERSONAL_BROWSER_CACHE_TTL:
+            return hit[1]
+    result = chrome_readiness.personal_browser_status(browser, wsl=wsl)
+    with _PERSONAL_BROWSER_CACHE_LOCK:
+        _MANAGED_BROWSER_CACHE[key] = (time.monotonic(), result)
+    return result
+
+
+def _managed_personal_browser_supported():
+    return not (FRESH_MODE or GLOBAL_MODE) and (sys.platform == "darwin" or _is_wsl())
+
+
+def _managed_personal_catalog(browser, tools, modes, config=None, *, allow_cached=True, readiness=None):
+    if not _managed_personal_browser_supported():
+        return None
+    wsl = _is_wsl()
+    choices = chrome_readiness.verified_browser_choices(wsl=wsl)
+    if browser in {choice["id"] for choice in choices}:
+        status = readiness if readiness is not None else _managed_personal_status(browser, allow_cached=allow_cached)
+        if not status["unavailable"]:
+            try:
+                tools._windows_browser_npx() if wsl else tools._browser_npx()
+            except tools.ToolsError:
+                reason = ("My Browser needs Windows Node.js with npm." if wsl
+                          else "My Browser needs Node.js with npm.")
+                status = {"state": "unknown", "reason": reason, "unavailable": True}
+    else:
+        status = {"state": "unknown", "reason": "Choose a browser verified on this OS in Settings.",
+                  "unavailable": True}
+    statuses = {key: status for key in ("claude-code", *_PERSONAL_BROWSER_HARNESSES)
+                if key != "antigravity" or modes.get(key)}
+    if not status["unavailable"] and config:
+        try:
+            tools.check_managed_browser_config(config)
+        except tools.ToolsError as error:
+            for key in ("codex", "dsh", "hermes"):
+                statuses[key] = {"state": "unknown", "reason": str(error), "unavailable": True}
+    return {"id": browser, "choices": choices, "status_by_harness": statuses}
+
+
+def _check_managed_personal_browser(browser, *, match_preferences=True):
+    changed = "My Browser changed in Settings. Refresh and review the browser before launching."
+    if match_preferences and browser != _browser_prefs()["personal_browser"]:
+        raise ValueError(changed)
+    wsl = _is_wsl()
+    if (not _managed_personal_browser_supported() or
+            browser not in {choice["id"] for choice in chrome_readiness.verified_browser_choices(wsl=wsl)}):
+        raise ValueError("This My Browser choice has not been verified on this OS.")
+    status = _managed_personal_status(browser, allow_cached=False)
+    if match_preferences and browser != _browser_prefs()["personal_browser"]:
+        raise ValueError(changed)
+    if status["unavailable"]:
+        raise ValueError(status["reason"])
+    return status
+
+
+def _ego_launch_sandboxes(*, standalone, dsh_approval_mode=None, install_home=None):
+    child_sandbox = (codex_models.read_launcher_setting("AGENTSTACK_CHILD_SANDBOX", install_home=install_home) or "off"
+                     if install_home else _child_sandbox_mode())
+    codex_sandbox = ("workspace-write" if child_sandbox != "off" else "danger-full-access")
+    agy_sandbox = child_sandbox
+    if standalone:
+        install_home = install_home or os.path.dirname(HERE)
+        configured = codex_models.read_launcher_setting("AGENTSTACK_CODEX_SANDBOX", install_home=install_home)
+        codex_sandbox = "danger-full-access" if configured == "danger-full-access" else "workspace-write"
+        if child_sandbox != "on":
+            agy_sandbox = (codex_models.read_launcher_setting(
+                "AGENTSTACK_GEMINI_STANDALONE_SANDBOX", install_home=install_home) or "inherit")
+    return {
+        "claude-code": child_sandbox,
+        "codex": codex_sandbox,
+        **_standard_catalog_module().ego_native_sandboxes(
+            standalone=standalone, child_sandbox=child_sandbox, dsh_approval_mode=dsh_approval_mode),
+        "antigravity": agy_sandbox,
+    }
+
+
 def _spawn_browser_catalog():
     tools = _child_tools_module()
     config = tools.native_codex_config(resume=_child_resume_module())
     unavailable = {}
-    modes = tools.launch_browser_modes(config, unavailable=unavailable)
+    # The shared New agent catalog includes standalone launches, as used by Mobile.
+    wsl = tools.ego_on_wsl()
+    legacy = not (FRESH_MODE or GLOBAL_MODE)
+    modes = tools.launch_browser_modes(
+        config, unavailable=unavailable, legacy_new_spawn=legacy,
+        standalone=True, ego_sandboxes=_ego_launch_sandboxes(standalone=True) if wsl else None)
     ego = _browser_ego_state()
+    ego_catalog = {"state": ego["state"], "platform": sys.platform, "reason": ego["reason"]}
+    if wsl:
+        ego_catalog["harness_reasons"] = unavailable.get("ego", {}).get("harness_reasons", {})
+        ego_catalog["parented_harness_reasons"] = {
+            key: reason for key, sandbox in _ego_launch_sandboxes(standalone=False).items()
+            if (reason := tools.ego_harness_reason(key, legacy_new_spawn=legacy, sandbox=sandbox)
+                or ego["reason"])
+        }
+        ego_catalog["dsh_full_access_reason"] = (
+            tools.ego_harness_reason("dsh", legacy_new_spawn=legacy, sandbox="danger-full-access") or ego["reason"])
+    if wsl and ego["state"] == "ready":
+        ego_catalog["reason"] = (unavailable.get("ego", {}).get("reason") or
+                                 "On WSL2, ego lite uses a private Windows shim for supported legacy launches.")
     prefs = _browser_prefs()
+    browser = prefs.get("personal_browser", "chrome")
     catalog = {"browser_modes": modes,
-               "browser": {"ego": {"state": ego["state"], "platform": sys.platform,
-                                   "reason": ego["reason"]},
+               "browser": {"ego": ego_catalog,
                            "public_profile": prefs["public_profile"],
                            "login_profiles": prefs["login_profiles"],
                            "login_profile_count": len(prefs["login_profiles"])}}
+    # Share the probe result before either consumer applies its own MCP policy.
+    chrome_probe = (_managed_personal_status(browser, allow_cached=False)
+                    if browser == "chrome" and _is_wsl() and _managed_personal_browser_supported() else None)
+    if personal := _managed_personal_catalog(
+            browser, tools, modes, config, allow_cached=False, readiness=chrome_probe):
+        catalog["browser"]["personal"] = personal
     harnesses = {key for key in _PERSONAL_BROWSER_HARNESSES if "personal" in modes.get(key, ())}
-    if status := _personal_browser_status(harnesses, tools, config, allow_cached=False):
+    legacy_readiness = (chrome_readiness.legacy_chrome_reason(chrome_probe["state"], wsl=True)
+                        if chrome_probe is not None else None)
+    if status := _personal_browser_status(harnesses, tools, config, readiness=legacy_readiness):
         catalog["personal_browser_status"] = status
     return catalog
 
 
-def _personal_browser_status(harnesses, tools, config, *, allow_cached=False):
+def _personal_browser_status(harnesses, tools, config, *, allow_cached=False, readiness=None):
     wsl = _is_wsl()
     if sys.platform != "darwin" and not wsl:
         return {}
@@ -11235,16 +13961,25 @@ def _personal_browser_status(harnesses, tools, config, *, allow_cached=False):
             harnesses = harnesses - {"codex"}
     if not harnesses:
         return {}
-    reason, unavailable = _personal_browser_readiness(wsl, allow_cached=allow_cached)
+    if readiness is None:
+        readiness = _personal_browser_readiness(wsl, allow_cached=allow_cached)
+    reason, unavailable = readiness
     return {key: {"reason": reason, "unavailable": unavailable} for key in sorted(harnesses)} if reason else {}
 
 
 def _permission_browser_catalog():
-    """Browser modes for an existing session, plus live My Chrome health."""
+    """Browser modes and readiness for new choices on an existing session."""
     tools = _child_tools_module()
     config = tools.native_codex_config(resume=_child_resume_module())
     unavailable = {}
-    modes = tools.launch_browser_modes(config, unavailable=unavailable)
+    modes = tools.launch_browser_modes(config, unavailable=unavailable, legacy_new_spawn=False)
+    if tools.ego_on_wsl():
+        unavailable["ego"] = {
+            "reason": "Choose an ego lite profile at launch. Supported managed resumes reuse the saved profile."
+        }
+    personal = _managed_personal_catalog(_browser_prefs()["personal_browser"], tools, modes, config)
+    if personal:
+        return modes, unavailable, personal["status_by_harness"]
     harnesses = {key for key in _PERSONAL_BROWSER_HARNESSES
                  if "personal" in modes.get(key, ())}
     return modes, unavailable, _personal_browser_status(
@@ -11252,14 +13987,21 @@ def _permission_browser_catalog():
 
 
 def _browser_control_options(browser_kind, modes, unavailable, personal_status):
-    """Keep an unready My Chrome out of a card's selectable Browser modes."""
+    """Keep an unavailable personal browser out of the card's options."""
     options = tuple((modes or {}).get(browser_kind, ("off",)))
     reasons = dict(unavailable or {})
+    ego = reasons.get("ego")
+    if ego and "harness_reasons" in ego:
+        reasons["ego"] = {"reason": ego["harness_reasons"].get(browser_kind, ego["reason"])}
     status = (personal_status or {}).get(browser_kind)
-    # Restart's check_only rejects every readiness reason except the approval
-    # prompt, so the card must not offer the mode in those cases.
-    if (status and "personal" in options and status.get("reason")
-            and status["reason"] != chrome_readiness.APPROVAL_REASON):
+    if status and "state" in status:
+        if status["unavailable"]:
+            options = tuple(option for option in options if option != "personal")
+            reasons["personal"] = status["reason"]
+        elif status["state"] in {"ready", "approval"} and "personal" not in options:
+            options += ("personal",)
+    elif (status and "personal" in options and status.get("reason")
+          and status["reason"] != chrome_readiness.APPROVAL_REASON):
         options = tuple(option for option in options if option != "personal")
         reasons["personal"] = status["reason"]
     return options, reasons
@@ -11319,7 +14061,10 @@ def spawn_names_payload() -> dict:
         "naming": "adjective-scientist",
         "dirs": dirs,
         "native_browser_dirs": _native_browser_directories(dirs) if local_catalog and not FRESH_MODE else [],
+        "api": API_GENERATION,
         "supports_browser_off": not FRESH_MODE,
+        "supports_hermes_permission": not FRESH_MODE,
+        "supports_efficient_file_io": not (FRESH_MODE or GLOBAL_MODE),
         **(_spawn_browser_catalog() if not FRESH_MODE else {}),
         "models": list(claude_models),
         "default_model": claude_default,
@@ -11421,10 +14166,10 @@ def _mcp_jsonrpc(method: str, params: dict, timeout: int = 15) -> dict:
 _MCP_TOOL_PARAMETER_CACHE: dict[tuple[str, str], set[str]] = {}
 
 
-def _mcp_tool_parameters(tool: str) -> set[str] | None:
+def _mcp_tool_parameters(tool: str, *, refresh: bool = False) -> set[str] | None:
     """Read the live tool schema so strict and lenient servers both work."""
     key = (MCP_HTTP_URL, tool)
-    if key in _MCP_TOOL_PARAMETER_CACHE:
+    if not refresh and key in _MCP_TOOL_PARAMETER_CACHE:
         return _MCP_TOOL_PARAMETER_CACHE[key]
     listing = _mcp_jsonrpc("tools/list", {})
     if not listing["ok"]:
@@ -11976,8 +14721,7 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
         "worktree_base", "name", "dir", "provider", "model", "effort",
         "claude_chrome", "claude_chrome_device", "async", "dry_run", "headless", "emoji",
         "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
-        "mail_create_only",
-        "require_spawn_root",
+        "require_spawn_root", "dsh_approval_mode", "hermes_permission", "mail_create_only",
     }
     if str(payload.get("provider") or "").strip().lower() == "gemini":
         allowed.add("resources")
@@ -11998,6 +14742,9 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
         return None, {"ok": False, "error": "mail_create_only must be boolean"}
     if create_only and (GLOBAL_MODE or not standalone):
         return None, {"ok": False, "error": "mail_create_only requires a legacy standalone launch"}
+    parent = payload.get("parent") or ""
+    if not standalone and not isinstance(parent, str):
+        return None, {"ok": False, "error": "parent name invalid"}
     require_spawn_root = payload.get("require_spawn_root", False)
     if type(require_spawn_root) is not bool:
         return None, {"ok": False, "error": "require_spawn_root must be boolean"}
@@ -12012,7 +14759,7 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
         "mail_create_only": create_only,
         "dry_run": payload.get("dry_run", False),
         "standalone": standalone,
-        "parent": (payload.get("parent") or "").strip(),
+        "parent": "" if standalone else parent.strip(),
         "task": (payload.get("task") or "").strip(),
         "role": (payload.get("role") or "").strip()[:40],
         "group": (payload.get("group") or "").strip()[:24],
@@ -12021,12 +14768,9 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
         "requested_name": (payload.get("name") or "").strip(),
         "work_dir": os.path.expanduser(work_dir),
     }
-    if not standalone and (
-            not request["parent"]
-            or _NAME_RE.fullmatch(request["parent"]) is None):
+    if (not standalone and _NAME_RE.fullmatch(request["parent"]) is None
+            and agent_card.peer_parent_address(request["parent"]) is None):
         return None, {"ok": False, "error": "parent name invalid"}
-    if standalone:
-        request["parent"] = ""
     if not request["task"]:
         return None, {"ok": False, "error": "task description required"}
     return request, None
@@ -12057,7 +14801,8 @@ def _load_child_tools(path):
 
 
 def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
-                      chrome_device: str, *, provider_id: str | None = None) -> tuple[tuple[str, ...], str | None]:
+                      chrome_device: str, *, provider_id: str | None = None,
+                      install_home: str | None = None) -> tuple[tuple[str, ...], str | None]:
     """Launcher arguments for the payload's base/tools, or an error message.
 
     Omitted fields add nothing. Explicit default/empty selections suppress
@@ -12080,13 +14825,26 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
         tools_module.check_provider(spec, provider)
         if provider == "claude":
             tools_module.merge_chrome(spec, chrome, chrome_device)
-    except tools_module.ToolsError as exc:
+        if browser := spec["tools"].get("personal_browser"):
+            _check_managed_personal_browser(browser)
+    except ValueError as exc:
         return (), str(exc)
     args: list[str] = []
     if spec["base"] != "default":
         args += ["--base", spec["base"]]
     tools = spec["tools"]
     if tools.get("browser_mode") == "ego":
+        if tools_module.ego_on_wsl():
+            standalone = payload.get("standalone") is True
+            key = {"claude": "claude-code", "codex-cli": "codex", "gemini": "antigravity",
+                   "agy": "antigravity"}.get(provider, provider)
+            sandbox = _ego_launch_sandboxes(
+                standalone=standalone, dsh_approval_mode=payload.get("dsh_approval_mode"),
+                install_home=install_home).get(key)
+            reason = tools_module.ego_harness_reason(provider, legacy_new_spawn=not (FRESH_MODE or GLOBAL_MODE),
+                                                     sandbox=sandbox, standalone=standalone)
+            if reason:
+                return (), reason
         prefs = _browser_prefs()
         public = (prefs["public_profile"] or {}).get("id")
         logins = [entry["id"] for entry in prefs["login_profiles"]]
@@ -12113,10 +14871,10 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
             auth = auth or "login"
         else:
             return (), "ego_profile_missing: choose a profile configured in Settings"
-        state = _child_tools_module().ego_state().get("state")
-        if state != "ready":
-            return (), "ego_not_running: start ego lite and try again"
-        live = {entry.get("id") for entry in _browser_profiles_cached() if isinstance(entry, dict)}
+        try:
+            live = {entry["id"] for entry in tools_module.browser_profiles(strict=True)}
+        except tools_module.EgoError as exc:
+            return (), str(exc)
         if profile not in live:
             return (), "ego_profile_missing: that profile is no longer in ego lite"
         tools = {**tools, "browser_profile": profile, "browser_auth": auth}
@@ -12127,6 +14885,11 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
         args += ["--tools", "no-browser"]
     if "browser_mode" in tools:
         args += ["--tools", "browser-mode:" + tools["browser_mode"]]
+    if "efficient_file_io" in tools:
+        mode = "on" if tools["efficient_file_io"] else "off"
+        args += ["--tools", "efficient-file-io:" + mode]
+    if "personal_browser" in tools:
+        args += ["--tools", "browser-personal:" + tools["personal_browser"]]
     if "browser_profile" in tools:
         args += ["--tools", "browser-profile:" + tools["browser_profile"]]
     if "browser_auth" in tools:
@@ -12167,10 +14930,31 @@ def do_spawn(payload: dict) -> dict:
 
     payload: {parent?, standalone?, name?, dir?, role?, group?, task,
               provider?, model?, effort?, claude_chrome?, claude_chrome_device?,
-              base?, tools?}.
+              base?, tools?, dsh_approval_mode?}.
     """
     if not isinstance(payload, dict):
         return {"ok": False, "error": "spawn payload must be an object"}
+    harness = payload.get("harness")
+    dsh_approval_mode = None
+    hermes_permission = None
+    if "dsh_approval_mode" in payload:
+        if harness != "dsh":
+            return {"ok": False, "error": "dsh_approval_mode requires the dsh harness",
+                    "error_code": "invalid_dsh_approval_mode"}
+        try:
+            dsh_approval_mode = _standard_catalog_module().CONNECTIONS['validate_dsh_approval_mode'](
+                payload["dsh_approval_mode"])
+        except ValueError:
+            return {"ok": False, "error": "Choose workspace-write, auto-review, or danger-full-access",
+                    "error_code": "invalid_dsh_approval_mode"}
+    if "hermes_permission" in payload:
+        if harness != "hermes":
+            return {"ok": False, "error": "hermes_permission requires the hermes harness",
+                    "error_code": "invalid_hermes_permission"}
+        if payload["hermes_permission"] not in ("workspace-write", "danger-full-access"):
+            return {"ok": False, "error": "Choose workspace-write or danger-full-access",
+                    "error_code": "invalid_hermes_permission"}
+        hermes_permission = payload["hermes_permission"]
     if FRESH_MODE:
         if payload.get("require_spawn_root") is True and not _spawn_root_matches(payload.get("dir")):
             return {"ok": False, "error": _SPAWN_ROOT_ERROR, "error_code": "launch_directory"}
@@ -12186,10 +14970,9 @@ def do_spawn(payload: dict) -> dict:
     if not isinstance(raw_provider, str):
         return {"ok": False, "error": "provider must be a string"}
     provider = raw_provider.strip().lower()
-    harness = payload.get("harness")
     native = {"claude": ("claude-code", "claudecode"),
               "codex": ("codex-cli", "codex"), "gemini": ("gemini",)}
-    connection_rows = []
+    connection = {}
     is_native = provider in ("deepseek", "strata")
     if provider not in native:
         try:
@@ -12198,11 +14981,10 @@ def do_spawn(payload: dict) -> dict:
             connections['validate_id'](provider)
             if not is_native and raw_provider != provider:
                 raise ValueError('invalid_connection_id')
-            connection_rows = _spawn_catalog_providers()
-            matches = [row for row in connection_rows if row.get('id') == provider]
+            matches = [row for row in _spawn_catalog_providers() if row.get('id') == provider]
             if len(matches) == 1:
-                row = matches[0]
-                kind_args = {'kind': row['kind']} if 'kind' in row else {}
+                connection = matches[0]
+                kind_args = {'kind': connection['kind']} if 'kind' in connection else {}
                 connections['connection_kind'](provider, **kind_args)
                 is_native = True
             elif len(matches) > 1:
@@ -12227,7 +15009,7 @@ def do_spawn(payload: dict) -> dict:
     # Metadata is resolved here; launcher arguments only come from our spec.
     payload = dict(payload) if FRESH_MODE else {k: v for k, v in payload.items() if k not in ("harness", "helper_model")}
     if (not FRESH_MODE and "base" not in payload and "tools" not in payload
-            and any(row.get('id') == provider and row.get('relayed') for row in connection_rows)):
+            and connection.get('relayed')):
         payload["base"] = "mail-only"
     unavailable = _spawn_unavailable_error()
     if unavailable:
@@ -12235,7 +15017,7 @@ def do_spawn(payload: dict) -> dict:
     _request, error = _spawn_request(payload)
     if error:
         return error
-    if is_native and any(row.get('id') == provider and row.get('workspace_restricted') for row in connection_rows):
+    if is_native and connection.get('workspace_restricted'):
         directory = _request.get('work_dir') or _request['dir']
         if not _spawn_workspace_allowed(provider, directory):
             return {'ok': False, 'error_code': 'connection_workspace_not_allowed',
@@ -12251,13 +15033,12 @@ def do_spawn(payload: dict) -> dict:
         if _bind_claude_child_cli_path(HOOKS_DIR) is None:
             return {"ok": False, "error": "could not find the claude a child would run "
                     "(hooks/claude-child-bin.sh failed); choose a model explicitly or retry"}
-    default_model = (
-        _claude_spawn_default_model()
-        if provider == "claude"
-        else next((row['default_model'] for row in connection_rows
-                   if row.get('id') == provider and row.get('model_source') == 'opencode-go'), '')
-        # Codex resolves its default from the current local catalog.
-    )
+    default_model = ''
+    if provider == 'claude':
+        default_model = _claude_spawn_default_model()
+    elif connection.get('model_source') == 'opencode-go':
+        default_model = connection['default_model']
+    # Codex resolves its default from the current local catalog.
     model = (payload.get("model") or default_model).strip()
     effort = (payload.get("effort") or "").strip().lower()
     # Claude in Chrome. The request is authoritative: omitted / false means
@@ -12324,10 +15105,9 @@ def do_spawn(payload: dict) -> dict:
             effort_arg=bool(effort),
         )
     elif is_native:
-        selections = []
-        dynamic = next((row for row in connection_rows if row.get('id') == provider
-                        and row.get('dynamic_models') is True), None)
-        dynamic_go = dynamic and dynamic.get('model_source') == 'opencode-go'
+        helper_args = ()
+        dynamic = connection.get('dynamic_models') is True
+        dynamic_go = dynamic and connection.get('model_source') == 'opencode-go'
         if dynamic:
             error = dynamic_effort_error(provider, model, effort, helper_model)
             if error:
@@ -12338,42 +15118,57 @@ def do_spawn(payload: dict) -> dict:
                     raise ValueError('url_selection_required')
                 _standard_catalog_module().dynamic_selection(os.environ.get('AGENTSTACK_MANAGED_SPAWN_CONFIG'),
                     mode='fresh' if FRESH_MODE else 'global' if GLOBAL_MODE else 'legacy', backend=provider, harness=harness,
-                    model=model, url_index=payload.get('url_index'), url_key=payload.get('url_key'))
-                selections.append({'id': harness, 'available': True})
+                    model=model, url_index=payload.get('url_index'), url_key=payload.get('url_key'),
+                    effort=effort or None, dsh_approval_mode=dsh_approval_mode)
             except (ValueError, OSError, TypeError, KeyError) as exc:
-                hint = _spawn_harness_setup_hint(harness, str(exc))
+                reason = str(exc)
+                if reason == 'invalid_effort':
+                    return {'ok': False, 'error': 'effort not supported for model and harness'}
+                hint = _spawn_harness_setup_hint(harness, reason)
                 return {'ok': False, 'error': hint or 'configured URL/model selection is unavailable',
                         'error_code': 'spawn_pair_unavailable'}
-        elif 'url_index' in payload or 'url_key' in payload:
-            return {'ok': False, 'error': 'url_index requires a dynamic Local connection'}
-        for row in connection_rows:
-            if row.get("id") != provider:
-                continue
-            for candidate in row.get("models", []):
+        else:
+            if 'url_index' in payload or 'url_key' in payload:
+                return {'ok': False, 'error': 'url_index requires a dynamic Local connection'}
+            selections = []
+            for candidate in connection.get('models', []):
                 if isinstance(candidate, dict) and candidate.get("id") == model:
                     selections.extend(h for h in candidate.get("harnesses", [])
                                       if h.get("id") == harness)
-        selected = selections[0] if len(selections) == 1 else None
-        if not selected or selected.get("available") is not True:
-            hint = _spawn_harness_setup_hint(harness, selected.get("reason") if selected else None)
-            return {"ok": False, "error": hint or "model and harness are unavailable",
-                    "error_code": "spawn_pair_unavailable"}
-        if effort and effort not in (selected.get("efforts") or []):
-            return {"ok": False, "error": "effort not supported for model and harness"}
-        try:
-            helper = harness_helpers.validate_helper_model(helper_model,
-                selected.get('helper_models') or [harness_helpers.SAME])
-        except ValueError:
-            return {'ok': False, 'error': 'invalid helper model for model and harness',
-                    'error_code': 'invalid_helper_model'}
-        helper_args = ('--helper-model', helper) if helper != 'same' else ()
+            selected = selections[0] if len(selections) == 1 else None
+            if not selected or selected.get("available") is not True:
+                hint = _spawn_harness_setup_hint(harness, selected.get("reason") if selected else None)
+                return {"ok": False, "error": hint or "model and harness are unavailable",
+                        "error_code": "spawn_pair_unavailable"}
+            if effort and effort not in (selected.get("efforts") or []):
+                return {"ok": False, "error": "effort not supported for model and harness"}
+            if dsh_approval_mode is not None and not FRESH_MODE:
+                try:
+                    _standard_catalog_module().thin_launcher().selection(
+                        os.environ.get('AGENTSTACK_MANAGED_SPAWN_CONFIG'), harness, provider, model,
+                        effort=effort or None, dsh_approval_mode=dsh_approval_mode)
+                except (ValueError, OSError, TypeError, KeyError) as exc:
+                    hint = _spawn_harness_setup_hint(harness, str(exc))
+                    return {'ok': False, 'error': hint or 'model and harness are unavailable',
+                            'error_code': 'spawn_pair_unavailable'}
+            try:
+                helper = harness_helpers.validate_helper_model(helper_model,
+                    selected.get('helper_models') or [harness_helpers.SAME])
+            except ValueError:
+                return {'ok': False, 'error': 'invalid helper model for model and harness',
+                        'error_code': 'invalid_helper_model'}
+            if helper != 'same':
+                helper_args = ('--helper-model', helper)
         spec = SpawnLaunchSpec(
             provider=provider, program=harness, model=model, script=SPAWN_SCRIPT,
             provider_args=("--harness", harness, "--backend", provider)
                 + (("--url-index", str(payload['url_index']), "--url-key", payload['url_key'])
                    if dynamic and not dynamic_go else ()) + helper_args
-                + (('--web-search', web_search) if web_search else ()) + tools_args,
+                + (('--web-search', web_search) if web_search else ())
+                + (('--dsh-approval-mode', dsh_approval_mode) if dsh_approval_mode else ()) + tools_args,
             effort=effort, effort_arg=bool(effort),
+            launcher_env=((("AGENTSTACK_HERMES_PERMISSION", hermes_permission),)
+                          if hermes_permission else ()),
         )
     else:
         return {"ok": False, "error": f"provider not allowed: {provider}"}
@@ -12400,7 +15195,7 @@ def spawn_with_launch_spec(payload: dict, spec: SpawnLaunchSpec) -> dict:
     def discard_handoff() -> None:
         if payload.get("dry_run") is True or handoff.get('cleanup_unknown'):
             return
-        for path in (*spec.handoff_paths, *handoff.get("phase_paths", ())):
+        for path in (*spec.handoff_paths, *handoff.get("launch_paths", ())):
             try:
                 os.unlink(path)
             except FileNotFoundError:
@@ -12436,11 +15231,13 @@ def _spawn_env_overrides(payload: dict, spec: SpawnLaunchSpec) -> dict[str, str]
 
 
 def _spawn_argv(request: dict, spec: SpawnLaunchSpec,
-                child_name: str, token_file: str) -> list[str]:
+                child_name: str, token_file: str, task_file: str | None = None) -> list[str]:
     """Build both preview and actual launch arguments without side effects."""
     args = [spec.script, "--pre-registered", child_name, "--child-token-file", token_file]
     if request["standalone"]:
         args.append("--standalone")
+    if task_file is not None:
+        args.extend(["--embed-task", "--task-file", task_file])
     args.extend(spec.provider_args)
     args.extend(["--model", spec.model])
     if spec.effort_arg:
@@ -12449,8 +15246,10 @@ def _spawn_argv(request: dict, spec: SpawnLaunchSpec,
         args.append("--worktree")
         if request["worktree_base"]:
             args.extend(["--worktree-base", request["worktree_base"]])
-    args.extend([request["task"][:4000] if request["standalone"] else request["task"][:80],
-                 request["work_dir"]])
+    # Keep the directory in the second positional slot even if it disappears
+    # before exec. The launcher will then reject it instead of using its cwd.
+    task_arg = "" if task_file is not None else request["task"][:4000 if request["standalone"] else 80]
+    args.extend([task_arg, request["work_dir"]])
     return args
 
 
@@ -12526,10 +15325,10 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     program = spec.program
     model_str = spec.model
     effort = spec.effort
+    launch_notices = {"model_note": spec.model_note} if spec.model_note else {}
     create_only = request.get("mail_create_only", False)
     mail_binding = {}
     mail_instance = None
-    launch_notices = {"model_note": spec.model_note} if spec.model_note else {}
     if spec.worktree_required and not request["worktree"]:
         launch_notices["worktree_notice"] = (
             "Delegated Antigravity agents use a worktree to store their managed .agents settings."
@@ -12577,6 +15376,14 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         if mail_instance is None:
             return {"ok": False, "error": "Mail instance cannot be attested"}
 
+    peer_parent = agent_card.peer_parent_address(parent)
+    if peer_parent:
+        parent, error = _resolve_peer_spawn_parent(*peer_parent)
+        if error:
+            return {"ok": False, "error": error}
+    # The peer cannot author Mail on this instance. Use the launcher's private
+    # embedded task handoff unless the provider already hands off its own task.
+    embed_task = bool(peer_parent and spec.task_mail)
     if request["dry_run"]:
         return {
             "ok": True, "dry_run": True, "provider": provider,
@@ -12585,7 +15392,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             "model": model_str, "effort": effort, "dir": work_dir,
             "standalone": standalone, "worktree": worktree,
             "argv": _spawn_argv(request, spec, requested_name or "<child-name>",
-                                "<child-token-file>"),
+                                "<child-token-file>", "<child-task-file>" if embed_task else None),
             "launcher_env": _spawn_env_overrides(payload, spec),
         }
 
@@ -12613,6 +15420,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         return {"ok": False,
                 "error": f"register_agent failed: {reg.get('error')}"}
     registration = reg["data"] or {}
+    attested_name = requested_name
     child_name = registration.get("name", "")
     if not child_name or _NAME_RE.fullmatch(child_name) is None:
         return {"ok": False,
@@ -12622,18 +15430,22 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         server_token = ""
     effective_child_token = server_token.strip() or child_token
     registered_agent_id = registration.get("id")
-    name_substituted = child_name != requested_name
+    name_substituted = not _same_agent_name(child_name, requested_name)
     if name_substituted:
         logging.warning("spawn register normalized requested name %r to %r", requested_name, child_name)
         # A log line nobody reads is how this stayed invisible. Persist it so
         # the agent carries the discrepancy in the UI for as long as it exists.
         _record_name_substitution(child_name, requested_name)
+    else:
+        # Hyphen/space/case-only differences are the same identity. Report the
+        # name that was actually granted so callers never show a phantom ask.
+        requested_name = child_name
 
-    # 2) role/emoji/group annotation (best-effort, failure is non-fatal)
+    # 2) role/group annotation (best-effort, failure is non-fatal)
     annot_status = "skipped"
     if role or group:
         try:
-            ar = _write_annotation(child_name, role, "", group)
+            ar = _write_annotation(child_name, role, group)
             annot_status = "ok" if ar.get("ok") else f"fail:{ar.get('error')}"
         except Exception as e:  # noqa: BLE001
             annot_status = f"err:{e}"
@@ -12672,7 +15484,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             "register_agent returned no positive numeric id for child binding")
 
     if create_only:
-        mail_binding = _spawn_mail_binding(registration, name=requested_name, program=program,
+        mail_binding = _spawn_mail_binding(registration, name=attested_name, program=program,
                                            project=project_key, instance=mail_instance)
         if mail_binding is None or _spawn_mail_instance() != mail_instance:
             return retained_registration_error("create-only Mail registration could not be attested")
@@ -12694,14 +15506,14 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     # 3) Normal children receive the task through agent-mail.  Standalone
     # children have no parent/sender, so the launcher receives the full task
     # directly and no synthetic self-mail is created.
-    if not standalone:
+    if not standalone and not peer_parent:
         parent_token = _runtime_agent_token(parent)
         if not parent_token:
             return retained_registration_error(
                 f"parent registration token unavailable for '{parent}'")
     # A launcher that delivers the task itself owns the only task authority;
     # a second copy by mail would carry conflicting completion instructions.
-    if not standalone and spec.task_mail:
+    if not standalone and not peer_parent and spec.task_mail:
         task_preview = " ".join(task.split())[:50]
         subject = f"タスク依頼: {task_preview}"
         body_lines = [
@@ -12728,9 +15540,10 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             "project_key": project_key,
             "sender_name": parent,
             "to": [child_name],
-            # The parent's audit copy. Mail signals to/cc recipients only, so
-            # bcc keeps the parent from being notified of its own task mail.
+            # The parent's audit copy. wake="to" wakes the child only so the
+            # parent's bcc copy does not trigger a notification for its own task mail.
             "bcc": [parent],
+            "wake": "to",
             "subject": subject,
             "body_md": "\n".join(body_lines),
             "importance": "high",
@@ -12888,9 +15701,17 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             cleanup_incomplete=True, cleanup_state='unknown', **fields)
 
     token_dir = os.path.join(RUNTIME_DIR, "spawn-tokens")
+    task_file = None
+    launch_paths = handoff.setdefault("launch_paths", [])
     try:
         os.makedirs(token_dir, mode=0o700, exist_ok=True)
         os.chmod(token_dir, 0o700)
+        if embed_task:
+            with tempfile.NamedTemporaryFile(dir=token_dir, prefix=f"task-{child_name}-",
+                                             mode="w", encoding="utf-8", delete=False) as fh:
+                task_file = fh.name
+                launch_paths.append(task_file)
+                fh.write(task)
         token_file = os.path.join(
             token_dir, f"{child_name}.{secrets.token_hex(8)}.token")
         open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -12924,14 +15745,19 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             os.chmod(binding_file, 0o600)
     except Exception as e:  # noqa: BLE001
         remove_spawn_credentials()
-        return retained_registration_error(f"spawn token write failed: {e}")
+        return retained_registration_error(f"spawn handoff write failed: {e}")
 
     env = os.environ.copy()
     # Provider values first: the identity/context keys below always win.
     env.update(_spawn_env_overrides(payload, spec))
-    if _is_wsl() and {"screen:read:orrery-screen", "screen:operate:orrery-screen", "browser-mode:personal"}.intersection(
-            spec.provider_args):
-        env.pop("WSL_INTEROP", None)
+    if env.get("AGENTSTACK_EGO_SHIM_DIR"):
+        scrub = getattr(_resume_child_tools(), "ego_launch_environment", None)
+        if scrub:
+            env = scrub(env)
+    env.pop("WSL_INTEROP", None)
+    windows_tools = {"browser", "chrome-extension", "browser-mode:personal", "browser-mode:ego",
+                     "--claude-chrome", "--claude-chrome-device"}
+    if _is_wsl() and any(arg.startswith(("screen:", "browser:")) or arg in windows_tools for arg in spec.provider_args):
         if interop := _screen_http().wsl_launch_interop():
             env["WSL_INTEROP"] = interop
     # A dashboard request states Claude in Chrome explicitly (spec.provider_args);
@@ -12940,7 +15766,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     env.pop("AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE", None)
     # The standard launcher resolves defaults in the final working directory.
     # Explicit base or tools already take precedence via _spawn_tools_args.
-    if spec.provider not in ("claude", "codex") and spec.program not in harness_runtime.HARNESSES:
+    if spec.provider not in ("claude", "codex", "gemini") and spec.program not in harness_runtime.HARNESSES:
         env.pop("AGENTSTACK_CHILD_DEFAULT_TOOLS", None)
     if spec.provider == "codex" and not env.get("AGENTSTACK_PYTHON", "").strip():
         # Direct development servers need the same interpreter as the API;
@@ -12971,7 +15797,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             fd, phase_path = tempfile.mkstemp(prefix="checkout-", dir=token_dir)
             os.close(fd)
             phase_file = Path(phase_path)
-            handoff["phase_paths"] = [phase_path]
+            launch_paths.append(phase_path)
             env["AGENTSTACK_SPAWN_PHASE_FILE"] = phase_path
         log_dir = os.path.join(HERE, "logs")
         os.makedirs(log_dir, exist_ok=True)
@@ -12990,7 +15816,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         if require_spawn_root and not _spawn_root_matches(work_dir):
             remove_spawn_credentials(keep_owner_credential=True)
             return retained_registration_error(_SPAWN_ROOT_ERROR, error_code="launch_directory")
-        args = _spawn_argv(request, spec, child_name, token_file)
+        args = _spawn_argv(request, spec, child_name, token_file, task_file)
         proc = subprocess.Popen(args, stdout=log_fh, stderr=log_fh, env=env,
                                 start_new_session=True)
 
@@ -13084,8 +15910,8 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                     detail=tail, **_spawn_log_failure(log_path))
             return {
                 "ok": True,
-                **mail_binding,
                 **launch_notices,
+                **mail_binding,
                 "child_name": child_name,
                 "requested_name": requested_name,
                 "name_substituted": name_substituted,
@@ -13105,8 +15931,8 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             # rest of the UI. The thread owns the log handle from here.
             pending = {
                 "ok": True,
-                **mail_binding,
                 **launch_notices,
+                **mail_binding,
                 "pending": True,
                 "child_name": child_name,
                 "requested_name": requested_name,
@@ -13678,7 +16504,1393 @@ def _screen_http():
     return screen_http
 
 
+_PEER_SNAPSHOT_TTL = 3.0
+_PEER_SNAPSHOT_TIMEOUT = 8.0
+_PEER_RELAY_TIMEOUT = 15.0
+# The launch itself runs the desktop readiness checks; only the spawn family
+# gets the longer wait. A dropped answer is recovered with the receipt.
+_PEER_RELAY_SPAWN_TIMEOUT = 100.0
+_PEER_RELAY_SPAWN_PATHS = frozenset({
+    "/view/spawn",
+    "/view/spawn/dirs",
+    "/view/spawn/dir-search",
+    "/view/spawn/status",
+})
+_PEER_RELAY_PREFIX = "/api/peer-relay/"
+_PEER_RELAY_MAX_POST_BYTES = 12 * 1024 * 1024
+_PEER_RELAY_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_PEER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_PEER_RELAY_ALLOWED_GET_PATHS = frozenset({
+    "/api/edge-messages",
+    "/view/history",
+    "/view/mail",
+    "/view/message",
+    "/view/conversation",
+    "/view/conversation/preview",
+    "/view/conversation/diff",
+    "/view/conversation/detail",
+    "/view/conversation/document-media",
+    "/view/terminal",
+    "/view/portrait",
+    "/reader-pane",
+    "/view/spawn",
+    "/view/spawn/dirs",
+    "/view/spawn/dir-search",
+    "/view/spawn/status",
+})
+_PEER_RELAY_ALLOWED_POST_PATHS = frozenset({
+    "/api/agent-role",
+    "/view/conversation/document",
+    "/view/conversation/path",
+    "/view/terminal/targets",
+    "/view/terminal/preview",
+    "/view/terminal/prepare",
+    "/view/terminal/commit",
+    "/view/terminal/cancel",
+    "/view/terminal/status",
+    "/view/terminal/image",
+    "/view/terminal/file",
+    "/view/terminal/keys",
+    "/view/terminal/interrupt",
+    "/view/terminal/steer",
+    "/view/terminal/approve",
+    "/view/terminal/answer",
+    "/view/terminal/escape",
+    "/view/terminal/session",
+    "/view/spawn",
+})
+_PEER_STYLE_PALETTE = (
+    ("◆", "diamond", "solid", "local", "#f2b65a"),
+    ("▲", "triangle", "dashed", "peer-a", "#68b6d6"),
+    ("●", "circle", "dotted", "peer-b", "#b48ef0"),
+    ("■", "square", "double", "peer-c", "#63c98a"),
+    ("⬢", "hexagon", "dashed", "peer-d", "#e87f9a"),
+)
+_PEER_STYLE_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_PEER_STYLE_MAX_EMOJI_LEN = 16
+_PEER_STYLE_MAX_BODY_BYTES = 4096
+_PEER_STYLE_WRITE_LOCK = threading.Lock()
+_PEER_SNAPSHOT_LOCK = threading.Lock()
+_PEER_SNAPSHOT_CACHE: dict[tuple[str, str, str], dict] = {}
+_PEER_LAST_LIVE_ROSTER: dict[str, dict] = {}
+
+
+def _is_loopback_client(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            return ip.ipv4_mapped.is_loopback
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def _default_machine_style_for_index(idx: int) -> dict:
+    slot = int(idx) % len(_PEER_STYLE_PALETTE)
+    glyph, glyph_id, pattern_id, tone_token, color = _PEER_STYLE_PALETTE[slot]
+    return {
+        "glyph": glyph,
+        "glyph_id": glyph_id,
+        "emoji": None,
+        "color": color,
+        "tone_token": tone_token,
+        "pattern_id": pattern_id,
+        "custom": False,
+    }
+
+
+def _default_machine_style(label: str, *, order_index: int | None = None) -> dict:
+    if order_index is not None:
+        return _default_machine_style_for_index(order_index)
+    canonical = str(label or "").strip().lower()
+    idx = hashlib.sha256(canonical.encode("utf-8")).digest()[0] % len(_PEER_STYLE_PALETTE)
+    return _default_machine_style_for_index(idx)
+
+
+def _compute_machine_order_indices(created_at_by_label: dict) -> dict[str, int]:
+    if not created_at_by_label:
+        return {}
+    entries: list[tuple[int, str, str]] = []
+    for raw_label, raw_ts in created_at_by_label.items():
+        label = str(raw_label or "").strip()
+        if not label or type(raw_ts) is not int or raw_ts < 0:
+            return {}
+        entries.append((raw_ts, label.lower(), raw_label))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return {orig_label: idx for idx, (_, _, orig_label) in enumerate(entries)}
+
+
+def _parse_peer_created_at(raw) -> int | None:
+    if type(raw) is int and raw >= 0:
+        return raw
+    return None
+
+
+def _validate_machine_style_emoji(raw) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str):
+        return None, "emoji must be a string or null"
+    if raw == "":
+        return None, None
+    if any(
+        ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or 0xD800 <= ord(c) <= 0xDFFF or c in "\u2028\u2029"
+        for c in raw
+    ):
+        return None, "emoji must not contain control characters or newlines"
+    val = raw.strip(" ")
+    if not val:
+        return None, None
+    if any(c.isspace() for c in val):
+        return None, "emoji must not contain whitespace"
+    if "<" in val or ">" in val:
+        return None, "emoji must not contain HTML angle brackets"
+    if len(val) > _PEER_STYLE_MAX_EMOJI_LEN:
+        return None, f"emoji must be at most {_PEER_STYLE_MAX_EMOJI_LEN} characters"
+    return val, None
+
+
+def _validate_machine_style_color(raw) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str):
+        return None, "color must be a string or null"
+    if raw == "":
+        return None, None
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in raw):
+        return None, "color must not contain control characters"
+    val = raw.strip(" ")
+    if not val:
+        return None, None
+    if not _PEER_STYLE_HEX_RE.fullmatch(val):
+        return None, "color must be a 6-digit hex color (#rrggbb)"
+    return val.lower(), None
+
+
+def _resolve_machine_style(label: str, raw_style=None, *, auto_style=None, order_index: int | None = None) -> dict:
+    auto = dict(auto_style) if isinstance(auto_style, dict) else _default_machine_style(label, order_index=order_index)
+    emoji = None
+    color = None
+    raw_custom = None
+    if isinstance(raw_style, dict):
+        parsed_emoji, emoji_err = _validate_machine_style_emoji(raw_style.get("emoji"))
+        if emoji_err is None:
+            emoji = parsed_emoji
+        parsed_color, color_err = _validate_machine_style_color(raw_style.get("color"))
+        if color_err is None:
+            color = parsed_color
+        raw_custom = raw_style.get("custom")
+    if raw_custom is False and emoji is None:
+        color = None
+    custom = bool(
+        emoji is not None
+        or (color is not None and (color != auto["color"] or raw_custom is not False))
+    )
+    return {
+        "glyph": emoji if emoji is not None else auto["glyph"],
+        "glyph_id": "emoji" if emoji is not None else auto["glyph_id"],
+        "emoji": emoji,
+        "color": color if color is not None else auto["color"],
+        "tone_token": auto["tone_token"],
+        "pattern_id": auto["pattern_id"],
+        "custom": custom,
+    }
+
+
+def _sanitize_peer_relay_header(raw: str | None, *, max_len: int = 256) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or len(val) > max_len:
+        return None
+    if not all(0x20 <= ord(c) < 0x7F for c in val):
+        return None
+    return val
+
+
+def _validate_peer_relay_target(method: str, raw_target: str) -> tuple[str, str] | None:
+    method_upper = method.upper() if isinstance(method, str) else ""
+    if method_upper not in {"GET", "HEAD", "POST"}:
+        return None
+    if not isinstance(raw_target, str) or not raw_target.startswith("/"):
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_target) or "#" in raw_target or "\\" in raw_target:
+        return None
+    lowered = raw_target.lower()
+    if "//" in raw_target or ".." in raw_target or any(
+        tok in lowered for tok in ("%2e", "%2f", "%5c", "%00", "%0d", "%0a")
+    ):
+        return None
+    path, sep, query = raw_target.partition("?")
+    if "%" in path:
+        return None
+    if method_upper in {"GET", "HEAD"}:
+        if path not in _PEER_RELAY_ALLOWED_GET_PATHS:
+            return None
+        return path, (f"{path}?{query}" if sep else path)
+    if sep or path not in _PEER_RELAY_ALLOWED_POST_PATHS:
+        return None
+    return path, path
+
+
+def _parse_peer_relay_request(method: str, raw_request_target: str) -> tuple[str, str, str] | None:
+    if not isinstance(raw_request_target, str) or not raw_request_target.startswith(_PEER_RELAY_PREFIX):
+        return None
+    rest = raw_request_target[len(_PEER_RELAY_PREFIX):]
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in rest) or "#" in rest or "\\" in rest:
+        return None
+    peer_label, sep, tail_rest = rest.partition("/")
+    if not sep or not _PEER_LABEL_RE.fullmatch(peer_label) or ".." in peer_label:
+        return None
+    validated = _validate_peer_relay_target(method, "/" + tail_rest)
+    if validated is None:
+        return None
+    relay_path, target = validated
+    return peer_label, relay_path, target
+
+
+class _PeerSnapshotError(Exception):
+    def __init__(self, status: int, message: str = "", *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def _resolve_peer_path(raw, base_dir: Path) -> Path | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    p = Path(raw.strip()).expanduser()
+    return p if p.is_absolute() else (base_dir / p).resolve()
+
+
+def _pem_sha256_stdlib(cert_path: Path) -> str:
+    pem = cert_path.read_text(encoding="ascii")
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
+
+def _load_peer_snapshot_config() -> dict | None:
+    env_cfg = (os.environ.get("AGENTSTACK_MAIL_PEER_CONFIG") or "").strip()
+    if env_cfg:
+        cfg_path: Path | None = Path(env_cfg).expanduser()
+    else:
+        db_path = DB_PATH or _resolve_mail_db()
+        cfg_path = (Path(db_path).parent / "peer-mail.json") if db_path else None
+    if cfg_path is None or not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    enabled = data.get("enabled", True if env_cfg else False)
+    if enabled is not True:
+        return None
+    base_dir = cfg_path.parent
+    self_label = str(data.get("self_label") or "").strip()
+    cert_path = _resolve_peer_path(data.get("tls_cert_path"), base_dir)
+    key_path = _resolve_peer_path(data.get("tls_key_path"), base_dir)
+    if not self_label or cert_path is None or key_path is None or not cert_path.is_file() or not key_path.is_file():
+        return None
+    raw_peers = data.get("peers")
+    if raw_peers is None:
+        raw_peers = {}
+    if not isinstance(raw_peers, dict):
+        return None
+    peers: dict[str, dict] = {}
+    for raw_label, entry in raw_peers.items():
+        label = str(raw_label or "").strip()
+        if not label or label.lower() == self_label.lower() or not isinstance(entry, dict):
+            continue
+        base_url = str(entry.get("base_url") or "").strip().rstrip("/")
+        parsed = urlparse(base_url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            continue
+        ca_path = _resolve_peer_path(entry.get("ca_cert_path"), base_dir)
+        if ca_path is None or not ca_path.is_file():
+            continue
+        raw_sha = entry.get("cert_sha256")
+        if raw_sha is None or (isinstance(raw_sha, str) and not raw_sha.strip()):
+            # Omitted pin: derive it from the CA certificate, as before.
+            try:
+                fp = _pem_sha256_stdlib(ca_path)
+            except Exception:
+                continue
+        else:
+            # A written pin is authoritative. Match the Mail-side check: an
+            # invalid value makes this peer unusable instead of being silently
+            # replaced by a fingerprint of the certificate file.
+            if not isinstance(raw_sha, str):
+                continue
+            fp = raw_sha.strip().lower()
+            if len(fp) != 64 or any(c not in "0123456789abcdef" for c in fp):
+                continue
+        peers[label] = {"label": label, "base_url": base_url, "ca_cert_path": str(ca_path), "cert_sha256": fp}
+    created_at = _parse_peer_created_at(data.get("created_at"))
+    if created_at is None:
+        try:
+            created_at = int(cfg_path.stat().st_mtime)
+        except OSError:
+            created_at = None
+    raw_machine_style = dict(data.get("machine_style")) if isinstance(data.get("machine_style"), dict) else None
+    return {
+        "config_path": str(cfg_path),
+        "self_label": self_label,
+        "tls_cert_path": str(cert_path),
+        "tls_key_path": str(key_path),
+        "raw_machine_style": raw_machine_style,
+        "machine_style": _resolve_machine_style(self_label, raw_machine_style),
+        "created_at": created_at,
+        "peers": peers,
+    }
+
+
+def _mtls_get_peer_json(cfg: dict, peer: dict, timeout: float, path: str) -> dict:
+    parsed = urlparse(peer["base_url"])
+    ctx = ssl.create_default_context(cafile=peer["ca_cert_path"])
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cfg["tls_cert_path"], keyfile=cfg["tls_key_path"])
+    conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, context=ctx, timeout=timeout)
+    try:
+        conn.connect()
+        peer_der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
+        if not peer_der or not hmac.compare_digest(hashlib.sha256(peer_der).hexdigest(), peer["cert_sha256"]):
+            raise _PeerSnapshotError(403, "certificate fingerprint mismatch")
+        conn.request("GET", path, headers={"Accept": "application/json", "Connection": "close"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            try:
+                error = json.loads(resp.read(4096))
+            except ValueError:
+                error = None
+            code = error.get("error") if isinstance(error, dict) else None
+            raise _PeerSnapshotError(int(resp.status), f"HTTP {resp.status}", code=code)
+        raw = resp.read()
+    finally:
+        conn.close()
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("invalid JSON object")
+    return data
+
+
+def _mtls_get_peer_agents(cfg: dict, peer: dict, timeout: float) -> dict:
+    return _mtls_get_peer_json(cfg, peer, timeout, "/v1/agents")
+
+
+def _mtls_get_peer_recipient(cfg: dict, peer: dict, name: str) -> dict:
+    return _mtls_get_peer_json(cfg, peer, _PEER_SNAPSHOT_TIMEOUT, "/v1/recipient?" + urlencode({"name": name}))
+
+
+def _resolve_peer_spawn_parent(name: str, label: str) -> tuple[str | None, str | None]:
+    cfg = _load_peer_snapshot_config()
+    if cfg is None:
+        return None, "remote parent requires Peer Mail configuration"
+    peer = next((peer for key, peer in cfg["peers"].items() if key.lower() == label.lower()), None)
+    if peer is None:
+        return None, f"remote parent machine '{label}' is not a configured peer"
+    try:
+        # Display snapshots may fall back to cached agents while a peer is
+        # offline. A launch needs an authenticated, observed roster instead.
+        roster = _mtls_get_peer_agents(cfg, peer, _PEER_SNAPSHOT_TIMEOUT)
+        advertised = roster.get("machine_label")
+        agents = roster.get("agents")
+        if (not isinstance(advertised, str) or advertised.lower() != peer["label"].lower()
+                or not isinstance(agents, list) or roster.get("roster_observed") is not True
+                or roster.get("roster_stale") is not False):
+            raise ValueError("peer roster is unverified or stale")
+    except (OSError, http.client.HTTPException, ValueError, _PeerSnapshotError):
+        return None, f"remote parent roster unavailable for machine '{label}'"
+    visible = {
+        agent["name"] for agent in agents
+        if isinstance(agent, dict) and isinstance(agent.get("name"), str)
+        and agent["name"].lower() == name.lower() and not agent.get("retired")
+        and agent.get("category") != "retired" and agent.get("program") != "peer-mail"
+    }
+    address = f"{name}@{label}"
+    missing = f"remote parent '{address}' was not found in the peer roster"
+    if not visible:
+        return None, missing
+    unavailable = f"remote parent Mail lookup unavailable for '{address}'"
+    try:
+        canonical_name = _mtls_get_peer_recipient(cfg, peer, name).get("name")
+    except _PeerSnapshotError as exc:
+        if exc.code in ("RECIPIENT_NOT_FOUND", "AGENT_RETIRED"):
+            return None, f"remote parent '{address}' is not an active Mail recipient"
+        if exc.code == "AMBIGUOUS_RECIPIENT":
+            return None, f"remote parent Mail recipient '{address}' is ambiguous"
+        if exc.status == 404:
+            return None, f"remote parent Mail upgrade required on machine '{label}'"
+        return None, unavailable
+    except (OSError, http.client.HTTPException, ValueError):
+        return None, unavailable
+    if not isinstance(canonical_name, str) or canonical_name not in visible:
+        return None, missing
+    return f"{canonical_name}@{peer['label']}", None
+
+
+def _mtls_peer_relay(
+    cfg: dict,
+    peer: dict,
+    method: str,
+    target: str,
+    relay_path: str,
+    req_headers: dict[str, str],
+    body_bytes: bytes | None,
+    timeout: float,
+) -> tuple[int, str, bytes, list[tuple[str, str]], str | None]:
+    parsed = urlparse(peer["base_url"])
+    ctx = ssl.create_default_context(cafile=peer["ca_cert_path"])
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cfg["tls_cert_path"], keyfile=cfg["tls_key_path"])
+    conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, context=ctx, timeout=timeout)
+    try:
+        conn.connect()
+        peer_der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
+        if not peer_der or not hmac.compare_digest(hashlib.sha256(peer_der).hexdigest(), peer["cert_sha256"]):
+            raise _PeerSnapshotError(403, "certificate fingerprint mismatch")
+        headers: dict[str, str] = {"Connection": "close"}
+        if method == "POST":
+            payload = body_bytes if body_bytes is not None else b""
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(payload))
+        else:
+            payload = None
+        for hdr in ("X-Orrery-Steer", "X-ORRERY-Mobile-Steer"):
+            val = _sanitize_peer_relay_header(req_headers.get(hdr))
+            if val is not None:
+                headers[hdr] = val
+        if method in {"GET", "HEAD"} and relay_path == "/view/conversation/document-media":
+            rng = _sanitize_peer_relay_header(req_headers.get("Range"))
+            if rng is not None:
+                headers["Range"] = rng
+        conn.request(method, "/v1/relay" + target, body=payload, headers=headers)
+        resp = conn.getresponse()
+        status = int(resp.status)
+        content_type = _sanitize_peer_relay_header(resp.getheader("Content-Type")) or "application/octet-stream"
+        extra_headers: list[tuple[str, str]] = []
+        for passthrough in ("Accept-Ranges", "Content-Range"):
+            pval = _sanitize_peer_relay_header(resp.getheader(passthrough))
+            if pval is not None:
+                extra_headers.append((passthrough, pval))
+        head_len: str | None = None
+        if method == "HEAD":
+            upstream_len = resp.getheader("Content-Length")
+            if upstream_len is not None and upstream_len.isascii() and upstream_len.isdigit():
+                head_len = upstream_len
+            raw = b""
+        else:
+            raw = resp.read(_PEER_RELAY_MAX_RESPONSE_BYTES + 1)
+            if len(raw) > _PEER_RELAY_MAX_RESPONSE_BYTES:
+                raise _PeerSnapshotError(502, "peer relay response too large")
+        return status, content_type, raw, extra_headers, head_len
+    finally:
+        conn.close()
+
+
+def _parse_peer_edge_ts(raw) -> int:
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return 0
+        try:
+            return int(float(s))
+        except ValueError:
+            pass
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp())
+        except ValueError:
+            return 0
+    return 0
+
+
+def _collect_local_peer_edges(db_path: str, known_labels: set[str], limit: int = 50) -> list[dict]:
+    if not db_path or not os.path.isfile(db_path) or not known_labels:
+        return []
+    label_map = {lbl.lower(): lbl for lbl in known_labels}
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if not {"messages", "message_recipients", "agents"}.issubset(tables):
+                return []
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
+            retired_clause = "r.retired_at IS NULL AND " if "retired_at" in cols else ""
+            s_prog = "COALESCE(s.program, '')" if "program" in cols else "''"
+            r_prog = "COALESCE(r.program, '')" if "program" in cols else "''"
+            rows = conn.execute(
+                f"SELECT m.id, s.name AS sender_name, r.name AS recipient_name,"
+                f" COALESCE(m.subject, '') AS subject, m.created_ts"
+                f" FROM messages m JOIN agents s ON m.sender_id = s.id"
+                f" JOIN message_recipients mr ON mr.message_id = m.id"
+                f" JOIN agents r ON mr.agent_id = r.id"
+                f" WHERE ({s_prog} = 'peer-mail' OR instr(s.name, '@') > 0)"
+                f" AND {retired_clause}{r_prog} != 'peer-mail' AND instr(r.name, '@') = 0"
+                f" ORDER BY m.created_ts DESC, m.id DESC LIMIT ?",
+                (max(limit * 2, limit),),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    edges = []
+    for row in rows:
+        raw_sender = str(row["sender_name"] or "").strip().lstrip("@")
+        if raw_sender.count("@") != 1:
+            continue
+        from_name, raw_lbl = raw_sender.split("@", 1)
+        from_machine = label_map.get(raw_lbl.lower())
+        to_name = str(row["recipient_name"] or "").strip()
+        if not from_name or not from_machine or not to_name or "@" in to_name:
+            continue
+        edges.append({
+            "id": int(row["id"]), "from_name": from_name, "from_machine": from_machine,
+            "to_name": to_name, "subject": str(row["subject"] or ""), "created_ts": _parse_peer_edge_ts(row["created_ts"]),
+        })
+        if len(edges) >= limit:
+            break
+    return edges
+
+
+_PEER_SECRET_KEY_RE = re.compile(
+    r"(?:^|_)(?:secret|password|passwd|credential|credentials|api_?key|private_?key|"
+    r"bearer|authorization|auth_header|cookie|token|env|environ)(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+def _strip_peer_secret_keys(value):
+    if isinstance(value, dict):
+        return {str(k): _strip_peer_secret_keys(v) for k, v in value.items()
+                if isinstance(k, str) and not _PEER_SECRET_KEY_RE.search(k)}
+    if isinstance(value, list):
+        return [_strip_peer_secret_keys(item) for item in value]
+    return value
+
+
+def _format_peer_snapshot_agent(raw: dict, machine: dict, *, is_local: bool, directory_stale: bool) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or "").strip()
+    category = str(raw.get("category") or "").strip().lower()
+    program = str(raw.get("program") or "").strip()
+    if not name or "@" in name or raw.get("retired") or category == "retired" or program == "peer-mail":
+        return None
+    cleaned = _strip_peer_secret_keys(raw)
+    cleaned.pop("parent_party", None)
+    running = bool(raw.get("running"))
+    raw_id = raw.get("mail_agent_id") if is_local else raw.get("id")
+    if raw_id in (None, ""):
+        raw_id = raw.get("id")
+    aid = str(raw_id) if raw_id not in (None, "") else name
+    inst_id = machine["mail_instance_id"]
+    annot = cleaned.get("annot")
+    role = str(cleaned.get("role") or (annot.get("role") if isinstance(annot, dict) else "") or "").strip()
+    entry = {
+        **cleaned,
+        "party": {"v": 1, "mail_instance_id": inst_id, "agent_id": aid},
+        "party_key": f"v1:{inst_id}:{aid}", "mail_instance_id": inst_id, "agent_id": aid,
+        "name": name, "qualified_name": f"{name}@{machine['slug']}",
+        "machine_id": machine["id"], "machine_name": machine["name"], "machine_slug": machine["slug"],
+        "machine_glyph": machine["glyph"], "machine_glyph_id": machine["glyph_id"],
+        "machine_emoji": machine.get("emoji"), "machine_color": machine.get("color"),
+        "machine_tone_token": machine.get("tone_token"),
+        "machine_pattern_id": machine["pattern_id"], "isLocal": is_local, "shareable": True,
+        "running": running, "act_state": str(raw.get("act_state") or "").strip() or ("wait" if running else "unknown"),
+        "presence_observed": True if is_local else bool(raw.get("presence_observed", False)),
+        "program": program, "provider": str(raw.get("provider") or "").strip(),
+        "model": str(raw.get("model") or "").strip(), "role": role,
+        "peer_id": machine["peer_id"], "directory_stale": bool(directory_stale),
+        "address_confirmation": {"status": "confirmed", "receive_approved": True, "wake_approved": True},
+        "allowed_actions": ["mail_open", "mail_send"], "synthetic": False,
+    }
+    # The peer snapshot is the capability boundary. Our own rows always accept
+    # task in /api/agent-role; a remote row must have advertised it in
+    # /v1/agents. An older peer omits the key, so a newer cockpit keeps Task
+    # off that row.
+    if is_local or raw.get("agent_role_task") is True:
+        entry["agent_role_task"] = True
+    if role and not isinstance(entry.get("annot"), dict):
+        entry["annot"] = {"role": role}
+    elif role and not entry["annot"].get("role"):
+        entry["annot"] = {**entry["annot"], "role": role}
+    return entry
+
+
+def _peer_meta_key(label: str) -> str:
+    return f"\0meta:{str(label or '').strip().lower()}"
+
+
+def _local_meta_key(label: str) -> str:
+    return f"\0local:{str(label or '').strip().lower()}"
+
+
+def _get_peer_meta(peer: dict) -> dict | None:
+    entry = _PEER_LAST_LIVE_ROSTER.get(_peer_meta_key(peer["label"]))
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("base_url") not in (None, peer["base_url"]):
+        return None
+    if entry.get("cert_sha256") not in (None, peer["cert_sha256"]):
+        return None
+    return entry
+
+
+def _set_peer_meta(peer: dict, *, created_at: int | None = None, auto_style: dict | None = None) -> None:
+    key = _peer_meta_key(peer["label"])
+    existing = _get_peer_meta(peer)
+    entry = dict(existing) if existing is not None else {}
+    entry["base_url"] = peer["base_url"]
+    entry["cert_sha256"] = peer["cert_sha256"]
+    if created_at is not None:
+        entry["machine_created_at"] = created_at
+    if auto_style is not None:
+        entry["auto_style"] = dict(auto_style)
+    _PEER_LAST_LIVE_ROSTER[key] = entry
+
+
+def _validate_remote_local_edges(peer_label: str, raw_local_edges) -> list[dict]:
+    if not isinstance(raw_local_edges, list):
+        return []
+    expected = peer_label.strip().lower()
+    validated: list[dict] = []
+    for edge in raw_local_edges:
+        if not isinstance(edge, dict):
+            continue
+        raw_from_machine = edge.get("from_machine")
+        if raw_from_machine is None or (isinstance(raw_from_machine, str) and not raw_from_machine.strip()):
+            from_machine = peer_label
+        elif isinstance(raw_from_machine, str) and raw_from_machine.strip().lower() == expected:
+            from_machine = peer_label
+        else:
+            continue
+        from_name = str(edge.get("from_name") or "").strip()
+        to_name = str(edge.get("to_name") or "").strip()
+        if not from_name or not to_name or "@" in from_name or "@" in to_name or from_name.lower() == to_name.lower():
+            continue
+        validated.append({
+            "id": edge.get("id"),
+            "from_name": from_name,
+            "from_machine": from_machine,
+            "to_name": to_name,
+            "subject": str(edge.get("subject") or ""),
+            "created_ts": _parse_peer_edge_ts(edge.get("created_ts")),
+        })
+    return validated
+
+
+def _get_last_live_roster(peer: dict) -> dict | None:
+    entry = _PEER_LAST_LIVE_ROSTER.get(peer["label"])
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("base_url") not in (None, peer["base_url"]):
+        return None
+    if entry.get("cert_sha256") not in (None, peer["cert_sha256"]):
+        return None
+    if not isinstance(entry.get("agents"), list):
+        return None
+    return entry
+
+
+def _fetch_peer_roster(cfg: dict, peer: dict, now_epoch: int) -> dict:
+    cache_key = (peer["base_url"], peer["cert_sha256"], peer["label"].lower())
+    with _PEER_SNAPSHOT_LOCK:
+        cached = _PEER_SNAPSHOT_CACHE.get(cache_key)
+        last_live = _get_last_live_roster(peer)
+        last_meta = _get_peer_meta(peer)
+    if cached is not None and (time.monotonic() - cached["fetched_at"]) < _PEER_SNAPSHOT_TTL:
+        cached_style = (
+            dict(cached["machine_style"])
+            if isinstance(cached.get("machine_style"), dict)
+            else _default_machine_style(peer["label"])
+        )
+        cached_raw_style = dict(cached["raw_style"]) if isinstance(cached.get("raw_style"), dict) else None
+        return {
+            "state": "connected",
+            "conn_label": "Connected",
+            "directory_stale": bool(cached.get("directory_stale", False)),
+            "synced_at": cached["synced_at"],
+            "auth": "verified",
+            "retry_at": None,
+            "agents": list(cached["agents"]),
+            "peer_edges": list(cached.get("peer_edges") or []),
+            "local_edges": list(cached.get("local_edges") or []),
+            "raw_style": cached_raw_style,
+            "machine_style": cached_style,
+            "machine_created_at": cached.get("machine_created_at"),
+        }
+    try:
+        resp = _mtls_get_peer_agents(cfg, peer, _PEER_SNAPSHOT_TIMEOUT)
+        raw_agents = resp.get("agents") if isinstance(resp, dict) else None
+        if not isinstance(raw_agents, list):
+            raise ValueError("invalid peer roster payload")
+        raw_edges = resp.get("peer_edges") if isinstance(resp.get("peer_edges"), list) else []
+        validated_local_edges = _validate_remote_local_edges(peer["label"], resp.get("local_edges"))
+        raw_style_in = resp.get("machine_style")
+        raw_style = dict(raw_style_in) if isinstance(raw_style_in, dict) else None
+        advertised_style = (
+            _resolve_machine_style(peer["label"], raw_style)
+            if raw_style is not None
+            else None
+        )
+        advertised_created_at = _parse_peer_created_at(resp.get("machine_created_at"))
+        roster_observed = resp.get("roster_observed")
+        roster_stale = bool(resp.get("roster_stale", False))
+        unobserved_or_stale_empty = (roster_observed is False) or (roster_stale and not raw_agents)
+        if unobserved_or_stale_empty:
+            with _PEER_SNAPSHOT_LOCK:
+                last_live = _get_last_live_roster(peer)
+                last_meta = _get_peer_meta(peer)
+            if last_live is not None:
+                retained_agents = list(last_live["agents"])
+                synced_at = last_live.get("synced_at")
+            else:
+                retained_agents = []
+                synced_at = None
+            retained_local_edges = (
+                list(validated_local_edges)
+                if validated_local_edges
+                else (list(last_live.get("local_edges") or []) if last_live is not None else [])
+            )
+            if raw_style is not None:
+                effective_raw_style = raw_style
+            elif last_live is not None and isinstance(last_live.get("raw_style"), dict):
+                effective_raw_style = dict(last_live["raw_style"])
+            else:
+                effective_raw_style = None
+            if advertised_style is not None:
+                effective_style = advertised_style
+            elif last_live is not None and isinstance(last_live.get("machine_style"), dict):
+                effective_style = dict(last_live["machine_style"])
+            else:
+                effective_style = _default_machine_style(peer["label"])
+            if advertised_created_at is not None:
+                effective_created_at = advertised_created_at
+            elif last_meta is not None and last_meta.get("machine_created_at") is not None:
+                effective_created_at = last_meta.get("machine_created_at")
+            elif last_live is not None:
+                effective_created_at = last_live.get("machine_created_at")
+            else:
+                effective_created_at = None
+            with _PEER_SNAPSHOT_LOCK:
+                if effective_created_at is not None:
+                    _set_peer_meta(peer, created_at=effective_created_at)
+                _PEER_SNAPSHOT_CACHE[cache_key] = {
+                    "fetched_at": time.monotonic(), "synced_at": synced_at, "directory_stale": True,
+                    "agents": list(retained_agents), "peer_edges": list(raw_edges),
+                    "local_edges": list(retained_local_edges),
+                    "raw_style": dict(effective_raw_style) if effective_raw_style is not None else None,
+                    "machine_style": dict(effective_style),
+                    "machine_created_at": effective_created_at,
+                }
+            return {
+                "state": "connected",
+                "conn_label": "Connected",
+                "directory_stale": True,
+                "synced_at": synced_at,
+                "auth": "verified",
+                "retry_at": None,
+                "agents": list(retained_agents),
+                "peer_edges": list(raw_edges),
+                "local_edges": list(retained_local_edges),
+                "raw_style": dict(effective_raw_style) if effective_raw_style is not None else None,
+                "machine_style": dict(effective_style),
+                "machine_created_at": effective_created_at,
+            }
+        synced_at = int(time.time())
+        directory_stale = roster_stale
+        effective_style = (
+            advertised_style if advertised_style is not None else _default_machine_style(peer["label"])
+        )
+        with _PEER_SNAPSHOT_LOCK:
+            _PEER_LAST_LIVE_ROSTER[peer["label"]] = {
+                "base_url": peer["base_url"], "cert_sha256": peer["cert_sha256"],
+                "synced_at": synced_at, "agents": list(raw_agents),
+                "local_edges": list(validated_local_edges),
+                "raw_style": dict(raw_style) if raw_style is not None else None,
+                "machine_style": dict(effective_style),
+                "machine_created_at": advertised_created_at,
+            }
+            if advertised_created_at is not None:
+                _set_peer_meta(peer, created_at=advertised_created_at)
+            _PEER_SNAPSHOT_CACHE[cache_key] = {
+                "fetched_at": time.monotonic(), "synced_at": synced_at, "directory_stale": directory_stale,
+                "agents": list(raw_agents), "peer_edges": list(raw_edges),
+                "local_edges": list(validated_local_edges),
+                "raw_style": dict(raw_style) if raw_style is not None else None,
+                "machine_style": dict(effective_style),
+                "machine_created_at": advertised_created_at,
+            }
+        return {
+            "state": "connected",
+            "conn_label": "Connected",
+            "directory_stale": directory_stale,
+            "synced_at": synced_at,
+            "auth": "verified",
+            "retry_at": None,
+            "agents": list(raw_agents),
+            "peer_edges": list(raw_edges),
+            "local_edges": list(validated_local_edges),
+            "raw_style": dict(raw_style) if raw_style is not None else None,
+            "machine_style": dict(effective_style),
+            "machine_created_at": advertised_created_at,
+        }
+    except Exception as exc:
+        auth = "failed" if (getattr(exc, "status", None) == 403 or isinstance(exc, ssl.SSLError)) else "unknown"
+        retry = now_epoch + int(_PEER_SNAPSHOT_TTL)
+        if cached is not None:
+            fallback_style = (
+                dict(cached["machine_style"])
+                if isinstance(cached.get("machine_style"), dict)
+                else (
+                    dict(last_live["machine_style"])
+                    if last_live is not None and isinstance(last_live.get("machine_style"), dict)
+                    else _default_machine_style(peer["label"])
+                )
+            )
+            cached_raw = (
+                dict(cached["raw_style"])
+                if isinstance(cached.get("raw_style"), dict)
+                else (
+                    dict(last_live["raw_style"])
+                    if last_live is not None and isinstance(last_live.get("raw_style"), dict)
+                    else None
+                )
+            )
+            cached_created_at = cached.get("machine_created_at")
+            if cached_created_at is None and last_meta is not None:
+                cached_created_at = last_meta.get("machine_created_at")
+            return {
+                "state": "degraded",
+                "conn_label": "Degraded",
+                "directory_stale": True,
+                "synced_at": cached["synced_at"],
+                "auth": "failed" if auth == "failed" else "verified",
+                "retry_at": retry,
+                "agents": list(cached["agents"]),
+                "peer_edges": list(cached.get("peer_edges") or []),
+                "local_edges": list(cached.get("local_edges") or []),
+                "raw_style": cached_raw,
+                "machine_style": fallback_style,
+                "machine_created_at": cached_created_at,
+            }
+        if last_live is not None:
+            fallback_style = (
+                dict(last_live["machine_style"])
+                if isinstance(last_live.get("machine_style"), dict)
+                else _default_machine_style(peer["label"])
+            )
+            live_created_at = last_live.get("machine_created_at")
+            if live_created_at is None and last_meta is not None:
+                live_created_at = last_meta.get("machine_created_at")
+            return {
+                "state": "degraded",
+                "conn_label": "Degraded",
+                "directory_stale": True,
+                "synced_at": last_live.get("synced_at"),
+                "auth": "failed" if auth == "failed" else "verified",
+                "retry_at": retry,
+                "agents": list(last_live["agents"]),
+                "peer_edges": [],
+                "local_edges": list(last_live.get("local_edges") or []),
+                "raw_style": dict(last_live["raw_style"]) if isinstance(last_live.get("raw_style"), dict) else None,
+                "machine_style": fallback_style,
+                "machine_created_at": live_created_at,
+            }
+        meta_created_at = last_meta.get("machine_created_at") if last_meta is not None else None
+        return {
+            "state": "offline",
+            "conn_label": "Offline",
+            "directory_stale": False,
+            "synced_at": None,
+            "auth": auth,
+            "retry_at": retry,
+            "agents": [],
+            "peer_edges": [],
+            "local_edges": [],
+            "raw_style": None,
+            "machine_style": _default_machine_style(peer["label"]),
+            "machine_created_at": meta_created_at,
+        }
+
+
+def _peer_snapshot_party_ref(agent: dict) -> dict:
+    return {
+        "party": agent["party"], "party_key": agent["party_key"],
+        "name": agent["name"], "machine_id": agent["machine_id"], "isLocal": agent["isLocal"],
+    }
+
+
+def _resolve_local_peer_style_state(cfg: dict) -> tuple[dict, dict]:
+    self_label = cfg["self_label"]
+    peers = cfg["peers"]
+    created_at_by_label: dict[str, int | None] = {self_label: cfg.get("created_at")}
+    with _PEER_SNAPSHOT_LOCK:
+        for lbl, peer in peers.items():
+            cache_key = (peer["base_url"], peer["cert_sha256"], lbl.lower())
+            cached = _PEER_SNAPSHOT_CACHE.get(cache_key)
+            peer_ts = cached.get("machine_created_at") if isinstance(cached, dict) else None
+            if peer_ts is None:
+                meta = _get_peer_meta(peer)
+                if meta is not None:
+                    peer_ts = meta.get("machine_created_at")
+            if peer_ts is None:
+                last_live = _get_last_live_roster(peer)
+                if last_live is not None:
+                    peer_ts = last_live.get("machine_created_at")
+            created_at_by_label[lbl] = peer_ts
+        order_indices = _compute_machine_order_indices(created_at_by_label)
+        if order_indices:
+            auto_style = _default_machine_style(self_label, order_index=order_indices[self_label])
+            _PEER_LAST_LIVE_ROSTER[_local_meta_key(self_label)] = {
+                "config_path": cfg["config_path"],
+                "auto_style": dict(auto_style),
+            }
+        else:
+            local_meta = _PEER_LAST_LIVE_ROSTER.get(_local_meta_key(self_label))
+            if (
+                isinstance(local_meta, dict)
+                and local_meta.get("config_path") == cfg["config_path"]
+                and isinstance(local_meta.get("auto_style"), dict)
+            ):
+                auto_style = dict(local_meta["auto_style"])
+            else:
+                auto_style = _default_machine_style(self_label)
+    resolved = _resolve_machine_style(self_label, cfg.get("raw_machine_style"), auto_style=auto_style)
+    return resolved, auto_style
+
+
+def _peer_snapshot_payload() -> dict:
+    cfg = _load_peer_snapshot_config()
+    if cfg is None:
+        return {"configured": False, "version": 1, "synthetic": False, "machines": [], "agents": [], "messages": []}
+
+    now = int(time.time())
+    self_label = cfg["self_label"]
+    peers = cfg["peers"]
+    peer_labels = sorted(peers.keys())
+    results: dict[str, dict] = {}
+    if peer_labels:
+        if len(peer_labels) == 1:
+            results = {peer_labels[0]: _fetch_peer_roster(cfg, peers[peer_labels[0]], now)}
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(peer_labels), 8)) as pool:
+                futs = {lbl: pool.submit(_fetch_peer_roster, cfg, peers[lbl], now) for lbl in peer_labels}
+                for lbl, fut in futs.items():
+                    try:
+                        results[lbl] = fut.result()
+                    except Exception:
+                        results[lbl] = {
+                            "state": "offline",
+                            "conn_label": "Offline",
+                            "directory_stale": False,
+                            "synced_at": None,
+                            "auth": "unknown",
+                            "retry_at": now + int(_PEER_SNAPSHOT_TTL),
+                            "agents": [],
+                            "peer_edges": [],
+                            "local_edges": [],
+                            "raw_style": None,
+                            "machine_style": _default_machine_style(lbl),
+                            "machine_created_at": None,
+                        }
+
+    created_at_by_label: dict[str, int | None] = {self_label: cfg.get("created_at")}
+    for lbl in peer_labels:
+        created_at_by_label[lbl] = results[lbl].get("machine_created_at")
+    order_indices = _compute_machine_order_indices(created_at_by_label)
+    peer_styles: dict[str, dict] = {}
+    with _PEER_SNAPSHOT_LOCK:
+        if order_indices:
+            local_auto = _default_machine_style(self_label, order_index=order_indices[self_label])
+            _PEER_LAST_LIVE_ROSTER[_local_meta_key(self_label)] = {
+                "config_path": cfg["config_path"],
+                "auto_style": dict(local_auto),
+            }
+            local_style = _resolve_machine_style(self_label, cfg.get("raw_machine_style"), auto_style=local_auto)
+            for lbl in peer_labels:
+                peer_auto = _default_machine_style(lbl, order_index=order_indices[lbl])
+                _set_peer_meta(peers[lbl], created_at=created_at_by_label[lbl], auto_style=peer_auto)
+                peer_styles[lbl] = _resolve_machine_style(lbl, results[lbl].get("raw_style"), auto_style=peer_auto)
+        else:
+            local_meta = _PEER_LAST_LIVE_ROSTER.get(_local_meta_key(self_label))
+            if (
+                isinstance(local_meta, dict)
+                and local_meta.get("config_path") == cfg["config_path"]
+                and isinstance(local_meta.get("auto_style"), dict)
+            ):
+                local_auto = dict(local_meta["auto_style"])
+            else:
+                local_auto = _default_machine_style(self_label)
+            local_style = _resolve_machine_style(self_label, cfg.get("raw_machine_style"), auto_style=local_auto)
+            for lbl in peer_labels:
+                pmeta = _get_peer_meta(peers[lbl])
+                if isinstance(pmeta, dict) and isinstance(pmeta.get("auto_style"), dict):
+                    peer_styles[lbl] = _resolve_machine_style(
+                        lbl,
+                        results[lbl].get("raw_style"),
+                        auto_style=pmeta["auto_style"],
+                    )
+                else:
+                    peer_styles[lbl] = dict(results[lbl]["machine_style"])
+
+    local_inst = f"peer-{self_label}"
+    local_machine = {
+        "id": local_inst, "mail_instance_id": local_inst, "peer_id": self_label,
+        "name": self_label, "slug": self_label.lower(),
+        "glyph": local_style["glyph"], "glyph_id": local_style["glyph_id"],
+        "emoji": local_style["emoji"], "color": local_style["color"],
+        "pattern_id": local_style["pattern_id"], "tone_token": local_style["tone_token"],
+        "custom_style": bool(local_style.get("custom", False)),
+        "isLocal": True, "shareable": True,
+        "connection": {"state": "connected", "label": "Connected", "last_contact_at": now,
+                       "next_retry_at": None, "auth_state": "verified", "directory_synced_at": now, "directory_stale": False},
+    }
+    machines, agents, raw_edges_by_target = [local_machine], [], []
+    try:
+        _roster_scope()
+        parsed_local = json.loads(_roster_response_body(_AGENTS_REUSE, HISTORY_DAYS_DEFAULT, "live").decode("utf-8"))
+        local_rows = parsed_local.get("agents") if isinstance(parsed_local, dict) else []
+    except Exception:
+        local_rows = []
+    seen_local: set[str] = set()
+    for row in local_rows or []:
+        formatted = _format_peer_snapshot_agent(row, local_machine, is_local=True, directory_stale=False)
+        if formatted is not None and formatted["name"].lower() not in seen_local:
+            seen_local.add(formatted["name"].lower())
+            agents.append(formatted)
+
+    local_db = DB_PATH or _resolve_mail_db()
+    if local_db and peers:
+        for edge in _collect_local_peer_edges(local_db, set(peers.keys()), limit=50):
+            raw_edges_by_target.append((self_label, edge))
+
+    for lbl in peer_labels:
+        res = results[lbl]
+        state = res["state"]
+        conn_label = res["conn_label"]
+        stale = res["directory_stale"]
+        synced_at = res["synced_at"]
+        auth = res["auth"]
+        retry_at = res["retry_at"]
+        raw_remote = res["agents"]
+        remote_edges = res["peer_edges"]
+        remote_local_edges = res["local_edges"]
+        peer_style = peer_styles[lbl]
+        peer_inst = f"peer-{lbl}"
+        peer_machine = {
+            "id": peer_inst, "mail_instance_id": peer_inst, "peer_id": lbl, "name": lbl, "slug": lbl.lower(),
+            "glyph": peer_style["glyph"], "glyph_id": peer_style["glyph_id"],
+            "emoji": peer_style["emoji"], "color": peer_style["color"],
+            "pattern_id": peer_style["pattern_id"], "tone_token": peer_style["tone_token"],
+            "custom_style": bool(peer_style.get("custom", False)),
+            "isLocal": False, "shareable": True,
+            "connection": {"state": state, "label": conn_label, "last_contact_at": synced_at,
+                           "next_retry_at": retry_at, "auth_state": auth, "directory_synced_at": synced_at, "directory_stale": stale},
+        }
+        machines.append(peer_machine)
+        seen_remote: set[str] = set()
+        for row in raw_remote:
+            formatted = _format_peer_snapshot_agent(row, peer_machine, is_local=False, directory_stale=stale)
+            if formatted is not None and formatted["name"].lower() not in seen_remote:
+                seen_remote.add(formatted["name"].lower())
+                agents.append(formatted)
+        for edge in remote_edges:
+            raw_edges_by_target.append((lbl, edge))
+        for edge in remote_local_edges:
+            raw_edges_by_target.append((lbl, edge))
+
+    agent_map = {(a["peer_id"].lower(), a["name"].lower()): a for a in agents}
+    machine_ids = {machine["peer_id"].lower(): machine["id"] for machine in machines}
+    for agent in agents:
+        parent = agent_card.parent_name(agent.get("parent_agent"), agent["name"])
+        if parent:
+            parent_name, parent_label = agent_card.peer_parent_address(parent) or (parent, agent["peer_id"])
+            parent_row = agent_map.get((parent_label.lower(), parent_name.lower()))
+            agent["parent_party"] = {
+                "name": parent_row["name"] if parent_row else parent_name,
+                "machine_id": machine_ids.get(parent_label.lower(), f"peer-{parent_label}"),
+            }
+    messages, seen_edges, seen_ids, seen_msg_ids = [], set(), set(), set()
+    for to_machine, edge in raw_edges_by_target:
+        if not isinstance(edge, dict):
+            continue
+        sender = agent_map.get((str(edge.get("from_machine") or "").strip().lower(), str(edge.get("from_name") or "").strip().lower()))
+        recipient = agent_map.get((to_machine.lower(), str(edge.get("to_name") or "").strip().lower()))
+        if sender is None or recipient is None or sender["party_key"] == recipient["party_key"]:
+            continue
+        edge_id = edge.get("id")
+        subject = str(edge.get("subject") or "")
+        try:
+            created_ts = int(edge.get("created_ts") or 0)
+        except (TypeError, ValueError):
+            created_ts = 0
+        dedup_content = (sender["party_key"], recipient["party_key"], subject, created_ts)
+        dedup_src = (
+            (to_machine.lower(), edge_id, sender["party_key"], recipient["party_key"])
+            if edge_id is not None
+            else None
+        )
+        if dedup_content in seen_edges or (dedup_src is not None and dedup_src in seen_ids):
+            continue
+        seen_edges.add(dedup_content)
+        if dedup_src is not None:
+            seen_ids.add(dedup_src)
+        msg_id = f"peer-edge-{to_machine}-{edge_id}-{recipient['name']}"
+        if msg_id in seen_msg_ids:
+            msg_id = f"peer-edge-{to_machine}-{edge_id}-{sender['name']}-{recipient['name']}-{len(messages)}"
+        seen_msg_ids.add(msg_id)
+        messages.append({
+            "id": msg_id,
+            "delivery_state": "delivered", "resolution_state": "resolved",
+            "shareable": True, "synthetic": False,
+            "subject": subject, "created_ts": created_ts, "delivered_at": created_ts,
+            "sender_party": _peer_snapshot_party_ref(sender),
+            "recipients": [_peer_snapshot_party_ref(recipient)],
+        })
+    messages.sort(key=lambda m: (-m["created_ts"], m["id"]))
+    return {"configured": True, "version": 1, "synthetic": False, "machines": machines, "agents": agents, "messages": messages}
+
+
+def _update_peer_machine_style(payload: dict) -> tuple[int, dict]:
+    has_emoji = "emoji" in payload
+    has_color = "color" in payload
+    next_emoji = None
+    next_color = None
+    if has_emoji:
+        next_emoji, emoji_err = _validate_machine_style_emoji(payload.get("emoji"))
+        if emoji_err is not None:
+            return 400, {"ok": False, "error": emoji_err}
+    if has_color:
+        next_color, color_err = _validate_machine_style_color(payload.get("color"))
+        if color_err is not None:
+            return 400, {"ok": False, "error": color_err}
+    with _PEER_STYLE_WRITE_LOCK:
+        cfg = _load_peer_snapshot_config()
+        if cfg is None:
+            return 404, {"ok": False, "error": "peer_mail_unconfigured"}
+        cfg_path = Path(cfg["config_path"])
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return 500, {"ok": False, "error": "peer_config_read_failed"}
+        if not isinstance(data, dict):
+            return 500, {"ok": False, "error": "peer_config_invalid"}
+        existing = data.get("machine_style") if isinstance(data.get("machine_style"), dict) else {}
+        if has_emoji:
+            final_emoji = next_emoji
+        else:
+            parsed_existing_emoji, err = _validate_machine_style_emoji(existing.get("emoji"))
+            final_emoji = parsed_existing_emoji if err is None else None
+        if has_color:
+            final_color = next_color
+        else:
+            parsed_existing_color, err = _validate_machine_style_color(existing.get("color"))
+            final_color = parsed_existing_color if err is None else None
+        style_obj: dict[str, str] = {}
+        if final_emoji is not None:
+            style_obj["emoji"] = final_emoji
+        if final_color is not None:
+            style_obj["color"] = final_color
+        if style_obj:
+            data["machine_style"] = style_obj
+        else:
+            data.pop("machine_style", None)
+        raw_out = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        try:
+            fd, tmp_name = tempfile.mkstemp(dir=str(cfg_path.parent), prefix=".peer-mail.", suffix=".tmp")
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except AttributeError:
+                    os.chmod(tmp_name, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw_out)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_name, cfg_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+        except OSError:
+            return 500, {"ok": False, "error": "peer_config_write_failed"}
+        with _PEER_SNAPSHOT_LOCK:
+            _PEER_SNAPSHOT_CACHE.clear()
+        updated_cfg = {**cfg, "raw_machine_style": dict(style_obj) if style_obj else None}
+        resolved, auto = _resolve_local_peer_style_state(updated_cfg)
+        return 200, {"ok": True, "style": resolved, "auto_style": auto}
+
+
 class Handler(BaseHTTPRequestHandler):
+    def _handle_peer_style(self, method: str):
+        if not _is_loopback_client(self.client_address[0]):
+            self._send(403, b'{"ok":false,"error":"loopback_only"}', "application/json; charset=utf-8")
+            return
+        if method == "GET":
+            cfg = _load_peer_snapshot_config()
+            if cfg is None:
+                payload = {"configured": False, "machine": None, "style": None, "auto_style": None}
+            else:
+                self_label = cfg["self_label"]
+                style, auto_style = _resolve_local_peer_style_state(cfg)
+                payload = {
+                    "configured": True,
+                    "machine": self_label,
+                    "style": style,
+                    "auto_style": auto_style,
+                }
+            self._send(
+                200,
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                "application/json; charset=utf-8",
+            )
+            return
+        content_type = self.headers.get_content_type().lower()
+        if content_type != "application/json":
+            self._send(
+                415,
+                json.dumps({"ok": False, "error": "Content-Type must be application/json"}).encode("utf-8"),
+                "application/json; charset=utf-8",
+            )
+            return
+        origin = (self.headers.get("Origin") or "").strip()
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if origin or fetch_site:
+            if ((origin and not legacy_http_admission.origin_matches(origin, self._legacy_origins))
+                    or (fetch_site and fetch_site != "same-origin")):
+                self.close_connection = True
+                self._send(
+                    403,
+                    json.dumps({"ok": False, "error": "cross-origin POST rejected"}).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                )
+                return
+        if self.headers.get("Transfer-Encoding"):
+            self._send(400, b'{"ok":false,"error":"invalid_request"}', "application/json; charset=utf-8")
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+            self._send(400, b'{"ok":false,"error":"invalid_content_length"}', "application/json; charset=utf-8")
+            return
+        content_length = int(lengths[0])
+        if content_length > _PEER_STYLE_MAX_BODY_BYTES:
+            self.close_connection = True
+            self._send(413, b'{"ok":false,"error":"payload_too_large"}', "application/json; charset=utf-8")
+            return
+        body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
+        if len(body_bytes) != content_length:
+            self._send(400, b'{"ok":false,"error":"truncated_request_body"}', "application/json; charset=utf-8")
+            return
+        try:
+            body = json.loads(body_bytes.decode("utf-8"))
+        except Exception:
+            self._send(400, b'{"ok":false,"error":"invalid_json"}', "application/json; charset=utf-8")
+            return
+        if not isinstance(body, dict):
+            self._send(400, b'{"ok":false,"error":"JSON body must be an object"}', "application/json; charset=utf-8")
+            return
+        status, result = _update_peer_machine_style(body)
+        self._send(
+            status,
+            json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            "application/json; charset=utf-8",
+        )
+
+    def _handle_peer_relay(self, method: str):
+        parsed = _parse_peer_relay_request(method, self.path)
+        if parsed is None:
+            self._send(404, b'{"ok":false,"error":"not_found"}', "application/json; charset=utf-8")
+            return
+        peer_label, relay_path, target = parsed
+        if relay_path == "/api/agent-role" and not _is_loopback_client(self.client_address[0]):
+            self._send(403, b'{"ok":false,"error":"loopback_only"}', "application/json; charset=utf-8")
+            return
+        cfg = _load_peer_snapshot_config()
+        if cfg is None:
+            self._send(404, b'{"ok":false,"error":"peer_mail_unconfigured"}', "application/json; charset=utf-8")
+            return
+        peer = next((p for lbl, p in cfg["peers"].items() if lbl.lower() == peer_label.lower()), None)
+        if peer is None:
+            self._send(404, b'{"ok":false,"error":"unknown_peer"}', "application/json; charset=utf-8")
+            return
+
+        body_bytes: bytes | None = None
+        if method == "POST":
+            content_type = self.headers.get_content_type().lower()
+            if content_type != "application/json":
+                self._send(
+                    415,
+                    json.dumps({"ok": False, "error": "Content-Type must be application/json"}).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                )
+                return
+            origin = (self.headers.get("Origin") or "").strip()
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if origin or fetch_site:
+                if ((origin and not legacy_http_admission.origin_matches(origin, self._legacy_origins))
+                        or (fetch_site and fetch_site != "same-origin")):
+                    self.close_connection = True
+                    self._send(
+                        403,
+                        json.dumps({"ok": False, "error": "cross-origin POST rejected"}).encode("utf-8"),
+                        "application/json; charset=utf-8",
+                    )
+                    return
+            if self.headers.get("Transfer-Encoding"):
+                self._send(400, b'{"ok":false,"error":"invalid_request"}', "application/json; charset=utf-8")
+                return
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+                self._send(400, b'{"ok":false,"error":"invalid_content_length"}', "application/json; charset=utf-8")
+                return
+            content_length = int(lengths[0])
+            if content_length > _PEER_RELAY_MAX_POST_BYTES:
+                self._send(413, b'{"ok":false,"error":"payload_too_large"}', "application/json; charset=utf-8")
+                return
+            body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
+            if len(body_bytes) != content_length:
+                self._send(400, b'{"ok":false,"error":"truncated_request_body"}', "application/json; charset=utf-8")
+                return
+
+        req_headers: dict[str, str] = {}
+        for hdr in ("X-Orrery-Steer", "X-ORRERY-Mobile-Steer"):
+            val = _sanitize_peer_relay_header(self.headers.get(hdr))
+            if val is not None:
+                req_headers[hdr] = val
+        if method in {"GET", "HEAD"} and relay_path == "/view/conversation/document-media":
+            rng = _sanitize_peer_relay_header(self.headers.get("Range"))
+            if rng is not None:
+                req_headers["Range"] = rng
+
+        try:
+            status, ctype, raw_resp, extra_headers, head_len = _mtls_peer_relay(
+                cfg, peer, method, target, relay_path, req_headers, body_bytes,
+                _PEER_RELAY_SPAWN_TIMEOUT if relay_path in _PEER_RELAY_SPAWN_PATHS else _PEER_RELAY_TIMEOUT,
+            )
+        except (OSError, ssl.SSLError, http.client.HTTPException, TimeoutError, _PeerSnapshotError):
+            self._send(503, b'{"ok":false,"error":"peer_relay_unavailable"}', "application/json; charset=utf-8")
+            return
+
+        if status == 200 and relay_path == "/api/agent-role":
+            key = (peer["base_url"], peer["cert_sha256"], peer["label"].lower())
+            with _PEER_SNAPSHOT_LOCK:
+                _PEER_SNAPSHOT_CACHE.pop(key, None)
+
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        length_val = head_len if (method == "HEAD" and head_len is not None) else str(len(raw_resp))
+        self.send_header("Content-Length", length_val)
+        self.send_header("Cache-Control", "no-store")
+        for key, value in extra_headers:
+            self.send_header(key, value)
+        self.end_headers()
+        if method != "HEAD":
+            self.wfile.write(raw_resp)
+
     def _phone_serve(self):
         def reply(code, payload):
             self._send(code, json.dumps(payload).encode(), 'application/json; charset=utf-8')
@@ -13771,9 +17983,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload=spawn_names_payload()
                 payload['capabilities']={'worktree':False,'browser':False,'tools':False,'terminal_open':False,'annotations':False}
             elif path=='/api/browser-profiles':
-                payload={'profiles':_browser_profiles_cached(),'ego':_browser_ego_state()}
+                payload={'profiles':_browser_profiles_cached(),'ego':_browser_ego_state(profile_status=True)}
             elif path=='/api/browser-prefs':
-                payload=_browser_prefs()
+                payload={**_browser_prefs(), "managed_personal_browser": False}
             elif path=='/api/name-status':
                 payload=dict(name=query.get('name',[''])[0],status=_spawn_name_status(query.get('name',[''])[0]))
             elif path=='/api/suggest-name':
@@ -13931,7 +18143,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body: bytes, ctype: str):
-        if self.command == "POST":
+        if self.command == "POST" and not self.path.startswith(_PEER_RELAY_PREFIX):
             # Before the client can see the answer: its next GET must not be
             # served a roster computed before the operation.
             invalidate_display_reuse()
@@ -13959,8 +18171,13 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def do_HEAD(self):
-        if GLOBAL_MODE and is_public_static(urlparse(self.path).path):
+        path = urlparse(self.path).path
+        if GLOBAL_MODE and is_public_static(path):
             self.do_GET()
+        elif not GLOBAL_MODE and path in THEME_ASSETS:
+            self.do_GET()
+        elif not GLOBAL_MODE and self.path.startswith(_PEER_RELAY_PREFIX):
+            self._handle_peer_relay("HEAD")
         else:self.send_error(501,'Unsupported method')
 
     def do_GET(self):
@@ -14017,6 +18234,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path in THEME_ASSETS:
             asset_path, content_type = THEME_ASSETS[path]
             try:
+                if os.path.islink(asset_path):
+                    raise FileNotFoundError
                 with open(asset_path, "rb") as file:
                     self._send(200, file.read(), content_type)
             except FileNotFoundError:
@@ -14093,10 +18312,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(503, json.dumps({"ok": False, "error": str(e)}).encode(), "application/json; charset=utf-8")
         elif path == "/api/browser-profiles":
             self._send(200, json.dumps({"profiles": _browser_profiles_cached(),
-                                        "ego": _browser_ego_state()}).encode(),
+                                        "ego": _browser_ego_state(profile_status=True)}).encode(),
                        "application/json; charset=utf-8")
         elif path == "/api/browser-prefs":
-            self._send(200, json.dumps(_browser_prefs()).encode(), "application/json; charset=utf-8")
+            payload = {**_browser_prefs(), "managed_personal_browser": _managed_personal_browser_supported()}
+            self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
         elif path == "/api/name-status":
             query = parse_qs(urlparse(self.path).query)
             name = (query.get("name") or [""])[0]
@@ -14136,14 +18356,30 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(urlparse(self.path).query)
             history_days = _parse_history_days((q.get("days") or [""])[0])
             scope = (q.get("scope") or [""])[0]
-            # Every scope shares one roster observation for this window.
+            rotation = (q.get("scope") == ["live"] and os.name != "nt"
+                        and self.headers.get_all(context_rotation_evidence.HEADER) == ["1"]
+                        and _same_origin_request(self))
+            # The ordinary scopes share one roster observation for this window.
             # A live-first request can defer historical card details.
+            reuse = _AGENTS_ROTATION_REUSE if rotation else _AGENTS_REUSE
             body = self._display_answer(
-                _AGENTS_REUSE, ("agents", history_days), None,
-                project=lambda: _roster_response_body(_AGENTS_REUSE, history_days, scope),
+                reuse, _roster_reuse_key(reuse, history_days, scope), None,
+                project=lambda: _roster_response_body(
+                    reuse, history_days, scope, rotation=rotation, startup=_turn_stall_startup),
             )
             if body is not None:
                 self._send(200, body, "application/json; charset=utf-8")
+        elif path == "/api/peer-snapshot":
+            payload = _peer_snapshot_payload()
+            self._send(
+                200,
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                "application/json; charset=utf-8",
+            )
+        elif path == "/api/peer-style":
+            self._handle_peer_style("GET")
+        elif self.path.startswith(_PEER_RELAY_PREFIX):
+            self._handle_peer_relay("GET")
         elif _HISTORY_BINDING_PATH.fullmatch(path):
             # One agent's conversation binding for the cockpit's History
             # reader: the live roster's verdict without the roster (API 36).
@@ -14184,8 +18420,6 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 days = float((q.get("days") or ["4"])[0])
             except ValueError:
-                days = 4.0
-            if not math.isfinite(days):
                 days = 4.0
             # spawn_only=1: for callers that only need the parent/child
             # lineage.  The ORRERY cockpit is one — it was pulling the full
@@ -14370,8 +18604,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._do_post()
         finally:
-            # Again after the operation, for replies not written by _send.
-            invalidate_display_reuse()
+            if (not self.path.startswith(_PEER_RELAY_PREFIX)
+                    and self.path.partition("?")[0] != "/api/agent-role"):
+                # Local operations can reply without using _send.
+                invalidate_display_reuse()
 
     def _do_post(self):
         path = urlparse(self.path).path
@@ -14409,8 +18645,15 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._global_failure(exc)
             return
-        if path not in ("/api/jump", "/api/kill", "/api/exit",
-                        "/api/annotate", "/api/spawn", "/api/reactivate",
+        if self.path.startswith(_PEER_RELAY_PREFIX):
+            self._handle_peer_relay("POST")
+            return
+        if path == "/api/peer-style":
+            self._handle_peer_style("POST")
+            return
+        if not (path == "/api/browser-prefs" and not FRESH_MODE) and path not in (
+                        "/api/jump", "/api/kill", "/api/exit",
+                        "/api/annotate", "/api/agent-role", "/api/spawn", "/api/reactivate",
                         "/api/jserr", "/api/wsl-anchor/lease", "/api/connection-efforts"):
             self._send(404, b"not found", "text/plain")
             return
@@ -14441,7 +18684,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
         try:
-            if FRESH_MODE:
+            if FRESH_MODE or path == "/api/agent-role":
                 lengths=self.headers.get_all('Content-Length',[])
                 if (len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdigit()
                         or not 0<int(lengths[0])<=131072 or self.headers.get('Transfer-Encoding')):
@@ -14497,37 +18740,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b'{"ok":false,"error":"cross_origin_browser_prefs"}',
                            "application/json; charset=utf-8")
                 return
-            public = _browser_profile_entry(body.get("public_profile")) if body.get("public_profile") is not None else None
-            raw_logins = body.get("login_profiles") or []
-            logins = []
-            if not isinstance(raw_logins, list):
-                raw_logins = None
-            elif raw_logins:
-                for value in raw_logins:
-                    entry = _browser_profile_entry(value)
-                    if entry is None or entry in logins:
-                        logins = None
-                        break
-                    logins.append(entry)
-            if logins is None or (body.get("public_profile") is not None and public is None):
-                self._send(400, b'{"ok":false,"error":"invalid_browser_profile"}',
-                           "application/json; charset=utf-8")
-                return
-            if public and any(entry["id"] == public["id"] for entry in logins):
-                self._send(400, b'{"ok":false,"error":"profile_in_both_lists"}',
-                           "application/json; charset=utf-8")
-                return
-            known = {entry["id"] for entry in _browser_profiles_cached()}
-            if not known:
-                self._send(409, b'{"ok":false,"error":"ego_not_running"}',
-                           "application/json; charset=utf-8")
-                return
-            if (public and public["id"] not in known) or any(entry["id"] not in known for entry in logins):
-                self._send(400, b'{"ok":false,"error":"ego_profile_missing"}',
-                           "application/json; charset=utf-8")
-                return
-            saved = _save_browser_prefs(public, logins)
-            self._send(200, json.dumps({"ok": True, **saved}).encode(),
+            try:
+                status, result = _patch_browser_prefs(body)
+            except OSError:
+                status, result = 500, {"ok": False, "error": "browser_prefs_write_failed"}
+            self._send(status, json.dumps(result).encode(),
                        "application/json; charset=utf-8")
             return
         if path == "/api/spawn":
@@ -14543,6 +18760,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 status = 409 if result.get("error_code") in ("profile_busy", "attempt_conflict") else 400
             self._send(status, json.dumps(result, ensure_ascii=FRESH_MODE).encode(),
+                       "application/json; charset=utf-8")
+            return
+        if path == "/api/agent-role" and not FRESH_MODE:
+            if not _is_loopback_client(self.client_address[0]):
+                self._send(403, b'{"ok":false,"error":"loopback_only"}', "application/json; charset=utf-8")
+                return
+            status, result = _update_agent_role(body)
+            self._send(status, json.dumps(result, ensure_ascii=False).encode(),
                        "application/json; charset=utf-8")
             return
         if FRESH_MODE:

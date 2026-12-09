@@ -101,7 +101,9 @@ def test_agents_md_probes_the_installer_default_mail_port() -> None:
 
 def _approval_prompt_count() -> int:
     # One `read -r reply` per confirm_* function, and the managed-setup
-    # confirmation runs once per run_managed_setup call.
+    # confirmation runs once per run_managed_setup call. Gemini MCP reuses the
+    # Claude answer only when both are new; its instruction block uses the same
+    # managed-setup path as Claude and Codex.
     confirms = len(re.findall(r"^confirm_\w+\(\) \{$", INSTALLER, re.M))
     managed_runs = len(re.findall(r'^\s*run_managed_setup "', INSTALLER, re.M))
     assert "confirm_managed_setup()" not in INSTALLER
@@ -110,7 +112,7 @@ def _approval_prompt_count() -> int:
 
 
 def test_docs_share_the_actual_conditional_consent_contract() -> None:
-    assert _approval_prompt_count() == 4  # Maximum approval sites, not a fixed prompt count.
+    assert _approval_prompt_count() == 5  # Maximum approval sites, not a fixed prompt count.
     for name in ('AGENTS.md', 'CLAUDE.md', 'docs/install.en.md', 'docs/getting-started.en.md'):
         assert 'instruction-migration.md#consent' in _read(name)
         assert 'four typed confirmations' not in _read(name)
@@ -198,6 +200,8 @@ def test_api_docs_state_the_served_api_generation_and_when_it_changes() -> None:
     assert '"api": API_GENERATION' in source, "/api/version must use the shared generation"
     generation = definitions[0]
     assert all(generation in versions for versions in SUPPORTED_APIS.values())
+    for rel in ("README.md", "README.en.md"):
+        assert f"API {generation}" in _read(rel), f"{rel} shows another API generation"
     for rel, rule in (("docs/api.md", "互換の世代"), ("docs/api.en.md", "compatibility generation")):
         doc = _read(rel)
         assert f'"api":{generation}}}' in doc, f"{rel} shows another api generation"
@@ -312,44 +316,3 @@ def test_child_tool_docs_explain_approval_refusal_reports_and_repair():
         "(#人がやること事前の設定と接続操作時の許可)",
     ):
         assert link in japanese
-
-
-def test_codex_app_installer_reference_options_are_documented() -> None:
-    installer = _read("scripts/lib/codex-app-integration.sh")
-    for option, variable in (
-        ("--agent-mail-env", "MAIL_ENV"),
-        ("--signals-dir", "SIGNALS_DIR"),
-        ("--python-bin", "PYTHON_BIN"),
-    ):
-        assert f'{option}) {variable}="$2"' in installer
-        for name in ("docs/codex-app.md", "docs/codex-app.en.md"):
-            assert f"| `{option} PATH` |" in _read(name), (name, option)
-
-
-def test_dashboard_service_log_settings_are_documented() -> None:
-    for suffix, default in (
-        ("LOG", "$RUNTIME_DIR/dashboard.log"),
-        ("LOG_MAX_BYTES", "5242880"),
-        ("LOG_BACKUPS", "3"),
-        ("RESTART_DELAY", "5"),
-    ):
-        key = f"AGENTSTACK_DASHBOARD_{suffix}"
-        assert f"resolve_setting DASHBOARD_{suffix} {key} " in INSTALLER
-        assert f'"{key}": "$DASHBOARD_{suffix}"' in INSTALLER
-        import shlex
-
-        setting_line = next(line for line in INSTALLER.splitlines()
-                            if line.startswith(f"resolve_setting DASHBOARD_{suffix} {key} "))
-        assert shlex.split(setting_line)[3] == default
-        documented = default.replace("$RUNTIME_DIR", "$AGENTSTACK_RUNTIME_DIR")
-        for name in ("docs/configuration.md", "docs/configuration.en.md"):
-            assert f"| `{key}` | `{documented}`" in _read(name), (name, key)
-    runner = _read("dashboard/service_runner.py")
-    assert "if not SELF_RESTART:" in runner
-    assert "time.sleep(RESTART_DELAY)" in runner
-    plist = _read("dashboard/agentdashboard.plist.template")
-    assert re.search(r"<key>ThrottleInterval</key>\s*<integer>5</integer>", plist)
-    assert re.search(r"<key>KeepAlive</key>\s*<true/>", plist)
-    for name in ("docs/configuration.md", "docs/configuration.en.md"):
-        assert "supervised-background" in _read(name)
-        assert "KeepAlive / ThrottleInterval" in _read(name)

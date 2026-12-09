@@ -115,9 +115,14 @@ def static_check(receipt, config, *, harness):
         return dict(available=False, reason='runtime_not_prepared')
 
 
-def selection(manifest, harness, backend, model, effort=None, url_index=None, server_url=None, url_key=None):
+def selection(manifest, harness, backend, model, effort=None, url_index=None, server_url=None, url_key=None,
+              dsh_approval_mode=None):
     if harness not in HARNESSES or not model:
         raise ValueError('invalid_harness_selection')
+    if dsh_approval_mode is not None:
+        if harness != 'dsh':
+            raise ValueError('invalid_dsh_approval_mode')
+        native_connections.validate_dsh_approval_mode(dsh_approval_mode)
     config_generator(ROOT, harness)
     if not manifest:
         raise ValueError('harness_not_enabled')
@@ -136,7 +141,9 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
         if backend_spec.get('model_source') == native_connections.GO_MODEL_SOURCE:
             native_server_models.model_id(model)
             if effort is not None:
-                raise ValueError('invalid_effort')
+                levels, _ = native_connections.declared_efforts(backend_spec, model)
+                if effort not in (levels or ()):
+                    raise ValueError('invalid_effort')
         else:
             models = backend_spec.get('models', [backend_spec.get('model')])
             if not isinstance(models,list) or not models or not all(isinstance(v,str) and v for v in models):
@@ -154,6 +161,8 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
                     backend_id=backend, model=model, **route)
     if effort is not None:
         document['effort'] = effort
+    if dsh_approval_mode is not None:
+        document['dsh_approval_mode'] = dsh_approval_mode
     code = ('import importlib.util,json,sys,re; '
             's=importlib.util.spec_from_file_location("orrery_thin_validation",sys.argv[1]); '
             'm=importlib.util.module_from_spec(s); s.loader.exec_module(m); '
@@ -163,17 +172,19 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
     files = [manifest,runner['config_file'],template['generation_receipt'],generator,
              template.get('backend_file'),template.get('profiles',{}).get(backend,{}).get('template'),
              ROOT / 'integrations' / harness / ('orrery_tools.mjs' if harness=='dsh' else 'thin_guard.py')]
+    if dsh_approval_mode == 'auto-review':
+        files.extend(native_connections.dsh_auto_review_files(template['runtime']))
     fingerprints = []
     for file in files:
         if not file:
             continue
         try:
             info=Path(file).stat()
-            fingerprints.append((str(file),info.st_mtime_ns,info.st_size))
+            fingerprints.append((str(file),info.st_mtime_ns,info.st_ctime_ns,info.st_size))
         except OSError:
             fingerprints.append((str(file),None,None))
     signature = tuple(fingerprints)
-    key = (str(manifest),harness,backend,model,effort,url_index,server_url)
+    key = (str(manifest),harness,backend,model,effort,url_index,server_url,dsh_approval_mode)
     cached = _VALIDATION_CACHE.get(key)
     if cached and cached[0] == signature and time.monotonic()-cached[1] < VALIDATION_CACHE_SECONDS:
         reason = cached[2]
@@ -197,14 +208,17 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
             'credential_ref': backend_spec.get('credential_ref')}
 
 
-def write_instructions(state_dir, project_key):
+def write_instructions(state_dir, project_key, *, tools=None, program=None):
     spec = importlib.util.spec_from_file_location('harness_instruction_blocks', ROOT / 'bin/lib/instruction_blocks.py')
     renderer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(renderer)
     instructions = state_dir / 'instructions.md'
-    child_resume._atomic_bytes(instructions, renderer.render(
+    body = renderer.render(
         'harness', (ROOT / 'codex/AGENTS.md').read_bytes(), str(ROOT), project_key,
-        instance=renderer.instance_scope_active(ROOT)))
+        instance=renderer.instance_scope_active(ROOT))
+    if tools is not None:
+        body += ("\n\n" + child_tools.prompt_text(tools, program) + "\n").encode()
+    child_resume._atomic_bytes(instructions, body)
     return instructions
 
 
@@ -281,7 +295,27 @@ def personal_skill_home(program):
     return (None, 'unreadable_skill: ' + problem) if problem else (str(home), None)
 
 
-def generate_plan(document, runner, *, tools=None):
+def ego_sandbox(document):
+    if document['program'] == 'dsh':
+        return document.get('dsh_approval_mode') or native_connections.DSH_DEFAULT_APPROVAL_MODE
+    return 'local' if document.get('child_sandbox') is False else 'inherit'
+
+
+def check_ego_resume(document, tools, *, child_sandbox):
+    policy = dict(document)
+    if policy['program'] == 'hermes':
+        permission = os.environ.get('AGENTSTACK_HERMES_PERMISSION') or policy.get('hermes_permission')
+        if permission in ('workspace-write', 'danger-full-access'):
+            policy['child_sandbox'] = permission == 'workspace-write'
+        elif policy.get('parent_agent'):
+            policy['child_sandbox'] = child_sandbox == 'on'
+    elif policy.get('parent_agent'):
+        policy['child_sandbox'] = child_sandbox == 'on'
+    return child_tools.check_ego_launch(tools, provider=policy['program'],
+                                       sandbox=ego_sandbox(policy), managed_resume=True)
+
+
+def generate_plan(document, runner, *, tools=None, child_sandbox=None):
     """One generator path for initial launch and exact-ID resume."""
     if runner.get('workspace_restricted'):
         native_connections.require_workspace(native_connections.read_manifest(document['manifest_file']),
@@ -296,8 +330,26 @@ def generate_plan(document, runner, *, tools=None):
     # children get it; Hermes keeps its product skill links unchanged.
     home, reason = personal_skill_home(document.get('program'))
     document['personal_skills_home'], document['personal_skills_reason'] = home, reason
-    if document.get('parent_agent'):
-        document['child_sandbox'] = os.environ.get('AGENTSTACK_CHILD_SANDBOX') == 'on'
+    if document.get('parent_agent') and document['program'] != 'dsh':
+        effective_sandbox = os.environ.get('AGENTSTACK_CHILD_SANDBOX') if child_sandbox is None else child_sandbox
+        document['child_sandbox'] = effective_sandbox == 'on'
+    if document['program'] == 'hermes':
+        # Persist the New Agent choice so a resume does not fall back to the
+        # global child sandbox (which could widen Workspace to local).
+        permission = os.environ.get('AGENTSTACK_HERMES_PERMISSION') or document.get('hermes_permission')
+        if permission in ('workspace-write', 'danger-full-access'):
+            document['hermes_permission'] = permission
+            document['child_sandbox'] = permission == 'workspace-write'
+    managed_ego = bool(document.get('project_key'))
+    if managed_ego and tools['tools'].get('browser_mode') == 'ego' and child_tools.ego_on_wsl():
+        managed_resume = bool(document.get('resume_session_id'))
+        reason = child_tools.ego_harness_reason(document['program'], sandbox=ego_sandbox(document),
+                                               legacy_new_spawn=not managed_resume,
+                                               managed_resume=managed_resume)
+        if reason:
+            raise child_tools.ToolsError(reason)
+        document['instructions_file'] = str(write_instructions(
+            state_dir, document['project_key'], tools=tools, program=document['program']))
     managed_screen = None
     if 'project_key' in document:
         generation = document.setdefault('screen_generation', uuid.uuid4().hex)
@@ -308,7 +360,7 @@ def generate_plan(document, runner, *, tools=None):
     document['mcp_selection'] = child_tools.native_plan(tools, cwd=document['cwd'],
         managed_screen=managed_screen,
         claude_json=os.environ.get('AGENTSTACK_CLAUDE_JSON',str(Path.home()/'.claude.json')),
-        codex_config=child_tools.native_codex_config())
+        codex_config=child_tools.native_codex_config(), managed_ego=managed_ego)
     merged_mcp = read(document['mcp_base_config'])
     merged_mcp['mcpServers'].update(document['mcp_selection']['servers'])
     selected_mcp = state_dir / 'selected-mcp.json'
@@ -334,7 +386,33 @@ def generate_plan(document, runner, *, tools=None):
     return state_dir
 
 
-def prepare_resume(runtime_dir, name, project_key=None):
+def proxy_environment(runtime, name, state):
+    """The proxy env for a resumed dsh/Hermes child.
+
+    Parent lineage wins.  The wider Mail surface is enabled only when the
+    launcher recorded an explicit standalone launch; a state without that
+    field stays narrow.
+    """
+
+    parent = state.get('parent_agent')
+    if parent and not child_resume.PROXY_PARENT_AGENT.fullmatch(parent):
+        raise ValueError('invalid_parent_identity')
+    proxy_env = dict(AGENTSTACK_PROXY_AGENT_NAME=name,
+        AGENTSTACK_PROXY_TOKEN_FILE=str(runtime / ('agent_token_' + name)),
+        AGENTSTACK_PROXY_PROGRAM=state['program'], AGENTSTACK_PROJECT_KEY=state['project_key'],
+        AGENTSTACK_RUNTIME_DIR=str(runtime),
+        AGENTSTACK_MCP_URL=os.environ.get('AGENTSTACK_MCP_URL', 'http://127.0.0.1:18765/mcp'),
+        AGENTSTACK_MAIL_ENV=os.environ.get('AGENTSTACK_MAIL_ENV', str(Path.home()/'.agentstack/mail/.env')),
+        AGENTSTACK_MAIL_HTTP_BEARER_MODE=os.environ.get('AGENTSTACK_MAIL_HTTP_BEARER_MODE','auto'),
+        AGENTSTACK_PYTHON=os.environ.get('AGENTSTACK_PYTHON') or sys.executable)
+    if parent:
+        proxy_env['AGENTSTACK_PROXY_PARENT_AGENT'] = parent
+    elif state.get('standalone') is True:
+        proxy_env['AGENTSTACK_PROXY_STANDALONE'] = '1'
+    return not parent and state.get('standalone') is True, proxy_env
+
+
+def prepare_resume(runtime_dir, name, project_key=None, *, child_sandbox=None):
     if not isinstance(name, str) or not child_resume.SAFE_NAME.fullmatch(name):
         raise ValueError('invalid_agent_name')
     runtime = Path(runtime_dir).resolve()
@@ -346,7 +424,8 @@ def prepare_resume(runtime_dir, name, project_key=None):
     tools = child_resume.native_tools_selection(runtime, state, document)
     runner = selection(document['manifest_file'], document['program'], document['backend_id'],
                        document['model'], document.get('effort'),
-                       document.get('url_index'), document.get('server_url'), document.get('url_key'))
+                       document.get('url_index'), document.get('server_url'), document.get('url_key'),
+                       document.get('dsh_approval_mode'))
     if runner.get('connection_kind', document['backend_kind']) != document['backend_kind']:
         raise ValueError('connection_kind_changed')
     state_dir = Path(document['state_dir'])
@@ -369,18 +448,7 @@ def prepare_resume(runtime_dir, name, project_key=None):
     prompt = state_dir / 'resume-prompt.txt'
     child_resume._atomic_bytes(prompt, b'')
     parent = state.get('parent_agent')
-    if parent and not child_resume.PROXY_AGENT_NAME.fullmatch(parent):
-        raise ValueError('invalid_parent_identity')
-    proxy_env = dict(AGENTSTACK_PROXY_AGENT_NAME=name,
-        AGENTSTACK_PROXY_TOKEN_FILE=str(runtime / ('agent_token_' + name)),
-        AGENTSTACK_PROXY_PROGRAM=state['program'], AGENTSTACK_PROJECT_KEY=state['project_key'],
-        AGENTSTACK_RUNTIME_DIR=str(runtime),
-        AGENTSTACK_MCP_URL=os.environ.get('AGENTSTACK_MCP_URL', 'http://127.0.0.1:18765/mcp'),
-        AGENTSTACK_MAIL_ENV=os.environ.get('AGENTSTACK_MAIL_ENV', str(Path.home()/'.agentstack/mail/.env')),
-        AGENTSTACK_MAIL_HTTP_BEARER_MODE=os.environ.get('AGENTSTACK_MAIL_HTTP_BEARER_MODE','auto'),
-        AGENTSTACK_PYTHON=os.environ.get('AGENTSTACK_PYTHON') or sys.executable)
-    if parent:
-        proxy_env['AGENTSTACK_PROXY_PARENT_AGENT'] = parent
+    standalone, proxy_env = proxy_environment(runtime, name, state)
     proxy = dict(command=os.environ.get('AGENTSTACK_MCP_PROXY') or str(
         ROOT / 'integrations/codex_app/plugin/scripts/run-mcp.sh'), args=[], env=proxy_env)
     mcp = state_dir / 'resume-mail.json'
@@ -388,13 +456,13 @@ def prepare_resume(runtime_dir, name, project_key=None):
         'AGENTSTACK_CLAUDE_JSON', str(Path.home()/'.claude.json'))))
     document['env'].update(AGENT_NAME=name, AGENTSTACK_HOME=str(ROOT),
         AGENTSTACK_RUNTIME_DIR=str(runtime), AGENTSTACK_PROJECT_KEY=state['project_key'])
-    document.update(product_root=str(ROOT), parent_agent=parent, mcp_config=str(mcp),
-                    mcp_base_config=str(mcp),
+    document.update(product_root=str(ROOT), parent_agent=parent, standalone=standalone,
+                    mcp_config=str(mcp), mcp_base_config=str(mcp),
                     prompt_file=str(prompt), instructions_file=str(write_instructions(state_dir,state['project_key'])),
                     screen_generation=uuid.uuid4().hex,
                     resume_attempt_at=state['resume_in_progress_at'])
     prepare_dsh_history(document, state, publish=False)
-    generate_plan(document, runner, tools=tools)
+    generate_plan(document, runner, tools=tools, child_sandbox=child_sandbox)
     (state_dir / 'native-exit.status').unlink(missing_ok=True)
     return state_dir
 
@@ -412,7 +480,7 @@ def resume_command(runtime_dir, name, project_key=None):
             or source.get('resume_session_id') != document['resume_session_id']):
         raise ValueError('native_resume_not_prepared')
     invocation = command(document['state_dir'], name,
-                         tools=child_resume.native_tools_selection(runtime, state, document))
+                         tools=child_resume.native_tools_selection(runtime, state, document), runtime_dir=runtime_dir)
     child_resume.prepare_active_state(runtime, name, project_key=state['project_key'],
                                      program=state['program'])
     if document.get('history_binding'):
@@ -421,6 +489,12 @@ def resume_command(runtime_dir, name, project_key=None):
 
 
 def prepare(args):
+    approval_mode = getattr(args, 'dsh_approval_mode', None)
+    if approval_mode is not None and args.harness != 'dsh':
+        raise ValueError('invalid_dsh_approval_mode')
+    if args.harness == 'dsh':
+        approval_mode = native_connections.validate_dsh_approval_mode(
+            native_connections.DSH_DEFAULT_APPROVAL_MODE if approval_mode is None else approval_mode)
     if not re.fullmatch(r'[0-9a-f]{32}', args.generation):
         raise ValueError('invalid_registration_generation')
     runtime = Path(args.runtime_dir).resolve()
@@ -431,12 +505,12 @@ def prepare(args):
     if not child_resume._registration_matches(
             child_file.with_name('.' + args.agent_name + '.registration-pending.json'), args.generation):
         raise ValueError('registration_attempt_changed')
-    selection_args = (args.manifest, args.harness, args.backend, args.model, args.effort)
-    if getattr(args, 'url_index', None) is not None:
-        if not getattr(args, 'url_key', None):
-            raise ValueError('url_selection_required')
-        selection_args += (args.url_index, None, args.url_key)
-    runner = selection(*selection_args)
+    url_index = getattr(args, 'url_index', None)
+    url_key = getattr(args, 'url_key', None)
+    if url_index is not None and not url_key:
+        raise ValueError('url_selection_required')
+    runner = selection(args.manifest, args.harness, args.backend, args.model, args.effort,
+                       url_index, None, url_key, approval_mode)
     if runner.get('workspace_restricted'):
         native_connections.require_workspace(native_connections.read_manifest(args.manifest), args.backend, args.cwd)
     if sys.platform == 'linux':
@@ -461,7 +535,10 @@ def prepare(args):
         backend_kind=kind,
         model=args.model, project_key=args.project_key, cwd=str(Path(args.cwd).resolve()),
         screen_generation=args.generation,
-        parent_agent=args.parent_agent or None, product_root=str(ROOT), runtime_dir=str(runtime),
+        parent_agent=args.parent_agent or None,
+        # Only the launcher's explicit flag may widen this launch.
+        standalone=getattr(args, "standalone", None) == "1",
+        product_root=str(ROOT), runtime_dir=str(runtime),
         state_dir=str(state_dir), mcp_config=str(Path(args.mcp_config).resolve()),
         prompt_file=str(prompt), instructions_file=str(instructions),
         manifest_file=str(Path(args.manifest).resolve()), tools=json.loads(args.tools),
@@ -472,12 +549,15 @@ def prepare(args):
         document['helper_model'] = args.helper_model
     if getattr(args, 'web_search', None):
         document['web_search'] = args.web_search
+    if approval_mode is not None:
+        document['dsh_approval_mode'] = approval_mode
     if args.effort is not None:
         document['effort'] = args.effort
     prepare_dsh_history(document, state)
     generate_plan(document, runner)
     state.update(harness=args.harness, harness_backend=args.backend,
-                 harness_backend_kind=kind, harness_state_dir=str(state_dir))
+                 harness_backend_kind=kind, harness_state_dir=str(state_dir),
+                 standalone=getattr(args, "standalone", None) == "1")
     save(child_file, state)
     return state_dir
 
@@ -504,12 +584,16 @@ def dynamic_prelaunch(source):
         if spec.get('model_source') == native_connections.GO_MODEL_SOURCE:
             native_connections.require_workspace(data, source['backend_id'], source['cwd'])
             runner = selection(source['manifest_file'], source['program'], source['backend_id'],
-                               source['model'], source.get('effort'))
+                               source['model'], source.get('effort'), None, None, None,
+                               source.get('dsh_approval_mode'))
             model = opencode_go_models.require_model(spec, source['model'], source['program'])
             source['server_context'] = {'n_ctx': model['context']}
             if model.get('output') is not None:
                 source['server_output'] = model['output']
             source['server_input_modalities'] = ['text', 'image'] if model['vision'] else ['text']
+            source.pop('server_efforts', None)
+            if 'efforts' in model:
+                source['server_efforts'] = model['efforts']
             return runner
     if 'url_index' in source:
         manifest = native_connections.read_manifest(source['manifest_file'])
@@ -518,18 +602,22 @@ def dynamic_prelaunch(source):
             raise ValueError('server_url_changed')
         route = native_server_models.selection(spec, source)
         runner = selection(source['manifest_file'], source['program'], source['backend_id'],
-            source['model'], source.get('effort'), route['url_index'], route['server_url'], route['url_key'])
+            source['model'], source.get('effort'), route['url_index'], route['server_url'], route['url_key'],
+            source.get('dsh_approval_mode'))
         generator = runpy.run_path(str(config_generator(ROOT, source['program'])))
         facts = generator['validate_input'](source)
         key = native_server_models.read_key(facts, source['program'])
         row = native_server_models.require_model(route['server_url'], source['model'], key)
         source['server_context'] = row.get('meta', {})
         source['server_input_modalities'] = row.get('architecture', {}).get('input_modalities')
+        source.pop('server_efforts', None)
+        if 'efforts' in row:
+            source['server_efforts'] = row['efforts']
         return runner
     return None
 
 
-def command(state_dir, name, *, tools=None):
+def command(state_dir, name, *, tools=None, runtime_dir=None):
     import shlex
     source = read(Path(state_dir) / 'input.json')
     if source['agent_name'] != name:
@@ -548,13 +636,23 @@ def command(state_dir, name, *, tools=None):
         generate_plan(source, runner, tools=tools)
     plan = read(Path(state_dir) / 'launch.json')
     validate_plan(plan, source['cwd'])
-    invocation = shlex.join(['env', *[k+'='+v for k,v in plan.get('env', {}).items()], *plan['argv']])
+    env = dict(plan.get('env', {}))
+    # PATH stays in the pane's shell (ego_shell_environment), never in `env`:
+    # an env PATH would overwrite the WSL ego shim and the pane's login PATH.
+    invocation = shlex.join(['env', *[k+'='+v for k,v in env.items()], *plan['argv']])
     cleanup = shlex.join(['/bin/bash', str(ROOT / 'hooks/cleanup-child-agent.sh'), name])
     # Same lifetime and exit cleanup as native Codex; no ORRERY runtime wrapper.
     # Record native termination before slow/unreachable Mail cleanup can keep
     # its pane shell alive. This is not a task or turn completion receipt.
     marker = shlex.quote(str(Path(state_dir) / 'native-exit.status'))
-    return (invocation + '; native_rc=$?; marker_rc=0; printf "%s\\n" "$native_rc" > ' + marker +
+    selected_tools = source.get('tools') if tools is None else tools
+    environment = child_tools.ego_shell_environment(selected_tools)
+    if selected_tools and selected_tools['tools'].get('browser_mode') == 'ego' and child_tools.ego_on_wsl():
+        ego_prefix = child_tools.ego_shell_prefix(selected_tools, runtime_dir or source['runtime_dir'],
+                                                 provider=source['program'], sandbox=ego_sandbox(source),
+                                                 managed_resume=bool(source.get('resume_session_id')))
+        invocation = f"({ego_prefix}{invocation})"
+    return (environment + invocation + '; native_rc=$?; marker_rc=0; printf "%s\\n" "$native_rc" > ' + marker +
             ' || marker_rc=1; ' + cleanup +
             ' || exit $?; test "$marker_rc" = 0 || exit "$marker_rc"; exit "$native_rc"')
 
@@ -563,15 +661,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('validate', 'prepare', 'command', 'resume-prepare', 'resume'))
     for key in ('harness', 'backend', 'model', 'effort', 'manifest', 'runtime-dir', 'agent-name',
-                'project-key', 'generation', 'cwd', 'parent-agent', 'mcp-config', 'prompt-file', 'state', 'helper-model', 'url-key'):
+                'project-key', 'generation', 'cwd', 'parent-agent', 'standalone', 'mcp-config', 'prompt-file', 'state', 'helper-model', 'url-key'):
         parser.add_argument('--' + key)
     parser.add_argument('--tools', default='{"base":"default","tools":{}}')
     parser.add_argument('--url-index', type=int)
     parser.add_argument('--web-search', choices=('exa', 'searxng'))
+    parser.add_argument('--dsh-approval-mode', choices=native_connections.DSH_APPROVAL_MODES)
     args = parser.parse_args()
     try:
         if args.action == 'validate':
-            selection(args.manifest, args.harness, args.backend, args.model, args.effort, args.url_index, None, args.url_key)
+            selection(args.manifest, args.harness, args.backend, args.model, args.effort,
+                      args.url_index, None, args.url_key, args.dsh_approval_mode)
         elif args.action == 'prepare':
             print(prepare(args))
         elif args.action == 'resume-prepare':
@@ -579,14 +679,14 @@ def main():
         elif args.action == 'resume':
             print(resume_command(args.runtime_dir, args.agent_name, args.project_key))
         else:
-            print(command(args.state, args.agent_name))
+            print(command(args.state, args.agent_name, runtime_dir=args.runtime_dir))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         reason = str(error) if re.fullmatch(r'[a-z_]+', str(error)) else type(error).__name__
         if reason == 'credential_keyring_locked':
             print('Error: ' + llm_secret_reader.LOCKED_MESSAGE, file=sys.stderr)
             return 1
         if isinstance(error, child_tools.ToolsError):
-            reason = 'unsupported_mcp_selection'
+            reason = str(error) if str(error).startswith(('ego_', 'ego lite ')) else 'unsupported_mcp_selection'
         message = 'Harness ' + args.action + ' failed: ' + reason
         if (args.harness in HARNESSES and reason in {'runtime_not_prepared', 'plain_generation_required',
                 'runtime_version_mismatch', 'thin_config_unavailable', 'harness_not_enabled', 'FileNotFoundError'}):

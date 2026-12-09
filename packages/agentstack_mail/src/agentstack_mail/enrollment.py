@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import get_engine, get_session
 from .models import (
@@ -28,6 +29,7 @@ from .models import (
     MailInstance,
     Project,
 )
+from .single_scope import ScopeError, read_instance_scope
 
 from .enrollment_protocol import MAX_REQUEST_BYTES, PROTOCOL_VERSION, credential_fingerprint
 
@@ -104,18 +106,41 @@ async def ensure_mail_instance() -> MailInstance:
         return row
 
 
+async def _resolve_target(
+    session: AsyncSession, project_key: str, agent_id: int,
+) -> tuple[Agent | None, str | None]:
+    scope = await read_instance_scope(session)
+    if scope is None:
+        projects = await session.scalars(select(Project).where(Project.human_key == project_key))
+        project = projects.one_or_none()
+        if project is None:
+            return None, "project-not-found"
+    else:
+        project = scope.project
+        try:
+            origin = scope.agent_ids_for(project_key)
+        except ScopeError as exc:
+            if exc.code != "PROJECT_NOT_FOUND":
+                raise
+            return None, "project-not-found"
+        # A retained key keeps its own agents from the cutover. Agents registered
+        # since are in no origin list, and every retained key reaches them.
+        if origin is not None and agent_id not in origin.values() and agent_id in scope.cutover_agent_ids:
+            return None, "agent-not-found"
+    agent = await session.get(Agent, agent_id)
+    if agent is None or agent.project_id != project.id:
+        return None, "agent-not-found"
+    return agent, None
+
+
 async def inspect_target(
     *, instance_id: str, project_key: str, agent_id: int, expected_name: str | None
 ) -> dict[str, Any]:
     async with get_session() as session:
-        project = (
-            await session.execute(select(Project).where(Project.human_key == project_key))
-        ).scalar_one_or_none()
-        if project is None:
-            return _response(ok=False, reason="project-not-found", server_instance_id=instance_id)
-        agent = await session.get(Agent, agent_id)
-        if agent is None or agent.project_id != project.id:
-            return _response(ok=False, reason="agent-not-found", server_instance_id=instance_id)
+        agent, failure = await _resolve_target(session, project_key, agent_id)
+        if failure is not None:
+            return _response(ok=False, reason=failure, server_instance_id=instance_id)
+        assert agent is not None
         if expected_name is not None and agent.name != expected_name:
             return _response(
                 ok=False,
@@ -129,7 +154,8 @@ async def inspect_target(
             ok=True,
             reason="inspected",
             server_instance_id=instance_id,
-            project_key=project.human_key,
+            # Existing local identity records and pending receipts bind this key.
+            project_key=project_key,
             agent_id=agent_id,
             name=agent.name,
             credential_state="server-token" if token else "server-null",
@@ -232,32 +258,24 @@ async def apply_enrollment(
                 )
                 return _response(ok=False, reason="request-conflict")
 
-            project = (
-                await session.execute(
-                    select(Project).where(Project.human_key == request["project_key"])
-                )
-            ).scalar_one_or_none()
-            agent = await session.get(Agent, request["agent_id"])
+            if request["expected_server_instance_id"] != instance_id:
+                agent, reason = None, "server-identity-mismatch"
+            else:
+                agent, reason = await _resolve_target(session, request["project_key"], request["agent_id"])
             old_generation = int(agent.credential_generation or 0) if agent is not None else 0
             old_fingerprint = credential_fingerprint(agent.registration_token) if agent is not None else None
 
-            reason: str | None = None
-            if request["expected_server_instance_id"] != instance_id:
-                reason = "server-identity-mismatch"
-            elif project is None:
-                reason = "project-not-found"
-            elif agent is None or agent.project_id != project.id:
-                reason = "agent-not-found"
-            elif request.get("expected_name") is not None and agent.name != request["expected_name"]:
-                reason = "name-mismatch"
-            elif agent.retired_at is not None:
-                reason = "agent-retired"
-            elif old_generation != request["expected_generation"]:
-                reason = "generation-conflict"
-            elif operation == "claim" and agent.registration_token is not None:
-                reason = "credential-state-conflict"
-            elif operation == "recover" and agent.registration_token is None:
-                reason = "credential-state-conflict"
+            if agent is not None:
+                if request.get("expected_name") is not None and agent.name != request["expected_name"]:
+                    reason = "name-mismatch"
+                elif agent.retired_at is not None:
+                    reason = "agent-retired"
+                elif old_generation != request["expected_generation"]:
+                    reason = "generation-conflict"
+                elif operation == "claim" and agent.registration_token is not None:
+                    reason = "credential-state-conflict"
+                elif operation == "recover" and agent.registration_token is None:
+                    reason = "credential-state-conflict"
 
             if reason is not None:
                 record = await _record_result(
@@ -274,11 +292,11 @@ async def apply_enrollment(
                 )
                 return _response(ok=False, reason=reason, receipt=_receipt(record))
 
-            assert project is not None and agent is not None
+            assert agent is not None
             new_generation = old_generation + 1
             conditions = [
                 Agent.id == agent.id,
-                Agent.project_id == project.id,
+                Agent.project_id == agent.project_id,
                 Agent.credential_generation == old_generation,
             ]
             if operation == "claim":

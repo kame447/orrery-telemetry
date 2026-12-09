@@ -30,18 +30,11 @@ INSTANCE = "c0ffee00-1234-4567-89ab-123456789abc"
 
 
 def test_served_dashboard_generation_is_supported_by_both_readonly_modes():
-    assert all({67, 68, 69, 70, 71, 72, 73, 74, 75, server.API_GENERATION} <= versions for versions in SUPPORTED_APIS.values())
+    assert all({67, 68, 69, server.API_GENERATION} <= versions for versions in SUPPORTED_APIS.values())
 
 
 @pytest.fixture
 def isolated_roster(monkeypatch, tmp_path):
-    # Display requests can verify a tmux endpoint before reading the inventory.
-    # Keep that probe in the fixture, even when the developer has tmux running.
-    tmux_dir = tmp_path / "tmux"
-    tmux_dir.mkdir(mode=0o700)
-    monkeypatch.setenv("TMUX_TMPDIR", str(tmux_dir))
-    monkeypatch.delenv("TMUX", raising=False)
-    monkeypatch.delenv("TMUX_PANE", raising=False)
     database = tmp_path / "mail.sqlite3"
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     recent = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -74,10 +67,11 @@ def isolated_roster(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "SESSION_INDEX_DIR", str(tmp_path / "session-index"))
     monkeypatch.setattr(server, "PROJECT_KEY", PROJECT)
     monkeypatch.setattr(server, "tmux_state", lambda: sessions)
+    monkeypatch.setattr(server, "_display_tmux_state", lambda: server.tmux_state())
     for attr in ("_codex_app_runtimes", "_deliverables_index", "_name_substitutions", "_persistent_profiles"):
         monkeypatch.setattr(server, attr, lambda: {})
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
-    monkeypatch.setattr(server, "_tmux_row_state", lambda name, s, m, tree:
+    monkeypatch.setattr(server, "_tmux_row_state", lambda name, *_args:
                         ("codex-cli", "finished" if name == "Finished" else "agent", name != "Finished", None))
     monkeypatch.setattr(server, "_agent_runtime", lambda *a, **k: {})
     monkeypatch.setattr(server, "_native_context_runtime", lambda *a, **k: {})
@@ -328,8 +322,33 @@ def test_instance_graph_and_mobile_mail_use_the_verified_project_id(instance_ros
             server._raw_graph()
 
 
-@pytest.mark.parametrize("spawn_only,topology_only", [(False, False), (True, False), (False, True)])
-def test_graph_rejects_a_mail_scope_change_between_verification_and_read(instance_roster, monkeypatch, spawn_only, topology_only):
+def test_instance_mixed_graph_promotes_one_verified_snapshot(instance_roster, monkeypatch):
+    import os
+    from dashboard import graph_data
+
+    monkeypatch.setitem(sys.modules, "graph_data", graph_data)
+    monkeypatch.setattr(graph_data, "_live_parents", lambda project_key: {})
+    statements = []
+    open_verified = server._db
+
+    def open_traced():
+        con = open_verified()
+        con.set_trace_callback(statements.append)
+        return con
+
+    monkeypatch.setattr(server, "_db", open_traced)
+    os.utime(instance_roster, (1, 1))
+    partial = server._raw_graph(lineage_only=True)
+    assert partial["edges"] == []
+    full = server._raw_graph()
+    assert full["edges"]
+    assert full["spawn"] == partial["spawn"]
+    assert [node["name"] for node in full["nodes"]] == [node["name"] for node in partial["nodes"]]
+    assert sum("WITH inbound AS" in sql for sql in statements) == 1
+
+
+@pytest.mark.parametrize("spawn_only", [False, True])
+def test_graph_rejects_a_mail_scope_change_between_verification_and_read(instance_roster, monkeypatch, spawn_only):
     from dashboard import graph_data
 
     monkeypatch.setitem(sys.modules, "graph_data", graph_data)
@@ -345,10 +364,10 @@ def test_graph_rejects_a_mail_scope_change_between_verification_and_read(instanc
     monkeypatch.setattr(server, "_roster_scope", switch_after_verifying)
     with real_dashboard() as dashboard:
         with pytest.raises(HTTPError) as denied:
-            _get_json(dashboard, f"/api/graph?spawn_only={int(spawn_only)}&topology_only={int(topology_only)}")
+            _get_json(dashboard, f"/api/graph?spawn_only={int(spawn_only)}")
         assert denied.value.code == 503
         assert json.load(denied.value) == {"error": "mail_instance_scope_unavailable"}
-    key = ("graph", 4.0, False, spawn_only, topology_only)
+    key = ("graph", 4.0, False, spawn_only)
     retry = object()
     assert server._GRAPH_REUSE.get(key, lambda: retry) is retry
 

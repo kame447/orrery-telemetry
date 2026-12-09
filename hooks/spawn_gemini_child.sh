@@ -17,7 +17,7 @@ fi
 #
 # Usage:
 #   spawn_gemini_child.sh --resources "src/**,tests/**" "<task>" [WORKDIR]
-#   spawn_gemini_child.sh --model gemini-3.8-flash-high --effort high \
+#   spawn_gemini_child.sh --model gemini-4-neon-high --effort high \
 #     --resources "docs/**" "<task>" [WORKDIR]
 #
 # Delegated Gemini children default to a worktree. This keeps the child-specific
@@ -27,6 +27,9 @@ set -euo pipefail
 
 PROG="spawn_gemini_child.sh"
 HOOKS_DIR="${AGENTSTACK_HOOKS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+EGO_LAUNCH_ENV_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ego_launch_environment.sh"
+. "$EGO_LAUNCH_ENV_HELPER" || exit 1
+ags_ego_launch_environment interop
 AGENTSTACK_HOME_DIR="${AGENTSTACK_HOME:-}"
 if [[ -z "$AGENTSTACK_HOME_DIR" ]]; then
   AGENTSTACK_HOME_DIR="$(cd "$HOOKS_DIR/.." && pwd)"
@@ -48,7 +51,7 @@ MANAGED_FILE="${AGENTSTACK_MANAGED_AGENTS_FILE:-$RUNTIME_DIR/managed_agents.txt}
 PYTHON_BIN="${AGENTSTACK_PYTHON:-python3}"
 GEMINI_BIN="${AGENTSTACK_GEMINI_BIN:-agy}"
 INTERACTIVE_HELPER="$HOOKS_DIR/gemini_interactive.py"
-MODEL="${AGENTSTACK_GEMINI_MODEL:-gemini-3.8-flash-high}"
+MODEL="${AGENTSTACK_GEMINI_MODEL:-gemini-4-neon-high}"
 EFFORT="${AGENTSTACK_GEMINI_EFFORT:-high}"
 PRINT_TIMEOUT="${AGENTSTACK_GEMINI_PRINT_TIMEOUT:-30m}"
 RESOURCE_TTL="${AGENTSTACK_GEMINI_RESOURCE_TTL:-14400}"
@@ -70,9 +73,9 @@ usage() {
 Usage: spawn_gemini_child.sh [options] --resources "path1,path2" "<task>" [WORKDIR]
 
 Options:
-  --model MODEL           Antigravity model slug (default gemini-3.8-flash-high)
+  --model MODEL           Antigravity model slug (default gemini-4-neon-high)
   --tools SPEC            macOS Computer use (screen, screen:read, or mcp:orrery-screen)
-  --effort LEVEL          low, medium, or high (default high)
+  --effort LEVEL          low, medium, high, or xhigh (default high)
   --resources CSV         resources to reserve before launch (required)
   --resource-ttl SEC      reservation TTL (default 14400)
   --worktree-base REV     worktree base revision (default current HEAD)
@@ -144,7 +147,10 @@ case "$RESOURCE_TTL" in
 esac
 
 if [[ ${#GEMINI_TOOLS[@]} -gt 0 ]]; then
-  "$PYTHON_BIN" "$HOOKS_DIR/child_tools.py" parse --provider gemini "${GEMINI_TOOLS[@]}" >/dev/null || exit 2
+  interactive_options=()
+  case "$platform" in Darwin|Linux) interactive_options=(--gemini-interactive) ;; esac
+  "$PYTHON_BIN" "$HOOKS_DIR/child_tools.py" parse --provider gemini \
+    ${interactive_options[@]+"${interactive_options[@]}"} "${GEMINI_TOOLS[@]}" >/dev/null || exit 2
 fi
 
 command -v tmux >/dev/null 2>&1 || { echo "$PROG: tmux not found" >&2; exit 1; }
@@ -318,10 +324,7 @@ agentstack_apply_workspace_context "$WORKTREE_DIR" "$PROJECT_KEY" || exit 1
 GIT_EXCLUDES_FILE="$RUNTIME_DIR/gemini-git-excludes-$CHILD_NAME"
 (
     umask 077
-    printf '%s\n' '.agents/mcp_config.json' '.agents/rules/orrery-tool-refusals.md'
-    if [[ "$(uname -s)" == Darwin ]]; then
-        printf '%s\n' '.agents/hooks.json'
-    fi
+    printf '%s\n' '.agents/mcp_config.json' '.agents/rules/orrery-tool-refusals.md' '.agents/hooks.json'
 ) > "$GIT_EXCLUDES_FILE"
 
 if [[ -n "$RESOURCES" ]]; then
@@ -337,12 +340,12 @@ fi
 mkdir -p "$WORKTREE_DIR/.agents"
 "$PYTHON_BIN" "$INTERACTIVE_HELPER" tool-refusal-rule "$WORKTREE_DIR"
 MCP_CONFIG="$WORKTREE_DIR/.agents/mcp_config.json"
+if git -C "$WORKTREE_DIR" ls-files --error-unmatch .agents/hooks.json >/dev/null 2>&1; then
+  echo "$PROG: tracked .agents/hooks.json exists; refusing to overwrite project-owned Antigravity hooks" >&2
+  exit 1
+fi
+"$PYTHON_BIN" "$INTERACTIVE_HELPER" consent-hook "$WORKTREE_DIR" || exit 1
 if [[ "$(uname -s)" == Darwin ]]; then
-  if git -C "$WORKTREE_DIR" ls-files --error-unmatch .agents/hooks.json >/dev/null 2>&1; then
-    echo "$PROG: tracked .agents/hooks.json exists; refusing to overwrite project-owned Antigravity hooks" >&2
-    exit 1
-  fi
-  "$PYTHON_BIN" "$INTERACTIVE_HELPER" consent-hook "$WORKTREE_DIR" || exit 1
   "$PYTHON_BIN" "$HOOKS_DIR/child_tools.py" agy-config \
     --out "$MCP_CONFIG" --runner "$MCP_WRAPPER" --child "$CHILD_NAME" \
     --project-key "$PROJECT_KEY" --runtime-dir "$RUNTIME_DIR" --mail-env "$MAIL_ENV" \
@@ -428,6 +431,7 @@ DECODE_LAUNCH_ID="$("$PYTHON_BIN" -c 'import uuid; print(uuid.uuid4().hex)' 2>/d
 cat > "$RUNNER_FILE" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
+unset NO_COLOR
 cd $(printf '%q' "$WORKTREE_DIR") || exit 1
 export AGENT_NAME=$(printf '%q' "$CHILD_NAME")
 export PARENT_AGENT=$(printf '%q' "$PARENT_NAME")
@@ -444,6 +448,7 @@ export AGENTSTACK_PYTHON=$(printf '%q' "$PYTHON_BIN")
 export AGENTSTACK_EXTRA_PROTECTED_ROOTS=$(printf '%q' "$AGENTSTACK_EXTRA_PROTECTED_ROOTS")
 . $(printf '%q' "$PROJECT_CONTEXT_HELPER") || exit 1
 agentstack_apply_workspace_context "\$PWD" "\$AGENTSTACK_PROJECT_KEY" || exit 1
+. $(printf '%q' "$EGO_LAUNCH_ENV_HELPER") && ags_ego_launch_environment || exit 1
 RESOURCES=$(printf '%q' "$RESOURCES")
 git_excludes_file=$(printf '%q' "$GIT_EXCLUDES_FILE")
 
@@ -510,6 +515,7 @@ exit "\$child_status"
 EOF
 chmod 700 "$RUNNER_FILE"
 
+unset NO_COLOR
 tmux new-session -d -s "$CHILD_NAME" -c "$WORKTREE_DIR" \
   -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_NAME" \
   -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_RESERVED_IDENTITY=1" \

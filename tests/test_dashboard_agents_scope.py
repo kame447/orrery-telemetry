@@ -7,14 +7,10 @@ the names the full answer marks retired, which such a client uses to unpin.
 Without `scope` the answer is the full one, with additive scope metadata, for the
 DECK, the installer, the self-test and every other client.
 
-Both scopes share the one roster computation of a history window
-(key ("agents", days)); only the written answer differs, so a
-live request and a full request that wait together must each get their own
-shape.
+Both scopes use the same capture queue for a history window. A live request
+and a full request that share a queued capture each get their own shape.
 """
 from __future__ import annotations
-from dashboard import display_cache
-
 
 import json
 import threading
@@ -108,18 +104,20 @@ def test_retired_follows_the_history_window(roster, http):
 
 @pytest.mark.parametrize("order", [("live", "full", "live"), ("full", "live", "full")])
 def test_live_and_full_waiting_together_each_get_their_shape(roster, http, order, monkeypatch):
-    """Both followers share the cold computation while retaining their own scope."""
+    """Live and full do not block each other; same-scope followers still coalesce."""
     _, calls = roster
     entered, gate = threading.Event(), threading.Event()
     real_build = server.build_agents
-    wait = display_cache.wait
+    reuse = server._RosterReuse()
+    wait = reuse._ready.wait
     joined = threading.Semaphore(0)
 
-    def observe_wait(*args, **kwargs):
+    def observe_wait(*, timeout):
         joined.release()
-        return wait(*args, **kwargs)
+        return wait(timeout=timeout)
 
-    monkeypatch.setattr(display_cache, "wait", observe_wait)
+    monkeypatch.setattr(server, "_AGENTS_REUSE", reuse)
+    monkeypatch.setattr(reuse._ready, "wait", observe_wait)
 
     def first_one_blocks(history_days=server.HISTORY_DAYS_DEFAULT, **kwargs):
         if not entered.is_set():
@@ -140,11 +138,13 @@ def test_live_and_full_waiting_together_each_get_their_shape(roster, http, order
         threads[0].start()
         started.append(threads[0])
         assert entered.wait(10)  # the first computation is running
-        for thread in threads[1:]:
-            thread.start()
-            started.append(thread)
-        for _ in threads[1:]:
-            assert joined.acquire(timeout=10)
+        threads[1].start()
+        started.append(threads[1])
+        threads[1].join(10)
+        assert not threads[1].is_alive(), "the other scope should not wait behind the blocked scope"
+        threads[2].start()
+        started.append(threads[2])
+        assert joined.acquire(timeout=10)  # same-scope follower waits for the next capture
     finally:
         # Even when a wait above fails, no request is left behind.
         gate.set()
@@ -157,7 +157,7 @@ def test_live_and_full_waiting_together_each_get_their_shape(roster, http, order
             assert payload["scope"] == "live" and [r["name"] for r in payload["agents"]] == LIVE
         else:
             assert "scope" not in payload and payload["agents"] == ROWS
-    assert len(calls) == 1
+    assert len(calls) == 3
 
 
 def test_different_windows_do_not_share(roster, http):
@@ -311,8 +311,7 @@ def test_http_roster_retry_uses_the_original_wait_deadline(monkeypatch, http):
     entered, release = threading.Event(), threading.Event()
     old = {"name": "Old", "category": "retired", "running": False}
     new = {"name": "New", "category": "agent", "running": True}
-    from dashboard import display_cache
-    real_wait = display_cache.wait
+    real_wait = server.wait
     refresh = None
 
     def complete():
@@ -342,7 +341,7 @@ def test_http_roster_retry_uses_the_original_wait_deadline(monkeypatch, http):
     monkeypatch.setattr(server, "FRESH_MODE", False)
     monkeypatch.setattr(server, "_AGENTS_REUSE", server._DisplayReuse(60))
     monkeypatch.setattr(server, "build_agents", build)
-    monkeypatch.setattr(display_cache, "wait", expire_pending_wait)
+    monkeypatch.setattr(server, "wait", expire_pending_wait)
     assert json.loads(http("/api/agents?scope=live"))["retired"] == ["Old"]
 
     with ThreadPoolExecutor(max_workers=1) as pool:

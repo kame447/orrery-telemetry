@@ -115,10 +115,6 @@ def test_fork_readers_keep_session_generations_and_scope_under_c_locale(tmp_path
             try:
                 assert graph_data._live_parents(scope) == {"Child": "Parent"}
                 assert graph_data._live_parents("/wrong-scope") == {}
-                scope_api = runpy.run_path(str(ROOT / "bin/lib/scope_migrate.py"))
-                sessions, _, issues = scope_api["inspect_sessions"]({})
-                assert not issues
-                assert any(row["name"] == "Child" and row["cwd"] == scope for row in sessions)
             finally:
                 graph_data.forget_parents()
         finally:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 import hashlib
 import json
 import os
@@ -12,6 +12,8 @@ import re
 import runpy
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,13 @@ PROGRAM = "antigravity"
 TMUX_FORMAT = "#{session_name}|#{session_id}|#{session_created}|#{pid}"
 TMUX_PANE_OWNER_FORMAT = "#{pane_id}|#{pane_pid}"
 MCP_PREPARING = "@orrery-agy-mcp-preparing"
+AGY_STEER_STATE = "@orrery-agy-steer-state"
+AGY_STEER_CHECK_INTERVAL = .25
+AGY_STEER_RENEW_NS = 2_500_000_000
+AGY_STEER_OBSERVATION_NS = 5_000_000_000
+# These versions use the documented pending-input and submit-key contracts.
+AGY_STEER_STATUS_VERSIONS = ("1.5.21", "1.5.22")
+AGY_SETTINGS_MAX_BYTES = 256 * 1024
 STARTUP_TIMEOUT = 22
 GUARD_HOOK_TIMEOUT = 10
 # A write runs up to three checks serially. Leave time for the wrapper too.
@@ -55,9 +64,19 @@ ACTIVITY = {"idle": "wait", "working": "work", "tool_use": "work",
             "reviewing": "ask"}
 CONVERSATION_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 # Keep in step with the session-bound proxy exposed to Codex children.
-MAIL_TOOLS = ("bootstrap", "fetch_inbox", "send_message", "acknowledge_message",
-              "reserve_files", "renew_reservations", "release_reservations",
-              "runtime_status", "show_files", "whois")
+MAIL_TOOLS = ("bootstrap", "fetch_inbox", "send_message", "reply_message",
+              "acknowledge_message", "reserve_files", "renew_reservations",
+              "release_reservations", "runtime_status", "show_files", "whois")
+# Parentless launches get the wider Mail surface; children keep MAIL_TOOLS.
+PARENTLESS_MAIL_TOOLS = MAIL_TOOLS + (
+    "ensure_project", "register_agent", "macro_start_session", "fetch_summary",
+    "fetch_topic", "health_check", "list_contacts", "macro_contact_handshake",
+    "macro_file_reservation_cycle", "mark_message_read", "request_contact",
+    "respond_contact", "retire_agent", "search_messages", "set_contact_policy",
+    "summarize_thread", "unretire_agent",
+)
+# The same approval set as Codex/Claude: five stay exposed but prompt.
+PARENTLESS_MAIL_APPROVED_TOOLS = child_resume.PARENTLESS_APPROVED_TOOLS
 
 
 def _home():
@@ -109,6 +128,252 @@ def read_status(runtime, name, identity):
     return record if record.get("tmux") == identity else {}
 
 
+def _steer_pane(env):
+    pane = env.get("TMUX_PANE", "")
+    identity = env.get("AGENTSTACK_GEMINI_TMUX_IDENTITY", "")
+    owner = re.fullmatch(r"(%[0-9]+)\|[1-9][0-9]*", env.get("AGENTSTACK_GEMINI_TMUX_PANE_OWNER", ""))
+    connection = env.get("TMUX", "").rsplit(",", 2)
+    if (not owner or owner[1] != pane
+            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*\|\$[0-9]+\|[0-9]+\|[0-9]+", identity)
+            or len(connection) != 3 or not Path(connection[0]).is_absolute()
+            or connection[1] != identity.rsplit("|", 1)[1]):
+        return
+    condition = f"#{{==:{TMUX_FORMAT}|{TMUX_PANE_OWNER_FORMAT},{identity}|{owner[0]}}}"
+    return ["tmux", "-N", "-S", connection[0], "if-shell", "-F", "-t", pane, condition]
+
+
+def _set_steer_proof(env, proof=None):
+    """Update the option only on the pane still owned by this managed launch."""
+    command = _steer_pane(env)
+    if command is None:
+        return
+    pane = env["TMUX_PANE"]
+    effect = (f"set-option -p -q -t {pane} {AGY_STEER_STATE} {proof}" if proof else
+              f"set-option -p -u -q -t {pane} {AGY_STEER_STATE}")
+    # A dead control socket may prevent withdrawal. The proof still expires
+    # independently at the point where the host executes the effect.
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([*command, effect], env=env, timeout=.4, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _withdraw_steer_proof(env):
+    _set_steer_proof(env)
+
+
+def _steer_settings_signature(path):
+    try:
+        path.with_name("keybindings.json").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("Antigravity keybindings are customized")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Antigravity settings are not a regular file")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _unique_settings(pairs):
+    result = {}
+    keys = set()
+    for key, value in pairs:
+        # The provider's JSON parser can match field names case-insensitively.
+        folded = key.casefold()
+        if folded in keys:
+            raise ValueError("Ambiguous Antigravity settings")
+        keys.add(folded)
+        result[key] = value
+    return result
+
+
+def _invalid_settings_constant(value):
+    raise ValueError(f"Invalid JSON constant in Antigravity settings: {value}")
+
+
+def _read_steer_mode(path, signature):
+    settings = {}
+    if signature is not None:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != signature[:2]:
+                return None
+            raw = source.read(AGY_SETTINGS_MAX_BYTES + 1)
+            if len(raw) > AGY_SETTINGS_MAX_BYTES:
+                return None
+            settings = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_settings,
+                                  parse_constant=_invalid_settings_constant)
+    if (not isinstance(settings, dict) or signature != _steer_settings_signature(path)
+            or any(key.casefold() in {"queuedmessages", "editormode"}
+                   and key not in {"queuedMessages", "editorMode"} for key in settings)):
+        return None
+    mode = settings.get("queuedMessages", "queue")
+    if mode in ("queue", "send-immediately") and settings.get("editorMode", "default") == "default":
+        return mode
+    return None
+
+
+def _steer_settings(home, env):
+    """Snapshot the documented launch settings for the two submit actions."""
+    if _steer_pane(env) is None or any(env.get(key) for key in (
+            "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_CONFIG_REL_DIR")):
+        return None
+    path = home / ".gemini/antigravity-cli/settings.json"
+    with suppress(OSError, ValueError, RecursionError):
+        signature = _steer_settings_signature(path)
+        mode = _read_steer_mode(path, signature)
+        if mode is not None:
+            return path, signature, mode
+    return None
+
+
+@contextmanager
+def _steer_observation(path):
+    import fcntl
+
+    # Recovery can unlink the observation without changing the launch lock.
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    lock = os.open(Path(path).with_name("steer.lock"), flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise OSError("Antigravity Steer lock is not a regular file")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "r+b", buffering=0) as observation:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("Antigravity Steer observation is not a regular file")
+            yield observation
+    finally:
+        os.close(lock)
+
+
+def _read_steer_observation(observation):
+    observation.seek(0)
+    match = re.fullmatch(rb"([01]):([0-9]{1,20})", observation.read(24))
+    if match:
+        return int(match[2]), match[1] == b"1"
+    return None
+
+
+def _write_steer_observation(observation, observed_ns, ready):
+    data = f"{int(ready)}:{observed_ns}".encode("ascii")
+    observation.seek(0)
+    observation.truncate()
+    if observation.write(data) != len(data):
+        raise OSError("Incomplete Antigravity Steer observation write")
+
+
+def _matches_steer_observation(path, observation, observed):
+    opened = os.fstat(observation.fileno())
+    current = os.stat(path, follow_symlinks=False)
+    return ((opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino)
+            and _read_steer_observation(observation) == observed)
+
+
+def _publish_steer_proof(env, path, observation, observed, proof):
+    with suppress(OSError):
+        if _matches_steer_observation(path, observation, observed):
+            _set_steer_proof(env, proof)
+            # If fallback unlinks after this check, its unset follows our set.
+            if _matches_steer_observation(path, observation, observed):
+                return True
+    _withdraw_steer_proof(env)
+    return False
+
+
+def _revoke_failed_steer_observation(env, path, observed_ns, observation=None):
+    try:
+        if observation is not None:
+            with suppress(OSError):
+                _write_steer_observation(observation, observed_ns, False)
+                return
+        with suppress(OSError):
+            # The publisher checks for this unlink after its tmux write.
+            Path(path).unlink(missing_ok=True)
+    finally:
+        _withdraw_steer_proof(env)
+
+
+def _observe_steer_status(env, payload):
+    path = env.get("AGENTSTACK_GEMINI_STEER_READY")
+    if not path:
+        _withdraw_steer_proof(env)
+        return
+    observed_ns = time.monotonic_ns()
+    pending = payload.get("pending_input_count", 0)
+    ready = (payload.get("product") == "antigravity"
+             and payload.get("version") in AGY_STEER_STATUS_VERSIONS
+             and payload.get("agent_state") in ("working", "tool_use")
+             and type(pending) is int and pending == 0
+             and payload.get("tool_confirmation_pending", False) is False
+             and "vim" not in payload)
+    try:
+        with _steer_observation(path) as observation:
+            try:
+                previous = _read_steer_observation(observation)
+                if previous and previous[0] > observed_ns:
+                    return
+                _write_steer_observation(observation, observed_ns, ready)
+            except OSError:
+                _revoke_failed_steer_observation(env, path, observed_ns, observation)
+                return
+            if not ready:
+                _withdraw_steer_proof(env)
+    except OSError:
+        # Retry a failed open or lock for revocation only.
+        with suppress(OSError), _steer_observation(path) as observation:
+            _revoke_failed_steer_observation(env, path, observed_ns, observation)
+            return
+        _revoke_failed_steer_observation(env, path, observed_ns)
+
+
+def _wait_for_agy(process, env, steer_settings):
+    if steer_settings is None:
+        return process.wait()
+    path, signature, mode = steer_settings
+    observation_path = env["AGENTSTACK_GEMINI_STEER_READY"]
+    renew_at = 0
+    try:
+        while process.poll() is None:
+            try:
+                current_signature = _steer_settings_signature(path)
+                if current_signature != signature:
+                    # agy can normalize or atomically replace equivalent settings at startup.
+                    # A different effective mode may already be live and requires a new launch.
+                    if _read_steer_mode(path, current_signature) != mode:
+                        break
+                    signature = current_signature
+                foreground = os.getpgid(process.pid) == os.tcgetpgrp(0)
+                with _steer_observation(observation_path) as observation:
+                    observed = _read_steer_observation(observation)
+                    wall_ms = time.time_ns() // 1_000_000
+                    now = time.monotonic_ns()
+                    remaining_ms = 0
+                    if observed and observed[1] and observed[0] <= now:
+                        remaining_ms = (observed[0] + AGY_STEER_OBSERVATION_NS - now) // 1_000_000
+                    if foreground and remaining_ms > 0:
+                        if now >= renew_at:
+                            # The wire proof must expire no later than the observation.
+                            expiry = wall_ms + min(5000, remaining_ms)
+                            proof = f"v1:{process.pid}:{mode}:defaults:0:{expiry}"
+                            published = _publish_steer_proof(env, observation_path, observation, observed, proof)
+                            renew_at = now + AGY_STEER_RENEW_NS if published else 0
+                    elif renew_at:
+                        _withdraw_steer_proof(env)
+                        renew_at = 0
+            except (OSError, ValueError, RecursionError):
+                break
+            with suppress(subprocess.TimeoutExpired):
+                return process.wait(timeout=AGY_STEER_CHECK_INTERVAL)
+    finally:
+        _withdraw_steer_proof(env)
+    return process.wait()
+
+
 def _guard_events(python, *, user=False, matcher=GUARD_MATCHER, post=False,
                   pre_timeout=GUARD_PRE_TOOL_TIMEOUT):
     script = str(Path(__file__).resolve())
@@ -150,8 +415,6 @@ def _guard_config(cwd):
 
 
 def write_headless_consent_hook(cwd):
-    if sys.platform != "darwin":
-        return
     path = _guard_config(cwd)
     if path.exists() or path.is_symlink():
         raise ValueError("The worktree already has .agents/hooks.json")
@@ -220,7 +483,7 @@ def launch_parent(state):
     if state["gemini_launch"].get("standalone") is True and parent is None:
         return ""
     if (not state["gemini_launch"].get("standalone") and isinstance(parent, str)
-            and child_resume.PROXY_AGENT_NAME.fullmatch(parent)):
+            and child_resume.PROXY_PARENT_AGENT.fullmatch(parent)):
         return parent
     raise ValueError("Antigravity launch parent does not match its saved settings")
 
@@ -241,6 +504,9 @@ def prepare(runtime, name, project, parent, *, source, cwd, binary, model, effor
         plan["standalone"] = True
     elif not worktree:
         plan["worktree"] = False
+    selection = _tool_selection(plan)
+    child_tools.check_ego_launch(selection, provider=PROGRAM, sandbox=ego_sandbox(standalone),
+                                 standalone=standalone)
     path = None if uses_launch_config(plan) else _guard_config(cwd)
     if path is None:
         validate_launch_config(plan)
@@ -280,7 +546,23 @@ def validate_launch_config(plan):
     child_tools.agy_validate_selection(_tool_selection(plan), cwd=plan["cwd"])
 
 
-def _configure_launch_directory(directory, plan, mcp):
+def _configure_launch_directory(directory, plan, mcp, *, allow_leftover_dir=False):
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("Antigravity launch configuration is a symlink; refusing to follow it")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Antigravity launch configuration is not a directory")
+        if not allow_leftover_dir:
+            raise FileExistsError(f"Antigravity launch configuration already exists: {directory}")
+        if info.st_uid != os.getuid():
+            raise PermissionError("Antigravity launch configuration is owned by another user")
+        # Only a resume may rebuild a stopped launch's leftover directory; a
+        # first spawn keeps failing on the same name as before.
+        shutil.rmtree(directory)
     directory.mkdir(mode=0o700)
     try:
         child_resume._atomic_json(directory / ".agents" / "mcp_config.json", mcp)
@@ -321,9 +603,9 @@ def _workspace_mcp_snapshot(runtime, state, cwd):
     servers = legacy.get("mcpServers") if isinstance(legacy, dict) else None
     if isinstance(servers, dict) and set(legacy) == {"mcpServers"}:
         expected = {"orrery-mail": _mail_server()}
-        mode = _tool_selection(plan)["tools"].get("browser_mode")
-        if mode in ("temporary", "personal"):
-            name, definition = child_tools._browser_mcp(mode)
+        tools = _tool_selection(plan)["tools"]
+        if tools.get("browser_mode") in ("temporary", "personal"):
+            name, definition = child_tools.browser_mcp_for_tools(tools)
             expected[name] = definition
         screen = servers.get(child_tools.SCREEN_SERVER)
         generation = plan.get("screen_generation")
@@ -351,7 +633,7 @@ def validate_permission_selection(runtime, state, spec, *, allow_cached=False):
     child_tools.agy_validate_selection(spec, cwd=cwd if private_config else None)
     mode = spec["tools"].get("browser_mode")
     if mode in ("temporary", "personal"):
-        child_tools._browser_mcp(mode)
+        child_tools.browser_mcp_for_tools(spec["tools"])
     if not private_config:
         _workspace_mcp_snapshot(runtime, state, cwd)
     child_tools.check_screen_relay(spec, allow_cached=allow_cached)
@@ -366,10 +648,11 @@ def _browser_tool_names(selection, name, definition):
     return tools
 
 
-def _eager_managed_servers(config, selection, screen_mode):
+def _eager_managed_servers(config, selection, screen_mode, *, standalone=False):
     """Register tools we own up front, keeping provider permission rules separate."""
     servers = config["mcpServers"]
-    servers["orrery-mail"] = _eager_tools(servers["orrery-mail"], MAIL_TOOLS)
+    tools = PARENTLESS_MAIL_APPROVED_TOOLS if standalone else MAIL_TOOLS
+    servers["orrery-mail"] = _eager_tools(servers["orrery-mail"], tools)
     if chrome := servers.get("chrome-devtools"):
         names = _browser_tool_names(selection, "chrome-devtools", chrome)
         if names:
@@ -408,7 +691,7 @@ def _managed_browser_approval_rules(home, cwd, config_dir, selection):
     mode = selection["tools"].get("browser_mode")
     if mode not in ("temporary", "personal"):
         return []
-    name, definition = child_tools._browser_mcp(mode)
+    name, definition = child_tools.browser_mcp_for_tools(selection["tools"])
     tools = _browser_tool_names(selection, name, definition)
     if not _matches_managed_mcp(home, cwd, config_dir, name, definition, tools):
         return []
@@ -419,6 +702,8 @@ def _prompt_with_mcp_tools(prompt, *, managed_mail, parent, browser_mode):
     instructions = []
     if managed_mail:
         recipient = parent or "<recipient agent name>"
+        if "@" in recipient and not recipient.startswith("@"):
+            recipient = f"@{recipient}"
         arguments = json.dumps({"to": [recipient], "subject": "<subject>", "body_md": "<message>"})
         instructions.append(
             "For ORRERY Mail, use the registered `orrery-mail` MCP tool `send_message` "
@@ -434,31 +719,73 @@ def _prompt_with_mcp_tools(prompt, *, managed_mail, parent, browser_mode):
     return "\n\n".join([*instructions, prompt])
 
 
-def terminal_settings(home, sandbox):
+def terminal_settings(home, sandbox: bool | None):
     try:
         configured = json.loads((home / ".gemini/antigravity-cli/settings.json").read_text())
-    except FileNotFoundError:
+    except (OSError, ValueError):
+        configured = {}
+    if not isinstance(configured, dict):
         configured = {}
     permissions = configured.get("permissions") or {}
-    if not sandbox:
+    if not isinstance(permissions, dict):
+        permissions = {}
+    if sandbox is False:
         # Auto requires the terminal sandbox. Allow shell commands in
         # accept-edits mode while preserving higher-priority deny and ask rules.
         allow = list(dict.fromkeys([*permissions.get("allow", ()), "command(*)"]))
         permissions = {**permissions, "allow": allow}
-    return {"enableTerminalSandbox": sandbox, "permissions": permissions}
+    settings = {}
+    if sandbox is not None:
+        settings["enableTerminalSandbox"] = sandbox
+    elif "enableTerminalSandbox" in configured:
+        settings["enableTerminalSandbox"] = configured["enableTerminalSandbox"]
+    settings["permissions"] = permissions
+    return settings
 
 
-def terminal_mode(sandbox):
+def terminal_mode(sandbox: bool | None):
+    if sandbox is None:
+        return []
     return ["--mode", "auto", "--sandbox"] if sandbox else ["--mode", "accept-edits"]
 
 
+def _terminal_sandbox(standalone):
+    sandbox = os.environ.get("AGENTSTACK_CHILD_SANDBOX") == "on"
+    if standalone and not sandbox:
+        sandbox = {"on": True, "off": False}.get(os.environ.get("AGENTSTACK_GEMINI_STANDALONE_SANDBOX"))
+    return sandbox
+
+
+def top_level_sandbox():
+    """The top-level only reads its own standalone setting, never a child one."""
+    return {"on": True, "off": False}.get(os.environ.get("AGENTSTACK_GEMINI_STANDALONE_SANDBOX"))
+
+
+def top_level_mode():
+    setting = os.environ.get("AGENTSTACK_GEMINI_STANDALONE_SANDBOX")
+    if setting == "off":
+        return ["--mode", "accept-edits"]
+    if setting == "on":
+        return ["--sandbox"]
+    return []
+
+
+def ego_sandbox(standalone):
+    return {True: "on", False: "off", None: "inherit"}[_terminal_sandbox(standalone)]
+
+
 def command(plan, cwd, *, prompt=None, conversation=None, config_dir=None, screen_mode=None, parent=None,
-            selection=None):
+            selection=None, steer_mode=None):
     if (prompt is None) == (conversation is None):
         raise ValueError("Provide the first task or an existing conversation")
-    sandbox = plan.get("standalone") is True or os.environ.get("AGENTSTACK_CHILD_SANDBOX") == "on"
+    standalone = plan.get("standalone") is True
+    sandbox = _terminal_sandbox(standalone)
     home = Path.home()
     settings = terminal_settings(home, sandbox)
+    if steer_mode is not None:
+        # Pass the observed delivery setting to agy itself so the launch uses
+        # the same mode as the proof, even if settings.json changes at exec.
+        settings.update(queuedMessages=steer_mode, editorMode="default")
     settings["trustedWorkspaces"] = [str(cwd)]
     settings["statusLine"] = {
         "type": "command",
@@ -474,19 +801,25 @@ def command(plan, cwd, *, prompt=None, conversation=None, config_dir=None, scree
         screen_policy = child_tools._screen_state()
         screen_tools = screen_policy["VIEW_TOOLS"] if screen_mode == "view" else screen_policy["TOOLS"]
         screen_permissions = [f"mcp({child_tools.SCREEN_SERVER}/{tool})" for tool in screen_tools]
-    mail_rules = ([f"mcp(orrery-mail/{tool})" for tool in MAIL_TOOLS]
-                  if _matches_managed_mcp(home, cwd, config_dir, "orrery-mail", _mail_server(), MAIL_TOOLS) else [])
+    mail_tools = PARENTLESS_MAIL_APPROVED_TOOLS if standalone else MAIL_TOOLS
+    mail_rules = ([f"mcp(orrery-mail/{tool})" for tool in mail_tools]
+                  if _matches_managed_mcp(home, cwd, config_dir, "orrery-mail", _mail_server(), mail_tools) else [])
     if plan.get("worktree") is False and not mail_rules:
         raise ValueError("The shared Antigravity workspace has a conflicting orrery-mail MCP server")
     explicit = set(permissions.get("deny", ())) | set(permissions.get("ask", ()))
-    browser_rules = [rule for rule in _managed_browser_approval_rules(home, cwd, config_dir, selection)
-                     if rule not in explicit]
+    managed_rules = mail_rules + screen_permissions
+    if standalone:
+        managed_rules = [rule for rule in managed_rules if rule not in explicit]
+    managed_rules.extend(rule for rule in _managed_browser_approval_rules(home, cwd, config_dir, selection)
+                         if rule not in explicit)
     settings["permissions"] = {**permissions, "allow": list(dict.fromkeys(
-        [*permissions.get("allow", ()), *mail_rules, *screen_permissions, *browser_rules]
+        [*permissions.get("allow", ()), *managed_rules]
     ))}
     if prompt is not None:
         prompt = _prompt_with_mcp_tools(prompt, managed_mail=bool(mail_rules), parent=parent,
                                         browser_mode=selection["tools"].get("browser_mode"))
+        if selection["tools"].get("browser_mode") == "ego" and child_tools.ego_on_wsl():
+            prompt += "\n\n" + child_tools.prompt_text(selection, PROGRAM, standalone=standalone)
     extra = []
     if config_dir is not None:
         settings["trustedWorkspaces"].append(str(config_dir))
@@ -496,6 +829,41 @@ def command(plan, cwd, *, prompt=None, conversation=None, config_dir=None, scree
     return [plan["binary"], *terminal_mode(sandbox), *extra, "--settings",
             json.dumps(settings, separators=(",", ":")), *model, *effort,
             *(["--conversation", conversation] if conversation else ["-i", prompt])]
+
+
+def top_level_argv(binary, cwd, model, effort):
+    """The argv for a parentless Antigravity session launched from a shell.
+
+    It always passes the same managed Mail approvals and status line as the
+    Dashboard's parentless launch. Only the standalone ``off`` selection adds
+    ``--mode accept-edits`` (and ``command(*)``); ``on`` adds ``--sandbox``
+    without a mode. It never reads a child sandbox setting and does not add
+    trustedWorkspaces.
+    """
+    sandbox = top_level_sandbox()
+    home = Path.home()
+    settings = terminal_settings(home, sandbox)
+    settings["statusLine"] = {
+        "type": "command",
+        "command": shlex.join([sys.executable, str(Path(__file__).resolve()), "status"]),
+    }
+    permissions = settings["permissions"]
+    if not isinstance(permissions, dict):
+        permissions = {}
+    mail_rules = ([f"mcp(orrery-mail/{tool})" for tool in PARENTLESS_MAIL_APPROVED_TOOLS]
+                  if _matches_managed_mcp(home, cwd, None, "orrery-mail", _mail_server(),
+                                          PARENTLESS_MAIL_APPROVED_TOOLS) else [])
+    explicit = set(permissions.get("deny", ())) | set(permissions.get("ask", ()))
+    settings["permissions"] = {**permissions, "allow": list(dict.fromkeys([
+        *permissions.get("allow", ()), *(rule for rule in mail_rules if rule not in explicit),
+    ]))}
+    arguments = [binary, *top_level_mode(), "--settings",
+                 json.dumps(settings, separators=(",", ":"))]
+    if model:
+        arguments += ["--model", model]
+    if effort:
+        arguments += ["--effort", effort]
+    return arguments
 
 
 def _mcp_menu(rows):
@@ -576,7 +944,7 @@ def _deliver_first_task(process, pane, identity, task_file, menu_file, receipt, 
     raise ValueError("Antigravity did not accept its first task. Check CLI sign-in and workspace trust.")
 
 
-def _run_first_task(argv, *, env, runtime, name, identity, servers):
+def _run_first_task(argv, *, env, runtime, name, identity, servers, steer_settings=None):
     startup = _startup_path(runtime, name)
     child_resume._atomic_json(startup, {"tmux": identity})
     try:
@@ -607,38 +975,94 @@ def _run_first_task(argv, *, env, runtime, name, identity, servers):
         message = str(error) if isinstance(error, ValueError) else "Antigravity's MCP startup check could not run"
         child_resume._atomic_json(startup, {"tmux": identity, "error": message})
         raise ValueError(message) from error
-    return process.wait()
+    return _wait_for_agy(process, env, steer_settings)
 
 
-def _run_managed_resume(argv, *, env, runtime, name, identity, servers, previous_history):
+def _run_managed_resume(argv, *, env, runtime, name, identity, servers, previous_history, steer_settings=None):
     startup = _startup_path(runtime, name)
     pane = env["TMUX_PANE"]
     state = {"tmux": identity, "conversation": argv[-1],
              "generation": child_resume.tools_change_generation()}
     child_resume._atomic_json(startup, state)
-    subprocess.run(["tmux", "set-option", "-p", "-t", pane, MCP_PREPARING, "1"],
-                   check=True, timeout=5)
-    process = subprocess.Popen(argv, env=env)
+    process = None
+    prepared = False
+    mcp_ready = False
     try:
-        with tempfile.TemporaryDirectory(prefix="agy-resume-", dir=runtime.resolve()) as directory:
-            menu = Path(directory) / "menu"
-            menu.write_text("/mcp", encoding="utf-8")
-            _deliver_first_task(process, pane, identity, None, menu, None, set(servers),
-                                time.monotonic() + STARTUP_TIMEOUT)
-        _history()["confirm_resume"](runtime, name, env["AGENTSTACK_AGY_HISTORY_LAUNCH"],
-                                     argv[-1], previous_history)
-        subprocess.run(["tmux", "set-option", "-pu", "-t", pane, MCP_PREPARING],
-                       check=True, timeout=5)
+        try:
+            subprocess.run(["tmux", "set-option", "-p", "-t", pane, MCP_PREPARING, "1"],
+                           check=True, timeout=5)
+            process = subprocess.Popen(argv, env=env)
+            with tempfile.TemporaryDirectory(prefix="agy-resume-", dir=runtime.resolve()) as directory:
+                menu = Path(directory) / "menu"
+                menu.write_text("/mcp", encoding="utf-8")
+                _deliver_first_task(process, pane, identity, None, menu, None, set(servers),
+                                    time.monotonic() + STARTUP_TIMEOUT)
+            _history()["confirm_resume"](runtime, name, env["AGENTSTACK_AGY_HISTORY_LAUNCH"],
+                                         argv[-1], previous_history)
+            prepared = True
+        finally:
+            try:
+                subprocess.run(["tmux", "set-option", "-pu", "-t", pane, MCP_PREPARING],
+                               check=True, timeout=5)
+            except (OSError, subprocess.SubprocessError) as error:
+                message = "Antigravity's MCP preparation flag could not be cleared"
+                if prepared:
+                    raise ValueError(message) from error
+                print(message, file=sys.stderr)
         child_resume._atomic_json(startup, {**state, "ready": True})
+        mcp_ready = True
     except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if process is None:
+            raise
         message = str(error) if isinstance(error, ValueError) else "Antigravity's MCP resume check could not run"
         child_resume._atomic_json(startup, {**state, "error": message})
         print(message, file=sys.stderr)
     finally:
-        # Keep the original conversation open for manual inspection on failure.
-        result = process.wait()
-        startup.unlink(missing_ok=True)
+        try:
+            # Keep the original conversation open for manual inspection on failure.
+            if process is not None:
+                result = _wait_for_agy(process, env, steer_settings if mcp_ready else None)
+        finally:
+            startup.unlink(missing_ok=True)
     return result
+
+
+@contextmanager
+def _ego_shim(spec, runtime, *, standalone, managed_resume):
+    if spec["tools"].get("browser_mode") != "ego" or not child_tools.ego_on_wsl():
+        yield None
+        return
+
+    def terminate(signum, _frame):
+        with suppress(OSError, child_tools.ToolsError):
+            child_tools.discard_ego_shim(shim)
+        signal.signal(signum, previous[signum])
+        os.kill(os.getpid(), signum)
+
+    shim = None
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+    watched = {signum for signum, handler in previous.items() if handler != signal.SIG_IGN}
+    # Publish the cleanup handlers before a pending signal can see a live shim.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+    try:
+        try:
+            shim = child_tools.prepare_ego_shim(
+                spec, runtime, provider=PROGRAM, sandbox=ego_sandbox(standalone),
+                standalone=standalone, managed_resume=managed_resume)
+            for signum in watched:
+                signal.signal(signum, terminate)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        yield shim
+    finally:
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+        try:
+            with suppress(OSError, child_tools.ToolsError):
+                child_tools.discard_ego_shim(shim)
+        finally:
+            for signum in watched:
+                signal.signal(signum, previous[signum])
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def run(runtime, name, task_file=None, conversation=None):
@@ -671,15 +1095,23 @@ def run(runtime, name, task_file=None, conversation=None):
         if not state.get("resume_in_progress_at"):
             raise ValueError("Antigravity resume was not prepared")
 
-    env = dict(os.environ, AGENT_NAME=name, AGENTSTACK_RESERVED_IDENTITY="1",
+    env = dict(child_tools.ego_launch_environment(os.environ, keep_interop=True),
+               AGENT_NAME=name, AGENTSTACK_RESERVED_IDENTITY="1",
                AGENTSTACK_GEMINI_TMUX_IDENTITY=identity, AGENTSTACK_GEMINI_TMUX_PANE_OWNER=pane_owner,
                AGENTSTACK_GEMINI_DECODE_MODE="managed")
+    env.pop("AGENTSTACK_GEMINI_STEER_READY", None)
+    _withdraw_steer_proof(env)
     parent = launch_parent(state)
     if parent:
         env["PARENT_AGENT"] = parent
+        env.pop("AGENTSTACK_PROXY_STANDALONE", None)
     else:
         env.pop("PARENT_AGENT", None)
         env.pop("AGENTSTACK_PROXY_PARENT_AGENT", None)
+        if plan.get("standalone") is True:
+            env["AGENTSTACK_PROXY_STANDALONE"] = "1"
+        else:
+            env.pop("AGENTSTACK_PROXY_STANDALONE", None)
     private_config = uses_launch_config(plan)
     if conversation and not private_config:
         excludes = runtime / f"gemini-git-excludes-{name}"
@@ -694,11 +1126,17 @@ def run(runtime, name, task_file=None, conversation=None):
     status_path = _status_path(runtime, name)
     status_path.unlink(missing_ok=True)
     config_dir = workspace_mcp = written_mcp = mcp = None
+    ego_cleanup = ExitStack()
     try:
         if not private_config:
             write_tool_refusal_rule(cwd)
         changed = permission_selection(runtime, state, conversation) if conversation else None
         spec = changed["selection"] if changed else _tool_selection(plan)
+        standalone = plan.get("standalone") is True
+        ego_shim = ego_cleanup.enter_context(_ego_shim(
+            spec, runtime, standalone=standalone, managed_resume=conversation is not None))
+        env = child_tools.ego_launch_environment(env, ego_shim,
+                                                keep_interop=child_tools.needs_windows_interop(spec))
         screen_mode = "off"
         if conversation and not private_config:
             if changed:
@@ -719,10 +1157,11 @@ def run(runtime, name, task_file=None, conversation=None):
                 generation=generation, cwd=cwd if private_config else None,
                 resume_from=(plan.get("screen_generation") or "") if conversation and not change_screen else None,
             )
-            _eager_managed_servers(mcp, spec, screen_mode)
+            _eager_managed_servers(mcp, spec, screen_mode, standalone=standalone)
             if private_config:
                 directory = path.with_suffix(".agy-config")
-                _configure_launch_directory(directory, plan, mcp)
+                _configure_launch_directory(directory, plan, mcp,
+                                            allow_leftover_dir=conversation is not None)
                 config_dir = directory
             else:
                 child_resume._atomic_json(mcp_path, mcp)
@@ -745,16 +1184,27 @@ def run(runtime, name, task_file=None, conversation=None):
             env=env, text=True, timeout=5).strip()
         if _instance_active():
             env["AGENTSTACK_GEMINI_LAUNCH_HOOK"] = "1"
-        argv = command(plan, cwd, prompt=prompt, conversation=conversation, config_dir=config_dir,
-                       screen_mode=screen_mode, parent=parent, selection=spec)
-        if prompt is not None:
-            return _run_first_task(argv, env=env, runtime=runtime, name=name, identity=identity,
-                                   servers=mcp["mcpServers"])
-        if previous_history is not None:
-            return _run_managed_resume(argv, env=env, runtime=runtime, name=name, identity=identity,
-                                       servers=mcp["mcpServers"], previous_history=previous_history)
-        return subprocess.run(argv, env=env).returncode
+        steer_settings = _steer_settings(Path.home(), env)
+        with (tempfile.TemporaryDirectory(prefix="agy-steer-", dir=runtime.resolve())
+              if steer_settings else nullcontext()) as observation_dir:
+            if observation_dir:
+                env["AGENTSTACK_GEMINI_STEER_READY"] = str(Path(observation_dir) / "ready")
+            argv = command(plan, cwd, prompt=prompt, conversation=conversation, config_dir=config_dir,
+                           screen_mode=screen_mode, parent=parent, selection=spec,
+                           steer_mode=steer_settings[2] if steer_settings else None)
+            if prompt is not None:
+                return _run_first_task(argv, env=env, runtime=runtime, name=name, identity=identity,
+                                       servers=mcp["mcpServers"], steer_settings=steer_settings)
+            if previous_history is not None:
+                return _run_managed_resume(argv, env=env, runtime=runtime, name=name, identity=identity,
+                                           servers=mcp["mcpServers"], previous_history=previous_history,
+                                           steer_settings=steer_settings)
+            if steer_settings:
+                with subprocess.Popen(argv, env=env) as process:
+                    return _wait_for_agy(process, env, steer_settings)
+            return subprocess.run(argv, env=env).returncode
     finally:
+        _withdraw_steer_proof(env)
         try:
             if workspace_mcp and written_mcp is not None:
                 mcp_path, previous = workspace_mcp
@@ -763,7 +1213,11 @@ def run(runtime, name, task_file=None, conversation=None):
         finally:
             if config_dir is not None:
                 shutil.rmtree(config_dir, ignore_errors=True)
+            ego_cleanup.close()
+            env = child_tools.ego_launch_environment(env)
             status_path.unlink(missing_ok=True)
+            if private_config and config_dir is None:
+                env["AGENTSTACK_PRESERVE_AGY_CONFIG"] = "1"
             subprocess.run(["/bin/bash", str(_home() / "hooks" / "cleanup-child-agent.sh"), name],
                            env=env, check=False)
 
@@ -784,6 +1238,7 @@ def _status_context(window):
 def status(runtime, name, payload):
     if not os.environ.get("AGENTSTACK_AGY_HISTORY_LAUNCH"):
         return
+    _observe_steer_status(os.environ, payload)
     model = payload.get("model") or {}
     label = model.get("display_name") or model.get("id") or ""
     effort = model.get("effort") or ""
@@ -918,6 +1373,30 @@ def _managed_hook_is_loaded(runtime, name, cwd):
         return False
 
 
+def _guard_uses_this_install(entry):
+    """An older managed command from this install may be upgraded in place."""
+    if not isinstance(entry, dict):
+        return False
+    own = Path(__file__).resolve()
+    for matchers in entry.values():
+        if not isinstance(matchers, list):
+            continue
+        for matcher in matchers:
+            if not isinstance(matcher, dict):
+                continue
+            for hook in matcher.get("hooks", ()):
+                command = hook.get("command") if isinstance(hook, dict) else None
+                if not isinstance(command, str):
+                    continue
+                for token in shlex.split(command):
+                    try:
+                        if Path(token).resolve() == own:
+                            return True
+                    except (OSError, ValueError):
+                        continue
+    return False
+
+
 def configure_user_hooks(path, mode):
     if mode == "install" and not _instance_active():
         return
@@ -928,33 +1407,114 @@ def configure_user_hooks(path, mode):
         data = history["_read"](path)
     except FileNotFoundError:
         data = {}
-    if key in data and data[key] != expected:
-        raise ValueError("existing ORRERY user guard differs from the managed declaration")
-    if mode == "install" and key not in data:
+    if mode == "install" and key in data and data[key] != expected:
+        if not _guard_uses_this_install(data[key]):
+            raise ValueError("existing ORRERY user guard differs from the managed declaration")
+    if mode == "install" and data.get(key) != expected:
         path.parent.mkdir(parents=True, exist_ok=True)
         data[key] = expected
         child_resume._atomic_json(path, data)
-    elif mode == "uninstall" and key in data:
+    elif mode == "uninstall" and key in data and _guard_uses_this_install(data[key]):
         del data[key]
         child_resume._atomic_json(path, data)
 
 
-def configure_user_instructions(path, mode):
-    if mode == "install" and not _instance_active():
-        return
-    if mode == "uninstall" and not path.is_file():
-        return
+def _user_instruction_source():
     install = Path(os.environ.get("AGENTSTACK_HOME") or _home())
     renderer = runpy.run_path(str(_home() / "bin/lib/instruction_blocks.py"))
     shared = (_home() / "codex/AGENTS.md").read_bytes()
-    block = renderer["render"]("gemini", shared, str(install), "", instance=True)
+    return install, renderer, shared
+
+
+def user_instructions_block():
+    """The same managed instructions that Claude and Codex receive.
+
+    Antigravity reads ~/.gemini/config/AGENTS.md for every session, including
+    children, so this global file is the single delivery channel; no second
+    copy is written into a child workspace.
+    """
+    install, renderer, shared = _user_instruction_source()
+    instance = _instance_active()
+    project = "" if instance else os.environ.get("AGENTSTACK_PROJECT_KEY", "")
+    return renderer, renderer["render"]("gemini", shared, str(install), project, instance=instance)
+
+
+def _user_instruction_alternatives():
+    """Blocks this installer wrote before, so a scope switch or template update can be replaced."""
+    install, renderer, shared = _user_instruction_source()
+    projects = {os.environ.get("AGENTSTACK_PROJECT_KEY", ""),
+                os.environ.get("AGENTSTACK_LEGACY_PROJECT_KEY", "")}
+    sources = {shared}
+    try:
+        catalog = json.loads((_home() / "bin/lib/instruction_templates.json").read_bytes())
+    except (OSError, ValueError):
+        catalog = []
+    for item in catalog:
+        if item.get("provider") == "codex" and isinstance(item.get("template"), str):
+            sources.add(item["template"].encode())
+    blocks = set()
+    for template in sources:
+        for instance in (False, True):
+            for project in projects:
+                try:
+                    blocks.add(renderer["render"]("gemini", template, str(install),
+                                                  "" if instance else project, instance=instance))
+                except Exception:
+                    continue
+    return blocks
+
+
+def user_instructions_state(path):
+    renderer, block = user_instructions_block()
+    try:
+        _, original = renderer["snapshot"](path)
+    except FileNotFoundError:
+        return "missing"
+    except Exception:
+        return "differs"
+    data = original or b""
+    try:
+        span = renderer["parse"](data)
+    except Exception:
+        return "differs"
+    if not span:
+        return "missing"
+    if span[2] != "gemini":
+        return "differs"
+    return "current" if data[span[0]:span[1]] == block else "differs"
+
+
+def check_user_instructions(path):
+    try:
+        state = user_instructions_state(path)
+    except Exception as exc:
+        print(f"warn: Gemini AGENTS.md managed block could not be checked: {exc}")
+        return 1
+    if state == "current":
+        print(f"ok: Gemini AGENTS.md managed block in {path}; matches the installed template")
+        return 0
+    if state == "missing":
+        print(f"warn: Gemini AGENTS.md managed block not found in {path}; add it with: "
+              f"AGENTSTACK_HOME={shlex.quote(str(_home()))} "
+              f"{(Path(__file__).resolve().parents[1] / 'bin/agentstack-gemini-setup').as_posix()}")
+    else:
+        print(f"warn: Gemini AGENTS.md managed block in {path} differs from the installed template; "
+              "update it with the same agentstack-gemini-setup command")
+    return 1
+
+
+def configure_user_instructions(path, mode):
+    if mode == "uninstall" and not path.is_file():
+        return
+    renderer, block = user_instructions_block()
     entry, original = renderer["snapshot"](path)
     original_bytes = original or b""
     span = renderer["parse"](original_bytes)
     if mode == "uninstall" and (not span or span[2] != "gemini"):
         return
     if span and original_bytes[span[0]:span[1]] != block:
-        raise ValueError("existing Antigravity instruction block differs from the managed declaration")
+        if original_bytes[span[0]:span[1]] not in _user_instruction_alternatives():
+            raise ValueError("existing Antigravity instruction block differs from the managed declaration")
     if mode == "install":
         updated = renderer["replace_block"](original_bytes, block)
     elif span:
@@ -997,7 +1557,8 @@ def _run_guard_hooks(checks, payload, cwd, *, overwrite=None):
             return {"decision": "deny", "reason": f"ORRERY hook timed out ({hook})"}
         if result.returncode:
             reason = getattr(result, "stderr", "").strip()
-            if hook == "deny-llm-key-read.py" and reason.startswith("MACOS_CONSENT_DENIED:"):
+            if hook == "deny-llm-key-read.py" and reason.startswith((
+                    "MACOS_CONSENT_DENIED:", "TMUX_KILL_SERVER_DENIED:")):
                 return {"decision": "deny", "reason": reason}
             return {"decision": "deny", "reason": f"ORRERY blocked this action ({hook})"}
     return {"decision": "allow", **({"overwrite": overwrite} if overwrite else {})}
@@ -1086,12 +1647,22 @@ def main():
     actions.add_parser("user-guard")
     post = actions.add_parser("post-guard")
     post.add_argument("--user", action="store_true")
-    user_hooks = actions.add_parser("configure-user-hooks")
-    user_hooks.add_argument("mode", choices=("install", "uninstall"))
-    user_hooks.add_argument("path", type=Path)
+    for name in ("configure-user-hooks", "configure-user-instructions",
+                 "configure-user-hooks-only"):
+        user_hooks = actions.add_parser(name)
+        user_hooks.add_argument("mode", choices=("install", "uninstall"))
+        user_hooks.add_argument("path", type=Path)
+    actions.add_parser("print-user-instructions")
+    check_instructions = actions.add_parser("check-user-instructions")
+    check_instructions.add_argument("path", type=Path)
     headless = actions.add_parser("exec-headless")
     headless.add_argument("binary")
     headless.add_argument("arguments", nargs=argparse.REMAINDER)
+    top = actions.add_parser("top-level")
+    top.add_argument("--binary", required=True)
+    top.add_argument("--cwd", type=Path, required=True)
+    top.add_argument("--model", default="")
+    top.add_argument("--effort", default="")
     consent = actions.add_parser("consent-hook")
     consent.add_argument("cwd", type=Path)
     rule = actions.add_parser("tool-refusal-rule")
@@ -1101,21 +1672,37 @@ def main():
         ready.add_argument("name")
         ready.add_argument("identity")
     args = parser.parse_args()
-    if args.action == "configure-user-hooks":
+    if args.action in ("configure-user-hooks", "configure-user-instructions",
+                       "configure-user-hooks-only"):
         path = args.path.expanduser().absolute()
-        configure_user_instructions(path.with_name("AGENTS.md"), args.mode)
-        configure_user_hooks(path, args.mode)
+        try:
+            if args.action != "configure-user-hooks-only":
+                configure_user_instructions(path.with_name("AGENTS.md"), args.mode)
+            if args.action != "configure-user-instructions":
+                configure_user_hooks(path, args.mode)
+        except Exception as exc:
+            print(f"agentstack-gemini-setup: {exc}", file=sys.stderr)
+            return 2
         return 0
+    if args.action == "print-user-instructions":
+        sys.stdout.buffer.write(user_instructions_block()[1])
+        return 0
+    if args.action == "check-user-instructions":
+        return check_user_instructions(args.path.expanduser().absolute())
     if args.action == "consent-hook":
         write_headless_consent_hook(args.cwd.resolve(strict=True))
         return 0
     if args.action == "tool-refusal-rule":
         write_tool_refusal_rule(args.cwd.resolve(strict=True))
         return 0
+    if args.action == "top-level":
+        print(shlex.join(top_level_argv(args.binary, args.cwd, args.model, args.effort)))
+        return 0
     if args.action == "exec-headless":
         sandbox = os.environ.get("AGENTSTACK_CHILD_SANDBOX") == "on"
         settings = json.dumps(terminal_settings(Path.home(), sandbox), separators=(",", ":"))
-        os.execvp(args.binary, [args.binary, *terminal_mode(sandbox), "--settings", settings, *args.arguments])
+        env = child_tools.ego_launch_environment(os.environ)
+        os.execvpe(args.binary, [args.binary, *terminal_mode(sandbox), "--settings", settings, *args.arguments], env)
     runtime = Path(os.environ.get("AGENTSTACK_RUNTIME_DIR") or _home() / "runtime")
     if args.action in {"ready", "wake-ready"}:
         startup = _startup_state(runtime, args.name, args.identity)
@@ -1135,7 +1722,15 @@ def main():
     elif args.action == "run":
         return run(runtime, name, args.task_file, args.conversation)
     elif args.action == "status":
-        status(runtime, name, json.loads(sys.stdin.buffer.read(256 * 1024)))
+        try:
+            payload = json.loads(sys.stdin.buffer.read(256 * 1024))
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid Antigravity status payload")
+        except (ValueError, OSError):
+            if os.environ.get("AGENTSTACK_AGY_HISTORY_LAUNCH"):
+                _observe_steer_status(os.environ, {})
+            return 1
+        status(runtime, name, payload)
     else:
         try:
             post = args.action == "post-guard"

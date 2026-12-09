@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -17,6 +19,11 @@ from typing import Any, Mapping, Protocol
 
 INBOX_CURSOR_MAX = 2**63 - 1
 INBOX_CURSOR_ERROR = f"since_id must be an integer between 0 and {INBOX_CURSOR_MAX}"
+# Delivery opens a short-lived connection for each observe/status/acquire and
+# re-checks the active Mail instance before every one.  The wake loop does that
+# several times per binding per tick, so reusing one successful health_check for
+# a few seconds removes the HTTP storm without removing the scope guard.
+INSTANCE_CACHE_SECONDS = 5.0
 
 
 def valid_inbox_cursor(value: int | None) -> bool:
@@ -124,11 +131,21 @@ class AgentMailClient:
         self.transport = transport
         self._request_id = 0
         self._tool_params: dict[str, frozenset[str]] | None = None
+        self._tool_schemas: dict[str, dict[str, Any]] | None = None
+        self._instance_lock = threading.Lock()
+        self._instance_id: str | None = None
+        self._instance_at: float | None = None
+        self._instance_cache_seconds = INSTANCE_CACHE_SECONDS
 
-    def _advertised_parameters(self, tool_name: str) -> frozenset[str]:
-        """Parameters the answering server says this tool accepts."""
+    def tool_schemas(self) -> dict[str, dict[str, Any]]:
+        """The upstream tool definitions, fetched once per client.
 
-        if self._tool_params is None:
+        The parentless proxy derives its wider catalog from this rather than
+        copying signatures by hand.  A caller that cannot answer tools/list
+        fails closed; the proxy then keeps the narrow surface.
+        """
+
+        if self._tool_schemas is None:
             self._request_id += 1
             response = self.transport(
                 {
@@ -144,6 +161,7 @@ class AgentMailClient:
             tools = result.get("tools") if isinstance(result, dict) else None
             if not isinstance(tools, list):
                 raise AgentMailError("ORRERY Mail tool schema discovery failed")
+            definitions: dict[str, dict[str, Any]] = {}
             params: dict[str, frozenset[str]] = {}
             for tool in tools:
                 if not isinstance(tool, dict):
@@ -152,9 +170,28 @@ class AgentMailClient:
                 schema = tool.get("inputSchema")
                 properties = schema.get("properties") if isinstance(schema, dict) else None
                 if isinstance(name, str) and isinstance(properties, dict):
+                    definitions[name] = dict(tool)
                     params[name] = frozenset(properties)
+            self._tool_schemas = definitions
             self._tool_params = params
+        return self._tool_schemas
+
+    def _advertised_parameters(self, tool_name: str) -> frozenset[str]:
+        """Parameters the answering server says this tool accepts."""
+
+        self.tool_schemas()
+        assert self._tool_params is not None
         return self._tool_params.get(tool_name, frozenset())
+
+    def call_tool(self, tool_name: str, arguments: Mapping[str, Any]) -> Any:
+        """Call one upstream tool whose caller arguments are already fixed.
+
+        The proxy's response boundary redacts credentials, so this method only
+        transports the result.  It exists so the proxy's table, not one
+        hand-written method per tool, drives the wider surface.
+        """
+
+        return self._call_tool(tool_name, arguments)
 
     def _with_owner_token(
         self, tool_name: str, arguments: dict[str, Any], token: str | None
@@ -255,6 +292,7 @@ class AgentMailClient:
         ack_required: bool = False,
         thread_id: str | None = None,
         topic: str | None = None,
+        wake: str | None = None,
     ) -> dict[str, Any]:
         arguments: dict[str, Any] = {
             "project_key": project_key,
@@ -270,7 +308,34 @@ class AgentMailClient:
         _put_optional(arguments, "bcc", bcc)
         _put_optional(arguments, "thread_id", thread_id)
         _put_optional(arguments, "topic", topic)
+        _put_optional(arguments, "wake", wake)
         return self._call_tool_object("send_message", arguments)
+
+    def reply_message(
+        self,
+        *,
+        project_key: str,
+        agent_name: str,
+        message_id: int,
+        body_md: str,
+        registration_token: str | None = None,
+        to: list[str] | None = None,
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+        subject_prefix: str = "Re:",
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "project_key": project_key,
+            "sender_name": agent_name,
+            "message_id": message_id,
+            "body_md": body_md,
+            "subject_prefix": subject_prefix,
+        }
+        self._with_owner_token("reply_message", arguments, registration_token)
+        _put_optional(arguments, "to", to)
+        _put_optional(arguments, "cc", cc)
+        _put_optional(arguments, "bcc", bcc)
+        return self._call_tool_object("reply_message", arguments)
 
     def acknowledge_message(
         self,
@@ -409,14 +474,31 @@ class AgentMailClient:
         return dict(value)
 
     def active_instance_id(self) -> str:
-        health = self._call_tool_object("health_check", {})
-        value = health.get("server_instance_id")
-        capabilities = health.get("capabilities")
-        if (health.get("status") != "ok" or health.get("scope_mode") != "instance"
-                or not isinstance(capabilities, dict) or capabilities.get("single_scope_v1") is not True
-                or not isinstance(value, str) or not value):
-            raise AgentMailError("ORRERY Mail is not in active instance scope")
-        return value
+        now = time.monotonic()
+        with self._instance_lock:
+            if (
+                self._instance_cache_seconds > 0
+                and self._instance_id is not None
+                and self._instance_at is not None
+                and now - self._instance_at < self._instance_cache_seconds
+            ):
+                return self._instance_id
+            health = self._call_tool_object("health_check", {})
+            value = health.get("server_instance_id")
+            capabilities = health.get("capabilities")
+            if (health.get("status") != "ok" or health.get("scope_mode") != "instance"
+                    or not isinstance(capabilities, dict) or capabilities.get("single_scope_v1") is not True
+                    or not isinstance(value, str) or not value):
+                raise AgentMailError("ORRERY Mail is not in active instance scope")
+            self._instance_id = value
+            self._instance_at = time.monotonic()
+            return value
+
+    def forget_active_instance(self) -> None:
+        """Drop the cached success so the next check asks Mail again."""
+        with self._instance_lock:
+            self._instance_id = None
+            self._instance_at = None
 
     def _call_tool(
         self, tool_name: str, arguments: Mapping[str, Any]

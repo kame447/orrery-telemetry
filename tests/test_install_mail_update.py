@@ -1024,12 +1024,20 @@ def test_auto_that_cannot_switch_keeps_the_running_build_and_succeeds(tmp_path, 
     _candidate(stack.service_root, "fixture-broken", broken=broken)
     try:
         _, old_render = _first_install(stack)
-        run = stack.install("fixture-broken", extra={**AUTO, "AGENTSTACK_MAIL_UPDATE_START_GRACE": "4"})
+        # The rollback case must reach the switch: with the default 8 s outage
+        # budget a slow runner (candidate start over 6.5 s) is refused first with
+        # outage_over_budget (#220). The budget decision itself is covered by the
+        # deterministic gate tests. verify_failed never reaches the budget check.
+        budget = {"AGENTSTACK_MAIL_UPDATE_OUTAGE_BUDGET": "120"} if result == "rolled-back" else {}
+        run = stack.install("fixture-broken", extra={**AUTO, "AGENTSTACK_MAIL_UPDATE_START_GRACE": "4", **budget})
         assert run.returncode == 0, run.stdout + run.stderr
         assert "ORRERY Mail was not updated" in run.stderr
         assert "install.sh --update-mail" in run.stderr
-        assert _result_line(run.stdout)["result"] == result
-        assert _result_line(run.stdout)["reason"] == reason
+        # Show the installer's own refusal text so an intermittent failure names its cause.
+        shown = "\n".join(line for line in (run.stdout + run.stderr).splitlines()
+                          if line.startswith(("mail-result: ", "warning: ORRERY Mail was not")))
+        assert _result_line(run.stdout)["result"] == result, shown
+        assert _result_line(run.stdout)["reason"] == reason, shown
         assert _result_line(run.stdout)["running"] == "fixture-old"
         assert stack.runner() == str(old_render / "run-agentstack-mail.sh")
         _wait_health(stack.mail_url)

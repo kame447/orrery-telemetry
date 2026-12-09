@@ -37,6 +37,8 @@ def _no_real_claude_catalog(monkeypatch, tmp_path):
     monkeypatch.setattr(claude_models, "_bound_child_path", None)
     monkeypatch.setattr(server, "HOOKS_DIR", str(tmp_path / "no-installed-hooks"))
     monkeypatch.setattr(server.chrome_readiness, "personal_browser_reason", lambda *, wsl: ("", False))
+    monkeypatch.setattr(server.chrome_readiness, "personal_browser_status",
+                        lambda browser, *, wsl: {"state": "ready", "reason": "", "unavailable": False})
 
 
 @pytest.fixture
@@ -61,11 +63,11 @@ def _set_annotation_paths(monkeypatch, tmp_path):
 def test_group_only_annotation_is_persisted(monkeypatch, tmp_path):
     path, _legacy = _set_annotation_paths(monkeypatch, tmp_path)
 
-    result = server._write_annotation("WiseFaraday", "", "", "runtime-audit")
+    result = server._write_annotation("WiseFaraday", "", "runtime-audit")
 
     assert result["ok"] is True
     assert json.loads(path.read_text(encoding="utf-8"))["WiseFaraday"] == {
-        "role": "", "emoji": "", "group": "runtime-audit",
+        "role": "", "group": "runtime-audit",
     }
     assert server._annotations()["WiseFaraday"]["group"] == "runtime-audit"
 
@@ -78,7 +80,7 @@ def test_annotation_is_removed_only_when_all_fields_are_empty(monkeypatch, tmp_p
         encoding="utf-8",
     )
 
-    result = server._write_annotation("WiseFaraday", "", "", "")
+    result = server._write_annotation("WiseFaraday", "", "")
 
     assert result == {"ok": True, "removed": "WiseFaraday"}
     assert json.loads(path.read_text(encoding="utf-8")) == {}
@@ -88,23 +90,31 @@ def test_legacy_annotation_is_read_then_migrated_on_write(monkeypatch, tmp_path)
     path, legacy = _set_annotation_paths(monkeypatch, tmp_path)
     legacy.parent.mkdir(parents=True)
     legacy_data = {
-        "WiseFaraday": {"role": "auditor", "emoji": "", "group": "runtime"},
-        "ProOpus": {"role": "parent", "emoji": "", "group": "runtime"},
+        "WiseFaraday": {"role": "auditor", "emoji": "✳", "group": "runtime"},
+        "ProOpus": {"role": "parent", "group": "runtime"},
     }
     legacy.write_text(json.dumps(legacy_data), encoding="utf-8")
 
-    assert server._annotations() == legacy_data
+    assert server._annotations() == {
+        "WiseFaraday": {"role": "auditor", "group": "runtime"},
+        "ProOpus": {"role": "parent", "group": "runtime"},
+    }
 
     result = server._write_annotation(
-        "WiseFaraday", "runtime maintainer", "", "runtime"
+        "WiseFaraday", "runtime maintainer", "runtime"
     )
 
     assert result["ok"] is True
     migrated = json.loads(path.read_text(encoding="utf-8"))
-    assert migrated["WiseFaraday"]["role"] == "runtime maintainer"
+    assert migrated["WiseFaraday"] == {
+        "role": "runtime maintainer", "group": "runtime",
+    }
     assert migrated["ProOpus"] == legacy_data["ProOpus"]
     assert json.loads(legacy.read_text(encoding="utf-8")) == legacy_data
-    assert server._annotations() == migrated
+    assert server._annotations() == {
+        "WiseFaraday": {"role": "runtime maintainer", "group": "runtime"},
+        "ProOpus": {"role": "parent", "group": "runtime"},
+    }
 
 
 def test_new_annotation_path_wins_over_legacy(monkeypatch, tmp_path):
@@ -112,16 +122,16 @@ def test_new_annotation_path_wins_over_legacy(monkeypatch, tmp_path):
     path.parent.mkdir(parents=True)
     legacy.parent.mkdir(parents=True)
     path.write_text(
-        json.dumps({"WiseFaraday": {"role": "new", "emoji": "", "group": ""}}),
+        json.dumps({"WiseFaraday": {"role": "new", "group": ""}}),
         encoding="utf-8",
     )
     legacy.write_text(
-        json.dumps({"WiseFaraday": {"role": "old", "emoji": "", "group": ""}}),
+        json.dumps({"WiseFaraday": {"role": "old", "group": ""}}),
         encoding="utf-8",
     )
 
     assert server._annotations()["WiseFaraday"]["role"] == "new"
-    server._write_annotation("WiseFaraday", "updated", "", "")
+    server._write_annotation("WiseFaraday", "updated", "")
     assert json.loads(path.read_text(encoding="utf-8"))["WiseFaraday"]["role"] == "updated"
 
 
@@ -132,7 +142,7 @@ def test_annotation_null_case_creates_runtime_store(monkeypatch, tmp_path):
     assert not path.exists()
     assert not legacy.exists()
 
-    result = server._write_annotation("WiseFaraday", "maintainer", "", "")
+    result = server._write_annotation("WiseFaraday", "maintainer", "")
 
     assert result["ok"] is True
     assert json.loads(path.read_text(encoding="utf-8"))["WiseFaraday"]["role"] == "maintainer"
@@ -539,9 +549,10 @@ def test_codex_spawn_passes_model_effort_and_readback_name(monkeypatch, tmp_path
     else:
         assert "model_note" not in result
     assert environments[0]["AGENTSTACK_PYTHON"] == server.sys.executable
-    assert result["requested_name"] == "Sunny-Curie"
+    # Separator-only normalization is the same identity, not a substitution.
+    assert result["requested_name"] == "SunnyCurie"
     assert result["child_name"] == "SunnyCurie"
-    assert result["name_substituted"] is True
+    assert result["name_substituted"] is False
     # The request stays in stock-safe hyphen spelling; only the registration
     # response's actual name is used by the launcher/token path below.
     assert calls[0][1]["name"] == "Sunny-Curie"
@@ -1356,18 +1367,15 @@ def test_killed_cleanup_keeps_handoff_when_owner_path_is_not_ours_to_replace(mon
     handoff, = token_dir.glob("*.token")
     assert handoff.read_text() == _OWNER_TOKEN
     assert result["recovery_credential"] == str(handoff)
-    expected_files = {handoff}
-    # Managed Antigravity on macOS needs the matching registration receipt.
-    if sys.platform == "darwin":
-        binding = handoff.with_name(handoff.name + ".binding.json")
-        assert json.loads(binding.read_text(encoding="utf-8")) == {
-            "agent_id": 73,
-            "agent_name": "QuietCurie",
-            "project_key": "/project",
-            "program": "antigravity",
-        }
-        expected_files.add(binding)
-    assert set(token_dir.iterdir()) == expected_files
+    # This spec enables managed Antigravity, which needs the matching receipt.
+    binding = handoff.with_name(handoff.name + ".binding.json")
+    assert json.loads(binding.read_text(encoding="utf-8")) == {
+        "agent_id": 73,
+        "agent_name": "QuietCurie",
+        "project_key": "/project",
+        "program": "antigravity",
+    }
+    assert set(token_dir.iterdir()) == {handoff, binding}
     assert result["cleanup_child_agent_can_recover"] is False
     assert f"unconsumed one-shot handoff kept at {handoff}" in result["error"]
     assert "cannot retire this child" in result["error"]
@@ -1683,6 +1691,7 @@ let spmBusy=false,spmReady=true,spmSelectedName='',spmDraftDir='',spmDraftRestor
 let spmProviders=[],reply,notice,watch;
 const SPM=()=>({classList:{add(){},remove(){}},value:'fixture task'});
 const buildSpawnPayload=()=>({task:'fixture task',dir:'/fixture',provider:'fixture',model:'fixture'});
+const spawnBrowserBlocked=()=>false, dashboardDemo=false;
 const spawnProviderRequirementsMissing=()=>null, saveSpawnTaskDraft=()=>true;
 const setSpawnStat=()=>{}, updateSpawnButton=()=>{}, closeSpawnModal=()=>{}, clearSpawnTaskDraft=()=>{};
 const spawnWatchLimitMs=()=>140000;
@@ -1717,6 +1726,7 @@ globalThis.setTimeout=()=>0;
 
 
 def test_invalid_override_remains_a_visible_provider_in_the_api(monkeypatch, isolated_codex_catalog):
+    monkeypatch.setattr(server, "_spawn_browser_catalog", lambda: {})
     monkeypatch.setenv("AGENTSTACK_CLAUDE_MODELS", "invalid")
     monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": "Sunny\n\036Curie\n"})())
     monkeypatch.setattr(server, "_spawn_scientist_statuses", lambda *a: {})
@@ -1786,6 +1796,7 @@ def test_api_omission_and_sol_use_the_same_cli_default(monkeypatch, version, exp
 
 
 def _stale_new_opus_catalog(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "_spawn_browser_catalog", lambda: {})
     profile = tmp_path / "stale-claude"
     path = profile / "cache/model-catalog/cache.json"
     path.parent.mkdir(parents=True)
@@ -1869,6 +1880,7 @@ def test_ui_api_and_launcher_check_the_same_child_claude(monkeypatch, tmp_path):
     names = server.subprocess.run
     monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": "Sunny\n\036Curie\n"})())
     monkeypatch.setattr(server, "_spawn_scientist_statuses", lambda *a: {})
+    monkeypatch.setattr(server, "_spawn_browser_catalog", lambda: {})
     claude = next(p for p in server.spawn_names_payload()["providers"] if p["id"] == "claude")
     assert claude["default_model"] == cli_default
     monkeypatch.setattr(server.subprocess, "run", names)

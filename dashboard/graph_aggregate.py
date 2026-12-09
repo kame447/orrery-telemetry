@@ -216,7 +216,7 @@ def remove(con):
         raise
 
 
-def read_projection(con, project_id, *, compact=False, lineage_only=False):
+def read_projection(con, project_id, *, compact=False, lineage_only=False, agent_filter=None):
     """Return (latest, invalid_count, edges) or None for the original SQL.
 
     Schema, validity marker and summary rows must be seen in one SQLite
@@ -239,10 +239,12 @@ def read_projection(con, project_id, *, compact=False, lineage_only=False):
         if not lineage_only:
             projection = "DISTINCT sa.name,ra.name" if compact else "sa.name,ra.name,SUM(p.cnt),MAX(p.last_ts),p.kind"
             group = "" if compact else "GROUP BY sa.name,ra.name,p.kind"
+            # Peer-mail shadow rows are not local graph members (same predicate as the SQL path).
+            local = f"AND {agent_filter('sa')} AND {agent_filter('ra')}" if agent_filter else ""
             for r in con.execute(f"""SELECT {projection}
                 FROM {PAIRS} p JOIN agents sa ON sa.id=p.s AND sa.project_id=?
                 JOIN agents ra ON ra.id=p.r AND ra.project_id=?
-                WHERE p.project_id=? {group}""", (project_id, project_id, project_id)):
+                WHERE p.project_id=? {local} {group}""", (project_id, project_id, project_id)):
                 edge = {"source": r[0], "target": r[1]}
                 if not compact:
                     edge.update(count=r[2], last_ts=r[3], kind=r[4])

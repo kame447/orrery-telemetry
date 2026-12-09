@@ -2,6 +2,12 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
+import threading
+from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -50,6 +56,144 @@ def test_dynamic_admission_uses_the_declared_list(tmp_path, monkeypatch):
     assert server.dynamic_effort_error('maya', 'm1', '', 'other')['ok'] is False
 
 
+@pytest.fixture
+def dynamic_spawn_http(tmp_path, monkeypatch):
+    if sys.platform not in ('darwin', 'linux'):
+        pytest.skip('native launch requires macOS or Linux')
+    path = manifest(tmp_path, credential_ref={'fixture': True}, efforts=['low', 'high', 'turbo'])
+    document = json.loads(path.read_text())
+    document['backends']['fixture-local'] = document['backends'].pop('maya')
+    config = tmp_path / 'runtime.json'
+    receipt = tmp_path / 'receipt.json'
+    config.write_text(json.dumps({'generation_receipt': str(receipt)}))
+    receipt.write_text(json.dumps({'available': True}))
+    document['harnesses'] = {
+        harness: {'python': sys.executable, 'config_file': str(config)}
+        for harness in ('dsh', 'hermes')}
+    path.write_text(json.dumps(document))
+    generator = tmp_path / 'validate.py'
+    generator.write_text(
+        "def validate_input(document):\n"
+        "    if document.get('effort') == 'turbo':\n"
+        "        raise ValueError('invalid_effort')\n")
+    launcher = managed_catalog.thin_launcher()
+    monkeypatch.setattr(launcher, 'config_generator', lambda *_: generator)
+    monkeypatch.setattr(launcher, 'static_check', lambda receipt, *_, **__: receipt)
+    monkeypatch.setenv('AGENTSTACK_MANAGED_SPAWN_CONFIG', str(path))
+    monkeypatch.setattr(server, 'FRESH_MODE', False)
+    monkeypatch.setattr(server, 'GLOBAL_MODE', False)
+    monkeypatch.setattr(server, '_project_key', lambda: '/fixture/project')
+    monkeypatch.setattr(server, 'SPAWN_SCRIPT', str(Path(__file__).resolve().parents[1] / 'hooks/spawn_child.sh'))
+
+    http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+    worker = threading.Thread(target=http.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
+    worker.start()
+
+    def post(payload):
+        request = Request(f'http://127.0.0.1:{http.server_port}/api/spawn',
+                          data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
+        try:
+            response = urlopen(request, timeout=5)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.code, json.load(response)
+
+    endpoint = document['backends']['fixture-local']['urls'][0]
+    payload = dict(standalone=True, task='Fixture task', dir=str(tmp_path), dry_run=True,
+                   provider='fixture-local', harness='dsh', model='m1', url_index=0,
+                   url_key=launcher.native_server_models.url_key(endpoint))
+    try:
+        yield post, payload, path
+    finally:
+        http.shutdown()
+        http.server_close()
+        worker.join()
+
+
+@pytest.mark.parametrize('changes,error_code', [
+    ({'effort': 'high'}, None),
+    ({'model': 'm2', 'harness': 'hermes', 'effort': 'medium'}, None),
+    ({}, None),
+    ({'effort': 'max'}, 'effort_not_declared'),
+    ({'effort': 'high', 'url_key': '0' * 64}, 'spawn_pair_unavailable'),
+    ({'effort': 'high', 'harness': 'codex-cli'}, 'unsupported_harness'),
+])
+def test_dynamic_local_spawn_effort_http(dynamic_spawn_http, changes, error_code):
+    post, payload, _ = dynamic_spawn_http
+    payload = {**payload, **changes}
+
+    status, result = post(payload)
+
+    if error_code:
+        assert status == 400 and result['ok'] is False
+        assert result['error_code'] == error_code
+    else:
+        assert status == 200 and result['ok'] is True, result
+        assert result['effort'] == payload.get('effort', '')
+        args = result['argv']
+        assert args[args.index('--url-index'):args.index('--model')] == [
+            '--url-index', '0', '--url-key', payload['url_key']]
+        if 'effort' in payload:
+            assert args[args.index('--effort') + 1] == payload['effort']
+        else:
+            assert '--effort' not in args
+
+
+def test_dynamic_spawn_accepts_single_pass_catalog(dynamic_spawn_http, monkeypatch):
+    post, payload, _ = dynamic_spawn_http
+    rows = iter(server._spawn_catalog_providers())
+    monkeypatch.setattr(server, '_spawn_catalog_providers', lambda: rows)
+
+    status, result = post(dict(payload, effort='high'))
+
+    assert status == 200 and result['effort'] == 'high', result
+
+
+def test_dynamic_spawn_rejects_effort_disallowed_by_harness(dynamic_spawn_http):
+    post, payload, _ = dynamic_spawn_http
+
+    status, result = post(dict(payload, effort='turbo'))
+
+    assert status == 400 and result['ok'] is False
+    assert result['error'] == 'effort not supported for model and harness'
+
+
+def test_dynamic_spawn_rejects_unavailable_harness(dynamic_spawn_http):
+    post, payload, path = dynamic_spawn_http
+    document = json.loads(path.read_text())
+    del document['harnesses']['dsh']
+    path.write_text(json.dumps(document))
+
+    status, result = post(dict(payload, effort='high'))
+
+    assert status == 400 and result['ok'] is False
+    assert result['error_code'] == 'spawn_pair_unavailable'
+
+
+def test_dynamic_go_spawn_passes_declared_effort_http(dynamic_spawn_http, tmp_path):
+    post, payload, path = dynamic_spawn_http
+    workspace = (tmp_path / 'workspace').resolve()
+    subprocess.run(['git', 'init', '--quiet', str(workspace)], check=True)
+    document = json.loads(path.read_text())
+    document['backends']['opencode-go'] = {
+        'kind': 'deepseek', 'model_source': 'opencode-go', 'credential_ref': {'fixture': True},
+        'efforts': ['high'], 'allowed_workspaces': [str(workspace)],
+        'workspace_git_pins': {str(workspace): managed_catalog.CONNECTIONS['git_workspace_pin'](workspace)},
+    }
+    path.write_text(json.dumps(document))
+    del payload['url_index'], payload['url_key']
+
+    status, result = post(dict(payload, provider='opencode-go', dir=str(workspace), effort='high'))
+
+    assert status == 200 and result['ok'] is True, result
+    args = result['argv']
+    assert args[args.index('--effort') + 1] == 'high'
+    assert '--url-index' not in args
+    with pytest.raises(ValueError, match='^invalid_effort$'):
+        managed_catalog.thin_launcher().selection(path, 'dsh', 'opencode-go', payload['model'], effort='low')
+
+
 def test_connection_view_and_save_patch_only_the_effort_keys(tmp_path, monkeypatch):
     path = manifest(tmp_path, credential_ref={'store': 'keychain', 'service': 'x', 'account': 'y'})
     original = json.loads(path.read_text())
@@ -87,17 +231,18 @@ def test_apply_effort_change_writes_the_next_request_file(tmp_path, monkeypatch)
     monkeypatch.setenv('AGENTSTACK_MANAGED_SPAWN_CONFIG', str(path))
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(tmp_path))
     child = tmp_path / 'child-agents'
+    child.mkdir(mode=0o700)
     state_dir = child / 'Worker.harness' / ('a' * 32)
     state_dir.mkdir(parents=True)
     (child / 'Worker.harness').mkdir(exist_ok=True)
     state = {'agent_name': 'Worker', 'program': 'dsh', 'launch_origin': 'child',
              'harness_state_dir': str(state_dir), 'project_key': 'p', 'agent_id': 1}
     (child / 'Worker.json').write_text(json.dumps(state))
+    os.chmod(child / 'Worker.json', 0o600)
     (state_dir / 'input.json').write_text(json.dumps({'backend_id': 'maya', 'model': 'm1'}))
     os.chmod(state_dir / 'input.json', 0o600)
     (state_dir / 'effort-capability.json').write_text(json.dumps({'version': 1}))
     os.chmod(state_dir / 'effort-capability.json', 0o600)
-    monkeypatch.setattr(server, '_card_private_mapping', lambda p: state if Path(p).name == 'Worker.json' else {})
     monkeypatch.setattr(server, '_has_session', lambda name: True)
     row = {'name': 'Worker', 'program': 'dsh', 'running': True}
     pane = {'session_id': '$4', 'server_pid': '52', 'created': 1200, 'pane_pid': 82}
@@ -113,7 +258,7 @@ def test_apply_effort_change_writes_the_next_request_file(tmp_path, monkeypatch)
     proof = server._action_launch_revision(fields, births)
 
     result = server.apply_effort_change('Worker', 'high', proof)
-    assert result['ok'] and result['pending'] is True
+    assert result['ok'] and result['pending'] is True, result
     after_write = (state_dir / 'effort.json').read_bytes()
     assert json.loads(after_write)['value'] == 'high'
     assert server.apply_effort_change('Worker', 'max', proof)['error_code'] == 'effort_not_declared'
@@ -166,6 +311,8 @@ def test_evidence_requires_a_fresh_record_and_ignores_broken_shapes(tmp_path, mo
     (tmp_path / 'effort-applied.json').write_text(json.dumps(
         {'value': 'max', 'at': server.time.time(), 'revision': 3}))
     os.chmod(tmp_path / 'effort-applied.json', 0o600)
+    assert server._effort_evidence(state)['kind'] == 'applied'
+    monkeypatch.setattr(server.time, 'time', lambda: pending['at'] + 600)
     assert server._effort_evidence(state)['kind'] == 'applied'
 
 

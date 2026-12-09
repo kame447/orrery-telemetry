@@ -1,6 +1,7 @@
 """Native instructions share coordination rules without borrowing an identity."""
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -24,7 +25,7 @@ def test_native_task_rules_are_short_and_omit_orrery_child_creation_procedures()
     # A compact launch document, without changing native helper capabilities.
     assert len(output.split()) < 1000
     assert not any(command in output for command in (
-        b'agentstack-preregister-child', b'spawn_child.sh', b'### Raw/direct connection and recovery',
+        b'agentstack-preregister-child', b'spawn_child.sh', b'### 3. Raw/direct connection after shell registration',
         b'## Deterministic daemon development'))
     for rule in (b'private scratch', b'outside the project', b'ttl_seconds', b'600',
                  b'reserve_files', b'renew_reservations', b'release_reservations',
@@ -44,6 +45,36 @@ def test_native_rendered_reservation_guidance_matches_managed_guard():
     assert b'project-relative paths' not in reservations
 
 
+@pytest.mark.parametrize('program', ['dsh', 'hermes'])
+@pytest.mark.parametrize('instance', [False, True], ids=['project', 'instance'])
+def test_native_harnesses_render_auto_release_guidance(tmp_path, monkeypatch, program, instance):
+    from hooks import harness_child
+
+    install = tmp_path / 'install'
+    for relative in ('bin/lib/instruction_blocks.py', 'bin/lib/harness_instructions.md',
+                     'bin/lib/instance_scope.py', 'codex/AGENTS.md'):
+        target = install / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / relative).read_bytes())
+    if instance:
+        descriptor = install / 'connections/local.json'
+        descriptor.parent.mkdir()
+        descriptor.write_text('{"scope_mode":"instance","canonical_project_key":"/fixture/project",'
+                              '"expected_server_instance_id":"fixture"}', encoding='utf-8')
+    monkeypatch.setattr(harness_child, 'ROOT', install)
+
+    output = harness_child.write_instructions(
+        tmp_path, '/fixture/project', tools={'base':'default', 'tools':{}}, program=program).read_bytes()
+    reservations = output.split(b'## File reservations', 1)[1].split(b'## Messaging Other Agents', 1)[0]
+    assert (b'agentstack-protected-roots' in reservations) == instance
+    guidance = b' '.join(reservations.split())
+    assert b"automatically releases a file's reservation" in guidance
+    assert b'about 90 seconds after the last successful `Write` or `Edit` regardless of TTL' in guidance
+    assert b'reserve the file again before editing it after a pause' in guidance
+    assert (b'releases the entire legacy glob reservation covering that file' in guidance) == (not instance)
+    assert len(output.split()) < 1000
+
+
 def test_neutral_identity_and_all_shared_sections_are_kept_byte_for_byte():
     output = render()
     assert not any(word in output.lower() for word in (b'codex', b'claude-code', b'claude code'))
@@ -61,6 +92,8 @@ def test_neutral_identity_and_all_shared_sections_are_kept_byte_for_byte():
     for heading in (b'## Coordination (ORRERY Mail)', b'## File reservations', b'## Waiting For Replies',
                     b'## Reading Notifications', b'## Canonical coordination paths are fail-closed'):
         assert heading in output
+    assert b'`FetchInboxMessage` reads the Remote Control `session-inbox`' in output
+    assert b'Call the ORRERY Mail fetch_inbox tool to read the rest.' in output
     assert renderer.parse(output)[2] == 'harness'
 
 
@@ -107,11 +140,11 @@ def test_managed_blocks_omit_identity_diagnostics(provider, name):
     assert all(message.encode() not in output for message in renderer.MESSAGES.values())
 
 
-@pytest.mark.parametrize('provider,name,digest', [
-    ('claude', 'CLAUDE.md', 'a1cf765deaa588be21d28bd6b18f9a1f4de47ec8bd31fd7fb2f80c02872a9ba4'),
-    ('codex', 'AGENTS.md', 'd05a4f9709e1e0a386ff727537c7e854b5c4050b4bcc3bb2488e1f44387ea661'),
+@pytest.mark.parametrize('provider,digest', [
+    ('claude', 'cc20a3f62868e27e031f1214f1d4fbba900a8009302ce62c8229a8735d889d35'),
+    ('codex', 'c6eaf2267db1e23adfb0187c108c3c637f7c1d15f36e8a90030c21e002127594'),
 ])
-def test_program_output_matches_scope_adjusted_baseline(provider, name, digest):
+def test_archived_program_output_matches_scope_adjusted_baseline(provider, digest):
     # Reviewed against af1e33d0: each provider template adds exactly four lines
     # requiring physical absolute paths in managed workspace-v1 sessions,
     # the same paths for renew/release, unchanged legacy paths/globs, and no
@@ -119,8 +152,33 @@ def test_program_output_matches_scope_adjusted_baseline(provider, name, digest):
     # (show_files before the final message). #607 adds the shared tool-refusal
     # rule, and #611 tells agents to end their turn after a completion report
     # or a blocking question. #393 keeps both identity diagnostics in hooks.
-    output = renderer.render(provider, (ROOT / provider / name).read_bytes(), '/fixture/install', '/fixture/project')
+    # #791 makes raw token reads conditional on the provided tool schema.
+    catalog = json.loads((ROOT / 'bin/lib/instruction_templates.json').read_bytes())
+    entry = next(item for item in catalog if item['provider'] == provider and 'base_template_id' in item)
+    project, _ = renderer._archived_coordination_templates(catalog, entry)
+    output = renderer.render(provider, project['template'].encode(), '/fixture/install', '/fixture/project')
     assert hashlib.sha256(output).hexdigest() == digest
+
+
+def test_shared_skills_section_names_every_harness_and_keeps_codex_syntax_local():
+    text = (ROOT / 'codex/AGENTS.md').read_text(encoding='utf-8')
+    assert 'child Claude/Codex agent' not in text
+    assert 'child agent on any supported harness' in text
+    shared, codex_only = text.split('## Skills', 1)[1].split('### Codex', 1)
+    assert '$delegate' not in shared and '$log' not in shared
+    assert '$delegate' in codex_only and '$log' in codex_only
+
+
+@pytest.mark.parametrize('provider,name', [('claude', 'CLAUDE.md'), ('codex', 'AGENTS.md')])
+def test_raw_registration_guidance_requires_the_provided_token_argument(provider, name):
+    template = (ROOT / provider / name).read_bytes()
+    output = renderer.render(provider, template, '/fixture/install', '/fixture/project')
+    route = output.split(b'### 3. Raw/direct', 1)[1].split(b'### 4. Recovering', 1)[0]
+    assert b'raw `fetch_inbox` or `whois`' in route
+    assert b'legacy ORRERY Mail tools do not accept `registration_token`' in route
+    assert b'call the tool without it and leave the\ntoken file unread' in route
+    assert b'Only if the provided raw tool schema accepts `registration_token`, read\n' in route
+    assert b'/agent_token_<name>` once\nand pass its value as `registration_token` on the first such call' in route
 
 
 def test_installed_layout_can_render_without_the_source_checkout(tmp_path):

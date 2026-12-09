@@ -12,6 +12,7 @@ import shlex
 import signal
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -433,6 +434,7 @@ def _codex_entrypoint_layout(tmp_path: Path, layout: str) -> dict[str, Path]:
         for relative in (
             "bin/agentstack-preregister-child",
             "hooks/spawn_child.sh",
+            "hooks/ego_launch_environment.sh",
             "hooks/codex-bin.sh",
             "dashboard/codex_models.py",
             "hooks/child_resume.py",
@@ -1256,6 +1258,254 @@ def test_unclaimed_resume_keeps_the_exact_previous_receipt_authoritative(
     assert state["history_binding"] == "bound"
     assert state["history_session_id"] == SESSION_ID
     assert state["transcript_path"] == str(binding_env["transcript"])
+
+
+def test_context_follows_verified_codex_launch_compact_and_same_name_new_session(binding_env, tmp_path, monkeypatch):
+    codex_home = tmp_path / "fixture-codex-home"
+    codex_home.mkdir()
+    settings = codex_home / "config.toml"
+    settings.write_text('model = "fixture-model"\n[history]\npersistence = "save-all"\n')
+    original_settings = settings.read_bytes()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    transcript = binding_env["transcript"]
+
+    def add_count(path, observed_at, tokens):
+        with path.open("a") as stream:
+            stream.write(json.dumps({
+                "type": "event_msg", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(observed_at)),
+                "payload": {"type": "token_count", "info": {"model_context_window": 100000,
+                    "last_token_usage": {"total_tokens": tokens}, "total_token_usage": {"total_tokens": 999999}}},
+            }) + "\n")
+
+    def shown(launch_id):
+        health = server._codex_history_binding(AGENT, now=400)
+        row = {"name": AGENT, "running": True, "program": "codex", "ctx_used": 12, **health}
+        marker = "AGENTSTACK_CODEX_LAUNCH_ID"
+        session = {"created": 100, "codex_launch_id": launch_id,
+                   "_display_environment": {marker: f"{marker}={launch_id}"}}
+        registration = binding_env["registration"]
+        provenance = (server._card_codex_provenance(row, session, registration)
+                      if health["history_binding"] == "bound" else {})
+        return {**row, **server._session_context_fields(row, session, registration, provenance)}["ctx_used"]
+
+    startup, startup_id = _prepare_standalone(binding_env, now=100)
+    assert _record(binding_env, startup, startup_id) == "bound"
+    add_count(transcript, 101, 56000)
+    assert shown(startup_id) == 50
+
+    resume, resume_id = _prepare_standalone(binding_env, launch_kind="resume", now=200)
+    assert shown(resume_id) == 12
+    receipt = json.loads(resume.read_bytes())
+    for invalid in (None, "200", time.time() + 60):
+        resume.write_text(json.dumps({**receipt, "expected_at": invalid}))
+        assert shown(resume_id) == 12
+    resume.write_text(json.dumps(receipt))
+    assert _record(binding_env, resume, resume_id, source="resume") == "bound"
+    add_count(transcript, 201, 12000)
+    assert shown(resume_id) == 0
+    with transcript.open("a") as stream:
+        stream.write('{"type":"compacted","payload":{}}\n')
+    assert shown(resume_id) == 12
+
+    same_name, another_launch = _prepare_standalone(binding_env, now=300)
+    other_id = "01d13f58-8e1a-7777-a3d8-e2ba243cdb50"
+    other = transcript.with_name("rollout-new.jsonl")
+    _rollout(other, other_id)
+    assert shown(another_launch) == 12
+    assert _record({**binding_env, "transcript": other}, same_name, another_launch, session_id=other_id) == "bound"
+    assert shown(another_launch) == 12
+    add_count(other, 301, 34000)
+    assert shown(another_launch) == 25
+    assert shown(resume_id) == 12
+    assert settings.read_bytes() == original_settings
+    assert _prepare(binding_env, now=400, history_mode="disabled")
+    assert shown(another_launch) == 12
+
+
+@pytest.mark.parametrize(("collision", "evidence"), [
+    (False, "valid"), (True, "valid"), (True, "wrong-marker"),
+    (True, "global-only"), (True, "wrong-receipt"), (True, "missing-marker"),
+    (True, "public-receipt"), (True, "symlink-receipt"), (True, "index-unavailable"),
+    (False, "public-receipt"), (False, "index-symlink"), (True, "index-symlink"),
+    (True, "runtime-symlink"), (False, "writable-index"), (False, "writable-runtime"),
+    (True, "invalid-last-reason"),
+])
+def test_roster_context_with_same_name_in_another_project(binding_env, monkeypatch, collision, evidence):
+    """A verified live child is not ambiguous merely because an old project used its name."""
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", None)
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(binding_env["runtime"]))
+    monkeypatch.setattr(server, "_project_key", lambda: str(binding_env["project"]))
+    with sqlite3.connect(server.DB_PATH) as con:
+        for column in ("model", "task_description", "retired_at"):
+            con.execute(f"ALTER TABLE agents ADD COLUMN {column} TEXT")
+        con.execute("UPDATE agents SET model='fixture-model', task_description='fixture'")
+        if collision:
+            con.execute("INSERT INTO projects VALUES (2, 'other-project')")
+            con.execute(
+                "INSERT INTO agents (id,project_id,name,program,last_active_ts,model,retired_at) "
+                "VALUES (74,2,?,'codex','2026-09-16 08:00:00','fixture-model','2026-09-16 08:01:00')",
+                (AGENT,),
+            )
+    launch, marker = _prepare_child(binding_env, now=100)
+    assert _record(binding_env, launch, marker) == "bound"
+    with binding_env["transcript"].open("a") as stream:
+        stream.write(json.dumps({
+            "type": "event_msg", "timestamp": "1970-01-01T00:01:41Z",
+            "payload": {"type": "token_count", "info": {"model_context_window": 100000,
+                "last_token_usage": {"total_tokens": 56000}}},
+        }) + "\n")
+    receipt = binding_env["runtime"] / "session_index" / f"{AGENT_ID}.json"
+    if evidence == "wrong-receipt":
+        receipt.write_text(json.dumps({**json.loads(receipt.read_text()), "project_key": "other-project"}))
+    elif evidence in {"public-receipt", "invalid-last-reason"}:
+        receipt.chmod(0o644)
+        if evidence == "invalid-last-reason":
+            launch.write_text(json.dumps({**json.loads(launch.read_text()), "last_reason": []}))
+    elif evidence == "symlink-receipt":
+        target = receipt.rename(receipt.with_name("receipt-target.json"))
+        receipt.symlink_to(target)
+    elif evidence in {"index-symlink", "runtime-symlink"}:
+        directory = receipt.parent if evidence == "index-symlink" else binding_env["runtime"]
+        target = directory.rename(directory.with_name("receipt-store"))
+        directory.symlink_to(target, target_is_directory=True)
+    elif evidence in {"writable-index", "writable-runtime"}:
+        directory = receipt.parent if evidence == "writable-index" else binding_env["runtime"]
+        directory.chmod(0o775)
+    pane_marker = {"wrong-marker": "f" * 32, "missing-marker": ""}.get(evidence, marker)
+    key = "AGENTSTACK_CODEX_LAUNCH_ID"
+    session = {"created": 100, "title": "", "cmd": "codex", "attached": False,
+               "activity": 101, "codex_launch_id": pane_marker}
+    local = "" if evidence == "global-only" else f"{key}={pane_marker}"
+    session["_display_environment"] = {key: local}
+    monkeypatch.setattr(server, "_display_tmux_state", lambda: {AGENT: session})
+    monkeypatch.setattr(server, "tmux_state", lambda: {AGENT: session})
+    monkeypatch.setattr(server, "_roster_tmux_observations",
+                        lambda *_: ({}, {AGENT: {key: local}}))
+    monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
+    monkeypatch.setattr(server, "_tmux_row_state", lambda *_: ("codex", "agent", True, None))
+    monkeypatch.setattr(server, "_roster_runtime", lambda *_: {"ctx_used": None})
+    monkeypatch.setattr(server, "_card_process_permissions", lambda *_: {})
+    monkeypatch.setattr(server, "_permission_resident_reason", lambda *_, **__: "")
+    monkeypatch.setattr(server, "_permission_browser_catalog", lambda: ({}, {}, {}))
+    monkeypatch.setattr(server, "_resume_capability_for_row", lambda *_, **__: "not_required")
+    monkeypatch.setattr(server, "_unregistered_legacy_children", lambda *_a, **_k: [])
+    monkeypatch.setattr(server, "_provider_stall_view", lambda *_: None)
+    monkeypatch.setattr(server, "agentmail_state", lambda **_: ({
+        AGENT: {"program": "codex", "model": "fixture-model", "last_active": 101}}, {}))
+    for helper in ("_codex_app_runtimes", "_deliverables_index", "_annotations",
+                   "_name_substitutions", "_persistent_profiles"):
+        monkeypatch.setattr(server, helper, dict)
+
+    decode_reads = []
+    decode_for = server._decode_for
+
+    def track_decode(kind, path, session_id):
+        decode_reads.append((kind, path, session_id))
+        return decode_for(kind, path, session_id)
+
+    monkeypatch.setattr(server, "_decode_for", track_decode)
+    row, = server.build_agents()
+    invalid_receipt = evidence in {
+        "wrong-receipt", "public-receipt", "symlink-receipt", "index-symlink",
+        "runtime-symlink", "writable-index", "writable-runtime", "invalid-last-reason",
+    }
+    if evidence in {"valid", "index-unavailable"}:
+        assert decode_reads == [("codex", str(binding_env["transcript"]), SESSION_ID)]
+        assert row["project_key"] == str(binding_env["project"])
+        assert row["ctx_used"] == 50
+        assert row["ctx_window_tokens"] == 100000
+    else:
+        assert row["project_key"] == (None if collision else str(binding_env["project"]))
+        assert row["ctx_used"] is None
+        assert not decode_reads
+    assert row["history_binding"] == ("unconfirmed" if invalid_receipt else "bound")
+    light_row = server.history_binding_row(AGENT)
+    assert light_row is not None
+    for field in ("history_binding", "history_binding_reason_code", "transcript_path", "history_session_id"):
+        assert light_row[field] == row.get(field)
+    if invalid_receipt:
+        assert light_row["transcript_path"] is None
+        assert light_row["history_session_id"] is None
+    if evidence == "invalid-last-reason":
+        assert light_row["history_binding_reason_code"] == "hook_not_observed"
+
+    # NETWORK must apply the same launch admission for a colliding name.
+    node = {"name": AGENT, "program": "codex", "last_active": 101}
+    monkeypatch.setattr(server, "_raw_graph", lambda: {"nodes": [node]})
+    monkeypatch.setattr(server, "_graph_keep", lambda *_: ({AGENT}, 101, {AGENT: session}, {}, None))
+    monkeypatch.setattr(server, "_agent_process_alive", lambda *_: True)
+    pane_context = 12 if evidence == "index-unavailable" else None
+    monkeypatch.setattr(server, "_agent_runtime", lambda *_: {"ctx_used": pane_context})
+    if evidence == "index-unavailable":
+        # A scoped fallback lookup still succeeds without the collision index.
+        monkeypatch.setattr(server, "_batched_registrations", lambda: None)
+        assert server._resume_registration(AGENT, {"codex"})["agent_id"] == AGENT_ID
+    graph_row, = server.graph_payload(7, False)["nodes"]
+    assert graph_row["ctx_used"] == (pane_context if evidence == "index-unavailable" else row["ctx_used"])
+    if evidence == "valid":
+        assert graph_row["ctx_window"] == row["ctx_window"]
+
+
+@pytest.mark.parametrize(("entry", "link", "case"), [
+    ("tmp", "private/tmp", "standard"),
+    ("var", "/private/var", "standard"),
+    ("etc", "private/etc", "standard"),
+    ("tmp", "private/tmp", "foreign-owner"),
+    ("tmp", "private/var", "unexpected-target"),
+    ("shortcut", "private/tmp", "unknown-entry"),
+    ("tmp", "private/tmp", "non-darwin"),
+    ("tmp", "private/tmp", "index-symlink"),
+    ("var", "private/var", "receipt-symlink"),
+])
+def test_darwin_codex_receipt_root_alias(binding_env, tmp_path, monkeypatch, entry, link, case):
+    launch, marker = _prepare_child(binding_env, now=100)
+    assert _record(binding_env, launch, marker) == "bound"
+
+    filesystem = tmp_path / "filesystem"
+    canonical_entry = "tmp" if case == "unknown-entry" else entry
+    index = filesystem / "private" / canonical_entry / "runtime" / "session_index"
+    index.parent.mkdir(parents=True)
+    (binding_env["runtime"] / "session_index").rename(index)
+    if case == "index-symlink":
+        target = index.rename(index.with_name("actual_index"))
+        index.symlink_to(target.name, target_is_directory=True)
+    elif case == "receipt-symlink":
+        receipt = index / f"{AGENT_ID}.json"
+        target = receipt.rename(index / "actual_receipt.json")
+        receipt.symlink_to(target.name)
+    (filesystem / entry).symlink_to(link, target_is_directory=True)
+
+    # Substitute the filesystem root and the simulated OS entry's owner only.
+    # The directory walk, readlink and symlink refusal use real descriptors.
+    filesystem_info = filesystem.stat()
+    open_path = os.open
+    lstat_path = os.lstat
+
+    def open_fixture_root(path, flags, *args, **kwargs):
+        return open_path(filesystem if path == "/" else path, flags, *args, **kwargs)
+
+    def lstat_system_entry(path, *, dir_fd=None):
+        info = lstat_path(path, dir_fd=dir_fd)
+        if path == entry and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), filesystem_info):
+            fields = list(info)
+            fields[stat.ST_UID] = 1 if case == "foreign-owner" else 0
+            return os.stat_result(fields)
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server.sys, "platform", "linux" if case == "non-darwin" else "darwin")
+        patch.setattr(server.os, "open", open_fixture_root)
+        patch.setattr(server.os, "lstat", lstat_system_entry)
+        patch.setattr(server, "SESSION_INDEX_DIR", f"/{entry}/runtime/session_index")
+        binding = server._codex_history_binding(AGENT, now=200)
+        if case == "standard":
+            assert binding["history_binding"] == "bound"
+            assert binding["transcript_path"] == str(binding_env["transcript"])
+            provenance, reason = server._codex_resume_provenance(AGENT, transcript_path=binding["transcript_path"])
+            assert reason is None and provenance["launch_origin"] == "child"
+        else:
+            assert binding["history_binding"] == "unconfirmed"
+            assert "transcript_path" not in binding
 
 
 def test_startup_expectation_invalidates_an_unclaimed_resume_fallback(

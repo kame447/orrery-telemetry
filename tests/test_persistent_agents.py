@@ -2392,8 +2392,8 @@ tmux() {
         list-sessions) echo PersistentBot ;;
         capture-pane) echo Claude ;;
         display-message)
-            [[ "$*" == 'display-message -p -t =PersistentBot: #{pane_id}' ]] || return 98
-            printf '%%1\n'
+            [[ "$*" == 'display-message -p -t =PersistentBot: #{pid}|#{session_id}|#{session_name}|#{session_created}|#{pane_id}|#{pane_pid}' ]] || return 98
+            printf '300|$1|PersistentBot|1700000000|%%1|400\n'
             ;;
         submit-input)
             [[ "$2" == '%1' && -s "$3" ]] || return 98
@@ -2413,7 +2413,7 @@ deliver_worker "$3" PersistentBot 12 Sender subject high 1
     assert result.returncode == 0, result.stderr
     if mode == "interactive":
         assert result.stdout.splitlines() == [
-            "submit %1 ORRERY Mail notification: message #12 from Sender [high]: subject. Please call fetch_inbox to read it (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default).",
+            "submit %1 ORRERY Mail notification: message #12 from Sender [high]: subject. Please call the ORRERY Mail fetch_inbox tool to read it (pass include_bodies=true).",
             "success watcher",
         ]
         assert not signal_file.exists()

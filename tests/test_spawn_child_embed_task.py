@@ -484,8 +484,9 @@ def test_unreadable_task_file_fails_clearly(tmp_path: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize("codex", [False, True], ids=["claude", "codex"])
+@pytest.mark.parametrize("file_io", [None, "off", "on"])
 def test_task_file_is_embedded_literally_for_both_launch_paths(
-    tmp_path: pathlib.Path, codex: bool,
+    tmp_path: pathlib.Path, codex: bool, file_io: str | None,
 ) -> None:
     env, workdir = _fake_launch_env(tmp_path, codex=codex)
     task_file = tmp_path / "task.md"
@@ -516,6 +517,8 @@ def test_task_file_is_embedded_literally_for_both_launch_paths(
         "--child-token-file", str(handoff),
         "--embed-task", "--task-file", str(task_file),
     ]
+    if file_io:
+        args.extend(["--tools", f"efficient-file-io:{file_io}"])
     if codex:
         args.append("--codex")
         # A positional TASK remains accepted for compatibility but loses to the
@@ -560,6 +563,7 @@ def test_task_file_is_embedded_literally_for_both_launch_paths(
     assert "project_key は /shared/project" in injected
     assert "ORRERY Mail の send_message（Claude Code の SendMessage ではない）で ParentAgent に報告してください" in injected
     assert "Capability notice:" not in injected
+    assert ("reserve every target before running a script" in injected) == (file_io == "on")
     assert "launch prompt is canonical; do not send task mail" in result.stderr
     assert not backtick_marker.exists()
     assert not dollar_marker.exists()
@@ -742,6 +746,8 @@ def test_late_launcher_exit_skips_the_new_attempt_session_registry_and_worktree(
     note_start = spawn.index('discard_child_shell_log() {')
     discard_note = spawn[note_start:spawn.index('\n}\n', note_start) + 3]
     cleanup = spawn[spawn.index('    cleanup_preregister_failure() {'):spawn.index('    trap cleanup_preregister_failure EXIT')]
+    state_start = spawn.index('child_session_state() {')
+    session_state = spawn[state_start:spawn.index('\n}\n', state_start) + 3]
     marker = tmp_path / 'unwanted-shared-cleanup'
     script = ('set -eu\n' +
               'RUNTIME_DIR=' + str(runtime) + '\nHOOKS_DIR=' + str(ROOT / 'hooks') + '\n' +
@@ -753,13 +759,16 @@ def test_late_launcher_exit_skips_the_new_attempt_session_registry_and_worktree(
               'warn_if_uninjected() { :; }\n' +
               'discard_claude_launch_record() { touch ' + str(marker) + '; }\n' +
               'cleanup_worktree() { touch ' + str(marker) + '; }\n' +
-              wrappers + discard_note + cleanup + '\ncleanup_preregister_failure\n')
+              'spawn_note() { :; }\n' + wrappers + discard_note + session_state + cleanup + '\ncleanup_preregister_failure\n')
     result = subprocess.run(['/bin/bash', '-c', script], env={**env, 'FIXTURE_OLD_NOTE': str(old_note)},
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert 'nothing changed' in result.stderr
     assert not old_note.exists()
-    assert not marker.exists() and not pathlib.Path(env['FAKE_TMUX_LOG']).exists()
+    # Asking tmux whether the session is there changes nothing; ending it would.
+    tmux_log = pathlib.Path(env['FAKE_TMUX_LOG'])
+    assert not marker.exists()
+    assert not tmux_log.exists() or 'kill-session' not in tmux_log.read_text()
     for path, saved in before.items():
         assert (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns) == saved
 

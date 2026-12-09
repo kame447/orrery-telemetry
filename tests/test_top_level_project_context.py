@@ -609,6 +609,42 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
         self.assertEqual(result.stderr.count("legacy AGENTSTACK_PROTECTED_ROOTS ignored"), 1)
         self.assertEqual(json.loads(result.stdout)["environment"]["AGENTSTACK_PROTECTED_ROOTS"], str(self.repo))
 
+    def test_workspace_context_retargets_to_worktree_without_legacy_warning(self) -> None:
+        (self.install / "env.sh").unlink()
+        script = ('. "$1"; '
+                  'agentstack_apply_workspace_context "$2" shared; '
+                  'agentstack_apply_workspace_context "$3" shared; '
+                  'printf "%s\\n" "$AGENTSTACK_PROTECTED_ROOTS"')
+        result = subprocess.run(["/bin/bash", "-eu", "-c", script, "test",
+            str(ROOT / "hooks/project-context.sh"), str(self.repo), str(self.linked)],
+            env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(self.linked))
+        self.assertNotIn("legacy AGENTSTACK_PROTECTED_ROOTS ignored", result.stderr)
+
+    def test_workspace_v1_retarget_checks_installed_legacy_migration(self) -> None:
+        command = ["/bin/bash", str(ROOT / "hooks/project-context.sh"), "workspace-context-json"]
+        initial = subprocess.run([*command, str(self.repo), "shared"], env=self.env,
+                                 capture_output=True, text=True, timeout=20)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        inherited = json.loads(initial.stdout)["environment"]
+        self.assertEqual(inherited["AGENTSTACK_EXTRA_PROTECTED_ROOTS"], "")
+        self.assertEqual(inherited["AGENTSTACK_PROTECTED_ROOTS"], str(self.repo))
+
+        env_file = self.install / "env.sh"
+        legacy_config = env_file.read_text()
+        warning = "legacy AGENTSTACK_PROTECTED_ROOTS ignored for this launch"
+        for installed_extras in ("", "export AGENTSTACK_EXTRA_PROTECTED_ROOTS=''\n"):
+            with self.subTest(migrated=bool(installed_extras)):
+                env_file.write_text(legacy_config + installed_extras)
+                result = subprocess.run([*command, str(self.linked), "shared"],
+                    env={**self.env, **inherited}, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if installed_extras:
+                    self.assertNotIn(warning, result.stderr)
+                else:
+                    self.assertIn(f"{warning}: {self.other}", result.stderr)
+
     def test_extra_root_aliases_are_canonicalized_and_deduplicated_in_order(self) -> None:
         alias = self.root / "vault alias"
         alias.symlink_to(self.plain, target_is_directory=True)
@@ -750,6 +786,22 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
         result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=3)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot resolve repository metadata", result.stderr)
+
+    def test_gemini_tmux_command_with_settings_is_valid_shell(self) -> None:
+        config = self.home / ".gemini" / "config" / "mcp_config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"mcpServers": {"orrery-mail": {
+            "command": str(ROOT / "bin" / "agentstack-gemini-mcp"), "args": []}}}))
+        result = self.run_launcher(
+            "gemini", self.repo,
+            extra={"AGENTSTACK_HOOKS_DIR": str(ROOT / "hooks"),
+                   "AGENTSTACK_GEMINI_STANDALONE_SANDBOX": "off"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.read("provider")["args"]
+        self.assertEqual(args[args.index("--mode") + 1], "accept-edits")
+        settings = json.loads(args[args.index("--settings") + 1])
+        self.assertIn("command(*)", settings["permissions"]["allow"])
+        self.assertTrue(any("mcp(orrery-mail/" in rule for rule in settings["permissions"]["allow"]))
 
     def test_missing_python_cannot_launch_with_stale_context(self) -> None:
         result = self.run_launcher("codex", self.repo, extra={"AGENTSTACK_PYTHON": "/missing/python"})
