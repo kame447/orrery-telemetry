@@ -213,7 +213,16 @@ def _fixed_effort(model: str) -> bool:
     return model == "gemini-pro-orchestrator" or model.startswith("gemini-pro-orchestrator-")
 
 
-def _catalog_item(models: list[str]) -> dict:
+def _capabilities(*, fresh: bool = False) -> dict:
+    capabilities = {**CAPABILITIES, "standalone": sys.platform in {"darwin", "linux"},
+                    "worktree_required": sys.platform not in {"darwin", "linux"}}
+    if fresh:
+        # The projectless fresh runtime launches without a worktree.
+        capabilities.update(standalone=True, worktree_required=False)
+    return capabilities
+
+
+def _catalog_item(models: list[str], *, fresh: bool = False) -> dict:
     available = set(models)
     cli_available = bool(_gemini_cli())
     model_efforts = {}
@@ -237,8 +246,7 @@ def _catalog_item(models: list[str]) -> dict:
         "model_efforts": model_efforts,
         "effort_default": "" if CAPABILITIES["effort_required"] else "high",
         "provider_key": "google",
-        "capabilities": {**CAPABILITIES, "standalone": sys.platform in {"darwin", "linux"},
-                         "worktree_required": sys.platform not in {"darwin", "linux"}},
+        "capabilities": _capabilities(fresh=fresh),
     }
 
 
@@ -680,6 +688,27 @@ def _preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
     return context, ""
 
 
+def _fresh_preflight(base: Any, request: dict, resources: str) -> tuple[dict, str]:
+    """Check the native fresh path without legacy tokens or task handoff files."""
+    path = _launch_path()
+    for command, label in (
+        (os.environ.get("AGENTSTACK_GEMINI_BIN") or "agy", "Antigravity CLI"),
+        (os.environ.get("AGENTSTACK_PYTHON") or "python3", "selected Python"),
+        ("tmux", "tmux"),
+    ):
+        if not _which(command, path):
+            return {}, f"{label} not found for provider gemini"
+    work_dir = os.path.realpath(os.path.expanduser(request["dir"]))
+    boundary = resource_boundary_error(work_dir, resources)
+    if boundary:
+        return {}, boundary
+    root = base._fresh_backend().root
+    wrapper = os.path.join(root, "bin", "agentstack-runtime-client")
+    if not _executable(wrapper):
+        return {}, "fresh runtime client is unavailable for provider gemini"
+    return {"wrapper": wrapper}, ""
+
+
 def _write_task_file(base: Any, task: str) -> str:
     os.makedirs(base.RUNTIME_DIR, mode=0o700, exist_ok=True)
     fd, path = tempfile.mkstemp(
@@ -768,8 +797,11 @@ def _install_catalog(base: Any, integration: _Integration) -> None:
         models, error = integration.availability()
         if error:
             return payload
-        provider = _catalog_item(models)
-        if provider["harnesses"][0]["available"]:
+        fresh = bool(getattr(base, "FRESH_MODE", False))
+        provider = _catalog_item(models, fresh=fresh)
+        # The fresh runtime has its own preflight at launch; the legacy adapter
+        # and helpers are not what it uses.
+        if provider["harnesses"][0]["available"] and not fresh:
             _, reason = _runtime_requirements(base)
             if reason:
                 provider["harnesses"] = [{"id": "antigravity", "available": False, "reason": "runtime_not_prepared"}]
@@ -793,23 +825,29 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
             return unavailable
         if "worktree" in payload and not isinstance(payload["worktree"], bool):
             return {"ok": False, "error": "worktree must be boolean"}
-        if "worktree" not in payload and not payload.get("standalone"):
+        fresh = bool(getattr(base, "FRESH_MODE", False))
+        if "worktree" not in payload and not payload.get("standalone") and not fresh:
             payload = {**payload, "worktree": True}
         request, error = base._spawn_request(payload)
         if error:
             return error
-        standalone_supported = sys.platform in {"darwin", "linux"}
-        if request["standalone"] and not standalone_supported:
+        standalone_supported = _capabilities(fresh=fresh)["standalone"]
+        if request.get("standalone") and not standalone_supported:
             return {"ok": False, "error": "standalone not supported for provider gemini"}
-        if not request["worktree"] and request["worktree_base"]:
-            return {"ok": False, "error": "worktree_base requires worktree for provider gemini"}
-        shared_workspace = not request["standalone"] and not request["worktree"]
-        if shared_workspace and not standalone_supported:
-            return {"ok": False, "error": "Antigravity without a worktree requires macOS or Linux"}
-        install_home = _install_home(os.path.abspath(os.path.expanduser(base.HOOKS_DIR)))
-        tools_args, tools_error = base._spawn_tools_args(payload, PROVIDER_ID, False, "", install_home=install_home)
-        if tools_error:
-            return {"ok": False, "error": tools_error}
+        if fresh:
+            # The projectless request carries no worktree or tools selection;
+            # the fresh backend rejects those fields itself.
+            shared_workspace, tools_args = False, ()
+        else:
+            if not request["worktree"] and request["worktree_base"]:
+                return {"ok": False, "error": "worktree_base requires worktree for provider gemini"}
+            shared_workspace = not request["standalone"] and not request["worktree"]
+            if shared_workspace and not standalone_supported:
+                return {"ok": False, "error": "Antigravity without a worktree requires macOS or Linux"}
+            install_home = _install_home(os.path.abspath(os.path.expanduser(base.HOOKS_DIR)))
+            tools_args, tools_error = base._spawn_tools_args(payload, PROVIDER_ID, False, "", install_home=install_home)
+            if tools_error:
+                return {"ok": False, "error": tools_error}
         # The catalog is the authority, as it is for Claude and Codex, whenever
         # it can be read: a model the installed CLI does not list is refused
         # here instead of being handed to Antigravity, which would silently run
@@ -849,15 +887,36 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
                         f"model not allowed for provider gemini at effort {effort}: {resolved_model}"
                     )}
                 model = resolved_model
-        if request["standalone"]:
+        if request.get("standalone") and not fresh:
             if payload.get("resources") not in (None, ""):
                 return {"ok": False, "error": "resources require a parent for provider gemini"}
             resources = ""
         else:
             try:
-                resources = normalize_resources(payload.get("resources"))
-            except ValueError as exc:
+                raw_resources = payload.get("resources")
+                if fresh and isinstance(raw_resources, list):
+                    # The shared normalizer and boundary checker use comma-separated
+                    # patterns. Never silently split one declared list item into two.
+                    if any(isinstance(item, str) and "," in item for item in raw_resources):
+                        raise ValueError("resource list item must not contain comma")
+                    raw_resources = ",".join(raw_resources)
+                resources = normalize_resources(raw_resources)
+            except (TypeError, ValueError) as exc:
                 return {"ok": False, "error": str(exc)}
+        if fresh:
+            context, error = _fresh_preflight(base, request, resources)
+            if error:
+                return {"ok": False, "error": error}
+            selected = dict(payload, resources=resources)
+            if not selected.get("name"):
+                selected["name"] = base._suggest_any_spawn_name()
+            spec = base.SpawnLaunchSpec(
+                provider=PROVIDER_ID, program="antigravity", model=model,
+                script=context["wrapper"], effort=effort,
+                standalone_supported=True, worktree_required=False,
+                task_mail=False,
+            )
+            return base.spawn_with_launch_spec(selected, spec)
         context, error = _preflight(base, request, resources)
         if error:
             return {"ok": False, "error": error}
