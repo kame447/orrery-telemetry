@@ -434,7 +434,7 @@ def test_native_repeated_calls_share_one_health_check(native):
         assert counts.get("whois") == 100
 
         counts.clear()
-        runtime._verify_interval = 5.0
+        runtime._verify_interval = 3600.0  # independent of how fast the runner executes the 100 calls
         runtime._drop_proof()
         assert calls() == [[] for _ in range(100)]
         assert counts.get("health_check") == 1

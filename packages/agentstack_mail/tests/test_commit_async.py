@@ -571,3 +571,36 @@ def test_durable_overflow_survives_worker_loss_and_startup_replays(monkeypatch, 
 
     asyncio.run(run())
     repo.close()
+
+
+def test_commit_queue_left_by_a_finished_event_loop_is_not_reused(monkeypatch, tmp_path):
+    """A queue's asyncio primitives belong to the loop that made it.
+
+    A caller (or a test) that ends its loop without shutdown_commit_queue() must
+    not leave the next loop with a queue it can neither wake nor stop: that hung
+    the next synchronous commit and made shutdown fail with "attached to a
+    different loop" / "Event loop is closed".
+    """
+    _configure(monkeypatch, tmp_path)
+    settings = config.get_settings()
+    repo, root = _make_repo(tmp_path)
+    first = _write_probe(root, "first-loop.md")
+    second = _write_probe(root, "second-loop.md")
+
+    async def first_loop():
+        await storage._commit(repo, settings, "probe: first loop", [first])
+        return await storage._get_commit_queue()
+
+    stale = asyncio.run(first_loop())  # deliberately no shutdown_commit_queue()
+
+    async def second_loop():
+        queue = await storage._get_commit_queue()
+        assert queue is not stale
+        await asyncio.wait_for(storage._commit(repo, settings, "probe: second loop", [second]), 5)
+        await asyncio.wait_for(storage.shutdown_commit_queue(), 5)
+        assert storage._COMMIT_QUEUE is None
+
+    asyncio.run(second_loop())
+    # Only the second loop's commit is awaited; the first loop never drained its
+    # deferred commit (the archive file stays on disk for startup recovery).
+    assert "probe: second loop" in [commit.message.strip() for commit in repo.iter_commits()]
