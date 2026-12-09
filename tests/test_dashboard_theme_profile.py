@@ -19,6 +19,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from browser_startup import throwaway_chrome_argv
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -151,17 +152,17 @@ def _run_browser_contract(chrome: str | None = None) -> dict[str, object]:
     cdp_port = _free_port()
     profile = tempfile.mkdtemp(prefix="agentstack-theme-cdp-")
     process = subprocess.Popen(
-        [
+        throwaway_chrome_argv(
             executable,
+            profile,
             "--headless=new",
             "--no-sandbox",
             "--single-process",
             "--disable-gpu",
             f"--remote-debugging-port={cdp_port}",
             "--window-size=1600,1000",
-            f"--user-data-dir={profile}",
             "about:blank",
-        ],
+        ),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

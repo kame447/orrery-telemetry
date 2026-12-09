@@ -1,0 +1,38 @@
+name: cancel closed pull request runs
+
+# A merged or closed pull request has no use for its unfinished runs, and each
+# tests run holds macOS capacity. This runs from the base branch's workflow on
+# `pull_request: closed` with the pull request's own read-only context: it checks out nothing and
+# runs no code from the pull request. Only the job gets a write token.
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the unfinished runs of this pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          THIS_RUN: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api --paginate "repos/$REPO/actions/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed") | select(.id != ('"$THIS_RUN"')) | select(any(.pull_requests[]?; .number == ('"$PR_NUMBER"'))) | .id')
+          for id in $ids; do
+            echo "cancelling run $id"
+            gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null || echo "run $id already finished"
+          done
