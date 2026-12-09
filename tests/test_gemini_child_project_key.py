@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import pathlib
 import subprocess
+import sys
 
 from service_teardown import TEST_LABEL_PREFIX
 
@@ -31,18 +32,24 @@ def launch(tmp_path: pathlib.Path, **caller_env: str) -> tuple[list[str], str]:
     for name in ("agentstack-gemini-child-mail", "agentstack-gemini-stream", "agentstack-gemini-mcp"):
         (home / "bin" / name).write_text("#!/bin/bash\nexit 0\n")
     (stub / "agy").write_text("#!/bin/bash\nexit 0\n")
-    for path in [*(home / "bin").iterdir(), stub / "agy"]:
+    (stub / "tmux").write_text(
+        "#!/bin/sh\necho 'unexpected tmux call in preregistration fixture' >&2\nexit 91\n")
+    for path in [*(home / "bin").iterdir(), *stub.iterdir()]:
         path.chmod(0o755)
     git = ["git", "-C", str(repo)]
     subprocess.run([*git, "init", "-q"], check=True)
     subprocess.run([*git, "-c", "user.email=a@b", "-c", "user.name=n", "commit", "-q",
                     "--allow-empty", "-m", "init"], check=True)
-    env = {"HOME": str(tmp_path), "PATH": f"{stub}:/usr/bin:/bin:/opt/homebrew/bin",
+    env = {"HOME": str(tmp_path),
+           "PATH": os.pathsep.join((str(stub), str(pathlib.Path(sys.executable).parent), os.defpath)),
+           "AGENTSTACK_PYTHON": sys.executable,
            "AGENTSTACK_HOME": str(home), "AGENTSTACK_LABEL_PREFIX": TEST_LABEL_PREFIX,
            "PARENT_AGENT": "Parent",
            "AGENTSTACK_MCP_URL": "http://127.0.0.1:1/mcp", **caller_env}
-    subprocess.run(["bash", str(CHILD), "--unsafe-no-resources", "task", str(repo)],
-                   env=env, capture_output=True, text=True, timeout=60)
+    result = subprocess.run(["bash", str(CHILD), "--unsafe-no-resources", "task", str(repo)],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert log.is_file(), result.stdout + result.stderr
     flag, _, seen = log.read_text().strip().partition("|")
     return flag.split(), seen
 
