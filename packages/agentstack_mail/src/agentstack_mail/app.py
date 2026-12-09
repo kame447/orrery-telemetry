@@ -3468,6 +3468,7 @@ async def _get_or_create_agent(
     *,
     manage_registration_token: bool = False,
     attachments_policy: Optional[str] = None,
+    create_only: bool = False,
 ) -> Agent:
     if project.id is None:
         raise ValueError("Project must have an id before creating agents.")
@@ -3477,6 +3478,11 @@ async def _get_or_create_agent(
     legacy = (await _find_origin_agent(project, name, origin)
               if origin is not None and name and sanitize_agent_name(name) else None)
     mode = getattr(settings, "agent_name_enforcement_mode", "coerce").lower()
+    if create_only and (not manage_registration_token or not registration_token
+            or not isinstance(name, str) or sanitize_agent_name(name) != name
+            or mode == "always_auto" or legacy is not None
+            or (mode != "passthrough" and not validate_agent_name_format(name))):
+        raise ValueError("Create-only registration requires an exact new name and owner credential")
     explicit_name_used = False
     window_uuid = getattr(settings, "window_identity_uuid", "") or ""
     ttl_days = getattr(settings, "window_identity_ttl_days", 30)
@@ -3613,6 +3619,9 @@ async def _get_or_create_agent(
 
     await ensure_schema()
     async with get_session() as session:
+        sqlite_registration = session.bind.dialect.name == "sqlite"
+        if create_only and not sqlite_registration:
+            raise ValueError("Create-only registration requires SQLite writer admission")
         for _attempt in range(5):
             if legacy is not None:
                 agent = await session.get(Agent, legacy.id)
@@ -3626,7 +3635,13 @@ async def _get_or_create_agent(
                 cast(int, project.id),
                 desired_name,
             )
+            if sqlite_registration and agent is None:
+                await session.rollback()
+                await session.execute(text("BEGIN IMMEDIATE"))
+                agent = await _find_registration_equivalent_agent(session, cast(int, project.id), desired_name)
             if agent:
+                if create_only:
+                    raise ValueError("Create-only registration refuses an existing identity")
                 if origin is not None and _is_cutover_agent(project, agent):
                     raise _origin_mismatch()
                 agent = await update_existing_agent(session, agent)
@@ -3666,6 +3681,8 @@ async def _get_or_create_agent(
                 with suppress(Exception):
                     session.expunge(candidate)
 
+                if create_only:
+                    raise ValueError("Create-only registration lost the identity creation race") from None
                 if explicit_name_used:
                     # Another concurrent call created this identity; treat as idempotent update.
                     agent = await _find_registration_equivalent_agent(
@@ -6163,6 +6180,7 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
         registration_token: Optional[str] = None,
         format: Optional[str] = None,
         existing_agent_id: Optional[int] = None,
+        create_only: bool = False,
     ) -> dict[str, Any]:
         """
         Create or update an agent identity within a project and persist its profile to Git.
@@ -6236,6 +6254,8 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
         """
         _validate_program_model(program, model)
         project = await _get_project_by_identifier(project_key)
+        if create_only and (existing_agent_id is not None or project.human_key != project_key):
+            raise ValueError("Create-only registration requires the exact project and no existing agent ID")
         if existing_agent_id is not None:
             if type(existing_agent_id) is not int or existing_agent_id <= 0:
                 raise ValueError("existing_agent_id must be a positive integer")
@@ -6284,6 +6304,7 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
             registration_token=registration_token,
             manage_registration_token=True,
             attachments_policy=ap if registration_token is not None else None,
+            **({"create_only": True} if create_only else {}),
         )
         # Preserve legacy omitted-token ordering until D6/D7 are adjudicated:
         # the profile commit happens first, then attachment policy changes in DB.
