@@ -1139,7 +1139,9 @@ def _write_env(path: Path, state_root: Path, port: int, *, mode: str) -> None:
 def _write_verified_entrypoint_shims(output_directory: Path) -> dict[str, Any]:
     """Create immutable shims that enter candidate-bound installed modules."""
 
-    interpreter = str(Path(sys.executable).resolve())
+    # Keep the venv entry point: resolving its symlink lands on the base
+    # interpreter, which loses the venv's site-packages (psutil, fastmcp, ...).
+    interpreter = os.path.abspath(sys.executable)
     if any(character.isspace() for character in interpreter):
         raise EvidenceError("verified Python path cannot contain whitespace")
     installed_root = Path(__file__).resolve().parent.parent
