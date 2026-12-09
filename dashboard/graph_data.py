@@ -1003,7 +1003,11 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         )
         spawn = []
         seen = set()
-        project_row = con.execute("SELECT human_key FROM projects WHERE id = ?", (PROJECT_ID,)).fetchone()
+        # A projectless Mail schema has no key to record lineage against.
+        try:
+            project_row = con.execute("SELECT human_key FROM projects WHERE id = ?", (PROJECT_ID,)).fetchone()
+        except sqlite3.OperationalError:
+            project_row = None
         project_key = project_row["human_key"] if project_row else ""
         registrations = [{"id": node["_mail_agent_id"], "name": node["name"],
                           "program": node["program"]} for node in nodes]
