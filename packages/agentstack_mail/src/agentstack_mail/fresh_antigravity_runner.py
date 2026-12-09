@@ -444,7 +444,9 @@ def main(argv=None):
     def interrupted(signum, frame):
         raise Interrupted(signum)
 
-    previous = {s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM)}
+    # SIGHUP: closing the terminal or tmux pane must still reach close().
+    previous = {s: signal.signal(s, interrupted)
+                for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     code = 1
     try:
         runner = Runner(args.plan)

@@ -256,14 +256,14 @@ def native_run(client):
     return base / 'runs' / _read_private(base / 'current.json')['launch_id']
 
 
-async def stop_runner(client, process, log):
+async def stop_runner(client, process, log, signum=signal.SIGINT):
     folder = native_run(client)
     socket_record = _read_private(folder / 'antigravity/socket.json')
     path = Path(socket_record['path'])
-    os.kill(socket_record['runner_pid'], signal.SIGINT)
-    assert await asyncio.wait_for(process.wait(), timeout=15) == 130, log.read_text()
+    os.kill(socket_record['runner_pid'], signum)
+    assert await asyncio.wait_for(process.wait(), timeout=15) == 128 + signum, log.read_text()
     assert not path.exists() and not path.parent.exists()
-    assert _read_private(folder / 'ended.json')['exit_code'] == 130
+    assert _read_private(folder / 'ended.json')['exit_code'] == 128 + signum
 
 
 @asynccontextmanager
@@ -399,6 +399,24 @@ def test_native_mail_wakeup_runs_another_turn_without_inventing_read_or_ack(tmp_
                 assert await asyncio.to_thread(_exchange, socket_record,
                     {'launch_id': folder.name, 'nonce': intent['nonce']}) is False
                 await stop_runner(client, process, log)
+    asyncio.run(run())
+
+
+def test_runner_sighup_runs_shutdown_stops_native_group_and_releases_reservations(tmp_path, monkeypatch):
+    async def run():
+        async with live(tmp_path) as (runtime, people, parent, _):
+            work = tmp_path / 'work';work.mkdir()
+            async with launched(parent, work, monkeypatch) as (client, process, trace, log, _):
+                await until(lambda: 'native turn 1: SUCCESS' in log.read_text(), process, log, trace=trace)
+                native = _read_private(native_run(client) / 'antigravity/native-process.json')
+                with pytest.raises(B1Error, match='RESERVATION_CONFLICT'):
+                    await parent.call('reserve_files', {'paths': [str(work / 'owned.txt')]})
+                # A closed terminal or tmux pane delivers SIGHUP to the runner.
+                await stop_runner(client, process, log, signal.SIGHUP)
+                with pytest.raises(ProcessLookupError):
+                    os.killpg(native['pgid'], 0)
+                assert (native_run(client) / 'antigravity/native-ended.json').exists()
+                await parent.call('reserve_files', {'paths': [str(work / 'owned.txt')]})
     asyncio.run(run())
 
 
