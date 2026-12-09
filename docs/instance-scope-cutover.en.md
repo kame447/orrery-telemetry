@@ -30,6 +30,8 @@ Only existing installations still running ORRERY Mail in **project scope** (lega
    ```
    The command stops managed services, writes `"$HOME_DIR/runtime/cutover-maintenance.json"`, creates a private backup, applies the cutover, restarts **Mail first, then other services, then autostart/timer last**, and removes the maintenance sentinel.
 
+Mutating `run` and `rollback` operations serialize on `runtime/cutover-wrapper.lock` for the same home. The file persists after the operation; its existence does not imply an active holder. Never delete it to bypass contention. This does not serialize the low-level CLI or normal updates, so other writers must still be stopped separately.
+
 ## After a successful cutover
 
 The command returns `status: "CUTOVER_COMPLETE"`, `backup: "<path>"`, and `restarted: [...]`. No rollback command is printed: **once Mail is running again, this tool cannot roll the cutover back.**
@@ -46,7 +48,7 @@ The command returns `status: "CUTOVER_COMPLETE"`, `backup: "<path>"`, and `resta
   rollback: bin/agentstack-cutover rollback --home <home> --backup <backup>
   ```
   `bin/agentstack-cutover` is relative to the install directory (default `$HOME/.agentstack`). Either `cd "$HOME_DIR"` first or run `"$HOME_DIR/bin/agentstack-cutover" rollback --home "$HOME_DIR" --backup "<backup>" --json`.
-- **Failures without a backup, or restart failures after cutover/rollback** omit the rollback line and print `recovery_steps`. Run those commands in exact order.
+- **Failures with verified safe restart evidence** omit the rollback line and print `recovery_steps`. Run those commands in exact order. If both the rollback command and recovery steps are empty, keep services stopped and escalate to the human operator.
 - **`CUTOVER_ROLLED_BACK`** means originals were already restored and services restarted. **Do not re-run** the printed rollback line.
 
 ---
@@ -62,7 +64,7 @@ This section is written so **an agent with no prior context can determine the ex
 - **Actions an agent may execute on its own**:
   1. Read-only inspection (`cutover-maintenance.json`, `run-*/manifest.json` `phase`, `preflight --json`, `run --dry-run --json`, `mailctl status`, `doctor`, `selftest`)
   2. Running or retrying `run --json` (after human approval and writer shutdown)
-  3. Running a printed `rollback_command` (or `rollback --json` when a manifest has `phase=publishing`)
+  3. Running a printed `rollback_command` (or `rollback --json` when the matching unique manifest has `phase=publishing`)
   4. Running printed `recovery_steps` (or “Service recovery order” below) in order
 - **Always hand these to the human operator—never do them yourself**:
   - **Stopping the user's persistent bots, agent sessions, `tmux` sessions, or external writers** (on `CUTOVER_ACTIVE_WRITER`, list the `active_writers` and ask the human to stop them; same if you are inside one of those sessions)
@@ -94,16 +96,16 @@ Branch strictly according to what you observe (**always inspect `<backup>/manife
 | Observed state | What happened | Exact next action |
 | --- | --- | --- |
 | Sentinel exists AND its `pid` is alive running `agentstack-cutover` / `cutover_wrapper.py` (`ps -p <pid>`) | Another cutover/rollback is actively running | **Do not overlap.** Wait for it to exit, then re-run this triage. |
-| Any `run-*/manifest.json` has `phase=publishing` | Publication stopped mid-write; live files may be mixed | **Keep services stopped.** Run rollback:<br>`"$HOME_DIR/bin/agentstack-cutover" rollback --home "$HOME_DIR" --backup "<absolute path to run-*>" --json`<br>After `CUTOVER_ROLLED_BACK` / `ALREADY_ROLLED_BACK`, verify with `preflight --json`, fix the root cause, and retry from `run --dry-run --json`. |
-| Sentinel exists AND the target/latest `manifest.json` has `phase=committed` while services are stopped or partial | **On-disk cutover succeeded**, but service restart failed (`RESTART_FAILED`) or was interrupted | **Do not roll back.** Follow “Service recovery order” below (start **Mail first**, then remaining services, then remove sentinel), then verify `ALREADY_INSTANCE` with `preflight --json`. |
-| Sentinel exists AND no `run-*/manifest.json` exists (backup dir absent or empty) | Run stopped before `apply` wrote any live file (`STOP_RESTORE_FAILED`, crash while stopping, or `RESTART_FAILED` after `APPLY_BLOCKED`) | **Live DB and settings are untouched.** Follow “Service recovery order” below to start Mail first, start remaining services, and remove sentinel; then proceed to `preflight --json` → `run --dry-run --json`. |
-| Sentinel exists AND the target `manifest.json` has `phase=rolled-back` | Rollback finished on disk, but service restart failed (`ROLLBACK_RESTART_FAILED`) | **Do not roll back again.** Follow “Service recovery order” below, then proceed to `preflight --json`. |
+| The unique `run-*/manifest.json` matching this operation has `phase=publishing` | Publication stopped mid-write; live files may be mixed | **Keep services stopped.** Run rollback:<br>`"$HOME_DIR/bin/agentstack-cutover" rollback --home "$HOME_DIR" --backup "<absolute path to run-*>" --json`<br>After `CUTOVER_ROLLED_BACK` / `ALREADY_ROLLED_BACK`, verify with `preflight --json`, fix the root cause, and retry from `run --dry-run --json`. |
+| Sentinel exists AND a `phase=committed` manifest belongs to this operation | Candidate for completed cutover; an older or inconsistent record is not proof | **Do not roll back.** Use the recovery steps emitted by this operation if present. If steps or output are missing or evidence is inconsistent, keep services stopped and escalate. |
+| Sentinel exists AND no `run-*/manifest.json` exists | A pre-publication stop, partial backup and missing record cannot be distinguished by absence alone | Do not infer untouched data or start services; escalate unless explicit recovery steps from this operation are available. |
+| Sentinel exists AND a `phase=rolled-back` manifest belongs to this operation | Candidate for completed restoration | **Do not roll back again.** Escalate if recovery steps from this operation are unavailable. |
 | Sentinel exists, but `scope-migration-backups` is unreadable or manifests are ambiguous | Ambiguous state | **Stop and escalate to the human operator** with `cutover-maintenance.json` and the list of `run-*/manifest.json` `phase` values. |
 | Sentinel is absent | No interrupted cutover recorded | Run `"$HOME_DIR/bin/agentstack-cutover" preflight --home "$HOME_DIR" --json` and **check `cutover.result` and `cutover.reason`** (top-level `result` remains `"ready"` even when already migrated):<br>- `cutover.result == "not-needed"` (`cutover.reason` is `"ALREADY_INSTANCE"` or `"FRESH_INSTALL"`) → Already done; run health checks and finish.<br>- `cutover.result == "ready"` → Proceed to `run --dry-run --json`.<br>- `cutover.result` is `"blocked"` / `"unknown"` → Follow `reasons[].fix` (hand human-judgment items to the operator). |
 
 ### Service recovery order (when sentinel exists and rollback is not needed)
 
-If the previous failure printed `recovery_steps`, run them in exact numbered order. Otherwise start the services recorded in `install-state.json` (and `integrations/codex_app/install-state.json` if present) with **Mail first and autostart/timer last**:
+If the previous failure printed `recovery_steps`, run them in exact numbered order. If the steps are empty or output was lost, do not start services until the human operator has verified the database, backup, operation binding and absence of concurrent operations. The following is an example of a verified recovery order:
 
 1. **Start Mail first and wait for it to answer** (also clears the stop marker):
    ```sh
@@ -126,17 +128,21 @@ If the previous failure printed `recovery_steps`, run them in exact numbered ord
 | `STOP_FAILED` | Nothing published. Stopped services restarted, sentinel cleared | Fix `error`, retry `run --json` | Not needed (no backup) |
 | `STOP_RESTORE_FAILED` | Stop failed and restore start also failed. Services stopped, sentinel active, no backup | Run `recovery_steps` (or “Service recovery order” above) | No (no backup) |
 | `CUTOVER_ROLLED_BACK` | Publication/verification failed; automatically restored, services restarted, sentinel cleared | Fix root cause, confirm with human, retry `run --json`. **Do not re-run the printed rollback line** | Already rolled back |
-| `CUTOVER_RECOVERY_REQUIRED` | Stopped mid-publication. Services stopped, sentinel `recovery_required` | Run `rollback_command` if present (use `"$HOME_DIR/bin/agentstack-cutover" rollback ...` outside a checkout), otherwise run `recovery_steps`. If neither is present, use “State triage” above | Yes, if `phase=publishing` backup exists |
+| `CUTOVER_RECOVERY_REQUIRED` | Publication interrupted or the final CLI status, exit code, output streams or backup evidence cannot be reconciled. Services stopped, sentinel `recovery_required` | Run `rollback_command` if present (use `"$HOME_DIR/bin/agentstack-cutover" rollback ...` outside a checkout), otherwise run `recovery_steps`. If neither is present, keep services stopped and escalate | Yes, if `phase=publishing` backup exists |
 | `RESTART_FAILED` | Service restart failed after cutover (or after `APPLY_BLOCKED`). Some services stopped, sentinel active | **Do not roll back.** Run `recovery_steps` (or “Service recovery order” above), then verify with `preflight --json`. Escalate if no steps printed | No (rollback not advised) |
-| `ROLLBACK_STOP_FAILED` | Rollback could not stop a service. Sentinel active | Inspect `error` (ask human if a writer must stop), retry the same `rollback` | Yes (rollback command) |
+| `ROLLBACK_STOP_FAILED` | Rollback could not stop a service. Sentinel active | Inspect `error` (ask human if a writer must stop); retry only for the matching unique publishing backup | Yes (rollback command) |
 | `ROLLBACK_STOP_RESTART_FAILED` | Rollback refused before writing and restart failed. Cutover stays in place | Run `recovery_steps` to bring services back, then consult the human operator | No (rollback not advised) |
-| `ROLLBACK_FAILED` | Rollback failed. Services stopped, sentinel active | Inspect `error`; hand writer stops or manifest/checksum failures to the human, otherwise retry the same `rollback` | Yes (rollback command) |
+| `ROLLBACK_FAILED` | Rollback failed. Services stopped, sentinel active | Inspect `error`; hand writer stops or manifest/checksum failures to the human, retry only for the matching unique publishing backup; otherwise escalate | Yes (rollback command) |
 | `ROLLBACK_RESTART_FAILED` | Rollback finished on disk, restart failed. Services stopped, sentinel active | **Do not re-run rollback.** Run `recovery_steps` (or “Service recovery order” above) | No (already rolled back) |
 
-### The 6 `BLOCKED` `reason` values (outside preflight)
+### `BLOCKED` `reason` values (outside preflight)
 
 | `reason` | What happened | Next action |
 | --- | --- | --- |
+| `CUTOVER_BUSY` | Another cutover or rollback holds the lock for this home | Do not overlap. Re-triage after it finishes; do not delete the lock file. |
+| `CUTOVER_LOCK_UNSAFE` | Wrapper lock safety cannot be verified | Do not stop services; consult the human operator. |
+| `CUTOVER_MAINTENANCE_PRESENT` | An unresolved maintenance sentinel exists | Preserve it and inspect state; recovery rollback is allowed only for the matching unique publishing backup. |
+| `CUTOVER_BACKUP_NOT_SELECTED` | The rollback target cannot be safely identified | Preserve backups and consult the human operator. |
 | `CUTOVER_ACTIVE_WRITER` | Persistent bots, agent sessions, `tmux`, or other unmanaged writers are running | Check `stage` in `--dry-run` (`"ok"` means copy rehearsal passed). **Present `active_writers` to the human to stop them**, then re-run `run --dry-run --json` → `run --json`. |
 | `CUTOVER_STAGE_FAILED` | Copy rehearsal (`rehearse`) failed before stopping services | Fix `detail` (e.g. `CANONICAL_PROJECT_REQUIRED`, `PLAN_BLOCKED (ACTIVE_RESERVATIONS)`, `CUTOVER_SIGNALS_PENDING`) and retry. |
 | `CUTOVER_SOURCE_REQUIRED` | Installed cutover payload or recorded Mail virtualenv is incomplete | Re-run `./scripts/install.sh` (or `update.sh`) from a matching build. |
@@ -147,6 +153,8 @@ If the previous failure printed `recovery_steps`, run them in exact numbered ord
 ### When `preflight` returns `blocked` or `unknown`
 
 Inspect `reasons[]` (`code`, `message`, `fix`) from `preflight --json`. Common cases:
+
+- **`PREFLIGHT_OUTPUT_INVALID`**: Lower-level CLI output is missing, invalid, or its exit code disagrees with the `cutover` decision. No services are stopped; inspect the CLI output and exit code before retrying.
 
 - **`CAPABILITY_MISSING_INSTANCE_ORIGIN_KEY_V1` / `CAPABILITY_MISSING_DASHBOARD_INSTANCE_RESUME_V1`**: Update with `./scripts/install.sh --mail auto` (or `--update-mail`) and restart Dashboard.
 - **`CAPABILITY_MISSING_COCKPIT_CLEAN_ENV_V1`**: Update and restart Cockpit, or stop Cockpit before preflight/cutover (not required if Cockpit is not installed or running).
