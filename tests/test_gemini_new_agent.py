@@ -1652,9 +1652,18 @@ if sys.argv[1] == "reserve" and os.environ.get("FAKE_BLOCK_RESERVE"):
 
 def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = False,
                  links: dict[str, str] | None = None, root_escape: bool = True,
-                 effort: str = "medium"):
+                 effort: str = "medium", model: str = "gemini-4-neon-high"):
     repo = _make_repo(tmp_path, links, root_escape)
     home = tmp_path / "home"
+    # The headless launcher uses the same installed helpers as interactive
+    # launches. Stage the real helpers in the isolated home.
+    hooks = tmp_path / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
+    for filename in ("gemini_interactive.py", "child_resume.py", "child_tools.py", "screen_state.py"):
+        shutil.copy2(ROOT / "hooks" / filename, hooks / filename)
+    (tmp_path / "bin/lib").mkdir(parents=True, exist_ok=True)
+    for filename in ("instruction_blocks.py", "harness_instructions.md"):
+        shutil.copy2(ROOT / "bin/lib" / filename, tmp_path / "bin/lib" / filename)
     _executable(home / "bin" / "agentstack-gemini-child-mail", _FAKE_MAIL_HELPER)
     _executable(home / "bin" / "agentstack-gemini-stream", "#!/bin/sh\n")
     _executable(home / "bin" / "agentstack-gemini-mcp", "#!/bin/sh\n")
@@ -1694,13 +1703,13 @@ def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = F
         env["FAKE_BLOCK_RESERVE"] = str(marker)
     proc = _REAL_POPEN(
         ["/bin/bash", str(ADAPTER), "--pre-registered", "Child", "--child-token-file",
-         str(token), "--model", "gemini-4-neon-high", "--worktree", "task", str(repo)],
+         str(token), "--model", model, "--worktree", "task", str(repo)],
         env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True,
     )
     return types.SimpleNamespace(proc=proc, repo=repo, task=task, marker=marker,
                                  runtime=runtime, worktree=tmp_path / "worktrees" / "Child",
-                                 mail_log=tmp_path / "mail.log")
+                                 mail_log=tmp_path / "mail.log", env=env, fake_bin=fake_bin, home=home)
 
 
 def _mail_calls(run) -> list[str]:
@@ -2221,3 +2230,83 @@ def test_cockpit_payload_launch_uses_headless_policy(monkeypatch, gemini_env, he
     assert args[0] == str(gemini_env.claude_launcher)
     assert kwargs["env"]["AGENTSTACK_AUTO_OPEN_CHILD"] == ("0" if headless else "1")
     assert annotations == [("Sunny-Curie", "review", "release")]
+
+
+@pytest.mark.parametrize("selected,effort,resolved", [
+    ("claude-opus-5-5-high", "low", "claude-opus-5-5-low"),
+    ("claude-sonnet-5-5-low", "high", "claude-sonnet-5-5-high"),
+    ("gpt-oss-120b-medium", "medium", "gpt-oss-120b-medium"),
+])
+def test_cli_discovered_external_engine_launches_through_antigravity(
+        gemini_env, monkeypatch, selected, effort, resolved):
+    discovered = (
+        "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+        "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+        "gpt-oss-120b-medium",
+    )
+    monkeypatch.setattr(gemini_runtime, "_discover_models", lambda: discovered)
+    models, error = gemini_runtime._gemini_models(server)
+    assert not error
+    provider = gemini_runtime._catalog_item(models)
+    assert selected in provider["models"]
+    result = server.do_spawn(_gemini_payload(gemini_env, model=selected, effort=effort))
+    assert result["ok"] is True
+    assert result["provider"] == "gemini"
+    assert result["model"] == resolved
+    assert result["effort"] == effort
+    launches = gemini_env.launches.for_script(str(gemini_env.adapter))
+    assert len(launches) == 1
+    args, options = launches[0]
+    assert args[args.index("--model") + 1] == resolved
+    assert options["env"]["AGENTSTACK_GEMINI_MODEL"] == resolved
+
+
+def test_unlisted_external_engines_and_efforts_do_not_launch(gemini_env, monkeypatch):
+    monkeypatch.setattr(gemini_runtime, "_discover_models",
+                        lambda: ("gpt-oss-120b-medium",))
+    unlisted = server.do_spawn(_gemini_payload(
+        gemini_env, model="claude-opus-5-5-high", effort="high"))
+    assert unlisted["error"] == "model not allowed for provider gemini: claude-opus-5-5-high"
+    unsupported = server.do_spawn(_gemini_payload(
+        gemini_env, model="gpt-oss-120b-medium", effort="high"))
+    assert unsupported["error"] == (
+        "model not allowed for provider gemini at effort high: gpt-oss-120b-high")
+    assert not gemini_env.launches.launched
+
+
+def test_hydrogen_xhigh_cannot_expand_explicit_allowlist(gemini_env, monkeypatch):
+    monkeypatch.setenv('AGENTSTACK_GEMINI_MODELS', 'gemini-4-hydrogen-high')
+    result = server.do_spawn(_gemini_payload(
+        gemini_env, model='gemini-4-hydrogen-high', effort='xhigh', dry_run=True))
+    assert result == {'ok': False, 'error':
+        'model not allowed for provider gemini at effort xhigh: gemini-4-hydrogen-xhigh'}
+    assert not gemini_env.launches.launched and not gemini_env.launches.mcp_calls
+
+
+def test_preregistered_adapter_accepts_hydrogen_xhigh(tmp_path):
+    run = _adapter_run(tmp_path, 'src/**', effort='xhigh', model='gemini-4-hydrogen-xhigh')
+    stdout, stderr = run.proc.communicate(timeout=60)
+    assert run.proc.returncode == 0, (stdout, stderr)
+    assert 'reserve' in _mail_calls(run)
+    runners = list(run.runtime.glob('*runner*'))
+    assert runners, list(run.runtime.iterdir())
+    assert any('--model gemini-4-hydrogen-xhigh --effort xhigh' in path.read_text()
+               for path in runners)
+
+    argv_log = tmp_path / 'cli-args.json'
+    _executable(run.fake_bin / 'agy', f"#!{sys.executable}\n" +
+        "import json,sys\nfrom pathlib import Path\n" +
+        f"Path({str(argv_log)!r}).write_text(json.dumps({{'argv':sys.argv[1:], 'input':sys.stdin.read()}}))\n" +
+        "print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'fixture completed','denied_actions':[]}}))\n")
+    _executable(run.home / 'bin' / 'agentstack-gemini-stream',
+                (ROOT / 'bin' / 'agentstack-gemini-stream').read_text())
+    execution = _REAL_RUN(['/bin/bash', str(runners[0])], env=run.env,
+                          capture_output=True, text=True, timeout=30)
+    assert execution.returncode == 0, (execution.stdout, execution.stderr)
+    received = json.loads(argv_log.read_text())
+    assert received['argv'][received['argv'].index('--model') + 1] == 'gemini-4-hydrogen-xhigh'
+    assert received['argv'][received['argv'].index('--effort') + 1] == 'xhigh'
+    assert 'full task' in json.loads(received['input'])['message']['content']
+    assert _mail_calls(run) == ['reserve', 'report', 'release', 'retire']
+    assert not runners[0].exists()
+    assert not (run.runtime / 'agent_token_Child').exists()
