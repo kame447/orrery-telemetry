@@ -58,9 +58,14 @@ multiple components.
 The `selected tests passed` check verifies each planned job, including each
 macOS Python version individually.
 PRs and pushes to `master` use Python 3.12 on macOS when that job runs.
-PRs, master pushes and manual runs use `macos-26-intel`; the existing daily
-schedule keeps `macos-latest` ARM coverage. All macOS test shards and evidence
-gates remain required. This separates PR progress from ARM runner capacity.
+All macOS jobs use the explicit `macos-26` ARM image. Current Intel images no
+longer have Homebrew bottles for the required tools and can spend most of a
+run compiling dependencies. `tmux` and `fswatch` use Homebrew on the supported
+ARM image, with automatic updates disabled and working image binaries reused.
+`uv` is installed from a wheel into the private test venv; a missing wheel
+fails setup instead of building Rust/LLVM. Installation steps have a ten-minute
+limit. All test shards, per-test timeouts and evidence gates remain required;
+a missing runner allocation is still an incomplete check, never a pass.
 Pushes to `master`, the daily run at 18:17 UTC, and manual dispatch run all
 suites on the existing platforms. The daily and manual runs test Python 3.11,
 3.12 and 3.14 on macOS.

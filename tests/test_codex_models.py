@@ -747,3 +747,47 @@ def test_fresh_catalog_missing_family_rejects_alias_but_formal_id_remains_explic
     with pytest.raises(ValueError, match="no eligible terra"):
         models.normalize_model("terra")
     assert models.normalize_model("gpt-5.6-terra") == "gpt-5.6-terra"
+
+
+@pytest.mark.parametrize("pipe_stays_open", [False, True])
+@pytest.mark.parametrize("platform_name", ["posix", "nt"])
+def test_timed_out_probe_survives_group_cleanup_denied(monkeypatch, pipe_stays_open, platform_name):
+    import io
+    from types import SimpleNamespace
+
+    class Probe:
+        pid = 123456789
+        returncode = None
+        stdout = io.BytesIO()
+        stderr = None
+        killed = False
+        calls = 0
+        waited = False
+
+        def communicate(self, *, timeout=None):
+            assert timeout is not None, "cleanup must not wait forever on an inherited pipe"
+            self.calls += 1
+            if self.calls == 1 or pipe_stays_open:
+                raise subprocess.TimeoutExpired(["fixture"], timeout)
+            self.returncode = -9
+            return b"", None
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, *, timeout=None):
+            assert timeout is not None
+            self.waited = True
+            self.returncode = -9
+            return -9
+
+    process = Probe()
+    monkeypatch.setattr(models.subprocess, "Popen", lambda *args, **kwargs: process)
+    def denied(*args):
+        raise PermissionError("fixture group cleanup denied")
+    monkeypatch.setattr(models, "os", SimpleNamespace(name=platform_name, killpg=denied))
+    assert models._capture(["fixture"], 0.1) is None
+    assert process.killed
+    if pipe_stays_open:
+        assert process.waited
+        assert process.stdout.closed == (platform_name == "posix")
