@@ -1894,31 +1894,40 @@ _CLAUDE_CANDIDATE_INVENTORIES = _VersionedDisplayCache(4)
 
 def invalidate_display_reuse() -> None:
     """Forget every reused display answer; call after any state change."""
-    global _GRAPH_CACHE
     _DISPLAY_SESSION_OBSERVATION.invalidate()
     _AGENTS_REUSE.invalidate()
     _AGENTS_ROTATION_REUSE.invalidate()
-    _card_local_tmux_value.cache_clear()
-    with _parent_env_lock:
-        _parent_env_memo.clear()
-    for module_name in ("graph_data", "dashboard.graph_data"):
-        module = sys.modules.get(module_name)
-        if module is not None and hasattr(module, "forget_parents"):
-            module.forget_parents()
+    try:
+        _card_local_tmux_value.cache_clear()
+        with _parent_env_lock:
+            _parent_env_memo.clear()
+        for module_name in ("graph_data", "dashboard.graph_data"):
+            module = sys.modules.get(module_name)
+            if module is not None and hasattr(module, "forget_parents"):
+                module.forget_parents()
+    finally:
+        # A failure while clearing a memo must not leave a stale graph or
+        # stopped-binding answer behind.
+        _invalidate_graph_reuse()
+        _STOPPED_BINDING_REUSE.invalidate()
+        _STOPPED_BINDINGS.invalidate()
+        _FINISHED_CARDS.invalidate()
+        _FINISHED_HARNESS_METADATA.invalidate()
+        _ROSTER_HISTORY_FILES.invalidate()
+        _FINISHED_CLAUDE_CWDS.invalidate()
+        _FINISHED_RESUME.invalidate()
+        _FINISHED_PERMISSION_CONTROLS.invalidate()
+        _LEGACY_CHILD_DISPLAY.invalidate()
+        _CLAUDE_SETTINGS_CACHE.invalidate()
+        _clear_claude_transcript_reuse()
+        claude_history.invalidate_roster_cache()
+
+
+def _invalidate_graph_reuse() -> None:
+    """Drop the raw graph holder and the HTTP graph answers."""
+    global _GRAPH_CACHE
     _GRAPH_CACHE = {}
     _GRAPH_REUSE.invalidate()
-    _STOPPED_BINDING_REUSE.invalidate()
-    _STOPPED_BINDINGS.invalidate()
-    _FINISHED_CARDS.invalidate()
-    _FINISHED_HARNESS_METADATA.invalidate()
-    _ROSTER_HISTORY_FILES.invalidate()
-    _FINISHED_CLAUDE_CWDS.invalidate()
-    _FINISHED_RESUME.invalidate()
-    _FINISHED_PERMISSION_CONTROLS.invalidate()
-    _LEGACY_CHILD_DISPLAY.invalidate()
-    _CLAUDE_SETTINGS_CACHE.invalidate()
-    _clear_claude_transcript_reuse()
-    claude_history.invalidate_roster_cache()
 
 
 def _with_registration_batch(function):
@@ -4823,7 +4832,9 @@ def _cached_raw_graph(graph_data, con=None, *, lineage_only: bool = False,
         return entry["data"]
     with _GRAPH_BUILD_LOCK:
         # A POST replaces the holder. An in-flight build can publish only
-        # to the holder it captured before opening the snapshot.
+        # to the holder it captured before opening the snapshot, but a waiter
+        # that queued before the POST must build against the current holder.
+        cache = _GRAPH_CACHE
         mark = graph_data.mail_mark(**read_args)
         entry = cache.get("entry")
         if reusable(entry, mark):
