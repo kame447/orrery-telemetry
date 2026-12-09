@@ -368,3 +368,19 @@ def test_phone_keeps_provider_result_and_compact_label_without_payload(monkeypat
     assert [(row["kind"], row["text"]) for row in page["events"]] == [
         ("tool", "Tool result"), ("tool", "Context compacted")]
     assert "HIDDEN" not in json.dumps(page)
+
+
+def test_status_rejects_wrong_launch_workspace_and_unsafe_transcript_without_rebinding(launch):
+    runtime, generation, _, nonce, transcript, payload = launch
+    assert agy_history.record(runtime, NAME, nonce, payload, authoritative=True) is True
+    before = agy_history.binding(runtime, NAME, REGISTRATION, generation)
+    _, other = _conversation(transcript.parents[6], Path(payload["workspacePaths"][0]), OTHER_SID)
+    assert agy_history.record(runtime, NAME, "0" * 32, other, authoritative=True) is False
+    assert agy_history.record(runtime, NAME, nonce, dict(other, workspacePaths=[]),
+                              authoritative=True) is False
+    candidate = Path(other["transcriptPath"])
+    candidate.unlink()
+    candidate.symlink_to(transcript)
+    with pytest.raises((OSError, ValueError)):
+        agy_history.record(runtime, NAME, nonce, other, authoritative=True)
+    assert agy_history.binding(runtime, NAME, REGISTRATION, generation) == before
