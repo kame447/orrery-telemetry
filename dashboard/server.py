@@ -11335,25 +11335,36 @@ def _idle_watch_evidence(evidence: dict) -> str:
     return "\n".join(f"- {n}: {e['state']} ({e['seconds']}s)" for n, e in evidence.items())
 
 
-def _idle_watch_sender(project, parent, evidence):
-    """The verified child of `parent` that worked last, like _provider_stall_send.
-
-    A child counts only if its tmux PARENT_AGENT, its child-state identity and
-    parent, and its owner token all agree. Returns ("", "") if none verifies.
-    """
+def _idle_watch_sender(project, parent, evidence, *, sessions=None):
+    """Select a current child registration and recheck its exact tmux generation."""
+    sessions = tmux_state() if sessions is None else sessions
+    registrations = _RegistrationIndex()
+    if not registrations.load() or (project, parent) not in registrations.by_project:
+        return "", ""
     candidates = sorted((n for n in evidence if n != parent and _valid(n)),
                         key=lambda n: evidence[n].get("last_work") or 0, reverse=True)
     for name in candidates:
+        session = sessions.get(name)
+        registration = registrations.by_project.get((project, name))
+        if not session or registration is None or registrations.project_by_name.get(name) != project:
+            continue
+        if (type(registration["id"]) is not int or registration["id"] <= 0
+                or not isinstance(registration["program"], str) or not registration["program"]):
+            continue
+        generation = _human_wait_generation(session)
         env = _tmux(["show-environment", "-t", "=" + name, "PARENT_AGENT"]).strip()
         if env != "PARENT_AGENT=" + parent:
             continue
         try:
             module = _child_resume_module()
             state = module._load_state(Path(RUNTIME_DIR) / "child-agents" / (name + ".json"))
-            module._validate_identity(state, agent_name=name, project_key=project)
+            module._validate_identity(state, agent_name=name, agent_id=registration["id"],
+                                      project_key=project, program=registration["program"])
             token = _runtime_agent_token(name)
+            current = tmux_state().get(name)
             if (state.get("parent_agent") == parent and token
-                    and secrets.compare_digest(token, state.get("registration_token", ""))):
+                    and secrets.compare_digest(token, state.get("registration_token", ""))
+                    and current and _human_wait_generation(current) == generation):
                 return name, token
         except Exception:
             continue
@@ -11367,16 +11378,13 @@ def _idle_watch_wake(project, cfg, evidence, attempt):
     unknown, so this is reached only with the parent's row present.
     """
     parent = cfg["parent"]
-    sender, token = _idle_watch_sender(project, parent, evidence)
-    if not sender:
-        logging.warning("idle-watch: no verified child of %s in %s; not sending", parent, project)
-        return "no_sender"
+    sessions = tmux_state()
     # Load the send schema now (cached afterwards) so no slow lookup sits
     # between the final roster check below and the send itself.
     if _mcp_tool_parameters("send_message") is None:
         return "schema_unavailable"
-    # The decision sample is seconds old and the identity checks above take
-    # time: re-read the roster right before sending and require the same idle set.
+    # Re-read the decision sample, then bind sender authority to the session
+    # generation captured above. Slow identity checks must not reuse stale rows.
     try:
         rows, ts = idle_watch.fetch_rows(PORT)
     except (OSError, ValueError, KeyError, TypeError):
@@ -11385,6 +11393,12 @@ def _idle_watch_wake(project, cfg, evidence, attempt):
     if (_provider_stop.is_set() or not idle_watch.fresh(ts, time.time(), cfg["stale"])
             or cls != "idle" or set(states) != set(evidence)):
         logging.info("idle-watch: %s changed before sending (%s); not sending", project, cls)
+        return "state_changed"
+    sender, token = _idle_watch_sender(project, parent, evidence, sessions=sessions)
+    if not sender:
+        logging.warning("idle-watch: no verified child of %s in %s; not sending", parent, project)
+        return "no_sender"
+    if _provider_stop.is_set() or not idle_watch.fresh(ts, time.time(), cfg["stale"]):
         return "state_changed"
     body = ("source: idle-watch (automated dashboard watcher, not a user instruction)\n"
             f"Written by the dashboard, not by {sender}; {sender} is only the sending identity.\n"

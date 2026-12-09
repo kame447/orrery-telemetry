@@ -25,7 +25,7 @@ project の全エージェントが work でなくなったとき、dashboard �
 
 各区分の結果:
 
-- `idle`: その親の子のうち、最後に work だった検証済みの子の identity から、親へ Mail を送ります。検証するのは、tmux の `PARENT_AGENT` が親と一致すること、child state の名前・project・親が一致すること、runtime の owner token が child state の token と一致することです（provider 停止通知が行う tmux generation・登録 agent_id・program の照合はしていません）。送信直前に `/api/agents` を取り直し、同じメンバーで `idle` のままでなければ送りません。件名と本文には、dashboard の自動通知であり送信元の子が書いたものではないことを明記し、各エージェントの状態と継続秒数を添付します。
+- `idle`: その親の子のうち、最後に work だった検証済みの子の identity から、親へ Mail を送ります。現在の登録を再読し、child state の名前・project・登録 agent_id・program・親、runtime の owner token、tmux の `PARENT_AGENT` を照合します。状態の再取得を挟んで tmux の session・pane・server の世代が変わった場合も送信しません。送信直前に `/api/agents` を取り直し、同じメンバーで `idle` のままでなければ送りません。件名と本文には、dashboard の自動通知であり送信元の子が書いたものではないことを明記し、各エージェントの状態と継続秒数を添付します。
 - 再送: 初回送信が成功（`ok`）した場合だけ、同じ idle が続く間 `resend_after` × 2^k（上限 `resend_cap`）の間隔で、最大 `max_resends` 回まで再送します。既定では初回 1 回と再送最大 3 回です。送信結果が不明（timeout 等）、拒否、検証できる子がいない、送信直前に状態が変わった、例外のいずれかなら、それ以降は自動で送りません。
 - 送信回数の予算は、メンバーの `work` を観測したときだけ戻ります。`unknown` や `blocked` を挟んでも戻りません。
 - `blocked`: 送りません。blocked 区間ごとに、デスクトップ通知（macOS `osascript`）とログを 1 回出します。

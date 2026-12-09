@@ -246,7 +246,8 @@ def test_invalid_setting_disables_only_that_project(tmp_path, key, value):
 
 def _server_rig(monkeypatch, live_rows, mcp_result):
     sent = []
-    monkeypatch.setattr(server, "_idle_watch_sender", lambda *a: ("Kid", "tok"))
+    monkeypatch.setattr(server, "_idle_watch_sender", lambda *a, **kw: ("Kid", "tok"))
+    monkeypatch.setattr(server, "tmux_state", lambda: {})
     monkeypatch.setattr(server, "_mcp_tool_parameters", lambda tool: {"to"})
     monkeypatch.setattr(server.idle_watch, "fetch_rows", lambda port: (live_rows, 1000.0))
     monkeypatch.setattr(server.time, "time", lambda: 1000.0)
@@ -333,3 +334,50 @@ def test_duplicate_member_cannot_overwrite_work_or_approval_with_idle(name, prev
     g = Rig()
     g.run(observed, 10)
     assert not g.wakes
+
+
+def _sender_rig(monkeypatch):
+    from types import SimpleNamespace
+    from hooks import child_resume
+
+    state = dict(agent_name="Kid", agent_id=1, project_key=P, program="codex",
+                 parent_agent="Parent", registration_token="owner")
+    registration = dict(id=1, program="codex")
+    session = dict(created=100, session_id="$2", pane_pid=42, server_pid=10)
+    index = SimpleNamespace(load=lambda: True,
+        by_project={(P, "Kid"): registration, (P, "Parent"): dict(id=3, program="claude")},
+        project_by_name={"Kid": P, "Parent": P})
+    monkeypatch.setattr(server, "_tmux", lambda args: "PARENT_AGENT=Parent")
+    monkeypatch.setattr(server, "tmux_state", lambda: {"Kid": session})
+    monkeypatch.setattr(server, "_RegistrationIndex", lambda: index)
+    monkeypatch.setattr(server, "_child_resume_module", lambda: SimpleNamespace(
+        _load_state=lambda path: state, _validate_identity=child_resume._validate_identity))
+    monkeypatch.setattr(server, "_runtime_agent_token", lambda name: "owner")
+    return state, registration, session
+
+
+def test_sender_rejects_a_child_state_from_an_old_registration(monkeypatch):
+    _, registration, _ = _sender_rig(monkeypatch)
+    registration["id"] = 2
+    assert server._idle_watch_sender(P, "Parent", EV) == ("", "")
+
+
+def test_sender_accepts_only_the_current_registration_and_program(monkeypatch):
+    _, registration, _ = _sender_rig(monkeypatch)
+    assert server._idle_watch_sender(P, "Parent", EV) == ("Kid", "owner")
+    registration["program"] = "claude"
+    assert server._idle_watch_sender(P, "Parent", EV) == ("", "")
+
+
+@pytest.mark.parametrize("changed", ["created", "pane_pid", "server_pid"])
+def test_sender_rejects_a_replaced_tmux_generation(monkeypatch, changed):
+    _, _, session = _sender_rig(monkeypatch)
+    prior = {"Kid": {**session, changed: session[changed] - 1}}
+    assert server._idle_watch_sender(P, "Parent", EV, sessions=prior) == ("", "")
+
+
+@pytest.mark.parametrize("field,value", [("id", None), ("program", None), ("program", "")])
+def test_sender_requires_a_complete_current_registration(monkeypatch, field, value):
+    _, registration, _ = _sender_rig(monkeypatch)
+    registration[field] = value
+    assert server._idle_watch_sender(P, "Parent", EV) == ("", "")
