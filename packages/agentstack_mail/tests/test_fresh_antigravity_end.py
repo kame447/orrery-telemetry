@@ -66,7 +66,7 @@ def runner_cleanup(tmp_path, monkeypatch):
         state['events'].append((name, arguments))
         return {}
 
-    runner.client = SimpleNamespace(context_digest='fixture-context', context=runner.expected, call=call)
+    runner.client = SimpleNamespace(path=tmp_path / 'context.json', context_digest='fixture-context', context=runner.expected, call=call)
 
     def verify(client, root, run, *, runner_pid):
         assert client is runner.client and root == ROOT and run == runner.run
@@ -88,7 +88,7 @@ def runner_cleanup(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('exit_before_signal', [True, False])
-def test_runner_reaps_proven_exit_before_releasing_reservations(runner_cleanup, monkeypatch, exit_before_signal):
+def test_runner_reaps_group_exit_but_retains_started_reservations(runner_cleanup, monkeypatch, exit_before_signal):
     runner, state, resources = runner_cleanup
     if exit_before_signal:
         state['status'] = 'Z'
@@ -104,7 +104,8 @@ def test_runner_reaps_proven_exit_before_releasing_reservations(runner_cleanup, 
     assert len(state['signals']) == (0 if exit_before_signal else 1)
     assert runner.native_code == 0
     assert state['events'] == ['wait', 'verify']
-    assert (runner.state / 'release-ready.json').is_file()
+    assert (runner.state / 'reservation-hold.json').is_file()
+    assert not (runner.state / 'release-ready.json').exists()
     assert (runner.state / 'native-ended.json').is_file()
 
 
@@ -183,14 +184,27 @@ def test_nonchild_without_task_closes_normally(runner_cleanup, monkeypatch):
 
 
 
+def _nonstarted_cleanup(runner, state, monkeypatch):
+    runner.process = None
+    def verify(*args, **kwargs):
+        state['events'].append('verify')
+        return {'kind': native_end.KIND, 'state': 'not-started', 'record_digest': 'fixture'}
+    monkeypatch.setattr(native_end, 'verify_native_ended', verify)
+
+
+@pytest.mark.parametrize('started', [True, False])
 @pytest.mark.parametrize('failure', [None, 'verify', 'publish', 'task', 'receipt', 'missing'])
-def test_launcher_closes_before_releasing_reservations(runner_cleanup, monkeypatch, failure):
+def test_launcher_closes_before_not_started_release_and_retains_started_leases(
+        runner_cleanup, monkeypatch, failure, started):
     runner, state, resources = runner_cleanup
     state['status'] = 'Z'
+    if not started:
+        _nonstarted_cleanup(runner, state, monkeypatch)
     runner.close()
     task = {'spawn_id': 'fixture-spawn', 'resources': resources}
-    assert state['events'] == ['wait', 'verify']
-    receipt = runner.state / 'release-ready.json'
+    before = ['wait', 'verify'] if started else ['verify']
+    assert state['events'] == before
+    receipt = runner.state / ('reservation-hold.json' if started else 'release-ready.json')
     if failure == 'verify':
         def refuse(*args, **kwargs):
             raise B1Error('FRESH_ANTIGRAVITY_GROUP_ALIVE')
@@ -200,15 +214,14 @@ def test_launcher_closes_before_releasing_reservations(runner_cleanup, monkeypat
             raise OSError('fixture publication failure')
         monkeypatch.setattr(native_end, '_write_private', refuse)
     elif failure == 'task':
-        monkeypatch.setattr(fresh_child, 'launch_task', lambda _: (
-            dict(task, resources=['/other']), None))
+        monkeypatch.setattr(fresh_child, 'launch_task', lambda _: (dict(task, resources=['/other']), None))
     elif failure == 'receipt':
         replace(receipt, dict(_read_private(receipt), task_digest='changed'))
     elif failure == 'missing':
         receipt.unlink()
 
     def finalize():
-        native_end.finalize_native_launch(runner.client, ROOT, runner.run,
+        return native_end.finalize_native_launch(runner.client, ROOT, runner.run,
             runner_pid=os.getpid(), code=130, intent=runner.intent, task=task)
 
     if failure not in (None, 'missing'):
@@ -217,15 +230,21 @@ def test_launcher_closes_before_releasing_reservations(runner_cleanup, monkeypat
         assert not (runner.run / 'ended.json').exists()
         assert all(not isinstance(event, tuple) for event in state['events'])
     else:
-        finalize()
+        held = finalize()
         assert _read_private(runner.run / 'ended.json')['exit_code'] == 130
-        assert state['events'] == ['wait', 'verify', 'verify'] + (
-            [('release_reservations', {'file_reservation_ids': [7]})] if failure is None else [])
+        releases = [('release_reservations', {'file_reservation_ids': [7]})]
+        assert state['events'] == before + ['verify'] + (releases if not started and failure is None else [])
+        if started and failure is None:
+            assert held['reason'] == 'native-group-ended-descendants-unverified'
+            assert held['termination_scope'] == 'recorded-native-process-group'
+            assert held['manual_release']['arguments'] == {'file_reservation_ids': [7]}
+        else:
+            assert held is None
 
 
-def test_release_failure_after_closure_is_not_retried(runner_cleanup, monkeypatch):
+def test_release_failure_after_nonstarted_closure_is_not_retried(runner_cleanup, monkeypatch):
     runner, state, resources = runner_cleanup
-    state['status'] = 'Z'
+    _nonstarted_cleanup(runner, state, monkeypatch)
     runner.close()
     task = {'spawn_id': 'fixture-spawn', 'resources': resources}
     calls = []
@@ -238,13 +257,34 @@ def test_release_failure_after_closure_is_not_retried(runner_cleanup, monkeypatc
     def finalize():
         native_end.finalize_native_launch(runner.client, ROOT, runner.run,
             runner_pid=os.getpid(), code=130, intent=runner.intent, task=task)
-
     with pytest.raises(OSError, match='uncertain Mail'):
         finalize()
     assert _read_private(runner.run / 'ended.json')['exit_code'] == 130
     with pytest.raises(FileExistsError):
         finalize()
     assert calls == [('release_reservations', {'file_reservation_ids': [7]})]
+
+
+def test_started_run_cannot_use_an_automatic_release_receipt(runner_cleanup):
+    runner, state, resources = runner_cleanup
+    state['status'] = 'Z'
+    runner.close()
+    (runner.state / 'reservation-hold.json').unlink()
+    task = {'spawn_id': 'fixture-spawn', 'resources': resources}
+    observation = _read_private(runner.state / 'native-ended.json')['observation']
+    _write_private(runner.state / 'release-ready.json',
+                   native_end.release_ready(runner.client, runner.run, runner.intent, task, observation))
+    with pytest.raises(B1Error, match='FRESH_LAUNCH_OUTCOME_UNKNOWN'):
+        native_end.finalize_native_launch(runner.client, ROOT, runner.run,
+            runner_pid=os.getpid(), code=130, intent=runner.intent, task=task)
+    assert not (runner.run / 'ended.json').exists()
+    assert all(not isinstance(event, tuple) for event in state['events'])
+
+
+def test_manual_release_requires_explicit_confirmation():
+    with pytest.raises(B1Error, match='FRESH_ANTIGRAVITY_DESCENDANTS_CONFIRM_REQUIRED'):
+        native_end.release_native_reservations(None, None, None)
+
 
 @pytest.mark.parametrize('ids,identity_ok,truncated,accepted', [
     ([], True, False, True), ([7, 19], True, False, True),
@@ -287,13 +327,11 @@ def test_missing_snapshot_retains_reservation(runner_cleanup):
     runner, state, resources = runner_cleanup
     state['status'] = 'Z'
     del runner.intent['child_reservation_ids']
-    runner.close()
-    task = {'spawn_id': 'fixture-spawn', 'resources': resources}
-    with pytest.raises(B1Error, match='FRESH_LAUNCH_OUTCOME_UNKNOWN'):
-        native_end.finalize_native_launch(runner.client, ROOT, runner.run,
-            runner_pid=os.getpid(), code=130, intent=runner.intent, task=task)
+    with pytest.raises(B1Error, match='FRESH_ANTIGRAVITY_LEASE_SNAPSHOT_INVALID'):
+        runner.close()
     assert not (runner.run / 'ended.json').exists()
-    assert state['events'] == ['wait', 'verify', 'verify']
+    assert not (runner.state / 'reservation-hold.json').exists()
+    assert state['events'] == ['wait', 'verify']
 
 
 def native_record(fixture, *, pid=201, start='native-birth'):
@@ -677,3 +715,11 @@ def test_supervisor_never_releases_the_gate_when_runner_is_lost_after_capture(mo
     finally:
         connection.close()
     assert events == ['capture', 'wait'] and gate_writes == []
+
+
+def test_manual_release_cli_requires_confirmation_before_reading_context():
+    from agentstack_mail.fresh_client import main
+    with pytest.raises(SystemExit) as error:
+        main(['release-native-reservations', '--context', '/missing/context.json',
+              '--wrapper-root', '/missing/wrapper', '--launch-id', 'missing'])
+    assert error.value.code == 2

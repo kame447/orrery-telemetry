@@ -509,8 +509,12 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
         # must not strand a run whose actual wait/required child checks finished.
         if antigravity:
             from .fresh_antigravity_end import finalize_native_launch
-            finalize_native_launch(client, root, run, runner_pid=process.pid,
-                                   code=code, intent=intent, task=task)
+            held = finalize_native_launch(client, root, run, runner_pid=process.pid,
+                                          code=code, intent=intent, task=task)
+            if held and held['manual_release']['arguments']['file_reservation_ids']:
+                print('FRESH ANTIGRAVITY: native process group ended; declared reservations retained '
+                      'until detached work is confirmed stopped. Release details: ' +
+                      str(run / 'antigravity/reservation-hold.json'), file=sys.stderr)
         else:
             _write_private(run / 'ended.json', {'launch_id': launch_id, 'exit_code': code})
         if code == 0:

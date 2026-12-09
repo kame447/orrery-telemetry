@@ -1,4 +1,4 @@
-"""Prove the native agy process group ended before releasing its resources."""
+"""Prove native group closure and bind explicit release of retained resources."""
 from __future__ import annotations
 
 import asyncio
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import runpy
 import time
+from uuid import UUID, uuid4
 
 from .fresh_runtime import _directory, _read_private, _write_private
 from .storage_origin_contract import B1Error, digest
@@ -102,10 +103,10 @@ def _observation(record, native):
         group={'pgid': record['pgid'], 'state': 'empty'})
 
 
-def valid_native_observation(client, wrapper_root, run, value):
+def valid_native_observation(client, wrapper_root, run, value, *, runner_pid=None):
     """Validate historical proof without treating later PID reuse as a live run."""
     try:
-        _, record, native = _record(client, wrapper_root, run, require_current=False)
+        _, record, native = _record(client, wrapper_root, run, runner_pid=runner_pid, require_current=False)
         if native:
             _require_cleanup(run / 'antigravity', record)
         return value == _observation(record, native)
@@ -193,39 +194,136 @@ def release_ready(client, run, intent, task, observation):
                 observation_digest=digest(observation), **identity(client))
 
 
-def finalize_native_launch(client, root, run, *, runner_pid, code, intent, task):
-    """Publish durable closure before making a child reservation reusable.
+def reservation_hold(client, run, intent, task, observation, *, request_id=None):
+    """Bind a manual release recipe; group cleanup proves no detached-child claim."""
+    request_id = str(uuid4()) if request_id is None else request_id
+    try:
+        if str(UUID(request_id)) != request_id:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        raise B1Error('FRESH_ANTIGRAVITY_RELEASE_BINDING_MISMATCH') from None
+    record = release_ready(client, run, intent, task, observation)
+    record.update(kind='orrery-fresh-antigravity-reservation-hold-v1',
+                  state='retained-at-exit',
+                  reason='native-group-ended-descendants-unverified',
+                  termination_scope='recorded-native-process-group',
+                  context_path=str(client.path),
+                  manual_release=dict(command='release-native-reservations',
+                    requires_descendants_stopped_confirmation=True,
+                    tool='release_reservations', request_id=request_id,
+                    arguments={'file_reservation_ids': checked_release_ids(
+                        intent.get('child_reservation_ids'))}))
+    return record
 
-    A missing runner release receipt means retain; do not infer eligibility.
-    A failed Mail release after closure is not automatically retried: a later
-    reservation may already have been created for the same path.
-    """
+
+def _check_release_binding(client, run, intent, task, observation):
     from .fresh_child import launch_task
-    from .fresh_end import present
     from .fresh_launch import identity
+    current_task, _ = launch_task(client)
+    if (task is None or current_task != task
+            or task.get('spawn_id') != intent.get('child_spawn_id')
+            or not task.get('resources')
+            or intent.get('resume_session_id') is not None
+               and observation.get('state') == 'not-started'
+            or _read_private(run / 'antigravity/native-ended.json') != dict(
+                launch_id=run.name, context_digest=client.context_digest,
+                **identity(client), observation=observation)):
+        raise B1Error('FRESH_ANTIGRAVITY_RELEASE_BINDING_MISMATCH')
+    return checked_release_ids(intent.get('child_reservation_ids'))
 
+
+def finalize_native_launch(client, root, run, *, runner_pid, code, intent, task):
+    """Record native-group closure, automatically releasing only a non-start.
+
+    A completed group cannot prove that a double-forked descendant has stopped.
+    Started runs therefore retain their pinned leases for an explicit owner
+    operation. Missing runner proof also retains; never infer eligibility.
+    """
+    from .fresh_end import present
     try:
         observation = verify_native_ended(client, root, run, runner_pid=runner_pid)
         state = run / 'antigravity'
-        receipt = state / 'release-ready.json'
+        automatic = observation.get('state') == 'not-started'
+        receipt = state / ('release-ready.json' if automatic else 'reservation-hold.json')
         release_ids = []
+        held = None
         if present(receipt):
-            current_task, _ = launch_task(client)
-            if (task is None or current_task != task
-                    or task.get('spawn_id') != intent.get('child_spawn_id')
-                    or not task.get('resources')
-                    or intent.get('resume_session_id') is not None
-                       and observation.get('state') == 'not-started'
-                    or _read_private(state / 'native-ended.json') != dict(
-                        launch_id=run.name, context_digest=client.context_digest,
-                        **identity(client), observation=observation)
-                    or _read_private(receipt) != release_ready(client, run, intent, task, observation)):
+            ids = _check_release_binding(client, run, intent, task, observation)
+            value = _read_private(receipt)
+            if automatic:
+                expected = release_ready(client, run, intent, task, observation)
+                release_ids = ids
+            else:
+                expected = reservation_hold(client, run, intent, task, observation,
+                    request_id=value.get('manual_release', {}).get('request_id'))
+                held = value
+            if value != expected:
                 raise B1Error('FRESH_ANTIGRAVITY_RELEASE_BINDING_MISMATCH')
-            release_ids = checked_release_ids(intent.get('child_reservation_ids'))
-    except (B1Error, OSError, ValueError, KeyError, TypeError):
+        elif not automatic and present(state / 'release-ready.json'):
+            # An old or misplaced automatic-release receipt is not authority
+            # to release a started provider's resources.
+            raise B1Error('FRESH_ANTIGRAVITY_RELEASE_BINDING_MISMATCH')
+    except (B1Error, OSError, ValueError, KeyError, TypeError, AttributeError):
         raise B1Error('FRESH_LAUNCH_OUTCOME_UNKNOWN', launch_id=run.name) from None
     _write_private(run / 'ended.json', {'launch_id': run.name, 'exit_code': code})
-    if release_ids:
-        # ID selection remains safe if the same actor releases and reacquires
-        # a path after launch. Never resolve the paths again during closure.
+    if release_ids and observation.get('state') == 'not-started':
         asyncio.run(client.call('release_reservations', {'file_reservation_ids': release_ids}))
+    return held
+
+
+def release_native_reservations(client, wrapper_root, launch_id, *, confirm_descendants_stopped=False):
+    """Explicitly release this closed current launch's fixed owned row IDs.
+
+    This does not stop processes, create owner cleanup evidence, or close an
+    unknown run. Confirmation refers to detached work that OS group observation
+    cannot discover. The authenticated RPC retains the original request ID.
+    """
+    from .fresh_child import launch_task
+    from .fresh_end import read_run_end, run_directory, validate_intent
+    from .fresh_launch import layout, native_id, operation, root_path
+    from .fresh_proxy import verified_owner
+    if confirm_descendants_stopped is not True:
+        raise B1Error('FRESH_ANTIGRAVITY_DESCENDANTS_CONFIRM_REQUIRED')
+    launch_id = native_id(launch_id)
+    root = root_path(wrapper_root)
+    asyncio.run(verified_owner(client))
+    base = layout(client)
+    with operation(base):
+        client._load()
+        if _read_private(base / 'current.json') != {'launch_id': launch_id}:
+            raise B1Error('FRESH_RESOLVE_NOT_CURRENT')
+        run = base / 'runs' / launch_id
+        run_directory(client, run)
+        intent = _read_private(run / 'intent.json')
+        validate_intent(client, run, intent)
+        if intent.get('provider') != 'antigravity' or intent.get('wrapper_root') != str(root):
+            raise B1Error('FRESH_LAUNCH_BINDING_MISMATCH')
+        if read_run_end(client, run) is None:
+            raise B1Error('FRESH_LAUNCH_OUTCOME_UNKNOWN', launch_id=launch_id)
+        state = run / 'antigravity'
+        native_end = _read_private(state / 'native-ended.json')
+        observation = native_end.get('observation')
+        process_record = _read_private(state / 'native-process.json')
+        if not isinstance(process_record, dict) or not valid_native_observation(
+                client, root, run, observation, runner_pid=process_record.get('runner_pid')):
+            raise B1Error('FRESH_ANTIGRAVITY_RELEASE_BINDING_MISMATCH')
+        task, _ = launch_task(client)
+        ids = _check_release_binding(client, run, intent, task, observation)
+        record = _read_private(state / 'reservation-hold.json')
+        manual = record.get('manual_release') if isinstance(record, dict) else None
+        if not isinstance(manual, dict):
+            raise B1Error('FRESH_ANTIGRAVITY_RELEASE_BINDING_MISMATCH')
+        request_id = manual.get('request_id')
+        if record != reservation_hold(client, run, intent, task, observation, request_id=request_id):
+            raise B1Error('FRESH_ANTIGRAVITY_RELEASE_BINDING_MISMATCH')
+        # Reauthenticate after reading durable proof. The launch mutex prevents
+        # another local launch from reusing these rows during the operation.
+        asyncio.run(verified_owner(client))
+        client._load()
+        if record != reservation_hold(client, run, intent, task, observation, request_id=request_id):
+            raise B1Error('FRESH_ANTIGRAVITY_RELEASE_BINDING_MISMATCH')
+        if not ids:
+            return dict(ok=True, launch_id=launch_id, request_id=request_id, result=None, no_pinned_reservations=True)
+        result = asyncio.run(client.call('release_reservations',
+            record['manual_release']['arguments'], request_id=request_id))
+        return dict(ok=True, launch_id=launch_id, request_id=request_id, result=result)

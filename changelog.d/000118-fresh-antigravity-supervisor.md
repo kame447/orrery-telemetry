@@ -1,0 +1,7 @@
+### Fresh Antigravityの終了監督と宣言予約の明示解放
+
+native CLIを独立したsupervisorとguardianで監督し、runnerの異常終了後も所有したprocess groupの終了を確認します。起動前のID確認・安全なPython検索path・過去hookの照合を強化しました。
+
+process groupを離れて親が付け替わった子孫の停止は、後の一覧だけでは証明できません。native開始済みの宣言予約は保持し、保持理由と固定した予約行IDを記録します。派生処理の停止を確認した操作者は`release-native-reservations --confirm-descendants-stopped`で現行launch・本人・終了証跡を再照合して明示解放できます。native未開始の新規launchだけは自動回収を維持します。
+
+Freshの`check_reservations`は、完全一致する本人の予約行IDと切り詰めの有無も返します。安全な終了解決の証拠を失ったrunの自動復旧や、任意子孫に対するOS隔離は含みません。

@@ -116,8 +116,32 @@ fresh 起動は公式 `agy --input-format stream-json --output-format stream-jso
 
 Mail通知は保護されたprivate socketで待機中のrunnerを起こし、本人のpendingを正規APIから取得して次のstream turnへ渡します。送信、通知引渡し、既読、ACK、モデルの仕事完了は別の事実です。通知の引渡しだけで既読やACKを付けません。busy中に受けたwakeは現在のturnが終わってから再確認します。
 
-fresh の native CLI はrunnerと独立した専用supervisorが直接の親として保持します。起動時はprivate gateを閉じたままPID・起動時刻・UID・process groupを照合し、起動証跡の保存に成功してからCLIをexecします。runnerとのprivate lifetime channelが閉じるとsupervisorは終了処理を行います。観測不能なら未回収の直接の子を保持して再確認し、無関係なgroupを推測で停止しません。runnerの待機がtimeoutしてもsupervisorを強制終了しないため、持続する観測不能は運用上の調査が必要です。supervisor自体が強制終了した場合まで自動復旧を保証するものではありません。
+### 終了と宣言予約
 
-終了時はこの起動が作ったnative process groupの消滅と、直接のsupervisorによる起動証跡に束縛されたcleanup receiptの両方を確認してから、この子に宣言した予約だけを解放します。観測されたgroup離脱、receipt欠落・不整合、guard喪失は終了不明として予約を保持します。 native gateの解放後は、leaderがzombieで他のgroup memberが残っていないことをguardian自身が明示応答した場合にのみsupervisorがcleanup receiptを発行します。この応答を得られない強制group停止では、groupが空でも予約を保持します。`resolve-ended` もreceiptのないnative起動をgroup消滅だけで閉じません。過去の正常終了・明示終了解決を再利用するときも、native起動のcleanup receiptの存在と一致を再検証します。過去のPIDを再観測して終了とみなすことはしません。任意の子孫の離脱を完全に防ぐOS隔離ではなく、receiptを得られない故障の安全な復旧方法は未確立です。子の起動・再開前に、本人認証済みの確認で宣言pathに完全一致する有効な自身の予約行IDを上限付きで取得し、起動intentに固定します。終了時はそのIDだけを解放し、pathによる再選択や結果不明の解放の再試行を行いません。読み取り専用の再開などで取得結果が空なら解放しません。取得証跡の欠落・不正・切り詰めは拒否します。起動後の同一actorによる解放・再取得を含む新しい予約行は別途管理が必要です。同じ行の延長は新しい行世代とは扱いません。別のprocess、既存サービス、旧Mailは停止しません。実CLI・MCP・追加指示・編集guard・終了を確認した範囲と、模擬providerによる回帰試験を区別して受け入れます。
+fresh の native CLI はrunnerと独立した専用supervisorが直接の親として保持します。private gateを閉じたままPID・起動時刻・UID・process groupを照合し、起動証跡を保存してからCLIをexecします。runnerとのprivate lifetime channelが閉じるとsupervisorは終了処理を行います。観測不能なら未回収の直接の子を保持して再確認し、推測で別のgroupを停止しません。runnerの待機がtimeoutしてもsupervisorを強制終了せず、持続する観測不能は調査対象として残します。runnerはSIGINT・SIGTERM・SIGHUPで通常の終了処理を通ります。
 
-runner は引き続き SIGINT・SIGTERM・SIGHUP で通常の終了処理を通ります。supervisor または guardian の強制終了だけを根拠に、対応する cleanup 証拠のない予約を解放することはありません。
+監督したnative process groupの終了と、任意の派生process全体の停止は別の事実です。子がsetsidとforkでgroupを離れ、既に親が付け替わった場合、後のprocess一覧から元の子孫だったことを復元できません。guardianがleaderのzombie化とgroup内の他メンバー不在を確認して返す応答、supervisorのcleanup receipt、`native-ended.json`は監督したgroupの終了証拠であり、全子孫停止の保証ではありません。
+
+| 終了時の状態 | 宣言予約の扱い |
+| --- | --- |
+| nativeを一度も起動していない新規launch | 起動前に固定した本人の予約行IDだけを自動回収する |
+| native開始済みでgroupの正常終了証拠がある | 予約を保持し、派生処理の停止を確認した操作者が明示解放する |
+| 起動できなかったresume、guard喪失、receipt欠落・不整合、観測されたgroup離脱 | 自動解放しない。終了不明をgroup空だけで正常扱いしない |
+
+予約には通常の有効期限があり、この変更は期限を無限に延長しません。起動前の本人認証付き確認で、宣言pathに完全一致する有効な自身の予約行IDを上限付きで固定します。起動後に同じactorが解放・再取得した新しい行や、別actorの予約をpathから探し直して解放しません。同じ行の延長は新しい行世代とは扱いません。取得結果が空なら何も解放せず、欠落・不正・切り詰めは拒否します。
+
+native開始済みの正常終了時は、`launch/runs/<launch-id>/antigravity/reservation-hold.json`に保持理由、`termination_scope=recorded-native-process-group`、固定ID、本人contextとintentのdigest、明示操作用のrequest IDを記録し、端末にその場所を表示します。`retained-at-exit`は終了時の記録であり、その後の解放・有効期限後まで現在の予約状態を表すものではありません。
+
+派生したバックグラウンド処理も終了したことを操作者が確認した後に、次を明示実行します。実際のcontext・リポジトリ・launch IDへ置き換えてください。このコマンド自体は任意の派生processを発見・停止しません。
+
+```sh
+python -P -m agentstack_mail.fresh_client release-native-reservations \
+  --context /absolute/client/context.json \
+  --wrapper-root /absolute/orrery-telemetry \
+  --launch-id LAUNCH_ID \
+  --confirm-descendants-stopped
+```
+
+コマンドは現行launch、本人認証、context・intent・task、終了証跡、固定IDを再照合し、元のIDだけを正規の`release_reservations`へ渡します。古いlaunchや書き換わったcontext/証跡は拒否します。結果が不明でも自動では再試行しません。操作者が同じコマンドを再実行した場合は保存済みの同一request IDを使い、別の予約への再選択や新しいIDによる二重実行を避けます。終了不明のrunを勝手に閉じたり、supervisorのreceiptを作成したりする操作ではありません。
+
+`resolve-ended`もnative開始済みのrunは元のcleanup receiptを要求します。guardやsupervisorの喪失後にreceiptを得られないrunの安全な終了解決は、この段階では未実装です。観測不能な対象を推測で停止したり、証跡を書き換えて解決したことにしてはいけません。別のprocess、既存サービス、旧Mailは停止しません。実CLIでの確認と、模擬providerによる回帰試験は区別して受け入れます。
