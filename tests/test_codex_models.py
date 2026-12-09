@@ -786,6 +786,7 @@ def test_timed_out_probe_survives_group_cleanup_denied(monkeypatch, pipe_stays_o
     def denied(*args):
         raise PermissionError("fixture group cleanup denied")
     monkeypatch.setattr(models, "os", SimpleNamespace(name=platform_name, killpg=denied))
+    monkeypatch.setattr(models, "signal", SimpleNamespace(SIGKILL=9))
     assert models._capture(["fixture"], 0.1) is None
     assert process.killed
     if pipe_stays_open:
