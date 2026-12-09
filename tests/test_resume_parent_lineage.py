@@ -46,8 +46,8 @@ def test_the_parent_survives_exit_and_reaches_the_resumed_proxy(resume, parent):
     result = server.do_resume(NAME)
 
     assert result["ok"], result
-    assert f"PARENT_AGENT={PARENT}" in launches[0]
-    assert f"export PARENT_AGENT={PARENT};" in launches[0][-1]
+    assert f"PARENT_AGENT={parent}" in launches[0]
+    assert f"export PARENT_AGENT={shlex.quote(parent)};" in launches[0][-1]
     config = json.loads((runtime / "child-agents" / f"{NAME}.mcp.json").read_text())
     assert config["mcpServers"]
     for proxy in config["mcpServers"].values():
