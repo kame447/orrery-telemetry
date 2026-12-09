@@ -32,6 +32,7 @@
 
 ### デザイン・ライセンス来歴
 - [デザイン言語](design.md) — Telemetry Dashboard の配色・タイポグラフィ・UI 原則
+- [実験的な永続グラフ集計（英語・既定無効）](experimental-graph-aggregate.md) — Mail 集計を append 時に維持する opt-in の仕組み
 - [第三者コンポーネント](third-party.md) — 同梱 ORRERY Mail と第三者ソフトウェアの来歴・ライセンス
 
 ### ORRERY Mail 設計ノート

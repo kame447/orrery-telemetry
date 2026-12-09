@@ -144,7 +144,7 @@ def test_views_and_controls_agree_on_native_liveness(monkeypatch, tmp_path, aliv
         agent_name=name, program='dsh', harness='dsh', harness_backend='strata')))
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(tmp_path))
     monkeypatch.setattr(server, 'tmux_state', lambda: {name: session})
-    monkeypatch.setattr(server, 'agentmail_state', lambda: ({name: registration}, {}))
+    monkeypatch.setattr(server, 'agentmail_state', lambda **_: ({name: registration}, {}))
     monkeypatch.setattr(server, '_mail_agent_for', lambda _: registration)
     monkeypatch.setattr(server, '_process_tree_snapshot', lambda: ({10: 'node'}, {}))
     monkeypatch.setattr(server, '_agent_process_alive', lambda *a: alive)
