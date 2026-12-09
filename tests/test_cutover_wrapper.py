@@ -215,7 +215,7 @@ def test_run_dry_run_makes_zero_writes_and_no_stops(tmp_path, capsys):
     assert list(home.rglob("*")) == []
 
 
-def test_run_apply_failure_without_manifest_restarts_and_clears_sentinel(tmp_path, capsys):
+def test_run_apply_failure_without_manifest_keeps_maintenance(tmp_path, capsys):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     partial = home / cw.BACKUPS_REL / "run-partial"
@@ -231,14 +231,15 @@ def test_run_apply_failure_without_manifest_restarts_and_clears_sentinel(tmp_pat
 
     rc = cw.main(["run", "--home", str(home), "--json"], controller=ctrl, cli_runner=runner)
     payload = json.loads(capsys.readouterr().out)
-    assert rc == cw.EXIT_BLOCKED
-    assert payload["status"] == "BLOCKED"
-    assert payload["reason"] == "CUTOVER_APPLY_BLOCKED"
+    assert rc == cw.EXIT_UNKNOWN
+    assert payload["status"] == "CUTOVER_RECOVERY_REQUIRED"
+    assert payload["rollback_command"] == ""
+    assert payload["recovery_steps"] == []
     assert payload["backup"] == ""
-    assert not (home / cw.SENTINEL_REL).exists()
+    assert json.loads((home / cw.SENTINEL_REL).read_text())["phase"] == "recovery_required"
     assert partial.is_dir()
     starts = {name for op, name in ctrl.events if op == "start"}
-    assert starts == {svc.id for svc in _sample_services()}
+    assert starts == set()
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
@@ -264,7 +265,7 @@ def test_run_rehearses_stage_before_stopping(tmp_path, capsys, monkeypatch, dry_
     assert rc == cw.EXIT_BLOCKED
     assert payload["status"] == "BLOCKED"
     assert payload["reason"] == "CUTOVER_STAGE_FAILED"
-    assert [args[0] for args in calls] == ["plan", "rehearse"]
+    assert [args[0] for args in calls] == (["plan", "rehearse"] if dry_run else ["plan", "plan", "rehearse"])
     assert ctrl.events == []
     assert not (home / cw.SENTINEL_REL).exists()
 
@@ -352,7 +353,7 @@ def test_run_apply_plan_blocked_with_publishing_backup_keeps_recovery_required(t
     home.mkdir(mode=0o700)
     backup_dir = home / cw.BACKUPS_REL / "run-blocked1"
     backup_dir.mkdir(parents=True, mode=0o700)
-    (backup_dir / "manifest.json").write_text(json.dumps({"phase": "publishing"}), encoding="utf-8")
+    (backup_dir / "manifest.json").write_text(json.dumps({"schema_version": 1, "home": str(home), "phase": "publishing"}), encoding="utf-8")
     ctrl = FakeController(_sample_services())
     plan = _plan("ready", "MANAGED_PROJECT_SCOPE", 0)
 
@@ -385,12 +386,14 @@ def test_run_happy_path_sentinel_mode_service_order_and_cleanup(tmp_path, capsys
             return _proc(0, stdout=json.dumps(plan))
         assert args == ["apply", "--home", str(home.resolve()), "--writers-stopped", "--canonical-project-id", "1"]
         assert (home / cw.SENTINEL_REL).is_file()
+        backup_dir.mkdir(parents=True, mode=0o700)
+        _json_file(backup_dir / "manifest.json", {"schema_version": 1, "home": str(home), "phase": "committed"})
         return _proc(0, stdout=f"CUTOVER_COMPLETE ({backup_dir})\n")
 
     rc = cw.main(["run", "--home", str(home), "--canonical-project-id", "1"], controller=ctrl, cli_runner=runner)
     out = capsys.readouterr().out
     assert rc == 0
-    assert len(cli_calls) == 2
+    assert [args[0] for args in cli_calls] == ["plan", "plan", "apply"]
     assert not (home / cw.SENTINEL_REL).exists()
     assert ctrl.sentinel_snapshots
     mode, sentinel = ctrl.sentinel_snapshots[0]
@@ -424,7 +427,7 @@ def test_run_stop_failure_fails_closed_restores_and_clears_sentinel(tmp_path, ca
     rc = cw.main(["run", "--home", str(home)], controller=ctrl, cli_runner=runner)
     err = capsys.readouterr().err
     assert rc == 2
-    assert len(cli_calls) == 1  # apply was NEVER invoked
+    assert [args[0] for args in cli_calls] == ["plan", "plan"]  # apply was NEVER invoked
     assert not (home / cw.SENTINEL_REL).exists()
     restarted = [name for op, name in ctrl.events if op == "start"]
     assert set(restarted) == {"mail-autostart", "codex-app-bridge", "dashboard"}
@@ -441,6 +444,8 @@ def test_run_rolled_back_restarts_services_clears_sentinel_and_exits_nonzero(tmp
     def runner(_cli: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
         if args[0] == "plan":
             return _proc(0, stdout=json.dumps(plan))
+        backup_dir.mkdir(parents=True, mode=0o700)
+        _json_file(backup_dir / "manifest.json", {"schema_version": 1, "home": str(home), "phase": "rolled-back"})
         return _proc(2, stderr=f"CUTOVER_ROLLED_BACK: CUTOVER_VERIFICATION_FAILED ({backup_dir})\n")
 
     rc = cw.main(["run", "--home", str(home)], controller=ctrl, cli_runner=runner)
@@ -452,7 +457,7 @@ def test_run_rolled_back_restarts_services_clears_sentinel_and_exits_nonzero(tmp
     assert starts[1][0] == "mail_ready"
     assert len([s for op, s in starts if op == "start"]) == len(_sample_services())
     assert str(backup_dir) in err
-    assert f"bin/agentstack-cutover rollback --home {home.resolve()} --backup {backup_dir}" in err
+    assert "rollback --home" not in err
     assert cw.SESSION_RESTART_NOTE not in err
 
 
@@ -462,7 +467,7 @@ def test_run_recovery_required_keeps_services_stopped_and_updates_sentinel(tmp_p
     home.mkdir(mode=0o700)
     backup_dir = home / cw.BACKUPS_REL / "run-rec1"
     backup_dir.mkdir(parents=True, mode=0o700)
-    (backup_dir / "manifest.json").write_text(json.dumps({"phase": "publishing"}), encoding="utf-8")
+    (backup_dir / "manifest.json").write_text(json.dumps({"schema_version": 1, "home": str(home), "phase": "publishing"}), encoding="utf-8")
     ctrl = FakeController(_sample_services())
     plan = _plan("ready", "MANAGED_PROJECT_SCOPE", 0)
 
@@ -590,19 +595,19 @@ def test_run_recovery_without_backup_lists_runnable_restore_commands(tmp_path, c
         steps.index("systemctl --user start -- org.example.mail.timer")
     assert "<backup>" not in json.dumps(payload)
 
-    rc = cw.main(["run", "--home", str(home)], controller=FakeController(services, fail_start_id="mail-server"),
-                 cli_runner=runner)
+    marker = home / cw.SENTINEL_REL
+    before = marker.read_bytes()
+    repeat = FakeController(services, fail_start_id="mail-server")
+    rc = cw.main(["run", "--home", str(home)], controller=repeat, cli_runner=runner)
     err = capsys.readouterr().err
-    assert rc == cw.EXIT_UNKNOWN
-    assert "nothing was written" in err
-    assert "--backup" not in err and "<backup>" not in err
-    for step in steps:
-        assert step in err
-    sentinel = json.loads((home / cw.SENTINEL_REL).read_text(encoding="utf-8"))
-    assert sentinel["phase"] == "recovery_required"
+    assert rc == cw.EXIT_BLOCKED
+    assert "CUTOVER_MAINTENANCE_PRESENT" in err
+    assert repeat.events == []
+    assert marker.read_bytes() == before
+    assert json.loads(before)["phase"] == "recovery_required"
 
 
-def test_fail_recovery_with_unmanifested_backup_says_nothing_was_written(tmp_path, capsys):
+def test_fail_recovery_with_unmanifested_backup_does_not_assert_no_writes(tmp_path, capsys):
     home = tmp_path / "home"
     partial = home / cw.BACKUPS_REL / "run-partial"
     partial.mkdir(parents=True, mode=0o700)
@@ -613,14 +618,17 @@ def test_fail_recovery_with_unmanifested_backup_says_nothing_was_written(tmp_pat
                            exit_code=cw.EXIT_UNKNOWN, services=services)
     payload = json.loads(capsys.readouterr().out)
     assert rc == cw.EXIT_UNKNOWN
-    assert payload["recovery_steps"]
+    assert payload["recovery_steps"] == []
     assert payload["rollback_command"] == ""
 
     cw._fail_recovery(home, "RESTART_FAILED", "", "boom", json_output=False,
                       exit_code=cw.EXIT_UNKNOWN, services=services)
     err = capsys.readouterr().err
-    assert "nothing was written" in err
-    assert str(home / cw.SENTINEL_REL) in err
+    assert "may have been written" in err
+    assert "nothing was written" not in err
+    assert "agentstack-mailctl" not in err
+    assert str(home / cw.BACKUPS_REL) in err
+    assert (home / cw.SENTINEL_REL).is_file()
 
 
 def test_fail_recovery_with_unidentified_backup_does_not_assert_a_procedure(tmp_path, capsys):
@@ -654,9 +662,17 @@ def test_rollback_happy_path_and_failure_path(tmp_path, capsys):
     backup_dir = home / cw.BACKUPS_REL / "run-ok"
     backup_dir.mkdir(parents=True, mode=0o700)
 
+    manifest = {"schema_version": 1, "home": str(home), "phase": "committed"}
+    _json_file(backup_dir / "manifest.json", manifest)
+
+    def restore(_cli, args):
+        assert args[0] == "rollback"
+        _json_file(backup_dir / "manifest.json", {**manifest, "phase": "rolled-back"})
+        return _proc(0, stdout="CUTOVER_ROLLED_BACK\n")
+
     ctrl = FakeController(_sample_services())
     rc = cw.main(["rollback", "--home", str(home), "--backup", str(backup_dir)], controller=ctrl,
-                 cli_runner=lambda _c, args: _proc(0, stdout="CUTOVER_ROLLED_BACK\n") if args[0] == "rollback" else _proc(1))
+                 cli_runner=restore)
     out = capsys.readouterr().out
     assert rc == 0
     assert not (home / cw.SENTINEL_REL).exists()
@@ -665,6 +681,7 @@ def test_rollback_happy_path_and_failure_path(tmp_path, capsys):
     assert starts[0] == ("start", "mail-server") and starts[1][0] == "mail_ready"
     assert "CUTOVER_ROLLED_BACK" in out
 
+    _json_file(backup_dir / "manifest.json", manifest)
     ctrl_fail = FakeController(_sample_services())
     rc_fail = cw.main(["rollback", "--home", str(home), "--backup", str(backup_dir)], controller=ctrl_fail,
                       cli_runner=lambda _c, _args: _proc(2, stderr="CUTOVER_BACKUP_HASH_MISMATCH\n"))
@@ -805,7 +822,7 @@ def test_rollback_refusal_without_writing_restarts_services(tmp_path, capsys):
     home.mkdir(mode=0o700)
     backup_dir = home / cw.BACKUPS_REL / "run-committed"
     backup_dir.mkdir(parents=True, mode=0o700)
-    _json_file(backup_dir / "manifest.json", {"phase": "committed"})
+    _json_file(backup_dir / "manifest.json", {"schema_version": 1, "home": str(home), "phase": "committed"})
     ctrl = FakeController(_sample_services())
 
     rc = cw.main(["rollback", "--home", str(home), "--backup", str(backup_dir), "--json"],
@@ -823,11 +840,16 @@ def test_rollback_restart_failure_lists_remaining_commands_not_rollback(tmp_path
     home.mkdir(mode=0o700)
     backup_dir = home / cw.BACKUPS_REL / "run-committed"
     backup_dir.mkdir(parents=True, mode=0o700)
-    _json_file(backup_dir / "manifest.json", {"phase": "committed"})
+    _json_file(backup_dir / "manifest.json", {"schema_version": 1, "home": str(home), "phase": "committed"})
+    def restore(_cli, args):
+        assert args[0] == "rollback"
+        _json_file(backup_dir / "manifest.json", {"schema_version": 1, "home": str(home), "phase": "rolled-back"})
+        return _proc(0, stdout="CUTOVER_ROLLED_BACK\n")
+
     ctrl = FakeController(_sample_services(), fail_start_id="mail-server")
 
     rc = cw.main(["rollback", "--home", str(home), "--backup", str(backup_dir), "--json"],
-                 controller=ctrl, cli_runner=lambda _cli, _args: _proc(0, stdout="CUTOVER_ROLLED_BACK\n"))
+                 controller=ctrl, cli_runner=restore)
     payload = json.loads(capsys.readouterr().out)
     assert rc == cw.EXIT_UNKNOWN
     assert payload["status"] == "ROLLBACK_RESTART_FAILED"
@@ -1600,3 +1622,24 @@ def test_e2e_legacy_macos_style_upgrade_install_and_preflight_ready(tmp_path, mo
         assert "PREFLIGHT_TOOL" in link_codes
     finally:
         ctrl.stop_mail_listener()
+
+
+def test_lock_rechecks_admission_before_stopping_and_releases(tmp_path, capsys):
+    import fcntl
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    ctrl = FakeController(_sample_services())
+    calls = []
+    def runner(_cli, args):
+        calls.append(args[0])
+        assert args[0] == "plan"
+        plan = (_plan("ready", "MANAGED_PROJECT_SCOPE", 0) if len(calls) == 1
+                else _plan("blocked", "ACTIVE_WRITER", 2))
+        return _proc(0 if len(calls) == 1 else 2, stdout=json.dumps(plan))
+    assert cw.cmd_run(home, json_output=True, controller=ctrl, cli_runner=runner) == cw.EXIT_BLOCKED
+    assert calls == ["plan", "plan"] and not ctrl.events
+    assert not (home / cw.SENTINEL_REL).exists()
+    lock = home / cw.WRAPPER_LOCK_REL
+    with lock.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert lock.is_file()
