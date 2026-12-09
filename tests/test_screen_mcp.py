@@ -272,3 +272,23 @@ def test_driver_receives_opt_outs_after_executable_change(monkeypatch, tmp_path,
     output = subprocess.check_output([params.command, *params.args], env=params.env, text=True)
 
     assert output.splitlines() == [version, "false", "false"]
+
+
+def test_incompatible_probe_preserves_result_when_stream_cleanup_fails(monkeypatch):
+    from anyio import BrokenResourceError
+    from dashboard.screen_driver_probe import DRIVER_INCOMPATIBLE, probe
+    from agentstack_mail.screen_mcp import ScreenError
+
+    closed = []
+
+    async def broken_cleanup():
+        closed.append(True)
+        raise BrokenResourceError
+
+    async def incompatible(self, stack):
+        stack.push_async_callback(broken_cleanup)
+        raise ScreenError("fixture schema mismatch")
+
+    monkeypatch.setattr(Relay, "_open", incompatible)
+    assert asyncio.run(probe(None)) == DRIVER_INCOMPATIBLE
+    assert closed == [True]
