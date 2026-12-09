@@ -6906,7 +6906,8 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     if program.startswith("antigravity"):
         return _do_resume_gemini(session, open_terminal=open_terminal, replace_husk=replace_husk,
                                  expected_history_session_id=expected_history_session_id, permission_husk=permission_husk,
-                                 **({"confirmed_history": confirmed_history} if confirmed_resume is not None else {}))
+                                 **({"confirmed_history": confirmed_history, "confirmed_husk": confirmed_husk}
+                                    if confirmed_resume is not None else {}))
     if program == "codex-app" and session in _codex_app_runtimes():
         return _open_codex_app(session)
     if program.startswith("codex"):
@@ -8619,7 +8620,7 @@ def _await_gemini_permission_resume(session, registration, sid, identity, genera
 
 
 def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expected_history_session_id=None,
-                      permission_husk=None, confirmed_history=None):
+                      permission_husk=None, confirmed_history=None, confirmed_husk=None):
     module = _child_resume_module()
     runtime = Path(RUNTIME_DIR)
     started = mail_changed = was_retired = False
@@ -8702,8 +8703,8 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
         )
         verify_permission = expected_history_session_id is not None
         launch_options = {"include_identity": True} if verify_permission else {}
-        if permission_husk:
-            launch_options["expected_husk"] = permission_husk
+        if permission_husk or confirmed_husk:
+            launch_options["expected_husk"] = permission_husk or confirmed_husk
         launched = _launch_claude_resume_tmux(
             ["tmux", "new-session", "-A", "-s", session, "-c", str(cwd),
              *[value for key, item in environment.items() for value in ("-e", key + "=" + item)],
@@ -8735,7 +8736,8 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
                 result.setdefault("rollback_errors", []).append("Antigravity Mail retirement could not be restored")
         return result
     _invalidate_resume_capability_cache(session)
-    return {"ok": True, "action": "resumed", "resume_capability": "ready", "terminal": launched.get("adapter")}
+    return {"ok": True, "action": "resumed", "resume_capability": "ready", "terminal": launched.get("adapter"),
+            **({"warning": launched["warning"]} if launched.get("warning") else {})}
 
 
 def _resume_capability(

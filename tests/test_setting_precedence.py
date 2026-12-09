@@ -1509,3 +1509,38 @@ def test_issue354_plan_matches_the_values_actually_written(tmp_path, monkeypatch
     main = INSTALLER.read_text().split('\nmain() {\n', 1)[1]
     assert main.index('\n  report_setting_changes\n') < main.index('\n  if ! run_preflight;') < main.index('\n  write_env_file\n')
     print('ISSUE354_PLAN=' + json.dumps(dict(scenario=scenario, plan=plan, applied=values)))
+
+
+def test_gemini_explicit_xhigh_wins_over_saved_shared_default(tmp_path):
+    home, chosen = _previous_install(tmp_path, GEMINI_EFFORT_SETTING="medium")
+    env_file = home / ".agentstack/env.sh"
+    before = env_file.read_bytes()
+    argv = [str(ROOT / "bin" / "agent-start-gemini"), "--dry-run", chosen["PROJECT_KEY"]]
+    launch = subprocess.run(argv, env=_scrubbed_env(home,
+                            AGENTSTACK_GEMINI_MODEL="gemini-4-hydrogen-xhigh",
+                            AGENTSTACK_GEMINI_EFFORT="xhigh"),
+                            capture_output=True, text=True, check=True)
+    assert "--model gemini-4-hydrogen-xhigh --effort xhigh" in launch.stdout
+    assert env_file.read_bytes() == before
+
+
+def test_gemini_defaults_are_written_to_actual_manifest(tmp_path):
+    home = tmp_path / "install"
+    home.mkdir()
+    function = _installer_functions("write_manifest")
+    variables = {name: "" for name in re.findall(r"\$([A-Za-z_][A-Za-z0-9_]*)", function)}
+    variables.update(DRY_RUN="false", MANIFEST=str(home / "install-state.json"),
+                     INSTALL_DIR=str(home), PYTHON_BIN=sys.executable, REPO_ROOT=str(ROOT),
+                     SCRIPT_DIR=str(ROOT / "scripts"), AGENT_MAIL_NAME_CAPABILITY_JSON="{}",
+                     SAFE_MERGE_RESULT_FILE=str(home / "no-settings-result"),
+                     MCP_MERGE_RESULT_FILE=str(home / "no-mcp-result"),
+                     GEMINI_MODEL_SETTING="gemini-3.8-flash-high",
+                     GEMINI_EFFORT_SETTING="medium")
+    script = "\n".join(["set -eu", "plan() { :; }",
+                        *(key + "=" + shlex.quote(value) for key, value in variables.items()),
+                        function, 'write_manifest manual "" "" ""'])
+    subprocess.run([BASH, "-c", script], env=_scrubbed_env(home),
+                   capture_output=True, text=True, check=True)
+    manifest = json.loads((home / "install-state.json").read_text())
+    assert manifest["env"]["AGENTSTACK_GEMINI_MODEL"] == "gemini-3.8-flash-high"
+    assert manifest["env"]["AGENTSTACK_GEMINI_EFFORT"] == "medium"

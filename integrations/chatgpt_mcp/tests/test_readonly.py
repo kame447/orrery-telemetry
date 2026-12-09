@@ -510,3 +510,33 @@ def test_supported_api_preserves_mode_and_scope_guards(api, mode):
     with pytest.raises(DashboardError):
         snapshot(FakeDashboard(version, roster), "fresh" if mode == "legacy" else "legacy",
                  project_key=None if mode == "legacy" else PROJECT)
+
+
+@pytest.mark.parametrize("api", [68, 75])
+@pytest.mark.parametrize("scope_mode", ["project", "instance"])
+def test_legacy_tools_exclude_display_only_child_records(api, scope_mode):
+    version = {**LEGACY, "api": api, "scope_mode": scope_mode}
+    roster = {**AGENTS_LEGACY, "scope_mode": scope_mode}
+    registered = {"name": "RegisteredChild", "project_key": PROJECT, "category": "gone",
+                  "program": "codex-cli", "running": False}
+    project_key = PROJECT
+    if scope_mode == "instance":
+        version["mail_instance_id"] = roster["mail_instance_id"] = INSTANCE
+        registered.update(mail_instance_id=INSTANCE, mail_agent_id=7,
+                          observation={"state": "observed", "age_ms": 0})
+        project_key = None
+    display_only = [dict(registered, name=name, mail_agent_id=None,
+                         mail_linked=False, display_only=True)
+                    for name in ("LocalChildRecord", "1LocalChildRecord")]
+    backend = FakeDashboard(version, {**roster, "agents": [*display_only, registered]})
+
+    status = invoke("orrery_status", {}, backend, "legacy", project_key=project_key)
+    assert status["observations"]["registered"] == 1
+    listed = invoke("orrery_list_agents", {}, backend, "legacy", project_key=project_key)
+    assert listed["total"] == listed["count"] == 1
+    assert [agent["name"] for agent in listed["agents"]] == ["RegisteredChild"]
+    got = invoke("orrery_get_agent", {"name": "RegisteredChild"}, backend, "legacy", project_key=project_key)
+    assert got["agent"] == listed["agents"][0]
+    with pytest.raises(ToolError) as exc:
+        invoke("orrery_get_agent", {"name": "LocalChildRecord"}, backend, "legacy", project_key=project_key)
+    assert exc.value.code == "not_found_or_ambiguous"
