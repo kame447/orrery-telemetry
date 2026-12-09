@@ -386,7 +386,7 @@ def test_shared_legacy_sweep_observes_children_before_the_first_turn(monkeypatch
     text = next(case["active"] for case in NATIVE_WAITS["cases"] if case["program"] == native)
     session = dict(created=101, session_id="$1", pane_pid=17, server_pid="23")
     monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": session, "Standalone": session})
-    monkeypatch.setattr(server, "agentmail_state", lambda: ({
+    monkeypatch.setattr(server, "agentmail_state", lambda **_: ({
         name: {"program": program} for name in ("ChildCurie", "Standalone")}, {}))
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: {})
     monkeypatch.setattr(server, "_tmux_row_state", lambda *args: (program, "agent", True, None))

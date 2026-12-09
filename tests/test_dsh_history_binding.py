@@ -212,7 +212,7 @@ def test_agents_roster_exports_the_verified_dsh_binding(binding, monkeypatch, cr
     registration = dict(model='fixture', model_raw='fixture', program='dsh',
                         task='fixture', last_active=150)
     monkeypatch.setattr(server, 'tmux_state', lambda: {name:session})
-    monkeypatch.setattr(server, 'agentmail_state', lambda: ({name:registration}, {}))
+    monkeypatch.setattr(server, 'agentmail_state', lambda **_: ({name:registration}, {}))
     monkeypatch.setattr(server, '_process_tree_snapshot', lambda: ({10:'node'}, {}))
     monkeypatch.setattr(server, '_agent_process_alive', lambda *args: True)
     for function in ('_codex_app_runtimes', '_deliverables_index', '_name_substitutions',
