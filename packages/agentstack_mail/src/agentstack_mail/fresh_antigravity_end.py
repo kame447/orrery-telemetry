@@ -1,12 +1,13 @@
 """Prove the native agy process group ended before releasing its resources."""
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 import runpy
 import time
 
-from .fresh_runtime import _directory, _read_private
+from .fresh_runtime import _directory, _read_private, _write_private
 from .storage_origin_contract import B1Error, digest
 
 KIND = 'orrery-fresh-antigravity-ended-v1'
@@ -33,6 +34,9 @@ def _record(client, wrapper_root, run, *, runner_pid=None, require_current=True)
             or require_current and _read_private(run.parent.parent / 'current.json') != {'launch_id': run.name}):
         raise B1Error('FRESH_ANTIGRAVITY_END_RECORD_INVALID')
     state = run / 'antigravity';_directory(state)
+    # A group-empty observation is insufficient after a proven escape.
+    if present(state / 'native-containment-lost.json'):
+        raise B1Error('FRESH_ANTIGRAVITY_CONTAINMENT_LOST')
     native, absent = (present(state / name) for name in ('native-process.json', 'native-not-started.json'))
     if native == absent:
         raise B1Error('FRESH_ANTIGRAVITY_END_RECORD_INVALID')
@@ -74,6 +78,21 @@ def _record(client, wrapper_root, run, *, runner_pid=None, require_current=True)
     return root, value, True
 
 
+def cleanup_receipt(record):
+    """Positive, launch-bound evidence from the direct native owner."""
+    return dict(kind='orrery-fresh-antigravity-owner-cleanup-v1',
+                record_digest=digest(record))
+
+
+def _require_cleanup(state, record):
+    try:
+        if _read_private(state / 'native-cleanup.json') == cleanup_receipt(record):
+            return
+    except (B1Error, OSError, ValueError, TypeError):
+        pass
+    raise B1Error('FRESH_ANTIGRAVITY_CLEANUP_UNCONFIRMED')
+
+
 def _observation(record, native):
     result = {'kind': KIND, 'record_digest': digest(record)}
     if not native:
@@ -87,7 +106,27 @@ def valid_native_observation(client, wrapper_root, run, value):
     """Validate historical proof without treating later PID reuse as a live run."""
     try:
         _, record, native = _record(client, wrapper_root, run, require_current=False)
+        if native:
+            _require_cleanup(run / 'antigravity', record)
         return value == _observation(record, native)
+    except (B1Error, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def valid_normal_native_end(client, wrapper_root, run):
+    """Revalidate immutable owner evidence, not the current OS PID state."""
+    from .fresh_end import present
+
+    try:
+        state = run / 'antigravity'
+        runner_pid = None
+        if present(state / 'native-process.json'):
+            runner_pid = _read_private(state / 'native-process.json').get('runner_pid')
+        _, record, native = _record(client, wrapper_root, run,
+                                    runner_pid=runner_pid, require_current=False)
+        if native:
+            _require_cleanup(state, record)
+        return True
     except (B1Error, OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -121,4 +160,72 @@ def verify_native_ended(client, wrapper_root, run, *, runner_pid=None, deadline=
             raise B1Error('FRESH_ANTIGRAVITY_GROUP_ALIVE')
         if _record(client, root, run, runner_pid=runner_pid)[1:] != (record, native):
             raise B1Error('FRESH_ANTIGRAVITY_END_RECORD_INVALID')
+    # Absence of the recorded group is not evidence of owner cleanup: both
+    # monitors may have died while a detached descendant remained alive.
+    _require_cleanup(run / 'antigravity', record)
     return _observation(record, True)
+
+
+def checked_release_ids(ids):
+    if (not isinstance(ids, list) or len(ids) > 100
+            or any(type(value) is not int or value < 1 for value in ids)
+            or len(set(ids)) != len(ids)):
+        raise B1Error('FRESH_ANTIGRAVITY_LEASE_SNAPSHOT_INVALID')
+    return ids
+
+
+async def snapshot_release_ids(client, resources):
+    """Capture exact owned row IDs before starting the native launch."""
+    current = await client.call('check_reservations', {'paths': resources})
+    if (current.get('mail_instance_id') != client.context['mail_instance_id']
+            or current.get('actor_agent_id') != client.context['mail_agent_id']
+            or current.get('own_exact_ids_truncated') is not False):
+        raise B1Error('FRESH_ANTIGRAVITY_LEASE_SNAPSHOT_INVALID')
+    return checked_release_ids(current.get('own_exact_ids'))
+
+
+def release_ready(client, run, intent, task, observation):
+    from .fresh_launch import identity
+
+    return dict(kind='orrery-fresh-antigravity-release-ready-v1',
+                launch_id=run.name, context_digest=client.context_digest,
+                intent_digest=digest(intent), task_digest=digest(task),
+                observation_digest=digest(observation), **identity(client))
+
+
+def finalize_native_launch(client, root, run, *, runner_pid, code, intent, task):
+    """Publish durable closure before making a child reservation reusable.
+
+    A missing runner release receipt means retain; do not infer eligibility.
+    A failed Mail release after closure is not automatically retried: a later
+    reservation may already have been created for the same path.
+    """
+    from .fresh_child import launch_task
+    from .fresh_end import present
+    from .fresh_launch import identity
+
+    try:
+        observation = verify_native_ended(client, root, run, runner_pid=runner_pid)
+        state = run / 'antigravity'
+        receipt = state / 'release-ready.json'
+        release_ids = []
+        if present(receipt):
+            current_task, _ = launch_task(client)
+            if (task is None or current_task != task
+                    or task.get('spawn_id') != intent.get('child_spawn_id')
+                    or not task.get('resources')
+                    or intent.get('resume_session_id') is not None
+                       and observation.get('state') == 'not-started'
+                    or _read_private(state / 'native-ended.json') != dict(
+                        launch_id=run.name, context_digest=client.context_digest,
+                        **identity(client), observation=observation)
+                    or _read_private(receipt) != release_ready(client, run, intent, task, observation)):
+                raise B1Error('FRESH_ANTIGRAVITY_RELEASE_BINDING_MISMATCH')
+            release_ids = checked_release_ids(intent.get('child_reservation_ids'))
+    except (B1Error, OSError, ValueError, KeyError, TypeError):
+        raise B1Error('FRESH_LAUNCH_OUTCOME_UNKNOWN', launch_id=run.name) from None
+    _write_private(run / 'ended.json', {'launch_id': run.name, 'exit_code': code})
+    if release_ids:
+        # ID selection remains safe if the same actor releases and reacquires
+        # a path after launch. Never resolve the paths again during closure.
+        asyncio.run(client.call('release_reservations', {'file_reservation_ids': release_ids}))

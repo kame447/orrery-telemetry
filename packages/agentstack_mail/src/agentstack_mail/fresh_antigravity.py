@@ -18,7 +18,7 @@ import stat
 import sys
 from uuid import UUID
 
-from .fresh_runtime import _directory, _read_private, _write_private
+from .fresh_runtime import _directory, _read_private, _write_private, isolated_python_path
 from .storage_origin_contract import B1Error, digest
 
 EFFORTS = {'low', 'medium', 'high', 'xhigh', 'max'}
@@ -68,20 +68,19 @@ def plan(client, root, settings, run, cwd, prompt, session_id):
     plan_path = state / 'plan.json'
     # Native mcp_<server>_<tool> names must fit the 64-character bound.
     mcp_name = 'orrery-' + UUID(client.context['client_id']).hex
-    source = Path(__file__).resolve().parents[1]
-    python_path = os.pathsep.join([str(source), str(root)])
+    python_path = isolated_python_path()
     shared_env = {'AGENTSTACK_RUNTIME_MODE': 'fresh',
                   'AGENTSTACK_FRESH_CLIENT_CONTEXT': str(client.path),
                   'AGENTSTACK_PYTHON': sys.executable, 'PYTHONPATH': python_path}
     mcp = {'mcpServers': {mcp_name: {
         'command': sys.executable,
-        'args': ['-m', 'agentstack_mail.fresh_client', 'proxy', '--context', str(client.path)],
+        'args': ['-P', '-m', 'agentstack_mail.fresh_client', 'proxy', '--context', str(client.path)],
         'env': shared_env, 'cwd': str(cwd)}}}
     _write_private(integration / '.agents/mcp_config.json', mcp)
 
     def handler(event):
         command = shlex.join(['cd', str(cwd)]) + ' && ' + shlex.join([
-            sys.executable, '-m', 'agentstack_mail.fresh_antigravity_hooks',
+            sys.executable, '-P', '-m', 'agentstack_mail.fresh_antigravity_hooks',
             '--plan', str(plan_path), '--event', event])
         return {'type': 'command', 'command': command, 'timeout': 30}
 
@@ -105,7 +104,7 @@ def plan(client, root, settings, run, cwd, prompt, session_id):
                 'resume_session_id': session_id, 'argv': argv, 'prompt': prompt,
                 'config_hashes': configs, **identity(client)}
     _write_private(plan_path, document)
-    return {'argv': [sys.executable, '-m', 'agentstack_mail.fresh_antigravity_runner',
+    return {'argv': [sys.executable, '-P', '-m', 'agentstack_mail.fresh_antigravity_runner',
                      '--plan', str(plan_path)],
             'env': {**shared_env, 'AGENTSTACK_ANTIGRAVITY_PLAN_DIGEST': digest(document)}}
 
@@ -245,11 +244,74 @@ def _historical_plan(client, run, current, session_id, receipt):
             if actual != value:
                 raise B1Error('FRESH_NATIVE_SESSION_MISMATCH')
     origin = state / 'hook-origin.json'
+    # A history with any session evidence must also prove its hook origin.
+    # Only a failed resume without any such evidence may lack the proof.
+    if not present(origin) and any(present(path) for path in expected):
+        raise B1Error('FRESH_NATIVE_SESSION_MISMATCH')
     if present(origin):
         value = _read_private(origin)
         if value != hook_origin(client, plan, session_id, value.get('event')):
             raise B1Error('FRESH_NATIVE_SESSION_MISMATCH')
     return plan
+
+
+def validate_resume_history(client, run, current):
+    """Reject incompatible known integration history before native resume.
+
+    Native resume can load historical hook/MCP commands before a current hook
+    has a chance to validate them. Never rewrite those immutable receipts.
+    This checks ORRERY's history, not arbitrary native workspace configuration.
+    """
+    from .fresh_antigravity_end import _observation, _record
+    from .fresh_end import present, read_run_end, run_directory, validate_intent
+    from .fresh_launch import identity, pinned
+
+    session_id = current['resume_session_id']
+    if session_id is None:
+        return
+    receipt = _session_index(client, session_id)
+    found = False
+    for source in sorted(run.parent.iterdir()):
+        if source == run or not present(source / 'antigravity'):
+            continue
+        run_directory(client, source)
+        intent = _read_private(source / 'intent.json')
+        validate_intent(client, source, intent)
+        if intent['provider'] != 'antigravity':
+            raise B1Error('FRESH_LAUNCH_RECEIPT_MISMATCH')
+        state = source / 'antigravity'
+        _directory(state)
+        identifiers = {intent['resume_session_id']} - {None}
+        for path in (source / 'session.json', state / 'hook-session.json',
+                     state / 'native-session.json'):
+            if present(path):
+                row = _read_private(path)
+                pinned(client, row)
+                identifiers.add(native_session_id(row.get('native_session_id')))
+        if len(identifiers) > 1:
+            raise B1Error('FRESH_NATIVE_SESSION_MISMATCH')
+        if identifiers and session_id not in identifiers:
+            continue
+        # A proven non-start cannot have registered a native workspace.
+        if present(state / 'native-not-started.json'):
+            _, record, native = _record(client, intent['wrapper_root'], source,
+                                        require_current=False)
+            if (native or read_run_end(client, source) is None
+                    or _read_private(state / 'native-ended.json') != dict(
+                        launch_id=source.name, context_digest=client.context_digest,
+                        observation=_observation(record, False), **identity(client))):
+                raise B1Error('FRESH_LAUNCH_OUTCOME_UNKNOWN')
+            continue
+        if not identifiers:
+            # An earlier native start without a known session may have left
+            # a workspace reference. We cannot safely classify its history.
+            raise B1Error('FRESH_ANTIGRAVITY_HISTORY_UNKNOWN')
+        previous = _historical_plan(client, source, current, session_id, receipt)
+        if not same_hook_policy(previous, current):
+            raise B1Error('FRESH_ANTIGRAVITY_CONFIG_CHANGED')
+        found = True
+    if not found:
+        raise B1Error('FRESH_ANTIGRAVITY_HISTORY_UNKNOWN')
 
 
 def read_hook_plan(plan_path, session_id):
@@ -301,14 +363,14 @@ def same_hook_policy(source, current):
                         or handler['type'] != 'command' or not isinstance(handler['command'], str)):
                     raise B1Error('FRESH_ANTIGRAVITY_CONFIG_CHANGED')
                 args = shlex.split(handler['command'])
-                if (len(args) != 10 or args[:3] != ['cd', plan['cwd'], '&&']
+                if (len(args) != 11 or args[:3] != ['cd', plan['cwd'], '&&']
                         or not Path(args[3]).is_absolute()
-                        or args[4:7] != ['-m', 'agentstack_mail.fresh_antigravity_hooks', '--plan']
-                        or args[7] != str(Path(plan['run_dir']) / 'antigravity/plan.json')
-                        or args[8:] != ['--event', event]
+                        or args[4:8] != ['-P', '-m', 'agentstack_mail.fresh_antigravity_hooks', '--plan']
+                        or args[8] != str(Path(plan['run_dir']) / 'antigravity/plan.json')
+                        or args[9:] != ['--event', event]
                         or handler['command'] != shlex.join(args[:2]) + ' && ' + shlex.join(args[3:])):
                     raise B1Error('FRESH_ANTIGRAVITY_CONFIG_CHANGED')
-                result.append(dict(handler, command=[*args[:7], '<current-plan>', *args[8:]]))
+                result.append(dict(handler, command=[*args[:8], '<current-plan>', *args[9:]]))
             return result
 
         tools = group['PreToolUse']
