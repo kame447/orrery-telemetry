@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 
 import pytest
@@ -417,8 +418,12 @@ def counting_transport(transport):
     return counted, counts
 
 
-def test_native_repeated_calls_share_one_health_check(native):
-    """100 isolated-Mail calls: one health_check/proof before, one after."""
+def test_native_repeated_calls_share_one_health_check(native, monkeypatch):
+    """Share proof within its TTL, then refresh exactly at expiry."""
+    clock = [1000.0]
+    # Control only proof age. Real HTTP/socket timeouts must keep real time,
+    # even when 100 requests take longer than the five-second cache lifetime.
+    monkeypatch.setattr(daemon_runtime, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     runtime = DaemonRuntime.open(native["path"])
     try:
         counted, counts = counting_transport(runtime.client.transport)
@@ -439,6 +444,16 @@ def test_native_repeated_calls_share_one_health_check(native):
         assert calls() == [[] for _ in range(100)]
         assert counts.get("health_check") == 1
         assert counts.get("whois") == 1
+
+        clock[0] = 1004.999
+        assert runtime.call("fetch_inbox", {"limit": 1, "since_id": 0}) == []
+        assert counts.get("health_check") == 1
+        assert counts.get("whois") == 1
+        clock[0] = 1005.0
+        assert runtime.call("fetch_inbox", {"limit": 1, "since_id": 0}) == []
+        assert counts.get("health_check") == 2
+        assert counts.get("whois") == 2
+        assert counts.get("fetch_inbox") == 102
     finally:
         runtime.close()
 
