@@ -1166,7 +1166,7 @@ def test_pending_send_cannot_change_pane_or_discard_its_receipt(phone, operation
     js("document.querySelector('.reader-bar [aria-label=Terminal]').click()")
     # A callback retained from before the operation must obey the same guard.
     js("__oldPaneAction();OrreryMobileTerminal.open('OtherAgent')")
-    assert sum(op == 'status' for op, _ in state['calls']) == before
+    assert state['calls'] == before
     js('window.__release();void 0')
     if operation == 'prepare':
         wait("[...document.querySelectorAll('button')].some(b=>b.textContent==='Send once')")
@@ -1178,7 +1178,7 @@ def test_pending_send_cannot_change_pane_or_discard_its_receipt(phone, operation
         assert not any(op == 'cancel' for op, _ in state['calls'])
         if outcome == 'unknown':
             state['targets'][0]['revision']='changed-revision'
-            wait("document.querySelector('.terminal-message').innerText.includes('Receipt retained')",8)
+            wait("document.querySelector('.terminal-message').innerText==='Pane could not be verified. Check receipt before writing again.'",8)
             assert js("document.querySelector('.reader-receipt.unknown')!==null&&document.querySelector('#terminal-text').disabled&&document.querySelector('.reader-input-target').disabled")
             js('__oldPaneAction()')
             assert not any(op=='cancel' for op,_ in state['calls'])
