@@ -43,6 +43,8 @@ API 79 adds GPU utilisation on machines that can report it. [Machine resources a
 
 API 80 reads one Mail topic's messages with every recipient's read and ack times. [Reading one Mail topic](docs/api.en.md#get-apimailtopic)
 
+API 81 distinguishes verified, unended Fresh launches from observed OS liveness. [Fresh observations](docs/api.en.md)
+
 A new ORRERY Mail installation starts in **instance scope** (new): when the installer
 initializes an empty database it writes one canonical project and
 `namespace_metadata.scope_mode=instance`, so no cutover is needed. Existing

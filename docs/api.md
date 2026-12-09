@@ -118,7 +118,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"instance","machine_resources":true,"api":80}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"instance","machine_resources":true,"api":81}
 ```
 
 version の解決順は [インストール](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md#version)を参照してください。
@@ -128,7 +128,7 @@ version の解決順は [インストール](https://github.com/gyroid-eth/orrer
 
 - `scope_mode` は API 62 から通常 Dashboard が返す Mail のスコープです。**`instance`（新しい方式・新規 install の既定）** は `mail_instance_id` で識別する単一の Mail 台帳、**`project`（古い方式・既存環境で維持）** は従来の project 単位の台帳です。`scope_mode` が無い旧応答は `project`（古い方式）として扱えます。範囲の判定には `scope_mode` を使います。instance 設定と Mail DB が一致しない場合は `503 mail_instance_scope_unavailable` を返します。
 
-ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–80 と、fresh の API 34–50、52、53、55–80 に対応します。API 世代を検証してから次の範囲で読みます。
+ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–81 と、fresh の API 34–50、52、53、55–81 に対応します。API 世代を検証してから次の範囲で読みます。
 
 | アダプターと Dashboard | 結果 |
 |---|---|
@@ -187,7 +187,7 @@ launch operation lock内で再検査→退役commit→同paneの`kill-pane` ACK�
 
 `GET /api/agents`の`category/running/attached/observation`は表示専用です。各GETはowner認証を行います。1 回の表示観測は、プロセスのスナップショット最大 2 回と、最大 12 ソケットのペイン／クライアント一覧取得各 1 回を、1 秒の予算で行います。観測は同時に 1 回だけ実行し、結果は最大 5 秒再利用します。未取得・予算切れ・期限切れ・変更時はunknown（`running:null`、保守的な`attached:true`）。表示値はwriteの認可に使わず、操作時は全再検査します。OS の終了待ちやスケジューリングで観測予算を超える場合があり、実 OS 時間は個別に検証します。PC期限付きproofで未観測の退役は最大5秒＋effect競合まで遅れ得るため、retireを全接続の即時遮断とは説明しません。
 
-Fresh の `GET /api/agents` の各行に真偽値 `native_launch_unended` を追加します。退役していない行で、現在の起動の native receipt と表示用の tmux 経路の記録を照合でき、終了記録がない場合に `true` を返します。それ以外は `false` です。`running:null` の場合も表示に使えます。OS の稼働状態は `running` を参照し、操作の認可は既存の検査を行ってください。
+API 81 から、Fresh の `GET /api/agents` の各行に真偽値 `native_launch_unended` を追加します。退役していない行で、現在の起動の native receipt と表示用の tmux 経路の記録を照合でき、終了記録がない場合に `true` を返します。それ以外は `false` です。`running:null` の場合も表示に使えます。OS の稼働状態は `running` を参照し、操作の認可は既存の検査を行ってください。
 
 history は raw transcript、内部 transcript/context/binding path、現在の operator/target 資格を返しません。本文は既知の現在資格／内部 path を伏せた有限 text 投影であり、任意のログ全体に対する秘密検出ではありません。read/ACK／signal／Mail 状態も変更しません。resume/exit の不明 handoff を自動再試行せず、保存 marker と手順で解決します。resume 後の terminal child は同じ旧 receipt から新 current/native への遷移を最大5秒だけ待って再検査し、provider 自体を起動し直しません。App の pane を捏造せず、pane/receipt/準備の欠落や失効は明示 unavailable／拒否です。`capabilities.terminal=true` はこの PC 経路だけであり、R4 入力・App・実 provider・導入／切替の受入完了を意味しません。
 

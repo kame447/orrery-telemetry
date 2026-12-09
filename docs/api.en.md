@@ -117,7 +117,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"instance","machine_resources":true,"api":80}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"instance","machine_resources":true,"api":81}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -127,7 +127,7 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 - `scope_mode` (since API 62) reports the Mail scope of the standard Dashboard. **`instance`** (new, default for fresh installs) identifies a single Mail roster with `mail_instance_id`; **`project`** (legacy, preserved on existing installs) uses per-project namespaces. Clients can treat a missing `scope_mode` field on older responses as `project` (legacy). Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
-The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–80, and fresh generations 34–50, 52, 53 and 55–80. It checks the generation before reading the selected scope.
+The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–81, and fresh generations 34–50, 52, 53 and 55–81. It checks the generation before reading the selected scope.
 
 | Adapter and Dashboard | Result |
 |---|---|
@@ -186,7 +186,7 @@ The launch operation lock orders revalidation, retirement commit and the same pa
 
 `GET /api/agents` fields `category/running/attached/observation` are display only. Every GET authenticates its owner. Each display refresh uses a one-second observation budget for up to two process snapshots and up to one pane query and one client query per socket, across at most 12 sockets. Only one refresh runs at a time, and observations can be reused for up to five seconds. Missing, expired, changed or over-budget observations remain unknown (`running:null`, conservative `attached:true`). Writes never authorize from this cache and perform full checks. OS termination and scheduling can exceed the observation budget, so verify actual OS timing separately. Unobserved retirement in PC proofs may take up to five seconds plus the effect race to be detected, so retirement does not promise immediate disconnection of every client.
 
-Every Fresh `GET /api/agents` row carries the boolean `native_launch_unended`. It is `true` for a non-retired row when the current launch has a verified native receipt, a matching tmux display route record, and no recorded end. It is `false` otherwise. Clients can use it for display even when `running:null`. Use `running` for OS liveness and the existing authorization checks for writes.
+From API 81, every Fresh `GET /api/agents` row carries the boolean `native_launch_unended`. It is `true` for a non-retired row when the current launch has a verified native receipt, a matching tmux display route record, and no recorded end. It is `false` otherwise. Clients can use it for display even when `running:null`. Use `running` for OS liveness and the existing authorization checks for writes.
 
 History exposes neither raw transcripts, internal transcript/context/binding paths nor current operator/target credentials. This bounded text projection masks known current credentials/internal paths; it is not arbitrary-log secret detection. It changes no read/ACK, signal or Mail state. Uncertain resume/exit handoffs are not automatically retried; use the saved marker and manual procedure. After resume, the terminal child waits at most5 seconds to verify the transition from the same old receipt to the new current/native session; it never restarts the provider. App panes are never fabricated; missing/revoked pane/receipt/preparation is explicitly unavailable or refused. capabilities.terminal=true covers this PC path only, not R4 input, App, real-provider, installation or cutover acceptance.
 
