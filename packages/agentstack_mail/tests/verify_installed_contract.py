@@ -77,6 +77,16 @@ async def verify() -> None:
         or set(candidate["tools"]) != COMPATIBILITY_TOOLS
     ):
         raise SystemExit("installed wheel candidate namespace contract mismatch")
+    # The fork-only create guard is a legacy additive contract, not a
+    # candidate namespace operation. Verify its exact optional schema before
+    # projecting it out of both candidate and frozen predecessor comparisons.
+    registration_schema = actual["register_agent"]["inputSchema"]
+    create_guard = registration_schema["properties"].get("create_only")
+    if (create_guard != {"type": "boolean", "default": False}
+            or "create_only" in registration_schema.get("required", [])
+            or "create_only" in candidate["tools"]["register_agent"]["input_schema"]["properties"]):
+        raise SystemExit("installed wheel legacy create-only registration schema mismatch")
+    del registration_schema["properties"]["create_only"]
     for name in COMPATIBILITY_TOOLS:
         properties = dict(candidate["tools"][name]["input_schema"]["properties"])
         if name == "send_message":
@@ -97,7 +107,6 @@ async def verify() -> None:
         if properties != current:
             raise SystemExit("installed wheel candidate argument mismatch: " + name)
     # Pin the additive #140 recovery guard separately from the frozen surface.
-    registration_schema = actual["register_agent"]["inputSchema"]
     recovery_guard = registration_schema["properties"].pop("existing_agent_id", None)
     if (recovery_guard != {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": None}
             or "existing_agent_id" in registration_schema.get("required", [])):
