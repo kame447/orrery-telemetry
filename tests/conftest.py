@@ -101,6 +101,35 @@ def _no_inherited_agentstack_env():
         os.environ.update(inherited)
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _no_host_tmux_server():
+    """Run the suite as CI does: with no tmux server of the host in view.
+
+    A developer machine that runs ORRERY agents has a default tmux server, and
+    tmux finds it by user id alone. The dashboard's roster reads then include
+    the host's real sessions, so tests that stub the roster's inputs got extra
+    rows and real pane captures: `too many values to unpack`, and a `screen`
+    keyword for a runtime stub written for an empty observation. CI has no
+    server, so it never saw either. A private, empty socket directory removes
+    the host server from every test; tests that need tmux set their own
+    TMUX_TMPDIR, which overrides this one.
+    """
+    import tempfile
+    names = ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")
+    saved = {key: os.environ.pop(key, None) for key in names}
+    # A short path: tmux socket paths are limited in length.
+    base = tempfile.mkdtemp(prefix="tmx-", dir="/tmp" if os.path.isdir("/tmp") else None)
+    os.environ["TMUX_TMPDIR"] = base
+    try:
+        yield
+    finally:
+        for key in names:
+            os.environ.pop(key, None)
+            if saved[key] is not None:
+                os.environ[key] = saved[key]
+        shutil.rmtree(base, ignore_errors=True)
+
+
 @pytest.fixture(autouse=True)
 def _dashboard_quotas_are_offline_by_default(monkeypatch):
     """HTTP/browser fixtures must not read host credentials or start providers.
