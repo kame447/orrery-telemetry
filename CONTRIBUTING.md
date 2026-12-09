@@ -71,8 +71,10 @@ those comparisons, maintainers can set the repository Actions variable
 
 Full macOS Python 3.12 runs are divided into four deterministic, disjoint file
 shards. Files are assigned by measured macOS file phase durations in
-`scripts/ci_macos_shard_weights.json` as scheduling hints (unknown files use a
-fixed median estimate); the weights never decide which cases run.
+`scripts/ci_macos_shard_weights.json` as scheduling hints: each file uses the
+maximum phase total observed across two successful runs, and unknown files use
+the fixed median weight. Timing estimates do not guarantee wall-clock
+performance, and the weights never decide which cases run.
 
 Caveats learned by measurement:
 
