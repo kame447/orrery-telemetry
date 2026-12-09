@@ -101,7 +101,10 @@ def test_fresh_catalog_and_legacy_catalog_keep_distinct_isolation_policies(fresh
     assert legacy["capabilities"]["standalone"] is posix
     assert legacy["capabilities"]["worktree_required"] is (not posix)
     assert fresh["capabilities"]["resources_required"] is True
-    assert fresh["effort_default"] == legacy["effort_default"] == ""
+    # Upstream preselects high without accepting an omitted API effort.
+    assert fresh["effort_default"] == legacy["effort_default"] == "high"
+    assert fresh["capabilities"]["effort_required"] is True
+    assert legacy["capabilities"]["effort_required"] is True
 
 
 def test_fresh_adapter_generates_missing_name_and_normalizes_resource_lists(fresh_dashboard):
