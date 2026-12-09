@@ -75,7 +75,10 @@ def root_path(value):
     return root
 
 
-def provider_setup(client, root, provider, *, persistent=None):
+def provider_setup(client, root, provider, *, persistent=None, owner=None):
+    if provider == 'antigravity':
+        from .fresh_antigravity import setup
+        return setup(client, root, owner=owner)
     if provider in {'dsh','hermes'}:
         from .fresh_harness import setup
         return setup(client, root, provider, persistent=persistent)
@@ -126,6 +129,7 @@ def provider_setup(client, root, provider, *, persistent=None):
                 'hooks/reservation-common.sh',
                 'hooks/codex_shell_targets.py',
                 'hooks/deny-llm-key-read.py',
+                'hooks/tmux_server_guard.py',
                 'bin/lib/global-client-loader.sh',
                 'bin/lib/protected_roots.py',
             ):
@@ -204,12 +208,14 @@ def command(root, home, binary, provider, plan, run, cwd, session_id, *,
             _write_private(config, {'mcpServers': {**extra, 'orrery-mail': {'command': proxy[0], 'args': proxy[1:]}}})
         session_hook = shlex.join(['/bin/bash', str(root / 'bin/agentstack-runtime-client'), 'notifications'])
         guard = shlex.join(['/bin/bash', str(root / 'hooks/check-file-reservation.sh')])
+        shell_guard = shlex.join([sys.executable, str(root / 'hooks/tmux_server_guard.py')])
         settings = run / 'hooks.json'
         hooks = {
             'SessionStart': [{'hooks': [{'type': 'command', 'command': session_hook}]}],
             'PostToolUse': [{'hooks': [{'type': 'command', 'command': session_hook}]}],
             'PreToolUse': [{'matcher': 'Edit|Write|MultiEdit|NotebookEdit|Delete|MoveSource',
-                           'hooks': [{'type': 'command', 'command': guard}]}]}
+                           'hooks': [{'type': 'command', 'command': guard}]},
+                           {'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': shell_guard}]}]}
         if persistent is not None:
             from .fresh_persistent import claude_command
             api = runpy.run_path(str(root / 'bin/agentstack-persistent'))
@@ -356,8 +362,9 @@ def codex_config_overrides(root, plan, config):
 def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=None):
     root = root_path(wrapper_root)
     cwd = Path(cwd).resolve(strict=True)
-    if not cwd.is_dir() or provider not in {'claude', 'codex', 'dsh', 'hermes'}:raise B1Error('FRESH_LAUNCH_ARGUMENTS_INVALID')
+    if not cwd.is_dir() or provider not in {'claude', 'codex', 'dsh', 'hermes', 'antigravity'}:raise B1Error('FRESH_LAUNCH_ARGUMENTS_INVALID')
     managed = provider in {'dsh','hermes'}
+    antigravity = provider == 'antigravity'
     owner = asyncio.run(verified_owner(client))
     from .fresh_child import family, launch_task
     task, prompt = launch_task(client)
@@ -375,9 +382,15 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
             _directory(previous_run)
             if read_run_end(client, previous_run) is None:
                 raise B1Error('FRESH_LAUNCH_OUTCOME_UNKNOWN', launch_id=previous_run.name)
-        home, binary, plan = provider_setup(client, root, provider, persistent=persistent)
+        if antigravity:
+            home, binary, plan = provider_setup(client, root, provider, owner=owner)
+        else:
+            home, binary, plan = provider_setup(client, root, provider, persistent=persistent)
         if session_id is not None:
-            if managed:
+            if antigravity:
+                from .fresh_antigravity import native_session_id
+                session_id = native_session_id(session_id)
+            elif managed:
                 from .fresh_harness import native_session_id
                 session_id = native_session_id(session_id)
             else:session_id = native_id(session_id)
@@ -386,9 +399,9 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
             if receipt.get('provider') != provider or receipt.get('native_session_id') != session_id:
                 raise B1Error('FRESH_NATIVE_SESSION_MISMATCH')
             transcript = Path(receipt['transcript_path'])
-            expected_root = client.path.parent if managed else home
+            expected_root = client.path.parent if managed or antigravity else home
             if not transcript.resolve(strict=True).is_relative_to(expected_root):raise B1Error('FRESH_NATIVE_SESSION_MISMATCH')
-            if managed:
+            if managed or antigravity:
                 previous_native = _read_private(transcript)
                 if previous_native.get('harness') != provider or previous_native.get('native_session_id') != session_id:
                     raise B1Error('FRESH_NATIVE_SESSION_MISMATCH')
@@ -404,7 +417,12 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
                       resume_session_id=session_id, nonce=secrets.token_hex(32), **identity(client))
         if persistent is not None:intent['persistent'] = True
         managed_plan = None
-        if managed:
+        if antigravity:
+            from .fresh_antigravity import plan as native_plan
+            managed_plan = native_plan(client, root, plan, run, cwd,
+                                       (prompt or '') if session_id is None else '', session_id)
+            args = managed_plan['argv']
+        elif managed:
             from .fresh_harness import plan as native_plan
             managed_plan = native_plan(client, root, provider, plan, run, cwd,
                                        prompt if session_id is None else '', session_id,
@@ -416,7 +434,7 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
         if task is not None:
             _, _, child_record = family(client)
             if binary != task['binary']:raise B1Error('FRESH_CHILD_INTENT_CONFLICT')
-            if not managed:
+            if not managed and not antigravity:
                 model_args = ['--model', child_record['model']]
                 effort = child_record.get('effort')
                 if effort:
@@ -432,7 +450,7 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
             environment = {key: value for key, value in environment.items() if not SECRET_ENV.search(key)}
         for key in list(environment):
             if (key in {'AGENTSTACK_PROJECT_KEY', 'PROJECT_KEY', 'PARENT_AGENT', 'CHILD_REGISTRATION_TOKEN',
-                        'AGENTSTACK_RESERVED_IDENTITY', 'MCP_URL', 'MCP_AGENT_MAIL_TOKEN', 'OPENAI_API_KEY',
+                        'AGENTSTACK_RESERVED_IDENTITY', 'MCP_URL', 'MCP_AGENT_MAIL_TOKEN', 'OPENAI_API_KEY', 'NO_COLOR',
                         'AGENTSTACK_CLIENT_CONFIG', 'AGENTSTACK_GLOBAL_SERVER_CONFIG', 'AGENTSTACK_MCP_URL',
                         'AGENTSTACK_MAIL_ENV', 'AGENTSTACK_MANAGED_AGENTS_FILE',
                         'AGENTSTACK_CODEX_LAUNCH_BINDING', 'AGENTSTACK_CODEX_LAUNCH_ID', 'AGENTSTACK_CODEX_LAUNCH_KIND'}
@@ -444,7 +462,7 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
         runtime = base / 'runtime'
         runtime.mkdir(mode=0o700, exist_ok=True);_directory(runtime)
         environment.update(AGENTSTACK_RUNTIME_DIR=str(runtime), AGENTSTACK_HOOKS_DIR=str(root / 'hooks'))
-        if managed:environment.update(managed_plan['env'])
+        if managed or antigravity:environment.update(managed_plan['env'])
         else:environment['CODEX_HOME' if provider == 'codex' else 'CLAUDE_CONFIG_DIR'] = str(home)
         if provider == 'codex':
             if (not os.path.isabs(sys.executable) or not os.path.isfile(sys.executable)
@@ -457,7 +475,7 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
                 AGENTSTACK_FRESH_CODEX_BIN=binary)
             _prepare_codex_node_path(binary, cwd, environment)
             args += codex_effective_overrides(root, home, binary, plan, cwd, config_args, environment)
-        if task is not None and not managed:args += ['--', prompt]
+        if task is not None and not managed and not antigravity:args += ['--', prompt]
         from .fresh_delivery import capture, publish
         captured = capture(client, root, launch_id)
         _write_private(run / 'intent.json', intent)
@@ -485,6 +503,12 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
             raise
         # Lifecycle closure does not imply native readiness. A missing receipt
         # must not strand a run whose actual wait/required child checks finished.
+        if antigravity:
+            from .fresh_antigravity_end import verify_native_ended
+            try:
+                verify_native_ended(client, root, run, runner_pid=process.pid)
+            except (B1Error, OSError, ValueError, KeyError, TypeError):
+                raise B1Error('FRESH_LAUNCH_OUTCOME_UNKNOWN', launch_id=launch_id) from None
         _write_private(run / 'ended.json', {'launch_id': launch_id, 'exit_code': code})
         if code == 0:
             observed = _read_private(run / 'session.json')
@@ -506,7 +530,10 @@ def session_state(client, payload):
     current = _read_private(base / 'current.json')
     if current != {'launch_id': launch_id}:raise B1Error('FRESH_LAUNCH_RECEIPT_MISMATCH')
     managed = intent['provider'] in {'dsh','hermes'}
-    if managed:
+    if intent['provider'] == 'antigravity':
+        from .fresh_antigravity import native_session_id
+        session_id = native_session_id(payload.get('session_id'))
+    elif managed:
         from .fresh_harness import native_session_id
         session_id = native_session_id(payload.get('session_id'))
     else:session_id = native_id(payload.get('session_id'))
@@ -555,7 +582,10 @@ async def record_session(client, payload, *, defer_transcript=False):
         request_restart(client, payload)
     managed = intent['provider'] in {'dsh','hermes'}
     from .fresh_child import provider_home
-    if managed:
+    if intent['provider'] == 'antigravity':
+        from .fresh_antigravity import session_reference
+        transcript = session_reference(client, intent, session_id)
+    elif managed:
         from .fresh_harness import session_reference
         transcript = session_reference(client, intent, session_id)
     else:
@@ -583,7 +613,7 @@ async def record_session(client, payload, *, defer_transcript=False):
         reader = runpy.run_path(str(root / 'hooks/prepare-codex-session-binding.py'))
         if reader['_transcript_header_session_id'](transcript) != session_id:
             raise B1Error('FRESH_NATIVE_SESSION_MISMATCH')
-    publish_session(client, payload, state, transcript.resolve() if managed else resolved)
+    publish_session(client, payload, state, transcript.resolve() if managed or intent['provider'] == 'antigravity' else resolved)
     return True
 
 

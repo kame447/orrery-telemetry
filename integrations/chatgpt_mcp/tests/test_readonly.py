@@ -161,33 +161,25 @@ def test_legacy_requires_explicit_project_and_does_not_invent_mail_ids(scope_fie
     assert backend.calls == ["/api/version"]
 
 
-@pytest.mark.parametrize("api", [68, 75])
-@pytest.mark.parametrize("scope_mode", ["project", "instance"])
-def test_legacy_tools_exclude_display_only_child_records(api, scope_mode):
-    version = {**LEGACY, "api": api, "scope_mode": scope_mode}
-    roster = {**AGENTS_LEGACY, "scope_mode": scope_mode}
+def test_api_68_legacy_project_tools_exclude_display_only_child_records():
     registered = {"name": "RegisteredChild", "project_key": PROJECT, "category": "gone",
-                  "program": "codex-cli", "running": False}
-    project_key = PROJECT
-    if scope_mode == "instance":
-        version["mail_instance_id"] = roster["mail_instance_id"] = INSTANCE
-        registered.update(mail_instance_id=INSTANCE, mail_agent_id=7,
-                          observation={"state": "observed", "age_ms": 0})
-        project_key = None
-    display_only = [dict(registered, name=name, mail_agent_id=None,
-                         mail_linked=False, display_only=True)
+                  "program": "codex-cli", "running": False,
+                  "resume_capability": "legacy_state_incomplete"}
+    display_only = [dict(registered, name=name, program="", mail_linked=False, display_only=True)
                     for name in ("LocalChildRecord", "1LocalChildRecord")]
-    backend = FakeDashboard(version, {**roster, "agents": [*display_only, registered]})
+    backend = FakeDashboard({**LEGACY, "api": 68, "scope_mode": "project"},
+                            {**AGENTS_LEGACY, "scope_mode": "project", "agents": [*display_only, registered]})
 
-    status = invoke("orrery_status", {}, backend, "legacy", project_key=project_key)
+    status = invoke("orrery_status", {}, backend, "legacy", project_key=PROJECT)
+    assert status["dashboard"]["api"] == 68
     assert status["observations"]["registered"] == 1
-    listed = invoke("orrery_list_agents", {}, backend, "legacy", project_key=project_key)
+    listed = invoke("orrery_list_agents", {}, backend, "legacy", project_key=PROJECT)
     assert listed["total"] == listed["count"] == 1
     assert [agent["name"] for agent in listed["agents"]] == ["RegisteredChild"]
-    got = invoke("orrery_get_agent", {"name": "RegisteredChild"}, backend, "legacy", project_key=project_key)
+    got = invoke("orrery_get_agent", {"name": "RegisteredChild"}, backend, "legacy", project_key=PROJECT)
     assert got["agent"] == listed["agents"][0]
     with pytest.raises(ToolError) as exc:
-        invoke("orrery_get_agent", {"name": "LocalChildRecord"}, backend, "legacy", project_key=project_key)
+        invoke("orrery_get_agent", {"name": "LocalChildRecord"}, backend, "legacy", project_key=PROJECT)
     assert exc.value.code == "not_found_or_ambiguous"
 
 
@@ -446,6 +438,14 @@ def test_legacy_snapshot_accepts_recent_generations(api):
     assert data.scope["kind"] == "legacy_project"
 
 
+@pytest.mark.parametrize("api", [999, max(SUPPORTED_APIS["fresh"]) + 1, 54, 51, 33, True, "39", None])
+def test_unknown_fresh_generations_are_rejected_before_roster_read(api):
+    backend = FakeDashboard({**FRESH, "api": api}, AGENTS_FRESH)
+    with pytest.raises(DashboardError):
+        snapshot(backend, "fresh")
+    assert backend.calls == ["/api/version"]
+
+
 @pytest.mark.parametrize("mode", ["legacy", "fresh"])
 @pytest.mark.parametrize("api", [999, max(SUPPORTED_APIS["fresh"]) + 1, 54, 51, 33, True, "39", None])
 def test_unknown_generations_are_rejected_before_roster_read(api, mode):
@@ -510,3 +510,33 @@ def test_supported_api_preserves_mode_and_scope_guards(api, mode):
     with pytest.raises(DashboardError):
         snapshot(FakeDashboard(version, roster), "fresh" if mode == "legacy" else "legacy",
                  project_key=None if mode == "legacy" else PROJECT)
+
+
+@pytest.mark.parametrize("api", [68, 75])
+@pytest.mark.parametrize("scope_mode", ["project", "instance"])
+def test_legacy_tools_exclude_display_only_child_records(api, scope_mode):
+    version = {**LEGACY, "api": api, "scope_mode": scope_mode}
+    roster = {**AGENTS_LEGACY, "scope_mode": scope_mode}
+    registered = {"name": "RegisteredChild", "project_key": PROJECT, "category": "gone",
+                  "program": "codex-cli", "running": False}
+    project_key = PROJECT
+    if scope_mode == "instance":
+        version["mail_instance_id"] = roster["mail_instance_id"] = INSTANCE
+        registered.update(mail_instance_id=INSTANCE, mail_agent_id=7,
+                          observation={"state": "observed", "age_ms": 0})
+        project_key = None
+    display_only = [dict(registered, name=name, mail_agent_id=None,
+                         mail_linked=False, display_only=True)
+                    for name in ("LocalChildRecord", "1LocalChildRecord")]
+    backend = FakeDashboard(version, {**roster, "agents": [*display_only, registered]})
+
+    status = invoke("orrery_status", {}, backend, "legacy", project_key=project_key)
+    assert status["observations"]["registered"] == 1
+    listed = invoke("orrery_list_agents", {}, backend, "legacy", project_key=project_key)
+    assert listed["total"] == listed["count"] == 1
+    assert [agent["name"] for agent in listed["agents"]] == ["RegisteredChild"]
+    got = invoke("orrery_get_agent", {"name": "RegisteredChild"}, backend, "legacy", project_key=project_key)
+    assert got["agent"] == listed["agents"][0]
+    with pytest.raises(ToolError) as exc:
+        invoke("orrery_get_agent", {"name": "LocalChildRecord"}, backend, "legacy", project_key=project_key)
+    assert exc.value.code == "not_found_or_ambiguous"

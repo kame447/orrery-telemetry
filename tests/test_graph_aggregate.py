@@ -176,3 +176,20 @@ def test_other_project_and_agent_renaming_are_projected_at_read_time(world, monk
     writer.commit()
     assert aggregate.read_projection(writer, 1) is not None
     compare(path, monkeypatch)
+
+
+def test_summary_projection_excludes_peer_mail_shadow_agents(world, monkeypatch):
+    """The summary path must apply the same local-agent predicate as the SQL path."""
+    writer, path = world
+    writer.execute("INSERT INTO agents SELECT 10,project_id,'Remote@peer',model,'peer-mail',task_description,last_active_ts,inception_ts,retired_at FROM agents WHERE id=1")
+    writer.execute("INSERT INTO messages VALUES(7,1,1,123000000,'normal')")
+    writer.execute("INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(7,10,'to')")
+    writer.execute("INSERT INTO messages VALUES(8,1,10,123000000,'normal')")
+    writer.execute("INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(8,1,'to')")
+    writer.commit()
+    aggregate.rebuild(writer)
+    assert aggregate.read_projection(writer, 1) is not None
+    for mode in ({}, {"compact": True}):
+        edges = project(path, mode)["edges"]
+        assert not any("Remote@peer" in (edge["source"], edge["target"]) for edge in edges)
+    compare(path, monkeypatch)

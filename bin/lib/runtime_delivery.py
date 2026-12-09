@@ -131,8 +131,8 @@ def format_notification(message):
     if isinstance(body, str) and len(body) <= 2000:
         return text + ' Body (complete; no inbox fetch needed): ' + line(body.replace('\r', ' ').replace('\n', ' ⏎ '))
     if isinstance(body, str):
-        return text + ' Body preview: ' + line(body[:2000].replace('\r', ' ').replace('\n', ' ⏎ ')) + ' Fetch inbox to read the rest (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default).'
-    return text + ' Please call fetch_inbox to read it (pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default).'
+        return text + ' Body preview: ' + line(body[:2000].replace('\r', ' ').replace('\n', ' ⏎ ')) + ' Call the ORRERY Mail fetch_inbox tool to read the rest (pass include_bodies=true).'
+    return text + ' Please call the ORRERY Mail fetch_inbox tool to read it (pass include_bodies=true).'
 
 
 def policy_blocked(row):
@@ -850,7 +850,7 @@ class RuntimeDelivery(RuntimeFiles):
             except (OSError,Refused):self.fail('INSTRUCTION_PROVIDER_CONFIG_REQUIRED')
         extra_servers, tool_flags, tool_prompt = self.child_tool_plan(provider,home,row['cwd'],row['launch_id'])
         proxy=[sys.executable,str(Path(__file__).with_name('runtime_client.py')),'--context',str(c.path),'proxy']
-        if provider in ('claude', 'gemini') and sys.platform == 'darwin':
+        if provider in ('claude', 'gemini'):
             consent_guard = Path(c.config['wrapper_root'])/'hooks/macos_consent_guard.py'
         if provider=='claude':
             config=home/'mcp.json'
@@ -872,10 +872,9 @@ class RuntimeDelivery(RuntimeFiles):
         elif provider=='gemini':
             config=self.directory(home/'.gemini/config')/'mcp_config.json'
             self.generated_config(config,{'mcpServers':{'orrery-mail':{'command':proxy[0],'args':proxy[1:]}}},preserve_native=True)
-            if sys.platform == 'darwin':
-                declaration = runpy.run_path(str(consent_guard))['antigravity_settings']
-                self.generated_config(config.with_name('hooks.json'),
-                    declaration(sys.executable, consent_guard), preserve_groups=True)
+            declaration = runpy.run_path(str(consent_guard))['antigravity_settings']
+            self.generated_config(config.with_name('hooks.json'),
+                declaration(sys.executable, consent_guard), preserve_groups=True)
             args=[binary,'--input-format','stream-json','--output-format','stream-json']
             if row['launch_kind']=='resume':
                 if not provider_session_id:self.fail('PROVIDER_SESSION_REQUIRED')
@@ -895,11 +894,10 @@ class RuntimeDelivery(RuntimeFiles):
                 PostToolUse=[{'matcher':'Edit|Write|MultiEdit|NotebookEdit','hooks':[hook('post-edit')]},
                              {'hooks':[hook('notifications')]}],
                 SessionEnd=[{'hooks':[hook('end-session')]}])
-            if sys.platform == 'darwin':
-                hooks['PreToolUse'].append({'matcher': 'Bash', 'hooks': [
-                    {'type': 'command',
-                     'command': shlex.join([sys.executable, str(consent_guard)]), 'timeout': 5}
-                ]})
+            hooks['PreToolUse'].append({'matcher': 'Bash', 'hooks': [
+                {'type': 'command',
+                 'command': shlex.join([sys.executable, str(consent_guard)]), 'timeout': 5}
+            ]})
             settings = home / 'orrery-hooks.json'
             self.generated_config(settings,{'hooks':hooks})
             args += ['--settings',str(settings)]
@@ -919,7 +917,7 @@ class RuntimeDelivery(RuntimeFiles):
         if before is not None:tmux['validate_socket'](path)
         def invoke(command):
             return subprocess.run(['tmux','-S',str(path),*command],capture_output=True,text=True,
-                timeout=5,env={k:v for k,v in os.environ.items() if k not in ('TMUX','TMUX_PANE')})
+                timeout=5,env={k:v for k,v in os.environ.items() if k not in ('TMUX','TMUX_PANE','NO_COLOR')})
         stale=False
         if before is not None and args and args[0]=='new-session':
             probe=invoke(('list-sessions','-F','#{session_name}'))
@@ -1057,7 +1055,8 @@ class RuntimeDelivery(RuntimeFiles):
             row.update(phase='exec-unknown',execution={'runner':{'pid':os.getpid(),'process_start':birth},'outcome':{'state':'pending','returncode':None}})
             self.save(self.launch_path,row,'launch_intent')
             env=dict(os.environ)
-            for key in ('AGENTSTACK_PROJECT_KEY','PROJECT_KEY','PARENT_AGENT','CHILD_REGISTRATION_TOKEN','MCP_AGENT_MAIL_TOKEN','AGENTSTACK_PROXY_TOKEN_FILE','AGENTSTACK_PROXY_AGENT_NAME'):
+            env.pop('NO_COLOR',None)
+            for key in ('AGENTSTACK_PROJECT_KEY','PROJECT_KEY','PARENT_AGENT','CHILD_REGISTRATION_TOKEN','MCP_AGENT_MAIL_TOKEN','AGENTSTACK_PROXY_TOKEN_FILE','AGENTSTACK_PROXY_AGENT_NAME','AGENTSTACK_PROXY_STANDALONE'):
                 env.pop(key,None)
             home=str(c.runtime_dir/'provider-home'/row['provider'])
             env.update(AGENTSTACK_CLIENT_CONFIG=str(c.path),AGENTSTACK_RUNTIME_MODE='global',

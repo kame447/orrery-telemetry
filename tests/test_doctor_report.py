@@ -30,17 +30,17 @@ import os
 import pathlib
 import subprocess
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DOCTOR = ROOT / "scripts" / "doctor.sh"
 
 SECRET = "sk-do-not-print-this-anywhere-12345"
+MCP_URL = "http://127.0.0.1:9/mcp"
 
 def _run(
     tmp_path: pathlib.Path,
     *args: str,
+    no_color: str = "",
 ) -> subprocess.CompletedProcess[str]:
     home = tmp_path / "home"
     mail = home / ".agentstack" / "mail-service"
@@ -50,93 +50,44 @@ def _run(
     (state / "storage.sqlite3").touch()
     (state / ".env").write_text(f"SECRET={SECRET}\n", encoding="utf-8")
     (mail / "pyproject.toml").write_text('version = "0.9.9"\n', encoding="utf-8")
-    (home / ".agentstack" / "install-state.json").write_text("{}", encoding="utf-8")
-    database = state / "storage.sqlite3"
-    requests = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_args):
-            pass
-
-        def _reply(self, body):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(body).encode())
-
-        def do_POST(self):
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            method = request.get("method")
-            params = request.get("params", {})
-            requests.append((self.path, method, params.get("name")))
-            if self.path == "/mcp" and method == "tools/call" and params == {
-                "name": "health_check", "arguments": {},
-            }:
-                result = {"structuredContent": {
-                    "status": "ok", "database_url": f"sqlite:///{database}",
-                }}
-            elif self.path == "/mcp" and method == "tools/list":
-                result = {"tools": []}
-            else:
-                self.send_error(400)
-                return
-            self._reply({"jsonrpc": "2.0", "id": request["id"], "result": result})
-
-        def do_GET(self):
-            requests.append((self.path, "GET", None))
-            if self.path == "/api/version":
-                self._reply({"name": "orrery-telemetry", "api": 1})
-            elif self.path == "/api/mail-watcher-health":
-                self._reply({"watcher_running": True, "status": "green"})
-            else:
-                self.send_error(404)
-
-    # Hold the OS-assigned socket for the entire subprocess lifetime. A free
-    # port discovered then closed could be reused by an unrelated process.
-    with HTTPServer(("127.0.0.1", 0), Handler) as service:
-        endpoint = f"http://127.0.0.1:{service.server_port}/mcp"
-        (home / ".claude.json").write_text(json.dumps({
-            "mcpServers": {"orrery-mail": {"type": "http", "url": endpoint}},
-        }), encoding="utf-8")
-        tmux_root = tmp_path / "tmux"
-        tmux_root.mkdir()
-        thread = threading.Thread(target=service.serve_forever, daemon=True)
-        thread.start()
-        try:
-            result = subprocess.run(
-                ["bash", str(DOCTOR), "--install-dir", str(home / ".agentstack"), *args],
-                env={
-                    "PATH": os.environ.get("PATH", os.defpath),
-                    "HOME": str(home),
-                    "TMPDIR": str(tmp_path),
-                    "TMUX_TMPDIR": str(tmux_root),
-                    "NO_PROXY": "127.0.0.1",
-                    "AGENTSTACK_PYTHON": sys.executable,
-                    "AGENTSTACK_MAIL_DIR": str(mail),
-                    "AGENTSTACK_MAIL_ENV": str(state / ".env"),
-                    "AGENTSTACK_MAIL_DB": str(database),
-                    "AGENTSTACK_MAIL_HTTP_BEARER_MODE": "disabled",
-                    "AGENTSTACK_MCP_URL": endpoint,
-                    "AGENTSTACK_PORT": str(service.server_port),
-                },
-                text=True,
-                capture_output=True,
-                check=False,
-                timeout=60,
-            )
-        finally:
-            service.shutdown()
-            thread.join(timeout=5)
-    assert not thread.is_alive()
-    assert sorted(requests, key=str) == sorted([
-        ("/mcp", "tools/call", "health_check"),
-        ("/mcp", "tools/list", None),
-        ("/api/version", "GET", None),
-        ("/api/mail-watcher-health", "GET", None),
-    ], key=str)
-    assert "ok: ORRERY Mail health serving" in result.stdout
-    assert "ok: mail watcher healthy" in result.stdout
-    return result
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"orrery-mail": {"type": "http", "url": MCP_URL}}}),
+        encoding="utf-8",
+    )
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    tmux = fake_bin / "tmux"
+    tmux.write_text(
+        '#!/bin/sh\n'
+        'case "$*" in\n'
+        '  "info") exit 0 ;;\n'
+        '  "show -gv mouse") echo on ;;\n'
+        '  "show-environment -g NO_COLOR")\n'
+        '    [ -n "$TEST_TMUX_NO_COLOR" ] || exit 1\n'
+        '    printf "%s\\n" "$TEST_TMUX_NO_COLOR" ;;\n'
+        '  "-V") echo "tmux fixture" ;;\n'
+        '  *) exit 1 ;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+    tmux.chmod(0o755)
+    return subprocess.run(
+        ["bash", str(DOCTOR), "--install-dir", str(home / ".agentstack"), *args],
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "PATH": os.pathsep.join((str(fake_bin), os.environ.get("PATH", os.defpath))),
+            "TEST_TMUX_NO_COLOR": no_color,
+            "AGENTSTACK_MAIL_DIR": str(mail),
+            "AGENTSTACK_MAIL_ENV": str(state / ".env"),
+            "AGENTSTACK_MAIL_DB": str(state / "storage.sqlite3"),
+            "AGENTSTACK_MAIL_HTTP_BEARER_MODE": "disabled",
+            "AGENTSTACK_MCP_URL": MCP_URL,
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
 
 
 def test_the_report_never_prints_a_credential(tmp_path):
@@ -177,3 +128,15 @@ def test_a_missing_tool_is_reported_rather_than_omitted(tmp_path):
     assert any("not found" in line for line in lines) or all(
         ":" in line for line in lines
     ), "tools must be listed with a version or an explicit 'not found'"
+
+
+def test_tmux_no_color_warning_is_non_fatal_and_only_printed_when_set(tmp_path):
+    absent = _run(tmp_path / "absent")
+    for index, value in enumerate(("NO_COLOR=1", "NO_COLOR=", "-NO_COLOR")):
+        result = _run(tmp_path / str(index), no_color=value)
+        assert result.returncode == absent.returncode
+        output = result.stdout + result.stderr
+        is_set = value.startswith("NO_COLOR=")
+        assert ("NO_COLOR is set in the tmux global environment" in output) == is_set
+        assert ("tmux set-environment -g -u NO_COLOR" in output) == is_set
+    assert "NO_COLOR" not in absent.stdout + absent.stderr

@@ -1,6 +1,9 @@
 import json
 import functools
 import importlib.util
+import stat
+import re
+from pathlib import Path
 import hashlib
 import math
 import secrets
@@ -10,9 +13,6 @@ from contextlib import contextmanager
 import os
 import shutil
 import sqlite3
-import stat
-import re
-from pathlib import Path
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -93,6 +93,7 @@ def _default_mail_db() -> str:
 
 
 DB_PATH = _env_path("AGENTSTACK_MAIL_DB") or _default_mail_db()
+RUNTIME_DIR = _env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")
 # ORRERY Mail project human_key。未設定なら PROJECT_ID fallback で degrade する。
 PROJECT_HUMAN_KEY = (
     os.environ.get("AGENTSTACK_PROJECT_KEY", "").strip()
@@ -152,8 +153,11 @@ def _live_parents(project_key: str) -> dict[str, str]:
     env = {**os.environ, "LC_ALL": "C.UTF-8"}
     try:
         listing = subprocess.run(
-            listing_args,
-            capture_output=True, text=True, timeout=5, env=env,
+            [tmux, "list-sessions", "-F",
+             "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}"],
+            capture_output=True, text=True, timeout=5,
+            # A C-locale client gets the TABs back as "_".
+            env={**os.environ, "LC_ALL": "C.UTF-8"},
         )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return {}
@@ -365,7 +369,7 @@ def _native_recorded_standalone(directory: Path, state: dict) -> bool:
 
 def _recorded_parents(registrations: list[dict], project_key: str) -> dict[str, str]:
     """Recover explicit launch lineage after resume loses its tmux environment."""
-    directory = Path(_env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")) / "child-agents"
+    directory = Path(_env_path("AGENTSTACK_RUNTIME_DIR") or RUNTIME_DIR) / "child-agents"
     parents = {}
     # Most historical registrations have no retained launch file. One
     # directory listing can eliminate thousands of failed per-name probes.
@@ -486,6 +490,31 @@ def _has_column(con: sqlite3.Connection, table: str, column: str) -> bool:
     return any(row[1] == column for row in con.execute(f"PRAGMA table_info({table})"))
 
 
+def _local_agent_filter(con: sqlite3.Connection, alias: str = "") -> str:
+    """SQL predicate excluding peer-mail shadow rows from local graph/mail reads."""
+    prefix = f"{alias}." if alias else ""
+    clause = f"instr({prefix}name, '@') = 0"
+    if _has_column(con, "agents", "program"):
+        clause += f" AND COALESCE({prefix}program, '') != 'peer-mail'"
+    return clause
+
+
+def _mobile_party_filter(con: sqlite3.Connection, alias: str, allowed) -> tuple[str, list]:
+    """Local-party predicate; an explicitly paired peer name is let through."""
+    prefix = f"{alias}."
+    clause = _local_agent_filter(con, alias)
+    values = list(allowed)
+    if values:
+        clause = (f"({clause} OR lower({prefix}name) IN "
+                  f"({','.join('lower(?)' for _ in values)}))")
+    return clause, values
+
+
+def _mobile_match(column: str, value: str) -> str:
+    """Shadow names match case-insensitively; local names keep exact matching."""
+    return f"lower({column})=lower(?)" if "@" in value else f"{column}=?"
+
+
 def _resolve_project_id(con) -> int:
     """明示keyを解決し、未指定の場合だけ既定projectを使う。"""
     verified_id = getattr(con, "mail_project_id", None)
@@ -521,15 +550,16 @@ def mobile_mail_metadata(
     checked = int(time.time() if now is None else now)
     lower = checked - windows[window] if windows[window] is not None else None
     epoch = _sql_epoch('m.created_ts')
+    local_filter = f"{_local_agent_filter(con, 'sa')} AND {_local_agent_filter(con, 'ra')}"
     cte = f'''WITH delivery AS (
         SELECT m.id AS message_id, mr.agent_id AS recipient_id,
                sa.name AS source, ra.name AS target, mr.kind AS kind,
                {epoch} AS event_at
         FROM messages m
-        JOIN message_recipients mr ON mr.message_id=m.id
-        JOIN agents sa ON sa.id=m.sender_id AND sa.project_id=m.project_id
-        JOIN agents ra ON ra.id=mr.agent_id AND ra.project_id=m.project_id
-        WHERE m.project_id=? AND mr.kind IN ('to','cc')
+        CROSS JOIN message_recipients mr ON mr.message_id=m.id
+        CROSS JOIN agents sa ON sa.id=m.sender_id AND sa.project_id=m.project_id
+        CROSS JOIN agents ra ON ra.id=mr.agent_id AND ra.project_id=m.project_id
+        WHERE m.project_id=? AND mr.kind IN ('to','cc') AND {local_filter}
     ) '''
     bounds = 'event_at IS NOT NULL AND event_at<=?'
     args = [project_id, checked]
@@ -622,22 +652,32 @@ def _mobile_scope(con,pid):
     return hashlib.sha256(repr((_MOBILE_NONCE,pid,identity)).encode()).hexdigest()[:32]
 
 
-def _mobile_delivery(con,pid,window,now,pair=None,direction='both'):
-    try:from dashboard.mobile_projection import WINDOWS, name
-    except ModuleNotFoundError:from mobile_projection import WINDOWS, name
+def _mobile_delivery(con,pid,window,now,pair=None,direction='both',shadow=None,include_shadow=False):
+    try:from dashboard.mobile_projection import WINDOWS, endpoint
+    except ModuleNotFoundError:from mobile_projection import WINDOWS, endpoint
     if window not in WINDOWS:raise ValueError('invalid_window')
     if direction not in {'both','forward','reverse'}:raise ValueError('invalid_direction')
-    args=[pid,int(now)]
+    allowed=[n for n in (pair or ()) if '@' in n]
+    if shadow is not None:allowed.append(endpoint(shadow,shadow=True))
+    if include_shadow:
+        # The activity list asks for the other machine's rows as well; this is
+        # not an ordinary local read and never feeds the graph aggregates.
+        local_filter='1=1';filter_args=[]
+    else:
+        sa,sargs=_mobile_party_filter(con,'sa',allowed);ra,rargs=_mobile_party_filter(con,'ra',allowed)
+        local_filter=f'{sa} AND {ra}';filter_args=[*sargs,*rargs]
+    args=[pid,*filter_args,int(now)]
     bounds='event_at IS NOT NULL AND event_at<=?'
     if WINDOWS[window] is not None:
         bounds+=' AND event_at>=?';args.append(int(now)-WINDOWS[window])
     if pair is not None:
         if len(pair)!=2:raise ValueError('invalid_pair')
-        a,b=map(name,pair)
+        a,b=(endpoint(n,shadow=True) for n in pair)
         if a==b and direction!='both':raise ValueError('invalid_direction')
-        if direction=='both':bounds+=' AND ((source=? AND target=?) OR (source=? AND target=?))';args.extend((a,b,b,a))
+        if direction=='both':bounds+=f' AND (({_mobile_match("source",a)} AND {_mobile_match("target",b)}) OR ({_mobile_match("source",b)} AND {_mobile_match("target",a)}))';args.extend((a,b,b,a))
         else:
-            bounds+=' AND source=? AND target=?';args.extend((a,b) if direction=='forward' else (b,a))
+            s,t=(a,b) if direction=='forward' else (b,a)
+            bounds+=f' AND {_mobile_match("source",s)} AND {_mobile_match("target",t)}';args.extend((s,t))
     elif direction!='both':raise ValueError('invalid_pair')
     cte=f'''WITH delivery AS (
         SELECT m.id AS message_id,mr.agent_id AS recipient_id,sa.name AS source,ra.name AS target,
@@ -645,7 +685,7 @@ def _mobile_delivery(con,pid,window,now,pair=None,direction='both'):
         FROM messages m JOIN message_recipients mr ON mr.message_id=m.id
         JOIN agents sa ON sa.id=m.sender_id AND sa.project_id=m.project_id
         JOIN agents ra ON ra.id=mr.agent_id AND ra.project_id=m.project_id
-        WHERE m.project_id=? AND mr.kind IN ('to','cc')) '''
+        WHERE m.project_id=? AND mr.kind IN ('to','cc') AND {local_filter}) '''
     return cte,bounds,args
 
 
@@ -655,11 +695,11 @@ def _mobile_event(pid,row):
             'source':source,'target':target,'kind':kind,'event_at':stamp,'count':1}
 
 
-def mobile_mail_page(con,pid,window,cursor=None,*,now=None,cursors=None,pair=None,direction='both'):
+def mobile_mail_page(con,pid,window,cursor=None,*,now=None,cursors=None,pair=None,direction='both',include_shadow=False):
     now=time.time() if now is None else now
     registry=MOBILE_MAIL_CURSORS if cursors is None else cursors
     scope=_mobile_scope(con,pid)
-    cte,bounds,args=_mobile_delivery(con,pid,window,now,pair,direction)
+    cte,bounds,args=_mobile_delivery(con,pid,window,now,pair,direction,include_shadow=include_shadow)
     size=200
     if cursor is not None:
         (mid,rid,stamp),size,_=registry.resolve(cursor,scope,window,pair=pair,direction=direction)
@@ -692,12 +732,12 @@ def _mobile_content(con,pid,mid):
     return value,revision
 
 
-def mobile_mail_detail(con,pid,window,key,*,mode='content',now=None):
+def mobile_mail_detail(con,pid,window,key,*,mode='content',now=None,shadow=None):
     try:from dashboard.mobile_projection import EVENT_KEY
     except ModuleNotFoundError:from mobile_projection import EVENT_KEY
     if not isinstance(key,str) or not EVENT_KEY.fullmatch(key) or mode not in {'content','revision','subject'}:raise ValueError('invalid_event')
     now=time.time() if now is None else now
-    cte,bounds,args=_mobile_delivery(con,pid,window,now)
+    cte,bounds,args=_mobile_delivery(con,pid,window,now,shadow=shadow)
     scope=_mobile_scope(con,pid)
     con.create_function('mobile_event_key',2,lambda mid,rid:hashlib.sha256(f'{pid}:{mid}:{rid}'.encode()).hexdigest()[:32],deterministic=True)
     with mobile_mail_read(con):
@@ -772,10 +812,13 @@ def mail_mark(*, connection: sqlite3.Connection | None = None):
             con.close()
 
 
-def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool = False,
-                lineage_only: bool = False) -> dict:
-    """Build detailed, topology-only, or lineage-only graph data."""
-    compact = compact or lineage_only
+def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: bool = False,
+                lineage: dict | None = None, compact: bool = False) -> dict:
+    """Build Mail graph data, or complete lineage from the same verified snapshot.
+
+    compact: topology polls consume only endpoint pairs, so skip the activity
+    window and the per-pair counts, kinds and last-message times.
+    """
     diagnostics = _TimestampDiagnostics()
     owned = connection is None
     con = connection
@@ -814,27 +857,34 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
         # INTEGER microseconds と legacy ISO TEXT を同じ epoch seconds にしてから
         # MAX/filter する。raw MAX は mixed DB で TEXT を必ず勝たせてしまう。
         act_map: dict[str, int] = {}
-        summary = (graph_aggregate.read_projection(con, PROJECT_ID, compact=compact,
-                                                    lineage_only=lineage_only)
+        # An opt-in transaction-maintained summary (experimental, off by
+        # default) can answer the same questions; None means use the SQL below.
+        summary = (graph_aggregate.read_projection(
+                       con, PROJECT_ID, compact=compact or lineage_only, lineage_only=lineage_only,
+                       agent_filter=lambda alias: _local_agent_filter(con, alias))
                    if indexed else None)
         if summary is not None:
             latest, invalid_count, _ = summary
+            if lineage is None:
+                diagnostics.invalid("messages.created_ts", invalid_count)
         else:
             if summary_snapshot:
                 con.rollback()
                 summary_snapshot = False
             created_epoch = _sql_epoch("created_ts")
-            created_invalid = _sql_invalid("created_ts")
-            latest_expr = "NULL" if compact else f"MAX({created_epoch})"
+            latest_select = "NULL" if lineage_only or compact else f"MAX({created_epoch})"
+            diagnostics_select = (
+                f", SUM({_sql_invalid('created_ts')}) AS invalid_cnt" if lineage is None else ""
+            )
             cur.execute(
-                f"""SELECT {latest_expr} AS mx, SUM({created_invalid}) AS invalid_cnt
+                f"""SELECT {latest_select} AS mx{diagnostics_select}
                     FROM messages WHERE project_id = ?""",
                 (PROJECT_ID,),
             )
             mx_row = cur.fetchone()
-            latest = mx_row["mx"] if mx_row else None
-            invalid_count = int(mx_row["invalid_cnt"] or 0) if mx_row else 0
-        diagnostics.invalid("messages.created_ts", invalid_count)
+            latest = mx_row["mx"]
+            if lineage is None:
+                diagnostics.invalid("messages.created_ts", int(mx_row["invalid_cnt"] or 0))
         if latest is not None:
             cutoff = latest - ACT_WINDOW_SEC
             message_epoch = _sql_epoch("m.created_ts")
@@ -864,60 +914,62 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
             )
             act_map = {r["nm"]: r["c"] for r in cur.fetchall()}
 
-        # nodes
-        retired_select = (
-            "retired_at" if _has_column(con, "agents", "retired_at")
-            else "NULL AS retired_at"
-        )
-        details = "NULL AS model, NULL AS task_description" if compact else "model, task_description"
-        cur.execute(
-            f"""
-            SELECT id, name, program, {details},
-                   {retired_select}, last_active_ts, inception_ts
-            FROM agents
-            WHERE project_id = ?
-            """,
-            (PROJECT_ID,),
-        )
-        nodes = []
-        registrations = []
-        for r in cur.fetchall():
-            registrations.append({"id": r["id"], "name": r["name"], "program": r["program"]})
-            last_active = _to_epoch(
-                r["last_active_ts"],
-                field="agents.last_active_ts",
-                diagnostics=diagnostics,
+        if lineage is not None:
+            nodes = [dict(node, act=act_map.get(node["name"], 0)) for node in lineage["nodes"]]
+        else:
+            # nodes
+            retired_select = (
+                "retired_at" if _has_column(con, "agents", "retired_at")
+                else "NULL AS retired_at"
             )
-            # Spawn uses SQL-normalized inception values below. Parse each agent
-            # once here solely so a malformed value remains observable rather
-            # than disappearing from the lineage without explanation.
-            _to_epoch(
-                r["inception_ts"],
-                field="agents.inception_ts",
-                diagnostics=diagnostics,
+            local_node_filter = _local_agent_filter(con)
+            # A compact entry never serves a detailed request, so it skips them.
+            details = "NULL AS model, NULL AS task_description" if compact and not lineage_only else "model, task_description"
+            cur.execute(
+                f"""
+                SELECT id, name, program, {details},
+                       {retired_select}, last_active_ts, inception_ts
+                FROM agents
+                WHERE project_id = ? AND {local_node_filter}
+                """,
+                (PROJECT_ID,),
             )
-            nodes.append({
-                "name": r["name"],
-                "model": r["model"],
-                "program": r["program"],
-                "task": r["task_description"] or "",
-                "retired": r["retired_at"] is not None,
-                "last_active": last_active,
-                "act": act_map.get(r["name"], 0),
-            })
+            nodes = []
+            for r in cur.fetchall():
+                last_active = _to_epoch(
+                    r["last_active_ts"],
+                    field="agents.last_active_ts",
+                    diagnostics=diagnostics,
+                )
+                # Spawn uses SQL-normalized inception values below. Parse each agent
+                # once here solely so a malformed value remains observable rather
+                # than disappearing from the lineage without explanation.
+                _to_epoch(
+                    r["inception_ts"],
+                    field="agents.inception_ts",
+                    diagnostics=diagnostics,
+                )
+                nodes.append({
+                    "_mail_agent_id": r["id"],
+                    "name": r["name"],
+                    "model": r["model"],
+                    "program": r["program"],
+                    "task": r["task_description"] or "",
+                    "retired": r["retired_at"] is not None,
+                    "last_active": last_active,
+                    "act": act_map.get(r["name"], 0),
+                })
 
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow
         # four-table name join on every message/recipient row.
+        edges = []
         if summary is not None:
             edges = summary[2]
-        elif lineage_only:
-            edges = []
-        elif compact:
-            # The UI's topology projection consumes only endpoint pairs. Do not
-            # compute activity counts, per-kind counts or last message times.
+        elif compact and not lineage_only:
+            local_pair_filter = f"{_local_agent_filter(con, 'sa')} AND {_local_agent_filter(con, 'ra')}"
             cur.execute(
-                """WITH endpoint_pairs AS (
+                f"""WITH endpoint_pairs AS (
                        SELECT DISTINCT m.sender_id AS s, mr.agent_id AS r
                        FROM messages m
                        JOIN message_recipients mr ON mr.message_id = m.id
@@ -926,13 +978,15 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
                    SELECT DISTINCT sa.name AS source, ra.name AS target
                    FROM endpoint_pairs p
                    JOIN agents sa ON sa.id = p.s AND sa.project_id = ?
-                   JOIN agents ra ON ra.id = p.r AND ra.project_id = ?""",
+                   JOIN agents ra ON ra.id = p.r AND ra.project_id = ?
+                   WHERE {local_pair_filter}""",
                 (PROJECT_ID, PROJECT_ID, PROJECT_ID),
             )
-            edges = [dict(r) for r in cur]
-        else:
+            edges = [dict(r) for r in cur.fetchall()]
+        elif not lineage_only:
             edge_epoch = _sql_epoch("m.created_ts")
             edge_invalid = _sql_invalid("m.created_ts")
+            local_pair_filter = f"{_local_agent_filter(con, 'sa')} AND {_local_agent_filter(con, 'ra')}"
             cur.execute(
                 f"""
                 WITH pair AS (
@@ -951,6 +1005,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
                 FROM pair p
                 JOIN agents sa ON sa.id = p.s AND sa.project_id = ?
                 JOIN agents ra ON ra.id = p.r AND ra.project_id = ?
+                WHERE {local_pair_filter}
                 GROUP BY sa.name, ra.name, p.kind
                 """,
                 (PROJECT_ID, PROJECT_ID, PROJECT_ID),
@@ -966,6 +1021,9 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
                 for r in cur.fetchall()
             ]
 
+        if lineage is not None:
+            return {**lineage, "nodes": nodes, "edges": edges}
+
         # spawn(親子): 各エージェントの「最古の inbound メッセージ」を見て、
         # それが high/urgent かつ 送信者が自分より古い(inception_ts が前)
         # なら その送信者を親とみなす。
@@ -973,16 +1031,21 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
         #   - high/urgent 限定 → 通常のやり取りを除外
         #   - 親 inception < 子 inception → 逆向き/相互エッジを構造的に排除
         #     （親は必ず子より先に存在する）
+        #   - 子の状態ファイル → 単独起動のエージェントに親を誤認しない
         message_epoch = _sql_epoch("m.created_ts")
         child_epoch = _sql_epoch("ra.inception_ts")
         parent_epoch = _sql_epoch("sa.inception_ts")
+        local_spawn_filter = f"{_local_agent_filter(con, 'sa')} AND {_local_agent_filter(con, 'ra')}"
         spawn = []
         seen = set()
-        project_key = con.execute(
-            "SELECT human_key FROM projects WHERE id = ?", (PROJECT_ID,)
-        ).fetchone()["human_key"]
-        # Saved launch identity survives a resumed or stopped session. Current
-        # session-local parent metadata wins; ordinary mail never replaces either.
+        # A projectless Mail schema has no key to record lineage against.
+        try:
+            project_row = con.execute("SELECT human_key FROM projects WHERE id = ?", (PROJECT_ID,)).fetchone()
+        except sqlite3.OperationalError:
+            project_row = None
+        project_key = project_row["human_key"] if project_row else ""
+        registrations = [{"id": node["_mail_agent_id"], "name": node["name"],
+                          "program": node["program"]} for node in nodes]
         parents = _recorded_parents(registrations, project_key)
         parents.update(_live_parents(project_key))
         node_names = {n["name"] for n in nodes}
@@ -991,13 +1054,12 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
                 continue
             seen.add(child)
             if parent in node_names and child != parent:
-                spawn.append(
-                    {"source": parent, "target": child, "type": "spawn"}
-                )
-        # Explicit launch records also represent confirmed standalone agents.
-        # Only unresolved names need mail inference; never inspect an already
-        # resolved child's history. The bounded parameter count supports older
-        # SQLite builds. A large roster falls back to streaming, not N+1.
+                spawn.append({"source": parent, "target": child, "type": "spawn"})
+        child_state_dir = os.path.join(_env_path("AGENTSTACK_RUNTIME_DIR") or RUNTIME_DIR, "child-agents")
+        # Explicit launch records also resolve confirmed standalone agents. Only
+        # unresolved names need mail inference; an already resolved child's
+        # history is never read. The bounded parameter count supports older
+        # SQLite builds; a large roster falls back to streaming, not N+1.
         remaining = node_names - seen
         if remaining:
             candidate_params = (
@@ -1022,6 +1084,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
                 JOIN agents sa ON sa.id = m.sender_id
                 WHERE m.project_id = ?
                   AND sa.id <> mr.agent_id
+                  AND {local_spawn_filter}
                   {candidate_filter}
                 )
                 SELECT child, parent, ts, imp, c_inc, p_inc
@@ -1031,15 +1094,18 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
                 """,
                 (PROJECT_ID, *candidate_params),
             )
+            child_state_dir = os.path.join(_env_path("AGENTSTACK_RUNTIME_DIR") or RUNTIME_DIR, "child-agents")
             for r in cur:
                 child = r["child"]
                 if child not in remaining:
                     continue
-                remaining.remove(child)  # First valid-time inbound, even if it is not a delegation.
+                remaining.remove(child)  # the first valid-time inbound, delegation or not
                 if (
                     (r["imp"] or "").lower() in ("high", "urgent")
                     and r["p_inc"] and r["c_inc"]
                     and r["p_inc"] < r["c_inc"]
+                    and os.path.basename(child) == child
+                    and os.path.isfile(os.path.join(child_state_dir, f"{child}.json"))
                 ):
                     spawn.append(
                         {"source": r["parent"], "target": child,
@@ -1065,4 +1131,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool =
 
 
 if __name__ == "__main__":
-    print(json.dumps(build_graph(), ensure_ascii=False))
+    graph = build_graph()
+    for node in graph["nodes"]:
+        node.pop("_mail_agent_id", None)
+    print(json.dumps(graph, ensure_ascii=False))

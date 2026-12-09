@@ -30,6 +30,7 @@ from .auth import Principal
 from . import pairing
 from .config import APPROVAL_LOCAL, AUTH_PAIRING, SCOPE_MESSAGE, SCOPE_READ, SCOPE_SPAWN, SPAWN_PROVIDERS, GatewayConfig
 from .dashboard import DashboardClient, DashboardError
+from . import model as scope_model
 
 log = logging.getLogger("orrery_chatgpt_mcp")
 
@@ -82,7 +83,12 @@ _ACT_STATES = {"work", "wait", "question", "ask", "stalled"}
 
 
 def project_agent(row: dict) -> dict:
-    """Fixed projection: no pane titles, commands, paths, transcripts or Mail internals."""
+    """Fixed projection: no pane titles, commands, paths or transcripts.
+
+    Instance-scope rows additionally carry the verified Mail identifiers
+    (``mail_instance_id``, ``mail_agent_id``) added by the caller. They are
+    identifiers, not credentials; no token or private Mail state is exposed.
+    """
     stall = row.get("provider_stall")
     act = row.get("act_state")
     return {
@@ -342,8 +348,10 @@ class ToolRegistry:
             {
                 "name": "orrery_get_agent",
                 "title": "Get one ORRERY agent",
-                "description": "Status of one named agent. " + UNTRUSTED_NOTE,
-                "inputSchema": _schema({"name": _LOOKUP_PROP}, ["name"]),
+                "description": "Status of one agent by exact name or, in instance scope, by Mail instance and stable numeric agent ID. " + UNTRUSTED_NOTE,
+                "inputSchema": _schema({"name": _LOOKUP_PROP,
+                                        "mail_instance_id": {"type": "string"},
+                                        "mail_agent_id": {"type": "integer", "minimum": 1}}, []),
                 "annotations": read_ann,
                 "securitySchemes": _security(self._config, SCOPE_READ),
             },
@@ -435,13 +443,75 @@ class ToolRegistry:
             raise ToolError("dashboard_unavailable", f"ORRERY dashboard did not answer usably: {exc}", data={"http_status": exc.status}) from None
 
     # -- read tools ----------------------------------------------------------
+    def _recipient_snapshot(self, principal: Principal) -> tuple[str, list[str]]:
+        if self._messages is None:
+            return "disabled", []
+        if SCOPE_MESSAGE not in principal.scopes:
+            return "scope_missing", []
+        names = self._messages.recipient_snapshot()
+        return ("profile_unavailable", []) if names is None else ("configured", names)
+
+    @staticmethod
+    def _recipient_state(agent: dict, profile_state: str, names: set[str]) -> str:
+        if profile_state != "configured":
+            return profile_state
+        # Roster names are not canonical Mail IDs. Preview/commit still perform
+        # the authoritative identity and retirement checks under the daemon lock.
+        return "configured_unverified" if agent.get("name") in names else "not_configured"
+
+    @staticmethod
+    def _mail_instance(value: object) -> bool:
+        return isinstance(value, str) and bool(scope_model.LEGACY_MAIL_INSTANCE.fullmatch(value)
+                                              or scope_model.MAIL_INSTANCE.fullmatch(value))
+
+    def _roster(self) -> tuple[str, str | None, list[dict]]:
+        body = self._dash(self._dashboard.agents_snapshot)
+        mode = body.get("scope_mode", "project")
+        instance = body.get("mail_instance_id")
+        if mode == "project" and instance is None:
+            # Keep old dashboard behavior, without deriving Mail IDs from names.
+            return mode, None, [project_agent({"category": "agent", **row}) for row in body["agents"]
+                                if isinstance(row, dict) and row.get("display_only") is not True]
+        if mode != "instance" or not self._mail_instance(instance):
+            raise ToolError("dashboard_unavailable", "unsupported or invalid roster scope")
+        agents = []
+        ids = set()
+        for row in body["agents"]:
+            if not isinstance(row, dict):
+                raise ToolError("dashboard_unavailable", "invalid instance roster row")
+            if row.get("display_only") is True or row.get("category") not in scope_model.LEGACY_CATEGORIES:
+                continue
+            try:
+                identity = scope_model.project_agent(row, "legacy", instance)
+            except scope_model.DashboardError:
+                raise ToolError("dashboard_unavailable", "unverified instance roster identity") from None
+            aid = identity["mail_agent_id"]
+            if aid is not None:
+                if aid in ids:
+                    raise ToolError("dashboard_unavailable", "duplicate Mail agent ID")
+                ids.add(aid)
+            agent = project_agent(row)
+            agent.update({key: identity[key] for key in
+                          ("mail_instance_id", "mail_agent_id", "observation", "running", "retired")})
+            agents.append(agent)
+        return mode, instance, agents
+
     def _status(self, principal: Principal, args: dict) -> dict:
         self._only(args, set())
         try:
             version = self._dashboard.version()
             dashboard = {"reachable": True, "version": _clip(version.get("version"), 32), "api": _int_or_none(version.get("api"))}
+            mode = version.get("scope_mode", "project")
+            instance = version.get("mail_instance_id")
+            if mode == "instance" and self._mail_instance(instance):
+                dashboard.update(scope_mode=mode, mail_instance_id=instance)
+            elif mode == "project" and instance is None and "runtime_mode" not in version:
+                dashboard["scope_mode"] = mode
+            else:
+                dashboard["scope_mode"] = "unknown"
         except DashboardError as exc:
             dashboard = {"reachable": False, "error": str(exc)}
+        profile_state, recipient_names = self._recipient_snapshot(principal)
         return {
             "gateway": {"name": "orrery-chatgpt-mcp", "version": __version__},
             "dashboard": dashboard,
@@ -454,8 +524,15 @@ class ToolRegistry:
                 "message_existing_agent": self._messages is not None and SCOPE_MESSAGE in principal.scopes,
                 "message_enabled_on_server": self._messages is not None,
                 "message_approval": self._config.message_approval if self._messages is not None else None,
-                "message_recipients": self._messages.recipients() if self._messages is not None else [],
+                "message_recipients": recipient_names,
                 "message_recipient_policy": self._messages.recipient_policy() if self._messages is not None else None,
+                "message_recipient_profile": profile_state,
+                "message_delivery_contract": ("legacy_project_binding" if self._messages is not None else "disabled"),
+                "instance_message_supported": False,
+                "message_recipient_count": len(recipient_names) if profile_state == "configured" else None,
+                "server_tool_names": sorted(self._handlers),
+                "scope_authorized_tool_names": sorted(name for name, (scope, _) in self._handlers.items()
+                                                      if scope in principal.scopes),
                 "auto_register_spawned": self._config.auto_register_spawned and {SCOPE_SPAWN, SCOPE_MESSAGE} <= principal.scopes,
                 "message_sender": "a dedicated orrery-daemon Mail identity configured by the operator; agent owner tokens are never used",
             },
@@ -467,23 +544,41 @@ class ToolRegistry:
         running_only = args.get("running_only", True)
         if not isinstance(running_only, bool):
             raise ToolError("invalid_arguments", "running_only must be boolean")
-        rows = self._dash(self._dashboard.agents)
+        mode, instance, rows = self._roster()
         categories = ("agent",) if running_only else ("agent", "finished", "gone", "retired")
-        agents = [project_agent(r) for r in rows
-                  if r.get("display_only") is not True and r.get("category", "agent") in categories]
+        agents = [agent for agent in rows if agent.get("category") in categories]
         if running_only:
             agents = [a for a in agents if a["running"] is True]
         agents.sort(key=lambda a: (a["running"] is not True, -(a["last_active"] or 0)))
-        return {"count": len(agents), "agents": agents[:200], "note": UNTRUSTED_NOTE}
+        total = len(agents)
+        agents = agents[:200]
+        profile_state, recipient_names = self._recipient_snapshot(principal)
+        configured = set(recipient_names)
+        for agent in agents:
+            agent["message_recipient_state"] = self._recipient_state(agent, profile_state, configured)
+        return {"count": total, "agents": agents, "scope_mode": mode,
+                "mail_instance_id": instance, "note": UNTRUSTED_NOTE}
 
     def _get_agent(self, principal: Principal, args: dict) -> dict:
-        self._only(args, {"name"})
-        name = self._name(args)
-        rows = self._dash(self._dashboard.agents)
-        for row in rows:
-            if row.get("display_only") is not True and row.get("name") == name:
-                return {"agent": project_agent(row), "note": UNTRUSTED_NOTE}
-        raise ToolError("not_found", f"no agent named {name}")
+        self._only(args, {"name", "mail_instance_id", "mail_agent_id"})
+        name = self._name(args) if "name" in args else None
+        has_ref = "mail_instance_id" in args or "mail_agent_id" in args
+        instance_arg, aid = args.get("mail_instance_id"), args.get("mail_agent_id")
+        if (name is None and not has_ref) or (has_ref and
+                (not self._mail_instance(instance_arg) or type(aid) is not int or aid <= 0)):
+            raise ToolError("invalid_arguments", "supply a name or a complete Mail ID pair")
+        mode, instance, rows = self._roster()
+        if has_ref and mode != "instance":
+            raise ToolError("invalid_arguments", "Mail ID lookup requires instance scope")
+        matches = [a for a in rows if (name is None or a["name"] == name)
+                   and (not has_ref or (a.get("mail_instance_id"), a.get("mail_agent_id")) == (instance_arg, aid))]
+        if len(matches) != 1:
+            raise ToolError("not_found" if not matches else "ambiguous_agent",
+                            "no unique agent matched the requested identity")
+        agent = matches[0]
+        profile_state, recipient_names = self._recipient_snapshot(principal)
+        agent["message_recipient_state"] = self._recipient_state(agent, profile_state, set(recipient_names))
+        return {"agent": agent, "scope_mode": mode, "mail_instance_id": instance, "note": UNTRUSTED_NOTE}
 
     def _spawn_status(self, principal: Principal, args: dict) -> dict:
         self._only(args, {"name"})

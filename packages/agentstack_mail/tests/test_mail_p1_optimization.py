@@ -10,7 +10,7 @@ from fastmcp import Client
 import pytest
 from sqlalchemy import event
 
-from agentstack_mail import app, config, db, maintenance, storage
+from agentstack_mail import app, config, db, maintenance
 from agentstack_mail.models import Agent, Message, MessageRecipient, Project
 from test_identity_contract import _payload
 
@@ -30,13 +30,7 @@ def run_with_mail(tmp_path, monkeypatch):
             try:
                 await scenario(database)
             finally:
-                # The fork serializes archive commits on a loop-bound worker.
-                # Drain it before asyncio.run closes this fixture loop.
-                try:
-                    await storage.shutdown_commit_queue()
-                finally:
-                    storage.clear_repo_cache()
-                    await db.dispose_database_for_shutdown()
+                await db.dispose_database_for_shutdown()
 
         asyncio.run(run_and_dispose())
 

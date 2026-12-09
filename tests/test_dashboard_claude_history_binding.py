@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import os
+import py_compile
 from pathlib import Path
 import shlex
 import sqlite3
@@ -13,6 +14,7 @@ import time
 import pytest
 
 from dashboard import server
+from hooks import child_resume, claude_chrome_policy
 from test_dashboard_history_binding_route import http  # noqa: F401 (fixture)
 from test_legacy_default_tmux_compatibility import native_default  # noqa: F401 (fixture)
 
@@ -352,7 +354,17 @@ def test_build_agents_exports_binding_for_claude(binding, monkeypatch, surface):
     monkeypatch.setattr(server, "_tmux_row_state", lambda *a: ("claude-code", "agent", True, None))
     monkeypatch.setattr(server, "_agent_runtime", lambda *a: {})
     monkeypatch.setattr(server, "_provider_stall_view", lambda *a: None)
-    monkeypatch.setattr(server, "_resume_capability_for_row", lambda *a, **kw: "not_required")
+    # A supported terminal reaches the resume forecast on Linux too.
+    monkeypatch.setattr(server, "_resume_opens_terminal", lambda: True)
+    monkeypatch.setattr(server, "_terminal_adapter", lambda: "terminal")
+    monkeypatch.setattr(server, "_TPATH_OWNER", {})
+
+    def resume_capability(name, program, *, category, fresh_inputs=None):
+        if surface == "retired":
+            assert fresh_inputs["read_claude_path"](name) == (True, str(binding["transcript"]), None)
+        return "not_required"
+
+    monkeypatch.setattr(server, "_resume_capability_for_row", resume_capability)
     monkeypatch.setattr(server, "_retired_names", lambda *a: {AGENT})
     monkeypatch.setattr(server, "_has_retired_at", lambda: True)
     monkeypatch.setattr(server, "_claude_row_mail_fields", lambda *a, **kw: {})
@@ -363,3 +375,88 @@ def test_build_agents_exports_binding_for_claude(binding, monkeypatch, surface):
     assert rows[0]["history_session_id"] == SID
     assert rows[0]["history_receipt_ts"] == RECEIPT_TS
     assert rows[0]["transcript_path"] == (None if surface == "stale" else str(binding["transcript"]))
+    if surface == "retired":
+        owner, _score, exact = server._TPATH_OWNER[str(binding["transcript"])]
+        assert owner == AGENT and exact
+
+
+@pytest.mark.parametrize(("owner", "helper_name", "accessor"), [
+    (claude_chrome_policy, "child_tools.py", "_child_tools"),
+    (child_resume, "native_connections.py", "_native_connection_rules"),
+])
+def test_policy_loader_reuses_rules_and_reloads_replaced_source(tmp_path, monkeypatch, owner, helper_name, accessor):
+    monkeypatch.setattr(owner, "__file__", str(tmp_path / Path(owner.__file__).name))
+    load = getattr(owner, accessor)
+    helper = tmp_path / helper_name
+    helper.write_text('VALUE = "before"\n')
+    py_compile.compile(str(helper), doraise=True)
+    original = load()
+    assert original.VALUE == "before"
+    assert load() is original
+
+    previous = helper.stat()
+    replacement = tmp_path / "replacement.py"
+    replacement.write_text('VALUE = "after!"\n')
+    os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    replacement.replace(helper)
+    assert helper.stat().st_size == previous.st_size
+    assert helper.stat().st_mtime_ns == previous.st_mtime_ns
+    assert load().VALUE == "after!"
+
+
+def test_roster_reuses_companion_file_verdict_until_it_changes(tmp_path, monkeypatch):
+    directory = tmp_path / "child-agents"
+    directory.mkdir()
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "_batched_registrations", lambda: None)
+    project = str(tmp_path)
+    path = directory / "Fixture.tools.json"
+    path.write_text('{"tools": {}}')
+    path.chmod(0o600)
+    read = server._read_card_mapping
+    calls = []
+
+    def counted(target):
+        calls.append(target)
+        return read(target)
+
+    monkeypatch.setattr(server, "_read_card_mapping", counted)
+    assert list(server._unregistered_legacy_children(project, set())) == []
+    assert list(server._unregistered_legacy_children(project, set())) == []
+    assert calls == [path]
+
+    previous = path.stat()
+    replacement = path.with_suffix(".new")
+    replacement.write_text(json.dumps({"agent_name": "Fixture.tools", "project_key": project}))
+    replacement.chmod(0o600)
+    os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    replacement.replace(path)
+    assert list(server._unregistered_legacy_children(project, set())) == [
+        ("Fixture.tools", int(previous.st_mtime))]
+
+
+def test_finished_card_and_resume_share_permission_snapshot_and_recheck(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
+    row = {"name": "Fixture", "program": "claude-code", "history_binding": "bound",
+           "history_session_id": "session-id", "transcript_path": str(tmp_path / "session-id.jsonl")}
+    stopped = server._FinishedRosterRow(row, {"agent_id": 1}, (), (), str(tmp_path / "child-agents"))
+    token = Path(stopped.token)
+    token.touch(mode=0o600)
+    file_version = server.file_version
+    reads = []
+
+    def counted(path, **kwargs):
+        if path == stopped.token:
+            reads.append(path)
+        return file_version(path, **kwargs)
+
+    monkeypatch.setattr(server, "file_version", counted)
+    card = stopped.version_reader(stopped.card_version)
+    resume = stopped.version_reader(stopped.resume_version, None, None)
+    original_card, original_resume = card(), resume()
+    assert reads == [str(token)]
+
+    token.unlink()
+    assert card() != original_card
+    assert resume() != original_resume
+    assert reads == [str(token)] * 3

@@ -11,18 +11,23 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A new push to a PR replaces that PR's older run, running or queued.
-  # Other events keep the existing immutable-input key; preserve daily runs.
+  # A new push to a PR replaces that PR's previous run, running or queued. A new
+  # push to a branch replaces that branch's older push run: the newer commit
+  # contains the older one, so its run covers it, and every run holds four macOS
+  # shards that are the scarce capacity. Other events (schedule, manual dispatch)
+  # keep the queue key: identical inputs coalesce and distinct revisions do not
+  # cancel each other. Preserve each weekly run.
   group: >-
     ${{ github.event_name == 'pull_request'
       && format('{0}-{1}-{2}-pull-request', github.workflow, github.event_name, github.event.pull_request.number)
+      || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
+      && format('{0}-push-{1}', github.workflow, github.ref)
       || format('{0}-ubuntu-latest-windows-latest-macos-latest-{1}-{2}-{3}-{4}-{5}-{6}',
         github.workflow, github.event_name, github.ref, github.sha,
         github.event.pull_request.base.sha || github.event.before || 'full-history',
         github.event.pull_request.head.sha || 'checkout',
         github.event_name == 'schedule' && github.run_id || 'same-request') }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')) }}
 env:
   PIP_INDEX_URL: https://pypi.flatt.tech/simple/
   UV_DEFAULT_INDEX: https://pypi.flatt.tech/simple/
@@ -220,6 +225,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
           "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist uv -e ./packages/agentstack_mail
           echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Check every planned case of this shard is still collected
+        env:
+          PYTHONPATH: .:packages/agentstack_mail/src
+          UBUNTU_SHARD: ${{ matrix.shard }}
+        run: python3 -m scripts.ci_linux_test_plan check-collected "$UBUNTU_SHARD"
       - name: Run the migrated full cases
         env:
           PYTHONPATH: .:packages/agentstack_mail/src
@@ -253,7 +263,12 @@ jobs:
     # 対応 OS は macOS（README「対応環境」）。ubuntu で回すと launchd / launchctl /
     # mailctl の rehearsal が環境不在で落ち、対応外の失敗と本物の回帰が混ざる。
     # 2026-09-03 の公開まで ubuntu で 22 run 連続赤だったのはこれ。
-    runs-on: macos-latest
+    # Intel Homebrew images now build current dependencies from source. Use the
+    # supported ARM image explicitly; runner capacity remains a required CI result.
+    runs-on: macos-26
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_UPGRADE: "1"
     strategy:
       fail-fast: false
       max-parallel: 5
@@ -280,14 +295,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.3.0"
-      # tmux: agents run inside it and tests exercise the real binary.
-      # uv: the installer provisions ORRERY Mail with it and fails preflight without it.
-      - name: Install tmux and uv
-        run: brew install tmux uv
+      # Agents and tests use the real tmux binary; preserve a working image copy.
+      - name: Install tmux
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          if ! command -v tmux >/dev/null 2>&1; then
+            brew install tmux
+          fi
+          tmux -V
       - name: Install test and package-build tools into a private interpreter
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
+          # A missing uv wheel must fail setup, never build Rust/LLVM through Homebrew.
+          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install --only-binary=:all: uv
           "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist build -e ./packages/agentstack_mail
           echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
       - name: Verify subprocess dependencies stay in the selected test venv
@@ -297,6 +320,7 @@ jobs:
           from pathlib import Path
           import sys
           import sysconfig
+          import shutil
           import fastmcp
           import mcp
           import pydantic
@@ -304,7 +328,10 @@ jobs:
           site = Path(sysconfig.get_path("purelib")).resolve()
           for module in (fastmcp, mcp, pydantic):
               assert Path(module.__file__).resolve().is_relative_to(site), module.__name__
+          uv = shutil.which("uv")
+          assert uv and Path(uv).resolve().is_relative_to(Path(sys.prefix).resolve()), "uv is outside the test venv"
           PYTHON
+          uv --version
       - name: Run the selected area tests and dashboard smoke tests
         if: ${{ needs.docs.outputs.shadow == 'true' && needs.docs.outputs.scope != 'docs' }}
         env:
@@ -369,6 +396,20 @@ jobs:
           python3 packages/agentstack_mail/tests/verify_artifact.py /tmp/agentstack-mail-dist/agentstack_mail-0.0.0.tar.gz
           python3 -m pip install --force-reinstall --no-deps /tmp/agentstack-mail-dist/agentstack_mail-0.0.0-py3-none-any.whl
           python3 packages/agentstack_mail/tests/verify_installed_contract.py
+      - name: Install fswatch for FSEvents
+        if: ${{ matrix.python-version == '3.12' && matrix.shard == 1 && needs.docs.outputs.scope != 'quota' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          if ! command -v fswatch >/dev/null 2>&1; then
+            brew install fswatch
+          fi
+          fswatch --version
+      - name: Test atomic Mail signal renames with FSEvents
+        if: ${{ matrix.python-version == '3.12' && matrix.shard == 1 && needs.docs.outputs.scope != 'quota' }}
+        run: |
+          env -u TMUX -u TMUX_PANE PYTHONPATH=. python3 -m pytest -q -n 1 \
+            tests/test_mail_watcher_recovery_scan.py::test_real_event_backend_watches_atomic_renames_after_delivery
       - name: Upload Linux split case evidence
         if: ${{ needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
         uses: actions/upload-artifact@v4

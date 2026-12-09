@@ -322,9 +322,9 @@ def configure_proxy(home: Path, spec: dict) -> None:
         'AGENTSTACK_CODEX_APP_RUNTIME_DIR': str(home / 'proxy-runtime'),
     }
     lines.extend(f'{key} = {quote(value)}' for key, value in values.items())
-    # Keep in step with TOOL_DEFINITIONS in integrations/codex_app (ten tools
-    # since `show_files`); tests/test_child_mcp_config.py pins the same list.
-    for tool in ('bootstrap', 'fetch_inbox', 'send_message', 'acknowledge_message',
+    # Keep in step with TOOL_DEFINITIONS in integrations/codex_app (eleven tools
+    # since `reply_message`); tests/test_child_mcp_config.py pins the same list.
+    for tool in ('bootstrap', 'fetch_inbox', 'send_message', 'reply_message', 'acknowledge_message',
                  'reserve_files', 'renew_reservations', 'release_reservations', 'runtime_status',
                  'show_files', 'whois'):
         lines.extend([f'[mcp_servers.orrery-mail.tools.{tool}]', 'approval_mode = "approve"'])
@@ -336,6 +336,7 @@ _SCRUBBED_CHILD_ENV = (
     'AGENT_NAME', 'PARENT_AGENT', 'PROJECT_KEY',
     'AGENTSTACK_RESERVED_IDENTITY', 'AGENTSTACK_PROXY_AGENT_NAME',
     'AGENTSTACK_PROXY_TOKEN_FILE', 'AGENTSTACK_PROXY_PROGRAM',
+    'AGENTSTACK_PROXY_STANDALONE',
     'AGENTSTACK_REGISTRATION_TOKEN', 'CHILD_REGISTRATION_TOKEN',
     'AGENTSTACK_SESSION_ID', 'AGENTSTACK_MAIL_ENV',
     'AGENTSTACK_MCP_URL', 'AGENTSTACK_CODEX_APP_RUNTIME_DIR',

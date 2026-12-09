@@ -31,6 +31,11 @@ def test_graph_refresh_without_new_message(tmp_path, monkeypatch, surface):
     # observation. Dedicated tmux tests cover live parent discovery.
     monkeypatch.setattr(graph_data, "_live_parents", lambda *args: {})
     monkeypatch.setattr(graph_data, "_recorded_parents", lambda *args: {})
+    # Message-derived lineage needs the launcher's record of the child.
+    runtime = tmp_path / "runtime"
+    (runtime / "child-agents").mkdir(parents=True)
+    (runtime / "child-agents" / "QuietChild.json").write_text('{"agent_name": "QuietChild"}', encoding="utf-8")
+    monkeypatch.setenv("AGENTSTACK_RUNTIME_DIR", str(runtime))
     monkeypatch.setattr(server, "_GRAPH_CACHE", {"ts": 0, "data": None, "mail": None})
     monkeypatch.setattr(server, "_GRAPH_REUSE", server._DisplayReuse(4.0, clock=lambda: 1.0))
     # Freeze raw-cache time, so even a slow runner cannot pass due to TTL.

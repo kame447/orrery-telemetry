@@ -17,7 +17,7 @@ def setup(phone):
     js("document.querySelector('.reader-summary').click()")
     wait(DETAIL+".hasAttribute('data-open')")
     assert js(row('Computer use')) == 'Control'
-    assert js(row('Browser use')) == 'My Chrome'
+    assert js(row('Browser use')) == 'My Browser'
     return js, wait, state, a
 
 @pytest.mark.parametrize('change_model',[True,False])

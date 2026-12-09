@@ -57,6 +57,27 @@ def test_fresh_cache_adds_gpt6_and_unknown_future_models_without_changing_defaul
     assert "ultra" in provider["model_efforts"]["gpt-6-sol"]
 
 
+@pytest.mark.parametrize("use_priority", [False, True])
+def test_listed_models_come_first_and_use_stable_cache_priority(use_priority):
+    listed = [
+        ("gpt-6.1-sol", 8), ("gpt-fixture", True), ("gpt-6.2-astra", 2),
+        ("gpt-6.2-sol", 1), ("gpt-6.1-terra", 2), ("gpt-unranked", None),
+    ]
+    rows = [row(model, **({"priority": priority} if use_priority and priority is not None else {}))
+            for model, priority in listed]
+    cache([*rows, row("gpt-hidden", visibility="hide", priority=0)])
+    expected = (["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol",
+                 "gpt-fixture", "gpt-unranked"]
+                if use_priority else [model for model, _ in listed])
+
+    assert list(models.discover_models()) == expected
+    catalog = models.resolve_catalog()
+    assert catalog.models[:len(expected)] == tuple(expected)
+    assert "gpt-6-luna" in catalog.models[len(expected):]
+    assert "gpt-hidden" not in catalog.models
+    assert catalog.default_model == models.DEFAULT_MODEL
+
+
 def test_discovery_uses_only_selected_catalog_file(monkeypatch):
     path = cache([row("gpt-future")], identity="opaque-not-an-authorization-proof")
     real_open = models.os.open
@@ -726,3 +747,48 @@ def test_fresh_catalog_missing_family_rejects_alias_but_formal_id_remains_explic
     with pytest.raises(ValueError, match="no eligible terra"):
         models.normalize_model("terra")
     assert models.normalize_model("gpt-5.6-terra") == "gpt-5.6-terra"
+
+
+@pytest.mark.parametrize("pipe_stays_open", [False, True])
+@pytest.mark.parametrize("platform_name", ["posix", "nt"])
+def test_timed_out_probe_survives_group_cleanup_denied(monkeypatch, pipe_stays_open, platform_name):
+    import io
+    from types import SimpleNamespace
+
+    class Probe:
+        pid = 123456789
+        returncode = None
+        stdout = io.BytesIO()
+        stderr = None
+        killed = False
+        calls = 0
+        waited = False
+
+        def communicate(self, *, timeout=None):
+            assert timeout is not None, "cleanup must not wait forever on an inherited pipe"
+            self.calls += 1
+            if self.calls == 1 or pipe_stays_open:
+                raise subprocess.TimeoutExpired(["fixture"], timeout)
+            self.returncode = -9
+            return b"", None
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, *, timeout=None):
+            assert timeout is not None
+            self.waited = True
+            self.returncode = -9
+            return -9
+
+    process = Probe()
+    monkeypatch.setattr(models.subprocess, "Popen", lambda *args, **kwargs: process)
+    def denied(*args):
+        raise PermissionError("fixture group cleanup denied")
+    monkeypatch.setattr(models, "os", SimpleNamespace(name=platform_name, killpg=denied))
+    monkeypatch.setattr(models, "signal", SimpleNamespace(SIGKILL=9))
+    assert models._capture(["fixture"], 0.1) is None
+    assert process.killed
+    if pipe_stays_open:
+        assert process.waited
+        assert process.stdout.closed == (platform_name == "posix")

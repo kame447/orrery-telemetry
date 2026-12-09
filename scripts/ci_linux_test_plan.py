@@ -63,6 +63,51 @@ def case_key(nodeid):
     return name
 
 
+def collect_nodeids(files):
+    """Real node IDs of `files`, as the Ubuntu lane will see them.
+
+    Parameter IDs of long or non-ASCII values depend on the pytest version, so
+    run this with the pytest the CI installs; a different version reports cases
+    as missing that CI collects. Read the IDs from the collected items, the same
+    objects the lane's own case_key sees, not from the printed listing.
+    """
+    import pytest
+
+    class Collector:
+        nodeids = []
+
+        def pytest_collection_finish(self, session):
+            self.nodeids = [item.nodeid for item in session.items]
+
+    collector = Collector()
+    code = pytest.main(["--collect-only", "-qq", "-p", "no:cacheprovider", *files],
+                       plugins=[collector])
+    if code not in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
+        raise ValueError(f"collection failed (pytest exit code {int(code)})")
+    return collector.nodeids
+
+
+def check_collected(shard, collect=collect_nodeids):
+    """Fail before the full run when a planned case of this shard is not collected.
+
+    The lane runs only collected cases that are in the plan, so a plan ID that no
+    longer collects (a test renamed or reparametrized) would otherwise surface
+    only in the final evidence gate. This adds an early check; it does not
+    replace verify_evidence.
+    """
+    files = ubuntu_shard_files(shard)
+    wanted = set(files)
+    planned = {case for case in ubuntu_cases() if case.split("::", 1)[0] in wanted}
+    collected = {case_key(nodeid) for nodeid in collect(files)}
+    missing = sorted(planned - collected)
+    if missing:
+        import pytest
+        raise ValueError(
+            f"shard {shard}: {len(missing)} of {len(planned)} planned cases are not collected "
+            f"(pytest {pytest.__version__}): {missing[:4]}")
+    return len(planned)
+
+
 def read_reports(path):
     reports = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(reports, list) or any(
@@ -224,8 +269,10 @@ def main(args):
             print("\n".join(ubuntu_shard_files(int(args[1]))))
         elif len(args) == 2 and args[0] in {"verify", "verify-sharded"}:
             verify_evidence(Path(args[1]), sharded=args[0] == "verify-sharded")
+        elif len(args) == 2 and args[0] == "check-collected":
+            print(f"All {check_collected(int(args[1]))} planned cases of shard {args[1]} are collected")
         else:
-            raise ValueError("Usage: ci_linux_test_plan files [SHARD] | verify EVIDENCE_DIR | verify-sharded EVIDENCE_DIR")
+            raise ValueError("Usage: ci_linux_test_plan files [SHARD] | check-collected SHARD | verify EVIDENCE_DIR | verify-sharded EVIDENCE_DIR")
     except (OSError, ValueError) as error:
         print(f"Linux test plan failed: {error}", file=sys.stderr)
         return 1

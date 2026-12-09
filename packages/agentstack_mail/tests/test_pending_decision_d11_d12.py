@@ -1291,11 +1291,14 @@ run_to() {{
         capture-pane) printf 'Claude ❯\n'; return 0 ;;
         show-environment) return 0 ;;
         display-message)
-            [[ "$*" == "tmux display-message -p -t =$TEST_AGENT: #{{pane_id}}" ]] || return 98
-            printf '%%1\n'
+            # A failing tmux cannot answer the direct pane lookup either.
+            [[ "${{FAIL_SESSION_LOOKUP:-0}}" == "1" ]] && return 1
+            [[ "$*" == "tmux display-message -p -t =$TEST_AGENT: #{{pid}}|#{{session_id}}|#{{session_name}}|#{{session_created}}|#{{pane_id}}|#{{pane_pid}}" ]] || return 98
+            printf '123|$1|%s|456|%%1|789\n' "$TEST_AGENT"
             ;;
         submit-input)
-            [[ "$3" == '%1' && -s "$4" ]] || return 98
+            [[ "$3" == '%1' && -s "$4" && "$5" == '--mail-target' &&
+               "$6" == "123|\\$1|$TEST_AGENT|456|%1|789" ]] || return 98
             printf 'submitted %s %s\n' "$3" "$(cat "$4")" >> "$FAKE_COMMAND_LOG"
             ;;
         *) return 98 ;;
@@ -1376,7 +1379,7 @@ def _assert_injection_commands(commands: list[str], *, expected_count: int) -> N
     assert all(command.startswith("tmux submit-input %1 ") for command in attempts)
     pattern = re.compile(
         r"submitted %1 ORRERY Mail notification: message #[1-9][0-9]* from GreenCastle \[high\]: "
-        r"D12 completion delivery\. Please call fetch_inbox to read it \(pass include_bodies=true when the tool accepts it; legacy Mail omits bodies by default\)\."
+        r"D12 completion delivery\. Please call the ORRERY Mail fetch_inbox tool to read it \(pass include_bodies=true\)\."
     )
     assert all(pattern.fullmatch(command) for command in submitted)
 
@@ -1550,7 +1553,7 @@ def test_d12_selected_parity_source_order_exposes_external_application_seam() ->
         < should_attempts[2] < worker
     )
     delivery = _extract_shell_function(source, "deliver_worker")
-    args = delivery.index('submit_args=(submit-input "$pane_id" "$paste_file")')
+    args = delivery.index('submit_args=(submit-input "$pane_id" "$paste_file" --mail-target "$pane_identity")')
     submit = delivery.index('run_to "$timeout" tmux "${submit_args[@]}"', args)
     cleanup = delivery.index('rm -f "$paste_file"', submit)
     failure = delivery.index('if (( submit_rc != 0 )); then', cleanup)

@@ -27,7 +27,7 @@ def evidence(tmp_path):
 
 def test_verified_split_accepts_exactly_the_measured_batch(evidence):
     ubuntu = plan.ubuntu_cases()
-    assert len(ubuntu) == 2356
+    assert len(ubuntu) == 2355
     assert sum(case.startswith("tests/test_install_mail_update.py::") for case in ubuntu) == 48
     assert plan.MACOS_CASES == REQUIRED_MACOS_CASES
     assert plan.MACOS_CASES.isdisjoint(ubuntu)
@@ -249,7 +249,7 @@ def test_ubuntu_file_partition_keeps_every_reviewed_case_and_protected_macos_cas
     expected = {case.split("::", 1)[0] for case in plan.ubuntu_cases()}
     assert set.union(*files) == expected
     assert sum(sum(case.split("::", 1)[0] in shard for case in plan.ubuntu_cases())
-               for shard in files) == 2356
+               for shard in files) == 2355
     assert plan.ubuntu_cases().isdisjoint(plan.MACOS_CASES)
     assert [set(plan.ubuntu_shard_files(i)) for i in (1, 2)] == files
 
@@ -352,3 +352,64 @@ def test_real_xdist_ubuntu_shards_keep_reviewed_cases_exactly(tmp_path, monkeypa
         results.extend(case for case, _ in records)
     assert set(results) == keys
     assert len(results) == len(keys)
+
+
+def _planned(monkeypatch, tmp_path, nodeids):
+    weights = tmp_path / "weights.json"
+    weights.write_text(json.dumps({"test_a.py": 10000, "test_b.py": 100}))
+    monkeypatch.setattr(plan, "UBUNTU_WEIGHTS", weights)
+    monkeypatch.setattr(plan, "ubuntu_cases", lambda: frozenset(plan.case_key(n) for n in nodeids))
+
+
+NODEIDS = [
+    "test_a.py::test_plain",
+    "test_a.py::test_param[a b]",
+    "test_a.py::test_param[› ask\n⚠]",
+    "test_b.py::test_other",
+]
+
+
+def test_early_check_accepts_a_plan_whose_cases_all_collect(monkeypatch, tmp_path):
+    _planned(monkeypatch, tmp_path, NODEIDS)
+    seen = []
+
+    def collect(files):
+        seen.append(list(files))
+        return [n for n in NODEIDS if n.split("::", 1)[0] in files] + ["test_a.py::unplanned_new_case"]
+
+    assert plan.check_collected(1, collect) == 3  # shard 1 holds test_a.py, extras are allowed
+    assert seen == [["test_a.py"]]
+    assert plan.check_collected(2, collect) == 1
+
+
+@pytest.mark.parametrize("missing", [
+    "test_a.py::test_plain",
+    "test_a.py::test_param[a b]",
+    "test_a.py::test_param[› ask\n⚠]",
+])
+def test_early_check_fails_when_a_planned_case_no_longer_collects(monkeypatch, tmp_path, missing):
+    _planned(monkeypatch, tmp_path, NODEIDS)
+    collected = [n for n in NODEIDS if n != missing]
+    with pytest.raises(ValueError, match=r"shard 1: 1 of 3 planned cases are not collected"):
+        plan.check_collected(1, lambda files: [n for n in collected if n.split("::", 1)[0] in files])
+    # The renamed test still collects under another ID: the stale plan ID is reported.
+    with pytest.raises(ValueError, match="not collected"):
+        plan.check_collected(1, lambda files: ["test_a.py::test_renamed", *collected])
+
+
+def test_early_check_command_exits_nonzero_with_the_missing_cases(monkeypatch, tmp_path, capsys):
+    _planned(monkeypatch, tmp_path, NODEIDS)
+    original = plan.check_collected
+    monkeypatch.setattr(plan, "check_collected", lambda shard: original(shard, lambda files: []))
+    assert plan.main(["check-collected", "1"]) == 1
+    assert "Linux test plan failed: shard 1: 3 of 3 planned cases are not collected" in capsys.readouterr().err
+
+
+def test_early_check_collects_real_node_ids_of_the_given_files(tmp_path, monkeypatch):
+    (tmp_path / "test_real.py").write_text(
+        "import pytest\n@pytest.mark.parametrize('v', ['› x', 'y'])\ndef test_case(v):\n    pass\n",
+        encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    assert sorted(plan.collect_nodeids(["test_real.py"])) == [
+        # pytest escapes non-ASCII in node IDs; the lane's case_key hashes that escaped form.
+        "test_real.py::test_case[\\u203a x]", "test_real.py::test_case[y]"]

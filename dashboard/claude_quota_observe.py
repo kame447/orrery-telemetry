@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """Capture Claude Code status-line quota and context into ORRERY runtime state.
 
-This helper is intentionally opt-in. ORRERY does not overwrite an existing
-Claude statusLine command. Operators who choose this helper receive a compact
-status line, including the context percentage Claude Code reports, while the
-quota and context fields are copied into dashboard runtime state.
+The legacy Tier1 installer enables this helper in Claude Code's statusLine
+when the operator approves the settings merge. Without an existing command,
+it displays a compact status line with Claude Code's reported context
+percentage and records quota and context in runtime state.
 
-An operator who already has a status line keeps it by wrapping it::
+The settings merge can wrap an existing command with --exec. The following
+command wraps a shell script in a manual setup.
 
-    claude_quota_observe.py --exec bash ~/.claude/statusline-command.sh
+    python3 ~/.agentstack/dashboard/claude_quota_observe.py --exec bash ~/.claude/statusline-command.sh
 
-In that form this helper only observes: the payload is forwarded unchanged on
-the wrapped command's stdin and its output is passed through verbatim.
+The helper forwards the payload to the wrapped command's stdin and passes
+through its output and exit status. Operators can remove the helper from
+their Claude settings.
 """
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import math
 import os
@@ -32,14 +35,22 @@ except ModuleNotFoundError:  # direct statusLine command
     import context_observation
 
 
-def _snapshot_path() -> pathlib.Path:
-    explicit = os.environ.get("AGENTSTACK_CLAUDE_QUOTA_SNAPSHOT", "").strip()
-    if explicit:
-        return pathlib.Path(explicit).expanduser()
+def _runtime_dir() -> pathlib.Path:
     runtime = os.environ.get("AGENTSTACK_RUNTIME_DIR", "").strip()
     if runtime:
-        return pathlib.Path(runtime).expanduser() / "claude-quota.json"
-    return pathlib.Path("~/.agentstack/runtime/claude-quota.json").expanduser()
+        return pathlib.Path(runtime).expanduser()
+    home = os.environ.get("AGENTSTACK_HOME", "").strip()
+    if home:
+        return pathlib.Path(home).expanduser() / "runtime"
+    installed = pathlib.Path(__file__).resolve().parent.parent
+    if (installed / "install-state.json").is_file():
+        return installed / "runtime"
+    return pathlib.Path("~/.agentstack/runtime").expanduser()
+
+
+def _snapshot_path() -> pathlib.Path:
+    explicit = os.environ.get("AGENTSTACK_CLAUDE_QUOTA_SNAPSHOT", "").strip()
+    return pathlib.Path(explicit).expanduser() if explicit else _runtime_dir() / "claude-quota.json"
 
 
 def _replace_snapshot(temporary: pathlib.Path, target: pathlib.Path) -> None:
@@ -197,12 +208,10 @@ def main(argv: list[str] | None = None) -> int:
         return _delegate(delegate, raw) if delegate else 0
 
     rate_limits = payload.get("rate_limits")
-    _write_snapshot(rate_limits)
-
-    runtime = pathlib.Path(
-        os.environ.get("AGENTSTACK_RUNTIME_DIR", "").strip() or "~/.agentstack/runtime"
-    ).expanduser()
-    context_observation.observe_claude(runtime, payload)
+    with suppress(OSError, RuntimeError, ValueError):
+        _write_snapshot(rate_limits)
+    with suppress(OSError, RuntimeError, ValueError):
+        context_observation.observe_claude(_runtime_dir(), payload)
 
     if delegate:
         return _delegate(delegate, raw)

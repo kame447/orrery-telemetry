@@ -92,9 +92,31 @@ def _capture(command: list[str], timeout: float) -> bytes | None:
                     os.killpg(process.pid, signal.SIGKILL)
                 else:
                     process.kill()
-            except ProcessLookupError:
-                pass
-            process.communicate()
+            except OSError:
+                # A group can disappear or reject a signal while the probe exits.
+                # Popen owns this direct child and guards against a reaped PID.
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                process.communicate(timeout=timeout)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                # An escaped descendant can still hold stdout open. Never let
+                # cleanup turn a bounded version probe into an unbounded wait.
+                # Windows communicate() leaves reader threads holding the
+                # stream locks; let those threads close their own handles.
+                if os.name == "posix":
+                    for stream in (process.stdout, process.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                try:
+                    process.wait(timeout=timeout)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         return None
 
 
@@ -355,9 +377,10 @@ def _read_cache(path: Path, now: float,
         if not isinstance(rows, list) or not rows or len(rows) > MAX_MODELS:
             return {}
         policies: dict[str, EffortPolicy] = {}
+        order: list[tuple[bool, int, int, str]] = []
         hidden: set[str] = set()
         available: set[str] = set()
-        for row in rows:
+        for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 return {}
             if is_model_id(row.get("slug")):
@@ -380,6 +403,9 @@ def _read_cache(path: Path, now: float,
             if model in policies and policies[model] != policy:
                 return {}  # Conflicting duplicate metadata is not a trustworthy snapshot.
             policies[model] = policy
+            priority = row.get("priority")
+            ranked = type(priority) is int
+            order.append((not ranked, priority if ranked else 0, index, model))
         if snapshot_out is not None:
             # Presence is independent of picker visibility and effort schema.
             # An older snapshot may lower a default (a working lower tier is
@@ -390,7 +416,8 @@ def _read_cache(path: Path, now: float,
             return {}
         if hidden_out is not None:
             hidden_out.update(hidden - set(policies))
-        return policies
+        # Cache entries without an integer priority keep their relative order.
+        return {model: policies[model] for _, _, _, model in sorted(order)}
     except (OSError, ValueError, UnicodeError, RecursionError, OverflowError):
         return {}
 
@@ -467,12 +494,13 @@ def resolve_catalog(now: float | None = None, *, launcher: LauncherPolicy | None
         else:
             default = configured_model
             note = ""
-    models = allowed if allowed is not None else tuple(dict.fromkeys((*bundled, *listed, *((default,) if configured else ()))))
+    models = allowed if allowed is not None else tuple(
+        dict.fromkeys((*listed, *bundled, *((default,) if configured else ()))))
     source = "override" if allowed is not None else ("local_cache" if discovered else "bundled")
     # An explicit allow-list is the operator's own menu and is not folded,
     # matching the Claude provider.
     overflow = () if allowed is not None else tuple(
-        model for model in models if model in BUNDLED_OVERFLOW and model != default)
+        model for model in BUNDLED_OVERFLOW if model in models and model != default)
     return ModelCatalog(models, source, policies, error=config_error, overflow=overflow, default_model=default,
                         note=note, aliases=aliases)
 
