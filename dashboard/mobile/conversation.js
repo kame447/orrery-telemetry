@@ -837,8 +837,8 @@ function referenceCard(ref){
  return card;
 }
 const MAIL_PREVIEW_PREFIX=/^\s*Body preview:\s*/;
-const MAIL_PREVIEW_TRAILER=/\s*(?:(?:\.{3}|…)\s*)?(?:Call the ORRERY Mail fetch_inbox tool to read the rest\.|Fetch inbox to read the rest\.)\s*$/;
-const MAIL_FETCH_ONLY=/^\s*(?:Please call the ORRERY Mail fetch_inbox tool to read it\.|Please call fetch_inbox to read it\.)\s*$/;
+const MAIL_PREVIEW_TRAILER=/\s*(?:(?:\.{3}|…)\s*)?(?:Call the ORRERY Mail fetch_inbox tool to read the rest(?:\s*\(pass include_bodies=true[^)]*\))?\.|Fetch inbox to read the rest\.)\s*$/;
+const MAIL_FETCH_ONLY=/^\s*(?:Please call the ORRERY Mail fetch_inbox tool to read it(?:\s*\(pass include_bodies=true[^)]*\))?\.|Please call fetch_inbox to read it\.)\s*$/;
 function normalizeMailCard(m){
  let coverage=typeof m?.coverage==='string'?m.coverage:'unavailable';
  let text=typeof m?.body==='string'?m.body:'';

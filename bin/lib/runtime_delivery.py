@@ -131,8 +131,8 @@ def format_notification(message):
     if isinstance(body, str) and len(body) <= 2000:
         return text + ' Body (complete; no inbox fetch needed): ' + line(body.replace('\r', ' ').replace('\n', ' ⏎ '))
     if isinstance(body, str):
-        return text + ' Body preview: ' + line(body[:2000].replace('\r', ' ').replace('\n', ' ⏎ ')) + ' Call the ORRERY Mail fetch_inbox tool to read the rest.'
-    return text + ' Please call the ORRERY Mail fetch_inbox tool to read it.'
+        return text + ' Body preview: ' + line(body[:2000].replace('\r', ' ').replace('\n', ' ⏎ ')) + ' Call the ORRERY Mail fetch_inbox tool to read the rest (pass include_bodies=true).'
+    return text + ' Please call the ORRERY Mail fetch_inbox tool to read it (pass include_bodies=true).'
 
 
 def policy_blocked(row):
