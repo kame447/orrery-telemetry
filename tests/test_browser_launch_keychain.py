@@ -135,6 +135,8 @@ BAD = {
     "variable-executable": "browser = find_chrome()\nsubprocess.run([browser, 'about:blank'])",
     "env-executable": "b = os.environ.get('ORRERY_CHROME')\nsubprocess.run([b, url])",
     "path-literal": "subprocess.run(['/Applications/Brave Browser.app/Contents/MacOS/Brave Browser', url])",
+    "dict-command": "commands = {42: ['chrome', '--headless=new']}\nsubprocess.Popen(commands[42])",
+    "namespace-command": "state = SimpleNamespace(argv={42: ['chrome', '--headless=new']})\nsubprocess.Popen(state.argv[42])",
     "append": "cmd = []\ncmd.append('--headless=new')",
     "extend": "cmd.extend(['--remote-debugging-port=0'])",
     "shell-string": "subprocess.run('chrome --headless=new --dump-dom http://x', shell=True)",
