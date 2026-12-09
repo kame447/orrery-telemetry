@@ -61,7 +61,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from urllib.parse import urlparse, parse_qs, urlencode
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 83
+API_GENERATION = 84
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -16699,13 +16699,17 @@ def _travel_service():
         if _TRAVEL_MODE is None:
             try:
                 from dashboard.travel_mode import MacPower, TravelMode
+                from dashboard.travel_closed_client import SignedClosedPower, TravelModes
             except ModuleNotFoundError:
                 from travel_mode import MacPower, TravelMode
+                from travel_closed_client import SignedClosedPower, TravelModes
             try:
                 power = MacPower()
             except (OSError, AttributeError):
                 power = None
-            _TRAVEL_MODE = TravelMode(power, _travel_has_live_agent)
+            idle = TravelMode(power, _travel_has_live_agent)
+            native = SignedClosedPower(enabled=os.environ.get('ORRERY_CLOSED_DISPLAY_HELPER') == '1')
+            _TRAVEL_MODE = TravelModes(idle, native, _travel_has_live_agent)
         return _TRAVEL_MODE
 
 
@@ -18206,8 +18210,10 @@ class Handler(BaseHTTPRequestHandler):
         if body == {'mode': 'off'}:
             payload = _travel_service().stop()
         elif (isinstance(body, dict) and set(body) == {'mode', 'minutes'}
-              and body['mode'] == 'idle' and type(body['minutes']) is int):
-            payload = _travel_service().start(body['minutes'])
+              and body['mode'] in ('idle', 'closed') and type(body['minutes']) is int):
+            service = _travel_service()
+            start = service.start_closed if body['mode'] == 'closed' else service.start
+            payload = start(body['minutes'])
         else:
             reply(400, {'ok': False, 'error': 'invalid_request'})
             return

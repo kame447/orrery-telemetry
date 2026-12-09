@@ -47,7 +47,7 @@ API 81 distinguishes verified, unended Fresh launches from observed OS liveness.
 
 API 82 lets Temporary use an isolated Brave when Chrome is absent on macOS. [Browser launch contract](docs/api.en.md)
 
-API 83 adds a bounded macOS idle-sleep lease through Travel Mode. [Local power controls](docs/api.en.md)
+API 84 adds a signed closed-display helper connection, disabled by default. The API 83 idle-sleep lease remains the normal mode. [Local power controls and opt-in requirements](docs/api.en.md)
 
 A new ORRERY Mail installation starts in **instance scope** (new): when the installer
 initializes an empty database it writes one canonical project and

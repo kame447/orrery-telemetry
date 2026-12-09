@@ -47,7 +47,7 @@ API 81 では、Fresh の未終了の起動を OS の稼働観測と区別して
 
 API 82 では、Chrome のない macOS で Temporary が個人用プロファイルから隔離した Brave を選びます。[ブラウザーの起動契約](docs/api.md)
 
-API 83 では、Travel Mode で macOS のアイドルスリープを期限付きで抑止できます。[ローカルの電源操作](docs/api.md)
+API 84 では、既定無効の署名付き閉蓋 helper 接続を追加しました。通常は API 83 のアイドルスリープ抑止だけを使います。[ローカルの電源操作と有効化条件](docs/api.md)
 
 新規に install した ORRERY Mail は、空のデータベースを初期化する時点で単一の
 canonical project と `namespace_metadata.scope_mode=instance` を書き込み、最初から
