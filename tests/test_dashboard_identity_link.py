@@ -26,7 +26,7 @@ def _build(monkeypatch, tmux_name: str, mail_name: str, *, attached: bool):
     )
     monkeypatch.setattr(
         server, "agentmail_state",
-        lambda: ({
+        lambda **_: ({
             mail_name: {
                 "model": "sonnet",
                 "model_raw": "claude-sonnet",

@@ -304,13 +304,52 @@ def test_agents_payload_is_unchanged_by_the_batched_read(roster, monkeypatch):
     assert server.build_agents(None) == batched
 
 
+def test_cold_full_roster_scopes_instruction_aggregation_to_observed_sessions(roster, http, monkeypatch):
+    live, history = roster["names"][:2]
+    with sqlite3.connect(roster["db"]) as con:
+        con.executescript("""
+            DELETE FROM agents WHERE id > 2;
+            UPDATE agents SET retired_at = NULL WHERE id = 1;
+            CREATE TABLE messages(id INTEGER PRIMARY KEY, sender_id INT,
+                subject TEXT, created_ts TEXT, importance TEXT);
+            CREATE TABLE message_recipients(message_id INT, agent_id INT);
+            INSERT INTO messages VALUES
+                (1, 2, 'Current task', '2026-09-22 00:02:00', 'high'),
+                (2, 1, 'Historical task', '2026-09-22 00:03:00', 'normal');
+            INSERT INTO message_recipients VALUES (1, 1), (2, 2);
+        """)
+    monkeypatch.setattr(server, "_display_tmux_state", lambda: {
+        live: {"cmd": "node", "title": "", "activity": 100, "created": 90, "attached": False},
+    })
+    monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
+    monkeypatch.setattr(server, "_tmux_row_state", lambda *_: ("codex-cli", "agent", True, None))
+    monkeypatch.setattr(server, "_roster_tmux_observations", lambda *_: ({}, {}))
+    monkeypatch.setattr(server, "_roster_runtime", lambda *_: {})
+    monkeypatch.setattr(server, "_provider_stall_view", lambda *_: None)
+    monkeypatch.setattr(server, "_card_screen_launches", lambda: {})
+    statements = []
+    connect = server._db
+
+    def trace_connection():
+        connection = connect()
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(server, "_db", trace_connection)
+    rows = {row["name"]: row for row in http("/api/agents?days=all")["agents"]}
+    assert rows[live]["instruction"]["subject"] == "Current task"
+    assert rows[history]["instruction"] is None
+    (aggregate,) = [sql for sql in statements if "GROUP BY mr2.agent_id" in sql]
+    assert f"WHERE a2.name IN ('{live}')" in aggregate
+
+
 def test_slow_agents_refresh_logs_the_main_phases_once(roster, monkeypatch, caplog):
     clock = [100.0]
     mail = server.agentmail_state
 
-    def time_mail():
+    def time_mail(**kwargs):
         clock[0] += 2.5
-        return mail()
+        return mail(**kwargs)
 
     monkeypatch.setattr(server.time, "perf_counter", lambda: clock[0])
     monkeypatch.setattr(server, "agentmail_state", time_mail)

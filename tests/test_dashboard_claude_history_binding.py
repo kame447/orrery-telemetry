@@ -348,7 +348,7 @@ def test_build_agents_exports_binding_for_claude(binding, monkeypatch, surface):
     for name, value in (("tmux_state", sessions), ("agentmail_state", ({}, {})),
                         ("_codex_app_runtimes", {}), ("_deliverables_index", {}),
                         ("_persistent_profiles", {}), ("_name_substitutions", {})):
-        monkeypatch.setattr(server, name, lambda value=value: value)
+        monkeypatch.setattr(server, name, lambda value=value, **_: value)
     monkeypatch.setattr(server, "_tmux_row_state", lambda *a: ("claude-code", "agent", True, None))
     monkeypatch.setattr(server, "_agent_runtime", lambda *a: {})
     monkeypatch.setattr(server, "_provider_stall_view", lambda *a: None)

@@ -328,7 +328,7 @@ def _patch_roster(monkeypatch):
     monkeypatch.setattr(
         server,
         "agentmail_state",
-        lambda: (
+        lambda **_: (
             {
                 AGENT: {
                     "model": "GPT 5.6",
