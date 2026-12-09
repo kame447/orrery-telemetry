@@ -1,4 +1,5 @@
 """Direct test scripts must collect the same fixture-backed tests as pytest."""
+import ast
 import os
 from pathlib import Path
 import subprocess
@@ -27,3 +28,23 @@ def test_standalone_collects_fixture_and_late_definitions(tmp_path, filename, te
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"tests/{filename}::{test_name}" in result.stdout.splitlines()
+
+
+def test_explicit_standalone_runners_do_not_bypass_pytest_collection():
+    # The canonical entrypoint forwards arguments before any test bodies run.
+    # Pure unittest modules retain their supported native entrypoint; mixed
+    # modules must use pytest or the free test functions are silently omitted.
+    expected = ast.parse((ROOT / "tests/test_await_reply.py").read_text(encoding="utf-8"))
+    expected = next(node for node in expected.body if isinstance(node, ast.If) and
+                    "__main__" in ast.unparse(node.test))
+    for path in sorted((ROOT / "tests").glob("test_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        has_free_tests = any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                             and node.name.startswith("test_") for node in tree.body)
+        for node in tree.body:
+            if not isinstance(node, ast.If) or "__main__" not in ast.unparse(node.test):
+                continue
+            body = ast.unparse(node)
+            if ("globals()" in body or "_main()" in body or
+                    ("unittest.main" in body and has_free_tests) or "-m', 'pytest'" in body):
+                assert ast.dump(node) == ast.dump(expected), path.name

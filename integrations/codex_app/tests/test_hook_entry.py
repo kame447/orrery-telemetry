@@ -252,3 +252,30 @@ def test_session_start_response_supplies_exact_proxy_bootstrap_identity():
     assert "AGENT_NAME" in context
     assert "TMUX" in context
     assert "identity is unknown" in context
+
+
+def test_hook_entry_script_fails_open_and_spools_without_bridge(tmp_path):
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "agentstack_codex_app"
+        / "hook_entry.py"
+    )
+    runtime = tmp_path / "runtime"
+    transcript = _transcript(tmp_path)
+    environment = os.environ.copy()
+    environment["AGENTSTACK_CODEX_APP_RUNTIME_DIR"] = str(runtime)
+    environment["CODEX_HOME"] = str(tmp_path / ".codex")
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps(_raw_event(transcript)),
+        text=True,
+        capture_output=True,
+        env=environment,
+        timeout=2,
+    )
+    assert result.returncode == 0
+    assert result.stdout == ""
+    spool = runtime / "hook-events.jsonl"
+    assert spool.exists()
+    assert "private prompt" not in spool.read_text(encoding="utf-8")

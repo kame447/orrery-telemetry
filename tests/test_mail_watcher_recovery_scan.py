@@ -903,3 +903,37 @@ def test_newer_notice_waits_only_for_current_paste_evidence(tmp_path, evidence):
     state.write_text(json.dumps({"ProbeAgent:747": observed}))
     owner.unlink()
     assert allowed(later)  # The signal was consumed without a new observation.
+
+
+def test_newer_notice_waits_only_for_a_live_owned_draft(tmp_path):
+    scripts = _function(WATCHER.read_text(encoding="utf-8"), "state_should_attempt")
+    signals = tmp_path / "agents" / "ProbeAgent"
+    signals.mkdir(parents=True)
+    owner = signals / "747.signal"
+    later = signals / "748.signal"
+    owner.write_text("{}")
+    later.write_text("{}")
+    info = owner.stat()
+    identity = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
+    now = int(time.time())
+    observed = {
+        "agent": "ProbeAgent", "msg_key": "747", "last_result": "submit_failed",
+        "last_attempt_epoch": now - 40, "editor_handoff_epoch": now - 45,
+        "wait_reason": "enter_not_confirmed",
+        "owned_draft": {"pane_owner": "100:200", "signal": identity, "observation_ttl": 120},
+    }
+    state = tmp_path / "state.json"
+
+    def allowed(path):
+        script = scripts + 'STATE_FILE="$1"\nRETRY_COOLDOWN=30\nstate_should_attempt ProbeAgent "$2" "$3"\n'
+        return subprocess.run(["/bin/bash", "-c", script, "fixture", str(state), path.stem, str(path)],
+                              capture_output=True, text=True, timeout=5).returncode == 0
+
+    state.write_text(json.dumps({"ProbeAgent:747": observed}))
+    assert allowed(owner)  # Only the existing owner needs to reprobe this pane.
+    assert not allowed(later)
+    state.write_text(json.dumps({"ProbeAgent:747": {**observed, "owned_draft": None}}))
+    assert allowed(later)  # The owner saw the pane change.
+    state.write_text(json.dumps({"ProbeAgent:747": observed}))
+    owner.unlink()
+    assert allowed(later)  # The signal was consumed without a new observation.
