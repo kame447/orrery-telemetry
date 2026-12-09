@@ -322,3 +322,14 @@ def test_enabled_project_is_the_only_way_a_watch_thread_starts(monkeypatch, tmp_
     monkeypatch.setattr(server.threading, "Thread", Thread)
     server._start_idle_watch()
     assert started == ["idle-watch"]
+
+
+@pytest.mark.parametrize("name", ["Parent", "Kid"])
+@pytest.mark.parametrize("previous", ["work", "ask"])
+def test_duplicate_member_cannot_overwrite_work_or_approval_with_idle(name, previous):
+    conflicting = dict(name=name, running=True, project_key=P, act_state=previous)
+    observed = [conflicting] + rows(Parent="wait", Kid="wait")
+    assert iw.classify(observed, P, "Parent")[0] == "unknown"
+    g = Rig()
+    g.run(observed, 10)
+    assert not g.wakes

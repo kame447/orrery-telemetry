@@ -88,6 +88,9 @@ def classify(rows, project, parent):
             continue
         elif key != project:
             continue
+        if name in states:
+            # A repeated identity cannot establish a single current state.
+            return "unknown", {}
         if not row.get("running") or row.get("retired_but_alive"):
             return "unknown", {}
         states[name] = row.get("act_state")
