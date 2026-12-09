@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import runpy
+import signal
 import sys
 import time
 from types import SimpleNamespace
@@ -659,8 +660,21 @@ def test_historical_not_started_native_closure_needs_no_owner_receipt(closed_can
     assert end.read_run_end(client, run).kind == 'normal'
 
 
+@pytest.fixture
+def supervisor_signal_handlers():
+    """Restore process-wide handlers after exercising the supervisor in this worker."""
+    previous = {signum: signal.getsignal(signum)
+                for signum in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
 @pytest.mark.parametrize('runner_pid', [1, 0, -1, 'other'])
-def test_supervisor_leaves_before_any_spawn_when_runner_was_already_lost(monkeypatch, runner_pid):
+def test_supervisor_leaves_before_any_spawn_when_runner_was_already_lost(
+        monkeypatch, runner_pid, supervisor_signal_handlers):
     """Reparent before the first check: no owner, no process, control socket closed."""
     import socket
     from agentstack_mail import fresh_antigravity_supervisor as supervisor
@@ -677,7 +691,8 @@ def test_supervisor_leaves_before_any_spawn_when_runner_was_already_lost(monkeyp
         connection.close()
 
 
-def test_supervisor_never_releases_the_gate_when_runner_is_lost_after_capture(monkeypatch, tmp_path):
+def test_supervisor_never_releases_the_gate_when_runner_is_lost_after_capture(
+        monkeypatch, tmp_path, supervisor_signal_handlers):
     """Runner death in the window between publishing the identity and releasing the gate."""
     import socket
     from agentstack_mail import fresh_antigravity_supervisor as supervisor
@@ -705,11 +720,14 @@ def test_supervisor_never_releases_the_gate_when_runner_is_lost_after_capture(mo
             pytest.fail('a native that never received the gate must not need a kill')
 
     monkeypatch.setattr(supervisor, 'NativeOwner', Owner)
-    monkeypatch.setattr(supervisor.os, 'getppid', lambda: os.getpid())
     monkeypatch.setattr(supervisor.subprocess, 'Popen', lambda *_, **__: Process())
     real_write = os.write
-    monkeypatch.setattr(supervisor.os, 'write', lambda fd, data: (
-        gate_writes.append(data) if data == b'1' else None, real_write(fd, data))[1])
+    process_os = SimpleNamespace(**vars(os))
+    process_os.getppid = lambda: os.getpid()
+    process_os.dup2 = lambda *_: None
+    process_os.write = lambda fd, data: (
+        gate_writes.append(data) if data == b'1' else None, real_write(fd, data))[1]
+    monkeypatch.setattr(supervisor, 'os', process_os)
     try:
         assert supervisor.supervise('/fixture/plan.json', os.getpid(), connection) == 1
     finally:
