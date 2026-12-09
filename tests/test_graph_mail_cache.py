@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import sqlite3
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,6 +56,18 @@ def mail(tmp_path, monkeypatch):
         c.close()
 
     return builds, write
+
+
+@pytest.fixture(params=[False, True], ids=["recent-db", "quiet-db"])
+def quiet_graph_db(mail, monkeypatch, request):
+    """Exercise both DB quiet-period paths without advancing network deadlines."""
+    now = time.time()
+    modified = now - (3 if request.param else 0)
+    os.utime(graph_data.DB_PATH, (modified, modified))
+    clock = SimpleNamespace(**vars(time))
+    clock.time = lambda: now
+    monkeypatch.setattr(server, "time", clock)
+    return request.param
 
 
 def test_a_new_message_rebuilds_within_the_ttl(mail):
@@ -315,20 +329,24 @@ def test_display_invalidation_does_not_republish_inflight_raw_graph(mail, monkey
     assert server._raw_graph()["n"] == 2
 
 
-def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypatch):
+def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypatch, quiet_graph_db):
     from http.server import ThreadingHTTPServer
     from urllib.request import urlopen
 
     builds, _ = mail
-    lineage = [{"source": "Parent", "target": "Child", "type": "spawn"}]
+    spawn_edges = [{"source": "Parent", "target": "Child", "type": "spawn"}]
+    inherited, snapshots = [], []
 
-    def build(*, compact=False, lineage_only=False):
+    def build(*, compact=False, lineage_only=False, lineage=None):
         builds.append((compact, lineage_only))
-        return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
-                "edges": [], "spawn": list(lineage)}
+        inherited.append(lineage)
+        result = {"nodes": [{"name": "Parent"}, {"name": "Child"}], "edges": [],
+                  "spawn": list(spawn_edges if lineage is None else lineage["spawn"])}
+        snapshots.append(result)
+        return result
 
     monkeypatch.setattr(graph_data, "build_graph", build)
-    monkeypatch.setattr(server, "_GRAPH_REUSE", server._DisplayReuse(5.0))
+    monkeypatch.setattr(server, "_GRAPH_REUSE", server._DisplayReuse(5.0, clock=lambda: 0.0))
     http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     worker = threading.Thread(target=http.serve_forever, daemon=True)
     worker.start()
@@ -339,14 +357,17 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
             assert not data.get("degraded"), data
             return data["spawn"]
 
-        assert fetch("spawn_only") == lineage
-        assert fetch("topology_only") == lineage
+        assert fetch("spawn_only") == spawn_edges
+        assert fetch("topology_only") == spawn_edges
         assert builds == [(False, True), (True, False)]
-        lineage.clear()
+        assert inherited[0] is None
+        assert inherited[1] is (snapshots[0] if quiet_graph_db else None)
+        spawn_edges.clear()
         server.invalidate_display_reuse()
         assert fetch("topology_only") == []
         assert fetch("spawn_only") == []
         assert builds == [(False, True), (True, False), (True, False)]
+        assert inherited[2] is None
     finally:
         http.shutdown()
         http.server_close()
@@ -604,11 +625,15 @@ def test_compact_cache_cannot_supply_full_graph_but_full_can_supply_compact(mail
     assert calls == [True, False]
 
 
-def test_lineage_cache_upgrades_without_discarding_detailed_results(mail, monkeypatch):
-    calls = []
-    def build(*, compact=False, lineage_only=False):
+def test_lineage_cache_upgrades_without_discarding_detailed_results(mail, monkeypatch, quiet_graph_db):
+    calls, inherited, snapshots = [], [], []
+    def build(*, compact=False, lineage_only=False, lineage=None):
         calls.append((compact, lineage_only))
-        return {"nodes": [], "edges": [], "spawn": [], "projection": (compact, lineage_only)}
+        inherited.append(lineage)
+        result = dict(lineage) if lineage is not None else {"nodes": [], "edges": [], "spawn": []}
+        result["projection"] = (compact, lineage_only)
+        snapshots.append(result)
+        return result
     monkeypatch.setattr(graph_data, "build_graph", build)
     assert server._raw_graph(lineage_only=True)["projection"] == (False, True)
     assert server._raw_graph(lineage_only=True)["projection"] == (False, True)
@@ -617,3 +642,5 @@ def test_lineage_cache_upgrades_without_discarding_detailed_results(mail, monkey
     assert server._raw_graph()["projection"] == (False, False)
     assert server._raw_graph(lineage_only=True)["projection"] == (False, False)
     assert calls == [(False, True), (True, False), (False, False)]
+    assert inherited[0] is inherited[2] is None
+    assert inherited[1] is (snapshots[0] if quiet_graph_db else None)
