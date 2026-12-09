@@ -1166,7 +1166,7 @@ def test_pending_send_cannot_change_pane_or_discard_its_receipt(phone, operation
     js("document.querySelector('.reader-bar [aria-label=Terminal]').click()")
     # A callback retained from before the operation must obey the same guard.
     js("__oldPaneAction();OrreryMobileTerminal.open('OtherAgent')")
-    assert state['calls'] == before
+    assert sum(op == 'status' for op, _ in state['calls']) == before
     js('window.__release();void 0')
     if operation == 'prepare':
         wait("[...document.querySelectorAll('button')].some(b=>b.textContent==='Send once')")
@@ -1784,3 +1784,35 @@ def test_unknown_receipt_never_restores_draft_when_later_accepted(phone):
     assert sum(op=='status' for op,_ in state['calls']) == before
     assert sum(op=='prepare' for op,_ in state['calls']) == 1
     assert sum(op=='commit' for op,_ in state['calls']) == 1
+
+
+@pytest.mark.parametrize("next_native_queue", [False, True])
+def test_stale_receipt_check_cannot_query_a_later_input(phone, next_native_queue):
+    _, js, wait, state = phone
+    state.update(commit_state='unknown', receipt_state='accepted')
+
+    def send(text):
+        wait("document.querySelector('#terminal-text')?.disabled===false")
+        js("(()=>{const f=document.querySelector('#terminal-text');f.value=" + json.dumps(text)
+           + ";f.dispatchEvent(new Event('input'));document.querySelector('#terminal-review').click();})()")
+        wait("document.querySelector('.terminal-confirm')!==null")
+        js("document.querySelector('.terminal-confirm').click()")
+        wait("document.querySelector('.reader-receipt.unknown')!==null")
+
+    send('First delivery')
+    js("window.staleReceiptCheck=document.querySelector('.reader-receipt.unknown button').onclick;staleReceiptCheck()")
+    wait("document.querySelector('.reader-receipt.accepted')!==null")
+    state['receipt_state'] = 'unknown'
+    if next_native_queue:
+        state.update(native_queue=True, native_queue_outcome='unknown')
+        state['snapshot']['agents'][0]['harness'] = 'codex'
+        js('OrreryMobileAgents.refresh()')
+        wait("OrreryMobileAgent.forName('SampleAgent')?.harness==='codex'")
+    send('Second delivery')
+    before = sum(op == 'status' for op, _ in state['calls'])
+    js('staleReceiptCheck()')
+    # The callback must neither inspect a different intent nor treat a native
+    # queue outcome as a normal commit receipt. Keep the unknown draft locked.
+    assert sum(op == 'status' for op, _ in state['calls']) == before
+    assert js("document.querySelector('.reader-receipt.unknown')!==null")
+    assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('#terminal-text').value===''")
