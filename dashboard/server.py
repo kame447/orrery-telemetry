@@ -34,6 +34,7 @@ import secrets
 import signal
 import shlex
 import shutil
+import socket
 import sqlite3
 import ssl
 import asyncio
@@ -59,7 +60,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from urllib.parse import urlparse, parse_qs, urlencode
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 75
+API_GENERATION = 80
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -148,13 +149,14 @@ except ModuleNotFoundError:  # direct script execution
 
 
 try:
-    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history
+    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, machine_resources
 except ModuleNotFoundError:  # direct script execution
     import agent_card
     import agent_process
     import legacy_http_admission
     import claude_history
     import agy_history
+    import machine_resources
 
 
 def _same_origin_request(handler) -> bool:
@@ -10166,6 +10168,119 @@ def edge_messages_payload(a: str, b: str, limit: int = 60) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Topic messages — one topic's messages with every recipient, for add-ons such
+#   as a team board that keeps one topic per board (API 80). Read only and local
+#   Mail only: it lists bcc recipients, which a peer relay must not, so the path
+#   stays out of _PEER_RELAY_ALLOWED_GET_PATHS.
+# --------------------------------------------------------------------------- #
+_TOPIC_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # the rule Mail applies to a message's topic
+_TOPIC_PAGE_DEFAULT = 50
+_TOPIC_PAGE_MAX = 200
+_TOPIC_QUERY_KEYS = frozenset({"topic", "limit", "before_id", "after_id"})
+_SQLITE_INT_MAX = 2**63 - 1
+_RECIPIENT_KIND_ORDER = "CASE mr.kind WHEN 'to' THEN 0 WHEN 'cc' THEN 1 WHEN 'bcc' THEN 2 ELSE 3 END"
+
+
+def topic_messages_payload(topic: str, limit: int = _TOPIC_PAGE_DEFAULT,
+                           before_id: int | None = None, after_id: int | None = None) -> dict:
+    """One page of a topic's messages, paged by message id.
+
+    Without a cursor, or with ``before_id``, the page is newest first and the
+    next older page starts before its last id. With ``after_id`` the page holds
+    the messages after that id, oldest first, so a reader that asks again with
+    the last id it has skips none beyond ``limit``. Each message carries every
+    recipient with its kind and read and ack times; those change on older
+    messages too, so a reader re-reads the page it shows. ``reply_to`` is null:
+    Mail keeps ``thread_id`` but not a reply's direct parent. The topic matches
+    without regard to case, as Mail's own fetch_topic does. A Mail that cannot
+    be read answers ``unavailable`` (the route's 503), a bad argument does not.
+    In instance scope the same connection checks the Mail instance first; a Mail
+    it cannot open or verify raises ``sqlite3.Error``, which the route answers
+    with the 503 of the other instance reads.
+    """
+    if not isinstance(topic, str) or not _TOPIC_NAME_RE.fullmatch(topic):
+        return {"ok": False, "error": "topic must be 1-64 letters, digits, hyphens or underscores"}
+    if before_id is not None and after_id is not None:
+        return {"ok": False, "error": "before_id and after_id do not go together"}
+    if any(cursor is not None and not 0 <= cursor <= _SQLITE_INT_MAX for cursor in (before_id, after_id)):
+        return {"ok": False, "error": "before_id and after_id are message ids"}
+    project_key = _project_key()
+    if not project_key:
+        return {"ok": False, "unavailable": True, "error": "AGENTSTACK_PROJECT_KEY or AGENTSTACK_VAULT is not configured"}
+    limit = max(1, min(_TOPIC_PAGE_MAX, limit))
+    oldest_first = after_id is not None
+    # lower(topic) is how Mail's fetch_topic matches. With the project id given as a value (not joined by its
+    # key), SQLite reads the topic through Mail's (project_id, lower(topic)) index and sorts only its messages.
+    where, params = ["lower(m.topic) = lower(?)"], [topic]
+    # "+m.id": the id range filters the topic's rows and never steers SQLite to a scan of the whole id range,
+    # whatever statistics an ANALYZE left behind.
+    if before_id is not None:
+        where.append("+m.id < ?")
+        params.append(before_id)
+    if after_id is not None:
+        where.append("+m.id > ?")
+        params.append(after_id)
+    try:
+        con = _db()  # in instance scope, it also checks that this is the configured Mail instance
+    except sqlite3.Error as e:
+        if _INSTANCE_SCOPE is not None:
+            raise  # not opened, or another instance: the route answers it like the other instance reads
+        return {"ok": False, "unavailable": True, "error": f"{type(e).__name__}: {e}"}
+    try:
+        with con:
+            con.row_factory = sqlite3.Row
+            project = con.execute("SELECT id FROM projects WHERE human_key = ?", (project_key,)).fetchone()
+            rows = [] if project is None else con.execute(
+                f"""
+                SELECT m.id, m.created_ts, m.subject, m.body_md, m.importance,
+                       m.thread_id, m.ack_required, sa.name AS sender
+                FROM messages m
+                JOIN agents sa ON sa.id = m.sender_id
+                WHERE m.project_id = ? AND {" AND ".join(where)}
+                ORDER BY m.id {"ASC" if oldest_first else "DESC"}
+                LIMIT ?
+                """,
+                (project["id"], *params, limit + 1),
+            ).fetchall()  # no such project: an empty page, without asking
+            has_more, rows = len(rows) > limit, rows[:limit]
+            recipients: dict[int, list] = {row["id"]: [] for row in rows}
+            if rows:
+                marks = ",".join("?" * len(rows))
+                for r in con.execute(
+                    f"""
+                    SELECT mr.message_id, ra.name, mr.kind, mr.read_ts, mr.ack_ts
+                    FROM message_recipients mr
+                    JOIN agents ra ON ra.id = mr.agent_id
+                    WHERE mr.message_id IN ({marks})
+                    ORDER BY mr.message_id, {_RECIPIENT_KIND_ORDER}, ra.name
+                    """,
+                    list(recipients),
+                ):
+                    recipients[r["message_id"]].append(
+                        {"name": r["name"], "kind": r["kind"], "read_ts": r["read_ts"], "ack_ts": r["ack_ts"]})
+    except sqlite3.Error as e:  # a locked or unreadable Mail: the server's problem, not the query's
+        return {"ok": False, "unavailable": True, "error": f"{type(e).__name__}: {e}"}
+    messages = [{
+        "id": row["id"],
+        "ts": row["created_ts"],
+        "ts_unix": _iso_to_epoch(row["created_ts"]),
+        "sender": row["sender"],
+        "subject": row["subject"] or "",
+        "body_md": row["body_md"] or "",
+        "importance": (row["importance"] or "").lower(),
+        "ack_required": bool(row["ack_required"]),
+        "thread_id": row["thread_id"],
+        "reply_to": None,
+        "recipients": recipients[row["id"]],
+    } for row in rows]
+    page = {"ok": True, "topic": topic, "order": "oldest_first" if oldest_first else "newest_first",
+            "count": len(messages), "has_more": has_more, "messages": messages}
+    if messages:
+        page["next_after_id" if oldest_first else "next_before_id"] = messages[-1]["id"]
+    return page
+
+
+# --------------------------------------------------------------------------- #
 # messages-since — network view の comet アニメ用に since 以降の新規 message
 #   を取得。複数 recipient は 1 行ずつ展開して返す（comet を分けて飛ばす）。
 #   リプレイ防止のため since は now-300s 未満には遡らない。
@@ -11003,13 +11118,20 @@ _parent_env_memo: dict[str, tuple[str, str]] = {}
 _parent_env_lock = threading.Lock()
 
 
-def _stall_parent(name: str, generation: str) -> str:
+def _stall_parent(name: str, generation: str) -> str | None:
     with _parent_env_lock:
         hit = _parent_env_memo.get(name)
         if hit and hit[0] == generation:
             return hit[1]
-    env = _tmux(["show-environment", "-t", "=" + name, "PARENT_AGENT"]).strip()
-    parent = env.removeprefix("PARENT_AGENT=") if env.startswith("PARENT_AGENT=") else ""
+    env = _tmux_observed(["show-environment", "-t", "=" + name, "PARENT_AGENT"])
+    if env is None:
+        return None
+    env = env.strip()
+    if env in ("", "-PARENT_AGENT"):
+        return ""
+    if not env.startswith("PARENT_AGENT="):
+        return None
+    parent = env.removeprefix("PARENT_AGENT=")
     if parent:
         with _parent_env_lock:
             _parent_env_memo[name] = (generation, parent)
@@ -11035,6 +11157,8 @@ def _provider_stall_samples(human_samples=None):
             if not _tmux_row_state(name, session, agent, tree)[2]:
                 continue
             parent = _stall_parent(name, _provider_generation(session))
+            if parent is None:
+                continue
             human = human_samples is not None and parent and session.get("mail_disabled") != "1"
             if not human and native != "codex":
                 continue
@@ -13409,7 +13533,9 @@ def _spawn_root_matches(path) -> bool:
     return resolved is not None and resolved[0] == path
 
 
-_SPAWN_ROOT_ERROR = "Choose a directory allowed by AGENTSTACK_SPAWN_ROOTS"
+def _spawn_root_error() -> str:
+    roots = ", ".join(_spawn_roots()) or "none"
+    return f"Choose a directory allowed by AGENTSTACK_SPAWN_ROOTS: {roots}"
 
 
 def spawn_directory_suggestions(raw_path: str, *, mode: str = '') -> dict:
@@ -14208,6 +14334,8 @@ def _mcp_send_rejected(method: str, text: str) -> bool:
                     "Pass the shared project key from your managed instructions.")
         or text == "Recipient is not accepting messages."
         or text.startswith("Contact approval required for recipients: ")
+        or re.fullmatch(r"Agent '[A-Za-z0-9_.-]+' is retired and no longer accepts new messages\. "
+                       r"Use unretire_agent to restore it first\.", text)
         or re.fullmatch(r"Invalid argument value: sender_token does not match registered token for agent '[A-Za-z0-9]+'\. Check that all parameters have valid values\.", text)
     )
 
@@ -14290,6 +14418,44 @@ def _runtime_agent_token(agent_name: str) -> str:
     except OSError:
         return ""
     return token if token and len(token) <= 4096 else ""
+
+
+def _spawn_parent_token_error(parent: str) -> str:
+    config = _load_peer_snapshot_config() or {}
+    labels = ", ".join(sorted(config.get("peers", {}))) or "none"
+    return (f"parent registration token unavailable for '{parent}'. "
+            f"For a parent on another machine, use name@peer (configured peer labels: {labels})")
+
+
+def _verify_local_spawn_parent(parent: str, project_key: str) -> tuple[str, str]:
+    token = _runtime_agent_token(parent)
+    if not token:
+        return "", _spawn_parent_token_error(parent)
+
+    lookup = _mcp_call("whois", {
+        "project_key": project_key, "agent_name": parent, "include_recent_commits": False,
+    })
+    profile = lookup.get("data")
+    if (not lookup.get("ok") or not isinstance(profile, dict)
+            or profile.get("name") != parent or type(profile.get("id")) is not int
+            or profile["id"] <= 0 or type(profile.get("project_id")) is not int
+            or not all(isinstance(profile.get(key), str) and profile[key].strip()
+                       for key in ("program", "model"))):
+        return "", f"parent registration could not be verified for '{parent}'"
+
+    # existing_agent_id makes this an ownership check without registration or refresh.
+    auth = _mcp_call("register_agent", {
+        "project_key": project_key, "existing_agent_id": profile["id"], "name": parent,
+        "program": profile["program"], "model": profile["model"],
+        "registration_token": token,
+    })
+    owner = auth.get("data")
+    if auth.get("error_code") == "existing_owner_authentication_unavailable":
+        return "", "ORRERY Mail needs existing-owner authentication support to verify the parent"
+    if (not auth.get("ok") or not isinstance(owner, dict) or owner.get("retired_at")
+            or any(owner.get(key) != profile[key] for key in ("id", "name", "project_id", "program"))):
+        return "", f"parent registration token could not be verified for '{parent}'"
+    return token, ""
 
 
 _SPAWN_LAUNCHES: dict[str, dict] = {}
@@ -14750,7 +14916,7 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
         return None, {"ok": False, "error": "require_spawn_root must be boolean"}
     work_dir = payload.get("dir")
     if require_spawn_root and (not isinstance(work_dir, str) or not os.path.isabs(work_dir)):
-        return None, {"ok": False, "error": _SPAWN_ROOT_ERROR, "error_code": "launch_directory"}
+        return None, {"ok": False, "error": _spawn_root_error(), "error_code": "launch_directory"}
     if work_dir is None or work_dir == "":
         work_dir = SOURCE_REPO
     if not _valid_spawn_path_text(work_dir):
@@ -14957,7 +15123,7 @@ def do_spawn(payload: dict) -> dict:
         hermes_permission = payload["hermes_permission"]
     if FRESH_MODE:
         if payload.get("require_spawn_root") is True and not _spawn_root_matches(payload.get("dir")):
-            return {"ok": False, "error": _SPAWN_ROOT_ERROR, "error_code": "launch_directory"}
+            return {"ok": False, "error": _spawn_root_error(), "error_code": "launch_directory"}
         try:
             _fresh_backend().validate(payload, _spawn_roots())
             if not payload.get('name'):
@@ -15341,7 +15507,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     if _INSTANCE_SCOPE is not None and wsl and not require_spawn_root:
         resolved = _resolve_spawn_directory(work_dir)
         if resolved is None:
-            return {"ok": False, "error": _SPAWN_ROOT_ERROR}
+            return {"ok": False, "error": _spawn_root_error()}
         work_dir = resolved[0]
         request = {**request, "work_dir": work_dir}
     if wsl and {"screen:read:orrery-screen", "screen:operate:orrery-screen"}.intersection(spec.provider_args):
@@ -15363,7 +15529,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         return {"ok": False, "error": "AGENTSTACK_PROJECT_KEY or AGENTSTACK_VAULT is not configured"}
 
     if require_spawn_root and not _spawn_root_matches(work_dir):
-        return {"ok": False, "error": _SPAWN_ROOT_ERROR, "error_code": "launch_directory"}
+        return {"ok": False, "error": _spawn_root_error(), "error_code": "launch_directory"}
     if create_only:
         if (not standalone or provider not in {"claude", "codex"}
                 or not re.fullmatch(r"[A-Z][A-Za-z]{2,39}", requested_name)
@@ -15395,6 +15561,11 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                                 "<child-token-file>", "<child-task-file>" if embed_task else None),
             "launcher_env": _spawn_env_overrides(payload, spec),
         }
+
+    if not standalone and not peer_parent:
+        parent_token, error = _verify_local_spawn_parent(parent, project_key)
+        if error:
+            return {"ok": False, **launch_notices, "error": error}
 
     if not requested_name:
         requested_name = _suggest_any_spawn_name() or ""
@@ -15503,16 +15674,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         return retained_registration_error(
             f"set_contact_policy failed: {contact.get('error')}")
 
-    # 3) Normal children receive the task through agent-mail.  Standalone
-    # children have no parent/sender, so the launcher receives the full task
-    # directly and no synthetic self-mail is created.
-    if not standalone and not peer_parent:
-        parent_token = _runtime_agent_token(parent)
-        if not parent_token:
-            return retained_registration_error(
-                f"parent registration token unavailable for '{parent}'")
-    # A launcher that delivers the task itself owns the only task authority;
-    # a second copy by mail would carry conflicting completion instructions.
+    # 3) Send task Mail for local delegations that use inbox delivery.
     if not standalone and not peer_parent and spec.task_mail:
         task_preview = " ".join(task.split())[:50]
         subject = f"タスク依頼: {task_preview}"
@@ -15815,7 +15977,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             log_fh.write(f"note: {launch_notices['worktree_notice']}\n".encode())
         if require_spawn_root and not _spawn_root_matches(work_dir):
             remove_spawn_credentials(keep_owner_credential=True)
-            return retained_registration_error(_SPAWN_ROOT_ERROR, error_code="launch_directory")
+            return retained_registration_error(_spawn_root_error(), error_code="launch_directory")
         args = _spawn_argv(request, spec, child_name, token_file, task_file)
         proc = subprocess.Popen(args, stdout=log_fh, stderr=log_fh, env=env,
                                 start_new_session=True)
@@ -16507,6 +16669,7 @@ def _screen_http():
 _PEER_SNAPSHOT_TTL = 3.0
 _PEER_SNAPSHOT_TIMEOUT = 8.0
 _PEER_RELAY_TIMEOUT = 15.0
+_PEER_MACHINE_RESOURCE_TIMEOUT = 5.0
 # The launch itself runs the desktop readiness checks; only the spawn family
 # gets the longer wait. A dropped answer is recovered with the receipt.
 _PEER_RELAY_SPAWN_TIMEOUT = 100.0
@@ -16520,7 +16683,9 @@ _PEER_RELAY_PREFIX = "/api/peer-relay/"
 _PEER_RELAY_MAX_POST_BYTES = 12 * 1024 * 1024
 _PEER_RELAY_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _PEER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_PEER_MACHINE_RESOURCE_PATHS = {machine_resources.GET_PATH, machine_resources.CLOSE_PATH}
 _PEER_RELAY_ALLOWED_GET_PATHS = frozenset({
+    machine_resources.GET_PATH,
     "/api/edge-messages",
     "/view/history",
     "/view/mail",
@@ -16539,6 +16704,7 @@ _PEER_RELAY_ALLOWED_GET_PATHS = frozenset({
     "/view/spawn/status",
 })
 _PEER_RELAY_ALLOWED_POST_PATHS = frozenset({
+    machine_resources.CLOSE_PATH,
     "/api/agent-role",
     "/view/conversation/document",
     "/view/conversation/path",
@@ -16553,6 +16719,7 @@ _PEER_RELAY_ALLOWED_POST_PATHS = frozenset({
     "/view/terminal/keys",
     "/view/terminal/interrupt",
     "/view/terminal/steer",
+    "/view/terminal/queue",
     "/view/terminal/approve",
     "/view/terminal/answer",
     "/view/terminal/escape",
@@ -16725,6 +16892,8 @@ def _validate_peer_relay_target(method: str, raw_target: str) -> tuple[str, str]
     if "%" in path:
         return None
     if method_upper in {"GET", "HEAD"}:
+        if path == machine_resources.GET_PATH and (sep or method_upper != "GET"):
+            return None
         if path not in _PEER_RELAY_ALLOWED_GET_PATHS:
             return None
         return path, (f"{path}?{query}" if sep else path)
@@ -16929,6 +17098,34 @@ def _resolve_peer_spawn_parent(name: str, label: str) -> tuple[str | None, str |
     return f"{canonical_name}@{peer['label']}", None
 
 
+def _with_peer_relay_deadline(timeout, request):
+    """Bound the whole relay, including connect and incremental HTTP reads."""
+    deadline = time.monotonic() + timeout
+    result = Future()
+    stream = None
+
+    def connected(sock):
+        nonlocal stream
+        stream = sock
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Peer relay deadline elapsed before sending")
+
+    def run():
+        try:
+            result.set_result(request(connected))
+        except Exception as exc:  # Deliver the transport's exception to the handler.
+            result.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        return result.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.shutdown(socket.SHUT_RDWR)
+        raise
+
+
 def _mtls_peer_relay(
     cfg: dict,
     peer: dict,
@@ -16938,6 +17135,8 @@ def _mtls_peer_relay(
     req_headers: dict[str, str],
     body_bytes: bytes | None,
     timeout: float,
+    *,
+    connected=None,
 ) -> tuple[int, str, bytes, list[tuple[str, str]], str | None]:
     parsed = urlparse(peer["base_url"])
     ctx = ssl.create_default_context(cafile=peer["ca_cert_path"])
@@ -16949,6 +17148,8 @@ def _mtls_peer_relay(
         peer_der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
         if not peer_der or not hmac.compare_digest(hashlib.sha256(peer_der).hexdigest(), peer["cert_sha256"]):
             raise _PeerSnapshotError(403, "certificate fingerprint mismatch")
+        if connected is not None:
+            connected(conn.sock)
         headers: dict[str, str] = {"Connection": "close"}
         if method == "POST":
             payload = body_bytes if body_bytes is not None else b""
@@ -17806,8 +18007,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b'{"ok":false,"error":"not_found"}', "application/json; charset=utf-8")
             return
         peer_label, relay_path, target = parsed
-        if relay_path == "/api/agent-role" and not _is_loopback_client(self.client_address[0]):
+        machine_request = relay_path in _PEER_MACHINE_RESOURCE_PATHS
+        if (machine_request or relay_path == "/api/agent-role") and not _is_loopback_client(self.client_address[0]):
+            self.close_connection = True
             self._send(403, b'{"ok":false,"error":"loopback_only"}', "application/json; charset=utf-8")
+            return
+        if machine_request and FRESH_MODE:
+            self.close_connection = True
+            self._send(404, b'{"ok":false,"error":"machine_resources_unsupported"}',
+                       "application/json; charset=utf-8")
             return
         cfg = _load_peer_snapshot_config()
         if cfg is None:
@@ -17848,7 +18056,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, b'{"ok":false,"error":"invalid_content_length"}', "application/json; charset=utf-8")
                 return
             content_length = int(lengths[0])
-            if content_length > _PEER_RELAY_MAX_POST_BYTES:
+            max_body = 512 if relay_path == machine_resources.CLOSE_PATH else _PEER_RELAY_MAX_POST_BYTES
+            if content_length > max_body:
                 self._send(413, b'{"ok":false,"error":"payload_too_large"}', "application/json; charset=utf-8")
                 return
             body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
@@ -17866,14 +18075,33 @@ class Handler(BaseHTTPRequestHandler):
             if rng is not None:
                 req_headers["Range"] = rng
 
+        timeout = _PEER_RELAY_TIMEOUT
+        if machine_request:
+            timeout = _PEER_MACHINE_RESOURCE_TIMEOUT
+        elif relay_path in _PEER_RELAY_SPAWN_PATHS:
+            timeout = _PEER_RELAY_SPAWN_TIMEOUT
+        relay = functools.partial(_mtls_peer_relay, cfg, peer, method, target, relay_path,
+                                  req_headers, body_bytes, timeout)
         try:
-            status, ctype, raw_resp, extra_headers, head_len = _mtls_peer_relay(
-                cfg, peer, method, target, relay_path, req_headers, body_bytes,
-                _PEER_RELAY_SPAWN_TIMEOUT if relay_path in _PEER_RELAY_SPAWN_PATHS else _PEER_RELAY_TIMEOUT,
-            )
+            if machine_request:
+                response = _with_peer_relay_deadline(timeout, lambda connected: relay(connected=connected))
+            else:
+                response = relay()
+            status, ctype, raw_resp, extra_headers, head_len = response
         except (OSError, ssl.SSLError, http.client.HTTPException, TimeoutError, _PeerSnapshotError):
             self._send(503, b'{"ok":false,"error":"peer_relay_unavailable"}', "application/json; charset=utf-8")
             return
+
+        if machine_request and status == 404:
+            try:
+                failure = json.loads(raw_resp)
+            except ValueError:
+                failure = None
+            if not (relay_path == machine_resources.CLOSE_PATH and isinstance(failure, dict)
+                    and failure.get("error") == "browser_not_found"):
+                self._send(404, b'{"ok":false,"error":"machine_resources_unsupported"}',
+                           "application/json; charset=utf-8")
+                return
 
         if status == 200 and relay_path == "/api/agent-role":
             key = (peer["base_url"], peer["cert_sha256"], peer["label"].lower())
@@ -18212,6 +18440,13 @@ class Handler(BaseHTTPRequestHandler):
         if (FRESH_MODE or GLOBAL_MODE) and path == "/api/wsl-anchor":
             self._send(404, b'{"ok":false,"state":"unsupported"}', "application/json; charset=utf-8")
             return
+        if path == machine_resources.GET_PATH:
+            if FRESH_MODE or GLOBAL_MODE or not machine_resources.SUPPORTED:
+                self._send(404, b'{"ok":false,"error":"machine_resources_unsupported"}', "application/json; charset=utf-8")
+            else:
+                payload = _MACHINE_RESOURCES.snapshot()
+                self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
+            return
         if FRESH_MODE and self._fresh_get(path):return
         if path in {"/api/mobile-mail","/api/mobile-portrait","/api/mobile-message","/api/mobile-mail-page","/api/mobile-cache-page"} and GLOBAL_MODE:
             self._send(501, b'{"status":"unavailable","error":"mobile_global_unsupported"}', "application/json; charset=utf-8")
@@ -18272,7 +18507,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 payload = {"name": "orrery-telemetry", "version": version, "api": API_GENERATION,
                            "session_action_revision": True, "resume_target_proof": True,
-                           "effort_change": True, "connection_efforts": True, **_roster_scope()}
+                           "effort_change": True, "connection_efforts": True,
+                           "machine_resources": machine_resources.SUPPORTED, **_roster_scope()}
             except sqlite3.Error:
                 self._send(503, b'{"error":"mail_instance_scope_unavailable"}', "application/json; charset=utf-8")
             else:
@@ -18506,6 +18742,33 @@ class Handler(BaseHTTPRequestHandler):
                 json.dumps(payload, ensure_ascii=False).encode(),
                 "application/json; charset=utf-8",
             )
+        elif path == "/api/mail/topic":
+            # Strict like the newer reads: known keys once each, plain decimal numbers. A mistyped key
+            # (before= for before_id) would otherwise page the newest messages forever.
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            numbers = {}
+            try:
+                if not set(query) <= _TOPIC_QUERY_KEYS or any(len(values) != 1 or values[0] == "" for values in query.values()):
+                    raise ValueError("QUERY_INVALID")
+                for key in ("limit", "before_id", "after_id"):
+                    if key in query:
+                        raw = query[key][0]
+                        if re.fullmatch(r"[0-9]{1,19}", raw) is None or int(raw) > _SQLITE_INT_MAX:
+                            raise ValueError("QUERY_INVALID")
+                        numbers[key] = int(raw)
+            except ValueError:
+                self._send(400, b'{"ok":false,"error":"QUERY_INVALID"}', "application/json; charset=utf-8")
+                return
+            try:  # in instance scope, the read's one connection checks the instance first
+                payload = topic_messages_payload((query.get("topic") or [""])[0], **numbers)
+            except sqlite3.Error:
+                self._send(503, b'{"error":"mail_instance_scope_unavailable"}', "application/json; charset=utf-8")
+                return
+            self._send(
+                200 if payload.get("ok") else 503 if payload.get("unavailable") else 400,
+                json.dumps(payload, ensure_ascii=False).encode(),
+                "application/json; charset=utf-8",
+            )
         elif path == "/api/messages-since":
             q = parse_qs(urlparse(self.path).query)
             try:
@@ -18611,6 +18874,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_post(self):
         path = urlparse(self.path).path
+        close_browser = path == machine_resources.CLOSE_PATH
+        if close_browser and (FRESH_MODE or GLOBAL_MODE or not machine_resources.SUPPORTED):
+            self._send(404, b'{"ok":false,"error":"machine_resources_unsupported"}', "application/json; charset=utf-8")
+            return
+        if close_browser and not _is_loopback_client(self.client_address[0]):
+            self.close_connection = True
+            self._send(403, b'{"ok":false,"error":"loopback_required"}', "application/json; charset=utf-8")
+            return
         if path == '/api/mobile-serve':
             self._phone_serve()
             return
@@ -18651,7 +18922,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/peer-style":
             self._handle_peer_style("POST")
             return
-        if not (path == "/api/browser-prefs" and not FRESH_MODE) and path not in (
+        if not close_browser and not (path == "/api/browser-prefs" and not FRESH_MODE) and path not in (
                         "/api/jump", "/api/kill", "/api/exit",
                         "/api/annotate", "/api/agent-role", "/api/spawn", "/api/reactivate",
                         "/api/jserr", "/api/wsl-anchor/lease", "/api/connection-efforts"):
@@ -18684,10 +18955,11 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
         try:
-            if FRESH_MODE or path == "/api/agent-role":
+            if FRESH_MODE or close_browser or path == "/api/agent-role":
                 lengths=self.headers.get_all('Content-Length',[])
                 if (len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdigit()
-                        or not 0<int(lengths[0])<=131072 or self.headers.get('Transfer-Encoding')):
+                        or not 0<int(lengths[0])<=(512 if close_browser else 131072)
+                        or self.headers.get('Transfer-Encoding')):
                     self.close_connection=True
                     self._send(400,b'{"ok":false,"error":"invalid_body_length"}','application/json; charset=utf-8')
                     return
@@ -18717,6 +18989,15 @@ class Handler(BaseHTTPRequestHandler):
                             "error": "JSON body must be an object"}).encode(),
                 "application/json; charset=utf-8",
             )
+            return
+        if close_browser:
+            browser_id = body.get("id")
+            if set(body) != {"id"} or not isinstance(browser_id, str) or not re.fullmatch(r"[a-f0-9]{64}", browser_id):
+                status, error = 400, "invalid_browser_id"
+            else:
+                status, error = _MACHINE_RESOURCES.close(browser_id)
+            result = {"ok": False, "error": error} if error else {"ok": True, "state": "signal_sent"}
+            self._send(status, json.dumps(result).encode(), "application/json; charset=utf-8")
             return
         if path == "/api/connection-efforts":
             try:
@@ -19024,7 +19305,7 @@ _WSL_ANCHOR: dict = {"controller": None}
 
 
 def _tmux_observed(args: list[str]) -> str | None:
-    """tmux output, "" when no server runs (nothing to see), None on failure.
+    """tmux output, "" for observed absence, None on failure.
 
     `_tmux` returns "" for both, and a failed observation must not read as
     "every agent has exited".
@@ -19036,6 +19317,9 @@ def _tmux_observed(args: list[str]) -> str | None:
     if out.returncode == 0:
         return out.stdout
     err = (out.stderr or "").strip().lower()
+    if args[0] == "show-environment":
+        # A missing session or server cannot confirm a session's lineage.
+        return "" if err == "unknown variable: parent_agent" else None
     # Only "there is no server" is a measurement of nothing running. A socket
     # that exists but cannot be opened (permission denied, ...) is not.
     if err == "no sessions" or err.startswith("no server running on ") or (
@@ -19043,6 +19327,118 @@ def _tmux_observed(args: list[str]) -> str | None:
     ):
         return ""
     return None
+
+
+@_with_registration_batch
+def _machine_agents(rows):
+    """Join this host's tmux processes to its project or instance roster."""
+    complete = True
+    has_sessions = False
+
+    def read(args):
+        nonlocal complete, has_sessions
+        if args[0] == "list-clients" or (args[0] == "list-panes" and not has_sessions):
+            return ""
+        output = _tmux_observed(args)
+        complete &= output is not None
+        if args[0] == "list-sessions":
+            has_sessions = bool(output)
+        return output or ""
+
+    sessions, consistent = _read_tmux_state(read, verify_generation=True)
+    index = _batched_registrations()
+    if not index or not complete or not consistent:
+        return {}, None
+
+    uid = os.getuid()
+    names, children = {}, defaultdict(list)
+    for row in rows.values():
+        if row.uid == uid:
+            names[row.pid] = os.path.basename(row.executable).lower()
+            children[row.parent].append(row.pid)
+    project = _project_key()
+    agents = {}
+    for (key, name), registration in index.by_project.items():
+        if key != project or not _valid(name):
+            continue
+        session = sessions.get(name, {})
+        program = registration["program"] or ""
+        kind = "claude" if program.startswith("claude") else "codex"
+        match = None
+        if program.startswith(("claude", "codex")):
+            def match(pid, _name, _program):
+                return agent_process.matches_harness(agent_process.argv(pid), kind)
+        pid = _agent_process_pid(session.get("pane_pid"), (names, children), program, match=match)
+        agents[name] = machine_resources.Agent(name, int(registration["id"]), pid,
+                                               rows[pid].started if pid else None)
+    return agents, sessions
+
+
+def _machine_owner_absent(name):
+    sessions = _tmux_observed(["list-sessions", "-F", "#{session_name}"])
+    return sessions is not None and name not in sessions.splitlines()
+
+
+def _machine_saturation_claim():
+    return Path(RUNTIME_DIR) / "machine-saturation-notified"
+
+
+def _clear_machine_saturation():
+    claim = _machine_saturation_claim()
+    for rejected in claim.parent.glob(f"{claim.name}-rejected-*"):
+        rejected.unlink(missing_ok=True)
+    claim.unlink(missing_ok=True)
+
+
+def _notify_machine_saturation(values, reasons, heavy, roster):
+    claim = _machine_saturation_claim()
+    if os.path.lexists(claim):
+        return
+    agents, sessions = roster
+    if not sessions:
+        return
+    live = {name for name, agent in agents.items() if agent.pid and sessions[name]["mail_disabled"] != "1"}
+    parents = {name: sessions[name]["parent_agent"] or _stall_parent(name, _provider_generation(sessions[name]))
+               for name in live}
+    supervisors = sorted({parent for parent in parents.values() if parents.get(parent) == ""})
+    retired = _retired_names(_project_key()) if supervisors else set()
+    for name in supervisors:
+        rejected = claim.with_name(f"{claim.name}-rejected-{name}")
+        if name in retired or rejected.exists():
+            continue
+        token = _runtime_agent_token(name)
+        if not token:
+            continue
+        # Claim before sending. A lost reply can follow a committed Mail write.
+        try:
+            fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return
+        os.close(fd)
+        if rejected.exists():
+            # Another notifier may have moved its claim just before our open.
+            claim.unlink()
+            continue
+        summary = ", ".join(reasons)
+        readings = json.dumps({key: values[key] for key in (
+            "load_per_core", "memory_available_bytes", "tmp_free_bytes")})
+        body = (f"Telemetry が機械の飽和を検知しました（{summary}）。\n\n"
+                f"観測値 `{readings}`\n\n停止を検討する process と持ち主\n\n{heavy}")
+        result = _mcp_call("send_message", dict(project_key=_project_key(), sender_name=name,
+            sender_token=token, to=[name], importance="high", subject="機械の負荷が高い状態が続いています",
+            body_md=body), timeout=3)
+        if result.get("rejected") is True:
+            claim.replace(rejected)
+            logging.warning("Machine saturation Mail was rejected for %s", name)
+            continue
+        if not result.get("ok"):
+            logging.warning("Machine saturation Mail failed or was unconfirmed")
+        return
+
+
+_MACHINE_RESOURCES = machine_resources.Monitor(
+    _machine_agents, _MODE_API["process_start"], _machine_owner_absent, _worktree_root,
+)
 
 
 def _wsl_agent_command_matches(pid: int, name: str, program: str) -> bool:
@@ -19302,12 +19698,17 @@ def main():
     # here, where starting a login shell is allowed (requests may not).
     threading.Thread(target=_bind_claude_child_cli_path, args=(HOOKS_DIR,), daemon=True).start()
     srv = DashboardHTTPServer((BIND_HOST, PORT), Handler)
+    machine_stop = threading.Event()
+    if machine_resources.SUPPORTED:
+        threading.Thread(target=_MACHINE_RESOURCES.run, name="machine-resources", daemon=True,
+                         args=(machine_stop, _notify_machine_saturation, _clear_machine_saturation)).start()
     print(f"agent-dashboard listening on http://{BIND_HOST}:{PORT}/")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        machine_stop.set()
         _stop_provider_stall_monitor()
         _stop_turn_stall_monitor()
 
