@@ -50,6 +50,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 import urllib.parse
+from html import escape as escape_html
 import urllib.request
 import uuid
 from collections import defaultdict, deque, OrderedDict
@@ -89,7 +90,7 @@ if __name__ == '__main__':
 try:
     from dashboard import decode_rate
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
-    from dashboard.display_cache import _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
+    from dashboard.display_cache import _DisplayBusy, _DisplayReuse as _BaseDisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
     from dashboard import context_observation, context_rotation_evidence
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
@@ -110,7 +111,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import hermes_history
     import spawn_failure
     import turn_outcome
-    from display_cache import _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
+    from display_cache import _DisplayBusy, _DisplayReuse as _BaseDisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from local_model_makers import LOCAL_MAKER_ASSETS
 
 try:
@@ -582,10 +583,21 @@ def _portrait_file(name: str, hi: bool) -> str:
     return _png_index(PORT_64).get(key, "")
 
 
+def portrait_initials(name: str) -> str:
+    """Use the first two word initials, or the first two characters of one word."""
+    name = name.strip()
+    words = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", name)
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", words)
+    parts = re.findall(r"[A-Za-z0-9]+", words)
+    if len(parts) >= 2:
+        return (parts[0][0] + parts[1][0]).upper()
+    return (name[:2] or "??").upper()
+
+
 def _portrait_fallback(name: str, hi: bool) -> bytes:
     """Return a dependency-free initials portrait for valid unknown names."""
     size = 256 if hi else 64
-    initials = (name[:2] or "??").upper()
+    initials = escape_html(portrait_initials(name))
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" '
         f'height="{size}" viewBox="0 0 64 64">'
@@ -1499,108 +1511,16 @@ def _batched_registrations() -> _RegistrationIndex | None:
     return index if index is not None and index.load() else None
 
 
-class _DisplayBusy(Exception):
-    """A cold display request waited too long for a shared answer."""
-
-
 class _RotationAnswerExpired(Exception):
     """A roster's opt-in evidence changed before delivery."""
 
 
-class _DisplayReuse:
-    """Keep the last successful display result while one refresh runs per query."""
+class _DisplayReuse(_BaseDisplayReuse):
+    """The shared display cache, waiting through this module's `wait`."""
 
-    WAIT_LIMIT = 30.0
-    STALE_LIMIT = 30.0
-    MAX_ENTRIES = 64
-
-    def __init__(self, seconds: float, clock=time.monotonic) -> None:
-        self._seconds, self._clock = seconds, clock
-        self._lock = threading.Lock()
-        self._generation = 0
-        self._entries = OrderedDict()
-        self._pending = {}
-
-    def invalidate(self):
-        with self._lock:
-            self._generation += 1
-            self._entries.clear()
-
-    def discard(self, key, answer):
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is not None and entry[1] is answer:
-                del self._entries[key]
-
-    def get(self, key, compute, *, deadline: float | None = None):
-        if deadline is None:
-            deadline = time.monotonic() + self.WAIT_LIMIT
-        while True:
-            with self._lock:
-                now = self._clock()
-                entry = self._entries.get(key)
-                if entry is not None:
-                    self._entries.move_to_end(key)
-                    finished, answer = entry
-                    if now - finished < self._seconds:
-                        return answer
-                    if now - finished >= self.STALE_LIMIT:
-                        entry = None
-                pending = self._pending.get(key)
-                leader = pending is None
-                if leader:
-                    pending = self._pending[key] = (self._generation, Future())
-                generation, future = pending
-
-            if entry is not None:
-                if leader:
-                    worker = threading.Thread(target=self._refresh, name="dashboard-display",
-                                              args=(key, compute, generation, future),
-                                              kwargs={"background": True}, daemon=True)
-                    try:
-                        worker.start()
-                    except RuntimeError as error:
-                        with self._lock:
-                            del self._pending[key]
-                            future.set_exception(error)
-                        logging.exception("Unable to start dashboard %s refresh", key[0])
-                return answer
-
-            if leader:
-                self._refresh(key, compute, generation, future)
-            if not wait((future,), timeout=max(0, deadline - time.monotonic())).done:
-                raise _DisplayBusy()
-            with self._lock:
-                if generation != self._generation:
-                    # A POST invalidated this result while it was being built.
-                    if time.monotonic() >= deadline:
-                        raise _DisplayBusy()
-                    continue
-            return future.result()
-
-    def _refresh(self, key, compute, generation, future, *, background=False):
-        try:
-            result = compute()
-        except BaseException as error:
-            with self._lock:
-                del self._pending[key]
-                future.set_exception(error)
-            if background:
-                logging.exception("Dashboard %s refresh failed", key[0])
-        else:
-            with self._lock:
-                if generation == self._generation:
-                    self._entries[key] = (self._clock(), result)
-                    self._entries.move_to_end(key)
-                    if len(self._entries) > self.MAX_ENTRIES:
-                        self._entries.popitem(last=False)
-                del self._pending[key]
-                future.set_result(result)
-
-    def capture(self, key, compute, *, deadline):
-        with self._lock:
-            generation = self._generation
-        return generation, self.get(key, compute, deadline=deadline)
+    @staticmethod
+    def _wait(futures, *, timeout):
+        return wait(futures, timeout=timeout)
 
 
 @dataclass
@@ -1986,31 +1906,40 @@ _CLAUDE_CANDIDATE_INVENTORIES = _VersionedDisplayCache(4)
 
 def invalidate_display_reuse() -> None:
     """Forget every reused display answer; call after any state change."""
-    global _GRAPH_CACHE
     _DISPLAY_SESSION_OBSERVATION.invalidate()
     _AGENTS_REUSE.invalidate()
     _AGENTS_ROTATION_REUSE.invalidate()
-    _card_local_tmux_value.cache_clear()
-    with _parent_env_lock:
-        _parent_env_memo.clear()
-    for module_name in ("graph_data", "dashboard.graph_data"):
-        module = sys.modules.get(module_name)
-        if module is not None and hasattr(module, "forget_parents"):
-            module.forget_parents()
+    try:
+        _card_local_tmux_value.cache_clear()
+        with _parent_env_lock:
+            _parent_env_memo.clear()
+        for module_name in ("graph_data", "dashboard.graph_data"):
+            module = sys.modules.get(module_name)
+            if module is not None and hasattr(module, "forget_parents"):
+                module.forget_parents()
+    finally:
+        # A failure while clearing a memo must not leave a stale graph or
+        # stopped-binding answer behind.
+        _invalidate_graph_reuse()
+        _STOPPED_BINDING_REUSE.invalidate()
+        _STOPPED_BINDINGS.invalidate()
+        _FINISHED_CARDS.invalidate()
+        _FINISHED_HARNESS_METADATA.invalidate()
+        _ROSTER_HISTORY_FILES.invalidate()
+        _FINISHED_CLAUDE_CWDS.invalidate()
+        _FINISHED_RESUME.invalidate()
+        _FINISHED_PERMISSION_CONTROLS.invalidate()
+        _LEGACY_CHILD_DISPLAY.invalidate()
+        _CLAUDE_SETTINGS_CACHE.invalidate()
+        _clear_claude_transcript_reuse()
+        claude_history.invalidate_roster_cache()
+
+
+def _invalidate_graph_reuse() -> None:
+    """Drop the raw graph holder and the HTTP graph answers."""
+    global _GRAPH_CACHE
     _GRAPH_CACHE = {}
     _GRAPH_REUSE.invalidate()
-    _STOPPED_BINDING_REUSE.invalidate()
-    _STOPPED_BINDINGS.invalidate()
-    _FINISHED_CARDS.invalidate()
-    _FINISHED_HARNESS_METADATA.invalidate()
-    _ROSTER_HISTORY_FILES.invalidate()
-    _FINISHED_CLAUDE_CWDS.invalidate()
-    _FINISHED_RESUME.invalidate()
-    _FINISHED_PERMISSION_CONTROLS.invalidate()
-    _LEGACY_CHILD_DISPLAY.invalidate()
-    _CLAUDE_SETTINGS_CACHE.invalidate()
-    _clear_claude_transcript_reuse()
-    claude_history.invalidate_roster_cache()
 
 
 def _with_registration_batch(function):
@@ -4915,7 +4844,9 @@ def _cached_raw_graph(graph_data, con=None, *, lineage_only: bool = False,
         return entry["data"]
     with _GRAPH_BUILD_LOCK:
         # A POST replaces the holder. An in-flight build can publish only
-        # to the holder it captured before opening the snapshot.
+        # to the holder it captured before opening the snapshot, but a waiter
+        # that queued before the POST must build against the current holder.
+        cache = _GRAPH_CACHE
         mark = graph_data.mail_mark(**read_args)
         entry = cache.get("entry")
         if reusable(entry, mark):
@@ -10143,11 +10074,26 @@ def edge_messages_payload(a: str, b: str, limit: int = 60) -> dict:
         with _db() as con:
             con.row_factory = sqlite3.Row
             cur = con.cursor()
+            # Keep instance identity and message/agent rows in one read snapshot.
+            cur.execute("BEGIN")
+            mail_instance_id = None
+            if cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mail_instances'"
+            ).fetchone():
+                instance = cur.execute(
+                    "SELECT instance_id FROM mail_instances WHERE id = 1"
+                ).fetchone()
+                if (instance is not None and isinstance(instance[0], str)
+                        and re.fullmatch(
+                            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                            instance[0], re.IGNORECASE)):
+                    mail_instance_id = instance[0]
             cur.execute(
                 """
                 SELECT m.id, m.created_ts, m.subject, m.body_md, m.importance,
                        m.thread_id, m.topic, m.ack_required,
                        sa.name AS sender, ra.name AS recipient,
+                       sa.id AS sender_agent_id, ra.id AS recipient_agent_id,
                        mr.kind, mr.read_ts, mr.ack_ts
                 FROM messages m
                 JOIN projects   p  ON p.id  = m.project_id
@@ -10178,7 +10124,7 @@ def edge_messages_payload(a: str, b: str, limit: int = 60) -> dict:
         if r["id"] in seen:
             continue
         seen.add(r["id"])
-        messages.append({
+        message = {
             "id": r["id"],
             "ts": r["created_ts"],
             "ts_unix": _iso_to_epoch(r["created_ts"]),
@@ -10193,7 +10139,14 @@ def edge_messages_payload(a: str, b: str, limit: int = 60) -> dict:
             "kind": r["kind"],
             "read_ts": r["read_ts"],
             "ack_ts": r["ack_ts"],
-        })
+        }
+        if (mail_instance_id is not None
+                and type(r["sender_agent_id"]) is int and r["sender_agent_id"] > 0
+                and type(r["recipient_agent_id"]) is int and r["recipient_agent_id"] > 0):
+            message.update(mail_instance_id=mail_instance_id,
+                           sender_agent_id=r["sender_agent_id"],
+                           recipient_agent_id=r["recipient_agent_id"])
+        messages.append(message)
     return {"ok": True, "a": a, "b": b, "count": len(messages),
             "messages": messages}
 
