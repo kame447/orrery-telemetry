@@ -24,6 +24,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  PIP_INDEX_URL: https://pypi.flatt.tech/simple/
+  UV_DEFAULT_INDEX: https://pypi.flatt.tech/simple/
   PANE_ELIGIBLE: >-
     ${{ github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
