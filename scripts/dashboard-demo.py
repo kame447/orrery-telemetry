@@ -623,6 +623,14 @@ def _create_database(root: Path, now: datetime) -> None:
 def _create_runtime(root: Path) -> None:
     runtime = root / "runtime"
     runtime.mkdir(parents=True, exist_ok=True)
+    # graph_data trusts a message-derived parent only when the child has a state file
+    # (upstream #792). The demo has no real launches, so it records empty private ones.
+    children = runtime / "child-agents"
+    children.mkdir(exist_ok=True)
+    for fixture in AGENTS:
+        state = children / f"{fixture['name']}.json"
+        state.write_text("{}\n", encoding="utf-8")
+        state.chmod(0o600)
     (runtime / "annotations.json").write_text(
         json.dumps({"agents": ANNOTATIONS}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -830,6 +838,13 @@ def _create_transcripts(root: Path, now: datetime) -> None:
     for private_dir in (index_dir, launch_dir):
         for record in private_dir.glob("*.json"):
             record.chmod(0o600)
+
+
+def _make_receipts_private(root: Path) -> None:
+    """The history binding reads Codex receipts only from owner-private files."""
+    for directory in ("session_index", "codex_launches"):
+        for path in (root / "runtime" / directory).glob("*.json"):
+            path.chmod(0o600)
 
 
 def _create_deliverables(root: Path) -> None:
@@ -1225,6 +1240,7 @@ def up(root: Path, port: int) -> dict[str, Any]:
         _create_database(root, now)
         _create_runtime(root)
         _create_transcripts(root, now)
+        _make_receipts_private(root)
         _create_deliverables(root)
         _create_command_shims(root, now)
         wrapper = _create_read_only_server(root)
