@@ -673,7 +673,7 @@ def inspect_sessions(settings: dict) -> tuple[list[dict], list[str], list[dict]]
         done = subprocess.run(
             [tmux, "list-panes", "-a", "-F",
              "#{session_name}\t#{pane_current_command}\t#{pane_current_path}"],
-            capture_output=True, text=True, timeout=5)
+            capture_output=True, text=True, timeout=5, env={**os.environ, "LC_ALL": "C.UTF-8"})
     except (OSError, subprocess.SubprocessError):
         done = None
     if done is None or done.returncode != 0:
