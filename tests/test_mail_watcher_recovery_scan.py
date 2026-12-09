@@ -859,8 +859,8 @@ SHAPE=legacy deliver_worker "$1/4.signal" ProbeAgent mtime-1 Sender "fixture" no
     legacy = (tmp_path / 'notice-legacy.txt').read_text()
     assert complete.startswith('ORRERY Mail notification: message #44060 from Sender [normal]: fixture. Body (complete; ')
     assert preview.startswith('ORRERY Mail notification: message #44061 from Sender [normal]: fixture. Body preview: ')
-    assert preview.endswith(' ... Call the ORRERY Mail fetch_inbox tool to read the rest.')
-    assert fetch.startswith('ORRERY Mail notification: message #44062 from Sender [normal]: fixture. Please call the ORRERY Mail fetch_inbox tool to read it.')
+    assert preview.endswith(' ... Call the ORRERY Mail fetch_inbox tool to read the rest (pass include_bodies=true).')
+    assert fetch.startswith('ORRERY Mail notification: message #44062 from Sender [normal]: fixture. Please call the ORRERY Mail fetch_inbox tool to read it (pass include_bodies=true).')
     assert legacy.startswith('ORRERY Mail notification: message from Sender [normal]: fixture. Body (complete; ')
 
 
@@ -899,6 +899,40 @@ def test_newer_notice_waits_only_for_current_paste_evidence(tmp_path, evidence):
     state.write_text(json.dumps({"ProbeAgent:747": expired}))
     assert allowed(later)
     state.write_text(json.dumps({"ProbeAgent:747": {**observed, evidence: None}}))
+    assert allowed(later)  # The owner saw the pane change.
+    state.write_text(json.dumps({"ProbeAgent:747": observed}))
+    owner.unlink()
+    assert allowed(later)  # The signal was consumed without a new observation.
+
+
+def test_newer_notice_waits_only_for_a_live_owned_draft(tmp_path):
+    scripts = _function(WATCHER.read_text(encoding="utf-8"), "state_should_attempt")
+    signals = tmp_path / "agents" / "ProbeAgent"
+    signals.mkdir(parents=True)
+    owner = signals / "747.signal"
+    later = signals / "748.signal"
+    owner.write_text("{}")
+    later.write_text("{}")
+    info = owner.stat()
+    identity = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
+    now = int(time.time())
+    observed = {
+        "agent": "ProbeAgent", "msg_key": "747", "last_result": "submit_failed",
+        "last_attempt_epoch": now - 40, "editor_handoff_epoch": now - 45,
+        "wait_reason": "enter_not_confirmed",
+        "owned_draft": {"pane_owner": "100:200", "signal": identity, "observation_ttl": 120},
+    }
+    state = tmp_path / "state.json"
+
+    def allowed(path):
+        script = scripts + 'STATE_FILE="$1"\nRETRY_COOLDOWN=30\nstate_should_attempt ProbeAgent "$2" "$3"\n'
+        return subprocess.run(["/bin/bash", "-c", script, "fixture", str(state), path.stem, str(path)],
+                              capture_output=True, text=True, timeout=5).returncode == 0
+
+    state.write_text(json.dumps({"ProbeAgent:747": observed}))
+    assert allowed(owner)  # Only the existing owner needs to reprobe this pane.
+    assert not allowed(later)
+    state.write_text(json.dumps({"ProbeAgent:747": {**observed, "owned_draft": None}}))
     assert allowed(later)  # The owner saw the pane change.
     state.write_text(json.dumps({"ProbeAgent:747": observed}))
     owner.unlink()

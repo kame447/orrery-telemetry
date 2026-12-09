@@ -1130,10 +1130,10 @@ def test_notification_formatter_preserves_legacy_line_markers_and_complete_bound
     assert formatter(message).endswith('Body (complete; no inbox fetch needed): ' + message['body_md'])
     message['body_md'] += 'x'
     preview = formatter(message)
-    hint = 'Call the ORRERY Mail fetch_inbox tool to read the rest.'
+    hint = 'Call the ORRERY Mail fetch_inbox tool to read the rest (pass include_bodies=true).'
     assert preview.endswith('Body preview: ' + 'x' * 2000 + ' ' + hint)
     message.pop('body_md')
-    assert formatter(message).endswith('Please call the ORRERY Mail fetch_inbox tool to read it.')
+    assert formatter(message).endswith('Please call the ORRERY Mail fetch_inbox tool to read it (pass include_bodies=true).')
 
 
 def test_app_respects_shared_execution_switches_before_cold_handoff(launch, monkeypatch):

@@ -126,10 +126,10 @@ def _label(value, limit=160):
 
 _MAIL_PREVIEW_PREFIX = re.compile(r'^\s*Body preview:\s*')
 _MAIL_PREVIEW_TRAILER = re.compile(
-    r'\s*(?:(?:\.{3}|…)\s*)?(?:Call the ORRERY Mail fetch_inbox tool to read the rest\.|Fetch inbox to read the rest\.)\s*\Z'
+    r'\s*(?:(?:\.{3}|…)\s*)?(?:Call the ORRERY Mail fetch_inbox tool to read the rest(?:\s*\(pass include_bodies=true[^)]*\))?\.|Fetch inbox to read the rest\.)\s*\Z'
 )
 _MAIL_FETCH_ONLY = re.compile(
-    r'^\s*(?:Please call the ORRERY Mail fetch_inbox tool to read it\.|Please call fetch_inbox to read it\.)\s*\Z'
+    r'^\s*(?:Please call the ORRERY Mail fetch_inbox tool to read it(?:\s*\(pass include_bodies=true[^)]*\))?\.|Please call fetch_inbox to read it\.)\s*\Z'
 )
 
 

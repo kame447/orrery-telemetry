@@ -78,6 +78,10 @@ def test_graph_refresh_without_new_message(tmp_path, monkeypatch, surface):
         edge = {"source": "Parent", "target": "QuietChild", "type": "spawn"}
         assert fetch("spawn_only") == [edge]
         assert fetch("topology_only") == [edge]
+        # Warm the detailed projection as well: a cold detailed request must
+        # rebuild rather than mistake compact endpoint pairs for counts.
+        assert server._raw_graph(compact=True)["spawn"] == [edge]
+        assert server._raw_graph()["spawn"] == [edge]
         mark = graph_data.mail_mark()
         wal = pathlib.Path(str(db) + "-wal")
         before = (wal.stat().st_size, wal.stat().st_mtime_ns)

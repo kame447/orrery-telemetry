@@ -304,3 +304,39 @@ def test_native_standalone_keeps_named_connection_identity(native_recorded, monk
     save(path, state)
     save(directory / "input.json", launch)
     assert _build(monkeypatch, database, {})["spawn"] == []
+
+
+def test_large_roster_probes_only_existing_lineage_files(recorded, monkeypatch):
+    _, path, state = recorded
+    save(path, state)
+    probes = []
+    original = graph_data._lineage_state
+
+    def tracked(directory, name):
+        probes.append(name)
+        return original(directory, name)
+
+    monkeypatch.setattr(graph_data, "_lineage_state", tracked)
+    registrations = [{"id": i + 10, "name": f"Missing{i}", "program": "codex"}
+                     for i in range(2000)]
+    registrations.append({"id": 2, "name": "QuietChild", "program": "codex-cli"})
+    assert graph_data._recorded_parents(registrations, PROJECT) == {"QuietChild": "Parent"}
+    assert probes == ["QuietChild"]
+    path.with_name(".QuietChild.registration-pending.json").write_text("{}")
+    probes.clear()
+    assert graph_data._recorded_parents(registrations, PROJECT) == {}
+    assert probes == ["QuietChild"]
+
+
+def test_lineage_candidate_listing_failure_preserves_direct_verification(recorded, monkeypatch):
+    _, path, state = recorded
+    save(path, state)
+    registrations = [{"id": i + 10, "name": f"Missing{i}", "program": "codex"}
+                     for i in range(24)]
+    registrations.append({"id": 2, "name": "QuietChild", "program": "codex-cli"})
+
+    def failed_listing(_):
+        raise PermissionError("fixture: listing unavailable")
+
+    monkeypatch.setattr(graph_data.os, "scandir", failed_listing)
+    assert graph_data._recorded_parents(registrations, PROJECT) == {"QuietChild": "Parent"}

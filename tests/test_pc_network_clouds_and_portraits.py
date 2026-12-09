@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from test_dashboard_help_map import _WebSocket
+from browser_startup import throwaway_chrome_argv
 
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD = ROOT / "dashboard"
@@ -206,14 +207,12 @@ def _chromium_page(url: str, width: int = 1280, height: int = 720):
         pytest.skip("Chromium is unavailable")
     cdp_port = _free_port()
     profile = tempfile.mkdtemp(prefix="orrery-pc-net-test-")
-    cmd = [
+    cmd = throwaway_chrome_argv(
         chrome,
+        profile,
         "--headless=new",
         "--remote-debugging-address=127.0.0.1",
         f"--remote-debugging-port={cdp_port}",
-        f"--user-data-dir={profile}",
-        "--use-mock-keychain",
-        "--password-store=basic",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",
@@ -223,7 +222,7 @@ def _chromium_page(url: str, width: int = 1280, height: int = 720):
         "--disable-extensions",
         "--disable-dev-shm-usage",
         "about:blank",
-    ]
+    )
     if os.geteuid() == 0:
         cmd.append("--no-sandbox")
     env = dict(os.environ)

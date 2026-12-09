@@ -11,20 +11,26 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A new push to a PR replaces that PR's previous run, running or queued.
-  # Other events keep the queue key: identical inputs coalesce and distinct
-  # revisions do not cancel each other. Preserve each weekly run.
+  # A new push to a PR replaces that PR's previous run, running or queued. A new
+  # push to a branch replaces that branch's older push run: the newer commit
+  # contains the older one, so its run covers it, and every run holds four macOS
+  # shards that are the scarce capacity. Other events (schedule, manual dispatch)
+  # keep the queue key: identical inputs coalesce and distinct revisions do not
+  # cancel each other. Preserve each weekly run.
   group: >-
     ${{ github.event_name == 'pull_request'
       && format('{0}-{1}-{2}-pull-request', github.workflow, github.event_name, github.event.pull_request.number)
+      || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
+      && format('{0}-push-{1}', github.workflow, github.ref)
       || format('{0}-ubuntu-latest-windows-latest-macos-latest-{1}-{2}-{3}-{4}-{5}-{6}',
         github.workflow, github.event_name, github.ref, github.sha,
         github.event.pull_request.base.sha || github.event.before || 'full-history',
         github.event.pull_request.head.sha || 'checkout',
         github.event_name == 'schedule' && github.run_id || 'same-request') }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')) }}
 env:
+  PIP_INDEX_URL: https://pypi.flatt.tech/simple/
+  UV_DEFAULT_INDEX: https://pypi.flatt.tech/simple/
   PANE_ELIGIBLE: >-
     ${{ github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' &&
         github.event.pull_request.head.repo.full_name == github.repository &&

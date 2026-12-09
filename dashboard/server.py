@@ -4790,7 +4790,7 @@ class _GraphMailScopeUnavailable(sqlite3.OperationalError):
     """No verified Mail snapshot is available for the instance graph."""
 
 
-def _raw_graph(*, lineage_only: bool = False) -> dict:
+def _raw_graph(*, lineage_only: bool = False, compact: bool = False) -> dict:
     """graph_data.build_graph() を遅延 import + 8 秒キャッシュ。
 
     build_graph の集計をポーリングのたびに繰り返さないようにする。ただし
@@ -4813,13 +4813,15 @@ def _raw_graph(*, lineage_only: bool = False) -> dict:
         except sqlite3.Error as exc:
             raise _GraphMailScopeUnavailable(str(exc)) from exc
         with con:
-            return _cached_raw_graph(graph_data, con, lineage_only=lineage_only,
+            return _cached_raw_graph(graph_data, con, lineage_only=lineage_only, compact=compact,
                                      connection_signature=signature, cache=cache)
-    return _cached_raw_graph(graph_data, lineage_only=lineage_only, cache=cache)
+    return _cached_raw_graph(graph_data, lineage_only=lineage_only, compact=compact, cache=cache)
 
 
-def _cached_raw_graph(graph_data, con=None, *, lineage_only: bool = False,
+def _cached_raw_graph(graph_data, con=None, *, lineage_only: bool = False, compact: bool = False,
                       connection_signature=None, cache=None) -> dict:
+    compact = compact and not lineage_only
+    detail = {"compact": True} if compact else {}
     cache = _GRAPH_CACHE if cache is None else cache
     read_args = {"connection": con} if con is not None else {}
     path = DB_PATH if con is not None else getattr(graph_data, "DB_PATH", DB_PATH)
@@ -4830,7 +4832,9 @@ def _cached_raw_graph(graph_data, con=None, *, lineage_only: bool = False,
         return entry is not None and entry["scope"] == scope and time.time() - entry["ts"] < 8
 
     def reusable(entry, mark):
+        # lineage < compact (endpoint pairs) < full: a richer entry serves a leaner request.
         return (recent(entry) and (lineage_only or not entry["lineage_only"])
+                and (lineage_only or compact or not entry["compact"])
                 and (mark is None or mark == entry["mail"]))
 
     def signature():
@@ -4861,11 +4865,11 @@ def _cached_raw_graph(graph_data, con=None, *, lineage_only: bool = False,
         elif (mark is not None and recent(entry) and entry["lineage_only"]
               and entry["mail"] == mark and entry["revision"] is not None
               and entry["revision"] == signature()):
-            data = graph_data.build_graph(lineage=entry["data"], **read_args)
+            data = graph_data.build_graph(lineage=entry["data"], **detail, **read_args)
             if signature() != entry["revision"]:
-                data = graph_data.build_graph(**read_args)
+                data = graph_data.build_graph(**detail, **read_args)
         else:
-            data = graph_data.build_graph(**read_args)
+            data = graph_data.build_graph(**detail, **read_args)
 
         # An unavailable full read must not erase a recent usable lineage.
         unavailable = data.get("error") or (mark is None and not data.get("nodes"))
@@ -4873,7 +4877,7 @@ def _cached_raw_graph(graph_data, con=None, *, lineage_only: bool = False,
             data["mail_instance_id"] = getattr(con, "mail_instance_id", None) or _INSTANCE_SCOPE.mail_instance_id
         if unavailable and recent(entry):
             return data
-        cache["entry"] = dict(ts=now, scope=scope, mail=mark, lineage_only=lineage_only,
+        cache["entry"] = dict(ts=now, scope=scope, mail=mark, lineage_only=lineage_only, compact=compact,
                               data=data, revision=revision if not unavailable else None)
         return data
 
@@ -5520,7 +5524,7 @@ def graph_spawn_payload(days: float, show_all: bool, *, include_communication: b
     The cockpit polls this every 6 s. It never needed the per-row resume
     capability, Mail fields or runtime reads of the full payload, which cost
     one or two SQLite connections per row (AUDIT 2026-10-01)."""
-    g = _raw_graph() if include_communication else _raw_graph(lineage_only=True)
+    g = _raw_graph(compact=True) if include_communication else _raw_graph(lineage_only=True)
     nodes = g.get("nodes", [])
     if show_all:
         keep = {n["name"] for n in nodes}
@@ -6906,7 +6910,8 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     if program.startswith("antigravity"):
         return _do_resume_gemini(session, open_terminal=open_terminal, replace_husk=replace_husk,
                                  expected_history_session_id=expected_history_session_id, permission_husk=permission_husk,
-                                 **({"confirmed_history": confirmed_history} if confirmed_resume is not None else {}))
+                                 **({"confirmed_history": confirmed_history, "confirmed_husk": confirmed_husk}
+                                    if confirmed_resume is not None else {}))
     if program == "codex-app" and session in _codex_app_runtimes():
         return _open_codex_app(session)
     if program.startswith("codex"):
@@ -8619,7 +8624,7 @@ def _await_gemini_permission_resume(session, registration, sid, identity, genera
 
 
 def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expected_history_session_id=None,
-                      permission_husk=None, confirmed_history=None):
+                      permission_husk=None, confirmed_history=None, confirmed_husk=None):
     module = _child_resume_module()
     runtime = Path(RUNTIME_DIR)
     started = mail_changed = was_retired = False
@@ -8702,8 +8707,8 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
         )
         verify_permission = expected_history_session_id is not None
         launch_options = {"include_identity": True} if verify_permission else {}
-        if permission_husk:
-            launch_options["expected_husk"] = permission_husk
+        if permission_husk or confirmed_husk:
+            launch_options["expected_husk"] = permission_husk or confirmed_husk
         launched = _launch_claude_resume_tmux(
             ["tmux", "new-session", "-A", "-s", session, "-c", str(cwd),
              *[value for key, item in environment.items() for value in ("-e", key + "=" + item)],
@@ -8735,7 +8740,8 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
                 result.setdefault("rollback_errors", []).append("Antigravity Mail retirement could not be restored")
         return result
     _invalidate_resume_capability_cache(session)
-    return {"ok": True, "action": "resumed", "resume_capability": "ready", "terminal": launched.get("adapter")}
+    return {"ok": True, "action": "resumed", "resume_capability": "ready", "terminal": launched.get("adapter"),
+            **({"warning": launched["warning"]} if launched.get("warning") else {})}
 
 
 def _resume_capability(

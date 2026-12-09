@@ -1654,3 +1654,41 @@ def test_permission_restart_uses_bound_conversation_and_projects_only_selected_t
         assert_card("off")
         assert not (cwd / ".agents").exists()
         assert not child_resume._tools_journal(state_path).exists()
+
+
+@pytest.mark.parametrize("outcome", ["same", "replaced", "retained"])
+def test_confirmed_antigravity_resume_preserves_terminal_proof(managed, monkeypatch, outcome):
+    runtime, cwd, state = managed
+    child_resume.mark_retired(runtime, NAME, retention_days=30)
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(server, "_agent_program", lambda _: "antigravity")
+    monkeypatch.setattr(server, "_gemini_resume_material",
+                        lambda _: (REGISTRATION, state, Path("/fixture/helper.py"), cwd, SID))
+    monkeypatch.setattr(server, "_mcp_call", lambda *_: {"ok": True, "data": {
+        "id": 52, "name": NAME, "program": "antigravity", "retired_at": "now"}})
+    retirement = []
+    monkeypatch.setattr(server, "_set_claude_mail_retired", lambda *a, **kw: retirement.append(kw["retired"]))
+    expected = "$13|100|500"
+    launches = []
+
+    def launch(argv, **kwargs):
+        launches.append(kwargs)
+        if outcome == "replaced" and kwargs.get("expected_husk") == expected:
+            return {"ok": False, "error": "The original terminal changed before resume"}
+        answer = {"ok": True, "adapter": "detached"}
+        if outcome == "retained":
+            answer["warning"] = "Original shell retained in fixture backup"
+        return answer
+
+    monkeypatch.setattr(server, "_launch_claude_resume_tmux", launch)
+    proof = {"program": "antigravity", "category": "finished", "history_session_id": SID,
+             "session_action_revision": "a" * 64}
+    result = server.do_resume(NAME, open_terminal=False, replace_husk=True,
+                              confirmed_resume=proof, confirmed_husk=expected)
+    assert len(launches) == 1
+    assert launches[0].get("expected_husk") == expected
+    assert launches[0]["replace_husk"] is True
+    assert result["ok"] is (outcome != "replaced"), result
+    assert retirement == ([False, True] if outcome == "replaced" else [False])
+    if outcome == "retained":
+        assert result["warning"] == "Original shell retained in fixture backup"

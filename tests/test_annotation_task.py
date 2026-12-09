@@ -128,7 +128,7 @@ def test_roster_annotation_does_not_replace_registered_task(annotations, monkeyp
     _build(monkeypatch, 'BuilderFixture', 'BuilderFixture', attached=False)
     registered, instructions = server.agentmail_state()
     registered['BuilderFixture']['task'] = 'Registered description'
-    monkeypatch.setattr(server, 'agentmail_state', lambda: (registered, instructions))
+    monkeypatch.setattr(server, 'agentmail_state', lambda **_: (registered, instructions))
     row = server.build_agents()[0]
     assert row['task'] == 'Registered description'
     assert row['annot']['task'] == 'User summary'
@@ -179,3 +179,8 @@ def test_graph_returns_task_override_alongside_registered_description(annotation
     row = server.graph_payload(1, True)['nodes'][0]
     assert row['task'] == 'Registered description'
     assert row['annot']['task'] == 'User summary'
+
+
+def test_legacy_full_update_still_clears_all_legacy_fields(annotations):
+    server._write_annotation('BuilderFixture', 'builder', '✳', 'fixtures')
+    assert server._write_annotation('BuilderFixture', '', '', '') == {'ok': True, 'removed': 'BuilderFixture'}

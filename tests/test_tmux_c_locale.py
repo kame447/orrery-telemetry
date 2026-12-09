@@ -88,3 +88,34 @@ def test_real_tmux_from_a_c_locale_caller(tmp_path, monkeypatch):
             assert "❯ ready" in screen
         finally:
             subprocess.run([*tmux, "kill-server"], capture_output=True, timeout=10)
+
+
+def test_fork_readers_keep_session_generations_and_scope_under_c_locale(tmp_path, monkeypatch):
+    from dashboard import graph_data
+    import shlex
+
+    binary = shutil.which("tmux")
+    if not binary:
+        pytest.skip("tmux is not installed")
+    monkeypatch.setenv("LC_ALL", "C")
+    for key in ("TMUX", "TMUX_PANE"):
+        monkeypatch.delenv(key, raising=False)
+    scope = str(tmp_path.resolve())
+    with tempfile.TemporaryDirectory(prefix="clc-", dir="/private/tmp" if Path("/private/tmp").is_dir() else None) as base:
+        path = Path(base).resolve() / "readers.sock"
+        tmux = [binary, "-S", str(path), "-f", "/dev/null"]
+        subprocess.run([*tmux, "new-session", "-d", "-s", "Child", "-c", scope, "sleep 60"], check=True, capture_output=True, timeout=10)
+        try:
+            subprocess.run([*tmux, "set-environment", "-t", "Child", "PARENT_AGENT", "Parent", ";", "set-environment", "-t", "Child", "AGENTSTACK_PROJECT_KEY", scope], check=True, capture_output=True, timeout=10)
+            wrapper = tmp_path / "tmux"
+            wrapper.write_text("#!/bin/sh\nexec " + shlex.join(tmux) + ' "$@"\n')
+            wrapper.chmod(0o700)
+            monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+            graph_data.forget_parents()
+            try:
+                assert graph_data._live_parents(scope) == {"Child": "Parent"}
+                assert graph_data._live_parents("/wrong-scope") == {}
+            finally:
+                graph_data.forget_parents()
+        finally:
+            subprocess.run([*tmux, "kill-server"], capture_output=True, timeout=10)
