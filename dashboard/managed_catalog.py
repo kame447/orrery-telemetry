@@ -337,6 +337,12 @@ def _go_catalog(provider, config, config_file, *, mode):
         if levels:
             row.update({'efforts': levels, 'default_effort': default_effort,
                         'effort_source': source})
+            if source == 'config':
+                row['effort_default'] = default_effort
+            for harness in harnesses:
+                if harness.get('efforts') is None:
+                    harness.update({'efforts': levels, 'default_effort': default_effort,
+                                    'effort_source': 'config'})
         models.append(row)
     return {**provider, 'models': models, 'model_error': None}
 
@@ -411,6 +417,12 @@ def discover_catalog(providers, config_file, *, mode):
                     if levels:
                         row.update({'efforts': levels, 'default_effort': default_effort,
                                     'effort_source': source})
+                        if source == 'config':
+                            row['effort_default'] = default_effort
+                        for harness in harnesses:
+                            if harness.get('efforts') is None:
+                                harness.update({'efforts': levels, 'default_effort': default_effort,
+                                                'effort_source': 'config'})
                     public['models'].append(row)
             public['model_error'] = None if public['models'] else 'model_discovery_failed'
         except (ValueError, OSError, ImportError, KeyError, TypeError, subprocess.SubprocessError) as error:

@@ -6001,6 +6001,7 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
     backup = f"{title}.husk-{generation}"
     channel = f"agentstack-resume-{generation}"
     old_id = new_id = None
+    old_panes = None
     old_renamed = False
     creation_attempted = False
     control_env = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
@@ -6020,6 +6021,10 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
                 raise RuntimeError("Existing Claude shell could not be identified")
             if expected_husk is not None and old_id != expected_husk.split("|", 1)[0]:
                 raise RuntimeError("The original terminal changed before resume")
+            if expected_husk is not None:
+                old_panes = tmux("list-panes", "-s", "-t", old_id, "-F", "#{pane_id}|#{pane_pid}")
+                if not re.fullmatch(r"%\d+\|[1-9]\d*", old_panes):
+                    raise RuntimeError("The original terminal pane could not be identified")
         staged = list(tmux_args)
         staged[staged.index("-s") + 1] = staging
         staged = ["-d" if arg == "-A" else arg for arg in staged]
@@ -6059,7 +6064,8 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
             if expected_husk is not None and (
                     _permission_stopped_terminal(title, tmux_state()) != expected_husk
                     or tmux("display-message", "-t", old_id, "-p",
-                            "#{session_id}|#{session_created}|#{pid}") != expected_husk):
+                            "#{session_id}|#{session_created}|#{pid}") != expected_husk
+                    or tmux("list-panes", "-s", "-t", old_id, "-F", "#{pane_id}|#{pane_pid}") != old_panes):
                 raise RuntimeError("The original terminal changed before resume")
             tmux("rename-session", "-t", old_id, backup)
             old_renamed = True
@@ -6094,10 +6100,9 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
     if include_identity:
         answer["tmux_identity"] = "|".join([new_id, *launch_fields])
     if old_id is not None:
-        try:
-            tmux("kill-session", "-t", old_id)
-        except Exception:
-            answer["warning"] = f"Original shell retained in {backup}"
+        # Session IDs survive respawn-pane; keep the old session until the
+        # authorized transport can dispose of the original pane atomically.
+        answer["warning"] = f"Original shell retained in {backup}"
     return answer
 
 
@@ -7098,8 +7103,9 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     # (#144). Only this session-scoped name is set: AGENTSTACK_CLAUDE_MODEL is
     # the default for agents this session later launches.
     resume_environment["CLAUDE_CHILD_MODEL"] = registration.get("model") or "claude-code"
-    if child_state is not None and agent_card.peer_parent_address(child_state.get("parent_agent")):
-        resume_environment["PARENT_AGENT"] = child_state["parent_agent"]
+    # The recorded parent (local name or name@peer) reaches the pane; a child
+    # with no parent, or a token-only Claude, gets an empty value.
+    resume_environment["PARENT_AGENT"] = (child_state or {}).get("parent_agent") or ""
     if child_state is not None and chrome_launch_id:
         resume_environment["AGENTSTACK_CLAUDE_LAUNCH_ID"] = chrome_launch_id
     if child_state is not None and (generation := module.tools_change_generation()):
@@ -9329,13 +9335,15 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
             "action": "resumed",
             "detail": detail,
             "terminal": launch.get("adapter"),
+            **({"warning": launch["warning"]} if launch.get("warning") else {}),
         }
         if permission_resume and _resume_opens_terminal(open_terminal):
             opened = _open_terminal_tmux(["tmux", "attach-session", "-t", tmux_identity.split("|", 1)[0]], title=session)
             if opened.get("ok"):
                 result["terminal"] = opened.get("adapter")
             else:
-                result["warning"] = "Codex resumed detached; the terminal window could not be opened"
+                result["warning"] = "; ".join(filter(None, (
+                    result.get("warning"), "Codex resumed detached; the terminal window could not be opened")))
         return result
     return {"ok": False, "error": f"codex resume 起動失敗: {launch.get('error')}"}
 
@@ -14339,10 +14347,13 @@ _SPAWN_REASON_PREFIX = "[spawn_child] reason: "
 _SPAWN_LOG_LOCK = threading.Lock()
 
 
-def _archive_spawn_log(log):
-    """Append one completed launch to the existing dashboard history."""
+def _archive_spawn_log(log, *, completed: bool):
+    """Retain private per-launch output until the launcher has been reaped."""
     path = Path(log.name)
     log.close()
+    if not completed:
+        logging.warning("Launcher completion or cleanup unconfirmed; retained output at %s", path)
+        return
     try:
         with _SPAWN_LOG_LOCK, path.open("rb") as source, (path.parent / "spawn.log").open("ab") as history:
             shutil.copyfileobj(source, history)
@@ -15541,6 +15552,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     token_created = False
     log_fh = None
     log_path = None
+    launcher_completed = False
 
     token_key = re.sub(r"[^A-Za-z0-9_.-]", "_", child_name)
     owner_credential = os.path.join(RUNTIME_DIR, f"agent_token_{token_key}")
@@ -15819,9 +15831,11 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
 
         def stop_launcher(*, process_group: bool) -> bool:
             """TERM the launcher; True when it exited within its grace."""
+            nonlocal launcher_completed
             try:
                 signal_launcher(signal.SIGTERM, process_group=process_group)
                 proc.wait(timeout=grace)
+                launcher_completed = True
                 return True
             except Exception:  # noqa: BLE001
                 pass
@@ -15831,6 +15845,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 pass
             try:
                 proc.wait(timeout=_SPAWN_KILL_REAP_SECONDS)
+                # Forced cleanup may leave descendant writers; retain the evidence.
             except Exception:  # noqa: BLE001
                 pass
             return False
@@ -15842,10 +15857,12 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 _spawn_launch_record(child_name, {**pending, "phase": value})
 
         def settle() -> dict:
+            nonlocal launcher_completed
             if hasattr(proc, "wait"):
                 try:
                     returncode = (_wait_spawn_with_checkout(proc, phase_file, set_phase) if phase_file
                                   else proc.wait(timeout=_SPAWN_READINESS_TIMEOUT_SECONDS))
+                    launcher_completed = True
                 except subprocess.TimeoutExpired:
                     process_group = spec.signal_process_group or phase == "checkout"
                     stopped = stop_launcher(process_group=process_group)
@@ -15935,7 +15952,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                     kill_spawn_session()
                     verdict = failed_spawn_result(f"spawn launch failed: {e}")
                 finally:
-                    _archive_spawn_log(owned_log)
+                    _archive_spawn_log(owned_log, completed=launcher_completed)
                     discard_handoff()
                 _spawn_launch_record(child_name, verdict)
 
@@ -15950,7 +15967,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         return failed_spawn_result(f"spawn launch failed: {e}")
     finally:
         if log_fh is not None:
-            _archive_spawn_log(log_fh)
+            _archive_spawn_log(log_fh, completed=launcher_completed)
 
     return result
 
