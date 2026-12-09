@@ -20,6 +20,7 @@
 | [ローカル HTTP の信頼境界](local-http-security.md) | loopback 待ち受け・認証・アクセス境界のセキュリティ契約 |
 | [tmux consumer の共有境界](runtime-tmux.md) | `tmux` セッションと観測コンシューマー間の共有仕様 |
 | [決定的 daemon の正規 binding と通知](daemon-agents.md) | 常駐デーモンの正規登録バインディングと通知契約 |
+| [project idle watch](idle-watch.md) | 全エージェント非稼働を検知して稼働中の親へ Mail で知らせる opt-in 機能の設計・設定・制限 |
 | [Native catalog and effort capabilities](managed-catalog.md) | Native モデルカタログ・Effort 能力（[OpenCode Go の接続と利用枠](managed-catalog.md#現在の組合せ)） |
 | [Native context and helper models](native-capabilities.md) | Native コンテキスト管理とヘルパーモデルの仕様 |
 | [Embedded interaction notifications](embedded-tour-events.md) | 初回ガイド（Your first flight）の組み込み操作イベント通知契約 |
