@@ -3042,11 +3042,13 @@ install_payload() {
     plan "copy internal credential reader -> $HOOKS_DIR/llm_secret_reader.py"
     plan "copy native catalog helpers -> $HOOKS_DIR"
     plan "copy cutover settings reader -> $HOOKS_DIR/installed-env.py"
+    plan "copy Mail notification key helper -> $HOOKS_DIR/notification_key.py"
     if [[ "$DRY_RUN" != true ]]; then
       mkdir -p "$HOOKS_DIR"
       cp "$REPO_ROOT/hooks/llm_secret_reader.py" "$HOOKS_DIR/llm_secret_reader.py"
       cp "$REPO_ROOT/hooks/native_connections.py" "$HOOKS_DIR/native_connections.py"
       cp "$REPO_ROOT/hooks/native_server_models.py" "$HOOKS_DIR/native_server_models.py"
+      cp "$REPO_ROOT/hooks/notification_key.py" "$HOOKS_DIR/notification_key.py"
       cp "$REPO_ROOT/hooks/installed-env.py" "$HOOKS_DIR/installed-env.py"
     fi
   fi

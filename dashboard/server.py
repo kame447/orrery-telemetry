@@ -11301,19 +11301,20 @@ def _scan_stuck_mail_drafts():
         if (not _valid(signal.agent) or not session
                 or session.get("mail_disabled") == "1"):
             continue
-        recipients.setdefault(signal.agent, []).append((signal, entry))
+        recipients.setdefault(signal.agent, []).append((key, signal, entry))
     for agent, items in recipients.items():
-        episode = min(entry["editor_blocked_since_epoch"] for _, entry in items)
-        # One notice per recipient for the whole unresolved episode, even when
-        # several of its notifications failed independently.
-        if not mail_signals.update_stalled_alert(NOTIFY_STATE_FILE, agent, episode, now):
-            continue
+        episode = min(entry["editor_blocked_since_epoch"] for _, _, entry in items)
         order = {'draft': 0, 'fit': 1, 'unconfirmed': 2}
-        ranked = sorted(items, key=lambda item: order[mail_signals.stalled_kind(item[1])])
-        signal, entry = ranked[0]
+        ranked = sorted(items, key=lambda item: order[mail_signals.stalled_kind(item[2])])
+        key, signal, entry = ranked[0]
+        # Claim one episode only after revalidating the exact notification.
+        if not mail_signals.update_stalled_alert(
+                NOTIFY_STATE_FILE, agent, episode, now, key=key, signal=signal,
+                selected_since=entry["editor_blocked_since_epoch"], read_receipt=_mail_read):
+            continue
         kind = mail_signals.stalled_kind(entry)
         reason = entry.get("wait_reason") or "unknown"
-        attempts = max(int(item.get("wait_count") or 0) for _, item in items)
+        attempts = max(int(item.get("wait_count") or 0) for _, _, item in items)
         if kind == 'draft':
             subject = f"{agent} の端末入力欄に未送信の Mail 通知が残っています"
             body = ("Mail の通知が端末入力欄に残ったままで、送信を確認できません。"

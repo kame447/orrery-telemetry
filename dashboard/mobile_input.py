@@ -409,7 +409,7 @@ class InputClient:
         if operation=='keys':
             if set(value)!={'contract','epoch','target','state','key'}:raise InputUnavailable('input_response_invalid')
             value['target']=_public_target(value['target'],fresh=fresh)
-            if (value['state'] not in {'accepted','refused','unknown'} or value['key']!=payload['key']
+            if (not isinstance(value['state'],str) or value['state'] not in {'accepted','refused','unknown'} or value['key']!=payload['key']
                     or value['target']['choice']!=payload['choice']
                     or value['target']['revision']!=payload['revision']):
                 raise InputUnavailable('input_response_invalid')
