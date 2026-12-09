@@ -36,6 +36,7 @@
 
 - [ORRERY Mail claim and enrollment design](agentstack-mail-claim-enrollment-design.en.md)
 - [ORRERY Mail performance gate design](agentstack-mail-performance-gate.en.md)
+- [Experimental persistent graph aggregation (disabled by default)](experimental-graph-aggregate.md)
 - [Replacing the ORRERY Mail build: design note](agentstack-mail-update-design.en.md)
 - [Codex plugin 導入処理の再利用 (Japanese)](codex-plugin-lifecycle.md)
 - [Design language](design.en.md)

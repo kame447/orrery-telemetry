@@ -40,7 +40,7 @@ def mail(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_GRAPH_CACHE", {"ts": 0, "data": None, "mail": None})
     builds = []
 
-    def build(*, lineage_only=False):
+    def build(*, lineage_only=False, **_):
         builds.append(time.time())
         return {"nodes": [], "edges": [], "spawn": [], "n": len(builds),
                 "lineage_only": lineage_only}
@@ -262,8 +262,8 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
     builds, _ = mail
     lineage = [{"source": "Parent", "target": "Child", "type": "spawn"}]
 
-    def build(*, lineage_only=False):
-        builds.append(lineage_only)
+    def build(*, compact=False, lineage_only=False):
+        builds.append((compact, lineage_only))
         return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
                 "edges": [], "spawn": list(lineage)}
 
@@ -281,12 +281,12 @@ def test_display_invalidation_reaches_both_http_graph_projections(mail, monkeypa
 
         assert fetch("spawn_only") == lineage
         assert fetch("topology_only") == lineage
-        assert builds == [True, False]
+        assert builds == [(False, True), (True, False)]
         lineage.clear()
         server.invalidate_display_reuse()
         assert fetch("topology_only") == []
         assert fetch("spawn_only") == []
-        assert builds == [True, False, False]
+        assert builds == [(False, True), (True, False), (True, False)]
     finally:
         http.shutdown()
         http.server_close()
@@ -303,7 +303,7 @@ def test_inflight_http_projection_is_not_reused_after_invalidation(mail, monkeyp
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
     answers = []
 
-    def build(*, lineage_only=False):
+    def build(**_):
         builds.append(1)
         first = len(builds) == 1
         if first:
@@ -445,7 +445,7 @@ def test_demo_wal_change_invalidates_real_http_graph_reuse(mail, monkeypatch, tm
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
     lineage = [edge]
 
-    def build(*, lineage_only=False):
+    def build(**_):
         builds.append(1)
         return {"nodes": [{"name": "Parent"}, {"name": "Child"}],
                 "edges": [], "spawn": list(lineage)}
@@ -490,7 +490,7 @@ def test_background_http_refresh_cannot_republish_invalidated_lineage(mail, monk
     started, release = threading.Event(), threading.Event()
     edge = {"source": "Parent", "target": "Child", "type": "spawn"}
 
-    def build(*, lineage_only=False):
+    def build(**_):
         builds.append(1)
         n = len(builds)
         if n == 2:
@@ -529,3 +529,31 @@ def test_background_http_refresh_cannot_republish_invalidated_lineage(mail, monk
         http.shutdown()
         http.server_close()
         worker.join(5)
+
+
+def test_compact_cache_cannot_supply_full_graph_but_full_can_supply_compact(mail, monkeypatch):
+    calls = []
+    def build(*, compact=False):
+        calls.append(compact)
+        return {"nodes": [], "edges": [], "spawn": [], "compact": compact}
+    monkeypatch.setattr(graph_data, "build_graph", build)
+    assert server._raw_graph(compact=True)["compact"]
+    assert server._raw_graph(compact=True)["compact"]
+    assert not server._raw_graph()["compact"]
+    assert not server._raw_graph(compact=True)["compact"]
+    assert calls == [True, False]
+
+
+def test_lineage_cache_upgrades_without_discarding_detailed_results(mail, monkeypatch):
+    calls = []
+    def build(*, compact=False, lineage_only=False):
+        calls.append((compact, lineage_only))
+        return {"nodes": [], "edges": [], "spawn": [], "projection": (compact, lineage_only)}
+    monkeypatch.setattr(graph_data, "build_graph", build)
+    assert server._raw_graph(lineage_only=True)["projection"] == (False, True)
+    assert server._raw_graph(lineage_only=True)["projection"] == (False, True)
+    assert server._raw_graph(compact=True)["projection"] == (True, False)
+    assert server._raw_graph(lineage_only=True)["projection"] == (True, False)
+    assert server._raw_graph()["projection"] == (False, False)
+    assert server._raw_graph(lineage_only=True)["projection"] == (False, False)
+    assert calls == [(False, True), (True, False), (False, False)]

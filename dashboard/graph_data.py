@@ -367,10 +367,26 @@ def _recorded_parents(registrations: list[dict], project_key: str) -> dict[str, 
     """Recover explicit launch lineage after resume loses its tmux environment."""
     directory = Path(_env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")) / "child-agents"
     parents = {}
+    # Most historical registrations have no retained launch file. One
+    # directory listing can eliminate thousands of failed per-name probes.
+    # This is only a candidate filter: owner, pending-state, symlink and
+    # exact registration identity checks remain unchanged. Failed listing
+    # falls back to direct lookup, including searchable but non-listable
+    # directories. Case-fold only filenames, for case-insensitive volumes.
+    candidates = None
+    if len(registrations) >= 24 and not directory.is_symlink():
+        try:
+            with os.scandir(directory) as entries:
+                candidates = {entry.name.casefold() for entry in entries
+                              if entry.name.casefold().endswith(".json")}
+        except OSError:
+            pass
     for registration in registrations:
         name = registration["name"]
         provider = _LINEAGE_PROVIDERS.get(registration["program"])
         if not isinstance(name, str) or not _LINEAGE_CHILD_NAME.fullmatch(name) or not provider:
+            continue
+        if candidates is not None and (name + ".json").casefold() not in candidates:
             continue
         state = _lineage_state(directory, name)
         if (type(state.get("schema_version")) is not int or state["schema_version"] != 1
@@ -451,23 +467,19 @@ def _to_epoch(
         return None
 
 
+try:
+    from . import graph_aggregate
+except ImportError:
+    import graph_aggregate
+
+
 def _sql_epoch(column: str) -> str:
     """SQLite expression matching :func:`_to_epoch` for DB-owned values."""
-    return f"""CASE typeof({column})
-        WHEN 'integer' THEN CAST({column} / 1000000 AS INTEGER)
-        WHEN 'real' THEN CAST({column} / 1000000.0 AS INTEGER)
-        WHEN 'text' THEN CAST(strftime('%s', {column}) AS INTEGER)
-    END"""
+    return graph_aggregate.epoch(column)
 
 
 def _sql_invalid(column: str) -> str:
-    normalized = _sql_epoch(column)
-    return f"""CASE
-        WHEN {column} IS NULL THEN 0
-        WHEN typeof({column}) = 'text' AND trim({column}) = '' THEN 0
-        WHEN ({normalized}) IS NULL THEN 1
-        ELSE 0
-    END"""
+    return graph_aggregate.invalid(column)
 
 
 def _has_column(con: sqlite3.Connection, table: str, column: str) -> bool:
@@ -760,8 +772,10 @@ def mail_mark(*, connection: sqlite3.Connection | None = None):
             con.close()
 
 
-def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: bool = False) -> dict:
-    """Build Mail graph data, skipping communication details for lineage reads."""
+def build_graph(*, connection: sqlite3.Connection | None = None, compact: bool = False,
+                lineage_only: bool = False) -> dict:
+    """Build detailed, topology-only, or lineage-only graph data."""
+    compact = compact or lineage_only
     diagnostics = _TimestampDiagnostics()
     owned = connection is None
     con = connection
@@ -773,7 +787,13 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
             }
         con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
+    summary_snapshot = False
     try:
+        # Summary, activity, endpoints and lineage share a SQLite snapshot.
+        indexed = graph_aggregate.has_index(con)
+        if indexed and not con.in_transaction:
+            con.execute("BEGIN")
+            summary_snapshot = True
         cur = con.cursor()
         # 設定された project human_key から project id を解決する。
         try:
@@ -794,21 +814,27 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         # INTEGER microseconds と legacy ISO TEXT を同じ epoch seconds にしてから
         # MAX/filter する。raw MAX は mixed DB で TEXT を必ず勝たせてしまう。
         act_map: dict[str, int] = {}
-        created_epoch = _sql_epoch("created_ts")
-        created_invalid = _sql_invalid("created_ts")
-        latest_select = "NULL" if lineage_only else f"MAX({created_epoch})"
-        cur.execute(
-            f"""SELECT {latest_select} AS mx,
-                       SUM({created_invalid}) AS invalid_cnt
-                FROM messages WHERE project_id = ?""",
-            (PROJECT_ID,),
-        )
-        mx_row = cur.fetchone()
-        latest = mx_row["mx"] if mx_row and mx_row["mx"] is not None else None
-        diagnostics.invalid(
-            "messages.created_ts",
-            int(mx_row["invalid_cnt"] or 0) if mx_row else 0,
-        )
+        summary = (graph_aggregate.read_projection(con, PROJECT_ID, compact=compact,
+                                                    lineage_only=lineage_only)
+                   if indexed else None)
+        if summary is not None:
+            latest, invalid_count, _ = summary
+        else:
+            if summary_snapshot:
+                con.rollback()
+                summary_snapshot = False
+            created_epoch = _sql_epoch("created_ts")
+            created_invalid = _sql_invalid("created_ts")
+            latest_expr = "NULL" if compact else f"MAX({created_epoch})"
+            cur.execute(
+                f"""SELECT {latest_expr} AS mx, SUM({created_invalid}) AS invalid_cnt
+                    FROM messages WHERE project_id = ?""",
+                (PROJECT_ID,),
+            )
+            mx_row = cur.fetchone()
+            latest = mx_row["mx"] if mx_row else None
+            invalid_count = int(mx_row["invalid_cnt"] or 0) if mx_row else 0
+        diagnostics.invalid("messages.created_ts", invalid_count)
         if latest is not None:
             cutoff = latest - ACT_WINDOW_SEC
             message_epoch = _sql_epoch("m.created_ts")
@@ -843,7 +869,7 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
             "retired_at" if _has_column(con, "agents", "retired_at")
             else "NULL AS retired_at"
         )
-        details = "NULL AS model, NULL AS task_description" if lineage_only else "model, task_description"
+        details = "NULL AS model, NULL AS task_description" if compact else "model, task_description"
         cur.execute(
             f"""
             SELECT id, name, program, {details},
@@ -883,8 +909,28 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow
         # four-table name join on every message/recipient row.
-        edges = []
-        if not lineage_only:
+        if summary is not None:
+            edges = summary[2]
+        elif lineage_only:
+            edges = []
+        elif compact:
+            # The UI's topology projection consumes only endpoint pairs. Do not
+            # compute activity counts, per-kind counts or last message times.
+            cur.execute(
+                """WITH endpoint_pairs AS (
+                       SELECT DISTINCT m.sender_id AS s, mr.agent_id AS r
+                       FROM messages m
+                       JOIN message_recipients mr ON mr.message_id = m.id
+                       WHERE m.project_id = ?
+                   )
+                   SELECT DISTINCT sa.name AS source, ra.name AS target
+                   FROM endpoint_pairs p
+                   JOIN agents sa ON sa.id = p.s AND sa.project_id = ?
+                   JOIN agents ra ON ra.id = p.r AND ra.project_id = ?""",
+                (PROJECT_ID, PROJECT_ID, PROJECT_ID),
+            )
+            edges = [dict(r) for r in cur]
+        else:
             edge_epoch = _sql_epoch("m.created_ts")
             edge_invalid = _sql_invalid("m.created_ts")
             cur.execute(
@@ -930,27 +976,6 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         message_epoch = _sql_epoch("m.created_ts")
         child_epoch = _sql_epoch("ra.inception_ts")
         parent_epoch = _sql_epoch("sa.inception_ts")
-        cur.execute(
-            f"""
-            WITH inbound AS (
-            SELECT ra.name AS child, sa.name AS parent,
-                   {message_epoch} AS ts, m.importance AS imp,
-                   {child_epoch} AS c_inc, {parent_epoch} AS p_inc,
-                   m.id AS message_id
-            FROM messages m
-            JOIN message_recipients mr ON mr.message_id = m.id
-            JOIN agents ra ON ra.id = mr.agent_id
-            JOIN agents sa ON sa.id = m.sender_id
-            WHERE m.project_id = ?
-              AND sa.id <> mr.agent_id
-            )
-            SELECT child, parent, ts, imp, c_inc, p_inc
-            FROM inbound
-            WHERE ts IS NOT NULL
-            ORDER BY ts ASC, message_id ASC
-            """,
-            (PROJECT_ID,),
-        )
         spawn = []
         seen = set()
         project_key = con.execute(
@@ -969,20 +994,59 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                 spawn.append(
                     {"source": parent, "target": child, "type": "spawn"}
                 )
-        for r in cur:
-            child = r["child"]
-            if child in seen:
-                continue            # ASC なので最初=最古 inbound
-            seen.add(child)
-            if (
-                (r["imp"] or "").lower() in ("high", "urgent")
-                and r["p_inc"] and r["c_inc"]
-                and r["p_inc"] < r["c_inc"]
-            ):
-                spawn.append(
-                    {"source": r["parent"], "target": child,
-                     "type": "spawn"}
+        # Explicit launch records also represent confirmed standalone agents.
+        # Only unresolved names need mail inference; never inspect an already
+        # resolved child's history. The bounded parameter count supports older
+        # SQLite builds. A large roster falls back to streaming, not N+1.
+        remaining = node_names - seen
+        if remaining:
+            candidate_params = (
+                tuple(sorted(remaining))
+                if len(remaining) <= 900 and all(isinstance(name, str) for name in remaining)
+                else ()
+            )
+            candidate_filter = (
+                "AND ra.name IN (" + ",".join("?" for _ in candidate_params) + ")"
+                if candidate_params else ""
+            )
+            cur.execute(
+                f"""
+                WITH inbound AS (
+                SELECT ra.name AS child, sa.name AS parent,
+                       {message_epoch} AS ts, m.importance AS imp,
+                       {child_epoch} AS c_inc, {parent_epoch} AS p_inc,
+                       m.id AS message_id
+                FROM messages m
+                JOIN message_recipients mr ON mr.message_id = m.id
+                JOIN agents ra ON ra.id = mr.agent_id
+                JOIN agents sa ON sa.id = m.sender_id
+                WHERE m.project_id = ?
+                  AND sa.id <> mr.agent_id
+                  {candidate_filter}
                 )
+                SELECT child, parent, ts, imp, c_inc, p_inc
+                FROM inbound
+                WHERE ts IS NOT NULL
+                ORDER BY ts ASC, message_id ASC
+                """,
+                (PROJECT_ID, *candidate_params),
+            )
+            for r in cur:
+                child = r["child"]
+                if child not in remaining:
+                    continue
+                remaining.remove(child)  # First valid-time inbound, even if it is not a delegation.
+                if (
+                    (r["imp"] or "").lower() in ("high", "urgent")
+                    and r["p_inc"] and r["c_inc"]
+                    and r["p_inc"] < r["c_inc"]
+                ):
+                    spawn.append(
+                        {"source": r["parent"], "target": child,
+                         "type": "spawn"}
+                    )
+                if not remaining:
+                    break
 
         diagnostic_payload = diagnostics.payload()
         return {
@@ -994,6 +1058,8 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         }
 
     finally:
+        if summary_snapshot and con.in_transaction:
+            con.rollback()
         if owned:
             con.close()
 

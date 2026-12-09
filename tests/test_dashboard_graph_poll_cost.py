@@ -159,7 +159,7 @@ def topology_edges(roster, monkeypatch):
         {'source': names[-2], 'target': names[-1], 'count': 7, 'kind': 'to'},
         {'source': 'Absent', 'target': names[0], 'count': 1},
     ]
-    def raw(*, lineage_only=False):
+    def raw(*, lineage_only=False, **_):
         return {**graph, 'edges': []} if lineage_only else graph
 
     monkeypatch.setattr(server, '_raw_graph', raw)

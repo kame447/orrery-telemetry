@@ -36,6 +36,7 @@
 
 - [ORRERY Mail claim and enrollment design](agentstack-mail-claim-enrollment-design.md)
 - [ORRERY Mail performance gate design](agentstack-mail-performance-gate.md)
+- [実験的な永続グラフ集計（英語・既定無効）](experimental-graph-aggregate.md)
 - [ORRERY Mail の build 差し替え: 設計メモ](agentstack-mail-update-design.md)
 - [Codex plugin 導入処理の再利用](codex-plugin-lifecycle.md)
 - [デザイン言語](design.md)
