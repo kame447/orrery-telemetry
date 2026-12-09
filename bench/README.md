@@ -189,3 +189,216 @@ Not wired in. Tier 1 needs the package venv, and a hosted runner's timing noise
 would only support the hard gate, not the watch band that carries the actual
 signal. The intended shape when it is added: `--iterations 20 --no-append` on
 the hard gate only, treating watch-band warnings as informational.
+
+## Agent run telemetry — `agent_runs.py`
+
+A measurement instrument for A/B runs of coding agents (Claude Code, Codex CLI,
+agy). It does not run anything: it reads a **run manifest**, binds each run to
+its transcript, and reduces the transcript to counts, timings, token numbers and
+tool *names*. Message text, tool arguments and file contents are never read into
+the output. Stdlib only, no network; the only file it writes is `--out`.
+
+```bash
+python bench/agent_runs.py manifest.json                 # compact table
+python bench/agent_runs.py manifest.json --json --out result.json
+python bench/agent_runs.py manifest.json --execution-mode seq_AB
+```
+
+### Manifest (`schema_version: 1`)
+
+```json
+{"schema_version": 1, "runs": [{
+  "run_id": "r01", "task_id": "t1", "condition": "A", "execution_mode": "seq_AB",
+  "order": 1, "pair_id": "p1", "concurrent": false,
+  "model": "claude-sonnet-5-5", "harness": "claude-code", "effort": "high",
+  "agent_name": "SomeChild", "session_id": "<uuid>",
+  "transcript_path": "/abs/path/<uuid>.jsonl", "workdir": "/abs/work",
+  "spawn_requested_at": "2026-12-07T15:00:00+09:00",
+  "ready_at": "...", "report_sent_at": "...",
+  "mail_wait": [{"start": "...", "end": "..."}],
+  "outcome": {"tests_passed": 5, "tests_total": 5, "missing_changes": 0,
+              "extra_changes": 0, "oracle_version": "o1"}}]}
+```
+
+Required: `run_id` (unique), `task_id`, `condition`, `harness`
+(`claude-code|codex|agy`), `model`, `session_id`, `transcript_path` (absolute).
+`condition`, `execution_mode` (e.g. `seq_AB|seq_BA|parallel`) and the rest are
+opaque strings passed through. Timestamps must be ISO-8601 **with an offset**.
+`outcome` comes from an external oracle; a run is `success` only when
+`tests_total > 0`, all tests passed, and `missing_changes`/`extra_changes` are 0.
+A malformed manifest exits 2; a malformed *run* is reported with `errors` and all
+metrics `invalid`.
+
+### Binding — never by cwd or content
+
+| Harness | A transcript is accepted only if |
+|---|---|
+| claude-code | filename is `<session_id>.jsonl`, and the first top-level user/assistant record has `sessionId == session_id` (records of another `sessionId` are ignored; none matching → refused) |
+| codex | line 1 is `session_meta` with `payload.id == session_id` |
+| agy | the manifest names **one file** (prefer `transcript_full.jsonl`; never a glob or directory). Path is `<home>/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript[_full].jsonl`, no symlink (`--home` overrides `$HOME`) |
+
+Files are opened `O_NOFOLLOW`, must be regular files, and are read in one
+forward pass, capped at `--max-bytes` (default 64 MiB) and 16 MiB per line.
+Refused → every metric `unbound`; missing → `missing`. A file over the cap or
+ending in an incomplete line reports every transcript metric as `truncated`
+(a live-written transcript is not measured). Unparseable complete lines are
+skipped, counted in `transcript.bad_lines` and warned about.
+
+### Metrics
+
+Each metric is `{"value": …, "reason": null}` or `{"value": null, "reason":
+unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
+
+- `startup_seconds`: `spawn_requested_at` → first model request. Claude: first
+  top-level `api-request` record (else first assistant record; see
+  `transcript.first_request_source`). Codex: first `task_started`. agy: first step
+  (`created_at`). These are send-side events recorded in `transcript.first_request_source`
+  (`api-request`, `first_assistant_record`, `task_started`, `first_step`), proxies
+  for "first HTTP request", not packet times. Compare runs only within one source.
+- **Measured window.** With `report_sent_at` set, only records *before the first
+  inbound input after it* count — for every metric (tools, requests, tokens, tool
+  errors, API errors, subagent files) as well as `work_seconds`. Inbound input is a
+  Claude `user` record that is not a `tool_result`, a Codex user message or
+  turn start (`task_started`, `user_message`), an agy `USER_INPUT` step, whose
+  timestamp is later than `report_sent_at`. The turn that sends the report and its
+  closing response stay in; later conversations (e.g. a post-task manipulation
+  check) are dropped. Subagent records at or after the cut are dropped too. Without
+  `report_sent_at`, or when no input follows it, the whole transcript counts. Each run
+  reports `window: {end_rule, records_excluded_after_window}` where `end_rule` is
+  `first_inbound_input_after_report_sent_at`,
+  `whole_transcript:no_report_sent_at` or
+  `whole_transcript:no_inbound_input_after_report`. A truncated or half-written
+  tail *after* the window does not null the metrics.
+- `work_seconds`: first request → `report_sent_at` (else last assistant record;
+  see `timing.work_end_source`), **minus** merged `mail_wait` spans.
+  `timing.work_start_source` names where the start came from (same value as
+  `transcript.first_request_source`). `mail_wait_seconds` is reported separately.
+- Optional per-run manifest field `invalid_metrics: {"work_seconds": "<reason>"}`
+  (reason ≤ 200 chars, operator text): each listed metric (also its
+  `total_including_subagents` twin) becomes `null` with `reason: invalid` and the text
+  in `detail`; unknown names only add a warning. Use it for known-bad measurements
+  (e.g. a network outage).
+- `tool_calls_total`, `task_tool_calls`, `coordination_tool_calls`,
+  `tool_calls_by_name`: tool *names* only; coordination = names starting with
+  `mcp__orrery-mail__`, `mcp__orrery_mail__` or `agentstack.`, task = the rest
+  (agy logs every MCP call as `call_mcp_tool`; it is renamed
+  `mcp__<ServerName>__<ToolName>` from `args.ServerName`/`args.ToolName` so the same
+  prefixes apply; without those names it stays `call_mcp_tool`, a task tool)
+  Codex code mode: an `exec` `custom_tool_call` is a JavaScript cell; each nested
+  `tools.<name>(` in its source (names only, `Promise.all` members each count) is one
+  tool call under `<name>` (so `mcp__orrery_mail__*` is coordination), and the cell
+  itself is reported in `tool_cells` (Codex only, else `unsupported`), not in the tool
+  counts. Other Codex calls (`function_call`, non-exec `custom_tool_call`) count as
+  before. The match is textual, so a literal `tools.x(` inside a string would also count.
+  `first_request_source` / `work_start_source` for Codex is `task_started`.
+  (the table shows `task_tool_calls`), deduplicated by
+  tool-use / `call_id`. Claude `tool_use` blocks (top level), Codex
+  `function_call`/`custom_tool_call`/`local_shell_call`, agy `tool_calls[].name`.
+- `model_requests` — **definition per harness**:
+  - Claude: distinct `requestId` among top-level, non-sidechain assistant records
+    (one request streams several records with the same id; usage repeats, so the
+    per-field **max** is kept, never a sum). `<synthetic>` records (API errors)
+    are not requests. A real assistant record without `requestId` → `ambiguous`.
+  - Codex: `token_count` events whose cumulative `total_token_usage` advanced.
+    Repeated, regressed and null-`info` (quota-only) events do not count. This is
+    "turns with usage", i.e. one per model response, not a count of HTTP attempts.
+  - agy: `PLANNER_RESPONSE` steps from `MODEL` (deduplicated by `step_index`,
+    last record wins). If any lacks usage fields → `missing` (no guess).
+- `tokens.*` (provider usage only): `output`, `output_incl_reasoning`, `reasoning`,
+  `uncached_input`, `cache_read`,
+  `cache_write`, `cumulative_input` (sum over requests of input incl. cache),
+  `max_context` (largest single request: input + cache read + cache write).
+  - Claude: `input_tokens` is uncached; `cache_read_input_tokens`,
+    `cache_creation_input_tokens` are separate.
+  - Codex: per request `last_token_usage` of the advancing event (cumulative
+    difference if absent). `input_tokens` **includes** `cached_input_tokens`
+    (verified: `total = input + output`), so `uncached_input = input − cached −
+    cache_write`, `cumulative_input = Σ input`, `max_context = max input`.
+    `output_tokens` already includes reasoning tokens. Codex logs
+    `cache_write_input_tokens`; it was 0 in every observed event (provider-reported,
+    not inferred), and `tokens.cache_write` passes the logged value through.
+  - agy: `input_tokens` is the uncached part (`cache_read_tokens` grows
+    separately); `cache_write` is `unsupported`.
+  **Reasoning**: in every harness `output` already contains reasoning/thinking, so
+  `output_incl_reasoning == output` (comparable across harnesses) and `reasoning`
+  is only the separately reported subset, never added again. Claude:
+  `usage.output_tokens_details.thinking_tokens` (≤ `output_tokens` in every
+  request seen; per-request max), `missing` if a request lacks it. Codex:
+  `reasoning_output_tokens` (a subset of `output_tokens`; `total = input + output`).
+  agy: no token count exists (`thinking` is text, not a number) so `reasoning` is
+  `unsupported` and inclusion in `output_tokens` is an **assumption** (its
+  `output_tokens` is well above the visible text size, which fits it).
+  A field absent from any request → that metric is `missing` (null, never 0).
+- `tool_errors`: Claude `tool_result.is_error` (deduplicated); agy `MODEL` steps
+  with `status: ERROR`; Codex → `unsupported` (outputs are free text; no
+  structured status without reading content).
+- `api_error_count`, `api_errors_by_type`: Claude synthetic assistant records
+  with `isApiErrorMessage` counted by their `error` enum (`rate_limit`,
+  `server_error`, …; no message text). These are the final, post-retry failures.
+  Codex/agy → `unsupported`. `api_retry_count` is `unsupported` everywhere:
+  no harness logs retries structurally.
+- `test_reruns`: `unsupported` (deriving it needs command text). Leave to the
+  oracle.
+
+### Subagent scope
+
+Claude Code's built-in Agent/Task tool writes each subagent to its own file,
+`<dir of transcript>/<session_id>/subagents/agent-*.jsonl`. The parent transcript
+alone undercounts a run that delegates, so each run reports three scopes:
+
+- `metrics` — the **parent transcript only** (`parent_only`).
+- `subagents` — file count and the same request / tool / token / API-error
+  metrics over the subagent files.
+- `total_including_subagents` — `model_requests`, `tool_calls_total`,
+  `tool_calls_by_name`, `api_error_count`, and every `tokens.*` field, parent plus
+  subagents. `scope.total` says `including_subagents`, `parent_only` or `unavailable`.
+
+Subagent files are accepted strictly: the `<sid>` and `subagents` directories must
+be real directories (not symlinks), entries regular files matching
+`agent-*.jsonl` (opened `O_NOFOLLOW`, same size caps), and every user/assistant
+record must carry `sessionId == session_id` and `isSidechain: true` (`api-request`
+records carry no sidechain flag and need only the `sessionId`). A file that fails
+this is ignored with a warning (`subagent_file_ignored_foreign`). Requests,
+tool uses and API errors are deduplicated exactly as for the parent.
+
+The total is never a silent parent-only number: a truncated subagent file →
+`truncated`, an unparseable line in one → `invalid`, the parent called `Agent`/`Task`
+but no valid subagent file exists → `missing` (warning `subagent_files_missing`).
+For Codex and agy, a tool named `spawn_agent`/`spawn_agents`/`Agent`/`Task` yields
+warning `subagent_scope_unsupported` and a total of `unsupported`: their spawned
+agents' logs are not located or guessed. `tool_errors` stays parent-only.
+
+### Groups and pairs
+
+Groups are `(model, task_id, condition)` with `n`, median/min/max per metric over
+runs that have a value (requests, tools, tokens and API errors use
+`total_including_subagents`; the table note shows the scope), concurrent-run
+count and oracle successes; `n < 3` is flagged `pilot/insufficient`.
+`execution_mode` does **not** split a group (an AB/BA/parallel design would make
+every cell n=1): each group lists `execution_modes` (run counts per mode) as a
+stratification breakdown, and `--execution-mode` filters the runs beforehand.
+
+`pairs` reports, for every `pair_id` that has exactly two runs of two different
+conditions in the same `(model, task_id)`, the per-metric delta **second label
+minus first label** in sorted label order (the labels are named in the entry),
+plus the median of those deltas per `(model, task, label pair)`. A delta is null
+when either side is null. Other `pair_id`s are listed under `pairs.skipped`.
+
+### What was verified
+
+Field names and record structure only (key sets, counts, whether `requestId`
+repeats), against local logs on 2026-12-07; no content was copied. Fixtures in
+`tests/test_bench_agent_runs.py` are hand-built.
+
+- Verified: Claude Code 2.1.337 (`requestId` repeats 2–3× with identical usage;
+  `api-request` records carry timestamps; `isApiErrorMessage`/`error` enum on
+  synthetic assistant records); Codex CLI 0.171.0-alpha.13.2 (`session_meta.payload.id`,
+  `token_count.info.{total,last}_token_usage` incl. `cache_write_input_tokens`,
+  repeated/null-info events, `function_call`/`custom_tool_call`); agy 1.5.25
+  (`transcript[_full].jsonl` steps with `step_index`, `PLANNER_RESPONSE`,
+  `input_tokens`/`cache_read_tokens`/`output_tokens`/`model`, `tool_calls[].name`,
+  `status: ERROR`).
+- Assumed: Codex `cache_write_input_tokens` is a subset of `input_tokens` (always 0
+  in the logs seen); agy `input_tokens` excludes `cache_read_tokens` (inferred from
+  growth pattern); no Codex or agy API-error/retry event exists (none observed).
+  Other versions may differ; the reason codes will show it as `missing`.

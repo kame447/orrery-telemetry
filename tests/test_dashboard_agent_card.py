@@ -438,7 +438,7 @@ def test_roster_exposes_card_fields_from_the_batched_active_pane(monkeypatch, tm
     monkeypatch.setattr(server, "_project_key", lambda: None)
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(server, "DB_PATH", str(tmp_path / "absent.sqlite3"))
-    monkeypatch.setattr(server, "agentmail_state", lambda: ({"Worker": {
+    monkeypatch.setattr(server, "agentmail_state", lambda **_: ({"Worker": {
         "program": "codex-cli", "model": "GPT-5.6-Terra", "last_active": 100}}, {}))
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
     monkeypatch.setattr(server, "_codex_app_runtimes", lambda: {})
