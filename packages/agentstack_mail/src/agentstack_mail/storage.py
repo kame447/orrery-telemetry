@@ -44,6 +44,8 @@ from filelock import FileLock, SoftFileLock, Timeout
 from git import Actor, Commit, Repo
 from git.index.fun import run_commit_hook
 from git.exc import GitCommandError
+
+from . import commit_outbox
 from git.objects.tree import Tree
 from PIL import Image
 
@@ -134,6 +136,7 @@ class _CommitRequest:
     rel_paths: list[str]
     future: asyncio.Future[None] | None = None
     finished: bool = False
+    outbox_id: int | None = None
 
     def finish(self, error: Exception | None = None) -> None:
         if self.finished:
@@ -159,6 +162,8 @@ class _CommitQueue:
 
     Design:
     - One background task drains queued and overflow requests in FIFO order
+    - Saturated asynchronous requests are stored in a per-archive durable
+      outbox (never waiting for Git) and replayed by the same worker
     - Consecutive requests with distinct paths can share a Git commit
     - Only callers waiting for a commit need a Future
 
@@ -179,6 +184,10 @@ class _CommitQueue:
         # Keep the on-disk audit writes off the Git latency path. Overflow
         # stores the commit metadata until the worker can drain a bounded batch.
         self._overflow: deque[_CommitRequest] = deque()
+        # Durable overflow for asynchronous requests: archive root -> Settings.
+        self._outbox_roots: dict[Path, Settings] = {}
+        self._outbox_counts: dict[Path, int] = {}
+        self._outbox_retry_at: dict[Path, float] = {}
         self._accepting = False
         self._max_batch_size = max_batch_size
         self._max_wait_ms = max_wait_ms
@@ -207,6 +216,7 @@ class _CommitQueue:
             "avg_batch_size": round(avg_batch, 2),
             "queue_size": self._queue.qsize(),
             "overflow_size": len(self._overflow),
+            "outbox_repositories": len(self._outbox_roots),
             "peak_pending": self._peak_pending,
             "coalesced_count": self._coalesced_count,
             "retry_count": self._retry_count,
@@ -215,18 +225,48 @@ class _CommitQueue:
         }
 
     async def start(self) -> None:
-        """Start the background queue processor."""
-        if self._task is not None:
+        """Start the background queue processor, or restart it after it exited."""
+        if self._task is not None and not self._task.done():
             return
+        if self._task is not None and not self._task.cancelled():
+            error = self._task.exception()
+            if error is not None:
+                _logger.error("commit_queue.worker_failed", extra={"error": str(error)})
         self._stopped = False
         self._accepting = True
         self._stop_task = None
-        self._task = asyncio.create_task(self._process_loop())
+        self._task = asyncio.create_task(self._run_worker())
         self._workers_started += 1
 
+    async def _run_worker(self) -> None:
+        try:
+            await self._process_loop()
+        finally:
+            # An unexpected exit must release every waiter instead of leaving
+            # an apparently running queue. Durable outbox records stay on disk.
+            self._accepting = False
+            self._stopped = True
+            self._fail_unstarted(RuntimeError("archive commit worker stopped before commit"))
+
+    def _fail_unstarted(self, error: Exception) -> None:
+        while not self._queue.empty():
+            request = self._queue.get_nowait()
+            request.finish(error)
+            self._queue.task_done()
+        while self._overflow:
+            self._overflow.popleft().finish(error)
+        self._pending = 0
+
     async def flush(self) -> None:
-        """Wait for the worker to finish queued, in-flight, and overflow work."""
+        """Wait for the worker to finish queued, in-flight, overflow and outbox work."""
         await self._queue.join()
+        # Records whose commit failed stay durable; retry them once here.
+        while self._outbox_roots:
+            now = time.monotonic()
+            if not any(self._outbox_retry_at.get(root, 0.0) <= now and not self._has_unstarted(root)
+                       for root in self._outbox_roots):
+                break  # every remaining archive is backing off; stay durable
+            await self._process_outbox_one()
 
     async def stop(self, timeout_seconds: float = 5.0) -> None:
         """Stop the queue processor, draining pending commits."""
@@ -244,7 +284,8 @@ class _CommitQueue:
         except TimeoutError:
             _logger.warning(
                 "commit_queue.drain_timeout",
-                extra={"queue_size": self._queue.qsize(), "overflow_size": len(self._overflow)},
+                extra={"queue_size": self._queue.qsize(), "overflow_size": len(self._overflow),
+                       "outbox_repositories": len(self._outbox_roots)},
             )
         finally:
             self._stopped = True
@@ -255,14 +296,7 @@ class _CommitQueue:
             finally:
                 self._task = None
                 # Resolve every request whose commit did not start.
-                while not self._queue.empty():
-                    request = self._queue.get_nowait()
-                    request.finish(RuntimeError("archive commit queue stopped before commit"))
-                    self._queue.task_done()
-                while self._overflow:
-                    request = self._overflow.popleft()
-                    request.finish(RuntimeError("archive commit queue stopped before commit"))
-                self._pending = 0
+                self._fail_unstarted(RuntimeError("archive commit queue stopped before commit"))
 
     async def enqueue(
         self,
@@ -302,13 +336,23 @@ class _CommitQueue:
             rel_paths=list(rel_paths),
             future=future,
         )
+        if not wait and (self._overflow or self._queue.full()):
+            # Saturated asynchronous request: publish its commit description
+            # durably (small SQLite write, never a Git slot) before returning.
+            # The record is acknowledged once its commit lands, so a crash or
+            # a failed commit leaves it for replay.
+            # The insert is a few milliseconds and deliberately has no await:
+            # it keeps admission order and batching identical to the in-memory
+            # overflow, and no other coroutine observes a half-admitted request.
+            request.outbox_id = commit_outbox.append(repo_root, message, list(rel_paths))
+            self._register_outbox(repo_root, settings, request.outbox_id)
         if self._overflow or self._queue.full():
             self._overflow.append(request)
         else:
             self._queue.put_nowait(request)
-        self._enqueued += 1
         self._pending += 1
         self._peak_pending = max(self._peak_pending, self._pending)
+        self._enqueued += 1
 
         if future is not None:
             # Wait for the commit to complete
@@ -318,6 +362,62 @@ class _CommitQueue:
                 # A cancelled caller does not cancel the pending audit write.
                 future.add_done_callback(_log_unawaited_commit_result)
                 raise
+
+    async def _acknowledge(self, req: _CommitRequest) -> None:
+        if req.outbox_id is None:
+            return
+        try:
+            await _to_thread(commit_outbox.acknowledge, req.repo_root, req.outbox_id)
+        except Exception:
+            _logger.exception("commit_queue.outbox_ack_failed")
+            return
+        self._outbox_done(req.repo_root)
+
+    def _register_outbox(self, repo_root: Path, settings: Settings, ident: int | None) -> None:
+        self._outbox_roots[repo_root] = settings
+        self._outbox_counts[repo_root] = self._outbox_counts.get(repo_root, 0) + 1
+
+    def _outbox_done(self, root: Path) -> None:
+        remaining = self._outbox_counts.get(root, 1) - 1
+        if remaining > 0:
+            self._outbox_counts[root] = remaining
+        else:
+            self._outbox_counts.pop(root, None)
+            self._outbox_roots.pop(root, None)
+
+    def _has_unstarted(self, root: Path) -> bool:
+        """Earlier in-memory requests of this archive stay ahead of its outbox."""
+        return (any(r.repo_root == root for r in self._queue._queue)  # type: ignore[attr-defined]
+                or any(r.repo_root == root for r in self._overflow))
+
+    async def _process_outbox_one(self) -> None:
+        """Replay one record of one archive left unacknowledged (round-robin)."""
+        now = time.monotonic()
+        for root, settings in self._outbox_roots.items():
+            if not self._has_unstarted(root) and self._outbox_retry_at.get(root, 0.0) <= now:
+                break
+        else:
+            return
+        self._outbox_retry_at.pop(root, None)
+        try:
+            if await _replay_one_outbox_commit(root, settings):
+                self._commits += 1
+                self._batched += 1
+                if root in self._outbox_counts:
+                    self._outbox_counts[root] = max(0, self._outbox_counts[root] - 1)
+                # Rotate to preserve per-archive FIFO without starving another archive;
+                # an empty read removes the archive.
+                self._outbox_roots[root] = self._outbox_roots.pop(root)
+                return
+            # Recheck without yielding: an admission may have appended since the empty read.
+            if commit_outbox.peek(root) is None:
+                self._outbox_roots.pop(root, None)
+                self._outbox_counts.pop(root, None)
+        except Exception:
+            _logger.exception("commit_queue.outbox_replay_failed")
+            # Keep the durable record; one failing archive must not starve another.
+            self._outbox_roots[root] = self._outbox_roots.pop(root)
+            self._outbox_retry_at[root] = time.monotonic() + 1.0
 
     def _refill_queue(self) -> None:
         # Refill before yielding so Queue.join() also covers overflow.
@@ -419,9 +519,13 @@ class _CommitQueue:
             else:
                 for req in requests:
                     req.finish(exc)
+                    if _is_missing_archive_path(exc, rel_paths):
+                        # The audit file is gone; replay could never succeed.
+                        await self._acknowledge(req)
         else:
             for req in requests:
                 req.finish()
+                await self._acknowledge(req)
             self._commits += 1
             if size > 1:
                 self._coalesced_count += size - 1
@@ -473,12 +577,13 @@ def _get_commit_queue_lock() -> asyncio.Lock:
 async def _get_commit_queue() -> _CommitQueue:
     """Get or create the global commit queue."""
     global _COMMIT_QUEUE
-    if _COMMIT_QUEUE is not None:
+    if (_COMMIT_QUEUE is not None and _COMMIT_QUEUE._task is not None
+            and not _COMMIT_QUEUE._task.done()):
         return _COMMIT_QUEUE
     async with _get_commit_queue_lock():
         if _COMMIT_QUEUE is None:
             _COMMIT_QUEUE = _CommitQueue()
-            await _COMMIT_QUEUE.start()
+        await _COMMIT_QUEUE.start()
         return _COMMIT_QUEUE
 
 
@@ -2522,6 +2627,20 @@ def _heal_archive_lock_files_guarded(root: Path, summary: dict[str, Any]) -> Non
     _heal_archive_lock_files(root, summary, include_git=False)
 
 
+async def _replay_one_outbox_commit(root: Path, settings: Settings) -> bool:
+    """Replay one durable request, serializing consumers across processes."""
+    if not (root / ".git" / commit_outbox.OUTBOX_NAME).exists():
+        return False
+    async with AsyncFileLock(root / ".git" / commit_outbox.LOCK_NAME, timeout_seconds=2.0):
+        record = await _to_thread(commit_outbox.peek, root)
+        if record is None:
+            return False
+        ident, message, paths = record
+        await _commit_direct(root, settings, message, paths)
+        await _to_thread(commit_outbox.acknowledge, root, ident)
+        return True
+
+
 async def heal_archive_locks(settings: Settings) -> dict[str, Any]:
     """Repair stale locks and uncommitted files, then conditionally check gc."""
 
@@ -2558,6 +2677,13 @@ async def heal_archive_locks(settings: Settings) -> dict[str, Any]:
     except Exception as exc:
         _logger.warning("archive.maintenance_config_failed",
                         extra={"path": str(root), "error": str(exc)})
+
+    try:
+        while await _replay_one_outbox_commit(root, settings):
+            pass
+    except Exception as exc:
+        summary["recovery_error"] = f"commit outbox: {exc}"
+        _logger.warning("archive.outbox_replay_failed", extra={"error": str(exc)})
 
     try:
         recovered_paths = await _to_thread(_find_uncommitted_archive_paths, root)

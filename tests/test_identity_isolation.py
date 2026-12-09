@@ -7,6 +7,16 @@ Runnable two ways (no third-party dependency required):
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    test_file = Path(__file__).resolve()
+    os.chdir(test_file.parents[1])
+    os.execv(sys.executable, [sys.executable, "-m", "pytest", str(test_file), *sys.argv[1:]])
+
+
 import os
 import pathlib
 import shlex
@@ -551,24 +561,6 @@ def test_bootstrap_identity_fixture_ignores_poisoned_parent_environment():
         }):
             test_bootstrap_ignores_unmarked_stale_identity_and_preserves_marked_reserved_identity()
         assert not marker.exists(), "bootstrap fixture sourced a parent startup file"
-
-
-def _main() -> int:
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"PASS {name}")
-            except (AssertionError, subprocess.CalledProcessError) as error:
-                failures += 1
-                print(f"FAIL {name}: {error}")
-    print(f"\n{'ALL PASSED' if not failures else f'{failures} FAILED'}")
-    return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main())
 
 
 def _bootstrap_resume_fixture(

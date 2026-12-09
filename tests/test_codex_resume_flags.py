@@ -2029,3 +2029,101 @@ def test_reserved_resume_stops_before_exec_when_binding_preconditions_fail(
     assert not (runtime / "codex_launches").exists()
     if failure_mode == "session_missing":
         assert "no valid target session id" in result.stderr
+
+
+def test_top_level_bootstrap_records_standalone_origin(policy_env):
+    tmp_path, project = policy_env
+    install_home = tmp_path / "installed-agentstack"
+    bindir = install_home / "bin"
+    libdir = bindir / "lib"
+    hooks = install_home / "hooks"
+    libdir.mkdir(parents=True)
+    copy_client_library(install_home)
+    hooks.mkdir(parents=True, exist_ok=True)
+    bootstrap = bindir / "agentstack-codex-bootstrap"
+    shutil.copy2(ROOT / "bin" / "agentstack-codex-bootstrap", bootstrap)
+    shutil.copy2(ROOT / "hooks" / "prepare-codex-session-binding.py", hooks)
+    (libdir / "agentstack-register.sh").write_text(
+        "ags_mail_load_token() { :; }\n"
+        "ags_mcp_call() { printf '{\"result\":{}}\\n'; }\n"
+        "ags_start_mail_watcher() { :; }\n"
+        "ags_pick_adjective_scientist_name() { printf 'CandidateCodex\\n'; }\n"
+        "ags_register_session() {\n"
+        "  AGS_REGISTERED_AGENT_NAME=TopLevelCodex\n"
+        "  AGS_REGISTERED_AGENT_ID=73\n"
+        "  return 0\n"
+        "}\n"
+        "ags_record_managed_agent() { :; }\n",
+        encoding="utf-8",
+    )
+    runtime = tmp_path / "runtime"
+    command = (
+        f'source "{bootstrap}" "{project}" >/dev/null; '
+        "result=$?; printf '%s|%s|%s\n' \"$result\" "
+        '"$AGENTSTACK_CODEX_LAUNCH_BINDING" "$AGENTSTACK_CODEX_LAUNCH_ID"'
+    )
+    result = subprocess.run(
+        ["bash", "-c", command],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path / "clean-home"),
+            "AGENTSTACK_PROJECT_KEY": str(project),
+            "AGENTSTACK_RUNTIME_DIR": str(runtime),
+            "AGENTSTACK_HOOKS_DIR": str(hooks),
+            "AGENTSTACK_PYTHON": sys.executable,
+            "TMUX": "",
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    status, launch_path, launch_id = result.stdout.strip().split("|")
+    assert status == "0", result.stderr
+    assert launch_id
+    launch = json.loads(Path(launch_path).read_text(encoding="utf-8"))
+    assert launch["launch_kind"] == "startup"
+    assert launch["launch_origin"] == "standalone"
+    assert "codex_mcp_profile" not in launch
+
+    _seed_bound_receipt(
+        runtime,
+        project,
+        tmp_path / "top-level-rollout.jsonl",
+        agent_name="TopLevelCodex",
+        launch_origin="standalone",
+        launch_id=launch_id,
+    )
+
+    resume_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path / "clean-home"),
+        "AGENTSTACK_PROJECT_KEY": str(project),
+        "AGENTSTACK_RUNTIME_DIR": str(runtime),
+        "AGENTSTACK_HOOKS_DIR": str(hooks),
+        "AGENTSTACK_PYTHON": sys.executable,
+        "AGENTSTACK_RESERVED_IDENTITY": "1",
+        "AGENTSTACK_CODEX_LAUNCH_KIND": "resume",
+        "AGENTSTACK_CODEX_RESUME_SESSION_ID": SESSION_ID,
+        "AGENTSTACK_CODEX_LAUNCH_ORIGIN": "standalone",
+        "AGENT_NAME": "TopLevelCodex",
+        "TMUX": "",
+    }
+    resumed = subprocess.run(
+        ["bash", "-c", command],
+        env=resume_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    status, resumed_path, resumed_id = resumed.stdout.strip().split("|")
+    assert status == "0", resumed.stderr
+    assert resumed_path == launch_path
+    assert resumed_id and resumed_id != launch_id
+    resume_launch = json.loads(Path(resumed_path).read_text(encoding="utf-8"))
+    assert resume_launch["launch_kind"] == "resume"
+    assert resume_launch["resume_session_id"] == SESSION_ID
+    assert resume_launch["fallback_launch_id"] == launch_id
+    assert resume_launch["launch_origin"] == "standalone"
+    assert "codex_mcp_profile" not in resume_launch
+    assert not (runtime / "child-agents" / "TopLevelCodex.json").exists()

@@ -451,7 +451,7 @@ def test_conversation_tools_reach_agents_response(conversation_jump, monkeypatch
     monkeypatch.setattr(server, '_tmux', tmux)
     monkeypatch.setattr(server, 'DB_PATH', str(runtime / 'absent.sqlite3'))
     monkeypatch.setattr(server, '_project_key', lambda: None)
-    monkeypatch.setattr(server, 'agentmail_state', lambda: ({}, {}))
+    monkeypatch.setattr(server, 'agentmail_state', lambda **_: ({}, {}))
     for helper in ('_codex_app_runtimes', '_deliverables_index', '_name_substitutions', '_persistent_profiles', '_annotations'):
         monkeypatch.setattr(server, helper, dict)
     monkeypatch.setattr(server, '_agent_runtime', lambda *_: {})
