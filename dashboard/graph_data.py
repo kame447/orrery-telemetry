@@ -150,10 +150,11 @@ def _live_parents(project_key: str) -> dict[str, str]:
         return {}
     listing_args = [tmux, "list-sessions", "-F",
                     "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}"]
+    env = {**os.environ, "LC_ALL": "C.UTF-8"}
     try:
         listing = subprocess.run(
             listing_args,
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=5, env=env,
         )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return {}
@@ -226,7 +227,7 @@ def _live_parents(project_key: str) -> dict[str, str]:
             shown = subprocess.run(
                 [tmux, "show-environment", "-t", target, "PARENT_AGENT", ";",
                  "show-environment", "-t", target, "AGENTSTACK_PROJECT_KEY"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=5, env=env,
             )
         except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
             # An unavailable or undecodable read is not a negative observation.
@@ -253,7 +254,7 @@ def _live_parents(project_key: str) -> dict[str, str]:
     if queried_generation:
         current: dict[str, tuple[str, ...]] = {}
         try:
-            verified = subprocess.run(listing_args, capture_output=True, text=True, timeout=5)
+            verified = subprocess.run(listing_args, capture_output=True, text=True, timeout=5, env=env)
             if verified.returncode == 0:
                 for line in verified.stdout.splitlines():
                     fields = line.rsplit("\t", 3)
