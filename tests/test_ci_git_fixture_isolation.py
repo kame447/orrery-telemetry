@@ -7,6 +7,9 @@ import sys
 
 import pytest
 
+from _git_fixture import isolate_git_environment
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -14,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
     "tests/test_ci_test_scope.py::test_real_git_change_records_preserve_full_fallback",
     "tests/test_changelog_release.py::test_released_checkout_keeps_fragment_directory_and_links",
 ])
-def test_git_fixture_does_not_change_the_callers_repository(tmp_path, node):
+def test_git_fixture_does_not_change_the_callers_repository(tmp_path, monkeypatch, node):
     parent = tmp_path / "caller"
     parent.mkdir()
     home = tmp_path / "home"
@@ -34,16 +37,18 @@ def test_git_fixture_does_not_change_the_callers_repository(tmp_path, node):
 
     home_before = home_files()
     caller_env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    caller_env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
-                      GIT_CONFIG_SYSTEM=str(home / ".gitconfig"))
-    # Setup and observations must be independent of the helper being tested.
-    setup_home = tmp_path / "setup-home"
-    setup_home.mkdir()
-    setup_env = {**caller_env, "HOME": str(setup_home), "XDG_CONFIG_HOME": str(setup_home),
-                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TEMPLATE_DIR": ""}
+    home_env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+                "GIT_CONFIG_SYSTEM": str(home / ".gitconfig")}
+    caller_env.update(home_env)
+
+    with monkeypatch.context() as isolated:
+        for name, value in home_env.items():
+            isolated.setenv(name, value)
+        isolate_git_environment(isolated, tmp_path / "fixture-home")
+        fixture_env = dict(os.environ)
 
     def git(*args):
-        return subprocess.check_output(["git", "-C", str(parent), *args], env=setup_env)
+        return subprocess.check_output(["git", "-C", str(parent), *args], env=fixture_env)
 
     git("-c", "init.templateDir=", "init", "-q")
     tracked = parent / "tracked"
@@ -53,8 +58,7 @@ def test_git_fixture_does_not_change_the_callers_repository(tmp_path, node):
         "-c", "commit.gpgsign=false", "commit", "-qm", "caller baseline")
     tracked.write_text("uncommitted caller work\n")
     refs = git("show-ref")
-    index = parent / ".git/index"
-    staged = index.read_bytes()
+    staged = git("diff", "--cached", "--raw")
     config = (parent / ".git/config").read_bytes()
 
     result = subprocess.run(
@@ -65,7 +69,7 @@ def test_git_fixture_does_not_change_the_callers_repository(tmp_path, node):
     )
 
     assert git("show-ref") == refs, "fixture changed the caller's Git refs"
-    assert index.read_bytes() == staged, "fixture changed the caller's Git index"
+    assert git("diff", "--cached", "--raw") == staged, "fixture changed the caller's Git index"
     assert (parent / ".git/config").read_bytes() == config
     assert tracked.read_text() == "uncommitted caller work\n"
     assert home_files() == home_before, "fixture executed the caller's hook or changed its HOME"
