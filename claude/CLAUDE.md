@@ -263,6 +263,9 @@ the shape before deciding whether to call `fetch_inbox`:
 - `Body preview: ... Call the ORRERY Mail fetch_inbox tool to read the rest.` — fetch the rest before acting.
 - `Please call the ORRERY Mail fetch_inbox tool to read it.` — fetch the body before acting.
 
+To read a body with `fetch_inbox`, pass `include_bodies=true` when the tool
+accepts it; legacy Mail omits bodies by default.
+
 Always use the ORRERY Mail `fetch_inbox` tool for these notifications because
 Claude Code's built-in `FetchInboxMessage` reads the Remote Control `session-inbox`.
 
