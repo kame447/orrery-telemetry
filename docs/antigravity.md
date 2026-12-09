@@ -116,4 +116,4 @@ fresh 起動は公式 `agy --input-format stream-json --output-format stream-jso
 
 Mail通知は保護されたprivate socketで待機中のrunnerを起こし、本人のpendingを正規APIから取得して次のstream turnへ渡します。送信、通知引渡し、既読、ACK、モデルの仕事完了は別の事実です。通知の引渡しだけで既読やACKを付けません。busy中に受けたwakeは現在のturnが終わってから再確認します。
 
-終了時はこの起動が作ったnative process groupの消滅を確認してから、この子に宣言した予約だけを解放します。終了を確認できない場合は予約を保持し、通常の `resolve-ended` 経路で明示確認します。別のprocess、既存サービス、旧Mailは停止しません。実CLI・MCP・追加指示・編集guard・終了を確認した範囲と、模擬providerによる回帰試験を区別して受け入れます。
+終了時はこの起動が作ったnative process groupの消滅を確認してから、この子に宣言した予約だけを解放します。終了を確認できない場合は予約を保持し、通常の `resolve-ended` 経路で明示確認します。runnerがSIGKILLなどで強制終了されると終了処理が実行されず、予約は有効期限まで残り、終了は不明のままになります（SIGINT・SIGTERM・SIGHUPは終了処理を通ります）。その場合は、native の process group が残っていないかを確かめて、残っていれば止めてから `resolve-ended` で明示確認します。別のprocess、既存サービス、旧Mailは停止しません。実CLI・MCP・追加指示・編集guard・終了を確認した範囲と、模擬providerによる回帰試験を区別して受け入れます。
