@@ -779,6 +779,25 @@ report_claude_model_aliases "$INSTALL_DIR/dashboard/claude_models.py"
 PROJECT_KEY="${AGENTSTACK_PROJECT_KEY:-}"
 WORKTREE_ROOT="${AGENTSTACK_WORKTREE_ROOT:-$INSTALL_DIR/worktrees}"
 CLAUDE_SCOPE="${AGENTSTACK_CLAUDE_MD_SCOPE:-global}"
+report_diagnostic_scope() {
+  if [[ "$CLAUDE_SCOPE" == global ]]; then
+    echo 'note: Claude managed block is checked in the user configuration'
+    echo '      ($CLAUDE_CONFIG_DIR/CLAUDE.md, default ~/.claude/CLAUDE.md)'
+    echo 'note: Claude migration checks look for old blocks in CLAUDE.md for the configured and legacy projects'
+    echo '      and in CLAUDE.md and AGENTS.md in the invocation directory and its ancestors'
+  elif [[ "$CLAUDE_SCOPE" == project || "$CLAUDE_SCOPE" == both ]]; then
+    echo "note: Claude CLAUDE.md check requires user-global scope; legacy project scope requires migration"
+  else
+    echo "note: unsupported Claude CLAUDE.md scope; the managed-block check requires user-global scope"
+  fi
+  if [[ -n "$PROJECT_KEY" ]]; then
+    echo "note: worktree registration checks use the configured project key (AGENTSTACK_PROJECT_KEY)"
+  else
+    echo "note: no configured project key; project-scoped diagnostics may be unavailable"
+  fi
+}
+
+report_diagnostic_scope
 check_managed_block "Claude CLAUDE.md" agentstack-claude-setup \
   AGENTSTACK_CLAUDE_MD_SCOPE="$CLAUDE_SCOPE" \
   AGENTSTACK_PROJECT_KEY="$PROJECT_KEY"
@@ -983,6 +1002,109 @@ case "$(tmux show-environment -g NO_COLOR 2>/dev/null || true)" in
     echo "      Run 'tmux set-environment -g -u NO_COLOR' to clear it." >&2
     ;;
 esac
+
+# A tmux server can keep a removed worktree as its cwd, even when a
+# subsequent new-session supplies a valid -c. Inspect only; never stop a
+# server or session from doctor. Paths may be unavailable for other reasons
+# (permissions, a concurrent rename), so do not assert they were deleted.
+report_tmux_stale_cwd() {
+  local panes server_pid
+  if ! panes="$(tmux list-panes -a -F '#{pane_id} #{pane_pid}' 2>/dev/null)"; then
+    echo "warn: tmux pane working directories could not be inspected" >&2
+    return 0
+  fi
+  [[ -x "$PYTHON_BIN" ]] || return 0
+  server_pid="$(tmux display-message -p '#{pid}' 2>/dev/null || true)"
+  "$PYTHON_BIN" - "$panes" "$server_pid" <<'PYTMUXCWD' || true
+import codecs
+import os
+import re
+import subprocess
+import sys
+
+
+def observe(argv, **kwargs):
+    try:
+        return subprocess.check_output(argv, stderr=subprocess.DEVNULL, timeout=3, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return b""
+
+
+def lsof_cwd(pid):
+    # In the C locale lsof escapes non-ASCII bytes and literal backslashes.
+    # Decode the field before using it as a filesystem path.
+    data = observe(["lsof", "-a", "-p", pid, "-d", "cwd", "-FpfiDn"],
+                   env={**os.environ, "LC_ALL": "C"})
+    lines = data.splitlines()
+    fields = {line[:1]: line[1:] for line in lines}
+    if len(lines) != 5 or fields.get(b"p") != pid.encode() or fields.get(b"f") != b"cwd":
+        return None
+    try:
+        name = fields[b"n"]
+        if not re.fullmatch(rb"(?:[^\\]|\\(?:[\\abfnrtv]|x[0-9a-fA-F]{2}))*", name):
+            return None
+        path = codecs.escape_decode(name)[0]
+        return path, int(fields[b"D"], 16), int(fields[b"i"])
+    except (KeyError, ValueError):
+        return None
+
+
+def process_cwd(pid):
+    # On Linux the descriptor keeps the pathname and inode observation tied
+    # to the same directory even if the process changes cwd.
+    try:
+        fd = os.open(f"/proc/{pid}/cwd", os.O_PATH | os.O_DIRECTORY)
+        try:
+            held = os.fstat(fd)
+            path = os.readlink(f"/proc/self/fd/{fd}".encode())
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError):
+        return lsof_cwd(pid)
+    if held.st_nlink == 0:
+        path = path.removesuffix(b" (deleted)")
+    return path, held.st_dev, held.st_ino
+
+
+def report(label, pid):
+    if not pid.isascii() or not pid.isdecimal() or int(pid) == 0:
+        return False
+    observation = process_cwd(pid)
+    if observation is None:
+        return False
+    path, device, inode = observation
+    if not path.startswith(b"/") or b"\0" in path or device < 0 or inode <= 0:
+        return False
+    try:
+        current = os.stat(path)
+        if (current.st_dev, current.st_ino) == (device, inode):
+            return False
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return False
+    print(f"warn: tmux {label} working directory unavailable: {os.fsdecode(path)!r}", file=sys.stderr)
+    return True
+
+
+for line in sys.argv[1].splitlines():
+    pane = re.fullmatch(r"(%[0-9]+) ([0-9]+)", line)
+    if pane:
+        pane_id, pane_pid = pane.groups()
+        # tmux displays the working directory of the foreground process
+        # group, which can be different from the pane's original process.
+        foreground = observe(["ps", "-p", pane_pid, "-o", "tpgid="]).strip()
+        if foreground.isdigit():
+            report(f"pane {pane_id}", foreground.decode())
+if report("server", sys.argv[2]):
+    print("      Inspect the affected sessions before starting new agents; doctor does not restart tmux.",
+          file=sys.stderr)
+PYTMUXCWD
+}
+
+if tmux info >/dev/null 2>&1; then
+  report_tmux_stale_cwd
+fi
 
 # --- WSL anchor (tests extract from here to the end marker) ---
 # Under WSL the dashboard keeps the distro running while agents work and lets
