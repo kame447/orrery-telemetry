@@ -47,14 +47,31 @@ def _protected(strings):
         s.startswith("--user-data-dir=") for s in strings)
 
 
+def _source_segment(lines, node):
+    """Slice preindexed UTF-8 lines using the AST's byte offsets."""
+    try:
+        if node.end_lineno is None or node.end_col_offset is None:
+            return None
+        start, end = node.lineno - 1, node.end_lineno - 1
+        left, right = node.col_offset, node.end_col_offset
+    except AttributeError:
+        return None
+    if start == end:
+        return lines[start][left:right].decode("utf-8")
+    return b"".join([lines[start][left:], *lines[start + 1:end], lines[end][:right]]).decode("utf-8")
+
+
 def find_unprotected(source, label="sample"):
     """Browser launches that bypass throwaway_chrome_argv and
     do not spell out both flags."""
     tree = ast.parse(source)
+    # Byte lines preserve AST columns and CR/LF boundaries without treating
+    # form feeds or Unicode separators inside strings as extra source lines.
+    source_lines = source.encode("utf-8").splitlines(keepends=True)
     names = set(STATIC_NAMES)
     for node in ast.walk(tree):  # executables kept in variables
         if isinstance(node, ast.Assign):
-            text = ast.get_source_segment(source, node.value) or ""
+            text = _source_segment(source_lines, node.value) or ""
             if EXECUTABLE_VALUE.search(text):
                 names.update(t.id for t in node.targets if isinstance(t, ast.Name))
     # Browser discovery functions list candidate executables, they start none.
@@ -83,7 +100,7 @@ def find_unprotected(source, label="sample"):
                     (_str(a) or "").startswith(LAUNCH_FLAGS) for a in node.args):
                 found.append(f"{label}:{line} argv built with .{attr}")
             if attr in ("launch", "launch_persistent_context") and "chromium" in (
-                    ast.get_source_segment(source, node.func) or ""):
+                    _source_segment(source_lines, node.func) or ""):
                 args = next((k.value for k in node.keywords if k.arg == "args"), None)
                 strings = [_str(e) or "" for e in getattr(args, "elts", [])]
                 if not all(f in strings for f in KEYCHAIN_FREE_FLAGS):
@@ -144,6 +161,17 @@ def test_the_scan_catches_each_way_of_starting_a_browser(form):
 @pytest.mark.parametrize("form", sorted(GOOD))
 def test_the_scan_accepts_the_helpers_and_fully_protected_launches(form):
     assert find_unprotected("import subprocess\n" + GOOD[form]) == [], form
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize(("source", "expected"), [
+    ("caption = '日本語\u2028\f'; browser = (\n    find_chrome()\n)\n"
+     "subprocess.run([browser, 'about:blank'])\n", ["sample:4 argv"]),
+    ("caption = '日本語\u2028\f'; p.chromium.launch(headless=True)\n",
+     ["sample:1 playwright launch without both flags"]),
+])
+def test_scan_preserves_multibyte_and_multiline_source_positions(newline, source, expected):
+    assert find_unprotected(source.replace("\n", newline)) == expected
 
 
 def test_the_helper_adds_the_keychain_free_flags_and_the_profile(tmp_path, monkeypatch):
