@@ -19,17 +19,24 @@ machine loses its coordination for the duration. So this samples throughout.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
+import json
 import os
+import plistlib
 import re
+import shlex
 import shutil
 import sys
 import threading
 import time
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
 from _env_isolation import (
     REAL_USER_INSTRUCTION_FILES,
+    _REAL_HOME,
     digest_files,
     is_inherited_stack_variable,
     real_windows_wslconfig,
@@ -426,6 +433,7 @@ MOBILE_RELAY_LABEL = "org.agentstack.mobile-relay"
 # Only this project's jobs. Other apps, and a person switching Settings -> Phone
 # on during a long run, change launchd too; only a disappearance is a test's doing.
 ORRERY_LABEL = re.compile(r"org\.(agentstack|orrery)\.[A-Za-z0-9._-]+")
+SAFE_LAUNCHD_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _orrery_plists() -> frozenset[str] | str:
@@ -448,7 +456,77 @@ def _loaded(label: str) -> bool | str:
                       capture_output=True, text=True, timeout=10)
     except (OSError, _SUBPROCESS.SubprocessError):
         return UNKNOWN
-    return result.returncode == 0
+    if result.returncode == 0:
+        return True
+    return False if result.returncode == 113 else UNKNOWN
+
+
+def _real_mail_settings(env_file: Path) -> dict[str, str]:
+    """Read only literal assignments; never source the operator's shell file."""
+    wanted = {
+        "AGENTSTACK_MCP_URL", "AGENTSTACK_LABEL_PREFIX", "AGENTSTACK_MAIL_AUTOSTART_LABEL",
+        "AGENTSTACK_MAIL_LAUNCHD_LABEL",
+    }
+    settings = {}
+    try:
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return settings
+    for line in lines:
+        try:
+            words = shlex.split(line, comments=True)
+        except ValueError:
+            continue
+        if words[:1] == ["export"]:
+            words = words[1:]
+        if len(words) != 1:
+            continue
+        key, sep, value = words[0].partition("=")
+        if sep and key in wanted:
+            settings[key] = value
+    return settings
+
+
+def _mail_listener_ports(settings: dict[str, str]) -> tuple[int, ...]:
+    # Keep the historical probe as well as the actual configured endpoint.
+    ports = {8765, 18765}
+    descriptor_url = ""
+    if REAL_LAUNCH_AGENTS is not None:
+        try:
+            descriptor = json.loads((_REAL_HOME / ".agentstack/connections/local.json").read_text(encoding="utf-8"))
+            descriptor_url = descriptor.get("mcp_url", "")
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    for url in (settings.get("AGENTSTACK_MCP_URL", ""), os.environ.get("AGENTSTACK_MCP_URL", ""), descriptor_url):
+        if not isinstance(url, str):
+            continue
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "::1", "localhost"):
+                ports.add(parsed.port or (443 if parsed.scheme == "https" else 80))
+        except ValueError:
+            continue
+    return tuple(sorted(ports))
+
+
+def _periodic_job_signature(label: str) -> str | None:
+    """Fingerprint timers without retaining or logging their environment."""
+    if REAL_LAUNCH_AGENTS is None or not SAFE_LAUNCHD_LABEL.fullmatch(label):
+        return None
+    try:
+        with (Path(REAL_LAUNCH_AGENTS) / f"{label}.plist").open("rb") as stream:
+            job = plistlib.load(stream)
+        if not isinstance(job, dict):
+            return UNKNOWN
+        if (job.get("Label") == label and job.get("KeepAlive", False) is False
+                and ("StartInterval" in job or "StartCalendarInterval" in job)):
+            canonical = plistlib.dumps(job, fmt=plistlib.FMT_BINARY, sort_keys=True)
+            return hashlib.sha256(canonical).hexdigest()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, plistlib.InvalidFileException):
+        return UNKNOWN
+    return None
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -485,28 +563,84 @@ def _the_suite_leaves_real_launch_agents_alone():
 class _Watcher(threading.Thread):
     def __init__(self, labels: tuple[str, ...]) -> None:
         super().__init__(daemon=True)
-        self.labels = labels
+        settings = _real_mail_settings(_REAL_HOME / ".agentstack" / "env.sh")
+        configured_labels = [
+            settings[key] for key in (
+                "AGENTSTACK_MAIL_AUTOSTART_LABEL", "AGENTSTACK_MAIL_LAUNCHD_LABEL",
+            ) if SAFE_LAUNCHD_LABEL.fullmatch(settings.get(key, ""))
+        ]
+        # The installer persists the prefix and registers its timer as <prefix>.mail.
+        prefix = settings.get("AGENTSTACK_LABEL_PREFIX", "")
+        if SAFE_LAUNCHD_LABEL.fullmatch(prefix):
+            configured_labels.append(f"{prefix}.mail")
+        self.labels = tuple(dict.fromkeys((*labels, *configured_labels)))
         self.stop = threading.Event()
-        self.baseline = {label: _job_pid(label) for label in labels}
-        self.listener_baseline = _listener_pids()
+        signatures = {label: _periodic_job_signature(label) for label in self.labels}
+        self.periodic_signatures = {label: signature for label, signature in signatures.items()
+                                    if signature not in (None, UNKNOWN)}
+        self.periodic = set(self.periodic_signatures)
+        self.baseline = {
+            label: UNKNOWN if signatures[label] == UNKNOWN else (
+                _loaded(label) if label in self.periodic else _job_pid(label))
+            for label in self.labels
+        }
+        self.listener_baseline = {port: _listener_pids(port) for port in _mail_listener_ports(settings)}
         self.disturbed: dict[str, str] = {}
+        # A missing observation is not evidence of an outage, but neither
+        # can a later healthy sample establish continuity across that gap.
+        self.unobserved: dict[str, str] = {}
         self.crashed: BaseException | None = None
+        if REAL_LAUNCH_AGENTS is not None:
+            for label, baseline in self.baseline.items():
+                if baseline == UNKNOWN:
+                    self.unobserved[label] = "initial launchd observation unavailable"
+            for port, baseline in self.listener_baseline.items():
+                if baseline == UNKNOWN:
+                    self.unobserved[f"mail listener :{port}"] = "initial listener observation unavailable"
+
+    def _record_gap(self, key: str) -> None:
+        self.unobserved.setdefault(key, f"observation unavailable while running {_CURRENT_TEST}")
 
     def _check_listener(self) -> None:
-        if self.listener_baseline == UNKNOWN or not self.listener_baseline:
-            return
-        if "mail listener" in self.disturbed:
-            return
-        current = _listener_pids()
-        if current == UNKNOWN:
-            return
-        if not current:
-            self.disturbed["mail listener"] = f"stopped serving 8765 while running {_CURRENT_TEST}"
-        elif current != self.listener_baseline:
-            self.disturbed["mail listener"] = (
-                f"replaced while running {_CURRENT_TEST} "
-                f"(pids {self.listener_baseline} -> {current})"
-            )
+        for port, baseline in self.listener_baseline.items():
+            key = f"mail listener :{port}"
+            if baseline == UNKNOWN or not baseline or key in self.disturbed:
+                continue
+            current = _listener_pids(port)
+            if current == UNKNOWN:
+                self._record_gap(key)
+                continue
+            if not current:
+                self.disturbed[key] = f"stopped serving {port} while running {_CURRENT_TEST}"
+            elif current != baseline:
+                self.disturbed[key] = (
+                    f"replaced while running {_CURRENT_TEST} (pids {baseline} -> {current})"
+                )
+
+    def _check_jobs(self) -> None:
+        for label, baseline in self.baseline.items():
+            if baseline is None or baseline is False or baseline == UNKNOWN or label in self.disturbed:
+                continue
+            if label in self.periodic:
+                current = _loaded(label)
+                signature = _periodic_job_signature(label)
+                if current is False:
+                    self.disturbed[label] = f"timer unloaded while running {_CURRENT_TEST}"
+                elif signature not in (UNKNOWN, self.periodic_signatures[label]):
+                    self.disturbed[label] = f"timer configuration changed while running {_CURRENT_TEST}"
+                elif current == UNKNOWN or signature == UNKNOWN:
+                    self._record_gap(label)
+                continue
+            current = _job_pid(label)
+            if current == UNKNOWN:
+                self._record_gap(label)
+                continue
+            if current is None:
+                self.disturbed[label] = f"stopped while running {_CURRENT_TEST}"
+            elif current != baseline:
+                self.disturbed[label] = (
+                    f"replaced while running {_CURRENT_TEST} (pid {baseline} -> {current})"
+                )
 
     def run(self) -> None:
         try:
@@ -520,21 +654,7 @@ class _Watcher(threading.Thread):
     def _watch(self) -> None:
         while not self.stop.wait(SAMPLE_SECONDS):
             self._check_listener()
-            for label, baseline_pid in self.baseline.items():
-                if baseline_pid is None or baseline_pid == UNKNOWN:
-                    continue  # not this machine's, already down, or unmeasurable
-                if label in self.disturbed:
-                    continue
-                current = _job_pid(label)
-                if current == UNKNOWN:
-                    continue
-                if current is None:
-                    self.disturbed[label] = f"stopped while running {_CURRENT_TEST}"
-                elif current != baseline_pid:
-                    self.disturbed[label] = (
-                        f"replaced while running {_CURRENT_TEST} "
-                        f"(pid {baseline_pid} -> {current})"
-                    )
+            self._check_jobs()
 
 
 def _the_suite_leaves_real_services_alone():
@@ -555,18 +675,7 @@ def _the_suite_leaves_real_services_alone():
             )
         watcher._check_listener()
         # One last look, for a disturbance in the final seconds.
-        for label, baseline_pid in watcher.baseline.items():
-            if baseline_pid is None or baseline_pid == UNKNOWN or label in watcher.disturbed:
-                continue
-            current = _job_pid(label)
-            if current == UNKNOWN:
-                continue
-            if current is None:
-                watcher.disturbed[label] = f"stopped by the end of the run (last test: {_CURRENT_TEST})"
-            elif current != baseline_pid:
-                watcher.disturbed[label] = (
-                    f"replaced by the end of the run (pid {baseline_pid} -> {current})"
-                )
+        watcher._check_jobs()
     if watcher.crashed is not None:
         pytest.fail(
             "the production-service watcher stopped watching during this run: "
@@ -579,6 +688,12 @@ def _the_suite_leaves_real_services_alone():
             + "; ".join(f"{label}: {why}" for label, why in watcher.disturbed.items())
             + ". A test must act only on its own label "
             "(AGENTSTACK_MAIL_LAUNCHD_LABEL / AGENTSTACK_LABEL_PREFIX).",
+            pytrace=False,
+        )
+    if watcher.unobserved:
+        pytest.fail(
+            "production-service continuity could not be established (not evidence of an outage): "
+            + "; ".join(f"{key}: {why}" for key, why in watcher.unobserved.items()),
             pytrace=False,
         )
 
