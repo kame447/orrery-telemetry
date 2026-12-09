@@ -627,6 +627,15 @@ def _create_runtime(root: Path) -> None:
         json.dumps({"agents": ANNOTATIONS}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    # The graph accepts a mail-derived spawn edge only for a child that has a
+    # state file (#792: a standalone agent must not be given a parent).
+    child_dir = runtime / "child-agents"
+    child_dir.mkdir(exist_ok=True)
+    for parent, child in sorted(EXPECTED_SPAWN):
+        (child_dir / f"{child}.json").write_text(
+            json.dumps({"name": child, "parent": parent}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
 
 DELIVERABLE_BY_AGENT = {
@@ -816,6 +825,11 @@ def _create_transcripts(root: Path, now: datetime) -> None:
                     for line in lines),
             encoding="utf-8",
         )
+    # The dashboard reads launch and session receipts as private state and
+    # refuses one that is group- or world-accessible (#827).
+    for private_dir in (index_dir, launch_dir):
+        for record in private_dir.glob("*.json"):
+            record.chmod(0o600)
 
 
 def _create_deliverables(root: Path) -> None:
