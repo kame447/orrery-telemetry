@@ -111,3 +111,44 @@ def test_ignore_lists_are_exact_complements_and_pane_files_are_excluded():
         )
         assert set(result.splitlines()) == full - selected
     assert ci_shard_files.EXCLUDED_FILES.isdisjoint(full)
+
+
+def test_weighted_partition_preserves_files_and_balances_load():
+    weights = {"a": 100, "b": 90, "c": 10, "d": 1}
+    files = ["a", "b", "c", "d", "e", "a"]
+    shards = ci_shard_files.partition_shards(files, 2, weights, 9)
+    assert shards == ci_shard_files.partition_shards(reversed(files), 2, weights, 9)
+    assert sorted(path for shard in shards for path in shard) == sorted(set(files))
+    assert shards == [["a", "e"], ["b", "c", "d"]]
+    loads = [sum(weights.get(path, 9) for path in shard) for shard in shards]
+    assert loads == [109, 101]
+
+
+@pytest.mark.parametrize("data", [
+    [], {"weights": {}, "default_weight": 0},
+    {"weights": {"a": True}, "default_weight": 1},
+    {"weights": {"a": -1}, "default_weight": 1},
+    {"weights": {"a": 0.5}, "default_weight": 1},
+    {"weights": {"a": "1"}, "default_weight": 1},
+    {"weights": [], "default_weight": 1},
+])
+def test_invalid_weight_manifest_fails_closed(tmp_path, data):
+    import json
+    path = tmp_path / "weights.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError):
+        ci_shard_files.load_weights(path)
+
+
+def test_missing_weight_file_fails_closed(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        ci_shard_files.load_weights(tmp_path / "absent.json")
+
+
+def test_weight_file_covers_real_repo_without_changing_discovery():
+    weights, fallback = ci_shard_files.load_weights()
+    files = set(ci_shard_files.discover_test_files(REPO_ROOT))
+    # A new or renamed file must still be assigned even without a measurement.
+    partitions = ci_shard_files.partition_shards(files | {"tests/test_new.py"}, 4, weights, fallback)
+    assert sum(map(len, partitions)) == len(files) + 1
+    assert set().union(*(set(partition) for partition in partitions)) == files | {"tests/test_new.py"}

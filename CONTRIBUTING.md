@@ -66,7 +66,11 @@ run the full test plan; release acceptance requires the full compatibility run.
 The full Python 3.12 plan partitions only the reviewed exact test cases in
 `scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
 (except the separately reviewed pane replay lane). Full macOS Python 3.12
-runs are divided into four deterministic, disjoint file shards. The reviewed
+runs are divided into four deterministic, disjoint file shards using measured
+macOS file phase durations as scheduling hints. Each file uses the maximum
+observed phase total across the two recorded successful runs; unknown files
+use the fixed median weight. Timing estimates do not guarantee wall-clock
+performance because runner worker counts and contention vary. The reviewed
 Ubuntu cases are divided into two intact-file shards using measured phase
 timings as scheduling hints; new files receive a deterministic per-case
 estimate. Both Ubuntu shards keep three xdist workers and file grouping.
