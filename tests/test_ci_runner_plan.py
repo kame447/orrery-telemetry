@@ -183,7 +183,7 @@ def test_pane_cases_are_disjoint_from_the_macos_shards():
     pane = workflow.split("  pane-frame-replay:\n", 1)[1].split("  portable-startup:\n", 1)[0]
     macos = workflow.split("  tests:\n", 1)[1].split("  test-plan:\n", 1)[0]
     assert "runs-on: ubuntu-latest" in pane
-    assert "runs-on: macos-latest" in macos
+    assert "runs-on: ${{ github.event_name == 'schedule' && 'macos-latest' || 'macos-26-intel' }}" in macos
     for platform in (pane, macos):
         assert "scripts.ci_test_scope --pane-replay-tests" in platform
         assert "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" in platform
