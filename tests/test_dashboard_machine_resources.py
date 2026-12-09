@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+from pathlib import Path
 import plistlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -121,6 +122,9 @@ def test_ps_parser_handles_executable_spaces(monkeypatch):
 
 @pytest.fixture
 def inventory(monkeypatch):
+    # These are observed process arguments, never browser launch commands.
+    argv_path = Path(__file__).parent / "fixtures" / "machine_resources_browser_argv.json"
+    observed_argv = json.loads(argv_path.read_text(encoding="utf-8"))
     worker = resources.Agent("Cobalt", 7, 41, "fixture")
     state = SimpleNamespace(
         rows={
@@ -134,16 +138,7 @@ def inventory(monkeypatch):
             48: process(48, 41, "chrome"),
             49: process(49, 1, "chrome"),
         },
-        argv={
-            42: ["chrome", "--headless=new", "--user-data-dir", "/fixture/trees/Cobalt/Profile One"],
-            43: ["chrome", "--type=renderer", "--headless=new"],
-            44: ["chrome", "--enable-automation", "--user-data-dir=/fixture/trees/Cobalt/Another"],
-            45: ["chrome", "--headless=new"],
-            46: ["chrome", "--remote-debugging-port=9876"],
-            47: ["chrome", "--remote-debugging-pipe"],
-            48: ["chrome", "--user-data-dir=/fixture/trees/Cobalt/Personal"],
-            49: ["chrome"],
-        },
+        argv={int(pid): args for pid, args in observed_argv.items()},
         cwd={},
         sessions={"Cobalt": {}},
         agents={"Cobalt": worker},
