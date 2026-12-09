@@ -371,6 +371,9 @@ def test_native_bootstrap_requires_real_hook_and_init_before_user_task(tmp_path,
     asyncio.run(run())
 
 
+# 180s callbacks + 20s Mail startup + 15s stop + 13s launcher cleanup +
+# 10s Mail shutdown = 238s; leave 62s for fixture preparation, proof and RPCs.
+@pytest.mark.timeout(300)
 def test_native_hooks_proxy_identity_and_reservations_survive_until_sigint(tmp_path, monkeypatch):
     async def run():
         async with live(tmp_path) as (runtime, people, parent, _):
@@ -490,6 +493,9 @@ def test_runner_sighup_stops_native_group_and_requires_explicit_reservation_rele
     asyncio.run(run())
 
 
+# Phases 60+90+120s + two 15s stops + two 13s launcher cleanups + Mail
+# startup/shutdown 20+10s = 356s; leave 64s for fixture preparation and RPCs.
+@pytest.mark.timeout(420)
 @pytest.mark.parametrize('order', ['new-first', 'old-first'])
 def test_native_resume_keeps_session_index_and_does_not_repeat_original_task(tmp_path, monkeypatch, order):
     async def run():
