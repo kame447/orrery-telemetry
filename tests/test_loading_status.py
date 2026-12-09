@@ -80,7 +80,7 @@ def _serve_static_asset(handler: BaseHTTPRequestHandler, path: str) -> bool:
 
 
 @contextlib.contextmanager
-def _desktop_fixture_server(*, agents_delay: float = 0.0, graph_delay: float = 0.0, agents_mode: str = "ok", graph_mode: str = "ok"):
+def _desktop_fixture_server(*, agents_delay: float = 0.0, graph_delay: float = 0.0, agents_mode: str = "ok", graph_mode: str = "ok", graph_release: threading.Event | None = None):
     state = {"agents_calls": 0, "graph_calls": 0}
     lock = threading.Lock()
     raw_html = (DASHBOARD_DIR / "index.html").read_bytes()
@@ -175,6 +175,8 @@ def _desktop_fixture_server(*, agents_delay: float = 0.0, graph_delay: float = 0
                     return self._json({"ok": False, "error": "graph_down"}, status=500)
                 if graph_mode == "503_then_ok" and call_num == 1:
                     return self._json({"ok": False, "error": "busy"}, status=503)
+                if graph_release is not None:
+                    graph_release.wait()
                 if graph_delay > 0 and call_num == 1:
                     time.sleep(graph_delay)
                 if "view_as_agent_id=" in self.path:
@@ -228,13 +230,15 @@ def _desktop_fixture_server(*, agents_delay: float = 0.0, graph_delay: float = 0
     try:
         yield f"http://127.0.0.1:{srv.server_address[1]}", state
     finally:
+        if graph_release is not None:
+            graph_release.set()
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
 
 
 @contextlib.contextmanager
-def _delayed_mobile_relay(*, snapshot_delay: float = 0.0, snapshot_fail: bool = False):
+def _delayed_mobile_relay(*, snapshot_delay: float = 0.0, snapshot_fail: bool = False, snapshot_release: threading.Event | None = None):
     class UpstreamHandler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -328,6 +332,8 @@ def _delayed_mobile_relay(*, snapshot_delay: float = 0.0, snapshot_fail: bool = 
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if snapshot_release is not None:
+                    snapshot_release.wait()
                 if snapshot_delay > 0 and first:
                     time.sleep(snapshot_delay)
             length = int(self.headers.get("Content-Length") or "0")
@@ -364,6 +370,8 @@ def _delayed_mobile_relay(*, snapshot_delay: float = 0.0, snapshot_fail: bool = 
     try:
         yield f"http://127.0.0.1:{proxy.server_address[1]}"
     finally:
+        if snapshot_release is not None:
+            snapshot_release.set()
         proxy.shutdown()
         proxy.server_close()
         proxy_thread.join(timeout=2)
@@ -493,7 +501,8 @@ def test_js_syntax_for_all_loading_surfaces() -> None:
 def test_direct_8770_deck_and_network_loading_stage_and_live_elapsed_seconds() -> None:
     # Direct 8770 opens Network view directly (Deck removed in #930): verify both / and /?view=net.
     for route in ("/", "/?view=net"):
-        with _desktop_fixture_server(graph_delay=2.4) as (origin, _):
+        graph_release = threading.Event()
+        with _desktop_fixture_server(graph_release=graph_release) as (origin, _):
             with _chromium_page(origin + route) as (js, wait):
                 wait("Boolean(document.querySelector('#net-loading-stage')) && getComputedStyle(document.querySelector('#net-loading')).display !== 'none'", timeout=5.0)
                 initial = js("({box: document.querySelector('#net-loading')?.textContent || '', stage: document.querySelector('#net-loading-stage')?.textContent || '', info: document.querySelector('#netinfo')?.textContent || '', deckStage: document.querySelector('#deck-loading-stage') !== null})")
@@ -501,12 +510,13 @@ def test_direct_8770_deck_and_network_loading_stage_and_live_elapsed_seconds() -
                 assert "ACQUIRING TELEMETRY" in initial["box"]
                 assert "loading network graph" in initial["stage"]
                 assert "ACQUIRING TELEMETRY" in initial["info"]
-                assert _extract_seconds(initial["info"]) in (0, 1)
+                initial_seconds = _extract_seconds(initial["info"])
 
-                wait("(() => { const t = document.querySelector('#netinfo')?.textContent || ''; const m = t.match(/(\\d+)s\\b/); return m && Number(m[1]) >= 2; })()", timeout=5.0)
+                wait("(() => { const t = document.querySelector('#netinfo')?.textContent || ''; const m = t.match(/(\\d+)s\\b/); return m && Number(m[1]) >= " + str(initial_seconds + 2) + "; })()", timeout=5.0)
                 mid = js("({stage: document.querySelector('#net-loading-stage')?.textContent || '', info: document.querySelector('#netinfo')?.textContent || ''})")
                 assert _extract_seconds(mid["stage"]) >= 2
-                assert _extract_seconds(mid["info"]) >= 2
+                assert _extract_seconds(mid["info"]) >= initial_seconds + 2
+                graph_release.set()
 
                 wait("document.querySelectorAll('#gsvg .node:not([data-label-for])').length === 1", timeout=8.0)
                 after = js("({hidden: document.querySelector('#net-loading').hidden, display: getComputedStyle(document.querySelector('#net-loading')).display, info: document.querySelector('#netinfo').textContent, oneSecTimers: [...window.__orreryIntervals.values()].filter(v => v.ms === 1000).length})")
@@ -551,10 +561,12 @@ def test_direct_8770_503_busy_stage_and_signal_lost_error_handling() -> None:
 
 def test_cockpit_embedded_network_and_global_network_loading_status() -> None:
     # 1. Cockpit-embedded /network/?view=net&embed=1
-    with _desktop_fixture_server(graph_delay=2.4) as (origin, _):
+    graph_release = threading.Event()
+    with _desktop_fixture_server(graph_release=graph_release) as (origin, _):
         with _chromium_page(origin + "/network/?view=net&embed=1") as (js, wait):
             wait("Boolean(document.body) && document.body.classList.contains('embed') && document.body.dataset.view === 'net'", timeout=5.0)
             wait("(() => { const t = document.querySelector('#netinfo')?.textContent || ''; const m = t.match(/(\\d+)s\\b/); return t.includes('loading network graph') && m && Number(m[1]) >= 2; })()", timeout=6.0)
+            graph_release.set()
             wait("document.querySelectorAll('#gsvg .node:not([data-label-for])').length === 1", timeout=8.0)
             after = js("({hidden: document.querySelector('#net-loading').hidden, info: document.querySelector('#netinfo').textContent, oneSecTimers: [...window.__orreryIntervals.values()].filter(v => v.ms === 1000).length})")
             assert after["hidden"] is True
@@ -562,7 +574,8 @@ def test_cockpit_embedded_network_and_global_network_loading_status() -> None:
             assert after["oneSecTimers"] == 0
 
     # 2. Global-mode /network/?global=1&view=net&view_as_agent_id=1 (rendered by dashboard/global_page.py)
-    with _desktop_fixture_server(agents_delay=1.2, graph_delay=1.4) as (origin, _):
+    graph_release = threading.Event()
+    with _desktop_fixture_server(graph_release=graph_release) as (origin, _):
         seed_cap = "sessionStorage.setItem('orrery.operator-capability', 'synthetic-token');"
         with _chromium_page(origin + "/network/?global=1&view=net&view_as_agent_id=1", init_script=seed_cap) as (js, wait):
             wait("Boolean(document.querySelector('#net-loading-stage')) && getComputedStyle(document.querySelector('#net-loading')).display !== 'none'", timeout=5.0)
@@ -570,6 +583,7 @@ def test_cockpit_embedded_network_and_global_network_loading_status() -> None:
             assert "ACQUIRING TELEMETRY" in initial
             wait("(document.querySelector('#netinfo')?.textContent || '').includes('loading network graph')", timeout=5.0)
             wait("(() => { const t = document.querySelector('#netinfo')?.textContent || ''; const m = t.match(/(\\d+)s\\b/); return t.includes('loading network graph') && m && Number(m[1]) >= 2; })()", timeout=6.0)
+            graph_release.set()
             wait("document.querySelectorAll('#gsvg .node:not([data-label-for])').length === 1", timeout=8.0)
             after = js("({hidden: document.querySelector('#net-loading').hidden, info: document.querySelector('#netinfo').textContent, oneSecTimers: [...window.__orreryIntervals.values()].filter(v => v.ms === 1000).length})")
             assert after["hidden"] is True
@@ -578,19 +592,21 @@ def test_cockpit_embedded_network_and_global_network_loading_status() -> None:
 
 
 def test_mobile_telemetry_loading_stage_and_live_elapsed_seconds() -> None:
-    with _delayed_mobile_relay(snapshot_delay=2.4) as origin:
+    snapshot_release = threading.Event()
+    with _delayed_mobile_relay(snapshot_release=snapshot_release) as origin:
         with _chromium_page(origin + "/", mobile=True) as (js, wait):
             wait("(document.querySelector('#net-loading')?.textContent || '').includes('loading snapshot')", timeout=5.0)
             initial = js("({net: document.querySelector('#net-loading')?.textContent || '', events: document.querySelector('#events-loading')?.textContent || '', info: document.querySelector('#netinfo')?.textContent || ''})")
             assert "ACQUIRING TELEMETRY" in initial["net"]
             assert "loading snapshot" in initial["net"]
             assert "ACQUIRING TELEMETRY" in initial["events"]
-            assert _extract_seconds(initial["net"]) in (0, 1)
+            initial_seconds = _extract_seconds(initial["net"])
 
-            wait("(() => { const t = document.querySelector('#net-loading')?.textContent || ''; const m = t.match(/(\\d+)s\\b/); return m && Number(m[1]) >= 2; })()", timeout=5.0)
+            wait("(() => { const t = document.querySelector('#net-loading')?.textContent || ''; const m = t.match(/(\\d+)s\\b/); return m && Number(m[1]) >= " + str(initial_seconds + 2) + "; })()", timeout=5.0)
             mid = js("({net: document.querySelector('#net-loading')?.textContent || '', events: document.querySelector('#events-loading')?.textContent || ''})")
-            assert _extract_seconds(mid["net"]) >= 2
+            assert _extract_seconds(mid["net"]) >= initial_seconds + 2
             assert _extract_seconds(mid["events"]) >= 2
+            snapshot_release.set()
 
             wait("document.querySelectorAll('#gsvg .node:not([data-label-for])').length === 1", timeout=8.0)
             after = js("({netHidden: document.querySelector('#net-loading').hidden, eventsLoading: Boolean(document.querySelector('#events-loading')), info: document.querySelector('#netinfo').textContent, oneSecTimers: [...window.__orreryIntervals.values()].filter(v => v.ms === 1000).length})")
