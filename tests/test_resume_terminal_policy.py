@@ -208,6 +208,22 @@ def test_confirmed_codex_resume_pins_the_rollout_and_uses_gated_husk_replacement
     assert not launch["include_identity"] and launch["open_terminal"] is False
 
 
+@pytest.mark.parametrize("proof", ["$13|100|500", None])
+def test_confirmed_claude_resume_passes_the_verified_husk_to_the_gated_launcher(resume, monkeypatch, proof):
+    from test_claude_resume_mail import child
+    runtime, registration, _, _ = resume
+    child(runtime, registration)
+    monkeypatch.setenv("AGENTSTACK_AUTO_OPEN_CHILD", "0")
+    launches = []
+    monkeypatch.setattr(server, "_launch_claude_resume_tmux",
+                        lambda argv, **kw: launches.append(kw) or {"ok": True, "adapter": "detached"})
+    result = server.do_resume(NAME, open_terminal=False, replace_husk=bool(proof), confirmed_husk=proof)
+    assert result["ok"], result
+    (launch,) = launches
+    assert launch.get("expected_husk") == proof
+    assert launch["replace_husk"] is bool(proof)
+
+
 def test_staged_replacement_leaves_a_same_name_terminal_alone(monkeypatch):
     calls = []
 
