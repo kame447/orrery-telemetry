@@ -9404,13 +9404,15 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
             "action": "resumed",
             "detail": detail,
             "terminal": launch.get("adapter"),
+            **({"warning": launch["warning"]} if launch.get("warning") else {}),
         }
         if permission_resume and _resume_opens_terminal(open_terminal):
             opened = _open_terminal_tmux(["tmux", "attach-session", "-t", tmux_identity.split("|", 1)[0]], title=session)
             if opened.get("ok"):
                 result["terminal"] = opened.get("adapter")
             else:
-                result["warning"] = "Codex resumed detached; the terminal window could not be opened"
+                result["warning"] = "; ".join(filter(None, (
+                    result.get("warning"), "Codex resumed detached; the terminal window could not be opened")))
         return result
     return {"ok": False, "error": f"codex resume 起動失敗: {launch.get('error')}"}
 
