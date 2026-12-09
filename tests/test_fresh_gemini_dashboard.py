@@ -36,7 +36,7 @@ def fresh_dashboard(monkeypatch, tmp_path):
         assert module.FRESH_MODE and not module.DB_PATH
         calls = []
 
-        async def spawn(payload, launch_spec, roots):
+        async def spawn(payload, launch_spec, roots, *, cwd_allowed=None):
             Backend.validate(payload, roots)
             calls.append((payload, launch_spec))
             return {"ok": True, "pending": True, "child_name": payload["name"]}
@@ -95,8 +95,11 @@ def test_fresh_catalog_and_legacy_catalog_keep_distinct_isolation_policies(fresh
     legacy = gemini._catalog_item(list(gemini._DEFAULT_MODELS))
     assert fresh["capabilities"]["standalone"] is True
     assert fresh["capabilities"]["worktree_required"] is False
-    assert legacy["capabilities"]["standalone"] is False
-    assert legacy["capabilities"]["worktree_required"] is True
+    # The legacy catalog follows the platform (upstream allows standalone on
+    # macOS/Linux); the fresh catalog is always standalone without a worktree.
+    posix = sys.platform in {"darwin", "linux"}
+    assert legacy["capabilities"]["standalone"] is posix
+    assert legacy["capabilities"]["worktree_required"] is (not posix)
     assert fresh["capabilities"]["resources_required"] is True
     assert fresh["effort_default"] == legacy["effort_default"] == ""
 
@@ -145,7 +148,7 @@ def test_fresh_preflight_rejects_escaping_resources_and_missing_binary(fresh_das
 def test_fresh_failure_stays_on_fresh_path_and_creates_no_task_file(fresh_dashboard):
     env = fresh_dashboard
 
-    async def refused(*args):
+    async def refused(*args, **kwargs):
         raise B1Error("FRESH_PARENT_CONTEXT_UNAVAILABLE")
 
     env.backend.spawn = refused
@@ -164,3 +167,19 @@ def test_direct_fresh_backend_requires_antigravity_resources_before_preparation(
     with pytest.raises(B1Error) as error:
         asyncio.run(backend.spawn(payload, SimpleNamespace(program="antigravity"), [tmp_path]))
     assert error.value.code == "FRESH_CHILD_RESOURCES_REQUIRED"
+
+
+def test_fresh_path_is_opt_in_and_default_behaviour_is_unchanged(fresh_dashboard, monkeypatch):
+    """Without FRESH_MODE the catalog and spawn keep the legacy path."""
+    module = fresh_dashboard.module
+    assert gemini._capabilities() == gemini._catalog_item(list(gemini._DEFAULT_MODELS))["capabilities"]
+    assert gemini._capabilities(fresh=True)["worktree_required"] is False
+    # Legacy admission: fresh preflight and the fresh backend are never used.
+    monkeypatch.setattr(module, "FRESH_MODE", False)
+    monkeypatch.setattr(gemini, "_fresh_preflight",
+                        lambda *a, **k: pytest.fail("legacy spawn entered the fresh preflight"))
+    preflight_seen = []
+    monkeypatch.setattr(gemini, "_preflight", lambda *a, **k: (preflight_seen.append(1), ({}, "stop-here"))[1])
+    monkeypatch.setattr(module, "_spawn_unavailable_error", lambda: None)
+    result = module.do_spawn({**fresh_dashboard.payload, "parent": "P"})
+    assert preflight_seen and not fresh_dashboard.calls, result

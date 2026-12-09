@@ -832,17 +832,22 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
         if error:
             return error
         standalone_supported = _capabilities(fresh=fresh)["standalone"]
-        if request["standalone"] and not standalone_supported:
+        if request.get("standalone") and not standalone_supported:
             return {"ok": False, "error": "standalone not supported for provider gemini"}
-        if not request["worktree"] and request["worktree_base"]:
-            return {"ok": False, "error": "worktree_base requires worktree for provider gemini"}
-        shared_workspace = not request["standalone"] and not request["worktree"]
-        if shared_workspace and not standalone_supported:
-            return {"ok": False, "error": "Antigravity without a worktree requires macOS or Linux"}
-        install_home = _install_home(os.path.abspath(os.path.expanduser(base.HOOKS_DIR)))
-        tools_args, tools_error = base._spawn_tools_args(payload, PROVIDER_ID, False, "", install_home=install_home)
-        if tools_error:
-            return {"ok": False, "error": tools_error}
+        if fresh:
+            # The projectless request carries no worktree or tools selection;
+            # the fresh backend rejects those fields itself.
+            shared_workspace, tools_args = False, ()
+        else:
+            if not request["worktree"] and request["worktree_base"]:
+                return {"ok": False, "error": "worktree_base requires worktree for provider gemini"}
+            shared_workspace = not request["standalone"] and not request["worktree"]
+            if shared_workspace and not standalone_supported:
+                return {"ok": False, "error": "Antigravity without a worktree requires macOS or Linux"}
+            install_home = _install_home(os.path.abspath(os.path.expanduser(base.HOOKS_DIR)))
+            tools_args, tools_error = base._spawn_tools_args(payload, PROVIDER_ID, False, "", install_home=install_home)
+            if tools_error:
+                return {"ok": False, "error": tools_error}
         # The catalog is the authority, as it is for Claude and Codex, whenever
         # it can be read: a model the installed CLI does not list is refused
         # here instead of being handed to Antigravity, which would silently run
@@ -882,7 +887,7 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
                         f"model not allowed for provider gemini at effort {effort}: {resolved_model}"
                     )}
                 model = resolved_model
-        if request["standalone"] and not fresh:
+        if request.get("standalone") and not fresh:
             if payload.get("resources") not in (None, ""):
                 return {"ok": False, "error": "resources require a parent for provider gemini"}
             resources = ""
