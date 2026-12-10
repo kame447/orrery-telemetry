@@ -1953,9 +1953,9 @@ def test_darwin_framework_python_is_recognized_as_a_service_supervisor(tmp_path,
     arguments = [python, supervisor, "--", "/bin/bash", mail_runner]
     monkeypatch.setattr(checks, "_process_arguments", lambda pid: arguments)
     monkeypatch.setattr(checks, "_process_uid", lambda pid: os.getuid())
-    monkeypatch.setattr(checks, "_process_birth_token", lambda pid: "darwin:birth")
+    monkeypatch.setattr(checks, "_process_birth_token", lambda pid: "darwin:Sun Dec  6 05:00:00 2026")
 
-    assert checks._is_log_runner_supervisor(123, mail_runner, os.getuid()) == "darwin:birth"
+    assert checks._is_log_runner_supervisor(123, mail_runner, os.getuid()) == "darwin:Sun Dec  6 05:00:00 2026"
     assert checks._is_log_runner_supervisor(123, mail_runner + ".other", os.getuid()) is None
     arguments[0] = "/tmp/Python"
     assert checks._is_log_runner_supervisor(123, mail_runner, os.getuid()) is None
