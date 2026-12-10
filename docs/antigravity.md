@@ -63,6 +63,7 @@ server や top-level key があっても、管理する `orrery-mail` だけを�
 CLI の既定値を `AGENTSTACK_GEMINI_MODEL` / `AGENTSTACK_GEMINI_EFFORT` で明示すると、core installer が env.sh に保存し、再インストールでも引き継ぎます。
 共有の effort に保存できるのは `low`、`medium`、`high` です。従来の `xhigh` が保存されている場合は、有効な値を指定するか、installer を `AGENTSTACK_GEMINI_EFFORT=` 付きで再実行してこの設定だけをクリアできます。空欄なら通常の CLI は既定の `high` を使います。`--reset-settings` は保存済みの既定値をまとめて初期化します。
 起動コマンドで指定した有効な値は保存値より優先します。対応モデルで事前登録済み adapter に明示的に渡す `xhigh` は利用できます。
+CLI では、`AGENTSTACK_GEMINI_MODEL` がなければ `gemini-4-neon-high` を使います。Dashboard の候補は、`AGENTSTACK_GEMINI_MODELS` があればその一覧、なければ `agy models` が読めればその一覧、どちらもなければ `gemini-4-neon-high`・`gemini-4-neon-medium`・`gemini-4-neon-low` です。`agy` が一時的に失敗したときは、前に読めた一覧を使い続けます。Dashboard で model を省くと、候補の先頭を使います。一覧があるときは、一覧にない model での起動を断ります。Antigravity が黙って別の model で動くのを防ぐためです。
 
 ## 稼働中のターンへの入力証明
 
@@ -116,4 +117,32 @@ fresh 起動は公式 `agy --input-format stream-json --output-format stream-jso
 
 Mail通知は保護されたprivate socketで待機中のrunnerを起こし、本人のpendingを正規APIから取得して次のstream turnへ渡します。送信、通知引渡し、既読、ACK、モデルの仕事完了は別の事実です。通知の引渡しだけで既読やACKを付けません。busy中に受けたwakeは現在のturnが終わってから再確認します。
 
-終了時はこの起動が作ったnative process groupの消滅を確認してから、この子に宣言した予約だけを解放します。終了を確認できない場合は予約を保持し、通常の `resolve-ended` 経路で明示確認します。runnerがSIGKILLなどで強制終了されると終了処理が実行されず、予約は有効期限まで残り、終了は不明のままになります（SIGINT・SIGTERM・SIGHUPは終了処理を通ります）。その場合は、native の process group が残っていないかを確かめて、残っていれば止めてから `resolve-ended` で明示確認します。別のprocess、既存サービス、旧Mailは停止しません。実CLI・MCP・追加指示・編集guard・終了を確認した範囲と、模擬providerによる回帰試験を区別して受け入れます。
+### 終了と宣言予約
+
+fresh の native CLI はrunnerと独立した専用supervisorが直接の親として保持します。private gateを閉じたままPID・起動時刻・UID・process groupを照合し、起動証跡を保存してからCLIをexecします。runnerとのprivate lifetime channelが閉じるとsupervisorは終了処理を行います。観測不能なら未回収の直接の子を保持して再確認し、推測で別のgroupを停止しません。runnerの待機がtimeoutしてもsupervisorを強制終了せず、持続する観測不能は調査対象として残します。runnerはSIGINT・SIGTERM・SIGHUPで通常の終了処理を通ります。
+
+監督したnative process groupの終了と、任意の派生process全体の停止は別の事実です。子がsetsidとforkでgroupを離れ、既に親が付け替わった場合、後のprocess一覧から元の子孫だったことを復元できません。guardianがleaderのzombie化とgroup内の他メンバー不在を確認して返す応答、supervisorのcleanup receipt、`native-ended.json`は監督したgroupの終了証拠であり、全子孫停止の保証ではありません。
+
+| 終了時の状態 | 宣言予約の扱い |
+| --- | --- |
+| nativeを一度も起動していない新規launch | 起動前に固定した本人の予約行IDだけを自動回収する |
+| native開始済みでgroupの正常終了証拠がある | 予約を保持し、派生処理の停止を確認した操作者が明示解放する |
+| 起動できなかったresume、guard喪失、receipt欠落・不整合、観測されたgroup離脱 | 自動解放しない。終了不明をgroup空だけで正常扱いしない |
+
+予約には通常の有効期限があり、この変更は期限を無限に延長しません。起動前の本人認証付き確認で、宣言pathに完全一致する有効な自身の予約行IDを上限付きで固定します。起動後に同じactorが解放・再取得した新しい行や、別actorの予約をpathから探し直して解放しません。同じ行の延長は新しい行世代とは扱いません。取得結果が空なら何も解放せず、欠落・不正・切り詰めは拒否します。
+
+native開始済みの正常終了時は、`launch/runs/<launch-id>/antigravity/reservation-hold.json`に保持理由、`termination_scope=recorded-native-process-group`、固定ID、本人contextとintentのdigest、明示操作用のrequest IDを記録し、端末にその場所を表示します。`retained-at-exit`は終了時の記録であり、その後の解放・有効期限後まで現在の予約状態を表すものではありません。
+
+派生したバックグラウンド処理も終了したことを操作者が確認した後に、次を明示実行します。実際のcontext・リポジトリ・launch IDへ置き換えてください。このコマンド自体は任意の派生processを発見・停止しません。
+
+```sh
+python -P -m agentstack_mail.fresh_client release-native-reservations \
+  --context /absolute/client/context.json \
+  --wrapper-root /absolute/orrery-telemetry \
+  --launch-id LAUNCH_ID \
+  --confirm-descendants-stopped
+```
+
+コマンドは現行launch、本人認証、context・intent・task、終了証跡、固定IDを再照合し、元のIDだけを正規の`release_reservations`へ渡します。古いlaunchや書き換わったcontext/証跡は拒否します。結果が不明でも自動では再試行しません。操作者が同じコマンドを再実行した場合は保存済みの同一request IDを使い、別の予約への再選択や新しいIDによる二重実行を避けます。終了不明のrunを勝手に閉じたり、supervisorのreceiptを作成したりする操作ではありません。
+
+`resolve-ended`もnative開始済みのrunは元のcleanup receiptを要求します。guardやsupervisorの喪失後にreceiptを得られないrunの安全な終了解決は、この段階では未実装です。観測不能な対象を推測で停止したり、証跡を書き換えて解決したことにしてはいけません。別のprocess、既存サービス、旧Mailは停止しません。実CLIでの確認と、模擬providerによる回帰試験は区別して受け入れます。

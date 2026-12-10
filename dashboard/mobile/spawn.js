@@ -461,6 +461,7 @@
         tab.setAttribute('aria-pressed', 'true');
         modelIndex = defaultModelFor(group);
         modelSearch.value = '';
+        effort.value = '';
         renderModels();
         updateModel();
       };
@@ -545,6 +546,7 @@
 
   function browserLabel(mode, next) {
     const name = personalBrowserNames[next?.personal_browser?.id];
+    if (mode === 'temporary' && next?.temporary_browser_name === 'Brave') return 'Temporary Brave';
     return mode === 'personal' && name ? browserLabels.personal + ' · ' + name : browserLabels[mode];
   }
 
@@ -585,7 +587,7 @@
       for (const [mode, button] of browserChoices) {
         button.hidden = !modes.includes(mode);
         button.disabled = mode === 'personal' && unavailable;
-        if (mode === 'personal') button.textContent = browserLabel(mode, next);
+        if (mode === 'personal' || mode === 'temporary') button.textContent = browserLabel(mode, next);
         button.title = mode === 'personal' ? status?.reason || '' : '';
         button.setAttribute('aria-pressed', String(mode === browserMode));
       }
@@ -661,6 +663,7 @@
     const first = next.effort_required ? 'Choose effort' : 'Default';
     fill(effort, [['', first], ...entries]);
     if (next.efforts.includes(previous)) effort.value = previous;
+    else if (next.effort_required === true && next.efforts.includes(next.default_effort)) effort.value = next.default_effort;
     $('spawn-effort-field').hidden = !entries.length;
     syncEffort();
     canReview();

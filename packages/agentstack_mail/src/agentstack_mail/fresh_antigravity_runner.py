@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import errno
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import select
 import selectors
 import signal
 import socket
@@ -17,7 +17,8 @@ import sys
 import tempfile
 import time
 
-from .fresh_antigravity import read_plan
+from .fresh_antigravity import read_plan, validate_resume_history
+from .fresh_antigravity_supervisor import SupervisedNative
 from .fresh_launch import identity, native_id, record_session
 from .fresh_notifications import IMPORTANCE, consumer_lock
 from .fresh_runtime import _directory, _read_private, _write_private
@@ -53,17 +54,15 @@ class Runner:
         self.busy = False
         self.completed_turns = 0
         self.owns_run = False
+        self.resume_history_admitted = False
         self.pending_wake = False
         self.pending_input = None
         self.exit_requested = False
         self.selector = None
         self.terminal = self.terminal_registered = False
         self.terminal_buffer = bytearray()
-        self.native_record = None
         self.native_eof = False
         self.native_code = None
-        self.processes = runpy.run_path(str(Path(self.plan["wrapper_root"])
-                                           / "bin/lib/process_observation.py"))
 
     def check(self):
         client, plan, run, intent = read_plan(self.plan_path)
@@ -71,8 +70,15 @@ class Runner:
                 or run != self.run or intent != self.intent or identity(client) != self.expected):
             raise B1Error("FRESH_LAUNCH_RECEIPT_MISMATCH")
 
+    def check_supervisor(self):
+        # The only control messages after startup are termination receipts.
+        # Readability (including EOF) before requesting stop is unexpected.
+        if select.select([self.process.control], [], [], 0)[0]:
+            raise B1Error("FRESH_ANTIGRAVITY_SUPERVISOR_LOST")
+
     def send(self, text):
         self.check()
+        self.check_supervisor()
         if not isinstance(text, str) or not text.strip():
             raise B1Error("FRESH_ANTIGRAVITY_EMPTY_TURN")
         data = json.dumps({"event": "user", "message": {"content": text}}, ensure_ascii=False)
@@ -273,12 +279,14 @@ class Runner:
         self.owns_run = True
         with os.fdopen(log_fd, "wb") as log, selectors.DefaultSelector() as selector:
             self.selector = selector
+            validate_resume_history(self.client, self.run, self.plan)
+            self.resume_history_admitted = True
             self.bind()
-            self.process = subprocess.Popen(self.plan["argv"], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=None, cwd=self.plan["cwd"], start_new_session=True)
-            self.capture_native()
+            self.process = SupervisedNative()
+            self.process.start(self.plan_path)
             selector.register(self.listener, selectors.EVENT_READ, "wake")
             selector.register(self.process.stdout, selectors.EVENT_READ, "native")
+            selector.register(self.process.control, selectors.EVENT_READ, "supervisor")
             self.terminal = sys.stdin.isatty()
             if self.terminal:
                 print("[antigravity] ORRERY stream session: type a line to send a turn; /exit finishes, Ctrl-C interrupts", flush=True)
@@ -286,11 +294,15 @@ class Runner:
             self.send(BOOTSTRAP_PROMPT)
             started, buffer = time.monotonic(), bytearray()
             while True:
+                self.check_supervisor()
                 if self.exit_requested and not self.busy:
                     return 0
                 if self.bootstrap and time.monotonic() - started > INITIALIZATION_TIMEOUT:
                     raise B1Error("FRESH_ANTIGRAVITY_STARTUP_TIMEOUT")
-                for key, _ in selector.select(0.5):
+                events = selector.select(0.5)
+                if any(key.data == "supervisor" for key, _ in events):
+                    raise B1Error("FRESH_ANTIGRAVITY_SUPERVISOR_LOST")
+                for key, _ in events:
                     if key.data == "wake":
                         self.wake()
                         continue
@@ -317,79 +329,13 @@ class Runner:
                             continue
                         self.event(event)
 
-    def capture_native(self):
-        pid = self.process.pid
-        birth = self.processes["process_start"](pid)
-        rows = self.processes["process_snapshot"](include_groups=True)
-        row = rows.get(pid) if isinstance(rows, dict) else None
-        if (birth in (None, "absent") or row != (os.getpid(), os.getuid(), birth, pid)
-                or os.getpgid(pid) != pid or pid == os.getpgrp()):
-            raise B1Error("FRESH_ANTIGRAVITY_PROCESS_UNCONFIRMED")
-        self.native_record = dict(pid=pid, process_start=birth, pgid=pid,
-            runner_pid=os.getpid(), launch_id=self.run.name,
-            context_digest=self.client.context_digest, **self.expected)
-        _write_private(self.state / "native-process.json", self.native_record)
-
-    def native_group(self, deadline):
-        record = self.native_record
-        if record is None:
-            raise B1Error("FRESH_ANTIGRAVITY_PROCESS_UNCONFIRMED")
-        rows = self.processes["process_snapshot"](include_groups=True, deadline=deadline)
-        if not isinstance(rows, dict) or any(len(row) != 4 for row in rows.values()):
-            raise B1Error("FRESH_ANTIGRAVITY_PROCESS_UNCONFIRMED")
-        leader = rows.get(record["pid"])
-        if (leader != (os.getpid(), os.getuid(), record["process_start"], record["pgid"])
-                or record["pgid"] != self.process.pid or record["pgid"] == os.getpgrp()):
-            raise B1Error("FRESH_ANTIGRAVITY_PROCESS_CHANGED")
-        group = {pid: row for pid, row in rows.items() if row[3] == record["pgid"]}
-        if any(row[1] != os.getuid() for row in group.values()):
-            raise B1Error("FRESH_ANTIGRAVITY_PROCESS_CHANGED")
-        return group
-
-    def reap_native_if_ended(self, deadline):
-        if set(self.native_group(deadline)) != {self.process.pid}:
-            return False
-        remaining = max(0.01, min(1, deadline - time.monotonic()))
-        state = subprocess.run(["ps", "-p", str(self.process.pid), "-o", "stat="],
-            capture_output=True, text=True, timeout=remaining, check=False)
-        if state.returncode != 0 or not state.stdout.strip():
-            raise B1Error("FRESH_ANTIGRAVITY_PROCESS_UNCONFIRMED")
-        if not state.stdout.strip().startswith("Z"):
-            return False
-        if set(self.native_group(deadline)) != {self.process.pid}:
-            return False
-        self.native_code = self.process.wait(timeout=1)
-        return True
-
     def stop_native(self):
         if self.process is None:
             if self.owns_run:
                 _write_private(self.state / "native-not-started.json", dict(
                     launch_id=self.run.name, context_digest=self.client.context_digest, **self.expected))
             return
-        if self.native_record is None:
-            self.capture_native()
-        # Keep the unreaped child PID as the group identity anchor until every
-        # other member is gone. No Popen.poll()/wait() runs before that point.
-        for signum in (signal.SIGTERM, signal.SIGKILL):
-            deadline = time.monotonic() + 5
-            if self.reap_native_if_ended(deadline):
-                return
-            self.native_group(deadline)
-            try:
-                os.killpg(self.native_record["pgid"], signum)
-            except ProcessLookupError:
-                pass
-            except PermissionError as error:
-                # Darwin can reject a group containing only an exited leader.
-                if error.errno != errno.EPERM or not self.reap_native_if_ended(deadline):
-                    raise
-                return
-            while time.monotonic() < deadline:
-                if self.reap_native_if_ended(deadline):
-                    return
-                time.sleep(0.05)
-        raise B1Error("FRESH_ANTIGRAVITY_GROUP_ALIVE")
+        self.native_code = self.process.stop()
 
     def close(self):
         cleanup_error = None
@@ -400,7 +346,8 @@ class Runner:
         if self.process is not None:
             for stream in (self.process.stdin, self.process.stdout):
                 try:
-                    stream.close()
+                    if stream is not None:
+                        stream.close()
                 except OSError:
                     pass
         if self.listener is not None:
@@ -418,7 +365,7 @@ class Runner:
             except (B1Error, OSError) as error:
                 cleanup_error = cleanup_error or error
         if self.owns_run and cleanup_error is None:
-            from .fresh_antigravity_end import verify_native_ended
+            from .fresh_antigravity_end import release_ready, reservation_hold, verify_native_ended
             observation = verify_native_ended(self.client, Path(self.plan["wrapper_root"]),
                                               self.run, runner_pid=os.getpid())
             _write_private(self.state / "native-ended.json", dict(
@@ -426,11 +373,21 @@ class Runner:
                 **self.expected, observation=observation))
             from .fresh_child import launch_task
             task, _ = launch_task(self.client)
-            if task is not None and task.get("spawn_id") != self.intent.get("child_spawn_id"):
+            if (task.get("spawn_id") if task is not None else None) != self.intent.get("child_spawn_id"):
                 raise B1Error("FRESH_CHILD_BINDING_MISMATCH")
             resources = task.get("resources", []) if task is not None else []
-            if resources:
-                asyncio.run(self.client.call("release_reservations", {"paths": resources}))
+            # Admission alone is not a native start. A refused or non-started
+            # resume must keep the earlier session's reservations intact.
+            resumed_without_native = (self.plan.get("resume_session_id") is not None
+                                      and observation.get("state") == "not-started")
+            if resources and self.resume_history_admitted and not resumed_without_native:
+                if observation.get("state") == "not-started":
+                    _write_private(self.state / "release-ready.json",
+                                   release_ready(self.client, self.run, self.intent, task, observation))
+                else:
+                    # Group shutdown does not cover an already reparented child.
+                    _write_private(self.state / "reservation-hold.json",
+                                   reservation_hold(self.client, self.run, self.intent, task, observation))
         if cleanup_error is not None:
             raise cleanup_error
 

@@ -46,13 +46,16 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | GET | `/api/fs/dirs` | optional `path` | root-scoped child directories |
 | GET | `/api/fs/dir-search` | `q`, optional `under` | work folder name search (API 41) |
 | GET | `/api/agents` | none | `{ts, agents}` |
+| GET | `/api/machine-resources` | none | [Machine resources and browsers](#machine-resources) |
+| POST | `/api/machine-resources/browsers/close` | `{id}` | Request local automation browser termination (API 79) |
 | GET | `/api/peer-snapshot` | none | Peer machines, agents, messages, and `parent_party` (API 73) |
 | GET / POST | `/api/computer-use` | Operator capability | [Launch permission](#computer-use-api) |
 | GET | `/api/agents/<name>/history-binding` | none | `{ok, agent}` (one agent's conversation-record binding, API 36) |
-| GET | `/api/graph` | `days`, `all` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
+| GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |
 | GET | `/api/agent-history` | `name` or `names`, `hours`, `include_pane_states` | agent event timeline |
 | GET | `/api/edge-messages` | `a`, `b`, `limit` | messages between two agents |
+| GET | `/api/mail/topic` | `topic`, `limit`, `before_id` or `after_id` | one topic's messages with every recipient (API 80) |
 | GET | `/api/messages-since` | `since`, `limit` | live mail events |
 | GET | `/api/annotations` | none | role / group / task map |
 | GET | `/api/deliverables` | `agent` | vault deliverables |
@@ -66,7 +69,29 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | POST | `/api/kill` | `{session, mode}` | kill / retire action |
 | POST | `/api/annotate` | `{name, role?, group?, task?}` | saved annotation |
 | POST | `/api/peer-relay/<machine>/api/agent-role` | `{name, role}` | save or clear a peer agent's role (API 73) |
+| GET | `/api/peer-relay/<machine>/api/machine-resources` | none | read peer pressure and automation browsers (API 79) |
+| POST | `/api/peer-relay/<machine>/api/machine-resources/browsers/close` | `{id}` | request peer automation browser termination (API 79) |
 | POST | `/api/spawn` | spawn payload | child launch result |
+
+## Machine resources
+
+The standard Dashboard advertises `machine_resources: true` on macOS and Linux/WSL. Direct requests apply to the host running that Dashboard.
+
+`GET /api/machine-resources` shares each sample for about 4.5 seconds. During a refresh, it returns the last sample immediately when one is available. The `ts` field is the sample time in Unix seconds. The `pressure` object contains `cores`, the one-minute `load1`, `load_per_core`, `memory_available_bytes`, `memory_total_bytes`, `tmp_free_bytes`, and `tmp_total_bytes`. Unavailable values are `null`. macOS estimates available memory from free, inactive and speculative pages. Linux uses `MemAvailable`.
+
+API 79 returns `pressure.gpu_utilization_percent` when a GPU reading is available. The value is an integer from 0 to 100. With multiple GPUs, it is the highest available reading. macOS uses `IOAccelerator`, and Linux/WSL uses `nvidia-smi`. Peer relay includes the same field. Saturation thresholds depend on load, memory, and `/tmp` space.
+
+`pressure.tmp_in_memory` is `true` when `/tmp` is mounted as tmpfs on Linux or WSL, and `false` otherwise.
+
+Each `browsers` row contains `id`, `pid`, `kind` (`headless` or `automation`), `agent`, `owner_active`, `age_seconds`, `cpu_percent`, `rss_bytes`, and `can_close`. The list includes headless Chromium browsers and browsers with `--remote-debugging-port`, `--remote-debugging-pipe`, or `--enable-automation`. Observed process ancestry takes precedence when identifying the owner. If ancestry is unavailable, the browser's working directory can identify the agent's worktree. Age, CPU and RSS are the main browser process's `ps` values. Unknown ownership, owner liveness or age is `null`. A failed process scan returns `browsers: null`.
+
+Send the displayed `{"id":"…"}` to `POST /api/machine-resources/browsers/close` over a loopback connection. The browser must have been observed as a descendant of a registered agent, and its owner must have been confirmed to have exited. The browser's current parent must be PID 1 or, on Linux/WSL, `systemd --user` running under the Dashboard's UID. The endpoint rechecks the owner and the current process identity, then sends one SIGTERM to the automation browser. HTTP 200 with `{"ok":true,"state":"signal_sent"}` acknowledges the signal. A non-loopback connection returns 403, and a vanished process returns 404. Unverified ownership, an unavailable roster, and other unmet cleanup conditions return 409. Unavailable process or signal facilities return 503.
+
+In API 79, prefix either endpoint path with `/api/peer-relay/<machine>` on the local Dashboard over loopback. Use the peer's `peer_id` from `/api/peer-snapshot` as `<machine>`. Peer Mail authenticates the connection with mTLS, and the destination Dashboard supplies the measurements and checks whether the browser can be closed. Use an `id` from the same peer's GET. An unsupported peer relay or machine-resources endpoint returns 404 `machine_resources_unsupported`. Unreachable Peer Mail returns 503 `peer_relay_unavailable`, and an unavailable destination Dashboard returns 503 `dashboard_unavailable`. A vanished browser returns 404 `browser_not_found`.
+
+If a relayed close returns 503, refresh the browser list before retrying because the destination may have processed the request.
+
+`saturation_reasons` lists active thresholds. `load` requires a per-core load of at least 1.5, `memory` requires less than 5% available memory, and `tmp` requires less free space than the smaller of 1 GiB or 5% of capacity. After 60 seconds of sustained pressure, the host sends one Mail alert to a parentless local agent with a running child. A definite Mail rejection lets the host try the next candidate. The host can send a new alert after five continuous minutes of healthy measurements for every threshold. The Mail lists processes with the highest CPU or RSS and their agent owners where known.
 
 ## Computer use API
 
@@ -92,7 +117,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"instance","api":75}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"instance","machine_resources":true,"api":83}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -102,7 +127,7 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 - `scope_mode` (since API 62) reports the Mail scope of the standard Dashboard. **`instance`** (new, default for fresh installs) identifies a single Mail roster with `mail_instance_id`; **`project`** (legacy, preserved on existing installs) uses per-project namespaces. Clients can treat a missing `scope_mode` field on older responses as `project` (legacy). Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
-The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–75, and fresh generations 34–50, 52, 53 and 55–75. It checks the generation before reading the selected scope.
+The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–83, and fresh generations 34–50, 52, 53 and 55–83. It checks the generation before reading the selected scope.
 
 | Adapter and Dashboard | Result |
 |---|---|
@@ -118,7 +143,7 @@ This path requires `AGENTSTACK_RUNTIME_MODE=fresh` and the protected `AGENTSTACK
 | URL | Fresh contract |
 |---|---|
 | `GET /api/version` | Existing name/version/api plus runtime_mode:fresh, mail_instance_id and capabilities. Gate features on capabilities, not the generation alone |
-| `GET /api/agents?days=&scope=live` | `{mail_instance_id,agents:[…]}`: bounded current directory, including retired rows, maximum5000. Rows carry mail_instance_id/mail_agent_id/name/program/provider/model/retired/state/running/last_active. days/scope are accepted for caller compatibility; no legacy history DB is consulted |
+| `GET /api/agents?days=&scope=live` | `{mail_instance_id,agents:[…]}`: bounded current directory, including retired rows, maximum5000. Rows carry mail_instance_id/mail_agent_id/name/program/provider/model/retired/state/running/last_active and `native_launch_unended`. days/scope are accepted for caller compatibility; no legacy history DB is consulted |
 | `GET /api/spawn-names` | Preserve names/adjectives/dirs/providers/models and Local URL index/key, harness and model. Default folders use configured SPAWN_DIRS or home, never a project key. Unconnected features have capabilities=false |
 | `GET /api/name-status?name=` / `GET /api/suggest-name?scientist=` | Existing `{name,status}` / `{name}` shapes, occupancy from the fresh directory including retired rows. Portraits are decorative |
 | `POST /api/spawn` | Existing task/dir/name/provider/model/harness/effort/helper_model/url_index/url_key/async, optional resources and dsh-only `dsh_approval_mode` (`hermes_permission` is rejected in fresh mode with `FRESH_SPAWN_FIELDS_INVALID`). Use standalone:true for no logical parent, or parent / parent_ref:{mail_instance_id,mail_agent_id} |
@@ -159,7 +184,9 @@ Cleanup requires exact ended/current/native records, the pinned socket/session/p
 
 The launch operation lock orders revalidation, retirement commit and the same pane's `kill-pane` ACK. No whole session is killed. Gone requires confirmed pane/process absence. The response preserves `ok/session/mode/actions`, adding I/A, `effects:{retire,tmux}` and `execution`. Only completed requested effects yield `ok:true,execution:completed`. A kill failure after retirement retains partial success with `ok:false` and a fixed error; uncertain ACK remains unknown and is not resent. Reading the same attempt returns its saved result. Retirement is not automatically undone, and another name/credential never substitutes for recovery.
 
-`GET /api/agents` fields `category/running/attached/observation` are display only. Every GET authenticates its owner. OS display work shares at most two process snapshots and one pane/client query each for at most two sockets, with a 250ms observation budget and a maximum five-second cache/single-flight. Missing, expired, changed or over-budget observations remain unknown (`running:null`, conservative `attached:true`). Writes never authorize from this cache and perform full checks. OS termination/scheduling can exceed the observation budget; actual OS timing needs its own acceptance. Unobserved retirement in PC proofs may take up to five seconds plus the effect race to be detected, so retirement does not promise immediate disconnection of every client.
+`GET /api/agents` fields `category/running/attached/observation` are display only. Every GET authenticates its owner. Each display refresh uses a one-second observation budget for up to two process snapshots and up to one pane query and one client query per socket, across at most 12 sockets. Only one refresh runs at a time, and observations can be reused for up to five seconds. Missing, expired, changed or over-budget observations remain unknown (`running:null`, conservative `attached:true`). Writes never authorize from this cache and perform full checks. OS termination and scheduling can exceed the observation budget, so verify actual OS timing separately. Unobserved retirement in PC proofs may take up to five seconds plus the effect race to be detected, so retirement does not promise immediate disconnection of every client.
+
+From API 81, every Fresh `GET /api/agents` row carries the boolean `native_launch_unended`. It is `true` for a non-retired row when the current launch has a verified native receipt, a matching tmux display route record, and no recorded end. It is `false` otherwise. Clients can use it for display even when `running:null`. Use `running` for OS liveness and the existing authorization checks for writes.
 
 History exposes neither raw transcripts, internal transcript/context/binding paths nor current operator/target credentials. This bounded text projection masks known current credentials/internal paths; it is not arbitrary-log secret detection. It changes no read/ACK, signal or Mail state. Uncertain resume/exit handoffs are not automatically retried; use the saved marker and manual procedure. After resume, the terminal child waits at most5 seconds to verify the transition from the same old receipt to the new current/native session; it never restarts the provider. App panes are never fabricated; missing/revoked pane/receipt/preparation is explicitly unavailable or refused. capabilities.terminal=true covers this PC path only, not R4 input, App, real-provider, installation or cutover acceptance.
 
@@ -169,7 +196,7 @@ The product assumes one person per machine whose agents trust each other. ORM re
 
 | URL | Shape and bounds |
 |---|---|
-| `/api/graph?all=&days=&spawn_only=` | Existing nodes/edges/spawn; maximum5000 agents/10000 edges. PC graph retains all kinds. Overflow is degraded. Spawn follows saved protected logical families, never a standalone preparation root. Lineage does not prove native startup or liveness |
+| `/api/graph?all=&days=&spawn_only=&topology_only=` | Existing nodes/edges/spawn; maximum5000 agents/10000 edges. PC graph retains all kinds. Overflow is degraded. Spawn follows saved protected logical families, never a standalone preparation root. Lineage does not prove native startup or liveness |
 | `/api/edge-messages?a=&b=&limit=` | `{ok,a,b,count,messages}`, maximum200, existing all-kind scope; body/read_ts/ack_ts are display only |
 | `/api/messages-since?since=&limit=` | `{ok,now,since,messages}`, maximum200/300 seconds back. Expand deliveries in chronological order |
 | `/api/agent-history?name=&names=&hours=` | Maximum200 Mail/registration/retirement events over168h with range/initial_state. No old provider logs or pane states |
@@ -230,6 +257,8 @@ API 58 can return a `personal_browser_status` entry `{reason, unavailable}` per 
 
 API 72 adds `browser.personal` to `GET /api/spawn-names` on macOS and WSL2 in standard project and Mail instance scopes. The object has `id` (the saved preference), `choices` (verified browser IDs and labels for this OS), and `status_by_harness`. Each status has `state`, `reason`, and `unavailable`. States are `absent`, `stopped`, `debugging`, `approval`, `ready`, `permission`, `interop`, `timeout`, and `unknown`. Approval allows the launch and asks the operator to respond in the browser. Use the capability to show My Browser. API 58's catalog and requests without a browser ID retain their legacy behavior.
 
+API 82 adds `browser.temporary_browser_name` to `GET /api/spawn-names`, returning `"Brave"` only on macOS when Google Chrome is not installed and Brave Browser is. `temporary` then opens an isolated Brave with `--isolated --executablePath <Brave>` and never uses a personal profile, cookies or credentials (no `--autoConnect`, `--userDataDir` or `--browserUrl`). With Chrome installed, without Brave, or off macOS the field is absent and Temporary stays Chrome. The phone catalog `GET /view/spawn` returns the same `temporary_browser_name` (only the value `"Brave"`) on the routes that offer `temporary`.
+
 `GET /api/browser-prefs` returns `personal_browser`, `public_profile`, `login_profiles`, and the read-only `managed_personal_browser` capability. Existing-session permission changes send a browser ID for a new personal-browser selection only when this capability is `true`. The browser defaults to `chrome`. Same-origin `POST /api/browser-prefs` accepts partial JSON updates and returns the saved fields with `ok: true` and `version: 3`. The supported IDs are `chrome`, `brave`, and `edge`. Updates to the browser preference work when ego lite is offline. Ego profile updates still validate against live profiles.
 
 Send `tools: {"browser_mode":"personal","personal_browser":"brave"}` to select the displayed browser for `POST /api/spawn`. The server rejects a stale ID or an unavailable browser before launch. This selection uses the shared DevTools MCP for Claude Code, Codex, dsh, Hermes and Antigravity. Managed permission changes use the same `personal_browser` field in `permission` with `browser_mode: "personal"`. An existing conversation reuses the browser ID in its launch record even if Settings changes later. Mobile New agent shows the same selected browser and per-harness readiness, and launches with the browser ID from the reviewed catalog. Manage the browser selection in Settings.
@@ -242,7 +271,7 @@ API33 adds dynamic Local providers with `dynamic_models: true` / `model_source: 
 
 API 27 separates a native connection's `id` from its `kind`. The `id` identifies the configured connection (for example, `strata` and `strata-epyc`); `kind` is `deepseek` or `strata` (the OpenCode Go connection `opencode-go` is `deepseek`). Send the catalog's exact `id` as `provider` in `POST /api/spawn`, together with the selected `model` and `harness`. Equal model IDs on different connections still select different servers. `label` and `server` are display metadata, never routing selectors. Existing `deepseek`/`strata` IDs remain valid. See [multiple connections](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-configuration.md#native-connections).
 
-The bundled NEW AGENT selects Model → Harness → Helper model → Effort. Untouched Effort and Use default send a supported concrete default reported by the catalog; a null, unknown, or unsupported default omits effort. The first candidate is not guessed as a default, and providers requiring explicit effort still require a selection. Same as main omits helper_model. Untouched Terminal omits headless to inherit the existing launch policy; only an explicit change sends it.
+The bundled NEW AGENT selects Model → Harness → Helper model → Effort. Untouched Effort and Use default send a supported concrete default reported by the catalog; a null, unknown, or unsupported default omits effort. The first candidate is not guessed as a default. When a provider requires effort but the catalog reports a default, the picker opens with that value selected; without a default it still requires an explicit selection. Same as main omits helper_model. Untouched Terminal omits headless to inherit the existing launch policy; only an explicit change sends it.
 
 API 23 includes explicitly configured DeepSeek (`provider=deepseek`) and Local (`provider=strata`, `locality=local`) in standard spawn. Use the model's `harnesses` availability and `efforts` / `default_effort` / `effort_source`. Capabilities come from checked local evidence, never trial effort settings. The normal catalog does not require managed task modes or attempt IDs. Missing runtimes and disabled opt-ins are unavailable.
 
@@ -593,6 +622,8 @@ Response:
 
 ## GET `/api/graph`
 
+API generation 48 adds `topology_only=1` (or `true`) in legacy and fresh modes. It returns empty `nodes`, deduplicated directed `{source, target}` communication `edges`, unchanged parent/child `spawn` relationships, and `topology_only: true` alongside the existing `timestamp_diagnostics`, `degraded` and `ts`. The `all` / `days` selection matches the full graph; communication never becomes evidence of parenthood. Per-node resume checks and runtime observations are omitted, allowing the cockpit to retain communication topology in its regular poll. When both projection flags are set, the existing `spawn_only=1` response takes precedence. Global mode keeps its viewpoint-specific activity contract, operator admission and required `view_as_agent_id`; this projection grants no broader visibility.
+
 API generation 26 adds the unnormalized `model_raw` field to `/api/graph` nodes. The dashboard displays `provider=strata` / `locality=local` with the existing Local hexagon and prefers `model_raw` when selecting a maker such as Qwen. Unknown makers keep an empty hexagon. Provider and locality meanings are unchanged.
 
 Query:
@@ -601,6 +632,8 @@ Query:
 | --- | --- | --- |
 | `days` | `4` | Period for mail / spawn history |
 | `all` | `0` | Include every agent with `1` / `true` |
+| `spawn_only` | `0` | Return only parent/child relationships with `1` / `true` |
+| `topology_only` | `0` | Return parent/child relationships and communication endpoints with `1` / `true` (API 48) |
 
 ```bash
 curl -s 'http://127.0.0.1:8770/api/graph?days=4&all=0'
@@ -671,6 +704,29 @@ curl -s 'http://127.0.0.1:8770/api/edge-messages?a=Parent&b=WindyFermi&limit=60'
 - `limit`: default `60`
 
 The response is `{ok, messages}`. Each message includes direction, subject, body, importance, and timestamp and is used by the NETWORK edge drawer.
+
+## GET `/api/mail/topic`
+
+```bash
+curl -s 'http://127.0.0.1:8770/api/mail/topic?topic=board-demo&limit=50'
+curl -s 'http://127.0.0.1:8770/api/mail/topic?topic=board-demo&limit=50&before_id=8410'
+curl -s 'http://127.0.0.1:8770/api/mail/topic?topic=board-demo&after_id=8452'
+```
+
+Since API 80, one Mail topic's messages can be read with every recipient's kind and read and ack times. An add-on that keeps a board per topic no longer has to gather `/api/edge-messages` pair by pair.
+
+- `topic`: required; 1-64 letters, digits, `-` or `_`, as Mail allows for a topic; matched without regard to case, as Mail's `fetch_topic` does
+- `limit`: default `50`, clamped to `1`-`200`
+- `before_id`: messages older than this id, newest first (without it, from the newest)
+- `after_id`: messages newer than this id, oldest first; asking again with the last id read skips none beyond `limit`
+- `before_id` and `after_id` do not go together. Numbers are non-negative decimal integers; an unknown key, a repeated key, an empty value or a number out of range is HTTP 400 `QUERY_INVALID`
+- When Mail cannot be read (an instance mismatch, for example) the answer is HTTP 503
+
+The response is `{ok, topic, order, count, has_more, messages, next_before_id | next_after_id}`. `order` is `newest_first` or `oldest_first`. When the page has messages, the last id is returned as `next_before_id` (`next_after_id` with `after_id`), and `has_more` is `true` when there are more. Each message has `id`, `ts`, `ts_unix`, `sender`, `subject`, `body_md`, `importance`, `ack_required`, `thread_id`, `reply_to` and `recipients`, which lists each recipient's `name`, `kind`, `read_ts` and `ack_ts`, `to` first, then `cc` and `bcc`.
+
+- Read and ack times change on older messages too, so `after_id` alone does not show them: re-read the page being shown.
+- Mail does not store a reply's direct parent, so `reply_to` is `null`; `thread_id` groups a conversation.
+- It reads this machine's Mail only. Because it lists bcc recipients, it is not available through the peer relay (`/api/peer-relay/`). The fresh and global runtimes do not serve it yet.
 
 ## GET `/api/messages-since`
 
@@ -1125,6 +1181,10 @@ Capabilities include `global_runtime_observation=1` and `operator_session=1`. Gl
 API 25: legacy managed `attempt_id` spawn/status requests are retired and return `unsupported_attempt`. Use standard `POST /api/spawn` and `GET /api/spawn-status?name=<name>`.
 
 ## Local dashboard UI routes
+
+Since API 83, `GET /api/travel-mode` reports the local Travel Mode state in legacy and fresh. `POST /api/travel-mode` accepts `{"mode":"idle","minutes":60}` to start or `{"mode":"off"}` to stop immediately. Both methods require a direct loopback connection and an `Origin` that matches the listener. The duration is a whole number from 1 to 120 minutes. Repeating a start cannot extend an existing lease. A safety refusal returns HTTP 409 with the current state.
+
+The response includes `mode` (`off`, `idle`, or `unknown`), `available`, `assertion_active`, `reason`, `remaining_seconds`, `power_source`, and `battery_percent`. Only `assertion_active: true` is evidence that the macOS idle sleep assertion is active. `null` means unverified. Telemetry releases the assertion at 20% battery or below, at serious or critical thermal pressure, on failed observation, when the last observed registered agent exits, or at the deadline. A legacy Codex App display snapshot alone cannot establish liveness. macOS enforces a watchdog of at most 16 seconds between successful checks. Renewal stays within the original deadline. A restarted dashboard starts off. `closed_display_supported` is always `false`.
 
 | Route | Purpose |
 | --- | --- |

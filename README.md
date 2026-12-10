@@ -35,6 +35,20 @@ ORRERY は 2 つの repository で構成されています。[`gyroid-eth/orrery
 
 Dashboard API 74 では、稼働中の dsh と Hermes の effort を変更でき、モデルの選択可否をエージェント一覧で確認できます。API 75 では、標準起動時にファイルのまとめ読みと予約を伴う一括編集の指示を追加できます。[Dashboard API リファレンス](docs/api.md)
 
+API 77 は macOS と Linux／WSL の負荷、メモリ、`/tmp` の空きを表示し、孤立した自動化ブラウザをローカル接続から閉じる操作に対応します。[マシンの状態とブラウザ](docs/api.md#machine-resources)
+
+API 78 では、Peer Mail で接続した別の機械の計測結果を読み、その機械の孤立した自動化ブラウザを閉じられます。[マシンの状態とブラウザ](docs/api.md#machine-resources)
+
+API 79 では、取得できる機械の計測結果に GPU 使用率が含まれます。[マシンの状態とブラウザ](docs/api.md#machine-resources)
+
+API 80 では、1 つの Mail トピックのメッセージを宛先ごとの既読・確認つきで読めます。[Mail トピックの読み取り](docs/api.md#get-apimailtopic)
+
+API 81 では、Fresh の未終了の起動を OS の稼働観測と区別して表示できます。[Fresh の観測](docs/api.md)
+
+API 82 では、Chrome のない macOS で Temporary が個人用プロファイルから隔離した Brave を選びます。[ブラウザーの起動契約](docs/api.md)
+
+API 83 では、Travel Mode で macOS のアイドルスリープを期限付きで抑止できます。[ローカルの電源操作](docs/api.md)
+
 新規に install した ORRERY Mail は、空のデータベースを初期化する時点で単一の
 canonical project と `namespace_metadata.scope_mode=instance` を書き込み、最初から
 **instance scope**（新しい方式）で始まります。切り替え作業は不要です。既存の

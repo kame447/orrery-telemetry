@@ -347,8 +347,8 @@ def test_instance_mixed_graph_promotes_one_verified_snapshot(instance_roster, mo
     assert sum("WITH inbound AS" in sql for sql in statements) == 1
 
 
-@pytest.mark.parametrize("spawn_only", [False, True])
-def test_graph_rejects_a_mail_scope_change_between_verification_and_read(instance_roster, monkeypatch, spawn_only):
+@pytest.mark.parametrize("spawn_only,topology_only", [(False, False), (True, False), (False, True)])
+def test_graph_rejects_a_mail_scope_change_between_verification_and_read(instance_roster, monkeypatch, spawn_only, topology_only):
     from dashboard import graph_data
 
     monkeypatch.setitem(sys.modules, "graph_data", graph_data)
@@ -364,10 +364,10 @@ def test_graph_rejects_a_mail_scope_change_between_verification_and_read(instanc
     monkeypatch.setattr(server, "_roster_scope", switch_after_verifying)
     with real_dashboard() as dashboard:
         with pytest.raises(HTTPError) as denied:
-            _get_json(dashboard, f"/api/graph?spawn_only={int(spawn_only)}")
+            _get_json(dashboard, f"/api/graph?spawn_only={int(spawn_only)}&topology_only={int(topology_only)}")
         assert denied.value.code == 503
         assert json.load(denied.value) == {"error": "mail_instance_scope_unavailable"}
-    key = ("graph", 4.0, False, spawn_only)
+    key = ("graph", 4.0, False, spawn_only, topology_only)
     retry = object()
     assert server._GRAPH_REUSE.get(key, lambda: retry) is retry
 

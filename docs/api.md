@@ -47,13 +47,16 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | GET | `/api/fs/dirs` | optional `path` | root-scoped child directories |
 | GET | `/api/fs/dir-search` | `q`, `under`（任意） | 作業フォルダ名の検索（API 41） |
 | GET | `/api/agents` | なし | `{ts, agents}` |
+| GET | `/api/machine-resources` | なし | [マシンの状態とブラウザ](#machine-resources) |
+| POST | `/api/machine-resources/browsers/close` | `{id}` | 自動化ブラウザへのローカル終了要求（API 79） |
 | GET | `/api/peer-snapshot` | なし | 接続コンピューター・エージェント・メッセージと `parent_party`（API 73） |
 | GET / POST | `/api/computer-use` | operator capability | [起動世代の権限](#computer-use-api) |
 | GET | `/api/agents/<name>/history-binding` | なし | `{ok, agent}`（1人分の会話の記録の binding、API 36） |
-| GET | `/api/graph` | `days`, `all` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
+| GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |
 | GET | `/api/agent-history` | `name` または `names`, `hours`, `include_pane_states` | agent event timeline |
 | GET | `/api/edge-messages` | `a`, `b`, `limit` | 二者間 messages |
+| GET | `/api/mail/topic` | `topic`, `limit`, `before_id` または `after_id` | 1 つの topic の messages と全宛先（API 80） |
 | GET | `/api/messages-since` | `since`, `limit` | live mail events |
 | GET | `/api/annotations` | なし | role / group / task map |
 | GET | `/api/deliverables` | `agent` | vault deliverables |
@@ -67,7 +70,29 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | POST | `/api/kill` | `{session, mode}` | kill / retire action |
 | POST | `/api/annotate` | `{name, role?, group?, task?}` | saved annotation |
 | POST | `/api/peer-relay/<machine>/api/agent-role` | `{name, role}` | 接続先の role を保存または解除（API 73） |
+| GET | `/api/peer-relay/<machine>/api/machine-resources` | なし | 接続先の負荷と自動化ブラウザ（API 79） |
+| POST | `/api/peer-relay/<machine>/api/machine-resources/browsers/close` | `{id}` | 接続先の自動化ブラウザへの終了要求（API 79） |
 | POST | `/api/spawn` | spawn payload | child launch result |
+
+## Machine resources
+
+標準 Dashboard は macOS と Linux／WSL で `machine_resources: true` を返します。直接呼ぶ場合はその Dashboard が動くホストが対象です。
+
+`GET /api/machine-resources` は約 4.5 秒間サンプルを共有します。更新中に最後のサンプルがあれば、その結果をすぐ返します。`ts` は観測時刻の Unix 秒です。`pressure` は `cores`、1 分平均の `load1`、`load_per_core`、`memory_available_bytes`、`memory_total_bytes`、`tmp_free_bytes`、`tmp_total_bytes` を返します。取得できない値は `null` です。macOS の利用可能メモリは free、inactive、speculative ページからの推定値です。Linux は `MemAvailable` を使います。
+
+API 79 は GPU 使用率を取得できた場合に `pressure.gpu_utilization_percent` を返します。0〜100 の整数で、複数の GPU では取得できた値の最大を返します。macOS は `IOAccelerator`、Linux／WSL は `nvidia-smi` を使います。この値は中継の応答にも含まれ、飽和の判定には使いません。
+
+Linux／WSL で `/tmp` が tmpfs としてマウントされている場合、`pressure.tmp_in_memory` は `true` です。その他の場合は `false` です。
+
+`browsers` の各行は `id`、`pid`、`kind`（`headless`／`automation`）、`agent`、`owner_active`、`age_seconds`、`cpu_percent`、`rss_bytes`、`can_close` を持ちます。対象はヘッドレスの Chromium 系ブラウザと、`--remote-debugging-port`、`--remote-debugging-pipe`、`--enable-automation` のいずれかが付いたブラウザです。持ち主は観測したプロセスの親子関係を優先し、そこから判定できない場合はブラウザの作業ディレクトリが属するエージェントの worktree を使います。稼働時間、CPU、RSS はブラウザ本体の `ps` 値です。持ち主、稼働時間、または所有者の生存状態が不明なら該当する値は `null`、プロセス一覧の取得に失敗すると `browsers` が `null` です。
+
+`POST /api/machine-resources/browsers/close` はループバック接続から一覧の `{"id":"…"}` を受け付けます。登録済みエージェントの子孫として観測された自動化ブラウザが対象です。PID 1、または Linux／WSL で Dashboard と同じ UID の `systemd --user` に引き取られ、持ち主の終了を確認できた場合に閉じられます。終了要求の直前に持ち主とプロセスの実体を再確認し、対象に SIGTERM を一度送ります。HTTP 200 の `{"ok":true,"state":"signal_sent"}` はシグナルの送信結果です。ループバック以外の接続は 403、対象が消えた場合は 404、持ち主やその終了を確認できない場合など、停止条件を満たさない場合は 409 を返します。プロセス一覧やシグナル送信を利用できない場合は 503 を返します。
+
+API 79 では、手元の Dashboard のループバック接続から `/api/peer-relay/<machine>` を両方のパスの先頭に付けて呼べます。`<machine>` は `/api/peer-snapshot` の `peer_id` です。Peer Mail が mTLS で接続を認証し、接続先の Dashboard が自身の計測結果を返し、終了条件を再確認します。POST には同じ peer の GET で得た `id` を使います。接続先のマシンリソース API または中継が未対応なら 404 `machine_resources_unsupported`、接続先の Peer Mail に接続できなければ 503 `peer_relay_unavailable`、接続先の Dashboard に接続できなければ 503 `dashboard_unavailable` を返します。対象が消えた場合は 404 `browser_not_found` を返します。
+
+中継した終了要求が 503 を返した場合は、宛先で処理済みの可能性があるため、再試行する前にブラウザ一覧を取得し直してください。
+
+`saturation_reasons` は `load`（コアあたり 1.5 以上）、`memory`（利用可能量が総量の 5% 未満）、`tmp`（空き容量が 1 GiB と総量の 5% の小さい方を下回る）の該当項目です。飽和が 60 秒続くと、親がおらず稼働中の子を持つローカルエージェントに Mail を 1 通送ります。Mail が送信を明示的に拒否した場合は次の候補に送ります。すべての閾値を評価できる正常な状態が 5 分続くと、次の飽和で再び通知できます。本文に CPU または RSS の大きいプロセスと分かる範囲の持ち主を載せます。
 
 ## computer use API
 
@@ -93,7 +118,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"instance","api":75}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"scope_mode":"instance","machine_resources":true,"api":83}
 ```
 
 version の解決順は [インストール](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md#version)を参照してください。
@@ -103,7 +128,7 @@ version の解決順は [インストール](https://github.com/gyroid-eth/orrer
 
 - `scope_mode` は API 62 から通常 Dashboard が返す Mail のスコープです。**`instance`（新しい方式・新規 install の既定）** は `mail_instance_id` で識別する単一の Mail 台帳、**`project`（古い方式・既存環境で維持）** は従来の project 単位の台帳です。`scope_mode` が無い旧応答は `project`（古い方式）として扱えます。範囲の判定には `scope_mode` を使います。instance 設定と Mail DB が一致しない場合は `503 mail_instance_scope_unavailable` を返します。
 
-ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–75 と、fresh の API 34–50、52、53、55–75 に対応します。API 世代を検証してから次の範囲で読みます。
+ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–83 と、fresh の API 34–50、52、53、55–83 に対応します。API 世代を検証してから次の範囲で読みます。
 
 | アダプターと Dashboard | 結果 |
 |---|---|
@@ -119,7 +144,7 @@ ChatGPT の読み取りアダプターは、通常（standard）の API 37–50�
 | URL | fresh の契約 |
 |---|---|
 | `GET /api/version` | 既存 `name/version/api` に `runtime_mode:fresh`、`mail_instance_id`、`capabilities` を追加。API 番号だけで利用可と判断しない |
-| `GET /api/agents?days=&scope=live` | `{mail_instance_id,agents:[…]}`。有限の現役台帳（retired も含む、最大5000）。各行に `mail_instance_id/mail_agent_id/name/program/provider/model/retired/state/running/last_active`。days/scope は旧caller互換で受けるが、旧履歴DBの探索はしない |
+| `GET /api/agents?days=&scope=live` | `{mail_instance_id,agents:[…]}`。有限の現役台帳（retired も含む、最大5000）。各行に `mail_instance_id/mail_agent_id/name/program/provider/model/retired/state/running/last_active` と `native_launch_unended`。days/scope は旧caller互換で受けるが、旧履歴DBの探索はしない |
 | `GET /api/spawn-names` | 既存 names/adjectives/dirs/providers/models と Local の URL index/key、harness、model を維持。folder 既定は設定済み SPAWN_DIRS または home。project key を使わない。未接続の機能は capabilities=false |
 | `GET /api/name-status?name=`・`GET /api/suggest-name?scientist=` | 旧形 `{name,status}`／`{name}`。retired を含む新台帳で占有を判定。portrait は装飾だけ |
 | `POST /api/spawn` | 既存 task/dir/name/provider/model/harness/effort/helper_model/url_index/url_key/async、optional resources と dsh 専用の `dsh_approval_mode` を受ける（`hermes_permission` は fresh では `FRESH_SPAWN_FIELDS_INVALID` で拒否）。親なしは `standalone:true`、親付きは `parent` または `parent_ref:{mail_instance_id,mail_agent_id}` |
@@ -160,7 +185,9 @@ Claude と Codex は receipt の transcript の末尾最大2 MiBを既存 parser
 
 launch operation lock内で再検査→退役commit→同paneの`kill-pane` ACKを順序付けます。session全体をkillしません。goneは正確なpane/process不在を確認した場合だけです。応答は既存`ok/session/mode/actions`にI/A、`effects:{retire,tmux}`、`execution`を追加し、両effect完了時だけ`ok:true,execution:completed`です。退役後kill失敗は部分成功を保持して`ok:false`と固定error、ACK不明はunknownで再送しません。同attemptの再読は保存結果だけを返します。退役を自動取消したり、別名/資格でやり直したりしません。
 
-`GET /api/agents`の`category/running/attached/observation`は表示専用です。各GETはowner認証を行い、OS表示は共有snapshot最大2回、最大2socketのpane/client列挙各1回、250ms観測予算と最大5秒cache/single-flightで制限します。未取得・予算切れ・期限切れ・変更時はunknown（`running:null`、保守的な`attached:true`）。表示値はwriteの認可に使わず、操作時は全再検査します。250msにはOS終了待ちやscheduleの超過余地があり、実OS時間は個別の受入結果です。PC期限付きproofで未観測の退役は最大5秒＋effect競合まで遅れ得るため、retireを全接続の即時遮断とは説明しません。
+`GET /api/agents`の`category/running/attached/observation`は表示専用です。各GETはowner認証を行います。1 回の表示観測は、プロセスのスナップショット最大 2 回と、最大 12 ソケットのペイン／クライアント一覧取得各 1 回を、1 秒の予算で行います。観測は同時に 1 回だけ実行し、結果は最大 5 秒再利用します。未取得・予算切れ・期限切れ・変更時はunknown（`running:null`、保守的な`attached:true`）。表示値はwriteの認可に使わず、操作時は全再検査します。OS の終了待ちやスケジューリングで観測予算を超える場合があり、実 OS 時間は個別に検証します。PC期限付きproofで未観測の退役は最大5秒＋effect競合まで遅れ得るため、retireを全接続の即時遮断とは説明しません。
+
+API 81 から、Fresh の `GET /api/agents` の各行に真偽値 `native_launch_unended` を追加します。退役していない行で、現在の起動の native receipt と表示用の tmux 経路の記録を照合でき、終了記録がない場合に `true` を返します。それ以外は `false` です。`running:null` の場合も表示に使えます。OS の稼働状態は `running` を参照し、操作の認可は既存の検査を行ってください。
 
 history は raw transcript、内部 transcript/context/binding path、現在の operator/target 資格を返しません。本文は既知の現在資格／内部 path を伏せた有限 text 投影であり、任意のログ全体に対する秘密検出ではありません。read/ACK／signal／Mail 状態も変更しません。resume/exit の不明 handoff を自動再試行せず、保存 marker と手順で解決します。resume 後の terminal child は同じ旧 receipt から新 current/native への遷移を最大5秒だけ待って再検査し、provider 自体を起動し直しません。App の pane を捏造せず、pane/receipt/準備の欠落や失効は明示 unavailable／拒否です。`capabilities.terminal=true` はこの PC 経路だけであり、R4 入力・App・実 provider・導入／切替の受入完了を意味しません。
 
@@ -170,7 +197,7 @@ history は raw transcript、内部 transcript/context/binding path、現在の 
 
 | URL | 外形と上限 |
 |---|---|
-| `/api/graph?all=&days=&spawn_only=` | 既存 nodes/edges/spawn、最大5000 agent・10000辺。PC graph は既存どおり全 kind。上限超過は degraded。spawn は保存済みの保護 family の論理親だけで、standalone の準備元を親へ推測しない。lineage は native 起動／生存の証明ではない |
+| `/api/graph?all=&days=&spawn_only=&topology_only=` | 既存 nodes/edges/spawn、最大5000 agent・10000辺。PC graph は既存どおり全 kind。上限超過は degraded。spawn は保存済みの保護 family の論理親だけで、standalone の準備元を親へ推測しない。lineage は native 起動／生存の証明ではない |
 | `/api/edge-messages?a=&b=&limit=` | `{ok,a,b,count,messages}`、最大200件、既存の全 kind、body/read_ts/ack_ts は表示だけ |
 | `/api/messages-since?since=&limit=` | `{ok,now,since,messages}`、最大200件、遡り最大300秒。各配送を展開し時系列順に返す |
 | `/api/agent-history?name=&names=&hours=` | 最大200件・最大168hの Mail／登録／retire のイベントと range/initial_state。旧 provider log や pane state は参照しない |
@@ -242,6 +269,8 @@ API 58 は、Mac と WSL で Chrome DevTools MCP の My Chrome を使うハー�
 
 API 72 は、macOS と WSL2 の通常運用で、project と Mail instance の両方の `GET /api/spawn-names` に `browser.personal` を追加します。`id` は保存済みの設定、`choices` はその OS で動作確認済みのブラウザーの ID と表示名、`status_by_harness` はハーネスごとの状態です。状態は `{state, reason, unavailable}` で、`absent`、`stopped`、`debugging`、`approval`、`ready`、`permission`、`interop`、`timeout`、`unknown` を返します。`approval` では起動でき、接続は利用者がブラウザー上で許可します。My Browser の表示にはこの項目を使います。従来のカタログと ID を省略した起動リクエストは従来どおりです。
 
+API 82 は、macOS で Google Chrome が無く Brave Browser がある場合だけ、`GET /api/spawn-names` の `browser.temporary_browser_name` に `"Brave"` を返します。このとき `temporary` は `--isolated --executablePath <Brave>` の隔離 Brave で開き、個人用のプロファイル・cookie・資格情報は使いません（`--autoConnect`・`--userDataDir`・`--browserUrl` は付けません）。Chrome があるとき、Brave が無いとき、macOS 以外では項目がなく、従来どおりの Temporary Chrome です。スマホの `GET /view/spawn` のカタログでは、`temporary` を選べる route にだけ同じ `temporary_browser_name`（値は `"Brave"` のみ）を返します。
+
 `GET /api/browser-prefs` は `personal_browser`、`public_profile`、`login_profiles` と、読み取り専用の対応フラグ `managed_personal_browser` を返します。既存セッションの権限変更で新たに My Browser を選ぶ場合、このフラグが `true` のときだけブラウザー ID を送ります。ブラウザーの既定は `chrome` です。同一オリジンの `POST /api/browser-prefs` は JSON の部分更新を受け付け、保存した値を `ok: true`、`version: 3` とともに返します。ID は `chrome`、`brave`、`edge` です。ego lite が停止中でもブラウザーの設定は保存できます。ego lite のプロフィールを更新するときは、起動中の ego lite に照会します。
 
 `POST /api/spawn` の `tools: {"browser_mode":"personal","personal_browser":"brave"}` で、画面で確認したブラウザーを指定します。保存済みの設定と異なる場合や接続できない場合は起動を拒否します。Claude Code、Codex、dsh、Hermes、Antigravity は共通の DevTools MCP を使います。権限変更では、`permission` の `browser_mode: "personal"` と併せて `personal_browser` を指定します。会話の再開では、その後設定が変わっても起動記録の ID を使います。 スマホの New agent は同じハーネス別の状態とブラウザーを表示し、発行済みのカタログに対応する ID で起動します。ブラウザーは PC の Settings で選びます。
@@ -254,7 +283,7 @@ API33では `dynamic_models: true` / `model_source: server` の動的Localを追
 
 API 27ではnative接続の`id`と`kind`を分けます。`id`は設定した接続先そのもの（例：`strata`と`strata-epyc`）、`kind`は`deepseek`または`strata`です（OpenCode Go の接続 `opencode-go` は `deepseek`）。catalogが返した`id`を`POST /api/spawn`の`provider`へそのまま送り、選んだ`model`と`harness`も送ります。同じmodel IDでも接続IDが異なれば別の接続先です。`label`と`server`は表示用で、経路の判定には使いません。旧`deepseek`/`strata`はそのまま使えます。[複数接続の設定](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#native-connections)を参照してください。
 
-同梱 NEW AGENT も Model → Harness → Helper model → Effort の順で選択します。未操作・Use default では catalog が報告した有効な具体 effort を送り、既定が null・不明・候補外なら effort を省略します。候補先頭を既定と推測せず、effort 必須の provider は明示選択を要求します。Helper model は Same as main なら省略します。Terminal は未操作なら headless を省略して現行の起動方針を継承し、明示操作時だけ送ります。
+同梱 NEW AGENT も Model → Harness → Helper model → Effort の順で選択します。未操作・Use default では catalog が報告した有効な具体 effort を送り、既定が null・不明・候補外なら effort を省略します。候補先頭を既定と推測しません。effort 必須の provider でも catalog が既定を報告していれば画面はその値を選んだ状態で開き、既定が無ければ明示選択を要求します。Helper model は Same as main なら省略します。Terminal は未操作なら headless を省略して現行の起動方針を継承し、明示操作時だけ送ります。
 
 API 23 では、明示設定された DeepSeek (`provider=deepseek`) と Local (`provider=strata`, `locality=local`) も標準 spawn の候補です。モデルの `harnesses` にある `available` と `efforts` / `default_effort` / `effort_source` を使います。能力はローカルの検証済み cache 由来で、試運転の effort 設定を既定値へ転用しません。通常の catalog は managed task mode や attempt ID を要求しません。runtime 未準備や opt-in 無効の候補を起動可能とは表示しません。
 
@@ -606,6 +635,8 @@ response:
 
 ## GET `/api/graph`
 
+API 世代48では、legacy / fresh に `topology_only=1`（または `true`）を追加します。`nodes` は空配列、`edges` は重複を除いた方向付きの `{source, target}` だけ、`spawn` は従来と同じ親子関係を返します。`topology_only: true` と既存の `timestamp_diagnostics` / `degraded` / `ts` も返します。`all` / `days` の対象範囲は通常の graph と同じで、通信の有無を親子関係へ変換しません。ノードごとの会話再開可否・状態観測を省くため、コックピットが通信関係を継続表示する定期取得に使えます。`spawn_only=1` を同時に指定した場合は既存の `spawn_only` 応答を優先します。global は既存の視点別 activity API のままで、operator admission と `view_as_agent_id` が必要です。この projection を全体の閲覧権限へ読み替えません。
+
 API 世代26では `/api/graph` の node に正規化前の `model_raw` を追加します。`provider=strata` / `locality=local` を既存の Local 六角形で表示し、`model_raw` を優先して Qwen などの maker を選びます。未知の maker は空の六角形です。provider / locality の意味は変わりません。
 
 query:
@@ -614,6 +645,8 @@ query:
 | --- | --- | --- |
 | `days` | `4` | mail / spawn history の期間 |
 | `all` | `0` | `1` / `true` で全 agent を含める |
+| `spawn_only` | `0` | `1` / `true` で親子関係だけを返す |
+| `topology_only` | `0` | `1` / `true` で親子関係と通信の接続先だけを返す（API 48） |
 
 ```bash
 curl -s 'http://127.0.0.1:8770/api/graph?days=4&all=0'
@@ -684,6 +717,29 @@ curl -s 'http://127.0.0.1:8770/api/edge-messages?a=Parent&b=WindyFermi&limit=60'
 - `limit`: 既定 `60`
 
 response は `{ok, messages}` です。message item は direction、subject、body、importance、timestamp を含み、NETWORK の edge drawer が使います。
+
+## GET `/api/mail/topic`
+
+```bash
+curl -s 'http://127.0.0.1:8770/api/mail/topic?topic=board-demo&limit=50'
+curl -s 'http://127.0.0.1:8770/api/mail/topic?topic=board-demo&limit=50&before_id=8410'
+curl -s 'http://127.0.0.1:8770/api/mail/topic?topic=board-demo&after_id=8452'
+```
+
+API 80 から、1 つの Mail トピックのメッセージを、宛先ごとの種類と既読・確認の時刻つきで読めます。トピックごとに掲示板を持つアドオンなどが、二者間の `/api/edge-messages` を組ごとに集めずに済みます。
+
+- `topic`: 必須。Mail の topic と同じく英数字・`-`・`_` の 1〜64 文字。大文字・小文字は区別しません（Mail の `fetch_topic` と同じ）
+- `limit`: 既定 `50`。`1`〜`200` の範囲に丸めます
+- `before_id`: この id より古いメッセージを新しい順に返す（省略時は最新から）
+- `after_id`: この id より新しいメッセージを古い順に返す。最後に読んだ id で問い合わせ直せば、`limit` を超える新着も取りこぼさない
+- `before_id` と `after_id` は同時に指定できない。数値は 0 以上の 10 進の整数だけで、知らない key・同じ key の重複・空の値・範囲外の数値は HTTP 400 `QUERY_INVALID`
+- Mail を読めないとき（instance の不一致など）は HTTP 503
+
+response は `{ok, topic, order, count, has_more, messages, next_before_id | next_after_id}` です。`order` は `newest_first` か `oldest_first` です。messages が 1 件以上あれば、末尾の id を `next_before_id`（`after_id` のときは `next_after_id`）として返し、さらに続きがあるときは `has_more` が `true` になります。message item は `id`、`ts`、`ts_unix`、`sender`、`subject`、`body_md`、`importance`、`ack_required`、`thread_id`、`reply_to`、`recipients` を含みます。`recipients` は `to`・`cc`・`bcc` の順に、各宛先の `name`、`kind`、`read_ts`、`ack_ts` を並べます。
+
+- 既読・確認の時刻は古いメッセージでも後から変わるので、`after_id` だけでは分かりません。表示中のページを読み直してください。
+- Mail は返信の直接の親を保存していないため、`reply_to` は `null` です。まとまりは `thread_id` で分かります。
+- この機械の Mail だけを読みます。bcc の宛先も返すので、接続先への中継（`/api/peer-relay/`）からは読めません。fresh と global の動作方式では、まだ使えません。
 
 ## GET `/api/messages-since`
 
@@ -1145,6 +1201,12 @@ API 25: 旧 managed の `attempt_id` による起動・状態照会は廃止し�
 | `POST /api/mobile-serve` | preview の `action` と `revision` を JSON で確認。WSL の同一 origin のローカルブラウザーが対象 |
 | `GET /api/wsl-anchor` | legacy dashboard の WSL 保持状態と更新経過時間を表示 |
 | `POST /api/wsl-anchor/lease` | 表示中の dashboard ページが `id` で保持を更新し、`release` で解放 |
+| `GET /api/travel-mode` | Travel Mode の状態を取得（ローカル Cockpit） |
+| `POST /api/travel-mode` | `{"mode":"idle","minutes":60}` で開始、`{"mode":"off"}` で即時停止 |
+
+API 83 から、Travel Mode は legacy と fresh で利用できます。loopback 接続と待ち受け先に一致する `Origin` が GET と POST の両方に必要です。対応する macOS で最大120分、1分単位で設定します。抑止中に開始を繰り返しても期限は延びません。`assertion_active` が `true` のときだけ有効と表示し、確認できなければ `null` を返します。状態は `mode`（`off`、`idle`、`unknown`）、`available`、`reason`、`remaining_seconds`、`power_source`、`battery_percent` で返します。安全条件で操作が拒否された場合は 409 と状態を返します。
+
+macOS のアイドルスリープ抑止だけを使います。バッテリー残量20%以下、熱状態が serious または critical、観測の失敗、最後の確認済み登録agentの終了、または期限切れで停止します。登録済みの tmux プロセスを観測し、legacy の Codex App の表示用 snapshot 単独では継続しません。OS に最長16秒のタイムアウトを設定し、観測が続く間だけ元の終了時刻を超えない範囲で更新します。dashboard の再起動後は OFF です。`closed_display_supported` は常に `false` です。
 
 画面での操作は [スマホ用画面](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md) と [WSL の診断](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-troubleshooting.md) を参照してください。
 

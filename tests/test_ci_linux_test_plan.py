@@ -8,6 +8,8 @@ import pytest
 from scripts import ci_linux_test_plan as plan
 
 
+# The measured Ubuntu plan: 2355 reviewed cases plus 34 portable global protocol cases.
+EXPECTED_UBUNTU_CASES = 2389
 REQUIRED_MACOS_CASES = {
     "tests/test_install_mail_update.py::test_update_back_to_the_previous_candidate_reuses_its_render",
     "tests/test_install_mail_update.py::test_reinstalling_the_same_build_with_mail_stopped_reuses_its_render",
@@ -27,7 +29,7 @@ def evidence(tmp_path):
 
 def test_verified_split_accepts_exactly_the_measured_batch(evidence):
     ubuntu = plan.ubuntu_cases()
-    assert len(ubuntu) == 2355
+    assert len(ubuntu) == EXPECTED_UBUNTU_CASES
     assert sum(case.startswith("tests/test_install_mail_update.py::") for case in ubuntu) == 48
     assert plan.MACOS_CASES == REQUIRED_MACOS_CASES
     assert plan.MACOS_CASES.isdisjoint(ubuntu)
@@ -249,7 +251,7 @@ def test_ubuntu_file_partition_keeps_every_reviewed_case_and_protected_macos_cas
     expected = {case.split("::", 1)[0] for case in plan.ubuntu_cases()}
     assert set.union(*files) == expected
     assert sum(sum(case.split("::", 1)[0] in shard for case in plan.ubuntu_cases())
-               for shard in files) == 2355
+               for shard in files) == EXPECTED_UBUNTU_CASES
     assert plan.ubuntu_cases().isdisjoint(plan.MACOS_CASES)
     assert [set(plan.ubuntu_shard_files(i)) for i in (1, 2)] == files
 

@@ -1,0 +1,10 @@
+{
+  "42": ["chrome", "--headless=new", "--user-data-dir", "/fixture/trees/Cobalt/Profile One"],
+  "43": ["chrome", "--type=renderer", "--headless=new"],
+  "44": ["chrome", "--enable-automation", "--user-data-dir=/fixture/trees/Cobalt/Another"],
+  "45": ["chrome", "--headless=new"],
+  "46": ["chrome", "--remote-debugging-port=9876"],
+  "47": ["chrome", "--remote-debugging-pipe"],
+  "48": ["chrome", "--user-data-dir=/fixture/trees/Cobalt/Personal"],
+  "49": ["chrome"]
+}

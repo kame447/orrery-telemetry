@@ -56,7 +56,7 @@ def test_scoped_legacy_list_status_and_get_keep_stopped_agents():
             invoke("orrery_get_agent", {"name": name}, backend, "legacy", project_key=PROJECT)
 
 
-@pytest.mark.parametrize("api", [999, 76, 77, 54, 51, 0, -1, True, "39", None])
+@pytest.mark.parametrize("api", [999, 54, 51, 0, -1, True, "39", None])
 def test_unknown_generations_fail_before_reading_any_roster(api):
     backend = Backend({**VERSION, "api": api})
     with pytest.raises(DashboardError):

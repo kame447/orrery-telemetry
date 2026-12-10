@@ -333,6 +333,10 @@ def main(argv=None):
     resolve.add_argument('--wrapper-root', required=True)
     resolve.add_argument('--launch-id', required=True)
     resolve.add_argument('--confirm-ended', action='store_true', required=True)
+    release = commands.add_parser('release-native-reservations')
+    for flag in ('context', 'wrapper-root', 'launch-id'):
+        release.add_argument('--' + flag, required=True)
+    release.add_argument('--confirm-descendants-stopped', action='store_true', required=True)
     options = parser.parse_args(argv)
 
     async def run():
@@ -350,6 +354,12 @@ def main(argv=None):
         return await client.call(options.tool, json.loads(sys.stdin.read(MAX_REQUEST_BYTES + 1)),
                                  request_id=options.request_id)
     try:
+        if options.command == 'release-native-reservations':
+            from .fresh_antigravity_end import release_native_reservations
+            result = release_native_reservations(FreshBoundClient(options.context), options.wrapper_root,
+                options.launch_id, confirm_descendants_stopped=options.confirm_descendants_stopped)
+            print(canonical(result))
+            return 0
         if options.command == 'resolve-ended':
             from .fresh_end import resolve_ended
             result = resolve_ended(FreshBoundClient(options.context), options.wrapper_root,
@@ -393,7 +403,7 @@ def main(argv=None):
         print(canonical(asyncio.run(run())))
         return 0
     except B1Error as error:
-        if options.command == 'resolve-ended':
+        if options.command in {'resolve-ended', 'release-native-reservations'}:
             print(canonical(dict(ok=False, code=error.code, launch_id=options.launch_id)))
             return 2
         if options.command in {'proxy', 'launch', 'resume', 'session-hook', 'notifications', 'watch-fresh', 'harness-hook'}:
@@ -408,7 +418,7 @@ def main(argv=None):
                         else {'code': error.code, **error.details}))
         return 1
     except (OSError, ValueError, TypeError):
-        if options.command == 'resolve-ended':
+        if options.command in {'resolve-ended', 'release-native-reservations'}:
             print(canonical(dict(ok=False, code='FRESH_RESOLVE_OBSERVATION_UNAVAILABLE', launch_id=options.launch_id)))
             return 2
         if options.command in {'proxy', 'launch', 'resume', 'session-hook', 'notifications', 'watch-fresh', 'harness-hook'}:

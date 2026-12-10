@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Cooperative, per-user admission control for foreground heavy commands."""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+MAX_SLOTS = 2
+RETRY_SECONDS = 2.0
+TEMPFAIL = 75
+
+
+def memory_state():
+    if sys.platform == "darwin":
+        try:
+            value = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                capture_output=True, text=True, timeout=1, check=True,
+            ).stdout.strip()
+            return {"1": "normal", "2": "warning", "4": "critical"}.get(value, "unknown")
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+    if sys.platform.startswith("linux"):
+        try:
+            entries = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    entries[key] = int(value.split()[0])
+            total, available = entries["MemTotal"], entries["MemAvailable"]
+            if total <= 0 or not 0 <= available <= total:
+                return "unknown"
+            ratio = available / total
+            return "critical" if ratio < 0.05 else "warning" if ratio < 0.15 else "normal"
+        except (OSError, ValueError, KeyError, IndexError):
+            return "unknown"
+    return "unknown"
+
+
+def budget(cpus, load1, load5, memory):
+    if (not cpus or cpus < 1 or load1 is None or load5 is None
+            or not all(math.isfinite(x) and x >= 0 for x in (load1, load5))
+            or memory not in ("normal", "warning", "critical")):
+        return 0, "observation-unavailable"
+    if memory == "critical":
+        return 0, "memory-critical"
+    if load1 / cpus >= 1.5:
+        return 0, "load-critical"
+    if memory == "warning" or load1 / cpus >= 0.8 or load5 / cpus >= 1.0:
+        return 1, "constrained"
+    return min(MAX_SLOTS, max(1, cpus // 4)), "normal"
+
+
+def observe():
+    cpus = os.cpu_count()
+    try:
+        load1, load5, _ = os.getloadavg()
+    except OSError:
+        load1 = load5 = None
+    memory = memory_state()
+    limit, reason = budget(cpus, load1, load5, memory)
+    return {"cpus": cpus, "load1": load1, "load5": load5, "memory": memory,
+            "limit": limit, "reason": reason}
+
+
+def open_state(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        os.close(fd)
+        raise PermissionError("resource state must be owned by this user and private (0700)")
+    return fd
+
+
+def open_lock(directory, name):
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                 0o600, dir_fd=directory)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_nlink != 1):
+        os.close(fd)
+        raise PermissionError("invalid resource lock file")
+    return fd
+
+
+def try_lock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return False
+        raise
+
+
+def admission(directory, *, claim):
+    # Sample before acquiring the short bookkeeping lock; never run a probe
+    # or a user command with the bookkeeping lock held.
+    status = observe()
+    gate = open_lock(directory, "admission.lock")
+    free = []
+    retained = None
+    try:
+        if not try_lock(gate):
+            return None, {**status, "running": None, "admission": "bookkeeping-busy"}
+        running = 0
+        for index in range(MAX_SLOTS):
+            fd = open_lock(directory, f"slot-{index}.lock")
+            try:
+                locked = try_lock(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+            if locked:
+                free.append(fd)
+            else:
+                running += 1
+                os.close(fd)
+        if claim and running < status["limit"] and free:
+            retained = free.pop(0)
+        reason = status["reason"] if status["limit"] == 0 else (
+            "capacity" if running >= status["limit"] else "available")
+        return retained, {**status, "running": running, "admission": reason}
+    finally:
+        for fd in free:
+            os.close(fd)
+        os.close(gate)
+
+
+def execute(command, lease):
+    # Keep the slot for the foreground child, including while forwarding a
+    # termination signal. An inherited descriptor also covers an unexpected
+    # supervisor exit as long as the child retains it.
+    child = None
+    pending = []
+    handled = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    previous = {}
+
+    def forward(signum, _frame):
+        if child is None:
+            pending.append(signum)
+        elif child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+    try:
+        for sig in handled:
+            previous[sig] = signal.signal(sig, forward)
+        try:
+            child = subprocess.Popen(command, pass_fds=(lease,))
+        except FileNotFoundError:
+            print("resource-governor: command not found", file=sys.stderr)
+            return 127
+        except OSError as exc:
+            print(f"resource-governor: {exc}", file=sys.stderr)
+            return 126
+        for sig in pending:
+            forward(sig, None)
+        rc = child.wait()
+        return rc if rc >= 0 else 128 - rc
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        # Close, not LOCK_UN: descendants retaining the inherited descriptor
+        # should conservatively keep the lease until it is closed there too.
+        os.close(lease)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-dir", type=Path,
+                        default=Path.home() / ".agentstack/runtime/resource-governor",
+                        help="override the coordination domain (for isolated tests)")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("status", help="report observed load, memory and occupied slots as JSON")
+    run = sub.add_parser("run", help="wait for admission, then run one foreground command")
+    run.add_argument("--wait-seconds", type=float, default=600)
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    if args.action == "run":
+        command = args.command
+        if command[:1] == ["--"]:
+            command = command[1:]
+        if not command or not math.isfinite(args.wait_seconds) or args.wait_seconds < 0:
+            run.error("a command and a finite, nonnegative wait are required")
+    try:
+        directory = open_state(args.state_dir)
+        try:
+            if args.action == "status":
+                _, status = admission(directory, claim=False)
+                print(json.dumps(status, sort_keys=True))
+                return 0
+            deadline = time.monotonic() + args.wait_seconds
+            last = None
+            while True:
+                lease, status = admission(directory, claim=True)
+                if lease is not None:
+                    return execute(command, lease)
+                reason = status["admission"]
+                if reason != last:
+                    print(f"resource-governor: waiting ({reason})", file=sys.stderr)
+                    last = reason
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return TEMPFAIL
+                time.sleep(min(RETRY_SECONDS, remaining))
+        finally:
+            os.close(directory)
+    except KeyboardInterrupt:
+        return 130
+    except OSError as exc:
+        print(f"resource-governor: {exc}", file=sys.stderr)
+        return TEMPFAIL
+
+
+if __name__ == "__main__":
+    sys.exit(main())
