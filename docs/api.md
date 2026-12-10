@@ -267,7 +267,7 @@ API 49 は `GET /api/spawn-names` にハーネス別の `browser_modes` を追�
 
 API 58 は、Mac と WSL で Chrome DevTools MCP の My Chrome を使うハーネスに応じて、`personal_browser_status` に `{reason, unavailable}` を返します。理由がある間、起動画面の自動選択は一時ブラウザー、利用できなければ Off になります。`unavailable: true` は接続先の Chrome が停止中か、リモートデバッグに接続できないことを示し、その場合だけ My Chrome を無効にします。Mac で Chrome が停止中の場合は `/Applications` と `~/Applications` を確認し、どちらにも Google Chrome が見つからなければインストール方法を案内します。確認の結果が更新されても、利用者が選んだ方式は保持します。
 
-API 72 は、macOS と WSL2 の通常運用で、project と Mail instance の両方の `GET /api/spawn-names` に `browser.personal` を追加します。`id` は保存済みの設定、`choices` はその OS で動作確認済みのブラウザーの ID と表示名、`status_by_harness` はハーネスごとの状態です。状態は `{state, reason, unavailable}` で、`absent`、`stopped`、`debugging`、`approval`、`ready`、`permission`、`interop`、`timeout`、`unknown` を返します。`approval` では起動でき、接続は利用者がブラウザー上で許可します。My Browser の表示にはこの項目を使います。従来のカタログと ID を省略した起動リクエストは従来どおりです。
+API 72 は、macOS と WSL2 の通常運用で、project と Mail instance の両方の `GET /api/spawn-names` に `browser.personal` を追加します。`id` は保存済みの設定、`choices` は両ホストで選べるブラウザー ID と表示名、`status_by_harness` はハーネスごとの状態です。状態は `{state, reason, unavailable}` で、`absent`、`stopped`、`debugging`、`approval`、`ready`、`permission`、`interop`、`timeout`、`unknown` を返します。`approval` では起動でき、接続は利用者がブラウザー上で許可します。My Browser の表示にはこの項目を使います。従来のカタログと ID を省略した起動リクエストは従来どおりです。
 
 API 82 は、macOS で Google Chrome が無く Brave Browser がある場合だけ、`GET /api/spawn-names` の `browser.temporary_browser_name` に `"Brave"` を返します。このとき `temporary` は `--isolated --executablePath <Brave>` の隔離 Brave で開き、個人用のプロファイル・cookie・資格情報は使いません（`--autoConnect`・`--userDataDir`・`--browserUrl` は付けません）。Chrome があるとき、Brave が無いとき、macOS 以外では項目がなく、従来どおりの Temporary Chrome です。スマホの `GET /view/spawn` のカタログでは、`temporary` を選べる route にだけ同じ `temporary_browser_name`（値は `"Brave"` のみ）を返します。
 
@@ -1169,6 +1169,8 @@ curl -s 'http://127.0.0.1:8770/api/spawn-status?name=WindyFermi'
 ```
 
 `state` は `launching / ready / failed`。`failed` のとき `error` と `detail`（launcher の末尾ログ）が入り、同期 spawn が返すものと同じ内容です。記録は 30 分保持し、未知の名前は 404 です。`name` を省略すると保持中の全件を返します。dashboard と [ORRERY cockpit](https://github.com/gyroid-eth/orrery) の NEW AGENT はこの経路を使い、modal を即閉じて結果を toast で出します。`async` を付けない呼び出しは従来どおり判定まで待ちます。
+
+launcher が起動時に Codex のモデル移行画面を検出すると、`failed` になります。失敗理由 `codex_model_migration` は別のモデルを選ぶよう案内します。
 
 ## 関連文書
 

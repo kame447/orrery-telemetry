@@ -932,6 +932,18 @@ def _display_tmux_identity():
 def _observe_display_tmux() -> tuple[dict, bool]:
     complete = True
 
+    def read_inventory(*formats):
+        nonlocal complete
+        try:
+            batch = getattr(_legacy_tmux_consumer(), "dashboard_inventory", None)
+            if batch is None:
+                return None
+            output = batch(*formats)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return None
+        complete &= all(value is not None for value in output.values())
+        return output
+
     def read(args: list[str]) -> str:
         nonlocal complete
         output = _tmux_stdout(args)
@@ -941,12 +953,13 @@ def _observe_display_tmux() -> tuple[dict, bool]:
         return output
 
     # The socket can stay the same while a session or its active pane changes.
-    # Retry a mismatched inventory once. Individual command failures retain
+    # Retry a mismatch once with individual reads. Command failures retain
     # the existing partial-read behavior and never enter the shared cache.
-    for _ in range(2):
+    rows, consistent = _read_tmux_state(
+        read, verify_generation=True, read_inventory=read_inventory,
+    )
+    if complete and not consistent:
         rows, consistent = _read_tmux_state(read, verify_generation=True)
-        if consistent or not complete:
-            break
     _prune_runtime_cache(rows)
     return rows, complete and consistent
 
@@ -969,13 +982,14 @@ def tmux_state() -> dict:
 
 def _read_tmux_state(
     read: Callable[[list[str]], str], *, verify_generation: bool = False,
+    read_inventory: Callable[..., dict[str, str | None] | None] | None = None,
 ) -> tuple[dict, bool]:
     sessions: dict[str, dict] = {}
     expected_panes: dict[str, str] = {}
     matched_panes: set[str] = set()
     consistent = True
 
-    fields = [
+    session_fields = [
         "#{session_name}",
         "#{session_created}",
         "#{session_activity}",
@@ -988,13 +1002,30 @@ def _read_tmux_state(
         "#{" + claude_history.CONVERSATION_RESUME_OPTION + "}",
         "#{" + _CLAUDE_CONVERSATION_TOOLS_ENV + "}",
     ]
+    pane_fields = [
+        "#{session_name}",
+        "#{window_active}#{pane_active}",
+        "#{pane_current_command}",
+        "#{pane_pid}",
+        "cwd=#{pane_current_path}",
+        "#{pane_title}",
+    ]
+    client_fields = ["#{client_session}", "#{client_tty}"]
     if verify_generation:
-        fields.append(_TMUX_ACTIVE_PANE_WITNESS)
-    fmt = SEP.join(fields)
-    for line in read(["list-sessions", "-F", fmt]).splitlines():
+        session_fields.append(_TMUX_ACTIVE_PANE_WITNESS)
+        pane_fields.insert(0, _TMUX_ACTIVE_PANE_WITNESS)
+        client_fields.append(_TMUX_CLIENT_SESSION_WITNESS)
+    session_format, pane_format, client_format = map(SEP.join, (session_fields, pane_fields, client_fields))
+    inventory = read_inventory(session_format, pane_format, client_format) if read_inventory else None
+
+    def lines(*args: str) -> list[str]:
+        output = read(list(args)) if inventory is None else inventory[args[0]]
+        return (output or "").splitlines()
+
+    for line in lines("list-sessions", "-F", session_format):
         parts = _split_tmux_fields(line)
         if verify_generation:
-            if len(parts) != len(fields) or not re.fullmatch(r"\$\d+/%\d+/\d+/\d+", parts[-1]):
+            if len(parts) != len(session_fields) or not re.fullmatch(r"\$\d+/%\d+/\d+/\d+", parts[-1]):
                 consistent = False
                 continue
             expected_panes[parts[0]] = parts[-1]
@@ -1023,21 +1054,10 @@ def _read_tmux_state(
         }
 
     # アクティブウィンドウのアクティブペインだけを採用 (title last + maxsplit)
-    fields = [
-        "#{session_name}",
-        "#{window_active}#{pane_active}",
-        "#{pane_current_command}",
-        "#{pane_pid}",
-        "cwd=#{pane_current_path}",
-        "#{pane_title}",
-    ]
-    if verify_generation:
-        fields.insert(0, _TMUX_ACTIVE_PANE_WITNESS)
-    fmt = SEP.join(fields)
-    for line in read(["list-panes", "-a", "-F", fmt]).splitlines():
-        parts = _split_tmux_fields(line, len(fields) - 1)
+    for line in lines("list-panes", "-a", "-F", pane_format):
+        parts = _split_tmux_fields(line, len(pane_fields) - 1)
         if verify_generation:
-            if len(parts) != len(fields):
+            if len(parts) != len(pane_fields):
                 consistent = False
                 continue
             witness, *parts = parts
@@ -1069,15 +1089,11 @@ def _read_tmux_state(
             sessions[name]["cwd"] = cwd
             sessions[name]["title"] = title
 
-    fields = ["#{client_session}", "#{client_tty}"]
-    if verify_generation:
-        fields.append(_TMUX_CLIENT_SESSION_WITNESS)
-    fmt = SEP.join(fields)
-    for line in read(["list-clients", "-F", fmt]).splitlines():
+    for line in lines("list-clients", "-F", client_format):
         parts = _split_tmux_fields(line)
         if verify_generation:
             row = sessions.get(parts[0])
-            if len(parts) != len(fields) or row is None or parts[-1] != f"{row['session_id']}/{row['server_pid']}":
+            if len(parts) != len(client_fields) or row is None or parts[-1] != f"{row['session_id']}/{row['server_pid']}":
                 consistent = False
                 continue
         if len(parts) < 2:
@@ -1269,12 +1285,18 @@ def _agent_process_pid(
     return None
 
 
-def _action_process_births(pids, *, require_running=False):
+def _action_process_births(pids, *, require_running=False, display=False):
     if not pids:
         return {}
     columns = "pid=,stat=,lstart=" if require_running else "pid=,lstart="
+    if display and sys.platform == "darwin" and len(pids) > 1:
+        # Darwin ps pays more for a multi-PID selector than for these
+        # inexpensive columns across the process table.
+        args = ["-axo", columns]
+    else:
+        args = ["-p", ",".join(map(str, sorted(pids))), "-o", columns]
     try:
-        out = subprocess.run(["ps", "-p", ",".join(map(str, sorted(pids))), "-o", columns],
+        out = subprocess.run(["ps", *args],
                              env={**os.environ, "LC_ALL": "C"}, capture_output=True, text=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
         return {}
@@ -1284,7 +1306,9 @@ def _action_process_births(pids, *, require_running=False):
         if require_running and (len(parts) != 3 or parts[1].startswith(("T", "t", "Z", "X"))):
             continue
         if len(parts) >= 2 and parts[0].isascii() and parts[0].isdigit():
-            births[int(parts[0])] = parts[-1].strip()
+            pid = int(parts[0])
+            if pid in pids:
+                births[pid] = parts[-1].strip()
     return births
 
 
@@ -4285,7 +4309,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         and row["name"] not in unbound_panes
         if (fields := _action_launch_fields(sessions[row["name"]], row["program"], process_tree)) is not None
     }
-    births = _action_process_births({pid for fields in action_launches.values() for pid in fields[3:5]})
+    births = _action_process_births(
+        {pid for fields in action_launches.values() for pid in fields[3:5]}, display=True,
+    )
     for row in rows:
         fields = action_launches.get(row["name"])
         revision = _action_launch_revision(fields, births)
@@ -11864,6 +11890,15 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
 
     # Only a complete composer suffix can supersede old modal text. Numbered
     # choices use the same pointer, but are not an ordinary input prompt.
+    def codex_footer_rows(rows):
+        # Codex 0.175 frames the input with a rule on each side. The border
+        # under the prompt belongs to the input box, not to the status fields.
+        # The blank separator is kept: it distinguishes a composer from a draft.
+        start = next((i for i, row in enumerate(rows) if row.strip()), len(rows))
+        if start < len(rows) and rule(rows[start]):
+            return rows[:start] + rows[start + 1:]
+        return rows
+
     composer = None
     verified_codex = None
     codex_warning_suffix = claude_warning_suffix = False
@@ -11875,7 +11910,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
         suffix = lines[index + 1:]
         is_codex = lines[index].startswith("›")
         if is_codex:
-            verified_codex = codex_composer_footer(suffix, prompt[1])
+            verified_codex = codex_composer_footer(codex_footer_rows(suffix), prompt[1])
             if verified_codex is None:
                 start = index + 1
                 if not _codex_empty_prompt(prompt[1]):
@@ -11885,7 +11920,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
                 warning = _notice_rows(lines, fenced_rows, start, _CODEX_USAGE_WARNING_RE, limit=5)
                 if warning:
                     footer = [row for i, row in enumerate(suffix, index + 1) if i not in warning]
-                    verified_codex = codex_composer_footer(footer, prompt[1])
+                    verified_codex = codex_composer_footer(codex_footer_rows(footer), prompt[1])
                     codex_warning_suffix = verified_codex is not None
             if verified_codex:
                 composer = index
@@ -11916,6 +11951,13 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     current = lines[:composer] if composer is not None else lines[:]
     while current and (not current[-1].strip() or (not extended_codex_footer and rule(current[-1]))):
         current.pop()
+    if (codex_composer and composer > 0 and current
+            and composer - 1 not in fenced_rows and rule(current[-1])):
+        # The rule directly above a Codex prompt is the input box's top border,
+        # so the work block is read from the rows above the box.
+        current.pop()
+        while current and not current[-1].strip():
+            current.pop()
     claude_decorated = claude_warning_suffix
     if (composer is not None and composer > 0 and lines[composer].startswith("❯")
             and rule(lines[composer - 1]) and current
@@ -11927,7 +11969,8 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
 
     # Only complete native queue chrome may expose the work block above it.
     queue_removed = False
-    if codex_composer and current and current[-1].rstrip() == '    ⇧← edit last queued message':
+    if (codex_composer and current and current[-1].rstrip() in (
+            '    ⇧← edit last queued message', '    shift+← edit last queued message')):
         start = len(current) - 2
         while start >= 0 and current[start].startswith('  '):
             start -= 1
@@ -12377,7 +12420,7 @@ def _valid_permission_request(permission):
     sid = permission.get("history_session_id")
     return (isinstance(sid, str) and _PERMISSION_HISTORY_ID.fullmatch(sid) is not None
             and ("computer_use" not in fields or permission["computer_use"] in ("off", "view", "control"))
-            and ("browser_mode" not in fields or permission["browser_mode"] in ("off", "temporary", "personal"))
+            and ("browser_mode" not in fields or permission["browser_mode"] in agent_card.BROWSER_MODES)
             and ("personal_browser" not in permission or (
                 permission.get("browser_mode") == "personal" and _valid_personal_browser(permission["personal_browser"])))
             and ("browser_use" not in fields or type(permission["browser_use"]) is bool))
@@ -14184,6 +14227,13 @@ def _spawn_browser_catalog():
         }
         ego_catalog["dsh_full_access_reason"] = (
             tools.ego_harness_reason("dsh", legacy_new_spawn=legacy, sandbox="danger-full-access") or ego["reason"])
+        # The Hermes permission select changes the terminal backend, so the
+        # parented reason alone is not enough.  These two fields let the
+        # picker apply the same parented-and-local rule as harness_child.
+        ego_catalog["hermes_workspace_reason"] = (
+            tools.ego_harness_reason("hermes", legacy_new_spawn=legacy, sandbox="inherit") or ego["reason"])
+        ego_catalog["hermes_full_access_reason"] = (
+            tools.ego_harness_reason("hermes", legacy_new_spawn=legacy, sandbox="local") or ego["reason"])
     if wsl and ego["state"] == "ready":
         ego_catalog["reason"] = (unavailable.get("ego", {}).get("reason") or
                                  "On WSL2, ego lite uses a private Windows shim for supported legacy launches.")
@@ -17405,7 +17455,7 @@ def _collect_local_peer_edges(db_path: str, known_labels: set[str], limit: int =
                 return []
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
             retired_clause = "r.retired_at IS NULL AND " if "retired_at" in cols else ""
-            s_prog = "COALESCE(s.program, '')" if "program" in cols else "''"
+            s_prog = "COALESCE(program, '') = 'peer-mail' OR " if "program" in cols else ""
             r_prog = "COALESCE(r.program, '')" if "program" in cols else "''"
             rows = conn.execute(
                 f"SELECT m.id, s.name AS sender_name, r.name AS recipient_name,"
@@ -17413,9 +17463,10 @@ def _collect_local_peer_edges(db_path: str, known_labels: set[str], limit: int =
                 f" FROM messages m JOIN agents s ON m.sender_id = s.id"
                 f" JOIN message_recipients mr ON mr.message_id = m.id"
                 f" JOIN agents r ON mr.agent_id = r.id"
-                f" WHERE ({s_prog} = 'peer-mail' OR instr(s.name, '@') > 0)"
+                # Resolve the senders once so messages can use the sender index.
+                f" WHERE m.sender_id IN (SELECT id FROM agents WHERE {s_prog}instr(name, '@') > 0)"
                 f" AND {retired_clause}{r_prog} != 'peer-mail' AND instr(r.name, '@') = 0"
-                f" ORDER BY m.created_ts DESC, m.id DESC LIMIT ?",
+                " ORDER BY m.created_ts DESC, m.id DESC, mr.agent_id ASC LIMIT ?",
                 (max(limit * 2, limit),),
             ).fetchall()
     except sqlite3.Error:
