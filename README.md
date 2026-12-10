@@ -35,11 +35,7 @@ ORRERY は 2 つの repository で構成されています。[`gyroid-eth/orrery
 
 Dashboard API 74 では、稼働中の dsh と Hermes の effort を変更でき、モデルの選択可否をエージェント一覧で確認できます。API 75 では、標準起動時にファイルのまとめ読みと予約を伴う一括編集の指示を追加できます。[Dashboard API リファレンス](docs/api.md)
 
-API 77 は macOS と Linux／WSL の負荷、メモリ、`/tmp` の空きを表示し、孤立した自動化ブラウザをローカル接続から閉じる操作に対応します。[マシンの状態とブラウザ](docs/api.md#machine-resources)
-
-API 78 では、Peer Mail で接続した別の機械の計測結果を読み、その機械の孤立した自動化ブラウザを閉じられます。[マシンの状態とブラウザ](docs/api.md#machine-resources)
-
-API 79 では、取得できる機械の計測結果に GPU 使用率が含まれます。[マシンの状態とブラウザ](docs/api.md#machine-resources)
+`GET /api/version` が `machine_resources: true` を返す環境（macOS・Linux／WSL）では、負荷、メモリ、`/tmp` の空き、取得できる機械の GPU 使用率を計測し、孤立した自動化ブラウザのローカル終了や Peer Mail 経由の別マシン計測・終了要求に対応します。[マシンの状態とブラウザ](docs/api.md#machine-resources)
 
 API 80 では、1 つの Mail トピックのメッセージを宛先ごとの既読・確認つきで読めます。[Mail トピックの読み取り](docs/api.md#get-apimailtopic)
 
@@ -79,3 +75,15 @@ canonical project と `namespace_metadata.scope_mode=instance` を書き込み�
 | **HTTP API・フック・内部契約を調べたい** | [開発者向け文書](docs/README.md) · [Dashboard API リファレンス](docs/api.md) · [Hooks と運用 helper](docs/hooks.md) |
 | **開発に参加・テストを実行したい** | [開発と試験（CONTRIBUTING）](CONTRIBUTING.md) · [変更履歴（CHANGELOG）](CHANGELOG.md) |
 | **ライセンスと同梱コンポーネントの来歴を確認したい** | [ライセンス（LICENSE）](LICENSE) · [第三者コンポーネントと同梱 Mail の来歴](docs/third-party.md) |
+
+---
+
+## ライセンス
+
+ORRERY Telemetry は **Apache License 2.0 と "Commons Clause" License Condition v1.0**（[LICENSE](LICENSE)）の下で公開しています。OSI の意味での open source ではなく、source-available です。
+
+- **許可なくできること**: 使う（会社の仕事での利用を含む）、変える、移植する、fork する、無償で配る、plug-in やサービスを作る。
+- **許可が要ること（売ること）**: ソフトウェア、またはその価値の全部か大部分がソフトウェアから来る製品・サービスを売ること（有料の hosting、有料のサポートやコンサルティングを含む）。
+- **無保証**: ソフトウェアは現状のまま提供され、明示・黙示を問わずいかなる保証もありません。
+
+これまでの版は PolyForm Perimeter License 1.0.1 のままです。販売の許可については maintainer（gyroid）に GitHub で連絡してください。
