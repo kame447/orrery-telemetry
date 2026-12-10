@@ -439,7 +439,7 @@ def test_native_repeated_calls_share_one_health_check(native, monkeypatch):
         assert counts.get("whois") == 100
 
         counts.clear()
-        runtime._verify_interval = 3600.0  # independent of how fast the runner executes the 100 calls
+        runtime._verify_interval = daemon_runtime.VERIFY_TTL_SECONDS  # the controlled clock keeps proof age deterministic
         runtime._drop_proof()
         assert calls() == [[] for _ in range(100)]
         assert counts.get("health_check") == 1
