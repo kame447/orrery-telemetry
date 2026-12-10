@@ -203,6 +203,10 @@ def test_unreadable_personal_skill_keeps_the_product_skills(tmp_path, monkeypatc
 
 @pytest.mark.parametrize('program', ['dsh', 'hermes'])
 def test_generation_reads_personal_skills_at_each_launch(tmp_path, monkeypatch, program):
+    # Do not borrow a real ~/.agents/skills fallback from the developer's host.
+    isolated_home = tmp_path / 'home'
+    isolated_home.mkdir()
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: isolated_home))
     mail = tmp_path / 'mail.json'
     private(mail, {'mcpServers': {'orrery-mail': {'command': '/fixture/proxy'}}})
     generator = tmp_path / 'generator.py'
@@ -224,6 +228,12 @@ def test_generation_reads_personal_skills_at_each_launch(tmp_path, monkeypatch, 
     document = child.read(tmp_path / 'input.json')
     child.generate_plan(document, {'python': sys.executable})
     assert child.read(tmp_path / 'input.json')['personal_skills_home'] is None
+    fallback = isolated_home / '.agents' / 'skills' / 'log'
+    fallback.mkdir(parents=True)
+    document = child.read(tmp_path / 'input.json')
+    child.generate_plan(document, {'python': sys.executable})
+    expected_fallback = str(fallback.parent.parent) if program == 'dsh' else None
+    assert child.read(tmp_path / 'input.json')['personal_skills_home'] == expected_fallback
 
 
 @pytest.mark.parametrize('program', ['dsh','hermes'])
