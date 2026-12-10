@@ -31,6 +31,7 @@ from . import pairing
 from .config import APPROVAL_LOCAL, AUTH_PAIRING, SCOPE_MESSAGE, SCOPE_READ, SCOPE_SPAWN, SPAWN_PROVIDERS, GatewayConfig
 from .dashboard import DashboardClient, DashboardError
 from . import model as scope_model
+from . import spawn_catalog
 
 log = logging.getLogger("orrery_chatgpt_mcp")
 
@@ -332,8 +333,8 @@ class ToolRegistry:
             {
                 "name": "orrery_status",
                 "title": "ORRERY connection status",
-                "description": "Report whether this gateway reaches the local ORRERY dashboard, its API generation, and which capabilities this connection has. Use first when anything fails.",
-                "inputSchema": _schema({}, []),
+                "description": "Report whether this gateway reaches the local ORRERY dashboard, its API generation, and which capabilities this connection has. Set include_spawn_catalog to discover available providers, models, harnesses and efforts. Use first when anything fails.",
+                "inputSchema": _schema({"include_spawn_catalog": {"type": "boolean", "default": False}}, []),
                 "annotations": read_ann,
                 "securitySchemes": _security(self._config, SCOPE_READ),
             },
@@ -375,8 +376,11 @@ class ToolRegistry:
                         {
                             "task": {"type": "string", "minLength": 1, "maxLength": MAX_TASK_CHARS, "description": "Task for the new agent"},
                             "directory": {"type": "string", "enum": dirs, "description": "Operator-approved directory alias"},
-                            "provider": {"type": "string", "enum": list(SPAWN_PROVIDERS), "default": "claude"},
-                            "model": {"type": "string", "pattern": f"^{MODEL_RE.pattern}$", "description": "Formal model id; omit for the configured default"},
+                            "provider": {"type": "string", "pattern": f"^{spawn_catalog.PROVIDER_RE.pattern}$", "default": "claude",
+                                         "description": "Provider ID from orrery_status.spawn_providers (e.g. claude, codex, gemini, deepseek, gemma-local)"},
+                            "model": {"type": "string", "pattern": f"^{spawn_catalog.MODEL_RE.pattern}$", "description": "Exact model ID from the catalog; omit for the configured default"},
+                            "harness": {"type": "string", "enum": ["claude-code", "codex-cli", "antigravity", "dsh", "hermes"], "description": "Optional harness; omit for the catalog default"},
+                            "effort": {"type": "string", "pattern": f"^{spawn_catalog.EFFORT_RE.pattern}$", "description": "Optional model-specific reasoning effort"},
                             "name": _NAME_PROP,
                             "worktree": {"type": "boolean", "default": True, "description": "Run in an isolated git worktree"},
                         },
@@ -497,7 +501,10 @@ class ToolRegistry:
         return mode, instance, agents
 
     def _status(self, principal: Principal, args: dict) -> dict:
-        self._only(args, set())
+        self._only(args, {"include_spawn_catalog"})
+        include_catalog = args.get("include_spawn_catalog", False)
+        if not isinstance(include_catalog, bool):
+            raise ToolError("invalid_arguments", "include_spawn_catalog must be boolean")
         try:
             version = self._dashboard.version()
             dashboard = {"reachable": True, "version": _clip(version.get("version"), 32), "api": _int_or_none(version.get("api"))}
@@ -512,6 +519,9 @@ class ToolRegistry:
         except DashboardError as exc:
             dashboard = {"reachable": False, "error": str(exc)}
         profile_state, recipient_names = self._recipient_snapshot(principal)
+        providers = []
+        if include_catalog and self._config.spawn_enabled and SCOPE_SPAWN in principal.scopes and dashboard["reachable"]:
+            providers = spawn_catalog.public_catalog(self._dash(self._dashboard.spawn_catalog))
         return {
             "gateway": {"name": "orrery-chatgpt-mcp", "version": __version__},
             "dashboard": dashboard,
@@ -537,6 +547,7 @@ class ToolRegistry:
                 "message_sender": "a dedicated orrery-daemon Mail identity configured by the operator; agent owner tokens are never used",
             },
             "spawn_directories": sorted(self._config.spawn_dirs) if self._config.spawn_enabled else [],
+            **({"spawn_providers": providers} if include_catalog else {}),
         }
 
     def _list_agents(self, principal: Principal, args: dict) -> dict:
@@ -595,7 +606,7 @@ class ToolRegistry:
 
     # -- spawn ---------------------------------------------------------------
     def _spawn_preview(self, principal: Principal, args: dict) -> dict:
-        self._only(args, {"task", "directory", "provider", "model", "name", "worktree"})
+        self._only(args, {"task", "directory", "provider", "model", "name", "worktree", "harness", "effort"})
         task = args.get("task")
         if not isinstance(task, str) or not task.strip() or len(task) > MAX_TASK_CHARS:
             raise ToolError("invalid_arguments", f"task must be 1..{MAX_TASK_CHARS} characters")
@@ -605,11 +616,33 @@ class ToolRegistry:
         if not isinstance(alias, str) or alias not in self._config.spawn_dirs:
             raise ToolError("invalid_arguments", "directory must be one of the operator-approved aliases", data={"allowed": sorted(self._config.spawn_dirs)})
         provider = args.get("provider", "claude")
-        if provider not in SPAWN_PROVIDERS:
-            raise ToolError("invalid_arguments", f"provider must be one of {list(SPAWN_PROVIDERS)}")
+        if not isinstance(provider, str) or not spawn_catalog.PROVIDER_RE.fullmatch(provider):
+            raise ToolError("invalid_arguments", "provider must be a dashboard provider ID")
         model = args.get("model")
-        if model is not None and (not isinstance(model, str) or not MODEL_RE.fullmatch(model)):
+        model_re = MODEL_RE if provider in SPAWN_PROVIDERS else spawn_catalog.MODEL_RE
+        if model is not None and (not isinstance(model, str) or not model_re.fullmatch(model)):
             raise ToolError("invalid_arguments", "model must be a formal model id")
+        harness, effort = args.get("harness"), args.get("effort")
+        if harness is not None and (not isinstance(harness, str) or harness not in
+                (*spawn_catalog.NATIVE_HARNESSES.values(), *spawn_catalog.MANAGED_HARNESSES)):
+            raise ToolError("invalid_arguments", "harness must be a supported harness ID")
+        if effort is not None and (not isinstance(effort, str) or not spawn_catalog.EFFORT_RE.fullmatch(effort)):
+            raise ToolError("invalid_arguments", "effort must be a reasoning effort ID")
+        selection = {}
+        if provider in SPAWN_PROVIDERS:
+            if harness is not None and harness != spawn_catalog.NATIVE_HARNESSES[provider]:
+                raise ToolError("invalid_arguments", "harness does not match the provider")
+            harness = spawn_catalog.NATIVE_HARNESSES[provider]
+            if model:
+                selection["model"] = model
+            if effort is not None:
+                selection["effort"] = effort
+        else:
+            try:
+                selection, harness = spawn_catalog.resolve(
+                    self._dash(self._dashboard.spawn_catalog), provider, model, harness, effort)
+            except ValueError as exc:
+                raise ToolError("invalid_arguments", str(exc)) from None
         worktree = args.get("worktree", True)
         if not isinstance(worktree, bool):
             raise ToolError("invalid_arguments", "worktree must be boolean")
@@ -630,17 +663,19 @@ class ToolRegistry:
             "task": task,
             "worktree": worktree,
             "async": True,
+            **selection,
         }
         authority = None
-        if self._config.auto_register_spawned and SCOPE_MESSAGE in principal.scopes:
+        # The existing create-only admission proof recognizes Claude/Codex.
+        # Other providers may launch, but must not auto-enroll an unverified Mail identity.
+        if (provider in SPAWN_PROVIDERS and self._config.auto_register_spawned
+                and SCOPE_MESSAGE in principal.scopes):
             from .auto_allowlist import AdmissionError, profile_authority
             try:
                 authority = profile_authority(self._config.message_profile)
             except (AdmissionError, OSError):
                 raise ToolError("preview_rejected", "automatic recipient registration needs a readable sender profile") from None
             payload["mail_create_only"] = True
-        if model:
-            payload["model"] = model
         status, body = self._dash(lambda: self._dashboard.spawn({**payload, "dry_run": True}))
         if status != 200 or body.get("ok") is not True or body.get("dry_run") is not True:
             log.info("preview rejected by dashboard status=%s", status)  # error text stays in the dashboard's own log
@@ -649,15 +684,26 @@ class ToolRegistry:
                                                         or body.get("provider") != provider):
             raise ToolError("preview_rejected", "dashboard did not attest exclusive Mail registration support")
         resolved_model = body.get("model")
-        if not isinstance(resolved_model, str) or not MODEL_RE.fullmatch(resolved_model):
-            raise ToolError("preview_rejected", "the dashboard dry run did not name the model it would use")
+        if (body.get("provider") != provider or not isinstance(resolved_model, str)
+                or not model_re.fullmatch(resolved_model)):
+            raise ToolError("preview_rejected", "the dashboard dry run did not attest the requested provider and model")
+        if provider not in SPAWN_PROVIDERS and resolved_model != selection["model"]:
+            raise ToolError("preview_rejected", "the dashboard changed the selected model")
+        resolved_effort = body.get("effort")
+        if resolved_effort:
+            if not isinstance(resolved_effort, str) or not spawn_catalog.EFFORT_RE.fullmatch(resolved_effort):
+                raise ToolError("preview_rejected", "the dashboard returned an invalid effort")
+            payload["effort"] = resolved_effort
+        if selection.get("effort") is not None and resolved_effort != selection["effort"]:
+            raise ToolError("preview_rejected", "the dashboard changed the selected effort")
         payload["model"] = resolved_model  # approve exactly what was previewed, even if the default changes later
         summary = {
             "name": name,
             "directory": alias,
             "provider": _clip(body.get("provider"), 32),
-            "model": _clip(body.get("model"), 64),
-            "effort": _clip(body.get("effort"), 16) or None,
+            "model": resolved_model,
+            "harness": harness,
+            "effort": _clip(resolved_effort, 16) or None,
             "worktree": worktree,
             "standalone": True,
             "task_chars": len(task),
@@ -715,7 +761,7 @@ class ToolRegistry:
         out = {}
         for key in ("child_name", "provider", "model"):
             if key in result:
-                out[key] = _clip(result[key], 64)
+                out[key] = _clip(result[key], 128 if key == "model" else 64)
         for key in ("pending", "worktree", "registration_retained", "cleanup_incomplete"):
             if isinstance(result.get(key), bool):
                 out[key] = result[key]
@@ -812,7 +858,7 @@ class ToolRegistry:
                 "child_name": _clip(body.get("child_name"), 64),
                 "pending": body.get("pending") is True,
                 "provider": _clip(body.get("provider"), 32),
-                "model": _clip(body.get("model"), 64),
+                "model": _clip(body.get("model"), 128),
                 "worktree": _bool_or_none(body.get("worktree")),
             }
             private_result = dict(result)

@@ -29,7 +29,7 @@ ChatGPT ──(OpenAI)── Secure MCP Tunnel ◀── tunnel-client（Mac、�
 | ペアリング秘密 | MCP の入口は `/mcp/<43文字の秘密>` だけです。秘密は `orrery-chatgpt-mcp pair` が `~/.agentstack/runtime/chatgpt-mcp/pairing.json`（0600、上書き不可）に作り、tunnel-client の設定にだけ渡します。違う経路は 404 で、推測は回数制限されます。`pair --rotate` は起動中のゲートウェイでも古い URL を即時に無効にします |
 | Host / Origin | Host は `127.0.0.1` / `localhost` / `[::1]` と実ポートだけ。Origin 付きの要求（ブラウザ）は全部拒否します。DNS rebinding とブラウザ経由の CSRF を防ぎます |
 | Mac 上での承認 | 起動は「プレビュー → Mac で `orrery-chatgpt-mcp approve <コード>` → コミット」です。`approve` はタスク全文・フォルダー・モデルを表示し（制御文字はエスケープ）、承認はそのプレビューと表示したタスク本文のハッシュに結び付きます。プレビューで決まったモデルを固定して起動します。MCP 側から承認を作る手段はありません。タスクに制御文字や双方向上書き文字があるとプレビューで拒否します |
-| 起動範囲 | 起動は既定で無効です。有効にしても、作業フォルダーは運用者が登録した別名だけ、provider は `claude` / `codex` だけ、親なし（standalone）、既定は worktree 隔離。`tools`・`base`・`parent` などは受け付けません |
+| 起動範囲 | 起動は既定で無効です。有効にしても、作業フォルダーは運用者が登録した別名だけ、provider は Claude/Codex と dashboard の起動可能なカタログ、親なし（standalone）、既定は worktree 隔離。`tools`・`base`・`parent` などは受け付けません |
 | 重複防止 | コミットには呼び出し側の `idempotency_key` が必須です。同じキーの再送は記録済みの結果を返し、二度目の起動はしません。記録は `spawn-ledger.json`（0600）に残り、再起動後も有効です |
 | 結果不明 | 送信後に応答が失われた場合は「unknown」と記録し、成功とは言いません。再送せず `orrery_spawn_status` で照合します |
 | 情報の絞り込み | エージェント行は固定の項目だけを返します。ペイン名、コマンド、パス、transcript、Mail 内部、起動ログ末尾は返しません。タスク等の文字列は 300 文字で切り、「信頼しないデータ」と明示します |
@@ -43,12 +43,14 @@ ChatGPT ──(OpenAI)── Secure MCP Tunnel ◀── tunnel-client（Mac、�
 
 | ツール | 種別 | 内容 |
 | --- | --- | --- |
-| `orrery_status` | 読み取り | dashboard への到達性、API 世代、この接続でできること |
+| `orrery_status` | 読み取り | dashboard への到達性、API 世代、この接続でできること。`include_spawn_catalog: true` で起動候補も取得 |
 | `orrery_list_agents` | 読み取り | エージェント一覧（実行中、activity: work / wait / question / ask、モデル、未配送数） |
 | `orrery_get_agent` | 読み取り | 1 体の状態 |
 | `orrery_spawn_status` | 読み取り | 最近の起動の launching / ready / failed |
 | `orrery_spawn_preview` | 起動（dry run） | dashboard の `dry_run` で検証し、`preview_id` と承認コードを返す。何も起動しません |
 | `orrery_spawn_commit` | 書き込み | 承認済みプレビューを起動する |
+
+起動候補を確認するには `orrery_status` に `include_spawn_catalog: true` を指定します。得られた provider ID・model ID・harness・推論強度（effort）を `orrery_spawn_preview` の `provider`、必要に応じて `model`、`harness`、`effort` に指定できます。Gemini/Antigravity（Neon、Carbon、Hydrogen）、設定済みの DeepSeek やローカル LLM 接続は dashboard の現在のカタログを利用します。既定モデルのない接続では model ID を明示してください。プレビューで確定したモデル・ハーネス・推論強度を承認後も維持し、ローカル接続先の識別子は内部で解決します。利用できない・曖昧な組み合わせは拒否します。固定 Mail 許可リストへの自動登録は、既存の検証済み Claude/Codex 登録契約に限定されます。MCP クライアントがツール定義をキャッシュしている場合は更新後に再取得してください。
 
 新規起動は原則として `name` を省略してください。ゲートウェイは dashboard の科学者一覧と空き状況から、同梱の顔画像がある名前を選びます。検証できない場合はプレビューを拒否し、画像のない仮名には切り替えません。明示的な任意名は利用者から指定があったときだけ使い、既存の登録名は変更しません。
 
@@ -112,7 +114,7 @@ ChatGPT のプランによって書き込み系 MCP ツールの扱いが違い�
 - `service install` はゲートウェイのパッケージを `~/.agentstack/runtime/chatgpt-mcp/releases/<内容のハッシュ>/` に読み取り専用で複製し、そのコピーを動かします。チェックアウトのブランチを切り替えても常駐中のコードは変わりません。更新するときは目的のコミットで `service install` をやり直します。`--from <src>` で別のチェックアウト（例: `git archive` で取り出した特定コミット）の `integrations/chatgpt_mcp/src` を指定できます。`--source-commit` は記録用のメモで、取り出し元の証明ではありません。
 - 起動は `python -I -S -B` です。`PYTHON*` 環境変数、site-packages、`.pth`、`sitecustomize` を読み込まず、バイトコードも書きません。起動のたびに、リリースが「パッケージの `.py` と RELEASE.json だけ・キャッシュなし・シンボリックリンクなし・書き込み不可・自分の所有」であることと、plist に書かれた内容ハッシュを確かめてから読み込みます。合わなければ起動しません（終了コード 78）。
 - LaunchAgent（`~/Library/LaunchAgents/org.agentstack.chatgpt-mcp.plist`）に秘密は入りません。秘密は従来どおり 0600 の `pairing.json` から起動時に読みます。
-- 常駐版は127.0.0.1だけで待ち受けます。起動を有効にしても、作業フォルダーは登録した別名だけ、providerは `claude` / `codex`、親なし、既定worktree隔離という制約は手動の `serve` と同じです。
+- 常駐版は127.0.0.1だけで待ち受けます。起動を有効にしても、作業フォルダーは登録した別名だけ、providerは Claude/Codex と dashboard の起動可能なカタログ、親なし、既定worktree隔離という制約は手動の `serve` と同じです。
 - ユーザーの LaunchAgent なので、**ログインしている間**動きます。Mac の起動後はログインした時点で自動起動し、落ちたら 30 秒間隔で再起動します。ログアウト中やログイン前は動きません。ログは `~/.agentstack/runtime/chatgpt-mcp/gateway.log`（0600）。
 - Python は指定したパス（既定は `AGENTSTACK_PYTHON`、例: Homebrew の `/opt/homebrew/opt/python@3.13/libexec/bin/python3`）をそのまま使います。標準ライブラリだけで動くので Homebrew のパッチ更新には追従します。そのパスが無くなったら（マイナー版の削除など）起動できなくなるので、`--python` を指定して入れ直してください。
 - インストールは、ペアリング前、loopback 以外の dashboard、Python 3.11 未満、ポート使用中、改変・不審なリリース、このコマンドが書いたものではない既存 plist、別の場所から読み込まれた同名ジョブを拒否します。最後に loopback から `orrery_status` を呼び、pairingと指定した起動・送信の有効状態を確かめます。起動を有効にした場合は承認方式と公開されたフォルダー別名も照合します。秘密を含む要求は、`lsof` でその接続を受けたのが launchd のジョブのプロセスだと確かめてから送ります（ポートを横取りした別のプログラムには送りません）。
