@@ -103,7 +103,9 @@ def read_source(repo: Path, ref: str, path: str = SOURCE) -> tuple[str, bytes]:
 def vendor(commit: str, source: bytes) -> bytes:
     header = (
         f"// Source: gyroid-eth/orrery {SOURCE} @ {commit[:7]} "
-        "(PolyForm Perimeter 1.0.1).\n"
+        # Upstream bdc41a84 explicitly relicensed the bundled parser in the
+        # new release without changing its reviewed source bytes.
+        "(Apache License 2.0 with the Commons Clause License Condition v1.0).\n"
     )
     return header.encode() + source
 
