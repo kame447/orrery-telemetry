@@ -45,6 +45,8 @@ API 80 では、1 つの Mail トピックのメッセージを宛先ごとの�
 
 API 81 では、Fresh の未終了の起動を OS の稼働観測と区別して表示できます。[Fresh の観測](docs/api.md)
 
+API 82 では、Chrome のない macOS で Temporary が個人用プロファイルから隔離した Brave を選びます。[ブラウザーの起動契約](docs/api.md)
+
 新規に install した ORRERY Mail は、空のデータベースを初期化する時点で単一の
 canonical project と `namespace_metadata.scope_mode=instance` を書き込み、最初から
 **instance scope**（新しい方式）で始まります。切り替え作業は不要です。既存の

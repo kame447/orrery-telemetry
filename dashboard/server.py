@@ -60,7 +60,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from urllib.parse import urlparse, parse_qs, urlencode
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 81
+API_GENERATION = 82
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -14193,6 +14193,8 @@ def _spawn_browser_catalog():
                            "public_profile": prefs["public_profile"],
                            "login_profiles": prefs["login_profiles"],
                            "login_profile_count": len(prefs["login_profiles"])}}
+    if "temporary" in modes.get("claude-code", ()) and (name := tools.temporary_browser_name()):
+        catalog["browser"]["temporary_browser_name"] = name
     # Share the probe result before either consumer applies its own MCP policy.
     chrome_probe = (_managed_personal_status(browser, allow_cached=False)
                     if browser == "chrome" and _is_wsl() and _managed_personal_browser_supported() else None)

@@ -45,6 +45,8 @@ API 80 reads one Mail topic's messages with every recipient's read and ack times
 
 API 81 distinguishes verified, unended Fresh launches from observed OS liveness. [Fresh observations](docs/api.en.md)
 
+API 82 lets Temporary use an isolated Brave when Chrome is absent on macOS. [Browser launch contract](docs/api.en.md)
+
 A new ORRERY Mail installation starts in **instance scope** (new): when the installer
 initializes an empty database it writes one canonical project and
 `namespace_metadata.scope_mode=instance`, so no cutover is needed. Existing

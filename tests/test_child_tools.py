@@ -1398,6 +1398,8 @@ def test_wsl_node_without_linux_chrome_does_not_offer_temporary_browser(tmp_path
 def test_generated_browser_uses_the_pinned_classified_version(monkeypatch, mode, option):
     monkeypatch.setattr(child_tools.sys, "platform", "darwin")
     monkeypatch.setattr(child_tools, "_browser_npx", lambda home=None: {"command": "/fixture/npx"})
+    # The Chrome-present launch: independent of the browsers installed on the test host.
+    monkeypatch.setattr(child_tools, "_mac_temporary_brave", lambda home=None: None)
 
     name, definition = child_tools._browser_mcp(mode)
 
