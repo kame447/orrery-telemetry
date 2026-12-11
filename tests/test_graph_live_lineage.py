@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import pathlib
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 from dashboard import graph_data
+from test_dashboard_tmux_consumer_reuse import TMUX, endpoint
 
 
 PROJECT = "/lineage-fixture"
@@ -190,6 +192,65 @@ def test_live_parents_does_not_cache_a_missing_tmux_server(tmp_path, monkeypatch
 
     assert graph_data._live_parents() == {}
     assert graph_data._live_parents() == {"child": "Parent"}
+
+
+@pytest.mark.skipif(TMUX is None, reason="tmux is not installed")
+def test_live_parents_reads_only_the_session_parent_variables_in_one_batch(endpoint, monkeypatch):
+    tmux = endpoint["tmux"]
+    tmux("new-session", "-d", "-s", "Child", "sleep 600")
+    tmux("new-session", "-d", "-s", "Removed", "sleep 600")
+    tmux("set-environment", "-t", "=Child", "PARENT_AGENT", "Parent")
+    tmux("set-environment", "-r", "-t", "=Removed", "PARENT_AGENT")
+    monkeypatch.setattr(graph_data, "_LIVE_PARENT_CACHE", {"ts": 0.0, "value": None})
+    monkeypatch.setattr(graph_data, "_PARENT_BY_SESSION", {})
+    calls = []
+    run = graph_data.subprocess.run
+
+    def record(argv, **kwargs):
+        calls.append(argv)
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(graph_data.subprocess, "run", record)
+    assert graph_data._live_parents() == {"Child": "Parent"}
+    assert [argv[1] for argv in calls] == ["list-sessions", "if-shell", "list-sessions"]
+    reads = [part for part in calls[1] if part.startswith("show-environment ")]
+    assert len(reads) == 3 and all(part.endswith(" PARENT_AGENT") for part in reads)
+    assert graph_data._live_parents() == {"Child": "Parent"}
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("fault", ["broken-markers", "replaced-server"])
+def test_live_parents_recovers_from_a_bad_batch_without_caching_other_generations(monkeypatch, fault):
+    monkeypatch.setattr(graph_data.shutil, "which", lambda _: "/fixture/tmux")
+    cache = {"ts": 0.0, "value": None}
+    memo = {}
+    monkeypatch.setattr(graph_data, "_LIVE_PARENT_CACHE", cache)
+    monkeypatch.setattr(graph_data, "_PARENT_BY_SESSION", memo)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1])
+        if argv[1] == "list-sessions":
+            pid = "123" if calls.count("list-sessions") == 1 else "456"
+            stdout = f"ChildA\t$1\t100\t{pid}\nChildB\t$2\t100\t{pid}\n"
+        elif argv[1] == "if-shell":
+            marker = argv[argv.index("display-message") + 2]
+            stdout = f"PARENT_AGENT=Old\n{marker}\nPARENT_AGENT=Old\n{marker}\n"
+            if fault == "broken-markers":
+                stdout = stdout.replace(marker, "wrong")
+        else:
+            assert argv[1] == "show-environment"
+            stdout = "PARENT_AGENT=Individual\n"
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(graph_data.subprocess, "run", run)
+    if fault == "broken-markers":
+        assert graph_data._live_parents() == {"ChildA": "Individual", "ChildB": "Individual"}
+        assert calls == ["list-sessions", "if-shell", "show-environment", "show-environment"]
+    else:
+        assert graph_data._live_parents() == {}
+        assert calls == ["list-sessions", "if-shell", "list-sessions"]
+        assert cache["value"] is None and not memo
 
 
 @pytest.mark.parametrize('raw', ['qwen3.8-flash-next-iq3_xxs', 'glm-5.3-flash', 'deepseek-v4.1-flash'])
