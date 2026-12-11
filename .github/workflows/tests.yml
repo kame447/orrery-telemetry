@@ -198,6 +198,48 @@ jobs:
           # -s keeps the measured delivery latencies in the log.
           PYTHONPATH=. python -m pytest -q -s tests/test_mail_watcher_recovery_scan.py tests/test_notify_importance_filter.py
 
+  mobile-reader-browser:
+    name: mobile reader browser (Ubuntu)
+    needs: docs
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest pytest-timeout
+      - name: Run the five mobile reader cases
+        env:
+          PYTHONPATH: .
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          ORRERY_TEST_BROWSER_BIN=$(command -v google-chrome)
+          export ORRERY_TEST_BROWSER_BIN
+          "$ORRERY_TEST_BROWSER_BIN" --version
+          trap 'scripts/test-browser.sh stop' EXIT
+          cdp=$(scripts/test-browser.sh start)
+          export ORRERY_CDP_URL="${cdp#ORRERY_TEST_CDP_URL=}"
+          report="$RUNNER_TEMP/mobile-reader.xml"
+          python -m pytest -q --junitxml="$report" \
+            'tests/test_mobile_reader_browser.py::test_bar_has_large_touch_targets_without_info_and_tabs_open_by_touch[phone1]' \
+            'tests/test_mobile_reader_browser.py::test_expanded_terminal_tail_fills_phone_and_retains_all_120_lines[Claude-phone0]' \
+            'tests/test_mobile_reader_browser.py::test_expanded_terminal_tail_fills_phone_and_retains_all_120_lines[Codex-phone0]' \
+            'tests/test_mobile_reader_browser.py::test_pending_send_cannot_change_pane_or_discard_its_receipt[commit-unknown]' \
+            tests/test_mobile_reader_browser.py::test_tool_group_keyboard_keeps_position_open_state_and_nodes_on_poll
+          python - "$report" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
+          if len(cases) != 5 or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Expected all five mobile reader cases to run")
+          PY
+
   portable-full-linux:
     needs: docs
     if: ${{ !cancelled() && needs.docs.outputs.scope == 'all' }}
@@ -429,7 +471,7 @@ jobs:
 
   test-plan:
     name: selected tests passed
-    needs: [docs, secret-service-linux, pane-frame-replay, portable-startup, watcher-linux, portable-full-linux, tests]
+    needs: [docs, secret-service-linux, pane-frame-replay, portable-startup, watcher-linux, mobile-reader-browser, portable-full-linux, tests]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
@@ -444,6 +486,7 @@ jobs:
       SECRET: ${{ needs.secret-service-linux.result }}
       PANE: ${{ needs.pane-frame-replay.result }}
       WATCHER: ${{ needs.watcher-linux.result }}
+      BROWSER: ${{ needs.mobile-reader-browser.result }}
       PORTABLE: ${{ needs.portable-full-linux.result }}
     steps:
       - uses: actions/checkout@v4
