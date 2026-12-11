@@ -17,7 +17,8 @@ import secrets
 import threading
 import time
 
-from sqlalchemy import LargeBinary, and_, cast, func, or_, select, tuple_
+from sqlalchemy import LargeBinary, and_, cast, func, or_, select, text, tuple_
+from agentstack_mail import node_history
 from agentstack_mail.models import Message as M, MessageRecipient as R
 from agentstack_mail.storage_origin_contract import B1Error, name_keys
 try:
@@ -204,6 +205,26 @@ class Reader:
             result.update(edges=edges,events_truncated=more,edges_truncated=len(counts)>10000,
                           invalid_timestamps=0,degraded=len(counts)>10000)
         return result
+
+    async def node_history(self, owner, instance, params, bindings, *, surface):
+        pid = owner.state["default_project_id"]
+        target = params["mail_agent_id"]
+        record = owner.records.get(target)
+        if (params["mail_instance_id"].replace("-", "") != instance.replace("-", "")
+                or target not in bindings or record is None or record.project_id != pid):
+            raise node_history.ReadError(404, "mail_node_unavailable")
+        # The existing fresh dashboard owner authorizes instance reads. The
+        # recipient rows are projected to To/CC before any body is selected.
+        actor = owner.actor
+        page = node_history.Page(target, instance, params["limit"], params["cursor"], project=pid,
+                                 scope=("fresh", surface, actor.id, actor.credential_generation))
+        picked = (await owner.session.execute(text(page.select_ids()), page.bind)).all()
+        ids = [row[0] for row in picked[:page.limit]]
+        bodies, recipients = [], []
+        if ids:
+            bodies = (await owner.session.execute(text(page.select_content(ids)), page.bind)).all()
+            recipients = (await owner.session.execute(text(page.select_recipients(ids)), page.bind)).all()
+        return page.render(picked, bodies, recipients)
 
     async def pc_messages(self, owner, instance, route, q, now):
         try:limit=int(q.get('limit',50 if route.endswith('thread') else 40))

@@ -77,6 +77,20 @@ class Backend:
     def observe(self, ids, parser):
         return OBSERVATION_API['Observations'](self.operator, parser, deadline=self.observation_deadline).read(ids)
 
+    def node_history(self, params):
+        try:
+            from agentstack_mail import node_history
+        except ImportError:
+            import node_history
+        instance = self.operator.binding['expected_server_instance_id']
+        target = params['mail_agent_id']
+        bindings = external_mcp.load_bindings(self.operator.runtime / 'external-mcp', 'global', instance)
+        if (external_mcp.instance_id(params['mail_instance_id']) != external_mcp.instance_id(instance)
+                or target not in bindings):
+            raise node_history.ReadError(404, 'mail_node_unavailable')
+        return self.read(dict(kind='node_history', target_agent_id=target, view_as_agent_id=params['viewpoint'],
+                              limit=params['limit'], cursor=params['cursor']))['data']
+
     def get(self, path, params):
         def one(key,default=None):
             values=params.get(key,[])

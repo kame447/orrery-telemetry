@@ -213,6 +213,12 @@ GRAPH_EFFECTS_ASSETS = {
 }
 
 
+try:
+    from agentstack_mail import node_history
+except ImportError:
+    import node_history
+
+
 class Upstream:
     """Literal loopback plus a finite internal route set; no proxy/redirects."""
     def __init__(self, port, *, cockpit_reads=False):
@@ -245,6 +251,12 @@ class Upstream:
         query={'window':window,'event':key,'mode':mode}
         if shadow is not None:query['peer']=shadow
         return json.loads(self._read('/api/mobile-message?'+urlencode(query),'application/json',MAX_UPSTREAM_BYTES,expired=True))
+
+    def node_history(self, query):
+        return self._read(node_history.MOBILE_ROUTE + '?' + urlencode(query),
+                          'application/json', node_history.PAGE_BYTES + 4096,
+                          statuses=(200, 400, 403, 404, 410, 503), include_status=True,
+                          decode=json.loads)
 
     def edge_messages(self,a,b,limit):
         query={'a':a,'b':b,'limit':str(limit)}
@@ -392,7 +404,7 @@ class Upstream:
         data = self._read(path+'?'+urlencode(query),'application/json',MAX_UPSTREAM_BYTES)
         return mobile_input.decode_json(data,max_bytes=MAX_UPSTREAM_BYTES)
 
-    def _read(self,path,mime,limit,*,expired=False,missing=False,timeout=None,payload=None,statuses=(200,),decode=None):
+    def _read(self,path,mime,limit,*,expired=False,missing=False,timeout=None,payload=None,statuses=(200,),decode=None,include_status=False):
         timeout = UPSTREAM_TIMEOUT if timeout is None else timeout
         con = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         timer = None
@@ -438,7 +450,7 @@ class Upstream:
             reason = 'invalid_response'
             result = decode(data) if decode is not None else data
             reason = None
-            return result
+            return (response.status, result) if include_status else result
         except http.client.HTTPException as exc:
             if expired_flag.is_set() or time.monotonic() >= deadline:
                 reason = 'timeout'
@@ -537,6 +549,8 @@ def static_assets(root=HERE):
         '/network_graph.css': (root/'network_graph.css', 'text/css; charset=utf-8'),
         '/local_model_makers.js': (root/'local_model_makers.js', 'text/javascript; charset=utf-8'),
         '/network_node.js': (root/'network_node.js', 'text/javascript; charset=utf-8'),
+        '/mail_node_reader.js': (root/'mail_node_reader.js', 'text/javascript; charset=utf-8'),
+        '/mail_node_reader.css': (root/'mail_node_reader.css', 'text/css; charset=utf-8'),
     }
     for icon in ('orbit-192.png','orbit-512.png','orbit-maskable-512.png','apple-touch-icon.png'):
         fixed['/icons/'+icon]=(root/'mobile/icons'/icon,'image/png')
@@ -822,6 +836,24 @@ class Handler(BaseHTTPRequestHandler):
             payload['mail_cache']=self.server.mobile_mail.progress()
             unavailable=all(x['status']=='unavailable' for x in payload['sources'].values())
             self._send(503 if unavailable else 200,payload);return
+        if parts.path == '/view/mail/node-history':
+            try:
+                if len(parts.query) > 1024:
+                    raise node_history.ReadError(400, 'invalid_mail_query')
+                query = parse_qs(parts.query, keep_blank_values=True)
+                node_history.parse(query)
+                if self.command == 'HEAD':
+                    self._send(200, b'')
+                    return
+                status, payload = self.server.mobile_upstream.node_history({k: v[0] for k, v in query.items()})
+                if not isinstance(payload, dict):
+                    raise ValueError('invalid Mail history response')
+                self._send(status, payload)
+            except node_history.ReadError as exc:
+                self._send(exc.status, {'ok': False, 'error': str(exc)})
+            except (OSError, ValueError, TypeError):
+                self._send(503, {'ok': False, 'error': 'mail_node_history_unavailable'})
+            return
         if parts.path in {'/view/message','/view/mail'}:
             query=parse_qs(parts.query,keep_blank_values=True)
             window=query.get('window',['day'])[0]

@@ -732,6 +732,34 @@ def _mobile_content(con,pid,mid):
     return value,revision
 
 
+def node_history_page(con, project_key, params, *, runtime, surface):
+    from pathlib import Path
+    try:
+        from dashboard import external_mcp
+    except ModuleNotFoundError:
+        import external_mcp
+    try:
+        from agentstack_mail import node_history
+    except ImportError:
+        import node_history
+
+    if not con.in_transaction:
+        con.execute("BEGIN")
+    project = con.execute("SELECT id FROM projects WHERE human_key=?", (project_key,)).fetchone() if project_key else None
+    if project is None:
+        raise node_history.ReadError(404, "mail_node_unavailable")
+    pid = project[0]
+    instance, bindings = external_mcp.project_bindings(con, Path(runtime), pid)
+    target = params["mail_agent_id"]
+    if (instance is None or external_mcp.instance_id(params["mail_instance_id"]) != external_mcp.instance_id(instance)
+            or target not in bindings
+            or con.execute("SELECT 1 FROM agents WHERE id=? AND project_id=?", (target, pid)).fetchone() is None):
+        raise node_history.ReadError(404, "mail_node_unavailable")
+    page = node_history.Page(target, instance, params["limit"], params["cursor"],
+                             scope=("local-operator", surface, project_key), project=pid)
+    return page.read(con)
+
+
 def mobile_mail_detail(con,pid,window,key,*,mode='content',now=None,shadow=None):
     try:from dashboard.mobile_projection import EVENT_KEY
     except ModuleNotFoundError:from mobile_projection import EVENT_KEY

@@ -85,3 +85,42 @@ def test_history_and_after_filters_precede_max_and_bind_cursor(prepared):
     assert page['items']==[] and page['max_message_id']==0
     edge=read(r,kind='edge_messages',view_as_agent_id=2,a_agent_id=1,b_agent_id=3,limit=1,cursor=None)['data']
     assert all(item['id']!=bcc['message_id'] for item in edge['items'])
+
+
+def test_node_history_wire_binds_viewpoint_and_hides_bcc_and_private_parent(prepared):
+    from uuid import uuid4
+    from test_global_server_s2b import owner
+
+    runtime = S2cRuntime(prepared['config_path'])
+
+    def send(sender, to, **kwargs):
+        return runtime.apply('send_message', owner(prepared, sender,
+            request_id=str(uuid4()), to_agent_ids=to, subject='fixture', body_md='fixture body', **kwargs))['message_id']
+
+    parent = send(1, [1])
+    first = send(1, [2])
+    hidden = send(1, [1], bcc_agent_ids=[2])
+    reply = send(1, [2], reply_to=parent)
+
+    def state():
+        with runtime.transaction() as db:
+            return (revision(db), [tuple(row) for row in db.execute('SELECT * FROM message_recipients')],
+                    [tuple(row) for row in db.execute('SELECT id,last_active_ts FROM agents')])
+
+    before = state()
+    query = dict(kind='node_history', view_as_agent_id=2, target_agent_id=1, limit=1, cursor=None)
+    page = read(runtime, **query)['data']
+    assert page['target'] == {'mail_instance_id': runtime.instance, 'mail_agent_id': 1}
+    assert [row['id'] for row in page['messages']] == [reply]
+    assert page['messages'][0]['reply_to'] is None
+    assert page['messages'][0]['recipients'][0]['mail_agent_id'] == 2
+    assert page['next_cursor']
+    next_page = read(runtime, **{**query, 'cursor': page['next_cursor']})['data']
+    assert [row['id'] for row in next_page['messages']] == [first]
+    for changed in ({'view_as_agent_id': 1}, {'target_agent_id': 2}):
+        with pytest.raises(GlobalError, match='MAIL_CURSOR_UNAVAILABLE'):
+            read(runtime, **{**query, 'cursor': page['next_cursor'], **changed})
+    all_visible = read(runtime, **{**query, 'limit': 50})['data']['messages']
+    assert parent not in {row['id'] for row in all_visible}
+    assert hidden not in {row['id'] for row in all_visible}
+    assert state() == before

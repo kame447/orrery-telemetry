@@ -4,6 +4,7 @@ import math
 import os
 
 from .global_server import GlobalError
+from . import node_history
 from .global_s2a import revision
 from .global_s2b_contract import TOOLS, validate, ensure_budget
 from .global_ui_contract import REQUEST, RESPONSE
@@ -50,6 +51,16 @@ class OperatorRead:
         owner = db.execute('SELECT * FROM agents WHERE id=?', (q['view_as_agent_id'],)).fetchone()
         if owner is None:
             raise GlobalError('TARGET_UNAVAILABLE')
+        if kind == 'node_history':
+            target = q['target_agent_id']
+            if db.execute('SELECT 1 FROM agents WHERE id=?', (target,)).fetchone() is None:
+                raise GlobalError('TARGET_UNAVAILABLE')
+            try:
+                page = node_history.Page(target, self.instance, q['limit'], q['cursor'],
+                                         scope=('global', self.candidate_generation, self.epoch), viewer=owner['id'])
+                return page.read(db)
+            except node_history.ReadError as exc:
+                raise GlobalError(str(exc).upper()) from None
         if kind == 'message':
             row = self.visible(db, q['message_id'], owner['id'])
             if row is None:

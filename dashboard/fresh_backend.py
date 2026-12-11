@@ -26,7 +26,7 @@ except ModuleNotFoundError:
     import external_mcp
 
 CAPABILITIES = {'spawn': True, 'roster': True, 'mail': True, 'graph': True, 'terminal': True,
-                'worktree': False, 'browser': False, 'tools': False}
+                'worktree': False, 'browser': False, 'tools': False, 'mail_node_history': 1}
 # Two process snapshots plus bounded tmux inventories can take over 250 ms on Mac.
 # Keep the read-only observation bounded, below the Cockpit's HTTP deadline.
 DISPLAY_OBSERVATION_BUDGET_SECONDS = 1.0
@@ -83,6 +83,17 @@ class Backend:
                 raise B1Error('FRESH_TARGET_QUERY_INVALID')
             return await targets.exit(query, **({'expected_start':expected} if expected is not None else {}))
         return await targets.jump(query,open_terminal=payload.get('open',open_default),opener=opener)
+
+    async def node_history(self, params, *, surface):
+        context, proof = self.client._load()
+        instance = context["mail_instance_id"]
+        ids = external_mcp.load_bindings(Path(context["root"]) / "external-mcp", "fresh", instance)
+        runtime = await FreshRuntime.open(Path(context["root"]) / "config.json")
+        try:
+            async with runtime.core.owner_transaction(instance, proof, read_only=True) as owner:
+                return await self.reader.node_history(owner, instance, params, ids, surface=surface)
+        finally:
+            await runtime.close()
 
     async def read(self, route, query):
         context, proof = self.client._load()
@@ -200,7 +211,8 @@ class Backend:
                         row.update(fact,observation=dict(state='observed',age_ms=round(age*1000),reason=None))
                 row.update(external_mcp.display_fields(row['mail_agent_id'], external_ids, instance))
                 if row['running'] is not True:row.pop('session_action_revision',None)
-            return dict(mail_instance_id=context['mail_instance_id'], agents=rows,observation_truncated=len(contexts)>128)
+            return dict(mail_instance_id=context['mail_instance_id'], agents=rows,
+                        observation_truncated=len(contexts)>128, capabilities={'mail_node_history': 1})
         finally:await runtime.close()
 
     def _display_observations(self,key,selections):

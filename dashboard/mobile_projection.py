@@ -502,8 +502,10 @@ class SnapshotStore:
             row_instances = {a['mail_instance_id'] for a in value
                              if 'mail_instance_id' in a and a.get('node_kind') != 'external_mcp'}
             effective_instance = raw_instance or (next(iter(row_instances)) if len(row_instances) == 1 else None)
+            caps = raw.get('capabilities')
             part.update(value=value, observed=now, error=None, instance=effective_instance,
-                        instance_scoped=instance_scoped)
+                        instance_scoped=instance_scoped,
+                        node_history=isinstance(caps, dict) and caps.get('mail_node_history') == 1)
             current_instances = set(row_instances)
             if raw_instance is not None:
                 current_instances.add(raw_instance)
@@ -877,6 +879,8 @@ class SnapshotStore:
                                 'events_truncated': None if mail is None else mail['events_truncated'],
                                 'edges_truncated': None if mail is None else mail['edges_truncated']},
                    'quota': {'status': 'unavailable'}}
+        if agents_part.get('node_history'):
+            payload['capabilities'] = {'mail_node_history': 1}
         return deepcopy(payload)
 
 

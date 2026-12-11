@@ -292,3 +292,34 @@ def test_topology_http_keeps_relations_without_runtime_observation(tmp_path, mon
                     assert code == status, path
             assert await snapshot(runtime) == before
     asyncio.run(run())
+
+
+def test_fresh_mcp_node_route_uses_bound_instance_and_does_not_consume_mail(tmp_path, monkeypatch):
+    async def run():
+        async with live(tmp_path) as (runtime, people, parent, _):
+            await seed(runtime, people, 2)
+            instance = runtime.config['instance_id']
+            target = people[0]['agent_id']
+            records = runtime.root / 'external-mcp'
+            records.mkdir(mode=0o700)
+            binding = records / 'fixture.json'
+            binding.write_text(json.dumps(dict(kind='orrery-external-mcp-node-v1', node_kind='external_mcp',
+                scope_mode='fresh', mail_instance_id=instance, mail_agent_id=target, project_id=None)))
+            binding.chmod(0o600)
+            before = await snapshot(runtime)
+            backend = Backend(parent.path, ROOT)
+            with dashboard(parent, backend, monkeypatch, tmp_path) as (_, request):
+                query = dict(mail_instance_id=instance, mail_agent_id=target, limit=1)
+                path = '/api/mail/node-history?'
+                code, page = await asyncio.to_thread(request, path+urlencode(query))
+                assert code == 200, page
+                assert len(page['messages']) == 1 and page['next_cursor']
+                first, = page['messages']
+                assert first['sender']['mail_agent_id'] == target
+                query['cursor'] = page['next_cursor']
+                code, page = await asyncio.to_thread(request, path+urlencode(query))
+                assert code == 200 and page['messages'][0]['id'] != first['id']
+                query['mail_instance_id'] = 'f'*32
+                assert (await asyncio.to_thread(request, path+urlencode(query)))[0] == 404
+            assert await snapshot(runtime) == before
+    asyncio.run(run())

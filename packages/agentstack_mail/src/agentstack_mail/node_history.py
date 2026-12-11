@@ -1,0 +1,212 @@
+"""Bounded, read-only Mail Reader projection for the three admitted read paths."""
+
+from collections import OrderedDict
+from datetime import datetime, timezone
+import json
+import re
+import secrets
+import threading
+import time
+
+
+CAPABILITY = "mail_node_history"
+PC_ROUTE = "/api/mail/node-history"
+MOBILE_ROUTE = "/api/mobile-mail-node-history"
+INSTANCE = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\Z")
+CURSOR = re.compile(r"[0-9a-f]{32}\Z")
+PAGE_BYTES = 240 * 1024
+MAX_RECIPIENTS = 1000
+
+
+class ReadError(ValueError):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status = status
+
+
+def parse(query, *, global_view=False):
+    allowed = {"mail_instance_id", "mail_agent_id", "limit", "cursor"}
+    if global_view:
+        allowed.add("view_as_agent_id")
+    if set(query) - allowed or any(len(v) != 1 for v in query.values()):
+        raise ReadError(400, "invalid_mail_query")
+
+    def number(key, maximum, default=""):
+        raw = query.get(key, [default])[0]
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", raw) or int(raw) > maximum:
+            raise ReadError(400, "invalid_mail_query")
+        return int(raw)
+
+    instance = query.get("mail_instance_id", [""])[0]
+    if not INSTANCE.fullmatch(instance):
+        raise ReadError(400, "invalid_mail_query")
+    cursor = query.get("cursor", [None])[0]
+    if cursor is not None and not CURSOR.fullmatch(cursor):
+        raise ReadError(410, "mail_cursor_unavailable")
+    return dict(mail_instance_id=instance, mail_agent_id=number("mail_agent_id", 2**63-1),
+                cursor=cursor, limit=number("limit", 50, "30"),
+                viewpoint=number("view_as_agent_id", 2**63-1) if global_view else None)
+
+
+def iso(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        value = datetime.fromtimestamp(raw / 1_000_000, timezone.utc)
+    else:
+        value = datetime.fromisoformat(raw)
+        value = value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def _stamp(column):
+    # Keep full precision in INTEGER microsecond and ISO TEXT stores. Strip
+    # the fractional component before strftime so SQLite's millisecond
+    # rounding cannot move the base second over the boundary.
+    dot = f"instr({column}, '.')"
+    tail = f"substr({column}, {dot}+1)"
+    fraction = f"(length({tail}) - length(ltrim({tail},'0123456789')))"
+    whole = f"(substr({column},1,{dot}-1) || substr({tail},{fraction}+1))"
+    return f"""CASE typeof({column})
+        WHEN 'integer' THEN {column}
+        WHEN 'real' THEN CAST({column} AS INTEGER)
+        WHEN 'text' THEN CASE WHEN {dot}=0 THEN CAST(strftime('%s',{column}) AS INTEGER)*1000000
+            ELSE CAST(strftime('%s',{whole}) AS INTEGER)*1000000
+                + CAST(substr(substr({tail},1,{fraction}) || '000000',1,6) AS INTEGER) END
+        END"""
+
+
+class Cursors:
+    def __init__(self):
+        self._items = OrderedDict()
+        self._lock = threading.Lock()
+
+    def resolve(self, key, scope):
+        with self._lock:
+            value = self._items.get(key)
+            if value is None or value[0] <= time.monotonic() or value[1] != scope:
+                raise ReadError(410, "mail_cursor_unavailable")
+            return value[2]
+
+    def issue(self, scope, boundary):
+        with self._lock:
+            key = secrets.token_hex(16)
+            self._items[key] = (time.monotonic() + 600, scope, boundary)
+            if len(self._items) > 256:
+                self._items.popitem(last=False)
+            return key
+
+
+CURSORS = Cursors()
+
+
+class Page:
+    """Build bound SELECT statements for a single verified source transaction."""
+
+    def __init__(self, target, instance, limit, cursor, *, scope, project=None, viewer=None):
+        self.instance = instance
+        self.target = target
+        self.limit = limit
+        self.scope = (CAPABILITY, 1, scope, instance, project, viewer, target)
+        boundary = CURSORS.resolve(cursor, self.scope) if cursor else (None, None)
+        self.bind = dict(target=target, project=project, viewer=viewer, stamp=boundary[0], mid=boundary[1],
+                         count=limit + 1, recipients=MAX_RECIPIENTS + 1)
+        self.global_view = viewer is not None
+
+    def _visible(self, alias):
+        # Mobile and v1 desktop both cap recipient visibility at To/CC.
+        # Agents deleted or outside the admitted project cannot admit a row.
+        project = f" AND {alias}.project_id=:project" if not self.global_view else ""
+        sender = " AND sa.project_id=:project" if not self.global_view else ""
+        recipient = " AND ra.project_id=:project" if not self.global_view else ""
+        target_match = f"AND ({alias}.sender_id=:target OR r.agent_id=:target)"
+        viewer_match = ""
+        if self.global_view:
+            viewer_match = f"""AND ({alias}.sender_id=:viewer OR EXISTS (
+                SELECT 1 FROM message_recipients v
+                WHERE v.message_id={alias}.id AND v.agent_id=:viewer AND v.kind IN ('to','cc')))"""
+        return f"""EXISTS (SELECT 1 FROM agents sa WHERE sa.id={alias}.sender_id{sender})
+            {project} {viewer_match}
+            AND EXISTS (SELECT 1 FROM message_recipients r JOIN agents ra ON ra.id=r.agent_id{recipient}
+                WHERE r.message_id={alias}.id AND r.kind IN ('to','cc') {target_match})"""
+
+    def select_ids(self):
+        # An ID can be reached by both branches for a self-addressed message.
+        # Deduplicate before applying visibility, the cursor and SQL LIMIT.
+        return f"""WITH candidate(id) AS (
+            SELECT id FROM messages WHERE sender_id=:target
+            UNION
+            SELECT message_id FROM message_recipients WHERE agent_id=:target AND kind IN ('to','cc')
+        ), visible AS (
+            SELECT m.id, {_stamp('m.created_ts')} AS stamp
+            FROM candidate JOIN messages m ON m.id=candidate.id WHERE {self._visible('m')}
+        ) SELECT id,stamp FROM visible WHERE stamp IS NOT NULL
+            AND (:stamp IS NULL OR stamp<:stamp OR (stamp=:stamp AND id<:mid))
+            ORDER BY stamp DESC,id DESC LIMIT :count"""
+
+    def select_content(self, ids):
+        slots = self._ids(ids)
+        reply = f"""CASE WHEN EXISTS (SELECT 1 FROM messages p WHERE p.id=m.reply_to AND {self._visible('p')})
+                     THEN m.reply_to END""" if self.global_view else "NULL"
+        return f"""SELECT m.id,m.sender_id,sa.name,substr(m.subject,1,513),
+            substr(CAST(m.body_md AS BLOB),1,65536),length(CAST(m.body_md AS BLOB)),m.ack_required,{reply}
+            FROM messages m JOIN agents sa ON sa.id=m.sender_id WHERE m.id IN ({slots})"""
+
+    def select_recipients(self, ids):
+        slots = self._ids(ids)
+        project = "" if self.global_view else " AND a.project_id=:project"
+        # Global's existing viewpoint projection exposes only its own
+        # read/ACK state. Apply that same upper bound to delivery evidence.
+        statuses = """CASE WHEN r.agent_id=:viewer THEN r.read_ts END,
+            CASE WHEN r.agent_id=:viewer THEN r.ack_ts END,
+            CASE WHEN r.agent_id=:viewer AND substr(r.notification_fact,1,10)='delivered:'
+                 THEN substr(r.notification_fact,11) END""" if self.global_view else "r.read_ts,r.ack_ts,NULL"
+        return f"""SELECT r.message_id,r.agent_id,a.name,r.kind,{statuses}
+            FROM message_recipients r JOIN agents a ON a.id=r.agent_id{project}
+            WHERE r.kind IN ('to','cc') AND r.message_id IN ({slots})
+            ORDER BY r.message_id,r.agent_id LIMIT :recipients"""
+
+    def _ids(self, ids):
+        for index, mid in enumerate(ids):
+            self.bind[f"picked{index}"] = mid
+        return ",".join(f":picked{i}" for i in range(len(ids)))
+
+    def render(self, picked, bodies, recipients):
+        if len(recipients) > MAX_RECIPIENTS:
+            raise ReadError(503, "mail_page_unavailable")
+        by_id = dict()
+        for mid, aid, name, kind, read, ack, notified in recipients:
+            by_id.setdefault(mid, []).append(dict(mail_agent_id=aid, name=name, kind=kind,
+                                                read_ts=iso(read), ack_ts=iso(ack), notified_ts=iso(notified)))
+        messages = []
+        remaining = PAGE_BYTES
+        boundary = None
+        content = {row[0]: row for row in bodies}
+        for mid, stamp in picked[:self.limit]:
+            _, sender, name, subject, raw, raw_size, ack, parent = content[mid]
+            body = raw.decode("utf-8", errors="ignore")
+            audience = by_id.get(mid, [])
+            received = any(r["mail_agent_id"] == self.target for r in audience)
+            direction = ("both" if received else "outgoing") if sender == self.target else "incoming"
+            item = dict(id=mid, direction=direction, sender=dict(mail_agent_id=sender, name=name),
+                        recipients=audience, created_at=iso(stamp), subject=subject[:512], body_md=body,
+                        subject_truncated=len(subject)>512, body_truncated=len(body.encode())<raw_size,
+                        ack_required=bool(ack), reply_to=parent)
+            remaining -= len(json.dumps(item))
+            if remaining < 0:
+                if not messages:
+                    raise ReadError(503, "mail_page_unavailable")
+                break
+            messages.append(item)
+            boundary = (stamp, mid)
+        next_cursor = CURSORS.issue(self.scope, boundary) if len(messages) < len(picked) else None
+        return dict(ok=True, target=dict(mail_instance_id=self.instance, mail_agent_id=self.target),
+                    observed_at=iso(datetime.now(timezone.utc).isoformat()), messages=messages,
+                    next_cursor=next_cursor)
+
+    def read(self, con):
+        picked = con.execute(self.select_ids(), self.bind).fetchall()
+        ids = [row[0] for row in picked[:self.limit]]
+        bodies = con.execute(self.select_content(ids), self.bind).fetchall() if ids else []
+        recipients = con.execute(self.select_recipients(ids), self.bind).fetchall() if ids else []
+        return self.render(picked, bodies, recipients)

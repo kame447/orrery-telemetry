@@ -60,6 +60,11 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from urllib.parse import urlparse, parse_qs, urlencode
 
+try:
+    from agentstack_mail import node_history
+except ImportError:
+    import node_history
+
 # Public dashboard compatibility generation (docs/tests read this source).
 API_GENERATION = 84
 # Mode admission is shared with hooks and operator/service entry points.
@@ -255,7 +260,7 @@ BIND_HOST = _env_text("AGENTSTACK_BIND_HOST", "127.0.0.1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX_HTML = os.path.join(HERE, "index.html")
 THEME_ASSETS = {
-    **{"/"+name:(os.path.join(HERE,name),"text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8") for name in ("global_ui.js","global_ui.css","mail_flow.js","mail_flow.css","local_model_makers.js","network_node.js","network_core.js","network_graph.css","runtime_node.js","operator_session.js","mail_controller.js","operation_controller.js")},
+    **{"/"+name:(os.path.join(HERE,name),"text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8") for name in ("global_ui.js","global_ui.css","mail_flow.js","mail_flow.css","mail_node_reader.js","mail_node_reader.css","local_model_makers.js","network_node.js","network_core.js","network_graph.css","runtime_node.js","operator_session.js","mail_controller.js","operation_controller.js")},
     **{"/assets/"+name: (os.path.join(HERE,"assets",name), "image/svg+xml") for name in ("anthropic.svg","openai.svg","google.svg","orbit.svg","orbit-light.svg",*LOCAL_MAKER_ASSETS)},
     "/theme_core.js": (os.path.join(HERE, "theme_core.js"), "text/javascript; charset=utf-8"),
     "/theme_controller.js": (
@@ -1724,6 +1729,8 @@ class _AgentsAnswer:
             self.payload.update(scope_mode="project", project_key=_project_key() or None)
         else:
             self.payload.update(scope_mode="instance", mail_instance_id=_INSTANCE_SCOPE.mail_instance_id)
+        if _project_key():
+            self.payload["capabilities"] = {node_history.CAPABILITY: 1}
         self._lock = threading.Lock()
         self._bodies: dict[str, bytes] = {}
         self._full_lock = threading.Lock()
@@ -5576,6 +5583,8 @@ def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only
                    **({"spawn_only": True} if spawn_only else
                       {"topology_only": True} if topology_only else {})}
     payload["ts"] = int(time.time())
+    if _INSTANCE_SCOPE is None:
+        payload["project_key"] = _project_key() or None
     return payload
 
 
@@ -18528,6 +18537,76 @@ class Handler(BaseHTTPRequestHandler):
         result = mobile_serve.confirm(body)
         reply(200 if result['ok'] else 409, result)
 
+    def _mail_history_local_admitted(self):
+        try:
+            if not ip_address(self.client_address[0]).is_loopback:
+                return False
+            headers = self.headers
+            for key in ("Origin", "Referer", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"):
+                if len(headers.get_all(key, [])) > (1 if key in {"Origin", "Referer"} else 0):
+                    return False
+            host, port = legacy_http_admission.authority(headers.get("Host", ""))
+            if host not in {"localhost", "127.0.0.1", "::1"} or port != self.server.server_port:
+                return False
+            own_origin = legacy_http_admission.origin(f"http://{headers['Host']}")
+            if headers.get("Origin") and legacy_http_admission.origin(headers["Origin"]) != own_origin:
+                return False
+            if headers.get("Referer"):
+                ref = urlparse(headers["Referer"])
+                if legacy_http_admission.origin(f"{ref.scheme}://{ref.netloc}") != own_origin:
+                    return False
+            return _same_origin_request(self)
+        except ValueError:
+            return False
+
+    def _mail_node_history(self, path):
+        mobile = path == node_history.MOBILE_ROUTE
+        status, payload = 200, None
+        try:
+            if GLOBAL_MODE and mobile:
+                raise node_history.ReadError(404, "mail_node_history_unavailable")
+            if not GLOBAL_MODE and not self._mail_history_local_admitted():
+                raise node_history.ReadError(403, "mail_reader_forbidden")
+            raw_query = urlparse(self.path).query
+            if len(raw_query) > 1024:
+                raise node_history.ReadError(400, "invalid_mail_query")
+            params = node_history.parse(parse_qs(raw_query, keep_blank_values=True), global_view=GLOBAL_MODE)
+            surface = "mobile" if mobile else "desktop"
+            if GLOBAL_MODE:
+                try:
+                    from dashboard.global_backend import Backend
+                except ModuleNotFoundError:
+                    from global_backend import Backend
+                payload = Backend(GLOBAL_SERVER_CONFIG).node_history(params)
+            elif FRESH_MODE:
+                from agentstack_mail.storage_origin_contract import B1Error
+
+                try:
+                    payload = asyncio.run(_fresh_backend().node_history(params, surface=surface))
+                except B1Error as exc:
+                    if exc.code in {"ACTOR_RETIRED", "CREDENTIAL_BURNED", "CREDENTIAL_GENERATION_MISMATCH",
+                                    "OWNER_CREDENTIAL_MISMATCH", "INSTANCE_MISMATCH"}:
+                        raise node_history.ReadError(403, "mail_reader_forbidden") from None
+                    raise
+            else:
+                try:
+                    from dashboard import graph_data
+                except ModuleNotFoundError:
+                    import graph_data
+                with _db() as con:
+                    payload = graph_data.node_history_page(con, _project_key(), params, runtime=RUNTIME_DIR,
+                                                           surface=surface)
+        except node_history.ReadError as exc:
+            status, payload = exc.status, {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            code = str(exc)
+            status, reason = {
+                "TARGET_UNAVAILABLE": (404, "mail_node_unavailable"),
+                "MAIL_CURSOR_UNAVAILABLE": (410, "mail_cursor_unavailable"),
+            }.get(code, (503, "mail_node_history_unavailable"))
+            payload = {"ok": False, "error": reason}
+        self._send(status, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
     def _fresh_get(self, path):
         from agentstack_mail.storage_origin_contract import B1Error
         # Explicit allow-list: no unknown fresh read enters a legacy Mail,
@@ -18702,7 +18781,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {'name':'orrery-telemetry','version':_resolve_version(),'api':API_GENERATION,
                     'runtime_mode':'global','capabilities':{'operator_http_admission':1,'ui_read':1,
                     'global_spawn':1,'instruction_migration':1,'global_dashboard_ui':1,
-                    'global_runtime_observation':1,'operator_session':1}}
+                    'global_runtime_observation':1,'operator_session':1,node_history.CAPABILITY:1}}
             elif path == '/api/runtime-observations':
                 query=parse_qs(urlparse(self.path).query,keep_blank_values=True)
                 ids=(query.get('agent_ids') or [''])[0].split(',')
@@ -18816,6 +18895,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload = _MACHINE_RESOURCES.snapshot()
                 self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
             return
+        if path in {node_history.PC_ROUTE, node_history.MOBILE_ROUTE}:
+            self._mail_node_history(path)
+            return
         if FRESH_MODE and self._fresh_get(path):return
         if path in {"/api/mobile-mail","/api/mobile-portrait","/api/mobile-message","/api/mobile-mail-page","/api/mobile-cache-page"} and GLOBAL_MODE:
             self._send(501, b'{"status":"unavailable","error":"mobile_global_unsupported"}', "application/json; charset=utf-8")
@@ -18878,6 +18960,8 @@ class Handler(BaseHTTPRequestHandler):
                            "session_action_revision": True, "resume_target_proof": True,
                            "effort_change": True, "connection_efforts": True,
                            "machine_resources": machine_resources.SUPPORTED, **_roster_scope()}
+                if _project_key():
+                    payload["capabilities"] = {node_history.CAPABILITY: 1}
             except sqlite3.Error:
                 self._send(503, b'{"error":"mail_instance_scope_unavailable"}', "application/json; charset=utf-8")
             else:
