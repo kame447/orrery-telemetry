@@ -1785,6 +1785,8 @@ _STOPPED_BINDING_REUSE_SECONDS = 30.0
 _AGENTS_REUSE = _RosterReuse()
 _AGENTS_ROTATION_REUSE = _RosterReuse()
 _GRAPH_REUSE = _DisplayReuse(4.0)
+_NETWORK_GRAPH_HEADER = "X-Orrery-Network-View"
+_NETWORK_GRAPH_GENERATION = secrets.token_hex(16)
 _STOPPED_BINDING_REUSE = _TimedReuse(_STOPPED_BINDING_REUSE_SECONDS)
 
 _TURN_STALL_STARTUP_GRACE = 0.25
@@ -18719,18 +18721,47 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # サイレント
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str):
+    def _send(self, code: int, body: bytes, ctype: str, *, extra_headers=()):
         if self.command == "POST" and not self.path.startswith(_PEER_RELAY_PREFIX):
             # Before the client can see the answer: its next GET must not be
             # served a roster computed before the operation.
             invalidate_display_reuse()
         self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
+        if code != 304:
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in extra_headers:
+            self.send_header(name, value)
         self.end_headers()
-        if self.command != "HEAD":
+        if self.command != "HEAD" and code != 304:
             self.wfile.write(body)
+
+    def _send_network_graph(self, body: bytes, period, instance_id: str | None):
+        # Project the exact answer selected by the shared graph cache.
+        graph = json.loads(body)
+        graph.pop("ts", None)
+        for node in graph["nodes"]:
+            node.pop("sig", None)
+        body = json.dumps(graph, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        headers = (("Vary", _NETWORK_GRAPH_HEADER),)
+        status = 200
+        if not graph.get("degraded") and "error" not in graph:
+            # The encoded scope has no literal newlines, so the separator
+            # unambiguously frames it separately from the response bytes.
+            scope = json.dumps(("network-graph-v1", _NETWORK_GRAPH_GENERATION,
+                                _project_key(), instance_id, period)).encode()
+            etag = '"' + hashlib.sha256(scope + b"\n" + body).hexdigest() + '"'
+            headers += (("ETag", etag),)
+            validators = ",".join(self.headers.get_all("If-None-Match", []))
+            tag_pattern = r'(?:W/)?"[\x21\x23-\x7e\x80-\xff]*"'
+            matches = validators.strip() == "*" or (
+                re.fullmatch(r"\s*" + tag_pattern + r"(?:\s*,\s*" + tag_pattern + r")*\s*", validators)
+                and etag in [tag.removeprefix("W/") for tag in re.findall(tag_pattern, validators)]
+            )
+            if matches:
+                status = 304
+        self._send(status, body, "application/json; charset=utf-8", extra_headers=headers)
 
     def _display_answer(self, reuse, key, compute, *, project=None):
         """Get a display result, or send 503 if a cold follower waits too long."""
@@ -19015,25 +19046,27 @@ class Handler(BaseHTTPRequestHandler):
             spawn_only = (q.get("spawn_only") or ["0"])[0] in ("1", "true")
             topology_only = not spawn_only and (q.get("topology_only") or ["0"])[0] in ("1", "true")
             key = ("graph", days, show_all, spawn_only, topology_only)
+            full_graph = not (spawn_only or topology_only)
 
             def compute_graph():
                 return json.dumps(_graph_response(days, show_all, spawn_only, topology_only),
                                   ensure_ascii=False).encode()
 
+            instance_id = None
             try:
                 if _INSTANCE_SCOPE is not None:
                     # Verify the current DB even when the HTTP projection is cached.
-                    _roster_scope()
+                    instance_id = _roster_scope()["mail_instance_id"]
                 body = self._display_answer(_GRAPH_REUSE, key, compute_graph)
             except sqlite3.Error:
                 self._send(503, b'{"error":"mail_instance_scope_unavailable"}', "application/json; charset=utf-8")
                 return
             if body is not None:
-                self._send(
-                    200,
-                    body,
-                    "application/json; charset=utf-8",
-                )
+                if full_graph and self.headers.get_all(_NETWORK_GRAPH_HEADER) == ["1"]:
+                    self._send_network_graph(body, "all" if show_all else days, instance_id)
+                else:
+                    headers = (("Vary", _NETWORK_GRAPH_HEADER),) if full_graph else ()
+                    self._send(200, body, "application/json; charset=utf-8", extra_headers=headers)
         elif path == "/api/history":
             q = parse_qs(urlparse(self.path).query)
             sess = (q.get("session") or [""])[0]

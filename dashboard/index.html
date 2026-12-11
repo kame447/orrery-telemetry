@@ -32858,27 +32858,42 @@ const netTicker=createTelemetryLoadingTicker((stage,secs)=>{
 addEventListener('pagehide',()=>{netTicker.stop();});
 
 async function netTick(){
-  if(netSuspended)return;
+  if(netSuspended||window._replayMode)return;
   if(!netSignalLost&&!netTicker.settled&&!netTicker.running)
     netTicker.start('loading network graph…');
+  // 定時と新着の更新は重なりうる。表示済みの要求より古い応答は捨てる。
+  const seq=netTick.seq=(netTick.seq||0)+1;
+  const win=gWin;
+  const isCurrent=()=>!netSuspended&&!window._replayMode&&win===gWin&&seq>=(netTick.shown||0);
+  const url='/api/graph?'+(win==='all'?'all=1':'days='+win);
+  const cached=netTick.localGraph?.url===url?netTick.localGraph:null;
+  const headers={'X-Orrery-Network-View':'1'};
+  if(cached)headers['If-None-Match']=cached.etag;
   try{
-    // 定時の netTick と新着の netTick は重なりうる。先に出した要求の応答が後から
-    // 着いたら捨てる（線の上の数が一瞬1つ戻って見えないように）。番号は関数に持つ。
-    const seq=netTick.seq=(netTick.seq||0)+1;
-    const qs=gWin==="all"?"all=1":"days="+gWin;
     const [r,peerSnap]=await Promise.all([
-      fetch('/api/graph?'+qs),
+      fetch(url,{cache:'no-store',headers}),
       fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
     ]);
-    if(netSuspended)return;
+    if(!isCurrent())return;
     if(r.status===503){
+      if(r.headers?.get('Retry-After')!=='1')throw Error('HTTP 503');
       if(!netSignalLost&&!netTicker.settled)
         netTicker.setStage('retrying after 503 busy…');
       return;   // busy: keep the current graph, poll again
     }
-    if(!r.ok)throw Error('HTTP '+r.status);
-    const j=await r.json();
-    if(seq<(netTick.shown||0))return;
+    let j;
+    if(r.status===304){
+      if(!cached||cached!==netTick.localGraph||r.headers?.get('ETag')!==cached.etag){
+        netTick.shown=seq;
+        netTick.localGraph=null;
+        return; // The next poll needs a complete graph.
+      }
+      j=cached.graph;
+    }else{
+      if(!r.ok)throw Error('HTTP '+r.status);
+      j=await r.json();
+      if(!isCurrent())return;
+    }
     netTick.shown=seq;
     const {w,h}=netDims();
     const previousNodeCount=gmap.size;
@@ -32922,7 +32937,7 @@ async function netTick(){
         present:!!n.present,retired:!!n.retired,rel:n.rel||'—',
         display_only:n.display_only===true,
         task:n.annot?.task||n.task||'',registered_task:n.task||'',live:n.live||'',deg:0,act:+n.act||0,
-        state:n.state||'',sig:+n.sig||0,deliv:+n.deliv||0,
+        state:n.state||'',deliv:+n.deliv||0,
         ctxUsed:(typeof n.ctx_used==='number'?n.ctx_used:null),
         actState:n.act_state||'',ctxWindow:n.ctx_window||'',
         stallReason:n.stall_reason||'',
@@ -33030,7 +33045,14 @@ async function netTick(){
       netRenderKey=gmap.size+':'+gedges.length+':'+gspawn.length;
       if(rebuilt)fitAnnotPills(shapeChanged);
     }
+    if(r.status!==304){
+      const etag=r.headers?.get('ETag');
+      netTick.localGraph=etag&&!j.degraded&&!('error' in j)?{url,etag,graph:j}:null;
+    }
   }catch(e){
+    if(!isCurrent())return;
+    netTick.shown=seq;
+    netTick.localGraph=null;
     netTicker.stop();
     if(!netTicker.settled){
       netSignalLost=true;

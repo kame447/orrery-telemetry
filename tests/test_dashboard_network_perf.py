@@ -63,7 +63,9 @@ def test_net_pause_stops_polling_and_animation_then_resume_restores_it():
     assert "net-paused" in pause
     # In-flight graph responses must not apply after the pause.
     tick = _between(html, "async function netTick(){", "const {assetURL,providerKeyFor")
-    assert tick.count("if(netSuspended)return;") >= 2
+    assert "if(netSuspended||window._replayMode)return;" in tick
+    assert "const isCurrent=()=>!netSuspended&&!window._replayMode" in tick
+    assert tick.count("if(!isCurrent())return;") >= 2
     # The simulation loop itself stops scheduling frames.
     sim = _between(html, "function runSim(){", "/* ════════════════ F1 NET-CONTROLS")
     assert "if(netSuspended||simRAF)return;" in sim
