@@ -11,6 +11,17 @@ import sys
 from scripts.ci_test_scope import PANE_CHANGELOG_FRAGMENT, PANE_REPLAY_FIXTURE, PANE_REPLAY_TESTS, SMOKE_TESTS
 
 
+UNCOMPARABLE_REASON_CODES = frozenset({
+    "invalid_revision", "unverified_checkout", "invalid_diff", "git_error",
+    "missing_test", "unavailable_review_record",
+})
+REASON_CODES = UNCOMPARABLE_REASON_CODES | frozenset({
+    "empty_diff", "unclassified_change", "protected_path", "os_contract",
+    "shared_fixture", "dynamic_dependency", "multiple_domains", "unsupported_change",
+    "unverified_dependency", "reviewed_test_leaf", "reviewed_fixture",
+})
+
+
 _SHA = re.compile(r"[0-9a-f]{40}")
 _RAW_CHANGE = re.compile(rb":([0-7]{6}) ([0-7]{6}) [0-9a-f]{40} ([0-9a-f]{40}) ([A-Z])")
 _REPO_PATH = re.compile(rb"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
@@ -216,10 +227,10 @@ def _paths(value: object) -> set[str]:
         or any(part in {".", ".."} for part in path.split("/"))
         for path in value
     ):
-        raise FullCoverage("unverified_dependency")
+        raise ValueError("invalid review paths")
     paths = set(value)
     if len(paths) != len(value):
-        raise FullCoverage("unverified_dependency")
+        raise ValueError("invalid review paths")
     return paths
 
 
@@ -249,21 +260,30 @@ def _reviewed_tests(
     root: Path, base: str, domain: str, related_files: set[str],
 ) -> tuple[set[str], set[str]]:
     """Check the reviewed inputs plus shared collection, independent of extra tests."""
+    expected_tests = {"terminal": {_TERMINAL_TEST}, "pane": set(PANE_REPLAY_TESTS)}
     try:
         policy = json.loads(_REVIEW_RECORD.read_text(encoding="utf-8"))
-        revision = policy["revision"]
-        if type(policy["schema_version"]) is not int or policy["schema_version"] != 1 or not _SHA.fullmatch(revision):
-            raise FullCoverage("unverified_dependency")
-        group = policy["groups"][domain]
-        tests = _paths(group["test_files"])
-        additional = _paths(policy["always_test_files"]) | _paths(group["additional_tests"])
-        dependency_paths = _paths(policy["shared_dependencies"]) | _paths(group["dependencies"])
+        version, revision = policy["schema_version"], policy["revision"]
+        if type(version) is not int or version != 1 or not _SHA.fullmatch(revision):
+            raise ValueError("invalid review revision or version")
+        always = _paths(policy["always_test_files"])
+        shared = _paths(policy["shared_dependencies"])
+        if not set(SMOKE_TESTS) <= always or not shared:
+            raise ValueError("incomplete shared review coverage")
+        if not isinstance(policy["groups"], dict) or set(policy["groups"]) != set(expected_tests):
+            raise ValueError("invalid review groups")
+        groups = {}
+        for name, group in policy["groups"].items():
+            tests = _paths(group["test_files"])
+            if tests != expected_tests[name]:
+                raise ValueError("invalid reviewed tests")
+            groups[name] = (tests, _paths(group["additional_tests"]), _paths(group["dependencies"]))
+        tests, extra_tests, dependencies = groups[domain]
     except (OSError, ValueError, TypeError, KeyError):
-        raise FullCoverage("unverified_dependency") from None
+        raise FullCoverage("unavailable_review_record") from None
 
-    expected = {_TERMINAL_TEST} if domain == "terminal" else set(PANE_REPLAY_TESTS)
-    if tests != expected or not set(SMOKE_TESTS) <= additional:
-        raise FullCoverage("unverified_dependency")
+    additional = always | extra_tests
+    dependency_paths = shared | dependencies
     closure = tests | dependency_paths | related_files
     raw = _git(root, "diff", "--raw", "--no-renames", "--no-ext-diff", "--no-textconv",
                revision, base, "--", *(f":(literal){path}" for path in sorted(closure)))

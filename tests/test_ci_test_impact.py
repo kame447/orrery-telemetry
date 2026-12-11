@@ -105,3 +105,40 @@ def test_dependency_review_rejects_an_indirect_loader_in_an_omitted_test(git_rep
     plan = ci_test_impact.plan(base, head, head, repo)
     assert plan["mode"] == "all" and plan["test_files"] is None
     assert plan["reason_codes"] == ["dynamic_dependency"]
+
+
+@pytest.mark.parametrize("case", ["missing", "malformed", "unknown-version", "invalid-paths"])
+def test_unavailable_review_record_is_distinct_from_an_observed_full_plan(
+    git_repo, monkeypatch, tmp_path, case,
+):
+    repo, _, commit = git_repo
+    workflow = ".github/workflows/tests.yml"
+    terminal = "tests/test_terminal_state.py"
+    before = "def test_codex_accepts_wrapped_task_name_with_percentage_left():\n    assert 'before'\n"
+    commit(workflow, "name: before\n")
+    base = commit(terminal, before)
+    head = commit(terminal, before.replace("'before'", "'after'"))
+    review = json.loads(ci_test_impact._REVIEW_RECORD.read_text())
+    review["revision"] = base
+    review_path = tmp_path / "review.json"
+    if case == "malformed":
+        review_path.write_text("{")
+    elif case == "unknown-version":
+        review["schema_version"] = 999
+        review_path.write_text(json.dumps(review))
+    elif case == "invalid-paths":
+        review["groups"]["pane"]["dependencies"] = ["../another-checkout"]
+        review_path.write_text(json.dumps(review))
+    monkeypatch.setattr(ci_test_impact, "_REVIEW_RECORD", review_path)
+
+    failed = ci_test_impact.plan(base, head, head, repo)
+    assert failed["mode"] == "all" and failed["test_files"] is None
+    assert failed["reason_codes"] == ["unavailable_review_record"]
+    assert set(failed["reason_codes"]) <= ci_test_impact.UNCOMPARABLE_REASON_CODES
+
+    protected_head = commit(workflow, "name: after\n")
+    protected = ci_test_impact.plan(base, protected_head, protected_head, repo)
+    assert protected["mode"] == "all" and protected["test_files"] is None
+    assert protected["reason_codes"] == ["protected_path"]
+    assert set(protected["reason_codes"]) <= ci_test_impact.REASON_CODES
+    assert not ci_test_impact.UNCOMPARABLE_REASON_CODES.intersection(protected["reason_codes"])
