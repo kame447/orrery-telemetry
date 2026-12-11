@@ -320,7 +320,7 @@ class El{
  getBoundingClientRect(){return {top:0,width:0};}
  remove(){if(this.parent){this.parent.children.splice(this.parent.children.indexOf(this),1);this.parent=null;}}
  replaceChildren(...xs){this.children.forEach(c=>c.parent=null);this.children=[];this._text='';this.append(...xs);}
- setAttribute(k,v){this.attrs[k]=String(v);} addEventListener(k,f){this.listeners[k]=f;}
+ setAttribute(k,v){this.attrs[k]=String(v);} getAttribute(k){return this.attrs[k]??null;} addEventListener(k,f){this.listeners[k]=f;}
  matches(sel){if(sel.startsWith('.'))return this.className.split(' ').includes(sel.slice(1));const m=/^\[data-id(?:="(.*)")?\]$/.exec(sel);if(m)return m[1]===undefined?'id' in this.dataset:this.dataset.id===m[1];return this.tagName===sel.toUpperCase();}
  querySelectorAll(sel){const scoped=sel.startsWith(':scope > ');const s=scoped?sel.slice(9):sel;const out=[];const walk=n=>{for(const c of n.children){if(c.matches(s))out.push(c);if(!scoped)walk(c);}};walk(this);return out;}
  querySelector(sel){return this.querySelectorAll(sel)[0]||null;}
@@ -998,6 +998,72 @@ def test_phone_says_a_slow_record_is_worth_waiting_for_and_offers_retry():
       // Already shown messages stay while a later poll is slow.
       slow=true;await tick();
       assert.deepEqual(ids(root),['1','2']);assert.ok(root.textContent.includes('Taking longer than usual'));
+      C.unmount();
+    ''')
+
+
+def test_same_history_leaves_reader_status_untouched_but_changes_are_shown():
+    run(r'''
+      const dot=new El('span');
+      dot.className='reader-state';
+      body.append(dot);
+      doc.querySelector=selector=>body.querySelector(selector);
+      const agent={running:true,state:'wait'};
+      context.OrreryMobileAgent={forName:()=>agent};
+      let answer=page(range(1,3),'a'.repeat(32));
+      reply=async()=>answer;
+      const root=C.mount('Vega');
+      body.append(root);
+      await settle();
+      const status=root.querySelector('.conversation-status');
+      const retry=root.querySelector('.conversation-retry');
+      const older=olderButton(root);
+      let writes=0;
+      function watch(element,key){
+        const original=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element),key);
+        let value=element[key];
+        Object.defineProperty(element,key,{
+          get:()=>original?.get ? original.get.call(element) : value,
+          set(next){writes++;if(original?.set)original.set.call(element,next);else value=next;},
+        });
+      }
+      for(const [element,key] of [[status,'textContent'],[status,'hidden'],[retry,'hidden'],
+                                  [older,'hidden'],[dot,'title'],[dot.dataset,'state'],[dot.attrs,'aria-label']]){
+        watch(element,key);
+      }
+      await tick();
+      assert.equal(writes,0,'the unchanged poll leaves status and controls alone');
+      assert.deepEqual(ids(root),['1','2']);
+      assert.equal(dot.getAttribute('aria-label'),'Waiting');
+      assert.equal(older.hidden,false);
+
+      answer={status:503,body:{ok:false,error:'history_slow'}};
+      await tick();
+      assert.equal(retry.hidden,false);
+      assert.equal(status.hidden,false);
+      assert.match(status.textContent,/Taking longer than usual/);
+      assert.ok(writes>0);
+      writes=0;
+      await tick();
+      assert.equal(writes,0,'an unchanged delay leaves the retry controls alone');
+
+      const list=root.querySelector('.conversation-list');
+      list.scrollTop=120;
+      agent.state='ask';
+      answer=page(range(1,4));
+      await tick();
+      assert.deepEqual(ids(root),['1','2','3']);
+      assert.equal(list.scrollTop,120,'a new message keeps the reader’s place');
+      assert.equal(retry.hidden,true);
+      assert.equal(older.hidden,true);
+      assert.equal(status.textContent,'New messages below · paused while you read');
+      assert.equal(dot.dataset.state,'ask');
+      assert.equal(dot.title,'Approval needed');
+      assert.equal(dot.getAttribute('aria-label'),'Approval needed');
+      agent.stale=true;
+      C.refreshActivity();
+      assert.equal(dot.dataset.state,'unknown');
+      assert.equal(dot.getAttribute('aria-label'),'Activity observation unavailable');
       C.unmount();
     ''')
 
