@@ -8,9 +8,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() {
   cat <<'EOF'
 Usage: doctor.sh [--install-dir PATH] [--core-only] [--report]
+       doctor.sh [--install-dir PATH] --list-worktrees REPOSITORY
 
 Checks the core ORRERY Telemetry install footprint without modifying files.
 
+  --list-worktrees REPOSITORY
+             List linked worktrees under the managed root for the given original
+             Git repository. Report allocated bytes, Git status, and matching live
+             panes on the selected tmux server.
   --core-only  Report watcher health without including it in the exit status.
   --report   Also print a paste-ready environment report for a bug report.
              Every failure this project has had came from an environment
@@ -21,6 +26,7 @@ EOF
 
 REPORT="${AGENTSTACK_DOCTOR_REPORT:-0}"
 core_only=false
+worktree_repository=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -37,6 +43,14 @@ while [[ $# -gt 0 ]]; do
       core_only=true
       shift
       ;;
+    --list-worktrees)
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        echo "--list-worktrees requires the path to the original Git repository" >&2
+        exit 2
+      fi
+      worktree_repository="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -48,6 +62,206 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+list_repository_worktrees() {
+  "${AGENTSTACK_PYTHON:-python3}" - "$1" "$MANIFEST" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+UNKNOWN = "unknown"
+GIT_ENV = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+GIT_ENV["GIT_NO_LAZY_FETCH"] = "1"
+for trace_target in ("GIT_TRACE2", "GIT_TRACE2_PERF", "GIT_TRACE2_EVENT"):
+    GIT_ENV[trace_target] = "0"
+
+
+def git(directory, *args, check=True):
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+         "-c", "core.untrackedCache=false", "-C", directory, *args],
+        env=GIT_ENV, capture_output=True, check=check, timeout=10,
+    )
+
+
+def git_common_dir(directory):
+    result = git(directory, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(os.fsdecode(result.stdout.removesuffix(b"\n"))).resolve()
+
+
+def belongs_to_repository(directory, common):
+    if directory.resolve(strict=True) != directory or not (directory / ".git").is_file():
+        return False
+    result = git(directory, "rev-parse", "--path-format=absolute", "--git-dir")
+    admin = Path(os.fsdecode(result.stdout.removesuffix(b"\n"))).resolve(strict=True)
+    if admin.parent != common / "worktrees":
+        return False
+    backlink = os.fsdecode((admin / "gitdir").read_bytes().removesuffix(b"\n"))
+    return bool(backlink) and (admin / backlink).resolve(strict=True) == directory / ".git"
+
+
+def managed_root(manifest):
+    configured = os.environ.get("AGENTSTACK_WORKTREE_ROOT")
+    if not configured:
+        try:
+            with manifest.open() as stream:
+                configured = json.load(stream).get("env", {}).get("AGENTSTACK_WORKTREE_ROOT")
+        except FileNotFoundError:
+            pass
+    path = Path(configured).expanduser() if configured else manifest.parent / "worktrees"
+    if not path.is_absolute():
+        raise ValueError("AGENTSTACK_WORKTREE_ROOT must be absolute")
+    return path.resolve()
+
+
+def yes_no(value):
+    return "yes" if value else "no"
+
+
+def git_changes(directory):
+    try:
+        result = git(directory, "rev-parse", "--path-format=absolute", "--git-path", "index")
+        index_dir = Path(os.fsdecode(result.stdout.removesuffix(b"\n"))).parent
+        # Git refreshes shared index mtimes even when optional locks are disabled.
+        if any(entry.name.startswith("sharedindex.") for entry in index_dir.iterdir()):
+            return UNKNOWN, UNKNOWN
+
+        # Git can run a clean filter to compare an edited file to the index.
+        # Treat comparisons that require external commands as unavailable.
+        filters = git(directory, "config", "--null", "--name-only", "--get-regexp",
+                      r"^filter\..*\.(clean|process)$", check=False)
+        if filters.returncode not in (0, 1):
+            return UNKNOWN, UNKNOWN
+        names = {os.fsdecode(key).rsplit(".", 1)[0]
+                 for key in filters.stdout.split(b"\0") if key}
+        options = []
+        for name in sorted(names):
+            options.extend(("-c", f"{name}.clean=", "-c", f"{name}.process=",
+                            "-c", f"{name}.required=true"))
+        # Report this worktree's Git status without running status inside submodules.
+        index_entries = git(directory, "ls-files", "--stage", "-z").stdout.split(b"\0")
+        has_submodules = any(entry.startswith(b"160000 ") for entry in index_entries)
+        result = git(directory, *options, "status", "--porcelain=v2", "-z", "--no-renames",
+                     "--untracked-files=normal", "--ignore-submodules=dirty")
+    except (OSError, subprocess.SubprocessError):
+        return UNKNOWN, UNKNOWN
+    records = result.stdout.split(b"\0")
+    unchanged = UNKNOWN if has_submodules else "no"
+    tracked = "yes" if any(line.startswith((b"1 ", b"2 ", b"u ")) for line in records) else unchanged
+    untracked = "yes" if any(line.startswith(b"? ") for line in records) else unchanged
+    return tracked, untracked
+
+
+def allocated_bytes(directory):
+    try:
+        result = subprocess.run(["du", "-skx", directory], capture_output=True,
+                                check=True, timeout=30)
+        return str(int(result.stdout.partition(b"\t")[0]) * 1024)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return UNKNOWN
+
+
+def live_tmux_panes():
+    context = os.environ.get("TMUX")
+    if context:
+        socket = Path(context.rsplit(",", 2)[0])
+    else:
+        socket_root = Path(os.environ.get("TMUX_TMPDIR") or "/tmp")
+        socket = (socket_root / f"tmux-{os.getuid()}" / "default").absolute()
+    if not socket.is_absolute():
+        return [], False
+    try:
+        # The default client creates its socket directory even for list-panes.
+        result = subprocess.run(
+            ["tmux", "-S", socket, "list-panes", "-a", "-F",
+             "#{session_name}\t#{pane_dead}\t#{pane_start_path}\t#{pane_current_path}"],
+            capture_output=True, check=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return [], False
+
+    panes = []
+    complete = True
+    for line in result.stdout.split(b"\n"):
+        if not line:
+            continue
+        fields = os.fsdecode(line).split("\t")
+        if len(fields) != 4 or fields[1] not in ("0", "1"):
+            complete = False
+            continue
+        session, dead, start, current = fields
+        if dead == "1":
+            continue
+        paths = [Path(value) for value in (start, current) if os.path.isabs(value)]
+        if not paths:
+            complete = False
+        for path in paths:
+            try:
+                panes.append((session, path.resolve()))
+            except (OSError, RuntimeError):
+                complete = False
+    return panes, complete
+
+
+def main():
+    requested = Path(sys.argv[1]).expanduser()
+    try:
+        repo = requested.resolve(strict=True)
+        root = managed_root(Path(sys.argv[2]).resolve())
+        result = git(repo, "worktree", "list", "--porcelain", "-z")
+        entries = []
+        for record in result.stdout.split(b"\0\0"):
+            if record:
+                fields = (line.partition(b" ") for line in record.split(b"\0"))
+                entries.append({name: value for name, _, value in fields})
+        original = Path(os.fsdecode(entries[0][b"worktree"])).resolve()
+        if repo != original:
+            sys.exit(f"Specify the original Git repository at {str(original)!r}")
+        common = git_common_dir(repo)
+    except (OSError, ValueError, KeyError, IndexError, AttributeError,
+            RuntimeError, subprocess.SubprocessError):
+        sys.exit(f"Cannot list managed worktrees for {str(requested)!r}. Check the repository and install settings.")
+
+    print(f"Repository {str(repo)!r}")
+    print(f"Managed root {str(root)!r}")
+    panes, observed = live_tmux_panes()
+    for entry in entries[1:]:
+        path = Path(os.fsdecode(entry[b"worktree"]))
+        if path == root or not path.is_relative_to(root):
+            continue
+        try:
+            owned = belongs_to_repository(path, common)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            owned = False
+        branch = UNKNOWN
+        locked = UNKNOWN
+        if owned:
+            branch = os.fsdecode(entry.get(b"branch", b"(detached)")).removeprefix("refs/heads/")
+            locked = yes_no(b"locked" in entry)
+        tracked, untracked = git_changes(path) if owned else (UNKNOWN, UNKNOWN)
+        size = allocated_bytes(path) if owned else UNKNOWN
+        sessions = sorted({name for name, pane in panes if owned and pane.is_relative_to(path)})
+        activity = "active" if sessions else ("not-observed" if owned and observed else UNKNOWN)
+        print(repr(str(path)))
+        print(f"  repository={'verified' if owned else UNKNOWN}  branch={branch!r}"
+              f"  allocated_bytes={size}  uncommitted={tracked}"
+              f"  untracked={untracked}  locked={locked}"
+              f"  tmux={activity}")
+        if sessions:
+            print("  tmux sessions: " + ", ".join(map(repr, sessions)))
+
+
+main()
+PY
+}
+
+if [[ -n "$worktree_repository" ]]; then
+  list_repository_worktrees "$worktree_repository"
+  exit
+fi
 
 status=0
 watcher_status=0
