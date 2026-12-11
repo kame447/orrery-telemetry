@@ -137,6 +137,14 @@ def managed_dirs(root: Path) -> list[Path]:
     ]
 
 
+def candidate_binaries_ready(venv: Path, *, enrollment: bool) -> bool:
+    names = ["agentstack-mail", "agentstack-mail-service", "agentstack-mail-migrate"]
+    if enrollment:
+        names.append("agentstack-enroll")
+    binaries = [venv / "bin" / name for name in names]
+    return all(path.is_file() and os.access(path, os.X_OK) for path in binaries)
+
+
 def inventory(home: Path) -> dict[str, Any]:
     # Use the literal installed configuration reader. In particular, do not run
     # env.sh, runner scripts, or commands pointed to by those files.
@@ -150,6 +158,11 @@ def inventory(home: Path) -> dict[str, Any]:
     _, saved_root = read_assignment(env_file, "AGENTSTACK_MAIL_DIR")
     _, saved_env = read_assignment(env_file, "AGENTSTACK_MAIL_ENV")
     _, mcp_url = read_assignment(env_file, "AGENTSTACK_MCP_URL")
+
+    def controller_setting(name: str) -> str:
+        setting, value = read_assignment(env_file, name)
+        return os.environ.get(name, "") if setting == "absent" else value
+
     root = Path(saved_root or home / "mail-service")
     installed = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     mail = installed.get("agent_mail") if isinstance(installed, dict) else None
@@ -166,10 +179,7 @@ def inventory(home: Path) -> dict[str, Any]:
 
     root = root.resolve()
     state_root = Path(mail["state_root"]).resolve()
-    venvs = {
-        candidate / "venv" for candidate in managed_dirs(root / "candidates")
-        if (candidate / "venv").is_dir() and not (candidate / "venv").is_symlink()
-    }
+    venvs = {candidate / "venv" for candidate in managed_dirs(root / "candidates")}
     references = {}
     complete = set()
     renders_root = root / "renders"
@@ -189,7 +199,10 @@ def inventory(home: Path) -> dict[str, Any]:
     def referenced(env: object, reason: str, expected: object = None) -> Path:
         if not isinstance(env, str) or not Path(env).is_absolute() or Path(env) not in complete:
             raise DeploymentError(reason)
-        venv = references[Path(env)]
+        service_env = Path(env)
+        venv = references[service_env]
+        if not candidate_binaries_ready(venv, enrollment=regular(service_env.with_name("deployment.json"))):
+            raise DeploymentError(reason)
         if expected is not None and (
             not isinstance(expected, str) or not Path(expected).is_absolute() or Path(expected).resolve() != venv
         ):
@@ -203,19 +216,34 @@ def inventory(home: Path) -> dict[str, Any]:
         referenced(saved_env, "active-reference-unconfirmed"),
         referenced(mail.get("service_env"), "active-reference-unconfirmed", current_venv),
     }
-    pidfile = root / "runtime" / "agentstack-mail.pid"
+
+    def runner_candidate(value: str) -> Path:
+        runner = Path(value)
+        if runner.name != "run-agentstack-mail.sh" or not runner.is_absolute():
+            raise DeploymentError("runner-reference-unconfirmed")
+        return referenced(str(runner.with_name("service.env")), "runner-reference-unconfirmed")
+
+    # Follow mailctl's explicit PID file > configured runtime > default order.
+    # The configured runner may differ from both the saved service env and the
+    # PID file, for example when planning the next start.
+    configured_runner = controller_setting("AGENTSTACK_MAIL_RUNNER")
+    if configured_runner:
+        active.add(runner_candidate(configured_runner))
+    runtime = Path(controller_setting("AGENTSTACK_MAIL_RUNTIME_DIR") or root / "runtime")
+    pidfile = Path(controller_setting("AGENTSTACK_MAIL_PIDFILE") or runtime / "agentstack-mail.pid")
+    if not pidfile.is_absolute():
+        raise DeploymentError("runner-reference-unconfirmed")
     # A stale marker can only protect extra candidates. Inspect neither the
     # process command line nor the endpoint.
     if pidfile.exists() or pidfile.is_symlink():
-        if pidfile.resolve() != pidfile or not regular(pidfile):
+        if not regular(pidfile):
             raise DeploymentError("runner-reference-unconfirmed")
-        lines = pidfile.read_text(encoding="utf-8").splitlines()
-        if len(lines) != 2 or not re.fullmatch(r"[1-9][0-9]*(?:\s+.*)?", lines[0]):
+        with pidfile.open(encoding="utf-8") as stream:
+            marker = stream.read(8193)
+        lines = marker.splitlines()
+        if len(marker) > 8192 or len(lines) != 2 or not re.fullmatch(r"[1-9][0-9]*(?:\s+.*)?", lines[0]):
             raise DeploymentError("runner-reference-unconfirmed")
-        runner = Path(lines[1])
-        if runner.name != "run-agentstack-mail.sh":
-            raise DeploymentError("runner-reference-unconfirmed")
-        active.add(referenced(str(runner.with_name("service.env")), "runner-reference-unconfirmed"))
+        active.add(runner_candidate(lines[1]))
 
     rollback = set()
     if "update" in mail:
@@ -231,12 +259,18 @@ def inventory(home: Path) -> dict[str, Any]:
     unknown = 0
     for venv in sorted(venvs - active - rollback):
         envs = [env for env, candidate in references.items() if candidate == venv]
-        if not envs or any(env not in complete for env in envs):
+        if (
+            not envs or not venv.is_dir() or venv.is_symlink()
+            or any(env not in complete for env in envs)
+            or not candidate_binaries_ready(
+                venv, enrollment=any(regular(env.with_name("deployment.json")) for env in envs)
+            )
+        ):
             unknown += 1
             continue
         groups.append({"venv": describe(venv), "renders": [describe(env.parent) for env in envs]})
     return {
-        "status": "complete",
+        "status": "partial" if unknown else "complete",
         "protected": {
             "active": len(active & venvs),
             "rollback": len((rollback & venvs) - active),

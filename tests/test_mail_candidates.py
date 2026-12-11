@@ -29,6 +29,10 @@ class Stack:
         path = self.root / "candidates" / name / "venv"
         path.mkdir(parents=True)
         (path / "package").write_bytes(b"package")
+        (path / "bin").mkdir()
+        for name in ("agentstack-mail", "agentstack-mail-service", "agentstack-mail-migrate", "agentstack-enroll"):
+            tool = path / "bin" / name
+            tool.touch(mode=0o700)
         return path
 
     def render(self, candidate: Path, endpoint=MCP_URL, *, legacy=False, complete=True) -> Path:
@@ -80,11 +84,15 @@ class Stack:
             }
         self.manifest.write_text(json.dumps({"agent_mail": mail}))
 
-    def inventory(self):
+    def setting(self, name, value):
+        with (self.home / "env.sh").open("a") as stream:
+            stream.write(f"export {name}={shlex.quote(str(value))}\n")
+
+    def inventory(self, **overrides):
         result = subprocess.run(
             ["/bin/bash", str(INSTALLER), "--list-mail-candidates"],
             env={"HOME": str(self.home.parent), "AGENTSTACK_HOME": str(self.home),
-                 "AGENTSTACK_PYTHON": sys.executable, "PATH": "/usr/bin:/bin"},
+                 "AGENTSTACK_PYTHON": sys.executable, "PATH": "/usr/bin:/bin", **overrides},
             cwd=self.home, capture_output=True, text=True, check=True,
         )
         assert not result.stderr
@@ -111,7 +119,7 @@ def test_inventory_lists_grouped_renders_and_protects_install_references(tmp_pat
 
     result = stack.inventory()
 
-    assert result["status"] == "complete"
+    assert result["status"] == "partial"
     assert result["protected"] == {"active": 2, "rollback": 1, "unknown": 2}
     assert result["rollback_recorded"] is True
     group, = result["groups"]
@@ -169,3 +177,76 @@ def test_inventory_reports_when_no_rollback_is_recorded(tmp_path):
     assert result["status"] == "complete"
     assert result["rollback_recorded"] is False
     assert len(result["groups"]) == 1
+
+
+@pytest.mark.parametrize("reference", ["pidfile", "runtime", "runner", "inherited", "recorded-wins", "truncated", "unknown-runner"])
+def test_inventory_protects_mailctl_reference_overrides(tmp_path, reference):
+    stack = Stack(tmp_path / "isolated")
+    live = stack.candidate("live")
+    previous = stack.candidate("previous")
+    alternate = stack.candidate("alternate")
+    historic = stack.candidate("historic")
+    stack.install((live, stack.render(live)), (previous, stack.render(previous)))
+    alternate_runner = stack.render(alternate).with_name("run-agentstack-mail.sh")
+    stack.render(historic)
+    runtime = stack.home / "custom runtime"
+    runtime.mkdir()
+    default_pid_name = runtime / "agentstack-mail.pid"
+    pidfile = stack.home / "explicit mail.pid"
+    marker = f"{os.getpid()}\n{alternate_runner}\n"
+    overrides = {}
+
+    if reference == "runner":
+        stack.setting("AGENTSTACK_MAIL_RUNNER", alternate_runner)
+    elif reference == "unknown-runner":
+        stack.setting("AGENTSTACK_MAIL_RUNNER", stack.home / "unidentified-runner")
+    elif reference == "runtime":
+        stack.setting("AGENTSTACK_MAIL_RUNTIME_DIR", runtime)
+        default_pid_name.write_text(marker)
+    elif reference == "inherited":
+        overrides["AGENTSTACK_MAIL_PIDFILE"] = str(pidfile)
+        pidfile.write_text(marker)
+    else:
+        stack.setting("AGENTSTACK_MAIL_RUNTIME_DIR", runtime)
+        stack.setting("AGENTSTACK_MAIL_PIDFILE", pidfile)
+        default_pid_name.write_text("this lower-precedence file is ignored\n")
+        pidfile.write_text(f"{os.getpid()}\n" if reference == "truncated" else marker)
+        if reference == "recorded-wins":
+            overrides["AGENTSTACK_MAIL_PIDFILE"] = str(default_pid_name)
+
+    result = stack.inventory(**overrides)
+    if reference in {"truncated", "unknown-runner"}:
+        assert result == {"status": "protected", "reason": "runner-reference-unconfirmed", "groups": []}
+    else:
+        assert result["status"] == "complete"
+        assert result["protected"] == {"active": 2, "rollback": 1, "unknown": 0}
+        assert [group["venv"]["path"] for group in result["groups"]] == [str(historic)]
+
+
+@pytest.mark.parametrize("broken", ["missing-entrypoint", "non-executable", "missing-venv", "active"])
+def test_inventory_does_not_mark_broken_candidate_tree_complete(tmp_path, broken):
+    stack = Stack(tmp_path / "isolated")
+    live = stack.candidate("live")
+    stack.install((live, stack.render(live)))
+    historic = stack.candidate("historic")
+    stack.render(historic)
+    damaged = stack.candidate("damaged")
+    if broken == "missing-venv":
+        damaged.rename(damaged.with_name("incomplete"))
+    elif broken == "active":
+        (live / "bin" / "agentstack-mail-service").unlink()
+    else:
+        stack.render(damaged)
+        if broken == "missing-entrypoint":
+            (damaged / "bin" / "agentstack-mail-service").unlink()
+        else:
+            (damaged / "bin" / "agentstack-enroll").chmod(0o600)
+
+    result = stack.inventory()
+
+    if broken == "active":
+        assert result == {"status": "protected", "reason": "active-reference-unconfirmed", "groups": []}
+    else:
+        assert result["status"] == "partial"
+        assert result["protected"]["unknown"] == 1
+        assert [group["venv"]["path"] for group in result["groups"]] == [str(historic)]
