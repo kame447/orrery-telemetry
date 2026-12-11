@@ -1,9 +1,11 @@
 import json
 import hashlib
 import math
+import re
 import secrets
+import shlex
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 import os
 import shutil
@@ -118,6 +120,44 @@ def forget_parents() -> None:
         _PARENT_BY_SESSION = {}
 
 
+def _read_parent_batch(tmux: str, env: dict[str, str], targets: list[str]) -> dict[str, str]:
+    if len(targets) < 2:
+        return {}
+    marker = f"orrery-parent-{secrets.token_hex(16)}"
+    argv = [tmux]
+    for target in targets:
+        if len(argv) > 1:
+            argv.append(";")
+        # An unset variable or lost target must leave the other reads runnable.
+        command = shlex.join(("show-environment", "-t", target, "PARENT_AGENT"))
+        argv.extend(("if-shell", "-F", "1", command, ";", "display-message", "-p", marker))
+    try:
+        shown = subprocess.run(argv, capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return {}
+    parts = re.split(rf"(?m)^{marker}\n", shown.stdout)
+    errors = shown.stderr.splitlines()
+    if (len(parts) != len(targets) + 1 or parts[-1] or shown.returncode not in (0, 1)
+            or (shown.returncode and not errors)):
+        return {}
+    diagnostics = iter(errors)
+    values = {}
+    for target, part in zip(targets, parts[:-1]):
+        if not part:
+            diagnostic = next(diagnostics, None)
+            if diagnostic == "unknown variable: PARENT_AGENT":
+                values[target] = ""
+            elif diagnostic not in (f"no such session: {target}", f"can't find session: {target}"):
+                return {}
+        else:
+            lines = part.splitlines()
+            if len(lines) == 1 and lines[0].startswith("PARENT_AGENT="):
+                values[target] = lines[0].split("=", 1)[1].strip()
+            elif lines == ["-PARENT_AGENT"]:
+                values[target] = ""
+    return values if next(diagnostics, None) is None else {}
+
+
 def _live_parents() -> dict[str, str]:
     """child session name -> parent agent name, read from live tmux sessions.
 
@@ -129,10 +169,7 @@ def _live_parents() -> dict[str, str]:
     PARENT_AGENT into the child's tmux session, which states the relationship
     directly and is available the moment the session exists.
 
-    Reading it costs one tmux call per session -- 238ms of a 326ms graph build
-    on a machine with 42 of them -- so the answer is cached briefly. Lineage
-    only changes when something is spawned, and the node itself appears without
-    waiting for this.
+    Keep the short cache, and read uncached generations together.
     """
     with _LIVE_PARENT_LOCK:
         cache, by_session = _LIVE_PARENT_CACHE, _PARENT_BY_SESSION
@@ -144,15 +181,15 @@ def _live_parents() -> dict[str, str]:
     if not tmux:
         cache.update(ts=now, value={})
         return {}
+    listing_args = [
+        tmux, "list-sessions", "-F",
+        "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}",
+    ]
+    # A C-locale client gets the TABs back as "_".
+    env = {**os.environ, "LC_ALL": "C.UTF-8"}
     try:
-        listing = subprocess.run(
-            [tmux, "list-sessions", "-F",
-             "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}"],
-            capture_output=True, text=True, timeout=5,
-            # A C-locale client gets the TABs back as "_".
-            env={**os.environ, "LC_ALL": "C.UTF-8"},
-        )
-    except (OSError, subprocess.SubprocessError):
+        listing = subprocess.run(listing_args, capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return {}
     if listing.returncode != 0:
         # No server, or one that was briefly unreachable -- the exit code does
@@ -163,10 +200,14 @@ def _live_parents() -> dict[str, str]:
         return {}
     parents: dict[str, str] = {}
     seen: set[str] = set()
-    for line in listing.stdout.split("\n"):
+    reads = []
+    listed = listing.stdout.splitlines()
+    rows = [line.rsplit("\t", 3) for line in listed]
+    names = Counter(row[0].strip() for row in rows)
+    ids = Counter(row[1] for row in rows if len(row) == 4)
+    for fields in rows:
         # name, id, creation time, server pid. The pid tells apart a session of
         # a restarted tmux server that got the same id in the same second.
-        fields = line.rsplit("\t", 3)
         session = fields[0].strip()
         generation = tuple(fields[1:]) if len(fields) == 4 else None
         if not session:
@@ -177,6 +218,24 @@ def _live_parents() -> dict[str, str]:
                 and now - known[2] < _PARENT_MISS_TTL):
             if known[1]:
                 parents[session] = known[1]
+            continue
+        reads.append((session, generation))
+
+    targets = {
+        session: generation[0] for session, generation in reads
+        if generation is not None and names[session] == ids[generation[0]] == 1
+        and re.fullmatch(r"\$[0-9]+", generation[0])
+        and all(field.isdecimal() for field in generation[1:])
+    }
+    batch = _read_parent_batch(tmux, env, list(targets.values()))
+    observed = {}
+    for session, generation in reads:
+        target = targets.get(session)
+        if target in batch:
+            parent = batch[target]
+            if parent:
+                parents[session] = parent
+            observed[session] = (generation, parent, now)
             continue
         try:
             shown = subprocess.run(
@@ -194,10 +253,35 @@ def _live_parents() -> dict[str, str]:
         if parent:
             parents[session] = parent
         if generation is not None and (shown.returncode == 0 or shown.returncode == 1):
-            by_session[session] = (generation, parent, now)
-    for gone in set(by_session) - seen:
-        by_session.pop(gone, None)  # a POST may have cleared it meanwhile
-    cache.update(ts=now, value=dict(parents))
+            observed[session] = (generation, parent, now)
+    inventory_changed = False
+    if any(generation is not None for _, generation in reads):
+        # A rename or server restart can invalidate both batch and individual reads.
+        # Each listing row identifies one session by name, ID, creation time and PID.
+        try:
+            confirmed = subprocess.run(listing_args, capture_output=True, text=True, timeout=5, env=env)
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+            return {}
+        if confirmed.returncode != 0:
+            return {}
+        before, after = set(listed), set(confirmed.stdout.splitlines())
+        inventory_changed = before != after
+        for row in before - after:
+            session = row.rsplit("\t", 3)[0].strip()
+            parents.pop(session, None)
+            observed.pop(session, None)
+            seen.discard(session)
+    with _LIVE_PARENT_LOCK:
+        if cache is not _LIVE_PARENT_CACHE:
+            return {}
+        for gone in set(by_session) - seen:
+            by_session.pop(gone, None)
+        by_session.update(observed)
+        if inventory_changed:
+            # Keep confirmed session memos, but pick up new generations next poll.
+            cache.update(ts=0.0, value=None)
+        else:
+            cache.update(ts=now, value=dict(parents))
     return parents
 
 

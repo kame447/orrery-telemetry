@@ -94,7 +94,8 @@ def test_an_inflight_lineage_observation_cannot_restore_invalidated_parents(monk
             server.invalidate_display_reuse()
         finally:
             release.set()
-        assert old.result(timeout=2) == {"Child": "Before"}
+        assert old.result(timeout=2) == {}
+    assert not graph_data._PARENT_BY_SESSION
     assert graph_data._live_parents() == {"Child": "After"}
 
 
