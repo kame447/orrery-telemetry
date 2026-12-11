@@ -3,6 +3,7 @@
 'use strict';
 const F=window.OrreryMailFlow,E=F.element,B=F.button,$=s=>document.querySelector(s);
 let viewer=null,roster=[],runtime=new Map(),view='deck',dialog=null,focusReturn=null;
+let nodeHistoryAvailable=false,mailSource=null;
 function createLoadingTicker(onTick){
  let startedAt=0,timer=0,stage='connecting…',settled=false;
  const paint=()=>{if(settled||!startedAt)return;onTick(stage,Math.max(0,Math.floor((Date.now()-startedAt)/1000)));};
@@ -36,7 +37,13 @@ function hideNetLoading(){const box=$('#net-loading');if(box){box.hidden=true;bo
 window.addEventListener('pagehide',()=>{deckTicker.stop();netTicker.stop();});
 const session=window.OrreryOperatorSession.create({onLock:()=>clearLocked(),onRequired:error=>unlock(error),onAccept:()=>start(),onAccepted:()=>{closeDialog();if(session.memoryOnly)say('BROWSER_SESSION_STORAGE_UNAVAILABLE · Memory only; reload requires Unlock.');}});
 const api=session.api,stored=session.stored;
-function clearMail(){mail.clear();}
+const readerUI=window.OrreryMailNodeReader;
+const nodeReader=readerUI?.create({request:(target,cursor)=>{
+ const params=readerUI.query(target,cursor);
+ params.set('view_as_agent_id',viewer);
+ return api('/api/mail/node-history?'+params);
+}});
+function clearMail(){mail.clear();nodeReader?.clear();}
 function clearLocked(){const input=dialog?.querySelector('[name=capability]');if(input)input.value='';deckTicker.reset();netTicker.reset();hideNetLoading();clearMail();operations.clear();roster=[];runtime.clear();$('#wrap').replaceChildren();$('#gsvg').replaceChildren();selector.replaceChildren();viewer=null;$('#netinfo').textContent='Locked';$('#mail-health').title='Locked';$('#mail-health').removeAttribute('data-status');$('#mail-health .mh-label').textContent='MAIL · LOCKED';$('#global-instruction-settings')?.replaceChildren();say('');}
 function lock(){session.lock();}
 function showDialog(title){
@@ -72,13 +79,21 @@ for(const [id,mode] of [['v-deck','deck'],['v-net','net']])document.getElementBy
 function setView(mode){view=mode;document.body.dataset.view=mode;$('#v-deck').classList.toggle('on',mode==='deck');$('#v-net').classList.toggle('on',mode==='net');if(mode==='net')refreshGraph().catch(error=>say(error.message));}
 function closeDrawer(){$('#edrawer').classList.remove('on');$('#edrawer').setAttribute('aria-hidden','true');focusReturn?.focus();}
 $('#edrawer .ed-close').onclick=closeDrawer;
-document.addEventListener('keydown',e=>{if(e.key==='Tab'&&dialog){const nodes=[...dialog.querySelectorAll('input,select,button,a[href]')].filter(x=>!x.disabled);const first=nodes[0],last=nodes.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}if(e.key==='Escape'){if(dialog&&!dialog.querySelector('[name=capability]'))closeDialog();else if($('#settings').classList.contains('on'))$('#settings-close').click();else closeDrawer();}});
+document.addEventListener('keydown',e=>{if(nodeReader?.opened)return;if(e.key==='Tab'&&dialog){const nodes=[...dialog.querySelectorAll('input,select,button,a[href]')].filter(x=>!x.disabled);const first=nodes[0],last=nodes.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}if(e.key==='Escape'){if(dialog&&!dialog.querySelector('[name=capability]'))closeDialog();else if($('#settings').classList.contains('on'))$('#settings-close').click();else closeDrawer();}});
 selector.onchange=()=>{viewer=selector.value?Number(selector.value):null;clearMail();const u=new URL(location.href);if(viewer)u.searchParams.set('view_as_agent_id',viewer);else u.searchParams.delete('view_as_agent_id');u.searchParams.delete('message_id');u.searchParams.delete('thread_id');history.replaceState(null,'',u);refreshGraph().catch(error=>say(error.message));};
 async function loadRoster(){
  const generation=session.epoch;let before=null,all=[];
  if(!deckTicker.settled){if(deckTicker.running)deckTicker.setStage('loading agents…');else deckTicker.start('loading agents…');}
  if(view==='net'&&!netTicker.settled){if(netTicker.running)netTicker.setStage('loading agents…');else netTicker.start('loading agents…');}
- do{const j=await api('/api/agents?limit=200'+(before?'&before_agent_id='+before:''));all.push(...j.data.items);before=j.data.next_before_agent_id;}while(before&&all.length<10000);
+ do{
+  const j=await api('/api/agents?limit=200'+(before?'&before_agent_id='+before:''));
+  const source=j.binding?.expected_server_instance_id;
+  if(typeof source==='string'){
+   if(mailSource!==null&&mailSource!==source)nodeReader?.clear();
+   mailSource=source;
+  }
+  all.push(...j.data.items);before=j.data.next_before_agent_id;
+ }while(before&&all.length<10000);
  let observations=[];
  try{for(let at=0;at<all.length;at+=200){const ids=all.slice(at,at+200).map(a=>a.agent_id);if(ids.length)observations.push(...(await api('/api/runtime-observations?agent_ids='+ids.join(','))).items);}}
  catch(error){
@@ -89,13 +104,28 @@ async function loadRoster(){
  if(generation!==session.epoch)return;
  deckTicker.settle();
  roster=all;runtime=window.OrreryRuntimeNode.adapt(roster,observations);selector.replaceChildren(E('option','','Choose a viewpoint'));selector.firstChild.value='';
- for(const row of roster){const o=E('option','',row.name+' · #'+row.agent_id);o.value=row.agent_id;selector.append(o);}
- if(viewer&&roster.some(a=>a.agent_id===viewer))selector.value=viewer;else viewer=null;
+ const viewpoints=roster.filter(row=>!row.retired_at);
+ for(const row of viewpoints){const o=E('option','',row.name+' · #'+row.agent_id);o.value=row.agent_id;selector.append(o);}
+ if(viewer&&viewpoints.some(a=>a.agent_id===viewer))selector.value=viewer;
+ else if(viewer){viewer=null;clearMail();}
  mail.setViewer(viewer);renderRoster();if(before)say('Roster is limited to 10,000 agents. Narrow the server inventory before continuing.');
+}
+function openAgent(agent,trigger){
+ if(!viewer){say('Choose a Mail viewpoint first.');selector.focus();return;}
+ if(agent.node_kind==='external_mcp'){
+  if($('#edrawer').classList.contains('on'))closeDrawer();
+  const container=view==='net'?'#gsvg':'#wrap';
+  const restoreFocus=()=>trigger.isConnected?trigger:
+   document.querySelector(container+' [data-agent-id="'+agent.agent_id+'"]');
+  nodeReader?.open(agent,{trigger:restoreFocus,available:nodeHistoryAvailable});
+  return;
+ }
+ focusReturn=trigger;
+ openEdge(viewer,agent.agent_id).catch(error=>say(error.message));
 }
 function renderRoster(){const root=$('#wrap');root.replaceChildren();const list=E('div','global-crew');root.append(list);const q=$('#q').value.toLowerCase();
  for(const a of roster.filter(a=>(a.name+' '+a.task_description).toLowerCase().includes(q))){
-  const b=B('',()=>{if(!viewer){say('Choose a Mail viewpoint first.');selector.focus();return;}focusReturn=b;openEdge(viewer,a.agent_id).catch(error=>say(error.message));},'global-agent');b.append(E('h2','',a.name),E('p','',a.program+' · '+a.model),E('p','',a.task_description||'No task recorded'),E('p','',runtime.get(a.agent_id).annot.role));list.append(b);
+  const b=B('',()=>openAgent(a,b),'global-agent');b.dataset.agentId=a.agent_id;b.append(E('h2','',a.name),E('p','',a.program+' · '+a.model),E('p','',a.task_description||'No task recorded'),E('p','',runtime.get(a.agent_id).annot.role));list.append(b);
  }
  if(!roster.length)list.append(E('p','','No registered agents.'));
 }
@@ -112,7 +142,7 @@ async function refreshGraph(){
   root.replaceChildren();const width=root.clientWidth||1200,height=root.clientHeight||700,cx=width/2,cy=height/2,radius=Math.max(100,Math.min(width,height)*.29),positions=new Map();
   roster.forEach((a,i)=>positions.set(a.agent_id,{x:cx+Math.cos(i*2*Math.PI/Math.max(1,roster.length))*radius,y:cy+Math.sin(i*2*Math.PI/Math.max(1,roster.length))*radius}));
   for(const {pair,count} of counts.values()){const [a,b]=pair.map(id=>positions.get(id));if(!a||!b)continue;const group=svg('g',{tabindex:0,role:'button','aria-label':'Open visible Mail edge'});const attrs={x1:a.x,y1:a.y,x2:b.x,y2:b.y};group.append(svg('line',{...attrs,class:'global-edge'}),svg('line',{...attrs,class:'global-edge-hit'}),svg('text',{x:(a.x+b.x)/2,y:(a.y+b.y)/2,class:'global-node-label'},count));const open=()=>{focusReturn=group;openEdge(...pair).catch(error=>say(error.message));};group.onclick=open;group.onkeydown=e=>{if(e.key==='Enter')open();};root.append(group);}
-  for(const a of roster){const p=positions.get(a.agent_id),g=window.OrreryNetworkNode.render(a.name,runtime.get(a.agent_id),{avatar:()=>null});g.setAttribute('transform',`translate(${p.x} ${p.y})`);g.setAttribute('tabindex','0');g.setAttribute('role','button');g.setAttribute('aria-label',a.name+' · '+(runtime.get(a.agent_id).annot.role));const title=svg('title',{},runtime.get(a.agent_id).annot.role);g.append(title);const open=()=>{if(!viewer){say('Choose a Mail viewpoint to open Mail.');selector.focus();return;}focusReturn=g;openEdge(viewer,a.agent_id).catch(error=>say(error.message));};g.onclick=open;g.onkeydown=e=>{if(e.key==='Enter')open();};root.append(g);}
+  for(const a of roster){const p=positions.get(a.agent_id),g=window.OrreryNetworkNode.render(a.name,runtime.get(a.agent_id),{avatar:()=>null});g.dataset.agentId=a.agent_id;g.setAttribute('transform',`translate(${p.x} ${p.y})`);g.setAttribute('tabindex','0');g.setAttribute('role','button');g.setAttribute('aria-label',a.name+' · '+(runtime.get(a.agent_id).annot.role));const title=svg('title',{},runtime.get(a.agent_id).annot.role);g.append(title);const open=()=>openAgent(a,g);g.onclick=open;g.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();open();}};root.append(g);}
   $('#netinfo').textContent=roster.length+' nodes · '+(mine?counts.size+' visible links'+(j.data.next_cursor?' · recent page only':''):'choose a Mail viewpoint for edges');
  }catch(error){
   netTicker.stop();
@@ -144,6 +174,7 @@ async function health(){
  $('#mail-health .mh-label').textContent='MAIL · '+h.signal.status;
 }
 async function start(){
+ nodeReader?.clear();
  const route=new URLSearchParams(location.search),value=route.get('view_as_agent_id'),wantNet=route.get('view')==='net';
  viewer=value&&/^[1-9]\d*$/.test(value)?Number(value):null;
  view=wantNet?'net':'deck';
@@ -154,6 +185,7 @@ async function start(){
  if(wantNet&&!netTicker.settled)netTicker.start('connecting…');
  try{
   const version=await api('/api/version');if(version.runtime_mode!=='global'||version.capabilities.global_dashboard_ui!==1)throw Error('GLOBAL_UI_CAPABILITY_REQUIRED');
+  nodeHistoryAvailable=version.capabilities.mail_node_history===1;
   await loadRoster();
   await health();
   setView(view);

@@ -74,9 +74,9 @@ class StorageOriginCore:
         return state, records, keys
 
     @asynccontextmanager
-    async def owner_transaction(self, expected_instance, proof):
-        """B4 writer interface: verify and apply effects inside this scope only."""
-        async with self._transaction(write=True) as s:
+    async def owner_transaction(self, expected_instance, proof, *, read_only=False):
+        """Verify the owner in the transaction used by the caller."""
+        async with self._transaction(write=not read_only) as s:
             state, records, keys = await self._context(s, expected_instance)
             actor = self._verify(proof, records, keys)
             ctx = OwnerContext(s, state, records, keys, actor)

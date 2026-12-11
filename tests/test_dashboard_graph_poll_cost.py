@@ -360,14 +360,14 @@ def test_slow_agents_refresh_logs_the_main_phases_once(roster, monkeypatch, capl
 
 @pytest.mark.parametrize("query", ["all=1", "days=4", "days=0.00001"])
 def test_spawn_only_body_is_the_full_payloads_lineage(roster, http, query):
-    """spawn_only returns exactly what it returned when cut from the full payload."""
+    """The lineage projection keeps the full graph's lineage and project scope."""
     lineage = http(f"/api/graph?{query}&spawn_only=1")
     full = http(f"/api/graph?{query}")
     for body in (lineage, full):
         body.pop("ts")
     assert lineage == {"nodes": [], "edges": [], "spawn": full["spawn"], "spawn_only": True,
                        "timestamp_diagnostics": full["timestamp_diagnostics"],
-                       "degraded": full["degraded"]}
+                       "degraded": full["degraded"], "project_key": full["project_key"]}
 
 
 def test_a_cold_follower_waits_at_most_the_limit(monkeypatch):
@@ -435,10 +435,13 @@ def test_network_shows_graph_error_instead_of_a_successful_empty_count():
     html = pathlib.Path(server.__file__).with_name("index.html").read_text()
     body = html[html.index("async function netTick(){"):]
     body = body[:body.index("\n}\n") + 2]
+    scope_start = html.index("let legacyMailScope=null;")
+    scope = html[scope_start:html.index("\nfunction svgEl(", scope_start)]
     harness = r"""
 const info={innerHTML:'',textContent:'',style:{},hidden:false};
 const document={getElementById:()=>info};
 const window={};
+const legacyMailReader=null;
 const gmap=new Map(),gEls={node:new Map()};
 let gWin='all',gWinLabel='',graphStateAt,gedges=[],gspawn=[],netSignalLost=false;
 let netTicker={settled:false,running:false,start(){},settle(){},stop(){},setStage(){}};
@@ -458,7 +461,7 @@ window.OrreryNetworkCore={collectMachines:()=>[],paintMailCounts:()=>{}};
 let payload={nodes:[],edges:[],spawn:[],degraded:true,error:'Project <missing> not found'};
 const fetch=async()=>({status:200,ok:true,json:async()=>payload});
 """
-    script = harness + body + r"""
+    script = harness + scope + body + r"""
 (async()=>{
  await netTick();
  const failed=info.innerHTML;

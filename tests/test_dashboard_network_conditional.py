@@ -243,6 +243,8 @@ const assert=require('node:assert/strict');
 const window={};
 const {mergePeerSnapshot,collectMachines}=require('./dashboard/network_core.js');
 window.OrreryNetworkCore={mergePeerSnapshot,collectMachines,paintMailCounts(){}};
+let readerClears=0;
+const legacyMailReader={clear(){readerClears++}};
 const info={innerHTML:'',textContent:''},loading={hidden:false,style:{}};
 const document={getElementById:id=>id==='netinfo'?info:loading};
 const gmap=new Map(),gEls={node:new Map()};
@@ -419,14 +421,48 @@ for(const block of ['pause','replay']){
 await poll(unchanged(tag('c')));
 assert.equal(requestLog.at(-1).validator,tag('c'));
 """, id="discard-late-responses-across-and-within-windows"),
+    pytest.param(r"""
+const scoped=(name,project)=>graphResponse(200,tag(name),async()=>({...local(name),project_key:project}));
+await poll(scoped('Alpha','/fixture/one'));
+await poll(unchanged(tag('Alpha')));
+assert.equal(readerClears,0);
+
+const body=deferred(),started=deferred();
+const stale=poll(graphResponse(409,null,()=>{
+  started.finish();
+  return body.promise;
+}));
+await started.promise;
+await poll(scoped('Beta','/fixture/one'));
+body.finish({error_code:'ACTOR_RETIRED'});
+await stale;
+assert.equal(readerClears,0);
+assert.deepEqual(names(),['Beta']);
+assert.equal(netTick.localGraph.etag,tag('Beta'));
+
+await poll(graphResponse(409,null,async()=>({error_code:'OTHER_CONFLICT'})));
+assert.equal(readerClears,0);
+await poll(scoped('Gamma','/fixture/two'));
+assert.equal(readerClears,1);
+await poll(unchanged(tag('Gamma')));
+assert.equal(readerClears,1);
+
+await poll(graphResponse(409,null,async()=>({error_code:'ACTOR_RETIRED'})));
+assert.equal(readerClears,2);
+await poll(graphResponse(401,null));
+await poll(graphResponse(403,null));
+assert.equal(readerClears,4);
+assert.equal(netTick.localGraph,null);
+""", id="only-current-reader-revocations-and-scope-changes-clear-history"),
 ])
 def test_net_tick_consumes_conditional_graph_responses(scenario):
     node = shutil.which("node")
     if not node:
         pytest.skip("node is unavailable")
     html = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
+    reader_scope = html[html.index("let legacyMailScope=null;"):html.index("function svgEl(t,attrs)")]
     tick = html[html.index("async function netTick(){"):]
     tick = tick[:tick.index("\n}\n") + 2]
-    script = NET_HARNESS + tick + "\n(async()=>{" + scenario + "})().catch(error=>{console.error(error);process.exit(1)});"
+    script = NET_HARNESS + reader_scope + tick + "\n(async()=>{" + scenario + "})().catch(error=>{console.error(error);process.exit(1)});"
     result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr

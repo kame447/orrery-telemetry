@@ -1,4 +1,4 @@
-/* View-only reader: metadata lists, explicit single-message disclosure, no offline bodies. */
+/* Phone dashboard, with page-local history for authenticated Mail Readers. */
 (function(){
 'use strict';
 if(location.pathname==='/reader-pane'){
@@ -22,7 +22,17 @@ let readingView='graph',tabletLayout=tabletView.matches;
 let snapshot=null,kind='all',agentFilter='',desiredWindow='day',timer=0,active=null,pending=false,receivedAt=0,lastNotices=[];
 let lastRosterObserved=false,lastRosterFresh=false;
 const mailRef=a=>a&&/^[a-f0-9]{32}$/.test(a.mail_instance_id)&&Number.isSafeInteger(a.mail_agent_id)&&a.mail_agent_id>0?{mail_instance_id:a.mail_instance_id,mail_agent_id:a.mail_agent_id}:null;
-function markRef(element,value){if(typeof value?.name==='string')element.dataset.agentName=value.name;const ref=mailRef(value);if(ref){element.dataset.mailInstanceId=ref.mail_instance_id;element.dataset.mailAgentId=String(ref.mail_agent_id);}}
+function markRef(element,value){
+ if(typeof value?.name==='string')element.dataset.agentName=value.name;
+ if(value?.node_kind==='external_mcp'){
+  element.dataset.nodeKind=value.node_kind;
+  if(typeof value.mail_instance_id==='string')element.dataset.mailInstanceId=value.mail_instance_id;
+  if(Number.isSafeInteger(value.mail_agent_id))element.dataset.mailAgentId=String(value.mail_agent_id);
+ }else{
+  const ref=mailRef(value);
+  if(ref){element.dataset.mailInstanceId=ref.mail_instance_id;element.dataset.mailAgentId=String(ref.mail_agent_id);}
+ }
+}
 let network=null;
 function findRemotePeerAgent(name){
  if(!name)return null;
@@ -70,11 +80,15 @@ function findAgentEntry(name){
  if(!name)return null;
  const remote=findRemotePeerAgent(name);
  if(remote)return remote;
- const localRows=(snapshot?.agents||[]).filter(a=>a.name===name&&a.isRemote!==true&&!String(a.name||'').includes('@'));
+ const localRows=ordinaryLocalRows(name);
  if(localRows.length===1){
   return {isRemote:false,name,baseName:name,machineSlug:'',machine:null,relayPrefix:'',agent:localRows[0]};
  }
  return null;
+}
+function ordinaryLocalRows(name){
+ return (snapshot?.agents||[]).filter(a=>a.name===name&&a.node_kind!=='external_mcp'&&
+  a.isRemote!==true&&!String(a.name||'').includes('@'));
 }
 function localPortraitURL(n){
  const at=String(n||'').lastIndexOf('@');
@@ -119,9 +133,12 @@ window.OrreryMobileAgent={forName(name){
   readerPhase:a.reader_phase,readerPhaseElapsed:a.reader_phase_elapsed,
   stale:entry.isRemote?remoteStale:localStale};
 }};
-window.OrreryMobileIdentity={forName(name){const rows=(snapshot?.agents||[]).filter(a=>a.name===name&&a.isRemote!==true&&!String(a.name||'').includes('@'));return rows.length===1?mailRef(rows[0]):null;},roster(){const source=snapshot?.sources.agents;return source?.status==='available'&&source.age_seconds!==null&&source.age_seconds+(performance.now()-receivedAt)/1000<=30?snapshot.agents:null;}};
+window.OrreryMobileIdentity={forName(name){const rows=ordinaryLocalRows(name);return rows.length===1?mailRef(rows[0]):null;},roster(){const source=snapshot?.sources.agents;return source?.status==='available'&&source.age_seconds!==null&&source.age_seconds+(performance.now()-receivedAt)/1000<=30?snapshot.agents:null;}};
 let mailPage=null,mailPositions=[null],mailPosition=0,mailController=null,mailGeneration=0;
 let pair=null,pairController=null,pairGeneration=0,detailController=null,detailGeneration=0;
+const nodeReaderUI=window.OrreryMailNodeReader;
+const nodeReader=nodeReaderUI?.create({request:(target,cursor,signal)=>
+ nodeReaderUI.fetchJSON('/view/mail/node-history?'+nodeReaderUI.query(target,cursor),signal)});
 const minutesAt=position=>Math.max(15,Math.min(43200,Math.round(Math.exp(Math.log(15)+position/1000*Math.log(43200/15))/15)*15));
 const duration=seconds=>seconds===null?'All history':seconds<3600?'Last '+Math.round(seconds/60)+' min':seconds<=86400?'Last '+(seconds/3600).toLocaleString('en-GB',{maximumFractionDigits:2})+'h':'Last '+(seconds/86400).toLocaleString('en-GB',{maximumFractionDigits:2})+'d';
 window.OrreryMobileWindow={duration};
@@ -143,16 +160,32 @@ window.OrreryMobileGraph={
  pickWith(callback){network.pickNode=callback;},
  resize(){if(network.svg.clientHeight&&network.svg.clientWidth){if(network.userView)network.applyView();else network.fit();}},
 };
-function openGraphAgent(name,returnFocus){
+function openGraphAgent(name,returnFocus,mailNode){
  const terminal=window.OrreryMobileTerminal,status=$('#graph-reader-status');
+ if(mailNode?.choices){
+  status.hidden=true;
+  nodeReader?.choose(name,mailNode.choices,returnFocus,row=>openGraphAgent(name,returnFocus,row));
+  return;
+ }
+ if(mailNode?.node_kind==='external_mcp'){
+  status.hidden=true;
+  if($('#terminal-sheet')?.open)terminal?.close();
+  nodeReader?.open(mailNode,{trigger:()=>returnFocus?.isConnected?returnFocus:network.elements.node.get(name)?.grp,
+   available:snapshot?.capabilities?.mail_node_history===1&&mailNode.isRemote!==true});
+  return;
+ }
  status.hidden=terminal?.available()===true;
  if(!status.hidden){status.textContent='Reader is unavailable. Check Phone access on the desktop.';return;}
- terminal.open(name,window.OrreryMobileIdentity?.forName(name),null,closedName=>{
+ terminal.open(name,mailRef(mailNode)||window.OrreryMobileIdentity?.forName(name),null,closedName=>{
   network.focus(closedName);
   if(network.svg.contains(document.activeElement))document.activeElement.blur();
   returnFocus?.focus({preventScroll:true});
  });
 }
+window.OrreryMobileNodeMail={open:openGraphAgent,forIdentity(instance,id){
+ const rows=(snapshot?.agents||[]).filter(a=>a.mail_instance_id===instance&&a.mail_agent_id===id);
+ return rows.length===1&&rows[0].node_kind==='external_mcp'?rows[0]:null;
+}};
 let graphFullscreen=null;
 const timeFormat=new Intl.DateTimeFormat('en-GB',{hour:'2-digit',minute:'2-digit'});
 const time=ts=>typeof ts==='number'?timeFormat.format(new Date(ts*1000)):'Unknown';
@@ -700,7 +733,7 @@ function renderGraphCounts(data,observed,fresh){
     flag.setAttribute('aria-hidden','true');
     button.append(flag);
    }
-   button.onclick=()=>{closeGraphMenus();group.trigger.focus({preventScroll:true});openGraphAgent(a.name,group.trigger);};
+   button.onclick=()=>{closeGraphMenus();group.trigger.focus({preventScroll:true});openGraphAgent(a.name,group.trigger,a);};
    return button;
   };
   if(counts.multiMachine){
@@ -732,6 +765,8 @@ function renderGraphCounts(data,observed,fresh){
 function render(data){
  settleLoading();
  if(snapshot?.timeline.scope&&snapshot.timeline.scope!==data.timeline.scope){clearDetail();clearPair();resetMail();}
+ if(snapshot&&(snapshot.timeline.scope!==data.timeline.scope||
+     snapshot.capabilities?.mail_node_history!==data.capabilities?.mail_node_history))nodeReader?.clear();
  snapshot=data;receivedAt=performance.now();
  window.OrreryMobileTerminal?.restore?.();
  window.OrreryMobileTerminal?.refreshAgent?.();
@@ -857,6 +892,7 @@ async function poll(){
  const timeout=setTimeout(()=>controller.abort(),8000);
  try{
   const response=await fetch('/view/snapshot?window='+windowAtStart,{signal:controller.signal,cache:'no-store',credentials:'same-origin',referrerPolicy:'no-referrer'});
+  if(response.status===401||response.status===403)nodeReader?.clear();
   if(response.status===503){
    if(!loadingSettled&&!loadingFailed)setLoadingStage('retrying after 503 busy…');
    return;
@@ -1284,6 +1320,12 @@ const fresh=()=>capability?.api===34;
 const hasPanePicker=()=>!fresh()&&choices.length>1;
 const ref=value=>value&&/^[a-f0-9]{32}$/.test(value.mail_instance_id)&&Number.isSafeInteger(value.mail_agent_id)&&value.mail_agent_id>0?{mail_instance_id:value.mail_instance_id,mail_agent_id:value.mail_agent_id}:null;
 const rowRef=row=>ref({mail_instance_id:row.dataset.mailInstanceId,mail_agent_id:Number(row.dataset.mailAgentId)});
+function rowMailNode(row){
+ const {agentName:name,nodeKind:node_kind,mailInstanceId:mail_instance_id,mailAgentId}=row.dataset;
+ const mail_agent_id=Number(mailAgentId);
+ return node_kind==='external_mcp'?{name,node_kind,mail_instance_id,mail_agent_id}:
+  window.OrreryMobileNodeMail?.forIdentity(mail_instance_id,mail_agent_id);
+}
 const sameTarget=value=>!fresh()||(!!remoteMachine&&!selector)||!!ref(value)&&!!selector&&value.mail_instance_id===selector.mail_instance_id&&value.mail_agent_id===selector.mail_agent_id;
 let generation=0,previewController=null,operationController=null,pollTimer=0,expiryTimer=0,receiptTimer=0,failures=0,prepared=null,receipt=null,previousFocus=null,afterClose=null;
 let historyView=false,historyPossible=false,olderController=null;
@@ -1420,22 +1462,35 @@ function updateEntry(b){
  const symbol=history?'history':'terminal';
  b.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-'+symbol+'"></use></svg>';
 }
-function entry(n,cls='',identity=null){
+function entry(n,cls='',identity=null,mailNode=null){
+ if(mailNode){
+  const label='Open Mail history for '+n;
+  const b=make('button','mail-node-entry icon-button '+cls);
+  b.type='button';b.title=label;b.setAttribute('aria-label',label);
+  b.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-mail"></use></svg>';
+  b.onclick=()=>window.OrreryMobileNodeMail.open(n,b,mailNode);
+  return b;
+ }
  const b=make('button','terminal-entry icon-button '+cls);b.type='button';b.dataset.terminalName=n;
  updateEntry(b);
  b.onclick=()=>open(n,identity);return b;
 }
 function entries(){
  if(pane)return;
- q('#attention').querySelectorAll(':scope > .attention-row').forEach(row=>{const n=row.dataset.agentName;if(!n)return;const wrap=make('div','terminal-attention');row.replaceWith(wrap);wrap.append(row,entry(n,'',rowRef(row)));});
- q('#events').querySelectorAll('.status-line').forEach(row=>{const n=row.dataset.agentName;if(n&&!row.querySelector('.terminal-entry'))row.append(entry(n,'',rowRef(row)));});
+ q('#attention').querySelectorAll(':scope > .attention-row').forEach(row=>{const n=row.dataset.agentName;if(!n)return;const wrap=make('div','terminal-attention');row.replaceWith(wrap);wrap.append(row,entry(n,'',rowRef(row),rowMailNode(row)));});
+ q('#events').querySelectorAll('.status-line').forEach(row=>{const n=row.dataset.agentName;if(n&&!row.querySelector('.terminal-entry,.mail-node-entry'))row.append(entry(n,'',rowRef(row),rowMailNode(row)));});
  document.querySelectorAll('.terminal-entry:not(#terminal-graph-entry)').forEach(updateEntry);
  restoreSavedView();
 }
 new MutationObserver(entries).observe(q('#attention'),{childList:true});new MutationObserver(entries).observe(q('#events'),{childList:true});
 function mail(event){
  q('.terminal-mail-people')?.remove();const people=make('div','terminal-mail-people');
- for(const [label,n,id]of[['From',event.source,event.source_agent_id],['To',event.target,event.target_agent_id]]){const row=make('div','terminal-mail-person');row.append(make('span','',label+' '+n),entry(n,'',ref({mail_instance_id:event.mail_instance_id,mail_agent_id:id})));people.append(row);}
+ for(const [label,n,id]of[['From',event.source,event.source_agent_id],['To',event.target,event.target_agent_id]]){
+  const row=make('div','terminal-mail-person');
+  const mailNode=window.OrreryMobileNodeMail?.forIdentity(event.mail_instance_id,id);
+  row.append(make('span','',label+' '+n),entry(n,'',ref({mail_instance_id:event.mail_instance_id,mail_agent_id:id}),mailNode));
+  people.append(row);
+ }
  q('#message-route').after(people);
 }
 async function open(n,identity=null,initialTab=null,onClose=null){
