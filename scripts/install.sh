@@ -3,6 +3,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Inventory bypasses all installer preflight, setup and service actions.
+if [[ "${1:-}" == --list-mail-candidates ]]; then
+  [[ $# -eq 1 ]] || { echo "error: --list-mail-candidates takes no other arguments" >&2; exit 2; }
+  exec "${AGENTSTACK_PYTHON:-python3}" -B "$SCRIPT_DIR/lib/mail_deployment.py" list \
+    "${AGENTSTACK_HOME:-$HOME/.agentstack}"
+fi
 # shellcheck source=lib/launchd_helpers.sh
 . "$SCRIPT_DIR/lib/launchd_helpers.sh"
 MERGE_SETTINGS_SCRIPT="$SCRIPT_DIR/lib/merge_settings.py"
@@ -203,6 +209,8 @@ Options:
   --print-mail-plan      Print one `mail-plan:` line saying what this run would
                          do to ORRERY Mail, then exit 0. Reads only; changes
                          nothing
+  --list-mail-candidates List historical Mail candidate/render groups with size
+                         and creation time as JSON. Standalone, read-only
   --terminal MODE        auto, ghostty, iterm, terminal, or none (default:
                          existing env.sh, else auto)
   --reset-settings       Do not inherit settings from the existing env.sh:
@@ -1662,97 +1670,8 @@ PY
 # not inspect or split the running process command: argv is not deployment
 # metadata and can point through wrappers, interpreters or mutable symlinks.
 resolve_native_mail_candidate_for_render() {
-  "$PYTHON_BIN" - "$1" "$NATIVE_MAIL_SERVICE_ROOT" \
-    "$NATIVE_MAIL_STATE_ROOT" "$MCP_URL" <<'PY'
-import hashlib
-import json
-import os
-import pathlib
-import stat
-import sys
-
-raw_env, raw_service_root, raw_state_root, mcp_url = sys.argv[1:]
-service_env = pathlib.Path(raw_env).expanduser().resolve(strict=False)
-service_root = pathlib.Path(raw_service_root).expanduser().resolve(strict=False)
-state_root = pathlib.Path(raw_state_root).expanduser().resolve(strict=False)
-deployment = service_env.parent / "deployment.json"
-
-
-def fail(reason: str) -> None:
-    print(f"deployment metadata rejected: {reason}", file=sys.stderr)
-    raise SystemExit(1)
-
-
-def render_path(source_id: str, venv: pathlib.Path) -> pathlib.Path:
-    payload = "\0".join(
-        (source_id, str(venv), mcp_url, str(state_root))
-    ).encode()
-    render_id = hashlib.sha256(payload).hexdigest()[:20]
-    return service_root / "renders" / f"{source_id}-{render_id}" / "service.env"
-
-
-def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    value: dict[str, object] = {}
-    for key, item in pairs:
-        if key in value:
-            fail("deployment-duplicate-key")
-        value[key] = item
-    return value
-
-
-if deployment.exists() or deployment.is_symlink():
-    try:
-        info = deployment.lstat()
-    except OSError:
-        fail("deployment-unreadable")
-    if not stat.S_ISREG(info.st_mode) or deployment.is_symlink():
-        fail("deployment-not-regular")
-    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-        fail("deployment-permissions")
-    try:
-        value = json.loads(
-            deployment.read_text(encoding="utf-8"),
-            object_pairs_hook=unique_object,
-        )
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        fail("deployment-unreadable")
-    if not isinstance(value, dict) or value.get("kind") != "orrery-mail-deployment-v1":
-        fail("deployment-kind")
-    expected = {
-        "service_env": str(service_env),
-        "state_root": str(state_root),
-        "mcp_url": mcp_url,
-    }
-    if any(value.get(key) != item for key, item in expected.items()):
-        fail("deployment-mismatch")
-    raw_venv = value.get("candidate_venv")
-    source_id = value.get("source_id")
-    if not isinstance(raw_venv, str) or not pathlib.Path(raw_venv).is_absolute():
-        fail("candidate-venv")
-    if not isinstance(source_id, str) or not source_id:
-        fail("source-id")
-    candidate = pathlib.Path(raw_venv).resolve(strict=False)
-    raw_enroll = value.get("enroll_bin")
-    if raw_enroll != str(candidate / "bin" / "agentstack-enroll"):
-        fail("enroll-bin")
-    print(candidate)
-    raise SystemExit(0)
-
-# Backward-compatible association for immutable managed renders written before
-# deployment.json was introduced. Exact recomputation is the evidence: a mere
-# candidate directory name, manifest from a later install, or running argv is
-# not enough.
-matches: list[pathlib.Path] = []
-candidates = service_root / "candidates"
-if candidates.is_dir():
-    for candidate in candidates.iterdir():
-        venv = (candidate / "venv").resolve(strict=False)
-        if render_path(candidate.name, venv).resolve(strict=False) == service_env:
-            matches.append(venv)
-if len(matches) != 1:
-    fail("legacy-render-association")
-print(matches[0])
-PY
+  "$PYTHON_BIN" -B "$SCRIPT_DIR/lib/mail_deployment.py" resolve \
+    "$1" "$NATIVE_MAIL_SERVICE_ROOT" "$NATIVE_MAIL_STATE_ROOT" "$MCP_URL"
 } # end resolve_native_mail_candidate_for_render
 
 mcp_endpoint_parts() {
