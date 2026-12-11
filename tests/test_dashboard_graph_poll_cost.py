@@ -360,14 +360,14 @@ def test_slow_agents_refresh_logs_the_main_phases_once(roster, monkeypatch, capl
 
 @pytest.mark.parametrize("query", ["all=1", "days=4", "days=0.00001"])
 def test_spawn_only_body_is_the_full_payloads_lineage(roster, http, query):
-    """spawn_only returns exactly what it returned when cut from the full payload."""
+    """The lineage projection keeps the full graph's lineage and project scope."""
     lineage = http(f"/api/graph?{query}&spawn_only=1")
     full = http(f"/api/graph?{query}")
     for body in (lineage, full):
         body.pop("ts")
     assert lineage == {"nodes": [], "edges": [], "spawn": full["spawn"], "spawn_only": True,
                        "timestamp_diagnostics": full["timestamp_diagnostics"],
-                       "degraded": full["degraded"]}
+                       "degraded": full["degraded"], "project_key": full["project_key"]}
 
 
 def test_a_cold_follower_waits_at_most_the_limit(monkeypatch):
