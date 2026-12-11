@@ -212,7 +212,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install pytest pytest-timeout
-      - name: Run the five mobile reader cases
+      - name: Run required mobile browser cases
         env:
           PYTHONPATH: .
           TMPDIR: ${{ runner.temp }}
@@ -224,21 +224,7 @@ jobs:
           trap 'scripts/test-browser.sh stop' EXIT
           cdp=$(scripts/test-browser.sh start)
           export ORRERY_CDP_URL="${cdp#ORRERY_TEST_CDP_URL=}"
-          report="$RUNNER_TEMP/mobile-reader.xml"
-          python -m pytest -q --junitxml="$report" \
-            'tests/test_mobile_reader_browser.py::test_bar_has_large_touch_targets_without_info_and_tabs_open_by_touch[phone1]' \
-            'tests/test_mobile_reader_browser.py::test_expanded_terminal_tail_fills_phone_and_retains_all_120_lines[Claude-phone0]' \
-            'tests/test_mobile_reader_browser.py::test_expanded_terminal_tail_fills_phone_and_retains_all_120_lines[Codex-phone0]' \
-            'tests/test_mobile_reader_browser.py::test_pending_send_cannot_change_pane_or_discard_its_receipt[commit-unknown]' \
-            tests/test_mobile_reader_browser.py::test_tool_group_keyboard_keeps_position_open_state_and_nodes_on_poll
-          python - "$report" <<'PY'
-          import sys
-          from xml.etree import ElementTree
-
-          cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
-          if len(cases) != 5 or any(case.find("skipped") is not None for case in cases):
-              raise SystemExit("Expected all five mobile reader cases to run")
-          PY
+          python -m scripts.ci_mobile_reader_browser "$RUNNER_TEMP/mobile-reader.xml"
 
   portable-full-linux:
     needs: docs

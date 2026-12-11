@@ -19,7 +19,7 @@ DOCS_JOB = "documentation scope and consistency"
 PUBLICATION_STEP = "Check documentation and publication hygiene"
 FULL_LANES = ("MACOS", "WINDOWS", "SECRET", "WATCHER", "BROWSER")
 BROWSER_JOB = "mobile reader browser (Ubuntu)"
-BROWSER_TEST_STEP = "Run the five mobile reader cases"
+BROWSER_TEST_STEP = "Run required mobile browser cases"
 AUXILIARY_JOBS = ("native credential references (Ubuntu)",
                   "portable startup (Windows)", "mail watcher (Linux)")
 
