@@ -5,9 +5,11 @@ import os
 import subprocess
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
+from test_doctor_tmux_cwd import darwin_tmux  # noqa: F401 (fixture)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'hooks'))
@@ -589,6 +591,58 @@ def test_static_validation_cache_covers_models_failure_and_file_changes(tmp_path
         with pytest.raises(ValueError,match='invalid_effort'):
             child.selection(str(manifest),'hermes','strata','main')
     assert len(calls)==6
+
+
+def test_native_harness_starts_in_workspace_on_tmux_server_with_deleted_cwd(darwin_tmux, monkeypatch):
+    root, healthy, tmux, _, env = darwin_tmux
+    env["HOME"] = str(root)
+    stale = root / "deleted worktree"
+    stale.mkdir()
+    workspace = healthy / "child's $worktree"
+    workspace.mkdir()
+    tmux("new-session", "-d", "-s", "seed", "-c", str(stale), "exec /bin/sleep 30", cwd=stale)
+    stale.rmdir()
+
+    state = root / "state"
+    observed = root / "native-cwd"
+    private(state / "input.json", {"agent_name": "FixtureChild", "cwd": str(workspace)})
+    probe = (
+        'cwd=$(/bin/pwd -P) || cwd="getcwd failed"; '
+        'printf "%s\n" "$cwd" > "$1.pending"; /bin/mv "$1.pending" "$1"; exec /bin/sleep 30'
+    )
+    private(state / "launch.json", {
+        "argv": ["/bin/sh", "-c", probe, "cwd-probe", str(observed)], "env": {}, "cwd": str(workspace),
+    })
+    private(root / "hooks" / "cleanup-child-agent.sh", "exit 0\n")
+    monkeypatch.setattr(child, "ROOT", root)
+    command = child.command(state, "FixtureChild")
+    tmux("new-session", "-d", "-s", "harness", "-c", str(workspace), "unset NO_COLOR; " + command)
+
+    deadline = time.monotonic() + 5
+    while not observed.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert observed.is_file(), tmux("capture-pane", "-p", "-t", "harness:")
+    assert observed.read_text().rstrip("\n") == str(workspace)
+    assert tmux("display-message", "-p", "-t", "harness:", "#{pane_current_path}").rstrip("\n") == str(workspace)
+
+
+def test_native_harness_does_not_launch_when_workspace_is_missing(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    workspace = tmp_path / "deleted worktree"
+    marker = tmp_path / "native-ran"
+    private(state / "input.json", {"agent_name": "FixtureChild", "cwd": str(workspace)})
+    private(state / "launch.json", {
+        "argv": ["/usr/bin/touch", str(marker)], "env": {}, "cwd": str(workspace),
+    })
+    private(tmp_path / "hooks" / "cleanup-child-agent.sh", "exit 0\n")
+    monkeypatch.setattr(child, "ROOT", tmp_path)
+
+    result = subprocess.run(
+        ["/bin/bash", "-c", child.command(state, "FixtureChild")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode != 0 and str(workspace) in result.stderr
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize('cleanup_exit', [0, 7])
