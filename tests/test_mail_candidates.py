@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from service_teardown import TEST_LABEL_PREFIX
+
 
 INSTALLER = Path(__file__).resolve().parents[1] / "scripts" / "install.sh"
 MCP_URL = "http://127.0.0.1:18765/mcp"
@@ -91,8 +93,14 @@ class Stack:
     def inventory(self, **overrides):
         result = subprocess.run(
             ["/bin/bash", str(INSTALLER), "--list-mail-candidates"],
-            env={"HOME": str(self.home.parent), "AGENTSTACK_HOME": str(self.home),
-                 "AGENTSTACK_PYTHON": sys.executable, "PATH": "/usr/bin:/bin", **overrides},
+            env={
+                "HOME": str(self.home.parent),
+                "AGENTSTACK_HOME": str(self.home),
+                "AGENTSTACK_LABEL_PREFIX": TEST_LABEL_PREFIX,
+                "AGENTSTACK_PYTHON": sys.executable,
+                "PATH": "/usr/bin:/bin",
+                **overrides,
+            },
             cwd=self.home, capture_output=True, text=True, check=True,
         )
         assert not result.stderr
