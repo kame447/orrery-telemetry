@@ -192,6 +192,8 @@ class _CommitQueue:
         self._max_batch_size = max_batch_size
         self._max_wait_ms = max_wait_ms
         self._task: asyncio.Task[None] | None = None
+        # The queue, its events and its worker belong to this loop only.
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_task: asyncio.Task[None] | None = None
         self._stopped = False
         self._enqueued = 0
@@ -235,6 +237,7 @@ class _CommitQueue:
         self._stopped = False
         self._accepting = True
         self._stop_task = None
+        self._loop = asyncio.get_running_loop()
         self._task = asyncio.create_task(self._run_worker())
         self._workers_started += 1
 
@@ -534,9 +537,11 @@ class _CommitQueue:
                     self._batch_sizes.pop(0)
 
 
-# Global commit queue instance (lazily initialized)
+# Queues belong to their event loops; simultaneous loops must not replace one
+# another. The last selected queue remains available for synchronous diagnostics.
 _COMMIT_QUEUE: _CommitQueue | None = None
-_COMMIT_QUEUE_LOCK: asyncio.Lock | None = None
+_COMMIT_QUEUES: dict[asyncio.AbstractEventLoop, _CommitQueue] = {}
+_COMMIT_STATE_LOCK = threading.Lock()
 
 # Strong references to fire-and-forget commit tasks (commit_async fallback
 # paths); without these the event loop may garbage-collect a running task.
@@ -561,46 +566,61 @@ def _spawn_background_commit(
 ) -> None:
     """Run _commit_direct as a tracked fire-and-forget task."""
     task = asyncio.create_task(_commit_direct(repo_root, settings, message, list(rel_paths)))
-    _BACKGROUND_COMMIT_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_COMMIT_TASKS.discard)
+    with _COMMIT_STATE_LOCK:
+        _BACKGROUND_COMMIT_TASKS.add(task)
+    task.add_done_callback(_discard_background_commit)
     task.add_done_callback(_log_unawaited_commit_result)
 
 
-def _get_commit_queue_lock() -> asyncio.Lock:
-    """Get or create commit queue lock."""
-    global _COMMIT_QUEUE_LOCK
-    if _COMMIT_QUEUE_LOCK is None:
-        _COMMIT_QUEUE_LOCK = asyncio.Lock()
-    return _COMMIT_QUEUE_LOCK
+def _discard_background_commit(task: asyncio.Task[None]) -> None:
+    with _COMMIT_STATE_LOCK:
+        _BACKGROUND_COMMIT_TASKS.discard(task)
 
 
 async def _get_commit_queue() -> _CommitQueue:
-    """Get or create the global commit queue."""
+    """Get the running loop's queue without sharing loop-bound primitives.
+
+    Keep every live owner's queue reachable until that owner shuts down. Closed
+    loops left behind by callers that omitted shutdown are discarded on lookup;
+    their workers cannot run again. The threading lock protects only bookkeeping
+    and is never held across an await or a Git operation.
+    """
     global _COMMIT_QUEUE
-    if (_COMMIT_QUEUE is not None and _COMMIT_QUEUE._task is not None
-            and not _COMMIT_QUEUE._task.done()):
-        return _COMMIT_QUEUE
-    async with _get_commit_queue_lock():
-        if _COMMIT_QUEUE is None:
-            _COMMIT_QUEUE = _CommitQueue()
-        await _COMMIT_QUEUE.start()
-        return _COMMIT_QUEUE
+    loop = asyncio.get_running_loop()
+    with _COMMIT_STATE_LOCK:
+        for owner in list(_COMMIT_QUEUES):
+            if owner.is_closed():
+                _COMMIT_QUEUES.pop(owner)
+        queue = _COMMIT_QUEUES.get(loop)
+        if queue is None:
+            queue = _CommitQueue()
+            _COMMIT_QUEUES[loop] = queue
+        _COMMIT_QUEUE = queue
+    # start() contains no suspension point; same-loop callers cannot start two
+    # workers, while other loops have separate queue objects.
+    if queue._task is None or queue._task.done():
+        await queue.start()
+    return queue
 
 
 async def shutdown_commit_queue(timeout_seconds: float = 5.0) -> None:
-    """Drain async archive commits and reset loop-bound global queue state."""
-
-    global _COMMIT_QUEUE, _COMMIT_QUEUE_LOCK
-    queue = _COMMIT_QUEUE
+    """Drain only this loop's archive commits and release its queue state."""
+    global _COMMIT_QUEUE
+    loop = asyncio.get_running_loop()
+    with _COMMIT_STATE_LOCK:
+        queue = _COMMIT_QUEUES.get(loop)
     try:
         if queue is not None:
             await queue.stop(timeout_seconds=timeout_seconds)
     finally:
-        if _COMMIT_QUEUE is queue:
-            _COMMIT_QUEUE = None
-            _COMMIT_QUEUE_LOCK = None
+        with _COMMIT_STATE_LOCK:
+            if _COMMIT_QUEUES.get(loop) is queue:
+                _COMMIT_QUEUES.pop(loop, None)
+            if _COMMIT_QUEUE is queue:
+                _COMMIT_QUEUE = next(reversed(_COMMIT_QUEUES.values()), None)
 
-    tasks = list(_BACKGROUND_COMMIT_TASKS)
+    with _COMMIT_STATE_LOCK:
+        tasks = [task for task in _BACKGROUND_COMMIT_TASKS if task.get_loop() is loop]
     if not tasks:
         return
     try:
@@ -614,10 +634,16 @@ async def shutdown_commit_queue(timeout_seconds: float = 5.0) -> None:
 
 
 def get_commit_queue_stats() -> dict[str, Any]:
-    """Get commit queue statistics for monitoring."""
-    if _COMMIT_QUEUE is None:
+    """Get the caller loop's statistics, or the last queue outside a loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    with _COMMIT_STATE_LOCK:
+        queue = _COMMIT_QUEUE if loop is None else _COMMIT_QUEUES.get(loop)
+    if queue is None:
         return {"running": False, "initialized": False}
-    return _COMMIT_QUEUE.stats
+    return queue.stats
 
 
 @dataclass(slots=True)
