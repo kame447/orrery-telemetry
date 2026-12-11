@@ -23,7 +23,11 @@
   "groups": {
     "terminal": {
       "test_files": ["tests/test_terminal_state.py"],
-      "additional_tests": ["tests/test_harness_activity.py"],
+      "additional_tests": [
+        "tests/test_harness_activity.py",
+        "tests/test_service_label_isolation.py",
+        "tests/test_standalone_entrypoints.py"
+      ],
       "dependencies": ["dashboard/question_screen.py", "dashboard/terminal_state.py"]
     },
     "pane": {
