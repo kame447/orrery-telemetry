@@ -10,25 +10,44 @@
     "tests/test_no_personal_identifiers.py"
   ],
   "shared_dependencies": [
+    "bin",
     "conftest.py",
+    "dashboard",
     "dashboard/__init__.py",
-    "pytest.ini",
+    "hooks",
+    "integrations/codex_app/src",
+    "packages/agentstack_mail/src",
     "pyproject.toml",
+    "pytest.ini",
+    "scripts/changelog-release.py",
+    "scripts/ci_shadow_report.py",
+    "scripts/ci_test_scope.py",
+    "scripts/install.sh",
+    "scripts/lib",
     "setup.cfg",
-    "tox.ini",
-    "tests/conftest.py",
     "tests/_env_isolation.py",
-    "tests/_orphan_process_guard.py"
+    "tests/_git_fixture.py",
+    "tests/_orphan_process_guard.py",
+    "tests/conftest.py",
+    "tox.ini"
   ],
   "groups": {
     "terminal": {
-      "test_files": ["tests/test_terminal_state.py"],
+      "test_files": [
+        "tests/test_terminal_state.py"
+      ],
       "additional_tests": [
         "tests/test_harness_activity.py",
         "tests/test_service_label_isolation.py",
         "tests/test_standalone_entrypoints.py"
       ],
-      "dependencies": ["dashboard/question_screen.py", "dashboard/terminal_state.py"]
+      "dependencies": [
+        "dashboard/question_screen.py",
+        "dashboard/terminal_state.py",
+        "tests/fixtures/native_activity",
+        "tests/service_teardown.py",
+        "tests/test_await_reply.py"
+      ]
     },
     "pane": {
       "test_files": [

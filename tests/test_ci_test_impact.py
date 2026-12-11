@@ -1,6 +1,7 @@
 """The candidate comparison uses committed Git data for the exact tested tree."""
 
 import json
+from pathlib import Path
 import subprocess
 
 import pytest
@@ -90,46 +91,55 @@ def test_candidate_files_must_be_nonempty_regular_pytest_files_at_checkout(git_r
             ci_test_impact.validated_test_files(repo, sha, files)
 
 
-def test_dependency_review_rejects_an_indirect_loader_in_an_omitted_test(git_repo, monkeypatch, tmp_path):
+REVIEW_PATH = "scripts/ci_test_impact_reviewed.json"
+TERMINAL = "tests/test_terminal_state.py"
+BEFORE = (
+    "def test_codex_accepts_wrapped_task_name_with_percentage_left():\n"
+    "    assert 'before'\n"
+)
+AFTER = BEFORE.replace("'before'", "'after'")
+
+
+def review_record(revision):
+    record = json.loads((Path(__file__).resolve().parents[1] / REVIEW_PATH).read_text())
+    record["revision"] = revision
+    return record
+
+
+def test_dependency_review_rejects_an_indirect_loader_in_an_omitted_test(git_repo):
     repo, _, commit = git_repo
-    terminal = "tests/test_terminal_state.py"
-    before = "def test_codex_accepts_wrapped_task_name_with_percentage_left():\n    assert 'before'\n"
-    review = json.loads(ci_test_impact._REVIEW_RECORD.read_text())
-    review["revision"] = commit(terminal, before)
-    review_path = tmp_path / "review.json"
-    review_path.write_text(json.dumps(review))
-    monkeypatch.setattr(ci_test_impact, "_REVIEW_RECORD", review_path)
+    reviewed = commit(TERMINAL, BEFORE)
+    commit(REVIEW_PATH, json.dumps(review_record(reviewed)))
     base = commit("tests/test_unknown_reader.py", "from runpy import run_path\n"
                   "def test_reader(): run_path('tests/test_' + 'terminal_state.py')\n")
-    head = commit(terminal, before.replace("'before'", "'after'"))
+    head = commit(TERMINAL, AFTER)
     plan = ci_test_impact.plan(base, head, head, repo)
     assert plan["mode"] == "all" and plan["test_files"] is None
     assert plan["reason_codes"] == ["dynamic_dependency"]
 
 
-@pytest.mark.parametrize("case", ["missing", "malformed", "unknown-version", "invalid-paths"])
-def test_unavailable_review_record_is_distinct_from_an_observed_full_plan(
-    git_repo, monkeypatch, tmp_path, case,
-):
-    repo, _, commit = git_repo
+@pytest.mark.parametrize("case", ["missing", "malformed", "unknown-version", "invalid-paths", "symlink"])
+def test_unavailable_review_record_is_distinct_from_an_observed_full_plan(git_repo, case):
+    repo, git, commit = git_repo
     workflow = ".github/workflows/tests.yml"
-    terminal = "tests/test_terminal_state.py"
-    before = "def test_codex_accepts_wrapped_task_name_with_percentage_left():\n    assert 'before'\n"
     commit(workflow, "name: before\n")
-    base = commit(terminal, before)
-    head = commit(terminal, before.replace("'before'", "'after'"))
-    review = json.loads(ci_test_impact._REVIEW_RECORD.read_text())
-    review["revision"] = base
-    review_path = tmp_path / "review.json"
+    base = commit(TERMINAL, BEFORE)
+    record = review_record(base)
     if case == "malformed":
-        review_path.write_text("{")
+        base = commit(REVIEW_PATH, "{")
     elif case == "unknown-version":
-        review["schema_version"] = 999
-        review_path.write_text(json.dumps(review))
+        record["schema_version"] = 999
+        base = commit(REVIEW_PATH, json.dumps(record))
     elif case == "invalid-paths":
-        review["groups"]["pane"]["dependencies"] = ["../another-checkout"]
-        review_path.write_text(json.dumps(review))
-    monkeypatch.setattr(ci_test_impact, "_REVIEW_RECORD", review_path)
+        record["groups"]["pane"]["dependencies"] = ["../another-checkout"]
+        base = commit(REVIEW_PATH, json.dumps(record))
+    elif case == "symlink":
+        path = repo / REVIEW_PATH
+        path.parent.mkdir()
+        path.symlink_to("../policy.json")
+        git("add", "--", REVIEW_PATH)
+        base = commit("policy.json", json.dumps(record))
+    head = commit(TERMINAL, AFTER)
 
     failed = ci_test_impact.plan(base, head, head, repo)
     assert failed["mode"] == "all" and failed["test_files"] is None
@@ -142,3 +152,15 @@ def test_unavailable_review_record_is_distinct_from_an_observed_full_plan(
     assert protected["reason_codes"] == ["protected_path"]
     assert set(protected["reason_codes"]) <= ci_test_impact.REASON_CODES
     assert not ci_test_impact.UNCOMPARABLE_REASON_CODES.intersection(protected["reason_codes"])
+
+
+def test_base_record_can_remove_approval_for_a_group(git_repo):
+    repo, _, commit = git_repo
+    reviewed = commit(TERMINAL, BEFORE)
+    record = review_record(reviewed)
+    del record["groups"]["terminal"]
+    base = commit(REVIEW_PATH, json.dumps(record))
+    head = commit(TERMINAL, AFTER)
+    rejected = ci_test_impact.plan(base, head, head, repo)
+    assert rejected["mode"] == "all" and rejected["test_files"] is None
+    assert rejected["reason_codes"] == ["unverified_dependency"]

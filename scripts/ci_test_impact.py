@@ -29,7 +29,7 @@ _PYTEST_FILE = re.compile(r"(?:tests|integrations|packages/agentstack_mail/tests
                           r"(?:[A-Za-z0-9_.-]+/)*(?:test_[A-Za-z0-9_]+|[A-Za-z0-9_]+_test)\.py")
 _REGULAR_BLOB = re.compile(rb"100644 blob [0-9a-f]{40} +[1-9][0-9]*\t(.+)")
 
-_REVIEW_RECORD = Path(__file__).with_name("ci_test_impact_reviewed.json")
+_REVIEW_RECORD = "scripts/ci_test_impact_reviewed.json"
 _SELECTOR = "scripts/ci_test_impact.py"
 _SELECTOR_TESTS = {"tests/test_ci_test_impact.py", "tests/test_ci_test_impact_regressions.py"}
 _TERMINAL_TEST = "tests/test_terminal_state.py"
@@ -259,18 +259,20 @@ def _reject_unresolved_test_readers(root: Path, reviewed: str, base: str, retain
 def _reviewed_tests(
     root: Path, base: str, domain: str, related_files: set[str],
 ) -> tuple[set[str], set[str]]:
-    """Check the reviewed inputs plus shared collection, independent of extra tests."""
+    """Verify the base review record and the dependencies of every selected file."""
     expected_tests = {"terminal": {_TERMINAL_TEST}, "pane": set(PANE_REPLAY_TESTS)}
     try:
-        policy = json.loads(_REVIEW_RECORD.read_text(encoding="utf-8"))
+        _verified_blobs(root, base, {_REVIEW_RECORD}, "unavailable_review_record")
+        policy = json.loads(_git(root, "show", f"{base}:{_REVIEW_RECORD}"))
         version, revision = policy["schema_version"], policy["revision"]
-        if type(version) is not int or version != 1 or not _SHA.fullmatch(revision):
+        if (type(version) is not int or version != 1 or not _SHA.fullmatch(revision)
+                or _git(root, "cat-file", "-t", revision).strip() != b"commit"):
             raise ValueError("invalid review revision or version")
         always = _paths(policy["always_test_files"])
         shared = _paths(policy["shared_dependencies"])
         if not set(SMOKE_TESTS) <= always or not shared:
             raise ValueError("incomplete shared review coverage")
-        if not isinstance(policy["groups"], dict) or set(policy["groups"]) != set(expected_tests):
+        if not isinstance(policy["groups"], dict) or not set(policy["groups"]) <= set(expected_tests):
             raise ValueError("invalid review groups")
         groups = {}
         for name, group in policy["groups"].items():
@@ -278,13 +280,14 @@ def _reviewed_tests(
             if tests != expected_tests[name]:
                 raise ValueError("invalid reviewed tests")
             groups[name] = (tests, _paths(group["additional_tests"]), _paths(group["dependencies"]))
-        tests, extra_tests, dependencies = groups[domain]
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         raise FullCoverage("unavailable_review_record") from None
 
+    if domain not in groups:
+        raise FullCoverage("unverified_dependency")
+    tests, extra_tests, dependencies = groups[domain]
     additional = always | extra_tests
-    dependency_paths = shared | dependencies
-    closure = tests | dependency_paths | related_files
+    closure = tests | additional | shared | dependencies | related_files
     raw = _git(root, "diff", "--raw", "--no-renames", "--no-ext-diff", "--no-textconv",
                revision, base, "--", *(f":(literal){path}" for path in sorted(closure)))
     if raw:
