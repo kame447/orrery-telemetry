@@ -36,22 +36,25 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
         raise ValueError(f"Unknown test scope: {scope!r}")
     if (scope != "all" and not is_pr) or (scope == "pane" and not pane_eligible):
         raise ValueError(f"Scope {scope!r} is unavailable for this event or branch")
-    expected_shadow = "false" if scope in {"all", "pane"} else "true"
+    expected_shadow = "true" if scope in MACOS_TESTS else "false"
     if shadow != expected_shadow:
         raise ValueError(f"Scope {scope!r} requires shadow={expected_shadow}, got {shadow!r}")
 
-    expected_results = {"DOCS": "success", "PANE": "success"}
-    expected_results.update(dict.fromkeys(FULL_LANES, "skipped" if scope == "pane" else "success"))
+    run_full_lanes = scope not in {"docs", "pane"}
+    expected_results = {"DOCS": "success", "PANE": "skipped" if scope == "docs" else "success"}
+    expected_results.update(dict.fromkeys(FULL_LANES, "success" if run_full_lanes else "skipped"))
     expected_results["PORTABLE"] = "success" if scope == "all" else "skipped"
     if results != expected_results:
         raise ValueError(f"Expected lane results {expected_results}, got {results}")
 
     versions = FULL_PYTHONS if event in {"schedule", "workflow_dispatch"} else ("3.12",)
-    expected_jobs = {f"pane frame replay (Ubuntu, Python {version})": (PANE_TEST_STEP,)
-                     for version in versions}
+    expected_jobs = {}
+    if scope != "docs":
+        expected_jobs.update({f"pane frame replay (Ubuntu, Python {version})": (PANE_TEST_STEP,)
+                              for version in versions})
     if scope in {"docs", "pane"}:
         expected_jobs[DOCS_JOB] = (PUBLICATION_STEP,)
-    if scope != "pane":
+    if run_full_lanes:
         expected_jobs.update(dict.fromkeys(AUXILIARY_JOBS, ()))
         expected_jobs[BROWSER_JOB] = (BROWSER_TEST_STEP,)
         expected_jobs.update({f"tests (python {version})": (MACOS_TEST_STEP, MACOS_BUILD_STEP)
@@ -87,7 +90,8 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
             raise ValueError(f"Required shard {name!r} did not pass all steps: {', '.join(steps)}")
     unexpected = [
         name for name, job in latest.items()
-        if name.startswith(("tests (python ", "pane frame replay (Ubuntu, Python ", PORTABLE_JOB_PREFIX))
+        if (name in (*AUXILIARY_JOBS, BROWSER_JOB)
+            or name.startswith(("tests (python ", "pane frame replay (Ubuntu, Python ", PORTABLE_JOB_PREFIX)))
         and name not in expected_jobs and job.get("conclusion") != "skipped"
     ]
     if unexpected:
