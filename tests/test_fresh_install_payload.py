@@ -17,6 +17,8 @@ import pytest
 from test_gemini_core_install_boundary import _run_install_payload
 
 ROOT = Path(__file__).resolve().parents[1]
+# Exact bytes of bin/agentstack-resource as distributed by fork PR #305.
+RETIRED_RESOURCE = Path(__file__).parent / "fixtures" / "retired-agentstack-resource.txt"
 FRESH_FILES = (
     'templates/fresh/claude/CLAUDE.md', 'templates/fresh/codex/AGENTS.md',
     'scripts/codex_plugin_trust.py', 'scripts/build-codex-app-marketplace.py',
@@ -42,16 +44,18 @@ def test_retired_resource_command_is_removed_only_on_real_payload_install(tmp_pa
     install = tmp_path / "install"
     binary = install / "bin/agentstack-resource"
     binary.parent.mkdir(parents=True)
-    binary.write_text("# previous experimental command\n")
+    previous = RETIRED_RESOURCE.read_bytes()
+    binary.write_bytes(previous)
+    binary.chmod(0o755)
     neighbor = install / "bin/operator-helper"
     neighbor.write_text("keep operator helper\n")
-    lock = install / "runtime/resource-governor/slot0.lock"
+    lock = install / "runtime/resource-governor/slot-0.lock"
     lock.parent.mkdir(parents=True)
     lock.write_text("keep old runtime lock\n")
 
     dry_run = _run_install_payload(install, dry_run=True)
     assert dry_run.returncode == 0, dry_run.stdout + dry_run.stderr
-    assert binary.read_text() == "# previous experimental command\n"
+    assert binary.read_bytes() == previous
 
     actual = _run_install_payload(install)
     assert actual.returncode == 0, actual.stdout + actual.stderr
@@ -65,6 +69,29 @@ def test_retired_resource_command_is_removed_only_on_real_payload_install(tmp_pa
     result = _run_install_payload(fresh)
     assert result.returncode == 0, result.stdout + result.stderr
     assert not (fresh / "bin/agentstack-resource").exists()
+
+
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_retired_resource_cleanup_preserves_operator_entries(tmp_path, kind):
+    install = tmp_path / "install"
+    binary = install / "bin/agentstack-resource"
+    binary.parent.mkdir(parents=True)
+    if kind == "symlink":
+        contents = RETIRED_RESOURCE.read_bytes()
+        target = tmp_path / "operator-tool"
+        target.write_bytes(contents)
+        binary.symlink_to(target)
+    else:
+        contents = b"#!/bin/sh\n# Local operator command\n"
+        binary.write_bytes(contents)
+        binary.chmod(0o755)
+
+    actual = _run_install_payload(install)
+    assert actual.returncode == 0, actual.stdout + actual.stderr
+    assert binary.read_bytes() == contents
+    if kind == "symlink":
+        assert binary.is_symlink() and binary.readlink() == target
+    assert sum(f"preserved {binary}" in line for line in actual.stderr.splitlines()) == 1
 
 
 def test_fresh_runtime_modules_match_artifact_inventory():

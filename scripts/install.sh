@@ -3103,7 +3103,24 @@ install_payload() {
     cp "$REPO_ROOT/bin/agentstack-runtime-client" "$BIN_DIR/agentstack-runtime-client"
     # Retire the fork-only experimental command on upgrade. Keep runtime
     # lock files intact; existing processes must be able to release leases.
-    rm -f "$BIN_DIR/agentstack-resource"
+    local retired_resource="$BIN_DIR/agentstack-resource"
+    if [[ -e "$retired_resource" || -L "$retired_resource" ]]; then
+      if [[ ! -L "$retired_resource" && -f "$retired_resource" ]] &&
+          "$PYTHON_BIN" - "$retired_resource" 2>/dev/null <<'PY'
+import hashlib
+import sys
+
+with open(sys.argv[1], "rb") as candidate:
+    digest = hashlib.file_digest(candidate, "sha256").hexdigest()
+# The only agentstack-resource payload distributed by fork PR #305.
+sys.exit(digest != "ebead518b76dc54f6dbf85ec3020a4bf6e57b576ce161e92ebfb4d8a73654817")
+PY
+      then
+        rm -f -- "$retired_resource"
+      else
+        warn "preserved $retired_resource: does not match the retired managed CLI"
+      fi
+    fi
     cp "$REPO_ROOT/bin/agentstack-protected-roots" "$BIN_DIR/agentstack-protected-roots"
     cp "$REPO_ROOT/bin/agentstack-scope-migrate" "$BIN_DIR/agentstack-scope-migrate"
     cp "$REPO_ROOT/bin/lib/scope_migrate.py" "$BIN_DIR/lib/scope_migrate.py"
