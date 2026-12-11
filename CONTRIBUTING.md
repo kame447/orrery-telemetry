@@ -33,10 +33,10 @@ dozens of test processes, which can make the machine and the services on it,
 such as Mail, stop responding. Run only the test files related to your change,
 with `-n 2` at most, and leave the full suite to the pull request's CI.
 
-With `ORRERY_CI_SHADOW=off`, pull requests limited to release-note fragments
-run the documentation, anchor, release-note and publication checks on Ubuntu.
-The default shadow mode runs those checks and the full workflow on all
-platforms.
+Pull requests that only add, change or delete ordinary Markdown, documentation
+images under `docs/`, or release notes run the documentation, anchor, example,
+release-note and publication checks on Ubuntu. CI verifies that the actual PR
+merge changes only those files relative to its base.
 The exact paths and test suites in
 `scripts/ci_test_scope.py` cover reviewed changes in one area at a time.
 Each area includes macOS startup and publication smoke tests and the Windows
@@ -54,13 +54,14 @@ checks.
 | Installer | Claude settings and MCP config mergers | Install, uninstall, runtime defaults and permissions |
 | OS contracts | Windows process and spawn catalog helpers | Portable startup on Windows, dashboard and mobile spawn |
 
-The full workflow covers mixed areas, additions other than documentation,
-renames or deletions, changed file types, runtime instructions, shared code,
-and unavailable or ambiguous diffs or test paths. README files, contributor
-instructions and `docs/` run the full workflow because they contain commands
-and contracts. The WSL anchor and configuration helpers, the Codex App MCP
-server and its launcher also use the full workflow because they support
-multiple components.
+The full workflow covers mixed areas, ordinary documentation mixed with code,
+runtime instructions, packaged metadata, Markdown test fixtures and the
+runtime contracts listed in `scripts/ci_test_scope.py`. It also covers shared
+code, changes of file type and unavailable or ambiguous diffs or test paths.
+A newly added numbered release fragment can accompany an existing scoped
+change. The WSL anchor and configuration helpers, the Codex App MCP server and
+its launcher also use the full workflow because they support multiple
+components.
 The `selected tests passed` check verifies each planned job, including each
 macOS Python version individually.
 PRs and pushes to `master` use Python 3.12 on macOS when that job runs.
@@ -80,9 +81,10 @@ The full Python 3.12 plan partitions only the reviewed exact test cases in
 `scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
 (except the separately reviewed pane replay lane). Full macOS Python 3.12
 runs are divided into four deterministic, disjoint file shards using measured
-macOS file phase durations as scheduling hints. Each file uses the maximum
-observed phase total across the two recorded successful runs; unknown files
-use the fixed median weight. Timing estimates do not guarantee wall-clock
+macOS file phase durations as scheduling hints. The refresh uses the maximum
+phase total for files measured in at least two recorded successful runs. It
+keeps the previous weight for other files when available and uses the fixed
+default for new files. Timing estimates do not guarantee wall-clock
 performance because runner worker counts and contention vary. The reviewed
 Ubuntu cases are divided into two intact-file shards using measured phase
 timings as scheduling hints; new files receive a deterministic per-case
