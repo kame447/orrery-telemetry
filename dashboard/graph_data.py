@@ -960,6 +960,17 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                     "act": act_map.get(r["name"], 0),
                 })
 
+        if (Path(RUNTIME_DIR) / "external-mcp").is_dir():
+            try:
+                from dashboard import external_mcp
+            except ModuleNotFoundError:
+                import external_mcp
+            instance, ids = external_mcp.project_bindings(con, RUNTIME_DIR, PROJECT_ID)
+            for node in nodes:
+                for key in ("node_kind", "mail_instance_id", "mail_agent_id"):
+                    node.pop(key, None)
+                node.update(external_mcp.display_fields(node["_mail_agent_id"], ids, instance))
+
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow
         # four-table name join on every message/recipient row.

@@ -20,6 +20,10 @@ from agentstack_mail.fresh_client import FreshBoundClient
 from agentstack_mail.fresh_launch import identity, pinned
 from agentstack_mail.fresh_runtime import FreshRuntime, _directory, _read_private, _write_private
 from agentstack_mail.storage_origin_contract import B1Error, name_keys
+try:
+    from dashboard import external_mcp
+except ModuleNotFoundError:
+    import external_mcp
 
 CAPABILITIES = {'spawn': True, 'roster': True, 'mail': True, 'graph': True, 'terminal': True,
                 'worktree': False, 'browser': False, 'tools': False}
@@ -88,6 +92,10 @@ class Backend:
                 result = await self.reader.read(owner, context['mail_instance_id'], route, query)
                 graph_ids={a.id:dict(name=a.name) for a in owner.records.values()} if result.get('topology_only') else None
             if route == '/api/graph':
+                instance = context['mail_instance_id']
+                external_ids = external_mcp.load_bindings(Path(context['root']) / 'external-mcp', 'fresh', instance)
+                for node in result['nodes']:
+                    node.update(external_mcp.display_fields(node['mail_agent_id'], external_ids, instance))
                 selected=result.pop('_selected')
                 # Only saved, verified logical families; never infer parenthood
                 # from a preparation root, matching name, or latest job.
@@ -135,6 +143,8 @@ class Backend:
                     retired=a.retired_at is not None, running=None, native_launch_unended=False,
                     state='retired' if a.retired_at is not None else 'unknown',
                     last_active=a.last_active_ts.timestamp()) for a in sorted(owner.records.values(), key=lambda a:a.id)]
+            instance = context['mail_instance_id']
+            external_ids = external_mcp.load_bindings(Path(context['root']) / 'external-mcp', 'fresh', instance)
             contexts=self._contexts();selections=[]
             for row in rows:
                 try:
@@ -188,6 +198,7 @@ class Backend:
                     age=time.monotonic()-stamp
                     if age<DISPLAY_CACHE_TTL_SECONDS:
                         row.update(fact,observation=dict(state='observed',age_ms=round(age*1000),reason=None))
+                row.update(external_mcp.display_fields(row['mail_agent_id'], external_ids, instance))
                 if row['running'] is not True:row.pop('session_action_revision',None)
             return dict(mail_instance_id=context['mail_instance_id'], agents=rows,observation_truncated=len(contexts)>128)
         finally:await runtime.close()

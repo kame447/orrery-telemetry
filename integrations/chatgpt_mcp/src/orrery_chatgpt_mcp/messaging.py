@@ -202,6 +202,12 @@ class DaemonSession:
         status = self._call("runtime_status", {})
         return {"name": status["name"], "agent_id": status["agent_id"], "project_key": status["project"], "instance": status["instance"]}
 
+    def display_identity(self) -> dict:
+        try:
+            return self._runtime.display_identity()
+        except self._module.DaemonError as exc:
+            raise SenderError(str(exc), sent=False) from None
+
     def lookup(self, name: str) -> dict:
         return project_peer(self._call("whois", {"agent_name": name}))
 
@@ -215,6 +221,15 @@ class DaemonSession:
 
     def send(self, *, to: str, subject: str, body_md: str, thread_id: str) -> dict:
         return self._call("send_message", {"to": [to], "subject": subject, "body_md": body_md, "thread_id": thread_id}, sending=True)
+
+
+def write_reader_binding(directory: Path, mode: str, identity: dict) -> None:
+    from .pairing import _write_private
+
+    _write_private(directory / "chatgpt-mcp.json", {
+        "kind": "orrery-external-mcp-node-v1", "node_kind": "external_mcp",
+        "scope_mode": mode, **identity,
+    }, exclusive=False)
 
 
 class DaemonSender:

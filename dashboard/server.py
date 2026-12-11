@@ -152,7 +152,7 @@ except ModuleNotFoundError:  # direct script execution
 
 
 try:
-    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, machine_resources
+    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, machine_resources, external_mcp
 except ModuleNotFoundError:  # direct script execution
     import agent_card
     import agent_process
@@ -160,6 +160,7 @@ except ModuleNotFoundError:  # direct script execution
     import claude_history
     import agy_history
     import machine_resources
+    import external_mcp
 
 
 def _same_origin_request(handler) -> bool:
@@ -4233,6 +4234,12 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             con = _db()
             con.row_factory = sqlite3.Row
             cur = con.cursor()
+            external_ids = set()
+            external_instance = None
+            if (Path(RUNTIME_DIR) / "external-mcp").is_dir():
+                selected = con.execute("SELECT id FROM projects WHERE human_key=?", (project_key,)).fetchone()
+                if selected is not None:
+                    external_instance, external_ids = external_mcp.project_bindings(con, RUNTIME_DIR, selected[0])
             # 既定は過去30日に絞って historical noise を除外（全件出すと deck が
             # 飽和する）。DECK の history セレクタが 7d / 30d / all を選ぶ。
             retired_at = "a.retired_at" if _has_retired_at() else "NULL"
@@ -4252,7 +4259,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 (project_key, *cutoff_params),
             )
             for r in cur.fetchall():
-                pane_row = pane_rows.get(r["name"])
+                external = external_mcp.display_fields(r["id"], external_ids, external_instance)
+                pane_row = None if external else pane_rows.get(r["name"])
                 if pane_row is not None:
                     if _INSTANCE_SCOPE is None or rows[pane_row]["mail_agent_id"] == r["id"]:
                         continue
@@ -4280,7 +4288,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 # A Codex App runtime has no tmux pane.  It may still be a
                 # live dashboard agent, but only provider-validated snapshots
                 # are allowed to promote it from gone/retired.
-                runtime = None if retired else codex_apps.get(r["name"])
+                runtime = None if retired or external else codex_apps.get(r["name"])
                 if _INSTANCE_SCOPE is not None and runtime and not _instance_app_matches(runtime, r["id"], project_key):
                     runtime = None
                 if runtime:
@@ -4294,6 +4302,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                         row["terminal"] = False
                 if row["category"] in {"retired", "gone"} and pane_row is None and r["name"] not in codex_apps:
                     history_owners[id(row)] = (r["id"], r["retired_at"])
+                if external:
+                    row.update(external, terminal=False, running=False,
+                               category="retired" if retired else "gone")
                 if pane_row is None:
                     rows.append(row)
                 else:
@@ -4681,6 +4692,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     deferred_ids = set()
     rotation_gone = []
     for row in rows:
+        if row.get("node_kind") == external_mcp.NODE_KIND:
+            continue
         if row.get("display_only"):
             observe(row)
             continue
@@ -5733,7 +5746,9 @@ def graph_payload(days: float, show_all: bool) -> dict:
          "parentless": profile_display.get(n["name"], {}).get("parentless"),
          "lifecycle": profile_display.get(n["name"], {}).get("lifecycle", "unknown"),
          "interaction": profile_display.get(n["name"], {}).get("interaction", "unknown"),
-         **(lv := live(n["name"], n.get("program"))),
+         **(lv := ({"terminal": False, "present": False, "running": False,
+                   "attached": False, "live": "", "state": "retired" if n["retired"] else "gone", "sig": 0.0}
+                   if n.get("node_kind") == external_mcp.NODE_KIND else live(n["name"], n.get("program")))),
          # 窓: 稼働中のセッションを優先し、モデル文字列で補完
          "ctx_window": (lv.get("ctx_window") if n.get("program") in harness_runtime.HARNESSES
                         else lv.get("ctx_window") or _ctx_window(n.get("model"))),
@@ -5743,6 +5758,8 @@ def graph_payload(days: float, show_all: bool) -> dict:
         if n["name"] in keep
     ]
     for row in fn:
+        if row.get("node_kind") == external_mcp.NODE_KIND:
+            continue
         row.update(harness_runtime.metadata(RUNTIME_DIR, row["name"], row.get("program")))
         category = (
             "retired"
