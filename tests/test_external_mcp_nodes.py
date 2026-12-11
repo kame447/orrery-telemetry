@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import sys
+from types import SimpleNamespace
 
 from dashboard import external_mcp, graph_data, mobile_projection, server
 from test_agent_lookup import PROJECT, _db, world
@@ -51,7 +52,19 @@ def test_roster_and_graph_preserve_mcp_id_separately_from_same_name_terminal(wor
     record(directory, "another-instance", instance=OTHER_INSTANCE, agent=2)
     record(directory, "another-project", project=2, agent=2)
 
-    for result in (server.build_agents(None), server.graph_payload(30, True)["nodes"]):
+    agents = server.build_agents(None)
+    world["LiveClaude"].update(server_pid=10, pane_pid=11)
+    batches = []
+
+    def capture(_sessions, captures, variables):
+        batches.append((captures, variables))
+        return {}, {}
+
+    monkeypatch.setattr(server, "_rt_cache", {})
+    monkeypatch.setattr(server, "_legacy_tmux_consumer", lambda: SimpleNamespace(dashboard_observations=capture))
+    graph = server.graph_payload(30, True)["nodes"]
+    assert batches == [({"LiveClaude": ("-J", "-S", "-45")}, {})]
+    for result in (agents, graph):
         candidates = [row for row in result if row.get("node_kind")]
         assert [(row["name"], row["mail_instance_id"], row["mail_agent_id"]) for row in candidates] == [
             ("LiveClaude", INSTANCE, 1)

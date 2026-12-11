@@ -18,10 +18,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 
 import dashboard.server as server
+from test_dashboard_tmux_consumer_reuse import TMUX, endpoint
 
 ROWS = 2000
 
@@ -302,6 +304,101 @@ def test_agents_payload_is_unchanged_by_the_batched_read(roster, monkeypatch):
     server._RESUME_CAPABILITY_CACHE.clear()
     without_batching(monkeypatch)
     assert server.build_agents(None) == batched
+
+
+@pytest.mark.parametrize("show_all", [False, True])
+def test_full_graph_batches_only_running_screens_and_reuses_generations(roster, monkeypatch, show_all):
+    graph = server._raw_graph()
+    programs = {"Codex": "codex-cli", "Claude": "claude-code", "Dsh": "dsh", "Hermes": "hermes",
+                "Stopped": "claude-code", "UnknownNative": "dsh", "Absent": "codex-cli"}
+    graph["nodes"] = [dict(name=name, id=name, program=program, model="", retired=False,
+                           last_active=1 if name == "Stopped" else 100_000)
+                      for name, program in programs.items()]
+    graph["edges"] = graph["spawn"] = []
+    screens = {"Codex": "• Working (7s • esc to interrupt)\n›\n  gpt-5.6 xhigh · Context 63% left",
+               "Claude": "ctx: 21% used", "Dsh": "ctx 19% (24k/128k)",
+               "Hermes": "☤ Qwen │ 24k/128K │ 19% │ ◎ 88.0% │ ⏱ 1m"}
+    sessions = {name: dict(cmd="zsh", title="", activity=0, created=100, session_id=f"${i}",
+                           server_pid=20, pane_pid=i) for i, name in enumerate(programs, 1) if name != "Absent"}
+    alive = {sessions[name]["pane_pid"]: True for name in ("Claude", "Dsh", "Hermes")}
+    alive[sessions["Stopped"]["pane_pid"]] = False
+    monkeypatch.setattr(server, "_display_tmux_state", lambda: sessions)
+    monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
+    monkeypatch.setattr(server, "_agent_process_alive", lambda pid, *_: alive.get(pid))
+    for cache in ("_rt_cache", "_NATIVE_CONTEXT_CACHE", "_human_wait_captures", "_provider_captures"):
+        monkeypatch.setattr(server, cache, {})
+    direct, batches = [], []
+
+    def capture_one(target, program=None):
+        name = target.strip("=:")
+        direct.append(name)
+        return screens[name]
+
+    def capture_batch(_, captures, variables):
+        batches.append((captures, variables))
+        return {name: screens[name] for name in captures}, {}
+
+    monkeypatch.setattr(server, "_runtime_screen", capture_one)
+    monkeypatch.setattr(server, "_legacy_tmux_consumer", lambda: None)
+    expected = server.graph_payload(1, show_all)
+    assert sorted(direct) == sorted(screens)
+    rows = {row["name"]: row for row in expected["nodes"]}
+    assert [rows[name]["ctx_used"] for name in screens] == [37, 21, 19, 19]
+    assert rows["Codex"]["work_secs"] == 7 and rows["Codex"]["pane_model"]
+    assert rows["UnknownNative"]["state"] == "unknown" and ("Stopped" in rows) == show_all
+    direct.clear()
+    server._rt_cache.clear()
+    server._NATIVE_CONTEXT_CACHE.clear()
+    monkeypatch.setattr(server, "_legacy_tmux_consumer", lambda: SimpleNamespace(dashboard_observations=capture_batch))
+    assert server.graph_payload(1, show_all) == expected
+    assert server.graph_payload(1, show_all) == expected
+    assert direct == []
+    assert batches == [({"Codex": ("-J", "-S", "-45"), "Claude": ("-J", "-S", "-45"),
+                         "Dsh": ("-J", "-e"), "Hermes": ("-J",)}, {})]
+    sessions["Dsh"]["session_id"] = "$99"
+    server.graph_payload(1, show_all)
+    assert len(batches) == 2 and batches[-1] == ({"Dsh": ("-J", "-e")}, {})
+    sessions["Codex"]["created"] += 1
+    screens["Codex"] = ""
+    blank = next(row for row in server.graph_payload(1, show_all)["nodes"] if row["name"] == "Codex")
+    assert blank["act_state"] == "wait" and blank["ctx_used"] is None
+    assert batches[-1] == ({"Codex": ("-J", "-S", "-45")}, {})
+    assert direct == []
+
+
+@pytest.mark.skipif(TMUX is None, reason="tmux is not installed")
+@pytest.mark.parametrize("change", ["second-pane", "ownership"])
+def test_graph_discards_changed_target_and_uses_individual_read_for_missing_key(roster, endpoint, monkeypatch, change):
+    graph = server._raw_graph()
+    graph["nodes"] = [dict(name="Alpha", program="codex-cli", model="", retired=False, last_active=100)]
+    graph["edges"] = graph["spawn"] = []
+    sessions, complete = server._observe_display_tmux()
+    assert complete and set(sessions) == {"Alpha"}
+    monkeypatch.setattr(server, "_display_tmux_state", lambda: sessions)
+    monkeypatch.setattr(server, "_agent_process_alive", lambda *_: True)
+    monkeypatch.setattr(server, "_rt_cache", {})
+    consumer = endpoint["built"][-1]
+    real_run = consumer.transport.run
+    ownership, captures, direct = [], [], []
+    consumer.proof_reader = lambda *_args, **_kw: ownership
+
+    def run(argv, **kwargs):
+        result = real_run(argv, **kwargs)
+        if argv[3] == "capture-pane":
+            captures.append(1)
+            if change == "ownership":
+                ownership.append(object())
+            else:
+                endpoint["tmux"]("split-window", "-t", "=Alpha:", "sleep 600")
+        return result
+
+    monkeypatch.setattr(consumer.transport, "run", run)
+    monkeypatch.setattr(server, "_runtime_screen", lambda target: direct.append(target) or "")
+    (discarded,) = server.graph_payload(1, True)["nodes"]
+    assert captures == [1] and direct == [] and discarded["act_state"] is None
+    server._rt_cache.clear()
+    (individual,) = server.graph_payload(1, True)["nodes"]
+    assert captures == [1] and direct == ["Alpha"] and individual["act_state"] == "wait"
 
 
 def test_cold_full_roster_scopes_instruction_aggregation_to_observed_sessions(roster, http, monkeypatch):
