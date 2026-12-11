@@ -54,7 +54,16 @@ def test_birth_matches_real_ps_in_local_timezone(monkeypatch, zone, language):
 def test_exiting_and_reaped_child_use_original_result(monkeypatch):
     monkeypatch.setenv('PATH', '/bin:/usr/bin')
     with subprocess.Popen(['/usr/bin/true']) as child:
-        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = subprocess.check_output(
+                ['/bin/ps', '-p', str(child.pid), '-o', 'state='], text=True, timeout=2,
+            )
+            if state.strip().startswith('Z'):
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail('child did not enter the zombie state before reaping')
         assert obs._darwin_start(child.pid) is None
         assert obs.process_start(child.pid) == ps_start(child.pid)
     assert obs.process_start(child.pid) == ps_start(child.pid) == 'absent'
