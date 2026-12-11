@@ -122,6 +122,15 @@ class DashboardClient:
         value = body.get("status")
         return value if value in ("available", "occupied", "unknown") else "unknown"
 
+    def spawn_catalog(self) -> list:
+        status, body = self._request("GET", "/api/spawn-names")
+        if status != 200 or not isinstance(body, dict):
+            raise DashboardError("unexpected /api/spawn-names answer", status=status)
+        rows = body.get("providers", [])
+        if not isinstance(rows, list):
+            raise DashboardError("invalid dashboard spawn catalog", status=status)
+        return rows
+
     def suggest_name(self) -> str | None:
         """Use the dashboard's actual scientist vocabulary; never invent a name.
 

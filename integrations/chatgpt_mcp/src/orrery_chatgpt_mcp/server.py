@@ -676,6 +676,8 @@ def _describe(record: dict, *, full: bool = False) -> str:
         f"({_safe(summary.get('provider'))} {_safe(summary.get('model') or '')}, worktree={summary.get('worktree')}, expires in {max(left, 0)}s"
         f"{', APPROVED' if record.get('approved') else ''})"
     )
+    if summary.get("harness") is not None:
+        head += f"\n    harness: {_safe(summary['harness'])}, effort: {_safe(summary.get('effort') or '(provider default)')}"
     if summary.get("auto_register_recipient") is True:
         head += "\n    Approval also permits adding this newly created, verified Mail identity to the message allowlist."
     if not full:
