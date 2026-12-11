@@ -12,6 +12,8 @@ DRY_RUN=false
 NO_SERVICE=false
 NO_PLUGIN=false
 REFRESH_PLUGIN_ONLY=false
+HISTORY_ONLY=false
+HISTORY_CONSENT=false
 APPROVED_HOOK_PLAN=""
 SHARED_CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 HOOK_TRUST=needs_review
@@ -52,6 +54,8 @@ Options:
                             (the default outside macOS, where there is no launchd)
   --no-plugin               Build but do not register/install the Codex plugin
   --refresh-plugin-only     Refresh an existing enabled plugin without changing Bridge state
+  --install-history-only    Register the CLI history plugin with consent, without a Bridge service
+  --history-consent         Use explicit plugin consent for --install-history-only
   --install-dir PATH        Default: ~/.agentstack/integrations/codex_app
   --runtime-dir PATH        Default: ~/.agentstack/runtime/codex-app
   --project-key PATH        Required absolute project key
@@ -82,6 +86,8 @@ while [[ $# -gt 0 ]]; do
     --no-service) NO_SERVICE=true; shift ;;
     --no-plugin) NO_PLUGIN=true; shift ;;
     --refresh-plugin-only) REFRESH_PLUGIN_ONLY=true; shift ;;
+    --install-history-only) HISTORY_ONLY=true; shift ;;
+    --history-consent) HISTORY_CONSENT=true; shift ;;
     --shared-codex-home) SHARED_CODEX_HOME="$2"; shift 2 ;;
     --approved-hook-plan) APPROVED_HOOK_PLAN="$2"; shift 2 ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
@@ -127,6 +133,10 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 say_hook_approval_guidance() {
   if [[ "$HOOK_TRUST" == observed_current ]]; then
     say "ORRERY hook trust verified. History binding and Resume are not yet observed."
+    return
+  fi
+  if [[ "$HISTORY_ONLY" == true ]]; then
+    say "Open /hooks in Codex to review and approve the ORRERY hooks, then start a new Codex child."
     return
   fi
   if [[ "$HOOK_TRUST" == unverified ]]; then
@@ -650,6 +660,7 @@ PY
 }
 
 install_plugin() {
+  local marketplace_registered="${1:-false}"
   local install_json
   if [[ "$NO_PLUGIN" == true ]]; then
     plan "skip Codex marketplace/plugin registration"
@@ -657,9 +668,128 @@ install_plugin() {
   fi
   plan "register marketplace $MARKETPLACE_NAME and install agentstack-codex-app"
   [[ "$DRY_RUN" == true ]] && return
-  "$CODEX_BIN" plugin marketplace add "$MARKETPLACE_ROOT" --json >/dev/null
+  if [[ "$marketplace_registered" != true ]]; then
+    "$CODEX_BIN" plugin marketplace add "$MARKETPLACE_ROOT" --json >/dev/null
+  fi
   install_json="$("$CODEX_BIN" plugin add "agentstack-codex-app@$MARKETPLACE_NAME" --json)"
   PLUGIN_SELECTED_PATH="$(verify_refreshed_plugin "$install_json")"
+}
+
+inspect_history_registry() {
+  "$PYTHON_BIN" -B - "$SCRIPT_DIR" "$CODEX_BIN" "$MARKETPLACE_NAME" "$MARKETPLACE_ROOT" <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tomllib
+
+script_dir, binary, marketplace, root = sys.argv[1:]
+sys.path.insert(0, script_dir)
+from codex_plugin_ownership import OwnershipUnknown, check_registry, registry_snapshot
+
+prefix = "agentstack-codex-app@"
+home = Path(os.environ["CODEX_HOME"])
+
+try:
+    try:
+        config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        config = {}
+    configured = config.get("plugins", {})
+    if not isinstance(configured, dict):
+        raise OwnershipUnknown("invalid Codex plugin settings")
+    # A disabled entry can outlive the installed cache. Do not reinstall it.
+    entries = [item for name, item in configured.items() if name.startswith(prefix)]
+    if entries:
+        if any(not isinstance(item, dict) or type(item.get("enabled", True)) is not bool for item in entries):
+            raise OwnershipUnknown("invalid ORRERY plugin settings")
+        print("enabled" if any(item.get("enabled", True) for item in entries) else "disabled")
+        raise SystemExit(0)
+
+    snapshot = registry_snapshot(binary, home)
+    installed, _ = snapshot
+    if any(not isinstance(item.get("pluginId"), str) for item in installed):
+        raise OwnershipUnknown("invalid Codex plugin registry")
+    entries = [item for item in installed if item["pluginId"].startswith(prefix)]
+    if entries:
+        if any(type(item.get("enabled")) is not bool for item in entries):
+            raise OwnershipUnknown("unknown ORRERY plugin enablement")
+        print("enabled" if any(item["enabled"] for item in entries) else "disabled")
+        raise SystemExit(0)
+
+    if Path(root).is_symlink():
+        raise OwnershipUnknown("ORRERY marketplace path is a symlink")
+    _, registered, in_use = check_registry(snapshot, prefix + marketplace, marketplace, root)
+    if in_use:
+        raise OwnershipUnknown("the marketplace also contains another installed plugin")
+    print("absent\t" + ("true" if registered else "false"))
+except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError, OwnershipUnknown):
+    raise SystemExit("Could not verify the Codex plugin and marketplace state.")
+PY
+}
+
+install_history_only() {
+  if [[ -z "$CODEX_BIN" ]]; then
+    say "Codex CLI history plugin skipped: Codex CLI was not found."
+    return
+  fi
+  [[ "$NO_PLUGIN" != true && "$REFRESH_PLUGIN_ONLY" != true && -z "$APPROVED_HOOK_PLAN" ]] \
+    || die "--install-history-only cannot be combined with other plugin or hook approval actions"
+
+  local state reply hook_cwd
+  state="$(inspect_history_registry)" || die "Codex CLI history registration was skipped"
+  case "$state" in
+    enabled) say "Codex CLI history plugin is already enabled."; return ;;
+    disabled) say "Codex CLI history plugin is disabled in the user's configuration."; return ;;
+    absent$'\t'true|absent$'\t'false) ;;
+    *) die "unexpected Codex CLI history plugin state" ;;
+  esac
+  if [[ -e "$MANIFEST" || -L "$MANIFEST" ]]; then
+    say "Codex CLI history plugin skipped: an existing integration owns this installation."
+    return
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    say "DRY-RUN: would offer to register the Codex CLI history plugin in $SHARED_CODEX_HOME."
+    return
+  fi
+  if [[ "$HISTORY_CONSENT" != true ]]; then
+    if [[ ! -t 0 ]]; then
+      say "Codex CLI history plugin skipped: re-run setup interactively or pass --codex-history-plugin to the core installer."
+      return
+    fi
+    printf 'Register the ORRERY Codex CLI history plugin in %s? Type yes to continue: ' \
+      "$SHARED_CODEX_HOME" >&2
+    read -r reply || return 0
+    [[ "$reply" == yes ]] || return 0
+  fi
+
+  validate_refresh_payload
+  mkdir "$INSTALL_DIR/.history-install.lock" || die "Codex CLI history installation is already in progress"
+  trap 'rmdir "$INSTALL_DIR/.history-install.lock"' EXIT
+  if [[ -e "$MANIFEST" || -L "$MANIFEST" ]]; then
+    say "Codex CLI history plugin skipped: an existing integration owns this installation."
+    return
+  fi
+  state="$(inspect_history_registry)" || die "Codex CLI history registration was skipped"
+  case "$state" in
+    absent$'\t'true|absent$'\t'false) ;;
+    *) say "Codex CLI history plugin changed while waiting for consent; kept its current settings."; return ;;
+  esac
+  build_marketplace
+  install_plugin "${state#*$'\t'}"
+
+  hook_cwd="$PWD"
+  [[ ! -d "$PROJECT_KEY" ]] || hook_cwd="$PROJECT_KEY"
+  if "$PYTHON_BIN" -B "$SCRIPT_DIR/codex_plugin_trust.py" check \
+      --codex-binary "$CODEX_BIN" --shared-codex-home "$SHARED_CODEX_HOME" \
+      --cwd "$hook_cwd" --plugin-id "agentstack-codex-app@$MARKETPLACE_NAME" --plugin-root "$PLUGIN_SELECTED_PATH"; then
+    HOOK_TRUST=observed_current
+  else
+    [[ "$?" == 20 ]] || HOOK_TRUST=unverified
+  fi
+  write_manifest
+  say "Codex CLI history plugin registered."
+  say_hook_approval_guidance
 }
 
 install_service() {
@@ -840,6 +970,11 @@ PY
 
 main() {
   resolve_codex_bin
+  if [[ "$HISTORY_ONLY" == true ]]; then
+    install_history_only
+    return
+  fi
+  [[ "$HISTORY_CONSENT" != true ]] || die "--history-consent requires --install-history-only"
   if [[ "$REFRESH_PLUGIN_ONLY" == true ]]; then
     refresh_plugin_only
     return
