@@ -33,7 +33,7 @@ function create({onLock=()=>{},onRequired=()=>{},onAccept=async()=>{},onAccepted
    if(generation!==epoch)throw Error('PAGE_LOCKED');
    const j=blob&&r.ok?await r.blob():await r.json();
    if(generation!==epoch)throw Error('PAGE_LOCKED');
-   if(!r.ok||(!blob&&j.ok===false)){if(r.status===403)lock();throw Error(j.reason||'REQUEST_FAILED');}
+   if(!r.ok||(!blob&&j.ok===false)){if(r.status===403)lock();throw Object.assign(Error(j.reason||'REQUEST_FAILED'),{status:r.status});}
    if(blob){const url=URL.createObjectURL(j);urls.add(url);return url;}return j;
   }finally{requests.delete(controller);}
  }
