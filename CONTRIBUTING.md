@@ -81,9 +81,10 @@ The full Python 3.12 plan partitions only the reviewed exact test cases in
 `scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
 (except the separately reviewed pane replay lane). Full macOS Python 3.12
 runs are divided into four deterministic, disjoint file shards using measured
-macOS file phase durations as scheduling hints. Each file uses the maximum
-observed phase total across the two recorded successful runs; unknown files
-use the fixed median weight. Timing estimates do not guarantee wall-clock
+macOS file phase durations as scheduling hints. The refresh uses the maximum
+phase total for files measured in at least two recorded successful runs. It
+keeps the previous weight for other files when available and uses the fixed
+default for new files. Timing estimates do not guarantee wall-clock
 performance because runner worker counts and contention vary. The reviewed
 Ubuntu cases are divided into two intact-file shards using measured phase
 timings as scheduling hints; new files receive a deterministic per-case
