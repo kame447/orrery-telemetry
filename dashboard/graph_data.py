@@ -201,7 +201,8 @@ def _live_parents() -> dict[str, str]:
     parents: dict[str, str] = {}
     seen: set[str] = set()
     reads = []
-    rows = [line.rsplit("\t", 3) for line in listing.stdout.splitlines()]
+    listed = listing.stdout.splitlines()
+    rows = [line.rsplit("\t", 3) for line in listed]
     names = Counter(row[0].strip() for row in rows)
     ids = Counter(row[1] for row in rows if len(row) == 4)
     for fields in rows:
@@ -253,22 +254,34 @@ def _live_parents() -> dict[str, str]:
             parents[session] = parent
         if generation is not None and (shown.returncode == 0 or shown.returncode == 1):
             observed[session] = (generation, parent, now)
-    if batch:
-        # Session IDs can be reused by a replacement server. Verify the listing
-        # before publishing values read by ID or memoizing them for later polls.
+    inventory_changed = False
+    if any(generation is not None for _, generation in reads):
+        # A rename or server restart can invalidate both batch and individual reads.
+        # Each listing row identifies one session by name, ID, creation time and PID.
         try:
             confirmed = subprocess.run(listing_args, capture_output=True, text=True, timeout=5, env=env)
         except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
             return {}
-        if confirmed.returncode != 0 or confirmed.stdout != listing.stdout:
+        if confirmed.returncode != 0:
             return {}
+        before, after = set(listed), set(confirmed.stdout.splitlines())
+        inventory_changed = before != after
+        for row in before - after:
+            session = row.rsplit("\t", 3)[0].strip()
+            parents.pop(session, None)
+            observed.pop(session, None)
+            seen.discard(session)
     with _LIVE_PARENT_LOCK:
         if cache is not _LIVE_PARENT_CACHE:
             return {}
         for gone in set(by_session) - seen:
             by_session.pop(gone, None)
         by_session.update(observed)
-        cache.update(ts=now, value=dict(parents))
+        if inventory_changed:
+            # Keep confirmed session memos, but pick up new generations next poll.
+            cache.update(ts=0.0, value=None)
+        else:
+            cache.update(ts=now, value=dict(parents))
     return parents
 
 
