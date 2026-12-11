@@ -71,6 +71,9 @@
             },
             {
               "$ref": "#/$defs/resolve_name"
+            },
+            {
+              "$ref": "#/$defs/node_history"
             }
           ]
         }
@@ -322,6 +325,54 @@
             "name"
           ],
           "additionalProperties": false
+        },
+        "node_history": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "node_history"
+            },
+            "mail_instance_id": {
+              "type": "string",
+              "maxLength": 36
+            },
+            "target_agent_id": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            },
+            "view_as_agent_id": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            },
+            "cursor": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 32,
+                  "maxLength": 32
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "mail_instance_id",
+            "target_agent_id",
+            "view_as_agent_id",
+            "limit",
+            "cursor"
+          ]
         }
       }
     },
@@ -757,6 +808,52 @@
           "type": "object",
           "properties": {
             "ok": {
+              "const": true
+            },
+            "binding": {
+              "type": "object",
+              "properties": {
+                "expected_server_instance_id": {
+                  "type": "string"
+                },
+                "candidate_generation": {
+                  "type": "string"
+                },
+                "authority_epoch": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "expected_server_instance_id",
+                "candidate_generation",
+                "authority_epoch"
+              ],
+              "additionalProperties": false
+            },
+            "as_of_revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "query_kind": {
+              "const": "node_history"
+            },
+            "data": {
+              "$ref": "#/$defs/node_history"
+            }
+          },
+          "required": [
+            "ok",
+            "binding",
+            "as_of_revision",
+            "query_kind",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
               "const": false
             },
             "error": {
@@ -931,6 +1028,212 @@
             "signal"
           ],
           "additionalProperties": false
+        },
+        "node_history_sender": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mail_agent_id": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "mail_agent_id",
+            "name"
+          ]
+        },
+        "node_history_recipient": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mail_agent_id": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            },
+            "name": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "to",
+                "cc",
+                "bcc"
+              ]
+            },
+            "read_ts": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ack_ts": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "notified_ts": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mail_agent_id",
+            "name",
+            "kind",
+            "read_ts",
+            "ack_ts",
+            "notified_ts"
+          ]
+        },
+        "node_history_message": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            },
+            "direction": {
+              "enum": [
+                "incoming",
+                "outgoing",
+                "both"
+              ]
+            },
+            "sender": {
+              "$ref": "#/$defs/node_history_sender"
+            },
+            "recipients": {
+              "type": "array",
+              "maxItems": 1000,
+              "items": {
+                "$ref": "#/$defs/node_history_recipient"
+              }
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "body_md": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "subject_truncated": {
+              "type": "boolean"
+            },
+            "body_truncated": {
+              "type": "boolean"
+            },
+            "ack_required": {
+              "type": "boolean"
+            },
+            "reply_to": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9223372036854775807
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "direction",
+            "sender",
+            "recipients",
+            "created_at",
+            "subject",
+            "body_md",
+            "subject_truncated",
+            "body_truncated",
+            "ack_required",
+            "reply_to"
+          ]
+        },
+        "node_history": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ok": {
+              "const": true
+            },
+            "target": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mail_instance_id": {
+                  "type": "string"
+                },
+                "mail_agent_id": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9223372036854775807
+                }
+              },
+              "required": [
+                "mail_instance_id",
+                "mail_agent_id"
+              ]
+            },
+            "observed_at": {
+              "type": "string"
+            },
+            "messages": {
+              "type": "array",
+              "maxItems": 50,
+              "items": {
+                "$ref": "#/$defs/node_history_message"
+              }
+            },
+            "next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 32,
+                  "maxLength": 32
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "ok",
+            "target",
+            "observed_at",
+            "messages",
+            "next_cursor"
+          ]
         }
       }
     }

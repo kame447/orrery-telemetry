@@ -3062,11 +3062,13 @@ install_payload() {
     fi
   fi
   copy_core_tree "$REPO_ROOT/dashboard" "$DASHBOARD_DIR" "dashboard"
+  plan "copy Mail node history reader -> $DASHBOARD_DIR/node_history.py"
   # agentctl validates protection settings even in dashboard-only installs,
   # which intentionally do not install the hooks tree.
   plan "copy literal protection reader -> $DASHBOARD_DIR/installed-env.py"
   if [[ "$DRY_RUN" != true ]]; then
     mkdir -p "$DASHBOARD_DIR"
+    cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/node_history.py" "$DASHBOARD_DIR/node_history.py"
     cp "$REPO_ROOT/hooks/installed-env.py" "$DASHBOARD_DIR/installed-env.py"
   fi
   plan "copy VERSION -> $INSTALL_DIR/VERSION"

@@ -3,6 +3,10 @@ import json
 import os
 from pathlib import Path
 import runpy
+try:
+    from dashboard import external_mcp
+except ModuleNotFoundError:
+    import external_mcp
 import re
 import time
 from datetime import datetime, timezone
@@ -73,6 +77,13 @@ class Backend:
     def observe(self, ids, parser):
         return OBSERVATION_API['Observations'](self.operator, parser, deadline=self.observation_deadline).read(ids)
 
+    def node_history(self, params):
+        # Mail checks the runtime binding and viewpoint in its transaction,
+        # then resolves the requested instance and external node there.
+        return self.read(dict(kind='node_history', target_agent_id=params['mail_agent_id'],
+                              mail_instance_id=params['mail_instance_id'], view_as_agent_id=params['viewpoint'],
+                              limit=params['limit'], cursor=params['cursor']))['data']
+
     def get(self, path, params):
         def one(key,default=None):
             values=params.get(key,[])
@@ -93,7 +104,13 @@ class Backend:
         if path=='/api/global/clients':return self.operator.lookup(one('name'))
         if path=='/api/global/spawn-status':return self.operator.status(one('client_name'))
         if path=='/api/agents':
-            return self.read(dict(kind='roster',before_agent_id=number('before_agent_id'),limit=number('limit',200)))
+            payload = self.read(dict(kind='roster',before_agent_id=number('before_agent_id'),limit=number('limit',200)))
+            instance = payload.get('binding', {}).get('expected_server_instance_id')
+            if instance:
+                ids = external_mcp.load_bindings(self.operator.runtime / 'external-mcp', 'global', instance)
+                for row in payload['data']['items']:
+                    row.update(external_mcp.display_fields(row['agent_id'], ids, instance))
+            return payload
         if path=='/api/mail-watcher-health':return self.read(dict(kind='health'))
         supported={'/api/mail/recent','/api/mail/message','/api/mail/conversation',
             '/api/mail/legacy-label','/api/messages-since','/api/agent-history','/api/edge-messages','/api/graph'}
