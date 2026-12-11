@@ -1,6 +1,7 @@
 """Fail-closed cases for the advisory CI impact plan on committed Git trees."""
 
 import json
+from pathlib import Path
 import subprocess
 
 import pytest
@@ -13,6 +14,7 @@ PANE_CASE = "tests/fixtures/pane-frames/dsh-running-80/case.json"
 PANE_FRAME = "tests/fixtures/pane-frames/dsh-running-80/frame.ansi"
 TEST_BODY = "def test_fixture():\n    assert True\n"
 PANE_COMPANIONS = (*ci_test_scope.PANE_REPLAY_TESTS, *ci_test_scope.SMOKE_TESTS)
+REVIEW_RECORD = "scripts/ci_test_impact_reviewed.json"
 TERMINAL_TEST = "tests/test_terminal_state.py"
 TERMINAL_FUNCTION = "test_codex_accepts_wrapped_task_name_with_percentage_left"
 TERMINAL_CONSUMERS = (
@@ -31,8 +33,9 @@ def comparison_repo(tmp_path, monkeypatch):
     isolate_git_environment(monkeypatch, tmp_path / "git-home")
     repo = tmp_path / "repo"
     repo.mkdir()
-    review_record = json.loads(ci_test_impact._REVIEW_RECORD.read_text(encoding="utf-8"))
-    review_path = tmp_path / "reviewed.json"
+    record_source = Path(__file__).resolve().parents[1] / REVIEW_RECORD
+    review_record = json.loads(record_source.read_text(encoding="utf-8"))
+    reviewed_revision = None
 
     def git(*args):
         return subprocess.check_output(
@@ -42,6 +45,7 @@ def comparison_repo(tmp_path, monkeypatch):
         ).strip()
 
     def commit(changes):
+        nonlocal reviewed_revision
         for name, content in changes.items():
             path = repo / name
             if content is None:
@@ -52,10 +56,10 @@ def comparison_repo(tmp_path, monkeypatch):
         git("add", "-A")
         git("commit", "--allow-empty", "-m", "fixture")
         revision = git("rev-parse", "HEAD")
-        if not review_path.exists():
-            review_record["revision"] = revision
-            review_path.write_text(json.dumps(review_record), encoding="utf-8")
-            monkeypatch.setattr(ci_test_impact, "_REVIEW_RECORD", review_path)
+        if reviewed_revision is None:
+            reviewed_revision = revision
+            review_record["revision"] = reviewed_revision
+            return commit({REVIEW_RECORD: json.dumps(review_record)})
         return revision
 
     git("init", "-q", "-b", "base")
@@ -103,7 +107,7 @@ def test_invalid_or_unproven_comparison_cannot_select_tests(comparison_repo, cas
 
 @pytest.mark.parametrize("path,reason", [
     (".github/workflows/tests.yml", "protected_path"),
-    ("scripts/ci_test_impact_reviewed.json", "protected_path"),
+    (REVIEW_RECORD, "protected_path"),
     ("scripts/ci_shadow_report.py", "protected_path"),
     ("tests/windows/test_spawn_catalog.py", "os_contract"),
     ("tests/conftest.py", "shared_fixture"),
@@ -192,15 +196,15 @@ def test_reviewed_test_plan_includes_the_modified_file_reverse_consumers_and_smo
     assert set(TERMINAL_CONSUMERS) <= set(result["test_files"])
 
 
-@pytest.mark.parametrize("base_change,in_closure", [
-    ("dashboard/terminal_state.py", True),
-    ("tests/conftest.py", True),
-    ("dashboard/quotas/codex.py", False),
+@pytest.mark.parametrize("base_change", [
+    "dashboard/terminal_state.py",
+    "tests/conftest.py",
+    "tests/test_harness_activity.py",
+    "dashboard/harness_activity.py",
+    "tests/test_ci_shadow_report.py",
 ])
-def test_base_changes_invalidate_only_the_reviewed_test_dependency_closure(
-    comparison_repo, base_change, in_closure,
-):
-    repo, _, commit = comparison_repo
+def test_base_changes_in_the_reviewed_dependency_closure_require_full_coverage(comparison_repo, base_change):
+    repo, git, commit = comparison_repo
     files = dict.fromkeys(TERMINAL_CONSUMERS, TEST_BODY)
     before = (
         "from dashboard.terminal_state import display_value\n\n"
@@ -211,24 +215,65 @@ def test_base_changes_invalidate_only_the_reviewed_test_dependency_closure(
         **files,
         TERMINAL_TEST: before,
         "dashboard/terminal_state.py": "def display_value(): return 'before'\n",
+        "tests/test_harness_activity.py": "from dashboard.harness_activity import active\n" + TEST_BODY,
+        "dashboard/harness_activity.py": "active = True\n",
         "tests/conftest.py": "# reviewed fixtures\n",
-        "dashboard/quotas/codex.py": "INTERVAL = 60\n",
     })
     path_updates = {
         "dashboard/terminal_state.py": "def display_value(): return 'after'\n",
         "tests/conftest.py": "import pytest\n\n@pytest.fixture(autouse=True)\ndef shared_setup(): pass\n",
-        "dashboard/quotas/codex.py": "INTERVAL = 90\n",
+        "tests/test_harness_activity.py": "from dashboard.harness_activity import active\n"
+                                          "def test_fixture():\n    assert active\n",
+        "dashboard/harness_activity.py": "active = False\n",
+        "tests/test_ci_shadow_report.py": "def test_fixture():\n    assert 1 + 1 == 2\n",
     }
-    base = commit({base_change: path_updates[base_change]})
+    git("switch", "-q", "-c", "proposal")
     head = commit({TERMINAL_TEST: before.replace("'before'", "'after'")})
-    result = ci_test_impact.plan(base, head, head, repo)
+    git("switch", "-q", "base")
+    base = commit({base_change: path_updates[base_change]})
+    git("merge", "--no-ff", "--no-edit", head)
+    checkout = git("rev-parse", "HEAD")
+    result = ci_test_impact.plan(base, head, checkout, repo)
     assert result["changed_files"] == [TERMINAL_TEST]
-    if in_closure:
-        assert_full(result, "unverified_dependency")
-    else:
-        assert result["mode"] == "selected"
-        assert "reviewed_test_leaf" in result["reason_codes"]
-        assert set(TERMINAL_CONSUMERS) <= set(result["test_files"])
+    assert_full(result, "unverified_dependency")
+
+
+def test_readme_change_on_base_keeps_the_same_selected_files(comparison_repo):
+    repo, git, commit = comparison_repo
+    files = dict.fromkeys(TERMINAL_CONSUMERS, TEST_BODY)
+    recorded = commit({**files, TERMINAL_TEST: TERMINAL_BEFORE, "README.md": "# Before\n"})
+    head = commit({TERMINAL_TEST: TERMINAL_AFTER})
+    original = ci_test_impact.plan(recorded, head, head, repo)
+    assert original["mode"] == "selected"
+    git("switch", "-q", "-c", "docs-base", recorded)
+    base = commit({"README.md": "# After\n"})
+    git("merge", "--no-ff", "--no-edit", head)
+    checkout = git("rev-parse", "HEAD")
+    result = ci_test_impact.plan(base, head, checkout, repo)
+    for field in ("mode", "reason_codes", "changed_files", "test_files"):
+        assert result[field] == original[field]
+
+
+@pytest.mark.parametrize("state", ["missing", "invalid-json", "group-not-approved"])
+def test_terminal_review_requires_a_valid_approval_record_in_base(comparison_repo, state):
+    repo, _, commit = comparison_repo
+    files = dict.fromkeys(TERMINAL_CONSUMERS, TEST_BODY)
+    commit({**files, TERMINAL_TEST: TERMINAL_BEFORE})
+    record = repo / REVIEW_RECORD
+    valid_review = record.read_text(encoding="utf-8")
+    without_terminal = json.loads(valid_review)
+    del without_terminal["groups"]["terminal"]
+    content = {
+        "missing": None,
+        "invalid-json": "{",
+        "group-not-approved": json.dumps(without_terminal),
+    }[state]
+    base = commit({REVIEW_RECORD: content})
+    head = commit({TERMINAL_TEST: TERMINAL_AFTER})
+    record.write_text(valid_review, encoding="utf-8")
+    result = ci_test_impact.plan(base, head, head, repo)
+    reason = "unverified_dependency" if state == "group-not-approved" else "unavailable_review_record"
+    assert_full(result, reason)
 
 
 def test_base_change_to_pane_companion_invalidates_fixture_review(comparison_repo):
