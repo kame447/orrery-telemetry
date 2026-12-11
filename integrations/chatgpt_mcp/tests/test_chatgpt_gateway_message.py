@@ -5,6 +5,7 @@ import contextlib
 import json
 import stat
 import threading
+from datetime import datetime
 
 import pytest
 
@@ -14,6 +15,7 @@ from orrery_chatgpt_mcp.auth import Principal
 from orrery_chatgpt_mcp.config import APPROVAL_LOCAL, ConfigError, GatewayConfig, SCOPE_MESSAGE, SCOPE_READ
 from orrery_chatgpt_mcp.dashboard import DashboardError
 from orrery_chatgpt_mcp.messaging import MessageTools, SenderError, unsafe_text
+from orrery_chatgpt_mcp.server import Gateway
 from orrery_chatgpt_mcp.tools import ToolError, ToolRegistry
 
 ME = Principal("local-operator", frozenset({SCOPE_READ, SCOPE_MESSAGE}), None, 0)
@@ -184,6 +186,8 @@ def test_registry_with_messages_lists_tools_and_recipients(env, dashboard):
     assert status["title"] == "Reconcile ORRERY message status"
     assert "local outcome ledger" in status["description"]
     assert "orrery_status" in defs["orrery_message_preview"]["description"]
+    assert "expires_at_utc before asking for approval" in defs["orrery_message_preview"]["description"]
+    assert "fresh approval" in defs["orrery_message_commit"]["description"]
     assert "ExampleWorker" not in defs["orrery_message_preview"]["description"]
     caps = registry.call(ME, "orrery_status", {})["capabilities"]
     assert caps["message_existing_agent"] is True and caps["message_recipients"] == ["ExampleWorker"]
@@ -248,7 +252,8 @@ def test_recipient_diagnostics_distinguish_scope_and_unreadable_profile(env, das
 # -- preview -----------------------------------------------------------------------
 
 def test_preview_shows_exact_message_and_sends_nothing(env):
-    t = env["tools"]()
+    now = 1_700_000_000.5
+    t = env["tools"](clock=lambda: now)
     p = preview(t, subject="追加指示")
     msg = p["message"]
     assert msg["to"] == {"name": "ExampleWorker", "mail_id": 7, "program": "claude-code", "project_id": 3}
@@ -257,6 +262,10 @@ def test_preview_shows_exact_message_and_sends_nothing(env):
     assert msg["subject"] == "[ChatGPT] 追加指示"
     assert msg["body"].startswith("テストを追加してから PR を更新してください。\n\n---\n")
     assert "orrery-mcp-ref:" in msg["body"] and len(p["content_sha256"]) == 64
+    assert p["expires_in_seconds"] == 600
+    assert p["expires_at_utc"] == "2023-11-14T22:23:20.500000+00:00"
+    assert datetime.fromisoformat(p["expires_at_utc"]).timestamp() == now + 600
+    assert "expires_at_utc to the user before asking for approval" in p["next"]
     assert env["sender"].sent == []
 
 
@@ -314,12 +323,15 @@ def test_unusable_sender_fails_closed(env):
 # -- commit / idempotency ----------------------------------------------------------
 
 def test_commit_sends_once_and_replays(env):
-    t = env["tools"]()
+    now = 1_700_000_000
+    t = env["tools"](clock=lambda: now)
     p = preview(t)
+    now += 599
     out = commit(t, p)
     assert out["outcome"] == "accepted" and out["message"]["mail_message_id"] == 101
     sent = env["sender"].sent
     assert len(sent) == 1 and sent[0]["to"] == "ExampleWorker" and sent[0]["body_md"] == p["message"]["body"]
+    now += 1  # the durable replay still works after the preview expires
     again = commit(t, p)
     assert again["replayed"] is True and again["outcome"] == "accepted"
     assert len(sent) == 1
@@ -388,11 +400,16 @@ def test_unknown_outcome_is_never_resent_and_reconciles_from_mail(env):
     with pytest.raises(ToolError) as exc:
         commit(t, p)
     assert exc.value.code == "outcome_unknown"
+    assert exc.value.data["outcome"] == "unknown"
+    assert "original idempotency_key" in exc.value.message
+    assert "or create a replacement preview while delivery is uncertain" in exc.value.message
     assert len(env["sender"].sent) == 1
     env["sender"].send_error = None
     # Not visible in Mail yet: still unknown, and a repeated commit does not send again.
     again = commit(t, p)
     assert again["outcome"] == "unknown" and again["observation"]["mail_record"] == "not_found"
+    assert "orrery_message_status" in again["next"]
+    assert "replacement preview" in again["next"]
     env["dash"].down = True
     assert t.status(ME, {"idempotency_key": "key-00000001"})["observation"]["mail_record"] == "unavailable"
     env["dash"].down = False
@@ -477,7 +494,78 @@ def test_ledger_survives_restart_but_previews_do_not(env):
     with pytest.raises(ToolError) as exc:
         commit(t2, p2, key="key-00000002")
     assert exc.value.code == "preview_not_found"
+    assert exc.value.data == {"outcome": "not_sent"}
+    assert "ask for fresh approval" in exc.value.message
     assert len(env["sender"].sent) == 1
+
+
+def test_unavailable_preview_has_the_same_mcp_result_for_every_cause(env):
+    now = 1_700_000_000
+    config = env["make"]()
+    tools = env["tools"](config, clock=lambda: now)
+    gateway = Gateway(config, dashboard=env["dash"])
+    gateway.tools = ToolRegistry(config, env["dash"], message_tools=tools)
+    p = preview(tools)
+    args = {"preview_id": p["preview_id"], "content_sha256": p["content_sha256"], "idempotency_key": "key-00000001"}
+
+    def call(principal, arguments):
+        status, reply = gateway.handle_rpc(principal, {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "orrery_message_commit", "arguments": arguments},
+        })
+        assert status == 200
+        return reply["result"]
+
+    missing = call(ME, {**args, "preview_id": "missing-preview-00000000"})
+    other = Principal("other-operator", ME.scopes, None, 0)
+    assert call(other, args) == missing
+
+    # A new gateway on the same state directory loses the live preview.
+    restarted = env["tools"](config, clock=lambda: now)
+    gateway.tools = ToolRegistry(config, env["dash"], message_tools=restarted)
+    assert call(ME, args) == missing
+
+    now += 600
+    gateway.tools = ToolRegistry(config, env["dash"], message_tools=tools)
+    assert call(ME, args) == missing
+    assert call(other, args) == missing
+    assert missing["isError"] is True
+    error = missing["structuredContent"]["error"]
+    assert error["code"] == "preview_not_found" and error["outcome"] == "not_sent"
+    assert "This commit did not send anything" in error["message"]
+    assert "orrery_message_status" in error["message"] and "original idempotency_key" in error["message"]
+    assert "orrery_message_preview" in error["message"] and "ask for fresh approval" in error["message"]
+    assert json.loads(missing["content"][0]["text"]) == missing["structuredContent"]
+    assert env["sender"].sent == []
+
+
+def test_repreview_after_expiry_requires_a_new_local_approval(env):
+    now = 1_700_000_000
+    config = env["make"](message_approval=APPROVAL_LOCAL)
+    t = env["tools"](config, clock=lambda: now)
+    old = preview(t)
+    previous_code = old["approval"]["code"]
+    pairing.approve(env["state"], previous_code, now=now)
+    now += 600
+    with pytest.raises(ToolError) as expired:
+        commit(t, old)
+    assert expired.value.code == "preview_not_found"
+    fresh = preview(t)
+    assert fresh["preview_id"] != old["preview_id"]
+    assert fresh["content_sha256"] != old["content_sha256"]
+    assert fresh["message"]["to"] == old["message"]["to"]
+    assert fresh["message"]["subject"] == old["message"]["subject"]
+    with pytest.raises(ToolError) as digest:
+        commit(t, fresh, key="key-00000002", digest=old["content_sha256"])
+    assert digest.value.code == "content_mismatch"
+    with pytest.raises(ToolError) as approval:
+        commit(t, fresh, key="key-00000002")
+    assert approval.value.code == "approval_required"
+    assert env["sender"].sent == []
+    pairing.approve(env["state"], fresh["approval"]["code"], now=now)
+    assert commit(t, fresh, key="key-00000002")["outcome"] == "accepted"
+    assert len(env["sender"].sent) == 1
+    assert env["sender"].sent[0]["body_md"] == fresh["message"]["body"]
 
 
 def test_racing_commits_with_one_key_send_once(env):
@@ -734,6 +822,37 @@ def running_tools(env):
     env["sender"].pinned = {}
     env["dash"].roster = [running_row()]
     return env["tools"]()
+
+
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("orrery_list_agents", {}),
+    ("orrery_get_agent", {"name": "ExampleWorker"}),
+])
+def test_running_recipient_views_use_one_roster_per_call(env, dashboard, tool, arguments):
+    from orrery_chatgpt_mcp.dashboard import DashboardClient
+
+    env["sender"].recipient_policy = "running_agents"
+    dashboard.agents = [
+        running_row(),
+        running_row("DuplicateWorker"),
+        running_row("DuplicateWorker", display_only=True),
+    ]
+    config = env["make"](dashboard_url=dashboard.url)
+    client = DashboardClient(dashboard.url)
+    messages = MessageTools(config, client, clock=lambda: 0, sender=env["sender"])
+    registry = ToolRegistry(config, client, message_tools=messages)
+
+    for linked, expected in [(True, "configured_unverified"), (False, "not_configured")]:
+        dashboard.agents[0]["mail_linked"] = linked
+        dashboard.requests.clear()
+        result = registry.call(ME, tool, arguments)
+        rows = result["agents"] if tool == "orrery_list_agents" else [result["agent"]]
+        states = {row["name"]: row["message_recipient_state"] for row in rows}
+        assert states["ExampleWorker"] == expected
+        if tool == "orrery_list_agents":
+            assert states["DuplicateWorker"] == "not_configured"
+        assert dashboard.requests == [("GET", "/api/agents", None)]
+    assert not env["sender"].sent
 
 
 def test_running_policy_admits_new_agents_without_editing_fixed_list(env):

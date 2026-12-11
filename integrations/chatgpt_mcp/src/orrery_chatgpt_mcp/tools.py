@@ -453,12 +453,14 @@ class ToolRegistry:
             raise ToolError("dashboard_unavailable", f"ORRERY dashboard did not answer usably: {exc}", data={"http_status": exc.status}) from None
 
     # -- read tools ----------------------------------------------------------
-    def _recipient_snapshot(self, principal: Principal) -> tuple[str, list[str]]:
+    def _recipient_snapshot(
+        self, principal: Principal, *, roster_rows: list[object] | None = None,
+    ) -> tuple[str, list[str]]:
         if self._messages is None:
             return "disabled", []
         if SCOPE_MESSAGE not in principal.scopes:
             return "scope_missing", []
-        names = self._messages.recipient_snapshot()
+        names = self._messages.recipient_snapshot(roster_rows=roster_rows)
         return ("profile_unavailable", []) if names is None else ("configured", names)
 
     @staticmethod
@@ -474,8 +476,7 @@ class ToolRegistry:
         return isinstance(value, str) and bool(scope_model.LEGACY_MAIL_INSTANCE.fullmatch(value)
                                               or scope_model.MAIL_INSTANCE.fullmatch(value))
 
-    def _roster(self) -> tuple[str, str | None, list[dict]]:
-        body = self._dash(self._dashboard.agents_snapshot)
+    def _roster(self, body: dict) -> tuple[str, str | None, list[dict]]:
         mode = body.get("scope_mode", "project")
         instance = body.get("mail_instance_id")
         if mode == "project" and instance is None:
@@ -561,7 +562,8 @@ class ToolRegistry:
         running_only = args.get("running_only", True)
         if not isinstance(running_only, bool):
             raise ToolError("invalid_arguments", "running_only must be boolean")
-        mode, instance, rows = self._roster()
+        snapshot = self._dash(self._dashboard.agents_snapshot)
+        mode, instance, rows = self._roster(snapshot)
         categories = ("agent",) if running_only else ("agent", "finished", "gone", "retired")
         agents = [agent for agent in rows if agent.get("category") in categories]
         if running_only:
@@ -569,7 +571,7 @@ class ToolRegistry:
         agents.sort(key=lambda a: (a["running"] is not True, -(a["last_active"] or 0)))
         total = len(agents)
         agents = agents[:200]
-        profile_state, recipient_names = self._recipient_snapshot(principal)
+        profile_state, recipient_names = self._recipient_snapshot(principal, roster_rows=snapshot["agents"])
         configured = set(recipient_names)
         for agent in agents:
             agent["message_recipient_state"] = self._recipient_state(agent, profile_state, configured)
@@ -584,7 +586,8 @@ class ToolRegistry:
         if (name is None and not has_ref) or (has_ref and
                 (not self._mail_instance(instance_arg) or type(aid) is not int or aid <= 0)):
             raise ToolError("invalid_arguments", "supply a name or a complete Mail ID pair")
-        mode, instance, rows = self._roster()
+        snapshot = self._dash(self._dashboard.agents_snapshot)
+        mode, instance, rows = self._roster(snapshot)
         if has_ref and mode != "instance":
             raise ToolError("invalid_arguments", "Mail ID lookup requires instance scope")
         matches = [a for a in rows if (name is None or a["name"] == name)
@@ -593,7 +596,7 @@ class ToolRegistry:
             raise ToolError("not_found" if not matches else "ambiguous_agent",
                             "no unique agent matched the requested identity")
         agent = matches[0]
-        profile_state, recipient_names = self._recipient_snapshot(principal)
+        profile_state, recipient_names = self._recipient_snapshot(principal, roster_rows=snapshot["agents"])
         agent["message_recipient_state"] = self._recipient_state(agent, profile_state, set(recipient_names))
         return {"agent": agent, "scope_mode": mode, "mail_instance_id": instance, "note": UNTRUSTED_NOTE}
 

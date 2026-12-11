@@ -1,11 +1,13 @@
 """Synthetic bindings; no production credential, mailbox, signal or service."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 
 import pytest
@@ -162,6 +164,56 @@ def test_binding_and_owner_fields_are_not_caller_arguments(binding):
         if name == "fetch_inbox"
     )
     assert next(args for name, args in b["calls"] if name == "fetch_inbox")["since_id"] == 0
+
+
+@pytest.mark.parametrize("fault,code,state,send_count", [
+    ("whois", "not_sent", "rejected", 0),
+    ("send_message", "outcome_unknown", "unknown", 1),
+])
+def test_chatgpt_commit_classifies_timeout_at_mail_send_boundary(
+    binding, monkeypatch, fault, code, state, send_count,
+):
+    monkeypatch.syspath_prepend(str(ROOT / "integrations/chatgpt_mcp/src"))
+    from agentstack_codex_app import daemon_runtime
+    from orrery_chatgpt_mcp.auth import Principal
+    from orrery_chatgpt_mcp.config import SCOPE_MESSAGE, SCOPE_READ, GatewayConfig
+    from orrery_chatgpt_mcp.messaging import DaemonSession, MessageTools
+    from orrery_chatgpt_mcp.tools import ToolError
+
+    @contextmanager
+    def session():
+        yield DaemonSession(daemon_runtime, binding["runtime"])
+
+    config = GatewayConfig(state_dir=binding["root"], pairing_secret="A" * 43, message_enabled=True)
+    sender = SimpleNamespace(policy=lambda: "fixed", allowed=lambda: {"GreenCastle": 2}, session=session)
+    dashboard = SimpleNamespace(edge_messages=lambda *_: [])
+    tools = MessageTools(config, dashboard, sender=sender, clock=lambda: 200)
+    principal = Principal("fixture-operator", frozenset({SCOPE_READ, SCOPE_MESSAGE}), None, 0)
+    preview = tools.preview(principal, {"recipient": "GreenCastle", "instruction": "Synthetic Mail"})
+    args = {"preview_id": preview["preview_id"], "content_sha256": preview["content_sha256"],
+            "idempotency_key": "fixture-key-001"}
+
+    def timeout():
+        raise TimeoutError("synthetic timeout")
+
+    def whois():
+        peer_checks = sum(name == "whois" and arguments.get("agent_name") == "GreenCastle"
+                          for name, arguments in binding["calls"])
+        if peer_checks == 3:
+            timeout()  # preview, commit's initial lookup, daemon's final lookup
+        return {"id": 2, "name": "GreenCastle", "project_id": 10, "program": "claude-code"}
+
+    binding["faults"][fault] = whois if fault == "whois" else timeout
+    with pytest.raises(ToolError) as first:
+        tools.commit(principal, args)
+    assert sum(name == "send_message" for name, _ in binding["calls"]) == send_count
+    assert first.value.code == code
+    assert tools.status(principal, {"idempotency_key": args["idempotency_key"]})["message"]["state"] == state
+    assert tools.commit(principal, args)["outcome"] == state
+    with pytest.raises(ToolError) as consumed:
+        tools.commit(principal, {**args, "idempotency_key": "fixture-key-002"})
+    assert consumed.value.code == "preview_consumed"
+    assert sum(name == "send_message" for name, _ in binding["calls"]) == send_count
 
 
 def test_daemon_inbox_accepts_signed_64_bit_maximum_and_rejects_larger_ids(binding):
@@ -360,7 +412,7 @@ def test_changed_peer_stops_send(binding):
         "project_id": 10,
         "program": "orrery-daemon",
     }
-    with pytest.raises(DaemonError, match="peer-changed|operation-failed"):
+    with pytest.raises(DaemonError, match="daemon-send-preflight-failed"):
         binding["runtime"].call(
             "send_message", {"to": ["GreenCastle"], "subject": "s", "body_md": "b"}
         )
