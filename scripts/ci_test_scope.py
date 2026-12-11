@@ -79,6 +79,7 @@ MACOS_TESTS = {
         "tests/test_native_child_resume.py", "tests/test_daemon_service.py", "tests/test_fresh_install_payload.py",
         "tests/test_mail_notice_measure.py", "tests/test_reservation_conflict_http.py",
         "tests/test_runtime_defaults.py", "tests/test_spawn_child_parent_lineage.py",
+        "tests/test_peer_mail.py", "tests/test_proxy_parentless_surface.py",
         "packages/agentstack_mail/tests/test_show_files.py", "packages/agentstack_mail/tests/test_fresh_*mcp.py",
     ),
     "hooks": (
@@ -88,12 +89,14 @@ MACOS_TESTS = {
     ),
     "provider": (
         "tests/test_human_wait.py", "tests/test_provider_stall*.py", "tests/test_turn_*.py",
+        "tests/test_claude_folded_approval.py",
         "tests/test_harness_activity.py", "tests/test_dashboard_tmux_reuse.py",
         "tests/test_runtime_target_http.py", "tests/test_runtime_tmux_target.py",
         "tests/r2_tb_v3/test_operator_confirmation.py",
     ),
     "installer": (
         "tests/test_install*.py", "tests/test_fresh_install_payload.py", "tests/test_runtime_defaults.py",
+        "tests/test_context_observation.py",
         "tests/test_claude_mcp_registration.py", "tests/test_gemini_core_install_boundary.py",
         "tests/test_llm_key_read_guard.py", "tests/test_settings_*.py", "tests/test_*uninstall*.py",
     ),
