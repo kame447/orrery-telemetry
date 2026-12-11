@@ -88,6 +88,8 @@ def test_failed_diff_uses_full_scope(monkeypatch):
     ("quota", "tests/test_dashboard_quota_http.py"),
     ("mail", "tests/test_fresh_install_payload.py"),
     ("dashboard", "tests/test_resume_tools_change.py"),
+    ("dashboard", "tests/test_chrome_readiness.py"),
+    ("dashboard", "tests/test_personal_browser_722.py"),
     ("mcp", "tests/test_child_mcp_config.py"),
     ("mcp", "integrations/chatgpt_mcp/tests/test_chatgpt_gateway_message_e2e.py"),
     ("hooks", "tests/test_gemini_interactive.py"),

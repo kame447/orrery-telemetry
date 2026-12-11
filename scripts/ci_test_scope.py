@@ -71,6 +71,7 @@ MACOS_TESTS = {
     "dashboard": (
         "tests/test_spawn_v2.py", "tests/test_resume_tools_change.py", "tests/test_gemini_new_agent.py",
         "tests/test_gemini_interactive.py", "tests/test_mobile_spawn*.py",
+        "tests/test_chrome_readiness.py", "tests/test_personal_browser_722.py",
     ),
     "mcp": (
         "integrations/codex_app/tests", "tests/test_codex_app*.py", "tests/test_child_mcp_config.py",
