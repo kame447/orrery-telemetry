@@ -28,6 +28,8 @@ def read_report(path: Path) -> tuple[dict[tuple[str, str, str], bool], float]:
 def summarize(selected: Path, full: Path) -> str:
     focused_cases, focused_time = read_report(selected)
     full_cases, full_time = read_report(full)
+    if not focused_cases or not full_cases:
+        raise ValueError("no executed pytest cases")
     missed = sum(failed and key not in focused_cases for key, failed in full_cases.items())
     differed = sum(failed and focused_cases.get(key) is False for key, failed in full_cases.items())
     selected_only = len(focused_cases.keys() - full_cases.keys())
