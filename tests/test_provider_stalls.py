@@ -360,6 +360,79 @@ def test_capacity_in_real_pane_after_codex_wrap(tmp_path, monkeypatch, width, re
             run(["tmux", "-S", socket, "kill-server"], capture_output=True, timeout=5, env=env)
 
 
+def test_sampler_batches_only_eligible_live_panes_with_stale_evidence(monkeypatch):
+    from types import SimpleNamespace
+    from dashboard import server
+
+    names = ["Child" + part for part in ("Alpha", "Beta", "Gamma", "Delta",
+                                        "Epsilon", "Zeta", "Eta", "Theta")]
+    sessions = {name: dict(created=101, session_id=f"${i}", pane_pid=i, server_pid=23)
+                for i, name in enumerate([*names, "Stopped", "Unregistered", "Unverified"], 1)}
+    clock = [100.0]
+    monkeypatch.setattr(server.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(server, "tmux_state", lambda: sessions)
+    monkeypatch.setattr(server, "agentmail_state",
+                        lambda **_: ({name: {"program": "codex"} for name in sessions}, {}))
+    monkeypatch.setattr(server, "_process_tree_snapshot", lambda: {})
+    monkeypatch.setattr(server, "_tmux_row_state",
+                        lambda name, *_: ("codex", "agent", name != "Stopped", None))
+    monkeypatch.setattr(server, "_stall_parent",
+                        lambda name, _: None if name == "Unverified" else "ParentNewton")
+    monkeypatch.setattr(server, "_codex_registration", lambda name: (
+        {"agent_id": sessions[name]["pane_pid"], "project_key": "/project"}
+        if name != "Unregistered" else None))
+    monkeypatch.setattr(server, "_batched_registrations", lambda: None)
+    for cache in ("_rt_cache", "_provider_captures", "_human_wait_captures"):
+        monkeypatch.setattr(server, cache, {})
+
+    direct, batches = [], []
+    screens = dict.fromkeys(names, CAPACITY)
+    omitted = set()
+
+    def capture_one(name):
+        direct.append(name)
+        return screens[name]
+
+    def capture_batch(inventory, captures, variables):
+        assert inventory is sessions and not variables
+        assert all(options == ("-J", "-S", "-45") for options in captures.values())
+        batches.append(list(captures))
+        return {name: screens[name] for name in captures if name not in omitted}, {}
+
+    monkeypatch.setattr(server, "_runtime_screen", capture_one)
+    monkeypatch.setattr(server, "_legacy_tmux_consumer", lambda: None)
+    individual = server._provider_stall_samples()
+    assert [row["name"] for row in individual] == direct == names
+    assert {row["evidence"]["state"] for row in individual} == {"capacity"}
+
+    direct.clear()
+    server._rt_cache.clear()
+    consumer = SimpleNamespace(dashboard_observations=capture_batch)
+    monkeypatch.setattr(server, "_legacy_tmux_consumer", lambda: consumer)
+    assert server._provider_stall_samples() == individual
+    assert batches == [names] and not direct
+
+    clock[0] += 1
+    assert server._provider_stall_samples() == individual
+    assert batches == [names] and not direct
+
+    replaced, incomplete = names[:2]
+    sessions[replaced]["session_id"] = "$99"
+    screens[replaced] = None
+    refreshed = server._provider_stall_samples()
+    assert batches[-1] == [replaced] and not direct
+    assert refreshed[0]["generation"] != individual[0]["generation"]
+    assert refreshed[0]["evidence"] == {"state": "unknown"}
+    assert refreshed[1:] == individual[1:]
+
+    clock[0] += server._RT_TTL + 1
+    omitted.add(incomplete)
+    refreshed = server._provider_stall_samples()
+    assert batches[-1] == names and direct == [incomplete]
+    assert [row["capture_id"] for row in refreshed] == [clock[0]] * len(names)
+    assert refreshed[1]["evidence"] == individual[1]["evidence"]
+
+
 def test_sampler_uses_shared_capture_and_session_parent(monkeypatch):
     from dashboard import server
     session = dict(created=101, session_id="$1", pane_pid=17)

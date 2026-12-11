@@ -11235,6 +11235,7 @@ def _provider_stall_samples(human_samples=None):
     except TypeError:
         agents, _ = agentmail_state()
     tree = _process_tree_snapshot() if agents else None
+    candidates = {}
     for name, session in sessions.items():
         agent = agents.get(name)
         program = agent.get("program") if agent else None
@@ -11254,11 +11255,17 @@ def _provider_stall_samples(human_samples=None):
                             else _resume_registration(name, {program}))
             if not registration:
                 continue
-            args = (name, session.get("created"), session.get("session_id"))
-            if program in harness_runtime.HARNESSES:
-                _native_context_runtime(*args, program)
-            else:
-                _agent_runtime(*args)
+            candidates[name] = (program, native, human, parent, registration)
+        except Exception:
+            logging.warning("Provider-stop sample unavailable for %s", name)
+
+    screens, _ = _display_tmux_observations(
+        sessions, {name: candidate[0] for name, candidate in candidates.items()}, {},
+    )
+    for name, (program, native, human, parent, registration) in candidates.items():
+        session = sessions[name]
+        try:
+            _roster_runtime(name, session, program, screens)
             with _rt_lock:
                 captured = _provider_captures.get(name)
                 observed = _human_wait_captures.get(name)
