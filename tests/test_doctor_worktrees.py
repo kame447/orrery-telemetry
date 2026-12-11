@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
+import shlex
 import sqlite3
 import stat
 import subprocess
 import sys
+
+import pytest
+
+from _git_fixture import isolate_git_environment
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -179,3 +185,159 @@ def test_doctor_scope_note_precedes_managed_block_check():
     assert source.index("\nreport_diagnostic_scope\n") < source.index(
         "\nreport_orphan_worktrees\n"
     )
+
+
+def git(repo, *args):
+    return subprocess.check_output(
+        ["git", "--no-optional-locks", "-C", str(repo), *args],
+        stderr=subprocess.PIPE,
+    )
+
+
+@pytest.fixture
+def worktree_repositories(tmp_path, monkeypatch):
+    isolate_git_environment(monkeypatch, tmp_path)
+    monkeypatch.setenv("AGENTSTACK_PYTHON", sys.executable)
+    install = tmp_path / "agentstack"
+    managed = tmp_path / "managed worktrees"
+    install.mkdir()
+    managed.mkdir()
+    (install / "install-state.json").write_text(
+        json.dumps({"env": {"AGENTSTACK_WORKTREE_ROOT": str(managed)}}), encoding="utf-8",
+    )
+    (install / "env.sh").write_text(
+        'echo "worktree list must bypass normal doctor" >&2\nexit 99\n',
+        encoding="utf-8",
+    )
+    repo = tmp_path / "source repo"
+    repo.mkdir()
+    git(repo, "init")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    (repo / "modified.txt").write_text("original\n", encoding="utf-8")
+    (repo / "same.txt").write_text("stable\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "initial")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    socket = tmp_path / "tmux,fixture.sock"
+    monkeypatch.setenv("TMUX", f"{socket},4242,0")
+    monkeypatch.setenv("FIXTURE_TMUX_SOCKET", str(socket))
+    tmux = fake_bin / "tmux"
+    tmux.write_text(
+        '#!/bin/sh\n'
+        '[ "$1" = "-S" ] && [ "$2" = "$FIXTURE_TMUX_SOCKET" ] || exit 2\n'
+        '[ "$3 $4 $5" = "list-panes -a -F" ] || exit 2\n'
+        '[ "${FIXTURE_TMUX_FAIL:-}" = "" ] || exit 1\n'
+        'printf "%s" "${FIXTURE_TMUX_OUTPUT:-}"\n',
+        encoding="utf-8",
+    )
+    tmux.chmod(0o700)
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ["PATH"])
+    return repo, managed, install
+
+
+def doctor_worktree_list(install, repo):
+    return subprocess.run(
+        ["bash", str(DOCTOR), "--install-dir", str(install), "--list-worktrees", str(repo)],
+        check=True, text=True, capture_output=True,
+    )
+
+
+def file_snapshot(*directories):
+    return {
+        path: (path.stat().st_mtime_ns, path.read_bytes())
+        for directory in directories
+        for path in directory.rglob("*") if path.is_file() and not path.is_symlink()
+    }
+
+
+def test_list_worktrees_reports_only_the_source_and_preserves_indexes(
+    tmp_path, monkeypatch, worktree_repositories,
+):
+    repo, managed, install = worktree_repositories
+    active = managed / "different-worktree-name"
+    idle = managed / "idle"
+    outside = tmp_path / "unmanaged"
+    git(repo, "worktree", "add", "-b", "active-branch", str(active))
+    git(repo, "worktree", "add", "--detach", str(idle))
+    git(repo, "worktree", "add", "--detach", str(outside))
+    git(repo, "worktree", "lock", "--reason", "keep fixture", str(active))
+    (active / "modified.txt").write_text("changed\n", encoding="utf-8")
+    (idle / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+    # Ordinary git status would refresh the cached metadata of this clean file.
+    unchanged = active / "same.txt"
+    info = unchanged.stat()
+    os.utime(unchanged, ns=(info.st_atime_ns, info.st_mtime_ns - 5_000_000_000))
+    monkeypatch.setenv(
+        "FIXTURE_TMUX_OUTPUT",
+        f"AgentFixture\t0\t{active}\t{tmp_path}\n"
+        f"dead-pane\t1\t{idle}\t{idle}\n",
+    )
+
+    worktrees = (repo, active, idle, outside)
+    status_before = {path: git(path, "status", "--porcelain", "-z") for path in worktrees}
+    files_before = file_snapshot(repo, managed, outside, install)
+    indexes = {
+        pathlib.Path(os.fsdecode(git(path, "rev-parse", "--path-format=absolute",
+                                     "--git-path", "index").rstrip(b"\n")))
+        for path in worktrees
+    }
+    assert len(indexes) == 4
+    assert indexes <= files_before.keys()
+
+    result = doctor_worktree_list(install, repo)
+    assert not result.stderr
+    assert f"Repository {str(repo.resolve())!r}" in result.stdout
+    assert str(outside) not in result.stdout
+    active_row = result.stdout.split(repr(str(active.resolve())) + "\n")[1].splitlines()[0]
+    assert "repository=verified  branch='active-branch'" in active_row
+    assert int(active_row.split("allocated_bytes=", 1)[1].split()[0]) > 0
+    assert "uncommitted=yes  untracked=no  locked=yes  tmux=active" in active_row
+    assert "tmux sessions: 'AgentFixture'" in result.stdout
+    idle_row = result.stdout.split(repr(str(idle.resolve())) + "\n")[1].splitlines()[0]
+    assert "repository=verified  branch='(detached)'" in idle_row
+    assert "uncommitted=no  untracked=yes  locked=no  tmux=not-observed" in idle_row
+
+    assert {path: git(path, "status", "--porcelain", "-z") for path in worktrees} == status_before
+    assert file_snapshot(repo, managed, outside, install) == files_before
+
+
+def test_list_worktrees_reports_unavailable_checks_without_side_effects(
+    tmp_path, monkeypatch, worktree_repositories,
+):
+    repo, managed, install = worktree_repositories
+    filtered = managed / "filtered"
+    missing = managed / "missing"
+    split = managed / "split-index"
+    git(repo, "worktree", "add", "--detach", str(filtered))
+    git(repo, "worktree", "add", "--detach", str(missing))
+    git(repo, "worktree", "add", "--detach", str(split))
+    git(split, "update-index", "--split-index")
+    missing.rename(tmp_path / "moved")
+    (filtered / ".gitattributes").write_text("same.txt filter=fixture\n", encoding="utf-8")
+    unchanged = filtered / "same.txt"
+    info = unchanged.stat()
+    os.utime(unchanged, ns=(info.st_atime_ns, info.st_mtime_ns - 5_000_000_000))
+    marker = tmp_path / "filter-ran"
+    git(repo, "config", "filter.fixture.clean", f"touch {shlex.quote(str(marker))}; cat")
+    monkeypatch.setenv("FIXTURE_TMUX_FAIL", "1")
+
+    shared_index, = (repo / ".git").glob("worktrees/*/sharedindex.*")
+    info = shared_index.stat()
+    os.utime(shared_index, ns=(info.st_atime_ns, info.st_mtime_ns - 5_000_000_000))
+    shared_index_before = shared_index.stat().st_mtime_ns, shared_index.read_bytes()
+
+    result = doctor_worktree_list(install, repo)
+    filtered_row = result.stdout.split(repr(str(filtered.resolve())) + "\n")[1].splitlines()[0]
+    assert "repository=verified" in filtered_row
+    assert "uncommitted=unknown  untracked=unknown  locked=no  tmux=unknown" in filtered_row
+    missing_row = result.stdout.split(repr(str(missing.resolve())) + "\n")[1].splitlines()[0]
+    assert "repository=unknown" in missing_row
+    assert "allocated_bytes=unknown" in missing_row
+    split_row = result.stdout.split(repr(str(split.resolve())) + "\n")[1].splitlines()[0]
+    assert "repository=verified" in split_row
+    assert "uncommitted=unknown  untracked=unknown" in split_row
+    assert (shared_index.stat().st_mtime_ns, shared_index.read_bytes()) == shared_index_before
+    assert not marker.exists()
