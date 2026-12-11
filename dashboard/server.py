@@ -4059,7 +4059,7 @@ def _stalled_turn_fields(row: dict, now: float) -> dict:
 
 @_with_registration_batch
 def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_history: bool = False,
-                 rotation_evidence=None) -> list[dict]:
+                 rotation_evidence=None, include_action_revisions: bool = True) -> list[dict]:
     """Roster rows for the DECK. Live tmux sessions always appear; agents known
     only to ORRERY Mail (gone / retired) appear when their last activity falls
     within `history_days` (None = every agent ever registered)."""
@@ -4294,22 +4294,23 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             rows.append(row)
     record_timing("mail_history")
 
-    action_launches = {
-        row["name"]: fields for row in rows
-        if row["category"] in {"agent", "finished"} and row["name"] in sessions
-        and row["name"] not in unbound_panes
-        if (fields := _action_launch_fields(sessions[row["name"]], row["program"], process_tree)) is not None
-    }
-    births = _action_process_births(
-        {pid for fields in action_launches.values() for pid in fields[3:5]}, display=True,
-    )
-    for row in rows:
-        fields = action_launches.get(row["name"])
-        revision = _action_launch_revision(fields, births)
-        if revision is not None:
-            row["session_action_revision"] = revision
-            row["session_action_pane"] = hashlib.sha256(
-                json.dumps([fields[:4], births[fields[3]]]).encode()).hexdigest()
+    if include_action_revisions:
+        action_launches = {
+            row["name"]: fields for row in rows
+            if row["category"] in {"agent", "finished"} and row["name"] in sessions
+            and row["name"] not in unbound_panes
+            if (fields := _action_launch_fields(sessions[row["name"]], row["program"], process_tree)) is not None
+        }
+        births = _action_process_births(
+            {pid for fields in action_launches.values() for pid in fields[3:5]}, display=True,
+        )
+        for row in rows:
+            fields = action_launches.get(row["name"])
+            revision = _action_launch_revision(fields, births)
+            if revision is not None:
+                row["session_action_revision"] = revision
+                row["session_action_pane"] = hashlib.sha256(
+                    json.dumps([fields[:4], births[fields[3]]]).encode()).hexdigest()
 
     screen_launches = (_card_screen_launches() if any(
         row["running"] and row.get("program") in ("", "claude", "claude-code", "antigravity", *harness_runtime.HARNESSES)
@@ -11254,7 +11255,7 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
     if roster_rows is None:
         # Use the scan's fresh session inventory for the roster as well.
         with _display_observation_scope(tmux_reader=lambda: sessions):
-            roster_rows = build_agents(defer_history=True)
+            roster_rows = build_agents(defer_history=True, include_action_revisions=False)
     samples = []
     for row in roster_rows:
         if row.get("act_state") != "stalled" or row.get("stall_at") is None:

@@ -376,3 +376,8 @@ def test_stalled_mail_goes_to_the_parent_with_name_reason_and_time(tmp_path, mon
     assert "ChildCurie" in args["subject"] and "出力の上限" in args["subject"]
     assert "停止時刻:" in args["body_md"] and "続けて" in args["body_md"]
     assert "fixture-owner" not in args["body_md"]
+
+    calls.clear()
+    monkeypatch.setattr(server, "_tmux", lambda argv: "PARENT_AGENT=OtherParent\n")
+    assert server._stalled_turn_send(row) == "parent_unverified"
+    assert calls == []

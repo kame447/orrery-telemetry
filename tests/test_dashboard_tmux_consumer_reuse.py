@@ -394,6 +394,29 @@ def test_roster_discards_observations_when_target_changes(endpoint, monkeypatch,
     assert consumer.dashboard_observations(sessions, captures, {}) == ({}, {})
 
 
+def test_roster_rechecks_pane_birth_after_capture(endpoint, monkeypatch):
+    sessions = server.tmux_state()
+    pid = sessions["Alpha"]["pane_pid"]
+    consumer = endpoint["built"][-1]
+    run = consumer.transport.run
+    calls = []
+
+    def snapshot(*, deadline):
+        calls.append("birth")
+        return {pid: (1, os.getuid(), "new" if "capture" in calls else "old")}
+
+    def capture(argv, **kwargs):
+        if argv[3] == "capture-pane":
+            calls.append("capture")
+        return run(argv, **kwargs)
+
+    monkeypatch.setitem(consumer.tmux["module_api"]("process_observation"), "process_snapshot", snapshot)
+    monkeypatch.setattr(consumer.transport, "run", capture)
+    screens, _ = consumer.dashboard_observations(sessions, {"Alpha": ("-J", "-S", "-45")}, {})
+    assert calls == ["birth", "capture", "birth"]
+    assert screens == {"Alpha": None}
+
+
 def test_a_restarted_server_is_a_new_socket_and_a_new_consumer(endpoint):
     tmux = endpoint["tmux"]
     assert server._tmux(["display-message", "-p", "-t", "=Alpha", "#{session_name}"]).strip() == "Alpha"

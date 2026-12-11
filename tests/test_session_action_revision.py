@@ -15,11 +15,13 @@ TREE = ({82: "zsh", 95: "codex", 96: "codex"}, {82: [95]})
 BIRTHS = {82: "pane start", 95: "provider start", 96: "next start"}
 
 
-@pytest.mark.parametrize("replace", ["tmux", "provider", "reused_pid", "after_admission"])
+@pytest.mark.parametrize("replace", ["tmux", "provider", "reparented", "reused_pid", "after_admission"])
 def test_legacy_exit_refuses_a_replacement_without_typing(monkeypatch, replace):
     expected = server._action_launch_revision(server._action_launch_fields(PANE, "codex", TREE), BIRTHS)
     current = dict(PANE, session_id="$5") if replace == "tmux" else PANE
     tree = (TREE[0], {82: [96]}) if replace == "provider" else TREE
+    if replace == "reparented":
+        tree = (TREE[0], {96: [95]})
     births = BIRTHS.copy()
     if replace == "reused_pid":
         births[95] = "changed birth"
