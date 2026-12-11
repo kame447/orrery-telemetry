@@ -18613,6 +18613,7 @@ class Handler(BaseHTTPRequestHandler):
             code = str(exc)
             status, reason = {
                 "TARGET_UNAVAILABLE": (404, "mail_node_unavailable"),
+                "MAIL_READER_FORBIDDEN": (403, "mail_reader_forbidden"),
                 "MAIL_CURSOR_UNAVAILABLE": (410, "mail_cursor_unavailable"),
                 "MAIL_PAGE_UNAVAILABLE": (503, "mail_page_unavailable"),
                 **dict.fromkeys(("CONTEXT_CHANGED", "STALE_RUNTIME_BINDING", "MANAGEMENT_BINDING_MISMATCH",

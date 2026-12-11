@@ -87,11 +87,13 @@ class Backend:
     async def node_history(self, params, *, surface):
         context, proof = self.client._load()
         instance = context["mail_instance_id"]
-        ids = external_mcp.load_bindings(Path(context["root"]) / "external-mcp", "fresh", instance)
+        def bindings():
+            return external_mcp.load_bindings(Path(context["root"]) / "external-mcp", "fresh", instance)
+
         runtime = await FreshRuntime.open(Path(context["root"]) / "config.json")
         try:
             async with runtime.core.owner_transaction(instance, proof, read_only=True) as owner:
-                return await self.reader.node_history(owner, instance, params, ids, surface=surface)
+                return await self.reader.node_history(owner, instance, params, bindings, surface=surface)
         finally:
             await runtime.close()
 

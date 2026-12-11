@@ -208,6 +208,8 @@ def test_global_http_requires_operator_and_keeps_the_selected_viewpoint(tmp_path
             self.binding = {'expected_server_instance_id': INSTANCE}
 
         def read(self, params):
+            if params['mail_instance_id'] != INSTANCE:
+                raise RuntimeError('TARGET_UNAVAILABLE')
             calls.append(params)
             return {'data': {'ok':True, 'messages':[],
                              'target': {'mail_instance_id': INSTANCE, 'mail_agent_id': params['target_agent_id']}}}
@@ -226,7 +228,8 @@ def test_global_http_requires_operator_and_keeps_the_selected_viewpoint(tmp_path
         assert get(port, '/api/mobile-mail-node-history' + query(view_as_agent_id=2), headers)[0] == 404
         code, _, raw = get(port, '/api/version', headers)
         assert code == 200 and json.loads(raw)['capabilities']['mail_node_history'] == 1
-    assert calls == [dict(kind='node_history', target_agent_id=1, view_as_agent_id=2, limit=30, cursor=None)]
+    assert calls == [dict(kind='node_history', target_agent_id=1, mail_instance_id=INSTANCE,
+                          view_as_agent_id=2, limit=30, cursor=None)]
 
 
 def test_mobile_history_echoes_the_normalized_uuid_from_its_roster(reader):
@@ -323,3 +326,73 @@ def test_dashboard_reader_imports_without_installed_mail_dependencies(tmp_path):
                             env={'HOME':str(tmp_path), 'PATH':'/usr/bin:/bin'},
                             cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+def history_response(port, path, headers=None):
+    with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=4)) as connection:
+        connection.request('GET', path, headers=headers or {})
+        response = connection.getresponse()
+        stable_headers = tuple((key, value) for key, value in response.getheaders() if key != 'Date')
+        return response.status, stable_headers, response.read()
+
+
+def test_expired_global_binding_hides_mcp_registration(tmp_path, monkeypatch):
+    from dashboard import global_backend, http_operator
+
+    home = tmp_path / 'operator'
+    home.mkdir(mode=0o700)
+    http_operator.configure(home)
+    headers = {'Authorization': 'Bearer ' + http_operator.read_capability(home)}
+    runtime = tmp_path / 'global'
+    runtime.mkdir(mode=0o700)
+    binding = record(runtime/'external-mcp', 'approved')
+    value = json.loads(binding.read_text())
+    binding.write_text(json.dumps({**value, 'scope_mode':'global', 'project_id':None}))
+
+    class ExpiredOperator:
+        def __init__(self, config):
+            self.runtime = runtime
+            self.binding = {'expected_server_instance_id': INSTANCE}
+
+        def read(self, params):
+            raise RuntimeError('STALE_RUNTIME_BINDING')
+
+    monkeypatch.setitem(global_backend.OPERATOR_API, 'RuntimeOperator', ExpiredOperator)
+    monkeypatch.setenv('AGENTSTACK_HOME', str(home))
+    monkeypatch.setattr(server, 'GLOBAL_MODE', True)
+    monkeypatch.setattr(server, 'FRESH_MODE', False)
+    monkeypatch.setattr(server, 'BIND_HOST', '127.0.0.1')
+    install_offline_quotas(server, monkeypatch=monkeypatch)
+    with serving(dashboard_http_fixture(server)) as port:
+        registered = history_response(port, PATH+query(target=1, view_as_agent_id=2), headers)
+        unregistered = history_response(port, PATH+query(target=2, view_as_agent_id=2), headers)
+        assert registered == unregistered
+        assert registered[0] == 403
+        assert json.loads(registered[2]) == {'ok': False, 'error': 'mail_reader_forbidden'}
+
+
+def test_rejected_fresh_actor_project_hides_mcp_registration(reader, monkeypatch):
+    from types import SimpleNamespace
+    from dashboard.fresh_readers import Reader
+
+    class FixtureBindings(set):
+        def __call__(self):
+            return self
+
+    owner = SimpleNamespace(state={'default_project_id':1}, actor=SimpleNamespace(project_id=2),
+                            records={1:SimpleNamespace(project_id=1)})
+    bindings = FixtureBindings({1})
+
+    class Backend:
+        async def node_history(self, params, *, surface):
+            return await Reader().node_history(owner, INSTANCE, params, bindings, surface=surface)
+
+    monkeypatch.setattr(server, 'FRESH_MODE', True)
+    monkeypatch.setattr(server, '_fresh_backend', Backend)
+    with serving(dashboard_http_fixture(server)) as port:
+        for route in (PATH, '/api/mobile-mail-node-history'):
+            registered = history_response(port, route+query(target=1))
+            unregistered = history_response(port, route+query(target=2))
+            assert registered == unregistered
+            assert registered[0] == 403
+            assert json.loads(registered[2]) == {'ok': False, 'error': 'mail_reader_forbidden'}

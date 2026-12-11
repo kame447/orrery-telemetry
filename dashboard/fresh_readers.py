@@ -209,14 +209,14 @@ class Reader:
 
     async def node_history(self, owner, instance, params, bindings, *, surface):
         pid = owner.state["default_project_id"]
-        target = params["mail_agent_id"]
-        record = owner.records.get(target)
-        if (params["mail_instance_id"].replace("-", "") != instance.replace("-", "")
-                or target not in bindings or record is None or record.project_id != pid):
-            raise node_history.ReadError(404, "mail_node_unavailable")
         actor = owner.actor
         if actor.project_id != pid:
             raise node_history.ReadError(403, "mail_reader_forbidden")
+        target = params["mail_agent_id"]
+        record = owner.records.get(target)
+        if (node_history.instance_id(params["mail_instance_id"]) != node_history.instance_id(instance)
+                or record is None or record.project_id != pid or target not in bindings()):
+            raise node_history.ReadError(404, "mail_node_unavailable")
         page = node_history.Page(target, instance, params["limit"], params["cursor"], project=pid, viewer=actor.id,
                                  scope=("fresh", surface, actor.credential_generation))
         connection = await owner.session.connection()

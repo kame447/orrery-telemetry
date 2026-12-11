@@ -49,11 +49,14 @@ class OperatorRead:
             age = signal['oldest_undelivered_age_seconds']
             return dict(server_ready=True, signal=dict(status=signal['status'],pending_count=signal['undelivered_count'],oldest_pending_age_seconds=None if age is None else max(0, math.floor(age))))
         owner = db.execute('SELECT * FROM agents WHERE id=?', (q['view_as_agent_id'],)).fetchone()
-        if owner is None:
-            raise GlobalError('TARGET_UNAVAILABLE')
         if kind == 'node_history':
+            if owner is None or owner['retired_at'] is not None:
+                raise GlobalError('MAIL_READER_FORBIDDEN')
             target = q['target_agent_id']
-            if db.execute('SELECT 1 FROM agents WHERE id=?', (target,)).fetchone() is None:
+            if node_history.instance_id(q['mail_instance_id']) != node_history.instance_id(self.instance):
+                raise GlobalError('TARGET_UNAVAILABLE')
+            bindings = node_history.load_bindings(self.runtime_root / 'external-mcp', 'global', self.instance)
+            if target not in bindings or db.execute('SELECT 1 FROM agents WHERE id=?', (target,)).fetchone() is None:
                 raise GlobalError('TARGET_UNAVAILABLE')
             try:
                 page = node_history.Page(target, self.instance, q['limit'], q['cursor'],
@@ -61,6 +64,8 @@ class OperatorRead:
                 return page.read(db)
             except node_history.ReadError as exc:
                 raise GlobalError(str(exc).upper()) from None
+        if owner is None:
+            raise GlobalError('TARGET_UNAVAILABLE')
         if kind == 'message':
             row = self.visible(db, q['message_id'], owner['id'])
             if row is None:

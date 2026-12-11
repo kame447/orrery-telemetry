@@ -333,6 +333,10 @@
             "kind": {
               "const": "node_history"
             },
+            "mail_instance_id": {
+              "type": "string",
+              "maxLength": 36
+            },
             "target_agent_id": {
               "type": "integer",
               "minimum": 1,
@@ -363,6 +367,7 @@
           },
           "required": [
             "kind",
+            "mail_instance_id",
             "target_agent_id",
             "view_as_agent_id",
             "limit",
