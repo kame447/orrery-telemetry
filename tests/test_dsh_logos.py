@@ -226,6 +226,7 @@ const runSim=()=>{},fitView=()=>{},scheduleFit=()=>{},fitAnnotPills=()=>{};
 const spawnMurmur=()=>{},pickMurmur=()=>'',renderCrew=()=>{},syncPeerLegend=()=>{},syncMultiMachineControls=()=>{};
 let lastPeerSnap=null;
 let legacyMailScope=null,legacyMailReader=null;
+let legacyMailRequestSeq=0,legacyMailAuthorizedSeq=0;
 const builds=[];
 function recordBuild(name){
  const g=gmap.get(name);

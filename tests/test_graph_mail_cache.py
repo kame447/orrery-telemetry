@@ -264,7 +264,7 @@ def test_an_older_graph_reply_arriving_late_does_not_lower_the_count():
     assert tick
     # netTick の頭（番号・fetch・json・古い応答を捨てる）だけを使い、残りは数を描く代わりに記録する。
     harness = r"""
-let shown=null;const replies=[];
+let shown=null,legacyMailRequestSeq=0;const replies=[];
 const gWin=1;let netSuspended=false;
 const window={},netSignalLost=false,netTicker={settled:true};
 const syncLegacyMailScope=()=>{};

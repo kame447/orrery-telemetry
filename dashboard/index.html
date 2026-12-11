@@ -32754,17 +32754,18 @@ function setHistoryRange(range){
 }
 async function tick(){
   const seq=++tickSeq;
+  const readerSeq=++legacyMailRequestSeq;
   try{
     const [r,peerSnap]=await Promise.all([
       fetch('/api/agents?days='+HISTORY_DAYS[historyRange]),
       fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
     ]);
     // 503 busy: the server is still computing; keep this view and poll again.
-    if(r.status===401||r.status===403||r.status===409)await clearDeniedMailReader(r);
+    if(r.status===401||r.status===403||r.status===409)await clearDeniedMailReader(r,readerSeq);
     if(r.status===503||!r.ok)return;
     const j=await r.json();
     if(seq!==tickSeq)return;   // a newer range was requested while this was in flight
-    syncLegacyMailScope(j);
+    syncLegacyMailScope(j,readerSeq);
     j.agents.forEach(a=>{a.registered_task=a.task||'';a.task=a.annot?.task||a.registered_task;});
     lastData=j.agents;hasDeckAgents=true;deckStateAt=Date.now();
     if(peerSnap!==null){
@@ -32790,25 +32791,28 @@ let gWin=INITIAL_ROUTE.networkWindow,
     netBooted=false, netRenderKey='', simPaintEls=null;
 let simCool=1;
 let legacyMailScope=null;
+let legacyMailRequestSeq=0,legacyMailAuthorizedSeq=0;
 const FRESH_MAIL_READER_REVOCATIONS=new Set([
   'ACTOR_RETIRED','CREDENTIAL_BURNED','CREDENTIAL_GENERATION_MISMATCH','OWNER_CREDENTIAL_MISMATCH',
   'INSTANCE_MISMATCH','FRESH_CLIENT_CONTEXT_CHANGED','FRESH_CLIENT_CONTEXT_INVALID',
   'FRESH_CLIENT_CONFIG_MISMATCH','FRESH_BINDING_CHANGED','FRESH_BINDING_INVALID','FRESH_ENDPOINT_INVALID',
 ]);
-async function clearDeniedMailReader(response,isCurrent=()=>true){
+async function clearDeniedMailReader(response,seq){
   if(response.status===409){
     const failure=await response.json().catch(()=>null);
     if(!FRESH_MAIL_READER_REVOCATIONS.has(failure?.error_code))return;
   }
-  if(isCurrent())legacyMailReader?.clear();
+  if(seq>=legacyMailAuthorizedSeq)legacyMailReader?.clear();
 }
-function syncLegacyMailScope(data){
+function syncLegacyMailScope(data,seq){
+  if(seq<legacyMailAuthorizedSeq||data.degraded||'error' in data)return;
   const scope=typeof data.project_key==='string'&&data.project_key
     ?JSON.stringify(['project',data.project_key]):data.mail_instance_id
     ?JSON.stringify(['instance',data.mail_instance_id,data.mail_reader_scope??null]):null;
   if(scope===null)return;
   if(legacyMailScope!==null&&scope!==legacyMailScope)legacyMailReader?.clear();
   legacyMailScope=scope;
+  legacyMailAuthorizedSeq=seq;
 }
 
 function svgEl(t,attrs){const e=document.createElementNS(SVGNS,t);
@@ -32892,6 +32896,7 @@ async function netTick(){
     netTicker.start('loading network graph…');
   // 定時と新着の更新は重なりうる。表示済みの要求より古い応答は捨てる。
   const seq=netTick.seq=(netTick.seq||0)+1;
+  const readerSeq=++legacyMailRequestSeq;
   const win=gWin;
   const isCurrent=()=>!netSuspended&&!window._replayMode&&win===gWin&&seq>=(netTick.shown||0);
   const url='/api/graph?'+(win==='all'?'all=1':'days='+win);
@@ -32903,8 +32908,9 @@ async function netTick(){
       fetch(url,{cache:'no-store',headers}),
       fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
     ]);
+    // A graph error can supersede the display without renewing Reader authorization.
+    if(r.status===401||r.status===403||r.status===409)await clearDeniedMailReader(r,readerSeq);
     if(!isCurrent())return;
-    if(r.status===401||r.status===403||r.status===409)await clearDeniedMailReader(r,isCurrent);
     if(r.status===503){
       if(r.headers?.get('Retry-After')!=='1')throw Error('HTTP 503');
       if(!netSignalLost&&!netTicker.settled)
@@ -32925,7 +32931,7 @@ async function netTick(){
       if(!isCurrent())return;
     }
     netTick.shown=seq;
-    syncLegacyMailScope(j);
+    syncLegacyMailScope(j,readerSeq);
     const {w,h}=netDims();
     const previousNodeCount=gmap.size;
     const netCore=window.OrreryNetworkCore;

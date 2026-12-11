@@ -276,6 +276,7 @@ const graphResponse=(status,etag,read,extra={})=>({
   json:read||(()=>{throw Error('Unexpected response body read')})
 });
 const ok=(name,etag)=>graphResponse(200,etag,async()=>local(name));
+const scoped=(name,project)=>graphResponse(200,tag(name),async()=>({...local(name),project_key:project}));
 const unchanged=etag=>graphResponse(304,etag);
 const requestLog=[];
 let graphReply,peerReply=null,peerRequests=0;
@@ -422,7 +423,6 @@ await poll(unchanged(tag('c')));
 assert.equal(requestLog.at(-1).validator,tag('c'));
 """, id="discard-late-responses-across-and-within-windows"),
     pytest.param(r"""
-const scoped=(name,project)=>graphResponse(200,tag(name),async()=>({...local(name),project_key:project}));
 await poll(scoped('Alpha','/fixture/one'));
 await poll(unchanged(tag('Alpha')));
 assert.equal(readerClears,0);
@@ -454,6 +454,48 @@ await poll(graphResponse(403,null));
 assert.equal(readerClears,4);
 assert.equal(netTick.localGraph,null);
 """, id="only-current-reader-revocations-and-scope-changes-clear-history"),
+    pytest.param(r"""
+await poll(scoped('Alpha','/fixture/one'));
+const earlier=deferred();
+const denial=poll(earlier.promise);
+await poll(Promise.reject(Error('newer connection dropped')));
+earlier.finish(graphResponse(403,null));
+await denial;
+assert.equal(readerClears,1);
+assert.deepEqual(names(),['Alpha']);
+assert.match(info.textContent,/SIGNAL LOST/);
+""", id="same-scope-403-clears-after-newer-network-error"),
+    pytest.param(r"""
+await poll(scoped('Alpha','/fixture/one'));
+const body=deferred(),started=deferred();
+const denial=poll(graphResponse(409,null,()=>{
+  started.finish();
+  return body.promise;
+}));
+await started.promise;
+await poll(Promise.reject(Error('newer connection dropped')));
+body.finish({error_code:'ACTOR_RETIRED'});
+await denial;
+assert.equal(readerClears,1);
+assert.deepEqual(names(),['Alpha']);
+assert.match(info.textContent,/SIGNAL LOST/);
+""", id="same-scope-409-clears-after-newer-network-error"),
+    pytest.param(r"""
+await poll(scoped('Alpha','/fixture/one'));
+const body=deferred(),started=deferred();
+const denial=poll(graphResponse(409,null,()=>{
+  started.finish();
+  return body.promise;
+}));
+await started.promise;
+await poll(scoped('Beta','/fixture/two'));
+assert.equal(readerClears,1); // The scope switch cleared the old Reader.
+body.finish({error_code:'ACTOR_RETIRED'});
+await denial;
+assert.equal(readerClears,1); // The denial cannot clear the new scope's Reader.
+assert.deepEqual(names(),['Beta']);
+assert.equal(netTick.localGraph.etag,tag('Beta'));
+""", id="stale-409-keeps-reader-after-authorized-scope-change"),
 ])
 def test_net_tick_consumes_conditional_graph_responses(scenario):
     node = shutil.which("node")
