@@ -90,7 +90,6 @@ These end-user guides moved to `gyroid-eth/orrery`. Each file redirects to its c
 - [Migrate ORRERY instructions](instruction-migration.en.md)
 - [Install, update, or remove Telemetry on its own](install.en.md)
 - [Start and resume agents](launchers.en.md)
-- [Heavy command admission (experimental)](resource-governor.en.md)
 - [Read and send prompts from a phone](mobile.en.md)
 - [Set up OpenCode Go, DeepSeek, and local LLMs](native-setup.en.md)
 - [Use ORRERY with Obsidian](obsidian.en.md)

@@ -3101,8 +3101,9 @@ install_payload() {
       chmod +x "$BIN_DIR/$(basename "$runtime_source")"
     done
     cp "$REPO_ROOT/bin/agentstack-runtime-client" "$BIN_DIR/agentstack-runtime-client"
-    cp "$REPO_ROOT/bin/agentstack-resource" "$BIN_DIR/agentstack-resource"
-    chmod +x "$BIN_DIR/agentstack-resource"
+    # Retire the fork-only experimental command on upgrade. Keep runtime
+    # lock files intact; existing processes must be able to release leases.
+    rm -f "$BIN_DIR/agentstack-resource"
     cp "$REPO_ROOT/bin/agentstack-protected-roots" "$BIN_DIR/agentstack-protected-roots"
     cp "$REPO_ROOT/bin/agentstack-scope-migrate" "$BIN_DIR/agentstack-scope-migrate"
     cp "$REPO_ROOT/bin/lib/scope_migrate.py" "$BIN_DIR/lib/scope_migrate.py"

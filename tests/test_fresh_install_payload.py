@@ -38,6 +38,35 @@ def test_fresh_payload_keeps_dashboard_only_and_dry_run_boundaries(tmp_path, tie
     if dry_run:assert not install.exists()
 
 
+def test_retired_resource_command_is_removed_only_on_real_payload_install(tmp_path):
+    install = tmp_path / "install"
+    binary = install / "bin/agentstack-resource"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("# previous experimental command\n")
+    neighbor = install / "bin/operator-helper"
+    neighbor.write_text("keep operator helper\n")
+    lock = install / "runtime/resource-governor/slot0.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text("keep old runtime lock\n")
+
+    dry_run = _run_install_payload(install, dry_run=True)
+    assert dry_run.returncode == 0, dry_run.stdout + dry_run.stderr
+    assert binary.read_text() == "# previous experimental command\n"
+
+    actual = _run_install_payload(install)
+    assert actual.returncode == 0, actual.stdout + actual.stderr
+    assert not binary.exists()
+    assert neighbor.read_text() == "keep operator helper\n"
+    assert lock.read_text() == "keep old runtime lock\n"
+    assert (install / "bin/agentstack-runtime-client").is_file()
+
+    # A fresh payload must not introduce the retired command either.
+    fresh = tmp_path / "fresh"
+    result = _run_install_payload(fresh)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (fresh / "bin/agentstack-resource").exists()
+
+
 def test_fresh_runtime_modules_match_artifact_inventory():
     source = ROOT / 'packages/agentstack_mail/src/agentstack_mail'
     tree = ast.parse((ROOT / 'packages/agentstack_mail/tests/verify_artifact.py').read_text())
