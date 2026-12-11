@@ -42,6 +42,7 @@ LEGACY_MAIL_SCAN_COMPLETE=false
 LEGACY_MAIL_DETECTED_LABELS=""
 LEGACY_MAIL_RETIRE_PLANNED=false
 ASSUME_YES="${AGENTSTACK_ASSUME_YES:-0}"
+CODEX_HISTORY_PLUGIN=false
 GEMINI_MCP_CONFIG="${AGENTSTACK_GEMINI_MCP_CONFIG:-$HOME/.gemini/config/mcp_config.json}"
 GEMINI_HOOKS="$(dirname "$GEMINI_MCP_CONFIG")/hooks.json"
 CLAUDE_MCP_ALREADY_CONFIGURED=false
@@ -157,7 +158,8 @@ Options:
   --dry-run              Print planned actions without writing files
   --scope-migration-preflight
                          Print JSON cutover admission and exit before installing
-  -y, --assume-yes       Pre-approve MCP/settings/managed-block prompts only
+  -y, --assume-yes       Pre-approve MCP/settings/managed-block prompts
+  --codex-history-plugin Register the optional Codex CLI history plugin if absent (Tier1)
   --dashboard-only       Tier0 footprint; install dashboard assets only
   --with-mobile-push     Prepare optional phone notification dependencies (no permission or delivery)
   --scoped               Tier2 placeholder; no user-settings merge
@@ -302,6 +304,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     -y|--assume-yes)
       ASSUME_YES=1
+      shift
+      ;;
+    --codex-history-plugin)
+      CODEX_HISTORY_PLUGIN=true
       shift
       ;;
     --with-mobile-push)
@@ -5921,6 +5927,29 @@ report_codex_hook_review() {
     || say "note: Codex lifecycle hook approval is unknown. Inspect the ORRERY hooks in /hooks."
 }
 
+install_codex_cli_history() {
+  [[ "$TIER" == tier1 ]] || return 0
+  if [[ "${CODEX_CONTEXT_AVAILABLE:-0}" != 1 || ! -x "$CODEX_BIN_SETTING" ]]; then
+    say "Codex CLI history plugin skipped: Codex CLI was not found."
+    return 0
+  fi
+  local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  if [[ "$DRY_RUN" == true ]]; then
+    say "DRY-RUN: would offer to register the Codex CLI history plugin if absent in $codex_home."
+    return 0
+  fi
+  local args=(--install-history-only --shared-codex-home "$codex_home"
+    --install-dir "$INSTALL_DIR/integrations/codex_app" --runtime-dir "$RUNTIME_DIR/codex-app"
+    --project-key "$PROJECT_KEY" --agent-mail-url "$MCP_URL" --agent-mail-env "$MAIL_ENV"
+    --codex-bin "$CODEX_BIN_SETTING" --python-bin "$PYTHON_BIN")
+  [[ "$CODEX_HISTORY_PLUGIN" != true ]] || args+=(--history-consent)
+  if ! env AGENTSTACK_HOME="$INSTALL_DIR" CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 \
+      AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
+      "$SCRIPT_DIR/install-codex-app-integration.sh" "${args[@]}"; then
+    warn "Codex CLI history plugin setup did not complete."
+  fi
+}
+
 start_service() {
   local kind="$1"
   local launchd_target=""
@@ -6822,6 +6851,7 @@ PY
     safe_merge_claude_mcp
     safe_merge_settings
     safe_managed_doc_setups
+    install_codex_cli_history
   fi
   install_gemini_provider
   start_service "$service_kind"
