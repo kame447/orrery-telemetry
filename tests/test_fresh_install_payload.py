@@ -56,6 +56,9 @@ def test_retired_resource_command_is_removed_only_on_real_payload_install(tmp_pa
     dry_run = _run_install_payload(install, dry_run=True)
     assert dry_run.returncode == 0, dry_run.stdout + dry_run.stderr
     assert binary.read_bytes() == previous
+    assert [line for line in dry_run.stdout.splitlines() if str(binary) in line] == [
+        f"remove retired managed CLI {binary}"
+    ]
 
     actual = _run_install_payload(install)
     assert actual.returncode == 0, actual.stdout + actual.stderr
@@ -85,6 +88,14 @@ def test_retired_resource_cleanup_preserves_operator_entries(tmp_path, kind):
         contents = b"#!/bin/sh\n# Local operator command\n"
         binary.write_bytes(contents)
         binary.chmod(0o755)
+
+    dry_run = _run_install_payload(install, dry_run=True)
+    assert dry_run.returncode == 0, dry_run.stdout + dry_run.stderr
+    assert binary.read_bytes() == contents
+    assert binary.is_symlink() == (kind == "symlink")
+    assert [line for line in dry_run.stdout.splitlines() if str(binary) in line] == [
+        f"keep {binary}: does not match the retired managed CLI"
+    ]
 
     actual = _run_install_payload(install)
     assert actual.returncode == 0, actual.stdout + actual.stderr
