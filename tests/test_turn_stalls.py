@@ -139,6 +139,7 @@ def startup_monitor(monkeypatch, isolated_provider_stall_runtime):
     monkeypatch.setattr(server, "_turn_stall_startup", None)
     monkeypatch.setattr(server, "_AGENTS_REUSE", server._RosterReuse())
     monkeypatch.setattr(server, "_INSTANCE_SCOPE", None)
+    monkeypatch.setattr(server, "_display_tmux_identity", lambda: None)
     monkeypatch.setattr(server, "tmux_state",
                         lambda: {"FixtureChild": {"created": 1, "session_id": "$1", "pane_pid": 17}})
     monkeypatch.setattr(server, "_resume_registration",
@@ -333,6 +334,7 @@ def test_samples_skip_a_capacity_mail_for_the_same_stop(monkeypatch):
 
 
 def test_samples_keep_a_new_stall_after_an_older_capacity_mail(monkeypatch):
+    monkeypatch.setattr(server, "_display_tmux_identity", lambda: None)
     monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": {"created": 1, "session_id": "s"}})
     monkeypatch.setattr(server, "build_agents", lambda *a, **k: [_row()])
     monkeypatch.setattr(server, "_resume_registration",

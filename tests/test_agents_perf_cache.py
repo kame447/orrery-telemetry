@@ -1614,6 +1614,7 @@ def test_stalled_turn_samples_skip_empty_tmux_and_match_full_roster(roster_world
 
     # Empty tmux: must return [] immediately without calling build_agents.
     real_build = server.build_agents
+    monkeypatch.setattr(server, "_display_tmux_identity", lambda: None)
     monkeypatch.setattr(server, "tmux_state", lambda: {})
     monkeypatch.setattr(server, "build_agents", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("called")))
     assert server._stalled_turn_samples() == []
