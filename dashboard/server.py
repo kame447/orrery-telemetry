@@ -11252,8 +11252,8 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
         return []
     roster_rows = rows
     if roster_rows is None:
-        # Keep the second observation fresh without changing pane capture policy.
-        with _display_observation_scope(tmux_reader=_stalled_turn_tmux_state):
+        # Use the scan's fresh session inventory for the roster as well.
+        with _display_observation_scope(tmux_reader=lambda: sessions):
             roster_rows = build_agents(defer_history=True)
     samples = []
     for row in roster_rows:
