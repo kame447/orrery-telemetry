@@ -1,11 +1,102 @@
 """CI narrows only known regular-file modifications and documentation."""
 from pathlib import Path
+import json
 import subprocess
 
 import pytest
 
 from _git_fixture import isolate_git_environment
 from scripts import ci_test_scope
+
+
+@pytest.mark.parametrize("case", [
+    "archive", "quota", "product", "wrong-path", "changelog", "two-tests",
+    "rename", "symlink", "mode", "stale-base", "wrong-tree", "wrong-checkout",
+])
+def test_macos_comparison_requires_one_allowlisted_regular_change(tmp_path, tmp_path_factory, monkeypatch, case):
+    isolate_git_environment(monkeypatch, tmp_path_factory.mktemp("macos-comparison-git"))
+    monkeypatch.chdir(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    def commit(message):
+        git("add", "-A")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "-c", "commit.gpgsign=false", "commit", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    archive = Path("packages/agentstack_mail/tests/test_archive_heal.py")
+    quota = Path("tests/test_dashboard_claude_account_quota.py")
+    other = Path("tests/test_archive_heal.py")
+    product = Path("dashboard/server.py")
+    for file in (archive, quota, other, product):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("before\n")
+    base = commit("base")
+    if case == "rename":
+        archive.rename(archive.with_name("test_archive_renamed.py"))
+    elif case == "symlink":
+        archive.unlink()
+        archive.symlink_to(quota.resolve())
+    elif case == "mode":
+        archive.chmod(0o755)
+    elif case in {"quota", "wrong-path"}:
+        (quota if case == "quota" else other).write_text("after\n")
+    else:
+        archive.write_text("after\n")
+        if case in {"product", "two-tests"}:
+            (product if case == "product" else quota).write_text("after\n")
+        if case == "changelog":
+            note = Path("changelog.d/000345-fixture.md")
+            note.parent.mkdir()
+            note.write_text("### Fixture\n")
+    head = commit("head")
+    tree = git("rev-parse", "HEAD^{tree}")
+    if case == "stale-base":
+        git("checkout", "--detach", base)
+        product.write_text("advanced\n")
+        base = commit("advanced base")
+    if case == "wrong-tree":
+        product.write_text("unexpected\n")
+        git("add", "-A")
+        tree = git("write-tree")
+    checkout = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                   "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", base, "-p", head, "-m", "merge")
+    git("checkout", "--detach", checkout)
+    assert ci_test_scope.verified_macos_merge(base, head, head if case == "wrong-checkout" else checkout) == (
+        case in {"archive", "quota"}
+    )
+
+
+@pytest.mark.parametrize("scenario", ["clear", "stale", "legacy-check", "unknown-protection", "ruleset-check", "api-error"])
+def test_macos_comparison_checks_the_current_base_and_required_shards(monkeypatch, scenario):
+    base = "a" * 40
+    required_shard = "tests / tests (python 3.12, shard 3/4)"
+    branch = {"commit": {"sha": base}, "protected": False}
+    rules = [[]]
+    if scenario == "stale":
+        branch["commit"]["sha"] = "b" * 40
+    elif scenario == "legacy-check":
+        branch.update(protected=True, protection={"required_status_checks": {"checks": [{"context": required_shard}]}})
+    elif scenario == "unknown-protection":
+        branch.update(protected=True, protection={})
+    elif scenario == "ruleset-check":
+        rules.append([{"type": "required_status_checks",
+                       "parameters": {"required_status_checks": [{"context": required_shard}]}}])
+
+    def gh(args):
+        if args[-1].endswith("/branches/master"):
+            return json.dumps(branch).encode()
+        assert args[2:4] == ["--paginate", "--slurp"]
+        if scenario == "api-error":
+            raise subprocess.CalledProcessError(1, args)
+        return json.dumps(rules).encode()
+
+    monkeypatch.setattr(ci_test_scope, "verified_macos_merge", lambda *_: True)
+    monkeypatch.setattr(subprocess, "check_output", gh)
+    assert ci_test_scope.eligible_macos_comparison(base, "b" * 40, "c" * 40) == (scenario == "clear")
 
 
 ADAPTER = b"dashboard/quotas/codex.py"

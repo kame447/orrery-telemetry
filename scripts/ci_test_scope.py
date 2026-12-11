@@ -1,5 +1,6 @@
 """Conservative test scopes for the pull request workflow."""
 
+import json
 import re
 import subprocess
 import sys
@@ -23,6 +24,11 @@ PANE_REPLAY_TESTS = (
 )
 PANE_REPLAY_FIXTURE = re.compile(rb"tests/fixtures/pane-frames/[a-z0-9-]+/(case\.json|frame\.ansi)")
 PANE_CHANGELOG_FRAGMENT = re.compile(rb"changelog\.d/[0-9]{6}-[a-z0-9][a-z0-9-]*\.md")
+MACOS_COMPARISON_PATHS = {
+    b"packages/agentstack_mail/tests/test_archive_heal.py",
+    b"tests/test_dashboard_claude_account_quota.py",
+}
+MACOS_SPLIT_CHECK = re.compile(r"tests \(python 3\.12, shard [1-4]/4\)")
 # Scope only reviewed leaf code and its dedicated tests. Shared entry points,
 # fixtures, contracts and dependencies keep the default full suite.
 CHANGED_PATHS = {
@@ -165,19 +171,79 @@ def verified_pane_merge(base: str, head: str, checkout: str) -> bool:
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head, checkout)):
         return False
 
+    try:
+        changes = exact_merge_diff(base, head, checkout)
+        return changes is not None and classify(changes)[0] == "pane" and planned_scope(base, head)[0] == "pane"
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return False
+
+
+def exact_merge_diff(base: str, head: str, checkout: str) -> bytes | None:
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", *args])
 
+    if git("rev-list", "--parents", "-n", "1", "HEAD").split() != [sha.encode("ascii") for sha in (checkout, base, head)]:
+        return None
+    if subprocess.run(["git", "merge-base", "--is-ancestor", base, head]).returncode != 0:
+        return None
+    if git("rev-parse", "HEAD^{tree}") != git("rev-parse", f"{head}^{{tree}}"):
+        return None
+    return git("diff", "--raw", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+               "-z", base, checkout, "--")
+
+
+def verified_macos_merge(base: str, head: str, checkout: str) -> bool:
+    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head, checkout)):
+        return False
     try:
-        if git("rev-list", "--parents", "-n", "1", "HEAD").decode().split() != [checkout, base, head]:
+        changes = exact_merge_diff(base, head, checkout)
+        if changes is None:
             return False
-        if subprocess.run(["git", "merge-base", "--is-ancestor", base, head]).returncode != 0:
+        records = changes.split(b"\0")
+        if (len(records) != 3 or records[-1] != b"" or not REGULAR_CHANGE.fullmatch(records[0])
+                or records[1] not in MACOS_COMPARISON_PATHS):
             return False
-        if git("rev-parse", "HEAD^{tree}") != git("rev-parse", f"{head}^{{tree}}"):
-            return False
-        changes = git("diff", "--raw", "--no-renames", "--no-ext-diff", "-z", base, checkout, "--")
-        return classify(changes)[0] == "pane" and planned_scope(base, head)[0] == "pane"
+        pr_changes = subprocess.check_output(
+            ["git", "diff", "--raw", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+             "-z", f"{base}...{head}", "--"],
+        )
+        return changes == pr_changes and classify(pr_changes)[0] == "all"
     except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return False
+
+
+def eligible_macos_comparison(base: str, head: str, checkout: str) -> bool:
+    """Confirm both the local merge tree and the current fork branch checks."""
+    if not verified_macos_merge(base, head, checkout):
+        return False
+    try:
+        branch = json.loads(subprocess.check_output(
+            ["gh", "api", "repos/kame447/orrery-telemetry/branches/master"],
+        ))
+        if branch["commit"]["sha"] != base or type(branch["protected"]) is not bool:
+            return False
+        protection = branch["protection"] if branch["protected"] else branch.get("protection", {})
+        if branch["protected"] and "required_status_checks" not in protection:
+            return False
+        legacy = protection.get("required_status_checks")
+        if legacy is None:
+            legacy = {}
+        names, checks = legacy.get("contexts", []), legacy.get("checks", [])
+        if not isinstance(names, list) or not isinstance(checks, list):
+            return False
+        contexts = [*names, *(check["context"] for check in checks)]
+        pages = json.loads(subprocess.check_output(
+            ["gh", "api", "--paginate", "--slurp",
+             "repos/kame447/orrery-telemetry/rules/branches/master?per_page=100"],
+        ))
+        if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+            return False
+        for page in pages:
+            for rule in page:
+                if rule["type"] == "required_status_checks":
+                    contexts.extend(check["context"] for check in rule["parameters"]["required_status_checks"])
+        return not any(MACOS_SPLIT_CHECK.search(context) for context in contexts)
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
@@ -207,6 +273,8 @@ def planned_scope(base: str, head: str, root: Path = Path(".")) -> tuple[str, st
 def main(args: list[str]) -> int:
     if len(args) == 4 and args[0] == "--verify-pane-merge":
         return 0 if verified_pane_merge(*args[1:]) else 1
+    if len(args) == 4 and args[0] == "--verify-macos-comparison":
+        return 0 if eligible_macos_comparison(*args[1:]) else 1
     if args == ["--pane-replay-tests"]:
         print("\n".join(PANE_REPLAY_TESTS))
         return 0

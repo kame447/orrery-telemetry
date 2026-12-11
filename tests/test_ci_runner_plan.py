@@ -274,7 +274,9 @@ def test_macos_matrix_keeps_shadow_and_compatibility_and_shards_full_scope():
     workflow = WORKFLOW.read_text()
     macos = workflow.split("  tests:\n", 1)[1].split("  test-plan:\n", 1)[0]
     matrix = next(line for line in macos.splitlines() if "include:" in line)
-    daily, full, shadow = [json.loads(value) for value in re.findall(r"'(\[.*?\])'", matrix)]
+    daily, full, shadow = re.findall(r"'(\[.*?\])'", matrix)
+    daily, shadow = json.loads(daily), json.loads(shadow)
+    full = json.loads(full.replace("{{", "{").replace("}}", "}").replace("{0}", ""))
     assert [(v["python-version"], v["shard"]) for v in full] == [("3.12", i) for i in range(1, 5)]
     assert daily == [{"python-version": v, "shard": i} for v in ("3.11", "3.14") for i in (1, 2)] + full
     assert "max-parallel: 5" in macos
@@ -380,3 +382,47 @@ def test_compatibility_two_shards_are_disjoint_and_complete():
             cwd=ROOT, text=True,
         )
         assert set(ignored.splitlines()) == full - selected
+
+
+def macos_comparison_jobs():
+    jobs = full_jobs(("3.12",))
+    for entry in jobs:
+        if entry["name"].startswith("tests (python 3.12, shard "):
+            steps = [ci_runner_plan.MACOS_COMPARISON_BASELINE_STEP]
+            if entry["name"] == "tests (python 3.12, shard 1/4)":
+                steps.append(ci_runner_plan.MACOS_FSEVENTS_STEP)
+            entry["steps"].extend({"name": step, "conclusion": "success"} for step in steps)
+    jobs.append(job(ci_runner_plan.MACOS_CONSOLIDATED_JOB, ci_runner_plan.MACOS_TEST_STEP,
+                    ci_runner_plan.MACOS_BUILD_STEP, ci_runner_plan.MACOS_FSEVENTS_STEP,
+                    ci_runner_plan.MACOS_COMPARISON_CONSOLIDATED_STEP))
+    return jobs
+
+
+def test_comparison_requires_both_macos_layouts_and_every_other_lane():
+    jobs = macos_comparison_jobs()
+    args = ("all", "false", "pull_request", False, FULL)
+    ci_runner_plan.verify(*args, jobs, macos_comparison=True)
+    with pytest.raises(ValueError, match="Unexpected compatibility jobs"):
+        ci_runner_plan.verify(*args, jobs)
+    with pytest.raises(ValueError, match="requires a full pull request run"):
+        ci_runner_plan.verify("all", "false", "workflow_dispatch", False, FULL, jobs, macos_comparison=True)
+    for index in range(len(jobs)):
+        with pytest.raises(ValueError, match="Required shard"):
+            ci_runner_plan.verify(*args, jobs[:index] + jobs[index + 1:], macos_comparison=True)
+
+
+@pytest.mark.parametrize("step", [
+    ci_runner_plan.MACOS_TEST_STEP, ci_runner_plan.MACOS_BUILD_STEP,
+    ci_runner_plan.MACOS_FSEVENTS_STEP, ci_runner_plan.MACOS_COMPARISON_CONSOLIDATED_STEP,
+])
+@pytest.mark.parametrize("result", ["absent", "skipped", "failure", "cancelled"])
+def test_comparison_requires_all_steps_of_the_latest_consolidated_job(step, result):
+    jobs = macos_comparison_jobs()
+    consolidated = jobs[-1]
+    steps = [row for row in consolidated["steps"] if row["name"] != step]
+    if result != "absent":
+        steps.append({"name": step, "conclusion": result})
+    rerun = {**consolidated, "run_attempt": 2, "steps": steps}
+    with pytest.raises(ValueError, match=step):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL,
+                              [*jobs, rerun], macos_comparison=True)

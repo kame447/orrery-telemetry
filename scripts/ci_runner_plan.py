@@ -11,6 +11,10 @@ from scripts.ci_linux_test_plan import UBUNTU_SHARDS
 FULL_PYTHONS = ("3.11", "3.12", "3.14")
 MACOS_TEST_STEP = "Run full tests"
 MACOS_BUILD_STEP = "Build and inspect agentstack-mail distribution"
+MACOS_CONSOLIDATED_JOB = "tests (python 3.12, consolidated)"
+MACOS_FSEVENTS_STEP = "Test atomic Mail signal renames with FSEvents"
+MACOS_COMPARISON_BASELINE_STEP = "Upload split macOS comparison outcomes"
+MACOS_COMPARISON_CONSOLIDATED_STEP = "Upload consolidated macOS comparison evidence"
 PORTABLE_JOB_PREFIX = "portable full cases (Ubuntu, Python "
 PORTABLE_TEST_STEP = "Run the migrated full cases"
 SPLIT_EVIDENCE_STEP = "Upload Linux split case evidence"
@@ -28,10 +32,12 @@ def portable_job_name(shard):
     return f"{PORTABLE_JOB_PREFIX}3.12, shard {shard}/{UBUNTU_SHARDS})"
 
 
-def verify(scope, shadow, event, pane_eligible, results, jobs):
+def verify(scope, shadow, event, pane_eligible, results, jobs, *, macos_comparison=False):
     if event not in {"pull_request", "push", "schedule", "workflow_dispatch"}:
         raise ValueError(f"Unknown CI event: {event!r}")
     is_pr = event == "pull_request"
+    if macos_comparison and (scope != "all" or not is_pr):
+        raise ValueError("The macOS comparison requires a full pull request run")
     if scope not in {"all", "docs", "pane", *MACOS_TESTS}:
         raise ValueError(f"Unknown test scope: {scope!r}")
     if (scope != "all" and not is_pr) or (scope == "pane" and not pane_eligible):
@@ -62,7 +68,15 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
             steps = (MACOS_TEST_STEP, SPLIT_EVIDENCE_STEP)
             if shard == 1:
                 steps += (MACOS_BUILD_STEP,)
+            if macos_comparison:
+                steps += (MACOS_COMPARISON_BASELINE_STEP,)
+                if shard == 1:
+                    steps += (MACOS_FSEVENTS_STEP,)
             expected_jobs[f"tests (python 3.12, shard {shard}/4)"] = steps
+        if macos_comparison:
+            expected_jobs[MACOS_CONSOLIDATED_JOB] = (
+                MACOS_TEST_STEP, MACOS_BUILD_STEP, MACOS_FSEVENTS_STEP, MACOS_COMPARISON_CONSOLIDATED_STEP,
+            )
         for version in versions:
             if version == "3.12":
                 continue
@@ -102,7 +116,8 @@ def main():
         pages = json.load(sys.stdin)
         jobs = [job for page in pages for job in page["jobs"]]
         verify(scope, shadow, os.environ["GITHUB_EVENT_NAME"],
-               os.environ["PANE_ELIGIBLE"] == "true", results, jobs)
+               os.environ["PANE_ELIGIBLE"] == "true", results, jobs,
+               macos_comparison=os.environ.get("MACOS_COMPARISON") == "true")
     except (ValueError, KeyError, TypeError) as error:
         print(f"Test plan failed: {error}")
         return 1

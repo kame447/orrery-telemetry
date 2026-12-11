@@ -108,12 +108,12 @@ def check_collected(shard, collect=collect_nodeids):
     return len(planned)
 
 
-def read_reports(path):
+def read_reports(path, *, outcomes=frozenset({"passed", "failed", "skipped"})):
     reports = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(reports, list) or any(
         not isinstance(record, list) or len(record) != 2
         or not isinstance(record[0], str) or not isinstance(record[1], str)
-        or record[1] not in {"passed", "failed", "skipped"}
+        or record[1] not in outcomes
         for record in reports
     ):
         raise ValueError(f"Malformed test evidence in {path.name}")
@@ -171,6 +171,7 @@ def pytest_addoption(parser):
     parser.addoption("--ci-linux-lane", choices=("macos", "ubuntu"))
     parser.addoption("--ci-linux-evidence", type=Path)
     parser.addoption("--ci-linux-timing", type=Path)
+    parser.addoption("--ci-macos-outcomes", type=Path)
     parser.addoption("--ci-macos-shard", type=int, choices=range(1, 5))
     parser.addoption("--ci-ubuntu-shard", type=int, choices=range(1, UBUNTU_SHARDS + 1))
 
@@ -204,10 +205,12 @@ def pytest_collection_modifyitems(config, items):
 
 
 class CaseEvidence:
-    def __init__(self, path, lane, timing_path=None):
+    def __init__(self, path, lane, timing_path=None, outcomes_path=None):
         self.path = path
         self.timing_path = timing_path
         self.timings = {}
+        self.outcomes_path = outcomes_path
+        self.outcomes = []
         # On macOS, only the cases in this split are relevant to the gate.
         # Timing, when requested, describes every executed case on either lane.
         self.tracked = MACOS_CASES | ubuntu_cases() if lane == "macos" else None
@@ -230,9 +233,19 @@ class CaseEvidence:
             phases[report.when] = phases.get(report.when, 0.0) + report.duration
         if records_outcome and (self.tracked is None or case in self.tracked):
             self.reports.append((case, report.outcome))
+        if records_outcome and self.outcomes_path is not None:
+            outcome = report.outcome
+            if hasattr(report, "wasxfail"):
+                if report.skipped:
+                    outcome = "xfailed"
+                elif report.passed:
+                    outcome = "xpassed"
+            self.outcomes.append((case, outcome))
 
     def pytest_sessionfinish(self):
         self.path.write_text(json.dumps(sorted(self.reports)) + "\n", encoding="utf-8")
+        if self.outcomes_path is not None:
+            self.outcomes_path.write_text(json.dumps(sorted(self.outcomes)) + "\n", encoding="utf-8")
         if self.timing_path is not None:
             records = [
                 [case, worker, {phase: round(seconds * 1000) for phase, seconds in sorted(phases.items())}]
@@ -254,11 +267,17 @@ def pytest_configure(config):
         import pytest
         raise pytest.UsageError("--ci-ubuntu-shard requires the ubuntu lane")
     timing_path = config.getoption("--ci-linux-timing")
+    outcomes_path = config.getoption("--ci-macos-outcomes")
     if timing_path is not None and timing_path.resolve() == path.resolve():
         import pytest
         raise pytest.UsageError("Linux timing and case evidence must use different files")
+    if outcomes_path is not None and (lane != "macos" or outcomes_path.resolve() in {
+        value.resolve() for value in (path, timing_path) if value is not None
+    }):
+        import pytest
+        raise pytest.UsageError("macOS outcomes require a separate path in the macOS lane")
     if not hasattr(config, "workerinput"):
-        config.pluginmanager.register(CaseEvidence(path, lane, timing_path))
+        config.pluginmanager.register(CaseEvidence(path, lane, timing_path, outcomes_path))
 
 
 def main(args):

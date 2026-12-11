@@ -36,14 +36,22 @@ env:
         github.event.pull_request.head.repo.full_name == github.repository &&
         (github.event.pull_request.base.ref == 'sync/full-upstream-align-20261129' ||
          (github.event.pull_request.base.ref == 'master' && vars.ORRERY_CI_PANE_SELECTED == 'on')) }}
+  MACOS_COMPARISON_ELIGIBLE: >-
+    ${{ github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.base.ref == 'master' }}
+  MACOS_COMPARISON_SHA: ${{ vars.ORRERY_CI_MACOS_COMPARISON_SHA }}
 
 jobs:
   docs:
     name: documentation scope and consistency
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
       shadow: ${{ steps.scope.outputs.shadow }}
+      macos_comparison: ${{ steps.macos.outputs.comparison }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
@@ -76,6 +84,26 @@ jobs:
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
           echo "shadow=$shadow" >> "$GITHUB_OUTPUT"
           echo "Test scope: $scope (shadow: $shadow)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Plan the macOS shard comparison
+        id: macos
+        shell: bash
+        env:
+          TEST_SCOPE: ${{ steps.scope.outputs.scope }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          comparison=false
+          if [[ "$TEST_SCOPE" == all && "$MACOS_COMPARISON_ELIGIBLE" == true &&
+                "$MACOS_COMPARISON_SHA" == "$GITHUB_SHA" ]]; then
+            if python3 scripts/ci_test_scope.py --verify-macos-comparison "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"; then
+              comparison=true
+            else
+              echo "The merge or branch checks are ineligible for the macOS comparison." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "comparison=$comparison" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'
         with:
@@ -322,8 +350,8 @@ jobs:
         # PR と master push は 3.12 のみ。全件は4シャード、shadowは比較用に単一job。
         # 3.11・3.14 は日次と手動の全件検証で必ず回す。各2分割し、
         # 3.12 の Ubuntu 移管とは独立に macOS の全件を保持する。
-        include: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[{"python-version":"3.11","shard":1},{"python-version":"3.11","shard":2},{"python-version":"3.14","shard":1},{"python-version":"3.14","shard":2},{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4}]' || (needs.docs.outputs.scope == 'all' && '[{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4}]' || '[{"python-version":"3.12","shard":0}]')) }}
-    name: tests (python ${{ matrix.python-version }}${{ matrix.shard != 0 && format(', shard {0}/{1}', matrix.shard, matrix.python-version == '3.12' && 4 || 2) || '' }})
+        include: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[{"python-version":"3.11","shard":1},{"python-version":"3.11","shard":2},{"python-version":"3.14","shard":1},{"python-version":"3.14","shard":2},{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4}]' || (needs.docs.outputs.scope == 'all' && format('[{{"python-version":"3.12","shard":1}},{{"python-version":"3.12","shard":2}},{{"python-version":"3.12","shard":3}},{{"python-version":"3.12","shard":4}}{0}]', needs.docs.outputs.macos_comparison == 'true' && ',{"python-version":"3.12","shard":-1,"consolidated":true}' || '') || '[{"python-version":"3.12","shard":0}]')) }}
+    name: tests (python ${{ matrix.python-version }}${{ matrix.consolidated && ', consolidated' || matrix.shard != 0 && format(', shard {0}/{1}', matrix.shard, matrix.python-version == '3.12' && 4 || 2) || '' }})
     steps:
       - uses: actions/checkout@v4
         with:
@@ -391,6 +419,8 @@ jobs:
           TEST_SCOPE: ${{ needs.docs.outputs.scope }}
           PYTHON_VERSION: ${{ matrix.python-version }}
           MACOS_SHARD: ${{ matrix.shard }}
+          MACOS_COMPARISON: ${{ needs.docs.outputs.macos_comparison }}
+          MACOS_CONSOLIDATED: ${{ matrix.consolidated == true }}
         run: |
           set -euo pipefail
           # tests/windows/ is the community Windows lane; its conftest already skips collection off win32,
@@ -399,38 +429,70 @@ jobs:
           files=$(python -m scripts.ci_test_scope --pane-replay-tests)
           replay_args=()
           while IFS= read -r file; do replay_args+=("--ignore=$file"); done <<< "$files"
-          set --
-          if [[ "$TEST_SCOPE" == all ]]; then
-            case "$PYTHON_VERSION:${MACOS_SHARD:-0}" in
-              3.12:[1-4]) shard_total=4 ;;
-              3.11:[12]|3.14:[12]) shard_total=2 ;;
-              *) echo "Invalid macOS compatibility shard" >&2; exit 1 ;;
-            esac
-            ignored=$(python3 -m scripts.ci_shard_files --ignore "$MACOS_SHARD" "$shard_total")
-            while IFS= read -r file; do
-              [[ -z "$file" ]] || replay_args+=("--ignore=$file")
-            done <<< "$ignored"
-          elif [[ "$PYTHON_VERSION:${MACOS_SHARD:-0}" != 3.12:0 ]]; then
-            echo "Invalid macOS shadow shard" >&2; exit 1
+          comparison_dir="$RUNNER_TEMP/macos-comparison"
+          run_full_shard() {
+            local MACOS_SHARD="$1" shard_total ignored file junit="$RUNNER_TEMP/ci-full.xml"
+            local ledger="$RUNNER_TEMP/macos-$MACOS_SHARD.json"
+            local timing="$RUNNER_TEMP/macos-timing-$MACOS_SHARD.json"
+            local args=(-q -n auto --dist loadfile) excludes=("${replay_args[@]}")
+            if [[ "$TEST_SCOPE" == all ]]; then
+              case "$PYTHON_VERSION:${MACOS_SHARD:-0}" in
+                3.12:[1-4]) shard_total=4 ;;
+                3.11:[12]|3.14:[12]) shard_total=2 ;;
+                *) echo "Invalid macOS compatibility shard" >&2; return 1 ;;
+              esac
+              ignored=$(python3 -m scripts.ci_shard_files --ignore "$MACOS_SHARD" "$shard_total")
+              while IFS= read -r file; do
+                [[ -z "$file" ]] || excludes+=("--ignore=$file")
+              done <<< "$ignored"
+            elif [[ "$PYTHON_VERSION:${MACOS_SHARD:-0}" != 3.12:0 ]]; then
+              echo "Invalid macOS shadow shard" >&2
+              return 1
+            fi
+            if [[ "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 ]]; then
+              if [[ "${MACOS_COMPARISON:-false}" == true ]]; then
+                local lane="$comparison_dir/baseline"
+                if [[ "${MACOS_CONSOLIDATED:-false}" == true ]]; then
+                  lane="$comparison_dir/consolidated"
+                  ledger="$lane/ledger/macos-$MACOS_SHARD.json"
+                  timing="$lane/timing/macos-timing-$MACOS_SHARD.json"
+                  junit="$lane/ci-full-$MACOS_SHARD.xml"
+                fi
+                mkdir -p "$lane" "$(dirname "$ledger")" "$(dirname "$timing")"
+                args+=(--ci-macos-outcomes="$lane/outcomes-$MACOS_SHARD.json"
+                       --basetemp="$RUNNER_TEMP/orrery-pytest-$MACOS_SHARD"
+                       -o "cache_dir=$RUNNER_TEMP/orrery-pytest-cache-$MACOS_SHARD")
+              fi
+              args+=(-p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-macos-shard="$MACOS_SHARD"
+                     --ci-linux-evidence="$ledger" --ci-linux-timing="$timing")
+            fi
+            # Keep file-scoped fixtures on the same xdist worker in both layouts.
+            PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest "${args[@]}" \
+              --junitxml="$junit" -o junit_family=xunit1 \
+              tests/ --ignore=tests/windows "${excludes[@]}" integrations/ packages/agentstack_mail/tests/
+          }
+          if [[ "${MACOS_CONSOLIDATED:-false}" == true ]]; then
+            [[ "$MACOS_COMPARISON" == true && "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 && "$MACOS_SHARD" == -1 ]]
+            mkdir -p "$comparison_dir/consolidated"
+            failed=0
+            for shard in 1 2 3 4; do
+              set +e
+              (set -e; run_full_shard "$shard")
+              status=$?
+              set -e
+              echo "$status" > "$comparison_dir/consolidated/status-$shard.txt"
+              if (( status != 0 )); then failed=1; fi
+            done
+            exit "$failed"
           fi
-          if [[ "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 ]]; then
-            set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-macos-shard="$MACOS_SHARD" \
-              --ci-linux-evidence="$RUNNER_TEMP/macos-$MACOS_SHARD.json" \
-              --ci-linux-timing="$RUNNER_TEMP/macos-timing-$MACOS_SHARD.json"
-          fi
-          # -n auto: the suite is a long tail of process-spawning rehearsals (12 min serial on
-          # this runner); --dist loadfile keeps one file's tests on one worker, since files
-          # share fixtures and fake homes.
-          PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile "$@" \
-            --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
-            tests/ --ignore=tests/windows "${replay_args[@]}" integrations/ packages/agentstack_mail/tests/
+          run_full_shard "$MACOS_SHARD"
       - name: Compare selected and full pytest reports
         if: ${{ !cancelled() && needs.docs.outputs.scope != 'docs' && needs.docs.outputs.shadow == 'true' }}
         run: |
           set -o pipefail
           python3 scripts/ci_shadow_report.py "$RUNNER_TEMP/ci-selected.xml" "$RUNNER_TEMP/ci-full.xml" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build and inspect agentstack-mail distribution
-        if: ${{ !cancelled() && (matrix.shard == 0 || matrix.shard == 1) && steps.full.outcome == 'success' }}
+        if: ${{ !cancelled() && (matrix.shard == 0 || matrix.shard == 1 || matrix.consolidated) && steps.full.outcome == 'success' }}
         run: |
           set -euo pipefail
           python3 -m build packages/agentstack_mail --outdir /tmp/agentstack-mail-dist
@@ -439,7 +501,7 @@ jobs:
           python3 -m pip install --force-reinstall --no-deps /tmp/agentstack-mail-dist/agentstack_mail-0.0.0-py3-none-any.whl
           python3 packages/agentstack_mail/tests/verify_installed_contract.py
       - name: Install fswatch for FSEvents
-        if: ${{ matrix.python-version == '3.12' && matrix.shard == 1 && needs.docs.outputs.scope != 'quota' }}
+        if: ${{ matrix.python-version == '3.12' && (matrix.shard == 1 || matrix.consolidated) && needs.docs.outputs.scope != 'quota' }}
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -448,12 +510,12 @@ jobs:
           fi
           fswatch --version
       - name: Test atomic Mail signal renames with FSEvents
-        if: ${{ matrix.python-version == '3.12' && matrix.shard == 1 && needs.docs.outputs.scope != 'quota' }}
+        if: ${{ matrix.python-version == '3.12' && (matrix.shard == 1 || matrix.consolidated) && needs.docs.outputs.scope != 'quota' }}
         run: |
           env -u TMUX -u TMUX_PANE PYTHONPATH=. python3 -m pytest -q -n 1 \
             tests/test_mail_watcher_recovery_scan.py::test_real_event_backend_watches_atomic_renames_after_delivery
       - name: Upload Linux split case evidence
-        if: ${{ needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
+        if: ${{ needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' && !matrix.consolidated }}
         uses: actions/upload-artifact@v4
         with:
           name: linux-split-evidence-macos-${{ matrix.shard }}
@@ -461,12 +523,33 @@ jobs:
           if-no-files-found: error
           overwrite: true
       - name: Upload advisory macOS phase timings
-        if: ${{ !cancelled() && steps.full.outcome == 'success' && needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
+        if: ${{ !cancelled() && steps.full.outcome == 'success' && needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' && !matrix.consolidated }}
         uses: actions/upload-artifact@v4
         with:
           name: macos-full-timing-${{ matrix.shard }}
           path: ${{ runner.temp }}/macos-timing-${{ matrix.shard }}.json
           if-no-files-found: warn
+          overwrite: true
+
+      - name: Upload split macOS comparison outcomes
+        if: ${{ !cancelled() && needs.docs.outputs.macos_comparison == 'true' && !matrix.consolidated }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-comparison-baseline-${{ matrix.shard }}
+          path: ${{ runner.temp }}/macos-comparison/baseline/outcomes-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload consolidated macOS comparison evidence
+        if: ${{ !cancelled() && matrix.consolidated }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-comparison-consolidated
+          path: |
+            ${{ runner.temp }}/macos-comparison/consolidated/outcomes-*.json
+            ${{ runner.temp }}/macos-comparison/consolidated/status-*.txt
+            ${{ runner.temp }}/macos-comparison/consolidated/ledger/
+            ${{ runner.temp }}/macos-comparison/consolidated/timing/
+          if-no-files-found: error
           overwrite: true
 
   test-plan:
@@ -488,6 +571,7 @@ jobs:
       WATCHER: ${{ needs.watcher-linux.result }}
       BROWSER: ${{ needs.mobile-reader-browser.result }}
       PORTABLE: ${{ needs.portable-full-linux.result }}
+      MACOS_COMPARISON: ${{ needs.docs.outputs.macos_comparison }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -498,6 +582,17 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/ci_test_scope.py --verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"
+      - name: Recheck eligibility for the exact macOS comparison merge
+        if: env.MACOS_COMPARISON == 'true'
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SCOPE" == all && "$MACOS_COMPARISON_ELIGIBLE" == true && "$MACOS_COMPARISON_SHA" == "$GITHUB_SHA" ]]
+          python3 scripts/ci_test_scope.py --verify-macos-comparison "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"
       - name: Verify the selected jobs ran and passed
         shell: bash
         env:
@@ -519,3 +614,23 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m scripts.ci_linux_test_plan verify-sharded "$RUNNER_TEMP/linux-split-evidence" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Download the split macOS comparison outcomes
+        if: env.MACOS_COMPARISON == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macos-comparison-baseline-*
+          path: ${{ runner.temp }}/macos-comparison-baseline
+          merge-multiple: true
+      - name: Download the consolidated macOS comparison evidence
+        if: env.MACOS_COMPARISON == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-comparison-consolidated
+          path: ${{ runner.temp }}/macos-comparison-consolidated
+      - name: Verify every case and OS assignment agrees across macOS layouts
+        if: env.MACOS_COMPARISON == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m scripts.ci_macos_comparison "$RUNNER_TEMP/macos-comparison-baseline" \
+            "$RUNNER_TEMP/macos-comparison-consolidated" "$RUNNER_TEMP/linux-split-evidence" | tee -a "$GITHUB_STEP_SUMMARY"
