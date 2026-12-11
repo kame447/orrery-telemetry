@@ -133,8 +133,10 @@ Caveats learned by measurement:
 ### Before updating a fork PR
 
 - If Linux CI has a known failure, use the previous job log to identify the
-  failed test case. Run that case locally on the revision you plan to push.
-  Use an isolated Linux environment for Linux-specific cases.
+  failed test case. Run that case locally on the revision you plan to push
+  only for your own trusted changes in the fork. Use an isolated Linux
+  environment for Linux-specific cases. For external PRs or when an equivalent
+  local environment is unavailable, use the usual isolated CI.
 - Finish any follow-up edits already planned for the PR, then push them
   together once. The published revision goes through the usual required checks.
 
