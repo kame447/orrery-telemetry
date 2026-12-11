@@ -1,4 +1,4 @@
-"""Run the required mobile browser cases and verify their JUnit results."""
+"""Run the required mobile and desktop browser cases and verify their JUnit results."""
 
 from collections import Counter
 from pathlib import Path
@@ -16,6 +16,9 @@ NODE_IDS = (
     "tests/test_mobile_session_controls.py::test_phone_stages_permissions_and_confirms_once[True-phone0]",
     "tests/mobile_reader_browser.py::test_phone_approval_ready_renders_and_sends_choice",
     "tests/test_mobile_steer_browser.py::test_mobile_queue_unknown_leaves_no_commit_to_retry[phone0]",
+    "tests/test_dashboard_help_map.py::test_network_controls_are_annotated_without_crossing",
+    "tests/test_dashboard_mail_markdown.py::test_network_edge_mail_renders_document_on_expand",
+    "tests/test_live_effort_harnesses.py::test_desktop_card_explains_unselectable_effort",
 )
 
 
@@ -29,7 +32,7 @@ def verify_report(report: Path) -> None:
     recorded = Counter((case.get("classname", ""), case.get("name", "")) for case in cases)
     if recorded != expected:
         raise ValueError(
-            f"Mobile browser test IDs differ: missing {list((expected - recorded).elements())!r}, "
+            f"Required browser test IDs differ: missing {list((expected - recorded).elements())!r}, "
             f"unexpected {list((recorded - expected).elements())!r}"
         )
     for case in cases:
@@ -48,5 +51,5 @@ if __name__ == "__main__":
     try:
         verify_report(report)
     except (OSError, ValueError, ElementTree.ParseError) as error:
-        raise SystemExit(f"Mobile browser report rejected: {error}") from error
-    print(f"Verified {len(NODE_IDS)} successful mobile browser cases")
+        raise SystemExit(f"Required browser report rejected: {error}") from error
+    print(f"Verified {len(NODE_IDS)} successful browser cases")
