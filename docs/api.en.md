@@ -117,7 +117,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":84}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":85}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -944,6 +944,10 @@ Request:
 ```
 
 Expected `mode` values are `tmux`, `retire`, and `both`. The response is `{ok, session, mode, actions}`. The server rechecks category and session existence before tmux kill / soft retirement.
+
+## Polling when Peer Mail is unconfigured (API 85)
+
+`GET /api/peer-snapshot` adds `poll_after_ms: 60000` to its empty response when it confirms that the default configuration directory has no `peer-mail.json`. It omits the hint for explicitly configured paths, disabled or invalid configuration, and unverified file state. Clients can wait 60 seconds before polling again when the hint is present and use their ordinary interval otherwise. The meaning of `configured: false` is unchanged.
 
 ## Peer Mail parent references and roles (API 73)
 

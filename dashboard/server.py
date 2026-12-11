@@ -61,7 +61,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from urllib.parse import urlparse, parse_qs, urlencode
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 84
+API_GENERATION = 85
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -17243,13 +17243,32 @@ def _pem_sha256_stdlib(cert_path: Path) -> str:
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
 
 
+def _default_peer_snapshot_config_path() -> Path | None:
+    db_path = DB_PATH or _resolve_mail_db()
+    return (Path(db_path).parent / "peer-mail.json") if db_path else None
+
+
+def _peer_snapshot_config_absent() -> bool:
+    if (os.environ.get("AGENTSTACK_MAIL_PEER_CONFIG") or "").strip():
+        return False
+    path = _default_peer_snapshot_config_path()
+    if path is None:
+        return False
+    try:
+        path.lstat()  # A dangling symlink is still an existing configuration entry.
+    except FileNotFoundError:
+        try:
+            return path.parent.is_dir()
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return False
+
+
 def _load_peer_snapshot_config() -> dict | None:
     env_cfg = (os.environ.get("AGENTSTACK_MAIL_PEER_CONFIG") or "").strip()
-    if env_cfg:
-        cfg_path: Path | None = Path(env_cfg).expanduser()
-    else:
-        db_path = DB_PATH or _resolve_mail_db()
-        cfg_path = (Path(db_path).parent / "peer-mail.json") if db_path else None
+    cfg_path = Path(env_cfg).expanduser() if env_cfg else _default_peer_snapshot_config_path()
     if cfg_path is None or not cfg_path.is_file():
         return None
     try:
@@ -17974,7 +17993,10 @@ def _resolve_local_peer_style_state(cfg: dict) -> tuple[dict, dict]:
 def _peer_snapshot_payload() -> dict:
     cfg = _load_peer_snapshot_config()
     if cfg is None:
-        return {"configured": False, "version": 1, "synthetic": False, "machines": [], "agents": [], "messages": []}
+        payload = {"configured": False, "version": 1, "synthetic": False, "machines": [], "agents": [], "messages": []}
+        if _peer_snapshot_config_absent():
+            payload["poll_after_ms"] = 60000
+        return payload
 
     now = int(time.time())
     self_label = cfg["self_label"]

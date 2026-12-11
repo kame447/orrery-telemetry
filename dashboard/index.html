@@ -32746,12 +32746,28 @@ function setHistoryRange(range){
   render();      // re-slice what we already hold
   tick();        // then widen or narrow the fetch
 }
+const PEER_UNCONFIGURED_POLL_MS=60000;
+let peerPollSeq=0, peerPollUntil=0, unconfiguredPeerSnapshot=null;
+async function fetchDashboardPeerSnapshot(){
+  const now=performance.now();
+  if(now<peerPollUntil)return unconfiguredPeerSnapshot;
+  const seq=++peerPollSeq;
+  const snapshot=await fetch('/api/peer-snapshot',{cache:'no-store'})
+    .then(response=>response.ok?response.json():null).catch(()=>null);
+  if(seq===peerPollSeq){
+    const absent=snapshot?.configured===false && snapshot.synthetic===false
+      && snapshot.poll_after_ms===PEER_UNCONFIGURED_POLL_MS;
+    unconfiguredPeerSnapshot=absent?snapshot:null;
+    peerPollUntil=absent?now+PEER_UNCONFIGURED_POLL_MS:0;
+  }
+  return snapshot;
+}
 async function tick(){
   const seq=++tickSeq;
   try{
     const [r,peerSnap]=await Promise.all([
       fetch('/api/agents?days='+HISTORY_DAYS[historyRange]),
-      fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
+      fetchDashboardPeerSnapshot()
     ]);
     // 503 busy: the server is still computing; keep this view and poll again.
     if(r.status===503||!r.ok)return;
@@ -32868,7 +32884,7 @@ async function netTick(){
     const qs=gWin==="all"?"all=1":"days="+gWin;
     const [r,peerSnap]=await Promise.all([
       fetch('/api/graph?'+qs),
-      fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
+      fetchDashboardPeerSnapshot()
     ]);
     if(netSuspended)return;
     if(r.status===503){

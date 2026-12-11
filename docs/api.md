@@ -118,7 +118,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":84}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":85}
 ```
 
 version の解決順は [インストール](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md#version)を参照してください。
@@ -957,6 +957,10 @@ request:
 ```
 
 `mode` は `tmux`、`retire`、`both` を想定します。response は `{ok, session, mode, actions}` です。server が category と session 実在を再確認してから tmux kill / soft retire を行います。
+
+## Peer Mail 未設定時のポーリング（API 85）
+
+`GET /api/peer-snapshot` は、既定の設定ディレクトリに `peer-mail.json` がないと確認できた場合に、空の応答へ `poll_after_ms: 60000` を追加します。明示指定した設定、無効・破損した設定、設定ファイルの状態を確認できない場合は、ヒントを省きます。クライアントはヒントがあれば60秒後に再取得し、それ以外は通常の間隔で確認できます。`configured: false` の意味は従来どおりです。
 
 ## Peer Mail の親子関係と role（API 73）
 

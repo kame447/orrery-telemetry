@@ -108,7 +108,9 @@ def test_desktop_and_mobile_wire_peer_snapshot_with_valid_js(tmp_path: Path) -> 
         pytest.skip("node is unavailable")
     html = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
     m = re.search(r"async function netTick\(\)\{.*?\n\}", html, re.S)
-    assert m is not None and "/api/peer-snapshot" in m.group(0) and "mergePeerSnapshot(" in m.group(0)
+    assert m is not None and "fetchDashboardPeerSnapshot()" in m.group(0) and "mergePeerSnapshot(" in m.group(0)
+    deck = re.search(r"async function tick\(\)\{.*?\n\}", html, re.S)
+    assert deck is not None and "fetchDashboardPeerSnapshot()" in deck.group(0)
     assert "machineColor" in m.group(0) and "machineEmoji" in m.group(0) and "machineGlyphId" in m.group(0)
     graph_css = (ROOT / "dashboard/network_graph.css").read_text(encoding="utf-8")
     assert 'href="network_graph.css"' in html and "tone-peer-d" in graph_css and "remote-node" in graph_css
@@ -122,6 +124,56 @@ def test_desktop_and_mobile_wire_peer_snapshot_with_valid_js(tmp_path: Path) -> 
     for idx, src in enumerate(b for a, b in re.findall(r"<script([^>]*)>(.*?)</script>", html, re.S) if "src=" not in a and "application/json" not in a and b.strip()):
         p = tmp_path / f"inline_{idx}.js"; p.write_text(src, encoding="utf-8")
         subprocess.run([node, "--check", str(p)], check=True, capture_output=True, text=True, timeout=15)
+
+
+def test_dashboard_peer_poll_slows_only_for_confirmed_absence_and_recovers() -> None:
+    html = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
+    poll = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("async function tick(){")]
+    got = _node(poll + """
+const assert = require('node:assert/strict');
+let now = 0, replies = [], requests = [];
+const performance = {now:()=>now};
+const absent = {configured:false, synthetic:false, poll_after_ms:60000};
+const configured = {configured:true, synthetic:false, poll_after_ms:60000};
+const unknown = {configured:false, synthetic:false};
+const synthetic = {...absent, synthetic:true};
+const unsupported = {...absent, poll_after_ms:120000};
+const fetch = async (path, options) => {
+  assert.equal(path, '/api/peer-snapshot');
+  assert.equal(options.cache, 'no-store');
+  requests.push(now);
+  const next = await replies.shift();
+  if(next instanceof Error)throw next;
+  return {ok:next!==503,json:async()=>next};
+};
+(async()=>{
+  replies = [absent, configured, unknown, synthetic, unsupported, 503, Error('offline'), configured];
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
+  now=5000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
+  now=59999;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
+  now=60000;
+  for(const expected of [configured, unknown, synthetic, unsupported, null, null, configured]){
+    assert.deepEqual(await fetchDashboardPeerSnapshot(), expected);
+    now+=5000;
+  }
+  assert.deepEqual(requests, [0,60000,65000,70000,75000,80000,85000,90000]);
+
+  let finishOld;
+  const oldReply = new Promise(resolve=>{finishOld=resolve;});
+  replies = [oldReply,configured,configured];
+  const old = fetchDashboardPeerSnapshot();
+  now+=5000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), configured);
+  finishOld(absent);
+  await old;
+  now+=5000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), configured);
+  console.log(JSON.stringify(requests));
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+    assert got[-3:] == [95000, 100000, 105000]
 
 
 def test_merge_peer_snapshot_propagates_style_and_renders_emoji_vs_shapes() -> None:

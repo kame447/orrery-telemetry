@@ -174,6 +174,42 @@ def test_peer_edge_limit_breaks_recipient_ties_by_agent_id(tmp_path: Path, analy
         assert [(edge["id"], edge["to_name"]) for edge in edges] == expected
 
 
+@pytest.mark.parametrize("case", [
+    "absent", "missing_directory", "explicit_path", "disabled", "invalid_json",
+    "missing_tls", "dangling_symlink", "unreadable_path",
+])
+def test_peer_poll_hint_requires_confirmed_default_config_absence(tmp_path, monkeypatch, case):
+    directory = tmp_path / "mail"
+    config = directory / "peer-mail.json"
+    monkeypatch.delenv("AGENTSTACK_MAIL_PEER_CONFIG", raising=False)
+    monkeypatch.setattr(server, "DB_PATH", str(directory / "storage.sqlite3"))
+    if case != "missing_directory":
+        directory.mkdir()
+    if case == "explicit_path":
+        monkeypatch.setenv("AGENTSTACK_MAIL_PEER_CONFIG", str(config))
+    elif case == "disabled":
+        config.write_text('{"enabled":false}')
+    elif case == "invalid_json":
+        config.write_text('{broken json')
+    elif case == "missing_tls":
+        config.write_text('{"enabled":true,"self_label":"node","tls_cert_path":"missing.crt","tls_key_path":"missing.key"}')
+    elif case == "dangling_symlink":
+        config.symlink_to(directory / "missing.json")
+    elif case == "unreadable_path":
+        lstat = Path.lstat
+
+        def blocked(path):
+            if path == config:
+                raise PermissionError("fixture")
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", blocked)
+    expected = {"configured": False, "version": 1, "synthetic": False, "machines": [], "agents": [], "messages": []}
+    if case == "absent":
+        expected["poll_after_ms"] = 60000
+    assert server._peer_snapshot_payload() == expected
+
+
 def test_dashboard_peer_snapshot_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     local_db = tmp_path / "local.sqlite3"
     _seed_db(local_db, [
@@ -194,7 +230,10 @@ def test_dashboard_peer_snapshot_endpoint(tmp_path: Path, monkeypatch: pytest.Mo
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     opener, url = urllib.request.build_opener(urllib.request.ProxyHandler({})), f"http://127.0.0.1:{httpd.server_port}/api/peer-snapshot"
     try:
-        assert json.loads(opener.open(url, timeout=5.0).read()) == {"configured": False, "version": 1, "synthetic": False, "machines": [], "agents": [], "messages": []}
+        assert json.loads(opener.open(url, timeout=5.0).read()) == {
+            "configured": False, "version": 1, "synthetic": False, "machines": [],
+            "agents": [], "messages": [], "poll_after_ms": 60000,
+        }
         cl, cr, co = (generate_self_signed_ip_cert(tmp_path / f"{n}.crt", tmp_path / f"{n}.key", bind_ip="127.0.0.1") for n in ("loc", "rem", "off"))
         remote_srv = PeerMailHttpsServer(
             bind_ip="127.0.0.1", port=0, cert_path=cr["cert_path"], key_path=cr["key_path"],
