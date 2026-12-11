@@ -1180,6 +1180,7 @@ REQUIRED_RUNTIME_MODULES = {
     "namespace_contract.py",
     "namespace_plan.py",
     "namespace_replies.py",
+    "node_history.py",
     "reservation_paths.py",
     "single_scope.py",
     "reservation_clients.py",
