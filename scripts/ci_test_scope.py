@@ -114,6 +114,7 @@ INPUT_DOCUMENT = re.compile(
     rb"(?:"
     rb"(?:[^/]+/)*(?:AGENTS|CLAUDE|SKILL)\.md|bin/lib/harness_instructions\.md|"
     rb"(?:[^/]+/)*tests/fixtures/[^\0]+\.md|"
+    rb"examples/native-harnesses/README(?:\.en)?\.md|"
     rb"integrations/codex_app/README\.md|packages/agentstack_mail/(?:README|NOTICE)\.md|"
     rb"docs/(?:api|agentstack-mail|global-delivery-client|fresh-global-update)(?:\.en)?\.md"
     rb")"

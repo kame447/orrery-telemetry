@@ -23,7 +23,6 @@ ADDED_FRAGMENT = record(PANE_FRAGMENT, b"A", b"000000")
 @pytest.mark.parametrize(("diff", "scope"), [
     (record(b"README.md"), "docs"),
     (record(b"docs/guide.md"), "docs"),
-    (record(b"examples/native-harnesses/README.en.md"), "docs"),
     (record(b"docs/images/guide.png", b"A", b"000000"), "docs"),
     (record(b"docs/guide.md", b"D", new=b"000000"), "docs"),
     (record(b"docs/guide.md", b"T", new=b"120000"), "all"),
@@ -87,6 +86,15 @@ def test_mail_contract_document_always_runs_full_suite():
     document = record(b"docs/agentstack-mail.en.md")
     mail = record(b"packages/agentstack_mail/src/agentstack_mail/archive_cli.py")
     assert [ci_test_scope.classify(diff)[0] for diff in (document, mail + document)] == ["all", "all"]
+
+
+@pytest.mark.parametrize("document", [
+    b"examples/native-harnesses/README.md",
+    b"examples/native-harnesses/README.en.md",
+])
+def test_required_install_example_readmes_run_the_full_suite(document):
+    diffs = (record(document), record(document, b"A", b"000000"), record(document, b"D", new=b"000000"))
+    assert [ci_test_scope.classify(diff)[0] for diff in diffs] == ["all", "all", "all"]
 
 
 def test_failed_diff_uses_full_scope(monkeypatch):
@@ -169,7 +177,8 @@ def test_real_git_change_records_preserve_full_fallback(tmp_path, tmp_path_facto
     *(("pane", case) for case in ("exact", "fragment", "mixed", "stale-base", "wrong-tree",
                                  "wrong-checkout", "not-merge", "missing-test", "invalid-id")),
     *(("docs", case) for case in ("exact", "mixed", "stale-base", "wrong-tree",
-                                 "wrong-checkout", "not-merge", "invalid-id")),
+                                 "wrong-checkout", "not-merge", "invalid-id",
+                                 "native-readme", "native-readme-en")),
 ])
 def test_verified_merge_checks_the_actual_tree(tmp_path, tmp_path_factory, monkeypatch, scope, case):
     isolate_git_environment(monkeypatch, tmp_path_factory.mktemp("git-home"))
@@ -190,7 +199,11 @@ def test_verified_merge_checks_the_actual_tree(tmp_path, tmp_path_factory, monke
         path.write_text(content)
 
     git("init", "-q")
-    fixture = PANE_FIXTURE.decode() if scope == "pane" else "docs/guide.md"
+    docs_fixture = {
+        "native-readme": "examples/native-harnesses/README.md",
+        "native-readme-en": "examples/native-harnesses/README.en.md",
+    }.get(case, "docs/guide.md")
+    fixture = PANE_FIXTURE.decode() if scope == "pane" else docs_fixture
     write(fixture, "before")
     for path in ci_test_scope.PANE_REPLAY_TESTS:
         write(path, "# test\n")
