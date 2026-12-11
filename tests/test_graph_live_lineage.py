@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import pathlib
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 
 import pytest
 
@@ -162,6 +165,68 @@ def test_live_parents_parses_tmux_environment(tmp_path, monkeypatch, stdout, exp
     )
 
     assert graph_data._live_parents(PROJECT) == expected
+
+
+@pytest.mark.parametrize("fault", ["none", "unset-first", "lost-target", "broken-marker"])
+def test_live_parents_batches_generation_misses_without_mixing_targets(monkeypatch, fault):
+    tmux = shutil.which("tmux")
+    if tmux is None:
+        pytest.skip("real tmux required")
+    base = "/private/tmp" if pathlib.Path("/private/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="parent-batch-", dir=base) as directory:
+        command = [tmux, "-S", directory + "/s", "-f", "/dev/null"]
+        real_run = subprocess.run
+        calls = []
+
+        def tmux_call(*args):
+            return real_run([*command, *args], capture_output=True, text=True,
+                            check=True, timeout=5)
+
+        def new_session(name, parent, scope=PROJECT):
+            env = ["-e", f"AGENTSTACK_PROJECT_KEY={scope}"]
+            if parent is not None:
+                env += ["-e", f"PARENT_AGENT={parent}"]
+            tmux_call("new-session", "-d", "-s", name, *env, "exec sleep 60")
+
+        def observe(argv, **kwargs):
+            assert argv[0] == tmux
+            action = argv[1]
+            calls.append(argv[1:])
+            if action == "if-shell" and fault == "lost-target":
+                tmux_call("kill-session", "-t", "$1")
+            result = real_run([*command, *argv[1:]], **kwargs)
+            if action == "if-shell" and fault == "broken-marker":
+                result.stdout = result.stdout.replace(argv[-1] + "\n", "", 1)
+            return result
+
+        try:
+            new_session("AFirst", None if fault == "unset-first" else "FirstParent")
+            new_session("BMiddle", "MiddleParent")
+            new_session("CLast", "LastParent", scope="/foreign")
+            monkeypatch.setattr(graph_data.subprocess, "run", observe)
+            monkeypatch.setattr(graph_data, "_LIVE_PARENT_CACHE", {"ts": 0.0, "value": None})
+            monkeypatch.setattr(graph_data, "_PARENT_BY_SESSION", {})
+
+            expected = {"AFirst": "FirstParent", "BMiddle": "MiddleParent"}
+            if fault == "unset-first":
+                expected.pop("AFirst")
+            if fault == "lost-target":
+                expected.pop("BMiddle")
+            assert graph_data._live_parents(PROJECT) == expected
+            fallback_ids = {"lost-target": ["$1"], "broken-marker": ["$0", "$1", "$2"]}
+            expected_reads = fallback_ids.get(fault, [])
+            assert [call[0] for call in calls] == [
+                "list-sessions", "if-shell", *(["show-environment"] * len(expected_reads)),
+                "list-sessions",
+            ]
+            assert [call[2] for call in calls if call[0] == "show-environment"] == expected_reads
+            if fault == "lost-target":
+                assert "BMiddle" not in graph_data._PARENT_BY_SESSION
+                new_session("BMiddle", "ReplacementParent")
+                assert graph_data._live_parents(PROJECT) == {**expected, "BMiddle": "ReplacementParent"}
+            assert graph_data._live_parents("/foreign") == {"CLast": "LastParent"}
+        finally:
+            tmux_call("kill-server")
 
 
 def test_live_parents_does_not_cache_a_missing_tmux_server(tmp_path, monkeypatch):

@@ -7,8 +7,9 @@ from pathlib import Path
 import hashlib
 import math
 import secrets
+import shlex
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 import os
 import shutil
@@ -115,6 +116,7 @@ _LIVE_PARENT_TTL = 10.0
 # later, is picked up. Any POST drops the memo too (forget_parents).
 _PARENT_MISS_TTL = 60.0
 _PARENT_BY_SESSION: dict[str, tuple[tuple[str, ...], str, str, float]] = {}
+_PARENT_ENV_KEYS = ("PARENT_AGENT", "AGENTSTACK_PROJECT_KEY")
 
 
 def forget_parents() -> None:
@@ -123,6 +125,86 @@ def forget_parents() -> None:
         _PARENT_CACHE_EPOCH += 1
         _PARENT_BY_SESSION.clear()
         _LIVE_PARENT_CACHE.update(ts=0.0, value=None, generations=None)
+
+
+def _parent_env_value(line: str, key: str) -> str | None:
+    if line == f"-{key}":
+        return ""
+    if line.startswith(f"{key}="):
+        return line.split("=", 1)[1]
+    return None
+
+
+def _read_parent_env(tmux: str, env: dict[str, str], target: str) -> tuple[str, str] | None:
+    parent_key, scope_key = _PARENT_ENV_KEYS
+    try:
+        shown = subprocess.run(
+            [tmux, "show-environment", "-t", target, parent_key, ";",
+             "show-environment", "-t", target, scope_key],
+            capture_output=True, text=True, timeout=5, env=env,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    lines = shown.stdout.splitlines()
+    if shown.returncode == 0 and len(lines) == 2:
+        parent = _parent_env_value(lines[0], parent_key)
+        scope = _parent_env_value(lines[1], scope_key)
+        if parent is not None and scope is not None:
+            return parent.strip(), scope
+    if shown.returncode == 1:
+        diagnostic = shown.stderr.strip()
+        if not lines and diagnostic == f"unknown variable: {parent_key}":
+            return "", ""
+        if (len(lines) == 1 and _parent_env_value(lines[0], parent_key) is not None
+                and diagnostic == f"unknown variable: {scope_key}"):
+            return "", ""
+    return None
+
+
+def _read_parent_env_batch(
+    tmux: str, env: dict[str, str], targets: list[str],
+) -> dict[str, tuple[str, str]]:
+    if len(targets) < 2:
+        return {}
+    marker = f"orrery-parent-{secrets.token_hex(16)}"
+    requests = [(target, key) for target in targets for key in _PARENT_ENV_KEYS]
+    args = [tmux]
+    for target, key in requests:
+        if len(args) > 1:
+            args.append(";")
+        # Run each lookup in a subcommand so an unset variable or lost target
+        # cannot abort the rest of the queue. Read only the named session keys.
+        command = shlex.join(("show-environment", "-t", target, key))
+        args.extend(("if-shell", "-F", "1", command, ";", "display-message", "-p", marker))
+    try:
+        shown = subprocess.run(args, capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return {}
+    parts = re.split(rf"(?m)^{marker}\n", shown.stdout)
+    diagnostics = shown.stderr.splitlines()
+    if (len(parts) != len(requests) + 1 or parts[-1] or shown.returncode not in (0, 1)
+            or (shown.returncode and not diagnostics)):
+        return {}
+
+    errors = iter(diagnostics)
+    values = {target: [] for target in targets}
+    for (target, key), part in zip(requests, parts[:-1]):
+        lines = part.splitlines()
+        if part:
+            value = _parent_env_value(lines[0], key) if len(lines) == 1 else None
+        else:
+            diagnostic = next(errors, None)
+            if diagnostic == f"unknown variable: {key}":
+                value = ""
+            elif diagnostic in (f"no such session: {target}", f"can't find session: {target}"):
+                value = None
+            else:
+                return {}
+        values[target].append(value)
+    if next(errors, None) is not None:
+        return {}
+    return {target: (parent.strip(), scope) for target, (parent, scope) in values.items()
+            if parent is not None and scope is not None}
 
 
 def _live_parents(project_key: str) -> dict[str, str]:
@@ -136,11 +218,10 @@ def _live_parents(project_key: str) -> dict[str, str]:
     PARENT_AGENT into the child's tmux session, which states the relationship
     directly and is available the moment the session exists.
 
-    Reading it costs one tmux call per session -- 238ms of a 326ms graph build
-    on a machine with 42 of them -- so the answer is cached briefly. Every
-    lookup still lists session generations: a replaced server or session must
-    not inherit a cached edge. Environment changes within a single generation
-    are picked up on the existing per-session memo expiry or invalidation.
+    One tmux client can read uncached generations together. Every lookup
+    still lists session generations so a replaced server or session cannot
+    inherit a cached edge. Environment changes within a single generation
+    are picked up on per-session memo expiry or invalidation.
     """
     now = time.monotonic()
     with _PARENT_CACHE_LOCK:
@@ -153,11 +234,9 @@ def _live_parents(project_key: str) -> dict[str, str]:
     env = {**os.environ, "LC_ALL": "C.UTF-8"}
     try:
         listing = subprocess.run(
-            [tmux, "list-sessions", "-F",
-             "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}"],
-            capture_output=True, text=True, timeout=5,
+            listing_args, capture_output=True, text=True, timeout=5,
             # A C-locale client gets the TABs back as "_".
-            env={**os.environ, "LC_ALL": "C.UTF-8"},
+            env=env,
         )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return {}
@@ -198,6 +277,7 @@ def _live_parents(project_key: str) -> dict[str, str]:
     parents: dict[str, tuple[str, str]] = {}
     seen: set[str] = set()
     observed_generations: dict[str, tuple[str, ...]] = {}
+    reads = []
     queried_generation = False
     read_failed = False
     for fields in rows:
@@ -226,28 +306,27 @@ def _live_parents(project_key: str) -> dict[str, str]:
         target = (fields[1] if len(fields) == 4 and re.fullmatch(r"\$[0-9]+", fields[1])
                   else "=" + session)
         queried_generation |= row_identity is not None
-        try:
-            shown = subprocess.run(
-                [tmux, "show-environment", "-t", target, "PARENT_AGENT", ";",
-                 "show-environment", "-t", target, "AGENTSTACK_PROJECT_KEY"],
-                capture_output=True, text=True, timeout=5, env=env,
-            )
-        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        reads.append((session, generation, target))
+
+    target_counts = Counter(fields[1] for fields in rows if len(fields) == 4)
+    name_counts = Counter(fields[0].strip() for fields in rows)
+    targets = [target for session, generation, target in reads
+               if generation is not None and target_counts[target] == name_counts[session] == 1]
+    batch = _read_parent_env_batch(tmux, env, targets)
+    for session, generation, target in reads:
+        values = batch.get(target)
+        if values is None:
+            values = _read_parent_env(tmux, env, target)
+        if values is None:
             # An unavailable or undecodable read is not a negative observation.
             # Retry next poll instead of caching a missing edge.
             read_failed = True
             invalid_generations.add(session)
             continue
-        parent = scope = ""
-        if shown.returncode == 0:
-            lines = shown.stdout.splitlines()
-            if (len(lines) == 2 and lines[0].startswith("PARENT_AGENT=")
-                    and lines[1].startswith("AGENTSTACK_PROJECT_KEY=")):
-                parent = lines[0].split("=", 1)[1].strip()
-                scope = lines[1].split("=", 1)[1]
+        parent, scope = values
         if parent and scope:
             parents[session] = (parent, scope)
-        if generation is not None and (shown.returncode == 0 or shown.returncode == 1):
+        if generation is not None:
             pending_memo[session] = (generation, parent, scope, now)
     # A new tmux server can reuse a session ID between list-sessions and the
     # environment lookup. Recheck the whole generation before adopting a new
