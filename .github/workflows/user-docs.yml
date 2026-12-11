@@ -17,7 +17,7 @@ jobs:
         with:
           repository: gyroid-eth/orrery
           # Keep the guide fixtures in sync with this revision of Telemetry.
-          ref: 0f2516d1ca3eb97f54abc85b8643f6dd37d86935
+          ref: 7e38babdaf900eca85a7254b2e9a3123922369a4
           path: .orrery-user-docs
           persist-credentials: false
       - uses: actions/setup-python@v5
