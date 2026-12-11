@@ -433,6 +433,76 @@ def test_sampler_batches_only_eligible_live_panes_with_stale_evidence(monkeypatc
     assert refreshed[1]["evidence"] == individual[1]["evidence"]
 
 
+@pytest.mark.parametrize("race", ["two-timeouts", "concurrent-parse"])
+def test_delayed_provider_batch_does_not_replace_a_newer_work_observation(tmp_path, monkeypatch, race):
+    from types import SimpleNamespace
+    from dashboard import server
+
+    target = "ChildCurie"
+    names = ["ChildAlpha", "ChildBeta", target] if race == "two-timeouts" else [target]
+    sessions = {name: dict(created=101, session_id=f"${i}", pane_pid=i, server_pid=23)
+                for i, name in enumerate(names, 1)}
+    now = [100.0]
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(server, "tmux_state", lambda: sessions)
+    monkeypatch.setattr(server, "agentmail_state",
+                        lambda **_: ({name: {"program": "codex"} for name in sessions}, {}))
+    monkeypatch.setattr(server, "_process_tree_snapshot", lambda: {})
+    monkeypatch.setattr(server, "_tmux_row_state", lambda *_: ("codex", "agent", True, None))
+    monkeypatch.setattr(server, "_stall_parent", lambda *_: "ParentNewton")
+    monkeypatch.setattr(server, "_codex_registration",
+                        lambda _: {"agent_id": 2, "project_key": "/project"})
+    monkeypatch.setattr(server, "_batched_registrations", lambda: None)
+    for cache in ("_rt_cache", "_provider_captures", "_human_wait_captures"):
+        monkeypatch.setattr(server, cache, {})
+    consumer = SimpleNamespace(dashboard_observations=lambda *_: ({target: CAPACITY}, {}))
+    monkeypatch.setattr(server, "_legacy_tmux_consumer", lambda: consumer)
+
+    def observe_work():
+        now[0] = 100.25
+        server._roster_runtime(target, sessions[target], "codex", {target: WORK})
+        assert server._provider_captures[target][2]["state"] == "work"
+
+    direct = []
+
+    def capture(name):
+        direct.append(name)
+        if name == target:
+            return WORK
+        if name == names[0]:
+            observe_work()
+            now[0] = 103.0
+        else:
+            now[0] = 106.0
+        raise subprocess.TimeoutExpired(["capture-pane"], 3)
+
+    monkeypatch.setattr(server, "_runtime_screen", capture)
+    if race == "concurrent-parse":
+        parse = server._parse_runtime
+
+        def parse_with_newer_work(text, **kwargs):
+            if text == CAPACITY:
+                observe_work()
+            return parse(text, **kwargs)
+
+        monkeypatch.setattr(server, "_parse_runtime", parse_with_newer_work)
+
+    rows = server._provider_stall_samples()
+    row = next(row for row in rows if row["name"] == target)
+    sent = []
+    monitor = stalls.Monitor(tmp_path / "monitor.json", lambda *args: sent.append(args) or "sent")
+    monitor.tick([{**row, "capture_id": 90.0, "evidence": stalls.observe(CAPACITY)}], now=90)
+    monitor.tick(rows, now=106)
+    assert not sent
+    assert row["evidence"]["state"] == "work"
+    if race == "two-timeouts":
+        assert direct == names
+        assert row["capture_id"] == 106
+    else:
+        assert not direct
+        assert row["capture_id"] == 100.25
+
+
 def test_sampler_uses_shared_capture_and_session_parent(monkeypatch):
     from dashboard import server
     session = dict(created=101, session_id="$1", pane_pid=17)

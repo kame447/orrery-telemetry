@@ -11259,13 +11259,14 @@ def _provider_stall_samples(human_samples=None):
         except Exception:
             logging.warning("Provider-stop sample unavailable for %s", name)
 
+    batch_started_at = time.monotonic()
     screens, _ = _display_tmux_observations(
         sessions, {name: candidate[0] for name, candidate in candidates.items()}, {},
     )
     for name, (program, native, human, parent, registration) in candidates.items():
         session = sessions[name]
         try:
-            _roster_runtime(name, session, program, screens)
+            _roster_runtime(name, session, program, screens, screen_at=batch_started_at)
             with _rt_lock:
                 captured = _provider_captures.get(name)
                 observed = _human_wait_captures.get(name)
@@ -12313,9 +12314,11 @@ def _display_tmux_observations(sessions, running_programs, parent_variables):
     return {}, {}
 
 
-def _roster_runtime(name, session, program, screens):
+def _roster_runtime(name, session, program, screens, *, screen_at=None):
     args = (name, session.get("created"), session.get("session_id"))
     captured = {"screen": screens[name]} if name in screens else {}
+    if captured and screen_at is not None:
+        captured["screen_at"] = screen_at
     if program in harness_runtime.HARNESSES:
         return _native_context_runtime(*args, program, **captured)
     return _agent_runtime(*args, **captured)
@@ -12327,7 +12330,7 @@ def _runtime_screen(target, program=None):
     return result.stdout if result.returncode == 0 else None
 
 
-def _native_context_runtime(session, created, session_id, program, *, screen=_READ_RUNTIME_PANE):
+def _native_context_runtime(session, created, session_id, program, *, screen=_READ_RUNTIME_PANE, screen_at=None):
     """Capture current context and activity, retaining only a verified model within its generation."""
     generation = (program, _runtime_generation(created, session_id))
     now = time.monotonic()
@@ -12336,6 +12339,9 @@ def _native_context_runtime(session, created, session_id, program, *, screen=_RE
         if (not _fresh_roster_observation() and cached and cached[1] == generation
                 and now - cached[0] < _RT_TTL):
             return cached[2]
+    if screen_at is not None and now - screen_at >= _RT_TTL:
+        screen, screen_at = _READ_RUNTIME_PANE, None
+    captured_at = now if screen_at is None else screen_at
     result = {'ctx_used': None, 'ctx_window': None, 'act_state': None}
     evidence = None
     if _valid(session):
@@ -12361,15 +12367,15 @@ def _native_context_runtime(session, created, session_id, program, *, screen=_RE
             pass
     with _rt_lock:
         previous = _NATIVE_CONTEXT_CACHE.get(session)
-        if previous and previous[0] > now:
+        if previous and previous[0] > captured_at:
             return previous[2] if previous[1] == generation else result
         if (created and session_id and previous and previous[1] == generation
                 and not result.get('pane_model') and previous[2].get('pane_model')):
             result['pane_model'] = previous[2]['pane_model']
         if len(_NATIVE_CONTEXT_CACHE) > 512:
             _NATIVE_CONTEXT_CACHE.clear()
-        _NATIVE_CONTEXT_CACHE[session] = (now, generation, result)
-        _human_wait_captures[session] = (generation[1], now, {program: evidence})
+        _NATIVE_CONTEXT_CACHE[session] = (captured_at, generation, result)
+        _human_wait_captures[session] = (generation[1], captured_at, {program: evidence})
     return result
 
 
@@ -12377,7 +12383,7 @@ def _agent_runtime(
     session: str,
     session_created: int | None,
     session_id: str | None = None,
-    *, screen=_READ_RUNTIME_PANE,
+    *, screen=_READ_RUNTIME_PANE, screen_at=None,
 ) -> dict:
     """running session の runtime。属性だけを generation 内で保持する。"""
     now = time.monotonic()
@@ -12385,15 +12391,24 @@ def _agent_runtime(
     with _rt_lock:
         hit = _rt_cache.get(session)
         if hit and hit[1] != generation:
+            if screen_at is not None and hit[0] > screen_at:
+                return {}
             _rt_cache.pop(session, None)
             hit = None
         if hit and not _fresh_roster_observation() and (now - hit[0]) < _RT_TTL:
             return hit[2]
+    # A batch is captured before individual reads, which may take longer than
+    # the cache TTL. An expired screen needs a fresh individual observation.
+    if screen_at is not None and now - screen_at >= _RT_TTL:
+        screen, screen_at = _READ_RUNTIME_PANE, None
+    captured_at = now if screen_at is None else screen_at
     out = {"ctx_used": None, "act_state": None, "ctx_window": None,
            "work_secs": None, "work_disp": None, "last_disp": None,
            "pane_model": None}
     observed = {}
+    provider_evidence = None
     if _valid(session):
+        provider_evidence = {"state": "unknown"}
         try:
             if screen is _READ_RUNTIME_PANE:
                 screen = _runtime_screen(session)
@@ -12402,22 +12417,21 @@ def _agent_runtime(
                 out = _parse_runtime(screen, current_activity=current)
                 observed = {program: human_wait.observe(screen, program, current[0])
                             for program in ("codex", "claude", "agy")}
-                with _rt_lock:
-                    _provider_captures[session] = (generation, now, provider_stalls.observe(screen))
-            else:
-                with _rt_lock:
-                    _provider_captures[session] = (generation, now, {"state": "unknown"})
+                provider_evidence = provider_stalls.observe(screen)
         except Exception:
-            with _rt_lock:
-                _provider_captures[session] = (generation, now, {"state": "unknown"})
+            pass
     with _rt_lock:
         previous = _rt_cache.get(session)
+        if screen_at is not None and previous and previous[0] > captured_at:
+            return previous[2] if previous[1] == generation else out
         if previous and previous[1] == generation:
             for key in _RT_STICKY_KEYS:
                 if not out.get(key):
                     out[key] = previous[2].get(key)
-        _rt_cache[session] = (now, generation, out)
-        _human_wait_captures[session] = (generation, now, observed)
+        _rt_cache[session] = (captured_at, generation, out)
+        if provider_evidence is not None:
+            _provider_captures[session] = (generation, captured_at, provider_evidence)
+        _human_wait_captures[session] = (generation, captured_at, observed)
     return out
 
 
