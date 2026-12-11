@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "revision": "bb2fab95b51064d75082340cf39a23460c61a291",
+  "always_test_files": [
+    "tests/test_changelog_release.py",
+    "tests/test_ci_shadow_report.py",
+    "tests/test_ci_test_scope.py",
+    "tests/test_dashboard_startup.py",
+    "tests/test_docs_consistency.py",
+    "tests/test_no_personal_identifiers.py"
+  ],
+  "shared_dependencies": [
+    "conftest.py",
+    "dashboard/__init__.py",
+    "pytest.ini",
+    "pyproject.toml",
+    "setup.cfg",
+    "tox.ini",
+    "tests/conftest.py",
+    "tests/_env_isolation.py",
+    "tests/_orphan_process_guard.py"
+  ],
+  "groups": {
+    "terminal": {
+      "test_files": ["tests/test_terminal_state.py"],
+      "additional_tests": ["tests/test_harness_activity.py"],
+      "dependencies": ["dashboard/question_screen.py", "dashboard/terminal_state.py"]
+    },
+    "pane": {
+      "test_files": [
+        "tests/test_pane_frame_mutations.py",
+        "tests/test_pane_frame_redact.py",
+        "tests/test_pane_frame_replay.py",
+        "tests/test_terminal_exit_guard.py"
+      ],
+      "additional_tests": [],
+      "dependencies": [
+        "bin/lib/pane_submission.py",
+        "bin/lib/runtime_tmux.py",
+        "bin/lib/runtime_tmux_contract.json",
+        "bin/lib/runtime_tmux_target_contract.json",
+        "dashboard/harness_activity.py",
+        "dashboard/harness_context.py",
+        "dashboard/question_screen.py",
+        "dashboard/terminal_state.py",
+        "scripts/pane_frame_redact.py",
+        "tests/fixtures/pane-frames"
+      ]
+    }
+  }
+}
