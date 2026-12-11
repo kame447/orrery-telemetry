@@ -50,6 +50,7 @@ def test_corrupt_recovery_blocks_startup_but_readback_errors_can_retry(tmp_path)
     journal = tmp_path / 'restore'
     reports = []
     output = io.StringIO()
+    writes = []
 
     class Setting:
         unavailable = True
@@ -58,6 +59,11 @@ def test_corrupt_recovery_blocks_startup_but_readback_errors_can_retry(tmp_path)
             if self.unavailable:
                 raise OSError('temporarily unavailable')
             return 0
+
+        def write_verified(self, enabled):
+            writes.append(enabled)
+            assert enabled is False
+            assert self.read() == 0
 
     setting = Setting()
 
@@ -69,11 +75,13 @@ def test_corrupt_recovery_blocks_startup_but_readback_errors_can_retry(tmp_path)
     run_worker(open_helper, io.BytesIO(), output, reports.append)
     assert len(reports) == 1 and str(reports[0]) == 'unrecognized recovery journal'
     assert journal.read_bytes() == b'invalid' and output.getvalue() == ''
+    assert writes == []
 
     journal.write_bytes(b'0\n')
     with pytest.raises(OSError, match='temporarily unavailable'):
         run_worker(open_helper, io.BytesIO(), output, reports.append)
     assert len(reports) == 1 and journal.read_bytes() == b'0\n'
+    assert writes == [False] and output.getvalue() == ''
 
     setting.unavailable = False
     run_worker(open_helper, io.BytesIO(), output, reports.append)

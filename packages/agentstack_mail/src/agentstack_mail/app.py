@@ -31,6 +31,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Annotated, Any, AsyncContextManager, Callable, Literal, Optional, Protocol, cast
 from urllib.parse import parse_qsl
+import unicodedata
 import uuid
 
 import anyio
@@ -70,6 +71,7 @@ from .single_scope import (
     InstanceScope, ScopeError, SINGLE_SCOPE_KEY, read_instance_scope, read_legacy_attachment_paths,
 )
 from .model_normalize import display_model, normalize_model
+from .reservation_paths import instance_path_key
 from .db import (
     NEXT_MESSAGE_ID,
     dispose_database_for_shutdown,
@@ -109,6 +111,7 @@ from .storage import (
     get_fd_diagnostics,
     heal_archive_locks,
     process_attachments,
+    run_archive_gc_maintenance,
     shutdown_commit_queue,
     write_agent_profile,
     write_file_reservation_records,
@@ -168,6 +171,25 @@ async def _resolve_peer_recipient(name: str) -> tuple[Agent, Project]:
         if project is None:
             raise PeerMailDeliveryError("RECIPIENT_NOT_FOUND", f"Recipient '{name}' project not found.", status=404)
     return agent, project
+
+
+async def _peer_sender_is_contact(project: Project, shadow_name: str, recipient: Agent) -> bool:
+    """Whether a remote sender's shadow identity holds an approved link to the recipient."""
+    async with get_session() as session:
+        shadow = (await session.execute(select(Agent).where(
+            cast(Any, Agent.project_id) == project.id,
+            cast(Any, Agent.name) == shadow_name,
+        ))).scalars().first()
+        if shadow is None or shadow.id is None or recipient.id is None:
+            return False
+        link = (await session.execute(select(AgentLink.id).where(
+            cast(Any, AgentLink.a_project_id) == project.id,
+            cast(Any, AgentLink.a_agent_id) == shadow.id,
+            cast(Any, AgentLink.b_project_id) == project.id,
+            cast(Any, AgentLink.b_agent_id) == recipient.id,
+            cast(Any, AgentLink.status) == "approved",
+        ).limit(1))).first()
+    return link is not None
 
 
 async def _peer_recipient_lookup(name: str) -> tuple[int, dict[str, Any]]:
@@ -920,7 +942,6 @@ def _lifespan_factory(
             heal_summary.get("locks_removed")
             or heal_summary.get("metadata_removed")
             or heal_summary.get("recovered_paths")
-            or heal_summary.get("gc_checked")
         ):
             logger.info(
                 "archive.healed_on_startup",
@@ -929,15 +950,13 @@ def _lifespan_factory(
                     "locks_removed": len(heal_summary.get("locks_removed", [])),
                     "metadata_removed": len(heal_summary.get("metadata_removed", [])),
                     "files_recovered": len(heal_summary.get("recovered_paths", [])),
-                    "gc_checked": bool(heal_summary.get("gc_checked")),
                 },
             )
-        if heal_summary.get("recovery_error") or heal_summary.get("gc_error"):
+        if heal_summary.get("recovery_error"):
             logger.warning(
                 "archive.heal_failed",
                 extra={
                     "recovery_error": heal_summary.get("recovery_error"),
-                    "gc_error": heal_summary.get("gc_error"),
                 },
             )
         await ensure_schema(settings)
@@ -973,6 +992,10 @@ def _lifespan_factory(
         engine = get_engine()
         if engine.dialect.name == "sqlite" and settings.database.maintenance_interval_seconds > 0:
             maintenance_task = asyncio.create_task(run_database_maintenance(engine, settings.database))
+        # GC is maintenance, not startup work: it runs in this task after the
+        # server can serve and repeats daily, so a large repack cannot delay
+        # startup or shutdown.
+        archive_gc_task = asyncio.create_task(run_archive_gc_maintenance(settings))
         try:
             yield
         finally:
@@ -989,6 +1012,9 @@ def _lifespan_factory(
                     maintenance_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await maintenance_task
+                archive_gc_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await archive_gc_task
                 if enrollment_control is not None:
                     await enrollment_control.close()
                 await shutdown_commit_queue()
@@ -4368,9 +4394,7 @@ async def _create_file_reservation(
 ) -> FileReservation:
     if project.id is None or agent.id is None:
         raise ValueError("Project and agent must have ids before creating file_reservations.")
-    import unicodedata
-    if not literal_absolute:
-        path = unicodedata.normalize("NFC", path)
+    path = instance_path_key(path) if literal_absolute else unicodedata.normalize("NFC", path)
     expires = _aware_utc() + timedelta(seconds=ttl_seconds)
     await ensure_schema()
     async with get_session() as session:
@@ -4403,7 +4427,7 @@ def _same_agent_exact_file_reservation(
     if existing.exclusive != candidate_exclusive:
         return False
     if instance and _uses_instance_path(existing.path_pattern, candidate_path):
-        return existing.path_pattern == candidate_path
+        return _reservation_paths_overlap(existing.path_pattern, candidate_path, instance=instance)
     return _normalize_pathspec_pattern(existing.path_pattern) == _normalize_pathspec_pattern(candidate_path)
 
 
@@ -4875,7 +4899,7 @@ def _file_reservations_conflict(existing: FileReservation, candidate_path: str, 
     if not existing.exclusive and not candidate_exclusive:
         return False
     if instance and _uses_instance_path(existing.path_pattern, candidate_path):
-        return existing.path_pattern == candidate_path
+        return _reservation_paths_overlap(existing.path_pattern, candidate_path, instance=instance)
     # Virtual namespace reservations use exact-match only (bd-14z)
     candidate_virtual = _is_virtual_namespace(candidate_path)
     existing_virtual = _is_virtual_namespace(existing.path_pattern)
@@ -4938,14 +4962,17 @@ def _patterns_overlap(a: str, b: str) -> bool:
 
 
 def _uses_instance_path(*paths: str) -> bool:
-    # Physical keys come from the protection ledger. Preserve the spelling
-    # proved by the client's filesystem, including distinct ext4 NFC/NFD names.
+    # Physical keys come from the protection ledger and use literal matching.
     return any(path.startswith("/") for path in paths)
 
 
 def _reservation_paths_overlap(a: str, b: str, *, instance: bool) -> bool:
     if instance and _uses_instance_path(a, b):
-        return a == b
+        # Only Unicode-equivalent spellings need a filesystem check.
+        return a == b or (
+            unicodedata.normalize("NFC", a) == unicodedata.normalize("NFC", b)
+            and instance_path_key(a) == instance_path_key(b)
+        )
     return _patterns_overlap(a, b)
 
 
@@ -6018,6 +6045,23 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
             except PeerMailDeliveryError as exc:
                 return exc.status, {"error": exc.code, "message": str(exc)}
 
+            if get_settings().contact_enforcement_enabled:
+                # A remote sender gets no more than a local one. block_all
+                # refuses everyone; contacts_only needs an approved link from
+                # this sender's shadow identity. The local thread and
+                # reservation exemptions do not apply: the remote side picks
+                # its own thread_id.
+                recipient_policy = (target_agent.contact_policy or "auto").lower()
+                if recipient_policy == "block_all":
+                    return 403, {"error": "CONTACT_BLOCKED", "message": "Recipient is not accepting messages."}
+                if recipient_policy == "contacts_only" and not await _peer_sender_is_contact(
+                    target_project, shadow_name, target_agent
+                ):
+                    return 403, {
+                        "error": "CONTACT_REQUIRED",
+                        "message": f"Recipient '{target_agent.name}' accepts messages only from approved contacts.",
+                    }
+
             now_ts = _aware_utc()
             async with get_session() as session:
                 shadow_query = select(Agent).where(
@@ -6071,7 +6115,9 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
                     subject,
                     body_md,
                     None,
-                    None,
+                    # Never resolve ![](path) in a remote body: the path would
+                    # name a file on this computer, read on the sender's behalf.
+                    False,
                     importance,
                     ack_required,
                     thread_id,

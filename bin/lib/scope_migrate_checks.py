@@ -794,6 +794,9 @@ def _process_table(*, uid=None):
     """This user's visible processes as (pid, uid, argv), or None if unreadable."""
     rows = _read_proc_processes()
     if rows is None:
+        if sys.platform.startswith("linux"):
+            # A formatted ps listing cannot recover exact argv or credentials.
+            return None
         return _darwin_processes(uid=uid) if sys.platform == "darwin" else _ps_processes()
     return rows
 
@@ -927,7 +930,10 @@ def inspect_dashboard_runtime(home, state=None):
     runner_pids = set()
     server_pids = set()
     for pid, process_uid, arguments in rows:
-        if pid == os.getpid() or process_uid != uid:
+        if pid == os.getpid() or (process_uid is not None and process_uid != uid):
+            continue
+        if process_uid is None or arguments is None:
+            report["process_unverified"] = True
             continue
         if _python_executes_script(arguments, runner):
             runner_pids.add(pid)
@@ -1889,6 +1895,8 @@ def _darwin_arguments(pid):
         if sysctl(mib, len(mib), buffer, ctypes.byref(size), None, 0) != 0:
             return None
         data = buffer.raw[:size.value]
+        if len(data) <= 4 or size.value > len(buffer):
+            return None
         argc = struct.unpack_from("=i", data)[0]
         if argc <= 0 or argc > 4096:
             return None
@@ -1896,28 +1904,93 @@ def _darwin_arguments(pid):
         if not separator:
             return None
         parts = rest.lstrip(b"\0").split(b"\0", argc)
-        if len(parts) < argc:
+        # Splitting argc times must leave a trailing remainder; otherwise
+        # the final argv entry was not NUL-terminated in the observed buffer.
+        if len(parts) != argc + 1:
             return None
         return [part.decode("utf-8", "surrogateescape") for part in parts[:argc]]
     except (OSError, ValueError, OverflowError):
         return None
 
 
+def _proc_status_uid(entry):
+    """Return an unambiguous process UID, not the proc inode owner.
+
+    Linux can assign root ownership to a non-dumpable process's proc files.
+    A process with mixed real/effective/saved/filesystem UIDs is not safe to
+    treat as an unrelated user or to trust as a supervisor.
+    """
+    try:
+        status = (entry / "status").read_text(encoding="utf-8")
+        lines = [line.split()[1:] for line in status.splitlines()
+                 if line.startswith("Uid:")]
+        if len(lines) != 1 or len(lines[0]) != 4:
+            return None
+        values = lines[0]
+        if any(not value.isascii() or not value.isdecimal() for value in values):
+            return None
+        uids = {int(value) for value in values}
+        return next(iter(uids)) if len(uids) == 1 else None
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _proc_scan_stat(entry):
+    """Read generation and state from the same Linux stat record."""
+    try:
+        fields = (entry / "stat").read_text(
+            encoding="utf-8", errors="surrogateescape"
+        ).rsplit(") ", 1)[1].split()
+        if not re.fullmatch(r"[0-9]+", fields[19]):
+            return None
+        return fields[19], fields[0], int(fields[6])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _read_proc_processes():
     proc = Path("/proc")
-    if not proc.is_dir():
+    try:
+        if not proc.is_dir():
+            return None
+        entries = list(proc.iterdir())
+    except OSError:
         return None
     rows = []
-    for entry in proc.iterdir():
+    for entry in entries:
         if not entry.name.isdigit():
             continue
+        pid = int(entry.name)
         try:
-            uid = entry.stat().st_uid
-        except OSError:
+            entry.stat()
+        except FileNotFoundError:
             continue
-        arguments = _read_proc_arguments(int(entry.name))
-        if arguments:
-            rows.append((int(entry.name), uid, arguments))
+        except OSError:
+            rows.append((pid, None, None))
+            continue
+        before = _proc_scan_stat(entry)
+        uid = _proc_status_uid(entry)
+        arguments = _read_proc_arguments(pid)
+        uid_after = _proc_status_uid(entry)
+        after = _proc_scan_stat(entry)
+        if before is None or after is None or before[0] != after[0]:
+            # A PID is not a generation identifier. Do not classify a row
+            # assembled from two processes as a known unrelated process.
+            if after is None:
+                try:
+                    entry.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    pass
+            rows.append((pid, None, None))
+            continue
+        if arguments is None and (after[1] == "Z" or after[2] & 0x00200000):
+            # The observed generation is a zombie or kernel thread.
+            continue
+        if uid != uid_after:
+            uid = None
+        rows.append((pid, uid, arguments))
     return rows
 
 
@@ -2080,9 +2153,13 @@ def _process_birth_token(pid):
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
         fields = raw.rsplit(") ", 1)[1].split()
-        return f"linux:{fields[19]}"
+        token = fields[19]
+        if re.fullmatch(r"[0-9]+", token):
+            return f"linux:{token}"
     except (OSError, ValueError, IndexError):
         pass
+    if sys.platform.startswith("linux"):
+        return None
     command = _ps_command()
     if command is None:
         return None
@@ -2097,19 +2174,49 @@ def _process_birth_token(pid):
 
 
 def _birth_not_before(child, parent):
-    """True when child's observed birth is at/after the supervisor's."""
+    """True only when comparable birth tokens establish the ordering."""
+    from datetime import datetime
+
+    def parse_darwin(value):
+        # ps lstart is collected with LC_ALL=C; do not depend on Python's locale.
+        match = re.fullmatch(
+            r"darwin:(Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+            r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +"
+            r"([0-9]{1,2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) ([0-9]{4})",
+            value,
+        )
+        if not match:
+            raise ValueError("invalid process birth token")
+        weekday, month, day, hour, minute, second, year = match.groups()
+        months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+        result = datetime(int(year), months.index(month) + 1, int(day),
+                          int(hour), int(minute), int(second))
+        if "Mon Tue Wed Thu Fri Sat Sun".split()[result.weekday()] != weekday:
+            raise ValueError("invalid process birth weekday")
+        return result
+
+    if not isinstance(child, str) or not isinstance(parent, str):
+        return False
     try:
-        if str(child).startswith("linux:") and str(parent).startswith("linux:"):
-            return int(str(child).split(":", 1)[1]) >= int(str(parent).split(":", 1)[1])
+        if child.startswith("linux:") and parent.startswith("linux:"):
+            if not re.fullmatch(r"linux:[0-9]+", child) or not re.fullmatch(r"linux:[0-9]+", parent):
+                return False
+            return int(child.split(":", 1)[1]) >= int(parent.split(":", 1)[1])
+        if child.startswith("darwin:") and parent.startswith("darwin:"):
+            return parse_darwin(child) >= parse_darwin(parent)
     except ValueError:
         return False
-    return True
+    return False
 
 
 def _process_arguments(pid):
     arguments = _read_proc_arguments(pid)
-    if arguments is None and sys.platform == "darwin":
-        arguments = _darwin_arguments(pid)
+    if sys.platform.startswith("linux"):
+        return arguments
+    if sys.platform == "darwin":
+        # ps command text cannot prove the original argument boundaries.
+        # Do not use it to establish supervisor authority.
+        return arguments if arguments is not None else _darwin_arguments(pid)
     if arguments is None:
         arguments = next((row[2] for row in (_ps_processes() or [])
                           if row[0] == pid), None)
@@ -2118,6 +2225,9 @@ def _process_arguments(pid):
 
 def _is_log_runner_supervisor(pid, runner, uid):
     if not isinstance(pid, int) or pid <= 0:
+        return None
+    birth = _process_birth_token(pid)
+    if birth is None or not _birth_not_before(birth, birth):
         return None
     arguments = _process_arguments(pid)
     if not arguments or _process_uid(pid) != uid:
@@ -2135,14 +2245,12 @@ def _is_log_runner_supervisor(pid, runner, uid):
         return None
     if str(arguments[4]) != str(runner):
         return None
-    return _process_birth_token(pid)
+    return birth if _process_birth_token(pid) == birth else None
 
 
 def _process_uid(pid):
-    try:
-        return Path(f"/proc/{pid}").stat().st_uid
-    except OSError:
-        pass
+    if sys.platform.startswith("linux"):
+        return _proc_status_uid(Path(f"/proc/{pid}"))
     command = _ps_command()
     if command is None:
         return None
@@ -2162,6 +2270,8 @@ def _process_ppid(pid):
         return int(raw.rsplit(") ", 1)[1].split()[1])
     except (OSError, ValueError, IndexError):
         pass
+    if sys.platform.startswith("linux"):
+        return None
     command = _ps_command()
     if command is None:
         return None
@@ -2201,9 +2311,9 @@ def legacy_mail_loops(home, *, current_runners=(), current_pids=(), uid=None,
     seen = set()
     unverified = False
     for pid, process_uid, arguments in rows:
-        if pid == os.getpid() or process_uid != uid:
+        if pid == os.getpid() or (process_uid is not None and process_uid != uid):
             continue
-        if arguments is None:
+        if process_uid is None or arguments is None:
             unverified = True
             continue
         script = _loop_script(arguments)
@@ -2219,24 +2329,31 @@ def legacy_mail_loops(home, *, current_runners=(), current_pids=(), uid=None,
         supervisor_birth = None
         if supervisor_pid is None and current_pids:
             for candidate in current_pids:
-                if _is_log_runner_supervisor(candidate, script, uid):
+                candidate_birth = _is_log_runner_supervisor(candidate, script, uid)
+                if candidate_birth is not None:
                     supervisor_pid = candidate
-                    supervisor_birth = _process_birth_token(candidate)
+                    supervisor_birth = candidate_birth
                     break
         if supervisor_pid is not None and script in current:
             supervisor_birth = supervisor_birth or _is_log_runner_supervisor(
                 int(supervisor_pid), script, uid)
             if (supervisor_birth is not None and parent == int(supervisor_pid)
                     and observed_birth is not None
-                    and _birth_not_before(observed_birth, supervisor_birth)):
-                # A child of the verified log-runner supervisor is current.
+                    and _birth_not_before(observed_birth, supervisor_birth)
+                    and _process_ppid(pid) == parent
+                    and _process_birth_token(pid) == observed_birth
+                    and _process_birth_token(int(supervisor_pid)) == supervisor_birth):
+                # Reject changed or missing observations before exempting a loop.
                 continue
         if script in current and current_pids and pid in current_pids:
             # Direct pidfile authority needs a recorded birth and supervisor.
             if (current_birth is not None and observed_birth is not None
                     and str(current_birth) == str(observed_birth)
                     and current_supervisor_pid is not None
-                    and parent == int(current_supervisor_pid)):
+                    and parent == int(current_supervisor_pid)
+                    and _birth_not_before(observed_birth, observed_birth)
+                    and _process_ppid(pid) == parent
+                    and _process_birth_token(pid) == observed_birth):
                 continue
         if (pid, script) in seen:
             continue

@@ -571,3 +571,95 @@ def test_durable_overflow_survives_worker_loss_and_startup_replays(monkeypatch, 
 
     asyncio.run(run())
     repo.close()
+
+
+def test_commit_queue_left_by_a_finished_event_loop_is_not_reused(monkeypatch, tmp_path):
+    """A queue's asyncio primitives belong to the loop that made it.
+
+    A caller (or a test) that ends its loop without shutdown_commit_queue() must
+    not leave the next loop with a queue it can neither wake nor stop: that hung
+    the next synchronous commit and made shutdown fail with "attached to a
+    different loop" / "Event loop is closed".
+    """
+    _configure(monkeypatch, tmp_path)
+    settings = config.get_settings()
+    repo, root = _make_repo(tmp_path)
+    first = _write_probe(root, "first-loop.md")
+    second = _write_probe(root, "second-loop.md")
+
+    async def first_loop():
+        await storage._commit(repo, settings, "probe: first loop", [first])
+        return await storage._get_commit_queue()
+
+    stale = asyncio.run(first_loop())  # deliberately no shutdown_commit_queue()
+
+    async def second_loop():
+        queue = await storage._get_commit_queue()
+        assert queue is not stale
+        await asyncio.wait_for(storage._commit(repo, settings, "probe: second loop", [second]), 5)
+        await asyncio.wait_for(storage.shutdown_commit_queue(), 5)
+        assert storage._COMMIT_QUEUE is None
+
+    asyncio.run(second_loop())
+    # Only the second loop's commit is awaited; the first loop never drained its
+    # deferred commit (the archive file stays on disk for startup recovery).
+    assert "probe: second loop" in [commit.message.strip() for commit in repo.iter_commits()]
+
+
+
+def test_live_event_loops_keep_distinct_reusable_commit_queues():
+    loops = [asyncio.new_event_loop(), asyncio.new_event_loop()]
+    try:
+        first = loops[0].run_until_complete(storage._get_commit_queue())
+        second = loops[1].run_until_complete(storage._get_commit_queue())
+        assert first is not second
+        assert loops[0].run_until_complete(storage._get_commit_queue()) is first
+        loops[0].run_until_complete(storage.shutdown_commit_queue())
+        assert first._task is None
+        assert second._task is not None and not second._task.done()
+        assert loops[1].run_until_complete(storage._get_commit_queue()) is second
+        loops[1].run_until_complete(storage.shutdown_commit_queue())
+        assert second._task is None
+    finally:
+        for loop in loops:
+            async def cancel_remaining():
+                tasks = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            loop.run_until_complete(cancel_remaining())
+            loop.close()
+
+
+def test_shutdown_drains_only_background_commits_owned_by_its_loop(monkeypatch):
+    monkeypatch.setattr(storage, "_BACKGROUND_COMMIT_TASKS", set())
+    loops = [asyncio.new_event_loop(), asyncio.new_event_loop()]
+    blocker = None
+
+    async def delayed_commit(*args):
+        await blocker.wait()
+
+    async def start_background():
+        nonlocal blocker
+        blocker = asyncio.Event()
+        storage._spawn_background_commit(Path("unused"), None, "unused", [])
+        await asyncio.sleep(0)
+        return next(iter(storage._BACKGROUND_COMMIT_TASKS))
+
+    monkeypatch.setattr(storage, "_commit_direct", delayed_commit)
+    try:
+        task = loops[1].run_until_complete(start_background())
+        loops[0].run_until_complete(asyncio.wait_for(storage.shutdown_commit_queue(), 1))
+        assert not task.done()
+        blocker.set()
+        loops[1].run_until_complete(storage.shutdown_commit_queue())
+        assert task.done() and not task.cancelled()
+    finally:
+        for loop in loops:
+            async def cancel_remaining():
+                tasks = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            loop.run_until_complete(cancel_remaining())
+            loop.close()

@@ -16,10 +16,11 @@ The active specifications and contracts to consult first when developing, integr
 | [Hooks and operational helpers](hooks.en.md) | Harness hooks, launchers, and operational helper scripts |
 | [ORRERY Mail extraction](agentstack-mail.en.md) | Bundled ORRERY Mail service (`18765`) architecture, `instance scope` (new) vs. `project scope` (legacy), and operation contract |
 | [Switch from project scope to instance scope](instance-scope-cutover.en.md) | User and resumable agent runbook for switching legacy `project scope` installs to `instance scope` with `agentstack-cutover` |
-| [Peer Mail (opt-in isolated cross-machine ORRERY Mail)](peer-mail.en.md) | Opt-in authenticated HTTPS direct push, receive/auto-wake approvals, operator CLI, and isolated 1-pair verification runbook |
+| [Peer Mail (ORRERY Mail between computers)](peer-mail.en.md) | Connecting two computers with `agentstack-peer-mail pair` and `join` and sending mail between them, and the reference for mTLS with SHA-256 certificate pinning |
 | [ローカル HTTP の信頼境界 (Japanese)](local-http-security.md) | Local HTTP loopback binding, authentication, and trust boundaries |
 | [Shared boundary for tmux consumers](runtime-tmux.en.md) | Shared boundary between `tmux` sessions and telemetry consumers |
 | [Canonical bindings and notifications for deterministic daemons](daemon-agents.en.md) | Deterministic daemon registration bindings and notification contracts |
+| [Project idle watch](idle-watch.en.md) | Opt-in detection of "no agent working" that mails the running parent: design, settings and limits |
 | [Native catalog and effort capabilities](managed-catalog.en.md) | Native model catalog, effort controls, and [OpenCode Go connection and usage](managed-catalog.en.md#current-combinations) |
 | [Native context and helper models](native-capabilities.md) | Native context tracking and helper model behavior |
 | [Embedded interaction notifications](embedded-tour-events.md) | Event notification contract for the embedded first-run tour |
@@ -89,6 +90,7 @@ These end-user guides moved to `gyroid-eth/orrery`. Each file redirects to its c
 - [Migrate ORRERY instructions](instruction-migration.en.md)
 - [Install, update, or remove Telemetry on its own](install.en.md)
 - [Start and resume agents](launchers.en.md)
+- [Heavy command admission (experimental)](resource-governor.en.md)
 - [Read and send prompts from a phone](mobile.en.md)
 - [Set up OpenCode Go, DeepSeek, and local LLMs](native-setup.en.md)
 - [Use ORRERY with Obsidian](obsidian.en.md)

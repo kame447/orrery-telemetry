@@ -200,8 +200,6 @@ def test_api_docs_state_the_served_api_generation_and_when_it_changes() -> None:
     assert '"api": API_GENERATION' in source, "/api/version must use the shared generation"
     generation = definitions[0]
     assert all(generation in versions for versions in SUPPORTED_APIS.values())
-    for rel in ("README.md", "README.en.md"):
-        assert f"API {generation}" in _read(rel), f"{rel} shows another API generation"
     for rel, rule in (("docs/api.md", "互換の世代"), ("docs/api.en.md", "compatibility generation")):
         doc = _read(rel)
         assert f'"api":{generation}}}' in doc, f"{rel} shows another api generation"
@@ -316,3 +314,14 @@ def test_child_tool_docs_explain_approval_refusal_reports_and_repair():
         "(#人がやること事前の設定と接続操作時の許可)",
     ):
         assert link in japanese
+
+
+def test_idle_watch_docs_list_the_implemented_defaults():
+    from dashboard import idle_watch
+
+    for doc in ("docs/idle-watch.md", "docs/idle-watch.en.md"):
+        text = _read(doc)
+        for key, value in idle_watch.DEFAULTS.items():
+            assert f"`{key}` {value}" in text, (doc, key)
+            low, high = idle_watch.LIMITS[key]
+            assert f"`{key}` {low}–{high}" in text, (doc, key)

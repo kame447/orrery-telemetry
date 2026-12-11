@@ -4,9 +4,16 @@
 
 This guide moved to the ORRERY documentation. [Read this guide in ORRERY](https://github.com/gyroid-eth/orrery/blob/master/docs/en/chatgpt-mcp.md).
 
-The read-only adapter supports legacy API generations 37–50, 52, 53 and 55–84, and fresh generations 34–50, 52, 53 and 55–84.
+The read-only adapter supports legacy API generations 37–50, 52, 53 and 55–85, and fresh generations 34–50, 52, 53 and 55–85.
 
 <a id="compatibility-and-exposed-scope"></a><a id="public-fields"></a><a id="manual-operation"></a><a id="secure-mcp-tunnel-configuration"></a>
 <a id="prove-the-connected-endpoint-is-read-only"></a><a id="tests-and-verification-boundaries"></a>
 
 For instructions to a test fresh Mail instance, see the separate [phase-two adapter](FRESH_MESSAGES.en.md). The original entrypoint remains read-only.
+
+## Approve a send through the existing local gateway
+
+When sending is enabled on `orrery_chatgpt_mcp.server`, `orrery_message_preview` returns the recipient, subject, full body and a UTC deadline in `expires_at_utc`. Review the content and deadline that ChatGPT shows before approving that preview. Previews expire after ten minutes or when the gateway restarts.
+
+- If you receive `preview_not_found`, that commit call sent nothing. Once you know the message has not been sent, ask for a new preview of the same recipient and text, review the new content and deadline, and approve it again. If approval on the Mac is enabled, the new preview needs its own approval.
+- If you lose the send response or receive `outcome_unknown`, check `orrery_message_status` using the original `idempotency_key`. Hold off on sending again or creating another preview while delivery is uncertain.

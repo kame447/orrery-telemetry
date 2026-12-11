@@ -16,10 +16,11 @@
 | [Hooks と運用 helper](hooks.md) | 各ハーネス向けフック・ランチャー・運用補助スクリプトの仕様 |
 | [ORRERY Mail extraction](agentstack-mail.md) | 同梱 ORRERY Mail サーバー（`18765`）の構成・`instance scope`（新しい方式）と `project scope`（古い方式）・運用契約 |
 | [project scope → instance scope の切り替え](instance-scope-cutover.md) | 既存の `project scope`（古い方式）環境を `agentstack-cutover` で `instance scope`（新しい方式）へ切り替える手順・agent 向け中断復旧 |
-| [Peer Mail（オプトイン隔離マシン間 ORRERY Mail）](peer-mail.md) | オプトイン認証付き HTTPS 直接 push・受信/自動起床承認・オペレーター CLI・隔離 1 ペア検証手順 |
+| [Peer Mail（コンピューター間の ORRERY Mail）](peer-mail.md) | `agentstack-peer-mail pair` と `join` で 2 台のコンピューターをつないで Mail を送る手順と、mTLS＋証明書 SHA-256 ピン留めの仕様 |
 | [ローカル HTTP の信頼境界](local-http-security.md) | loopback 待ち受け・認証・アクセス境界のセキュリティ契約 |
 | [tmux consumer の共有境界](runtime-tmux.md) | `tmux` セッションと観測コンシューマー間の共有仕様 |
 | [決定的 daemon の正規 binding と通知](daemon-agents.md) | 常駐デーモンの正規登録バインディングと通知契約 |
+| [project idle watch](idle-watch.md) | 全エージェント非稼働を検知して稼働中の親へ Mail で知らせる opt-in 機能の設計・設定・制限 |
 | [Native catalog and effort capabilities](managed-catalog.md) | Native モデルカタログ・Effort 能力（[OpenCode Go の接続と利用枠](managed-catalog.md#現在の組合せ)） |
 | [Native context and helper models](native-capabilities.md) | Native コンテキスト管理とヘルパーモデルの仕様 |
 | [Embedded interaction notifications](embedded-tour-events.md) | 初回ガイド（Your first flight）の組み込み操作イベント通知契約 |
@@ -90,6 +91,7 @@
 - [ORRERY の指示を移行する](instruction-migration.md)
 - [Telemetry 単体を導入・更新・削除する](install.md)
 - [agent を起動・再開する](launchers.md)
+- [重い処理の負荷制御（試験導入）](resource-governor.md)
 - [スマホで見る・指示を送る](mobile.md)
 - [OpenCode Go・DeepSeek・Local LLM を設定する](native-setup.md)
 - [Obsidian と一緒に使う](obsidian.md)

@@ -554,6 +554,11 @@ def test_open_long_mail_refresh_and_poll_keep_reader_position(phone):
 
 def test_tool_group_keyboard_keeps_position_open_state_and_nodes_on_poll(phone):
     client, js, wait, state = phone
+    # A working agent's current tools are rendered as Steps. This fixture
+    # exercises the fallback group for older records without step metadata.
+    state['snapshot']['agents'][0]['act_state'] = 'wait'
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    wait("OrreryMobileAgent.forName('SampleAgent')?.state==='wait'")
     state['events'].extend(dict(id='tool-'+str(i),kind='tool',role='assistant',text=t,ts='2026-01-01T08:45:00Z')
                            for i,t in enumerate(['Read','Bash','Read','Edit','Read','Bash']))
     wait("document.querySelector('.conversation-tool-group')!==null",8)
@@ -1277,10 +1282,19 @@ def test_expanded_terminal_tail_fills_phone_and_retains_all_120_lines(phone, pro
     state['preview_text'] = text
     js("document.querySelector('.reader-bar [aria-label=Terminal]').click()")
     wait("document.querySelector('#terminal-output')?.textContent.startsWith('000')===true")
-    got = js("""(()=>{const p=document.querySelector('#terminal-output'),r=p.getBoundingClientRect(),bar=document.querySelector('.reader-bar').getBoundingClientRect();return {text:p.textContent,top:r.top,bar:bar.bottom,height:r.height,visible:innerHeight,scroll:p.scrollHeight,at:p.scrollTop}})()""")
-    assert got['text'] == text
-    assert got['top'] <= got['bar'] + 16
-    assert got['height'] >= got['visible'] * .8
+    assert js("document.querySelector('#terminal-output').textContent") == text
+    got = js("""(()=>{const p=document.querySelector('#terminal-output'),r=p.getBoundingClientRect();
+        const bar=document.querySelector('.reader-bar').getBoundingClientRect();
+        const meta=document.querySelector('.reader-terminal-meta').getBoundingClientRect();
+        const input=document.querySelector('.reader-input-bar').getBoundingClientRect();
+        return {top:r.top,bar:bar.bottom,bottom:r.bottom,metaTop:meta.top,metaBottom:meta.bottom,
+                inputTop:input.top,height:r.height,scroll:p.scrollHeight,at:p.scrollTop};
+    })()""")
+    # The tail and its metadata fill the space between the header and input
+    # dock, whose heights depend on the viewport and displayed controls.
+    assert -1 <= got['top'] - got['bar'] <= 16, got
+    assert abs(got['bottom'] - got['metaTop']) <= 1, got
+    assert -1 <= got['inputTop'] - got['metaBottom'] <= 16, got
     assert got['scroll'] > got['height']
     assert abs(got['scroll'] - got['height'] - got['at']) <= 2
 
@@ -1752,6 +1766,54 @@ def test_input_bar_growth_and_review_keep_the_held_terminal_character(phone):
         assert after['text']==before['text'] and after['observed']==before['observed']
         assert after['following'] is False
     assert not any(op=='commit' for op,_ in state['calls'])
+
+
+@pytest.mark.parametrize('view', ['Conversation', 'Terminal'])
+@pytest.mark.parametrize('panes', [1, 2])
+def test_refresh_panes_keeps_the_view_it_was_pressed_in(phone, view, panes):
+    _, js, wait, state = phone
+    state['targets'] = []
+    js('OrreryMobileTerminal.close()')
+    wait("!document.querySelector('#terminal-sheet').open&&history.state?.orreryConversation!==true")
+    js("OrreryMobileTerminal.open('SampleAgent')")
+    wait("document.querySelector('.reader-pane-recovery')!==null")
+    selected = f"document.querySelector('.reader-bar [aria-label={view}]').getAttribute('aria-pressed')==='true'"
+    js(f"document.querySelector('.reader-bar [aria-label={view}]').click()")
+    assert js(selected)
+    state['targets'] = two_pane_targets()[:panes]
+    js("document.querySelector('.reader-pane-recovery').click()")
+    if panes == 2:
+        wait("document.querySelectorAll('.terminal-choices button').length===2")
+        assert js(selected)
+        # Both choices are tappable: neither sits under the input bar.
+        assert js("""[...document.querySelectorAll('.terminal-choices button')].every(b=>{
+            const r=b.getBoundingClientRect();
+            return b.contains(document.elementFromPoint(r.x+r.width/2,r.bottom-4))})""")
+        js("document.querySelectorAll('.terminal-choices button')[1].click()")
+    wait("document.querySelector('#terminal-text')?.disabled===false")
+    assert js(selected)
+
+
+def test_refresh_panes_after_a_pane_change_keeps_the_reading_position(phone):
+    _, js, wait, state = phone
+    state['events'] = [dict(id=f'event-{i}', kind='text', role='assistant', text=f'Recorded line {i}\n\n' + 'Longer detail. ' * 20,
+                            ts='2026-01-01T08:45:00Z') for i in range(20)]
+    state['targets'] = two_pane_targets()[:1]
+    js('OrreryMobileTerminal.close()')
+    wait("!document.querySelector('#terminal-sheet').open&&history.state?.orreryConversation!==true")
+    js("OrreryMobileTerminal.open('SampleAgent')")
+    wait("document.querySelector('#terminal-text')?.disabled===false")
+    wait("document.querySelector('.conversation-list')?.textContent.includes('Recorded line 19')")
+    js("""const list=document.querySelector('.conversation-list');
+        list.scrollTop=300;list.dispatchEvent(new Event('scroll'));window.__list=list;""")
+    state['targets'][0]['revision'] = 'changed-revision'
+    wait("document.querySelector('.reader-pane-recovery')!==null", 8)
+    top = js('__list.scrollTop')
+    js("document.querySelector('.reader-pane-recovery').click()")
+    wait("document.querySelector('#terminal-text')?.disabled===false")
+    assert js("document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')==='true'")
+    assert js("__list===document.querySelector('.conversation-list')")
+    assert abs(js('__list.scrollTop') - top) <= 1, (js('__list.scrollTop'), top)
 
 
 def test_input_bar_confirmation_uses_the_prepared_destination_label(phone):

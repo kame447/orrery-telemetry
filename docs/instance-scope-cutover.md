@@ -30,6 +30,8 @@
    ```
    管理下のサービスを止め、`"$HOME_DIR/runtime/cutover-maintenance.json"` にメンテナンス印を書き、バックアップを作成して切り替え、**Mail を最初、他サービス、autostart/timer を最後** の順で再起動して印を消します。
 
+実行系の `run` と `rollback` は同じ home の `runtime/cutover-wrapper.lock` で排他します。終了後もファイルは残るため、存在だけでは稼働中を意味しません。削除して競合を回避しないでください。低レベル CLI や通常更新を含む他の writer は別途止める必要があります。
+
 ## 成功したとき
 
 `status: "CUTOVER_COMPLETE"`、`backup: "<パス>"`、`restarted: [...]` が返ります。rollback コマンドは表示されず、**Mail が再び動き出した後は、このツールでは元に戻せません**（`Once Mail is running again, this tool cannot roll the cutover back.`）。
@@ -52,7 +54,7 @@
   rollback: bin/agentstack-cutover rollback --home <home> --backup <backup>
   ```
   `bin/agentstack-cutover` はインストール先（既定 `$HOME/.agentstack`）からの相対パスです。`$HOME/.agentstack` へ移動して実行するか、`"$HOME_DIR/bin/agentstack-cutover" rollback --home "$HOME_DIR" --backup "<backup>" --json` として実行します。
-- **バックアップが無い失敗、または切り替え・ロールバック完了後の再起動失敗**では、rollback 行は出ず `recovery_steps` が表示されます。上から順にそのまま実行します。
+- **安全に復旧起動できることを確認した失敗**では、rollback 行は出ず `recovery_steps` が表示されます。上から順に実行します。両方が空の場合は状態不明としてサービスを起動せず、人へ確認します。
 - **`CUTOVER_ROLLED_BACK`** は、すでに元へ戻してサービスも再起動済みです。出力に rollback 行が付いていても **再実行しません**。
 
 ---
@@ -68,7 +70,7 @@
 - **agent が自分で実行してよい操作は次の 4 つだけ**:
   1. 読み取り専用の確認（`cutover-maintenance.json`、`run-*/manifest.json` の `phase`、`preflight --json`、`run --dry-run --json`、`mailctl status`、`doctor`、`selftest`）
   2. `run --json` の実行・再実行（利用者の承認と writer 停止後）
-  3. ツールが表示した `rollback_command`（または `manifest.json` が `phase=publishing` の場合の `rollback --json`）の実行
+  3. ツールが表示した `rollback_command`（または唯一の対応する `manifest.json` が `phase=publishing` の場合の `rollback --json`）の実行
   4. ツールが表示した `recovery_steps`（または下の「サービス復旧手順」）の順次実行
 - **次の操作は自分でやらず、必ず人へ渡す（確認・操作を依頼する）**:
   - **利用者の常駐 bot・agent session・tmux・外部 writer を止めること**（`CUTOVER_ACTIVE_WRITER` が出たら、停止対象の一覧とコマンドを示して人へ止めてもらう。自分自身が停止対象 tmux 内にいる場合も同様）
@@ -79,7 +81,7 @@
 
 ### 最初に必ず行う状態判別（中断・session 切断後の再開入口）
 
-作業を始める前、または前の実行が途中で落ちた・出力を失った場合は、**`preflight` やサービス起動の前に** 次の 2 箇所だけを読み取り専用で調べます。
+作業を始める前、または前の実行が途中で落ちた・出力を失った場合は、**`preflight` やサービス起動の前に** 次の 2 箇所を読み取り専用で調べます。メンテナンス印やバックアップの存在だけでは、安全な復旧起動の証拠にはなりません。
 
 ```sh
 HOME_DIR="${AGENTSTACK_HOME:-$HOME/.agentstack}"
@@ -100,16 +102,16 @@ done
 | 観測された状態 | 起きていたこと | 次の 1 手 |
 | --- | --- | --- |
 | sentinel があり、記録された `pid` が生存中で `agentstack-cutover` / `cutover_wrapper.py` である（`ps -p <pid>` で確認） | 別の切り替え／ロールバックが実行中 | **二重実行しない。** 終了を待ってからもう一度状態判別を行う。 |
-| いずれかの `run-*/manifest.json` が `phase=publishing` | 公開の途中で中断され、ファイルが途中状態の可能性がある | **サービスを起動しない。** そのまま次を実行してロールバックする:<br>`"$HOME_DIR/bin/agentstack-cutover" rollback --home "$HOME_DIR" --backup "<その run-* の絶対パス>" --json`<br>成功後（`CUTOVER_ROLLED_BACK` / `ALREADY_ROLLED_BACK`）に `preflight --json` で確認し、原因を直して `run --dry-run --json` からやり直す。 |
-| sentinel があり、対象（または最新）の `manifest.json` が `phase=committed` で、サービスが停止中または一部未起動 | **切り替え自体はディスク上で完了**したが、サービス再起動中（`RESTART_FAILED` 等）に止まった | **ロールバックしない。** 下の「サービス復旧手順」で **Mail を最初に** 起動し、残りのサービスを起動して sentinel を消す。続けて `preflight --json` で `ALREADY_INSTANCE` を確認して完了とする。 |
-| sentinel があり、`run-*/manifest.json` が 1 件も無い（バックアップ空または未作成） | `apply` が live ファイルを書き換える前に止まった（`STOP_RESTORE_FAILED`、停止中の中断、`APPLY_BLOCKED` 後の再起動失敗など） | **ディスク上の DB・設定は無傷。** 下の「サービス復旧手順」で Mail から順にサービスを起動し、sentinel を消してから `preflight --json` → `run --dry-run --json` へ進む。 |
-| sentinel があり、対象の `manifest.json` が `phase=rolled-back` | ロールバック自体は完了したが、再起動中（`ROLLBACK_RESTART_FAILED`）に止まった | **再ロールバックしない。** 下の「サービス復旧手順」で Mail から順にサービスを起動し、sentinel を消してから `preflight --json` へ進む。 |
+| 今回の処理と対応する唯一の `run-*/manifest.json` が `phase=publishing` | 公開の途中で中断され、ファイルが途中状態の可能性がある | **サービスを起動しない。** そのまま次を実行してロールバックする:<br>`"$HOME_DIR/bin/agentstack-cutover" rollback --home "$HOME_DIR" --backup "<その run-* の絶対パス>" --json`<br>成功後（`CUTOVER_ROLLED_BACK` / `ALREADY_ROLLED_BACK`）に `preflight --json` で確認し、原因を直して `run --dry-run --json` からやり直す。 |
+| sentinel があり、今回の処理に対応する `manifest.json` が `phase=committed` | 切り替え完了の候補。古い記録や不一致もあり得る | **ロールバックしない。** 今回の出力に `recovery_steps` があれば従う。出力がない、記録の対応が不明、または手順が空なら人へ渡し、起動しない。 |
+| sentinel があり、`run-*/manifest.json` が 1 件も無い | 未公開、部分的なバックアップ、記録の欠落を区別できない | `recovery_steps` が確認できない限り、人へ渡す。DB・設定が無傷と推定して起動しない。 |
+| sentinel があり、今回の処理に対応する `manifest.json` が `phase=rolled-back` | 復元完了の候補 | **再ロールバックしない。** 今回の `recovery_steps` が確認できなければ人へ渡す。 |
 | sentinel があるが `scope-migration-backups` が読めない、または新旧 manifest の判別がつかない | 状態が曖昧 | **その場で止まり、人へ報告する。** `cutover-maintenance.json` の内容と `run-*/manifest.json` の `phase` 一覧をそのまま渡す。 |
 | sentinel が無い | 中断中の切り替えは無い | `"$HOME_DIR/bin/agentstack-cutover" preflight --home "$HOME_DIR" --json` を実行し、**最上位の `result` ではなく `cutover.result` と `cutover.reason` を見る**:<br>- `cutover.result == "not-needed"`（`cutover.reason` が `"ALREADY_INSTANCE"` または `"FRESH_INSTALL"`。最上位の `result` は `"ready"` のまま）→ すでに完了（または不要）。稼働確認をして終了。<br>- `cutover.result == "ready"` → `run --dry-run --json` へ進む。<br>- `cutover.result` が `"blocked"` / `"unknown"` → `reasons[]` の `fix` を見て対処（人の判断が要るものは人へ）。 |
 
 ### サービス復旧手順（sentinel が残っており、ロールバック不要な場合）
 
-前のエラー出力に `recovery_steps` が残っていれば、その番号どおりに実行します。出力を失っている場合は、`install-state.json`（および導入済みなら `integrations/codex_app/install-state.json`）に記録されたサービスを **Mail 最初・autostart/timer 最後** の順で起動します。
+前のエラー出力に `recovery_steps` が残っていれば、その番号どおりに実行します。手順が空、または出力を失った場合は、人が DB・バックアップ・今回の処理の整合性と他の処理が稼働していないことを確認するまで起動しません。以下は確認済みの復旧手順の例です。
 
 1. **Mail を最初に起動し、応答を待つ**（stop marker の解除も兼ねる）:
    ```sh
@@ -134,19 +136,23 @@ done
 | `STOP_FAILED` | 何も公開していない。止めたサービスは再起動済み・sentinel 削除済み | `error` を直して `run --json` をやり直す | 不要（backup なし） |
 | `STOP_RESTORE_FAILED` | 停止に失敗し、復旧起動にも失敗。サービス停止中・sentinel 残存・backup なし | `recovery_steps`（または上の「サービス復旧手順」）を順に実行する | 不可（backup なし） |
 | `CUTOVER_ROLLED_BACK` | 公開・検証に失敗し、自動で元に戻してサービス再起動済み・sentinel 削除済み | 原因を直して人へ確認後に `run --json` をやり直す。**表示される rollback 行は再実行しない** | 既に戻っている |
-| `CUTOVER_RECOVERY_REQUIRED` | 公開の途中で止まった。サービス停止中・sentinel は `recovery_required` | `rollback_command` があれば `rollback --json`（checkout 外なら `"$HOME_DIR/bin/agentstack-cutover" rollback ...`）、無ければ `recovery_steps` を順に実行する。どちらも無ければ上の「状態判別」へ | backup（`phase=publishing`）があれば可 |
+| `CUTOVER_RECOVERY_REQUIRED` | 公開の中断、または最終 CLI 判定・終了コード・出力ストリーム・backup 証拠の不整合。サービス停止中・sentinel は `recovery_required` | `rollback_command` があれば `rollback --json`（checkout 外なら `"$HOME_DIR/bin/agentstack-cutover" rollback ...`）、無ければ `recovery_steps` を順に実行する。どちらも無ければサービスを停止したまま人へ相談 | backup（`phase=publishing`）があれば可 |
 | `RESTART_FAILED` | 切り替え（または `APPLY_BLOCKED` 等）後のサービス再起動に失敗。一部サービス停止中・sentinel 残存 | **ロールバックしない。** `recovery_steps`（または上の「サービス復旧手順」）を順に実行し、最後に `preflight --json` で状態確認。手順が出ていなければ人へ相談 | 不可（rollback は勧めない） |
-| `ROLLBACK_STOP_FAILED` | rollback がサービスを止められなかった。sentinel 残存 | 原因を確認（writer 停止が要れば人へ）し、同じ `rollback` をやり直す | 可（rollback 行） |
+| `ROLLBACK_STOP_FAILED` | rollback がサービスを止められなかった。sentinel 残存 | 原因を確認（writer 停止が要れば人へ）。対応する唯一の publishing バックアップが確認できる場合のみ再実行 | 可（rollback 行） |
 | `ROLLBACK_STOP_RESTART_FAILED` | rollback が書き込み前に拒否され、その後の再起動にも失敗。切り替えは残っている | `recovery_steps` を順に実行してサービスを戻し、人へ相談する | 不可（rollback は勧めない） |
-| `ROLLBACK_FAILED` | rollback に失敗。サービス停止中・sentinel 残存 | `error` を確認。writer 停止が要る・manifest 不一致なら人へ渡す。解消できれば同じ `rollback` を再実行 | 可（rollback 行） |
+| `ROLLBACK_FAILED` | rollback に失敗。サービス停止中・sentinel 残存 | `error` を確認。writer 停止が要る・manifest 不一致なら人へ渡す。対応する唯一の publishing バックアップが確認できる場合のみ再実行。それ以外は人へ渡す | 可（rollback 行） |
 | `ROLLBACK_RESTART_FAILED` | rollback は終わったが再起動に失敗。サービス停止中・sentinel 残存 | **再ロールバックしない。** `recovery_steps`（または上の「サービス復旧手順」）を順に実行する | 不可（既に戻っている） |
 
-### `BLOCKED` の `reason` 6 種類（事前検査以外の停止）
+### `BLOCKED` の `reason`（事前検査以外の停止）
 
 `status` が `"BLOCKED"` のときは `reason` を見ます。
 
 | `reason` | 何が起きたか | 次の 1 手 |
 | --- | --- | --- |
+| `CUTOVER_BUSY` | 同じ home の切り替え・復元が実行中 | 重複実行しない。終了後に状態判別する。ロックファイルを削除しない。 |
+| `CUTOVER_LOCK_UNSAFE` | 排他ロックの安全性を確認できない | サービスを停止せず、人へ確認する。 |
+| `CUTOVER_MAINTENANCE_PRESENT` | 未解決のメンテナンス印がある | 印を上書き・削除せず状態を確認する。復元は、対応する唯一の publishing バックアップが確認できる場合のみ進める。 |
+| `CUTOVER_BACKUP_NOT_SELECTED` | 復元対象を安全に特定できない | バックアップを保持し、人へ確認する。 |
 | `CUTOVER_ACTIVE_WRITER` | 常駐 bot・agent session・tmux など、コマンドが止めない writer が動いている | `dry-run` の `stage` も確認する（`"ok"` なら変換予行は通過済み）。**`active_writers` 一覧を示して人に止めてもらい**、停止確認後に `run --dry-run --json` → `run --json` を進める。 |
 | `CUTOVER_STAGE_FAILED` | コピーでの変換予行（`rehearse`）が失敗した（サービス未停止） | `detail`（例: `CANONICAL_PROJECT_REQUIRED`、`PLAN_BLOCKED (ACTIVE_RESERVATIONS)`、`CUTOVER_SIGNALS_PENDING`）を直してやり直す。 |
 | `CUTOVER_SOURCE_REQUIRED` | `~/.agentstack/` の切り替え用ファイルまたは記録済み Mail 仮想環境が不完全 | 対応版の `./scripts/install.sh`（または `update.sh`）をやり直す。 |
@@ -157,6 +163,8 @@ done
 ### 事前検査（`preflight`）が `blocked` / `unknown` のとき
 
 `preflight --json` の `reasons[]` にある `code`・`message`・`fix` を確認します。よく出る理由と対処:
+
+- **`PREFLIGHT_OUTPUT_INVALID`**: 下位 CLI の出力が欠落・不正、または終了コードと `cutover` 判定が不一致。サービスを止めず、下位 CLI の出力と終了コードを調べてから再実行する。
 
 - **`CAPABILITY_MISSING_INSTANCE_ORIGIN_KEY_V1` / `CAPABILITY_MISSING_DASHBOARD_INSTANCE_RESUME_V1`**: 対応版チェックアウトから `./scripts/install.sh --mail auto`（または `--update-mail`）で Mail と Dashboard を更新・再起動する。
 - **`CAPABILITY_MISSING_COCKPIT_CLEAN_ENV_V1`**: 稼働中または登録済みの Cockpit を対応版へ更新・再起動するか、未更新の Cockpit を停止してから再検査する（Cockpit 未導入・停止中なら不要）。
