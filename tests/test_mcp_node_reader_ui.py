@@ -33,7 +33,7 @@ EDGES = [{"source": NORMAL["name"], "target": agent["name"], "kind": "to", "coun
          for agent in (MCP, OTHER)]
 
 
-def fixture_page(target, older):
+def fixture_page(target, older, *, viewer_bcc=False):
     recipient = {"mail_agent_id": 17, "name": "FixtureTo", "kind": "to",
                  "read_ts": STAMP, "ack_ts": None, "notified_ts": None}
     message = {"id": 108, "direction": "outgoing", "sender": {"name": "FixtureSender"},
@@ -41,6 +41,8 @@ def fixture_page(target, older):
                                           "kind": "cc", "read_ts": None, "ack_ts": STAMP}],
                "created_at": STAMP, "subject": "Fixture subject", "body_md": BODY,
                "ack_required": True, "reply_to": None, "subject_truncated": False, "body_truncated": False}
+    if viewer_bcc:
+        message["recipients"].append({**recipient, "mail_agent_id": 19, "name": "FixtureViewer", "kind": "bcc"})
     if target == OTHER:
         return {"ok": True, "target": {"mail_instance_id": target["mail_instance_id"], "mail_agent_id": 42},
                 "observed_at": STAMP, "messages": [{**message, "subject": "Other subject", "body_md": "Other body"}],
@@ -137,7 +139,7 @@ def serve(mode, capability=True, external_first=None):
                     return self.send({"ok": False}, state["older_code"])
                 if state["code"] != 200 or target is None:
                     return self.send({"ok": False}, state["code"] if target else 404)
-                return self.send(fixture_page(target, params.get("cursor") == ["older/+page"]))
+                return self.send(fixture_page(target, params.get("cursor") == ["older/+page"], viewer_bcc=mode == "global"))
             if mobile:
                 if path in assets:
                     asset, mime = assets[path]
@@ -266,11 +268,14 @@ def test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui(mode):
         wait("document.querySelector('.mail-node-body')?.textContent.includes('Fixture-only')")
         assert js("document.querySelector('.mail-node-body').textContent") == BODY
         assert not js("document.querySelector('.mail-node-body img')!==null")
-        assert js("Array.from(document.querySelectorAll('.mail-node-recipients strong'),x=>x.textContent)") == [
-            "To FixtureTo", "Cc FixtureCc"]
+        recipient_labels = ["To FixtureTo", "Cc FixtureCc"]
+        recipient_records = [["No record", STAMP, "No record"], ["No record", "No record", STAMP]]
+        if mode == "global":
+            recipient_labels.append("Bcc FixtureViewer")
+            recipient_records.append(["No record", STAMP, "No record"])
+        assert js("Array.from(document.querySelectorAll('.mail-node-recipients strong'),x=>x.textContent)") == recipient_labels
         assert js("Array.from(document.querySelectorAll('.mail-node-recipients li'),row=>"
-                  "Array.from(row.querySelectorAll('dd'),dd=>dd.querySelector('time')?.dateTime||dd.textContent))") == [
-            ["No record", STAMP, "No record"], ["No record", "No record", STAMP]]
+                  "Array.from(row.querySelectorAll('dd'),dd=>dd.querySelector('time')?.dateTime||dd.textContent))") == recipient_records
         assert js("document.querySelector('.mail-node-card-head time').dateTime") == STAMP
         assert js("document.querySelector('.mail-node-direction').textContent") == "Sent"
         assert js("(()=>{const d=document.querySelector('#mail-node-reader');return d.clientWidth<=innerWidth&&"
