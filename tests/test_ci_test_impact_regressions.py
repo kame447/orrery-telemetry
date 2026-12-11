@@ -15,7 +15,13 @@ TEST_BODY = "def test_fixture():\n    assert True\n"
 PANE_COMPANIONS = (*ci_test_scope.PANE_REPLAY_TESTS, *ci_test_scope.SMOKE_TESTS)
 TERMINAL_TEST = "tests/test_terminal_state.py"
 TERMINAL_FUNCTION = "test_codex_accepts_wrapped_task_name_with_percentage_left"
-TERMINAL_CONSUMERS = (TERMINAL_TEST, "tests/test_harness_activity.py", *ci_test_scope.SMOKE_TESTS)
+TERMINAL_CONSUMERS = (
+    TERMINAL_TEST,
+    "tests/test_harness_activity.py",
+    "tests/test_service_label_isolation.py",
+    "tests/test_standalone_entrypoints.py",
+    *ci_test_scope.SMOKE_TESTS,
+)
 TERMINAL_BEFORE = f"def {TERMINAL_FUNCTION}():\n    assert 'before' == 'before'\n"
 TERMINAL_AFTER = TERMINAL_BEFORE.replace("'before'", "'after'")
 
