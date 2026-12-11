@@ -204,7 +204,8 @@ def test_global_http_requires_operator_and_keeps_the_selected_viewpoint(tmp_path
 
         def read(self, params):
             calls.append(params)
-            return {'data': {'ok':True, 'messages':[]}}
+            return {'data': {'ok':True, 'messages':[],
+                             'target': {'mail_instance_id': INSTANCE, 'mail_agent_id': params['target_agent_id']}}}
 
     monkeypatch.setitem(global_backend.OPERATOR_API, 'RuntimeOperator', Operator)
     monkeypatch.setenv('AGENTSTACK_HOME', str(home))
@@ -221,3 +222,20 @@ def test_global_http_requires_operator_and_keeps_the_selected_viewpoint(tmp_path
         code, _, raw = get(port, '/api/version', headers)
         assert code == 200 and json.loads(raw)['capabilities']['mail_node_history'] == 1
     assert calls == [dict(kind='node_history', target_agent_id=1, view_as_agent_id=2, limit=30, cursor=None)]
+
+
+def test_mobile_history_echoes_the_normalized_uuid_from_its_roster(reader):
+    stored = '11111111-1111-1111-1111-111111111111'
+    with closing(sqlite3.connect(reader)) as con, con:
+        con.execute('UPDATE mail_instances SET instance_id=? WHERE id=1', (stored,))
+    with serving(dashboard_http_fixture(server)) as upstream:
+        config = mobile_relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443', upstream_port=upstream)
+        with serving(mobile_relay.make_server(config, test_port=0)) as port:
+            status, _, raw = get(port, MOBILE_PATH + query(INSTANCE, limit=1), OWNER_HEADERS)
+            assert status == 200, raw
+            page = json.loads(raw)
+            assert page['target'] == {'mail_instance_id': INSTANCE, 'mail_agent_id': 1}
+            assert page['messages'][0]['id'] == 5
+            status, _, raw = get(port, MOBILE_PATH + query(stored, limit=1, cursor=page['next_cursor']), OWNER_HEADERS)
+            assert status == 200, raw
+            assert json.loads(raw)['target']['mail_instance_id'] == stored

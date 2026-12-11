@@ -18596,6 +18596,16 @@ class Handler(BaseHTTPRequestHandler):
                 with _db() as con:
                     payload = graph_data.node_history_page(con, _project_key(), params, runtime=RUNTIME_DIR,
                                                            surface=surface)
+            target = payload["target"]
+            if (
+                external_mcp.instance_id(target["mail_instance_id"])
+                != external_mcp.instance_id(params["mail_instance_id"])
+                or target["mail_agent_id"] != params["mail_agent_id"]
+            ):
+                raise node_history.ReadError(503, "mail_node_history_unavailable")
+            # Mobile's roster can normalize a stored UUID before requesting it.
+            # Echo its validated spelling so the UI's response identity check agrees.
+            target["mail_instance_id"] = params["mail_instance_id"]
         except node_history.ReadError as exc:
             status, payload = exc.status, {"ok": False, "error": str(exc)}
         except Exception as exc:
