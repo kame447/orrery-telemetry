@@ -106,6 +106,7 @@ class Backend:
                 graph_ids={a.id:dict(name=a.name) for a in owner.records.values()} if result.get('topology_only') else None
             if route == '/api/graph':
                 instance = context['mail_instance_id']
+                result['mail_reader_scope'] = self.reader.scope(instance)
                 external_ids = external_mcp.load_bindings(Path(context['root']) / 'external-mcp', 'fresh', instance)
                 for node in result['nodes']:
                     node.update(external_mcp.display_fields(node['mail_agent_id'], external_ids, instance))
@@ -213,7 +214,8 @@ class Backend:
                         row.update(fact,observation=dict(state='observed',age_ms=round(age*1000),reason=None))
                 row.update(external_mcp.display_fields(row['mail_agent_id'], external_ids, instance))
                 if row['running'] is not True:row.pop('session_action_revision',None)
-            return dict(mail_instance_id=context['mail_instance_id'], agents=rows,
+            instance = context['mail_instance_id']
+            return dict(mail_instance_id=instance, agents=rows, mail_reader_scope=self.reader.scope(instance),
                         observation_truncated=len(contexts)>128, capabilities={'mail_node_history': 1})
         finally:await runtime.close()
 

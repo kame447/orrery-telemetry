@@ -104,8 +104,9 @@ async function loadRoster(){
  if(generation!==session.epoch)return;
  deckTicker.settle();
  roster=all;runtime=window.OrreryRuntimeNode.adapt(roster,observations);selector.replaceChildren(E('option','','Choose a viewpoint'));selector.firstChild.value='';
- for(const row of roster){const o=E('option','',row.name+' · #'+row.agent_id);o.value=row.agent_id;selector.append(o);}
- if(viewer&&roster.some(a=>a.agent_id===viewer))selector.value=viewer;
+ const viewpoints=roster.filter(row=>!row.retired_at);
+ for(const row of viewpoints){const o=E('option','',row.name+' · #'+row.agent_id);o.value=row.agent_id;selector.append(o);}
+ if(viewer&&viewpoints.some(a=>a.agent_id===viewer))selector.value=viewer;
  else if(viewer){viewer=null;clearMail();}
  mail.setViewer(viewer);renderRoster();if(before)say('Roster is limited to 10,000 agents. Narrow the server inventory before continuing.');
 }
