@@ -234,6 +234,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: required-browser-junit
+          overwrite: true
           path: ${{ runner.temp }}/required-browser.xml
           if-no-files-found: error
 

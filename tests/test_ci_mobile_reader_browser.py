@@ -36,6 +36,7 @@ def test_browser_workflow_supplies_both_cdp_urls_and_uploads_the_report():
     upload = next(step for step in job["steps"] if step.get("uses") == "actions/upload-artifact@v4")
     assert upload["with"]["path"] == "${{ runner.temp }}/required-browser.xml"
     assert upload["with"]["if-no-files-found"] == "error"
+    assert upload["with"]["overwrite"] is True
 
 
 def test_report_accepts_the_eleven_exact_cases_in_any_order(tmp_path):
