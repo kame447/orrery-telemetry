@@ -4091,11 +4091,15 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     within `history_days` (None = every agent ever registered)."""
     started = phase_start = time.perf_counter()
     timings = defaultdict(float)
+    card_timings = defaultdict(float)
 
-    def record_timing(label):
+    def record_timing(label, *, card_phase=None):
         nonlocal phase_start
         now = time.perf_counter()
-        timings[label] += now - phase_start
+        duration = now - phase_start
+        timings[label] += duration
+        if card_phase is not None:
+            card_timings[card_phase] += duration
         phase_start = now
 
     sessions = _display_tmux_state()
@@ -4509,7 +4513,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         if program in {"claude", "claude-code"} and claude_history_index is None:
             claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR, roster=True)
         if not deferred:
-            record_timing("cards")
+            record_timing("cards", card_phase="metadata")
         live_tmux = row["running"] and row["surface"] == "tmux"
         binding = pane_bindings.get(name)
         registration = None
@@ -4574,6 +4578,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         else:
             row.update(read_card())
         row.update(_stalled_turn_fields(row, observed_now))
+        if not deferred:
+            record_timing("cards", card_phase="fields")
         row.setdefault("permission_resume_supported", False)
         row.setdefault("permission_resume_reason", _PERMISSION_UNSUPPORTED)
         # A deferred answer may overlap a state change. Do not publish its
@@ -4643,6 +4649,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "ready", "verification_required", "not_required"}:
             row.update(permission_resume_supported=False,
                        permission_resume_reason=_resume_unavailable(row["resume_capability"])["error"])
+        if not deferred:
+            record_timing("cards", card_phase="resume")
         browser_kind = "claude-code" if row.get("harness_kind") == "claude" else row.get("harness_kind")
         browser_catalog_loaded |= bool(row["permission_resume_supported"])
         browser_options, browser_unavailable, browser_version = browser_controls(browser_kind, browser_catalog_loaded)
@@ -4668,6 +4676,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 reasons = dict.fromkeys(control["change_reason"] for control in controls.values() if control["change_reason"])
                 row.update(permission_resume_supported=False,
                            permission_resume_reason=" · ".join(reasons) or _PERMISSION_UNSUPPORTED)
+        if not deferred:
+            record_timing("cards", card_phase="permissions")
         return row
 
     def observe(row):
@@ -4696,7 +4706,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         else:
             enrich(row)
         observe(row)
-        record_timing("cards")
+        record_timing("cards", card_phase="activity")
     _prune_observed({row["name"] for row in rows})
     if rotation_evidence is not None:
         # Only a non-retired child can disqualify a rotation candidate, and
@@ -4728,9 +4738,11 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     elapsed = phase_start - started
     if elapsed > 2 or logging.getLogger().isEnabledFor(logging.DEBUG):
         top = sorted(timings.items(), key=lambda item: item[1], reverse=True)[:4]
+        phases = [f"{name}_ms={duration * 1000:.0f}" for name, duration in top]
+        phases.extend(f"cards_{name}_ms={duration * 1000:.0f}" for name, duration in card_timings.items())
         log = logging.warning if elapsed > 2 else logging.debug
         log(("Slow " if elapsed > 2 else "") + "/api/agents refresh total_ms=%.0f %s", elapsed * 1000,
-            " ".join(f"{name}_ms={duration * 1000:.0f}" for name, duration in top))
+            " ".join(phases))
     # Deferred enrichment starts with its own current inventory and scores.
     clear_claude_poll_caches()
     if deferred_ids:
