@@ -18,7 +18,7 @@ jobs:
           repository: kame447/orrery
           # Pin the companion fork revision: it also documents retained fork behavior.
           # Return to the upstream fixture after the relevant changes are accepted there.
-          ref: 8b8b6f9b4bd2f8a3cfd5dc8ce11bcaad98f6aa84
+          ref: 11b3f629b6ff229fe34ba84af97ee0a2b899dd4d
           path: .orrery-user-docs
           persist-credentials: false
       - uses: actions/setup-python@v5
