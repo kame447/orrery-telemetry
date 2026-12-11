@@ -9,6 +9,8 @@ import re
 
 PROVIDER_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
+MODEL_ID_LIMIT = 256
+MODEL_SELECTOR_RE = re.compile(rf"(?!-)[^\x00-\x20\x7f]{{1,{MODEL_ID_LIMIT}}}")
 EFFORT_RE = re.compile(r"[a-z][a-z0-9_-]{0,15}")
 NATIVE_HARNESSES = {"claude": "claude-code", "codex": "codex-cli", "gemini": "antigravity"}
 MANAGED_HARNESSES = ("dsh", "hermes")
@@ -18,16 +20,28 @@ def _valid(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def valid_model_selector(value):
+    # Match the dynamic inventory grammar in hooks/native_server_models.py.
+    return _valid(MODEL_SELECTOR_RE, value) and value == value.strip()
+
+
 def _rows(value):
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
-def _models(provider):
+def _available_models(provider):
     raw = provider.get("models")
     if not isinstance(raw, list):
         return []
-    return [row if isinstance(row, dict) else {"id": row}
-            for row in raw if _valid(MODEL_RE, row.get("id") if isinstance(row, dict) else row)]
+    dynamic = provider.get("dynamic_models") is True and provider.get("model_source") in ("server", "opencode-go")
+    models = []
+    for entry in raw:
+        row = entry if isinstance(entry, dict) else {"id": entry}
+        model_id = row.get("id")
+        valid = valid_model_selector(model_id) if dynamic else _valid(MODEL_RE, model_id)
+        if valid and row.get("model_state", "available") in ("available", "loaded"):
+            models.append(row)
+    return models
 
 
 def _harnesses(provider, model):
@@ -56,9 +70,7 @@ def public_catalog(rows):
         if not _valid(PROVIDER_RE, pid):
             continue
         models = []
-        for model in _models(provider):
-            if model.get("model_state", "available") != "available":
-                continue
+        for model in _available_models(provider):
             harnesses = [{"id": h["id"], "efforts": _efforts(provider, model, h)}
                          for h in _harnesses(provider, model)]
             if harnesses:
@@ -77,10 +89,10 @@ def resolve(rows, provider_id, model_id, harness_id, effort):
         raise ValueError("provider is not uniquely available in the dashboard catalog")
     provider = matches[0]
     model_id = model_id or provider.get("default_model")
-    if not _valid(MODEL_RE, model_id):
+    if not valid_model_selector(model_id):
         raise ValueError("an explicit model is required for this provider")
-    matches = [m for m in _models(provider) if m["id"] == model_id
-               and m.get("model_state", "available") == "available"]
+    models = _available_models(provider)
+    matches = [m for m in models if m["id"] == model_id]
     if len(matches) != 1:
         raise ValueError("model is unavailable or ambiguous in the dashboard catalog")
     model = matches[0]
@@ -113,7 +125,7 @@ def resolve(rows, provider_id, model_id, harness_id, effort):
         family, _, suffix = model_id.rpartition("-")
         if suffix in levels:
             model_id = f"{family}-{effort}"
-            if not any(m["id"] == model_id for m in _models(provider)):
+            if not any(m["id"] == model_id for m in models):
                 raise ValueError("resolved Gemini effort variant is unavailable")
     payload = {"model": model_id}
     if provider_id not in NATIVE_HARNESSES:

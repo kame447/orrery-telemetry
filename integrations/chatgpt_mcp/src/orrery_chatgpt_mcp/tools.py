@@ -139,6 +139,12 @@ def _schema(props: dict, required: list[str]) -> dict:
     return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
 
 
+def _valid_spawn_model(provider: str, model: Any) -> bool:
+    if provider in SPAWN_PROVIDERS:
+        return isinstance(model, str) and MODEL_RE.fullmatch(model) is not None
+    return spawn_catalog.valid_model_selector(model)
+
+
 _NAME_PROP = {"type": "string", "pattern": f"^{NAME_RE.pattern}$", "description": "Omit for an available scientist name with a portrait. Specify a custom name only if explicitly requested by the operator; letters only, e.g. WindyFermi"}
 _LOOKUP_PROP = {"type": "string", "pattern": f"^{LOOKUP_NAME_RE.pattern}$", "description": "Existing ORRERY agent name, e.g. WindyFermi"}
 
@@ -378,7 +384,7 @@ class ToolRegistry:
                             "directory": {"type": "string", "enum": dirs, "description": "Operator-approved directory alias"},
                             "provider": {"type": "string", "pattern": f"^{spawn_catalog.PROVIDER_RE.pattern}$", "default": "claude",
                                          "description": "Provider ID from orrery_status.spawn_providers (e.g. claude, codex, gemini, deepseek, gemma-local)"},
-                            "model": {"type": "string", "pattern": f"^{spawn_catalog.MODEL_RE.pattern}$", "description": "Exact model ID from the catalog; omit for the configured default"},
+                            "model": {"type": "string", "pattern": f"^{spawn_catalog.MODEL_SELECTOR_RE.pattern}$", "description": "Exact model ID from the catalog; omit for the configured default"},
                             "harness": {"type": "string", "enum": ["claude-code", "codex-cli", "antigravity", "dsh", "hermes"], "description": "Optional harness; omit for the catalog default"},
                             "effort": {"type": "string", "pattern": f"^{spawn_catalog.EFFORT_RE.pattern}$", "description": "Optional model-specific reasoning effort"},
                             "name": _NAME_PROP,
@@ -619,8 +625,7 @@ class ToolRegistry:
         if not isinstance(provider, str) or not spawn_catalog.PROVIDER_RE.fullmatch(provider):
             raise ToolError("invalid_arguments", "provider must be a dashboard provider ID")
         model = args.get("model")
-        model_re = MODEL_RE if provider in SPAWN_PROVIDERS else spawn_catalog.MODEL_RE
-        if model is not None and (not isinstance(model, str) or not model_re.fullmatch(model)):
+        if model is not None and not _valid_spawn_model(provider, model):
             raise ToolError("invalid_arguments", "model must be a formal model id")
         harness, effort = args.get("harness"), args.get("effort")
         if harness is not None and (not isinstance(harness, str) or harness not in
@@ -684,8 +689,7 @@ class ToolRegistry:
                                                         or body.get("provider") != provider):
             raise ToolError("preview_rejected", "dashboard did not attest exclusive Mail registration support")
         resolved_model = body.get("model")
-        if (body.get("provider") != provider or not isinstance(resolved_model, str)
-                or not model_re.fullmatch(resolved_model)):
+        if body.get("provider") != provider or not _valid_spawn_model(provider, resolved_model):
             raise ToolError("preview_rejected", "the dashboard dry run did not attest the requested provider and model")
         if provider not in SPAWN_PROVIDERS and resolved_model != selection["model"]:
             raise ToolError("preview_rejected", "the dashboard changed the selected model")
@@ -858,7 +862,7 @@ class ToolRegistry:
                 "child_name": _clip(body.get("child_name"), 64),
                 "pending": body.get("pending") is True,
                 "provider": _clip(body.get("provider"), 32),
-                "model": _clip(body.get("model"), 128),
+                "model": _clip(body.get("model"), spawn_catalog.MODEL_ID_LIMIT),
                 "worktree": _bool_or_none(body.get("worktree")),
             }
             private_result = dict(result)

@@ -1,4 +1,6 @@
 """Provider discovery and exact approved selectors through the HTTP MCP gateway."""
+import re
+
 import pytest
 
 from test_chatgpt_gateway_security import call, post, rpc
@@ -67,6 +69,47 @@ def test_catalog_launch_is_pinned(spawn_gateway, keys, dashboard, catalog, argum
     assert commit["isError"] is False, commit
     assert len(dashboard.posts()) == 1
     assert dashboard.posts()[0] == {k:v for k,v in dry.items() if k != "dry_run"}
+
+
+@pytest.mark.parametrize("model,state,launchable", [
+    ("org/gemma:latest", "loaded", True),
+    ("local/example@q4_k_m", "available", True),
+    ("local/" + "m" * 250, "available", True),
+    ("org/gemma:latest", "unloaded", False),
+], ids=["loaded", "quantized-id", "long-id", "unloaded"])
+def test_local_catalog_status_preview_and_commit_use_exact_ids(
+        spawn_gateway, keys, dashboard, catalog, model, state, launchable):
+    config, _ = spawn_gateway
+    token = keys.mint(scope=SPAWN)
+    catalog[2]["models"][0].update(id=model, model_state=state)
+
+    result = call(config, token, "orrery_status", {"include_spawn_catalog": True})["structuredContent"]
+    rows = [provider for provider in result["spawn_providers"] if provider["id"] == "gemma-local"]
+    if not launchable:
+        assert rows == []
+        refused = preview(config, token, provider="gemma-local", model=model)
+        assert refused["isError"]
+        assert dashboard.posts(real_only=False) == []
+        return
+
+    assert [entry["id"] for entry in rows[0]["models"]] == [model]
+    assert "url_key" not in str(rows)
+    _, _, reply = post(config, rpc("tools/list"), token=token)
+    tool = next(item for item in reply["result"]["tools"] if item["name"] == "orrery_spawn_preview")
+    assert re.fullmatch(tool["inputSchema"]["properties"]["model"]["pattern"], model)
+    result = preview(config, token, provider="gemma-local", model=model)
+    assert result["isError"] is False, result
+    launch = result["structuredContent"]
+    assert launch["launch"]["model"] == model and "url_key" not in launch["launch"]
+    [dry_run] = dashboard.posts(real_only=False)
+    assert dry_run["url_index"] == 0 and dry_run["url_key"] == "a" * 64
+    assert dashboard.posts() == []
+
+    commit = call(config, token, "orrery_spawn_commit",
+                  {"preview_id": launch["preview_id"], "idempotency_key": "local-catalog-exact"})
+    assert commit["isError"] is False, commit
+    assert commit["structuredContent"]["launch"]["model"] == model
+    assert dashboard.posts() == [{key: value for key, value in dry_run.items() if key != "dry_run"}]
 
 
 @pytest.mark.parametrize("arguments", [
