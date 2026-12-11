@@ -130,6 +130,14 @@ Caveats learned by measurement:
   run that is interrupted or times out otherwise leaves the daemon behind;
   `ps -eo pid,command | grep pytest-of-` after a run should print nothing.
 
+### Before updating a fork PR
+
+- If Linux CI has a known failure, use the previous job log to identify the
+  failed test case. Run that case locally on the revision you plan to push.
+  Use an isolated Linux environment for Linux-specific cases.
+- Finish any follow-up edits already planned for the PR, then push them
+  together once. The published revision goes through the usual required checks.
+
 ## Browser tests (CDP)
 
 A few page tests need a running Chrome DevTools Protocol browser. They never
