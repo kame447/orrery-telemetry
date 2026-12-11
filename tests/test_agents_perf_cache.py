@@ -1626,6 +1626,16 @@ def test_stalled_turn_samples_skip_empty_tmux_and_match_full_roster(roster_world
         server.turn_outcome, "observe",
         lambda program, path, **kw: {"state": "stalled", "reason": "interrupted", "at": now - 5},
     )
+    pane_pid = 999999
+    sessions[live_name].update(session_id="$1", server_pid="30", pane_pid=pane_pid)
+    monkeypatch.setattr(server, "_process_tree_snapshot", lambda: ({pane_pid: "claude"}, {}))
+    birth_reads = []
+
+    def read_births(pids, *, display):
+        birth_reads.append((pids, display))
+        return {pid: "fixture birth" for pid in pids}
+
+    monkeypatch.setattr(server, "_action_process_births", read_births)
     seen_defer = []
 
     def spy_build(*args, **kwargs):
@@ -1635,7 +1645,12 @@ def test_stalled_turn_samples_skip_empty_tmux_and_match_full_roster(roster_world
     monkeypatch.setattr(server, "build_agents", spy_build)
     live_samples = server._stalled_turn_samples()
     assert seen_defer == [True]
-    full_samples = server._stalled_turn_samples(rows=real_build(defer_history=False))
+    assert birth_reads == []
+    full_rows = real_build(defer_history=False)
+    live_row = next(row for row in full_rows if row["name"] == live_name)
+    assert len(live_row["session_action_revision"]) == len(live_row["session_action_pane"]) == 64
+    assert birth_reads == [({pane_pid}, True)]
+    full_samples = server._stalled_turn_samples(rows=full_rows)
     assert live_samples == full_samples
     assert live_name in {sample["name"] for sample in live_samples}
 
