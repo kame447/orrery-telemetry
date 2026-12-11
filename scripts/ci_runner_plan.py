@@ -17,7 +17,9 @@ SPLIT_EVIDENCE_STEP = "Upload Linux split case evidence"
 PANE_TEST_STEP = "Replay real frames and the mutation matrix"
 DOCS_JOB = "documentation scope and consistency"
 PUBLICATION_STEP = "Check documentation and publication hygiene"
-FULL_LANES = ("MACOS", "WINDOWS", "SECRET", "WATCHER")
+FULL_LANES = ("MACOS", "WINDOWS", "SECRET", "WATCHER", "BROWSER")
+BROWSER_JOB = "mobile reader browser (Ubuntu)"
+BROWSER_TEST_STEP = "Run the five mobile reader cases"
 AUXILIARY_JOBS = ("native credential references (Ubuntu)",
                   "portable startup (Windows)", "mail watcher (Linux)")
 
@@ -51,6 +53,7 @@ def verify(scope, shadow, event, pane_eligible, results, jobs):
         expected_jobs[DOCS_JOB] = (PUBLICATION_STEP,)
     if scope != "pane":
         expected_jobs.update(dict.fromkeys(AUXILIARY_JOBS, ()))
+        expected_jobs[BROWSER_JOB] = (BROWSER_TEST_STEP,)
         expected_jobs.update({f"tests (python {version})": (MACOS_TEST_STEP, MACOS_BUILD_STEP)
                               for version in versions})
     if scope == "all":

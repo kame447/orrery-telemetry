@@ -9,7 +9,7 @@ from scripts import ci_runner_plan, ci_shard_files, ci_test_scope
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/tests.yml"
-FULL = dict.fromkeys(("DOCS", "PANE", "MACOS", "WINDOWS", "SECRET", "WATCHER", "PORTABLE"), "success")
+FULL = dict.fromkeys(("DOCS", "PANE", "MACOS", "WINDOWS", "SECRET", "WATCHER", "PORTABLE", "BROWSER"), "success")
 SHADOW = {**FULL, "PORTABLE": "skipped"}
 PANE = {**dict.fromkeys(FULL, "skipped"), "DOCS": "success", "PANE": "success"}
 
@@ -54,7 +54,8 @@ def portable_jobs(*, split=True):
 
 
 def auxiliary_jobs():
-    return [job(name) for name in ci_runner_plan.AUXILIARY_JOBS]
+    return [*(job(name) for name in ci_runner_plan.AUXILIARY_JOBS),
+            job(ci_runner_plan.BROWSER_JOB, ci_runner_plan.BROWSER_TEST_STEP)]
 
 
 @pytest.mark.parametrize(("event", "versions"), [
@@ -76,6 +77,14 @@ def test_full_gate_fails_if_a_required_lane_was_skipped(lane):
     with pytest.raises(ValueError, match="Expected lane results"):
         ci_runner_plan.verify("all", "false", "pull_request", False, {**FULL, lane: "skipped"},
                               [*auxiliary_jobs(), pane_job("3.12"), *mac_shards(), *portable_jobs()])
+
+
+def test_browser_job_must_pass_the_reader_test_step():
+    jobs = full_jobs(("3.12",))
+    target = next(entry for entry in jobs if entry["name"] == ci_runner_plan.BROWSER_JOB)
+    target["steps"] = []
+    with pytest.raises(ValueError, match=ci_runner_plan.BROWSER_TEST_STEP):
+        ci_runner_plan.verify("all", "false", "pull_request", False, FULL, jobs)
 
 
 def test_successful_python312_jobs_must_upload_case_evidence():

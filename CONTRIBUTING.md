@@ -150,6 +150,10 @@ macOS does not ask for the Chrome Safe Storage keychain password. It never
 reads or writes your normal Chrome profile, and `stop` removes the temporary
 profile. Set `ORRERY_TEST_BROWSER_BIN` to choose a specific browser executable.
 
+The Ubuntu mobile reader job runs five selected browser cases with the same
+helper and passes its URL as `ORRERY_CDP_URL` to the phone fixture. The aggregate
+check requires the job to pass all five cases outside pane-only runs.
+
 ## S1 terminal submission tests
 
 Run the five-profile terminal regression on macOS, Linux, or WSL with tmux installed.
