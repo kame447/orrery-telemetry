@@ -4089,18 +4089,28 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     """Roster rows for the DECK. Live tmux sessions always appear; agents known
     only to ORRERY Mail (gone / retired) appear when their last activity falls
     within `history_days` (None = every agent ever registered)."""
-    started = phase_start = time.perf_counter()
+    started = phase_start = card_phase_start = time.perf_counter()
     timings = defaultdict(float)
     card_timings = defaultdict(float)
+    pending_card_timings = {}
 
     def record_timing(label, *, card_phase=None):
-        nonlocal phase_start
+        nonlocal phase_start, card_phase_start
         now = time.perf_counter()
-        duration = now - phase_start
-        timings[label] += duration
+        timings[label] += now - phase_start
         if card_phase is not None:
-            card_timings[card_phase] += duration
-        phase_start = now
+            for name, duration in pending_card_timings.items():
+                card_timings[name] += duration
+            card_timings[card_phase] += now - card_phase_start
+        pending_card_timings.clear()
+        phase_start = card_phase_start = now
+
+    def record_card_timing(label):
+        # Commit these intervals only when the original phase closes as cards.
+        nonlocal card_phase_start
+        now = time.perf_counter()
+        pending_card_timings[label] = now - card_phase_start
+        card_phase_start = now
 
     sessions = _display_tmux_state()
     record_timing("tmux")
@@ -4579,7 +4589,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             row.update(read_card())
         row.update(_stalled_turn_fields(row, observed_now))
         if not deferred:
-            record_timing("cards", card_phase="fields")
+            record_card_timing("fields")
         row.setdefault("permission_resume_supported", False)
         row.setdefault("permission_resume_reason", _PERMISSION_UNSUPPORTED)
         # A deferred answer may overlap a state change. Do not publish its
@@ -4650,7 +4660,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             row.update(permission_resume_supported=False,
                        permission_resume_reason=_resume_unavailable(row["resume_capability"])["error"])
         if not deferred:
-            record_timing("cards", card_phase="resume")
+            record_card_timing("resume")
         browser_kind = "claude-code" if row.get("harness_kind") == "claude" else row.get("harness_kind")
         browser_catalog_loaded |= bool(row["permission_resume_supported"])
         browser_options, browser_unavailable, browser_version = browser_controls(browser_kind, browser_catalog_loaded)
@@ -4677,7 +4687,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 row.update(permission_resume_supported=False,
                            permission_resume_reason=" · ".join(reasons) or _PERMISSION_UNSUPPORTED)
         if not deferred:
-            record_timing("cards", card_phase="permissions")
+            record_card_timing("permissions")
         return row
 
     def observe(row):
