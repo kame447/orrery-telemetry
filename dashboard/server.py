@@ -60,11 +60,6 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from urllib.parse import urlparse, parse_qs, urlencode
 
-try:
-    from agentstack_mail import node_history
-except ImportError:
-    import node_history
-
 # Public dashboard compatibility generation (docs/tests read this source).
 API_GENERATION = 84
 # Mode admission is shared with hooks and operator/service entry points.
@@ -166,6 +161,8 @@ except ModuleNotFoundError:  # direct script execution
     import agy_history
     import machine_resources
     import external_mcp
+
+node_history = external_mcp.history_api()
 
 
 def _same_origin_request(handler) -> bool:
@@ -18584,8 +18581,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     payload = asyncio.run(_fresh_backend().node_history(params, surface=surface))
                 except B1Error as exc:
-                    if exc.code in {"ACTOR_RETIRED", "CREDENTIAL_BURNED", "CREDENTIAL_GENERATION_MISMATCH",
-                                    "OWNER_CREDENTIAL_MISMATCH", "INSTANCE_MISMATCH"}:
+                    if exc.code in {
+                        "ACTOR_RETIRED", "CREDENTIAL_BURNED", "CREDENTIAL_GENERATION_MISMATCH",
+                        "OWNER_CREDENTIAL_MISMATCH", "INSTANCE_MISMATCH", "FRESH_CLIENT_CONTEXT_CHANGED",
+                        "FRESH_CLIENT_CONTEXT_INVALID", "FRESH_CLIENT_CONFIG_MISMATCH", "FRESH_BINDING_CHANGED",
+                        "FRESH_BINDING_INVALID", "FRESH_ENDPOINT_INVALID",
+                    }:
                         raise node_history.ReadError(403, "mail_reader_forbidden") from None
                     raise
             else:
@@ -18613,6 +18614,9 @@ class Handler(BaseHTTPRequestHandler):
             status, reason = {
                 "TARGET_UNAVAILABLE": (404, "mail_node_unavailable"),
                 "MAIL_CURSOR_UNAVAILABLE": (410, "mail_cursor_unavailable"),
+                "MAIL_PAGE_UNAVAILABLE": (503, "mail_page_unavailable"),
+                **dict.fromkeys(("CONTEXT_CHANGED", "STALE_RUNTIME_BINDING", "MANAGEMENT_BINDING_MISMATCH",
+                                 "CANDIDATE_CHANGED", "DATABASE_REPLACED"), (403, "mail_reader_forbidden")),
             }.get(code, (503, "mail_node_history_unavailable"))
             payload = {"ok": False, "error": reason}
         self._send(status, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")

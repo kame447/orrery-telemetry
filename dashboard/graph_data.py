@@ -733,15 +733,11 @@ def _mobile_content(con,pid,mid):
 
 
 def node_history_page(con, project_key, params, *, runtime, surface):
-    from pathlib import Path
     try:
         from dashboard import external_mcp
     except ModuleNotFoundError:
         import external_mcp
-    try:
-        from agentstack_mail import node_history
-    except ImportError:
-        import node_history
+    node_history = external_mcp.history_api()
 
     if not con.in_transaction:
         con.execute("BEGIN")
@@ -755,8 +751,14 @@ def node_history_page(con, project_key, params, *, runtime, surface):
             or target not in bindings
             or con.execute("SELECT 1 FROM agents WHERE id=? AND project_id=?", (target, pid)).fetchone() is None):
         raise node_history.ReadError(404, "mail_node_unavailable")
+    # The phone's existing delivery projection excludes remote shadow Mail
+    # unless an explicit peer pair was selected, which this Reader does not do.
+    party_filter = None
+    if surface == "mobile":
+        def party_filter(alias):
+            return _local_agent_filter(con, alias)
     page = node_history.Page(target, instance, params["limit"], params["cursor"],
-                             scope=("local-operator", surface, project_key), project=pid)
+                             scope=("local-operator", surface, project_key), project=pid, party_filter=party_filter)
     return page.read(con)
 
 

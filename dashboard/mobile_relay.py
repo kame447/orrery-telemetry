@@ -214,9 +214,11 @@ GRAPH_EFFECTS_ASSETS = {
 
 
 try:
-    from agentstack_mail import node_history
-except ImportError:
-    import node_history
+    from dashboard import external_mcp
+except ModuleNotFoundError:
+    import external_mcp
+
+node_history = external_mcp.history_api()
 
 
 class Upstream:
@@ -255,7 +257,7 @@ class Upstream:
     def node_history(self, query):
         return self._read(node_history.MOBILE_ROUTE + '?' + urlencode(query),
                           'application/json', node_history.PAGE_BYTES + 4096,
-                          statuses=(200, 400, 403, 404, 410, 503), include_status=True,
+                          statuses=(200, 400, 401, 403, 404, 410, 503), include_status=True,
                           decode=json.loads)
 
     def edge_messages(self,a,b,limit):

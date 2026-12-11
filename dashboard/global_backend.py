@@ -78,10 +78,7 @@ class Backend:
         return OBSERVATION_API['Observations'](self.operator, parser, deadline=self.observation_deadline).read(ids)
 
     def node_history(self, params):
-        try:
-            from agentstack_mail import node_history
-        except ImportError:
-            import node_history
+        node_history = external_mcp.history_api()
         instance = self.operator.binding['expected_server_instance_id']
         target = params['mail_agent_id']
         bindings = external_mcp.load_bindings(self.operator.runtime / 'external-mcp', 'global', instance)

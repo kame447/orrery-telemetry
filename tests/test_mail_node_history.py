@@ -59,6 +59,8 @@ def reader(tmp_path, monkeypatch):
                 (4,5,'to',NULL,NULL), (5,1,'to',NULL,NULL), (6,4,'to',NULL,NULL),
                 (7,999,'to',NULL,NULL),(8,2,'to',NULL,NULL);
             INSERT INTO notifications VALUES (1,2,'original notification');
+            ALTER TABLE messages ADD COLUMN importance TEXT DEFAULT 'normal';
+            ALTER TABLE messages ADD COLUMN topic TEXT;
         """)
     directory = tmp_path / 'external-mcp'
     record(directory,'approved')
@@ -161,8 +163,11 @@ def test_graph_project_scope_is_project_key_of_current_dashboard(reader, monkeyp
 
 def test_page_limits_serialized_projection_and_recipient_rows(reader):
     with closing(sqlite3.connect(reader)) as con, con:
-        con.executemany("INSERT INTO messages VALUES(?,1,1,1700000000123456,'big',?,0,NULL)",
-                        [(mid, 'x'*65536) for mid in range(20, 30)])
+        con.executemany(
+            """INSERT INTO messages(id,project_id,sender_id,created_ts,subject,body_md,ack_required)
+               VALUES(?,1,1,1700000000123456,'big',?,0)""",
+            [(mid, 'x'*65536) for mid in range(20, 30)],
+        )
         con.executemany("INSERT INTO message_recipients VALUES(?,2,'to',NULL,NULL)",
                         [(mid,) for mid in range(20, 30)])
     with serving(dashboard_http_fixture(server)) as port:
@@ -239,3 +244,82 @@ def test_mobile_history_echoes_the_normalized_uuid_from_its_roster(reader):
             status, _, raw = get(port, MOBILE_PATH + query(stored, limit=1, cursor=page['next_cursor']), OWNER_HEADERS)
             assert status == 200, raw
             assert json.loads(raw)['target']['mail_instance_id'] == stored
+
+
+def test_legacy_reader_is_a_to_cc_subset_of_existing_edge_messages(reader):
+    with serving(dashboard_http_fixture(server)) as port:
+        visible_on_edges = set()
+        for peer in ('External', 'Public', 'Third', 'Blind', 'OtherProject'):
+            code, _, raw = get(port, '/api/edge-messages?' + urlencode(dict(a='External', b=peer)))
+            assert code == 200, raw
+            visible_on_edges.update(m['id'] for m in json.loads(raw)['messages'])
+        code, _, raw = get(port, PATH+query(limit=50))
+        assert code == 200, raw
+        history = json.loads(raw)['messages']
+        assert {m['id'] for m in history} == {1, 2, 5}
+        assert {m['id'] for m in history} < visible_on_edges
+        assert all(r['kind'] in {'to', 'cc'} for m in history for r in m['recipients'])
+
+
+@pytest.mark.parametrize('failure,status', [
+    ('FRESH_CLIENT_CONTEXT_CHANGED',403),
+    ('FRESH_CLIENT_CONFIG_MISMATCH',403),
+    ('FRESH_BINDING_CHANGED',403),
+    ('FRESH_DATABASE_UNSAFE',503),
+])
+def test_fresh_reader_distinguishes_authority_changes_from_unavailability(reader, monkeypatch, failure, status):
+    from agentstack_mail.storage_origin_contract import B1Error
+
+    class Backend:
+        async def node_history(self, params, *, surface):
+            raise B1Error(failure)
+
+    monkeypatch.setattr(server,'FRESH_MODE',True)
+    monkeypatch.setattr(server,'_fresh_backend',Backend)
+    with serving(dashboard_http_fixture(server)) as port:
+        for route in (PATH, '/api/mobile-mail-node-history'):
+            code, cache, raw = get(port, route+query())
+            assert (code, cache) == (status, 'no-store'), raw
+            assert 'messages' not in json.loads(raw)
+        config = mobile_relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443', upstream_port=port)
+        with serving(mobile_relay.make_server(config, test_port=0)) as relay_port:
+            code, cache, raw = get(relay_port, MOBILE_PATH+query(), OWNER_HEADERS)
+            assert (code, cache) == (status, 'no-store'), raw
+            assert 'messages' not in json.loads(raw)
+
+
+def test_large_history_stops_at_sql_work_budget_before_returning_bodies(reader):
+    with closing(sqlite3.connect(reader)) as con, con:
+        con.executescript("""
+            CREATE INDEX target_outgoing ON messages(project_id,sender_id,created_ts);
+            CREATE INDEX target_incoming ON message_recipients(agent_id,message_id);
+            WITH RECURSIVE seq(n) AS (SELECT 100 UNION ALL SELECT n+1 FROM seq WHERE n<20100)
+            INSERT INTO messages(id,project_id,sender_id,created_ts,subject,body_md,ack_required)
+            SELECT n,1,1,1700000000123456,'fixture','fixture body',0 FROM seq;
+            INSERT INTO message_recipients SELECT id,2,'to',NULL,NULL FROM messages WHERE id>=100;
+        """)
+    with serving(dashboard_http_fixture(server)) as port:
+        status, cache, raw = get(port, PATH+query(limit=1))
+        assert (status, cache) == (503, 'no-store'), raw
+        assert 'messages' not in json.loads(raw)
+        # A separate small history at the same endpoint still loads normally.
+        status, _, raw = get(port, PATH+query(target=6, limit=1))
+        assert status == 200 and json.loads(raw)['messages'][0]['id'] == 8
+
+
+def test_dashboard_reader_imports_without_installed_mail_dependencies(tmp_path):
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    program = (
+        'import sys; sys.path.insert(0, sys.argv[1]); '
+        'from dashboard import server, mobile_relay; '
+        'assert server.node_history is mobile_relay.node_history; '
+        'assert server.node_history.PC_ROUTE == "/api/mail/node-history"'
+    )
+    result = subprocess.run([sys.executable, '-I', '-S', '-c', program, str(root)],
+                            env={'HOME':str(tmp_path), 'PATH':'/usr/bin:/bin'},
+                            cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr

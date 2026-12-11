@@ -18,6 +18,7 @@ import threading
 import time
 
 from sqlalchemy import LargeBinary, and_, cast, func, or_, select, text, tuple_
+from sqlalchemy.exc import OperationalError
 from agentstack_mail import node_history
 from agentstack_mail.models import Message as M, MessageRecipient as R
 from agentstack_mail.storage_origin_contract import B1Error, name_keys
@@ -213,17 +214,28 @@ class Reader:
         if (params["mail_instance_id"].replace("-", "") != instance.replace("-", "")
                 or target not in bindings or record is None or record.project_id != pid):
             raise node_history.ReadError(404, "mail_node_unavailable")
-        # The existing fresh dashboard owner authorizes instance reads. The
-        # recipient rows are projected to To/CC before any body is selected.
         actor = owner.actor
-        page = node_history.Page(target, instance, params["limit"], params["cursor"], project=pid,
-                                 scope=("fresh", surface, actor.id, actor.credential_generation))
-        picked = (await owner.session.execute(text(page.select_ids()), page.bind)).all()
-        ids = [row[0] for row in picked[:page.limit]]
-        bodies, recipients = [], []
-        if ids:
-            bodies = (await owner.session.execute(text(page.select_content(ids)), page.bind)).all()
-            recipients = (await owner.session.execute(text(page.select_recipients(ids)), page.bind)).all()
+        if actor.project_id != pid:
+            raise node_history.ReadError(403, "mail_reader_forbidden")
+        page = node_history.Page(target, instance, params["limit"], params["cursor"], project=pid, viewer=actor.id,
+                                 scope=("fresh", surface, actor.credential_generation))
+        connection = await owner.session.connection()
+        driver = (await connection.get_raw_connection()).driver_connection
+        budget = node_history.ReadBudget()
+        await driver.set_progress_handler(budget.check, node_history.WORK_CHECK_INTERVAL)
+        try:
+            picked = (await owner.session.execute(text(page.select_ids()), page.bind)).all()
+            ids = [row[0] for row in picked[:page.limit]]
+            bodies, recipients = [], []
+            if ids:
+                bodies = (await owner.session.execute(text(page.select_content(ids)), page.bind)).all()
+                recipients = (await owner.session.execute(text(page.select_recipients(ids)), page.bind)).all()
+        except OperationalError:
+            if budget.exhausted:
+                raise node_history.ReadError(503, "mail_page_unavailable") from None
+            raise
+        finally:
+            await driver.set_progress_handler(None, 0)
         return page.render(picked, bodies, recipients)
 
     async def pc_messages(self, owner, instance, route, q, now):

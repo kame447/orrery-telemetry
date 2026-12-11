@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 import re
 import secrets
+import sqlite3
 import threading
 import time
 
@@ -16,6 +17,9 @@ INSTANCE = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{
 CURSOR = re.compile(r"[0-9a-f]{32}\Z")
 PAGE_BYTES = 240 * 1024
 MAX_RECIPIENTS = 1000
+WORK_CHECK_INTERVAL = 1000
+MAX_WORK_STEPS = 500_000
+MAX_WORK_SECONDS = 2
 
 
 class ReadError(ValueError):
@@ -100,10 +104,24 @@ class Cursors:
 CURSORS = Cursors()
 
 
+class ReadBudget:
+    """Limit SQLite VM work across a page even when a query needs a sort."""
+
+    def __init__(self):
+        self.deadline = time.monotonic() + MAX_WORK_SECONDS
+        self.steps = 0
+        self.exhausted = False
+
+    def check(self):
+        self.steps += WORK_CHECK_INTERVAL
+        self.exhausted = self.steps >= MAX_WORK_STEPS or time.monotonic() >= self.deadline
+        return int(self.exhausted)
+
+
 class Page:
     """Build bound SELECT statements for a single verified source transaction."""
 
-    def __init__(self, target, instance, limit, cursor, *, scope, project=None, viewer=None):
+    def __init__(self, target, instance, limit, cursor, *, scope, project=None, viewer=None, party_filter=None):
         self.instance = instance
         self.target = target
         self.limit = limit
@@ -111,35 +129,50 @@ class Page:
         boundary = CURSORS.resolve(cursor, self.scope) if cursor else (None, None)
         self.bind = dict(target=target, project=project, viewer=viewer, stamp=boundary[0], mid=boundary[1],
                          count=limit + 1, recipients=MAX_RECIPIENTS + 1)
-        self.global_view = viewer is not None
+        self.global_view = project is None
+        self.has_viewer = viewer is not None
+        self.party_filter = party_filter
+
+    def _party_scope(self, alias):
+        project = "" if self.global_view else f" AND {alias}.project_id=:project"
+        return project + (f" AND ({self.party_filter(alias)})" if self.party_filter else "")
+
+    def _recipient_visibility(self, alias):
+        public = f"{alias}.kind IN ('to','cc')"
+        if not self.has_viewer:
+            return public
+        return f"({public} OR ({alias}.kind='bcc' AND {alias}.agent_id=:viewer))"
 
     def _visible(self, alias):
-        # Mobile and v1 desktop both cap recipient visibility at To/CC.
-        # Agents deleted or outside the admitted project cannot admit a row.
+        # An unauthorized recipient cannot admit a message on behalf of either
+        # the target or the viewer. Legacy project readers only see To/CC.
         project = f" AND {alias}.project_id=:project" if not self.global_view else ""
-        sender = " AND sa.project_id=:project" if not self.global_view else ""
-        recipient = " AND ra.project_id=:project" if not self.global_view else ""
+        sender = self._party_scope("sa")
+        recipient = self._party_scope("ra")
         target_match = f"AND ({alias}.sender_id=:target OR r.agent_id=:target)"
         viewer_match = ""
-        if self.global_view:
+        if self.has_viewer:
             viewer_match = f"""AND ({alias}.sender_id=:viewer OR EXISTS (
-                SELECT 1 FROM message_recipients v
-                WHERE v.message_id={alias}.id AND v.agent_id=:viewer AND v.kind IN ('to','cc')))"""
+                SELECT 1 FROM message_recipients v WHERE v.message_id={alias}.id AND v.agent_id=:viewer
+                AND {self._recipient_visibility('v')}))"""
         return f"""EXISTS (SELECT 1 FROM agents sa WHERE sa.id={alias}.sender_id{sender})
             {project} {viewer_match}
             AND EXISTS (SELECT 1 FROM message_recipients r JOIN agents ra ON ra.id=r.agent_id{recipient}
-                WHERE r.message_id={alias}.id AND r.kind IN ('to','cc') {target_match})"""
+                WHERE r.message_id={alias}.id AND {self._recipient_visibility('r')} {target_match})"""
 
     def select_ids(self):
         # An ID can be reached by both branches for a self-addressed message.
         # Deduplicate before applying visibility, the cursor and SQL LIMIT.
+        # Keep candidate on the outer side of the join: a small target history
+        # should use message PK lookups instead of scanning the whole project.
+        outgoing_scope = "" if self.global_view else " AND project_id=:project"
         return f"""WITH candidate(id) AS (
-            SELECT id FROM messages WHERE sender_id=:target
+            SELECT id FROM messages WHERE sender_id=:target{outgoing_scope}
             UNION
-            SELECT message_id FROM message_recipients WHERE agent_id=:target AND kind IN ('to','cc')
+            SELECT r.message_id FROM message_recipients r WHERE r.agent_id=:target AND {self._recipient_visibility('r')}
         ), visible AS (
             SELECT m.id, {_stamp('m.created_ts')} AS stamp
-            FROM candidate JOIN messages m ON m.id=candidate.id WHERE {self._visible('m')}
+            FROM candidate CROSS JOIN messages m ON m.id=candidate.id WHERE {self._visible('m')}
         ) SELECT id,stamp FROM visible WHERE stamp IS NOT NULL
             AND (:stamp IS NULL OR stamp<:stamp OR (stamp=:stamp AND id<:mid))
             ORDER BY stamp DESC,id DESC LIMIT :count"""
@@ -154,16 +187,18 @@ class Page:
 
     def select_recipients(self, ids):
         slots = self._ids(ids)
-        project = "" if self.global_view else " AND a.project_id=:project"
-        # Global's existing viewpoint projection exposes only its own
-        # read/ACK state. Apply that same upper bound to delivery evidence.
-        statuses = """CASE WHEN r.agent_id=:viewer THEN r.read_ts END,
-            CASE WHEN r.agent_id=:viewer THEN r.ack_ts END,
-            CASE WHEN r.agent_id=:viewer AND substr(r.notification_fact,1,10)='delivered:'
-                 THEN substr(r.notification_fact,11) END""" if self.global_view else "r.read_ts,r.ack_ts,NULL"
+        party_scope = self._party_scope("a")
+        statuses = "r.read_ts,r.ack_ts,NULL"
+        if self.has_viewer:
+            # A Mail viewpoint can see its own receipt. The legacy project
+            # operator keeps the evidence available through edge-messages.
+            notified = """CASE WHEN r.agent_id=:viewer AND substr(r.notification_fact,1,10)='delivered:'
+                            THEN substr(r.notification_fact,11) END""" if self.global_view else "NULL"
+            statuses = f"""CASE WHEN r.agent_id=:viewer THEN r.read_ts END,
+                CASE WHEN r.agent_id=:viewer THEN r.ack_ts END,{notified}"""
         return f"""SELECT r.message_id,r.agent_id,a.name,r.kind,{statuses}
-            FROM message_recipients r JOIN agents a ON a.id=r.agent_id{project}
-            WHERE r.kind IN ('to','cc') AND r.message_id IN ({slots})
+            FROM message_recipients r JOIN agents a ON a.id=r.agent_id{party_scope}
+            WHERE {self._recipient_visibility('r')} AND r.message_id IN ({slots})
             ORDER BY r.message_id,r.agent_id LIMIT :recipients"""
 
     def _ids(self, ids):
@@ -205,8 +240,17 @@ class Page:
                     next_cursor=next_cursor)
 
     def read(self, con):
-        picked = con.execute(self.select_ids(), self.bind).fetchall()
-        ids = [row[0] for row in picked[:self.limit]]
-        bodies = con.execute(self.select_content(ids), self.bind).fetchall() if ids else []
-        recipients = con.execute(self.select_recipients(ids), self.bind).fetchall() if ids else []
+        budget = ReadBudget()
+        con.set_progress_handler(budget.check, WORK_CHECK_INTERVAL)
+        try:
+            picked = con.execute(self.select_ids(), self.bind).fetchall()
+            ids = [row[0] for row in picked[:self.limit]]
+            bodies = con.execute(self.select_content(ids), self.bind).fetchall() if ids else []
+            recipients = con.execute(self.select_recipients(ids), self.bind).fetchall() if ids else []
+        except sqlite3.OperationalError:
+            if budget.exhausted:
+                raise ReadError(503, "mail_page_unavailable") from None
+            raise
+        finally:
+            con.set_progress_handler(None, 0)
         return self.render(picked, bodies, recipients)

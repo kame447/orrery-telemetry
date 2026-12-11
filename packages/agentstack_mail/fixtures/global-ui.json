@@ -1057,7 +1057,8 @@
             "kind": {
               "enum": [
                 "to",
-                "cc"
+                "cc",
+                "bcc"
               ]
             },
             "read_ts": {
