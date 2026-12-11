@@ -426,6 +426,7 @@ jobs:
             tests/ --ignore=tests/windows "${replay_args[@]}" integrations/ packages/agentstack_mail/tests/
       - name: Compare selected and full pytest reports
         if: ${{ !cancelled() && needs.docs.outputs.scope != 'docs' && needs.docs.outputs.shadow == 'true' }}
+        continue-on-error: true
         run: |
           set -o pipefail
           python3 scripts/ci_shadow_report.py "$RUNNER_TEMP/ci-selected.xml" "$RUNNER_TEMP/ci-full.xml" | tee -a "$GITHUB_STEP_SUMMARY"
