@@ -32760,7 +32760,7 @@ async function tick(){
       fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
     ]);
     // 503 busy: the server is still computing; keep this view and poll again.
-    if(r.status===401||r.status===403)legacyMailReader?.clear();
+    if(r.status===401||r.status===403||r.status===409)await clearDeniedMailReader(r);
     if(r.status===503||!r.ok)return;
     const j=await r.json();
     if(seq!==tickSeq)return;   // a newer range was requested while this was in flight
@@ -32790,10 +32790,22 @@ let gWin=INITIAL_ROUTE.networkWindow,
     netBooted=false, netRenderKey='', simPaintEls=null;
 let simCool=1;
 let legacyMailScope=null;
+const FRESH_MAIL_READER_REVOCATIONS=new Set([
+  'ACTOR_RETIRED','CREDENTIAL_BURNED','CREDENTIAL_GENERATION_MISMATCH','OWNER_CREDENTIAL_MISMATCH',
+  'INSTANCE_MISMATCH','FRESH_CLIENT_CONTEXT_CHANGED','FRESH_CLIENT_CONTEXT_INVALID',
+  'FRESH_CLIENT_CONFIG_MISMATCH','FRESH_BINDING_CHANGED','FRESH_BINDING_INVALID','FRESH_ENDPOINT_INVALID',
+]);
+async function clearDeniedMailReader(response){
+  if(response.status===409){
+    const failure=await response.json().catch(()=>null);
+    if(!FRESH_MAIL_READER_REVOCATIONS.has(failure?.error_code))return;
+  }
+  legacyMailReader?.clear();
+}
 function syncLegacyMailScope(data){
   const scope=typeof data.project_key==='string'&&data.project_key
     ?JSON.stringify(['project',data.project_key]):data.mail_instance_id
-    ?JSON.stringify(['instance',data.mail_instance_id]):null;
+    ?JSON.stringify(['instance',data.mail_instance_id,data.mail_reader_scope??null]):null;
   if(scope===null)return;
   if(legacyMailScope!==null&&scope!==legacyMailScope)legacyMailReader?.clear();
   legacyMailScope=scope;
@@ -32888,7 +32900,7 @@ async function netTick(){
       fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
     ]);
     if(netSuspended)return;
-    if(r.status===401||r.status===403)legacyMailReader?.clear();
+    if(r.status===401||r.status===403||r.status===409)await clearDeniedMailReader(r);
     if(r.status===503){
       if(!netSignalLost&&!netTicker.settled)
         netTicker.setStage('retrying after 503 busy…');

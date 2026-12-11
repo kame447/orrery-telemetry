@@ -61,7 +61,8 @@ def serve(mode, capability=True, external_first=None):
     for name in ("mail_node_reader.js", "mail_node_reader.css"):
         assets["/" + name] = (DASHBOARD / name, "text/javascript" if name.endswith(".js") else "text/css")
     state = {"calls": [], "code": 200, "older_code": 200, "capability": capability,
-             "hold": None, "scope": "fixture-a"}
+             "hold": None, "scope": "fixture-a", "mail_reader_scope": "first-generation",
+             "retired_viewpoint": False, "fresh_poll_errors": {}}
     roster = ROSTER
     edges = EDGES
     if external_first is not None:
@@ -98,7 +99,19 @@ def serve(mode, capability=True, external_first=None):
                 return self.send(render(page) if mode == "global" else page, mime="text/html", page=True)
             if path == "/api/version":
                 return self.send({"runtime_mode": mode, "capabilities": {**caps, "global_dashboard_ui": 1}})
+            if mode == "fresh" and path in {"/api/agents", "/api/graph"}:
+                fault = state["fresh_poll_errors"].get(path)
+                if fault:
+                    status, reason = fault
+                    return self.send({"ok": False, "error_code": reason}, status)
+                rows = {"agents": roster} if path == "/api/agents" else {"nodes": roster, "edges": [], "spawn": []}
+                return self.send({**rows, "mail_instance_id": state["scope"],
+                                  "mail_reader_scope": state["mail_reader_scope"]})
             if path == "/api/agents":
+                if mode == "global" and state["retired_viewpoint"]:
+                    items = [{**row, "retired_at": STAMP, "task_description": "Retired fixture"} if
+                             row["agent_id"] in (NORMAL["agent_id"], MCP["agent_id"]) else row for row in roster]
+                    return self.send({"data": {"items": items}, "binding": {"expected_server_instance_id": state["scope"]}})
                 return self.send({"data": {"items": roster}, "binding": {"expected_server_instance_id": state["scope"]}}
                                  if mode == "global" else {"agents": roster, "project_key": state["scope"]})
             if path == "/api/graph":
@@ -423,6 +436,69 @@ def test_a_scope_change_removes_old_bodies_from_panel_and_offline_cache(transiti
                "selector.value='3';selector.dispatchEvent(new Event('change'))")
         wait("!document.querySelector('#mail-node-reader[open]')")
         assert not js("document.body.textContent.includes('Fixture-only')")
+        go_offline(browser, wait)
+        open_node(MCP["name"])
+        wait("document.querySelector('.mail-node-status')?.textContent.includes('not yet retrieved')")
+        assert not js("Boolean(document.querySelector('.mail-node-body'))")
+
+
+def test_global_retired_viewpoint_clears_history_and_cannot_be_selected_again():
+    with page("global") as (browser, js, wait, open_node, state):
+        open_node(MCP["name"])
+        wait("Boolean(document.querySelector('.mail-node-body'))")
+        state["retired_viewpoint"] = True
+        js("fixtureRosterPoll()")
+        wait("document.querySelector('[data-agent-id=\"1\"]').textContent.includes('Retired fixture')")
+        assert not js("Boolean(document.querySelector('#mail-node-reader[open], .mail-node-body'))")
+        assert js("""Array.from(document.querySelector('[aria-label="Mail viewpoint"]').options,o=>o.value)""") == ["", "3"]
+        js("""const selector=document.querySelector('[aria-label="Mail viewpoint"]');
+              selector.value='3';selector.dispatchEvent(new Event('change'))""")
+
+        go_offline(browser, wait)
+        open_node(MCP["name"])
+        wait("document.querySelector('.mail-node-status')?.textContent.includes('not yet retrieved')")
+        close_reader(js)
+        browser.call("Network.emulateNetworkConditions", offline=False, latency=0,
+                     downloadThroughput=-1, uploadThroughput=-1)
+        wait("navigator.onLine")
+        open_node(MCP["name"])
+        wait("Boolean(document.querySelector('.mail-node-body'))")
+        history_calls = [params for _, path, params in state["calls"] if path == "/api/mail/node-history"]
+        assert history_calls[-1]["view_as_agent_id"] == ["3"]
+
+
+@pytest.mark.parametrize("path,poll", [("/api/agents", "tick()"), ("/api/graph", "netTick()")])
+@pytest.mark.parametrize("change", ["ACTOR_RETIRED", "CREDENTIAL_GENERATION_MISMATCH", "new-actor"])
+def test_fresh_poll_viewer_change_discards_body_pending_page_and_offline_cache(path, poll, change):
+    with page("fresh") as (browser, js, wait, open_node, state):
+        open_node(MCP["name"])
+        wait("Boolean(document.querySelector('.mail-node-body'))")
+        js(poll)
+        assert js("document.querySelector('.mail-node-body')?.textContent") == BODY
+        state["fresh_poll_errors"][path] = (503, "busy")
+        js(poll)
+        assert js("document.querySelector('.mail-node-body')?.textContent") == BODY
+        state["fresh_poll_errors"].clear()
+
+        held = threading.Event()
+        state["hold"] = held
+        try:
+            js("document.querySelector('.mail-node-older').click()")
+            wait("document.querySelector('.mail-node-status')?.textContent.includes('Loading older')")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not any("cursor" in query for _, _, query in state["calls"]):
+                time.sleep(.025)
+            assert any("cursor" in query for _, _, query in state["calls"])
+            if change == "new-actor":
+                state["mail_reader_scope"] = "second-generation"
+            else:
+                state["fresh_poll_errors"][path] = (409, change)
+            js(poll)
+            assert not js("Boolean(document.querySelector('#mail-node-reader[open], .mail-node-body'))")
+        finally:
+            held.set()
+            state["hold"] = None
+
         go_offline(browser, wait)
         open_node(MCP["name"])
         wait("document.querySelector('.mail-node-status')?.textContent.includes('not yet retrieved')")
