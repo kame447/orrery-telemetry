@@ -736,6 +736,37 @@ def running_tools(env):
     return env["tools"]()
 
 
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("orrery_list_agents", {}),
+    ("orrery_get_agent", {"name": "ExampleWorker"}),
+])
+def test_running_recipient_views_use_one_roster_per_call(env, dashboard, tool, arguments):
+    from orrery_chatgpt_mcp.dashboard import DashboardClient
+
+    env["sender"].recipient_policy = "running_agents"
+    dashboard.agents = [
+        running_row(),
+        running_row("DuplicateWorker"),
+        running_row("DuplicateWorker", display_only=True),
+    ]
+    config = env["make"](dashboard_url=dashboard.url)
+    client = DashboardClient(dashboard.url)
+    messages = MessageTools(config, client, clock=lambda: 0, sender=env["sender"])
+    registry = ToolRegistry(config, client, message_tools=messages)
+
+    for linked, expected in [(True, "configured_unverified"), (False, "not_configured")]:
+        dashboard.agents[0]["mail_linked"] = linked
+        dashboard.requests.clear()
+        result = registry.call(ME, tool, arguments)
+        rows = result["agents"] if tool == "orrery_list_agents" else [result["agent"]]
+        states = {row["name"]: row["message_recipient_state"] for row in rows}
+        assert states["ExampleWorker"] == expected
+        if tool == "orrery_list_agents":
+            assert states["DuplicateWorker"] == "not_configured"
+        assert dashboard.requests == [("GET", "/api/agents", None)]
+    assert not env["sender"].sent
+
+
 def test_running_policy_admits_new_agents_without_editing_fixed_list(env):
     t = running_tools(env)
     for n in range(20):

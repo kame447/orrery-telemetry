@@ -30,7 +30,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 from .auth import Principal
 from . import pairing
@@ -345,10 +345,16 @@ class MessageTools:
             rows = self._dashboard.agents()
         except DashboardError:
             raise SenderError("dashboard-unavailable", sent=False) from None
+        return self._candidates_from_roster(rows)
+
+    @staticmethod
+    def _candidates_from_roster(rows: Sequence[object]) -> dict[str, dict]:
         candidates = {}
         seen = set()
         ambiguous = set()
         for row in rows:
+            if not isinstance(row, dict):
+                continue
             name = row.get("name")
             if not isinstance(name, str) or not re.fullmatch(RECIPIENT_RE_TEXT, name):
                 continue
@@ -385,11 +391,13 @@ class MessageTools:
                      or (candidate["mail_agent_id"] == peer["id"]
                          and candidate["mail_instance_id"] == sender["instance"])))
 
-    def recipient_snapshot(self) -> list[str] | None:
-        """Configured pins, not proof of a live Mail identity; None means unreadable."""
+    def recipient_snapshot(self, *, roster_rows: list[object] | None = None) -> list[str] | None:
+        """Names for display only, optionally from the display's roster; None means unreadable."""
         try:
             policy = self.recipient_policy()
             if policy == "running_agents":
+                if roster_rows is not None:
+                    return sorted(self._candidates_from_roster(roster_rows))
                 return sorted(self._running_candidates())
             if policy == "fixed":
                 return sorted(self._sender.allowed())
