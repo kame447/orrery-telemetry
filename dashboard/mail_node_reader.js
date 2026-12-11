@@ -9,6 +9,7 @@ const element=(tag,cls,text)=>{
 };
 const dateFormat=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'});
 const directions={outgoing:'Sent',incoming:'Received',both:'Sent and received'};
+const recipientKinds={to:'To',cc:'Cc',bcc:'Bcc'};
 function timestamp(value){
  const date=new Date(value);
  if(!value||!Number.isFinite(+date))return element('span','','No record');
@@ -67,7 +68,7 @@ function messageCard(message){
  recipients.setAttribute('aria-label','Recipient records');
  for(const recipient of message.recipients){
   const row=element('li');
-  row.append(element('strong','',(recipient.kind==='cc'?'Cc ':'To ')+recipient.name));
+  row.append(element('strong','',recipientKinds[recipient.kind]+' '+recipient.name));
   const records=element('dl');
   for(const [label,value] of [['Notification delivered',recipient.notified_ts],
    ['Read',recipient.read_ts],['Acknowledged',recipient.ack_ts]]){
