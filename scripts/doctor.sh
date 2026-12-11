@@ -75,6 +75,8 @@ import sys
 UNKNOWN = "unknown"
 GIT_ENV = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 GIT_ENV["GIT_NO_LAZY_FETCH"] = "1"
+for trace_target in ("GIT_TRACE2", "GIT_TRACE2_PERF", "GIT_TRACE2_EVENT"):
+    GIT_ENV[trace_target] = "0"
 
 
 def git(directory, *args, check=True):
@@ -88,6 +90,17 @@ def git(directory, *args, check=True):
 def git_common_dir(directory):
     result = git(directory, "rev-parse", "--path-format=absolute", "--git-common-dir")
     return Path(os.fsdecode(result.stdout.removesuffix(b"\n"))).resolve()
+
+
+def belongs_to_repository(directory, common):
+    if directory.resolve(strict=True) != directory or not (directory / ".git").is_file():
+        return False
+    result = git(directory, "rev-parse", "--path-format=absolute", "--git-dir")
+    admin = Path(os.fsdecode(result.stdout.removesuffix(b"\n"))).resolve(strict=True)
+    if admin.parent != common / "worktrees":
+        return False
+    backlink = os.fsdecode((admin / "gitdir").read_bytes().removesuffix(b"\n"))
+    return bool(backlink) and (admin / backlink).resolve(strict=True) == directory / ".git"
 
 
 def managed_root(manifest):
@@ -129,13 +142,17 @@ def git_changes(directory):
             options.extend(("-c", f"{name}.clean=", "-c", f"{name}.process=",
                             "-c", f"{name}.required=true"))
         # Report this worktree's Git status without running status inside submodules.
+        index_entries = git(directory, "ls-files", "--stage", "-z").stdout.split(b"\0")
+        has_submodules = any(entry.startswith(b"160000 ") for entry in index_entries)
         result = git(directory, *options, "status", "--porcelain=v2", "-z", "--no-renames",
                      "--untracked-files=normal", "--ignore-submodules=dirty")
     except (OSError, subprocess.SubprocessError):
         return UNKNOWN, UNKNOWN
     records = result.stdout.split(b"\0")
-    return (yes_no(any(line.startswith((b"1 ", b"2 ", b"u ")) for line in records)),
-            yes_no(any(line.startswith(b"? ") for line in records)))
+    unchanged = UNKNOWN if has_submodules else "no"
+    tracked = "yes" if any(line.startswith((b"1 ", b"2 ", b"u ")) for line in records) else unchanged
+    untracked = "yes" if any(line.startswith(b"? ") for line in records) else unchanged
+    return tracked, untracked
 
 
 def allocated_bytes(directory):
@@ -216,11 +233,14 @@ def main():
         if path == root or not path.is_relative_to(root):
             continue
         try:
-            owned = (path.resolve(strict=True) == path and (path / ".git").is_file()
-                     and git_common_dir(path) == common)
+            owned = belongs_to_repository(path, common)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             owned = False
-        branch = os.fsdecode(entry.get(b"branch", b"(detached)")).removeprefix("refs/heads/")
+        branch = UNKNOWN
+        locked = UNKNOWN
+        if owned:
+            branch = os.fsdecode(entry.get(b"branch", b"(detached)")).removeprefix("refs/heads/")
+            locked = yes_no(b"locked" in entry)
         tracked, untracked = git_changes(path) if owned else (UNKNOWN, UNKNOWN)
         size = allocated_bytes(path) if owned else UNKNOWN
         sessions = sorted({name for name, pane in panes if owned and pane.is_relative_to(path)})
@@ -228,7 +248,7 @@ def main():
         print(repr(str(path)))
         print(f"  repository={'verified' if owned else UNKNOWN}  branch={branch!r}"
               f"  allocated_bytes={size}  uncommitted={tracked}"
-              f"  untracked={untracked}  locked={yes_no(b'locked' in entry)}"
+              f"  untracked={untracked}  locked={locked}"
               f"  tmux={activity}")
         if sessions:
             print("  tmux sessions: " + ", ".join(map(repr, sessions)))

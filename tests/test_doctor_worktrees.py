@@ -341,3 +341,55 @@ def test_list_worktrees_reports_unavailable_checks_without_side_effects(
     assert "uncommitted=unknown  untracked=unknown" in split_row
     assert (shared_index.stat().st_mtime_ns, shared_index.read_bytes()) == shared_index_before
     assert not marker.exists()
+
+
+def test_list_worktrees_marks_uninspected_submodule_changes_unknown(worktree_repositories):
+    repo, managed, install = worktree_repositories
+    tree = managed / "with-submodule"
+    git(repo, "worktree", "add", "-b", "with-submodule", str(tree))
+    git(tree, "-c", "protocol.file.allow=always", "submodule", "add", str(repo), "nested")
+    git(tree, "commit", "-m", "add fixture submodule")
+    (tree / "nested" / "modified.txt").write_text("changed\n", encoding="utf-8")
+    (tree / "nested" / "untracked.txt").write_text("new\n", encoding="utf-8")
+    assert git(tree / "nested", "status", "--porcelain", "-z") == b" M modified.txt\0?? untracked.txt\0"
+
+    result = doctor_worktree_list(install, repo)
+    assert "uncommitted=unknown  untracked=unknown" in result.stdout
+
+    (tree / "modified.txt").write_text("known change\n", encoding="utf-8")
+    (tree / "untracked.txt").write_text("known untracked file\n", encoding="utf-8")
+    result = doctor_worktree_list(install, repo)
+    assert "uncommitted=yes  untracked=yes" in result.stdout
+
+
+def test_list_worktrees_does_not_verify_a_moved_worktree(tmp_path, worktree_repositories):
+    repo, managed, install = worktree_repositories
+    left = managed / "left"
+    right = managed / "right"
+    git(repo, "worktree", "add", "-b", "left-branch", str(left))
+    git(repo, "worktree", "add", "-b", "right-branch", str(right))
+    git(repo, "worktree", "lock", str(right))
+    left.rename(tmp_path / "moved-left")
+    right.rename(left)
+    assert git(left, "symbolic-ref", "--short", "HEAD") == b"right-branch\n"
+
+    result = doctor_worktree_list(install, repo)
+    left_row = result.stdout.split(repr(str(left.resolve())) + "\n")[1].splitlines()[0]
+    assert "repository=unknown  branch='unknown'" in left_row
+    assert "allocated_bytes=unknown  uncommitted=unknown  untracked=unknown  locked=unknown" in left_row
+
+
+def test_list_worktrees_does_not_write_user_trace2_logs(tmp_path, worktree_repositories):
+    repo, managed, install = worktree_repositories
+    git(repo, "worktree", "add", "--detach", str(managed / "trace-fixture"))
+    config = tmp_path / ".gitconfig"
+    logs = {key: tmp_path / f"{key}.log" for key in ("normalTarget", "perfTarget", "eventTarget")}
+    for key, path in logs.items():
+        git(repo, "config", "--file", str(config), f"trace2.{key}", str(path))
+    config_before = config.stat().st_mtime_ns, config.read_bytes()
+
+    result = doctor_worktree_list(install, repo)
+
+    assert "repository=verified" in result.stdout
+    assert not any(path.exists() for path in logs.values())
+    assert (config.stat().st_mtime_ns, config.read_bytes()) == config_before
