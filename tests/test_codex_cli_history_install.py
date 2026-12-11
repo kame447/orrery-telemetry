@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -54,9 +55,11 @@ elif args == ["plugin", "add", "agentstack-codex-app@agentstack-local", "--json"
     shutil.copytree(source, selected)
     plugin = {"pluginId": args[2], "name": "agentstack-codex-app", "version": version,
               "marketplaceName": "agentstack-local", "installedPath": str(selected)}
-    state["installed"].append(dict(plugin, enabled=True))
+    state["installed"].append(dict(plugin, enabled=True, installed=True,
+        marketplaceSource=state["marketplaces"][0]["marketplaceSource"],
+        source={"source": "local", "path": str(source)}))
     registry.write_text(json.dumps(state))
-    print(json.dumps(plugin))
+    print("bad JSON" if os.environ.get("CODEX_TEST_BAD_ADD_JSON") == "1" else json.dumps(plugin))
 elif args == ["app-server"]:
     plugin = state["installed"][0]
     hooks_path = Path(plugin["installedPath"]) / "hooks/hooks.json"
@@ -227,3 +230,81 @@ def test_reviewed_history_hook_binds_a_new_child_and_resumes_the_same_rollout(co
         assert receipt["launch_id"] == launch_id and receipt["launch_kind"] == kind
         assert receipt["session_id"] == session_id
         assert receipt["transcript_path"] == str(transcript.resolve())
+
+
+def test_history_install_uses_the_node_next_to_the_selected_nvm_shim(core_install, tmp_path):
+    run, commands, codex_home, integration = core_install
+    home = codex_home.parent
+    wrong = home / ".local/bin/node"
+    wrong.parent.mkdir(parents=True)
+    wrong.write_text("#!/bin/sh\nexit 48\n")
+    wrong.chmod(0o700)
+
+    selected_bin = home / ".nvm/versions/node/v24/bin"
+    selected_bin.mkdir(parents=True)
+    selected = selected_bin / "codex"
+    selected.write_text("#!/usr/bin/env node\n")
+    selected.chmod(0o700)
+    node = selected_bin / "node"
+    node.write_text("#!/bin/sh\nshift\nexec " + shlex.quote(str(tmp_path / "codex")) + ' "$@"\n')
+    node.chmod(0o700)
+    path_setup = subprocess.check_output(
+        ["/bin/bash", "-c", '. "$1"; codex_launch_path_setup', "fixture",
+         str(ROOT / "hooks/codex-bin.sh")],
+        text=True,
+    )
+    output = run(
+        CODEX_HISTORY_PLUGIN="true", CODEX_BIN_SETTING=str(selected),
+        CODEX_CHILD_PATH_SETUP=path_setup + "export CODEX_TEST_LAUNCH_CONTEXT=selected",
+    )
+    assert "history plugin registered" in output
+    assert commands().count(["plugin", "add", PLUGIN_ID, "--json"]) == 1
+    assert (integration / "install-state.json").is_file()
+
+
+def test_history_install_preserves_an_existing_marketplace_with_an_uninstalled_plugin(core_install):
+    run, commands, codex_home, integration = core_install
+    marketplace = integration / "marketplace"
+    foreign = marketplace / "plugins/another-plugin/keep.txt"
+    foreign.parent.mkdir(parents=True)
+    foreign.write_text("another plugin's data\n")
+    registry = codex_home / "registry.json"
+    registry.write_text(json.dumps({
+        "installed": [],
+        "marketplaces": [{
+            "name": "agentstack-local", "root": str(marketplace),
+            "marketplaceSource": {"sourceType": "local", "source": str(marketplace)},
+        }],
+    }))
+    assert "existing marketplace" in run(CODEX_HISTORY_PLUGIN="true")
+    assert foreign.read_text() == "another plugin's data\n"
+    assert not (integration / "install-state.json").exists()
+    assert all("add" not in command for command in commands())
+
+
+@pytest.mark.parametrize("changed_marketplace", [False, True], ids=["verified", "changed"])
+def test_history_install_recovers_ownership_after_malformed_plugin_add_json(core_install, changed_marketplace):
+    run, commands, _, integration = core_install
+    first = run(CODEX_HISTORY_PLUGIN="true", CODEX_TEST_BAD_ADD_JSON="1")
+    assert "Re-run the installer to resume" in first
+    pending = integration / "history-install-pending.json"
+    manifest = integration / "install-state.json"
+    assert pending.is_file()
+    assert not manifest.exists()
+    if changed_marketplace:
+        (integration / "marketplace/keep.txt").write_text("foreign data")
+
+    second = run()
+    if changed_marketplace:
+        assert "Could not verify the Codex plugin and marketplace state" in second
+        assert not manifest.exists() and pending.exists()
+        assert (integration / "marketplace/keep.txt").read_text() == "foreign data"
+    else:
+        assert "history plugin registered" in second
+        assert not pending.exists()
+        receipt = json.loads(manifest.read_text())
+        assert receipt["plugin"]["selected_path"]
+        assert receipt["ownership"]["plugin_id"] == PLUGIN_ID
+        assert receipt["service"]["kind"] == "disabled"
+    assert commands().count(["plugin", "add", PLUGIN_ID, "--json"]) == 1
+    assert sum(command[:3] == ["plugin", "marketplace", "add"] for command in commands()) == 1

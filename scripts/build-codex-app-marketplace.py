@@ -17,6 +17,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("integration_root", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--marketplace-name", default="agentstack-local")
+    parser.add_argument("--new-only", action="store_true")
     return parser.parse_args()
 
 
@@ -38,9 +39,11 @@ def build(
     integration_root: Path,
     destination: Path,
     marketplace_name: str,
+    *,
+    new_only: bool = False,
 ) -> Path:
     integration_root = integration_root.resolve()
-    destination = destination.resolve()
+    destination = destination.parent.resolve() / destination.name if new_only else destination.resolve()
     plugin_source = integration_root / "plugin"
     source_package = integration_root / "src"
     schemas = integration_root / "schemas"
@@ -63,7 +66,10 @@ def build(
         shared_loader = Path(__file__).resolve().parents[1] / "bin" / "lib" / "global-client-loader.sh"
     if not shared_loader.is_file():
         raise SystemExit("GLOBAL_ENTRY_UNAVAILABLE: missing shared client loader")
-    if destination.exists():
+    if new_only:
+        # Claim the target without deleting or reusing an existing tree.
+        destination.mkdir(parents=True)
+    elif destination.exists():
         shutil.rmtree(destination)
     plugin_destination = destination / "plugins" / PLUGIN_NAME
     copy_tree(plugin_source, plugin_destination)
@@ -115,6 +121,7 @@ def main() -> None:
         args.integration_root,
         args.destination,
         args.marketplace_name,
+        new_only=args.new_only,
     )
     print(marketplace)
 

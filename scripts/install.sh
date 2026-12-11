@@ -5942,7 +5942,7 @@ install_codex_cli_history() {
     --codex-bin "$CODEX_BIN_SETTING" --python-bin "$PYTHON_BIN")
   [[ "$CODEX_HISTORY_PLUGIN" != true ]] || args+=(--history-consent)
   if ! env AGENTSTACK_HOME="$INSTALL_DIR" CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 \
-      "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
+      AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
       "$SCRIPT_DIR/install-codex-app-integration.sh" "${args[@]}"; then
     warn "Codex CLI history plugin setup did not complete."
   fi
