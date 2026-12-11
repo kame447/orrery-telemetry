@@ -203,7 +203,7 @@ def test_provider_monitor_reads_one_fresh_inventory_per_sample(endpoint, monkeyp
     assert set(sample()) == {"Alpha"}
 
 
-def test_turn_monitor_uses_two_fresh_inventories(isolated_provider_stall_runtime, endpoint, monkeypatch):
+def test_turn_monitor_shares_one_fresh_inventory_per_scan(isolated_provider_stall_runtime, endpoint, monkeypatch):
     tmux = endpoint["tmux"]
     consumer = server._legacy_tmux_consumer()
     run = consumer.transport.run
@@ -235,10 +235,10 @@ def test_turn_monitor_uses_two_fresh_inventories(isolated_provider_stall_runtime
         return samples
 
     ordinary = ["list-sessions", "list-panes", "list-clients"]
-    batched = ["inventory", "inventory"]
+    batched = ["inventory"]
     with monkeypatch.context() as old_helper:
         old_helper.setattr(server, "_display_tmux_identity", lambda: None)
-        before = sample(ordinary * 2)
+        before = sample(ordinary)
     assert sample(batched) == before
     assert set(before) == {"Alpha"}
 
