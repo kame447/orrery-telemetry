@@ -130,6 +130,7 @@ class ServicePlan:
     spawn_dirs: Mapping[str, str] | None = None
     spawn_approval: str | None = None
     auto_register_spawned: bool = False
+    reader_directory: Path | None = None
 
     @property
     def log_path(self) -> Path:
@@ -432,7 +433,7 @@ def wait_until_answering(plan: ServicePlan, secret: str, runner: Runner = subpro
     raise last
 
 
-def _preflight_message_sender(plan: ServicePlan) -> None:
+def _preflight_message_sender(plan: ServicePlan) -> dict:
     """Read-only canonical identity/recipient verification before replacing a working service."""
     from .messaging import DaemonSender, SenderError
     sender = DaemonSender(plan.message_profile, plan.message_helper_root)
@@ -446,6 +447,7 @@ def _preflight_message_sender(plan: ServicePlan) -> None:
                 recipient = runtime.lookup(name)
                 if recipient["id"] != mail_id or recipient["retired"]:
                     raise ConfigError("sender allowlist includes a changed or retired recipient")
+            return runtime.display_identity()
     except SenderError as exc:
         raise ConfigError(f"message sender cannot be verified ({exc.code}); old service left running") from None
 
@@ -532,6 +534,7 @@ def install_service(plan: ServicePlan, *, runner: Runner = subprocess.run, launc
         raise ConfigError("auto registration must be boolean")
     if plan.auto_register_spawned and not (plan.spawn_dirs and plan.message_profile):
         raise ConfigError("auto registration requires explicit spawn and message opt-ins")
+    reader_identity = None
     if plan.message_profile is not None:
         if not (plan.release_dir / PACKAGE / "helper_release.py").is_file():
             raise ConfigError("message opt-in requires a gateway release with helper support")
@@ -542,7 +545,7 @@ def install_service(plan: ServicePlan, *, runner: Runner = subprocess.run, launc
         if not verify_helper_release(plan.message_helper_root, plan.message_helper_digest):
             raise ConfigError("message helper release is not intact")
         check_profile(plan.message_profile)
-        _preflight_message_sender(plan)
+        reader_identity = _preflight_message_sender(plan)
     elif plan.message_helper_root or plan.message_helper_digest:
         raise ConfigError("message helper is set without an approved profile")
     info = job_info(plan.label, runner)
@@ -573,19 +576,27 @@ def install_service(plan: ServicePlan, *, runner: Runner = subprocess.run, launc
     done = runner(["launchctl", "bootstrap", _domain(), str(target)], capture_output=True, text=True)
     if done.returncode != 0:
         raise ConfigError(f"launchctl bootstrap failed ({done.returncode}): {done.stderr.strip()[:300]}{stopped}")
-    if not verify:
-        return {}
-    status = wait_until_answering(plan, secret, runner)
-    capabilities = status.get("capabilities")
-    if not isinstance(capabilities, dict):
-        raise VerifyError("service message capability does not match explicit installation")
-    message_enabled = capabilities.get("message_enabled_on_server")
-    legacy_off = ("message_enabled_on_server" not in capabilities
-                  and capabilities.get("message_existing_agent") is False)
-    if legacy_off and not plan.message_profile:
-        message_enabled = False  # pre-message gateway releases explicitly advertised no write tool
-    if message_enabled is not bool(plan.message_profile):
-        raise VerifyError("service message capability does not match explicit installation")
+    if verify:
+        status = wait_until_answering(plan, secret, runner)
+        capabilities = status.get("capabilities")
+        if not isinstance(capabilities, dict):
+            raise VerifyError("service message capability does not match explicit installation")
+        message_enabled = capabilities.get("message_enabled_on_server")
+        legacy_off = ("message_enabled_on_server" not in capabilities
+                      and capabilities.get("message_existing_agent") is False)
+        if legacy_off and not plan.message_profile:
+            message_enabled = False  # pre-message gateway releases explicitly advertised no write tool
+        if message_enabled is not bool(plan.message_profile):
+            raise VerifyError("service message capability does not match explicit installation")
+    else:
+        status = {}
+    if plan.reader_directory is not None:
+        from .messaging import write_reader_binding
+
+        if reader_identity is not None:
+            write_reader_binding(plan.reader_directory, "project", reader_identity)
+        else:
+            (plan.reader_directory / "chatgpt-mcp.json").unlink(missing_ok=True)
     return status
 
 

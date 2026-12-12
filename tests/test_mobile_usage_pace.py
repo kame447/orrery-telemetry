@@ -22,6 +22,8 @@ def _run_usage_node(payload_js: str, check_js: str) -> dict:
     usage_src = USAGE_JS.read_text(encoding="utf-8")
     harness = f"""
 const vm = require('node:vm');
+const assert = require('node:assert/strict');
+process.env.TZ = 'UTC';
 class StyleMap {{
   constructor() {{ this.map = {{}}; }}
   setProperty(k, v) {{ this.map[k] = String(v); }}
@@ -53,6 +55,8 @@ class El {{
     this.classList = new ClassList(this);
     this._text = '';
     this.hidden = false;
+    this.open = false;
+    this.listeners = {{}};
   }}
   get className() {{ return this.attrs.class || ''; }}
   set className(v) {{ this.attrs.class = String(v); }}
@@ -71,8 +75,12 @@ class El {{
     return node;
   }}
   append(...nodes) {{ for (const n of nodes) this.appendChild(n); }}
-  replaceChildren(...nodes) {{ this.children = []; this.append(...nodes); }}
-  addEventListener() {{}}
+  replaceChildren(...nodes) {{ this.children = []; this._text = ''; this.append(...nodes); }}
+  addEventListener(name, callback) {{ this.listeners[name] = callback; }}
+  click() {{ this.listeners.click(); }}
+  showModal() {{ this.open = true; }}
+  close() {{ this.open = false; this.listeners.close(); }}
+  focus() {{}}
   querySelectorAll(sel) {{
     const out = [];
     const match = el => {{
@@ -98,21 +106,28 @@ for (const id of ['usage-strip', 'usage-readings', 'usage-read-time', 'usage-she
   el.attrs.id = id;
   byId.set(id, el);
 }}
-const payload = {payload_js};
+let payload = {payload_js};
+let clockMs = payload?.server_time * 1000 || 0;
+let monoMs = 1000;
+let created = 0;
+let tick;
+const documentListeners = {{}};
+function advance(ms) {{ clockMs += ms; monoMs += ms; }}
+const settled = () => new Promise(resolve => setImmediate(resolve));
 const sandbox = {{
   addEventListener() {{}},
   document: {{
     documentElement: {{ hasAttribute: () => false }},
     hidden: false,
     getElementById: id => byId.get(id) || null,
-    createElement: tag => new El(tag),
-    createElementNS: (ns, tag) => new El(tag, ns),
-    addEventListener() {{}},
+    createElement: tag => {{ created++; return new El(tag); }},
+    createElementNS: (ns, tag) => {{ created++; return new El(tag, ns); }},
+    addEventListener: (name, callback) => {{ documentListeners[name] = callback; }},
   }},
-  fetch: async () => ({{ ok: true, json: async () => payload }}),
+  fetch: async () => ({{ ok: payload !== null, json: async () => payload }}),
   AbortController: class {{ constructor() {{ this.signal = {{}}; }} abort() {{}} }},
   Intl,
-  Date,
+  Date: class extends Date {{ static now() {{ return clockMs; }} }},
   Math,
   Number,
   String,
@@ -120,18 +135,18 @@ const sandbox = {{
   Object,
   RegExp,
   Error,
-  performance: {{ now: () => 1000 }},
+  performance: {{ now: () => monoMs }},
   setTimeout: () => 1,
   clearTimeout: () => {{}},
-  setInterval: () => 1,
+  setInterval: fn => {{ tick = fn; return 1; }},
 }};
 sandbox.window = sandbox;
 vm.runInNewContext({json.dumps(usage_src)}, sandbox);
-setImmediate(() => {{
+setImmediate(async () => {{
   try {{
     const api = sandbox.OrreryMobileUsage;
     const details = byId.get('usage-details');
-    const result = (() => {{ {check_js} }})();
+    const result = await (async () => {{ {check_js} }})();
     process.stdout.write(JSON.stringify(result));
   }} catch (err) {{
     console.error(err);
@@ -271,6 +286,7 @@ def test_bar_and_dial_carets_and_percent_coloring_only_when_over_pace() -> None:
     got = _run_usage_node(
         json.dumps(payload),
         """
+        byId.get('usage-strip').click();
         const sections = details.querySelectorAll('.usage-provider');
         const out = sections.map(sec => {
           const dial = sec.querySelector('.usage-dial');
@@ -346,6 +362,86 @@ def test_bar_and_dial_carets_and_percent_coloring_only_when_over_pace() -> None:
             assert w["title"] == ""
             assert "pace" not in w["text"].lower()
             assert re.search(r"[+-]\d+%", w["text"]) is None
+
+
+def test_closed_sheet_and_unchanged_strip_skip_work_but_refresh_visible_usage() -> None:
+    # 23:59:30 UTC. Crossing midnight updates the date label even with the same response.
+    now = 1_767_225_570
+    payload = {
+        "server_time": now,
+        "fresh_seconds": 45,
+        "providers": [
+            {"provider": "claude", "status": "available", "windows": [
+                {"window_seconds": 18000, "remaining_percent": 64, "status": "available",
+                 "observed_at": now - 5, "resets_at": now + 110},
+            ]},
+            {"provider": "codex", "status": "unavailable", "windows": []},
+        ],
+    }
+    assert _run_usage_node(json.dumps(payload), """
+        const strip = byId.get('usage-strip');
+        const readings = byId.get('usage-readings');
+        const readTime = byId.get('usage-read-time');
+        const sheet = byId.get('usage-sheet');
+        const [claude, codex] = readings.children;
+        const amount = claude.querySelector('b');
+        assert.equal(details.children.length, 0);
+        assert.equal(amount.textContent, '64%');
+        assert.equal(readTime.dataset.state, 'available');
+        assert.match(readTime.textContent, /^Read 23:59$/);
+
+        const initialCreation = created;
+        advance(15000);
+        tick();
+        assert.equal(created, initialCreation, 'same visible readings construct no elements');
+        assert.equal(readings.children[0], claude);
+        assert.equal(readings.children[1], codex);
+        advance(30000);
+        tick();
+        assert.equal(created, initialCreation, 'the closed sheet stays untouched as readings age');
+        assert.equal(readings.children[0], claude);
+        assert.equal(claude.dataset.state, 'stale');
+        assert.match(claude.title, /Stale .*23:59/);
+        assert.match(readTime.textContent, /^Stale (?!23:59$).*23:59$/);
+
+        strip.click();
+        assert.equal(sheet.open, true);
+        assert.equal(details.querySelectorAll('.usage-provider').length, 2);
+        assert.ok(details.querySelector('.usage-dial-svg'));
+        assert.match(details.textContent, /Resets in 2m/);
+        payload.server_time += 60;
+        const reading = payload.providers[0].windows[0];
+        reading.remaining_percent = 19;
+        reading.observed_at = payload.server_time;
+        advance(15000);
+        tick();
+        await settled();
+        assert.equal(readings.children[0], claude);
+        assert.equal(readings.children[1], codex);
+        assert.equal(claude.querySelector('b'), amount);
+        assert.equal(amount.textContent, '19%');
+        assert.equal(claude.dataset.usageTier, 'low');
+        assert.equal(readTime.dataset.state, 'available');
+        assert.match(strip.getAttribute('aria-label'), /Claude 19% remaining/);
+        assert.match(details.textContent, /19%.*Resets in 1m/);
+
+        sheet.close();
+        const lastDetails = details.children[0];
+        const recovered = payload;
+        payload = null;
+        documentListeners.visibilitychange();
+        await settled();
+        assert.equal(readings.textContent, 'Usage unavailable');
+        assert.equal(readTime.hidden, true);
+        assert.equal(details.children[0], lastDetails);
+        payload = recovered;
+        documentListeners.visibilitychange();
+        await settled();
+        assert.equal(readings.querySelector('b').textContent, '19%');
+        assert.equal(readTime.hidden, false);
+        assert.equal(details.children[0], lastDetails);
+        return true;
+        """) is True
 
 
 def test_mobile_css_caret_overflow_and_pct_coloring_only_on_low_tier() -> None:

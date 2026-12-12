@@ -106,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result['structuredContent'], ensure_ascii=False))
             return 2 if result['isError'] else 0
         with server.Server(('127.0.0.1', config.port), server.handler(gateway)) as service:
+            gateway.messages.mail.publish_reader_identity()
             print(f'fresh message MCP listening on 127.0.0.1:{config.port}; delegated send authority', flush=True)
             try:
                 service.serve_forever(poll_interval=0.3)

@@ -142,7 +142,11 @@ def snapshot(dashboard: Dashboard, expected_mode: str, *, project_key: str | Non
     reported_mode = version.get("runtime_mode")
     scope_mode = None
     if expected_mode == "legacy":
-        if any(key in version for key in ("runtime_mode", "capabilities")):
+        # The dashboard also advertises the Mail Reader in legacy mode.
+        caps = version.get("capabilities")
+        legacy_reader = (caps == {"mail_node_history": 1}
+                         and type(caps["mail_node_history"]) is int)
+        if "runtime_mode" in version or ("capabilities" in version and not legacy_reader):
             raise DashboardError("dashboard mode disagrees with explicit legacy mode")
         scope_mode = version.get("scope_mode", "project")
         if scope_mode == "project":

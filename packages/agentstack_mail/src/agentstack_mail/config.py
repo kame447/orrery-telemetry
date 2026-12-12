@@ -107,6 +107,7 @@ class StorageSettings:
     # audit-trail commit is deferred. Trade-off: a commit in flight at hard
     # shutdown can be lost (the files stay uncommitted in the working tree).
     commit_async: bool
+    archive_warn_bytes: int | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -399,6 +400,9 @@ def get_settings() -> Settings:
         commit_async=_bool(
             decouple_config("AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC", default="true"),
             default=True,
+        ),
+        archive_warn_bytes=_int_optional(
+            decouple_config("AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES", default=""),
         ),
     )
 

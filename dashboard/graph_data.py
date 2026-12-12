@@ -732,6 +732,36 @@ def _mobile_content(con,pid,mid):
     return value,revision
 
 
+def node_history_page(con, project_key, params, *, runtime, surface):
+    try:
+        from dashboard import external_mcp
+    except ModuleNotFoundError:
+        import external_mcp
+    node_history = external_mcp.history_api()
+
+    if not con.in_transaction:
+        con.execute("BEGIN")
+    project = con.execute("SELECT id FROM projects WHERE human_key=?", (project_key,)).fetchone() if project_key else None
+    if project is None:
+        raise node_history.ReadError(404, "mail_node_unavailable")
+    pid = project[0]
+    instance, bindings = external_mcp.project_bindings(con, Path(runtime), pid)
+    target = params["mail_agent_id"]
+    if (instance is None or external_mcp.instance_id(params["mail_instance_id"]) != external_mcp.instance_id(instance)
+            or target not in bindings
+            or con.execute("SELECT 1 FROM agents WHERE id=? AND project_id=?", (target, pid)).fetchone() is None):
+        raise node_history.ReadError(404, "mail_node_unavailable")
+    # The phone's existing delivery projection excludes remote shadow Mail
+    # unless an explicit peer pair was selected, which this Reader does not do.
+    party_filter = None
+    if surface == "mobile":
+        def party_filter(alias):
+            return _local_agent_filter(con, alias)
+    page = node_history.Page(target, instance, params["limit"], params["cursor"],
+                             scope=("local-operator", surface, project_key), project=pid, party_filter=party_filter)
+    return page.read(con)
+
+
 def mobile_mail_detail(con,pid,window,key,*,mode='content',now=None,shadow=None):
     try:from dashboard.mobile_projection import EVENT_KEY
     except ModuleNotFoundError:from mobile_projection import EVENT_KEY
@@ -959,6 +989,17 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                     "last_active": last_active,
                     "act": act_map.get(r["name"], 0),
                 })
+
+        if (Path(RUNTIME_DIR) / "external-mcp").is_dir():
+            try:
+                from dashboard import external_mcp
+            except ModuleNotFoundError:
+                import external_mcp
+            instance, ids = external_mcp.project_bindings(con, RUNTIME_DIR, PROJECT_ID)
+            for node in nodes:
+                for key in ("node_kind", "mail_instance_id", "mail_agent_id"):
+                    node.pop(key, None)
+                node.update(external_mcp.display_fields(node["_mail_agent_id"], ids, instance))
 
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow

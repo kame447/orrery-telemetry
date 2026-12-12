@@ -107,6 +107,13 @@ remains available. Set `AGENTSTACK_MAIL_MAINTENANCE_INTERVAL_SECONDS` to
 change the hourly interval (`3600`), or to `0` to disable periodic
 maintenance.
 
+Daily archive maintenance logs allocated bytes for the archive and its Git
+directory. Deltas compare with the last successful sample in the same service
+process. Set `AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES` to a positive byte count to
+flag samples above that threshold in the log. The capacity check only writes a
+log entry. Missing samples, including filesystems without allocation metadata,
+are logged separately from GC outcomes.
+
 Published tool descriptions come from `tool_descriptions.py`, not the
 in-source docstrings — see that module before editing either. Naming
 mode behavior remains compatible with the frozen source, including default

@@ -292,3 +292,110 @@ def test_topology_http_keeps_relations_without_runtime_observation(tmp_path, mon
                     assert code == status, path
             assert await snapshot(runtime) == before
     asyncio.run(run())
+
+
+def test_fresh_mcp_node_route_uses_bound_instance_and_does_not_consume_mail(tmp_path, monkeypatch):
+    async def run():
+        async with live(tmp_path) as (runtime, people, parent, _):
+            await seed(runtime, people, 2)
+            instance = runtime.config['instance_id']
+            target = people[0]['agent_id']
+            records = runtime.root / 'external-mcp'
+            records.mkdir(mode=0o700)
+            binding = records / 'fixture.json'
+            binding.write_text(json.dumps(dict(kind='orrery-external-mcp-node-v1', node_kind='external_mcp',
+                scope_mode='fresh', mail_instance_id=instance, mail_agent_id=target, project_id=None)))
+            binding.chmod(0o600)
+            before = await snapshot(runtime)
+            backend = Backend(parent.path, ROOT)
+            with dashboard(parent, backend, monkeypatch, tmp_path) as (_, request):
+                query = dict(mail_instance_id=instance, mail_agent_id=target, limit=1)
+                path = '/api/mail/node-history?'
+                code, page = await asyncio.to_thread(request, path+urlencode(query))
+                assert code == 200, page
+                assert len(page['messages']) == 1 and page['next_cursor']
+                first, = page['messages']
+                assert first['sender']['mail_agent_id'] == target
+                query['cursor'] = page['next_cursor']
+                code, page = await asyncio.to_thread(request, path+urlencode(query))
+                assert code == 200 and page['messages'][0]['id'] != first['id']
+                query['mail_instance_id'] = 'f'*32
+                assert (await asyncio.to_thread(request, path+urlencode(query)))[0] == 404
+            assert await snapshot(runtime) == before
+    asyncio.run(run())
+
+
+def test_fresh_mcp_history_requires_authenticated_viewer_participation(tmp_path, monkeypatch):
+    from dashboard import mobile_relay
+    from test_mobile_relay import serving
+
+    async def run():
+        async with live(tmp_path) as (runtime, people, parent, _):
+            viewer, target, other = [person['agent_id'] for person in people]
+            assert parent.context['mail_agent_id'] == viewer
+            async with runtime.sessions() as session:
+                cases = [
+                    (target, [(other, 'to')], 'unrelated', 6),
+                    (target, [(viewer, 'to'), (other, 'bcc')], 'viewer-to', 5),
+                    (target, [(other, 'to'), (viewer, 'bcc')], 'viewer-bcc', 4),
+                    (viewer, [(target, 'to')], 'viewer-sent', 3),
+                    (viewer, [(target, 'bcc'), (other, 'to')], 'target-bcc', 2),
+                ]
+                for sender, recipients, subject, seconds in cases:
+                    msg = Message(project_id=1, sender_id=sender, subject=subject, body_md=subject,
+                                  thread_id='same-thread', created_ts=datetime(2026, 1, 1, 0, 0, seconds, tzinfo=timezone.utc))
+                    session.add(msg)
+                    await session.flush()
+                    for agent, kind in recipients:
+                        session.add(MessageRecipient(message_id=msg.id, agent_id=agent, kind=kind))
+                await session.commit()
+            instance = runtime.config['instance_id']
+            records = runtime.root / 'external-mcp'
+            records.mkdir(mode=0o700)
+            binding = records / 'fixture.json'
+            binding.write_text(json.dumps(dict(kind='orrery-external-mcp-node-v1', node_kind='external_mcp',
+                scope_mode='fresh', mail_instance_id=instance, mail_agent_id=target, project_id=None)))
+            binding.chmod(0o600)
+            before = await snapshot(runtime)
+            backend = Backend(parent.path, ROOT)
+            with dashboard(parent, backend, monkeypatch, tmp_path) as (module, request):
+                query = urlencode(dict(mail_instance_id=instance, mail_agent_id=target))
+                for route in ('/api/mail/node-history', '/api/mobile-mail-node-history'):
+                    code, page = await asyncio.to_thread(request, route+'?'+query)
+                    assert code == 200, page
+                    assert [msg['subject'] for msg in page['messages']] == ['viewer-to', 'viewer-bcc', 'viewer-sent']
+                    assert all(msg['body_md'] != 'unrelated' for msg in page['messages'])
+                    assert {(r['mail_agent_id'], r['kind']) for r in page['messages'][0]['recipients']} == {
+                        (viewer, 'to')}
+                    assert {(r['mail_agent_id'], r['kind']) for r in page['messages'][1]['recipients']} == {
+                        (other, 'to'), (viewer, 'bcc')}
+                projected = page['messages']
+
+                def relay_request():
+                    import urllib.request
+
+                    httpd = module.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+                    with serving(httpd) as upstream:
+                        config = mobile_relay.Config(
+                            'owner@example.test', 'https://viewer.example.ts.net:9443', upstream_port=upstream,
+                        )
+                        with serving(mobile_relay.make_server(config, test_port=0)) as port:
+                            request = urllib.request.Request(
+                                f'http://127.0.0.1:{port}/view/mail/node-history?{query}',
+                                headers={'Host':'viewer.example.ts.net:9443','Tailscale-User-Login':'owner@example.test'},
+                            )
+                            with urllib.request.urlopen(request, timeout=4) as response:
+                                return response.status, json.load(response)
+
+                relay_status, relay_page = await asyncio.to_thread(relay_request)
+                assert relay_status == 200 and relay_page['messages'] == projected
+                from agentstack_mail import node_history
+                with monkeypatch.context() as limits:
+                    limits.setattr(node_history, 'MAX_WORK_STEPS', 1)
+                    limits.setattr(node_history, 'WORK_CHECK_INTERVAL', 1)
+                    code, page = await asyncio.to_thread(request, '/api/mail/node-history?'+query)
+                    assert code == 503 and page == {'ok': False, 'error': 'mail_page_unavailable'}
+                code, page = await asyncio.to_thread(request, '/api/mail/node-history?'+query)
+                assert code == 200 and len(page['messages']) == 3
+            assert await snapshot(runtime) == before
+    asyncio.run(run())

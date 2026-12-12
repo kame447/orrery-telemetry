@@ -304,6 +304,12 @@ class DaemonRuntime:
             os.close(fd)
             raise
 
+    def display_identity(self):
+        with self._calls:
+            project_id = self._verify()
+            return {"mail_instance_id": self.connection["expected_server_instance_id"],
+                    "mail_agent_id": self.profile["agent_id"], "project_id": project_id}
+
     def _active(self):
         if self._closed.is_set():
             raise DaemonError("daemon-closed")
