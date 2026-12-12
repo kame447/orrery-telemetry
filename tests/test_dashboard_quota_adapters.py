@@ -575,3 +575,27 @@ def test_codex_named_account_requires_explicit_valid_id_and_home(tmp_path):
                    {'account_id': '../lab', 'codex_home': tmp_path}):
         with pytest.raises(ValueError):
             CodexQuotaProvider(**kwargs)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX account home permissions")
+def test_named_codex_registry_requires_private_nonlinked_homes(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import named_codex_providers
+    root = tmp_path / 'accounts'
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv('AGENTSTACK_CODEX_ACCOUNTS_DIR', str(root))
+    home = root / 'lab'
+    home.mkdir(mode=0o700)
+    for file, contents in [('account.json', '{"email":"lab@example.test"}'),
+                           ('auth.json', '{}')]:
+        path = home / file
+        path.write_text(contents)
+        path.chmod(0o600)
+    (root / 'linked').symlink_to(home, target_is_directory=True)
+    providers = named_codex_providers()
+    assert [p.provider_name for p in providers] == ['codex:lab']
+    assert providers[0].expected_email == 'lab@example.test'
+    assert providers[0].codex_home == home
+    assert 'codex:lab' in [p.provider_name for p in build_default_service().providers]
+    (home / 'auth.json').unlink()
+    (home / 'auth.json').symlink_to(home / 'account.json')
+    assert named_codex_providers() == []

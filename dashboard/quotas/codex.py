@@ -31,6 +31,7 @@ class CodexQuotaProvider:
         reader: Callable[..., dict[str, Any]] | None = None,
         account_id: str | None = None,
         codex_home: Path | None = None,
+        expected_email: str | None = None,
     ) -> None:
         configured = command or os.environ.get("AGENTSTACK_CODEX_BIN", "").strip()
         self.command = configured or shutil.which("codex") or "codex"
@@ -44,6 +45,7 @@ class CodexQuotaProvider:
             self.provider_name = f"codex:{account_id}"
             # Never retain a previous named-account snapshot after an auth error.
             self.manages_fallback = True
+        self.expected_email = expected_email
         self.codex_home = Path(codex_home).resolve(strict=True) if codex_home is not None else None
         if self.codex_home is not None and not self.codex_home.is_dir():
             raise ValueError("Codex account home must be a directory")
@@ -53,6 +55,8 @@ class CodexQuotaProvider:
         options = {"timeout": self.timeout}
         if self.codex_home is not None:
             options["codex_home"] = self.codex_home
+        if self.expected_email is not None:
+            options["expected_email"] = self.expected_email
         payload = self._reader(self.command, **options)
         snapshot = parse_codex_rate_limits(payload, observed_at=observed_at)
         return replace(snapshot, provider=self.provider_name)
@@ -149,7 +153,8 @@ def _shortest_valid_window_duration(record: Mapping[str, Any]) -> int:
 
 
 def _read_app_server_rate_limits(command: str, *, timeout: float,
-                                 codex_home: Path | None = None) -> dict[str, Any]:
+                                 codex_home: Path | None = None,
+                                 expected_email: str | None = None) -> dict[str, Any]:
     env = None
     if codex_home is not None:
         # Explicit profiles must not accidentally inherit an API-key login.
@@ -157,8 +162,11 @@ def _read_app_server_rate_limits(command: str, *, timeout: float,
         for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
             env.pop(key, None)
         env["CODEX_HOME"] = str(codex_home)
+    argv = [command, "app-server"]
+    if codex_home is not None:
+        argv += ["-c", 'cli_auth_credentials_store="file"']
     process = subprocess.Popen(
-        [command, "app-server"],
+        argv,
         env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -197,6 +205,14 @@ def _read_app_server_rate_limits(command: str, *, timeout: float,
         )
         _read_response(responses, 1, deadline)
         _write_message(process, {"method": "initialized"})
+        if expected_email is not None:
+            _write_message(process, {"id": 3, "method": "account/read",
+                                     "params": {"refreshToken": False}})
+            identity = _read_response(responses, 3, deadline)
+            account = identity.get("account") if isinstance(identity, dict) else None
+            if (not isinstance(account, dict) or account.get("type") != "chatgpt"
+                    or account.get("email") != expected_email):
+                raise RuntimeError("named Codex account identity mismatch")
         _write_message(process, {"id": 2, "method": "account/rateLimits/read"})
         result = _read_response(responses, 2, deadline)
         if not isinstance(result, dict):
