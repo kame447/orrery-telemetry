@@ -3,21 +3,24 @@
 Discovery is not account authorization. Fresh local metadata supplies choices
 and effort policy; older snapshots can lower the implicit default. Bounded,
 cached probes use the spawner's CLI resolver and child environment
-to select the default; no network, credentials or model instruction text is read.
+to select the default. The picker can refresh via the selected CLI's model/list;
+we never read credentials or model instruction text ourselves.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shlex
 import signal
 import subprocess
 import stat
 import sys
+import tempfile
 import threading
 import time
 
@@ -43,13 +46,19 @@ DEFAULT_MODELS = (
 BUNDLED_OVERFLOW = ("gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.5")
 ALIASES = {"sol": DEFAULT_MODEL, "luna": "gpt-6-luna",
            "astra": "gpt-6-astra", "terra": "gpt-5.6-terra"}
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 DEFAULT_EFFORT = "xhigh"
 MODEL_RE = re.compile(r"gpt-[a-z0-9]+(?:[._-][a-z0-9]+)*")
 MAX_BYTES = 2 * 1024 * 1024
 MAX_MODELS = 256
 CACHE_TTL_SECONDS = 300  # Codex CLI rust-v0.154.0 models-manager default.
 MAX_CACHE_LINK_HOPS = 8  # Nesting depth of Codex children whose catalog is still read.
+LIVE_CATALOG_MIN_VERSION = (0, 177, 1)  # Verified app-server protocol.
+LIVE_CATALOG_TIMEOUT = 8
+LIVE_CATALOG_RETRY = 60
+LIVE_CATALOG_NAME = 'orrery_models_cache.json'
+_LIVE_LOCK = threading.Lock()
+_LIVE_ATTEMPT: dict[tuple, float] = {}
 
 CLI_MIN_VERSION = (0, 159, 0)
 CLI_VERSION_TIMEOUT_SECONDS = 2
@@ -223,6 +232,8 @@ class CacheSnapshot:
     models: frozenset[str]
     fetched_at: str
     fresh: bool
+    client_version: tuple[int, int, int] | None = None
+    timestamp: float = 0.0
 
 
 def is_model_id(value: object) -> bool:
@@ -391,15 +402,20 @@ def _read_cache(path: Path, now: float,
                 continue
             model = row.get("slug")
             levels = row.get("supported_reasoning_levels")
-            if not is_model_id(model) or not isinstance(levels, list) or len(levels) > len(EFFORTS):
+            if not is_model_id(model) or not isinstance(levels, list) or len(levels) > 32:
                 continue
-            if any(not isinstance(level, dict) or level.get("effort") not in EFFORTS for level in levels):
+            if any(not isinstance(level, dict) or not isinstance(level.get("effort"), str)
+                   or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", level["effort"]) for level in levels):
                 continue
-            supported = tuple(dict.fromkeys(level["effort"] for level in levels))
+            reported = tuple(dict.fromkeys(level["effort"] for level in levels))
+            supported = tuple(effort for effort in reported if effort in EFFORTS)
             default = row.get("default_reasoning_level")
-            if supported and default not in supported:
+            # New CLI effort values must not hide a model with known choices.
+            # Never advertise a value we cannot pass through ourselves.
+            if (reported and not supported) or (supported and default not in reported):
                 continue
-            policy = EffortPolicy(supported, DEFAULT_EFFORT if DEFAULT_EFFORT in supported else (default if supported else ""))
+            usable_default = default if default in supported else (supported[0] if supported else "")
+            policy = EffortPolicy(supported, DEFAULT_EFFORT if DEFAULT_EFFORT in supported else usable_default)
             if model in policies and policies[model] != policy:
                 return {}  # Conflicting duplicate metadata is not a trustworthy snapshot.
             policies[model] = policy
@@ -411,7 +427,10 @@ def _read_cache(path: Path, now: float,
             # An older snapshot may lower a default (a working lower tier is
             # preferable to a child that fails on its first request), but must
             # never add picker choices or advertise stale effort metadata.
-            snapshot_out.append(CacheSnapshot(frozenset(available), data["fetched_at"], fresh))
+            raw_version = data.get("client_version")
+            version = (_parse_version(("codex-cli " + raw_version).encode())
+                       if isinstance(raw_version, str) and len(raw_version) <= 64 else None)
+            snapshot_out.append(CacheSnapshot(frozenset(available), data["fetched_at"], fresh, version, fetched.timestamp()))
         if not fresh:
             return {}
         if hidden_out is not None:
@@ -422,18 +441,211 @@ def _read_cache(path: Path, now: float,
         return {}
 
 
+def _catalog_paths() -> tuple[Path, Path] | None:
+    root = Path(os.environ.get("CODEX_HOME", "").strip() or "~/.codex").expanduser()
+    if not root.is_absolute():
+        return None
+    primary = root / "models_cache.json"
+    target = _cache_open_path(primary)
+    if target is None:
+        return None
+    # Child homes may share the parent's original catalog via the validated
+    # launcher-owned symlink chain. Use that same profile for our snapshot.
+    return primary, target.parent / LIVE_CATALOG_NAME
+
+
 def discover_models(now: float | None = None,
                     hidden_out: set[str] | None = None,
-                    snapshot_out: list[CacheSnapshot] | None = None) -> dict[str, EffortPolicy]:
-    """Read one observed-schema cache; do not identify the current account."""
+                    snapshot_out: list[CacheSnapshot] | None = None, *,
+                    preferred_version: tuple[int, int, int] | None = None) -> dict[str, EffortPolicy]:
+    """Read local metadata only; never start a CLI from the discovery reader."""
     try:
-        root = Path(os.environ.get("CODEX_HOME", "").strip() or "~/.codex").expanduser()
-        if not root.is_absolute():
+        paths = _catalog_paths()
+        if paths is None:
             return {}
-        return _read_cache(root / "models_cache.json", time.time() if now is None else now,
-                           hidden_out, snapshot_out)
+        primary, private = paths
+        stamp = time.time() if now is None else now
+        hidden, snapshots = set(), []
+        policies = _read_cache(primary, stamp, hidden, snapshots)
+        # Only prefer an independently fetched, fresh snapshot. A newer
+        # shared CLI version or a newer same-version snapshot wins naturally.
+        if private.is_file() and not private.is_symlink():
+            own_hidden, own_snapshots = set(), []
+            own = _read_cache(private, stamp, own_hidden, own_snapshots)
+            if own and own_snapshots and own_snapshots[0].fresh:
+                selected = own_snapshots[0]
+                other = snapshots[0] if snapshots else None
+                own_matches = preferred_version is None or selected.client_version == preferred_version
+                newer = (other is None or not other.fresh
+                         or (selected.client_version is not None and
+                             (other.client_version is None or selected.client_version > other.client_version))
+                         or (selected.client_version == other.client_version
+                             and selected.timestamp > other.timestamp))
+                if own_matches and newer:
+                    policies, hidden, snapshots = own, own_hidden, own_snapshots
+        if hidden_out is not None:
+            hidden_out.update(hidden)
+        if snapshot_out is not None:
+            snapshot_out.extend(snapshots)
+        return policies
     except (OSError, RuntimeError, ValueError):
         return {}
+
+
+def _query_cli_models(binary: str) -> list[dict] | None:
+    """Bounded read-only app-server exchange. No inference or session creation."""
+    if os.name != "posix":
+        return None
+    process = None
+    try:
+        process = subprocess.Popen([binary, "app-server", "--stdio"], cwd=str(Path.home()),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + LIVE_CATALOG_TIMEOUT
+            pending = bytearray()
+            total = 0
+            def request(method, params, request_id=None):
+                message = {"method": method}
+                if params is not None:
+                    message["params"] = params
+                if request_id is not None:
+                    message["id"] = request_id
+                process.stdin.write((json.dumps(message) + "\n").encode())
+                process.stdin.flush()
+                if request_id is None:
+                    return None
+                nonlocal total
+                while time.monotonic() < deadline:
+                    while b"\n" in pending:
+                        line, _, rest = pending.partition(b"\n")
+                        pending[:] = rest
+                        result = json.loads(line)
+                        if isinstance(result, dict) and result.get("id") == request_id:
+                            if "error" in result or not isinstance(result.get("result"), dict):
+                                raise ValueError("app-server request failed")
+                            return result["result"]
+                    if not selector.select(max(0, deadline - time.monotonic())):
+                        break
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    total += len(chunk)
+                    if not chunk or total > MAX_BYTES:
+                        break
+                    pending.extend(chunk)
+                raise TimeoutError("Codex catalog response unavailable")
+            request("initialize", {"clientInfo": {"name": "orrery-catalog", "version": "1.0.0"}}, 1)
+            request("initialized", None)
+            rows = []
+            cursor = None
+            seen = set()
+            for request_id in range(2, 6):
+                params = {"includeHidden": True, "limit": 100}
+                if cursor is not None:
+                    params["cursor"] = cursor
+                result = request("model/list", params, request_id)
+                data = result.get("data")
+                if not isinstance(data, list) or len(rows) + len(data) > MAX_MODELS:
+                    raise ValueError("invalid catalog page")
+                rows.extend(data)
+                cursor = result.get("nextCursor")
+                if cursor is None:
+                    return rows or None
+                if not isinstance(cursor, str) or not cursor or len(cursor) > 4096 or cursor in seen:
+                    raise ValueError("invalid catalog cursor")
+                seen.add(cursor)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        return None
+    finally:
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+            for stream in (process.stdin, process.stdout):
+                if stream is not None:
+                    stream.close()
+    return None
+
+
+def _save_live_catalog(path: Path, version: tuple[int, int, int], rows: list[dict]) -> bool:
+    """Write only catalog metadata, never the full app-server response."""
+    items = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("hidden"), bool):
+            return False
+        model = row.get("model")
+        if not is_model_id(model):
+            continue
+        levels = row.get("supportedReasoningEfforts")
+        if not isinstance(levels, list) or len(levels) > 32 or any(
+                not isinstance(level, dict) or not isinstance(level.get("reasoningEffort"), str)
+                for level in levels):
+            return False
+        items.append({"slug": model, "visibility": "hide" if row["hidden"] else "list",
+                      "supported_reasoning_levels": [{"effort": level["reasoningEffort"]} for level in levels],
+                      "default_reasoning_level": row.get("defaultReasoningEffort")})
+    if not items:
+        return False
+    payload = {"client_version": ".".join(map(str, version)),
+               "fetched_at": datetime.fromtimestamp(time.time(), timezone.utc).isoformat(), "models": items}
+    temporary = None
+    try:
+        # The file is ours, not Codex's shared cache. Atomic replace avoids
+        # readers seeing incomplete data and does not follow destination links.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".orrery-models-", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(payload, stream)
+        if not _read_cache(temporary, time.time()):
+            return False
+        os.replace(temporary, path)
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def refresh_live_catalog(launcher: LauncherPolicy) -> None:
+    """Only the picker refreshes stale/mismatched metadata; launchers read it."""
+    if (not launcher.binary or launcher.version is None
+            or launcher.version < LIVE_CATALOG_MIN_VERSION or os.name != "posix"
+            or not os.path.isfile(launcher.binary) or os.environ.get("AGENTSTACK_CODEX_MODELS", "").strip()):
+        return
+    try:
+        paths = _catalog_paths()
+        if paths is None:
+            return
+        _, private = paths
+        key = (str(private), launcher.binary, launcher.version)
+        with _LIVE_LOCK:
+            snapshots = []
+            discover_models(snapshot_out=snapshots, preferred_version=launcher.version)
+            if snapshots and snapshots[0].fresh and snapshots[0].client_version == launcher.version:
+                return
+            now = time.monotonic()
+            if now - _LIVE_ATTEMPT.get(key, -float("inf")) < LIVE_CATALOG_RETRY:
+                return
+            _LIVE_ATTEMPT.clear()
+            _LIVE_ATTEMPT[key] = now
+            rows = _query_cli_models(launcher.binary)
+            if rows:
+                _save_live_catalog(private, launcher.version, rows)
+    except (OSError, ValueError):
+        return
 
 
 def resolve_catalog(now: float | None = None, *, launcher: LauncherPolicy | None = None) -> ModelCatalog:
@@ -443,14 +655,14 @@ def resolve_catalog(now: float | None = None, *, launcher: LauncherPolicy | None
         return ModelCatalog((), "override", {}, str(exc))
     hidden: set[str] = set()
     snapshots: list[CacheSnapshot] = []
-    discovered = discover_models(now, hidden, snapshots)
+    version = launcher.version if launcher is not None else cli_version()
+    discovered = discover_models(now, hidden, snapshots, preferred_version=version)
     snapshot = snapshots[0] if snapshots else None
     available = snapshot.models if snapshot is not None else frozenset()
     policies = {**BUNDLED_EFFORTS, **discovered}
     # Old, still-running CLI sessions overwrite the shared catalog periodically.
     # Trust the binary selected for NEW AGENT over that snapshot's client_version.
     # If its version cannot be read, use positive fresh catalog evidence instead.
-    version = launcher.version if launcher is not None else cli_version()
     supported = version >= CLI_MIN_VERSION if version is not None else DEFAULT_MODEL in discovered
     default = DEFAULT_MODEL if supported else FALLBACK_MODEL
     note = "" if supported else DEFAULT_MODEL_NOTE
@@ -542,8 +754,10 @@ def resolve_effort(model: str, raw: str = "", catalog: ModelCatalog | None = Non
 
 
 def provider_catalog() -> dict:
+    launcher = resolve_launcher()
+    refresh_live_catalog(launcher)
     catalog = resolve_catalog()
-    cli_available = bool(catalog.models and resolve_launcher().binary)
+    cli_available = bool(catalog.models and launcher.binary)
     configured_effort = read_launcher_setting("AGENTSTACK_CODEX_DEFAULT_EFFORT").strip().lower()
     effort_error = "invalid AGENTSTACK_CODEX_DEFAULT_EFFORT" if configured_effort and configured_effort not in EFFORTS else ""
     return {
@@ -556,7 +770,9 @@ def provider_catalog() -> dict:
         "default_effort_error": effort_error,
         "model_note": catalog.note,
         "overflow_models": list(catalog.overflow),
-        "efforts": list(_STANDARD), "effort_default": configured_effort or DEFAULT_EFFORT,
+        "efforts": list(dict.fromkeys((*_STANDARD, *(effort for model in catalog.models
+                        for effort in catalog.efforts.get(model, EffortPolicy((), "")).supported)))),
+        "effort_default": configured_effort or DEFAULT_EFFORT,
         "model_efforts": {model: list(catalog.efforts[model].supported) if model in catalog.efforts else [] for model in catalog.models},
         "model_effort_defaults": {model: configured_effort or (catalog.efforts[model].default if model in catalog.efforts else "") for model in catalog.models},
     }

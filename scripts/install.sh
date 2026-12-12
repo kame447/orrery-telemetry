@@ -1546,7 +1546,7 @@ preflight_codex_defaults() {
   effort="$(printf '%s_' "$effort" | tr '[:upper:]' '[:lower:]')"
   effort="${effort%_}"
   case "$effort" in
-    ""|none|minimal|low|medium|high|xhigh|max|ultra) ;;
+    ""|none|minimal|low|medium|high|xhigh|max|ultra|persistent) ;;
     *) preflight_error "invalid AGENTSTACK_CODEX_DEFAULT_EFFORT" ;;
   esac
 }
