@@ -392,6 +392,7 @@ def discover_catalog(providers, config_file, *, mode):
                         'reason': reason, 'default': False, **UNKNOWN, 'helper_models': [dict(harness_helpers.SAME)]})
             if facts is None:
                 raise ValueError(next((h['reason'] for hs in statuses.values() for h in hs if h['reason']), 'runtime_not_prepared'))
+            server_models.validate_local_snapshot(facts[0], provider['id'], config)
             key = server_models.read_key(*facts)
             inventories = server_models.inventories(config, key)
             for inventory in inventories:

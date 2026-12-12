@@ -183,6 +183,14 @@ def read_definitions(paths):
                         for value in (credential_ref['service'], credential_ref['account'])):
                     raise ValueError('invalid credential reference')
                 refs.append(('keychain', {'s': credential_ref['service'], 'a': credential_ref['account']}))
+            elif isinstance(credential_ref, dict) and credential_ref.get('store') == 'local-inference':
+                # Non-secret broker identity only. Keep collecting the selected
+                # auth_command below, including in mixed web-search manifests.
+                profile = credential_ref.get('connection')
+                if (set(credential_ref) != {'store', 'connection'}
+                        or not isinstance(profile, str)
+                        or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', profile)):
+                    raise ValueError('invalid credential reference')
             elif credential_ref is not None:
                 if (not isinstance(credential_ref, dict) or credential_ref.get('store') != 'secret-service'
                         or not isinstance(credential_ref.get('attributes'), dict)
@@ -276,6 +284,19 @@ def protected_file_read(payload, text):
 
 def decide(payload):
     text = command_text(payload)
+    # The broker has no token file. Its reserved socket directory is
+    # sensitive even without a generated provider-file list. Compare only
+    # strings: never connect, issue a token or open a provider file here.
+    if text is not None and ('orrery-local-inference/' in text
+                             or 'local_inference_credentials.read_local(' in text):
+        return True
+    if text is None and payload.get('tool_name', '').rsplit('.', 1)[-1].lower() in {
+            'read', 'read_file', 'view', 'file_read'}:
+        args = payload.get('tool_input') or {}
+        if isinstance(args, str):
+            args = json.loads(args)
+        if 'orrery-local-inference/' in str(args.get('file_path', args.get('path', ''))):
+            return True
     if protected_file_read(payload, text):
         return True
     if text is None:
@@ -301,7 +322,7 @@ def decide(payload):
                 return True
         return any(same_key(form, ref) for form in forms for ref in refs)
     except Exception:
-        return bool(forms) if forms is not None else bool(shape)
+        return 'llm_secret_reader.py' in text or (bool(forms) if forms is not None else bool(shape))
 
 
 def main():

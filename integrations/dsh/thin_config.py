@@ -204,6 +204,7 @@ def validate_input(document):
         credential_ref = metadata.get('credential_ref')
         reader_command = None
         credential_context = {}
+        local_facts = {}
         if 'credential_ref' in metadata:
             if backend.get('keychain') is not None:
                 raise ValueError('credential_reference_conflict')
@@ -211,10 +212,21 @@ def validate_input(document):
             if not reader_file.is_file():
                 raise ValueError('credential_reader_unavailable')
             reader = runpy.run_path(str(reader_file))
-            reader['validate_ref'](credential_ref)
-            reader['validate_environment'](credential_ref)
+            if isinstance(credential_ref, dict) and credential_ref.get('store') == 'local-inference':
+                # Recheck the effective route after selection, including resumes. No
+                # D-Bus session or cloud loader is involved for this explicit store.
+                local = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'hooks/local_inference_credentials.py'))
+                expected = local['local_route'](backend_id, metadata)
+                if not dynamic or not expected or backend['base_url'] != expected.removesuffix('/v1'):
+                    raise ValueError('invalid_credential_ref')
+                local_facts = dict(local_backend_id=backend_id, local_backend_spec=metadata)
+            else:
+                reader['validate_ref'](credential_ref)
+                reader['validate_environment'](credential_ref)
+                credential_context = reader['context']()
             reader_command = reader['command'](root, document['manifest_file'], backend_id, sys.executable)
-            credential_context = reader['context']()
+            if local_facts:
+                reader_command.extend(['--local-route', expected])
         else:
             selector = backend['keychain']
             if not all(isinstance(selector.get(k), str) and selector[k] for k in ('service', 'account')):
@@ -224,7 +236,7 @@ def validate_input(document):
                     node=node, runtime=runtime, entry=entry, plugin=plugin,
                     credential_plugin=credential_plugin, helper=helper, mcp_rows=rows,
                     credential_ref=credential_ref, reader_command=reader_command, opencode_go=go,
-                    credential_context=credential_context, approval_mode=approval_mode)
+                    credential_context=credential_context, approval_mode=approval_mode, **local_facts)
     except (KeyError, TypeError, OSError, json.JSONDecodeError):
         raise ValueError('invalid_configuration') from None
 
@@ -430,13 +442,14 @@ def generate(document):
         {'id': 'credentials', 'disabled': True},
         {'id': 'working-activity', 'disabled': True},
         *({'id': plugin, 'config': {'enabled': False}}
-          for plugin in ('session-log-deepseek', 'plugin-package-inventory-deepseek') if facts['opencode_go']),
+          for plugin in ('session-log-deepseek', 'plugin-package-inventory-deepseek') if facts['opencode_go'] or 'local_backend_id' in facts),
         {'id': 'llm-deepseek', 'inject': ['llm', 'credentials'], 'config': provider},
         {'id': 'agent-default-model', 'config': route},
         {'id': 'dsh-tui', 'config': tui},
         {'insert': [
             {'id': 'orrery-keychain-credentials', 'name': str(facts['credential_plugin']),
              'config': {'ref': ref, 'runtime': str(facts['runtime']), 'dshHome': str(home),
+                        **({'local_inference': True} if 'local_backend_id' in facts else {}),
                         **({'reader_command': facts['reader_command']} if facts['reader_command']
                            else backend['keychain'])}},
             {'id': 'orrery-tools', 'name': str(facts['plugin']), 'config': guard_config}, *facts['mcp_rows']]},

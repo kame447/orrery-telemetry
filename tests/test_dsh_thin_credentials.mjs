@@ -351,3 +351,70 @@ export function apply(ctx) {ctx.get('appReady').onReady(async()=>{
     fs.rmSync(root, {recursive: true, force: true});
   }
 });
+
+test('local route is Linux-only, explicit and pinned, not an alternative cloud reader', async () => {
+  let calls = 0;
+  const exec = (_file, _args, _opts, cb) => { calls++; cb(null, 'synthetic-ticket'); };
+  const lookup = linuxReaderProbe(exec);
+  const command = readerCommand('local-test');
+  const local = {local_inference: true, reader_command: [...command, '--local-route', 'http://127.0.0.1:18003/v1']};
+  assert.equal(await lookup(local), 'synthetic-ticket');
+  for (const c of [{...local, local_inference: false}, {...local, reader_command: command},
+    ...['https://remote.invalid/v1', 'http://127.0.0.1:65536/v1', 'http://127.0.0.1:8000/v1?x'].map(
+      url => ({...local, reader_command: [...command, '--local-route', url]}))])
+    await assert.rejects(lookup(c), /REFERENCE_INVALID/);
+  await assert.rejects(linuxReaderProbe(exec, 'darwin')(local), /REFERENCE_INVALID/);
+  assert.equal(calls, 1);
+});
+
+test('local follow-up obtains a new scoped ticket after expiry and fails closed on outage', async () => {
+  let issue = 0;
+  const before = Local.calls;
+  const Provider = providerClass(Local, {init: INIT}, {ref: 'selected', local_inference: true}, async () => {
+    if (++issue === 3) throw Error('private failure');
+    return 'synthetic-ticket-' + issue;
+  });
+  const p = new Provider({});
+  assert.equal((await p.resolve('selected')).value, 'synthetic-ticket-1');
+  // The previous ticket is now invalid, e.g. after a broker restart.
+  assert.equal((await p.resolve('selected')).value, 'synthetic-ticket-2');
+  await assert.rejects(p.resolve('selected'), /^Error: DSH_KEYCHAIN_UNAVAILABLE$/);
+  assert.equal((await p.resolve('selected')).value, 'synthetic-ticket-4');
+  assert.equal(Local.calls, before);
+  await assert.rejects(p.write('selected', 'never'), /READ_ONLY/);
+});
+
+test('synthetic dsh Messages follow-up refreshes its ticket before the next SSE request', async t => {
+  let valid = '', generation = 0;
+  const Provider = providerClass(Local, {init: INIT}, {ref: 'selected', local_inference: true},
+    async () => (valid = 'synthetic-' + ++generation));
+  const provider = new Provider({});
+  const gateway = http.createServer((req, res) => {
+    req.resume();
+    if (req.method !== 'POST' || req.url !== '/v1/messages' || !valid ||
+        req.headers['x-api-key'] !== valid || req.headers.authorization !== undefined) {
+      res.writeHead(401).end();
+      return;
+    }
+    valid = ''; // Expire immediately; the next request must re-resolve.
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,');
+    res.end('"delta":{"type":"text_delta","text":"ok"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n');
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+  for (let n = 1; n <= 2; n++) {
+    const ticket = await provider.resolve('selected');
+    const result = await fetch('http://127.0.0.1:' + gateway.address().port + '/v1/messages', {
+      method: 'POST', redirect: 'error', body: '{"stream":true}',
+      headers: {'x-api-key': ticket.value, accept: 'text/event-stream', 'content-type': 'application/json'},
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('content-type'), 'text/event-stream');
+    const events = (await result.text()).trim().split('\n\n').map(frame => JSON.parse(frame.split('data: ')[1]));
+    assert.equal(events[0].delta.text, 'ok');
+    assert.equal(events[1].type, 'message_stop');
+    assert.equal(generation, n);
+  }
+});
