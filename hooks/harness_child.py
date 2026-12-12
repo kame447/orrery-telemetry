@@ -523,7 +523,16 @@ def prepare(args):
         native_connections.require_workspace(native_connections.read_manifest(args.manifest), args.backend, args.cwd)
     if sys.platform == 'linux':
         ref = runner.get('credential_ref')
-        if ref is not None:
+        if isinstance(ref, dict) and ref.get('store') == 'local-inference':
+            # The broker is checked during model discovery; never probe a
+            # Secret Service collection for this independently validated route.
+            _, spec = native_connections.resolve_connection(
+                native_connections.read_manifest(args.manifest), args.backend)
+            local = runpy.run_path(str(ROOT / 'hooks/local_inference_credentials.py'))
+            if (args.harness != 'dsh' or spec.get('credential_ref') != ref
+                    or not local['local_route'](args.backend, spec)):
+                raise ValueError('invalid_credential_ref')
+        elif ref is not None:
             item_state = llm_secret_reader.ref_state(ref)
             if item_state == 'locked':
                 raise ValueError('credential_keyring_locked')
@@ -621,6 +630,7 @@ def dynamic_prelaunch(source):
             source.get('dsh_approval_mode'))
         generator = runpy.run_path(str(config_generator(ROOT, source['program'])))
         facts = generator['validate_input'](source)
+        native_server_models.validate_local_snapshot(facts, source['backend_id'], spec)
         key = native_server_models.read_key(facts, source['program'])
         row = native_server_models.require_model(route['server_url'], source['model'], key)
         source['server_context'] = row.get('meta', {})

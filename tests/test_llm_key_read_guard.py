@@ -381,3 +381,48 @@ def test_native_file_guard_checks_simple_assignment_values(tmp_path, command):
     assert hook(command, e, tool='bash').returncode == 2
     assert hook('FILE="$HOME/ordinary.txt"; cat "$FILE"', e, tool='bash').returncode == 0
     assert hook('FOO=bar echo hello', e, tool='bash').returncode == 0
+
+
+@pytest.mark.parametrize('command', [
+    'python3 -I -B /fixture/llm_secret_reader.py --manifest /fixture/local.json --backend studio --local-route http://127.0.0.1:9000/v1',
+    'python3 /fixture/llm_secret_reader.py --backend studio',
+    'secret-tool lookup service fixture-search',
+    'security find-generic-password -s fixture-cloud -w',
+])
+def test_local_broker_preserves_selected_reader_and_other_stores(tmp_path, command):
+    e = env(tmp_path)
+    source = tmp_path / 'references.json'
+    local = {'credential_ref': {'store': 'local-inference', 'connection': 'studio'},
+             'auth_command': ['python3', '-I', '-B', '/fixture/llm_secret_reader.py',
+                              '--manifest', '/fixture/local.json', '--backend', 'studio',
+                              '--local-route', 'http://127.0.0.1:9000/v1']}
+    source.write_text(json.dumps({'backends': {
+        'studio': local,
+        'search': {'credential_ref': {'store': 'secret-service',
+                                      'attributes': {'service': 'fixture-search'}}},
+        'cloud': {'credential_ref': {'store': 'keychain', 'service': 'fixture-cloud',
+                                     'account': 'fixture-user'}}}}))
+    e['AGENTSTACK_LLM_KEY_DEFINITIONS'] = str(source)
+    result = hook(command, e)
+    assert result.returncode == 2 and result.stdout == ''
+    assert 'studio' not in result.stderr
+    assert hook('printf ordinary-work', e).returncode == 0
+    assert hook('secret-tool lookup service unrelated', e).returncode == 0
+    local['credential_ref']['connection'] = '../invalid'
+    source.write_text(json.dumps({'backends': {'studio': local}}))
+    assert hook(command, e).returncode == 2
+
+
+@pytest.mark.parametrize('tool,args', [
+    ('read_file', {'path': '/run/user/123/orrery-local-inference/studio.sock'}),
+    ('view', {'file_path': '$XDG_RUNTIME_DIR/orrery-local-inference/studio.sock'}),
+    ('bash', {'command': 'cat "$XDG_RUNTIME_DIR/orrery-local-inference/studio.sock"'}),
+    ('terminal', {'command': 'cat < /run/user/123/orrery-local-inference/studio.sock'}),
+])
+def test_broker_runtime_references_denied_without_access(tmp_path, tool, args):
+    # Only feed synthetic payloads to the parser; no broker or file exists.
+    result = subprocess.run([sys.executable, str(ROOT / 'hooks/deny-llm-key-read.py')],
+                            input=json.dumps({'tool_name': tool, 'tool_input': args}),
+                            env=env(tmp_path), capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2 and result.stdout == ''
+    assert 'studio' not in result.stderr
