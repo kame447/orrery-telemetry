@@ -260,7 +260,7 @@ process.stdout.write(String(refreshes));})();
 
 def test_an_older_graph_reply_arriving_late_does_not_lower_the_count():
     html = INDEX.read_text(encoding="utf-8")
-    tick = re.search(r"async function netTick\(\)\{\n(?:  [^\n]*\n)*  try\{\n(.*?)\n    const \{w,h\}=netDims\(\);", html, re.DOTALL)
+    tick = re.search(r"(async function netTick\(\)\{.*?\n)    const \{w,h\}=netDims\(\);", html, re.DOTALL)
     assert tick
     # netTick の頭（番号・fetch・json・古い応答を捨てる）だけを使い、残りは数を描く代わりに記録する。
     # Reader の scope 同期も実コードで実行する。本文表示はこの試験の対象外。
@@ -268,14 +268,13 @@ def test_an_older_graph_reply_arriving_late_does_not_lower_the_count():
                            re.MULTILINE | re.DOTALL)
     assert scope_sync
     harness = scope_sync.group(0) + r"""
-let shown=null;const replies=[];
+let shown=null,legacyMailRequestSeq=0;const replies=[];
 let legacyMailScope=null;const legacyMailReader=null;
 const gWin=1;let netSuspended=false;
+const window={},netSignalLost=false,netTicker={settled:true};
 async function fetch(url){if(String(url).includes('/api/peer-snapshot'))return {ok:true,status:200,json:async()=>null};
   let done;const p=new Promise(r=>done=r);replies.push(done);const j=await p;
   return {ok:true,status:200,json:async()=>j};}
-async function netTick(){
-  try{
 """ + tick.group(1) + r"""
     shown=j.count;
   }catch(e){throw e;}
