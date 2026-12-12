@@ -619,6 +619,8 @@ def test_codex_enrollment_isolated_and_never_overwrites(tmp_path, monkeypatch):
         auth.chmod(0o600)
     def identify(command, **kwargs):
         assert kwargs['identity_only'] is True
+        if 'codex_home' not in kwargs:
+            return {'email': 'personal@example.test'}
         assert kwargs['codex_home'] == root / 'lab'
         return {'email': 'lab@example.test'}
     register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)

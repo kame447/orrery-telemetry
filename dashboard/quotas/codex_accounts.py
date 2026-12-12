@@ -73,7 +73,7 @@ def named_codex_providers(root: Path | None = None) -> list[CodexQuotaProvider]:
     return providers
 
 
-def register_account(root: Path, account_id: str, *, command: str, expected_email: str, login=None, identify=None) -> None:
+def register_account(root: Path, account_id: str, *, command: str, expected_email: str, login=None, identify=None, device_auth: bool = False) -> None:
     """Interactive local enrollment; never overwrite an existing profile."""
     if (os.name != 'posix' or not ID.fullmatch(account_id) or not root.is_absolute()
             or not expected_email.strip()):
@@ -85,6 +85,19 @@ def register_account(root: Path, account_id: str, *, command: str, expected_emai
     default = Path(os.environ.get('CODEX_HOME') or '~/.codex').expanduser().resolve()
     if home.resolve() == default:
         raise ValueError('cannot enroll the existing default home')
+    if os.path.lexists(home):
+        raise FileExistsError('account home already exists')
+    identify = identify or _read_app_server_rate_limits
+    # Identify the existing default login without reading its credentials or
+    # changing its auth store. Do not enroll a duplicate under another label.
+    try:
+        current = identify(command, timeout=12, identity_only=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        current = {}
+    if current.get('email') == expected_email:
+        raise ValueError('account is already the default login')
+    if any(p.expected_email == expected_email for p in named_codex_providers(root)):
+        raise ValueError('account already registered')
     home.mkdir(mode=0o700)  # existing profile: refuse, never re-login or overwrite
     config = home / 'config.toml'
     with os.fdopen(os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
@@ -93,8 +106,7 @@ def register_account(root: Path, account_id: str, *, command: str, expected_emai
     for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'):
         env.pop(key, None)
     login = login or subprocess.run
-    identify = identify or _read_app_server_rate_limits
-    login([command, 'login'], env=env, check=True)
+    login([command, 'login'] + (['--device-auth'] if device_auth else []), env=env, check=True)
     if not _private(home / 'auth.json', directory=False):
         raise ValueError('official login did not create a private auth file')
     identity = identify(command, timeout=12, codex_home=home, identity_only=True)
@@ -112,6 +124,7 @@ def main() -> int:
     import argparse
     parser = argparse.ArgumentParser(description='Enroll an isolated Codex account using official login')
     parser.add_argument('account_id')
+    parser.add_argument('--device-auth', action='store_true', help='Use the official device authorization flow')
     args = parser.parse_args()
     configured = os.environ.get('AGENTSTACK_CODEX_ACCOUNTS_DIR')
     command = shutil.which(os.environ.get('AGENTSTACK_CODEX_BIN') or 'codex')
@@ -120,7 +133,7 @@ def main() -> int:
     try:
         expected_email = input('Email address of the intended ChatGPT account: ').strip()
         register_account(Path(configured).expanduser(), args.account_id, command=command,
-                         expected_email=expected_email)
+                         expected_email=expected_email, device_auth=args.device_auth)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print('Enrollment not completed; existing credentials were not changed. Inspect the new profile locally before retrying. (' + type(exc).__name__ + ')', file=sys.stderr)
         return 1
