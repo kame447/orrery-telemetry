@@ -4,6 +4,10 @@
 unset NO_COLOR
 # A parent's standalone marker must not leak into this child's MCP config.
 unset AGENTSTACK_PROXY_STANDALONE
+if [[ -n "${AGENTSTACK_NAMED_CODEX_CHILD:-}" ]]; then
+    echo "Error: named Codex account child delegation is not yet supported" >&2
+    exit 1
+fi
 
 # A child can launch another managed child. Its private browser directory
 # must not follow the launcher into a new tmux session.
@@ -1496,7 +1500,7 @@ codex_child_environment_exports_quoted() {
         case "${setting%%=*}" in
             PROJECT_KEY|AGENTSTACK_PROJECT_KEY|AGENTSTACK_HOME|AGENTSTACK_HOOKS_DIR|AGENTSTACK_RUNTIME_DIR|\
             AGENTSTACK_MCP_URL|AGENTSTACK_MAIL_ENV|AGENTSTACK_MAIL_HTTP_BEARER_MODE|\
-            AGENTSTACK_PYTHON|AGENTSTACK_CHILD_RESUME_RETENTION_DAYS)
+            AGENTSTACK_PYTHON|AGENTSTACK_CHILD_RESUME_RETENTION_DAYS|CODEX_HOME|CODEX_SHARED_CODEX_DIR|AGENTSTACK_NAMED_CODEX_CHILD)
                 printf -v assignment 'export %s=%q; ' "${setting%%=*}" "${setting#*=}"
                 exports+="$assignment"
                 ;;
@@ -2895,7 +2899,7 @@ write_child_codex_home() {
     local child_name="$1" token_file="$2"
     local mcp_profile="${3:-inherit}"
     local runner="${AGENTSTACK_MCP_PROXY:-${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}/integrations/codex_app/plugin/scripts/run-mcp.sh}"
-    local source_home="${CODEX_HOME:-$HOME/.codex}"
+    local source_home="${AGENTSTACK_NAMED_CODEX_HOME:-${CODEX_HOME:-$HOME/.codex}}"
     local helper="${AGENTSTACK_CHILD_RESUME_HELPER:-$HOOKS_DIR/child_resume.py}"
     [[ -n "$token_file" && -f "$token_file" && -x "$runner" && -d "$source_home" && -f "$helper" ]] || return 0
 
@@ -3923,6 +3927,10 @@ PY
             exit 1
         fi
         CHILD_CODEX_HOME="$(write_child_codex_home "$CHILD_NAME" "$CHILD_TOKEN_FILE" "$CODEX_MCP_PROFILE")"
+        if [[ -n "${AGENTSTACK_NAMED_CODEX_HOME:-}" && -z "$CHILD_CODEX_HOME" ]]; then
+            echo "Error: named Codex account home could not be prepared" >&2
+            exit 1
+        fi
         if [[ "$CHILD_TOOLS_RESTRICTIVE" == true && -z "$CHILD_CODEX_HOME" ]]; then
             echo "Error: the selected tools could not be applied (or the ORRERY Mail proxy is unavailable); a Codex child with base/tools is not started without them" >&2
             exit 1
@@ -3951,6 +3959,9 @@ PY
             -e "AGENTSTACK_CODEX_LAUNCH_BINDING=$CHILD_LAUNCH_BINDING"
             -e "AGENTSTACK_CODEX_LAUNCH_ID=$CHILD_LAUNCH_ID"
         )
+        if [[ -n "${AGENTSTACK_NAMED_CODEX_HOME:-}" ]]; then
+            TMUX_ENV_ARGS+=(-e "AGENTSTACK_NAMED_CODEX_CHILD=1")
+        fi
         if [[ -n "$CHILD_CODEX_HOME" ]]; then
             echo "[spawn_child/pre-reg] Child CODEX_HOME with authenticated ORRERY Mail: $CHILD_CODEX_HOME" >&2
             TMUX_ENV_ARGS+=(
@@ -4021,6 +4032,7 @@ ${TASK}"
                     exit 1
                 fi
                 rm -f "$AGENTSTACK_CODEX_PROMPT_FILE"
+                if [[ -n "${AGENTSTACK_NAMED_CODEX_CHILD:-}" ]]; then unset CODEX_API_KEY CODEX_ACCESS_TOKEN; fi
                 env -u OPENAI_API_KEY "$AGENTSTACK_CODEX_BIN" -C "$PWD" $(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS") -c check_for_update_on_startup=false \
                     "${EXTRA_ARGS[@]}" --model "$AGENTSTACK_CODEX_MODEL" -- "$AGENTSTACK_CODEX_TASK"
                 /bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"
@@ -4839,6 +4851,10 @@ elif [[ "$USE_CODEX" == true ]]; then
         exit 1
     fi
     CHILD_CODEX_HOME="$(write_child_codex_home "$CHILD_NAME" "$CHILD_TOKEN_FILE" "$CODEX_MCP_PROFILE")"
+    if [[ -n "${AGENTSTACK_NAMED_CODEX_HOME:-}" && -z "$CHILD_CODEX_HOME" ]]; then
+        echo "Error: named Codex account home could not be prepared" >&2
+        exit 1
+    fi
     if [[ "$CHILD_TOOLS_RESTRICTIVE" == true && -z "$CHILD_CODEX_HOME" ]]; then
         echo "Error: the selected tools could not be applied (or the ORRERY Mail proxy is unavailable); a Codex child with base/tools is not started without them" >&2
         exit 1
@@ -4868,6 +4884,9 @@ elif [[ "$USE_CODEX" == true ]]; then
         -e "AGENTSTACK_CODEX_LAUNCH_BINDING=$CHILD_LAUNCH_BINDING"
         -e "AGENTSTACK_CODEX_LAUNCH_ID=$CHILD_LAUNCH_ID"
     )
+    if [[ -n "${AGENTSTACK_NAMED_CODEX_HOME:-}" ]]; then
+        TMUX_ENV_ARGS+=(-e "AGENTSTACK_NAMED_CODEX_CHILD=1")
+    fi
     if [[ -n "$CHILD_CODEX_HOME" ]]; then
         echo "[spawn_child] Child CODEX_HOME with authenticated ORRERY Mail: $CHILD_CODEX_HOME" >&2
         TMUX_ENV_ARGS+=(
@@ -4927,6 +4946,7 @@ elif [[ "$USE_CODEX" == true ]]; then
                 exit 1
             fi
             rm -f "$AGENTSTACK_CODEX_PROMPT_FILE"
+            if [[ -n "${AGENTSTACK_NAMED_CODEX_CHILD:-}" ]]; then unset CODEX_API_KEY CODEX_ACCESS_TOKEN; fi
             env -u OPENAI_API_KEY "$AGENTSTACK_CODEX_BIN" -C "$PWD" $(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS") -c check_for_update_on_startup=false \
                 "${EXTRA_ARGS[@]}" --model "$AGENTSTACK_CODEX_MODEL" -- "$AGENTSTACK_CODEX_TASK"
             /bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"
