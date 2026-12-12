@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import multiprocessing
 import os
 import subprocess
@@ -236,6 +237,142 @@ def test_archive_gc_background_repeats_at_the_interval(
     asyncio.run(run())
     assert len(calls) >= 2
     assert calls[0] == root.resolve()
+
+
+@pytest.mark.skipif(os.scandir not in os.supports_fd or not hasattr(os.stat_result, "st_blocks"),
+                    reason="allocated size needs POSIX directory metadata")
+def test_daily_archive_capacity_logs_allocation_deltas_and_missing_samples(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "archive"
+    git_objects = root / ".git" / "objects"
+    git_objects.mkdir(parents=True)
+    git_file = git_objects / "object"
+    git_file.write_bytes(b"x" * 8192)
+    os.link(git_file, root / "hardlink")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "payload").write_bytes(b"x" * 65536)
+    (root / "symlink").symlink_to(outside, target_is_directory=True)
+    initial_git = sum(path.stat().st_blocks * 512 for path in (root / ".git", git_objects, git_file))
+    initial_total = initial_git + root.stat().st_blocks * 512
+    monkeypatch.setenv("AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES", str(initial_total))
+    settings = _settings(monkeypatch, tmp_path)
+    assert settings.storage.archive_warn_bytes == initial_total
+    scan = storage._archive_allocated_bytes
+    assert scan(root) == (initial_total, initial_git)
+    scans = 0
+    next_size = None
+    gc_calls = 0
+
+    def fake_gc(path):
+        nonlocal gc_calls
+        assert path == root.resolve()
+        gc_calls += 1
+        if gc_calls == 1:
+            return {"gc_error": "simulated independent GC failure"}
+        return {"gc_checked": True}
+
+    def sample(path):
+        nonlocal scans, next_size
+        scans += 1
+        if scans == 2:
+            raise PermissionError("path must not be included in the log")
+        if scans == 3:
+            # Simulate normal growth between observations outside the scan.
+            (path / ".git" / "pack").write_bytes(b"p" * 65536)
+            (path / "message").write_bytes(b"m" * 32768)
+        result = scan(path)
+        if scans == 3:
+            next_size = result
+        return result
+
+    monkeypatch.setattr(storage, "_check_archive_gc", fake_gc)
+    monkeypatch.setattr(storage, "_archive_allocated_bytes", sample)
+    caplog.set_level(logging.INFO, logger=storage.__name__)
+
+    def sample_messages():
+        return [
+            message for message in caplog.messages
+            if message.startswith("archive.capacity")
+            and message != "archive.capacity_missing reason=previous_scan_in_progress"
+        ]
+
+    async def run() -> None:
+        async def observed_three_samples() -> None:
+            while len(sample_messages()) < 3:
+                await asyncio.sleep(0.01)
+
+        task = asyncio.create_task(storage.run_archive_gc_maintenance(settings, interval_seconds=0.04))
+        try:
+            await asyncio.wait_for(observed_three_samples(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+
+    messages = caplog.messages
+    capacity = sample_messages()
+    assert capacity[0] == (
+        f"archive.capacity allocated_bytes={initial_total} git_allocated_bytes={initial_git}"
+        f" delta_bytes=None git_delta_bytes=None warn_bytes={initial_total}"
+    )
+    assert capacity[1] == "archive.capacity_missing reason=PermissionError"
+    total, git_bytes = next_size
+    assert total > initial_total and git_bytes > initial_git
+    assert capacity[2] == (
+        f"archive.capacity_threshold_exceeded allocated_bytes={total} git_allocated_bytes={git_bytes}"
+        f" delta_bytes={total - initial_total} git_delta_bytes={git_bytes - initial_git}"
+        f" warn_bytes={initial_total}"
+    )
+    assert messages.count("archive.gc_failed") == 1
+    assert messages.count("archive.gc_checked") >= 2
+
+
+def test_slow_capacity_observation_does_not_delay_gc_or_task_cancellation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = _settings(monkeypatch, tmp_path)
+    (Path(settings.storage.root) / ".git").mkdir(parents=True)
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    started_scans = []
+
+    def blocked_scan(path):
+        started_scans.append(path)
+        entered.set()
+        release.wait(5)
+        finished.set()
+        return 12, 8
+
+    monkeypatch.setattr(storage, "_archive_allocated_bytes", blocked_scan)
+    monkeypatch.setattr(storage, "_check_archive_gc", lambda _root: {"gc_checked": True})
+    caplog.set_level(logging.INFO, logger=storage.__name__)
+
+    async def run() -> None:
+        async def observed_overlap() -> None:
+            while "archive.capacity_missing reason=previous_scan_in_progress" not in caplog.messages:
+                await asyncio.sleep(0.01)
+
+        task = asyncio.create_task(storage.run_archive_gc_maintenance(settings, interval_seconds=0.03))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            await asyncio.wait_for(observed_overlap(), timeout=2)
+            assert caplog.messages.count("archive.gc_checked") >= 2
+            assert len(started_scans) == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+            assert not finished.is_set()
+        finally:
+            task.cancel()
+            release.set()
+            assert await asyncio.to_thread(finished.wait, 2)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("existing", [False, True])

@@ -12,6 +12,7 @@ WORKFLOW = ROOT / ".github/workflows/tests.yml"
 FULL = dict.fromkeys(("DOCS", "PANE", "MACOS", "WINDOWS", "SECRET", "WATCHER", "PORTABLE", "BROWSER"), "success")
 SHADOW = {**FULL, "PORTABLE": "skipped"}
 PANE = {**dict.fromkeys(FULL, "skipped"), "DOCS": "success", "PANE": "success"}
+DOCS = {**PANE, "PANE": "skipped"}
 
 
 def job(name, *passed_steps, attempt=1, conclusion="success"):
@@ -110,7 +111,7 @@ def test_installer_shadow_gate_does_not_require_the_split():
                           [*auxiliary_jobs(), pane_job("3.12"), mac_job("3.12", split=False)])
 
 
-def test_only_an_eligible_pr_can_skip_the_macos_and_windows_jobs():
+def test_only_an_eligible_pane_pr_can_use_the_pane_plan():
     docs_job = job(ci_runner_plan.DOCS_JOB, ci_runner_plan.PUBLICATION_STEP)
     jobs = [pane_job("3.12"), docs_job]
     ci_runner_plan.verify("pane", "false", "pull_request", True, PANE, jobs)
@@ -128,6 +129,24 @@ def test_pane_gate_requires_publication_checks_even_if_the_docs_job_is_green():
         ci_runner_plan.verify("pane", "false", "pull_request", True, PANE, jobs)
 
 
+def test_docs_pr_requires_publication_and_skips_test_lanes():
+    docs_job = job(ci_runner_plan.DOCS_JOB, ci_runner_plan.PUBLICATION_STEP)
+    skipped_jobs = [job(entry["name"], conclusion="skipped") for entry in full_jobs(("3.12",))]
+    ci_runner_plan.verify("docs", "false", "pull_request", False, DOCS, [docs_job, *skipped_jobs])
+    with pytest.raises(ValueError, match="unavailable"):
+        ci_runner_plan.verify("docs", "false", "push", False, DOCS, [docs_job])
+    with pytest.raises(ValueError, match="requires shadow=false"):
+        ci_runner_plan.verify("docs", "true", "pull_request", False, DOCS, [docs_job])
+    with pytest.raises(ValueError, match=ci_runner_plan.PUBLICATION_STEP):
+        ci_runner_plan.verify("docs", "false", "pull_request", False, DOCS, [job(ci_runner_plan.DOCS_JOB)])
+    with pytest.raises(ValueError, match="Expected lane results"):
+        ci_runner_plan.verify("docs", "false", "pull_request", False, {**DOCS, "BROWSER": "success"}, [docs_job])
+    with pytest.raises(ValueError, match="Unexpected compatibility jobs") as error:
+        ci_runner_plan.verify("docs", "false", "pull_request", False, DOCS,
+                              [docs_job, job(ci_runner_plan.BROWSER_JOB)])
+    assert ci_runner_plan.BROWSER_JOB in str(error.value)
+
+
 def test_pane_publication_uses_full_history_and_the_release_and_identifier_checks():
     workflow = WORKFLOW.read_text()
     docs = workflow.split("  docs:\n", 1)[1].split("  secret-service-linux:\n", 1)[0]
@@ -136,7 +155,10 @@ def test_pane_publication_uses_full_history_and_the_release_and_identifier_check
     assert "if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'" in publication
     assert "tests/test_no_personal_identifiers.py" in publication
     assert "tests/test_docs_consistency.py" in publication
+    assert "tests/test_doc_anchor_links.py" in publication
     assert "tests/test_changelog_release.py" in publication
+    assert "tests/test_install_examples.py" in publication
+    assert "tests/test_delegate_harness.py" in publication
 
 
 def test_older_success_cannot_hide_a_failed_rerun():
@@ -151,7 +173,6 @@ def test_older_success_cannot_hide_a_failed_rerun():
     ("all", "3.11", False),
     ("all", "3.14", False),
     ("installer", "3.12", False),
-    ("docs", "3.12", False),
 ])
 def test_only_python312_full_scope_uses_linux_split_ledger(scope, version, split):
     workflow = WORKFLOW.read_text()
@@ -170,21 +191,36 @@ def test_only_python312_full_scope_uses_linux_split_ledger(scope, version, split
     assert all(path + "\n" in arguments for path in ("tests/", "integrations/", "packages/agentstack_mail/tests/"))
 
 
-@pytest.mark.parametrize(("scope", "eligible", "expected"), [
-    ("pane", "true", "pane:false"),
-    ("pane", "false", "all:false"),
-    ("quota", "true", "quota:true"),
-    ("docs", "true", "docs:true"),
-    ("unknown", "true", "all:false"),
+@pytest.mark.parametrize(("scope", "eligible", "verified_docs", "expected"), [
+    ("pane", "true", 0, "pane:false"),
+    ("pane", "false", 0, "all:false"),
+    ("quota", "true", 0, "quota:true"),
+    ("docs", "false", 0, "docs:false"),
+    ("docs", "false", 1, "all:false"),
+    ("unknown", "true", 0, "all:false"),
 ])
-def test_workflow_scope_outputs_follow_the_policy(scope, eligible, expected):
+def test_workflow_scope_outputs_follow_the_policy(scope, eligible, verified_docs, expected):
     workflow = WORKFLOW.read_text()
     body = workflow.split("          case \"$scope\" in\n", 1)[1].split('          echo "scope=', 1)[0]
     actual = subprocess.check_output(
-        ["bash", "-c", 'scope="$1"\nPANE_ELIGIBLE="$2"\ncase "$scope" in\n' + body
-         + 'printf "%s:%s" "$scope" "$shadow"', "classify", scope, eligible], text=True,
+        ["bash", "-c", 'scope="$1"\nPANE_ELIGIBLE="$2"\nDOCS_STATUS="$3"\n'
+         'python3() { [[ "$2" == "--verify-docs-merge" ]] || return 2; return "$DOCS_STATUS"; }\n'
+         'case "$scope" in\n' + body + 'printf "%s:%s" "$scope" "$shadow"',
+         "classify", scope, eligible, str(verified_docs)], text=True,
     )
     assert actual == expected
+
+
+def test_docs_workflow_skips_macos_and_reader_and_keeps_the_required_check():
+    workflow = WORKFLOW.read_text()
+    for name in ("secret-service-linux", "pane-frame-replay", "portable-startup",
+                 "watcher-linux", "mobile-reader-browser", "tests"):
+        definition = workflow.split(f"\n  {name}:\n", 1)[1].split("\n    steps:", 1)[0]
+        assert "needs.docs.outputs.scope != 'docs'" in definition
+    gate = workflow.split("\n  test-plan:\n", 1)[1]
+    assert "name: selected tests passed" in gate
+    assert "if: env.SCOPE == 'docs'" in gate
+    assert gate.index("--verify-docs-merge") < gate.index("scripts.ci_runner_plan")
 
 
 def test_pane_cases_are_disjoint_from_the_macos_shards():

@@ -129,6 +129,18 @@ def test_unrecognized_or_mismatched_mode_fails_closed(version, mode, roster):
         snapshot(FakeDashboard(version, roster), mode, project_key=PROJECT if mode == "legacy" else None)
 
 
+@pytest.mark.parametrize("version_fields", [
+    {"runtime_mode": "fresh", "capabilities": {"mail_node_history": 1}},
+    {"capabilities": {"mail_node_history": 1, "roster": True}},
+    {"capabilities": {"mail_node_history": True}},
+])
+def test_legacy_reader_capability_does_not_relax_mode_validation(version_fields):
+    dashboard = FakeDashboard({**LEGACY, **version_fields}, AGENTS_LEGACY)
+    with pytest.raises(DashboardError, match="dashboard mode disagrees with explicit legacy mode"):
+        snapshot(dashboard, "legacy", project_key=PROJECT)
+    assert dashboard.calls == ["/api/version"]
+
+
 @pytest.mark.parametrize("changes", [
     {"mail_agent_id": None},
     {"mail_agent_id": 0},

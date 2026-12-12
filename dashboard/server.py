@@ -152,7 +152,7 @@ except ModuleNotFoundError:  # direct script execution
 
 
 try:
-    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, machine_resources
+    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, machine_resources, external_mcp
 except ModuleNotFoundError:  # direct script execution
     import agent_card
     import agent_process
@@ -160,6 +160,9 @@ except ModuleNotFoundError:  # direct script execution
     import claude_history
     import agy_history
     import machine_resources
+    import external_mcp
+
+node_history = external_mcp.history_api()
 
 
 def _same_origin_request(handler) -> bool:
@@ -254,7 +257,7 @@ BIND_HOST = _env_text("AGENTSTACK_BIND_HOST", "127.0.0.1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX_HTML = os.path.join(HERE, "index.html")
 THEME_ASSETS = {
-    **{"/"+name:(os.path.join(HERE,name),"text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8") for name in ("global_ui.js","global_ui.css","mail_flow.js","mail_flow.css","local_model_makers.js","network_node.js","network_core.js","network_graph.css","runtime_node.js","operator_session.js","mail_controller.js","operation_controller.js")},
+    **{"/"+name:(os.path.join(HERE,name),"text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8") for name in ("global_ui.js","global_ui.css","mail_flow.js","mail_flow.css","mail_node_reader.js","mail_node_reader.css","local_model_makers.js","network_node.js","network_core.js","network_graph.css","runtime_node.js","operator_session.js","mail_controller.js","operation_controller.js")},
     **{"/assets/"+name: (os.path.join(HERE,"assets",name), "image/svg+xml") for name in ("anthropic.svg","openai.svg","google.svg","orbit.svg","orbit-light.svg",*LOCAL_MAKER_ASSETS)},
     "/theme_core.js": (os.path.join(HERE, "theme_core.js"), "text/javascript; charset=utf-8"),
     "/theme_controller.js": (
@@ -890,13 +893,13 @@ _TMUX_CLIENT_SESSION_WITNESS = "#{session_id}/#{pid}"
 
 
 @contextlib.contextmanager
-def _display_observation_scope():
-    previous = getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False)
-    _DISPLAY_OBSERVATION_CONTEXT.active = True
+def _display_observation_scope(*, tmux_reader=None):
+    previous = getattr(_DISPLAY_OBSERVATION_CONTEXT, "tmux_reader", None)
+    _DISPLAY_OBSERVATION_CONTEXT.tmux_reader = tmux_reader or _cached_display_tmux_state
     try:
         yield
     finally:
-        _DISPLAY_OBSERVATION_CONTEXT.active = previous
+        _DISPLAY_OBSERVATION_CONTEXT.tmux_reader = previous
 
 
 @contextlib.contextmanager
@@ -965,8 +968,11 @@ def _observe_display_tmux() -> tuple[dict, bool]:
 
 
 def _display_tmux_state() -> dict:
-    if not getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False):
-        return tmux_state()
+    reader = getattr(_DISPLAY_OBSERVATION_CONTEXT, "tmux_reader", None)
+    return (reader or tmux_state)()
+
+
+def _cached_display_tmux_state() -> dict:
     return _DISPLAY_SESSION_OBSERVATION.read(
         _observe_display_tmux, identity=_display_tmux_identity, fallback=tmux_state,
         allow_reuse=not _fresh_roster_observation(),
@@ -1723,6 +1729,8 @@ class _AgentsAnswer:
             self.payload.update(scope_mode="project", project_key=_project_key() or None)
         else:
             self.payload.update(scope_mode="instance", mail_instance_id=_INSTANCE_SCOPE.mail_instance_id)
+        if _project_key():
+            self.payload["capabilities"] = {node_history.CAPABILITY: 1}
         self._lock = threading.Lock()
         self._bodies: dict[str, bytes] = {}
         self._full_lock = threading.Lock()
@@ -4089,14 +4097,28 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     """Roster rows for the DECK. Live tmux sessions always appear; agents known
     only to ORRERY Mail (gone / retired) appear when their last activity falls
     within `history_days` (None = every agent ever registered)."""
-    started = phase_start = time.perf_counter()
+    started = phase_start = card_phase_start = time.perf_counter()
     timings = defaultdict(float)
+    card_timings = defaultdict(float)
+    pending_card_timings = {}
 
-    def record_timing(label):
-        nonlocal phase_start
+    def record_timing(label, *, card_phase=None):
+        nonlocal phase_start, card_phase_start
         now = time.perf_counter()
         timings[label] += now - phase_start
-        phase_start = now
+        if card_phase is not None:
+            for name, duration in pending_card_timings.items():
+                card_timings[name] += duration
+            card_timings[card_phase] += now - card_phase_start
+        pending_card_timings.clear()
+        phase_start = card_phase_start = now
+
+    def record_card_timing(label):
+        # Commit these intervals only when the original phase closes as cards.
+        nonlocal card_phase_start
+        now = time.perf_counter()
+        pending_card_timings[label] = now - card_phase_start
+        card_phase_start = now
 
     sessions = _display_tmux_state()
     record_timing("tmux")
@@ -4233,6 +4255,12 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             con = _db()
             con.row_factory = sqlite3.Row
             cur = con.cursor()
+            external_ids = set()
+            external_instance = None
+            if (Path(RUNTIME_DIR) / "external-mcp").is_dir():
+                selected = con.execute("SELECT id FROM projects WHERE human_key=?", (project_key,)).fetchone()
+                if selected is not None:
+                    external_instance, external_ids = external_mcp.project_bindings(con, RUNTIME_DIR, selected[0])
             # 既定は過去30日に絞って historical noise を除外（全件出すと deck が
             # 飽和する）。DECK の history セレクタが 7d / 30d / all を選ぶ。
             retired_at = "a.retired_at" if _has_retired_at() else "NULL"
@@ -4252,7 +4280,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 (project_key, *cutoff_params),
             )
             for r in cur.fetchall():
-                pane_row = pane_rows.get(r["name"])
+                external = external_mcp.display_fields(r["id"], external_ids, external_instance)
+                pane_row = None if external else pane_rows.get(r["name"])
                 if pane_row is not None:
                     if _INSTANCE_SCOPE is None or rows[pane_row]["mail_agent_id"] == r["id"]:
                         continue
@@ -4280,7 +4309,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 # A Codex App runtime has no tmux pane.  It may still be a
                 # live dashboard agent, but only provider-validated snapshots
                 # are allowed to promote it from gone/retired.
-                runtime = None if retired else codex_apps.get(r["name"])
+                runtime = None if retired or external else codex_apps.get(r["name"])
                 if _INSTANCE_SCOPE is not None and runtime and not _instance_app_matches(runtime, r["id"], project_key):
                     runtime = None
                 if runtime:
@@ -4294,6 +4323,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                         row["terminal"] = False
                 if row["category"] in {"retired", "gone"} and pane_row is None and r["name"] not in codex_apps:
                     history_owners[id(row)] = (r["id"], r["retired_at"])
+                if external:
+                    row.update(external, terminal=False, running=False,
+                               category="retired" if retired else "gone")
                 if pane_row is None:
                     rows.append(row)
                 else:
@@ -4509,7 +4541,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         if program in {"claude", "claude-code"} and claude_history_index is None:
             claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR, roster=True)
         if not deferred:
-            record_timing("cards")
+            record_timing("cards", card_phase="metadata")
         live_tmux = row["running"] and row["surface"] == "tmux"
         binding = pane_bindings.get(name)
         registration = None
@@ -4574,6 +4606,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         else:
             row.update(read_card())
         row.update(_stalled_turn_fields(row, observed_now))
+        if not deferred:
+            record_card_timing("fields")
         row.setdefault("permission_resume_supported", False)
         row.setdefault("permission_resume_reason", _PERMISSION_UNSUPPORTED)
         # A deferred answer may overlap a state change. Do not publish its
@@ -4643,6 +4677,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "ready", "verification_required", "not_required"}:
             row.update(permission_resume_supported=False,
                        permission_resume_reason=_resume_unavailable(row["resume_capability"])["error"])
+        if not deferred:
+            record_card_timing("resume")
         browser_kind = "claude-code" if row.get("harness_kind") == "claude" else row.get("harness_kind")
         browser_catalog_loaded |= bool(row["permission_resume_supported"])
         browser_options, browser_unavailable, browser_version = browser_controls(browser_kind, browser_catalog_loaded)
@@ -4668,6 +4704,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 reasons = dict.fromkeys(control["change_reason"] for control in controls.values() if control["change_reason"])
                 row.update(permission_resume_supported=False,
                            permission_resume_reason=" · ".join(reasons) or _PERMISSION_UNSUPPORTED)
+        if not deferred:
+            record_card_timing("permissions")
         return row
 
     def observe(row):
@@ -4681,6 +4719,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     deferred_ids = set()
     rotation_gone = []
     for row in rows:
+        if row.get("node_kind") == external_mcp.NODE_KIND:
+            continue
         if row.get("display_only"):
             observe(row)
             continue
@@ -4696,7 +4736,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         else:
             enrich(row)
         observe(row)
-        record_timing("cards")
+        record_timing("cards", card_phase="activity")
     _prune_observed({row["name"] for row in rows})
     if rotation_evidence is not None:
         # Only a non-retired child can disqualify a rotation candidate, and
@@ -4728,9 +4768,11 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     elapsed = phase_start - started
     if elapsed > 2 or logging.getLogger().isEnabledFor(logging.DEBUG):
         top = sorted(timings.items(), key=lambda item: item[1], reverse=True)[:4]
+        phases = [f"{name}_ms={duration * 1000:.0f}" for name, duration in top]
+        phases.extend(f"cards_{name}_ms={duration * 1000:.0f}" for name, duration in card_timings.items())
         log = logging.warning if elapsed > 2 else logging.debug
         log(("Slow " if elapsed > 2 else "") + "/api/agents refresh total_ms=%.0f %s", elapsed * 1000,
-            " ".join(f"{name}_ms={duration * 1000:.0f}" for name, duration in top))
+            " ".join(phases))
     # Deferred enrichment starts with its own current inventory and scores.
     clear_claude_poll_caches()
     if deferred_ids:
@@ -5563,6 +5605,8 @@ def _graph_response(days: float, show_all: bool, spawn_only: bool, topology_only
                    **({"spawn_only": True} if spawn_only else
                       {"topology_only": True} if topology_only else {})}
     payload["ts"] = int(time.time())
+    if _INSTANCE_SCOPE is None:
+        payload["project_key"] = _project_key() or None
     return payload
 
 
@@ -5733,7 +5777,9 @@ def graph_payload(days: float, show_all: bool) -> dict:
          "parentless": profile_display.get(n["name"], {}).get("parentless"),
          "lifecycle": profile_display.get(n["name"], {}).get("lifecycle", "unknown"),
          "interaction": profile_display.get(n["name"], {}).get("interaction", "unknown"),
-         **(lv := live(n["name"], n.get("program"))),
+         **(lv := ({"terminal": False, "present": False, "running": False,
+                   "attached": False, "live": "", "state": "retired" if n["retired"] else "gone", "sig": 0.0}
+                   if n.get("node_kind") == external_mcp.NODE_KIND else live(n["name"], n.get("program")))),
          # 窓: 稼働中のセッションを優先し、モデル文字列で補完
          "ctx_window": (lv.get("ctx_window") if n.get("program") in harness_runtime.HARNESSES
                         else lv.get("ctx_window") or _ctx_window(n.get("model"))),
@@ -5743,6 +5789,8 @@ def graph_payload(days: float, show_all: bool) -> dict:
         if n["name"] in keep
     ]
     for row in fn:
+        if row.get("node_kind") == external_mcp.NODE_KIND:
+            continue
         row.update(harness_runtime.metadata(RUNTIME_DIR, row["name"], row.get("program")))
         category = (
             "retired"
@@ -11193,7 +11241,15 @@ def _stall_parent(name: str, generation: str) -> str | None:
 @_with_registration_batch
 def _provider_stall_samples(human_samples=None):
     samples = []
-    sessions = tmux_state()
+    # Each monitor tick needs a fresh inventory, including when a session name
+    # is reused. Older installations can still use the ordinary tmux reads.
+    if _display_tmux_identity() is None:
+        sessions = tmux_state()
+    else:
+        sessions, complete = _observe_display_tmux()
+        if not complete:
+            # A session with no matching pane witness cannot supply evidence.
+            sessions = {name: row for name, row in sessions.items() if row["pane_pid"]}
     try:
         agents, _ = agentmail_state(instruction_names=())
     except TypeError:
@@ -11301,13 +11357,28 @@ def _stalled_turn_send(row: dict) -> str:
     return _child_observation_mail(row, *turn_stalls.message(row), stalled=True)
 
 
+def _stalled_turn_tmux_state() -> dict:
+    if _display_tmux_identity() is None:
+        return tmux_state()
+    sessions, complete = _observe_display_tmux()
+    if not complete:
+        # A missing active-pane witness cannot support a turn observation.
+        return {name: row for name, row in sessions.items() if row["pane_pid"]}
+    return sessions
+
+
 def _stalled_turn_samples(rows=None) -> list[dict]:
     """Rows #680 already marked stalled, with their current owner material."""
-    sessions = tmux_state()
+    sessions = _stalled_turn_tmux_state()
     if rows is None and not sessions:
         return []
+    roster_rows = rows
+    if roster_rows is None:
+        # Keep the second observation fresh without changing pane capture policy.
+        with _display_observation_scope(tmux_reader=_stalled_turn_tmux_state):
+            roster_rows = build_agents(defer_history=True)
     samples = []
-    for row in build_agents(defer_history=True) if rows is None else rows:
+    for row in roster_rows:
         if row.get("act_state") != "stalled" or row.get("stall_at") is None:
             continue
         name, session = row.get("name"), sessions.get(row.get("name"))
@@ -11928,11 +11999,11 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     codex_warning_suffix = claude_warning_suffix = False
     for index in range(len(lines) - 1, max(-1, len(lines) - CODEX_PROMPT_ROWS - 1), -1):
         # Draft lines are indented, even when they quote a terminal prompt.
-        prompt = re.fullmatch(r"[❯›](?:\s+(.*))?", lines[index])
+        prompt = re.fullmatch(r"[❯›»](?:\s+(.*))?", lines[index])
         if index in fenced_rows or prompt is None or _NUMBERED_OPTION_RE.match(prompt[1] or ""):
             continue
         suffix = lines[index + 1:]
-        is_codex = lines[index].startswith("›")
+        is_codex = lines[index].startswith(("›", "»"))
         if is_codex:
             verified_codex = codex_composer_footer(codex_footer_rows(suffix), prompt[1])
             if verified_codex is None:
@@ -11968,7 +12039,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             claude_warning_suffix = bool(warning)
             break
     extended_codex_footer = verified_codex is not None and verified_codex.extended
-    codex_composer = (composer is not None and lines[composer].startswith("›")
+    codex_composer = (composer is not None and lines[composer].startswith(("›", "»"))
                       and (verified_codex is not None or any(
                           _CTX_CODEX_LEFT_RE.search(row) or _CTX_CODEX_USED_RE.search(row)
                           for row in lines[composer + 1:])))
@@ -18511,6 +18582,94 @@ class Handler(BaseHTTPRequestHandler):
         result = mobile_serve.confirm(body)
         reply(200 if result['ok'] else 409, result)
 
+    def _mail_history_local_admitted(self):
+        try:
+            if not ip_address(self.client_address[0]).is_loopback:
+                return False
+            headers = self.headers
+            for key in ("Origin", "Referer", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"):
+                if len(headers.get_all(key, [])) > (1 if key in {"Origin", "Referer"} else 0):
+                    return False
+            host, port = legacy_http_admission.authority(headers.get("Host", ""))
+            if host not in {"localhost", "127.0.0.1", "::1"} or port != self.server.server_port:
+                return False
+            own_origin = legacy_http_admission.origin(f"http://{headers['Host']}")
+            if headers.get("Origin") and legacy_http_admission.origin(headers["Origin"]) != own_origin:
+                return False
+            if headers.get("Referer"):
+                ref = urlparse(headers["Referer"])
+                if legacy_http_admission.origin(f"{ref.scheme}://{ref.netloc}") != own_origin:
+                    return False
+            return _same_origin_request(self)
+        except ValueError:
+            return False
+
+    def _mail_node_history(self, path):
+        mobile = path == node_history.MOBILE_ROUTE
+        status, payload = 200, None
+        try:
+            if GLOBAL_MODE and mobile:
+                raise node_history.ReadError(404, "mail_node_history_unavailable")
+            if not GLOBAL_MODE and not self._mail_history_local_admitted():
+                raise node_history.ReadError(403, "mail_reader_forbidden")
+            raw_query = urlparse(self.path).query
+            if len(raw_query) > 1024:
+                raise node_history.ReadError(400, "invalid_mail_query")
+            params = node_history.parse(parse_qs(raw_query, keep_blank_values=True), global_view=GLOBAL_MODE)
+            surface = "mobile" if mobile else "desktop"
+            if GLOBAL_MODE:
+                try:
+                    from dashboard.global_backend import Backend
+                except ModuleNotFoundError:
+                    from global_backend import Backend
+                payload = Backend(GLOBAL_SERVER_CONFIG).node_history(params)
+            elif FRESH_MODE:
+                from agentstack_mail.storage_origin_contract import B1Error
+
+                try:
+                    payload = asyncio.run(_fresh_backend().node_history(params, surface=surface))
+                except B1Error as exc:
+                    if exc.code in {
+                        "ACTOR_RETIRED", "CREDENTIAL_BURNED", "CREDENTIAL_GENERATION_MISMATCH",
+                        "OWNER_CREDENTIAL_MISMATCH", "INSTANCE_MISMATCH", "FRESH_CLIENT_CONTEXT_CHANGED",
+                        "FRESH_CLIENT_CONTEXT_INVALID", "FRESH_CLIENT_CONFIG_MISMATCH", "FRESH_BINDING_CHANGED",
+                        "FRESH_BINDING_INVALID", "FRESH_ENDPOINT_INVALID",
+                    }:
+                        raise node_history.ReadError(403, "mail_reader_forbidden") from None
+                    raise
+            else:
+                try:
+                    from dashboard import graph_data
+                except ModuleNotFoundError:
+                    import graph_data
+                with _db() as con:
+                    payload = graph_data.node_history_page(con, _project_key(), params, runtime=RUNTIME_DIR,
+                                                           surface=surface)
+            target = payload["target"]
+            if (
+                external_mcp.instance_id(target["mail_instance_id"])
+                != external_mcp.instance_id(params["mail_instance_id"])
+                or target["mail_agent_id"] != params["mail_agent_id"]
+            ):
+                raise node_history.ReadError(503, "mail_node_history_unavailable")
+            # Mobile's roster can normalize a stored UUID before requesting it.
+            # Echo its validated spelling so the UI's response identity check agrees.
+            target["mail_instance_id"] = params["mail_instance_id"]
+        except node_history.ReadError as exc:
+            status, payload = exc.status, {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            code = str(exc)
+            status, reason = {
+                "TARGET_UNAVAILABLE": (404, "mail_node_unavailable"),
+                "MAIL_READER_FORBIDDEN": (403, "mail_reader_forbidden"),
+                "MAIL_CURSOR_UNAVAILABLE": (410, "mail_cursor_unavailable"),
+                "MAIL_PAGE_UNAVAILABLE": (503, "mail_page_unavailable"),
+                **dict.fromkeys(("CONTEXT_CHANGED", "STALE_RUNTIME_BINDING", "MANAGEMENT_BINDING_MISMATCH",
+                                 "CANDIDATE_CHANGED", "DATABASE_REPLACED"), (403, "mail_reader_forbidden")),
+            }.get(code, (503, "mail_node_history_unavailable"))
+            payload = {"ok": False, "error": reason}
+        self._send(status, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
     def _fresh_get(self, path):
         from agentstack_mail.storage_origin_contract import B1Error
         # Explicit allow-list: no unknown fresh read enters a legacy Mail,
@@ -18685,7 +18844,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {'name':'orrery-telemetry','version':_resolve_version(),'api':API_GENERATION,
                     'runtime_mode':'global','capabilities':{'operator_http_admission':1,'ui_read':1,
                     'global_spawn':1,'instruction_migration':1,'global_dashboard_ui':1,
-                    'global_runtime_observation':1,'operator_session':1}}
+                    'global_runtime_observation':1,'operator_session':1,node_history.CAPABILITY:1}}
             elif path == '/api/runtime-observations':
                 query=parse_qs(urlparse(self.path).query,keep_blank_values=True)
                 ids=(query.get('agent_ids') or [''])[0].split(',')
@@ -18799,6 +18958,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload = _MACHINE_RESOURCES.snapshot()
                 self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
             return
+        if path in {node_history.PC_ROUTE, node_history.MOBILE_ROUTE}:
+            self._mail_node_history(path)
+            return
         if FRESH_MODE and self._fresh_get(path):return
         if path in {"/api/mobile-mail","/api/mobile-portrait","/api/mobile-message","/api/mobile-mail-page","/api/mobile-cache-page"} and GLOBAL_MODE:
             self._send(501, b'{"status":"unavailable","error":"mobile_global_unsupported"}', "application/json; charset=utf-8")
@@ -18861,6 +19023,8 @@ class Handler(BaseHTTPRequestHandler):
                            "session_action_revision": True, "resume_target_proof": True,
                            "effort_change": True, "connection_efforts": True,
                            "machine_resources": machine_resources.SUPPORTED, **_roster_scope()}
+                if _project_key():
+                    payload["capabilities"] = {node_history.CAPABILITY: 1}
             except sqlite3.Error:
                 self._send(503, b'{"error":"mail_instance_scope_unavailable"}', "application/json; charset=utf-8")
             else:

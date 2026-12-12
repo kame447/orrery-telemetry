@@ -20,6 +20,7 @@
   const usd = new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'});
   const pollInterval = 60_000;
   let snapshot, receivedAt, request, nextRead = 0;
+  let compactRows = [];
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -111,6 +112,10 @@
     return (state === 'stale' ? 'Stale ' : 'Read ') + observationTime(stamp, now);
   }
 
+  function remainingTier(percent) {
+    return percent <= 20 ? 'low' : percent <= 50 ? 'warn' : 'good';
+  }
+
   function applyState(node, reading, percent, pacePct = null) {
     node.dataset.state = reading.state;
     if (percent !== null) {
@@ -118,7 +123,7 @@
         node.dataset.usageTier = paceTier(percent, pacePct);
         node.dataset.paceKnown = '1';
       } else {
-        node.dataset.usageTier = percent <= 20 ? 'low' : percent <= 50 ? 'warn' : 'good';
+        node.dataset.usageTier = remainingTier(percent);
         delete node.dataset.paceKnown;
       }
     }
@@ -241,13 +246,15 @@
     return section;
   }
 
-  function render() {
+  function render(showDetails = sheet.open) {
     if (!snapshot?.providers.length) {
       const message = snapshot === undefined ? 'Loading usage…' : 'Usage unavailable';
-      readings.textContent = message;
-      readTime.hidden = true;
-      details.replaceChildren(element('p', '', message));
-      strip.setAttribute('aria-label', 'Provider usage. ' + message);
+      if (readings.textContent !== message) readings.textContent = message;
+      if (!readTime.hidden) readTime.hidden = true;
+      if (showDetails && details.textContent !== message) details.replaceChildren(element('p', '', message));
+      compactRows = [];
+      const label = 'Provider usage. ' + message;
+      if (strip.getAttribute('aria-label') !== label) strip.setAttribute('aria-label', label);
       return;
     }
 
@@ -255,7 +262,7 @@
     // Wall time also accounts for browsers where the monotonic clock sleeps.
     const elapsed = Math.max(Date.now() - receivedAt.wall, performance.now() - receivedAt.mono);
     const now = snapshot.server_time + elapsed / 1000;
-    const items = [], sections = [], labels = [];
+    const rows = [], sections = [], labels = [];
     let oldest = Infinity, stale = false;
     for (const entry of snapshot.providers) {
       const [name, asset] = providers[entry.provider];
@@ -267,33 +274,53 @@
       const percent = binding?.remaining_percent ?? null;
       const value = main.state === 'unavailable' ? 'Unavailable'
         : percent !== null ? Math.round(percent) + '%' : usd.format(entry.balance_usd);
-      const item = element('span', 'usage-compact');
-      const label = name + ' ' + value + (percent === null ? '' : ' remaining');
-      item.title = main.state === 'unavailable' ? label
-        : label + '. ' + observationLabel(main.state, main.observed_at, now);
-      if (entry.balance_available === false) item.title += '. Account unavailable';
-      item.append(logo(asset), element('b', '', value));
-      applyState(item, main, entry.balance_available === false ? 0 : percent);
-      items.push(item);
-      labels.push(item.title);
+      let title = name + ' ' + value + (percent === null ? '' : ' remaining');
+      if (main.state !== 'unavailable') title += '. ' + observationLabel(main.state, main.observed_at, now);
+      if (entry.balance_available === false) title += '. Account unavailable';
+      let row = compactRows[rows.length];
+      if (row?.provider !== entry.provider) {
+        const item = element('span', 'usage-compact');
+        const amount = element('b');
+        item.append(logo(asset), amount);
+        row = {provider: entry.provider, item, amount};
+      }
+      if (row.amount.textContent !== value) row.amount.textContent = value;
+      if (row.item.title !== title) row.item.title = title;
+      if (row.item.dataset.state !== main.state) row.item.dataset.state = main.state;
+      const tier = entry.balance_available === false ? 'low' : percent === null ? undefined : remainingTier(percent);
+      if (row.item.dataset.usageTier !== tier) {
+        if (tier === undefined) delete row.item.dataset.usageTier;
+        else row.item.dataset.usageTier = tier;
+      }
+      rows.push(row);
+      labels.push(title);
       if (main.state !== 'unavailable') {
         oldest = Math.min(oldest, main.observed_at);
         stale ||= main.state === 'stale';
       }
-      const providerReading = available.length ? {
-        observed_at: Math.min(...available.map(window => window.observed_at)),
-        state: available.some(window => window.state === 'stale') ? 'stale' : 'available',
-      } : main;
-      sections.push(renderProvider(entry, now, name, asset, providerReading, windows, binding));
+      if (showDetails) {
+        const providerReading = available.length ? {
+          observed_at: Math.min(...available.map(window => window.observed_at)),
+          state: available.some(window => window.state === 'stale') ? 'stale' : 'available',
+        } : main;
+        sections.push(renderProvider(entry, now, name, asset, providerReading, windows, binding));
+      }
     }
-    readTime.hidden = oldest === Infinity;
-    if (!readTime.hidden) {
-      readTime.dataset.state = stale ? 'stale' : 'available';
-      readTime.textContent = observationLabel(readTime.dataset.state, oldest, now);
+    const hideReadTime = oldest === Infinity;
+    if (readTime.hidden !== hideReadTime) readTime.hidden = hideReadTime;
+    if (!hideReadTime) {
+      const state = stale ? 'stale' : 'available';
+      const label = observationLabel(state, oldest, now);
+      if (readTime.dataset.state !== state) readTime.dataset.state = state;
+      if (readTime.textContent !== label) readTime.textContent = label;
     }
-    readings.replaceChildren(...items);
-    details.replaceChildren(...sections);
-    strip.setAttribute('aria-label', 'Provider usage. ' + labels.join('. '));
+    if (rows.length !== compactRows.length || rows.some((row, index) => row !== compactRows[index])) {
+      readings.replaceChildren(...rows.map(row => row.item));
+      compactRows = rows;
+    }
+    if (showDetails) details.replaceChildren(...sections);
+    const label = 'Provider usage. ' + labels.join('. ');
+    if (strip.getAttribute('aria-label') !== label) strip.setAttribute('aria-label', label);
   }
 
   async function refresh() {
@@ -332,7 +359,7 @@
   }
 
   strip.addEventListener('click', () => {
-    render();
+    render(true);
     sheet.showModal();
     strip.setAttribute('aria-expanded', 'true');
   });

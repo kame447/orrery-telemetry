@@ -61,6 +61,14 @@ class BoundMail:
         if context['server_mode'] != 'fresh':
             raise ValueError('fresh mode required')
 
+    def publish_reader_identity(self) -> None:
+        from .messaging import write_reader_binding
+
+        self.check()
+        write_reader_binding(Path(self.client.context["root"]) / "external-mcp", "fresh", {
+            "mail_instance_id": self.instance, "mail_agent_id": self.sender_id, "project_id": None,
+        })
+
     def call(self, tool: str, args: dict, request_id: str | None = None) -> dict:
         return asyncio.run(self.client.call(tool, args, request_id=request_id))
 
