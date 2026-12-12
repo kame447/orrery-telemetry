@@ -1033,16 +1033,28 @@ def test_preview_back_and_escape_peel_the_front_layer(phone):
     assert js("document.querySelector('#terminal-sheet').open&&document.querySelector('#terminal-text')!==null&&document.activeElement.id!=='terminal-text'")
 
 
-def test_markdown_file_preview_renders_and_downloads_edited_source(phone):
+@pytest.mark.parametrize('scoped_document', [False, True], ids=['legacy', 'scoped'])
+def test_markdown_file_preview_renders_and_downloads_edited_source(phone, scoped_document):
     _, js, wait, state = phone
     source = (MAIL_MARKDOWN + '\n[Unsafe](javascript:alert%281%29)\n').replace('\n', '\r\n')
     state['file_preview'] = dict(ok=True, kind='text', text=source, truncated=True)
+    if scoped_document:
+        state['file_preview']['document'] = 'b' * 32
     state['events'].append(dict(id='file', kind='tool', role='assistant', text='Read',
                                 files=[dict(ref='a'*32, kind='file', label='notes.MD')], ts=''))
     wait("document.querySelector('.previewable')!==null", 8)
     js("document.querySelector('.previewable').click()")
     wait("document.querySelector('.conversation-preview-markdown')!==null")
-    assert_mail_markdown(js, '.conversation-preview-markdown')
+    if scoped_document:
+        wait("performance.getEntriesByType('resource').some(entry=>entry.name.endsWith('/view/conversation/document'))")
+        assert state['document_calls'] == [dict(name='SampleAgent', document='b' * 32,
+                                                links=[dict(target='/workspace/release/report.md')])]
+    else:
+        wait("!document.querySelector('.conversation-preview-markdown [data-path-candidate]')")
+        assert any(call.get('name') == 'SampleAgent' and '/workspace/release/report.md' in call.get('texts', [])
+                   for call in state.get('path_calls', []))
+    assert_mail_markdown(js, '.conversation-preview-markdown',
+                         path_kind='document' if scoped_document else 'legacy')
     assert js("!document.querySelector('.conversation-preview-markdown a[href^=javascript]')")
     assert js("document.querySelector('.conversation-preview-status').textContent") == 'Showing the start of the file.'
 

@@ -93,7 +93,7 @@ try:
     from dashboard import decode_rate
     from dashboard import idle_watch
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
-    from dashboard.display_cache import _DisplayBusy, _DisplayReuse as _BaseDisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
+    from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
     from dashboard import context_observation, context_rotation_evidence
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
@@ -115,7 +115,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import hermes_history
     import spawn_failure
     import turn_outcome
-    from display_cache import _DisplayBusy, _DisplayReuse as _BaseDisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
+    from display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from local_model_makers import LOCAL_MAKER_ASSETS
 
 try:
@@ -1548,14 +1548,6 @@ def _batched_registrations() -> _RegistrationIndex | None:
 
 class _RotationAnswerExpired(Exception):
     """A roster's opt-in evidence changed before delivery."""
-
-
-class _DisplayReuse(_BaseDisplayReuse):
-    """The shared display cache, waiting through this module's `wait`."""
-
-    @staticmethod
-    def _wait(futures, *, timeout):
-        return wait(futures, timeout=timeout)
 
 
 @dataclass

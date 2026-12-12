@@ -21,13 +21,13 @@ _CTX_CODEX_USED_RE = re.compile(r"Context\s+(\d+)%\s*used", re.IGNORECASE)
 # Native Codex 0.163.0 displays a model/effort row, optionally followed by cwd.
 # Match complete rows; an unfamiliar effort or continuation is not evidence.
 _CODEX_MODEL_FOOTER_RE = re.compile(
-    r"gpt-\S+\s+(?:default|low|medium|high|xhigh|max|ultra)(?:\s+·\s+\S[^\n]*)?",
+    r"gpt-\S+\s+(?:default|low|medium|high|xhigh|max|ultra|persistent)(?:\s+·\s+\S[^\n]*)?",
     re.IGNORECASE)
 _CODEX_WARNING_FOOTER_RE = re.compile(r"⚠\s+\d+\s+warnings?\s+·\s+f2 to view")
 _CODEX_SHORTCUT_FOOTER_RE = re.compile(
     r"\? for shortcuts(?:\s+⚠\s+\d+\s+warnings?\s+·\s+f2 to view)?")
 _CODEX_CARD_MODEL = r"gpt-[a-z0-9]+(?:[._-][a-z0-9]+)*"
-_CODEX_CARD_EFFORT = r"default|none|minimal|low|medium|high|xhigh|max|ultra"
+_CODEX_CARD_EFFORT = r"default|none|minimal|low|medium|high|xhigh|max|ultra|persistent"
 _CODEX_CARD_MODEL_RE = re.compile(
     rf"(?P<model>{_CODEX_CARD_MODEL}(?: [a-z0-9][a-z0-9_-]*)?)"
     rf"\s+(?P<effort>{_CODEX_CARD_EFFORT})"
@@ -785,7 +785,7 @@ def compact_readiness(text,provider):
                 if not value:continue
                 if re.fullmatch(r'[─━]+.*',value):break
                 if (_CTX_RE.search(value) or _CTX_CODEX_LEFT_RE.search(value) or _CTX_CODEX_USED_RE.search(value)
-                        or re.match(r'gpt-\S+\s+(?:low|medium|high|xhigh|max|ultra)\b',value)
+                        or re.match(r'gpt-\S+\s+(?:low|medium|high|xhigh|max|ultra|persistent)\b',value)
                         or value.startswith(('? for shortcuts','⏵','←','→','% context left'))):continue
                 ambiguous=True;break
     state=activity(text)

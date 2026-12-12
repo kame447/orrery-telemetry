@@ -42,11 +42,13 @@ python verify.py --release staging
 Literal HTML: <em data-fixture>sample</em>.
 '''
 
-def assert_mail_markdown(js, selector):
-    result = js("""(selector => {
+def assert_mail_markdown(js, selector, *, path_kind='candidate'):
+    result = js("""((selector, pathKind) => {
         const body=document.querySelector(selector), table=body.querySelector('.conversation-table-scroll');
-        const path=body.querySelector('[data-path-candidate="/workspace/release/report.md"]');
-        const link=body.querySelector('a');
+        const path=pathKind==='document'
+            ? [...body.querySelectorAll('.markdown-wikilink')].find(node=>node.documentLink?.target==='/workspace/release/report.md')
+            : body.querySelector('[data-path-candidate="/workspace/release/report.md"]');
+        const link=body.querySelector('a[href="https://example.test/guide"]');
         const width=table.clientWidth;
         table.scrollLeft=table.scrollWidth;
         return {
@@ -55,14 +57,21 @@ def assert_mail_markdown(js, selector):
             rows:body.querySelectorAll('table tr').length,
             items:body.querySelectorAll('li').length,
             code:body.querySelector('pre').textContent,
-            path:[path.textContent,path.tagName,path.getAttribute('href')],
+            path:pathKind==='legacy'
+                ? [link.parentElement.textContent,[...link.parentElement.children].map(node=>[node.tagName,node.textContent,node.getAttribute('href')])]
+                : [path.textContent,path.tagName,path.getAttribute('href'),path.getAttribute('aria-disabled')],
             link:[link.href,link.rel],
             literal:body.textContent.includes('<em data-fixture>sample</em>')&&!body.querySelector('[data-fixture]'),
             contained:table.scrollLeft>0&&table.scrollWidth>width&&body.scrollWidth<=body.clientWidth+1,
         };
-    })(""" + json.dumps(selector) + ')')
+    })(""" + json.dumps(selector) + ',' + json.dumps(path_kind) + ')')
+    expected_path = {
+        'candidate': ['Report', 'SPAN', None, None],
+        'document': ['Report', 'A', None, 'true'],
+        'legacy': ['Report and Release guide.', [['A', 'Release guide', 'https://example.test/guide']]],
+    }[path_kind]
     assert result == dict(heading='Release checks', emphasis=['Ready', 'inline'], rows=3, items=2,
-                         code='python verify.py --release staging\n', path=['Report', 'SPAN', None],
+                         code='python verify.py --release staging\n', path=expected_path,
                          link=['https://example.test/guide', 'noopener noreferrer'], literal=True,
                          contained=True), result
 
@@ -216,6 +225,9 @@ def serve_reader(session=None, root=None):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
             operation = self.path.rsplit('/', 1)[-1]
+            if self.path == '/view/conversation/document':
+                state.setdefault('document_calls', []).append(payload)
+                return self.send(dict(ok=True, available=[False for _ in payload.get('links', [])]))
             if self.path == '/view/conversation/path':
                 state.setdefault('path_calls', []).append(payload)
                 if 'texts' in payload:
@@ -372,7 +384,10 @@ def serve_reader(session=None, root=None):
                 return self.send(dict(contract, state=state['receipt_state'], target=state.get('prepared_target',choice), intent='fixture-intent', **mode))
             return self.send(dict(contract, state='cancelled'))
 
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    class ReaderServer(ThreadingHTTPServer):
+        request_queue_size = 32
+
+    server = ReaderServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield f'http://127.0.0.1:{server.server_port}', state
@@ -442,6 +457,9 @@ def cdp_reader(cdp, origin, size, state):
         js("OrreryMobileTerminal.open('SampleAgent')")
         wait("document.querySelector('[data-id=question]')!==null")
         js('document.fonts.ready')
+        # Navigation replaces the native input widget; resize it after the page is ready.
+        client.call('Emulation.setVisibleSize', width=width, height=height)
+        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
         yield client, js, wait, state
     finally:
         if client:

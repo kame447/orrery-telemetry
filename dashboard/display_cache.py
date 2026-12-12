@@ -128,7 +128,7 @@ class _DisplayReuse:
 
             if leader:
                 self._refresh(key, compute, generation, future)
-            if not self._wait((future,), timeout=max(0, deadline - time.monotonic())).done:
+            if not wait((future,), timeout=max(0, deadline - time.monotonic())).done:
                 raise _DisplayBusy()
             with self._lock:
                 if generation != self._generation:
@@ -137,10 +137,6 @@ class _DisplayReuse:
                         raise _DisplayBusy()
                     continue
             return future.result()
-
-    @staticmethod
-    def _wait(futures, *, timeout):
-        return wait(futures, timeout=timeout)
 
     def discard(self, key, answer):
         with self._lock:

@@ -17,6 +17,7 @@ from hooks import claude_chrome_policy, screen_state
          "  ← for agents · ? for shortcuts  ⚠ 1 warning · f2 to view",
          ("GPT-6.2-Sol", "xhigh")),
         ("›\n\n  gpt-5.6-terra high · ~/workspace", ("gpt-5.6-terra", "high")),
+        ("›\n\n  gpt-6.3-astra persistent · ~/workspace", ("gpt-6.3-astra", "persistent")),
         ("» Ask Codex to do anything\n\n"
          "  GPT-6.2-Sol xhigh · ~/workspace\n"
          "  ? for shortcuts", ("GPT-6.2-Sol", "xhigh")),
