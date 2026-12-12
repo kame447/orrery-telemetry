@@ -703,6 +703,16 @@ def _mobile_chromium_page(origin: str, width: int = 412, height: int = 860):
         client.call("Network.setCacheDisabled", cacheDisabled=True)
         client.call("Emulation.setFocusEmulationEnabled", enabled=True)
         client.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=2, mobile=True)
+        client.call("Page.addScriptToEvaluateOnNewDocument", source="""(() => {
+            const fetch = window.fetch.bind(window);
+            window.physicsPeerResponses = [];
+            window.fetch = (...args) => fetch(...args).then(response => {
+                if (new URL(response.url).pathname === '/view/peer-snapshot') {
+                    window.physicsPeerResponses.push(response.status);
+                }
+                return response;
+            });
+        })();""")
         client.call("Page.navigate", url=origin + "/")
 
         def js(expr: str):
@@ -757,16 +767,23 @@ def test_real_mobile_page_shows_multimachine_physics_rows_on_two_machines_and_hi
     # Case 1: 2-machine peer-snapshot -> all 5 multi-machine rows visible and non-zero height;
     # also test transient 503 recovery when opening Network settings.
     peer_calls = {"count": 0}
+    first_reply = threading.Event()
 
     def flaky_then_two_machines():
         peer_calls["count"] += 1
         if peer_calls["count"] == 1:
+            assert first_reply.wait(timeout=10), "local graph did not become ready"
             return 503, {"error": "peer_snapshot_unavailable"}
         return 200, two_machine_snap
 
     with _isolated_mobile_relay(flaky_then_two_machines) as origin:
         with _mobile_chromium_page(origin, width=412, height=860) as (js, wait):
-            # Opening Network settings after initial 503 triggers retry and shows all 5 rows
+            # Local nodes can render while the first peer request is still pending.
+            # Receive its 503 before opening settings so the click tests retry,
+            # rather than racing the pending-request guard and the 10-second poll.
+            first_reply.set()
+            wait("window.physicsPeerResponses[0] === 503")
+            assert peer_calls["count"] == 1
             js("document.getElementById('settings-btn').click()")
             wait(
                 "document.getElementById('settings').hidden === false && "
@@ -791,6 +808,7 @@ def test_real_mobile_page_shows_multimachine_physics_rows_on_two_machines_and_hi
                     }),
                 };
             })()""")
+            assert peer_calls["count"] == 2
             assert multi_info["settingsHidden"] is False
             assert multi_info["drawerHeight"] > 0
             for row, (exp_key, exp_label) in zip(multi_info["rows"], expected_labels):

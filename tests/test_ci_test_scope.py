@@ -117,11 +117,17 @@ def test_ambiguous_merge_base_uses_full_scope(monkeypatch):
     ("quota", "tests/test_dashboard_quota_http.py"),
     ("mail", "tests/test_fresh_install_payload.py"),
     ("dashboard", "tests/test_resume_tools_change.py"),
+    ("dashboard", "tests/test_chrome_readiness.py"),
+    ("dashboard", "tests/test_personal_browser_722.py"),
     ("mcp", "tests/test_child_mcp_config.py"),
     ("mcp", "integrations/chatgpt_mcp/tests/test_chatgpt_gateway_message_e2e.py"),
+    ("mcp", "tests/test_peer_mail.py"),
+    ("mcp", "tests/test_proxy_parentless_surface.py"),
     ("hooks", "tests/test_gemini_interactive.py"),
     ("provider", "tests/test_dashboard_tmux_reuse.py"),
+    ("provider", "tests/test_claude_folded_approval.py"),
     ("installer", "tests/test_runtime_defaults.py"),
+    ("installer", "tests/test_context_observation.py"),
     ("os", "tests/test_mobile_wsl.py"),
 ])
 def test_area_includes_reverse_consumers_and_common_smoke(scope, consumer_test):

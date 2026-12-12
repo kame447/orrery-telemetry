@@ -1,6 +1,10 @@
 # Codex plugin 導入処理の再利用
 
-この変更は、本体 install に Codex の履歴・Resume を取り込む最初の準備段階です。専用 installer の処理を再利用できる単位へ分け、設定・所有情報と hook の信頼結果を記録します。本体 install/update/uninstall と cockpit の接続は後続の変更です。この段階だけで通常 install に plugin が自動導入されるとは説明しません。
+通常の Tier1 インストールでは、Codex CLI があり、ORRERY の履歴 plugin が未登録の場合に登録を確認します。対話で同意するか、インストーラーに明示的に `--codex-history-plugin` を渡すと、選択した Codex CLI と共有 `CODEX_HOME` に登録します。非対話では `--assume-yes` だけを指定すると登録の案内を表示します。既に登録した plugin と利用者による無効化は維持します。履歴用の導入で Desktop Bridge は起動しません。
+
+Codex の /hooks で対象の hook を手動で確認・承認し、新しい Codex の子を起動してください。
+
+既存の marketplace が履歴インストーラーの所有と確認できない場合は、そのまま保持します。登録時に Codex CLI の応答を確認できなかった場合、同じ設定でインストーラーを再実行すると、保存したスナップショットのハッシュと現在の登録・選択キャッシュが一致する場合に所有記録を復旧します。
 
 ## 呼び出す単位
 
@@ -14,7 +18,7 @@
 | `agentstack_codex_app_remove_registration` | plugin の解除を registry で確認し、所有 service の停止処理へ進む。共有 payload と runtime を残す |
 | `agentstack_codex_app_remove` | 従来の専用アンインストール。登録解除に失敗したら payload/runtime を残して非0 |
 
-既存の install/uninstall script はこれらを呼ぶ wrapper です。専用 installer の既存引数は維持します。通常 install の履歴導入の有無を選ぶ新しい質問・option・env は追加しません。
+既存の install/uninstall script はこれらを呼ぶ wrapper です。通常の Tier1 インストーラーは履歴用の登録で `agentstack_codex_app_apply` を呼びます。
 
 呼出側は `--shared-codex-home` で解決済みの共有 HOME を渡せます。install-state.json に binary、共有 HOME、plugin ID、marketplace/root、選択 cache と payload digest、所有情報、hook_trust と history を記録します。enabled だけで信頼や履歴対応を認定しません。設定には token 本体や transcript を追加しません。
 
@@ -32,7 +36,7 @@ Linux/WSL の起動識別は `/proc` の boot ID と process の starttime tick 
 
 `scripts/codex_plugin_trust.py` は model/thread/login を呼びません。公開 app-server protocol の `hooks/list` と `config/read` で対象を確認し、`config/batchWrite` の `hooks.state` に当該 key の trusted_hash と enabled だけを upsert します。user config の expectedVersion を渡し、信頼を再取得してから成功を記録します。
 
-plan は approved=false で生成します。呼出側が現在の承認経路で本人に表示・確認してもらった後だけ approved=true とし、専用 installer へ `--approved-hook-plan` を渡します。これは本体接続用の引渡しで、利用者に別の操作を要求する導入経路ではありません。後続の本体接続では通常 install の既存 yes 1回に含めます。
+専用 installer の承認用 plan は `approved=false` で生成します。呼出側が本人に表示・確認してもらった後だけ `approved=true` とし、専用 installer へ `--approved-hook-plan` を渡します。通常の Tier1 インストーラーでの plugin 登録と hook の承認は別の操作です。
 
 plan は対象 binary/HOME、plugin ID/root、payload digest、宣言と runtime が返す実定義を保持します。適用前に同じ対象・定義・payload と照合し、他の hook を承認しません。JSON の変更、API 未対応、policy 拒否、競合、再取得で信頼が確認できない場合は needs_review と `/hooks` の案内に戻します。plugin の配置自体と信頼の成否を分けます。
 
