@@ -33,11 +33,13 @@ _instruction_spec = importlib.util.spec_from_file_location(
 _instruction_blocks = importlib.util.module_from_spec(_instruction_spec)
 _instruction_spec.loader.exec_module(_instruction_blocks)
 INSTALL_STATE_SAMPLE = ROOT / "scripts" / "install-state.sample.json"
-# These operator-only source entries are deliberately not installer payload.
+# These operator commands and test fixtures are deliberately not installer payload.
 # Keep this literal list narrow: all other tracked bin entries must be copied.
 # Contract: docs/daemon-agents.md and docs/daemon-agents.en.md.
 SOURCE_ONLY_ENTRIES = frozenset({"bin/agentstack-daemon", "bin/orrery-chatgpt-mcp",
-                                 "bin/agentstack-idle-watch"})  # dry-run tool; docs/idle-watch.md
+                                 "bin/agentstack-idle-watch",  # dry-run tool; docs/idle-watch.md
+                                 "bin/lib/scope_migrate_runner.py",
+                                 "bin/lib/scope_migrate_supervised.py"})
 
 
 def _fake_systemctl(*, start_dashboard: bool = True) -> str:
@@ -1208,6 +1210,8 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
 
     token_path = install_dir / "runtime" / "agent_token_WiseFaraday"
     token_path.write_text("retained-token\n", encoding="utf-8")
+    protection_ledger = install_dir / "protected-roots.json"
+    protection_before_uninstall = protection_ledger.read_bytes()
 
     subprocess.run(
         [
@@ -1225,6 +1229,7 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
     _stop_fake_dashboard(env)
     assert json.loads(runtime_path.read_text(encoding="utf-8")) == legacy_data
     assert token_path.read_text(encoding="utf-8") == "retained-token\n"
+    assert protection_ledger.read_bytes() == protection_before_uninstall
     remaining = {
         str(path.relative_to(install_dir))
         for path in install_dir.rglob("*")
@@ -1245,8 +1250,8 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
         "connections/local.json",
     } <= remaining
     assert all(
-        path.split("/", 1)[0]
-        in {"runtime", "mail", "mail-service", "profiles", "connections"}
+        path in {"protected-roots.json", "protected-roots.lock"}
+        or path.split("/", 1)[0] in {"runtime", "mail", "mail-service", "profiles", "connections"}
         for path in remaining
     )
     assert not (install_dir / "VERSION").exists()

@@ -1526,9 +1526,10 @@ function restore(){
  if(!replyMotion()?.keepReplyInView())list.scrollTop=following?list.scrollHeight:savedTop;
  loadThumbnails();
 }
-function setStatus(text){if(!status)return;status.textContent=text;
+function setStatus(text){if(!status)return;if(status.textContent!==text)status.textContent=text;
  // Routine explanations live in Information; failures remain on the surface.
- status.hidden=/^(?:Read-only record · updating|Latest record · updating|New messages below · paused while you read)$/.test(text);
+ const hidden=/^(?:Read-only record · updating|Latest record · updating|New messages below · paused while you read)$/.test(text);
+ if(status.hidden!==hidden)status.hidden=hidden;
 }
 function activity(){
  if(list&&events.length&&stepView?.needsSync(stepContext()))regroupTools();
@@ -1543,7 +1544,14 @@ function activity(){
  }else if(context.running&&a.state==='work'&&!stepActivity)box.textContent='Working'+(a.workDisplay?' · '+a.workDisplay:'');
  else{if(context.running&&['ask','question'].includes(a.state)&&!stepActivity){box.className+=' reply-needed';box.textContent=a.state==='ask'?'Reply needed · approval':'Reply needed · question';}else if(a?.stale)box.textContent='Activity observation unavailable';}
  if(box.textContent)list.append(box);
- const dot=document.querySelector?.('.reader-state');if(dot&&root?.isConnected){dot.dataset.state=a?.stale?'unknown':a?.state||'unknown';dot.title=a?.stale?'Activity observation unavailable':a?.state==='work'?'Working':a?.state==='ask'?'Approval needed':a?.state==='question'?'Reply needed':'Waiting';dot.setAttribute('aria-label',dot.title);}
+ const dot=document.querySelector?.('.reader-state');
+ if(dot&&root?.isConnected){
+  const state=a?.stale?'unknown':a?.state||'unknown';
+  const label=a?.stale?'Activity observation unavailable':a?.state==='work'?'Working':a?.state==='ask'?'Approval needed':a?.state==='question'?'Reply needed':'Waiting';
+  if(dot.dataset.state!==state)dot.dataset.state=state;
+  if(dot.title!==label)dot.title=label;
+  if(dot.getAttribute('aria-label')!==label)dot.setAttribute('aria-label',label);
+ }
 }
 
 function releasePendingRow(item){
@@ -1816,7 +1824,7 @@ function reset(){
  list.querySelectorAll(':scope > .conversation-omitted').forEach(x=>x.remove());
  window.OrreryMobileTerminal?.refreshReference?.();
 }
-function slow(on){if(retryButton)retryButton.hidden=!on;if(on)setStatus(messages.history_slow);}
+function slow(on){if(retryButton&&retryButton.hidden===on)retryButton.hidden=!on;if(on)setStatus(messages.history_slow);}
 function showError(v){
  const code=typeof v?.error==='string'?v.error:'history_unavailable';
  if(code==='history_slow'){slow(true);return;}
@@ -1843,7 +1851,8 @@ async function poll(){
    if(events.length&&v.events.some(e=>e.id===events[0].id))older=v.older;
    if(atBottom())setStatus(v.events.length?(v.tail_only?'Latest record · updating':'Read-only record · updating'):'No messages in the record yet.');
    if(v.limited&&!events.length)setStatus('The latest record was shortened.');
-   olderButton.hidden=!older||Boolean(olderLoad);
+   const olderHidden=!older||Boolean(olderLoad);
+   if(olderButton.hidden!==olderHidden)olderButton.hidden=olderHidden;
    selectionReply();window.OrreryMobileTerminal?.refreshReference?.();
   }
   updateReferenceCards();

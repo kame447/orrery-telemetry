@@ -412,6 +412,7 @@ def _adopt_running_render(
             f"eval \"$(sed -n '/^write_pid()/,/^}}$/p' {MAILCTL})\"\n"
             f"write_pid {proc.pid}\n"
             f"PYTHON_BIN='{sys.executable}'\n"
+            f"SCRIPT_DIR='{INSTALLER.parent}'\n"
             f"NATIVE_MAIL_PIDFILE='{pidfile}'\n"
             f"NATIVE_MAIL_SERVICE_ROOT='{service_root}'\n"
             f"NATIVE_MAIL_STATE_ROOT='{state_root}'\n"

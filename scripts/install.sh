@@ -3,6 +3,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Inventory bypasses all installer preflight, setup and service actions.
+if [[ "${1:-}" == --list-mail-candidates ]]; then
+  [[ $# -eq 1 ]] || { echo "error: --list-mail-candidates takes no other arguments" >&2; exit 2; }
+  exec "${AGENTSTACK_PYTHON:-python3}" -B "$SCRIPT_DIR/lib/mail_deployment.py" list \
+    "${AGENTSTACK_HOME:-$HOME/.agentstack}"
+fi
 # shellcheck source=lib/launchd_helpers.sh
 . "$SCRIPT_DIR/lib/launchd_helpers.sh"
 MERGE_SETTINGS_SCRIPT="$SCRIPT_DIR/lib/merge_settings.py"
@@ -42,6 +48,7 @@ LEGACY_MAIL_SCAN_COMPLETE=false
 LEGACY_MAIL_DETECTED_LABELS=""
 LEGACY_MAIL_RETIRE_PLANNED=false
 ASSUME_YES="${AGENTSTACK_ASSUME_YES:-0}"
+CODEX_HISTORY_PLUGIN=false
 GEMINI_MCP_CONFIG="${AGENTSTACK_GEMINI_MCP_CONFIG:-$HOME/.gemini/config/mcp_config.json}"
 GEMINI_HOOKS="$(dirname "$GEMINI_MCP_CONFIG")/hooks.json"
 CLAUDE_MCP_ALREADY_CONFIGURED=false
@@ -157,7 +164,8 @@ Options:
   --dry-run              Print planned actions without writing files
   --scope-migration-preflight
                          Print JSON cutover admission and exit before installing
-  -y, --assume-yes       Pre-approve MCP/settings/managed-block prompts only
+  -y, --assume-yes       Pre-approve MCP/settings/managed-block prompts
+  --codex-history-plugin Register the optional Codex CLI history plugin if absent (Tier1)
   --dashboard-only       Tier0 footprint; install dashboard assets only
   --with-mobile-push     Prepare optional phone notification dependencies (no permission or delivery)
   --scoped               Tier2 placeholder; no user-settings merge
@@ -201,6 +209,8 @@ Options:
   --print-mail-plan      Print one `mail-plan:` line saying what this run would
                          do to ORRERY Mail, then exit 0. Reads only; changes
                          nothing
+  --list-mail-candidates List historical Mail candidate/render groups with size
+                         and creation time as JSON. Standalone, read-only
   --terminal MODE        auto, ghostty, iterm, terminal, or none (default:
                          existing env.sh, else auto)
   --reset-settings       Do not inherit settings from the existing env.sh:
@@ -302,6 +312,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     -y|--assume-yes)
       ASSUME_YES=1
+      shift
+      ;;
+    --codex-history-plugin)
+      CODEX_HISTORY_PLUGIN=true
       shift
       ;;
     --with-mobile-push)
@@ -1656,97 +1670,8 @@ PY
 # not inspect or split the running process command: argv is not deployment
 # metadata and can point through wrappers, interpreters or mutable symlinks.
 resolve_native_mail_candidate_for_render() {
-  "$PYTHON_BIN" - "$1" "$NATIVE_MAIL_SERVICE_ROOT" \
-    "$NATIVE_MAIL_STATE_ROOT" "$MCP_URL" <<'PY'
-import hashlib
-import json
-import os
-import pathlib
-import stat
-import sys
-
-raw_env, raw_service_root, raw_state_root, mcp_url = sys.argv[1:]
-service_env = pathlib.Path(raw_env).expanduser().resolve(strict=False)
-service_root = pathlib.Path(raw_service_root).expanduser().resolve(strict=False)
-state_root = pathlib.Path(raw_state_root).expanduser().resolve(strict=False)
-deployment = service_env.parent / "deployment.json"
-
-
-def fail(reason: str) -> None:
-    print(f"deployment metadata rejected: {reason}", file=sys.stderr)
-    raise SystemExit(1)
-
-
-def render_path(source_id: str, venv: pathlib.Path) -> pathlib.Path:
-    payload = "\0".join(
-        (source_id, str(venv), mcp_url, str(state_root))
-    ).encode()
-    render_id = hashlib.sha256(payload).hexdigest()[:20]
-    return service_root / "renders" / f"{source_id}-{render_id}" / "service.env"
-
-
-def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    value: dict[str, object] = {}
-    for key, item in pairs:
-        if key in value:
-            fail("deployment-duplicate-key")
-        value[key] = item
-    return value
-
-
-if deployment.exists() or deployment.is_symlink():
-    try:
-        info = deployment.lstat()
-    except OSError:
-        fail("deployment-unreadable")
-    if not stat.S_ISREG(info.st_mode) or deployment.is_symlink():
-        fail("deployment-not-regular")
-    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-        fail("deployment-permissions")
-    try:
-        value = json.loads(
-            deployment.read_text(encoding="utf-8"),
-            object_pairs_hook=unique_object,
-        )
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        fail("deployment-unreadable")
-    if not isinstance(value, dict) or value.get("kind") != "orrery-mail-deployment-v1":
-        fail("deployment-kind")
-    expected = {
-        "service_env": str(service_env),
-        "state_root": str(state_root),
-        "mcp_url": mcp_url,
-    }
-    if any(value.get(key) != item for key, item in expected.items()):
-        fail("deployment-mismatch")
-    raw_venv = value.get("candidate_venv")
-    source_id = value.get("source_id")
-    if not isinstance(raw_venv, str) or not pathlib.Path(raw_venv).is_absolute():
-        fail("candidate-venv")
-    if not isinstance(source_id, str) or not source_id:
-        fail("source-id")
-    candidate = pathlib.Path(raw_venv).resolve(strict=False)
-    raw_enroll = value.get("enroll_bin")
-    if raw_enroll != str(candidate / "bin" / "agentstack-enroll"):
-        fail("enroll-bin")
-    print(candidate)
-    raise SystemExit(0)
-
-# Backward-compatible association for immutable managed renders written before
-# deployment.json was introduced. Exact recomputation is the evidence: a mere
-# candidate directory name, manifest from a later install, or running argv is
-# not enough.
-matches: list[pathlib.Path] = []
-candidates = service_root / "candidates"
-if candidates.is_dir():
-    for candidate in candidates.iterdir():
-        venv = (candidate / "venv").resolve(strict=False)
-        if render_path(candidate.name, venv).resolve(strict=False) == service_env:
-            matches.append(venv)
-if len(matches) != 1:
-    fail("legacy-render-association")
-print(matches[0])
-PY
+  "$PYTHON_BIN" -B "$SCRIPT_DIR/lib/mail_deployment.py" resolve \
+    "$1" "$NATIVE_MAIL_SERVICE_ROOT" "$NATIVE_MAIL_STATE_ROOT" "$MCP_URL"
 } # end resolve_native_mail_candidate_for_render
 
 mcp_endpoint_parts() {
@@ -3103,8 +3028,34 @@ install_payload() {
       chmod +x "$BIN_DIR/$(basename "$runtime_source")"
     done
     cp "$REPO_ROOT/bin/agentstack-runtime-client" "$BIN_DIR/agentstack-runtime-client"
-    cp "$REPO_ROOT/bin/agentstack-resource" "$BIN_DIR/agentstack-resource"
-    chmod +x "$BIN_DIR/agentstack-resource"
+  fi
+  # Retire the fork-only experimental command on upgrade. Keep runtime
+  # lock files intact; existing processes must be able to release leases.
+  local retired_resource="$BIN_DIR/agentstack-resource"
+  if [[ -e "$retired_resource" || -L "$retired_resource" ]]; then
+    if [[ ! -L "$retired_resource" && -f "$retired_resource" ]] &&
+        "$PYTHON_BIN" - "$retired_resource" 2>/dev/null <<'PY'
+import hashlib
+import sys
+
+with open(sys.argv[1], "rb") as candidate:
+    digest = hashlib.file_digest(candidate, "sha256").hexdigest()
+# The only agentstack-resource payload distributed by fork PR #305.
+sys.exit(digest != "ebead518b76dc54f6dbf85ec3020a4bf6e57b576ce161e92ebfb4d8a73654817")
+PY
+    then
+      if [[ "$DRY_RUN" == true ]]; then
+        plan "remove retired managed CLI $retired_resource"
+      else
+        rm -f -- "$retired_resource"
+      fi
+    elif [[ "$DRY_RUN" == true ]]; then
+      plan "keep $retired_resource: does not match the retired managed CLI"
+    else
+      warn "preserved $retired_resource: does not match the retired managed CLI"
+    fi
+  fi
+  if [[ "$DRY_RUN" != true ]]; then
     cp "$REPO_ROOT/bin/agentstack-protected-roots" "$BIN_DIR/agentstack-protected-roots"
     cp "$REPO_ROOT/bin/agentstack-scope-migrate" "$BIN_DIR/agentstack-scope-migrate"
     cp "$REPO_ROOT/bin/lib/scope_migrate.py" "$BIN_DIR/lib/scope_migrate.py"
@@ -5921,6 +5872,29 @@ report_codex_hook_review() {
     || say "note: Codex lifecycle hook approval is unknown. Inspect the ORRERY hooks in /hooks."
 }
 
+install_codex_cli_history() {
+  [[ "$TIER" == tier1 ]] || return 0
+  if [[ "${CODEX_CONTEXT_AVAILABLE:-0}" != 1 || ! -x "$CODEX_BIN_SETTING" ]]; then
+    say "Codex CLI history plugin skipped: Codex CLI was not found."
+    return 0
+  fi
+  local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  if [[ "$DRY_RUN" == true ]]; then
+    say "DRY-RUN: would offer to register the Codex CLI history plugin if absent in $codex_home."
+    return 0
+  fi
+  local args=(--install-history-only --shared-codex-home "$codex_home"
+    --install-dir "$INSTALL_DIR/integrations/codex_app" --runtime-dir "$RUNTIME_DIR/codex-app"
+    --project-key "$PROJECT_KEY" --agent-mail-url "$MCP_URL" --agent-mail-env "$MAIL_ENV"
+    --codex-bin "$CODEX_BIN_SETTING" --python-bin "$PYTHON_BIN")
+  [[ "$CODEX_HISTORY_PLUGIN" != true ]] || args+=(--history-consent)
+  if ! env AGENTSTACK_HOME="$INSTALL_DIR" CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 \
+      AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
+      "$SCRIPT_DIR/install-codex-app-integration.sh" "${args[@]}"; then
+    warn "Codex CLI history plugin setup did not complete."
+  fi
+}
+
 start_service() {
   local kind="$1"
   local launchd_target=""
@@ -6822,6 +6796,7 @@ PY
     safe_merge_claude_mcp
     safe_merge_settings
     safe_managed_doc_setups
+    install_codex_cli_history
   fi
   install_gemini_provider
   start_service "$service_kind"

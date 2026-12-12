@@ -6,8 +6,6 @@ import sys
 from pathlib import Path
 
 
-DOCUMENTS = {b"README.md", b"README.en.md", b"CONTRIBUTING.md", b"CHANGELOG.md"}
-DOC_SUFFIXES = (b".md", b".png", b".jpg", b".jpeg", b".gif", b".webp", b".svg")
 QUOTA_ADAPTERS = {
     b"dashboard/quotas/antigravity.py",
     b"dashboard/quotas/claude.py",
@@ -71,6 +69,7 @@ MACOS_TESTS = {
     "dashboard": (
         "tests/test_spawn_v2.py", "tests/test_resume_tools_change.py", "tests/test_gemini_new_agent.py",
         "tests/test_gemini_interactive.py", "tests/test_mobile_spawn*.py",
+        "tests/test_chrome_readiness.py", "tests/test_personal_browser_722.py",
     ),
     "mcp": (
         "integrations/codex_app/tests", "tests/test_codex_app*.py", "tests/test_child_mcp_config.py",
@@ -78,6 +77,7 @@ MACOS_TESTS = {
         "tests/test_native_child_resume.py", "tests/test_daemon_service.py", "tests/test_fresh_install_payload.py",
         "tests/test_mail_notice_measure.py", "tests/test_reservation_conflict_http.py",
         "tests/test_runtime_defaults.py", "tests/test_spawn_child_parent_lineage.py",
+        "tests/test_peer_mail.py", "tests/test_proxy_parentless_surface.py",
         "packages/agentstack_mail/tests/test_show_files.py", "packages/agentstack_mail/tests/test_fresh_*mcp.py",
     ),
     "hooks": (
@@ -87,12 +87,14 @@ MACOS_TESTS = {
     ),
     "provider": (
         "tests/test_human_wait.py", "tests/test_provider_stall*.py", "tests/test_turn_*.py",
+        "tests/test_claude_folded_approval.py",
         "tests/test_harness_activity.py", "tests/test_dashboard_tmux_reuse.py",
         "tests/test_runtime_target_http.py", "tests/test_runtime_tmux_target.py",
         "tests/r2_tb_v3/test_operator_confirmation.py",
     ),
     "installer": (
         "tests/test_install*.py", "tests/test_fresh_install_payload.py", "tests/test_runtime_defaults.py",
+        "tests/test_context_observation.py",
         "tests/test_claude_mcp_registration.py", "tests/test_gemini_core_install_boundary.py",
         "tests/test_llm_key_read_guard.py", "tests/test_settings_*.py", "tests/test_*uninstall*.py",
     ),
@@ -105,6 +107,22 @@ MACOS_TESTS = {
 }
 REGULAR_CHANGE = re.compile(rb":100644 100644 [0-9a-f]+ [0-9a-f]+ M")
 DOCUMENT_ADD = re.compile(rb":000000 100644 [0-9a-f]+ [0-9a-f]+ A")
+DOCUMENT_DELETE = re.compile(rb":100644 000000 [0-9a-f]+ [0-9a-f]+ D")
+DOCUMENT_STATUSES = (REGULAR_CHANGE, DOCUMENT_ADD, DOCUMENT_DELETE)
+MARKDOWN = re.compile(rb"[^\0]*\.md")
+DOC_IMAGE = re.compile(rb"docs/(?:[^/\0]+/)*[^/\0]+\.(?:png|gif|jpg|jpeg|svg|webp)")
+COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+# These documents are agent instructions, package inputs, test fixtures, or
+# contracts with consumers beyond the documentation job.
+INPUT_DOCUMENT = re.compile(
+    rb"(?:"
+    rb"(?:[^/]+/)*(?:AGENTS|CLAUDE|SKILL)\.md|bin/lib/harness_instructions\.md|"
+    rb"(?:[^/]+/)*tests/fixtures/[^\0]+\.md|"
+    rb"examples/native-harnesses/README(?:\.en)?\.md|"
+    rb"integrations/codex_app/README\.md|packages/agentstack_mail/(?:README|NOTICE)\.md|"
+    rb"docs/(?:api|agentstack-mail|global-delivery-client|fresh-global-update)(?:\.en)?\.md"
+    rb")"
+)
 
 
 def classify(raw_diff: bytes) -> tuple[str, str]:
@@ -117,16 +135,14 @@ def classify(raw_diff: bytes) -> tuple[str, str]:
     has_documentation = False
     added_fragments = 0
     for change, path in zip(records[::2], records[1::2]):
-        # Contract and anchor tests read docs directly, including dynamic paths.
-        if path.startswith(b"docs/"):
-            return "all", f"contract and anchor tests use documentation: {path!r}"
         regular = REGULAR_CHANGE.fullmatch(change)
         if DOCUMENT_ADD.fullmatch(change) and PANE_CHANGELOG_FRAGMENT.fullmatch(path):
             added_fragments += 1
             continue
-        doc = (path in DOCUMENTS or path == b"changelog.d/README.txt"
-               or path.startswith(b"changelog.d/") and path.endswith(DOC_SUFFIXES))
-        if doc and (regular or DOCUMENT_ADD.fullmatch(change)):
+        documentation = MARKDOWN.fullmatch(path) or DOC_IMAGE.fullmatch(path) or path == b"changelog.d/README.txt"
+        if documentation and any(status.fullmatch(change) for status in DOCUMENT_STATUSES):
+            if INPUT_DOCUMENT.fullmatch(path):
+                return "all", f"documentation is read as input: {path!r}"
             has_documentation = True
             continue
         if regular and PANE_REPLAY_FIXTURE.fullmatch(path):
@@ -141,18 +157,26 @@ def classify(raw_diff: bytes) -> tuple[str, str]:
         return "all", "changes span more than one test scope"
     if focused:
         scope, = focused
-        if scope == "pane" and (has_documentation or added_fragments > 1):
+        if has_documentation:
+            return "all", "documentation and code changes need full coverage"
+        if scope == "pane" and added_fragments > 1:
             return "all", "pane replay allows at most one newly added release fragment"
         return scope, f"mapped {scope} inputs and reverse dependencies"
     return "docs", "documentation only"
 
 
 def pull_request_scope(base: str, head: str) -> tuple[str, str]:
-    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)):
+    if not all(COMMIT_ID.fullmatch(sha) for sha in (base, head)):
         return "all", "missing or invalid PR commit IDs"
     try:
+        merge_bases = subprocess.check_output(
+            ["git", "merge-base", "--all", base, head], encoding="ascii", errors="replace",
+        ).splitlines()
+        if len(merge_bases) != 1 or not COMMIT_ID.fullmatch(merge_bases[0]):
+            return "all", "Git did not find a unique PR merge base"
         diff = subprocess.run(
-            ["git", "diff", "--raw", "--no-renames", "--no-ext-diff", "-z", f"{base}...{head}", "--"],
+            ["git", "diff", "--raw", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+             "-z", merge_bases[0], head, "--"],
             check=True, stdout=subprocess.PIPE,
         )
     except (OSError, subprocess.CalledProcessError):
@@ -160,9 +184,21 @@ def pull_request_scope(base: str, head: str) -> tuple[str, str]:
     return classify(diff.stdout)
 
 
+def verified_docs_merge(base: str, head: str, checkout: str) -> bool:
+    """Require the checked PR merge to change only documentation relative to its base."""
+    if not all(COMMIT_ID.fullmatch(sha) for sha in (base, head, checkout)):
+        return False
+    try:
+        parents = subprocess.check_output(["git", "rev-list", "--parents", "-n", "1", "HEAD"]).split()
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return (parents == [sha.encode("ascii") for sha in (checkout, base, head)]
+            and pull_request_scope(base, checkout)[0] == "docs")
+
+
 def verified_pane_merge(base: str, head: str, checkout: str) -> bool:
     """Permit pane-only selection only for the exact, up-to-date merge tree."""
-    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head, checkout)):
+    if not all(COMMIT_ID.fullmatch(sha) for sha in (base, head, checkout)):
         return False
 
     def git(*args: str) -> bytes:
@@ -205,6 +241,8 @@ def planned_scope(base: str, head: str, root: Path = Path(".")) -> tuple[str, st
 
 
 def main(args: list[str]) -> int:
+    if len(args) == 4 and args[0] == "--verify-docs-merge":
+        return 0 if verified_docs_merge(*args[1:]) else 1
     if len(args) == 4 and args[0] == "--verify-pane-merge":
         return 0 if verified_pane_merge(*args[1:]) else 1
     if args == ["--pane-replay-tests"]:

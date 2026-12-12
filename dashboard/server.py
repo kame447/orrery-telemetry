@@ -893,13 +893,13 @@ _TMUX_CLIENT_SESSION_WITNESS = "#{session_id}/#{pid}"
 
 
 @contextlib.contextmanager
-def _display_observation_scope():
-    previous = getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False)
-    _DISPLAY_OBSERVATION_CONTEXT.active = True
+def _display_observation_scope(*, tmux_reader=None):
+    previous = getattr(_DISPLAY_OBSERVATION_CONTEXT, "tmux_reader", None)
+    _DISPLAY_OBSERVATION_CONTEXT.tmux_reader = tmux_reader or _cached_display_tmux_state
     try:
         yield
     finally:
-        _DISPLAY_OBSERVATION_CONTEXT.active = previous
+        _DISPLAY_OBSERVATION_CONTEXT.tmux_reader = previous
 
 
 @contextlib.contextmanager
@@ -968,8 +968,11 @@ def _observe_display_tmux() -> tuple[dict, bool]:
 
 
 def _display_tmux_state() -> dict:
-    if not getattr(_DISPLAY_OBSERVATION_CONTEXT, "active", False):
-        return tmux_state()
+    reader = getattr(_DISPLAY_OBSERVATION_CONTEXT, "tmux_reader", None)
+    return (reader or tmux_state)()
+
+
+def _cached_display_tmux_state() -> dict:
     return _DISPLAY_SESSION_OBSERVATION.read(
         _observe_display_tmux, identity=_display_tmux_identity, fallback=tmux_state,
         allow_reuse=not _fresh_roster_observation(),
@@ -4096,14 +4099,28 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     """Roster rows for the DECK. Live tmux sessions always appear; agents known
     only to ORRERY Mail (gone / retired) appear when their last activity falls
     within `history_days` (None = every agent ever registered)."""
-    started = phase_start = time.perf_counter()
+    started = phase_start = card_phase_start = time.perf_counter()
     timings = defaultdict(float)
+    card_timings = defaultdict(float)
+    pending_card_timings = {}
 
-    def record_timing(label):
-        nonlocal phase_start
+    def record_timing(label, *, card_phase=None):
+        nonlocal phase_start, card_phase_start
         now = time.perf_counter()
         timings[label] += now - phase_start
-        phase_start = now
+        if card_phase is not None:
+            for name, duration in pending_card_timings.items():
+                card_timings[name] += duration
+            card_timings[card_phase] += now - card_phase_start
+        pending_card_timings.clear()
+        phase_start = card_phase_start = now
+
+    def record_card_timing(label):
+        # Commit these intervals only when the original phase closes as cards.
+        nonlocal card_phase_start
+        now = time.perf_counter()
+        pending_card_timings[label] = now - card_phase_start
+        card_phase_start = now
 
     sessions = _display_tmux_state()
     record_timing("tmux")
@@ -4526,7 +4543,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         if program in {"claude", "claude-code"} and claude_history_index is None:
             claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR, roster=True)
         if not deferred:
-            record_timing("cards")
+            record_timing("cards", card_phase="metadata")
         live_tmux = row["running"] and row["surface"] == "tmux"
         binding = pane_bindings.get(name)
         registration = None
@@ -4591,6 +4608,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         else:
             row.update(read_card())
         row.update(_stalled_turn_fields(row, observed_now))
+        if not deferred:
+            record_card_timing("fields")
         row.setdefault("permission_resume_supported", False)
         row.setdefault("permission_resume_reason", _PERMISSION_UNSUPPORTED)
         # A deferred answer may overlap a state change. Do not publish its
@@ -4660,6 +4679,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "ready", "verification_required", "not_required"}:
             row.update(permission_resume_supported=False,
                        permission_resume_reason=_resume_unavailable(row["resume_capability"])["error"])
+        if not deferred:
+            record_card_timing("resume")
         browser_kind = "claude-code" if row.get("harness_kind") == "claude" else row.get("harness_kind")
         browser_catalog_loaded |= bool(row["permission_resume_supported"])
         browser_options, browser_unavailable, browser_version = browser_controls(browser_kind, browser_catalog_loaded)
@@ -4685,6 +4706,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 reasons = dict.fromkeys(control["change_reason"] for control in controls.values() if control["change_reason"])
                 row.update(permission_resume_supported=False,
                            permission_resume_reason=" · ".join(reasons) or _PERMISSION_UNSUPPORTED)
+        if not deferred:
+            record_card_timing("permissions")
         return row
 
     def observe(row):
@@ -4715,7 +4738,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         else:
             enrich(row)
         observe(row)
-        record_timing("cards")
+        record_timing("cards", card_phase="activity")
     _prune_observed({row["name"] for row in rows})
     if rotation_evidence is not None:
         # Only a non-retired child can disqualify a rotation candidate, and
@@ -4747,9 +4770,11 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     elapsed = phase_start - started
     if elapsed > 2 or logging.getLogger().isEnabledFor(logging.DEBUG):
         top = sorted(timings.items(), key=lambda item: item[1], reverse=True)[:4]
+        phases = [f"{name}_ms={duration * 1000:.0f}" for name, duration in top]
+        phases.extend(f"cards_{name}_ms={duration * 1000:.0f}" for name, duration in card_timings.items())
         log = logging.warning if elapsed > 2 else logging.debug
         log(("Slow " if elapsed > 2 else "") + "/api/agents refresh total_ms=%.0f %s", elapsed * 1000,
-            " ".join(f"{name}_ms={duration * 1000:.0f}" for name, duration in top))
+            " ".join(phases))
     # Deferred enrichment starts with its own current inventory and scores.
     clear_claude_poll_caches()
     if deferred_ids:
@@ -11218,7 +11243,15 @@ def _stall_parent(name: str, generation: str) -> str | None:
 @_with_registration_batch
 def _provider_stall_samples(human_samples=None):
     samples = []
-    sessions = tmux_state()
+    # Each monitor tick needs a fresh inventory, including when a session name
+    # is reused. Older installations can still use the ordinary tmux reads.
+    if _display_tmux_identity() is None:
+        sessions = tmux_state()
+    else:
+        sessions, complete = _observe_display_tmux()
+        if not complete:
+            # A session with no matching pane witness cannot supply evidence.
+            sessions = {name: row for name, row in sessions.items() if row["pane_pid"]}
     try:
         agents, _ = agentmail_state(instruction_names=())
     except TypeError:
@@ -11326,13 +11359,28 @@ def _stalled_turn_send(row: dict) -> str:
     return _child_observation_mail(row, *turn_stalls.message(row), stalled=True)
 
 
+def _stalled_turn_tmux_state() -> dict:
+    if _display_tmux_identity() is None:
+        return tmux_state()
+    sessions, complete = _observe_display_tmux()
+    if not complete:
+        # A missing active-pane witness cannot support a turn observation.
+        return {name: row for name, row in sessions.items() if row["pane_pid"]}
+    return sessions
+
+
 def _stalled_turn_samples(rows=None) -> list[dict]:
     """Rows #680 already marked stalled, with their current owner material."""
-    sessions = tmux_state()
+    sessions = _stalled_turn_tmux_state()
     if rows is None and not sessions:
         return []
+    roster_rows = rows
+    if roster_rows is None:
+        # Keep the second observation fresh without changing pane capture policy.
+        with _display_observation_scope(tmux_reader=_stalled_turn_tmux_state):
+            roster_rows = build_agents(defer_history=True)
     samples = []
-    for row in build_agents(defer_history=True) if rows is None else rows:
+    for row in roster_rows:
         if row.get("act_state") != "stalled" or row.get("stall_at") is None:
             continue
         name, session = row.get("name"), sessions.get(row.get("name"))
@@ -11953,11 +12001,11 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     codex_warning_suffix = claude_warning_suffix = False
     for index in range(len(lines) - 1, max(-1, len(lines) - CODEX_PROMPT_ROWS - 1), -1):
         # Draft lines are indented, even when they quote a terminal prompt.
-        prompt = re.fullmatch(r"[❯›](?:\s+(.*))?", lines[index])
+        prompt = re.fullmatch(r"[❯›»](?:\s+(.*))?", lines[index])
         if index in fenced_rows or prompt is None or _NUMBERED_OPTION_RE.match(prompt[1] or ""):
             continue
         suffix = lines[index + 1:]
-        is_codex = lines[index].startswith("›")
+        is_codex = lines[index].startswith(("›", "»"))
         if is_codex:
             verified_codex = codex_composer_footer(codex_footer_rows(suffix), prompt[1])
             if verified_codex is None:
@@ -11993,7 +12041,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             claude_warning_suffix = bool(warning)
             break
     extended_codex_footer = verified_codex is not None and verified_codex.extended
-    codex_composer = (composer is not None and lines[composer].startswith("›")
+    codex_composer = (composer is not None and lines[composer].startswith(("›", "»"))
                       and (verified_codex is not None or any(
                           _CTX_CODEX_LEFT_RE.search(row) or _CTX_CODEX_USED_RE.search(row)
                           for row in lines[composer + 1:])))
