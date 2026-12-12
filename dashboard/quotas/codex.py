@@ -10,6 +10,8 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
+from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
 
@@ -27,16 +29,33 @@ class CodexQuotaProvider:
         *,
         timeout: float = 8.0,
         reader: Callable[..., dict[str, Any]] | None = None,
+        account_id: str | None = None,
+        codex_home: Path | None = None,
     ) -> None:
         configured = command or os.environ.get("AGENTSTACK_CODEX_BIN", "").strip()
         self.command = configured or shutil.which("codex") or "codex"
         self.timeout = timeout
         self._reader = reader or _read_app_server_rate_limits
+        if (account_id is None) != (codex_home is None):
+            raise ValueError("account_id and codex_home must be provided together")
+        if account_id is not None:
+            if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", account_id):
+                raise ValueError("invalid Codex account id")
+            self.provider_name = f"codex:{account_id}"
+            # Never retain a previous named-account snapshot after an auth error.
+            self.manages_fallback = True
+        self.codex_home = Path(codex_home).resolve(strict=True) if codex_home is not None else None
+        if self.codex_home is not None and not self.codex_home.is_dir():
+            raise ValueError("Codex account home must be a directory")
 
     def read(self) -> QuotaSnapshot:
         observed_at = int(time.time())
-        payload = self._reader(self.command, timeout=self.timeout)
-        return parse_codex_rate_limits(payload, observed_at=observed_at)
+        options = {"timeout": self.timeout}
+        if self.codex_home is not None:
+            options["codex_home"] = self.codex_home
+        payload = self._reader(self.command, **options)
+        snapshot = parse_codex_rate_limits(payload, observed_at=observed_at)
+        return replace(snapshot, provider=self.provider_name)
 
 
 def parse_codex_rate_limits(
@@ -129,9 +148,18 @@ def _shortest_valid_window_duration(record: Mapping[str, Any]) -> int:
     return min(durations, default=2**63 - 1)
 
 
-def _read_app_server_rate_limits(command: str, *, timeout: float) -> dict[str, Any]:
+def _read_app_server_rate_limits(command: str, *, timeout: float,
+                                 codex_home: Path | None = None) -> dict[str, Any]:
+    env = None
+    if codex_home is not None:
+        # Explicit profiles must not accidentally inherit an API-key login.
+        env = dict(os.environ)
+        for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+            env.pop(key, None)
+        env["CODEX_HOME"] = str(codex_home)
     process = subprocess.Popen(
         [command, "app-server"],
+        env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,

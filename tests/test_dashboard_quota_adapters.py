@@ -523,3 +523,55 @@ def test_antigravity_version_gate_rejects_unproven_safe_support(code, stdout, st
     assert calls[0][0][-1] == "--version"
     assert calls[0][1]["stdin"] == subprocess.DEVNULL
     assert calls[0][1]["encoding"] == "utf-8"
+
+
+def test_codex_named_accounts_keep_quota_cache_keys_separate(tmp_path):
+    from dashboard.quotas.service import QuotaService
+
+    personal, lab = tmp_path / 'personal', tmp_path / 'lab'
+    personal.mkdir()
+    lab.mkdir()
+    calls = []
+
+    def reader(command, *, timeout, codex_home):
+        calls.append(codex_home)
+        return {'rateLimits': {'primary': {'usedPercent': 20 if codex_home == personal else 80,
+                                          'windowDurationMins': 300}}}
+
+    service = QuotaService([
+        CodexQuotaProvider(account_id='personal', codex_home=personal, reader=reader),
+        CodexQuotaProvider(account_id='lab', codex_home=lab, reader=reader),
+    ])
+    entries = {item['provider']: item for item in service.read_all()['providers']}
+    assert entries['codex:personal']['buckets'][0]['remaining_percent'] == 80
+    assert entries['codex:lab']['buckets'][0]['remaining_percent'] == 20
+    service.read_all()
+    assert sorted(calls) == sorted([personal, lab])
+
+
+def test_codex_named_account_probe_uses_private_subprocess_environment(monkeypatch, tmp_path):
+    import os
+    home = tmp_path / 'lab'
+    home.mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'default'))
+    monkeypatch.setenv('OPENAI_API_KEY', 'synthetic-not-a-real-key')
+    seen = {}
+
+    def fail(*args, **kwargs):
+        seen.update(kwargs['env'])
+        raise OSError('fixture')
+
+    monkeypatch.setattr(codex_quota.subprocess, 'Popen', fail)
+    with pytest.raises(OSError):
+        codex_quota._read_app_server_rate_limits('codex-fixture', timeout=1, codex_home=home)
+    assert seen['CODEX_HOME'] == str(home)
+    assert 'OPENAI_API_KEY' not in seen
+    assert os.environ['CODEX_HOME'] == str(tmp_path / 'default')
+    assert os.environ['OPENAI_API_KEY'] == 'synthetic-not-a-real-key'
+
+
+def test_codex_named_account_requires_explicit_valid_id_and_home(tmp_path):
+    for kwargs in ({'account_id': 'lab'}, {'codex_home': tmp_path},
+                   {'account_id': '../lab', 'codex_home': tmp_path}):
+        with pytest.raises(ValueError):
+            CodexQuotaProvider(**kwargs)
