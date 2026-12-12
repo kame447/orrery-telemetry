@@ -117,7 +117,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":84}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":85}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -127,7 +127,7 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 - `scope_mode` (since API 62) reports the Mail scope of the standard Dashboard. **`instance`** (new, default for fresh installs) identifies a single Mail roster with `mail_instance_id`; **`project`** (legacy, preserved on existing installs) uses per-project namespaces. Clients can treat a missing `scope_mode` field on older responses as `project` (legacy). Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
-The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–83, and fresh generations 34–50, 52, 53 and 55–83. It checks the generation before reading the selected scope.
+The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–85, and fresh generations 34–50, 52, 53 and 55–85. It checks the generation before reading the selected scope.
 
 | Adapter and Dashboard | Result |
 |---|---|
@@ -1195,7 +1195,11 @@ API 25: legacy managed `attempt_id` spawn/status requests are retired and return
 
 Since API 83, `GET /api/travel-mode` reports the local Travel Mode state in legacy and fresh. `POST /api/travel-mode` accepts `{"mode":"idle","minutes":60}` to start or `{"mode":"off"}` to stop immediately. Both methods require a direct loopback connection and an `Origin` that matches the listener. The duration is a whole number from 1 to 120 minutes. Repeating a start cannot extend an existing lease. A safety refusal returns HTTP 409 with the current state.
 
-The response includes `mode` (`off`, `idle`, or `unknown`), `available`, `assertion_active`, `reason`, `remaining_seconds`, `power_source`, and `battery_percent`. Only `assertion_active: true` is evidence that the macOS idle sleep assertion is active. `null` means unverified. Telemetry releases the assertion at 20% battery or below, at serious or critical thermal pressure, on failed observation, when the last observed registered agent exits, or at the deadline. A legacy Codex App display snapshot alone cannot establish liveness. macOS enforces a watchdog of at most 16 seconds between successful checks. Renewal stays within the original deadline. A restarted dashboard starts off. `closed_display_supported` is always `false`.
+The response includes `mode` (`off`, `idle`, or `unknown`), `available`, `assertion_active`, `reason`, `remaining_seconds`, `power_source`, and `battery_percent`. Only `assertion_active: true` is evidence that the macOS idle sleep assertion is active. `null` means unverified. Telemetry releases the assertion at 20% battery or below, at serious or critical thermal pressure, on failed observation, when the last observed registered agent exits, or at the deadline. A legacy Codex App display snapshot alone cannot establish liveness. macOS enforces a watchdog of at most 16 seconds between successful checks. Renewal stays within the original deadline. A restarted dashboard starts off. `closed_display_supported` is normally `false`.
+
+API 85 enables the native connection only when the signed helper has been separately installed and Telemetry starts with `ORRERY_CLOSED_DISPLAY_HELPER=1`. The client and its parent directories must be root-owned, XPC peers must satisfy signing requirements, and broker recovery must finish before `closed_display_supported` becomes `true`. `POST {"mode":"closed","minutes":60}` requests LocalAuthentication consent from the current console user. While waiting, the response is `mode: unknown` with `reason: awaiting_closed_consent`; only an acquired lease reports `mode: closed`. Power and live-agent evidence is rechecked after consent and before committing acquisition. A preceding stop prevents acquisition. The normal Cockpit exposes simulation controls only; it does not automatically show native controls.
+
+The helper independently verifies the UID, lease ID, original hard deadline and 16-second heartbeat deadline. It refuses an existing user sleep override, persists the observed baseline 0 before changing it, and restores before reporting ready after broker restart. Unconfirmed restoration stays `unknown` rather than reporting `off`. The normal installer does not install this helper. Signed distribution, native XPC, closed-display hardware operation and power-setting changes remain unverified. [Helper design and acceptance requirements (Japanese)](travel-mode-closed-preview.md)
 
 | Route | Purpose |
 | --- | --- |

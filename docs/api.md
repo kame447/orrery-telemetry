@@ -118,7 +118,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":84}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":85}
 ```
 
 version の解決順は [インストール](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md#version)を参照してください。
@@ -128,7 +128,7 @@ version の解決順は [インストール](https://github.com/gyroid-eth/orrer
 
 - `scope_mode` は API 62 から通常 Dashboard が返す Mail のスコープです。**`instance`（新しい方式・新規 install の既定）** は `mail_instance_id` で識別する単一の Mail 台帳、**`project`（古い方式・既存環境で維持）** は従来の project 単位の台帳です。`scope_mode` が無い旧応答は `project`（古い方式）として扱えます。範囲の判定には `scope_mode` を使います。instance 設定と Mail DB が一致しない場合は `503 mail_instance_scope_unavailable` を返します。
 
-ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–83 と、fresh の API 34–50、52、53、55–83 に対応します。API 世代を検証してから次の範囲で読みます。
+ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–85 と、fresh の API 34–50、52、53、55–85 に対応します。API 世代を検証してから次の範囲で読みます。
 
 | アダプターと Dashboard | 結果 |
 |---|---|
@@ -1217,7 +1217,11 @@ API 25: 旧 managed の `attempt_id` による起動・状態照会は廃止し�
 
 API 83 から、Travel Mode は legacy と fresh で利用できます。loopback 接続と待ち受け先に一致する `Origin` が GET と POST の両方に必要です。対応する macOS で最大120分、1分単位で設定します。抑止中に開始を繰り返しても期限は延びません。`assertion_active` が `true` のときだけ有効と表示し、確認できなければ `null` を返します。状態は `mode`（`off`、`idle`、`unknown`）、`available`、`reason`、`remaining_seconds`、`power_source`、`battery_percent` で返します。安全条件で操作が拒否された場合は 409 と状態を返します。
 
-macOS のアイドルスリープ抑止だけを使います。バッテリー残量20%以下、熱状態が serious または critical、観測の失敗、最後の確認済み登録agentの終了、または期限切れで停止します。登録済みの tmux プロセスを観測し、legacy の Codex App の表示用 snapshot 単独では継続しません。OS に最長16秒のタイムアウトを設定し、観測が続く間だけ元の終了時刻を超えない範囲で更新します。dashboard の再起動後は OFF です。`closed_display_supported` は常に `false` です。
+macOS のアイドルスリープ抑止だけを使います。バッテリー残量20%以下、熱状態が serious または critical、観測の失敗、最後の確認済み登録agentの終了、または期限切れで停止します。登録済みの tmux プロセスを観測し、legacy の Codex App の表示用 snapshot 単独では継続しません。OS に最長16秒のタイムアウトを設定し、観測が続く間だけ元の終了時刻を超えない範囲で更新します。dashboard の再起動後は OFF です。`closed_display_supported` は通常 `false` です。
+
+API 85 は、署名付き helper を別途導入し、Telemetry の起動時に `ORRERY_CLOSED_DISPLAY_HELPER=1` を明示した場合だけ閉蓋接続を有効にします。client と配置先の root 所有、XPC の相手の署名、broker の復元完了を確認できると `closed_display_supported: true` になります。`POST` の `{"mode":"closed","minutes":60}` は、現在のコンソール利用者へ LocalAuthentication の承認を求めます。待機中は `mode: unknown`・`reason: awaiting_closed_consent`、取得後だけ `mode: closed` を返します。承認後に電源と稼働中エージェントを再観測してから取得を確定します。停止が確定に先行すれば取得しません。通常 Cockpit は simulator の操作だけを公開し、実機用ボタンを自動で表示しません。
+
+helper は UID とリース ID、元の固定期限、16秒の心拍期限を独立に確認します。利用者の既存抑止がある場合は開始を拒否し、確認した元の値 0 の復元記録を先に永続化します。broker の再起動時も復元を完了するまで ready になりません。復元を確認できない場合は `off` を返さず `unknown` を維持します。通常の installer は helper を導入しません。署名済み配布、実機 XPC、閉蓋中の動作と電源設定変更は未検証です。[helper の構成と受入条件](travel-mode-closed-preview.md)
 
 画面での操作は [スマホ用画面](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md) と [WSL の診断](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-troubleshooting.md) を参照してください。
 
