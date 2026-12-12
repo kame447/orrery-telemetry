@@ -402,7 +402,9 @@ build_marketplace() {
 inspect_refresh_registry() {
   local plugin_id="agentstack-codex-app@$MARKETPLACE_NAME"
   local registry_json registry_state
-  if ! registry_json="$("$CODEX_BIN" plugin list --json)"; then
+  # A global list also waits for unrelated remote marketplaces.
+  # Refresh needs only the registry for the selected local marketplace.
+  if ! registry_json="$("$CODEX_BIN" plugin list --marketplace "$MARKETPLACE_NAME" --json)"; then
     die "could not read the Codex plugin registry"
   fi
   if ! registry_state="$(AGENTSTACK_REFRESH_REGISTRY_JSON="$registry_json" \
