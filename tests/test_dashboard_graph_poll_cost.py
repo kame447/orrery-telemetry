@@ -505,10 +505,13 @@ def test_network_shows_graph_error_instead_of_a_successful_empty_count():
     html = pathlib.Path(server.__file__).with_name("index.html").read_text()
     body = html[html.index("async function netTick(){"):]
     body = body[:body.index("\n}\n") + 2]
+    scope_start = html.index("let legacyMailScope=null;")
+    scope = html[scope_start:html.index("\nfunction svgEl(", scope_start)]
     harness = r"""
 const info={innerHTML:'',textContent:'',style:{},hidden:false};
 const document={getElementById:()=>info};
 const window={};
+const legacyMailReader=null;
 const gmap=new Map(),gEls={node:new Map()};
 let gWin='all',gWinLabel='',graphStateAt,gedges=[],gspawn=[],netSignalLost=false;
 let netTicker={settled:false,running:false,start(){},settle(){},stop(){},setStage(){}};
@@ -528,7 +531,7 @@ window.OrreryNetworkCore={collectMachines:()=>[],paintMailCounts:()=>{}};
 let payload={nodes:[],edges:[],spawn:[],degraded:true,error:'Project <missing> not found'};
 const fetch=async()=>({status:200,ok:true,json:async()=>payload});
 """
-    script = harness + body + r"""
+    script = harness + scope + body + r"""
 (async()=>{
  await netTick();
  const failed=info.innerHTML;

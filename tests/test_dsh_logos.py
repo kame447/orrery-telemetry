@@ -184,7 +184,11 @@ process.stdout.write(JSON.stringify(out));
 
 def test_network_projection_keeps_locality_and_raw_model():
     assignment = re.search(r'Object.assign\(g,\{model:n.model,provider:n.provider.*?\}\);', HTML, re.S).group(0)
-    script = 'const g={},n={model:"display",model_raw:"qwen3",provider:"strata",locality:"local"};' + assignment + 'process.stdout.write(JSON.stringify(g));'
+    script = (
+        'const g={},n={model:"display",model_raw:"qwen3",provider:"strata",locality:"local"};'
+        'const choices=undefined;'
+        + assignment + 'process.stdout.write(JSON.stringify(g));'
+    )
     row = _node(script)
     assert row['model_raw'] == 'qwen3' and row['locality'] == 'local'
 
@@ -202,6 +206,7 @@ def test_network_badge_rebuilds_when_only_resolved_local_maker_changes():
             'netPairSet',
             'netSamePairSet',
             'netEdgeOrderStable',
+            'syncLegacyMailScope',
         )
     )
     script = HARNESS + ('let netSignalLost=false,netSuspended=false;\n'
@@ -220,6 +225,7 @@ const netDims=()=>({w:800,h:600}),refreshPanelButtons=()=>{},esc=String;
 const runSim=()=>{},fitView=()=>{},scheduleFit=()=>{},fitAnnotPills=()=>{};
 const spawnMurmur=()=>{},pickMurmur=()=>'',renderCrew=()=>{},syncPeerLegend=()=>{},syncMultiMachineControls=()=>{};
 let lastPeerSnap=null;
+let legacyMailScope=null,legacyMailReader=null;
 const builds=[];
 function recordBuild(name){
  const g=gmap.get(name);

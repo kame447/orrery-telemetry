@@ -2377,12 +2377,14 @@
 <link rel="stylesheet" href="network_graph.css">
 <link rel="stylesheet" href="theme_light.css">
 <link rel="stylesheet" href="mail_markdown.css">
+<link rel="stylesheet" href="/mail_node_reader.css">
 <link rel="stylesheet" href="help_map.css">
 <script src="local_model_makers.js"></script>
 <script src="network_node.js"></script>
 <script src="network_core.js"></script>
 <script src="theme_core.js"></script>
 <script src="theme_controller.js"></script>
+<script src="/mail_node_reader.js"></script>
 <script src="conversation_markdown.js" defer></script>
 <script src="help_map.js" defer></script>
 <link rel="stylesheet" href="tour_cue.css">
@@ -32584,9 +32586,13 @@ function bay(a,i){
   const exitBtn=a.running&&a.terminal!==false
     ?`<button class="exitbtn" onclick="exitAgent(event,'${esc(a.name)}')" title="graceful exit (/exit)">↩ EXIT</button>`
     :'';
+  const mailNode=a.node_kind==='external_mcp'?{
+    name:a.name,node_kind:a.node_kind,mail_instance_id:a.mail_instance_id,mail_agent_id:a.mail_agent_id
+  }:null;
   return `<div class="bay cat-${a.category}${stCls}" style="--i:${i}"
        data-name="${esc(a.name)}"
-       onclick="openPanel('${esc(a.name)}')">
+       ${mailNode?'data-mail-node="'+esc(JSON.stringify(mailNode))+'"':''}
+       onclick="openPanel(this.dataset.name,JSON.parse(this.dataset.mailNode||'null'),this)">
     ${stind}<div class="top">
       <div class="port" title="${sci?esc(sci):''}">${port}</div>
       <div class="idcol">
@@ -32755,9 +32761,11 @@ async function tick(){
       fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
     ]);
     // 503 busy: the server is still computing; keep this view and poll again.
+    if(r.status===401||r.status===403||r.status===409)await clearDeniedMailReader(r);
     if(r.status===503||!r.ok)return;
     const j=await r.json();
     if(seq!==tickSeq)return;   // a newer range was requested while this was in flight
+    syncLegacyMailScope(j);
     j.agents.forEach(a=>{a.registered_task=a.task||'';a.task=a.annot?.task||a.registered_task;});
     lastData=j.agents;hasDeckAgents=true;deckStateAt=Date.now();
     if(peerSnap!==null){
@@ -32782,6 +32790,27 @@ let gWin=INITIAL_ROUTE.networkWindow,
   gEls={node:new Map(),edge:[]}, simRAF=0, simHot=0, drag=null,
     netBooted=false, netRenderKey='', simPaintEls=null;
 let simCool=1;
+let legacyMailScope=null;
+const FRESH_MAIL_READER_REVOCATIONS=new Set([
+  'ACTOR_RETIRED','CREDENTIAL_BURNED','CREDENTIAL_GENERATION_MISMATCH','OWNER_CREDENTIAL_MISMATCH',
+  'INSTANCE_MISMATCH','FRESH_CLIENT_CONTEXT_CHANGED','FRESH_CLIENT_CONTEXT_INVALID',
+  'FRESH_CLIENT_CONFIG_MISMATCH','FRESH_BINDING_CHANGED','FRESH_BINDING_INVALID','FRESH_ENDPOINT_INVALID',
+]);
+async function clearDeniedMailReader(response){
+  if(response.status===409){
+    const failure=await response.json().catch(()=>null);
+    if(!FRESH_MAIL_READER_REVOCATIONS.has(failure?.error_code))return;
+  }
+  legacyMailReader?.clear();
+}
+function syncLegacyMailScope(data){
+  const scope=typeof data.project_key==='string'&&data.project_key
+    ?JSON.stringify(['project',data.project_key]):data.mail_instance_id
+    ?JSON.stringify(['instance',data.mail_instance_id,data.mail_reader_scope??null]):null;
+  if(scope===null)return;
+  if(legacyMailScope!==null&&scope!==legacyMailScope)legacyMailReader?.clear();
+  legacyMailScope=scope;
+}
 
 function svgEl(t,attrs){const e=document.createElementNS(SVGNS,t);
   for(const k in attrs)e.setAttribute(k,attrs[k]);return e;}
@@ -32872,6 +32901,7 @@ async function netTick(){
       fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
     ]);
     if(netSuspended)return;
+    if(r.status===401||r.status===403||r.status===409)await clearDeniedMailReader(r);
     if(r.status===503){
       if(!netSignalLost&&!netTicker.settled)
         netTicker.setStage('retrying after 503 busy…');
@@ -32881,6 +32911,7 @@ async function netTick(){
     const j=await r.json();
     if(seq<(netTick.shown||0))return;
     netTick.shown=seq;
+    syncLegacyMailScope(j);
     const {w,h}=netDims();
     const previousNodeCount=gmap.size;
     const netCore=window.OrreryNetworkCore;
@@ -32891,7 +32922,10 @@ async function netTick(){
       :{active:false,nodes:j.nodes,edges:j.edges,spawn:j.spawn};
     const peerActive=peerMerged.active;
     const seen=new Set();
+    const groups=window.OrreryMailNodeReader?.nodeGroups(peerMerged.nodes);
     for(const n of peerMerged.nodes){
+      const choices=groups?.get(n.name);
+      if(choices&&n!==choices[0])continue;
       seen.add(n.name);
       let g=gmap.get(n.name);
       if(!g){
@@ -32935,6 +32969,10 @@ async function netTick(){
         // 足しただけでは届かない）。
         requested_name:n.requested_name||'',
         surface:n.surface||'',
+        mailNode:choices?{choices}:n.node_kind==='external_mcp'?{
+          name:n.name,displayName:n.displayName,node_kind:n.node_kind,
+          mail_instance_id:n.mail_instance_id,mail_agent_id:n.mail_agent_id
+        }:null,
         mail_status:n.mail_status||'',mail_reason:n.mail_reason||'',mail_message:n.mail_message||'',
         resume_mode:n.resume_mode||'',
         resumeCapability:n.resume_capability||'provenance_missing'});
@@ -33069,17 +33107,31 @@ function netNodeClass(name,g){
     (st==='run'&&g.actState?' act-'+g.actState:'');
 }
 function netRenderNode(name,g){
-  return window.OrreryNetworkNode.render(name,g,{
+  const node=window.OrreryNetworkNode.render(name,g,{
     selected:selectedSet.has(name),
     avatar:n=>avatarKeyOf(n)||String(n||'').split('@')[0]||null
   });
+  node.__orreryMailNode=g.mailNode;
+  if(g.mailNode){
+    node.setAttribute('tabindex','0');
+    node.setAttribute('role','button');
+    node.setAttribute('aria-label',g.mailNode.choices?'Choose a node named '+name:
+      'Open Mail history for '+(g.mailNode.displayName||name));
+  }
+  return node;
 }
 function netNodeEvents(){
   return {
     mouseenter:(ev,name)=>{if(!drag){focusNode(name);tipShow(name,ev);}},
     mousemove:ev=>{if(!drag)tipMove(ev);},
     mouseleave:()=>{if(!drag){clearFocus();tipHide();}},
-    pointerdown:(ev,name)=>onDown(ev,name)
+    pointerdown:(ev,name)=>onDown(ev,name,ev.currentTarget.__orreryMailNode),
+    keydown:(ev,name)=>{
+      const mailNode=ev.currentTarget.__orreryMailNode;
+      if(!mailNode||selectMode||!['Enter',' '].includes(ev.key))return;
+      ev.preventDefault();
+      openPanel(name,mailNode,ev.currentTarget);
+    }
   };
 }
 function netBindNodeEvents(name,grp){
@@ -33120,6 +33172,8 @@ function netNodeShapeKey(g){
     g.machineId||'', g.machineName||'', g.machineSlug||'', g.machineGlyph||'',
     g.machineGlyphId||'', g.machineEmoji||'', g.machineColor||'',
     g.machineTone||'', g.displayName||'', g.isRemote?1:0,
+    g.mailNode?JSON.stringify(g.mailNode.choices?.map(row=>
+      [row.node_kind,row.mail_instance_id,row.mail_agent_id])||g.mailNode):'',
     typeof g.ctxUsed==='number'?'ctx':'noctx'
   ].join('\u0000');
 }
@@ -33716,9 +33770,9 @@ window.addEventListener('resize',()=>{if(gsvg.hasAttribute('viewBox'))applyView(
 // 発火させて gtip を表示する。長押し成立後はタップを「閉じる動作」として
 // 扱い、openPanel への遷移は抑制。閉じるには他の場所をタップ。
 const LONGPRESS_MS=500;
-function onDown(ev,name){
+function onDown(ev,name,mailNode){
   ev.preventDefault();
-  drag={name,x0:ev.clientX,y0:ev.clientY,moved:false,
+  drag={name,mailNode,trigger:ev.currentTarget,x0:ev.clientX,y0:ev.clientY,moved:false,
         pointerType:ev.pointerType,longPressed:false,lpTimer:null,
         selMode:selectMode};
   if(!selectMode && ev.pointerType==='touch'){
@@ -33768,7 +33822,7 @@ function onUp(ev){
     // 長押しで gtip 表示済み。指を離しても閉じない (他をタップで閉じる)。
     return;
   }
-  openPanel(d.name);   // 通常タップ = 詳細パネル
+  openPanel(d.name,d.mailNode,d.trigger);   // 通常タップ = 詳細パネル
 }
 window.addEventListener('pointermove',onMove);
 window.addEventListener('pointerup',onUp);
@@ -35573,7 +35627,7 @@ function _rbToggleTimeTravel(){
 })();
 
 /* ═══════════════════════ AGENT DETAIL PANEL ═══════════════════════ */
-let panelName=null,panelTab='hist';
+let panelName=null,panelTab='hist',legacyMailReader=null;
 const TM=id=>document.getElementById(id);
 
 /* Open the detail panel first, fill it second.  If preparing the contents
@@ -35582,13 +35636,28 @@ const TM=id=>document.getElementById(id);
    Deliberately plain getElementById here, not the TM() helper: TM is declared
    further down with `const`, so if the script died before that point the
    safeguard itself would fail for the very reason it exists. */
-function openPanel(name){
+function openPanel(name,mailNode,trigger){
+  if(mailNode?.choices||mailNode?.node_kind==='external_mcp'){
+    const reader=window.OrreryMailNodeReader;
+    closeTerm();
+    if(!legacyMailReader)legacyMailReader=reader.create({request:async(target,cursor,signal)=>{
+      if(cursor===null){
+        const version=await reader.fetchJSON('/api/version',signal);
+        if(version.capabilities?.mail_node_history!==1)throw Error('Mail history unavailable');
+      }
+      return reader.fetchJSON('/api/mail/node-history?'+reader.query(target,cursor),signal);
+    }});
+    if(mailNode.choices){
+      legacyMailReader.choose(name,mailNode.choices,trigger,row=>openPanel(name,row,trigger));
+    }else legacyMailReader.open(mailNode,{trigger});
+    return;
+  }
   try{
     const T0=document.getElementById('term');
     if(T0){T0.classList.add('on');T0.setAttribute('aria-hidden','false');}
   }catch(_){/* nothing left to fall back to */}
   try{
-    openPanelInner(name);
+    openPanelInner(name,mailNode);
   }catch(err){
     try{reportJsError('openPanel',err,
       {msg:`openPanel(${name}): ${err&&err.message}`});}catch(_){}
@@ -35644,7 +35713,7 @@ function panelAgentState(name){
       display_only:g.display_only,resume_capability:g.resumeCapability,
       resume_mode:g.resume_mode,mail_message:g.mail_message},g};
   }
-  const a=(lastData||[]).find(x=>x.name===name);
+  const a=(lastData||[]).find(x=>x.name===name&&x.node_kind!=='external_mcp');
   return a?{a,g:g||{}}:null;
 }
 // Called after either source updates. An agent neither lists any more gets
@@ -35668,9 +35737,9 @@ function renderPanelGone({keepExit=false}={}){
     openBtn.title='This agent is no longer in the list. Close this panel.';
   }
 }
-function openPanelInner(name){
+function openPanelInner(name,row){
   panelName=name;
-  const a=(lastData||[]).find(x=>x.name===name)||
+  const a=row||(lastData||[]).find(x=>x.name===name&&x.node_kind!=='external_mcp')||
           (typeof gmap!=='undefined'&&gmap.get(name))||{};
   // gmap の補完 (network view では role 等が gmap 側だけにある)
   const g=(typeof gmap!=='undefined'&&gmap.get(name))||{};
