@@ -65,12 +65,13 @@ jobs:
             python3 scripts/ci_test_scope.py --verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA" || scope=all
           fi
           case "$scope" in
+            docs) python3 scripts/ci_test_scope.py --verify-docs-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA" || scope=all ;;
             pane) if [[ "$PANE_ELIGIBLE" != true ]]; then scope=all; fi ;;
-            docs|quota|mail|dashboard|mcp|hooks|provider|installer|os|all) ;;
+            quota|mail|dashboard|mcp|hooks|provider|installer|os|all) ;;
             *) scope=all ;;
           esac
           shadow=false
-          if [[ "$scope" != all && "$scope" != pane ]]; then
+          if [[ "$scope" != all && "$scope" != pane && "$scope" != docs ]]; then
             shadow=true
           fi
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
@@ -87,11 +88,13 @@ jobs:
         if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'
         run: >-
           PYTHONPATH=. python -m pytest --noconftest -q tests/test_ci_test_scope.py
-          tests/test_docs_consistency.py tests/test_changelog_release.py tests/test_no_personal_identifiers.py
+          tests/test_docs_consistency.py tests/test_doc_anchor_links.py
+          tests/test_changelog_release.py tests/test_no_personal_identifiers.py
+          tests/test_install_examples.py tests/test_delegate_harness.py
 
   secret-service-linux:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     # 合成storeだけ。WSL/D-Bus/unlockや実providerの受入ではない。
     runs-on: ubuntu-latest
     name: native credential references (Ubuntu)
@@ -118,7 +121,7 @@ jobs:
 
   pane-frame-replay:
     needs: docs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'docs' }}
     # Real dashboard refusal frames, redacted to geometry, plus the mutation
     # matrix. No harness, node, tmux or provider account is needed.
     runs-on: ubuntu-latest
@@ -147,7 +150,7 @@ jobs:
 
   portable-startup:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     # These regressions cover portable components, not a full Windows install.
     runs-on: windows-latest
     name: portable startup (Windows)
@@ -176,7 +179,7 @@ jobs:
 
   watcher-linux:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     # The Mail watcher is the one component that behaves differently on Linux:
     # fswatch there is inotify, which reports a signal in a brand-new recipient
     # folder late or not at all. Only the watcher's tests run here, with the
@@ -201,7 +204,7 @@ jobs:
   mobile-reader-browser:
     name: mobile reader browser (Ubuntu)
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -211,8 +214,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install pytest pytest-timeout
-      - name: Run the five mobile reader cases
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.3.0"
+      - run: python -m pip install pytest pytest-timeout pillow==13.0.0
+      - name: Run required mobile browser cases
         env:
           PYTHONPATH: .
           TMPDIR: ${{ runner.temp }}
@@ -223,22 +229,17 @@ jobs:
           "$ORRERY_TEST_BROWSER_BIN" --version
           trap 'scripts/test-browser.sh stop' EXIT
           cdp=$(scripts/test-browser.sh start)
-          export ORRERY_CDP_URL="${cdp#ORRERY_TEST_CDP_URL=}"
-          report="$RUNNER_TEMP/mobile-reader.xml"
-          python -m pytest -q --junitxml="$report" \
-            'tests/test_mobile_reader_browser.py::test_bar_has_large_touch_targets_without_info_and_tabs_open_by_touch[phone1]' \
-            'tests/test_mobile_reader_browser.py::test_expanded_terminal_tail_fills_phone_and_retains_all_120_lines[Claude-phone0]' \
-            'tests/test_mobile_reader_browser.py::test_expanded_terminal_tail_fills_phone_and_retains_all_120_lines[Codex-phone0]' \
-            'tests/test_mobile_reader_browser.py::test_pending_send_cannot_change_pane_or_discard_its_receipt[commit-unknown]' \
-            tests/test_mobile_reader_browser.py::test_tool_group_keyboard_keeps_position_open_state_and_nodes_on_poll
-          python - "$report" <<'PY'
-          import sys
-          from xml.etree import ElementTree
-
-          cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
-          if len(cases) != 5 or any(case.find("skipped") is not None for case in cases):
-              raise SystemExit("Expected all five mobile reader cases to run")
-          PY
+          export ORRERY_TEST_CDP_URL="${cdp#ORRERY_TEST_CDP_URL=}"
+          export ORRERY_CDP_URL="$ORRERY_TEST_CDP_URL"
+          python -m scripts.ci_mobile_reader_browser "$RUNNER_TEMP/required-browser.xml"
+      - name: Upload required browser test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: required-browser-junit
+          overwrite: true
+          path: ${{ runner.temp }}/required-browser.xml
+          if-no-files-found: error
 
   portable-full-linux:
     needs: docs
@@ -298,10 +299,28 @@ jobs:
           path: ${{ runner.temp }}/ubuntu-timing-${{ matrix.shard }}.json
           if-no-files-found: error
           overwrite: true
+      - name: Prepare advisory impact evidence (Ubuntu)
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
+        continue-on-error: true
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -m scripts.ci_shadow_report impact-evidence "ubuntu-$SHARD" \
+            "$RUNNER_TEMP/ubuntu-$SHARD.json" "$RUNNER_TEMP/impact-ubuntu-$SHARD.json"
+      - name: Upload advisory impact evidence (Ubuntu)
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: impact-evidence-${{ github.run_attempt }}-ubuntu-${{ matrix.shard }}
+          path: ${{ runner.temp }}/impact-ubuntu-${{ matrix.shard }}.json
+          if-no-files-found: ignore
 
   tests:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' }}
+    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     # 対応 OS は macOS（README「対応環境」）。ubuntu で回すと launchd / launchctl /
     # mailctl の rehearsal が環境不在で落ち、対応外の失敗と本物の回帰が混ざる。
     # 2026-09-03 の公開まで ubuntu で 22 run 連続赤だったのはこれ。
@@ -375,7 +394,7 @@ jobs:
           PYTHON
           uv --version
       - name: Run the selected area tests and dashboard smoke tests
-        if: ${{ needs.docs.outputs.shadow == 'true' && needs.docs.outputs.scope != 'docs' }}
+        if: ${{ needs.docs.outputs.shadow == 'true' }}
         env:
           PYTHONPATH: .:packages/agentstack_mail/src
           TEST_SCOPE: ${{ needs.docs.outputs.scope }}
@@ -425,10 +444,29 @@ jobs:
             --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
             tests/ --ignore=tests/windows "${replay_args[@]}" integrations/ packages/agentstack_mail/tests/
       - name: Compare selected and full pytest reports
-        if: ${{ !cancelled() && needs.docs.outputs.scope != 'docs' && needs.docs.outputs.shadow == 'true' }}
+        if: ${{ !cancelled() && needs.docs.outputs.shadow == 'true' }}
+        continue-on-error: true
         run: |
           set -o pipefail
           python3 scripts/ci_shadow_report.py "$RUNNER_TEMP/ci-selected.xml" "$RUNNER_TEMP/ci-full.xml" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Prepare advisory impact evidence (macOS)
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' && matrix.python-version == '3.12' }}
+        continue-on-error: true
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -m scripts.ci_shadow_report impact-evidence "macos-$SHARD" \
+            "$RUNNER_TEMP/ci-full.xml" "$RUNNER_TEMP/impact-macos-$SHARD.json"
+      - name: Upload advisory impact evidence (macOS)
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' && matrix.python-version == '3.12' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: impact-evidence-${{ github.run_attempt }}-macos-${{ matrix.shard }}
+          path: ${{ runner.temp }}/impact-macos-${{ matrix.shard }}.json
+          if-no-files-found: ignore
       - name: Build and inspect agentstack-mail distribution
         if: ${{ !cancelled() && (matrix.shard == 0 || matrix.shard == 1) && steps.full.outcome == 'success' }}
         run: |
@@ -492,6 +530,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Recheck the merge tree before accepting documentation-only coverage
+        if: env.SCOPE == 'docs'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/ci_test_scope.py --verify-docs-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"
       - name: Recheck the exact merge tree before accepting pane-only coverage
         if: env.SCOPE == 'pane'
         env:
@@ -519,3 +563,55 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m scripts.ci_linux_test_plan verify-sharded "$RUNNER_TEMP/linux-split-evidence" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  impact-shadow:
+    name: test impact shadow (advisory)
+    needs: [docs, tests, portable-full-linux]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PR_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      CI_SCOPE: ${{ needs.docs.outputs.scope }}
+      MACOS_RESULT: ${{ needs.tests.result }}
+      UBUNTU_RESULT: ${{ needs.portable-full-linux.result }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the impact candidate
+        id: impact
+        run: |
+          candidate="$RUNNER_TEMP/impact-candidate.json"
+          if python3 -m scripts.ci_test_impact "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA" > "$candidate"; then
+            echo "impact_candidate=$candidate" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download evidence from this attempt
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: impact-evidence-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/impact-evidence
+          merge-multiple: true
+      - name: Compare the candidate with observed cases
+        if: ${{ !cancelled() }}
+        env:
+          IMPACT_CANDIDATE: ${{ steps.impact.outputs.impact_candidate }}
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/impact-evidence"
+          python3 -m scripts.ci_shadow_report impact-compare \
+            "${IMPACT_CANDIDATE:-$RUNNER_TEMP/absent-impact-candidate.json}" \
+            "$RUNNER_TEMP/impact-evidence" "$RUNNER_TEMP/impact-comparison.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload the advisory impact report
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: impact-comparison-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/impact-comparison.json
+          if-no-files-found: ignore

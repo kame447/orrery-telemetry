@@ -33,10 +33,10 @@ dozens of test processes, which can make the machine and the services on it,
 such as Mail, stop responding. Run only the test files related to your change,
 with `-n 2` at most, and leave the full suite to the pull request's CI.
 
-With `ORRERY_CI_SHADOW=off`, pull requests limited to release-note fragments
-run the documentation, anchor, release-note and publication checks on Ubuntu.
-The default shadow mode runs those checks and the full workflow on all
-platforms.
+Pull requests that only add, change or delete ordinary Markdown, documentation
+images under `docs/`, or release notes run the documentation, anchor, example,
+release-note and publication checks on Ubuntu. CI verifies that the actual PR
+merge changes only those files relative to its base.
 The exact paths and test suites in
 `scripts/ci_test_scope.py` cover reviewed changes in one area at a time.
 Each area includes macOS startup and publication smoke tests and the Windows
@@ -54,13 +54,14 @@ checks.
 | Installer | Claude settings and MCP config mergers | Install, uninstall, runtime defaults and permissions |
 | OS contracts | Windows process and spawn catalog helpers | Portable startup on Windows, dashboard and mobile spawn |
 
-The full workflow covers mixed areas, additions other than documentation,
-renames or deletions, changed file types, runtime instructions, shared code,
-and unavailable or ambiguous diffs or test paths. README files, contributor
-instructions and `docs/` run the full workflow because they contain commands
-and contracts. The WSL anchor and configuration helpers, the Codex App MCP
-server and its launcher also use the full workflow because they support
-multiple components.
+The full workflow covers mixed areas, ordinary documentation mixed with code,
+runtime instructions, packaged metadata, Markdown test fixtures and the
+runtime contracts listed in `scripts/ci_test_scope.py`. It also covers shared
+code, changes of file type and unavailable or ambiguous diffs or test paths.
+A newly added numbered release fragment can accompany an existing scoped
+change. The WSL anchor and configuration helpers, the Codex App MCP server and
+its launcher also use the full workflow because they support multiple
+components.
 The `selected tests passed` check verifies each planned job, including each
 macOS Python version individually.
 PRs and pushes to `master` use Python 3.12 on macOS when that job runs.
@@ -80,9 +81,10 @@ The full Python 3.12 plan partitions only the reviewed exact test cases in
 `scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
 (except the separately reviewed pane replay lane). Full macOS Python 3.12
 runs are divided into four deterministic, disjoint file shards using measured
-macOS file phase durations as scheduling hints. Each file uses the maximum
-observed phase total across the two recorded successful runs; unknown files
-use the fixed median weight. Timing estimates do not guarantee wall-clock
+macOS file phase durations as scheduling hints. The refresh uses the maximum
+phase total for files measured in at least two recorded successful runs. It
+keeps the previous weight for other files when available and uses the fixed
+default for new files. Timing estimates do not guarantee wall-clock
 performance because runner worker counts and contention vary. The reviewed
 Ubuntu cases are divided into two intact-file shards using measured phase
 timings as scheduling hints; new files receive a deterministic per-case
@@ -103,11 +105,12 @@ The four pane replay test files run on Ubuntu. Same-repository PRs in
 `kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129`,
 or targeting master after `ORRERY_CI_PANE_SELECTED=on` is set, run
 pane replay and the Ubuntu publication and release checks when the PR only
-modifies existing `case.json` or `frame.ansi` pane replay fixtures. It may
-also add one numbered release fragment. Changes to Python test code, runtime
-code, or any other file keep the full workflow. To restore full PR coverage
-for pane changes, set the workflow's `PANE_ELIGIBLE` environment value to
-`"false"` in `tests.yml`.
+modifies existing `case.json` or `frame.ansi` pane replay fixtures. This CI
+scope also recognizes one accompanying numbered release fragment. Follow the
+[fork changelog policy](#fork-changelog-policy) when preparing the PR. Changes
+to Python test code, runtime code, or any other file keep the full workflow.
+To restore full PR coverage for pane changes, set the workflow's
+`PANE_ELIGIBLE` environment value to `"false"` in `tests.yml`.
 
 For a scoped code change outside pane replay, the macOS runner still runs
 both selected and full pytest and records their timings and the number of
@@ -128,6 +131,16 @@ Caveats learned by measurement:
 - A test that starts a daemon must stop it in `finally`, on every path. A
   run that is interrupted or times out otherwise leaves the daemon behind;
   `ps -eo pid,command | grep pytest-of-` after a run should print nothing.
+
+### Before updating a fork PR
+
+- If Linux CI has a known failure, use the previous job log to identify the
+  failed test case. Run that case locally on the revision you plan to push
+  only for your own trusted changes in the fork. Use an isolated Linux
+  environment for Linux-specific cases. For external PRs or when an equivalent
+  local environment is unavailable, use the usual isolated CI.
+- Finish any follow-up edits already planned for the PR, then push them
+  together once. The published revision goes through the usual required checks.
 
 ## Browser tests (CDP)
 
@@ -218,21 +231,36 @@ Extend that test when you add such a fact instead of relying on review.
 
 When a change adds an endpoint or field that other programs (ORRERY cockpit
 and others) rely on, or changes what one means, raise the `api` generation in
-`GET /api/version` (`dashboard/server.py`) by one and say so in the
-CHANGELOG fragment. Do not raise it for anything else; see `docs/api.md`.
+`GET /api/version` (`dashboard/server.py`) by one. Record that change in the
+release fragment when submitting the upstream PR. Do not raise the generation
+for anything else. See `docs/api.md`.
 
 The docs must not contradict the implementation. If no docs change is needed,
 that should be an explicit review decision, not an accidental omission.
 
 ## Changelog fragments and releases
 
-Each PR adds one `changelog.d/NNNNNN-description.md`: its PR number padded
-with zeros to six digits, followed by a lowercase ASCII slug (letters, digits,
-hyphens). Examples: `changelog.d/000251-changelog-fragments.md` and
-`changelog.d/000260-branch-name.md`. After opening the PR, set its actual number
-before merge. Release notes use descending PR-number order (larger numbers
-first); this is PR order, not merge-time order. Migrated notes use their
-original PR numbers too. Multiple change headings from one PR share its file.
+### Fork changelog policy
+
+Omit `changelog.d` fragments from fork-only PRs in `kame447/orrery-telemetry`.
+The fork and upstream assign PR numbers independently. The same number can
+refer to different changes, so numbering fork fragments can create collisions
+when upstream changes are synced.
+
+Add a fragment only when submitting the change to `gyroid-eth/orrery-telemetry`.
+Use the upstream PR number in its filename once that PR is open, before merge.
+For PRs that synchronize the fork with upstream, preserve the incoming upstream
+fragments and release entries with their original numbering. Omit a separate
+fragment for the synchronization itself.
+
+### Upstream fragment format
+
+Each upstream PR adds one `changelog.d/NNNNNN-description.md`. Pad the upstream
+PR number with zeros to six digits and follow it with a lowercase ASCII slug
+(letters, digits, hyphens). See `changelog.d/000251-changelog-fragments.md` and
+`changelog.d/000260-branch-name.md`. Release notes list PR numbers in descending
+order. Migrated notes use their original PR numbers. Multiple change headings
+from one PR share its file.
 Start with `### A user-facing change`, followed by the same prose or bullets
 used in a released CHANGELOG section. Use Japanese, describe the resulting
 behavior, and record any API generation change here. Use `../docs/...` for

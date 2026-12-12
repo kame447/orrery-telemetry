@@ -576,6 +576,8 @@ def _service_cli(argv: list[str], state_dir) -> int:
     from . import pairing, service
     from .config import ConfigError
 
+    reader_directory = Path(os.environ.get("AGENTSTACK_RUNTIME_DIR") or
+                            Path(os.environ.get("AGENTSTACK_HOME") or Path.home() / ".agentstack") / "runtime") / "external-mcp"
     action, rest = argv[0], argv[1:]
     if action == "install":
         opts = {
@@ -624,7 +626,8 @@ def _service_cli(argv: list[str], state_dir) -> int:
                                    message_helper_root=helper_root, message_helper_digest=helper_digest,
                                    message_approval=opts["--message-approval"], message_max_per_hour=message_rate,
                                    spawn_dirs=spawn_dirs, spawn_approval=opts["--spawn-approval"],
-                                   auto_register_spawned=auto_registration == "1")
+                                   auto_register_spawned=auto_registration == "1",
+                                   reader_directory=reader_directory)
         try:
             status = service.install_service(plan)
         except service.VerifyError as exc:
@@ -639,7 +642,9 @@ def _service_cli(argv: list[str], state_dir) -> int:
         print(json.dumps(service.service_status(), indent=2))
         return 0
     if action == "uninstall" and not rest:
-        print("removed" if service.uninstall_service() else "not installed")
+        removed = service.uninstall_service()
+        (reader_directory / "chatgpt-mcp.json").unlink(missing_ok=True)
+        print("removed" if removed else "not installed")
         return 0
     raise ConfigError("usage: service install [...] | service status | service uninstall")
 

@@ -304,6 +304,12 @@ class DaemonRuntime:
             os.close(fd)
             raise
 
+    def display_identity(self):
+        with self._calls:
+            project_id = self._verify()
+            return {"mail_instance_id": self.connection["expected_server_instance_id"],
+                    "mail_agent_id": self.profile["agent_id"], "project_id": project_id}
+
     def _active(self):
         if self._closed.is_set():
             raise DaemonError("daemon-closed")
@@ -435,6 +441,8 @@ class DaemonRuntime:
                     "agent_id": self.profile["agent_id"],
                     "instance": self.connection["expected_server_instance_id"],
                 }
+            if name == "send_message":
+                return self._send_message(arguments)
             project_id = self._verify()
             self._active()
             if name == "whois":
@@ -488,6 +496,11 @@ class DaemonRuntime:
                 return result
             if name == "acknowledge_message":
                 return self.proxy.acknowledge_message(self.sid, **arguments)
+
+    def _send_message(self, arguments):
+        try:
+            project_id = self._verify()
+            self._active()
             to = arguments.get("to")
             if (
                 not isinstance(to, list)
@@ -499,7 +512,13 @@ class DaemonRuntime:
             # Check the actual peer's row just before using its name for a write.
             self._pinned_peer(to[0], project_id)
             self._active()
-            return self.proxy.send_message(self.sid, **arguments)
+        except DaemonError:
+            raise
+        except Exception:
+            raise DaemonError("daemon-send-preflight-failed") from None
+        # A failure while calling the write may follow delivery. Keep the
+        # ordinary daemon-operation-failed result for that path.
+        return self.proxy.send_message(self.sid, **arguments)
 
     def pin_running_peer(self, name, program):
         """Local gateway only: resolve one live candidate under an explicit
@@ -536,7 +555,7 @@ class DaemonRuntime:
             result = self.proxy.whois(self.sid, name=name)
         except AgentNotFoundError:
             # Only Mail's own not-found answer; any other tool error or
-            # transport failure stays an outage (daemon-operation-failed).
+            # transport failure is classified at the call boundary.
             raise DaemonError("daemon-peer-missing") from None
         if (
             type(result.get("id")) is not int

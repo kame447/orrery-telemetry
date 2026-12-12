@@ -2762,6 +2762,56 @@ def _run_archive_gc_in_daemon_thread(
     return future
 
 
+def _archive_allocated_bytes(root: Path) -> tuple[int, int]:
+    """Count allocated bytes in the archive and its .git directory."""
+    if os.scandir not in os.supports_fd or not hasattr(os.stat_result, "st_blocks"):
+        raise OSError(errno.ENOTSUP, "allocated archive size is unavailable")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    hardlinks: set[tuple[int, int]] = set()
+
+    def allocated(directory: int, *, skip_git: bool = False) -> int:
+        info = os.fstat(directory)
+        if info.st_dev != device:
+            return 0
+        total = info.st_blocks * 512
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if skip_git and entry.name == ".git":
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if info.st_dev != device:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    child = os.open(entry.name, flags, dir_fd=directory)
+                    try:
+                        total += allocated(child)
+                    finally:
+                        os.close(child)
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink > 1:
+                        identity = info.st_dev, info.st_ino
+                        if identity in hardlinks:
+                            continue
+                        hardlinks.add(identity)
+                    total += info.st_blocks * 512
+        return total
+
+    directory = os.open(root, flags)
+    try:
+        device = os.fstat(directory).st_dev
+        git_directory = os.open(".git", flags, dir_fd=directory)
+        try:
+            if os.fstat(git_directory).st_dev != device:
+                raise OSError(errno.EXDEV, "archive .git is on a different filesystem")
+            # Visiting .git first attributes shared hardlinks to Git once.
+            git_bytes = allocated(git_directory)
+        finally:
+            os.close(git_directory)
+        return allocated(directory, skip_git=True) + git_bytes, git_bytes
+    finally:
+        os.close(directory)
+
+
 async def run_archive_gc_maintenance(
     settings: Settings, *, interval_seconds: float | None = None
 ) -> None:
@@ -2779,6 +2829,28 @@ async def run_archive_gc_maintenance(
         Path(settings.storage.root).expanduser().resolve()
     )
     interval = _ARCHIVE_GC_INTERVAL_SECONDS if interval_seconds is None else interval_seconds
+    previous_size: tuple[int, int] | None = None
+    size_worker: threading.Thread | None = None
+    warn_bytes = settings.storage.archive_warn_bytes
+
+    def observe_capacity() -> None:
+        nonlocal previous_size
+        try:
+            total, git_bytes = _archive_allocated_bytes(root)
+        except Exception as exc:
+            _logger.warning("archive.capacity_missing reason=%s", type(exc).__name__)
+            return
+        total_delta = total - previous_size[0] if previous_size is not None else None
+        git_delta = git_bytes - previous_size[1] if previous_size is not None else None
+        previous_size = total, git_bytes
+        event = "archive.capacity"
+        if warn_bytes is not None and 0 < warn_bytes < total:
+            event = "archive.capacity_threshold_exceeded"
+        _logger.warning(
+            "%s allocated_bytes=%d git_allocated_bytes=%d delta_bytes=%s git_delta_bytes=%s warn_bytes=%s",
+            event, total, git_bytes, total_delta, git_delta, warn_bytes,
+        )
+
     while True:
         try:
             if (root / ".git").is_dir():
@@ -2799,6 +2871,18 @@ async def run_archive_gc_maintenance(
             _logger.warning(
                 "archive.gc_failed", extra={"path": str(root), "error": str(exc)}
             )
+        # The capacity scan uses a separate daemon and no archive lock. A slow
+        # scan must not delay the next GC check or prevent shutdown.
+        try:
+            if size_worker is not None and size_worker.is_alive():
+                _logger.warning("archive.capacity_missing reason=previous_scan_in_progress")
+            else:
+                size_worker = threading.Thread(
+                    target=observe_capacity, name="agentstack-archive-capacity", daemon=True,
+                )
+                size_worker.start()
+        except Exception as exc:
+            _logger.warning("archive.capacity_missing reason=%s", type(exc).__name__)
         await asyncio.sleep(interval)
 
 

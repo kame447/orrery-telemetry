@@ -12,10 +12,12 @@ from dashboard import display_cache
 
 from http.server import ThreadingHTTPServer
 import json
+import logging
 import pathlib
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 import urllib.error
 import urllib.request
 
@@ -358,16 +360,84 @@ def test_slow_agents_refresh_logs_the_main_phases_once(roster, monkeypatch, capl
     assert len(lines) == 1 and "total_ms=2500 mail_ms=2500" in lines[0]
 
 
+@pytest.mark.parametrize("scale,level,logged,rotation", [
+    (6, logging.WARNING, True, False),
+    (1, logging.WARNING, False, False),
+    (1, logging.DEBUG, True, False),
+    (6, logging.WARNING, True, True),
+], ids=["slow", "fast", "debug", "rotation"])
+def test_agents_refresh_logs_card_phase_totals(roster, monkeypatch, caplog, scale, level, logged, rotation):
+    with sqlite3.connect(roster["db"]) as connection:
+        connection.execute("DELETE FROM agents WHERE id != 1")
+        if rotation:
+            connection.execute("UPDATE agents SET retired_at = NULL")
+    caplog.set_level(level)
+    elapsed_ms = 0
+    monkeypatch.setattr(server.time, "perf_counter", lambda: elapsed_ms / 1000)
+
+    def bind_history(*args, **kwargs):
+        nonlocal elapsed_ms
+        elapsed_ms += 50 * scale
+        return {"history_binding": "unbound"}
+
+    monkeypatch.setattr(server, "_history_binding_fields", bind_history)
+    for module, name, cost_ms in (
+        (server, "_persistent_profile_display", 25),
+        (server, "_agent_card_fields", 100),
+        (server, "_resume_capability_for_row", 150),
+        (server.agent_card, "permission_controls", 75),
+        (server, "_observe_activity", 10),
+    ):
+        def timed(*args, original=getattr(module, name), cost=cost_ms, **kwargs):
+            nonlocal elapsed_ms
+            elapsed_ms += cost * scale
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, timed)
+
+    evidence = SimpleNamespace(
+        pending={"fixture"}, checkpoint=lambda *args: None, attach=lambda rows: None,
+    ) if rotation else None
+    row, = server.build_agents(None, defer_history=rotation, rotation_evidence=evidence)
+    records = [record for record in caplog.records if "/api/agents refresh " in record.message]
+    if not logged:
+        assert records == []
+        return
+
+    record, = records
+    assert record.levelno == level
+    assert row["name"] not in record.message and str(roster["db"]) not in record.message
+    fields = dict(field.split("=", 1) for field in record.message.split("refresh ", 1)[1].split())
+    assert all(value.isdecimal() for value in fields.values())
+    expected = {
+        "total_ms": str(410 * scale),
+        "cards_ms": str(360 * scale),
+        "cards_metadata_ms": str(25 * scale),
+        "cards_fields_ms": str(100 * scale),
+        "cards_resume_ms": str(150 * scale),
+        "cards_permissions_ms": str(75 * scale),
+        "cards_activity_ms": str(10 * scale),
+    }
+    if rotation:
+        assert row["category"] == "gone"
+        assert fields["rows_ms"] == "1950"
+        expected["cards_ms"] = "210"
+        for phase in ("fields", "resume", "permissions"):
+            del expected[f"cards_{phase}_ms"]
+    assert {name: value for name, value in fields.items() if name.startswith("cards_") or name == "total_ms"} == expected
+    assert fields["transcripts_ms"] == str(50 * scale)
+
+
 @pytest.mark.parametrize("query", ["all=1", "days=4", "days=0.00001"])
 def test_spawn_only_body_is_the_full_payloads_lineage(roster, http, query):
-    """spawn_only returns exactly what it returned when cut from the full payload."""
+    """The lineage projection keeps the full graph's lineage and project scope."""
     lineage = http(f"/api/graph?{query}&spawn_only=1")
     full = http(f"/api/graph?{query}")
     for body in (lineage, full):
         body.pop("ts")
     assert lineage == {"nodes": [], "edges": [], "spawn": full["spawn"], "spawn_only": True,
                        "timestamp_diagnostics": full["timestamp_diagnostics"],
-                       "degraded": full["degraded"]}
+                       "degraded": full["degraded"], "project_key": full["project_key"]}
 
 
 def test_a_cold_follower_waits_at_most_the_limit(monkeypatch):

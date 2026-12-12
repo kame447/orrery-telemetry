@@ -302,6 +302,8 @@ def project_agent(row, *, retain_decode_at=False):
             result['decode_active'] = row.get('decode_active') is True
             if row.get('decode_estimated') is True:
                 result['decode_estimated'] = True
+    if row.get("node_kind") == "external_mcp" and not _is_peer_shadow_agent(row):
+        result["node_kind"] = "external_mcp"
     if 'mail_instance_id' in row or 'mail_agent_id' in row:
         instance = normalize_mail_instance_id(row.get('mail_instance_id'))
         agent = row.get('mail_agent_id')
@@ -495,10 +497,15 @@ class SnapshotStore:
         raw_instance = normalize_mail_instance_id(raw.get('mail_instance_id')) if isinstance(raw, dict) else None
         instance_scoped = isinstance(raw, dict) and raw.get('scope_mode') == 'instance'
         if key == 'agents':
-            row_instances = {a['mail_instance_id'] for a in value if 'mail_instance_id' in a}
+            # A targeted Reader ID in a project roster does not change the
+            # scope of the existing name-based graph and Mail feeds.
+            row_instances = {a['mail_instance_id'] for a in value
+                             if 'mail_instance_id' in a and a.get('node_kind') != 'external_mcp'}
             effective_instance = raw_instance or (next(iter(row_instances)) if len(row_instances) == 1 else None)
+            caps = raw.get('capabilities')
             part.update(value=value, observed=now, error=None, instance=effective_instance,
-                        instance_scoped=instance_scoped)
+                        instance_scoped=instance_scoped,
+                        node_history=isinstance(caps, dict) and caps.get('mail_node_history') == 1)
             current_instances = set(row_instances)
             if raw_instance is not None:
                 current_instances.add(raw_instance)
@@ -540,13 +547,10 @@ class SnapshotStore:
         agents = agents_part.get('value') or []
         instance = agents_part.get('instance')
         instance_scoped = bool(agents_part.get('instance_scoped'))
-        fresh = not instance_scoped and (instance is not None or any('mail_instance_id' in a for a in agents))
-        if fresh:
-            instance = instance or next((a['mail_instance_id'] for a in agents if 'mail_instance_id' in a), None)
-            return instance if instance is not None else ''
-        if instance_scoped:
-            return instance if instance is not None else ''
-        return None
+        if not instance_scoped:
+            return instance or next((a['mail_instance_id'] for a in agents
+                                     if 'mail_instance_id' in a and a.get('node_kind') != 'external_mcp'), None)
+        return instance if instance is not None else ''
 
     def _publish(self, window, now, *, shared, completed):
         # Shared observations affect every cached roster and its source metadata.
@@ -760,9 +764,10 @@ class SnapshotStore:
         agents = agents_part.get('value') or []
         instance = agents_part.get('instance')
         instance_scoped = bool(agents_part.get('instance_scoped'))
-        fresh = not instance_scoped and (instance is not None or any('mail_instance_id' in a for a in agents))
-        if fresh:
-            instance = instance or next((a['mail_instance_id'] for a in agents if 'mail_instance_id' in a), None)
+        if not instance_scoped and instance is None:
+            instance = next((a['mail_instance_id'] for a in agents
+                             if 'mail_instance_id' in a and a.get('node_kind') != 'external_mcp'), None)
+        fresh = not instance_scoped and instance is not None
         graph_part_scoped = (bool(graph_part.get('instance_scoped'))
                              or graph_part.get('instance') is not None
                              or graph.get('mail_instance_id') is not None)
@@ -806,7 +811,7 @@ class SnapshotStore:
                     activity[key] = max(activity.get(key, stamp), stamp)
         for a in agents:
             key = (a['mail_instance_id'], a['mail_agent_id']) if 'mail_instance_id' in a else a['name']
-            if a['name'] in from_graph:
+            if a['name'] in from_graph and a.get('node_kind') != 'external_mcp':
                 from_graph.discard(a['name'])
                 if key != a['name']:
                     roster.pop(a['name'], None)
@@ -874,6 +879,8 @@ class SnapshotStore:
                                 'events_truncated': None if mail is None else mail['events_truncated'],
                                 'edges_truncated': None if mail is None else mail['edges_truncated']},
                    'quota': {'status': 'unavailable'}}
+        if agents_part.get('node_history'):
+            payload['capabilities'] = {'mail_node_history': 1}
         return deepcopy(payload)
 
 
