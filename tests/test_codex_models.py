@@ -792,3 +792,98 @@ def test_timed_out_probe_survives_group_cleanup_denied(monkeypatch, pipe_stays_o
     if pipe_stays_open:
         assert process.waited
         assert process.stdout.closed == (platform_name == "posix")
+
+
+def live_row(model, efforts=("medium", "high", "xhigh", "persistent"), hidden=False):
+    return {"model": model, "hidden": hidden, "defaultReasoningEffort": efforts[0],
+            "supportedReasoningEfforts": [{"reasoningEffort": effort} for effort in efforts]}
+
+
+def test_new_effort_does_not_hide_astra_and_unknown_future_effort_is_filtered():
+    cache([row("gpt-6.3-astra", ("medium", "xhigh", "persistent", "new-mode")),
+           row("gpt-6.2-astra", ("medium", "xhigh"))])
+    provider = models.provider_catalog()
+    assert provider["model_efforts"]["gpt-6.3-astra"] == ["medium", "xhigh", "persistent"]
+    assert "persistent" in provider["efforts"]
+    assert "persistent" not in provider["model_efforts"]["gpt-6.2-astra"]
+    assert models.normalize_model("astra") == "gpt-6.3-astra"
+    assert models.resolve_effort("gpt-6.3-astra", "persistent") == "persistent"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="live app-server transport is POSIX")
+def test_live_refresh_survives_older_cli_overwriting_shared_cache(monkeypatch, tmp_path):
+    binary = tmp_path / "bin" / "codex"
+    binary.parent.mkdir()
+    binary.touch()
+    policy = models.LauncherPolicy(str(binary), (0, 177, 1))
+    monkeypatch.setattr(models, "resolve_launcher", lambda: policy)
+    monkeypatch.setattr(models, "cli_version", lambda: policy.version)
+    monkeypatch.setattr(models, "_LIVE_ATTEMPT", {})
+    shared = cache([row("gpt-6.2-astra")], client_version="0.174.0")
+    calls = []
+    def query(actual_binary):
+        calls.append(actual_binary)
+        return [live_row("gpt-6.3-astra"), live_row("gpt-6.2-astra"),
+                live_row("gpt-hidden", hidden=True)]
+    monkeypatch.setattr(models, "_query_cli_models", query)
+    original = shared.read_bytes()
+    first = models.provider_catalog()
+    assert first["models"][0] == "gpt-6.3-astra"
+    assert "gpt-hidden" not in first["models"]
+    assert first["model_efforts"]["gpt-6.3-astra"][-1] == "persistent"
+    assert shared.read_bytes() == original
+    cache([row("gpt-6.2-astra")], client_version="0.174.0")
+    assert models.provider_catalog()["models"][0] == "gpt-6.3-astra"
+    assert models.normalize_model("astra") == "gpt-6.3-astra"
+    assert calls == [str(binary)]
+    # A fresher matching shared snapshot (e.g., changed account) wins.
+    cache([row("gpt-6-luna")], client_version="0.177.1")
+    assert "gpt-6.3-astra" not in models.provider_catalog()["models"]
+    # The private snapshot must expire like the shared one.
+    monkeypatch.setattr(models.time, "time", lambda: NOW + models.CACHE_TTL_SECONDS + 1)
+    assert "gpt-6.3-astra" not in models.discover_models()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="live app-server transport is POSIX")
+def test_live_query_fails_without_overwriting_or_restricting_shared_cache(monkeypatch, tmp_path):
+    binary = tmp_path / "codex-bin"
+    binary.touch()
+    policy = models.LauncherPolicy(str(binary), (0, 177, 1))
+    monkeypatch.setattr(models, "resolve_launcher", lambda: policy)
+    monkeypatch.setattr(models, "cli_version", lambda: policy.version)
+    monkeypatch.setattr(models, "_LIVE_ATTEMPT", {})
+    path = cache([row("gpt-6.2-astra")], client_version="0.174.0")
+    calls = []
+    monkeypatch.setattr(models, "_query_cli_models", lambda binary: calls.append(binary))
+    assert "gpt-6.2-astra" in models.provider_catalog()["models"]
+    assert "gpt-6.2-astra" in models.provider_catalog()["models"]
+    assert calls == [str(binary)]
+    assert not (path.parent / models.LIVE_CATALOG_NAME).exists()
+    monkeypatch.setenv("AGENTSTACK_CODEX_MODELS", "gpt-6-luna")
+    assert models.provider_catalog()["models"] == ["gpt-6-luna"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="live app-server transport is POSIX")
+def test_app_server_query_uses_initialized_protocol_and_paginates(tmp_path):
+    binary = tmp_path / "codex"
+    binary.write_text(f"#!{sys.executable}\n" + """
+import sys, json
+initialized = False
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    if method == "initialize":
+        response = {"id": request["id"], "result": {}}
+    elif method == "initialized":
+        initialized = True
+        continue
+    elif method == "model/list":
+        assert initialized and request["params"]["includeHidden"] is True
+        cursor = request["params"].get("cursor")
+        response = {"id": request["id"], "result": {"data": [{"model": "gpt-last" if cursor else "gpt-first"}], "nextCursor": None if cursor else "next"}}
+    else:
+        raise RuntimeError(method)
+    print(json.dumps(response), flush=True)
+""")
+    binary.chmod(0o755)
+    assert models._query_cli_models(str(binary)) == [{"model": "gpt-first"}, {"model": "gpt-last"}]
