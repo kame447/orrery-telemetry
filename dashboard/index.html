@@ -1180,6 +1180,7 @@
     animation:rb-flicker .6s steps(6,end) infinite}
   @keyframes rb-flicker{
     0%{transform:translateX(0)}100%{transform:translateX(-12px)}}
+  #replayBar[aria-hidden="true"] :is(.rb-rec,.rb-flicker){animation-play-state:paused}
   #replayBar .rb-x{font-family:"IBM Plex Mono";font-size:10px;
     letter-spacing:1.4px;color:var(--bone-dim);background:transparent;
     border:1px solid rgba(255,157,46,.4);padding:3px 9px;cursor:pointer;
