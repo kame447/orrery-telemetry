@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import stat
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -120,6 +119,16 @@ def register_account(root: Path, account_id: str, *, command: str, expected_emai
         json.dump({'email': email}, f)
 
 
+def resolve_account_cli() -> str:
+    # Reuse the same validated launcher policy as NEW AGENT. A stale shell
+    # override must not mask the installed, usable CLI.
+    try:
+        from dashboard.codex_models import resolve_launcher
+    except ModuleNotFoundError:
+        from codex_models import resolve_launcher
+    return resolve_launcher().binary
+
+
 def main() -> int:
     import argparse
     parser = argparse.ArgumentParser(description='Enroll an isolated Codex account using official login')
@@ -127,9 +136,11 @@ def main() -> int:
     parser.add_argument('--device-auth', action='store_true', help='Use the official device authorization flow')
     args = parser.parse_args()
     configured = os.environ.get('AGENTSTACK_CODEX_ACCOUNTS_DIR')
-    command = shutil.which(os.environ.get('AGENTSTACK_CODEX_BIN') or 'codex')
-    if not configured or not command:
-        parser.error('set AGENTSTACK_CODEX_ACCOUNTS_DIR and install Codex CLI')
+    if not configured:
+        parser.error('set AGENTSTACK_CODEX_ACCOUNTS_DIR')
+    command = resolve_account_cli()
+    if not command:
+        parser.error('no usable Codex CLI found; check the Orrery launcher configuration')
     try:
         expected_email = input('Email address of the intended ChatGPT account: ').strip()
         register_account(Path(configured).expanduser(), args.account_id, command=command,

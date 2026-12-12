@@ -628,3 +628,11 @@ def test_codex_enrollment_isolated_and_never_overwrites(tmp_path, monkeypatch):
     assert (default / 'auth.json').read_text() == 'existing-fixture'
     with pytest.raises(FileExistsError):
         register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
+
+
+def test_account_enrollment_uses_validated_launcher_despite_stale_override(monkeypatch):
+    from dashboard import codex_models
+    from dashboard.quotas.codex_accounts import resolve_account_cli
+    monkeypatch.setenv('AGENTSTACK_CODEX_BIN', '/missing/stale/codex')
+    monkeypatch.setattr(codex_models, 'resolve_launcher', lambda: codex_models.LauncherPolicy('/installed/codex', (0, 177, 1)))
+    assert resolve_account_cli() == '/installed/codex'
