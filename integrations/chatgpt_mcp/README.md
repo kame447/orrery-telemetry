@@ -17,3 +17,5 @@
 
 - `preview_not_found` の場合、その commit 呼び出しでは送信していません。未送信と確認できたら、同じ宛先と文面でプレビューを作り直し、新しい内容と期限を確認して改めて承認してください。Mac で承認する設定でも、新しいプレビュー用の承認が必要です。
 - 送信の応答が途切れた場合や `outcome_unknown` の場合は、元の `idempotency_key` で `orrery_message_status` を確認してください。結果が不明な間は、再送・再プレビューを控えてください。
+
+従来の Mail（project scope と instance scope）に送る場合は、[専用登録を使う送信アダプターの手順](BUNDLED_MESSAGES.md)を参照してください。

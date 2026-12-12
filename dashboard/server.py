@@ -4088,9 +4088,13 @@ def _stalled_turn_fields(row: dict, now: float) -> dict:
     if type(instructed) in (int, float) and instructed > at:
         return {}
     code = outcome.get("reason") or "unknown"
-    return {"act_state": "stalled",
-            "stall_reason": turn_outcome.REASONS.get(code, "the last turn did not finish"),
-            "stall_reason_code": code, "stall_at": at}
+    fields = {"act_state": "stalled",
+              "stall_reason": turn_outcome.REASONS.get(code, "the last turn did not finish"),
+              "stall_reason_code": code, "stall_at": at}
+    reset = outcome.get("reset")
+    if isinstance(reset, str) and reset:
+        fields["stall_reset"] = reset
+    return fields
 
 
 @_with_registration_batch
@@ -11410,7 +11414,8 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
                             project_key=registration["project_key"],
                             stall_at=row["stall_at"],
                             reason_code=row.get("stall_reason_code") or "unknown",
-                            reason=row.get("stall_reason") or ""))
+                            reason=row.get("stall_reason") or "",
+                            reset=row.get("stall_reset") or ""))
     return samples
 
 
@@ -14285,6 +14290,10 @@ def _check_managed_personal_browser(browser, *, match_preferences=True):
 def _ego_launch_sandboxes(*, standalone, dsh_approval_mode=None, install_home=None):
     child_sandbox = (codex_models.read_launcher_setting("AGENTSTACK_CHILD_SANDBOX", install_home=install_home) or "off"
                      if install_home else _child_sandbox_mode())
+    configured_approval = codex_models.read_launcher_setting(
+        "AGENTSTACK_DSH_APPROVAL_MODE", install_home=install_home or os.path.dirname(HERE))
+    dsh_approval_mode = _standard_catalog_module().CONNECTIONS['resolve_dsh_approval_mode'](
+        dsh_approval_mode, configured=configured_approval)
     codex_sandbox = ("workspace-write" if child_sandbox != "off" else "danger-full-access")
     agy_sandbox = child_sandbox
     if standalone:
@@ -14337,6 +14346,7 @@ def _spawn_browser_catalog():
     prefs = _browser_prefs()
     browser = prefs.get("personal_browser", "chrome")
     catalog = {"browser_modes": modes,
+               "dsh_approval_default": _ego_launch_sandboxes(standalone=True)["dsh"],
                "browser": {"ego": ego_catalog,
                            **({"temporary": unavailable["temporary"]} if "temporary" in unavailable else {}),
                            **({"harness_reasons": {"antigravity": unavailable["antigravity"]}}
@@ -17113,6 +17123,7 @@ _PEER_STYLE_MAX_EMOJI_LEN = 16
 _PEER_STYLE_MAX_BODY_BYTES = 4096
 _PEER_STYLE_WRITE_LOCK = threading.Lock()
 _PEER_SNAPSHOT_LOCK = threading.Lock()
+_PEER_CREATED_AT_LOCK = threading.Lock()
 _PEER_SNAPSHOT_CACHE: dict[tuple[str, str, str], dict] = {}
 _PEER_LAST_LIVE_ROSTER: dict[str, dict] = {}
 
@@ -17207,6 +17218,21 @@ def _validate_machine_style_color(raw) -> tuple[str | None, str | None]:
     if not _PEER_STYLE_HEX_RE.fullmatch(val):
         return None, "color must be a 6-digit hex color (#rrggbb)"
     return val.lower(), None
+
+
+def _parse_peer_colors(raw, peer_labels: set[str]) -> dict[str, str]:
+    """Keep only valid local color overrides for configured peers."""
+    if not isinstance(raw, dict):
+        return {}
+    colors: dict[str, str] = {}
+    for raw_label, raw_color in raw.items():
+        label = str(raw_label or "").strip()
+        if label not in peer_labels:
+            continue
+        color, color_err = _validate_machine_style_color(raw_color)
+        if color_err is None and color is not None:
+            colors[label] = color
+    return colors
 
 
 def _resolve_machine_style(label: str, raw_style=None, *, auto_style=None, order_index: int | None = None) -> dict:
@@ -17386,6 +17412,7 @@ def _load_peer_snapshot_config() -> dict | None:
         "machine_style": _resolve_machine_style(self_label, raw_machine_style),
         "created_at": created_at,
         "peers": peers,
+        "peer_colors": _parse_peer_colors(data.get("peer_colors"), set(peers)),
     }
 
 
@@ -17705,15 +17732,83 @@ def _local_meta_key(label: str) -> str:
     return f"\0local:{str(label or '').strip().lower()}"
 
 
-def _get_peer_meta(peer: dict) -> dict | None:
-    entry = _PEER_LAST_LIVE_ROSTER.get(_peer_meta_key(peer["label"]))
+def _peer_created_at_path() -> str:
+    return os.path.join(RUNTIME_DIR, "peer-created-at.json")
+
+
+def _persisted_peer_created_at(peer: dict) -> int | None:
+    """Last learned machine_created_at for this peer, if the pin still matches.
+
+    The in-memory roster is empty right after a dashboard restart, so a peer
+    that is offline then would otherwise lose its palette slot. A changed
+    base_url or cert_sha256 is a different machine and must not reuse it.
+    """
+    try:
+        with _PEER_CREATED_AT_LOCK:
+            with open(_peer_created_at_path(), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    peers = data.get("peers") if isinstance(data, dict) else None
+    entry = peers.get(str(peer["label"]).strip().lower()) if isinstance(peers, dict) else None
     if not isinstance(entry, dict):
         return None
-    if entry.get("base_url") not in (None, peer["base_url"]):
+    if entry.get("base_url") != peer["base_url"]:
         return None
-    if entry.get("cert_sha256") not in (None, peer["cert_sha256"]):
+    if entry.get("cert_sha256") != peer["cert_sha256"]:
         return None
-    return entry
+    created_at = entry.get("machine_created_at")
+    if type(created_at) is not int or created_at < 0:
+        return None
+    return created_at
+
+
+def _remember_peer_created_at(peer: dict, created_at: int) -> None:
+    """Persist one learned machine_created_at, atomically and only on change."""
+    key = str(peer["label"]).strip().lower()
+    record = {
+        "base_url": peer["base_url"],
+        "cert_sha256": peer["cert_sha256"],
+        "machine_created_at": created_at,
+    }
+    try:
+        with _PEER_CREATED_AT_LOCK:
+            stored: dict = {}
+            try:
+                with open(_peer_created_at_path(), "r", encoding="utf-8") as handle:
+                    loaded = json.load(handle)
+                if isinstance(loaded, dict) and isinstance(loaded.get("peers"), dict):
+                    stored = dict(loaded["peers"])
+            except (OSError, ValueError):
+                stored = {}
+            if stored.get(key) == record:
+                return
+            stored[key] = record
+            os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+            _write_private_json(_peer_created_at_path(), {"version": 1, "peers": stored})
+    except OSError as exc:
+        logging.warning("could not persist peer created_at for %r: %s", peer.get("label"), exc)
+
+
+def _get_peer_meta(peer: dict) -> dict | None:
+    entry = _PEER_LAST_LIVE_ROSTER.get(_peer_meta_key(peer["label"]))
+    if entry is not None and not isinstance(entry, dict):
+        return None
+    if isinstance(entry, dict):
+        if entry.get("base_url") not in (None, peer["base_url"]):
+            return None
+        if entry.get("cert_sha256") not in (None, peer["cert_sha256"]):
+            return None
+        if entry.get("machine_created_at") is not None:
+            return entry
+    created_at = _persisted_peer_created_at(peer)
+    if created_at is None:
+        return entry
+    merged = dict(entry) if isinstance(entry, dict) else {}
+    merged.setdefault("base_url", peer["base_url"])
+    merged.setdefault("cert_sha256", peer["cert_sha256"])
+    merged["machine_created_at"] = created_at
+    return merged
 
 
 def _set_peer_meta(peer: dict, *, created_at: int | None = None, auto_style: dict | None = None) -> None:
@@ -17727,6 +17822,8 @@ def _set_peer_meta(peer: dict, *, created_at: int | None = None, auto_style: dic
     if auto_style is not None:
         entry["auto_style"] = dict(auto_style)
     _PEER_LAST_LIVE_ROSTER[key] = entry
+    if created_at is not None and (existing or {}).get("machine_created_at") != created_at:
+        _remember_peer_created_at(peer, created_at)
 
 
 def _validate_remote_local_edges(peer_label: str, raw_local_edges) -> list[dict]:
@@ -18114,6 +18211,14 @@ def _peer_snapshot_payload() -> dict:
                 else:
                     peer_styles[lbl] = dict(results[lbl]["machine_style"])
 
+    # Local, display-only overrides. They never enter what this machine
+    # advertises to peers; the shared style stays untouched.
+    peer_color_overrides = cfg.get("peer_colors") or {}
+    for lbl in peer_labels:
+        override = peer_color_overrides.get(lbl)
+        if override:
+            peer_styles[lbl] = {**peer_styles[lbl], "color": override}
+
     local_inst = f"peer-{self_label}"
     local_machine = {
         "id": local_inst, "mail_instance_id": local_inst, "peer_id": self_label,
@@ -18168,6 +18273,8 @@ def _peer_snapshot_payload() -> dict:
             "connection": {"state": state, "label": conn_label, "last_contact_at": synced_at,
                            "next_retry_at": retry_at, "auth_state": auth, "directory_synced_at": synced_at, "directory_stale": stale},
         }
+        if peer_color_overrides.get(lbl):
+            peer_machine["color_override"] = True
         machines.append(peer_machine)
         seen_remote: set[str] = set()
         for row in raw_remote:
@@ -18232,7 +18339,71 @@ def _peer_snapshot_payload() -> dict:
     return {"configured": True, "version": 1, "synthetic": False, "machines": machines, "agents": agents, "messages": messages}
 
 
+def _write_peer_config_file(cfg_path: Path, data: dict) -> bool:
+    raw_out = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    try:
+        fd, tmp_name = tempfile.mkstemp(dir=str(cfg_path.parent), prefix=".peer-mail.", suffix=".tmp")
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except AttributeError:
+                os.chmod(tmp_name, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw_out)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, cfg_path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+    except OSError:
+        return False
+    return True
+
+
+def _update_peer_color_override(payload: dict) -> tuple[int, dict]:
+    """Save or clear this machine's display-only color for one configured peer."""
+    if "emoji" in payload:
+        return 400, {"ok": False, "error": "peer overrides support color only"}
+    if "color" not in payload:
+        return 400, {"ok": False, "error": "color is required for a peer override"}
+    color, color_err = _validate_machine_style_color(payload.get("color"))
+    if color_err is not None:
+        return 400, {"ok": False, "error": color_err}
+    with _PEER_STYLE_WRITE_LOCK:
+        cfg = _load_peer_snapshot_config()
+        if cfg is None:
+            return 404, {"ok": False, "error": "peer_mail_unconfigured"}
+        label = str(payload.get("peer") or "").strip()
+        if label not in cfg["peers"]:
+            return 400, {"ok": False, "error": "unknown_peer"}
+        cfg_path = Path(cfg["config_path"])
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return 500, {"ok": False, "error": "peer_config_read_failed"}
+        if not isinstance(data, dict):
+            return 500, {"ok": False, "error": "peer_config_invalid"}
+        colors = _parse_peer_colors(data.get("peer_colors"), set(cfg["peers"]))
+        if color is None:
+            colors.pop(label, None)
+        else:
+            colors[label] = color
+        if colors:
+            data["peer_colors"] = colors
+        else:
+            data.pop("peer_colors", None)
+        if cfg["created_at"] is not None and _parse_peer_created_at(data.get("created_at")) is None:
+            data["created_at"] = cfg["created_at"]
+        if not _write_peer_config_file(cfg_path, data):
+            return 500, {"ok": False, "error": "peer_config_write_failed"}
+        return 200, {"ok": True, "peer": label, "color": color, "peer_colors": dict(colors)}
+
+
 def _update_peer_machine_style(payload: dict) -> tuple[int, dict]:
+    if "peer" in payload:
+        return _update_peer_color_override(payload)
     has_emoji = "emoji" in payload
     has_color = "color" in payload
     next_emoji = None
@@ -18276,24 +18447,7 @@ def _update_peer_machine_style(payload: dict) -> tuple[int, dict]:
             data["machine_style"] = style_obj
         else:
             data.pop("machine_style", None)
-        raw_out = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        try:
-            fd, tmp_name = tempfile.mkstemp(dir=str(cfg_path.parent), prefix=".peer-mail.", suffix=".tmp")
-            try:
-                try:
-                    os.fchmod(fd, 0o600)
-                except AttributeError:
-                    os.chmod(tmp_name, 0o600)
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw_out)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_name, cfg_path)
-            except Exception:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name)
-                raise
-        except OSError:
+        if not _write_peer_config_file(cfg_path, data):
             return 500, {"ok": False, "error": "peer_config_write_failed"}
         with _PEER_SNAPSHOT_LOCK:
             _PEER_SNAPSHOT_CACHE.clear()
@@ -18310,7 +18464,7 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET":
             cfg = _load_peer_snapshot_config()
             if cfg is None:
-                payload = {"configured": False, "machine": None, "style": None, "auto_style": None}
+                payload = {"configured": False, "machine": None, "style": None, "auto_style": None, "peer_colors": {}}
             else:
                 self_label = cfg["self_label"]
                 style, auto_style = _resolve_local_peer_style_state(cfg)
@@ -18319,6 +18473,7 @@ class Handler(BaseHTTPRequestHandler):
                     "machine": self_label,
                     "style": style,
                     "auto_style": auto_style,
+                    "peer_colors": dict(cfg.get("peer_colors") or {}),
                 }
             self._send(
                 200,

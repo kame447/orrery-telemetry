@@ -83,7 +83,8 @@ class HttpJsonRpcTransport:
         self.endpoint = endpoint
         self.bearer_token = bearer_token
         self.timeout = timeout
-        self.opener = urllib.request if allow_redirects else urllib.request.build_opener(_NoRedirect())
+        redirect_handlers = () if allow_redirects else (_NoRedirect(),)
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), *redirect_handlers)
 
     def __call__(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         headers = {
@@ -100,8 +101,7 @@ class HttpJsonRpcTransport:
             method="POST",
         )
         try:
-            with (self.opener.urlopen(request, timeout=self.timeout) if self.opener is urllib.request
-                  else self.opener.open(request, timeout=self.timeout)) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 body = json.loads(response.read())
         except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
             raise AgentMailError("ORRERY Mail HTTP request failed") from exc
@@ -293,6 +293,7 @@ class AgentMailClient:
         thread_id: str | None = None,
         topic: str | None = None,
         wake: str | None = None,
+        convert_images: bool | None = None,
     ) -> dict[str, Any]:
         arguments: dict[str, Any] = {
             "project_key": project_key,
@@ -309,6 +310,7 @@ class AgentMailClient:
         _put_optional(arguments, "thread_id", thread_id)
         _put_optional(arguments, "topic", topic)
         _put_optional(arguments, "wake", wake)
+        _put_optional(arguments, "convert_images", convert_images)
         return self._call_tool_object("send_message", arguments)
 
     def reply_message(

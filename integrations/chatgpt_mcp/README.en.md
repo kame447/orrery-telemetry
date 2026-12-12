@@ -17,3 +17,5 @@ When sending is enabled on `orrery_chatgpt_mcp.server`, `orrery_message_preview`
 
 - If you receive `preview_not_found`, that commit call sent nothing. Once you know the message has not been sent, ask for a new preview of the same recipient and text, review the new content and deadline, and approve it again. If approval on the Mac is enabled, the new preview needs its own approval.
 - If you lose the send response or receive `outcome_unknown`, check `orrery_message_status` using the original `idempotency_key`. Hold off on sending again or creating another preview while delivery is uncertain.
+
+To send to bundled Mail in project or instance scope, see [Send MCP instructions to bundled ORRERY Mail](BUNDLED_MESSAGES.en.md).

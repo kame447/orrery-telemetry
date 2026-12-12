@@ -36,7 +36,8 @@ with `-n 2` at most, and leave the full suite to the pull request's CI.
 Pull requests that only add, change or delete ordinary Markdown, documentation
 images under `docs/`, or release notes run the documentation, anchor, example,
 release-note and publication checks on Ubuntu. CI verifies that the actual PR
-merge changes only those files relative to its base.
+merge changes only those files relative to its base. Documentation-only changes
+never use shadow mode; code scopes retain shadow and full-platform coverage.
 The exact paths and test suites in
 `scripts/ci_test_scope.py` cover reviewed changes in one area at a time.
 Each area includes macOS startup and publication smoke tests and the Windows
