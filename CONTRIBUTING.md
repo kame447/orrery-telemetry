@@ -36,7 +36,8 @@ with `-n 2` at most, and leave the full suite to the pull request's CI.
 Pull requests that only add, change or delete ordinary Markdown, documentation
 images under `docs/`, or release notes run the documentation, anchor, example,
 release-note and publication checks on Ubuntu. CI verifies that the actual PR
-merge changes only those files relative to its base.
+merge changes only those files relative to its base. Documentation-only changes
+never use shadow mode; code scopes retain shadow and full-platform coverage.
 The exact paths and test suites in
 `scripts/ci_test_scope.py` cover reviewed changes in one area at a time.
 Each area includes macOS startup and publication smoke tests and the Windows
@@ -163,9 +164,10 @@ macOS does not ask for the Chrome Safe Storage keychain password. It never
 reads or writes your normal Chrome profile, and `stop` removes the temporary
 profile. Set `ORRERY_TEST_BROWSER_BIN` to choose a specific browser executable.
 
-The Ubuntu mobile reader job runs five selected browser cases with the same
+The Ubuntu mobile reader job runs eleven selected browser cases (eight mobile
+and three desktop) with the same
 helper and passes its URL as `ORRERY_CDP_URL` to the phone fixture. The aggregate
-check requires the job to pass all five cases outside pane-only runs.
+check requires the job to pass all eleven cases outside pane-only runs.
 
 ## S1 terminal submission tests
 

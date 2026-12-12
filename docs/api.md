@@ -118,7 +118,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":84}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":85}
 ```
 
 version の解決順は [インストール](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md#version)を参照してください。
@@ -128,7 +128,7 @@ version の解決順は [インストール](https://github.com/gyroid-eth/orrer
 
 - `scope_mode` は API 62 から通常 Dashboard が返す Mail のスコープです。**`instance`（新しい方式・新規 install の既定）** は `mail_instance_id` で識別する単一の Mail 台帳、**`project`（古い方式・既存環境で維持）** は従来の project 単位の台帳です。`scope_mode` が無い旧応答は `project`（古い方式）として扱えます。範囲の判定には `scope_mode` を使います。instance 設定と Mail DB が一致しない場合は `503 mail_instance_scope_unavailable` を返します。
 
-ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–83 と、fresh の API 34–50、52、53、55–83 に対応します。API 世代を検証してから次の範囲で読みます。
+ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–85 と、fresh の API 34–50、52、53、55–85 に対応します。API 世代を検証してから次の範囲で読みます。
 
 | アダプターと Dashboard | 結果 |
 |---|---|
@@ -259,7 +259,7 @@ dsh opt-inが有効な時だけ `providers` に `provider: "dsh"` を加える�
 
 API 65 は作業フォルダを制限した接続に `workspace_restricted: true` を返します。許可フォルダの外での `POST /api/spawn` は `connection_workspace_not_allowed` を返します。`GET /api/quotas` は OpenCode Go が設定されている場合に `opencode-go` の `rolling`・`weekly`・`monthly` の枠を返します。
 
-API 66 は、紐づけを確認済みの会話の最後の turn が出力上限または API エラーで終わり、agent が作業中でなく、その終端の後に Mail の活動が無いとき、roster row の nullable な `act_state` に `stalled` を返します。row は `stall_reason`（短い英語1文）、`stall_reason_code`（`max_tokens` または `api_error`）、`stall_at`（UTC epoch 秒）も持ちます。stalled を付けるのは稼働中で入力待ち（`act_state: wait`）の子だけで、終了した子には付けません。正常終了・承認待ち（`ask`）・質問中（`question`）は変わりません。読めない記録や紐づけの無い記録は stalled にせず unknown のままです。抑制には既存の `mail_active` を使うため、親への送信とは限らず、何らかの Mail 活動で消えます。
+API 66 は、紐づけを確認済みの会話の最後の turn が出力上限・API エラー・利用上限（契約・セッション・週次などの枠やクレジットの枯渇）で終わり、agent が作業中でなく、その終端の後に Mail の活動が無いとき、roster row の nullable な `act_state` に `stalled` を返します。row は `stall_reason`（短い英語1文）、`stall_reason_code`（`max_tokens`・`api_error`・`usage_limit`）、`stall_at`（UTC epoch 秒）も持ちます。記録に回復時刻があれば `stall_reset`（短い文字列）も付きます。stalled を付けるのは稼働中で入力待ち（`act_state: wait`）の子だけで、終了した子には付けません。正常終了・承認待ち（`ask`）・質問中（`question`）は変わりません。読めない記録や紐づけの無い記録は stalled にせず unknown のままです。抑制には既存の `mail_active` を使うため、親への送信とは限らず、何らかの Mail 活動で消えます。
 
 同一 origin の `GET /api/spawn-workspace?provider=…&dir=…` は選んだフォルダの可否だけを `{"allowed":true}` または `{"allowed":false}` で返します。`relayed: true` の接続は Computer use と Browser の初期値を Off にします。
 
@@ -1001,7 +1001,7 @@ WSL の legacy instance モードでは、`dir` が `AGENTSTACK_SPAWN_ROOTS` 内
 
 通常起動の Browser を外すには、既定の `base` のまま `tools.browser_off: true`（CLI の `--tools no-browser`）を指定します。ハーネスの標準の道具は使えます。`GET /api/spawn-names` の `supports_browser_off: true` で対応を確認できます。
 
-API 71 では、New Agent または `POST /api/spawn` で `harness: "dsh"` を選ぶと、`dsh_approval_mode` を指定できます。値は次の3つです。ほかのハーネスでの指定や、`null` を含む不正な値は起動前に拒否します。
+API 71 では、New Agent または `POST /api/spawn` で `harness: "dsh"` を選ぶと、`dsh_approval_mode` を指定できます。値は次の3つです。ほかのハーネスでの指定や、`null` を含む不正な値は起動前に拒否します。resume 以外の dsh 起動でこのフィールドを省略したときは、マシンごとの `AGENTSTACK_DSH_APPROVAL_MODE` が3つの値のいずれかならそれを使い、未設定・不正なら `workspace-write` です。起動ごとに明示した値が常に優先します。`AGENTSTACK_CHILD_SANDBOX` や `AGENTSTACK_HERMES_PERMISSION` と同じく、マシンごとに1つの設定で、New Agent の表示は **Use setting** です。インストール時は `AGENTSTACK_DSH_APPROVAL_MODE=<mode> ./scripts/install.sh` で設定でき、env.sh の値は再インストールでも保持されます。
 
 - `workspace-write`（既定）は作業フォルダ外への書き込みなど、sandbox の拡張が必要な操作に承認を求めます。
 - `auto-review` は実験的な reviewer を読み込み、Workspace で開始します。dsh 内で `/permission auto` を実行すると、対象 tool 呼び出しごとにモデルへのリクエストを追加します。許可された操作は dsh の sandbox なしで実行され、reviewer が拒否した操作は人に承認を求めます。
@@ -1077,7 +1077,7 @@ request:
 | `claude_chrome` | Claude only | boolean。`true` で child に `--chrome` を付ける。省略・`false` は inherit（利用者の Claude 設定に従う）。launcher の env 既定は使わない。[Claude in Chrome](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#claude-child-とブラウザ操作claude-in-chrome) |
 | `claude_chrome_device` | Claude only | 使うブラウザーの deviceId（`[A-Za-z0-9._:-]{1,128}`）。指定すると `claude_chrome: true` と同じ。`claude_chrome: false` との併用は拒否 |
 | `base` | Claude / Codex / dsh / Hermes | `"default"`（明示すると installer の道具の既定を適用しない）または `"mail-only"`（ORRERY Mail と `tools` で選んだものだけ）。api 7 から |
-| `dsh_approval_mode` | dsh only | `"workspace-write"`（既定）、`"auto-review"`、または `"danger-full-access"`。他ハーネスや不正値は拒否 |
+| `dsh_approval_mode` | dsh only | `"workspace-write"`（既定）、`"auto-review"`、または `"danger-full-access"`。省略時はマシンごとの `AGENTSTACK_DSH_APPROVAL_MODE`（未設定・不正なら `workspace-write`）に従い、明示値が優先。他ハーネスや不正値は拒否 |
 | `hermes_permission` | Hermes only | `"workspace-write"` または `"danger-full-access"`。省略時は `AGENTSTACK_CHILD_SANDBOX` に従う。他ハーネスや不正値は `invalid_hermes_permission`、fresh モードでは `FRESH_SPAWN_FIELDS_INVALID` で拒否 |
 | `tools` | Claude / Codex / dsh / Hermes | object。`browser`（`true` は Claude/Codex、`{"device": "<deviceId>"}` の deviceId は Claude only）、`screen`（`"read"` / `"operate"` または `{"access": ..., "server": "<name>"}`。macOS で server を省くと `orrery-screen`）、`mcp`（server 名の配列。tool は承認しない）、`approve_all`（`mcp` のうち全 tool を承認する server。表に無い版は拒否）。`claude_chrome_device` と deviceId が食い違えば拒否。api 7 から。[子に渡す道具を選ぶ](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#子に渡す道具を選ぶ--base----tools) |
 
@@ -1217,7 +1217,11 @@ API 25: 旧 managed の `attempt_id` による起動・状態照会は廃止し�
 
 API 83 から、Travel Mode は legacy と fresh で利用できます。loopback 接続と待ち受け先に一致する `Origin` が GET と POST の両方に必要です。対応する macOS で最大120分、1分単位で設定します。抑止中に開始を繰り返しても期限は延びません。`assertion_active` が `true` のときだけ有効と表示し、確認できなければ `null` を返します。状態は `mode`（`off`、`idle`、`unknown`）、`available`、`reason`、`remaining_seconds`、`power_source`、`battery_percent` で返します。安全条件で操作が拒否された場合は 409 と状態を返します。
 
-macOS のアイドルスリープ抑止だけを使います。バッテリー残量20%以下、熱状態が serious または critical、観測の失敗、最後の確認済み登録agentの終了、または期限切れで停止します。登録済みの tmux プロセスを観測し、legacy の Codex App の表示用 snapshot 単独では継続しません。OS に最長16秒のタイムアウトを設定し、観測が続く間だけ元の終了時刻を超えない範囲で更新します。dashboard の再起動後は OFF です。`closed_display_supported` は常に `false` です。
+macOS のアイドルスリープ抑止だけを使います。バッテリー残量20%以下、熱状態が serious または critical、観測の失敗、最後の確認済み登録agentの終了、または期限切れで停止します。登録済みの tmux プロセスを観測し、legacy の Codex App の表示用 snapshot 単独では継続しません。OS に最長16秒のタイムアウトを設定し、観測が続く間だけ元の終了時刻を超えない範囲で更新します。dashboard の再起動後は OFF です。`closed_display_supported` は通常 `false` です。
+
+API 85 は、署名付き helper を別途導入し、Telemetry の起動時に `ORRERY_CLOSED_DISPLAY_HELPER=1` を明示した場合だけ閉蓋接続を有効にします。client と配置先の root 所有、XPC の相手の署名、broker の復元完了を確認できると `closed_display_supported: true` になります。`POST` の `{"mode":"closed","minutes":60}` は、現在のコンソール利用者へ LocalAuthentication の承認を求めます。待機中は `mode: unknown`・`reason: awaiting_closed_consent`、取得後だけ `mode: closed` を返します。承認後に電源と稼働中エージェントを再観測してから取得を確定します。停止が確定に先行すれば取得しません。通常 Cockpit は simulator の操作だけを公開し、実機用ボタンを自動で表示しません。
+
+helper は UID とリース ID、元の固定期限、16秒の心拍期限を独立に確認します。利用者の既存抑止がある場合は開始を拒否し、確認した元の値 0 の復元記録を先に永続化します。broker の再起動時も復元を完了するまで ready になりません。復元を確認できない場合は `off` を返さず `unknown` を維持します。通常の installer は helper を導入しません。署名済み配布、実機 XPC、閉蓋中の動作と電源設定変更は未検証です。[helper の構成と受入条件](travel-mode-closed-preview.md)
 
 画面での操作は [スマホ用画面](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md) と [WSL の診断](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-troubleshooting.md) を参照してください。
 

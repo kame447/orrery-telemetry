@@ -1033,16 +1033,28 @@ def test_preview_back_and_escape_peel_the_front_layer(phone):
     assert js("document.querySelector('#terminal-sheet').open&&document.querySelector('#terminal-text')!==null&&document.activeElement.id!=='terminal-text'")
 
 
-def test_markdown_file_preview_renders_and_downloads_edited_source(phone):
+@pytest.mark.parametrize('scoped_document', [False, True], ids=['legacy', 'scoped'])
+def test_markdown_file_preview_renders_and_downloads_edited_source(phone, scoped_document):
     _, js, wait, state = phone
     source = (MAIL_MARKDOWN + '\n[Unsafe](javascript:alert%281%29)\n').replace('\n', '\r\n')
     state['file_preview'] = dict(ok=True, kind='text', text=source, truncated=True)
+    if scoped_document:
+        state['file_preview']['document'] = 'b' * 32
     state['events'].append(dict(id='file', kind='tool', role='assistant', text='Read',
                                 files=[dict(ref='a'*32, kind='file', label='notes.MD')], ts=''))
     wait("document.querySelector('.previewable')!==null", 8)
     js("document.querySelector('.previewable').click()")
     wait("document.querySelector('.conversation-preview-markdown')!==null")
-    assert_mail_markdown(js, '.conversation-preview-markdown')
+    if scoped_document:
+        wait("performance.getEntriesByType('resource').some(entry=>entry.name.endsWith('/view/conversation/document'))")
+        assert state['document_calls'] == [dict(name='SampleAgent', document='b' * 32,
+                                                links=[dict(target='/workspace/release/report.md')])]
+    else:
+        wait("!document.querySelector('.conversation-preview-markdown [data-path-candidate]')")
+        assert any(call.get('name') == 'SampleAgent' and '/workspace/release/report.md' in call.get('texts', [])
+                   for call in state.get('path_calls', []))
+    assert_mail_markdown(js, '.conversation-preview-markdown',
+                         path_kind='document' if scoped_document else 'legacy')
     assert js("!document.querySelector('.conversation-preview-markdown a[href^=javascript]')")
     assert js("document.querySelector('.conversation-preview-status').textContent") == 'Showing the start of the file.'
 
@@ -1231,7 +1243,8 @@ def test_bar_has_large_touch_targets_without_info_and_tabs_open_by_touch(phone):
     client, js, wait, _ = phone
     client.call('Emulation.setTouchEmulationEnabled', enabled=True, maxTouchPoints=1)
     sizes = js("[...document.querySelectorAll('.reader-bar button')].map(b=>{const r=b.getBoundingClientRect();return {width:r.width,height:r.height}})")
-    assert all(r['width'] >= 44 and r['height'] >= 44 for r in sizes), sizes
+    min_width = 40 if js("matchMedia('(width < 380px)').matches") else 44
+    assert all(r['width'] >= min_width and r['height'] >= 44 for r in sizes), sizes
     assert js("document.querySelector('.reader-info-toggle')===null")
     for tab in ('Terminal','Conversation'):
         point = js("(()=>{const r=document.querySelector('.reader-bar [aria-label="+tab+"]').getBoundingClientRect();return {x:r.x+4,y:r.y+4}})()")

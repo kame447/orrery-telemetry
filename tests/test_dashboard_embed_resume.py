@@ -66,7 +66,12 @@ function _armBulk(kind){bulkArm=kind;}
 function _clearBulkArm(){bulkArm=null;}
 function notifyExitSent(){}
 const document={getElementById:()=>btn};
-for(const n of netRows){const g={};
+// This fixture projects ordinary, distinct terminal/bridge rows, not
+// same-name external MCP choices. Match netTick's absent group here.
+if(netRows.some(n=>n.node_kind==='external_mcp')||
+   new Set(netRows.map(n=>n.name)).size!==netRows.length)
+  throw new Error('ordinary node fixture required');
+for(const n of netRows){const g={};const choices=undefined;
 """ + graph_assign + "\ngmap.set(n.name,g);}\n" + open_listener)
     harness = f"""
 const EMBED_MODE={json.dumps(embed)};

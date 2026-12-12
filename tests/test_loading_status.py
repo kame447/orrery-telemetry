@@ -96,6 +96,8 @@ def _desktop_fixture_server(*, agents_delay: float = 0.0, graph_delay: float = 0
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if status == 503 and payload.get("error") == "busy":
+                self.send_header("Retry-After", "1")
             self.end_headers()
             self.wfile.write(body)
 
@@ -124,7 +126,7 @@ def _desktop_fixture_server(*, agents_delay: float = 0.0, graph_delay: float = 0
                 if agents_mode == "fail":
                     return self._json({"ok": False, "error": "backend_down"}, status=500)
                 if agents_mode == "503_then_ok" and call_num == 1:
-                    return self._json({"error": "busy"}, status=503)
+                    return self._json({"error": "busy", "retry": True}, status=503)
                 if agents_delay > 0 and call_num == 1:
                     time.sleep(agents_delay)
                 if "limit=" in self.path:
@@ -174,7 +176,7 @@ def _desktop_fixture_server(*, agents_delay: float = 0.0, graph_delay: float = 0
                 if graph_mode == "fail":
                     return self._json({"ok": False, "error": "graph_down"}, status=500)
                 if graph_mode == "503_then_ok" and call_num == 1:
-                    return self._json({"ok": False, "error": "busy"}, status=503)
+                    return self._json({"error": "busy", "retry": True}, status=503)
                 if graph_release is not None:
                     graph_release.wait()
                 if graph_delay > 0 and call_num == 1:

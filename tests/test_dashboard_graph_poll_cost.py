@@ -24,6 +24,7 @@ import urllib.request
 import pytest
 
 import dashboard.server as server
+from dashboard import display_cache
 
 ROWS = 2000
 
@@ -252,7 +253,7 @@ def test_graph_cold_followers_share_the_running_computation(roster, http, monkey
     entered, release = threading.Event(), threading.Event()
     joined = threading.Semaphore(0)
     calls = []
-    real_graph, wait = server.graph_payload, server.wait
+    real_graph, wait = server.graph_payload, display_cache.wait
 
     def slow(*args, **kwargs):
         calls.append(1)
@@ -265,7 +266,7 @@ def test_graph_cold_followers_share_the_running_computation(roster, http, monkey
         return wait(*args, **kwargs)
 
     monkeypatch.setattr(server, "graph_payload", slow)
-    monkeypatch.setattr(server, "wait", observe_wait)
+    monkeypatch.setattr(display_cache, "wait", observe_wait)
     results = []
     threads = [threading.Thread(target=lambda: results.append(http("/api/graph?all=1")))
                for _ in range(3)]
@@ -505,10 +506,13 @@ def test_network_shows_graph_error_instead_of_a_successful_empty_count():
     html = pathlib.Path(server.__file__).with_name("index.html").read_text()
     body = html[html.index("async function netTick(){"):]
     body = body[:body.index("\n}\n") + 2]
+    scope_start = html.index("let legacyMailScope=null;")
+    scope = html[scope_start:html.index("\nfunction svgEl(", scope_start)]
     harness = r"""
 const info={innerHTML:'',textContent:'',style:{},hidden:false};
 const document={getElementById:()=>info};
 const window={};
+const legacyMailReader=null;
 const gmap=new Map(),gEls={node:new Map()};
 let gWin='all',gWinLabel='',graphStateAt,gedges=[],gspawn=[],netSignalLost=false;
 let netTicker={settled:false,running:false,start(){},settle(){},stop(){},setStage(){}};
@@ -528,7 +532,7 @@ window.OrreryNetworkCore={collectMachines:()=>[],paintMailCounts:()=>{}};
 let payload={nodes:[],edges:[],spawn:[],degraded:true,error:'Project <missing> not found'};
 const fetch=async()=>({status:200,ok:true,json:async()=>payload});
 """
-    script = harness + body + r"""
+    script = harness + scope + body + r"""
 (async()=>{
  await netTick();
  const failed=info.innerHTML;

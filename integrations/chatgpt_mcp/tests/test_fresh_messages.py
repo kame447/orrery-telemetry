@@ -230,6 +230,10 @@ def test_enabled_gateway_reports_effective_authority_and_rejects_swapped_dashboa
     dashboard=FakeDashboard();gateway=FreshGateway(cfg,path,dashboard)
     _,listed=gateway.rpc({'jsonrpc':'2.0','id':1,'method':'tools/list'})
     assert len(listed['result']['tools'])==6
+    status_tool = next(tool for tool in listed['result']['tools'] if tool['name'] == 'orrery_message_status')
+    assert status_tool['annotations']['readOnlyHint'] is False
+    assert 'authenticated Mail receipts' in status_tool['description']
+    assert gateway.messages.public_policy()['unknown_recovery'] == 'authenticated_receipt_read'
     _,result=gateway.rpc({'jsonrpc':'2.0','id':2,'method':'tools/call',
         'params':{'name':'orrery_status','arguments':{}}})
     value=result['result']['structuredContent']

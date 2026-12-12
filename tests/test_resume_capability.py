@@ -492,7 +492,9 @@ def test_local_record_label_survives_network_projection_and_detail_source_select
         match = re.search(rf"^function {name}\([^\n]*\)\{{\n.*?^\}}", html, re.MULTILINE | re.DOTALL)
         assert match, name
         functions.append(match.group(0))
-    functions.append("function projectNode(n){const g={};" + projection.group(0) + "return g;}")
+    # Only a single ordinary node is projected here, so netTick has no group.
+    functions.append("function projectNode(n){const g={};const choices=undefined;"
+                     + projection.group(0) + "return g;}")
     harness = r"""
 const assert=require('node:assert/strict');
 const noop=()=>{};

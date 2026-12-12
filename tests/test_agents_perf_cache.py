@@ -1655,6 +1655,7 @@ def test_instruction_names_scoped_for_build_agents_and_provider_stalls(roster_wo
     assert seen[-1] is not None and set(seen[-1]) == set(sessions)
 
     seen.clear()
+    monkeypatch.setattr(server, "_display_tmux_identity", lambda: None)
     monkeypatch.setattr(server, "tmux_state", lambda: sessions)
     server._provider_stall_samples([])
     assert seen == [()]

@@ -117,7 +117,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":84}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":85}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -127,7 +127,7 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 - `scope_mode` (since API 62) reports the Mail scope of the standard Dashboard. **`instance`** (new, default for fresh installs) identifies a single Mail roster with `mail_instance_id`; **`project`** (legacy, preserved on existing installs) uses per-project namespaces. Clients can treat a missing `scope_mode` field on older responses as `project` (legacy). Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
-The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–83, and fresh generations 34–50, 52, 53 and 55–83. It checks the generation before reading the selected scope.
+The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–85, and fresh generations 34–50, 52, 53 and 55–85. It checks the generation before reading the selected scope.
 
 | Adapter and Dashboard | Result |
 |---|---|
@@ -247,7 +247,7 @@ Only the reader worker accesses `deepseek-api` in Keychain; keys are never injec
 
 API 65 reports `workspace_restricted: true` for connections with working-directory restrictions. `POST /api/spawn` returns `connection_workspace_not_allowed` outside the permitted folders. When OpenCode Go is configured, `GET /api/quotas` reports its `rolling`, `weekly`, and `monthly` buckets under `opencode-go`.
 
-API 66 adds `stalled` to a roster row's nullable `act_state` when the bound conversation's last turn ended at the output limit or with an API error, the agent is not working, and no Mail activity followed the terminal record. The row also carries `stall_reason` (one short English sentence), `stall_reason_code` (`max_tokens` or `api_error`), and `stall_at` (UTC epoch seconds). Only a running child at its prompt (`act_state: wait`) is marked; a finished child is not. Normal completion, approval (`ask`), and question (`question`) rows are unchanged; an unreadable or unbound record stays unknown. The suppression uses the existing `mail_active`, which is any Mail activity, not necessarily a send to the parent.
+API 66 adds `stalled` to a roster row's nullable `act_state` when the bound conversation's last turn ended at the output limit, with an API error, or at the usage limit (an exhausted plan, session or weekly allowance, or credit balance), the agent is not working, and no Mail activity followed the terminal record. The row also carries `stall_reason` (one short English sentence), `stall_reason_code` (`max_tokens`, `api_error`, or `usage_limit`), and `stall_at` (UTC epoch seconds), plus `stall_reset` (a short reset-time string) when the record has one. Only a running child at its prompt (`act_state: wait`) is marked; a finished child is not. Normal completion, approval (`ask`), and question (`question`) rows are unchanged; an unreadable or unbound record stays unknown. The suppression uses the existing `mail_active`, which is any Mail activity, not necessarily a send to the parent.
 
 Same-origin `GET /api/spawn-workspace?provider=…&dir=…` returns only `{"allowed":true}` or `{"allowed":false}` for the selected folder. Connections marked `relayed: true` default Computer use and Browser to Off.
 
@@ -988,7 +988,7 @@ On WSL in legacy instance mode, a launch requires an existing `dir` within `AGEN
 
 To start a standard child with the browser integration off, keep the default `base` and send `tools.browser_off: true` (`--tools no-browser` on the CLI). Built-in harness tools remain available. `GET /api/spawn-names` advertises this option with `supports_browser_off: true`.
 
-API 71 adds optional `dsh_approval_mode` to New Agent and `POST /api/spawn` for `harness: "dsh"`. Values outside the three below, including `null`, are rejected before launch. The field requires dsh.
+API 71 adds optional `dsh_approval_mode` to New Agent and `POST /api/spawn` for `harness: "dsh"`. Values outside the three below, including `null`, are rejected before launch. The field requires dsh. When a non-resume dsh launch omits the field, the machine-wide `AGENTSTACK_DSH_APPROVAL_MODE` applies if it is one of the three values; unset or invalid keeps `workspace-write`. An explicit per-spawn value always wins. Like `AGENTSTACK_CHILD_SANDBOX` and `AGENTSTACK_HERMES_PERMISSION`, this is one setting per machine, and the New Agent label is **Use setting**. Set it at install with `AGENTSTACK_DSH_APPROVAL_MODE=<mode> ./scripts/install.sh`; a reinstall keeps the env.sh value.
 
 - `workspace-write` is the default. dsh asks for approval when a tool needs to widen its sandbox, for example to write outside the working directory.
 - `auto-review` loads the experimental reviewer and starts in Workspace mode. Run `/permission auto` in dsh to activate it. The reviewer adds a model request per supported tool call. Approved calls execute without the dsh sandbox. A reviewer denial asks the operator for approval.
@@ -1064,7 +1064,7 @@ Request:
 | `claude_chrome` | Claude only | Boolean. `true` adds `--chrome` to the child. Omitted or `false` means inherit (the user's Claude settings decide). The launcher's env defaults are not used. See [Claude in Chrome](https://github.com/gyroid-eth/orrery/blob/master/docs/en/delegation.md#claude-children-and-browser-control-claude-in-chrome) |
 | `claude_chrome_device` | Claude only | deviceId of the browser to use (`[A-Za-z0-9._:-]{1,128}`). Implies `claude_chrome: true`; combining it with `claude_chrome: false` is rejected |
 | `base` | Claude / Codex / dsh / Hermes | `"default"` (explicitly suppresses installer tool defaults) or `"mail-only"` (ORRERY Mail and only what `tools` selects). Since api 7 |
-| `dsh_approval_mode` | dsh only | `"workspace-write"` (default), `"auto-review"`, or `"danger-full-access"`. Rejected for other harnesses or invalid values |
+| `dsh_approval_mode` | dsh only | `"workspace-write"` (default), `"auto-review"`, or `"danger-full-access"`. Omitted follows the machine's `AGENTSTACK_DSH_APPROVAL_MODE` (unset or invalid = `workspace-write`); an explicit value wins. Rejected for other harnesses or invalid values |
 | `hermes_permission` | Hermes only | `"workspace-write"` or `"danger-full-access"`. Omitted follows `AGENTSTACK_CHILD_SANDBOX`. Rejected with `invalid_hermes_permission` for other harnesses or invalid values, and with `FRESH_SPAWN_FIELDS_INVALID` in fresh mode |
 | `tools` | Claude / Codex / dsh / Hermes | Object: `browser` (`true` for Claude/Codex, `{"device": "<deviceId>"}` with a Claude-only deviceId), `screen` (`"read"` / `"operate"` or `{"access": ..., "server": "<name>"}`; macOS uses `orrery-screen` when no server is specified), `mcp` (array of server names; no tool is approved), `approve_all` (servers in `mcp` whose every tool is approved; rejected for a version not in the table). Rejected when its deviceId differs from `claude_chrome_device`. Since api 7. See [Choosing the tools a child gets](https://github.com/gyroid-eth/orrery/blob/master/docs/en/delegation.md#choosing-the-tools-a-child-gets---base----tools) |
 
@@ -1195,7 +1195,11 @@ API 25: legacy managed `attempt_id` spawn/status requests are retired and return
 
 Since API 83, `GET /api/travel-mode` reports the local Travel Mode state in legacy and fresh. `POST /api/travel-mode` accepts `{"mode":"idle","minutes":60}` to start or `{"mode":"off"}` to stop immediately. Both methods require a direct loopback connection and an `Origin` that matches the listener. The duration is a whole number from 1 to 120 minutes. Repeating a start cannot extend an existing lease. A safety refusal returns HTTP 409 with the current state.
 
-The response includes `mode` (`off`, `idle`, or `unknown`), `available`, `assertion_active`, `reason`, `remaining_seconds`, `power_source`, and `battery_percent`. Only `assertion_active: true` is evidence that the macOS idle sleep assertion is active. `null` means unverified. Telemetry releases the assertion at 20% battery or below, at serious or critical thermal pressure, on failed observation, when the last observed registered agent exits, or at the deadline. A legacy Codex App display snapshot alone cannot establish liveness. macOS enforces a watchdog of at most 16 seconds between successful checks. Renewal stays within the original deadline. A restarted dashboard starts off. `closed_display_supported` is always `false`.
+The response includes `mode` (`off`, `idle`, or `unknown`), `available`, `assertion_active`, `reason`, `remaining_seconds`, `power_source`, and `battery_percent`. Only `assertion_active: true` is evidence that the macOS idle sleep assertion is active. `null` means unverified. Telemetry releases the assertion at 20% battery or below, at serious or critical thermal pressure, on failed observation, when the last observed registered agent exits, or at the deadline. A legacy Codex App display snapshot alone cannot establish liveness. macOS enforces a watchdog of at most 16 seconds between successful checks. Renewal stays within the original deadline. A restarted dashboard starts off. `closed_display_supported` is normally `false`.
+
+API 85 enables the native connection only when the signed helper has been separately installed and Telemetry starts with `ORRERY_CLOSED_DISPLAY_HELPER=1`. The client and its parent directories must be root-owned, XPC peers must satisfy signing requirements, and broker recovery must finish before `closed_display_supported` becomes `true`. `POST {"mode":"closed","minutes":60}` requests LocalAuthentication consent from the current console user. While waiting, the response is `mode: unknown` with `reason: awaiting_closed_consent`; only an acquired lease reports `mode: closed`. Power and live-agent evidence is rechecked after consent and before committing acquisition. A preceding stop prevents acquisition. The normal Cockpit exposes simulation controls only; it does not automatically show native controls.
+
+The helper independently verifies the UID, lease ID, original hard deadline and 16-second heartbeat deadline. It refuses an existing user sleep override, persists the observed baseline 0 before changing it, and restores before reporting ready after broker restart. Unconfirmed restoration stays `unknown` rather than reporting `off`. The normal installer does not install this helper. Signed distribution, native XPC, closed-display hardware operation and power-setting changes remain unverified. [Helper design and acceptance requirements (Japanese)](travel-mode-closed-preview.md)
 
 | Route | Purpose |
 | --- | --- |

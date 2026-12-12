@@ -80,10 +80,11 @@ class MacPower:
             raise ValueError("invalid thermal observation")
         return ("ac" if ac else "battery", 100 * current // maximum, thermal)
 
-    def acquire(self, seconds):
+    def acquire(self, seconds, *, duration_seconds):
         handle = C.c_uint32()
         if self.io.IOPMAssertionCreateWithDescription(
-                self.kind, self.name, None, None, None, seconds, self.timeout_action, C.byref(handle)):
+                self.kind, self.name, None, None, None, min(seconds, duration_seconds),
+                self.timeout_action, C.byref(handle)):
             raise OSError("idle assertion refused")
         return handle.value
 
@@ -215,14 +216,15 @@ class TravelMode:
             self.last_power, self.reason = sample, reason
             if self.reason is not None:
                 return self._view(False)
-            self.deadline = self.now() + minutes * 60
-            self.watchdog = self.now() + WATCHDOG_SECONDS
             try:
                 # Start the monitor before acquiring a handle that may need
                 # release retries even if the first verification fails.
                 if self.watch:
                     threading.Thread(target=self._watch, args=(generation,), daemon=True).start()
-                self.handle = self.power.acquire(WATCHDOG_SECONDS)
+                self.handle = self.power.acquire(WATCHDOG_SECONDS, duration_seconds=minutes * 60)
+                now = self.now()
+                self.deadline = now + minutes * 60
+                self.watchdog = now + WATCHDOG_SECONDS
                 if not self.power.active(self.handle):
                     raise OSError("idle assertion unconfirmed")
             except (OSError, RuntimeError):

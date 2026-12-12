@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from agentstack_mail.models import Message, MessageRecipient
 from agentstack_mail.fresh_child import prepare
+from agentstack_mail.fresh_client import FreshBoundClient
 from agentstack_mail.storage_origin_contract import B1Error
 from dashboard.fresh_backend import Backend
 from dashboard.fresh_readers import Reader
@@ -291,6 +292,37 @@ def test_topology_http_keeps_relations_without_runtime_observation(tmp_path, mon
                     code, _ = await asyncio.to_thread(request, path)
                     assert code == status, path
             assert await snapshot(runtime) == before
+    asyncio.run(run())
+
+
+def test_fresh_http_reader_scope_changes_with_viewer_in_same_instance(tmp_path, monkeypatch):
+    async def run():
+        async with live(tmp_path) as (runtime, people, parent, _):
+            other = await FreshBoundClient.prepare(runtime.root / 'config.json', people[1]['binding_path'],
+                parent.context['endpoint'], client_id=str(uuid4()))
+            first = Backend(parent.path, ROOT)
+            second = Backend(other.path, ROOT)
+            instance = runtime.config['instance_id']
+            paths = ('/api/agents', '/api/graph?all=1', '/api/graph?all=1&topology_only=1')
+            with dashboard(parent, first, monkeypatch, tmp_path) as (module, request):
+                async def scopes():
+                    values = set()
+                    for path in paths:
+                        status, payload = await asyncio.to_thread(request, path)
+                        assert status == 200 and payload['mail_instance_id'] == instance
+                        values.add(payload['mail_reader_scope'])
+                    assert len(values) == 1
+                    return values
+
+                initial = await scopes()
+                assert await scopes() == initial
+                module._FRESH_BACKEND = second  # replace the process-bound viewer on the same HTTP origin
+                assert await scopes() != initial
+                await runtime.core.retire(people[1]['agent_id'])
+                for path in paths:
+                    status, payload = await asyncio.to_thread(request, path)
+                    assert status == 409 and payload['error_code'] == 'ACTOR_RETIRED'
+                    assert 'mail_reader_scope' not in payload
     asyncio.run(run())
 
 

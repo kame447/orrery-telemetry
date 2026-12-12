@@ -27,6 +27,17 @@ def test_antigravity_model_only_footer_requires_the_framed_editor(lines, draft):
     assert frame(METADATA, lines, "%1").draft == draft
 
 
+@pytest.mark.parametrize(("effort", "empty"), [
+    ("ultra", True), ("persistent", True), ("invented", False),
+    ("persistent draft", False),
+])
+def test_codex_known_effort_footer_without_context_keeps_unknown_rows_blocked(effort, empty):
+    # Synthetic variants of the existing native footer, not a new live capture.
+    lines = ["", "› ", "", f"  gpt-6.3-astra {effort} · /fixture/work"]
+    metadata = METADATA.removesuffix("python") + "codex"
+    assert frame(metadata, lines, "%1").empty is empty
+
+
 def test_antigravity_accept_edits_hint_is_empty_at_the_starting_caret():
     hint = "Accept-edits mode: file edits auto-approved (shift+tab to cycle)"
     lines = [BORDER, f"> {hint}", BORDER, "accept-edits · Gemini 3.8 Flash (Low) · low"]
