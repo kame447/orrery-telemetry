@@ -258,3 +258,28 @@ def test_working_folder_refusal_adds_safe_failure_and_one_log(
     assert len(log) == 1
     assert "name=FixtureCurie provider=claude stage=settings code=launch_folder" in log[0]
     assert "private-folder" not in log[0]
+
+
+def test_named_codex_parallel_previews_pin_distinct_homes(monkeypatch, preview_env):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from types import SimpleNamespace
+    directory, _ = preview_env
+    homes = {key: directory / key for key in ('personal', 'lab')}
+    monkeypatch.setattr(server, 'named_codex_providers', lambda: [
+        SimpleNamespace(provider_name='codex:' + key, codex_home=home)
+        for key, home in homes.items()])
+    monkeypatch.setattr(server.codex_models, 'resolve_launcher', lambda:
+                        server.codex_models.LauncherPolicy(binary='/selected/codex', version=(0, 160, 1)))
+    def preview(key):
+        return server.do_spawn({'standalone': True, 'task': 'review', 'dir': str(directory),
+                                'provider': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'high',
+                                'codex_account': key, 'dry_run': True})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(zip(homes, pool.map(preview, homes)))
+    for key, result in results.items():
+        assert result['ok'], result
+        assert result['launcher_env']['CODEX_HOME'] == str(homes[key])
+        assert result['launcher_env']['AGENTSTACK_NAMED_CODEX_ID'] == key
+    assert Path(server.os.environ['CODEX_HOME']) == directory / 'codex'
+    assert not preview('unknown')['ok']

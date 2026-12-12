@@ -523,3 +523,116 @@ def test_antigravity_version_gate_rejects_unproven_safe_support(code, stdout, st
     assert calls[0][0][-1] == "--version"
     assert calls[0][1]["stdin"] == subprocess.DEVNULL
     assert calls[0][1]["encoding"] == "utf-8"
+
+
+def test_codex_named_accounts_keep_quota_cache_keys_separate(tmp_path):
+    from dashboard.quotas.service import QuotaService
+
+    personal, lab = tmp_path / 'personal', tmp_path / 'lab'
+    personal.mkdir()
+    lab.mkdir()
+    calls = []
+
+    def reader(command, *, timeout, codex_home):
+        calls.append(codex_home)
+        return {'rateLimits': {'primary': {'usedPercent': 20 if codex_home == personal else 80,
+                                          'windowDurationMins': 300}}}
+
+    service = QuotaService([
+        CodexQuotaProvider(account_id='personal', codex_home=personal, reader=reader),
+        CodexQuotaProvider(account_id='lab', codex_home=lab, reader=reader),
+    ])
+    entries = {item['provider']: item for item in service.read_all()['providers']}
+    assert entries['codex:personal']['buckets'][0]['remaining_percent'] == 80
+    assert entries['codex:lab']['buckets'][0]['remaining_percent'] == 20
+    service.read_all()
+    assert sorted(calls) == sorted([personal, lab])
+
+
+def test_codex_named_account_probe_uses_private_subprocess_environment(monkeypatch, tmp_path):
+    import os
+    home = tmp_path / 'lab'
+    home.mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'default'))
+    monkeypatch.setenv('OPENAI_API_KEY', 'synthetic-not-a-real-key')
+    seen = {}
+
+    def fail(*args, **kwargs):
+        seen.update(kwargs['env'])
+        raise OSError('fixture')
+
+    monkeypatch.setattr(codex_quota.subprocess, 'Popen', fail)
+    with pytest.raises(OSError):
+        codex_quota._read_app_server_rate_limits('codex-fixture', timeout=1, codex_home=home)
+    assert seen['CODEX_HOME'] == str(home)
+    assert 'OPENAI_API_KEY' not in seen
+    assert os.environ['CODEX_HOME'] == str(tmp_path / 'default')
+    assert os.environ['OPENAI_API_KEY'] == 'synthetic-not-a-real-key'
+
+
+def test_codex_named_account_requires_explicit_valid_id_and_home(tmp_path):
+    for kwargs in ({'account_id': 'lab'}, {'codex_home': tmp_path},
+                   {'account_id': '../lab', 'codex_home': tmp_path}):
+        with pytest.raises(ValueError):
+            CodexQuotaProvider(**kwargs)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX account home permissions")
+def test_named_codex_registry_requires_private_nonlinked_homes(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import named_codex_providers
+    root = tmp_path / 'accounts'
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv('AGENTSTACK_CODEX_ACCOUNTS_DIR', str(root))
+    home = root / 'lab'
+    home.mkdir(mode=0o700)
+    for file, contents in [('account.json', '{"email":"lab@example.test"}'),
+                           ('auth.json', '{}')]:
+        path = home / file
+        path.write_text(contents)
+        path.chmod(0o600)
+    (root / 'linked').symlink_to(home, target_is_directory=True)
+    providers = named_codex_providers()
+    assert [p.provider_name for p in providers] == ['codex:lab']
+    assert providers[0].expected_email == 'lab@example.test'
+    assert providers[0].codex_home == home
+    assert 'codex:lab' in [p.provider_name for p in build_default_service().providers]
+    (home / 'auth.json').unlink()
+    (home / 'auth.json').symlink_to(home / 'account.json')
+    assert named_codex_providers() == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+def test_codex_enrollment_isolated_and_never_overwrites(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import register_account, named_codex_providers
+    default = tmp_path / 'default'
+    default.mkdir()
+    (default / 'auth.json').write_text('existing-fixture')
+    monkeypatch.setenv('CODEX_HOME', str(default))
+    monkeypatch.setenv('OPENAI_API_KEY', 'fake')
+    root = tmp_path / 'accounts'
+    def login(argv, *, env, check):
+        assert argv == ['fixture', 'login'] and check
+        assert 'OPENAI_API_KEY' not in env
+        from pathlib import Path
+        auth = Path(env['CODEX_HOME']) / 'auth.json'
+        auth.write_text('{}')
+        auth.chmod(0o600)
+    def identify(command, **kwargs):
+        assert kwargs['identity_only'] is True
+        if 'codex_home' not in kwargs:
+            return {'email': 'personal@example.test'}
+        assert kwargs['codex_home'] == root / 'lab'
+        return {'email': 'lab@example.test'}
+    register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
+    assert [p.provider_name for p in named_codex_providers(root)] == ['codex:lab']
+    assert (default / 'auth.json').read_text() == 'existing-fixture'
+    with pytest.raises(FileExistsError):
+        register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
+
+
+def test_account_enrollment_uses_validated_launcher_despite_stale_override(monkeypatch):
+    from dashboard import codex_models
+    from dashboard.quotas.codex_accounts import resolve_account_cli
+    monkeypatch.setenv('AGENTSTACK_CODEX_BIN', '/missing/stale/codex')
+    monkeypatch.setattr(codex_models, 'resolve_launcher', lambda: codex_models.LauncherPolicy('/installed/codex', (0, 177, 1)))
+    assert resolve_account_cli() == '/installed/codex'

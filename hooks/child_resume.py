@@ -2473,6 +2473,17 @@ def _carry_hook_approvals(
         return 0
     candidates: dict[str, set[tuple[str, str | None]]] = {}
     for home in homes:
+        # A named account must not import approvals from another credential home.
+        recorded = home / CODEX_SOURCE_HOME_RECORD
+        try:
+            source = Path(recorded.read_text(encoding="utf-8").strip())
+            if (source / "account.json").is_file() and source.resolve() != user_home.resolve():
+                continue
+            if (user_home / "account.json").is_file() and source.resolve() != user_home.resolve():
+                continue
+        except OSError:
+            if (user_home / "account.json").is_file():
+                continue
         for key, entry in _approved_hooks_from_home(home).items():
             candidates.setdefault(key, set()).add(
                 (entry["trusted_hash"], entry.get("trusted_content_hash")))
@@ -3358,6 +3369,8 @@ def _build_home_unlocked(
                     plugin["enabled"] = False
             config_text = _emit_toml(config)
         config = _toml().loads(config_text)
+        if os.environ.get("AGENTSTACK_NAMED_CODEX_HOME"):
+            config["cli_auth_credentials_store"] = "file"
         _restore_codex_workspace_trust(config, work_dir, workspace_trust)
         if tools is not None:
             try:
@@ -3438,9 +3451,23 @@ def build_home(
         workspace_trust = None
         if standalone and os.path.lexists(_state):
             raise ValueError("the standalone Codex name already has child state")
+        named = os.environ.get("AGENTSTACK_NAMED_CODEX_HOME")
+        if named and not _state.exists():
+            raise ValueError("named Codex account requires retained child state")
         if _state.exists():
             state = _load_state(_state)
             _check_tools_change(state, _state)
+            pinned = state.get("named_codex_home")
+            if pinned and (not named or pinned != named):
+                raise ValueError("named Codex account cannot be changed or implicitly resumed")
+            if named:
+                _validate_identity(state, agent_name=child, project_key=project_key, program="codex")
+                if source.resolve() != Path(named).resolve():
+                    raise ValueError("named Codex home mismatch")
+                # This state survives cleanup of the generated home.
+                state["named_codex_home"] = named
+                state["named_codex_id"] = os.environ.get("AGENTSTACK_NAMED_CODEX_ID", "")
+                _atomic_json(_state, state)
             if (state.get("agent_name") == child and _same_project(state.get("project_key"), project_key)
                     and state.get("provider") == "codex" and state.get("retired_at")
                     and _retained_shape(state)):

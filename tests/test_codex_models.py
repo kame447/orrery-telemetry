@@ -887,3 +887,23 @@ for line in sys.stdin:
 """)
     binary.chmod(0o755)
     assert models._query_cli_models(str(binary)) == [{"model": "gpt-first"}, {"model": "gpt-last"}]
+
+
+def test_named_account_metadata_does_not_use_default_or_stale_catalog(tmp_path, monkeypatch):
+    default_cache = cache([row('gpt-personal')])
+    lab = tmp_path / 'lab'
+    lab.mkdir()
+    path = lab / 'models_cache.json'
+    def write(age):
+        path.write_text(json.dumps({'fetched_at': datetime.fromtimestamp(NOW-age, timezone.utc).isoformat(),
+                                   'models': [row('gpt-lab')]}))
+    assert models.named_account_model_metadata(lab) == {}
+    write(0)
+    assert list(models.named_account_model_metadata(lab)) == ['gpt-lab']
+    assert list(models.discover_models()) == ['gpt-personal']
+    write(7200)
+    assert models.named_account_model_metadata(lab) == {}
+    if os.name == 'posix':
+        path.unlink()
+        path.symlink_to(default_cache)
+        assert models.named_account_model_metadata(lab) == {}

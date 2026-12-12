@@ -441,11 +441,13 @@ def _read_cache(path: Path, now: float,
         return {}
 
 
-def _catalog_paths() -> tuple[Path, Path] | None:
-    root = Path(os.environ.get("CODEX_HOME", "").strip() or "~/.codex").expanduser()
+def _catalog_paths(codex_home: Path | None = None) -> tuple[Path, Path] | None:
+    root = codex_home if codex_home is not None else Path(os.environ.get("CODEX_HOME", "").strip() or "~/.codex").expanduser()
     if not root.is_absolute():
         return None
     primary = root / "models_cache.json"
+    if codex_home is not None and primary.is_symlink():
+        return None  # named accounts may not borrow another profile cache
     target = _cache_open_path(primary)
     if target is None:
         return None
@@ -457,10 +459,11 @@ def _catalog_paths() -> tuple[Path, Path] | None:
 def discover_models(now: float | None = None,
                     hidden_out: set[str] | None = None,
                     snapshot_out: list[CacheSnapshot] | None = None, *,
-                    preferred_version: tuple[int, int, int] | None = None) -> dict[str, EffortPolicy]:
+                    preferred_version: tuple[int, int, int] | None = None,
+                    codex_home: Path | None = None) -> dict[str, EffortPolicy]:
     """Read local metadata only; never start a CLI from the discovery reader."""
     try:
-        paths = _catalog_paths()
+        paths = _catalog_paths(codex_home) if codex_home is not None else _catalog_paths()
         if paths is None:
             return {}
         primary, private = paths
@@ -490,6 +493,18 @@ def discover_models(now: float | None = None,
         return policies
     except (OSError, RuntimeError, ValueError):
         return {}
+
+
+def named_account_model_metadata(codex_home: Path, now: float | None = None) -> dict[str, EffortPolicy]:
+    """Fresh observed per-home candidates only; not an authorization decision.
+
+    No default/bundled model fallback for an unobserved named account.
+    """
+    snapshots: list[CacheSnapshot] = []
+    policies = discover_models(now, snapshot_out=snapshots, codex_home=codex_home)
+    if not snapshots or not snapshots[0].fresh:
+        return {}
+    return policies
 
 
 def _query_cli_models(binary: str) -> list[dict] | None:
