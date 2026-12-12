@@ -154,7 +154,8 @@ def _shortest_valid_window_duration(record: Mapping[str, Any]) -> int:
 
 def _read_app_server_rate_limits(command: str, *, timeout: float,
                                  codex_home: Path | None = None,
-                                 expected_email: str | None = None) -> dict[str, Any]:
+                                 expected_email: str | None = None,
+                                 identity_only: bool = False) -> dict[str, Any]:
     env = None
     if codex_home is not None:
         # Explicit profiles must not accidentally inherit an API-key login.
@@ -205,14 +206,16 @@ def _read_app_server_rate_limits(command: str, *, timeout: float,
         )
         _read_response(responses, 1, deadline)
         _write_message(process, {"method": "initialized"})
-        if expected_email is not None:
+        if expected_email is not None or identity_only:
             _write_message(process, {"id": 3, "method": "account/read",
                                      "params": {"refreshToken": False}})
             identity = _read_response(responses, 3, deadline)
             account = identity.get("account") if isinstance(identity, dict) else None
             if (not isinstance(account, dict) or account.get("type") != "chatgpt"
-                    or account.get("email") != expected_email):
+                    or (expected_email is not None and account.get("email") != expected_email)):
                 raise RuntimeError("named Codex account identity mismatch")
+            if identity_only:
+                return {"email": account.get("email")}
         _write_message(process, {"id": 2, "method": "account/rateLimits/read"})
         result = _read_response(responses, 2, deadline)
         if not isinstance(result, dict):

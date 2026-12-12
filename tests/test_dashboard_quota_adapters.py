@@ -599,3 +599,30 @@ def test_named_codex_registry_requires_private_nonlinked_homes(tmp_path, monkeyp
     (home / 'auth.json').unlink()
     (home / 'auth.json').symlink_to(home / 'account.json')
     assert named_codex_providers() == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+def test_codex_enrollment_isolated_and_never_overwrites(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import register_account, named_codex_providers
+    default = tmp_path / 'default'
+    default.mkdir()
+    (default / 'auth.json').write_text('existing-fixture')
+    monkeypatch.setenv('CODEX_HOME', str(default))
+    monkeypatch.setenv('OPENAI_API_KEY', 'fake')
+    root = tmp_path / 'accounts'
+    def login(argv, *, env, check):
+        assert argv == ['fixture', 'login'] and check
+        assert 'OPENAI_API_KEY' not in env
+        from pathlib import Path
+        auth = Path(env['CODEX_HOME']) / 'auth.json'
+        auth.write_text('{}')
+        auth.chmod(0o600)
+    def identify(command, **kwargs):
+        assert kwargs['identity_only'] is True
+        assert kwargs['codex_home'] == root / 'lab'
+        return {'email': 'lab@example.test'}
+    register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
+    assert [p.provider_name for p in named_codex_providers(root)] == ['codex:lab']
+    assert (default / 'auth.json').read_text() == 'existing-fixture'
+    with pytest.raises(FileExistsError):
+        register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
