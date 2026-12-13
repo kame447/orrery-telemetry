@@ -12003,17 +12003,36 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
 
     # Only a complete composer suffix can supersede old modal text. Numbered
     # choices use the same pointer, but are not an ordinary input prompt.
-    def codex_footer_rows(rows):
-        # Codex 0.175 frames the input with a rule on each side. The border
-        # under the prompt belongs to the input box, not to the status fields.
-        # The blank separator is kept: it distinguishes a composer from a draft.
+    def codex_activity_footer(rows, index, prompt):
+        # Keep the paired frame as evidence of a real composer and pass its
+        # width to the shared footer parser. Without it, a wrapped task label
+        # immediately below the lower rule is rejected as an unseparated draft.
         start = next((i for i, row in enumerate(rows) if row.strip()), len(rows))
+        frame_width = 0
         if start < len(rows) and rule(rows[start]):
-            return rows[:start] + rows[start + 1:]
-        return rows
+            top = lines[index - 1].rstrip() if index else ""
+            if (start == 0 and index - 1 not in fenced_rows
+                    and re.fullmatch(r"─{8,}", top) and rows[start].rstrip() == top):
+                frame_width = len(top)
+            rows = rows[:start] + rows[start + 1:]
+        # In a framed Codex composer the native shortcut footer alternates
+        # between "? for shortcuts" and "esc to interrupt" during work.
+        # Validate the whole footer using the shared parser, not a substring
+        # in arbitrary output. This is display evidence, not compact readiness.
+        interrupted = False
+        end = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip()), None)
+        if frame_width and end is not None and re.fullmatch(
+                r"  ← for agents · esc to interrupt(?: +⚠ \d+ warnings? · f2 to view)?",
+                rows[end].rstrip()):
+            rows = list(rows)
+            rows[end] = rows[end].replace("esc to interrupt", "? for shortcuts", 1)
+            interrupted = True
+        footer = codex_composer_footer(rows, prompt, frame_width=frame_width)
+        return footer, bool(footer and interrupted)
 
     composer = None
     verified_codex = None
+    codex_interrupt_footer = False
     codex_warning_suffix = claude_warning_suffix = False
     for index in range(len(lines) - 1, max(-1, len(lines) - CODEX_PROMPT_ROWS - 1), -1):
         # Draft lines are indented, even when they quote a terminal prompt.
@@ -12023,7 +12042,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
         suffix = lines[index + 1:]
         is_codex = lines[index].startswith(("›", "»"))
         if is_codex:
-            verified_codex = codex_composer_footer(codex_footer_rows(suffix), prompt[1])
+            verified_codex, codex_interrupt_footer = codex_activity_footer(suffix, index, prompt[1])
             if verified_codex is None:
                 start = index + 1
                 if not _codex_empty_prompt(prompt[1]):
@@ -12033,7 +12052,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
                 warning = _notice_rows(lines, fenced_rows, start, _CODEX_USAGE_WARNING_RE, limit=5)
                 if warning:
                     footer = [row for i, row in enumerate(suffix, index + 1) if i not in warning]
-                    verified_codex = codex_composer_footer(codex_footer_rows(footer), prompt[1])
+                    verified_codex, codex_interrupt_footer = codex_activity_footer(footer, index, prompt[1])
                     codex_warning_suffix = verified_codex is not None
             if verified_codex:
                 composer = index
@@ -12147,6 +12166,8 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             ):
                 return "work", row
             break
+        if codex_interrupt_footer:
+            return "work", ""
         if extended_codex_footer or codex_warning_suffix:
             return "wait", ""
         # The generic scan may only see work below the newest wrapped warning.
