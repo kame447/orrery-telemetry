@@ -18,6 +18,7 @@ NOW = 1_800_000_000.0
 
 @pytest.fixture(autouse=True)
 def isolated_catalog(monkeypatch, tmp_path):
+    monkeypatch.setattr(models, "_LAUNCHER_CHOICES", None)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     monkeypatch.setenv("AGENTSTACK_HOME", str(tmp_path / "stack"))
     monkeypatch.delenv("AGENTSTACK_CODEX_MODELS", raising=False)
@@ -328,7 +329,7 @@ def test_duplicates_are_deduplicated_but_conflicting_efforts_fall_back():
     assert models.resolve_catalog().source == "bundled"
 
 
-@pytest.mark.parametrize("bad_levels", [None, "high", [{}], [{"effort": []}], [{"effort": "not-an-effort"}]])
+@pytest.mark.parametrize("bad_levels", [None, "high", [{}], [{"effort": []}]])
 def test_changed_effort_schema_never_advertises_unvalidated_tiers(bad_levels):
     cache([row("gpt-future", supported_reasoning_levels=bad_levels)])
     assert "gpt-future" not in models.resolve_catalog().models
@@ -473,6 +474,7 @@ def test_explicit_allowlist_keeps_a_model_the_cache_hides(monkeypatch):
 @pytest.mark.parametrize("version", [(0, 158, 0), (0, 159, 0), (0, 159, 1), (1, 0, 0), None])
 def test_cli_version_caps_default_and_cache_can_lower_it(monkeypatch, version):
     monkeypatch.setattr(models, "cli_version", lambda: version)
+    monkeypatch.setattr(models, "resolve_launcher", lambda: models.LauncherPolicy(version=version))
     for client, rows in [("0.159.1", [row()]), ("0.158.0", [row("gpt-6-sol")]),
                          ("0.159.0", [row()]), ("0.157.0", [row("gpt-6-sol")])]:
         cache(rows, client_version=client)
@@ -887,3 +889,107 @@ for line in sys.stdin:
 """)
     binary.chmod(0o755)
     assert models._query_cli_models(str(binary)) == [{"model": "gpt-first"}, {"model": "gpt-last"}]
+
+
+def test_older_writer_keeps_recent_launcher_choices_without_extending_their_lifetime(monkeypatch):
+    model = "gpt-9-astra"
+    cache([row(), row(model, ("medium", "high"))], client_version="0.159.1", age=60)
+    assert model in models.provider_catalog()["models"]
+    cache([row("gpt-6-sol")], client_version="0.99.0")
+    monkeypatch.setattr(models, "_probe_launcher", lambda: pytest.fail("launcher already resolved"))
+    provider = models.provider_catalog()
+    assert model in provider["models"]
+    assert provider["model_efforts"][model] == ["medium", "high"]
+    assert provider["default_model"] == "gpt-6-sol"
+    assert models.normalize_model("astra") == model
+    assert model in models.resolve_catalog(NOW + 240).models
+    assert model not in models.resolve_catalog(NOW + 241).models
+
+
+
+def test_older_writer_cannot_relist_a_removed_launcher_model():
+    model = "gpt-9-astra"
+    cache([row(), row(model)], client_version="0.159.1")
+    assert model in models.provider_catalog()["models"]
+    cache([row()], client_version="0.159.1")
+    assert model not in models.provider_catalog()["models"]
+    cache([row(), row(model)], client_version="0.158.0")
+    assert model not in models.provider_catalog()["models"]
+    with pytest.raises(ValueError, match="no eligible astra"):
+        models.normalize_model("astra")
+
+
+
+def test_older_writer_cannot_restore_hidden_bundled_models():
+    cache([row(), row("gpt-5.6-sol", visibility="hide"), row("gpt-6-sol", visibility="hide")],
+          client_version="0.159.1")
+    assert "gpt-5.6-sol" not in models.provider_catalog()["models"]
+    cache([row("gpt-6-sol"), row("gpt-5.6-sol")], client_version="0.158.0")
+    provider = models.provider_catalog()
+    assert "gpt-5.6-sol" not in provider["models"] + provider["overflow_models"]
+    assert "gpt-6-sol" not in provider["models"]
+
+
+
+@pytest.mark.parametrize("change", ["same", "newer", "unknown", "hidden", "identity", "home", "launcher",
+                                    "allowlist", "missing", "broken", "stale"])
+def test_launcher_choices_do_not_cross_catalog_boundaries(monkeypatch, tmp_path, change):
+    model = "gpt-9-astra"
+    path = cache([row(), row(model)], client_version="0.159.1", identity="first")
+    assert model in models.resolve_catalog().models
+    if change == "home":
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other"))
+    if change == "launcher":
+        monkeypatch.setattr(models, "cli_version", lambda: (0, 158, 0))
+    if change == "allowlist":
+        monkeypatch.setenv("AGENTSTACK_CODEX_MODELS", models.DEFAULT_MODEL)
+    version = {"same": "0.159.1", "newer": "0.160.0", "unknown": "invalid"}.get(change, "0.155.0")
+    rows = [row(), row(model, visibility="hide")] if change == "hidden" else [row()]
+    cache(rows, client_version=version, identity="second" if change == "identity" else "first",
+          age=models.CACHE_TTL_SECONDS + 1 if change == "stale" else 0)
+    if change == "missing":
+        path.unlink()
+    if change == "broken":
+        path.write_text("{")
+    assert model not in models.resolve_catalog().models
+    if change in ("same", "hidden"):
+        cache([row()], client_version="0.155.0", identity="first")
+        assert model not in models.resolve_catalog().models
+
+
+
+def test_unknown_reasoning_tier_keeps_the_model_and_is_not_advertised():
+    cache([row("gpt-9-astra", ("low", "high", "xhigh", "future-tier")),
+           row("gpt-9-perpetual", ("future-tier",))])
+    catalog = models.resolve_catalog()
+    assert "gpt-9-astra" in catalog.models and "gpt-9-perpetual" in catalog.models
+    assert catalog.efforts["gpt-9-astra"] == models.EffortPolicy(
+        ("low", "high", "xhigh"), models.DEFAULT_EFFORT)
+    assert catalog.efforts["gpt-9-perpetual"] == models.EffortPolicy((), "")
+    provider = models.provider_catalog()
+    assert "future-tier" not in provider["model_efforts"]["gpt-9-astra"]
+    assert provider["model_efforts"]["gpt-9-perpetual"] == []
+
+
+
+@pytest.mark.parametrize("efforts, default, expected", [
+    (("low", "xhigh"), "future-tier", models.DEFAULT_EFFORT),
+    (("low", "high"), "future-tier", ""),
+    (("low", "high"), "ultra", ""),
+])
+def test_default_reasoning_tier_absent_from_supported_is_left_to_codex(efforts, default, expected):
+    data = row("gpt-9-astra", efforts)
+    data["default_reasoning_level"] = default
+    cache([data])
+    assert models.resolve_catalog().efforts["gpt-9-astra"] == models.EffortPolicy(efforts, expected)
+
+
+
+def test_provider_resolves_one_launcher_for_version_and_availability(monkeypatch):
+    from unittest.mock import Mock
+    launcher = Mock(return_value=models.LauncherPolicy("fixture", (0, 158, 0)))
+    monkeypatch.setattr(models, "resolve_launcher", launcher)
+    provider = models.provider_catalog()
+    assert provider["default_model"] == models.FALLBACK_MODEL
+    assert provider["harnesses"][0]["available"]
+    launcher.assert_called_once_with()
