@@ -273,6 +273,7 @@ class Manager:
         self.transition = False
         self.idle_since = clock()
         self.retry_after = {}
+        self.owned_pids = {}
         self.closed = threading.Event()
         if adopt:
             active = [m for m in models if self.system.state(m) not in ("inactive", "failed")]
@@ -401,13 +402,14 @@ class Manager:
             return 202, self._snapshot()
 
     def _begin(self, action, model_id, *, automatic=False):
+        ready_model = self.current_model if self.phase == "ready" else None
         self.transition = True
         self.requested_model = model_id if action == "load" else None
         self.phase = "loading" if action == "load" else "stopping"
         self.error = None
         self.operation = {"id": secrets.token_hex(8), "status": "running", "action": action,
                           "model": model_id, "error": None, "automatic": automatic}
-        threading.Thread(target=self._operate, args=(action, model_id, automatic), daemon=True).start()
+        threading.Thread(target=self._operate, args=(action, model_id, ready_model), daemon=True).start()
 
     def _wait(self, predicate, seconds):
         deadline = self.clock() + seconds
@@ -418,31 +420,41 @@ class Manager:
         return False
 
     def _unload(self, model, *, protect_sessions=True):
-        if self.system.state(model) in ("inactive", "failed") and not self.system.unit_pids(model):
-            with self.condition:
-                self.current_model = None
-            return
-        if protect_sessions and self.busy_sessions(model):
-            raise LifecycleError("The current model still has active local agent sessions.", 409)
-        if self.system.direct_clients(model):
-            raise LifecycleError("The current model has an active direct connection.", 409)
-        pids = self.system.unit_pids(model)
-        self.system.stop(model)
-        if not self._wait(lambda: self.system.state(model) in ("inactive", "failed")
-                          and not (self.system.compute_pids() & pids), self.stop_seconds):
+        unit_pids = self.system.unit_pids(model)
+        pids = self.owned_pids.setdefault(model.id, set())
+        pids.update(unit_pids)
+        if self.system.state(model) not in ("inactive", "failed") or unit_pids:
+            if protect_sessions and self.busy_sessions(model):
+                raise LifecycleError("The current model still has active local agent sessions.", 409)
+            if self.system.direct_clients(model):
+                raise LifecycleError("The current model has an active direct connection.", 409)
+            self.system.stop(model)
+
+        def released():
+            remaining = self.system.unit_pids(model)
+            pids.update(remaining)
+            return (self.system.state(model) in ("inactive", "failed") and not remaining
+                    and not (self.system.compute_pids() & pids))
+
+        if not self._wait(released, self.stop_seconds):
             raise LifecycleError("The model did not stop and release its GPU resources in time.")
         # Querying memory must succeed before claiming release or starting another model.
         self.system.gpu()
         with self.condition:
             self.current_model = None
+            self.owned_pids.pop(model.id, None)
 
     def _load(self, model):
         if self.system.compute_pids():
             raise LifecycleError("The GPU is occupied by another compute job.", 409)
         if self.system.gpu()["free_mib"] < model.required_free_mib:
             raise LifecycleError("There is not enough free GPU memory for this model.", 409)
-        self.system.start(model)
+        # Starting can succeed even if its acknowledgement or readiness check
+        # fails. Retain ownership until cleanup confirms the resources released.
+        with self.condition:
+            self.current_model = model.id
         try:
+            self.system.start(model)
             if not self._wait(lambda: self.system.state(model) == "active" and self.system.ready(model),
                               self.startup_seconds):
                 raise LifecycleError("The model did not become ready before the startup timeout.")
@@ -451,10 +463,8 @@ class Manager:
             if not self.system.direct_clients(model):
                 self._unload(model, protect_sessions=False)
             raise
-        with self.condition:
-            self.current_model = model.id
 
-    def _operate(self, action, model_id, automatic):
+    def _operate(self, action, model_id, ready_model):
         try:
             with self.condition:
                 old = self.models.get(self.current_model)
@@ -473,7 +483,8 @@ class Manager:
             message = str(exc) if isinstance(exc, LifecycleError) else "The local model operation failed."
             with self.condition:
                 self.error = message
-                self.phase = "ready" if self.current_model and isinstance(exc, LifecycleError) and exc.status == 409 else "error"
+                self.phase = ("ready" if self.current_model and self.current_model == ready_model
+                              and isinstance(exc, LifecycleError) and exc.status == 409 else "error")
                 self.operation.update(status="failed", error=message,
                                       http_status=exc.status if isinstance(exc, LifecycleError) else 503)
         finally:

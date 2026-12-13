@@ -297,6 +297,36 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(status["phase"], "error")
         self.assertEqual(self.system.events, [("start", A.id), ("stop", A.id)])
 
+    def test_failed_start_and_cleanup_can_be_unloaded_from_controls(self):
+        self.system.healthy.clear()
+        self.system.stop_allowed.clear()
+        self.manager.control({"action": "load", "model": A.id})
+        status = self.settle()
+        self.assertEqual(status["phase"], "error")
+        self.assertEqual(status["current_model"], A.id)
+        row = next(row for row in status["models"] if row["id"] == A.id)
+        self.assertEqual(row["state"], "error")
+        self.assertTrue(row["can_unload"])
+        self.assertEqual(status["gpu"]["used_mib"], 20000)
+
+        # A busy-client conflict must not promote an unready service to ready.
+        self.system.direct.add(A.id)
+        self.manager.control({"action": "unload", "model": A.id})
+        status = self.settle()
+        self.assertEqual(status["phase"], "error")
+        self.assertEqual(status["operation"]["http_status"], 409)
+        self.system.direct.clear()
+
+        self.system.stop_allowed.set()
+        code, _ = self.manager.control({"action": "unload", "model": A.id})
+        self.assertEqual(code, 202)
+        status = self.settle()
+        self.assertEqual(status["phase"], "idle")
+        self.assertIsNone(status["current_model"])
+        self.assertEqual(status["operation"]["status"], "succeeded")
+        self.assertEqual(status["gpu"]["used_mib"], 0)
+        self.assertEqual(self.system.events, [("start", A.id), ("stop", A.id), ("stop", A.id)])
+
     def test_gpu_release_is_checked_even_after_unit_is_inactive(self):
         with self.manager.request(A.id):
             pass
@@ -304,6 +334,16 @@ class ManagerTests(unittest.TestCase):
         self.manager.control({"action": "load", "model": B.id})
         self.assertEqual(self.settle()["phase"], "error")
         self.assertNotIn(("start", B.id), self.system.events)
+        self.manager.control({"action": "unload", "model": A.id})
+        status = self.settle()
+        self.assertEqual(status["phase"], "error")
+        self.assertEqual(status["current_model"], A.id)
+        self.assertTrue(next(row for row in status["models"] if row["id"] == A.id)["can_unload"])
+        self.system.stale_pids.clear()
+        self.manager.control({"action": "unload", "model": A.id})
+        status = self.settle()
+        self.assertEqual(status["phase"], "idle")
+        self.assertIsNone(status["current_model"])
 
     def test_exception_releases_request_lease(self):
         with self.assertRaises(RuntimeError):
