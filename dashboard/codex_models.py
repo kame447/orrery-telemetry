@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -234,6 +235,40 @@ class CacheSnapshot:
     fresh: bool
     client_version: tuple[int, int, int] | None = None
     timestamp: float = 0.0
+    scope: tuple = ()
+
+
+_CATALOG_LOCK = threading.Lock()
+_LAUNCHER_CHOICES: tuple[CacheSnapshot, dict[str, EffortPolicy], set[str]] | None = None
+
+
+def _retain_launcher_choices(snapshot: CacheSnapshot | None, discovered: dict[str, EffortPolicy],
+                             hidden: set[str], version: tuple[int, int, int] | None, now: float) -> frozenset[str]:
+    """Keep the launcher's menu and return presence evidence for default selection."""
+    global _LAUNCHER_CHOICES
+    if not (snapshot and snapshot.fresh and snapshot.client_version and version):
+        _LAUNCHER_CHOICES = None
+    elif snapshot.client_version == version:
+        extras = {m: p for m, p in discovered.items() if m not in DEFAULT_MODELS}
+        _LAUNCHER_CHOICES = (snapshot, extras, hidden.copy())
+    elif _LAUNCHER_CHOICES is not None:
+        previous, extras, withheld = _LAUNCHER_CHOICES
+        if (snapshot.client_version < version == previous.client_version
+                and snapshot.scope == previous.scope
+                and 0 <= now - previous.timestamp <= CACHE_TTL_SECONDS):
+            # Older writers can withdraw choices, never restore removed ones.
+            # Remember bundled hides too, since those IDs can bypass discovery.
+            withheld.update(hidden.intersection(DEFAULT_MODELS))
+            hidden.update(withheld)
+            for model in snapshot.models - discovered.keys():
+                extras.pop(model, None)
+            for model in tuple(discovered):
+                if model not in DEFAULT_MODELS or model in hidden:
+                    del discovered[model]
+            discovered.update(extras)
+            return snapshot.models - (hidden - {DEFAULT_MODEL})
+        _LAUNCHER_CHOICES = None
+    return snapshot.models if snapshot is not None else frozenset()
 
 
 def is_model_id(value: object) -> bool:
@@ -405,17 +440,15 @@ def _read_cache(path: Path, now: float,
             if not is_model_id(model) or not isinstance(levels, list) or len(levels) > 32:
                 continue
             if any(not isinstance(level, dict) or not isinstance(level.get("effort"), str)
-                   or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", level["effort"]) for level in levels):
+                   for level in levels):
                 continue
-            reported = tuple(dict.fromkeys(level["effort"] for level in levels))
-            supported = tuple(effort for effort in reported if effort in EFFORTS)
+            supported = tuple(dict.fromkeys(level["effort"] for level in levels
+                                            if level["effort"] in EFFORTS))
             default = row.get("default_reasoning_level")
-            # New CLI effort values must not hide a model with known choices.
-            # Never advertise a value we cannot pass through ourselves.
-            if (reported and not supported) or (supported and default not in reported):
-                continue
-            usable_default = default if default in supported else (supported[0] if supported else "")
-            policy = EffortPolicy(supported, DEFAULT_EFFORT if DEFAULT_EFFORT in supported else usable_default)
+            # Keep launchable models even when all reported tiers are new.
+            # An unlisted default is left to Codex, never guessed from order.
+            policy = EffortPolicy(supported, DEFAULT_EFFORT if DEFAULT_EFFORT in supported
+                                  else (default if default in supported else ""))
             if model in policies and policies[model] != policy:
                 return {}  # Conflicting duplicate metadata is not a trustworthy snapshot.
             policies[model] = policy
@@ -430,7 +463,9 @@ def _read_cache(path: Path, now: float,
             raw_version = data.get("client_version")
             version = (_parse_version(("codex-cli " + raw_version).encode())
                        if isinstance(raw_version, str) and len(raw_version) <= 64 else None)
-            snapshot_out.append(CacheSnapshot(frozenset(available), data["fetched_at"], fresh, version, fetched.timestamp()))
+            identity = hashlib.sha256(json.dumps(data.get("identity"), sort_keys=True).encode()).digest()
+            snapshot_out.append(CacheSnapshot(frozenset(available), data["fetched_at"], fresh,
+                                              version, fetched.timestamp(), (path, open_path, identity)))
         if not fresh:
             return {}
         if hidden_out is not None:
@@ -671,9 +706,11 @@ def resolve_catalog(now: float | None = None, *, launcher: LauncherPolicy | None
     hidden: set[str] = set()
     snapshots: list[CacheSnapshot] = []
     version = launcher.version if launcher is not None else cli_version()
-    discovered = discover_models(now, hidden, snapshots, preferred_version=version)
-    snapshot = snapshots[0] if snapshots else None
-    available = snapshot.models if snapshot is not None else frozenset()
+    with _CATALOG_LOCK:
+        now = time.time() if now is None else now
+        discovered = discover_models(now, hidden, snapshots, preferred_version=version)
+        snapshot = snapshots[0] if snapshots else None
+        available = _retain_launcher_choices(snapshot, discovered, hidden, version, now)
     policies = {**BUNDLED_EFFORTS, **discovered}
     # Old, still-running CLI sessions overwrite the shared catalog periodically.
     # Trust the binary selected for NEW AGENT over that snapshot's client_version.
@@ -771,7 +808,7 @@ def resolve_effort(model: str, raw: str = "", catalog: ModelCatalog | None = Non
 def provider_catalog() -> dict:
     launcher = resolve_launcher()
     refresh_live_catalog(launcher)
-    catalog = resolve_catalog()
+    catalog = resolve_catalog(launcher=launcher)
     cli_available = bool(catalog.models and launcher.binary)
     configured_effort = read_launcher_setting("AGENTSTACK_CODEX_DEFAULT_EFFORT").strip().lower()
     effort_error = "invalid AGENTSTACK_CODEX_DEFAULT_EFFORT" if configured_effort and configured_effort not in EFFORTS else ""

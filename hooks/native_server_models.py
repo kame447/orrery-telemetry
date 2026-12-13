@@ -205,13 +205,34 @@ def require_model(base, identity, key):
     return selected
 
 
+def validate_local_snapshot(facts, backend_id, spec):
+    """Do not pair a refreshed local reference with a stale discovery URL."""
+    ref = spec.get('credential_ref')
+    selected = facts.get('credential_ref')
+    if not any(isinstance(item, dict) and item.get('store') == 'local-inference'
+               for item in (ref, selected)):
+        return
+    if (facts.get('local_backend_id') != backend_id
+            or facts.get('local_backend_spec') != spec or selected != ref):
+        raise ValueError('server_url_changed')
+
+
 def read_key(facts, harness):
-    """Acquire through existing Secret Service or macOS Keychain selectors.
+    """Acquire through the validated connection credential adapter.
 
     The picker never runs an arbitrary profile key_cmd. The CLI keeps its
     existing native credential adapter, independently of this HTTP lookup.
     """
-    if facts.get('credential_ref') is not None:
+    ref = facts.get('credential_ref')
+    if isinstance(ref, dict) and ref.get('store') == 'local-inference':
+        backend_id = facts.get('local_backend_id')
+        spec = facts.get('local_backend_spec')
+        if harness != 'dsh' or not isinstance(spec, dict) or ref.get('connection') != backend_id:
+            raise ValueError('invalid_credential_ref')
+        validate_local_snapshot(facts, backend_id, spec)
+        reader = runpy.run_path(str(Path(__file__).with_name('local_inference_credentials.py')))
+        return reader['read_local'](backend_id, spec)
+    if ref is not None:
         reader = runpy.run_path(str(Path(__file__).with_name('llm_secret_reader.py')))
         return reader['read_ref'](facts['credential_ref'])
     if harness == 'dsh':

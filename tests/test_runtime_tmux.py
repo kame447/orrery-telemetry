@@ -475,3 +475,31 @@ def test_legacy_admission_rejects_the_global_runner_even_after_provider_exit(end
             api={'process_start':lambda pid,**kw:'start-runner' if pid==310 else provider_state},
             proof_reader=lambda *a,**kw:[proof])
     assert len(calls)==1
+
+
+def test_linux_socket_reference_tracks_identity_lifetime_and_rejects_a_race(endpoint, monkeypatch):
+    import gc
+    from types import SimpleNamespace
+
+    opened, closed = [], []
+    system = SimpleNamespace(**vars(os))
+    system.O_PATH = 0x200000
+    system.open = lambda path, flags: opened.append((path, flags)) or len(opened)
+    system.fstat = lambda fd: endpoint.lstat()
+    system.close = closed.append
+    namespace = API['_pin_socket'].__globals__
+    monkeypatch.setitem(namespace, 'os', system)
+    transport, _ = fake_transport(endpoint, '')
+    identity = transport.identity
+    transport.command('list-sessions')
+    assert opened == [(endpoint, system.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)]
+    assert list(identity) == list(API['validate_socket'](endpoint))
+    # A different socket was opened between lstat and open. Keep the old pin.
+    info = endpoint.lstat()
+    system.fstat = lambda fd: SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino + 1)
+    with pytest.raises(ERROR, match='^TMUX_SOCKET_CHANGED$'):
+        transport.identity = API['validate_socket'](endpoint)
+    assert transport.identity is identity and closed == [2]
+    del transport, identity
+    gc.collect()
+    assert closed == [2, 1]

@@ -2984,17 +2984,26 @@ install_payload() {
     plan "skip skills copy for --dashboard-only"
     # Dashboard catalog imports both native generators when configured.
     plan "copy internal credential reader -> $HOOKS_DIR/llm_secret_reader.py"
+    plan "copy local inference credential adapter -> $HOOKS_DIR/local_inference_credentials.py"
     plan "copy native catalog helpers -> $HOOKS_DIR"
     plan "copy cutover settings reader -> $HOOKS_DIR/installed-env.py"
     plan "copy Mail notification key helper -> $HOOKS_DIR/notification_key.py"
     if [[ "$DRY_RUN" != true ]]; then
       mkdir -p "$HOOKS_DIR"
       cp "$REPO_ROOT/hooks/llm_secret_reader.py" "$HOOKS_DIR/llm_secret_reader.py"
+      cp "$REPO_ROOT/hooks/local_inference_credentials.py" "$HOOKS_DIR/local_inference_credentials.py"
       cp "$REPO_ROOT/hooks/native_connections.py" "$HOOKS_DIR/native_connections.py"
       cp "$REPO_ROOT/hooks/native_server_models.py" "$HOOKS_DIR/native_server_models.py"
       cp "$REPO_ROOT/hooks/notification_key.py" "$HOOKS_DIR/notification_key.py"
       cp "$REPO_ROOT/hooks/installed-env.py" "$HOOKS_DIR/installed-env.py"
     fi
+  fi
+  # Install the optional service's code without enabling it or changing its
+  # operator-owned model registrations. Keep both files together for -I mode.
+  plan "copy local inference service helpers -> $HOOKS_DIR"
+  if [[ "$DRY_RUN" != true ]]; then
+    mkdir -p "$HOOKS_DIR"
+    cp "$SCRIPT_DIR/local_inference_broker.py" "$SCRIPT_DIR/local_inference_manager.py" "$HOOKS_DIR/"
   fi
   copy_core_tree "$REPO_ROOT/dashboard" "$DASHBOARD_DIR" "dashboard"
   plan "copy Mail node history reader -> $DASHBOARD_DIR/node_history.py"

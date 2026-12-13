@@ -93,6 +93,36 @@ class ThinTests(unittest.TestCase):
     def rows(self, plan):
         return thin.read(Path(plan['config_dir']) / 'native.patch.json')
 
+    def test_local_inference_pins_the_reader_and_never_loads_desktop_credentials(self):
+        manifest = thin.read(self.manifest)
+        route = 'http://127.0.0.1:18003/v1'
+        entry = dict(kind='strata', model_source='server', urls=[route],
+                     credential_ref={'store': 'local-inference', 'connection': 'local-test'})
+        manifest['backends']['local-test'] = entry
+        thin.save(self.manifest, manifest)
+        thin.save(Path(thin.read(self.template)['backend_file']), {'backends': {'local-test': {}}})
+        hooks = self.product / 'hooks'
+        hooks.mkdir()
+        (hooks / 'llm_secret_reader.py').write_text(
+            'def command(root, manifest, backend, python): return ["/fixture/reader", backend]\n')
+        doc = {**self.doc, 'backend_id': 'local-test', 'url_index': 0, 'model': 'fixture',
+               'server_url': route, 'server_context': {'n_ctx': 32768}}
+        with patch.object(sys, 'platform', 'linux'):
+            facts = thin.validate_input(doc)
+            self.assertEqual(facts['local_backend_spec'], entry)
+            self.assertEqual(facts['local_backend_id'], 'local-test')
+            self.assertEqual(facts['reader_command'], ['/fixture/reader', 'local-test', '--local-route', route])
+            self.assertEqual(facts['credential_context'], {})
+            rows = {r['id']: r for r in self.rows(thin.generate(doc)) if 'id' in r}
+            self.assertEqual(rows['llm-deepseek']['config']['baseURL'], route.removesuffix('/v1'))
+            self.assertFalse(rows['session-log-deepseek']['config']['enabled'])
+            with self.assertRaises(ValueError):
+                thin.validate_input({**doc, 'server_url': 'https://remote.invalid/v1'})
+            entry['urls'] = ['https://remote.invalid/v1']
+            thin.save(self.manifest, manifest)
+            with self.assertRaisesRegex(ValueError, 'invalid_credential_ref'):
+                thin.validate_input({**doc, 'server_url': entry['urls'][0]})
+
     def test_go_profile_disables_the_deepseek_telemetry_extensions(self):
         from hooks.native_connections import git_workspace_pin
 

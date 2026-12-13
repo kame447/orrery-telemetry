@@ -1,4 +1,4 @@
-// A normal dsh credentials service, backed by one Keychain lookup per process.
+// A normal dsh credentials service, backed by one Keychain lookup per process or a fresh scoped ticket per local request.
 // Credential leaks have high impact: selected refs never resolve via env/file
 // and native set/unset must not persist the memory value.
 import {execFile} from 'node:child_process';
@@ -8,8 +8,12 @@ export const name = 'orrery-keychain-credentials';
 
 export function secretServiceLookup(config) {
   const argv = config.reader_command;
+  const local = config.local_inference === true;
   // Check command/ID shape here; the Python reader owns declaration/kind/ref checks.
-  if (!['linux', 'darwin'].includes(process.platform) || !Array.isArray(argv) || argv.length !== 8 ||
+  if (!['linux', 'darwin'].includes(process.platform) || !Array.isArray(argv) || argv.length !== (local ? 10 : 8) ||
+      (local && (process.platform !== 'linux' || argv[8] !== '--local-route' ||
+        typeof argv[9] !== 'string' || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/v1$/.test(argv[9]) ||
+        Number(argv[9].split(':')[2].split('/')[0]) > 65535)) ||
       !argv.every(value => typeof value === 'string') ||
       !path.isAbsolute(argv[0]) || argv[1] !== '-I' || argv[2] !== '-B' ||
       !path.isAbsolute(argv[3]) || path.basename(argv[3]) !== 'llm_secret_reader.py' ||
@@ -46,17 +50,21 @@ export function providerClass(Local, Service, config, lookup) {
       super(ctx, {dshHome: config.dshHome});
       // Cordis traces services through proxy receivers, so keep the secret in
       // this constructor's closure rather than a JavaScript private field.
-      const key = Promise.resolve().then(() => lookup(config)).then(value => {
+      const load = () => Promise.resolve().then(() => lookup(config)).then(value => {
         if (typeof value !== 'string' || !value.trim()) throw new Error('DSH_KEYCHAIN_UNAVAILABLE');
         return value;
       }, () => {throw new Error('DSH_KEYCHAIN_UNAVAILABLE');});
-      key.catch(() => {});
+      // The broker controls ticket lifetime. A fresh ticket per resolution
+      // also survives broker restarts without retrying a non-idempotent POST.
+      const cached = config.local_inference === true ? null : load();
+      cached?.catch(() => {});
+      const key = () => cached ?? load();
       this[Service.init] = async function* () {
-        await key;
+        await key();
         yield* Local.prototype[Service.init].call(this);
       };
-      this.resolve = ref => ref === config.ref ? key.then(value => ({value, source: 'memory'})) : super.resolve(ref);
-      this.describe = ref => ref === config.ref ? key.then(() => ({configured: true, source: 'memory', writable: false})) : super.describe(ref);
+      this.resolve = ref => ref === config.ref ? key().then(value => ({value, source: 'memory'})) : super.resolve(ref);
+      this.describe = ref => ref === config.ref ? key().then(() => ({configured: true, source: 'memory', writable: false})) : super.describe(ref);
       this.write = async (ref, value) => {
         if (ref === config.ref) throw new Error('DSH_KEYCHAIN_READ_ONLY');
         return super.write(ref, value);
@@ -66,6 +74,7 @@ export function providerClass(Local, Service, config, lookup) {
 }
 
 export async function install(ctx, config, lookup = keychainLookup) {
+  if (config.local_inference === true && !config.reader_command) throw new Error('DSH_CREDENTIAL_REFERENCE_INVALID');
   if (config.reader_command && ('service' in config || 'account' in config))
     throw new Error('DSH_CREDENTIAL_REFERENCE_CONFLICT');
   if (!path.isAbsolute(config.runtime) || !path.isAbsolute(config.dshHome) ||
