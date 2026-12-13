@@ -8,9 +8,11 @@ import sys
 
 
 # These exercise the macOS /tmp symlink regression fixed by d7baef0a.
+# The launchd plist test also exercises macOS-specific plutil validation.
 MACOS_CASES = frozenset({
     "tests/test_install_mail_update.py::test_update_back_to_the_previous_candidate_reuses_its_render",
     "tests/test_install_mail_update.py::test_reinstalling_the_same_build_with_mail_stopped_reuses_its_render",
+    "tests/test_setting_precedence.py::test_p2_3_the_launchd_plist_escapes_every_value",
 })
 PLAN = Path(__file__).with_suffix(".txt")
 UBUNTU_SHARDS = 2
