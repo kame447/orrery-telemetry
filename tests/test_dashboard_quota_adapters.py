@@ -636,3 +636,16 @@ def test_account_enrollment_uses_validated_launcher_despite_stale_override(monke
     monkeypatch.setenv('AGENTSTACK_CODEX_BIN', '/missing/stale/codex')
     monkeypatch.setattr(codex_models, 'resolve_launcher', lambda: codex_models.LauncherPolicy('/installed/codex', (0, 177, 1)))
     assert resolve_account_cli() == '/installed/codex'
+
+
+@pytest.mark.parametrize("plan", ["plus", "prolite", "pro", "promax", "sci_plus", None])
+def test_codex_quota_carries_only_the_reported_plan(plan):
+    entry = {"limitId": "codex", "planType": plan, "primary": {"usedPercent": 20, "windowDurationMins": 10080}}
+    result = codex_quota.parse_codex_rate_limits({"rateLimits": entry}, observed_at=1000).to_dict()
+    assert result.get("plan_type") == plan
+    assert result["buckets"][0]["remaining_percent"] == 80
+
+def test_codex_conflicting_plans_are_not_inferred():
+    entry = {"planType": "plus", "primary": {"usedPercent": 20, "windowDurationMins": 10080}}
+    result = codex_quota.parse_codex_rate_limits({"rateLimitsByLimitId": {"codex": entry, "other": dict(entry, planType="prolite")}}, observed_at=1000)
+    assert result.plan_type is None

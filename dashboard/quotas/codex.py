@@ -82,6 +82,10 @@ def parse_codex_rate_limits(
         if not any(key == limit_id for key, _ in candidates):
             candidates.append((limit_id, rate_limits))
 
+    # Plan is part of the authenticated quota response; do not inspect tokens.
+    plan_types = {record.get("planType") for _, record in candidates
+                  if isinstance(record.get("planType"), str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", record["planType"])}
+    plan_type = next(iter(plan_types)) if len(plan_types) == 1 else None
     ordered_groups = sorted(
         candidates,
         key=lambda item: (_shortest_valid_window_duration(item[1]), item[0]),
@@ -130,6 +134,7 @@ def parse_codex_rate_limits(
             observed_at=observed_at,
             status="unavailable",
             reason="no_rate_limit_windows",
+            plan_type=plan_type,
         )
     return QuotaSnapshot(
         provider="codex",
@@ -137,6 +142,7 @@ def parse_codex_rate_limits(
         observed_at=observed_at,
         status="ok",
         buckets=tuple(bucket for _, bucket in buckets),
+        plan_type=plan_type,
     )
 
 
