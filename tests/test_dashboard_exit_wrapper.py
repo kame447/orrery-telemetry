@@ -187,6 +187,30 @@ def test_unavailable_exit_capture_is_reported_without_sending_keys(monkeypatch, 
     assert not list(tmp_path.rglob("*.ansi"))
 
 
+@pytest.mark.parametrize(("screen", "expected"), [
+    (("› /status\n? for shortcuts\n", 0, 2), "EXIT_DRAFT_PRESENT"),
+    (("› /status\n\n  >_ Session status                 v0.177.1\n"
+      "  Overview   Configuration   Session\n  Model: fixture\n"
+      "  Context window: fixture\n"
+      "  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close\n", 6, 1),
+     "EXIT_VIEW_OPEN"),
+    (("Would you like to run the following command?\n"
+      "  $ printf fixture\n› 1. Yes, proceed (y)\n"
+      "  2. No, and tell Codex what to do differently (esc)\n"
+      "  Press enter to confirm or esc to cancel\n", 4, 1),
+     "EXIT_APPROVAL_WAITING"),
+    (("Select Model and Effort\n› 1. fixture\nenter select · esc back\n", 1, 1),
+     "EXIT_VIEW_OPEN"),
+    (("Unknown screen\n", 0, 0), "EXIT_INPUT_UNCONFIRMED"),
+])
+def test_exit_explains_captured_refusal_without_sending_keys(monkeypatch, screen, expected):
+    server = _load_server()
+    result, sent = _run_exit(monkeypatch, server, "bash", _WSL_TREE, "agent", screen=screen)
+    runtime = server._MODE_API["runtime_tmux_api"]()
+    assert not result["ok"] and sent == []
+    assert result["error"] == runtime[expected], result
+
+
 def test_exit_keeps_slash_exit_for_a_live_agent_the_classifier_called_finished(monkeypatch):
     # #19 made the "finished" category authoritative for Codex, but Claude is
     # still classified from pane_current_command + title glyph, and every
@@ -367,7 +391,8 @@ while True:
                 assert ("❯ /exit user draft" in capture.stdout) is (screen == "hermes-edited")
                 assert ("/exit" in capture.stdout) is not restored
             else:
-                assert result["error"] == api["EXIT_INPUT_UNCONFIRMED"], result
+                expected = "EXIT_APPROVAL_WAITING" if screen == "approval" else "EXIT_INPUT_UNCONFIRMED"
+                assert result["error"] == api[expected], result
                 assert received.read_bytes() == b""
         finally:
             subprocess.run([*tmux, "kill-server"], env=env, capture_output=True, timeout=5)
