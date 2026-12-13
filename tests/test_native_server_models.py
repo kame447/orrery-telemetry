@@ -132,3 +132,35 @@ def test_model_architecture_preserved_without_changing_context(identity, context
 def test_invalid_architecture_does_not_advertise_image(architecture):
     row = models.parse_models({'data': [{'id': 'local', 'architecture': architecture}]})[0]
     assert 'architecture' not in row
+
+
+def test_local_reader_is_dsh_only_and_does_not_fall_back(monkeypatch):
+    ref = {'store': 'local-inference', 'connection': 'example'}
+    spec = {'kind': 'strata', 'model_source': 'server', 'credential_ref': ref,
+            'urls': ['http://127.0.0.1:9191/v1']}
+    facts = {'local_backend_id': 'example', 'local_backend_spec': spec, 'credential_ref': ref}
+    calls = []
+    def load(path):
+        assert Path(path).name == 'local_inference_credentials.py'
+        return {'read_local': lambda name, config: calls.append((name, config)) or 'fixture'}
+    monkeypatch.setattr(models.runpy, 'run_path', load)
+    assert models.read_key(facts, 'dsh') == 'fixture'
+    assert calls == [('example', spec)]
+    for invalid, harness in [(facts, 'hermes'), ({'credential_ref': ref}, 'dsh'),
+                             ({**facts, 'local_backend_id': 'another'}, 'dsh')]:
+        with pytest.raises(ValueError, match='invalid_credential_ref'):
+            models.read_key(invalid, harness)
+    assert len(calls) == 1
+
+
+def test_local_snapshot_rejects_both_directions_of_manifest_change():
+    ref = {'store': 'local-inference', 'connection': 'example'}
+    spec = {'kind': 'strata', 'model_source': 'server', 'credential_ref': ref,
+            'urls': ['http://127.0.0.1:9191/v1']}
+    facts = {'local_backend_id': 'example', 'local_backend_spec': spec, 'credential_ref': ref}
+    models.validate_local_snapshot(facts, 'example', dict(spec))
+    for current, name, config in [(facts, 'other', spec), ({}, 'example', spec),
+                                  (facts, 'example', {}), (facts, 'example', {
+                                      **spec, 'urls': ['https://remote.invalid/v1']})]:
+        with pytest.raises(ValueError, match='server_url_changed'):
+            models.validate_local_snapshot(current, name, config)

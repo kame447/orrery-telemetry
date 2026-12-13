@@ -1,0 +1,230 @@
+"""Private Linux token issuer and fixed-target, loopback-only inference gateway."""
+
+import argparse
+import hashlib
+import hmac
+import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import socketserver
+import stat
+import struct
+import threading
+import time
+
+
+class Tickets:
+    """Stateless, boot-local capabilities. Restart invalidates every ticket."""
+
+    def __init__(self, ttl):
+        if not 1 <= ttl <= 3600:
+            raise ValueError("invalid lifetime")
+        self.ttl = ttl
+        self._key = secrets.token_bytes(32)
+
+    def _sign(self, payload):
+        return hmac.new(self._key, payload, hashlib.sha256).digest()[:16]
+
+    def issue(self):
+        payload = struct.pack("!Q", int(time.monotonic()) + self.ttl) + secrets.token_bytes(8)
+        return (payload + self._sign(payload)).hex()
+
+    def valid(self, token):
+        if not re.fullmatch("[0-9a-f]{64}", token):
+            return False
+        raw = bytes.fromhex(token)
+        return (hmac.compare_digest(raw[16:], self._sign(raw[:16]))
+                and time.monotonic() < struct.unpack("!Q", raw[:8])[0])
+
+
+class Issuer(socketserver.StreamRequestHandler):
+    timeout = 2
+
+    def handle(self):
+        peer = self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        if struct.unpack("3i", peer)[1] != os.geteuid():
+            return
+        if self.rfile.readline(256) == self.server.expected:
+            self.wfile.write(self.server.tickets.issue().encode("ascii") + b"\n")
+
+
+class Gateway(BaseHTTPRequestHandler):
+    timeout = 10
+
+    def log_message(self, *args):
+        # Never log request targets, headers, prompts, or model output.
+        pass
+
+    def send_error(self, code, *args, **kwargs):
+        self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        self.forward("GET", "/v1/models")
+
+    def do_POST(self):
+        self.forward("POST", "/v1/messages" if self.path == "/v1/messages" else "/v1/chat/completions")
+
+    def forward(self, method, path):
+        auth = self.headers.get_all("Authorization", [])
+        keys = self.headers.get_all("x-api-key", [])
+        headers = {"Content-Type": "application/json"}
+        if path == "/v1/messages":
+            if auth or len(keys) != 1 or not self.server.tickets.valid(keys[0]):
+                return self.send_error(401)
+            versions = self.headers.get_all("anthropic-version", [])
+            if versions and versions != ["2023-06-01"]:
+                return self.send_error(400)
+            headers["anthropic-version"] = "2023-06-01"
+        elif (keys or len(auth) != 1 or not auth[0].startswith("Bearer ")
+              or not self.server.tickets.valid(auth[0][7:])):
+            return self.send_error(401)
+        if self.path != path or self.headers.get_all("Host") != [self.server.authority]:
+            return self.send_error(403)
+        lengths = self.headers.get_all("Content-Length", [])
+        if "Transfer-Encoding" in self.headers or len(lengths) > 1:
+            return self.send_error(400)
+        body = None
+        if method == "POST":
+            if (not lengths or not re.fullmatch("[0-9]{1,8}", lengths[0])
+                    or not 0 < int(lengths[0]) <= 8 * 1024 * 1024):
+                return self.send_error(413)
+            body = self.rfile.read(int(lengths[0]))
+            try:
+                data = json.loads(body.decode("utf-8"))
+                if not isinstance(data, dict) or data.get("model") != self.server.model:
+                    return self.send_error(403)
+                if data.get("stream") is True:
+                    headers["Accept"] = "text/event-stream"
+                # Normalize duplicate keys before passing the checked request upstream.
+                body = json.dumps(data, allow_nan=False).encode("utf-8")
+            except (ValueError, RecursionError):
+                return self.send_error(400)
+        elif lengths and lengths != ["0"]:
+            return self.send_error(400)
+
+        # HTTPConnection does not use ambient proxy settings or follow redirects.
+        upstream = http.client.HTTPConnection("127.0.0.1", self.server.upstream, timeout=300)
+        try:
+            upstream.request(method, path, body, headers)
+            response = upstream.getresponse()
+            if response.status != 200:
+                upstream.close()
+                return self.send_error(502)
+            if method == "GET":
+                payload = response.read(1024 * 1024 + 1)
+                if len(payload) > 1024 * 1024:
+                    return self.send_error(502)
+                data = json.loads(payload)
+                models = [m for m in data["data"] if isinstance(m, dict)
+                          and m.get("id") == self.server.model]
+                if not models:
+                    return self.send_error(503)
+                payload = json.dumps({"object": "list", "data": models}).encode()
+        except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, RecursionError):
+            upstream.close()
+            return self.send_error(502)
+        finally:
+            if method == "GET":
+                upstream.close()
+        try:
+            self.send_response(200)
+            mime = response.headers.get_content_type()
+            self.send_header("Content-Type", "text/event-stream" if
+                             method == "POST" and mime == "text/event-stream" else "application/json")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if method == "GET":
+                self.wfile.write(payload)
+            else:
+                while chunk := response.read1(65536):
+                    self.wfile.write(chunk)
+        finally:
+            upstream.close()
+
+
+class LimitedThreads(socketserver.ThreadingMixIn):
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self.slots = threading.BoundedSemaphore(32)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, client_address):
+        # Exceptions from parsers may contain sensitive data.
+        pass
+
+
+class TokenServer(LimitedThreads, socketserver.UnixStreamServer):
+    pass
+
+
+class ProxyServer(LimitedThreads, HTTPServer):
+    pass
+
+
+def private_dir(path):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise PermissionError("unsafe runtime directory")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--listen-port", required=True, type=int)
+    parser.add_argument("--upstream-port", required=True, type=int)
+    parser.add_argument("--ttl-seconds", type=int, default=3600)
+    args = parser.parse_args()
+    if (not hasattr(socket, "SO_PEERCRED") or not args.model
+            or not re.fullmatch("[a-z][a-z0-9_-]{0,63}", args.profile)
+            or args.listen_port == args.upstream_port
+            or not all(1 <= p <= 65535 for p in (args.listen_port, args.upstream_port))):
+        parser.error("invalid local inference configuration")
+    os.umask(0o177)
+    runtime = Path("/run/user") / str(os.geteuid())
+    private_dir(runtime)
+    directory = runtime / "orrery-local-inference"
+    private_dir(directory)
+    path = directory / (args.profile + ".sock")
+    tickets = Tickets(args.ttl_seconds)
+    with ProxyServer(("127.0.0.1", args.listen_port), Gateway) as proxy:
+        proxy.tickets = tickets
+        proxy.authority = f"127.0.0.1:{args.listen_port}"
+        proxy.upstream = args.upstream_port
+        proxy.model = args.model
+        # RuntimeDirectory= is managed by the service. Never unlink a pre-existing socket.
+        with TokenServer(str(path), Issuer) as server:
+            server.expected = f"ISSUE {args.profile} http://{proxy.authority}/v1\n".encode()
+            server.tickets = tickets
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            proxy.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

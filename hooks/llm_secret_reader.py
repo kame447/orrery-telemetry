@@ -196,22 +196,41 @@ def read_ref(ref, *, runner=None, probe_runner=None):
     return key
 
 
-def manifest_ref(manifest_file, backend):
+def _manifest_spec(manifest_file, backend):
     try:
         data = CONNECTIONS['read_manifest'](manifest_file)
         _, spec = CONNECTIONS['resolve_connection'](data, backend)
-        return validate_ref(spec['credential_ref'])
+        return spec
     except (OSError, UnicodeError, KeyError, TypeError, ValueError):
         raise ValueError('invalid_credential_ref') from None
+
+
+def manifest_ref(manifest_file, backend):
+    return validate_ref(_manifest_spec(manifest_file, backend).get('credential_ref'))
+
+
+def read_selected(manifest_file, backend, local_route=None):
+    spec = _manifest_spec(manifest_file, backend)
+    ref = spec.get('credential_ref')
+    if local_route is not None:
+        try:
+            local = runpy.run_path(str(Path(__file__).with_name('local_inference_credentials.py')))
+        except OSError:
+            raise ValueError('credential_reader_unavailable') from None
+        if local['local_route'](backend, spec) != local_route:
+            raise ValueError('invalid_credential_ref')
+        return local['read_local'](backend, spec)
+    return read_ref(validate_ref(ref))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', required=True)
     parser.add_argument('--backend', required=True)
+    parser.add_argument('--local-route')
     args = parser.parse_args()
     try:
-        key = read_ref(manifest_ref(args.manifest, args.backend))
+        key = read_selected(args.manifest, args.backend, args.local_route)
     except ValueError as error:
         reason = str(error)
         print(reason if reason in REASONS else 'credential_unavailable', file=sys.stderr)
