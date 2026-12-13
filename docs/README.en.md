@@ -19,6 +19,7 @@ The active specifications and contracts to consult first when developing, integr
 | [Peer Mail (ORRERY Mail between computers)](peer-mail.en.md) | Connecting two computers with `agentstack-peer-mail pair` and `join` and sending mail between them, and the reference for mTLS with SHA-256 certificate pinning |
 | [ローカル HTTP の信頼境界 (Japanese)](local-http-security.md) | Local HTTP loopback binding, authentication, and trust boundaries |
 | [Linux local inference broker (Japanese)](linux-local-inference-broker.md) | Authentication boundaries, service template and verification for administrator review |
+| [Manage local models and VRAM from Orrery](local-inference-controls.en.md) | Load, switch, unload, idle timing, and same-user manager setup |
 | [Shared boundary for tmux consumers](runtime-tmux.en.md) | Shared boundary between `tmux` sessions and telemetry consumers |
 | [Canonical bindings and notifications for deterministic daemons](daemon-agents.en.md) | Deterministic daemon registration bindings and notification contracts |
 | [Project idle watch](idle-watch.en.md) | Opt-in detection of "no agent working" that mails the running parent: design, settings and limits |

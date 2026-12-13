@@ -2995,6 +2995,13 @@ install_payload() {
       cp "$REPO_ROOT/hooks/installed-env.py" "$HOOKS_DIR/installed-env.py"
     fi
   fi
+  # Install the optional service's code without enabling it or changing its
+  # operator-owned model registrations. Keep both files together for -I mode.
+  plan "copy local inference service helpers -> $HOOKS_DIR"
+  if [[ "$DRY_RUN" != true ]]; then
+    mkdir -p "$HOOKS_DIR"
+    cp "$SCRIPT_DIR/local_inference_broker.py" "$SCRIPT_DIR/local_inference_manager.py" "$HOOKS_DIR/"
+  fi
   copy_core_tree "$REPO_ROOT/dashboard" "$DASHBOARD_DIR" "dashboard"
   plan "copy Mail node history reader -> $DASHBOARD_DIR/node_history.py"
   # agentctl validates protection settings even in dashboard-only installs,

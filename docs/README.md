@@ -19,6 +19,7 @@
 | [Peer Mail（コンピューター間の ORRERY Mail）](peer-mail.md) | `agentstack-peer-mail pair` と `join` で 2 台のコンピューターをつないで Mail を送る手順と、mTLS＋証明書 SHA-256 ピン留めの仕様 |
 | [ローカル HTTP の信頼境界](local-http-security.md) | loopback 待ち受け・認証・アクセス境界のセキュリティ契約 |
 | [Linux 無人運用向けのローカル推論ブローカー](linux-local-inference-broker.md) | 管理者レビュー用の認証境界・構成例・検証手順 |
+| [Orrery からローカルモデルと VRAM を管理する](local-inference-controls.md) | モデルの起動・切り替え・解放、待機時間、同一ユーザーの管理サービス設定 |
 | [tmux consumer の共有境界](runtime-tmux.md) | `tmux` セッションと観測コンシューマー間の共有仕様 |
 | [決定的 daemon の正規 binding と通知](daemon-agents.md) | 常駐デーモンの正規登録バインディングと通知契約 |
 | [project idle watch](idle-watch.md) | 全エージェント非稼働を検知して稼働中の親へ Mail で知らせる opt-in 機能の設計・設定・制限 |

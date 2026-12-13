@@ -40,7 +40,7 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | Method | Path | Request | Response |
 | --- | --- | --- | --- |
 | GET | `/` | optional `?embed=1` | dashboard HTML |
-| GET | `/api/version` | なし | `{name, version, api, session_action_revision, resume_target_proof, effort_change, connection_efforts, machine_resources, scope_mode, mail_instance_id?}` |
+| GET | `/api/version` | なし | `{name, version, api, session_action_revision, resume_target_proof, effort_change, connection_efforts, machine_resources, local_inference, scope_mode, mail_instance_id?}` |
 | GET | `/api/spawn-names` | なし | name / dir / provider catalog |
 | GET | `/api/name-status` | `name` | exact identity status |
 | GET | `/api/suggest-name` | `scientist` | verified `Adjective-Scientist`（要求形。実登録名は register 応答の read-back が正） |
@@ -48,6 +48,8 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | GET | `/api/fs/dir-search` | `q`, `under`（任意） | 作業フォルダ名の検索（API 41） |
 | GET | `/api/agents` | なし | `{ts, agents}` |
 | GET | `/api/machine-resources` | なし | [マシンの状態とブラウザー](#machine-resources) |
+| GET | `/api/local-inference` | なし | 登録済みモデル・VRAM・利用状態（API 86） |
+| POST | `/api/local-inference/action` | `{action, model}` または `{action:"configure", idle_seconds}` | 起動・停止の受付、またはアイドル停止時間の設定（API 86） |
 | POST | `/api/machine-resources/browsers/close` | `{id}` | 自動化ブラウザーへのローカル終了要求（`machine_resources: true`） |
 | GET | `/api/peer-snapshot` | なし | 接続コンピューター・エージェント・メッセージと `parent_party`（API 73） |
 | GET / POST | `/api/computer-use` | operator capability | [起動世代の権限](#computer-use-api) |
@@ -73,6 +75,32 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | GET | `/api/peer-relay/<machine>/api/machine-resources` | なし | 接続先の負荷と自動化ブラウザー（`machine_resources: true`） |
 | POST | `/api/peer-relay/<machine>/api/machine-resources/browsers/close` | `{id}` | 接続先の自動化ブラウザーへの終了要求（`machine_resources: true`） |
 | POST | `/api/spawn` | spawn payload | child launch result |
+
+## Local inference controls
+
+API 86 の標準 Dashboard は `GET /api/version` に `local_inference: true` を返します。これは管理 API への対応を表し、GPU やモデルの登録・起動を保証する値ではありません。`GET /api/local-inference` で実際の状態を確認してください。Linux の同一ユーザーで動く推論管理サービスを使用し、未設定のマシンや非対応 OS では HTTP 200 の `{supported:false,reason}` を返します。fresh / global mode は `local_inference: false` で、GET は `supported:false,reason:unsupported_runtime_mode`、操作は HTTP 503 を返します。
+
+GET はモデルを起動しません。停止中でも登録されたモデルを返し、`phase`（`idle` / `loading` / `ready` / `stopping` / `error`）、`current_model`、`active_requests`、`active_sessions`、`idle_seconds`、`models`、取得できる場合は `gpu.{total_mib,used_mib,free_mib}` を返します。VRAM の単位は MiB で、取得できない計測値は `null` です。各モデルの `can_load`、`can_unload`、`reason` は現時点の操作可否です。実行時にも再確認するため、一覧取得後に利用状況が変われば操作が拒否されることがあります。
+
+POST は次の JSON object のいずれかを受け付けます。`model` は一覧で得た ID で、実行コマンド、ユニット名、任意の接続先や強制停止の指定は受け付けません。
+
+```json
+{"action":"load","model":"registered-model-id"}
+```
+
+```json
+{"action":"unload","model":"registered-model-id"}
+```
+
+```json
+{"action":"configure","idle_seconds":300}
+```
+
+起動・切り替え・停止は HTTP 202 で受け付け、完了まで GET の状態を確認します。202 は起動成功を意味しません。すでに要求した状態の場合と設定保存は HTTP 200 です。利用中の処理がある場合などは 409、入力不正は 400、管理サービスが利用できない場合は 503 を返します。アイドル停止時間は 60〜3600 秒の整数です。POST の最大本文は 1024 bytes で、余分なフィールド、query、転送エンコーディングは拒否します。
+
+直接の HTTP アクセスはループバック接続に限定し、既存の Host・Origin・JSON 検査を維持します。global mode の既存 operator capability 検査も変更しません。Dashboard は同じ UID の private Unix socket を通して操作を渡し、推論トークンや秘密情報をブラウザーへ返しません。
+
+接続済みマシンには、両パスの先頭に `/api/peer-relay/<machine>` を付けます。Peer Mail の既存 mTLS 接続で相手を認証し、接続先 Dashboard の同じ検査と管理サービスを使用します。GET と POST の許可先は上記の 2 パスのみで、HEAD や query は中継しません。古い接続先には `local_inference_unsupported` を返します。
 
 ## Machine resources
 
@@ -118,7 +146,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":85}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"local_inference":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":86}
 ```
 
 version の解決順は [インストール](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-install.md#version)を参照してください。
@@ -128,7 +156,7 @@ version の解決順は [インストール](https://github.com/gyroid-eth/orrer
 
 - `scope_mode` は API 62 から通常 Dashboard が返す Mail のスコープです。**`instance`（新しい方式・新規 install の既定）** は `mail_instance_id` で識別する単一の Mail 台帳、**`project`（古い方式・既存環境で維持）** は従来の project 単位の台帳です。`scope_mode` が無い旧応答は `project`（古い方式）として扱えます。範囲の判定には `scope_mode` を使います。instance 設定と Mail DB が一致しない場合は `503 mail_instance_scope_unavailable` を返します。
 
-ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–85 と、fresh の API 34–50、52、53、55–85 に対応します。API 世代を検証してから次の範囲で読みます。
+ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–86 と、fresh の API 34–50、52、53、55–86 に対応します。API 世代を検証してから次の範囲で読みます。
 
 | アダプターと Dashboard | 結果 |
 |---|---|
