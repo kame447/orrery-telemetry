@@ -77,6 +77,10 @@ WantedBy=default.target
   ランタイムディレクトリの破棄・再作成を確認する。再起動制限に達した場合は
   管理者が競合や所有権を確認するまで停止する。
 
+## Seppia 0.6.4 での入力トークン数
+
+Seppia 0.6.4 を使用し、キャッシュヒット時の Messages API が総入力数とキャッシュ読み取り数を重ねて報告する場合に限り、ブローカーの起動引数に `--seppia-compat 0.6.4` を付けられる。他のバージョン・互換サーバーでは使用せず、Seppia を更新する際にはこの指定を外して再検証する。OpenAI 形式の通信には適用しない。
+
 ## 検証と取り消し
 
 1. 隔離したLinux環境で `python3 -B tests/test_local_inference_broker.py -v`

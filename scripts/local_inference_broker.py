@@ -53,6 +53,65 @@ class Issuer(socketserver.StreamRequestHandler):
             self.wfile.write(self.server.tickets.issue().encode("ascii") + b"\n")
 
 
+def _net_input(total, usage):
+    # Only Seppia 0.6.4 reports an inclusive prompt count here. Never infer
+    # this from the magnitudes: valid Anthropic net counts can exceed cache too.
+    cached = usage.get("cache_read_input_tokens")
+    if (type(total) is int and type(cached) is int and 0 < cached <= total
+            and "cache_creation_input_tokens" not in usage):
+        return total - cached
+    return None
+
+
+def _seppia_messages(response, mime):
+    """Adapt only the opted-in 0.6.4 Messages wire format; never buffer a stream."""
+    if mime == "application/json":
+        limit = 8 * 1024 * 1024
+        raw = response.read(limit + 1)
+        if len(raw) <= limit:
+            try:
+                obj = json.loads(raw)
+                usage = obj["usage"]
+                net = _net_input(usage["input_tokens"], usage)
+                if obj.get("type") == "message" and net is not None:
+                    usage["input_tokens"] = net
+                    raw = json.dumps(obj, allow_nan=False).encode()
+            except (ValueError, KeyError, TypeError, RecursionError):
+                pass
+        yield raw
+        return
+
+    # Seppia emits a single JSON data line per event. The start count is
+    # provisional: reused_tokens() is only available in the final delta.
+    # dsh's updateUsage overwrites each reported field, so settle *both*
+    # input fields together without delaying content or hiding cache hits.
+    total = None
+    limit = 1024 * 1024
+    while line := response.readline(limit + 1):
+        if len(line) > limit:
+            yield line
+            return  # Caller streams the remainder verbatim.
+        if line.startswith(b"data:") and b'"usage"' in line:
+            try:
+                event = json.loads(line[5:])
+                if event["type"] == "message_start":
+                    total = None
+                    usage = event["message"]["usage"]
+                    if "cache_read_input_tokens" not in usage:
+                        total = usage["input_tokens"]
+                elif event["type"] == "message_delta":
+                    usage = event["usage"]
+                    if isinstance(usage, dict) and "input_tokens" not in usage:
+                        net = _net_input(total, usage)
+                        if net is not None:
+                            usage["input_tokens"] = net
+                            ending = line[len(line.rstrip(b"\r\n")):]
+                            line = b"data: " + json.dumps(event, allow_nan=False).encode() + ending
+            except (ValueError, KeyError, TypeError, RecursionError):
+                pass
+        yield line
+
+
 class Gateway(BaseHTTPRequestHandler):
     timeout = 10
 
@@ -144,6 +203,10 @@ class Gateway(BaseHTTPRequestHandler):
             if method == "GET":
                 self.wfile.write(payload)
             else:
+                if (path == "/v1/messages" and getattr(self.server, "seppia_compat", None) == "0.6.4"
+                        and mime in ("application/json", "text/event-stream")):
+                    for chunk in _seppia_messages(response, mime):
+                        self.wfile.write(chunk)
                 while chunk := response.read1(65536):
                     self.wfile.write(chunk)
         finally:
@@ -200,6 +263,8 @@ def main():
     parser.add_argument("--listen-port", required=True, type=int)
     parser.add_argument("--upstream-port", required=True, type=int)
     parser.add_argument("--ttl-seconds", type=int, default=3600)
+    parser.add_argument("--seppia-compat", choices=["0.6.4"],
+                        help="Adapt Messages usage for Seppia 0.6.4 only; unset when upgrading")
     args = parser.parse_args()
     if (not hasattr(socket, "SO_PEERCRED") or not args.model
             or not re.fullmatch("[a-z][a-z0-9_-]{0,63}", args.profile)
@@ -218,6 +283,7 @@ def main():
         proxy.authority = f"127.0.0.1:{args.listen_port}"
         proxy.upstream = args.upstream_port
         proxy.model = args.model
+        proxy.seppia_compat = args.seppia_compat
         # RuntimeDirectory= is managed by the service. Never unlink a pre-existing socket.
         with TokenServer(str(path), Issuer) as server:
             server.expected = f"ISSUE {args.profile} http://{proxy.authority}/v1\n".encode()
