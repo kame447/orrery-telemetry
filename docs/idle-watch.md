@@ -23,7 +23,7 @@ project の全エージェントが work でなくなったとき、dashboard �
 - `project_key` が `null` で ORRERY Mail に登録された行（同名が複数 project にある等）が、稼働中の `wait` 以外。この project の子かもしれないためです。Mail に登録されていない tmux セッションは対象外です。
 - `act_state` が work/wait/ask 以外か欠けている。取得失敗。`ts` が `stale` 秒より古い、または未来。
 
-各区分の結果:
+以下は従来の `wait_policy: legacy` の各区分の結果です。CI 待機を区別する場合は後述の宣言モードを使います。
 
 - `idle`: その親の子のうち、最後に work だった検証済みの子の identity から、親へ Mail を送ります。現在の登録を再読し、child state の名前・project・登録 agent_id・program・親、runtime の owner token、tmux の `PARENT_AGENT` を照合します。tmux の session・pane・server の世代が欠測した場合、状態の再取得を挟んで変わった場合、または送信元の Mail が無効な場合も送信しません。送信直前に `/api/agents` を取り直し、同じメンバーで `idle` のままでなければ送りません。件名と本文には、dashboard の自動通知であり送信元の子が書いたものではないことを明記し、各エージェントの状態と継続秒数を添付します。
 - 再送: 初回送信が成功（`ok`）した場合だけ、同じ idle が続く間 `resend_after` × 2^k（上限 `resend_cap`）の間隔で、最大 `max_resends` 回まで再送します。既定では初回 1 回と再送最大 3 回です。送信結果が不明（timeout 等）、拒否、検証できる子がいない、送信直前に状態が変わった、例外のいずれかなら、それ以降は自動で送りません。
@@ -43,6 +43,34 @@ project の全エージェントが work でなくなったとき、dashboard �
 
 identity は作りません。
 
+## CI 待機の宣言モード（opt-in）
+
+`wait_policy: "declared_ci"` を指定した project では、全員 wait という事実だけでは親に Mail を送りません。待機理由の推測や、リポジトリ全体の CI 一覧を使った判定はしません。
+
+```json
+{"projects": {"/abs/project": {
+  "enabled": true, "parent": "ParentName",
+  "wait_policy": "declared_ci", "seconds": 180, "samples": 3,
+  "unknown_seconds": 900, "max_resends": 0
+}}}
+```
+
+稼働中の親または同じ OS user の運用者が、確認済みの GitHub Actions 実行を宣言します。CLI は legacy project scope の生存中・Mail 登録済みの親を照合し、現在の `session_action_revision` に記録を紐付けます。通常は親の環境変数から project と親名が決まり、運用者は `--project KEY --parent NAME` を明示できます。秘密や新しい MCP 権限は追加しません。
+
+```bash
+agentstack-idle-wait ci --run OWNER/REPO:RUN_ID:HEAD_SHA:ATTEMPT --ttl 21600
+agentstack-idle-wait show
+agentstack-idle-wait clear --ticket TICKET
+agentstack-idle-wait done
+```
+
+- `--run` を繰り返して最大4件を登録できます。ID・40桁の head SHA・実行回は必須で、GitHub.com の該当する実行回だけを `gh api` の GET で読みます。ダッシュボードの既存 GitHub CLI 認証が必要な場合はその権限のまま利用します。結果は60秒間キャッシュします。
+- 全員が待機し設定秒数が経過してから判定します。すべての登録済み実行回が終了した場合のみ、既存の検証済み Mail 経路で親へ結果を通知します。成功と失敗・取消などを区別します。
+- 未登録・期限切れ・取得失敗・一致しない実行回などは理由不明扱いとし、連続 `unknown_seconds`（60〜86400秒、既定900秒）後に人へ一度だけ確認通知します。macOS ではデスクトップ通知、ほかの対応 Unix ではログです。親への Mail はありません。承認待ちは従来の人への通知を優先します。
+- 明示した `done` の有効期間中は通知しません。宣言の TTL は60〜86400秒（既定21600秒）。同一宣言の再実行は期限や通知権を更新しません。担当変更・待機解除・期限切れ後の同一条件再登録では、`show` で確認して古い ticket を明示的に解除します。
+- owner-private SQLite 台帳で通知前に ticket を一度だけ claim します。送信結果不明・プロセス再起動でも同じ宣言は再送しません。claim 後のクラッシュは未通知になり得るため、exactly-once 配送は保証しません。親の世代・メンバーの状態・設定を送信直前にも確認します。
+- `max_resends` は0のみです（省略時も0）。終了通知は権限付与ではなく、CI の再実行・マージ・エージェントの新規起動は行いません。新規 assignment は自動識別しないため、親が古い宣言を解除する必要があります。別マシン・利用枠・非 GitHub CI は未対応です。
+
 ## 制限
 
 - 親が終了していると何もしません。親の再開は人が行ってください。
@@ -52,4 +80,4 @@ identity は作りません。
 
 ## dry-run
 
-ソースの checkout から実行します（installer はこのツールをコピーしません）: `bin/agentstack-idle-watch --project KEY --parent NAME [--samples N --seconds T --poll S --iterations K]` は、稼働中の `/api/agents` を取得し、区分と各エージェントの状態をログに出し、送るはずの内容を表示します。送信も resume もしません。範囲外の値は拒否します。
+ソースの checkout から実行します（installer はこのツールをコピーしません）: `bin/agentstack-idle-watch --project KEY --parent NAME [--samples N --seconds T --poll S --iterations K]` は、稼働中の `/api/agents` を取得し、区分と各エージェントの状態をログに出し、送るはずの内容を表示します。送信も resume もしません。範囲外の値は拒否します。宣言モードの確認は `--wait-policy declared_ci --runtime-dir PATH` を追加します。dry-run は台帳を claim せず、Mail を送りません。
