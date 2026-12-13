@@ -11879,6 +11879,24 @@ def _agy_runtime_activity(lines, fenced_rows):
     return "wait", ""
 
 
+
+# Codex may replace "Working" with a generated progress label. Require the
+# complete native elapsed/interrupt control, and only admit this row within
+# a verified Codex composer. Reuse the existing exact suffix grammar.
+_CODEX_NAMED_WORK_RE = re.compile(
+    rf"([{_CODEX_WORK_GLYPHS}]) ([^()\n·•]{{1,160}}) "
+    rf"(?P<control>\({_CODEX_WORK_CLOCK} • esc to interrupt\).*)")
+
+
+def _codex_named_work(row):
+    match = _CODEX_NAMED_WORK_RE.fullmatch(row)
+    if not match or not match.group(2).strip():
+        return False
+    normalized = f"{match.group(1)} Working {match.group('control')}"
+    return (_CODEX_NATIVE_WORK_RE.fullmatch(normalized) is not None
+            or _codex_truncated_work(normalized) is not None)
+
+
 def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     """Read the current control block; historical controls never outrank it.
 
@@ -12065,7 +12083,8 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     # Only complete native queue chrome may expose the work block above it.
     queue_removed = False
     if (codex_composer and current and current[-1].rstrip() in (
-            '    ⇧← edit last queued message', '    shift+← edit last queued message')):
+            '    ⇧← edit last queued message', '    shift+← edit last queued message',
+            '    ⇧← to answer', '    shift+← to answer')):
         start = len(current) - 2
         while start >= 0 and current[start].startswith('  '):
             start -= 1
@@ -12074,9 +12093,18 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
         def queue_item(row):
             return row.startswith('  ↳ ') and bool(row[4:].strip())
 
-        if (start >= 0 and current[start].rstrip() == '• Queued follow-up inputs'
-                and queued and queue_item(queued[0])
-                and all(queue_item(row) or (row.startswith('    ') and row.strip()) for row in queued)):
+        edit_footer = current[-1].rstrip().endswith('edit last queued message')
+        message_queue = (edit_footer and queued and queue_item(queued[0])
+                         and all(queue_item(row) or (row.startswith('    ') and row.strip())
+                                 for row in queued))
+        # A deferred human question is also displayed in the native queue
+        # while the current turn keeps running. Do not remove arbitrary prose.
+        question_queue = (not edit_footer and len(queued) == 1
+                          and re.fullmatch(r'  \? (?:1 question|[2-9][0-9]* questions|1[0-9]+ questions)',
+                                           queued[0].rstrip()) is not None)
+        if (start >= 0 and start not in fenced_rows
+                and current[start].rstrip() == '• Queued follow-up inputs'
+                and (message_queue or question_queue)):
             del current[start:]
             while current and not current[-1].strip():
                 current.pop()
@@ -12108,6 +12136,8 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             # A single detail row is part of the spinner directly above it.
             if row.startswith("  └ ") and index > scan_start and index - 1 not in fenced_rows:
                 row = current[index - 1].rstrip()
+            if verified_codex is not None and _codex_named_work(row):
+                return "work", row
             if (extended_codex_footer or codex_warning_suffix or wrapped_warning_rows
                     or _CODEX_BACKGROUND_WAIT_PREFIX_RE.match(row)) and (
                 _CODEX_NATIVE_WORK_RE.fullmatch(row)
