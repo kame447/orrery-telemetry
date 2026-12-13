@@ -283,3 +283,19 @@ def test_named_codex_parallel_previews_pin_distinct_homes(monkeypatch, preview_e
         assert result['launcher_env']['AGENTSTACK_NAMED_CODEX_ID'] == key
     assert Path(server.os.environ['CODEX_HOME']) == directory / 'codex'
     assert not preview('unknown')['ok']
+
+
+def test_named_codex_launch_refuses_missing_history_plugin(monkeypatch, preview_env):
+    from types import SimpleNamespace
+    directory, _ = preview_env
+    home = directory / 'lab'
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(server, 'FRESH_MODE', False)
+    monkeypatch.setattr(server, 'GLOBAL_MODE', False)
+    monkeypatch.setattr(server, 'named_codex_providers', lambda: [
+        SimpleNamespace(provider_name='codex:lab', codex_home=home, _reader=forbidden)])
+    result = server.do_spawn({'standalone': True, 'task': 'review', 'dir': str(directory),
+                              'provider': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'high',
+                              'codex_account': 'lab'})
+    assert not result['ok']
+    assert result['error_code'] == 'named_codex_history_plugin_required'

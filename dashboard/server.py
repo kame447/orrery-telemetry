@@ -127,10 +127,10 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
 
 try:
     from dashboard.quotas import build_default_service as _build_quota_service
-    from dashboard.quotas.codex_accounts import named_codex_providers
+    from dashboard.quotas.codex_accounts import named_codex_providers, history_plugin_enabled
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     from quotas import build_default_service as _build_quota_service
-    from quotas.codex_accounts import named_codex_providers
+    from quotas.codex_accounts import named_codex_providers, history_plugin_enabled
 
 # Account quota telemetry is core: it reads what the local Claude and Codex
 # installs already report, so it belongs to the canonical server rather than
@@ -15405,6 +15405,8 @@ def do_spawn(payload: dict) -> dict:
         if named_account is None:
             return {"ok": False, "error": "Named Codex account is not registered"}
         if payload.get("dry_run") is not True:
+            if not history_plugin_enabled(named_account.codex_home):
+                return {"ok": False, "error": "ORRERY history plugin missing or disabled in the selected Codex account. Install/enable it in that account and review /hooks before launching.", "error_code": "named_codex_history_plugin_required"}
             try:
                 # Refuse before registration if the actual login is not the intended account.
                 named_account._reader(named_account.command, timeout=named_account.timeout,
