@@ -1,0 +1,133 @@
+"""Run the actual CLI in independent processes against a disposable roster."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+from dashboard import declared_waits as dw
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "bin/agentstack-declared-wait"
+PROJECT = "/fixture"
+
+
+def row(name="Kid", revision="rev1"):
+    return {"name": name, "project_key": PROJECT, "running": True,
+            "mail_linked": True, "act_state": "wait", "session_action_revision": revision}
+
+
+@pytest.fixture
+def roster(tmp_path):
+    state = {"agents": [row(), row("Parent", "rev2")], "scope_mode": "project"}
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            payload = json.dumps({"ts": time.time(), **state}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    config = tmp_path / "idle-watch.json"
+    config.write_text(json.dumps({"projects": {PROJECT: {
+        "enabled": True, "parent": "Parent", "wait_policy": "declared", "stale": 5}}}))
+
+    def cli(*args):
+        return subprocess.run([sys.executable, str(CLI), "--runtime", str(tmp_path),
+                               "--port", str(httpd.server_port), "--project", PROJECT, *args],
+                              text=True, capture_output=True, timeout=10, cwd=ROOT)
+
+    try:
+        yield state, cli, requests
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(2)
+
+
+def register(cli, reason="CI fixture", ttl="60"):
+    return cli("begin", "--agent", "Kid", "--reason", reason, "--ttl", ttl)
+
+
+def test_cli_and_independent_monitor_share_registry(tmp_path, roster):
+    state, cli, requests = roster
+    registered = register(cli)
+    assert registered.returncode == 0, registered.stderr
+    ticket = registered.stdout.strip()
+    retry = register(cli, ttl="600")
+    assert retry.returncode == 0 and retry.stdout.strip() == ticket
+    status = cli("status")
+    assert status.returncode == 0, status.stderr
+    records = json.loads(status.stdout)
+    assert len(records) == 1 and records[0]["reason"] == "CI fixture"
+    deadline = records[0]["deadline"]
+    assert 0 < deadline - time.time() <= 60
+    # Two independent monitor processes observe the same ticket; at most one
+    # notification is claimed, even if the monitor restarts.
+    script = """
+import json, logging, sys
+from dashboard import declared_waits as dw
+root, project, deadline = sys.argv[1:]
+rows = json.loads(sys.stdin.read())
+monitor = dw.Monitor(dw.Registry(root), lambda p,w: print(w['reason']), logging)
+monitor.tick(project, {}, rows, float(deadline))
+"""
+    command = [sys.executable, "-c", script, str(tmp_path), PROJECT, str(deadline)]
+    runs = [subprocess.run(command, input=json.dumps(state["agents"]),
+                           text=True, capture_output=True, cwd=ROOT, timeout=10)
+            for _ in range(2)]
+    assert [r.returncode for r in runs] == [0, 0]
+    assert [r.stdout.strip() for r in runs] == ["CI fixture", ""]
+    assert json.loads(cli("status").stdout)[0]["notified"] == 1
+    before = len(requests)
+    assert cli("close", "--agent", "Kid", "--ticket", ticket).returncode == 0
+    assert len(requests) == before  # close is local, no extra roster read
+    assert json.loads(cli("status").stdout) == []
+
+
+@pytest.mark.parametrize("update", [
+    {"degraded": True}, {"truncated": True}, {"error": "unavailable"},
+    {"ok": False}, {"agents": ["bad"]}, {"ts": 1},
+    {"ts": 9999999999}, {"scope_mode": "instance", "mail_instance_id": "i"},
+    {"runtime_mode": "fresh"}, {"agents": [row(), row()]},
+])
+def test_cli_refuses_incomplete_stale_or_ambiguous_roster(tmp_path, roster, update):
+    state, cli, _ = roster
+    state.update(update)
+    failed = register(cli)
+    assert failed.returncode == 1
+    assert not dw.Registry(tmp_path).path.exists()
+
+
+def test_cli_requires_explicit_opt_in(tmp_path, roster):
+    _, cli, requests = roster
+    (tmp_path / "idle-watch.json").unlink()
+    failed = register(cli)
+    assert failed.returncode == 1
+    assert "opted in" in failed.stderr
+    assert not requests
+    assert not dw.Registry(tmp_path).path.exists()
+
+
+def test_old_revision_disappears_and_old_ticket_cannot_close_new_one(tmp_path, roster):
+    state, cli, _ = roster
+    old = register(cli).stdout.strip()
+    state["agents"][0]["session_action_revision"] = "new-generation"
+    assert json.loads(cli("status").stdout) == []
+    new = register(cli).stdout.strip()
+    assert old != new
+    assert cli("close", "--agent", "Kid", "--ticket", old).returncode == 1
+    assert json.loads(cli("status").stdout)[0]["ticket"] == new

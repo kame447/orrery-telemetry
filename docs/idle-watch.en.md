@@ -71,3 +71,8 @@ notice. The CLI and dashboard log show reasons.
 Legacy project scope and same-OS-user local CLI only. Graphical dashboard
 display, instance/fresh integration, installation and live delivery are outside
 this experiment.
+
+CLI registration requires an explicitly enabled declared-wait project.
+Incomplete, stale, future-dated, instance/fresh or ambiguous rosters are
+rejected. Closing an exact ticket does not query the dashboard. A single
+roster index is used per observation rather than one scan per declaration.

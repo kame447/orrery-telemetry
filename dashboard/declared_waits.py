@@ -13,17 +13,32 @@ REVISION = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 TICKET = re.compile(r"[0-9a-f]{32}\Z")
 
 
-def live_revision(rows, project, agent):
-    matches = [r for r in rows if r.get("name") == agent]
-    if len(matches) != 1:
+def unique_rows(rows):
+    # One index per roster, not one scan per wait. Duplicates stay ambiguous
+    # even if only one of the matching rows is in the requested project.
+    index = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return {}
+        name = row.get("name")
+        if isinstance(name, str):
+            index[name] = row if name not in index else None
+    return index
+
+
+def row_revision(row, project):
+    if row is None:
         return None
-    row = matches[0]
     revision = row.get("session_action_revision")
     if (row.get("project_key") == project and row.get("running") is True
             and row.get("mail_linked") is True and not row.get("retired_but_alive")
             and isinstance(revision, str) and REVISION.fullmatch(revision)):
         return revision
     return None
+
+
+def live_revision(rows, project, agent):
+    return row_revision(unique_rows(rows).get(agent), project)
 
 
 class Registry:
@@ -119,10 +134,11 @@ class Registry:
         if not math.isfinite(now):
             return []
         result = []
+        index = unique_rows(rows)
         for wait in self.list(project):
-            if live_revision(rows, project, wait["agent"]) != wait["revision"]:
+            row = index.get(wait["agent"])
+            if row_revision(row, project) != wait["revision"]:
                 continue
-            row = next(r for r in rows if r.get("name") == wait["agent"])
             if not math.isfinite(wait["deadline"]):
                 continue
             result.append({**wait, "state": row.get("act_state"),

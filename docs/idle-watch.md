@@ -76,3 +76,9 @@ dashboard のログで理由を確認できます。
 
 legacy project scope・同一 OS ユーザーのローカル CLI に限定した試作です。
 instance / fresh mode、GUI 表示、installer、本番適用は対象外です。
+
+追加検証: CLIの実行は登録対象projectの明示opt-inを要求します。
+不完全・古い・未来時刻のroster、instance/freshの応答、重複するagent名は
+登録に使いません。登録解除は正確なticketに結び付いたローカル処理で、
+dashboardへの問い合わせは不要です。rosterは一度索引化してから
+登録済み待機を照合します。

@@ -137,3 +137,15 @@ def test_declared_policy_opt_in_and_legacy_unchanged(tmp_path):
     assert cfg["a"]["wait_policy"] == "declared"
     assert "wait_policy" not in cfg["b"]
     assert "c" not in cfg
+
+
+def test_instance_mode_does_not_start_declared_project_watch(monkeypatch, tmp_path):
+    from dashboard import server
+    (tmp_path / "idle-watch.json").write_text(json.dumps({"projects": {
+        P: {"enabled": True, "parent": "Parent", "wait_policy": "declared"}}}))
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "GLOBAL_MODE", False)
+    monkeypatch.setattr(server, "FRESH_MODE", False)
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", object())
+    monkeypatch.setattr(server.threading, "Thread", lambda *a, **k: pytest.fail("thread started"))
+    server._start_idle_watch()

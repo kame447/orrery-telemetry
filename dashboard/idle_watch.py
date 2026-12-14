@@ -6,7 +6,9 @@ Anything that cannot be attributed or observed is `unknown`, never idle.
 """
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import logging
 import urllib.request
 
@@ -61,11 +63,26 @@ def load_config(path):
     return out
 
 
-def fetch_rows(port, timeout=20):
+def fetch_rows(port, timeout=20, *, require_project=False):
     url = f"http://127.0.0.1:{port}/api/agents?scope=live"
-    with urllib.request.urlopen(url, timeout=timeout) as response:
-        payload = json.loads(response.read())
-    return payload["agents"], float(payload["ts"])
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            payload = json.loads(response.read())
+    except http.client.HTTPException as exc:
+        raise ValueError("incomplete roster response") from exc
+    if (not isinstance(payload, dict) or payload.get("degraded") or payload.get("truncated")
+            or payload.get("error") or payload.get("ok") is False
+            or not isinstance(payload.get("agents"), list)
+            or any(not isinstance(row, dict) for row in payload["agents"])):
+        raise ValueError("unavailable or incomplete roster")
+    if require_project and (payload.get("scope_mode", "project") != "project"
+                            or payload.get("runtime_mode") == "fresh"
+                            or payload.get("mail_instance_id")):
+        raise ValueError("declared wait experiment requires legacy project scope")
+    timestamp = float(payload["ts"])
+    if not math.isfinite(timestamp):
+        raise ValueError("invalid roster timestamp")
+    return payload["agents"], timestamp
 
 
 def classify(rows, project, parent):

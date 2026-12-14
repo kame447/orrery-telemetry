@@ -11714,6 +11714,9 @@ def _start_idle_watch():
     if GLOBAL_MODE or FRESH_MODE or os.name == "nt":
         return
     config = idle_watch.load_config(os.path.join(RUNTIME_DIR, "idle-watch.json"))
+    if _INSTANCE_SCOPE is not None:
+        # This experiment does not yet have an instance-scoped identity.
+        config = {key: cfg for key, cfg in config.items() if cfg.get("wait_policy") != "declared"}
     if config:
         threading.Thread(target=_idle_watch_run, args=(config,), name="idle-watch", daemon=True).start()
 
