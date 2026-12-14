@@ -1383,6 +1383,7 @@ def test_roster_context_with_same_name_in_another_project(binding_env, monkeypat
                         lambda *_: ({}, {AGENT: {key: local}}))
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
     monkeypatch.setattr(server, "_tmux_row_state", lambda *_: ("codex", "agent", True, None))
+    roster_runtime = server._roster_runtime
     monkeypatch.setattr(server, "_roster_runtime", lambda *_: {"ctx_used": None})
     monkeypatch.setattr(server, "_card_process_permissions", lambda *_: {})
     monkeypatch.setattr(server, "_permission_resident_reason", lambda *_, **__: "")
@@ -1430,6 +1431,9 @@ def test_roster_context_with_same_name_in_another_project(binding_env, monkeypat
         assert light_row["history_binding_reason_code"] == "hook_not_observed"
 
     # NETWORK must apply the same launch admission for a colliding name.
+    # The graph now uses the shared roster runtime dispatcher; only the
+    # roster phase above should use the synthetic no-context result.
+    monkeypatch.setattr(server, "_roster_runtime", roster_runtime)
     node = {"name": AGENT, "program": "codex", "last_active": 101}
     monkeypatch.setattr(server, "_raw_graph", lambda: {"nodes": [node]})
     monkeypatch.setattr(server, "_graph_keep", lambda *_: ({AGENT}, 101, {AGENT: session}, {}, None))
