@@ -53,3 +53,88 @@ identity は作りません。
 ## dry-run
 
 ソースの checkout から実行します（installer はこのツールをコピーしません）: `bin/agentstack-idle-watch --project KEY --parent NAME [--samples N --seconds T --poll S --iterations K]` は、稼働中の `/api/agents` を取得し、区分と各エージェントの状態をログに出し、送るはずの内容を表示します。送信も resume もしません。範囲外の値は拒否します。
+
+## 実験: 宣言による汎用待機（#1080）
+
+project の設定へ "wait_policy": "declared" を明示した場合だけ、
+従来の Mail 自動通知と承認待ち通知に代えて、登録された待機の期限切れを
+人に通知します。既存監視周期で roster とローカル SQLite を読むだけで、
+CI 専用問い合わせ・外部 HTTP・追加 timer・agent への入力はありません。
+
+CLI は通常の installer で agentstack-declared-wait として配布します（checkout からも実行できます）。待つ側が理由と期限を登録し、作業完了を
+自身で確認して返された ticket を閉じます。理由に秘密を含めないでください。
+
+    bin/agentstack-declared-wait --project /fixture begin --agent Kid --reason "CI終了待ち" --ttl 600
+    bin/agentstack-declared-wait --project /fixture status
+    bin/agentstack-declared-wait --project /fixture close --agent Kid --ticket <ticket>
+
+現在の project・agent・session_action_revision に結び付け、再試行では期限を
+伸ばしません。session 再起動後は古い宣言を通知しません。現在の wait 状態と
+期限切れを観測した場合のみ ticket ごとに一度人向け通知を試み、通知前の
+claim を永続化して失敗や再起動後の自動再送を防ぎます。status と
+dashboard のログで理由を確認できます。
+
+legacy project scope と legacy runtime の instance scope に対応した、同一 OS ユーザー向けのローカル CLI の試作です。
+fresh / global mode の自動監視、モバイル・ネイティブ Cockpit への表示、本番適用は対象外です。
+
+追加検証: CLIの実行は登録対象projectの明示opt-inを要求します。
+不完全・古い・未来時刻のroster、対象scopeと異なる応答、重複するagentの識別情報は
+登録に使いません。登録解除は正確なticketに結び付いたローカル処理で、
+dashboardへの問い合わせは不要です。rosterは一度索引化してから
+登録済み待機を照合します。
+
+### instance scope の宣言
+
+現在接続している Mail instance ID のみを明示的に opt-in します。
+instance 設定を選択した dashboard では project の従来の自動 Mail
+通知を開始せず、宣言済みの期限超過に対する人向け通知だけを扱います。
+
+    {"instances":{"12345678-1234-1234-1234-1234567890ab":{"enabled":true,"wait_policy":"declared","poll":10,"stale":30}}}
+
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab begin --agent-id 7 --reason "CI終了待ち" --ttl 600
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab status
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab close --agent-id 7 --ticket <ticket>
+
+識別には mail_instance_id、mail_agent_id、session_action_revision を使用します。
+名前は表示だけに使用します。roster が一致し、対象行が observed で稼働中かつ
+状態が確認できる場合だけ登録・照合します。別 instance、重複 ID、退役、
+外部 MCP、古い session、状態不明の行は拒否します。
+project 用 SQLite と分離し、既存 watcher の一周期に一度だけ roster を取得します。
+ハイフン付き/なしの instance ID は同一視し、両形式の重複設定は無効です。
+
+### fresh mode の手動チェック試作
+
+fresh の自動監視は有効にしません。既存の保護された fresh context を使う
+checkout 専用 CLI で、宣言の登録・一覧・解除・期限超過チェックを行います。
+fresh instance の private root に上記と同じ instances 形式の idle-watch.json
+を置いて明示的に opt-in します。legacy の runtime と登録DBは使いません。
+
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> begin --agent-id 7 --reason "CI終了待ち" --ttl 600
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> status
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> check --agent-id 7
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> close --agent-id 7 --ticket <ticket>
+
+登録・一覧では fresh roster の現在の生存確認と launch revision のみを使用し、
+activity が不明なことを明示します。check は指定した agent ID の期限超過した
+未通知の宣言だけを、既存 Targets の認証・セッション・pane 確認経路で一度
+観測します。画面の内容そのものは返しません。登録された revision が変化、
+取得失敗、時間超過、状態不明、作業中の場合は通知しません。
+空の現在の入力欄等を確認できた場合だけ、check が reason と期限を一度
+報告します。未確認のUI形式は保守的に unknown とします。
+
+新規 HTTP API、timer、roster 取得への端末読み取り追加、Mail、キー入力、
+OS の自動通知は行いません。この段階は手動確認専用で、常時監視では
+ありません。
+
+### ローカル Deck 表示
+
+宣言を有効にした project / instance では、直接 localhost に接続する Deck の
+待機中カードに DECLARED WAIT / WAIT OVERDUE と期限を表示します。
+理由の本文も表示する場合は対象の設定に "display_reason": true を追加します。
+理由の本文は既定では返しません。通常の roster・peer snapshot・mobile・MCP
+の応答を変更せず、同一オリジンの直接ローカル Deck が明示要求した場合のみ、
+監視ループが保持している短寿命の観測結果を既存 roster に重ねます。
+追加のブラウザー polling、DB 読み取り、pane 読み取りはありません。
+解除等の変化は次の監視周期で反映され、古い観測、別 session、作業中の行では
+表示しません。ローカルで使う際も理由に秘密を含めないでください。
+GUI は閲覧専用で登録・解除は CLI を使います。fresh の GUI は対象外です。

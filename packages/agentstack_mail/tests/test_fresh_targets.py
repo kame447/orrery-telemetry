@@ -979,3 +979,44 @@ def test_dead_empty_pid_display_and_cleanup_after_real_end_reader(tmp_path,monke
                 assert result['ok'] and result['effects']['tmux']=='pane_removed'
                 assert len([args for args,_ in calls if args[0]=='kill-pane'])==1
     asyncio.run(check())
+
+
+def test_declared_wait_observation_binds_revision_and_only_returns_state(tmp_path, monkeypatch):
+    import time
+
+    async def scenario():
+        async with live(tmp_path) as (runtime, people, parent, _):
+            run, route, commands, tmux, _ = await setup(parent, tmp_path, monkeypatch)
+            target = Targets(parent, ROOT)
+            query = dict(mail_instance_id=runtime.config["instance_id"],
+                         mail_agent_id=people[0]["agent_id"])
+            selected = await target.select(query)
+            captured = []
+            original = tmux["Transport"].command
+            def command(self, *args, **kwargs):
+                if args[0] == "capture-pane":
+                    captured.append((args, kwargs))
+                    return subprocess.CompletedProcess(args, 0, "synthetic visible pane", "")
+                return original(self, *args, **kwargs)
+            monkeypatch.setattr(tmux["Transport"], "command", command)
+            assert await target.observe_declared_wait(
+                query, selected.signature, lambda text, provider: "wait",
+                deadline=time.monotonic()+10) == "wait"
+            assert len(captured) == 1
+            assert captured[0][0] == ("capture-pane", "-e", "-p", "-J", "-t", route["pane"]["pane_id"])
+            with pytest.raises(B1Error):
+                await target.observe_declared_wait(query, "b"*64, lambda *a: "wait",
+                                                   deadline=time.monotonic()+10)
+            assert len(captured) == 1
+            assert not any(a[0] in {"send-keys", "paste-buffer", "load-buffer", "kill-pane"}
+                           for a, _ in commands)
+            def changed(self, *args, **kwargs):
+                result = command(self, *args, **kwargs)
+                if args[0] == "capture-pane":
+                    replace(run.parent.parent/"current.json", dict(launch_id=str(uuid4())))
+                return result
+            monkeypatch.setattr(tmux["Transport"], "command", changed)
+            with pytest.raises(B1Error):
+                await target.observe_declared_wait(query, selected.signature,
+                    lambda *a: pytest.fail("stale capture classified"), deadline=time.monotonic()+10)
+    asyncio.run(scenario())

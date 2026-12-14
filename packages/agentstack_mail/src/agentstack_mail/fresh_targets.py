@@ -208,6 +208,24 @@ class Targets:
         text,truncated=self.public_text(selected,result.stdout)
         return dict(ok=True,content=text,truncated=truncated,**selected.public())
 
+    async def observe_declared_wait(self, query, revision, classify, *, deadline):
+        """Trusted local experiment; one visible-pane read, no effect or raw output."""
+        selected = await self.select(query)
+        if selected.ended is not None or selected.signature != revision or time.monotonic() >= deadline:
+            raise B1Error('FRESH_TMUX_TARGET_CHANGED')
+        transport, row = self.pane(selected)
+        result = transport.command('capture-pane', '-e', '-p', '-J', '-t',
+                                   row['pane']['pane_id'], deadline=deadline)
+        if result.returncode:
+            raise B1Error('FRESH_TMUX_CAPTURE_FAILED')
+        await self.again(selected)
+        self.pane(selected)
+        if time.monotonic() >= deadline or len(result.stdout.encode()) > 65536:
+            return None
+        # The caller supplies a trusted, read-only display classifier.
+        # Neither pane text nor the selected private route is returned.
+        return classify(result.stdout, selected.intent['provider'])
+
     def transcript(self, selected):
         from .fresh_child import provider_home
         provider=selected.intent['provider']

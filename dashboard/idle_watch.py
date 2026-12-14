@@ -6,9 +6,16 @@ Anything that cannot be attributed or observed is `unknown`, never idle.
 """
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import logging
 import urllib.request
+
+try:
+    from dashboard.declared_waits import instance_id
+except ModuleNotFoundError:
+    from declared_waits import instance_id
 
 DEFAULTS = dict(samples=3, seconds=60, poll=10, stale=30,
                 resend_after=600, max_resends=3, resend_cap=3600)
@@ -37,7 +44,7 @@ def load_config(path):
     except (OSError, ValueError) as exc:
         _log.warning("idle-watch: %s unreadable, disabled: %s", path, exc)
         return {}
-    raw = data.get("projects") if isinstance(data, dict) else None
+    raw = data.get("projects", {} if "instances" in data else None) if isinstance(data, dict) else None
     if not isinstance(raw, dict):
         _log.warning("idle-watch: %s has no \"projects\" object, disabled", path)
         return {}
@@ -47,20 +54,82 @@ def load_config(path):
             continue
         settings = {k: value.get(k, d) for k, d in DEFAULTS.items()}
         bad = [k for k, v in settings.items() if not _valid_setting(k, v)]
+        policy = value.get("wait_policy", "legacy")
+        if policy not in ("legacy", "declared"):
+            bad.append("wait_policy")
         parent = value.get("parent")
         if bad or not (isinstance(parent, str) and parent):
             _log.warning("idle-watch: project %s disabled, invalid %s", key,
                          ", ".join(bad) or "parent")
             continue
         out[key] = {**settings, "parent": parent}
+        if policy == "declared":
+            out[key]["wait_policy"] = policy
+            if value.get("display_reason") is True:
+                out[key]["display_reason"] = True
     return out
 
 
-def fetch_rows(port, timeout=20):
+def load_instance_config(path):
+    """Opt-in human-only watches keyed by the canonical Mail instance ID."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        _log.warning("declared-waits: cannot read instance config")
+        return {}
+    raw = data.get("instances", {}) if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out, seen = {}, set()
+    for key, value in raw.items():
+        canonical = instance_id(key)
+        if canonical is None:
+            continue
+        if canonical in seen:
+            # Two textual forms of the same ID must not select a policy.
+            out.pop(canonical, None)
+            continue
+        seen.add(canonical)
+        if (not isinstance(value, dict) or value.get("enabled") is not True
+                or value.get("wait_policy") != "declared"):
+            continue
+        settings = {k: value.get(k, DEFAULTS[k]) for k in ("poll", "stale")}
+        if all(_valid_setting(k, v) for k, v in settings.items()):
+            out[canonical] = {**settings, "wait_policy": "declared"}
+            if value.get("display_reason") is True:
+                out[canonical]["display_reason"] = True
+    return out
+
+
+def fetch_rows(port, timeout=20, *, require_project=False, require_instance=None):
     url = f"http://127.0.0.1:{port}/api/agents?scope=live"
-    with urllib.request.urlopen(url, timeout=timeout) as response:
-        payload = json.loads(response.read())
-    return payload["agents"], float(payload["ts"])
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            payload = json.loads(response.read())
+    except http.client.HTTPException as exc:
+        raise ValueError("incomplete roster response") from exc
+    if (not isinstance(payload, dict) or payload.get("degraded") or payload.get("truncated")
+            or payload.get("observation_truncated") or payload.get("error") or payload.get("ok") is False
+            or not isinstance(payload.get("agents"), list)
+            or any(not isinstance(row, dict) for row in payload["agents"])):
+        raise ValueError("unavailable or incomplete roster")
+    if require_project and (payload.get("scope_mode", "project") != "project"
+                            or payload.get("runtime_mode") == "fresh"
+                            or payload.get("mail_instance_id")):
+        raise ValueError("declared wait experiment requires legacy project scope")
+    if require_instance is not None and (
+            instance_id(require_instance) is None
+            or payload.get("scope_mode") != "instance"
+            or payload.get("runtime_mode") == "fresh"
+            or instance_id(payload.get("mail_instance_id")) != instance_id(require_instance)):
+        raise ValueError("declared wait instance mismatch or unsupported scope")
+    timestamp = float(payload["ts"])
+    if not math.isfinite(timestamp):
+        raise ValueError("invalid roster timestamp")
+    return payload["agents"], timestamp
 
 
 def classify(rows, project, parent):
@@ -116,9 +185,10 @@ class IdleWatch:
     reset only by an observed `work`, never by unknown or blocked samples.
     """
 
-    def __init__(self, config, wake, notify, *, log=None):
+    def __init__(self, config, wake, notify, *, log=None, declared=None):
         self.config, self.wake, self.notify = config, wake, notify
         self.log = log or _log
+        self.declared = declared
         self._st = {}
         self._since = {}  # (project, agent) -> (state, first_seen)
         self._work_at = {}  # (project, agent) -> last time seen working
@@ -128,6 +198,12 @@ class IdleWatch:
             self._tick_project(project, cfg, rows, ts, now)
 
     def _tick_project(self, project, cfg, rows, ts, now):
+        if cfg.get("wait_policy") == "declared":
+            # This experimental mode is human-only, even when no declaration
+            # exists. Never convert uncertainty into automatic agent input.
+            if self.declared is not None and rows is not None and fresh(ts, now, cfg["stale"]):
+                self.declared(project, cfg, rows, now)
+            return
         st = self._st.setdefault(project, dict(cls=None, n=0, since=0.0,
                                                fired=0, next=0.0, asked=False))
         if rows is None or not fresh(ts, now, cfg["stale"]):

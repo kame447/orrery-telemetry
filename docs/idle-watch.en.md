@@ -53,3 +53,79 @@ No identity is created.
 ## Dry run
 
 From a source checkout (the installer does not copy this tool): `bin/agentstack-idle-watch --project KEY --parent NAME [--samples N --seconds T --poll S --iterations K]` samples the live `/api/agents`, logs the class and per-agent states, and prints what it would send. It never sends or resumes. Out-of-range values are rejected.
+
+## Experiment: generic declared waits (#1080)
+
+Opt in with "wait_policy": "declared" on an enabled project. This replaces
+automatic Mail and approval notices for that project with overdue declared-wait
+notices. The existing tick observes the local roster and SQLite registry only;
+there is no external polling, additional timer or agent input.
+
+The normal installer ships agentstack-declared-wait; it also runs from a checkout. Use --project and begin
+(--agent, --reason, --ttl), status, or close (--agent, --ticket). The waiting
+agent checks its task itself and closes the exact ticket. Never include secrets
+in a reason. Retries do not extend the deadline; records bind to the current
+session revision. An overdue wait is claimed durably before a single human
+notice. The CLI and dashboard log show reasons.
+
+Same-OS-user local CLI for project scope and instance scope in the legacy runtime.
+Automatic fresh/global monitoring, mobile/native Cockpit display and live
+delivery are outside this experiment.
+
+CLI registration requires an explicitly enabled declared-wait project.
+Incomplete, stale, future-dated, wrong-scope or ambiguous rosters are
+rejected. Closing an exact ticket does not query the dashboard. A single
+roster index is used per observation rather than one scan per declaration.
+
+### Instance-scope declarations
+
+Explicitly opt in using the connected Mail instance ID. The selected instance's
+human-only policy replaces legacy project auto-wakes on that dashboard.
+
+    {"instances":{"12345678-1234-1234-1234-1234567890ab":{"enabled":true,"wait_policy":"declared","poll":10,"stale":30}}}
+
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab begin --agent-id 7 --reason "CI" --ttl 600
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab status
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab close --agent-id 7 --ticket <ticket>
+
+Records bind to the Mail instance ID, Mail agent ID and current session revision,
+never to the agent's name. An observed, running row with a known activity state
+is required. Wrong instances, duplicate IDs, retired agents, external MCP nodes,
+unknown activity and stale sessions cannot notify. Instance records use a
+separate SQLite file. There is still one roster read per existing watcher tick.
+Hyphenated and compact instance IDs are equivalent; specifying both in the
+configuration disables that instance.
+
+### Fresh-runtime manual check
+
+Automatic fresh monitoring remains disabled. A checkout-only CLI uses an
+existing protected fresh context to register, list, close and explicitly check
+a declaration. Put an idle-watch.json with the same instances format in the
+fresh instance's private root to opt in. No legacy runtime or registry is used.
+
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> begin --agent-id 7 --reason "CI" --ttl 600
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> status
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> check --agent-id 7
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> close --agent-id 7 --ticket <ticket>
+
+Registration and status use current launch identity, not inferred activity.
+Check observes only the requested overdue, unreported declaration, using the
+existing authenticated Targets path and rechecking the launch and pane.
+It returns no raw pane content. Changed identity, timeout, missing evidence,
+or work cannot report a wait. Unrecognized UI layouts remain unknown.
+One confirmed overdue wait is reported to the local caller at most once.
+
+No new HTTP endpoint, timer, extra capture in the ordinary roster, Mail,
+key input, or automatic OS notification. This is not unattended monitoring.
+
+### Direct local Deck display
+
+An enabled declared-wait scope adds a DECLARED WAIT / WAIT OVERDUE badge and
+deadline to current waiting cards in the direct loopback Deck. Set
+"display_reason": true explicitly to display reason text. The default never
+returns reason text. Only the opted-in same-origin direct local Deck receives
+a short-lived projection of existing watcher observations, not ordinary roster,
+peer snapshot, mobile or MCP responses. This adds no browser polling, database
+read or pane capture. Changes appear on the next watcher tick; stale or changed
+sessions and working rows never receive the badge. Do not put secrets in reasons.
+The UI is read-only; use the CLI for registration and close. Fresh GUI is excluded.

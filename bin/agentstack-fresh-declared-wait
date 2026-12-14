@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Opt-in local fresh experiment. One explicit check; no daemon or agent input."""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "packages/agentstack_mail/src"))
+
+from agentstack_mail.fresh_targets import Targets
+from agentstack_mail.storage_origin_contract import B1Error
+from dashboard import declared_waits as dw, fresh_declared_waits as fw
+from dashboard.fresh_backend import Backend
+
+
+async def execute(args):
+    backend = Backend(args.context, ROOT)
+    targets = Targets(backend.client, ROOT)
+    service = fw.Service(backend, targets.observe_declared_wait)
+    if args.command == "status":
+        return await service.status()
+    agent = dw.agent_key(args.agent_id)
+    if agent is None:
+        raise ValueError("invalid Mail agent ID")
+    if args.command == "begin":
+        return {"ticket": await service.begin(agent, args.reason, args.ttl)}
+    if args.command == "close":
+        if not service.close(agent, args.ticket):
+            raise ValueError("no matching wait ticket")
+        return {"closed": True}
+    return await service.check(agent)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--context", type=Path,
+                        default=os.environ.get("AGENTSTACK_FRESH_CLIENT_CONTEXT"))
+    sub = parser.add_subparsers(dest="command", required=True)
+    begin = sub.add_parser("begin")
+    begin.add_argument("--agent-id", required=True)
+    begin.add_argument("--reason", required=True)
+    begin.add_argument("--ttl", required=True, type=int)
+    sub.add_parser("status")
+    close = sub.add_parser("close")
+    close.add_argument("--agent-id", required=True)
+    close.add_argument("--ticket", required=True)
+    check = sub.add_parser("check")
+    check.add_argument("--agent-id", required=True)
+    args = parser.parse_args()
+    if args.context is None:
+        parser.error("explicit protected fresh context required")
+    try:
+        print(json.dumps(asyncio.run(execute(args)), ensure_ascii=False, indent=2))
+    except (B1Error, OSError, ValueError, TypeError, KeyError, sqlite3.Error, RuntimeError):
+        # Do not emit exception details that could contain a private context,
+        # pane content or registration proof.
+        parser.exit(1, "fresh declared wait: operation unavailable or refused\n")
+
+
+if __name__ == "__main__":
+    main()

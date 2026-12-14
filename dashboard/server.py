@@ -91,14 +91,14 @@ if __name__ == '__main__':
 # in the tests.  Support both import roots without coupling callers to cwd.
 try:
     from dashboard import decode_rate
-    from dashboard import idle_watch
+    from dashboard import idle_watch, declared_waits
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
     from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
     from dashboard import context_observation, context_rotation_evidence
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
-    import idle_watch
+    import idle_watch, declared_waits
     import chrome_readiness
     import codex_models
     import mail_signals
@@ -11682,28 +11682,85 @@ def _idle_watch_notify(project, evidence):
                        capture_output=True, timeout=5, check=False)
 
 
-def _idle_watch_run(config):
-    watch = idle_watch.IdleWatch(config, _idle_watch_wake, _idle_watch_notify)
+def _declared_wait_notify(project, wait):
+    agent = wait["agent"]
+    if "mail_agent_id" in wait:
+        agent = f"{wait.get('name', 'agent')} (#{wait['mail_agent_id']})"
+    text = f"{project}: {agent} exceeded a declared wait deadline"
+    logging.warning("idle-watch: %s (reason: %s)", text, wait["reason"])
+    if sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
+                        "with title \"ORRERY declared wait\"\nend run", text],
+                       capture_output=True, timeout=5, check=False)
+
+
+_DECLARED_WAIT_DISPLAY = declared_waits.Display()
+_DECLARED_WAIT_HEADER = "X-Orrery-Declared-Waits"
+
+
+def _declared_wait_local_view(handler):
+    # Opt-in only on the direct local deck. Never enrich ordinary roster,
+    # peer, mobile-relay, cross-origin or MCP reads with wait reasons.
+    if (GLOBAL_MODE or FRESH_MODE
+            or handler.headers.get_all(_DECLARED_WAIT_HEADER) != ["1"]
+            or not _is_loopback_client(handler.client_address[0])
+            or not _same_origin_request(handler)):
+        return False
+    port = handler.server.server_port
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+    if port == 80:
+        hosts.update(("127.0.0.1", "localhost", "[::1]"))
+    return (handler.headers.get("Host") or "").lower() in hosts
+
+
+def _idle_watch_run(config, instance=None):
+    _DECLARED_WAIT_DISPLAY.clear()
+    monitor = declared_waits.Monitor(
+        declared_waits.Registry(RUNTIME_DIR, instance=instance is not None),
+        _declared_wait_notify, logging, display=_DECLARED_WAIT_DISPLAY)
+    watch = idle_watch.IdleWatch(config, _idle_watch_wake, _idle_watch_notify,
+                                declared=monitor.tick)
     poll = min(c["poll"] for c in config.values())
     while not _provider_stop.is_set():
         try:
-            rows, ts = idle_watch.fetch_rows(PORT)
+            rows, ts = (idle_watch.fetch_rows(PORT, require_instance=instance)
+                        if instance else idle_watch.fetch_rows(PORT))
         except (OSError, ValueError, KeyError, TypeError):
             rows, ts = None, 0.0
+        now = time.time()
+        for scope, cfg in config.items():
+            if cfg.get("wait_policy") == "declared" and (
+                    rows is None or not idle_watch.fresh(ts, now, cfg["stale"])):
+                _DECLARED_WAIT_DISPLAY.clear(scope)
         try:
-            watch.tick(rows, ts, time.time())
+            watch.tick(rows, ts, now)
         except Exception:
             logging.exception("idle-watch tick failed")
         _provider_stop.wait(poll)
+    _DECLARED_WAIT_DISPLAY.clear()
 
 
 def _start_idle_watch():
-    """Opt-in: runs only for projects enabled in RUNTIME_DIR/idle-watch.json."""
+    """Opt-in: use project policies or the selected Mail instance's declared policy."""
     if GLOBAL_MODE or FRESH_MODE or os.name == "nt":
         return
-    config = idle_watch.load_config(os.path.join(RUNTIME_DIR, "idle-watch.json"))
+    path = os.path.join(RUNTIME_DIR, "idle-watch.json")
+    config = idle_watch.load_config(path)
+    instance = None
+    if _INSTANCE_SCOPE is not None:
+        # Project declarations cannot cross the cutover. Only the current,
+        # explicitly selected Mail instance may use the new identity.
+        config = {key: cfg for key, cfg in config.items() if cfg.get("wait_policy") != "declared"}
+        identity = declared_waits.instance_id(getattr(_INSTANCE_SCOPE, "mail_instance_id", None))
+        configured = idle_watch.load_instance_config(path)
+        if identity in configured:
+            # An explicitly selected human-only instance policy replaces
+            # legacy project auto-wakes on this dashboard.
+            instance = identity
+            config = {identity: configured[identity]}
     if config:
-        threading.Thread(target=_idle_watch_run, args=(config,), name="idle-watch", daemon=True).start()
+        threading.Thread(target=_idle_watch_run, args=(config, instance),
+                         name="idle-watch", daemon=True).start()
 
 
 @atexit.register
@@ -19420,6 +19477,8 @@ class Handler(BaseHTTPRequestHandler):
                     reuse, history_days, scope, rotation=rotation, startup=_turn_stall_startup),
             )
             if body is not None:
+                if _declared_wait_local_view(self):
+                    body = _DECLARED_WAIT_DISPLAY.overlay(body, time.time())
                 self._send(200, body, "application/json; charset=utf-8")
         elif path == "/api/peer-snapshot":
             payload = _peer_snapshot_payload()

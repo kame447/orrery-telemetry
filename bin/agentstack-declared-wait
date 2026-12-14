@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Local opt-in experiment. Register, inspect or close a wait."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dashboard import declared_waits, idle_watch
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", type=Path, default=Path(
+        os.environ.get("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")).expanduser())
+    parser.add_argument("--port", type=int, default=int(os.environ.get("AGENTSTACK_PORT", "8770")))
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--project")
+    scope.add_argument("--instance", help="Mail instance ID (instance mode)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    begin = sub.add_parser("begin")
+    identity = begin.add_mutually_exclusive_group(required=True)
+    identity.add_argument("--agent")
+    identity.add_argument("--agent-id")
+    begin.add_argument("--reason", required=True)
+    begin.add_argument("--ttl", required=True, type=int)
+    close = sub.add_parser("close")
+    identity = close.add_mutually_exclusive_group(required=True)
+    identity.add_argument("--agent")
+    identity.add_argument("--agent-id")
+    close.add_argument("--ticket", required=True)
+    sub.add_parser("status")
+    args = parser.parse_args()
+    instance = args.instance is not None
+    key = declared_waits.instance_id(args.instance) if instance else args.project
+    registry = declared_waits.Registry(args.runtime, instance=instance)
+    try:
+        if not key:
+            raise ValueError("invalid scope identity")
+        agent = None
+        if args.command != "status":
+            if instance:
+                agent = declared_waits.agent_key(args.agent_id)
+            elif args.agent_id is None:
+                agent = args.agent
+            if not agent:
+                raise ValueError("use --agent for project or --agent-id for instance")
+        if args.command == "close":
+            if not registry.close(key, agent, args.ticket):
+                raise ValueError("no matching wait ticket")
+            print("closed")
+            return
+        path = args.runtime / "idle-watch.json"
+        loader = idle_watch.load_instance_config if instance else idle_watch.load_config
+        config = loader(path).get(key, {})
+        if args.command == "begin" and config.get("wait_policy") != "declared":
+            raise ValueError("scope has not opted in to declared wait policy")
+        rows, ts = idle_watch.fetch_rows(args.port, require_project=not instance,
+                                        require_instance=key if instance else None)
+        now = time.time()
+        if not idle_watch.fresh(ts, now, config.get("stale", 30)):
+            raise ValueError("roster is stale or in the future")
+        if args.command == "status":
+            print(json.dumps(registry.current(key, rows, now), ensure_ascii=False, indent=2))
+            return
+        revision = declared_waits.live_revision(rows, key, agent, instance=instance)
+        if revision is None:
+            raise ValueError("no unique live session revision")
+        print(registry.begin(key, agent, revision, args.reason, args.ttl, now))
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+        parser.exit(1, f"declared-wait: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
