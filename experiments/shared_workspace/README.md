@@ -20,8 +20,9 @@
 ## 再現
 
     cd experiments/shared_workspace
-    python -m pytest -q -p no:cacheprovider -c /dev/null test_coordinator.py
-    python benchmark.py
+    # リポジトリのルートで実行
+    PYTHONPATH=. python -m pytest -q tests/test_shared_workspace_*.py
+    python experiments/shared_workspace/benchmark.py
 
 14件の試験は、同時取得・別名・応答喪失・再起動と再試行・未確認保存・
 旧ticket・外部変更・曖昧な名前を検証する。
@@ -151,8 +152,19 @@ fileIdの対応を利用者が明示している場合に限る。検索結果�
 別の同名ファイルに誤って書き込まないための制約であり、検索が原子的・完全に
 なるわけではない。パスと親の再照合も行う。実際のファイル版競合はetagで防ぐ。
 
-通常の利用は open_editor(database, call, roots, pins)。callは正規の認可を
+通常の利用は experiments.shared_workspace.drive_mcp_catalog の
+open_editor(database, call, roots, pins)。callは正規の認可を
 得た一つの公式MCPクライアントとする。OAuthやリモート呼出しの実装・
 認可された試験ファイルの実API接続はこの変更に含まない。
 最新公式資料: https://developers.google.com/workspace/drive/api/reference/mcp/tools_list/search_files
 新規21ケース、共有編集全体85件成功（模擬API）。
+
+### CI での回帰試験
+
+試験85ケースを通常の tests/test_shared_workspace_*.py に移し、既存の
+macOS 全体試験の収集対象に含めた。実験用 pytest 呼出しだけでは合格としない。
+既存のOS別テスト計画や必須ジョブは変更せず、CIの収集・分割にも従う。
+2026-12-14 の追加検証: Mac の通常 pytest 経路で85件、Linux (Python 3.12.16)
+のネットワーク・PID・一時HOMEを隔離した読み取り専用コード環境でも85件成功。
+Linux側は実験の4テストファイルと5ソースの同一性を SHA-256 で照合し、
+実Drive・認証・GPUに接続しない単体試験。正式Linux移管や全CI成功を意味しない。

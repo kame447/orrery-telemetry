@@ -4,9 +4,9 @@ from uuid import uuid4
 
 import pytest
 
-from coordinator import Busy
-from drive_catalog import FOLDER, SHORTCUT, Unverified
-from drive_mcp_catalog import McpCatalog, open_editor
+from experiments.shared_workspace.coordinator import Busy
+from experiments.shared_workspace.drive_catalog import FOLDER, SHORTCUT, Unverified
+from experiments.shared_workspace.drive_mcp_catalog import McpCatalog, open_editor
 
 A = "resource://share/folder/notes.txt"
 B = "resource://share/alias.txt"

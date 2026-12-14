@@ -5,7 +5,7 @@ import uuid
 
 import pytest
 
-from coordinator import Busy, Conflict, Coordinator, MockStore, Uncertain, resource_name
+from experiments.shared_workspace.coordinator import Busy, Conflict, Coordinator, MockStore, Uncertain, resource_name
 
 
 A = "resource://research/folder/file.txt"

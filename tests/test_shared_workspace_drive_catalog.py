@@ -3,7 +3,7 @@ from hashlib import sha256
 
 import pytest
 
-from drive_catalog import Catalog, FOLDER, SHORTCUT, MAX_BYTES, Unverified, version
+from experiments.shared_workspace.drive_catalog import Catalog, FOLDER, SHORTCUT, MAX_BYTES, Unverified, version
 
 
 def entry(file_id, name, kind, parent=None, **extra):

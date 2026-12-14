@@ -6,9 +6,9 @@ import uuid
 
 import pytest
 
-from coordinator import Busy, Conflict, Uncertain
-from drive_catalog import Unverified
-from drive_conditional import ConditionalDrive, Editor
+from experiments.shared_workspace.coordinator import Busy, Conflict, Uncertain
+from experiments.shared_workspace.drive_catalog import Unverified
+from experiments.shared_workspace.drive_conditional import ConditionalDrive, Editor
 
 A = "resource://fixture/a.txt"
 B = "resource://fixture/alias.txt"

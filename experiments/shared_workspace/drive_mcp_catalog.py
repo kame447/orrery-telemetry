@@ -4,9 +4,9 @@ The documented search response has pagination but no completeness flag.
 Never pretend it is an authoritative directory snapshot. Write candidates
 must also match an explicit operator-selected file ID within the share.
 """
-from coordinator import resource_name
-from drive_catalog import Catalog, MAX_PAGES, SHORTCUT, Unverified, metadata, parent_of, valid_id
-from drive_conditional import ConditionalDrive, Editor
+from .coordinator import resource_name
+from .drive_catalog import Catalog, MAX_PAGES, SHORTCUT, Unverified, metadata, parent_of, valid_id
+from .drive_conditional import ConditionalDrive, Editor
 
 
 def mcp_metadata(row, expected_id):

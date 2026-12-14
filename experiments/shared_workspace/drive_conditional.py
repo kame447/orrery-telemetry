@@ -10,8 +10,8 @@ from pathlib import Path
 import re
 import uuid
 
-from coordinator import Busy, Conflict, Uncertain, digest, transaction
-from drive_catalog import MAX_BYTES, Unverified, is_blob, resource_name, valid_id
+from .coordinator import Busy, Conflict, Uncertain, digest, transaction
+from .drive_catalog import MAX_BYTES, Unverified, is_blob, resource_name, valid_id
 
 
 def opaque(value):

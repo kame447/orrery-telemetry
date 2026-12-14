@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import re
 
-from coordinator import resource_name
+from .coordinator import resource_name
 
 FOLDER = "application/vnd.google-apps.folder"
 SHORTCUT = "application/vnd.google-apps.shortcut"
