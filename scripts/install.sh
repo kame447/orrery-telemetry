@@ -114,6 +114,7 @@ CHILD_RESUME_RETENTION_DAYS_SETTING="${AGENTSTACK_CHILD_RESUME_RETENTION_DAYS:-}
 # command worked from a shell (2026-09-08). Resolve it here, in the operator's
 # shell, and persist it: explicit > installed env.sh > `command -v codex`.
 CODEX_BIN_SETTING="${AGENTSTACK_CODEX_BIN:-}"
+CODEX_ACCOUNTS_DIR_SETTING="${AGENTSTACK_CODEX_ACCOUNTS_DIR:-}"
 # WSL only: whether the dashboard keeps the distro running while agents work
 # (dashboard/wsl_anchor.py). Same lifecycle: explicit > installed env.sh > 1.
 WSL_ANCHOR_SETTING="${AGENTSTACK_WSL_ANCHOR:-}"
@@ -845,6 +846,8 @@ resolve_setting CODEX_CHILD_CONFIG_OVERLAY_SETTING AGENTSTACK_CODEX_CHILD_CONFIG
 resolve_setting CODEX_NETWORK_SETTING AGENTSTACK_CODEX_NETWORK on
 resolve_setting CHILD_DEFAULT_TOOLS_SETTING AGENTSTACK_CHILD_DEFAULT_TOOLS
 resolve_setting CODEX_ADD_DIRS_SETTING AGENTSTACK_CODEX_ADD_DIRS
+resolve_setting CODEX_ACCOUNTS_DIR_SETTING AGENTSTACK_CODEX_ACCOUNTS_DIR "" found
+export AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR="$CODEX_ACCOUNTS_DIR_SETTING"
 resolve_setting CHILD_RESUME_RETENTION_DAYS_SETTING AGENTSTACK_CHILD_RESUME_RETENTION_DAYS 30
 resolve_setting WSL_ANCHOR_SETTING AGENTSTACK_WSL_ANCHOR 1
 case "$WSL_ANCHOR_SETTING" in
@@ -3110,6 +3113,7 @@ PY
     cp "$REPO_ROOT/bin/agentstack-persistent-deliver" "$BIN_DIR/agentstack-persistent-deliver"
     cp "$REPO_ROOT/bin/agentstack-preregister-child" "$BIN_DIR/agentstack-preregister-child"
     cp "$REPO_ROOT/bin/agentstack-await-reply" "$BIN_DIR/agentstack-await-reply"
+    cp "$REPO_ROOT/bin/agentstack-idle-wait" "$BIN_DIR/agentstack-idle-wait"
     # Phone access helper; it creates no launchd job until the person turns
     # Phone access on (in Settings or with `agentstack-mobile apply`).
     cp "$REPO_ROOT/bin/agentstack-mobile" "$BIN_DIR/agentstack-mobile"
@@ -3127,7 +3131,7 @@ PY
       "$BIN_DIR/agentstack-merge-claude-mcp" \
       "$BIN_DIR/agent-start" "$BIN_DIR/agent-start-codex" "$BIN_DIR/agentstack-reregister" "$BIN_DIR/agentstack-enroll" \
       "$BIN_DIR/agentstack-persistent" "$BIN_DIR/agentstack-persistent-deliver" \
-      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-mobile" \
+      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-mobile" "$BIN_DIR/agentstack-idle-wait" \
       "$BIN_DIR/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-resume" "$BIN_DIR/agentstack-purge-child-resume" "$BIN_DIR/agentstack-codex-setup" "$BIN_DIR/agentstack-claude-setup" \
       "$BIN_DIR/agentstack-mailctl" "$BIN_DIR/agentstack-peer-mail" "$BIN_DIR/agentstack-protected-roots"
   fi
@@ -3207,6 +3211,12 @@ install_skill_links_for() {
     skill_name="$(basename "$(dirname "$skill_file")")"
     source_path="$SKILLS_DIR/$skill_name"
     link_path="$skills_dir/$skill_name"
+    # Antigravity may deny read_file after resolving a link into the install root.
+    if [[ "$host" == Antigravity ]]; then
+      plan "copy $host skill $skill_name/SKILL.md into $link_path if absent or managed"
+      run "$PYTHON_BIN" "$REPO_ROOT/bin/lib/bundled_skill_links.py" --copy "$INSTALL_DIR" "$link_path" "$source_path"
+      continue
+    fi
 
     if [[ -e "$link_path" || -L "$link_path" ]]; then
       if [[ -L "$link_path" ]] && symlink_points_to "$link_path" "$source_path"; then
@@ -3615,6 +3625,7 @@ values = {
     "AGENTSTACK_CODEX_ADD_DIRS": "$CODEX_ADD_DIRS_SETTING",
     "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "$CHILD_RESUME_RETENTION_DAYS_SETTING",
     "AGENTSTACK_CODEX_BIN": "$CODEX_BIN_SETTING",
+    "AGENTSTACK_CODEX_ACCOUNTS_DIR": os.environ.get("AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR", ""),
     "AGENTSTACK_WSL_ANCHOR": "$WSL_ANCHOR_SETTING",
     "AGENTSTACK_PORTRAITS_DIR": "$PORTRAITS_DIR_SETTING",
     "AGENTSTACK_CUSTOM_PORTRAITS": "$CUSTOM_PORTRAITS_SETTING",
@@ -5796,6 +5807,7 @@ env = {
     "AGENTSTACK_CODEX_ADD_DIRS": "$CODEX_ADD_DIRS_SETTING",
     "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "$CHILD_RESUME_RETENTION_DAYS_SETTING",
     "AGENTSTACK_CODEX_BIN": "$CODEX_BIN_SETTING",
+    "AGENTSTACK_CODEX_ACCOUNTS_DIR": os.environ.get("AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR", ""),
     "AGENTSTACK_PORTRAITS_DIR": "$PORTRAITS_DIR_SETTING",
     "AGENTSTACK_CUSTOM_PORTRAITS": "$CUSTOM_PORTRAITS_SETTING",
     "AGENTSTACK_CLAUDE_MODELS": os.environ.get("AGENTSTACK_CLAUDE_MODELS", ""),
@@ -6314,7 +6326,7 @@ if mcp_merge_result_path.exists():
     )
     owned_files.append(str(mcp_merge_result_path))
 skills = runpy.run_path(str(pathlib.Path(sys.argv[21]) / "bin/lib/bundled_skill_links.py"))
-previous_skill_records = previous.get("skill_links", [])
+previous_skill_records = previous.get("skill_links", []) + previous.get("skill_copies", [])
 skill_records = list(skills["records"](install_dir, previous_skill_records))
 skill_paths = set(previous.get("protected_skill_paths", []))
 # Existing discovery entries without receipts include user skills and links
@@ -6329,13 +6341,14 @@ skill_paths = {alias for path in skill_paths for alias in skills["path_aliases"]
 for record in [*previous_skill_records, *skill_records]:
     skill_paths.update(skills["record_paths"](record))
 owned_files = [raw for raw in owned_files if not skills["protected_path"](raw, skill_paths)]
-skill_links = [record for record in skill_records if skills["check"](install_dir, record) == "owned"]
-# Clear protection only for the current verified location of each link.
+managed_skills = [record for record in skill_records if skills["check"](install_dir, record) == "owned"]
+discovery_order = {directory.absolute(): index for index, directory in enumerate(skill_dirs)}
+managed_skills.sort(key=lambda row: (discovery_order.get(pathlib.Path(row["path"]).parent, len(skill_dirs)),
+                                     row["path"]))
+# Old uninstallers only understand links. Keep copies protected from generic unlink.
+skill_links = [row for row in managed_skills if "link_id" in row]
 verified = {alias for record in skill_links for alias in skills["path_aliases"](record["path"])}
 protected_skill_paths = sorted(str(path) for path in skill_paths - verified)
-discovery_order = {directory.absolute(): index for index, directory in enumerate(skill_dirs)}
-skill_links.sort(key=lambda row: (discovery_order.get(pathlib.Path(row["path"]).parent, len(skill_dirs)),
-                                  row["path"]))
 owned_files.extend(record["path"] for record in skill_links if not record.get("native"))
 owned_files = sorted(dict.fromkeys(owned_files))
 owned_dir_paths = {
@@ -6422,6 +6435,7 @@ manifest = {
         "AGENTSTACK_CODEX_ADD_DIRS": "$CODEX_ADD_DIRS_SETTING",
         "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "$CHILD_RESUME_RETENTION_DAYS_SETTING",
         "AGENTSTACK_CODEX_BIN": "$CODEX_BIN_SETTING",
+    "AGENTSTACK_CODEX_ACCOUNTS_DIR": os.environ.get("AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR", ""),
         "AGENTSTACK_PORTRAITS_DIR": "$PORTRAITS_DIR_SETTING",
         "AGENTSTACK_CUSTOM_PORTRAITS": "$CUSTOM_PORTRAITS_SETTING",
         "AGENTSTACK_CLAUDE_MODELS": os.environ.get("AGENTSTACK_CLAUDE_MODELS", ""),
@@ -6455,7 +6469,9 @@ manifest = {
     "managed_harness_roots": [str(p.parent) for h in ("dsh", "hermes")
                               for p in (install_dir / "harnesses" / h).glob("*/.orrery-managed-install.json")
                               if json.loads(p.read_text()).get("complete") is True],
+    "gemini_skills_dir": str(skill_dirs[2].absolute()),
     "skill_links": skill_links,
+    "skill_copies": [row for row in managed_skills if "file_id" in row],
     "protected_skill_paths": protected_skill_paths,
     "services": services,
     "backups": [
@@ -6484,7 +6500,7 @@ manifest = {
     ],
     "notes": [
         "Tier1 user-settings merge is JSON-parser based, explicit-confirm only, and manifest recorded.",
-        "Claude, Codex, and Antigravity skills use manifest-owned symlinks. Existing conflicts are preserved.",
+        "Claude and Codex use symlinks. Antigravity receives local SKILL.md copies. Existing conflicts are preserved.",
         "Dashboard service logs persist under runtime with bounded rotation and crash restart diagnostics.",
         "Claude MCP user config uses an explicit-confirm, fixed-name structural merge.",
     ],

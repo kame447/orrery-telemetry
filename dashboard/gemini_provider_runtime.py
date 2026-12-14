@@ -783,8 +783,8 @@ class _Integration:
 def _install_catalog(base: Any, integration: _Integration) -> None:
     original = base.spawn_names_payload
 
-    def spawn_names_payload() -> dict:
-        payload = original()
+    def spawn_names_payload(*, models_only=False) -> dict:
+        payload = original(models_only=True) if models_only else original()
         providers = payload.get("providers")
         # The core's unavailable payload (win32) carries no provider list.
         if not isinstance(providers, list):
@@ -871,6 +871,11 @@ def _install_spawn(base: Any, integration: _Integration) -> None:
         else:
             if not effort:
                 if CAPABILITIES["effort_required"]:
+                    resources = payload.get("resources")
+                    if not request["standalone"] and (resources is None or
+                            isinstance(resources, str) and not resources.replace(",", "").strip()):
+                        return {"ok": False, "error": "effort and resources required for provider gemini",
+                                "missing": ["effort", "resources"]}
                     return {"ok": False, "error": "effort required for provider gemini"}
                 effort = "high"
             family, separator, model_effort = model.rpartition("-")

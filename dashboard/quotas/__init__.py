@@ -13,10 +13,12 @@ from .opencode_go import OpenCodeGoUsageProvider
 
 
 def build_default_service(*, dsh_enabled=None) -> QuotaService:
+    from .codex_accounts import named_codex_providers
     return QuotaService(
         [
             ClaudeQuotaRoute(),
             CodexQuotaProvider(),
+            *named_codex_providers(),
             AntigravityQuotaProvider(),
             *([DeepSeekBalanceProvider(dsh_enabled)] if dsh_enabled is not None else []),
             OpenCodeGoUsageProvider(),

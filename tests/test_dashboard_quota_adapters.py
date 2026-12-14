@@ -488,10 +488,10 @@ def test_antigravity_unstarted_window_has_no_reset_time():
     def runner(argv, **_):
         if argv[-1] == '--version':
             return subprocess.CompletedProcess(argv, 0, '1.5.20\n', '')
-        groups = [{'name': 'Claude and GPT models', 'buckets': [
-            {'id': 'other-weekly', 'name': 'Weekly Limit Remaining', 'window': 'weekly',
+        groups = [{'name': 'Gemini Models', 'buckets': [
+            {'id': 'gemini-weekly', 'name': 'Weekly Limit Remaining', 'window': 'weekly',
              'remaining_fraction': 1, 'reset_time': '1970-01-01T00:00:00Z'},
-            {'id': 'other-5h', 'name': 'Five Hour Limit Remaining', 'window': '5h',
+            {'id': 'gemini-5h', 'name': 'Five Hour Limit Remaining', 'window': '5h',
              'remaining_fraction': 1, 'reset_time': 0},
         ]}]
         payload = {'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': groups}}}
@@ -501,6 +501,58 @@ def test_antigravity_unstarted_window_has_no_reset_time():
     assert snapshot.status == 'ok'
     assert [bucket.resets_at for bucket in snapshot.buckets] == [None, None]
     assert [bucket.remaining_percent for bucket in snapshot.buckets] == [100, 100]
+
+
+@pytest.mark.parametrize("gemini_fraction", [0.15964733064174652, 0.0])
+def test_antigravity_usage_isolates_gemini_from_third_party_windows(gemini_fraction):
+    from dashboard import mobile_usage
+    from dashboard.quotas.service import QuotaService
+    now = int(time.time())
+    groups = [
+        {'name': 'Gemini Models', 'buckets': [
+            {'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': gemini_fraction,
+             'reset_time': now + 3600},
+            {'id': 'gemini-weekly', 'window': 'weekly', 'remaining_fraction': 0.4553894102573395},
+        ]},
+        {'name': 'Claude and GPT models', 'buckets': [
+            {'id': '3p-5h', 'window': '5h', 'remaining_fraction': 0, 'reset_time': now - 1},
+            {'id': '3p-weekly', 'window': 'weekly', 'remaining_fraction': 0.01},
+        ]},
+        {'name': 'Gemini 4 Argon', 'buckets': [
+            {'id': 'gemini-argon-weekly', 'window': 'weekly', 'remaining_fraction': 0.7},
+        ]},
+    ]
+
+    def runner(argv, **_):
+        stdout = '1.5.20\n' if argv[-1] == '--version' else json.dumps({'groups': groups})
+        return subprocess.CompletedProcess(argv, 0, stdout, '')
+
+    provider = AntigravityQuotaProvider(command='/fixture/agy', runner=runner)
+    payload = QuotaService([provider]).read_all()
+    snapshot = payload['providers'][0]
+    assert snapshot['status'] == 'ok'  # The third-party reset must not mark Gemini stale.
+    assert [b['id'] for b in snapshot['buckets']] == [
+        'gemini-5h', 'gemini-weekly', 'gemini-argon-weekly',
+    ]
+    windows = mobile_usage.project(payload, now=now + 1)['providers'][0]['windows']
+    assert [(w['window_seconds'], w['remaining_percent']) for w in windows] == [
+        (18000, round(gemini_fraction * 100, 3)), (604800, 45.539),
+    ]
+
+
+def test_antigravity_usage_does_not_substitute_third_party_for_missing_gemini():
+    groups = [{'name': 'Claude and GPT models', 'buckets': [
+        {'id': '3p-5h', 'window': '5h', 'remaining_fraction': 0.8},
+    ]}]
+
+    def runner(argv, **_):
+        stdout = '1.5.20\n' if argv[-1] == '--version' else json.dumps({'groups': groups})
+        return subprocess.CompletedProcess(argv, 0, stdout, '')
+
+    snapshot = AntigravityQuotaProvider(command='/fixture/agy', runner=runner).read()
+    assert snapshot.status == 'unavailable'
+    assert snapshot.reason == 'no_gemini_quota_buckets'
+    assert snapshot.buckets == ()
 
 
 @pytest.mark.parametrize("code,stdout,stderr", [
@@ -523,3 +575,191 @@ def test_antigravity_version_gate_rejects_unproven_safe_support(code, stdout, st
     assert calls[0][0][-1] == "--version"
     assert calls[0][1]["stdin"] == subprocess.DEVNULL
     assert calls[0][1]["encoding"] == "utf-8"
+
+
+def test_codex_named_accounts_keep_quota_cache_keys_separate(tmp_path):
+    from dashboard.quotas.service import QuotaService
+
+    personal, lab = tmp_path / 'personal', tmp_path / 'lab'
+    personal.mkdir()
+    lab.mkdir()
+    calls = []
+
+    def reader(command, *, timeout, codex_home):
+        calls.append(codex_home)
+        return {'rateLimits': {'primary': {'usedPercent': 20 if codex_home == personal else 80,
+                                          'windowDurationMins': 300}}}
+
+    service = QuotaService([
+        CodexQuotaProvider(account_id='personal', codex_home=personal, reader=reader),
+        CodexQuotaProvider(account_id='lab', codex_home=lab, reader=reader),
+    ])
+    entries = {item['provider']: item for item in service.read_all()['providers']}
+    assert entries['codex:personal']['buckets'][0]['remaining_percent'] == 80
+    assert entries['codex:lab']['buckets'][0]['remaining_percent'] == 20
+    service.read_all()
+    assert sorted(calls) == sorted([personal, lab])
+
+
+def test_codex_named_account_probe_uses_private_subprocess_environment(monkeypatch, tmp_path):
+    import os
+    home = tmp_path / 'lab'
+    home.mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'default'))
+    monkeypatch.setenv('OPENAI_API_KEY', 'synthetic-not-a-real-key')
+    seen = {}
+
+    def fail(*args, **kwargs):
+        seen.update(kwargs['env'])
+        raise OSError('fixture')
+
+    monkeypatch.setattr(codex_quota.subprocess, 'Popen', fail)
+    with pytest.raises(OSError):
+        codex_quota._read_app_server_rate_limits('codex-fixture', timeout=1, codex_home=home)
+    assert seen['CODEX_HOME'] == str(home)
+    assert 'OPENAI_API_KEY' not in seen
+    assert os.environ['CODEX_HOME'] == str(tmp_path / 'default')
+    assert os.environ['OPENAI_API_KEY'] == 'synthetic-not-a-real-key'
+
+
+def test_codex_named_account_requires_explicit_valid_id_and_home(tmp_path):
+    for kwargs in ({'account_id': 'lab'}, {'codex_home': tmp_path},
+                   {'account_id': '../lab', 'codex_home': tmp_path}):
+        with pytest.raises(ValueError):
+            CodexQuotaProvider(**kwargs)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX account home permissions")
+def test_named_codex_registry_requires_private_nonlinked_homes(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import named_codex_providers
+    root = tmp_path / 'accounts'
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv('AGENTSTACK_CODEX_ACCOUNTS_DIR', str(root))
+    home = root / 'lab'
+    home.mkdir(mode=0o700)
+    for file, contents in [('account.json', '{"email":"lab@example.test"}'),
+                           ('auth.json', '{}')]:
+        path = home / file
+        path.write_text(contents)
+        path.chmod(0o600)
+    (root / 'linked').symlink_to(home, target_is_directory=True)
+    providers = named_codex_providers()
+    assert [p.provider_name for p in providers] == ['codex:lab']
+    assert providers[0].expected_email == 'lab@example.test'
+    assert providers[0].codex_home == home
+    assert 'codex:lab' in [p.provider_name for p in build_default_service().providers]
+    (home / 'auth.json').unlink()
+    (home / 'auth.json').symlink_to(home / 'account.json')
+    assert named_codex_providers() == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+def test_codex_enrollment_isolated_and_never_overwrites(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import register_account, named_codex_providers
+    default = tmp_path / 'default'
+    default.mkdir()
+    (default / 'auth.json').write_text('existing-fixture')
+    monkeypatch.setenv('CODEX_HOME', str(default))
+    monkeypatch.setenv('OPENAI_API_KEY', 'fake')
+    root = tmp_path / 'accounts'
+    def login(argv, *, env, check):
+        assert argv == ['fixture', 'login'] and check
+        assert 'OPENAI_API_KEY' not in env
+        from pathlib import Path
+        auth = Path(env['CODEX_HOME']) / 'auth.json'
+        auth.write_text('{}')
+        auth.chmod(0o600)
+    def identify(command, **kwargs):
+        assert kwargs['identity_only'] is True
+        if 'codex_home' not in kwargs:
+            return {'email': 'personal@example.test'}
+        assert kwargs['codex_home'] == root / 'lab'
+        return {'email': 'lab@example.test'}
+    register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
+    assert [p.provider_name for p in named_codex_providers(root)] == ['codex:lab']
+    assert (default / 'auth.json').read_text() == 'existing-fixture'
+    with pytest.raises(FileExistsError):
+        register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
+
+
+def test_account_enrollment_uses_validated_launcher_despite_stale_override(monkeypatch):
+    from dashboard import codex_models
+    from dashboard.quotas.codex_accounts import resolve_account_cli
+    monkeypatch.setenv('AGENTSTACK_CODEX_BIN', '/missing/stale/codex')
+    monkeypatch.setattr(codex_models, 'resolve_launcher', lambda: codex_models.LauncherPolicy('/installed/codex', (0, 177, 1)))
+    assert resolve_account_cli() == '/installed/codex'
+
+
+@pytest.mark.parametrize("plan", ["plus", "prolite", "pro", "promax", "sci_plus", None])
+def test_codex_quota_carries_only_the_reported_plan(plan):
+    entry = {"limitId": "codex", "planType": plan, "primary": {"usedPercent": 20, "windowDurationMins": 10080}}
+    result = codex_quota.parse_codex_rate_limits({"rateLimits": entry}, observed_at=1000).to_dict()
+    assert result.get("plan_type") == plan
+    assert result["buckets"][0]["remaining_percent"] == 80
+
+def test_codex_conflicting_plans_are_not_inferred():
+    entry = {"planType": "plus", "primary": {"usedPercent": 20, "windowDurationMins": 10080}}
+    result = codex_quota.parse_codex_rate_limits({"rateLimitsByLimitId": {"codex": entry, "other": dict(entry, planType="prolite")}}, observed_at=1000)
+    assert result.plan_type is None
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+def test_named_account_history_plugin_setup_is_isolated(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import HISTORY_PLUGIN, history_plugin_enabled, install_history_plugin
+    home = tmp_path / 'lab'
+    home.mkdir(mode=0o700)
+    config = home / 'config.toml'
+    config.write_text('cli_auth_credentials_store = "file"\n')
+    config.chmod(0o600)
+    auth = home / 'auth.json'
+    auth.write_text('unchanged fixture')
+    default = tmp_path / 'default'
+    default.mkdir()
+    (default / 'config.toml').write_text('unchanged default')
+    monkeypatch.setenv('CODEX_HOME', str(default))
+    monkeypatch.setenv('OPENAI_API_KEY', 'fixture')
+    install = tmp_path / 'install'
+    marketplace = install / 'integrations/codex_app/marketplace'
+    manifest = marketplace / '.agents/plugins/marketplace.json'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{}')
+    monkeypatch.setenv('AGENTSTACK_HOME', str(install))
+    calls = []
+    def run(argv, **kwargs):
+        assert kwargs['env']['CODEX_HOME'] == str(home)
+        assert 'OPENAI_API_KEY' not in kwargs['env']
+        calls.append(argv)
+        if argv[:3] == ['fixture', 'plugin', 'add']:
+            config.write_text(config.read_text() + f'\n[plugins."{HISTORY_PLUGIN}"]\nenabled = true\n')
+    assert not history_plugin_enabled(home)
+    install_history_plugin(home, command='fixture', run=run)
+    assert calls == [['fixture', 'plugin', 'marketplace', 'add', str(marketplace), '--json'],
+                     ['fixture', 'plugin', 'add', HISTORY_PLUGIN, '--json']]
+    assert history_plugin_enabled(home)
+    install_history_plugin(home, command='fixture', run=run)
+    assert len(calls) == 2
+    assert '[hooks' not in config.read_text()
+    assert auth.read_text() == 'unchanged fixture'
+    assert (default / 'config.toml').read_text() == 'unchanged default'
+    config.write_text(config.read_text().replace('enabled = true', 'enabled = false'))
+    assert not history_plugin_enabled(home)
+    with pytest.raises(ValueError, match='existing plugin setting'):
+        install_history_plugin(home, command='fixture', run=run)
+    assert len(calls) == 2
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+def test_named_account_history_plugin_refuses_conflicting_marketplace(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import install_history_plugin
+    home = tmp_path / 'lab'
+    home.mkdir(mode=0o700)
+    config = home / 'config.toml'
+    config.write_text('[marketplaces.agentstack-local]\nsource_type = "local"\nsource = "/other"\n')
+    config.chmod(0o600)
+    root = tmp_path / 'install'
+    manifest = root / 'integrations/codex_app/marketplace/.agents/plugins/marketplace.json'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{}')
+    monkeypatch.setenv('AGENTSTACK_HOME', str(root))
+    with pytest.raises(ValueError, match='marketplace differs'):
+        install_history_plugin(home, command='fixture', run=lambda *a, **k: pytest.fail('unexpected plugin install'))

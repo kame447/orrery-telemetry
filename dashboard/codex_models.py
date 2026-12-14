@@ -1,7 +1,7 @@
 """Non-secret Codex CLI catalog discovery and the shared child model contract.
 
-Discovery is not account authorization. Fresh local metadata supplies choices
-and effort policy; older snapshots can lower the implicit default. Bounded,
+Discovery is not account authorization. Local metadata supplies choices.
+Listed IDs resolve aliases. Only fresh rows supply effort policy. Bounded,
 cached probes use the spawner's CLI resolver and child environment
 to select the default. The picker can refresh via the selected CLI's model/list;
 we never read credentials or model instruction text ourselves.
@@ -233,9 +233,10 @@ class CacheSnapshot:
     models: frozenset[str]
     fetched_at: str
     fresh: bool
-    client_version: tuple[int, int, int] | None = None
-    timestamp: float = 0.0
-    scope: tuple = ()
+    timestamp: float
+    client_version: tuple[int, int, int] | None
+    scope: tuple
+    stale_choices: tuple[str, ...]
 
 
 _CATALOG_LOCK = threading.Lock()
@@ -262,10 +263,13 @@ def _retain_launcher_choices(snapshot: CacheSnapshot | None, discovered: dict[st
             hidden.update(withheld)
             for model in snapshot.models - discovered.keys():
                 extras.pop(model, None)
+            # Bundled aliases still follow the current CLI fallback.
             for model in tuple(discovered):
                 if model not in DEFAULT_MODELS or model in hidden:
                     del discovered[model]
             discovered.update(extras)
+            # The older cache may still lower the default, but cannot use that
+            # fallback to put a hidden bundled model back on the menu.
             return snapshot.models - (hidden - {DEFAULT_MODEL})
         _LAUNCHER_CHOICES = None
     return snapshot.models if snapshot is not None else frozenset()
@@ -413,7 +417,8 @@ def _read_cache(path: Path, now: float,
         fetched = datetime.fromisoformat(f"{match[1]}.{fraction}{offset}")
         if fetched.tzinfo is None:
             return {}
-        age = now - fetched.timestamp()
+        timestamp = fetched.timestamp()
+        age = now - timestamp
         if age < 0:
             return {}
         fresh = age <= CACHE_TTL_SECONDS
@@ -439,6 +444,8 @@ def _read_cache(path: Path, now: float,
             levels = row.get("supported_reasoning_levels")
             if not is_model_id(model) or not isinstance(levels, list) or len(levels) > 32:
                 continue
+            # Malformed rows stay out; unknown labels are dropped from the
+            # choices below, never the model the CLI can still launch.
             if any(not isinstance(level, dict) or not isinstance(level.get("effort"), str)
                    for level in levels):
                 continue
@@ -457,15 +464,17 @@ def _read_cache(path: Path, now: float,
             order.append((not ranked, priority if ranked else 0, index, model))
         if snapshot_out is not None:
             # Presence is independent of picker visibility and effort schema.
-            # An older snapshot may lower a default (a working lower tier is
-            # preferable to a child that fails on its first request), but must
-            # never add picker choices or advertise stale effort metadata.
+            # Keep listed IDs for the picker and aliases without stale effort policy.
+            stale_choices = () if fresh else tuple(dict.fromkeys(
+                model for _, _, _, model in sorted(order)
+                if model not in hidden))
             raw_version = data.get("client_version")
-            version = (_parse_version(("codex-cli " + raw_version).encode())
-                       if isinstance(raw_version, str) and len(raw_version) <= 64 else None)
+            version = (tuple(map(int, raw_version.split("."))) if isinstance(raw_version, str)
+                       and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", raw_version) else None)
+            # Compare opaque cache identities without retaining their contents.
             identity = hashlib.sha256(json.dumps(data.get("identity"), sort_keys=True).encode()).digest()
             snapshot_out.append(CacheSnapshot(frozenset(available), data["fetched_at"], fresh,
-                                              version, fetched.timestamp(), (path, open_path, identity)))
+                                              timestamp, version, (path, open_path, identity), stale_choices))
         if not fresh:
             return {}
         if hidden_out is not None:
@@ -476,11 +485,13 @@ def _read_cache(path: Path, now: float,
         return {}
 
 
-def _catalog_paths() -> tuple[Path, Path] | None:
-    root = Path(os.environ.get("CODEX_HOME", "").strip() or "~/.codex").expanduser()
+def _catalog_paths(codex_home: Path | None = None) -> tuple[Path, Path] | None:
+    root = codex_home if codex_home is not None else Path(os.environ.get("CODEX_HOME", "").strip() or "~/.codex").expanduser()
     if not root.is_absolute():
         return None
     primary = root / "models_cache.json"
+    if codex_home is not None and primary.is_symlink():
+        return None  # named accounts may not borrow another profile cache
     target = _cache_open_path(primary)
     if target is None:
         return None
@@ -492,10 +503,11 @@ def _catalog_paths() -> tuple[Path, Path] | None:
 def discover_models(now: float | None = None,
                     hidden_out: set[str] | None = None,
                     snapshot_out: list[CacheSnapshot] | None = None, *,
-                    preferred_version: tuple[int, int, int] | None = None) -> dict[str, EffortPolicy]:
+                    preferred_version: tuple[int, int, int] | None = None,
+                    codex_home: Path | None = None) -> dict[str, EffortPolicy]:
     """Read local metadata only; never start a CLI from the discovery reader."""
     try:
-        paths = _catalog_paths()
+        paths = _catalog_paths(codex_home) if codex_home is not None else _catalog_paths()
         if paths is None:
             return {}
         primary, private = paths
@@ -525,6 +537,18 @@ def discover_models(now: float | None = None,
         return policies
     except (OSError, RuntimeError, ValueError):
         return {}
+
+
+def named_account_model_metadata(codex_home: Path, now: float | None = None) -> dict[str, EffortPolicy]:
+    """Fresh observed per-home candidates only; not an authorization decision.
+
+    No default/bundled model fallback for an unobserved named account.
+    """
+    snapshots: list[CacheSnapshot] = []
+    policies = discover_models(now, snapshot_out=snapshots, codex_home=codex_home)
+    if not snapshots or not snapshots[0].fresh:
+        return {}
+    return policies
 
 
 def _query_cli_models(binary: str) -> list[dict] | None:
@@ -720,7 +744,8 @@ def resolve_catalog(now: float | None = None, *, launcher: LauncherPolicy | None
     bundled = tuple(model for model in DEFAULT_MODELS
                     if (model != DEFAULT_MODEL or supported)
                     and (model == default or model not in hidden))
-    listed = tuple(model for model in discovered if model != DEFAULT_MODEL or supported)
+    choices = snapshot.stale_choices if snapshot and not snapshot.fresh else discovered
+    listed = tuple(model for model in choices if model != DEFAULT_MODEL or supported)
     aliases = dict(ALIASES)
     aliases["sol"] = DEFAULT_MODEL if supported else FALLBACK_MODEL
     for family in aliases:
@@ -745,7 +770,7 @@ def resolve_catalog(now: float | None = None, *, launcher: LauncherPolicy | None
             note = ""
     models = allowed if allowed is not None else tuple(
         dict.fromkeys((*listed, *bundled, *((default,) if configured else ()))))
-    source = "override" if allowed is not None else ("local_cache" if discovered else "bundled")
+    source = "override" if allowed is not None else ("local_cache" if discovered or listed else "bundled")
     # An explicit allow-list is the operator's own menu and is not folded,
     # matching the Claude provider.
     overflow = () if allowed is not None else tuple(

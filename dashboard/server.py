@@ -91,7 +91,7 @@ if __name__ == '__main__':
 # in the tests.  Support both import roots without coupling callers to cwd.
 try:
     from dashboard import decode_rate
-    from dashboard import idle_watch
+    from dashboard import idle_watch, idle_watch_ci
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
     from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
@@ -99,6 +99,7 @@ try:
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
     import idle_watch
+    import idle_watch_ci
     import chrome_readiness
     import codex_models
     import mail_signals
@@ -127,8 +128,10 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
 
 try:
     from dashboard.quotas import build_default_service as _build_quota_service
+    from dashboard.quotas.codex_accounts import named_codex_providers, history_plugin_enabled
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     from quotas import build_default_service as _build_quota_service
+    from quotas.codex_accounts import named_codex_providers, history_plugin_enabled
 
 # Account quota telemetry is core: it reads what the local Claude and Codex
 # installs already report, so it belongs to the canonical server rather than
@@ -965,6 +968,12 @@ def _observe_display_tmux() -> tuple[dict, bool]:
     if complete and not consistent:
         rows, consistent = _read_tmux_state(read, verify_generation=True)
     _prune_runtime_cache(rows)
+    # A partial inventory must not re-enable notifications for a failed pane.
+    if complete and consistent and _failed_codex_launches:
+        with _rt_lock:
+            for name, marker in list(_failed_codex_launches.items()):
+                if rows.get(name, {}).get("codex_launch_id") != marker:
+                    _failed_codex_launches.pop(name, None)
     return rows, complete and consistent
 
 
@@ -2197,7 +2206,10 @@ def _iso_to_epoch(s: str | None) -> int:
         s = s.replace("T", " ").split("+")[0].strip()
         if "." in s:
             s = s.split(".")[0]
-        dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+        if len(s) == 19 and s[4] == s[7] == "-" and s[10] == " " and s[13] == s[16] == ":":
+            dt = datetime.fromisoformat(s)
+        else:
+            dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
         return int(dt.replace(tzinfo=timezone.utc).timestamp())
     except Exception:
         return 0
@@ -4249,6 +4261,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     unbound_panes = set()
     history_owners = {}
     if project_key:
+        failures = _recent_spawn_failures()
         con = None
         try:
             con = _db()
@@ -4281,8 +4294,12 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             for r in cur.fetchall():
                 external = external_mcp.display_fields(r["id"], external_ids, external_instance)
                 pane_row = None if external else pane_rows.get(r["name"])
+                notice = failures.get((r["name"], r["id"]))
                 if pane_row is not None:
                     if _INSTANCE_SCOPE is None or rows[pane_row]["mail_agent_id"] == r["id"]:
+                        # Failed cleanup can leave the original pane behind.
+                        if notice and (rows[pane_row]["created"] or 0) <= notice[0]:
+                            rows[pane_row].update(notice[1])
                         continue
                 la = _iso_to_epoch(r["last_active_ts"])
                 retired = r["retired_at"] is not None
@@ -4320,6 +4337,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                     row.update(category="agent", running=True)
                     if pane_row is None:
                         row["terminal"] = False
+                if not row["running"] and notice:
+                    row.update(notice[1])
                 if row["category"] in {"retired", "gone"} and pane_row is None and r["name"] not in codex_apps:
                     history_owners[id(row)] = (r["id"], r["retired_at"])
                 if external:
@@ -5730,12 +5749,7 @@ def graph_payload(days: float, show_all: bool) -> dict:
         # graph ノードは全て ORRERY Mail 登録済。present だが claude 非稼働
         # = exit 済でセッションだけ残った husk → idle ではなく finished
         # HP(ctx 残量) + 動作状態は running のみ取得
-        rt = (
-            (_native_context_runtime(name, s.get("created"), s.get("session_id"), program)
-             if program in harness_runtime.HARNESSES
-             else _agent_runtime(name, s.get("created"), s.get("session_id")))
-            if running else {}
-        )
+        rt = _roster_runtime(name, s, program, {}) if running else {}
         provider = agent_card.HARNESS_KIND.get(program)
         phase = rt.get("_reader_compaction")
         context = (
@@ -6462,10 +6476,11 @@ def _ownership_score(text: str, name: str) -> int:
     これらは他人の transcript にはほぼ出ない(他人は N の sender_name で
     送らない)。最後に素の `"N"` 出現を弱い加点として残す。
     """
-    s = 0
+    s = text.count(f'"{name}"')
+    if not s:  # Every weighted match also contains the quoted name.
+        return 0
     for prefix, weight in _CLAUDE_OWNERSHIP_PREFIXES:
         s += weight * text.count(f'{prefix}"{name}"')
-    s += text.count(f'"{name}"')          # 弱い加点(mail 未使用 agent 用)
     return s
 
 
@@ -6722,9 +6737,16 @@ def _transcript_path(session: str) -> str | None:
     chosen_score = 0
 
     # 1) 稼働中: tmux ペイン cwd 由来
-    out = _tmux_run(['display-message', '-p', '-t', session, '#{pane_current_path}'], capture_output=True, text=True, timeout=4)
-    cwd = (out.stdout or "").strip()
-    if out.returncode == 0 and cwd:
+    try:
+        out = _tmux_run(['display-message', '-p', '-t', session, '#{pane_current_path}'],
+                        capture_output=True, text=True, timeout=4)
+        cwd = (out.stdout or "").strip() if out.returncode == 0 else ""
+    except RuntimeError as exc:
+        # The guarded transport can report a missing pane before tmux runs.
+        if str(exc) != "TMUX_TARGET_UNAVAILABLE":
+            raise
+        cwd = ""
+    if cwd:
         d = os.path.join(CLAUDE_PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", cwd))
         if os.path.isdir(d):
             js = sorted(
@@ -7637,6 +7659,8 @@ def _codex_resume_child_home(
     except module.ResumeStateError as exc:
         raise _ResumeCapabilityError(exc.code, str(exc)) from exc
 
+    if state.get("named_codex_home"):
+        raise _ResumeCapabilityError("config_unrestorable", "Named Codex account resume is not yet supported")
     install_home = os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE)
     source_home = os.path.expanduser(
         os.environ.get("CODEX_HOME", "").strip() or "~/.codex"
@@ -10498,13 +10522,15 @@ def _extract_ask_events(path: str | None, name: str,
     events: list[dict] = []
     pending: dict[str, int] = {}   # tool_use_id -> ts
     try:
-        with open(path, encoding="utf-8", errors="ignore") as f:
+        with open(path, "rb", buffering=1 << 20) as f:
             for line in f:
-                line = line.strip()
-                if not line:
+                # A literal block type needs an underscore. Every escaped
+                # character in either ASCII block type starts with \u00.
+                if not ((b"_" in line and (b'"tool_use"' in line or (pending and b'"tool_result"' in line)))
+                        or (b"\\" in line and b"\\u00" in line)):
                     continue
                 try:
-                    o = json.loads(line)
+                    o = json.loads(line.decode("utf-8", errors="ignore"))
                 except ValueError:
                     continue
                 ts = _iso_to_epoch(o.get("timestamp", ""))
@@ -10624,7 +10650,7 @@ def agent_history_payload(name: str = "", hours: int | None = 24,
             for nm in names_list:
                 cur.execute(
                     f"""
-                    SELECT a.id, a.inception_ts, {_retired_at_select()}
+                    SELECT a.id, a.program, a.inception_ts, {_retired_at_select()}
                     FROM agents a
                     JOIN projects p ON p.id = a.project_id
                     WHERE p.human_key = ? AND a.name = ?
@@ -10639,6 +10665,7 @@ def agent_history_payload(name: str = "", hours: int | None = 24,
                     continue
                 agent_infos[nm] = {
                     "id": row["id"],
+                    "program": row["program"],
                     "inception_ts": row["inception_ts"],
                     "retired_at": row["retired_at"],
                 }
@@ -10755,7 +10782,10 @@ def agent_history_payload(name: str = "", hours: int | None = 24,
     # transcript が無い / Codex / Edit 系を呼ばない agent は何も追加されない。
     if include_pane_states:
         ask_window_until = max((e["ts"] for e in events), default=now) if events else now
-        for nm in agent_infos:
+        for nm, info in agent_infos.items():
+            # Only Claude has these tool wait markers. Keep legacy lookups for unknown programs.
+            if agent_card.HARNESS_KIND.get(info["program"]) not in (None, "claude"):
+                continue
             tpath = _transcript_path(nm)
             if not tpath:
                 continue
@@ -11178,6 +11208,21 @@ def _provider_generation(session: dict) -> str:
     return _runtime_generation(session.get("created"), session.get("session_id")) + ":" + str(session.get("pane_pid", 0))
 
 
+# A failed launch can leave its pane alive while cleanup is uncertain.
+# Match the launch marker, never just the name of a later replacement.
+_failed_codex_launches: dict[str, str] = {}
+
+
+def _remember_failed_codex_launch(name, agent_id, started):
+    launch = _card_private_mapping(Path(RUNTIME_DIR) / "codex_launches" / f"{agent_id}.json")
+    marker = launch.get("launch_id")
+    if (launch.get("agent_name") == name and launch.get("agent_id") == agent_id
+            and isinstance(marker, str) and marker and isinstance(launch.get("expected_at"), (int, float))
+            and launch["expected_at"] >= started):
+        with _rt_lock:
+            _failed_codex_launches[name] = marker
+
+
 def _human_wait_generation(session: dict) -> str:
     return _provider_generation(session) + ":" + str(session.get("server_pid", ""))
 
@@ -11310,6 +11355,10 @@ def _child_observation_mail(row: dict, subject: str, body: str, *, human=False,
     generation = _human_wait_generation if human else _provider_generation
     if not session or generation(session) != row["generation"] or (human and session.get("mail_disabled") == "1"):
         return "parent_unverified"
+    if human and "human_wait" in row and session.get("codex_launch_id"):
+        with _rt_lock:
+            if _failed_codex_launches.get(name) == session["codex_launch_id"]:
+                return "launch_failed"
     env = _tmux(["show-environment", "-t", "=" + name, "PARENT_AGENT"]).strip()
     if env != "PARENT_AGENT=" + parent:
         return "parent_unverified"
@@ -11339,7 +11388,20 @@ def _child_observation_mail(row: dict, subject: str, body: str, *, human=False,
         subject=subject, body_md=body), timeout=3)
     # An HTTP failure may occur after Mail commits. Never create a second send.
     if result.get("ok"):
-        return "sent"
+        data = result.get("data")
+        if not isinstance(data, dict):
+            return "delivery_unknown"
+        if "error" in data or data.get("errors"):
+            return "failed"
+        deliveries = data.get("deliveries")
+        if (data.get("verified_sender") is not True or type(data.get("count")) is not int
+                or data["count"] != 1 or not isinstance(deliveries, list) or len(deliveries) != 1
+                or not isinstance(deliveries[0], dict)):
+            return "delivery_unknown"
+        payload = deliveries[0].get("payload")
+        if "error" in deliveries[0] or (isinstance(payload, dict) and "error" in payload):
+            return "failed"
+        return "sent" if isinstance(payload, dict) and payload else "delivery_unknown"
     return "failed" if result.get("rejected") else "delivery_unknown"
 
 
@@ -11630,13 +11692,16 @@ def _idle_watch_sender(project, parent, evidence, *, sessions=None):
     return "", ""
 
 
-def _idle_watch_wake(project, cfg, evidence, attempt):
+def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
     """Mail a running parent from a verified child; return the delivery status.
 
     A parent that is not running is never resumed: classify() reports it as
     unknown, so this is reached only with the parent's row present.
     """
     parent = cfg["parent"]
+    strict = cfg.get("wait_policy") == "declared_ci"
+    if strict and (ci_monitor is None or not cfg.get("_ci_ticket") or attempt != 1):
+        return "condition_unavailable"
     sessions = tmux_state()
     # Load the send schema now (cached afterwards) so no slow lookup sits
     # between the final roster check below and the send itself.
@@ -11653,20 +11718,53 @@ def _idle_watch_wake(project, cfg, evidence, attempt):
             or cls != "idle" or set(states) != set(evidence)):
         logging.info("idle-watch: %s changed before sending (%s); not sending", project, cls)
         return "state_changed"
+    ci_decision = None
+    if strict:
+        ci_decision = ci_monitor.evaluate(project, cfg, rows, time.time())
+        if ci_decision.state != "ready" or ci_decision.ticket != cfg["_ci_ticket"]:
+            return "condition_changed"
     sender, token = _idle_watch_sender(project, parent, evidence, sessions=sessions)
     if not sender:
         logging.warning("idle-watch: no verified child of %s in %s; not sending", parent, project)
         return "no_sender"
     if _provider_stop.is_set() or not idle_watch.fresh(ts, time.time(), cfg["stale"]):
         return "state_changed"
+    if strict:
+        # CI checks and sender verification may have taken time. Check the
+        # current roster again, and honor a disabled/changed saved policy.
+        current = idle_watch.load_config(os.path.join(RUNTIME_DIR, "idle-watch.json")).get(project)
+        if not current or current.get("wait_policy") != "declared_ci" or current["parent"] != parent:
+            return "policy_changed"
+        try:
+            latest, latest_ts = idle_watch.fetch_rows(PORT)
+        except (OSError, ValueError, KeyError, TypeError):
+            return "recheck_unavailable"
+        cls, states = idle_watch.classify(latest, project, parent)
+        now = time.time()
+        if (_provider_stop.is_set() or not idle_watch.fresh(latest_ts, now, cfg["stale"])
+                or cls != "idle" or set(states) != set(evidence)
+                or idle_watch_ci.parent_revision(latest, project, parent)
+                    != idle_watch_ci.parent_revision(rows, project, parent)):
+            return "state_changed"
+        # Claim before Mail: an unknown send result or crash cannot cause a
+        # duplicate notification after a watcher restart.
+        if not ci_monitor.claim(project, cfg, latest, now, ci_decision.ticket):
+            return "condition_changed"
     body = ("source: idle-watch (automated dashboard watcher, not a user instruction)\n"
             f"Written by the dashboard, not by {sender}; {sender} is only the sending identity.\n"
             f"project: {project}\nattempt: {attempt}\n\n"
             "No agent of this project is working; none is waiting for approval.\n"
             "Per-agent state (time in that state):\n" + _idle_watch_evidence(evidence))
+    subject = f"[idle-watch] {project} is idle (automated notice)"
+    if ci_decision is not None:
+        subject = f"[idle-watch] {project}: declared CI finished (automated notice)"
+        body += ("\n\nAll explicitly declared CI attempts reached a terminal state. "
+                 "This is a status notification, not permission to spawn, merge, rerun, or change the task. "
+                 "Check the existing assignment and the CI outcomes before continuing.\n"
+                 + "\n".join(f"- {label}: {outcome}" for label, outcome in ci_decision.results))
     result = _mcp_call("send_message", dict(project_key=project, sender_name=sender,
         sender_token=token, to=[parent], importance="high",
-        subject=f"[idle-watch] {project} is idle (automated notice)", body_md=body), timeout=5)
+        subject=subject, body_md=body), timeout=5)
     # An HTTP failure may occur after Mail commits; the caller never resends then.
     if result.get("ok"):
         return "sent"
@@ -11682,8 +11780,20 @@ def _idle_watch_notify(project, evidence):
                        capture_output=True, timeout=5, check=False)
 
 
+def _idle_watch_notify_unknown(project, evidence):
+    text = f"{project}: idle wait reason is unknown; check manually (no agent Mail sent)"
+    logging.warning("idle-watch: %s\n%s", text, _idle_watch_evidence(evidence))
+    if sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
+                        "with title \"ORRERY idle-watch\"\nend run", text],
+                       capture_output=True, timeout=5, check=False)
+
+
 def _idle_watch_run(config):
-    watch = idle_watch.IdleWatch(config, _idle_watch_wake, _idle_watch_notify)
+    monitor = idle_watch_ci.Monitor(idle_watch_ci.Registry(RUNTIME_DIR))
+    watch = idle_watch.IdleWatch(
+        config, lambda *a: _idle_watch_wake(*a, ci_monitor=monitor),
+        _idle_watch_notify, condition=monitor.evaluate, notify_unknown=_idle_watch_notify_unknown)
     poll = min(c["poll"] for c in config.values())
     while not _provider_stop.is_set():
         try:
@@ -11793,7 +11903,7 @@ def _notice_rows(rows, fenced_rows, start, pattern, *, limit, marker="⚠", wrap
 
 def _activity_boundary(value):
     """Visible prompts, replies and controls interrupt a decoration or draft."""
-    return (value.startswith(("⏺", "❯", "›", ">", "```", "~~~", "Hooks need review",
+    return (value.startswith(("⏺", "❯", "›", "»", ">", "```", "~~~", "Hooks need review",
                               "Run this command?", "Allow calling this tool?", "Allow access to this URL?"))
             or value.lower().startswith(("esc to ", "enter to ", "↑/↓"))
             or _NUMBERED_OPTION_RE.match(value) or _ASK_Q_RE.match(value)
@@ -12182,7 +12292,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             return True
         return (row[:1].isspace()
                 and value[0] not in _CODEX_WORK_GLYPHS
-                and not value.startswith(("⏺", "❯", "›", "```", "~~~", "Hooks need review"))
+                and not value.startswith(("⏺", "❯", "›", "»", "```", "~~~", "Hooks need review"))
                 and not (_ASK_Q_RE.match(value) or _QUESTION_RE.match(value) or _ASK_CODEX_RE.match(value))
                 and not (_is_activity_glyph(value[0]) and _LAST_T_RE.search(value)))
 
@@ -12386,13 +12496,31 @@ def _roster_runtime(name, session, program, screens):
     captured = {"screen": screens[name]} if name in screens else {}
     if program in harness_runtime.HARNESSES:
         return _native_context_runtime(*args, program, **captured)
-    return _agent_runtime(*args, **captured)
+    runtime = _agent_runtime(*args, **captured)
+    # Mail and the roster share a pane capture. Keep the cached activity
+    # program-independent and apply only this harness's choice on read.
+    native = human_wait.PROGRAMS.get(program)
+    with _rt_lock:
+        observed = _human_wait_captures.get(name)
+        if (observed and observed[0] == _runtime_generation(*args[1:])
+                and human_wait.choice_wait(observed[2].get(native))):
+            return {**runtime, "act_state": "ask"}
+    return runtime
+
+
+def _capture_pane(args, *, timeout):
+    """A pane can disappear between the session snapshot and capture."""
+    try:
+        result = _tmux_run(['capture-pane', *args], capture_output=True, text=True, timeout=timeout)
+    except RuntimeError as exc:
+        if str(exc) != "TMUX_TARGET_UNAVAILABLE":
+            raise
+        return None
+    return result.stdout if result.returncode == 0 else None
 
 
 def _runtime_screen(target, program=None):
-    result = _tmux_run(['capture-pane', '-p', '-J', '-t', target, *_runtime_capture_suffix(program)],
-                       capture_output=True, text=True, timeout=3)
-    return result.stdout if result.returncode == 0 else None
+    return _capture_pane(['-p', '-J', '-t', target, *_runtime_capture_suffix(program)], timeout=3)
 
 
 def _native_context_runtime(session, created, session_id, program, *, screen=_READ_RUNTIME_PANE):
@@ -12420,6 +12548,8 @@ def _native_context_runtime(session, created, session_id, program, *, screen=_RE
                 if elapsed is not None:
                     result['work_secs'], result['work_disp'] = _dur(*elapsed)
                 evidence = human_wait.observe(screen, program, result['act_state'])
+                if human_wait.choice_wait(evidence):
+                    result['act_state'] = 'ask'
                 phase = reader_compaction(screen, (program,))
                 if phase:
                     result["_reader_compaction"] = phase
@@ -12501,10 +12631,10 @@ def term_capture(session: str, lines: int) -> dict:
     lines = max(40, min(4000, lines))
     # capture-pane の -t はペイン指定。= 接頭辞は不可なのでセッション名を
     # そのまま渡す(存在は上で has-session -t =session で厳密確認済み)。
-    out = _tmux_run(['capture-pane', '-e', '-p', '-J', '-t', session, '-S', f'-{lines}'], capture_output=True, text=True, timeout=6)
-    if out.returncode != 0:
+    content = _capture_pane(['-e', '-p', '-J', '-t', session, '-S', f'-{lines}'], timeout=6)
+    if content is None:
         return {"ok": False, "error": "capture-pane 失敗"}
-    return {"ok": True, "session": session, "content": out.stdout}
+    return {"ok": True, "session": session, "content": content}
 
 
 _TOOLS_UNSET = object()
@@ -14485,8 +14615,8 @@ def _spawn_computer_catalog():
             "computer_use_reason": "Computer use is unavailable in this launch mode."}
 
 
-def spawn_names_payload() -> dict:
-    """Picker data; scientist vocabulary is emitted by the launcher source."""
+def _spawn_picker_fields(has_native: bool) -> dict:
+    """Name vocabulary, directory presets and tool choices for the full picker."""
     if sys.platform == "win32":
         from scripts.windows.spawn_catalog import UNAVAILABLE, load_vocabulary
         scientists, adjectives = load_vocabulary(SPAWN_SCIENTISTS_SCRIPT)
@@ -14512,6 +14642,24 @@ def spawn_names_payload() -> dict:
     # Keep ~ symbolic for the catalog. The launcher expands it when needed.
     # The legacy fallback starts in the project, with home as a second chip.
     dirs = _spawn_directory_presets() or (["~"] if FRESH_MODE else [d for d in (PROJECT_KEY, "~") if d])
+    return {
+        **_spawn_computer_catalog(),
+        "names": [{"name": name, "portrait": bool(_portrait_file(name, False)),
+                   "status": statuses.get(name, "unknown")} for name in scientists],
+        "adjectives": adjectives,
+        "naming": "adjective-scientist",
+        "dirs": dirs,
+        "native_browser_dirs": _native_browser_directories(dirs) if has_native and not FRESH_MODE else [],
+        "supports_browser_off": not FRESH_MODE,
+        "supports_hermes_permission": not FRESH_MODE,
+        "supports_efficient_file_io": not (FRESH_MODE or GLOBAL_MODE),
+        **(_spawn_browser_catalog() if not FRESH_MODE else {}),
+    }
+
+
+def spawn_names_payload(*, models_only=False) -> dict:
+    if sys.platform == "win32":
+        return _spawn_picker_fields(False)
     claude_catalog = _claude_catalog()
     # Check the last child-shell path or the native installer's usual location.
     claude_available = bool(shutil.which(claude_models_mod.child_cli_path()) or
@@ -14521,18 +14669,9 @@ def spawn_names_payload() -> dict:
     local_catalog = _standard_catalog_module().discover_catalog(_spawn_catalog_providers(),
         os.environ.get("AGENTSTACK_MANAGED_SPAWN_CONFIG"), mode="fresh" if FRESH_MODE else "global" if GLOBAL_MODE else "legacy")
     return {
-        **_spawn_computer_catalog(),
-        "names": [{"name": name, "portrait": bool(_portrait_file(name, False)),
-                   "status": statuses.get(name, "unknown")} for name in scientists],
-        "adjectives": adjectives,
-        "naming": "adjective-scientist",
-        "dirs": dirs,
-        "native_browser_dirs": _native_browser_directories(dirs) if local_catalog and not FRESH_MODE else [],
+        **({} if models_only else _spawn_picker_fields(bool(local_catalog))),
         "api": API_GENERATION,
-        "supports_browser_off": not FRESH_MODE,
-        "supports_hermes_permission": not FRESH_MODE,
-        "supports_efficient_file_io": not (FRESH_MODE or GLOBAL_MODE),
-        **(_spawn_browser_catalog() if not FRESH_MODE else {}),
+        "codex_accounts": [p.provider_name.removeprefix("codex:") for p in named_codex_providers()] if not (FRESH_MODE or GLOBAL_MODE) else [],
         "models": list(claude_models),
         "default_model": claude_default,
         "providers": [
@@ -14681,7 +14820,7 @@ def _mcp_send_rejected(method: str, text: str) -> bool:
     )
 
 
-def _mcp_call(method: str, args: dict, timeout: int = 15) -> dict:
+def _mcp_call(method: str, args: dict, timeout: int = 15, *, require_sender_token=False) -> dict:
     """Call one ORRERY Mail tool, shaping arguments to its advertised schema."""
     if _INSTANCE_SCOPE is not None and method != "health_check":
         health = _mcp_call("health_check", {}, timeout=timeout).get("data", {})
@@ -14695,6 +14834,11 @@ def _mcp_call(method: str, args: dict, timeout: int = 15) -> dict:
             # whole instance, including agents registered since the cutover.
             args = {key: value for key, value in args.items() if key != "project_key"}
     allowed = _mcp_tool_parameters(method)
+    if require_sender_token and (not args.get("sender_token") or not allowed or "sender_token" not in allowed):
+        return {"ok": False, "error": "Mail sender authentication unavailable", "rejected": True}
+    if (method == "register_agent" and "peer_parent" in args
+            and (allowed is None or "peer_parent" not in allowed)):
+        return {"ok": False, "error": "ORRERY Mail needs remote parent registration support"}
     if (method == "register_agent" and "existing_agent_id" in args
             and (allowed is None or "existing_agent_id" not in allowed)):
         # This recovery guard must never be silently dropped for an older Mail.
@@ -14804,7 +14948,53 @@ _SPAWN_LAUNCHES_LOCK = threading.Lock()
 _SPAWN_LAUNCH_RETENTION = 1800.0
 
 
-def _spawn_launch_record(name: str, result: dict) -> None:
+def _recent_spawn_failures() -> dict:
+    """Project only fixed text onto the matching registration's history row."""
+    cutoff = time.time() - _SPAWN_LAUNCH_RETENTION
+    with _SPAWN_LAUNCHES_LOCK:
+        entries = list(_SPAWN_LAUNCHES.items())
+    notices = {}
+    for name, entry in entries:
+        if entry["state"] != "failed" or entry["ts"] < cutoff:
+            continue
+        result = entry["result"]
+        failure = spawn_failure.public(result["failure"])
+        mail = result.get("parent_notice")
+        summary = f"Launch failed [{failure['code']}] {failure['text']}"
+        if mail == "unconfirmed":
+            summary = "Parent Mail unconfirmed. " + summary
+        notices[name, result.get("child_agent_id")] = entry["ts"], {
+            "spawn_failure": failure, "parent_notice": mail, "live": summary,
+        }
+    return notices
+
+
+def _notify_spawn_failure(project_key, child, token, parent, failure):
+    """One attempt, including peer parents. Never forward launcher output."""
+    cause = spawn_failure.public(failure)
+    body = (f"Dashboard could not start {child}. [{cause['stage']}/{cause['code']}] "
+            f"{cause['text']}")
+    if cause["cleanup_incomplete"]:
+        body += " Cleanup is unconfirmed. Check the child before retrying."
+    try:
+        reply = _mcp_call("send_message", {
+            "project_key": project_key, "sender_name": child, "sender_token": token,
+            "to": [f"@{parent}" if "@" in parent else parent], "wake": "to", "importance": "high",
+            "format": "json",
+            "subject": f"Launch failed: {child} [{cause['code']}]", "body_md": body,
+        }, require_sender_token=True)
+        data = reply.get("data")
+        if (reply.get("ok") and isinstance(data, dict) and data.get("verified_sender") is True
+                and type(data.get("count")) is int and data["count"] == 1
+                and not data.get("errors") and not data.get("error")):
+            return "sent"
+    except Exception:
+        pass  # A transport exception can include private arguments.
+    logging.warning("Spawn failure Mail unconfirmed for child %s", child)
+    return "unconfirmed"
+
+
+def _spawn_launch_record(name: str, result: dict) -> dict:
     """Remember the outcome of an asynchronous launch for /api/spawn-status."""
     if result.get("pending"):
         state = "launching"
@@ -14823,12 +15013,16 @@ def _spawn_launch_record(name: str, result: dict) -> None:
             result = _spawn_failure_noted(name, provider, result)
         _SPAWN_LAUNCHES[name] = {
             "ts": now,
-            "started": previous["started"] if previous else now,
+            "started": previous["started"] if previous and previous["state"] == "launching" else now,
             "state": state,
             "result": result,
         }
     if state != "launching":
-        _wsl_anchor_settle(name)
+        try:
+            _wsl_anchor_settle(name)
+        except Exception:
+            logging.warning("Could not release WSL hold for %s", name)
+    return result
 
 
 def _spawn_failure_noted(name: str, provider: str, result: dict) -> dict:
@@ -15215,6 +15409,58 @@ def _spawn_workspace_allowed(provider, directory):
         return False
 
 
+def _spawn_fields(payload: dict) -> set[str]:
+    allowed = {
+        "parent", "parent_registration_id", "mail_create_only", "codex_account", "standalone", "task", "role", "group", "worktree",
+        "worktree_base", "name", "dir", "provider", "model", "effort",
+        "claude_chrome", "claude_chrome_device", "async", "dry_run", "headless", "emoji",
+        "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
+        "require_spawn_root", "dsh_approval_mode", "hermes_permission",
+    }
+    if str(payload.get("provider") or "").strip().lower() == "gemini":
+        allowed.add("resources")
+    return allowed
+
+
+def _spawn_correction(payload: dict, result: dict) -> dict:
+    """Local HTTP guidance only. Do not probe providers or copy request values."""
+    error = result.get("error") or ""
+    code = result["failure"]["code"]
+    if code == "launch_folder":
+        if result.get("error_code") == "connection_workspace_not_allowed":
+            return {"hint": "Choose a workspace configured for this connection on the launch host."}
+        return {"hint": "Use an existing absolute dir on the launch host. For scoped launches check GET /api/fs/dirs?mode=scope&path=… and use the returned path if allowed."}
+    if code == "ego_profile_setup":
+        return {"hint": "Check GET /api/spawn-names. Set tools.browser_auth to public (No sign-in) or login (Sign in). For login set tools.browser_profile to an authorized browser.login_profiles id."}
+    if code == "model_unavailable":
+        if error == "unsupported harness":
+            provider = str(payload.get("provider") or "claude").strip().lower()
+            if provider in ("claude", "codex"):
+                return {"hint": "Use harness " + ("claude-code" if provider == "claude" else "codex-cli") + " for this provider."}
+            return {"hint": "Use an available dsh or hermes harness for a native connection. Check provider IDs in GET /api/spawn-names."}
+        if error == "configured URL/model selection is unavailable":
+            return {"hint": "Refresh the model from GET /api/spawn-names. Only for dynamic Local, copy url_index and url_key from that same row."}
+        return {"hint": "Check GET /api/spawn-names for the exact provider and model IDs, an available harness and its supported efforts."}
+    if code == "request_rejected":
+        if error.startswith("unknown spawn fields:"):
+            from difflib import get_close_matches
+            allowed = _spawn_fields(payload)
+            # Suggest only descriptive fields, never a change to permissions or parentage.
+            choices = sorted((allowed - payload.keys()) & {
+                "name", "role", "group", "task", "dir", "headless", "emoji",
+                "provider", "model", "helper_model", "harness", "effort", "resources",
+            })
+            matches = set()
+            for key in sorted(payload.keys() - allowed)[:8]:
+                if len(key) <= 32:
+                    matches.update(get_close_matches(key, choices, n=1, cutoff=0.8))
+            if matches:
+                return {"hint": "Did you mean " + ", ".join(sorted(matches)) + "?"}
+        if error in ("parent name invalid", "task description required"):
+            return {"hint": "Supply a nonempty task and your verified parent name (name@peer for a remote parent)."}
+    return {}
+
+
 def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
     """Validate the provider-independent NEW AGENT fields of a payload."""
     if FRESH_MODE:
@@ -15223,15 +15469,7 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
             return dict(payload), None
         except Exception as exc:
             return None, _fresh_failure(exc)
-    allowed = {
-        "parent", "standalone", "task", "role", "group", "worktree",
-        "worktree_base", "name", "dir", "provider", "model", "effort",
-        "claude_chrome", "claude_chrome_device", "async", "dry_run", "headless", "emoji",
-        "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
-        "require_spawn_root", "dsh_approval_mode", "hermes_permission", "mail_create_only",
-    }
-    if str(payload.get("provider") or "").strip().lower() == "gemini":
-        allowed.add("resources")
+    allowed = _spawn_fields(payload)
     unknown = sorted(set(payload) - allowed)
     if unknown:
         return None, {"ok": False, "error": f"unknown spawn fields: {', '.join(unknown)}"}
@@ -15243,6 +15481,9 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
         return None, {"ok": False, "error": "headless must be boolean"}
     if "emoji" in payload and not isinstance(payload["emoji"], str):
         return None, {"ok": False, "error": "emoji must be a string"}
+    for field in ("task", "role", "group", "worktree_base", "name"):
+        if payload.get(field) is not None and not isinstance(payload[field], str):
+            return None, {"ok": False, "error": f"{field} must be a string"}
     standalone = payload.get("standalone", False)
     create_only = payload.get("mail_create_only", False)
     if type(create_only) is not bool:
@@ -15304,6 +15545,12 @@ def _load_child_tools(path):
         raise RuntimeError("child_tools.py is unavailable")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # The browser picker and Windows MCP both need the interactive socket.
+    # Share its probe and invalidation only within the same installation.
+    if _is_wsl():
+        anchor = Path(path).resolve().parents[1] / "dashboard" / "wsl_anchor.py"
+        if anchor.is_file() and anchor == Path(HERE).resolve() / "wsl_anchor.py":
+            module._EGO_ANCHOR = chrome_readiness._windows_anchor()
     return module
 
 
@@ -15330,6 +15577,12 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
     try:
         spec = tools_module.normalize(base, tools_payload)
         tools_module.check_provider(spec, provider)
+        # macOS normalization already assigns the managed relay. Elsewhere
+        # the launcher cannot honor an unnamed screen after registration.
+        screen = spec["tools"].get("screen")
+        if screen and screen["server"] is None:
+            return (), ("unsupported_mcp_selection: set tools.screen.server to the intended "
+                        "screen server. Use orrery-screen only when offered for Computer use.")
         if provider == "claude":
             tools_module.merge_chrome(spec, chrome, chrome_device)
         if browser := spec["tools"].get("personal_browser"):
@@ -15359,7 +15612,9 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
         go_provider = str(provider_id or provider).lower() in {"go", "opencode", "opencode-go"} or str(provider_id or provider).lower().startswith("opencode")
         if not profile:
             if auth == "login":
-                if len(logins) != 1:
+                if len(logins) > 1:
+                    return (), "ego_profile_required: choose one login profile with tools.browser_profile"
+                if not logins:
                     return (), "ego_profile_required: configure one login profile in Settings"
                 profile = logins[0]
             elif auth == "public" or (auth is None and go_provider):
@@ -15405,12 +15660,8 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
         args += ["--tools", "chrome-extension"]
     if tools.get("screen_off"):
         args += ["--tools", "no-screen"]
-    if "screen" in tools:
-        screen = tools["screen"]
-        value = "screen:" + screen["access"]
-        if screen["server"]:
-            value += ":" + screen["server"]
-        args += ["--tools", value]
+    if screen:
+        args += ["--tools", f"screen:{screen['access']}:{screen['server']}"]
     approve_all = set(tools.get("approve_all", ()))
     for name in tools.get("mcp", ()):
         args += ["--tools", "mcp:" + name + (":all" if name in approve_all else "")]
@@ -15441,6 +15692,26 @@ def do_spawn(payload: dict) -> dict:
     """
     if not isinstance(payload, dict):
         return {"ok": False, "error": "spawn payload must be an object"}
+    named_account = None
+    if "codex_account" in payload:
+        account_id = payload["codex_account"]
+        if (FRESH_MODE or GLOBAL_MODE or payload.get("provider") != "codex"
+                or payload.get("standalone") is not True or not isinstance(account_id, str)):
+            return {"ok": False, "error": "Named Codex accounts currently require a legacy standalone launch"}
+        named_account = next((p for p in named_codex_providers()
+                              if p.provider_name == "codex:" + account_id), None)
+        if named_account is None:
+            return {"ok": False, "error": "Named Codex account is not registered"}
+        if payload.get("dry_run") is not True:
+            if not history_plugin_enabled(named_account.codex_home):
+                return {"ok": False, "error": "ORRERY history plugin missing or disabled in the selected Codex account. Install/enable it in that account and review /hooks before launching.", "error_code": "named_codex_history_plugin_required"}
+            try:
+                # Refuse before registration if the actual login is not the intended account.
+                named_account._reader(named_account.command, timeout=named_account.timeout,
+                                      codex_home=named_account.codex_home,
+                                      expected_email=named_account.expected_email, identity_only=True)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return {"ok": False, "error": "Named Codex account could not be verified"}
     harness = payload.get("harness")
     dsh_approval_mode = None
     hermes_permission = None
@@ -15524,6 +15795,16 @@ def do_spawn(payload: dict) -> dict:
     _request, error = _spawn_request(payload)
     if error:
         return error
+    if provider == "codex" and not (FRESH_MODE or GLOBAL_MODE) and not _request.get("standalone"):
+        parent_name = _request.get("parent", "")
+        if _valid(parent_name):
+            parent_state = pathlib.Path(RUNTIME_DIR) / "child-agents" / (parent_name + ".json")
+            if parent_state.is_file():
+                try:
+                    if _child_resume_module()._load_state(parent_state).get("named_codex_home"):
+                        return {"ok": False, "error": "Named Codex account delegation is not yet supported"}
+                except (OSError, ValueError):
+                    return {"ok": False, "error": "Parent account could not be verified"}
     if is_native and connection.get('workspace_restricted'):
         directory = _request.get('work_dir') or _request['dir']
         if not _spawn_workspace_allowed(provider, directory):
@@ -15598,7 +15879,13 @@ def do_spawn(payload: dict) -> dict:
     elif provider == "codex":
         try:
             launcher = codex_models.resolve_launcher()
-            catalog = codex_models.resolve_catalog(launcher=launcher)
+            if named_account:
+                if not codex_models.is_model_id(model):
+                    raise ValueError("Choose an explicit Codex model ID for the named account")
+                metadata = codex_models.named_account_model_metadata(named_account.codex_home)
+                catalog = codex_models.ModelCatalog(tuple(metadata), "named_account", metadata)
+            else:
+                catalog = codex_models.resolve_catalog(launcher=launcher)
             model_note = catalog.note if not model else ""
             model = codex_models.normalize_model(model, catalog=catalog)
             effort = codex_models.resolve_effort(model, effort, catalog)
@@ -15608,7 +15895,10 @@ def do_spawn(payload: dict) -> dict:
             provider="codex", program="codex-cli", model=model,
             script=SPAWN_SCRIPT, effort=effort, model_note=model_note,
             provider_args=("--codex",) + tools_args,
-            launcher_env=(("AGENTSTACK_CODEX_BIN", launcher.binary),) if launcher.binary else (),
+            launcher_env=((("AGENTSTACK_CODEX_BIN", launcher.binary),) if launcher.binary else ())
+                + ((("CODEX_HOME", str(named_account.codex_home)),
+                    ("AGENTSTACK_NAMED_CODEX_HOME", str(named_account.codex_home)),
+                    ("AGENTSTACK_NAMED_CODEX_ID", payload["codex_account"])) if named_account else ()),
             effort_arg=bool(effort),
         )
     elif is_native:
@@ -15883,9 +16173,15 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
 
     peer_parent = agent_card.peer_parent_address(parent)
     if peer_parent:
-        parent, error = _resolve_peer_spawn_parent(*peer_parent)
+        resolved, error = _resolve_peer_spawn_parent(*peer_parent)
         if error:
             return {"ok": False, "error": error}
+        parent, parent_id = resolved
+        expected_id = payload.get("parent_registration_id", parent_id)
+        if type(expected_id) is not int or expected_id != parent_id:
+            return {"ok": False, "error": "remote parent registration changed"}
+    elif "parent_registration_id" in payload:
+        return {"ok": False, "error": "remote parent required"}
     # The peer cannot author Mail on this instance. Use the launcher's private
     # embedded task handoff unless the provider already hands off its own task.
     embed_task = bool(peer_parent and spec.task_mail)
@@ -15921,6 +16217,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     # 1) Always send an explicit hyphenated request name.  The response name
     # is authoritative and may be separator-less on a local patched server.
     child_token = secrets.token_urlsafe(32)
+    parent_binding = f"{parent}#{parent_id}" if peer_parent else None
     reg = _mcp_call("register_agent", {
         "project_key": project_key,
         "program": program,
@@ -15929,12 +16226,16 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         "registration_token": child_token,
         "name": requested_name,
         **({"create_only": True} if create_only else {}),
+        **({"peer_parent": parent_binding} if parent_binding else {}),
     })
     if not reg["ok"]:
         return {"ok": False,
                 "error": f"register_agent failed: {reg.get('error')}"}
     registration = reg["data"] or {}
     attested_name = requested_name
+    if parent_binding and registration.get("peer_parent") != parent_binding:
+        return {"ok": False, "error": "Mail did not confirm the remote parent binding",
+                "registration_retained": True}
     child_name = registration.get("name", "")
     if not child_name or _NAME_RE.fullmatch(child_name) is None:
         return {"ok": False,
@@ -16147,6 +16448,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
              "cleanup_child_agent_can_recover": False})
 
     spawn_stop_confirmed = False
+    launcher_started = None
 
     def kill_spawn_session() -> bool:
         nonlocal spawn_stop_confirmed
@@ -16154,6 +16456,8 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
         if log_path is None:
             # Logging failed before the launcher started: no session ownership.
             return False
+        if provider == "codex" and launcher_started is not None:
+            _remember_failed_codex_launch(child_name, registered_agent_id, launcher_started)
         tail, _ = _spawn_log_tail_and_reason(log_path)
         if any(marker in tail for marker in (
                 "Harness start/stop unconfirmed; recovery state retained",
@@ -16194,7 +16498,12 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 _promote_spawn_credential(owner_credential, effective_child_token, owner_state)
                 owner_state = _spawn_credential_state(owner_credential, effective_child_token)
             owner_ready = owner_state == "complete"
-        if owner_ready and _failed_spawn_cleanup(spec.script, child_name, cleanup_env):
+        try:
+            cleaned = owner_ready and _failed_spawn_cleanup(spec.script, child_name, cleanup_env)
+        except Exception:
+            # Preserve the original launcher cause even if cleanup itself fails.
+            cleaned = False
+        if cleaned:
             # A successful cleanup may intentionally retain a resumable child.
             # Only the consumed one-shot handoff is ours to discard here.
             remove_spawn_credentials(keep_owner_credential=True)
@@ -16322,6 +16631,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             remove_spawn_credentials(keep_owner_credential=True)
             return retained_registration_error(_spawn_root_error(), error_code="launch_directory")
         args = _spawn_argv(request, spec, child_name, token_file, task_file)
+        launcher_started = time.time()
         proc = subprocess.Popen(args, stdout=log_fh, stderr=log_fh, env=env,
                                 start_new_session=True)
 
@@ -16468,21 +16778,53 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             _spawn_launch_record(child_name, pending)
             owned_log = log_fh
 
-            def runner() -> None:
+            def runner() -> dict:
                 try:
-                    verdict = settle()
-                except Exception as e:  # noqa: BLE001
-                    kill_spawn_session()
-                    verdict = failed_spawn_result(f"spawn launch failed: {e}")
+                    try:
+                        verdict = settle()
+                    except Exception as e:
+                        kill_spawn_session()
+                        verdict = failed_spawn_result(f"spawn launch failed: {e}")
+                except Exception:
+                    handoff["cleanup_unknown"] = True
+                    verdict = retained_registration_error("spawn cleanup failed", cleanup_incomplete=True)
                 finally:
-                    _archive_spawn_log(owned_log, completed=launcher_completed)
-                    discard_handoff()
-                _spawn_launch_record(child_name, verdict)
+                    try:
+                        _archive_spawn_log(owned_log, completed=launcher_completed)
+                    except Exception:
+                        logging.warning("Spawn log archive failed for %s", child_name)
+                    try:
+                        discard_handoff()
+                    except Exception:
+                        logging.warning("Spawn handoff cleanup failed for %s", child_name)
+                if not verdict["ok"]:
+                    if type(registered_agent_id) is int:
+                        verdict["child_agent_id"] = registered_agent_id
+                    if parent:
+                        verdict["parent_notice"] = "sending"
+                recorded = _spawn_launch_record(child_name, verdict)
+                if not verdict["ok"] and parent:
+                    notice = _notify_spawn_failure(project_key, child_name, effective_child_token,
+                                                   parent, recorded["failure"])
+                    updated = {**recorded, "parent_notice": notice}
+                    with _SPAWN_LAUNCHES_LOCK:
+                        entry = _SPAWN_LAUNCHES.get(child_name)
+                        if entry and entry["result"] is recorded:
+                            entry["result"] = updated
+                    return updated
+                return recorded
 
-            threading.Thread(target=runner, name=f"spawn-{child_name}", daemon=True).start()
+            response = pending
+            try:
+                threading.Thread(target=runner, name=f"spawn-{child_name}", daemon=True).start()
+            except RuntimeError:
+                # No pending response has gone out. Keep ownership and perform
+                # the same bounded readiness check in the request thread.
+                logging.warning("Spawn worker unavailable for %s; waiting synchronously", child_name)
+                response = runner()
             log_fh = None
             handoff["transferred"] = True
-            return pending
+            return response
 
         result = settle()
     except Exception as e:  # noqa: BLE001
@@ -16584,7 +16926,13 @@ def _pane_agent_process(session: str, ps_output: str | None = None) -> str:
 
 def do_exit(session: str, *, history_session_id=_TOOLS_UNSET, expected_start=_TOOLS_UNSET) -> dict:
     if history_session_id is _TOOLS_UNSET:
-        return _do_exit(session, **({"expected_start": expected_start} if expected_start is not _TOOLS_UNSET else {}))
+        try:
+            return _do_exit(session, **({"expected_start": expected_start} if expected_start is not _TOOLS_UNSET else {}))
+        except RuntimeError as exc:
+            # Abort the action. Missing process or environment evidence is not a safe default.
+            if str(exc) != "TMUX_TARGET_UNAVAILABLE":
+                raise
+            return {"ok": False, "error": str(exc)}
     if not isinstance(session, str) or not _valid(session) or session.startswith(("warm-", "pending-")):
         return {"ok": False, "error": "Invalid or protected session"}
     try:
@@ -17499,7 +17847,7 @@ def _mtls_get_peer_recipient(cfg: dict, peer: dict, name: str) -> dict:
     return _mtls_get_peer_json(cfg, peer, _PEER_SNAPSHOT_TIMEOUT, "/v1/recipient?" + urlencode({"name": name}))
 
 
-def _resolve_peer_spawn_parent(name: str, label: str) -> tuple[str | None, str | None]:
+def _resolve_peer_spawn_parent(name: str, label: str) -> tuple[tuple[str, int] | None, str | None]:
     cfg = _load_peer_snapshot_config()
     if cfg is None:
         return None, "remote parent requires Peer Mail configuration"
@@ -17530,7 +17878,9 @@ def _resolve_peer_spawn_parent(name: str, label: str) -> tuple[str | None, str |
         return None, missing
     unavailable = f"remote parent Mail lookup unavailable for '{address}'"
     try:
-        canonical_name = _mtls_get_peer_recipient(cfg, peer, name).get("name")
+        recipient = _mtls_get_peer_recipient(cfg, peer, name)
+        canonical_name = recipient.get("name")
+        parent_id = recipient.get("id")
     except _PeerSnapshotError as exc:
         if exc.code in ("RECIPIENT_NOT_FOUND", "AGENT_RETIRED"):
             return None, f"remote parent '{address}' is not an active Mail recipient"
@@ -17543,7 +17893,12 @@ def _resolve_peer_spawn_parent(name: str, label: str) -> tuple[str | None, str |
         return None, unavailable
     if not isinstance(canonical_name, str) or canonical_name not in visible:
         return None, missing
-    return f"{canonical_name}@{peer['label']}", None
+    if type(parent_id) is not int or parent_id <= 0:
+        return None, f"remote parent Mail upgrade required on machine '{label}'"
+    if not any(isinstance(row, dict) and row.get("name") == canonical_name
+               and str(row.get("mail_agent_id") or row.get("id")) == str(parent_id) for row in agents):
+        return None, missing
+    return (f"{canonical_name}@{peer['label']}", parent_id), None
 
 
 def _with_peer_relay_deadline(timeout, request):
@@ -19359,7 +19714,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(status, json.dumps(payload).encode(), "application/json; charset=utf-8")
         elif path == "/api/spawn-names":
             try:
-                self._send(200, json.dumps(spawn_names_payload()).encode(), "application/json; charset=utf-8")
+                models_only = parse_qs(urlparse(self.path).query).get("view") == ["models"]
+                catalog = spawn_names_payload(models_only=True) if models_only else spawn_names_payload()
+                self._send(200, json.dumps(catalog).encode(), "application/json; charset=utf-8")
             except ValueError as e:
                 self._send(503, json.dumps({"ok": False, "error": str(e)}).encode(), "application/json; charset=utf-8")
         elif path == "/api/browser-profiles":
@@ -19858,6 +20215,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = _spawn_failure_noted(
                     str(result.get("child_name") or body.get("name") or ""),
                     str(result.get("provider") or body.get("provider") or ""), result)
+                if not FRESH_MODE and result["failure"]["stage"] == "settings":
+                    result.update(_spawn_correction(body, result))
             if FRESH_MODE:
                 status = 200 if result.get("ok") else 409
             elif result.get("ok"):

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 
+RELEASE_NOTE = re.compile(rb"changelog\.d/(?:\d{6}|branch)-[a-z0-9][a-z0-9-]*\.md")
 QUOTA_ADAPTERS = {
     b"dashboard/quotas/antigravity.py",
     b"dashboard/quotas/claude.py",
@@ -20,7 +21,6 @@ PANE_REPLAY_TESTS = (
     "tests/test_terminal_exit_guard.py",
 )
 PANE_REPLAY_FIXTURE = re.compile(rb"tests/fixtures/pane-frames/[a-z0-9-]+/(case\.json|frame\.ansi)")
-PANE_CHANGELOG_FRAGMENT = re.compile(rb"changelog\.d/[0-9]{6}-[a-z0-9][a-z0-9-]*\.md")
 # Scope only reviewed leaf code and its dedicated tests. Shared entry points,
 # fixtures, contracts and dependencies keep the default full suite.
 CHANGED_PATHS = {
@@ -134,10 +134,14 @@ def classify(raw_diff: bytes) -> tuple[str, str]:
     focused = set()
     has_documentation = False
     added_fragments = 0
+    other_fragments = 0
     for change, path in zip(records[::2], records[1::2]):
         regular = REGULAR_CHANGE.fullmatch(change)
-        if DOCUMENT_ADD.fullmatch(change) and PANE_CHANGELOG_FRAGMENT.fullmatch(path):
-            added_fragments += 1
+        if RELEASE_NOTE.fullmatch(path) and any(status.fullmatch(change) for status in DOCUMENT_STATUSES):
+            if DOCUMENT_ADD.fullmatch(change):
+                added_fragments += 1
+            else:
+                other_fragments += 1
             continue
         documentation = MARKDOWN.fullmatch(path) or DOC_IMAGE.fullmatch(path) or path == b"changelog.d/README.txt"
         if documentation and any(status.fullmatch(change) for status in DOCUMENT_STATUSES):
@@ -159,7 +163,7 @@ def classify(raw_diff: bytes) -> tuple[str, str]:
         scope, = focused
         if has_documentation:
             return "all", "documentation and code changes need full coverage"
-        if scope == "pane" and added_fragments > 1:
+        if scope == "pane" and (added_fragments > 1 or other_fragments):
             return "all", "pane replay allows at most one newly added release fragment"
         return scope, f"mapped {scope} inputs and reverse dependencies"
     return "docs", "documentation only"

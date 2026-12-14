@@ -133,6 +133,8 @@ class _Launches:
                 self.registrations[args["name"]] = dict(args)
         data = {"id": 73, "name": args["name"], "registration_token": "server-child-token"} \
             if method == "register_agent" else {}
+        if "peer_parent" in args:
+            data["peer_parent"] = args["peer_parent"]
         return {"ok": True, "data": data}
 
     def for_script(self, script: str) -> list[tuple[list[str], dict]]:
@@ -562,6 +564,14 @@ def test_gemini_spawn_requires_declared_resources(tmp_path):
         "effort": "high",
     })
     assert result == {"ok": False, "error": "resources required for provider gemini"}
+
+
+def test_gemini_spawn_lists_both_missing_fields(tmp_path):
+    result = server.do_spawn({"parent": "FixtureParent", "task": "inspect",
+                              "dir": str(tmp_path), "provider": "gemini",
+                              "model": "gemini-4-neon-high"})
+    assert result["missing"] == ["effort", "resources"]
+    assert "effort and resources required" in result["error"]
 
 
 def test_gemini_spawn_requires_explicit_effort(tmp_path):
@@ -1060,10 +1070,10 @@ def test_gemini_spawn_dispatches_existing_preregistered_adapter(gemini_env, monk
             "peers": {"peer-b": {"label": "peer-b"}},
         })
         monkeypatch.setattr(server, "_mtls_get_peer_agents", lambda *args: {
-            "machine_label": "peer-b", "agents": [{"name": "Lead"}],
+            "machine_label": "peer-b", "agents": [{"name": "Lead", "id": "87"}],
             "roster_observed": True, "roster_stale": False,
         })
-        monkeypatch.setattr(server, "_mtls_get_peer_recipient", lambda *args: {"name": "Lead"})
+        monkeypatch.setattr(server, "_mtls_get_peer_recipient", lambda *args: {"name": "Lead", "id": 87})
     result = server.do_spawn(_gemini_payload(gemini_env, parent=parent))
 
     assert result["ok"] is True

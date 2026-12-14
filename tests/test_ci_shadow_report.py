@@ -6,6 +6,83 @@ import pytest
 from scripts import ci_shadow_report, ci_test_scope
 
 
+@pytest.mark.parametrize("signal", [
+    "FSEvents", "launchctl", "libproc", "ACLs", "Bash 3.2", "NFD",
+    "sys.platform", "Darwin", "platform.system()", "os.uname()",
+])
+def test_macos_shadow_keeps_platform_markers(signal):
+    assert ci_shadow_report.OS_MARKER.search(signal)
+
+
+def test_macos_shadow_reports_only_executed_outside_failures(tmp_path):
+    (tmp_path / "test_platform.py").write_text("import sys\nif sys.platform == 'darwin': pass")
+    (tmp_path / "test_launchd.py").write_text("")
+    (tmp_path / "test_text.py").write_text("assert 1")
+    full = tmp_path / "full.xml"
+    full.write_text(
+        '<testsuite time="3">'
+        '<testcase file="test_platform.py" classname="p" name="native"><failure/></testcase>'
+        '<testcase file="test_launchd.py" classname="p" name="service"/>'
+        '<testcase file="test_text.py" classname="t" name="off"><skipped/></testcase>'
+        '<testcase file="test_text.py" classname="t" name="passed"/>'
+        '<testcase file="test_text.py" classname="t" name="broken[&lt;x&gt;]"/>'
+        '<testcase file="test_text.py" classname="t" name="broken[&lt;x&gt;]"><error/></testcase>'
+        '<testcase classname="m" name="missing"><failure/></testcase>'
+        '<testcase file="gone.py" classname="m" name="gone"/>'
+        '</testsuite>'
+    )
+    result = ci_shadow_report.macos_shadow(full, tmp_path)
+    assert "| OS marker | 2 | 1 |" in result
+    assert "| No marker | 2 | 1 |" in result
+    assert "| Unknown file | 2 | 1 |" in result
+    assert "outside the proposed macOS selection: 1" in result
+    assert "test_text.py::t::broken[&lt;x&gt;]" in result
+    assert "::native" not in result and "::missing" not in result
+
+
+def test_expanded_shadow_uses_one_hop_across_shards_and_keeps_unknowns_separate(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_platform.py").write_text("import sys; sys.platform")
+    files = {
+        "consumer": "from tests.test_platform import helper",
+        "mention": "# test_platform.py",
+        "indirect": "import test_consumer",
+        "fresh_start": "",
+        "spawn_child_retry": "",
+        "codex_hook_setup": "",
+        "mail_p2_health_watchdog": "",
+        "codex_reservation_guard": "",
+    }
+    suite = ElementTree.Element("testsuite", time="1")
+    for name, text in files.items():
+        (tests / f"test_{name}.py").write_text(text)
+    for name in [*files, "missing"]:
+        case = ElementTree.SubElement(suite, "testcase", file=f"tests/test_{name}.py",
+                                      classname="suite", name="<broken>")
+        ElementTree.SubElement(case, "failure")
+    full = tmp_path / "full.xml"
+    ElementTree.ElementTree(suite).write(full)
+    result = ci_shadow_report.macos_shadow(full, tmp_path)
+    assert "outside the proposed macOS selection: 8" in result
+    assert "| Unknown file | 1 | 1 |" in result
+    assert "Executed cases outside the expanded macOS selection: 1" in result
+    _, tail = result.split("Full-run failures outside the expanded macOS selection: 1")
+    assert "test_indirect.py::suite::&lt;broken&gt;" in tail
+    assert tail.count("::suite::") == 1
+
+
+def test_macos_shadow_is_advisory_on_pass_and_failure(tmp_path, capsys):
+    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml").read_text()
+    block = workflow.split("- name: Report proposed macOS file selection", 1)[1].split("\n\n", 1)[0]
+    assert "(github.event_name == 'pull_request' || github.event_name == 'push') && matrix.shard" in block
+    assert "steps.full.outcome == 'success' || steps.full.outcome == 'failure'" in block
+    assert 'continue-on-error: true' in block
+    assert '--macos-files "$RUNNER_TEMP/ci-full.xml"' in block
+    assert ci_shadow_report.main("--macos-files", str(tmp_path / "missing.xml")) == 1
+    assert "unavailable" in capsys.readouterr().out
+
+
 def test_shadow_reports_omitted_failure_separately_from_a_changed_result(tmp_path):
     selected, full = (tmp_path / name for name in ("selected.xml", "full.xml"))
     selected.write_text(

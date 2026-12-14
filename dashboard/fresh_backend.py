@@ -15,7 +15,7 @@ import time
 import threading
 from uuid import UUID, uuid4
 
-from agentstack_mail.fresh_child import prepare, handoff, status, family
+from agentstack_mail.fresh_child import prepare, handoff, status, family, STARTUP_FAILURE
 from agentstack_mail.fresh_client import FreshBoundClient
 from agentstack_mail.fresh_launch import identity, pinned
 from agentstack_mail.fresh_runtime import FreshRuntime, _directory, _read_private, _write_private
@@ -198,6 +198,10 @@ class Backend:
                             # permission to act. Consumers may show an unobserved launch
                             # without treating it as running, including on cache misses.
                             row['native_launch_unended']=not row['retired'] and not ended
+                    elif ended and ready and intent.get('child_spawn_id'):
+                        row.update(spawn_failure=dict(code='FRESH_NATIVE_STARTUP_UNCONFIRMED',
+                                                      stage='startup',text=STARTUP_FAILURE),
+                                   live='Launch failed. ' + STARTUP_FAILURE)
                     # A receipt proves native startup, not a currently live OS process.
                 except (B1Error,OSError,ValueError,KeyError):
                     continue
