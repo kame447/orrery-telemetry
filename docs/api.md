@@ -108,6 +108,8 @@ POST は次の JSON object のいずれかを受け付けます。`model` は一
 
 `GET /api/machine-resources` は約 4.5 秒間サンプルを共有します。更新中に最後のサンプルがあれば、その結果をすぐ返します。`ts` は観測時刻の Unix 秒です。`pressure` は `cores`、1 分平均の `load1`、`load_per_core`、`memory_available_bytes`、`memory_total_bytes`、`tmp_free_bytes`、`tmp_total_bytes` を返します。取得できない値は `null` です。macOS の利用可能メモリは free、inactive、speculative ページからの推定値です。Linux は `MemAvailable` を使います。
 
+任意の自動同期機能を利用しているマシンでは、応答に `fleet_sync`（schema 1）が含まれます。最終確認時刻・同期状態・稼働中のCockpitコミット・インストール済みと配布対象のコミットの組を返します。未設定・未確認の場合は省略されます。ローカルパスや任意のエラー文字列は返しません。同期処理を実行するAPIではありません。
+
 GPU 使用率を取得できた場合は `pressure.gpu_utilization_percent` を返します。0〜100 の整数で、複数の GPU では取得できた値の最大を返します。macOS は `IOAccelerator`、Linux／WSL は `nvidia-smi` を使います。この値は中継の応答にも含まれ、飽和の判定には使いません。
 
 Linux／WSL で `/tmp` が tmpfs としてマウントされている場合、`pressure.tmp_in_memory` は `true` です。その他の場合は `false` です。
