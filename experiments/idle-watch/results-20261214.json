@@ -1,0 +1,432 @@
+{
+  "decision_source_commit": "e5815d6206cd8f2d2dac11e38bb0c6fcabc7c6b1",
+  "method": "synthetic roster and virtual clock; injected query and delivery callbacks",
+  "real_agents": 0,
+  "synthetic_agents": 2,
+  "duration_virtual_s": 1200,
+  "tick_virtual_s": 10,
+  "idle_threshold_s": 180,
+  "unknown_threshold_s": 900,
+  "results": [
+    {
+      "scenario": "pending",
+      "policy": "legacy",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 1,
+        "human_callback_count": 0,
+        "ci_query_stub_calls": 0,
+        "first_parent_virtual_s": 190,
+        "first_human_virtual_s": null
+      },
+      "samples": [
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        }
+      ]
+    },
+    {
+      "scenario": "pending",
+      "policy": "declared_ci",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 0,
+        "human_callback_count": 0,
+        "ci_query_stub_calls": 17,
+        "first_parent_virtual_s": null,
+        "first_human_virtual_s": null
+      },
+      "samples": [
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 17,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 17,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 17,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": null
+        }
+      ]
+    },
+    {
+      "scenario": "completed_at_300",
+      "policy": "legacy",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 1,
+        "human_callback_count": 0,
+        "ci_query_stub_calls": 0,
+        "first_parent_virtual_s": 190,
+        "first_human_virtual_s": null
+      },
+      "samples": [
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        }
+      ]
+    },
+    {
+      "scenario": "completed_at_300",
+      "policy": "declared_ci",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 1,
+        "human_callback_count": 0,
+        "ci_query_stub_calls": 3,
+        "first_parent_virtual_s": 310,
+        "first_human_virtual_s": null
+      },
+      "samples": [
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 3,
+          "first_parent_virtual_s": 310,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 3,
+          "first_parent_virtual_s": 310,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 3,
+          "first_parent_virtual_s": 310,
+          "first_human_virtual_s": null
+        }
+      ]
+    },
+    {
+      "scenario": "unregistered",
+      "policy": "legacy",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 1,
+        "human_callback_count": 0,
+        "ci_query_stub_calls": 0,
+        "first_parent_virtual_s": 190,
+        "first_human_virtual_s": null
+      },
+      "samples": [
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        }
+      ]
+    },
+    {
+      "scenario": "unregistered",
+      "policy": "declared_ci",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 0,
+        "human_callback_count": 1,
+        "ci_query_stub_calls": 0,
+        "first_parent_virtual_s": null,
+        "first_human_virtual_s": 1090
+      },
+      "samples": [
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 1,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": 1090
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 1,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": 1090
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 1,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": 1090
+        }
+      ]
+    },
+    {
+      "scenario": "expired_at_300",
+      "policy": "legacy",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 1,
+        "human_callback_count": 0,
+        "ci_query_stub_calls": 0,
+        "first_parent_virtual_s": 190,
+        "first_human_virtual_s": null
+      },
+      "samples": [
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        }
+      ]
+    },
+    {
+      "scenario": "expired_at_300",
+      "policy": "declared_ci",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 0,
+        "human_callback_count": 1,
+        "ci_query_stub_calls": 2,
+        "first_parent_virtual_s": null,
+        "first_human_virtual_s": 1200
+      },
+      "samples": [
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 1,
+          "ci_query_stub_calls": 2,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": 1200
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 1,
+          "ci_query_stub_calls": 2,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": 1200
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 1,
+          "ci_query_stub_calls": 2,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": 1200
+        }
+      ]
+    },
+    {
+      "scenario": "lookup_error",
+      "policy": "legacy",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 1,
+        "human_callback_count": 0,
+        "ci_query_stub_calls": 0,
+        "first_parent_virtual_s": 190,
+        "first_human_virtual_s": null
+      },
+      "samples": [
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        }
+      ]
+    },
+    {
+      "scenario": "lookup_error",
+      "policy": "declared_ci",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 0,
+        "human_callback_count": 1,
+        "ci_query_stub_calls": 17,
+        "first_parent_virtual_s": null,
+        "first_human_virtual_s": 1090
+      },
+      "samples": [
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 1,
+          "ci_query_stub_calls": 17,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": 1090
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 1,
+          "ci_query_stub_calls": 17,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": 1090
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 1,
+          "ci_query_stub_calls": 17,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": 1090
+        }
+      ]
+    },
+    {
+      "scenario": "done",
+      "policy": "legacy",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 1,
+        "human_callback_count": 0,
+        "ci_query_stub_calls": 0,
+        "first_parent_virtual_s": 190,
+        "first_human_virtual_s": null
+      },
+      "samples": [
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 1,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": 190,
+          "first_human_virtual_s": null
+        }
+      ]
+    },
+    {
+      "scenario": "done",
+      "policy": "declared_ci",
+      "n": 3,
+      "median": {
+        "parent_callback_count": 0,
+        "human_callback_count": 0,
+        "ci_query_stub_calls": 0,
+        "first_parent_virtual_s": null,
+        "first_human_virtual_s": null
+      },
+      "samples": [
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": null
+        },
+        {
+          "parent_callback_count": 0,
+          "human_callback_count": 0,
+          "ci_query_stub_calls": 0,
+          "first_parent_virtual_s": null,
+          "first_human_virtual_s": null
+        }
+      ]
+    }
+  ]
+}
