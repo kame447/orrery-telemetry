@@ -3110,6 +3110,9 @@ PY
     cp "$REPO_ROOT/bin/agentstack-persistent-deliver" "$BIN_DIR/agentstack-persistent-deliver"
     cp "$REPO_ROOT/bin/agentstack-preregister-child" "$BIN_DIR/agentstack-preregister-child"
     cp "$REPO_ROOT/bin/agentstack-await-reply" "$BIN_DIR/agentstack-await-reply"
+    cp "$REPO_ROOT/bin/agentstack-declared-wait" "$BIN_DIR/agentstack-declared-wait.py"
+    cp "$SCRIPT_DIR/lib/agentstack-declared-wait-launcher.sh" "$BIN_DIR/agentstack-declared-wait"
+    chmod +x "$BIN_DIR/agentstack-declared-wait"
     # Phone access helper; it creates no launchd job until the person turns
     # Phone access on (in Settings or with `agentstack-mobile apply`).
     cp "$REPO_ROOT/bin/agentstack-mobile" "$BIN_DIR/agentstack-mobile"

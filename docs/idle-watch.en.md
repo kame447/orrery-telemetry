@@ -61,7 +61,7 @@ automatic Mail and approval notices for that project with overdue declared-wait
 notices. The existing tick observes the local roster and SQLite registry only;
 there is no external polling, additional timer or agent input.
 
-From a checkout, use bin/agentstack-declared-wait with --project and begin
+The normal installer ships agentstack-declared-wait; it also runs from a checkout. Use --project and begin
 (--agent, --reason, --ttl), status, or close (--agent, --ticket). The waiting
 agent checks its task itself and closes the exact ticket. Never include secrets
 in a reason. Retries do not extend the deadline; records bind to the current
@@ -69,8 +69,8 @@ session revision. An overdue wait is claimed durably before a single human
 notice. The CLI and dashboard log show reasons.
 
 Same-OS-user local CLI for project scope and instance scope in the legacy runtime.
-Graphical dashboard display, automatic fresh/global monitoring, installation and
-live delivery are outside this experiment.
+Automatic fresh/global monitoring, mobile/native Cockpit display and live
+delivery are outside this experiment.
 
 CLI registration requires an explicitly enabled declared-wait project.
 Incomplete, stale, future-dated, wrong-scope or ambiguous rosters are
@@ -117,3 +117,15 @@ One confirmed overdue wait is reported to the local caller at most once.
 
 No new HTTP endpoint, timer, extra capture in the ordinary roster, Mail,
 key input, or automatic OS notification. This is not unattended monitoring.
+
+### Direct local Deck display
+
+An enabled declared-wait scope adds a DECLARED WAIT / WAIT OVERDUE badge and
+deadline to current waiting cards in the direct loopback Deck. Set
+"display_reason": true explicitly to display reason text. The default never
+returns reason text. Only the opted-in same-origin direct local Deck receives
+a short-lived projection of existing watcher observations, not ordinary roster,
+peer snapshot, mobile or MCP responses. This adds no browser polling, database
+read or pane capture. Changes appear on the next watcher tick; stale or changed
+sessions and working rows never receive the badge. Do not put secrets in reasons.
+The UI is read-only; use the CLI for registration and close. Fresh GUI is excluded.

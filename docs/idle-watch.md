@@ -61,7 +61,7 @@ project の設定へ "wait_policy": "declared" を明示した場合だけ、
 人に通知します。既存監視周期で roster とローカル SQLite を読むだけで、
 CI 専用問い合わせ・外部 HTTP・追加 timer・agent への入力はありません。
 
-CLI は checkout から使用します。待つ側が理由と期限を登録し、作業完了を
+CLI は通常の installer で agentstack-declared-wait として配布します（checkout からも実行できます）。待つ側が理由と期限を登録し、作業完了を
 自身で確認して返された ticket を閉じます。理由に秘密を含めないでください。
 
     bin/agentstack-declared-wait --project /fixture begin --agent Kid --reason "CI終了待ち" --ttl 600
@@ -75,7 +75,7 @@ claim を永続化して失敗や再起動後の自動再送を防ぎます。st
 dashboard のログで理由を確認できます。
 
 legacy project scope と legacy runtime の instance scope に対応した、同一 OS ユーザー向けのローカル CLI の試作です。
-fresh / global mode の自動監視、GUI 表示、installer、本番適用は対象外です。
+fresh / global mode の自動監視、モバイル・ネイティブ Cockpit への表示、本番適用は対象外です。
 
 追加検証: CLIの実行は登録対象projectの明示opt-inを要求します。
 不完全・古い・未来時刻のroster、対象scopeと異なる応答、重複するagentの識別情報は
@@ -125,3 +125,16 @@ activity が不明なことを明示します。check は指定した agent ID �
 新規 HTTP API、timer、roster 取得への端末読み取り追加、Mail、キー入力、
 OS の自動通知は行いません。この段階は手動確認専用で、常時監視では
 ありません。
+
+### ローカル Deck 表示
+
+宣言を有効にした project / instance では、直接 localhost に接続する Deck の
+待機中カードに DECLARED WAIT / WAIT OVERDUE と期限を表示します。
+理由の本文も表示する場合は対象の設定に "display_reason": true を追加します。
+理由の本文は既定では返しません。通常の roster・peer snapshot・mobile・MCP
+の応答を変更せず、同一オリジンの直接ローカル Deck が明示要求した場合のみ、
+監視ループが保持している短寿命の観測結果を既存 roster に重ねます。
+追加のブラウザー polling、DB 読み取り、pane 読み取りはありません。
+解除等の変化は次の監視周期で反映され、古い観測、別 session、作業中の行では
+表示しません。ローカルで使う際も理由に秘密を含めないでください。
+GUI は閲覧専用で登録・解除は CLI を使います。fresh の GUI は対象外です。

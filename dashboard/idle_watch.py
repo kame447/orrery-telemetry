@@ -65,6 +65,8 @@ def load_config(path):
         out[key] = {**settings, "parent": parent}
         if policy == "declared":
             out[key]["wait_policy"] = policy
+            if value.get("display_reason") is True:
+                out[key]["display_reason"] = True
     return out
 
 
@@ -97,6 +99,8 @@ def load_instance_config(path):
         settings = {k: value.get(k, DEFAULTS[k]) for k in ("poll", "stale")}
         if all(_valid_setting(k, v) for k, v in settings.items()):
             out[canonical] = {**settings, "wait_policy": "declared"}
+            if value.get("display_reason") is True:
+                out[canonical]["display_reason"] = True
     return out
 
 

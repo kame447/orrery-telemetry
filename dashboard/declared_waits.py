@@ -1,11 +1,13 @@
 """Opt-in local wait declarations. No external polling or agent delivery."""
 from contextlib import closing
+import json
 import math
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
+import threading
 import uuid
 
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -196,14 +198,104 @@ class Registry:
         return result
 
 
+class Display:
+    """Bounded local-only projection of the existing monitor's last observation.
+
+    A browser read never opens the registry or captures a pane. Keep only
+    current wait evidence; do not expose tickets or internal project paths.
+    """
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._scopes = {}
+
+    def clear(self, scope=None):
+        with self._lock:
+            if scope is None:
+                self._scopes.clear()
+            else:
+                self._scopes.pop(scope, None)
+
+    def publish(self, scope, cfg, records, now):
+        entries = {}
+        for row in records:
+            if row["state"] != "wait" or not math.isfinite(row["deadline"]):
+                continue
+            item = {"deadline": row["deadline"]}
+            reason = row.get("reason")
+            if (cfg.get("display_reason") is True and isinstance(reason, str)
+                    and 1 <= len(reason) <= 240 and reason.isprintable()):
+                item["reason"] = reason
+            entries[row["agent"]] = (row["revision"], item)
+        with self._lock:
+            self._scopes[scope] = (now, cfg["stale"],
+                                   min(cfg["stale"], 2 * cfg["poll"]), entries)
+
+    def overlay(self, body, now):
+        with self._lock:
+            snapshots = dict(self._scopes)
+        if not snapshots or not math.isfinite(now):
+            return body
+        try:
+            payload = json.loads(body)
+            if not isinstance(payload, dict):
+                return body
+            ts = float(payload["ts"])
+            rows = payload["agents"]
+            instance = payload.get("scope_mode") == "instance"
+            if (not instance and payload.get("scope_mode") != "project"
+                    or payload.get("error") or payload.get("degraded")
+                    or payload.get("truncated") or payload.get("observation_truncated")
+                    or payload.get("ok") is False or not isinstance(rows, list)
+                    or any(not isinstance(row, dict) for row in rows)):
+                return body
+            identity = instance_id(payload.get("mail_instance_id")) if instance else None
+            if instance and identity is None:
+                return body
+            index = unique_rows(rows, instance=instance)
+            changed = False
+            for key, row in index.items():
+                if row is None or row.get("act_state") != "wait":
+                    continue
+                scope = identity if instance else row.get("project_key")
+                if not isinstance(scope, str):
+                    continue
+                snapshot = snapshots.get(scope)
+                if snapshot is None:
+                    continue
+                observed, stale, lifetime, entries = snapshot
+                if not (0 <= now - observed <= lifetime and 0 <= now - ts <= stale):
+                    continue
+                entry = entries.get(key)
+                if entry is None:
+                    continue
+                revision, item = entry
+                if row_revision(row, scope, instance=instance) != revision:
+                    continue
+                row["declared_wait"] = {**item, "overdue": now >= item["deadline"]}
+                changed = True
+            if changed:
+                return json.dumps(payload, ensure_ascii=False).encode()
+        except (ValueError, TypeError, KeyError, OverflowError):
+            pass
+        return body
+
+
 class Monitor:
     """Called from the existing idle-watch tick, never from a new timer."""
-    def __init__(self, registry, notify, log):
+    def __init__(self, registry, notify, log, *, display=None):
         self.registry, self.notify, self.log = registry, notify, log
+        self.display = display
         self.last = {}
 
     def tick(self, project, cfg, rows, now):
-        current = self.registry.current(project, rows, now)
+        try:
+            current = self.registry.current(project, rows, now)
+            if self.display is not None:
+                self.display.publish(project, cfg, current, now)
+        except Exception:
+            if self.display is not None:
+                self.display.clear(project)
+            raise
         summary = tuple((r["agent"], r["ticket"], r["reason"], r["deadline"])
                         for r in current)
         if self.last.get(project) != summary:

@@ -178,3 +178,43 @@ def test_instance_cli_rejects_wrong_or_unusable_roster(tmp_path, roster, bad):
     failed = cli("begin", "--agent-id", "7", "--reason", "CI", "--ttl", "60")
     assert failed.returncode == 1
     assert not dw.Registry(tmp_path, instance=True).path.exists()
+
+
+def test_installed_launcher_uses_selected_python_and_runtime(tmp_path):
+    import shutil
+    install = tmp_path / "install"
+    binaries = install / "bin"
+    (binaries / "lib").mkdir(parents=True)
+    (install / "dashboard").mkdir()
+    runtime = install / "runtime"
+    runtime.mkdir(mode=0o700)
+    shutil.copy2(ROOT / "scripts/lib/agentstack-declared-wait-launcher.sh",
+                 binaries / "agentstack-declared-wait")
+    shutil.copy2(ROOT / "bin/lib/global-client-loader.sh",
+                 binaries / "lib/global-client-loader.sh")
+    shutil.copy2(CLI, binaries / "agentstack-declared-wait.py")
+    for name in ("declared_waits.py", "idle_watch.py"):
+        shutil.copy2(ROOT / "dashboard" / name, install / "dashboard" / name)
+    import shlex
+    import os
+    (install / "env.sh").write_text(
+        "export AGENTSTACK_RUNTIME_MODE=legacy\n"
+        f"export AGENTSTACK_PYTHON={shlex.quote(sys.executable)}\n"
+        f"export AGENTSTACK_RUNTIME_DIR={shlex.quote(str(runtime))}\n")
+    registry = dw.Registry(runtime)
+    ticket = registry.begin(PROJECT, "Kid", "rev1", "CI", 60, 100)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTSTACK_")}
+    env["AGENTSTACK_PYTHON"] = "/invalid/ambient/python"
+    command = [str(binaries / "agentstack-declared-wait"), "--project", PROJECT,
+               "close", "--agent", "Kid", "--ticket", ticket]
+    result = subprocess.run(command, cwd=tmp_path, env=env, text=True,
+                            capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "closed"
+    assert registry.list(PROJECT) == []
+    ticket = registry.begin(PROJECT, "Kid", "rev1", "CI", 60, 100)
+    result = subprocess.run([*command[:-1], ticket], cwd=tmp_path,
+                            env=dict(env, AGENTSTACK_FRESH_CLIENT_CONTEXT="/not-a-context"),
+                            text=True, capture_output=True, timeout=10)
+    assert result.returncode != 0
+    assert registry.list(PROJECT)[0]["ticket"] == ticket

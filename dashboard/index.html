@@ -32493,6 +32493,17 @@ function bay(a,i){
   if(a.ctx_window) chips.push(`<span class="chip win" title="context window">◷ ${esc(a.ctx_window)}</span>`);
   if(+a.deliv>0) chips.push(`<span class="chip dv" title="output logs: ${+a.deliv}">¶ ${+a.deliv}</span>`);
   if(a.mail_status==='unavailable') chips.push(`<span class="chip imp" title="${esc(a.mail_message||'This agent cannot send or receive ORRERY Mail')} · ${esc(a.mail_reason||'')}">MAIL UNAVAILABLE</span>`);
+  if(a.running===true&&a.act_state==='wait'&&a.declared_wait&&
+     Number.isFinite(a.declared_wait.deadline)&&typeof a.declared_wait.overdue==='boolean'){
+    const d=a.declared_wait, reason=typeof d.reason==='string'?d.reason:'';
+    const deadline=new Date(d.deadline*1000);
+    if(Number.isFinite(deadline.getTime())){
+      const label=d.overdue?'WAIT OVERDUE':'DECLARED WAIT';
+      const title=label+' · '+deadline.toLocaleString()+(reason?' · '+reason:'');
+      chips.push('<span class="chip '+(d.overdue?'imp':'att')+'" title="'+esc(title)+'">'+label+'</span>');
+      if(reason) chips.push('<span class="chip" title="'+esc(reason)+'">'+esc(reason)+'</span>');
+    }
+  }
   if(a.mail_linked) chips.push(`<span class="chip att" title="tmux session name matches an ORRERY Mail identity">◉ LINKED</span>`);
   if(a.attached) chips.push(`<span class="chip att" title="a terminal client is attached to this tmux session">◉ ATTACHED</span>`);
   if(a.history_binding==='unconfirmed')
@@ -32759,7 +32770,9 @@ async function tick(){
   const readerSeq=++legacyMailRequestSeq;
   try{
     const [r,peerSnap]=await Promise.all([
-      fetch('/api/agents?days='+HISTORY_DAYS[historyRange]),
+      fetch('/api/agents?days='+HISTORY_DAYS[historyRange],
+        ['127.0.0.1','localhost','[::1]'].includes(window.location?.hostname)
+          ?{headers:{'X-Orrery-Declared-Waits':'1'}}:undefined),
       fetch('/api/peer-snapshot').then(pr=>pr.ok?pr.json():null).catch(()=>null)
     ]);
     // 503 busy: the server is still computing; keep this view and poll again.

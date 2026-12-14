@@ -11694,10 +11694,30 @@ def _declared_wait_notify(project, wait):
                        capture_output=True, timeout=5, check=False)
 
 
+_DECLARED_WAIT_DISPLAY = declared_waits.Display()
+_DECLARED_WAIT_HEADER = "X-Orrery-Declared-Waits"
+
+
+def _declared_wait_local_view(handler):
+    # Opt-in only on the direct local deck. Never enrich ordinary roster,
+    # peer, mobile-relay, cross-origin or MCP reads with wait reasons.
+    if (GLOBAL_MODE or FRESH_MODE
+            or handler.headers.get_all(_DECLARED_WAIT_HEADER) != ["1"]
+            or not _is_loopback_client(handler.client_address[0])
+            or not _same_origin_request(handler)):
+        return False
+    port = handler.server.server_port
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+    if port == 80:
+        hosts.update(("127.0.0.1", "localhost", "[::1]"))
+    return (handler.headers.get("Host") or "").lower() in hosts
+
+
 def _idle_watch_run(config, instance=None):
+    _DECLARED_WAIT_DISPLAY.clear()
     monitor = declared_waits.Monitor(
         declared_waits.Registry(RUNTIME_DIR, instance=instance is not None),
-        _declared_wait_notify, logging)
+        _declared_wait_notify, logging, display=_DECLARED_WAIT_DISPLAY)
     watch = idle_watch.IdleWatch(config, _idle_watch_wake, _idle_watch_notify,
                                 declared=monitor.tick)
     poll = min(c["poll"] for c in config.values())
@@ -11707,11 +11727,17 @@ def _idle_watch_run(config, instance=None):
                         if instance else idle_watch.fetch_rows(PORT))
         except (OSError, ValueError, KeyError, TypeError):
             rows, ts = None, 0.0
+        now = time.time()
+        for scope, cfg in config.items():
+            if cfg.get("wait_policy") == "declared" and (
+                    rows is None or not idle_watch.fresh(ts, now, cfg["stale"])):
+                _DECLARED_WAIT_DISPLAY.clear(scope)
         try:
-            watch.tick(rows, ts, time.time())
+            watch.tick(rows, ts, now)
         except Exception:
             logging.exception("idle-watch tick failed")
         _provider_stop.wait(poll)
+    _DECLARED_WAIT_DISPLAY.clear()
 
 
 def _start_idle_watch():
@@ -19451,6 +19477,8 @@ class Handler(BaseHTTPRequestHandler):
                     reuse, history_days, scope, rotation=rotation, startup=_turn_stall_startup),
             )
             if body is not None:
+                if _declared_wait_local_view(self):
+                    body = _DECLARED_WAIT_DISPLAY.overlay(body, time.time())
                 self._send(200, body, "application/json; charset=utf-8")
         elif path == "/api/peer-snapshot":
             payload = _peer_snapshot_payload()

@@ -38,6 +38,7 @@ INSTALL_STATE_SAMPLE = ROOT / "scripts" / "install-state.sample.json"
 # Contract: docs/daemon-agents.md and docs/daemon-agents.en.md.
 SOURCE_ONLY_ENTRIES = frozenset({"bin/agentstack-daemon", "bin/orrery-chatgpt-mcp",
                                  "bin/agentstack-idle-watch",  # dry-run tool; docs/idle-watch.md
+                                 "bin/agentstack-fresh-declared-wait",  # checkout-only fresh experiment
                                  "bin/lib/scope_migrate_runner.py",
                                  "bin/lib/scope_migrate_supervised.py"})
 

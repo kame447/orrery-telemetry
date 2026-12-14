@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local, checkout-only experiment. Register, inspect or close a wait."""
+"""Local opt-in experiment. Register, inspect or close a wait."""
 import argparse
 import json
 import os
