@@ -190,6 +190,15 @@ def test_source_only_payload_exception_does_not_hide_unlisted_bin(monkeypatch):
     assert expected - actual == {"/installed/bin/agentstack-unlisted"}
 
 
+def test_scope_migration_payload_matches_installer():
+    # The full manifest rehearsal needs a live dashboard and skips hosted CI.
+    from _installed_client_payload import client_library_sources
+
+    expected = {p for p in _tracked_core_payload_files() if p.startswith("bin/lib/scope_migrate")}
+    copied = {p for p in client_library_sources() if p.startswith("bin/lib/scope_migrate")}
+    assert expected == copied
+
+
 def _expected_owned_dirs(install_dir: pathlib.Path) -> list[str]:
     directories = {
         install_dir,
@@ -1041,7 +1050,7 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
         install_dir / "integrations/codex_app/src/agentstack_codex_app/mcp_server.py"
     ) in manifest["owned_files"]
     expected_skill_links = []
-    for prefix in (".claude/skills", ".codex/skills", ".gemini/config/skills"):
+    for prefix in (".claude/skills", ".codex/skills"):
         for name in ("delegate", "log"):
             link = home / prefix / name
             parent, info = link.parent.stat(), link.lstat()
@@ -1050,6 +1059,12 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
                 "parent_id": [parent.st_dev, parent.st_ino],
                 "link_id": [info.st_dev, info.st_ino, info.st_ctime_ns],
             })
+    for name in ("delegate", "log"):
+        skill = home / ".gemini/config/skills" / name / "SKILL.md"
+        assert not skill.parent.is_symlink() and not skill.is_symlink()
+        assert skill.is_file() and skill.read_bytes() == (install_dir / "skills" / name / "SKILL.md").read_bytes()
+        if name == "delegate":
+            assert "POST /api/spawn" in skill.read_text()
     assert manifest["skill_links"] == expected_skill_links
     for record in expected_skill_links:
         link = pathlib.Path(record["path"])
@@ -1139,6 +1154,12 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
 
     sample = json.loads(INSTALL_STATE_SAMPLE.read_text(encoding="utf-8"))
     assert set(sample) == set(manifest)
+    assert manifest["components"] == sample["components"]
+    assert _normalize_sample_paths(manifest["integrations"], manifest) == sample["integrations"]
+    # The explicit development venv cannot prove the origin of the Mail build.
+    assert manifest["installed_capabilities"] == {
+        **sample["installed_capabilities"], "instance_origin_key_v1": False,
+    }
     assert set(sample["env"]) == set(manifest["env"])
     assert set(sample["agent_mail"]) == set(manifest["agent_mail"])
     assert set(sample["agent_mail"]["requested_name_honoring"]) == set(
@@ -1193,6 +1214,10 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
     for record in sample_skill_links:
         record.update(parent_id=[0, 0], link_id=[0, 0, 0])
     assert sample_skill_links == sample["skill_links"]
+    copies = _normalize_sample_paths(manifest["skill_copies"], manifest)
+    for record in copies:
+        record.update(parent_id=[0, 0], dir_id=[0, 0], file_id=[0, 0, 0])
+    assert copies == sample["skill_copies"]
     services = _normalize_sample_paths(manifest["services"], manifest)
     services[0]["interpreter"] = "/usr/bin/python3"
     assert services == sample["services"]
@@ -1210,8 +1235,9 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
 
     token_path = install_dir / "runtime" / "agent_token_WiseFaraday"
     token_path.write_text("retained-token\n", encoding="utf-8")
-    protection_ledger = install_dir / "protected-roots.json"
-    protection_before_uninstall = protection_ledger.read_bytes()
+    # Fresh instance setup keeps its protected folders alongside the profile.
+    ledger = install_dir / "protected-roots.json"
+    ledger_before = ledger.read_bytes()
 
     subprocess.run(
         [
@@ -1229,7 +1255,7 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
     _stop_fake_dashboard(env)
     assert json.loads(runtime_path.read_text(encoding="utf-8")) == legacy_data
     assert token_path.read_text(encoding="utf-8") == "retained-token\n"
-    assert protection_ledger.read_bytes() == protection_before_uninstall
+    assert ledger.read_bytes() == ledger_before
     remaining = {
         str(path.relative_to(install_dir))
         for path in install_dir.rglob("*")
@@ -1249,11 +1275,10 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
         "connections",
         "connections/local.json",
     } <= remaining
-    assert all(
-        path in {"protected-roots.json", "protected-roots.lock"}
-        or path.split("/", 1)[0] in {"runtime", "mail", "mail-service", "profiles", "connections"}
-        for path in remaining
-    )
+    retained_dirs = {"runtime", "mail", "mail-service", "profiles", "connections"}
+    assert {path for path in remaining if path.split("/", 1)[0] not in retained_dirs} == {
+        "protected-roots.json", "protected-roots.lock",
+    }
     assert not (install_dir / "VERSION").exists()
     assert not (install_dir / "integrations").exists()
     assert not (home / ".claude" / "skills" / "delegate").exists()

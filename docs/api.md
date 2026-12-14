@@ -285,6 +285,8 @@ dsh opt-inが有効な時だけ `providers` に `provider: "dsh"` を加える�
 
 ## GET `/api/spawn-names`
 
+標準の legacy ダッシュボードで名前が Auto、Browser と Computer use が両方 Off の場合は `GET /api/spawn-names?view=models` を使えます。名前・フォルダ・道具の探索を省き、通常と同じ providers を返します。旧版や Fresh では通常の応答も受け入れてください。起動時の検証は共通です。
+
 API 65 は作業フォルダを制限した接続に `workspace_restricted: true` を返します。許可フォルダの外での `POST /api/spawn` は `connection_workspace_not_allowed` を返します。`GET /api/quotas` は OpenCode Go が設定されている場合に `opencode-go` の `rolling`・`weekly`・`monthly` の枠を返します。
 
 API 66 は、紐づけを確認済みの会話の最後の turn が出力上限・API エラー・利用上限（契約・セッション・週次などの枠やクレジットの枯渇）で終わり、agent が作業中でなく、その終端の後に Mail の活動が無いとき、roster row の nullable な `act_state` に `stalled` を返します。row は `stall_reason`（短い英語1文）、`stall_reason_code`（`max_tokens`・`api_error`・`usage_limit`）、`stall_at`（UTC epoch 秒）も持ちます。記録に回復時刻があれば `stall_reset`（短い文字列）も付きます。stalled を付けるのは稼働中で入力待ち（`act_state: wait`）の子だけで、終了した子には付けません。正常終了・承認待ち（`ask`）・質問中（`question`）は変わりません。読めない記録や紐づけの無い記録は stalled にせず unknown のままです。抑制には既存の `mail_active` を使うため、親への送信とは限らず、何らかの Mail 活動で消えます。
@@ -381,7 +383,7 @@ scientist rail の `status` は、その scientist と134語の adjective の組
 
 adjective は ORRERY Mail の正典 `SIMPLE_ADJECTIVES` Round 3 と逐語同期し、launcher・catalog・suggestion API が同じ source を使います。独自追加は strict deployment の name validation と乖離するため禁止です。
 
-Codex は同梱候補に取得から300秒以内のCLIローカルcacheの候補を追加します。`AGENTSTACK_CODEX_MODELS` 明示時はその許可リストだけを使い、不正設定は `model_error` に返します。`model_source` は `bundled` / `local_cache` / `override` です。既定設定がない場合のモデル省略の候補は、起動対象 CLI が 0.159.0 以上なら `gpt-6.1-sol`、古い版なら `gpt-6-sol`、版不明なら新鮮な catalog で初期判定します。その ID が選択された `CODEX_HOME` の cache に無ければ、`gpt-6.1-sol` → `gpt-6-sol` → `gpt-6-luna` → `gpt-5.6-terra` → `gpt-5.6-luna` の順で次の掲載候補へ下げます。既定を下げる判断には期限切れの cache も使いますが、古い CLI を GPT-6.1 Sol へ上げることはありません。使える cache や次の候補が無ければ従来の既定を維持します。正式 ID の明示要求は置き換えません。provider の `model_note` は優先する既定から変更が無ければ空文字列で、変更があれば変更前後と理由を伝え、期限切れの場合は取得日時と `codex` 起動による更新案内も含みます。cache の `identity` は現在のログインと照合しておらず、fallback は利用権限の証明ではありません。provider の `model_efforts` と `model_effort_defaults` はモデルIDをkeyとする辞書で、UIはこちらを優先します。空のeffort一覧はCLI既定を使うため、effortを省略してください。詳細は [設定](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#codex-model-catalog) を参照してください。
+Codex は同梱候補にCLIローカルcacheの公開候補（visibility=list）を追加します。取得から300秒を過ぎても公開IDを一覧と別名の解決に使います。既定に astra などの別名を設定した場合も、許可された公開候補のうち版番号が最大のものを選びます。期限切れの情報で推論の段の指定、同梱候補の非表示は行いません。`AGENTSTACK_CODEX_MODELS` 明示時はその許可リストだけを使い、不正設定は `model_error` に返します。`model_source` は `bundled` / `local_cache` / `override` です。既定設定がない場合のモデル省略の候補は、起動対象 CLI が 0.159.0 以上なら `gpt-6.1-sol`、古い版なら `gpt-6-sol`、版不明なら新鮮な catalog で初期判定します。その ID が選択された `CODEX_HOME` の cache に無ければ、`gpt-6.1-sol` → `gpt-6-sol` → `gpt-6-luna` → `gpt-5.6-terra` → `gpt-5.6-luna` の順で次の掲載候補へ下げます。既定を下げる判断には期限切れの cache も使いますが、古い CLI を GPT-6.1 Sol へ上げることはありません。使える cache や次の候補が無ければ従来の既定を維持します。正式 ID の明示要求は置き換えません。provider の `model_note` は優先する既定から変更が無ければ空文字列で、変更があれば変更前後と理由を伝え、期限切れの場合は取得日時と `codex` 起動による更新案内も含みます。cache の `identity` は現在のログインと照合しておらず、fallback は利用権限の証明ではありません。provider の `model_efforts` と `model_effort_defaults` はモデルIDをkeyとする辞書で、UIはこちらを優先します。空のeffort一覧はCLI既定を使うため、effortを省略してください。詳細は [設定](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#codex-model-catalog) を参照してください。
 
 ## GET `/api/name-status`
 
@@ -1207,7 +1209,31 @@ curl -s 'http://127.0.0.1:8770/api/spawn-status?name=WindyFermi'
 
 `state` は `launching / ready / failed`。`failed` のとき `error` と `detail`（launcher の末尾ログ）が入り、同期 spawn が返すものと同じ内容です。記録は 30 分保持し、未知の名前は 404 です。`name` を省略すると保持中の全件を返します。dashboard と [ORRERY cockpit](https://github.com/gyroid-eth/orrery) の NEW AGENT はこの経路を使い、modal を即閉じて結果を toast で出します。`async` を付けない呼び出しは従来どおり判定まで待ちます。
 
+`ready` は launcher の起動チェックが正常に終わり、tmux セッションの存在を確認できた状態です。最初の仕事を開始したことまでは保証しません。今回の起動で作成した worktree 以外で Codex がフォルダの信頼確認を求めた場合は、自動応答せず `failed`（`cli_question`）になります。
+
 launcher が起動時に Codex のモデル移行画面を検出すると、`failed` になります。失敗理由 `codex_model_migration` は別のモデルを選ぶよう案内します。
+
+### 非同期の子の起動失敗を確認する
+
+`pending: true` は受付を表します。利用者に起動完了を伝えられるのは `state: ready` の時点です。通常の dashboard では Claude、Codex、dsh、Hermes、Antigravity のすべてに次の表が適用されます。
+
+| 止まった箇所 | 親への通知 | 利用者が確認できる場所 |
+|---|---|---|
+| 受付前の入力検査、登録、依頼送信、launcher 作成 | 呼び出し元に直接エラーを返す | POST の応答 |
+| 起動結果を待つスレッドを作成できない | リクエスト内で同じ判定を行い、失敗時に通知 | POST が最終結果を返す |
+| 受付後の checkout、CLI 準備、初回タスク、時間切れ、異常終了、tmux 確認失敗 | 子から親へ高優先度の Mail を 1 通送る。別の機械の親にも送る | spawn-status の `failure` と名簿の `spawn_failure` |
+| 後片付けを確認できない | 同じ通知に注意を追記 | `failure.cleanup_incomplete` |
+| Mail が `sender_token` に対応しない、または対応を確認できない | 認証なしでの送信を防ぐため送らない | `result.parent_notice: unconfirmed`、名簿、dashboard のログ |
+| Mail が拒否、応答なし、送信者や配送件数を確認できない | 重複を避けて再送しない | `result.parent_notice: unconfirmed`、名簿、dashboard のログ |
+| 親なしの起動失敗 | 送信先なし | spawn-status と名簿 |
+| 起動成功後の停止 | 起動失敗通知の対象外 | 各 agent の稼働状態 |
+| 判定前に dashboard が強制終了 | 通知とメモリ上の記録を保証できない | launcher が残したログを確認 |
+
+名簿は履歴を含む `GET /api/agents` で確認します。登録 ID と名前が一致する行に 30 分間、固定文とコードを表示します。再起動や同名の次の非同期起動で記録は消えます。`parent_notice` は送信中が `sending`、Mail の応答が `verified_sender: true`、配送 1 件、エラーなしの場合だけ `sent` です。既読は保証しません。
+
+Codex の `codex_trust_aborted` はフォルダーの信頼確認待ちが終わり、起動を中止したことを示します。待機中に通知済みでも中止を別途知らせます。Antigravity の `mcp_not_ready` は初回タスク前のツール確認失敗です。起動ログでメニュー初回認識までの秒数、最後の Mail 表示、画面取得エラー数、時間切れかプロセス終了かを確認できます。
+
+Fresh モードでは子の実行終了と起動記録の欠落が確認できた場合に、子の実行処理が親 ID 宛てに 1 回送信を試みます。名簿には `FRESH_NATIVE_STARTUP_UNCONFIRMED` を表示します。`resolved-ended` で `native_ready: false` でも、有効な起動記録があれば失敗通知と名簿の失敗表示を省きます。実行結果が不明な場合や、子の実行処理自体が始まらない場合は自動通知できません。状態照会は送信を行いません。
 
 ## 関連文書
 
@@ -1307,6 +1333,16 @@ metadata pageのloopback経路は`/api/mobile-mail-page`、固定24hの内部cac
 API 31 のセッション（`configurable: true`）では、`GET /view/spawn` が `launch_choices: 1` と `naming`（`scientists` と `adjectives`。使用中の scientist は除きます）を返します。別の機械の ORRERY の New agent は、この印があるときだけ harness・Computer use・Browser・名前・role の欄を出し、印のない古い relay には従来どおり `computer: false`・`browser: false`・`role: ""` を送ります。各 harness の候補には、従来の `browser_modes`・`computer_modes`・`personal_browser`・`browser_ego_reason`・`computer_use_reason` に加え、Temporary Chrome を出せない機械では `browser_temporary_reason` が付きます。`computer_use_reason` は、Computer use を出せない機械（`computer_use: false`）でも付きます。
 
 `POST /view/spawn` は省略可能な `name` を受け付け、Dashboard の `POST /api/spawn` に渡します。`name` の形は `POST /api/spawn` と同じで、大文字で始まる英字2〜64文字です（`BoldCurie` のように）。同じ形の部分をハイフン1つでつなぐこともできます（`Bold-Curie`）。名前の衝突はその起動で決まります。relay は受付票を作る前に、選択を自分のカタログと照合します。出せない harness・effort・Computer use・Browser の種類、使えない My Browser、profile のない ego lite の sign-in、Temporary Chrome も My Browser も出さない harness への古い形の `browser: true`、`configurable: false` での名前・role・道具の指定は、400 の `{"error": "invalid_launch", "reason": "<理由>"}` で断ります。`reason` はその機械のカタログの文で、起動はしません。古いクライアントは `error` だけを読みます。relay 経由の model が Computer use `off` を選んだときは、Dashboard に `tools.screen_off: true` を渡します。
+
+### 自分を親にして別の機械に子を起こす
+
+親の Dashboard で `GET /api/peer-relay/{machine}/view/spawn` を読み、上記の選択と新しい receipt を組み立てます。束縛済みの Mail で `spawn_peer_child(peer=machine, launch=選択)` を呼びます。`parent` は渡しません。応答は `status`（HTTP 状態）と `result`（受付結果）です。応答が途切れたら同じ receipt で `GET /api/peer-relay/{machine}/view/spawn/status?receipt=...` を確認します。
+
+直接接続では Mail が `sender_name` と必須の `sender_token` を有効な登録と照合します。proxy は両方を束縛から補います。送り側の Mail だけが認証済みの名前と登録 ID を mTLS の `POST /v1/spawn-child` で伝え、受け側は証明書で機体を決めます。通常の relay からはこのパスを呼べません。受け側の Mail と mobile は同じ HOME を使い、乱数を含む要求全体の SHA-256 に対応する空ファイルを一度だけ消費します。これでブラウザーによる親の自己申告を拒みます。機体の秘密鍵や同じ OS ユーザーの権限を奪われると、この保証は失われます。
+
+この経路で親付きの起動ができるのは、接続済みの機械で Mail が認証したエージェントだけです。子には起動先で直接起こした子と同じ権限が適用され（Codex は既定では `danger-full-access` と承認 `never`、Claude の sandbox と Hermes の Docker も手元の子と同じ）、親なしの起動の権限は変わりません。
+
+起動先では通常と同じ書き込み許可、カタログ、フォルダ、道具、受付票の検査に加え、親の新しい名簿と Mail 宛先の一意性を確認します。子の登録に親の機体名・名前・登録 ID を固定し、配送時に ID が一致しなければ報告を拒否します。親の退役後に同名のエージェントが別のプロジェクトで唯一の宛先になっても、報告は引き継ぎません。旧版で失敗しても親なしの起動には切り替えません。
 
 ## スマホのTerminal（API 31）
 

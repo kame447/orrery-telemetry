@@ -218,7 +218,8 @@ def test_docs_workflow_skips_macos_and_reader_and_keeps_the_required_check():
         definition = workflow.split(f"\n  {name}:\n", 1)[1].split("\n    steps:", 1)[0]
         assert "needs.docs.outputs.scope != 'docs'" in definition
     gate = workflow.split("\n  test-plan:\n", 1)[1]
-    assert "name: selected tests passed" in gate
+    assert "github.event.pull_request.draft && 'draft - tests deferred' || 'selected tests passed'" in gate
+    assert "always() && !github.event.pull_request.draft" in gate
     assert "if: env.SCOPE == 'docs'" in gate
     assert gate.index("--verify-docs-merge") < gate.index("scripts.ci_runner_plan")
 
@@ -350,7 +351,7 @@ def test_ubuntu_matrix_keeps_full_scope_and_distinct_evidence():
     workflow = yaml.safe_load(WORKFLOW.read_text())
     lane = workflow["jobs"]["portable-full-linux"]
     assert lane["strategy"] == {"fail-fast": False, "matrix": {"shard": [1, 2]}}
-    assert lane["if"] == "${{ !cancelled() && needs.docs.outputs.scope == 'all' }}"
+    assert lane["if"] == "${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope == 'all' }}"
     steps = {s["name"]: s for s in lane["steps"] if "name" in s}
     run = steps[ci_runner_plan.PORTABLE_TEST_STEP]["run"]
     assert '--dist loadfile' in run and '-n 3' in run
