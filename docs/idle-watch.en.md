@@ -69,8 +69,8 @@ session revision. An overdue wait is claimed durably before a single human
 notice. The CLI and dashboard log show reasons.
 
 Same-OS-user local CLI for project scope and instance scope in the legacy runtime.
-Graphical dashboard display, fresh/global runtime integration, installation and live
-delivery are outside this experiment.
+Graphical dashboard display, automatic fresh/global monitoring, installation and
+live delivery are outside this experiment.
 
 CLI registration requires an explicitly enabled declared-wait project.
 Incomplete, stale, future-dated, wrong-scope or ambiguous rosters are
@@ -96,5 +96,24 @@ separate SQLite file. There is still one roster read per existing watcher tick.
 Hyphenated and compact instance IDs are equivalent; specifying both in the
 configuration disables that instance.
 
-Fresh mode remains disabled: its existing roster does not establish the
-current waiting state required by this experiment.
+### Fresh-runtime manual check
+
+Automatic fresh monitoring remains disabled. A checkout-only CLI uses an
+existing protected fresh context to register, list, close and explicitly check
+a declaration. Put an idle-watch.json with the same instances format in the
+fresh instance's private root to opt in. No legacy runtime or registry is used.
+
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> begin --agent-id 7 --reason "CI" --ttl 600
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> status
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> check --agent-id 7
+    bin/agentstack-fresh-declared-wait --context <protected-context.json> close --agent-id 7 --ticket <ticket>
+
+Registration and status use current launch identity, not inferred activity.
+Check observes only the requested overdue, unreported declaration, using the
+existing authenticated Targets path and rechecking the launch and pane.
+It returns no raw pane content. Changed identity, timeout, missing evidence,
+or work cannot report a wait. Unrecognized UI layouts remain unknown.
+One confirmed overdue wait is reported to the local caller at most once.
+
+No new HTTP endpoint, timer, extra capture in the ordinary roster, Mail,
+key input, or automatic OS notification. This is not unattended monitoring.

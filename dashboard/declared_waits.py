@@ -44,7 +44,7 @@ def unique_rows(rows, *, instance=False):
     return index
 
 
-def row_revision(row, project, *, instance=False):
+def row_revision(row, project, *, instance=False, fresh=False):
     if row is None:
         return None
     revision = row.get("session_action_revision")
@@ -52,8 +52,19 @@ def row_revision(row, project, *, instance=False):
         observation = row.get("observation")
         bound = (instance_id(row.get("mail_instance_id")) == project
                  and isinstance(observation, dict) and observation.get("state") == "observed"
-                 and row.get("node_kind") != "external_mcp"
-                 and row.get("act_state") in ("work", "wait", "ask", "question"))
+                 and row.get("node_kind") != "external_mcp")
+        if fresh:
+            # Fresh roster proves live launch identity, not activity.
+            # A declaration may bind to that launch; a deadline check must
+            # obtain separate, current activity evidence before reporting.
+            age = observation.get("age_ms") if isinstance(observation, dict) else None
+            bound = (bound and type(age) is int and 0 <= age < 5000
+                     and row.get("retired") is False
+                     and row.get("native_launch_unended") is True
+                     and isinstance(revision, str)
+                     and re.fullmatch(r"[0-9a-f]{64}", revision) is not None)
+        else:
+            bound = bound and row.get("act_state") in ("work", "wait", "ask", "question")
     else:
         bound = row.get("project_key") == project and row.get("mail_linked") is True
     if (bound and row.get("running") is True and not row.get("retired_but_alive")
@@ -63,16 +74,18 @@ def row_revision(row, project, *, instance=False):
     return None
 
 
-def live_revision(rows, project, agent, *, instance=False):
-    return row_revision(unique_rows(rows, instance=instance).get(agent), project,
-                        instance=instance)
+def live_revision(rows, project, agent, *, instance=False, fresh=False):
+    return row_revision(unique_rows(rows, instance=instance or fresh).get(agent), project,
+                        instance=instance or fresh, fresh=fresh)
 
 
 class Registry:
     """Same-user local storage; declarations are bound to a live session."""
-    def __init__(self, runtime, *, instance=False):
-        self.instance = instance
-        filename = "declared-instance-waits.sqlite3" if instance else "declared-waits.sqlite3"
+    def __init__(self, runtime, *, instance=False, fresh=False):
+        self.instance = instance or fresh
+        self.fresh = fresh
+        filename = ("declared-fresh-waits.sqlite3" if fresh else
+                    "declared-instance-waits.sqlite3" if instance else "declared-waits.sqlite3")
         self.path = Path(runtime) / filename
 
     def connect(self, *, create=False):
@@ -168,11 +181,11 @@ class Registry:
         index = unique_rows(rows, instance=self.instance)
         for wait in self.list(project):
             row = index.get(wait["agent"])
-            if row_revision(row, project, instance=self.instance) != wait["revision"]:
+            if row_revision(row, project, instance=self.instance, fresh=self.fresh) != wait["revision"]:
                 continue
             if not math.isfinite(wait["deadline"]):
                 continue
-            current = {**wait, "state": row.get("act_state"),
+            current = {**wait, "state": None if self.fresh else row.get("act_state"),
                        "overdue": wait["deadline"] <= now}
             if self.instance:
                 current.update(mail_instance_id=project, mail_agent_id=int(wait["agent"]))
