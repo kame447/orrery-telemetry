@@ -345,6 +345,29 @@ Do not improvise a wait. A `fetch_inbox` polling loop consumes the push notifica
    It prints the reply as JSON and exits 0, or exits 124 on timeout.
 3. **Blocking await**: the same command in the foreground, only when your next step depends on the reply's content.
 
+### Intentional CI waiting (optional declared-CI Idle Watch)
+
+Only if the operator has explicitly enabled this project's `wait_policy: declared_ci`
+and configured you as its running parent, declare a CI wait before ending the turn.
+Use exact workflow run IDs, head SHAs and attempt numbers obtained from GitHub,
+not guesses or unrelated repository CI. For example, with already verified
+variables:
+
+```bash
+"$AGENTSTACK_HOME/bin/agentstack-idle-wait" ci \
+  --run "$REPOSITORY:$RUN_ID:$HEAD_SHA:$RUN_ATTEMPT"
+```
+
+Repeat `--run` for up to four attempts; all must finish before the watcher
+may notify you. The notification is a status report, not authority to spawn,
+merge, rerun CI, or change the assignment. If you change the assignment, stop
+waiting for that CI, or need to replace an expired identical declaration,
+inspect `agentstack-idle-wait show` and clear its exact ticket with
+`agentstack-idle-wait clear --ticket TICKET`. Declare `done` only when the
+project's assigned work is actually complete. For other reasons, leave the
+condition unknown; never invent a CI run to avoid a notice. Do not enable the
+watcher yourself. A stopped parent is not automatically resumed.
+
 ### Backup monitor
 
 Schedule monitor checks with the installed monitor script:
