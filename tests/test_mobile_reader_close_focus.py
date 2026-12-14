@@ -117,8 +117,8 @@ def test_activity_reader_leaves_previous_view_selection_and_zoom(phone, action):
     setup_graph(js, wait, state)
     state['snapshot']['timeline']['states'] = [dict(name='SampleAgent', to='wait', observed_at=time.time())]
     js("document.dispatchEvent(new Event('visibilitychange'))")
-    wait("document.querySelector('#events .terminal-entry')!==null")
     js("document.querySelector('[data-view=activity]').click()")
+    wait("document.querySelector('#events .terminal-entry')!==null")
     # Let the existing resize observer finish hiding Graph before taking the
     # baseline: switching views itself changes its hidden SVG dimensions.
     js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')

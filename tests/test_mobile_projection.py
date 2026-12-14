@@ -148,6 +148,23 @@ def inputs():
                          'events_truncated':False,'edges_truncated':False,'degraded':False}}
 
 
+def test_portrait_name_index_tracks_published_roster_replacement():
+    data=inputs();clock=[100.0]
+    store=SnapshotStore(lambda key:data[key],clock=lambda:clock[0])
+    assert not store.known_agent('day','Alpha')
+    store.snapshot('day');store.snapshot('all')
+    assert store.known_agent('day','Alpha') and store.known_name('Alpha')
+    row=dict(data['agents']['agents'][0],name='Beta')
+    data['agents']['agents']=[row]
+    data['graph']['nodes']=[row]
+    clock[0]+=11
+    store.snapshot('day')
+    assert store.known_agent('day','Beta') and store.known_agent('all','Beta')
+    assert not store.known_agent('day','Alpha') and not store.known_name('Alpha')
+    assert not store.known_agent('15m','Beta')
+
+
+
 def test_fresh_graph_mail_ids_and_old_epoch_cannot_attach_to_same_name():
     from uuid import uuid4
     from dashboard.mobile_projection import project_graph, checked_content

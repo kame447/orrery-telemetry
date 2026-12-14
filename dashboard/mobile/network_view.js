@@ -29,7 +29,7 @@ function shortenRole(label,full){
  return label.getBBox();
 }
 const mobileDefaults=()=>{
- const out={...core.defaults};
+ const out={...core.defaults,repulsionGridMinNodes:512};
  for(const[k,p]of Object.entries(core.parameters)){
   if(typeof p.mobileDefault==='number'&&Number.isFinite(p.mobileDefault))out[k]=p.mobileDefault;
  }
@@ -52,8 +52,8 @@ class NetworkView{
   if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>{this.rect=null;}).observe(this.svg);
   this.nameLayer=core.svgEl('g',{'aria-hidden':'true','pointer-events':'none',class:'focus-name-badges'});
   this.focusNames=new Map();
-  this.rolePillText=new WeakMap();this.rolePillFrame=0;this.rolePillFonts=0;this.rolePillZoom=null;
-  const refitRoles=()=>{this.rolePillFonts++;this.scheduleRolePills();};
+  this.rolePillText=new WeakMap();this.rolePillMetrics=new Map();this.rolePillFrame=0;this.rolePillFonts=0;this.rolePillZoom=null;
+  const refitRoles=()=>{this.rolePillFonts++;this.rolePillMetrics.clear();this.scheduleRolePills();};
   document.fonts?.ready.then(refitRoles);
   document.fonts?.addEventListener('loadingdone',refitRoles);
   try{
@@ -115,13 +115,16 @@ class NetworkView{
   const merged=core.mergePeerSnapshot(snapshot.agents,snapshot.graph.edges,snapshot.graph.spawn,this.peerSnap);
   // Peer snapshots arrive in whatever order the remote roster was built.
   // Sort once here so both the layout key and the physics see a stable list.
-  const spawn=[...merged.spawn].sort((a,b)=>compare(spawnKey(a),spawnKey(b)));
+  const spawn=merged.spawn.map(edge=>[spawnKey(edge),edge]).sort(([a],[b])=>compare(a,b)).map(([,edge])=>edge);
   this.agents=merged.nodes;this.graphSpawn=spawn;
   this.mailGroups=window.OrreryMailNodeReader?.nodeGroups(this.agents)||new Map();
   this.graphAgents=this.agents.filter(a=>!this.mailGroups.has(a.name)||this.mailGroups.get(a.name)[0]===a);
   if(!this.agents.some(a=>a.name===this.selected)){
    this.selected=this.agents.find(a=>a.running)?.name||this.agents[0]?.name||'';this.userView=false;
   }
+  // Maintain the roster for the Reader while the Graph tab is hidden, but
+  // defer its layout and SVG work until the user opens it.
+  if(document.getElementById('graph-panel').hidden){this.comets.update(snapshot);return;}
   const roster=[...this.graphAgents].sort((a,b)=>compare(a.name,b.name));
   const searchRows=[...this.agents].sort((a,b)=>compare(a.name,b.name)||compare(ringAgentKey(a),ringAgentKey(b)));
   const searchKey=JSON.stringify(searchRows.map(a=>[a.name,a.role,a.node_kind,a.mail_instance_id,a.mail_agent_id]));
@@ -130,13 +133,16 @@ class NetworkView{
   // a change that moves a row to the top can keep the existing SVG elements.
   const mail=merged.edges.map(edge=>[edgeKey(edge),edge]).sort(([a],[b])=>compare(a,b));
   this.mail=mail.map(([,edge])=>edge);
-  const layoutKey=JSON.stringify([this.mode,this.mode==='focus'?this.selected:'',roster.map(a=>a.name),
-   roster.map(a=>a.machineId||''),mail.map(([key])=>key),this.graphSpawn.map(spawnKey)]);
-  const renderKey=JSON.stringify(roster.map(a=>[a.name,a.displayName||'',a.machineId||'',a.machineName||'',a.machineSlug||'',a.machineGlyph||'',a.machineGlyphId||'',a.machineEmoji||'',a.machineColor||'',a.machineTone||'',a.isRemote?1:0,
+  const visible=this.visibleNames(),scopeRoster=roster.filter(a=>visible.has(a.name));
+  const inScope=edge=>visible.has(edge.source)&&visible.has(edge.target);
+  const scopeMail=mail.filter(([,edge])=>inScope(edge)),scopeSpawn=this.graphSpawn.filter(inScope);
+  const layoutKey=JSON.stringify([this.mode,this.mode==='focus'?this.selected:'',scopeRoster.map(a=>a.name),
+   scopeRoster.map(a=>a.machineId||''),scopeMail.map(([key])=>key),scopeSpawn.map(spawnKey)]);
+  const renderKey=JSON.stringify(scopeRoster.map(a=>[a.name,a.displayName||'',a.machineId||'',a.machineName||'',a.machineSlug||'',a.machineGlyph||'',a.machineGlyphId||'',a.machineEmoji||'',a.machineColor||'',a.machineTone||'',a.isRemote?1:0,
    a.role,a.provider,a.model,a.program||'',a.locality,a.running,a.retired,a.state,a.act_state,
    typeof a.ctx_used==='number'?Math.round(a.ctx_used):null,
    Number.isFinite(a.decode_tps)?a.decode_tps:null,ringAgentKey(a),a.node_kind,this.mailChoiceKey(a.name)]));
-  const countKey=JSON.stringify(this.mail.map(edge=>edge.count));
+  const countKey=JSON.stringify(scopeMail.map(([,edge])=>edge.count));
   if(layoutKey!==this.layoutKey){
    this.layoutKey=layoutKey;this.rebuild();
   }else{
@@ -296,7 +302,7 @@ class NetworkView{
    }
    this.svg.append(...running,...attention);
   }
-  if(painted||restack||labels)core.paint(this.map,this.elements,this.params.NSIZE);
+  if(painted||restack||labels)core.paint(this.map,this.elements,this.params.NSIZE,false,true);
   if(painted)this.scheduleRolePills();
   if(restack||workingRedrawn)this.syncWorkingRings(priorPhases);
   if(labels){this.nameKey='';this.syncFocusNames();}
@@ -333,12 +339,21 @@ class NetworkView{
    if(!label||!pill)continue;
    const current=label.textContent,prior=this.rolePillText.get(label);
    const full=prior?.shown===current?prior.full:current;
-   if(prior?.fonts!==this.rolePillFonts&&current!==full)label.textContent=full;
-   let box=label.getBBox();
-   if(box.width<=0)continue;
-   if(box.width>ROLE_PILL_WIDTH-2*ROLE_PILL_PAD)box=shortenRole(label,full);
-   this.rolePillText.set(label,{full,shown:label.textContent,fonts:this.rolePillFonts});
-   const x=String(box.x-ROLE_PILL_PAD),width=String(box.width+2*ROLE_PILL_PAD);
+   // Every role label uses the same font, text anchor and pill geometry.
+   // A shared role (e.g. Reviewer) needs just one layout measurement, not N.
+   let metric=this.rolePillMetrics.get(full);
+   if(!metric){
+    if(current!==full)label.textContent=full;
+    let box=label.getBBox();
+    if(box.width<=0)continue;
+    if(box.width>ROLE_PILL_WIDTH-2*ROLE_PILL_PAD)box=shortenRole(label,full);
+    metric={shown:label.textContent,x:String(box.x-ROLE_PILL_PAD),width:String(box.width+2*ROLE_PILL_PAD)};
+    if(this.rolePillMetrics.size>=512)this.rolePillMetrics.delete(this.rolePillMetrics.keys().next().value);
+    this.rolePillMetrics.set(full,metric);
+   }
+   if(label.textContent!==metric.shown)label.textContent=metric.shown;
+   this.rolePillText.set(label,{full,shown:metric.shown,fonts:this.rolePillFonts});
+   const {x,width}=metric;
    if(pill.getAttribute('x')!==x)pill.setAttribute('x',x);
    if(pill.getAttribute('width')!==width)pill.setAttribute('width',width);
   }
@@ -410,22 +425,23 @@ class NetworkView{
    }
   }
  }
+ visibleNames(){
+  const names=new Set(this.graphAgents.map(a=>a.name));
+  if(this.mode!=='focus')return names;
+  const neighbors=new Map([...names].map(name=>[name,new Set()]));
+  for(const {source,target} of [...this.mail,...this.graphSpawn]){
+   if(!neighbors.has(source)||!neighbors.has(target))continue;
+   neighbors.get(source).add(target);neighbors.get(target).add(source);
+  }
+  const direct=neighbors.get(this.selected)||[];
+  const focus=new Set([this.selected,...direct].filter(name=>names.has(name)));
+  for(const peer of direct)for(const name of neighbors.get(peer))focus.add(name);
+  return focus;
+ }
  rebuild(){
   if(!this.snapshot)return;
   const agents=new Map(this.graphAgents.map(a=>[a.name,a]));
-  let names=[...agents.keys()];
-  if(this.mode==='focus'){
-   // Desktop Network defaults to two undirected Mail/lineage hops.
-   const neighbors=new Map(names.map(name=>[name,new Set()]));
-   for(const {source,target} of [...this.mail,...this.graphSpawn]){
-    if(!agents.has(source)||!agents.has(target))continue;
-    neighbors.get(source).add(target);neighbors.get(target).add(source);
-   }
-   const direct=neighbors.get(this.selected)||[];
-   const focus=new Set([this.selected,...direct].filter(Boolean));
-   for(const peer of direct)for(const name of neighbors.get(peer))focus.add(name);
-   names=[...focus];
-  }
+  const names=[...this.visibleNames()];
   const keep=new Set(names),old=this.map,world=this.world(names.length);
   this.map=new Map();
   names.forEach((n,i)=>{
@@ -445,7 +461,8 @@ class NetworkView{
   this.spawn=this.graphSpawn.filter(e=>keep.has(e.source)&&keep.has(e.target));
   for(const e of this.edges){this.map.get(e.source).deg++;this.map.get(e.target).deg++;}
   this.net.classList.toggle('all-scope',this.mode==='all');this.net.classList.toggle('dense',this.map.size>300);
-  this.drawElements();this.hot=150;this.run();
+  const previousMode=this.drawnMode,previousSelected=this.drawnSelected;
+  this.drawElements(old,previousMode,previousSelected);this.hot=150;this.run();
   if(!this.map.size)this.fit();
  }
  renderNode(name,g){
@@ -484,10 +501,19 @@ class NetworkView{
     node.dataset.name=name;node.dataset.ringAgentKey=g.ringAgentKey;
     this.paintDecodeRing(node,g);return node;
  }
- drawElements(){
+ drawElements(previousMap=null,previousMode=null,previousSelected=null){
   const priorPhases=this.captureWorkingRingPhases();
+  const previousElements=previousMap?this.elements:null;
   this.elements=core.buildElements(this.svg,this.map,this.edges,this.spawn,{
    widthMultiplier:this.params.LWMUL,
+   previousElements,
+   reuseNode:(name,g)=>{
+    const old=previousMap?.get(name);
+    if(!old||previousMode!==this.mode||(previousSelected===name)!==(this.selected===name))return false;
+    if(old.role!==g.role||(old.deg>3)!==(g.deg>3))return false;
+    const ignored=new Set(['x','y','vx','vy','fixed','_labelWidth','deg']);
+    return Object.keys(g).every(key=>ignored.has(key)||g[key]===old[key]);
+   },
    render:(name,g)=>this.renderNode(name,g),
    onEdgeClick:e=>{
     // Pointer capture retargets touch clicks to the SVG. Pointerup below owns
@@ -498,7 +524,8 @@ class NetworkView{
     this.onMailPair?.(a,b);
    },events:{}
   });
-  core.paint(this.map,this.elements,this.params.NSIZE);
+  this.drawnMode=this.mode;this.drawnSelected=this.selected;
+  core.paint(this.map,this.elements,this.params.NSIZE,false,true);
   this.syncMachineLegend();
   this.syncWorkingRings(priorPhases);
   if(this.highlighted)this.highlightLinks(this.highlighted);
@@ -581,22 +608,34 @@ class NetworkView{
  }
  run(){
   if(this.raf||document.hidden||document.getElementById('graph-panel').hidden)return;
-  let settled=0,first=true;
-  const frame=()=>{
-   const dragging=this.draggedNodes.size>0||Boolean(this.dragged),cool=dragging?1:this.hot<30?.70:this.hot<60?.90:1;let move=0;
+  let settled=0,first=true,last=-Infinity,interval=0,deadline=performance.now()+3500,previousHot=this.hot;
+  const frame=stamp=>{
+   if(document.hidden||document.getElementById('graph-panel').hidden){this.raf=0;return;}
+   const dragging=this.draggedNodes.size>0||Boolean(this.dragged);
+   if(this.hot>previousHot||dragging)deadline=performance.now()+3500;
+   if(!first&&!dragging&&interval&&stamp-last<interval-1){this.raf=requestAnimationFrame(frame);return;}
+   last=stamp;
+   const started=performance.now(),cool=dragging?1:this.hot<30?.70:this.hot<60?.90:1;let move=0;
+   const world=this.world();
    for(let i=0;i<(this.reduced?6:1);i++){
-    move=Math.max(move,core.step(this.map,this.edges,this.spawn,this.world(),this.params,cool));
+    move=Math.max(move,core.step(this.map,this.edges,this.spawn,world,this.params,cool));
     move=Math.max(move,this.separateFocusNodes());
+    if(performance.now()-started>8)break;
    }
    if(first||dragging||move>=.01){
-    core.paint(this.map,this.elements,this.params.NSIZE);
+    core.paint(this.map,this.elements,this.params.NSIZE,false,true);
     this.comets.placeCaptions();
     this.placeFocusNames();
    }
+   const cost=performance.now()-started;
+   // Keep small, cheap graphs at their native frame rate. Expensive graphs
+   // yield time to input and stop settling within a bounded wall-clock window.
+   interval=cost>12?1000/30:cost<7?0:interval;
    first=false;settled=!dragging&&move<.45?settled+1:0;this.hot--;
    if(!this.userView&&!dragging&&(this.hot%6===0||settled>=5))this.fit();
-   if(dragging||this.hot>0&&settled<5)this.raf=requestAnimationFrame(frame);
-   else{this.raf=0;if(!this.userView&&!dragging)this.fit();}
+   previousHot=this.hot;
+   if(dragging||this.hot>0&&settled<5&&performance.now()<deadline)this.raf=requestAnimationFrame(frame);
+   else{this.raf=0;this.hot=0;if(!this.userView&&!dragging)this.fit();}
   };
   this.raf=requestAnimationFrame(frame);
  }
@@ -642,11 +681,12 @@ class NetworkView{
   this.selected=n;
   if(this.mode==='focus'){this.userView=false;this.renderKey='';this.update(this.snapshot);}
   else{
+   this.drawnSelected=n;
    for(const[nm,o]of this.elements.node)o.grp.classList.toggle('selnode',nm===n);
    // Labels live in the shared layer and mirror the node group's classes.
    // Selection can happen with the simulation paused, so do not wait for the
    // next tick to move `.selnode` onto the label wrapper.
-   core.paint(this.map,this.elements,this.params.NSIZE);
+   core.paint(this.map,this.elements,this.params.NSIZE,false,true);
    if(center){const g=this.map.get(n),d=this.dimensions();this.view={k:1.25,vx:g.x-d.w/2.5,vy:g.y-d.h/2.5};this.userView=true;this.applyView();}
   }
   this.selection();if(this.onSelect)this.onSelect(n);
@@ -722,7 +762,7 @@ class NetworkView{
     tuning[k].set(Number(input.value));this.syncControls();save();
     if(p.apply==='repaint'){
      this.separateFocusNodes();
-     core.paint(this.map,this.elements,this.params.NSIZE);
+     core.paint(this.map,this.elements,this.params.NSIZE,false,true);
      this.comets.placeCaptions();this.syncFocusNames();
      if(this.mode==='all')return;
     }
@@ -803,7 +843,7 @@ class NetworkView{
     const wp=this.screenToWorld(e.clientX,e.clientY);
     node.fixed=true;node.x=wp.x+held.offsetX;node.y=wp.y+held.offsetY;node.vx=node.vy=0;
     this.separateFocusNodes();
-    core.paint(this.map,this.elements,this.params.NSIZE);
+    core.paint(this.map,this.elements,this.params.NSIZE,false,true);
     this.placeFocusNames();
     this.hot=Math.max(this.hot,40);this.run();
     return;
