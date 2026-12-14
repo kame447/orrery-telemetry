@@ -166,6 +166,18 @@ def test_service_isolates_provider_failure_and_honors_ttl():
     assert second == first
 
 
+def test_named_codex_registry_is_independent_of_quota_success():
+    lab = _Provider("codex:lab", "codex-source", RuntimeError("offline"))
+    personal = _Provider("codex:personal", "codex-source", _ok_snapshot("codex:personal"))
+    service = QuotaService([personal, lab], clock=lambda: 1000.0)
+    payload = service.read_all()
+    assert payload["registered_codex_providers"] == ["codex:lab", "codex:personal"]
+    assert {p["provider"]: p["status"] for p in payload["providers"]} == {
+        "codex:lab": "unavailable", "codex:personal": "ok",
+    }
+    assert QuotaService([], clock=lambda: 1000.0).read_all()["registered_codex_providers"] == []
+
+
 def test_service_uses_recent_success_as_bounded_stale_value():
     now = [1000.0]
     provider = _Provider("codex", "codex-source", _ok_snapshot("codex"), ttl_seconds=1)

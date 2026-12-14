@@ -74,6 +74,12 @@ class QuotaService:
                 snapshot.status in {"degraded", "unavailable"} or snapshot.degraded
                 for snapshot in snapshots
             ),
+            # The configured registry is independent of current quota reads.
+            # Consumers must not infer deregistration from missing observations.
+            "registered_codex_providers": sorted(
+                provider.provider_name for provider in self.providers
+                if provider.provider_name.startswith("codex:")
+            ),
             "providers": [self._snapshot_payload(snapshot, now) for snapshot in snapshots],
         }
 
