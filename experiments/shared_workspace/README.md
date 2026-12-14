@@ -87,3 +87,34 @@ MockStoreの整数版（+1）は別物であり、まだCoordinatorへの書込�
 安全に防止できないため、実Driveへの書込みは実装・実行しない。
 実APIクライアント、認証、書込み方式、Drive上の試験専用ファイルでの
 検証は次段階である。新規26ケースを含め共有編集関連40件が成功した。
+
+## 公式 Drive MCP の条件付き保存契約（未接続）
+
+Google の公式 MCP リファレンスでは、通常ファイルの upload_file_revision に
+取得済みの不透明な etag を渡すと、変更済みの場合は FAILED_PRECONDITION と
+なる条件付き更新が定義されている。この機能は実際の接続先の tool schema と
+OAuth による利用可否を確認してから使う（現行 REST connector の無条件更新では
+代用しない）。drive_conditional.py にこの契約のアダプターと編集権を実装した。
+
+- 既存の read-only Catalog が確認した共有範囲と fileId に対してだけ、MCP の
+  get_file_metadata → download_file_content → metadata 再照合を行う。
+- エディター取得時の etag を加工せずに保存条件として必ず送る。書込み前に
+  対象・編集権・操作ID・内容ハッシュを永続化する。
+- 保存応答を失った場合は再送・解除をしない。受領済み revision ID と fileEtag を
+  保存できた場合だけ、同じ操作IDで読取り確認を再試行できる。
+- 現行版の etag、返却された revision の内容、最新内容、再取得メタデータを
+  確認してから編集権を解放する。外部変更や不明な結果は解決が必要。
+- 原本の自動削除、認証情報の取扱い、外部HTTPの公開、実Driveへの更新は
+  この試作に含まれない。両アダプターには同一の認可済みアカウントを用いること。
+
+既存のREST向け読み取り契約および模擬ストレージと並行して利用する
+独立した試作であり、旧SQLiteの整数版を移行・上書きしない。
+
+公式資料（2026-12-14 確認、利用可否・schema は接続時に再確認）:
+- https://developers.google.com/workspace/drive/api/reference/mcp/tools_list/upload_file_revision
+- https://developers.google.com/workspace/drive/api/reference/mcp/tools_list/get_file_metadata
+- https://developers.google.com/workspace/drive/api/reference/mcp/tools_list/download_file_content
+- https://developers.google.com/workspace/drive/api/guides/configure-mcp-server
+
+現在接続されている別形式のDrive connectorの update_file は etag を受け付けない。
+OAuth/利用可能な公式MCPの確認と隔離試験ファイルを用いた実API検証が残っている。
