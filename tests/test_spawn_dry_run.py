@@ -305,3 +305,44 @@ def test_spawn_typo_hints_skip_permission_and_parentage_fields(preview_env, spaw
                            ("gemini", "Did you mean model, resources?")]:
         status, result = spawn_http({**base, "provider": provider, "modle": "", "resourcs": ""})
         assert status == 400 and result["hint"] == hint
+
+
+def test_named_codex_parallel_previews_pin_distinct_homes(monkeypatch, preview_env):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from types import SimpleNamespace
+    directory, _ = preview_env
+    homes = {key: directory / key for key in ('personal', 'lab')}
+    monkeypatch.setattr(server, 'named_codex_providers', lambda: [
+        SimpleNamespace(provider_name='codex:' + key, codex_home=home)
+        for key, home in homes.items()])
+    monkeypatch.setattr(server.codex_models, 'resolve_launcher', lambda:
+                        server.codex_models.LauncherPolicy(binary='/selected/codex', version=(0, 160, 1)))
+    def preview(key):
+        return server.do_spawn({'standalone': True, 'task': 'review', 'dir': str(directory),
+                                'provider': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'high',
+                                'codex_account': key, 'dry_run': True})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(zip(homes, pool.map(preview, homes)))
+    for key, result in results.items():
+        assert result['ok'], result
+        assert result['launcher_env']['CODEX_HOME'] == str(homes[key])
+        assert result['launcher_env']['AGENTSTACK_NAMED_CODEX_ID'] == key
+    assert Path(server.os.environ['CODEX_HOME']) == directory / 'codex'
+    assert not preview('unknown')['ok']
+
+
+def test_named_codex_launch_refuses_missing_history_plugin(monkeypatch, preview_env):
+    from types import SimpleNamespace
+    directory, _ = preview_env
+    home = directory / 'lab'
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(server, 'FRESH_MODE', False)
+    monkeypatch.setattr(server, 'GLOBAL_MODE', False)
+    monkeypatch.setattr(server, 'named_codex_providers', lambda: [
+        SimpleNamespace(provider_name='codex:lab', codex_home=home, _reader=forbidden)])
+    result = server.do_spawn({'standalone': True, 'task': 'review', 'dir': str(directory),
+                              'provider': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'high',
+                              'codex_account': 'lab'})
+    assert not result['ok']
+    assert result['error_code'] == 'named_codex_history_plugin_required'
