@@ -39,9 +39,7 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
             "carry the text)."
         ),
         "fetch_summary": (
-            "Compact inbox digest for an agent: unread/urgent counts plus "
-            "short previews. Cheaper than fetch_inbox when you only need to "
-            "know whether anything demands attention."
+            "Inbox digest: unread/urgent counts and previews; cheaper than fetch_inbox."
         ),
         "fetch_topic": (
             "List recent messages carrying a topic tag within a project. "

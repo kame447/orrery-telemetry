@@ -21,6 +21,8 @@ PANE_REPLAY_TESTS = (
     "tests/test_terminal_exit_guard.py",
 )
 PANE_REPLAY_FIXTURE = re.compile(rb"tests/fixtures/pane-frames/[a-z0-9-]+/(case\.json|frame\.ansi)")
+# The advisory impact planner accepts numbered fragments only.
+PANE_CHANGELOG_FRAGMENT = re.compile(rb"changelog\.d/[0-9]{6}-[a-z0-9][a-z0-9-]*\.md")
 # Scope only reviewed leaf code and its dedicated tests. Shared entry points,
 # fixtures, contracts and dependencies keep the default full suite.
 CHANGED_PATHS = {
