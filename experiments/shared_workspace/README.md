@@ -61,3 +61,29 @@ Mac側保存往復中央値820.299ms（既存SSH接続確立・起動時間を�
 Mac側から cross_machine.py run --host <既存SSH別名> --root <検証先一時ディレクトリ>
 --trials 8 を実行する。新規の試行用DBだけを作成し、既存の試行番号は
 再利用しない。期限切れだけで引き渡さず、試験プロセスは時間制限付き。
+
+## Google Drive 向けの読み取り契約（未接続）
+
+drive_catalog.py は Drive v3 のメタデータを返すクライアントを注入する
+実験用の読み取り専用アダプターである。共有先名とフォルダIDを明示的に
+対応させ、同名の候補を全ページで照合し、末端のショートカットは共有
+ルートの内側にある実ファイルIDへ解決する。曖昧な親、検索の打ち切り、
+循環、共有ルート外、Googleネイティブファイル等は拒否する。
+
+内容確認では version（連番とは仮定しない）、headRevisionId、
+size、sha256Checksum を要求し、最大5MiBの模擬ファイルを対象に
+取得したbytesと一致すること、取得前後のパス・ID・版が同じであることを
+確かめる。欠けた情報や変更中の観測は採用しない。Driveのversionと
+MockStoreの整数版（+1）は別物であり、まだCoordinatorへの書込み
+接続はしていない。
+
+公式資料:
+- https://developers.google.com/workspace/drive/api/reference/rest/v3/files
+- https://developers.google.com/workspace/drive/api/reference/rest/v3/files/update
+- https://developers.google.com/workspace/drive/api/guides/manage-uploads
+
+既存のDriveファイルに対する原子的な期待版付き更新を確認できていない。
+メタデータの事前・事後比較だけでは、管理サービスを経由しない同時更新を
+安全に防止できないため、実Driveへの書込みは実装・実行しない。
+実APIクライアント、認証、書込み方式、Drive上の試験専用ファイルでの
+検証は次段階である。新規26ケースを含め共有編集関連40件が成功した。
