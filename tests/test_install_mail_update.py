@@ -1226,6 +1226,28 @@ def test_auto_refuses_when_the_outage_cannot_be_estimated(measured):
     assert "USE_OLD" in done.stdout
 
 
+@pytest.mark.parametrize("budget", ["09", "0009"])
+def test_a_budget_with_a_leading_zero_is_read_as_decimal(budget):
+    """Use the deterministic real-gate probe rather than a timed service rehearsal."""
+    done = _auto_outage_budget_probe("7.6", budget=budget)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "RESULT=not-switched CODE=outage_over_budget" in done.stdout
+    assert f"over the {budget}s budget" in done.stderr
+    assert "value too great for base" not in done.stderr
+    assert "BACKUP_REACHED" not in done.stdout + done.stderr
+    assert "USE_OLD" in done.stdout
+
+
+@pytest.mark.parametrize("budget", ["8s", "-1", "99999", "1e3"])
+def test_a_budget_that_is_not_a_small_decimal_refuses_before_stopping(budget):
+    done = _auto_outage_budget_probe("0.1", budget=budget)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "RESULT=not-switched CODE=outage_over_budget" in done.stdout
+    assert "is not a number of seconds" in done.stderr
+    assert "BACKUP_REACHED" not in done.stdout + done.stderr
+    assert "USE_OLD" in done.stdout
+
+
 def _package_commits() -> tuple[str, str]:
     """Two commits of this checkout whose Mail packages differ, older first."""
     newer = subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%H", "--", "packages/agentstack_mail"],
