@@ -685,8 +685,13 @@ def terminal_exit_guard(view, plain, *, activity=None, modal_activity=None,
     return None
 
 
-def exit_input_diagnostic(view, plain, modal_activity):
+def exit_input_diagnostic(view, plain, modal_activity, *, state=None):
     """Explain a captured refusal; never use this to authorize terminal input."""
+    # A complete native modal may have no parseable composer. The existing
+    # provider activity classifier already distinguishes current Hermes/DSH
+    # approval and question chrome from transcript output.
+    if state in ('ask', 'question'):
+        return EXIT_APPROVAL_WAITING
     if view is None:
         return None
     # Codex /status can be parsed as a nonempty editor from an earlier prompt.
@@ -698,6 +703,19 @@ def exit_input_diagnostic(view, plain, modal_activity):
             and any(re.fullmatch(r'>_ Session status(?:\s+v[0-9][\w.\-]*)?', row)
                     for row in rows)):
         return EXIT_VIEW_OPEN
+    # A verified current model picker is a selection, not an approval.
+    # Only match the full numbered menu and its closing controls, never
+    # a title or a historical picker followed by a normal input.
+    if rows and rows[-1] == 'Enter to select · Esc to cancel':
+        picker = next((i for i in range(len(rows) - 2, max(-1, len(rows) - 40), -1)
+                       if rows[i] == 'Select a model'), None)
+        if picker is not None:
+            choices = rows[picker + 1:-1]
+            if (len(choices) >= 2
+                    and all(re.fullmatch(r'[>›❯]?\s*[1-9]\d*\.\s+\S.*', row)
+                            for row in choices)
+                    and sum(row.startswith(('>', '›', '❯')) for row in choices) == 1):
+                return EXIT_VIEW_OPEN
     if modal_activity(plain) in ('ask', 'question'):
         return EXIT_APPROVAL_WAITING
     if view.slash_view:
@@ -766,8 +784,8 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
             last_view_editor = view.editor if view is not None else None
             plain = [submission['SGR'].sub('', line) for line in lines]
             diagnostic_rows = [submission['OSC8'].sub('', line) for line in plain]
-            last_diagnostic = exit_input_diagnostic(view, diagnostic_rows, modal_activity)
             state = activity('\n'.join(plain)) if activity else None
+            last_diagnostic = exit_input_diagnostic(view, diagnostic_rows, modal_activity, state=state)
             running = bool(view and view.running) or state == 'work'
             refused = terminal_exit_guard(
                 view, plain, activity=activity, modal_activity=modal_activity,
