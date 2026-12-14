@@ -68,11 +68,33 @@ in a reason. Retries do not extend the deadline; records bind to the current
 session revision. An overdue wait is claimed durably before a single human
 notice. The CLI and dashboard log show reasons.
 
-Legacy project scope and same-OS-user local CLI only. Graphical dashboard
-display, instance/fresh integration, installation and live delivery are outside
-this experiment.
+Same-OS-user local CLI for project scope and instance scope in the legacy runtime.
+Graphical dashboard display, fresh/global runtime integration, installation and live
+delivery are outside this experiment.
 
 CLI registration requires an explicitly enabled declared-wait project.
-Incomplete, stale, future-dated, instance/fresh or ambiguous rosters are
+Incomplete, stale, future-dated, wrong-scope or ambiguous rosters are
 rejected. Closing an exact ticket does not query the dashboard. A single
 roster index is used per observation rather than one scan per declaration.
+
+### Instance-scope declarations
+
+Explicitly opt in using the connected Mail instance ID. The selected instance's
+human-only policy replaces legacy project auto-wakes on that dashboard.
+
+    {"instances":{"12345678-1234-1234-1234-1234567890ab":{"enabled":true,"wait_policy":"declared","poll":10,"stale":30}}}
+
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab begin --agent-id 7 --reason "CI" --ttl 600
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab status
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab close --agent-id 7 --ticket <ticket>
+
+Records bind to the Mail instance ID, Mail agent ID and current session revision,
+never to the agent's name. An observed, running row with a known activity state
+is required. Wrong instances, duplicate IDs, retired agents, external MCP nodes,
+unknown activity and stale sessions cannot notify. Instance records use a
+separate SQLite file. There is still one roster read per existing watcher tick.
+Hyphenated and compact instance IDs are equivalent; specifying both in the
+configuration disables that instance.
+
+Fresh mode remains disabled: its existing roster does not establish the
+current waiting state required by this experiment.

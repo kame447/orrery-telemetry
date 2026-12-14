@@ -11683,7 +11683,10 @@ def _idle_watch_notify(project, evidence):
 
 
 def _declared_wait_notify(project, wait):
-    text = f"{project}: {wait['agent']} exceeded a declared wait deadline"
+    agent = wait["agent"]
+    if "mail_agent_id" in wait:
+        agent = f"{wait.get('name', 'agent')} (#{wait['mail_agent_id']})"
+    text = f"{project}: {agent} exceeded a declared wait deadline"
     logging.warning("idle-watch: %s (reason: %s)", text, wait["reason"])
     if sys.platform == "darwin":
         subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
@@ -11691,15 +11694,17 @@ def _declared_wait_notify(project, wait):
                        capture_output=True, timeout=5, check=False)
 
 
-def _idle_watch_run(config):
-    monitor = declared_waits.Monitor(declared_waits.Registry(RUNTIME_DIR),
-                                     _declared_wait_notify, logging)
+def _idle_watch_run(config, instance=None):
+    monitor = declared_waits.Monitor(
+        declared_waits.Registry(RUNTIME_DIR, instance=instance is not None),
+        _declared_wait_notify, logging)
     watch = idle_watch.IdleWatch(config, _idle_watch_wake, _idle_watch_notify,
                                 declared=monitor.tick)
     poll = min(c["poll"] for c in config.values())
     while not _provider_stop.is_set():
         try:
-            rows, ts = idle_watch.fetch_rows(PORT)
+            rows, ts = (idle_watch.fetch_rows(PORT, require_instance=instance)
+                        if instance else idle_watch.fetch_rows(PORT))
         except (OSError, ValueError, KeyError, TypeError):
             rows, ts = None, 0.0
         try:
@@ -11710,15 +11715,26 @@ def _idle_watch_run(config):
 
 
 def _start_idle_watch():
-    """Opt-in: runs only for projects enabled in RUNTIME_DIR/idle-watch.json."""
+    """Opt-in: use project policies or the selected Mail instance's declared policy."""
     if GLOBAL_MODE or FRESH_MODE or os.name == "nt":
         return
-    config = idle_watch.load_config(os.path.join(RUNTIME_DIR, "idle-watch.json"))
+    path = os.path.join(RUNTIME_DIR, "idle-watch.json")
+    config = idle_watch.load_config(path)
+    instance = None
     if _INSTANCE_SCOPE is not None:
-        # This experiment does not yet have an instance-scoped identity.
+        # Project declarations cannot cross the cutover. Only the current,
+        # explicitly selected Mail instance may use the new identity.
         config = {key: cfg for key, cfg in config.items() if cfg.get("wait_policy") != "declared"}
+        identity = declared_waits.instance_id(getattr(_INSTANCE_SCOPE, "mail_instance_id", None))
+        configured = idle_watch.load_instance_config(path)
+        if identity in configured:
+            # An explicitly selected human-only instance policy replaces
+            # legacy project auto-wakes on this dashboard.
+            instance = identity
+            config = {identity: configured[identity]}
     if config:
-        threading.Thread(target=_idle_watch_run, args=(config,), name="idle-watch", daemon=True).start()
+        threading.Thread(target=_idle_watch_run, args=(config, instance),
+                         name="idle-watch", daemon=True).start()
 
 
 @atexit.register

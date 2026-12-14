@@ -11,40 +11,69 @@ import uuid
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 REVISION = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 TICKET = re.compile(r"[0-9a-f]{32}\Z")
+INSTANCE = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\Z")
+AGENT_ID = re.compile(r"[1-9][0-9]{0,18}\Z")
 
 
-def unique_rows(rows):
+def instance_id(value):
+    return value.replace("-", "") if isinstance(value, str) and INSTANCE.fullmatch(value) else None
+
+
+def agent_key(value):
+    if type(value) is int and 0 < value < 2**63:
+        return str(value)
+    if isinstance(value, str) and AGENT_ID.fullmatch(value) and int(value) < 2**63:
+        return value
+    return None
+
+
+def unique_rows(rows, *, instance=False):
     # One index per roster, not one scan per wait. Duplicates stay ambiguous
     # even if only one of the matching rows is in the requested project.
     index = {}
     for row in rows:
         if not isinstance(row, dict):
             return {}
-        name = row.get("name")
-        if isinstance(name, str):
-            index[name] = row if name not in index else None
+        if instance:
+            value = row.get("mail_agent_id")
+            key = agent_key(value) if type(value) is int else None
+        else:
+            key = row.get("name")
+        if isinstance(key, str):
+            index[key] = row if key not in index else None
     return index
 
 
-def row_revision(row, project):
+def row_revision(row, project, *, instance=False):
     if row is None:
         return None
     revision = row.get("session_action_revision")
-    if (row.get("project_key") == project and row.get("running") is True
-            and row.get("mail_linked") is True and not row.get("retired_but_alive")
+    if instance:
+        observation = row.get("observation")
+        bound = (instance_id(row.get("mail_instance_id")) == project
+                 and isinstance(observation, dict) and observation.get("state") == "observed"
+                 and row.get("node_kind") != "external_mcp"
+                 and row.get("act_state") in ("work", "wait", "ask", "question"))
+    else:
+        bound = row.get("project_key") == project and row.get("mail_linked") is True
+    if (bound and row.get("running") is True and not row.get("retired_but_alive")
+            and not row.get("retired")
             and isinstance(revision, str) and REVISION.fullmatch(revision)):
         return revision
     return None
 
 
-def live_revision(rows, project, agent):
-    return row_revision(unique_rows(rows).get(agent), project)
+def live_revision(rows, project, agent, *, instance=False):
+    return row_revision(unique_rows(rows, instance=instance).get(agent), project,
+                        instance=instance)
 
 
 class Registry:
     """Same-user local storage; declarations are bound to a live session."""
-    def __init__(self, runtime):
-        self.path = Path(runtime) / "declared-waits.sqlite3"
+    def __init__(self, runtime, *, instance=False):
+        self.instance = instance
+        filename = "declared-instance-waits.sqlite3" if instance else "declared-waits.sqlite3"
+        self.path = Path(runtime) / filename
 
     def connect(self, *, create=False):
         directory = self.path.parent.lstat()
@@ -78,7 +107,9 @@ class Registry:
 
     def begin(self, project, agent, revision, reason, ttl, now):
         if (not isinstance(project, str) or not project or len(project) > 4096
-                or not isinstance(agent, str) or not NAME.fullmatch(agent)
+                or not isinstance(agent, str)
+                or (instance_id(project) != project or agent_key(agent) != agent
+                    if self.instance else not NAME.fullmatch(agent))
                 or not isinstance(revision, str) or not REVISION.fullmatch(revision)
                 or not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 240
                 or any(not c.isprintable() for c in reason)
@@ -134,15 +165,21 @@ class Registry:
         if not math.isfinite(now):
             return []
         result = []
-        index = unique_rows(rows)
+        index = unique_rows(rows, instance=self.instance)
         for wait in self.list(project):
             row = index.get(wait["agent"])
-            if row_revision(row, project) != wait["revision"]:
+            if row_revision(row, project, instance=self.instance) != wait["revision"]:
                 continue
             if not math.isfinite(wait["deadline"]):
                 continue
-            result.append({**wait, "state": row.get("act_state"),
-                           "overdue": wait["deadline"] <= now})
+            current = {**wait, "state": row.get("act_state"),
+                       "overdue": wait["deadline"] <= now}
+            if self.instance:
+                current.update(mail_instance_id=project, mail_agent_id=int(wait["agent"]))
+                name = row.get("name")
+                if isinstance(name, str) and NAME.fullmatch(name):
+                    current["name"] = name
+            result.append(current)
         return result
 
 

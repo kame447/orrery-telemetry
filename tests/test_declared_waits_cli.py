@@ -45,9 +45,9 @@ def roster(tmp_path):
     config.write_text(json.dumps({"projects": {PROJECT: {
         "enabled": True, "parent": "Parent", "wait_policy": "declared", "stale": 5}}}))
 
-    def cli(*args):
+    def cli(*args, scope=("--project", PROJECT)):
         return subprocess.run([sys.executable, str(CLI), "--runtime", str(tmp_path),
-                               "--port", str(httpd.server_port), "--project", PROJECT, *args],
+                               "--port", str(httpd.server_port), *scope, *args],
                               text=True, capture_output=True, timeout=10, cwd=ROOT)
 
     try:
@@ -131,3 +131,50 @@ def test_old_revision_disappears_and_old_ticket_cannot_close_new_one(tmp_path, r
     assert old != new
     assert cli("close", "--agent", "Kid", "--ticket", old).returncode == 1
     assert json.loads(cli("status").stdout)[0]["ticket"] == new
+
+
+INSTANCE = "123456781234123412341234567890ab"
+HYPHENATED = "12345678-1234-1234-1234-1234567890ab"
+
+
+def instance_roster(tmp_path, roster):
+    state, cli, requests = roster
+    state.update(scope_mode="instance", mail_instance_id=HYPHENATED,
+                 agents=[dict(name="Twin", mail_instance_id=INSTANCE, mail_agent_id=7,
+                              observation={"state": "observed"}, act_state="wait",
+                              running=True, session_action_revision="rev1")])
+    (tmp_path / "idle-watch.json").write_text(json.dumps({"instances": {
+        INSTANCE: {"enabled": True, "wait_policy": "declared"}}}))
+    def run(*args):
+        return cli(*args, scope=("--instance", HYPHENATED))
+    return state, run, requests
+
+
+def test_instance_cli_registers_and_closes_exact_ticket(tmp_path, roster):
+    state, cli, requests = instance_roster(tmp_path, roster)
+    registered = cli("begin", "--agent-id", "7", "--reason", "CI", "--ttl", "60")
+    assert registered.returncode == 0, registered.stderr
+    ticket = registered.stdout.strip()
+    record = json.loads(cli("status").stdout)[0]
+    assert record["mail_agent_id"] == 7 and record["mail_instance_id"] == INSTANCE
+    assert record["ticket"] == ticket
+    state["agents"][0]["name"] = "Renamed"
+    assert json.loads(cli("status").stdout)[0]["name"] == "Renamed"
+    assert cli("begin", "--agent", "Renamed", "--reason", "CI", "--ttl", "60").returncode == 1
+    before = len(requests)
+    assert cli("close", "--agent-id", "7", "--ticket", ticket).returncode == 0
+    assert len(requests) == before
+    assert json.loads(cli("status").stdout) == []
+    assert not dw.Registry(tmp_path).path.exists()
+
+
+@pytest.mark.parametrize("bad", [
+    {"scope_mode": "project"}, {"mail_instance_id": "a" * 32}, {"runtime_mode": "fresh"},
+    {"observation_truncated": True}, {"ts": 1},
+])
+def test_instance_cli_rejects_wrong_or_unusable_roster(tmp_path, roster, bad):
+    state, cli, _ = instance_roster(tmp_path, roster)
+    state.update(bad)
+    failed = cli("begin", "--agent-id", "7", "--reason", "CI", "--ttl", "60")
+    assert failed.returncode == 1
+    assert not dw.Registry(tmp_path, instance=True).path.exists()

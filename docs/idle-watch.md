@@ -74,11 +74,34 @@ CLI は checkout から使用します。待つ側が理由と期限を登録し
 claim を永続化して失敗や再起動後の自動再送を防ぎます。status と
 dashboard のログで理由を確認できます。
 
-legacy project scope・同一 OS ユーザーのローカル CLI に限定した試作です。
-instance / fresh mode、GUI 表示、installer、本番適用は対象外です。
+legacy project scope と legacy runtime の instance scope に対応した、同一 OS ユーザー向けのローカル CLI の試作です。
+fresh / global mode、GUI 表示、installer、本番適用は対象外です。
 
 追加検証: CLIの実行は登録対象projectの明示opt-inを要求します。
-不完全・古い・未来時刻のroster、instance/freshの応答、重複するagent名は
+不完全・古い・未来時刻のroster、対象scopeと異なる応答、重複するagentの識別情報は
 登録に使いません。登録解除は正確なticketに結び付いたローカル処理で、
 dashboardへの問い合わせは不要です。rosterは一度索引化してから
 登録済み待機を照合します。
+
+### instance scope の宣言
+
+現在接続している Mail instance ID のみを明示的に opt-in します。
+instance 設定を選択した dashboard では project の従来の自動 Mail
+通知を開始せず、宣言済みの期限超過に対する人向け通知だけを扱います。
+
+    {"instances":{"12345678-1234-1234-1234-1234567890ab":{"enabled":true,"wait_policy":"declared","poll":10,"stale":30}}}
+
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab begin --agent-id 7 --reason "CI終了待ち" --ttl 600
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab status
+    bin/agentstack-declared-wait --instance 12345678-1234-1234-1234-1234567890ab close --agent-id 7 --ticket <ticket>
+
+識別には mail_instance_id、mail_agent_id、session_action_revision を使用します。
+名前は表示だけに使用します。roster が一致し、対象行が observed で稼働中かつ
+状態が確認できる場合だけ登録・照合します。別 instance、重複 ID、退役、
+外部 MCP、古い session、状態不明の行は拒否します。
+project 用 SQLite と分離し、既存 watcher の一周期に一度だけ roster を取得します。
+ハイフン付き/なしの instance ID は同一視し、両形式の重複設定は無効です。
+
+fresh mode の既存 roster は、この試作が必要とする現在の待機状態を
+確認できないため、通知を有効にしません。fresh mode 対応には
+信頼できる状態観測が別途必要です。

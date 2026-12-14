@@ -12,6 +12,11 @@ import math
 import logging
 import urllib.request
 
+try:
+    from dashboard.declared_waits import instance_id
+except ModuleNotFoundError:
+    from declared_waits import instance_id
+
 DEFAULTS = dict(samples=3, seconds=60, poll=10, stale=30,
                 resend_after=600, max_resends=3, resend_cap=3600)
 # Inclusive integer range of each setting. Any other value disables the project.
@@ -39,7 +44,7 @@ def load_config(path):
     except (OSError, ValueError) as exc:
         _log.warning("idle-watch: %s unreadable, disabled: %s", path, exc)
         return {}
-    raw = data.get("projects") if isinstance(data, dict) else None
+    raw = data.get("projects", {} if "instances" in data else None) if isinstance(data, dict) else None
     if not isinstance(raw, dict):
         _log.warning("idle-watch: %s has no \"projects\" object, disabled", path)
         return {}
@@ -63,7 +68,39 @@ def load_config(path):
     return out
 
 
-def fetch_rows(port, timeout=20, *, require_project=False):
+def load_instance_config(path):
+    """Opt-in human-only watches keyed by the canonical Mail instance ID."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        _log.warning("declared-waits: cannot read instance config")
+        return {}
+    raw = data.get("instances", {}) if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out, seen = {}, set()
+    for key, value in raw.items():
+        canonical = instance_id(key)
+        if canonical is None:
+            continue
+        if canonical in seen:
+            # Two textual forms of the same ID must not select a policy.
+            out.pop(canonical, None)
+            continue
+        seen.add(canonical)
+        if (not isinstance(value, dict) or value.get("enabled") is not True
+                or value.get("wait_policy") != "declared"):
+            continue
+        settings = {k: value.get(k, DEFAULTS[k]) for k in ("poll", "stale")}
+        if all(_valid_setting(k, v) for k, v in settings.items()):
+            out[canonical] = {**settings, "wait_policy": "declared"}
+    return out
+
+
+def fetch_rows(port, timeout=20, *, require_project=False, require_instance=None):
     url = f"http://127.0.0.1:{port}/api/agents?scope=live"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
@@ -71,7 +108,7 @@ def fetch_rows(port, timeout=20, *, require_project=False):
     except http.client.HTTPException as exc:
         raise ValueError("incomplete roster response") from exc
     if (not isinstance(payload, dict) or payload.get("degraded") or payload.get("truncated")
-            or payload.get("error") or payload.get("ok") is False
+            or payload.get("observation_truncated") or payload.get("error") or payload.get("ok") is False
             or not isinstance(payload.get("agents"), list)
             or any(not isinstance(row, dict) for row in payload["agents"])):
         raise ValueError("unavailable or incomplete roster")
@@ -79,6 +116,12 @@ def fetch_rows(port, timeout=20, *, require_project=False):
                             or payload.get("runtime_mode") == "fresh"
                             or payload.get("mail_instance_id")):
         raise ValueError("declared wait experiment requires legacy project scope")
+    if require_instance is not None and (
+            instance_id(require_instance) is None
+            or payload.get("scope_mode") != "instance"
+            or payload.get("runtime_mode") == "fresh"
+            or instance_id(payload.get("mail_instance_id")) != instance_id(require_instance)):
+        raise ValueError("declared wait instance mismatch or unsupported scope")
     timestamp = float(payload["ts"])
     if not math.isfinite(timestamp):
         raise ValueError("invalid roster timestamp")
