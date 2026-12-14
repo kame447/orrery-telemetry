@@ -136,3 +136,23 @@ File.etag）に従い、書き込み可能であることが明示されない�
 妨げないことの3ケースは変更前に再現（3 failed）、変更後に成功した。
 同一操作IDの並行保存でもアップロードは1回のみ。追加9件、関連合計64件成功。
 実Drive、実OAuth、実ネットワーク遅延は未検証。
+
+### 公式MCP単一クライアントでのパス解決と保存
+
+drive_mcp_catalog.py は最新の search_files / get_file_metadata の
+title、parentId、shortcutDetails.targetFileId を利用し、同じ認可済み
+クライアントから条件付き保存を行う。明示rootに対して完全なタイトルと
+直接の親を照合し、すべてのページを読み、同一IDの同一結果だけを重複除外し、
+異なるIDの同名候補、移動・改名、曖昧なショートカット、共有root外の対象を拒否する。
+
+公式MCPの検索結果にはREST files.listの incompleteSearch に相当する
+完全性の保証フィールドがない。そのため今回は編集可能なresource URIと
+fileIdの対応を利用者が明示している場合に限る。検索結果が不完全でも
+別の同名ファイルに誤って書き込まないための制約であり、検索が原子的・完全に
+なるわけではない。パスと親の再照合も行う。実際のファイル版競合はetagで防ぐ。
+
+通常の利用は open_editor(database, call, roots, pins)。callは正規の認可を
+得た一つの公式MCPクライアントとする。OAuthやリモート呼出しの実装・
+認可された試験ファイルの実API接続はこの変更に含まない。
+最新公式資料: https://developers.google.com/workspace/drive/api/reference/mcp/tools_list/search_files
+新規21ケース、共有編集全体85件成功（模擬API）。
