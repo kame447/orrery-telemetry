@@ -53,3 +53,21 @@ No identity is created.
 ## Dry run
 
 From a source checkout (the installer does not copy this tool): `bin/agentstack-idle-watch --project KEY --parent NAME [--samples N --seconds T --poll S --iterations K]` samples the live `/api/agents`, logs the class and per-agent states, and prints what it would send. It never sends or resumes. Out-of-range values are rejected.
+
+## Experiment: generic declared waits (#1080)
+
+Opt in with "wait_policy": "declared" on an enabled project. This replaces
+automatic Mail and approval notices for that project with overdue declared-wait
+notices. The existing tick observes the local roster and SQLite registry only;
+there is no external polling, additional timer or agent input.
+
+From a checkout, use bin/agentstack-declared-wait with --project and begin
+(--agent, --reason, --ttl), status, or close (--agent, --ticket). The waiting
+agent checks its task itself and closes the exact ticket. Never include secrets
+in a reason. Retries do not extend the deadline; records bind to the current
+session revision. An overdue wait is claimed durably before a single human
+notice. The CLI and dashboard log show reasons.
+
+Legacy project scope and same-OS-user local CLI only. Graphical dashboard
+display, instance/fresh integration, installation and live delivery are outside
+this experiment.

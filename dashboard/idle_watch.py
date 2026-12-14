@@ -47,12 +47,17 @@ def load_config(path):
             continue
         settings = {k: value.get(k, d) for k, d in DEFAULTS.items()}
         bad = [k for k, v in settings.items() if not _valid_setting(k, v)]
+        policy = value.get("wait_policy", "legacy")
+        if policy not in ("legacy", "declared"):
+            bad.append("wait_policy")
         parent = value.get("parent")
         if bad or not (isinstance(parent, str) and parent):
             _log.warning("idle-watch: project %s disabled, invalid %s", key,
                          ", ".join(bad) or "parent")
             continue
         out[key] = {**settings, "parent": parent}
+        if policy == "declared":
+            out[key]["wait_policy"] = policy
     return out
 
 
@@ -116,9 +121,10 @@ class IdleWatch:
     reset only by an observed `work`, never by unknown or blocked samples.
     """
 
-    def __init__(self, config, wake, notify, *, log=None):
+    def __init__(self, config, wake, notify, *, log=None, declared=None):
         self.config, self.wake, self.notify = config, wake, notify
         self.log = log or _log
+        self.declared = declared
         self._st = {}
         self._since = {}  # (project, agent) -> (state, first_seen)
         self._work_at = {}  # (project, agent) -> last time seen working
@@ -128,6 +134,12 @@ class IdleWatch:
             self._tick_project(project, cfg, rows, ts, now)
 
     def _tick_project(self, project, cfg, rows, ts, now):
+        if cfg.get("wait_policy") == "declared":
+            # This experimental mode is human-only, even when no declaration
+            # exists. Never convert uncertainty into automatic agent input.
+            if self.declared is not None and rows is not None and fresh(ts, now, cfg["stale"]):
+                self.declared(project, cfg, rows, now)
+            return
         st = self._st.setdefault(project, dict(cls=None, n=0, since=0.0,
                                                fired=0, next=0.0, asked=False))
         if rows is None or not fresh(ts, now, cfg["stale"]):

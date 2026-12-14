@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Local, checkout-only experiment. Register, inspect or close a wait."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dashboard import declared_waits, idle_watch
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", type=Path, default=Path(
+        os.environ.get("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")).expanduser())
+    parser.add_argument("--port", type=int, default=int(os.environ.get("AGENTSTACK_PORT", "8770")))
+    parser.add_argument("--project", required=True)
+    sub = parser.add_subparsers(dest="command", required=True)
+    begin = sub.add_parser("begin")
+    begin.add_argument("--agent", required=True)
+    begin.add_argument("--reason", required=True)
+    begin.add_argument("--ttl", required=True, type=int)
+    close = sub.add_parser("close")
+    close.add_argument("--agent", required=True)
+    close.add_argument("--ticket", required=True)
+    sub.add_parser("status")
+    args = parser.parse_args()
+    registry = declared_waits.Registry(args.runtime)
+    try:
+        if args.command == "close":
+            if not registry.close(args.project, args.agent, args.ticket):
+                raise ValueError("no matching wait ticket")
+            print("closed")
+            return
+        rows, ts = idle_watch.fetch_rows(args.port)
+        now = time.time()
+        if not idle_watch.fresh(ts, now, 30):
+            raise ValueError("roster is stale or in the future")
+        if args.command == "status":
+            print(json.dumps(registry.current(args.project, rows, now), ensure_ascii=False, indent=2))
+            return
+        revision = declared_waits.live_revision(rows, args.project, args.agent)
+        if revision is None:
+            raise ValueError("no unique live session revision")
+        print(registry.begin(args.project, args.agent, revision, args.reason, args.ttl, now))
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+        parser.exit(1, f"declared-wait: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

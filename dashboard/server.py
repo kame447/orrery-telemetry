@@ -91,14 +91,14 @@ if __name__ == '__main__':
 # in the tests.  Support both import roots without coupling callers to cwd.
 try:
     from dashboard import decode_rate
-    from dashboard import idle_watch
+    from dashboard import idle_watch, declared_waits
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
     from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
     from dashboard import context_observation, context_rotation_evidence
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
-    import idle_watch
+    import idle_watch, declared_waits
     import chrome_readiness
     import codex_models
     import mail_signals
@@ -11682,8 +11682,20 @@ def _idle_watch_notify(project, evidence):
                        capture_output=True, timeout=5, check=False)
 
 
+def _declared_wait_notify(project, wait):
+    text = f"{project}: {wait['agent']} exceeded a declared wait deadline"
+    logging.warning("idle-watch: %s (reason: %s)", text, wait["reason"])
+    if sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
+                        "with title \"ORRERY declared wait\"\nend run", text],
+                       capture_output=True, timeout=5, check=False)
+
+
 def _idle_watch_run(config):
-    watch = idle_watch.IdleWatch(config, _idle_watch_wake, _idle_watch_notify)
+    monitor = declared_waits.Monitor(declared_waits.Registry(RUNTIME_DIR),
+                                     _declared_wait_notify, logging)
+    watch = idle_watch.IdleWatch(config, _idle_watch_wake, _idle_watch_notify,
+                                declared=monitor.tick)
     poll = min(c["poll"] for c in config.values())
     while not _provider_stop.is_set():
         try:

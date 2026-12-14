@@ -53,3 +53,26 @@ identity は作りません。
 ## dry-run
 
 ソースの checkout から実行します（installer はこのツールをコピーしません）: `bin/agentstack-idle-watch --project KEY --parent NAME [--samples N --seconds T --poll S --iterations K]` は、稼働中の `/api/agents` を取得し、区分と各エージェントの状態をログに出し、送るはずの内容を表示します。送信も resume もしません。範囲外の値は拒否します。
+
+## 実験: 宣言による汎用待機（#1080）
+
+project の設定へ "wait_policy": "declared" を明示した場合だけ、
+従来の Mail 自動通知と承認待ち通知に代えて、登録された待機の期限切れを
+人に通知します。既存監視周期で roster とローカル SQLite を読むだけで、
+CI 専用問い合わせ・外部 HTTP・追加 timer・agent への入力はありません。
+
+CLI は checkout から使用します。待つ側が理由と期限を登録し、作業完了を
+自身で確認して返された ticket を閉じます。理由に秘密を含めないでください。
+
+    bin/agentstack-declared-wait --project /fixture begin --agent Kid --reason "CI終了待ち" --ttl 600
+    bin/agentstack-declared-wait --project /fixture status
+    bin/agentstack-declared-wait --project /fixture close --agent Kid --ticket <ticket>
+
+現在の project・agent・session_action_revision に結び付け、再試行では期限を
+伸ばしません。session 再起動後は古い宣言を通知しません。現在の wait 状態と
+期限切れを観測した場合のみ ticket ごとに一度人向け通知を試み、通知前の
+claim を永続化して失敗や再起動後の自動再送を防ぎます。status と
+dashboard のログで理由を確認できます。
+
+legacy project scope・同一 OS ユーザーのローカル CLI に限定した試作です。
+instance / fresh mode、GUI 表示、installer、本番適用は対象外です。
