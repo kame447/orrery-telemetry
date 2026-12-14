@@ -737,6 +737,25 @@ def test_historical_hook_policy_only_normalizes_launch_identifiers(tmp_path):
     asyncio.run(run())
 
 
+def _assert_containment_witness(folder, native):
+    """An explicit containment refusal must have a launch-bound witness."""
+    witness = _read_private(folder / 'antigravity/native-containment-lost.json')
+    assert set(witness) == {'native', 'escaped'}
+    assert witness['native'] == native
+    escaped = witness['escaped']
+    assert isinstance(escaped, list) and escaped
+    seen = set()
+    for row in escaped:
+        assert set(row) == {'pid', 'process_start', 'pgid'}
+        assert type(row['pid']) is int and row['pid'] > 0
+        assert row['pid'] != native['pid'] and row['pid'] not in seen
+        assert isinstance(row['process_start'], str) and row['process_start']
+        assert type(row['pgid']) is int and row['pgid'] >= 0
+        assert row['pgid'] != native['pgid']
+        seen.add(row['pid'])
+    return witness
+
+
 @pytest.mark.parametrize("crash_target", ["runner", "supervisor", "guardian"])
 def test_sigkill_stops_active_native_group_without_releasing_lease(tmp_path, monkeypatch, crash_target):
     from agentstack_mail.fresh_antigravity_end import verify_native_ended
@@ -787,10 +806,19 @@ def test_sigkill_stops_active_native_group_without_releasing_lease(tmp_path, mon
                     await asyncio.wait_for(process.wait(), timeout=15)
                     # This fixture ignores SIGTERM, requiring escalation that
                     # kills the guard too. No owner may certify its cleanup.
-                    with pytest.raises(B1Error, match='FRESH_ANTIGRAVITY_CLEANUP_UNCONFIRMED'):
+                    # A crash-time observation can also persist containment
+                    # loss (which takes precedence over missing owner proof).
+                    # Admit neither outcome as a successful native end.
+                    with pytest.raises(B1Error) as refused:
                         verify_native_ended(client, ROOT, folder, runner_pid=runner)
+                    if refused.value.code == 'FRESH_ANTIGRAVITY_CONTAINMENT_LOST':
+                        witness = _assert_containment_witness(folder, native)
+                        print('CRASH CONTAINMENT WITNESS', witness['escaped'], flush=True)
+                    else:
+                        assert refused.value.code == 'FRESH_ANTIGRAVITY_CLEANUP_UNCONFIRMED'
                     assert not (folder / 'ended.json').exists()
                     assert not (folder / 'antigravity/native-ended.json').exists()
+                    assert not (folder / 'antigravity/release-ready.json').exists()
                     with pytest.raises(B1Error, match='RESERVATION_CONFLICT'):
                         await parent.call('reserve_files', {'paths': [str(work / 'owned.txt')]})
                 finally:
@@ -935,7 +963,12 @@ def test_escape_probe_retains_lease_until_detached_child_is_gone(tmp_path, monke
                     assert not (alive and released), proof
                     assert not released and not proof['ended'] and not proof['native_ended']
                     assert not proof['release_ready']
-                    assert (folder / 'antigravity/native-containment-lost.json').is_file()
+                    witness = _assert_containment_witness(folder, native)
+                    assert any(row['pid'] == pid and row['process_start'] == original[2]
+                               for row in witness['escaped'])
+                    from agentstack_mail.fresh_antigravity_end import verify_native_ended
+                    with pytest.raises(B1Error, match='^FRESH_ANTIGRAVITY_CONTAINMENT_LOST$'):
+                        verify_native_ended(client, ROOT, folder, runner_pid=native['runner_pid'])
                 finally:
                     if rows().get(pid,(None,None,None,None))[1:] == original[1:]:
                         try: os.kill(pid, signal.SIGKILL)
