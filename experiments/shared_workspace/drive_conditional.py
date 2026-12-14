@@ -49,7 +49,9 @@ class ConditionalDrive:
             "fileId": file_id, "excludeContentSnippets": True})
         if (not isinstance(row, dict) or row.get("id") != file_id
                 or row.get("mimeType") != mime or not is_blob({"mimeType": mime})
-                or row.get("trashed") is not False or row.get("readOnly") is True
+                or row.get("trashed") is not False or row.get("readOnly") is not False
+                or not isinstance(row.get("capabilities"), dict)
+                or row["capabilities"].get("canEdit") is not True
                 or not opaque(row.get("etag"))
                 or not isinstance(row.get("fileSize"), str)
                 or not re.fullmatch(r"0|[1-9][0-9]{0,19}", row["fileSize"])
@@ -124,12 +126,20 @@ class Editor:
                 mime TEXT NOT NULL, checksum TEXT NOT NULL, revision TEXT NOT NULL,
                 saved_etag TEXT NOT NULL
             )""")
+            db.execute("CREATE INDEX IF NOT EXISTS drive_completed_by_file ON drive_completed(file_id)")
 
     def _resolve(self, resource):
         row = self.catalog.resolve(resource_name(resource))
         if not valid_id(row["id"]) or not is_blob(row):
             raise Unverified("expected a regular file within the share")
         return row["id"], row["mimeType"]
+
+    @staticmethod
+    def _handoff(db, file_id):
+        # Completed receipts are append-only. Detect any intervening local
+        # handoff while we read outside SQLite's write transaction.
+        return db.execute("SELECT COALESCE(MAX(rowid),0) FROM drive_completed WHERE file_id=?",
+                          (file_id,)).fetchone()[0]
 
     def acquire(self, resource, client):
         if not isinstance(client, str) or not client or len(client) > 128:
@@ -138,9 +148,16 @@ class Editor:
         with transaction(self.path) as db:
             if db.execute("SELECT 1 FROM drive_leases WHERE file_id=?", (file_id,)).fetchone():
                 raise Busy("file has an editor")
-            blob, data = self.drive.read(file_id, mime)
-            if self._resolve(resource) != (file_id, mime):
-                raise Unverified("path changed before acquisition")
+            generation = self._handoff(db, file_id)
+        # Remote latency must not hold the global SQLite write lock.
+        blob, data = self.drive.read(file_id, mime)
+        if self._resolve(resource) != (file_id, mime):
+            raise Unverified("path changed before acquisition")
+        with transaction(self.path) as db:
+            if db.execute("SELECT 1 FROM drive_leases WHERE file_id=?", (file_id,)).fetchone():
+                raise Busy("file has an editor")
+            if self._handoff(db, file_id) != generation:
+                raise Busy("file changed hands while reading; retry acquisition")
             ticket = uuid.uuid4().hex
             db.execute("INSERT INTO drive_leases VALUES (?,?,?,?,?,?,NULL,NULL,NULL,NULL)",
                        (file_id, resource, client, ticket, blob.etag, mime))
@@ -156,6 +173,28 @@ class Editor:
     def _identity(lease):
         return (lease.file_id, lease.resource, lease.client, lease.ticket, lease.etag, lease.mime)
 
+    @staticmethod
+    def _save_state(db, lease, operation, checksum, identity):
+        done = db.execute("SELECT * FROM drive_completed WHERE operation=?", (operation,)).fetchone()
+        if done:
+            if tuple(done[k] for k in ("file_id","resource","client","ticket","base_etag","mime","checksum")) != (*identity,checksum):
+                raise Conflict("operation reused with different input")
+            return "complete", done["revision"]
+        row = db.execute("SELECT * FROM drive_leases WHERE file_id=?", (lease.file_id,)).fetchone()
+        if not row or tuple(row[k] for k in ("file_id","resource","client","ticket","etag","mime")) != identity:
+            raise Conflict("not the current editor")
+        if row["operation"] is not None:
+            if (row["operation"],row["checksum"]) != (operation,checksum):
+                raise Conflict("another save requires resolution")
+            if row["revision"] is None or row["saved_etag"] is None:
+                # Sending may already have succeeded. Never guess a receipt,
+                # release the lock, or replay even a matching upload.
+                raise Uncertain("upload outcome unknown; operator reconciliation required")
+            return "confirm", (row["revision"],row["saved_etag"])
+        if db.execute("SELECT 1 FROM drive_leases WHERE operation=?", (operation,)).fetchone():
+            raise Conflict("operation already reserved")
+        return "precheck", None
+
     def save_and_release(self, lease, operation, data):
         if not isinstance(operation, str) or not re.fullmatch(r"[0-9a-f]{32}", operation):
             raise ValueError("stable operation UUID required")
@@ -164,34 +203,24 @@ class Editor:
             raise ValueError("file exceeds experiment size bound")
         identity = self._identity(lease)
         with transaction(self.path) as db:
-            done = db.execute("SELECT * FROM drive_completed WHERE operation=?", (operation,)).fetchone()
-            if done:
-                if tuple(done[k] for k in ("file_id","resource","client","ticket","base_etag","mime","checksum")) != (*identity,checksum):
-                    raise Conflict("operation reused with different input")
-                return done["revision"]
-            row = db.execute("SELECT * FROM drive_leases WHERE file_id=?", (lease.file_id,)).fetchone()
-            if not row or tuple(row[k] for k in ("file_id","resource","client","ticket","etag","mime")) != identity:
-                raise Conflict("not the current editor")
-            if row["operation"] is not None:
-                if (row["operation"],row["checksum"]) != (operation,checksum):
-                    raise Conflict("another save requires resolution")
-                if row["revision"] is None or row["saved_etag"] is None:
-                    # Sending may already have succeeded. Never guess a receipt,
-                    # release the lock, or replay even a matching upload.
-                    raise Uncertain("upload outcome unknown; operator reconciliation required")
-                receipt = row["revision"],row["saved_etag"]
-            else:
-                if db.execute("SELECT 1 FROM drive_leases WHERE operation=?", (operation,)).fetchone():
-                    raise Conflict("operation already reserved")
-                # All local and remote preconditions before reserving the
-                # potentially ambiguous write. A conflict is still abandonable.
-                if self._resolve(lease.resource) != (lease.file_id,lease.mime):
-                    raise Conflict("resource mapping changed")
-                if self.drive.metadata(lease.file_id,lease.mime).etag != lease.etag:
-                    raise Conflict("canonical version changed")
-                db.execute("UPDATE drive_leases SET operation=?,checksum=? WHERE ticket=?",
-                           (operation,checksum,lease.ticket))
-                receipt = None
+            phase, receipt = self._save_state(db,lease,operation,checksum,identity)
+        if phase == "complete":
+            return receipt
+        if phase == "precheck":
+            # Perform only remote reads outside the database write lock.
+            # Before dispatch, recheck the exact lease and operation and make
+            # the write intent durable. The provider etag handles later races.
+            if self._resolve(lease.resource) != (lease.file_id,lease.mime):
+                raise Conflict("resource mapping changed")
+            if self.drive.metadata(lease.file_id,lease.mime).etag != lease.etag:
+                raise Conflict("canonical version changed")
+            with transaction(self.path) as db:
+                phase, receipt = self._save_state(db,lease,operation,checksum,identity)
+                if phase == "complete":
+                    return receipt
+                if phase == "precheck":
+                    db.execute("UPDATE drive_leases SET operation=?,checksum=? WHERE ticket=?",
+                               (operation,checksum,lease.ticket))
         if receipt is None:
             # The exact write intent is durable before dispatch. Exceptions
             # leave the lease occupied; no unconditional fallback.
