@@ -44,7 +44,8 @@ def test_phone_activity_and_tablet_split_use_the_same_views(phone):
         for index, stamp in enumerate((first_minute + 2, first_minute + 1, first_minute - 1), 1)
     ]
     js("document.dispatchEvent(new Event('visibilitychange'))")
-    wait("document.querySelectorAll('.activity-mail').length === 3")
+    wait("OrreryMobileGraph.agents().length > 0")
+    assert js("document.querySelectorAll('.activity-mail').length === 0")
     assert js("""(() => {
         const graph = document.querySelector('#net').getBoundingClientRect();
         const sidebar = document.querySelector('.mobile-sidebar').getBoundingClientRect();
@@ -54,6 +55,7 @@ def test_phone_activity_and_tablet_split_use_the_same_views(phone):
     })()""")
 
     js("document.querySelector('button[data-view=activity]').click()")
+    wait("document.querySelectorAll('.activity-mail').length === 3")
     assert js("!document.querySelector('#activity').hidden && document.querySelector('#graph-panel').hidden")
     assert js("document.activeElement.dataset.view") == 'graph'
     js("window.timeVisibility = () => Array.from(document.querySelectorAll('.activity-mail time'), "

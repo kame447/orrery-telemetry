@@ -34,24 +34,51 @@ function markRef(element,value){
  }
 }
 let network=null;
+// Index each immutable poll result once. Keep duplicate local identities and
+// first-match semantics; a display name is not an authorization identity.
+let rosterIndex=null;
+function rosterLookup(){
+ const local=snapshot?.agents,merged=network?.agents,peer=network?.peerSnap;
+ if(rosterIndex&&rosterIndex.local===local&&rosterIndex.merged===merged&&rosterIndex.peer===peer)return rosterIndex;
+ const localByName=new Map(),ordinary=new Map(),remoteByName=new Map(),rawRemote=new Map(),machineById=new Map(),machineByName=new Map(),machineBySuffix=new Map(),machineByEventSuffix=new Map();
+ let ownMachine=null;
+ const first=(map,key,value)=>{if(!map.has(key))map.set(key,value);};
+ for(const a of local||[]){
+  first(localByName,a.name,a);
+  if(a.node_kind==='external_mcp'||a.isRemote===true||String(a.name||'').includes('@'))continue;
+  if(!ordinary.has(a.name))ordinary.set(a.name,[]);
+  ordinary.get(a.name).push(a);
+ }
+ for(const a of merged||[])if(a?.isRemote===true)first(remoteByName,a.name,a);
+ for(const a of (Array.isArray(peer?.agents)?peer.agents:[]))if(a&&a.isLocal===false&&a.shareable!==false){
+  first(rawRemote,String(a.qualified_name||'').toLowerCase(),a);
+  first(rawRemote,(String(a.name||'')+'@'+String(a.machine_slug||a.peer_id||'')).toLowerCase(),a);
+ }
+ for(const [order,m] of (Array.isArray(peer?.machines)?peer.machines:[]).entries())if(m){
+  if(m.isLocal===true){ownMachine??=m;continue;}
+  for(const alias of [m.slug,m.name,m.peer_id])first(machineByEventSuffix,String(alias||'').toLowerCase(),m);
+  if(m.isLocal)continue;
+  const entry={m,order};
+  first(machineById,m.id,entry);
+  first(machineByName,String(m.slug||m.name||'').toLowerCase(),entry);
+  if(m.shareable!==false){
+   first(machineBySuffix,String(m.slug||'').toLowerCase(),m);
+   first(machineBySuffix,String(m.name||'').toLowerCase(),m);
+  }
+ }
+ return rosterIndex={local,merged,peer,localByName,ordinary,remoteByName,rawRemote,machineById,machineByName,machineBySuffix,machineByEventSuffix,ownMachine};
+}
 function findRemotePeerAgent(name){
  if(!name)return null;
- const fromNet=(network?.agents||[]).find(a=>a&&a.isRemote===true&&a.name===name)||null;
- const snap=network?.peerSnap;
- const machines=Array.isArray(snap?.machines)?snap.machines:[];
- const agents=Array.isArray(snap?.agents)?snap.agents:[];
- const lower=String(name).toLowerCase();
- const snapAgent=agents.find(a=>a&&a.isLocal===false&&a.shareable!==false&&
-  (String(a.qualified_name||'').toLowerCase()===lower||
-   `${String(a.name||'')}@${String(a.machine_slug||a.peer_id||'')}`.toLowerCase()===lower))||null;
+ const index=rosterLookup(),fromNet=index.remoteByName.get(name)||null;
+ const lower=String(name).toLowerCase(),snapAgent=index.rawRemote.get(lower)||null;
  const at=String(name).lastIndexOf('@');
- const suffixMachine=at>0?machines.find(m=>m&&!m.isLocal&&m.shareable!==false&&
-  (String(m.slug||'').toLowerCase()===String(name).slice(at+1).toLowerCase()||
-   String(m.name||'').toLowerCase()===String(name).slice(at+1).toLowerCase()))||null:null;
- const target=fromNet||snapAgent||(suffixMachine?((snapshot?.agents||[]).find(a=>a&&a.name===name)||{name:String(name).slice(0,at),qualified_name:String(name),running:false,act_state:'unknown',directory_stale:true}):null);
+ const suffixMachine=at>0?index.machineBySuffix.get(String(name).slice(at+1).toLowerCase())||null:null;
+ const target=fromNet||snapAgent||(suffixMachine?(index.localByName.get(name)||{name:String(name).slice(0,at),qualified_name:String(name),running:false,act_state:'unknown',directory_stale:true}):null);
  if(!target)return null;
- const machine=machines.find(m=>m&&!m.isLocal&&(m.id===(target.machineId||target.machine_id)||
-  String(m.slug||m.name||'').toLowerCase()===String(target.machine_slug||target.peer_id||'').toLowerCase()))||suffixMachine||null;
+ const byId=index.machineById.get(target.machineId||target.machine_id);
+ const byName=index.machineByName.get(String(target.machine_slug||target.peer_id||'').toLowerCase());
+ const machine=(byId&&byName?(byId.order<byName.order?byId:byName):byId||byName)?.m||suffixMachine||null;
  const baseName=snapAgent?.name||target.baseName||target.displayName||(at>0?String(name).slice(0,at):String(name));
  const machineSlug=machine?.slug||target.machineSlug||target.machine_slug||target.peer_id||(at>0?String(name).slice(at+1):'');
  if(!baseName||!machineSlug)return null;
@@ -87,8 +114,7 @@ function findAgentEntry(name){
  return null;
 }
 function ordinaryLocalRows(name){
- return (snapshot?.agents||[]).filter(a=>a.name===name&&a.node_kind!=='external_mcp'&&
-  a.isRemote!==true&&!String(a.name||'').includes('@'));
+ return rosterLookup().ordinary.get(name)||[];
 }
 function localPortraitURL(n){
  const at=String(n||'').lastIndexOf('@');
@@ -147,7 +173,7 @@ window.OrreryMobileWindow={duration};
 window.OrreryMobileAgents={refresh:()=>{clearTimeout(timer);return poll();}};
 network=new window.OrreryMobileNetwork(null,(a,b)=>openPair(a,b),openGraphAgent,()=>{
  if(snapshot)renderGraphCounts(snapshot,lastRosterObserved,lastRosterFresh);
- if(readingView==='activity'||tabletLayout)remoteMailLoad('latest');
+ if(readingView==='activity'||tabletLayout){renderActivity();remoteMailLoad('latest');}
  window.OrreryMobileTerminal?.refreshAgent?.();
  window.OrreryMobileConversation?.refreshProfiles?.();
  window.OrreryMobileConversation?.refreshActivity?.();
@@ -192,7 +218,7 @@ const time=ts=>typeof ts==='number'?timeFormat.format(new Date(ts*1000)):'Unknow
 function face(a,initialLength=2){
  const label=a.displayName||a.baseName||a.name;
  const targetName=a.qualified_name||a.name;
- const wrap=node('span','face'),img=node('img');img.src=window.AGENTSTACK_DEMO.portraitURL(targetName);img.alt='';
+ const wrap=node('span','face'),img=node('img');img.loading='lazy';img.decoding='async';img.src=window.AGENTSTACK_DEMO.portraitURL(targetName);img.alt='';
  attachPortraitFallback(img,targetName,()=>{img.remove();wrap.prepend(node('span','initials',label.slice(0,initialLength)));});wrap.appendChild(img);
  const badge=providerMark(a);if(badge)wrap.appendChild(badge);
  return wrap;
@@ -328,7 +354,7 @@ window.OrreryMobileProfile={forName:readerProfile,paintPermissions,paintRuntime,
  target:name=>findAgentEntry(name),
  localMachine:()=>localPeerMachine(),
  refreshPermissions:poll,face(name,model){const e=face(readerProfile(name,model)||findAgentEntry(name)?.agent||{name},1);e.setAttribute('aria-hidden','true');return e;}};
-function person(name){const a=findAgentEntry(name)?.agent||snapshot.agents.find(x=>x.name===name)||{name,provider:'',model:'',locality:null};const e=node('div','person');e.append(face(a),node('span','name',name));return e;}
+function person(name){const a=findAgentEntry(name)?.agent||rosterLookup().localByName.get(name)||{name,provider:'',model:'',locality:null};const e=node('div','person');e.append(face(a),node('span','name',name));return e;}
 function syncView(){
  const graphPanel=$('#graph-panel'),wasHidden=graphPanel.hidden;
  const split=tabletView.matches,showGraph=split||readingView==='graph';
@@ -352,13 +378,15 @@ function syncView(){
   closeGraphMenus();
   network.pause();
  }else if(wasHidden){
+  if(network.snapshot)network.update(network.snapshot);
   network.applyView();network.hot=Math.max(network.hot,120);network.run();
  }
+ if(split&&snapshot){renderActivity();remoteMailLoad('latest');}
 }
 function showView(view){
  clearDetail();clearPair();
  readingView=view;syncView();
- if(view==='activity')remoteMailLoad('latest');
+ if(view==='activity'){renderActivity();remoteMailLoad('latest');}
 }
 function setGraphSearch(open){
  const search=$('#graph-search'),toggle=$('#graph-search-toggle');
@@ -375,7 +403,7 @@ function remoteMailMachines(){
 }
 function remoteMailKey(m){return String(m.slug||m.peer_id||m.name||'');}
 function shortAgentName(name){return String(name).split('@')[0];}
-function localPeerMachine(){return (network?.peerSnap?.machines||[]).find(m=>m&&m.isLocal===true)||null;}
+function localPeerMachine(){return rosterLookup().ownMachine;}
 function eventMachine(name,fallback){
  const named=machineForAgentName(name);
  if(named)return named;
@@ -391,8 +419,7 @@ function machineForAgentName(name){
  const raw=String(name),at=raw.lastIndexOf('@');
  if(at<=0)return null;
  const label=raw.slice(at+1).toLowerCase();
- return (network?.peerSnap?.machines||[]).find(m=>m&&m.isLocal!==true&&
-  [m.slug,m.name,m.peer_id].some(x=>String(x||'').toLowerCase()===label))||null;
+ return rosterLookup().machineByEventSuffix.get(label)||null;
 }
 function remoteMailConnected(machine){
  const state=machine?.connection?.state||machine?.state;
@@ -476,7 +503,7 @@ function activityRow(e,merged,repeat,messages){
   const displayName=e._agentName||shortAgentName(e.name);
   const targetName=e._targetName||e.name;
   markRef(row,targetName===e.name?e:{...e,name:targetName});
-  const status=messages[e.to]||'Status changed',who=findAgentEntry(targetName)?.agent||snapshot.agents.find(a=>a.name===targetName)||{name:displayName,qualified_name:targetName};
+  const status=messages[e.to]||'Status changed',who=findAgentEntry(targetName)?.agent||rosterLookup().localByName.get(targetName)||{name:displayName,qualified_name:targetName};
   const state=node('span','event-state');state.title=status;
   state.append(icon(stateIcons[e.to]||'info'),node('span','sr-only',status));
   const nameEl=node('span','name',displayName);
@@ -492,7 +519,7 @@ function activityRow(e,merged,repeat,messages){
 }
 let activityRows=new Map();
 function renderActivity(){
- if(!snapshot)return;
+ if(!snapshot||(!tabletLayout&&readingView!=='activity'))return;
  const merged=remoteMail.active;
  const mail=merged?remoteMail.events:(mailPage?.events||snapshot.timeline.mail);
  const ownMachine=merged?localPeerMachine():null;
@@ -515,7 +542,7 @@ function renderActivity(){
   [a.displayName||'',a.provider||'',a.model||'',a.isRemote?1:0,a.machineSlug||'',a.machineName||'',a.machineColor||'',a.qualified_name||''].join('\u0000'));
  const visual=name=>visuals.get(name)||'';
  const base=JSON.stringify([merged,snapshot.window,mailPage?.window||'',kind,agentFilter,mergedNote]);
- const rows=[];let previousMailMinute=null;const seenKeys=new Set();
+ const rows=[];let previousMailMinute=null;const seenKeys=new Set(),duplicateCounts=new Map();
  if(mergedNote)rows.push({key:'note',sig:mergedNote,repeat:null,build:()=>node('p','empty',mergedNote)});
  for(const e of events){
   if(kind!=='all'&&e.type!==kind)continue;
@@ -533,7 +560,7 @@ function renderActivity(){
    ?[e.key,e.sort,e.source,e.target,e.kind,e._from||'',e._to||'',e._fromMachine||'',e._toMachine||'',e._fromColor||'',e._toColor||'',visual(e._from||e.source),visual(e._to||e.target)].join('\u0000')
    :[e.sort,e._source||'',e._targetName||e.name||'',e.to||'',e._machineName||'',e._machineColor||'',visual(e._targetName||e.name)].join('\u0000'))+'|'+(repeat?1:0);
   let key=e.type==='mail'?'m:'+e.key:'s:'+[e._source||'local',e.name,e.observed_at,e.to].join(':');
-  if(seenKeys.has(key)){let n=2;while(seenKeys.has(key+'#'+n))n++;key+='#'+n;}
+  if(seenKeys.has(key)){const baseKey=key;let n=duplicateCounts.get(baseKey)||2;while(seenKeys.has(baseKey+'#'+n))n++;duplicateCounts.set(baseKey,n+1);key=baseKey+'#'+n;}
   seenKeys.add(key);
   rows.push({key,sig,repeat,build:()=>activityRow(e,merged,repeat,messages)});
  }
@@ -788,12 +815,15 @@ function render(data){
  if(rosterObserved&&data.graph.unrepresented_edges)notices.push('Some Mail endpoints are outside the current roster.');
  if(data.period?.activity_unknown){const n=data.period.activity_unknown;notices.push(n+(n===1?' agent has an unknown activity time':' agents have unknown activity times')+(data.period.seconds===null?'.':n===1?' and is excluded from this period.':' and are excluded from this period.'));}
  showNotices(notices,data);
- const attention=$('#attention');attention.replaceChildren();
+ const attention=$('#attention');
  const needs=data.agents.filter(a=>needsReview(a)||a.state==='unknown');
  const attentionCount=$('#attention-count');
  attentionCount.querySelector('b').textContent=rosterObserved?String(needs.length):'–';
  attentionCount.title=rosterObserved?'Needs attention: '+(rosterFresh?'':'last known ')+needs.length:'Attention count unavailable';
  attentionCount.querySelector('.sr-only').textContent=attentionCount.title;
+ const attentionKey=JSON.stringify([needs.length,...needs.slice(0,3).map(a=>[a.name,a.act_state,a.state,a.last_active,a.provider,a.model,a.locality,a.mail_instance_id,a.mail_agent_id,a.node_kind])]);
+ if(attention.dataset.renderKey!==attentionKey){
+ attention.dataset.renderKey=attentionKey;attention.replaceChildren();
  for(const a of needs.slice(0,3)){
   const review=needsReview(a);
   const row=node('button','attention-row '+(review?'review':'unknown'));row.type='button';
@@ -813,7 +843,8 @@ function render(data){
   more.title=(needs.length-3)+' more agents need attention';
   attention.append(more);
  }
- renderActivity();network.update(data);
+ }
+ network.update(data);renderActivity();
  if(readingView==='activity'||tabletLayout)remoteMailLoad('latest');
  window.OrreryMobileWorkspace?.refresh();
  window.OrreryMobileConversation?.refreshProfiles?.();
@@ -883,6 +914,7 @@ function settleLoading(){
  stopLoading();
  const netLoading=$('#net-loading');
  if(netLoading)netLoading.hidden=true;
+ $('#events-loading')?.remove();
 }
 async function poll(){
  if(document.hidden)return;
