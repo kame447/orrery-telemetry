@@ -914,6 +914,7 @@ function settleLoading(){
  stopLoading();
  const netLoading=$('#net-loading');
  if(netLoading)netLoading.hidden=true;
+ $('#events-loading')?.remove();
 }
 async function poll(){
  if(document.hidden)return;
