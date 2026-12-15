@@ -988,7 +988,8 @@ sandbox.fetch = async (url, opts) => {
     }
 
 
-def test_mobile_workspace_avoids_offering_mail_nodes_as_terminal_panes():
+@pytest.mark.parametrize("input_kind", ["keyboard", "mouse", "touch"])
+def test_mobile_workspace_avoids_offering_mail_nodes_as_terminal_panes(input_kind):
     got = _mobile_ui(
         """
 (async () => {
@@ -1005,8 +1006,18 @@ def test_mobile_workspace_avoids_offering_mail_nodes_as_terminal_panes():
   const names = root.querySelectorAll('.workspace-roster input').map(mark => mark.dataset.agent);
   button('Select from the graph').click();
   root.querySelectorAll('[data-mode]').find(b => b.dataset.mode === 'all').click();
-  const click = name => root.querySelectorAll('#gsvg .node').find(n => n.dataset.name === name)
-    .dispatchEvent({type:'keydown', key:'Enter', preventDefault:()=>{}});
+  const click = name => {
+    const target = root.querySelectorAll('#gsvg .node').find(n => n.dataset.name === name);
+    if (inputKind === 'keyboard') {
+      target.dispatchEvent({type:'keydown', key:'Enter', preventDefault:()=>{}});
+      return;
+    }
+    const svg = root.querySelector('#gsvg');
+    sandbox.document.elementFromPoint = () => target;
+    const pointer = {target, button:0, clientX:50, clientY:100, pointerId:1, pointerType:inputKind, preventDefault:()=>{}};
+    svg.dispatchEvent({...pointer, type:'pointerdown'});
+    svg.dispatchEvent({...pointer, type:'pointerup'});
+  };
   const apply = root.querySelector('.workspace-tools .workspace-commit');
   click('FixtureMCP');
   const blocked = apply.disabled;
@@ -1030,7 +1041,7 @@ def test_mobile_workspace_avoids_offering_mail_nodes_as_terminal_panes():
   console.log(JSON.stringify({names, blocked, ambiguousBlocked, accepted, staleBlocked, explicitOrdinary}));
 })();
 """,
-        before_start="""
+        before_start="const inputKind = " + json.dumps(input_kind) + ";" + """
 localSnapPayload.agents.push({name:'LocalWaiter', running:false, state:'gone', node_kind:'external_mcp',
   mail_instance_id:'b'.repeat(32), mail_agent_id:43});
 localSnapPayload.agents.push({name:'FixtureMCP', running:false, state:'gone', node_kind:'external_mcp',

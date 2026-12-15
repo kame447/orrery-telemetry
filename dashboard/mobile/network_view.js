@@ -831,7 +831,7 @@ class NetworkView{
     return;
    }
    if(bgPointers.size!==1)return;
-   bgPan={id:e.pointerId,x:e.clientX,y:e.clientY,vx:this.view.vx,vy:this.view.vy,node:nodeName||'',edge,moved:false};
+   bgPan={...bgPointers.get(e.pointerId),id:e.pointerId,vx:this.view.vx,vy:this.view.vy};
    if(!draggedNodes.size)highlight(nodeName||'');
   });
   this.svg.addEventListener('pointermove',e=>{
