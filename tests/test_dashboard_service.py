@@ -273,6 +273,39 @@ def test_service_definitions_use_runner_runtime_log_and_restart_policy():
     assert "AGENTSTACK_DASHBOARD_SELF_RESTART=1" in installer
 
 
+@pytest.mark.parametrize("writer", ["installer", "controller", "systemd"])
+@pytest.mark.parametrize("accounts", ["", "/fixture/Research & Notes | <group> 50%/accounts"])
+def test_dashboard_service_preserves_opt_in_account_directory(tmp_path, writer, accounts):
+    """Render the actual service files in isolation; do not start any provider."""
+    installer = (ROOT / "scripts/install.sh").read_text()
+    if writer == "controller":
+        script = (ROOT / "dashboard/agentctl.sh").read_text()
+        body = script[script.index("sed_escape() {"):script.index("background_pid() {")]
+        command = "render_plist"
+    else:
+        command = "render_launchd_plist" if writer == "installer" else "render_systemd_unit"
+        start = installer.index(f"\n{command}() {{") + 1
+        body = installer[start:installer.index("\n}\n", installer.index("\nPY\n", start)) + 3]
+    output = tmp_path / "Library/LaunchAgents/fixture.plist"
+    env = {key: "" for key in re.findall(r"\$\{?([A-Z][A-Z0-9_]*)", body)}
+    env.update(HOME=str(tmp_path), PATH=os.defpath, LABEL="fixture", REPO_ROOT=str(ROOT),
+               PYTHON_BIN=sys.executable, PYTHON=sys.executable, DRY_RUN="false",
+               PLIST_TEMPLATE=str(PLIST_TEMPLATE), PLIST_DST=str(output))
+    if writer == "controller":
+        env["AGENTSTACK_CODEX_ACCOUNTS_DIR"] = accounts
+    else:
+        env["AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR"] = accounts
+    subprocess.run(["/bin/bash", "-euc", "plan() { :; }\n" + body + "\n" + command],
+                   env=env, check=True, timeout=20)
+    if writer == "systemd":
+        unit = (tmp_path / ".config/systemd/user/fixture.service").read_text()
+        escaped = accounts.replace("%", "%%")
+        assert f'Environment="AGENTSTACK_CODEX_ACCOUNTS_DIR={escaped}"' in unit
+    else:
+        env = plistlib.loads(output.read_bytes())["EnvironmentVariables"]
+        assert env["AGENTSTACK_CODEX_ACCOUNTS_DIR"] == accounts
+
+
 def test_core_copy_distributes_the_standalone_authority_parser(tmp_path):
     source = (ROOT / "scripts/install.sh").read_text()
     block = source[source.index("GEMINI_RUNTIME_FILES=("):source.index("\n# The child MCP proxy")]

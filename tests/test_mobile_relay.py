@@ -229,6 +229,14 @@ def test_usage_projects_only_public_readings_through_the_owner_route():
             window('monthly', None, 25),
         ]),
         dict(provider=private, status='ok'),
+        dict(provider='codex:lab', status='ok', observed_at=now - 10, account=private,
+             plan_type=private, buckets=[
+                 window('other-300m', 18000, 1),
+                 window('codex-300m', 18000, 72),
+                 window('codex-10080m', 604800, 0, value_status='previous'),
+             ]),
+        dict(provider='codex:private-team', status='ok', observed_at=now,
+             buckets=[window('codex-300m', 18000, 13)]),
     ]}
 
     class Quotas(BaseHTTPRequestHandler):
@@ -259,7 +267,15 @@ def test_usage_projects_only_public_readings_through_the_owner_route():
             assert private.encode() not in body
             payload = json.loads(body)
             assert payload['fresh_seconds'] == 300
-            claude, codex, antigravity, go, dsh = payload['providers']
+            assert b'private-team' not in body
+            claude, codex, lab, antigravity, go, dsh = payload['providers']
+            assert codex['provider'] == 'codex'
+            assert lab == dict(provider='codex:lab', status='available', windows=[
+                dict(window_seconds=18000, status='available', observed_at=now - 10,
+                     resets_at=None, remaining_percent=72),
+                dict(window_seconds=604800, status='stale', observed_at=now - 10,
+                     resets_at=None, remaining_percent=0),
+            ])
             assert claude['windows'] == [
                 dict(window_seconds=18000, status='available', observed_at=now - 20,
                      resets_at=now + 300, remaining_percent=64),
@@ -282,6 +298,16 @@ def test_usage_projects_only_public_readings_through_the_owner_route():
             balance = next(provider for provider in json.loads(request(port, '/view/quotas')[2])['providers']
                            if provider['provider'] == 'dsh')
             assert balance['balance_usd'] == '-0.03' and balance['balance_available'] is False
+
+            # Never reuse a personal reading for a failed or absent named account.
+            upstream['providers'] = [upstream['providers'][1], dict(provider='codex:lab',
+                                     status='unavailable', reason=private)]
+            providers = json.loads(request(port, '/view/quotas')[2])['providers']
+            assert providers == [codex, dict(provider='codex:lab', status='unavailable', windows=[])]
+            upstream['providers'].append(dict(provider='codex:lab', status='ok'))
+            assert request(port, '/view/quotas')[0] == 503
+            upstream['providers'] = [upstream['providers'][0]]
+            assert json.loads(request(port, '/view/quotas')[2])['providers'] == [codex]
 
             upstream.clear()
             status, _, body = request(port, '/view/quotas')

@@ -444,6 +444,56 @@ def test_closed_sheet_and_unchanged_strip_skip_work_but_refresh_visible_usage() 
         """) is True
 
 
+def test_lab_quota_remains_separate_when_accounts_change() -> None:
+    payload = {
+        "server_time": 1000000, "fresh_seconds": 300,
+        "providers": [
+            {"provider": "codex", "status": "available", "windows": [
+                {"window_seconds": 604800, "remaining_percent": 88, "observed_at": 999980,
+                 "status": "available", "resets_at": 1100000},
+            ]},
+            {"provider": "codex:lab", "status": "stale", "windows": [
+                {"window_seconds": 18000, "remaining_percent": 0, "observed_at": 999500,
+                 "status": "stale", "resets_at": 1001000},
+                {"window_seconds": 604800, "remaining_percent": 21, "observed_at": 999500,
+                 "status": "stale", "resets_at": 1100000},
+            ]},
+            {"provider": "codex:private-example", "status": "unavailable", "windows": []},
+        ],
+    }
+    assert _run_usage_node(json.dumps(payload), """
+        const strip = byId.get('usage-strip'), rows = byId.get('usage-readings');
+        assert.equal(rows.children.length, 2);
+        const [primary, lab] = rows.children;
+        assert.equal(primary.querySelector('b').textContent, '88%');
+        assert.equal(primary.dataset.state, 'available');
+        assert.equal(lab.querySelector('b').textContent, '0%');
+        assert.equal(lab.dataset.state, 'stale');
+        assert.ok(strip.getAttribute('aria-label').includes('Codex · Default 88% remaining'));
+        assert.ok(strip.getAttribute('aria-label').includes('Codex · lab 0% remaining. Stale'));
+        strip.click();
+        assert.equal(details.children.length, 2);
+        assert.equal(details.children[0].querySelector('h3').textContent, 'Codex · Default');
+        assert.equal(details.children[1].querySelector('h3').textContent, 'Codex · lab');
+        assert.equal(details.children[1].querySelector('.usage-dial-num').textContent, '0%');
+        assert.doesNotMatch(details.children[0].textContent, /5h window|21%/);
+
+        const refresh = async () => { documentListeners.visibilitychange(); await settled(); };
+        payload.providers[1] = {provider: 'codex:lab', status: 'unavailable', windows: []};
+        await refresh();
+        assert.equal(rows.children[0], primary);
+        assert.equal(lab.querySelector('b').textContent, 'Unavailable');
+        assert.equal(details.children[1].querySelector('.usage-dial'), null);
+        payload.providers.splice(1, 1);
+        await refresh();
+        assert.equal(rows.children.length, 1);
+        assert.equal(rows.textContent, '88%');
+        assert.equal(details.children[0].querySelector('h3').textContent, 'Codex');
+        assert.doesNotMatch(strip.getAttribute('aria-label'), /Default|lab|private-example/);
+        return true;
+        """) is True
+
+
 def test_mobile_css_caret_overflow_and_pct_coloring_only_on_low_tier() -> None:
     css = MOBILE_CSS.read_text(encoding="utf-8")
     assert ".usage-bar-meter" in css

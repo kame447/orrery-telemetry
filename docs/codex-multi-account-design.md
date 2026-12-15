@@ -15,7 +15,7 @@
 
 ## ローカル登録コマンド（POSIX・開発者向け）
 
-このチェックアウトから、ユーザー自身が次を実行する。サービスにも同じ `AGENTSTACK_CODEX_ACCOUNTS_DIR` を設定する必要がある。
+このチェックアウトから、ユーザー自身が次を実行する。サービスにも同じ `AGENTSTACK_CODEX_ACCOUNTS_DIR` の設定が必要。インストーラーは指定済みの保存先を macOS の launchd と Linux の systemd に反映し、macOS の `agentctl` で plist を再生成する際も引き継ぐ。未指定なら名前付きアカウントは追加しない。
 
 ```sh
 export AGENTSTACK_CODEX_ACCOUNTS_DIR="$HOME/.orrery/codex-accounts"
