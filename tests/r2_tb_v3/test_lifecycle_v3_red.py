@@ -125,6 +125,8 @@ def test_F4_03_retry_validates_actual_socket_target_and_wrapper(launch_probe, mo
             return subprocess.CompletedProcess(argv,0,out+'\n','')
         return subprocess.CompletedProcess(argv,0,'','')
     monkeypatch.setattr(subprocess,'run',peer_run)
+    # This fixture supplies process times through ps; macOS can otherwise read real PIDs first.
+    monkeypatch.setitem(delivery.api['process_start'].__globals__, '_darwin_start', lambda pid: None)
     def no_provider(*args, **kwargs):
         state['provider_calls'].append(args)
         raise AssertionError('retry must not execute a second provider')
