@@ -11373,8 +11373,9 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
         return []
     roster_rows = rows
     if roster_rows is None:
-        # Keep the second observation fresh without changing pane capture policy.
-        with _display_observation_scope(tmux_reader=_stalled_turn_tmux_state):
+        # Keep the same two reads, and retain the exact inventory used by the roster.
+        roster_sessions = _stalled_turn_tmux_state()
+        with _display_observation_scope(tmux_reader=lambda: roster_sessions):
             roster_rows = build_agents(defer_history=True)
     samples = []
     for row in roster_rows:
@@ -11383,7 +11384,12 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
         name, session = row.get("name"), sessions.get(row.get("name"))
         if not _valid(name) or not session:
             continue
-        if rows is not None and row.get("created") != session.get("created"):
+        if rows is None:
+            # A name and creation second can survive a tmux server replacement.
+            current = roster_sessions.get(name)
+            if not current or _human_wait_generation(current) != _human_wait_generation(session):
+                continue
+        elif row.get("created") != session.get("created"):
             continue
         program = row.get("program") or ""
         registration = _resume_registration(name, {program} if program else None)

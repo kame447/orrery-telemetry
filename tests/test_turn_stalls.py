@@ -305,6 +305,24 @@ def test_shared_stall_row_does_not_belong_to_a_replaced_session(startup_monitor)
     assert server._stalled_turn_samples([row]) == []
 
 
+@pytest.mark.parametrize("change", [{"session_id": "$2"}, {"pane_pid": 18}, {"server_pid": "24"}])
+def test_turn_skips_replacement_between_inventories_then_recovers(monkeypatch, startup_monitor, change):
+    first = dict(created=1, session_id="$1", pane_pid=17, server_pid="23")
+    current = {**first, **change}
+    inventories = iter([first, current, current, current])
+    monkeypatch.setattr(server, "_stalled_turn_tmux_state",
+                        lambda: {"FixtureChild": next(inventories)})
+
+    def build(*, defer_history):
+        assert server._display_tmux_state()["FixtureChild"] == current
+        return [startup_monitor]
+
+    monkeypatch.setattr(server, "build_agents", build)
+    assert server._stalled_turn_samples() == []
+    [sample] = server._stalled_turn_samples()
+    assert sample["generation"] == server._provider_generation(current)
+
+
 def test_samples_skip_a_stop_the_capacity_monitor_already_claimed(monkeypatch):
     monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": {"created": 1, "session_id": "s"}})
     monkeypatch.setattr(server, "build_agents", lambda *a, **k: [_row()])
