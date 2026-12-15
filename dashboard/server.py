@@ -5730,12 +5730,7 @@ def graph_payload(days: float, show_all: bool) -> dict:
         # graph ノードは全て ORRERY Mail 登録済。present だが claude 非稼働
         # = exit 済でセッションだけ残った husk → idle ではなく finished
         # HP(ctx 残量) + 動作状態は running のみ取得
-        rt = (
-            (_native_context_runtime(name, s.get("created"), s.get("session_id"), program)
-             if program in harness_runtime.HARNESSES
-             else _agent_runtime(name, s.get("created"), s.get("session_id")))
-            if running else {}
-        )
+        rt = _roster_runtime(name, s, program, {}) if running else {}
         provider = agent_card.HARNESS_KIND.get(program)
         phase = rt.get("_reader_compaction")
         context = (
@@ -11201,7 +11196,7 @@ def _provider_capacity_now(name: str, session: dict) -> bool:
     if not captured:
         return False
     generation, at, evidence = captured
-    if generation != _runtime_generation(session.get("created"), session.get("session_id")):
+    if generation != _runtime_generation(*_runtime_cache_args(session)):
         return False
     if time.monotonic() - at > 30:
         return False
@@ -11273,15 +11268,11 @@ def _provider_stall_samples(human_samples=None):
                             else _resume_registration(name, {program}))
             if not registration:
                 continue
-            args = (name, session.get("created"), session.get("session_id"))
-            if program in harness_runtime.HARNESSES:
-                _native_context_runtime(*args, program)
-            else:
-                _agent_runtime(*args)
+            _roster_runtime(name, session, program, {})
             with _rt_lock:
                 captured = _provider_captures.get(name)
                 observed = _human_wait_captures.get(name)
-            generation = _runtime_generation(session.get("created"), session.get("session_id"))
+            generation = _runtime_generation(*_runtime_cache_args(session))
             owner = dict(name=name, agent_id=registration["agent_id"],
                          project_key=registration["project_key"], parent=parent)
             if native == "codex" and captured and captured[0] == generation:
@@ -12318,12 +12309,16 @@ def _runtime_generation(created: int | None, session_id: str | None) -> str:
     return f"{int(created or 0)}:{session_id or ''}"
 
 
+def _runtime_cache_args(session: dict) -> tuple[int | None, str | None]:
+    """Scope the cache to the tmux server without changing persisted monitor IDs."""
+    sid, pid = session.get("session_id"), session.get("server_pid")
+    return session.get("created"), f"{pid}/{sid}" if pid and sid else sid
+
+
 def _prune_runtime_cache(sessions: dict[str, dict]) -> None:
     """終了または同名で再作成された tmux session の runtime を破棄する。"""
     generations = {
-        name: _runtime_generation(
-            record.get("created"), record.get("session_id")
-        )
+        name: _runtime_generation(*_runtime_cache_args(record))
         for name, record in sessions.items()
     }
     with _rt_lock:
@@ -12363,7 +12358,7 @@ def _roster_tmux_observations(sessions, classifications):
                 variables[name] = ("PARENT_AGENT",)
             if not running:
                 continue
-            generation = _runtime_generation(session.get("created"), session.get("session_id"))
+            generation = _runtime_generation(*_runtime_cache_args(session))
             cache = _rt_cache
             if program in harness_runtime.HARNESSES:
                 cache, generation = _NATIVE_CONTEXT_CACHE, (program, generation)
@@ -12382,7 +12377,7 @@ def _roster_tmux_observations(sessions, classifications):
 
 
 def _roster_runtime(name, session, program, screens):
-    args = (name, session.get("created"), session.get("session_id"))
+    args = (name, *_runtime_cache_args(session))
     captured = {"screen": screens[name]} if name in screens else {}
     if program in harness_runtime.HARNESSES:
         return _native_context_runtime(*args, program, **captured)
