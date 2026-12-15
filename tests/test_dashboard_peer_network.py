@@ -124,6 +124,59 @@ def test_desktop_and_mobile_wire_peer_snapshot_with_valid_js(tmp_path: Path) -> 
         subprocess.run([node, "--check", str(p)], check=True, capture_output=True, text=True, timeout=15)
 
 
+def test_mobile_settings_refresh_during_peer_poll_retries_only_a_failed_request() -> None:
+    got = _node("""
+global.window = {OrreryNetworkCore: require('./dashboard/network_core.js')};
+require('./dashboard/mobile/network_view.js');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const two = {configured: true, machines: [{}, {}]};
+async function run(first, {opens = 1, close = false, retryFails = false} = {}) {
+  const panel = {hidden: true};
+  global.document = {getElementById: id => id === 'settings' ? panel : null};
+  const view = Object.create(window.OrreryMobileNetwork.prototype);
+  view.map = new Map();
+  view.peerFetchedAt = 0;
+  const calls = [];
+  global.fetch = () => new Promise((resolve, reject) => calls.push(result => {
+    if (result === 'reject') return reject(new Error('offline fixture'));
+    resolve({ok: result !== 503, json: async () => result});
+  }));
+  view.pollPeerSnapshot();
+  panel.hidden = !opens;
+  for (let i = 0; i < opens; i++) view.pollPeerSnapshot(true);
+  view.pollPeerSnapshot();  // ordinary graph update while the first request is pending
+  if (close) panel.hidden = true;
+  const pendingCalls = calls.length;
+  calls[0](first);
+  await flush();
+  if (calls[1]) {
+    calls[1](retryFails ? 503 : two);
+    await flush();
+  }
+  return [pendingCalls, calls.length, view.isMultiMachine(), view.peerPending];
+}
+(async () => {
+  console.log(JSON.stringify({
+    transient: await run(503),
+    rejected: await run('reject'),
+    repeated: await run(503, {opens: 3}),
+    outage: await run(503, {opens: 3, retryFails: true}),
+    closed: await run(503, {close: true}),
+    background: await run(503, {opens: 0}),
+    success: await run(two),
+    single: await run({configured: true, machines: [{}]}),
+    disabled: await run({configured: false}),
+  }));
+})();
+""")
+    for case in ("transient", "rejected", "repeated"):
+        assert got[case] == [1, 2, True, False], case
+    assert got["outage"] == [1, 2, False, False]
+    assert got["success"] == [1, 1, True, False]
+    for case in ("closed", "background", "single", "disabled"):
+        assert got[case] == [1, 1, False, False], case
+
+
 def test_merge_peer_snapshot_propagates_style_and_renders_emoji_vs_shapes() -> None:
     got = _node("""
 const c = require('./dashboard/network_core.js');
