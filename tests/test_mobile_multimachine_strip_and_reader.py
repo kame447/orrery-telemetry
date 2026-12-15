@@ -629,6 +629,8 @@ class El {
   blur() {}
   click() { if (this.onclick) this.onclick({ stopPropagation() {}, preventDefault() {}, currentTarget: this, target: this }); }
   setSelectionRange() {}
+  getComputedTextLength() { return this.textContent.length * 6.2; }
+  getBBox() { return {width: this.getComputedTextLength(), height: 10}; }
   showModal() { this.open = true; this.setAttribute('open', ''); }
   close() { this.open = false; this.removeAttribute('open'); }
   getBoundingClientRect() { return {left: 0, top: 0, right: 360, bottom: 500, width: 360, height: 500}; }
@@ -1572,3 +1574,39 @@ def test_mobile_relay_mail_shadow_piggybacks_observed_states() -> None:
         assert status == 200 and "states" not in json.loads(raw)
         status, _, raw = _mobile_req(port, f"/view/mail?window=day&cursor={'c' * 32}&shadow=1")
         assert status == 200 and "states" not in json.loads(raw)
+
+
+def test_mobile_graph_distinguishes_registered_mcp_from_offline_terminal():
+    got = _mobile_ui(
+        """
+(async () => {
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+  root.querySelectorAll('[data-mode]').find(b => b.dataset.mode === 'all').click();
+  const result = {};
+  for (const name of ['FixtureMCP', 'RetiredMCP', 'OfflineTerminal', 'LiveTerminal']) {
+    const n = root.querySelectorAll('#gsvg .node').find(n => n.dataset.name === name);
+    result[name] = {className: n.getAttribute('class'), label:n.getAttribute('aria-label'),
+      badges:n.querySelectorAll('.annot-lab').map(x=>x.textContent)};
+  }
+  console.log(JSON.stringify(result));
+})();
+""",
+        before_start="""
+localSnapPayload.agents.push(
+  {name:'FixtureMCP', running:false, state:'gone', node_kind:'external_mcp',
+    mail_instance_id:'b'.repeat(32), mail_agent_id:42},
+  {name:'RetiredMCP', running:false, state:'retired', retired:true, node_kind:'external_mcp',
+    mail_instance_id:'b'.repeat(32), mail_agent_id:43},
+  {name:'OfflineTerminal', running:false, state:'gone'},
+  {name:'LiveTerminal', running:true, state:'run', act_state:'work'});
+""",
+    )
+    mcp = got["FixtureMCP"]
+    classes = mcp["className"].split()
+    assert "mcp-mail" in classes
+    assert not {"gone", "run", "act-work"}.intersection(classes)
+    assert "MCP" in mcp["label"]
+    assert mcp["badges"] == ["MCP"]
+    assert "retired" in got["RetiredMCP"]["className"].split()
+    assert "gone" in got["OfflineTerminal"]["className"].split()
+    assert "run" in got["LiveTerminal"]["className"].split()

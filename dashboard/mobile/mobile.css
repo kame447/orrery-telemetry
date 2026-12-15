@@ -1543,3 +1543,9 @@ html[data-color-theme=light] .mobile .conversation-preview-save{border-color:var
 .reader-approval-command{max-height:min(26dvh,240px);overflow:auto;padding:.55rem .65rem;border:1px solid var(--hair);border-radius:.5rem;white-space:pre-wrap;overflow-wrap:anywhere;font:.85em/1.55 var(--mono)}
 .reader-approval-message{font-size:.85em;color:var(--ink-dim)}
 .reader-approval-terminal{width:100%;margin-top:.55rem;text-align:center}
+
+/* A registered MCP Mail identity has no terminal or live presence signal. */
+#net .node.mcp-mail:not(.selnode) .ring {
+  opacity: .72;
+  stroke-dasharray: 2 2;
+}
