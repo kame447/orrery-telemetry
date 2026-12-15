@@ -1410,6 +1410,14 @@ function restoreSavedView(){
   const rows=window.OrreryMobileIdentity?.roster();if(!rows)return;
   const found=rows.filter(a=>a.name===notification[1]&&!a.retired);
   if(found.length!==1){const status=q('#graph-reader-status');status.hidden=false;status.textContent='That agent is no longer available.';return;}
+  if(found[0].node_kind==='external_mcp'){
+   // A notification names a pane, not an authorized Mail identity. Require
+   // an explicit selection in Graph instead of opening either by name.
+   restoreView=null;forgetView();
+   window.history.replaceState(window.history.state,'',window.location.pathname+window.location.search);
+   const status=q('#graph-reader-status');status.hidden=false;status.textContent='Select the node in Graph to view Mail history.';
+   return;
+  }
   const identity=ref(found[0]);if(fresh()&&!identity)return;
   open(found[0].name,identity);return;
  }
@@ -1420,6 +1428,13 @@ function restoreSavedView(){
   // A display name can be reassigned. Never resume another Mail identity.
   if(!identity)return;
   if(identity.mail_instance_id!==saved.mail_instance_id||identity.mail_agent_id!==saved.mail_agent_id){restoreView=null;forgetView();return;}
+ }else{
+  // Legacy sessions stored only a name. Wait for the roster before restoring:
+  // the same entry may now be a read-only Mail node, not a terminal.
+  const rows=window.OrreryMobileIdentity?.roster();if(!rows)return;
+  if(rows.some(a=>a.name===restoreView.agent&&a.node_kind==='external_mcp')){
+   restoreView=null;forgetView();return;
+  }
  }
  const view=restoreView;restoreView=null;open(view.agent,identity,view.tab);
 }
@@ -1433,8 +1448,10 @@ async function request(operation,payload,controller,timeout=8000,steer=false){
   const raw=await response.text();if(new TextEncoder().encode(raw).length>MAX_TERMINAL_RESPONSE)throw Error('unavailable');
   let value=null;
   try{value=JSON.parse(raw);}catch(_){value=null;}
-  if((response.status===502||response.status===503)&&relayPrefix){
-   throw Object.assign(Error(value?.error==='peer_relay_unavailable'?'peer_relay_unavailable':'peer_relay_unavailable'),{status:response.status});
+  // A reachable local or remote host also returns 503 for an unverified
+  // pane. Only the peer relay's explicit transport error means it is down.
+  if(relayPrefix&&(response.status===502||response.status===503)&&value?.error==='peer_relay_unavailable'){
+   throw Object.assign(Error('peer_relay_unavailable'),{status:response.status});
   }
   if(!response.ok||!value||value.contract!==contract||operation&&value.epoch!==payload.epoch){
    const error=(operation==='image'&&/^image_[a-z_]+$/.test(value?.error)||operation==='file'&&/^file_[a-z_]+$/.test(value?.error))?value.error:'unavailable';
@@ -1565,7 +1582,7 @@ async function list(){
  }catch(error){
   if(g===generation&&sheet.open){
    phase='unavailable';
-   if(error?.message==='peer_relay_unavailable'||error?.status===502||error?.status===503){
+   if(error?.message==='peer_relay_unavailable'){
     message=(remoteMachine?.name||'Remote machine')+' is offline or unreachable.';
    }else if(error?.message==='peer_input_disabled'){
     message='Terminal input is disabled on '+(remoteMachine?.name||'remote machine')+'.';

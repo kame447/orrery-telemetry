@@ -186,6 +186,7 @@ render_plist() {
     -e "s|__MANAGED_SPAWN_CONFIG__|$(xml_sed_escape "$MANAGED_SPAWN_CONFIG_SETTING")|g" \
     -e "s|__VAULT__|$(sed_escape "$VAULT")|g" \
     -e "s|__PATH__|$(sed_escape "$PATH_VALUE")|g" \
+    -e "s|__CODEX_ACCOUNTS_DIR__|$(xml_sed_escape "${AGENTSTACK_CODEX_ACCOUNTS_DIR:-}")|g" \
     "$PLIST_TEMPLATE" > "$destination" || return 1
   if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
     "$PYTHON" - "$destination" <<'PY_FRESH'

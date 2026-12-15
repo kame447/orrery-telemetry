@@ -521,8 +521,8 @@ def test_peer_relay_allows_scoped_session_controls_for_remote_exit() -> None:
         assert "/view/terminal/session" in paths
 
 
-def test_mobile_ui_count_strip_grouped_headers_and_remote_reader_wiring() -> None:
-    got = _node(
+def _mobile_ui(script: str, *, before_start: str = "") -> dict:
+    return _node(
         """
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -771,6 +771,7 @@ let localSnapPayload = {
 };
 
 let peerOffline = false;
+let peerPaneUnavailable = false;
 let shadowNext = null;
 let nowMs = 100000;
 const remoteMailEvent = {key: 'a'.repeat(32), source: 'RemoteBeta', target: 'RemoteGamma', kind: 'to', event_at: 1700000000};
@@ -856,6 +857,8 @@ const sandbox = {
     }
     if (url === '/view/peer-snapshot') return okJson(peerSnapPayload);
     if (url === '/view/history') return okJson({enabled: true, page_events: 40});
+    if (url === '/view/terminal/targets') return okJson({error: 'input_unavailable', state: 'unavailable'}, 503);
+    if (url.startsWith('/view/conversation?name=LocalAlpha')) return okJson({ok: false, error: 'agent_unavailable'}, 404);
     if (url === '/view/terminal') return okJson({contract: 'orrery-mobile-pane-v1', api: 34, supported: 'fresh-managed-pane', enabled: true, ack: 'tmux-command-accepted', epoch: 'b'.repeat(32), steer: true});
     if (url.startsWith('/view/peer-relay/host-b/')) {
       if (peerOffline) return okJson({ok: false, error: 'peer_relay_unavailable'}, 503);
@@ -863,6 +866,7 @@ const sandbox = {
         return okJson({contract: 'orrery-mobile-pane-v1', api: 34, supported: 'fresh-managed-pane', enabled: true, ack: 'tmux-command-accepted', epoch: 'c'.repeat(32), steer: true});
       }
       if (url === '/view/peer-relay/host-b/view/terminal/targets') {
+        if (peerPaneUnavailable) return okJson({error: 'input_unavailable', state: 'unavailable'}, 503);
         return okJson({contract: 'orrery-mobile-pane-v1', epoch: 'c'.repeat(32), targets: [{name: 'RemoteBeta', pane_label: 'Main', choice: 'd'.repeat(64), mail_instance_id: 'e'.repeat(32), mail_agent_id: 9}], truncated: false});
       }
       if (url === '/view/peer-relay/host-b/view/terminal/preview') {
@@ -894,8 +898,12 @@ sandbox.window.OrreryMobileComets = { MailComets: class { update() {} raise() {}
 sandbox.window.OrreryMobileSteps = { mount: () => ({ sync: () => new Set(), activity: () => false, needsSync: () => false, closeDetails: () => {}, reset: () => {} }) };
 
 vm.createContext(sandbox);
+"""
+        + before_start
+        + """
 for (const file of [
   'dashboard/network_core.js',
+  'dashboard/mail_node_reader.js',
   'dashboard/local_model_makers.js',
   'dashboard/network_node.js',
   'dashboard/mobile/network_view.js',
@@ -904,7 +912,83 @@ for (const file of [
 ]) {
   vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, {filename: file});
 }
+"""
+        + script
+    )
 
+
+@pytest.mark.parametrize("saved_name, capability", [("FixtureMCP", True), ("LocalAlpha", True), ("FixtureMCP", False)])
+def test_mobile_legacy_resume_and_notification_do_not_mount_a_mail_node_as_a_pane(saved_name, capability):
+    got = _mobile_ui(
+        """
+(async () => {
+  const sheet = root.querySelector('#terminal-sheet');
+  const settle = async () => { for (let i = 0; i < 25; i++) await Promise.resolve(); };
+  await settle();
+  const earlyOpen = sheet.open;
+  releaseRoster();
+  await settle();
+  const resumed = {open: sheet.open, title: sheet.querySelector('#terminal-title')?.textContent, forgotten};
+  if (sheet.open) sandbox.OrreryMobileTerminal.close();
+  sandbox.location.hash = '#notify=FixtureMCP';
+  sandbox.OrreryMobileTerminal.restore();
+  await settle();
+  const notified = {open: sheet.open, hash: sandbox.location.hash, message: root.querySelector('#graph-reader-status').textContent};
+  const requestsBeforeClick = fetchedUrls.filter(x => x.url.includes('FixtureMCP') ||
+    x.url.includes('/mail/node-history') || x.body?.name === 'FixtureMCP');
+  root.querySelectorAll('[data-mode]').find(b => b.dataset.mode === 'all').click();
+  const node = root.querySelectorAll('#gsvg .node').find(n => n.dataset.name === 'FixtureMCP');
+  node.dispatchEvent({type:'keydown', key:'Enter', preventDefault:()=>{}});
+  await settle();
+  const clicked = {modal:root.querySelector('#mail-node-reader')?.open, terminal:sheet.open,
+    body:root.querySelector('.mail-node-body')?.textContent || null,
+    queries:fetchedUrls.filter(x => x.url.includes('/mail/node-history')).map(x => x.url)};
+  console.log(JSON.stringify({earlyOpen, resumed, notified, requestsBeforeClick, clicked}));
+})();
+""",
+        before_start="const [savedName, capability] = " + json.dumps([saved_name, capability]) + ";" + """
+let forgotten = false, releaseRoster;
+const delayed = new Promise(resolve => { releaseRoster = resolve; });
+sandbox.sessionStorage = {
+  getItem: key => key === 'orrery-mobile-view-v1' ? JSON.stringify({agent:savedName,tab:'conversation'}) : null,
+  setItem: () => {}, removeItem: key => { if (key === 'orrery-mobile-view-v1') forgotten = true; },
+};
+sandbox.history.replaceState = (_state, _title, url) => { sandbox.location.hash = new URL(url, sandbox.location.href).hash; };
+localSnapPayload.capabilities = capability ? {mail_node_history: 1} : {};
+localSnapPayload.agents.push({name:'FixtureMCP', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:42});
+const originalFetch = sandbox.fetch;
+sandbox.fetch = async (url, opts) => {
+  if (url.startsWith('/view/snapshot')) await delayed;
+  if (url.startsWith('/view/mail/node-history?')) {
+    fetchedUrls.push({url});
+    return {ok:true, json:async () => ({
+      ok:true, target:{mail_instance_id:'b'.repeat(32),mail_agent_id:42}, next_cursor:null,
+      messages:[{direction:'outgoing', sender:{name:'FixtureMCP'}, recipients:[], body_md:'Fixture body'}],
+    })};
+  }
+  return originalFetch(url, opts);
+};
+""",
+    )
+    assert not got["earlyOpen"]
+    if saved_name == "FixtureMCP":
+        assert got["resumed"] == {"open": False, "forgotten": True}
+    else:
+        assert got["resumed"] == {"open": True, "title": "LocalAlpha", "forgotten": False}
+    assert not got["notified"]["open"] and "Graph" in got["notified"]["message"]
+    assert got["notified"]["hash"] == ""
+    assert not got["requestsBeforeClick"]
+    assert got["clicked"] == {
+        "modal": True, "terminal": False,
+        "body": "Fixture body" if capability else None,
+        "queries": ["/view/mail/node-history?mail_instance_id=" + "b" * 32 + "&mail_agent_id=42"] if capability else [],
+    }
+
+
+def test_mobile_ui_count_strip_grouped_headers_and_remote_reader_wiring() -> None:
+    got = _mobile_ui(
+        """
 (async () => {
   for (let i = 0; i < 15; i++) await Promise.resolve();
   const multiCounts = {
@@ -1090,6 +1174,22 @@ for (const file of [
   const mailPaging = {olderLabel, olderStateRows, olderNewerEnabled, latestWhileOlder, backToLatest, backToLatestStateRows,
     refreshedAfterNewer: fetchedUrls.filter(x => x.url.includes('shadow=1')).length > shadowReads};
 
+  // A reachable machine can have no verified pane. A 503 from targets is
+  // not a transport failure; it must not enable input or hide the record.
+  peerPaneUnavailable = true;
+  remoteBtn.click();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  const paneFailure = () => ({
+    message: sheet.querySelector('.terminal-message')?.textContent,
+    record: sheet.querySelector('.conversation-status')?.textContent,
+    inputDisabled: sheet.querySelector('#terminal-text')?.disabled,
+    reviewDisabled: sheet.querySelector('#terminal-review')?.disabled,
+  });
+  const remotePaneFailure = paneFailure();
+  sandbox.window.OrreryMobileTerminal.close();
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  peerPaneUnavailable = false;
+
   // Offline peer (503) omits remote Mail and state changes while retaining local ones
   nowMs += 10000;
   peerOffline = true;
@@ -1117,6 +1217,7 @@ for (const file of [
   const localBtn = root.querySelectorAll('#graph-working-agents .graph-status-agent').find(b => b.dataset.name === 'LocalAlpha');
   localBtn.click();
   for (let i = 0; i < 20; i++) await Promise.resolve();
+  const localPaneFailure = paneFailure();
   const localAfterOffline = {
     open: sheet.open,
     title: sheet.querySelector('#terminal-title')?.textContent,
@@ -1133,7 +1234,7 @@ for (const file of [
     waitButtons: root.querySelectorAll('#graph-waiting-agents .graph-status-agent').map(b => b.dataset.name),
   };
 
-  console.log(JSON.stringify({multiCounts, activity, activityMessage, activityOffline, readerHeader, mapClickReader, remotePair, remotePairMessage, mixedPair, mixedPairMessage, offlineMsg, offlineConvStatus, localAfterOffline, singleCounts, mailPaging, fetchedUrls}));
+  console.log(JSON.stringify({multiCounts, activity, activityMessage, activityOffline, readerHeader, mapClickReader, remotePair, remotePairMessage, mixedPair, mixedPairMessage, offlineMsg, offlineConvStatus, localAfterOffline, localPaneFailure, remotePaneFailure, singleCounts, mailPaging, fetchedUrls}));
 })();
 """
     )
@@ -1280,6 +1381,11 @@ for (const file of [
         "/view/peer-relay/host-b/view/message?window=day&event=" + "c" * 32
     )
 
+    for key in ("localPaneFailure", "remotePaneFailure"):
+        assert "No selectable cockpit pane" in got[key]["message"]
+        assert got[key]["inputDisabled"] is True and got[key]["reviewDisabled"] is True
+    assert got["localPaneFailure"]["record"] == "This agent is not in the current record list."
+    assert got["remotePaneFailure"]["record"] == "No messages in the record yet."
     assert "offline or unreachable" in got["offlineMsg"].lower()
     assert "offline or unreachable" in got["offlineConvStatus"].lower()
 

@@ -5732,6 +5732,7 @@ overlay = sys.argv[3]
 pairs = sys.argv[4:]
 repl = dict(zip(pairs[0::2], pairs[1::2]))
 repl["__CLAUDE_MODELS__"] = os.environ.get("AGENTSTACK_CLAUDE_MODELS", "")
+repl["__CODEX_ACCOUNTS_DIR__"] = os.environ.get("AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR", "")
 text = src.read_text(encoding="utf-8")
 for key, value in repl.items():
     text = text.replace(key, xml.sax.saxutils.escape(value))
