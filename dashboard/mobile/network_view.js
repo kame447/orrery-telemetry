@@ -467,7 +467,12 @@ class NetworkView{
  }
  renderNode(name,g){
     const label=g.displayName||name;
-    const node=window.OrreryNetworkNode.render(name,{...g,annot:g.roleLabel?{role:g.roleLabel}:null},{
+    const mcpMail=g.nodeKind==='external_mcp'&&!g.retired;
+    // Registration is enough to show a history node, not evidence of live presence.
+    // Keep the transport state and activity counters unchanged.
+    const glyph=mcpMail?{...g,state:'mcp-mail',running:false,actState:null,ctxUsed:null,annot:{role:'MCP'}}:
+      {...g,annot:g.roleLabel?{role:g.roleLabel}:null};
+    const node=window.OrreryNetworkNode.render(name,glyph,{
       selected:name===this.selected,
       avatar:n=>n,
       peerPortraitPrefix:'/view/peer-relay/',
@@ -487,7 +492,7 @@ class NetworkView{
     node.setAttribute('tabindex','0');node.setAttribute('role','button');
     const choices=this.mailGroups.get(name);
     const action=this.mode==='focus'&&name!==this.selected?'Focus on ':choices?'Choose a node named ':'Open Reader for ';
-    node.setAttribute('aria-label',action+label+(g.roleLabel?' · '+g.roleLabel:''));
+    node.setAttribute('aria-label',action+label+(mcpMail?' · MCP Mail history':g.roleLabel?' · '+g.roleLabel:''));
     node.__orreryMailNode=choices?{choices}:g.nodeKind==='external_mcp'?{
      name,displayName:label,node_kind:g.nodeKind,mail_instance_id:g.mailInstanceId,
      mail_agent_id:g.mailAgentId,isRemote:g.isRemote
@@ -669,7 +674,7 @@ class NetworkView{
   this.userView=true;this.applyView();
  }
  activateNode(name,{keyboard=false,trigger,mailNode}={}){
-  if(this.pickNode){this.pickNode(name);return;}
+  if(this.pickNode){this.pickNode(name,mailNode);return;}
   if(this.mode==='focus'&&name!==this.selected){
    this.select(name);this.fit();
    if(keyboard)this.elements.node.get(name)?.grp.focus({preventScroll:true});
@@ -826,7 +831,7 @@ class NetworkView{
     return;
    }
    if(bgPointers.size!==1)return;
-   bgPan={id:e.pointerId,x:e.clientX,y:e.clientY,vx:this.view.vx,vy:this.view.vy,node:nodeName||'',edge,moved:false};
+   bgPan={...bgPointers.get(e.pointerId),id:e.pointerId,vx:this.view.vx,vy:this.view.vy};
    if(!draggedNodes.size)highlight(nodeName||'');
   });
   this.svg.addEventListener('pointermove',e=>{
