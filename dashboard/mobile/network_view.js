@@ -669,7 +669,7 @@ class NetworkView{
   this.userView=true;this.applyView();
  }
  activateNode(name,{keyboard=false,trigger,mailNode}={}){
-  if(this.pickNode){this.pickNode(name);return;}
+  if(this.pickNode){this.pickNode(name,mailNode);return;}
   if(this.mode==='focus'&&name!==this.selected){
    this.select(name);this.fit();
    if(keyboard)this.elements.node.get(name)?.grp.focus({preventScroll:true});

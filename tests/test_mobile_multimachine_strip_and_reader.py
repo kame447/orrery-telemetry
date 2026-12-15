@@ -986,6 +986,58 @@ sandbox.fetch = async (url, opts) => {
     }
 
 
+def test_mobile_workspace_avoids_offering_mail_nodes_as_terminal_panes():
+    got = _mobile_ui(
+        """
+(async () => {
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+  makeId('button', 'mobile-theme').before = item => root.append(item);
+  makeId('svg', '', 'icon-library');
+  makeId('span', '', 'graph-toolbar-actions');
+  let ready;
+  sandbox.document.addEventListener = (type, callback) => { if (type === 'orrery-mobile-input-ready') ready = callback; };
+  vm.runInContext(fs.readFileSync('dashboard/mobile/workspace.js', 'utf8'), sandbox);
+  ready();
+  const button = title => root.querySelectorAll('button').find(b => b.title === title);
+  button('Open agent workspace').click();
+  const names = root.querySelectorAll('.workspace-roster input').map(mark => mark.dataset.agent);
+  button('Select from the graph').click();
+  root.querySelectorAll('[data-mode]').find(b => b.dataset.mode === 'all').click();
+  const click = name => root.querySelectorAll('#gsvg .node').find(n => n.dataset.name === name)
+    .dispatchEvent({type:'keydown', key:'Enter', preventDefault:()=>{}});
+  const apply = root.querySelector('.workspace-tools .workspace-commit');
+  click('FixtureMCP');
+  const blocked = apply.disabled;
+  click('LocalWaiter');
+  const ambiguousBlocked = apply.disabled;
+  click('LocalAlpha');
+  const accepted = !apply.disabled && apply.textContent === 'Open 1';
+  // The roster can update between tapping a node and confirming the selection.
+  localSnapPayload.agents.find(a => a.name === 'LocalAlpha').node_kind = 'external_mcp';
+  apply.click();
+  const staleBlocked = apply.disabled && !root.querySelector('.workspace-reader-frame');
+  button('Cancel graph selection').click();
+  button('Open agent workspace').click();
+  const normal = root.querySelectorAll('.workspace-roster input').find(input => input.dataset.agent === 'LocalWaiter');
+  normal.checked = true;
+  normal.onchange();
+  root.querySelector('.workspace-picker-actions .workspace-commit').click();
+  const frame = root.querySelector('.workspace-reader-frame');
+  const binding = frame && sandbox.OrreryMobileWorkspace.viewFor(frame);
+  const explicitOrdinary = binding?.name === 'LocalWaiter' && binding.identity?.mail_agent_id === 2;
+  console.log(JSON.stringify({names, blocked, ambiguousBlocked, accepted, staleBlocked, explicitOrdinary}));
+})();
+""",
+        before_start="""
+localSnapPayload.agents.push({name:'LocalWaiter', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:43});
+localSnapPayload.agents.push({name:'FixtureMCP', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:42});
+""",
+    )
+    assert got == {"names": ["LocalAlpha", "LocalWaiter"], "blocked": True, "ambiguousBlocked": True, "accepted": True, "staleBlocked": True, "explicitOrdinary": True}
+
+
 def test_mobile_ui_count_strip_grouped_headers_and_remote_reader_wiring() -> None:
     got = _mobile_ui(
         """
