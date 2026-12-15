@@ -323,6 +323,39 @@ def test_turn_skips_replacement_between_inventories_then_recovers(monkeypatch, s
     assert sample["generation"] == server._provider_generation(current)
 
 
+@pytest.mark.parametrize("http_first", [False, True])
+@pytest.mark.parametrize("change", [{}, {"session_id": "$2"}, {"pane_pid": 18},
+                                    {"server_pid": "24"}, {"server_pid": "24", "pane_pid": 18}])
+def test_startup_stall_belongs_to_the_first_roster_generation(monkeypatch, startup_monitor, change, http_first):
+    first = dict(created=1, session_id="$1", pane_pid=17, server_pid="23")
+    current = {**first, **change}
+    inventories = iter([first, current, current, current])
+    startup = server._TurnStallStartup()
+    monkeypatch.setattr(server, "_turn_stall_startup", startup)
+    monkeypatch.setattr(server, "_TURN_STALL_STARTUP_GRACE", 0)
+    monkeypatch.setattr(server, "_display_tmux_identity", lambda: None)
+    monkeypatch.setattr(server, "tmux_state", lambda: {"FixtureChild": next(inventories)})
+
+    def build(history_days=server.HISTORY_DAYS_DEFAULT, **options):
+        server._display_tmux_state()
+        return [startup_monitor]
+
+    monkeypatch.setattr(server, "build_agents", build)
+    if http_first:
+        body = server._roster_response_body(server._AGENTS_REUSE, server.HISTORY_DAYS_DEFAULT,
+                                            "live", startup=startup)
+        assert json.loads(body)["agents"] == [startup_monitor]
+    rows, _ = startup.first_rows(threading.Event())
+    monkeypatch.setattr(server, "_turn_stall_startup", None)
+    samples = server._stalled_turn_samples(rows)
+    assert [row["generation"] for row in samples] == ([] if change else [server._provider_generation(first)])
+    assert "_turn_generation" not in startup_monitor
+    assert json.loads(startup._answer.result()[2].body("live"))["agents"] == [startup_monitor]
+    [recovered] = server._stalled_turn_samples()
+    assert recovered["generation"] == server._provider_generation(current)
+    assert list(inventories) == []
+
+
 def test_samples_skip_a_stop_the_capacity_monitor_already_claimed(monkeypatch):
     monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": {"created": 1, "session_id": "s"}})
     monkeypatch.setattr(server, "build_agents", lambda *a, **k: [_row()])

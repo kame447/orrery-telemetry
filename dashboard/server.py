@@ -1699,6 +1699,12 @@ class _AgentsAnswer:
     """
 
     rotation = None
+    _turn_generations = None
+
+    def _startup_tmux(self):
+        sessions = _cached_display_tmux_state()
+        self._turn_generations = {name: _human_wait_generation(s) for name, s in sessions.items()}
+        return sessions
 
     def __init__(self, history_days: float | None, live_first: bool = False, *, rotation: bool = False) -> None:
         defer = live_first and not GLOBAL_MODE and not FRESH_MODE
@@ -1708,7 +1714,8 @@ class _AgentsAnswer:
                 read_claude=context_observation.claude_context, read_launches=_rotation_launch_revisions,
                 read_panes=_rotation_active_panes, clock=time.time,
             )
-        with _display_observation_scope():
+        reader = self._startup_tmux if defer and _turn_stall_startup is not None else None
+        with _display_observation_scope(tmux_reader=reader):
             self.payload = {"ts": int(time.time()), "history_days": history_days}
             if self.rotation is not None:
                 self.payload.update(
@@ -1844,7 +1851,12 @@ class _TurnStallStartup:
                 source, generation, answer = result
                 with source._lock:
                     if generation == source._generation:
-                        return answer.payload["agents"], grace
+                        rows = answer.payload["agents"]
+                        if answer._turn_generations is not None:
+                            # Add the witness to private copies, never the shared HTTP rows.
+                            rows = [dict(row, _turn_generation=answer._turn_generations.get(row["name"]))
+                                    for row in rows if row.get("act_state") == "stalled"]
+                        return rows, grace
         return None, grace
 
     def _publish(self, reuse, capture):
@@ -11390,6 +11402,8 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
             if not current or _human_wait_generation(current) != _human_wait_generation(session):
                 continue
         elif row.get("created") != session.get("created"):
+            continue
+        elif "_turn_generation" in row and row["_turn_generation"] != _human_wait_generation(session):
             continue
         program = row.get("program") or ""
         registration = _resume_registration(name, {program} if program else None)
