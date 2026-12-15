@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import datetime as dt
+import errno
 import json
 import os
 from pathlib import Path
@@ -278,6 +279,27 @@ def test_unsafe_or_unknown_settings_file_is_refused(env, monkeypatch):
 
 
 # --- apply: settings file and launchd job -----------------------------------
+
+def test_failed_settings_save_closes_temp_file_and_preserves_previous_value(tmp_path, monkeypatch):
+    path = tmp_path / 'mobile.json'
+    ms.save({'send': False}, path)
+    original = path.read_bytes()
+    failed_fd = None
+
+    def fail_mode(fd, mode):
+        nonlocal failed_fd
+        failed_fd = fd
+        raise OSError('mode not set')
+
+    monkeypatch.setattr(os, 'fchmod', fail_mode)
+    with pytest.raises(OSError, match='mode not set'):
+        ms.save({'send': True}, path)
+    with pytest.raises(OSError) as exc:
+        os.fstat(failed_fd)
+    assert exc.value.errno == errno.EBADF
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
 
 def test_turning_on_writes_a_private_file_and_a_job_that_runs_the_reader_with_it(env):
     result = turn_on()

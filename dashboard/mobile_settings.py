@@ -121,9 +121,9 @@ def save(settings: dict, path: Path | None = None) -> None:
     data = (json.dumps(_check(settings), indent=2, sort_keys=True) + '\n').encode()
     fd, temporary = tempfile.mkstemp(prefix='.mobile.', dir=path.parent)
     try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, data)
-        os.close(fd)
+        with os.fdopen(fd, 'wb') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
         os.replace(temporary, path)
     except BaseException:
         try:
