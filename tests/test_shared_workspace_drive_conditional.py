@@ -290,3 +290,53 @@ def test_two_concurrent_saves_of_same_ticket_cannot_duplicate_upload(rig,monkeyp
         assert saving.result(timeout=3) == provider.rev
     assert editor.save_and_release(lease,operation,b"edited") == provider.rev
     assert provider.uploads == 1
+
+
+@pytest.mark.parametrize("phase", ["upload", "confirm"])
+def test_slow_save_only_blocks_the_same_file(rig, monkeypatch, phase):
+    provider,catalog,editor = rig
+    catalog.files[C] = "file-2"
+    # Independent file contents, same edit authority.
+    other = Editor(editor.path,catalog,ConditionalDrive(Provider()))
+    lease = editor.acquire(A,"Mac")
+    entered, release = Event(), Event()
+    original = getattr(editor.drive,phase)
+    def pause(*args):
+        entered.set()
+        assert release.wait(3)
+        return original(*args)
+    monkeypatch.setattr(editor.drive,phase,pause)
+    with ThreadPoolExecutor(2) as pool:
+        saving = pool.submit(editor.save_and_release,lease,op(),b"first")
+        try:
+            assert entered.wait(2)
+            with pytest.raises(Busy):
+                pool.submit(other.acquire,B,"lab").result(timeout=1)
+            second = pool.submit(other.acquire,C,"lab").result(timeout=1)
+            pool.submit(other.save_and_release,second,op(),b"second").result(timeout=1)
+            assert not saving.done()
+        finally:
+            release.set()
+        assert saving.result(timeout=3) == provider.rev
+    assert other.acquire(C,"next").data == b"second"
+    assert editor.acquire(B,"next").data == b"first"
+
+
+def test_reverse_order_acquisitions_return_busy_without_waiting_for_release(rig):
+    _,catalog,editor = rig
+    catalog.files[C] = "file-2"
+    first = editor.acquire(A,"Mac")
+    second = editor.acquire(C,"lab")
+    ready = Barrier(2)
+    def attempt(resource,client):
+        ready.wait(timeout=2)
+        return editor.acquire(resource,client)
+    with ThreadPoolExecutor(2) as pool:
+        requests = [pool.submit(attempt,C,"Mac"),pool.submit(attempt,B,"lab")]
+        try:
+            for request in requests:
+                with pytest.raises(Busy):
+                    request.result(timeout=1)
+        finally:
+            assert editor.abandon(first)
+            assert editor.abandon(second)
