@@ -1383,6 +1383,7 @@ def test_roster_context_with_same_name_in_another_project(binding_env, monkeypat
                         lambda *_: ({}, {AGENT: {key: local}}))
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
     monkeypatch.setattr(server, "_tmux_row_state", lambda *_: ("codex", "agent", True, None))
+    roster_runtime = server._roster_runtime
     monkeypatch.setattr(server, "_roster_runtime", lambda *_: {"ctx_used": None})
     monkeypatch.setattr(server, "_card_process_permissions", lambda *_: {})
     monkeypatch.setattr(server, "_permission_resident_reason", lambda *_, **__: "")
@@ -1436,6 +1437,7 @@ def test_roster_context_with_same_name_in_another_project(binding_env, monkeypat
     monkeypatch.setattr(server, "_agent_process_alive", lambda *_: True)
     pane_context = 12 if evidence == "index-unavailable" else None
     monkeypatch.setattr(server, "_agent_runtime", lambda *_: {"ctx_used": pane_context})
+    monkeypatch.setattr(server, "_roster_runtime", roster_runtime)
     if evidence == "index-unavailable":
         # A scoped fallback lookup still succeeds without the collision index.
         monkeypatch.setattr(server, "_batched_registrations", lambda: None)
