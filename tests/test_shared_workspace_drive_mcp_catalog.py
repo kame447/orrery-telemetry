@@ -192,3 +192,73 @@ def test_old_metadata_contract_without_trashed_cannot_enable_resolution(rig):
     call.rows["root"].pop("trashed")
     with pytest.raises(Unverified):
         McpCatalog(call,roots,pins).resolve(A)
+
+
+def private_head(**changes):
+    return dict(id="file", mimeType=MIME, parents=["sub"], ownedByMe=True,
+                trashed=False, shared=False, headRevisionId="revision-2") | changes
+
+
+def test_private_head_confirms_saved_blob_without_downloading_historical_revision(tmp_path, rig):
+    call, roots, pins = rig
+
+    def live_tools(name, args):
+        assert "revisionId" not in args  # A blob revision need not be kept forever.
+        return call(name, args)
+
+    editor = open_editor(tmp_path/"authority.sqlite", live_tools, roots, pins,
+                         read_private_head=lambda file_id: private_head(id=file_id))
+    lease = editor.acquire(A, "Mac")
+    with pytest.raises(Busy):
+        editor.acquire(B, "lab")
+    assert editor.save_and_release(lease, uuid4().hex, b"updated") == "revision-2"
+    assert editor.acquire(B, "lab").data == b"updated"
+
+
+def test_wrong_current_head_holds_lease_and_rechecks_receipt_without_upload(tmp_path, rig):
+    from experiments.shared_workspace.coordinator import Uncertain
+
+    call, roots, pins = rig
+    head = private_head(headRevisionId="different-revision")
+    editor = open_editor(tmp_path/"authority.sqlite", call, roots, pins,
+                         read_private_head=lambda _: head)
+    lease = editor.acquire(A, "Mac")
+    op = uuid4().hex
+    with pytest.raises(Uncertain, match="not confirmed"):
+        editor.save_and_release(lease, op, b"updated")
+    with pytest.raises(Busy):
+        editor.acquire(B, "lab")
+    head["headRevisionId"] = "revision-2"
+    assert editor.save_and_release(lease, op, b"updated") == "revision-2"
+    assert editor.acquire(B, "lab").data == b"updated"
+    assert [name for name, _ in call.calls].count("upload_file_revision") == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"shared": True}, {"shared": None}, {"driveId": "shared-drive"},
+    {"ownedByMe": False}, {"parents": ["sub", "other"]}, {"trashed": True},
+    {"id": "other"}, {"mimeType": FOLDER}, {"headRevisionId": ""},
+])
+def test_private_head_rejects_unverified_scope_before_upload(tmp_path, rig, change):
+    call, roots, pins = rig
+    editor = open_editor(tmp_path/"authority.sqlite", call, roots, pins,
+                         read_private_head=lambda _: private_head(**change))
+    lease = editor.acquire(A, "Mac")
+    with pytest.raises(Unverified, match="private Drive"):
+        editor.save_and_release(lease, uuid4().hex, b"updated")
+    assert all(name != "upload_file_revision" for name, _ in call.calls)
+    assert editor.abandon(lease)  # No upload intent was recorded.
+
+
+def test_private_head_changes_in_confirmation_hold_lease(tmp_path, rig):
+    from experiments.shared_workspace.coordinator import Uncertain
+
+    call, roots, pins = rig
+    evidence = iter([private_head(), private_head(), private_head(parents=["other"])])
+    editor = open_editor(tmp_path/"authority.sqlite", call, roots, pins,
+                         read_private_head=lambda _: next(evidence))
+    lease = editor.acquire(A, "Mac")
+    with pytest.raises(Uncertain, match="not confirmed"):
+        editor.save_and_release(lease, uuid4().hex, b"updated")
+    with pytest.raises(Busy):
+        editor.acquire(B, "lab")

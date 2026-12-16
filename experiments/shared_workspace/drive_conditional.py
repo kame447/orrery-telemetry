@@ -11,7 +11,7 @@ import re
 import uuid
 
 from .coordinator import Busy, Conflict, Uncertain, digest, transaction
-from .drive_catalog import MAX_BYTES, Unverified, is_blob, resource_name, valid_id
+from .drive_catalog import MAX_BYTES, Unverified, is_blob, parent_of, resource_name, valid_id
 
 
 def opaque(value):
@@ -83,6 +83,10 @@ class ConditionalDrive:
             raise Unverified("file changed while reading")
         return before, data
 
+    def validate_upload(self, lease):
+        if self.metadata(lease.file_id, lease.mime).etag != lease.etag:
+            raise Conflict("canonical version changed")
+
     def upload(self, lease, data):
         if len(data) > MAX_BYTES:
             raise ValueError("file exceeds experiment size bound")
@@ -104,6 +108,40 @@ class ConditionalDrive:
         return (digest(self.download(current, revision)) == expected
                 and digest(self.download(current)) == expected
                 and self.metadata(file_id, mime) == current)
+
+
+class PrivateHeadDrive(ConditionalDrive):
+    """Prove the receipt through the current private blob, not a retained revision."""
+
+    def __init__(self, call, read_private_head):
+        super().__init__(call)
+        self.read_private_head = read_private_head
+
+    def _head(self, file_id, mime):
+        row = self.read_private_head(file_id)
+        if (not isinstance(row, dict) or row.get("id") != file_id
+                or row.get("mimeType") != mime or row.get("trashed") is not False
+                or row.get("ownedByMe") is not True or row.get("shared") is not False
+                or row.get("driveId") is not None or not opaque(row.get("headRevisionId"))):
+            raise Unverified("private Drive head metadata unavailable")
+        try:
+            return row["headRevisionId"], parent_of(row)
+        except Unverified as exc:
+            raise Unverified("private Drive parent metadata unavailable") from exc
+
+    def validate_upload(self, lease):
+        self._head(lease.file_id, lease.mime)
+        super().validate_upload(lease)
+
+    def confirm(self, file_id, mime, revision, etag, data):
+        current = self.metadata(file_id, mime)
+        if current.etag != etag or current.size != len(data):
+            return False
+        head = self._head(file_id, mime)
+        return (head[0] == revision
+                and digest(self.download(current)) == digest(data)
+                and self.metadata(file_id, mime) == current
+                and self._head(file_id, mime) == head)
 
 
 class Editor:
@@ -212,8 +250,7 @@ class Editor:
             # the write intent durable. The provider etag handles later races.
             if self._resolve(lease.resource) != (lease.file_id,lease.mime):
                 raise Conflict("resource mapping changed")
-            if self.drive.metadata(lease.file_id,lease.mime).etag != lease.etag:
-                raise Conflict("canonical version changed")
+            self.drive.validate_upload(lease)
             with transaction(self.path) as db:
                 phase, receipt = self._save_state(db,lease,operation,checksum,identity)
                 if phase == "complete":

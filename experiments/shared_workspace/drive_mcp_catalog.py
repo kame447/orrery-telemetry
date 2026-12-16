@@ -6,7 +6,7 @@ must also match an explicit operator-selected file ID within the share.
 """
 from .coordinator import resource_name
 from .drive_catalog import Catalog, MAX_PAGES, SHORTCUT, Unverified, metadata, parent_of, valid_id
-from .drive_conditional import ConditionalDrive, Editor
+from .drive_conditional import ConditionalDrive, Editor, PrivateHeadDrive
 
 
 def mcp_metadata(row, expected_id):
@@ -125,6 +125,8 @@ class McpCatalog(Catalog):
         return proof, data
 
 
-def open_editor(database, call, roots, pins):
-    """One injected, already-authorized client. No transport or token fallback."""
-    return Editor(database, McpCatalog(call, roots, pins), ConditionalDrive(call))
+def open_editor(database, call, roots, pins, *, read_private_head=None):
+    """Use authorized clients for the same account. No token or transport fallback."""
+    drive = (ConditionalDrive(call) if read_private_head is None
+             else PrivateHeadDrive(call, read_private_head))
+    return Editor(database, McpCatalog(call, roots, pins), drive)
