@@ -28,6 +28,12 @@ def test_real_repo_four_shards_are_disjoint_complete_and_non_empty():
             assert set(shards[i]).isdisjoint(shards[j])
     assert sorted(path for shard in shards for path in shard) == all_files
 
+    weights, fallback = ci_shard_files.load_weights()
+    assert shards == ci_shard_files.partition_shards(all_files, 4, weights, fallback)
+    loads = [sum(weights.get(path, fallback) for path in shard) for shard in shards]
+    # Assigning each intact file to a lightest shard bounds the gap by one file.
+    assert max(loads) - min(loads) <= max(weights.get(path, fallback) for path in all_files)
+
 
 def test_discovery_inclusions_and_exclusions(tmp_path):
     included = [
