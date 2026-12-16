@@ -12310,9 +12310,10 @@ def _runtime_generation(created: int | None, session_id: str | None) -> str:
 
 
 def _runtime_cache_args(session: dict) -> tuple[int | None, str | None]:
-    """Scope the cache to the tmux server without changing persisted monitor IDs."""
+    """Scope cached screens to the active pane without changing persisted monitor IDs."""
     sid, pid = session.get("session_id"), session.get("server_pid")
-    return session.get("created"), f"{pid}/{sid}" if pid and sid else sid
+    pane = session.get("pane_pid") or 0
+    return session.get("created"), f"{pid}/{sid}/{pane}" if pid and sid else sid
 
 
 def _prune_runtime_cache(sessions: dict[str, dict]) -> None:

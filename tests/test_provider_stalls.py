@@ -388,7 +388,8 @@ def test_sampler_uses_shared_capture_and_session_parent(monkeypatch, sampler_ses
     assert rows == [sample(10)]
 
 
-def test_sampler_discards_old_capture_after_same_second_server_restart(monkeypatch, sampler_session):
+@pytest.mark.parametrize("change", [{"server_pid": "24"}, {"pane_pid": 18}])
+def test_sampler_discards_old_capture_after_same_second_replacement(monkeypatch, sampler_session, change):
     from dashboard import server
     screens = iter([CAPACITY, WORK])
     for cache in ("_rt_cache", "_provider_captures", "_human_wait_captures", "_NATIVE_CONTEXT_CACHE"):
@@ -398,7 +399,7 @@ def test_sampler_discards_old_capture_after_same_second_server_restart(monkeypat
     [first] = server._provider_stall_samples()
     assert first["evidence"]["state"] == "capacity"
     assert server._provider_stall_samples() == [first]
-    sampler_session["server_pid"] = "24"
+    sampler_session.update(change)
     server._prune_runtime_cache({"ChildCurie": sampler_session})
     [current] = server._provider_stall_samples()
     assert current["evidence"]["state"] == "work"
