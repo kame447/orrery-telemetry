@@ -40,10 +40,7 @@ AGY_STEER_STATE = "@orrery-agy-steer-state"
 AGY_STEER_CHECK_INTERVAL = .25
 AGY_STEER_RENEW_NS = 2_500_000_000
 AGY_STEER_OBSERVATION_NS = 5_000_000_000
-# An empty queue omits pending_input_count. With an unverified version, an
-# omitted field alone cannot establish that it reports pending input at all.
-AGY_STEER_STATUS_VERSIONS = ("1.5.21", "1.5.22", "1.5.27", "1.5.28")
-# Other versions get "v1:unsupported-version:<version>" in the same option. It
+# Unsupported versions get "v1:unsupported-version:<version>" in the same option. It
 # lets the host name the refusal and never authorizes a key. Only plain
 # version numbers are published, so the value stays one tmux argument.
 AGY_STEER_VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,6}){1,3}")
@@ -70,7 +67,7 @@ ACTIVITY = {"idle": "wait", "working": "work", "tool_use": "work",
             "reviewing": "ask"}
 CONVERSATION_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 # Keep in step with the session-bound proxy exposed to Codex children.
-MAIL_TOOLS = ("bootstrap", "fetch_inbox", "send_message", "reply_message",
+MAIL_TOOLS = ("bootstrap", "fetch_inbox", "send_message", "reply_message", "send_sticker",
               "acknowledge_message", "reserve_files", "renew_reservations",
               "release_reservations", "runtime_status", "show_files", "whois")
 # Parentless launches get the wider Mail surface; children keep MAIL_TOOLS.
@@ -304,6 +301,12 @@ def _revoke_failed_steer_observation(env, path, observed_ns, observation=None):
         _withdraw_steer_proof(env)
 
 
+def _supports_agy_steer(version):
+    # Empty queues omit pending_input_count. Recheck that contract for each new minor.
+    match = isinstance(version, str) and re.fullmatch(r"1\.5\.([1-9][0-9]{1,5})", version)
+    return bool(match) and int(match[1]) >= 21
+
+
 def _observe_steer_status(env, payload):
     path = env.get("AGENTSTACK_GEMINI_STEER_READY")
     if not path:
@@ -312,11 +315,11 @@ def _observe_steer_status(env, payload):
     observed_ns = time.monotonic_ns()
     pending = payload.get("pending_input_count", 0)
     version = payload.get("version")
-    unsupported = (payload.get("product") == "antigravity" and isinstance(version, str)
-                   and version not in AGY_STEER_STATUS_VERSIONS
+    antigravity = payload.get("product") == "antigravity"
+    supported = antigravity and _supports_agy_steer(version)
+    unsupported = (antigravity and not supported and isinstance(version, str)
                    and AGY_STEER_VERSION.fullmatch(version) is not None)
-    ready = (payload.get("product") == "antigravity"
-             and version in AGY_STEER_STATUS_VERSIONS
+    ready = (supported
              and payload.get("agent_state") in ("working", "tool_use")
              and type(pending) is int and pending == 0
              and payload.get("tool_confirmation_pending", False) is False
@@ -741,7 +744,7 @@ def _prompt_with_mcp_tools(prompt, *, managed_mail, parent, browser_mode):
     return "\n\n".join([*instructions, prompt])
 
 
-def terminal_settings(home, sandbox: bool | None):
+def terminal_settings(home, sandbox: bool | None, *, child_browser=False):
     try:
         configured = json.loads((home / ".gemini/antigravity-cli/settings.json").read_text())
     except (OSError, ValueError):
@@ -754,7 +757,10 @@ def terminal_settings(home, sandbox: bool | None):
     if sandbox is False:
         # Auto requires the terminal sandbox. Allow shell commands in
         # accept-edits mode while preserving higher-priority deny and ask rules.
-        allow = list(dict.fromkeys([*permissions.get("allow", ()), "command(*)"]))
+        grants = ["command(*)"]
+        if child_browser and all("execute_url(*)" not in permissions.get(key, ()) for key in ("deny", "ask")):
+            grants.append("execute_url(*)")
+        allow = list(dict.fromkeys([*permissions.get("allow", ()), *grants]))
         permissions = {**permissions, "allow": allow}
     settings = {}
     if sandbox is not None:
@@ -803,7 +809,12 @@ def command(plan, cwd, *, prompt=None, conversation=None, config_dir=None, scree
     standalone = plan.get("standalone") is True
     sandbox = _terminal_sandbox(standalone)
     home = Path.home()
-    settings = terminal_settings(home, sandbox)
+    if selection is None:
+        selection = _tool_selection(plan)
+    if screen_mode is None:
+        screen_mode = child_tools.screen_mode(selection)
+    browser_rules = _managed_browser_approval_rules(home, cwd, config_dir, selection, screen_mode)
+    settings = terminal_settings(home, sandbox, child_browser=not standalone and bool(browser_rules))
     if steer_mode is not None:
         # Pass the observed delivery setting to agy itself so the launch uses
         # the same mode as the proof, even if settings.json changes at exec.
@@ -814,10 +825,6 @@ def command(plan, cwd, *, prompt=None, conversation=None, config_dir=None, scree
         "command": shlex.join([plan["python"], str(Path(__file__).resolve()), "status"]),
     }
     permissions = settings["permissions"]
-    if selection is None:
-        selection = _tool_selection(plan)
-    if screen_mode is None:
-        screen_mode = child_tools.screen_mode(selection)
     screen_permissions = []
     if screen_mode in ("view", "control"):
         screen_policy = child_tools._screen_state()
@@ -832,8 +839,7 @@ def command(plan, cwd, *, prompt=None, conversation=None, config_dir=None, scree
     managed_rules = mail_rules + screen_permissions
     if standalone:
         managed_rules = [rule for rule in managed_rules if rule not in explicit]
-    managed_rules.extend(rule for rule in _managed_browser_approval_rules(home, cwd, config_dir, selection, screen_mode)
-                         if rule not in explicit)
+    managed_rules.extend(rule for rule in browser_rules if rule not in explicit)
     settings["permissions"] = {**permissions, "allow": list(dict.fromkeys(
         [*permissions.get("allow", ()), *managed_rules]
     ))}
@@ -1491,7 +1497,7 @@ def _user_instruction_alternatives():
     install, renderer, shared = _user_instruction_source()
     projects = {os.environ.get("AGENTSTACK_PROJECT_KEY", ""),
                 os.environ.get("AGENTSTACK_LEGACY_PROJECT_KEY", "")}
-    sources = {shared}
+    sources = {shared, *renderer["previous_sticker_templates"](shared)}
     try:
         catalog = json.loads((_home() / "bin/lib/instruction_templates.json").read_bytes())
     except (OSError, ValueError):
@@ -1550,9 +1556,25 @@ def check_user_instructions(path):
     return 1
 
 
+def _write_user_instructions_atomic(renderer, install, entry, original, updated):
+    target = Path(entry["resolved_path"])
+    entry["before_sha256"] = renderer["sha"](original) if original is not None else None
+    backup = None
+    if original is not None and renderer["_drvfs_metadata"](target, target.lstat()) is not None:
+        parent = install / "runtime/instruction-backups"
+        renderer["private_dir"](parent)
+        with tempfile.NamedTemporaryFile(dir=parent, prefix="agy-", delete=False) as saved:
+            saved.write(original)
+            saved.flush()
+            os.fsync(saved.fileno())
+            backup = saved.name
+    renderer["atomic"](target, updated, entry=entry, backup=backup)
+
+
 def configure_user_instructions(path, mode):
     if mode == "uninstall" and not path.is_file():
         return
+    install = Path(os.environ.get("AGENTSTACK_HOME") or _home())
     renderer, block = user_instructions_block()
     entry, original = renderer["snapshot"](path)
     original_bytes = original or b""
@@ -1570,18 +1592,7 @@ def configure_user_instructions(path, mode):
         return
     if updated == original_bytes:
         return
-    target = Path(entry["resolved_path"])
-    entry["before_sha256"] = renderer["sha"](original) if original is not None else None
-    backup = None
-    if original is not None and renderer["_drvfs_metadata"](target, target.lstat()) is not None:
-        parent = install / "runtime/instruction-backups"
-        renderer["private_dir"](parent)
-        with tempfile.NamedTemporaryFile(dir=parent, prefix="agy-", delete=False) as saved:
-            saved.write(original)
-            saved.flush()
-            os.fsync(saved.fileno())
-            backup = saved.name
-    renderer["atomic"](target, updated, entry=entry, backup=backup)
+    _write_user_instructions_atomic(renderer, install, entry, original, updated)
 
 
 def _hook_document(event, cwd, mode, inputs, *, reservation_target=None):

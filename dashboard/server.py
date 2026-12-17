@@ -259,7 +259,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX_HTML = os.path.join(HERE, "index.html")
 THEME_ASSETS = {
     **{"/"+name:(os.path.join(HERE,name),"text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8") for name in ("global_ui.js","global_ui.css","mail_flow.js","mail_flow.css","mail_node_reader.js","mail_node_reader.css","local_model_makers.js","network_node.js","network_core.js","network_graph.css","runtime_node.js","operator_session.js","mail_controller.js","operation_controller.js")},
-    **{"/assets/"+name: (os.path.join(HERE,"assets",name), "image/svg+xml") for name in ("anthropic.svg","openai.svg","google.svg","orbit.svg","orbit-light.svg",*LOCAL_MAKER_ASSETS)},
+    **{"/assets/"+name: (os.path.join(HERE,"assets",name), "image/svg+xml") for name in ("anthropic.svg","openai.svg","google.svg","dot.svg","orbit.svg","orbit-light.svg",*LOCAL_MAKER_ASSETS)},
     "/theme_core.js": (os.path.join(HERE, "theme_core.js"), "text/javascript; charset=utf-8"),
     "/theme_controller.js": (
         os.path.join(HERE, "theme_controller.js"),
@@ -2290,6 +2290,124 @@ def _owned_private_json(path: pathlib.Path, *, limit: int = 1_048_576) -> dict:
     return value
 
 
+def _owned_private_dot_json(path: pathlib.Path, *, limit: int = 1_048_576) -> dict:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1
+        ):
+            raise ValueError("unsafe dot runtime manifest")
+        raw = os.read(descriptor, limit + 1)
+    finally:
+        os.close(descriptor)
+    if len(raw) > limit:
+        raise ValueError("dot runtime manifest too large")
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("dot runtime manifest object required")
+    return value
+
+
+def _dot_bridge_manifests(exclude_paths: set[str] | None = None) -> list[tuple[str, pathlib.Path, dict]]:
+    """Validated event-sink runtime manifests under RUNTIME_DIR/persistent."""
+    project_key = _project_key()
+    if not project_key:
+        return []
+    directory = pathlib.Path(RUNTIME_DIR) / "persistent"
+    if directory.is_symlink():
+        return []
+    try:
+        entries = sorted(directory.glob("*.json"))
+    except OSError:
+        return []
+    if not entries:
+        return []
+    candidates: list[tuple[str, pathlib.Path, dict]] = []
+    for path in entries:
+        try:
+            if path.is_symlink():
+                continue
+            if exclude_paths and os.path.realpath(path) in exclude_paths:
+                continue
+            value = _owned_private_dot_json(path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        name = value.get("name")
+        saved_project = value.get("project_key")
+        project_matches = (
+            isinstance(saved_project, str)
+            and (_INSTANCE_SCOPE.project_matches(saved_project, project_key)
+                 if _INSTANCE_SCOPE is not None else saved_project == project_key)
+        )
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+            or path.name != f"{name}.json"
+            or value.get("kind") != "orrery-persistent-runtime-v1"
+            or value.get("interaction") != "event-sink"
+            or value.get("bridge_contract") != "orrery-event-sink-v1"
+            or not project_matches
+            or not isinstance(value.get("server_instance_id"), str)
+            or not value.get("server_instance_id")
+        ):
+            continue
+        agent_id = value.get("agent_id")
+        pid = value.get("pid")
+        if (
+            type(agent_id) is not int
+            or type(pid) is not int
+            or not 0 < pid < 2**31
+        ):
+            continue
+        candidates.append((name, path, value))
+    if not candidates:
+        return []
+    try:
+        with _db() as connection:
+            instance_row = connection.execute(
+                "SELECT instance_id FROM mail_instances WHERE id = 1"
+            ).fetchone()
+            agent_rows = connection.execute(
+                """
+                SELECT a.id, a.name
+                  FROM agents a
+                  JOIN projects p ON p.id = a.project_id
+                 WHERE p.human_key = ?
+                """,
+                (project_key,),
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        return []
+    if (
+        instance_row is None
+        or not isinstance(instance_row[0], str)
+        or not instance_row[0]
+    ):
+        return []
+    server_instance_id = instance_row[0]
+    valid_agents = {
+        (row[0], row[1])
+        for row in agent_rows
+        if type(row[0]) is int and isinstance(row[1], str)
+    }
+    manifests: list[tuple[str, pathlib.Path, dict]] = []
+    for name, path, value in candidates:
+        if (
+            value.get("server_instance_id") != server_instance_id
+            or (value["agent_id"], name) not in valid_agents
+        ):
+            continue
+        manifests.append((name, path, value))
+    return manifests
+
+
 def _persistent_profiles() -> dict[str, list[dict]]:
     """Return validated persistent profiles for display and bridge liveness.
 
@@ -2471,6 +2589,7 @@ def _live_persistent_pids(pids: set[int]) -> set[int]:
 class _RunningPersistentBridge:
     agent_id: int
     pid: int
+    dot: bool = False
 
 
 def _verified_persistent_bridges(profiles: dict[str, list[dict]]) -> dict[str, list[_RunningPersistentBridge]]:
@@ -2481,9 +2600,17 @@ def _verified_persistent_bridges(profiles: dict[str, list[dict]]) -> dict[str, l
         ))
         for name, records in profiles.items()
     }
+    headless_paths = set()
+    for candidates in manifests.values():
+        for path, _manifest in candidates:
+            try:
+                headless_paths.add(os.path.realpath(path))
+            except (OSError, ValueError):
+                continue
+    dot_manifests = _dot_bridge_manifests(headless_paths)
     live = _live_persistent_pids({
         manifest["pid"] for candidates in manifests.values() for _, manifest in candidates
-    })
+    } | {manifest["pid"] for _, _, manifest in dot_manifests})
     bridges: dict[str, list[_RunningPersistentBridge]] = defaultdict(list)
     for name, candidates in manifests.items():
         for path, manifest in candidates:
@@ -2493,6 +2620,12 @@ def _verified_persistent_bridges(profiles: dict[str, list[dict]]) -> dict[str, l
                 "AGENTSTACK_PERSISTENT_RUNTIME_MANIFEST": str(path),
             }) is True:
                 bridges[name].append(_RunningPersistentBridge(manifest["agent_id"], pid))
+    for name, path, manifest in dot_manifests:
+        pid = manifest["pid"]
+        if pid in live and agent_process.environment_matches(pid, {
+            "ORRERY_DOT_RUNTIME_MANIFEST": os.path.realpath(path),
+        }) is True:
+            bridges[name].append(_RunningPersistentBridge(manifest["agent_id"], pid, dot=True))
     return dict(bridges)
 
 
@@ -3174,7 +3307,6 @@ def _decode_dsh(state, session_id):
 def _card_child_state(directory: Path, name: str, registration: dict) -> dict:
     state = _card_private_mapping(directory / f"{name}.json")
     if (state.get("launch_origin") != "child"
-            or state.get("tools_change_generation")
             or os.path.lexists(directory / f".{name}.registration-pending.json")
             or os.path.lexists(directory / f".{name}.legacy-migration.json")):
         return {}
@@ -3182,6 +3314,10 @@ def _card_child_state(directory: Path, name: str, registration: dict) -> dict:
         _child_resume_module()._validate_identity(
             state, agent_name=name, agent_id=registration["agent_id"],
             project_key=registration["project_key"], program=registration["program"])
+        if state.get("tools_change_generation"):
+            if not _confirm_late_resume(directory, name, registration, state):
+                return {}
+            state.pop("tools_change_generation")
     except ValueError:
         return {}
     return state
@@ -3388,6 +3524,7 @@ def _session_context_fields(row, session, registration, provenance, *, include_o
 
 def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, screen_launch=None, process_tree=None,
                        rotation_evidence=None, include_decode=True, include_codex_cwd=True):
+    native_servers_known = False
     name, program = row["name"], row.get("program")
     channels = (program in {"claude", "claude-code"}
                 and _uses_claude_channels(session.get("pane_pid"), process_tree))
@@ -3553,6 +3690,8 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
                 cwd = cwd or agent_card.absolute_cwd(launch.get("cwd"))
                 model = agent_card.native_model_id(launch.get("model") or registration.get("model"))
                 effort, effort_extra = _native_effort_card(launch, state, effort, row.get("running"))
+                if hasattr(resume, "native_approval") and not state.get("tools_change_generation"):
+                    effort_extra["approval_mode"] = resume.native_approval(launch)
                 if kind == "dsh":
                     decode = _decode_dsh(state, row.get("history_session_id"))
                 try:
@@ -3572,10 +3711,12 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
                     servers = plan.get("servers", {})
                     isolated = plan.get("inherit") is False and bool(spec and spec["base"] == "mail-only")
                     managed_screen = _child_tools_module().screen_mode(spec) is not None
+                    native_servers_known = isinstance(servers, dict) and "servers" in plan
             else:
                 spec = None
         computer, browser = agent_card.tool_permissions(
-            spec, servers if isinstance(servers, dict) else {}, chrome=chrome, isolated=isolated)
+            spec, servers if isinstance(servers, dict) else {}, chrome=chrome, isolated=isolated,
+            native_servers_known=native_servers_known)
         if browser is None and codex_browser_off:
             browser = False
         if kind == "claude" and spec and spec.get("browser_disabled"):
@@ -3605,6 +3746,8 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
     observed = agent_card.antigravity_tool_permissions(None) if kind == "antigravity" else {}
     if spec is not None:
         selected = spec["tools"]
+        if kind == "hermes" and launch.get("hermes_permission") in ("workspace-write", "danger-full-access"):
+            observed["_hermes_permission"] = launch["hermes_permission"]
         if computer is not None:
             observed["computer_use_source"] = "relay" if managed_screen and row.get("running") else "launch"
         if browser is not None:
@@ -4054,7 +4197,7 @@ _PERMISSION_CONTROL_FIELDS = (
     "running", "category", "permission_managed_launch", "parent_state", "parentless", "standalone",
     "permission_resume_reason", "permission_resume_supported", "history_binding", "history_session_id",
     "resume_capability", "computer_use_source", "browser_use_source", "permission_source",
-    "computer_use_reason", "browser_use_reason", "browser_mode", "browser_change_reason",
+    "computer_use_reason", "browser_use_reason", "browser_mode", "browser_change_reason", "approval_mode",
 )
 
 
@@ -4334,6 +4477,17 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                     row.update(category="agent", running=True)
                     if pane_row is None:
                         row["terminal"] = False
+                    if bridge.dot:
+                        row.update(
+                            provider="dot",
+                            effort_unavailable="unsupported",
+                            resume_capability="unsupported_provider",
+                            permission_resume_supported=False,
+                        )
+                        if _INSTANCE_SCOPE is not None:
+                            _add_mail_observation(row, r["id"], observed=True)
+                        else:
+                            row["observation"] = {"state": "observed", "reason": None}
                 if not row["running"] and notice:
                     row.update(notice[1])
                 if row["category"] in {"retired", "gone"} and pane_row is None and r["name"] not in codex_apps:
@@ -4413,9 +4567,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             return {}, {}, {}
 
     @functools.cache
-    def browser_controls(browser_kind, configured):
+    def browser_controls(browser_kind, configured, standalone, hermes_permission):
         catalog = browser_catalog() if configured else (None, {}, {})
-        options, unavailable = _browser_control_options(browser_kind, *catalog)
+        options, unavailable = _browser_control_options(
+            browser_kind, *catalog, standalone=standalone, hermes_permission=hermes_permission)
         return options, unavailable, json.dumps(unavailable, sort_keys=True)
 
     @functools.cache
@@ -4696,7 +4851,11 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             record_card_timing("resume")
         browser_kind = "claude-code" if row.get("harness_kind") == "claude" else row.get("harness_kind")
         browser_catalog_loaded |= bool(row["permission_resume_supported"])
-        browser_options, browser_unavailable, browser_version = browser_controls(browser_kind, browser_catalog_loaded)
+        hermes_permission = row.pop("_hermes_permission", None)
+        if browser_kind == "hermes":
+            hermes_permission = os.environ.get("AGENTSTACK_HERMES_PERMISSION") or hermes_permission
+        browser_options, browser_unavailable, browser_version = browser_controls(
+            browser_kind, browser_catalog_loaded, row.get("parent_state") == "top", hermes_permission)
         cwd = row.get("cwd")
         computer_unavailable, computer_version = computer_controls(
             row.get("harness_kind"), row.get("computer_use_source"), cwd if isinstance(cwd, str) else None)
@@ -4707,7 +4866,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
 
         if stopped is not None:
             inputs = (tuple(row.get(field) for field in _PERMISSION_CONTROL_FIELDS), browser_options,
-                      browser_version, computer_version)
+                      browser_version, computer_version, hermes_permission)
             controls = _FINISHED_PERMISSION_CONTROLS.get(stopped.key, lambda: inputs, read_controls)
         else:
             controls = read_controls()
@@ -4719,6 +4878,15 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 reasons = dict.fromkeys(control["change_reason"] for control in controls.values() if control["change_reason"])
                 row.update(permission_resume_supported=False,
                            permission_resume_reason=" · ".join(reasons) or _PERMISSION_UNSUPPORTED)
+        if program == "orrery-dot":
+            row.update(provider="dot", resume_capability="unsupported_provider",
+                       permission_resume_supported=False)
+            if row.get("running") is True:
+                row.update(effort_unavailable="unsupported", terminal=False)
+                if _INSTANCE_SCOPE is not None:
+                    _add_mail_observation(row, row.get("mail_agent_id"), observed=True)
+                else:
+                    row["observation"] = {"state": "observed", "reason": None}
         if not deferred:
             record_card_timing("permissions")
         return row
@@ -5810,6 +5978,12 @@ def graph_payload(days: float, show_all: bool) -> dict:
         row["resume_capability"] = _resume_capability_for_row(
             row["name"], row.get("program") or "", category=category
         )
+        if row.get("program") == "orrery-dot":
+            row["provider"] = "dot"
+            row["resume_capability"] = "unsupported_provider"
+            if row.get("running") is True:
+                row.update(effort_unavailable="unsupported", terminal=False,
+                           observation={"state": "observed", "reason": None})
         row.update(_claude_row_mail_fields(row, category=category, session_state=sessions.get(row["name"], {})))
     cutoff = None if show_all else (mx or now_real) - days * 86400
     local_children = [(name, stamp) for name, stamp in local_candidates
@@ -5926,7 +6100,9 @@ def _is_wsl() -> bool:
 
 
 def _wsl_distro() -> str:
-    return os.environ.get("WSL_DISTRO_NAME", "").strip()
+    if distro := os.environ.get("WSL_DISTRO_NAME", "").strip():
+        return distro
+    return _wsl_anchor_module().distro_name() if _is_wsl() else ""
 
 
 def _auto_terminal() -> str:
@@ -6143,7 +6319,8 @@ def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
             launch_format += "|#{session_created}|#{pid}"
         staged[2:2] = ["-P", "-F", launch_format]
         wait_bin = shlex.quote(shutil.which("tmux") or "tmux")
-        staged[-1] = f"unset NO_COLOR; {wait_bin} wait-for {shlex.quote(channel)} || exit $?; " + staged[-1]
+        staged[-1] = (f"unset NO_COLOR; {wait_bin} wait-for {shlex.quote(channel)} || exit $?; "
+                      "unset AGENTSTACK_AUTO_OPEN_CHILD; " + staged[-1])
         creation_attempted = True
         result = subprocess.run(["env", "-u", "TMUX", "-u", "TMUX_PANE", "-u", "NO_COLOR", *staged],
                                 capture_output=True, text=True, timeout=8)
@@ -7180,7 +7357,7 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
                 servers=servers)
             tool_flags = tools_plan["flags"] if tools_plan is not None else tools.claude_native_screen_flags()
             if child_state.get("parent_agent"):
-                tool_flags = tools.claude_sandbox_flags(tool_flags, sandbox=_child_sandbox_mode() == "on")
+                tool_flags = tools.claude_sandbox_flags(tool_flags, sandbox=_child_sandbox_mode() == "on", cwd=cwd)
             flags = "".join(" " + shlex.quote(flag) for flag in tool_flags)
             inner = inner.replace(" --resume ", f" --mcp-config {shlex.quote(mcp_config)} --strict-mcp-config{flags} --resume ", 1)
         if not legacy:
@@ -7205,7 +7382,6 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     resume_environment = {
         "AGENT_NAME": session, "AGENTSTACK_RESERVED_IDENTITY": "1", "CLAUDECODE": "1",
         "AGENTSTACK_MAIL_DISABLED": "0", "AGENTSTACK_MAIL_DISABLED_REASON": "",
-        "AGENTSTACK_AUTO_OPEN_CHILD": _env_text("AGENTSTACK_AUTO_OPEN_CHILD", "1"),
         "AGENTSTACK_HOME": os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE),
         "AGENTSTACK_RUNTIME_DIR": RUNTIME_DIR, "AGENTSTACK_HOOKS_DIR": HOOKS_DIR,
         "AGENTSTACK_PROJECT_KEY": registration["project_key"],
@@ -8020,7 +8196,6 @@ def _launch_claude_conversation(session: str, sid: str, path: str, cwd: str, rea
                 "AGENT_NAME": session, "CLAUDECODE": "1", "AGENTSTACK_RESERVED_IDENTITY": "1",
                 "AGENTSTACK_MAIL_DISABLED": "1", "AGENTSTACK_MAIL_DISABLED_REASON": reason,
                 "AGENTSTACK_RUNTIME_DIR": RUNTIME_DIR, "AGENTSTACK_PROJECT_KEY": registration["project_key"],
-                "AGENTSTACK_AUTO_OPEN_CHILD": _env_text("AGENTSTACK_AUTO_OPEN_CHILD", "1"),
             }
             notice = fields["mail_message"] + " Do not register, recover credentials, or use Mail from this conversation."
             if fields.get("mail_remedy"):
@@ -8534,12 +8709,49 @@ def _resume_windows_interop(environment, tools, *, keep_interop=False):
             environment["WSL_INTEROP"] = interop
 
 
-def _await_native_permission_resume(session, program, sid, identity, generation, *, timeout=30):
+def _defer_permission_resume(module, session, generation, sid, launch):
+    if generation and hasattr(module, 'defer_tools_confirmation'):
+        try:
+            module.defer_tools_confirmation(Path(RUNTIME_DIR), session, generation, sid,
+                                            launch.get('tmux_identity', ''))
+        except (OSError, ValueError):
+            # An uncertain live launch must never enter startup rollback.
+            return
+
+
+def _confirm_late_resume(directory, name, registration, state):
+    program = state['program']
+    if program not in ('dsh', 'hermes', 'antigravity'):
+        return False
+    generation = state['tools_change_generation']
+    saved = _card_private_mapping(directory / f'.{name}.tools-change.json', limit=16384)
+    proof = saved.get('confirmation')
+    if (saved.get('phase') != 'ready' or saved.get('generation') != generation
+            or not isinstance(proof, dict)):
+        return False
+    sid, identity = proof.get('sid'), proof.get('tmux')
+    if not isinstance(sid, str) or not _PERMISSION_HISTORY_ID.fullmatch(sid) or not isinstance(identity, str):
+        return False
+    try:
+        if program == 'antigravity':
+            confirmed = _await_gemini_permission_resume(name, registration, sid, identity, generation, once=True)
+        else:
+            confirmed = _await_native_permission_resume(name, program, sid, identity, generation, once=True)
+        if not confirmed:
+            return False
+        _child_resume_module().finish_tools_change(directory.parent, name, generation, commit=True, confirmation=proof)
+        _invalidate_resume_capability_cache(name)
+        return True
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def _await_native_permission_resume(session, program, sid, identity, generation, *, timeout=30, once=False):
     if not re.fullmatch(r"\$\d+\|[1-9]\d*\|[1-9]\d*", identity):
         return False
     target, created, _pid = identity.split('|')
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while once or time.monotonic() < deadline:
         observed = _tmux(['display-message', '-t', target, '-p',
                           '#{session_name}|#{session_id}|#{session_created}|#{pid}']).strip()
         if observed != f'{session}|{identity}':
@@ -8556,8 +8768,26 @@ def _await_native_permission_resume(session, program, sid, identity, generation,
                 if program == 'dsh' or re.search(rf'^\s*↻[^\n]*?\s{re.escape(sid)}(?:[ \t]|$)',
                                                  pane, re.MULTILINE):
                     return True
+        if once:
+            return False
         time.sleep(0.25)
     return False
+
+
+def _native_prepare_options(launcher, state, document, tools, *, child_sandbox, ego_resume):
+    """Check the same saved terminal policy before exit and before native resume."""
+    options = {'child_sandbox': child_sandbox}
+    try:
+        inspect.signature(launcher.prepare_resume).bind_partial(**options)
+    except (TypeError, ValueError):
+        # Dashboard-only updates can still resume non-ego launches with older hooks.
+        options = {}
+    if ego_resume:
+        check = getattr(launcher, 'check_ego_resume', None)
+        if not options or check is None:
+            raise ValueError('Update the installed hooks to resume a WSL2 ego lite launch.')
+        check({**document, 'parent_agent': state.get('parent_agent')}, tools, **options)
+    return options
 
 
 def _do_resume_native(session, program, *, open_terminal=None, replace_husk=False,
@@ -8574,29 +8804,17 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
         tools = module.native_tools_selection(Path(RUNTIME_DIR), state, document)
         ego_resume = (tools['tools'].get('browser_mode') == 'ego'
                       and getattr(_resume_child_tools(), 'ego_on_wsl', _is_wsl)())
-        child_sandbox = _child_sandbox_mode()
         launcher = _standard_catalog_module().thin_launcher()
-        prepare_resume = launcher.prepare_resume
-        # A dashboard-only update can keep the previous launcher's signature.
-        prepare_options = {'child_sandbox': child_sandbox}
+        child_sandbox = _child_sandbox_mode()
         try:
-            inspect.signature(prepare_resume).bind_partial(**prepare_options)
-        except (TypeError, ValueError):
-            prepare_options = {}
-        if ego_resume:
-            check_ego_resume = getattr(launcher, 'check_ego_resume', None)
-            if not prepare_options or check_ego_resume is None:
-                raise _ResumeCapabilityError('config_unrestorable',
-                                             'Update the installed hooks to resume a WSL2 ego lite launch.')
-            try:
-                check_ego_resume(
-                    {**document, 'parent_agent': state.get('parent_agent')}, tools, child_sandbox=child_sandbox)
-            except (OSError, ValueError) as exc:
-                raise _ResumeCapabilityError('config_unrestorable', str(exc)) from None
+            prepare_options = _native_prepare_options(
+                launcher, state, document, tools, child_sandbox=child_sandbox, ego_resume=ego_resume)
+        except (OSError, ValueError) as exc:
+            raise _ResumeCapabilityError('config_unrestorable', str(exc)) from None
         module.begin_resume(Path(RUNTIME_DIR), session, agent_id=registration['agent_id'],
                             project_key=registration['project_key'], program=program)
         started = True
-        prepare_resume(Path(RUNTIME_DIR), session, **prepare_options)
+        launcher.prepare_resume(Path(RUNTIME_DIR), session, **prepare_options)
         # Reuse existing-owner authentication; never create a replacement identity.
         registration = {**registration, 'model': document['model']}
         was_retired = _register_claude_resume(session, registration, state['registration_token'])
@@ -8635,6 +8853,7 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
         if verify_resume and not _await_native_permission_resume(
                 session, program, document['resume_session_id'], launched.get('tmux_identity', ''), generation):
             if _child_session_live(session, module.boot_time()) is not False:
+                _defer_permission_resume(module, session, generation, document['resume_session_id'], launched)
                 return {'ok': False, 'error': 'Could not confirm the conversation resumed; check its terminal',
                         'resume_confirmation_pending': True}
             raise _ResumeCapabilityError('config_unrestorable', 'Native resume stopped before it was confirmed')
@@ -8714,13 +8933,13 @@ def _gemini_resume_material(session, *, live=None, allow_cached_screen=False, re
     return registration, state, helper, cwd, sid
 
 
-def _await_gemini_permission_resume(session, registration, sid, identity, generation, *, timeout=30):
+def _await_gemini_permission_resume(session, registration, sid, identity, generation, *, timeout=30, once=False):
     if not re.fullmatch(r"\$\d+\|[1-9]\d*\|[1-9]\d*", identity):
         return False
     target, created, pid = identity.split("|")
     launch = {"session_id": target, "created": int(created), "tmux_pid": int(pid)}
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while once or time.monotonic() < deadline:
         observed = _tmux(["display-message", "-t", target, "-p",
                           "#{session_name}|#{session_id}|#{session_created}|#{pid}"]).strip()
         if observed != f"{session}|{identity}":
@@ -8733,6 +8952,8 @@ def _await_gemini_permission_resume(session, registration, sid, identity, genera
             if ready.get("ready") is True:
                 history = agy_history.binding(RUNTIME_DIR, session, registration, launch)
                 return history.get("history_binding") == "bound" and history.get("history_session_id") == sid
+        if once:
+            return False
         time.sleep(0.25)
     return False
 
@@ -8835,6 +9056,7 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
         if verify_permission and not _await_gemini_permission_resume(
                 session, registration, sid, launched.get("tmux_identity", ""), generation):
             if _child_session_live(session, module.boot_time()) is not False:
+                _defer_permission_resume(module, session, generation, sid, launched)
                 return {"ok": False, "error": "Could not confirm the Antigravity conversation resumed; check its terminal",
                         "resume_confirmation_pending": True}
             raise _ResumeCapabilityError("config_unrestorable", "Antigravity stopped before resume was confirmed")
@@ -9407,7 +9629,6 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
         "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": _env_text(
             "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS", "30"
         ),
-        "AGENTSTACK_AUTO_OPEN_CHILD": _env_text("AGENTSTACK_AUTO_OPEN_CHILD", "1"),
     }
     if launch_origin == "child":
         # The session env binds the pane to this child's Mail registration.
@@ -9425,7 +9646,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
         inner = exports + inner
     # Claude in Chrome defaults (possibly in the tmux server env) belong to
     # Claude children; a Codex child must not hand them on to its own spawns.
-    inner = 'unset AGENTSTACK_CLAUDE_CHILD_CHROME AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE; ' + inner
+    inner = 'unset AGENTSTACK_CLAUDE_CHILD_CHROME AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE; unset AGENTSTACK_AUTO_OPEN_CHILD; ' + inner
     inner = 'unset NO_COLOR; ' + inner
     tmux_environment = [
         argument
@@ -9710,9 +9931,9 @@ _CODEX_BINDING_REASONS = {
     "awaiting_hook": "Waiting for this run's history binding receipt.",
     "binding_missing": "This launch has no verified registration binding.",
     "hook_not_observed": (
-        "This run did not produce a verified history binding receipt. "
-        "Check that the AgentStack Codex plugin is installed and enabled, "
-        "review/approve its lifecycle hooks in Codex /hooks, then start a new "
+        "Either the ORRERY Codex plugin is not installed or enabled, or its "
+        "lifecycle hooks are not approved. Re-run the ORRERY installer if it "
+        "is missing, approve the hooks in Codex /hooks, then start a new "
         "Codex process."
     ),
     "no_transcript": "This run did not provide a usable transcript file.",
@@ -10906,7 +11127,7 @@ try:
         _ASK_CODEX_RE, _ASK_Q_RE, _CTX_CODEX_LEFT_RE,
         _CTX_CODEX_USED_RE, _CTX_RE, _QUESTION_RE, _WORK_CLAUDE_TASK_RE, _WORK_CODEX_RE,
         _WORK_RE, _CODEX_WEEKLY_CONTINUATION_RE, CODEX_PROMPT_ROWS, _codex_empty_prompt,
-        CODEX_STATUS_MODEL_RE as _CODEX_MODEL_FOOTER_RE, codex_composer_footer,
+        CODEX_STATUS_MODEL_RE as _CODEX_MODEL_FOOTER_RE, codex_composer_footer, codex_composer_frame_width,
         codex_inline_weekly_valid, codex_model_effort, compact_readiness, compact_refusal,
         current_modal_activity, normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
     )
@@ -10915,7 +11136,7 @@ except ModuleNotFoundError:
         _ASK_CODEX_RE, _ASK_Q_RE, _CTX_CODEX_LEFT_RE,
         _CTX_CODEX_USED_RE, _CTX_RE, _QUESTION_RE, _WORK_CLAUDE_TASK_RE, _WORK_CODEX_RE,
         _WORK_RE, _CODEX_WEEKLY_CONTINUATION_RE, CODEX_PROMPT_ROWS, _codex_empty_prompt,
-        CODEX_STATUS_MODEL_RE as _CODEX_MODEL_FOOTER_RE, codex_composer_footer,
+        CODEX_STATUS_MODEL_RE as _CODEX_MODEL_FOOTER_RE, codex_composer_footer, codex_composer_frame_width,
         codex_inline_weekly_valid, codex_model_effort, compact_readiness, compact_refusal,
         current_modal_activity, normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
     )
@@ -11089,6 +11310,8 @@ def _agent_model_fields(pane_model, registered_model, program, *, registered_dis
         label = re.sub(rf"[- ](?:{_AGY_MODEL_EFFORT})$", "", raw, flags=re.IGNORECASE)
         display = label.replace("-", " ").title()
     provider = "" if kind in harness_runtime.HARNESSES else expected or _provider_of(raw or registered_display or program)
+    if program == "orrery-dot":
+        provider = "dot"
     return {"model": display, "model_raw": raw, "provider": provider}
 
 # 稼働経過時間。work 中: スピナー行の先頭尺。
@@ -11937,23 +12160,6 @@ def _agy_runtime_activity(lines, fenced_rows):
 
 
 
-# Codex may replace "Working" with a generated progress label. Require the
-# complete native elapsed/interrupt control, and only admit this row within
-# a verified Codex composer. Reuse the existing exact suffix grammar.
-_CODEX_NAMED_WORK_RE = re.compile(
-    rf"([{_CODEX_WORK_GLYPHS}]) ([^()\n·•]{{1,160}}) "
-    rf"(?P<control>\({_CODEX_WORK_CLOCK} • esc to interrupt\).*)")
-
-
-def _codex_named_work(row):
-    match = _CODEX_NAMED_WORK_RE.fullmatch(row)
-    if not match or not match.group(2).strip():
-        return False
-    normalized = f"{match.group(1)} Working {match.group('control')}"
-    return (_CODEX_NATIVE_WORK_RE.fullmatch(normalized) is not None
-            or _codex_truncated_work(normalized) is not None)
-
-
 def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     """Read the current control block; historical controls never outrank it.
 
@@ -12065,12 +12271,8 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
         # width to the shared footer parser. Without it, a wrapped task label
         # immediately below the lower rule is rejected as an unseparated draft.
         start = next((i for i, row in enumerate(rows) if row.strip()), len(rows))
-        frame_width = 0
+        frame_width = codex_composer_frame_width(lines, index, fenced_rows)
         if start < len(rows) and rule(rows[start]):
-            top = lines[index - 1].rstrip() if index else ""
-            if (start == 0 and index - 1 not in fenced_rows
-                    and re.fullmatch(r"─{8,}", top) and rows[start].rstrip() == top):
-                frame_width = len(top)
             rows = rows[:start] + rows[start + 1:]
         # In a framed Codex composer the native shortcut footer alternates
         # between "? for shortcuts" and "esc to interrupt" during work.
@@ -12187,7 +12389,20 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             queue_removed = True
 
     def timed_codex_work(row):
-        return _ACTIVE_T_RE.search(row) and _WORK_RE.search(row) and _CODEX_INTERRUPT_END_RE.search(row)
+        # Preserve fixed native labels (including MCP initialization). A
+        # generated label must be one complete status, not fragments of prose.
+        if _CODEX_NATIVE_WORK_RE.fullmatch(row):
+            return True
+        match = re.fullmatch(
+            rf"[{_CODEX_WORK_GLYPHS}] (?P<label>[^()\n·•]{{1,160}}) (?P<control>\({_CODEX_WORK_CLOCK} • (?P<hint>esc to interrupt\).*))",
+            row)
+        if match is None or not match["label"].strip():
+            return False
+        if _CODEX_INTERRUPT_END_RE.fullmatch(match["hint"]):
+            return True
+        # Clipped /ps hints require the verified current composer.
+        return (verified_codex is not None
+                and _codex_truncated_work(f"• Working {match['control']}") is not None)
 
     generic_scan_stop = max(-1, len(current) - 26)
     if codex_composer:
@@ -12212,7 +12427,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             # A single detail row is part of the spinner directly above it.
             if row.startswith("  └ ") and index > scan_start and index - 1 not in fenced_rows:
                 row = current[index - 1].rstrip()
-            if verified_codex is not None and _codex_named_work(row):
+            if verified_codex is not None and timed_codex_work(row):
                 return "work", row
             if (extended_codex_footer or codex_warning_suffix or wrapped_warning_rows
                     or _CODEX_BACKGROUND_WAIT_PREFIX_RE.match(row)) and (
@@ -12631,13 +12846,63 @@ def _standalone_permission_block(registration, name):
     return ""
 
 
+# Trusted local clients confirm widening. The one-use review ties the stopped
+# resume to the live preflight, even after the original tmux pane is gone.
+_APPROVAL_REVIEWS = {}
+_APPROVAL_LOCK = threading.Lock()
+
+
+def _approval_review(session, state, document, permission, check_only):
+    mode = permission["approval_mode"]
+    previous = permission["previous_approval"]
+    target = (session, state["agent_id"], state["project_key"], state["program"],
+              state["harness_state_dir"], document.get("resume_attempt_at"),
+              document["cwd"], permission["history_session_id"], previous, mode)
+    with _APPROVAL_LOCK:
+        now = time.monotonic()
+        for key, (expires, _) in list(_APPROVAL_REVIEWS.items()):
+            if expires <= now:
+                del _APPROVAL_REVIEWS[key]
+        if not check_only:
+            if _APPROVAL_REVIEWS.pop(permission.get("review"), (0, None))[1] != target:
+                raise ValueError("Approval review expired or the session changed")
+            return {}
+        ticket = secrets.token_hex(32)
+        if len(_APPROVAL_REVIEWS) >= 64:
+            del _APPROVAL_REVIEWS[next(iter(_APPROVAL_REVIEWS))]
+        _APPROVAL_REVIEWS[ticket] = (time.monotonic() + 90, target)
+        return {"review": ticket}
+
+
 def _valid_permission_request(permission):
     """Validate the requested changes independently of the session's harness."""
     if not isinstance(permission, dict):
         return False
     if "adopt" in permission and permission["adopt"] is not True:
         return False
-    fields = set(permission) - {"history_session_id", "adopt", "personal_browser"}
+    if "approval_mode" in permission:
+        sid = permission.get("history_session_id")
+        target = permission["approval_mode"]
+        widening = target == "danger-full-access" or (
+            target == "auto-review" and permission.get("previous_approval") == "workspace-write")
+        return (set(permission) - {"review", "confirmed"} == {"history_session_id", "approval_mode", "previous_approval"}
+                and (permission.get("confirmed") is True if widening else "confirmed" not in permission)
+                and isinstance(sid, str) and _PERMISSION_HISTORY_ID.fullmatch(sid) is not None
+                and permission["approval_mode"] in ("workspace-write", "auto-review", "danger-full-access")
+                and permission["previous_approval"] in ("workspace-write", "danger-full-access", "auto-review")
+                and permission["approval_mode"] != permission["previous_approval"]
+                and ("review" not in permission or isinstance(permission["review"], str)
+                     and re.fullmatch("[0-9a-f]{64}", permission["review"]) is not None))
+    ego_fields = {"browser_auth", "browser_profile"} & permission.keys()
+    if ego_fields:
+        if permission.get("browser_mode") != "ego":
+            return False
+        try:
+            _child_tools_module().normalize_selection(tools={
+                "browser_mode": "ego", **{key: permission[key] for key in ego_fields}})
+        except ValueError:
+            return False
+    fields = set(permission) - {"history_session_id", "adopt", "personal_browser"} - ego_fields
     if fields not in ({"computer_use"}, {"browser_mode"}, {"browser_use"}, {"computer_use", "browser_mode"}):
         return False
     sid = permission.get("history_session_id")
@@ -13142,6 +13407,12 @@ def do_jump(session: str, *, open_terminal: bool | None = None,
             return {"ok": False, "error": "permission cannot be combined with base or tools"}
         if not _valid_permission_request(permission):
             return {"ok": False, "error": "permission requires a history_session_id and valid permission settings"}
+        if "approval_mode" in permission and (
+                FRESH_MODE or GLOBAL_MODE or open_terminal is not False
+                or (check_only is True and ("review" in permission or not isinstance(expected_start, str)
+                                            or expected_start == "stopped"))
+                or (check_only is not True and ("review" not in permission or expected_start != "stopped"))):
+            return {"ok": False, "error": "Approval changes need a verified live review and stopped resume"}
         requested = True
     audit = {"tools_change": "not_started"}
 
@@ -13153,6 +13424,8 @@ def do_jump(session: str, *, open_terminal: bool | None = None,
                      "reason": result.get("error") or result.get("warning"),
                      "tools_change": phase, "tools_change_cleared": audit.get("tools_change_cleared"),
                      "tools_change_reason": audit.get("tools_change_reason")}
+            if "approval_mode" in permission:
+                event.update(previous_approval=permission["previous_approval"], approval_mode=permission["approval_mode"])
             print("[orrery action] " + json.dumps(event), file=sys.stderr, flush=True)
         return result
 
@@ -13212,12 +13485,27 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
     selection = _child_tools_module()
     runtime = pathlib.Path(RUNTIME_DIR)
     browser_warning = ""
+    approval = permission and permission.get("approval_mode")
     if permission is not None:
         sid = permission["history_session_id"]
         current = sessions.get(session)
         if check_only and live and not current:
             return {"ok": False, "error": _PERMISSION_HISTORY_UNVERIFIED}
         program, provider, state, record, saved, cwd = _permission_resume_material(session, sid, live=current)
+        if approval:
+            if (provider != "dsh" or not hasattr(module, "native_approval")
+                    or check_only and not current):
+                raise ValueError("Approval change requires a managed dsh launch")
+            document = module.native_resume_input(runtime, state)
+            if approval == "auto-review":
+                if not document.get("manifest_file") or not document.get("model"):
+                    raise ValueError("Auto review requires a configured dsh launch")
+                _standard_catalog_module().thin_launcher().selection(
+                    document["manifest_file"], provider, document["backend_id"], document["model"],
+                    document.get("effort"), document.get("url_index"), document.get("server_url"),
+                    document.get("url_key"), approval)
+            if module.native_approval(document) != permission["previous_approval"]:
+                raise ValueError("The approval mode changed. Refresh to continue")
         old = {"base": saved["base"], "tools": saved["tools"]}
         adopt = state.get("permission_adoption") == sid and not os.path.lexists(
             runtime / "child-agents" / f"{session}.json")
@@ -13314,7 +13602,7 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
             # A restart with the current permission keeps the browser recorded
             # for this conversation. The launch planner rechecks that browser.
             permission = {**permission, "personal_browser": browser}
-        spec = selection.normalize(old["base"], selection.change_permission(
+        spec = selection.normalize(old["base"], old["tools"] if approval else selection.change_permission(
             old["tools"], permission, servers, managed_screen=wsl_agy))
         if not selected_browser and (browser := spec["tools"].get("personal_browser")):
             browser_warning = _check_managed_personal_browser(browser, match_preferences=False)["reason"]
@@ -13336,20 +13624,23 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
     elif tools is not _TOOLS_UNSET and (browser := spec["tools"].get("personal_browser")):
         _check_managed_personal_browser(browser)
     managed_ego = spec["tools"].get("browser_mode") == "ego" and selection.ego_on_wsl()
+    if permission and permission.get("browser_mode") == "ego":
+        # WSL check_ego_launch below already probes the live profile list.
+        spec["tools"] = _resolve_ego_profile(spec["tools"], selection, check_live=not managed_ego)
     if managed_ego:
         if FRESH_MODE or GLOBAL_MODE or adopt:
             raise ValueError("ego lite on WSL2 requires an existing managed legacy launch.")
         if provider in harness_runtime.HARNESSES:
             document = module.native_resume_input(runtime, state)
-            standalone = not state.get("parent_agent")
-            approval_mode = document.get("dsh_approval_mode")
+            if approval:
+                document = {**document, "dsh_approval_mode": approval}
+            _native_prepare_options(_standard_catalog_module().thin_launcher(), state, document, spec,
+                                    child_sandbox=_child_sandbox_mode(), ego_resume=True)
         else:
             standalone = bool(state.get("codex_standalone") or state.get("gemini_launch", {}).get("standalone"))
-            approval_mode = None
-        sandbox = _ego_launch_sandboxes(
-            standalone=standalone, dsh_approval_mode=approval_mode).get(provider)
-        selection.check_ego_launch(spec, provider=provider, sandbox=sandbox,
-                                   standalone=standalone, managed_resume=True)
+            sandbox = _ego_launch_sandboxes(standalone=standalone).get(provider)
+            selection.check_ego_launch(spec, provider=provider, sandbox=sandbox,
+                                       standalone=standalone, managed_resume=True)
     if provider == "antigravity":
         agy = _gemini_interactive_module(str(Path(HOOKS_DIR) / "gemini_interactive.py"))
         # A check_only request is the display forecast; the same call without
@@ -13369,6 +13660,8 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
             selection.check_screen_relay(spec, allow_cached=True)
         candidate = {"version": 1, "agent_id": state["agent_id"], "state_dir": state["harness_state_dir"],
                      "history_session_id": sid, "selection": spec}
+        if approval:
+            candidate.update(approval_mode=approval, previous_approval=permission["previous_approval"])
         profile = None
     elif provider == "codex":
         selection.codex_apply(config, spec)
@@ -13412,7 +13705,10 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
             if owner_parameters is None or "existing_agent_id" not in owner_parameters:
                 return {"ok": False, "error": "ORRERY Mail could not confirm existing-owner resume support"}
         return {"ok": True, "action": "validated",
+                **(_approval_review(session, state, document, permission, True) if approval else {}),
                 **({"warning": browser_warning} if browser_warning else {})}
+    if approval:
+        _approval_review(session, state, document, permission, False)
     generation = module.begin_tools_change(runtime, session, state, record, candidate, profile,
                                            **({"adopt": True} if adopt else {}))
     audit["tools_change"] = "pending"
@@ -14514,11 +14810,11 @@ def _permission_browser_catalog():
     tools = _child_tools_module()
     config = tools.native_codex_config(resume=_child_resume_module())
     unavailable = {}
-    modes = tools.launch_browser_modes(config, unavailable=unavailable, legacy_new_spawn=False)
-    if tools.ego_on_wsl():
-        unavailable["ego"] = {
-            "reason": "Choose an ego lite profile at launch. Supported managed resumes reuse the saved profile."
-        }
+    resume = tools.ego_on_wsl() and not (FRESH_MODE or GLOBAL_MODE)
+    modes = tools.launch_browser_modes(
+        config, unavailable=unavailable, legacy_new_spawn=False, managed_resume=resume,
+        # Keep app readiness shared. A saved Hermes policy can override either child default.
+        ego_sandboxes={**_ego_launch_sandboxes(standalone=False), "hermes": "local"} if resume else None)
     personal = _managed_personal_catalog(_browser_prefs()["personal_browser"], tools, modes, config)
     if personal:
         return modes, unavailable, personal["status_by_harness"]
@@ -14528,13 +14824,28 @@ def _permission_browser_catalog():
         harnesses, tools, config, allow_cached=True)
 
 
-def _browser_control_options(browser_kind, modes, unavailable, personal_status):
+def _browser_control_options(browser_kind, modes, unavailable, personal_status, *, standalone=False,
+                             hermes_permission=None):
     """Keep an unavailable personal browser out of the card's options."""
     options = tuple((modes or {}).get(browser_kind, ("off",)))
     reasons = dict(unavailable or {})
     ego = reasons.get("ego")
     if ego and "harness_reasons" in ego:
         reasons["ego"] = {"reason": ego["harness_reasons"].get(browser_kind, ego["reason"])}
+    if "ego" in options and (browser_kind == "hermes" or standalone and browser_kind == "antigravity"):
+        tools = _child_tools_module()
+        if tools.ego_on_wsl():
+            if browser_kind == "hermes" and not standalone:
+                sandbox = {"workspace-write": "inherit", "danger-full-access": "local"}.get(hermes_permission)
+                if sandbox is None:
+                    sandbox = "inherit" if _child_sandbox_mode() == "on" else "local"
+            else:
+                sandbox = _ego_launch_sandboxes(standalone=True)[browser_kind]
+            reason = tools.ego_harness_reason(browser_kind, sandbox=sandbox, standalone=standalone,
+                                              managed_resume=True)
+            if reason:
+                options = tuple(mode for mode in options if mode != "ego")
+                reasons["ego"] = {"reason": reason}
     status = (personal_status or {}).get(browser_kind)
     if status and "state" in status:
         if status["unavailable"]:
@@ -14600,7 +14911,8 @@ def _spawn_picker_fields(has_native: bool) -> dict:
         "supports_browser_off": not FRESH_MODE,
         "supports_hermes_permission": not FRESH_MODE,
         "supports_efficient_file_io": not (FRESH_MODE or GLOBAL_MODE),
-        **(_spawn_browser_catalog() if not FRESH_MODE else {}),
+        **(_spawn_browser_catalog() if not FRESH_MODE else {
+            "dsh_approval_default": _standard_catalog_module().CONNECTIONS["resolve_dsh_approval_mode"]()}),
     }
 
 
@@ -15378,6 +15690,8 @@ def _spawn_correction(payload: dict, result: dict) -> dict:
         return {"hint": "Use an existing absolute dir on the launch host. For scoped launches check GET /api/fs/dirs?mode=scope&path=… and use the returned path if allowed."}
     if code == "ego_profile_setup":
         return {"hint": "Check GET /api/spawn-names. Set tools.browser_auth to public (No sign-in) or login (Sign in). For login set tools.browser_profile to an authorized browser.login_profiles id."}
+    if code in ("server_url_changed", "url_selection_required"):
+        return {"hint": "Refresh the model from GET /api/spawn-names and copy url_index and url_key from the same row."}
     if code == "model_unavailable":
         if error == "unsupported harness":
             provider = str(payload.get("provider") or "claude").strip().lower()
@@ -15500,6 +15814,42 @@ def _load_child_tools(path):
     return module
 
 
+def _resolve_ego_profile(tools, tools_module, *, check_live=True):
+    """Resolve a normalized ego choice against Settings and the installed profiles."""
+    prefs = _browser_prefs()
+    public = (prefs["public_profile"] or {}).get("id")
+    logins = [entry["id"] for entry in prefs["login_profiles"]]
+    profile, auth = tools.get("browser_profile"), tools.get("browser_auth")
+    if not profile:
+        if auth == "login":
+            if len(logins) > 1:
+                raise ValueError("ego_profile_required: choose one login profile with tools.browser_profile")
+            if not logins:
+                raise ValueError("ego_profile_required: configure one login profile in Settings")
+            profile = logins[0]
+        elif auth == "public":
+            if not public:
+                raise ValueError("ego_public_profile_required: set the public profile in Settings")
+            profile = public
+        else:
+            raise ValueError("ego_profile_required: choose No sign-in or Sign in")
+    if auth == "public" and profile != public:
+        raise ValueError("ego_profile_missing: that id is not the public profile")
+    if auth == "login" and profile not in logins:
+        raise ValueError("ego_profile_missing: that id is not a configured login profile")
+    if profile == public:
+        auth = auth or "public"
+    elif profile in logins:
+        auth = auth or "login"
+    else:
+        raise ValueError("ego_profile_missing: choose a profile configured in Settings")
+    if check_live:
+        live = {entry["id"] for entry in tools_module.browser_profiles(strict=True)}
+        if profile not in live:
+            raise ValueError("ego_profile_missing: that profile is no longer in ego lite")
+    return {**tools, "browser_profile": profile, "browser_auth": auth}
+
+
 def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
                       chrome_device: str, *, provider_id: str | None = None,
                       install_home: str | None = None) -> tuple[tuple[str, ...], str | None]:
@@ -15551,41 +15901,10 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
                                                      sandbox=sandbox, standalone=standalone)
             if reason:
                 return (), reason
-        prefs = _browser_prefs()
-        public = (prefs["public_profile"] or {}).get("id")
-        logins = [entry["id"] for entry in prefs["login_profiles"]]
-        profile, auth = tools.get("browser_profile"), tools.get("browser_auth")
-        go_provider = str(provider_id or provider).lower() in {"go", "opencode", "opencode-go"} or str(provider_id or provider).lower().startswith("opencode")
-        if not profile:
-            if auth == "login":
-                if len(logins) > 1:
-                    return (), "ego_profile_required: choose one login profile with tools.browser_profile"
-                if not logins:
-                    return (), "ego_profile_required: configure one login profile in Settings"
-                profile = logins[0]
-            elif auth == "public" or (auth is None and go_provider):
-                if not public:
-                    return (), "ego_public_profile_required: set the public profile in Settings"
-                profile = public
-            else:
-                return (), "ego_profile_required: choose No sign-in or Sign in"
-        if auth == "public" and profile != public:
-            return (), "ego_profile_missing: that id is not the public profile"
-        if auth == "login" and profile not in logins:
-            return (), "ego_profile_missing: that id is not a configured login profile"
-        if profile == public:
-            auth = auth or "public"
-        elif profile in logins:
-            auth = auth or "login"
-        else:
-            return (), "ego_profile_missing: choose a profile configured in Settings"
         try:
-            live = {entry["id"] for entry in tools_module.browser_profiles(strict=True)}
-        except tools_module.EgoError as exc:
+            tools = _resolve_ego_profile(tools, tools_module)
+        except ValueError as exc:
             return (), str(exc)
-        if profile not in live:
-            return (), "ego_profile_missing: that profile is no longer in ego lite"
-        tools = {**tools, "browser_profile": profile, "browser_auth": auth}
     if "browser" in tools:
         device = tools["browser"]["device"]
         args += ["--tools", "browser:" + device if device else "browser"]
@@ -15617,12 +15936,13 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
     return tuple(args), None
 
 
-def dynamic_effort_error(provider: str, model: str, effort: str, helper_model) -> dict | None:
+def dynamic_effort_error(provider: str, model: str, effort: str, helper_model, url_key=None) -> dict | None:
     """Admission for a dynamic model's effort, before any server is contacted."""
     if helper_model not in (None, "same"):
         return {"ok": False, "error": "dynamic model effort is unreported; helper must be same"}
     levels, _default = _standard_catalog_module().declared_efforts_for(
-        os.environ.get("AGENTSTACK_MANAGED_SPAWN_CONFIG"), provider, model)
+        os.environ.get("AGENTSTACK_MANAGED_SPAWN_CONFIG"), provider, model,
+        url_key if isinstance(url_key, str) else None)
     if effort and effort not in (levels or ()):
         return {"ok": False, "error": "effort not supported for model",
                 "error_code": "effort_not_declared"}
@@ -15677,7 +15997,10 @@ def do_spawn(payload: dict) -> dict:
     native = {"claude": ("claude-code", "claudecode"),
               "codex": ("codex-cli", "codex"), "gemini": ("gemini",)}
     connection = {}
-    is_native = provider in ("deepseek", "strata")
+    connection_harnesses = ("dsh", "hermes")
+    connection_defaults = ("deepseek", "strata")
+    is_native = provider in connection_defaults
+    catalog = ()
     if provider not in native:
         try:
             # New connection IDs are exact selectors, never aliases for a host.
@@ -15685,7 +16008,8 @@ def do_spawn(payload: dict) -> dict:
             connections['validate_id'](provider)
             if not is_native and raw_provider != provider:
                 raise ValueError('invalid_connection_id')
-            matches = [row for row in _spawn_catalog_providers() if row.get('id') == provider]
+            catalog = _spawn_catalog_providers()
+            matches = [row for row in catalog if row.get('id') == provider]
             if len(matches) == 1:
                 connection = matches[0]
                 kind_args = {'kind': connection['kind']} if 'kind' in connection else {}
@@ -15694,8 +16018,13 @@ def do_spawn(payload: dict) -> dict:
             elif len(matches) > 1:
                 raise ValueError('ambiguous_connection_configuration')
         except ValueError as exc:
+            if provider in connection_harnesses and str(exc) == "invalid_connection_id":
+                choices = ", ".join((*native, *connection_defaults))
+                return {"ok": False, "error": (
+                    f"{exc}: {provider} is a harness. Use one of: {choices}, "
+                    "or a connection ID from /api/spawn-names.")}
             return {'ok': False, 'error': str(exc)}
-    if ((is_native and harness not in ("dsh", "hermes"))
+    if ((is_native and harness not in connection_harnesses)
             or (not is_native and "harness" in payload
                 and harness not in native.get(provider, ()))):
         return {"ok": False, "error": "unsupported harness", "error_code": "unsupported_harness"}
@@ -15813,7 +16142,7 @@ def do_spawn(payload: dict) -> dict:
         dynamic = connection.get('dynamic_models') is True
         dynamic_go = dynamic and connection.get('model_source') == 'opencode-go'
         if dynamic:
-            error = dynamic_effort_error(provider, model, effort, helper_model)
+            error = dynamic_effort_error(provider, model, effort, helper_model, payload.get('url_key'))
             if error:
                 return error
             try:
@@ -15826,8 +16155,12 @@ def do_spawn(payload: dict) -> dict:
                     effort=effort or None, dsh_approval_mode=dsh_approval_mode)
             except (ValueError, OSError, TypeError, KeyError) as exc:
                 reason = str(exc)
-                if reason == 'invalid_effort':
-                    return {'ok': False, 'error': 'effort not supported for model and harness'}
+                if reason in ('invalid_effort', 'effort_not_declared'):
+                    return {'ok': False, 'error': 'effort not supported for model and harness',
+                            'error_code': reason}
+                if reason in ('server_url_changed', 'url_selection_required'):
+                    return {'ok': False, 'error': 'configured URL/model selection is unavailable',
+                            'error_code': 'spawn_pair_unavailable', 'launch_failure': {'code': reason}}
                 hint = _spawn_harness_setup_hint(harness, reason)
                 return {'ok': False, 'error': hint or 'configured URL/model selection is unavailable',
                         'error_code': 'spawn_pair_unavailable'}
@@ -15875,7 +16208,13 @@ def do_spawn(payload: dict) -> dict:
                           if hermes_permission else ()),
         )
     else:
-        return {"ok": False, "error": f"provider not allowed: {provider}"}
+        choices = dict.fromkeys((*native, *connection_defaults))
+        choices.update((row["id"], None) for row in catalog if row.get("id"))
+        choices.pop(provider, None)  # Gemini may have no runtime installed.
+        hint = f"Use one of: {', '.join(choices)}."
+        if provider == "antigravity":
+            hint += ' Antigravity is the Gemini harness. Use "provider": "gemini".'
+        return {"ok": False, "error": f"provider not allowed: {provider}. {hint}"}
     return spawn_with_launch_spec(payload, spec)
 
 
@@ -20690,17 +21029,22 @@ def wsl_anchor_page_lease(body: dict) -> dict:
 
 def _start_wsl_anchor() -> None:
     """Under WSL, hold the distro while agents work; let it stop afterwards."""
-    if not _is_wsl() or not _wsl_distro():
+    if not _is_wsl():
         return
     anchor = _wsl_anchor_module()
     if not anchor.enabled():
+        return
+    distro = _wsl_distro()
+    if not distro:
+        print("wsl-anchor: not started: WSL_DISTRO_NAME is unset and wslpath could not determine the distro name",
+              file=sys.stderr, flush=True)
         return
     directory = anchor.state_dir()
     script = os.path.join(HERE, "wsl_anchor.py")
     controller = anchor.Controller(
         _wsl_anchor_work,
         directory,
-        _wsl_distro(),
+        distro,
         lambda nonce: [sys.executable, script, "hold", str(directory), nonce],
     )
     _WSL_ANCHOR["controller"] = controller

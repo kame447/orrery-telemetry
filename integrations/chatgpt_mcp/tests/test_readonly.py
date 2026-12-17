@@ -241,6 +241,13 @@ def test_default_separate_from_cockpit_and_override_wins():
     assert Config.from_env({"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_PORT": "8791"}).port == 8791
 
 
+def test_readonly_server_bind_does_not_resolve_hostname(monkeypatch):
+    monkeypatch.setattr(socket, "getfqdn", lambda *args: pytest.fail("unexpected reverse DNS lookup"))
+    with Server(("127.0.0.1", 0), BaseHTTPRequestHandler) as service:
+        assert (service.server_name, service.server_port) == service.server_address[:2]
+        assert service.server_port > 0
+
+
 def test_serve_guides_operator_when_port_is_occupied(tmp_path, monkeypatch, capsys):
     config_dir = tmp_path / "state"
     monkeypatch.setenv("ORRERY_MCP_MODE", "fresh")
@@ -434,7 +441,7 @@ def test_http_legacy_mode_and_mode_mismatch(tmp_path):
 
 
 @pytest.mark.parametrize("api", [
-    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86,
 ])
 def test_supported_fresh_generations_still_require_fresh_contract(api):
     version = {**FRESH, "api": api}
@@ -444,7 +451,7 @@ def test_supported_fresh_generations_still_require_fresh_contract(api):
     assert data.scope["includes_unobserved"] is True
 
 
-@pytest.mark.parametrize("api", [67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85])
+@pytest.mark.parametrize("api", [67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86])
 def test_legacy_snapshot_accepts_recent_generations(api):
     data = snapshot(FakeDashboard({**LEGACY, "api": api}, AGENTS_LEGACY), "legacy", project_key=PROJECT)
     assert data.scope["kind"] == "legacy_project"

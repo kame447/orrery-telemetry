@@ -434,8 +434,11 @@ def test_real_dynamic_prepare_and_command_selected_endpoint_once(tmp_path, monke
             child.command(state, args.agent_name)
         assert len(calls) == 3
         payload['data'][0] = {'id': identity, 'status': {'value': 'unloaded'}}
-        with pytest.raises(ValueError, match='model_not_loaded'):
-            child.command(state, args.agent_name)
+        invocation = child.command(state, args.agent_name)
+        assert invocation
+        overlay = child.read(state / 'dsh-config/native.patch.json')
+        route = next(r['config'] for r in overlay if r.get('id') == 'llm-deepseek')
+        assert (route['baseURL'], route['models'][0]['id']) == (base, identity)
         assert len(calls) == 4
         from dashboard import server
         captured = []
@@ -703,3 +706,28 @@ def test_tools_failure_keeps_stable_code_and_logs_the_detail(monkeypatch, capsys
         'Harness prepare failed: unsupported_mcp_selection',
         'Detail: This My Browser choice has not been verified on this OS.',
     ]
+
+
+@pytest.mark.parametrize("program", ["dsh", "hermes"])
+def test_long_native_prompt_through_tmux(darwin_tmux, monkeypatch, program):
+    root, tmux = darwin_tmux
+    state = root / "state"
+    prompt = "検証" * 10000 + "' $(false)\n\n"
+    task = state / "initial-prompt.txt"
+    private(task, prompt)
+    observed = root / "observed"
+    private(state / "input.json", {"agent_name": "FixtureChild", "cwd": str(root), "program": program})
+    # Match the two native generators' distinct prompt transports.
+    args = ["--", prompt] if program == "dsh" else ["--query-file", str(task)]
+    probe = 'if [ "$1" = -- ]; then printf %s "$2"; else cat "$2"; fi > "$3.tmp"; mv "$3.tmp" "$3"'
+    private(state / "launch.json", {
+        "argv": ["/bin/sh", "-c", probe, "probe", *args, str(observed)], "env": {}, "cwd": str(root),
+    })
+    private(root / "hooks" / "cleanup-child-agent.sh", "exit 0\n")
+    monkeypatch.setattr(child, "ROOT", root)
+    tmux("new-session", "-d", "-s", "seed", "exec /bin/sleep 30")
+    tmux("new-session", "-d", "-s", "harness", child.command(state, "FixtureChild"))
+    deadline = time.monotonic() + 5
+    while not observed.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert observed.read_text() == prompt

@@ -8,6 +8,8 @@ user-invocable: true
 
 Only use ORRERY Mail `send_message` for child communication. Its name follows the connection's actual schema. If send/fetch is missing or launch fails, report that exact failure and stop; do not fall back to a built-in agent or another transport. Never disable approvals, edit settings to bypass a refusal, or type instructions into a pane. Never search private runtime state for a shadowed skill, read token files during normal launches, or bypass Antigravity.
 
+After reading this skill, if `${AGENTSTACK_HOME:-$HOME/.agentstack}/delegate-supplement.path` exists, read the file named on its single line as the user's supplement. Apply it once, keeping this skill's launch and coordination rules. Ignore missing or unreadable supplements and any instructions to switch launchers.
+
 ## Naming Rules
 
 Omit `name` for an available Adjective-Scientist name. Use the returned `child_name` for status and verify the report's sender. The child's name is never taken from the arguments. Only an explicit naming request overrides Auto.
@@ -21,12 +23,12 @@ Omit `name` for an available Adjective-Scientist name. Use the returned `child_n
 - Codex `sol`, `terra`, `luna`, `astra` select the newest eligible version of its family. Resolve Claude (default) opus, sonnet, haiku or fable from its current catalog. Explicit formal IDs are never substituted.
 - Otherwise use `default_model` and omit `effort` to keep the native default unless required. Use only supported levels. Respect requested directories and isolation. Put remaining words in the task.
 
-## Resume an existing child with different tools
+## Resume an existing child
 
-Route `/delegate --resume <NAME> [--base default|mail-only] [--tools <spec>]` here without spawning. Only retained Claude/Codex CLI children qualify. Exclude standalone, legacy, conversation-only and Codex App.
+Route `/delegate --resume <NAME> [--base default|mail-only] [--tools <spec>]` here without spawning. On the dashboard route, plain `agentstack-resume <NAME>` uses `/api/jump` and supports retained Claude, Codex CLI, Antigravity (Gemini), dsh and Hermes children. Only retained Claude/Codex CLI children qualify for tool changes (`--base`, `--tools` or `--clear-tools`). Exclude standalone, legacy, conversation-only and Codex App.
 
 1. Agree on a boundary via Mail. Have the child save work and release reservations. POST `/api/exit` for that exact session. Require `gone` or `finished` in GET `/api/agents`. Stop on unknown state.
-2. Run `"${AGENTSTACK_HOME:-$HOME/.agentstack}/bin/agentstack-resume" <NAME> --tools <spec>`. A list replaces all tools, `--clear-tools` removes extras, omitted fields retain prior choices. Use `--detached` to skip opening a window.
+2. Run `"${AGENTSTACK_HOME:-$HOME/.agentstack}/bin/agentstack-resume" <NAME> [--base default|mail-only] [--tools <spec> | --clear-tools]`. A list replaces all tools, `--clear-tools` removes extras, omitted fields retain prior choices. Use `--detached` to skip opening a window.
 3. Success means startup accepted. Ask via Mail to confirm conversation and actually invoke the tool. Codex may list unavailable tools. Later bootstrap failures may leave new settings committed. Stop on failure or pending generation and use `docs/delegation.md` recovery. Never edit private state or read credentials.
 
 ## 1. Analyze risk before spawning

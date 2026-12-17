@@ -2441,6 +2441,8 @@ validate_repo_assets() {
     [[ -f "$SCRIPT_DIR/install-gemini-provider.sh" ]] || die "missing scripts/install-gemini-provider.sh"
     [[ -d "$REPO_ROOT/skills" ]] || die "missing skills directory"
     [[ -f "$REPO_ROOT/claude/CLAUDE.md" ]] || die "missing claude/CLAUDE.md"
+    [[ -f "$SCRIPT_DIR/install-codex-app-integration.sh" && -f "$SCRIPT_DIR/lib/codex-app-integration.sh" ]] \
+      || die "missing Codex plugin installer library"
     for source in templates/fresh/claude/CLAUDE.md templates/fresh/codex/AGENTS.md \
         integrations/codex_app/schemas/migrations/001_delivery_state.sql; do
       [[ -f "$REPO_ROOT/$source" ]] || die "missing fresh preparation payload: $source"
@@ -2886,8 +2888,9 @@ copy_core_tree() {
 # child must read its own token instead of the proxy injecting it.
 #
 # The runtime subset and schemas also support explicit fresh hook preparation.
-# The full optional bridge — daemon, launchd, marketplace — still comes from
-# scripts/install-codex-app-integration.sh into this same directory.
+# The core install also registers the plugin below when Codex is present; the
+# optional Bridge daemon, launchd service and its env/runtime still come only
+# from scripts/install-codex-app-integration.sh into this same directory.
 install_child_mcp_proxy() {
   local source_dir="$REPO_ROOT/integrations/codex_app"
   local dest_dir="$INSTALL_DIR/integrations/codex_app"
@@ -3109,6 +3112,10 @@ PY
     cp "$SCRIPT_DIR/lib/agentstack-persistent-launcher.sh" "$BIN_DIR/agentstack-persistent"
     cp "$REPO_ROOT/bin/agentstack-persistent-deliver" "$BIN_DIR/agentstack-persistent-deliver"
     cp "$REPO_ROOT/bin/agentstack-preregister-child" "$BIN_DIR/agentstack-preregister-child"
+    if [[ "$TIER" != "tier0" ]]; then
+      cp "$REPO_ROOT/bin/agentstack-delegate-skill" "$BIN_DIR/agentstack-delegate-skill"
+      chmod +x "$BIN_DIR/agentstack-delegate-skill"
+    fi
     cp "$REPO_ROOT/bin/agentstack-await-reply" "$BIN_DIR/agentstack-await-reply"
     # Phone access helper; it creates no launchd job until the person turns
     # Phone access on (in Settings or with `agentstack-mobile apply`).
@@ -3489,8 +3496,10 @@ run_managed_setup() {
     setup_home="$INSTALL_DIR"
   fi
 
-  say "$label managed setup dry-run:"
-  AGENTSTACK_HOME="$setup_home" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" AGENTSTACK_TEMPLATE_HOME="$REPO_ROOT" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" "$preview_flag"
+  if [[ "$DRY_RUN" == true || "$ASSUME_YES" == "1" || -t 0 ]]; then
+    say "$label managed setup dry-run:"
+    AGENTSTACK_HOME="$setup_home" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" AGENTSTACK_TEMPLATE_HOME="$REPO_ROOT" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" "$preview_flag"
+  fi
   if [[ "$DRY_RUN" == true ]]; then
     return
   fi
@@ -3531,7 +3540,7 @@ gemini_in_use() {
 
 report_managed_instructions() {
   local label spec script check_flag out status all_current=true
-  local -a lines=()
+  local -a lines=() pending_labels=() next_cmds=()
   local -a specs=(agentstack-codex-setup:--check agentstack-claude-setup:--check)
   if gemini_in_use; then
     specs+=(agentstack-gemini-setup:--check-instructions)
@@ -3542,7 +3551,23 @@ report_managed_instructions() {
     status=0
     out="$(AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" \
       "$BIN_DIR/$script" "$check_flag" 2>&1)" || status=$?
-    [[ "$status" -eq 0 ]] || all_current=false
+    if [[ "$status" -ne 0 ]]; then
+      all_current=false
+      local cmd="" setup_label="" extra_arg=""
+      printf -v cmd 'AGENTSTACK_HOME=%q' "$INSTALL_DIR"
+      if [[ -n "${PROJECT_KEY:-}" ]]; then
+        printf -v cmd '%s AGENTSTACK_PROJECT_KEY=%q' "$cmd" "$PROJECT_KEY"
+      fi
+      case "$script" in
+        agentstack-codex-setup) setup_label="Codex" ;;
+        agentstack-claude-setup) setup_label="Claude" ;;
+        agentstack-gemini-setup) setup_label="Gemini"; extra_arg=" --instructions-only" ;;
+        *) setup_label="$script" ;;
+      esac
+      printf -v cmd 'env %s %q%s' "$cmd" "$BIN_DIR/$script" "$extra_arg"
+      pending_labels+=("$setup_label")
+      next_cmds+=("$cmd")
+    fi
     while IFS= read -r label; do
       [[ -n "$label" ]] && lines+=("$label")
     done <<MANAGED_CHECK
@@ -3555,10 +3580,19 @@ MANAGED_CHECK
     say "Managed instructions: current ($current match the installed templates)"
     return 0
   fi
+  local pending_joined="" item cmd
+  for item in "${pending_labels[@]}"; do
+    pending_joined+="${pending_joined:+, }$item"
+  done
   say "Runtime updated; managed instructions differ. Agents started now still read the old block:"
   for label in ${lines[@]+"${lines[@]}"}; do
     say "  $label"
   done
+  say "Pending instruction updates ($pending_joined; dsh and Hermes update automatically at launch). Next 1-line command per harness (or inspect with --plan --json then --apply --plan-id <id>):"
+  for cmd in "${next_cmds[@]}"; do
+    say "  $cmd"
+  done
+  say "Without a terminal (an agent or a script), run each harness's setup as: <setup> --plan --json, then <setup> --apply --assume-yes --plan-id <plan_id>. The setup is in $BIN_DIR; --assume-yes approves only that managed block."
 }
 
 write_env_file() {
@@ -5892,11 +5926,24 @@ restart_codex_app_bridge() {
 report_codex_hook_review() {
   local codex_home="${CODEX_HOME:-$HOME/.codex}"
   [[ "${CODEX_CONTEXT_AVAILABLE:-0}" == 1 && -x "$CODEX_BIN_SETTING" && -d "$codex_home" ]] || return 0
-  env CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" \
+  if [[ -f "$codex_home/.orrery-source-home" ]] || \
+     [[ "$(basename "$codex_home")" == *.codex-home && "$(basename "$(dirname "$codex_home")")" == "child-agents" ]]; then
+    return 0
+  fi
+  local output="" status=0
+  output="$(env CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" \
     "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
     "$PYTHON_BIN" -B "$SCRIPT_DIR/codex-reservation-status.py" \
-    --codex-binary "$CODEX_BIN_SETTING" --codex-home "$codex_home" --cwd "$PWD" --lifecycle-only \
-    || say "note: Codex lifecycle hook approval is unknown. Inspect the ORRERY hooks in /hooks."
+    --codex-binary "$CODEX_BIN_SETTING" --codex-home "$codex_home" --cwd "$PWD" --lifecycle-only)" || status=$?
+  [[ -z "$output" ]] || printf '%s\n' "$output"
+  if [[ "$status" -ne 0 ]] || \
+     [[ -n "$output" && "$output" != *"All "*"trusted"* ]]; then
+    local launch_command
+    launch_command="$(printf '%q' "$CODEX_BIN_SETTING")"
+    [[ -z "${PROJECT_KEY:-}" ]] || launch_command+=" -C $(printf '%q' "$PROJECT_KEY")"
+    printf 'Next: %s\n' "$launch_command"
+    printf '%s\n' 'Open /hooks, review/approve the ORRERY hooks once, then start a new Codex process.'
+  fi
 }
 
 install_codex_cli_history() {
@@ -6249,6 +6296,10 @@ import sys
 
 out = pathlib.Path(sys.argv[1])
 manifest_path = pathlib.Path(sys.argv[22])
+import fcntl
+# Use a stable inode across atomic manifest replacements.
+manifest_lock = os.open(manifest_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(manifest_lock, fcntl.LOCK_EX)
 service_kind = sys.argv[2]
 service_path = sys.argv[3]
 mail_service_kind = sys.argv[4]
@@ -6501,6 +6552,11 @@ manifest = {
 manifest["agent_mail"]["provider"] = "agentstack"
 manifest["agent_mail"]["state_root"] = "$NATIVE_MAIL_STATE_ROOT"
 manifest["agent_mail"]["candidate_venv"] = "$NATIVE_MAIL_VENV"
+old_mail = previous.get("agent_mail") or {}
+rollback = old_mail.get("candidate_venv")
+if rollback == manifest["agent_mail"]["candidate_venv"]:
+    rollback = old_mail.get("previous_candidate_venv") or (old_mail.get("update") or {}).get("previous_candidate_venv")
+manifest["agent_mail"]["previous_candidate_venv"] = rollback
 manifest["agent_mail"]["service_env"] = "$NATIVE_MAIL_ENV"
 manifest["agent_mail"]["deployment_metadata"] = "$NATIVE_MAIL_DEPLOYMENT"
 manifest["agent_mail"]["enroll_bin"] = "$NATIVE_MAIL_ENROLL_BIN"

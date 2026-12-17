@@ -176,10 +176,11 @@ macOS does not ask for the Chrome Safe Storage keychain password. It never
 reads or writes your normal Chrome profile, and `stop` removes the temporary
 profile. Set `ORRERY_TEST_BROWSER_BIN` to choose a specific browser executable.
 
-The Ubuntu mobile reader job runs eleven selected browser cases (eight mobile
-and three desktop) with the same
-helper and passes its URL as `ORRERY_CDP_URL` to the phone fixture. The aggregate
-check requires the job to pass all eleven cases outside pane-only runs.
+The required Ubuntu mobile Reader browser job runs eleven selected cases
+(eight mobile and three desktop) with the isolated helper, using
+`ORRERY_CDP_URL` and `ORRERY_TEST_CDP_URL`. It checks the exact JUnit case IDs
+and rejects missing, skipped, or failed cases. The aggregate gate uses the
+runner plan to determine when the browser job is required.
 
 ## S1 terminal submission tests
 

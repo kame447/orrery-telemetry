@@ -113,6 +113,7 @@ const _PROVIDER_ASPECT = {
   anthropic: 1,         // 24x24 正方形（Claude logo）
   openai:    256/260,   // ~0.98 (ほぼ正方形)
   google:    1,         // 24x24 正方形（Gemini logo）
+  dot:       1,         // 16x16 正方形（OpenAI dot）
   'opencode-go': 4/5,
   ...Object.fromEntries(Object.entries(window.OrreryLocalModelMakers).map(
     ([maker,{aspect}])=>[maker,aspect])),
@@ -130,6 +131,8 @@ function assetURL(name){
 }
 function providerKeyFor(g){
   const raw=String((g&&g.provider)||'').toLowerCase();
+  const prog=String((g&&g.program)||'').toLowerCase();
+  if(raw==='dot'||prog==='orrery-dot')return 'dot';
   // Localは公開backend/localityだけから判定し、engine名やURLから推測しない。
   if(raw==='local'||raw==='strata'||String((g&&g.locality)||'').toLowerCase()==='local'){
     const maker=window.orreryLocalModelMaker(String(g.model_raw||g.model||''),
@@ -139,12 +142,21 @@ function providerKeyFor(g){
   if(Object.hasOwn(_PROVIDER_ASPECT,raw)&&(!Object.hasOwn(window.OrreryLocalModelMakers,raw)||raw==='deepseek')&&
      (raw!=='deepseek'||window.AGENTSTACK_DSH_ENABLED===true))return raw;
   const model=String((g&&(g.model||g.model_raw))||'').toLowerCase();
-  const prog=String((g&&g.program)||'').toLowerCase();
   if(/claude|opus|sonnet|haiku|fable|mythos/.test(model)||prog==='claude-code')return 'anthropic';
   if(/codex|gpt/.test(model)||prog==='codex-cli')return 'openai';
   if(/gemini/.test(model)||prog==='antigravity')return 'google';
   if((/deepseek/.test(model)||prog==='deepseek')&&window.AGENTSTACK_DSH_ENABLED===true)return 'deepseek';
   return '';
+}
+// Keep one filter per document, outside graph layers cleared during redraws.
+let providerDefs;
+function ensureProviderFilter(){
+  if(providerDefs || !document.body)return;
+  providerDefs=svgEl('svg',{width:0,height:0,'aria-hidden':'true',style:'position:absolute'});
+  const filter=svgEl('filter',{id:'orrery-provider-black'});
+  filter.appendChild(svgEl('feColorMatrix',{values:'0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0'}));
+  providerDefs.appendChild(svgEl('defs')).appendChild(filter);
+  document.body.appendChild(providerDefs);
 }
 function providerBadge(provider,x,y,size=14){
   const local=provider==='local'||provider.startsWith('local:');
@@ -161,12 +173,21 @@ function providerBadge(provider,x,y,size=14){
     badge.appendChild(svgEl('polygon',{class:'provider-seat provider-local-ring',points}));
   }else badge.appendChild(svgEl('circle',{class:'provider-seat',r:(size/2).toFixed(2)}));
   if(!ar)return badge;
+  ensureProviderFilter();
   const h=size*.58,w=h*ar;
-  badge.appendChild(svgEl('image',{class:'provider-logo','data-provider':maker,
+  const image=svgEl('image',{class:'provider-logo','data-provider':maker,
     href:assetURL(maker==='opencode-go'?'opencode-go-dark':maker),
     x:(-w/2).toFixed(2), y:(-h/2).toFixed(2),
     width:w.toFixed(2), height:h.toFixed(2),
-    preserveAspectRatio:'xMidYMid meet'}));
+    preserveAspectRatio:'xMidYMid meet'});
+  if(maker==='dot'){
+    image.setAttribute('title','OpenAI dot');
+    image.setAttribute('aria-label','OpenAI dot');
+    const caption=svgEl('title');
+    caption.textContent='OpenAI dot';
+    image.appendChild(caption);
+  }
+  badge.appendChild(image);
   return badge;
 }
 
