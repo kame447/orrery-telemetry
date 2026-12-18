@@ -9,6 +9,7 @@ import os
 import socket
 import stat
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -241,6 +242,13 @@ def test_default_separate_from_cockpit_and_override_wins():
     assert Config.from_env({"ORRERY_MCP_MODE": "fresh", "ORRERY_MCP_PORT": "8791"}).port == 8791
 
 
+def test_readonly_server_bind_does_not_resolve_hostname(monkeypatch):
+    monkeypatch.setattr(socket, "getfqdn", lambda *args: pytest.fail("unexpected reverse DNS lookup"))
+    with Server(("127.0.0.1", 0), BaseHTTPRequestHandler) as service:
+        assert (service.server_name, service.server_port) == service.server_address[:2]
+        assert service.server_port > 0
+
+
 def test_serve_guides_operator_when_port_is_occupied(tmp_path, monkeypatch, capsys):
     config_dir = tmp_path / "state"
     monkeypatch.setenv("ORRERY_MCP_MODE", "fresh")
@@ -434,7 +442,7 @@ def test_http_legacy_mode_and_mode_mismatch(tmp_path):
 
 
 @pytest.mark.parametrize("api", [
-    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86,
 ])
 def test_supported_fresh_generations_still_require_fresh_contract(api):
     version = {**FRESH, "api": api}
@@ -444,7 +452,7 @@ def test_supported_fresh_generations_still_require_fresh_contract(api):
     assert data.scope["includes_unobserved"] is True
 
 
-@pytest.mark.parametrize("api", [67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85])
+@pytest.mark.parametrize("api", [67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86])
 def test_legacy_snapshot_accepts_recent_generations(api):
     data = snapshot(FakeDashboard({**LEGACY, "api": api}, AGENTS_LEGACY), "legacy", project_key=PROJECT)
     assert data.scope["kind"] == "legacy_project"
@@ -552,3 +560,123 @@ def test_legacy_tools_exclude_display_only_child_records(api, scope_mode):
     with pytest.raises(ToolError) as exc:
         invoke("orrery_get_agent", {"name": "LocalChildRecord"}, backend, "legacy", project_key=project_key)
     assert exc.value.code == "not_found_or_ambiguous"
+
+
+@pytest.mark.parametrize("kind", ["split_headers", "trickle_body", "short_eof"])
+def test_dashboard_read_rejects_slow_split_responses_and_short_eof(kind):
+    stop = threading.Event()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    port = listener.getsockname()[1]
+    workers: list[threading.Thread] = []
+
+    def handle_conn(conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(1.0)
+            with contextlib.suppress(OSError, TimeoutError):
+                conn.recv(4096)
+            if kind == "split_headers":
+                try:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+                except OSError:
+                    return
+                if not stop.wait(1.2):
+                    with contextlib.suppress(OSError):
+                        conn.sendall(b"Connection: close\r\nContent-Length: 2\r\n\r\n{}")
+            elif kind == "trickle_body":
+                head = b'{"a":'
+                parts = (
+                    b"1", b",", b'"b"', b":", b"2", b",", b'"c"', b":",
+                    b"3", b",", b'"d"', b":", b"4", b",", b'"e"', b":", b"5", b"}",
+                )
+                total_len = len(head) + sum(len(p) for p in parts)
+                try:
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        f"Connection: close\r\nContent-Length: {total_len}\r\n\r\n".encode()
+                        + head
+                    )
+                except OSError:
+                    return
+                for part in parts:
+                    if stop.wait(0.08):
+                        break
+                    try:
+                        conn.sendall(part)
+                    except OSError:
+                        break
+            else:
+                # Valid JSON prefix shorter than declared Content-Length: 200
+                with contextlib.suppress(OSError):
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Connection: close\r\nContent-Length: 200\r\n\r\n{\"name\":\"orrery\"}"
+                    )
+
+    def serve():
+        listener.settimeout(0.05)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            worker = threading.Thread(target=handle_conn, args=(conn,), daemon=True)
+            worker.start()
+            workers.append(worker)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        dash = Dashboard(f"http://127.0.0.1:{port}", timeout=0.25 if kind != "short_eof" else 1.0)
+        t0 = time.monotonic()
+        with pytest.raises(DashboardError):
+            dash.read("/api/version")
+        if kind != "short_eof":
+            assert time.monotonic() - t0 < 1.0
+    finally:
+        stop.set()
+        with contextlib.suppress(OSError):
+            listener.close()
+        thread.join(timeout=2)
+        for worker in workers:
+            worker.join(timeout=2)
+
+
+def test_dashboard_read_preserves_short_sub_100ms_timeout():
+    stop = threading.Event()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    accepted = []
+
+    def serve():
+        listener.settimeout(0.05)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+                accepted.append(conn)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        dash = Dashboard(f"http://127.0.0.1:{port}", timeout=0.03)
+        t0 = time.monotonic()
+        with pytest.raises(DashboardError):
+            dash.read("/api/version")
+        assert time.monotonic() - t0 < 0.09
+    finally:
+        stop.set()
+        with contextlib.suppress(OSError):
+            listener.close()
+        thread.join(timeout=2)
+        for conn in accepted:
+            with contextlib.suppress(OSError):
+                conn.close()

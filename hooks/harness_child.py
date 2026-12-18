@@ -350,15 +350,17 @@ def generate_plan(document, runner, *, tools=None, child_sandbox=None):
             document['hermes_permission'] = permission
             document['child_sandbox'] = permission == 'workspace-write'
     managed_ego = bool(document.get('project_key'))
-    if managed_ego and tools['tools'].get('browser_mode') == 'ego' and child_tools.ego_on_wsl():
+    ego = managed_ego and tools['tools'].get('browser_mode') == 'ego'
+    if ego and child_tools.ego_on_wsl():
         managed_resume = bool(document.get('resume_session_id'))
         reason = child_tools.ego_harness_reason(document['program'], sandbox=ego_sandbox(document),
                                                legacy_new_spawn=not managed_resume,
                                                managed_resume=managed_resume)
         if reason:
             raise child_tools.ToolsError(reason)
+    if managed_ego:
         document['instructions_file'] = str(write_instructions(
-            state_dir, document['project_key'], tools=tools, program=document['program']))
+            state_dir, document['project_key'], tools=tools if ego else None, program=document['program']))
     managed_screen = None
     if 'project_key' in document:
         generation = document.setdefault('screen_generation', uuid.uuid4().hex)
@@ -467,7 +469,7 @@ def prepare_resume(runtime_dir, name, project_key=None, *, child_sandbox=None):
         AGENTSTACK_RUNTIME_DIR=str(runtime), AGENTSTACK_PROJECT_KEY=state['project_key'])
     document.update(product_root=str(ROOT), parent_agent=parent, standalone=standalone,
                     mcp_config=str(mcp), mcp_base_config=str(mcp),
-                    prompt_file=str(prompt), instructions_file=str(write_instructions(state_dir,state['project_key'])),
+                    prompt_file=str(prompt),
                     screen_generation=uuid.uuid4().hex,
                     resume_attempt_at=state['resume_in_progress_at'])
     prepare_dsh_history(document, state, publish=False)
@@ -546,7 +548,6 @@ def prepare(args):
     os.chmod(state_dir, 0o700)
     prompt = state_dir / 'initial-prompt.txt'
     child_resume._atomic_bytes(prompt, Path(args.prompt_file).read_bytes())
-    instructions = write_instructions(state_dir, args.project_key)
     kind = runner.get('connection_kind') or native_connections.connection_kind(args.backend)
     document = dict(agent_name=args.agent_name, program=args.harness, backend_id=args.backend,
         backend_kind=kind,
@@ -557,7 +558,7 @@ def prepare(args):
         standalone=getattr(args, "standalone", None) == "1",
         product_root=str(ROOT), runtime_dir=str(runtime),
         state_dir=str(state_dir), mcp_config=str(Path(args.mcp_config).resolve()),
-        prompt_file=str(prompt), instructions_file=str(instructions),
+        prompt_file=str(prompt),
         manifest_file=str(Path(args.manifest).resolve()), tools=json.loads(args.tools),
         env=dict(AGENT_NAME=args.agent_name, AGENTSTACK_HOME=str(ROOT),
                  AGENTSTACK_RUNTIME_DIR=str(runtime), AGENTSTACK_PROJECT_KEY=args.project_key))
@@ -633,6 +634,10 @@ def dynamic_prelaunch(source):
         native_server_models.validate_local_snapshot(facts, source['backend_id'], spec)
         key = native_server_models.read_key(facts, source['program'])
         row = native_server_models.require_model(route['server_url'], source['model'], key)
+        if source.get('effort') is not None:
+            levels, _, _ = native_connections.local_spawn_efforts(spec, source['model'], row.get('efforts'))
+            if source['effort'] not in (levels or ()):
+                raise ValueError('effort_not_declared')
         source['server_context'] = row.get('meta', {})
         source['server_input_modalities'] = row.get('architecture', {}).get('input_modalities')
         source.pop('server_efforts', None)
@@ -665,6 +670,12 @@ def command(state_dir, name, *, tools=None, runtime_dir=None):
     # PATH stays in the pane's shell (ego_shell_environment), never in `env`:
     # an env PATH would overwrite the WSL ego shim and the pane's login PATH.
     invocation = shlex.join(['env', *[k+'='+v for k,v in env.items()], *plan['argv']])
+    # dsh takes the entire prompt as one argument. Keep large quoted plans
+    # out of tmux's command message, preserving argv and native exit status.
+    if len(invocation.encode()) > 8192:
+        script = Path(state_dir) / 'native-launch.sh'
+        child_resume._atomic_bytes(script, ('exec ' + invocation + '\n').encode())
+        invocation = shlex.join(['/bin/sh', str(script)])
     cleanup = shlex.join(['/bin/bash', str(ROOT / 'hooks/cleanup-child-agent.sh'), name])
     # Same lifetime and exit cleanup as native Codex; no ORRERY runtime wrapper.
     # Record native termination before slow/unreachable Mail cleanup can keep

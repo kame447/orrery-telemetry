@@ -6,6 +6,7 @@ on:
   push:
     branches: [master]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '17 18 * * *'
   workflow_dispatch:
@@ -94,7 +95,7 @@ jobs:
 
   secret-service-linux:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     # 合成storeだけ。WSL/D-Bus/unlockや実providerの受入ではない。
     runs-on: ubuntu-latest
     name: native credential references (Ubuntu)
@@ -123,7 +124,7 @@ jobs:
 
   pane-frame-replay:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'docs' }}
     # Real dashboard refusal frames, redacted to geometry, plus the mutation
     # matrix. No harness, node, tmux or provider account is needed.
     runs-on: ubuntu-latest
@@ -152,7 +153,7 @@ jobs:
 
   portable-startup:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     # These regressions cover portable components, not a full Windows install.
     runs-on: windows-latest
     name: portable startup (Windows)
@@ -181,7 +182,7 @@ jobs:
 
   watcher-linux:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     # The Mail watcher is the one component that behaves differently on Linux:
     # fswatch there is inotify, which reports a signal in a brand-new recipient
     # folder late or not at all. Only the watcher's tests run here, with the
@@ -206,7 +207,7 @@ jobs:
   mobile-reader-browser:
     name: mobile reader browser (Ubuntu)
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -245,7 +246,7 @@ jobs:
 
   portable-full-linux:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope == 'all' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope == 'all' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -302,7 +303,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
       - name: Prepare advisory impact evidence (Ubuntu)
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
+        if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
         continue-on-error: true
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -312,7 +313,7 @@ jobs:
           python3 -m scripts.ci_shadow_report impact-evidence "ubuntu-$SHARD" \
             "$RUNNER_TEMP/ubuntu-$SHARD.json" "$RUNNER_TEMP/impact-ubuntu-$SHARD.json"
       - name: Upload advisory impact evidence (Ubuntu)
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
+        if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -322,7 +323,7 @@ jobs:
 
   tests:
     needs: docs
-    if: ${{ !cancelled() && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
     # 対応 OS は macOS（README「対応環境」）。ubuntu で回すと launchd / launchctl /
     # mailctl の rehearsal が環境不在で落ち、対応外の失敗と本物の回帰が混ざる。
     # 2026-09-03 の公開まで ubuntu で 22 run 連続赤だったのはこれ。
@@ -407,7 +408,7 @@ jobs:
       # 対象から外れるので、ディレクトリは明示して数を数えられるようにする。
       - name: Run full tests
         id: full
-        if: ${{ !cancelled() && steps.test-tools.outcome == 'success' }}
+        if: ${{ !cancelled() && !github.event.pull_request.draft && steps.test-tools.outcome == 'success' }}
         env:
           TEST_SCOPE: ${{ needs.docs.outputs.scope }}
           PYTHON_VERSION: ${{ matrix.python-version }}
@@ -446,13 +447,13 @@ jobs:
             --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
             tests/ --ignore=tests/windows "${replay_args[@]}" integrations/ packages/agentstack_mail/tests/
       - name: Compare selected and full pytest reports
-        if: ${{ !cancelled() && needs.docs.outputs.shadow == 'true' }}
+        if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.shadow == 'true' }}
         continue-on-error: true
         run: |
           set -o pipefail
           python3 scripts/ci_shadow_report.py "$RUNNER_TEMP/ci-selected.xml" "$RUNNER_TEMP/ci-full.xml" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Prepare advisory impact evidence (macOS)
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' && matrix.python-version == '3.12' }}
+        if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' && matrix.python-version == '3.12' }}
         continue-on-error: true
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -462,7 +463,7 @@ jobs:
           python3 -m scripts.ci_shadow_report impact-evidence "macos-$SHARD" \
             "$RUNNER_TEMP/ci-full.xml" "$RUNNER_TEMP/impact-macos-$SHARD.json"
       - name: Upload advisory impact evidence (macOS)
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' && matrix.python-version == '3.12' }}
+        if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' && matrix.python-version == '3.12' }}
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -470,7 +471,7 @@ jobs:
           path: ${{ runner.temp }}/impact-macos-${{ matrix.shard }}.json
           if-no-files-found: ignore
       - name: Build and inspect agentstack-mail distribution
-        if: ${{ !cancelled() && (matrix.shard == 0 || matrix.shard == 1) && steps.full.outcome == 'success' }}
+        if: ${{ !cancelled() && !github.event.pull_request.draft && (matrix.shard == 0 || matrix.shard == 1) && steps.full.outcome == 'success' }}
         run: |
           set -euo pipefail
           python3 -m build packages/agentstack_mail --outdir /tmp/agentstack-mail-dist
@@ -501,18 +502,25 @@ jobs:
           if-no-files-found: error
           overwrite: true
       - name: Upload advisory macOS phase timings
-        if: ${{ !cancelled() && steps.full.outcome == 'success' && needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
+        if: ${{ !cancelled() && !github.event.pull_request.draft && steps.full.outcome == 'success' && needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
         uses: actions/upload-artifact@v4
         with:
           name: macos-full-timing-${{ matrix.shard }}
           path: ${{ runner.temp }}/macos-timing-${{ matrix.shard }}.json
           if-no-files-found: warn
           overwrite: true
+      - name: Report proposed macOS file selection
+        if: ${{ !cancelled() && !github.event.pull_request.draft && (github.event_name == 'pull_request' || github.event_name == 'push') && matrix.shard && (steps.full.outcome == 'success' || steps.full.outcome == 'failure') }}
+        continue-on-error: true
+        shell: bash
+        run: python3 scripts/ci_shadow_report.py --macos-files "$RUNNER_TEMP/ci-full.xml" | tee -a "$GITHUB_STEP_SUMMARY"
 
+
+  # A skipped check can satisfy branch protection. Keep its draft name distinct.
   test-plan:
-    name: selected tests passed
+    name: ${{ github.event.pull_request.draft && 'draft - tests deferred' || 'selected tests passed' }}
     needs: [docs, secret-service-linux, pane-frame-replay, portable-startup, watcher-linux, mobile-reader-browser, portable-full-linux, tests]
-    if: ${{ always() }}
+    if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -569,7 +577,7 @@ jobs:
   impact-shadow:
     name: test impact shadow (advisory)
     needs: [docs, tests, portable-full-linux]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
     runs-on: ubuntu-latest
     continue-on-error: true
     permissions:

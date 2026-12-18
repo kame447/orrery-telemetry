@@ -219,6 +219,41 @@ def runner_present(connection):
         connection.setblocking(True)
 
 
+def _darwin_group_members(leader):
+    """Bounded group-only kernel enumeration, including unreaped leaders."""
+    import ctypes as c
+    # Public libproc interface, not a hard-coded kinfo_proc ABI or local dylib.
+    observe = c.CDLL('/usr/lib/libproc.dylib').proc_listpgrppids
+    observe.argtypes = (c.c_int, c.c_void_p, c.c_int)
+    observe.restype = c.c_int
+    buf = (c.c_int * 4096)()
+    count = observe(leader, buf, c.sizeof(buf))
+    if not 0 < count < len(buf):
+        return None
+    ids = list(buf[:count])
+    if any(pid <= 1 for pid in ids) or len(set(ids)) != count:
+        return None
+    return set(ids)
+
+
+def _darwin_guard_can_attest(leader):
+    import psutil
+    expected = {leader, os.getpid()}
+    try:
+        if os.getpgrp() != leader or os.getsid(0) != leader:
+            return False
+        if _darwin_group_members(leader) != expected:
+            return False
+        if psutil.Process(leader).status() != psutil.STATUS_ZOMBIE:
+            return False
+        # The leader cannot fork, and the guardian cannot create an observer
+        # child. A second group enumeration rejects a changing membership.
+        return (_darwin_group_members(leader) == expected
+                and os.getpgrp() == leader and os.getsid(0) == leader)
+    except (OSError, AttributeError, RuntimeError, ValueError, psutil.Error):
+        return False
+
+
 def guard_native_group(plan_path, fd, ready, leader):
     """The guard is itself a member of the private native session/group.
 
@@ -259,6 +294,11 @@ def guard_native_group(plan_path, fd, ready, leader):
             # left. Exit only when the leader is a zombie and there are no
             # other group members capable of forking.
             try:
+                if sys.platform == "darwin":
+                    if _darwin_guard_can_attest(leader):
+                        os.write(fd, b"C")
+                        return 0
+                    continue  # No subprocess fallback on Darwin.
                 state = subprocess.run(["/bin/ps", "-A", "-o", "pid=,pgid=,stat="],
                     capture_output=True, text=True, timeout=2, check=False,
                     start_new_session=True)
