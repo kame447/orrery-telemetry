@@ -131,7 +131,6 @@ HTTP_BEARER_MODE="${AGENTSTACK_MAIL_HTTP_BEARER_MODE:-auto}"
 CHILD_RESUME_RETENTION_DAYS="${AGENTSTACK_CHILD_RESUME_RETENTION_DAYS:-30}"
 PROJECT_KEY="${PROJECT_KEY:-${AGENTSTACK_PROJECT_KEY:-}}"
 TERMINAL_SETTING="${AGENTSTACK_TERMINAL:-auto}"
-AUTO_OPEN_CHILD="${AGENTSTACK_AUTO_OPEN_CHILD:-1}"
 AGENTSTACK_HOME_DIR="${AGENTSTACK_HOME:-}"
 if [[ -z "$AGENTSTACK_HOME_DIR" && -d "$HOOKS_DIR/.." ]]; then
     AGENTSTACK_HOME_DIR="$(cd "$HOOKS_DIR/.." && pwd)"
@@ -1406,6 +1405,7 @@ export AGENTSTACK_CHILD_SANDBOX="$(agentstack_resolve_setting AGENTSTACK_CHILD_S
 # wins; unset or invalid leaves the product default at workspace-write.
 export AGENTSTACK_DSH_APPROVAL_MODE="$(agentstack_resolve_setting AGENTSTACK_DSH_APPROVAL_MODE \
     "${AGENTSTACK_DSH_APPROVAL_MODE:-}" "" "${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}/env.sh")"
+AUTO_OPEN_CHILD="$(agentstack_resolve_setting AGENTSTACK_AUTO_OPEN_CHILD "${AGENTSTACK_AUTO_OPEN_CHILD:-}" 1 "${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}/env.sh")"
 
 # A delegated child keeps its parent's Mail namespace, but its workspace is
 # always the directory it will actually launch in. Runtime roots from a parent
@@ -1440,7 +1440,7 @@ append_child_workspace_environment() {
 # Record only the stage and exit status. The workspace helper can add a fixed
 # Git failure code. The original commands keep their stderr and status.
 # Double quotes only: the launch commands embed this in single quotes.
-CHILD_WORKSPACE_PRELUDE='unset NO_COLOR; _ags_note="${AGENTSTACK_LAUNCH_SHELL_LOG:-}"; _ags_record() { if [ -f "$_ags_note" ]; then (printf "%s\n" "$1" >>"$_ags_note") 2>/dev/null || :; fi; }; _ags_record "stage=entered"; cd "$AGENTSTACK_LAUNCH_WORK_DIR" || { _ags_rc=$?; _ags_record "stage=cd exit=$_ags_rc"; exit "$_ags_rc"; }; _ags_workspace_context="$(AGENTSTACK_EXTRA_PROTECTED_ROOTS="$AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS" /bin/bash "$AGENTSTACK_LAUNCH_CONTEXT_HELPER" workspace-context-exports "$PWD" "$AGENTSTACK_LAUNCH_PROJECT_KEY")" || { _ags_rc=$?; _ags_record "stage=workspace exit=$_ags_rc"; exit "$_ags_rc"; }; eval "$_ags_workspace_context"; unset -f _ags_record; unset _ags_workspace_context _ags_note _ags_rc AGENTSTACK_LAUNCH_SHELL_LOG AGENTSTACK_LAUNCH_WORK_DIR AGENTSTACK_LAUNCH_PROJECT_KEY AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS AGENTSTACK_LAUNCH_CONTEXT_HELPER;'
+CHILD_WORKSPACE_PRELUDE='unset NO_COLOR; unset AGENTSTACK_AUTO_OPEN_CHILD; _ags_note="${AGENTSTACK_LAUNCH_SHELL_LOG:-}"; _ags_record() { if [ -f "$_ags_note" ]; then (printf "%s\n" "$1" >>"$_ags_note") 2>/dev/null || :; fi; }; _ags_record "stage=entered"; cd "$AGENTSTACK_LAUNCH_WORK_DIR" || { _ags_rc=$?; _ags_record "stage=cd exit=$_ags_rc"; exit "$_ags_rc"; }; _ags_workspace_context="$(AGENTSTACK_EXTRA_PROTECTED_ROOTS="$AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS" /bin/bash "$AGENTSTACK_LAUNCH_CONTEXT_HELPER" workspace-context-exports "$PWD" "$AGENTSTACK_LAUNCH_PROJECT_KEY")" || { _ags_rc=$?; _ags_record "stage=workspace exit=$_ags_rc"; exit "$_ags_rc"; }; eval "$_ags_workspace_context"; unset -f _ags_record; unset _ags_workspace_context _ags_note _ags_rc AGENTSTACK_LAUNCH_SHELL_LOG AGENTSTACK_LAUNCH_WORK_DIR AGENTSTACK_LAUNCH_PROJECT_KEY AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS AGENTSTACK_LAUNCH_CONTEXT_HELPER;'
 
 # One machine-readable cause for the dashboard (dashboard/spawn_failure.py).
 # Only a fixed code, integers and a fixed CLI name; never launcher text.
@@ -1456,6 +1456,14 @@ require_codex_hook_approval() {
     case "$status" in
         0) return 0 ;;
         20) launch_failure "code=codex_hook_review cli=Codex" ;;
+        22)
+            printf '%s\n' "warning: ORRERY Codex plugin is not installed in this child's Codex home; this child will start without ORRERY hooks, so its Reader history stays hidden. Re-run the ORRERY installer, then approve the hooks in /hooks." >&2
+            return 0
+            ;;
+        23)
+            printf '%s\n' "warning: ORRERY Codex plugin is disabled in this child's Codex home; this child will start without ORRERY hooks, so its Reader history stays hidden. Enable it in Codex and approve the hooks in /hooks." >&2
+            return 0
+            ;;
         *) launch_failure "code=codex_hook_status cli=Codex" ;;
     esac
     return 1
@@ -1780,6 +1788,13 @@ claude_trust_dialog_present() {
     printf '%s' "$1" | grep -qiE "Do you trust|Quick safety check|Yes, I trust this folder"
 }
 
+# Recheck the active pane before each key, including after moving the cursor.
+trust_target_matches() {
+    local cwd
+    cwd="$(tmux display-message -p -t "=$1:" '#{pane_current_path}' 2>/dev/null)" || return 1
+    [[ -n "${WORKTREE_DIR:-}" && -d "$cwd" && "$cwd" -ef "$WORKTREE_DIR" ]]
+}
+
 # Accept Codex's untrusted-directory prompt.  tmux's symbolic `Enter` did not
 # submit this dialog on Codex 0.144.x; the carriage return key `C-m` does.
 # Bound repeated detections so a future dialog change fails through the normal
@@ -1799,6 +1814,7 @@ codex_accept_trust_dialog() {
     [[ "$pane_text" == "$detected_screen" ]] || return 0
     selected="$(codex_trust_screen_up "$pane_text" selection)" || return 0
     if [[ "$selected" == 2 ]]; then
+        trust_target_matches "$session_name" || return 1
         tmux send-keys -t "$session_name" Up || return 0
         sleep 1
         pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null)" || return 0
@@ -1806,6 +1822,7 @@ codex_accept_trust_dialog() {
         [[ "$(codex_trust_without_selection "$pane_text")" == "$(codex_trust_without_selection "$detected_screen")" ]] || return 0
     fi
     if [[ "$selected" == 1 ]]; then
+        trust_target_matches "$session_name" || return 1
         echo "[$log_prefix] Trust dialog detected; accepting with C-m (${attempt}/${max_attempts})" >&2
         tmux send-keys -t "$session_name" C-m
     fi
@@ -1862,8 +1879,8 @@ claude_choice_block_kind() {
         function unnumber(t) { sub(/^[0-9]+\.[[:space:]]*/, "", t); return t }
         # Claude Code 2.1.341 on WSL stopped capitalizing this footer
         # ("enter to confirm · esc to cancel"), so match it case-insensitively.
-        function confirm_footer(t) { return tolower(t) ~ /enter to confirm/ }
-        function footer(t) { return confirm_footer(t) || tolower(t) ~ /esc to / }
+        function confirm_footer(t) { return tolower(t) ~ /^enter[[:space:]]+(to[[:space:]]+)?confirm([[:space:]]|$)/ }
+        function footer(t) { return confirm_footer(t) || tolower(t) ~ /^esc (to )?(cancel|exit)$/ }
         function lead(t,   k) { k = match(t, /[^ ]/); return k ? k : 0 }
         { line[NR] = $0 }
         END {
@@ -1880,7 +1897,7 @@ claude_choice_block_kind() {
             }
             if (sel == 0) {
                 q = 0
-                for (i = n; i >= 1; i--) if (line[i] ~ /Do you trust/) { q = i; break }
+                for (i = n; i >= 1; i--) if (line[i] ~ /^[[:space:]]*Do you trust .*folder[?]/) { q = i; break }
                 if (q == 0) {
                     for (i = 1; i <= n; i++) if (confirm_footer(trim(line[i]))) { print "other"; exit }
                     print "none"; exit
@@ -1889,10 +1906,10 @@ claude_choice_block_kind() {
                 for (i = q + 1; i <= n; i++) {
                     t = unnumber(trim(line[i]))
                     if (t == "" || footer(t)) continue
-                    if (t != "Yes" && t != "No") { print "other"; exit }
+                    if (t != (opts == 0 ? "Yes" : "No")) { print "other"; exit }
                     opts++
                 }
-                print (opts > 0 ? "trust-old" : "none"); exit
+                print (opts == 2 ? "trust-old" : "other"); exit
             }
             rest = substr(line[sel], c + 3)
             textcol = c + 1 + (match(rest, /[^ ]/) - 1)
@@ -1902,16 +1919,29 @@ claude_choice_block_kind() {
             count = 0; yes = 0; no = 0; unknown = 0; picked = ""
             for (i = first; i <= last; i++) {
                 t = (i == sel) ? rest : line[i]
-                t = unnumber(trim(t))
+                t = tolower(unnumber(trim(t)))
+                gsub(/[[:space:]]+/, " ", t)
                 count++
-                if (t == "Yes, I trust this folder") { yes++; if (i == sel) picked = "yes" }
-                else if (t == "No, exit") { no++; if (i == sel) picked = "no" }
+                if (t == "yes, i trust this folder") { yes++; if (i == sel) picked = "yes" }
+                else if (t == "no, exit") { no++; if (i == sel) picked = "no" }
                 else unknown++
             }
-            trailing = 0
+            # A footer prefix can identify a choice, but cannot by itself
+            # authorize a key. Stop at the preceding dialog or question.
+            heading = 0
+            for (i = first - 1; i >= 1; i--) {
+                t = tolower(trim(line[i]))
+                gsub(/[[:space:]]+/, " ", t)
+                if (t ~ /^quick safety check(:|$)/ || t ~ /^do you trust .*folder[?]$/) { heading = 1; break }
+                if (index(t, glyph) || confirm_footer(t) || t ~ /[?]$/) break
+            }
+            trailing = 0; full_footer = 0
             for (i = last + 1; i <= n; i++) {
                 t = trim(line[i])
-                if (t == "" || footer(t)) continue
+                if (t == "") continue
+                gsub(/[[:space:]]+/, " ", t)
+                if (i == n && tolower(t) == "enter to confirm · esc to cancel") { full_footer = 1; continue }
+                if (heading && footer(t)) continue
                 trailing++
             }
             if (count < 2) {
@@ -1920,7 +1950,7 @@ claude_choice_block_kind() {
                 for (i = sel; i <= n; i++) if (confirm_footer(trim(line[i]))) { print "other"; exit }
                 print "none"; exit
             }
-            if (yes == 1 && no == 1 && unknown == 0 && trailing == 0) print "trust-" picked
+            if (yes == 1 && no == 1 && unknown == 0 && trailing == 0 && (heading || full_footer)) print "trust-" picked
             else print "other"
         }'
 }
@@ -1956,6 +1986,12 @@ claude_accept_trust_dialog() {
         echo "[$log_prefix] Claude trust dialog is no longer on screen; not pressing a key (${attempt}/${max_attempts})" >&2
         return 0
     fi
+    # Claude also accepts folder trust for ordinary launches. Only a managed
+    # worktree has a launcher-owned directory to compare against the pane.
+    if [[ -n "${WORKTREE_DIR:-}" ]] && ! trust_target_matches "$session_name"; then
+        echo "[$log_prefix] Cannot confirm the Claude pane is in this launch's worktree; no key sent." >&2
+        return 1
+    fi
     if [[ "$kind" == trust-old ]]; then
         echo "[$log_prefix] Claude trust dialog detected; accepting with C-m (${attempt}/${max_attempts})" >&2
         tmux send-keys -t "$session_name" C-m
@@ -1970,6 +2006,9 @@ claude_accept_trust_dialog() {
         pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
         kind="$(claude_choice_block_kind "$pane_text")"
         claude_user_prompt_present "$pane_text" && kind=other
+        if [[ "$kind" == trust-yes && -n "${WORKTREE_DIR:-}" ]]; then
+            trust_target_matches "$session_name" || return 1
+        fi
     fi
     if [[ "$kind" == trust-yes ]]; then
         echo "[$log_prefix] Claude trust dialog detected; selecting 'Yes, I trust this folder' (${attempt}/${max_attempts})" >&2
@@ -2013,11 +2052,11 @@ claude_chrome_question_current() {
 claude_onboarding_present() {
     local text
     text="$(printf '%s' "$1" | pane_normalize_nbsp)"
-    if printf '%s' "$text" | grep -qiF "Choose the text style" \
+    if printf '%s' "$text" | grep -qiE "(choose|select) (the |a )?text style" \
         && printf '%s' "$text" | grep -qiF "/theme"; then
         return 0
     fi
-    if printf '%s' "$text" | grep -qiF "Select login method" \
+    if printf '%s' "$text" | grep -qiE "(select|choose) (a )?login method" \
         && printf '%s' "$text" | grep -qiE "Claude account with subscription|Anthropic Console account"; then
         return 0
     fi
@@ -2036,7 +2075,7 @@ claude_notice_title() {
             n = NR
             while (n > 0 && trim(line[n]) == "") n--
             footer = trim(line[n])
-            if (footer !~ /^Enter to (continue|confirm)[[:space:]]+·[[:space:]]+Esc to (close|cancel)$/) exit
+            if (tolower(footer) !~ /^enter (to )?(continue|confirm)[[:space:]]+·[[:space:]]+esc (to )?(close|cancel)$/) exit
             column = match(line[n], /[^[:space:]]/)
             first = n
             for (i = n - 1; i >= 1; i--) {
@@ -2210,6 +2249,11 @@ wait_for_claude_ready() {
             return 1
         fi
         if [[ "$choice_kind" == trust-* ]]; then
+            if [[ "$USE_WORKTREE" == true && ( -z "${WORKTREE_DIR:-}" || ! "$WORK_DIR" -ef "$WORKTREE_DIR" ) ]]; then
+                launch_failure "code=cli_question cli=Claude"
+                spawn_reason "Claude's working directory does not match the launch worktree."
+                return 1
+            fi
             trust_attempts=$((trust_attempts + 1))
             if ! claude_accept_trust_dialog \
                 "$session_name" "$trust_attempts" "$trust_max" "$log_prefix"; then
@@ -2478,9 +2522,8 @@ codex_initial_task_status() {
 # - Codex 0.167.2 and 0.171: the same trust choice, but "2. Back to Agent
 #   Command Center" and "enter continue · esc back". Match the option/footer
 #   as a pair; the separate "Open restricted" screen must get no keys.
-# - Codex 0.174: the same layout, but the startup footer appends " · ⌃c quit"
-#   (openai/codex#64629). Accept that fixed hint; the title and both option
-#   rows still identify the screen, and "Open restricted" stays unanswered.
+# - 0.174 and 0.177 render the optional quit shortcut differently. Match
+#   a single key label and its action, keeping the Enter/Esc pair mandatory.
 # - Older Codex: "Do you trust the contents of this directory?", the pair
 #   "1. Yes, continue" / "2. No, quit" with the cursor, and "Press enter to
 #   continue" as the last line.
@@ -2490,7 +2533,8 @@ codex_trust_screen_up() {
     region="$(printf '%s\n' "$1" | pane_normalize_nbsp | pane_nonblank_tail 12)"
     printf '%s' "$region" | grep -qE 'Ask Codex to do anything|\? for shortcuts|esc to interrupt' && return 1
     last="$(printf '%s' "$region" | tail -n 1)"
-    if [[ "$last" =~ ^[[:space:]]*enter\ continue\ ·\ esc\ (quit|back)(\ ·\ ⌃c\ quit)?[[:space:]]*$ ]]; then
+    local footer='^[[:space:]]*enter[[:space:]]+continue[[:space:]]+·[[:space:]]+esc[[:space:]]+(quit|back)([[:space:]]+·[[:space:]]+[^[:space:]]+[[:space:]]+quit)?[[:space:]]*$'
+    if [[ "$last" =~ $footer ]]; then
         title='^[[:space:]]*Trust this folder\?'
         trust_row='Trust and( continue)?'
         case "${BASH_REMATCH[1]}" in
@@ -2603,7 +2647,7 @@ codex_model_migration_screen_up() {
     local second='[[:blank:]]*2[.] Use existing model[[:blank:]]*'
     local cursor='[[:blank:]]*›'
     local options="(${cursor}${first}${newline}${second}|${first}${newline}${cursor}${second})"
-    local quit_hint='[[:space:]]+·[[:space:]]+(\^c|⌃c)[[:space:]]+quit[[:space:]]*$'
+    local quit_hint='[[:space:]]+·[[:space:]]+[^[:space:]]+[[:space:]]+quit[[:space:]]*$'
     local confirm_layout="(^|${newline})${options}[[:space:]]+enter/esc confirm${quit_hint}"
     local continue_footer="(^|${newline})[[:blank:]]*enter/esc continue${quit_hint}"
     local migration_copy="(^|${newline})[[:blank:]]*Codex[[:space:]]+(now[[:space:]]+uses[[:space:]]+|just[[:space:]]+got[[:space:]]+an[[:space:]]+upgrade[.])"
@@ -2625,8 +2669,8 @@ codex_model_migration_screen_up() {
 # into the composer and nothing is resent.
 # Returns 0 when the task has started, 1 when the trust screen could not be
 # accepted, 2 for explicit session absence, 3 when observation or the start
-# could not be confirmed in time (the child is left running), 4 for a model
-# migration screen blocking startup.
+# could not be confirmed in time (the child is left running), 4 for a startup
+# screen requiring the operator (model migration or folder trust).
 codex_watch_initial_task() {
     local session_name="$1" prompt_text="$2" log_prefix="$3" launch_path="$4" launch_id="$5"
     local waited=0 wait_max=90 trust_attempts=0 trust_max=10 pane_text
@@ -2691,9 +2735,19 @@ codex_watch_initial_task() {
         # A trust screen on the current screen comes first, whatever was seen
         # before: it is answered and the early end starts over.
         if codex_trust_screen_up "$pane_text"; then
+            # Only maybe_create_worktree sets WORKTREE_DIR after a successful
+            # checkout. Workspace preparation can resolve symlinks in WORK_DIR.
+            if [[ -z "${WORKTREE_DIR:-}" || ! "${WORK_DIR:-}" -ef "$WORKTREE_DIR" ]]; then
+                launch_failure "code=cli_question cli=Codex"
+                spawn_reason "Codex requires folder trust. Open Codex in this folder to review it, then retry. Automatic trust is limited to this launch's managed worktree."
+                return 4
+            fi
             turn_seen=false
             trust_attempts=$((trust_attempts + 1))
-            codex_accept_trust_dialog "$session_name" "$trust_attempts" "$trust_max" "$log_prefix" "$pane_text" || return 1
+            codex_accept_trust_dialog "$session_name" "$trust_attempts" "$trust_max" "$log_prefix" "$pane_text" || {
+                launch_failure "code=codex_trust_aborted cli=Codex"
+                return 1
+            }
             sleep 3
             continue
         fi
@@ -3539,7 +3593,7 @@ start_harness_child() {
         --state "$HARNESS_STATE" --agent-name "$CHILD_NAME" --runtime-dir "$RUNTIME_DIR")" || return 1
     HARNESS_START_PENDING=true
     tmux new-session -d -s "$CHILD_NAME" -c "$WORK_DIR" \
-        "${TMUX_ENV_ARGS[@]}" "unset NO_COLOR; $command" || return 1
+        "${TMUX_ENV_ARGS[@]}" "unset NO_COLOR; unset AGENTSTACK_AUTO_OPEN_CHILD; $command" || return 1
     SPAWN_TRAP_SESSION="$CHILD_NAME"
     HARNESS_START_PENDING=false
     [[ -z "$PRE_REGISTERED" ]] || PRE_REGISTERED_SESSION_STARTED=true
@@ -3889,7 +3943,7 @@ PY
     if [[ -n "$HARNESS" ]]; then
         TMUX_ENV_ARGS=(-e "AGENT_NAME=$CHILD_NAME" -e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS")
     else
-        TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" -e "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD")
+        TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING")
         if [[ "$USE_CODEX" == true ]]; then
             CODEX_CHILD_PERMISSION_FLAGS="$(codex_permission_flags)"
             TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$CODEX_CHILD_PERMISSION_FLAGS")
@@ -4801,7 +4855,7 @@ if [[ -z "$HARNESS" ]]; then prime_codex_bin; fi
 if [[ -n "$HARNESS" ]]; then
     TMUX_ENV_ARGS=(-e "AGENT_NAME=$CHILD_NAME" -e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS")
 else
-    TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" -e "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD")
+    TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING")
     if [[ "$USE_CODEX" == true ]]; then
         CODEX_CHILD_PERMISSION_FLAGS="$(codex_permission_flags)"
         TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$CODEX_CHILD_PERMISSION_FLAGS")

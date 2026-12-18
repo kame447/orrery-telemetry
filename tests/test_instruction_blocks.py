@@ -42,6 +42,13 @@ def test_instance_selects_project_free_instruction_and_retains_legacy_provenance
                                       'canonical_project_key': env['AGENTSTACK_PROJECT_KEY']}))
     after = engine(env, provider)
     assert after.known(before.block, before.target)
+    for current in (before, after):
+        assert current.block.count(b'`send_sticker`') == 1
+        old, trial = m.previous_sticker_templates(current.block)
+        assert b'Try available `send_sticker`' in trial and current.known(trial, current.target)
+        assert b'call `send_sticker` once if available' in current.block
+        assert b'send_sticker' not in old and current.known(old, current.target)
+        assert not current.known(old.replace(b'## Showing Files', b'## Edited'), current.target)
     assert b'# Applicability' in after.block and b'agentstack-protected-roots' in after.block
     assert b'project_key' not in after.block
     assert env['AGENTSTACK_PROJECT_KEY'].encode() not in after.block
@@ -340,3 +347,23 @@ def test_explicit_claude_config_dir_installs_at_the_literal_user_path(env):
     assert m.block_bytes((home / 'custom-config' / 'CLAUDE.md').read_bytes()) == e.block
     assert not (home / '.claude' / 'CLAUDE.md').exists()
     assert not (Path(env['AGENTSTACK_PROJECT_KEY']) / 'CLAUDE.md').exists()
+
+
+@pytest.mark.parametrize('provider', ['claude', 'codex'])
+def test_instance_delegation_matches_skill_and_recognizes_previous_block(env, provider):
+    descriptor = Path(env['AGENTSTACK_HOME']) / 'connections/local.json'
+    descriptor.parent.mkdir()
+    descriptor.write_text(json.dumps({'scope_mode': 'instance', 'expected_server_instance_id': 'test-scope',
+                                      'canonical_project_key': env['AGENTSTACK_PROJECT_KEY']}))
+    current = engine(env, provider)
+    skill = (ROOT / 'skills/delegate/SKILL.md').read_bytes().replace(b'`', b'')
+    rules = current.block.split(b'## Coordination (ORRERY Mail)', 1)[1]
+    for endpoint in (b'POST /api/spawn', b'POST /api/exit', b'retirement to cleanup'):
+        assert endpoint in skill and endpoint in rules
+    assert b'agentstack-preregister-child' not in rules
+    assert b'/hooks/spawn_child.sh' not in rules
+    old = m._legacy_instance_provider_template(current.catalog, provider, current.project_template)
+    assert m._instance_provider_template(current.catalog, provider, current.project_template) == current.template
+    prior = m.render(provider, old, str(current.install), '')
+    assert prior != current.block and current.known(prior, current.target)
+    assert not current.known(prior.replace(b'## Showing Files', b'## Edited'), current.target)

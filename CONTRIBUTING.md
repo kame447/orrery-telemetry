@@ -33,6 +33,9 @@ dozens of test processes, which can make the machine and the services on it,
 such as Mail, stop responding. Run only the test files related to your change,
 with `-n 2` at most, and leave the full suite to the pull request's CI.
 
+Draft PRs run documentation checks only. Marking a PR ready for review
+starts the normal test plan and its `selected tests passed` check.
+
 Pull requests that only add, change or delete ordinary Markdown, documentation
 images under `docs/`, or release notes run the documentation, anchor, example,
 release-note and publication checks on Ubuntu. CI verifies that the actual PR
@@ -119,6 +122,15 @@ failures outside the selection. Keep the legacy repository Actions variable
 `ORRERY_CI_SHADOW` unset. Older workflow versions can use `off` to select
 every mapped area before shadow comparisons have validated them.
 
+Each PR and push shard that runs the full macOS suite also summarizes its existing
+JUnit report. The first estimate counts failures in files with no OS marker in
+their path or source. The second also retains files that import or name those
+tests directly, fresh-start and child-launch tests, Codex hook tests, and a
+short list from earlier failures and cross-platform skips. Both estimates
+report cases with no usable file separately.
+These estimates can miss platform checks in dependencies. Neither selects tests
+or changes a check result. A missing report is an unavailable measurement.
+
 Caveats learned by measurement:
 
 - Do not pipe pytest through `tail` without `pipefail`: the pipeline exits
@@ -164,10 +176,11 @@ macOS does not ask for the Chrome Safe Storage keychain password. It never
 reads or writes your normal Chrome profile, and `stop` removes the temporary
 profile. Set `ORRERY_TEST_BROWSER_BIN` to choose a specific browser executable.
 
-The Ubuntu mobile reader job runs eleven selected browser cases (eight mobile
-and three desktop) with the same
-helper and passes its URL as `ORRERY_CDP_URL` to the phone fixture. The aggregate
-check requires the job to pass all eleven cases outside pane-only runs.
+The required Ubuntu mobile Reader browser job runs eleven selected cases
+(eight mobile and three desktop) with the isolated helper, using
+`ORRERY_CDP_URL` and `ORRERY_TEST_CDP_URL`. It checks the exact JUnit case IDs
+and rejects missing, skipped, or failed cases. The aggregate gate uses the
+runner plan to determine when the browser job is required.
 
 ## S1 terminal submission tests
 
@@ -250,19 +263,21 @@ refer to different changes, so numbering fork fragments can create collisions
 when upstream changes are synced.
 
 Add a fragment only when submitting the change to `gyroid-eth/orrery-telemetry`.
-Use the upstream PR number in its filename once that PR is open, before merge.
+Use an upstream PR number or the branch-slug format described below.
 For PRs that synchronize the fork with upstream, preserve the incoming upstream
-fragments and release entries with their original numbering. Omit a separate
+fragments and release entries with their original filenames. Omit a separate
 fragment for the synchronization itself.
 
 ### Upstream fragment format
 
-Each upstream PR adds one `changelog.d/NNNNNN-description.md`. Pad the upstream
-PR number with zeros to six digits and follow it with a lowercase ASCII slug
-(letters, digits, hyphens). See `changelog.d/000251-changelog-fragments.md` and
-`changelog.d/000260-branch-name.md`. Release notes list PR numbers in descending
-order. Migrated notes use their original PR numbers. Multiple change headings
-from one PR share its file.
+Each upstream PR adds one file in `changelog.d/`. Use `branch-slug.md` (for example,
+`fix/startup` becomes `branch-fix-startup.md`) or `NNNNNN-description.md`
+with the six-digit zero-padded PR number. Use lowercase ASCII letters, digits
+and hyphens, starting with a letter or digit. No rename is needed for branch
+files. Releases list numbered files in descending PR order, followed by
+branch files in ascending filename order.
+
+Multiple change headings from one PR share its file.
 Start with `### A user-facing change`, followed by the same prose or bullets
 used in a released CHANGELOG section. Use Japanese, describe the resulting
 behavior, and record any API generation change here. Use `../docs/...` for
@@ -293,8 +308,8 @@ follows `2026.10.22`. Revisions are ordered numerically, so `.10` follows
 make the ordering check pass.
 
 The stdlib-only script inserts
-a version section before the newest release, in descending six-digit
-PR-number order, then removes the consumed `NNNNNN-description.md` fragments. Other `.md` filenames are
+a version section before the newest release, in the order above,
+then removes the consumed fragments. Other `.md` filenames are
 rejected. The permanent `changelog.d/README.txt` is never consumed and keeps
 the directory and documentation links present in a fresh release checkout.
 It leaves the introduction and older releases intact. With valid CHANGELOG
