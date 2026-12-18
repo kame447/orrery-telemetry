@@ -18,7 +18,7 @@ NODE_IDS = (
     "tests/test_mobile_steer_browser.py::test_mobile_queue_unknown_leaves_no_commit_to_retry[phone0]",
     "tests/test_dashboard_help_map.py::test_network_controls_are_annotated_without_crossing",
     "tests/test_dashboard_mail_markdown.py::test_network_edge_mail_renders_document_on_expand",
-    "tests/test_live_effort_harnesses.py::test_desktop_card_explains_unselectable_effort",
+    "tests/test_live_effort_harnesses.py::test_desktop_panel_explains_unselectable_effort",
 )
 
 

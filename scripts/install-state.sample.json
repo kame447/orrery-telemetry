@@ -140,7 +140,7 @@
   "install_dir": "/home/alice/.agentstack",
   "installed_capabilities": {
     "dashboard_instance_resume_v1": true,
-    "instance_origin_key_v1": false
+    "instance_origin_key_v1": true
   },
   "instruction_receipts": [],
   "integrations": {
@@ -153,7 +153,7 @@
   "managed_harness_roots": [],
   "notes": [
     "Tier1 user-settings merge is JSON-parser based, explicit-confirm only, and manifest recorded.",
-    "Claude, Codex, and Antigravity skills use manifest-owned symlinks. Existing conflicts are preserved.",
+    "Claude and Codex use symlinks. Antigravity receives local SKILL.md copies. Existing conflicts are preserved.",
     "Dashboard service logs persist under runtime with bounded rotation and crash restart diagnostics.",
     "Claude MCP user config uses an explicit-confirm, fixed-name structural merge."
   ],
@@ -190,7 +190,8 @@
     "/home/alice/.agentstack/runtime",
     "/home/alice/.agentstack/skills",
     "/home/alice/.agentstack/skills/delegate",
-    "/home/alice/.agentstack/skills/log"
+    "/home/alice/.agentstack/skills/log",
+    "/home/alice/.agentstack/skills/sticker"
   ],
   "owned_files": [
     "/home/alice/.agentstack/VERSION",
@@ -202,10 +203,13 @@
     "/home/alice/.agentstack/integrations/codex_app/src/agentstack_codex_app/mcp_server.py",
     "/home/alice/.agentstack/runtime/settings-merge-result.json",
     "/home/alice/.agentstack/runtime/claude-mcp-merge-result.json",
+    "/home/alice/.agentstack/skills/sticker/SKILL.md",
     "/home/alice/.claude/skills/delegate",
     "/home/alice/.claude/skills/log",
+    "/home/alice/.claude/skills/sticker",
     "/home/alice/.codex/skills/delegate",
     "/home/alice/.codex/skills/log",
+    "/home/alice/.codex/skills/sticker",
     "/home/alice/.config/systemd/user/org.agentstack.agentdashboard.service",
     "/home/alice/.config/systemd/user/org.agentstack.mail-watcher.service"
   ],
@@ -454,6 +458,12 @@
     {
       "parent_id": [0, 0],
       "link_id": [0, 0, 0],
+      "path": "/home/alice/.claude/skills/sticker",
+      "target": "/home/alice/.agentstack/skills/sticker"
+    },
+    {
+      "parent_id": [0, 0],
+      "link_id": [0, 0, 0],
       "path": "/home/alice/.codex/skills/delegate",
       "target": "/home/alice/.agentstack/skills/delegate"
     },
@@ -466,17 +476,39 @@
     {
       "parent_id": [0, 0],
       "link_id": [0, 0, 0],
+      "path": "/home/alice/.codex/skills/sticker",
+      "target": "/home/alice/.agentstack/skills/sticker"
+    }
+  ],
+  "gemini_skills_dir": "/home/alice/.gemini/config/skills",
+  "skill_copies": [
+    {
+      "parent_id": [0, 0],
+      "dir_id": [0, 0],
+      "file_id": [0, 0, 0],
       "path": "/home/alice/.gemini/config/skills/delegate",
       "target": "/home/alice/.agentstack/skills/delegate"
     },
     {
       "parent_id": [0, 0],
-      "link_id": [0, 0, 0],
+      "dir_id": [0, 0],
+      "file_id": [0, 0, 0],
       "path": "/home/alice/.gemini/config/skills/log",
       "target": "/home/alice/.agentstack/skills/log"
+    },
+    {
+      "parent_id": [0, 0],
+      "dir_id": [0, 0],
+      "file_id": [0, 0, 0],
+      "path": "/home/alice/.gemini/config/skills/sticker",
+      "target": "/home/alice/.agentstack/skills/sticker"
     }
   ],
-  "protected_skill_paths": [],
+  "protected_skill_paths": [
+    "/home/alice/.gemini/config/skills/delegate",
+    "/home/alice/.gemini/config/skills/log",
+    "/home/alice/.gemini/config/skills/sticker"
+  ],
   "tier": "tier1",
   "tool": "claude-agent-stack"
 }

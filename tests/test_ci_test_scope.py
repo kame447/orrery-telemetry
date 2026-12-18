@@ -1,4 +1,9 @@
 """CI narrows only known regular-file modifications and documentation."""
+import os
+import runpy
+import shutil
+import subprocess
+import textwrap
 from pathlib import Path
 import subprocess
 
@@ -11,6 +16,12 @@ from scripts import ci_test_scope
 ADAPTER = b"dashboard/quotas/codex.py"
 PANE_FIXTURE = b"tests/fixtures/pane-frames/dsh-running-80/case.json"
 PANE_FRAGMENT = b"changelog.d/000200-pane-replay.md"
+
+
+def test_release_note_pattern_matches_standalone_release_script():
+    script = Path(ci_test_scope.__file__).with_name("changelog-release.py")
+    fragment = runpy.run_path(str(script))["FRAGMENT_NAME"]
+    assert ci_test_scope.RELEASE_NOTE.pattern == rb"changelog\.d/" + fragment.pattern.encode("ascii")
 
 
 def record(path, status=b"M", old=b"100644", new=b"100644"):
@@ -30,6 +41,16 @@ ADDED_FRAGMENT = record(PANE_FRAGMENT, b"A", b"000000")
     (record(ADAPTER) + ADDED_FRAGMENT, "quota"),
     (record(ADAPTER) + record(b"README.md"), "all"),
     (record(b"docs/guide.md") + record(ADAPTER), "all"),
+    (record(b"changelog.d/000001-note.md"), "docs"),
+    (record(b"changelog.d/000001-note.md", b"D", new=b"000000"), "docs"),
+    (record(b"changelog.d/draft/000001-note.md"), "docs"),
+    (record(b"README.md", b"A", b"000000"), "docs"),
+    (record(b"README.md", b"D", new=b"000000"), "docs"),
+    (record(b"docs/images/global-mail-dark.png", b"D", new=b"000000"), "docs"),
+    (record(ADAPTER) + record(b"changelog.d/000001-note.md"), "quota"),
+    (record(ADAPTER) + record(b"changelog.d/branch-fix.md"), "quota"),
+    (record(ADAPTER) + record(b"changelog.d/branch-.md"), "all"),
+    (record(ADAPTER) + record(b"README.en.md"), "all"),
     pytest.param(record(ADAPTER) + record(b"docs/api.md"), "all", id="quota-and-api-contract"),
     pytest.param(record(b"docs/agentstack-mail.en.md") + record(ADAPTER), "all",
                  id="quota-and-mail-contract"),

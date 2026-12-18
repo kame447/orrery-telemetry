@@ -159,6 +159,8 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–86, and fresh generations 34–50, 52, 53 and 55–86. It checks the generation before reading the selected scope.
 
+If you are upgrading from an older adapter, update and restart it before connecting to a dashboard with a newer API generation.
+
 | Adapter and Dashboard | Result |
 |---|---|
 | Updated adapter, `scope_mode: instance` (new) | Unset `ORRERY_MCP_PROJECT_KEY` to read the matching Mail instance |
@@ -275,6 +277,8 @@ Only the reader worker accesses `deepseek-api` in Keychain; keys are never injec
 
 ## GET `/api/spawn-names`
 
+For legacy delegation with Auto naming and both Browser and Computer use Off, `GET /api/spawn-names?view=models` skips name, folder and tool discovery and returns the same providers. Accept a full catalog on older servers and Fresh. Launch validation stays the same.
+
 API 65 reports `workspace_restricted: true` for connections with working-directory restrictions. `POST /api/spawn` returns `connection_workspace_not_allowed` outside the permitted folders. When OpenCode Go is configured, `GET /api/quotas` reports its `rolling`, `weekly`, and `monthly` buckets under `opencode-go`.
 
 API 66 adds `stalled` to a roster row's nullable `act_state` when the bound conversation's last turn ended at the output limit, with an API error, or at the usage limit (an exhausted plan, session or weekly allowance, or credit balance), the agent is not working, and no Mail activity followed the terminal record. The row also carries `stall_reason` (one short English sentence), `stall_reason_code` (`max_tokens`, `api_error`, or `usage_limit`), and `stall_at` (UTC epoch seconds), plus `stall_reset` (a short reset-time string) when the record has one. Only a running child at its prompt (`act_state: wait`) is marked; a finished child is not. Normal completion, approval (`ask`), and question (`question`) rows are unchanged; an unreadable or unbound record stays unknown. The suppression uses the existing `mail_active`, which is any Mail activity, not necessarily a send to the parent.
@@ -301,7 +305,7 @@ On macOS, the API 53 catalog lists `off`, `view`, and `control` in `computer_mod
 
 API 49 also adds `native_browser_dirs`, a list of launch folders from `dirs` whose Chrome DevTools definition can be copied into a dsh or Hermes child. The phone shows Browser for these harnesses when the selected folder appears in the list. The launcher checks the settings again at launch.
 
-API33 adds dynamic Local providers with `dynamic_models: true` / `model_source: server`. The picker explicitly reads each configured endpoint's `/v1/models`; static validation and spawn POST do not discover models. Each model retains its raw `id`, optional `display_name`, zero-based `url_index`, opaque `url_key`, `model_state` (`loaded`, `available`, `unloaded`), `context` and `context_source` (`server`, `override`, `default`). Missing/unknown status permits a valid ID; only explicit unloaded disables it. `Available` is not a loaded claim. Per-URL failure appears in `endpoints[].reason`; a failed discovery publishes no stale model rows. URLs and credential references are not in the public catalog. Dynamic effort is unreported and helper is Same as main. Actual command generation/exact resume makes one selected-URL lookup and refuses ID absence, explicit unloaded or lookup failure. It does not continuously lock the server model.
+API33 adds dynamic Local providers with `dynamic_models: true` / `model_source: server`. The picker explicitly reads each configured endpoint's `/v1/models`; static validation and spawn POST do not discover models. Each model retains its raw `id`, optional `display_name`, zero-based `url_index`, opaque `url_key`, `model_state` (`loaded`, `available`, `unloaded`), `context` and `context_source` (`server`, `override`, `default`). Valid IDs remain selectable with missing, unknown or explicit `unloaded` status. From API 82, `unloaded` is a candidate for inference-server loading on its first request; Phone labels it `Loads on first request`. Enable automatic loading on the inference server. `Available` is not a loaded claim. Per-URL failure appears in `endpoints[].reason`; a failed discovery publishes no stale model rows. URLs and credential references are not in the public catalog. Dynamic effort is unreported and helper is Same as main. Actual command generation/exact resume makes one selected-URL lookup and refuses ID absence or lookup failure. It does not continuously lock the server model.
 
 API 27 separates a native connection's `id` from its `kind`. The `id` identifies the configured connection (for example, `strata` and `strata-epyc`); `kind` is `deepseek` or `strata` (the OpenCode Go connection `opencode-go` is `deepseek`). Send the catalog's exact `id` as `provider` in `POST /api/spawn`, together with the selected `model` and `harness`. Equal model IDs on different connections still select different servers. `label` and `server` are display metadata, never routing selectors. Existing `deepseek`/`strata` IDs remain valid. See [multiple connections](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-configuration.md#native-connections).
 
@@ -885,6 +889,28 @@ Only basenames immediately under `dashboard/assets` are served. Allowed extensio
 
 ## POST `/api/jump`
 
+### Approval settings in API 83
+
+**On this fork, new dsh agents default to Workspace when no mode is configured.** Full access is an explicit choice and lets tools write outside the workspace with the OS user's permissions. Existing conversations keep their saved mode. Older records without a mode resume in Workspace. Hermes defaults are unchanged.
+
+Current shows the recorded launch setting. It cannot track manual CLI changes. Use Session controls on the host of a running managed dsh agent. Mobile and peer cards cannot change approvals. For remote dsh launches, New Agent shows the target default when available and warns of possible Full access otherwise. Launch on the target to choose Workspace. Close any pending selection or approval first. Restart preserves the conversation ID but interrupts work and does not replay pending commands.
+
+1. Check `approval_mode` and `permission_controls.approval_mode` on `/api/agents`. Send `session`, `open:false`, `expected_start` (the current `session_action_revision`), `check_only:true` and `permission`. Include `history_session_id`, `previous_approval` (current mode) and `approval_mode` (target) in `permission`. dsh accepts Workspace, Auto review and Full access.
+2. Cockpit asks once with inline Confirm when switching to Full access or moving from Workspace to Auto review. Only these changes require `permission.confirmed: true` on both preflight and resume. Omit this field when narrowing access. The local API trusts its callers and cannot verify a human click. Mail content never counts as approval.
+3. After `action:validated`, retain the single-use `review`. Send `/api/exit` with the same conversation and launch proof. Once stopped, omit `check_only`, set `expected_start:"stopped"` and add `permission.review` within 90 seconds. On failure check the session state before resuming with the previous mode. The Dashboard action log records both modes and the result.
+
+| CLI | Launch default before → after | Approval changes in Session controls | Current value and alternatives |
+|---|---|---|---|
+| Claude Code | Child sandbox stays off. CLI controls approvals | Unavailable because sandbox and CLI approvals are separate | No single displayed value. Check the CLI and resume with updated launch settings |
+| Codex | Standalone stays in Workspace with CLI policy. Children keep Full access and never | Unavailable because sandbox and approval policy are independent | No single displayed value. Check the CLI and resume with the intended flags |
+| dsh | Workspace when unset | Workspace, Auto review, Full access | Saved choice on the card and selectable in New Agent. Confirm only when widening access. Check Auto activation in the CLI |
+| Hermes | Standalone keeps CLI defaults. Children keep the local terminal | Unavailable because the profile cannot establish actual write limits | Follows profile or Local terminal. Native approvals still apply |
+| Antigravity | Standalone keeps CLI defaults. Children keep accept-edits with sandbox off | Unavailable because mode and terminal settings are linked | No single displayed value. Check the CLI and resume with updated launch settings |
+
+This table covers sandbox and approvals. Computer use and Browser use retain their separate capability checks.
+
+### Standard resume
+
 API13: `/api/jump` accepts explicit `runtime_mode=global`, `client_config`, `client_name`, `prepare_only=true`, `open=false` for fixed-root resume preparation. `runtime_ready` remains false; legacy session input is unchanged.
 
 Request:
@@ -932,6 +958,8 @@ Claude Channels launches and registered persistent agents are ineligible for per
 For a running generated Claude Code agent, the guarded exit records its default selection when the live terminal confirms that no explicit launch marker was allocated.
 
 Before stopping a running agent, add `check_only:true` to the request. Use the roster's bound `history_session_id` and exactly one change. `computer_use` accepts `off`, `view` or `control`. Starting in API 54, `browser_mode` accepts `off`, `temporary` or `personal`. Existing clients can still send the boolean `browser_use`. A successful check returns `{"ok":true,"action":"validated"}` without changing the saved selection or Mail registration.
+
+In legacy API 84 and later, send `"browser_mode":"ego"` with `"browser_auth":"public"` or `"browser_auth":"login"` inside `permission`, optionally alongside `computer_use`. Include `browser_profile` when several login profiles exist. A profile ID alone also determines the sign-in choice. Settings and live profile checks match spawn. Omit both fields to restart an existing ego selection unchanged. WSL2 excludes Claude resume and adoption. For mobile input, place these fields beside `value: "ego"` for the `browser_mode` action, or beside `browser_mode` inside `value` for the `permissions` action.
 
 ```json
 {"session":"SampleAgent","open":false,"check_only":true,"permission":{"history_session_id":"01234567-1234-1234-1234-012345678901","browser_mode":"temporary"}}
@@ -1018,17 +1046,17 @@ On WSL in legacy instance mode, a launch requires an existing `dir` within `AGEN
 
 To start a standard child with the browser integration off, keep the default `base` and send `tools.browser_off: true` (`--tools no-browser` on the CLI). Built-in harness tools remain available. `GET /api/spawn-names` advertises this option with `supports_browser_off: true`.
 
-API 71 adds optional `dsh_approval_mode` to New Agent and `POST /api/spawn` for `harness: "dsh"`. Values outside the three below, including `null`, are rejected before launch. The field requires dsh. When a non-resume dsh launch omits the field, the machine-wide `AGENTSTACK_DSH_APPROVAL_MODE` applies if it is one of the three values; unset or invalid keeps `workspace-write`. An explicit per-spawn value always wins. Like `AGENTSTACK_CHILD_SANDBOX` and `AGENTSTACK_HERMES_PERMISSION`, this is one setting per machine, and the New Agent label is **Use setting**. Set it at install with `AGENTSTACK_DSH_APPROVAL_MODE=<mode> ./scripts/install.sh`; a reinstall keeps the env.sh value.
+API 71 adds optional `dsh_approval_mode` to New Agent and `POST /api/spawn` for `harness: "dsh"`. Values outside the three below, including `null`, are rejected before launch. The field requires dsh. When a non-resume dsh launch omits the field, the machine-wide `AGENTSTACK_DSH_APPROVAL_MODE` applies if it is one of the three values; unset or invalid values use `workspace-write`. An explicit per-spawn value always wins. Like `AGENTSTACK_CHILD_SANDBOX` and `AGENTSTACK_HERMES_PERMISSION`, this is one setting per machine, and the New Agent label is **Use setting**. Set it at install with `AGENTSTACK_DSH_APPROVAL_MODE=<mode> ./scripts/install.sh`; a reinstall keeps the env.sh value.
 
-- `workspace-write` is the default. dsh asks for approval when a tool needs to widen its sandbox, for example to write outside the working directory.
+- `workspace-write` limits writes. dsh asks for approval when a tool needs to widen its sandbox, for example to write outside the working directory.
 - `auto-review` loads the experimental reviewer and starts in Workspace mode. Run `/permission auto` in dsh to activate it. The reviewer adds a model request per supported tool call. Approved calls execute without the dsh sandbox. A reviewer denial asks the operator for approval.
-- `danger-full-access` requires explicit selection. It disables the dsh sandbox and approval prompts. Tools run with the OS user's permissions.
+- `danger-full-access` disables the dsh sandbox and approval prompts. Tools run with the OS user's permissions.
 
 Managed resume restores the saved launch choice. Auto review resumes active when the native session recorded Auto as its current preset. Otherwise it starts in Workspace mode. Run `/permission auto` again in a new session.
 
 For `harness: "hermes"`, New Agent and `POST /api/spawn` accept optional `hermes_permission`. When omitted, Hermes follows `AGENTSTACK_CHILD_SANDBOX` (default off = local terminal; the UI label is **Use setting**). Specifying `hermes_permission` for another harness or passing any value outside the two below (including `null`) is rejected before launch with `invalid_hermes_permission`.
 
-- `workspace-write` launches with `child_sandbox=true` (Hermes workspace terminal backend).
+- `workspace-write` launches with `child_sandbox=true` and follows the terminal profile. The profile may retain `terminal.backend=local`, so writes outside the workspace may still be possible.
 - `danger-full-access` launches with `child_sandbox=false`, `terminal.backend=local`, and `TERMINAL_ENV=local`.
 
 Managed resume preserves the saved `hermes_permission` without requiring environment variables. In **fresh** mode, `hermes_permission` is currently rejected with `FRESH_SPAWN_FIELDS_INVALID`, and `GET /api/spawn-names` advertises `supports_hermes_permission: false` (the UI hides the selector in Fresh).
@@ -1094,7 +1122,7 @@ Request:
 | `claude_chrome` | Claude only | Boolean. `true` adds `--chrome` to the child. Omitted or `false` means inherit (the user's Claude settings decide). The launcher's env defaults are not used. See [Claude in Chrome](https://github.com/gyroid-eth/orrery/blob/master/docs/en/delegation.md#claude-children-and-browser-control-claude-in-chrome) |
 | `claude_chrome_device` | Claude only | deviceId of the browser to use (`[A-Za-z0-9._:-]{1,128}`). Implies `claude_chrome: true`; combining it with `claude_chrome: false` is rejected |
 | `base` | Claude / Codex / dsh / Hermes | `"default"` (explicitly suppresses installer tool defaults) or `"mail-only"` (ORRERY Mail and only what `tools` selects). Since api 7 |
-| `dsh_approval_mode` | dsh only | `"workspace-write"` (default), `"auto-review"`, or `"danger-full-access"`. Omitted follows the machine's `AGENTSTACK_DSH_APPROVAL_MODE` (unset or invalid = `workspace-write`); an explicit value wins. Rejected for other harnesses or invalid values |
+| `dsh_approval_mode` | dsh only | `"workspace-write"`, `"auto-review"`, or `"danger-full-access"`. Omitted follows the machine's `AGENTSTACK_DSH_APPROVAL_MODE` (unset or invalid = `workspace-write`); an explicit value wins. Rejected for other harnesses or invalid values |
 | `hermes_permission` | Hermes only | `"workspace-write"` or `"danger-full-access"`. Omitted follows `AGENTSTACK_CHILD_SANDBOX`. Rejected with `invalid_hermes_permission` for other harnesses or invalid values, and with `FRESH_SPAWN_FIELDS_INVALID` in fresh mode |
 | `tools` | Claude / Codex / dsh / Hermes | Object: `browser` (`true` for Claude/Codex, `{"device": "<deviceId>"}` with a Claude-only deviceId), `screen` (`"read"` / `"operate"` or `{"access": ..., "server": "<name>"}`; macOS uses `orrery-screen` when no server is specified), `mcp` (array of server names; no tool is approved), `approve_all` (servers in `mcp` whose every tool is approved; rejected for a version not in the table). Rejected when its deviceId differs from `claude_chrome_device`. Since api 7. See [Choosing the tools a child gets](https://github.com/gyroid-eth/orrery/blob/master/docs/en/delegation.md#choosing-the-tools-a-child-gets---base----tools) |
 
@@ -1157,7 +1185,7 @@ Success:
 
 With `standalone: true`, `parent` is fixed as empty and `PARENT_AGENT` is removed from subprocess environment. No synthetic self-mail is created; the first 4,000 task characters are passed directly to the launcher. A normal child creates an inbox message with the parent as sender plus a BCC audit copy for the parent (BCC raises no notification, so the parent is not woken by its own task); the registration summary / launcher prompt uses the first 80 characters. The Antigravity launcher passes the task directly to its CLI without separate task Mail.
 
-On macOS and WSL, the `gemini` entry from `/api/spawn-names` advertises `capabilities.standalone: true` and `capabilities.worktree_required: false`. Delegated launches require `resources` and create a worktree when `worktree` is omitted. With `worktree: false`, the child uses `dir` directly and checks and reserves resources against that directory. Managed MCP and hook files are loaded from a private launch directory. Git and `worktree_base` apply when creating a worktree.
+On macOS and WSL, the `gemini` entry from `/api/spawn-names` advertises `capabilities.standalone: true` and `capabilities.worktree_required: false`. Delegated launches require `"provider": "gemini"` and `resources` as a comma-separated string or an array of strings. Specify up to 64 repository-relative paths that exclude `.git` (for example, `"resources": "docs/notes.md,src"`). Commas within array elements also separate patterns. Delegated launches create a worktree when `worktree` is omitted. With `worktree: false`, the child uses `dir` directly and checks and reserves resources against that directory. Managed MCP and hook files are loaded from a private launch directory. Git and `worktree_base` apply when creating a worktree.
 
 Standalone `gemini` agents inherit Antigravity's mode and terminal sandbox settings on launch and resume by default. Optional overrides are configured on the Dashboard host. [Dashboard standalone permissions](https://github.com/gyroid-eth/orrery/blob/master/docs/en/antigravity.md#dashboard-new-agent)
 
@@ -1195,6 +1223,8 @@ curl -s 'http://127.0.0.1:8770/api/spawn-status?name=WindyFermi'
 ```
 
 `state` is `launching / ready / failed`. A `failed` record includes `error` and `detail`, the end of the launcher log, matching synchronous spawn. Records remain for 30 minutes, and an unknown name returns 404. Omitting `name` returns every retained record. NEW AGENT in both the dashboard and [ORRERY cockpit](https://github.com/gyroid-eth/orrery) uses this path, closing the modal immediately and showing the result in a toast. Calls without `async` continue to wait for the decision as before.
+
+`ready` means that the launcher completed its startup checks successfully and the tmux session exists. It does not guarantee that the first task has started. If Codex asks for folder trust outside the worktree created by this launch, the launcher leaves the question unanswered and reports `failed` (`cli_question`).
 
 When the launcher detects Codex's model-migration prompt during startup, the launch becomes `failed`. The failure reason `codex_model_migration` advises choosing another model.
 
@@ -1295,6 +1325,16 @@ In an API 31 session (`configurable: true`), `GET /view/spawn` returns `launch_c
 
 `POST /view/spawn` accepts an optional `name` and passes it to the Dashboard's `POST /api/spawn`. The `name` takes the same form as in `POST /api/spawn`: 2–64 letters starting with a capital (such as `BoldCurie`). One hyphen may join a second part of the same form (`Bold-Curie`). That launch settles a name collision. Before it creates a receipt, the relay checks the choices against its own catalog. A harness, effort, Computer use mode, or Browser mode it does not offer, an unavailable My Browser, an ego lite sign-in without a profile, the older `browser: true` for a harness that offers neither Temporary Chrome nor My Browser, and a name, role, or tools with `configurable: false` are refused with 400 `{"error": "invalid_launch", "reason": "<reason>"}`. The `reason` is that machine's catalog sentence, and nothing is launched. Older clients read only `error`. When a relayed model chooses Computer use `off`, the relay passes `tools.screen_off: true` to the Dashboard.
 
+### Launching a child on another machine as its parent
+
+Read `GET /api/peer-relay/{machine}/view/spawn` on the parent dashboard. Build the selection above with a new receipt, omit `parent`, and call the bound Mail tool `spawn_peer_child(peer=machine, launch=selection)`. It returns `status` (HTTP status) and `result` (launch receipt). If the response is lost, check `GET /api/peer-relay/{machine}/view/spawn/status?receipt=...` with the same receipt.
+
+For direct calls Mail verifies `sender_name` and mandatory `sender_token` against an active registration. The proxy supplies both from its binding. The sending Mail attests the name and registration ID over mTLS at `POST /v1/spawn-child`. The receiver derives the machine from the certificate. The ordinary relay cannot address this endpoint. On the receiving machine Mail and mobile share a HOME. A single-use empty file named by the SHA-256 digest of the entire request including a random nonce prevents browsers from asserting parentage. This trusts the paired machine's private key and the local OS account.
+
+Only agents authenticated by Mail on a paired machine can launch children through this route. Children receive the same permissions as local children on the destination (Codex uses `danger-full-access` with approval `never` by default, and the same local child rules apply to Claude sandboxing and Hermes Docker), while parentless launches keep their existing permissions.
+
+The destination applies the usual write permission, catalog, directory, tools and receipt checks. It also requires a freshly observed parent roster and a unique Mail recipient. The child's registration pins the parent's machine, name and registration ID. Delivery fails if the ID changes, even when another project has the only active agent with that name after the parent retires. Older versions fail without a parentless fallback.
+
 ## Mobile Terminal (API 31)
 
 The viewing contract remains; a separate pane adapter is opt-in. Preview and input are off by default and require reader opt-in plus the operator's `--phone-policy-reviewed` declaration (device restriction is recommended, allows multiple devices, and is not verified by the product). `GET /view/terminal` returns capability. POST is limited to 16 routes: `/view/terminal/{targets,preview,prepare,commit,cancel,status,image,file,keys,interrupt,steer,queue,approve,answer,escape,session}`. Every POST, including targets/preview, requires the owner, fixed outer Host, exactly one matching Origin and finite JSON; queries and arbitrary proxying are refused. Phone JSON cannot supply owner/reader identity. The reader adds contract `orrery-mobile-pane-v1`, owner and reader epoch to fixed loopback `/_mobile/terminal/<operation>` calls and checks the API 31 capability. An adapter restart invalidates old handles/intents.
@@ -1319,7 +1359,7 @@ When cockpit issues Markdown image references, the event includes an optional `m
 
 Only while History is on, `GET /view/conversation/preview?name=<NAME>&ref=<id>` exists. A `files` entry gets a `ref` only when cockpit attached a well-formed reference to it: a 32-hex ID issued by this reader, one per name and cockpit reference, renewed each time that page is served (1024 entries/600 seconds). The query requires `name` and `ref` and accepts `thumbnail=1` for an inline image. A `ref` issued for another name, or an expired one, returns 410 `preview_expired` without an upstream call, and anything else returns 400. The reader makes an originless fixed loopback `GET /telemetry/conversation/preview?ref=<cockpit reference>&mobile=1` and adds `thumbnail=1` for inline images. If an older bridge returns `invalid_query`, the reader retries with the reference alone. Cockpit rechecks the record, binding, root, canonical path, type, size and pixel count on every read; it refuses nothing by name and does not mask text. Upstream JSON is limited to about 5.4 MiB and 15 seconds; a larger Content-Length is refused as `preview_too_large` without reading. The phone receives `{ok, kind:"text", label, text, truncated, notice}` (the first 32 KiB of UTF-8) or `{ok, kind:"image", label, width, height, data, notice}`. Images pass only as PNG with IHDR, IDAT and IEND chunks and valid CRCs, IHDR dimensions equal to cockpit's, at most 8192 px a side, 8 Mpx and 4 MiB; `data` is its standard base64. Failures are `{ok:false, error}` with fixed codes (`preview_too_large`, `preview_type_denied`, `preview_path_denied`, `preview_permission_denied`, `preview_changed`, `history_*`, otherwise `preview_unavailable`); no other cockpit text is forwarded. Cockpit's `reference_expired` becomes 410, and its `record_too_large` (the record holding the reference exceeds 1 MiB) becomes `preview_too_large`. An upstream body whose length differs from its Content-Length is refused.
 
-Only while History is on, `POST /view/conversation/path` also exists. `{name,texts}` takes up to 32 literal candidates of at most 2,000 characters each and 32,768 in total, and returns only the longest existing path prefixes from cockpit's existing `POST /telemetry/conversation/path-probe`. `{name,path}` previews one literal path through cockpit's existing `POST /telemetry/conversation/path-image` (the same clicked-path checks as the PC cockpit) and returns the same text/PNG projection as preview, plus the same document reference for Markdown. Only this route accepts a path; the `ref` preview route is unchanged.
+Only while History is on, `POST /view/conversation/path` also exists. `{name,texts}` takes up to 32 literal candidates of at most 2,000 characters each and 32,768 in total, and returns only the longest existing path prefixes from cockpit's existing `POST /telemetry/conversation/path-probe`. `{name,path}` previews one literal path through the cockpit’s clicked-path checks. For Markdown the relay sends `{name,path}` to `POST /telemetry/conversation/path-image?mobile=1`. A vault note receives a phone document reference bound to the conversation. Older cockpits return a text preview through the original path endpoint. Only this route accepts a path; the `ref` preview route is unchanged.
 
 Phone access exposes recorded step details to the authenticated owner when Terminal is enabled. Cockpit verifies the conversation reference, selects display fields for Shell, Edit, Read, MCP and Web, and applies masking and size limits. The relay verifies the owner, agent, reference, response shape and size, then forwards the prepared display content.
 

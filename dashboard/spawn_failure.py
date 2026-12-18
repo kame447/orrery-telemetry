@@ -27,6 +27,10 @@ TEXTS = {
     "launch_folder": ("settings", "The launch folder cannot be used. Choose another folder."),
     "agent_name": ("settings", "The agent name cannot be used. Choose another name."),
     "model_unavailable": ("settings", "The model or harness is not available. Choose another one."),
+    "effort_not_declared": ("settings", "This model does not list that effort. Clear Effort or choose another level."),
+    "invalid_effort": ("settings", "This harness cannot use that effort. Clear Effort or choose another level."),
+    "server_url_changed": ("settings", "The connection changed. Refresh and select the model again."),
+    "url_selection_required": ("settings", "The connection is missing. Refresh and select the model again."),
     "credential_item_missing": ("settings", "The keyring has no item for this connection. "
                                             "Add the credential, then try again."),
     "credential_keyring_locked": ("settings", "The ORRERY keyring is locked. In Ubuntu, open Passwords and Keys, "
@@ -55,6 +59,7 @@ TEXTS = {
     "cli_setup": ("startup", "{cli} needs its first-run setup on the computer. Open it once in a terminal."),
     "cli_question": ("startup", "{cli} is asking a one-time question on the computer. "
                                 "Open it once in a terminal and answer it."),
+    "codex_trust_aborted": ("startup", "The wait for Codex folder trust ended. ORRERY cancelled the launch."),
     "codex_model_migration": ("startup", "Codex is waiting at a model migration screen. "
                                          "Choose another model and retry."),
     "cli_screen": ("startup", "{cli} showed a screen ORRERY does not recognise."),
@@ -63,6 +68,7 @@ TEXTS = {
     "early_exit": ("startup", "{cli} exited {seconds}after start, before it was ready."),
     "not_ready": ("startup", "{cli} did not become ready in time."),
     "first_task": ("startup", "{cli} did not accept its first task."),
+    "mcp_not_ready": ("startup", "{cli} could not confirm required tools in /mcp before the first task."),
     "launcher_exit": ("launcher", "The launcher stopped."),
     "dashboard_unavailable": ("launcher", "The dashboard could not process the launch."),
     "launch_unconfirmed": ("launcher", "The launch could not be confirmed. Check the agent list before retrying."),
@@ -70,7 +76,7 @@ TEXTS = {
 STAGES = ("settings", "registration", "checkout", "workspace", "startup", "launcher")
 # Codes whose detail is only in the launcher's log on the computer.
 _LOG_CODES = {"cd_failed", "workspace", "login_exit", "pane_identity", "cli_screen", "early_exit", "not_ready",
-              "first_task", "launcher_exit", "dashboard_unavailable"}
+              "first_task", "mcp_not_ready", "launcher_exit", "dashboard_unavailable"}
 
 _INT = re.compile(r"-?\d{1,6}")
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}")
@@ -157,7 +163,9 @@ _RESULT_ERROR_CODES = {
     "launch_directory": "launch_folder",
     "connection_workspace_not_allowed": "launch_folder",
     "spawn_pair_unavailable": "model_unavailable",
-    "url_selection_required": "model_unavailable",
+    "url_selection_required": "url_selection_required",
+    "effort_not_declared": "effort_not_declared",
+    "invalid_effort": "invalid_effort",
 }
 
 

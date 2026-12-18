@@ -15,12 +15,12 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 import pytest
 
 from dashboard import mobile_relay as relay
+from _chromium_startup import launch_chromium, wait_for_tabs
 from test_dashboard_help_map import _WebSocket
 from browser_startup import throwaway_chrome_argv
 
@@ -669,7 +669,7 @@ def _mobile_chromium_page(origin: str, width: int = 412, height: int = 860):
         pytest.skip("Chromium is unavailable")
     cdp_port = _free_port()
     profile = tempfile.mkdtemp(prefix="orrery-mobile-physics-")
-    proc = subprocess.Popen(
+    proc = launch_chromium(
         throwaway_chrome_argv(
             chrome,
             profile,
@@ -679,22 +679,13 @@ def _mobile_chromium_page(origin: str, width: int = 412, height: int = 860):
             f"--remote-debugging-port={cdp_port}",
             "about:blank",
         ),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        profile,
     )
     client = None
     old_timeout = socket.getdefaulttimeout()
     socket.setdefaulttimeout(20)
     try:
-        tabs = None
-        for _ in range(80):
-            try:
-                tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json"))
-                break
-            except OSError:
-                time.sleep(0.1)
-        if not tabs:
-            raise RuntimeError("Chromium CDP endpoint did not start")
+        tabs = wait_for_tabs(proc, cdp_port, profile)
         page = next(t for t in tabs if t["type"] == "page")
         client = _WebSocket(page["webSocketDebuggerUrl"])
         client.call("Page.enable")

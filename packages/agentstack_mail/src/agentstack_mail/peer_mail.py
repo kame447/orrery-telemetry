@@ -58,6 +58,8 @@ MACHINE_STYLE_PALETTE: tuple[tuple[str, str, str, str, str], ...] = (
 )
 MACHINE_STYLE_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 MACHINE_STYLE_MAX_EMOJI_LEN = 16
+CHILD_PATH = "/v1/spawn-child"
+MAX_CHILD_BYTES = 128 * 1024  # Match the dashboard spawn body budget.
 RELAY_PATH_PREFIX = "/v1/relay/"
 MAX_RELAY_POST_BYTES = 12 * 1024 * 1024
 MAX_RELAY_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -80,6 +82,7 @@ RELAY_ALLOWED_GET_PATHS = frozenset(
         "/api/edge-messages",
         "/view/history",
         "/view/mail",
+        "/view/stickers",
         "/view/message",
         "/view/conversation",
         "/view/conversation/preview",
@@ -116,11 +119,37 @@ RELAY_ALLOWED_POST_PATHS = frozenset(
         "/view/terminal/queue",
         "/view/terminal/approve",
         "/view/terminal/answer",
+        "/view/stickers/reply",
+        "/view/stickers/dismiss",
         "/view/terminal/escape",
         "/view/terminal/session",
         "/view/spawn",
     }
 )
+_INSTANCE_IDENTITY_HEADER = "X-ORRERY-Mobile-Instance-Identity"
+_INSTANCE_IDENTITY_POST_PATHS = frozenset(
+    {
+        "/view/terminal/targets",
+        "/view/terminal/preview",
+        "/view/terminal/prepare",
+        "/view/terminal/commit",
+        "/view/terminal/cancel",
+        "/view/terminal/status",
+        "/view/terminal/image",
+        "/view/terminal/file",
+        "/view/terminal/keys",
+        "/view/terminal/interrupt",
+        "/view/terminal/queue",
+    }
+)
+
+
+def _instance_identity_allowed(method: str, relay_path: str) -> bool:
+    method_upper = method.upper() if isinstance(method, str) else ""
+    return (
+        (method_upper == "GET" and relay_path == "/view/terminal")
+        or (method_upper == "POST" and relay_path in _INSTANCE_IDENTITY_POST_PATHS)
+    )
 _SECRET_KEY_RE = re.compile(
     r"(?:^|_)(?:secret|password|passwd|credential|credentials|api_?key|private_?key|"
     r"bearer|authorization|auth_header|cookie|token|env|environ)(?:_|$)",
@@ -154,6 +183,9 @@ def validate_relay_target(method: str, raw_target: str) -> tuple[str, str] | Non
     ):
         return None
     path, sep, query = raw_target.partition("?")
+    if path == "/view/stickers" and (method_upper != "GET" or
+            (sep and not re.fullmatch(r"before=[1-9][0-9]{0,17}", query))):
+        return None
     if "%" in path:
         return None
     if method_upper in {"GET", "HEAD"}:
@@ -662,6 +694,9 @@ class PeerMailConfig:
     machine_style: dict[str, Any] | None = None
     config_path: Path | None = None
     created_at: int | None = None
+    sticker_target: str | None = None
+    sticker_sources: frozenset[str] = frozenset()
+    sticker_targets: tuple[str, ...] = ()
 
 
 def _resolve_config_path(raw: Any, base_dir: Path, *, field: str) -> Path:
@@ -734,6 +769,19 @@ def load_peer_mail_config(path: str | Path) -> PeerMailConfig:
             cert_sha256=fp,
         )
 
+    target = data.get("sticker_target")
+    targets = data.get("sticker_targets", [])
+    if "sticker_targets" in data and (
+        target is not None or not isinstance(targets, list) or not targets
+        or any(not isinstance(t, str) or (t != "@self" and t not in peers) for t in targets)
+        or len(set(targets)) != len(targets)
+    ):
+        raise ValueError("sticker_targets must list distinct paired computers or @self without sticker_target")
+    sources = data.get("sticker_sources", [])
+    if target is not None and (not isinstance(target, str) or target not in peers):
+        raise ValueError("sticker_target must name one paired computer")
+    if not isinstance(sources, list) or any(not isinstance(s, str) or s not in peers for s in sources):
+        raise ValueError("sticker_sources must list paired computers")
     created_at = _parse_created_at_epoch(data.get("created_at"))
     if created_at is None:
         try:
@@ -756,11 +804,14 @@ def load_peer_mail_config(path: str | Path) -> PeerMailConfig:
         machine_style=resolve_machine_style(self_label, data.get("machine_style")),
         config_path=cfg_path.resolve(),
         created_at=created_at,
+        sticker_target=target,
+        sticker_targets=tuple(targets),
+        sticker_sources=frozenset(sources),
     )
 
 
 class PeerDeliveryStore:
-    """Single-table SQLite deduplication store for inbound Peer Mail deliveries."""
+    """Persistent delivery receipts and immutable remote parent bindings."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -786,6 +837,94 @@ class PeerDeliveryStore:
                 )
                 """
             )
+
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS peer_child_parents (
+                    child_id INTEGER PRIMARY KEY,
+                    parent_address TEXT NOT NULL COLLATE NOCASE,
+                    parent_id INTEGER NOT NULL CHECK(parent_id > 0)
+                )"""
+            )
+
+    def sticker_receipt(self, key: tuple[str, int, str], digest: str, status: str | None = None,
+                        *, outbound: bool = False,
+                        route: Callable[[sqlite3.Connection, bool], bool] | None = None) -> str:
+        """Claim before display. Never relaunch a request interrupted between display and ack."""
+        # Count routing claims separately from actual displays on this machine.
+        table = "sticker_routes" if outbound else "peer_stickers"
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(f"""CREATE TABLE IF NOT EXISTS {table} (
+                peer TEXT, sender INTEGER, request TEXT, digest TEXT, status TEXT,
+                created INTEGER DEFAULT (unixepoch()), PRIMARY KEY (peer, sender, request))""")
+            if status:
+                conn.execute(f"UPDATE {table} SET status=? WHERE peer=? AND sender=? AND request=? AND digest=?",
+                             (status, *key, digest))
+                return status
+            row = conn.execute(f"SELECT digest, status FROM {table} WHERE peer=? AND sender=? AND request=?",
+                               key).fetchone()
+            if row and row[0] != digest:
+                return "id_conflict"
+            if row and not (outbound and row[1] == "unsent"):
+                if route and not route(conn, False):
+                    return "id_conflict"
+                return row[1]
+            index = "sticker_routes_time" if outbound else "peer_sticker_time"
+            conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {table}(created)")
+            used = conn.execute(f"SELECT count(*) FROM {table} WHERE created > unixepoch()-60").fetchone()[0]
+            if outbound:
+                # Keep original receipts for deduplication. Count each retry
+                # against the same budget without replacing its first claim.
+                conn.execute("CREATE TABLE IF NOT EXISTS sticker_route_retries (created INTEGER)")
+                used += conn.execute(
+                    "SELECT count(*) FROM sticker_route_retries WHERE created > unixepoch()-60"
+                ).fetchone()[0]
+            if used >= 6:
+                # Distinguish a denied claim from a receiver's rate_limited receipt.
+                return "route_limited" if outbound else "rate_limited"
+            if row:
+                conn.execute("DELETE FROM sticker_route_retries WHERE created <= unixepoch()-60")
+                conn.execute("INSERT INTO sticker_route_retries VALUES(unixepoch())")
+                conn.execute("UPDATE sticker_routes SET status='unconfirmed' "
+                             "WHERE peer=? AND sender=? AND request=?", key)
+                return "claimed"
+            # A route may be created only after admission. Both writes roll
+            # back together if the subsequent receipt insert fails.
+            if route and not route(conn, True):
+                return "id_conflict"
+            conn.execute(f"INSERT INTO {table}(peer,sender,request,digest,status) VALUES(?,?,?,?,'unconfirmed')",
+                         (*key, digest))
+            return "claimed"
+
+    def sticker_release(self, key: tuple[str, int, str], digest: str) -> None:
+        """Release a claim whose request never reached the receiver."""
+        with self._lock, closing(self._connect()) as conn, conn:
+            removed = conn.execute(
+                "DELETE FROM peer_stickers WHERE peer=? AND sender=? AND request=? "
+                "AND digest=? AND status='unconfirmed'",
+                (*key, digest),
+            )
+            if removed.rowcount and conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='sticker_sync_routes'").fetchone():
+                conn.execute("DELETE FROM sticker_sync_routes WHERE peer=? AND sender_id=? AND request_id=? "
+                             "AND inbound=?", (*key, int(bool(key[0]))))
+
+    def pin_parent(self, child_id: int, address: str, parent_id: int) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("INSERT INTO peer_child_parents VALUES (?, ?, ?) ON CONFLICT(child_id) DO NOTHING",
+                         (child_id, address, parent_id))
+            if not conn.execute(
+                "SELECT 1 FROM peer_child_parents WHERE child_id=? AND parent_address=? AND parent_id=?",
+                (child_id, address, parent_id),
+            ).fetchone():
+                raise ValueError("Child already has a different remote parent")
+
+    def parent_for(self, child_id: int) -> tuple[str, int] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT parent_address, parent_id FROM peer_child_parents WHERE child_id=?", (child_id,),
+            ).fetchone()
+        return (row[0].lower(), int(row[1])) if row else None
 
     def get(self, peer_label: str, delivery_id: str) -> int | None:
         with self._lock, closing(self._connect()) as conn:
@@ -893,10 +1032,15 @@ class _PeerMailRelayHttpsServer(PeerMailHttpsServer):
                         {"error": "NOT_AUTHORIZED", "message": "Client certificate is not authorized."},
                     )
                     return
-                raw_tail = "/" + self.path[len(RELAY_PATH_PREFIX) :]
-                if validate_relay_target(method, raw_tail) is None:
+                # Only the dedicated mTLS endpoint can attest a sender. A
+                # dashboard relay can supply arbitrary JSON and steer headers.
+                child = self.path == CHILD_PATH and method == "POST"
+                raw_tail = "/view/spawn" if child else "/" + self.path[len(RELAY_PATH_PREFIX) :]
+                validated = validate_relay_target(method, raw_tail)
+                if validated is None:
                     self._send_json(404, {"ok": False, "error": "not_found"})
                     return
+                relay_path, _ = validated
                 try:
                     self.connection.settimeout(max(owner.request_timeout, _RELAY_UPSTREAM_TIMEOUT + 2.0))
                 except OSError:
@@ -920,6 +1064,8 @@ class _PeerMailRelayHttpsServer(PeerMailHttpsServer):
                         self._send_json(400, {"ok": False, "error": "invalid_content_length"})
                         return
                     max_body = owner.max_relay_body_bytes
+                    if child:
+                        max_body = min(max_body, MAX_CHILD_BYTES)
                     if raw_tail == MACHINE_BROWSER_CLOSE_PATH:
                         max_body = min(max_body, 512)
                     elif raw_tail == LOCAL_INFERENCE_ACTION_PATH:
@@ -937,11 +1083,19 @@ class _PeerMailRelayHttpsServer(PeerMailHttpsServer):
                     val = _sanitize_header_value(self.headers.get(hdr))
                     if val is not None:
                         req_headers[hdr] = val
+                id_vals = self.headers.get_all(_INSTANCE_IDENTITY_HEADER, [])
+                if id_vals:
+                    if id_vals != ["1"] or not _instance_identity_allowed(method, relay_path):
+                        self._send_json(400, {"ok": False, "error": "invalid_request"})
+                        return
+                    req_headers[_INSTANCE_IDENTITY_HEADER] = "1"
                 if method in {"GET", "HEAD"}:
                     rng = _sanitize_header_value(self.headers.get("Range"))
                     if rng is not None:
                         req_headers["Range"] = rng
 
+                if child:
+                    req_headers["verified-child"] = "1"
                 assert owner._on_relay is not None
                 try:
                     status, content_type, resp_bytes, extra_headers = owner._on_relay(
@@ -1012,7 +1166,7 @@ class _PeerMailRelayHttpsServer(PeerMailHttpsServer):
             do_OPTIONS = _handle_non_post
 
             def do_POST(self) -> None:
-                if self.path.startswith(RELAY_PATH_PREFIX) and owner._on_relay is not None:
+                if (self.path == CHILD_PATH or self.path.startswith(RELAY_PATH_PREFIX)) and owner._on_relay is not None:
                     self._handle_relay("POST")
                     return
                 if self.path != DELIVER_PATH:
@@ -1118,6 +1272,9 @@ class PeerMailRuntime:
             raise ValueError("PeerMailRuntime requires a file-backed SQLite db_path or database_url")
         self.db_path = resolved_db
         self.known_labels: frozenset[str] = frozenset(config.peers.keys())
+        # Self is addressable, but never a transport peer.
+        self.address_labels = self.known_labels | {config.self_label}
+        self.self_label_slug_collision: str | None = None
         self.delivery_store = PeerDeliveryStore(resolved_db)
         self.client = PeerMailHttpsClient(
             cert_path=config.tls_cert_path,
@@ -1128,7 +1285,7 @@ class PeerMailRuntime:
         )
         self._handler_lock = threading.Lock()
         self._roster_cache_lock = threading.Lock()
-        self._roster_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._roster_cache: tuple[float, list[dict[str, Any]], str | None] | None = None
         self._style_lock = threading.Lock()
         self._style_cache: tuple[str, tuple[int, int, int], dict[str, Any], int | None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1210,22 +1367,36 @@ class PeerMailRuntime:
             port = 8770
         return f"http://127.0.0.1:{port}/api/agents?scope=live"
 
-    def _collect_dashboard_agents_with_state(self) -> tuple[list[dict[str, Any]] | None, bool]:
+    def _roster_instance_id(self, dashboard: dict[str, Any]) -> str | None:
+        # Bind the roster to this Mail database, never to a value supplied by an agent.
+        try:
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as conn:
+                row = conn.execute("SELECT instance_id FROM mail_instances WHERE id=1").fetchone()
+        except (OSError, sqlite3.Error):
+            return None
+        if not row or not isinstance(row[0], str) or not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", row[0]):
+            return None
+        if dashboard.get("mail_instance_id", row[0]) != row[0]:
+            return None
+        return row[0]
+
+    def _collect_dashboard_agents_with_state(self) -> tuple[list[dict[str, Any]] | None, bool, str | None]:
         with self._roster_cache_lock:
             cached = self._roster_cache
         if cached is not None and (time.monotonic() - cached[0]) < self._DASHBOARD_ROSTER_TTL:
-            return list(cached[1]), False
+            return list(cached[1]), False, cached[2]
         url = self._dashboard_agents_url()
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(url, timeout=self._DASHBOARD_ROSTER_TIMEOUT) as resp:
                 if int(getattr(resp, "status", 0)) != 200:
-                    return (list(cached[1]), True) if cached is not None else (None, True)
+                    return (list(cached[1]) if cached is not None else None), True, None
                 data = json.loads(resp.read().decode("utf-8"))
         except Exception:
-            return (list(cached[1]), True) if cached is not None else (None, True)
+            return (list(cached[1]) if cached is not None else None), True, None
         if not isinstance(data, dict) or not isinstance(data.get("agents"), list):
-            return (list(cached[1]), True) if cached is not None else (None, True)
+            return (list(cached[1]) if cached is not None else None), True, None
 
         agents: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -1282,9 +1453,10 @@ class PeerMailRuntime:
                 }
             )
             agents.append(cleaned)
+        instance_id = self._roster_instance_id(data)
         with self._roster_cache_lock:
-            self._roster_cache = (time.monotonic(), list(agents))
-        return agents, False
+            self._roster_cache = (time.monotonic(), list(agents), instance_id)
+        return agents, False, instance_id
 
     def _collect_dashboard_agents(self) -> list[dict[str, Any]] | None:
         return self._collect_dashboard_agents_with_state()[0]
@@ -1348,8 +1520,27 @@ class PeerMailRuntime:
     def _current_machine_style(self) -> dict[str, Any]:
         return self._current_machine_meta()[0]
 
+    def _sticker_counts(self):
+        # Only version/count metadata crosses the roster channel.
+        if not _load_local_mobile_relay_config():
+            return {}
+        from contextlib import closing
+        try:
+            uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as db:
+                rev, count = db.execute("""SELECT (SELECT coalesce(max(revision),0) FROM sticker_requests),
+                    count(*) FROM sticker_requests s JOIN agents a ON a.id=s.sender_id
+                    JOIN mail_instances m ON m.id=1 AND m.instance_id=s.origin_instance
+                    WHERE s.state='pending' AND a.retired_at IS NULL AND a.name=s.sender_name
+                      AND a.credential_generation=s.generation AND a.registration_token IS NOT NULL""").fetchone()
+                identity = db.execute("SELECT instance_id FROM mail_instances WHERE id=1").fetchone()[0]
+                return {"stickers": {"revision": rev, "count": count,
+                                     "origin_instance": hashlib.sha256(identity.encode()).hexdigest()[:32]}}
+        except (sqlite3.Error, OSError, TypeError):
+            return {}
+
     def collect_local_roster(self) -> dict[str, Any]:
-        agents, stale = self._collect_dashboard_agents_with_state()
+        agents, stale, instance_id = self._collect_dashboard_agents_with_state()
         machine_style, machine_created_at = self._current_machine_meta()
         peer_edges = collect_inbound_peer_edges(self.db_path, self.known_labels, limit=50)
         if agents is None:
@@ -1380,7 +1571,9 @@ class PeerMailRuntime:
             "machine_style": machine_style,
             "machine_created_at": machine_created_at,
             "agents": agents,
+            **({"mail_instance_id": instance_id} if instance_id else {}),
             "roster_observed": True,
+            **self._sticker_counts(),
             "roster_stale": stale,
             "peer_edges": peer_edges,
             "local_edges": local_edges,
@@ -1430,9 +1623,21 @@ class PeerMailRuntime:
                 self._roster_cache = None
         return status, content_type, raw, []
 
+    def spawn_child(self, peer: str, sender: str, sender_id: int, launch: dict[str, Any]) -> dict[str, Any]:
+        endpoint = self.config.peers.get(peer)
+        if endpoint is None:
+            raise ValueError("Unknown peer")
+        data = json.dumps({"sender": {"name": sender, "id": sender_id}, "launch": launch}, ensure_ascii=False).encode()
+        if len(data) > MAX_CHILD_BYTES:
+            raise ValueError("Launch too large")
+        status, result = self.client._request_once(
+            endpoint, "POST", CHILD_PATH, body_bytes=data, timeout=_RELAY_SPAWN_TIMEOUT,
+        )
+        return {"status": status, "result": result}
+
     def _handle_relay(
         self,
-        _peer_label: str,
+        peer_label: str,
         method: str,
         raw_tail: str,
         req_headers: Mapping[str, str],
@@ -1478,17 +1683,44 @@ class PeerMailRuntime:
             val = _sanitize_header_value(req_headers.get(hdr))
             if val is not None:
                 headers[hdr] = val
+        if _INSTANCE_IDENTITY_HEADER in req_headers:
+            if req_headers[_INSTANCE_IDENTITY_HEADER] != "1" or not _instance_identity_allowed(method, relay_path):
+                return 400, "application/json", b'{"ok":false,"error":"invalid_request"}', []
+            headers[_INSTANCE_IDENTITY_HEADER] = "1"
         if method in {"GET", "HEAD"} and relay_path == "/view/conversation/document-media":
             rng = _sanitize_header_value(req_headers.get("Range"))
             if rng is not None:
                 headers["Range"] = rng
+
+        ticket = None
+        if req_headers.get("verified-child"):
+            envelope = json.loads(body_bytes or b"{}")
+            identity, launch = envelope.get("sender"), envelope.get("launch")
+            if not isinstance(identity, dict):
+                return 400, "application/json", b'{"error":"invalid_launch"}', []
+            sender, sender_id = identity.get("name"), identity.get("id")
+            if (not isinstance(sender, str) or not AGENT_NAME_PATTERN.fullmatch(sender)
+                    or type(sender_id) is not int or sender_id <= 0 or not isinstance(launch, dict)):
+                return 400, "application/json", b'{"error":"invalid_launch"}', []
+            # A browser can also POST to mobile. Bind this one loopback
+            # handoff to the exact selection without trusting a public header.
+            payload = json.dumps({
+                "ticket": uuid.uuid4().hex, "parent": f"{sender}@{peer_label}",
+                "parent_id": sender_id, "launch": launch,
+            }, ensure_ascii=False).encode()
+            headers["Content-Length"] = str(len(payload))
+            ticket = Path.home() / (".orrery-spawn-" + hashlib.sha256(payload).hexdigest())
 
         conn = http.client.HTTPConnection(
             "127.0.0.1",
             listen_port,
             timeout=_RELAY_SPAWN_TIMEOUT if relay_path in RELAY_SPAWN_PATHS else _RELAY_UPSTREAM_TIMEOUT,
         )
+        created = False
         try:
+            if ticket is not None:
+                ticket.touch(mode=0o600, exist_ok=False)
+                created = True
             conn.request(method, target, body=payload, headers=headers)
             resp = conn.getresponse()
             status = int(resp.status)
@@ -1522,6 +1754,8 @@ class PeerMailRuntime:
             )
         finally:
             conn.close()
+            if created and ticket is not None:
+                ticket.unlink(missing_ok=True)
 
     def start(self) -> None:
         if self._started:
@@ -1541,6 +1775,7 @@ class PeerMailRuntime:
         peer_label: str,
         sender_name: str,
         recipient_name: str,
+        parent: tuple[str, int] | None,
         subject: str,
         body_md: str,
         recipient_kind: str = "to",
@@ -1568,6 +1803,10 @@ class PeerMailRuntime:
             "importance": importance,
             "ack_required": bool(ack_required),
         }
+        if parent is not None and parent[0] == f"{recipient_name}@{peer_label}".lower():
+            # Older receivers reject non-string names. An optional sibling
+            # field could be silently ignored and deliver to a replacement.
+            payload["recipient_name"] = {"name": recipient_name, "id": parent[1]}
         if thread_id is not None:
             payload["thread_id"] = thread_id
         if topic is not None:

@@ -40,10 +40,7 @@ AGY_STEER_STATE = "@orrery-agy-steer-state"
 AGY_STEER_CHECK_INTERVAL = .25
 AGY_STEER_RENEW_NS = 2_500_000_000
 AGY_STEER_OBSERVATION_NS = 5_000_000_000
-# An empty queue omits pending_input_count. With an unverified version, an
-# omitted field alone cannot establish that it reports pending input at all.
-AGY_STEER_STATUS_VERSIONS = ("1.5.21", "1.5.22", "1.5.27", "1.5.28")
-# Other versions get "v1:unsupported-version:<version>" in the same option. It
+# Unsupported versions get "v1:unsupported-version:<version>" in the same option. It
 # lets the host name the refusal and never authorizes a key. Only plain
 # version numbers are published, so the value stays one tmux argument.
 AGY_STEER_VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,6}){1,3}")
@@ -70,7 +67,7 @@ ACTIVITY = {"idle": "wait", "working": "work", "tool_use": "work",
             "reviewing": "ask"}
 CONVERSATION_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 # Keep in step with the session-bound proxy exposed to Codex children.
-MAIL_TOOLS = ("bootstrap", "fetch_inbox", "send_message", "reply_message",
+MAIL_TOOLS = ("bootstrap", "fetch_inbox", "send_message", "reply_message", "send_sticker",
               "acknowledge_message", "reserve_files", "renew_reservations",
               "release_reservations", "runtime_status", "show_files", "whois")
 # Parentless launches get the wider Mail surface; children keep MAIL_TOOLS.
@@ -304,6 +301,12 @@ def _revoke_failed_steer_observation(env, path, observed_ns, observation=None):
         _withdraw_steer_proof(env)
 
 
+def _supports_agy_steer(version):
+    # Empty queues omit pending_input_count. Recheck that contract for each new minor.
+    match = isinstance(version, str) and re.fullmatch(r"1\.([56])\.(0|[1-9][0-9]{0,5})", version)
+    return bool(match) and (match[1] == "6" or int(match[2]) >= 21)
+
+
 def _observe_steer_status(env, payload):
     path = env.get("AGENTSTACK_GEMINI_STEER_READY")
     if not path:
@@ -312,11 +315,11 @@ def _observe_steer_status(env, payload):
     observed_ns = time.monotonic_ns()
     pending = payload.get("pending_input_count", 0)
     version = payload.get("version")
-    unsupported = (payload.get("product") == "antigravity" and isinstance(version, str)
-                   and version not in AGY_STEER_STATUS_VERSIONS
+    antigravity = payload.get("product") == "antigravity"
+    supported = antigravity and _supports_agy_steer(version)
+    unsupported = (antigravity and not supported and isinstance(version, str)
                    and AGY_STEER_VERSION.fullmatch(version) is not None)
-    ready = (payload.get("product") == "antigravity"
-             and version in AGY_STEER_STATUS_VERSIONS
+    ready = (supported
              and payload.get("agent_state") in ("working", "tool_use")
              and type(pending) is int and pending == 0
              and payload.get("tool_confirmation_pending", False) is False
@@ -741,7 +744,7 @@ def _prompt_with_mcp_tools(prompt, *, managed_mail, parent, browser_mode):
     return "\n\n".join([*instructions, prompt])
 
 
-def terminal_settings(home, sandbox: bool | None):
+def terminal_settings(home, sandbox: bool | None, *, managed_child=False):
     try:
         configured = json.loads((home / ".gemini/antigravity-cli/settings.json").read_text())
     except (OSError, ValueError):
@@ -754,7 +757,10 @@ def terminal_settings(home, sandbox: bool | None):
     if sandbox is False:
         # Auto requires the terminal sandbox. Allow shell commands in
         # accept-edits mode while preserving higher-priority deny and ask rules.
-        allow = list(dict.fromkeys([*permissions.get("allow", ()), "command(*)"]))
+        grants = ["command(*)"]
+        if managed_child and all("execute_url(*)" not in permissions.get(key, ()) for key in ("deny", "ask")):
+            grants.append("execute_url(*)")
+        allow = list(dict.fromkeys([*permissions.get("allow", ()), *grants]))
         permissions = {**permissions, "allow": allow}
     settings = {}
     if sandbox is not None:
@@ -803,7 +809,12 @@ def command(plan, cwd, *, prompt=None, conversation=None, config_dir=None, scree
     standalone = plan.get("standalone") is True
     sandbox = _terminal_sandbox(standalone)
     home = Path.home()
-    settings = terminal_settings(home, sandbox)
+    if selection is None:
+        selection = _tool_selection(plan)
+    if screen_mode is None:
+        screen_mode = child_tools.screen_mode(selection)
+    browser_rules = _managed_browser_approval_rules(home, cwd, config_dir, selection, screen_mode)
+    settings = terminal_settings(home, sandbox, managed_child=not standalone)
     if steer_mode is not None:
         # Pass the observed delivery setting to agy itself so the launch uses
         # the same mode as the proof, even if settings.json changes at exec.
@@ -814,10 +825,6 @@ def command(plan, cwd, *, prompt=None, conversation=None, config_dir=None, scree
         "command": shlex.join([plan["python"], str(Path(__file__).resolve()), "status"]),
     }
     permissions = settings["permissions"]
-    if selection is None:
-        selection = _tool_selection(plan)
-    if screen_mode is None:
-        screen_mode = child_tools.screen_mode(selection)
     screen_permissions = []
     if screen_mode in ("view", "control"):
         screen_policy = child_tools._screen_state()
@@ -832,8 +839,7 @@ def command(plan, cwd, *, prompt=None, conversation=None, config_dir=None, scree
     managed_rules = mail_rules + screen_permissions
     if standalone:
         managed_rules = [rule for rule in managed_rules if rule not in explicit]
-    managed_rules.extend(rule for rule in _managed_browser_approval_rules(home, cwd, config_dir, selection, screen_mode)
-                         if rule not in explicit)
+    managed_rules.extend(rule for rule in browser_rules if rule not in explicit)
     settings["permissions"] = {**permissions, "allow": list(dict.fromkeys(
         [*permissions.get("allow", ()), *managed_rules]
     ))}
@@ -889,8 +895,11 @@ def top_level_argv(binary, cwd, model, effort):
 
 
 def _mcp_menu(rows):
-    return ("MCP Servers" in rows
-            and any(row.startswith("Keyboard: ↑/↓ Navigate") and "esc Exit" in row for row in rows))
+    # Layout and capitalization vary by CLI version. Keep both the menu title
+    # and its navigation/exit controls mandatory before allowing Escape.
+    return (any(" ".join(row.split()).casefold() == "mcp servers" for row in rows)
+            and any(re.fullmatch(r"keyboard:\s*↑/?↓\s+navigate\s+.*?\besc\s+exit", row, re.I)
+                    for row in rows))
 
 
 def _ready_mcp_servers(rows):
@@ -898,7 +907,7 @@ def _ready_mcp_servers(rows):
         return set()
     return {
         match[1] for row in rows
-        if (match := re.match(r"^(?:>\s+)?✓\s+(\S+)\s+Tools:\s+\S", row))
+        if (match := re.match(r"^(?:>\s+)?✓\s+(\S+)\s+Tools:\s+\S", row, re.I))
     }
 
 
@@ -906,6 +915,11 @@ def _deliver_first_task(process, pane, identity, task_file, menu_file, receipt, 
     resume = task_file is None
     stage = "opening"
     waiting_on = servers
+    started = time.monotonic()
+    menu_after = None
+    capture_errors = 0
+    menu_visible = False
+    mail_state = "unseen"
 
     def tmux(*args):
         command = ([sys.executable, str(_home() / "bin/lib/runtime_tmux_consumer.py")]
@@ -925,11 +939,23 @@ def _deliver_first_task(process, pane, identity, task_file, menu_file, receipt, 
             continue
         if not same_pane():
             raise ValueError("The Antigravity pane changed before its first task")
-        rows = {row.strip() for row in tmux("capture-pane", "-p", "-t", pane).stdout.splitlines()}
-        if stage == "opening" and _mcp_menu(rows):
+        capture = tmux("capture-pane", "-p", "-t", pane)
+        capture_errors += int(capture.returncode != 0)
+        rows = {row.strip() for row in capture.stdout.splitlines()}
+        menu_visible = _mcp_menu(rows)
+        if stage == "opening" and menu_visible:
             stage = "waiting"
         if stage == "waiting":
             waiting_on = servers - _ready_mcp_servers(rows)
+            if menu_visible:
+                if menu_after is None:
+                    menu_after = round(time.monotonic() - started, 1)
+                if "orrery-mail" not in waiting_on:
+                    mail_state = "ready"
+                elif any("orrery-mail" in row.split() for row in rows):
+                    mail_state = "listed_without_ready_tools"
+                else:
+                    mail_state = "missing"
             if not waiting_on and same_pane():
                 if tmux("send-keys", "-t", pane, "Escape").returncode:
                     raise ValueError("Antigravity's MCP manager could not be closed")
@@ -958,7 +984,11 @@ def _deliver_first_task(process, pane, identity, task_file, menu_file, receipt, 
         time.sleep(0.15)
     if stage == "waiting" and waiting_on:
         names = ", ".join(sorted(waiting_on))
-        raise ValueError(f"Antigravity MCP tools did not become ready ({names}). Check /mcp and try again.")
+        stop = "deadline" if process.poll() is None else "process_exit"
+        elapsed = time.monotonic() - started
+        raise ValueError(f"Antigravity MCP tools did not become ready ({names}). Check /mcp and try again. "
+                         f"stop={stop} elapsed_s={elapsed:.1f} menu_after_s={menu_after} "
+                         f"menu_visible={menu_visible} last_menu_mail={mail_state} capture_errors={capture_errors}")
     if stage == "confirming":
         raise ValueError("Antigravity did not acknowledge its first task in PreInvocation.")
     if resume:
@@ -1350,13 +1380,34 @@ def status(runtime, name, payload):
     print(" · ".join(details))
 
 
-def _workspace_protected_roots(cwd, runtime):
+def _workspace_protected_roots(cwd, runtime, *, external):
     install = Path(os.environ.get("AGENTSTACK_HOME") or _home()).resolve()
+    if external:
+        return runtime.resolve(), install
     worktrees = Path(os.environ.get("AGENTSTACK_WORKTREE_ROOT") or install / "worktrees").resolve()
     # An explicitly selected managed worktree can live under the installation.
     if cwd != worktrees and cwd.is_relative_to(worktrees) and not install.is_relative_to(worktrees):
         return (runtime.resolve(),)
     return runtime.resolve(), install
+
+
+def _protected_ancestor(path, roots):
+    # A case-insensitive volume may preserve the caller's spelling in resolve().
+    # Missing descendants still inherit the identity of an existing directory.
+    identities = []
+    for root in roots:
+        try:
+            identities.append(root.stat())
+        except FileNotFoundError:
+            continue
+    for ancestor in (path, *path.parents):
+        try:
+            metadata = ancestor.stat()
+        except FileNotFoundError:
+            continue
+        if any(os.path.samestat(metadata, identity) for identity in identities):
+            return True
+    return False
 
 
 def _instance_active():
@@ -1467,7 +1518,7 @@ def _user_instruction_alternatives():
     install, renderer, shared = _user_instruction_source()
     projects = {os.environ.get("AGENTSTACK_PROJECT_KEY", ""),
                 os.environ.get("AGENTSTACK_LEGACY_PROJECT_KEY", "")}
-    sources = {shared}
+    sources = {shared, *renderer["previous_sticker_templates"](shared)}
     try:
         catalog = json.loads((_home() / "bin/lib/instruction_templates.json").read_bytes())
     except (OSError, ValueError):
@@ -1526,9 +1577,25 @@ def check_user_instructions(path):
     return 1
 
 
+def _write_user_instructions_atomic(renderer, install, entry, original, updated):
+    target = Path(entry["resolved_path"])
+    entry["before_sha256"] = renderer["sha"](original) if original is not None else None
+    backup = None
+    if original is not None and renderer["_drvfs_metadata"](target, target.lstat()) is not None:
+        parent = install / "runtime/instruction-backups"
+        renderer["private_dir"](parent)
+        with tempfile.NamedTemporaryFile(dir=parent, prefix="agy-", delete=False) as saved:
+            saved.write(original)
+            saved.flush()
+            os.fsync(saved.fileno())
+            backup = saved.name
+    renderer["atomic"](target, updated, entry=entry, backup=backup)
+
+
 def configure_user_instructions(path, mode):
     if mode == "uninstall" and not path.is_file():
         return
+    install = Path(os.environ.get("AGENTSTACK_HOME") or _home())
     renderer, block = user_instructions_block()
     entry, original = renderer["snapshot"](path)
     original_bytes = original or b""
@@ -1546,18 +1613,7 @@ def configure_user_instructions(path, mode):
         return
     if updated == original_bytes:
         return
-    target = Path(entry["resolved_path"])
-    entry["before_sha256"] = renderer["sha"](original) if original is not None else None
-    backup = None
-    if original is not None and renderer["_drvfs_metadata"](target, target.lstat()) is not None:
-        parent = install / "runtime/instruction-backups"
-        renderer["private_dir"](parent)
-        with tempfile.NamedTemporaryFile(dir=parent, prefix="agy-", delete=False) as saved:
-            saved.write(original)
-            saved.flush()
-            os.fsync(saved.fileno())
-            backup = saved.name
-    renderer["atomic"](target, updated, entry=entry, backup=backup)
+    _write_user_instructions_atomic(renderer, install, entry, original, updated)
 
 
 def _hook_document(event, cwd, mode, inputs, *, reservation_target=None):
@@ -1598,25 +1654,41 @@ def user_guard(event, cwd, *, post=False):
     return _run_guard_hooks([hook], payload, cwd)
 
 
-def guard(event, cwd, *, runtime, instance=False, standalone=False, post=False):
+def guard(event, cwd, *, runtime, instance=False, standalone=False, worktree=True, post=False):
     tool = event["toolCall"]
     name, args = tool["name"], tool["args"]
     inputs = {}
     overwrite = None
     reservation_target = None
-    protected = _workspace_protected_roots(cwd, runtime)
+    shared = not standalone and worktree is False and not _terminal_sandbox(False)
+
+    def blocked_location(path, *, edit=False):
+        inside = path.is_relative_to(cwd)
+        external = shared and not inside
+        if not inside and not (standalone or shared):
+            return True
+        roots = _workspace_protected_roots(cwd, runtime, external=external)
+        if any(path.is_relative_to(root) for root in roots):
+            return True
+        if external and _protected_ancestor(path, roots):
+            return True
+        parts = path.relative_to(cwd).parts if inside else path.parts
+        if (edit or external) and any(part.casefold() == ".git" for part in parts):
+            return True
+        if edit and external:
+            folded = Path(str(path).casefold())
+            return any(folded.match(pattern) for pattern in (
+                ".agents/hooks.json", ".agents/mcp_config.json", TOOL_REFUSAL_RULE))
+        return False
+
     if post and (name not in WRITE_TOOLS or event.get("error") not in (None, "", False)):
         return {"decision": "allow"}
     if name in WRITE_TOOLS:
         mode, path_key = WRITE_TOOLS[name]
         target = (cwd / Path(args[path_key])).resolve()
-        inside = target.is_relative_to(cwd)
-        parts = target.relative_to(cwd).parts if inside else target.parts
         if not post and (args.get("IsArtifact") or (instance and args.get("ArtifactMetadata"))
-                or (not standalone and not inside)
-                or any(target.is_relative_to(root) for root in protected)
-                or any(part.casefold() == ".git" for part in parts)
-                    or target == (cwd / TOOL_REFUSAL_RULE).resolve()
+                or blocked_location(target, edit=True)
+                or target == (cwd / TOOL_REFUSAL_RULE).resolve()
                 or target in {(cwd / ".agents" / filename).resolve()
                               for filename in ("hooks.json", "mcp_config.json")}):
             return {"decision": "deny", "reason": "Edit files only in the child worktree"}
@@ -1625,7 +1697,7 @@ def guard(event, cwd, *, runtime, instance=False, standalone=False, post=False):
             reservation_target = args[path_key]
     elif name == "run_command":
         workdir = (cwd / Path(args.get("Cwd") or cwd)).resolve()
-        if (not standalone and not workdir.is_relative_to(cwd)) or any(workdir.is_relative_to(root) for root in protected):
+        if blocked_location(workdir):
             return {"decision": "deny", "reason": "Run the command inside the child worktree"}
         if args.get("BypassSandbox") and os.environ.get("AGENTSTACK_CHILD_SANDBOX") == "on":
             return {"decision": "deny", "reason": "Use a sandboxed command inside the child worktree"}
@@ -1777,6 +1849,7 @@ def main():
                                                 project_key=os.environ["AGENTSTACK_PROJECT_KEY"])
                 plan = state["gemini_launch"]
                 decision = guard(event, Path(plan["cwd"]), runtime=runtime, post=post,
+                                 worktree=plan.get("worktree"),
                                  instance=active, standalone=active and plan.get("standalone") is True)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
             decision = {"decision": "deny", "reason": "ORRERY could not check the child worktree"}

@@ -186,9 +186,10 @@ def test_standard_shell_reads_the_machine_dsh_default_from_env_sh(tmp_path):
     env['AGENTSTACK_CHILD_RESUME_RETENTION_DAYS'] = '0'
     env.pop('AGENTSTACK_DSH_APPROVAL_MODE', None)
     install_home = Path(env['AGENTSTACK_HOME'])
-    install_home.mkdir(parents=True, exist_ok=True)
+    install_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     (install_home / 'env.sh').write_text(
         "export AGENTSTACK_DSH_APPROVAL_MODE=danger-full-access\n")
+    (install_home / 'env.sh').chmod(0o600)
     result = subprocess.run(['/bin/bash', str(ROOT / 'hooks/spawn_child.sh'), '--pre-registered',
         'HarnessChild', '--child-token-file', str(token), '--harness', 'dsh', '--backend', 'strata',
         '--model', 'fixture-model', '--standalone', '', str(work)],
@@ -252,7 +253,8 @@ def test_dsh_retains_the_mode_through_managed_resume(tmp_path, monkeypatch, dsh_
     assert harness_child.prepare_resume(args.runtime_dir, args.agent_name) == directory
     resumed = harness_child.read(directory / 'launch.json')
     expected_pin = mode if mode == 'danger-full-access' else DEFAULT
-    assert resumed['env']['DSH_PERMISSION_MODE'] == first['env']['DSH_PERMISSION_MODE'] == expected_pin
+    assert first['env']['DSH_PERMISSION_MODE'] == expected_pin
+    assert resumed['env']['DSH_PERMISSION_MODE'] == expected_pin
     assert resumed['argv'][-2:] == ['--resume', 'fixture-session']
     rows = harness_child.read(Path(resumed['config_dir']) / 'native.patch.json')
     ids = {row['id'] for patch in rows for row in patch.get('insert', [])}
@@ -338,6 +340,11 @@ def test_fresh_dsh_plan_uses_the_machine_default(tmp_path, monkeypatch, dsh_runt
     run.mkdir()
     plan = fresh_harness.plan(client, ROOT, 'dsh', settings, run, tmp_path, '', None, child=True)
     assert plan['env']['DSH_PERMISSION_MODE'] == 'danger-full-access'
+    assert harness_child.read(run / 'managed/input.json')['fresh_child'] is True
+    resumed = tmp_path / 'resumed'
+    resumed.mkdir()
+    legacy = fresh_harness.plan(client, ROOT, 'dsh', settings, resumed, tmp_path, '', 'fixture-session', child=True)
+    assert legacy['env']['DSH_PERMISSION_MODE'] == 'workspace-write'
 
 
 def test_fresh_spawn_rejects_missing_reviewer_before_registration(tmp_path, monkeypatch, dsh_runtime):
