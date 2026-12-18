@@ -563,6 +563,7 @@ def test_peer_role_edit_updates_destination_annotation_and_roster(tmp_path, monk
 
 
 def test_peer_machine_resources_uses_destination_inventory(tmp_path, monkeypatch, inventory):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty-state"))
     from dashboard import provider_server as destination_dashboard
 
     monitor, state = inventory
@@ -591,6 +592,22 @@ def test_peer_machine_resources_uses_destination_inventory(tmp_path, monkeypatch
         assert status == 200
         snapshot = json.loads(raw)
         assert snapshot == monitor.snapshot()
+        # A new status report on the destination traverses the existing mTLS
+        # read path without any change to the peer's write permissions.
+        with monkeypatch.context() as fleet:
+            fleet.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+            report = tmp_path / "state/orrery/fleet/status.json"
+            report.parent.mkdir(parents=True)
+            report.write_text(json.dumps({"schema": 1, "status": "deferred",
+                "checked_at": 123, "running_cockpit": "a" * 40,
+                "reason": "live agent sessions exist; update deferred",
+                "root": "/private/destination"}))
+            status, _, raw = _http_req(source, "GET", read_path)
+            assert status == 200
+            observed = json.loads(raw)["fleet_sync"]
+            assert observed["status"] == "deferred"
+            assert observed["running_cockpit"] == "a" * 40
+            assert "root" not in observed
         assert snapshot["pressure"]["gpu_utilization_percent"] == 74
         active, unowned = (next(row for row in snapshot["browsers"] if row["pid"] == pid) for pid in (42, 44))
         assert not active["can_close"] and not unowned["can_close"]

@@ -107,6 +107,8 @@ The standard Dashboard advertises `machine_resources: true` in `GET /api/version
 
 `GET /api/machine-resources` shares each sample for about 4.5 seconds. During a refresh, it returns the last sample immediately when one is available. The `ts` field is the sample time in Unix seconds. The `pressure` object contains `cores`, the one-minute `load1`, `load_per_core`, `memory_available_bytes`, `memory_total_bytes`, `tmp_free_bytes`, and `tmp_total_bytes`. Unavailable values are `null`. macOS estimates available memory from free, inactive and speculative pages. Linux uses `MemAvailable`.
 
+Machines using optional fleet sync may return `fleet_sync` (schema 1): last check time, sync state, running Cockpit commit, and installed/released commit pairs. The field is omitted when no valid report exists. It does not expose local paths or arbitrary error strings, and cannot execute updates.
+
 `pressure.gpu_utilization_percent` is returned when a GPU reading is available. The value is an integer from 0 to 100. With multiple GPUs, it is the highest available reading. macOS uses `IOAccelerator`, and Linux/WSL uses `nvidia-smi`. Peer relay includes the same field. Saturation thresholds depend on load, memory, and `/tmp` space.
 
 `pressure.tmp_in_memory` is `true` when `/tmp` is mounted as tmpfs on Linux or WSL, and `false` otherwise.
