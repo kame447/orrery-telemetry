@@ -19,6 +19,7 @@
 | [project scope → instance scope の切り替え](instance-scope-cutover.md) | 既存の `project scope`（古い方式）環境を `agentstack-cutover` で `instance scope`（新しい方式）へ切り替える手順・agent 向け中断復旧 |
 | [Peer Mail（コンピューター間の ORRERY Mail）](peer-mail.md) | `agentstack-peer-mail pair` と `join` で 2 台のコンピューターをつないで Mail を送る手順と、mTLS＋証明書 SHA-256 ピン留めの仕様 |
 | [OpenAI dot 連携（dot 司令塔）](dot-commander.md) | OpenAI dots を司令塔にした ORRERY Mail 連携の opt-in 機能・`scope_policy`・段階別手動導入・撤去・既知の制約 |
+| [Meta Muse 連携（Custom Connector）](muse-connector.md) | Meta Muse を Custom Connector（Bearer `/mcp` + 公開 HTTPS トンネル）で ORRERY Mail へ接続する opt-in 機能・導入手順・撤去 |
 | [ローカル HTTP の信頼境界](local-http-security.md) | loopback 待ち受け・認証・アクセス境界のセキュリティ契約 |
 | [Linux 無人運用向けのローカル推論ブローカー](linux-local-inference-broker.md) | 管理者レビュー用の認証境界・構成例・検証手順 |
 | [Orrery からローカルモデルと VRAM を管理する](local-inference-controls.md) | モデルの起動・切り替え・解放、待機時間、同一ユーザーの管理サービス設定 |

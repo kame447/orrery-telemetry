@@ -21,20 +21,24 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from .model import DashboardError, MAX_JSON, ToolError
+from .model import DashboardError, MAX_JSON, ToolError, read_loopback_json
 
 PROFILE_KIND = "orrery-dot-binding-v1"
 CONNECTION_KIND = "orrery-mail-connection-v1"
 CREATE_JOURNAL_KIND = "orrery-dot-create-v1"
 CREATED_RECEIPT_KIND = "orrery-dot-created-v1"
 PROGRAM = "orrery-dot"
+PROGRAMS = {
+    "orrery-dot": "Dedicated deterministic Mail identity for OpenAI dots",
+    "orrery-muse": "Dedicated deterministic Mail identity for Meta Muse",
+}
 MODEL = "deterministic"
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9]{0,127}")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 DEFAULT_LIMITS = {"per_minute": 5, "daily_count": 100, "message_bytes": 32768}
 CEILING_LIMITS = {"per_minute": 10, "daily_count": 200, "message_bytes": 32768}
 _PROFILE_REQUIRED = {"kind", "name", "agent_id", "project_key", "connection", "lock_path"}
-_PROFILE_OPTIONAL = {"scope_policy", "send_limits"}
+_PROFILE_OPTIONAL = {"scope_policy", "send_limits", "program"}
 _DASHBOARD_PATHS = frozenset({"/api/version", "/api/agents?days=30", "/api/peer-snapshot"})
 
 
@@ -147,7 +151,15 @@ def validate_binding_profile(value: object) -> dict:
         for key, item in limits.items():
             if type(item) is not int or item <= 0 or item > CEILING_LIMITS[key]:
                 raise DotBindingError("binding_invalid", f"{key} exceeds the allowed ceiling")
+    if "program" in value:
+        if value["program"] not in PROGRAMS:
+            raise DotBindingError("binding_invalid", "unsupported binding program")
     return value
+
+
+def binding_program(profile: dict) -> str:
+    program = profile.get("program", PROGRAM)
+    return program if program in PROGRAMS else PROGRAM
 
 
 def scope_policy(profile: dict) -> dict:
@@ -224,6 +236,7 @@ def write_binding_profile(
     lock_path: str,
     scope_policy: dict | None = None,
     send_limits: dict | None = None,
+    program: str | None = None,
 ) -> dict:
     path = Path(path)
     if not path.is_absolute():
@@ -243,6 +256,8 @@ def write_binding_profile(
         value["scope_policy"] = scope_policy
     if send_limits is not None:
         value["send_limits"] = send_limits
+    if program is not None:
+        value["program"] = program
     validate_binding_profile(value)
     raw = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.pending")
@@ -328,7 +343,7 @@ def validate_binding_against_connection(profile: dict, connection: dict) -> None
         raise DotBindingError("unsupported_scope_mode", "only legacy project and instance scopes are supported")
 
 
-def read_dashboard(dashboard, path: str) -> dict:
+def read_dashboard(dashboard, path: str, *, timeout: float | None = None) -> dict:
     """Read one allowlisted Dashboard route, never following redirects."""
     if path not in _DASHBOARD_PATHS:
         raise DashboardError("route not permitted")
@@ -338,10 +353,15 @@ def read_dashboard(dashboard, path: str) -> dict:
                 or parts.port is None or parts.username or parts.password
                 or parts.query or parts.fragment or parts.path not in {"", "/"}):
             raise DashboardError("dashboard must be a literal loopback HTTP address")
-        host, port, timeout = parts.hostname, parts.port, 5.0
+        host, port, base_timeout = parts.hostname, parts.port, 5.0
     elif hasattr(dashboard, "host") and hasattr(dashboard, "port"):
         host, port = dashboard.host, dashboard.port
-        timeout = getattr(dashboard, "timeout", 5.0)
+        raw_timeout = getattr(dashboard, "timeout", 5.0)
+        base_timeout = (
+            float(raw_timeout)
+            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
+            else 5.0
+        )
         if host not in {"127.0.0.1", "::1"}:
             raise DashboardError("dashboard must be a literal loopback HTTP address")
     elif hasattr(dashboard, "read"):
@@ -356,24 +376,15 @@ def read_dashboard(dashboard, path: str) -> dict:
         return payload
     else:
         raise DashboardError("dashboard reader is unavailable")
-    connection = http.client.HTTPConnection(host, port, timeout=timeout)
-    try:
-        connection.request("GET", path, headers={
-            "Accept": "application/json", "User-Agent": "orrery-mcp-dot"})
-        response = connection.getresponse()
-        raw = response.read(MAX_JSON + 1)
-        if response.status != 200 or len(raw) > MAX_JSON:
-            raise DashboardError("dashboard returned an unusable response")
-        payload = json.loads(raw.decode("utf-8"))
-        if not isinstance(payload, dict):
-            raise DashboardError("dashboard response is not an object")
-        return payload
-    except DashboardError:
-        raise
-    except (OSError, http.client.HTTPException, UnicodeError, ValueError):
-        raise DashboardError("dashboard read failed") from None
-    finally:
-        connection.close()
+    effective_timeout = base_timeout if timeout is None else min(base_timeout, float(timeout))
+    return read_loopback_json(
+        host,
+        port,
+        path,
+        timeout=effective_timeout,
+        user_agent="orrery-mcp-dot",
+        max_bytes=MAX_JSON,
+    )
 
 
 def _management_inspect(connection: dict, profile: dict) -> dict:
@@ -421,10 +432,13 @@ def _agent_client(connection: dict, *, client=None):
     return AgentMailClient(HttpJsonRpcTransport(connection["mcp_url"], timeout=10, allow_redirects=False))
 
 
-def init_dot_identity(connection_path, *, project_key, name, journal_path, client=None):
+def init_dot_identity(connection_path, *, project_key, name, journal_path,
+                      program: str = PROGRAM, client=None):
     """Operator-only creation: journal first, one register attempt, never retry."""
     if not NAME.fullmatch(name or "") or not _is_abs_string(project_key):
         raise DotBindingError("creation_arguments_invalid", "name or project key is invalid")
+    if program not in PROGRAMS:
+        raise DotBindingError("creation_arguments_invalid", "unsupported program")
     connection_path = Path(connection_path)
     connection = load_connection(connection_path)
     if connection.get("scope_mode", "project") == "instance" and project_key != connection.get("canonical_project_key"):
@@ -469,9 +483,9 @@ def init_dot_identity(connection_path, *, project_key, name, journal_path, clien
             {
                 "project_key": project_key,
                 "name": name,
-                "program": PROGRAM,
+                "program": program,
                 "model": MODEL,
-                "task_description": "Dedicated deterministic Mail identity for OpenAI dots",
+                "task_description": PROGRAMS[program],
                 "registration_token": token,
             },
         )
@@ -781,6 +795,7 @@ def _cli() -> int:
     init.add_argument("--journal", required=True)
     init.add_argument("--profile")
     init.add_argument("--lock-path")
+    init.add_argument("--program", default=PROGRAM, choices=sorted(PROGRAMS))
     check = sub.add_parser("check", help="verify the binding without secrets")
     check.add_argument("--profile", required=True)
     check.add_argument("--dashboard")
@@ -790,14 +805,16 @@ def _cli() -> int:
     try:
         if args.cmd == "init":
             receipt = init_dot_identity(
-                args.connection, project_key=args.project_key, name=args.name, journal_path=args.journal)
+                args.connection, project_key=args.project_key, name=args.name,
+                journal_path=args.journal, program=args.program)
             if args.profile:
                 profile_path = Path(args.profile)
                 lock_path = args.lock_path or str(profile_path.with_suffix(profile_path.suffix + ".lock"))
                 write_binding_profile(
                     profile_path, name=args.name, agent_id=receipt["agent_id"],
                     project_key=args.project_key, connection=str(Path(args.connection)),
-                    lock_path=lock_path)
+                    lock_path=lock_path,
+                    program=args.program if args.program != PROGRAM else None)
             print(json.dumps(receipt, sort_keys=True, ensure_ascii=False))
             return 0
         if args.cmd == "check":
