@@ -19518,6 +19518,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, b'{"ok":false,"error":"machine_resources_unsupported"}', "application/json; charset=utf-8")
             else:
                 payload = _MACHINE_RESOURCES.snapshot()
+                if status := machine_resources.fleet_sync_status():
+                    payload = {**payload, "fleet_sync": status}
                 self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
             return
         if path in {node_history.PC_ROUTE, node_history.MOBILE_ROUTE}:
