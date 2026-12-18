@@ -133,6 +133,8 @@ class _Launches:
                 self.registrations[args["name"]] = dict(args)
         data = {"id": 73, "name": args["name"], "registration_token": "server-child-token"} \
             if method == "register_agent" else {}
+        if "peer_parent" in args:
+            data["peer_parent"] = args["peer_parent"]
         return {"ok": True, "data": data}
 
     def for_script(self, script: str) -> list[tuple[list[str], dict]]:
@@ -274,9 +276,9 @@ def test_spawn_catalog_exposes_gemini_provider(monkeypatch, tmp_path, platform, 
             "effort": True,
             "effort_required": True,
             "mcp": True,
-            "resume": False,
+            "resume": True,
             "runtime": True,
-            "transcript": False,
+            "transcript": True,
             "standalone": True,
             "worktree_required": False,
             "resources_required": True,
@@ -503,7 +505,9 @@ def test_effort_policy_has_one_owner(monkeypatch, tmp_path):
         "parent": "Parent", "task": "work", "dir": str(tmp_path),
         "provider": "gemini", "model": "gemini-4-neon-high",
     })
-    assert result == {"ok": False, "error": "resources required for provider gemini"}
+    assert result["ok"] is False
+    assert result["error"].startswith("resources required for provider gemini. ")
+    assert '"resources": "docs/notes.md,src"' in result["error"]
 
 
 def test_direct_cli_launchers_keep_historical_high_effort_fallback():
@@ -561,7 +565,17 @@ def test_gemini_spawn_requires_declared_resources(tmp_path):
         "model": "gemini-4-neon-high",
         "effort": "high",
     })
-    assert result == {"ok": False, "error": "resources required for provider gemini"}
+    assert result["ok"] is False
+    assert result["error"].startswith("resources required for provider gemini. ")
+    assert '"resources": "docs/notes.md,src"' in result["error"]
+
+
+def test_gemini_spawn_lists_both_missing_fields(tmp_path):
+    result = server.do_spawn({"parent": "FixtureParent", "task": "inspect",
+                              "dir": str(tmp_path), "provider": "gemini",
+                              "model": "gemini-4-neon-high"})
+    assert result["missing"] == ["effort", "resources"]
+    assert "effort and resources required" in result["error"]
 
 
 def test_gemini_spawn_requires_explicit_effort(tmp_path):
@@ -611,9 +625,31 @@ def test_native_providers_keep_canonical_validation():
         assert module.do_spawn({"parent": "P", "task": "w", "provider": "codex",
                                 "model": "gemini-4-neon-high"})["error"] == (
             "invalid Codex model ID; use sol / luna / astra / terra / gpt-<id>")
-    assert canonical_server.do_spawn({"parent": "P", "task": "w", "provider": "gemini"}) == {
-        "ok": False, "error": "provider not allowed: gemini",
-    }
+    result = canonical_server.do_spawn({"parent": "P", "task": "w", "provider": "gemini"})
+    assert result["ok"] is False
+    assert result["error"].startswith("provider not allowed: gemini. Use one of: claude, codex")
+
+
+@pytest.mark.parametrize("provider", ["antigravity", "dsh", "hermes", "unknown"])
+def test_provider_hint_reuses_configured_connections(monkeypatch, provider):
+    calls = []
+
+    def catalog():
+        calls.append(True)
+        return [{"id": "deepseek"}, {"id": "local-test"}]
+
+    monkeypatch.setattr(server, "_spawn_catalog_providers", catalog)
+    result = server.do_spawn({"parent": "P", "task": "w", "provider": provider})
+    assert result["ok"] is False
+    if provider in ("dsh", "hermes"):
+        assert f"{provider} is a harness. Use one of: claude, codex, gemini, deepseek, strata" in result["error"]
+        assert not calls
+        return
+    assert result["error"].startswith(
+        f"provider not allowed: {provider}. Use one of: claude, codex, gemini, deepseek, strata, local-test.")
+    assert calls == [True]
+    if provider == "antigravity":
+        assert '"provider": "gemini"' in result["error"]
 
 
 # --------------------------------------------------------------------------- #
@@ -723,6 +759,20 @@ def test_catalog_capabilities_follow_the_runtime_mode_where_the_platform_differs
 def test_unsafe_resource_declarations_are_rejected(raw):
     with pytest.raises(ValueError):
         gemini_runtime.normalize_resources(raw)
+    with pytest.raises(ValueError):
+        gemini_runtime.normalize_resources(raw.split(","))
+
+
+@pytest.mark.parametrize("item", [None, True, 1, {}, ["src/**"]])
+def test_resource_arrays_require_strings(item):
+    with pytest.raises(ValueError, match="elements must be strings"):
+        gemini_runtime.normalize_resources(["src/**", item])
+
+
+@pytest.mark.parametrize("raw", [[], [" ", ""], ["x" * 1025], [str(i) for i in range(65)]])
+def test_resource_arrays_enforce_declaration_limits(raw):
+    with pytest.raises(ValueError):
+        gemini_runtime.normalize_resources(raw)
 
 
 @pytest.mark.parametrize("raw", ["./-rf", ".//--ttl=1", "src/**,./-rf"])
@@ -736,8 +786,9 @@ def test_leading_dash_is_rejected_after_normalization_by_both_validators(tmp_pat
 
 
 def test_resource_declarations_have_one_canonical_form():
-    assert gemini_runtime.normalize_resources(
-        " src/** , ./tests//unit/ ,src/**,docs/*.md") == "src/**,tests/unit,docs/*.md"
+    raw = " src/** , ./tests//unit/ ,src/**,docs/*.md"
+    for resources in (raw, raw.split(",")):
+        assert gemini_runtime.normalize_resources(resources) == "src/**,tests/unit,docs/*.md"
     with pytest.raises(ValueError, match="resources required"):
         gemini_runtime.normalize_resources(" , ")
 
@@ -996,7 +1047,9 @@ def test_case_variant_globs_keep_safe_neighbours_allowed(tmp_path):
 ])
 def test_unsafe_resources_fail_before_registration(gemini_env, resources, error):
     result = server.do_spawn(_gemini_payload(gemini_env, resources=resources))
-    assert result == {"ok": False, "error": error}
+    assert result["ok"] is False
+    assert result["error"].startswith(f"{error}. ")
+    assert "64 repository-relative paths that exclude .git" in result["error"]
     assert gemini_env.launches.mcp_calls == []
     assert gemini_env.launches.launched == []
     assert not list(gemini_env.runtime.glob("provider-gemini-task-*"))
@@ -1054,17 +1107,18 @@ def test_preflight_failures_do_not_register_junk_identities(gemini_env, monkeypa
 # Dispatch contract, identity, and task authority
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("parent", ["Parent", "Lead@peer-b"])
-def test_gemini_spawn_dispatches_existing_preregistered_adapter(gemini_env, monkeypatch, parent):
+@pytest.mark.parametrize("resources", ["src/**, tests/**", ["src/**", " tests/**"]])
+def test_gemini_spawn_dispatches_existing_preregistered_adapter(gemini_env, monkeypatch, parent, resources):
     if "@" in parent:
         monkeypatch.setattr(server, "_load_peer_snapshot_config", lambda: {
             "peers": {"peer-b": {"label": "peer-b"}},
         })
         monkeypatch.setattr(server, "_mtls_get_peer_agents", lambda *args: {
-            "machine_label": "peer-b", "agents": [{"name": "Lead"}],
+            "machine_label": "peer-b", "agents": [{"name": "Lead", "id": "87"}],
             "roster_observed": True, "roster_stale": False,
         })
-        monkeypatch.setattr(server, "_mtls_get_peer_recipient", lambda *args: {"name": "Lead"})
-    result = server.do_spawn(_gemini_payload(gemini_env, parent=parent))
+        monkeypatch.setattr(server, "_mtls_get_peer_recipient", lambda *args: {"name": "Lead", "id": 87})
+    result = server.do_spawn(_gemini_payload(gemini_env, parent=parent, resources=resources))
 
     assert result["ok"] is True
     assert result["provider"] == "gemini"
@@ -1406,13 +1460,14 @@ _UI_FUNCTIONS = (
     "normalizeSpawnProviders", "spawnModelTone", "renderSpawnProviders",
     "selectSpawnProvider", "renderSpawnModels", "selectSpawnModel",
     "spawnSelectedModel", "spawnSelectedHarness", "renderSpawnHarnesses",
-    "renderSpawnDshApproval",
+    "spawnDshApprovalMode", "renderSpawnDshApproval",
     "spawnEffortInfo", "resolveSpawnEffort", "spawnEffectiveEffort",
     "spawnModelEfforts", "renderSpawnEfforts", "paintSpawnEffortDefault", "renderSpawnEngineNote",
     "updateSpawnButton", "setSpawnDraftStatus", "setSpawnStat", "buildSpawnPayload",
 )
 
 _UI_HARNESS = r"""
+let spmBrowserCatalog=null;
 function renderSpawnBrowser() {}
 function spawnBrowserBlocked() { return false; }
 function spawnBrowserTools() { return {}; }
@@ -1665,7 +1720,8 @@ print(json.dumps({{
     assert result.returncode == 0, result.stderr
     out = json.loads(result.stdout.strip().splitlines()[-1])
     assert out["failures"] == ["gemini_provider_runtime.py"]
-    assert out["gemini"] == {"ok": False, "error": "provider not allowed: gemini"}
+    assert out["gemini"]["ok"] is False
+    assert out["gemini"]["error"].startswith("provider not allowed: gemini. Use one of: claude, codex")
     assert out["claude"] == {"ok": False, "error": "effort not supported for model: claude-haiku-4-5-20251001"}
     assert "optional dashboard provider extension disabled" in result.stderr
 

@@ -28,6 +28,105 @@ def sample(capture, evidence, **changes):
                    human_wait=evidence), **changes}
 
 
+MAC_STARTUP = json.loads((FIXTURES / "native_activity/startup-macos.json").read_text())["cases"]
+
+
+def _capture(monkeypatch, program, text):
+    for attr in ("_rt_cache", "_NATIVE_CONTEXT_CACHE", "_human_wait_captures", "_provider_captures"):
+        monkeypatch.setattr(server, attr, {})
+    name = "ChildCurie"
+    registered = "antigravity" if program == "agy" else program
+    runtime = server._roster_runtime(name, dict(created=101, session_id="$1"), registered, {name: text})
+    return runtime["act_state"], server._human_wait_captures[name][2][program]
+
+
+@pytest.mark.parametrize("program", ["codex-cli", "antigravity"])
+def test_roster_uses_only_registered_program_for_cached_choice(monkeypatch, program):
+    text = next(case["active"] for case in MAC_STARTUP if case["program"] == "claude")
+    state, evidence = _capture(monkeypatch, "claude", text)
+    assert state == "ask" and human_wait.choice_wait(evidence)
+    session = dict(created=101, session_id="$1")
+    name = "ChildCurie"
+    monkeypatch.setattr(server, "_runtime_screen", lambda *_: pytest.fail("unexpected recapture"))
+    for alias in (program, "claude-code", program):
+        runtime = server._roster_runtime(name, session, alias, {})
+        native = human_wait.PROGRAMS[alias]
+        mail = server._human_wait_captures[name][2][native]
+        assert (runtime["act_state"] == "ask") == human_wait.choice_wait(mail) == (native == "claude")
+
+
+@pytest.mark.parametrize("case", MAC_STARTUP, ids=lambda case: case["program"])
+def test_isolated_macos_startup_capture(monkeypatch, case):
+    state, evidence = _capture(monkeypatch, case["program"], case["active"])
+    if case["kind"] is None:
+        assert state != "ask" and not isinstance(evidence, human_wait.Screen)
+    else:
+        assert state == "ask" and evidence.kind == case["kind"]
+
+
+@pytest.mark.parametrize("program,cursor", [
+    ("claude", "❯"), ("codex", "›"), ("dsh", "❯"), ("hermes", "→"), ("agy", ">"),
+])
+@pytest.mark.parametrize("heading,extra", [("Private prompt?\n", ""), ("", ""), ("", "  3. Other\n")])
+def test_unfamiliar_menu_is_visible_and_notifies_once_without_quoting(tmp_path, monkeypatch, program, cursor, heading, extra):
+    text = f"{heading}{cursor} 1. Private option\n  2. Alternative\n{extra}ENTER choose • ESC return"
+    state, evidence = _capture(monkeypatch, program, text)
+    assert state == "ask" and evidence == human_wait.Screen("choice", ())
+    sent = []
+    monitor = human_wait.Monitor(tmp_path / "human-waits.json",
+        lambda row, screen: sent.append((row["capture_id"], screen.message(row["name"]))) or "sent")
+    for capture in (0, 10, 19, 20, 30, 40):
+        monitor.tick([sample(capture, evidence, program=program)])
+    assert len(sent) == 1 and sent[0][0] == 20 and "Private" not in str(sent)
+    for bad in (text.replace(cursor, " "), text.replace("  2.", f"{cursor} 2."),
+                text.replace("  2.", "  3."), text.rsplit("\n", 1)[0], text + "\nLater output"):
+        assert not isinstance(observed(bad, program), human_wait.Screen)
+
+
+def test_unknown_menu_fallback_preserves_hook_review_checks():
+    text = """Hooks need review
+1 hook is new or changed.
+Hooks can run outside the sandbox after you trust them.
+› 1. Review hooks
+  2. Trust all and continue
+  3. Continue without trusting (hooks won't run)
+enter confirm · esc skip"""
+    assert observed(text, "codex").kind == "trust"
+    incomplete = text.replace("  3. Continue without trusting (hooks won't run)\n", "")
+    assert not isinstance(observed(incomplete, "codex"), human_wait.Screen)
+
+
+@pytest.mark.parametrize("program", ["claude", "codex", "dsh", "hermes", "agy"])
+def test_unnumbered_output_is_not_a_generic_choice(monkeypatch, program):
+    pane = "Settings prompt\n  ❯ Allow\n    Deny\n  Enter to confirm"
+    state, evidence = _capture(monkeypatch, program, pane)
+    assert state != "ask" and not isinstance(evidence, human_wait.Screen)
+
+
+@pytest.mark.parametrize("case_id,changes", [
+    ("claude-folder-trust", [("Enter to confirm · Esc to cancel", "enter confirm • esc exit")]),
+    ("claude-login", [("Claude account with subscription", "Subscription"), ("Esc to cancel", "esc cancel")]),
+    ("codex-update", [("npm install -g", "npm update"), ("enter continue", "ENTER select")]),
+    ("codex-login", [("Device Code", "browser"), ("Press enter", "Press Enter")]),
+    ("dsh-onboarding-credentials", [("Step 1 of 4", "Step 1 of 5"), ("Check again", "Retry"),
+                                    ("act on this step / go next", "next")]),
+    ("hermes-setup", [("Run:  hermes setup", "Try hermes setup"), ("Run setup now?", "Start setup?")]),
+    ("hermes-metrics-consent", [("Help improve Hermes?", "Improve Hermes"),
+                                 ("No thanks", "Decline"), ("ENTER/SPACE", "Enter")]),
+    ("agy-login", [("Welcome to the Antigravity CLI. You are currently not signed in.", ""),
+                   ("Google OAuth", "Continue with Google"), ("enter Select", "ENTER Confirm")]),
+])
+def test_startup_copy_changes_do_not_hide_the_choice(case_id, changes, monkeypatch):
+    case = next(item for item in NATIVE_WAITS["cases"] if item["id"] == case_id)
+    text = case["active"]
+    for old, new in changes:
+        assert old in text
+        text = text.replace(old, new)
+    state, evidence = _capture(monkeypatch, case["program"], text)
+    assert state == "ask" and evidence.kind == case["kind"]
+    assert not isinstance(observed(text + "\nLater output", case["program"]), human_wait.Screen)
+
+
 def test_compact_hermes_question_is_a_human_wait_without_quoting_the_body():
     capture = (FIXTURES / 'native_activity/hermes-clarify-compact.txt').read_text()
     assert harness_activity.parse_activity(capture,'hermes')=='question'
@@ -324,10 +423,31 @@ def test_codex_folder_trust_requires_the_complete_current_choice():
     ("codex-0.172-trust-frame.txt", "enter continue · esc back"),
     ("codex-0.174-trust-frame.txt", "enter continue · esc back"),
     ("codex-0.174-trust-frame-wrapped.txt", "enter continue · esc back"),
-], ids=["0.158", "0.167", "0.172", "0.174", "0.174-wrapped"])
+    ("codex-0.177-trust-frame.txt", "enter continue · esc back"),
+], ids=["0.158", "0.167", "0.172", "0.174", "0.174-wrapped", "0.177"])
 def test_codex_trust_frames_are_a_trust_wait(name, footer):
     text = (FIXTURES / name).read_text()
     assert observed(text, "codex") == human_wait.Screen("trust", ("Trust this folder?", footer))
+
+
+@pytest.mark.parametrize("footer", ["enter continue · esc back · ^c quit", "enter review · esc return · private"])
+def test_trust_wait_reaches_roster_and_parent_once(tmp_path, monkeypatch, footer):
+    pane = (FIXTURES / "codex-0.177-trust-frame.txt").read_text().replace(
+        "enter continue · esc back · ^c quit", footer)
+    monkeypatch.setattr(server, "_rt_cache", {})
+    monkeypatch.setattr(server, "_human_wait_captures", {})
+    monkeypatch.setattr(server, "_provider_captures", {})
+    runtime = server._roster_runtime("ChildCurie", dict(created=101, session_id="$1"),
+                                     "codex-cli", {"ChildCurie": pane})
+    assert runtime["act_state"] == "ask"
+    evidence = server._human_wait_captures["ChildCurie"][2]["codex"]
+    mail = []
+    monitor = human_wait.Monitor(tmp_path / "human-waits.json",
+                                 lambda row, screen: mail.append(screen.message(row["name"])) or "sent")
+    for second in (0, 10, 20, 30):
+        monitor.tick([sample(second, evidence)])
+    assert len(mail) == 1
+    assert "trust" in mail[0][1] and "private" not in mail[0][1]
 
 
 def test_codex_restricted_trust_frame_is_unchanged():
@@ -453,7 +573,8 @@ def test_sender_revalidates_the_child_parent_and_mail_enabled(tmp_path, monkeypa
     monkeypatch.setattr(server, "_resume_registration", lambda name, programs: {
         "agent_id": 2 if name == "ChildCurie" else 1, "project_key": "/fixture"})
     calls = []
-    monkeypatch.setattr(server, "_mcp_call", lambda tool, args, **kw: calls.append((tool, args)) or {"ok": True})
+    monkeypatch.setattr(server, "_mcp_call", lambda tool, args, **kw: calls.append((tool, args)) or {
+        "ok": True, "data": {"count": 1, "deliveries": [{"payload": {"id": 1}}], "verified_sender": True}})
 
     screen = observed(TRUST, "codex")
     result = server._human_wait_send(sample(20, screen), screen)
@@ -468,6 +589,58 @@ def test_sender_revalidates_the_child_parent_and_mail_enabled(tmp_path, monkeypa
         assert "/home/example" not in args["body_md"] and "fixture-owner" not in args["body_md"]
     else:
         assert not calls
+
+
+def test_failed_launch_suppresses_only_its_own_late_wait(tmp_path, monkeypatch):
+    session = dict(created=101, session_id="$1", pane_pid=17, server_pid="23", codex_launch_id="a" * 32)
+    monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": session})
+    monkeypatch.setattr(server, "_failed_codex_launches", {})
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(server, "_tmux", lambda args: calls.append(args) or "")
+    binding = tmp_path / "codex_launches" / "2.json"
+    binding.parent.mkdir()
+    binding.write_text(json.dumps(dict(agent_name="ChildCurie", agent_id=2,
+                                       launch_id=session["codex_launch_id"], expected_at=101)))
+    binding.chmod(0o600)
+    server._remember_failed_codex_launch("ChildCurie", 2, 102)
+    assert not server._failed_codex_launches
+    server._remember_failed_codex_launch("ChildCurie", 2, 100)
+    screen = observed(TRUST, "codex")
+    assert server._human_wait_send(sample(20, screen), screen) == "launch_failed"
+    assert not calls
+    session["codex_launch_id"] = "b" * 32
+    assert server._human_wait_send(sample(20, screen), screen) == "parent_unverified"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("changes, status", [
+    ({"error": {"code": "rejected"}}, "failed"),
+    ({"errors": [{"code": "rejected"}]}, "failed"),
+    ({"deliveries": [{"payload": {"error": {"code": "blocked"}}}]}, "failed"),
+    ({"count": 0, "deliveries": []}, "delivery_unknown"),
+    ({"deliveries": [{}, {}]}, "delivery_unknown"),
+    ({"deliveries": [{}]}, "delivery_unknown"),
+    ({"verified_sender": False}, "delivery_unknown"),
+])
+def test_unconfirmed_wait_mail_warns_once_without_retry(tmp_path, monkeypatch, caplog, changes, status):
+    session = dict(created=101, session_id="$1", pane_pid=17, server_pid="23")
+    monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": session})
+    monkeypatch.setattr(server, "_tmux", lambda args: "PARENT_AGENT=ParentNewton")
+    monkeypatch.setattr(server, "_resume_registration", lambda *args: dict(agent_id=2, project_key="/fixture"))
+    monkeypatch.setattr(server, "_runtime_agent_token", lambda name: "fixture-owner")
+    monkeypatch.setattr(server, "_child_resume_module", lambda: SimpleNamespace(
+        _load_state=lambda path: dict(parent_agent="ParentNewton", launch_origin="child",
+                                      registration_token="fixture-owner"),
+        _validate_identity=lambda *args, **kwargs: None))
+    calls = []
+    data = {"count": 1, "deliveries": [{"payload": {"id": 1}}], "verified_sender": True, **changes}
+    monkeypatch.setattr(server, "_mcp_call", lambda *args, **kwargs: calls.append(1) or {"ok": True, "data": data})
+    monitor = human_wait.Monitor(tmp_path / "human-waits.json", server._human_wait_send)
+    for capture in (0, 10, 20, 30, 40):
+        monitor.tick([sample(capture, observed(TRUST, "codex"))])
+    assert calls == [1]
+    assert caplog.text.count("Human-wait Mail for ChildCurie: " + status) == 1
 
 
 def test_one_notification_reaches_only_the_parent_on_isolated_mail(tmp_path, monkeypatch):
@@ -537,7 +710,7 @@ async def _isolated_mail_scenario(tmp_path, monkeypatch):
                 return asyncio.run_coroutine_threadsafe(deliver(params), loop).result(timeout=15)
 
             monkeypatch.setattr(server, "_mcp_jsonrpc", rpc)
-            screen = observed(TRUST, "codex")
+            screen = observed((FIXTURES / "codex-0.177-trust-frame.txt").read_text(), "codex")
             journal = tmp_path / "human-waits.json"
             for captures in ((0, 10, 20, 30), (40, 50, 60)):
                 monitor = human_wait.Monitor(journal, server._human_wait_send)

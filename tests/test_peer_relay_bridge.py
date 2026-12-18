@@ -135,6 +135,7 @@ def _start_mock_mobile_relay(
                 "path": self.path,
                 "steer": self.headers.get("X-Orrery-Steer"),
                 "mobile_steer": self.headers.get("X-ORRERY-Mobile-Steer"),
+                "mobile_instance_identity": self.headers.get("X-ORRERY-Mobile-Instance-Identity"),
             }
             self._send_bytes(200, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
 
@@ -166,6 +167,7 @@ def _start_mock_mobile_relay(
                 "echo": parsed,
                 "steer": self.headers.get("X-Orrery-Steer"),
                 "mobile_steer": self.headers.get("X-ORRERY-Mobile-Steer"),
+                "mobile_instance_identity": self.headers.get("X-ORRERY-Mobile-Instance-Identity"),
             }
             self._send_bytes(200, "application/json; charset=utf-8", json.dumps(reply).encode("utf-8"))
 
@@ -410,8 +412,19 @@ def test_peer_relay_end_to_end_get_head_and_post(tmp_path: Path, monkeypatch: py
         assert hdrs.get("content-range") == "bytes 0-3/10"
         assert raw == b"DATA"
 
+        # GET /view/terminal forwards X-ORRERY-Mobile-Instance-Identity across mTLS bridge.
+        st, hdrs, raw = _http_req(
+            dash_port,
+            "GET",
+            "/api/peer-relay/node-b/view/terminal",
+            headers={"X-ORRERY-Mobile-Instance-Identity": "1"},
+        )
+        assert st == 200
+        assert json.loads(raw.decode("utf-8"))["mobile_instance_identity"] == "1"
+
         # POST allowlisted terminal endpoints including X-Orrery-Steer
         post_cases = [
+            ("/view/terminal/targets", {"epoch": "a" * 32, "name": "LiveWorker"}, {"X-ORRERY-Mobile-Instance-Identity": "1"}),
             ("/view/terminal/preview", {"epoch": "a" * 32, "choice": "b" * 64}, {}),
             ("/view/terminal/queue", {"epoch": "a" * 32, "action": "capability"}, {}),
             ("/view/terminal/queue", {"epoch": "a" * 32, "action": "promote", "choice": "b" * 64,
@@ -437,6 +450,58 @@ def test_peer_relay_end_to_end_get_head_and_post(tmp_path: Path, monkeypatch: py
             if "X-Orrery-Steer" in extra_hdrs:
                 assert resp_json["steer"] == "1"
                 assert resp_json["mobile_steer"] == "1"
+            if "X-ORRERY-Mobile-Instance-Identity" in extra_hdrs:
+                assert resp_json["mobile_instance_identity"] == "1"
+
+        # Invalid/duplicate/disallowed-path X-ORRERY-Mobile-Instance-Identity fails closed at both relay entrances.
+        peer_port = stack["rt_b"].bound_port
+        ca_cert, cb_cert = stack["ca"], stack["cb"]
+        disallowed_cases = [
+            ("GET", "/view/terminal", {"X-ORRERY-Mobile-Instance-Identity": "0"}),
+            ("GET", "/view/terminal", {"X-ORRERY-Mobile-Instance-Identity": " 1 "}),
+            ("GET", "/view/history", {"X-ORRERY-Mobile-Instance-Identity": "1"}),
+            ("POST", "/view/terminal/session", {"X-ORRERY-Mobile-Instance-Identity": "1"}),
+            ("POST", "/view/terminal/steer", {"X-ORRERY-Mobile-Instance-Identity": "1"}),
+            ("POST", "/view/spawn", {"X-ORRERY-Mobile-Instance-Identity": "1"}),
+        ]
+        for method, tail, hdrs in disallowed_cases:
+            body = json.dumps({"ok": True}).encode("utf-8") if method == "POST" else None
+            st, _, _ = _http_req(dash_port, method, f"/api/peer-relay/node-b{tail}", body=body, headers=hdrs)
+            assert st == 400, f"server.py should reject {method} {tail} with {hdrs}"
+            st, _, _ = _mtls_req(
+                peer_port,
+                method,
+                f"/v1/relay{tail}",
+                ca_cert=cb_cert["cert_path"],
+                client_cert=ca_cert["cert_path"],
+                client_key=ca_cert["key_path"],
+                body=body,
+                headers=hdrs,
+            )
+            assert st == 400, f"peer_mail.py should reject {method} {tail} with {hdrs}"
+
+        # Duplicate X-ORRERY-Mobile-Instance-Identity headers are rejected with 400 at both entrances.
+        for use_mtls in (False, True):
+            if use_mtls:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.load_verify_locations(cafile=cb_cert["cert_path"])
+                ctx.load_cert_chain(certfile=ca_cert["cert_path"], keyfile=ca_cert["key_path"])
+                conn = http.client.HTTPSConnection("127.0.0.1", peer_port, timeout=10.0, context=ctx)
+                path = "/v1/relay/view/terminal"
+            else:
+                conn = http.client.HTTPConnection("127.0.0.1", dash_port, timeout=10.0)
+                path = "/api/peer-relay/node-b/view/terminal"
+            try:
+                conn.putrequest("GET", path)
+                conn.putheader("X-ORRERY-Mobile-Instance-Identity", "1")
+                conn.putheader("X-ORRERY-Mobile-Instance-Identity", "1")
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                assert resp.status == 400
+            finally:
+                conn.close()
     finally:
         _teardown_bridge_stack(stack)
 
@@ -563,6 +628,7 @@ def test_peer_role_edit_updates_destination_annotation_and_roster(tmp_path, monk
 
 
 def test_peer_machine_resources_uses_destination_inventory(tmp_path, monkeypatch, inventory):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty-state"))
     from dashboard import provider_server as destination_dashboard
 
     monitor, state = inventory
@@ -591,6 +657,22 @@ def test_peer_machine_resources_uses_destination_inventory(tmp_path, monkeypatch
         assert status == 200
         snapshot = json.loads(raw)
         assert snapshot == monitor.snapshot()
+        # A new status report on the destination traverses the existing mTLS
+        # read path without any change to the peer's write permissions.
+        with monkeypatch.context() as fleet:
+            fleet.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+            report = tmp_path / "state/orrery/fleet/status.json"
+            report.parent.mkdir(parents=True)
+            report.write_text(json.dumps({"schema": 1, "status": "deferred",
+                "checked_at": 123, "running_cockpit": "a" * 40,
+                "reason": "live agent sessions exist; update deferred",
+                "root": "/private/destination"}))
+            status, _, raw = _http_req(source, "GET", read_path)
+            assert status == 200
+            observed = json.loads(raw)["fleet_sync"]
+            assert observed["status"] == "deferred"
+            assert observed["running_cockpit"] == "a" * 40
+            assert "root" not in observed
         assert snapshot["pressure"]["gpu_utilization_percent"] == 74
         active, unowned = (next(row for row in snapshot["browsers"] if row["pid"] == pid) for pid in (42, 44))
         assert not active["can_close"] and not unowned["can_close"]

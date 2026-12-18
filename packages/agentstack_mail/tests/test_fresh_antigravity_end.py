@@ -1,6 +1,7 @@
 """Native process-group closure, with a real surviving group-member regression."""
 from __future__ import annotations
 
+import ctypes as c
 import errno
 import io
 import os
@@ -12,10 +13,12 @@ import sys
 import time
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from agentstack_mail import fresh_antigravity_end as native_end
 from agentstack_mail import fresh_antigravity_runner as native_runner
+from agentstack_mail import fresh_antigravity_supervisor as supervisor
 from agentstack_mail.fresh_antigravity_supervisor import NativeOwner
 from agentstack_mail import fresh_child
 from agentstack_mail import fresh_end as end
@@ -741,3 +744,37 @@ def test_manual_release_cli_requires_confirmation_before_reading_context():
         main(['release-native-reservations', '--context', '/missing/context.json',
               '--wrapper-root', '/missing/wrapper', '--launch-id', 'missing'])
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize('count,ids,expected',[(2,[100,101],{100,101}),(0,[],None),(-1,[],None),(4096,[],None),(2,[100,100],None),(2,[100,0],None),(2,[100,1],None)])
+def test_group_members_bounds(monkeypatch,count,ids,expected):
+    class Observe:
+        def __call__(self,leader,buf,size):
+            assert leader==100 and size==4096*c.sizeof(c.c_int)
+            for i,v in enumerate(ids):buf[i]=v
+            return count
+    monkeypatch.setattr(c,'CDLL',lambda path: SimpleNamespace(proc_listpgrppids=Observe()))
+    assert supervisor._darwin_group_members(100)==expected
+
+@pytest.mark.parametrize('first,second,status,group,session,expected',[
+    ({100,101},{100,101},'zombie',100,100,True),
+    ({100,101,102},{100,101},'zombie',100,100,False),
+    ({100,101},{100,101,102},'zombie',100,100,False),
+    ({100,101},None,'zombie',100,100,False),
+    (None,{100,101},'zombie',100,100,False),
+    ({100,101},{100,101},'running',100,100,False),
+    ({100,101},{100,101},'zombie',102,100,False),
+    ({100,101},{100,101},'zombie',100,102,False),
+])
+def test_attestation(monkeypatch,first,second,status,group,session,expected):
+    rows=iter([first,second]);monkeypatch.setattr(supervisor,'_darwin_group_members',lambda _:next(rows))
+    monkeypatch.setattr(supervisor.os,'getpid',lambda:101);monkeypatch.setattr(supervisor.os,'getpgrp',lambda:group);monkeypatch.setattr(supervisor.os,'getsid',lambda _:session)
+    monkeypatch.setattr(psutil,'Process',lambda _:SimpleNamespace(status=lambda:status))
+    assert supervisor._darwin_guard_can_attest(100) is expected
+
+@pytest.mark.parametrize('error',[OSError,AttributeError,psutil.AccessDenied,psutil.NoSuchProcess])
+def test_observation_errors(monkeypatch,error):
+    monkeypatch.setattr(supervisor.os,'getpgrp',lambda:100);monkeypatch.setattr(supervisor.os,'getsid',lambda _:100)
+    def fail(_):raise error(100)
+    monkeypatch.setattr(supervisor,'_darwin_group_members',fail)
+    assert not supervisor._darwin_guard_can_attest(100)

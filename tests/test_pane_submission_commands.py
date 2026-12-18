@@ -127,8 +127,11 @@ def test_dsh_exit_picker_ignores_stale_text_outside_the_box():
     assert submission['completion_problem'](view, '/exit', operator=True) == 'completion-mismatch'
 
 
-@pytest.mark.parametrize('guard_changed', [False, True])
-def test_dsh_exit_enter_is_sent_only_with_current_picker_generation(tmp_path, monkeypatch, guard_changed):
+@pytest.mark.parametrize('race, attempts, accepted', [
+    ('none', 1, True), ('unchanged', 1, False), ('resize', 2, True),
+    ('changed-choice', 1, False), ('twice', 2, False), ('unknown', 1, False),
+])
+def test_dsh_exit_enter_is_sent_only_with_current_picker_generation(tmp_path, monkeypatch, race, attempts, accepted):
     """The first attempt pastes /exit, confirms the boxed picker, and sends Enter."""
     runtime = runpy.run_path(str(ROOT / 'bin/lib/runtime_tmux.py'))
     submission = runtime['module_api']('pane_submission')
@@ -144,20 +147,28 @@ def test_dsh_exit_enter_is_sent_only_with_current_picker_generation(tmp_path, mo
     empty_metadata = (f"{FIXTURE_SOCKET}\t1138\t{pane}\t19281\t18"
                       f"\t0\t6\t1\tdsh")
     state = {'pasted': False, 'entered': False}
+    keys = []
 
     def command(*args, **kwargs):
         if args[0] == 'display-message':
-            if state['entered']:
-                metadata, screen = empty_metadata, empty
-            elif state['pasted']:
+            assert not state['entered'], 'Exit must not wait for the editor to clear after Enter'
+            if state['pasted']:
                 metadata, screen = picker_metadata, with_picker
             else:
                 metadata, screen = empty_metadata, empty
-            return subprocess.CompletedProcess(args, 0, capture_reply(args, metadata, screen), '')
+            resized = keys and race in ('resize', 'twice', 'changed-choice')
+            if resized and race == 'changed-choice':
+                screen = [line.replace('❯ exit', '❯ exi') for line in screen]
+            reply = capture_reply(args, metadata, screen, width=121 if resized else 120)
+            return subprocess.CompletedProcess(args, 0, reply, '')
         if args[0] == 'paste-buffer':
+            assert not state['pasted']
             state['pasted'] = True
         elif args[0] == 'if-shell' and effect_key(args) == 'C-m':
-            if guard_changed:
+            keys.append(args[4])
+            if race == 'unknown':
+                return subprocess.CompletedProcess(args, 1, '', '')
+            if race != 'none' and (len(keys) == 1 or race == 'twice'):
                 return subprocess.CompletedProcess(args, 0, submission['KEY_REFUSED'] + '\n', '')
             state['entered'] = True
         return subprocess.CompletedProcess(args, 0, '', '')
@@ -169,11 +180,17 @@ def test_dsh_exit_enter_is_sent_only_with_current_picker_generation(tmp_path, mo
     error, interrupted = runtime['submit_terminal_exit'](
         command, lambda: True, pane, on_refusal=lambda reason, frame: reasons.append((reason, frame)))
     assert not interrupted and state['pasted']
-    assert state['entered'] is not guard_changed
-    if guard_changed:
+    assert len(keys) == attempts
+    if attempts == 2:
+        assert keys[0] != keys[1]
+    assert state['entered'] is accepted
+    if not accepted:
         assert error == runtime['EXIT_COMMAND_UNCONFIRMED']
         (reason, captured), = reasons
-        assert reason == 'screen_changed_before_key'
+        assert reason == ('enter_failed' if race == 'unknown' else 'screen_changed_before_key')
+        if race in ('changed-choice', 'twice'):
+            assert captured['width'] == 121
+            return
         assert captured['ansi'].splitlines() == with_picker
         assert captured['width'] == 120 and captured['cursor_y'] == int(meta['cursor_y'])
     else:
@@ -1882,37 +1899,117 @@ CLAUDE_400 = (
     '***** の依頼で、YASAKANI の主力（' + '本文の続きです。' * 60)
 
 
-def _submit_claude_at(monkeypatch, tmp_path, width, height, available, notice):
+def _submit_claude_at(monkeypatch, tmp_path, width, height, available, notice, *,
+                      version=None, folded=False, change=None, clipped=False):
     submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
     submit = submission['submit']
     monkeypatch.setitem(submit.__globals__, 'try_lock',
                         lambda view: os.open(tmp_path / 'pane.lock', os.O_RDWR | os.O_CREAT, 0o600))
+    images = {200: '/bin/bash', 201: f'/fixture/claude/versions/{version}' if version else ''}
+    editor = 201
+    monkeypatch.setitem(submit.__globals__, '_claude_image', images.get)
+    monkeypatch.setitem(submit.__globals__, '_wrapped_editor_pid', lambda view: editor)
     ticks = itertools.count()
     monkeypatch.setitem(submit.__globals__, 'time', SimpleNamespace(
         monotonic=lambda: next(ticks) * .05, sleep=lambda _: None))
-    idle_meta, idle = _claude_size_frame(width, height, available)
-    state = {'screen': idle, 'text': ''}
+    draft = ''
     pasted, waits = [], []
     handoff = _FitHandoff()
 
     def command(*args, input=None):
+        nonlocal editor, draft
         if args[0] == 'display-message':
-            metadata = idle_meta if state['screen'] is idle else _claude_size_frame(
-                width, height, available, state['text'])[0]
-            return subprocess.CompletedProcess(
-                args, 0, '\n'.join([metadata, *state['screen'], '']), '')
+            if not draft and pasted and change == 'resize':
+                metadata, rows = _claude_size_frame(width, height - 1, available)
+            else:
+                metadata, rows = _claude_size_frame(width, height, available, draft)
+            if clipped and draft:
+                rows[-1] = '  unfinished draft'
+            return subprocess.CompletedProcess(args, 0, '\n'.join([metadata, *rows, '']), '')
         if args[0] == 'load-buffer':
             pasted.append(input)
+            if change == 'pid':
+                editor = 202
+                images[editor] = images[201]
+            if change == 'version':
+                images[editor] = '/fixture/claude/versions/2.1.332'
         elif args[0] == 'paste-buffer':
-            state['text'] = pasted[-1]
-            _, state['screen'] = _claude_size_frame(width, height, available, state['text'])
+            assert not change
+            if folded:
+                assert len(pasted[-1]) >= 2001
+                draft = '[Pasted text #1]'
+            else:
+                draft = pasted[-1]
         elif args[0] == 'send-keys':
-            state['screen'] = idle
+            assert args[-1] == 'C-m' and not clipped
+            draft = ''
         return subprocess.CompletedProcess(args, 0, '', '')
 
     result = submit(command, lambda: True, '%1', notice, on_wait=waits.append,
                     claim_handoff=handoff.claim, enter_handoff=handoff)
     return result, pasted, waits
+
+
+FOLD_NOTICE = ('ORRERY Mail notification: message #1 from Sender [normal]: fixture. '
+               'Body (complete; no inbox fetch needed): ' + '文' * 400)
+
+
+def test_claude_does_not_submit_when_the_lower_rule_is_missing(monkeypatch, tmp_path):
+    result, pasted, waits = _submit_claude_at(
+        monkeypatch, tmp_path, 85, 32, 3, FOLD_NOTICE, version='2.1.346', folded=True, clipped=True)
+    assert result == 'unknown' and waits == ['draft_not_confirmed']
+    assert pasted == [FOLD_NOTICE.ljust(2001)]
+
+
+@pytest.mark.parametrize('change', ['pid', 'version', 'resize'])
+def test_claude_rechecks_fold_target_before_paste(monkeypatch, tmp_path, change):
+    result, loaded, waits = _submit_claude_at(
+        monkeypatch, tmp_path, 85, 32, 3, FOLD_NOTICE, version='2.1.346', change=change)
+    assert result == 'refused' and waits == ['notice_layout_changed']
+    assert len(loaded) == 1
+
+
+@pytest.mark.parametrize('length', [400, 1000, 2000, 2001])
+def test_claude_keeps_complete_mail_in_a_narrow_pane(monkeypatch, tmp_path, length):
+    formatter = runpy.run_path(str(ROOT / 'bin/lib/runtime_delivery.py'))['format_notification']
+    body = '文' * (length - 1) + '終'
+    notice = formatter({'id': 42, 'from': 'Sender', 'subject': 'fixture', 'body_md': body})
+    result, pasted, waits = _submit_claude_at(
+        monkeypatch, tmp_path, 85, 32, 3, notice, version='2.1.346', folded=length <= 2000)
+    assert result == 'accepted' and not waits
+    [payload] = pasted
+    if length <= 2000:
+        assert payload == notice.ljust(2001) and notice.endswith(body)
+        assert 'Body (complete;' in notice
+    else:
+        assert 'Body preview: ' in payload and 'fetch_inbox' in payload
+
+
+@pytest.mark.parametrize('length', [400, 1000, 2000])
+def test_claude_expanded_notice_keeps_its_exact_text_when_it_fits(monkeypatch, tmp_path, length):
+    notice = ('ORRERY Mail notification: message #1 from Sender [normal]: fixture. '
+              'Body (complete; no inbox fetch needed): ' + '文' * length)
+    result, pasted, waits = _submit_claude_at(
+        monkeypatch, tmp_path, 340, 40, 16, notice, version='2.1.346')
+    assert result == 'accepted' and not waits and pasted == [notice]
+
+
+@pytest.mark.parametrize('width,height', [(39, 9), (55, 12), (78, 20)])
+def test_claude_short_window_requires_a_folded_paste(monkeypatch, tmp_path, width, height):
+    result, pasted, waits = _submit_claude_at(
+        monkeypatch, tmp_path, width, height, 3, FOLD_NOTICE, version='2.1.346', folded=True)
+    assert result == 'accepted' and not waits and pasted == [FOLD_NOTICE.ljust(2001)]
+
+
+@pytest.mark.parametrize('version', ['2.1.332', None])
+def test_claude_chooses_preview_before_paste_on_older_or_unknown_builds(monkeypatch, tmp_path, version):
+    notice = ('ORRERY Mail notification: message #1 from Sender [normal]: fixture. '
+              'Body (complete; no inbox fetch needed): ' + '文' * 400)
+    result, pasted, waits = _submit_claude_at(
+        monkeypatch, tmp_path, 85, 32, 3, notice, version=version)
+    assert result == 'accepted' and not waits
+    [preview] = pasted
+    assert 'Body preview: ' in preview and 'fetch_inbox' in preview
 
 
 def test_claude_keeps_a_400_character_japanese_mail_long_at_85_columns(monkeypatch, tmp_path):
