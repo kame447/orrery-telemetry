@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Existing pins from authorization.py and test_agentstack_mail_contract.py.
 PINNED_FIXTURES = {
     "packages/agentstack_mail/fixtures/authorization-tools-v1.json": (
-        "16c191d6ad831fc3afc32757aa88af5daaab039d91c2b0fbaf11c6137a17c005"
+        "29e7b3b471793de66d344a96de94dbfe9f8aac3ce6ff8b5a688f67a14010646f"
     ),
     "packages/agentstack_mail/fixtures/live-tools-list.json": (
         "6ea7dabf41f71091161fa1fcb8a4073a383a65c7bba4785306217fd35f9e8332"

@@ -160,6 +160,8 @@ version の解決順は [インストール](https://github.com/gyroid-eth/orrer
 
 ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–86 と、fresh の API 34–50、52、53、55–86 に対応します。API 世代を検証してから次の範囲で読みます。
 
+古いアダプターから移行する場合は、新しい API 世代のダッシュボードへ接続する前にアダプターを更新・再起動してください。
+
 | アダプターと Dashboard | 結果 |
 |---|---|
 | 更新済みアダプター、`scope_mode: instance`（新しい方式） | `ORRERY_MCP_PROJECT_KEY` を外し、一致する Mail instance を読み取り |
@@ -287,6 +289,8 @@ dsh opt-inが有効な時だけ `providers` に `provider: "dsh"` を加える�
 
 ## GET `/api/spawn-names`
 
+標準の legacy ダッシュボードで名前が Auto、Browser と Computer use が両方 Off の場合は `GET /api/spawn-names?view=models` を使えます。名前・フォルダ・道具の探索を省き、通常と同じ providers を返します。旧版や Fresh では通常の応答も受け入れてください。起動時の検証は共通です。
+
 API 65 は作業フォルダを制限した接続に `workspace_restricted: true` を返します。許可フォルダの外での `POST /api/spawn` は `connection_workspace_not_allowed` を返します。`GET /api/quotas` は OpenCode Go が設定されている場合に `opencode-go` の `rolling`・`weekly`・`monthly` の枠を返します。
 
 API 66 は、紐づけを確認済みの会話の最後の turn が出力上限・API エラー・利用上限（契約・セッション・週次などの枠やクレジットの枯渇）で終わり、agent が作業中でなく、その終端の後に Mail の活動が無いとき、roster row の nullable な `act_state` に `stalled` を返します。row は `stall_reason`（短い英語1文）、`stall_reason_code`（`max_tokens`・`api_error`・`usage_limit`）、`stall_at`（UTC epoch 秒）も持ちます。記録に回復時刻があれば `stall_reset`（短い文字列）も付きます。stalled を付けるのは稼働中で入力待ち（`act_state: wait`）の子だけで、終了した子には付けません。正常終了・承認待ち（`ask`）・質問中（`question`）は変わりません。読めない記録や紐づけの無い記録は stalled にせず unknown のままです。抑制には既存の `mail_active` を使うため、親への送信とは限らず、何らかの Mail 活動で消えます。
@@ -313,7 +317,7 @@ API 53 の macOS カタログは `computer_modes` に `off`、`view`、`control`
 
 API 49 は dsh・Hermes の子へ Chrome DevTools を渡せる起動フォルダを、`dirs` と同じ表記の `native_browser_dirs` で返します。スマホは選択したフォルダが含まれる場合に Browser を表示します。起動時にも設定を検証します。
 
-API33では `dynamic_models: true` / `model_source: server` の動的Localを追加します。pickerは設定した各endpointの `/v1/models` を明示取得し、静的検証・spawn POSTではmodel探索しません。各modelは生の `id`、任意の `display_name`、0始まり `url_index`、opaqueな `url_key`、`model_state`（`loaded` / `available` / `unloaded`）、`context` と由来 `context_source`（`server` / `override` / `default`）を持ちます。status欠損・未知の有効IDは許可し、明示unloadedだけ無効です。`Available` はロード済みの証明ではありません。URL別失敗は `endpoints[].reason` へ出し、取得失敗時に旧model行を現在値として返しません。URL・資格参照は公開catalogへ含めません。動的effortは未報告、helperはSame as mainです。実command生成・exact resumeでは選択URLだけを1回照合し、ID消失・明示unloaded・取得失敗を拒否します。server modelの継続lockではありません。
+API33では `dynamic_models: true` / `model_source: server` の動的Localを追加します。pickerは設定した各endpointの `/v1/models` を明示取得し、静的検証・spawn POSTではmodel探索しません。各modelは生の `id`、任意の `display_name`、0始まり `url_index`、opaqueな `url_key`、`model_state`（`loaded` / `available` / `unloaded`）、`context` と由来 `context_source`（`server` / `override` / `default`）を持ちます。status欠損・未知・明示`unloaded`でも有効IDは選択できます。API 82から、`unloaded`は推論サーバーが最初のリクエスト時にロードする候補として扱い、Phoneは`Loads on first request`と表示します。自動ロードは推論サーバー側で有効にしてください。`Available` はロード済みの証明ではありません。URL別失敗は `endpoints[].reason` へ出し、取得失敗時に旧model行を現在値として返しません。URL・資格参照は公開catalogへ含めません。動的effortは未報告、helperはSame as mainです。実command生成・exact resumeでは選択URLだけを1回照合し、ID消失・取得失敗を拒否します。server modelの継続lockではありません。
 
 API 27ではnative接続の`id`と`kind`を分けます。`id`は設定した接続先そのもの（例：`strata`と`strata-epyc`）、`kind`は`deepseek`または`strata`です（OpenCode Go の接続 `opencode-go` は `deepseek`）。catalogが返した`id`を`POST /api/spawn`の`provider`へそのまま送り、選んだ`model`と`harness`も送ります。同じmodel IDでも接続IDが異なれば別の接続先です。`label`と`server`は表示用で、経路の判定には使いません。旧`deepseek`/`strata`はそのまま使えます。[複数接続の設定](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#native-connections)を参照してください。
 
@@ -383,7 +387,7 @@ scientist rail の `status` は、その scientist と134語の adjective の組
 
 adjective は ORRERY Mail の正典 `SIMPLE_ADJECTIVES` Round 3 と逐語同期し、launcher・catalog・suggestion API が同じ source を使います。独自追加は strict deployment の name validation と乖離するため禁止です。
 
-Codex は同梱候補に取得から300秒以内のCLIローカルcacheの候補を追加します。`AGENTSTACK_CODEX_MODELS` 明示時はその許可リストだけを使い、不正設定は `model_error` に返します。`model_source` は `bundled` / `local_cache` / `override` です。既定設定がない場合のモデル省略の候補は、起動対象 CLI が 0.159.0 以上なら `gpt-6.1-sol`、古い版なら `gpt-6-sol`、版不明なら新鮮な catalog で初期判定します。その ID が選択された `CODEX_HOME` の cache に無ければ、`gpt-6.1-sol` → `gpt-6-sol` → `gpt-6-luna` → `gpt-5.6-terra` → `gpt-5.6-luna` の順で次の掲載候補へ下げます。既定を下げる判断には期限切れの cache も使いますが、古い CLI を GPT-6.1 Sol へ上げることはありません。使える cache や次の候補が無ければ従来の既定を維持します。正式 ID の明示要求は置き換えません。provider の `model_note` は優先する既定から変更が無ければ空文字列で、変更があれば変更前後と理由を伝え、期限切れの場合は取得日時と `codex` 起動による更新案内も含みます。cache の `identity` は現在のログインと照合しておらず、fallback は利用権限の証明ではありません。provider の `model_efforts` と `model_effort_defaults` はモデルIDをkeyとする辞書で、UIはこちらを優先します。空のeffort一覧はCLI既定を使うため、effortを省略してください。詳細は [設定](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#codex-model-catalog) を参照してください。
+Codex は同梱候補にCLIローカルcacheの公開候補（visibility=list）を追加します。取得から300秒を過ぎても公開IDを一覧と別名の解決に使います。既定に astra などの別名を設定した場合も、許可された公開候補のうち版番号が最大のものを選びます。期限切れの情報で推論の段の指定、同梱候補の非表示は行いません。`AGENTSTACK_CODEX_MODELS` 明示時はその許可リストだけを使い、不正設定は `model_error` に返します。`model_source` は `bundled` / `local_cache` / `override` です。既定設定がない場合のモデル省略の候補は、起動対象 CLI が 0.159.0 以上なら `gpt-6.1-sol`、古い版なら `gpt-6-sol`、版不明なら新鮮な catalog で初期判定します。その ID が選択された `CODEX_HOME` の cache に無ければ、`gpt-6.1-sol` → `gpt-6-sol` → `gpt-6-luna` → `gpt-5.6-terra` → `gpt-5.6-luna` の順で次の掲載候補へ下げます。既定を下げる判断には期限切れの cache も使いますが、古い CLI を GPT-6.1 Sol へ上げることはありません。使える cache や次の候補が無ければ従来の既定を維持します。正式 ID の明示要求は置き換えません。provider の `model_note` は優先する既定から変更が無ければ空文字列で、変更があれば変更前後と理由を伝え、期限切れの場合は取得日時と `codex` 起動による更新案内も含みます。cache の `identity` は現在のログインと照合しておらず、fallback は利用権限の証明ではありません。provider の `model_efforts` と `model_effort_defaults` はモデルIDをkeyとする辞書で、UIはこちらを優先します。空のeffort一覧はCLI既定を使うため、effortを省略してください。詳細は [設定](https://github.com/gyroid-eth/orrery/blob/master/docs/telemetry-configuration.md#codex-model-catalog) を参照してください。
 
 ## GET `/api/name-status`
 
@@ -898,6 +902,28 @@ overlay、高解像度 bundle、64px bundle の順で PNG を探します。安�
 
 ## POST `/api/jump`
 
+### API 83 の承認設定
+
+**この fork では、設定がない新しい dsh は Workspace で起動します。** Full access を明示的に選ぶと、OS ユーザーの権限で作業フォルダ外にも書き込めます。既存の会話は保存値を維持し、古い記録に値がなければ Workspace を使います。Hermes の既定は変わりません。
+
+Session controls の Current は起動時に記録した値です。CLI 内の手動変更は追跡しません。対象機の管理下にある実行中の dsh でのみ変更できます。スマホや別の機械からは変更できません。別の機械での New Agent は対象機の既定を表示し、取得できない場合は Full access の可能性を案内します。Workspace を選ぶには対象機で起動してください。承認・選択画面は先に利用者が閉じてください。再開は同じ会話 ID を使いますが、実行中の処理は中断され、保留中のコマンドは自動実行されません。
+
+1. `/api/agents` の `approval_mode` と `permission_controls.approval_mode` を確認します。変更できるときは `session`、`open:false`、`expected_start`（現在の `session_action_revision`）、`check_only:true` と `permission` を送ります。`permission` には `history_session_id`、`previous_approval`（現在値）、`approval_mode`（変更先）を指定します。dsh は Workspace、Auto review、Full access を選べます。
+2. Full access への変更と Workspace から Auto review への変更は、cockpit 内の Confirm で一度だけ確認します。API はこの場合だけ事前検証・再開の両方で `permission.confirmed: true` を必須とし、縮小時はこの項目を省きます。ローカル API は呼び出し元を信頼し、クリックの有無は検証しません。Mail 本文は承認になりません。
+3. `action:validated` と一回限りの `review` を受け取ったら、同じ会話と起動世代を指定して `/api/exit` を実行します。停止後は `check_only` を外し、`expected_start:"stopped"` に変え、`permission.review` に取得値を入れて再送します。期限は90秒です。失敗時は状態を再確認し、停止中なら元の設定で再開してください。変更前後と結果は Dashboard の操作ログに残ります。
+
+| CLI | 起動時の既定（変更前 → 変更後） | Session controls での承認変更 | 現在値と代替手段 |
+|---|---|---|---|
+| Claude Code | 子の sandbox はオフのまま。承認は CLI 設定 | 不可。sandbox と CLI の承認は別設定 | 共通の現在値なし。CLI で確認し、必要なら起動設定を変えて会話を再開 |
+| Codex | 単独は Workspace と CLI 設定、子は Full access と never のまま | 不可。sandbox と承認ポリシーが独立 | 共通の現在値なし。CLI で確認し、起動オプションを指定して再開 |
+| dsh | 未設定時は Workspace | Workspace、Auto review、Full access | 保存値を表示。拡大時だけ Confirm。New Agent でも選択可能。Auto review の有効化は CLI で確認 |
+| Hermes | 親なしは CLI 既定、親ありはローカル端末のまま | 未対応。プロファイルから実際の書き込み制限を確認できないため | プロファイルに従うかローカル端末かを表示。Hermes 自身の承認は別途適用 |
+| Antigravity | 単独は CLI 既定、子は sandbox オフで accept-edits のまま | 不可。実行モードと端末設定が連動 | 共通の現在値なし。CLI 側で確認し、起動設定を変えて再開 |
+
+表は承認と sandbox が対象です。Computer use と Browser use は従来どおり、それぞれの対応状況に従います。
+
+### 通常の再開
+
 API13: `/api/jump` は明示 `runtime_mode=global`・`client_config`・`client_name`・`prepare_only=true`・`open=false` で固定 root の再開準備を受け取ります。返り値の runtime_ready は false、旧 session 入力は不変です。
 
 request:
@@ -945,6 +971,8 @@ Claude Channels で起動したエージェントと、登録済みの常駐エ�
 生成済みで稼働中の Claude Code は、端末に明示選択の起動マーカーがないことを確認してから、権限付きの終了時に既定を記録します。
 
 稼働中の対象には、まず `check_only:true` を付けてリクエストします。`history_binding: bound` の `history_session_id` と変更欄を一つ指定します。`computer_use` は `off`、`view`、`control`、API 54 の `browser_mode` は `off`、`temporary`、`personal` です。従来のクライアントは引き続き真偽値の `browser_use` を指定できます。この確認に成功すると、起動設定や Mail 登録を変更せずに `{"ok":true,"action":"validated"}` を返します。
+
+API 84 以降の legacy では、単独変更と一括変更のどちらでも、`permission` に `"browser_mode":"ego"` と `"browser_auth":"public"` または `"browser_auth":"login"` を指定できます。ログイン候補が複数ある場合は `browser_profile` に ID も指定します。ID だけでも認証種別を解決できます。設定と実在の照合は起動時と同じです。既存の ego を同じ設定で再起動する場合は両方省略できます。WSL2 の Claude 再開や新規の管理下への移行には使えません。モバイル入力の `browser_mode` アクションでは `value: "ego"` と同じ階層に、`permissions` では `value` 内の `browser_mode` と同じ階層に認証種別と ID を置きます。
 
 ```json
 {"session":"SampleAgent","open":false,"check_only":true,"permission":{"history_session_id":"01234567-1234-1234-1234-012345678901","browser_mode":"temporary"}}
@@ -1031,17 +1059,17 @@ WSL の legacy instance モードでは、`dir` が `AGENTSTACK_SPAWN_ROOTS` 内
 
 通常起動の Browser を外すには、既定の `base` のまま `tools.browser_off: true`（CLI の `--tools no-browser`）を指定します。ハーネスの標準の道具は使えます。`GET /api/spawn-names` の `supports_browser_off: true` で対応を確認できます。
 
-API 71 では、New Agent または `POST /api/spawn` で `harness: "dsh"` を選ぶと、`dsh_approval_mode` を指定できます。値は次の3つです。ほかのハーネスでの指定や、`null` を含む不正な値は起動前に拒否します。resume 以外の dsh 起動でこのフィールドを省略したときは、マシンごとの `AGENTSTACK_DSH_APPROVAL_MODE` が3つの値のいずれかならそれを使い、未設定・不正なら `workspace-write` です。起動ごとに明示した値が常に優先します。`AGENTSTACK_CHILD_SANDBOX` や `AGENTSTACK_HERMES_PERMISSION` と同じく、マシンごとに1つの設定で、New Agent の表示は **Use setting** です。インストール時は `AGENTSTACK_DSH_APPROVAL_MODE=<mode> ./scripts/install.sh` で設定でき、env.sh の値は再インストールでも保持されます。
+API 71 では、New Agent または `POST /api/spawn` で `harness: "dsh"` を選ぶと、`dsh_approval_mode` を指定できます。値は次の3つです。ほかのハーネスでの指定や、`null` を含む不正な値は起動前に拒否します。resume 以外の dsh 起動でこのフィールドを省略したときは、マシンごとの `AGENTSTACK_DSH_APPROVAL_MODE` が3つの値のいずれかならそれを使い、未設定・不正設定の場合は `workspace-write` です。起動ごとに明示した値が常に優先します。`AGENTSTACK_CHILD_SANDBOX` や `AGENTSTACK_HERMES_PERMISSION` と同じく、マシンごとに1つの設定で、New Agent の表示は **Use setting** です。インストール時は `AGENTSTACK_DSH_APPROVAL_MODE=<mode> ./scripts/install.sh` で設定でき、env.sh の値は再インストールでも保持されます。
 
-- `workspace-write`（既定）は作業フォルダ外への書き込みなど、sandbox の拡張が必要な操作に承認を求めます。
+- `workspace-write`は作業フォルダ外への書き込みなど、sandbox の拡張が必要な操作に承認を求めます。
 - `auto-review` は実験的な reviewer を読み込み、Workspace で開始します。dsh 内で `/permission auto` を実行すると、対象 tool 呼び出しごとにモデルへのリクエストを追加します。許可された操作は dsh の sandbox なしで実行され、reviewer が拒否した操作は人に承認を求めます。
-- `danger-full-access` は明示指定時に dsh の sandbox と承認プロンプトを外します。操作は OS ユーザーの権限で実行されます。
+- `danger-full-access` は dsh の sandbox と承認プロンプトを外します。操作は OS ユーザーの権限で実行されます。
 
 managed resume では保存した起動モードを復元します。Auto review は native 履歴に Auto が記録されていればそのセッションで復元し、それ以外は Workspace から開始します。新しいセッションでは改めて `/permission auto` を実行します。
 
 `harness: "hermes"` では任意フィールド `hermes_permission` を指定できます。値は次の 2 つです。省略時は `AGENTSTACK_CHILD_SANDBOX` の設定に従います（既定は off = ローカル端末、New Agent の表示は「Use setting」）。ほかのハーネスでの指定や、`null` を含む不正な値は起動前に `invalid_hermes_permission` で拒否します。
 
-- `workspace-write` は `child_sandbox=true`（Hermes の workspace terminal backend）で起動します。
+- `workspace-write` は `child_sandbox=true` で起動し、端末はプロファイルに従います。`terminal.backend=local` が残る場合があり、作業フォルダ外への書き込みを制限できるとは限りません。
 - `danger-full-access` は `child_sandbox=false`、`terminal.backend=local`、`TERMINAL_ENV=local` で起動します。
 
 managed resume でも保存した `hermes_permission` を環境変数なしで維持します。fresh モードでは現状 `hermes_permission` を `FRESH_SPAWN_FIELDS_INVALID` で拒否し、`GET /api/spawn-names` の `supports_hermes_permission` は `false` を返します（UI でも Fresh では選択肢を隠します）。
@@ -1107,7 +1135,7 @@ request:
 | `claude_chrome` | Claude only | boolean。`true` で child に `--chrome` を付ける。省略・`false` は inherit（利用者の Claude 設定に従う）。launcher の env 既定は使わない。[Claude in Chrome](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#claude-child-とブラウザ操作claude-in-chrome) |
 | `claude_chrome_device` | Claude only | 使うブラウザーの deviceId（`[A-Za-z0-9._:-]{1,128}`）。指定すると `claude_chrome: true` と同じ。`claude_chrome: false` との併用は拒否 |
 | `base` | Claude / Codex / dsh / Hermes | `"default"`（明示すると installer の道具の既定を適用しない）または `"mail-only"`（ORRERY Mail と `tools` で選んだものだけ）。api 7 から |
-| `dsh_approval_mode` | dsh only | `"workspace-write"`（既定）、`"auto-review"`、または `"danger-full-access"`。省略時はマシンごとの `AGENTSTACK_DSH_APPROVAL_MODE`（未設定・不正なら `workspace-write`）に従い、明示値が優先。他ハーネスや不正値は拒否 |
+| `dsh_approval_mode` | dsh only | `"workspace-write"`、`"auto-review"`、または `"danger-full-access"`。省略時はマシンごとの `AGENTSTACK_DSH_APPROVAL_MODE`（未設定・不正設定なら `workspace-write`）に従い、明示値が優先。他ハーネスや不正値は拒否 |
 | `hermes_permission` | Hermes only | `"workspace-write"` または `"danger-full-access"`。省略時は `AGENTSTACK_CHILD_SANDBOX` に従う。他ハーネスや不正値は `invalid_hermes_permission`、fresh モードでは `FRESH_SPAWN_FIELDS_INVALID` で拒否 |
 | `tools` | Claude / Codex / dsh / Hermes | object。`browser`（`true` は Claude/Codex、`{"device": "<deviceId>"}` の deviceId は Claude only）、`screen`（`"read"` / `"operate"` または `{"access": ..., "server": "<name>"}`。macOS で server を省くと `orrery-screen`）、`mcp`（server 名の配列。tool は承認しない）、`approve_all`（`mcp` のうち全 tool を承認する server。表に無い版は拒否）。`claude_chrome_device` と deviceId が食い違えば拒否。api 7 から。[子に渡す道具を選ぶ](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#子に渡す道具を選ぶ--base----tools) |
 
@@ -1170,7 +1198,7 @@ Codex のモデル省略または `sol` で既定を変更した場合、preview
 
 `standalone: true` では `parent` を空に固定し、`PARENT_AGENT` を subprocess environment から削除します。synthetic self-mail は作らず、task の先頭4000文字を launcher へ直接渡します。通常 child は parent を sender とする inbox message と、parent 自身への BCC の audit trail を作り（BCC には通知が出ないので、parent が自分の依頼で起こされない）、登録 summary / launcher prompt は先頭80文字です。Antigravity の依頼は別に task Mail を作らず、専用 launcher が CLI へ渡します。
 
-macOS と WSL の `gemini` は `/api/spawn-names` に `capabilities.standalone: true` と `capabilities.worktree_required: false` を返します。親付きの起動には `resources` が必要で、`worktree` を省略すると worktree を作成します。`worktree: false` では `dir` を作業フォルダとし、そのフォルダに対して resources を検証・予約します。管理下の MCP と hooks は子専用の起動用フォルダから読み込みます。`worktree_base` と Git は worktree を作成するときに使います。
+macOS と WSL の `gemini` は `/api/spawn-names` に `capabilities.standalone: true` と `capabilities.worktree_required: false` を返します。親付きの起動には `"provider": "gemini"` と `resources` が必要です。リポジトリ内の相対パスを最大 64 件指定し、`.git` を含む範囲は除いてください（例 `"resources": "docs/notes.md,src"`）。カンマ区切りの文字列または文字列の配列を指定します。配列内のカンマも区切りとして扱います。`worktree` を省略すると worktree を作成します。`worktree: false` では `dir` を作業フォルダとし、そのフォルダに対して resources を検証・予約します。管理下の MCP と hooks は子専用の起動用フォルダから読み込みます。`worktree_base` と Git は worktree を作成するときに使います。
 
 親なしの `gemini` は起動・再開時に、既定で Antigravity 自身のモードと端末サンドボックス設定を引き継ぎます。上書きする場合は Dashboard 側で設定します。[Dashboard の親なし起動で使う権限](https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md#dashboard-new-agent)
 
@@ -1209,7 +1237,31 @@ curl -s 'http://127.0.0.1:8770/api/spawn-status?name=WindyFermi'
 
 `state` は `launching / ready / failed`。`failed` のとき `error` と `detail`（launcher の末尾ログ）が入り、同期 spawn が返すものと同じ内容です。記録は 30 分保持し、未知の名前は 404 です。`name` を省略すると保持中の全件を返します。dashboard と [ORRERY cockpit](https://github.com/gyroid-eth/orrery) の NEW AGENT はこの経路を使い、modal を即閉じて結果を toast で出します。`async` を付けない呼び出しは従来どおり判定まで待ちます。
 
+`ready` は launcher の起動チェックが正常に終わり、tmux セッションの存在を確認できた状態です。最初の仕事を開始したことまでは保証しません。今回の起動で作成した worktree 以外で Codex がフォルダの信頼確認を求めた場合は、自動応答せず `failed`（`cli_question`）になります。
+
 launcher が起動時に Codex のモデル移行画面を検出すると、`failed` になります。失敗理由 `codex_model_migration` は別のモデルを選ぶよう案内します。
+
+### 非同期の子の起動失敗を確認する
+
+`pending: true` は受付を表します。利用者に起動完了を伝えられるのは `state: ready` の時点です。通常の dashboard では Claude、Codex、dsh、Hermes、Antigravity のすべてに次の表が適用されます。
+
+| 止まった箇所 | 親への通知 | 利用者が確認できる場所 |
+|---|---|---|
+| 受付前の入力検査、登録、依頼送信、launcher 作成 | 呼び出し元に直接エラーを返す | POST の応答 |
+| 起動結果を待つスレッドを作成できない | リクエスト内で同じ判定を行い、失敗時に通知 | POST が最終結果を返す |
+| 受付後の checkout、CLI 準備、初回タスク、時間切れ、異常終了、tmux 確認失敗 | 子から親へ高優先度の Mail を 1 通送る。別の機械の親にも送る | spawn-status の `failure` と名簿の `spawn_failure` |
+| 後片付けを確認できない | 同じ通知に注意を追記 | `failure.cleanup_incomplete` |
+| Mail が `sender_token` に対応しない、または対応を確認できない | 認証なしでの送信を防ぐため送らない | `result.parent_notice: unconfirmed`、名簿、dashboard のログ |
+| Mail が拒否、応答なし、送信者や配送件数を確認できない | 重複を避けて再送しない | `result.parent_notice: unconfirmed`、名簿、dashboard のログ |
+| 親なしの起動失敗 | 送信先なし | spawn-status と名簿 |
+| 起動成功後の停止 | 起動失敗通知の対象外 | 各 agent の稼働状態 |
+| 判定前に dashboard が強制終了 | 通知とメモリ上の記録を保証できない | launcher が残したログを確認 |
+
+名簿は履歴を含む `GET /api/agents` で確認します。登録 ID と名前が一致する行に 30 分間、固定文とコードを表示します。再起動や同名の次の非同期起動で記録は消えます。`parent_notice` は送信中が `sending`、Mail の応答が `verified_sender: true`、配送 1 件、エラーなしの場合だけ `sent` です。既読は保証しません。
+
+Codex の `codex_trust_aborted` はフォルダーの信頼確認待ちが終わり、起動を中止したことを示します。待機中に通知済みでも中止を別途知らせます。Antigravity の `mcp_not_ready` は初回タスク前のツール確認失敗です。起動ログでメニュー初回認識までの秒数、最後の Mail 表示、画面取得エラー数、時間切れかプロセス終了かを確認できます。
+
+Fresh モードでは子の実行終了と起動記録の欠落が確認できた場合に、子の実行処理が親 ID 宛てに 1 回送信を試みます。名簿には `FRESH_NATIVE_STARTUP_UNCONFIRMED` を表示します。`resolved-ended` で `native_ready: false` でも、有効な起動記録があれば失敗通知と名簿の失敗表示を省きます。実行結果が不明な場合や、子の実行処理自体が始まらない場合は自動通知できません。状態照会は送信を行いません。
 
 ## 関連文書
 
@@ -1310,6 +1362,16 @@ API 31 のセッション（`configurable: true`）では、`GET /view/spawn` �
 
 `POST /view/spawn` は省略可能な `name` を受け付け、Dashboard の `POST /api/spawn` に渡します。`name` の形は `POST /api/spawn` と同じで、大文字で始まる英字2〜64文字です（`BoldCurie` のように）。同じ形の部分をハイフン1つでつなぐこともできます（`Bold-Curie`）。名前の衝突はその起動で決まります。relay は受付票を作る前に、選択を自分のカタログと照合します。出せない harness・effort・Computer use・Browser の種類、使えない My Browser、profile のない ego lite の sign-in、Temporary Chrome も My Browser も出さない harness への古い形の `browser: true`、`configurable: false` での名前・role・道具の指定は、400 の `{"error": "invalid_launch", "reason": "<理由>"}` で断ります。`reason` はその機械のカタログの文で、起動はしません。古いクライアントは `error` だけを読みます。relay 経由の model が Computer use `off` を選んだときは、Dashboard に `tools.screen_off: true` を渡します。
 
+### 自分を親にして別の機械に子を起こす
+
+親の Dashboard で `GET /api/peer-relay/{machine}/view/spawn` を読み、上記の選択と新しい receipt を組み立てます。束縛済みの Mail で `spawn_peer_child(peer=machine, launch=選択)` を呼びます。`parent` は渡しません。応答は `status`（HTTP 状態）と `result`（受付結果）です。応答が途切れたら同じ receipt で `GET /api/peer-relay/{machine}/view/spawn/status?receipt=...` を確認します。
+
+直接接続では Mail が `sender_name` と必須の `sender_token` を有効な登録と照合します。proxy は両方を束縛から補います。送り側の Mail だけが認証済みの名前と登録 ID を mTLS の `POST /v1/spawn-child` で伝え、受け側は証明書で機体を決めます。通常の relay からはこのパスを呼べません。受け側の Mail と mobile は同じ HOME を使い、乱数を含む要求全体の SHA-256 に対応する空ファイルを一度だけ消費します。これでブラウザーによる親の自己申告を拒みます。機体の秘密鍵や同じ OS ユーザーの権限を奪われると、この保証は失われます。
+
+この経路で親付きの起動ができるのは、接続済みの機械で Mail が認証したエージェントだけです。子には起動先で直接起こした子と同じ権限が適用され（Codex は既定では `danger-full-access` と承認 `never`、Claude の sandbox と Hermes の Docker も手元の子と同じ）、親なしの起動の権限は変わりません。
+
+起動先では通常と同じ書き込み許可、カタログ、フォルダ、道具、受付票の検査に加え、親の新しい名簿と Mail 宛先の一意性を確認します。子の登録に親の機体名・名前・登録 ID を固定し、配送時に ID が一致しなければ報告を拒否します。親の退役後に同名のエージェントが別のプロジェクトで唯一の宛先になっても、報告は引き継ぎません。旧版で失敗しても親なしの起動には切り替えません。
+
 ## スマホのTerminal（API 31）
 
 通常の閲覧契約は維持し、別opt-inのpane adapterを追加します。previewとwriteは既定オフで、readerの有効化と`--phone-policy-reviewed`による運用者の申告が必要です（端末限定は複数可の推奨で、製品によるpolicy検証ではありません）。`GET /view/terminal`はcapability、POSTは固定`/view/terminal/{targets,preview,prepare,commit,cancel,status,image,file,keys,interrupt,steer,queue,approve,answer,escape,session}`の16本です。targets/previewを含む全POSTに本人・固定外側Host・単一の一致Origin・有限JSONを要求し、queryや任意proxyは受けません。本文へowner/reader identityを渡せません。readerが固定loopback `/_mobile/terminal/<operation>`へcontract `orrery-mobile-pane-v1`、owner、reader epochを付与し、両側capability/API31を照合します。起動epochが変われば旧handle/intentは失効します。
@@ -1334,7 +1396,7 @@ prepareは1行4KiB UTF-8を改変せず束縛します。pending最大16件、�
 
 Historyがオンの間だけ`GET /view/conversation/preview?name=<NAME>&ref=<id>`があります。`files`の要素のうち、cockpitが付けた形の正しい参照を持つものだけに`ref`（このreaderが発行した32桁hex。名前とcockpitの参照ごとに1つで、そのpageを返すたびに延びる。1024件/600秒）が付きます。queryは`name`と`ref`に加えて、画像の縮小表示用に`thumbnail=1`を受け付けます。別の名前に発行した`ref`・期限切れは上流を呼ばずに410 `preview_expired`、その他は400です。readerはOriginなしの固定loopback `GET /telemetry/conversation/preview?ref=<cockpitの参照>&mobile=1`を送り、縮小表示には`thumbnail=1`も付けます。旧版が`invalid_query`を返した場合は参照だけで再取得します。記録・binding・root・canonical path・種類・大きさ・画素数の確認はcockpitが毎回行います。名前では断らず、textも伏せません。上流JSONは約5.4 MiB・15秒までで、Content-Lengthがこれを超えると読まずに`preview_too_large`です。スマホへは`{ok, kind:"text", label, text, truncated, notice}`（textはUTF-8で先頭32 KiB）か`{ok, kind:"image", label, width, height, data, notice}`を返します。画像はIHDR・IDAT・IENDのchunkだけでCRCが正しく、IHDRの幅と高さがcockpitの値と一致し、1辺8192 px・8 Mpx・4 MiB以内のPNGだけで、dataはその標準base64です。失敗は固定codeの`{ok:false, error}`（`preview_too_large`・`preview_type_denied`・`preview_path_denied`・`preview_permission_denied`・`preview_changed`・`history_*`、それ以外は`preview_unavailable`）で、cockpitのcode以外の文字列は渡しません。cockpitの`reference_expired`は410、`record_too_large`（参照を持つ記録が1 MiBを超える）は`preview_too_large`です。Content-Lengthと長さが違う上流の本文は拒みます。
 
-Historyがオンの間だけ`POST /view/conversation/path`もあります。`{name,texts}`は最大32件・各2000文字・合計32768文字のliteralな候補から、cockpitの既存`POST /telemetry/conversation/path-probe`が返す実在する最長のpathだけを返します。`{name,path}`は1つのliteralなpathをcockpitの既存`POST /telemetry/conversation/path-image`（PCのcockpitと同じclicked-pathの検査）でpreviewし、previewと同じtext/PNGの投影と、Markdownなら同じdocument参照を返します。pathを受け取るのはこのrouteだけで、`ref`のpreview経路は変わりません。
+Historyがオンの間だけ`POST /view/conversation/path`もあります。`{name,texts}`は最大32件・各2000文字・合計32768文字のliteralな候補から、cockpitの既存`POST /telemetry/conversation/path-probe`が返す実在する最長のpathだけを返します。`{name,path}`は1つのliteralなpathをPC と同じ検査で開きます。Markdown では relay が `POST /telemetry/conversation/path-image?mobile=1` に `{name,path}` を送り、vault 内のノートには会話に紐づくスマホ用の文書参照が付きます。旧版の cockpit では従来の経路で本文を表示します。pathを受け取るのはこのrouteだけで、`ref`のpreview経路は変わりません。
 
 Phone access の Agent step 詳細は Terminal を有効にした本人に公開します。cockpit が会話参照を検証し、Shell・Edit・Read・MCP・Web の表示フィールドの選択、伏せ字、上限を適用します。relay は本人認証、agent と参照の対応、応答の型とサイズを検証し、その表示内容を中継します。
 

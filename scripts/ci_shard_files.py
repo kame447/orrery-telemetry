@@ -5,7 +5,10 @@ import os
 import sys
 from pathlib import Path
 
-from scripts.ci_test_scope import PANE_REPLAY_TESTS
+if __package__:
+    from .ci_test_scope import PANE_REPLAY_TESTS
+else:
+    from ci_test_scope import PANE_REPLAY_TESTS
 
 SEARCH_ROOTS = ("tests", "integrations", "packages/agentstack_mail/tests")
 EXCLUDED_DIRS = frozenset({"__pycache__", "node_modules"})

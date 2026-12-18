@@ -150,8 +150,8 @@ def test_dynamic_picker_three_real_endpoints_optional_status_and_no_stale(tmp_pa
     urls = ['http://127.0.0.1:' + str(http.server_port) + '/' + path for path in ('one', 'two', 'three')]
     manifest.write_text(json.dumps({'enabled': True, 'backends': {'local-one': {
         'kind': 'strata', 'model_source': 'server', 'urls': urls,
-        'efforts': ['low', 'high'], 'default_effort': 'high',
-        'model_efforts': {'future': []}}}}))
+        'model_efforts': {'same': ['low', 'high', 'max', 'typo']},
+        'model_effort_defaults': {'same': 'high'}}}}))
     generator = tmp_path / 'generator.py'
     generator.write_text('def validate_input(document): return {}\n')
     monkeypatch.setattr(catalog, 'dynamic_selection', lambda *a, **kw: {'python': sys.executable})
@@ -162,16 +162,43 @@ def test_dynamic_picker_three_real_endpoints_optional_status_and_no_stale(tmp_pa
         static = catalog.standard_catalog(manifest, mode='legacy')
         public = catalog.discover_catalog(static, manifest, mode='legacy')[0]
         assert len(calls) == 3 and len(public['models']) == 9
+        for row in public['models']:
+            for harness in row['harnesses']:
+                if row['id'] == 'same':
+                    assert harness['efforts'] == row['efforts'] == ['low', 'high', 'max']
+                    assert harness['default_effort'] == row['default_effort'] == 'high'
+                    assert harness['effort_source'] == row['effort_source'] == 'config'
+                else:
+                    assert harness['efforts'] is None and harness['effort_source'] == 'unknown'
         assert [(r['url_index'], r['id']) for r in public['models'] if r['id'] == 'same'] == [(0, 'same'), (1, 'same'), (2, 'same')]
-        assert all(h['available'] == (r['id'] != 'sleeping') for r in public['models'] for h in r['harnesses'])
+        assert all(h['available'] for r in public['models'] for h in r['harnesses'])
+        assert all(r['model_state'] == 'unloaded' for r in public['models'] if r['id'] == 'sleeping')
         assert all(r['context_source'] == 'default' for r in public['models'])
+        assert 'synthetic-key' not in json.dumps(public) and urls[0] not in json.dumps(public)
+        payload['data'] = [{'id': 'qwen4-35b-a3b'}]
+        reviewed = catalog.discover_catalog(static, manifest, mode='legacy')[0]
+        for row in reviewed['models']:
+            assert row['efforts'] == ['off', 'low', 'high', 'xhigh']
+            for harness in row['harnesses']:
+                assert harness['efforts'] == row['efforts']
+                assert harness['default_effort'] == row['default_effort'] == 'high'
+                assert harness['effort_source'] == row['effort_source'] == 'harness'
+        # Test inherited defaults and a deliberately unset per-model override
+        # separately from the discovery-only Qwen defaults above.
+        settings = json.loads(manifest.read_text())
+        settings['backends']['local-one'].update(
+            efforts=['low', 'high'], default_effort='high',
+            model_efforts={'future': []}, model_effort_defaults={})
+        manifest.write_text(json.dumps(settings))
+        payload['data'] = [{'id': 'same'}, {'id': 'future'}]
+        public = catalog.discover_catalog(static, manifest, mode='legacy')[0]
+        assert len(public['models']) == 6
         declared = [r for r in public['models'] if r['id'] == 'same']
         assert all(r['effort_default'] == 'high' for r in declared)
         assert all(h['efforts'] == ['low', 'high'] and h['default_effort'] == 'high'
                    for r in declared for h in r['harnesses'])
         assert all(h['efforts'] is None for r in public['models'] if r['id'] == 'future'
                    for h in r['harnesses'])
-        assert 'synthetic-key' not in json.dumps(public) and urls[0] not in json.dumps(public)
         payload.clear()
         failed = catalog.discover_catalog(static, manifest, mode='legacy')[0]
         assert not failed['models'] and failed['model_error']
