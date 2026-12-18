@@ -168,7 +168,7 @@ def test_slash_exit_respects_modal_and_the_selected_command(editor, legacy_metad
 
     terminal.send("C-g")
     poll(lambda: "Press enter to confirm" in terminal.screen(), description="approval modal")
-    assert exit_terminal() == (RUNTIME["EXIT_INPUT_UNCONFIRMED"], ["input_not_found"])
+    assert exit_terminal() == (RUNTIME["EXIT_APPROVAL_WAITING"], ["input_not_found"])
     assert terminal.events() == []
     assert "Press enter to confirm" in terminal.screen()
 
