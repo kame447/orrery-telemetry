@@ -5953,6 +5953,12 @@ install_codex_cli_history() {
     return 0
   fi
   local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  [[ -d "$codex_home" ]] || return 0
+  if [[ -f "$codex_home/.orrery-source-home" ]] || \
+     [[ "$(basename "$codex_home")" == *.codex-home && "$(basename "$(dirname "$codex_home")")" == "child-agents" ]]; then
+    warn "Codex CLI history plugin skipped: CODEX_HOME is a temporary child home; use the shared CODEX_HOME."
+    return 0
+  fi
   if [[ "$DRY_RUN" == true ]]; then
     say "DRY-RUN: would offer to register the Codex CLI history plugin if absent in $codex_home."
     return 0

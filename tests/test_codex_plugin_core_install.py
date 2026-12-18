@@ -212,20 +212,12 @@ def test_unknown_registry_shape_never_means_absent(fixture):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_stalled_plugin_list_warns_and_stops_before_writes(fixture, tmp_path, legacy):
-    _, _, write_state, calls, integration, codex_home = fixture
+def test_stalled_plugin_list_stops_before_writes(fixture, legacy):
+    run, _, write_state, calls, integration, _ = fixture
     write_state({"stall": True, "legacy": legacy})
-    result = subprocess.run(
-        ["/bin/bash", "-c", _install_function_bash()],
-        env=dict(os.environ, HOME=str(codex_home.parent), CODEX_HOME=str(codex_home),
-                 PYTHON_BIN=sys.executable, SCRIPT_DIR=str(INSTALL.parent),
-                 INSTALL_DIR=str(integration.parents[1]), CODEX_BIN_SETTING=str(tmp_path / "bin/codex"),
-                 ORRERY_TEST_STATE=str(tmp_path / "state.json"), ORRERY_TEST_LOG=str(tmp_path / "codex.log"),
-                 DRY_RUN="true" if legacy else "false"),
-        capture_output=True, text=True, timeout=12, check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "timed out" in result.stderr and "warning: Codex plugin was not installed" in result.stderr
+    result = run(*(["--dry-run"] if legacy else []))
+    assert result.returncode != 0
+    assert "timed out" in result.stderr
     scoped = ["plugin", "list", "-m", "agentstack-local", "--json"]
     assert [c for c in calls() if c[0] == "plugin"] == [scoped] + ([["plugin", "list", "--json"]] if legacy else [])
     assert not (integration / "marketplace").exists()
@@ -362,22 +354,24 @@ def test_plugin_only_does_not_replace_through_a_symlinked_marketplace(fixture, t
 
 def _install_function_bash() -> str:
     source = INSTALL.read_text(encoding="utf-8")
-    start = source.index("install_codex_plugin() {")
+    start = source.index("install_codex_cli_history() {")
     function = source[start:source.index("\n}\n", start) + 3]
     return (
         "set -euo pipefail\n"
         "say(){ printf '%s\\n' \"$*\"; }\n"
         "warn(){ printf 'warning: %s\\n' \"$*\" >&2; }\n"
         + function
-        + "\nTIER=tier1\nDRY_RUN=\"$DRY_RUN\"\nPYTHON_BIN=\"$PYTHON_BIN\"\n"
-        + "SCRIPT_DIR=\"$SCRIPT_DIR\"\nINSTALL_DIR=\"$INSTALL_DIR\"\n"
-        + "CODEX_CONTEXT_AVAILABLE=1\nCODEX_BIN_SETTING=\"$CODEX_BIN_SETTING\"\n"
-        + "CODEX_HOME=\"$CODEX_HOME\"\nPROJECT_KEY=/project\n"
-        + "install_codex_plugin\n"
+        + "\nTIER=tier1\nCODEX_CONTEXT_AVAILABLE=1\n"
+        + "CODEX_HISTORY_PLUGIN=\"${CODEX_HISTORY_PLUGIN:-false}\"\n"
+        + "CHILD_SHELL=/bin/bash\nCODEX_CHILD_PATH_SETUP=:\n"
+        + "RUNTIME_DIR=\"$INSTALL_DIR/runtime\"\nPROJECT_KEY=/project\n"
+        + "MCP_URL=http://127.0.0.1:1/mcp\nMAIL_ENV=\"$INSTALL_DIR/mail.env\"\n"
+        + "install_codex_cli_history\n"
     )
 
 
-def test_install_function_calls_the_shared_library_with_bridge_marketplace(tmp_path):
+@pytest.mark.parametrize("consent", [False, True])
+def test_install_function_calls_history_only_with_explicit_consent(tmp_path, consent):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     fake = scripts / "install-codex-app-integration.sh"
@@ -395,24 +389,24 @@ def test_install_function_calls_the_shared_library_with_bridge_marketplace(tmp_p
     codex.chmod(0o755)
     install = tmp_path / "install"
     integration = install / "integrations/codex_app"
-    integration.mkdir(parents=True)
-    (integration / "install-state.json").write_text(
-        json.dumps({"plugin": {"marketplace_name": "custom-market"}}), encoding="utf-8")
     args_out = tmp_path / "args.txt"
     result = subprocess.run(
         ["/bin/bash", "-c", _install_function_bash()],
         env=dict(os.environ, PYTHON_BIN=sys.executable, SCRIPT_DIR=str(scripts),
                  INSTALL_DIR=str(install), CODEX_BIN_SETTING=str(codex),
-                 CODEX_HOME=str(codex_home), ARGS_OUT=str(args_out), DRY_RUN="true"),
+                 CODEX_HOME=str(codex_home), ARGS_OUT=str(args_out), DRY_RUN="false",
+                 ASSUME_YES="1", CODEX_HISTORY_PLUGIN="true" if consent else "false"),
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stderr
     assert "Codex plugin: installed (fake)." in result.stdout
     assert args_out.read_text(encoding="utf-8").split() == [
-        "--plugin-only", "--install-dir", str(integration),
-        "--marketplace-name", "custom-market", "--shared-codex-home", str(codex_home),
-        "--codex-bin", str(codex), "--python-bin", sys.executable, "--dry-run",
-    ]
+        "--install-history-only", "--shared-codex-home", str(codex_home),
+        "--install-dir", str(integration), "--runtime-dir", str(install / "runtime/codex-app"),
+        "--project-key", "/project", "--agent-mail-url", "http://127.0.0.1:1/mcp",
+        "--agent-mail-env", str(install / "mail.env"),
+        "--codex-bin", str(codex), "--python-bin", sys.executable,
+    ] + (["--history-consent"] if consent else [])
 
 
 def test_install_function_warns_but_does_not_stop_the_install(tmp_path):
@@ -440,26 +434,37 @@ def test_install_function_warns_but_does_not_stop_the_install(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "failed (registry)" in result.stdout
-    assert "warning: Codex plugin was not installed" in result.stderr
+    assert "warning: Codex CLI history plugin setup did not complete." in result.stderr
 
 
 def test_install_function_skips_without_codex_or_codex_home(tmp_path):
     script = _install_function_bash()
-    for codex_bin, codex_home in (("", str(tmp_path / "missing-home")),
-                                  (sys.executable, str(tmp_path / "missing-home"))):
+    missing = tmp_path / "missing-home"
+    forbidden = tmp_path / "must-not-run"
+    codex = tmp_path / "codex"
+    codex.write_text(f"#!/bin/sh\ntouch '{forbidden}'\nexit 99\n", encoding="utf-8")
+    codex.chmod(0o755)
+    for codex_bin, guidance in [
+        ("", "Codex CLI was not found"),
+        (str(codex), ""),
+    ]:
         result = subprocess.run(
             ["/bin/bash", "-c", script],
             env=dict(os.environ, PYTHON_BIN=sys.executable, SCRIPT_DIR=str(ROOT / "scripts"),
-                     INSTALL_DIR=str(tmp_path / "install"), CODEX_BIN_SETTING=codex_bin,
-                     CODEX_HOME=codex_home, DRY_RUN="false"),
+                     HOME=str(tmp_path), INSTALL_DIR=str(tmp_path / "install"), CODEX_BIN_SETTING=codex_bin,
+                     CODEX_HOME=str(missing), DRY_RUN="false"),
             capture_output=True, text=True, timeout=15, check=False,
         )
         assert result.returncode == 0, result.stderr
-        assert result.stdout == ""
+        if guidance:
+            assert guidance in result.stdout
+        else:
+            assert result.stdout == ""
+        assert not forbidden.exists()
         assert not (tmp_path / "install").exists()
 
 
-def _core_install_fixture(tmp_path: Path, manifest: str | None = None):
+def _core_install_fixture(tmp_path: Path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     args_out = tmp_path / "args.txt"
@@ -479,36 +484,37 @@ def _core_install_fixture(tmp_path: Path, manifest: str | None = None):
     install = tmp_path / "install"
     integration = install / "integrations/codex_app"
     integration.mkdir(parents=True)
-    if manifest is not None:
-        (integration / "install-state.json").write_text(manifest, encoding="utf-8")
     env = dict(os.environ, PYTHON_BIN=sys.executable, SCRIPT_DIR=str(scripts),
                INSTALL_DIR=str(install), CODEX_BIN_SETTING=str(codex),
                CODEX_HOME=str(codex_home), ARGS_OUT=str(args_out), DRY_RUN="false")
     return env, args_out
 
 
-def test_install_function_respects_a_disabled_bridge_manifest(tmp_path):
-    env, args_out = _core_install_fixture(
-        tmp_path, json.dumps({"tool": "agentstack-codex-app",
-                              "plugin": {"enabled": False, "marketplace_name": "custom-market"}}))
+@pytest.mark.parametrize("manifest", [
+    json.dumps({"tool": "agentstack-codex-app",
+                "plugin": {"enabled": False, "marketplace_name": "custom-market"}}),
+    "not json",
+], ids=["disabled", "unreadable"])
+def test_install_function_preserves_existing_bridge_manifest(fixture, tmp_path, manifest):
+    _, read_state, _, calls, integration, codex_home = fixture
+    before = read_state()
+    receipt = integration / "install-state.json"
+    receipt.write_text(manifest, encoding="utf-8")
     result = subprocess.run(
         ["/bin/bash", "-c", _install_function_bash()],
-        env=env, capture_output=True, text=True, timeout=15, check=False,
+        env=dict(os.environ, HOME=str(codex_home.parent), CODEX_HOME=str(codex_home),
+                 PYTHON_BIN=sys.executable, SCRIPT_DIR=str(INSTALL.parent),
+                 INSTALL_DIR=str(integration.parents[1]), CODEX_BIN_SETTING=str(tmp_path / "bin/codex"),
+                 ORRERY_TEST_STATE=str(tmp_path / "state.json"), ORRERY_TEST_LOG=str(tmp_path / "codex.log"),
+                 CODEX_HISTORY_PLUGIN="true", DRY_RUN="false"),
+        capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert "disabled; left unchanged" in result.stdout
-    assert not args_out.exists()
-
-
-def test_install_function_skips_when_bridge_manifest_is_unreadable(tmp_path):
-    env, args_out = _core_install_fixture(tmp_path, "not json")
-    result = subprocess.run(
-        ["/bin/bash", "-c", _install_function_bash()],
-        env=env, capture_output=True, text=True, timeout=15, check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "manifest could not be read" in result.stderr
-    assert not args_out.exists()
+    assert "an existing integration owns this installation" in result.stdout
+    assert receipt.read_text(encoding="utf-8") == manifest
+    assert read_state() == before
+    assert all("add" not in command for command in calls())
+    assert not (integration / "marketplace").exists()
 
 
 @pytest.mark.parametrize("layout", ["child-path", "source-marker"])

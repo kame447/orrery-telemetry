@@ -40,10 +40,11 @@ guards.
 
 ## Waiting For Replies
 
-After sending your completion report or a question that blocks your work, end your turn and keep the session open. Replies arrive as ORRERY Mail notifications. Do not wait in a sleep loop.
+After reporting completion or asking a blocking question, end your turn; leave
+the session open for ORRERY Mail notifications.
 
-Use a documented wait or save progress and end the turn. Do not use fetch
-polling, custom watchers or pane input to wait for or deliver messages.
+Use documented waits or save progress and end your turn. No sleep loops, fetch
+polling, custom watchers or pane input for waiting or message delivery.
 
 <!-- include: ## Reading Notifications UNTIL ## Skills -->
 
