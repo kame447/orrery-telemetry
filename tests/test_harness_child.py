@@ -710,7 +710,7 @@ def test_tools_failure_keeps_stable_code_and_logs_the_detail(monkeypatch, capsys
 
 @pytest.mark.parametrize("program", ["dsh", "hermes"])
 def test_long_native_prompt_through_tmux(darwin_tmux, monkeypatch, program):
-    root, tmux = darwin_tmux
+    root, _, tmux, _, _ = darwin_tmux
     state = root / "state"
     prompt = "検証" * 10000 + "' $(false)\n\n"
     task = state / "initial-prompt.txt"

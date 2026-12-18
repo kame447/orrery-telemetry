@@ -75,7 +75,8 @@ def dynamic_spawn_http(tmp_path, monkeypatch):
     generator.write_text(
         "def validate_input(document):\n"
         "    if document.get('effort') == 'turbo':\n"
-        "        raise ValueError('invalid_effort')\n")
+        "        raise ValueError('invalid_effort')\n"
+        "    return {'credential_ref': {'fixture': True}}\n")
     launcher = managed_catalog.thin_launcher()
     monkeypatch.setattr(launcher, 'config_generator', lambda *_: generator)
     monkeypatch.setattr(launcher, 'static_check', lambda receipt, *_, **__: receipt)
