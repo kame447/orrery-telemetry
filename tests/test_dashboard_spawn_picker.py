@@ -244,9 +244,15 @@ spmProviders=normalizeSpawnProviders({providers:[{id:'local-workstation',kind:'s
  models:[0,1,2].map(url_index=>({id:'same-wire-model',display_name:'Readable model',url_index,url_key:String(url_index).repeat(64),
   harnesses:[{id:'hermes',available:true,efforts:null,effort_source:'unknown'}]}))}]});
 const p=spmProviders[0];
-console.log(JSON.stringify({payload:buildSpawnPayload(),keys:SpawnPicker.entries({providers:spmProviders}).map(e=>e.key),
+const before=buildSpawnPayload();
+Object.assign(spawnSelectedModel(p).harnesses[0],{efforts:['low','high'],default_effort:'high',effort_source:'config'});
+const payload=buildSpawnPayload();
+spmSelectedEffort='low';spmEffortExplicit=true;
+console.log(JSON.stringify({before,payload,explicit:buildSpawnPayload(),keys:SpawnPicker.entries({providers:spmProviders}).map(e=>e.key),
  selected:spawnSelectedModel(p)}));
 ''')
+    assert result['before']==result['payload']
+    assert result['explicit']['effort']=='low'
     assert result['payload']['provider']=='local-workstation'
     assert result['payload']['model']=='same-wire-model' and result['payload']['url_index']==2
     assert result['payload']['url_key']=='2'*64
@@ -352,3 +358,57 @@ SPM('spm-parent').value='';const parentless=state();
 console.log(JSON.stringify([unset,workspace,full,parentless]));
 ''')
     assert result == ['requires the local backend', 'workspace backend', '', 'requires a parent']
+
+
+def test_folder_discovery_preserves_edits_and_uses_launch_home():
+    modal = function('openSpawnModal')
+    assert modal.index('initSpawnDir()') < modal.index('loadSpawnCatalog(')
+    script = '\n'.join(function(n) for n in (
+        'initSpawnDir', 'renderSpawnDirs', 'splitSpawnDirQuery', 'spawnDirRows',
+        'spawnTaskDraftKey', 'saveSpawnTaskDraft', 'restoreSpawnTaskDraft', 'setSpawnDir',
+        'closeSpawnDirOptions', 'renderSpawnDirOptions', 'setSpawnDirActive',
+        'chooseSpawnDirOption', 'scheduleSpawnDirOptions'))
+    script += '\nasync ' + function('fetchSpawnDirOptions') + r"""
+const assert=require('node:assert/strict');
+const dashboardDemo=false,SPM_DIR_KEY='dir',SPM_TASK_DRAFT_KEY='task';
+const store=new Map(),localStorage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v),
+  removeItem:k=>store.delete(k)};
+const input={value:'',classList:{toggle(){}},setAttribute(){},removeAttribute(){},focus(){}};
+const task={},root={querySelectorAll:()=>[]},options={querySelectorAll:()=>[]};
+const SPM=id=>({'spm-dir':input,'spm-dir-chips':root,'spm-task':task,'spm-dir-options':options})[id];
+const esc=s=>s,setTimeout=()=>1,clearTimeout=()=>{};
+let spmDraftDir='',spmDraftRestored=false,spmReady=false,spmDirSeq=0,spmDirTimer=null;
+let spmDirOptions=[],spmDirActive=-1;
+for(const event of ['onchange','onblur']){
+  store.set('dir','/A');
+  saveSpawnTaskDraft('/A','original A');
+  saveSpawnTaskDraft('/B','original B');
+  initSpawnDir();
+  assert.equal(task.value,'original A');
+  input.value='/B';input.oninput();input[event]();
+  assert.equal(task.value,'original B');
+  task.value='edited B';task.oninput();
+  renderSpawnDirs(['/preset']);
+  assert.equal(store.get(spawnTaskDraftKey('/A')),'original A');
+  assert.equal(store.get(spawnTaskDraftKey('/B')),'edited B');
+  assert.equal(task.value,'edited B');
+}
+renderSpawnDirOptions([{path:'/old',name:'old'}]);
+input.onkeydown({key:'ArrowDown',preventDefault(){}});
+assert.equal(spmDirActive,0);
+input.value='/new';input.oninput();
+input.onkeydown({key:'Enter',preventDefault(){}});
+renderSpawnDirs(['/preset']);
+assert.equal(input.value,'/new');
+assert.equal(options.hidden,true);
+store.clear();initSpawnDir();renderSpawnDirs(['/preset']);
+assert.equal(input.value,'/preset');
+const paths=[],resolveSpawnDirRoot=async()=>'/other';
+const fetch=async url=>{
+  paths.push(decodeURIComponent(url.split('path=')[1]));
+  return {ok:true,json:async()=>({path:null,dirs:[]})};
+};
+fetchSpawnDirOptions('~/code/repo').then(()=>
+  assert.deepEqual(paths,['~/code/repo','~/code']));
+"""
+    subprocess.run(['node', '-e', script], check=True, timeout=10)
