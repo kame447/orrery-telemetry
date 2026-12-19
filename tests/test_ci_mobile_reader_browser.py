@@ -5,7 +5,7 @@ import pytest
 import yaml
 
 from scripts.ci_mobile_reader_browser import NODE_IDS, verify_report
-from scripts.ci_runner_plan import BROWSER_JOB, BROWSER_TEST_STEP
+from scripts.ci_runner_plan import BROWSER_JOB, BROWSER_TEST_STEP, verify as verify_plan
 
 
 CASES = tuple(
@@ -25,7 +25,11 @@ def write_report(path, cases=CASES, outcome=None):
 
 def test_browser_workflow_supplies_both_cdp_urls_and_uploads_the_report():
     path = Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml"
-    job = yaml.safe_load(path.read_text())["jobs"]["mobile-reader-browser"]
+    jobs = yaml.safe_load(path.read_text())["jobs"]
+    job = jobs["mobile-reader-browser"]
+    assert job["needs"] == "docs"
+    assert "mobile-reader-browser" in jobs["test-plan"]["needs"]
+    assert jobs["test-plan"]["env"]["BROWSER"] == "${{ needs.mobile-reader-browser.result }}"
     assert job["name"] == BROWSER_JOB
     step = next(step for step in job["steps"] if step.get("name") == BROWSER_TEST_STEP)
     command = step["run"]
@@ -39,8 +43,16 @@ def test_browser_workflow_supplies_both_cdp_urls_and_uploads_the_report():
     assert upload["with"]["overwrite"] is True
 
 
-def test_report_accepts_the_eleven_exact_cases_in_any_order(tmp_path):
-    assert len(CASES) == len(set(CASES)) == 11
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "skipped", ""])
+def test_plan_rejects_an_unsuccessful_required_browser_job(conclusion):
+    results = dict.fromkeys(("DOCS", "PANE", "MACOS", "WINDOWS", "SECRET", "WATCHER"), "success")
+    results.update(BROWSER=conclusion, PORTABLE="skipped")
+    with pytest.raises(ValueError, match="Expected lane results"):
+        verify_plan("dashboard", "true", "pull_request", False, results, [])
+
+
+def test_report_accepts_the_exact_required_cases_in_any_order(tmp_path):
+    assert len(CASES) == len(set(CASES)) == 14
     assert {filename for filename, _ in CASES if not filename.startswith("tests.test_mobile_")} == {
         "tests.mobile_reader_browser",
         "tests.test_dashboard_help_map",

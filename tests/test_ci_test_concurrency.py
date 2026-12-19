@@ -102,3 +102,15 @@ def test_closed_pull_requests_have_their_unfinished_runs_cancelled_with_a_narrow
     # The tests workflow does not start on `closed` (it would run the full matrix on every close).
     tests = (root / ".github/workflows/tests.yml").read_text()
     assert "closed" not in tests.split("\nconcurrency:", 1)[0]
+
+
+def test_draft_prs_defer_expensive_jobs_and_do_not_satisfy_required_gate():
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml").read_text())
+    jobs = workflow["jobs"]
+    for job in ("secret-service-linux", "pane-frame-replay", "portable-startup",
+                "watcher-linux", "mobile-reader-browser", "portable-full-linux", "tests", "impact-shadow"):
+        assert "!github.event.pull_request.draft" in jobs[job]["if"]
+    assert "'draft - tests deferred' || 'selected tests passed'" in jobs["test-plan"]["name"]
+    assert "always() && !github.event.pull_request.draft" in jobs["test-plan"]["if"]
+    assert "ready_for_review" in workflow[True]["pull_request"]["types"]

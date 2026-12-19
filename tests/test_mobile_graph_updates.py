@@ -87,6 +87,7 @@ def test_hidden_and_out_of_focus_changes_do_not_rebuild_graph(phone):
 def test_focus_keeps_period_mail_lineage_and_retired_peers_within_two_hops(phone):
     _,js,wait,state=phone
     graph(js,wait,state,9)
+    js("document.querySelector('#graph-past').click()")
     js("""window.changed=structuredClone(testNetwork.snapshot);
       changed.window='m360';
       Object.assign(changed.agents[7],{running:false,state:'retired',retired:true});
@@ -284,6 +285,9 @@ def test_sync_working_rings_preserves_custom_phase_during_a_restack(phone):
     pytest.param('Object.assign(snapshot.agents[0], {decode_tps:50, ctx_used:41});',
                  2110, False, True, id='speed-and-context-in-place'),
     pytest.param("snapshot.graph.edges.push({source:'Agent0',target:'Agent1',kind:'to',count:1});",
+                 740, False, True, id='edge-reuse'),
+    pytest.param("snapshot.agents[0].role='Reviewer'; "
+                 "snapshot.graph.edges.push({source:'Agent0',target:'Agent1',kind:'to',count:1});",
                  740, True, True, id='edge-rebuild'),
 ])
 def test_decode_ring_preserves_phase_across_graph_mutation(phone, change, duration, replaced, measured):
@@ -431,3 +435,22 @@ def test_snapshot_fetch_failure_restores_the_working_ring(phone):
     assert fallback['duration'] == pytest.approx(2.8)
     assert fallback['animation'] == 'motion-spin' and fallback['filter'] == 'none'
     assert not fallback['measured'] and fallback['spin'] == fallback['glow'] == ''
+
+
+def test_graph_exits_are_opt_in_and_keep_the_underlying_roster(phone):
+    _, js, wait, state = phone
+    graph(js, wait, state, 4)
+    assert js("document.querySelector('#graph-past b').textContent") == '0'
+    js("""window.changed=structuredClone(testNetwork.snapshot);
+      for (const [i,state] of ['gone','retired','finished'].entries())
+        Object.assign(changed.agents[i+1],{running:false,state,retired:state==='retired'});
+      changed.graph.edges=[{source:'Agent0',target:'Agent1',kind:'to',count:1}];
+      changed.graph.spawn=[{source:'Agent1',target:'Agent2'}];
+      testNetwork.update(changed);
+      window.pastButton=document.querySelector('#graph-past')""")
+    assert js("[...testNetwork.map.keys()]") == ['Agent0']
+    assert js("[pastButton.textContent.trim(),pastButton.getAttribute('aria-pressed'),testNetwork.edges.length]") == ['3', 'false', 0]
+    js("pastButton.click();testNetwork.update(changed)")
+    assert js("[testNetwork.map.size,testNetwork.edges.length,testNetwork.spawn.length]") == [4, 1, 1]
+    js("testNetwork.selected='Agent2';pastButton.click()")
+    assert js("[testNetwork.map.size,testNetwork.selected,changed.agents.length]") == [1, 'Agent0', 4]

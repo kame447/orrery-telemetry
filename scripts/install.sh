@@ -2441,6 +2441,8 @@ validate_repo_assets() {
     [[ -f "$SCRIPT_DIR/install-gemini-provider.sh" ]] || die "missing scripts/install-gemini-provider.sh"
     [[ -d "$REPO_ROOT/skills" ]] || die "missing skills directory"
     [[ -f "$REPO_ROOT/claude/CLAUDE.md" ]] || die "missing claude/CLAUDE.md"
+    [[ -f "$SCRIPT_DIR/install-codex-app-integration.sh" && -f "$SCRIPT_DIR/lib/codex-app-integration.sh" ]] \
+      || die "missing Codex plugin installer library"
     for source in templates/fresh/claude/CLAUDE.md templates/fresh/codex/AGENTS.md \
         integrations/codex_app/schemas/migrations/001_delivery_state.sql; do
       [[ -f "$REPO_ROOT/$source" ]] || die "missing fresh preparation payload: $source"
@@ -2886,8 +2888,9 @@ copy_core_tree() {
 # child must read its own token instead of the proxy injecting it.
 #
 # The runtime subset and schemas also support explicit fresh hook preparation.
-# The full optional bridge — daemon, launchd, marketplace — still comes from
-# scripts/install-codex-app-integration.sh into this same directory.
+# The core install also registers the plugin below when Codex is present; the
+# optional Bridge daemon, launchd service and its env/runtime still come only
+# from scripts/install-codex-app-integration.sh into this same directory.
 install_child_mcp_proxy() {
   local source_dir="$REPO_ROOT/integrations/codex_app"
   local dest_dir="$INSTALL_DIR/integrations/codex_app"
@@ -3109,7 +3112,13 @@ PY
     cp "$SCRIPT_DIR/lib/agentstack-persistent-launcher.sh" "$BIN_DIR/agentstack-persistent"
     cp "$REPO_ROOT/bin/agentstack-persistent-deliver" "$BIN_DIR/agentstack-persistent-deliver"
     cp "$REPO_ROOT/bin/agentstack-preregister-child" "$BIN_DIR/agentstack-preregister-child"
+    if [[ "$TIER" != "tier0" ]]; then
+      cp "$REPO_ROOT/bin/agentstack-delegate-skill" "$BIN_DIR/agentstack-delegate-skill"
+      chmod +x "$BIN_DIR/agentstack-delegate-skill"
+    fi
     cp "$REPO_ROOT/bin/agentstack-await-reply" "$BIN_DIR/agentstack-await-reply"
+    # Stickers for raw/direct agents, which may not read their own token file.
+    cp "$REPO_ROOT/bin/agentstack-sticker" "$BIN_DIR/agentstack-sticker"
     # Phone access helper; it creates no launchd job until the person turns
     # Phone access on (in Settings or with `agentstack-mobile apply`).
     cp "$REPO_ROOT/bin/agentstack-mobile" "$BIN_DIR/agentstack-mobile"
@@ -3127,7 +3136,7 @@ PY
       "$BIN_DIR/agentstack-merge-claude-mcp" \
       "$BIN_DIR/agent-start" "$BIN_DIR/agent-start-codex" "$BIN_DIR/agentstack-reregister" "$BIN_DIR/agentstack-enroll" \
       "$BIN_DIR/agentstack-persistent" "$BIN_DIR/agentstack-persistent-deliver" \
-      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-mobile" \
+      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-sticker" "$BIN_DIR/agentstack-mobile" \
       "$BIN_DIR/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-resume" "$BIN_DIR/agentstack-purge-child-resume" "$BIN_DIR/agentstack-codex-setup" "$BIN_DIR/agentstack-claude-setup" \
       "$BIN_DIR/agentstack-mailctl" "$BIN_DIR/agentstack-peer-mail" "$BIN_DIR/agentstack-protected-roots"
   fi
@@ -3207,6 +3216,12 @@ install_skill_links_for() {
     skill_name="$(basename "$(dirname "$skill_file")")"
     source_path="$SKILLS_DIR/$skill_name"
     link_path="$skills_dir/$skill_name"
+    # Antigravity may deny read_file after resolving a link into the install root.
+    if [[ "$host" == Antigravity ]]; then
+      plan "copy $host skill $skill_name/SKILL.md into $link_path if absent or managed"
+      run "$PYTHON_BIN" "$REPO_ROOT/bin/lib/bundled_skill_links.py" --copy "$INSTALL_DIR" "$link_path" "$source_path"
+      continue
+    fi
 
     if [[ -e "$link_path" || -L "$link_path" ]]; then
       if [[ -L "$link_path" ]] && symlink_points_to "$link_path" "$source_path"; then
@@ -3483,8 +3498,10 @@ run_managed_setup() {
     setup_home="$INSTALL_DIR"
   fi
 
-  say "$label managed setup dry-run:"
-  AGENTSTACK_HOME="$setup_home" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" AGENTSTACK_TEMPLATE_HOME="$REPO_ROOT" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" "$preview_flag"
+  if [[ "$DRY_RUN" == true || "$ASSUME_YES" == "1" || -t 0 ]]; then
+    say "$label managed setup dry-run:"
+    AGENTSTACK_HOME="$setup_home" AGENTSTACK_PYTHON="${PYTHON_BIN:-}" AGENTSTACK_TEMPLATE_HOME="$REPO_ROOT" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" "$script_path" "$preview_flag"
+  fi
   if [[ "$DRY_RUN" == true ]]; then
     return
   fi
@@ -3525,7 +3542,7 @@ gemini_in_use() {
 
 report_managed_instructions() {
   local label spec script check_flag out status all_current=true
-  local -a lines=()
+  local -a lines=() pending_labels=() next_cmds=()
   local -a specs=(agentstack-codex-setup:--check agentstack-claude-setup:--check)
   if gemini_in_use; then
     specs+=(agentstack-gemini-setup:--check-instructions)
@@ -3536,7 +3553,23 @@ report_managed_instructions() {
     status=0
     out="$(AGENTSTACK_HOME="$INSTALL_DIR" AGENTSTACK_PROJECT_KEY="$PROJECT_KEY" \
       "$BIN_DIR/$script" "$check_flag" 2>&1)" || status=$?
-    [[ "$status" -eq 0 ]] || all_current=false
+    if [[ "$status" -ne 0 ]]; then
+      all_current=false
+      local cmd="" setup_label="" extra_arg=""
+      printf -v cmd 'AGENTSTACK_HOME=%q' "$INSTALL_DIR"
+      if [[ -n "${PROJECT_KEY:-}" ]]; then
+        printf -v cmd '%s AGENTSTACK_PROJECT_KEY=%q' "$cmd" "$PROJECT_KEY"
+      fi
+      case "$script" in
+        agentstack-codex-setup) setup_label="Codex" ;;
+        agentstack-claude-setup) setup_label="Claude" ;;
+        agentstack-gemini-setup) setup_label="Gemini"; extra_arg=" --instructions-only" ;;
+        *) setup_label="$script" ;;
+      esac
+      printf -v cmd 'env %s %q%s' "$cmd" "$BIN_DIR/$script" "$extra_arg"
+      pending_labels+=("$setup_label")
+      next_cmds+=("$cmd")
+    fi
     while IFS= read -r label; do
       [[ -n "$label" ]] && lines+=("$label")
     done <<MANAGED_CHECK
@@ -3549,10 +3582,19 @@ MANAGED_CHECK
     say "Managed instructions: current ($current match the installed templates)"
     return 0
   fi
+  local pending_joined="" item cmd
+  for item in "${pending_labels[@]}"; do
+    pending_joined+="${pending_joined:+, }$item"
+  done
   say "Runtime updated; managed instructions differ. Agents started now still read the old block:"
   for label in ${lines[@]+"${lines[@]}"}; do
     say "  $label"
   done
+  say "Pending instruction updates ($pending_joined; dsh and Hermes update automatically at launch). Next 1-line command per harness (or inspect with --plan --json then --apply --plan-id <id>):"
+  for cmd in "${next_cmds[@]}"; do
+    say "  $cmd"
+  done
+  say "Without a terminal (an agent or a script), run each harness's setup as: <setup> --plan --json, then <setup> --apply --assume-yes --plan-id <plan_id>. The setup is in $BIN_DIR; --assume-yes approves only that managed block."
 }
 
 write_env_file() {
@@ -3682,10 +3724,15 @@ PY
 }
 
 stop_new_agent_mail() {
-  local pid
-  pid="$(sed -n '1p' "$AGENT_MAIL_PIDFILE" 2>/dev/null || true)"
-  if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-    kill "$pid" 2>/dev/null || true
+  if [[ -n "${NATIVE_MAIL_ENV:-}" && -n "${NATIVE_MAIL_RUNNER:-}" && -x "${BIN_DIR:-}/agentstack-mailctl" ]]; then
+    native_mailctl "$NATIVE_MAIL_ENV" "$NATIVE_MAIL_RUNNER" stop || return $?
+    return 0
+  fi
+  if [[ -n "${NATIVE_MAIL_SERVICE_ROOT:-}" && -f "${BIN_DIR:-}/lib/mail_log_runner.py" ]]; then
+    local cleanup_args=(--cleanup --service-root "$NATIVE_MAIL_SERVICE_ROOT")
+    [[ -z "${NATIVE_MAIL_RUNNER:-}" ]] || cleanup_args+=(--runner "$NATIVE_MAIL_RUNNER")
+    [[ "$(uname -s)" == "Darwin" ]] && command -v launchctl >/dev/null 2>&1 || cleanup_args+=(--include-service)
+    "$PYTHON_BIN" "$BIN_DIR/lib/mail_log_runner.py" "${cleanup_args[@]}" || return $?
   fi
   rm -f "$AGENT_MAIL_PIDFILE"
 }
@@ -3923,6 +3970,7 @@ initialize_native_mail_state() {
     "$NATIVE_MAIL_VENV/bin/agentstack-mail" &
   bootstrap_pid=$!
   while ! mcp_endpoint_listening && [[ "$attempts" -lt 150 ]]; do
+    kill -0 "$bootstrap_pid" 2>/dev/null || mcp_endpoint_listening || break
     sleep 0.2
     attempts=$((attempts + 1))
   done
@@ -4098,8 +4146,10 @@ payload = "\n".join([
     # `signals`; the fd-relative writer enforces 0700/0600 as well.
     "umask 077",
     "child_pid=''",
+    "stopping=0",
     "stop_runner() {",
-    "  trap - TERM INT",
+    "  stopping=1",
+    "  trap '' TERM INT",
     "  if [[ \"$child_pid\" =~ ^[0-9]+$ ]] && kill -0 \"$child_pid\" 2>/dev/null; then",
     "    kill \"$child_pid\" 2>/dev/null || true",
     "    wait \"$child_pid\" 2>/dev/null || true",
@@ -4107,12 +4157,19 @@ payload = "\n".join([
     "  exit 0",
     "}",
     "trap stop_runner TERM INT",
-    "while true; do",
+    "while [[ \"$stopping\" == 0 ]]; do",
     f"  {shlex.join(command)} &",
     "  child_pid=$!",
+    "  [[ \"$stopping\" == 0 ]] || stop_runner",
     "  wait \"$child_pid\" || true",
     "  child_pid=''",
-    "  sleep 5",
+    "  [[ \"$stopping\" == 0 ]] || exit 0",
+    "  sleep 5 &",
+    "  child_pid=$!",
+    "  [[ \"$stopping\" == 0 ]] || stop_runner",
+    "  wait \"$child_pid\" || true",
+    "  child_pid=''",
+    "  [[ \"$stopping\" == 0 ]] || exit 0",
     "done",
     "",
 ])
@@ -5886,11 +5943,24 @@ restart_codex_app_bridge() {
 report_codex_hook_review() {
   local codex_home="${CODEX_HOME:-$HOME/.codex}"
   [[ "${CODEX_CONTEXT_AVAILABLE:-0}" == 1 && -x "$CODEX_BIN_SETTING" && -d "$codex_home" ]] || return 0
-  env CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" \
+  if [[ -f "$codex_home/.orrery-source-home" ]] || \
+     [[ "$(basename "$codex_home")" == *.codex-home && "$(basename "$(dirname "$codex_home")")" == "child-agents" ]]; then
+    return 0
+  fi
+  local output="" status=0
+  output="$(env CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" \
     "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
     "$PYTHON_BIN" -B "$SCRIPT_DIR/codex-reservation-status.py" \
-    --codex-binary "$CODEX_BIN_SETTING" --codex-home "$codex_home" --cwd "$PWD" --lifecycle-only \
-    || say "note: Codex lifecycle hook approval is unknown. Inspect the ORRERY hooks in /hooks."
+    --codex-binary "$CODEX_BIN_SETTING" --codex-home "$codex_home" --cwd "$PWD" --lifecycle-only)" || status=$?
+  [[ -z "$output" ]] || printf '%s\n' "$output"
+  if [[ "$status" -ne 0 ]] || \
+     [[ -n "$output" && "$output" != *"All "*"trusted"* ]]; then
+    local launch_command
+    launch_command="$(printf '%q' "$CODEX_BIN_SETTING")"
+    [[ -z "${PROJECT_KEY:-}" ]] || launch_command+=" -C $(printf '%q' "$PROJECT_KEY")"
+    printf 'Next: %s\n' "$launch_command"
+    printf '%s\n' 'Open /hooks, review/approve the ORRERY hooks once, then start a new Codex process.'
+  fi
 }
 
 install_codex_cli_history() {
@@ -5900,6 +5970,12 @@ install_codex_cli_history() {
     return 0
   fi
   local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  [[ -d "$codex_home" ]] || return 0
+  if [[ -f "$codex_home/.orrery-source-home" ]] || \
+     [[ "$(basename "$codex_home")" == *.codex-home && "$(basename "$(dirname "$codex_home")")" == "child-agents" ]]; then
+    warn "Codex CLI history plugin skipped: CODEX_HOME is a temporary child home; use the shared CODEX_HOME."
+    return 0
+  fi
   if [[ "$DRY_RUN" == true ]]; then
     say "DRY-RUN: would offer to register the Codex CLI history plugin if absent in $codex_home."
     return 0
@@ -6243,6 +6319,10 @@ import sys
 
 out = pathlib.Path(sys.argv[1])
 manifest_path = pathlib.Path(sys.argv[22])
+import fcntl
+# Use a stable inode across atomic manifest replacements.
+manifest_lock = os.open(manifest_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(manifest_lock, fcntl.LOCK_EX)
 service_kind = sys.argv[2]
 service_path = sys.argv[3]
 mail_service_kind = sys.argv[4]
@@ -6314,7 +6394,7 @@ if mcp_merge_result_path.exists():
     )
     owned_files.append(str(mcp_merge_result_path))
 skills = runpy.run_path(str(pathlib.Path(sys.argv[21]) / "bin/lib/bundled_skill_links.py"))
-previous_skill_records = previous.get("skill_links", [])
+previous_skill_records = previous.get("skill_links", []) + previous.get("skill_copies", [])
 skill_records = list(skills["records"](install_dir, previous_skill_records))
 skill_paths = set(previous.get("protected_skill_paths", []))
 # Existing discovery entries without receipts include user skills and links
@@ -6329,13 +6409,14 @@ skill_paths = {alias for path in skill_paths for alias in skills["path_aliases"]
 for record in [*previous_skill_records, *skill_records]:
     skill_paths.update(skills["record_paths"](record))
 owned_files = [raw for raw in owned_files if not skills["protected_path"](raw, skill_paths)]
-skill_links = [record for record in skill_records if skills["check"](install_dir, record) == "owned"]
-# Clear protection only for the current verified location of each link.
+managed_skills = [record for record in skill_records if skills["check"](install_dir, record) == "owned"]
+discovery_order = {directory.absolute(): index for index, directory in enumerate(skill_dirs)}
+managed_skills.sort(key=lambda row: (discovery_order.get(pathlib.Path(row["path"]).parent, len(skill_dirs)),
+                                     row["path"]))
+# Old uninstallers only understand links. Keep copies protected from generic unlink.
+skill_links = [row for row in managed_skills if "link_id" in row]
 verified = {alias for record in skill_links for alias in skills["path_aliases"](record["path"])}
 protected_skill_paths = sorted(str(path) for path in skill_paths - verified)
-discovery_order = {directory.absolute(): index for index, directory in enumerate(skill_dirs)}
-skill_links.sort(key=lambda row: (discovery_order.get(pathlib.Path(row["path"]).parent, len(skill_dirs)),
-                                  row["path"]))
 owned_files.extend(record["path"] for record in skill_links if not record.get("native"))
 owned_files = sorted(dict.fromkeys(owned_files))
 owned_dir_paths = {
@@ -6455,7 +6536,9 @@ manifest = {
     "managed_harness_roots": [str(p.parent) for h in ("dsh", "hermes")
                               for p in (install_dir / "harnesses" / h).glob("*/.orrery-managed-install.json")
                               if json.loads(p.read_text()).get("complete") is True],
+    "gemini_skills_dir": str(skill_dirs[2].absolute()),
     "skill_links": skill_links,
+    "skill_copies": [row for row in managed_skills if "file_id" in row],
     "protected_skill_paths": protected_skill_paths,
     "services": services,
     "backups": [
@@ -6484,7 +6567,7 @@ manifest = {
     ],
     "notes": [
         "Tier1 user-settings merge is JSON-parser based, explicit-confirm only, and manifest recorded.",
-        "Claude, Codex, and Antigravity skills use manifest-owned symlinks. Existing conflicts are preserved.",
+        "Claude and Codex use symlinks. Antigravity receives local SKILL.md copies. Existing conflicts are preserved.",
         "Dashboard service logs persist under runtime with bounded rotation and crash restart diagnostics.",
         "Claude MCP user config uses an explicit-confirm, fixed-name structural merge.",
     ],
@@ -6492,6 +6575,11 @@ manifest = {
 manifest["agent_mail"]["provider"] = "agentstack"
 manifest["agent_mail"]["state_root"] = "$NATIVE_MAIL_STATE_ROOT"
 manifest["agent_mail"]["candidate_venv"] = "$NATIVE_MAIL_VENV"
+old_mail = previous.get("agent_mail") or {}
+rollback = old_mail.get("candidate_venv")
+if rollback == manifest["agent_mail"]["candidate_venv"]:
+    rollback = old_mail.get("previous_candidate_venv") or (old_mail.get("update") or {}).get("previous_candidate_venv")
+manifest["agent_mail"]["previous_candidate_venv"] = rollback
 manifest["agent_mail"]["service_env"] = "$NATIVE_MAIL_ENV"
 manifest["agent_mail"]["deployment_metadata"] = "$NATIVE_MAIL_DEPLOYMENT"
 manifest["agent_mail"]["enroll_bin"] = "$NATIVE_MAIL_ENROLL_BIN"

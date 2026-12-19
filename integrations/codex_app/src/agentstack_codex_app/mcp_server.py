@@ -580,7 +580,7 @@ class AgentStackProxy:
         )
 
     def tool_definitions(self) -> list[dict[str, Any]]:
-        """The tools this binding exposes: eleven, or the parentless surface."""
+        """The tools this binding exposes: the narrow or parentless surface."""
 
         if not self.parentless:
             return TOOL_DEFINITIONS
@@ -759,7 +759,7 @@ def _dispatch(
         # The wider surface exists only for an explicitly parentless direct
         # binding.  A child that asks for one of these names is refused exactly
         # as before.
-        if spec is None or not proxy.parentless:
+        if spec is None or (name not in NARROW_TOOL_NAMES and not proxy.parentless):
             raise ProxyError("tool is not allowlisted")
         if spec.local is not None:
             raise ProxyError("tool is not allowlisted")
@@ -1148,6 +1148,8 @@ NARROW_TOOL_NAMES = frozenset({
     "bootstrap",
     "fetch_inbox",
     "send_message",
+    "spawn_peer_child",
+    "send_sticker",
     "reply_message",
     "acknowledge_message",
     "reserve_files",
@@ -1158,8 +1160,7 @@ NARROW_TOOL_NAMES = frozenset({
     "whois",
 })
 
-# Keep the eleven entries first so the existing catalog and approvals stay
-# byte-for-byte equivalent for children.  The rest are parentless additions.
+# Keep the narrow entries first. The rest are parentless additions.
 TOOL_TABLE: dict[str, ToolSpec] = {
     "bootstrap": ToolSpec("bootstrap", "", local="bootstrap"),
     "fetch_inbox": ToolSpec(
@@ -1171,6 +1172,16 @@ TOOL_TABLE: dict[str, ToolSpec] = {
         "send_message", "send_message",
         {"project_key": "$project", "sender_name": "$self", "sender_token": "$token"},
         local="send_message", self_arg="sender_name",
+    ),
+    "send_sticker": ToolSpec(
+        "send_sticker", "send_sticker",
+        {"project_key": "$project", "sender_name": "$self", "sender_token": "$token"},
+        self_arg="sender_name",
+    ),
+    "spawn_peer_child": ToolSpec(
+        "spawn_peer_child", "spawn_peer_child",
+        {"project_key": "$project", "sender_name": "$self", "sender_token": "$token"},
+        self_arg="sender_name",
     ),
     "reply_message": ToolSpec(
         "reply_message", "reply_message",
@@ -1284,7 +1295,7 @@ def _full_tool_definitions(schemas: Mapping[str, Mapping[str, Any]]) -> list[dic
     narrow = {tool["name"]: tool for tool in TOOL_DEFINITIONS}
     definitions: list[dict[str, Any]] = []
     for name, spec in TOOL_TABLE.items():
-        if spec.local is not None:
+        if name in narrow:
             definitions.append(narrow[name])
             continue
         upstream = schemas.get(spec.upstream)
@@ -1340,6 +1351,14 @@ TOOL_DEFINITIONS = [
         ),
     },
     {
+        "name": "spawn_peer_child",
+        "description": "Launch a child as this bound agent on a configured peer. Use the ordinary /view/spawn catalog selection and receipt without a parent field.",
+        "inputSchema": _schema(
+            {"peer": {"type": "string"}, "launch": {"type": "object"}},
+            ["peer", "launch"],
+        ),
+    },
+    {
         "name": "send_message",
         "description": "Send an ORRERY Mail message as this bound agent.",
         "inputSchema": _schema(
@@ -1371,6 +1390,19 @@ TOOL_DEFINITIONS = [
                 "subject_prefix": {"type": "string", "minLength": 1},
             },
             ["message_id", "body_md"],
+        ),
+    },
+    {
+        "name": "send_sticker",
+        "description": "Non-sensitive question or answer sticker; also ask in chat. Stable request_id per file. Safe readable absolute path only (Finder reveal on local Mac). Replies go to the verified sender; closing never answers. Answered elsewhere? Reuse request_id with close=true.",
+        "inputSchema": _schema(
+            {"request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,48}$"},
+             "question": {"type": "string", "minLength": 1, "maxLength": 120},
+             "detail": {"type": "string", "minLength": 1, "maxLength": 240},
+             "file": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^/[^/]"},
+             "color": {"type": "string", "enum": ["coral", "blue", "gold", "mint"]},
+             "close": {"type": "boolean", "default": False}},
+            ["request_id", "question"],
         ),
     },
     {

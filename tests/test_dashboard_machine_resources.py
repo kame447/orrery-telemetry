@@ -469,7 +469,8 @@ def test_saturation_mail_moves_on_after_rejection(inventory, tmp_path, monkeypat
     assert server._machine_saturation_claim().exists()
 
 
-def test_machine_resources_http(inventory, monkeypatch):
+def test_machine_resources_http(inventory, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monitor, state = inventory
     monkeypatch.setattr(server, "_MACHINE_RESOURCES", monitor)
     monkeypatch.setattr(resources, "SUPPORTED", True)
@@ -487,6 +488,13 @@ def test_machine_resources_http(inventory, monkeypatch):
 
             status, raw = request("GET", resources.GET_PATH)
             assert status == 200 and json.loads(raw)["pressure"]["cores"] == 8
+            assert "fleet_sync" not in json.loads(raw)
+            path = tmp_path / "orrery/fleet/status.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"schema": 1, "status": "deferred", "checked_at": 123,
+                                        "reason": "live agent sessions exist; update deferred"}))
+            status, raw = request("GET", resources.GET_PATH)
+            assert status == 200 and json.loads(raw)["fleet_sync"]["status"] == "deferred"
             browser_id = json.loads(raw)["browsers"][0]["id"]
             post = json.dumps({"id": browser_id})
             assert request("POST", resources.CLOSE_PATH, post)[0] == 415
@@ -526,3 +534,29 @@ def test_remote_close_is_denied_without_reading_body(monkeypatch):
                 assert json.loads(response.read())["error"] == "loopback_required"
         finally:
             thread.join(timeout=3)
+
+
+def test_fleet_status_is_bounded_and_sanitized(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    path = tmp_path / "orrery/fleet/status.json"
+    path.parent.mkdir(parents=True)
+    assert resources.fleet_sync_status() is None
+    pair = {"cockpit": "a" * 40, "telemetry": "b" * 40}
+    data = {"schema": 1, "status": "deferred", "checked_at": 123,
+            "installed": pair, "released": pair,
+            "repositories": {"cockpit": "example/core", "telemetry": "example/telemetry"},
+            "running_cockpit": pair["cockpit"],
+            "reason": "live agent sessions exist; update deferred",
+            "root": "/local/private"}
+    path.write_text(json.dumps(data))
+    result = resources.fleet_sync_status()
+    assert result == {k: v for k, v in data.items() if k != "root"}
+    data.update(reason="arbitrary private error", running_cockpit="/private")
+    path.write_text(json.dumps(data))
+    result = resources.fleet_sync_status()
+    assert result["reason"] is None and result["running_cockpit"] is None
+    path.write_bytes(b"x" * 9000)
+    assert resources.fleet_sync_status() is None
+    path.unlink()
+    path.symlink_to("/dev/null")
+    assert resources.fleet_sync_status() is None

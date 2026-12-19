@@ -19,6 +19,7 @@ import json
 import os
 import plistlib
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -27,6 +28,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MAILCTL = REPO_ROOT / "bin" / "agentstack-mailctl"
 LABEL = "org.orrery.mail"
+
+requires_launchd = pytest.mark.skipif(
+    sys.platform != "darwin", reason="the controller selects its launchd supervisor only on macOS"
+)
 
 # The job reports the pid that actually holds the endpoint, because that is
 # what ownership means. A fake that invents a pid would let the controller
@@ -230,6 +235,7 @@ def _mailctl(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str
     )
 
 
+@requires_launchd
 def test_status_recognises_the_launchd_supervised_server(harness) -> None:
     env, _loaded, _serving, _log, _server = harness
     result = _mailctl(env, "status")
@@ -239,6 +245,7 @@ def test_status_recognises_the_launchd_supervised_server(harness) -> None:
     assert "occupied without a live managed pid" not in result.stderr
 
 
+@requires_launchd
 def test_stop_asks_launchd_instead_of_signalling_its_child(harness) -> None:
     env, _loaded, _serving, log, _server = harness
     result = _mailctl(env, "stop")
@@ -248,6 +255,7 @@ def test_stop_asks_launchd_instead_of_signalling_its_child(harness) -> None:
     assert "stopped" in result.stdout
 
 
+@requires_launchd
 def test_restart_is_one_launchctl_call(harness) -> None:
     env, _loaded, _serving, log, _server = harness
     result = _mailctl(env, "restart")
@@ -258,6 +266,7 @@ def test_restart_is_one_launchctl_call(harness) -> None:
     assert "bootout" not in log.read_text()
 
 
+@requires_launchd
 def test_start_does_not_add_a_second_server_next_to_launchds(harness) -> None:
     env, _loaded, _serving, log, _server = harness
     result = _mailctl(env, "start")
@@ -281,6 +290,7 @@ def test_without_launchd_the_controller_still_refuses_a_foreign_endpoint(
     assert "occupied without a live managed pid" in result.stderr
 
 
+@requires_launchd
 def test_stop_then_start_puts_the_same_supervisor_back(harness) -> None:
     """A stop must not quietly demote the install to an unsupervised runner.
 
@@ -301,6 +311,7 @@ def test_stop_then_start_puts_the_same_supervisor_back(harness) -> None:
     assert "run-agentstack-mail" not in _log(log)
 
 
+@requires_launchd
 def test_memo_restore_enables_a_disabled_label_before_bootstrap(harness) -> None:
     env, _loaded, _serving, log, _server = harness
     stop = _mailctl(env, "stop")
@@ -316,6 +327,7 @@ def test_memo_restore_enables_a_disabled_label_before_bootstrap(harness) -> None
     assert enable < bootstrap, calls
 
 
+@requires_launchd
 def test_stop_boots_out_a_loaded_job_that_is_not_currently_serving(harness) -> None:
     """A loaded job with a closed endpoint is exactly what `stop` is for.
 
@@ -348,6 +360,7 @@ def test_a_job_that_does_not_own_the_endpoint_is_not_claimed(harness) -> None:
     assert "occupied without a live managed pid" in result.stderr
 
 
+@requires_launchd
 def test_stop_waits_for_an_asynchronous_bootout(harness) -> None:
     """`bootout` returns before the job is gone; one re-check is not enough."""
     env, loaded, _serving, log, _server = harness
@@ -381,6 +394,7 @@ def test_ownership_fails_closed_when_it_cannot_be_checked(harness) -> None:
     assert result.returncode != 0, result.stdout
 
 
+@requires_launchd
 def test_a_tampered_restore_receipt_is_refused(harness, tmp_path: Path) -> None:
     """The receipt is an instruction to load a launchd job. Verify it first."""
     env, loaded, _serving, log, _server = harness
@@ -403,6 +417,7 @@ def test_a_tampered_restore_receipt_is_refused(harness, tmp_path: Path) -> None:
     assert "bootstrap" not in _log(log)
 
 
+@requires_launchd
 def test_start_refuses_when_a_foreign_job_holds_the_label(harness) -> None:
     """Two supervisors for one endpoint is a collision, not a free slot.
 
@@ -441,6 +456,7 @@ def test_stop_refuses_when_the_recorded_plist_is_gone(harness, tmp_path: Path) -
     assert loaded.exists()
 
 
+@requires_launchd
 def test_an_argument_mentioning_the_service_does_not_make_a_job_ours(harness) -> None:
     """launchd reports the program and its arguments; only the program counts.
 
@@ -464,6 +480,7 @@ def test_an_argument_mentioning_the_service_does_not_make_a_job_ours(harness) ->
     )
 
 
+@requires_launchd
 def test_a_foreign_job_appearing_mid_start_still_stops_the_start(harness) -> None:
     """The check and the act are separate moments; both need the guard.
 
@@ -487,6 +504,7 @@ def test_a_foreign_job_appearing_mid_start_still_stops_the_start(harness) -> Non
     assert "not this service" in result.stderr
 
 
+@requires_launchd
 def test_a_name_shaped_lookalike_is_not_this_service(harness, tmp_path: Path) -> None:
     """Exact names. "not-agentstack-mail-service-backup" is not this service."""
     env, loaded, serving, log, server = harness
@@ -520,6 +538,7 @@ def test_a_name_shaped_symlink_is_not_this_service(harness, tmp_path: Path) -> N
     assert loaded.exists()
 
 
+@requires_launchd
 def test_our_own_job_appearing_mid_start_hands_back_to_launchd(harness) -> None:
     """Every state matters at the last moment, not only the foreign one.
 
@@ -549,6 +568,7 @@ def test_a_service_binary_nobody_can_run_is_not_this_service(
     assert loaded.exists()
 
 
+@requires_launchd
 def test_a_differently_named_link_to_the_service_is_recognised(
     harness, tmp_path: Path
 ) -> None:
@@ -600,6 +620,7 @@ def test_the_last_thing_before_the_spawn_is_the_launchd_check() -> None:
     assert between.strip() == "", f"unexpected statements before the spawn: {between!r}"
 
 
+@requires_launchd
 def test_a_foreign_job_appearing_after_the_probes_still_stops_the_spawn(
     harness,
 ) -> None:
@@ -952,10 +973,97 @@ exec(compile(sys.stdin.read(), "<controller probe>", "exec"))
                 assert _runner_pid(pidfile) != process.pid
             else:
                 assert result.returncode == 1, result.stdout + result.stderr
-                reason = "alive but not listening yet" if case == "live-runner" else "other than the rendered runner"
+                reason = "alive but not listening yet" if case == "live-runner" else "cannot verify the rendered runner"
                 assert reason in result.stderr
                 assert pidfile.read_bytes() == old_record
                 assert not _ledger_pids(env), "controller started a second runner"
+        finally:
+            process.terminate()
+
+
+@pytest.mark.parametrize(
+    "case", ["reused", "same-boot", "unknown", "live-runner", "live-runner-old-record"]
+)
+def test_start_recovers_from_proven_pid_reuse_on_macos(cold_boot, tmp_path, case):
+    """The macOS branch against the real `ps`. `sys.platform` is set so it also
+    runs on Linux CI. A record from before a reboot cannot be written by a test
+    (ctime cannot be set), so those cases move only the pidfile's timestamps."""
+    env, pidfile = cold_boot(delay=0)
+    runner = Path(env["AGENTSTACK_MAIL_ENV"]).with_name("run-agentstack-mail.sh")
+    if case.startswith("live-runner"):
+        runner.write_text("read -r input\n")
+        command = ["/bin/bash", str(runner)]
+    else:
+        command = ["/bin/sleep", "90"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as process:
+        try:
+            pidfile.parent.mkdir()
+            pidfile.write_text(f"{process.pid}\n{runner}\n")
+            pidfile.chmod(0o600)
+            old_record = pidfile.read_bytes()
+
+            python = tmp_path / "macos-fixture-python"
+            python.write_text(f"#!{sys.executable}\n" + r"""
+import os
+import subprocess
+import sys
+import types
+
+pidfile = os.environ["TEST_PIDFILE"]
+if sys.argv[1:3] != ["-", pidfile]:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+
+case = os.environ["TEST_PID_CASE"]
+sys.platform = "darwin"
+if case in ("reused", "live-runner-old-record"):
+    real_fstat = os.fstat
+    inode = os.stat(pidfile).st_ino
+
+    def before_reboot(fd):
+        info = real_fstat(fd)
+        if info.st_ino != inode:
+            return info
+        day = 86_400 * 10**9
+        return types.SimpleNamespace(
+            st_mode=info.st_mode, st_uid=info.st_uid, st_ino=info.st_ino,
+            st_ctime_ns=info.st_ctime_ns - day, st_mtime_ns=info.st_mtime_ns - day)
+
+    os.fstat = before_reboot
+if case == "unknown":
+    def no_process_table(*args, **kwargs):
+        raise OSError("process table unavailable")
+
+    subprocess.run = no_process_table
+sys.argv = sys.argv[1:]
+exec(compile(sys.stdin.read(), "<controller probe>", "exec"))
+""")
+            python.chmod(0o700)
+            env.update(AGENTSTACK_PYTHON=str(python), TEST_PIDFILE=str(pidfile), TEST_PID_CASE=case)
+            result = _mailctl(env, "start")
+            assert process.poll() is None, "controller signaled the process named by the old record"
+            if case == "reused":
+                assert result.returncode == 0, result.stdout + result.stderr
+                assert "discarding stale pidfile" in result.stdout
+                assert "ORRERY Mail started" in result.stdout
+                assert _runner_pid(pidfile) != process.pid
+                return
+            assert result.returncode == 1, result.stdout + result.stderr
+            assert pidfile.read_bytes() == old_record
+            assert not _ledger_pids(env), "controller started a second runner"
+            if case.startswith("live-runner"):
+                assert "alive but not listening yet" in result.stderr
+                return
+            status = _mailctl(env, "status")
+            assert status.returncode == 1
+            assert result.stderr == status.stderr, "start and status worded the refusal differently"
+            assert f"Remove {pidfile} only after confirming that it is another process" in result.stderr
+            # stop shares the wording, so it must not read as "start instead".
+            stop = _mailctl(env, "stop")
+            assert stop.returncode == 1
+            assert stop.stderr == result.stderr
+            assert "to start Mail, then run 'agentstack-mailctl start'" in stop.stderr
+            assert pidfile.read_bytes() == old_record
+            assert process.poll() is None, "stop signaled a process it could not verify"
         finally:
             process.terminate()
 

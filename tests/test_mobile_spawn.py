@@ -712,6 +712,36 @@ def test_remote_naming_falls_back_to_the_compact_name_list():
     assert catalog['naming'] == {'scientists': ['Curie'], 'adjectives': ['Bold']}
 
 
+@pytest.mark.parametrize('provider,harness', [
+    ('claude', 'claude-code'), ('codex', 'codex-cli'), ('gemini', 'antigravity'),
+    ('deepseek', 'dsh'), ('deepseek', 'hermes'),
+])
+def test_peer_parent_changes_only_lineage(provider, harness):
+    offered = {'id': provider, 'models': [{'id': 'fixture-model'}],
+               'capabilities': {'standalone': True}, 'harnesses': [{'id': harness, 'available': True}]}
+    submitted = []
+
+    def launch(values):
+        submitted.append(values)
+        return {'ok': True, 'child_name': 'FixtureChild'}
+
+    store = MobileSpawn(lambda: {**CATALOG, 'providers': [offered]}, launch, lambda _: {})
+    catalog = store.catalog('a' * 32, configurable=True)
+    value = dict(payload(catalog), harness=harness, effort=None, computer=False, browser=False)
+    parent = 'FixtureParent@peer-b'
+    store.launch('a' * 32, value)
+    store.launch('a' * 32, dict(value, receipt='c' * 32), parent=parent, parent_id=17)
+    standalone, child = submitted
+    assert standalone.pop('standalone') is True
+    assert child == dict(standalone, parent=parent, parent_registration_id=17)
+    if harness == 'antigravity':
+        offered['capabilities']['standalone'] = False
+        catalog = store.catalog('a' * 32, configurable=True)
+        with pytest.raises(relay.mobile_spawn.SpawnError):
+            store.launch('a' * 32, dict(value, catalog=catalog['catalog'], receipt='d' * 32), parent=parent, parent_id=17)
+        assert len(submitted) == 2
+
+
 def test_remote_launch_forwards_the_chosen_name_role_and_tools():
     submitted = []
 
@@ -836,3 +866,31 @@ def test_relay_returns_the_refusal_reason_before_the_desktop_is_asked(api):
                 expected = 'This machine does not take a name, role or tools for a remote launch.'
             assert request(port, 'POST', '/view/spawn', value) == (400, {'error': 'invalid_launch', 'reason': expected})
             assert not any(isinstance(call, tuple) for call in calls)
+
+
+def test_peer_child_options_require_verified_lineage():
+    offered = {'id': 'deepseek', 'models': [{'id': 'fixture-model'}],
+               'capabilities': {'standalone': True}, 'harnesses': [{'id': 'dsh', 'available': True}]}
+    submitted = []
+
+    def launch(values):
+        submitted.append(values)
+        return {'ok': True, 'child_name': 'FixtureChild'}
+
+    store = MobileSpawn(lambda: {**CATALOG, 'providers': [offered]}, launch, lambda _: {})
+    epoch = 'a' * 32
+    value = dict(payload(store.catalog(epoch, configurable=True)), harness='dsh', effort=None,
+                 computer=False, browser=False)
+    options = dict(worktree=True, worktree_base='HEAD~1', dsh_approval_mode='auto-review',
+                   task='検証' * 10000)
+    lineage = dict(parent='FixtureParent@peer-b', parent_id=17)
+    for key, item in options.items():
+        with pytest.raises(relay.mobile_spawn.SpawnError):
+            store.launch(epoch, {**value, key: item})
+    for invalid in (dict(worktree=1), dict(worktree_base=[]), dict(dsh_approval_mode=True)):
+        with pytest.raises(relay.mobile_spawn.SpawnError):
+            store.launch(epoch, {**value, **invalid}, **lineage)
+    assert not submitted
+    store.launch(epoch, {**value, **options}, **lineage)
+    assert {key: submitted[0][key] for key in options} == options
+    assert submitted[0]['parent_registration_id'] == 17

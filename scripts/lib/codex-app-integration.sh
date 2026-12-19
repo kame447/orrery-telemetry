@@ -12,6 +12,7 @@ DRY_RUN=false
 NO_SERVICE=false
 NO_PLUGIN=false
 REFRESH_PLUGIN_ONLY=false
+PLUGIN_ONLY=false
 HISTORY_ONLY=false
 HISTORY_CONSENT=false
 APPROVED_HOOK_PLAN=""
@@ -53,6 +54,7 @@ Options:
   --no-service              Render but do not start launchd or background service
                             (the default outside macOS, where there is no launchd)
   --no-plugin               Build but do not register/install the Codex plugin
+  --plugin-only             Install or refresh just the verified local plugin
   --refresh-plugin-only     Refresh an existing enabled plugin without changing Bridge state
   --install-history-only    Register the CLI history plugin with consent, without a Bridge service
   --history-consent         Use explicit plugin consent for --install-history-only
@@ -86,6 +88,7 @@ while [[ $# -gt 0 ]]; do
     --no-service) NO_SERVICE=true; shift ;;
     --no-plugin) NO_PLUGIN=true; shift ;;
     --refresh-plugin-only) REFRESH_PLUGIN_ONLY=true; shift ;;
+    --plugin-only) PLUGIN_ONLY=true; shift ;;
     --install-history-only) HISTORY_ONLY=true; shift ;;
     --history-consent) HISTORY_CONSENT=true; shift ;;
     --shared-codex-home) SHARED_CODEX_HOME="$2"; shift 2 ;;
@@ -389,10 +392,15 @@ PY
 
 build_marketplace() {
   plan "build local marketplace snapshot at $MARKETPLACE_ROOT"
-  [[ "$DRY_RUN" == true ]] && return
+  [[ "$DRY_RUN" == true ]] && return 0
+  local status=0
   "$PYTHON_BIN" "$SCRIPT_DIR/build-codex-app-marketplace.py" \
     "$INSTALL_DIR" "$MARKETPLACE_ROOT" \
-    --marketplace-name "$MARKETPLACE_NAME" "$@" >/dev/null
+    --marketplace-name "$MARKETPLACE_NAME" "$@" >/dev/null || status=$?
+  if [[ "$status" -eq 3 ]]; then
+    return 3
+  fi
+  [[ "$status" -eq 0 ]] || die "could not build marketplace snapshot"
   chmod +x \
     "$MARKETPLACE_ROOT/plugins/agentstack-codex-app/scripts/run-hook.sh" \
     "$MARKETPLACE_ROOT/plugins/agentstack-codex-app/scripts/record-codex-session-index.py" \
@@ -400,19 +408,19 @@ build_marketplace() {
 }
 
 inspect_refresh_registry() {
+  local mode="${1:-refresh}"
   local plugin_id="agentstack-codex-app@$MARKETPLACE_NAME"
-  local registry_json registry_state
-  # A global list also waits for unrelated remote marketplaces.
-  # Refresh needs only the registry for the selected local marketplace.
-  if ! registry_json="$("$CODEX_BIN" plugin list --marketplace "$MARKETPLACE_NAME" --json)"; then
-    die "could not read the Codex plugin registry"
-  fi
-  if ! registry_state="$(AGENTSTACK_REFRESH_REGISTRY_JSON="$registry_json" \
-    "$PYTHON_BIN" - "$plugin_id" "$MARKETPLACE_ROOT" <<'PY'
-import json
+  local registry_state
+  if ! registry_state="$("$PYTHON_BIN" -B - "$plugin_id" "$MARKETPLACE_ROOT" "$mode" "$SCRIPT_DIR" "$CODEX_BIN" <<'PY'
 import os
 import pathlib
+import subprocess
 import sys
+import time
+
+plugin_id, expected_root_value, mode, scripts, binary = sys.argv[1:]
+sys.path.insert(0, scripts)
+from codex_plugin_ownership import OwnershipUnknown, plugin_list, registry_snapshot
 
 
 def fail(message: str) -> None:
@@ -420,19 +428,83 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
-plugin_id, expected_root_value = sys.argv[1:]
+def reject(message: str) -> None:
+    if mode == "plugin-only":
+        print(f"foreign\t{message}")
+        raise SystemExit(0)
+    fail(message)
+
+
+def same_path(value, expected: pathlib.Path | None) -> bool:
+    if not isinstance(value, str) or not value or expected is None:
+        return False
+    try:
+        return pathlib.Path(value).expanduser().resolve(strict=True) == expected.resolve(strict=True)
+    except OSError:
+        return False
+
+
+marketplace_name = plugin_id.partition("@")[2]
+home = os.environ["CODEX_HOME"]
+deadline = time.monotonic() + 5
+listing_cache = {}
 try:
-    payload = json.loads(os.environ["AGENTSTACK_REFRESH_REGISTRY_JSON"])
-except (OSError, ValueError, json.JSONDecodeError) as exc:
-    fail(f"invalid `codex plugin list --json` output: {exc}")
-installed = payload.get("installed")
-if not isinstance(installed, list):
-    fail("registry output has no installed list")
+    if mode == "plugin-only":
+        installed, marketplaces = registry_snapshot(binary, home, marketplace_name, deadline=deadline,
+                                                    cache=listing_cache)
+    else:
+        installed = plugin_list(binary, home, marketplace_name, deadline=deadline)
+except (OSError, ValueError, subprocess.SubprocessError, OwnershipUnknown) as exc:
+    fail(f"could not read the Codex plugin registry: {exc}")
+try:
+    expected_root = pathlib.Path(expected_root_value).expanduser().resolve(strict=True)
+except OSError:
+    expected_root = None
+
+
+def inspect_marketplace() -> None:
+    named = [item for item in marketplaces if item.get("name") == marketplace_name]
+    if len(named) > 1:
+        fail(f"registry contains duplicate entries for marketplace {marketplace_name}")
+    if not named:
+        return
+    entry = named[0]
+    source = entry.get("marketplaceSource")
+    if not isinstance(source, dict) or source.get("sourceType") != "local":
+        reject(f"marketplace {marketplace_name} is not local")
+    if not same_path(source.get("source"), expected_root):
+        reject(f"configured marketplace root differs for {marketplace_name}")
+    if entry.get("root") and not same_path(entry.get("root"), expected_root):
+        reject(f"configured marketplace root differs for {marketplace_name}")
+
+
 matches = [item for item in installed if isinstance(item, dict) and item.get("pluginId") == plugin_id]
 if len(matches) > 1:
     fail(f"registry contains duplicate entries for {plugin_id}")
 if not matches or matches[0].get("installed") is not True:
-    print("skip\tnot installed")
+    if mode != "plugin-only":
+        print("skip\tnot installed")
+        raise SystemExit(0)
+    if any(p["pluginId"] != plugin_id and p["pluginId"].startswith("agentstack-codex-app@") for p in installed):
+        reject("plugin with the same name is registered by another marketplace")
+    inspect_marketplace()
+    # Scoped results omit other registrations. Check for a name collision only
+    # before a first install, with one shared budget for other marketplaces.
+    for market in marketplaces:
+        if "all" in listing_cache:
+            break  # The legacy listing already covered every marketplace.
+        name = market.get("name")
+        if name == marketplace_name:
+            continue
+        if not isinstance(name, str) or not name:
+            fail("could not verify other marketplace registrations")
+        try:
+            other = plugin_list(binary, home, name, deadline=deadline, cache=listing_cache)
+        except (OSError, ValueError, subprocess.SubprocessError, OwnershipUnknown) as exc:
+            fail(f"could not check other marketplace registrations: {exc}")
+        if any(p["pluginId"].startswith("agentstack-codex-app@") for p in other):
+            reject("plugin with the same name is registered by another marketplace")
+    print("install\t")
     raise SystemExit(0)
 item = matches[0]
 if item.get("enabled") is not True:
@@ -579,8 +651,36 @@ print(installed)
 PY
 }
 
+codex_plugin_write() {
+  "$PYTHON_BIN" -B - "$SCRIPT_DIR" "$CODEX_BIN" "$@" <<'PY'
+import os
+import subprocess
+import sys
+sys.path.insert(0, sys.argv[1])
+from codex_plugin_ownership import OwnershipUnknown, run_cli
+try:
+    sys.stdout.buffer.write(run_cli([sys.argv[2], "plugin", *sys.argv[3:]], os.environ["CODEX_HOME"], timeout=20))
+except (OSError, subprocess.SubprocessError, OwnershipUnknown) as exc:
+    raise SystemExit(str(exc))
+PY
+}
+
+plugin_add_and_verify() {
+  local action="${1:-install}" install_json selected_path
+  if ! install_json="$(codex_plugin_write add \
+    "agentstack-codex-app@$MARKETPLACE_NAME" --json)"; then
+    warn "Codex CLI could not $action agentstack-codex-app@$MARKETPLACE_NAME"
+    return 1
+  fi
+  if ! selected_path="$(verify_refreshed_plugin "$install_json")"; then
+    warn "Codex CLI selected a payload that failed $action verification"
+    return 1
+  fi
+  PLUGIN_SELECTED_PATH="$selected_path"
+}
+
 refresh_plugin_only() {
-  local registry_state state reason install_json selected_path hook_cwd check_status=0
+  local registry_state state reason hook_cwd check_status=0
   [[ "$NO_PLUGIN" != true ]] || die "--refresh-plugin-only cannot be combined with --no-plugin"
   [[ "$INSTALL_DIR" == /* ]] || die "--install-dir must be an absolute path"
   [[ "$MARKETPLACE_NAME" =~ ^[a-z0-9-]+$ ]] || die "invalid marketplace name"
@@ -604,22 +704,20 @@ refresh_plugin_only() {
     return 0
   fi
 
-  build_marketplace
-  if ! install_json="$("$CODEX_BIN" plugin add \
-    "agentstack-codex-app@$MARKETPLACE_NAME" --json)"; then
-    die "Codex CLI could not refresh agentstack-codex-app@$MARKETPLACE_NAME"
+  local build_status=0
+  build_marketplace || build_status=$?
+  if [[ "$build_status" -eq 3 ]]; then
+    die "could not refresh agentstack-codex-app@$MARKETPLACE_NAME: marketplace path is a symlink"
   fi
-  if ! selected_path="$(verify_refreshed_plugin "$install_json")"; then
-    die "Codex CLI selected a payload that failed refresh verification"
-  fi
-  PLUGIN_SELECTED_PATH="$selected_path"
-  say "Plugin refresh complete: agentstack-codex-app@$MARKETPLACE_NAME -> $selected_path"
+  [[ "$build_status" -eq 0 ]] || die "could not build marketplace snapshot"
+  plugin_add_and_verify refresh || die "Plugin refresh failed"
+  say "Plugin refresh complete: agentstack-codex-app@$MARKETPLACE_NAME -> $PLUGIN_SELECTED_PATH"
   record_hook_trust
   hook_cwd="$PWD"
   [[ ! -d "$PROJECT_KEY" ]] || hook_cwd="$PROJECT_KEY"
   if "$PYTHON_BIN" -B "$SCRIPT_DIR/codex_plugin_trust.py" check \
       --codex-binary "$CODEX_BIN" --shared-codex-home "$SHARED_CODEX_HOME" \
-      --cwd "$hook_cwd" --plugin-id "agentstack-codex-app@$MARKETPLACE_NAME" --plugin-root "$selected_path"; then
+      --cwd "$hook_cwd" --plugin-id "agentstack-codex-app@$MARKETPLACE_NAME" --plugin-root "$PLUGIN_SELECTED_PATH"; then
     HOOK_TRUST=observed_current
   else
     check_status=$?
@@ -633,6 +731,60 @@ refresh_plugin_only() {
   say_hook_approval_guidance
   # A refresh can succeed while the next Codex child still needs attention.
   [[ "${ORRERY_UPDATE_REPORT_HOOK_STATUS:-0}" != 1 ]] || return "$check_status"
+}
+
+plugin_only() {
+  local registry_state state build_status=0
+  [[ "$NO_PLUGIN" != true ]] || die "--plugin-only cannot be combined with --no-plugin"
+  [[ "$INSTALL_DIR" == /* ]] || die "--install-dir must be an absolute path"
+  [[ "$MARKETPLACE_NAME" =~ ^[a-z0-9-]+$ ]] || die "invalid marketplace name"
+  [[ -x "$PYTHON_BIN" ]] || die "python executable is not runnable: $PYTHON_BIN"
+  [[ -x "$CODEX_BIN" ]] || die "codex executable is not runnable: $CODEX_BIN"
+
+  registry_state="$(inspect_refresh_registry plugin-only)"
+  state="${registry_state%%$'\t'*}"
+  case "$state" in
+    skip)
+      say "Codex plugin: disabled; left unchanged (agentstack-codex-app@$MARKETPLACE_NAME). Enable it in Codex and review /hooks."
+      return 0
+      ;;
+    foreign)
+      say "Codex plugin: skipped (agentstack-codex-app@$MARKETPLACE_NAME is registered by another installation)."
+      return 0
+      ;;
+    install|ready) ;;
+    *) die "unexpected plugin registry state: $state" ;;
+  esac
+  if [[ "$DRY_RUN" != true ]]; then
+    validate_refresh_payload
+  fi
+  if [[ "$state" == "install" ]]; then
+    if [[ "$DRY_RUN" == true ]]; then
+      say "DRY-RUN would install Codex plugin agentstack-codex-app@$MARKETPLACE_NAME."
+      return 0
+    fi
+    build_marketplace || build_status=$?
+    if [[ "$build_status" -eq 3 ]]; then
+      return 0
+    fi
+    [[ "$build_status" -eq 0 ]] || die "could not build marketplace snapshot"
+    install_plugin || die "Plugin installation failed"
+    say "Codex plugin: installed (agentstack-codex-app@$MARKETPLACE_NAME)."
+  else
+    if [[ "$DRY_RUN" == true ]]; then
+      say "DRY-RUN would refresh Codex plugin agentstack-codex-app@$MARKETPLACE_NAME."
+      return 0
+    fi
+    plan "rebuild installed marketplace $MARKETPLACE_ROOT"
+    plan "refresh agentstack-codex-app@$MARKETPLACE_NAME through Codex CLI"
+    build_marketplace || build_status=$?
+    if [[ "$build_status" -eq 3 ]]; then
+      return 0
+    fi
+    [[ "$build_status" -eq 0 ]] || die "could not build marketplace snapshot"
+    plugin_add_and_verify refresh || die "Plugin refresh failed"
+    say "Codex plugin: refreshed (agentstack-codex-app@$MARKETPLACE_NAME)."
+  fi
 }
 
 render_plist() {
@@ -663,7 +815,6 @@ PY
 
 install_plugin() {
   local marketplace_registered="${1:-false}"
-  local install_json
   if [[ "$NO_PLUGIN" == true ]]; then
     plan "skip Codex marketplace/plugin registration"
     return
@@ -671,10 +822,9 @@ install_plugin() {
   plan "register marketplace $MARKETPLACE_NAME and install agentstack-codex-app"
   [[ "$DRY_RUN" == true ]] && return
   if [[ "$marketplace_registered" != true ]]; then
-    "$CODEX_BIN" plugin marketplace add "$MARKETPLACE_ROOT" --json >/dev/null || return
+    codex_plugin_write marketplace add "$MARKETPLACE_ROOT" --json >/dev/null || return
   fi
-  install_json="$("$CODEX_BIN" plugin add "agentstack-codex-app@$MARKETPLACE_NAME" --json)" || return
-  PLUGIN_SELECTED_PATH="$(verify_refreshed_plugin "$install_json")"
+  plugin_add_and_verify install
 }
 
 inspect_history_registry() {
@@ -685,11 +835,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import tomllib
 
 script_dir, binary, marketplace, root_value, action = sys.argv[1:]
 sys.path.insert(0, script_dir)
-from codex_plugin_ownership import OwnershipUnknown, check_registry, registry_snapshot
+from codex_plugin_ownership import OwnershipUnknown, check_registry, cli_json
 from codex_plugin_trust import atomic_json, payload_digest
 
 prefix = "agentstack-codex-app@"
@@ -755,10 +906,17 @@ try:
         print("enabled")
         raise SystemExit(0)
 
-    snapshot = registry_snapshot(binary, home)
-    installed, _ = snapshot
-    if any(not isinstance(item.get("pluginId"), str) for item in installed):
+    # The history installer must detect same-name registrations in every market.
+    # Keep that ownership scope, but make both reads share the upstream deadline.
+    deadline = time.monotonic() + 5
+    installed = cli_json(binary, home, ["list", "--json"], deadline=deadline).get("installed")
+    markets = cli_json(binary, home, ["marketplace", "list", "--json"], deadline=deadline).get("marketplaces")
+    if (not isinstance(installed, list) or not isinstance(markets, list)
+            or any(not isinstance(item, dict) or not isinstance(item.get("pluginId"), str)
+                   for item in installed)
+            or any(not isinstance(item, dict) for item in markets)):
         raise OwnershipUnknown("invalid Codex plugin registry")
+    snapshot = (installed, markets)
     entries = [item for item in installed if item["pluginId"].startswith(prefix)]
     if entries:
         if any(type(item.get("enabled")) is not bool for item in entries):
@@ -842,7 +1000,7 @@ install_history_only() {
   case "$state" in
     absent)
       [[ "$consent_to_create" == true ]] || die "A new history installation requires consent"
-      build_marketplace --new-only
+      build_marketplace --new-only || die "New history marketplace could not be built"
       inspect_history_registry record
       state=$'pending\tfalse'
       ;;
@@ -1049,6 +1207,12 @@ PY
 
 main() {
   resolve_codex_bin
+  if [[ "$PLUGIN_ONLY" == true ]]; then
+    [[ "$REFRESH_PLUGIN_ONLY" != true && "$HISTORY_ONLY" != true && "$HISTORY_CONSENT" != true
+        && -z "$APPROVED_HOOK_PLAN" ]] || die "--plugin-only cannot be combined with another plugin or hook approval action"
+    plugin_only
+    return
+  fi
   if [[ "$HISTORY_ONLY" == true ]]; then
     install_history_only
     return
@@ -1067,9 +1231,15 @@ main() {
   validate
   copy_payload
   write_env
-  build_marketplace
+  local build_status=0
+  build_marketplace || build_status=$?
+  if [[ "$build_status" -eq 3 ]]; then
+    [[ "$NO_PLUGIN" == true ]] || die "could not register agentstack-codex-app@$MARKETPLACE_NAME: marketplace path is a symlink"
+  elif [[ "$build_status" -ne 0 ]]; then
+    die "could not build marketplace snapshot"
+  fi
   render_plist
-  install_plugin
+  install_plugin || die "Plugin installation failed"
   install_service
   if [[ "$NO_PLUGIN" != true ]]; then
     record_hook_trust
@@ -1153,8 +1323,8 @@ MANIFEST="$INSTALL_DIR/install-state.json"
   exit 1
 }
 
-# The removal path imports tomllib in codex_plugin_trust. macOS system Python
-# may be 3.9 and lack tomllib, so use the interpreter pinned by the installer.
+# Keep the installed interpreter for payload or runtime deletion. Registration
+# cleanup keeps both and can use the JSON-only path with a system Python.
 PYTHON_BIN="${AGENTSTACK_PYTHON:-}"
 if [[ -f "$INSTALL_DIR/env.sh" ]]; then
   # shellcheck disable=SC1090
@@ -1163,6 +1333,13 @@ if [[ -f "$INSTALL_DIR/env.sh" ]]; then
 fi
 if [[ -z "$PYTHON_BIN" ]]; then
   PYTHON_BIN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("python_binary", ""))' "$MANIFEST" 2>/dev/null || true)"
+fi
+if [[ "$KEEP_PAYLOAD" == true && "$PURGE_DATA" == false &&
+      ( -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ) ]]; then
+  SYSTEM_PYTHON="$(type -P python3 2>/dev/null || true)"
+  if [[ "$SYSTEM_PYTHON" == /* ]]; then
+    PYTHON_BIN="$SYSTEM_PYTHON"
+  fi
 fi
 if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
   echo "A usable pinned Python is required to remove the Codex App integration." >&2
@@ -1200,10 +1377,10 @@ def run(argv: list[str]) -> None:
     if dry_run:
         print("DRY-RUN would run: " + " ".join(argv))
     else:
-        subprocess.run(argv, check=True, env=command_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_cli(argv, codex_home, timeout=20)
 
 sys.path.insert(0, sys.argv[5])
-from codex_plugin_ownership import (registry_snapshot, check_registry, preflight_supervisor,
+from codex_plugin_ownership import (run_cli, registry_snapshot, check_registry, preflight_supervisor,
                                     stop_supervisor, check_launchd, OwnershipUnknown)
 from codex_plugin_trust import atomic_json
 plugin = data.get("plugin", {})
@@ -1214,12 +1391,12 @@ if inspect_registration and plugin_id != "agentstack-codex-app@" + marketplace_n
     raise OwnershipUnknown("plugin ownership mismatch")
 codex_binary = str(data.get("codex_binary") or "codex")
 codex_home = str(data.get("shared_codex_home") or os.environ.get("CODEX_HOME") or home / ".codex")
-command_env = dict(os.environ, CODEX_HOME=codex_home)
+
 marketplace_root = data.get("ownership", {}).get("marketplace_root") or plugin.get("marketplace_root")
 marketplace_in_use = False
 plugin_removed = False
 if inspect_registration:
-    presence = check_registry(registry_snapshot(codex_binary, codex_home), plugin_id,
+    presence = check_registry(registry_snapshot(codex_binary, codex_home, marketplace_name), plugin_id,
                               marketplace_name, marketplace_root)
 
 # Read-only service checks precede every mutation; unknown ownership preserves all files.
@@ -1244,7 +1421,7 @@ if inspect_registration:
     if presence[0]:
         run([codex_binary, "plugin", "remove", plugin_id, "--json"])
     if not dry_run:
-        snapshot = registry_snapshot(codex_binary, codex_home)
+        snapshot = registry_snapshot(codex_binary, codex_home, marketplace_name)
         present, market_present, marketplace_in_use = check_registry(snapshot, plugin_id,
                                                                      marketplace_name, marketplace_root)
         if present:
@@ -1252,7 +1429,7 @@ if inspect_registration:
         plugin_removed = True
         if market_present and not marketplace_in_use:
             run([codex_binary, "plugin", "marketplace", "remove", marketplace_name])
-            final_presence = check_registry(registry_snapshot(codex_binary, codex_home), plugin_id,
+            final_presence = check_registry(registry_snapshot(codex_binary, codex_home, marketplace_name), plugin_id,
                                             marketplace_name, marketplace_root)
             if final_presence[0] or final_presence[1]:
                 raise OwnershipUnknown("marketplace removal was not observed")

@@ -1402,8 +1402,36 @@ def claude_native_screen_flags(platform=None) -> list[str]:
     return ["--settings", deny, "--disallowed-tools", f"mcp__{BUILTIN_SCREEN}"]
 
 
-def claude_sandbox_flags(flags: list[str], *, sandbox: bool) -> list[str]:
+def claude_child_web_settings(cwd, *, config_dir=None) -> dict:
+    """Keep even domain-specific ask/deny rules out of blanket tool grants."""
+    home = Path(config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    directory = Path(cwd).resolve()
+    roots = [home]
+    for parent in (directory, *directory.parents):
+        roots.append(parent / ".claude")
+        if (parent / ".git").exists() or parent == Path.home():
+            break
+    grants = ["WebSearch", "WebFetch"]
+    for root in dict.fromkeys(roots):
+        for filename in ("settings.json", "settings.local.json"):
+            try:
+                permissions = _load_claude_settings(str(root / filename)).get("permissions", {})
+            except ToolsError:
+                return {}
+            if not isinstance(permissions, dict):
+                return {}
+            for key in ("deny", "ask"):
+                rules = permissions.get(key, [])
+                if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+                    return {}
+                blocked = {rule.partition("(")[0].strip() for rule in rules}
+                grants = [tool for tool in grants if tool not in blocked and "*" not in blocked]
+    return {"permissions": {"allow": grants}} if grants else {}
+
+
+def claude_sandbox_flags(flags: list[str], *, sandbox: bool, cwd: str) -> list[str]:
     settings = {"sandbox": {"enabled": sandbox}}
+    settings.update(claude_child_web_settings(cwd))
     if "--settings" not in flags:
         return [*flags, "--settings", json.dumps(settings, separators=(",", ":"))]
     index = flags.index("--settings") + 1
@@ -2085,9 +2113,12 @@ def change_permission(tools: dict, permission: dict, definitions: dict | None, *
         changed["browser_mode"] = permission["browser_mode"]
         if "personal_browser" in permission:
             changed["personal_browser"] = permission["personal_browser"]
-        if permission["browser_mode"] != "ego":
+        if permission["browser_mode"] != "ego" or {"browser_profile", "browser_auth"} & permission.keys():
             changed.pop("browser_profile", None)
             changed.pop("browser_auth", None)
+            for key in ("browser_profile", "browser_auth"):
+                if key in permission:
+                    changed[key] = permission[key]
         removed.update(name for name in mcp if _codex_chrome_server(name, definition(name)))
     elif permission.get("browser_use") is True:
         changed.pop("browser_off", None)
@@ -2433,9 +2464,19 @@ def prompt_text(spec: dict, provider: str, standalone: bool = False) -> str:
         head += (" Every tool of " + ", ".join(spec["tools"]["approve_all"])
                  + " is approved, including tools that run arbitrary code on that "
                  "host: use only what the task needs.")
-    if provider == "codex" and ("browser" in spec["tools"] or mode == "personal"):
+    codex_browser = provider == "codex" and ("browser" in spec["tools"] or mode == "personal")
+    if codex_browser:
         head += (" Browser approves all known chrome-devtools tools, including "
                  "arbitrary JavaScript, saving host files and uploading local files.")
+    if (codex_browser or mode == "temporary" or spec["tools"].get("personal_browser")
+            or (mode == "personal" and provider != "claude")
+            or "chrome-devtools" in spec["tools"].get("mcp", ())):
+        head += (" For chrome-devtools take_screenshot, omit filePath to get the image "
+                 "inline or a temporary path for large images. "
+                 "To save a file, use a unique absolute filename under the MCP server's "
+                 "temporary directory (run `node -p \"require('os').tmpdir()\"` in the server's "
+                 "environment). Only that directory and client-provided workspace roots "
+                 "are allowed. Do not assume /tmp or the worktree is allowed.")
     return (head + " If a tool you need is missing, report it to " + report_to
             + " instead of working around it. This is an instruction, not a "
             "technical lock.")
@@ -2676,7 +2717,7 @@ def main(argv: list[str]) -> int:
                                  legacy_ego_spawn=args.ego_legacy_spawn)
             flags = result["flags"]
             if args.child_sandbox is not None:
-                flags = claude_sandbox_flags(flags, sandbox=args.child_sandbox == "on")
+                flags = claude_sandbox_flags(flags, sandbox=args.child_sandbox == "on", cwd=args.cwd)
             sys.stdout.write(shlex.join(flags) + "\n")
             return 0
         if args.command in ("ego-prepare", "ego-shell-prefix"):
