@@ -1386,6 +1386,14 @@ function restoreSavedView(){
   const rows=window.OrreryMobileIdentity?.roster();if(!rows)return;
   const found=rows.filter(a=>a.name===notification[1]&&!a.retired);
   if(found.length!==1){const status=q('#graph-reader-status');status.hidden=false;status.textContent='That agent is no longer available.';return;}
+  if(found[0].node_kind==='external_mcp'){
+   // A notification names a pane, not an authorized Mail identity. Require
+   // an explicit selection in Graph instead of opening either by name.
+   restoreView=null;forgetView();
+   window.history.replaceState(window.history.state,'',window.location.pathname+window.location.search);
+   const status=q('#graph-reader-status');status.hidden=false;status.textContent='Select the node in Graph to view Mail history.';
+   return;
+  }
   const identity=ref(found[0]);if(fresh()&&!identity)return;
   open(found[0].name,identity);return;
  }
@@ -1396,6 +1404,13 @@ function restoreSavedView(){
   // A display name can be reassigned. Never resume another Mail identity.
   if(!identity)return;
   if(identity.mail_instance_id!==saved.mail_instance_id||identity.mail_agent_id!==saved.mail_agent_id){restoreView=null;forgetView();return;}
+ }else{
+  // Legacy sessions stored only a name. Wait for the roster before restoring:
+  // the same entry may now be a read-only Mail node, not a terminal.
+  const rows=window.OrreryMobileIdentity?.roster();if(!rows)return;
+  if(rows.some(a=>a.name===restoreView.agent&&a.node_kind==='external_mcp')){
+   restoreView=null;forgetView();return;
+  }
  }
  const view=restoreView;restoreView=null;open(view.agent,identity,view.tab);
 }
