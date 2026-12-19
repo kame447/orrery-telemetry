@@ -157,22 +157,12 @@
     populatePicker();
     if (focused) [...roster.querySelectorAll('input')].find(input=>input.dataset.agent===focused)?.focus({preventScroll:true});
   }
-  // Workspace cards require a terminal. An ordinary same-name row may still be selected explicitly.
-  function mailOnlyNames(rows = graphView().agents()) {
-    const names = new Set(rows.filter(row => row.node_kind === 'external_mcp').map(row => row.name));
-    if (names.size) for (const row of rows) if (row.node_kind !== 'external_mcp') names.delete(row.name);
-    return names;
-  }
   function populatePicker() {
     const term = search.value.trim().toLocaleLowerCase();
     // A resumed agent may already be back in the graph. Keep one row per
     // name, with the current observation taking precedence over history.
-    const liveRows = graphView().agents();
-    const mailOnly = mailOnlyNames(liveRows);
-    const agents = new Map(historyRows
-      .filter(agent => agent.node_kind !== 'external_mcp' && !mailOnly.has(agent.name))
-      .map(agent => [agent.name, agent]));
-    for (const agent of liveRows) if (agent.node_kind !== 'external_mcp') agents.set(agent.name, agent);
+    const agents = new Map(historyRows.map(agent => [agent.name, agent]));
+    for (const agent of graphView().agents()) agents.set(agent.name, agent);
     const cutoff = Date.now() / 1000 - days * 86400;
     const current = [], previous = [];
     for (const agent of agents.values()) {
@@ -242,7 +232,7 @@
   }
   function paintGraphChecks() {
     for (const item of graphSvg.querySelectorAll('.node[data-name]')) {
-      const selected = picking && !item.__orreryMailNode && draft.has(item.dataset.name);
+      const selected = picking && draft.has(item.dataset.name);
       item.classList.toggle('workspace-picked', selected);
       if (picking) item.setAttribute('aria-pressed', String(selected));
       else item.removeAttribute('aria-pressed');
@@ -257,15 +247,7 @@
       } else if (!selected && old) old.remove();
     }
   }
-  function toggleAgent(name, mailNode) {
-    if (mailNode || (!draft.has(name) && mailOnlyNames().has(name))) {
-      const status = $('#graph-reader-status');
-      status.hidden = false;
-      status.textContent = mailNode?.choices
-        ? 'Choose the terminal from Open agents when multiple nodes share a name.'
-        : 'Leave workspace selection and open this node in Graph to view Mail history.';
-      return;
-    }
+  function toggleAgent(name) {
     if (draft.has(name)) {draft.delete(name); selectedRefs.delete(name);}
     else draft.add(name);
     paintGraphChecks();
@@ -295,12 +277,7 @@
     paintGraphChecks();
   }
   function openSelection() {
-    const mailOnly = mailOnlyNames();
-    for (const name of draft) if (!cards.has(name) && mailOnly.has(name)) {
-      draft.delete(name);
-      selectedRefs.delete(name);
-    }
-    if (!draft.size) { setCount(); paintGraphChecks(); return; }
+    if (!draft.size) return;
     if (opened.some(name => !draft.has(name) && !canRemove(name))) {
       (picking ? graphCommit : apply).title = 'Check the pending input before closing its pane';
       return;
@@ -363,7 +340,6 @@
       close: () => closePane(frame),
       openPeer: (agent, identity) => {
         if (!opened.includes(agent)) {
-          if (mailOnlyNames().has(agent)) return;
           identities.set(agent, identity);
           opened.push(agent);
           render();
