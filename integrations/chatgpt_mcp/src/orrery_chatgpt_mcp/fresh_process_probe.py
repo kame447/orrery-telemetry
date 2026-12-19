@@ -56,7 +56,7 @@ def _schema(properties: dict, required: tuple[str, ...] = ()) -> dict:
 _KEY = {"type": "string", "pattern": r"^[A-Za-z0-9_.:-]{1,128}$"}
 _PREVIEW = {
     "idempotency_key": _KEY,
-    "mail_instance_id": {"type": "string", "pattern": r"^[0-9a-f]{32}$"},
+    "mail_instance_id": {"type": "string", "pattern": r"^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$"},
     "target_agent_id": {"type": "integer", "minimum": 1},
     "expected_target_name": {"type": "string"},
     "subject": {"type": "string", "maxLength": 200},

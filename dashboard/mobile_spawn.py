@@ -21,6 +21,7 @@ except ModuleNotFoundError:
 
 RECEIPT = re.compile(r'[a-f0-9]{32}\Z')
 MAX_TASK_CHARS = 4000
+PEER_CHILD_FIELDS = {'worktree', 'worktree_base', 'dsh_approval_mode'}
 CATALOG_TTL = 300
 RECEIPT_TTL = 1800
 CATALOG_LIMIT = 24
@@ -143,7 +144,8 @@ def _effort_policy(provider, model, harness):
     # through to the model, then to the connection's declared list.
     levels = harness.get('efforts') if 'efforts' in harness else None
     if levels is not None:
-        fallback = harness.get('default_effort')
+        # Local routes keep the runtime default when no effort was chosen.
+        fallback = None if model.get('url_index') is not None else harness.get('default_effort')
     elif 'efforts' in model and model['efforts'] is not None:
         levels = model['efforts']
         fallback = model.get('effort_default', fallback)
@@ -476,6 +478,7 @@ def _failure_reason(response):
 class Receipt:
     epoch: str | None
     expiry: float
+    parent: tuple[str, int] | None = None
     state: str = 'submitting'
     name: str | None = None
     status_until: float | None = None
@@ -718,8 +721,19 @@ class MobileSpawn:
         except (OSError, ValueError):
             pass
 
-    def launch(self, epoch, value):
-        if (set(value) - {'browser', 'browser_mode', 'browser_auth', 'remember_directory', 'name'} != {'catalog','receipt','model','harness','directory','task','computer','effort','role'}
+    def launch(self, epoch, value, *, parent=None, parent_id=None):
+        identity = None
+        if parent is not None:
+            if type(parent_id) is not int or parent_id <= 0:
+                raise SpawnError('invalid_launch', 400)
+            identity = (parent, parent_id)
+        child_fields = PEER_CHILD_FIELDS.intersection(value) if identity else set()
+        if ('worktree' in child_fields and type(value['worktree']) is not bool
+                or 'worktree_base' in child_fields and not isinstance(value['worktree_base'], str)
+                or 'dsh_approval_mode' in child_fields and (
+                    value.get('harness') != 'dsh' or not isinstance(value['dsh_approval_mode'], str))):
+            raise SpawnError('invalid_launch', 400)
+        if (set(value) - child_fields - {'browser', 'browser_mode', 'browser_auth', 'remember_directory', 'name'} != {'catalog','receipt','model','harness','directory','task','computer','effort','role'}
                 or 'browser' in value and 'browser_mode' in value):
             raise SpawnError('invalid_launch', 400)
         browser = value.get('browser', False)
@@ -738,7 +752,7 @@ class MobileSpawn:
                 or not isinstance(catalog_id, str) or not RECEIPT.fullmatch(catalog_id)):
             raise SpawnError('invalid_launch', 400)
         task = value['task']
-        if (not isinstance(task, str) or not task.strip() or len(task) > MAX_TASK_CHARS
+        if (not isinstance(task, str) or not task.strip() or (identity is None and len(task) > MAX_TASK_CHARS)
                 or any(ord(char) < 32 and char not in '\n\t\r' or ord(char) == 127 for char in task)):
             raise SpawnError('invalid_task', 400)
         model_index, dir_index = value['model'], value['directory']
@@ -753,7 +767,7 @@ class MobileSpawn:
             self._check_generation(epoch)
             self._prune()
             if previous := self._receipts.get(receipt_id):
-                if previous.epoch != epoch:
+                if previous.epoch != epoch or previous.parent != identity:
                     raise SpawnError('launch_unavailable', 409)
                 return previous.public()
             catalog = self._active_catalog(epoch, catalog_id)
@@ -778,7 +792,7 @@ class MobileSpawn:
                 raise SpawnError('invalid_launch', 400, refusal)
             if len(self._receipts) >= RECEIPT_LIMIT:
                 raise SpawnError('launch_unavailable', 503)
-            receipt = Receipt(epoch, self._clock() + RECEIPT_TTL)
+            receipt = Receipt(epoch, self._clock() + RECEIPT_TTL, parent=identity)
             self._receipts[receipt_id] = receipt
 
         remember = remember and self._directories is not None
@@ -806,10 +820,16 @@ class MobileSpawn:
             if canonical is None or canonical != catalog.canonical_path(dir_index):
                 raise SpawnError('folder_unavailable', 404)
             directory = {**directory, 'path': canonical}
-            result = self._launch(_options(model, route, directory, task.strip(), role.strip(),
-                                           effort or route['default_effort'],
-                                           computer, browser, configurable, browser_mode=mode,
-                                           browser_auth=auth, name=name))
+            options = _options(model, route, directory, task.strip(), role.strip(),
+                               effort or route['default_effort'], computer, browser, configurable,
+                               browser_mode=mode, browser_auth=auth, name=name)
+            if parent is not None:
+                # The dashboard validates the selected revision and native approval mode.
+                options.update({key: value[key] for key in child_fields})
+                options.pop('standalone')
+                options['parent'] = parent
+                options['parent_registration_id'] = parent_id
+            result = self._launch(options)
             if result.get('ok') is False:
                 state, name = 'failed', None
                 failure = result
