@@ -166,6 +166,9 @@ def mail(tmp_path_factory):
     with socket.socket() as probe:
         probe.bind(('127.0.0.1',0));port=probe.getsockname()[1]
     env=clean_env();env.update(HOME=str(home),PYTHONPATH=str(ROOT/'packages/agentstack_mail/src'),
+        # Malformed patterns deliberately raise inside Mail. Keep the traceback,
+        # but avoid synchronous Rich source rendering before the guard's HTTP deadline.
+        FASTMCP_ENABLE_RICH_TRACEBACKS='false',
         AGENTSTACK_LABEL_PREFIX='org.agentstack.test.reservation-http',
         AGENTSTACK_MAIL_ENV_FILE=str(root/'missing.env'),AGENTSTACK_MAIL_DATABASE_URL=f'sqlite+aiosqlite:///{root / "mail.sqlite3"}',
         AGENTSTACK_MAIL_STORAGE_ROOT=str(root/'archive'),AGENTSTACK_MAIL_NOTIFICATIONS_SIGNALS_DIR=str(root/'signals'),
@@ -456,6 +459,8 @@ def test_real_mail_pattern_decision_reaches_guard(reserved,pattern,target,expect
             (pid,aid,pattern,'fixture','2026-01-01','2999-01-01'))
     result = _pattern_guard(reserved, target, expected)
     if expected and pattern[0] not in '!#':assert 'EditorBeta' in result.stderr
+    if expected and pattern.startswith('!'):
+        assert 'Reservation service rejected the check:' in result.stderr
 
 
 @pytest.mark.parametrize('kind',['claude','codex'])
