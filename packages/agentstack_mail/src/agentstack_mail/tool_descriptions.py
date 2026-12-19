@@ -83,7 +83,7 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
             "recorded after retired_at is the signature."
         ),
         "whois": (
-            "Look up an exact agent name (program, model, task, last_active). "
+            "Agent by exact name: program, model, task, last_active. "
             "'Not found' means the name is free."
         ),
     }
