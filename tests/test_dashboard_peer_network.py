@@ -130,7 +130,7 @@ global.window = {OrreryNetworkCore: require('./dashboard/network_core.js')};
 require('./dashboard/mobile/network_view.js');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const two = {configured: true, machines: [{}, {}]};
-async function run(first, {opens = 1, close = false, retryFails = false} = {}) {
+async function run(first, {opens = 1, close = false, reopen = false, retryFails = false} = {}) {
   const panel = {hidden: true};
   global.document = {getElementById: id => id === 'settings' ? panel : null};
   const view = Object.create(window.OrreryMobileNetwork.prototype);
@@ -145,7 +145,11 @@ async function run(first, {opens = 1, close = false, retryFails = false} = {}) {
   panel.hidden = !opens;
   for (let i = 0; i < opens; i++) view.pollPeerSnapshot(true);
   view.pollPeerSnapshot();  // ordinary graph update while the first request is pending
-  if (close) panel.hidden = true;
+  if (close || reopen) panel.hidden = true;
+  if (reopen) {
+    panel.hidden = false;
+    view.pollPeerSnapshot(true);
+  }
   const pendingCalls = calls.length;
   calls[0](first);
   await flush();
@@ -153,6 +157,7 @@ async function run(first, {opens = 1, close = false, retryFails = false} = {}) {
     calls[1](retryFails ? 503 : two);
     await flush();
   }
+  if (reopen && view.peerRetryRequested) throw new Error('reopen left a queued refresh');
   return [pendingCalls, calls.length, view.isMultiMachine(), view.peerPending];
 }
 (async () => {
@@ -160,6 +165,7 @@ async function run(first, {opens = 1, close = false, retryFails = false} = {}) {
     transient: await run(503),
     rejected: await run('reject'),
     repeated: await run(503, {opens: 3}),
+    reopened: await run(503, {reopen: true}),
     outage: await run(503, {opens: 3, retryFails: true}),
     closed: await run(503, {close: true}),
     background: await run(503, {opens: 0}),
@@ -169,7 +175,7 @@ async function run(first, {opens = 1, close = false, retryFails = false} = {}) {
   }));
 })();
 """)
-    for case in ("transient", "rejected", "repeated"):
+    for case in ("transient", "rejected", "repeated", "reopened"):
         assert got[case] == [1, 2, True, False], case
     assert got["outage"] == [1, 2, False, False]
     assert got["success"] == [1, 1, True, False]
