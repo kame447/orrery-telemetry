@@ -1586,6 +1586,32 @@ def _extract_ui_script(rendered: str) -> str:
     return "\n".join(parts)
 
 
+def test_live_effort_slider_distinguishes_missing_from_default():
+    rendered = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
+    harness = _UI_HARNESS.split("const out={};", 1)[0]
+    script = _extract_ui_script(rendered) + "\n" + harness + r"""
+function effortLabels(live, value){
+  const host=makeEl('effort-fixture');
+  EffortSlider.mount(host,{levels:['low','high','persistent'],value,live});
+  return [host.querySelector('.effort-value').textContent,
+          host.querySelector('.effort-range').attrs['aria-valuetext']];
+}
+process.stdout.write(JSON.stringify([
+  effortLabels(true, null), effortLabels(true, undefined),
+  effortLabels(true, ''), effortLabels(true, ' \t '),
+  effortLabels(true, 'default'), effortLabels(true, 'legacy'), effortLabels(true, 'persistent'),
+  effortLabels(false, null), effortLabels(false, undefined), effortLabels(false, ''), effortLabels(false, ' \t ')
+]));
+"""
+    result = _REAL_RUN(["node", "-e", script], text=True, capture_output=True,
+                       timeout=10, check=True)
+    expected = [
+        "Not observed", "Not observed", "Not observed", "Not observed",
+        "Default", "Default", "Persistent", "Default", "Default", "Default", "Default",
+    ]
+    assert json.loads(result.stdout) == [[label, label] for label in expected]
+
+
 def test_provider_switching_does_not_leak_capability_state(monkeypatch):
     monkeypatch.delenv("AGENTSTACK_GEMINI_MODELS", raising=False)
     monkeypatch.setattr(gemini_runtime, "sys", types.SimpleNamespace(platform="darwin"))
