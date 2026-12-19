@@ -2901,10 +2901,10 @@ async def run_archive_gc_maintenance(
         total_delta = total - previous_size[0] if previous_size is not None else None
         git_delta = git_bytes - previous_size[1] if previous_size is not None else None
         previous_size = total, git_bytes
-        event = "archive.capacity"
-        if warn_bytes is not None and 0 < warn_bytes < total:
-            event = "archive.capacity_threshold_exceeded"
-        _logger.warning(
+        exceeded = warn_bytes is not None and 0 < warn_bytes < total
+        event = "archive.capacity_threshold_exceeded" if exceeded else "archive.capacity"
+        _logger.log(
+            logging.WARNING if exceeded else logging.INFO,
             "%s allocated_bytes=%d git_allocated_bytes=%d delta_bytes=%s git_delta_bytes=%s warn_bytes=%s",
             event, total, git_bytes, total_delta, git_delta, warn_bytes,
         )
