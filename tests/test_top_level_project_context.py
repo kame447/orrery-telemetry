@@ -341,6 +341,39 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_context(self.read("provider"), self.repo, key=str(namespace_alias))
 
+    def test_transient_git_probe_failure_recovers_without_losing_workspace(self) -> None:
+        # The child login shell may briefly fail to read Git even after the
+        # outer launcher resolved the same repository successfully.
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        bindir = self.root / "transient-git-bin"
+        bindir.mkdir()
+        fake_git = bindir / "git"
+        fake_git.write_text(
+            '#!/bin/sh\n'
+            'n=0; [ ! -f "$TEST_GIT_CALLS" ] || read n < "$TEST_GIT_CALLS"\n'
+            'n=$((n + 1)); printf "%s\\n" "$n" > "$TEST_GIT_CALLS"\n'
+            '[ "$n" -gt "$TEST_GIT_FAILED" ] || exit 128\n'
+            'exec ' + shlex.quote(real_git) + ' "$@"\n'
+        )
+        fake_git.chmod(0o755)
+        for target, nfailed in ((self.repo, 1), (self.linked, 2), (self.repo, 4)):
+            with self.subTest(target=target, failures=nfailed):
+                calls = self.root / "transient-git-calls"
+                calls.unlink(missing_ok=True)
+                env = {**self.env, "PATH": str(bindir) + ":" + self.env["PATH"],
+                       "TEST_GIT_CALLS": str(calls), "TEST_GIT_FAILED": str(nfailed)}
+                result = subprocess.run(
+                    ["/bin/bash", str(ROOT / "hooks/project-context.sh"),
+                     "resolve-invocation-context", str(target), "shared"],
+                    env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                context = json.loads(result.stdout)
+                self.assertEqual(context["repository_key"], str(self.repo))
+                self.assertEqual(context["worktree_root"], str(target))
+                self.assertEqual(context["protected_roots"], [str(target)])
+                self.assertEqual(int(calls.read_text()), 6 if nfailed == 4 else 4)
+
     def test_broken_git_is_not_rescued_by_an_explicit_key(self) -> None:
         (self.plain / ".git").write_text("gitdir: /missing/orrery-metadata\n")
         for provider in PROVIDERS:

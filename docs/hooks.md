@@ -222,6 +222,8 @@ source 専用 helper で、`RESOLVED_AGENT` と解決 source を caller へ返�
 
 `--resources` による対象宣言を既定で必須にし、競合を確認してから child を起動します。Claude / Codex、model、pre-registered identity、child-owned token file、per-child MCP proxy、任意 worktree に対応します。tmux REPL が ready または早期終了と判定されるまで待ち、正本 task を注入します。引数 / server / worktree failure は exit 1、resource 未宣言は2、reservation conflict は21です。通常は直接叩かず、[/delegate](https://github.com/gyroid-eth/orrery/blob/master/docs/launchers.md#delegate) または dashboard から利用します。
 
+起動時、Git 管理下と判断できる作業フォルダの情報を取得できなかった場合、0.2 秒待ってから作業ツリーのルートと共通 Git ディレクトリを再照会します。再び失敗した場合は 0.5 秒後にもう一度試し、それでも取得できなければ起動を止めます。子の登録や指示の送信は繰り返しません。子の起動ログには照会ごとの終了コードとエラーの分類だけを残し、Git が出力したパスやエラー本文は記録しません。
+
 `AGENTSTACK_CHILD_DEFAULT_TOOLS` は、CLI で `--base` / `--tools` / `--codex-mcp` を、標準の `/api/spawn` で `base` / `tools` を省略した Claude・Codex・dsh・Hermes の新規起動に適用します。最終の作業フォルダと provider で確認して使えない既定項目だけを外し、spawn 出力と最初の指示に残します。明示選択と resume は既存の fail-closed 経路です。[既定の道具](https://github.com/gyroid-eth/orrery/blob/master/docs/delegation.md#installer-の既定の道具)。
 
 子の My Browser と一時ブラウザー用に自動生成する Chrome DevTools MCP は `1.10.1` に固定し、リリース時に `tools/list` と分類表を確認して固定版を更新します。

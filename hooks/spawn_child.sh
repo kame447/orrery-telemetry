@@ -1470,6 +1470,15 @@ require_codex_hook_approval() {
 }
 
 discard_child_shell_log() {
+    local line field='(ok|[0-9]{1,3}:(permission|ownership|executable|resources|repository|config|missing|other))'
+    local pattern="^probe=([012]) root=$field common=$field$"
+    if [[ -f "${CHILD_SHELL_LOG:-}" && ! -L "$CHILD_SHELL_LOG" ]]; then
+        while IFS= read -r line; do
+            if [[ "$line" =~ $pattern ]]; then
+                spawn_note "workspace Git check (${CHILD_NAME:-unknown}): $line"
+            fi
+        done < <(head -c 512 "$CHILD_SHELL_LOG" 2>/dev/null)
+    fi
     [[ -z "${CHILD_SHELL_LOG:-}" ]] || rm -f "$CHILD_SHELL_LOG" 2>/dev/null || true
 }
 
@@ -1485,7 +1494,7 @@ report_child_early_exit() {
             elif [[ "$line" =~ ^stage=(cd|workspace)\ exit=([0-9]{1,3})$ ]]; then
                 stage="${BASH_REMATCH[1]}" status="${BASH_REMATCH[2]}"
             fi
-        done < <(head -c 128 "$CHILD_SHELL_LOG" 2>/dev/null)
+        done < <(head -c 512 "$CHILD_SHELL_LOG" 2>/dev/null)
     fi
     discard_child_shell_log
     if [[ "$stage" == cd ]]; then

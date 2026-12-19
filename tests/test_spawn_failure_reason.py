@@ -310,7 +310,8 @@ def test_prelude_records_the_workspace_helpers_git_failure(tmp_path):
     done, note = _run_prelude("/bin/bash", tmp_path, None)
     assert done.returncode == 1
     assert "cannot resolve repository metadata for invocation target" in done.stderr
-    assert note.read_text() == "stage=entered\nkind=git_metadata\nstage=workspace exit=1\n"
+    assert note.read_text().startswith("stage=entered\nprobe=0 ")
+    assert note.read_text().endswith("kind=git_metadata\nstage=workspace exit=1\n")
 
 
 @pytest.mark.parametrize("shell", SHELLS)
@@ -378,7 +379,8 @@ def test_antigravity_runner_sends_the_workspace_failure_to_the_starter(tmp_path,
     started = subprocess.run(["/bin/bash", str(runner)], capture_output=True, text=True, timeout=30)
     assert started.returncode == 1
     assert "cannot resolve repository metadata for invocation target" in started.stderr
-    assert note.read_text() == "kind=git_metadata\nstage=workspace exit=1\n"
+    assert note.read_text().count("probe=") == 3
+    assert note.read_text().endswith("kind=git_metadata\nstage=workspace exit=1\n")
     start = template.index('if [[ "$INTERACTIVE" == 1 ]]; then\n  identity=')
     readiness = template[start:template.index('\nmkdir -p "$(dirname "$MANAGED_FILE")"', start)]
     script = r"""set -eu
@@ -538,3 +540,21 @@ def test_trust_cancellation_mail_requires_verified_delivery(monkeypatch, data, e
     assert message["sender_token"] == "token"
     assert "wait for Codex folder trust ended" in message["body_md"]
     assert "cancelled the launch" in message["body_md"]
+
+
+def test_git_probe_logs_only_safe_categories(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    git = tmp_path / "git"
+    git.write_text('#!/bin/sh\necho "Permission denied: /private/secret-note" >&2\nexit 128\n')
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + ":" + os.environ["PATH"])
+    done, note = _run_prelude("/bin/bash", tmp_path, None)
+    assert done.returncode == 1
+    data = note.read_text()
+    assert data.count("root=128:permission common=128:permission") == 3
+    assert "secret-note" not in data + done.stderr
+    assert _early_exit(tmp_path, data + "probe=0 root=ok common=secret-note\n") == [
+        "[launch-failure] code=git_metadata cli=Claude seconds=2 exit=1"]
+    log = (tmp_path / "incidents.log").read_text()
+    assert log.count("root=128:permission common=128:permission") == 3
+    assert "secret-note" not in log

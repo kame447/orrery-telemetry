@@ -399,7 +399,7 @@ report_start_failure() {
       elif [[ "$line" =~ ^stage=(cd|workspace)\ exit=([0-9]{1,3})$ ]]; then
         stage="${BASH_REMATCH[1]}" status="${BASH_REMATCH[2]}"
       fi
-    done < <(head -c 128 "$LAUNCH_NOTE" 2>/dev/null)
+    done < <(head -c 512 "$LAUNCH_NOTE" 2>/dev/null)
   fi
   if [[ "$stage" == cd ]]; then
     code=cd_failed
