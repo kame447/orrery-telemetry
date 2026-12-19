@@ -11,6 +11,8 @@
   const providers = {
     claude: ['Claude', 'anthropic'],
     codex: ['Codex', 'openai'],
+    // Keep in sync with the relay's explicit allowlist. Do not expose arbitrary account names.
+    'codex:lab': ['Codex', 'openai', 'lab'],
     antigravity: ['Antigravity', 'google'],
     dsh: ['DeepSeek', 'deepseek'],
     'opencode-go': ['OpenCode Go', 'opencode-go-dark'],
@@ -264,8 +266,11 @@
     const now = snapshot.server_time + elapsed / 1000;
     const rows = [], sections = [], labels = [];
     let oldest = Infinity, stale = false;
+    const hasLab = snapshot.providers.some(entry => entry.provider === 'codex:lab');
     for (const entry of snapshot.providers) {
-      const [name, asset] = providers[entry.provider];
+      const [providerName, asset, alias] = providers[entry.provider];
+      const account = entry.provider === 'codex' && hasLab ? 'Default' : alias;
+      const name = account ? providerName + ' · ' + account : providerName;
       const windows = entry.windows.map(window => ({...window, state: state(window, now)}));
       const available = windows.filter(window => window.state !== 'unavailable');
       const binding = available.reduce((lowest, window) =>
@@ -278,11 +283,13 @@
       if (main.state !== 'unavailable') title += '. ' + observationLabel(main.state, main.observed_at, now);
       if (entry.balance_available === false) title += '. Account unavailable';
       let row = compactRows[rows.length];
-      if (row?.provider !== entry.provider) {
+      if (row?.provider !== entry.provider || row.account !== account) {
         const item = element('span', 'usage-compact');
         const amount = element('b');
-        item.append(logo(asset), amount);
-        row = {provider: entry.provider, item, amount};
+        item.append(logo(asset));
+        if (account) item.append(element('small', '', account));
+        item.append(amount);
+        row = {provider: entry.provider, account, item, amount};
       }
       if (row.amount.textContent !== value) row.amount.textContent = value;
       if (row.item.title !== title) row.item.title = title;
@@ -339,7 +346,7 @@
       }
       if (request !== controller) return;
       snapshot = {...data, providers: data.providers.filter(entry =>
-        entry && Object.hasOwn(providers, entry.provider) && Array.isArray(entry.windows))};
+        typeof entry?.provider === 'string' && Object.hasOwn(providers, entry.provider) && Array.isArray(entry.windows))};
       receivedAt = {wall: Date.now(), mono: performance.now()};
     } catch (_) {
       if (request !== controller) return;
