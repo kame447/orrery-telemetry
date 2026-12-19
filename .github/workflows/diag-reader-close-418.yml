@@ -1,0 +1,56 @@
+name: Reader close 418 isolated
+on:
+  push:
+    branches: [diagnostic/reader-close-418-20261220]
+permissions:
+  contents: read
+jobs:
+  reader-close:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8c838d07aec2bf97395bb9ceb5ba8c90a419b075
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.3.0"
+      - run: python -m pip install pytest pytest-timeout pillow==13.0.0
+      - name: Verify the six Reader close cases on exact source
+        env:
+          PYTHONPATH: .
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '8c838d07aec2bf97395bb9ceb5ba8c90a419b075'
+          test "$(git rev-parse 'HEAD^{tree}')" = '87506707dfe07ee3804d753a580d3e25a05b2c93'
+          printf 'Checkout: %s\n' "$(git rev-parse HEAD)"
+          export HOME="$(mktemp -d "$RUNNER_TEMP/reader-close-home.XXXXXX")"
+          export TMPDIR="$RUNNER_TEMP"
+          export ORRERY_TEST_BROWSER_BIN="$(command -v google-chrome)"
+          trap 'scripts/test-browser.sh stop' EXIT
+          cdp="$(scripts/test-browser.sh start)"
+          export ORRERY_TEST_CDP_URL="${cdp#ORRERY_TEST_CDP_URL=}"
+          export ORRERY_CDP_URL="$ORRERY_TEST_CDP_URL"
+          [[ "$ORRERY_CDP_URL" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]
+          export REPORT="$RUNNER_TEMP/reader-close-418.xml"
+          python -m pytest -q --junitxml="$REPORT" tests/test_mobile_reader_close_focus.py::test_closing_path_preview_returns_to_same_reader_and_scroll_position
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          prefix = 'test_closing_path_preview_returns_to_same_reader_and_scroll_position'
+          expected = {f'{prefix}[{action}-{full}]' for action in ('back', 'top-close', 'escape') for full in ('False', 'True')}
+          cases = list(ET.parse(os.environ['REPORT']).iter('testcase'))
+          assert len(cases) == 6 and {case.get('name') for case in cases} == expected
+          assert all(not any(child.tag in ('skipped','failure','error') for child in case) for case in cases)
+          print('PASS_READER_CLOSE_SIX_EXACT', flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: reader-close-418-junit
+          path: ${{ runner.temp }}/reader-close-418.xml
+          if-no-files-found: error
