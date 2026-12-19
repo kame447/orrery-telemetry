@@ -696,13 +696,18 @@ def _mobile_chromium_page(origin: str, width: int = 412, height: int = 860):
         client.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=2, mobile=True)
         client.call("Page.addScriptToEvaluateOnNewDocument", source="""(() => {
             const fetch = window.fetch.bind(window);
+            window.physicsPeerRequests = [];
             window.physicsPeerResponses = [];
-            window.fetch = (...args) => fetch(...args).then(response => {
-                if (new URL(response.url).pathname === '/view/peer-snapshot') {
-                    window.physicsPeerResponses.push(response.status);
+            window.fetch = (...args) => {
+                if (new URL(args[0], location.href).pathname !== '/view/peer-snapshot') {
+                    return fetch(...args);
                 }
-                return response;
-            });
+                window.physicsPeerRequests.push(window.physicsPeerForced === true);
+                return fetch(...args).then(response => {
+                    window.physicsPeerResponses.push(response.status);
+                    return response;
+                });
+            };
         })();""")
         client.call("Page.navigate", url=origin + "/")
 
@@ -711,13 +716,20 @@ def _mobile_chromium_page(origin: str, width: int = 412, height: int = 860):
             assert not res.get("exceptionDetails"), res
             return res.get("result", {}).get("value")
 
-        def wait(expr: str, timeout: float = 10.0):
+        def wait(expr: str, timeout: float = 10.0, *, diagnostic: str | None = None):
             deadline = time.monotonic() + timeout
+            last = None
             while time.monotonic() < deadline:
-                if js(expr):
-                    return
+                if diagnostic is None:
+                    if js(expr):
+                        return
+                else:
+                    last = js(f"({{ready: ({expr}), state: ({diagnostic})}})")
+                    if last["ready"]:
+                        return
                 time.sleep(0.05)
-            raise AssertionError(f"Timed out waiting for: {expr}")
+            suffix = "" if last is None else f"; last observed state: {last['state']}"
+            raise AssertionError(f"Timed out waiting for: {expr}{suffix}")
 
         wait("typeof window.OrreryMobileGraph !== 'undefined' && document.querySelectorAll('#gsvg .node').length >= 1", timeout=15.0)
         yield js, wait
@@ -769,18 +781,49 @@ def test_real_mobile_page_shows_multimachine_physics_rows_on_two_machines_and_hi
 
     with _isolated_mobile_relay(flaky_then_two_machines) as origin:
         with _mobile_chromium_page(origin, width=412, height=860) as (js, wait):
-            # Local nodes can render while the first peer request is still pending.
-            # Receive its 503 before opening settings so the click tests retry,
-            # rather than racing the pending-request guard and the 10-second poll.
-            first_reply.set()
-            wait("window.physicsPeerResponses[0] === 503")
-            assert peer_calls["count"] == 1
-            js("document.getElementById('settings-btn').click()")
+            # Keep the first response pending until the one settings click.
+            # Mark what started each request so a routine poll cannot pass as retry.
+            state = """({
+                settingsHidden: document.getElementById('settings')?.hidden ?? null,
+                requests: window.physicsPeerRequests,
+                responses: window.physicsPeerResponses,
+                rows: Object.fromEntries(['MGAP','MREPEL','MCOHESION','XLEN','XSPRING'].map(k => [
+                    k, document.querySelector('.st-row[data-p="' + k + '"]')?.hidden ?? null,
+                ])),
+            })"""
+            try:
+                wait(
+                    "window.physicsPeerRequests.length === 1 && window.physicsPeerResponses.length === 0",
+                    diagnostic=state,
+                )
+                js("""(() => {
+                    const proto = window.OrreryMobileNetwork.prototype;
+                    const poll = proto.pollPeerSnapshot;
+                    proto.pollPeerSnapshot = function (force) {
+                        const previous = window.physicsPeerForced;
+                        window.physicsPeerForced = force;
+                        try { return poll.call(this, force); }
+                        finally { window.physicsPeerForced = previous; }
+                    };
+                    document.getElementById('settings-btn').click();
+                })()""")
+                pending = js(state)
+                assert pending["settingsHidden"] is False, pending
+                assert pending["requests"] == [False] and pending["responses"] == [], pending
+                assert all(hidden is True for hidden in pending["rows"].values()), pending
+            finally:
+                first_reply.set()
+
             wait(
+                "window.physicsPeerResponses.length >= 2 && "
                 "document.getElementById('settings').hidden === false && "
                 "['MGAP','MREPEL','MCOHESION','XLEN','XSPRING'].every(k => "
-                "document.querySelector(`.st-row[data-p=\"${k}\"]`)?.hidden === false)"
+                "document.querySelector('.st-row[data-p=\"' + k + '\"]')?.hidden === false)",
+                diagnostic=state,
             )
+            settled = js(state)
+            assert settled["requests"] == [False, True], settled
+            assert settled["responses"] == [503, 200], settled
             multi_info = js("""(() => {
                 const st = document.getElementById('settings');
                 return {
