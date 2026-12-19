@@ -656,7 +656,7 @@ class NetworkView{
   this.userView=true;this.applyView();
  }
  activateNode(name,{keyboard=false,trigger,mailNode}={}){
-  if(this.pickNode){this.pickNode(name);return;}
+  if(this.pickNode){this.pickNode(name,mailNode);return;}
   if(this.mode==='focus'&&name!==this.selected){
    this.select(name);this.fit();
    if(keyboard)this.elements.node.get(name)?.grp.focus({preventScroll:true});
@@ -813,6 +813,7 @@ class NetworkView{
    }
    if(bgPointers.size!==1)return;
    bgPan={id:e.pointerId,x:e.clientX,y:e.clientY,vx:this.view.vx,vy:this.view.vy,node:nodeName||'',edge,moved:false};
+   if(this.pickNode&&target)Object.assign(bgPan,{trigger:target,mailNode:target.__orreryMailNode});
    if(!draggedNodes.size)highlight(nodeName||'');
   });
   this.svg.addEventListener('pointermove',e=>{
