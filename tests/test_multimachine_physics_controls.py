@@ -645,7 +645,12 @@ def _isolated_mobile_relay(peer_snap_fn):
         do_HEAD = _forward
         do_POST = _forward
 
-    proxy = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    class BrowserProxy(ThreadingHTTPServer):
+        # Browser assets arrive in parallel. The test proxy in front of the
+        # relay should not impose a smaller listen backlog than the relay.
+        request_queue_size = relay.ReaderServer.request_queue_size
+
+    proxy = BrowserProxy(("127.0.0.1", 0), ProxyHandler)
     proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
     proxy_thread.start()
     try:
@@ -731,7 +736,16 @@ def _mobile_chromium_page(origin: str, width: int = 412, height: int = 860):
             suffix = "" if last is None else f"; last observed state: {last['state']}"
             raise AssertionError(f"Timed out waiting for: {expr}{suffix}")
 
-        wait("typeof window.OrreryMobileGraph !== 'undefined' && document.querySelectorAll('#gsvg .node').length >= 1", timeout=15.0)
+        wait("typeof window.OrreryMobileGraph !== 'undefined' && document.querySelectorAll('#gsvg .node').length >= 1",
+             timeout=15.0, diagnostic="""({
+                ready: document.readyState, graph: typeof window.OrreryMobileGraph,
+                agents: window.OrreryMobileGraph?.agents?.()?.length ?? null,
+                nodes: document.querySelectorAll('#gsvg .node').length,
+                hidden: document.getElementById('graph-panel')?.hidden,
+                peers: window.physicsPeerResponses,
+                failed: performance.getEntriesByType('resource').filter(r=>!r.responseStatus||r.responseStatus>=400)
+                    .map(r=>[new URL(r.name).pathname,r.responseStatus]).slice(-10)
+             })""")
         yield js, wait
     finally:
         if client is not None:
