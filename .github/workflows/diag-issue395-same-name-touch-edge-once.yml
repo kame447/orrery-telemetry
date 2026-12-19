@@ -1,0 +1,73 @@
+name: issue 395 same-name touch (one shot)
+on:
+  push:
+    branches: [diag/issue395-same-name-touch-edge-once]
+permissions:
+  contents: read
+jobs:
+  touch:
+    if: github.repository == 'kame447/orrery-telemetry' && github.event.created && !github.event.deleted && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: 9cdaee9b005d9d24cc3dc08b13f0b99bfb267436, path: positive, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with: {ref: b44917ca841e8611cdd5bf11c13255aead17993c, path: negative, persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/setup-node@v4
+        with: {node-version: '24.3.0'}
+      - run: python -m pip install pytest pytest-timeout pillow==13.0.0
+      - name: Run only one scoped touch on each separate loopback browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/issue395"
+          mkdir -m 700 "$D"
+          test "$(id -u)" -ne 0
+          unset ORRERY_DEMO_BRIDGE_ROOT ORRERY_GRAPH_EFFECTS_BRIDGE_ROOT ORRERY_SHOT_DIR ORRERY_TEST_CDP_URL ORRERY_CDP_URL
+          ORRERY_TEST_BROWSER_BIN=$(command -v google-chrome)
+          export ORRERY_TEST_BROWSER_BIN
+          "$ORRERY_TEST_BROWSER_BIN" --version > "$D/revisions.txt"
+          arm() (
+            name="$1"; ref="$2"; tree="$3"
+            O="$GITHUB_WORKSPACE/$name"
+            cd "$O"
+            test "$(git rev-parse HEAD)" = "$ref"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+            test "$(git cat-file -p HEAD | sed -n '1,/^$/s/^parent //p')" = '7b77e5549027d924891e7a1b7b595d5debc5864f'
+            mkdir -m 700 "$D/$name" "$D/$name/home" "$D/$name/tmp" "$D/$name/agentstack"
+            export HOME="$D/$name/home" TMPDIR="$D/$name/tmp" AGENTSTACK_HOME="$D/$name/agentstack" PYTHONPATH=.
+            printf '%s %s %s\n' "$name" "$ref" "$tree" >> "$D/revisions.txt"
+            trap '"$O/scripts/test-browser.sh" stop' EXIT
+            cdp=$("$O/scripts/test-browser.sh" start)
+            [[ "$cdp" =~ ^ORRERY_TEST_CDP_URL=http://127[.]0[.]0[.]1:[0-9]{1,5}$ ]]
+            export ORRERY_TEST_CDP_URL="${cdp#ORRERY_TEST_CDP_URL=}" ORRERY_CDP_URL="${cdp#ORRERY_TEST_CDP_URL=}"
+            python -m pytest -q -rs --junitxml="$D/$name.xml" tests/test_mobile_workspace_same_name_touch_diagnostic.py::test_workspace_same_name_mcp_touch_does_not_choose_a_terminal
+            python - "$D/$name.xml" "$name" <<'PY'
+          import sys
+          from decimal import Decimal
+          from xml.etree import ElementTree as ET
+          rows = list(ET.parse(sys.argv[1]).iter("testcase"))
+          assert len(rows) == 1
+          case = rows[0]
+          assert case.get("classname") == "tests.test_mobile_workspace_same_name_touch_diagnostic"
+          assert case.get("name") == "test_workspace_same_name_mcp_touch_does_not_choose_a_terminal"
+          assert not any(case.find(k) is not None for k in ("skipped", "failure", "error"))
+          duration = Decimal(case.attrib["time"])
+          assert duration.is_finite() and duration >= 0
+          print(f"PASS issue395 {sys.argv[2]} {duration}s")
+          PY
+          )
+          arm negative b44917ca841e8611cdd5bf11c13255aead17993c 0b7a11ae1c44feb2ccf3e0a91db521d87452c2b3
+          arm positive 9cdaee9b005d9d24cc3dc08b13f0b99bfb267436 7745e72840808b012d277d0263542a8a319925fd
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: issue395-same-name-touch-junit
+          retention-days: 3
+          path: |
+            ${{ runner.temp }}/issue395/revisions.txt
+            ${{ runner.temp }}/issue395/negative.xml
+            ${{ runner.temp }}/issue395/positive.xml
