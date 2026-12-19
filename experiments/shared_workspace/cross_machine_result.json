@@ -1,0 +1,38 @@
+{
+    "trials": 8,
+    "transport": "existing SSH; storage and authority on Linux",
+    "observed_lock": 8,
+    "correct_handoff": 8,
+    "wait_ms": [
+        1061.914,
+        760.036,
+        758.971,
+        808.896,
+        860.985,
+        859.81,
+        860.595,
+        860.082
+    ],
+    "wait_median_ms": 859.946,
+    "mac_acquire_roundtrip_ms": [
+        757.839,
+        741.232,
+        805.271,
+        843.542,
+        774.659,
+        768.395,
+        808.784,
+        841.441
+    ],
+    "mac_save_roundtrip_ms": [
+        1055.731,
+        744.341,
+        760.222,
+        805.096,
+        821.904,
+        829.311,
+        821.845,
+        818.753
+    ],
+    "mac_save_roundtrip_median_ms": 820.299
+}
