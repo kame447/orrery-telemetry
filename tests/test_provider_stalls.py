@@ -340,7 +340,10 @@ def test_capacity_in_real_pane_after_codex_wrap(tmp_path, monkeypatch, width, re
                 time.sleep(.02)
             assert tmux("display-message", "-p", "-t", "FixtureWrap", "#{pane_width}").stdout.strip() == str(width)
             # Explicit Codex-style newlines survive -J; terminal wraps join.
-            assert wrapped in captured
+            # Some tmux versions pad captured rows with trailing spaces.
+            # Keep leading indentation and explicit newline boundaries intact.
+            normalized = "\n".join(line.rstrip(" ") for line in captured.split("\n"))
+            assert wrapped in normalized
             assert len(wrapped.splitlines()) == (2 if len(error) > width else 1)
 
             # Bind the owned real endpoint to the normal shared consumer.
