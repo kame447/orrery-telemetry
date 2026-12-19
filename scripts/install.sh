@@ -3117,6 +3117,8 @@ PY
       chmod +x "$BIN_DIR/agentstack-delegate-skill"
     fi
     cp "$REPO_ROOT/bin/agentstack-await-reply" "$BIN_DIR/agentstack-await-reply"
+    # Stickers for raw/direct agents, which may not read their own token file.
+    cp "$REPO_ROOT/bin/agentstack-sticker" "$BIN_DIR/agentstack-sticker"
     # Phone access helper; it creates no launchd job until the person turns
     # Phone access on (in Settings or with `agentstack-mobile apply`).
     cp "$REPO_ROOT/bin/agentstack-mobile" "$BIN_DIR/agentstack-mobile"
@@ -3134,7 +3136,7 @@ PY
       "$BIN_DIR/agentstack-merge-claude-mcp" \
       "$BIN_DIR/agent-start" "$BIN_DIR/agent-start-codex" "$BIN_DIR/agentstack-reregister" "$BIN_DIR/agentstack-enroll" \
       "$BIN_DIR/agentstack-persistent" "$BIN_DIR/agentstack-persistent-deliver" \
-      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-mobile" \
+      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-sticker" "$BIN_DIR/agentstack-mobile" \
       "$BIN_DIR/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-resume" "$BIN_DIR/agentstack-purge-child-resume" "$BIN_DIR/agentstack-codex-setup" "$BIN_DIR/agentstack-claude-setup" \
       "$BIN_DIR/agentstack-mailctl" "$BIN_DIR/agentstack-peer-mail" "$BIN_DIR/agentstack-protected-roots"
   fi
@@ -3722,10 +3724,15 @@ PY
 }
 
 stop_new_agent_mail() {
-  local pid
-  pid="$(sed -n '1p' "$AGENT_MAIL_PIDFILE" 2>/dev/null || true)"
-  if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-    kill "$pid" 2>/dev/null || true
+  if [[ -n "${NATIVE_MAIL_ENV:-}" && -n "${NATIVE_MAIL_RUNNER:-}" && -x "${BIN_DIR:-}/agentstack-mailctl" ]]; then
+    native_mailctl "$NATIVE_MAIL_ENV" "$NATIVE_MAIL_RUNNER" stop || return $?
+    return 0
+  fi
+  if [[ -n "${NATIVE_MAIL_SERVICE_ROOT:-}" && -f "${BIN_DIR:-}/lib/mail_log_runner.py" ]]; then
+    local cleanup_args=(--cleanup --service-root "$NATIVE_MAIL_SERVICE_ROOT")
+    [[ -z "${NATIVE_MAIL_RUNNER:-}" ]] || cleanup_args+=(--runner "$NATIVE_MAIL_RUNNER")
+    [[ "$(uname -s)" == "Darwin" ]] && command -v launchctl >/dev/null 2>&1 || cleanup_args+=(--include-service)
+    "$PYTHON_BIN" "$BIN_DIR/lib/mail_log_runner.py" "${cleanup_args[@]}" || return $?
   fi
   rm -f "$AGENT_MAIL_PIDFILE"
 }
@@ -3963,6 +3970,7 @@ initialize_native_mail_state() {
     "$NATIVE_MAIL_VENV/bin/agentstack-mail" &
   bootstrap_pid=$!
   while ! mcp_endpoint_listening && [[ "$attempts" -lt 150 ]]; do
+    kill -0 "$bootstrap_pid" 2>/dev/null || mcp_endpoint_listening || break
     sleep 0.2
     attempts=$((attempts + 1))
   done
@@ -4138,8 +4146,10 @@ payload = "\n".join([
     # `signals`; the fd-relative writer enforces 0700/0600 as well.
     "umask 077",
     "child_pid=''",
+    "stopping=0",
     "stop_runner() {",
-    "  trap - TERM INT",
+    "  stopping=1",
+    "  trap '' TERM INT",
     "  if [[ \"$child_pid\" =~ ^[0-9]+$ ]] && kill -0 \"$child_pid\" 2>/dev/null; then",
     "    kill \"$child_pid\" 2>/dev/null || true",
     "    wait \"$child_pid\" 2>/dev/null || true",
@@ -4147,12 +4157,19 @@ payload = "\n".join([
     "  exit 0",
     "}",
     "trap stop_runner TERM INT",
-    "while true; do",
+    "while [[ \"$stopping\" == 0 ]]; do",
     f"  {shlex.join(command)} &",
     "  child_pid=$!",
+    "  [[ \"$stopping\" == 0 ]] || stop_runner",
     "  wait \"$child_pid\" || true",
     "  child_pid=''",
-    "  sleep 5",
+    "  [[ \"$stopping\" == 0 ]] || exit 0",
+    "  sleep 5 &",
+    "  child_pid=$!",
+    "  [[ \"$stopping\" == 0 ]] || stop_runner",
+    "  wait \"$child_pid\" || true",
+    "  child_pid=''",
+    "  [[ \"$stopping\" == 0 ]] || exit 0",
     "done",
     "",
 ])
