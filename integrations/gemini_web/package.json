@@ -1,0 +1,19 @@
+{
+  "name": "orrery-gemini-web-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Optional local Gemini Web browser MCP adapter for ORRERY",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "playwright-core": "1.65.2",
+    "zod": "4.6.7"
+  }
+}
