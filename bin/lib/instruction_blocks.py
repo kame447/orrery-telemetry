@@ -139,6 +139,17 @@ def tool_refusal_block():
 def render(provider, template, install, project, renderer=CURRENT_RENDERER, *, instance=False):
     if provider in ('harness', 'gemini'):
         template = harness_template(template, instance=instance)
+    if provider == 'harness':
+        # Keep installed Gemini managed blocks byte-for-byte while shortening launch guidance.
+        template = template.replace(
+            b'# Applicability\n\nUse the canonical task or runtime binding for identity, program and model.\n'
+            b'Stay on task; keep your identity. If identity or connection is unresolved,\n'
+            b'stop coordination; report the exact failure to your parent (operator if\n'
+            b'standalone). Editing guards apply.\n',
+            b'# Applicability\n\nUse canonical task or runtime binding for identity, program and model.\n'
+            b'Stay on task; keep your identity. Unresolved identity or connection: stop\n'
+            b'coordination; report the exact failure to your parent (standalone: operator).\n'
+            b'Editing guards apply.\n', 1)
     if renderer == 'legacy-sed-v1':
         # These are the actual released sed replacement rules (including '&',
         # backslashes and the delimiter). A sed error cannot prove provenance.
