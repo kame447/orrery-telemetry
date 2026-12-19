@@ -12062,6 +12062,20 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             r"(?:\s+\(shift\+tab to cycle\))?(?:\s+·\s+.*)?\s*",
             line) is not None
 
+    # A task picker is part of the Claude footer only if it fills the
+    # remainder of the pane. A later reply must invalidate the old control.
+    for idx in range(len(lines) - 1, max(-1, len(lines) - 17), -1):
+        if (idx in fenced_rows or not lines[idx].rstrip().endswith(" · ↓ to manage")
+                or not mode_footer(lines[idx])):
+            continue
+        picker = [row.rstrip() for row in lines[idx + 1:] if row.strip()]
+        task = (r"  [◯●⏺○] +\S+ +\S.*? +\d+[hms](?: \d+[ms]){0,2}"
+                r" · [↓↑] [\d.,]+[kKmM]? tokens?")
+        if (len(picker) >= 2 and picker[0] == "  ⏺ main"
+                and all(re.fullmatch(task, row) for row in picker[1:])):
+            lines = lines[:idx + 1]
+        break
+
     def interrupt_control(line):
         # A narrow mode footer clips the hint ("esc to int…"). Only a whole
         # segment of a recognized mode footer is read, so prose mentioning the

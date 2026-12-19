@@ -107,3 +107,22 @@ def test_codex_app_registering_uses_existing_reported_work_without_duration(monk
         state='registering', last_seen_at='1970-01-01T02:46:30Z'))
     assert observed['running'] is True and observed['act_state'] == 'work'
     assert observed['live'] == 'Codex App · registering' and not observed.get('work_disp')
+
+
+@pytest.mark.parametrize("interrupt,expected", [(True, "work"), (False, "wait")])
+def test_claude_task_picker_after_mode_footer(interrupt, expected):
+    hint = "esc to interrupt" if interrupt else "? for shortcuts"
+    pane = ("⏺ Done\n────────────\n❯ \n────────────\n"
+            "  [Opus 5.5] | ctx: 43% used | 5h 84% left | 7d 40% left\n"
+            f"  ⏵⏵ auto mode on (shift+tab to cycle) · {hint} · ↓ to manage\n\n"
+            "  ⏺ main\n  ◯ general-purpose  Checking files     5m 1s · ↓ 289.4k tokens")
+    for observed, state in (
+        (pane, expected),
+        (pane + "\n  ● Explore  Reviewing changes     15s · ↑ 280 tokens", expected),
+        (pane + "\n⏺ Done", "wait"),
+        (pane.replace("5m 1s ·", "·"), "wait"),
+        (pane.replace("  ⏺ main\n", ""), "wait"),
+        (pane.replace("↓ to manage", "↓ to manage files"), "wait"),
+    ):
+        assert server._runtime_activity(observed)[0] == state
+        assert server._parse_runtime(observed)["act_state"] == state
