@@ -1200,7 +1200,12 @@ def test_mail_detail_fetches_and_displays_body_from_both_views(phone, view):
         js("document.querySelector('[data-view=activity]').click();document.querySelector('#events .mail-route').click()")
     wait("__mailErrors.length>0||document.querySelector('#message-body table')!==null")
     assert js('window.__mailErrors') == []
-    assert [p for p in state['get_calls'] if p.startswith('/view/message?')] == ['/view/message?window=day&event=' + event['key']]
+    # A comet can request just the subject before the detail sheet opens.
+    body_url = '/view/message?window=day&event=' + event['key']
+    subject_url = body_url + '&mode=subject'
+    requests = [p for p in state['get_calls'] if p.startswith('/view/message?')]
+    assert requests.count(subject_url) <= 1
+    assert [p for p in requests if p != subject_url] == [body_url]
     assert js("document.querySelector('#message-sheet').open&&document.querySelector('#message-subject').textContent==='Fixture subject'")
     assert_mail_markdown(js, '#message-body')
     assert js("history.state?.orreryConversation!==true")
@@ -1729,7 +1734,9 @@ def test_input_bar_discards_old_confirmation_when_target_changes(phone,change):
     _,js,wait,state=phone
     assert js("document.querySelector('.reader-input-bar')!==null")
     open_with_two_panes(phone)
-    js("const f=document.querySelector('#terminal-text');f.value='Discard this old confirmation';f.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('#terminal-review').click()")
+    js("const f=document.querySelector('#terminal-text');f.value='Discard this old confirmation';f.dispatchEvent(new Event('input',{bubbles:true}))")
+    wait("document.querySelector('#terminal-review')?.disabled===false")
+    js("document.querySelector('#terminal-review').click()")
     wait("document.querySelector('.reader-input-bar .terminal-exact')!==null")
     if change=='revision':
         state['targets'][0]['revision']='changed-revision'
