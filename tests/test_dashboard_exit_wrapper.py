@@ -67,6 +67,33 @@ _MAC_TREE = (
 )
 
 
+@pytest.mark.parametrize("stage", ["environment", "provider_pid", "command", "shell_pid"])
+def test_exit_refuses_a_disappearing_pane_without_input(monkeypatch, stage):
+    server = _load_server()
+    native = stage in ("environment", "provider_pid")
+    category = "finished" if stage == "shell_pid" else "agent"
+    monkeypatch.setattr(server, "lookup_agent", lambda name: {"category": category})
+    monkeypatch.setattr(server, "_has_session", lambda name: True)
+    monkeypatch.setattr(server, "_agent_program", lambda name: "antigravity" if native else "claude-code")
+    monkeypatch.setattr(server, "_tmux", lambda args: "FixtureWorker|11|22|%3")
+    reason = "TMUX_TARGET_UNAVAILABLE"
+
+    def probe(args, **kwargs):
+        if args[0] == "show-environment" and stage == "provider_pid":
+            value = "1" if args[-1] == "AGENTSTACK_RESERVED_IDENTITY" else "0"
+            return subprocess.CompletedProcess(args, 0, f"{args[-1]}={value}")
+        if args[-1] == "#{pane_current_command}" and stage == "shell_pid":
+            return subprocess.CompletedProcess(args, 0, "bash")
+        assert args[0] in ("show-environment", "display-message")
+        raise RuntimeError(reason)
+
+    monkeypatch.setattr(server, "_tmux_run", probe)
+    assert server.do_exit("FixtureWorker") == {"ok": False, "error": reason}
+    reason = "TMUX_SOCKET_CHANGED"
+    with pytest.raises(RuntimeError, match=reason):
+        server.do_exit("FixtureWorker")
+
+
 def test_descendant_walk_finds_the_agent_under_a_wrapper_shell():
     server = _load_server()
     assert server._pane_agent_process("x", ps_output=_WSL_TREE) == "node"
@@ -185,6 +212,44 @@ def test_unavailable_exit_capture_is_reported_without_sending_keys(monkeypatch, 
     assert result["error"] == runtime["EXIT_INPUT_UNCONFIRMED"]
     assert "Exit refused session=SandyTuring reason=input_not_found frame unavailable" in caplog.text
     assert not list(tmp_path.rglob("*.ansi"))
+
+
+@pytest.mark.parametrize(("screen", "expected"), [
+    (("› /status\n? for shortcuts\n", 0, 2), "EXIT_DRAFT_PRESENT"),
+    (("› /status\n\n  >_ Session status                 v0.177.1\n"
+      "  Overview   Configuration   Session\n  Model: fixture\n"
+      "  Context window: fixture\n"
+      "  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close\n", 6, 1),
+     "EXIT_VIEW_OPEN"),
+    (("Would you like to run the following command?\n"
+      "  $ printf fixture\n› 1. Yes, proceed (y)\n"
+      "  2. No, and tell Codex what to do differently (esc)\n"
+      "  Press enter to confirm or esc to cancel\n", 4, 1),
+     "EXIT_APPROVAL_WAITING"),
+    (("Select Model and Effort\n› 1. fixture\nenter select · esc back\n", 1, 1),
+     "EXIT_VIEW_OPEN"),
+    (("Unknown screen\n", 0, 0), "EXIT_INPUT_UNCONFIRMED"),
+])
+def test_exit_explains_captured_refusal_without_sending_keys(monkeypatch, screen, expected):
+    server = _load_server()
+    result, sent = _run_exit(monkeypatch, server, "bash", _WSL_TREE, "agent", screen=screen)
+    runtime = server._MODE_API["runtime_tmux_api"]()
+    assert not result["ok"] and sent == []
+    assert result["error"] == runtime[expected], result
+
+
+def test_exit_model_picker_diagnostic_requires_current_complete_menu():
+    from types import SimpleNamespace
+    runtime = _load_server()._MODE_API["runtime_tmux_api"]()
+    view = SimpleNamespace(slash_view=False, editor=False)
+    diagnostic = runtime["exit_input_diagnostic"]
+    picker = ["Select a model", "> 1. Model A", "2. Model B",
+              "Enter to select · Esc to cancel"]
+    assert diagnostic(view, picker, lambda _: "ask") == runtime["EXIT_VIEW_OPEN"]
+    for screen in (picker[1:], picker[:-1], picker + ["› "],
+                   [picker[0], picker[1], picker[-1]],
+                   [picker[0], "1. Model A", picker[2], picker[-1]]):
+        assert diagnostic(view, screen, lambda _: None) is None
 
 
 def test_exit_keeps_slash_exit_for_a_live_agent_the_classifier_called_finished(monkeypatch):
@@ -367,7 +432,8 @@ while True:
                 assert ("❯ /exit user draft" in capture.stdout) is (screen == "hermes-edited")
                 assert ("/exit" in capture.stdout) is not restored
             else:
-                assert result["error"] == api["EXIT_INPUT_UNCONFIRMED"], result
+                expected = "EXIT_APPROVAL_WAITING" if screen == "approval" else "EXIT_VIEW_OPEN"
+                assert result["error"] == api[expected], result
                 assert received.read_bytes() == b""
         finally:
             subprocess.run([*tmux, "kill-server"], env=env, capture_output=True, timeout=5)

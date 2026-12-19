@@ -36,8 +36,22 @@ const mobileDefaults=()=>{
  return out;
 };
 class NetworkView{
+ static isPast(agent){
+  // Mail-only MCP nodes have no running session even while their registration is current.
+  if(agent.node_kind==='external_mcp')return agent.retired===true||agent.state==='retired';
+  return agent.retired===true||agent.running===false||['finished','gone','retired'].includes(agent.state);
+ }
  constructor(onSelect,onMailPair,onOpen,onPeerUpdate){
   this.svg=document.getElementById('gsvg');this.net=document.getElementById('net');
+  this.showPast=false;
+  this.pastButton=document.getElementById('graph-past');
+  if(this.pastButton)this.pastButton.onclick=()=>{
+   if(!this.snapshot)return;
+   this.net.querySelectorAll('.graph-status details[open]').forEach(menu=>{menu.open=false;});
+   this.cancelPointers();this.userView=false;
+   this.showPast=!this.showPast;
+   this.update(this.snapshot);
+  };
   this.map=new Map();this.elements={node:new Map(),edge:[],badge:[]};this.edges=[];this.spawn=[];
   this.params=mobileDefaults();this.mode='focus';this.selected='';this.agents=[];
   this.graphAgents=[];this.mailGroups=new Map();
@@ -116,7 +130,19 @@ class NetworkView{
   // Peer snapshots arrive in whatever order the remote roster was built.
   // Sort once here so both the layout key and the physics see a stable list.
   const spawn=[...merged.spawn].sort((a,b)=>compare(spawnKey(a),spawnKey(b)));
-  this.agents=merged.nodes;this.graphSpawn=spawn;
+  // Filter before laying out the graph so hidden nodes cannot influence
+  // spacing or connect two visible agents through an invisible parent.
+  const live=merged.nodes.filter(a=>!NetworkView.isPast(a));
+  const count=merged.nodes.length-live.length;
+  this.agents=this.showPast?merged.nodes:live;
+  this.graphSpawn=spawn;
+  if(this.pastButton){
+   const label=(this.showPast?'Hide':'Show')+' exited agents: '+count;
+   this.pastButton.title=label;
+   this.pastButton.setAttribute('aria-label',label);
+   this.pastButton.setAttribute('aria-pressed',String(this.showPast));
+   document.getElementById('graph-past-count').textContent=String(count);
+  }
   this.mailGroups=window.OrreryMailNodeReader?.nodeGroups(this.agents)||new Map();
   this.graphAgents=this.agents.filter(a=>!this.mailGroups.has(a.name)||this.mailGroups.get(a.name)[0]===a);
   if(!this.agents.some(a=>a.name===this.selected)){
@@ -630,7 +656,7 @@ class NetworkView{
   this.userView=true;this.applyView();
  }
  activateNode(name,{keyboard=false,trigger,mailNode}={}){
-  if(this.pickNode){this.pickNode(name);return;}
+  if(this.pickNode){this.pickNode(name,mailNode);return;}
   if(this.mode==='focus'&&name!==this.selected){
    this.select(name);this.fit();
    if(keyboard)this.elements.node.get(name)?.grp.focus({preventScroll:true});
@@ -787,6 +813,7 @@ class NetworkView{
    }
    if(bgPointers.size!==1)return;
    bgPan={id:e.pointerId,x:e.clientX,y:e.clientY,vx:this.view.vx,vy:this.view.vy,node:nodeName||'',edge,moved:false};
+   if(this.pickNode&&target)Object.assign(bgPan,{trigger:target,mailNode:target.__orreryMailNode});
    if(!draggedNodes.size)highlight(nodeName||'');
   });
   this.svg.addEventListener('pointermove',e=>{

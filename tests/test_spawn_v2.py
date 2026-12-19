@@ -262,6 +262,27 @@ def test_spawn_names_keeps_an_explicit_spawn_dirs_unchanged(monkeypatch):
     assert server.spawn_names_payload()["dirs"] == ["/a", "/b"]
 
 
+def test_spawn_names_only_reads_named_accounts_for_full_legacy_picker(monkeypatch, isolated_codex_catalog):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def accounts():
+        calls.append(True)
+        return [SimpleNamespace(provider_name="codex:lab")]
+
+    monkeypatch.setattr(server, "named_codex_providers", accounts)
+    monkeypatch.setattr(server, "FRESH_MODE", False)
+    monkeypatch.setattr(server, "GLOBAL_MODE", False)
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="Sunny\n\036Curie\n"))
+    assert "codex_accounts" not in server.spawn_names_payload(models_only=True)
+    assert calls == []
+    assert server.spawn_names_payload()["codex_accounts"] == ["lab"]
+    monkeypatch.setattr(server, "GLOBAL_MODE", True)
+    assert server.spawn_names_payload()["codex_accounts"] == []
+    assert calls == [True]
+
+
 def test_spawn_names_advertises_codex_provider(monkeypatch, isolated_codex_catalog):
     monkeypatch.setenv("AGENTSTACK_CODEX_MODELS", "gpt-test-a, gpt-test-b")
     monkeypatch.setattr(server.codex_models, "resolve_launcher",
@@ -1259,7 +1280,19 @@ def test_a_launcher_reason_line_becomes_the_error_the_cockpit_shows(monkeypatch,
         "still-present", "inventory-refused"])
 def test_async_codex_cleanup_publishes_verdict_when_tmux_refuses(
         monkeypatch, tmp_path, refused, inventory, commands):
-    launcher, runtime = _prepare_real_spawn(monkeypatch, tmp_path, script=_REASON_LAUNCHER)
+    script = """#!/bin/bash
+echo $$ > "$TEST_MARK.pid"
+echo "[launch-failure] code=cli_question cli=Codex" >&2
+echo "[spawn_child] reason: Codex requires folder trust." >&2
+exit 1
+"""
+    launcher, runtime = _prepare_real_spawn(monkeypatch, tmp_path, script=script)
+    monkeypatch.setattr(server, "_SPAWN_LAUNCHES", {})
+    monkeypatch.setattr(server, "_failed_codex_launches", {})
+    monkeypatch.setattr(server, "_wsl_anchor_settle", lambda name: None)
+    marker = "a" * 32
+    monkeypatch.setattr(server, "_card_private_mapping", lambda path: dict(
+        agent_name="QuietCurie", agent_id=73, launch_id=marker, expected_at=time.time()))
     monkeypatch.setattr(server, "_SPAWN_READINESS_TIMEOUT_SECONDS", 20)
     spec = server.SpawnLaunchSpec(
         provider="codex", program="codex", model="codex-test", script=str(launcher),
@@ -1277,11 +1310,11 @@ def test_async_codex_cleanup_publishes_verdict_when_tmux_refuses(
         return subprocess.CompletedProcess(args, 0, stdout, "")
 
     final = threading.Event()
-    verdicts = []
+    publish = server._spawn_launch_record
 
     def record(name, result):
+        publish(name, result)
         if not result.get("pending"):
-            verdicts.append(result)
             final.set()
 
     monkeypatch.setattr(server, "_tmux_run", tmux)
@@ -1291,7 +1324,11 @@ def test_async_codex_cleanup_publishes_verdict_when_tmux_refuses(
          "dir": str(tmp_path), "async": True}, spec)
     assert pending["pending"] is True
     assert final.wait(5), "spawn thread did not publish a final verdict"
-    result, = verdicts
+    status = server.spawn_launch_status("QuietCurie")
+    assert status["state"] == "failed"
+    assert status["failure"]["code"] == "cli_question"
+    assert server._failed_codex_launches["QuietCurie"] == marker
+    result = status["result"]
     assert result["ok"] is False
     assert "spawn launcher exited with status 1" in result["error"]
     cleanup_confirmed = inventory is not None and "QuietCurie" not in inventory.splitlines()
@@ -1816,6 +1853,38 @@ def test_rendered_watcher_waits_for_the_server_verdict_deadline():
     for key in ("string", "boolean", "negative", "nan", "infinite", "shorter", "none"):
         assert limits[key] == 140000, key
     assert limits["huge"] == 3600000
+
+
+def test_async_spawn_failure_toast_uses_the_public_failure_text():
+    if shutil.which("node") is None:
+        pytest.skip("node is required to run the dashboard watcher")
+    text = (pathlib.Path(server.__file__).parent / "index.html").read_text(encoding="utf-8")
+    match = re.search(r"\nasync function watchSpawnLaunch\(.*?\n\}", text, re.DOTALL)
+    assert match
+    harness = r"""
+let now=0;
+Date.now=()=>now;
+globalThis.setTimeout=(fn)=>{now+=1;Promise.resolve().then(fn);return 0;};
+let toastValue=null;
+const toast=(title,message,error)=>{toastValue={title,message,error};};
+const clearSpawnTaskDraft=()=>{};
+const netTick=()=>{};
+globalThis.fetch=async()=>({json:async()=>({
+  ok:true,state:'failed',error:'spawn launcher exited with status 1',
+  failure:{text:'The current ORRERY hooks need review. Open Codex /hooks.'},
+})});
+(async()=>{
+  await watchSpawnLaunch('FixtureAgent','/fixture',1);
+  process.stdout.write(JSON.stringify(toastValue));
+})().catch(error=>{console.error(error);process.exit(1);});
+"""
+    result = _REAL_RUN(["node", "-e", match.group(0) + "\n" + harness],
+                       capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stderr
+    toast = json.loads(result.stdout)
+    assert toast["title"] == "✕ SPAWN FAILED"
+    assert "hooks need review" in toast["message"]
+    assert "spawn launcher exited" not in toast["message"]
 
 
 def test_new_agent_surfaces_wsl_hold_failure_with_the_launch():

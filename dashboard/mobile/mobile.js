@@ -21,7 +21,7 @@ const tabletView=matchMedia('(min-width: 740px) and (min-height: 540px)');
 let readingView='graph',tabletLayout=tabletView.matches;
 let snapshot=null,kind='all',agentFilter='',desiredWindow='day',timer=0,active=null,pending=false,receivedAt=0,lastNotices=[];
 let lastRosterObserved=false,lastRosterFresh=false;
-const mailRef=a=>a&&/^[a-f0-9]{32}$/.test(a.mail_instance_id)&&Number.isSafeInteger(a.mail_agent_id)&&a.mail_agent_id>0?{mail_instance_id:a.mail_instance_id,mail_agent_id:a.mail_agent_id}:null;
+const mailRef=a=>a&&typeof a.mail_instance_id==='string'&&/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.test(a.mail_instance_id)&&Number.isSafeInteger(a.mail_agent_id)&&a.mail_agent_id>0?{mail_instance_id:a.mail_instance_id,mail_agent_id:a.mail_agent_id}:null;
 function markRef(element,value){
  if(typeof value?.name==='string')element.dataset.agentName=value.name;
  if(value?.node_kind==='external_mcp'){
@@ -147,6 +147,7 @@ window.OrreryMobileWindow={duration};
 window.OrreryMobileAgents={refresh:()=>{clearTimeout(timer);return poll();}};
 network=new window.OrreryMobileNetwork(null,(a,b)=>openPair(a,b),openGraphAgent,()=>{
  if(snapshot)renderGraphCounts(snapshot,lastRosterObserved,lastRosterFresh);
+ window.OrreryStickers?.peers(remoteMailMachines().map(m=>({name:remoteMailKey(m),stats:m.stickers,online:remoteMailConnected(m)&&!m.connection?.directory_stale})));
  if(readingView==='activity'||tabletLayout)remoteMailLoad('latest');
  window.OrreryMobileTerminal?.refreshAgent?.();
  window.OrreryMobileConversation?.refreshProfiles?.();
@@ -768,6 +769,7 @@ function render(data){
  if(snapshot&&(snapshot.timeline.scope!==data.timeline.scope||
      snapshot.capabilities?.mail_node_history!==data.capabilities?.mail_node_history))nodeReader?.clear();
  snapshot=data;receivedAt=performance.now();
+ window.OrreryStickers?.observe(data.stickers);
  window.OrreryMobileTerminal?.restore?.();
  window.OrreryMobileTerminal?.refreshAgent?.();
  // The displayed roster is the projection's graph.nodes + agents union.
@@ -1215,9 +1217,13 @@ function initGraphFullscreen(){
  let active=false,nativeOwned=false,generation=0,sequence=0,entry=0,scroll=null;
  let oldRestoration=null,size=network.dimensions();
  const ownHistory=()=>entry&&history.state?.orreryGraphFullscreen===entry;
- const closeTop=()=>{
+ const closeTop=(peel=false)=>{
   const dialogs=[...document.querySelectorAll('dialog[open]')],top=dialogs.at(-1);
-  if(top){if(top.id==='terminal-sheet')window.OrreryMobileTerminal.close();else top.close();return true;}
+  if(top){
+   if(top.id==='terminal-sheet'){if(!peel||!window.OrreryMobileTerminal.dismissLayer?.())window.OrreryMobileTerminal.close();}
+   else top.close();
+   return true;
+  }
   if(!$('#settings').hidden){settings(false);return true;}
   if(graphMenus.some(details=>details.open)){closeGraphMenus();return true;}
   if(!$('#graph-search').hidden){setGraphSearch(false);graphToolFocus();return true;}
@@ -1273,14 +1279,16 @@ function initGraphFullscreen(){
  }
  button.onclick=()=>active?exit():enter();
  window.addEventListener('popstate',()=>{
-  if(!active)return;
+  // popstate listeners on window share AT_TARGET order regardless of capture;
+  // let the Reader handle its own back entry and inner layers first.
+  if(!active||window.OrreryMobileTerminal?.handlesBack?.())return;
   // Back closes the foreground sheet first, retaining the graph mode entry.
   if(closeTop()){history.pushState({orreryGraphFullscreen:entry},'');return;}
   exit(false);
  });
  document.addEventListener('keydown',e=>{
   if(!active||e.key!=='Escape')return;e.preventDefault();e.stopImmediatePropagation();
-  if(!closeTop())exit();
+  if(!closeTop(true))exit();
  },true);
  document.addEventListener('fullscreenchange',()=>{
   if(document.fullscreenElement===document.body){if(active){nativeOwned=true;root.dataset.graphDisplay='native';}return;}
@@ -1318,7 +1326,7 @@ const busy=()=>['sending','preparing'].includes(phase);
 const canReview=()=>phase==='editing'||phase==='refused';
 const fresh=()=>capability?.api===34;
 const hasPanePicker=()=>!fresh()&&choices.length>1;
-const ref=value=>value&&/^[a-f0-9]{32}$/.test(value.mail_instance_id)&&Number.isSafeInteger(value.mail_agent_id)&&value.mail_agent_id>0?{mail_instance_id:value.mail_instance_id,mail_agent_id:value.mail_agent_id}:null;
+const ref=value=>value&&typeof value.mail_instance_id==='string'&&/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.test(value.mail_instance_id)&&Number.isSafeInteger(value.mail_agent_id)&&value.mail_agent_id>0?{mail_instance_id:value.mail_instance_id,mail_agent_id:value.mail_agent_id}:null;
 const rowRef=row=>ref({mail_instance_id:row.dataset.mailInstanceId,mail_agent_id:Number(row.dataset.mailAgentId)});
 function rowMailNode(row){
  const {agentName:name,nodeKind:node_kind,mailInstanceId:mail_instance_id,mailAgentId}=row.dataset;
@@ -2779,7 +2787,7 @@ function readerBar(){
  const icons={conversation:['Conversation','M3 4h6l3 2 3-2h6v15h-6l-3 2-3-2H3z M12 6v15'],terminal:['Terminal','m5 7 5 5-5 5 M13 17h6'],close:['Close Conversation','m6 6 12 12 M18 6 6 18']};
  for(const value of ['conversation','terminal','close']){
   if(value==='terminal'&&!enabled)continue;
-  const [label,path]=icons[value],b=action('','reader-icon '+(value==='close'?'terminal-close':''),()=>value==='close'?close():switchTab(value));b.setAttribute('aria-label',label);b.title=label;
+  const [label,path]=icons[value],b=action('','reader-icon '+(value==='close'?'terminal-close':''),()=>value==='close'?(tab==='conversation'&&conversation()?.dismissPreview?.()?undefined:close()):switchTab(value));b.setAttribute('aria-label',label);b.title=label;
   const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),line=document.createElementNS('http://www.w3.org/2000/svg','path');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');line.setAttribute('d',path);svg.append(line);b.append(svg);
   if(['conversation','terminal'].includes(value)){b.setAttribute('aria-pressed',String(tab===value));b.disabled=busy();}
   bar.append(b);
@@ -3152,7 +3160,7 @@ function resumeView(){
 function startPane(){if(startupReady&&!sheet.open&&!document.hidden&&(enabled||history))open(pane.name,pane.identity,'conversation');}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseView();else if(paused){paused=false;resumeView();}else if(pane)startPane();else restoreSavedView();});
 window.addEventListener('pagehide',()=>{rememberView();close(true,true);},true);
-window.OrreryMobileTerminal={open,close,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,refreshAgent:()=>{q('.reader-input-bar')?.refreshPrimary?.();sendOptions?.refresh();},canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
+window.OrreryMobileTerminal={open,close,dismissLayer,handlesBack:()=>backClosing||sheet.open&&backEntry,current:()=>name,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,refreshAgent:()=>{q('.reader-input-bar')?.refreshPrimary?.();sendOptions?.refresh();},canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
  canLeave:()=>!busy()&&phase!=='unknown'&&!attachmentController};entries();
 const historyChecked=window.OrreryMobileConversation?window.OrreryMobileConversation.enabled():Promise.resolve(false);
 historyChecked.then(value=>{if(value!==true)return;history=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=enabled?'History · Terminal':'History enabled';entries();});

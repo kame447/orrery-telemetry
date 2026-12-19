@@ -139,6 +139,17 @@ def tool_refusal_block():
 def render(provider, template, install, project, renderer=CURRENT_RENDERER, *, instance=False):
     if provider in ('harness', 'gemini'):
         template = harness_template(template, instance=instance)
+    if provider == 'harness':
+        # Keep installed Gemini managed blocks byte-for-byte while shortening launch guidance.
+        template = template.replace(
+            b'# Applicability\n\nUse the canonical task or runtime binding for identity, program and model.\n'
+            b'Stay on task; keep your identity. If identity or connection is unresolved,\n'
+            b'stop coordination; report the exact failure to your parent (operator if\n'
+            b'standalone). Editing guards apply.\n',
+            b'# Applicability\n\nUse canonical task or runtime binding for identity, program and model.\n'
+            b'Stay on task; keep your identity. Unresolved identity or connection: stop\n'
+            b'coordination; report the exact failure to your parent (standalone: operator).\n'
+            b'Editing guards apply.\n', 1)
     if renderer == 'legacy-sed-v1':
         # These are the actual released sed replacement rules (including '&',
         # backslashes and the delimiter). A sed error cannot prove provenance.
@@ -154,6 +165,20 @@ def render(provider, template, install, project, renderer=CURRENT_RENDERER, *, i
         for key, text in MESSAGES.items():
             body = body.replace(('__ORRERY_' + key.upper().replace('-', '_') + '__').encode(), text.encode())
     return BEGIN[provider] + b'\n' + body + (b'' if body.endswith(b'\n') else b'\n') + END + b'\n'
+
+
+def previous_sticker_templates(template):
+    """Reconstruct only the earlier managed layouts of the sticker guidance.
+
+    Without it, the trial wording, and the wording before `close=true`.
+    """
+    intro = b'## Reading Notifications\n\n'
+    previous = template.replace(intro, intro + b'A mail notification injected into your session comes in three shapes. Read\nthe shape before deciding whether to call `fetch_inbox`:\n\n', 1)
+    released = b'## Asking the user\n\nWhen asking the user to choose or act, call `send_sticker` once if available (non-sensitive summary only). Always ask in chat, even on failure.'
+    section = b'## Asking the user\n\nFor user decisions or actions, call `send_sticker` once if available (non-sensitive summary only). Always ask in chat, even on failure. Answered elsewhere? Reuse `request_id` with `close=true`.\n\n'
+    return (previous.replace(section, b'', 1),
+            previous.replace(section, b'Decisions/actions require chat. Try available `send_sticker` (non-sensitive). Continue on failure.\n\n', 1),
+            template.replace(section, released + b'\n\n', 1))
 
 
 def _without_identity_diagnostics(template):
@@ -179,7 +204,7 @@ def _replace_section(template, headings, content):
     return template[:section.start] + content + template[section.stop:]
 
 
-def _instance_provider_template(catalog, provider, project_template):
+def _legacy_instance_provider_template(catalog, provider, project_template):
     archived = next(item['template'].encode() for item in catalog
                     if item['provider'] == provider and item.get('scope_mode') == 'instance')
     template = _without_identity_diagnostics(archived)
@@ -190,6 +215,28 @@ def _instance_provider_template(catalog, provider, project_template):
     return _replace_section(template, _READING_NOTIFICATIONS, reading)
 
 
+def _instance_provider_template(catalog, provider, project_template):
+    previous = _legacy_instance_provider_template(catalog, provider, project_template)
+    return _with_current_delegation(previous, provider, project_template)
+
+
+def _with_current_delegation(template, provider, project_template):
+    # Keep historical reconstruction byte-exact. Only live instructions follow
+    # the current provider's delegation rule and skill listing.
+    end = b'## File reservations' if provider == 'codex' else b'## Deterministic daemon development'
+    rule = (b'- Delegation is one instance of ', end)
+    guidance = project_template[_section_slice(project_template, rule)].rstrip()
+    guidance += (b'\n  When finished, use `POST /api/exit` only for your explicitly identified child,\n'
+                 b'  confirm its state and leave retirement to cleanup.\n\n')
+    template = _replace_section(template, rule, guidance)
+    if provider == 'codex':
+        skill = (b'- **delegate**', b'- **log**')
+        template = _replace_section(template, skill, project_template[_section_slice(project_template, skill)])
+    return template.replace(
+        b' (Pre-registering a **child** with `agentstack-preregister-child` is a different identity'
+        b' and stays allowed; see the delegate skill.)', b'', 1)
+
+
 def _archived_coordination_templates(catalog, item):
     # These releases changed only coordination guidance from the earlier
     # literal-v3 blocks. Reuse the archived bytes and verify both scope IDs.
@@ -198,7 +245,7 @@ def _archived_coordination_templates(catalog, item):
                 if record['provider'] == provider and record['template_id'] == item['base_template_id'])
     project = _replace_section(_without_identity_diagnostics(base), _COORDINATION,
                                item['coordination'].encode())
-    instance = _instance_provider_template(catalog, provider, project)
+    instance = _legacy_instance_provider_template(catalog, provider, project)
     templates = []
     for template, expected in ((project, item['template_id']), (instance, item['instance_template_id'])):
         if sha(template) != expected:
@@ -557,9 +604,12 @@ class Engine:
         self.template_home = Path(self.env.get('AGENTSTACK_TEMPLATE_HOME') or self.install)
         self.project_template = (self.template_home / provider / name).read_bytes()
         self.template = self.project_template
+        self.previous_instance_templates = ()
         self.catalog = json.loads(Path(__file__).with_name('instruction_templates.json').read_bytes())
         if instance_scope_active(self.install):
-            self.template = _instance_provider_template(self.catalog, provider, self.project_template)
+            previous = _legacy_instance_provider_template(self.catalog, provider, self.project_template)
+            self.previous_instance_templates = (previous, *previous_sticker_templates(previous))
+            self.template = _with_current_delegation(previous, provider, self.project_template)
             self.project = ''
         self.block = render(provider, self.template, str(self.install), self.project)
         self.target_entry, _ = snapshot(self.target)
@@ -591,7 +641,10 @@ class Engine:
         candidates = sorted({self.project, self.legacy_project, str(path.parent), ''})
         templates = ([{'template_id': sha(template), 'template': template.decode(),
                        'renderer_id': CURRENT_RENDERER}
-                      for template in dict.fromkeys((self.template, self.project_template))]
+                      for template in dict.fromkeys((self.template, self.project_template,
+                                                     *self.previous_instance_templates,
+                                                     *previous_sticker_templates(self.template),
+                                                     *previous_sticker_templates(self.project_template)))]
                      if provider == self.provider else [])
         for item in self.catalog:
             if item['provider'] != provider:

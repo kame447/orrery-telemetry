@@ -1,9 +1,9 @@
 # Applicability
 
-Use your canonical task or runtime binding for identity, program and model.
-Stay within the assigned task and use your existing identity. If identity or
-connection is unresolved, stop coordination and report the exact failure to
-your parent or, when standalone, the operator. Editing guards still apply.
+Use the canonical task or runtime binding for identity, program and model.
+Stay on task; keep your identity. If identity or connection is unresolved,
+stop coordination; report the exact failure to your parent (operator if
+standalone). Editing guards apply.
 
 ## Coordination (ORRERY Mail)
 
@@ -42,8 +42,8 @@ guards.
 
 After sending your completion report or a question that blocks your work, end your turn and keep the session open. Replies arrive as ORRERY Mail notifications. Do not wait in a sleep loop.
 
-Use a documented wait or save progress and end the turn. Do not use fetch
-polling, custom watchers or pane input to wait for or deliver messages.
+Use documented waits or end after saving progress. No fetch polling, custom
+watchers or pane input for message coordination.
 
 <!-- include: ## Reading Notifications UNTIL ## Skills -->
 

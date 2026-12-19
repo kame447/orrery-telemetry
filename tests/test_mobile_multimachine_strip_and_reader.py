@@ -232,6 +232,7 @@ def test_mobile_peer_relay_forwards_allowlisted_routes_and_preserves_binary_rang
                 "path": self.path,
                 "steer": self.headers.get("X-Orrery-Steer"),
                 "mobile_steer": self.headers.get("X-ORRERY-Mobile-Steer"),
+                "mobile_instance_identity": self.headers.get("X-ORRERY-Mobile-Instance-Identity"),
                 "echo": json.loads(body.decode("utf-8")) if body else None,
             }).encode("utf-8")
             self.send_response(200)
@@ -311,18 +312,31 @@ def test_mobile_peer_relay_forwards_allowlisted_routes_and_preserves_binary_rang
                 f"/view/conversation/detail?name=RemoteWorker&ref={'b' * 32}",
                 "/view/terminal",
             ):
-                hdr_in = {"X-ORRERY-Mobile-Steer": "1"} if tail == "/view/terminal" else None
+                hdr_in = {"X-ORRERY-Mobile-Steer": "1", "X-ORRERY-Mobile-Instance-Identity": "1"} if tail == "/view/terminal" else None
                 st, _, raw = _mobile_req(port, f"/view/peer-relay/host-b{tail}", headers=hdr_in)
                 assert st == 200
                 data = json.loads(raw.decode("utf-8"))
                 assert data["path"] == f"/api/peer-relay/host-b{tail}"
                 if tail == "/view/terminal":
                     assert data["mobile_steer"] == "1"
+                    assert data["mobile_instance_identity"] == "1"
+
+            # Invalid or disallowed-path X-ORRERY-Mobile-Instance-Identity header on peer-relay fails closed before upstream.
+            for method, tail, hdrs in (
+                ("GET", "/view/terminal", {"X-ORRERY-Mobile-Instance-Identity": "0"}),
+                ("GET", "/view/terminal", {"X-ORRERY-Mobile-Instance-Identity": " 1 "}),
+                ("GET", "/view/history", {"X-ORRERY-Mobile-Instance-Identity": "1"}),
+                ("POST", "/view/terminal/session", {"X-ORRERY-Mobile-Instance-Identity": "1"}),
+                ("POST", "/view/terminal/steer", {"X-ORRERY-Mobile-Instance-Identity": "1"}),
+            ):
+                body = json.dumps({"ok": True}).encode("utf-8") if method == "POST" else None
+                st, _, _ = _mobile_req(port, f"/view/peer-relay/host-b{tail}", method=method, body=body, headers=hdrs)
+                assert st == 400, f"mobile_relay peer-relay should reject {method} {tail} with {hdrs}"
 
             # POST allowlisted terminal & document routes including steer/attachments
             for tail, extra in (
                 ("/view/conversation/document", {}),
-                ("/view/terminal/targets", {}),
+                ("/view/terminal/targets", {"X-ORRERY-Mobile-Instance-Identity": "1"}),
                 ("/view/terminal/preview", {}),
                 ("/view/terminal/prepare", {"X-ORRERY-Mobile-Steer": "1"}),
                 ("/view/terminal/commit", {"X-ORRERY-Mobile-Steer": "1"}),
@@ -351,6 +365,8 @@ def test_mobile_peer_relay_forwards_allowlisted_routes_and_preserves_binary_rang
                 if "X-Orrery-Steer" in extra:
                     assert data["steer"] == "1"
                     assert data["mobile_steer"] == "1"
+                if "X-ORRERY-Mobile-Instance-Identity" in extra:
+                    assert data["mobile_instance_identity"] == "1"
 
             # Origin / owner headers were stripped before hitting loopback server.py
             for _, _, hdrs_sent, _ in recorded:
@@ -521,8 +537,8 @@ def test_peer_relay_allows_scoped_session_controls_for_remote_exit() -> None:
         assert "/view/terminal/session" in paths
 
 
-def test_mobile_ui_count_strip_grouped_headers_and_remote_reader_wiring() -> None:
-    got = _node(
+def _mobile_ui(script: str, *, before_start: str = "") -> dict:
+    return _node(
         """
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -893,7 +909,9 @@ sandbox.globalThis = sandbox;
 sandbox.window.OrreryMobileComets = { MailComets: class { update() {} raise() {} placeCaptions() {} pause() {} } };
 sandbox.window.OrreryMobileSteps = { mount: () => ({ sync: () => new Set(), activity: () => false, needsSync: () => false, closeDetails: () => {}, reset: () => {} }) };
 
-vm.createContext(sandbox);
+vm.createContext(sandbox);"""
+        + before_start
+        + """
 for (const file of [
   'dashboard/network_core.js',
   'dashboard/local_model_makers.js',
@@ -903,7 +921,77 @@ for (const file of [
   'dashboard/mobile/mobile.js',
 ]) {
   vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, {filename: file});
-}
+}"""
+        + script
+    )
+
+
+@pytest.mark.parametrize("input_kind", ["keyboard", "mouse", "touch"])
+def test_mobile_workspace_avoids_offering_mail_nodes_as_terminal_panes(input_kind):
+    got = _mobile_ui(
+        """
+(async () => {
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+  makeId('button', 'mobile-theme').before = item => root.append(item);
+  makeId('svg', '', 'icon-library');
+  makeId('span', '', 'graph-toolbar-actions');
+  let ready;
+  sandbox.document.addEventListener = (type, callback) => { if (type === 'orrery-mobile-input-ready') ready = callback; };
+  vm.runInContext(fs.readFileSync('dashboard/mobile/workspace.js', 'utf8'), sandbox);
+  ready();
+  const button = title => root.querySelectorAll('button').find(b => b.title === title);
+  button('Open agent workspace').click();
+  const names = root.querySelectorAll('.workspace-roster input').map(mark => mark.dataset.agent);
+  button('Select from the graph').click();
+  root.querySelectorAll('[data-mode]').find(b => b.dataset.mode === 'all').click();
+  const click = name => {
+    const target = root.querySelectorAll('#gsvg .node').find(n => n.dataset.name === name);
+    if (inputKind === 'keyboard') {
+      target.dispatchEvent({type:'keydown', key:'Enter', preventDefault:()=>{}});
+      return;
+    }
+    const svg = root.querySelector('#gsvg');
+    sandbox.document.elementFromPoint = () => target;
+    const pointer = {target, button:0, clientX:50, clientY:100, pointerId:1, pointerType:inputKind, preventDefault:()=>{}};
+    svg.dispatchEvent({...pointer, type:'pointerdown'});
+    svg.dispatchEvent({...pointer, type:'pointerup'});
+  };
+  const apply = root.querySelector('.workspace-tools .workspace-commit');
+  click('FixtureMCP');
+  const blocked = apply.disabled;
+  click('LocalWaiter');
+  const ambiguousBlocked = apply.disabled;
+  click('LocalAlpha');
+  const accepted = !apply.disabled && apply.textContent === 'Open 1';
+  // The roster can update between tapping a node and confirming the selection.
+  localSnapPayload.agents.find(a => a.name === 'LocalAlpha').node_kind = 'external_mcp';
+  apply.click();
+  const staleBlocked = apply.disabled && !root.querySelector('.workspace-reader-frame');
+  button('Cancel graph selection').click();
+  button('Open agent workspace').click();
+  const normal = root.querySelectorAll('.workspace-roster input').find(input => input.dataset.agent === 'LocalWaiter');
+  normal.checked = true;
+  normal.onchange();
+  root.querySelector('.workspace-picker-actions .workspace-commit').click();
+  const frame = root.querySelector('.workspace-reader-frame');
+  const binding = frame && sandbox.OrreryMobileWorkspace.viewFor(frame);
+  const explicitOrdinary = binding?.name === 'LocalWaiter' && binding.identity?.mail_agent_id === 2;
+  console.log(JSON.stringify({names, blocked, ambiguousBlocked, accepted, staleBlocked, explicitOrdinary}));
+})();
+""",
+        before_start="const inputKind = " + json.dumps(input_kind) + ";" + """
+localSnapPayload.agents.push({name:'LocalWaiter', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:43});
+localSnapPayload.agents.push({name:'FixtureMCP', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:42});
+""",
+    )
+    assert got == {"names": ["LocalAlpha", "LocalWaiter"], "blocked": True, "ambiguousBlocked": True, "accepted": True, "staleBlocked": True, "explicitOrdinary": True}
+
+
+def test_mobile_ui_count_strip_grouped_headers_and_remote_reader_wiring() -> None:
+    got = _mobile_ui(
+        """
 
 (async () => {
   for (let i = 0; i < 15; i++) await Promise.resolve();
