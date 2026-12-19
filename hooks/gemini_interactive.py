@@ -1658,7 +1658,7 @@ def _run_guard_hooks(checks, payload, cwd, *, overwrite=None):
                 if reason.partition("\n")[0] == (
                         "AGENT IDENTITY CONFLICT (check-agent-registered): "
                         "more than one identity claims this session."):
-                    message = "ORRERY found conflicting identities for this session"
+                    message = "ORRERY could not verify a single registered identity for this session"
                 if message:
                     return {"decision": "deny", "reason": f"{message} ({hook})"}
             return {"decision": "deny", "reason": f"ORRERY blocked this action ({hook})"}

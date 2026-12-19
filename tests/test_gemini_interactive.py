@@ -579,7 +579,7 @@ def test_shared_child_checks_existing_external_ancestors(tmp_path, monkeypatch, 
     ("FRESH PROXY: FRESH_LAUNCH_RECEIPT_MISMATCH\nfixture-private-context",
      "ORRERY blocked this action"),
     ("AGENT IDENTITY CONFLICT (check-agent-registered): more than one identity claims this session."
-     "\nfixture-private-context", "ORRERY found conflicting identities for this session"),
+     "\nfixture-private-context", "ORRERY could not verify a single registered identity for this session"),
     ("AGENT IDENTITY CONFLICT (check-agent-registered): fixture-private-context",
      "ORRERY blocked this action"),
     ("fixture-private-context", "ORRERY blocked this action"),
