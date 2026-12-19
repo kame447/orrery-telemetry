@@ -914,6 +914,7 @@ vm.createContext(sandbox);"""
         + """
 for (const file of [
   'dashboard/network_core.js',
+  'dashboard/mail_node_reader.js',
   'dashboard/local_model_makers.js',
   'dashboard/network_node.js',
   'dashboard/mobile/network_view.js',
@@ -924,6 +925,75 @@ for (const file of [
 }"""
         + script
     )
+
+
+@pytest.mark.parametrize("saved_name, capability", [("FixtureMCP", True), ("LocalAlpha", True), ("FixtureMCP", False)])
+def test_mobile_legacy_resume_and_notification_do_not_mount_a_mail_node_as_a_pane(saved_name, capability):
+    got = _mobile_ui(
+        """
+(async () => {
+  const sheet = root.querySelector('#terminal-sheet');
+  const settle = async () => { for (let i = 0; i < 25; i++) await Promise.resolve(); };
+  await settle();
+  const earlyOpen = sheet.open;
+  releaseRoster();
+  await settle();
+  const resumed = {open: sheet.open, title: sheet.querySelector('#terminal-title')?.textContent, forgotten};
+  if (sheet.open) sandbox.OrreryMobileTerminal.close();
+  sandbox.location.hash = '#notify=FixtureMCP';
+  sandbox.OrreryMobileTerminal.restore();
+  await settle();
+  const notified = {open: sheet.open, hash: sandbox.location.hash, message: root.querySelector('#graph-reader-status').textContent};
+  const requestsBeforeClick = fetchedUrls.filter(x => x.url.includes('FixtureMCP') ||
+    x.url.includes('/mail/node-history') || x.body?.name === 'FixtureMCP');
+  root.querySelectorAll('[data-mode]').find(b => b.dataset.mode === 'all').click();
+  const node = root.querySelectorAll('#gsvg .node').find(n => n.dataset.name === 'FixtureMCP');
+  node.dispatchEvent({type:'keydown', key:'Enter', preventDefault:()=>{}});
+  await settle();
+  const clicked = {modal:root.querySelector('#mail-node-reader')?.open, terminal:sheet.open,
+    body:root.querySelector('.mail-node-body')?.textContent || null,
+    queries:fetchedUrls.filter(x => x.url.includes('/mail/node-history')).map(x => x.url)};
+  console.log(JSON.stringify({earlyOpen, resumed, notified, requestsBeforeClick, clicked}));
+})();
+""",
+        before_start="const [savedName, capability] = " + json.dumps([saved_name, capability]) + ";" + """
+let forgotten = false, releaseRoster;
+const delayed = new Promise(resolve => { releaseRoster = resolve; });
+sandbox.sessionStorage = {
+  getItem: key => key === 'orrery-mobile-view-v1' ? JSON.stringify({agent:savedName,tab:'conversation'}) : null,
+  setItem: () => {}, removeItem: key => { if (key === 'orrery-mobile-view-v1') forgotten = true; },
+};
+sandbox.history.replaceState = (_state, _title, url) => { sandbox.location.hash = new URL(url, sandbox.location.href).hash; };
+localSnapPayload.capabilities = capability ? {mail_node_history: 1} : {};
+localSnapPayload.agents.push({name:'FixtureMCP', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:42});
+const originalFetch = sandbox.fetch;
+sandbox.fetch = async (url, opts) => {
+  if (url.startsWith('/view/snapshot')) await delayed;
+  if (url.startsWith('/view/mail/node-history?')) {
+    fetchedUrls.push({url});
+    return {ok:true, json:async () => ({
+      ok:true, target:{mail_instance_id:'b'.repeat(32),mail_agent_id:42}, next_cursor:null,
+      messages:[{direction:'outgoing', sender:{name:'FixtureMCP'}, recipients:[], body_md:'Fixture body'}],
+    })};
+  }
+  return originalFetch(url, opts);
+};
+""",
+    )
+    assert not got["earlyOpen"]
+    if saved_name == "FixtureMCP":
+        assert got["resumed"] == {"open": False, "forgotten": True}
+    else:
+        assert got["resumed"] == {"open": True, "title": "LocalAlpha", "forgotten": False}
+    assert not got["notified"]["open"] and "Graph" in got["notified"]["message"]
+    assert got["notified"]["hash"] == ""
+    assert not got["requestsBeforeClick"]
+    assert got["clicked"] == {
+        "modal": True, "terminal": False,
+        "body": "Fixture body" if capability else None,
+        "queries": ["/view/mail/node-history?mail_instance_id=" + "b" * 32 + "&mail_agent_id=42"] if capability else [],
+    }
 
 
 @pytest.mark.parametrize("input_kind", ["keyboard", "mouse", "touch"])
