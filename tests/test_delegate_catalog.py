@@ -4,6 +4,7 @@ import sys
 import threading
 import urllib.request
 from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
 
 from dashboard import provider_server as server
 
@@ -18,6 +19,15 @@ def test_models_view_keeps_providers_and_skips_picker(monkeypatch):
     monkeypatch.setattr(server._standard_catalog_module(), "discover_catalog", lambda *a, **kw: native)
     monkeypatch.setattr(server.codex_models, "provider_catalog", lambda: {"id": "codex"})
     calls = []
+    account_calls = []
+
+    def named_accounts():
+        account_calls.append(True)
+        return [SimpleNamespace(provider_name="codex:fixture")]
+
+    monkeypatch.setattr(server, "FRESH_MODE", False)
+    monkeypatch.setattr(server, "GLOBAL_MODE", False)
+    monkeypatch.setattr(server, "named_codex_providers", named_accounts)
 
     def picker(has_native):
         calls.append(has_native)
@@ -32,10 +42,13 @@ def test_models_view_keeps_providers_and_skips_picker(monkeypatch):
             with urllib.request.urlopen(url + "?view=models", timeout=5) as response:
                 compact = json.load(response)
             assert calls == []
+            assert account_calls == []
             assert set(compact) == {"api", "models", "default_model", "providers"}
             with urllib.request.urlopen(url, timeout=5) as response:
                 full = json.load(response)
             assert calls == [True]
+            assert account_calls == [True]
+            assert full["codex_accounts"] == ["fixture"]
             assert "names" in full and "browser_modes" in full
             assert compact["providers"] == full["providers"]
             assert [item["id"] for item in compact["providers"]] == ["claude", "codex", "fixture", "gemini"]

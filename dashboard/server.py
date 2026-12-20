@@ -15046,7 +15046,10 @@ def spawn_names_payload(*, models_only=False) -> dict:
     return {
         **({} if models_only else _spawn_picker_fields(bool(local_catalog))),
         "api": API_GENERATION,
-        "codex_accounts": [p.provider_name.removeprefix("codex:") for p in named_codex_providers()] if not (FRESH_MODE or GLOBAL_MODE) else [],
+        **({} if models_only else {
+            "codex_accounts": [p.provider_name.removeprefix("codex:") for p in named_codex_providers()]
+            if not (FRESH_MODE or GLOBAL_MODE) else [],
+        }),
         "models": list(claude_models),
         "default_model": claude_default,
         "providers": [
