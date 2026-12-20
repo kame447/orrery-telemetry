@@ -4428,7 +4428,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             if (Path(RUNTIME_DIR) / "external-mcp").is_dir():
                 selected = con.execute("SELECT id FROM projects WHERE human_key=?", (project_key,)).fetchone()
                 if selected is not None:
-                    external_instance, external_ids = external_mcp.project_bindings(con, RUNTIME_DIR, selected[0])
+                    external_instance, external_ids = external_mcp.project_bindings(
+                        con, RUNTIME_DIR, selected[0], for_display=True)
             # 既定は過去30日に絞って historical noise を除外（全件出すと deck が
             # 飽和する）。DECK の history セレクタが 7d / 30d / all を選ぶ。
             retired_at = "a.retired_at" if _has_retired_at() else "NULL"
@@ -4509,8 +4510,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 if row["category"] in {"retired", "gone"} and pane_row is None and r["name"] not in codex_apps:
                     history_owners[id(row)] = (r["id"], r["retired_at"])
                 if external:
-                    row.update(external, terminal=False, running=False,
-                               category="retired" if retired else "gone")
+                    external_mcp.apply_display_fields(row, external)
+                    row.update(terminal=False, running=False, category="retired" if retired else "gone")
                 if pane_row is None:
                     rows.append(row)
                 else:
@@ -5961,7 +5962,7 @@ def graph_payload(days: float, show_all: bool) -> dict:
     annots = _annotations()       # {agent: {role, group, task?}}（mtime キャッシュ）
     substitutions = _name_substitutions()  # {registered: requested}
     fn = [
-        {**{k: v for k, v in n.items() if k != "_mail_agent_id"},
+        {**{k: v for k, v in n.items() if k not in {"_mail_agent_id", "_external_mcp_display_provider"}},
          "rel": _rel(n["last_active"], mx) if n["last_active"] else "—",
          "deliv": len(didx.get(n["name"], [])),
          "annot": annots.get(n["name"]),
@@ -5978,8 +5979,11 @@ def graph_payload(days: float, show_all: bool) -> dict:
          # 窓: 稼働中のセッションを優先し、モデル文字列で補完
          "ctx_window": (lv.get("ctx_window") if n.get("program") in harness_runtime.HARNESSES
                         else lv.get("ctx_window") or _ctx_window(n.get("model"))),
-         **_agent_model_fields(lv.get("pane_model"), n.get("model"), n.get("program"),
-                               registered_display=_display_gpt_model(n.get("model")) or n.get("model"))}
+         **(model_fields := _agent_model_fields(lv.get("pane_model"), n.get("model"), n.get("program"),
+                                                registered_display=_display_gpt_model(n.get("model")) or n.get("model"))),
+         **({"provider": "openai" if n.get("_external_mcp_display_provider") == "openai" else ""}
+            if n.get("node_kind") == external_mcp.NODE_KIND and
+            (model_fields["provider"] == "openai" or n.get("_external_mcp_display_provider") == "openai") else {})}
         for n in nodes
         if n["name"] in keep
     ]

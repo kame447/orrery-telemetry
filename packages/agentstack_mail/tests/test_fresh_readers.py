@@ -326,6 +326,52 @@ def test_fresh_http_reader_scope_changes_with_viewer_in_same_instance(tmp_path, 
     asyncio.run(run())
 
 
+def test_fresh_roster_and_graph_brand_only_bound_chatgpt_mcp_identity(tmp_path):
+    from test_fresh_client import prepare
+    from test_fresh_mail import state
+
+    async def run():
+        async with state(tmp_path) as (runtime, people):
+            client = await prepare(runtime, people[0])
+            backend = Backend(client.path, ROOT)
+            instance = runtime.config['instance_id']
+            target, generic = (person['agent_id'] for person in people[1:])
+            records = runtime.root / 'external-mcp'
+            records.mkdir(mode=0o700)
+
+            def mark(name, aid, bound_instance):
+                path = records / name
+                path.write_text(json.dumps(dict(kind='orrery-external-mcp-node-v1', node_kind='external_mcp',
+                    scope_mode='fresh', mail_instance_id=bound_instance, mail_agent_id=aid, project_id=None)))
+                path.chmod(0o600)
+
+            async def views():
+                return ((await backend.roster(), 'agents'),
+                        (await backend.read('/api/graph', dict(all='1')), 'nodes'))
+
+            mark('fixture.json', generic, instance)
+            mark('chatgpt-mcp.json', target, '0' * 32 if instance != '0' * 32 else '1' * 32)
+            before = await views()
+            mark('chatgpt-mcp.json', target, instance)
+            after = await views()
+            for (old, key), (new, _) in zip(before, after, strict=True):
+                assert old['mail_reader_scope'] == new['mail_reader_scope']
+                old_rows = {row['mail_agent_id']: row for row in old[key]}
+                new_rows = {row['mail_agent_id']: row for row in new[key]}
+                assert old_rows.keys() == new_rows.keys()
+                assert old_rows[target].get('node_kind') is None
+                assert old_rows[target].get('provider') != 'openai'
+                assert new_rows[target]['node_kind'] == 'external_mcp'
+                assert {aid for aid, row in new_rows.items() if row.get('provider') == 'openai'} == {target}
+                for rows in (old_rows, new_rows):
+                    for aid in (target, generic):
+                        assert (rows[aid]['mail_instance_id'], rows[aid]['mail_agent_id']) == (instance, aid)
+                    assert rows[generic]['node_kind'] == 'external_mcp'
+                    assert rows[generic].get('provider') != 'openai'
+                assert new_rows[generic].get('provider') == old_rows[generic].get('provider')
+    asyncio.run(run())
+
+
 def test_fresh_mcp_node_route_uses_bound_instance_and_does_not_consume_mail(tmp_path, monkeypatch):
     async def run():
         async with live(tmp_path) as (runtime, people, parent, _):
