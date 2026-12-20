@@ -114,6 +114,7 @@ CHILD_RESUME_RETENTION_DAYS_SETTING="${AGENTSTACK_CHILD_RESUME_RETENTION_DAYS:-}
 # command worked from a shell (2026-09-08). Resolve it here, in the operator's
 # shell, and persist it: explicit > installed env.sh > `command -v codex`.
 CODEX_BIN_SETTING="${AGENTSTACK_CODEX_BIN:-}"
+CODEX_ACCOUNTS_DIR_SETTING="${AGENTSTACK_CODEX_ACCOUNTS_DIR:-}"
 # WSL only: whether the dashboard keeps the distro running while agents work
 # (dashboard/wsl_anchor.py). Same lifecycle: explicit > installed env.sh > 1.
 WSL_ANCHOR_SETTING="${AGENTSTACK_WSL_ANCHOR:-}"
@@ -845,6 +846,8 @@ resolve_setting CODEX_CHILD_CONFIG_OVERLAY_SETTING AGENTSTACK_CODEX_CHILD_CONFIG
 resolve_setting CODEX_NETWORK_SETTING AGENTSTACK_CODEX_NETWORK on
 resolve_setting CHILD_DEFAULT_TOOLS_SETTING AGENTSTACK_CHILD_DEFAULT_TOOLS
 resolve_setting CODEX_ADD_DIRS_SETTING AGENTSTACK_CODEX_ADD_DIRS
+resolve_setting CODEX_ACCOUNTS_DIR_SETTING AGENTSTACK_CODEX_ACCOUNTS_DIR "" found
+export AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR="$CODEX_ACCOUNTS_DIR_SETTING"
 resolve_setting CHILD_RESUME_RETENTION_DAYS_SETTING AGENTSTACK_CHILD_RESUME_RETENTION_DAYS 30
 resolve_setting WSL_ANCHOR_SETTING AGENTSTACK_WSL_ANCHOR 1
 case "$WSL_ANCHOR_SETTING" in
@@ -3119,6 +3122,7 @@ PY
     cp "$REPO_ROOT/bin/agentstack-await-reply" "$BIN_DIR/agentstack-await-reply"
     # Stickers for raw/direct agents, which may not read their own token file.
     cp "$REPO_ROOT/bin/agentstack-sticker" "$BIN_DIR/agentstack-sticker"
+    cp "$REPO_ROOT/bin/agentstack-idle-wait" "$BIN_DIR/agentstack-idle-wait"
     # Phone access helper; it creates no launchd job until the person turns
     # Phone access on (in Settings or with `agentstack-mobile apply`).
     cp "$REPO_ROOT/bin/agentstack-mobile" "$BIN_DIR/agentstack-mobile"
@@ -3136,7 +3140,7 @@ PY
       "$BIN_DIR/agentstack-merge-claude-mcp" \
       "$BIN_DIR/agent-start" "$BIN_DIR/agent-start-codex" "$BIN_DIR/agentstack-reregister" "$BIN_DIR/agentstack-enroll" \
       "$BIN_DIR/agentstack-persistent" "$BIN_DIR/agentstack-persistent-deliver" \
-      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-sticker" "$BIN_DIR/agentstack-mobile" \
+      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-sticker" "$BIN_DIR/agentstack-mobile" "$BIN_DIR/agentstack-idle-wait" \
       "$BIN_DIR/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-resume" "$BIN_DIR/agentstack-purge-child-resume" "$BIN_DIR/agentstack-codex-setup" "$BIN_DIR/agentstack-claude-setup" \
       "$BIN_DIR/agentstack-mailctl" "$BIN_DIR/agentstack-peer-mail" "$BIN_DIR/agentstack-protected-roots"
   fi
@@ -3657,6 +3661,7 @@ values = {
     "AGENTSTACK_CODEX_ADD_DIRS": "$CODEX_ADD_DIRS_SETTING",
     "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "$CHILD_RESUME_RETENTION_DAYS_SETTING",
     "AGENTSTACK_CODEX_BIN": "$CODEX_BIN_SETTING",
+    "AGENTSTACK_CODEX_ACCOUNTS_DIR": os.environ.get("AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR", ""),
     "AGENTSTACK_WSL_ANCHOR": "$WSL_ANCHOR_SETTING",
     "AGENTSTACK_PORTRAITS_DIR": "$PORTRAITS_DIR_SETTING",
     "AGENTSTACK_CUSTOM_PORTRAITS": "$CUSTOM_PORTRAITS_SETTING",
@@ -5853,6 +5858,7 @@ env = {
     "AGENTSTACK_CODEX_ADD_DIRS": "$CODEX_ADD_DIRS_SETTING",
     "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "$CHILD_RESUME_RETENTION_DAYS_SETTING",
     "AGENTSTACK_CODEX_BIN": "$CODEX_BIN_SETTING",
+    "AGENTSTACK_CODEX_ACCOUNTS_DIR": os.environ.get("AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR", ""),
     "AGENTSTACK_PORTRAITS_DIR": "$PORTRAITS_DIR_SETTING",
     "AGENTSTACK_CUSTOM_PORTRAITS": "$CUSTOM_PORTRAITS_SETTING",
     "AGENTSTACK_CLAUDE_MODELS": os.environ.get("AGENTSTACK_CLAUDE_MODELS", ""),
@@ -6503,6 +6509,7 @@ manifest = {
         "AGENTSTACK_CODEX_ADD_DIRS": "$CODEX_ADD_DIRS_SETTING",
         "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "$CHILD_RESUME_RETENTION_DAYS_SETTING",
         "AGENTSTACK_CODEX_BIN": "$CODEX_BIN_SETTING",
+    "AGENTSTACK_CODEX_ACCOUNTS_DIR": os.environ.get("AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR", ""),
         "AGENTSTACK_PORTRAITS_DIR": "$PORTRAITS_DIR_SETTING",
         "AGENTSTACK_CUSTOM_PORTRAITS": "$CUSTOM_PORTRAITS_SETTING",
         "AGENTSTACK_CLAUDE_MODELS": os.environ.get("AGENTSTACK_CLAUDE_MODELS", ""),

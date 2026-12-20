@@ -51,16 +51,37 @@ def test_question_refresh_stays_in_front_without_restarting_layout(phone):
         (path/'graph-metadata.png').write_bytes(base64.b64decode(client.call('Page.captureScreenshot',format='png')['data']))
 
 
-def test_edges_roster_and_repeated_scope_selection_still_rebuild(phone):
+def test_edges_roster_and_repeated_scope_selection_reconcile(phone):
     _,js,wait,state=phone
     graph(js,wait,state)
     js("window.changed=structuredClone(testNetwork.snapshot);changed.graph.edges=[{source:'Agent0',target:'Agent1',kind:'to',count:3}];testNetwork.update(changed);testNetwork.pause()")
     assert js("testNetwork.edges.length===1&&document.querySelector('#gsvg .edge-count').textContent==='3'")
-    assert js("testNetwork.elements.node.get('Agent1').grp!==savedNodes.get('Agent1')")
+    assert js("testNetwork.elements.node.get('Agent1').grp===savedNodes.get('Agent1')")
+    assert js("testNetwork.elements.node.get('Agent2').grp===savedNodes.get('Agent2')")
+    js("window.savedEdge=testNetwork.elements.edge[0].ln;changed=structuredClone(changed);changed.graph.edges.push({source:'Agent1',target:'Agent2',kind:'to',count:2});testNetwork.update(changed);testNetwork.pause()")
+    assert js("testNetwork.elements.edge[0].ln===savedEdge&&testNetwork.elements.node.get('Agent1').grp===savedNodes.get('Agent1')")
     js("document.querySelector('[data-mode=all]').click();testNetwork.pause()")
     assert js('testNetwork.map.size')==3
     js("changed=structuredClone(testNetwork.snapshot);changed.agents.pop();changed.graph.nodes=changed.agents;testNetwork.update(changed);testNetwork.pause()")
     assert js('testNetwork.map.size')==2
+
+
+def test_hidden_and_out_of_focus_changes_do_not_rebuild_graph(phone):
+    _,js,wait,state=phone
+    graph(js,wait,state,5)
+    js("""window.changed=structuredClone(testNetwork.snapshot);
+      changed.graph.edges=[{source:'Agent0',target:'Agent1',kind:'to',count:1}];
+      testNetwork.mode='focus';testNetwork.selected='Agent0';testNetwork.update(changed);testNetwork.pause();testNetwork.hot=0;
+      window.focusNodes=testNetwork.elements;window.focusKey=testNetwork.layoutKey;
+      changed=structuredClone(changed);changed.graph.edges.push({source:'Agent3',target:'Agent4',kind:'to',count:1});testNetwork.update(changed);""")
+    assert js("testNetwork.elements===focusNodes&&testNetwork.layoutKey===focusKey&&testNetwork.raf===0")
+    js("""document.querySelector('[data-view=activity]').click();
+      window.stateGraph=structuredClone(changed);stateGraph.graph.edges.push({source:'Agent1',target:'Agent2',kind:'to',count:1});
+      testNetwork.update(stateGraph);""")
+    assert js("testNetwork.elements===focusNodes&&testNetwork.map.size===2&&testNetwork.raf===0")
+    js("document.querySelector('[data-view=graph]').click();testNetwork.pause()")
+    assert js("testNetwork.map.has('Agent2')&&testNetwork.map.size===3")
+
 
 
 def test_focus_keeps_period_mail_lineage_and_retired_peers_within_two_hops(phone):

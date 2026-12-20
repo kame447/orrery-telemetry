@@ -85,7 +85,10 @@ def test_repeated_snapshot_and_one_new_mail_do_not_long_task(phone):
     client, js, wait, state = phone
     js("OrreryMobileTerminal.close()")
     load(js, state)
-    wait("testNetwork?.agents.length===20&&document.querySelectorAll('#events article').length===60", 12)
+    wait("testNetwork?.agents.length===20", 12)
+    assert js("document.querySelectorAll('#events article').length===0")
+    js("document.querySelector('[data-view=activity]').click()")
+    wait("document.querySelectorAll('#events article').length===60", 12)
     js("testNetwork.pause();new Promise(r=>setTimeout(r,1200))")
     install(js, client)
     js("window.savedRow=document.querySelector('#events article')")

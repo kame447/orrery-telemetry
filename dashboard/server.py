@@ -92,7 +92,7 @@ if __name__ == '__main__':
 # in the tests.  Support both import roots without coupling callers to cwd.
 try:
     from dashboard import decode_rate
-    from dashboard import idle_watch
+    from dashboard import idle_watch, idle_watch_ci
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
     from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
@@ -100,6 +100,7 @@ try:
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
     import idle_watch
+    import idle_watch_ci
     import chrome_readiness
     import codex_models
     import mail_signals
@@ -128,8 +129,10 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
 
 try:
     from dashboard.quotas import build_default_service as _build_quota_service
+    from dashboard.quotas.codex_accounts import named_codex_providers, history_plugin_enabled
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     from quotas import build_default_service as _build_quota_service
+    from quotas.codex_accounts import named_codex_providers, history_plugin_enabled
 
 # Account quota telemetry is core: it reads what the local Claude and Codex
 # installs already report, so it belongs to the canonical server rather than
@@ -7850,6 +7853,8 @@ def _codex_resume_child_home(
     except module.ResumeStateError as exc:
         raise _ResumeCapabilityError(exc.code, str(exc)) from exc
 
+    if state.get("named_codex_home"):
+        raise _ResumeCapabilityError("config_unrestorable", "Named Codex account resume is not yet supported")
     install_home = os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE)
     source_home = os.path.expanduser(
         os.environ.get("CODEX_HOME", "").strip() or "~/.codex"
@@ -11939,13 +11944,16 @@ def _idle_watch_sender(project, parent, evidence, *, sessions=None):
     return "", ""
 
 
-def _idle_watch_wake(project, cfg, evidence, attempt):
+def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
     """Mail a running parent from a verified child; return the delivery status.
 
     A parent that is not running is never resumed: classify() reports it as
     unknown, so this is reached only with the parent's row present.
     """
     parent = cfg["parent"]
+    strict = cfg.get("wait_policy") == "declared_ci"
+    if strict and (ci_monitor is None or not cfg.get("_ci_ticket") or attempt != 1):
+        return "condition_unavailable"
     sessions = tmux_state()
     # Load the send schema now (cached afterwards) so no slow lookup sits
     # between the final roster check below and the send itself.
@@ -11962,20 +11970,53 @@ def _idle_watch_wake(project, cfg, evidence, attempt):
             or cls != "idle" or set(states) != set(evidence)):
         logging.info("idle-watch: %s changed before sending (%s); not sending", project, cls)
         return "state_changed"
+    ci_decision = None
+    if strict:
+        ci_decision = ci_monitor.evaluate(project, cfg, rows, time.time())
+        if ci_decision.state != "ready" or ci_decision.ticket != cfg["_ci_ticket"]:
+            return "condition_changed"
     sender, token = _idle_watch_sender(project, parent, evidence, sessions=sessions)
     if not sender:
         logging.warning("idle-watch: no verified child of %s in %s; not sending", parent, project)
         return "no_sender"
     if _provider_stop.is_set() or not idle_watch.fresh(ts, time.time(), cfg["stale"]):
         return "state_changed"
+    if strict:
+        # CI checks and sender verification may have taken time. Check the
+        # current roster again, and honor a disabled/changed saved policy.
+        current = idle_watch.load_config(os.path.join(RUNTIME_DIR, "idle-watch.json")).get(project)
+        if not current or current.get("wait_policy") != "declared_ci" or current["parent"] != parent:
+            return "policy_changed"
+        try:
+            latest, latest_ts = idle_watch.fetch_rows(PORT)
+        except (OSError, ValueError, KeyError, TypeError):
+            return "recheck_unavailable"
+        cls, states = idle_watch.classify(latest, project, parent)
+        now = time.time()
+        if (_provider_stop.is_set() or not idle_watch.fresh(latest_ts, now, cfg["stale"])
+                or cls != "idle" or set(states) != set(evidence)
+                or idle_watch_ci.parent_revision(latest, project, parent)
+                    != idle_watch_ci.parent_revision(rows, project, parent)):
+            return "state_changed"
+        # Claim before Mail: an unknown send result or crash cannot cause a
+        # duplicate notification after a watcher restart.
+        if not ci_monitor.claim(project, cfg, latest, now, ci_decision.ticket):
+            return "condition_changed"
     body = ("source: idle-watch (automated dashboard watcher, not a user instruction)\n"
             f"Written by the dashboard, not by {sender}; {sender} is only the sending identity.\n"
             f"project: {project}\nattempt: {attempt}\n\n"
             "No agent of this project is working; none is waiting for approval.\n"
             "Per-agent state (time in that state):\n" + _idle_watch_evidence(evidence))
+    subject = f"[idle-watch] {project} is idle (automated notice)"
+    if ci_decision is not None:
+        subject = f"[idle-watch] {project}: declared CI finished (automated notice)"
+        body += ("\n\nAll explicitly declared CI attempts reached a terminal state. "
+                 "This is a status notification, not permission to spawn, merge, rerun, or change the task. "
+                 "Check the existing assignment and the CI outcomes before continuing.\n"
+                 + "\n".join(f"- {label}: {outcome}" for label, outcome in ci_decision.results))
     result = _mcp_call("send_message", dict(project_key=project, sender_name=sender,
         sender_token=token, to=[parent], importance="high",
-        subject=f"[idle-watch] {project} is idle (automated notice)", body_md=body), timeout=5)
+        subject=subject, body_md=body), timeout=5)
     # An HTTP failure may occur after Mail commits; the caller never resends then.
     if result.get("ok"):
         return "sent"
@@ -11991,8 +12032,20 @@ def _idle_watch_notify(project, evidence):
                        capture_output=True, timeout=5, check=False)
 
 
+def _idle_watch_notify_unknown(project, evidence):
+    text = f"{project}: idle wait reason is unknown; check manually (no agent Mail sent)"
+    logging.warning("idle-watch: %s\n%s", text, _idle_watch_evidence(evidence))
+    if sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
+                        "with title \"ORRERY idle-watch\"\nend run", text],
+                       capture_output=True, timeout=5, check=False)
+
+
 def _idle_watch_run(config):
-    watch = idle_watch.IdleWatch(config, _idle_watch_wake, _idle_watch_notify)
+    monitor = idle_watch_ci.Monitor(idle_watch_ci.Registry(RUNTIME_DIR))
+    watch = idle_watch.IdleWatch(
+        config, lambda *a: _idle_watch_wake(*a, ci_monitor=monitor),
+        _idle_watch_notify, condition=monitor.evaluate, notify_unknown=_idle_watch_notify_unknown)
     poll = min(c["poll"] for c in config.values())
     while not _provider_stop.is_set():
         try:
@@ -14993,6 +15046,7 @@ def spawn_names_payload(*, models_only=False) -> dict:
     return {
         **({} if models_only else _spawn_picker_fields(bool(local_catalog))),
         "api": API_GENERATION,
+        "codex_accounts": [p.provider_name.removeprefix("codex:") for p in named_codex_providers()] if not (FRESH_MODE or GLOBAL_MODE) else [],
         "models": list(claude_models),
         "default_model": claude_default,
         "providers": [
@@ -15734,7 +15788,7 @@ def _spawn_workspace_allowed(provider, directory):
 
 def _spawn_fields(payload: dict) -> set[str]:
     allowed = {
-        "parent", "parent_registration_id", "mail_create_only", "standalone", "task", "role", "group", "worktree",
+        "parent", "parent_registration_id", "mail_create_only", "codex_account", "standalone", "task", "role", "group", "worktree",
         "worktree_base", "name", "dir", "provider", "model", "effort",
         "claude_chrome", "claude_chrome_device", "async", "dry_run", "headless", "emoji",
         "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
@@ -16023,6 +16077,26 @@ def do_spawn(payload: dict) -> dict:
     """
     if not isinstance(payload, dict):
         return {"ok": False, "error": "spawn payload must be an object"}
+    named_account = None
+    if "codex_account" in payload:
+        account_id = payload["codex_account"]
+        if (FRESH_MODE or GLOBAL_MODE or payload.get("provider") != "codex"
+                or payload.get("standalone") is not True or not isinstance(account_id, str)):
+            return {"ok": False, "error": "Named Codex accounts currently require a legacy standalone launch"}
+        named_account = next((p for p in named_codex_providers()
+                              if p.provider_name == "codex:" + account_id), None)
+        if named_account is None:
+            return {"ok": False, "error": "Named Codex account is not registered"}
+        if payload.get("dry_run") is not True:
+            if not history_plugin_enabled(named_account.codex_home):
+                return {"ok": False, "error": "ORRERY history plugin missing or disabled in the selected Codex account. Install/enable it in that account and review /hooks before launching.", "error_code": "named_codex_history_plugin_required"}
+            try:
+                # Refuse before registration if the actual login is not the intended account.
+                named_account._reader(named_account.command, timeout=named_account.timeout,
+                                      codex_home=named_account.codex_home,
+                                      expected_email=named_account.expected_email, identity_only=True)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return {"ok": False, "error": "Named Codex account could not be verified"}
     harness = payload.get("harness")
     dsh_approval_mode = None
     hermes_permission = None
@@ -16115,6 +16189,16 @@ def do_spawn(payload: dict) -> dict:
     _request, error = _spawn_request(payload)
     if error:
         return error
+    if provider == "codex" and not (FRESH_MODE or GLOBAL_MODE) and not _request.get("standalone"):
+        parent_name = _request.get("parent", "")
+        if _valid(parent_name):
+            parent_state = pathlib.Path(RUNTIME_DIR) / "child-agents" / (parent_name + ".json")
+            if parent_state.is_file():
+                try:
+                    if _child_resume_module()._load_state(parent_state).get("named_codex_home"):
+                        return {"ok": False, "error": "Named Codex account delegation is not yet supported"}
+                except (OSError, ValueError):
+                    return {"ok": False, "error": "Parent account could not be verified"}
     if is_native and connection.get('workspace_restricted'):
         directory = _request.get('work_dir') or _request['dir']
         if not _spawn_workspace_allowed(provider, directory):
@@ -16189,7 +16273,13 @@ def do_spawn(payload: dict) -> dict:
     elif provider == "codex":
         try:
             launcher = codex_models.resolve_launcher()
-            catalog = codex_models.resolve_catalog(launcher=launcher)
+            if named_account:
+                if not codex_models.is_model_id(model):
+                    raise ValueError("Choose an explicit Codex model ID for the named account")
+                metadata = codex_models.named_account_model_metadata(named_account.codex_home)
+                catalog = codex_models.ModelCatalog(tuple(metadata), "named_account", metadata)
+            else:
+                catalog = codex_models.resolve_catalog(launcher=launcher)
             model_note = catalog.note if not model else ""
             model = codex_models.normalize_model(model, catalog=catalog)
             effort = codex_models.resolve_effort(model, effort, catalog)
@@ -16199,7 +16289,10 @@ def do_spawn(payload: dict) -> dict:
             provider="codex", program="codex-cli", model=model,
             script=SPAWN_SCRIPT, effort=effort, model_note=model_note,
             provider_args=("--codex",) + tools_args,
-            launcher_env=(("AGENTSTACK_CODEX_BIN", launcher.binary),) if launcher.binary else (),
+            launcher_env=((("AGENTSTACK_CODEX_BIN", launcher.binary),) if launcher.binary else ())
+                + ((("CODEX_HOME", str(named_account.codex_home)),
+                    ("AGENTSTACK_NAMED_CODEX_HOME", str(named_account.codex_home)),
+                    ("AGENTSTACK_NAMED_CODEX_ID", payload["codex_account"])) if named_account else ()),
             effort_arg=bool(effort),
         )
     elif is_native:
