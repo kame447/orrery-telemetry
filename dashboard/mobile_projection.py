@@ -187,7 +187,9 @@ def project_agent(row, *, retain_decode_at=False):
     act = row.get('act_state') if running is True and row.get('act_state') in ACTS else ''
     if state == 'run' and running is not True:
         state = 'gone' if running is False else 'unknown'
-    provider = str(row.get('provider') or '').lower()
+    raw_provider = str(row.get('provider') or '').lower()
+    provider = raw_provider
+    external = row.get("node_kind") == "external_mcp" and not _is_peer_shadow_agent(row)
     aliases = {'claude': 'anthropic', 'claude-code': 'anthropic', 'codex': 'openai',
                'codex-cli': 'openai', 'dsh': 'deepseek', 'gemini': 'google',
                'orrery-dot': 'dot', 'orrery-muse': 'muse'}
@@ -198,6 +200,8 @@ def project_agent(row, *, retain_decode_at=False):
     if provider not in {'anthropic', 'openai', 'deepseek', 'google', 'local', 'opencode-go', 'dot', 'muse'}:
         program = aliases.get(str(row.get('program') or '').lower(), '')
         provider = program if program in {'anthropic', 'openai', 'google', 'dot', 'muse'} else ''
+    if external and provider == 'openai' and raw_provider != 'openai':
+        provider = ''
     model = row.get('model_raw') or row.get('model') or ''
     if not isinstance(model, str) or len(model) > 120 or not MODEL.fullmatch(model):
         model = ''
@@ -303,7 +307,7 @@ def project_agent(row, *, retain_decode_at=False):
             result['decode_active'] = row.get('decode_active') is True
             if row.get('decode_estimated') is True:
                 result['decode_estimated'] = True
-    if row.get("node_kind") == "external_mcp" and not _is_peer_shadow_agent(row):
+    if external:
         result["node_kind"] = "external_mcp"
     if 'mail_instance_id' in row or 'mail_agent_id' in row:
         instance = normalize_mail_instance_id(row.get('mail_instance_id'))

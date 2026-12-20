@@ -107,9 +107,10 @@ class Backend:
             if route == '/api/graph':
                 instance = context['mail_instance_id']
                 result['mail_reader_scope'] = self.reader.scope(instance)
-                external_ids = external_mcp.load_bindings(Path(context['root']) / 'external-mcp', 'fresh', instance)
+                external_ids = external_mcp.load_display_bindings(Path(context['root']) / 'external-mcp', 'fresh', instance)
                 for node in result['nodes']:
-                    node.update(external_mcp.display_fields(node['mail_agent_id'], external_ids, instance))
+                    external_mcp.apply_display_fields(
+                        node, external_mcp.display_fields(node['mail_agent_id'], external_ids, instance))
                 selected=result.pop('_selected')
                 # Only saved, verified logical families; never infer parenthood
                 # from a preparation root, matching name, or latest job.
@@ -158,7 +159,7 @@ class Backend:
                     state='retired' if a.retired_at is not None else 'unknown',
                     last_active=a.last_active_ts.timestamp()) for a in sorted(owner.records.values(), key=lambda a:a.id)]
             instance = context['mail_instance_id']
-            external_ids = external_mcp.load_bindings(Path(context['root']) / 'external-mcp', 'fresh', instance)
+            external_ids = external_mcp.load_display_bindings(Path(context['root']) / 'external-mcp', 'fresh', instance)
             contexts=self._contexts();selections=[]
             for row in rows:
                 try:
@@ -216,7 +217,8 @@ class Backend:
                     age=time.monotonic()-stamp
                     if age<DISPLAY_CACHE_TTL_SECONDS:
                         row.update(fact,observation=dict(state='observed',age_ms=round(age*1000),reason=None))
-                row.update(external_mcp.display_fields(row['mail_agent_id'], external_ids, instance))
+                external_mcp.apply_display_fields(
+                    row, external_mcp.display_fields(row['mail_agent_id'], external_ids, instance))
                 if row['running'] is not True:row.pop('session_action_revision',None)
             instance = context['mail_instance_id']
             return dict(mail_instance_id=instance, agents=rows, mail_reader_scope=self.reader.scope(instance),

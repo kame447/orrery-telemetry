@@ -946,6 +946,8 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
 
         if lineage is not None:
             nodes = [dict(node, act=act_map.get(node["name"], 0)) for node in lineage["nodes"]]
+            for node in nodes:
+                node.pop("_external_mcp_display_provider", None)
         else:
             # nodes
             retired_select = (
@@ -995,11 +997,14 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
                 from dashboard import external_mcp
             except ModuleNotFoundError:
                 import external_mcp
-            instance, ids = external_mcp.project_bindings(con, RUNTIME_DIR, PROJECT_ID)
+            instance, bindings = external_mcp.project_bindings(con, RUNTIME_DIR, PROJECT_ID, for_display=True)
             for node in nodes:
                 for key in ("node_kind", "mail_instance_id", "mail_agent_id"):
                     node.pop(key, None)
-                node.update(external_mcp.display_fields(node["_mail_agent_id"], ids, instance))
+                fields = external_mcp.display_fields(node["_mail_agent_id"], bindings, instance)
+                if fields.pop("provider", None) == "openai":
+                    node["_external_mcp_display_provider"] = "openai"
+                node.update(fields)
 
         # edges: first aggregate by identity ids, then re-aggregate by displayed
         # names. This retains the existing identity semantics without the slow
@@ -1178,4 +1183,5 @@ if __name__ == "__main__":
     graph = build_graph()
     for node in graph["nodes"]:
         node.pop("_mail_agent_id", None)
+        node.pop("_external_mcp_display_provider", None)
     print(json.dumps(graph, ensure_ascii=False))
