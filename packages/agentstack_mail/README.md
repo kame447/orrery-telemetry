@@ -110,9 +110,10 @@ maintenance.
 Daily archive maintenance logs allocated bytes for the archive and its Git
 directory. Deltas compare with the last successful sample in the same service
 process. Set `AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES` to a positive byte count to
-flag samples above that threshold in the log. The capacity check only writes a
-log entry. Missing samples, including filesystems without allocation metadata,
-are logged separately from GC outcomes.
+flag samples strictly above that threshold. Normal samples are logged at
+`INFO`. Over-threshold and missing samples (including filesystems without
+allocation metadata) are logged at `WARNING`, separately from GC outcomes.
+The capacity check only writes a log entry.
 
 Published tool descriptions come from `tool_descriptions.py`, not the
 in-source docstrings — see that module before editing either. Naming
