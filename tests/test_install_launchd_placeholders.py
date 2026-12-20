@@ -1,10 +1,12 @@
 """Exercise the installer plist writer without installing or calling launchctl."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import subprocess
 import sys
 
@@ -27,7 +29,7 @@ def _renderer(writer: str) -> str:
 
 
 def _render(tmp_path: Path, writer: str, mode: str | None, config: str | None,
-            settings: dict[str, str] | None = None) -> Path:
+            settings: dict[str, str] | None = None, *, prelude: str = "") -> Path:
     body = _renderer(writer)
     home = tmp_path / writer
     home.mkdir()
@@ -52,7 +54,7 @@ def _render(tmp_path: Path, writer: str, mode: str | None, config: str | None,
     env.update(settings or {})
     call = {"installer": "render_launchd_plist", "controller": "render_plist",
             "systemd": "render_systemd_unit"}[writer]
-    subprocess.run(["/bin/bash", "-euc", "plan() { :; }\n" + body + "\n" + call],
+    subprocess.run(["/bin/bash", "-euc", "plan() { :; }\n" + prelude + "\n" + body + "\n" + call],
                    env=env, text=True, capture_output=True, check=True, timeout=20)
     return output
 
@@ -89,6 +91,7 @@ def test_plist_writers_render_all_tokens_and_preserve_runtime_values(tmp_path, m
     installed = plistlib.loads(output.read_bytes())["EnvironmentVariables"]
     assert installed["AGENTSTACK_RUNTIME_MODE"] == (mode or "legacy")
     assert installed["AGENTSTACK_GLOBAL_SERVER_CONFIG"] == (config or "")
+    assert installed["AGENTSTACK_CODEX_ACCOUNTS_DIR"] == ""
 
 
 
@@ -130,6 +133,7 @@ def test_child_and_profile_settings_survive_every_service_writer(tmp_path, write
         "AGENTSTACK_CODEX_ADD_DIRS": path + '/add-dirs',
         "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "17",
         "AGENTSTACK_CODEX_BIN": path + '/codex',
+        "AGENTSTACK_CODEX_ACCOUNTS_DIR": path + '/named-accounts',
         "AGENTSTACK_PORTRAITS_DIR": path + '/portraits',
         "AGENTSTACK_CUSTOM_PORTRAITS": path + '/custom',
         "AGENTSTACK_CODEX_MODELS": "codex-fixture-1,codex-fixture-2",
@@ -141,6 +145,7 @@ def test_child_and_profile_settings_survive_every_service_writer(tmp_path, write
     settings.update({key.removeprefix("AGENTSTACK_") + "_SETTING": value
                      for key, value in expected.items()})
     settings["PERSISTENT_PROFILES_DIR"] = expected["AGENTSTACK_PERSISTENT_PROFILES_DIR"]
+    settings["AGENTSTACK_INSTALL_CODEX_ACCOUNTS_DIR"] = expected["AGENTSTACK_CODEX_ACCOUNTS_DIR"]
     output = _render(tmp_path, writer, "legacy", "", settings)
     assert not PLACEHOLDER.findall(output.read_text())
     if writer == "systemd":
@@ -148,3 +153,44 @@ def test_child_and_profile_settings_survive_every_service_writer(tmp_path, write
     else:
         values = plistlib.loads(output.read_bytes())["EnvironmentVariables"]
     assert {key: values[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize("writer", ["installer", "controller"])
+@pytest.mark.parametrize("mode", ["global", "fresh"])
+def test_launchd_named_accounts_remain_legacy_only(tmp_path, writer, mode):
+    value = "/fixture/named-accounts"
+    settings = {"CODEX_ACCOUNTS_DIR_SETTING": value, "AGENTSTACK_CODEX_ACCOUNTS_DIR": value}
+    fresh = {
+        "AGENTSTACK_HOME": "/fixture/fresh-home",
+        "AGENTSTACK_RUNTIME_MODE": "fresh",
+        "AGENTSTACK_FRESH_CLIENT_CONTEXT": "/fixture/context.json",
+        "AGENTSTACK_FRESH_DASHBOARD_SOCKET": "/fixture/dashboard.sock",
+        "AGENTSTACK_FRESH_SERVER_CONFIG": "/fixture/server.json",
+        "ORRERY_FRESH_MAIL_INSTANCE_ID": "fixture-instance",
+    }
+    if mode == "fresh":
+        settings.update(fresh, AGENTSTACK_INSTALL_FRESH_ENV=json.dumps(fresh))
+    output = _render(tmp_path, writer, mode, "/fixture/server.json" if mode == "global" else "", settings)
+    rendered = plistlib.loads(output.read_bytes())["EnvironmentVariables"]
+    assert rendered["AGENTSTACK_CODEX_ACCOUNTS_DIR"] == ""
+    if mode == "fresh":
+        assert {key: rendered[key] for key in fresh} == fresh
+
+
+def test_installer_launchd_preserves_saved_named_accounts(tmp_path):
+    value = "/fixture/Research & <Notes>/named-accounts"
+    saved = tmp_path / "env.sh"
+    saved.write_text("export AGENTSTACK_CODEX_ACCOUNTS_DIR=" + shlex.quote(value) + "\n")
+    installer = (ROOT / "scripts/install.sh").read_text()
+    resolution = installer[installer.index("setting_listed() {"):installer.index("# --- end setting resolution ---")]
+    prelude = '. "$REPO_ROOT/hooks/project-context.sh"\n' + resolution + r"""
+    unset AGENTSTACK_CODEX_ACCOUNTS_DIR
+    CODEX_ACCOUNTS_DIR_SETTING=''; OPTION_GIVEN=''; CHOSEN_SETTINGS=''
+    PREVIOUS_CHOSEN_RECORDED=false; PREVIOUS_CHOSEN=''; RESET_SETTINGS=0
+    resolve_setting CODEX_ACCOUNTS_DIR_SETTING AGENTSTACK_CODEX_ACCOUNTS_DIR "" found
+    [[ "$SETTING_SOURCE" == saved ]]
+    """
+    output = _render(tmp_path, "installer", "legacy", "",
+                     {"SETTINGS_ENV_FILE": str(saved)}, prelude=prelude)
+    assert plistlib.loads(output.read_bytes())["EnvironmentVariables"]["AGENTSTACK_CODEX_ACCOUNTS_DIR"] == value
+    assert not PLACEHOLDER.findall(output.read_text())
