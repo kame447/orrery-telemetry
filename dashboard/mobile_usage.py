@@ -5,7 +5,9 @@ from decimal import Decimal, ROUND_FLOOR
 import re
 
 
-PROVIDERS = ('claude', 'codex', 'antigravity', 'opencode-go', 'dsh')
+# Fixed phone keys only: never pass through arbitrary named-account IDs.
+_CODEX_PROVIDERS = ('codex', 'codex:lab')
+PROVIDERS = ('claude', *_CODEX_PROVIDERS, 'antigravity', 'opencode-go', 'dsh')
 FRESH_SECONDS = 300
 _MAX_EPOCH = 253402300799  # Last second of 9999, within JavaScript Date range.
 _USD = re.compile(r'-?[0-9]{1,12}(?:\.[0-9]{1,12})?')
@@ -51,7 +53,7 @@ def _windows(provider, rows, observed, stale, now):
         # Provider-supplied IDs and labels never leave the relay.
         bucket_id = row.get('id')
         ordinary = (provider == 'claude' and bucket_id in ('five_hour', 'seven_day')
-                    or provider == 'codex' and duration is not None
+                    or provider in _CODEX_PROVIDERS and duration is not None
                     and bucket_id == f'codex-{duration // 60}m')
         rank = ({'available': 0, 'stale': 1, 'unavailable': 2}[reading['status']],
                 not ordinary, reading['remaining_percent'] if reading['remaining_percent'] is not None else 101)

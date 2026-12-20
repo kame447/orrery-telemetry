@@ -106,3 +106,29 @@ def test_usage_names_antigravity_when_telemetry_reports_it(phone):
     wait("document.querySelectorAll('.usage-compact').length===1")
     label = js("document.getElementById('usage-strip').getAttribute('aria-label')")
     assert 'Antigravity' in label and '64%' in label
+
+
+def test_usage_identifies_default_and_lab_in_strip_and_sheet(phone):
+    _, js, wait, fixture = phone
+    now = int(time.time())
+    fixture['usage'] = dict(server_time=now, fresh_seconds=300, providers=[
+        dict(provider=provider, status='available', windows=[
+            dict(window_seconds=604800, remaining_percent=percent, status='available',
+                 observed_at=now - 20, resets_at=now + 500_000),
+        ]) for provider, percent in (('claude', 73), ('codex', 88), ('codex:lab', 27), ('antigravity', 44))
+    ] + [dict(provider='dsh', status='available', windows=[], balance_usd='1.98',
+              balance_available=True, observed_at=now - 35)])
+    js('location.reload()')
+    wait("document.querySelector('#usage-readings')?.innerText.includes('88%')")
+    assert js("""Array.from(document.querySelectorAll('.usage-compact'), row => [
+        row.querySelector('small')?.innerText, row.querySelector('b').innerText
+    ])""") == [[None, '73%'], ['Default', '88%'], ['lab', '27%'], [None, '44%'], [None, '$1.98']]
+    assert js("""(() => {
+        const strip = document.querySelector('#usage-strip').getBoundingClientRect();
+        return document.body.scrollWidth === innerWidth && [...document.querySelectorAll('.usage-compact')]
+          .every(row => row.getBoundingClientRect().right <= strip.right && row.getBoundingClientRect().bottom <= strip.bottom);
+    })()""")
+    js("document.getElementById('usage-strip').click()")
+    assert js("""Array.from(document.querySelectorAll('.usage-provider'), section => [
+        section.querySelector('h3').innerText, section.querySelector('.is-binding .usage-window-pct')?.innerText
+    ]).slice(1, 3)""") == [['Codex · Default', '88%'], ['Codex · lab', '27%']]

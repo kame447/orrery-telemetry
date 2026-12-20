@@ -229,6 +229,14 @@ def test_usage_projects_only_public_readings_through_the_owner_route():
             window('monthly', None, 25),
         ]),
         dict(provider=private, status='ok'),
+        dict(provider='codex:lab', status='ok', observed_at=now - 10, account=private,
+             plan_type=private, buckets=[
+                 window('other-300m', 18000, 1),
+                 window('codex-300m', 18000, 72),
+                 window('codex-10080m', 604800, 0, value_status='previous'),
+             ]),
+        dict(provider='codex:private-team', status='ok', observed_at=now,
+             buckets=[window('codex-300m', 18000, 13)]),
     ]}
 
     class Quotas(BaseHTTPRequestHandler):
@@ -259,7 +267,15 @@ def test_usage_projects_only_public_readings_through_the_owner_route():
             assert private.encode() not in body
             payload = json.loads(body)
             assert payload['fresh_seconds'] == 300
-            claude, codex, antigravity, go, dsh = payload['providers']
+            assert b'private-team' not in body
+            claude, codex, lab, antigravity, go, dsh = payload['providers']
+            assert codex['provider'] == 'codex'
+            assert lab == dict(provider='codex:lab', status='available', windows=[
+                dict(window_seconds=18000, status='available', observed_at=now - 10,
+                     resets_at=None, remaining_percent=72),
+                dict(window_seconds=604800, status='stale', observed_at=now - 10,
+                     resets_at=None, remaining_percent=0),
+            ])
             assert claude['windows'] == [
                 dict(window_seconds=18000, status='available', observed_at=now - 20,
                      resets_at=now + 300, remaining_percent=64),
@@ -282,6 +298,16 @@ def test_usage_projects_only_public_readings_through_the_owner_route():
             balance = next(provider for provider in json.loads(request(port, '/view/quotas')[2])['providers']
                            if provider['provider'] == 'dsh')
             assert balance['balance_usd'] == '-0.03' and balance['balance_available'] is False
+
+            # Never reuse a personal reading for a failed or absent named account.
+            upstream['providers'] = [upstream['providers'][1], dict(provider='codex:lab',
+                                     status='unavailable', reason=private)]
+            providers = json.loads(request(port, '/view/quotas')[2])['providers']
+            assert providers == [codex, dict(provider='codex:lab', status='unavailable', windows=[])]
+            upstream['providers'].append(dict(provider='codex:lab', status='ok'))
+            assert request(port, '/view/quotas')[0] == 503
+            upstream['providers'] = [upstream['providers'][0]]
+            assert json.loads(request(port, '/view/quotas')[2])['providers'] == [codex]
 
             upstream.clear()
             status, _, body = request(port, '/view/quotas')
@@ -336,9 +362,10 @@ def test_owner_and_outer_authority_accept_originless_get_and_assets(reader):
     status,_,body=request(port,'/network_node.js')
     assert status==200 and b'OrreryNetworkNode' in body
     status,_,body=request(port,'/local_model_makers.js')
-    assert status==200 and b'Thinking Machines Lab' in body
-    status,headers,body=request(port,'/assets/thinking-machines.svg')
-    assert status==200 and headers['Content-Type']=='image/svg+xml' and b'<svg ' in body
+    assert status==200 and b'Thinking Machines Lab' in body and b'"Meta"' in body and b'"Mistral"' in body
+    for maker in ('thinking-machines','meta','mistral'):
+        status,headers,body=request(port,f'/assets/{maker}.svg')
+        assert status==200 and headers['Content-Type']=='image/svg+xml' and b'<svg ' in body
     status,_,css=request(port,'/network.css')
     assert status==200 and b'--serif:' in css and b'--ln-local:' in css
     for font in ('fraunces-normal','fraunces-italic','ibm-plex-mono-400','ibm-plex-mono-500','ibm-plex-mono-600',
@@ -375,7 +402,7 @@ def test_mobile_default_is_one_day_and_fine_window_is_allowlisted(reader):
 def test_every_fixed_logo_is_authenticated_svg_and_matches_canonical_bytes(reader):
     from pathlib import Path
     port,store=reader;root=Path(__file__).resolve().parents[1]
-    for logo in ('orbit','anthropic','openai','google','deepseek','qwen','glm','thinking-machines'):
+    for logo in ('orbit','anthropic','openai','google','deepseek','qwen','glm','thinking-machines','meta','mistral'):
         path='/assets/'+logo+'.svg'
         source=(root/'integrations/dsh/assets/deepseek.svg' if logo=='deepseek'
                 else root/'dashboard/assets'/(logo+'.svg'))

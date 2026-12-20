@@ -78,6 +78,29 @@ def test_F4_02_foreign_name_conflict_precedes_bind(launch_probe, monkeypatch, sp
     assert not any('new-session' in argv for argv in calls)
 
 
+def _scope_fixture_process_start(process_start, monkeypatch):
+    # Synthetic PIDs must use the fixture's ps, never the host's native clock.
+    monkeypatch.setitem(process_start.__globals__, '_darwin_start', lambda _pid: None)
+
+
+def test_F4_03_fixture_process_start_does_not_observe_host_pids(monkeypatch):
+    process_start = api['process_start']
+    scope = process_start.__globals__
+    monkeypatch.setitem(scope, 'sys', types.SimpleNamespace(platform='darwin'))
+    monkeypatch.setitem(scope, 'shutil', types.SimpleNamespace(which=lambda _name: '/bin/ps'))
+    monkeypatch.setitem(scope, '_darwin_start', lambda _pid: 'host birth')
+    monkeypatch.setitem(scope, 'subprocess', types.SimpleNamespace(
+        run=lambda *args, **kw: subprocess.CompletedProcess(args, 0, 'fixture birth\n', ''),
+        TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+
+    with monkeypatch.context() as local:
+        _scope_fixture_process_start(process_start, local)
+        assert process_start(310) == 'fixture birth'
+
+    assert process_start(310) == 'host birth'
+
+
 @pytest.mark.parametrize('case', list(SPEC['retry_cases']))
 def test_F4_03_retry_validates_actual_socket_target_and_wrapper(launch_probe, monkeypatch, case):
     client, delivery, calls, occupied, transport_dir = launch_probe
@@ -125,6 +148,7 @@ def test_F4_03_retry_validates_actual_socket_target_and_wrapper(launch_probe, mo
             return subprocess.CompletedProcess(argv,0,out+'\n','')
         return subprocess.CompletedProcess(argv,0,'','')
     monkeypatch.setattr(subprocess,'run',peer_run)
+    _scope_fixture_process_start(delivery.api['process_start'], monkeypatch)
     def no_provider(*args, **kwargs):
         state['provider_calls'].append(args)
         raise AssertionError('retry must not execute a second provider')
