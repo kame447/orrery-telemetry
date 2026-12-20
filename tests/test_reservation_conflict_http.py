@@ -24,7 +24,15 @@ def rpc(url,method,params):
 
 
 def call(service,tool_name,**arguments):
-    document=rpc(service['url'],'tools/call',{'name':tool_name,'arguments':arguments})
+    started = time.monotonic()
+    try:
+        document = rpc(service['url'], 'tools/call', {'name': tool_name, 'arguments': arguments})
+    except OSError as exc:
+        exc.add_note(
+            f'Mail fixture RPC {tool_name} failed; elapsed={time.monotonic() - started:.3f}s; '
+            + _mail_failure_diagnostics(service)
+        )
+        raise
     assert 'error' not in document,document
     assert not document['result'].get('isError'),document
     return document['result']['structuredContent']
@@ -77,6 +85,30 @@ def test_mail_failure_diagnostics_missing_log_and_exit(tmp_path):
     report = _mail_failure_diagnostics(service)
     assert 'state=exited(7)' in report
     assert 'log unavailable (FileNotFoundError)' in report
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["timeout", "url-error"])
+def test_mail_rpc_timeout_preserves_error_and_reports_fixture_once(tmp_path, monkeypatch, wrapped):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from urllib.error import URLError
+
+    service = {'root': tmp_path, 'process': SimpleNamespace(poll=lambda: None), 'url': 'fixture-url'}
+    (tmp_path / 'server.log').write_bytes(b'Database is locked\nsynthetic-log-secret')
+    error = TimeoutError('timed out')
+    if wrapped:
+        error = URLError(error)
+    request = Mock(side_effect=error)
+    monkeypatch.setattr(sys.modules[__name__], 'rpc', request)
+
+    with pytest.raises(OSError) as exc:
+        call(service, 'file_reservation_paths', paths=['synthetic-path-secret'])
+    assert exc.value is error
+    request.assert_called_once()
+    [note] = exc.value.__notes__
+    assert 'file_reservation_paths' in note and 'elapsed=' in note
+    assert 'state=running' in note and 'database_locked' in note
+    assert 'synthetic-' not in note and 'fixture-url' not in note
 
 
 def _pattern_guard(reserved, target, expected):
@@ -134,6 +166,9 @@ def mail(tmp_path_factory):
     with socket.socket() as probe:
         probe.bind(('127.0.0.1',0));port=probe.getsockname()[1]
     env=clean_env();env.update(HOME=str(home),PYTHONPATH=str(ROOT/'packages/agentstack_mail/src'),
+        # Malformed patterns deliberately raise inside Mail. Keep the traceback,
+        # but avoid synchronous Rich source rendering before the guard's HTTP deadline.
+        FASTMCP_ENABLE_RICH_TRACEBACKS='false',
         AGENTSTACK_LABEL_PREFIX='org.agentstack.test.reservation-http',
         AGENTSTACK_MAIL_ENV_FILE=str(root/'missing.env'),AGENTSTACK_MAIL_DATABASE_URL=f'sqlite+aiosqlite:///{root / "mail.sqlite3"}',
         AGENTSTACK_MAIL_STORAGE_ROOT=str(root/'archive'),AGENTSTACK_MAIL_NOTIFICATIONS_SIGNALS_DIR=str(root/'signals'),
@@ -424,6 +459,8 @@ def test_real_mail_pattern_decision_reaches_guard(reserved,pattern,target,expect
             (pid,aid,pattern,'fixture','2026-01-01','2999-01-01'))
     result = _pattern_guard(reserved, target, expected)
     if expected and pattern[0] not in '!#':assert 'EditorBeta' in result.stderr
+    if expected and pattern.startswith('!'):
+        assert 'Reservation service rejected the check:' in result.stderr
 
 
 @pytest.mark.parametrize('kind',['claude','codex'])
