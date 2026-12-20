@@ -669,7 +669,7 @@ def test_exit_on_approval_does_not_confirm_or_record_a_submission(tmp_path, monk
             mock_exit_composer(monkeypatch, row, tmux, run, when=when)
             result = await Targets(parent, ROOT).exit({"session": "Alpha"})
             assert result["ok"] is False
-            expected = "Cannot confirm /exit" if when == "after-paste" else "Close any selection or approval"
+            expected = "Cannot confirm /exit" if when == "after-paste" else "An approval or question is waiting"
             assert expected in result["error"]
             assert any(args[0] == "paste-buffer" for args, _ in calls) is (when == "after-paste")
             assert not any(args[0] in {"if-shell", "send-keys"} for args, _ in calls)

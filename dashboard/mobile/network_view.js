@@ -58,7 +58,7 @@ class NetworkView{
   this.view={vx:0,vy:0,k:1};this.raf=0;this.hot=0;this.userView=false;this.onSelect=onSelect;this.onMailPair=onMailPair;this.pointerEnded=-Infinity;
   this.reduced=matchMedia('(prefers-reduced-motion:reduce)').matches;
   this.highlighted='';this.dragged='';this.draggedNodes=new Map();this.bgPointers=new Map();
-  this.peerSnap=null;this.peerFetchedAt=0;this.peerPending=false;this.graphSpawn=[];
+  this.peerSnap=null;this.peerFetchedAt=0;this.peerPending=false;this.peerRetryRequested=false;this.graphSpawn=[];
   this.onOpen=onOpen;this.onPeerUpdate=onPeerUpdate;
   // The SVG's box is stable while the graph animates. Reading it per frame
   // forces layout; invalidate only when it can actually change.
@@ -102,7 +102,10 @@ class NetworkView{
   return {w:baseW,h:baseH};
  }
  pollPeerSnapshot(force=false){
-  if(this.peerPending||(!force&&Date.now()-this.peerFetchedAt<5000)||typeof fetch!=='function')return;
+  // Settings can open while the first peer request is in flight. Coalesce
+  // those clicks, but don't turn routine graph updates into retries.
+  if(this.peerPending){if(force)this.peerRetryRequested=true;return;}
+  if((!force&&Date.now()-this.peerFetchedAt<5000)||typeof fetch!=='function')return;
   this.peerPending=true;this.peerFetchedAt=Date.now();
   // A peer answer can stall without ever rejecting (one machine's roster is
   // slow while the page is busy). Without a deadline the pending flag would
@@ -113,7 +116,12 @@ class NetworkView{
   fetch('/view/peer-snapshot',{cache:'no-store',credentials:'same-origin',referrerPolicy:'no-referrer',
    signal:controller?controller.signal:undefined}).then(r=>r.ok?r.json():undefined).catch(()=>undefined).then(snap=>{
    settle();
-   if(snap===undefined){this.peerFetchedAt=0;return;}
+   const retry=this.peerRetryRequested;this.peerRetryRequested=false;
+   if(snap===undefined){
+    this.peerFetchedAt=0;
+    if(retry&&document.getElementById('settings')?.hidden===false)this.pollPeerSnapshot(true);
+    return;
+   }
    const next=snap&&snap.configured===true?snap:null, prev=this.peerSnap;
    this.peerSnap=next;
    if(this.snapshot&&(next||prev)){
@@ -656,7 +664,7 @@ class NetworkView{
   this.userView=true;this.applyView();
  }
  activateNode(name,{keyboard=false,trigger,mailNode}={}){
-  if(this.pickNode){this.pickNode(name);return;}
+  if(this.pickNode){this.pickNode(name,mailNode);return;}
   if(this.mode==='focus'&&name!==this.selected){
    this.select(name);this.fit();
    if(keyboard)this.elements.node.get(name)?.grp.focus({preventScroll:true});
@@ -813,6 +821,7 @@ class NetworkView{
    }
    if(bgPointers.size!==1)return;
    bgPan={id:e.pointerId,x:e.clientX,y:e.clientY,vx:this.view.vx,vy:this.view.vy,node:nodeName||'',edge,moved:false};
+   if(this.pickNode&&target)Object.assign(bgPan,{trigger:target,mailNode:target.__orreryMailNode});
    if(!draggedNodes.size)highlight(nodeName||'');
   });
   this.svg.addEventListener('pointermove',e=>{
