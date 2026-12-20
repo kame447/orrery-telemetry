@@ -239,6 +239,53 @@ def test_archive_gc_background_repeats_at_the_interval(
     assert calls[0] == root.resolve()
 
 
+@pytest.mark.parametrize(
+    ("threshold", "expected_level", "expected_event"),
+    [
+        (None, logging.INFO, "archive.capacity"),
+        (0, logging.INFO, "archive.capacity"),
+        (-1, logging.INFO, "archive.capacity"),
+        (101, logging.INFO, "archive.capacity"),
+        (100, logging.INFO, "archive.capacity"),
+        (99, logging.WARNING, "archive.capacity_threshold_exceeded"),
+    ],
+)
+def test_archive_capacity_log_level(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    threshold: int | None, expected_level: int, expected_event: str,
+) -> None:
+    if threshold is None:
+        monkeypatch.delenv("AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES", raising=False)
+    else:
+        monkeypatch.setenv("AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES", str(threshold))
+    settings = _settings(monkeypatch, tmp_path)
+    assert settings.storage.archive_warn_bytes == threshold
+    monkeypatch.setattr(storage, "_archive_allocated_bytes", lambda _root: (100, 40))
+    caplog.set_level(logging.INFO, logger=storage.__name__)
+
+    async def run() -> None:
+        async def wait_for_sample() -> None:
+            while not any(m.startswith("archive.capacity") for m in caplog.messages):
+                await asyncio.sleep(0.01)
+
+        task = asyncio.create_task(storage.run_archive_gc_maintenance(settings))
+        try:
+            await asyncio.wait_for(wait_for_sample(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+    assert [
+        (r.levelno, r.getMessage()) for r in caplog.records if r.getMessage().startswith("archive.capacity")
+    ] == [(
+        expected_level,
+        f"{expected_event} allocated_bytes=100 git_allocated_bytes=40"
+        f" delta_bytes=None git_delta_bytes=None warn_bytes={threshold}",
+    )]
+
+
 @pytest.mark.skipif(os.scandir not in os.supports_fd or not hasattr(os.stat_result, "st_blocks"),
                     reason="allocated size needs POSIX directory metadata")
 def test_daily_archive_capacity_logs_allocation_deltas_and_missing_samples(
@@ -320,6 +367,10 @@ def test_daily_archive_capacity_logs_allocation_deltas_and_missing_samples(
         f" delta_bytes=None git_delta_bytes=None warn_bytes={initial_total}"
     )
     assert capacity[1] == "archive.capacity_missing reason=PermissionError"
+    assert all(
+        r.levelno == logging.WARNING for r in caplog.records
+        if r.getMessage().startswith("archive.capacity_missing")
+    )
     total, git_bytes = next_size
     assert total > initial_total and git_bytes > initial_git
     assert capacity[2] == (

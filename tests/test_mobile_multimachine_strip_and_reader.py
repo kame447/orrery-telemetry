@@ -537,8 +537,8 @@ def test_peer_relay_allows_scoped_session_controls_for_remote_exit() -> None:
         assert "/view/terminal/session" in paths
 
 
-def test_mobile_ui_count_strip_grouped_headers_and_remote_reader_wiring() -> None:
-    got = _node(
+def _mobile_ui(script: str, *, before_start: str = "") -> dict:
+    return _node(
         """
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -909,9 +909,12 @@ sandbox.globalThis = sandbox;
 sandbox.window.OrreryMobileComets = { MailComets: class { update() {} raise() {} placeCaptions() {} pause() {} } };
 sandbox.window.OrreryMobileSteps = { mount: () => ({ sync: () => new Set(), activity: () => false, needsSync: () => false, closeDetails: () => {}, reset: () => {} }) };
 
-vm.createContext(sandbox);
+vm.createContext(sandbox);"""
+        + before_start
+        + """
 for (const file of [
   'dashboard/network_core.js',
+  'dashboard/mail_node_reader.js',
   'dashboard/local_model_makers.js',
   'dashboard/network_node.js',
   'dashboard/mobile/network_view.js',
@@ -919,7 +922,146 @@ for (const file of [
   'dashboard/mobile/mobile.js',
 ]) {
   vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, {filename: file});
-}
+}"""
+        + script
+    )
+
+
+@pytest.mark.parametrize("saved_name, capability", [("FixtureMCP", True), ("LocalAlpha", True), ("FixtureMCP", False)])
+def test_mobile_legacy_resume_and_notification_do_not_mount_a_mail_node_as_a_pane(saved_name, capability):
+    got = _mobile_ui(
+        """
+(async () => {
+  const sheet = root.querySelector('#terminal-sheet');
+  const settle = async () => { for (let i = 0; i < 25; i++) await Promise.resolve(); };
+  await settle();
+  const earlyOpen = sheet.open;
+  releaseRoster();
+  await settle();
+  const resumed = {open: sheet.open, title: sheet.querySelector('#terminal-title')?.textContent, forgotten};
+  if (sheet.open) sandbox.OrreryMobileTerminal.close();
+  sandbox.location.hash = '#notify=FixtureMCP';
+  sandbox.OrreryMobileTerminal.restore();
+  await settle();
+  const notified = {open: sheet.open, hash: sandbox.location.hash, message: root.querySelector('#graph-reader-status').textContent};
+  const requestsBeforeClick = fetchedUrls.filter(x => x.url.includes('FixtureMCP') ||
+    x.url.includes('/mail/node-history') || x.body?.name === 'FixtureMCP');
+  root.querySelectorAll('[data-mode]').find(b => b.dataset.mode === 'all').click();
+  const node = root.querySelectorAll('#gsvg .node').find(n => n.dataset.name === 'FixtureMCP');
+  node.dispatchEvent({type:'keydown', key:'Enter', preventDefault:()=>{}});
+  await settle();
+  const clicked = {modal:root.querySelector('#mail-node-reader')?.open, terminal:sheet.open,
+    body:root.querySelector('.mail-node-body')?.textContent || null,
+    queries:fetchedUrls.filter(x => x.url.includes('/mail/node-history')).map(x => x.url)};
+  console.log(JSON.stringify({earlyOpen, resumed, notified, requestsBeforeClick, clicked}));
+})();
+""",
+        before_start="const [savedName, capability] = " + json.dumps([saved_name, capability]) + ";" + """
+let forgotten = false, releaseRoster;
+const delayed = new Promise(resolve => { releaseRoster = resolve; });
+sandbox.sessionStorage = {
+  getItem: key => key === 'orrery-mobile-view-v1' ? JSON.stringify({agent:savedName,tab:'conversation'}) : null,
+  setItem: () => {}, removeItem: key => { if (key === 'orrery-mobile-view-v1') forgotten = true; },
+};
+sandbox.history.replaceState = (_state, _title, url) => { sandbox.location.hash = new URL(url, sandbox.location.href).hash; };
+localSnapPayload.capabilities = capability ? {mail_node_history: 1} : {};
+localSnapPayload.agents.push({name:'FixtureMCP', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:42});
+const originalFetch = sandbox.fetch;
+sandbox.fetch = async (url, opts) => {
+  if (url.startsWith('/view/snapshot')) await delayed;
+  if (url.startsWith('/view/mail/node-history?')) {
+    fetchedUrls.push({url});
+    return {ok:true, json:async () => ({
+      ok:true, target:{mail_instance_id:'b'.repeat(32),mail_agent_id:42}, next_cursor:null,
+      messages:[{direction:'outgoing', sender:{name:'FixtureMCP'}, recipients:[], body_md:'Fixture body'}],
+    })};
+  }
+  return originalFetch(url, opts);
+};
+""",
+    )
+    assert not got["earlyOpen"]
+    if saved_name == "FixtureMCP":
+        assert got["resumed"] == {"open": False, "forgotten": True}
+    else:
+        assert got["resumed"] == {"open": True, "title": "LocalAlpha", "forgotten": False}
+    assert not got["notified"]["open"] and "Graph" in got["notified"]["message"]
+    assert got["notified"]["hash"] == ""
+    assert not got["requestsBeforeClick"]
+    assert got["clicked"] == {
+        "modal": True, "terminal": False,
+        "body": "Fixture body" if capability else None,
+        "queries": ["/view/mail/node-history?mail_instance_id=" + "b" * 32 + "&mail_agent_id=42"] if capability else [],
+    }
+
+
+@pytest.mark.parametrize("input_kind", ["keyboard", "mouse", "touch"])
+def test_mobile_workspace_avoids_offering_mail_nodes_as_terminal_panes(input_kind):
+    got = _mobile_ui(
+        """
+(async () => {
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+  makeId('button', 'mobile-theme').before = item => root.append(item);
+  makeId('svg', '', 'icon-library');
+  makeId('span', '', 'graph-toolbar-actions');
+  let ready;
+  sandbox.document.addEventListener = (type, callback) => { if (type === 'orrery-mobile-input-ready') ready = callback; };
+  vm.runInContext(fs.readFileSync('dashboard/mobile/workspace.js', 'utf8'), sandbox);
+  ready();
+  const button = title => root.querySelectorAll('button').find(b => b.title === title);
+  button('Open agent workspace').click();
+  const names = root.querySelectorAll('.workspace-roster input').map(mark => mark.dataset.agent);
+  button('Select from the graph').click();
+  root.querySelectorAll('[data-mode]').find(b => b.dataset.mode === 'all').click();
+  const click = name => {
+    const target = root.querySelectorAll('#gsvg .node').find(n => n.dataset.name === name);
+    if (inputKind === 'keyboard') {
+      target.dispatchEvent({type:'keydown', key:'Enter', preventDefault:()=>{}});
+      return;
+    }
+    const svg = root.querySelector('#gsvg');
+    sandbox.document.elementFromPoint = () => target;
+    const pointer = {target, button:0, clientX:50, clientY:100, pointerId:1, pointerType:inputKind, preventDefault:()=>{}};
+    svg.dispatchEvent({...pointer, type:'pointerdown'});
+    svg.dispatchEvent({...pointer, type:'pointerup'});
+  };
+  const apply = root.querySelector('.workspace-tools .workspace-commit');
+  click('FixtureMCP');
+  const blocked = apply.disabled;
+  click('LocalWaiter');
+  const ambiguousBlocked = apply.disabled;
+  click('LocalAlpha');
+  const accepted = !apply.disabled && apply.textContent === 'Open 1';
+  // The roster can update between tapping a node and confirming the selection.
+  localSnapPayload.agents.find(a => a.name === 'LocalAlpha').node_kind = 'external_mcp';
+  apply.click();
+  const staleBlocked = apply.disabled && !root.querySelector('.workspace-reader-frame');
+  button('Cancel graph selection').click();
+  button('Open agent workspace').click();
+  const normal = root.querySelectorAll('.workspace-roster input').find(input => input.dataset.agent === 'LocalWaiter');
+  normal.checked = true;
+  normal.onchange();
+  root.querySelector('.workspace-picker-actions .workspace-commit').click();
+  const frame = root.querySelector('.workspace-reader-frame');
+  const binding = frame && sandbox.OrreryMobileWorkspace.viewFor(frame);
+  const explicitOrdinary = binding?.name === 'LocalWaiter' && binding.identity?.mail_agent_id === 2;
+  console.log(JSON.stringify({names, blocked, ambiguousBlocked, accepted, staleBlocked, explicitOrdinary}));
+})();
+""",
+        before_start="const inputKind = " + json.dumps(input_kind) + ";" + """
+localSnapPayload.agents.push({name:'LocalWaiter', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:43});
+localSnapPayload.agents.push({name:'FixtureMCP', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:42});
+""",
+    )
+    assert got == {"names": ["LocalAlpha", "LocalWaiter"], "blocked": True, "ambiguousBlocked": True, "accepted": True, "staleBlocked": True, "explicitOrdinary": True}
+
+
+def test_mobile_ui_count_strip_grouped_headers_and_remote_reader_wiring() -> None:
+    got = _mobile_ui(
+        """
 
 (async () => {
   for (let i = 0; i < 15; i++) await Promise.resolve();

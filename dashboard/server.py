@@ -1706,6 +1706,12 @@ class _AgentsAnswer:
     """
 
     rotation = None
+    _turn_generations = None
+
+    def _startup_tmux(self):
+        sessions = _cached_display_tmux_state()
+        self._turn_generations = {name: _human_wait_generation(s) for name, s in sessions.items()}
+        return sessions
 
     def __init__(self, history_days: float | None, live_first: bool = False, *, rotation: bool = False) -> None:
         defer = live_first and not GLOBAL_MODE and not FRESH_MODE
@@ -1715,7 +1721,8 @@ class _AgentsAnswer:
                 read_claude=context_observation.claude_context, read_launches=_rotation_launch_revisions,
                 read_panes=_rotation_active_panes, clock=time.time,
             )
-        with _display_observation_scope():
+        reader = self._startup_tmux if defer and _turn_stall_startup is not None else None
+        with _display_observation_scope(tmux_reader=reader):
             self.payload = {"ts": int(time.time()), "history_days": history_days}
             if self.rotation is not None:
                 self.payload.update(
@@ -1851,7 +1858,12 @@ class _TurnStallStartup:
                 source, generation, answer = result
                 with source._lock:
                     if generation == source._generation:
-                        return answer.payload["agents"], grace
+                        rows = answer.payload["agents"]
+                        if answer._turn_generations is not None:
+                            # Add the witness to private copies, never the shared HTTP rows.
+                            rows = [dict(row, _turn_generation=answer._turn_generations.get(row["name"]))
+                                    for row in rows if row.get("act_state") == "stalled"]
+                        return rows, grace
         return None, grace
 
     def _publish(self, reuse, capture):
@@ -11259,6 +11271,8 @@ _AGY_WORK = re.compile(
 # During a turn with pending artifacts agy shows this row under the spinner.
 _AGY_TIP = re.compile(r"└ Tip: \S.*")
 _CLAUDE_WARNING_START = re.compile(r"( {2,})⚠️?[ \t]+(\S.*)")
+_CLAUDE_CHILD_TASK = re.compile(
+    r"  ◯ \S.* (?:\d+h )?(?:\d+m )?\d+s(?: · [↑↓] [\d.,]+[kKmM]? tokens)?")
 _CLAUDE_WRAPPED_PROGRESS = re.compile(
     r"\((?:running [^()·]{1,80} · )?(?:(\d+)h )?(?:(\d+)m )?(\d+)s"
     r"(?: · (?:[↑↓] [\d.,]+[kKmM]? tokens|thinking|thought for \d+s))*\)")
@@ -11471,7 +11485,7 @@ def _provider_capacity_now(name: str, session: dict) -> bool:
     if not captured:
         return False
     generation, at, evidence = captured
-    if generation != _runtime_generation(session.get("created"), session.get("session_id")):
+    if generation != _runtime_generation(*_runtime_cache_args(session)):
         return False
     if time.monotonic() - at > 30:
         return False
@@ -11543,7 +11557,7 @@ def _provider_stall_samples(human_samples=None):
                             else _resume_registration(name, {program}))
             if not registration:
                 continue
-            args = (name, session.get("created"), session.get("session_id"))
+            args = (name, *_runtime_cache_args(session))
             if program in harness_runtime.HARNESSES:
                 _native_context_runtime(*args, program)
             else:
@@ -11551,7 +11565,7 @@ def _provider_stall_samples(human_samples=None):
             with _rt_lock:
                 captured = _provider_captures.get(name)
                 observed = _human_wait_captures.get(name)
-            generation = _runtime_generation(session.get("created"), session.get("session_id"))
+            generation = _runtime_generation(*_runtime_cache_args(session))
             owner = dict(name=name, agent_id=registration["agent_id"],
                          project_key=registration["project_key"], parent=parent)
             if native == "codex" and captured and captured[0] == generation:
@@ -11660,8 +11674,9 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
         return []
     roster_rows = rows
     if roster_rows is None:
-        # Keep the second observation fresh without changing pane capture policy.
-        with _display_observation_scope(tmux_reader=_stalled_turn_tmux_state):
+        # Keep the same two reads, and retain the exact inventory used by the roster.
+        roster_sessions = _stalled_turn_tmux_state()
+        with _display_observation_scope(tmux_reader=lambda: roster_sessions):
             roster_rows = build_agents(defer_history=True)
     samples = []
     for row in roster_rows:
@@ -11670,7 +11685,14 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
         name, session = row.get("name"), sessions.get(row.get("name"))
         if not _valid(name) or not session:
             continue
-        if rows is not None and row.get("created") != session.get("created"):
+        if rows is None:
+            # A name and creation second can survive a tmux server replacement.
+            current = roster_sessions.get(name)
+            if not current or _human_wait_generation(current) != _human_wait_generation(session):
+                continue
+        elif row.get("created") != session.get("created"):
+            continue
+        elif "_turn_generation" in row and row["_turn_generation"] != _human_wait_generation(session):
             continue
         program = row.get("program") or ""
         registration = _resume_registration(name, {program} if program else None)
@@ -12204,6 +12226,20 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             r"(?:\s+\(shift\+tab to cycle\))?(?:\s+·\s+.*)?\s*",
             line) is not None
 
+    # A task picker is part of the Claude footer only if it fills the
+    # remainder of the pane. A later reply must invalidate the old control.
+    for idx in range(len(lines) - 1, max(-1, len(lines) - 17), -1):
+        if (idx in fenced_rows or not lines[idx].rstrip().endswith(" · ↓ to manage")
+                or not mode_footer(lines[idx])):
+            continue
+        picker = [row.rstrip() for row in lines[idx + 1:] if row.strip()]
+        task = (r"  [◯●⏺○] +\S+ +\S.*? +\d+[hms](?: \d+[ms]){0,2}"
+                r" · [↓↑] [\d.,]+[kKmM]? tokens?")
+        if (len(picker) >= 2 and picker[0] == "  ⏺ main"
+                and all(re.fullmatch(task, row) for row in picker[1:])):
+            lines = lines[:idx + 1]
+        break
+
     def interrupt_control(line):
         # A narrow mode footer clips the hint ("esc to int…"). Only a whole
         # segment of a recognized mode footer is read, so prose mentioning the
@@ -12219,6 +12255,19 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
 
     def clipped_status(line):
         return _CLIPPED_CTX_STATUS_RE.search(line) is not None
+
+    def without_claude_task_list(rows):
+        # Only a complete list at the end of the pane belongs to the mode
+        # footer. Later output must still invalidate an old interrupt hint.
+        main = next((i for i, row in enumerate(rows) if row.rstrip() == "  ⏺ main"), None)
+        if main is None:
+            return rows
+        footer = next((row.rstrip() for row in reversed(rows[:main]) if row.strip()), "")
+        tasks = [row.rstrip() for row in rows[main + 1:] if row.strip()]
+        if (mode_footer(footer) and footer.endswith(" · ↓ to manage")
+                and tasks and all(_CLAUDE_CHILD_TASK.fullmatch(row) for row in tasks)):
+            return rows[:main]
+        return rows
 
     def status_boundary(value):
         return (_activity_boundary(value) or value.startswith(("●", "•"))
@@ -12298,7 +12347,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
 
     composer = None
     verified_codex = None
-    codex_interrupt_footer = False
+    codex_interrupt_footer = claude_interrupt_footer = False
     codex_warning_suffix = claude_warning_suffix = False
     for index in range(len(lines) - 1, max(-1, len(lines) - CODEX_PROMPT_ROWS - 1), -1):
         # Draft lines are indented, even when they quote a terminal prompt.
@@ -12337,9 +12386,13 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
         if (not is_codex and index > 0 and index - 1 not in fenced_rows
                 and rule(lines[index - 1]) and suffix and rule(suffix[0])):
             warning = claude_warnings(index + 2)
+            suffix = without_claude_task_list(suffix)
         if all(i in warning or chrome(row) for i, row in enumerate(suffix, index + 1)):
             composer = index
             claude_warning_suffix = bool(warning)
+            if not is_codex:
+                footer = next((row.strip() for row in reversed(suffix) if row.strip()), "")
+                claude_interrupt_footer = mode_footer(footer) and interrupt_control(footer)
             break
     extended_codex_footer = verified_codex is not None and verified_codex.extended
     codex_composer = (composer is not None and lines[composer].startswith(("›", "»"))
@@ -12524,12 +12577,10 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             if match and "\n" not in candidate[match.end():].rstrip():
                 return "work", "\n".join(label)
     if composer is not None:
-        if lines[composer].startswith("❯"):
-            footer = next((row.strip() for row in reversed(lines[composer + 1:]) if row.strip()), "")
-            # Claude can keep the current turn's interrupt control visible
-            # between spinner renders. Check it after the spinner for timing.
-            if mode_footer(footer) and interrupt_control(footer):
-                return "work", ""
+        # Between spinner renders the interrupt control is the only evidence.
+        # Prefer the main spinner above for timing, never a child task's clock.
+        if claude_interrupt_footer:
+            return "work", ""
         return "wait", ""
 
     return current_modal_activity(current) or unknown, ""
@@ -12597,12 +12648,17 @@ def _runtime_generation(created: int | None, session_id: str | None) -> str:
     return f"{int(created or 0)}:{session_id or ''}"
 
 
+def _runtime_cache_args(session: dict) -> tuple[int | None, str | None]:
+    """Scope cached screens to the active pane without changing persisted monitor IDs."""
+    sid, pid = session.get("session_id"), session.get("server_pid")
+    pane = session.get("pane_pid") or 0
+    return session.get("created"), f"{pid}/{sid}/{pane}" if pid and sid else sid
+
+
 def _prune_runtime_cache(sessions: dict[str, dict]) -> None:
     """終了または同名で再作成された tmux session の runtime を破棄する。"""
     generations = {
-        name: _runtime_generation(
-            record.get("created"), record.get("session_id")
-        )
+        name: _runtime_generation(*_runtime_cache_args(record))
         for name, record in sessions.items()
     }
     with _rt_lock:
@@ -12642,7 +12698,7 @@ def _roster_tmux_observations(sessions, classifications):
                 variables[name] = ("PARENT_AGENT",)
             if not running:
                 continue
-            generation = _runtime_generation(session.get("created"), session.get("session_id"))
+            generation = _runtime_generation(*_runtime_cache_args(session))
             cache = _rt_cache
             if program in harness_runtime.HARNESSES:
                 cache, generation = _NATIVE_CONTEXT_CACHE, (program, generation)
@@ -12661,7 +12717,7 @@ def _roster_tmux_observations(sessions, classifications):
 
 
 def _roster_runtime(name, session, program, screens):
-    args = (name, session.get("created"), session.get("session_id"))
+    args = (name, *_runtime_cache_args(session))
     captured = {"screen": screens[name]} if name in screens else {}
     if program in harness_runtime.HARNESSES:
         return _native_context_runtime(*args, program, **captured)

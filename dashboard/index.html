@@ -36890,8 +36890,10 @@ window.EffortSlider={
       const neutral=selected===null,index=neutral?(choices.length-1)/2:choices.indexOf(selected),x=position(index);
       control.classList.toggle('is-default',neutral);
       input.value=neutral?Math.floor(choices.length/2):index;
-      input.setAttribute('aria-valuetext',neutral?'Default':title(selected));
-      output.textContent=neutral?'Default':title(selected);
+      const unobserved=live&&(value==null||(typeof value==='string'&&value.trim()===''));
+      const label=neutral?(unobserved?'Not observed':'Default'):title(selected);
+      input.setAttribute('aria-valuetext',label);
+      output.textContent=label;
       output.style.left=`clamp(36px, ${x/3}%, calc(100% - 36px))`;
       [halo,ring,dot].forEach(e=>{e.setAttribute('cx',x);e.setAttribute('cy',y(x));});
       progress.setAttribute('stroke-dasharray',(neutral||choices.length===1?0:index/(choices.length-1)*100)+' 100');
