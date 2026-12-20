@@ -162,6 +162,7 @@ def test_launchd_named_accounts_remain_legacy_only(tmp_path, writer, mode):
     settings = {"CODEX_ACCOUNTS_DIR_SETTING": value, "AGENTSTACK_CODEX_ACCOUNTS_DIR": value}
     fresh = {
         "AGENTSTACK_HOME": "/fixture/fresh-home",
+        "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.launchd-placeholders",
         "AGENTSTACK_RUNTIME_MODE": "fresh",
         "AGENTSTACK_FRESH_CLIENT_CONTEXT": "/fixture/context.json",
         "AGENTSTACK_FRESH_DASHBOARD_SOCKET": "/fixture/dashboard.sock",
@@ -169,7 +170,10 @@ def test_launchd_named_accounts_remain_legacy_only(tmp_path, writer, mode):
         "ORRERY_FRESH_MAIL_INSTANCE_ID": "fixture-instance",
     }
     if mode == "fresh":
-        settings.update(fresh, AGENTSTACK_INSTALL_FRESH_ENV=json.dumps(fresh))
+        # The launchd label is test-owned; the real fresh overlay has only runtime keys.
+        overlay = {key: value for key, value in fresh.items() if key != "AGENTSTACK_LABEL_PREFIX"}
+        settings.update(fresh, LABEL_PREFIX=fresh["AGENTSTACK_LABEL_PREFIX"],
+                        AGENTSTACK_INSTALL_FRESH_ENV=json.dumps(overlay))
     output = _render(tmp_path, writer, mode, "/fixture/server.json" if mode == "global" else "", settings)
     rendered = plistlib.loads(output.read_bytes())["EnvironmentVariables"]
     assert rendered["AGENTSTACK_CODEX_ACCOUNTS_DIR"] == ""
