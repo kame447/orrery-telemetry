@@ -158,6 +158,8 @@ version の解決順は [インストール](https://github.com/gyroid-eth/orrer
 
 - `scope_mode` は API 62 から通常 Dashboard が返す Mail のスコープです。**`instance`（新しい方式・新規 install の既定）** は `mail_instance_id` で識別する単一の Mail 台帳、**`project`（古い方式・既存環境で維持）** は従来の project 単位の台帳です。`scope_mode` が無い旧応答は `project`（古い方式）として扱えます。範囲の判定には `scope_mode` を使います。instance 設定と Mail DB が一致しない場合は `503 mail_instance_scope_unavailable` を返します。
 
+API 85 では、既存の Peer Mail 中継に、手元の cockpit 用の WebSocket 経路 `/api/peer-relay/{machine}/voice/status` と `/api/peer-relay/{machine}/voice/ws` が加わります。どちらも `orrery-voice-v1` サブプロトコルが必要です。送信側の dashboard、受信側の Mail サービス、両側の cockpit を更新してください。スマホからのアクセスはオフのまま使えます。
+
 ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–86 と、fresh の API 34–50、52、53、55–86 に対応します。API 世代を検証してから次の範囲で読みます。
 
 古いアダプターから移行する場合は、新しい API 世代のダッシュボードへ接続する前にアダプターを更新・再起動してください。
@@ -293,7 +295,7 @@ dsh opt-inが有効な時だけ `providers` に `provider: "dsh"` を加える�
 
 API 65 は作業フォルダを制限した接続に `workspace_restricted: true` を返します。許可フォルダの外での `POST /api/spawn` は `connection_workspace_not_allowed` を返します。`GET /api/quotas` は OpenCode Go が設定されている場合に `opencode-go` の `rolling`・`weekly`・`monthly` の枠を返します。
 
-API 66 は、紐づけを確認済みの会話の最後の turn が出力上限・API エラー・利用上限（契約・セッション・週次などの枠やクレジットの枯渇）で終わり、agent が作業中でなく、その終端の後に Mail の活動が無いとき、roster row の nullable な `act_state` に `stalled` を返します。row は `stall_reason`（短い英語1文）、`stall_reason_code`（`max_tokens`・`api_error`・`usage_limit`）、`stall_at`（UTC epoch 秒）も持ちます。記録に回復時刻があれば `stall_reset`（短い文字列）も付きます。stalled を付けるのは稼働中で入力待ち（`act_state: wait`）の子だけで、終了した子には付けません。正常終了・承認待ち（`ask`）・質問中（`question`）は変わりません。読めない記録や紐づけの無い記録は stalled にせず unknown のままです。抑制には既存の `mail_active` を使うため、親への送信とは限らず、何らかの Mail 活動で消えます。
+API 66 は、紐づけを確認済みの会話の最後の turn が出力上限・API エラー・利用上限（契約・セッション・週次などの枠やクレジットの枯渇）で終わり、agent が作業中でなく、その終端の後に Mail の活動が無いとき、roster row の nullable な `act_state` に `stalled` を返します。row は `stall_reason`（短い英語1文）、`stall_reason_code`（`max_tokens`・`api_error`・`usage_limit`）、`stall_at`（UTC epoch 秒）も持ちます。記録に回復時刻があれば `stall_reset`（短い文字列）も付きます。stalled を付けるのは稼働中で入力待ち（`act_state: wait`）の子だけで、終了した子には付けません。正常終了・承認待ち（`ask`）・質問中（`question`）は変わりません。読めない記録や紐づけの無い記録は stalled にせず unknown のままです。抑制には既存の `mail_active` を使うため、親への送信とは限らず、何らかの Mail 活動で消えます。ローカルコマンドの記録（`/effort` の成功など）は新しい turn や指示として扱わないため、それだけでは stalled を解除しません。
 
 同一 origin の `GET /api/spawn-workspace?provider=…&dir=…` は選んだフォルダの可否だけを `{"allowed":true}` または `{"allowed":false}` で返します。`relayed: true` の接続は Computer use と Browser の初期値を Off にします。
 
