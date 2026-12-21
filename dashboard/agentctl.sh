@@ -96,6 +96,7 @@ WORKTREE_ROOT_SETTING="${AGENTSTACK_WORKTREE_ROOT:-$HERE/../worktrees}"
 CHILD_SANDBOX_SETTING="${AGENTSTACK_CHILD_SANDBOX:-off}"
 GEMINI_STANDALONE_SANDBOX_SETTING="${AGENTSTACK_GEMINI_STANDALONE_SANDBOX:-}"
 CODEX_CHILD_APPROVAL_SETTING="${AGENTSTACK_CODEX_CHILD_APPROVAL:-}"
+CODEX_CHILD_CONFIG_OVERLAY_SETTING="${AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY:-}"
 CODEX_NETWORK_SETTING="${AGENTSTACK_CODEX_NETWORK:-}"
 CHILD_DEFAULT_TOOLS_SETTING="${AGENTSTACK_CHILD_DEFAULT_TOOLS:-}"
 CODEX_ADD_DIRS_SETTING="${AGENTSTACK_CODEX_ADD_DIRS:-}"
@@ -162,6 +163,7 @@ render_plist() {
     -e "s|__CHILD_SANDBOX__|$(xml_sed_escape "$CHILD_SANDBOX_SETTING")|g" \
     -e "s|__GEMINI_STANDALONE_SANDBOX__|$(xml_sed_escape "${GEMINI_STANDALONE_SANDBOX_SETTING:-}")|g" \
     -e "s|__CODEX_CHILD_APPROVAL__|$(xml_sed_escape "$CODEX_CHILD_APPROVAL_SETTING")|g" \
+    -e "s|__CODEX_CHILD_CONFIG_OVERLAY__|$(xml_sed_escape "$CODEX_CHILD_CONFIG_OVERLAY_SETTING")|g" \
     -e "s|__CODEX_NETWORK__|$(xml_sed_escape "$CODEX_NETWORK_SETTING")|g" \
     -e "s|__CODEX_ADD_DIRS__|$(xml_sed_escape "$CODEX_ADD_DIRS_SETTING")|g" \
     -e "s|__CHILD_RESUME_RETENTION_DAYS__|$(xml_sed_escape "${AGENTSTACK_CHILD_RESUME_RETENTION_DAYS:-30}")|g" \
@@ -252,6 +254,7 @@ export_background_env() {
   export AGENTSTACK_CHILD_SANDBOX="$CHILD_SANDBOX_SETTING"
   export AGENTSTACK_GEMINI_STANDALONE_SANDBOX="${GEMINI_STANDALONE_SANDBOX_SETTING:-}"
   export AGENTSTACK_CODEX_CHILD_APPROVAL="$CODEX_CHILD_APPROVAL_SETTING"
+  export AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY="$CODEX_CHILD_CONFIG_OVERLAY_SETTING"
   export AGENTSTACK_CODEX_NETWORK="$CODEX_NETWORK_SETTING"
   export AGENTSTACK_CHILD_DEFAULT_TOOLS="$CHILD_DEFAULT_TOOLS_SETTING"
   export AGENTSTACK_CODEX_ADD_DIRS="$CODEX_ADD_DIRS_SETTING"
@@ -303,6 +306,18 @@ stop_background() {
       sleep 0.1
       attempts=$((attempts + 1))
     done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+      attempts=0
+      while kill -0 "$pid" 2>/dev/null && [[ "$attempts" -lt 50 ]]; do
+        sleep 0.1
+        attempts=$((attempts + 1))
+      done
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "failed to stop supervised-background dashboard pid $pid" >&2
+      return 1
+    fi
   fi
   rm -f "$PIDFILE"
 }
@@ -387,6 +402,7 @@ systemd_start() {
 stop_all() {
   if systemd_unit_installed; then
     systemctl --user stop -- "$SYSTEMD_UNIT"
+    stop_background
     return
   fi
   stop_background

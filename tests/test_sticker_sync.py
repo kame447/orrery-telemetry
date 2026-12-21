@@ -74,6 +74,8 @@ def test_http_callback_and_replay(tmp_path, desktop):
 async def _http_callback_and_replay(tmp_path, desktop):
     node = ledger(tmp_path/"origin.db", "source")
     assert send(node)["status"] == "shown"
+    with sqlite3.connect(node.db_path) as db:
+        assert desktop.requests[0]["body"]["created"] == db.execute("SELECT created FROM sticker_requests").fetchone()[0]
     meta = desktop.requests[0]["body"]["sync"]
     server = FastMCP("fixture")
     sync.install(server, None, node.url)
@@ -304,6 +306,8 @@ def test_pinned_desktop_to_source(pair, desktop, kind, platform, monkeypatch):
     assert signature == hmac.digest(bytes.fromhex(desktop.desc["secret"]),
                                     stickers._canonical(display), "sha256").hex()
     assert display["sender"]["id"] == source.actor.id
+    with sqlite3.connect(source.db_path) as db:
+        assert display["created"] == db.execute("SELECT created FROM sticker_requests").fetchone()[0]
     meta = display["sync"]
     assert meta["key"] == dict(origin_instance="source",sender_id=7,request_id="one")
     value = action(meta,kind)
@@ -360,6 +364,49 @@ def test_forward_close_and_reconcile(pair,desktop,connected):
     assert send(source,source)=={"status":"dismissed"}
 
 
+@pytest.mark.parametrize("state", ["dismissed", "replied"])
+def test_recover_pre_upgrade_route_once(pair, desktop, state):
+    source, target = pair
+    assert send(source, source)["status"] == "shown"
+    key = desktop.requests[0]["body"]["sync"]["key"]
+    denied = set()
+    asyncio.run(sync._retry_batch(source, denied))
+    assert not target.events  # Still pending.
+    with closing(sqlite3.connect(source.db_path)) as conn, conn:
+        conn.execute("DROP TABLE sticker_close_acks")
+        conn.execute("""UPDATE sticker_requests SET state=?, resolved=unixepoch()-60,
+                        revision=8, question=NULL, detail=NULL""", (state,))
+    original = source.config.peers["target"]
+    source.config.peers["target"] = NS(cert_sha256=secrets.token_hex(32))
+    asyncio.run(sync._retry_batch(source, denied))
+    assert not target.events
+    source.config.peers["target"] = original
+    desktop.path.unlink()
+    asyncio.run(sync._retry_batch(source, denied))
+    assert len(target.events) == 1 and len(desktop.requests) == 1
+    assert len(sync._pending_closes(source.db_path)) == 1
+    target.events.clear()
+    desktop.path.write_text(json.dumps(desktop.desc))
+    desktop.path.chmod(0o600)
+    asyncio.run(sync._retry_batch(source, denied))
+    asyncio.run(sync._retry_batch(source, set()))
+    assert target.events == [("source", dict(kind=sync.KIND, action="close", key=key))]
+    assert len(desktop.requests) == 2 and desktop.requests[1]["body"]["key"] == key
+    assert not sync._pending_closes(source.db_path)
+
+
+def test_legacy_bridge_retries_only_the_unsupported_timestamp(monkeypatch):
+    calls = []
+    def exchange(desc, fields, deadline):
+        calls.append(fields.copy())
+        return {"status": "invalid" if "created" in fields else "shown"}
+    monkeypatch.setattr(stickers, "_bridge_exchange", exchange)
+    data = dict(question="Review?", detail=None, created=1797809100, sync={"revision": 1})
+    assert stickers._post_bridge({"sync": 1}, data, {}, "one") == "shown"
+    assert calls[0] == dict(calls[1], created=1797809100)
+    assert calls[1]["sync"] == data["sync"]
+
+
 def test_legacy_display_fallback(tmp_path,desktop):
     node=ledger(tmp_path/"legacy.db","legacy")
     desc=desktop.desc.copy()
@@ -377,7 +424,8 @@ def test_legacy_display_fallback(tmp_path,desktop):
         return {"status":"invalid" if "sync" in data else "shown"}
     peer.client=NS(deliver=deliver)
     assert send(peer,peer)["status"]=="shown"
-    assert len(attempts)==2 and "sync" in attempts[0] and "sync" not in attempts[1]
+    assert len(attempts)==3 and "created" in attempts[0]
+    assert "created" not in attempts[1] and "sync" in attempts[1] and "sync" not in attempts[2]
 
 
 def test_mac_helper_metadata_and_authenticated_close(tmp_path, desktop, monkeypatch):
@@ -386,6 +434,8 @@ def test_mac_helper_metadata_and_authenticated_close(tmp_path, desktop, monkeypa
     items = []
     monkeypatch.setattr(stickers, "_display", lambda item, **kw: items.append(item) or "shown")
     assert send(node)["status"] == "shown"
+    with sqlite3.connect(node.db_path) as db:
+        assert items[0]["created"] == db.execute("SELECT created FROM sticker_requests").fetchone()[0]
     meta = items[0]["sync"]
     assert meta["key"] == dict(origin_instance="local", sender_id=7, request_id="one")
     assert sync.authenticated(None, node.db_path, stickers._canonical(
@@ -393,7 +443,7 @@ def test_mac_helper_metadata_and_authenticated_close(tmp_path, desktop, monkeypa
 
 
 @pytest.fixture
-def mail_pair(tmp_path_factory, monkeypatch, desktop):
+def mail_pair(tmp_path_factory, monkeypatch, desktop, request):
     """Run the two actual local Mail HTTP servers with an opt-in destination."""
     import test_peer_mail as peers
     import sys
@@ -402,21 +452,74 @@ def mail_pair(tmp_path_factory, monkeypatch, desktop):
     start = peers._start_mail_node
 
     def configured(root, **kw):
+        path = root/"peer-mail.json"
+        config = json.loads(path.read_text())
+        desc = desktop.desc
         if kw["label"] == "peer-a":
-            path = root/"peer-mail.json"
-            path.write_text(json.dumps(dict(json.loads(path.read_text()), sticker_sources=["peer-b"])))
+            config["sticker_sources"] = ["peer-b"]
+        elif "origin_screen" in request.fixturenames:
+            config["sticker_targets"] = ["@self", config.pop("sticker_target")]
+            desc = request.getfixturevalue("origin_screen").desc
+        path.write_text(json.dumps(config))
+        if kw["label"] == "peer-a" or "origin_screen" in request.fixturenames:
             directory = root/"home"/".agentstack"/"runtime"
             directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             directory.mkdir(mode=0o700)
             descriptor = directory/"sticker-bridge.json"
-            descriptor.write_text(json.dumps(desktop.desc))
+            descriptor.write_text(json.dumps(desc))
             descriptor.chmod(0o600)
-        return start(root, **kw)
+        node = start(root, **kw)
+        node.restart = lambda: start(root, **kw)
+        return node
 
     monkeypatch.setattr(peers, "_start_mail_node", configured)
     host = socket.gethostbyname("localhost")
     fake = [(f"http://{host}:{port}", []) for port in peers._free_ports(2)]
     yield from peers._start_pair(tmp_path_factory, fake)
+
+
+@pytest.fixture
+def origin_screen(desktop):
+    with FakeBridge([{"idle_seconds": 0}, {"status": "shown"}, {"status": "closed"}]) as bridge:
+        bridge.desc = dict(desktop.desc, url=bridge.url, secret=secrets.token_hex(32))
+        yield bridge
+
+
+@pytest.mark.parametrize("scenario", ["local", "remote", "restart"])
+def test_mirror_over_isolated_mail_pair(origin_screen, mail_pair, desktop, scenario):
+    import test_peer_mail as peers
+
+    target, source = mail_pair
+    # Equal idle times select both screens under the existing routing policy.
+    desktop.responses.insert(0, {"idle_seconds": 0})
+    actor = source.register("TestSender", program="codex")
+    args = dict(project_key=source.project_key, sender_name=actor["name"],
+                sender_token=actor["registration_token"], request_id="one", question="Example")
+    assert source.call("send_sticker", args)["status"] == "shown"
+    meta = origin_screen.requests[1]["body"]["sync"]
+    assert len(desktop.requests) == 2 and desktop.requests[1]["body"]["sync"] == meta
+    if scenario == "restart":
+        target.proc.terminate()
+        target.proc.wait(timeout=8)
+    node, screen, other = ((target, desktop, origin_screen) if scenario == "remote"
+                           else (source, origin_screen, desktop))
+    endpoint = node.mcp_url.removesuffix("/mcp") + sync.PATH
+    operation = "dismiss" if scenario == "local" else "reply"
+    response = httpx.post(endpoint, json=signed(screen, **action(meta, operation)), trust_env=False)
+    expected = "dismissed" if operation == "dismiss" else "replied"
+    assert response.status_code == 200 and response.json()["state"] == expected
+    if scenario == "restart":
+        assert len(other.requests) == 2
+        target.proc = target.restart().proc
+        peers._wait_liveness(target.mcp_port, target.proc, log_path=target.log_path,
+                             deadline=time.monotonic() + 30)
+    deadline = time.monotonic() + (25 if scenario == "restart" else 2)
+    while len(other.requests) < 3 and time.monotonic() < deadline:
+        time.sleep(.05)
+    assert len(other.requests) == 3
+    close = other.requests[2]["body"]
+    assert close["action"] == "close" and close["key"] == meta["key"]
+    assert not {"question", "detail", "file", "color"}.intersection(close)
 
 
 def test_protocol_over_isolated_mail_pair(mail_pair, desktop):

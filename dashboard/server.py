@@ -93,7 +93,7 @@ if __name__ == '__main__':
 try:
     from dashboard import decode_rate
     from dashboard import idle_watch
-    from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
+    from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, terminal_state, turn_outcome, turn_stalls
     from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
     from dashboard import context_observation, context_rotation_evidence
@@ -115,6 +115,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import dsh_history
     import hermes_history
     import spawn_failure
+    import terminal_state
     import turn_outcome
     from display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from local_model_makers import LOCAL_MAKER_ASSETS
@@ -7662,7 +7663,7 @@ def _child_sandbox_mode() -> str:
 def _codex_child_launch_flags(extra_dirs: list[str] | None = None, *,
                               standalone: bool = False, child: bool = True,
                               cwd: str | None = None) -> str:
-    """Sandbox / approval / network / --add-dir flags for a product-launched Codex.
+    """Sandbox, approval, network and writable roots for Codex resume.
 
     Parented starts use the common child sandbox setting and the configured child
     approval policy. Other starts retain the standalone sandbox behavior."""
@@ -7685,8 +7686,12 @@ def _codex_child_launch_flags(extra_dirs: list[str] | None = None, *,
     parts.append("-c check_for_update_on_startup=false")
     if network not in ("0", "off", "false", "no"):
         parts.append("-c sandbox_workspace_write.network_access=true")
-    parts += [f"--add-dir {shlex.quote(d)}"
-              for d in _codex_child_add_dirs(extra_dirs, cwd=cwd)]
+    # Codex 0.179 rejects --add-dir alongside an explicit sandbox on resume.
+    # Pass the roots as one TOML array scoped to this invocation (#1209).
+    roots = _codex_child_add_dirs(extra_dirs, cwd=cwd)
+    if roots:
+        setting = "sandbox_workspace_write.writable_roots=" + json.dumps(roots, ensure_ascii=False)
+        parts.append(f"-c {shlex.quote(setting)}")
     return " ".join(parts)
 
 
@@ -12567,7 +12572,16 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             # Codex uses the same timed interrupt UI for MCP initialization.
             # It may append the exact background-terminal summary after the
             # hint; nothing else may follow it.
-            if width == 1 and codex_glyph:
+            if codex_glyph and (width == 1 or queue_removed):
+                if queue_removed:
+                    # Match the entire wrapped status exposed by an admitted queue,
+                    # not an exact-looking prefix followed by old output.
+                    wrapped_detail = (1 < width == len(block) - 1
+                                      and len(current) - 1 not in fenced_rows
+                                      and block[-1].rstrip().startswith("  └ "))
+                    if width != len(block) and not wrapped_detail:
+                        continue
+                    candidate = " ".join(row.strip() for row in label)
                 if timed_codex_work(candidate):
                     return "work", candidate
                 if codex_composer and (
@@ -12575,6 +12589,8 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
                     or _codex_truncated_work(candidate) is not None
                 ):
                     return "work", candidate
+                if queue_removed:
+                    continue
             if width > 1 and len(label[0].strip()) == 1:
                 candidate = label[0].strip() + " " + " ".join(row.strip() for row in label[1:])
             match = _WORK_CODEX_RE.match(candidate) or _WORK_CLAUDE_TASK_RE.match(candidate)
@@ -17433,13 +17449,39 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
     interrupt_key = None
     if verified_program in harness_runtime.HARNESSES:
         interrupt_key = "C-c" if program == "hermes" else "Escape"
-    error, interrupted = _MODE_API['runtime_tmux_api']()['submit_terminal_exit'](
+    tmux_api = _MODE_API['runtime_tmux_api']()
+    error, interrupted = tmux_api['submit_terminal_exit'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
         lambda: observed_target() == observed and same_launch(), pane, interrupt_key=interrupt_key,
         activity=lambda screen: harness_activity.parse_activity(screen, program),
         on_refusal=lambda reason, frame: _write_exit_refusal_frame(
             session, reason, frame, harness=program))
     if error:
+        if (program.startswith("antigravity")
+                and error == tmux_api['EXIT_INPUT_UNCONFIRMED']):
+            quota_capture = _tmux_run(
+                ['capture-pane', '-p', '-t', pane],
+                timeout=3, capture_output=True, text=True,
+            )
+            if (quota_capture.returncode == 0
+                    and terminal_state.agy_quota_limit(quota_capture.stdout or "") is not None):
+                provider_pid = _fresh_agent_process_pid(session, program)
+                if provider_pid is None or observed_target() != observed or not same_launch():
+                    return {
+                        "ok": False,
+                        "error": "Antigravity process could not be revalidated; refusing to signal",
+                    }
+                try:
+                    os.kill(provider_pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    return {
+                        "ok": False,
+                        "error": "Antigravity process exited before the terminate signal could be sent",
+                    }
+                except OSError as exc:
+                    return {"ok": False, "error": f"Antigravity terminate failed: {exc}"}
+                actions.extend(["quota-limit", "terminate-sent"])
+                return {"ok": True, "session": session, "actions": actions}
         return {"ok": False, "error": error}
     if interrupted:
         actions.append("interrupted")
@@ -18398,6 +18440,23 @@ def _with_peer_relay_deadline(timeout, request):
         raise
 
 
+def _connect_relay(cfg, peer, timeout):
+    parsed = urlparse(peer["base_url"])
+    ctx = ssl.create_default_context(cafile=peer["ca_cert_path"])
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cfg["tls_cert_path"], keyfile=cfg["tls_key_path"])
+    conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, context=ctx, timeout=timeout)
+    try:
+        conn.connect()
+        peer_der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
+        if not peer_der or not hmac.compare_digest(hashlib.sha256(peer_der).hexdigest(), peer["cert_sha256"]):
+            raise _PeerSnapshotError(403, "certificate fingerprint mismatch")
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
 def _mtls_peer_relay(
     cfg: dict,
     peer: dict,
@@ -18410,16 +18469,8 @@ def _mtls_peer_relay(
     *,
     connected=None,
 ) -> tuple[int, str, bytes, list[tuple[str, str]], str | None]:
-    parsed = urlparse(peer["base_url"])
-    ctx = ssl.create_default_context(cafile=peer["ca_cert_path"])
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(certfile=cfg["tls_cert_path"], keyfile=cfg["tls_key_path"])
-    conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, context=ctx, timeout=timeout)
+    conn = _connect_relay(cfg, peer, timeout)
     try:
-        conn.connect()
-        peer_der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
-        if not peer_der or not hmac.compare_digest(hashlib.sha256(peer_der).hexdigest(), peer["cert_sha256"]):
-            raise _PeerSnapshotError(403, "certificate fingerprint mismatch")
         if connected is not None:
             connected(conn.sock)
         headers: dict[str, str] = {"Connection": "close"}
@@ -19731,7 +19782,36 @@ class Handler(BaseHTTPRequestHandler):
             "application/json; charset=utf-8",
         )
 
+    def _voice_upgrade(self):
+        self.close_connection = True
+        rest = self.path[len(_PEER_RELAY_PREFIX):]
+        label, _, tail = rest.partition("/")
+        if (self.command != "GET" or not _PEER_LABEL_RE.fullmatch(label) or ".." in label
+                or tail not in ("voice/ws", "voice/status")):
+            return 404
+        if (not _is_loopback_client(self.client_address[0]) or "Origin" in self.headers
+                or self.headers.get("X-Orrery-Voice") != "1"):
+            return 403
+        cfg = _load_peer_snapshot_config()
+        peer = cfg and cfg["peers"].get(label)
+        if not peer:
+            return 403
+        try:
+            # The installer copies the Mail package's stdlib module next to server.py.
+            try:
+                import voice_relay
+            except ModuleNotFoundError:
+                from agentstack_mail import voice_relay
+            return voice_relay.forward(self, "/" + tail, lambda: _connect_relay(cfg, peer, 6))
+        except (OSError, ValueError, _PeerSnapshotError, ImportError):
+            return 503
+
     def _handle_peer_relay(self, method: str):
+        if self.headers.get("Upgrade"):
+            status = self._voice_upgrade()
+            if status:
+                self._send(status, b'{"error":"voice_unavailable"}', "application/json")
+            return
         parsed = _parse_peer_relay_request(method, self.path)
         if parsed is None:
             self._send(404, b'{"ok":false,"error":"not_found"}', "application/json; charset=utf-8")
