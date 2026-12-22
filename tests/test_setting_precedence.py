@@ -1570,3 +1570,47 @@ def test_gemini_defaults_are_written_to_actual_manifest(tmp_path):
     manifest = json.loads((home / "install-state.json").read_text())
     assert manifest["env"]["AGENTSTACK_GEMINI_MODEL"] == "gemini-3.8-flash-high"
     assert manifest["env"]["AGENTSTACK_GEMINI_EFFORT"] == "medium"
+
+
+def test_batched_saved_values_match_the_one_at_a_time_reader(tmp_path):
+    """The installer reads every saved value in one process; same answers."""
+    lines = {
+        "PLAIN": "export AGENTSTACK_PLAIN=value",
+        "SPACED": "export AGENTSTACK_SPACED='a b  c'",
+        "QUOTE": "export AGENTSTACK_QUOTE='O'\"'\"'Brien'",
+        "LITERAL": "export AGENTSTACK_LITERAL='$HOME $(touch ran) `touch ran`'",
+        "EMPTY": "export AGENTSTACK_EMPTY=''",
+        "BARE": "export AGENTSTACK_BARE=",
+        "OPEN": "export AGENTSTACK_OPEN='unterminated",
+        "TWO": "export AGENTSTACK_TWO=one two",
+        "COMMENT": "export AGENTSTACK_COMMENT=kept # note",
+        "TWICE": "export AGENTSTACK_TWICE=first\nexport AGENTSTACK_TWICE=second",
+        "BACKSLASH": "export AGENTSTACK_BACKSLASH='a\\b\\n'",
+        "ABSENT": "",
+    }
+    env_file = tmp_path / "env.sh"
+    env_file.write_text("\n".join(lines.values()) + "\n", encoding="utf-8")
+    names = " ".join(f"AGENTSTACK_{name}" for name in lines)
+    script = (
+        f". {shlex.quote(str(CONTEXT))}\n"
+        f'eval "$(agentstack_installed_env_batch "$1" {names})"\n'
+        f"for name in {names}; do\n"
+        '  batched="_ags_saved_$name"\n'
+        '  printf \'%s|%s|%s\\n\' "$name" "${!batched}" "$(agentstack_installed_env_value "$name" "$1")"\n'
+        "done\n"
+    )
+    result = subprocess.run([BASH, "-c", script, "fixture", str(env_file)], cwd=tmp_path,
+                            env=_scrubbed_env(tmp_path), capture_output=True, text=True, check=True)
+    rows = [line.split("|") for line in result.stdout.splitlines()]
+    assert len(rows) == len(lines)
+    for name, batched, single in rows:
+        assert batched == single, name
+    assert not (tmp_path / "ran").exists()
+    assert dict((name, batched) for name, batched, _ in rows)["AGENTSTACK_QUOTE"] == "O'Brien"
+
+
+def test_an_ambient_batch_variable_is_not_a_saved_setting(tmp_path):
+    result = _dry_run(tmp_path, "--project-key", str(tmp_path), AGENTSTACK_PYTHON=sys.executable,
+                      _ags_saved_AGENTSTACK_PORT="19999")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "dashboard port: 8770" in result.stdout
