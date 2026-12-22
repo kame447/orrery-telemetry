@@ -989,6 +989,8 @@ Response:
 
 Only a real tmux session in the `running / finished` category is eligible. `warm-*` / `pending-*` are rejected. An attached session is not interrupted and gets `warn-attached` added to `actions`.
 
+Exit types nothing into a Claude Code, Codex, or Antigravity pane whose screen shows a running turn, and reports in `error` that the agent is working. If a turn starts after `/exit` was typed, Exit does not send Enter and reports that `/exit` is still in the input. Delete it in the terminal, then try Exit again.
+
 On legacy API 46, optional `history_session_id` requires the current tmux session to agree with the saved conversation, registration, and launch origin before exit.
 
 ## POST `/api/reactivate`

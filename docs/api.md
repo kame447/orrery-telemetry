@@ -1002,6 +1002,8 @@ response:
 
 `running / finished` category かつ実在 tmux session だけが対象です。`warm-*` / `pending-*` は拒否します。attached session は処理を止めず `warn-attached` を actions に加えます。
 
+画面が作業中の Claude Code・Codex・Antigravity には何も打たず、作業中であることを `error` で返します。`/exit` を打った後にターンが始まった場合は、Enter を送らず、`/exit` が入力欄に残っていることを返します。端末で消してから、もう一度 Exit してください。
+
 API 46 の旧運用では `history_session_id` を指定できます。指定すると、稼働中の tmux セッションと保存された会話・登録・起動経路の一致を確認してから終了します。
 
 ## POST `/api/reactivate`
