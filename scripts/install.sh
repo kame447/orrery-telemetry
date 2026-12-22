@@ -2966,6 +2966,25 @@ PYNODE
   done
 }
 
+# HEAD of this checkout, or nothing when it cannot name what would be copied.
+# Untracked files count whatever the user's Git settings hide; ignored ones not.
+clean_checkout_revision() {
+  local head changes
+  head="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null)" &&
+    changes="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all 2>/dev/null)" &&
+    [[ -z "$changes" ]] && printf '%s' "$head"
+  return 0
+}
+
+# /api/version reports this. Call it after every copy succeeded and before the
+# dashboard starts (it reads the file once). $1 is the revision before copying.
+record_installed_revision() {
+  plan "record the installed commit -> $INSTALL_DIR/REVISION"
+  [[ "$DRY_RUN" != true && -n "$1" && "$(clean_checkout_revision)" == "$1" ]] || return 0
+  printf '%s\n' "$1" > "$INSTALL_DIR/REVISION.tmp"
+  mv -f "$INSTALL_DIR/REVISION.tmp" "$INSTALL_DIR/REVISION"
+}
+
 install_payload() {
   # A half-copied payload must not keep claiming the earlier revision.
   if [[ "$DRY_RUN" != true ]]; then
@@ -3023,16 +3042,6 @@ install_payload() {
   plan "copy VERSION -> $INSTALL_DIR/VERSION"
   if [[ "$DRY_RUN" != true ]]; then
     cp "$REPO_ROOT/VERSION" "$INSTALL_DIR/VERSION"
-  fi
-  plan "record the installed commit -> $INSTALL_DIR/REVISION"
-  if [[ "$DRY_RUN" != true ]]; then
-    # /api/version reports this. Only a clean checkout names a commit;
-    # otherwise nothing is claimed.
-    local head changes
-    if head="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null)" &&
-      changes="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" && [[ -z "$changes" ]]; then
-      printf '%s\n' "$head" > "$INSTALL_DIR/REVISION"
-    fi
   fi
   plan "install helper scripts into $BIN_DIR"
   if [[ "$DRY_RUN" != true ]]; then
@@ -6893,6 +6902,8 @@ PY
   create_layout
   migrate_legacy_annotations
   migrate_legacy_dashboard_log
+  local source_revision
+  source_revision="$(clean_checkout_revision)"
   install_payload
   prepare_operator_capability
   if [[ "$WITH_MOBILE_PUSH" == true ]]; then
@@ -6929,6 +6940,7 @@ PY
     install_codex_cli_history
   fi
   install_gemini_provider
+  record_installed_revision "$source_revision"
   start_service "$service_kind"
   write_manifest "${ACTIVE_SERVICE_KIND:-manual}" "${SERVICE_PATH:-}" \
     "${AGENT_MAIL_SERVICE_KIND:-}" "${AGENT_MAIL_SERVICE_PATH:-}"
