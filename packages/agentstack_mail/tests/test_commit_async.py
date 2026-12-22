@@ -14,6 +14,7 @@ the kill switch that restores synchronous commits.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -534,6 +535,41 @@ def test_worker_failure_unblocks_waiters_and_allows_restart(monkeypatch, tmp_pat
         assert calls == [["restarted"]]
 
     asyncio.run(run())
+
+
+def test_an_unsaved_overflow_record_is_reported_as_queue_unavailable(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    settings = config.get_settings()
+    repo, root = _make_repo(tmp_path)
+
+    def failing(*_args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    async def run():
+        entered = asyncio.Event()
+
+        async def blocked(*args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(storage, "_commit_direct", blocked)
+        queue = storage._CommitQueue(max_batch_size=1, max_queue_size=1)
+        await queue.start()
+        await queue.enqueue(root, settings, "first", ["first.md"], wait=False)
+        await asyncio.wait_for(entered.wait(), 2)
+        await queue.enqueue(root, settings, "second", ["second.md"], wait=False)
+        monkeypatch.setattr(storage.commit_outbox, "append", failing)
+        pending = queue._pending
+        with pytest.raises(storage._CommitQueueUnavailable, match="overflow record could not be saved"):
+            await queue.enqueue(root, settings, "third", ["third.md"], wait=False)
+        assert queue._pending == pending
+        queue._task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queue._task
+        await queue.stop()
+
+    asyncio.run(run())
+    repo.close()
 
 
 def test_durable_overflow_survives_worker_loss_and_startup_replays(monkeypatch, tmp_path):
