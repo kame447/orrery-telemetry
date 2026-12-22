@@ -15758,7 +15758,7 @@ def _spawn_fields(payload: dict) -> set[str]:
         "worktree_base", "name", "dir", "provider", "model", "effort",
         "claude_chrome", "claude_chrome_device", "async", "dry_run", "headless", "emoji",
         "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
-        "require_spawn_root", "dsh_approval_mode", "hermes_permission",
+        "require_spawn_root", "dsh_approval_mode", "hermes_permission", "service_tier",
     }
     if str(payload.get("provider") or "").strip().lower() == "gemini":
         allowed.add("resources")
@@ -16039,7 +16039,7 @@ def do_spawn(payload: dict) -> dict:
 
     payload: {parent?, standalone?, name?, dir?, role?, group?, task,
               provider?, model?, effort?, claude_chrome?, claude_chrome_device?,
-              base?, tools?, dsh_approval_mode?}.
+              base?, tools?, dsh_approval_mode?, service_tier? (Codex only)}.
     """
     if not isinstance(payload, dict):
         return {"ok": False, "error": "spawn payload must be an object"}
@@ -16121,7 +16121,7 @@ def do_spawn(payload: dict) -> dict:
         return {'ok': False, 'error': 'url_index requires a dynamic Local connection'}
     if not is_native and helper_model not in (None, "same"):
         return {"ok": False, "error": "unsupported helper model"}
-    for field in ("model", "effort"):
+    for field in ("model", "effort", "service_tier"):
         if payload.get(field) is not None and not isinstance(payload[field], str):
             return {"ok": False, "error": f"{field} must be a string"}
     # Metadata is resolved here; launcher arguments only come from our spec.
@@ -16159,6 +16159,9 @@ def do_spawn(payload: dict) -> dict:
     # Codex resolves its default from the current local catalog.
     model = (payload.get("model") or default_model).strip()
     effort = (payload.get("effort") or "").strip().lower()
+    service_tier = payload.get("service_tier") or ""
+    if service_tier and provider != "codex":
+        return {"ok": False, "error": f"service_tier not supported for provider: {provider}"}
     # Claude in Chrome. The request is authoritative: omitted / false means
     # inherit (no flag; the user's Claude settings decide), true adds --chrome,
     # and a deviceId implies true. The launcher's env defaults are stripped in
@@ -16213,12 +16216,14 @@ def do_spawn(payload: dict) -> dict:
             model_note = catalog.note if not model else ""
             model = codex_models.normalize_model(model, catalog=catalog)
             effort = codex_models.resolve_effort(model, effort, catalog)
+            service_tier = codex_models.resolve_service_tier(model, service_tier, catalog)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         spec = SpawnLaunchSpec(
             provider="codex", program="codex-cli", model=model,
             script=SPAWN_SCRIPT, effort=effort, model_note=model_note,
-            provider_args=("--codex",) + tools_args,
+            provider_args=("--codex",)
+            + (("--service-tier", service_tier) if service_tier else ()) + tools_args,
             launcher_env=(("AGENTSTACK_CODEX_BIN", launcher.binary),) if launcher.binary else (),
             effort_arg=bool(effort),
         )
