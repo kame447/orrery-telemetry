@@ -33001,7 +33001,7 @@ async function netTick(){
         }
       }
       g._prevSt=newSt; g._prevTier=newTier;
-      Object.assign(g,{model:n.model,provider:n.provider||'',
+      Object.assign(g,{model:n.model,provider:n.provider||'',node_kind:n.node_kind,
         model_raw:n.model_raw||'',program:n.program||'',locality:n.locality||null,
         running:!!n.running,terminal:n.terminal,
         present:!!n.present,retired:!!n.retired,rel:n.rel||'—',
@@ -33161,6 +33161,7 @@ function netNodeClass(name,g){
   return `node ${st} sp-${g.role||'none'}`+
     (selectedSet.has(name)?' selnode':'')+
     (g.isRemote?' remote-node':'')+
+    (g.node_kind==='external_mcp'&&g.provider==='openai'?' is-chatgpt-mcp':'')+
     (st==='run'&&g.actState?' act-'+g.actState:'');
 }
 function netRenderNode(name,g){
@@ -33222,7 +33223,7 @@ function netComputeRoles(){
 }
 function netNodeShapeKey(g){
   return [
-    providerKeyFor(g)||'', g.requested_name||'',
+    providerKeyFor(g)||'', g.node_kind||'', g.requested_name||'',
     g.annot&&g.annot.role||'',
     g.mail_status||'', g.mail_reason||'', g.mail_message||'',
     g.provider_stall?.kind||'', g.provider_stall?.notification_status||'',
