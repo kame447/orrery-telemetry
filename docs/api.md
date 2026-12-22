@@ -486,6 +486,7 @@ legacy の各エージェント行に以下の表示用フィールドを追加�
 | `model_id` | 正式 ID または `null` | Claude Code は本人の最後の assistant 記録、Codex CLI は入力欄直下の footer。Codex の表示名はローカルの catalog に一意な対応がある場合に変換します。dsh と Hermes は本人の起動記録を使います。 |
 | `effort` | 文字列または `null` | Claude Code は最後の assistant 記録のターン値かセッション値です。同じセッションでローカルの `/effort` が成功すると、次の応答まではその設定値を返します。初回応答の前も同様です。Codex CLI と dsh は判読できる現在の footer を使います。Hermes の現在値は未確認です。 |
 | `effort_unavailable`（API 74） | `unsupported`、`unreported`、または省略 | `unsupported` はモデルとハーネスの組み合わせに選べる段がない場合、`unreported` は能力を確認できない場合に返します。起動時のみ指定できる組み合わせは `efforts` に候補を返し、`effort_live` は有効になりません。 |
+| `effort_reservation` | `{value, state, error}` または省略 | CLI agent（Claude Code、Codex CLI、Antigravity、Hermes）への未完了の変更要求です。`effort`（実際の値）とは別です。`reserved` は実行中のため保留、`sent` は入力済みで未確認、`failed`・`cancelled`・`unconfirmed` は5分間だけ返します。反映を確認すると省略します。`POST /api/jump` はこの欄で追う要求に `tracked: true`、保留したときはさらに `reserved: true` を返し、保留中に `effort: null` か現在値を送ると取り消します（`cancelled: true`）。保留は1時間で失効し、dashboard の再起動で消えます。 |
 | `harness_kind` | `claude`、`codex`、`antigravity`、`dsh`、`hermes` または `null` | 登録 `program` の CLI 名を正規化します。 |
 | `ctx_window_tokens` | 正の整数または `null` | 会話に紐づく JSON にウィンドウサイズがあればその値を使います。ほかの場合は観測できた `ctx_window` を省略表示の精度で換算します。 |
 | `computer_use` | `off`、`view`、`control` または `null` | 稼働中の Claude が `orrery-screen` を使う場合は現在の世代の権限を確認します。ほかの画面操作は記録された選択と標準構成の Cua Driver を確認します。 |

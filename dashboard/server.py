@@ -4592,6 +4592,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             row["session_action_revision"] = revision
             row["session_action_pane"] = hashlib.sha256(
                 json.dumps([fields[:4], births[fields[3]]]).encode()).hexdigest()
+            if reservation := _effort_reservation_view(row["name"], revision):
+                row["effort_reservation"] = reservation
 
     screen_launches = (_card_screen_launches() if any(
         row["running"] and row.get("program") in ("", "claude", "claude-code", "antigravity", *harness_runtime.HARNESSES)
@@ -12015,7 +12017,7 @@ def _native_effort_card(launch, state, effort, running):
     return effort, fields
 
 
-def _apply_live_effort_text(session, kind, program, value, expected):
+def _apply_live_effort_text(session, kind, program, value, expected, on_refusal=None):
     """Type the harness's own effort command into the launch the user saw."""
     if not _expected_action_launch(session, expected, program):
         return {"ok": False, "error": "The agent changed. Refresh to continue"}
@@ -12044,7 +12046,8 @@ def _apply_live_effort_text(session, kind, program, value, expected):
     error = _runtime_tmux_api()['submit_terminal_text'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
         admit, pane, _live_effort_command(kind, value),
-        activity=lambda screen: harness_activity.parse_activity(screen, program))
+        activity=lambda screen: harness_activity.parse_activity(screen, program),
+        on_refusal=on_refusal)
     if error:
         return {"ok": False, "error": error, "error_code": "effort_not_live"}
     return {"ok": True, "session": session, "action": "effort",
@@ -12081,12 +12084,185 @@ def apply_effort_change(session: str, value, expected=None) -> dict:
               if isinstance(declared, list) and declared
               else _live_effort_levels(kind, row.get("model")))
     if value is None:
-        return {"ok": False, "error_code": "effort_not_declared",
-                "error": "Choose a specific effort level"}
+        return cancel_effort_reservation(session, expected) or {
+            "ok": False, "error_code": "effort_not_declared",
+            "error": "Choose a specific effort level"}
     if value not in levels:
         return {"ok": False, "error_code": "effort_not_declared",
                 "error": "effort not supported for model"}
-    return _apply_live_effort_text(session, kind, program, value, expected)
+    return _request_live_effort(session, kind, program, value, expected)
+
+
+# A CLI effort command is typed, so a busy agent cannot take it yet. One
+# reservation per session is held in memory (a dashboard restart drops it) and
+# sent by one thread that exists only while something is unfinished.
+_EFFORT_RESERVATION_TTL = 3600  # waiting for a safe prompt
+_EFFORT_CONFIRM_TTL = 600       # sent, waiting for the agent to show it
+_EFFORT_RESULT_TTL = 300        # failed/cancelled stays visible
+_EFFORT_POLL = 2.0
+_EFFORT_BUSY = {"agent_working", "agent-working", "agent-waiting", "modal-open",
+                "editor_waiting", "editor_compacting"}
+_EFFORT_RESERVATIONS: dict = {}
+_EFFORT_LOCK = threading.Lock()         # the dictionary; held briefly
+_EFFORT_SEND_LOCK = threading.RLock()   # one request or attempt at a time
+_effort_thread = None
+
+
+def _observed_effort(session, kind):
+    """The effort the running agent itself shows, or None."""
+    try:
+        if kind == "claude":
+            row = history_binding_row(session) or {}
+            if row.get("history_binding") != "bound":
+                return None
+            return agent_card.claude_turn(row.get("transcript_path"), row.get("history_session_id"))[1]
+        if kind not in ("codex", "antigravity"):
+            return None
+        live = tmux_state().get(session) or {}
+        screen = _capture_pane(["-p", "-J", "-t", live["session_id"]], timeout=3)
+        if not screen:
+            return None
+        if kind == "codex":
+            return codex_model_effort(screen)[1]
+        rows = [row.strip() for row in screen.splitlines() if row.strip()]
+        footer = _AGY_MODEL_FOOTER.fullmatch(rows[-1]) if rows else None
+        return (footer["effort"] or footer["label_effort"] or "").lower() or None if footer else None
+    except Exception:
+        return None  # unreadable is not evidence
+
+
+def _effort_entry(kind, program, value, expected, state, **extra):
+    return {"kind": kind, "program": program, "value": value, "expected": expected,
+            "state": state, "since": time.time(), "error": "", **extra}
+
+
+def _finish_effort(entry, state, error):
+    entry.update(state=state, error=error, since=time.time())
+
+
+def _effort_reservation_view(session, revision):
+    """What the roster reports for one launch, apart from the observed effort."""
+    with _EFFORT_LOCK:
+        entry = _EFFORT_RESERVATIONS.get(session)
+        if entry is None:
+            return None
+        if entry["state"] in ("failed", "cancelled", "unconfirmed"):
+            if time.time() - entry["since"] > _EFFORT_RESULT_TTL:
+                del _EFFORT_RESERVATIONS[session]
+                return None
+        if entry["expected"] != revision:
+            return None
+        return {"value": entry["value"], "state": entry["state"], "error": entry["error"]}
+
+
+def _request_live_effort(session, kind, program, value, expected):
+    with _EFFORT_SEND_LOCK:
+        return _request_live_effort_locked(session, kind, program, value, expected)
+
+
+def _request_live_effort_locked(session, kind, program, value, expected):
+    observed = _observed_effort(session, kind)
+    with _EFFORT_LOCK:
+        held = _EFFORT_RESERVATIONS.get(session)
+        held = held if held and held["expected"] == expected else None
+        waiting = held is not None and held["state"] == "reserved"
+        if waiting and value == observed:
+            # Going back to the current level withdraws the reservation.
+            del _EFFORT_RESERVATIONS[session]
+            return _effort_cancelled(session)
+    refusal = []
+    result = _apply_live_effort_text(session, kind, program, value, expected,
+                                     on_refusal=lambda status, reason: refusal.append((status, reason)))
+    if result.get("ok"):
+        _hold_effort(session, _effort_entry(kind, program, value, expected, "sent"))
+        result["tracked"] = True  # effort_reservation follows it until observed
+    elif refusal and refusal[0][0] == "refused" and (waiting or refusal[0][1] in _EFFORT_BUSY):
+        # While one is already held, a newer level replaces it even if only a
+        # draft is in the way now: the older one must not be typed later.
+        _hold_effort(session, _effort_entry(kind, program, value, expected, "reserved",
+                                            baseline=observed))
+        result = {"ok": True, "session": session, "action": "effort", "pending": True,
+                  "tracked": True, "reserved": True, "reset": False, "value": value}
+    elif waiting:
+        cancel_effort_reservation(session, expected)
+    return result
+
+
+def _effort_cancelled(session):
+    return {"ok": True, "session": session, "action": "effort", "pending": False,
+            "cancelled": True, "reset": False, "value": None}
+
+
+def cancel_effort_reservation(session, expected):
+    with _EFFORT_SEND_LOCK, _EFFORT_LOCK:
+        entry = _EFFORT_RESERVATIONS.get(session)
+        if not entry or entry["expected"] != expected or entry["state"] != "reserved":
+            return None
+        del _EFFORT_RESERVATIONS[session]
+    return _effort_cancelled(session)
+
+
+def _hold_effort(session, entry):
+    global _effort_thread
+    with _EFFORT_LOCK:
+        _EFFORT_RESERVATIONS[session] = entry
+        if _effort_thread is None:
+            _effort_thread = threading.Thread(target=_run_effort_reservations,
+                                              name="effort-reservations", daemon=True)
+            _effort_thread.start()
+
+
+def _run_effort_reservations():
+    global _effort_thread
+    while True:
+        time.sleep(_EFFORT_POLL)
+        with _EFFORT_LOCK:
+            unfinished = [(name, entry) for name, entry in _EFFORT_RESERVATIONS.items()
+                          if entry["state"] in ("reserved", "sent")]
+            if not unfinished:
+                _effort_thread = None
+                return
+        for name, entry in unfinished:
+            try:
+                with _EFFORT_SEND_LOCK:
+                    _advance_effort(name, entry)
+            except Exception:
+                logging.exception("Effort reservation failed")
+                with _EFFORT_LOCK:
+                    _finish_effort(entry, "failed", "The reserved effort change could not be sent")
+
+
+def _advance_effort(session, entry):
+    """One step of one reservation: cancel, confirm, expire or send."""
+    launched = _expected_action_launch(session, entry["expected"], entry["program"])
+    observed = _observed_effort(session, entry["kind"]) if launched else None
+    age = time.time() - entry["since"]
+    with _EFFORT_LOCK:
+        if _EFFORT_RESERVATIONS.get(session) is not entry or entry["state"] not in ("reserved", "sent"):
+            return
+        if not launched:
+            _finish_effort(entry, "cancelled", "The agent exited or restarted")
+        elif observed == entry["value"]:
+            del _EFFORT_RESERVATIONS[session]
+        elif entry["state"] == "sent":
+            if age > _EFFORT_CONFIRM_TTL:
+                _finish_effort(entry, "unconfirmed", "Sent, but the agent has not shown the change")
+        elif observed and entry.get("baseline") and observed != entry["baseline"]:
+            _finish_effort(entry, "cancelled", "The effort was changed on the agent")
+        elif age > _EFFORT_RESERVATION_TTL:
+            _finish_effort(entry, "failed", "No safe input prompt appeared within an hour")
+        if entry["state"] != "reserved" or _EFFORT_RESERVATIONS.get(session) is not entry:
+            return
+    refusal = []
+    result = _apply_live_effort_text(session, entry["kind"], entry["program"], entry["value"],
+                                     entry["expected"],
+                                     on_refusal=lambda status, reason: refusal.append(status))
+    with _EFFORT_LOCK:
+        if result.get("ok"):
+            _finish_effort(entry, "sent", "")
+        elif refusal != ["refused"]:  # "refused": nothing submitted, keep waiting
+            # Unknown outcome or a changed agent: never type it a second time.
+            _finish_effort(entry, "failed", result.get("error") or "")
 
 
 def _apply_native_effort(session, kind, value, expected):
@@ -12118,9 +12294,10 @@ def _apply_native_effort(session, kind, value, expected):
                 "error": "effort not supported for model"}
     if kind == "hermes":
         if value is None:
-            return {"ok": False, "error_code": "effort_not_declared",
-                    "error": "Choose a specific effort level"}
-        return _apply_live_effort_text(session, kind, kind, value, expected)
+            return cancel_effort_reservation(session, expected) or {
+                "ok": False, "error_code": "effort_not_declared",
+                "error": "Choose a specific effort level"}
+        return _request_live_effort(session, kind, kind, value, expected)
     if _effort_record(state, "effort-capability.json").get("version") != 1:
         return {"ok": False, "error_code": "effort_not_live",
                 "error": "This agent was launched before live effort support"}
