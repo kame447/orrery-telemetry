@@ -412,7 +412,11 @@ class MessageTools:
                          and candidate["mail_instance_id"] == sender["instance"])))
 
     def recipient_snapshot(self, *, roster_rows: list[object] | None = None) -> list[str] | None:
-        """Names for display only, optionally from the display's roster; None means unreadable."""
+        """Names for display only, optionally from the display's roster; None means unreadable.
+
+        An unreadable profile and an unreachable dashboard both give None: the
+        caller only hides the list, and preview reports the actual reason.
+        """
         try:
             policy = self.recipient_policy()
             if policy == "running_agents":
