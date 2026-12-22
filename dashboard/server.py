@@ -17453,7 +17453,11 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
     error, interrupted = tmux_api['submit_terminal_exit'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
         lambda: observed_target() == observed and same_launch(), pane, interrupt_key=interrupt_key,
-        activity=lambda screen: harness_activity.parse_activity(screen, program),
+        # harness_activity reads only dsh and Hermes. For the others, take only "working"
+        # from the roster's reader; dialogs keep their own refusals.
+        activity=lambda screen: (harness_activity.parse_activity(screen, program)
+                                 if program in ("dsh", "hermes")
+                                 else "work" if _runtime_activity(screen)[0] == "work" else None),
         on_refusal=lambda reason, frame: _write_exit_refusal_frame(
             session, reason, frame, harness=program))
     if error:

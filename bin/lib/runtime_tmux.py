@@ -838,6 +838,9 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
 
     status = submission['submit'](guarded_command, admitted, pane, '/exit', on_wait=on_wait,
                                   discard_unsubmitted=True,
+                                  # A turn that started since the paste must not
+                                  # stop us erasing our own unsent /exit.
+                                  discard_command=command, turn_started=lambda: running,
                                   before_submit_key=prepare_submit_key if on_submit_key is not None else None)
     if entered:
         return None, interrupted
