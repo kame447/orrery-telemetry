@@ -458,7 +458,6 @@ async function remoteMailLoad(mode='latest'){
  if(mode==='older')remoteMail.history.push({events:remoteMail.events,cursors:{...remoteMail.cursors}});
  const generation=++remoteMail.generation;remoteMail.controller?.abort();
  const controller=new AbortController();remoteMail.controller=controller;remoteMail.loading=true;
- if(mode==='latest'){remoteMail.sources=sources;remoteMail.events=[];remoteMail.states=[];remoteMail.statesTruncated=false;remoteMail.cursors={};remoteMail.errors={};remoteMail.history=[];}
  const cursors=mode==='latest'?{}:{...remoteMail.cursors},fetched=[],fetchedStates=[],errors={},timeout=setTimeout(()=>controller.abort(),8000);
  let statesTruncated=false;
  try{
@@ -496,8 +495,9 @@ async function remoteMailLoad(mode='latest'){
   if(generation!==remoteMail.generation||document.hidden)return;
   remoteMail.active=true;remoteMail.window=snapshot.window;remoteMail.machinesKey=machinesKey;remoteMail.at=Date.now();
   remoteMail.cursors=cursors;remoteMail.errors=errors;
-  remoteMail.events=[...remoteMail.events,...fetched].sort((x,y)=>y.event_at-x.event_at);
-  if(mode==='latest'){remoteMail.states=fetchedStates;remoteMail.statesTruncated=statesTruncated;}
+  // The previous page stays on screen (and in scroll range) until this point.
+  remoteMail.events=[...(mode==='older'?remoteMail.events:[]),...fetched].sort((x,y)=>y.event_at-x.event_at);
+  if(mode==='latest'){remoteMail.sources=sources;remoteMail.states=fetchedStates;remoteMail.statesTruncated=statesTruncated;remoteMail.history=[];}
   $('#mail-page-error').textContent='';renderActivity();
  }catch(_){
   if(generation===remoteMail.generation)$('#mail-page-error').textContent='Mail from other machines unavailable. Local Mail is retained.';

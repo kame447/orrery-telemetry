@@ -274,9 +274,14 @@ def test_sync_working_rings_preserves_custom_phase_during_a_restack(phone):
       snapshot.agents[2].act_state='wait';
       testNetwork.update(snapshot);
       const after=spin('Agent0');
-      return [syncedTime,after.currentTime,after.effect.getComputedTiming().progress===phase,
+      // A running ring is re-anchored as startTime = timeline time - offset, so
+      // reading currentTime back subtracts two large floats and can be off by
+      // about 1e-12 ms (123.00000000000003). Allow 1 ns: far below anything
+      // visible, far above that rounding, and a lost frame (16 ms) still fails.
+      return [syncedTime,Math.abs(after.currentTime-123)<1e-6,
+        Math.abs(after.effect.getComputedTiming().progress-phase)<1e-9,
         spin('Agent1').startTime];
-    })()""") == [123, 123, True, 0]
+    })()""") == [123, True, True, 0]
 
 
 @pytest.mark.parametrize('change, duration, replaced, measured', [
