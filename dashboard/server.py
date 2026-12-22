@@ -15024,7 +15024,8 @@ def spawn_names_payload(*, models_only=False) -> dict:
              "model_effort_defaults": {m: claude_models_mod.effort_policy(m)[1] for m in claude_models},
              "model_source": claude_catalog.source, "model_error": claude_catalog.error,
              "overflow_models": [m for m in claude_catalog.overflow if m != claude_default]},
-            codex_models.provider_catalog(),
+            # Fresh launches do not accept service_tier, so do not offer one.
+            {**codex_models.provider_catalog(), **({"model_service_tiers": {}} if FRESH_MODE else {})},
         ] + local_catalog,
     }
 
@@ -15762,6 +15763,7 @@ def _spawn_fields(payload: dict) -> set[str]:
     }
     if str(payload.get("provider") or "").strip().lower() == "gemini":
         allowed.add("resources")
+        allowed.remove("service_tier")  # Codex only
     return allowed
 
 
