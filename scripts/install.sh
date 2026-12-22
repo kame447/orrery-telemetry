@@ -2967,6 +2967,10 @@ PYNODE
 }
 
 install_payload() {
+  # A half-copied payload must not keep claiming the earlier revision.
+  if [[ "$DRY_RUN" != true ]]; then
+    rm -f "$INSTALL_DIR/REVISION"
+  fi
   if [[ "$TIER" != "tier0" ]]; then
     copy_core_tree "$REPO_ROOT/hooks" "$HOOKS_DIR" "hooks"
     copy_tree "$REPO_ROOT/skills" "$SKILLS_DIR"
@@ -3019,6 +3023,16 @@ install_payload() {
   plan "copy VERSION -> $INSTALL_DIR/VERSION"
   if [[ "$DRY_RUN" != true ]]; then
     cp "$REPO_ROOT/VERSION" "$INSTALL_DIR/VERSION"
+  fi
+  plan "record the installed commit -> $INSTALL_DIR/REVISION"
+  if [[ "$DRY_RUN" != true ]]; then
+    # /api/version reports this. Only a clean checkout names a commit;
+    # otherwise nothing is claimed.
+    local head changes
+    if head="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null)" &&
+      changes="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" && [[ -z "$changes" ]]; then
+      printf '%s\n' "$head" > "$INSTALL_DIR/REVISION"
+    fi
   fi
   plan "install helper scripts into $BIN_DIR"
   if [[ "$DRY_RUN" != true ]]; then
@@ -6355,9 +6369,10 @@ for rel in ("templates/fresh/claude/CLAUDE.md", "templates/fresh/codex/AGENTS.md
     path = install_dir / rel
     if path.is_file() or path.is_symlink():
         owned_files.append(str(path))
-version_path = install_dir / "VERSION"
-if version_path.is_file() or version_path.is_symlink():
-    owned_files.append(str(version_path))
+for name in ("VERSION", "REVISION"):
+    version_path = install_dir / name
+    if version_path.is_file() or version_path.is_symlink():
+        owned_files.append(str(version_path))
 owned_files.extend([str(pathlib.Path("$ENV_FILE")), str(pathlib.Path("$MANIFEST"))])
 if service_path:
     owned_files.append(service_path)

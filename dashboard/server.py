@@ -62,7 +62,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from urllib.parse import urlparse, parse_qs, urlencode
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 86
+API_GENERATION = 87
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -372,6 +372,20 @@ def _resolve_version() -> str:
         ).stdout.strip() or "unknown"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
+
+
+def _installed_revision() -> str | None:
+    """The commit the installer recorded beside VERSION, if it recorded one."""
+    try:
+        with open(os.path.join(os.path.dirname(HERE), "REVISION"), encoding="utf-8") as f:
+            value = f.read(64).strip()
+    except (OSError, UnicodeError):
+        return None
+    return value if re.fullmatch(r"[0-9a-f]{40}", value) else None
+
+
+# Read once at startup: a later install does not change what this process runs.
+INSTALLED_REVISION = _installed_revision()
 
 
 def _project_key() -> str:
@@ -20533,6 +20547,8 @@ class Handler(BaseHTTPRequestHandler):
                            "session_action_revision": True, "resume_target_proof": True,
                            "effort_change": True, "connection_efforts": True,
                            "machine_resources": machine_resources.SUPPORTED, "local_inference": True, **_roster_scope()}
+                if INSTALLED_REVISION:
+                    payload["commit"] = INSTALLED_REVISION
                 if _project_key():
                     payload["capabilities"] = {node_history.CAPABILITY: 1}
             except sqlite3.Error:
