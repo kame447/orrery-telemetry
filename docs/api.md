@@ -160,6 +160,8 @@ version の解決順は [インストール](https://github.com/gyroid-eth/orrer
 
 API 85 では、既存の Peer Mail 中継に、手元の cockpit 用の WebSocket 経路 `/api/peer-relay/{machine}/voice/status` と `/api/peer-relay/{machine}/voice/ws` が加わります。どちらも `orrery-voice-v1` サブプロトコルが必要です。送信側の dashboard、受信側の Mail サービス、両側の cockpit を更新してください。スマホからのアクセスはオフのまま使えます。
 
+`GET /api/peer-snapshot` は、既定の設定ディレクトリに `peer-mail.json` がないと確認できた場合に、空の応答へ任意の `poll_after_ms: 60000` を追加します。明示指定した設定、無効・破損した設定、設定ファイルの状態を確認できない場合は省きます。利用側はヒントがあれば60秒以内に、ない場合（この項目を持たない版を含む）は通常の間隔で再取得します。取得間隔を下げるためのヒントで、読まなくても動作は変わらないため、API 世代は変えていません。
+
 ChatGPT の読み取りアダプターは、通常（standard）の API 37–50、52、53、55–86 と、fresh の API 34–50、52、53、55–86 に対応します。API 世代を検証してから次の範囲で読みます。
 
 古いアダプターから移行する場合は、新しい API 世代のダッシュボードへ接続する前にアダプターを更新・再起動してください。

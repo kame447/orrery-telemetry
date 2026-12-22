@@ -159,6 +159,8 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 API 85 adds two loopback cockpit WebSocket routes over the existing authenticated Peer Mail relay, `/api/peer-relay/{machine}/voice/status` and `/api/peer-relay/{machine}/voice/ws`. Both require the `orrery-voice-v1` subprotocol. Update the sending dashboard, receiving Mail service and both cockpits. Phone access can stay off.
 
+`GET /api/peer-snapshot` adds an optional `poll_after_ms: 60000` to its empty response when it confirms that the default configuration directory has no `peer-mail.json`. The hint is omitted for explicitly configured paths, disabled or invalid configuration, and unverified file state. Clients poll again within 60 seconds when the hint is present and at their ordinary interval when it is absent, including on versions without the field. It only lets a client poll less often and nothing changes for a client that ignores it, so the API generation is unchanged.
+
 The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–86, and fresh generations 34–50, 52, 53 and 55–86. It checks the generation before reading the selected scope.
 
 If you are upgrading from an older adapter, update and restart it before connecting to a dashboard with a newer API generation.

@@ -108,7 +108,9 @@ def test_desktop_and_mobile_wire_peer_snapshot_with_valid_js(tmp_path: Path) -> 
         pytest.skip("node is unavailable")
     html = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
     m = re.search(r"async function netTick\(\)\{.*?\n\}", html, re.S)
-    assert m is not None and "/api/peer-snapshot" in m.group(0) and "mergePeerSnapshot(" in m.group(0)
+    assert m is not None and "fetchDashboardPeerSnapshot()" in m.group(0) and "mergePeerSnapshot(" in m.group(0)
+    deck = re.search(r"async function tick\(\)\{.*?\n\}", html, re.S)
+    assert deck is not None and "fetchDashboardPeerSnapshot()" in deck.group(0)
     assert "machineColor" in m.group(0) and "machineEmoji" in m.group(0) and "machineGlyphId" in m.group(0)
     graph_css = (ROOT / "dashboard/network_graph.css").read_text(encoding="utf-8")
     assert 'href="network_graph.css"' in html and "tone-peer-d" in graph_css and "remote-node" in graph_css
@@ -181,6 +183,57 @@ async function run(first, {opens = 1, close = false, reopen = false, retryFails 
     assert got["success"] == [1, 1, True, False]
     for case in ("closed", "background", "single", "disabled"):
         assert got[case] == [1, 1, False, False], case
+
+
+def test_dashboard_peer_poll_slows_only_for_confirmed_absence_and_recovers() -> None:
+    html = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
+    poll = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("async function tick(){")]
+    got = _node(poll + """
+const assert = require('node:assert/strict');
+let now = 0, replies = [], requests = [];
+const performance = {now:()=>now};
+const absent = {configured:false, synthetic:false, poll_after_ms:60000};
+const configured = {configured:true, synthetic:false, poll_after_ms:60000};
+const unknown = {configured:false, synthetic:false};
+const synthetic = {...absent, synthetic:true};
+const unsupported = {...absent, poll_after_ms:120000};
+const fetch = async (path, options) => {
+  assert.equal(path, '/api/peer-snapshot');
+  assert.equal(options.cache, 'no-store');
+  requests.push(now);
+  const next = await replies.shift();
+  if(next instanceof Error)throw next;
+  return {ok:next!==503,json:async()=>next};
+};
+(async()=>{
+  replies = [absent, configured, unknown, synthetic, unsupported, 503, Error('offline'), configured];
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
+  now=5000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
+  now=55000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
+  // A 5 s timer that fires slightly early must not wait for the next cycle.
+  now=59990;
+  for(const expected of [configured, unknown, synthetic, unsupported, null, null, configured]){
+    assert.deepEqual(await fetchDashboardPeerSnapshot(), expected);
+    now+=5000;
+  }
+  assert.deepEqual(requests, [0,59990,64990,69990,74990,79990,84990,89990]);
+
+  let finishOld;
+  const oldReply = new Promise(resolve=>{finishOld=resolve;});
+  replies = [oldReply,configured,configured];
+  const old = fetchDashboardPeerSnapshot();
+  now+=5000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), configured);
+  finishOld(absent);
+  await old;
+  now+=5000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), configured);
+  console.log(JSON.stringify(requests));
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+    assert got[-3:] == [94990, 99990, 104990]
 
 
 def test_merge_peer_snapshot_propagates_style_and_renders_emoji_vs_shapes() -> None:
