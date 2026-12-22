@@ -99,7 +99,11 @@ def effort_policy(model: str) -> tuple[tuple[str, ...], str]:
         levels = tuple(l for l in EFFORT_LEVELS if l != "xhigh")
     else:
         return (), ""
-    if family != "fable" and major == 5 and minor == 5:
+    medium_default = major == 5 and (
+        (minor == 5 and family != "fable")
+        or (minor == 6 and family in ("opus", "sonnet"))
+    )
+    if medium_default:
         default = "medium"
     elif family == "opus" and major == 4 and minor == 7:
         default = "xhigh"
@@ -270,7 +274,14 @@ def resolve_catalog(
             return ModelCatalog((), "override", "AGENTSTACK_CLAUDE_MODELS contains invalid model IDs")
         return ModelCatalog(models, "override")
     models, main, overflow, stale_overflow = discover_catalog()
-    candidates = tuple(dict.fromkeys((*fallback, *models))) if models else fallback
+    if models:
+        candidates = tuple(dict.fromkeys((*fallback, *models)))
+    else:
+        # Without a fresh provider catalog, show the 5.6 candidates only
+        # when the child's Claude Code installation is known to support them.
+        version = _probe_cli_version(require_file=True)
+        candidates = (tuple(dict.fromkeys((*fallback, "claude-opus-5-6", "claude-sonnet-5-6")))
+                      if version is not None and version >= (2, 1, 354) else fallback)
     folded = _display_overflow(candidates, main, overflow, stale_overflow, bundled_overflow)
     return ModelCatalog(candidates, "local_cache" if models else "bundled", overflow=folded)
 
@@ -335,7 +346,7 @@ def child_cli_path() -> str:
     return shutil.which("claude") or ""
 
 
-def _probe_cli_version(path: str | None = None) -> tuple[int, ...] | None:
+def _probe_cli_version(path: str | None = None, *, require_file: bool = False) -> tuple[int, ...] | None:
     """Version of the Claude Code a child would run, from its files, or None.
 
     Never runs the CLI. The native installer links `claude` to
@@ -346,7 +357,9 @@ def _probe_cli_version(path: str | None = None) -> tuple[int, ...] | None:
     if not path:
         return None
     try:
-        real = Path(path).resolve()
+        real = Path(path).resolve(strict=require_file)
+        if require_file and not (real.is_file() and os.access(real, os.X_OK)):
+            return None
     except (OSError, RuntimeError):
         return None
     if real.parent.name == "versions":

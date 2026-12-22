@@ -19,7 +19,7 @@ def profile(monkeypatch, tmp_path):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root))
     monkeypatch.delenv("AGENTSTACK_CLAUDE_MODELS", raising=False)
     monkeypatch.setattr(catalog.time, "time", lambda: NOW / 1000)
-    monkeypatch.setattr(catalog, "_bound_child_path", None)
+    monkeypatch.setattr(catalog, "_bound_child_path", "")
     return root
 
 
@@ -39,6 +39,7 @@ def test_override_precedes_cache_and_preserves_order(monkeypatch, profile):
     write(profile, document("claude-cache-9"))
     monkeypatch.setenv("AGENTSTACK_CLAUDE_MODELS", " claude-opus-9, ,claude-opus-9,claude-sonnet-9[1m] ")
     monkeypatch.setattr(catalog, "discover_catalog", lambda: pytest.fail("override read cache"))
+    monkeypatch.setattr(catalog, "_probe_cli_version", lambda **_: pytest.fail("override probed CLI"))
     assert catalog.resolve_catalog(FALLBACK) == catalog.ModelCatalog(("claude-opus-9", "claude-sonnet-9[1m]"), "override")
 
 
@@ -68,6 +69,58 @@ def test_cache_refresh_and_expiry_apply_without_restart(profile):
     assert catalog.resolve_catalog(FALLBACK).models == (*FALLBACK, "claude-new-10")
     path.write_text(json.dumps(document("claude-new-10", stale=NOW)))
     assert catalog.resolve_catalog(FALLBACK, bundled_overflow=()) == catalog.ModelCatalog(FALLBACK, "bundled")
+
+
+MODELS_56 = ("claude-opus-5-6", "claude-sonnet-5-6")
+
+
+@pytest.mark.parametrize("version,extra", [
+    (None, ()), ("2.1.353", ()), ("2.1.354", MODELS_56), ("2.1.355", MODELS_56),
+])
+def test_bundled_56_candidates_require_a_verified_child_file(monkeypatch, tmp_path, version, extra):
+    if version is not None:
+        native = tmp_path / "versions" / version
+        native.parent.mkdir()
+        native.write_text("#!/bin/sh\nexit 99\n")
+        native.chmod(0o700)
+        link = tmp_path / "claude"
+        link.symlink_to(native)
+        monkeypatch.setattr(catalog, "_bound_child_path", str(link))
+    monkeypatch.setattr(catalog.subprocess, "run", lambda *a, **k: pytest.fail("ran a CLI"))
+    assert catalog.resolve_catalog(FALLBACK).models == (*FALLBACK, *extra)
+    assert catalog.default_model() == "claude-opus-5-5"
+    assert catalog.resolve_alias("sonnet").model == "claude-sonnet-5-5"
+
+
+@pytest.mark.parametrize("kind", ["broken-link", "directory", "not-executable"])
+def test_bundled_56_rejects_a_version_path_without_an_executable_file(monkeypatch, tmp_path, kind):
+    native = tmp_path / "versions" / "2.1.354"
+    native.parent.mkdir()
+    if kind == "directory":
+        native.mkdir()
+    elif kind == "not-executable":
+        native.write_text("#!/bin/sh\nexit 99\n")
+        native.chmod(0o600)
+    link = tmp_path / "claude"
+    link.symlink_to(native)
+    monkeypatch.setattr(catalog, "_bound_child_path", str(link))
+    assert catalog.resolve_catalog(FALLBACK).models == FALLBACK
+
+
+@pytest.mark.parametrize("models", [("claude-opus-5-5", "claude-sonnet-5-5"), MODELS_56])
+def test_fresh_catalog_56_candidates_are_not_widened(monkeypatch, profile, models):
+    write(profile, document(*models))
+    monkeypatch.setattr(catalog, "_probe_cli_version", lambda **_: pytest.fail("fresh catalog probed CLI"))
+    result = catalog.resolve_catalog(FALLBACK)
+    assert (result.models, result.source) == (tuple(dict.fromkeys((*FALLBACK, *models))), "local_cache")
+
+
+def test_stale_catalog_cannot_authorize_extra_candidates(monkeypatch, profile):
+    write(profile, document("claude-unlisted-9", stale=NOW))
+    monkeypatch.setattr(catalog, "_probe_cli_version",
+                        lambda *, require_file: (2, 1, 354) if require_file else pytest.fail("probe not strict"))
+    result = catalog.resolve_catalog(FALLBACK)
+    assert (result.models, result.source) == ((*FALLBACK, *MODELS_56), "bundled")
 
 
 @pytest.mark.parametrize("key,value", [
@@ -335,6 +388,7 @@ def test_cli_version_is_read_from_the_install_without_running_it(tmp_path):
 
 def test_dashboard_checks_the_claude_a_child_runs_not_the_first_on_path(monkeypatch, tmp_path):
     """Children put ~/.local/bin first on PATH; AGENTSTACK_CLAUDE_BIN is not theirs."""
+    monkeypatch.setattr(catalog, "_bound_child_path", None)
     home = tmp_path / "home"
     old = home / ".local/share/claude/versions/2.0.0"
     old.parent.mkdir(parents=True)
