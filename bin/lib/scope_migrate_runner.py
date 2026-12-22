@@ -348,9 +348,10 @@ class _IsolatedBackupRunner:
         with ExitStack() as readers:
             if paths is not None:
                 self._validate_sources(paths)
+                # The writers are still running; wait out a commit instead of failing on it.
                 connections = [
                     readers.enter_context(closing(sqlite3.connect(
-                        path.as_uri() + "?mode=ro", uri=True, timeout=0,
+                        path.as_uri() + "?mode=ro", uri=True, timeout=5,
                     ))) for path in paths
                 ]
                 before = [db.execute("PRAGMA data_version").fetchone() for db in connections]

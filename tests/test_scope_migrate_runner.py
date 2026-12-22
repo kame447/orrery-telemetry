@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -152,6 +153,32 @@ def test_change_during_planning_never_stops_the_writers():
         with pytest.raises(runner_module.BackupError, match="changed while preparing"):
             runner.prepare(stale_plan, *paths)
         assert all(child.poll() is None for child in children)
+
+
+def test_prepare_waits_out_a_live_writers_commit():
+    """A live writer's commit locks readers out for a moment; that is not an error."""
+    with runner_module.isolated_backup_runner() as runner:
+        paths = small_databases(runner)
+        # A rollback journal, like the delivery database: a commit excludes readers.
+        with closing(sqlite3.connect(paths[1])) as database:
+            assert database.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        start_writers(runner, paths)
+        held = threading.Event()
+
+        def commit_slowly():
+            with closing(sqlite3.connect(paths[1], isolation_level=None)) as writer:
+                writer.execute("BEGIN EXCLUSIVE")
+                held.set()
+                time.sleep(0.3)
+                writer.execute("COMMIT")
+
+        holder = threading.Thread(target=commit_slowly)
+        holder.start()
+        try:
+            assert held.wait(5)
+            assert runner.prepare(lambda: synthetic_plan(paths[0]), *paths) is not None
+        finally:
+            holder.join()
 
 
 def test_stop_timeout_and_fixture_cleanup():
