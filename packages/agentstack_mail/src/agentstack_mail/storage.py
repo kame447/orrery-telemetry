@@ -27,6 +27,7 @@ import logging
 import os
 import random
 import re
+import sqlite3
 import sys
 import stat
 import tempfile
@@ -347,7 +348,12 @@ class _CommitQueue:
             # The insert is a few milliseconds and deliberately has no await:
             # it keeps admission order and batching identical to the in-memory
             # overflow, and no other coroutine observes a half-admitted request.
-            request.outbox_id = commit_outbox.append(repo_root, message, list(rel_paths))
+            try:
+                request.outbox_id = commit_outbox.append(repo_root, message, list(rel_paths))
+            except (OSError, sqlite3.Error) as exc:
+                raise _CommitQueueUnavailable(
+                    f"Commit queue is full and the overflow record could not be saved ({type(exc).__name__})"
+                ) from exc
             self._register_outbox(repo_root, settings, request.outbox_id)
         if self._overflow or self._queue.full():
             self._overflow.append(request)
