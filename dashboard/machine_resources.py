@@ -73,6 +73,9 @@ FLEET_REASONS = frozenset({
     "local commits are not on the release remote",
     "running Telemetry version could not be verified",
     "running Telemetry is behind its installed revision",
+    "running Telemetry version is unknown; update this machine manually once",
+    "main machine does not report that it is the main",
+    "the new cockpit cannot start; fix it and restart manually",
 })
 
 
@@ -101,7 +104,10 @@ def fleet_sync_status():
 
     running = data.get("running_cockpit")
     reason = data.get("reason")
+    role = data.get("role")
     return {"schema": 1, "status": data["status"], "checked_at": data["checked_at"],
+            # A sub follows only a report that says this machine is the main.
+            "role": role if isinstance(role, str) and role in {"main", "sub"} else None,
             "installed": pair(data.get("installed"), FLEET_SHA),
             "released": pair(data.get("released"), FLEET_SHA),
             "repositories": pair(data.get("repositories"), FLEET_REPO),
