@@ -90,6 +90,9 @@ class Terminal(ExitTerminal):
                  if row.startswith(glyph) or self.editor == "hermes" and " ❯" in row]
         line = boxes[-1] if boxes else max(len(rows) - 1, 0)
         column = rows[line].index(glyph) + 2 if boxes else 0
+        if boxes and self.input:
+            rows[line] = rows[line][:column] + self.input
+            column += len(self.input)
         return "\n".join(rows) + "\n", line, column
 
 
@@ -158,6 +161,48 @@ def test_a_persons_text_is_never_submitted_with_the_command(terminal, editor, wh
     assert pane.sent == []
     # A draft at an idle prompt is refused as before; it is not a turn or a question.
     assert not result.get("reserved"), result
+
+
+def claude_box(footer, above="\u23fa Done", draft=""):
+    return "\n".join([above, RULE, "\u276f " + draft, RULE, *footer])
+
+
+STATUSLINE = ["  proj | main | my own status line"]
+MODE_ONLY = ["  \u23f5\u23f5 auto mode on (shift+tab to cycle)"]
+
+
+def advance():
+    server._advance_effort("ProbeAgent", server._EFFORT_RESERVATIONS["ProbeAgent"])
+
+
+@pytest.mark.parametrize("footer", [STATUSLINE, [], MODE_ONLY])
+def test_an_immediate_change_reaches_an_idle_claude_whatever_its_footer(terminal, footer):
+    pane = terminal("claude", claude_box(footer))
+    result = request("claude")
+    assert result["ok"] and not result.get("reserved"), result
+    assert pane.sent == ["/effort high"]
+
+
+@pytest.mark.parametrize("footer", [STATUSLINE, [], MODE_ONLY])
+@pytest.mark.parametrize("above", ["\u2736 Flummoxing\u2026 (12s \u00b7 \u2193 1.2k tokens)",
+                                   "\u273b Working\u2026 (3s \u00b7 esc to interrupt)",
+                                   "\u00b7 Compacting conversation\u2026"])
+def test_a_working_claude_with_any_footer_gets_nothing(terminal, footer, above):
+    pane = terminal("claude", claude_box(footer, above))
+    assert request("claude")["reserved"]
+    advance()
+    assert pane.mutations == []
+
+
+@pytest.mark.parametrize("footer,typed", [(STATUSLINE, False), ([], False), (MODE_ONLY, True)])
+def test_a_held_change_needs_a_box_surely_empty(terminal, footer, typed):
+    pane = terminal("claude", claude_box(footer, "\u273b Working\u2026 (3s \u00b7 esc to interrupt)"))
+    assert request("claude")["reserved"]
+    pane.captured = claude_box(footer)
+    pane.generation += 1
+    advance()
+    assert pane.sent == (["/effort high"] if typed else [])
+    assert server._EFFORT_RESERVATIONS["ProbeAgent"]["state"] == ("sent" if typed else "reserved")
 
 
 HERMES_CHOICES = ["hermes-provider-picker", "hermes-command", "hermes-question-real-footer"]

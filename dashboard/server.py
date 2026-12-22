@@ -12017,7 +12017,37 @@ def _native_effort_card(launch, state, effort, running):
     return effort, fields
 
 
-def _apply_live_effort_text(session, kind, program, value, expected, on_refusal=None):
+def _screen_activity(screen: str, program: str) -> str | None:
+    """What a captured pane shows the agent doing, for anything that types into it."""
+    if program in ("dsh", "hermes"):
+        return harness_activity.parse_activity(screen, program)
+    # The input guard only knows each footer; the roster's reader also sees a
+    # spinner or queued messages above an empty box. Blank rows below a short
+    # conversation would push that status out of view.
+    return _runtime_activity(screen.rstrip(), unknown=None)[0]
+
+
+def _claude_box_activity(screen: str) -> str | None:
+    """Read above a Claude box whose footer is the person's own status line.
+
+    The roster reader does not know such a box, so it sees no spinner either.
+    """
+    rows = screen.rstrip().splitlines()
+    for top in range(len(rows) - 3, -1, -1):
+        if rows[top].startswith("─") and rows[top + 1].startswith("❯"):
+            break
+    else:
+        return None
+    end = next((i for i in range(top + 2, len(rows)) if rows[i].startswith("─")), None)
+    if end is None:
+        return None
+    if any("esc to interrupt" in row for row in rows[end + 1:]):
+        return "work"
+    return _runtime_activity("\n".join(rows[:end + 1] + ["  ? for shortcuts"]), unknown=None)[0]
+
+
+def _apply_live_effort_text(session, kind, program, value, expected, on_refusal=None,
+                            held=False):
     """Type the harness's own effort command into the launch the user saw."""
     if not _expected_action_launch(session, expected, program):
         return {"ok": False, "error": "The agent changed. Refresh to continue"}
@@ -12043,46 +12073,45 @@ def _apply_live_effort_text(session, kind, program, value, expected, on_refusal=
     native = human_wait.PROGRAMS.get(program)
 
     def activity(screen):
-        # The input guard only knows each footer. The roster's reader also sees
-        # a spinner or queued messages above an empty box.
-        if kind in ("claude", "codex", "antigravity"):
-            # Blank rows below the drawn screen would push the spinner out of view.
-            return _runtime_activity(screen.rstrip(), unknown=None)[0]
-        return harness_activity.parse_activity(screen, program)
+        state = _screen_activity(screen, program)
+        if state is None and kind == "claude":
+            return _claude_box_activity(screen)
+        return state
 
     def blocked(screen, state):
+        """A turn, a question, an approval or a choice menu: never type into it."""
         return (state in ("work", "ask", "question")
-                or human_wait.observe(screen, native, state) != "clear")
+                or isinstance(human_wait.observe(screen, native, state), human_wait.Screen))
 
     def ready(view, screen):
-        """Type only into this agent's own box, seen empty at an idle prompt."""
-        if (view is None or view.editor != native or not view.empty or view.running
-                or view.compacting or view.slash_view or view.scrolled or view.draft_continues
+        """What the person asked for now goes wherever nothing is in the way. A
+        held change is typed later unwatched, so only into a box surely empty."""
+        if view is None or blocked(screen, activity(screen)):
+            return False
+        if not held:
+            return True
+        if (view.editor != native or not view.empty or view.running or view.compacting
+                or view.slash_view or view.scrolled or view.draft_continues
                 or view.codex_queue_hint):
             return False
-        state = activity(screen)
-        if blocked(screen, state):
-            return False
-        if state == "wait":
+        if _screen_activity(screen, program) == "wait":
             return True
         # The roster reader names few of Claude's mode footers. A mode footer
         # without an interrupt hint is still an idle prompt.
         rows = [row for row in screen.splitlines() if row.strip()]
-        return kind == "claude" and bool(rows and re.match(r"\s*(?:⏵⏵|⏸) .+ on\b", rows[-1])
-                                         and "esc to" not in rows[-1])
+        return kind == "claude" and activity(screen) == "wait" and bool(
+            re.match(r"\s*(?:⏵⏵|⏸) .+ on\b", rows[-1]) and "esc to" not in rows[-1])
 
     def refused(status, reason):
         """Name the refusals worth holding: a turn, a question or a choice menu."""
         if status == "refused":
             screen = _capture_pane(["-p", "-J", "-t", pane], timeout=3)
             if screen is not None:
-                state = activity(screen)
-                if (state in ("work", "ask", "question")
-                        or isinstance(human_wait.observe(screen, native, state), human_wait.Screen)):
+                if blocked(screen, activity(screen)):
                     reason = "agent_busy"
             # Without this counter nothing stops Enter from also sending keys a
             # person typed, so nothing may be typed later on its own.
-            if not _tmux(["display-message", "-t", pane, "-p",
+            if reason in _EFFORT_BUSY and not _tmux(["display-message", "-t", pane, "-p",
                           "#{pane_output_generation}"]).strip().isdigit():
                 reason = "no_enter_guard"
         on_refusal(status, reason)
@@ -12309,7 +12338,7 @@ def _advance_effort(session, entry):
             return
     refusal = []
     result = _apply_live_effort_text(session, entry["kind"], entry["program"], entry["value"],
-                                     entry["expected"],
+                                     entry["expected"], held=True,
                                      on_refusal=lambda status, reason: refusal.append(status))
     with _EFFORT_LOCK:
         if result.get("ok"):
@@ -16338,12 +16367,10 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
     error, interrupted = tmux_api['submit_terminal_exit'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
         lambda: observed_target() == observed and same_launch(), pane, interrupt_key=interrupt_key,
-        # harness_activity reads only dsh and Hermes. For the others, take only "working"
-        # from the roster's reader; dialogs keep their own refusals.
-        activity=lambda screen: (harness_activity.parse_activity(screen, program)
+        # For the other programs, take only "working"; dialogs keep their own refusals.
+        activity=lambda screen: (_screen_activity(screen, program)
                                  if program in ("dsh", "hermes")
-                                 # Blank rows below a short conversation hide the status.
-                                 else "work" if _runtime_activity(screen.rstrip())[0] == "work" else None),
+                                 or _screen_activity(screen, program) == "work" else None),
         on_refusal=lambda reason, frame: _write_exit_refusal_frame(
             session, reason, frame, harness=program))
     if error:

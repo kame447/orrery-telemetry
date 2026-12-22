@@ -247,7 +247,7 @@ def test_a_reservation_expires_without_typing(agent, monkeypatch):
 def test_an_unknown_submission_outcome_is_never_retried(monkeypatch):
     calls = []
 
-    def send(*_args, on_refusal):
+    def send(*_args, on_refusal, held):
         calls.append(1)
         on_refusal("unknown", "editor_changed")
         return {"ok": False, "error": "not confirmed"}
