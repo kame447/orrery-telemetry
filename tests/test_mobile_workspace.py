@@ -17,6 +17,8 @@ def tap_attachment_input(client, js, wait, input_id, frame=None):
                 && parseFloat(frame.style.getPropertyValue('--workspace-compose-height')) ===
                    doc.querySelector('.reader-bar').offsetHeight + doc.querySelector('.reader-input-bar').offsetHeight;
         }})()""")
+        # Let the compositor apply the resized iframe before dispatching a real touch.
+        js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     point = js(f"""(() => {{
         const frame = {origin}, doc = frame?.contentDocument ?? document;
         const input = doc.getElementById({input_id!r}), bounds = input.getBoundingClientRect();
@@ -26,7 +28,9 @@ def tap_attachment_input(client, js, wait, input_id, frame=None):
             input.dataset.activated = String(event.isTrusted && doc.defaultView.navigator.userActivation.isActive);
         }}, {{once:true}});
         const offset = frame?.getBoundingClientRect() ?? {{x:0, y:0}};
-        return {{x:x + offset.x, y:y + offset.y}};
+        const point = {{x:x + offset.x + (frame?.clientLeft ?? 0), y:y + offset.y + (frame?.clientTop ?? 0)}};
+        if (frame && document.elementFromPoint(point.x, point.y) !== frame) return null;
+        return point;
     }})()""")
     assert point is not None
     client.call('Input.dispatchTouchEvent', type='touchStart', touchPoints=[point])
@@ -44,7 +48,8 @@ def test_phone_activity_and_tablet_split_use_the_same_views(phone):
         for index, stamp in enumerate((first_minute + 2, first_minute + 1, first_minute - 1), 1)
     ]
     js("document.dispatchEvent(new Event('visibilitychange'))")
-    wait("document.querySelectorAll('.activity-mail').length === 3")
+    wait("OrreryMobileGraph.agents().length > 0")
+    assert js("document.querySelectorAll('.activity-mail').length === 0")
     assert js("""(() => {
         const graph = document.querySelector('#net').getBoundingClientRect();
         const sidebar = document.querySelector('.mobile-sidebar').getBoundingClientRect();
@@ -54,6 +59,7 @@ def test_phone_activity_and_tablet_split_use_the_same_views(phone):
     })()""")
 
     js("document.querySelector('button[data-view=activity]').click()")
+    wait("document.querySelectorAll('.activity-mail').length === 3")
     assert js("!document.querySelector('#activity').hidden && document.querySelector('#graph-panel').hidden")
     assert js("document.activeElement.dataset.view") == 'graph'
     js("window.timeVisibility = () => Array.from(document.querySelectorAll('.activity-mail time'), "

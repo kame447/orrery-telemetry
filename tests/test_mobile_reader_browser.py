@@ -551,7 +551,9 @@ def test_open_mail_thread_tracks_sender_and_body_end(phone,theme):
     value=geometry()
     assert value['x']<=1 and value['end']<=1 and value['width']==1 and 0<=value['top']<=4,value
     assert value['decorative'] and value['empty'] and value['right'],value
-    assert js("threadCard.querySelector('.conversation-mail-sender .initials')!==null&&threadCard.querySelector('.conversation-mail-recipients').dataset.mode==='wrap'")
+    # Portraits load lazily, so the initials replace a missing one after the card opens.
+    wait("threadCard.querySelector('.conversation-mail-sender .initials')!==null")
+    assert js("threadCard.querySelector('.conversation-mail-recipients').dataset.mode==='wrap'")
     client.call('Emulation.setDeviceMetricsOverride',width=280,height=844,deviceScaleFactor=1,mobile=True)
     wait("innerWidth===280")
     js("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))")
@@ -1189,7 +1191,6 @@ def test_mail_detail_fetches_and_displays_body_from_both_views(phone, view):
     state['snapshot']['timeline']['mail'] = [event]
     state['snapshot']['graph']['edges'] = [dict(source='SampleAgent', target='OtherAgent', kind='to', count=1, last_ts=event['event_at'])]
     js("window.__mailErrors=[];addEventListener('unhandledrejection',e=>{__mailErrors.push(String(e.reason));e.preventDefault()});document.dispatchEvent(new Event('visibilitychange'))")
-    wait("document.querySelector('#events .mail-route')!==null")
     if view == 'graph':
         js("document.querySelector('[data-view=graph]').click()")
         wait("document.querySelector('#gsvg .edge-hit[data-kind=comm]')!==null")
@@ -1197,7 +1198,9 @@ def test_mail_detail_fetches_and_displays_body_from_both_views(phone, view):
         wait("document.querySelector('#pair-sheet').open&&document.querySelector('#pair-events .mail-route')!==null")
         js("document.querySelector('#pair-events .mail-route').click()")
     else:
-        js("document.querySelector('[data-view=activity]').click();document.querySelector('#events .mail-route').click()")
+        js("document.querySelector('[data-view=activity]').click()")
+        wait("document.querySelector('#events .mail-route')!==null")
+        js("document.querySelector('#events .mail-route').click()")
     wait("__mailErrors.length>0||document.querySelector('#message-body table')!==null")
     assert js('window.__mailErrors') == []
     # A comet can request just the subject before the detail sheet opens.
