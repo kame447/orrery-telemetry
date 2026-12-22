@@ -781,6 +781,9 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
                     last_capture = dict(pane=pane, width=int(width), height=int(height),
                                         cursor_x=int(fields[6]), cursor_y=int(fields[4]),
                                         pane_in_mode=int(fields[5]), ansi=screen)
+                    # The refusal may not parse as a composer. Keep only the observed flag.
+                    if fields[7] in ("0", "1"):
+                        last_capture["bracket_paste_enabled"] = fields[7] == "1"
             lines = screen.splitlines()
             view = submission['frame'](metadata, lines, pane)
             last_view_has_generation = (bool(view.has_output_generation)
