@@ -5607,6 +5607,33 @@ def graph_payload(days: float, show_all: bool) -> dict:
         provenance = _card_codex_provenance(row, session, registration) if program in _CODEX_PROGRAMS else {}
         return _session_context_fields(row, session, registration, provenance)
 
+    pane_states = {}
+    running_programs = defaultdict(set)
+    for node in nodes:
+        name, program = node["name"], node.get("program")
+        session = sessions.get(name)
+        if name not in keep or not session:
+            continue
+        title = (session.get("title") or "").strip()
+        running = session["cmd"] in ("node", "claude") or bool(title and _is_activity_glyph(title[:1]))
+        agent_alive = (True if name in running_bridges
+                       else _agent_process_alive(session.get("pane_pid"), process_tree, program))
+        if agent_alive is not None:
+            running = agent_alive
+        elif program in harness_runtime.HARNESSES:
+            running = False
+        elif program and program.startswith("codex"):
+            running = True
+        pane_states[name, program] = running, agent_alive
+        if running:
+            running_programs[name].add(program)
+
+    # A capture is keyed by session name. If terminal rows disagree about its
+    # provider, keep the original per-row capture options.
+    capture_programs = {name: next(iter(programs)) for name, programs in running_programs.items()
+                        if len(programs) == 1}
+    screens, _ = _display_tmux_observations(sessions, capture_programs, {})
+
     def live(name: str, program: str | None = None) -> dict:
         s = sessions.get(name)
         bridge_running = name in running_bridges
@@ -5621,16 +5648,7 @@ def graph_payload(days: float, show_all: bool) -> dict:
             return {"present": False, "running": False, "attached": False,
                     "live": "", "state": "gone", "sig": 0.0}
         t = (s.get("title") or "").strip()
-        running = s["cmd"] in ("node", "claude") or (
-            bool(t) and _is_activity_glyph(t[:1])
-        )
-        agent_alive = True if bridge_running else _agent_process_alive(s.get("pane_pid"), process_tree, program)
-        if agent_alive is not None:
-            running = agent_alive
-        elif program in harness_runtime.HARNESSES:
-            running = False
-        elif program and program.startswith("codex") and not running:
-            running = True
+        running, agent_alive = pane_states[name, program]
         live_txt = ""
         if t and t not in (s.get("cmd", ""), name) and not t.startswith("/"):
             live_txt = t
@@ -5642,12 +5660,7 @@ def graph_payload(days: float, show_all: bool) -> dict:
         # graph ノードは全て ORRERY Mail 登録済。present だが claude 非稼働
         # = exit 済でセッションだけ残った husk → idle ではなく finished
         # HP(ctx 残量) + 動作状態は running のみ取得
-        rt = (
-            (_native_context_runtime(name, s.get("created"), s.get("session_id"), program)
-             if program in harness_runtime.HARNESSES
-             else _agent_runtime(name, s.get("created"), s.get("session_id")))
-            if running else {}
-        )
+        rt = _roster_runtime(name, s, program, screens) if running else {}
         provider = agent_card.HARNESS_KIND.get(program)
         phase = rt.get("_reader_compaction")
         context = (
@@ -12022,17 +12035,28 @@ def _runtime_capture_suffix(program):
 
 
 def _roster_tmux_observations(sessions, classifications):
-    captures, variables = {}, {}
+    running_programs, parent_variables = {}, {}
+    for name, (program, _, running, _) in classifications.items():
+        if running:
+            running_programs[name] = program
+        if agent_card.HARNESS_KIND.get(program) and agent_card.parent_name(sessions[name].get("parent_agent"), name):
+            parent_variables[name] = ("PARENT_AGENT",)
+    return _display_tmux_observations(sessions, running_programs, parent_variables)
+
+
+def _display_tmux_observations(sessions, running_programs, parent_variables):
+    def observable(name):
+        session = sessions[name]
+        return _valid(name) and session.get("server_pid") and session.get("pane_pid")
+
+    variables = {name: keys for name, keys in parent_variables.items() if observable(name)}
+    captures = {}
     now = time.monotonic()
     with _rt_lock:
-        for name, (program, _, running, _) in classifications.items():
+        for name, program in running_programs.items():
+            if not observable(name):
+                continue
             session = sessions[name]
-            if not _valid(name) or not (session.get("server_pid") and session.get("pane_pid")):
-                continue
-            if agent_card.HARNESS_KIND.get(program) and agent_card.parent_name(session.get("parent_agent"), name):
-                variables[name] = ("PARENT_AGENT",)
-            if not running:
-                continue
             generation = _runtime_generation(session.get("created"), session.get("session_id"))
             cache = _rt_cache
             if program in harness_runtime.HARNESSES:
