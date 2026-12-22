@@ -155,8 +155,8 @@ def start(monkeypatch, tmp_path):
              check=True, capture_output=True, text=True, timeout=5)
         fake.show(screen)
         check = server._MODE_API["runtime_tmux_api"]()["tmux_version_at_least_38"]
-        if check(tmux(["display-message", "-p", "#{version}"], capture_output=True, text=True).stdout) is False:
-            pytest.skip("Submitting requires tmux 3.8")
+        version = tmux(["display-message", "-p", "#{version}"], capture_output=True, text=True).stdout
+        fake.old_tmux = check(version) is False
         return fake
 
     yield launch
@@ -240,6 +240,8 @@ def test_typing_between_the_empty_check_and_the_paste_is_never_submitted(start, 
 @pytest.mark.parametrize("editor", ["claude", "agy", "codex"])
 def test_typing_drawn_before_the_submit_key_stops_the_submission(start, editor):
     agent = start(editor, IDLE[editor])
+    if agent.old_tmux:
+        pytest.skip("tmux before 3.8 cannot guard the submit key")
     agent.before = (is_submit_key, lambda: agent.person_types(" and more"))
     result = agent.request()
     assert not result["ok"], result

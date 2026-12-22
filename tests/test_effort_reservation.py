@@ -143,9 +143,6 @@ def agent(monkeypatch, tmp_path):
         fake.tmp = tmp_path
         try:
             assert until(lambda: "gpt-5.6-sol low" in fake.screen())
-            version = server._MODE_API["runtime_tmux_api"]()["tmux_version_at_least_38"]
-            if version(tmux(["display-message", "-p", "#{version}"], capture_output=True, text=True).stdout) is False:
-                pytest.skip("Submitting requires tmux 3.8")
             yield fake
         finally:
             server._EFFORT_RESERVATIONS.clear()
