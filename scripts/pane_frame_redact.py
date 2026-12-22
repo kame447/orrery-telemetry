@@ -154,7 +154,9 @@ def metadata_error_count(metadata: dict) -> int:
     """Count metadata that must not enter a public fixture, without echoing it."""
     if not isinstance(metadata, dict):
         return 1
-    errors = len(set(metadata) - set(METADATA_FIELDS) - {"redaction"})
+    errors = len(set(metadata) - set(METADATA_FIELDS) - {"redaction", "bracket_paste_enabled"})
+    if "bracket_paste_enabled" in metadata and type(metadata["bracket_paste_enabled"]) is not bool:
+        errors += 1
     if metadata.get("pane") != "%1":
         errors += 1
     if metadata.get("redaction") != "geometry-public":
@@ -177,6 +179,8 @@ def metadata_error_count(metadata: dict) -> int:
 
 def public_metadata(metadata: dict) -> dict:
     result = {key: metadata[key] for key in METADATA_FIELDS if key in metadata}
+    if type(metadata.get("bracket_paste_enabled")) is bool:
+        result["bracket_paste_enabled"] = metadata["bracket_paste_enabled"]
     result["pane"] = "%1"
     result["redaction"] = "geometry-public"
     return result
