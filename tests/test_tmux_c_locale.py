@@ -91,6 +91,7 @@ def test_real_tmux_from_a_c_locale_caller(tmp_path, monkeypatch):
 
 
 def test_fork_readers_keep_session_generations_and_scope_under_c_locale(tmp_path, monkeypatch):
+    from bin.lib import scope_migrate
     from dashboard import graph_data
     import shlex
 
@@ -102,11 +103,19 @@ def test_fork_readers_keep_session_generations_and_scope_under_c_locale(tmp_path
         monkeypatch.delenv(key, raising=False)
     scope = str(tmp_path.resolve())
     with tempfile.TemporaryDirectory(prefix="clc-", dir="/private/tmp" if Path("/private/tmp").is_dir() else None) as base:
-        path = Path(base).resolve() / "readers.sock"
+        socket_dir = Path(base).resolve() / f"orrery-tmux-{os.getuid()}"
+        socket_dir.mkdir(mode=0o700)
+        path = socket_dir / "readers.sock"
         tmux = [binary, "-S", str(path), "-f", "/dev/null"]
         subprocess.run([*tmux, "new-session", "-d", "-s", "Child", "-c", scope, "sleep 60"], check=True, capture_output=True, timeout=10)
         try:
             subprocess.run([*tmux, "set-environment", "-t", "Child", "PARENT_AGENT", "Parent", ";", "set-environment", "-t", "Child", "AGENTSTACK_PROJECT_KEY", scope], check=True, capture_output=True, timeout=10)
+            # Scope migration enumerates managed sockets, not the PATH wrapper below.
+            sessions, notes, issues = scope_migrate.inspect_sessions({}, tmux_base=base)
+            assert notes == [] and issues == []
+            assert [(s["socket"], s["name"], s["cwd"]) for s in sessions] == [
+                (str(path), "Child", scope)
+            ]
             wrapper = tmp_path / "tmux"
             wrapper.write_text("#!/bin/sh\nexec " + shlex.join(tmux) + ' "$@"\n')
             wrapper.chmod(0o700)
