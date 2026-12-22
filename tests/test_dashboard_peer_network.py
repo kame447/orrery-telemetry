@@ -210,15 +210,15 @@ const fetch = async (path, options) => {
   assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
   now=5000;
   assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
-  now=55000;
+  now=45000;
   assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
   // A 5 s timer that fires slightly early must not wait for the next cycle.
-  now=59990;
+  now=54990;
   for(const expected of [configured, unknown, synthetic, unsupported, null, null, configured]){
     assert.deepEqual(await fetchDashboardPeerSnapshot(), expected);
     now+=5000;
   }
-  assert.deepEqual(requests, [0,59990,64990,69990,74990,79990,84990,89990]);
+  assert.deepEqual(requests, [0,54990,59990,64990,69990,74990,79990,84990]);
 
   let finishOld;
   const oldReply = new Promise(resolve=>{finishOld=resolve;});
@@ -230,10 +230,21 @@ const fetch = async (path, options) => {
   await old;
   now+=5000;
   assert.deepEqual(await fetchDashboardPeerSnapshot(), configured);
+  const stale=requests.slice();
+
+  // A range change reads at 58.401 s, off the 5 s grid. The next read must
+  // still arrive within 60 s of it.
+  peerPollUntil=0; requests=[];
+  replies=Array(8).fill(absent);
+  now=200000; await fetchDashboardPeerSnapshot();
+  now=258401; await fetchDashboardPeerSnapshot();
+  for(now=260000; now<=320000 && requests.length<3; now+=5000)await fetchDashboardPeerSnapshot();
+  assert.ok(requests[2]-requests[1]<=60000, String(requests));
+  requests=stale;
   console.log(JSON.stringify(requests));
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
-    assert got[-3:] == [94990, 99990, 104990]
+    assert got[-3:] == [89990, 94990, 99990]
 
 
 def test_merge_peer_snapshot_propagates_style_and_renders_emoji_vs_shapes() -> None:

@@ -32777,8 +32777,8 @@ async function fetchDashboardPeerSnapshot(){
     const absent=snapshot?.configured===false && snapshot.synthetic===false
       && snapshot.poll_after_ms===PEER_UNCONFIGURED_POLL_MS;
     unconfiguredPeerSnapshot=absent?snapshot:null;
-    // Half a 5 s cycle early, so timer jitter cannot push the check past 60 s.
-    peerPollUntil=absent?now+PEER_UNCONFIGURED_POLL_MS-2500:0;
+    // Two 5 s cycles early: a range change or tab return can shift the timer.
+    peerPollUntil=absent?now+PEER_UNCONFIGURED_POLL_MS-10000:0;
   }
   return snapshot;
 }
