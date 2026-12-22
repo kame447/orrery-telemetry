@@ -17514,7 +17514,7 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
             session, reason, frame, harness=program))
     if error:
         if (program.startswith("antigravity")
-                and error == tmux_api['EXIT_INPUT_UNCONFIRMED']):
+                and error in (tmux_api['EXIT_INPUT_UNCONFIRMED'], tmux_api['EXIT_INPUT_NOT_FOUND'])):
             quota_capture = _tmux_run(
                 ['capture-pane', '-p', '-t', pane],
                 timeout=3, capture_output=True, text=True,

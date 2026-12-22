@@ -209,7 +209,7 @@ def test_unavailable_exit_capture_is_reported_without_sending_keys(monkeypatch, 
     result, sent = _run_exit(monkeypatch, server, "bash", _WSL_TREE, "agent", fail_capture=True)
     runtime = server._MODE_API["runtime_tmux_api"]()
     assert not result["ok"] and not sent
-    assert result["error"] == runtime["EXIT_INPUT_UNCONFIRMED"]
+    assert result["error"] == runtime["EXIT_INPUT_NOT_FOUND"]
     assert "Exit refused session=SandyTuring reason=input_not_found frame unavailable" in caplog.text
     assert not list(tmp_path.rglob("*.ansi"))
 
@@ -228,7 +228,7 @@ def test_unavailable_exit_capture_is_reported_without_sending_keys(monkeypatch, 
      "EXIT_APPROVAL_WAITING"),
     (("Select Model and Effort\n› 1. fixture\nenter select · esc back\n", 1, 1),
      "EXIT_VIEW_OPEN"),
-    (("Unknown screen\n", 0, 0), "EXIT_INPUT_UNCONFIRMED"),
+    (("Unknown screen\n", 0, 0), "EXIT_INPUT_NOT_FOUND"),
 ])
 def test_exit_explains_captured_refusal_without_sending_keys(monkeypatch, screen, expected):
     server = _load_server()

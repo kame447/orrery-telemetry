@@ -431,7 +431,7 @@ def test_native_cli_offline(terminal, profile, monkeypatch):
     if start_native(terminal) == "sign-in":
         sign_in = terminal.screen()
         problem, interrupted = RUNTIME["submit_terminal_exit"](terminal.command, lambda: True, terminal.pane)
-        assert problem == RUNTIME["EXIT_INPUT_UNCONFIRMED"] and not interrupted
+        assert problem == RUNTIME["EXIT_INPUT_NOT_FOUND"] and not interrupted
         assert terminal.screen() == sign_in
         pytest.skip(f"{program} opened a sign-in screen and refused terminal submission")
 

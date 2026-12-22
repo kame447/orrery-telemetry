@@ -631,6 +631,9 @@ def compact_refusal(readiness):
 EXIT_INPUT_UNCONFIRMED = (
     "Cannot confirm an empty agent input (reason unknown). Check the terminal, "
     "then try Exit again only when the input is empty.")
+EXIT_INPUT_NOT_FOUND = (
+    "Cannot find the agent input on screen, so nothing was sent. Open the terminal, "
+    "close any panel or prompt that is showing, then try Exit again.")
 EXIT_VIEW_OPEN = (
     "A status or selection screen is open. Close it manually (Esc), then try Exit again.")
 EXIT_DRAFT_PRESENT = (
@@ -871,6 +874,8 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
         # A missing field is not proof of an old tmux: the version may be new,
         # or unreadable, or the generation may have been lost in transport.
         return EXIT_GENERATION_UNREADABLE, interrupted
+    if status == 'refused' and reason == 'input_not_found':
+        return EXIT_INPUT_NOT_FOUND, interrupted
     return EXIT_INPUT_UNCONFIRMED, interrupted
 
 def _text_refusal(reason):
