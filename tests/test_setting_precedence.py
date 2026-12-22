@@ -1280,6 +1280,9 @@ def test_protection_renderers_preserve_literal_extras_as_data(tmp_path, writer):
 @pytest.mark.parametrize("live", [None, "", "/explicit"])
 def test_agentctl_loading_does_not_synthesize_extras_before_update(tmp_path, live):
     path = _protection_file(tmp_path, {LEGACY: "/installed"})
+    # The controller refuses group/world-writable startup settings.
+    # Model a private installed env.sh independently of the runner umask.
+    path.chmod(0o600)
     text = (ROOT / "dashboard/agentctl.sh").read_text()
     text = text[:text.index('\ncase "${1:-status}" in')]
     locate = 'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"'

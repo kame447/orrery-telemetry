@@ -8,11 +8,12 @@ import pytest
 from scripts import ci_linux_test_plan as plan
 
 
-# The measured Ubuntu plan: 2355 reviewed cases plus 34 portable global protocol cases.
-EXPECTED_UBUNTU_CASES = 2389
+# Existing 2389 cases plus 174 locally verified setting-precedence cases.
+EXPECTED_UBUNTU_CASES = 2563
 REQUIRED_MACOS_CASES = {
     "tests/test_install_mail_update.py::test_update_back_to_the_previous_candidate_reuses_its_render",
     "tests/test_install_mail_update.py::test_reinstalling_the_same_build_with_mail_stopped_reuses_its_render",
+    "tests/test_setting_precedence.py::test_p2_3_the_launchd_plist_escapes_every_value",
 }
 
 
@@ -30,6 +31,7 @@ def evidence(tmp_path):
 def test_verified_split_accepts_exactly_the_measured_batch(evidence):
     ubuntu = plan.ubuntu_cases()
     assert len(ubuntu) == EXPECTED_UBUNTU_CASES
+    assert sum(case.startswith("tests/test_setting_precedence.py::") for case in ubuntu) == 174
     assert sum(case.startswith("tests/test_install_mail_update.py::") for case in ubuntu) == 48
     assert plan.MACOS_CASES == REQUIRED_MACOS_CASES
     assert plan.MACOS_CASES.isdisjoint(ubuntu)
@@ -37,7 +39,7 @@ def test_verified_split_accepts_exactly_the_measured_batch(evidence):
 
 
 @pytest.mark.parametrize("protected", sorted(REQUIRED_MACOS_CASES))
-def test_gate_rejects_missing_macos_filesystem_rehearsal(evidence, protected, capsys):
+def test_gate_rejects_missing_protected_macos_case(evidence, protected, capsys):
     assert evidence(plan.MACOS_CASES - {protected}, plan.ubuntu_cases()) == 1
     assert f"macos: missing 1 ['{protected}']" in capsys.readouterr().err
 
@@ -48,7 +50,7 @@ def test_gate_rejects_cases_omitted_on_both_platforms(evidence, capsys):
     assert evidence(plan.MACOS_CASES, ubuntu - {case}) == 1
     assert f"ubuntu: missing 1 ['{case}']" in capsys.readouterr().err
     assert evidence([], []) == 1
-    assert "macos: missing 2" in capsys.readouterr().err
+    assert "macos: missing 3" in capsys.readouterr().err
 
 
 def test_gate_rejects_cross_platform_duplicate(evidence, capsys):
