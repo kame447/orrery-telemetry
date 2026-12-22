@@ -108,8 +108,8 @@ change the hourly interval (`3600`), or to `0` to disable periodic
 maintenance.
 
 Daily archive maintenance logs allocated bytes for the archive and its Git
-directory. Deltas compare with the last successful sample in the same service
-process. Set `AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES` to a positive byte count to
+directory. Deltas compare with the last successful sample, including one taken
+before a restart. Set `AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES` to a positive byte count to
 flag samples strictly above that threshold. Normal samples are logged at
 `INFO`. Over-threshold and missing samples (including filesystems without
 allocation metadata) are logged at `WARNING`, separately from GC outcomes.

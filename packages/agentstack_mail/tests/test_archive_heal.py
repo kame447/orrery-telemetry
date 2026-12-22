@@ -286,6 +286,42 @@ def test_archive_capacity_log_level(
     )]
 
 
+@pytest.mark.parametrize("saved, deltas", [
+    (None, "delta_bytes=None git_delta_bytes=None"),
+    ("damaged", "delta_bytes=None git_delta_bytes=None"),
+])
+def test_archive_capacity_delta_survives_a_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    saved: str | None, deltas: str,
+) -> None:
+    monkeypatch.delenv("AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES", raising=False)
+    settings = _settings(monkeypatch, tmp_path)
+    git_dir = Path(settings.storage.root).expanduser().resolve() / ".git"
+    git_dir.mkdir(parents=True, exist_ok=True)
+    if saved is not None:
+        (git_dir / storage._ARCHIVE_SIZE_MARKER_NAME).write_text(saved)
+    monkeypatch.setattr(storage, "_check_archive_gc", lambda _root: {})
+    sizes = iter([(100, 40), (130, 50)])
+    monkeypatch.setattr(storage, "_archive_allocated_bytes", lambda _root: next(sizes))
+    caplog.set_level(logging.INFO, logger=storage.__name__)
+
+    async def first_sample_of_a_process() -> str:
+        caplog.clear()
+        task = asyncio.create_task(storage.run_archive_gc_maintenance(settings))
+        try:
+            async with asyncio.timeout(5):
+                while not any(m.startswith("archive.capacity") for m in caplog.messages):
+                    await asyncio.sleep(0.01)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        return next(m for m in caplog.messages if m.startswith("archive.capacity"))
+
+    assert deltas in asyncio.run(first_sample_of_a_process())
+    assert "delta_bytes=30 git_delta_bytes=10" in asyncio.run(first_sample_of_a_process())
+
+
 @pytest.mark.skipif(os.scandir not in os.supports_fd or not hasattr(os.stat_result, "st_blocks"),
                     reason="allocated size needs POSIX directory metadata")
 def test_daily_archive_capacity_logs_allocation_deltas_and_missing_samples(
