@@ -58,6 +58,7 @@ _SUBJECT_SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _ARCHIVE_GC_INTERVAL_SECONDS = 24 * 60 * 60
 _ARCHIVE_GC_MARKER_NAME = "agentstack-gc-auto.last"
 _ARCHIVE_GC_LOCK_NAME = "agentstack-gc-auto.guard"
+_ARCHIVE_SIZE_MARKER_NAME = "agentstack-capacity.last"
 _GITPYTHON_INDEX_OPERATION_LOCK = threading.Lock()
 _BATCH_COMMIT_SUBJECT = re.compile(r"batch: ([0-9]+) commits")
 _BATCH_PATHS_PREFIX = "Archive-Paths: "
@@ -2898,9 +2899,17 @@ async def run_archive_gc_maintenance(
         except Exception as exc:
             _logger.warning("archive.capacity_missing reason=%s", type(exc).__name__)
             return
+        # Kept across restarts so the first sample afterwards has a delta.
+        marker = root / ".git" / _ARCHIVE_SIZE_MARKER_NAME
+        if previous_size is None:
+            with contextlib.suppress(OSError, ValueError):
+                saved_total, saved_git = map(int, marker.read_text(encoding="utf-8").split())
+                previous_size = saved_total, saved_git
         total_delta = total - previous_size[0] if previous_size is not None else None
         git_delta = git_bytes - previous_size[1] if previous_size is not None else None
         previous_size = total, git_bytes
+        with contextlib.suppress(OSError):
+            marker.write_text(f"{total} {git_bytes}\n", encoding="utf-8")
         exceeded = warn_bytes is not None and 0 < warn_bytes < total
         event = "archive.capacity_threshold_exceeded" if exceeded else "archive.capacity"
         _logger.log(
