@@ -71,6 +71,8 @@ FLEET_REASONS = frozenset({
     "CI status is unavailable",
     "release remote is unavailable",
     "local commits are not on the release remote",
+    "running Telemetry version could not be verified",
+    "running Telemetry is behind its installed revision",
 })
 
 
