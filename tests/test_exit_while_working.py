@@ -14,6 +14,8 @@ from test_runtime_activity_harness_matrix import (
 
 NAME = "ProbeAgent"
 BUSY = "The agent is working. Wait for its input prompt and try Exit again."
+LEFT = ("The agent started working and /exit is still in its input. "
+        "Delete it in the terminal before trying Exit again.")
 PROGRAM = {"claude": "claude-code", "agy": "antigravity", "codex": "codex-cli"}
 GLYPH = {"claude": "❯", "agy": ">", "codex": "›"}
 
@@ -57,10 +59,11 @@ def terminal(monkeypatch, editor, shape, *, kind=None, **options):
     return fake
 
 
+@pytest.mark.parametrize("blank_rows", [0, 33], ids=["", "top-of-pane"])
 @pytest.mark.parametrize("case", WORKING)
-def test_exit_types_nothing_while_the_agent_is_working(monkeypatch, case):
+def test_exit_types_nothing_while_the_agent_is_working(monkeypatch, case, blank_rows):
     editor, shape = WORKING[case]
-    fake = terminal(monkeypatch, editor, shape)
+    fake = terminal(monkeypatch, editor, shape + "\n" * blank_rows)
 
     result = server.do_exit(NAME)
 
@@ -80,7 +83,7 @@ def test_exit_still_reaches_a_waiting_agent(monkeypatch, editor):
 
 @pytest.mark.parametrize("generation", [True, False], ids=["tmux-3.8", "tmux-3.4"])
 @pytest.mark.parametrize("editor", ["claude", "agy"])
-def test_a_turn_that_starts_after_typing_leaves_no_exit_text(monkeypatch, editor, generation):
+def test_a_turn_that_starts_after_typing_gets_no_more_keys(monkeypatch, editor, generation):
     options = {} if generation else {"empty_generation_after": 0, "version": "3.4"}
     fake = terminal(monkeypatch, editor, wait_screen(editor), **options)
     fake.after_typing = work_screen(editor)
@@ -89,7 +92,11 @@ def test_a_turn_that_starts_after_typing_leaves_no_exit_text(monkeypatch, editor
 
     assert result["ok"] is False, result
     assert ("send-keys", "-t", "%41", "C-m") not in fake.mutations
-    assert fake.input == ""
+    assert not any("BSpace" in call for call in fake.mutations)
+    if editor == "claude" and not generation:  # Refused before typing.
+        assert fake.mutations == []
+    else:
+        assert result["error"] == LEFT and fake.input == "/exit"
 
 
 class TurnAtEnter(ScreenTerminal):
@@ -105,12 +112,12 @@ class TurnAtEnter(ScreenTerminal):
 
 
 @pytest.mark.parametrize("editor", ["claude", "agy"])
-def test_an_enter_refused_by_tmux_leaves_no_exit_text(monkeypatch, editor):
+def test_an_enter_refused_by_tmux_reports_the_text_left(monkeypatch, editor):
     fake = terminal(monkeypatch, editor, wait_screen(editor), kind=TurnAtEnter)
     fake.turn = work_screen(editor)
 
     result = server.do_exit(NAME)
 
     assert result["ok"] is False and fake.started, result
-    assert ("send-keys", "-t", "%41", "C-m") not in fake.mutations
-    assert fake.input == ""
+    assert result["error"] == LEFT and fake.input == "/exit"
+    assert fake.mutations == [("paste", "/exit")]

@@ -1731,25 +1731,19 @@ def same_notice(view, text, *, allow_clipped=False):
     return not remaining
 
 
-def _discard_unsubmitted_slash(command, admit, pane, before, text, turn_started=None):
+def _discard_unsubmitted_slash(command, admit, pane, before, text):
     """Remove an owned slash draft whose full text and caret are still visible."""
     if not SLASH_NAME.fullmatch(text) or not admit():
         return
     view = capture(command, pane, verify=True)
     if (view is None or view.identity != before.identity or view.editor != before.editor
             or view.draft != text or not view.command_ends_at_cursor or view.waiting
-            or view.redrawing or view.scrolled or view.draft_continues
+            or view.redrawing or view.running or view.scrolled or view.draft_continues
             or not view.allows_paste(text) or not admit()):
         return
     keys = observed_key_command(pane, view, 'BSpace', repeat=len(text))
     if keys is None:
-        # tmux before 3.8 cannot guard the output, only the pane and caret.
-        # Use that alone only when a turn started on top of our text.
-        if view.key_state is None or not (turn_started and turn_started()):
-            return
-        keys = ['if-shell', '-F', '-t', pane, f'#{{==:{KEY_STATE},{view.key_state}}}',
-                ' '.join(['send-keys', '-t', pane, *(['BSpace'] * len(text))]),
-                f'display-message -p {KEY_REFUSED}']
+        return
     result = command(*keys)
     if result.returncode or (result.stdout or '').strip() == KEY_REFUSED:
         return
@@ -1763,7 +1757,7 @@ def _discard_unsubmitted_slash(command, admit, pane, before, text, turn_started=
 
 def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=None,discard_unsubmitted=False,
            prepare_mcp=False,on_owned_draft=None,on_trace=None,on_draft_failure=None,retry_pending=False,
-           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False,discard_command=None,turn_started=None):
+           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False):
     """Watcher path. Refused means a prompt was never pasted."""
     timeout = DRAFT_PROBE_TIMEOUT if retry_pending else TIMEOUT
     end = time.monotonic() + timeout if deadline is None else deadline
@@ -2140,8 +2134,6 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                                 return incomplete('enter_failed', capture_input())
                             if (result.stdout or '').strip() == KEY_REFUSED:
                                 trace('submit', f'{key}:failed')
-                                # The server sent nothing, so the text is still ours to erase.
-                                submit_key_attempted=False
                                 if (discard_unsubmitted and text == '/exit' and not resuming
                                         and refused_exit is None and key == 'C-m' and navigated is None
                                         and view.selected and not view.mcp_preparing
@@ -2206,8 +2198,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
             if name is not None:
                 if discard_unsubmitted and pasted and not (submit_key_attempted or lost_output_generation):
                     try:
-                        _discard_unsubmitted_slash(discard_command or command, admit, pane, before, text,
-                                                   turn_started)
+                        _discard_unsubmitted_slash(command, admit, pane, before, text)
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
                         pass
                 try:command('delete-buffer','-b',name)

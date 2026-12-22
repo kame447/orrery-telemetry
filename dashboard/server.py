@@ -17457,7 +17457,8 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
         # from the roster's reader; dialogs keep their own refusals.
         activity=lambda screen: (harness_activity.parse_activity(screen, program)
                                  if program in ("dsh", "hermes")
-                                 else "work" if _runtime_activity(screen)[0] == "work" else None),
+                                 # Blank rows below a short conversation hide the status.
+                                 else "work" if _runtime_activity(screen.rstrip())[0] == "work" else None),
         on_refusal=lambda reason, frame: _write_exit_refusal_frame(
             session, reason, frame, harness=program))
     if error:

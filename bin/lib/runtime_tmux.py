@@ -735,7 +735,7 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
     """Authorize the submission key before dispatch and report a proven guard refusal."""
     submission = module_api('pane_submission')
     modal_activity = module_api('terminal_state')['current_modal_activity']
-    entered = interrupted = prepared = running = False
+    entered = interrupted = prepared = running = pasted = False
     reason = 'input_not_found'
     last_capture = refused_capture = None
     last_view_has_generation = last_view_editor = None
@@ -743,7 +743,7 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
     last_diagnostic = refused_diagnostic = None
 
     def guarded_command(*args, **kwargs):
-        nonlocal entered, running, last_capture
+        nonlocal entered, running, pasted, last_capture
         nonlocal last_view_has_generation, last_view_editor, last_diagnostic
         if args[0] == 'display-message':
             last_capture = None
@@ -756,6 +756,7 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
             if args[5] in (f'send-keys -t {pane} C-m', f'send-keys -t {pane} Tab'):
                 key = args[5].rsplit(' ', 1)[1]
         result = command(*args, **kwargs)
+        pasted = pasted or (args[0] == 'paste-buffer' and not result.returncode)
         if not result.returncode and key in ('C-m', 'Tab'):
             if (result.stdout or '').strip() == submission['KEY_REFUSED']:
                 if on_submit_key is not None and args[0] == 'if-shell':
@@ -838,14 +839,20 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
 
     status = submission['submit'](guarded_command, admitted, pane, '/exit', on_wait=on_wait,
                                   discard_unsubmitted=True,
-                                  # A turn that started since the paste must not
-                                  # stop us erasing our own unsent /exit.
-                                  discard_command=command, turn_started=lambda: running,
                                   before_submit_key=prepare_submit_key if on_submit_key is not None else None)
     if entered:
         return None, interrupted
     if on_refusal:
         on_refusal(reason, refused_capture)
+    if pasted:
+        # A turn may have started just as Enter was refused; look once more.
+        submission['capture'](guarded_command, pane)
+    if pasted and running:
+        # Nothing is erased here: a person's unpainted keys would go with it.
+        view = submission['capture'](command, pane)
+        if view and view.draft.startswith('/exit'):
+            return ("The agent started working and /exit is still in its input. "
+                    "Delete it in the terminal before trying Exit again."), interrupted
     if status == 'unknown':
         return EXIT_COMMAND_UNCONFIRMED, interrupted
     if reason == 'pane_locked':
