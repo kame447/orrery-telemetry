@@ -1132,6 +1132,7 @@ request:
 | `model` | DeepSeek / Local / OpenCode Go 必須 | 正式 ID。DeepSeek / Local は選択した provider と harness の有効な catalog entry と一致必須。Claude / Codex は既存の省略時の既定を維持 |
 | `url_index`, `url_key` | 動的Local必須 | 選択model行の両値をそのまま送る。indexは0以上の整数、keyは設定URLと束縛。URL変更・並べ替えは拒否し、再取得・再選択が必要。固定model・他providerには指定不可 |
 | `effort` | Antigravity のみ必須 | Antigravity は選択したモデルで catalog が示す値（`low`、`medium`、`high`、対応モデルでは `xhigh`）を明示する。Claude / Codex は `model_efforts` / `model_effort_defaults`、DeepSeek / Local は選択した model × harness の能力に従う。値が確かめられないときは推測しない。省略できる provider では省略時に CLI や harness の既定を使う |
+| `service_tier` | 不要（Codex のみ） | catalog の `model_service_tiers` が選択したモデルに示す ID（現在は `priority`。表示名は Fast）。一覧にない ID と、手元の Codex の catalog が古いときの指定は、起動の前に断る。省略時は起動引数が変わらない。速い設定は利用枠を多く使う場合がある |
 | `role` | no | 最大40文字 |
 | `group` | no | 最大24文字 |
 | `worktree` | no | isolated worktree |
