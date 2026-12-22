@@ -12040,25 +12040,64 @@ def _apply_live_effort_text(session, kind, program, value, expected, on_refusal=
         return {"ok": False, "error": "The agent's tmux session changed before the change"}
     pane = fields[3]
 
+    native = human_wait.PROGRAMS.get(program)
+
     def activity(screen):
         # The input guard only knows each footer. The roster's reader also sees
         # a spinner or queued messages above an empty box.
         if kind in ("claude", "codex", "antigravity"):
             # Blank rows below the drawn screen would push the spinner out of view.
-            return _runtime_activity(screen.rstrip())[0]
+            return _runtime_activity(screen.rstrip(), unknown=None)[0]
         return harness_activity.parse_activity(screen, program)
+
+    def blocked(screen, state):
+        return (state in ("work", "ask", "question")
+                or human_wait.observe(screen, native, state) != "clear")
+
+    def ready(view, screen):
+        """Type only into this agent's own box, seen empty at an idle prompt."""
+        if (view is None or view.editor != native or not view.empty or view.running
+                or view.compacting or view.slash_view or view.scrolled or view.draft_continues
+                or view.codex_queue_hint):
+            return False
+        state = activity(screen)
+        if blocked(screen, state):
+            return False
+        if state == "wait":
+            return True
+        # The roster reader names few of Claude's mode footers. A mode footer
+        # without an interrupt hint is still an idle prompt.
+        rows = [row for row in screen.splitlines() if row.strip()]
+        return kind == "claude" and bool(rows and re.match(r"\s*(?:⏵⏵|⏸) .+ on\b", rows[-1])
+                                         and "esc to" not in rows[-1])
+
+    def refused(status, reason):
+        """Name the refusals worth holding: a turn, a question or a choice menu."""
+        if status == "refused":
+            screen = _capture_pane(["-p", "-J", "-t", pane], timeout=3)
+            if screen is not None:
+                state = activity(screen)
+                if (state in ("work", "ask", "question")
+                        or isinstance(human_wait.observe(screen, native, state), human_wait.Screen)):
+                    reason = "agent_busy"
+            # Without this counter nothing stops Enter from also sending keys a
+            # person typed, so nothing may be typed later on its own.
+            if not _tmux(["display-message", "-t", pane, "-p",
+                          "#{pane_output_generation}"]).strip().isdigit():
+                reason = "no_enter_guard"
+        on_refusal(status, reason)
 
     def admit():
         if observed_target() != observed or not _expected_action_launch(session, expected, program):
             return False
         screen = _capture_pane(["-p", "-J", "-t", pane], timeout=3)
-        return screen is not None and activity(screen) != "work"
+        return screen is not None and activity(screen) not in ("work", "ask", "question")
 
     error = _runtime_tmux_api()['submit_terminal_text'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
         admit, pane, _live_effort_command(kind, value),
         activity=activity,
-        on_refusal=on_refusal)
+        on_refusal=refused if on_refusal else None, ready=ready)
     if error:
         return {"ok": False, "error": error, "error_code": "effort_not_live"}
     return {"ok": True, "session": session, "action": "effort",
@@ -12111,7 +12150,7 @@ _EFFORT_RESERVATION_TTL = 3600  # waiting for a safe prompt
 _EFFORT_CONFIRM_TTL = 600       # sent, waiting for the agent to show it
 _EFFORT_RESULT_TTL = 300        # failed/cancelled stays visible
 _EFFORT_POLL = 2.0
-_EFFORT_BUSY = {"agent_working", "agent-working", "agent-waiting", "modal-open",
+_EFFORT_BUSY = {"agent_busy", "agent_working", "agent-working", "agent-waiting", "modal-open",
                 "editor_waiting", "editor_compacting"}
 _EFFORT_RESERVATIONS: dict = {}
 _EFFORT_LOCK = threading.Lock()         # the dictionary; held briefly
@@ -12187,6 +12226,10 @@ def _request_live_effort_locked(session, kind, program, value, expected):
     if result.get("ok"):
         _hold_effort(session, _effort_entry(kind, program, value, expected, "sent"))
         result["tracked"] = True  # effort_reservation follows it until observed
+    elif refusal and refusal[0] == ("refused", "no_enter_guard"):
+        result = {"ok": False, "error_code": "effort_not_live",
+                  "error": "Not changed. Holding a change for later needs tmux 3.8 or newer; "
+                           "choose again when the agent is idle."}
     elif refusal and refusal[0][0] == "refused" and (waiting or refusal[0][1] in _EFFORT_BUSY):
         # While one is already held, a newer level replaces it even if only a
         # draft is in the way now: the older one must not be typed later.

@@ -141,6 +141,12 @@ def agent(monkeypatch, tmp_path):
               shlex.join([sys.executable, "-I", "-c", FAKE, str(tmp_path)])],
              check=True, capture_output=True, text=True, timeout=5)
         fake.tmp = tmp_path
+        real = server._tmux
+        if not tmux(["display-message", "-t", NAME, "-p", "#{pane_output_generation}"],
+                    capture_output=True, text=True, timeout=5).stdout.strip():
+            # As in the screen tests: stand in for the counter old tmux lacks.
+            monkeypatch.setattr(server, "_tmux", lambda args, *rest, **kw: "1"
+                                if args[-1] == "#{pane_output_generation}" else real(args, *rest, **kw))
         try:
             assert until(lambda: "gpt-5.6-sol low" in fake.screen())
             yield fake

@@ -157,6 +157,12 @@ def start(monkeypatch, tmp_path):
         check = server._MODE_API["runtime_tmux_api"]()["tmux_version_at_least_38"]
         version = tmux(["display-message", "-p", "#{version}"], capture_output=True, text=True).stdout
         fake.old_tmux = check(version) is False
+        if fake.old_tmux:
+            # Reservations are refused here (tested in test_effort_input_admission).
+            # Stand in for the counter so the screen handling still runs.
+            real = server._tmux
+            monkeypatch.setattr(server, "_tmux", lambda args, *rest, **kw: "1"
+                                if args[-1] == "#{pane_output_generation}" else real(args, *rest, **kw))
         return fake
 
     yield launch
