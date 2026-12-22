@@ -3576,13 +3576,16 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
             used = status.get("ctx_used")
             used = used if size is not None and type(used) is int and 0 <= used <= 100 else None
             levels = _live_effort_levels("antigravity", plan.get("model") or status.get("model_id"))
+            choice_generation = runtime.get("_pane_choice_wait_generation")
+            pane_choice = (row.get("running") is True and choice_generation is not None
+                           and choice_generation == _runtime_generation(*_runtime_cache_args(session)))
             return {"cwd": agent_card.absolute_cwd(plan.get("cwd")),
                     "model_id": agent_card.native_model_id(status.get("model_id")) or plan.get("model"),
                     "effort": status.get("effort") or plan.get("effort"),
                     "efforts": levels,
                     "effort_live": bool(levels and row.get("running") is True
                                         and not (FRESH_MODE or GLOBAL_MODE)),
-                    "act_state": status.get("activity"),
+                    "act_state": "ask" if pane_choice else status.get("activity"),
                     "parent_state": "top" if plan.get("standalone") is True else "child",
                     "parent_agent": state.get("parent_agent"),
                     "permission_resume_supported": not reason, "permission_resume_reason": reason,
@@ -12745,10 +12748,15 @@ def _roster_runtime(name, session, program, screens):
     # Mail and the roster share a pane capture. Keep the cached activity
     # program-independent and apply only this harness's choice on read.
     native = human_wait.PROGRAMS.get(program)
+    generation = _runtime_generation(*args[1:])
     with _rt_lock:
         observed = _human_wait_captures.get(name)
-        if (observed and observed[0] == _runtime_generation(*args[1:])
+        if (observed and observed[0] == generation
                 and human_wait.choice_wait(observed[2].get(native))):
+            # A managed Antigravity sidecar must not override a verified choice
+            # on this pane. The fallback generation can still display ask here.
+            if native == "agy" and re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*/\$[0-9]+/[1-9][0-9]*", generation):
+                return {**runtime, "act_state": "ask", "_pane_choice_wait_generation": generation}
             return {**runtime, "act_state": "ask"}
     return runtime
 
