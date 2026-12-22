@@ -558,7 +558,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+          python3 -m scripts.ci_fetch_run_jobs \
             | python3 -m scripts.ci_runner_plan | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Download Linux split case evidence
         if: env.SCOPE == 'all'
