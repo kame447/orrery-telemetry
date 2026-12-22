@@ -267,7 +267,8 @@ def test_an_older_graph_reply_arriving_late_does_not_lower_the_count():
     scope_sync = re.search(r"^function syncLegacyMailScope\(data,seq\)\{\n.*?^\}", html,
                            re.MULTILINE | re.DOTALL)
     assert scope_sync
-    harness = scope_sync.group(0) + r"""
+    peer = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("async function tick(){")]
+    harness = scope_sync.group(0) + peer + r"""
 let shown=null,legacyMailRequestSeq=0;const replies=[];
 let legacyMailScope=null,legacyMailAuthorizedSeq=0;const legacyMailReader=null;
 const gWin=1;let netSuspended=false;
