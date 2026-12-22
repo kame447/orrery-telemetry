@@ -12040,13 +12040,24 @@ def _apply_live_effort_text(session, kind, program, value, expected, on_refusal=
         return {"ok": False, "error": "The agent's tmux session changed before the change"}
     pane = fields[3]
 
+    def activity(screen):
+        # The input guard only knows each footer. The roster's reader also sees
+        # a spinner or queued messages above an empty box.
+        if kind in ("claude", "codex", "antigravity"):
+            # Blank rows below the drawn screen would push the spinner out of view.
+            return _runtime_activity(screen.rstrip())[0]
+        return harness_activity.parse_activity(screen, program)
+
     def admit():
-        return observed_target() == observed and _expected_action_launch(session, expected, program)
+        if observed_target() != observed or not _expected_action_launch(session, expected, program):
+            return False
+        screen = _capture_pane(["-p", "-J", "-t", pane], timeout=3)
+        return screen is not None and activity(screen) != "work"
 
     error = _runtime_tmux_api()['submit_terminal_text'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
         admit, pane, _live_effort_command(kind, value),
-        activity=lambda screen: harness_activity.parse_activity(screen, program),
+        activity=activity,
         on_refusal=on_refusal)
     if error:
         return {"ok": False, "error": error, "error_code": "effort_not_live"}

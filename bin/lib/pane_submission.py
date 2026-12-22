@@ -2068,7 +2068,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                     if time.monotonic()>=end:
                         return defer('unknown', 'submission_deadline')
                     prior_view = view
-                    view=capture_input(verify=guarded_input or view.selected)
+                    view=capture_input(verify=guarded_input or view.selected or require_idle)
                     if not view or view.identity!=before.identity:
                         return defer('unknown', 'pane_changed')
                     if output_generation_lost(view):
@@ -2119,6 +2119,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                             key = 'Tab' if view.codex_queue_hint else 'C-m'
                             args = (observed_key_command(pane, view, key, picker_before=prior_view, picker_text=text)
                                     if guarded_input or view.selected
+                                    or require_idle and view.has_output_generation
                                     else ['send-keys', '-t', pane, key])
                             if args is None:
                                 return defer('unknown', 'completion_generation_unavailable')
