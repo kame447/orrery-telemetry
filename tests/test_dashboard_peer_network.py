@@ -124,6 +124,65 @@ def test_desktop_and_mobile_wire_peer_snapshot_with_valid_js(tmp_path: Path) -> 
         subprocess.run([node, "--check", str(p)], check=True, capture_output=True, text=True, timeout=15)
 
 
+def test_mobile_settings_refresh_during_peer_poll_retries_only_a_failed_request() -> None:
+    got = _node("""
+global.window = {OrreryNetworkCore: require('./dashboard/network_core.js')};
+require('./dashboard/mobile/network_view.js');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const two = {configured: true, machines: [{}, {}]};
+async function run(first, {opens = 1, close = false, reopen = false, retryFails = false} = {}) {
+  const panel = {hidden: true};
+  global.document = {getElementById: id => id === 'settings' ? panel : null};
+  const view = Object.create(window.OrreryMobileNetwork.prototype);
+  view.map = new Map();
+  view.peerFetchedAt = 0;
+  const calls = [];
+  global.fetch = () => new Promise((resolve, reject) => calls.push(result => {
+    if (result === 'reject') return reject(new Error('offline fixture'));
+    resolve({ok: result !== 503, json: async () => result});
+  }));
+  view.pollPeerSnapshot();
+  panel.hidden = !opens;
+  for (let i = 0; i < opens; i++) view.pollPeerSnapshot(true);
+  view.pollPeerSnapshot();  // ordinary graph update while the first request is pending
+  if (close || reopen) panel.hidden = true;
+  if (reopen) {
+    panel.hidden = false;
+    view.pollPeerSnapshot(true);
+  }
+  const pendingCalls = calls.length;
+  calls[0](first);
+  await flush();
+  if (calls[1]) {
+    calls[1](retryFails ? 503 : two);
+    await flush();
+  }
+  if (reopen && view.peerRetryRequested) throw new Error('reopen left a queued refresh');
+  return [pendingCalls, calls.length, view.isMultiMachine(), view.peerPending];
+}
+(async () => {
+  console.log(JSON.stringify({
+    transient: await run(503),
+    rejected: await run('reject'),
+    repeated: await run(503, {opens: 3}),
+    reopened: await run(503, {reopen: true}),
+    outage: await run(503, {opens: 3, retryFails: true}),
+    closed: await run(503, {close: true}),
+    background: await run(503, {opens: 0}),
+    success: await run(two),
+    single: await run({configured: true, machines: [{}]}),
+    disabled: await run({configured: false}),
+  }));
+})();
+""")
+    for case in ("transient", "rejected", "repeated", "reopened"):
+        assert got[case] == [1, 2, True, False], case
+    assert got["outage"] == [1, 2, False, False]
+    assert got["success"] == [1, 1, True, False]
+    for case in ("closed", "background", "single", "disabled"):
+        assert got[case] == [1, 1, False, False], case
+
+
 def test_merge_peer_snapshot_propagates_style_and_renders_emoji_vs_shapes() -> None:
     got = _node("""
 const c = require('./dashboard/network_core.js');
@@ -529,3 +588,23 @@ console.log(JSON.stringify({
     assert got["mixed"] == {"prefix": "", "a": "LocalA", "b": "Beta@node-b"}
     assert got["local"] == {"prefix": "", "a": "LocalA", "b": "LocalB"}
     assert got["unknown"] == {"prefix": "", "a": "Alpha@node-z", "b": "Beta@node-z"}
+
+
+def test_quiet_cross_machine_children_use_visible_parent_party():
+    got = _node("""
+const c=require('./dashboard/network_core.js');
+const machines=[{id:'m1',slug:'east',isLocal:true},{id:'m2',slug:'west',isLocal:false}];
+const agent=(name,m,parent)=>({name,machine_id:m,isLocal:m==='m1',party_key:m+name,
+  parent_agent:parent&&'Lead@'+(parent==='m1'?'east':'west'),
+  parent_party:parent&&{name:'Lead',machine_id:parent}});
+const agents=[agent('Lead','m1'),agent('Lead','m2'),agent('Quiet','m2','m1'),agent('Other','m1','m2')];
+const snap={configured:true,synthetic:false,machines,agents,messages:[]};
+const nodes=[{name:'Lead'},{name:'Other'},{name:'Local'}];
+const spawn=[{source:'Lead',target:'Local',type:'spawn'}];
+const merge=s=>c.mergePeerSnapshot(nodes,[],spawn,s).spawn;
+console.log(JSON.stringify([merge(snap),merge(null),merge({...snap,agents:agents.slice(2)})]));
+""")
+    local = {"source": "Lead", "target": "Local", "type": "spawn"}
+    assert got == [[local, {"source": "Lead", "target": "Quiet@west", "count": 1},
+                    {"source": "Lead@west", "target": "Other", "count": 1}],
+                   [local], [local, {"source": "Lead", "target": "Quiet@west", "count": 1}]]
