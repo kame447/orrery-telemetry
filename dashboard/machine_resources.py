@@ -61,6 +61,16 @@ FLEET_REASONS = frozenset({
     "Update check failed; see local scheduler log",
     "No fleet release published yet",
     "Fleet release check unavailable",
+    "installer refused before anything was changed; see local scheduler log",
+    "orrery-cockpit.service is not installed; restart the cockpit manually",
+    "main machine is unavailable",
+    "main machine has no fresh status",
+    "main machine is not ready to be followed",
+    "main machine uses different repositories",
+    "CI has not passed for the main machine version",
+    "CI status is unavailable",
+    "release remote is unavailable",
+    "local commits are not on the release remote",
 })
 
 
