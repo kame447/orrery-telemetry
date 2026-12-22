@@ -107,7 +107,10 @@ def _fake_tmux(tmp_path, sessions, pid="100"):
         f'echo "$@" >> "{log}"\n'
         'case "$1" in\n'
         f"  list-sessions) printf '{rows}\\n' ;;\n"
-        '  show-environment) case "$3" in "$"1|"$"9|"$"0|=Kid) printf "PARENT_AGENT=Boss\\nAGENTSTACK_PROJECT_KEY=/scope\\n" ;; *) exit 1 ;; esac ;;\n'
+        '  show-environment) case "$3" in\n'
+        '    "$"1|"$"9|"$"0|=Kid) printf "PARENT_AGENT=Boss\\nAGENTSTACK_PROJECT_KEY=/scope\\n" ;;\n'
+        '    *) printf "unknown variable: PARENT_AGENT\\n" >&2; exit 1 ;;\n'
+        '  esac ;;\n'
         "esac\n", encoding="utf-8")
     script.chmod(0o755)
     return log
