@@ -279,6 +279,19 @@ def test_bound_inbox_rejects_invalid_cursors(tmp_path, since_id):
     assert all(name != "fetch_inbox" for name, _ in mail.calls)
 
 
+def test_bound_inbox_passes_paging_and_state_filters(tmp_path):
+    proxy, mail = _proxy(tmp_path)
+    proxy.bootstrap("session-example")
+    _dispatch(proxy, "fetch_inbox", {"before_id": 9, "unread_only": True, "unacked_only": True})
+    sent = mail.calls[-1][1]
+    assert (sent["before_id"], sent["unread_only"], sent["unacked_only"]) == (9, True, True)
+    assert sent["agent_name"] == "Calm-Noether"
+    for invalid in ({"before_id": -1}, {"before_id": True}, {"unread_only": 1}, {"unacked_only": "yes"}):
+        with pytest.raises(ProxyError):
+            _dispatch(proxy, "fetch_inbox", invalid)
+    assert mail.calls[-1][1] is sent
+
+
 def test_unbound_status_fails_closed_without_identity_candidates(tmp_path):
     proxy = AgentStackProxy(
         IdentityStore(tmp_path / "identity"),

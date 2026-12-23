@@ -193,6 +193,14 @@ closed, no probe result is added.
 - With `since_id`, `fetch_inbox` returns only messages with a greater ID.
   When `include_bodies` is `false` (the default), bodies are not read from the
   database.
+- With `before_id`, it returns messages with a smaller ID, ordered by ID descending. To walk
+  the whole inbox, pass `before_id=9223372036854775807`, then the smallest ID received. A page with
+  `limit` messages may have more behind it; a shorter page is the last. A `limit` above 1000 counts
+  as 1000 (the bound proxy allows up to 100).
+- `unread_only` returns only what you have not marked read. `unacked_only` returns only messages
+  that asked for an acknowledgement and have none yet; use `unread_only` for the others.
+- `read_ts` and `ack_ts` on each message are your own timestamps (`null` when unset). Fetching
+  marks nothing read or acknowledged.
 - By default no message is removed from the database. Pass
   `AGENTSTACK_MAIL_RETENTION_READ_DAYS` (days) to the Mail process to remove,
   a little at a time every hour, messages older than that which everyone has

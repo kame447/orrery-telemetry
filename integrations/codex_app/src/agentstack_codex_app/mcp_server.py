@@ -251,6 +251,9 @@ class AgentStackProxy:
         since_ts: str | None = None,
         topic: str | None = None,
         since_id: int | None = None,
+        before_id: int | None = None,
+        unread_only: bool = False,
+        unacked_only: bool = False,
     ) -> list[dict[str, Any]]:
         binding, owner_token = self._resolve(session_id, agent_id)
         if not _is_integer(limit) or not 1 <= limit <= 100:
@@ -259,6 +262,8 @@ class AgentStackProxy:
         _optional_text(topic, "topic", 64)
         if not valid_inbox_cursor(since_id):
             raise ProxyError(INBOX_CURSOR_ERROR)
+        if not valid_inbox_cursor(before_id):
+            raise ProxyError(f"before_id must be an integer between 0 and {INBOX_CURSOR_MAX}")
         return self.agent_mail.fetch_inbox(
             project_key=binding["project_key"],
             agent_name=binding["agent_name"],
@@ -269,6 +274,9 @@ class AgentStackProxy:
             since_ts=since_ts,
             topic=topic,
             since_id=since_id,
+            before_id=before_id,
+            unread_only=_boolean(unread_only, "unread_only"),
+            unacked_only=_boolean(unacked_only, "unacked_only"),
         )
 
     def send_message(
@@ -1337,7 +1345,12 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "fetch_inbox",
-        "description": "Fetch this bound agent's inbox without exposing credentials.",
+        "description": (
+            "Fetch this bound agent's inbox without exposing credentials. To walk older messages pass "
+            "before_id=9223372036854775807, then the smallest ID received; a page of `limit` messages "
+            "may have more behind it. unacked_only lists only messages that asked for an "
+            "acknowledgement; use unread_only for the others."
+        ),
         "inputSchema": _schema(
             {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -1345,6 +1358,9 @@ TOOL_DEFINITIONS = [
                 "include_bodies": {"type": "boolean"},
                 "since_ts": {"type": ["string", "null"]},
                 "since_id": {"type": ["integer", "null"], "minimum": 0, "maximum": INBOX_CURSOR_MAX},
+                "before_id": {"type": ["integer", "null"], "minimum": 0, "maximum": INBOX_CURSOR_MAX},
+                "unread_only": {"type": "boolean"},
+                "unacked_only": {"type": "boolean"},
                 "topic": {"type": ["string", "null"]},
             },
             [],
@@ -1517,14 +1533,6 @@ TOOL_DEFINITIONS = [
 def serve() -> None:
     """Start the allowlisted MCP proxy over stdio."""
 
-    if 'AGENTSTACK_FRESH_CLIENT_CONTEXT' in os.environ or os.environ.get('AGENTSTACK_RUNTIME_MODE')=='fresh':
-        if __package__ in {None, ''}:
-            from agentstack_codex_app.fresh_bridge import selected, proxy
-        else:
-            from .fresh_bridge import selected, proxy
-        selected()
-        proxy()
-        return
     if __package__ in {None, ''}:
         from agentstack_codex_app.global_runtime import selected_client
     else:

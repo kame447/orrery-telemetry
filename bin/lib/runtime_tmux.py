@@ -83,64 +83,6 @@ def _pin_socket(path, identity, changed):
     return pinned
 
 
-def fresh_host_path(context):
-    """Derive a short same-user endpoint; the context remains on the host."""
-    path = Path(context)
-    if not path.is_absolute() or path.name != 'context.json' or path.resolve() != path:
-        raise TargetError('FRESH_CONTEXT_REQUIRED')
-    base = Path('/tmp').resolve(strict=True)
-    name = hashlib.sha256(os.fsencode(path)).hexdigest()[:24]
-    return base / ('orrery-target-%s-%s' % (os.getuid(), name)) / 'host.sock'
-
-
-def fresh_host_identity(path):
-    path = Path(path)
-    parent = path.parent.lstat()
-    info = path.lstat()
-    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o077
-            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077):
-        raise TargetError('FRESH_HOST_UNSAFE')
-    return (parent.st_dev, parent.st_ino, info.st_dev, info.st_ino)
-
-
-def fresh_host_call(path, payload, *, expected_socket=None):
-    raw = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode() + b'\n'
-    if len(raw) > 16384:
-        raise TargetError('FRESH_TARGET_QUERY_INVALID')
-    try:
-        identity = fresh_host_identity(path)
-        if expected_socket is not None and identity != expected_socket:
-            raise TargetError('FRESH_HOST_CHANGED')
-        identity = (expected_socket if isinstance(expected_socket, _PinnedIdentity)
-                    else _pin_socket(path, identity, 'FRESH_HOST_CHANGED'))
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(7)
-            conn.connect(os.fspath(path))
-            if fresh_host_identity(path) != identity:
-                raise TargetError('FRESH_HOST_CHANGED')
-            conn.sendall(raw)
-            chunks = bytearray()
-            while len(chunks) <= 262144 and b'\n' not in chunks:
-                chunk = conn.recv(min(8192, 262145-len(chunks)))
-                if not chunk:
-                    break
-                chunks.extend(chunk)
-            if len(chunks) > 262144 or not chunks.endswith(b'\n'):
-                raise TargetError('FRESH_HOST_RESPONSE_INVALID')
-            def unique(pairs):
-                value = {}
-                for key, item in pairs:
-                    if key in value:raise ValueError('duplicate key')
-                    value[key] = item
-                return value
-            value = json.loads(chunks, object_pairs_hook=unique)
-            if not isinstance(value, dict) or fresh_host_identity(path) != identity:
-                raise TargetError('FRESH_HOST_RESPONSE_INVALID')
-            return identity, value
-    except (OSError, ValueError, TypeError) as exc:
-        raise TargetError('FRESH_HOST_UNAVAILABLE') from exc
-
-
 def result_schema(name):
     fields = SPEC['result_fields'][name]
     properties = {key: SPEC['result_properties'][key] for key in fields}
@@ -967,16 +909,20 @@ def submit_terminal_text(command, admit, pane, text, *, activity=None):
     return _text_refusal(reason)
 
 
+def _digest(value):
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def identity_digest(target,principal,proof):
-    return module_api('runtime_delivery')['digest'](
-        dict(version=1,target=target,principal=principal,proof=proof))
+    return _digest(dict(version=1,target=target,principal=principal,proof=proof))
 
 
 def target_digest(target,principal,proof,readiness,screen=None,provider=None):
     """Compact binds input/context evidence, never unrelated terminal prose."""
     suffix = (module_api('terminal_state')['prompt_suffix'](screen,provider)
               if screen is not None else None)
-    return module_api('runtime_delivery')['digest'](dict(
+    return _digest(dict(
         version=1,identity_sha256=identity_digest(target,principal,proof),
         readiness=readiness,input_suffix=suffix))
 

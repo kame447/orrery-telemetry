@@ -196,6 +196,14 @@ command の異なる live な PID、owned PID file のない健全な endpoint�
 
 - `fetch_inbox` に `since_id` を渡すと、その ID より大きい message だけを返します。
   `include_bodies` が `false`（既定）のときは、本文を DB から読みません。
+- `before_id` を渡すと、その ID より小さい message を ID の降順で返します。全部をたどるときは、
+  最初に `before_id=9223372036854775807`、以後は受け取った最小の ID を渡します。件数が `limit` と
+  同じなら続きがあるかもしれず、`limit` 未満ならそこで終わりです。1000 を超える `limit` は 1000 と
+  して数えます（bound proxy の上限は 100 です）。
+- `unread_only` は自分が既読にしていないものだけ、`unacked_only` は ACK を求められていてまだ
+  ACK していないものだけを返します。ACK を求めていないものは `unread_only` で探します。
+- 各 message の `read_ts` と `ack_ts` は、自分の分の時刻です（未設定は `null`）。取得しても
+  既読や ACK は付きません。
 - 既定では message を DB から消しません。Mail の process に
   `AGENTSTACK_MAIL_RETENTION_READ_DAYS`（日数）を渡すと、それより古く、全員が既読にし、
   要る確認応答（ack）もそろった message を 1 時間ごとに少しずつ消します。`messages` に

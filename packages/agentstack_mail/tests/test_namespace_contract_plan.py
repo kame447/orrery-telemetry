@@ -578,6 +578,11 @@ def test_default_mcp_still_routes_by_project_with_optional_scope_schema(
                             "default": None,
                         }
                         assert "since_id" not in tool.inputSchema.get("required", [])
+                        properties["before_id"] = properties["since_id"]
+                        properties["unread_only"] = {"type": "boolean", "default": False}
+                        properties["unacked_only"] = {"type": "boolean", "default": False}
+                        assert not {"before_id", "unread_only", "unacked_only"} & set(
+                            tool.inputSchema.get("required", []))
                     if tool.name in {"send_message", "reply_message"}:
                         properties["wake"] = {
                             "anyOf": [{"type": "string"}, {"type": "null"}],

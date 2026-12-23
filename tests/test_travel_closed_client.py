@@ -269,8 +269,7 @@ def test_prepared_native_consent_cannot_authorize_a_changed_request(tmp_path, mo
     assert not committed.exists()
 
 
-@pytest.mark.parametrize('fresh', [True, False])
-def test_closed_http_requires_local_origin_and_cancels_before_consent(monkeypatch, fresh):
+def test_closed_http_requires_local_origin_and_cancels_before_consent(monkeypatch):
     from dashboard import server
     from test_travel_mode import http_dashboard
 
@@ -278,7 +277,6 @@ def test_closed_http_requires_local_origin_and_cancels_before_consent(monkeypatc
     modes = TravelModes(TravelMode(None, lambda: True), native, lambda: True, spawn=jobs.append)
     modes.closed.watch = False
     monkeypatch.setattr(server, 'GLOBAL_MODE', False)
-    monkeypatch.setattr(server, 'FRESH_MODE', fresh)
     monkeypatch.setattr(server, '_travel_service', lambda: modes)
 
     def request(port, method, payload=None, origin='local'):

@@ -11,8 +11,6 @@ Before upgrading the Dashboard to API 85, update and restart the bundled MCP ada
 <a id="compatibility-and-exposed-scope"></a><a id="public-fields"></a><a id="manual-operation"></a><a id="secure-mcp-tunnel-configuration"></a>
 <a id="prove-the-connected-endpoint-is-read-only"></a><a id="tests-and-verification-boundaries"></a>
 
-For instructions to a test fresh Mail instance, see the separate [phase-two adapter](FRESH_MESSAGES.en.md). The original entrypoint remains read-only.
-
 ## Approve a send through the existing local gateway
 
 When sending is enabled on `orrery_chatgpt_mcp.server`, `orrery_message_preview` returns the recipient, subject, full body and a UTC deadline in `expires_at_utc`. Review the content and deadline that ChatGPT shows before approving that preview. Previews expire after ten minutes or when the gateway restarts.

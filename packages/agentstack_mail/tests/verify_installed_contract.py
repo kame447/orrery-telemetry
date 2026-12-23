@@ -103,7 +103,8 @@ async def verify() -> None:
             current.pop("peer_parent")
         if name == "fetch_inbox":
             # The offline namespace candidate has its own versioned schema.
-            current.pop("since_id")
+            for added in ("since_id", "before_id", "unread_only", "unacked_only"):
+                current.pop(added)
         if name in {"send_message", "reply_message"}:
             current.pop("wake")
         if properties != current:

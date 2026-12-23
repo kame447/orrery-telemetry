@@ -66,7 +66,7 @@ MACOS_TESTS = {
     "mail": (
         "packages/agentstack_mail/tests/test_archive*.py",
         "packages/agentstack_mail/tests/test_native_archive_commit.py",
-        "packages/agentstack_mail/tests/test_runtime_contract.py", "tests/test_fresh_install_payload.py",
+        "packages/agentstack_mail/tests/test_runtime_contract.py", "tests/test_agentstack_mail_contract.py",
     ),
     "dashboard": (
         "tests/test_spawn_v2.py", "tests/test_resume_tools_change.py", "tests/test_gemini_new_agent.py",
@@ -75,17 +75,17 @@ MACOS_TESTS = {
     ),
     "mcp": (
         "integrations/codex_app/tests", "tests/test_codex_app*.py", "tests/test_child_mcp_config.py",
+        "tests/test_child_tools*.py", "tests/test_codex_reservation_guard.py", "tests/test_mcp_readonly_contract.py",
         "integrations/chatgpt_mcp/tests/test_chatgpt_gateway_message_e2e.py",
-        "tests/test_native_child_resume.py", "tests/test_daemon_service.py", "tests/test_fresh_install_payload.py",
+        "tests/test_native_child_resume.py", "tests/test_daemon_service.py",
         "tests/test_mail_notice_measure.py", "tests/test_reservation_conflict_http.py",
         "tests/test_runtime_defaults.py", "tests/test_spawn_child_parent_lineage.py",
         "tests/test_peer_mail.py", "tests/test_proxy_parentless_surface.py",
-        "packages/agentstack_mail/tests/test_show_files.py", "packages/agentstack_mail/tests/test_fresh_*mcp.py",
+        "packages/agentstack_mail/tests/test_show_files.py",
     ),
     "hooks": (
         "tests/test_macos_consent_guard.py", "tests/test_llm_key_read_guard.py",
         "tests/test_gemini_interactive.py", "tests/test_runtime_defaults.py",
-        "packages/agentstack_mail/tests/test_fresh_guard.py",
     ),
     "provider": (
         "tests/test_human_wait.py", "tests/test_provider_stall*.py", "tests/test_turn_*.py",
@@ -95,7 +95,7 @@ MACOS_TESTS = {
         "tests/r2_tb_v3/test_operator_confirmation.py",
     ),
     "installer": (
-        "tests/test_install*.py", "tests/test_fresh_install_payload.py", "tests/test_runtime_defaults.py",
+        "tests/test_install*.py", "tests/test_runtime_defaults.py",
         "tests/test_context_observation.py",
         "tests/test_claude_mcp_registration.py", "tests/test_gemini_core_install_boundary.py",
         "tests/test_llm_key_read_guard.py", "tests/test_settings_*.py", "tests/test_*uninstall*.py",

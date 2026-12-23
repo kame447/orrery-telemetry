@@ -214,25 +214,18 @@ def test_network_revalidates_the_live_instance_before_using_a_cached_graph(http,
     assert len(graph.builds) == 1
 
 
-@pytest.mark.parametrize("mode", ["fresh", "global"])
+@pytest.mark.parametrize("mode", ["global"])
 def test_network_header_does_not_change_other_graph_entry_points(http, graph, monkeypatch, mode):
     expected = {"nodes": [{"name": "Visible"}], "edges": [], "spawn": [], "ts": 102}
-    if mode == "fresh":
-        async def read(path, query):
-            assert (path, query) == ("/api/graph", {"days": "1"})
-            return expected
 
-        monkeypatch.setattr(server, "FRESH_MODE", True)
-        monkeypatch.setattr(server, "_fresh_backend", lambda: SimpleNamespace(read=read))
-    else:
-        def get(path, query):
-            assert (path, query) == ("/api/graph", {"view_as_agent_id": ["1"]})
-            return expected
+    def get(path, query):
+        assert (path, query) == ("/api/graph", {"view_as_agent_id": ["1"]})
+        return expected
 
-        monkeypatch.setattr(server, "GLOBAL_MODE", True)
-        monkeypatch.setattr(Admission, "http", lambda *args: None)
-        monkeypatch.setattr(global_backend, "Backend", lambda _: SimpleNamespace(get=get))
-    path = GRAPH if mode == "fresh" else "/api/graph?view_as_agent_id=1"
+    monkeypatch.setattr(server, "GLOBAL_MODE", True)
+    monkeypatch.setattr(Admission, "http", lambda *args: None)
+    monkeypatch.setattr(global_backend, "Backend", lambda _: SimpleNamespace(get=get))
+    path = "/api/graph?view_as_agent_id=1"
     code, headers, body = http(path, OPT_IN, ("If-None-Match", "*"))
     assert code == 200 and headers["ETag"] is None and json.loads(body) == expected
     assert graph.builds == []
