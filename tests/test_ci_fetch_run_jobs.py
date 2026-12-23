@@ -32,7 +32,7 @@ def test_same_paginated_get_and_original_bytes_on_success():
     assert sleeps == []
     assert calls == [(
         ["gh", "api", "--method", "GET", "--paginate", "--slurp",
-         "repos/fixture/project/actions/runs/123/jobs?filter=all&per_page=100"],
+         "repos/fixture/project/actions/runs/123/jobs?filter=all&per_page=30"],
         {"capture_output": True, "check": False},
     )]
 
