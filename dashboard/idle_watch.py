@@ -212,7 +212,8 @@ class IdleWatch:
             if self.wake(project, {**cfg, "_ci_ticket": ticket}, evidence, 1) in NOT_SENT:
                 # Nothing left this process and nothing was claimed: notify
                 # once the idle condition has held for a full window again.
-                st.update(ci_attempted=None, n=0, since=now)
+                # cls=None: the window starts at the next sample, not at this abort.
+                st.update(ci_attempted=None, cls=None)
             return
         if st["unknown_since"] is None:
             st["unknown_since"] = now

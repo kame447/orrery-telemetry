@@ -344,3 +344,29 @@ def test_uncertain_send_is_never_repeated(monkeypatch, reg, failure):
         except OSError:
             pass
     assert len(sent) == 1 and reg.get(P)["claimed"] == 1
+
+
+@pytest.mark.parametrize("samples,poll", [(3, 10), (1, 60)])
+def test_retry_waits_a_full_window_from_the_next_idle_sample(monkeypatch, reg, samples, poll):
+    declare(reg, ttl=3600)
+    clock, checks, calls = [1010.], [], []
+    _server_rig(monkeypatch, reg, lambda _: (recheck(), clock[0]), {"ok": True})
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    monitor = ci.Monitor(reg, lambda _: ("completed", "success"))
+
+    def recheck():
+        checks.append(1)
+        return rows(kid="work") if len(checks) == 2 else rows()
+
+    def wake(*args):
+        calls.append((clock[0], server._idle_watch_wake(*args, ci_monitor=monitor)))
+        return calls[-1][1]
+
+    cfg = {**CFG, "samples": samples, "seconds": 60, "poll": poll}
+    watch = iw.IdleWatch({P: cfg}, wake, lambda *a: None, condition=monitor.evaluate)
+    for _ in range(30):
+        clock[0] += poll
+        watch.tick(rows(), clock[0], clock[0])
+    assert [status for _, status in calls] == ["state_changed", "sent"]
+    # The first sample after the abort starts the new streak.
+    assert calls[1][0] - calls[0][0] >= poll + 60
