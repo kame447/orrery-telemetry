@@ -63,7 +63,8 @@ def named_codex_providers(root: Path | None = None) -> list[CodexQuotaProvider]:
             email = data.get('email') if isinstance(data, dict) else None
             if not isinstance(email, str) or not email.strip() or email in seen:
                 continue
-            provider = CodexQuotaProvider(account_id=home.name, codex_home=home,
+            # The CLI enrollment used, not an unverified override.
+            provider = CodexQuotaProvider(resolve_account_cli(), account_id=home.name, codex_home=home,
                                           expected_email=email)
         except (OSError, ValueError):
             LOG.warning('Invalid named Codex account configuration; skipped')

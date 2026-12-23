@@ -8,6 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from dashboard import codex_models
+from dashboard.quotas.codex_accounts import named_codex_providers
+from test_spawn_child_codex_bin import _script
 from test_gemini_new_agent import server, gemini_env, _gemini_payload  # noqa: F401
 from test_gemini_new_agent import _no_live_gemini_catalog, _isolated_claude_catalog, isolate_codex_discovery_cache  # noqa: F401
 
@@ -77,3 +80,51 @@ def test_gemini_refuses_a_codex_account(gemini_env, standalone, dry_run):
     result = server.do_spawn(dict(payload, dry_run=dry_run, codex_account='lab'))
     assert not result['ok'] and 'codex_account' in result['error']
     assert not gemini_env.launches.launched and not gemini_env.launches.mcp_calls
+
+
+FAKE_CODEX = '''#!%s
+import json, os, sys
+if '--version' in sys.argv:
+    print('codex-cli 0.160.1')
+    raise SystemExit()
+for line in sys.stdin:
+    message = json.loads(line)
+    if 'id' in message:
+        result = {'account/read': {'account': {'type': 'chatgpt', 'email': 'lab@example.test'}},
+                  'account/rateLimits/read': {'rateLimits': {'primary': {
+                      'windowDurationMins': 300, 'usedPercent': 8}}}}.get(message['method'], {})
+        print(json.dumps({'id': message['id'], 'result': result}), flush=True)
+'''
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX home isolation')
+@pytest.mark.parametrize('variable, saved, on_path', [
+    ('retired', 'usable', False),   # the variable is stale, env.sh is current
+    (None, 'usable', False),        # only env.sh names the CLI
+    ('retired', 'retired', True),   # both are stale, PATH has the CLI
+])
+def test_a_named_account_uses_the_verified_cli(tmp_path, monkeypatch, variable, saved, on_path):
+    home = tmp_path / 'home'
+    command = _script(home / '.local/bin/codex', FAKE_CODEX % sys.executable)
+    paths = {'usable': str(command), 'retired': str(tmp_path / 'retired/codex'), None: None}
+    (home / '.agentstack').mkdir(parents=True)
+    (home / '.agentstack/env.sh').write_text(f'export AGENTSTACK_CODEX_BIN={paths[saved]}\n')
+    for key, value in {'HOME': home, 'AGENTSTACK_HOME': home / '.agentstack', 'AGENTSTACK_HOOKS_DIR': ROOT / 'hooks',
+                       'AGENTSTACK_CHILD_SHELL': '/bin/bash', 'CODEX_HOME': home / '.codex',
+                       'PATH': (f'{command.parent}:' if on_path else '') + '/usr/bin:/bin'}.items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.delenv('AGENTSTACK_CODEX_BIN', raising=False)
+    if variable:
+        monkeypatch.setenv('AGENTSTACK_CODEX_BIN', paths[variable])
+    profile = home / 'profiles/lab'
+    profile.mkdir(mode=0o700, parents=True)
+    profile.parent.chmod(0o700)
+    for name, content in (('account.json', '{"email": "lab@example.test"}'), ('auth.json', '{}')):
+        (profile / name).write_text(content)
+        (profile / name).chmod(0o600)
+    codex_models._VERSION_CACHE.clear()
+
+    [account] = named_codex_providers(profile.parent)
+
+    assert account.command == str(command)
+    assert account.read().provider == 'codex:lab'
