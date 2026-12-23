@@ -113,3 +113,5 @@
 
 - [ChatGPT から使う MCP 接続](chatgpt-mcp.md) — loopback 限定のゲートウェイ、Secure MCP Tunnel、ペアリングと Mac 上の承認、ユーザーが行う設定。
 - [ChatGPT から既存エージェントへ追加指示を送る](chatgpt-mcp-message.md) — 専用の Mail 送信者、宛先の許可リスト、プレビューと重複防止、配送状態の照合（既定無効）。
+
+- [Codex 複数アカウント対応の設計](codex-multi-account-design.md)
