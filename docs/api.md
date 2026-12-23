@@ -768,6 +768,17 @@ curl -s 'http://127.0.0.1:8770/api/edge-messages?a=Parent&b=WindyFermi&limit=60'
 
 response は `{ok, messages}` です。message item は direction、subject、body、importance、timestamp を含み、NETWORK の edge drawer が使います。
 
+各 message の `terminal_delivery` は `{state, ts_unix}` で、宛先の端末へ通知を入力した記録です。既読（`read_ts`）と ACK（`ack_ts`）とは別の値で、互いに推定しません。
+
+| `state` | 意味 |
+| --- | --- |
+| `delivered` | 通知を端末に入力し、送信を確認した。読んだことや作業したことは表さない |
+| `no_session` | 通知した時、宛先の名前の tmux session が無かった |
+| `unconfirmed` | 入力を試したが、最後の試行では届いたと確認できていない |
+| `unknown` | 記録が無い、読めない、別の機械の宛先、端末以外の経路、入力を省いた（既読など）。**未配送という意味ではない** |
+
+`ts_unix` は入力を確認した時刻か最後の試行の時刻で、`unknown` では `null` です。記録は最後の試行から約7日で消えます。この欄が無い古い Dashboard は `unknown` として扱ってください。
+
 ## GET `/api/mail/topic`
 
 ```bash
