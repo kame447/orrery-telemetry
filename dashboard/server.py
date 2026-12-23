@@ -15991,6 +15991,8 @@ def do_spawn(payload: dict) -> dict:
         if payload.get("dry_run") is not True:
             if not history_plugin_enabled(named_account.codex_home):
                 return {"ok": False, "error": "ORRERY history plugin missing or disabled in the selected Codex account. Install/enable it in that account and review /hooks before launching.", "error_code": "named_codex_history_plugin_required"}
+            if not named_account.command:
+                return {"ok": False, "error": "No usable Codex CLI was found for the selected Codex account"}
             try:
                 # Refuse before registration if the actual login is not the intended account.
                 named_account._reader(named_account.command, timeout=named_account.timeout,

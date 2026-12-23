@@ -128,3 +128,36 @@ def test_a_named_account_uses_the_verified_cli(tmp_path, monkeypatch, variable, 
 
     assert account.command == str(command)
     assert account.read().provider == 'codex:lab'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX home isolation')
+def test_a_cli_the_resolver_rejected_is_not_run_for_a_named_account(tmp_path, monkeypatch):
+    home, calls = tmp_path / 'home', tmp_path / 'calls'
+    command = _script(tmp_path / 'old/codex', f'echo "$1" >> {calls}\nexit 1\n')
+    for key, value in {'HOME': home, 'AGENTSTACK_HOME': home / '.agentstack', 'AGENTSTACK_HOOKS_DIR': ROOT / 'hooks',
+                       'AGENTSTACK_CHILD_SHELL': '/bin/bash', 'CODEX_HOME': home / '.codex',
+                       'PATH': f'{command.parent}:/usr/bin:/bin', 'AGENTSTACK_CODEX_BIN': command}.items():
+        monkeypatch.setenv(key, str(value))
+    profile = home / 'profiles/lab'
+    profile.mkdir(mode=0o700, parents=True)
+    profile.parent.chmod(0o700)
+    for name, content in (('account.json', '{"email": "lab@example.test"}'), ('auth.json', '{}')):
+        (profile / name).write_text(content)
+        (profile / name).chmod(0o600)
+    codex_models._VERSION_CACHE.clear()
+
+    (profile / 'config.toml').write_text('[plugins."agentstack-codex-app@agentstack-local"]\nenabled=true\n')
+    (profile / 'config.toml').chmod(0o600)
+    monkeypatch.setenv('AGENTSTACK_CODEX_ACCOUNTS_DIR', str(profile.parent))
+    monkeypatch.setattr(server, 'FRESH_MODE', False)
+    monkeypatch.setattr(server, 'GLOBAL_MODE', False)
+    monkeypatch.setattr(server, 'spawn_with_launch_spec', lambda *a: pytest.fail('nothing may start'))
+
+    [account] = named_codex_providers()
+    with pytest.raises(OSError, match='no usable Codex CLI'):
+        account.read()
+    result = server.do_spawn(dict(provider='codex', codex_account='lab', standalone=True,
+                                  model='gpt-6.1-sol', task='fixture', dir=str(home)))
+
+    assert not result['ok'] and 'No usable Codex CLI' in result['error']
+    assert 'app-server' not in calls.read_text()

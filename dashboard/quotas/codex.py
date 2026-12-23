@@ -34,7 +34,8 @@ class CodexQuotaProvider:
         expected_email: str | None = None,
     ) -> None:
         configured = command or os.environ.get("AGENTSTACK_CODEX_BIN", "").strip()
-        self.command = configured or shutil.which("codex") or "codex"
+        # "" means the caller verified no usable CLI: run nothing, unlike None.
+        self.command = "" if command == "" else configured or shutil.which("codex") or "codex"
         self.timeout = timeout
         self._reader = reader or _read_app_server_rate_limits
         if (account_id is None) != (codex_home is None):
@@ -51,6 +52,8 @@ class CodexQuotaProvider:
             raise ValueError("Codex account home must be a directory")
 
     def read(self) -> QuotaSnapshot:
+        if not self.command:
+            raise OSError("no usable Codex CLI found")
         observed_at = int(time.time())
         options = {"timeout": self.timeout}
         if self.codex_home is not None:
