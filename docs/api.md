@@ -53,6 +53,7 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | POST | `/api/machine-resources/browsers/close` | `{id}` | 自動化ブラウザーへのローカル終了要求（`machine_resources: true`） |
 | GET | `/api/peer-snapshot` | なし | 接続コンピューター・エージェント・メッセージと `parent_party`（API 73） |
 | GET / POST | `/api/computer-use` | operator capability | [起動世代の権限](#computer-use-api) |
+| GET | `/api/unpushed-work` | `name` | 1人分の、まだ push していない作業。ファイルの予約の記録にあるフォルダー名と commit の数だけを返し、パスは返さない。予約が無ければ `known: false`。この PC の Cockpit のページからだけ読める（標準の Dashboard のみ） |
 | GET | `/api/agents/<name>/history-binding` | なし | `{ok, agent}`（1人分の会話の記録の binding、API 36） |
 | GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |
@@ -471,7 +472,7 @@ API 41 から利用できます。前後の空白を除いた `q` をフォル�
 
 `last_active` は最後に記録された活動の時刻です。API 57 から、稼働中の legacy tmux agent では tmux session、Mail の活動、紐づけを確認済みの会話記録のうち最も新しい時刻を返します。Claude・Codex・dsh・Antigravity は履歴ファイルの更新時刻、Hermes は該当する SQLite session の最後のメッセージ時刻を使います。会話記録の時刻を確認できないときは tmux と Mail の時刻を使います。`last_active_rel` はその相対表示です。現在の作業状態は `running` と nullable な `act_state` で確認できます。稼働中の行は `act_state=work` を所要時間やコンテキスト使用率が無い場合も返します。長い処理の間に記録が書き込まれないと、最終活動時刻は進まない場合があります。
 
-稼働中の行の `background_shells` は、Claude Code の今の入力欄の下の行に表示された裏のシェルの数です。裏のシェルがなければ `0`、読めないときと Claude Code 以外では `null` です。`act_state` は変わりません。ChatGPT MCP のエージェント一覧も同じ名前で数だけを返し、コマンドの内容は返しません。
+稼働中の行の `background_shells` は、Claude Code の今の入力欄の下の行に表示された裏のシェルの数です。裏のシェルがなければ `0`、読めないときと Claude Code 以外では `null` です。`act_state` は変わりません。ChatGPT MCP のエージェント一覧も同じ名前で数だけを返し、コマンドの内容は返しません。`/api/graph` のノードも同じ値を返します。Dashboard は、この数が 1 以上のときだけ、詳細パネルの Exit を件数を示した2回押しにし、まとめて終了するときは該当する相手を並べます。
 
 ### エージェントの実行情報（legacy、API 41）
 

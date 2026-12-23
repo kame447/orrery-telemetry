@@ -63,6 +63,7 @@ function TM(id){
 }
 let bulkArm;
 function _armBulk(kind){bulkArm=kind;}
+function busyShells(){return '';}
 function _clearBulkArm(){bulkArm=null;}
 function notifyExitSent(){}
 const document={getElementById:()=>btn};
