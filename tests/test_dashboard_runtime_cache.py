@@ -74,6 +74,7 @@ def test_runtime_keeps_attributes_but_not_live_state_across_failed_scrape(
         "work_disp": "7s",
         "last_disp": None,
         "pane_model": "Opus 5",
+        "background_shells": None,
     }
 
     missing = server._agent_runtime(
