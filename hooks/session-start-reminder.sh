@@ -216,7 +216,13 @@ is_external_session_hijack() {
         fi
         pid="$parent"
     done
-    [ -n "$pane_pid" ] && [[ "$ancestors" != *" ${pane_pid} "* ]] && return 0
+    if [ -n "$pane_pid" ] && [[ "$ancestors" != *" ${pane_pid} "* ]]; then
+        # Fork: that was the active pane. In a session the person split, the agent may be in another one.
+        for pane_pid in $(tmux list-panes -s -t "=$name:" -F '#{pane_pid}' 2>/dev/null); do
+            [[ "$ancestors" == *" ${pane_pid} "* ]] && break
+        done
+        [[ "$ancestors" == *" ${pane_pid} "* ]] || return 0
+    fi
     if [ -n "$name" ] && [ -n "$cli_pid" ]; then
         case "$name" in *[!A-Za-z0-9_.-]*) return 1 ;; esac
         helper="${AGENTSTACK_CHILD_RESUME_HELPER:-$HOOKS_DIR/child_resume.py}"

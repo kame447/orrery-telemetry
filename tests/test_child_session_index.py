@@ -357,6 +357,7 @@ def _run_hijack_case(
     tmp_path: Path, mcp_url: str, *, agent_name: str = "AlphaCurie", source: str = "startup",
     tmux_pane: str = "%42", tmux_pane_pid: str = "5000099",
     ancestry: dict[int, tuple[int, str, str]], lease_pids: tuple[int, ...] = (),
+    other_pane_pid: str = "",
 ):
     runtime = tmp_path / "runtime"
     runtime.mkdir(exist_ok=True)
@@ -377,6 +378,7 @@ def _run_hijack_case(
         'for arg in "$@"; do\n'
         '  if [[ "$arg" == "#{pane_pid}" ]]; then\n'
         f'    [[ -n "{tmux_pane_pid}" ]] && echo "{tmux_pane_pid}"\n'
+        f'    [[ "$1" == list-panes ]] && echo "{other_pane_pid}"\n'
         "    exit 0\n"
         "  fi\n"
         "done\n"
@@ -521,6 +523,21 @@ def test_legitimate_claude_under_pane_pid_binds_and_announces(mail: str, tmp_pat
     record = json.loads(index.read_text(encoding="utf-8"))
     assert record["session_id"] == "sess-external-1"
     assert record["agent_name"] == "AlphaCurie"
+
+
+@pytest.mark.parametrize("source", ["resume", "clear", "compact"])
+def test_an_agent_beside_the_active_pane_of_its_split_session_still_binds(mail: str, tmp_path: Path, source: str) -> None:
+    _Mail.profile = {"program": "claude-code"}
+    ancestry = {
+        5000001: (5000002, "claude", "/usr/local/bin/claude"),
+        5000002: (1, "tmux", "tmux"),
+    }
+    result, _runtime, index, _original = _run_hijack_case(
+        tmp_path, mail, tmux_pane="%42", tmux_pane_pid="5000099", other_pane_pid="5000002",
+        ancestry=ancestry, source=source,
+    )
+    assert "already registered" in result.stdout
+    assert json.loads(index.read_text(encoding="utf-8"))["session_id"] == "sess-external-1"
 
 
 def test_legitimate_resume_outside_tmux_without_live_conflict_binds(mail: str, tmp_path: Path) -> None:
