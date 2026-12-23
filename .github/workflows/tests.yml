@@ -355,8 +355,10 @@ jobs:
       - name: Check out Cockpit consumers of the installed runtime
         uses: actions/checkout@v4
         with:
-          repository: gyroid-eth/orrery
-          ref: master
+          # Fork difference from upstream: check the fork's own Cockpit at a fixed commit,
+          # so another repository's master cannot change this CI.
+          repository: kame447/orrery
+          ref: 892783e5455b24452272f310f9d5ae84e26cb405
           path: .cockpit-contract
           persist-credentials: false
           sparse-checkout-cone-mode: false
