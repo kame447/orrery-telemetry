@@ -151,7 +151,6 @@ def test_a_cli_the_resolver_rejected_is_not_run_for_a_named_account(tmp_path, mo
     (profile / 'config.toml').write_text('[plugins."agentstack-codex-app@agentstack-local"]\nenabled=true\n')
     (profile / 'config.toml').chmod(0o600)
     monkeypatch.setenv('AGENTSTACK_CODEX_ACCOUNTS_DIR', str(profile.parent))
-    monkeypatch.setattr(server, 'GLOBAL_MODE', False)
     monkeypatch.setattr(server, 'spawn_with_launch_spec', lambda *a: pytest.fail('nothing may start'))
 
     [account] = named_codex_providers()

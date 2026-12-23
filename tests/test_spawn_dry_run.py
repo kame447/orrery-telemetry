@@ -321,7 +321,6 @@ def test_named_codex_launch_refuses_missing_history_plugin(monkeypatch, preview_
     directory, _ = preview_env
     home = directory / 'lab'
     home.mkdir(mode=0o700)
-    monkeypatch.setattr(server, 'GLOBAL_MODE', False)
     monkeypatch.setattr(server, 'named_codex_providers', lambda: [
         SimpleNamespace(provider_name='codex:lab', codex_home=home, _reader=forbidden)])
     result = server.do_spawn({'standalone': True, 'task': 'review', 'dir': str(directory),
