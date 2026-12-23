@@ -23,7 +23,7 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
     {
         "acknowledge_message": "Acknowledge a message with ack_required=true.",
         "ensure_project": "Get or create a project before registration. All agents must use the same absolute path as human_key.",
-        "fetch_inbox": "List messages without marking them read or acknowledged. since_id is exclusive. Include bodies only for incomplete notifications.",
+        "fetch_inbox": "List messages without marking them read or acknowledged. since_id/before_id are exclusive; before_id pages to older mail, highest ID first. limit caps at 1000. unacked_only: unacknowledged ACK requests only; otherwise use unread_only. Include bodies only for incomplete notifications.",
         "fetch_summary": "Check unread and urgent counts with short previews.",
         "fetch_topic": "List recent messages tagged with a project topic.",
         "file_reservation_paths": "Reserve project paths or globs before edits (exclusive=true, ttl_seconds >= 600). Check conflicts. Coordinate or wait for others' exclusive leases to expire.",
