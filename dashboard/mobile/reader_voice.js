@@ -112,7 +112,7 @@
      langGroup.append(b);
     }
     langRow.append(element('span','voice-note','Language'),langGroup);
-    dock.append(langRow,element('div','voice-note',s.aec?'Echo cancellation on':'Tap the mic to interrupt playback.'),options);
+    dock.append(langRow,options,element('div','voice-note',s.aec?'Echo cancellation on':'Tap the mic to interrupt playback.'));
    }else if(notice)dock.append(element('div','voice-note',notice));
    else if(s.caption)dock.append(element('div','voice-caption',s.caption));
   }
