@@ -240,6 +240,7 @@ def test_network_projection_keeps_locality_and_raw_model():
 def test_network_badge_rebuilds_when_only_resolved_local_maker_changes():
     tick = HTML[HTML.index('async function netTick(){'):]
     tick = tick[:tick.index('\n}\n') + 2]
+    peer = HTML[HTML.index('const PEER_UNCONFIGURED_POLL_MS='):HTML.index('async function tick(){')]
     diff_helpers = '\n'.join(
         _function(fn)
         for fn in (
@@ -284,7 +285,7 @@ function netRebuildNode(name){recordBuild(name);}
 function netPatchNode(name){const g=gmap.get(name);if(g)g._paintKey=netNodePaintKey(g);}
 const row={name:'Fixture',provider:'fixture',model:'same display',model_raw:'qwen3',locality:'cloud'};
 const fetch=async url=>({ok:true,status:200,json:async()=>String(url).includes('/api/peer-snapshot')?null:{nodes:[{...row}],edges:[],spawn:[]}});
-""" + diff_helpers + "\n" + tick + """
+""" + diff_helpers + "\n" + peer + tick + """
 (async()=>{
  const counts=[];
  for(const patch of [{},{locality:'local'},{model_raw:'unknown'},{},{model_raw:'qwen3'},{locality:'cloud'}]){
