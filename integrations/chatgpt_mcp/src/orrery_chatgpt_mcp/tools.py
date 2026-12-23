@@ -138,6 +138,9 @@ def project_agent(row: dict) -> dict:
     """
     stall = row.get("provider_stall")
     act = row.get("act_state")
+    annot = row.get("annot") if isinstance(row.get("annot"), dict) else {}
+    # The dashboard keeps 40 characters; the path mark and ellipsis must not exceed that.
+    role = (_clip_public(annot.get("role"), 40) or "")[:40] or None
     return {
         "name": _clip_public(row.get("name"), 64),
         "category": _clip_public(row.get("category"), 32),
@@ -155,6 +158,9 @@ def project_agent(row: dict) -> dict:
         "resume_capability": _clip_public(row.get("resume_capability"), 40),
         "provider_stall": _clip_public(stall.get("kind"), 40) if isinstance(stall, dict) else None,
         "task": _public_task(row.get("task")),
+        # The current role written after registration. Its group and task stay on the Mac.
+        "role": role,
+        "role_updated_at": _int_or_none(annot.get("role_updated_at")) if role else None,
     }
 
 
