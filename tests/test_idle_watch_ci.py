@@ -280,3 +280,67 @@ def test_delivery_obeys_live_disabled_policy(monkeypatch, reg):
     assert server._idle_watch_wake(P, {**CFG, "_ci_ticket": ticket}, EVIDENCE, 1,
                                  ci_monitor=m) == "policy_changed"
     assert not sent and reg.get(P)["claimed"] == 0
+
+
+def _watch_rig(monkeypatch, reg, recheck, send):
+    clock = [1010.]
+    _server_rig(monkeypatch, reg, lambda _: (recheck(), clock[0]), None)
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    monkeypatch.setattr(server, "_mcp_call", send)
+    monitor = ci.Monitor(reg, lambda _: ("completed", "success"))
+    statuses = []
+
+    def wake(*args):
+        statuses.append(server._idle_watch_wake(*args, ci_monitor=monitor))
+        return statuses[-1]
+
+    watch = iw.IdleWatch({P: CFG}, wake, lambda *a: None, condition=monitor.evaluate)
+
+    def tick(snapshot):
+        clock[0] += 10
+        watch.tick(snapshot, clock[0], clock[0])
+
+    return tick, statuses
+
+
+@pytest.mark.parametrize("observed_work", [True, False])
+def test_abort_before_sending_still_notifies_once_later(monkeypatch, reg, observed_work):
+    """A child that starts working at the final check must not silence the wait."""
+    declare(reg, ttl=3600)
+    checks, sent = [], []
+
+    def recheck():
+        checks.append(1)
+        return rows(kid="work") if len(checks) == 2 else rows()
+
+    tick, statuses = _watch_rig(
+        monkeypatch, reg, recheck, lambda m, a, timeout: sent.append(a) or {"ok": True})
+    while not statuses:
+        tick(rows())
+    assert statuses == ["state_changed"] and not sent and not reg.get(P)["claimed"]
+    if observed_work:
+        tick(rows(kid="work"))
+    for _ in range(20):
+        tick(rows())
+    assert statuses == ["state_changed", "sent"]
+    assert len(sent) == 1 and reg.get(P)["claimed"] == 1
+
+
+@pytest.mark.parametrize("failure", ["raises", "unknown"])
+def test_uncertain_send_is_never_repeated(monkeypatch, reg, failure):
+    declare(reg, ttl=3600)
+    sent = []
+
+    def send(method, args, timeout):
+        sent.append(args)
+        if failure == "raises":
+            raise OSError("connection lost")
+        return {"ok": False}
+
+    tick, _ = _watch_rig(monkeypatch, reg, rows, send)
+    for index in range(30):
+        try:
+            tick(rows(kid="work") if index == 15 else rows())
+        except OSError:
+            pass
+    assert len(sent) == 1 and reg.get(P)["claimed"] == 1

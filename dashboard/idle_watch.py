@@ -114,6 +114,12 @@ def fresh(ts, now, stale):
     return 0 <= now - ts <= stale
 
 
+# Delivery statuses returned before the ticket is claimed and Mail is called.
+# Anything else, including an exception, may have been sent and is not retried.
+NOT_SENT = frozenset({"condition_unavailable", "schema_unavailable", "recheck_unavailable",
+                      "state_changed", "condition_changed", "no_sender", "policy_changed"})
+
+
 class IdleWatch:
     """One state machine per project; tick() is called once per sample.
 
@@ -203,7 +209,10 @@ class IdleWatch:
             st["ci_attempted"] = ticket
             # The delivery path revalidates and durably claims this exact
             # ticket; no legacy resend/backoff applies to a CI declaration.
-            self.wake(project, {**cfg, "_ci_ticket": ticket}, evidence, 1)
+            if self.wake(project, {**cfg, "_ci_ticket": ticket}, evidence, 1) in NOT_SENT:
+                # Nothing left this process and nothing was claimed: notify
+                # once the idle condition has held for a full window again.
+                st.update(ci_attempted=None, n=0, since=now)
             return
         if st["unknown_since"] is None:
             st["unknown_since"] = now
