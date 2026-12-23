@@ -27,11 +27,25 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CLOSED_AT: ${{ github.event.pull_request.closed_at }}
           THIS_RUN: ${{ github.run_id }}
         run: |
           set -euo pipefail
+          # GitHub empties a run's `pull_requests` once its pull request closes, so the run is
+          # matched by its head. A number still listed there is another open pull request's.
+          # Runs created after the close belong to a reopened pull request.
           ids=$(gh api --paginate "repos/$REPO/actions/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" \
-            --jq '.workflow_runs[] | select(.status != "completed") | select(.id != ('"$THIS_RUN"')) | select(any(.pull_requests[]?; .number == ('"$PR_NUMBER"'))) | .id')
+            | jq -r --arg branch "$HEAD_BRANCH" --arg head_repo "$HEAD_REPO" \
+                --arg closed_at "${CLOSED_AT:?missing close time}" \
+                --argjson this_run "$THIS_RUN" --argjson pr_number "$PR_NUMBER" '
+              .workflow_runs[]
+              | select(.status != "completed" and .id != $this_run)
+              | select(.head_branch == $branch and .head_repository.full_name == $head_repo)
+              | select(all(.pull_requests[]?; .number == $pr_number))
+              | select(.created_at < $closed_at)
+              | .id')
           for id in $ids; do
             echo "cancelling run $id"
             gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null || echo "run $id already finished"
