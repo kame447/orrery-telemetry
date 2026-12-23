@@ -44,7 +44,7 @@ ChatGPT ──(OpenAI)── Secure MCP Tunnel ◀── tunnel-client（Mac、�
 | ツール | 種別 | 内容 |
 | --- | --- | --- |
 | `orrery_status` | 読み取り | dashboard への到達性、API 世代、この接続でできること。`include_spawn_catalog: true` で起動候補も取得 |
-| `orrery_list_agents` | 読み取り | エージェント一覧（実行中、activity: work / wait / question / ask、モデル、未配送数） |
+| `orrery_list_agents` | 読み取り | エージェント一覧（実行中、activity: work / wait / question / ask、モデル、成果物の件数 `deliverables_count`。未配送や未読の Mail の数ではない） |
 | `orrery_get_agent` | 読み取り | 1 体の状態 |
 | `orrery_spawn_status` | 読み取り | 最近の起動の launching / ready / failed |
 | `orrery_spawn_preview` | 起動（dry run） | dashboard の `dry_run` で検証し、`preview_id` と承認コードを返す。何も起動しません |

@@ -150,7 +150,7 @@ def project_agent(row: dict) -> dict:
         "working_for": _clip_public(row.get("work_disp"), 32),
         "last_active": _int_or_none(row.get("last_active")),
         "created": _int_or_none(row.get("created")),
-        "pending_deliveries": _int_or_none(row.get("deliv")),
+        "deliverables_count": _int_or_none(row.get("deliv")),
         "resume_capability": _clip_public(row.get("resume_capability"), 40),
         "provider_stall": _clip_public(stall.get("kind"), 40) if isinstance(stall, dict) else None,
         "task": _public_task(row.get("task")),

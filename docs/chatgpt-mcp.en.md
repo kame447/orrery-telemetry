@@ -44,7 +44,7 @@ Programs running as the same macOS user are inside this boundary ([local HTTP tr
 | Tool | Kind | Purpose |
 | --- | --- | --- |
 | `orrery_status` | read | Dashboard reachability, API generation, and what this connection can do; pass `include_spawn_catalog: true` to list available launch choices |
-| `orrery_list_agents` | read | Agents with running state, activity (work / wait / question / ask), model, pending deliveries |
+| `orrery_list_agents` | read | Agents with running state, activity (work / wait / question / ask), model, `deliverables_count` (number of deliverable logs, not undelivered or unread Mail) |
 | `orrery_get_agent` | read | One agent |
 | `orrery_spawn_status` | read | launching / ready / failed for a recent launch |
 | `orrery_spawn_preview` | launch (dry run) | Validates through the dashboard `dry_run`; returns `preview_id` and an approval code. Starts nothing |
