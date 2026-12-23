@@ -70,7 +70,6 @@ def reader(tmp_path, monkeypatch):
     monkeypatch.setattr(server, '_project_key', lambda: PROJECT)
     monkeypatch.setattr(server, '_INSTANCE_SCOPE', None)
     monkeypatch.setattr(server, 'GLOBAL_MODE', False)
-    monkeypatch.setattr(server, 'FRESH_MODE', False)
     install_offline_quotas(server, monkeypatch=monkeypatch)
     return db
 
@@ -217,7 +216,6 @@ def test_global_http_requires_operator_and_keeps_the_selected_viewpoint(tmp_path
     monkeypatch.setitem(global_backend.OPERATOR_API, 'RuntimeOperator', Operator)
     monkeypatch.setenv('AGENTSTACK_HOME', str(home))
     monkeypatch.setattr(server, 'GLOBAL_MODE', True)
-    monkeypatch.setattr(server, 'FRESH_MODE', False)
     monkeypatch.setattr(server, 'BIND_HOST', '127.0.0.1')
     install_offline_quotas(server, monkeypatch=monkeypatch)
     with serving(dashboard_http_fixture(server)) as port:
@@ -262,33 +260,6 @@ def test_legacy_reader_is_a_to_cc_subset_of_existing_edge_messages(reader):
         assert {m['id'] for m in history} == {1, 2, 5}
         assert {m['id'] for m in history} < visible_on_edges
         assert all(r['kind'] in {'to', 'cc'} for m in history for r in m['recipients'])
-
-
-@pytest.mark.parametrize('failure,status', [
-    ('FRESH_CLIENT_CONTEXT_CHANGED',403),
-    ('FRESH_CLIENT_CONFIG_MISMATCH',403),
-    ('FRESH_BINDING_CHANGED',403),
-    ('FRESH_DATABASE_UNSAFE',503),
-])
-def test_fresh_reader_distinguishes_authority_changes_from_unavailability(reader, monkeypatch, failure, status):
-    from agentstack_mail.storage_origin_contract import B1Error
-
-    class Backend:
-        async def node_history(self, params, *, surface):
-            raise B1Error(failure)
-
-    monkeypatch.setattr(server,'FRESH_MODE',True)
-    monkeypatch.setattr(server,'_fresh_backend',Backend)
-    with serving(dashboard_http_fixture(server)) as port:
-        for route in (PATH, '/api/mobile-mail-node-history'):
-            code, cache, raw = get(port, route+query())
-            assert (code, cache) == (status, 'no-store'), raw
-            assert 'messages' not in json.loads(raw)
-        config = mobile_relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443', upstream_port=port)
-        with serving(mobile_relay.make_server(config, test_port=0)) as relay_port:
-            code, cache, raw = get(relay_port, MOBILE_PATH+query(), OWNER_HEADERS)
-            assert (code, cache) == (status, 'no-store'), raw
-            assert 'messages' not in json.loads(raw)
 
 
 def test_large_history_stops_at_sql_work_budget_before_returning_bodies(reader):
@@ -360,7 +331,6 @@ def test_expired_global_binding_hides_mcp_registration(tmp_path, monkeypatch):
     monkeypatch.setitem(global_backend.OPERATOR_API, 'RuntimeOperator', ExpiredOperator)
     monkeypatch.setenv('AGENTSTACK_HOME', str(home))
     monkeypatch.setattr(server, 'GLOBAL_MODE', True)
-    monkeypatch.setattr(server, 'FRESH_MODE', False)
     monkeypatch.setattr(server, 'BIND_HOST', '127.0.0.1')
     install_offline_quotas(server, monkeypatch=monkeypatch)
     with serving(dashboard_http_fixture(server)) as port:
@@ -369,30 +339,3 @@ def test_expired_global_binding_hides_mcp_registration(tmp_path, monkeypatch):
         assert registered == unregistered
         assert registered[0] == 403
         assert json.loads(registered[2]) == {'ok': False, 'error': 'mail_reader_forbidden'}
-
-
-def test_rejected_fresh_actor_project_hides_mcp_registration(reader, monkeypatch):
-    from types import SimpleNamespace
-    from dashboard.fresh_readers import Reader
-
-    class FixtureBindings(set):
-        def __call__(self):
-            return self
-
-    owner = SimpleNamespace(state={'default_project_id':1}, actor=SimpleNamespace(project_id=2),
-                            records={1:SimpleNamespace(project_id=1)})
-    bindings = FixtureBindings({1})
-
-    class Backend:
-        async def node_history(self, params, *, surface):
-            return await Reader().node_history(owner, INSTANCE, params, bindings, surface=surface)
-
-    monkeypatch.setattr(server, 'FRESH_MODE', True)
-    monkeypatch.setattr(server, '_fresh_backend', Backend)
-    with serving(dashboard_http_fixture(server)) as port:
-        for route in (PATH, '/api/mobile-mail-node-history'):
-            registered = history_response(port, route+query(target=1))
-            unregistered = history_response(port, route+query(target=2))
-            assert registered == unregistered
-            assert registered[0] == 403
-            assert json.loads(registered[2]) == {'ok': False, 'error': 'mail_reader_forbidden'}

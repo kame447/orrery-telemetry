@@ -202,9 +202,8 @@ def test_stop_cancels_start_during_host_observation(lease):
     assert power.calls == []
 
 
-@pytest.mark.parametrize('scope', ['fresh', 'legacy', 'instance'])
+@pytest.mark.parametrize('scope', ['legacy', 'instance'])
 def test_liveness_uses_registered_observations_across_agent_rows(monkeypatch, scope):
-    monkeypatch.setattr(server, 'FRESH_MODE', scope == 'fresh')
     monkeypatch.setattr(server, '_INSTANCE_SCOPE', object() if scope == 'instance' else None)
     names = ('First', 'Second', 'Unregistered', 'warm-opus')
     sessions = {name: {'pane_pid': pid} for pid, name in enumerate(names, 1)}
@@ -215,14 +214,6 @@ def test_liveness_uses_registered_observations_across_agent_rows(monkeypatch, sc
     monkeypatch.setattr(server, 'agentmail_state', lambda: ({'First': {}, 'Second': {}, 'warm-opus': {}}, {}))
     monkeypatch.setattr(server, '_roster_scope', lambda: {})
 
-    async def roster():
-        return dict(mail_instance_id='fixture', agents=[
-            dict(name=name, running=pid in live_pids, retired=False, mail_instance_id='fixture',
-                 mail_agent_id=pid, observation={'state': 'observed' if pid != 3 else 'unknown'})
-            for pid, name in enumerate(names, 1)
-        ])
-
-    monkeypatch.setattr(server, '_fresh_backend', lambda: SimpleNamespace(roster=roster))
     monkeypatch.setattr(server, 'build_agents', lambda **_: [
         dict(name=name, surface='tmux', mail_agent_id=pid, observation={'state': 'observed'})
         for name, pid in (('First', 1), ('Second', 2), ('warm-opus', 4))
@@ -245,11 +236,9 @@ def http_dashboard():
         thread.join(3)
 
 
-@pytest.mark.parametrize('fresh', [True, False])
-def test_http_admission_and_fixed_payloads(monkeypatch, lease, fresh):
+def test_http_admission_and_fixed_payloads(monkeypatch, lease):
     mode, power, _ = lease
     monkeypatch.setattr(server, 'GLOBAL_MODE', False)
-    monkeypatch.setattr(server, 'FRESH_MODE', fresh)
     monkeypatch.setattr(server, '_travel_service', lambda: mode)
     monkeypatch.setenv('AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS', 'http://lan.example')
 

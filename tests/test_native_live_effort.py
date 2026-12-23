@@ -210,7 +210,7 @@ def test_next_native_request_uses_the_dashboard_effort(tmp_path, monkeypatch, pr
         if program == 'hermes':
             pane = tmux(['display-message', '-pt', NAME, '#{pane_id}'], check=True,
                         capture_output=True, text=True).stdout.strip()
-            error = server._MODE_API['runtime_tmux_api']()['submit_terminal_text'](
+            error = server._runtime_tmux_api()['submit_terminal_text'](
                 lambda *args, **kwargs: tmux(args, capture_output=True, text=True, timeout=3, **kwargs),
                 lambda: True, pane, line, activity=lambda text: server.harness_activity.parse_activity(text, program))
             assert error is None, (error, screen())
@@ -227,7 +227,6 @@ def test_next_native_request_uses_the_dashboard_effort(tmp_path, monkeypatch, pr
     monkeypatch.setenv('AGENTSTACK_MANAGED_SPAWN_CONFIG', manifest)
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(runtime))
     monkeypatch.setattr(server, 'DB_PATH', str(tmp_path / 'fixture.sqlite3'))
-    monkeypatch.setattr(server, 'FRESH_MODE', False)
     monkeypatch.setattr(server, 'GLOBAL_MODE', False)
     monkeypatch.setattr(server, '_tmux_run', tmux)
     monkeypatch.setattr(server, '_mail_agent_for', lambda _: {'program': program, 'model': MODEL})

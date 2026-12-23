@@ -1,27 +1,22 @@
-"""Fixed-authority send requests and the protected fresh Mail transport."""
+"""Shared preview, durable claim and local receipt handling for fixed Mail authorities."""
 from __future__ import annotations
 
-import asyncio
 from hashlib import sha256
 import hmac
 import json
 import math
-from pathlib import Path
 import re
 import time
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from .message_state import MessageState, read_private_json
-from .model import AGENT_NAME, MAIL_INSTANCE, ToolError, _schema
+from .model import MAIL_INSTANCE, ToolError, _schema
 
-INSTANCE = MAIL_INSTANCE
 KEY = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
 PREVIEW_SECONDS = 300
 MAX_INTENTS = 10000
 MAX_RECIPIENTS = 16
-LOCAL_NOTE = ('Mail acceptance is not proof of notification delivery or agent execution. '
-              'Chat confirmation is not server-verified human approval; the operator delegates send authority.')
-NOTE = ('Mail acceptance is not proof of agent execution. Unknown results are reconciled by reading Mail receipts and updating the local ledger, never by resending. '
+NOTE = ('Mail acceptance is not proof of notification delivery or agent execution. '
+        'Status only reads saved local evidence; unknown results stay unknown and are never resent automatically. '
         'Chat confirmation is not server-verified human approval; the operator delegates send authority.')
 
 
@@ -48,41 +43,7 @@ def bounded_text(value: object, size: int, *, multiline: bool = False) -> bool:
     return not any((ord(c) < 32 and (not multiline or c not in '\n\t')) or ord(c) == 127 for c in value)
 
 
-class BoundMail:
-    """No context, credential, module or endpoint is accepted from tools."""
-    def __init__(self, context: Path):
-        from agentstack_mail.fresh_client import FreshBoundClient
-        self.client = FreshBoundClient(context)
-        self.check()
-        self.instance = self.client.context['mail_instance_id']
-        self.sender_id = self.client.context['mail_agent_id']
-        self.binding_digest = self.client.context_digest
-
-    def check(self) -> None:
-        context, _ = self.client._load()
-        if context['server_mode'] != 'fresh':
-            raise ValueError('fresh mode required')
-
-    def publish_reader_identity(self) -> None:
-        from .messaging import write_reader_binding
-
-        self.check()
-        write_reader_binding(Path(self.client.context["root"]) / "external-mcp", "fresh", {
-            "mail_instance_id": self.instance, "mail_agent_id": self.sender_id, "project_id": None,
-        })
-
-    def call(self, tool: str, args: dict, request_id: str | None = None) -> dict:
-        return asyncio.run(self.client.call(tool, args, request_id=request_id))
-
-    def receipt(self, request_id: str, expected: dict) -> dict:
-        saved = self.client._saved_request(request_id)
-        if saved['tool'] != 'send_message' or canonical(saved['arguments']) != canonical(expected):
-            raise ValueError('saved request does not match this preview')
-        return asyncio.run(self.client.receipt(request_id))
-
-
-def message_tools(label: str, instance_pattern: str, *, reconcile_receipts: bool = False) -> list[dict]:
-    note = NOTE if reconcile_receipts else LOCAL_NOTE
+def message_tools(label: str, instance_pattern: str) -> list[dict]:
     preview_fields = {
         'idempotency_key': {'type': 'string', 'pattern': '^' + KEY.pattern + '$'},
         'mail_instance_id': {'type': 'string', 'pattern': '^' + instance_pattern + '$'},
@@ -93,43 +54,36 @@ def message_tools(label: str, instance_pattern: str, *, reconcile_receipts: bool
     }
     definitions = [
         {'name': 'orrery_message_preview', 'title': f'Preview a {label} Mail instruction',
-         'description': 'Persist the exact body and one allowed recipient without sending. ' + note,
+         'description': 'Persist the exact body and one allowed recipient without sending. ' + NOTE,
          'inputSchema': _schema(preview_fields, list(preview_fields)),
          'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
         {'name': 'orrery_message_commit', 'title': f'Send the previewed {label} Mail instruction',
-         'description': 'One durable send claim; requires the exact preview ID and digest. ' + note,
+         'description': 'One durable send claim; requires the exact preview ID and digest. ' + NOTE,
          'inputSchema': _schema({'idempotency_key': preview_fields['idempotency_key'],
                                  'preview_id': {'type': 'string'}, 'content_digest': {'type': 'string'}},
                                 ['idempotency_key', 'preview_id', 'content_digest']),
          'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False}},
         {'name': 'orrery_message_status', 'title': f'Read saved {label} Mail send evidence',
-         'description': 'Read only the saved local receipt; never contact Mail, send, replay or change the ledger. ' + note,
+         'description': 'Read only the saved local receipt; never contact Mail, send, replay or change the ledger. ' + NOTE,
          'inputSchema': _schema({'idempotency_key': preview_fields['idempotency_key']}, ['idempotency_key']),
          'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
     ]
-    if reconcile_receipts:
-        status = definitions[-1]
-        status['title'] = f'Reconcile {label} Mail send evidence'
-        status['description'] = ('Read authenticated Mail receipts for unknown sends and persist reconciliation '
-                                 'evidence in the local SQLite ledger; never send or replay. ' + note)
-        status['annotations']['readOnlyHint'] = False
     for definition in definitions:
         definition['securitySchemes'] = [{'type': 'noauth'}]
     return definitions
 
 
-TOOL_DEFINITIONS = message_tools('fresh', INSTANCE.pattern, reconcile_receipts=True)
+_BASE_TOOL_DEFINITIONS = message_tools('message', MAIL_INSTANCE.pattern)
 
 
 class MessageRequests:
     """Preview, claim and expose local send evidence for a fixed Mail authority."""
-    note = LOCAL_NOTE
-    unknown_recovery = 'operator_review_no_automatic_resend'
+    tool_definitions = _BASE_TOOL_DEFINITIONS
 
     def public_policy(self) -> dict:
         return {'mail_instance_id': self.instance, 'sender_agent_id': self.sender_id,
                 'recipients': json.loads(canonical(self.policy['recipients'])),
-                'approval_mode': 'operator_delegated', 'unknown_recovery': self.unknown_recovery}
+                'approval_mode': 'operator_delegated', 'unknown_recovery': 'operator_review_no_automatic_resend'}
 
     def _envelope(self, args: dict) -> dict:
         if (args['mail_instance_id'] != self.instance or not positive(args['target_agent_id'])
@@ -145,7 +99,7 @@ class MessageRequests:
         return {'recipients': [recipient], 'subject': args['subject'], 'body_md': args['body_md']}
 
     def invoke(self, name: str, args: object) -> dict:
-        definition = next((d for d in TOOL_DEFINITIONS if d['name'] == name), None)
+        definition = next((d for d in self.tool_definitions if d['name'] == name), None)
         if definition is None:
             raise ToolError('unknown_tool', 'unknown message tool')
         if not isinstance(args, dict) or set(args) != set(definition['inputSchema']['required']):
@@ -155,7 +109,7 @@ class MessageRequests:
             raise ToolError('invalid_arguments', 'invalid idempotency key')
         key_hash = digest(key)
         if name == 'orrery_message_status':
-            return self.reconcile(key_hash)
+            return self._public(self._record(key_hash))
         self.check()
         if name == 'orrery_message_preview':
             return self.preview(key_hash, self._envelope(args))
@@ -169,7 +123,8 @@ class MessageRequests:
             [self.instance, self.sender_id, key_hash])))
 
     def _bound(self, record: dict, key_hash: str) -> dict:
-        if not isinstance(record, dict):
+        if (not isinstance(record, dict) or set(record) != {'binding', 'preview_id', 'request_id',
+                'content_digest', 'envelope', 'created_at', 'expires_at', 'state', 'receipt'}):
             raise ToolError('message_state_invalid', 'saved message evidence is inconsistent; preserve state and do not retry')
         if record.get('binding') != self.binding:
             raise ToolError('message_binding_changed', 'request belongs to a different fixed authority')
@@ -190,7 +145,7 @@ class MessageRequests:
                                       'message': envelope})
             if (record['content_digest'] != expected_digest or record['request_id'] != self._request_id(key_hash)
                     or str(UUID(record['preview_id'])) != record['preview_id']
-                    or record['state'] not in ('previewed', 'sending', 'unknown', 'accepted', 'refused')
+                    or record['state'] not in ('previewed', 'sending', 'unknown', 'accepted')
                     or any(type(record[key]) not in (int, float) or not math.isfinite(record[key])
                            for key in ('created_at', 'expires_at'))
                     or record['expires_at'] != record['created_at'] + PREVIEW_SECONDS):
@@ -200,15 +155,6 @@ class MessageRequests:
                 if verified is None or verified != record['receipt']:
                     raise ValueError
             elif record['receipt'] is not None:
-                raise ValueError
-            if record['state'] == 'refused':
-                code = record['refusal_code']
-                if not isinstance(code, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}', code):
-                    raise ValueError
-            elif 'refusal_code' in record:
-                raise ValueError
-            if ('receipt_observation' in record and record['receipt_observation'] not in
-                    ('accepted', 'refused', 'not_observed', 'unavailable')):
                 raise ValueError
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError, ToolError):
             raise ToolError('message_state_invalid', 'saved message evidence is inconsistent; preserve state and do not retry') from None
@@ -274,14 +220,11 @@ class MessageRequests:
         record['state'] = 'accepted' if projected is not None else 'unknown'
         with self.state.transaction() as db:
             current = self._bound(self.state.get(db, key_hash), key_hash)
-            if current['state'] in ('accepted', 'refused'):
-                record = current  # Never overwrite stronger concurrent receipt evidence with unknown.
+            if current['state'] == 'accepted':
+                record = current  # Preserve any already persisted acceptance.
             else:
                 self.state.put(db, key_hash, record)
         return self._public(record)
-
-    def reconcile(self, key_hash: str) -> dict:
-        return self._public(self._record(key_hash))
 
     def _public(self, record: dict, *, preview: bool = False) -> dict:
         state = 'unknown' if record['state'] == 'sending' else record['state']
@@ -290,136 +233,9 @@ class MessageRequests:
                   'sender_agent_id': self.sender_id, 'expires_at': record['expires_at'],
                   'recipients': json.loads(canonical(record['envelope']['recipients'])),
                   'receipt': record['receipt'], 'execution_status': 'unobserved',
-                  'automatic_resend': False, 'note': self.note}
-        if 'receipt_observation' in record:
-            result['receipt_observation'] = record['receipt_observation']
-        if record.get('refusal_code'):
-            result['refusal_code'] = record['refusal_code']
+                  'automatic_resend': False, 'note': NOTE}
         if state == 'previewed' and not record['created_at'] <= time.time() < record['expires_at']:
             result['status'] = 'expired'
         if preview:
             result['message'] = json.loads(canonical(record['envelope']))
         return result
-
-
-class FreshMessages(MessageRequests):
-    note = NOTE
-    unknown_recovery = 'authenticated_receipt_read'
-
-    def __init__(self, policy_path: Path, state_dir: Path):
-        self.path = policy_path
-        self.policy = read_private_json(policy_path)
-        self._validate_policy(self.policy)
-        self.policy_digest = digest(self.policy)
-        self.mail = BoundMail(Path(self.policy['context_path']))
-        if (self.mail.instance != self.policy['mail_instance_id']
-                or self.mail.sender_id != self.policy['sender_agent_id']):
-            raise ValueError('fresh sender and instance do not match the fixed policy')
-        self.instance, self.sender_id = self.mail.instance, self.mail.sender_id
-        self.binding = digest({'policy': self.policy_digest, 'context': self.mail.binding_digest})
-        self.state = MessageState(state_dir)
-
-    @staticmethod
-    def _validate_policy(policy: dict) -> None:
-        required = {'kind', 'context_path', 'mail_instance_id', 'sender_agent_id', 'recipients'}
-        if (set(policy) != required or policy['kind'] != 'orrery-mcp-fresh-message-policy-v1'
-                or not isinstance(policy['mail_instance_id'], str)
-                or not INSTANCE.fullmatch(policy['mail_instance_id']) or not positive(policy['sender_agent_id'])
-                or not isinstance(policy['context_path'], str)
-                or not Path(policy['context_path']).is_absolute()
-                or Path(policy['context_path']).resolve() != Path(policy['context_path'])):
-            raise ValueError('invalid fixed fresh message policy')
-        recipients = policy['recipients']
-        if not isinstance(recipients, list) or not 1 <= len(recipients) <= MAX_RECIPIENTS:
-            raise ValueError('an explicit allowlist of 1 to 16 recipients is required')
-        seen = set()
-        for recipient in recipients:
-            if (not isinstance(recipient, dict)
-                    or set(recipient) != {'target_agent_id', 'expected_target_name', 'kind'}
-                    or not positive(recipient['target_agent_id'])
-                    or not isinstance(recipient['expected_target_name'], str)
-                    or not AGENT_NAME.fullmatch(recipient['expected_target_name'])
-                    or recipient['kind'] != 'to' or recipient['target_agent_id'] in seen):
-                raise ValueError('invalid or duplicate allowlisted recipient')
-            seen.add(recipient['target_agent_id'])
-
-    def check(self) -> None:
-        try:
-            if digest(read_private_json(self.path)) != self.policy_digest:
-                raise ValueError('changed policy')
-            self.mail.check()
-        except Exception:
-            raise ToolError('message_configuration_changed', 'fixed message authority is unavailable; no send attempted') from None
-
-    def verify_target(self, recipient):
-        target = self.mail.call('whois', {k: v for k, v in recipient.items() if k != 'kind'})
-        if (not isinstance(target, dict) or target.get('mail_instance_id') != self.mail.instance
-                or type(target.get('target_agent_id')) is not int
-                or target['target_agent_id'] != recipient['target_agent_id']
-                or target.get('name') != recipient['expected_target_name'] or target.get('state') != 'active'):
-            raise ValueError('unverified target')
-
-    def send(self, record):
-        receipt = self.mail.call('send_message', record['envelope'], record['request_id'])
-        return self._receipt(receipt, record)
-
-    def reconcile(self, key_hash: str) -> dict:
-        record = self._record(key_hash)
-        if record['state'] not in ('sending', 'unknown'):
-            return self._public(record)
-        observation = 'unavailable'
-        resolved = None
-        try:
-            self.check()
-            result = self.mail.receipt(record['request_id'], record['envelope'])
-            if (not isinstance(result, dict) or result.get('contract') != 'orrery-fresh-message-receipt-v1'
-                    or result.get('mail_instance_id') != self.mail.instance
-                    or type(result.get('sender_id')) is not int or result['sender_id'] != self.mail.sender_id
-                    or result.get('request_id') != record['request_id']):
-                raise ValueError('unverified receipt lookup')
-            observation = result.get('status')
-            if observation == 'accepted':
-                receipt = self._receipt(result.get('receipt'), record)
-                if receipt is None:
-                    raise ValueError('unverified stored message')
-                resolved = dict(state='accepted', receipt=receipt)
-            elif observation == 'refused':
-                code = result.get('refusal_code')
-                if not isinstance(code, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}', code):
-                    raise ValueError('unverified refusal')
-                resolved = dict(state='refused', receipt=None, refusal_code=code)
-            elif observation != 'not_observed':
-                raise ValueError('unrecognized receipt status')
-        except Exception:
-            observation = 'unavailable'
-        with self.state.transaction() as db:
-            current = self._bound(self.state.get(db, key_hash), key_hash)
-            if current['state'] not in ('accepted', 'refused'):
-                if resolved is not None:
-                    current.update(resolved)
-                current['receipt_observation'] = observation
-                self.state.put(db, key_hash, current)
-            record = current
-        return self._public(record)
-
-    def _receipt_projection(self, value: object) -> dict | None:
-        if (not isinstance(value, dict) or value.get('mail_instance_id') != self.mail.instance
-                or not positive(value.get('sender_id')) or value['sender_id'] != self.mail.sender_id
-                or not positive(value.get('message_id')) or value.get('delivery_status') != 'notification_pending'
-                or not bounded_text(value.get('thread_id'), 512) or not bounded_text(value.get('created_ts'), 128)):
-            return None
-        return {key: value[key] for key in ('mail_instance_id', 'message_id', 'sender_id', 'thread_id',
-                                           'created_ts', 'delivery_status')}
-
-    def _receipt(self, value: object, record: dict) -> dict | None:
-        projected = self._receipt_projection(value)
-        if projected is None or value.get('decision_only') is not False:
-            return None
-        targets = record['envelope']['recipients']
-        rows = value.get('recipients')
-        if (not isinstance(rows, list) or len(rows) != len(targets)
-                or any(not isinstance(row, dict) or not positive(row.get('agent_id'))
-                       or row['agent_id'] != target['target_agent_id'] or row.get('kind') != target['kind']
-                       for row, target in zip(rows, targets))):
-            return None
-        return projected

@@ -715,15 +715,9 @@ def test_platform_unavailable_takes_precedence_for_gemini(monkeypatch):
     }
 
 
-@pytest.mark.parametrize(("fresh_mode", "standalone", "worktree_required"), [
-    (False, False, True),
-    (True, True, False),
-])
-def test_catalog_capabilities_follow_the_runtime_mode_where_the_platform_differs(
-        monkeypatch, fresh_mode, standalone, worktree_required):
-    # On macOS and Linux both modes read the same, so the difference only shows
-    # where the platform lacks standalone support: a launch that is not fresh
-    # keeps the platform's limits, the projectless fresh runtime lifts them.
+def test_catalog_capabilities_keep_the_platform_limits(monkeypatch):
+    # On macOS and Linux the catalog reads standalone; the limit only shows
+    # where the platform lacks standalone support.
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(gemini_runtime, "_gemini_cli", lambda: "")
     monkeypatch.setenv("AGENTSTACK_GEMINI_MODELS", "gemini-test-a")
@@ -731,13 +725,11 @@ def test_catalog_capabilities_follow_the_runtime_mode_where_the_platform_differs
         spawn_names_payload=lambda: {"providers": []},
         _SPAWN_MODELS=(), _codex_models=lambda: (), INDEX_HTML=canonical_server.INDEX_HTML,
     )
-    if fresh_mode:
-        base.FRESH_MODE = True
     gemini_runtime._install_catalog(base, gemini_runtime._Integration(base))
 
     capabilities = base.spawn_names_payload()["providers"][0]["capabilities"]
 
-    assert (capabilities["standalone"], capabilities["worktree_required"]) == (standalone, worktree_required)
+    assert (capabilities["standalone"], capabilities["worktree_required"]) == (False, True)
 
 
 # --------------------------------------------------------------------------- #
