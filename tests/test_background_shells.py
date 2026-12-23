@@ -30,6 +30,10 @@ def test_count_comes_from_the_current_footer(footer, count):
     screen("  ⏵⏵ auto mode on · 1 sh…"),                          # clipped
     screen("  ⏵⏵ auto mode on · 1 shell, 1 monitor · ↓ to manage"),  # unknown form
     screen("  gpt-5-codex high · 80% context left"),
+    screen("  ⏵⏵ auto mode on · 1 sh"),                           # clipped, no mark
+    # A quoted screen with no input box of its own below it.
+    "⏺ Example:\n```text\n" + screen("  ⏵⏵ auto mode on · 2 shells · ↓ to manage")
+    + "```\nThat was the previous run.\n",
 ])
 def test_unreadable_footer_is_unknown_not_zero(text):
     assert server._parse_runtime(text)["background_shells"] is None
@@ -64,12 +68,12 @@ def test_work_and_ask_keep_their_classes_with_shells():
     assert idle_watch.classify(asking, "P", "Lead")[0] == "blocked"
 
 
-def watch(policy="legacy", status="sent"):
+def watch(policy="legacy", status="sent", human=None, **settings):
     log = {"mail": [], "human": [], "ask": []}
-    cfg = {**idle_watch.DEFAULTS, "parent": "Lead", "wait_policy": policy}
+    cfg = {**idle_watch.DEFAULTS, "parent": "Lead", "wait_policy": policy, **settings}
     machine = idle_watch.IdleWatch(
         {"P": cfg}, lambda *a: log["mail"].append(a) or status,
-        lambda *a: log["ask"].append(a), notify_background=lambda *a: log["human"].append(a))
+        lambda *a: log["ask"].append(a), notify_background=human or (lambda *a: log["human"].append(a)))
 
     def run(start, end, shells=1, state="wait"):
         for now in range(start, end + 1, 10):
@@ -102,6 +106,21 @@ def test_work_restarts_the_hour_but_a_changing_count_or_a_bad_sample_does_not():
     run(1010, 2000, shells=3)
     run(2010, 2010, shells=None, state=None)   # one unreadable screen
     assert run(2020, 3600, shells=2) == (1, 1)
+
+
+def test_a_longer_idle_window_is_used_instead_of_the_hour():
+    run, log = watch(seconds=7200)
+    assert run(0, 7190) == (0, 0)
+    assert run(7200, 20000) == (1, 1)
+    assert log["mail"][0][1]["_background_minutes"] == log["human"][0][2] == 120
+
+
+def test_a_failed_screen_notification_does_not_lose_the_parent_mail():
+    def human(*_):
+        raise OSError("no screen")
+
+    run, _ = watch(human=human)
+    assert run(0, 3600) == (1, 0)
 
 
 def test_declared_ci_tells_only_the_local_user():
@@ -139,7 +158,7 @@ def test_delivery_rechecks_the_class_it_was_asked_for(monkeypatch, minutes):
         return
     assert status == "sent"
     body = sent[0]["body_md"]
-    assert "no agent has been working for 60 minutes" in body and "Kid (1)" in body
+    assert "no work has been observed for 60 minutes" in body and "Kid (1)" in body
     assert "No agent of this project is working" not in body
 
 

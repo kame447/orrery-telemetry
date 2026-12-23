@@ -73,7 +73,7 @@ agentstack-idle-wait done
 
 ## Limitations
 
-- While a member's Claude Code footer shows a background shell, the project is not `idle`, so there is no ordinary notice or resend. Sixty minutes after this state is first seen with no work since, the parent gets one Mail and the local user one notification (the local user only under `declared_ci`), naming each member and its shell count. Observed work restarts the hour; a changing shell count or an unreadable sample in between does not. The hour is not configurable. Background work of Codex and other harnesses is not counted.
+- While a member's Claude Code footer shows a background shell, the project is not `idle`, so there is no ordinary notice or resend. Sixty minutes (or `seconds`, when that is longer) after this state is first seen with no work since, the parent gets one Mail and the local user one notification (the local user only under `declared_ci`), naming each member and its shell count. Observed work restarts the hour; a changing shell count or an unreadable sample in between does not. It cannot be shorter than an hour. Background work of Codex and other harnesses is not counted.
 - If the parent has stopped, nothing happens; a person resumes the parent.
 - It never fires when the parent is not registered in this project, or when the parent's name is also registered in another project.
 - The decision depends on `act_state` read from the tmux screen; a project with an agent whose screen cannot be classified never fires.

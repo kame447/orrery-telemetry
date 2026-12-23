@@ -219,19 +219,24 @@ class IdleWatch:
         if st["background_since"] is None:
             st["background_since"] = now
         waited = now - st["background_since"]
+        # An hour, or the project's own idle window when that is longer.
         if (st["background_told"] or st["n"] < cfg["samples"]
-                or now - st["since"] < cfg["seconds"] or waited < BACKGROUND_SECONDS):
+                or waited < max(BACKGROUND_SECONDS, cfg["seconds"])):
             return
         st["background_told"] = True   # once, whatever the delivery result
+        minutes = int(waited // 60)
         counts = {row.get("name"): row.get("background_shells") for row in rows}
         evidence = self._evidence(project, now, states)
         for name, entry in evidence.items():
             entry["shells"] = counts.get(name) or 0
         if self.notify_background:
-            self.notify_background(project, evidence)
+            try:
+                self.notify_background(project, evidence, minutes)
+            except Exception:   # the parent Mail below does not depend on it
+                self.log.warning("idle-watch: %s screen notification failed", project, exc_info=True)
         # declared_ci allows parent Mail only for a finished declaration.
         if cfg.get("wait_policy") != "declared_ci":
-            status = self.wake(project, {**cfg, "_background_minutes": int(waited // 60)},
+            status = self.wake(project, {**cfg, "_background_minutes": minutes},
                                evidence, 1)
             if status != "sent":
                 self.log.warning("idle-watch: %s background notice -> %s", project, status)

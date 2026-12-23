@@ -11935,10 +11935,10 @@ def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
                  "Check the existing assignment and the CI outcomes before continuing.\n"
                  + "\n".join(f"- {label}: {outcome}" for label, outcome in ci_decision.results))
     if minutes:
-        subject = f"[idle-watch] {project}: only background shells for {minutes} minutes (automated notice)"
+        subject = f"[idle-watch] {project}: background shells, no observed work for {minutes} minutes (automated notice)"
         body = body.replace(
             "No agent of this project is working; none is waiting for approval.\n",
-            "Background shells are still running and no agent has been working for "
+            "Background shells are still running and no work has been observed for "
             f"{minutes} minutes: {_idle_watch_shells(evidence)}.\n")
     result = _mcp_call("send_message", dict(project_key=project, sender_name=sender,
         sender_token=token, to=[parent], importance="high",
@@ -11958,9 +11958,9 @@ def _idle_watch_notify(project, evidence):
                        capture_output=True, timeout=5, check=False)
 
 
-def _idle_watch_notify_background(project, evidence):
-    text = (f"{project}: background shells still running and no agent working for "
-            f"{idle_watch.BACKGROUND_SECONDS // 60} minutes: {_idle_watch_shells(evidence)}")
+def _idle_watch_notify_background(project, evidence, minutes):
+    text = (f"{project}: background shells still running and no work observed for "
+            f"{minutes} minutes: {_idle_watch_shells(evidence)}")
     logging.warning("idle-watch: %s\n%s", text, _idle_watch_evidence(evidence))
     if sys.platform == "darwin":
         subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
@@ -12600,20 +12600,19 @@ def _claude_background_shells(text: str) -> int | None:
     rules = [i for i, row in enumerate(rows) if _CLAUDE_BOX_RULE.fullmatch(row.strip())]
     if len(rules) < 2 or not rows[rules[-2] + 1].startswith("❯"):
         return None
-    footer = [row.rstrip() for row in rows[rules[-1] + 1:] if row.strip()]
-    if any(row.startswith(("⏺", "❯", "✻")) for row in footer):
+    footer = [row.strip() for row in rows[rules[-1] + 1:] if row.strip()]
+    # The control row ends the screen. Anything after it means this box is a
+    # quoted screen or an earlier one, so there is no current footer to read.
+    row = footer[-1] if footer else ""
+    if not (row.startswith(("⏵⏵", "⏸")) or "↓ to manage" in row or "? for shortcuts" in row):
         return None
-    count = None
-    for row in (row.strip() for row in footer):
-        if not (row.startswith(("⏵⏵", "⏸")) or "↓ to manage" in row or "? for shortcuts" in row):
-            continue
-        for segment in row.split(" · "):
-            if found := re.fullmatch(r"(?:(?:⏵⏵|⏸).* )?(\d+) shells?", segment.strip()):
-                return int(found.group(1))
-        if "shell" in row or row.endswith("…"):
-            return None
-        count = 0
-    return count
+    segments = [segment.strip() for segment in row.split(" · ")]
+    for segment in segments:
+        if found := re.fullmatch(r"(?:(?:⏵⏵|⏸).* )?(\d+) shells?", segment):
+            return int(found.group(1))
+    # A counted entry of another or clipped kind could be a shell.
+    clipped = "shell" in row or row.endswith("…")
+    return None if clipped or any(re.match(r"\d+\b", s) for s in segments) else 0
 
 
 def _parse_runtime(text: str, *, current_activity=None) -> dict:
