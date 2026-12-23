@@ -929,6 +929,22 @@ def test_running_policy_conflicts_with_spawn_only_registration(env):
     assert not env["sender"].sent
 
 
+def test_an_unreachable_dashboard_hides_the_list_and_preview_says_why(env, dashboard):
+    from orrery_chatgpt_mcp.dashboard import DashboardError
+
+    t = running_tools(env)
+
+    def unreachable():
+        raise DashboardError("fixture")
+
+    t._dashboard.agents = unreachable
+    assert t.recipient_snapshot() is None
+    with pytest.raises(ToolError) as exc:
+        preview(t)
+    assert exc.value.data == {"reason": "dashboard-unavailable"}
+    assert env["sender"].sent == []
+
+
 def test_unavailable_policy_is_unreadable_not_empty_or_configured(env, dashboard):
     """running_agents + auto_register_spawned: the policy is 'unavailable'.
 
