@@ -1,6 +1,13 @@
 """The queue key covers immutable inputs to the fork's test plan."""
 
+import json
+import os
+import shutil
+import subprocess
+import textwrap
 from pathlib import Path
+
+import pytest
 
 
 def test_queue_does_not_read_the_legacy_repository_switch():
@@ -102,6 +109,64 @@ def test_closed_pull_requests_have_their_unfinished_runs_cancelled_with_a_narrow
     # The tests workflow does not start on `closed` (it would run the full matrix on every close).
     tests = (root / ".github/workflows/tests.yml").read_text()
     assert "closed" not in tests.split("\nconcurrency:", 1)[0]
+
+
+def _run(run_id, **changes):
+    """One entry of GitHub's workflow-run list, for pull request 42 after it closed."""
+    return {"id": run_id, "event": "pull_request", "status": "queued", "head_sha": "same",
+            "head_branch": "fix/a", "head_repository": {"full_name": "example/fork"},
+            "pull_requests": [], "created_at": "2026-12-23T05:15:30Z", **changes}
+
+
+def _cancelled_on_close(tmp_path, *runs):
+    """The runs the workflow's own script cancels when pull request 42 closes."""
+    if shutil.which("jq") is None or shutil.which("bash") is None:
+        pytest.skip("bash and jq are required")
+    text = (Path(__file__).resolve().parents[1] / ".github/workflows/cancel-closed-pr-runs.yml").read_text()
+    script = textwrap.dedent(text.split("run: |\n", 1)[1])
+    (tmp_path / "runs.json").write_text(json.dumps({"workflow_runs": runs}))
+    # `gh` answers like the API: the list is already limited to the event and commit asked for.
+    gh = r'''
+gh() {
+  case "$*" in
+    "api --paginate repos/example/fork/actions/runs?event=pull_request&head_sha=same&per_page=100"*)
+      jq '.workflow_runs |= map(select(.event == "pull_request" and .head_sha == "same"))' runs.json ;;
+    "api -X POST repos/example/fork/actions/runs/"*"/cancel") printf '%s\n' "$4" >> cancelled ;;
+    *) printf 'unexpected gh call: %s\n' "$*" >&2; return 99 ;;
+  esac
+}
+'''
+    result = subprocess.run(["bash", "-c", gh + script], cwd=tmp_path, capture_output=True, text=True, env={
+        "PATH": os.environ["PATH"], "REPO": "example/fork", "PR_NUMBER": "42", "HEAD_SHA": "same",
+        "HEAD_BRANCH": "fix/a", "HEAD_REPO": "example/fork", "CLOSED_AT": "2026-12-23T05:17:35Z", "THIS_RUN": "7"})
+    assert result.returncode == 0, result.stderr
+    log = tmp_path / "cancelled"
+    return [int(line.split("/")[-2]) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_a_closed_pull_request_has_its_unfinished_runs_cancelled(tmp_path):
+    # GitHub lists no pull request on these runs once it has closed (#486).
+    assert _cancelled_on_close(
+        tmp_path, _run(1), _run(2, status="in_progress"), _run(3, pull_requests=[{"number": 42}]),
+    ) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("other", [
+    {"head_branch": "fix/b"},                                   # another branch at the same commit
+    {"head_branch": "fix/b", "pull_requests": [{"number": 43}]},
+    {"pull_requests": [{"number": 43}]},                        # another open pull request from this branch
+    {"head_repository": {"full_name": "someone/fork"}},         # a pull request from another repository
+    {"head_repository": None},                                  # whose repository is gone
+    {"event": "push", "head_branch": "master"},
+    {"event": "push"},
+    {"event": "workflow_dispatch"},
+    {"head_sha": "other"},
+    {"created_at": "2026-12-23T05:17:40Z", "pull_requests": [{"number": 42}]},  # reopened
+    {"status": "completed"},
+    {"id": 7, "status": "in_progress"},                         # the cancelling run itself
+], ids=str)
+def test_closing_a_pull_request_leaves_every_other_run_alone(tmp_path, other):
+    assert _cancelled_on_close(tmp_path, _run(1), {**_run(2), **other}) == [1]
 
 
 def test_draft_prs_defer_expensive_jobs_and_do_not_satisfy_required_gate():
