@@ -58,8 +58,7 @@ The core train copies the live data/archive/tool-body seam into the renamed
 package and publishes exactly the versioned tools named by the contract
 through a fail-closed
 FastMCP subclass. MCP resources and non-compatibility upstream tools are not
-published. Their bodies remain internal only until the differential train can
-prove that pruning them does not break macro or storage dependencies.
+published. Their bodies have also been removed from the source.
 
 Because no roster resource is published, tool descriptions direct callers to
 the identity assigned by the ORRERY Telemetry runtime or returned by
@@ -135,6 +134,12 @@ Direct loopback connections (such as top-level Claude Code connected directly to
 | `summarize_thread` | `summarize_thread` | Parentless 28 only | Prompted | `project_key` |
 | `unretire_agent` | `unretire_agent` | Parentless 28 only | Prompted | `project_key`, `agent_name`, `registration_token` (self only) |
 
+### Repeated recipients
+
+When the same recipient appears in more than one of `to`, `cc` and `bcc` on `send_message` or `reply_message`, Mail keeps the first of `to`, `cc`, `bcc` in that order and delivers one copy. Names that differ only in case are the same recipient, while `Name` and `Name@label` are different recipients. A recipient on another computer cannot be in `bcc` alone; that returns `INVALID_ARGUMENT`.
+
+A database constraint failure returns `DATABASE_INTEGRITY_ERROR` (`recoverable: false`). Retrying with the same arguments does not fix it.
+
 ### Mail scope (`instance scope` and legacy `project scope`)
 
 **instance scope** (new) is the standard mode for ORRERY Mail. New installations start in **instance scope**: when the installer initializes an empty Mail database it writes one canonical project and `namespace_metadata.scope_mode=instance`, so no cutover is needed.
@@ -201,6 +206,8 @@ closed, no probe result is added.
   that asked for an acknowledgement and have none yet; use `unread_only` for the others.
 - `read_ts` and `ack_ts` on each message are your own timestamps (`null` when unset). Fetching
   marks nothing read or acknowledged.
+- `fetch_inbox` clears only the notifications of the messages it returns.
+  Checks made while `agentstack-await-reply` waits clear none.
 - By default no message is removed from the database. Pass
   `AGENTSTACK_MAIL_RETENTION_READ_DAYS` (days) to the Mail process to remove,
   a little at a time every hour, messages older than that which everyone has
@@ -351,7 +358,7 @@ If neither launchd nor systemd is available, the installer says so explicitly
 rather than skipping quietly, because a missing autostart is invisible until the
 machine actually reboots. That is not hypothetical: on 2026-08-16 a reboot on the
 maintainer's Mac came back with the dashboard running, no mail server, and a
-stale legacy service holding port 8765 — every agent registered afterwards wrote
+stale legacy service holding port 8765 (new installs default to `18765`, while older installs may still use an explicit `8765` endpoint) — every agent registered afterwards wrote
 to the wrong database, and nothing reported an error.
 
 `agentstack-uninstall` removes the trigger — both the launchd/systemd job and the
@@ -455,11 +462,13 @@ Set
 behavior; this kill switch remains available if a deployment observes queue or
 commit failures.
 
-On macOS, archive staging and commits use native Git to avoid reading and
+Archive staging and commits use native Git on macOS and on Linux
+(including WSL) running Git 2.30 or later. This avoids reading and
 rewriting a large index in Python. Author, committer, message, Agent trailers,
 commit order, and existing commit-hook invocation and failure behavior are
-preserved. The asynchronous queue, batching policy, locks, retries, and
-non-macOS branches stay the same. This does not change the index format or
+preserved. Linux with older Git versions retains the GitPython path.
+The asynchronous queue, batching policy, locks, retries, and Windows
+behavior stay the same. This does not change the index format or
 the user’s global Git configuration.
 Staging records original audit bytes and file modes without ignore rules or text/clean filters.
 

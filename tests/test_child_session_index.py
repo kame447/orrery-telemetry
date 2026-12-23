@@ -28,6 +28,7 @@ class _Mail(http.server.BaseHTTPRequestHandler):
     """Simulate a profile read and the effect of re-registering its name."""
 
     calls: list[str] = []
+    echo_token = True
     profile: dict
 
     def do_POST(self) -> None:  # noqa: N802
@@ -51,6 +52,8 @@ class _Mail(http.server.BaseHTTPRequestHandler):
                 "id": AGENT_ID, "name": args.get("name"),
                 "registration_token": args.get("registration_token", ""),
             }}
+            if not _Mail.echo_token:
+                del result["structuredContent"]["registration_token"]
         else:
             result = None
         body = json.dumps(
@@ -241,6 +244,61 @@ def test_claude_nested_in_agy_preserves_the_live_parent(mail: str, tmp_path: Pat
     assert [(node["name"], node["state"]) for node in graph["nodes"]] == [(CHILD, "run")]
 
 
+@pytest.mark.parametrize("source, echo_token", [("startup", False), ("startup", True), ("resume", True)])
+def test_reserved_child_refreshes_owner_and_index(mail, tmp_path, monkeypatch, source, echo_token):
+    monkeypatch.setattr(_Mail, "echo_token", echo_token)
+    _, runtime, transcript = _run_child_session_start(
+        tmp_path, mail, source=source,
+        extra_env={"PARENT_AGENT": "Parent", "CLAUDE_CHILD_MCP_CONFIG": "fixture"})
+    assert _Mail.calls.count("whois") == _Mail.calls.count("register_agent") == 1
+    assert ("health_check" in _Mail.calls) == ("ensure_project" in _Mail.calls) == (source == "resume")
+    assert _Mail.register_args[0]["registration_token"] == "tok-child"
+    record = json.loads((runtime / "session_index" / f"{AGENT_ID}.json").read_text())
+    assert record["transcript_path"] == str(transcript)
+
+
+def test_child_stalled_profile_probe_returns_to_health_check(mail, tmp_path, monkeypatch):
+    original = _Mail.do_POST
+    disconnected = []
+
+    def stall_first_request(self):
+        if _Mail.calls:
+            return original(self)
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _Mail.calls.append(request["params"]["name"])
+        # Bound even a regression to a few seconds. Only the client can
+        # close first here: the server never sends a response.
+        self.connection.settimeout(3)
+        try:
+            disconnected.append(self.connection.recv(1) == b"")
+        except TimeoutError:
+            disconnected.append(False)
+
+    monkeypatch.setattr(_Mail, "do_POST", stall_first_request)
+    _run_child_session_start(
+        tmp_path, mail, extra_env={"PARENT_AGENT": "Parent", "CLAUDE_CHILD_MCP_CONFIG": "fixture"})
+    assert disconnected == [True]
+    assert _Mail.calls[:3] == ["whois", "health_check", "whois"]
+    assert _Mail.calls.count("register_agent") == 1
+
+
+def test_child_wrong_provider_never_touches_lease_or_registration(mail, tmp_path):
+    _Mail.profile = {"program": "codex"}
+    _, runtime, _ = _run_child_session_start(
+        tmp_path, mail, extra_env={"PARENT_AGENT": "Parent", "CLAUDE_CHILD_MCP_CONFIG": "fixture"})
+    assert _Mail.calls == ["whois"]
+    assert not (runtime / "live-sessions").exists()
+
+
+def test_child_unconfirmed_profile_keeps_liveness_diagnostic(mail, tmp_path):
+    _Mail.profile = {}
+    result, runtime, _ = _run_child_session_start(
+        tmp_path, mail, extra_env={"PARENT_AGENT": "Parent", "CLAUDE_CHILD_MCP_CONFIG": "fixture"})
+    assert "health_check" in _Mail.calls and "register_agent" not in _Mail.calls
+    assert "provider を確認できなかった" in result.stdout
+    assert not (runtime / "live-sessions").exists()
+
+
 def test_unconfirmed_provider_skips_registration(mail: str, tmp_path: Path) -> None:
     _Mail.profile = {}
     result, runtime, _ = _run_child_session_start(tmp_path, mail)
@@ -293,3 +351,244 @@ def test_no_transcript_path_means_no_false_index(mail: str, tmp_path: Path) -> N
     _, runtime, _ = _run_child_session_start(tmp_path, mail, with_transcript=False)
     record = json.loads((runtime / "session_index" / f"{AGENT_ID}.json").read_text(encoding="utf-8"))
     assert record["transcript_path"] == ""
+
+
+def _run_hijack_case(
+    tmp_path: Path, mcp_url: str, *, agent_name: str = "AlphaCurie", source: str = "startup",
+    tmux_pane: str = "%42", tmux_pane_pid: str = "5000099",
+    ancestry: dict[int, tuple[int, str, str]], lease_pids: tuple[int, ...] = (),
+):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(exist_ok=True)
+    (runtime / f"agent_token_{agent_name}").write_text("tok-alpha\n", encoding="utf-8")
+    index = runtime / "session_index" / f"{AGENT_ID}.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    original_index = b'{"session_id":"real-agent-session","agent_name":"AlphaCurie"}\n'
+    index.write_bytes(original_index)
+    for lpid in lease_pids:
+        holder = runtime / "live-sessions" / agent_name
+        holder.mkdir(parents=True, exist_ok=True)
+        (holder / str(lpid)).write_bytes(b"")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    tmux = fake_bin / "tmux"
+    tmux.write_text(
+        "#!/bin/bash\n"
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == "#{pane_pid}" ]]; then\n'
+        f'    [[ -n "{tmux_pane_pid}" ]] && echo "{tmux_pane_pid}"\n'
+        "    exit 0\n"
+        "  fi\n"
+        "done\n"
+        f"echo {agent_name}\n",
+        encoding="utf-8",
+    )
+    tmux.chmod(0o755)
+    ps = fake_bin / "ps"
+    ps.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "if sys.argv[1:3] != ['-ww', '-p']:\n"
+        "    os.execv('/bin/ps', ['/bin/ps', *sys.argv[1:]])\n"
+        f"ancestry = {ancestry!r}\n"
+        "pid = int(sys.argv[3])\n"
+        "if pid not in ancestry:\n"
+        "    raise SystemExit(1)\n"
+        "parent, comm, args = ancestry[pid]\n"
+        "print(args if sys.argv[5] == 'args=' else f'{parent} {comm}')\n",
+        encoding="utf-8",
+    )
+    ps.chmod(0o755)
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    transcript = tmp_path / "external.jsonl"
+    transcript.write_text("{}\n", encoding="utf-8")
+    payload = {
+        "session_id": "sess-external-1", "hook_event_name": "SessionStart",
+        "cwd": str(project), "source": source, "transcript_path": str(transcript),
+    }
+    env = {
+        "PATH": f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(tmp_path / "home"),
+        "AGENT_NAME": agent_name,
+        "PROJECT_KEY": str(project),
+        "AGENTSTACK_PROJECT_KEY": str(project),
+        "AGENTSTACK_MCP_URL": mcp_url,
+        "AGENTSTACK_MAIL_HTTP_BEARER_MODE": "disabled",
+        "AGENTSTACK_RUNTIME_DIR": str(runtime),
+        "AGENTSTACK_HOOKS_DIR": str(REPO_ROOT / "hooks"),
+        "AGENTSTACK_REGISTER_LIB": str(REPO_ROOT / "bin" / "lib" / "agentstack-register.sh"),
+        "CLAUDECODE": "1",
+    }
+    if tmux_pane:
+        env["TMUX_PANE"] = tmux_pane
+    (tmp_path / "home").mkdir(exist_ok=True)
+    # Patch the root PID key in fake ps to match the real parent PID of bash.
+    ps_wrapper = fake_bin / "ps"
+    ps_body = ps_wrapper.read_text(encoding="utf-8").replace(
+        "pid = int(sys.argv[3])\n",
+        "pid = int(sys.argv[3])\nroot = int(os.environ['FAKE_ROOT_PID'])\n"
+        "if pid == root: pid = 5000001\n",
+    )
+    ps_wrapper.write_text(ps_body, encoding="utf-8")
+    import os as _os
+    env["FAKE_ROOT_PID"] = str(_os.getpid())
+    result = subprocess.run(
+        ["/bin/bash", str(HOOK)], input=json.dumps(payload),
+        capture_output=True, text=True, timeout=60, env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    return result, runtime, index, original_index
+
+
+@pytest.mark.parametrize("tmux_pane", ["%42", ""], ids=["with-tmux-pane", "agent-name-only"])
+def test_external_app_inheriting_env_cannot_hijack_running_agent(mail: str, tmp_path: Path, tmux_pane: str) -> None:
+    _Mail.profile = {"program": "claude-code"}
+    ancestry = {
+        5000001: (5000002, "claude", "/usr/local/bin/claude"),
+        5000002: (1, "ExternalApp", "/Applications/ExternalApp"),
+    }
+    result, runtime, index, original = _run_hijack_case(
+        tmp_path, mail, tmux_pane=tmux_pane, tmux_pane_pid="5000099", ancestry=ancestry,
+    )
+    assert _Mail.calls == []
+    assert result.stdout == ""
+    assert index.read_bytes() == original
+    assert not (runtime / "live-sessions").exists()
+
+
+def test_external_process_without_tmux_blocked_by_live_lease(mail: str, tmp_path: Path) -> None:
+    _Mail.profile = {"program": "claude-code"}
+    ancestry = {
+        5000001: (5000002, "/bin/sh", "/bin/sh -c claude"),
+        5000002: (5000003, "claude", "/usr/local/bin/claude"),
+        5000003: (1, "ExternalApp", "/Applications/ExternalApp"),
+    }
+    sleeper = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        result, runtime, index, original = _run_hijack_case(
+            tmp_path, mail, tmux_pane="", tmux_pane_pid="", ancestry=ancestry,
+            lease_pids=(sleeper.pid,),
+        )
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+    assert _Mail.calls == []
+    assert result.stdout == ""
+    assert index.read_bytes() == original
+    assert sorted(p.name for p in (runtime / "live-sessions" / "AlphaCurie").iterdir()) == [str(sleeper.pid)]
+
+
+def test_deep_nested_claude_in_same_pane_blocked_by_live_lease(mail: str, tmp_path: Path) -> None:
+    _Mail.profile = {"program": "claude-code"}
+    # Wrap >16 non-claude shells so is_nested_claude_session reaches its depth
+    # cap; live-lease still rejects because the outer CLI PID is not cli_pid.
+    ancestry = {5000001: (5000002, "claude", "/usr/local/bin/claude -p")}
+    for i in range(2, 20):
+        ancestry[5000000 + i] = (5000000 + i + 1, "bash", "/bin/bash")
+    ancestry[5000020] = (5000099, "2.1.354", "/usr/local/share/claude/versions/2.1.354")
+    ancestry[5000099] = (1, "tmux", "tmux")
+    # Pass current PID as the live lease holder (not 5000001).
+    # Note: ps maps real os.getpid() -> 5000001 in the hook, while
+    # live-lease checks os.kill(lease_pid, 0) against a real live process.
+    sleeper = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        result, runtime, index, original = _run_hijack_case(
+            tmp_path, mail, tmux_pane="%42", tmux_pane_pid="5000099",
+            ancestry=ancestry, lease_pids=(sleeper.pid,),
+        )
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+    assert _Mail.calls == []
+    assert result.stdout == ""
+    assert index.read_bytes() == original
+
+
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact"])
+def test_legitimate_claude_under_pane_pid_binds_and_announces(mail: str, tmp_path: Path, source: str) -> None:
+    _Mail.profile = {"program": "claude-code"}
+    ancestry = {
+        5000001: (5000002, "claude", "/usr/local/bin/claude"),
+        5000002: (1, "tmux", "tmux"),
+    }
+    result, _runtime, index, _original = _run_hijack_case(
+        tmp_path, mail, tmux_pane="%42", tmux_pane_pid="5000002",
+        ancestry=ancestry, source=source,
+    )
+    assert "register_agent" in _Mail.calls
+    assert "already registered" in result.stdout
+    record = json.loads(index.read_text(encoding="utf-8"))
+    assert record["session_id"] == "sess-external-1"
+    assert record["agent_name"] == "AlphaCurie"
+
+
+def test_legitimate_resume_outside_tmux_without_live_conflict_binds(mail: str, tmp_path: Path) -> None:
+    _Mail.profile = {"program": "claude-code"}
+    ancestry = {
+        5000001: (5000002, "claude", "/usr/local/bin/claude --resume"),
+        5000002: (1, "zsh", "-zsh"),
+    }
+    result, _runtime, index, _original = _run_hijack_case(
+        tmp_path, mail, tmux_pane="", tmux_pane_pid="",
+        ancestry=ancestry, source="resume",
+    )
+    assert "register_agent" in _Mail.calls
+    assert "already registered" in result.stdout
+    assert json.loads(index.read_text(encoding="utf-8"))["session_id"] == "sess-external-1"
+
+
+def test_cross_session_agent_name_prefers_named_tmux_session_over_tmux_pane(mail: str, tmp_path: Path) -> None:
+    _Mail.profile = {"program": "claude-code"}
+    ancestry = {
+        5000001: (5000002, "claude", "/usr/local/bin/claude"),
+        5000002: (1, "tmux", "tmux"),
+    }
+    result, runtime, index, original = _run_hijack_case(
+        tmp_path, mail, tmux_pane="%99", tmux_pane_pid="5000099", ancestry=ancestry,
+    )
+    # Override fake tmux so %99 matches our ancestor (5000002) while
+    # =AlphaCurie: points to the real agent pane (5000099).
+    tmux = tmp_path / "bin" / "tmux"
+    tmux.write_text(
+        "#!/bin/bash\n"
+        'prev=""; target=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "-t" ]]; then target="$arg"; fi\n'
+        '  if [[ "$arg" == "#{pane_pid}" ]]; then\n'
+        '    if [[ "$target" == "=AlphaCurie:" ]]; then echo 5000099; else echo 5000002; fi\n'
+        "    exit 0\n"
+        "  fi\n"
+        '  prev="$arg"\n'
+        "done\n"
+        "echo AlphaCurie\n",
+        encoding="utf-8",
+    )
+    tmux.chmod(0o755)
+    # Re-run the hook with the overridden tmux target map.
+    import os as _os
+    project = tmp_path / "project"
+    env = {
+        "PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(tmp_path / "home"),
+        "AGENT_NAME": "AlphaCurie",
+        "TMUX_PANE": "%99",
+        "PROJECT_KEY": str(project),
+        "AGENTSTACK_PROJECT_KEY": str(project),
+        "AGENTSTACK_MCP_URL": mail,
+        "AGENTSTACK_MAIL_HTTP_BEARER_MODE": "disabled",
+        "AGENTSTACK_RUNTIME_DIR": str(runtime),
+        "AGENTSTACK_HOOKS_DIR": str(REPO_ROOT / "hooks"),
+        "AGENTSTACK_REGISTER_LIB": str(REPO_ROOT / "bin" / "lib" / "agentstack-register.sh"),
+        "CLAUDECODE": "1",
+        "FAKE_ROOT_PID": str(_os.getpid()),
+    }
+    _Mail.calls.clear()
+    payload = {"session_id": "sess-other-pane", "hook_event_name": "SessionStart",
+               "cwd": str(project), "source": "startup"}
+    result = subprocess.run(["/bin/bash", str(HOOK)], input=json.dumps(payload),
+                            capture_output=True, text=True, timeout=60, env=env)
+    assert result.returncode == 0
+    assert _Mail.calls == []
+    assert result.stdout == ""
+    assert index.read_bytes() == original

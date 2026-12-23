@@ -1159,6 +1159,38 @@ def _load_native_connection_rules(path, version):
     return module
 
 
+# What belongs to one model on one server. The new choice brings its own.
+_MODEL_ROUTE_KEYS = ("effort", "url_index", "server_url", "url_key",
+                     "server_context", "server_output", "server_input_modalities")
+
+
+def set_launch_model(runtime: Path, name: str, model: str, *, effort: str | None = None,
+                     connection: dict | None = None) -> dict[str, Any] | None:
+    """Rewrite a stopped child's saved launch, and return the arguments that put it back.
+
+    Claude and Codex take the model as a flag instead, so nothing is saved for them.
+    """
+    state_path, _token, _home, _mcp, lock = _paths(runtime, name)
+    with _AgentLock(lock, exclusive=True):
+        state = _load_state(state_path)
+        if state.get("program") in HARNESS_PROGRAMS:
+            native_resume_input(runtime, state)  # Refuse anything but this child's own configuration.
+            source = Path(state["harness_state_dir"]) / "input.json"
+            saved = json.loads(_read_private(source, "native input", MAX_STATE_BYTES))
+            document = {key: value for key, value in saved.items() if key not in _MODEL_ROUTE_KEYS}
+            document.update(connection or {}, model=model, **({"effort": effort} if effort else {}))
+            if state["program"] == "dsh":  # Its log names the old model until a request carries the new one.
+                document["model_switch"] = {"id": secrets.token_hex(8), "model": model, "from": saved.get("model")}
+            _atomic_json(source, document)
+            return {"model": saved["model"], "connection": {key: saved[key] for key in _MODEL_ROUTE_KEYS if key in saved}}
+        if state.get("gemini_launch"):
+            saved = state["gemini_launch"]
+            state["gemini_launch"] = {**saved, "model": model, "effort": effort}
+            _atomic_json(state_path, state)
+            return {"model": saved["model"], "effort": saved.get("effort")}
+    return None
+
+
 def native_resume_input(runtime_dir: Path, state: dict[str, Any], *, approval_sid: str | None = None) -> dict[str, Any]:
     """Read this child's own native ID and configuration, never a latest ID.
 
@@ -3555,6 +3587,10 @@ def main() -> int:
     stage.add_argument("--source")
     stage.add_argument("--binding")
     stage.add_argument("--legacy-agent-id", type=int)
+    stage.add_argument("--activate", action="store_true")
+    stage.add_argument("--parent-agent")
+    stage.add_argument("--standalone", choices=("0", "1"))
+    stage.add_argument("--mcp-profile", choices=sorted(MCP_PROFILES), default="inherit")
     finish = sub.add_parser("finish-registration")
     finish.add_argument("--runtime-dir", required=True)
     finish.add_argument("--agent-name", required=True)
@@ -3651,12 +3687,26 @@ def main() -> int:
                 standalone=None if args.standalone is None else args.standalone == "1",
             )
         elif args.command == "stage-registration":
+            if args.activate and (args.standalone is None or args.parent_agent is None):
+                parser.error("activation requires standalone and parent-agent")
             if bool(args.source) != bool(args.binding):
                 parser.error("source and binding must be supplied together")
-            print(stage_registration(runtime, args.agent_name, project_key=args.project_key,
-                                     program=args.program, generation=args.generation, source=Path(args.source) if args.source else None,
-                                     binding=Path(args.binding) if args.binding else None,
-                                     legacy_agent_id=args.legacy_agent_id))
+            path = stage_registration(
+                runtime, args.agent_name, project_key=args.project_key, program=args.program,
+                generation=args.generation, source=Path(args.source) if args.source else None,
+                binding=Path(args.binding) if args.binding else None, legacy_agent_id=args.legacy_agent_id)
+            if args.activate:
+                # Restore the original files even when invoked without the launcher's EXIT trap.
+                try:
+                    prepare_active_state(
+                        runtime, args.agent_name, project_key=args.project_key, program=args.program,
+                        generation=args.generation, parent_agent=args.parent_agent,
+                        mcp_profile=args.mcp_profile, codex_standalone=args.standalone == "1",
+                        standalone=args.standalone == "1")
+                except BaseException:
+                    finish_registration(runtime, args.agent_name, generation=args.generation, rollback=True)
+                    raise
+            print(path)
         elif args.command == "finish-registration":
             spawn_tools = args.spawn_tools
             if spawn_tools is not None:
@@ -3675,6 +3725,12 @@ def main() -> int:
         elif args.command == "prune-leases":
             prune_leases(runtime)
         elif args.command == "write-lease":
+            # SessionStart also sweeps stale leases. A failed sweep must
+            # not prevent recording the live CLI under the lease lock.
+            try:
+                prune_leases(runtime)
+            except OSError:
+                pass
             write_lease(runtime, args.agent_name, args.pid)
         elif args.command == "live-lease":
             if not SAFE_NAME.fullmatch(args.agent_name):

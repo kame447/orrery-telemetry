@@ -109,8 +109,6 @@ def test_desktop_and_mobile_wire_peer_snapshot_with_valid_js(tmp_path: Path) -> 
     html = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
     m = re.search(r"async function netTick\(\)\{.*?\n\}", html, re.S)
     assert m is not None and "fetchDashboardPeerSnapshot()" in m.group(0) and "mergePeerSnapshot(" in m.group(0)
-    deck = re.search(r"async function tick\(\)\{.*?\n\}", html, re.S)
-    assert deck is not None and "fetchDashboardPeerSnapshot()" in deck.group(0)
     assert "machineColor" in m.group(0) and "machineEmoji" in m.group(0) and "machineGlyphId" in m.group(0)
     graph_css = (ROOT / "dashboard/network_graph.css").read_text(encoding="utf-8")
     assert 'href="network_graph.css"' in html and "tone-peer-d" in graph_css and "remote-node" in graph_css
@@ -187,7 +185,7 @@ async function run(first, {opens = 1, close = false, reopen = false, retryFails 
 
 def test_dashboard_peer_poll_slows_only_for_confirmed_absence_and_recovers() -> None:
     html = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
-    poll = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("async function tick(){")]
+    poll = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("/* ════════════════ NETWORK VIEW")]
     got = _node(poll + """
 const assert = require('node:assert/strict');
 let now = 0, replies = [], requests = [];

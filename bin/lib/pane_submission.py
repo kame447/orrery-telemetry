@@ -161,7 +161,11 @@ CLAUDE_NOTICE_MIN_ROWS = 6
 CLAUDE_NOTICE_MAX_ROWS = 14
 # A single-line bracketed paste this long renders as [Pasted text #N].
 CLAUDE_FOLDED_PASTE_CHARS = 2001
-CODEX_WORKING = re.compile(r'^• (?:Working|Compacting context) \(.*\besc to interrupt\b')
+# Codex puts free text here: "Working", a reasoning heading, "Reconnecting... 3/5",
+# an MCP server list. Only the elapsed time and the interrupt hint are fixed.
+CODEX_WORKING = re.compile(
+    r'^[•◦] (?P<label>\S.{0,159}?) \((?:\d+h )?(?:\d+m )?\d+s • esc to interrupt(?:\)(?: · .*)?)?…?$')
+CODEX_DIM_CLOCK = re.compile(r'\x1b\[(?:\d+;)*2m\((?:\d+h )?(?:\d+m )?\d+s • ')
 NOTICE_HEAD = re.compile(r'^ORRERY Mail notification: message (?:#(?P<id>[1-9][0-9]*) )?from ')
 NOTICE_PREFIX = 'ORRERY Mail notification: message from '  # older captures
 NOTICE_COMPLETE = '. Body (complete; no inbox fetch needed): '
@@ -227,6 +231,7 @@ class Frame(_core.FrameProperties):
     key_state: str | None = None
     command_after_separator: bool = False
     claude_colorless_queue_hint: bool = False
+    recovery_shell: bool = False
 
 
 def needs_wrapped_editor(view, text):
@@ -280,7 +285,7 @@ def _editor_process(editor, pid, executable):
                 return True
         except OSError:
             pass
-    node = executable in {'node', 'nodejs', 'mainthread'}
+    node = executable in {'node', 'nodejs', 'mainthread', 'node-mainthread'}
     python = re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', executable)
     claude_version = editor == 'claude' and re.fullmatch(r'\d+\.\d+\.\d+', executable)
     if not (node or claude_version or editor == 'agy' or editor == 'hermes' and python):
@@ -486,6 +491,16 @@ def frame(metadata, lines, pane):
     return replace(view, mcp_preparing=preparing, key_state=state) if view is not None else None
 
 
+def _codex_running(lines, plain):
+    """Codex draws the elapsed time dim. An answer that quotes such a row does not."""
+    for line, row in zip(lines, plain):
+        match = CODEX_WORKING.match(row.rstrip())
+        if match and (CODEX_DIM_CLOCK.search(line)
+                      or '\x1b' not in line and match['label'] in ('Working', 'Compacting context')):
+            return True
+    return False
+
+
 class _TelemetryParser(_core.ScreenParser):
     colorless_scroll = True
 
@@ -533,7 +548,7 @@ class _TelemetryParser(_core.ScreenParser):
             composer.flat_busy
             or (composer.hermes_busy and self._hermes_running(lines, plain, start))
             or (editor == 'claude' and any(' · esc to interrupt' in row for row in tail[1:]))
-            or (editor == 'codex' and any(CODEX_WORKING.match(row.strip()) for row in plain[max(0,start-16):start]))
+            or (editor == 'codex' and _codex_running(lines[max(0,start-16):start], plain[max(0,start-16):start]))
             or (editor == 'dsh' and 'esc to interrupt' in tail[1:])
             # Fork: a command or timer that agy lists below the editor runs in the background.
             # The editor is waiting, as the roster shows, so Exit must keep working.
@@ -544,6 +559,7 @@ class _TelemetryParser(_core.ScreenParser):
         size = self.size
         return dict(
             running=running or compacting, compacting=compacting,
+            recovery_shell=composer.prompt[2] == '!',
             claude_notice_size=(size[0], _claude_notice_rows(size[1], start))
             if size is not None and editor == 'claude' else None,
             claude_bottom_visible=framed and editor == 'claude',
@@ -1028,7 +1044,7 @@ def _discard_unsubmitted_slash(command, admit, pane, before, text):
 
 def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=None,discard_unsubmitted=False,
            prepare_mcp=False,on_owned_draft=None,on_trace=None,on_draft_failure=None,retry_pending=False,
-           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False):
+           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False,recovery_target=None):
     """Watcher path. Refused means a prompt was never pasted."""
     timeout = DRAFT_PROBE_TIMEOUT if retry_pending else TIMEOUT
     end = time.monotonic() + timeout if deadline is None else deadline
@@ -1123,9 +1139,19 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                 return b''
 
         original = text
+        # Codex can position the cursor inside a cluster of spacing marks
+        # (e.g. বাং) in tmux, overwriting part of the draft. Use the watcher's
+        # fetch form before pasting; never tolerate stray cells on readback.
+        codex_fetch = False
+        if (before.editor == 'codex' and claim_handoff is not None
+                and NOTICE_HEAD.match(text) and any(category(c) == 'Mc' for c in text)):
+            header, separator, _ = text.partition(']: ')
+            if separator and not any(category(c) == 'Mc' for c in header):
+                text = header + ']' + NOTICE_FETCH
+                codex_fetch = True
         variants = (_claude_notice_variants(text, resuming=resuming)
                     if before.editor == 'claude' and claim_handoff is not None else ())
-        if resuming and NOTICE_HEAD.match(original):
+        if resuming and not codex_fetch and NOTICE_HEAD.match(original):
             legacy = _legacy_notice_text(original)
             if (variants or legacy != original) and (stored := stored_digest()):
                 originals = dict.fromkeys((original, legacy))
@@ -1152,6 +1178,10 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         def same_draft(view):
             if view.editor != before.editor or view.waiting or view.selected:
                 return False
+            if codex_fetch:
+                # Different originals can share this header. Require our
+                # receipt on retries and a fully visible, unchanged draft.
+                return (not resuming or stored_digest() == digest) and same_notice(view, text)
             if view.scrolled or view.dsh_clipped or view.bottom_clipped:
                 # A clipped draft hides part of its text. Claim it only when
                 # this pane's lock records that we pasted this exact notice:
@@ -1215,6 +1245,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         name=None if resuming else 'orrery-submit-'+uuid.uuid4().hex
         pasted=resuming
         submit_key_attempted=False
+        receipt = None
+        accepted = False
         guarded_input = bare_slash(text) is not None or _bare_codex_skill(text) is not None
         saw_output_generation = current.has_output_generation or before.has_output_generation
         lost_output_generation = False
@@ -1277,6 +1309,11 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                     trace('paste', 'failed')
                     return defer('unknown', 'paste_failed')
                 trace('paste', 'written')
+                if recovery_target:
+                    receipt = _core.DraftReceipt.start(before, recovery_target, text,
+                                                       notice=getattr(enter_handoff, 'key', None))
+                if digest and hasattr(enter_handoff, 'pasted_here'):
+                    enter_handoff.pasted_here = True
                 if claim_handoff is not None and deadline is None:
                     # Give Claude a full deadline to draw the pasted input.
                     # Target admission and paste setup can be slow under load.
@@ -1298,6 +1335,11 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                         os.pwrite(fd, receipt[len(digest):], len(digest))
 
             def confirmed_draft(view):
+                # Hermes can echo the paste without its status row and rules.
+                if (digest and view.editor != before.editor
+                        and not (before.hermes and view.editor is None
+                                 and view.foreground_command == before.foreground_command)):
+                    return False
                 picker_completed = navigated is not None and _agy_tab_completed(navigated)
                 exit_picker = selected_exit_picker(view, text)
                 return (not view.compacting and visible_draft_end(view)
@@ -1315,6 +1357,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                 if output_generation_lost(view):
                     return defer('unknown', 'completion_generation_unavailable')
                 latest=view
+                if receipt:
+                    receipt.observe(view, text)
                 remember_claude_paste(view)
                 if navigated is not None:
                     if not _picker_effect_guarded(navigated, view):
@@ -1397,12 +1441,17 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                                 return incomplete('prior_delivery_unconfirmed', view)
                             if before_submit_key is not None and not before_submit_key():
                                 return incomplete('submit_key_refused', view)
+                            if receipt:
+                                receipt.last = None
                             submit_key_attempted=True
                             trace('submit', f'{key}:attempted')
                             result = command(*args)
                             if result.returncode:
                                 trace('submit', f'{key}:failed')
-                                return incomplete('enter_failed', capture_input())
+                                check = capture_input()
+                                if receipt:
+                                    receipt.last = check
+                                return incomplete('enter_failed', check)
                             if (result.stdout or '').strip() == KEY_REFUSED:
                                 trace('submit', f'{key}:failed')
                                 if (discard_unsubmitted and text == '/exit' and not resuming
@@ -1443,6 +1492,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
             saw_clear = False
             while time.monotonic()<end:
                 view=capture(command,pane)
+                if receipt:
+                    receipt.last = view
                 if not view or view.identity!=before.identity:
                     trace('confirm', 'unavailable')
                     return defer('unknown', 'pane_changed')
@@ -1454,6 +1505,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                 latest=view
                 checked_draft = view.draft
                 if confirmation.accepted(view):
+                    accepted = True
                     trace('confirm', 'empty_stable' if view.empty else 'accepted')
                     if digest:
                         try:
@@ -1466,6 +1518,10 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
             trace('confirm', 'empty_unconfirmed' if saw_clear else 'occupied' if checked_draft else 'unavailable')
             return incomplete('enter_not_confirmed', latest)
         finally:
+            if receipt:
+                receipt.finish(submit_key_attempted, accepted)
+            if hasattr(enter_handoff, 'pasted_here'):
+                enter_handoff.pasted_here = False
             if name is not None:
                 if discard_unsubmitted and pasted and not (submit_key_attempted or lost_output_generation):
                     try:

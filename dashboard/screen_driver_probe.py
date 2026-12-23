@@ -38,9 +38,11 @@ async def probe(parameters):
             return DRIVER_UNAVAILABLE
         return 0
     finally:
-        # Drain/close the relay through its guarded cleanup path. A pending
-        # stdio notification must not replace a known schema result on exit.
-        await relay._stop(stack, "driver-probe-finished")
+        try:
+            await stack.aclose()
+        except Exception:
+            # Keep the decided verdict (or original failure) if cleanup sees a late reply.
+            pass
 
 
 def main():
