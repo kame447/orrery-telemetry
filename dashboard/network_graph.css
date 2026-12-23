@@ -201,15 +201,15 @@
   transform-origin: center;
 }
 
-:is(#net, .miniorrery.telemetry-physics) .node.finished {
+:is(#net, .miniorrery.telemetry-physics) .node.finished:where(:not(.is-chatgpt-mcp)) {
   opacity: .4;
 }
 
-:is(#net, .miniorrery.telemetry-physics) .node.gone {
+:is(#net, .miniorrery.telemetry-physics) .node.gone:where(:not(.is-chatgpt-mcp)) {
   opacity: .42;
 }
 
-:is(#net, .miniorrery.telemetry-physics) .node.retired {
+:is(#net, .miniorrery.telemetry-physics) .node.retired:where(:not(.is-chatgpt-mcp)) {
   opacity: .28;
 }
 

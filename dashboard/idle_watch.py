@@ -11,10 +11,11 @@ import logging
 import urllib.request
 
 DEFAULTS = dict(samples=3, seconds=60, poll=10, stale=30,
-                resend_after=600, max_resends=3, resend_cap=3600)
+                resend_after=600, max_resends=3, resend_cap=3600, unknown_seconds=900)
 # Inclusive integer range of each setting. Any other value disables the project.
 LIMITS = dict(samples=(1, 1000), seconds=(0, 86400), poll=(1, 3600), stale=(1, 3600),
-              resend_after=(1, 86400), max_resends=(0, 10), resend_cap=(1, 86400))
+              resend_after=(1, 86400), max_resends=(0, 10), resend_cap=(1, 86400),
+              unknown_seconds=(60, 86400))
 
 _log = logging.getLogger("idle-watch")
 
@@ -46,13 +47,20 @@ def load_config(path):
         if not (isinstance(value, dict) and value.get("enabled") is True):
             continue
         settings = {k: value.get(k, d) for k, d in DEFAULTS.items()}
+        policy = value.get("wait_policy", "legacy")
+        if policy == "declared_ci" and "max_resends" not in value:
+            settings["max_resends"] = 0
         bad = [k for k, v in settings.items() if not _valid_setting(k, v)]
+        if policy not in ("legacy", "declared_ci"):
+            bad.append("wait_policy")
+        if policy == "declared_ci" and settings["max_resends"] != 0:
+            bad.append("max_resends")
         parent = value.get("parent")
         if bad or not (isinstance(parent, str) and parent):
             _log.warning("idle-watch: project %s disabled, invalid %s", key,
                          ", ".join(bad) or "parent")
             continue
-        out[key] = {**settings, "parent": parent}
+        out[key] = {**settings, "parent": parent, "wait_policy": policy}
     return out
 
 
@@ -111,6 +119,12 @@ def fresh(ts, now, stale):
     return 0 <= now - ts <= stale
 
 
+# Delivery statuses returned before the ticket is claimed and Mail is called.
+# Anything else, including an exception, may have been sent and is not retried.
+NOT_SENT = frozenset({"condition_unavailable", "schema_unavailable", "recheck_unavailable",
+                      "state_changed", "condition_changed", "no_sender", "policy_changed"})
+
+
 class IdleWatch:
     """One state machine per project; tick() is called once per sample.
 
@@ -121,8 +135,9 @@ class IdleWatch:
     reset only by an observed `work`, never by unknown or blocked samples.
     """
 
-    def __init__(self, config, wake, notify, *, log=None):
+    def __init__(self, config, wake, notify, *, log=None, condition=None, notify_unknown=None):
         self.config, self.wake, self.notify = config, wake, notify
+        self.condition, self.notify_unknown = condition, notify_unknown
         self.log = log or _log
         self._st = {}
         self._since = {}  # (project, agent) -> (state, first_seen)
@@ -134,7 +149,9 @@ class IdleWatch:
 
     def _tick_project(self, project, cfg, rows, ts, now):
         st = self._st.setdefault(project, dict(cls=None, n=0, since=0.0,
-                                               fired=0, next=0.0, asked=False))
+                                               fired=0, next=0.0, asked=False,
+                                               unknown_since=None, unknown_notified=False,
+                                               ci_attempted=None))
         if rows is None or not fresh(ts, now, cfg["stale"]):
             cls, states = "unknown", {}   # unreadable, stale or future data is never idle
         else:
@@ -146,7 +163,9 @@ class IdleWatch:
             if old is None or old[0] != state:
                 self._since[(project, name)] = (state, now)
         if cls == "busy":
-            st.update(fired=0, next=0.0)  # only real work re-arms the send budget
+            st.update(fired=0, next=0.0, unknown_notified=False)  # only real work re-arms
+        if cls != "idle":
+            st["unknown_since"] = None
         if cls != st["cls"]:
             # Any change restarts the streak; blocked<->idle too: ask must never resume.
             st.update(cls=cls, n=0, since=now, asked=False)
@@ -163,6 +182,9 @@ class IdleWatch:
                 st["asked"] = True
                 self.notify(project, evidence)
             return
+        if cfg.get("wait_policy") == "declared_ci":
+            self._tick_declared_ci(project, cfg, rows, now, evidence, st)
+            return
         if st["fired"] > cfg["max_resends"] or now < st["next"]:
             return
         st["fired"] = attempt = st["fired"] + 1
@@ -175,3 +197,35 @@ class IdleWatch:
                 st["fired"] = cfg["max_resends"] + 1   # no automatic resend
                 self.log.warning("idle-watch: %s wake attempt %d -> %s; no resend until work",
                                  project, attempt, status)
+
+    def _tick_declared_ci(self, project, cfg, rows, now, evidence, st):
+        # Missing or unverifiable conditions are never treated as permission
+        # to wake a parent. Only the local human can receive a delayed notice.
+        decision = self.condition(project, cfg, rows, now) if self.condition else None
+        state = getattr(decision, "state", "unknown")
+        ticket = getattr(decision, "ticket", "")
+        if state in ("pending", "done"):
+            st["unknown_since"] = None
+            return
+        if state == "ready" and isinstance(ticket, str) and ticket:
+            st["unknown_since"] = None
+            if st["ci_attempted"] == ticket:
+                return
+            st["ci_attempted"] = ticket
+            # The delivery path revalidates and durably claims this exact
+            # ticket; no legacy resend/backoff applies to a CI declaration.
+            if self.wake(project, {**cfg, "_ci_ticket": ticket}, evidence, 1) in NOT_SENT:
+                # Nothing left this process and nothing was claimed: notify
+                # once the idle condition has held for a full window again.
+                # cls=None: the window starts at the next sample, not at this abort.
+                st.update(ci_attempted=None, cls=None)
+            return
+        if st["unknown_since"] is None:
+            st["unknown_since"] = now
+        if (not st["unknown_notified"]
+                and now - st["unknown_since"] >= cfg.get("unknown_seconds", 900)):
+            st["unknown_notified"] = True
+            if self.notify_unknown:
+                self.notify_unknown(project, evidence)
+            else:
+                self.log.warning("idle-watch: %s wait reason unknown; no Mail sent", project)

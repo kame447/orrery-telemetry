@@ -199,7 +199,7 @@ html[data-color-theme=light] .mobile #net {
 }
 #net svg.mobile-icon{position:static;inset:auto;width:19px;height:19px;cursor:inherit}
 #net .machine-badge svg,#net .graph-status-machine svg{position:static;inset:auto;width:10px;height:10px;flex:0 0 auto;cursor:inherit;display:inline-block}
-.mobile #net .node:is(.finished,.retired,.gone,.unknown){opacity:.55}
+.mobile #net .node:is(.finished,.retired,.gone,.unknown):where(:not(.is-chatgpt-mcp)){opacity:.55}
 .mobile #net .node:is(.finished,.retired,.gone,.unknown) .pimg{transform:none}
 .mobile #net .node:is(.finished,.retired,.gone,.unknown) .portrait-shade{opacity:.18}
 .mobile #net .node:is(.finished,.retired,.gone,.unknown)>text:not([class]){fill:var(--ink-dim)}
