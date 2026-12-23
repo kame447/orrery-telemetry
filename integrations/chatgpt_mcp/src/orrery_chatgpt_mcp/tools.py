@@ -72,6 +72,52 @@ def _clip(value: Any, limit: int = TEXT_FIELD_LIMIT) -> str | None:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+_PATH_MARK = "[path]"
+_PERSONAL_ROOTS = r"(?:Users|home|root|private|Volumes|mnt|tmp|var|opt)"
+_WEB_URL_OR_PATH = re.compile(rf"""(?ix)
+    (?P<url> https?://[a-z0-9_.~:/?\#%&=+@-]+ )
+  | [a-z][a-z0-9+-]{{0,30}}:[/\\¥]                 # file:/, C:\, other schemes
+  | [~～〜][a-z0-9_.-]*[/\\]                       # ~/, ~user/
+  | \$\{{?\w+\}}?[/\\] | %\w+%[/\\]              # $HOME/ and the Windows form
+  | %2f | %5c | \\\S
+  | (?<![\w./])/\S                                # not a relative path or "work / wait"
+  | (?<=[^\s./]\.)/\S                             # "done./data", but not "./data"
+  | (?<=[^\x00-\x7f])/[!-~]                       # "場所は/data", but not "日本語/英語"
+  | /{_PERSONAL_ROOTS}/
+""")
+_PATH_IN_URL = re.compile(rf"(?i)^/|//|[=:#@?&+]/|/{_PERSONAL_ROOTS}/|%2f|%5c|%7e|~")
+_REGISTRATION_TASK = re.compile(rf"\s*(?:Claude|Codex|Agent) session in(?: {re.escape(_PATH_MARK)}|\s*[./]*\s*\Z)")
+
+
+def _hide_paths(text: str) -> str:
+    """Replace each local path with a mark, from its start to the end of the line.
+
+    A path may contain spaces, so where it ends is unknowable. When a slash
+    could be either a path or something else (an API route, a slash command),
+    it is hidden: this text leaves the Mac.
+    """
+    lines = []
+    for line in text.split("\n"):
+        for match in _WEB_URL_OR_PATH.finditer(line):
+            url = match["url"]
+            if url is None or _PATH_IN_URL.search(url.partition("://")[2]):
+                line = line[:match.start()] + _PATH_MARK
+                break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _clip_public(value: Any, limit: int = TEXT_FIELD_LIMIT) -> str | None:
+    """Clip agent-supplied text after hiding paths; a cut or a NUL must not disguise one."""
+    return None if value is None else _clip(_hide_paths(str(value).replace("\x00", "")), limit)
+
+
+def _public_task(value: Any) -> str | None:
+    text = _clip_public(value)
+    # Registration without a task writes "<CLI> session in <folder>"; that names no work.
+    return None if text is None or _REGISTRATION_TASK.match(text) else text
+
+
 def _int_or_none(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -93,21 +139,21 @@ def project_agent(row: dict) -> dict:
     stall = row.get("provider_stall")
     act = row.get("act_state")
     return {
-        "name": _clip(row.get("name"), 64),
-        "category": _clip(row.get("category"), 32),
+        "name": _clip_public(row.get("name"), 64),
+        "category": _clip_public(row.get("category"), 32),
         "running": _bool_or_none(row.get("running")),
         "retired": bool(row.get("retired")) if "retired" in row else None,
-        "provider": _clip(row.get("provider"), 32),
-        "program": _clip(row.get("program"), 32),
-        "model": _clip(row.get("model_raw") or row.get("model"), 64),
+        "provider": _clip_public(row.get("provider"), 32),
+        "program": _clip_public(row.get("program"), 32),
+        "model": _clip_public(row.get("model_raw") or row.get("model"), 64),
         "activity": act if act in _ACT_STATES else None,
-        "working_for": _clip(row.get("work_disp"), 32),
+        "working_for": _clip_public(row.get("work_disp"), 32),
         "last_active": _int_or_none(row.get("last_active")),
         "created": _int_or_none(row.get("created")),
-        "pending_deliveries": _int_or_none(row.get("deliv")),
-        "resume_capability": _clip(row.get("resume_capability"), 40),
-        "provider_stall": _clip(stall.get("kind"), 40) if isinstance(stall, dict) else None,
-        "task": _clip(row.get("task")),
+        "deliverables_count": _int_or_none(row.get("deliv")),
+        "resume_capability": _clip_public(row.get("resume_capability"), 40),
+        "provider_stall": _clip_public(stall.get("kind"), 40) if isinstance(stall, dict) else None,
+        "task": _public_task(row.get("task")),
     }
 
 
