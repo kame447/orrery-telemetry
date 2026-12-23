@@ -250,7 +250,7 @@ def test_no_codex_process_of_a_named_account_sees_an_api_key(stopped, tmp_path, 
                            AGENTSTACK_CODEX_ACCOUNTS_DIR=home.parent, CODEX_HOME=tmp_path / "source",
                            AGENTSTACK_LABEL_PREFIX="org.agentstack.test.named-codex").items():
         monkeypatch.setenv(key, str(value))
-    for name in ("FRESH_MODE", "GLOBAL_MODE"):
+    for name in ("GLOBAL_MODE",):
         monkeypatch.setattr(server, name, False)
     server.codex_models._VERSION_CACHE.clear()
 
