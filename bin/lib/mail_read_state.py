@@ -6,9 +6,11 @@ an inbox read: no body, subject, sender or attachment is selected.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 
 
 def database_path() -> Path:
@@ -56,3 +58,31 @@ def read_state(agent, message_id, *, database=None):
     if row is None:
         return None
     return 'read' if row[0] or row[1] else 'unread'
+
+
+def unnotified_unread(agent, state_file, *, database=None):
+    """``(unread, unknown)`` among notices withdrawn while ``agent`` had no session.
+
+    Reads the watcher's ``notify-state.json`` and the receipts; changes neither.
+    """
+    try:
+        data = json.loads(Path(state_file).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return 0, 0
+    except (OSError, ValueError):
+        return 0, 1
+    if not isinstance(data, dict):
+        return 0, 1
+    unread = unknown = 0
+    for entry in data.values():
+        if (not isinstance(entry, dict) or entry.get('agent') != agent
+                or entry.get('last_result') != 'session_not_found'):
+            continue
+        state = read_state(agent, entry.get('msg_key'), database=database)
+        unread += state == 'unread'
+        unknown += state is None
+    return unread, unknown
+
+
+if __name__ == '__main__':
+    print(*unnotified_unread(sys.argv[1], sys.argv[2]))
