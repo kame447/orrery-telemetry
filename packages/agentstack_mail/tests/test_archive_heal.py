@@ -28,6 +28,48 @@ def _settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> config.Setting
     return config.get_settings()
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected", "invalid"),
+    [
+        (None, None, False),
+        ("", None, False),
+        (" \t ", None, False),
+        ("0", 0, False),
+        ("-1", -1, False),
+        (" 8192 ", 8192, False),
+        ("1 GiB", None, True),
+        ("/fixture/private-setting.txt", None, True),
+    ],
+)
+def test_archive_warn_setting_only_reports_noninteger_values_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    raw: str | None, expected: int | None, invalid: bool,
+) -> None:
+    key = "AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES"
+    if raw is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, raw)
+
+    with caplog.at_level(logging.WARNING, logger=config.__name__):
+        try:
+            settings = _settings(monkeypatch, tmp_path)
+            assert settings.storage.archive_warn_bytes == expected
+            assert config.get_settings() is settings
+        finally:
+            config.clear_settings_cache()
+
+    messages = [
+        (entry.levelno, entry.getMessage()) for entry in caplog.records
+        if entry.name == config.__name__
+    ]
+    expected_messages = [(
+        logging.WARNING,
+        "archive.capacity_threshold_invalid AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES must be an integer byte count",
+    )] if invalid else []
+    assert messages == expected_messages
+
+
 def _archive_with_dirty_files(tmp_path: Path) -> tuple[Repo, Path]:
     root = tmp_path / "archive"
     root.mkdir(parents=True)
