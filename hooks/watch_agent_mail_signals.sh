@@ -1160,13 +1160,7 @@ deliver_worker() {
         return 0
     fi
 
-    # A recipient who already read the Mail also ends in success, with nothing
-    # typed. Only a confirmed Enter may be shown as delivered to the terminal.
-    local delivered_by="watcher"
-    case "$confirm_stage" in
-        empty_stable|accepted) delivered_by="watcher-terminal" ;;
-    esac
-    state_mark_result "$agent_name" "$msg_key" "success" "$delivered_by"
+    state_mark_result "$agent_name" "$msg_key" "success" "watcher"
     release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
     log "  Injected notification into '$agent_name' (session: $session_name)"
     # Per-message files are watcher-owned (each represents one delivery); unlink

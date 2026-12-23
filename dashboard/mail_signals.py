@@ -142,32 +142,6 @@ def read_notification_state(path):
     return state if isinstance(state, dict) else {}
 
 
-def terminal_delivery(state, agent, message_id):
-    """What the watcher recorded about typing one Mail's notice for ``agent``.
-
-    Never inferred from the read or ACK receipts, and neither is changed. A row
-    is gone about a week after its last attempt, and other routes leave none, so
-    ``unknown`` does not mean undelivered.
-    """
-    unknown = {'state': 'unknown', 'ts_unix': None}
-    # "Name@peer" is on another machine; this watcher cannot speak for it.
-    entry = None if '@' in agent else state.get(f'{agent}:{message_id}')
-    if not isinstance(entry, dict):
-        return unknown
-    result, source = entry.get('last_result'), entry.get('source')
-    if result == 'success':
-        # Rows without this source may mean "already read" or a headless reply.
-        name, at = 'delivered', entry.get('last_success_epoch')
-        known = source == 'watcher-terminal'
-    else:
-        name, at = 'no_session' if result == 'session_not_found' else 'unconfirmed', entry.get('last_attempt_epoch')
-        # Below the importance threshold the watcher does not try at all.
-        known = source == 'watcher' and isinstance(result, str) and result not in ('', 'below_min_importance')
-    if not known or type(at) is not int or at <= 0:
-        return unknown
-    return {'state': name, 'ts_unix': at}
-
-
 def notification_state_stats(path, state=None, *, maximum=None):
     """Report the size of the delivery cache without changing it.
 

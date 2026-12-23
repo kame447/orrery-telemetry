@@ -10351,14 +10351,8 @@ _TOPIC_QUERY_KEYS = frozenset({"topic", "limit", "before_id", "after_id"})
 
 
 def edge_messages_payload(a: str, b: str, limit: int = 60) -> dict:
-    payload = mail_history.edge_messages_payload(
+    return mail_history.edge_messages_payload(
         a, b, limit, read_db=_db, get_project_key=_project_key, valid=_valid)
-    if payload.get("messages"):
-        state = mail_signals.read_notification_state(NOTIFY_STATE_FILE)
-        for message in payload["messages"]:
-            message["terminal_delivery"] = mail_signals.terminal_delivery(
-                state, message["recipient"], message["id"])
-    return payload
 
 
 def topic_messages_payload(topic: str, limit: int = mail_history._TOPIC_PAGE_DEFAULT,

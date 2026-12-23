@@ -443,27 +443,6 @@ def test_unknown_outcome_is_never_resent_and_reconciles_from_mail(env):
     assert len(env["sender"].sent) == 1
 
 
-@pytest.mark.parametrize("value,expected", [
-    ({"state": "delivered", "ts_unix": 1766500000}, {"state": "delivered", "ts_unix": 1766500000}),
-    ({"state": "no_session", "ts_unix": 1766500000, "pane": "%1"}, {"state": "no_session", "ts_unix": 1766500000}),
-    ({"state": "read", "ts_unix": 1766500000}, {"state": "unknown", "ts_unix": None}),
-    ({"state": "delivered", "ts_unix": None}, {"state": "unknown", "ts_unix": None}),
-    ("delivered", {"state": "unknown", "ts_unix": None}),
-])
-def test_status_keeps_terminal_delivery_apart_from_read_and_ack(env, value, expected):
-    t = env["tools"]()
-    commit(t, preview(t))
-    sent = env["sender"].sent[0]
-    env["dash"].rows = [{
-        "id": 101, "sender": "ChatRelay", "recipient": "ExampleWorker", "thread_id": sent["thread_id"],
-        "body": sent["body_md"], "subject": sent["subject"], "read_ts": None, "ack_ts": None,
-        "mail_instance_id": INSTANCE, "sender_agent_id": 9, "recipient_agent_id": 7, "terminal_delivery": value,
-    }]
-    seen = t.status(ME, {"idempotency_key": "key-00000001"})["observation"]
-    assert seen["terminal_delivery"] == expected
-    assert (seen["read"], seen["acknowledged"]) == (False, False)
-
-
 def test_status_reports_read_and_ack_by_message_id(env):
     t = env["tools"]()
     p = preview(t)
@@ -478,7 +457,6 @@ def test_status_reports_read_and_ack_by_message_id(env):
     out = t.status(ME, {"idempotency_key": "key-00000001"})
     assert out["observation"]["mail_record"] == "copy_seen_identity_unverified"
     assert out["observation"]["read_unverified"] is True
-    assert out["observation"]["terminal_delivery_unverified"] == {"state": "unknown", "ts_unix": None}
     ident = {"mail_instance_id": INSTANCE, "sender_agent_id": 9, "recipient_agent_id": 7}
     # Without subject evidence there is no exact match, even with the right identities.
     env["dash"].rows = [{k: v for k, v in {**row, **ident}.items() if k != "subject"}]
@@ -487,8 +465,6 @@ def test_status_reports_read_and_ack_by_message_id(env):
     out = t.status(ME, {"idempotency_key": "key-00000001"})
     assert out["observation"]["mail_record"] == "found"
     assert (out["observation"]["read"], out["observation"]["acknowledged"]) == (True, True)
-    # An older dashboard has no delivery value: unknown, even though the Mail was read.
-    assert out["observation"]["terminal_delivery"] == {"state": "unknown", "ts_unix": None}
     with pytest.raises(ToolError) as exc:
         t.status(ME, {"idempotency_key": "never-used-key"})
     assert exc.value.code == "not_found"

@@ -745,17 +745,6 @@ curl -s 'http://127.0.0.1:8770/api/edge-messages?a=Parent&b=WindyFermi&limit=60'
 
 The response is `{ok, messages}`. Each message includes direction, subject, body, importance, and timestamp and is used by the NETWORK edge drawer.
 
-Each message's `terminal_delivery` is `{state, ts_unix}`: the record of typing its notice into the recipient's terminal. It is separate from read (`read_ts`) and ACK (`ack_ts`), and none is inferred from another.
-
-| `state` | Meaning |
-| --- | --- |
-| `delivered` | The notice was typed into the terminal and its submission was confirmed. It does not mean the message was read or acted on |
-| `no_session` | No tmux session had the recipient's name when the notice was attempted |
-| `unconfirmed` | Typing was attempted, but the last attempt did not confirm delivery |
-| `unknown` | No record, an unreadable record, a recipient on another machine, a route other than a terminal, or typing was skipped (for example, already read). **It does not mean undelivered** |
-
-`ts_unix` is when typing was confirmed or last attempted, and `null` for `unknown`. Records disappear about seven days after the last attempt. Treat an older dashboard without this field as `unknown`.
-
 ## GET `/api/mail/topic`
 
 ```bash

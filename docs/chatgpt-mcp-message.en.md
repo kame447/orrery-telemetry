@@ -75,7 +75,6 @@ To approve every message on the Mac, set `ORRERY_MCP_MESSAGE_APPROVAL=local`. Th
 | --- | --- |
 | `accepted` | Mail accepted the message into the recipient's inbox (with the Mail message ID) |
 | `read` / `acknowledged` | The recipient marked it read / acknowledged it in Mail (when the dashboard can see it) |
-| `terminal_delivery` | The record of typing the notice into the recipient's terminal: `delivered` (confirmed), `no_session` (no terminal for the recipient), `unconfirmed` (delivery not confirmed) or `unknown` (no record). It is separate from read/ACK, and `unknown` does not mean undelivered ([details](api.en.md#get-apiedge-messages)) |
 | `rejected` | Not sent (with a reason code) |
 | `unknown` | It is not known whether it was sent. Do not send again |
 

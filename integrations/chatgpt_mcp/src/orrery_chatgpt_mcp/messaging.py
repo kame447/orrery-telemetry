@@ -438,7 +438,7 @@ class MessageTools:
             {
                 "name": "orrery_message_status",
                 "title": "Reconcile ORRERY message status",
-                "description": "Read Mail evidence for a message commit (by its idempotency_key): accepted, read, acknowledged, and separately whether its notice was typed into the recipient's terminal (terminal_delivery; unknown does not mean undelivered). Exact delivery evidence may update the gateway's local outcome ledger. This does not send a message or change the recipient's inbox. Use it for any commit whose outcome was unknown; never commit again instead. " + TURN_NOTE,
+                "description": "Read Mail evidence for a message commit (by its idempotency_key): accepted, read, acknowledged. Exact delivery evidence may update the gateway's local outcome ledger. This does not send a message or change the recipient's inbox. Use it for any commit whose outcome was unknown; never commit again instead. " + TURN_NOTE,
                 "inputSchema": _schema({"idempotency_key": key_prop}, ["idempotency_key"]),
                 "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False, "idempotentHint": True},
                 "securitySchemes": _security(self._config, SCOPE_READ),
@@ -810,16 +810,6 @@ class MessageTools:
             "body_verified": record.get("body_verified") if isinstance(record.get("body_verified"), bool) else None,
         }
 
-    @staticmethod
-    def _terminal_delivery(row: dict) -> dict:
-        """The dashboard's own delivery value; an older dashboard has none, which is unknown, not undelivered."""
-        value = row.get("terminal_delivery")
-        if isinstance(value, dict):
-            state, at = value.get("state"), value.get("ts_unix")
-            if state in ("delivered", "no_session", "unconfirmed") and type(at) is int and at > 0:
-                return {"state": state, "ts_unix": at}
-        return {"state": "unknown", "ts_unix": None}
-
     def _observe(self, ledger_key: str, record: dict) -> tuple[dict, dict]:
         """Look the message up in the dashboard's Mail view; reconcile an unknown outcome, never resend."""
         sender, recipient = record.get("sender"), record.get("recipient")
@@ -862,8 +852,7 @@ class MessageTools:
         if match is None and unverified is not None:
             return record, {"mail_record": "copy_seen_identity_unverified",
                             "reason": "the dashboard shows an exact copy but does not say which Mail instance and agent rows hold it",
-                            "read_unverified": bool(unverified.get("read_ts")), "acknowledged_unverified": bool(unverified.get("ack_ts")),
-                            "terminal_delivery_unverified": self._terminal_delivery(unverified)}
+                            "read_unverified": bool(unverified.get("read_ts")), "acknowledged_unverified": bool(unverified.get("ack_ts"))}
         if match is None:
             return record, {"mail_record": "not_found", "reason": "no exact copy of this message in this Mail instance among the latest messages the dashboard shows"}
         if record.get("state") in ("dispatching", "unknown"):
@@ -872,8 +861,7 @@ class MessageTools:
             except Exception:
                 log.warning("message reconciliation could not update the ledger ref=%s", record.get("ref"))
         return record, {"mail_record": "found", "evidence": "exact subject, body and thread with this Mail instance and agent IDs",
-                        "read": bool(match.get("read_ts")), "acknowledged": bool(match.get("ack_ts")),
-                        "terminal_delivery": self._terminal_delivery(match)}
+                        "read": bool(match.get("read_ts")), "acknowledged": bool(match.get("ack_ts"))}
 
     def _replay(self, ledger_key: str, record: dict) -> dict:
         out = {"replayed": True, "outcome": record.get("state") if record.get("state") in _STATES else "unknown"}
