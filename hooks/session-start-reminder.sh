@@ -295,7 +295,8 @@ shell_register_resolved_agent() {
     [ -n "$model" ] || model="${SESSION_START_MODEL:-}"
     [ -n "$model" ] || model="${REGISTERED_MODEL:-}"
     [ -n "$model" ] || model="claude-code"
-    ags_register_session "$PROJECT_KEY" "claude-code" "$model" "cc" "$work_dir" "$RESOLVED_AGENT" "reserved" >/dev/null 2>&1
+    ags_register_session "$PROJECT_KEY" "claude-code" "$model" "cc" "$work_dir" "$RESOLVED_AGENT" "reserved" \
+        ${REGISTERED_PROFILE+"$REGISTERED_TASK"} >/dev/null 2>&1
     register_status=$?
     if [ "$register_status" -ne 0 ]; then
         if [ "$register_status" -eq 2 ] && [ "${AGS_AGENT_NAME_SUBSTITUTED:-0}" = "1" ]; then
@@ -451,6 +452,12 @@ if mail_server_is_answering; then
                 exit 0
             fi
             IFS=$'\t' read -r REGISTERED_PROGRAM REGISTERED_MODEL <<< "$REGISTERED_PROFILE"
+            # read takes the first line; the rest is the registered task.
+            newline=$'\n'
+            REGISTERED_TASK=""
+            if [[ "$REGISTERED_PROFILE" == *"$newline"* ]]; then
+                REGISTERED_TASK="${REGISTERED_PROFILE#*"$newline"}"
+            fi
             case "$REGISTERED_PROGRAM" in
                 claude|claude-code) CLAUDE_REGISTRATION_CONFIRMED=1 ;;
                 *) exit 0 ;;
