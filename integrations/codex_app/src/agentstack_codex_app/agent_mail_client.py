@@ -254,6 +254,9 @@ class AgentMailClient:
         since_ts: str | None = None,
         topic: str | None = None,
         since_id: int | None = None,
+        before_id: int | None = None,
+        unread_only: bool = False,
+        unacked_only: bool = False,
     ) -> list[dict[str, Any]]:
         if not valid_inbox_cursor(since_id):
             raise AgentMailError(INBOX_CURSOR_ERROR)
@@ -268,6 +271,10 @@ class AgentMailClient:
         _put_optional(arguments, "since_ts", since_ts)
         _put_optional(arguments, "topic", topic)
         _put_optional(arguments, "since_id", since_id)
+        _put_optional(arguments, "before_id", before_id)
+        # Sent only when asked for, so an ordinary fetch also works with an older server.
+        _put_optional(arguments, "unread_only", unread_only or None)
+        _put_optional(arguments, "unacked_only", unacked_only or None)
         value = self._call_tool("fetch_inbox", arguments)
         if isinstance(value, dict) and set(value) == {"result"}:
             value = value["result"]

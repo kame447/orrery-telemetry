@@ -5195,11 +5195,17 @@ async def _list_inbox(
     since_ts: Optional[str],
     topic: Optional[str] = None,
     since_id: Optional[int] = None,
+    before_id: Optional[int] = None,
+    unread_only: bool = False,
+    unacked_only: bool = False,
+    include_state: bool = False,
 ) -> list[dict[str, Any]]:
     if project.id is None or agent.id is None:
         raise ValueError("Project and agent must have ids before listing inbox.")
     if since_id is not None and (type(since_id) is not int or not 0 <= since_id <= INBOX_CURSOR_MAX):
         raise ValueError(f"since_id must be an integer between 0 and {INBOX_CURSOR_MAX}")
+    if before_id is not None and (type(before_id) is not int or not 0 <= before_id <= INBOX_CURSOR_MAX):
+        raise ValueError(f"before_id must be an integer between 0 and {INBOX_CURSOR_MAX}")
     sender_alias = aliased(Agent)
     await ensure_schema()
     async with get_session() as session:
@@ -5219,6 +5225,16 @@ async def _list_inbox(
         if since_id is not None:
             stmt = stmt.where(Message.id > since_id, MessageRecipient.message_id > since_id)
             stmt = stmt.order_by(desc(Message.id))
+        if before_id is not None:
+            # Paging by ID must be ordered by ID alone: creation time can disagree.
+            stmt = stmt.where(Message.id < before_id, MessageRecipient.message_id < before_id)
+            stmt = stmt.order_by(None).order_by(desc(Message.id))
+        if unread_only:
+            stmt = stmt.where(cast(Any, MessageRecipient.read_ts).is_(None))
+        if unacked_only:
+            stmt = stmt.where(cast(Any, Message.ack_required).is_(True), cast(Any, MessageRecipient.ack_ts).is_(None))
+        if include_state:
+            stmt = stmt.add_columns(MessageRecipient.read_ts, MessageRecipient.ack_ts)
         if urgent_only:
             # Match the predicate of the partial urgent-inbox index.
             stmt = stmt.where(text("messages.importance IN ('high', 'urgent')"))
@@ -5233,11 +5249,13 @@ async def _list_inbox(
         mapped = {}
         if project.__dict__.get("_instance_scope") is not None:
             mapped = await read_legacy_attachment_paths(
-                session, [message.id for message, _, _ in rows if message.id is not None and message.attachments],
+                session, [message.id for message, *_ in rows if message.id is not None and message.attachments],
             )
     messages: list[dict[str, Any]] = []
-    for message, recipient_kind, sender_name in rows:
+    for message, recipient_kind, sender_name, *state in rows:
         payload = _message_to_dict(message, include_body=include_bodies)
+        if state:
+            payload["read_ts"], payload["ack_ts"] = (_iso(value) if value else None for value in state)
         if paths := mapped.get(message.id):
             payload["attachments"] = [
                 {key: paths.get(value, value) if key in ("path", "original_path") and isinstance(value, str)
@@ -9348,6 +9366,9 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
         topic: Optional[str] = None,
         format: Optional[str] = None,
         since_id: Optional[InboxCursor] = None,
+        before_id: Optional[InboxCursor] = None,
+        unread_only: bool = False,
+        unacked_only: bool = False,
     ) -> list[dict[str, Any]]:
         """
         Retrieve recent messages for an agent without mutating read/ack state.
@@ -9357,20 +9378,27 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
         - `urgent_only`: only messages with importance in {high, urgent}
         - `since_ts`: ISO-8601 timestamp string; messages strictly newer than this are returned
         - `since_id`: message ID from 0 to 9223372036854775807; only greater IDs are returned
-        - `limit`: max number of messages (default 20)
+        - `before_id`: only smaller IDs are returned, ordered by ID descending
+        - `unread_only`: only messages this agent has not marked read
+        - `unacked_only`: only messages that asked for an acknowledgement and have none yet;
+          use `unread_only` to find the others
+        - `limit`: max number of messages (default 20; values above 1000 count as 1000)
         - `include_bodies`: include full Markdown bodies in the payloads
         - `topic`: filter to messages with this topic tag
 
         Usage patterns
         --------------
         - Poll after each editing step in an agent loop to pick up coordination messages.
+        - To walk the whole inbox, pass `before_id=9223372036854775807`, then the smallest ID
+          received. A page with `limit` messages may have more behind it; a shorter page is the last.
         - Use `since_ts` with the timestamp from your last poll for efficient incremental fetches.
         - Combine with `acknowledge_message` if `ack_required` is true.
 
         Returns
         -------
         list[dict]
-            Each message includes: { id, subject, from, created_ts, importance, ack_required, kind, [body_md] }
+            Each message includes: { id, subject, from, created_ts, importance, ack_required, kind,
+            read_ts, ack_ts, [body_md] }. read_ts and ack_ts are this agent's own; null when not set.
 
         Example
         -------
@@ -9411,6 +9439,7 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
             agent = await _get_agent(project, agent_name)
             items = await _list_inbox(
                 project, agent, limit, urgent_only, include_bodies, since_ts, topic=topic, since_id=since_id,
+                before_id=before_id, unread_only=unread_only, unacked_only=unacked_only, include_state=True,
             )
             if settings.notifications.enabled:
                 with suppress(Exception):
