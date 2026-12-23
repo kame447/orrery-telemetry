@@ -12,7 +12,7 @@ INSTALL = (ROOT / "scripts/install.sh").read_text()
 sys.path.insert(0, str(ROOT / "dashboard"))
 import server  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
-import test_gemini_core_install_boundary as payload  # noqa: E402
+import _installed_client_payload as payload  # noqa: E402
 from service_teardown import TEST_LABEL_PREFIX  # noqa: E402
 
 FUNCTIONS = INSTALL[INSTALL.index("# HEAD of this checkout, or nothing"):INSTALL.index("install_payload() {")]
@@ -93,8 +93,7 @@ def test_a_normal_install_is_reported_by_the_dashboard_it_starts(tmp_path, monke
     install = tmp_path / "installed"
     install.mkdir()
     monkeypatch.setattr(payload, "ROOT", source)
-    monkeypatch.setattr(payload, "INSTALLER", source / "scripts/install.sh")
-    result = payload._run_install_payload(install, tier="tier0")
+    result = payload.run_install_payload(install, tier="tier0")
     assert result.returncode == 0, result.stderr
     subprocess.run(["bash", "-c", f'set -euo pipefail\nplan() {{ :; }}\n{FUNCTIONS}\n'
                     'DRY_RUN=false REPO_ROOT="$1" INSTALL_DIR="$2"\n'
