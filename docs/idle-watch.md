@@ -35,7 +35,7 @@ project の全エージェントが work でなくなったとき、dashboard �
 
 `$AGENTSTACK_RUNTIME_DIR/idle-watch.json`。無ければ無効です。dashboard の起動時に 1 回だけ読みます。変更を反映するには dashboard の再起動が必要です。legacy mode だけで動き、global mode と fresh mode では動きません。
 
-既定値は `samples` 3、`seconds` 60、`poll` 10、`stale` 30、`resend_after` 600、`max_resends` 3、`resend_cap` 3600 です。値はすべて整数で、範囲は `samples` 1–1000、`seconds` 0–86400、`poll` 1–3600、`stale` 1–3600、`resend_after` 1–86400、`max_resends` 0–10、`resend_cap` 1–86400 です。範囲外・小数・文字列・bool・NaN の値や空の `parent` を含む project は、警告をログに出して無効になります。`projects` が object でなければ、機能全体が無効になります。
+既定値は `samples` 3、`seconds` 60、`poll` 10、`stale` 30、`resend_after` 600、`max_resends` 3、`resend_cap` 3600, `unknown_seconds` 900 です。値はすべて整数で、範囲は `samples` 1–1000、`seconds` 0–86400、`poll` 1–3600、`stale` 1–3600、`resend_after` 1–86400、`max_resends` 0–10、`resend_cap` 1–86400, `unknown_seconds` 60–86400 です。範囲外・小数・文字列・bool・NaN の値や空の `parent` を含む project は、警告をログに出して無効になります。`projects` が object でなければ、機能全体が無効になります。
 
 ```json
 {"projects": {"/abs/project": {"enabled": true, "parent": "ParentName"}}}

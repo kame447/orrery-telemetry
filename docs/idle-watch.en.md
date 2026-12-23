@@ -35,7 +35,7 @@ Per class in the previous `wait_policy: legacy` mode:
 
 `$AGENTSTACK_RUNTIME_DIR/idle-watch.json`; a missing file means disabled. It is read once when the dashboard starts; changes need a dashboard restart. It runs only in legacy mode, not in global or fresh mode.
 
-Defaults: `samples` 3, `seconds` 60, `poll` 10, `stale` 30, `resend_after` 600, `max_resends` 3, `resend_cap` 3600. All values are integers in these ranges: `samples` 1–1000, `seconds` 0–86400, `poll` 1–3600, `stale` 1–3600, `resend_after` 1–86400, `max_resends` 0–10, `resend_cap` 1–86400. A project with an out-of-range, fractional, string, boolean or NaN value, or an empty `parent`, is disabled with a logged warning. If `projects` is not an object, the whole feature is disabled.
+Defaults: `samples` 3, `seconds` 60, `poll` 10, `stale` 30, `resend_after` 600, `max_resends` 3, `resend_cap` 3600, `unknown_seconds` 900. All values are integers in these ranges: `samples` 1–1000, `seconds` 0–86400, `poll` 1–3600, `stale` 1–3600, `resend_after` 1–86400, `max_resends` 0–10, `resend_cap` 1–86400, `unknown_seconds` 60–86400. A project with an out-of-range, fractional, string, boolean or NaN value, or an empty `parent`, is disabled with a logged warning. If `projects` is not an object, the whole feature is disabled.
 
 ```json
 {"projects": {"/abs/project": {"enabled": true, "parent": "ParentName"}}}
