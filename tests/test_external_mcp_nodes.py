@@ -3,7 +3,7 @@
 import json
 import sqlite3
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 from dashboard import external_mcp, graph_data, mobile_projection, server
 from test_agent_lookup import PROJECT, _db, world
@@ -54,6 +54,18 @@ def test_roster_and_graph_preserve_mcp_id_separately_from_same_name_terminal(wor
     record(directory, "another-instance", instance=OTHER_INSTANCE, agent=2)
     record(directory, "another-project", project=2, agent=2)
 
+    agents = server.build_agents(None)
+    world["LiveClaude"].update(server_pid=10, pane_pid=11)
+    batches = []
+
+    def capture(_sessions, captures, variables):
+        batches.append((captures, variables))
+        return {}, {}
+
+    monkeypatch.setattr(server, "_rt_cache", {})
+    monkeypatch.setattr(server, "_legacy_tmux_consumer", lambda: SimpleNamespace(dashboard_observations=capture))
+    graph = server.graph_payload(30, True)["nodes"]
+    assert batches == [({"LiveClaude": ("-J", "-S", "-45")}, {})]
     lineage = graph_data.build_graph(lineage_only=True)
     providers = {1: "dot", 2: "muse", 3: "openai"}
     for row in lineage["nodes"]:
@@ -61,7 +73,7 @@ def test_roster_and_graph_preserve_mcp_id_separately_from_same_name_terminal(wor
     projected = graph_data.build_graph(lineage=lineage)["nodes"]
     assert {row["_mail_agent_id"]: row["provider"] for row in projected} == providers
 
-    for result in (server.build_agents(None), server.graph_payload(30, True)["nodes"]):
+    for result in (agents, graph):
         candidates = {row["mail_agent_id"]: row for row in result if row.get("node_kind")}
         assert set(candidates) == {1, 2}
         assert [(row["name"], row["mail_instance_id"], row["provider"], row["terminal"])
