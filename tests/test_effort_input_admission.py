@@ -114,8 +114,6 @@ def terminal(monkeypatch, tmp_path):
         screen = Terminal(monkeypatch, server, "ProbeAgent", editor=editor)
         screen.sent, screen.captured = [], captured
         live = {"session_id": "$4", "created": 17, "server_pid": 19, "pane_pid": 400}
-        monkeypatch.setattr(server, "FRESH_MODE", False)
-        monkeypatch.setattr(server, "GLOBAL_MODE", False)
         monkeypatch.setattr(server, "_expected_action_launch", lambda *_a, **_k: True)
         monkeypatch.setattr(server, "tmux_state", lambda: {"ProbeAgent": live})
         monkeypatch.setattr(server, "lookup_agent", lambda *_a, **_k: {

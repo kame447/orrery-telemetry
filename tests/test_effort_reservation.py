@@ -129,8 +129,6 @@ def agent(monkeypatch, tmp_path):
                 assert until(lambda: f"gpt-5.6-sol {value}" in self.screen())
 
         monkeypatch.setattr(server, "_tmux_run", tmux)
-        monkeypatch.setattr(server, "FRESH_MODE", False)
-        monkeypatch.setattr(server, "GLOBAL_MODE", False)
         monkeypatch.setattr(server, "lookup_agent", lambda *_a, **_k: {
             "program": "codex", "model": "gpt-5.6-sol", "running": True})
         fake = Agent()

@@ -143,8 +143,6 @@ def start(monkeypatch, tmp_path):
             return tmux(args, **kwargs)
 
         monkeypatch.setattr(server, "_tmux_run", run)
-        monkeypatch.setattr(server, "FRESH_MODE", False)
-        monkeypatch.setattr(server, "GLOBAL_MODE", False)
         monkeypatch.setattr(server, "lookup_agent", lambda *_a, **_k: {
             "program": PROGRAM[editor], "running": True, "efforts": ["low", "high"]})
         monkeypatch.setattr(server, "_expected_action_launch", lambda *_a, **_k: True)
@@ -154,7 +152,7 @@ def start(monkeypatch, tmp_path):
               shlex.join([sys.executable, "-I", "-c", FAKE, str(tmp_path), GLYPH[editor]])],
              check=True, capture_output=True, text=True, timeout=5)
         fake.show(screen)
-        check = server._MODE_API["runtime_tmux_api"]()["tmux_version_at_least_38"]
+        check = server._runtime_tmux_api()["tmux_version_at_least_38"]
         version = tmux(["display-message", "-p", "#{version}"], capture_output=True, text=True).stdout
         fake.old_tmux = check(version) is False
         if fake.old_tmux:
