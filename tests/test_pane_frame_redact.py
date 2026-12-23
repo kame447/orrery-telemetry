@@ -97,6 +97,26 @@ def test_write_drops_private_metadata_to_the_public_allowlist(tmp_path):
                         "cursor_y": 1, "reason": "completion_unverified", "harness": "dsh",
                         "expected": "accept", "pane_in_mode": 0,
                         "redaction": "geometry-public"}
+    assert redactor.main([str(out), "--check"]) == 0
+
+
+def test_bracket_paste_enabled_round_trip_is_optional_and_strictly_boolean(tmp_path):
+    key = "bracket_paste_enabled"
+    frame = tmp_path / "frame.ansi"
+    out = tmp_path / "public.ansi"
+    legacy = {"pane": "%77", "width": 80, "height": 24, "cursor_x": 0,
+              "cursor_y": 22, "pane_in_mode": 0, "redaction": "full-private"}
+    for observed in (True, False, None, 0, "1"):
+        frame.write_text(json.dumps({**legacy, key: observed}) + "\n  xxxxx\n",
+                         encoding="utf-8")
+        assert redactor.main([str(frame), "--write", str(out)]) == 0
+        public = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
+        assert redactor.main([str(out), "--check"]) == 0
+        if type(observed) is bool:
+            assert public.get(key) is observed
+        else:
+            assert key not in public
+            assert redactor.metadata_error_count({**public, key: observed}) == 1
 
 
 def test_check_rejects_private_metadata_even_when_the_body_is_redacted(tmp_path, capsys):
