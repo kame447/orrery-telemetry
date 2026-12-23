@@ -139,6 +139,8 @@ class ExitTerminal(ExitPane):
             stdout = self.pane_command
         elif args[-1] == "#{pane_pid}":
             stdout = str(self.pane_pid)
+        elif args[-1] == "#{pane_output_generation}":
+            stdout = str(self.current_generation())
         elif args[-1] == "#{version}":
             stdout = self.version
         else:
