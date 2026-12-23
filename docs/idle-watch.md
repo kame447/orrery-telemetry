@@ -13,7 +13,7 @@ project の全エージェントが work でなくなったとき、dashboard �
 
 ## 動作
 
-サンプルは次の 4 種類です。`busy`（メンバーに work が 1 体でもいる）、`idle`（全員 wait）、`blocked`（work なし・ask あり）、`unknown`。動くのは `idle` と `blocked` だけで、`samples` 回連続かつ `seconds` 秒以上続いたときです。
+サンプルは次の 5 種類です。`busy`（メンバーに work が 1 体でもいる）、`idle`（全員 wait）、`background`（全員 wait で、裏のシェルが動いている担当がいる）、`blocked`（work なし・ask あり）、`unknown`。動くのは `idle` と `blocked` だけで、`samples` 回連続かつ `seconds` 秒以上続いたときです。
 
 次の場合は `unknown` であり、何も送りません（fail-closed）。
 
@@ -73,6 +73,7 @@ agentstack-idle-wait done
 
 ## 制限
 
+- Claude Code の入力欄の下に裏のシェルが表示されている担当がいる間は、`idle` にせず、通常の通知と再送をしません。work がないまま、この状態が最初に観測されてから 60 分（`seconds` がそれより長い project では `seconds`）たつと、親への Mail と手元の画面の通知で1回だけ知らせます（`declared_ci` では手元の画面だけ）。文面には担当の名前とシェルの数が入ります。work を観測すると数え直します。シェルの数の増減や、途中の読めないサンプルでは数え直しません。60 分より短くはできません。Codex などの裏の処理は数えません。
 - 親が終了していると何もしません。親の再開は人が行ってください。
 - 親がこの project に登録されていない場合や、親の名前が別 project にも登録されている場合は発火しません。
 - 判定は tmux 画面から読んだ `act_state` に依存します。画面から判定できないエージェントがいる project では発火しません。

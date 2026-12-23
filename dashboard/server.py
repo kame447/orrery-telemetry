@@ -4425,6 +4425,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "provider_stall": _provider_stall_view(name, s) if running else None,
                 "work_disp": rt.get("work_disp"),
                 "last_disp": rt.get("last_disp"),
+                # Read from the Claude Code footer only; null is unknown, not zero.
+                "background_shells": (rt.get("background_shells")
+                                      if human_wait.PROGRAMS.get(program) == "claude" else None),
                 "task": (m or {}).get("task", ""),
                 "instruction": mail_instr.get(name),
                 "deliv": len(didx.get(name, [])),
@@ -11123,6 +11126,10 @@ def _start_provider_stall_monitor():
     _start_turn_stall_monitor()
 
 
+def _idle_watch_shells(evidence: dict) -> str:
+    return ", ".join(f"{n} ({e['shells']})" for n, e in evidence.items() if e.get("shells"))
+
+
 def _idle_watch_evidence(evidence: dict) -> str:
     return "\n".join(f"- {n}: {e['state']} ({e['seconds']}s)" for n, e in evidence.items())
 
@@ -11187,6 +11194,8 @@ def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
     strict = cfg.get("wait_policy") == "declared_ci"
     if strict and (ci_monitor is None or not cfg.get("_ci_ticket") or attempt != 1):
         return "condition_unavailable"
+    minutes = cfg.get("_background_minutes")
+    expected = "background" if minutes else "idle"
     sessions = tmux_state()
     # Load the send schema now (cached afterwards) so no slow lookup sits
     # between the final roster check below and the send itself.
@@ -11200,7 +11209,7 @@ def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
         return "recheck_unavailable"
     cls, states = idle_watch.classify(rows, project, parent)
     if (_provider_stop.is_set() or not idle_watch.fresh(ts, time.time(), cfg["stale"])
-            or cls != "idle" or set(states) != set(evidence)):
+            or cls != expected or set(states) != set(evidence)):
         logging.info("idle-watch: %s changed before sending (%s); not sending", project, cls)
         return "state_changed"
     ci_decision = None
@@ -11247,6 +11256,12 @@ def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
                  "This is a status notification, not permission to spawn, merge, rerun, or change the task. "
                  "Check the existing assignment and the CI outcomes before continuing.\n"
                  + "\n".join(f"- {label}: {outcome}" for label, outcome in ci_decision.results))
+    if minutes:
+        subject = f"[idle-watch] {project}: background shells, no observed work for {minutes} minutes (automated notice)"
+        body = body.replace(
+            "No agent of this project is working; none is waiting for approval.\n",
+            "Background shells are still running and no work has been observed for "
+            f"{minutes} minutes: {_idle_watch_shells(evidence)}.\n")
     result = _mcp_call("send_message", dict(project_key=project, sender_name=sender,
         sender_token=token, to=[parent], importance="high",
         subject=subject, body_md=body), timeout=5)
@@ -11258,6 +11273,16 @@ def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
 
 def _idle_watch_notify(project, evidence):
     text = f"{project}: approval pending, auto-resume suppressed"
+    logging.warning("idle-watch: %s\n%s", text, _idle_watch_evidence(evidence))
+    if sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
+                        "with title \"ORRERY idle-watch\"\nend run", text],
+                       capture_output=True, timeout=5, check=False)
+
+
+def _idle_watch_notify_background(project, evidence, minutes):
+    text = (f"{project}: background shells still running and no work observed for "
+            f"{minutes} minutes: {_idle_watch_shells(evidence)}")
     logging.warning("idle-watch: %s\n%s", text, _idle_watch_evidence(evidence))
     if sys.platform == "darwin":
         subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
@@ -11278,7 +11303,8 @@ def _idle_watch_run(config):
     monitor = idle_watch_ci.Monitor(idle_watch_ci.Registry(RUNTIME_DIR))
     watch = idle_watch.IdleWatch(
         config, lambda *a: _idle_watch_wake(*a, ci_monitor=monitor),
-        _idle_watch_notify, condition=monitor.evaluate, notify_unknown=_idle_watch_notify_unknown)
+        _idle_watch_notify, condition=monitor.evaluate, notify_unknown=_idle_watch_notify_unknown,
+        notify_background=_idle_watch_notify_background)
     poll = min(c["poll"] for c in config.values())
     while not _provider_stop.is_set():
         try:
@@ -11475,6 +11501,14 @@ def _agy_runtime_activity(lines, fenced_rows):
 
 
 
+def _claude_task_picker(rows) -> bool:
+    """Whether rows are a complete Claude Code task list, `main` first."""
+    task = (r"  [◯●⏺○] +\S+ +\S.*? +\d+[hms](?: \d+[ms]){0,2}"
+            r" · [↓↑] [\d.,]+[kKmM]? tokens?")
+    return (len(rows) >= 2 and rows[0] == "  ⏺ main"
+            and all(re.fullmatch(task, row) for row in rows[1:]))
+
+
 def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     """Read the current control block; historical controls never outrank it.
 
@@ -11519,10 +11553,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
                 or not mode_footer(lines[idx])):
             continue
         picker = [row.rstrip() for row in lines[idx + 1:] if row.strip()]
-        task = (r"  [◯●⏺○] +\S+ +\S.*? +\d+[hms](?: \d+[ms]){0,2}"
-                r" · [↓↑] [\d.,]+[kKmM]? tokens?")
-        if (len(picker) >= 2 and picker[0] == "  ⏺ main"
-                and all(re.fullmatch(task, row) for row in picker[1:])):
+        if _claude_task_picker(picker):
             lines = lines[:idx + 1]
         break
 
@@ -11883,6 +11914,40 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     return current_modal_activity(current) or unknown, ""
 
 
+_CLAUDE_BOX_RULE = re.compile(r"[─━]{8,}(?: +[^─━\s][^\n]*? +[─━]+)?")
+
+
+def _claude_background_shells(text: str) -> int | None:
+    """Background shells counted in the footer under the current input box.
+
+    None means the footer could not be read; only a recognized footer without
+    a shell entry is zero. Text above the input box is never counted.
+    """
+    rows = text.splitlines()
+    rules = [i for i, row in enumerate(rows) if _CLAUDE_BOX_RULE.fullmatch(row.strip())]
+    if len(rules) < 2 or not rows[rules[-2] + 1].startswith("❯"):
+        return None
+    footer = [row.rstrip() for row in rows[rules[-1] + 1:] if row.strip()]
+    if "  ⏺ main" in footer:
+        main = footer.index("  ⏺ main")
+        if (main and footer[main - 1].endswith(" · ↓ to manage")
+                and _claude_task_picker(footer[main:])):
+            footer = footer[:main]
+    footer = [row.strip() for row in footer]
+    # The control row ends the screen. Anything after it means this box is a
+    # quoted screen or an earlier one, so there is no current footer to read.
+    row = footer[-1] if footer else ""
+    if not (row.startswith(("⏵⏵", "⏸")) or "↓ to manage" in row or "? for shortcuts" in row):
+        return None
+    segments = [segment.strip() for segment in row.split(" · ")]
+    for segment in segments:
+        if found := re.fullmatch(r"(?:(?:⏵⏵|⏸).* )?(\d+) shells?", segment):
+            return int(found.group(1))
+    # A counted entry of another or clipped kind could be a shell.
+    clipped = "shell" in row or row.endswith("…")
+    return None if clipped or any(re.match(r"\d+\b", s) for s in segments) else 0
+
+
 def _parse_runtime(text: str, *, current_activity=None) -> dict:
     """ペイン文字列 → runtime 値。現在の操作領域から動作状態を読む。"""
     m = _CTX_RE.search(text)
@@ -11931,7 +11996,8 @@ def _parse_runtime(text: str, *, current_activity=None) -> dict:
             _, last_disp = _dur(int(h or 0), int(m or 0), int(s))
     result = {"ctx_used": ctx_used, "act_state": act,
               "ctx_window": ctx_window, "work_secs": work_secs,
-              "work_disp": work_disp, "last_disp": last_disp, "pane_model": pane_model}
+              "work_disp": work_disp, "last_disp": last_disp, "pane_model": pane_model,
+              "background_shells": _claude_background_shells(text)}
     phase = reader_compaction(text, ("claude", "codex"))
     if phase:
         result["_reader_compaction"] = phase
@@ -12127,7 +12193,7 @@ def _agent_runtime(
             return hit[2]
     out = {"ctx_used": None, "act_state": None, "ctx_window": None,
            "work_secs": None, "work_disp": None, "last_disp": None,
-           "pane_model": None}
+           "pane_model": None, "background_shells": None}
     observed = {}
     if _valid(session):
         try:
