@@ -179,7 +179,6 @@ def dashboard_http(monkeypatch, *, remote=False):
     from dashboard import server
 
     install_offline_quotas(server, monkeypatch=monkeypatch)
-    monkeypatch.setattr(server, "GLOBAL_MODE", False)
     monkeypatch.setattr(server, "_roster_scope", lambda: {"scope_mode": "project"})
     monkeypatch.setattr(server, "_project_key", lambda: "/fixture")
     monkeypatch.delenv("AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS", raising=False)
