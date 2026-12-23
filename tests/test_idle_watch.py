@@ -279,7 +279,7 @@ def test_server_wake_sent_and_rejected(monkeypatch):
     assert server._idle_watch_wake(P, CFG[P], EV, 1) == "rejected"
 
 
-@pytest.mark.parametrize("mode", ["GLOBAL_MODE", "FRESH_MODE"])
+@pytest.mark.parametrize("mode", ["GLOBAL_MODE"])
 def test_watch_does_not_start_outside_legacy_mode(monkeypatch, tmp_path, mode):
     (tmp_path / "idle-watch.json").write_text(json.dumps({"projects": {P: {"enabled": True, "parent": "Parent"}}}))
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
@@ -301,7 +301,6 @@ def test_default_starts_no_watch_thread(monkeypatch, tmp_path, config):
         (tmp_path / "idle-watch.json").write_text(json.dumps(config))
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(server, "GLOBAL_MODE", False)
-    monkeypatch.setattr(server, "FRESH_MODE", False)
     monkeypatch.setattr(server.threading, "Thread", lambda *a, **k: pytest.fail("thread started"))
     server._start_idle_watch()
 
@@ -310,7 +309,6 @@ def test_enabled_project_is_the_only_way_a_watch_thread_starts(monkeypatch, tmp_
     (tmp_path / "idle-watch.json").write_text(json.dumps({"projects": {P: {"enabled": True, "parent": "Parent"}}}))
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(server, "GLOBAL_MODE", False)
-    monkeypatch.setattr(server, "FRESH_MODE", False)
     started = []
 
     class Thread:

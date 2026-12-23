@@ -136,7 +136,7 @@ def test_ambiguous_merge_base_uses_full_scope(monkeypatch):
 
 @pytest.mark.parametrize(("scope", "consumer_test"), [
     ("quota", "tests/test_dashboard_quota_http.py"),
-    ("mail", "tests/test_fresh_install_payload.py"),
+    ("mail", "tests/test_agentstack_mail_contract.py"),
     ("dashboard", "tests/test_resume_tools_change.py"),
     ("dashboard", "tests/test_chrome_readiness.py"),
     ("dashboard", "tests/test_personal_browser_722.py"),

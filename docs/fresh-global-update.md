@@ -509,4 +509,3 @@ fi
 
 復帰・App前面化は今回の対象外です。実OS manager/Finder GUI、実provider／App／login／trust／live install、実際の作業pathの支持範囲、最終CIと本人在席の切替を確認するまで、全体完了とはしません。WSLなど未受入の環境を、この私有Macでの確認から受入済みとは扱いません。
 
-送信を再実行せず受付記録だけを確認するfork拡張は[読み取り専用receipt照合](fresh-message-receipts.md)を参照してください。receiptのnot_observedは再送許可ではありません。

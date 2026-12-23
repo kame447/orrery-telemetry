@@ -45,7 +45,6 @@ def mail(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server, "DB_PATH", str(path))
     monkeypatch.setattr(server, "GLOBAL_MODE", False)
-    monkeypatch.setattr(server, "FRESH_MODE", False)
     monkeypatch.setattr(server, "_INSTANCE_SCOPE", None)
     monkeypatch.setattr(server, "_project_key", lambda: PROJECT)
     return send
