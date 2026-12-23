@@ -50,6 +50,7 @@ def test_preflight_uses_the_same_recipient_limit(tmp_path):
 @pytest.mark.parametrize('operation', ['preview', 'commit', 'status'])
 @pytest.mark.parametrize('change', [
     'body', 'subject', 'recipient', 'extra_field', 'envelope_shape',
+    'multiple_recipients', 'both_times_infinite',
     'digest', 'request_id', 'preview_id', 'state', 'expiry', 'nonfinite_time',
 ])
 def test_inconsistent_ledger_never_reaches_mail(setup, operation, change):
@@ -60,8 +61,12 @@ def test_inconsistent_ledger_never_reaches_mail(setup, operation, change):
         record = manager.state.get(db, key_hash)
         if change in ('body', 'subject'):
             record['envelope']['body_md' if change == 'body' else 'subject'] = 'changed private content'
-        elif change == 'recipient':
-            record['envelope']['recipients'][0]['target_agent_id'] = 9
+        elif change in ('recipient', 'multiple_recipients'):
+            recipients = record['envelope']['recipients']
+            if change == 'recipient':
+                recipients[0]['target_agent_id'] = 9
+            else:
+                recipients.append({'target_agent_id': 8, 'expected_target_name': 'QuietCurie', 'kind': 'to'})
             record['content_digest'] = messages.digest({
                 'instance': manager.mail.instance, 'sender': manager.mail.sender_id,
                 'message': record['envelope'],
@@ -80,6 +85,9 @@ def test_inconsistent_ledger_never_reaches_mail(setup, operation, change):
             record['state'] = 'invented-success'
         elif change == 'expiry':
             record['expires_at'] += 3600
+        elif change == 'both_times_infinite':
+            # Infinity plus the preview duration still equals infinity.
+            record['created_at'] = record['expires_at'] = float('inf')
         else:
             record['created_at'] = float('inf')
         manager.state.put(db, key_hash, record)
