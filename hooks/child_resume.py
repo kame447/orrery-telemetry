@@ -3392,7 +3392,9 @@ def _build_home_unlocked(
         config = _toml().loads(config_text)
         if generated_source is not None:
             _refresh_generated_user_hook_state(config, user_hook_paths, source_home if source_paths else None)
-        _prefer_current_user_plugin_trust(config, source, work_dir)
+        # The same applies to the default account's approval of a shared plugin cache.
+        if not os.environ.get("AGENTSTACK_NAMED_CODEX_HOME"):
+            _prefer_current_user_plugin_trust(config, source, work_dir)
         previous = None
         if home.exists():
             previous = _checked_home_config(

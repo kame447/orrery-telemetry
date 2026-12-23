@@ -30,14 +30,15 @@ def _lab(root: Path, *, plugin: bool = True) -> Path:
     return home
 
 
-def _account(home: Path, *, login_ok: bool = True, checks: list | None = None):
+def _account(home: Path, *, login_ok: bool = True, checks: list | None = None,
+             command: str = "/fixture/codex"):
     def reader(command, **options):
         if checks is not None:
             checks.append(options)
         if not login_ok:
             raise ValueError("another account")
 
-    return SimpleNamespace(provider_name="codex:lab", codex_home=home, command="/fixture/codex",
+    return SimpleNamespace(provider_name="codex:lab", codex_home=home, command=command,
                            timeout=1, expected_email="lab@example.test", _reader=reader)
 
 
@@ -80,9 +81,12 @@ def test_parent_hook_trust_is_not_carried_into_a_named_account(tmp_path, monkeyp
     runner = tmp_path / "run-mcp.sh"
     runner.write_text("#!/bin/sh\n")
     runner.chmod(0o700)
-    inherited = []
+    inherited, preferred = [], []
     monkeypatch.setattr(child_resume, "_inherit_parent_hook_trust",
                         lambda text, *args, **kwargs: inherited.append(args) or text)
+    # The default account's approval, offered when the plugin cache is shared.
+    monkeypatch.setattr(child_resume, "_prefer_current_user_plugin_trust",
+                        lambda *args: preferred.append(args))
     if named:
         monkeypatch.setenv("AGENTSTACK_NAMED_CODEX_HOME", str(home))
         monkeypatch.setenv("AGENTSTACK_NAMED_CODEX_ID", "lab")
@@ -95,7 +99,7 @@ def test_parent_hook_trust_is_not_carried_into_a_named_account(tmp_path, monkeyp
         mcp_url="http://127.0.0.1:18765/mcp", mail_env=str(tmp_path / "mail.env"), runtime_dir=runtime,
         bearer_mode="auto", python_bin="", mcp_profile="inherit", parent_agent="ParentFixture")
 
-    assert bool(inherited) is not named
+    assert bool(inherited) is not named and bool(preferred) is not named
 
 
 def _named_state(home: Path) -> dict:
@@ -106,7 +110,11 @@ def test_resume_reopens_a_named_child_in_the_same_account(policy_env, monkeypatc
     tmp_path, project = policy_env
     home, runtime, checks = _lab(tmp_path), tmp_path / "runtime-named", []
     _seed_child_identity(runtime, project, state_updates=_named_state(home), write_home=False)
-    monkeypatch.setattr(server, "named_codex_providers", lambda: [_account(home, checks=checks)])
+    # The CLI the login is checked with is the one resumed, not the one on PATH.
+    verified = tmp_path / "verified cli" / "codex"
+    monkeypatch.setattr(server, "named_codex_providers",
+                        lambda: [_account(home, checks=checks, command=str(verified))])
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
 
     result, launched = _invoke_resume_entry(monkeypatch, tmp_path, project, runtime)
 
@@ -120,18 +128,22 @@ def test_resume_reopens_a_named_child_in_the_same_account(policy_env, monkeypatc
     assert "PARENT_AGENT=ParentFixture" in launched[0]
 
     # Run the launched shell with a fake CLI: it sees the lab login and no key.
-    bin_dir = tmp_path / "fixture-bin"
+    bin_dir = verified.parent
     bin_dir.mkdir()
+    (tmp_path / "other-bin").mkdir()
+    (tmp_path / "other-bin/codex").write_text("#!/bin/sh\necho other\n")
+    (tmp_path / "other-bin/codex").chmod(0o700)
     (bin_dir / "codex").write_text('#!/bin/sh\ncat "$CODEX_HOME/auth.json"\n'
                                    'printf " %s%s%s" "$CODEX_API_KEY" "$CODEX_ACCESS_TOKEN" "$OPENAI_API_KEY"\n')
     (bin_dir / "codex").chmod(0o700)
     (tmp_path / "installed-agentstack/hooks/cleanup-child-agent.sh").write_text("exit 0\n")
     completed = subprocess.run(
         ["/bin/bash", "-c", launched[0][-1]], text=True, capture_output=True, timeout=10,
-        env={"PATH": f"{bin_dir}:{os.defpath}", "HOME": str(tmp_path), "CODEX_API_KEY": "personal",
+        env={"PATH": f"{tmp_path / 'other-bin'}:{os.defpath}", "HOME": str(tmp_path), "CODEX_API_KEY": "personal",
              "CODEX_ACCESS_TOKEN": "personal", "OPENAI_API_KEY": "personal"})
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == '{"fixture": "lab"} '
+    assert server._resume_capability(AGENT, "codex", category="gone", open_terminal=False) == "ready"
 
 
 @pytest.mark.parametrize("problem", ["login", "unregistered", "other_home", "plugin"])

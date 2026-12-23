@@ -9363,7 +9363,7 @@ def _resume_capability(
         return "provenance_missing"
     install_home = os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE)
     bootstrap = os.path.join(install_home, "bin", "agentstack-codex-bootstrap")
-    if not os.path.isfile(bootstrap) or not shutil.which("codex"):
+    if not os.path.isfile(bootstrap) or not _codex_resume_cli(session):
         return "cli_missing"
     return "ready"
 
@@ -9432,7 +9432,7 @@ def _resume_unavailable(capability: str) -> dict:
 
 def _rebuild_codex_child_home(
     session: str, registration: dict, child_home: str, mcp_profile: str,
-    work_dir: str = "", named: tuple[str, str] | None = None,
+    work_dir: str = "", named: tuple[str, str, str] | None = None,
 ) -> None:
     """Recreate the isolated home from current user config, never a snapshot."""
 
@@ -9494,8 +9494,8 @@ def _rebuild_codex_child_home(
         result = subprocess.run(
             command, capture_output=True, text=True, timeout=30, check=False,
             env={**os.environ, "AGENTSTACK_TOOLS_CHANGE_GENERATION": _child_resume_module().tools_change_generation(),
-                 **({"AGENTSTACK_NAMED_CODEX_HOME": named[0], "AGENTSTACK_NAMED_CODEX_ID": named[1]}
-                    if named else {})},
+                 **({"AGENTSTACK_NAMED_CODEX_HOME": named[0], "AGENTSTACK_NAMED_CODEX_ID": named[1],
+                     "AGENTSTACK_CODEX_BIN": named[2]} if named else {})},
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise _ResumeCapabilityError(
@@ -9655,7 +9655,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
                 refusal = _named_codex_refusal(account)
                 if refusal:
                     return refusal
-                named = (child_state["named_codex_home"], child_state["named_codex_id"])
+                named = (child_state["named_codex_home"], child_state["named_codex_id"], account.command)
             launch_flags = _codex_child_launch_flags(
                 [child_home], standalone=codex_standalone, cwd=cwd
             )
@@ -9726,7 +9726,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
             )
         )
         resume_command = (
-            f'env -u OPENAI_API_KEY codex resume {sid} '
+            f'env -u OPENAI_API_KEY {shlex.quote(named[2]) if named else "codex"} resume {sid} '
             f'-C {shlex.quote(cwd)} {launch_flags}'
         )
         if named:
@@ -13175,7 +13175,7 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
             selection.check_screen_relay(spec, allow_cached=True)
         if provider == "codex":
             install_home = os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE)
-            if not shutil.which("codex") or not os.path.isfile(os.path.join(install_home, "bin", "agentstack-codex-bootstrap")):
+            if not _codex_resume_cli(session) or not os.path.isfile(os.path.join(install_home, "bin", "agentstack-codex-bootstrap")):
                 return _resume_unavailable("cli_missing")
             if not adopt:
                 _codex_resume_child_home(session, state, allow_active=bool(current))
@@ -15451,6 +15451,15 @@ def _retained_named_codex_account(state: dict):
     if account is None or os.path.realpath(account.codex_home) != os.path.realpath(state["named_codex_home"]):
         return None
     return account
+
+
+def _codex_resume_cli(session: str) -> str:
+    """The CLI a resume would run, or "". A named child uses the verified one."""
+    state = _card_private_mapping(Path(RUNTIME_DIR) / "child-agents" / f"{session}.json")
+    if state.get("named_codex_home"):
+        account = _retained_named_codex_account(state)
+        return account.command or "" if account else ""
+    return "codex" if shutil.which("codex") else ""
 
 
 def do_spawn(payload: dict) -> dict:
