@@ -592,6 +592,18 @@ def test_network_keeps_its_view_when_busy(function, endpoint):
     assert "return" in body[guard:json_at]
 
 
+def test_deck_keeps_its_view_when_busy():
+    """The same guard in DECK's poll: return before a busy body is parsed."""
+    html = (pathlib.Path(server.__file__).with_name("index.html")).read_text(encoding="utf-8")
+    body = html[html.index("async function tick(){"):]
+    body = body[:body.index("\n}\n")]
+    fetch = body.index("'/api/agents?days='")
+    json_at = body.index("await r.json()", fetch)
+    guard = body.index("if(r.status===503", fetch)
+    assert guard < json_at
+    assert "return" in body[guard:json_at]
+
+
 def test_network_shows_graph_error_instead_of_a_successful_empty_count():
     """NETWORKはHTTP成功の空graphでも解決エラーを正常な0件に見せない。"""
     import shutil
