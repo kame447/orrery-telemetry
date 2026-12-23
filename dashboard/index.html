@@ -32441,6 +32441,12 @@ function _clearBulkArm(){
   if(rBtn)rBtn.classList.remove('arm');
   updateSelBar();
 }
+// What a bulk exit warns about: the targets that certainly have background shells.
+function busyShells(names){
+  return names.map(name=>[name,shellCount(gmap.get(name)?.backgroundShells)]).filter(([,n])=>n)
+    .map(([name,n])=>name+' ('+n+')').join(', ');
+}
+let bulkWarned='';
 function _armBulk(kind){
   // 一方を arm すると他方は解除 (誤発火防止)
   if(bulkArmTimer)clearTimeout(bulkArmTimer);
@@ -32451,10 +32457,9 @@ function _armBulk(kind){
   rBtn.classList.toggle('arm',kind==='resume');
   const {exitable,resumable}=selCategorize();
   if(kind==='exit'){
-    const busy=exitable.map(name=>[name,shellCount(gmap.get(name)?.backgroundShells)]).filter(([,n])=>n);
+    bulkWarned=busyShells(exitable);
     eBtn.querySelector('.sb-tx').textContent='Confirm Exit '+exitable.length;
-    if(busy.length)toast('↩ EXIT?','> background shells running: '+
-      busy.map(([name,n])=>name+' ('+n+')').join(', ')+'. Press again to exit',false,ARM_MS);
+    if(bulkWarned)toast('↩ EXIT?','> background shells running: '+bulkWarned+'. Press again to exit',false,ARM_MS);
   }
   else rBtn.querySelector('.sb-tx').textContent='Confirm Resume '+resumable.length;
   bulkArmTimer=setTimeout(_clearBulkArm,ARM_MS);
@@ -32507,7 +32512,9 @@ async function bulkExit(){
   if(bulkBusy)return;
   const {exitable}=selCategorize();
   if(exitable.length===0)return;
-  if(bulkArm!=='exit'){_armBulk('exit');return;}
+  // Ask again when the second press would end shells the first one did not name.
+  const busy=busyShells(exitable);
+  if(bulkArm!=='exit'||(busy&&busy!==bulkWarned)){_armBulk('exit');return;}
   _clearBulkArm();
   await bulkDispatch('exit',exitable,document.getElementById('selbarExit'));
 }
@@ -35862,6 +35869,8 @@ function renderPanelGone({keepExit=false}={}){
   }
 }
 function openPanelInner(name,row){
+  // A first press belongs to the panel it was made in.
+  if(name!==panelName&&typeof disarmPanelExit==='function')disarmPanelExit();
   panelName=name;
   const a=row||(lastData||[]).find(x=>x.name===name&&x.node_kind!=='external_mcp')||
           (typeof gmap!=='undefined'&&gmap.get(name))||{};
@@ -36382,6 +36391,10 @@ function showPanelExitArm(){
   const btn=TM('tm-exit-btn');
   if(panelExitArmed!==panelName||!n||!btn)return;
   btn.classList.add('arming');btn.textContent=n+' running · Exit?';
+}
+function disarmPanelExit(){
+  clearTimeout(panelExitTimer);panelExitArmed='';
+  TM('tm-exit-btn')?.classList.remove('arming');
 }
 function pressPanelExit(){
   const n=panelName?shellCount(panelAgentState(panelName)?.a.background_shells):0;
