@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Declare an exact CI wait (or completed work) for a live project parent.
+
+Local operator/parent helper, not an MCP tool. Does not send Mail, launch an
+agent, run CI, or change its outcome. Use the exact current assignment.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from dashboard import idle_watch, idle_watch_ci
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--project", default=os.environ.get("AGENTSTACK_PROJECT_KEY") or os.environ.get("PROJECT_KEY"))
+    p.add_argument("--parent", default=os.environ.get("AGENT_NAME"))
+    p.add_argument("--runtime-dir", default=os.environ.get("AGENTSTACK_RUNTIME_DIR") or str(ROOT / "runtime"))
+    p.add_argument("--port", type=int, default=int(os.environ.get("AGENTSTACK_PORT", "8770")))
+    sub = p.add_subparsers(dest="action", required=True)
+    ci = sub.add_parser("ci", help="wait for all exact registered CI attempts")
+    ci.add_argument("--run", action="append", required=True, metavar="OWNER/REPO:RUN_ID:HEAD_SHA:ATTEMPT")
+    ci.add_argument("--ttl", type=int, default=21600, help="maximum wait validity in seconds")
+    done = sub.add_parser("done", help="declare that this assignment is finished")
+    done.add_argument("--ttl", type=int, default=21600)
+    sub.add_parser("show", help="show the current declaration")
+    clear = sub.add_parser("clear", help="clear exactly the displayed declaration")
+    clear.add_argument("--ticket", required=True)
+    a = p.parse_args()
+    if not a.project or not a.parent or not 1 <= a.port <= 65535:
+        p.error("an exact project and parent are required")
+    if os.name == "nt":
+        p.error("supported only in legacy Unix project scope")
+    name = os.environ.get("AGENT_NAME")
+    if name and name != a.parent:
+        p.error("the parent itself must declare the project's wait")
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{a.port}/api/agents?scope=live", timeout=5) as response:
+            data = json.load(response)
+        now = time.time()
+        if (data.get("scope_mode") != "project"
+                or data.get("project_key") != a.project
+                or not idle_watch.fresh(float(data["ts"]), now, 30)):
+            raise ValueError("current project-scope roster unavailable")
+        revision = idle_watch_ci.parent_revision(data["agents"], a.project, a.parent)
+        if not revision:
+            raise ValueError("exact live Mail-linked parent generation unavailable")
+        registry = idle_watch_ci.Registry(a.runtime_dir)
+        if a.action in ("ci", "done"):
+            runs = [idle_watch_ci.Run.parse(s) for s in a.run] if a.action == "ci" else []
+            ticket = registry.register(a.project, a.parent, revision, a.action, runs, a.ttl, now)
+            row = registry.get(a.project)
+            if row is None or row["ticket"] != ticket:
+                raise ValueError("declaration changed concurrently")
+            print(json.dumps({"ok": True, "ticket": ticket, "kind": a.action,
+                              "expires": row["expires"], "claimed": bool(row["claimed"])},
+                             ensure_ascii=False))
+        elif a.action == "show":
+            row = registry.get(a.project)
+            if row is None or row["parent"] != a.parent or row["revision"] != revision:
+                print(json.dumps({"ok": True, "declaration": None}))
+            else:
+                row.pop("revision", None)
+                row["runs"] = json.loads(row["runs"])
+                print(json.dumps({"ok": True, "declaration": row}, ensure_ascii=False))
+        else:
+            ok = registry.clear(a.project, a.parent, revision, a.ticket)
+            print(json.dumps({"ok": ok, "reason": "cleared" if ok else "declaration_changed"}))
+            return 0 if ok else 1
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as e:
+        print(json.dumps({"ok": False, "reason": type(e).__name__,
+                          "message": "Wait declaration could not be validated; no notification requested."}),
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

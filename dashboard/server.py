@@ -62,7 +62,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from urllib.parse import urlparse, parse_qs, urlencode
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 86
+API_GENERATION = 87
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -92,7 +92,7 @@ if __name__ == '__main__':
 # in the tests.  Support both import roots without coupling callers to cwd.
 try:
     from dashboard import decode_rate
-    from dashboard import idle_watch
+    from dashboard import idle_watch, idle_watch_ci
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, terminal_state, turn_outcome, turn_stalls
     from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
@@ -100,6 +100,7 @@ try:
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
     import idle_watch
+    import idle_watch_ci
     import chrome_readiness
     import codex_models
     import mail_signals
@@ -126,6 +127,11 @@ try:
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     from providers.codex_app import CodexAppRuntimeProvider
     from display_observation import SessionObservation
+
+try:
+    from dashboard.transcript_events import _claude_line_events, _codex_line_events, _tail_events
+except ModuleNotFoundError:  # direct `python dashboard/server.py`
+    from transcript_events import _claude_line_events, _codex_line_events, _tail_events
 
 try:
     from dashboard.quotas import build_default_service as _build_quota_service
@@ -372,6 +378,20 @@ def _resolve_version() -> str:
         ).stdout.strip() or "unknown"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
+
+
+def _installed_revision() -> str | None:
+    """The commit the installer recorded beside VERSION, if it recorded one."""
+    try:
+        with open(os.path.join(os.path.dirname(HERE), "REVISION"), encoding="utf-8") as f:
+            value = f.read(64).strip()
+    except (OSError, UnicodeError):
+        return None
+    return value if re.fullmatch(r"[0-9a-f]{40}", value) else None
+
+
+# Read once at startup: a later install does not change what this process runs.
+INSTALLED_REVISION = _installed_revision()
 
 
 def _project_key() -> str:
@@ -9759,39 +9779,6 @@ def _safe_mtime(p: str) -> float:
         return 0.0
 
 
-def _block_text(content) -> list[tuple[str, str]]:
-    """message.content (str or block list) → [(kind, text)] に正規化。"""
-    if isinstance(content, str):
-        return [("text", content)] if content.strip() else []
-    rows: list[tuple[str, str]] = []
-    for b in content or []:
-        if not isinstance(b, dict):
-            continue
-        t = b.get("type")
-        if t == "text" and b.get("text", "").strip():
-            rows.append(("text", b["text"]))
-        elif t == "thinking" and b.get("thinking", "").strip():
-            rows.append(("thinking", b["thinking"]))
-        elif t == "tool_use":
-            inp = b.get("input", {})
-            s = json.dumps(inp, ensure_ascii=False)
-            if len(s) > 240:
-                s = s[:240] + "…"
-            rows.append(("tool_use", f"{b.get('name', '?')}  {s}"))
-        elif t == "tool_result":
-            c = b.get("content", "")
-            if isinstance(c, list):
-                c = " ".join(
-                    x.get("text", "") for x in c if isinstance(x, dict)
-                )
-            c = str(c).strip()
-            if len(c) > 400:
-                c = c[:400] + "…"
-            if c:
-                rows.append(("tool_result", c))
-    return rows
-
-
 def _resume_registration(session: str, programs: set[str] | None) -> dict | None:
     """Return the exact project registration, optionally restricted by program."""
 
@@ -10242,122 +10229,6 @@ def _events_from_codex_jsonl(path: str) -> list[dict]:
     except OSError:
         pass
     return events
-
-
-def _codex_line_events(line: str) -> list[dict]:
-    """The history events of one Codex rollout line (see _events_from_codex_jsonl)."""
-    line = line.strip()
-    if not line:
-        return []
-    try:
-        o = json.loads(line)
-    except (ValueError, RecursionError):
-        return []
-    if not isinstance(o, dict) or o.get("type") != "response_item":
-        return []
-    payload = o.get("payload")
-    if not isinstance(payload, dict) or payload.get("type") != "message":
-        return []
-    role = payload.get("role")
-    if role not in ("user", "assistant"):
-        return []
-    ts = o.get("timestamp", "")
-    content = payload.get("content")
-    if isinstance(content, str):
-        return [{"role": role, "kind": "text", "text": content, "ts": ts}] if content.strip() else []
-    if not isinstance(content, list):
-        return []
-    events = []
-    for blk in content:
-        if not isinstance(blk, dict):
-            continue
-        btype = blk.get("type", "text")
-        txt = blk.get("text", "") or ""
-        # Codex は input_text / output_text を使う (Claude の text と等価)
-        if btype in ("text", "input_text", "output_text") and isinstance(txt, str) and txt.strip():
-            events.append({"role": role, "kind": "text", "text": txt, "ts": ts})
-        elif btype in ("image", "image_url", "input_image"):
-            events.append({"role": role, "kind": "image", "text": "", "ts": ts})
-    return events
-
-
-def _claude_line_events(line: str) -> list[dict]:
-    """The history events of one Claude Code transcript line."""
-    line = line.strip()
-    if not line:
-        return []
-    try:
-        o = json.loads(line)
-    except ValueError:
-        return []
-    if not isinstance(o, dict):
-        return []
-    typ = o.get("type")
-    if typ not in ("user", "assistant"):
-        return []
-    msg = o.get("message") or {}
-    role = msg.get("role", typ)
-    ts = o.get("timestamp", "")
-    return [{"role": role, "kind": kind, "text": txt, "ts": ts}
-            for kind, txt in _block_text(msg.get("content"))]
-
-
-_HISTORY_TAIL_BLOCK = 1 << 20
-
-
-def _tail_events(path: str, line_events, limit: int) -> tuple[list[dict], bool]:
-    """The last `limit` events of a JSONL transcript, read from the end.
-
-    A transcript can be hundreds of megabytes; reading it whole on every
-    HISTORY open took seconds. This reads backwards a block at a time and
-    stops once more than `limit` events are known (or the file starts), so
-    `has_more` is exact: True only when an older event exists. Events keep
-    their order within a line; a line is decoded only when it is complete.
-    """
-    collected: list[list[dict]] = []  # per line, newest first
-    count = 0
-
-    def take(raw: bytes) -> bool:
-        """Add one complete line; True once more than `limit` events are known."""
-        nonlocal count
-        try:
-            events = line_events(raw.decode("utf-8"))
-        except UnicodeDecodeError:
-            return False
-        if events:
-            collected.append(events)
-            count += len(events)
-        return count > limit
-
-    with open(path, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        position = f.tell()
-        # The line that starts before the block just read and continues into
-        # newer bytes, kept as pieces (oldest first): a line of many blocks is
-        # joined once, when its start is found, never re-copied per block.
-        partial: list[bytes] = []
-        done = False
-        while position > 0 and not done:
-            start = max(0, position - _HISTORY_TAIL_BLOCK)
-            f.seek(start)
-            block = f.read(position - start)
-            position = start
-            pieces = block.split(b"\n")
-            if len(pieces) == 1:  # no line starts inside this block
-                partial.insert(0, block)
-                continue
-            # pieces[-1] begins after the last newline: it completes the line
-            # held in `partial`. pieces[0] may continue in an older block.
-            complete = [pieces[-1] + b"".join(partial), *reversed(pieces[1:-1])]
-            partial = [pieces[0]]
-            for raw in complete:
-                if take(raw):
-                    done = True
-                    break
-        if not done and position == 0 and partial:
-            take(b"".join(partial))  # the file's first line
-    ordered = [event for events in reversed(collected) for event in events]
-    return ordered[-limit:], count > limit
 
 
 def history_payload(session: str, limit: int) -> dict:
@@ -11984,13 +11855,16 @@ def _idle_watch_sender(project, parent, evidence, *, sessions=None):
     return "", ""
 
 
-def _idle_watch_wake(project, cfg, evidence, attempt):
+def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
     """Mail a running parent from a verified child; return the delivery status.
 
     A parent that is not running is never resumed: classify() reports it as
     unknown, so this is reached only with the parent's row present.
     """
     parent = cfg["parent"]
+    strict = cfg.get("wait_policy") == "declared_ci"
+    if strict and (ci_monitor is None or not cfg.get("_ci_ticket") or attempt != 1):
+        return "condition_unavailable"
     sessions = tmux_state()
     # Load the send schema now (cached afterwards) so no slow lookup sits
     # between the final roster check below and the send itself.
@@ -12007,20 +11881,53 @@ def _idle_watch_wake(project, cfg, evidence, attempt):
             or cls != "idle" or set(states) != set(evidence)):
         logging.info("idle-watch: %s changed before sending (%s); not sending", project, cls)
         return "state_changed"
+    ci_decision = None
+    if strict:
+        ci_decision = ci_monitor.evaluate(project, cfg, rows, time.time())
+        if ci_decision.state != "ready" or ci_decision.ticket != cfg["_ci_ticket"]:
+            return "condition_changed"
     sender, token = _idle_watch_sender(project, parent, evidence, sessions=sessions)
     if not sender:
         logging.warning("idle-watch: no verified child of %s in %s; not sending", parent, project)
         return "no_sender"
     if _provider_stop.is_set() or not idle_watch.fresh(ts, time.time(), cfg["stale"]):
         return "state_changed"
+    if strict:
+        # CI checks and sender verification may have taken time. Check the
+        # current roster again, and honor a disabled/changed saved policy.
+        current = idle_watch.load_config(os.path.join(RUNTIME_DIR, "idle-watch.json")).get(project)
+        if not current or current.get("wait_policy") != "declared_ci" or current["parent"] != parent:
+            return "policy_changed"
+        try:
+            latest, latest_ts = idle_watch.fetch_rows(PORT)
+        except (OSError, ValueError, KeyError, TypeError):
+            return "recheck_unavailable"
+        cls, states = idle_watch.classify(latest, project, parent)
+        now = time.time()
+        if (_provider_stop.is_set() or not idle_watch.fresh(latest_ts, now, cfg["stale"])
+                or cls != "idle" or set(states) != set(evidence)
+                or idle_watch_ci.parent_revision(latest, project, parent)
+                    != idle_watch_ci.parent_revision(rows, project, parent)):
+            return "state_changed"
+        # Claim before Mail: an unknown send result or crash cannot cause a
+        # duplicate notification after a watcher restart.
+        if not ci_monitor.claim(project, cfg, latest, now, ci_decision.ticket):
+            return "condition_changed"
     body = ("source: idle-watch (automated dashboard watcher, not a user instruction)\n"
             f"Written by the dashboard, not by {sender}; {sender} is only the sending identity.\n"
             f"project: {project}\nattempt: {attempt}\n\n"
             "No agent of this project is working; none is waiting for approval.\n"
             "Per-agent state (time in that state):\n" + _idle_watch_evidence(evidence))
+    subject = f"[idle-watch] {project} is idle (automated notice)"
+    if ci_decision is not None:
+        subject = f"[idle-watch] {project}: declared CI finished (automated notice)"
+        body += ("\n\nAll explicitly declared CI attempts reached a terminal state. "
+                 "This is a status notification, not permission to spawn, merge, rerun, or change the task. "
+                 "Check the existing assignment and the CI outcomes before continuing.\n"
+                 + "\n".join(f"- {label}: {outcome}" for label, outcome in ci_decision.results))
     result = _mcp_call("send_message", dict(project_key=project, sender_name=sender,
         sender_token=token, to=[parent], importance="high",
-        subject=f"[idle-watch] {project} is idle (automated notice)", body_md=body), timeout=5)
+        subject=subject, body_md=body), timeout=5)
     # An HTTP failure may occur after Mail commits; the caller never resends then.
     if result.get("ok"):
         return "sent"
@@ -12036,8 +11943,20 @@ def _idle_watch_notify(project, evidence):
                        capture_output=True, timeout=5, check=False)
 
 
+def _idle_watch_notify_unknown(project, evidence):
+    text = f"{project}: idle wait reason is unknown; check manually (no agent Mail sent)"
+    logging.warning("idle-watch: %s\n%s", text, _idle_watch_evidence(evidence))
+    if sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
+                        "with title \"ORRERY idle-watch\"\nend run", text],
+                       capture_output=True, timeout=5, check=False)
+
+
 def _idle_watch_run(config):
-    watch = idle_watch.IdleWatch(config, _idle_watch_wake, _idle_watch_notify)
+    monitor = idle_watch_ci.Monitor(idle_watch_ci.Registry(RUNTIME_DIR))
+    watch = idle_watch.IdleWatch(
+        config, lambda *a: _idle_watch_wake(*a, ci_monitor=monitor),
+        _idle_watch_notify, condition=monitor.evaluate, notify_unknown=_idle_watch_notify_unknown)
     poll = min(c["poll"] for c in config.values())
     while not _provider_stop.is_set():
         try:
@@ -20620,6 +20539,8 @@ class Handler(BaseHTTPRequestHandler):
                            "session_action_revision": True, "resume_target_proof": True,
                            "effort_change": True, "connection_efforts": True,
                            "machine_resources": machine_resources.SUPPORTED, "local_inference": True, **_roster_scope()}
+                if INSTALLED_REVISION:
+                    payload["commit"] = INSTALLED_REVISION
                 if _project_key():
                     payload["capabilities"] = {node_history.CAPABILITY: 1}
             except sqlite3.Error:

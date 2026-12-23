@@ -228,6 +228,10 @@ def test_unavailable_exit_capture_is_reported_without_sending_keys(monkeypatch, 
      "EXIT_APPROVAL_WAITING"),
     (("Select Model and Effort\n› 1. fixture\nenter select · esc back\n", 1, 1),
      "EXIT_VIEW_OPEN"),
+    ((" How's the CLI experience so far? Help us improve:\n"
+      " [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
+      "accept-edits · Gemini Helium (High) · high\n\n", 3, 0),
+     "EXIT_FEEDBACK_OPEN"),
     (("Unknown screen\n", 0, 0), "EXIT_INPUT_NOT_FOUND"),
 ])
 def test_exit_explains_captured_refusal_without_sending_keys(monkeypatch, screen, expected):
