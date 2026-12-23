@@ -178,6 +178,20 @@ def test_the_hourly_cap_counts_unknown_outcomes_but_not_refused_ones(open_gatewa
     assert launch(5)[1]["outcome"] == "accepted"
 
 
+@BOTH
+def test_a_failure_whose_cleanup_is_unconfirmed_counts_and_is_announced_once(open_gateway, dashboard, notices, program, prefix):
+    gateway = open_gateway(program, SpawnSettings.from_env(_env(prefix, SPAWN_MAX_PER_HOUR="1")))
+    first, second = _preview(gateway), _preview(gateway)
+    dashboard.spawn_hook = lambda body: (400, {"ok": False, "child_name": body["name"], "cleanup_incomplete": True,
+                                               "cleanup_state": "unknown", "error": "cleanup is unconfirmed"})
+    assert _commit(gateway, first, "launch-key-1")["error"]["code"] == "spawn_failed"
+    assert _commit(gateway, first, "launch-key-1")["outcome"] == "rejected"
+    assert [body for _, body in notices] == ["CuriousNoether may have started in work (claude-opus-5-5)"]
+    dashboard.spawn_hook = None
+    assert _commit(gateway, second, "launch-key-2")["error"]["code"] == "rate_limited"
+    assert len(dashboard.posts()) == 1
+
+
 def test_the_default_cap_is_five_and_chatgpt_has_neither_cap_nor_notice(tmp_path, dashboard):
     from orrery_chatgpt_mcp.config import GatewayConfig
     from orrery_chatgpt_mcp.dashboard import DashboardClient

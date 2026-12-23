@@ -268,7 +268,7 @@ Sources (checked 2026-12-24): [Dots controls](https://learn.chatgpt.com/docs/dot
 ### Limits on the ORRERY side
 
 - Only what was previewed within the last 10 minutes, in an allowed directory, can be started, and each preview can start one agent.
-- The hourly limit also counts launches whose outcome is unknown. Launches known not to have started are not counted.
+- The hourly limit also counts launches whose outcome is unknown and failed launches whose cleanup could not be confirmed. Launches known not to have started are not counted.
 - When the outcome is unknown, the launch is not repeated; its status is looked up instead.
 - Every launch shows a notification on this computer with the connection, agent name, directory alias, and model, never the task text. A notification does not stop a launch, and it is not visible in a Focus mode or on Linux/WSL2 without `notify-send`.
 

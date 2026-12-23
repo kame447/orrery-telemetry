@@ -212,7 +212,7 @@ class SpawnLedger:
             if key in data:
                 return data[key]
             if hourly_limit is not None and sum(
-                    row.get("state") != "rejected" and record["ts"] - row.get("ts", 0) < 3600
+                    _may_have_started(row) and record["ts"] - row.get("ts", 0) < 3600
                     for row in data.values()) >= hourly_limit:
                 raise ToolError("rate_limited", f"this connection already started {hourly_limit} agents within an hour; nothing was started")
             data[key] = record
@@ -259,6 +259,11 @@ def _admission_status(record: dict) -> dict:
     state = record.get("auto_registration")
     return {"state": state if state in ("pending", "registered", "not_registered", "unknown") else "not_registered",
             "reason": _clip(record.get("auto_registration_reason"), 80)}
+
+
+def _may_have_started(record: dict) -> bool:
+    """A refused launch may still be running when the dashboard could not confirm its cleanup."""
+    return record.get("state") != "rejected" or (record.get("result") or {}).get("cleanup_incomplete") is True
 
 
 def _digest(value: str) -> str:
@@ -606,6 +611,8 @@ class SpawnFlow:
             "http_status": status,
         }
         self._ledger.update(ledger_key, state="rejected", result=failure)
+        if failure["cleanup_incomplete"] and self._on_launch is not None:
+            self._on_launch(preview.summary, False)
         raise ToolError("spawn_failed", "the dashboard refused or failed the launch; do not retry blindly", data=failure)
 
     def reconcile_admissions(self, stop: threading.Event | None = None) -> None:
