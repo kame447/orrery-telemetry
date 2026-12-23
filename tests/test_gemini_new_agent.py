@@ -195,6 +195,12 @@ def _gemini_payload(env, **extra) -> dict:
     return payload
 
 
+def test_gemini_refuses_the_codex_only_service_tier(gemini_env):
+    assert server.do_spawn(_gemini_payload(gemini_env, dry_run=True))["ok"] is True
+    result = server.do_spawn(_gemini_payload(gemini_env, dry_run=True, service_tier="priority"))
+    assert result["ok"] is False and result["error"] == "unknown spawn fields: service_tier"
+
+
 def test_gemini_dry_run_does_not_create_handoffs_or_launch(monkeypatch, gemini_env):
     def forbidden(*args, **kwargs):
         pytest.fail(f"Gemini preview attempted a side effect: {args!r}")
