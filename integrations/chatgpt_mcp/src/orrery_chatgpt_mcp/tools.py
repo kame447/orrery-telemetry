@@ -86,7 +86,7 @@ _WEB_URL_OR_PATH = re.compile(rf"""(?ix)
   | /{_PERSONAL_ROOTS}/
 """)
 _PATH_IN_URL = re.compile(rf"(?i)^/|//|[=:#@?&+]/|/{_PERSONAL_ROOTS}/|%2f|%5c|%7e|~")
-_REGISTRATION_TASK = re.compile(r"\s*(?:Claude|Codex|Agent) session in " + re.escape(_PATH_MARK))
+_REGISTRATION_TASK = re.compile(rf"\s*(?:Claude|Codex|Agent) session in(?: {re.escape(_PATH_MARK)}|\s*[./]*\s*\Z)")
 
 
 def _hide_paths(text: str) -> str:

@@ -337,6 +337,13 @@ def test_registration_boilerplate_is_not_a_task(task):
     assert project_agent({"name": "A", "task": task})["task"] is None
 
 
+@pytest.mark.parametrize("cli", ["Claude", "Codex", "Agent"])
+@pytest.mark.parametrize("folder", [" .", " /", " ", "", " ..", " ./"])
+def test_registration_boilerplate_without_a_named_folder_is_not_a_task(cli, folder):
+    # The bootstraps default the folder to "."
+    assert project_agent({"name": "A", "task": f"{cli} session in{folder}"})["task"] is None
+
+
 @pytest.mark.parametrize("path", [
     "/Users/example/private-project",
     "/Users/example/My Private Folder/private-project",
@@ -382,6 +389,8 @@ def test_local_paths_in_a_task_are_hidden(before, path):
     "http://127.0.0.1:8770/api/agents を読む",
     "約~5分、10:30 開始, 50% done",
     "Look at the Claude session in CI",
+    "Claude session in CI stops early",
+    "Codex session in .github is slow",
 ])
 def test_tasks_without_local_paths_are_unchanged(task):
     assert project_agent({"name": "A", "task": task})["task"] == task
