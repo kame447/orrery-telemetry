@@ -106,3 +106,31 @@ def test_footer_rows_have_bounded_count_and_order(rows):
     value = API['compact_readiness']('›\n' + '\n'.join(rows), 'codex')
     assert value['state'] == 'unknown' and value['input_empty'] is None
     assert API['compact_refusal'](value) == 'TMUX_TARGET_NOT_IDLE'
+
+
+# The installed tmux helper is what refuses a compact while Claude is working.
+TMUX_API = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_tmux.py'))
+
+
+@pytest.mark.parametrize('footer,expected', [
+    ('⏵⏵ auto mode on · ⧉ 3 · esc to int…', 'work'),
+    ('⏵⏵ accept edits on · esc to...', 'work'),
+    ('⏵⏵ auto mode on · type esc to int…', 'idle'),
+    ('⏵⏵ auto mode on · esc to cancel…', 'idle'),
+    ('⏵⏵ auto mode on · esc to', 'idle'),
+    ('⏵⏵ auto mode on', 'idle'),
+])
+def test_claude_clipped_interrupt_never_admits_compact_while_working(footer, expected):
+    screen = (
+        '⏺ Running the command.\n'
+        '─────────────────────── StarryGalileo ─\n'
+        '❯ \n'
+        '───────────────────────────────────────\n'
+        '  Local AI | Sonnet 5.5 | ctx: 36% u…\n'
+        f'  {footer}\n'
+    )
+    value = TMUX_API['compact_readiness'](screen, 'claude')
+    assert value == dict(state=expected, input_empty=True, context_used_percent=None)
+    assert TMUX_API['compact_refusal'](value) == (
+        'TMUX_TARGET_NOT_IDLE' if expected == 'work' else None
+    )
