@@ -404,6 +404,22 @@ write_live_session_lease() {
     return 0
 }
 
+# Notices that arrived while this session did not exist were withdrawn by the
+# watcher and are not sent again. Say how many of those are still unread: no
+# subject, sender or id, and nothing is marked read.
+report_unnotified_mail() {
+    local db counts unread unknown
+    db="${AGENTSTACK_MAIL_DB:-$(agentstack_installed_env_value AGENTSTACK_MAIL_DB 2>/dev/null)}"
+    counts="$(AGENTSTACK_MAIL_DB="$db" "${AGENTSTACK_PYTHON:-python3}" "$HOOKS_DIR/../bin/lib/mail_read_state.py" \
+        "$SHELL_REGISTERED_AGENT" "$RUNTIME_DIR/notify-state.json" 2>/dev/null)" || counts="0 1"
+    read -r unread unknown <<< "$counts"
+    if [ "${unread:-0}" -gt 0 ] 2>/dev/null; then
+        echo "停止中に届いて通知されなかった未読が、少なくとも ${unread} 件あります。fetch_inbox で確認してください。"
+    elif [ "${unknown:-0}" -gt 0 ] 2>/dev/null; then
+        echo "停止中に通知されなかった Mail に未読があるか、確認できませんでした。fetch_inbox で確認してください。"
+    fi
+}
+
 # A session registered here never calls register_agent itself, so the
 # PostToolUse writer (mark-agent-registered.sh) never runs for it and no
 # session index is written. Every pre-registered child is such a session, and
@@ -502,6 +518,7 @@ if [ "$MAIL_SERVER_ANSWERING" = 1 ]; then
             echo "実際の raw tool schema が registration_token を受け付ける場合に限り、初回の該当する呼び出しで $RUNTIME_DIR/agent_token_${SHELL_REGISTERED_AGENT} を一度だけ読み、その値を registration_token に渡してください。"
             echo "bound proxy schema なら caller identity/project/token を追加せず、その schema の引数だけで使ってください。"
         fi
+        [ "${SESSION_START_SOURCE:-}" = resume ] && report_unnotified_mail
     elif [ -n "$RESOLVED_AGENT" ]; then
         echo "ORRERY Mail server is running, but shell registration did not complete."
         if [ -n "$SHELL_REGISTRATION_ERROR" ]; then
