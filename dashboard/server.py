@@ -5994,6 +5994,8 @@ def graph_payload(days: float, show_all: bool) -> dict:
             "sig": round(sig, 3) if running else 0.0,
             "ctx_used": context.get("ctx_used", rt.get("ctx_used")),
             "act_state": rt.get("act_state"),
+            "background_shells": (rt.get("background_shells")
+                                  if human_wait.PROGRAMS.get(program) == "claude" else None),
             "provider_stall": _provider_stall_view(name, s) if running else None,
             "ctx_window": context.get("ctx_window", rt.get("ctx_window")),
             "work_disp": rt.get("work_disp"),    # work 中の経過（live）
