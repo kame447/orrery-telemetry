@@ -86,6 +86,8 @@
     <string>__CHILD_RESUME_RETENTION_DAYS__</string>
     <key>AGENTSTACK_CODEX_BIN</key>
     <string>__CODEX_BIN__</string>
+    <key>AGENTSTACK_CODEX_ACCOUNTS_DIR</key>
+    <string>__CODEX_ACCOUNTS_DIR__</string>
     <key>AGENTSTACK_PORTRAITS_DIR</key>
     <string>__PORTRAITS_DIR__</string>
     <key>AGENTSTACK_CUSTOM_PORTRAITS</key>

@@ -179,8 +179,10 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
 
 try:
     from dashboard.quotas import build_default_service as _build_quota_service
+    from dashboard.quotas.codex_accounts import named_codex_providers, history_plugin_enabled
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     from quotas import build_default_service as _build_quota_service
+    from quotas.codex_accounts import named_codex_providers, history_plugin_enabled
 
 # Account quota telemetry is core: it reads what the local Claude and Codex
 # installs already report, so it belongs to the canonical server rather than
@@ -7939,6 +7941,8 @@ def _codex_resume_child_home(
     except module.ResumeStateError as exc:
         raise _ResumeCapabilityError(exc.code, str(exc)) from exc
 
+    if state.get("named_codex_home"):
+        raise _ResumeCapabilityError("config_unrestorable", "Named Codex account resume is not yet supported")
     install_home = os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE)
     source_home = os.path.expanduser(
         os.environ.get("CODEX_HOME", "").strip() or "~/.codex"
@@ -14357,6 +14361,9 @@ def _spawn_picker_fields(has_native: bool) -> dict:
         "dirs": dirs,
         "native_browser_dirs": _native_browser_directories(dirs) if has_native else [],
         "supports_browser_off": True,
+        "codex_accounts": [] if GLOBAL_MODE else [
+            p.provider_name.removeprefix("codex:") for p in named_codex_providers()
+        ],
         "supports_hermes_permission": True,
         "supports_efficient_file_io": not GLOBAL_MODE,
         **_spawn_browser_catalog(),
@@ -15124,9 +15131,13 @@ def _spawn_fields(payload: dict) -> set[str]:
         "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
         "require_spawn_root", "dsh_approval_mode", "hermes_permission", "service_tier",
     }
-    if str(payload.get("provider") or "").strip().lower() == "gemini":
+    provider = str(payload.get("provider") or "").strip().lower()
+    if provider == "gemini":
         allowed.add("resources")
         allowed.remove("service_tier")  # Codex only
+    # Refuse an account choice other providers would silently ignore.
+    if provider == "codex":
+        allowed.add("codex_account")
     return allowed
 
 
@@ -15402,6 +15413,28 @@ def do_spawn(payload: dict) -> dict:
     """
     if not isinstance(payload, dict):
         return {"ok": False, "error": "spawn payload must be an object"}
+    named_account = None
+    if "codex_account" in payload:
+        account_id = payload["codex_account"]
+        if (GLOBAL_MODE or payload.get("provider") != "codex"
+                or payload.get("standalone") is not True or not isinstance(account_id, str)):
+            return {"ok": False, "error": "Named Codex accounts currently require a legacy standalone launch"}
+        named_account = next((p for p in named_codex_providers()
+                              if p.provider_name == "codex:" + account_id), None)
+        if named_account is None:
+            return {"ok": False, "error": "Named Codex account is not registered"}
+        if payload.get("dry_run") is not True:
+            if not history_plugin_enabled(named_account.codex_home):
+                return {"ok": False, "error": "ORRERY history plugin missing or disabled in the selected Codex account. Install/enable it in that account and review /hooks before launching.", "error_code": "named_codex_history_plugin_required"}
+            if not named_account.command:
+                return {"ok": False, "error": "No usable Codex CLI was found for the selected Codex account"}
+            try:
+                # Refuse before registration if the actual login is not the intended account.
+                named_account._reader(named_account.command, timeout=named_account.timeout,
+                                      codex_home=named_account.codex_home,
+                                      expected_email=named_account.expected_email, identity_only=True)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return {"ok": False, "error": "Named Codex account could not be verified"}
     harness = payload.get("harness")
     dsh_approval_mode = None
     hermes_permission = None
@@ -15486,6 +15519,16 @@ def do_spawn(payload: dict) -> dict:
     _request, error = _spawn_request(payload)
     if error:
         return error
+    if provider == "codex" and not GLOBAL_MODE and not _request.get("standalone"):
+        parent_name = _request.get("parent", "")
+        if _valid(parent_name):
+            parent_state = pathlib.Path(RUNTIME_DIR) / "child-agents" / (parent_name + ".json")
+            if parent_state.is_file():
+                try:
+                    if _child_resume_module()._load_state(parent_state).get("named_codex_home"):
+                        return {"ok": False, "error": "Named Codex account delegation is not yet supported"}
+                except (OSError, ValueError):
+                    return {"ok": False, "error": "Parent account could not be verified"}
     if is_native and connection.get('workspace_restricted'):
         directory = _request.get('work_dir') or _request['dir']
         if not _spawn_workspace_allowed(provider, directory):
@@ -15563,7 +15606,13 @@ def do_spawn(payload: dict) -> dict:
     elif provider == "codex":
         try:
             launcher = codex_models.resolve_launcher()
-            catalog = codex_models.resolve_catalog(launcher=launcher)
+            if named_account:
+                if not codex_models.is_model_id(model):
+                    raise ValueError("Choose an explicit Codex model ID for the named account")
+                metadata = codex_models.named_account_model_metadata(named_account.codex_home)
+                catalog = codex_models.ModelCatalog(tuple(metadata), "named_account", metadata)
+            else:
+                catalog = codex_models.resolve_catalog(launcher=launcher)
             model_note = catalog.note if not model else ""
             model = codex_models.normalize_model(model, catalog=catalog)
             effort = codex_models.resolve_effort(model, effort, catalog)
@@ -15575,7 +15624,10 @@ def do_spawn(payload: dict) -> dict:
             script=SPAWN_SCRIPT, effort=effort, model_note=model_note,
             provider_args=("--codex",)
             + (("--service-tier", service_tier) if service_tier else ()) + tools_args,
-            launcher_env=(("AGENTSTACK_CODEX_BIN", launcher.binary),) if launcher.binary else (),
+            launcher_env=((("AGENTSTACK_CODEX_BIN", launcher.binary),) if launcher.binary else ())
+                + ((("CODEX_HOME", str(named_account.codex_home)),
+                    ("AGENTSTACK_NAMED_CODEX_HOME", str(named_account.codex_home)),
+                    ("AGENTSTACK_NAMED_CODEX_ID", payload["codex_account"])) if named_account else ()),
             effort_arg=bool(effort),
         )
     elif is_native:
