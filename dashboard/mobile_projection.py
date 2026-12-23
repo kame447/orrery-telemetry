@@ -466,6 +466,7 @@ class SnapshotStore:
         self._publish_seq = 0
         self._published = OrderedDict()
         self._published_records = OrderedDict()
+        self._published_names = {}
 
     def _refresh_due(self, key, now):
         part = self._parts.get(key, {})
@@ -578,10 +579,12 @@ class SnapshotStore:
                 next_seq += 1
                 published[cached_window] = composed
                 records[cached_window] = (composed, current_instance, next_seq)
+        names = {key: frozenset(a['name'] for a in record[0]['agents']) for key, record in records.items()}
         with self._publish_lock:
             self._publish_seq = next_seq
             self._published = published
             self._published_records = records
+            self._published_names = names
         if evicted is not None:
             self._parts.pop('mail:' + evicted, None)
 
@@ -630,12 +633,11 @@ class SnapshotStore:
     def known_name(self,nm):
         """A name in any published roster; never a path or provider lookup."""
         with self._publish_lock:
-            records = list(self._published_records.values())
-        return any(any(a['name']==nm for a in r[0]['agents']) for r in records)
+            return any(nm in names for names in self._published_names.values())
 
     def known_agent(self,window,nm):
-        record=self.published_record(window)
-        return bool(record and any(a['name']==nm for a in record[0]['agents']))
+        with self._publish_lock:
+            return nm in self._published_names.get(window, ())
 
     def published_record(self, window):
         """Return the atomic (payload, mail_instance, generation) record for window, or None."""
