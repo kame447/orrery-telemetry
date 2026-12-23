@@ -238,7 +238,6 @@ def http_dashboard():
 
 def test_http_admission_and_fixed_payloads(monkeypatch, lease):
     mode, power, _ = lease
-    monkeypatch.setattr(server, 'GLOBAL_MODE', False)
     monkeypatch.setattr(server, '_travel_service', lambda: mode)
     monkeypatch.setenv('AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS', 'http://lan.example')
 
