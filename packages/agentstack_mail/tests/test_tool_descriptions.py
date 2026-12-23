@@ -57,5 +57,4 @@ def test_tools_list_stays_inside_the_token_budget() -> None:
     # docstring-publishing behavior sneak back (one regression re-adds ~1 KB
     # per tool, which blows through this immediately).
     assert descriptions < 8_000, f"published descriptions grew to {descriptions:,} B"
-    # 26,000 -> 26,500: fetch_inbox gained three paging/state arguments (#474).
-    assert total < 26_500, f"tools/list grew to {total:,} B"
+    assert total < 26_000, f"tools/list grew to {total:,} B"

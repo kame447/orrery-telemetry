@@ -23,10 +23,18 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
     {
         "acknowledge_message": "Acknowledge a message with ack_required=true.",
         "ensure_project": "Get or create a project before registration. All agents must use the same absolute path as human_key.",
-        "fetch_inbox": "List messages without marking them read or acknowledged. since_id/before_id are exclusive; before_id pages to older mail, highest ID first. limit caps at 1000. unacked_only: unacknowledged ACK requests only; otherwise use unread_only. Include bodies only for incomplete notifications.",
+        "fetch_inbox": (
+            "List messages; never marks read/ack. since_id, before_id are "
+            "exclusive; before_id pages older by ID. limit<=1000. unacked_only: "
+            "pending ACK requests (else unread_only). Bodies only if a "
+            "notification was incomplete."
+        ),
         "fetch_summary": "Check unread and urgent counts with short previews.",
         "fetch_topic": "List recent messages tagged with a project topic.",
-        "file_reservation_paths": "Reserve project paths or globs before edits (exclusive=true, ttl_seconds >= 600). Check conflicts. Coordinate or wait for others' exclusive leases to expire.",
+        "file_reservation_paths": (
+            "Reserve paths/globs before edits (exclusive=true, ttl_seconds >= 600). "
+            "On conflict, coordinate or wait."
+        ),
         "health_check": "Check service and database readiness.",
         "show_files": DIRECT_DESCRIPTION,
         "send_sticker": "Non-sensitive question or answer sticker; also ask in chat. Stable request_id per file. Safe readable absolute path only (Finder reveal on local Mac). Replies go to the verified sender; closing never answers. Answered elsewhere? Reuse request_id with close=true.",
@@ -40,13 +48,10 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
         "macro_start_session": "Ensure the project, register the agent and summarize its inbox.",
         "mark_message_read": "Mark a message as read.",
         "register_agent": (
-            "Register this session as an agent, or refresh an existing "
-            "agent's program/model/task_description and last_active. If "
-            "AGENT_NAME is set in your environment, pass it as name verbatim "
-            "— any name is accepted (passthrough mode; do not second-guess "
-            "naming-format warnings). Omit name to have one generated. Pass "
-            "registration_token when you hold one; the server returns the "
-            "token to keep for retire_agent."
+            "Register or refresh this agent (program, model, task_description, "
+            "last_active). Pass env AGENT_NAME verbatim as name (any accepted; "
+            "ignore naming warnings); omit to generate one. Pass "
+            "registration_token if held; keep the returned one for retire_agent."
         ),
         "release_file_reservations": (
             "Release file reservations you hold, by paths or all. Args: "
@@ -66,9 +71,8 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
             "agent_name, requester, accept."
         ),
         "retire_agent": (
-            "Retire an agent when its work is done so the roster stays "
-            "truthful. Args: project_key, agent_name; pass registration_token "
-            "if you hold one. Message history is preserved."
+            "Retire a finished agent; history is kept. Args: project_key, "
+            "agent_name, registration_token if held."
         ),
         "send_message": "Send Markdown to agents (to/cc/bcc). Share paths and a short summary, never whole files.",
         "set_contact_policy": (
@@ -76,11 +80,8 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
             "block_all. Args: project_key, agent_name, policy."
         ),
         "unretire_agent": (
-            "Restore a retired agent to active status so it accepts new "
-            "messages again. Args: project_key, agent_name, "
-            "registration_token (optional; pass it if you hold it). Use when "
-            "an agent is alive but the roster says retired — activity "
-            "recorded after retired_at is the signature."
+            "Restore a live agent shown as retired (activity after retired_at). "
+            "Args: project_key, agent_name, optional registration_token."
         ),
         "whois": (
             "Agent by exact name: program, model, task, last_active. "
