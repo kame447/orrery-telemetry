@@ -237,14 +237,14 @@ def test_unavailable_exit_capture_is_reported_without_sending_keys(monkeypatch, 
 def test_exit_explains_captured_refusal_without_sending_keys(monkeypatch, screen, expected):
     server = _load_server()
     result, sent = _run_exit(monkeypatch, server, "bash", _WSL_TREE, "agent", screen=screen)
-    runtime = server._MODE_API["runtime_tmux_api"]()
+    runtime = server._runtime_tmux_api()
     assert not result["ok"] and sent == []
     assert result["error"] == runtime[expected], result
 
 
 def test_exit_model_picker_diagnostic_requires_current_complete_menu():
     from types import SimpleNamespace
-    runtime = _load_server()._MODE_API["runtime_tmux_api"]()
+    runtime = _load_server()._runtime_tmux_api()
     view = SimpleNamespace(slash_view=False, editor=False)
     diagnostic = runtime["exit_input_diagnostic"]
     picker = ["Select a model", "> 1. Model A", "2. Model B",

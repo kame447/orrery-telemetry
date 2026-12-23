@@ -276,7 +276,6 @@ def test_closed_http_requires_local_origin_and_cancels_before_consent(monkeypatc
     native, jobs = MockClient(), []
     modes = TravelModes(TravelMode(None, lambda: True), native, lambda: True, spawn=jobs.append)
     modes.closed.watch = False
-    monkeypatch.setattr(server, 'GLOBAL_MODE', False)
     monkeypatch.setattr(server, '_travel_service', lambda: modes)
 
     def request(port, method, payload=None, origin='local'):
