@@ -429,6 +429,28 @@ def test_agent_list_and_lookup_hide_task_paths(make_gateway, keys, dashboard):
     assert "/Users/x" not in json.dumps(listed)
 
 
+def test_agent_list_and_lookup_return_only_the_role_and_its_time(make_gateway, keys, dashboard):
+    config, _ = make_gateway()
+    dashboard.agents[0]["annot"] = {"role": "review /Users/x/private-project", "role_updated_at": 1000,
+                                    "group": "secret-group", "task": "secret-override"}
+    dashboard.agents[1]["annot"] = {"role": "builder", "group": ""}  # saved before times were kept
+    listed = call(config, keys.mint(), "orrery_list_agents", {"running_only": False})
+    assert [(a["role"], a["role_updated_at"]) for a in listed["structuredContent"]["agents"]] == [
+        ("review [path]", 1000), ("builder", None)]
+    one = call(config, keys.mint(), "orrery_get_agent", {"name": "WindyFermi"})
+    assert one["structuredContent"]["agent"]["role"] == "review [path]"
+    assert one["structuredContent"]["agent"]["role_updated_at"] == 1000
+    blob = json.dumps([listed, one])
+    for leaked in ("/Users/x", "secret-group", "secret-override"):
+        assert leaked not in blob
+
+
+@pytest.mark.parametrize("annot", [None, {}, {"role": "", "role_updated_at": 1000}, {"task": "only a task"}])
+def test_agent_without_a_role_has_no_role_time(annot):
+    agent = project_agent({"name": "A", "annot": annot})
+    assert agent["role"] is None and agent["role_updated_at"] is None
+
+
 def test_agent_list_includes_history_only_when_requested(make_gateway, keys, dashboard):
     dashboard.agents.extend([
         {"name": "FinishedCurie", "category": "finished", "running": False, "last_active": 90},
