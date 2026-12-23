@@ -311,14 +311,18 @@ def test_read_tools_and_spawn_hidden_when_disabled(make_gateway, keys, dashboard
     assert dashboard.posts(real_only=False) == []
 
 
-def test_agent_projection_drops_internal_fields(make_gateway, keys):
+def test_agent_projection_drops_internal_fields(make_gateway, keys, dashboard):
     config, _ = make_gateway()
+    next(a for a in dashboard.agents if a["name"] == "WindyFermi")["deliv"] = 3
     result = call(config, keys.mint(), "orrery_list_agents", {"running_only": False})
     agents = result["structuredContent"]["agents"]
     assert [a["name"] for a in agents] == ["WindyFermi", "IdleBohr"]  # terminals excluded
     blob = json.dumps(result)
     for leaked in ("secret-flag", "pane title", "transcript", "/Users/x", "internal"):
         assert leaked not in blob
+    # Dashboard "deliv" counts deliverable logs, not undelivered Mail.
+    assert agents[0]["deliverables_count"] == 3
+    assert "pending_deliveries" not in agents[0]
     idle = agents[1]
     assert idle["activity"] is None  # unknown values stay unknown
     assert len(idle["task"]) <= 301
