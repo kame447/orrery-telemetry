@@ -13,7 +13,7 @@ When no agent of a project is working, the dashboard notifies the running parent
 
 ## Behavior
 
-Each sample is one of: `busy` (any member `work`), `idle` (all `wait`), `blocked` (no `work`, at least one `ask`), `unknown`. Only `idle` and `blocked` can act, after `samples` consecutive samples spanning `seconds`.
+Each sample is one of: `busy` (any member `work`), `idle` (all `wait`), `background` (all `wait`, at least one member with a background shell), `blocked` (no `work`, at least one `ask`), `unknown`. Only `idle` and `blocked` can act, after `samples` consecutive samples spanning `seconds`.
 
 The sample is `unknown`, and nothing is sent (fail-closed), when:
 
@@ -45,6 +45,7 @@ No identity is created.
 
 ## Limitations
 
+- While a member's Claude Code footer shows a background shell, the project is not `idle`, and neither the parent nor the local user is notified. A shell that never ends, such as a development server, holds the notice until that shell is stopped. Check the member's screen or `background_shells` in `/api/agents`. Background work of Codex and other harnesses is not counted.
 - If the parent has stopped, nothing happens; a person resumes the parent.
 - It never fires when the parent is not registered in this project, or when the parent's name is also registered in another project.
 - The decision depends on `act_state` read from the tmux screen; a project with an agent whose screen cannot be classified never fires.

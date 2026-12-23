@@ -4389,6 +4389,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "provider_stall": _provider_stall_view(name, s) if running else None,
                 "work_disp": rt.get("work_disp"),
                 "last_disp": rt.get("last_disp"),
+                # Read from the Claude Code footer only; null is unknown, not zero.
+                "background_shells": (rt.get("background_shells")
+                                      if human_wait.PROGRAMS.get(program) == "claude" else None),
                 "task": (m or {}).get("task", ""),
                 "instruction": mail_instr.get(name),
                 "deliv": len(didx.get(name, [])),
@@ -12642,6 +12645,35 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     return current_modal_activity(current) or unknown, ""
 
 
+_CLAUDE_BOX_RULE = re.compile(r"[─━]{8,}(?: +[^─━\s][^\n]*? +[─━]+)?")
+
+
+def _claude_background_shells(text: str) -> int | None:
+    """Background shells counted in the footer under the current input box.
+
+    None means the footer could not be read; only a recognized footer without
+    a shell entry is zero. Text above the input box is never counted.
+    """
+    rows = text.splitlines()
+    rules = [i for i, row in enumerate(rows) if _CLAUDE_BOX_RULE.fullmatch(row.strip())]
+    if len(rules) < 2 or not rows[rules[-2] + 1].startswith("❯"):
+        return None
+    footer = [row.rstrip() for row in rows[rules[-1] + 1:] if row.strip()]
+    if any(row.startswith(("⏺", "❯", "✻")) for row in footer):
+        return None
+    count = None
+    for row in (row.strip() for row in footer):
+        if not (row.startswith(("⏵⏵", "⏸")) or "↓ to manage" in row or "? for shortcuts" in row):
+            continue
+        for segment in row.split(" · "):
+            if found := re.fullmatch(r"(?:(?:⏵⏵|⏸).* )?(\d+) shells?", segment.strip()):
+                return int(found.group(1))
+        if "shell" in row or row.endswith("…"):
+            return None
+        count = 0
+    return count
+
+
 def _parse_runtime(text: str, *, current_activity=None) -> dict:
     """ペイン文字列 → runtime 値。現在の操作領域から動作状態を読む。"""
     m = _CTX_RE.search(text)
@@ -12690,7 +12722,8 @@ def _parse_runtime(text: str, *, current_activity=None) -> dict:
             _, last_disp = _dur(int(h or 0), int(m or 0), int(s))
     result = {"ctx_used": ctx_used, "act_state": act,
               "ctx_window": ctx_window, "work_secs": work_secs,
-              "work_disp": work_disp, "last_disp": last_disp, "pane_model": pane_model}
+              "work_disp": work_disp, "last_disp": last_disp, "pane_model": pane_model,
+              "background_shells": _claude_background_shells(text)}
     phase = reader_compaction(text, ("claude", "codex"))
     if phase:
         result["_reader_compaction"] = phase
@@ -12886,7 +12919,7 @@ def _agent_runtime(
             return hit[2]
     out = {"ctx_used": None, "act_state": None, "ctx_window": None,
            "work_secs": None, "work_disp": None, "last_disp": None,
-           "pane_model": None}
+           "pane_model": None, "background_shells": None}
     observed = {}
     if _valid(session):
         try:

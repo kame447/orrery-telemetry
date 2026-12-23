@@ -457,6 +457,8 @@ The optional `under` parameter sets the starting directory. It accepts an existi
 
 `last_active` is the time of the last recorded activity. From API 57, running legacy tmux agents use the newest of the tmux session, Mail activity, and verified conversation timestamps. Claude, Codex, dsh and Antigravity use the bound transcript file's modification time. Hermes uses the latest recorded message in the bound SQLite session. Without a verified, readable timestamp, the tmux and Mail timestamps still apply. `last_active_rel` gives the relative age. Use `running` and nullable `act_state` to read the current state. Running rows report `act_state=work` even when elapsed time and context usage are unavailable. The last event can stay old while a long operation writes no record.
 
+`background_shells` on a running row is the number of background shells shown under the current Claude Code input box. It is `0` when that footer shows none, and `null` when the footer cannot be read or the harness is not Claude Code. `act_state` is unchanged. The ChatGPT MCP agent list returns the same number only, never command text.
+
 ### Agent runtime details (legacy, API 41)
 
 Legacy agent rows include these display fields in both the full roster and `scope=live`. Values without evidence are `null`. Read the existing `annot.role` for the role and `ctx_used` for context usage.

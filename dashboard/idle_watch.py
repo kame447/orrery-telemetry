@@ -64,7 +64,7 @@ def fetch_rows(port, timeout=20):
 
 
 def classify(rows, project, parent):
-    """Return (class, states). class: busy | idle | blocked | unknown.
+    """Return (class, states). class: busy | idle | background | blocked | unknown.
 
     Members are the project's rows; the parent must be one of them. The
     result is unknown, never idle, when: the parent row is absent, not
@@ -73,9 +73,10 @@ def classify(rows, project, parent):
     a member is not running (liveness unknown) or is
     retired; a Mail-linked row of unknown project (e.g. a name registered in
     several projects) is anything but a running `wait`; or any member state
-    is other than work/wait/ask.
+    is other than work/wait/ask. A member with a background shell running
+    makes an otherwise idle project `background`, which is never notified.
     """
-    states, parent_seen = {}, False
+    states, parent_seen, shells = {}, False, False
     for row in rows:
         name, key = row.get("name"), row.get("project_key")
         if name == parent:
@@ -94,11 +95,15 @@ def classify(rows, project, parent):
         if not row.get("running") or row.get("retired_but_alive"):
             return "unknown", {}
         states[name] = row.get("act_state")
+        count = row.get("background_shells")
+        shells = shells or (type(count) is int and count > 0)
     if "work" in states.values():
         return "busy", states
     if not parent_seen or any(s not in ("wait", "ask") for s in states.values()):
         return "unknown", states
-    return ("blocked" if "ask" in states.values() else "idle"), states
+    if "ask" in states.values():
+        return "blocked", states
+    return ("background" if shells else "idle"), states
 
 
 def fresh(ts, now, stale):
