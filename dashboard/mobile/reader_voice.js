@@ -33,16 +33,11 @@
  function validLanguage(value){
   return value==='auto'||value==='ja'||value==='en'?value:'';
  }
- function browserDefaultLanguage(){
-  try{
-   const first=navigator.languages?.[0]||navigator.language||'';
-   return /^ja(?:$|[-_])/i.test(String(first))?'ja':'';
-  }catch(_){return ''}
- }
  function create(reader){
   let session=null,dock,mic,placeMic,notice='',details=false,rate=10,memory='';
+  // Fork difference from upstream: the browser's language does not pick one. Unset sends nothing.
   function currentLanguage(){
-   try{return validLanguage(localStorage.getItem(LANGUAGE_KEY))||memory||browserDefaultLanguage()}catch(_){return memory||browserDefaultLanguage()}
+   try{return validLanguage(localStorage.getItem(LANGUAGE_KEY))||memory}catch(_){return memory}
   }
   function saveLanguage(value){
    try{localStorage.setItem(LANGUAGE_KEY,value);memory=''}catch(_){memory=value}
@@ -101,7 +96,7 @@
     const langGroup=element('div','voice-languages');
     langGroup.setAttribute('role','group');
     langGroup.setAttribute('aria-label','Language');
-    const language=currentLanguage();
+    const language=currentLanguage()||'auto';
     function chooseLanguage(code){
      if(!valid(s)||!validLanguage(code))return;
      const changed=currentLanguage()!==code;
