@@ -52,6 +52,7 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | POST | `/api/local-inference/action` | `{action, model?, idle_seconds?}` | Load, unload, or configure idle unloading (API 86) |
 | GET | `/api/peer-snapshot` | none | Peer machines, agents, messages, and `parent_party` (API 73) |
 | GET / POST | `/api/computer-use` | Operator capability | [Launch permission](#computer-use-api) |
+| GET | `/api/unpushed-work` | `name` | One agent's unpushed work: folder names from its file reservations and commit counts, never paths. `known: false` when it has no reservation. Only a cockpit page on this computer may read it (standard Dashboard only) |
 | GET | `/api/agents/<name>/history-binding` | none | `{ok, agent}` (one agent's conversation-record binding, API 36) |
 | GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |
