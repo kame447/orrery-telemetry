@@ -9490,10 +9490,11 @@ def _rebuild_codex_child_home(
         "--screen-generation",
         secrets.token_hex(16),
     ]
+    environment = _without_account_keys(os.environ) if named else os.environ
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, timeout=30, check=False,
-            env={**os.environ, "AGENTSTACK_TOOLS_CHANGE_GENERATION": _child_resume_module().tools_change_generation(),
+            env={**environment, "AGENTSTACK_TOOLS_CHANGE_GENERATION": _child_resume_module().tools_change_generation(),
                  **({"AGENTSTACK_NAMED_CODEX_HOME": named[0], "AGENTSTACK_NAMED_CODEX_ID": named[1],
                      "AGENTSTACK_CODEX_BIN": named[2]} if named else {})},
         )
@@ -9707,6 +9708,9 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
         generation = _child_resume_module().tools_change_generation()
         if generation:
             launch_prefix += f'export AGENTSTACK_TOOLS_CHANGE_GENERATION={shlex.quote(generation)}; '
+        if named:
+            # As at spawn: bootstrap, Codex and cleanup get no inherited key.
+            launch_prefix += 'unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN; '
         child_home_env = (
             f'export CODEX_HOME={shlex.quote(child_home)}; '
             f'export CODEX_SHARED_CODEX_DIR={shlex.quote(child_home)}; '
@@ -9729,9 +9733,6 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
             f'env -u OPENAI_API_KEY {shlex.quote(named[2]) if named else "codex"} resume {sid} '
             f'-C {shlex.quote(cwd)} {launch_flags}'
         )
-        if named:
-            # As at spawn: an inherited key must not replace the account login.
-            resume_command = f'unset CODEX_API_KEY CODEX_ACCESS_TOKEN; {resume_command}'
         if ego_prefix:
             resume_command = f'({ego_prefix}{resume_command})'
         inner = (
@@ -15453,6 +15454,14 @@ def _retained_named_codex_account(state: dict):
     return account
 
 
+_ACCOUNT_KEY_VARIABLES = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
+
+
+def _without_account_keys(environment) -> dict[str, str]:
+    """What a named account's processes get: no key that could replace its login."""
+    return {key: value for key, value in environment.items() if key not in _ACCOUNT_KEY_VARIABLES}
+
+
 def _codex_resume_cli(session: str) -> str:
     """The CLI a resume would run, or "". A named child uses the verified one."""
     state = _card_private_mapping(Path(RUNTIME_DIR) / "child-agents" / f"{session}.json")
@@ -16348,6 +16357,8 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     env = os.environ.copy()
     # Provider values first: the identity/context keys below always win.
     env.update(_spawn_env_overrides(payload, spec))
+    if "AGENTSTACK_NAMED_CODEX_HOME" in dict(spec.launcher_env):
+        env = _without_account_keys(env)
     if env.get("AGENTSTACK_EGO_SHIM_DIR"):
         scrub = getattr(_resume_child_tools(), "ego_launch_environment", None)
         if scrub:

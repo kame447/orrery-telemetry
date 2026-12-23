@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+from os import environ
 from pathlib import Path
 import re
 import selectors
@@ -76,6 +77,7 @@ class LauncherPolicy:
 
 _VERSION_CACHE: dict[tuple, tuple[float, LauncherPolicy, tuple]] = {}
 _VERSION_LOCK = threading.Lock()
+_ACCOUNT_KEY_VARIABLES = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 
 
 def _file_identity(path: str | Path) -> tuple:
@@ -90,7 +92,12 @@ def _file_identity(path: str | Path) -> tuple:
 def _capture(command: list[str], timeout: float) -> bytes | None:
     process = None
     try:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+        # A version probe needs no key, and a named account must not be handed one.
+        environment = None
+        if any(key in environ for key in _ACCOUNT_KEY_VARIABLES):
+            environment = {key: value for key, value in environ.items()
+                           if key not in _ACCOUNT_KEY_VARIABLES}
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, env=environment,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    start_new_session=os.name == "posix")
         output, _ = process.communicate(timeout=timeout)

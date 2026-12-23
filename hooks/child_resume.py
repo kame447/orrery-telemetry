@@ -2742,7 +2742,11 @@ def _observed_local_hook_trust(home: Path, cwd: Path) -> list[dict]:
     binary = os.environ.get("AGENTSTACK_CODEX_BIN") or shutil.which("codex")
     if not binary:
         return []
-    with api["AppServer"](binary, home, cwd, timeout=5) as server:
+    environment = dict(os.environ)
+    if (home / "account.json").is_file():  # a named account gets no inherited key
+        for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+            environment.pop(key, None)
+    with api["AppServer"](binary, home, cwd, timeout=5, environment=environment) as server:
         reply = server.request("hooks/list", {"cwds": [str(cwd)]})
     data = reply.get("data")
     if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0].get("hooks"), list):

@@ -8,6 +8,10 @@ if [[ -n "${AGENTSTACK_NAMED_CODEX_CHILD:-}" ]]; then
     echo "Error: named Codex account child delegation is not yet supported" >&2
     exit 1
 fi
+# A named account runs on its own login: nothing this launch starts gets a key.
+if [[ -n "${AGENTSTACK_NAMED_CODEX_HOME:-}" ]]; then
+    unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN
+fi
 
 # A child can launch another managed child. Its private browser directory
 # must not follow the launcher into a new tmux session.
@@ -4118,7 +4122,7 @@ ${TASK}"
                     exit 1
                 fi
                 rm -f "$AGENTSTACK_CODEX_PROMPT_FILE"
-                if [[ -n "${AGENTSTACK_NAMED_CODEX_CHILD:-}" ]]; then unset CODEX_API_KEY CODEX_ACCESS_TOKEN; fi
+                if [[ -n "${AGENTSTACK_NAMED_CODEX_CHILD:-}" ]]; then unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN; fi
                 env -u OPENAI_API_KEY "$AGENTSTACK_CODEX_BIN" -C "$PWD" $(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS") -c check_for_update_on_startup=false \
                     "${EXTRA_ARGS[@]}" --model "$AGENTSTACK_CODEX_MODEL" -- "$AGENTSTACK_CODEX_TASK"
                 /bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"
@@ -5039,7 +5043,7 @@ elif [[ "$USE_CODEX" == true ]]; then
                 exit 1
             fi
             rm -f "$AGENTSTACK_CODEX_PROMPT_FILE"
-            if [[ -n "${AGENTSTACK_NAMED_CODEX_CHILD:-}" ]]; then unset CODEX_API_KEY CODEX_ACCESS_TOKEN; fi
+            if [[ -n "${AGENTSTACK_NAMED_CODEX_CHILD:-}" ]]; then unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN; fi
             env -u OPENAI_API_KEY "$AGENTSTACK_CODEX_BIN" -C "$PWD" $(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS") -c check_for_update_on_startup=false \
                 "${EXTRA_ARGS[@]}" --model "$AGENTSTACK_CODEX_MODEL" -- "$AGENTSTACK_CODEX_TASK"
             /bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"
