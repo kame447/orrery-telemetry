@@ -1,12 +1,11 @@
-"""Launches from a bound dot or Muse: off by default, one connection, capped and announced."""
+"""Launches from a bound dot or Muse: off by default, one connection."""
 from __future__ import annotations
 
-import time
 from unittest import mock
 
 import pytest
 
-from orrery_chatgpt_mcp import dot_server, dot_spawn, dot_tools
+from orrery_chatgpt_mcp import dot_server, dot_tools
 from orrery_chatgpt_mcp.dot_binding import load_binding, load_connection, write_binding_profile
 from orrery_chatgpt_mcp.dot_server import DotGateway
 from orrery_chatgpt_mcp.dot_spawn import SpawnSettings
@@ -14,20 +13,12 @@ from orrery_chatgpt_mcp.model import ToolError
 from orrery_chatgpt_mcp.readonly_server import Config, ConfigurationError, pair
 from dot_test_support import PROJECT, StubRuntime, connection_profile, private_dir
 
-REAL_NOTIFY = dot_spawn._notify
 BOTH = pytest.mark.parametrize("program,prefix", [("orrery-dot", "ORRERY_DOT"), ("orrery-muse", "ORRERY_MUSE")])
 
 
 def _env(prefix, **changes):
     values = {"ENABLE_SPAWN": "1", "SPAWN_DIRS": "work=/srv/work", "SPAWN_APPROVAL": "chat", **changes}
     return {f"{prefix}_{name}": value for name, value in values.items() if value is not None}
-
-
-@pytest.fixture(autouse=True)
-def notices(monkeypatch):
-    shown = []
-    monkeypatch.setattr(dot_spawn, "_notify", lambda title, body: shown.append((title, body)))
-    return shown
 
 
 @pytest.fixture
@@ -77,7 +68,7 @@ def test_launching_is_off_by_default_and_chatgpt_settings_do_not_enable_it():
 @pytest.mark.parametrize("changes", [
     {"SPAWN_APPROVAL": None}, {"SPAWN_APPROVAL": "local"}, {"SPAWN_APPROVAL": "Chat"},
     {"SPAWN_DIRS": None}, {"SPAWN_DIRS": "work"}, {"SPAWN_DIRS": "work=relative"}, {"SPAWN_DIRS": "Bad Name=/srv"},
-    {"ENABLE_SPAWN": "yes"}, {"SPAWN_MAX_PER_HOUR": "0"}, {"SPAWN_MAX_PER_HOUR": "21"}, {"SPAWN_MAX_PER_HOUR": "many"},
+    {"ENABLE_SPAWN": "yes"},
 ])
 def test_an_incomplete_or_unknown_setting_is_refused(program, prefix, changes):
     with pytest.raises(ConfigurationError, match=prefix):
@@ -115,7 +106,7 @@ def _commit(gateway, preview, key):
 
 
 @BOTH
-def test_a_previewed_agent_starts_once_and_is_announced_without_its_task(open_gateway, dashboard, notices, program, prefix):
+def test_a_previewed_agent_starts_once(open_gateway, dashboard, program, prefix):
     gateway = open_gateway(program, SpawnSettings.from_env(_env(prefix)))
     tools = _tools(gateway)
     assert [name for name in tools if "spawn" in name] == [
@@ -126,7 +117,7 @@ def test_a_previewed_agent_starts_once_and_is_announced_without_its_task(open_ga
 
     preview = _preview(gateway)
     assert preview["launch"]["name"] == "CuriousNoether" and "/srv/work" not in str(preview)
-    assert "approval" not in preview and dashboard.posts() == [] and notices == []
+    assert "approval" not in preview and dashboard.posts() == []
 
     first = _commit(gateway, preview, "launch-key-1")
     assert first["outcome"] == "accepted" and "/srv/work" not in str(first)
@@ -134,14 +125,12 @@ def test_a_previewed_agent_starts_once_and_is_announced_without_its_task(open_ga
     assert _commit(gateway, preview, "launch-key-2")["error"]["code"] == "preview_consumed"
     assert [(body["name"], body["dir"], body["task"]) for body in dashboard.posts()] == [
         ("CuriousNoether", "/srv/work", "Read the notes")]
-    label = {"orrery-dot": "Dots", "orrery-muse": "Muse"}[program]
-    assert notices == [(f"ORRERY launch from {label}", "CuriousNoether is starting in work (claude-opus-5-5)")]
 
     dashboard.spawn_status["CuriousNoether"] = {"ok": True, "name": "CuriousNoether", "state": "ready", "age": 1.0}
     assert _call(gateway, "orrery_spawn_status", {"name": "CuriousNoether"})["launch"]["state"] == "ready"
 
 
-def test_an_unknown_outcome_is_announced_named_and_never_sent_again(open_gateway, dashboard, notices):
+def test_an_unknown_outcome_is_named_and_never_sent_again(open_gateway, dashboard):
     gateway = open_gateway("orrery-dot", SpawnSettings.from_env(_env("ORRERY_DOT")))
     dashboard.spawn_mode = "drop"
     preview = _preview(gateway)
@@ -150,74 +139,6 @@ def test_an_unknown_outcome_is_announced_named_and_never_sent_again(open_gateway
     again = _commit(gateway, preview, "launch-key-1")
     assert again["outcome"] == "unknown" and again["reconciliation"]["state"] == "observed"
     assert len(dashboard.posts()) == 1
-    assert [body for _, body in notices] == ["CuriousNoether may have started in work (claude-opus-5-5)"]
-
-
-def test_the_hourly_cap_counts_unknown_outcomes_but_not_refused_ones(open_gateway, dashboard, notices):
-    gateway = open_gateway("orrery-dot", SpawnSettings.from_env(_env("ORRERY_DOT", SPAWN_MAX_PER_HOUR="2")))
-    now = [time.time()]
-    flow = gateway.provider.spawn._registry._spawn
-    flow._clock = lambda: now[0]
-
-    def launch(number, mode="ok"):
-        dashboard.spawn_mode = mode
-        dashboard.names_taken.discard("CuriousNoether")
-        preview = _preview(gateway)
-        return preview, _commit(gateway, preview, f"launch-key-{number}")
-
-    assert launch(1, "fail")[1]["error"]["code"] == "spawn_failed"
-    assert launch(2, "drop")[1]["error"]["code"] == "outcome_unknown"
-    assert launch(3)[1]["outcome"] == "accepted"
-    sent = len(dashboard.posts())
-    preview, refused = launch(4)
-    assert refused["error"]["code"] == "rate_limited"
-    assert len(dashboard.posts()) == sent and len(notices) == 2
-
-    assert _commit(gateway, preview, "launch-key-4")["error"]["code"] == "rate_limited"
-    now[0] += 3600
-    assert launch(5)[1]["outcome"] == "accepted"
-
-
-@BOTH
-def test_a_failure_whose_cleanup_is_unconfirmed_counts_and_is_announced_once(open_gateway, dashboard, notices, program, prefix):
-    gateway = open_gateway(program, SpawnSettings.from_env(_env(prefix, SPAWN_MAX_PER_HOUR="1")))
-    first, second = _preview(gateway), _preview(gateway)
-    dashboard.spawn_hook = lambda body: (400, {"ok": False, "child_name": body["name"], "cleanup_incomplete": True,
-                                               "cleanup_state": "unknown", "error": "cleanup is unconfirmed"})
-    assert _commit(gateway, first, "launch-key-1")["error"]["code"] == "spawn_failed"
-    assert _commit(gateway, first, "launch-key-1")["outcome"] == "rejected"
-    assert [body for _, body in notices] == ["CuriousNoether may have started in work (claude-opus-5-5)"]
-    dashboard.spawn_hook = None
-    assert _commit(gateway, second, "launch-key-2")["error"]["code"] == "rate_limited"
-    assert len(dashboard.posts()) == 1
-
-
-def test_the_default_cap_is_five_and_chatgpt_has_neither_cap_nor_notice(tmp_path, dashboard):
-    from orrery_chatgpt_mcp.config import GatewayConfig
-    from orrery_chatgpt_mcp.dashboard import DashboardClient
-    from orrery_chatgpt_mcp.tools import ToolRegistry
-
-    assert SpawnSettings.from_env(_env("ORRERY_DOT")).max_per_hour == 5
-    flow = ToolRegistry(GatewayConfig(), DashboardClient(dashboard.url))._spawn
-    assert flow._hourly_limit is None and flow._on_launch is None
-
-
-@pytest.mark.parametrize("failure", [OSError("missing"), dot_spawn.subprocess.TimeoutExpired("osascript", 3)])
-def test_a_failed_notice_does_not_break_the_launch(open_gateway, dashboard, monkeypatch, failure):
-    monkeypatch.setattr(dot_spawn, "_notify", REAL_NOTIFY)
-    monkeypatch.setattr(dot_spawn.sys, "platform", "darwin")
-    commands = []
-
-    def run(command, **kwargs):
-        commands.append(command)
-        raise failure
-
-    monkeypatch.setattr(dot_spawn.subprocess, "run", run)
-    gateway = open_gateway("orrery-dot", SpawnSettings.from_env(_env("ORRERY_DOT")))
-    assert _commit(gateway, _preview(gateway, "Secret task text"), "launch-key-1")["outcome"] == "accepted"
-    assert commands[0][0] == "/usr/bin/osascript"
-    assert commands[0][-2:] == ["ORRERY launch from Dots", "CuriousNoether is starting in work (claude-opus-5-5)"]
-    assert "Secret task text" not in str(commands)
 
 
 def test_a_directory_outside_the_list_is_refused_before_the_dashboard(open_gateway, dashboard):

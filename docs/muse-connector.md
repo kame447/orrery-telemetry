@@ -481,7 +481,6 @@ export ORRERY_MUSE_SPAWN_DIRS="notes=/absolute/path/to/notes"
 | `ORRERY_MUSE_ENABLE_SPAWN` | `1` で有効。既定は `0` |
 | `ORRERY_MUSE_SPAWN_APPROVAL` | `chat` だけを受け付ける。「Muse の側の確認だけで起動する」ことを明示する |
 | `ORRERY_MUSE_SPAWN_DIRS` | 起動を許可するフォルダー。`別名=/絶対パス` をカンマで区切る。Muse に見えるのは別名だけだ |
-| `ORRERY_MUSE_SPAWN_MAX_PER_HOUR` | 1 時間に起動できる数。1〜20、既定は `5` |
 
 設定して `serve` を再起動すると、`orrery_spawn_preview`（下見）、`orrery_spawn_commit`（起動）、`orrery_spawn_status`（状態）が加わる。設定が足りない、値が違う、束縛した相手と違う場合は、理由を表示して `serve` を開始しない。この間は Mail の道具も使えない。
 
@@ -502,9 +501,7 @@ export ORRERY_MUSE_SPAWN_DIRS="notes=/absolute/path/to/notes"
 ### ORRERY 側の歯止め
 
 - 起動できるのは、許可したフォルダーで、10 分以内に下見した内容だけだ。1 つの下見で起動できるのは 1 回だけだ。
-- 1 時間の上限には、結果が分からなかった起動と、失敗したが停止を確かめられなかった起動も数える。起動しなかったと分かったものは数えない。
 - 結果が分からない時は起動し直さず、状態を照合する。
-- 起動のたびに、このコンピューターへ通知を出す。接続、エージェントの名前、フォルダーの別名、モデルだけで、作業の本文は出さない。通知は起動を止めるものではない。集中モードや、`notify-send` の無い Linux・WSL2 では見えない。
 
 止めるときは `ORRERY_MUSE_ENABLE_SPAWN=0` にして `serve` を再起動する。すでに起動したエージェントは止まらない。
 

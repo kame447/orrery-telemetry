@@ -199,22 +199,14 @@ class SpawnLedger:
         with self._transaction():
             return self._load().get(key)
 
-    def put_if_absent(self, key: str, record: dict, *, hourly_limit: int | None = None) -> dict | None:
-        """Store ``record`` unless a record exists; return the existing one.
-
-        With ``hourly_limit``, launches that started or may have started count
-        against it; only a launch known not to have started does not.
-        """
+    def put_if_absent(self, key: str, record: dict) -> dict | None:
+        """Store ``record`` unless a record exists; return the existing one."""
         with self._transaction():
             data = self._load()
             now = time.time()
             data = {k: v for k, v in data.items() if isinstance(v, dict) and now - v.get("ts", 0) < LEDGER_TTL}
             if key in data:
                 return data[key]
-            if hourly_limit is not None and sum(
-                    _may_have_started(row) and record["ts"] - row.get("ts", 0) < 3600
-                    for row in data.values()) >= hourly_limit:
-                raise ToolError("rate_limited", f"this connection already started {hourly_limit} agents within an hour; nothing was started")
             data[key] = record
             self._save(data)
             return None
@@ -261,25 +253,16 @@ def _admission_status(record: dict) -> dict:
             "reason": _clip(record.get("auto_registration_reason"), 80)}
 
 
-def _may_have_started(record: dict) -> bool:
-    """A refused launch may still be running when the dashboard could not confirm its cleanup."""
-    return record.get("state") != "rejected" or (record.get("result") or {}).get("cleanup_incomplete") is True
-
-
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
 class SpawnFlow:
     def __init__(self, config: GatewayConfig, dashboard: DashboardClient, ledger: SpawnLedger | None,
-                 *, clock: Callable[[], float] = time.time, hourly_limit: int | None = None,
-                 on_launch: Callable[[dict, bool], None] | None = None):
-        """``on_launch`` gets the approved summary and whether the start is certain."""
+                 *, clock: Callable[[], float] = time.time):
         self._config = config
         self._dashboard = dashboard
         self._clock = clock
-        self._hourly_limit = hourly_limit
-        self._on_launch = on_launch
         self._previews: dict[str, _Preview] = {}
         self._preview_lock = threading.Lock()
         self._admission_lock = threading.Lock()
@@ -546,7 +529,7 @@ class SpawnFlow:
                 record["admission_instance"] = current_authority.instance
                 record["auto_registration"] = "not_registered"
                 record["auto_registration_reason"] = "spawn_not_accepted"
-            raced = self._ledger.put_if_absent(ledger_key, record, hourly_limit=self._hourly_limit)
+            raced = self._ledger.put_if_absent(ledger_key, record)
             if raced is not None:
                 if raced.get("preview_id") != _digest(preview_id):
                     raise ToolError("idempotency_conflict", "this idempotency_key was already used for a different preview")
@@ -559,8 +542,6 @@ class SpawnFlow:
         except DashboardError as exc:
             if exc.outcome_unknown:
                 self._ledger.update(ledger_key, state="unknown", result={"error": "no answer after sending"})
-                if self._on_launch is not None:
-                    self._on_launch(preview.summary, False)
                 raise ToolError(
                     "outcome_unknown",
                     "the dashboard may or may not have started the agent; call orrery_spawn_status with this name before doing anything else",
@@ -593,8 +574,6 @@ class SpawnFlow:
                 else:
                     fields = {"auto_registration": "not_registered", "auto_registration_reason": "unattested_spawn"}
             stored = self._ledger.update(ledger_key, state="accepted", result=private_result, **fields)
-            if self._on_launch is not None:
-                self._on_launch(preview.summary, True)
             out = {
                 "replayed": False,
                 "outcome": "accepted",
@@ -611,8 +590,6 @@ class SpawnFlow:
             "http_status": status,
         }
         self._ledger.update(ledger_key, state="rejected", result=failure)
-        if failure["cleanup_incomplete"] and self._on_launch is not None:
-            self._on_launch(preview.summary, False)
         raise ToolError("spawn_failed", "the dashboard refused or failed the launch; do not retry blindly", data=failure)
 
     def reconcile_admissions(self, stop: threading.Event | None = None) -> None:

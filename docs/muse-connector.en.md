@@ -481,7 +481,6 @@ export ORRERY_MUSE_SPAWN_DIRS="notes=/absolute/path/to/notes"
 | `ORRERY_MUSE_ENABLE_SPAWN` | `1` enables launches. Default `0` |
 | `ORRERY_MUSE_SPAWN_APPROVAL` | Only `chat` is accepted. It states that the Muse side's confirmation is the only one |
 | `ORRERY_MUSE_SPAWN_DIRS` | Directories where launches are allowed, as comma-separated `alias=/absolute/path`. Muse sees only the aliases |
-| `ORRERY_MUSE_SPAWN_MAX_PER_HOUR` | Launches allowed per hour, 1–20. Default `5` |
 
 Restart `serve` to add `orrery_spawn_preview`, `orrery_spawn_commit` (starts the agent), and `orrery_spawn_status`. If a setting is missing or invalid, or does not match the bound identity, `serve` prints the reason and does not start; the Mail tools are unavailable until it is fixed.
 
@@ -502,9 +501,7 @@ Sources (checked 2026-12-24): [Muse security and safety](https://muse.ai/blog/se
 ### Limits on the ORRERY side
 
 - Only what was previewed within the last 10 minutes, in an allowed directory, can be started, and each preview can start one agent.
-- The hourly limit also counts launches whose outcome is unknown and failed launches whose cleanup could not be confirmed. Launches known not to have started are not counted.
 - When the outcome is unknown, the launch is not repeated; its status is looked up instead.
-- Every launch shows a notification on this computer with the connection, agent name, directory alias, and model, never the task text. A notification does not stop a launch, and it is not visible in a Focus mode or on Linux/WSL2 without `notify-send`.
 
 To turn this off, set `ORRERY_MUSE_ENABLE_SPAWN=0` and restart `serve`. Agents already started keep running.
 
