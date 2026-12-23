@@ -1731,34 +1731,50 @@ def same_notice(view, text, *, allow_clipped=False):
     return not remaining
 
 
-def _discard_unsubmitted_slash(command, admit, pane, before, text):
-    """Remove an owned slash draft whose full text and caret are still visible."""
-    if not SLASH_NAME.fullmatch(text) or not admit():
-        return
+def _caret_after(before, view, text):
+    """The caret moved from the empty box's start by exactly this one-line text."""
+    if not before.empty or before.key_state is None or view.key_state is None:
+        return False
+    start, caret = (tuple(map(int, frame.key_state.split(':')[4:6])) for frame in (before, view))
+    return caret == (start[0], start[1] + _row_width(text))
+
+
+def _discard_unsubmitted_slash(command, admit, pane, before, text, *, working=False):
+    """Remove an owned slash draft whose full text and caret are still visible.
+
+    ``working`` also allows it, and arguments, while a turn runs. True: the box is empty.
+    """
+    if not working and not SLASH_NAME.fullmatch(text) or not admit():
+        return False
     view = capture(command, pane, verify=True)
     if (view is None or view.identity != before.identity or view.editor != before.editor
-            or view.draft != text or not view.command_ends_at_cursor or view.waiting
-            or view.redrawing or view.running or view.scrolled or view.draft_continues
-            or not view.allows_paste(text) or not admit()):
-        return
+            or view.draft != text or view.waiting
+            or not (_caret_after(before, view, text) if working else view.command_ends_at_cursor)
+            or view.redrawing or view.running and not working or view.scrolled or view.draft_continues
+            or not (working or view.allows_paste(text)) or not admit()):
+        return False
     keys = observed_key_command(pane, view, 'BSpace', repeat=len(text))
     if keys is None:
-        return
+        return False
     result = command(*keys)
     if result.returncode or (result.stdout or '').strip() == KEY_REFUSED:
-        return
+        return False
     deadline = time.monotonic() + SUBMISSION_CLEAR_GRACE
     while time.monotonic() < deadline:
         view = capture(command, pane)
         if view is None or view.identity != before.identity or view.empty:
-            return
+            return view is not None and view.identity == before.identity
         time.sleep(POLL)
+    return False
 
 
 def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=None,discard_unsubmitted=False,
            prepare_mcp=False,on_owned_draft=None,on_trace=None,on_draft_failure=None,retry_pending=False,
-           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False):
-    """Watcher path. Refused means a prompt was never pasted."""
+           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False,busy=None):
+    """Watcher path. Refused means no prompt was left in the editor.
+
+    With ``require_idle``, ``busy(lines)`` also judges each captured screen.
+    """
     timeout = DRAFT_PROBE_TIMEOUT if retry_pending else TIMEOUT
     end = time.monotonic() + timeout if deadline is None else deadline
     fd=None
@@ -1792,10 +1808,27 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
 
     def capture_input(*, verify=False):
         options = {'verify': True} if verify else {}
-        if on_draft_failure is not None:
+        if on_draft_failure is not None or busy is not None:
             options['on_frame'] = remember_frame
         view = capture(command, pane, **options)
         return confirm_wrapped_editor(view) if needs_wrapped_editor(view, text) else view
+
+    def turn_began(view):
+        """Judge the frame just captured; the earlier admission may be out of date."""
+        return require_idle and bool(view.running or view.codex_queue_hint
+                                     or busy is not None and busy(draft_frame[1]))
+
+    def withdraw(view):
+        """Take our text back from a turn that began after the paste, if that is safe."""
+        nonlocal pasted
+        if not require_idle or not view or view.identity != before.identity or not turn_began(view):
+            return None
+        # Identity, exact text, caret and output generation guard the erase:
+        # admission itself refuses a working agent.
+        if _discard_unsubmitted_slash(command, lambda: True, pane, before, text, working=True):
+            pasted = False
+            return defer('refused', 'agent_working')
+        return defer('unknown', 'agent_working')
 
     def capture_draft(identity):
         view = capture_input()
@@ -1977,6 +2010,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                     return defer('refused', 'antigravity_mcp_preparing')
                 if current.compacting:
                     return defer('refused', 'editor_compacting')
+                if turn_began(current):
+                    return defer('refused', 'agent_working')
                 if not current.empty or not current.allows_paste(text):
                     return defer('refused', 'editor_changed')
                 if output_generation_lost(current):
@@ -2045,6 +2080,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                     return defer('unknown', 'completion_generation_unavailable')
                 latest=view
                 remember_claude_paste(view)
+                if withdrawn := withdraw(view):
+                    return withdrawn
                 if navigated is not None:
                     if not _picker_effect_guarded(navigated, view):
                         return defer('unknown', 'completion_generation_unavailable')
@@ -2064,7 +2101,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                           if confirmed_draft(view) or problem == 'completion-mismatch' or selection_key else None)
                 if choice is not None and choice==previous:
                     if not admit():
-                        return defer('unknown', 'pane_changed')
+                        return (withdraw(capture_input()) if require_idle else None) or defer('unknown', 'pane_changed')
                     if time.monotonic()>=end:
                         return defer('unknown', 'submission_deadline')
                     prior_view = view
@@ -2075,6 +2112,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                         return defer('unknown', 'completion_generation_unavailable')
                     latest=view
                     remember_claude_paste(view)
+                    if withdrawn := withdraw(view):
+                        return withdrawn
                     if navigated is not None:
                         if not _picker_effect_guarded(navigated, view):
                             return defer('unknown', 'completion_generation_unavailable')
@@ -2143,7 +2182,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                                     previous = None
                                     time.sleep(POLL)
                                     continue
-                                return incomplete('screen_changed_before_key', view)
+                                return ((withdraw(capture_input()) if require_idle else None)
+                                        or incomplete('screen_changed_before_key', view))
                             trace('submit', f'{key}:sent')
                             # Exit reports delivery of Enter. A terminating editor
                             # may never render another frame, let alone clear.

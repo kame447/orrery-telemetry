@@ -12126,7 +12126,8 @@ def _apply_live_effort_text(session, kind, program, value, expected, on_refusal=
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
         admit, pane, _live_effort_command(kind, value),
         activity=activity,
-        on_refusal=refused if on_refusal else None, ready=ready)
+        on_refusal=refused if on_refusal else None, ready=ready,
+        blocked=lambda screen: blocked(screen, activity(screen)))
     if error:
         return {"ok": False, "error": error, "error_code": "effort_not_live"}
     return {"ok": True, "session": session, "action": "effort",

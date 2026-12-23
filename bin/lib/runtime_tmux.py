@@ -642,7 +642,8 @@ def _text_refusal(reason):
     return 'The effort command could not be sent. Try again.'
 
 
-def submit_terminal_text(command, admit, pane, text, *, activity=None, on_refusal=None, ready=None):
+def submit_terminal_text(command, admit, pane, text, *, activity=None, on_refusal=None, ready=None,
+                         blocked=None):
     """Send one non-Mail line (an effort command) without bypassing the guard.
 
     The pane submission protocol refuses a working agent, an approval or question
@@ -653,6 +654,7 @@ def submit_terminal_text(command, admit, pane, text, *, activity=None, on_refusa
     ``on_refusal(status, reason)`` receives the guard code behind it; only
     ``refused`` proves that nothing was submitted. ``ready(view, screen)``
     must positively accept the captured input before anything is pasted.
+    ``blocked(screen)`` judges the last frames before the paste and before Enter.
     """
     submission = module_api('pane_submission')
     modal_activity = module_api('terminal_state')['current_modal_activity']
@@ -707,6 +709,8 @@ def submit_terminal_text(command, admit, pane, text, *, activity=None, on_refusa
 
     status = submission['submit'](guarded_command, admit, pane, text,
                                   require_idle=True, discard_unsubmitted=True,
+                                  busy=blocked and (lambda lines: blocked(
+                                      submission['SGR'].sub('', '\n'.join(lines)))),
                                   on_wait=on_wait)
     if status == 'accepted':
         return None

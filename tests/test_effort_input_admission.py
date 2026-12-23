@@ -262,3 +262,30 @@ def test_hermes_choice_screens_over_tmux(start, monkeypatch, tmp_path, case, hel
     while agent.submitted() != ["/reasoning high"] and time.monotonic() < deadline:
         time.sleep(0.05)
     assert agent.submitted() == ["/reasoning high"], (agent.state(), agent.screen())
+
+
+@pytest.mark.parametrize("when", ["before_paste", "before_key"])
+def test_a_turn_that_begins_after_admission_gets_no_command(terminal,monkeypatch,when):
+    busy=claude_box(MODE_ONLY,"✻ Working… (3s · esc to interrupt)")
+    pane=terminal("claude",busy)
+    assert request("claude")["reserved"]
+    pane.captured=claude_box(MODE_ONLY)
+    pane.generation+=1
+    changes=[]
+    def command(args,**kwargs):
+        if (not changes and pane.loaded and args[0]=="display-message" and args[4]==pane.metadata
+                and (when=="before_paste" or args.count(";")==2)):
+            pane.captured=busy
+            pane.generation+=1
+            changes.append(True)
+        return pane.command(args,**kwargs)
+    monkeypatch.setattr(server,"_tmux_run",command)
+    advance()
+    assert changes
+    assert not pane.sent and (when=="before_key" or not pane.mutations), (pane.sent,pane.mutations)
+    # Nothing is left in the box, so the change is still held and sent once later.
+    assert pane.input == "" and server._EFFORT_RESERVATIONS["ProbeAgent"]["state"] == "reserved"
+    pane.captured = claude_box(MODE_ONLY)
+    pane.generation += 1
+    advance()
+    assert pane.sent == ["/effort high"]
