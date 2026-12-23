@@ -471,6 +471,8 @@ API 41 から利用できます。前後の空白を除いた `q` をフォル�
 
 `last_active` は最後に記録された活動の時刻です。API 57 から、稼働中の legacy tmux agent では tmux session、Mail の活動、紐づけを確認済みの会話記録のうち最も新しい時刻を返します。Claude・Codex・dsh・Antigravity は履歴ファイルの更新時刻、Hermes は該当する SQLite session の最後のメッセージ時刻を使います。会話記録の時刻を確認できないときは tmux と Mail の時刻を使います。`last_active_rel` はその相対表示です。現在の作業状態は `running` と nullable な `act_state` で確認できます。稼働中の行は `act_state=work` を所要時間やコンテキスト使用率が無い場合も返します。長い処理の間に記録が書き込まれないと、最終活動時刻は進まない場合があります。
 
+稼働中の行の `background_shells` は、Claude Code の今の入力欄の下の行に表示された裏のシェルの数です。裏のシェルがなければ `0`、読めないときと Claude Code 以外では `null` です。`act_state` は変わりません。ChatGPT MCP のエージェント一覧も同じ名前で数だけを返し、コマンドの内容は返しません。
+
 ### エージェントの実行情報（legacy、API 41）
 
 legacy の各エージェント行に以下の表示用フィールドを追加します。`scope=live` にも含まれます。根拠のない値は `null` です。既存の担当ラベルは `annot.role`、使用率は `ctx_used` を使います。
