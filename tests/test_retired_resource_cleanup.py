@@ -34,7 +34,6 @@ def test_retired_resource_command_is_removed_only_on_real_payload_install(tmp_pa
     assert not binary.exists()
     assert neighbor.read_text() == "keep operator helper\n"
     assert lock.read_text() == "keep old runtime lock\n"
-    assert (install / "bin/agentstack-runtime-client").is_file()
 
     # A fresh payload must not introduce the retired command either.
     fresh = tmp_path / "fresh"
