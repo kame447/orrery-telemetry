@@ -24,8 +24,24 @@
   b.onclick=click;
   return b;
  }
+ const LANGUAGE_KEY='orrery.mobile.voice-language';
+ const LANGUAGES=[
+  ['auto','Auto','Auto language'],
+  ['ja','JA','Japanese'],
+  ['en','EN','English']
+ ];
+ function validLanguage(value){
+  return value==='auto'||value==='ja'||value==='en'?value:'';
+ }
  function create(reader){
-  let session=null,dock,mic,placeMic,notice='',details=false,rate=10;
+  let session=null,dock,mic,placeMic,notice='',details=false,rate=10,memory='';
+  // Fork difference from upstream: the browser's language does not pick one. Unset sends nothing.
+  function currentLanguage(){
+   try{return validLanguage(localStorage.getItem(LANGUAGE_KEY))||memory}catch(_){return memory}
+  }
+  function saveLanguage(value){
+   try{localStorage.setItem(LANGUAGE_KEY,value);memory=''}catch(_){memory=value}
+  }
   function paint(){
    if(!dock)return;
    const s=session;
@@ -60,7 +76,9 @@
    pencil.setAttribute('aria-pressed',String(!s.chat));
    chat.setAttribute('aria-pressed',String(s.chat));
    modes.append(pencil,chat);
-   line.append(summary,meter,modes,button('settings','Voice details',()=>{details=!details;paint()}));
+   const settingsButton=button('settings','Voice details',()=>{details=!details;paint()});
+   settingsButton.setAttribute('aria-expanded',String(details));
+   line.append(summary,meter,modes,settingsButton);
    dock.append(line);
    if(details){
     const options=element('div','voice-row');
@@ -74,7 +92,27 @@
     }
     options.append(element('span','voice-note','Reply speed · '+(rate/10).toFixed(1)+'×'),
      button('minus','Slower',()=>speed(-1)),button('plus','Faster',()=>speed(1)));
-    dock.append(options,element('div','voice-note',s.aec?'Echo cancellation on':'Tap the mic to interrupt playback.'));
+    const langRow=element('div','voice-row');
+    const langGroup=element('div','voice-languages');
+    langGroup.setAttribute('role','group');
+    langGroup.setAttribute('aria-label','Language');
+    const language=currentLanguage()||'auto';
+    function chooseLanguage(code){
+     if(!valid(s)||!validLanguage(code))return;
+     const changed=currentLanguage()!==code;
+     saveLanguage(code);
+     if(changed&&s.ws?.readyState===WebSocket.OPEN)s.ws.send('language:'+code);
+     paint();
+    }
+    for(const [code,label,title] of LANGUAGES){
+     const b=element('button','voice-lang',label);
+     b.type='button';b.title=title;b.setAttribute('aria-label',title);
+     b.setAttribute('aria-pressed',String(language===code));
+     b.onclick=()=>chooseLanguage(code);
+     langGroup.append(b);
+    }
+    langRow.append(element('span','voice-note','Language'),langGroup);
+    dock.append(langRow,options,element('div','voice-note',s.aec?'Echo cancellation on':'Tap the mic to interrupt playback.'));
    }else if(notice)dock.append(element('div','voice-note',notice));
    else if(s.caption)dock.append(element('div','voice-caption',s.caption));
   }
@@ -331,6 +369,10 @@
     };
     const ws=s.ws=new WebSocket('wss://'+location.host+'/view/voice/ws');
     ws.binaryType='arraybuffer';
+    ws.onopen=()=>{
+     const value=currentLanguage();
+     if(session===s&&value)ws.send('language:'+value);
+    };
     ctx.onstatechange=()=>{
      if(session===s&&s.speech&&ctx.state!=='running')diagnostic(s,'context_interrupted');
     };
