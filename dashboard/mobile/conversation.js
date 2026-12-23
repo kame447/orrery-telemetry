@@ -2045,7 +2045,13 @@ function mount(n,options={}){
  stepView=window.OrreryMobileSteps.mount({host:list,loadDetail:loadStepDetail,previewImage:openPreview,
   mutate:(fn,button)=>{const top=button.getBoundingClientRect().top;fn();list.scrollTop+=button.getBoundingClientRect().top-top;following=atBottom();savedTop=list.scrollTop;},
   onFocusLost:()=>list.focus?.({preventScroll:true})});
- if(typeof ResizeObserver==='function'){mailResize=new ResizeObserver(()=>{if(list&&list.clientWidth!==mailWidth){mailWidth=list.clientWidth;layoutMailRoutes();}});mailResize.observe(list);}
+ if(typeof ResizeObserver==='function'){mailResize=new ResizeObserver(()=>{
+  if(!list)return;
+  if(list.clientWidth!==mailWidth){mailWidth=list.clientWidth;layoutMailRoutes();}
+  // A taller input bar or the keyboard covers the tail without a scroll event.
+  // Follow only from the end; an earlier or paused place must not move.
+  if(following&&!/paused/.test(status.textContent)&&!replyMotion()?.keepReplyInView())list.scrollTop=list.scrollHeight;
+ });mailResize.observe(list);}
  const g=gen;document.fonts?.ready?.then(()=>{if(g===gen)layoutMailRoutes();});poll();return root;
 }
 function element(){return root;}

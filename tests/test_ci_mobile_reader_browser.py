@@ -52,7 +52,7 @@ def test_plan_rejects_an_unsuccessful_required_browser_job(conclusion):
 
 
 def test_report_accepts_the_exact_required_cases_in_any_order(tmp_path):
-    assert len(CASES) == len(set(CASES)) == 17
+    assert len(CASES) == len(set(CASES)) == 19
     assert {filename for filename, _ in CASES if not filename.startswith("tests.test_mobile_")} == {
         "tests.mobile_reader_browser",
         "tests.test_dashboard_help_map",
