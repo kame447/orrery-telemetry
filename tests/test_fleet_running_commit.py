@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "dashboard"))
 import server  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
 import test_gemini_core_install_boundary as payload  # noqa: E402
+from service_teardown import TEST_LABEL_PREFIX  # noqa: E402
 
 FUNCTIONS = INSTALL[INSTALL.index("# HEAD of this checkout, or nothing"):INSTALL.index("install_payload() {")]
 MAIN = INSTALL[INSTALL.index("\nmain() {"):INSTALL.index('\nmain "$@"')]
@@ -100,6 +101,7 @@ def test_a_normal_install_is_reported_by_the_dashboard_it_starts(tmp_path, monke
                     'record_installed_revision "$3"', "_", str(source), str(install), head], check=True)
     served = subprocess.run([sys.executable, "-B", "-c", SERVE], cwd=install, capture_output=True,
                             text=True, timeout=60, env={**os.environ, "AGENTSTACK_HOME": str(install),
-                                                        "AGENTSTACK_HOOKS_DIR": str(install / "hooks")})
+                                                        "AGENTSTACK_HOOKS_DIR": str(install / "hooks"),
+                                                        "AGENTSTACK_LABEL_PREFIX": TEST_LABEL_PREFIX})
     assert served.returncode == 0, served.stderr
     assert json.loads(served.stdout.strip().splitlines()[-1])["commit"] == head
