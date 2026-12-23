@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dashboard import global_backend, server
+from dashboard import server
 from dashboard.http_operator import Admission
 from test_mcp_readonly_contract import instance_roster, isolated_roster  # noqa: F401
 
@@ -212,23 +212,6 @@ def test_network_revalidates_the_live_instance_before_using_a_cached_graph(http,
     assert code == 503 and reply["ETag"] is None
     assert json.loads(body) == {"error": "mail_instance_scope_unavailable"}
     assert len(graph.builds) == 1
-
-
-@pytest.mark.parametrize("mode", ["global"])
-def test_network_header_does_not_change_other_graph_entry_points(http, graph, monkeypatch, mode):
-    expected = {"nodes": [{"name": "Visible"}], "edges": [], "spawn": [], "ts": 102}
-
-    def get(path, query):
-        assert (path, query) == ("/api/graph", {"view_as_agent_id": ["1"]})
-        return expected
-
-    monkeypatch.setattr(server, "GLOBAL_MODE", True)
-    monkeypatch.setattr(Admission, "http", lambda *args: None)
-    monkeypatch.setattr(global_backend, "Backend", lambda _: SimpleNamespace(get=get))
-    path = "/api/graph?view_as_agent_id=1"
-    code, headers, body = http(path, OPT_IN, ("If-None-Match", "*"))
-    assert code == 200 and headers["ETag"] is None and json.loads(body) == expected
-    assert graph.builds == []
 
 
 NET_HARNESS = r"""

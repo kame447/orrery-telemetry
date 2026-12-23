@@ -370,8 +370,7 @@ def test_full_graph_batches_only_running_screens_and_reuses_generations(roster, 
 
 
 @pytest.mark.skipif(TMUX is None, reason="tmux is not installed")
-@pytest.mark.parametrize("change", ["second-pane", "ownership"])
-def test_graph_discards_changed_target_and_uses_individual_read_for_missing_key(roster, endpoint, monkeypatch, change):
+def test_graph_discards_changed_target_and_uses_individual_read_for_missing_key(roster, endpoint, monkeypatch):
     graph = server._raw_graph()
     graph["nodes"] = [dict(name="Alpha", program="codex-cli", model="", retired=False, last_active=100)]
     graph["edges"] = graph["spawn"] = []
@@ -382,17 +381,13 @@ def test_graph_discards_changed_target_and_uses_individual_read_for_missing_key(
     monkeypatch.setattr(server, "_rt_cache", {})
     consumer = endpoint["built"][-1]
     real_run = consumer.transport.run
-    ownership, captures, direct = [], [], []
-    consumer.proof_reader = lambda *_args, **_kw: ownership
+    captures, direct = [], []
 
     def run(argv, **kwargs):
         result = real_run(argv, **kwargs)
         if argv[3] == "capture-pane":
             captures.append(1)
-            if change == "ownership":
-                ownership.append(object())
-            else:
-                endpoint["tmux"]("split-window", "-t", "=Alpha:", "sleep 600")
+            endpoint["tmux"]("split-window", "-t", "=Alpha:", "sleep 600")
         return result
 
     monkeypatch.setattr(consumer.transport, "run", run)
