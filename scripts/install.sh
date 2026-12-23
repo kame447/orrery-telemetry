@@ -2987,7 +2987,30 @@ PYNODE
   done
 }
 
+# HEAD of this checkout, or nothing when it cannot name what would be copied.
+# Untracked files count whatever the user's Git settings hide; ignored ones not.
+clean_checkout_revision() {
+  local head changes
+  head="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null)" &&
+    changes="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all 2>/dev/null)" &&
+    [[ -z "$changes" ]] && printf '%s' "$head"
+  return 0
+}
+
+# /api/version reports this. Call it after every copy succeeded and before the
+# dashboard starts (it reads the file once). $1 is the revision before copying.
+record_installed_revision() {
+  plan "record the installed commit -> $INSTALL_DIR/REVISION"
+  [[ "$DRY_RUN" != true && -n "$1" && "$(clean_checkout_revision)" == "$1" ]] || return 0
+  printf '%s\n' "$1" > "$INSTALL_DIR/REVISION.tmp"
+  mv -f "$INSTALL_DIR/REVISION.tmp" "$INSTALL_DIR/REVISION"
+}
+
 install_payload() {
+  # A half-copied payload must not keep claiming the earlier revision.
+  if [[ "$DRY_RUN" != true ]]; then
+    rm -f "$INSTALL_DIR/REVISION"
+  fi
   if [[ "$TIER" != "tier0" ]]; then
     copy_core_tree "$REPO_ROOT/hooks" "$HOOKS_DIR" "hooks"
     copy_tree "$REPO_ROOT/skills" "$SKILLS_DIR"
@@ -6376,9 +6399,10 @@ for rel in ("templates/fresh/claude/CLAUDE.md", "templates/fresh/codex/AGENTS.md
     path = install_dir / rel
     if path.is_file() or path.is_symlink():
         owned_files.append(str(path))
-version_path = install_dir / "VERSION"
-if version_path.is_file() or version_path.is_symlink():
-    owned_files.append(str(version_path))
+for name in ("VERSION", "REVISION"):
+    version_path = install_dir / name
+    if version_path.is_file() or version_path.is_symlink():
+        owned_files.append(str(version_path))
 owned_files.extend([str(pathlib.Path("$ENV_FILE")), str(pathlib.Path("$MANIFEST"))])
 if service_path:
     owned_files.append(service_path)
@@ -6899,6 +6923,8 @@ PY
   create_layout
   migrate_legacy_annotations
   migrate_legacy_dashboard_log
+  local source_revision
+  source_revision="$(clean_checkout_revision)"
   install_payload
   prepare_operator_capability
   if [[ "$WITH_MOBILE_PUSH" == true ]]; then
@@ -6935,6 +6961,7 @@ PY
     install_codex_cli_history
   fi
   install_gemini_provider
+  record_installed_revision "$source_revision"
   start_service "$service_kind"
   write_manifest "${ACTIVE_SERVICE_KIND:-manual}" "${SERVICE_PATH:-}" \
     "${AGENT_MAIL_SERVICE_KIND:-}" "${AGENT_MAIL_SERVICE_PATH:-}"
