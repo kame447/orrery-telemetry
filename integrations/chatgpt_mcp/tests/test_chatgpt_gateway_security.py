@@ -10,6 +10,7 @@ import stat
 import pytest
 
 from chatgpt_gateway_support import ISSUER, OPERATOR, RESOURCE  # noqa: F401
+from orrery_chatgpt_mcp.tools import project_agent
 
 
 def post(config, body, *, token=None, headers=None, raw=None, path=None):
@@ -324,6 +325,104 @@ def test_agent_projection_drops_internal_fields(make_gateway, keys):
     assert "untrusted" in result["structuredContent"]["note"]
     running = call(config, keys.mint(), "orrery_list_agents")["structuredContent"]["agents"]
     assert [a["name"] for a in running] == ["WindyFermi"]
+
+
+@pytest.mark.parametrize("task", [
+    "Claude session in /home/example/private-project",
+    "Codex session in /Users/example/日本語 の 場所/private-project",
+    "Agent session in /srv/private-project",
+    r"Claude session in C:\Users\example\private-project",
+])
+def test_registration_boilerplate_is_not_a_task(task):
+    assert project_agent({"name": "A", "task": task})["task"] is None
+
+
+@pytest.mark.parametrize("cli", ["Claude", "Codex", "Agent"])
+@pytest.mark.parametrize("folder", [" .", " /", " ", "", " ..", " ./"])
+def test_registration_boilerplate_without_a_named_folder_is_not_a_task(cli, folder):
+    # The bootstraps default the folder to "."
+    assert project_agent({"name": "A", "task": f"{cli} session in{folder}"})["task"] is None
+
+
+@pytest.mark.parametrize("path", [
+    "/Users/example/private-project",
+    "/Users/example/My Private Folder/private-project",
+    "/Users/example/秘密 の 場所/private-project",
+    "/users/example/private-project",
+    "/data/private-project",
+    "/private-project",
+    "//server/private-project",
+    "~/private-project",
+    "~example/private-project",
+    "$HOME/private-project",
+    "${HOME}/private-project",
+    "%USERPROFILE%\\private-project",
+    "file:///Users/example/private-project",
+    "FILE:/data/private-project",
+    "file://localhost/data/private-project",
+    r"C:\Users\example\private-project",
+    "c:/work/private-project",
+    "C:¥Users¥example¥private-project",
+    r"\\server\share\private-project",
+    r"\\?\C:\private-project",
+    "%2FUsers%2Fexample%2Fprivate-project",
+    "vscode://file/Users/example/private-project",
+    "http://127.0.0.1:8770/?dir=/data/private-project",
+    "https://example.com/open?dir=%2Fdata%2Fprivate-project",
+    "https:///data/private-project",
+])
+@pytest.mark.parametrize("before", ["Fix ", "修正する場所は", "cwd=", "dir: ", "(", "「", "`", '"', "done.", "https://example.com/a "])
+def test_local_paths_in_a_task_are_hidden(before, path):
+    task = project_agent({"name": "A", "task": f"{before}{path} secret tail\nnext line"})["task"]
+    # Where an unquoted path with spaces ends is unknowable, so the line goes with it.
+    assert task == f"{before}[path]\nnext line"
+
+
+@pytest.mark.parametrize("task", [
+    "README を更新",
+    "work / wait の表示を直す",
+    "日本語/英語の文書、受領/処理中/完了",
+    "Fix src/app/main.py and docs/api.md",
+    "Update ./README.md and ../docs/api.md",
+    "feat/branch-name, kame447/orrery#61, 3/5, and/or",
+    "https://github.com/example/repo/pull/12 を確認",
+    "http://127.0.0.1:8770/api/agents を読む",
+    "約~5分、10:30 開始, 50% done",
+    "Look at the Claude session in CI",
+    "Claude session in CI stops early",
+    "Codex session in .github is slow",
+])
+def test_tasks_without_local_paths_are_unchanged(task):
+    assert project_agent({"name": "A", "task": task})["task"] == task
+
+
+def test_paths_are_hidden_before_clipping_and_null_removal():
+    task = project_agent({"name": "A", "task": "x" * 290 + " /Users/example/private-project"})["task"]
+    assert task == "x" * 290 + " [path]"
+    assert project_agent({"name": "A", "task": "cwd\x00/\x00Users/example/p"})["task"] == "cwd[path]"
+
+
+def test_other_agent_text_fields_hide_paths():
+    path = "/Users/example/models/private.gguf"
+    agent = project_agent({key: path for key in (
+        "name", "category", "provider", "program", "model_raw", "work_disp", "resume_capability")}
+        | {"provider_stall": {"kind": path}})
+    assert "/Users" not in json.dumps(agent) and "private" not in json.dumps(agent)
+    for model in ("claude-opus-5-6[1m]", "org/model-7b:q4", "hf.co/org/model"):
+        assert project_agent({"name": "A", "model_raw": model})["model"] == model
+
+
+def test_agent_list_and_lookup_hide_task_paths(make_gateway, keys, dashboard):
+    config, _ = make_gateway()
+    dashboard.agents[0]["task"] = "Claude session in /Users/x/private-project"
+    dashboard.agents[1]["task"] = "Fix the parser in /Users/x/private-project"
+    listed = call(config, keys.mint(), "orrery_list_agents", {"running_only": False})
+    assert [a["task"] for a in listed["structuredContent"]["agents"]] == [None, "Fix the parser in [path]"]
+    for name, task in (("WindyFermi", None), ("IdleBohr", "Fix the parser in [path]")):
+        result = call(config, keys.mint(), "orrery_get_agent", {"name": name})
+        assert result["structuredContent"]["agent"]["task"] == task
+        assert "/Users/x" not in json.dumps(result)
+    assert "/Users/x" not in json.dumps(listed)
 
 
 def test_agent_list_includes_history_only_when_requested(make_gateway, keys, dashboard):
