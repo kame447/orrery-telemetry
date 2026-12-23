@@ -32446,7 +32446,11 @@ function busyShells(names){
   return names.map(name=>[name,shellCount(gmap.get(name)?.backgroundShells)]).filter(([,n])=>n)
     .map(([name,n])=>name+' ('+n+')').join(', ');
 }
-let bulkWarned='';
+let bulkWarned='',bulkArmedAt=0;
+// The second click of a double click, or a press before the question could be read.
+function pressedTooSoon(e,askedAt){return e.detail>1||e.timeStamp-askedAt<500;}
+// A held Enter keeps clicking the focused button; only a new press may answer.
+function ignoreHeldEnter(e){if(e.repeat&&e.key==='Enter')e.preventDefault();}
 function _armBulk(kind){
   // 一方を arm すると他方は解除 (誤発火防止)
   if(bulkArmTimer)clearTimeout(bulkArmTimer);
@@ -32463,6 +32467,7 @@ function _armBulk(kind){
   }
   else rBtn.querySelector('.sb-tx').textContent='Confirm Resume '+resumable.length;
   bulkArmTimer=setTimeout(_clearBulkArm,ARM_MS);
+  bulkArmedAt=performance.now();
 }
 async function bulkDispatch(kind,names,btn){
   // /api/exit (kind='exit') または /api/jump (kind='resume', 既存 do_jump が
@@ -32534,7 +32539,10 @@ async function bulkResume(){
   const rBtn=document.getElementById('selbarResume');
   const xBtn=document.getElementById('selbarClear');
   const pBtn=document.getElementById('selbarReplay');
-  if(eBtn)eBtn.addEventListener('click',bulkExit);
+  if(eBtn){
+    eBtn.addEventListener('keydown',ignoreHeldEnter);
+    eBtn.addEventListener('click',e=>{if(bulkArm!=='exit'||!pressedTooSoon(e,bulkArmedAt))bulkExit();});
+  }
   if(rBtn)rBtn.addEventListener('click',bulkResume);
   if(xBtn)xBtn.addEventListener('click',()=>{_clearBulkArm();clearSel();});
   if(pBtn)pBtn.addEventListener('click',()=>{
@@ -36385,7 +36393,7 @@ async function exitPanelAgent(){
   }
 }
 // The panel's Exit sends at once, except while the agent has background shells.
-let panelExitArmed='',panelExitTimer=0;
+let panelExitArmed='',panelExitTimer=0,panelExitArmedAt=0;
 function showPanelExitArm(){
   const n=shellCount(panelAgentState(panelName)?.a.background_shells);
   const btn=TM('tm-exit-btn');
@@ -36403,13 +36411,17 @@ function pressPanelExit(){
     panelExitArmed=panelName;showPanelExitArm();
     toast('↩ EXIT?','> '+panelName+'  ::  '+shellsText(n)+'. Press again to exit',false,ARM_MS);
     panelExitTimer=setTimeout(()=>{panelExitArmed='';refreshPanelButtons();},ARM_MS);
+    panelExitArmedAt=performance.now();
     return;
   }
   panelExitArmed='';
   TM('tm-exit-btn').classList.remove('arming');
   exitPanelAgent();
 }
-TM('tm-exit-btn').addEventListener('click',pressPanelExit);
+TM('tm-exit-btn').addEventListener('keydown',ignoreHeldEnter);
+TM('tm-exit-btn').addEventListener('click',e=>{
+  if(!panelExitArmed||panelExitArmed!==panelName||!pressedTooSoon(e,panelExitArmedAt))pressPanelExit();
+});
 addEventListener('keydown',e=>{if(e.key==='Escape'&&panelName)closeTerm();});
 TM('tm-tabs').addEventListener('click',e=>{
   const b=e.target.closest('button[data-tab]');if(b)setTab(b.dataset.tab);

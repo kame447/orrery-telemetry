@@ -1,5 +1,6 @@
 """The panel and bulk Exit ask first only when background shells are certainly running (#470)."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -80,3 +81,79 @@ def test_closing_or_switching_the_panel_drops_the_first_press():
     js += "pressPanelExit();disarmPanelExit();pressPanelExit();console.log(JSON.stringify(sent));"
     assert run(js) == 0
     assert "if(name!==panelName&&typeof disarmPanelExit==='function')disarmPanelExit();" in SOURCE
+
+
+GUARDS = '\n'.join(line for line in SOURCE.splitlines()
+                   if line.startswith(('function pressedTooSoon(', 'function ignoreHeldEnter(')))
+PANEL_LISTENERS = SOURCE[SOURCE.index("TM('tm-exit-btn').addEventListener('keydown'"):]
+PANEL_LISTENERS = PANEL_LISTENERS[:PANEL_LISTENERS.index('\n});') + 4]
+BULK_LISTENERS = SOURCE[SOURCE.index("  if(eBtn){\n    eBtn.addEventListener('keydown'"):]
+BULK_LISTENERS = BULK_LISTENERS[:BULK_LISTENERS.index('\n  }') + 4]
+
+
+@pytest.mark.parametrize('listeners,armed', [(PANEL_LISTENERS, "panelExitArmed='Pilot'"), (BULK_LISTENERS, "bulkArm='exit'")])
+def test_only_a_new_and_unhurried_press_answers_the_question(listeners, armed):
+    js = """
+      let sent=0,panelName='Pilot',panelExitArmed='',bulkArm=null;const panelExitArmedAt=1000,bulkArmedAt=1000,on={};
+      const eBtn={addEventListener:(type,fn)=>{on[type]=fn}},TM=()=>eBtn,pressPanelExit=()=>{sent++},bulkExit=pressPanelExit;
+    """ + GUARDS + '\n' + listeners + """
+      const press=(detail,timeStamp)=>{const before=sent;on.click({detail,timeStamp});return sent-before};
+      const first=press(1,1000);""" + armed + """;
+      let stopped=0;const key=(name,repeat)=>on.keydown({key:name,repeat,preventDefault(){stopped++}});
+      key('Enter',false);key('Tab',true);const kept=stopped;key('Enter',true);
+      console.log(JSON.stringify([first,press(2,1100),press(1,1499),press(2,1600),press(1,1500),press(0,1500),kept,stopped]));
+    """
+    assert run(js) == [1, 0, 0, 0, 1, 1, 0, 1]
+
+
+@pytest.fixture
+def exit_page():
+    """Real double clicks and key repeats, in an already running browser only."""
+    endpoint = os.environ.get('ORRERY_TEST_CDP_URL')
+    if not endpoint:
+        pytest.skip('ORRERY_TEST_CDP_URL not set')
+    sync_api = pytest.importorskip('playwright.sync_api')
+    with sync_api.sync_playwright() as playwright:
+        context = playwright.chromium.connect_over_cdp(endpoint).new_context()
+        page = context.new_page()
+        page.set_content('<button id="tm-exit-btn">Exit</button>'
+                         '<button id="selbarExit"><span class="sb-tx">Exit</span></button>'
+                         '<button id="selbarResume"><span class="sb-tx">Resume</span></button>')
+        functions = ('shellCount', 'shellsText', 'busyShells', '_clearBulkArm', '_armBulk', 'bulkExit',
+                     'showPanelExitArm', 'pressPanelExit')
+        page.add_script_tag(content="""
+          var sent=[],panelName='Pilot',bulkBusy=false,bulkArm=null,bulkArmTimer=null,bulkWarned='',bulkArmedAt=0;
+          var panelExitArmed='',panelExitTimer=0,panelExitArmedAt=0;const ARM_MS=5000,toast=()=>{};
+          const TM=id=>document.getElementById(id),gmap=new Map([['Pilot',{backgroundShells:1}]]);
+          const panelAgentState=()=>({a:{background_shells:1}}),refreshPanelButtons=()=>{},updateSelBar=()=>{};
+          const selCategorize=()=>({exitable:['Pilot'],resumable:[]});
+          const exitPanelAgent=()=>sent.push('panel'),bulkDispatch=async()=>{sent.push('bulk')};
+          const eBtn=TM('selbarExit');
+        """ + '\n'.join([*map(function, functions), GUARDS, PANEL_LISTENERS, BULK_LISTENERS]))
+        yield page
+        context.close()
+
+
+EXITS = pytest.mark.parametrize('button,kind', [('#tm-exit-btn', 'panel'), ('#selbarExit', 'bulk')])
+
+
+@EXITS
+def test_a_double_click_only_asks_and_a_later_press_exits(exit_page, button, kind):
+    exit_page.dblclick(button)
+    assert exit_page.evaluate('[sent,panelExitArmed||bulkArm]') == [[], 'Pilot' if kind == 'panel' else 'exit']
+    exit_page.wait_for_timeout(600)
+    exit_page.click(button)
+    assert exit_page.evaluate('sent') == [kind]
+
+
+@EXITS
+def test_a_held_enter_never_exits_but_a_new_press_does(exit_page, button, kind):
+    exit_page.focus(button)
+    exit_page.keyboard.down('Enter')
+    for _ in range(8):  # the first repeat comes after the half second
+        exit_page.wait_for_timeout(150)
+        exit_page.keyboard.down('Enter')
+    exit_page.keyboard.up('Enter')
+    assert exit_page.evaluate('sent') == []
+    exit_page.keyboard.press('Enter')
+    assert exit_page.evaluate('sent') == [kind]
