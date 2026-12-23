@@ -109,7 +109,8 @@ def test_a_named_account_uses_the_verified_cli(tmp_path, monkeypatch, variable, 
     paths = {'usable': str(command), 'retired': str(tmp_path / 'retired/codex'), None: None}
     (home / '.agentstack').mkdir(parents=True)
     (home / '.agentstack/env.sh').write_text(f'export AGENTSTACK_CODEX_BIN={paths[saved]}\n')
-    for key, value in {'HOME': home, 'AGENTSTACK_HOME': home / '.agentstack', 'AGENTSTACK_HOOKS_DIR': ROOT / 'hooks',
+    for key, value in {'HOME': home, 'AGENTSTACK_HOME': home / '.agentstack', 'AGENTSTACK_LABEL_PREFIX': 'org.agentstack.test.named-codex',
+                       'AGENTSTACK_HOOKS_DIR': ROOT / 'hooks',
                        'AGENTSTACK_CHILD_SHELL': '/bin/bash', 'CODEX_HOME': home / '.codex',
                        'PATH': (f'{command.parent}:' if on_path else '') + '/usr/bin:/bin'}.items():
         monkeypatch.setenv(key, str(value))
@@ -134,7 +135,8 @@ def test_a_named_account_uses_the_verified_cli(tmp_path, monkeypatch, variable, 
 def test_a_cli_the_resolver_rejected_is_not_run_for_a_named_account(tmp_path, monkeypatch):
     home, calls = tmp_path / 'home', tmp_path / 'calls'
     command = _script(tmp_path / 'old/codex', f'echo "$1" >> {calls}\nexit 1\n')
-    for key, value in {'HOME': home, 'AGENTSTACK_HOME': home / '.agentstack', 'AGENTSTACK_HOOKS_DIR': ROOT / 'hooks',
+    for key, value in {'HOME': home, 'AGENTSTACK_HOME': home / '.agentstack', 'AGENTSTACK_LABEL_PREFIX': 'org.agentstack.test.named-codex',
+                       'AGENTSTACK_HOOKS_DIR': ROOT / 'hooks',
                        'AGENTSTACK_CHILD_SHELL': '/bin/bash', 'CODEX_HOME': home / '.codex',
                        'PATH': f'{command.parent}:/usr/bin:/bin', 'AGENTSTACK_CODEX_BIN': command}.items():
         monkeypatch.setenv(key, str(value))

@@ -163,6 +163,7 @@ def test_launchd_named_accounts_remain_legacy_only(tmp_path, writer, mode):
     settings = {"CODEX_ACCOUNTS_DIR_SETTING": value, "AGENTSTACK_CODEX_ACCOUNTS_DIR": value}
     fresh = {
         "AGENTSTACK_HOME": "/fixture/fresh-home",
+        "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.named-accounts",
         "AGENTSTACK_RUNTIME_MODE": "fresh",
         "AGENTSTACK_FRESH_CLIENT_CONTEXT": "/fixture/context.json",
         "AGENTSTACK_FRESH_DASHBOARD_SOCKET": "/fixture/dashboard.sock",
@@ -170,7 +171,8 @@ def test_launchd_named_accounts_remain_legacy_only(tmp_path, writer, mode):
         "ORRERY_FRESH_MAIL_INSTANCE_ID": "fixture-instance",
     }
     if mode == "fresh":
-        settings.update(fresh, AGENTSTACK_INSTALL_FRESH_ENV=json.dumps(fresh))
+        settings.update(fresh, AGENTSTACK_INSTALL_FRESH_ENV=json.dumps(fresh),
+                        LABEL_PREFIX=fresh["AGENTSTACK_LABEL_PREFIX"])
     output = _render(tmp_path, writer, mode, "/fixture/server.json" if mode == "global" else "", settings)
     rendered = plistlib.loads(output.read_bytes())["EnvironmentVariables"]
     assert rendered["AGENTSTACK_CODEX_ACCOUNTS_DIR"] == ""
