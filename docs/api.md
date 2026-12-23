@@ -53,6 +53,7 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | POST | `/api/machine-resources/browsers/close` | `{id}` | 自動化ブラウザーへのローカル終了要求（`machine_resources: true`） |
 | GET | `/api/peer-snapshot` | なし | 接続コンピューター・エージェント・メッセージと `parent_party`（API 73） |
 | GET / POST | `/api/computer-use` | operator capability | [起動世代の権限](#computer-use-api) |
+| GET | `/api/unpushed-work` | `name` | 1人分の、まだ push していない作業。ファイルの予約の記録にあるフォルダー名と commit の数だけを返し、パスは返さない。予約が無ければ `known: false`。この PC の Cockpit のページからだけ読める（標準の Dashboard のみ） |
 | GET | `/api/agents/<name>/history-binding` | なし | `{ok, agent}`（1人分の会話の記録の binding、API 36） |
 | GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |

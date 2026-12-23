@@ -111,7 +111,7 @@ try:
         _validate_machine_style_color,
         _validate_machine_style_emoji,
     )
-    from dashboard import context_observation, context_rotation_evidence
+    from dashboard import context_observation, context_rotation_evidence, unpushed_work
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
     import idle_watch
@@ -126,6 +126,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import harness_helpers
     import harness_context
     import context_observation
+    import unpushed_work
     import context_rotation_evidence
     import harness_activity
     import dsh_history
@@ -19237,6 +19238,24 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return False
 
+    def _unpushed_work(self):
+        """One agent's unpushed work, for a cockpit page on this computer only.
+
+        Not a field of /api/agents: those rows also go to other computers.
+        """
+        query = parse_qs(urlparse(self.path).query)
+        name = query["name"][0] if set(query) == {"name"} and len(query["name"]) == 1 else ""
+        if not self._mail_history_local_admitted():
+            status, payload = 403, {"ok": False, "error": "local_browser_required"}
+        elif not _valid(name) or (agent_id := _agent_id_for_name(name)) is None:
+            status, payload = 404, {"ok": False, "error": "agent_unavailable"}
+        else:
+            try:
+                status, payload = 200, {"ok": True, "name": name, **unpushed_work.collect(_db, agent_id)}
+            except sqlite3.Error:
+                status, payload = 503, {"ok": False, "error": "mail_unavailable"}
+        self._send(status, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
     def _mail_node_history(self, path):
         mobile = path == node_history.MOBILE_ROUTE
         status, payload = 200, None
@@ -19444,6 +19463,9 @@ class Handler(BaseHTTPRequestHandler):
                 if status := machine_resources.fleet_sync_status():
                     payload = {**payload, "fleet_sync": status}
                 self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
+            return
+        if path == "/api/unpushed-work":
+            self._unpushed_work()
             return
         if path in {node_history.PC_ROUTE, node_history.MOBILE_ROUTE}:
             self._mail_node_history(path)
