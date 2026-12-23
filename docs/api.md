@@ -1305,8 +1305,8 @@ API 25: 旧 managed の `attempt_id` による起動・状態照会は廃止し�
 | `POST /api/mobile-serve` | preview の `action` と `revision` を JSON で確認。WSL の同一 origin のローカルブラウザーが対象 |
 | `GET /api/wsl-anchor` | legacy dashboard の WSL 保持状態と更新経過時間を表示 |
 | `POST /api/wsl-anchor/lease` | 表示中の dashboard ページが `id` で保持を更新し、`release` で解放 |
-| `GET /api/travel-mode` | Travel Mode の状態を取得（ローカル Cockpit） |
-| `POST /api/travel-mode` | `{"mode":"idle","minutes":60}` で開始、`{"mode":"off"}` で即時停止 |
+| `GET /api/travel-mode` | Travel Mode の状態を取得（ローカル Cockpit、API 83） |
+| `POST /api/travel-mode` | `{"mode":"idle","minutes":60}` で開始、`{"mode":"off"}` で即時停止（API 83） |
 
 API 83 から、Travel Mode は legacy と fresh で利用できます。loopback 接続と待ち受け先に一致する `Origin` が GET と POST の両方に必要です。対応する macOS で最大120分、1分単位で設定します。抑止中に開始を繰り返しても期限は延びません。`assertion_active` が `true` のときだけ有効と表示し、確認できなければ `null` を返します。状態は `mode`（`off`、`idle`、`unknown`）、`available`、`reason`、`remaining_seconds`、`power_source`、`battery_percent` で返します。安全条件で操作が拒否された場合は 409 と状態を返します。
 
