@@ -27,6 +27,7 @@ import logging
 import os
 import random
 import re
+import sqlite3
 import sys
 import stat
 import tempfile
@@ -58,6 +59,7 @@ _SUBJECT_SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _ARCHIVE_GC_INTERVAL_SECONDS = 24 * 60 * 60
 _ARCHIVE_GC_MARKER_NAME = "agentstack-gc-auto.last"
 _ARCHIVE_GC_LOCK_NAME = "agentstack-gc-auto.guard"
+_ARCHIVE_SIZE_MARKER_NAME = "agentstack-capacity.last"
 _GITPYTHON_INDEX_OPERATION_LOCK = threading.Lock()
 _BATCH_COMMIT_SUBJECT = re.compile(r"batch: ([0-9]+) commits")
 _BATCH_PATHS_PREFIX = "Archive-Paths: "
@@ -347,7 +349,12 @@ class _CommitQueue:
             # The insert is a few milliseconds and deliberately has no await:
             # it keeps admission order and batching identical to the in-memory
             # overflow, and no other coroutine observes a half-admitted request.
-            request.outbox_id = commit_outbox.append(repo_root, message, list(rel_paths))
+            try:
+                request.outbox_id = commit_outbox.append(repo_root, message, list(rel_paths))
+            except (OSError, sqlite3.Error) as exc:
+                raise _CommitQueueUnavailable(
+                    f"Commit queue is full and the overflow record could not be saved ({type(exc).__name__})"
+                ) from exc
             self._register_outbox(repo_root, settings, request.outbox_id)
         if self._overflow or self._queue.full():
             self._overflow.append(request)
@@ -2898,13 +2905,21 @@ async def run_archive_gc_maintenance(
         except Exception as exc:
             _logger.warning("archive.capacity_missing reason=%s", type(exc).__name__)
             return
+        # Kept across restarts so the first sample afterwards has a delta.
+        marker = root / ".git" / _ARCHIVE_SIZE_MARKER_NAME
+        if previous_size is None:
+            with contextlib.suppress(OSError, ValueError):
+                saved_total, saved_git = map(int, marker.read_text(encoding="utf-8").split())
+                previous_size = saved_total, saved_git
         total_delta = total - previous_size[0] if previous_size is not None else None
         git_delta = git_bytes - previous_size[1] if previous_size is not None else None
         previous_size = total, git_bytes
-        event = "archive.capacity"
-        if warn_bytes is not None and 0 < warn_bytes < total:
-            event = "archive.capacity_threshold_exceeded"
-        _logger.warning(
+        with contextlib.suppress(OSError):
+            marker.write_text(f"{total} {git_bytes}\n", encoding="utf-8")
+        exceeded = warn_bytes is not None and 0 < warn_bytes < total
+        event = "archive.capacity_threshold_exceeded" if exceeded else "archive.capacity"
+        _logger.log(
+            logging.WARNING if exceeded else logging.INFO,
             "%s allocated_bytes=%d git_allocated_bytes=%d delta_bytes=%s git_delta_bytes=%s warn_bytes=%s",
             event, total, git_bytes, total_delta, git_delta, warn_bytes,
         )

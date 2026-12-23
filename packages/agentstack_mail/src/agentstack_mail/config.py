@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -385,6 +386,13 @@ def get_settings() -> Settings:
     )
 
     allow_abs_default = "true" if environment.lower() == "development" else "false"
+    archive_warn_value = decouple_config("AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES", default="")
+    archive_warn_bytes = _int_optional(archive_warn_value)
+    if archive_warn_bytes is None and archive_warn_value.strip():
+        logging.getLogger(__name__).warning(
+            "archive.capacity_threshold_invalid "
+            "AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES must be an integer byte count"
+        )
     storage_settings = StorageSettings(
         # Default to a global, user-scoped archive directory outside the source tree
         root=decouple_config("AGENTSTACK_MAIL_STORAGE_ROOT", default=_DEFAULT_ARCHIVE),
@@ -401,9 +409,7 @@ def get_settings() -> Settings:
             decouple_config("AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC", default="true"),
             default=True,
         ),
-        archive_warn_bytes=_int_optional(
-            decouple_config("AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES", default=""),
-        ),
+        archive_warn_bytes=archive_warn_bytes,
     )
 
     cors_default = "true" if environment.lower() == "development" else "false"

@@ -202,6 +202,8 @@ def cli_version() -> tuple[int, int, int] | None:
 class EffortPolicy:
     supported: tuple[str, ...]
     default: str
+    # (ID, display name) pairs from a fresh catalog row; never bundled or guessed.
+    service_tiers: tuple[tuple[str, str], ...] = ()
 
 
 _STANDARD = ("low", "medium", "high", "xhigh", "max", "ultra")
@@ -278,6 +280,26 @@ def _retain_launcher_choices(snapshot: CacheSnapshot | None, discovered: dict[st
 def is_model_id(value: object) -> bool:
     return (isinstance(value, str) and len(value) <= 128
             and MODEL_RE.fullmatch(value) is not None)
+
+
+# Tier IDs reach a child's argv; keep them to one plain token.
+_SERVICE_TIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _service_tiers(value: object) -> tuple[tuple[str, str], ...]:
+    """Well-formed catalog tiers; anything else offers no tier for that model."""
+    if not isinstance(value, list) or len(value) > 32:
+        return ()
+    tiers: dict[str, str] = {}
+    for tier in value:
+        if not isinstance(tier, dict):
+            return ()
+        tier_id, name = tier.get("id"), tier.get("name")
+        if not (isinstance(tier_id, str) and _SERVICE_TIER_RE.fullmatch(tier_id)
+                and isinstance(name, str) and 0 < len(name) <= 64):
+            return ()
+        tiers[tier_id] = name
+    return tuple(tiers.items())
 
 
 def _allow_list() -> tuple[str, ...] | None:
@@ -455,7 +477,8 @@ def _read_cache(path: Path, now: float,
             # Keep launchable models even when all reported tiers are new.
             # An unlisted default is left to Codex, never guessed from order.
             policy = EffortPolicy(supported, DEFAULT_EFFORT if DEFAULT_EFFORT in supported
-                                  else (default if default in supported else ""))
+                                  else (default if default in supported else ""),
+                                  _service_tiers(row.get("service_tiers")))
             if model in policies and policies[model] != policy:
                 return {}  # Conflicting duplicate metadata is not a trustworthy snapshot.
             policies[model] = policy
@@ -652,7 +675,10 @@ def _save_live_catalog(path: Path, version: tuple[int, int, int], rows: list[dic
                 not isinstance(level, dict) or not isinstance(level.get("reasoningEffort"), str)
                 for level in levels):
             return False
+        tiers = [{"id": tier_id, "name": name}
+                 for tier_id, name in _service_tiers(row.get("serviceTiers"))]
         items.append({"slug": model, "visibility": "hide" if row["hidden"] else "list",
+                      "service_tiers": tiers,
                       "supported_reasoning_levels": [{"effort": level["reasoningEffort"]} for level in levels],
                       "default_reasoning_level": row.get("defaultReasoningEffort")})
     if not items:
@@ -815,6 +841,23 @@ def resolve_effort(model: str, raw: str = "", catalog: ModelCatalog | None = Non
     return effort
 
 
+def resolve_service_tier(model: str, raw: str, catalog: ModelCatalog | None = None) -> str:
+    """Empty stays unspecified; anything else must be listed for this model."""
+    if not isinstance(raw, str):
+        raise ValueError("invalid Codex service tier")
+    if not raw:
+        return ""
+    catalog = resolve_catalog() if catalog is None else catalog
+    policy = catalog.efforts.get(model)
+    listed = [tier_id for tier_id, _ in policy.service_tiers] if policy else []
+    if raw not in listed:
+        available = ", ".join(listed) or "none"
+        shown = raw if _SERVICE_TIER_RE.fullmatch(raw) else "(invalid ID)"
+        raise ValueError(f"Codex service tier {shown} is not listed for model {model} "
+                         f"in the current Codex catalog (listed: {available})")
+    return raw
+
+
 def provider_catalog() -> dict:
     launcher = resolve_launcher()
     refresh_live_catalog(launcher)
@@ -837,6 +880,10 @@ def provider_catalog() -> dict:
         "effort_default": configured_effort or DEFAULT_EFFORT,
         "model_efforts": {model: list(catalog.efforts[model].supported) if model in catalog.efforts else [] for model in catalog.models},
         "model_effort_defaults": {model: configured_effort or (catalog.efforts[model].default if model in catalog.efforts else "") for model in catalog.models},
+        "model_service_tiers": {model: [{"id": tier_id, "name": name}
+                                        for tier_id, name in catalog.efforts[model].service_tiers]
+                                for model in catalog.models
+                                if model in catalog.efforts and catalog.efforts[model].service_tiers},
     }
 
 
@@ -869,8 +916,10 @@ def main() -> int:
                 print(f"note: {note}")
         elif len(sys.argv) == 4 and sys.argv[1] == "effort":
             print(resolve_effort(sys.argv[2], sys.argv[3]))
+        elif len(sys.argv) == 4 and sys.argv[1] == "service-tier":
+            print(resolve_service_tier(sys.argv[2], sys.argv[3]))
         else:
-            raise ValueError("usage: codex_models.py normalize MODEL | resolve MODEL | effort MODEL EFFORT | note")
+            raise ValueError("usage: codex_models.py normalize MODEL | resolve MODEL | effort MODEL EFFORT | service-tier MODEL TIER | note")
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

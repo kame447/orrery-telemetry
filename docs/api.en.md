@@ -157,6 +157,10 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 
 - `scope_mode` (since API 62) reports the Mail scope of the standard Dashboard. **`instance`** (new, default for fresh installs) identifies a single Mail roster with `mail_instance_id`; **`project`** (legacy, preserved on existing installs) uses per-project namespaces. Clients can treat a missing `scope_mode` field on older responses as `project` (legacy). Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
+API 85 adds two loopback cockpit WebSocket routes over the existing authenticated Peer Mail relay, `/api/peer-relay/{machine}/voice/status` and `/api/peer-relay/{machine}/voice/ws`. Both require the `orrery-voice-v1` subprotocol. Update the sending dashboard, receiving Mail service and both cockpits. Phone access can stay off.
+
+`GET /api/peer-snapshot` adds an optional `poll_after_ms: 60000` to its empty response when it confirms that the default configuration directory has no `peer-mail.json`. The hint is omitted for explicitly configured paths, disabled or invalid configuration, and unverified file state. Clients poll again within 60 seconds when the hint is present and at their ordinary interval when it is absent, including on versions without the field. It only lets a client poll less often and nothing changes for a client that ignores it, so the API generation is unchanged.
+
 The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–86, and fresh generations 34–50, 52, 53 and 55–86. It checks the generation before reading the selected scope.
 
 If you are upgrading from an older adapter, update and restart it before connecting to a dashboard with a newer API generation.
@@ -281,7 +285,7 @@ For legacy delegation with Auto naming and both Browser and Computer use Off, `G
 
 API 65 reports `workspace_restricted: true` for connections with working-directory restrictions. `POST /api/spawn` returns `connection_workspace_not_allowed` outside the permitted folders. When OpenCode Go is configured, `GET /api/quotas` reports its `rolling`, `weekly`, and `monthly` buckets under `opencode-go`.
 
-API 66 adds `stalled` to a roster row's nullable `act_state` when the bound conversation's last turn ended at the output limit, with an API error, or at the usage limit (an exhausted plan, session or weekly allowance, or credit balance), the agent is not working, and no Mail activity followed the terminal record. The row also carries `stall_reason` (one short English sentence), `stall_reason_code` (`max_tokens`, `api_error`, or `usage_limit`), and `stall_at` (UTC epoch seconds), plus `stall_reset` (a short reset-time string) when the record has one. Only a running child at its prompt (`act_state: wait`) is marked; a finished child is not. Normal completion, approval (`ask`), and question (`question`) rows are unchanged; an unreadable or unbound record stays unknown. The suppression uses the existing `mail_active`, which is any Mail activity, not necessarily a send to the parent.
+API 66 adds `stalled` to a roster row's nullable `act_state` when the bound conversation's last turn ended at the output limit, with an API error, or at the usage limit (an exhausted plan, session or weekly allowance, or credit balance), the agent is not working, and no Mail activity followed the terminal record. The row also carries `stall_reason` (one short English sentence), `stall_reason_code` (`max_tokens`, `api_error`, or `usage_limit`), and `stall_at` (UTC epoch seconds), plus `stall_reset` (a short reset-time string) when the record has one. Only a running child at its prompt (`act_state: wait`) is marked; a finished child is not. Normal completion, approval (`ask`), and question (`question`) rows are unchanged; an unreadable or unbound record stays unknown. The suppression uses the existing `mail_active`, which is any Mail activity, not necessarily a send to the parent. Local command records (such as a successful `/effort`) are not treated as a new turn or instruction, so they do not clear `stalled` by themselves.
 
 Same-origin `GET /api/spawn-workspace?provider=…&dir=…` returns only `{"allowed":true}` or `{"allowed":false}` for the selected folder. Connections marked `relayed: true` default Computer use and Browser to Off.
 
@@ -463,7 +467,7 @@ For running Claude Code and Codex CLI, the roster and graph prefer an observatio
 |---|---|---|
 | `cwd` | Absolute path or `null` | The active tmux pane takes priority. Verified history and launch records provide fallbacks. |
 | `model_id` | Canonical ID or `null` | Claude Code uses the last assistant record from the bound transcript. Codex CLI uses the footer below the composer and resolves a display name only when it has one match in the local catalog. dsh and Hermes use their verified launch records. |
-| `effort` | String or `null` | Claude Code uses the last recorded turn or session effort. Codex CLI and dsh use the current footer when legible. Hermes does not report its current effort here. |
+| `effort` | String or `null` | Claude Code uses the last recorded turn or session effort. A successful local `/effort` command in the same session supplies the value until the next assistant response, including before the first response. Codex CLI and dsh use the current footer when legible. Hermes does not report its current effort here. |
 | `effort_unavailable` (API 74) | `unsupported`, `unreported`, or absent | `unsupported` means the model and harness offer no selectable effort. `unreported` means the available choices are unknown. Launch-only choices appear in `efforts` with `effort_live` disabled. |
 | `harness_kind` | `claude`, `codex`, `antigravity`, `dsh`, `hermes`, or `null` | Normalized CLI name from the registered `program`. |
 | `ctx_window_tokens` | Positive integer or `null` | The window size from the verified conversation when available. Otherwise, the observed `ctx_window` converted to tokens at the precision of the reported count. |
@@ -987,6 +991,8 @@ Response:
 
 Only a real tmux session in the `running / finished` category is eligible. `warm-*` / `pending-*` are rejected. An attached session is not interrupted and gets `warn-attached` added to `actions`.
 
+Exit types nothing into a Claude Code, Codex, or Antigravity pane whose screen shows a running turn, and reports in `error` that the agent is working. If a turn starts after `/exit` was typed, Exit does not send Enter and reports that `/exit` is still in the input. Delete it in the terminal, then try Exit again.
+
 On legacy API 46, optional `history_session_id` requires the current tmux session to agree with the saved conversation, registration, and launch origin before exit.
 
 ## POST `/api/reactivate`
@@ -1115,6 +1121,7 @@ Request:
 | `model` | DeepSeek / Local / OpenCode Go required | Formal ID matching an available provider/model/harness catalog entry. Existing Claude/Codex omitted-model defaults are unchanged |
 | `url_index`, `url_key` | dynamic Local required | Copy both from the selected model row. Index is a nonnegative integer; key binds the configured URL. A changed/reordered URL is refused and requires refreshed selection. These fields are not accepted for fixed-model or other providers |
 | `effort` | Required only for Antigravity | For Antigravity, send a value offered for the selected model (`low`, `medium`, `high`, or `xhigh` where supported). Claude / Codex use `model_efforts` / `model_effort_defaults`. DeepSeek / Local use the selected model and harness capabilities. Send known values. Where omission is allowed, the CLI or harness default applies |
+| `service_tier` | Codex only, no | A tier ID listed for the selected model in the catalog's `model_service_tiers` (currently `priority`, shown as Fast). Unlisted IDs, and any ID when the local Codex catalog is stale, are refused before launch. Omitted: the launch arguments are unchanged. Faster tiers can use more of your usage limit |
 | `role` | no | At most 40 characters |
 | `group` | no | At most 24 characters |
 | `worktree` | no | Isolated worktree |

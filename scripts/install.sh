@@ -762,7 +762,12 @@ setting_previously_chosen() {
 resolve_setting() {
   local var="$1" name="$2" default="${3:-}" mode="${4:-chosen}" env_name="${5:-$2}"
   local value="${!1:-}" saved given=""
-  saved="$(agentstack_installed_env_value "$name" "$SETTINGS_ENV_FILE")"
+  local batched="_ags_saved_$name"
+  if setting_listed "$name" "${BATCHED_SETTINGS:-}"; then
+    saved="${!batched}"
+  else
+    saved="$(agentstack_installed_env_value "$name" "$SETTINGS_ENV_FILE")"
+  fi
   if setting_listed "$env_name" "$OPTION_GIVEN"; then
     given=option
   elif [[ -n "${!env_name+x}" ]]; then
@@ -801,6 +806,22 @@ resolve_setting() {
   printf -v "$var" '%s' "$value"
 }
 # --- end setting resolution ---
+
+# Read the saved values once: one reader process instead of one per setting.
+# Protected roots keep their strict reader. On failure, resolve_setting falls
+# back to reading each name itself.
+BATCHED_SETTINGS=""
+if [[ -f "$SETTINGS_ENV_FILE" ]]; then
+  batch_names=()
+  for name in $AGENTSTACK_INHERITED_SETTINGS; do
+    case "$name" in *PROTECTED_ROOTS) ;; *) batch_names+=("$name") ;; esac
+  done
+  if batch="$(agentstack_installed_env_batch "$SETTINGS_ENV_FILE" "${batch_names[@]}")"; then
+    eval "$batch"
+    BATCHED_SETTINGS="${batch_names[*]}"
+  fi
+  unset batch batch_names name
+fi
 
 resolve_setting PORT AGENTSTACK_PORT 8770
 resolve_setting DSH_NODE AGENTSTACK_DSH_NODE "" kept
@@ -3017,6 +3038,7 @@ install_payload() {
     mkdir -p "$DASHBOARD_DIR"
     cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/node_history.py" "$DASHBOARD_DIR/node_history.py"
     cp "$REPO_ROOT/hooks/installed-env.py" "$DASHBOARD_DIR/installed-env.py"
+    cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/voice_relay.py" "$DASHBOARD_DIR/voice_relay.py"
   fi
   plan "copy VERSION -> $INSTALL_DIR/VERSION"
   if [[ "$DRY_RUN" != true ]]; then
@@ -5562,8 +5584,8 @@ migrate_legacy_mail_watcher_lock() {
 stop_tmux_mail_watcher() {
   local watcher_session="${AGENTSTACK_MAIL_WATCHER_SESSION:-mail-watcher}"
   command -v tmux >/dev/null 2>&1 || return 0
-  if tmux has-session -t "$watcher_session" 2>/dev/null; then
-    tmux kill-session -t "$watcher_session" 2>/dev/null || true
+  if tmux has-session -t "=$watcher_session" 2>/dev/null; then
+    tmux kill-session -t "=$watcher_session" 2>/dev/null || true
     say "stopped the tmux mail-watcher session; the service unit takes over"
   fi
 } # end stop_tmux_mail_watcher
@@ -5750,6 +5772,7 @@ render_launchd_plist() {
       __CHILD_SANDBOX__ "$CHILD_SANDBOX_SETTING"
       __GEMINI_STANDALONE_SANDBOX__ "${GEMINI_STANDALONE_SANDBOX_SETTING:-}"
       __CODEX_CHILD_APPROVAL__ "$CODEX_CHILD_APPROVAL_SETTING"
+      __CODEX_CHILD_CONFIG_OVERLAY__ "$CODEX_CHILD_CONFIG_OVERLAY_SETTING"
       __CODEX_NETWORK__ "$CODEX_NETWORK_SETTING"
       __CHILD_DEFAULT_TOOLS__ "$CHILD_DEFAULT_TOOLS_SETTING"
       __CODEX_ADD_DIRS__ "$CODEX_ADD_DIRS_SETTING"
@@ -5775,7 +5798,7 @@ render_launchd_plist() {
       __PATH__ "$PATH_VALUE"
     )
     "$PYTHON_BIN" - "$REPO_ROOT/dashboard/agentdashboard.plist.template" "$destination" \
-      "$CODEX_CHILD_CONFIG_OVERLAY_SETTING" "${pairs[@]}" <<'PY'
+      "${pairs[@]}" <<'PY'
 import os
 import pathlib
 import sys
@@ -5783,21 +5806,12 @@ import xml.sax.saxutils
 
 src = pathlib.Path(sys.argv[1])
 dst = pathlib.Path(sys.argv[2])
-overlay = sys.argv[3]
-pairs = sys.argv[4:]
+pairs = sys.argv[3:]
 repl = dict(zip(pairs[0::2], pairs[1::2]))
 repl["__CLAUDE_MODELS__"] = os.environ.get("AGENTSTACK_CLAUDE_MODELS", "")
 text = src.read_text(encoding="utf-8")
 for key, value in repl.items():
     text = text.replace(key, xml.sax.saxutils.escape(value))
-overlay_marker = "    <key>AGENTSTACK_CODEX_CHILD_APPROVAL</key>"
-overlay_entry = (
-    "    <key>AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY</key>\n"
-    "    <string>"
-    + xml.sax.saxutils.escape(overlay)
-    + "</string>\n"
-)
-text = text.replace(overlay_marker, overlay_entry + overlay_marker)
 if repl.get('__RUNTIME_MODE__')=='fresh':
     import json,plistlib
     data=plistlib.loads(text.encode())
@@ -6623,17 +6637,27 @@ manifest.setdefault("components", {})["dashboard"] = {
 
 
 def _resolved_tool(name):
-    import shutil
+    import shutil, stat
 
     found = shutil.which(name)
     if not found:
         return None
     try:
-        candidate = pathlib.Path(found)
+        candidate = pathlib.Path(os.path.abspath(found))
+        candidate_info = candidate.lstat()
         real = candidate.resolve(strict=True)
         info = real.stat()
     except OSError:
         return None
+    if stat.S_ISLNK(candidate_info.st_mode):
+        if candidate_info.st_uid not in (0, os.getuid()):
+            return None
+        try:
+            parent_info = candidate.parent.stat()
+        except OSError:
+            return None
+        if parent_info.st_mode & 0o002:
+            return None
     if not real.is_file() or not os.access(real, os.X_OK):
         return None
     if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
@@ -6656,7 +6680,10 @@ def _resolved_tool(name):
             if ancestor == ancestor.parent:
                 break
             ancestor = ancestor.parent
-    return str(real)
+    # Record the stable path found on PATH (for example
+    # /opt/homebrew/bin/tmux), not the versioned Cellar target a brew
+    # upgrade removes. Checks re-verify the link and its target each time.
+    return str(candidate)
 
 
 manifest["resolved_tools"] = {

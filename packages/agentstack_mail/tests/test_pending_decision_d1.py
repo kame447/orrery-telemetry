@@ -166,7 +166,13 @@ def snapshot(label):
 
     profile, repository = profile_and_repository()
     write_bytes(snapshot_root / "profile" / "profile.json", profile.read_bytes())
-    copy_byte_tree(repository / ".git", snapshot_root / "git")
+    # The server's maintenance task saves its size sample here on its own
+    # schedule, so it can land between two snapshots; a request never writes it.
+    copy_byte_tree(
+        repository / ".git",
+        snapshot_root / "git",
+        excluded_top_level={"agentstack-capacity.last"},
+    )
     copy_byte_tree(
         repository,
         snapshot_root / "archive",

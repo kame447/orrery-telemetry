@@ -413,12 +413,20 @@ function mergePeerSnapshot(nodes,edges,spawn,peerSnap){
   if(Array.isArray(peerSnap.agents)){
     const existingSpawn=new Set(mergedSpawn.map(e=>`${e.source}\0${e.target}`));
     for(const child of peerSnap.agents){
-      if(!child||child.isLocal!==false||child.shareable===false||!child.parent_agent)continue;
-      const machine=remoteById.get(child.machine_id)||
+      if(!child||child.shareable===false)continue;
+      const machine=child.isLocal?localMachine:remoteById.get(child.machine_id)||
         remoteBySlug.get(String(child.machine_slug||child.peer_id||'').toLowerCase());
       if(!machine)continue;
-      const ck=remoteKeyByMachineAndName.get(`${machine.id}\0${String(child.name||'').toLowerCase()}`);
-      const pk=remoteKeyByMachineAndName.get(`${machine.id}\0${String(child.parent_agent).trim().toLowerCase()}`);
+      // The snapshot resolves qualified parents even before the first Mail.
+      // Keep local lineage from /api/graph and legacy remote names as-is.
+      const party=child.parent_party;
+      const cross=party?.machine_id&&party.machine_id!==machine.id;
+      if(cross&&child.parent_state==='top')continue;
+      if(!cross&&(child.isLocal!==false||!child.parent_agent))continue;
+      const ck=child.isLocal?resolvePartyKey(child)
+        :remoteKeyByMachineAndName.get(`${machine.id}\0${String(child.name||'').toLowerCase()}`);
+      const pk=cross?resolvePartyKey({...party,isLocal:party.machine_id===localId})
+        :remoteKeyByMachineAndName.get(`${machine.id}\0${String(child.parent_agent).trim().toLowerCase()}`);
       if(!pk||!ck||pk===ck||!nodeByKey.has(pk)||!nodeByKey.has(ck))continue;
       const sk=`${pk}\0${ck}`;
       if(!existingSpawn.has(sk)){
@@ -652,7 +660,29 @@ function rasterizeClouds(gEls,zoom){
 
 function buildElements(gsvg,gmap,gedges,gspawn,options){
   const LWMUL=options.widthMultiplier;
-  [...gsvg.querySelectorAll('.edge,.edge-hit,.edge-count,.node,.node-labels-layer,.peer-clouds-layer,[data-peer-cloud-def="1"]')].forEach(n=>n.remove());
+  const prior=options.previousElements, reusable=new Map(), keep=new Set();
+  const PAR=new Set(gspawn.map(s=>s.source)),CHI=new Set(gspawn.map(s=>s.target));
+  const roleFor=name=>PAR.has(name)&&CHI.has(name)?'both':PAR.has(name)?'parent':CHI.has(name)?'child':'none';
+  if(prior&&options.reuseNode){
+    for(const [name,g] of gmap){
+      g.role=roleFor(name);
+      const entry=prior.node.get(name);
+      if(entry&&options.reuseNode(name,g,entry)){
+        reusable.set(name,entry);keep.add(entry.grp);
+        if(entry.lbl)keep.add(entry.lbl);
+      }
+    }
+  }
+  const edgePool=new Map(),badgePool=new Map();
+  const edgeKey=(s,t,cls)=>JSON.stringify([s,t,cls]);
+  for(const e of prior?.edge||[]){
+    const key=edgeKey(e.s,e.t,e.cls);
+    if(!edgePool.has(key))edgePool.set(key,[]);
+    edgePool.get(key).push(e);
+    keep.add(e.ln);if(e.hit)keep.add(e.hit);
+  }
+  for(const b of prior?.badge||[]){badgePool.set(mailPairKey(b.s,b.t),b);keep.add(b.tx);}
+  [...gsvg.querySelectorAll('.edge,.edge-hit,.edge-count,.node,.node-labels-layer,.peer-clouds-layer,[data-peer-cloud-def="1"]')].forEach(n=>{if(!keep.has(n))n.remove();});
   const gEls={node:new Map(),edge:[],badge:[],clouds:[]};
   const machines=collectMachines(gmap);
   if(machines.length>0){
@@ -722,6 +752,14 @@ function buildElements(gsvg,gmap,gedges,gspawn,options){
   // /api/edge-messages も双方向集計なので、これで drawer の count と一致する。
   const pairTotal=mailTotals(gedges),directions=new Set(gedges.map(e=>e.source+'|'+e.target));
   const mk=(e,cls,mid)=>{
+    const pool=edgePool.get(edgeKey(e.source,e.target,cls));
+    const previous=pool?.shift();
+    if(previous){
+      if(cls==='edge')previous.ln.setAttribute('stroke-width',mailStroke(e.count,LWMUL));
+      previous.hasReverse=!!mid&&directions.has(e.target+'|'+e.source);
+      gsvg.appendChild(previous.hit);gsvg.appendChild(previous.ln);
+      gEls.edge.push(previous);return;
+    }
     // hit-line: 透明・太め・先に append（z-order で可視 line の下に置く）
     const hit=svgEl('line',{class:'edge-hit'});
     hit.dataset.s=e.source; hit.dataset.t=e.target;
@@ -737,6 +775,7 @@ function buildElements(gsvg,gmap,gedges,gspawn,options){
   };
   gedges.forEach(e=>mk(e,'edge','mk-c'));        // 通信: シアン+矢印
   gspawn.forEach(e=>mk(e,'edge spawn',null));    // 親子: 破線・矢印なし
+  for(const pool of edgePool.values())for(const e of pool){e.hit?.remove();e.ln.remove();}
   // 通信 edge の中点に件数バッジを 1 pair 1 個だけ出す（向き非依存）
   const badgeSeen=new Set();
   for(const e of gedges){
@@ -745,14 +784,14 @@ function buildElements(gsvg,gmap,gedges,gspawn,options){
     badgeSeen.add(k);
     const total=pairTotal.get(k);
     if(!total)continue;
-    const tx=svgEl('text',{class:'edge-count'});
-    tx.textContent=total;
+    const previous=badgePool.get(k);badgePool.delete(k);
+    const tx=previous?.tx||svgEl('text',{class:'edge-count'});
+    if(tx.textContent!==String(total))tx.textContent=total;
     gsvg.appendChild(tx);
     gEls.badge.push({tx,s:e.source,t:e.target});
   }
+  for(const b of badgePool.values())b.tx.remove();
   // 系統(role): 親=spawn.source / 子=spawn.target / 両方=中間
-  const PAR=new Set(gspawn.map(s=>s.source));
-  const CHI=new Set(gspawn.map(s=>s.target));
   const runGrps=[];   // 稼働中ノードは最後に再appendして前面化（CK P2）
   // 介入待ち (?/!) はさらにその上へ。SVG に z-index は無く描画順=DOM順なので、
   // 後から描かれた隣接ノードの ctx-arc-glow やラベルが人間を呼ぶ合図を覆い隠す
@@ -761,19 +800,19 @@ function buildElements(gsvg,gmap,gedges,gspawn,options){
   // 毎回変わるため、この事故は再現したりしなかったりして目視検査をすり抜ける。
   const attnGrps=[];
   for(const[name,g]of gmap){
-    g.role=PAR.has(name)&&CHI.has(name)?'both':
-      PAR.has(name)?'parent':CHI.has(name)?'child':'none';
+    g.role=roleFor(name);
     const st=g.retired?'retired':(g.state||(g.running?'run':g.present?'finished':'gone'));
     g._labelWidth=nodeLabelWidth(name,g);
-    const grp=options.render(name,g);
+    const previous=reusable.get(name);
+    const grp=previous?.grp||options.render(name,g);
     if(st==='run'){
       runGrps.push(grp);
       if(g.actState==='ask'||g.actState==='question')attnGrps.push(grp);
     }
-    for(const [event,callback] of Object.entries(options.events||{}))
+    if(!previous)for(const [event,callback] of Object.entries(options.events||{}))
       grp.addEventListener(event,ev=>callback(ev,name));
     gsvg.appendChild(grp);
-    gEls.node.set(name,{grp,machineId:g.machineId});
+    gEls.node.set(name,previous||{grp,machineId:g.machineId});
   }
   // 稼働中ノードを最後に再append＝最前面（密グラフで埋もれない CK P2）
   runGrps.forEach(el=>gsvg.appendChild(el));
@@ -783,8 +822,9 @@ function buildElements(gsvg,gmap,gedges,gspawn,options){
   let labelLayer=null;
   const pendingLabels=svgEl('g',{class:'node-labels-layer'});
   for(const [name,o] of gEls.node){
-    const box=detachNodeLabels(o.grp,pendingLabels,name);
+    const box=o.lbl||detachNodeLabels(o.grp,pendingLabels,name);
     if(!box)continue;
+    if(o.lbl)pendingLabels.appendChild(box);
     if(!labelLayer){
       // Appended only when there is text to lift: no empty layer otherwise.
       labelLayer=pendingLabels;
@@ -804,9 +844,9 @@ function buildElements(gsvg,gmap,gedges,gspawn,options){
 // Repulsion has an exact finite radius (300). Reuse a sorted neighborhood
 // per occupied cell, preserving the original (i,j) accumulation order.
 // Small/dense graphs use the original scan rather than pay indexing overhead.
-function repulsionNeighborhoods(arr){
+function repulsionNeighborhoods(arr,minNodes=1024){
   const n=arr.length;
-  if(n<1024||n>0xffffffff/9)return null;
+  if(n<minNodes||n>0xffffffff/9)return null;
   const cells=new Map(),membership=[];
   // Pack two bounded signed cell coordinates into an exact integer key.
   // Leave room for adjacent-cell lookups; out-of-range inputs use the scan.
@@ -881,7 +921,7 @@ function step(gmap,gedges,gspawn,dims,params,simCool=1){
   const bandY=useFrame?Math.max(1,Math.min(110,h*0.22,(maxY-minY)*0.45)):1;
   const arr=[...gmap.values()];
   const SP=.026;   // spawn spring（調整対象外）。KR/KS/L/GR は可変グローバル
-  const neighborhoods=repulsionNeighborhoods(arr);
+  const neighborhoods=repulsionNeighborhoods(arr,params.repulsionGridMinNodes??1024);
   if(neighborhoods){
     for(let i=0;i<arr.length;i++){
       const a=arr[i];
@@ -1046,7 +1086,10 @@ function setCloudAttribute(node,name,value){
   if(node.getAttribute(name)!==value)node.setAttribute(name,value);
 }
 
-function paint(gmap,gEls,NSIZE=13,stretchClouds=false){
+function paint(gmap,gEls,NSIZE=13,stretchClouds=false,skipUnchanged=false){
+  const set=(el,key,value)=>{
+    if(!skipUnchanged||el.getAttribute(key)!==String(value))el.setAttribute(key,value);
+  };
   for(const o of gEls.edge){
     const a=gmap.get(o.s),b=gmap.get(o.t);if(!a||!b)continue;
     const [x1,y1,x2,y2]=edgeEndpoints(a,b,NSIZE);
@@ -1054,25 +1097,25 @@ function paint(gmap,gEls,NSIZE=13,stretchClouds=false){
     if(o.cls==='edge'){
       const dx=x2-x1,dy=y2-y1,span=Math.hypot(dx,dy),startInset=o.hasReverse?ARROW_SIZE:0;
       const arrow=span>ARROW_SIZE+startInset;
-      o.ln.setAttribute('marker-end',arrow?'url(#mk-c)':'none');
+      set(o.ln,'marker-end',arrow?'url(#mk-c)':'none');
       if(arrow){
         // Leave the heads outside both shafts when communication is reciprocal.
         sx1+=dx/span*startInset;sy1+=dy/span*startInset;
         sx2-=dx/span*ARROW_SIZE;sy2-=dy/span*ARROW_SIZE;
       }
     }
-    o.ln.setAttribute('x1',sx1);o.ln.setAttribute('y1',sy1);
-    o.ln.setAttribute('x2',sx2);o.ln.setAttribute('y2',sy2);
+    set(o.ln,'x1',sx1);set(o.ln,'y1',sy1);
+    set(o.ln,'x2',sx2);set(o.ln,'y2',sy2);
     if(o.hit){
-      o.hit.setAttribute('x1',x1);o.hit.setAttribute('y1',y1);
-      o.hit.setAttribute('x2',x2);o.hit.setAttribute('y2',y2);
+      set(o.hit,'x1',x1);set(o.hit,'y1',y1);
+      set(o.hit,'x2',x2);set(o.hit,'y2',y2);
     }
   }
   for(const o of gEls.badge||[]){
     const a=gmap.get(o.s),b=gmap.get(o.t);if(!a||!b)continue;
     const [x1,y1,x2,y2]=edgeEndpoints(a,b,NSIZE);
-    o.tx.setAttribute('x',(x1+x2)/2);
-    o.tx.setAttribute('y',(y1+y2)/2);
+    set(o.tx,'x',(x1+x2)/2);
+    set(o.tx,'y',(y1+y2)/2);
   }
   const nsc=NSIZE/NR;   // ノード一括拡縮（リング/バッジ/ラベルごと <g> 全体に適用）
   let changedMachines;
@@ -1086,7 +1129,7 @@ function paint(gmap,gEls,NSIZE=13,stretchClouds=false){
     g._labelWidth=nodeLabelWidth(nm,g)*nsc;
     const transform=`translate(${g.x.toFixed(1)} ${g.y.toFixed(1)})`
       +(nsc!==1?` scale(${nsc.toFixed(3)})`:'');
-    o.grp.setAttribute('transform',transform);
+    set(o.grp,'transform',transform);
     if(gEls.labelLayer){
       // Mobile replaces a node group in place when metadata changes; that new
       // group brings its label children back inside the medallion. Re-lift
@@ -1094,8 +1137,8 @@ function paint(gmap,gEls,NSIZE=13,stretchClouds=false){
       syncNodeLabel(o,gEls.labelLayer,nm);
       if(o.lbl){
         const cls=o.grp.getAttribute('class')||'node';
-        if(o.lbl.getAttribute('class')!==cls)o.lbl.setAttribute('class',cls);
-        o.lbl.setAttribute('transform',transform);
+        if(o.lbl.getAttribute('class')!==cls)set(o.lbl,'class',cls);
+        set(o.lbl,'transform',transform);
       }
     }
   }

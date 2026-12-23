@@ -301,6 +301,7 @@ HARNESS_STATE=""
 HARNESS_HELPER="${AGENTSTACK_HARNESS_CHILD_HELPER:-$HOOKS_DIR/harness_child.py}"
 CLAUDE_MODEL=""
 CODEX_EFFORT=""
+CODEX_SERVICE_TIER=""
 CLAUDE_CHILD_EFFORT=""
 CODEX_MCP_PROFILE="inherit"
 RESOURCES=""
@@ -403,6 +404,14 @@ while [[ "${1:-}" == --* ]]; do
             CODEX_EFFORT="$2"
             shift 2
             ;;
+        --service-tier)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "Error: --service-tier requires a catalog tier ID" >&2
+                exit 1
+            fi
+            CODEX_SERVICE_TIER="$2"
+            shift 2
+            ;;
         --codex-mcp)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
                 echo "Error: --codex-mcp requires inherit or orrery-only" >&2
@@ -494,6 +503,11 @@ while [[ "${1:-}" == --* ]]; do
             ;;
     esac
 done
+
+if [[ -n "$CODEX_SERVICE_TIER" && ( "$USE_CODEX" != true || -n "$HARNESS$HARNESS_BACKEND" ) ]]; then
+    echo "Error: --service-tier requires --codex" >&2
+    exit 1
+fi
 
 if [[ -n "$DSH_APPROVAL_MODE" && "$HARNESS" != dsh ]]; then
     echo "Error: --dsh-approval-mode requires --harness dsh" >&2
@@ -1232,6 +1246,10 @@ validate_codex_effort() {
     "${AGENTSTACK_PYTHON:-python3}" "$CODEX_MODEL_HELPER" effort "$1" "${2:-}"
 }
 
+validate_codex_service_tier() {
+    "${AGENTSTACK_PYTHON:-python3}" "$CODEX_MODEL_HELPER" service-tier "$1" "$2"
+}
+
 # 子用に独立した git worktree を作って WORK_DIR を上書きするヘルパー。
 # 呼び出し前に CHILD_NAME と WORK_DIR が確定している必要がある。
 # 成功時: WORKTREE_DIR / WORKTREE_SOURCE をセットし、return 0
@@ -1481,11 +1499,14 @@ discard_child_shell_log() {
 # note comes first; otherwise how long the session lived.
 report_child_early_exit() {
     local cli="$1" waited="$2" line stage="" status="" kind="" code=early_exit
+    local detail="" git_detail='^git_query=(show-toplevel|git-common-dir) git_exit=[0-9]{1,3} error=(resource|permission|ownership|not_repository|empty|other)$'
     if [[ -n "${CHILD_SHELL_LOG:-}" && -f "$CHILD_SHELL_LOG" ]]; then
         [[ -s "$CHILD_SHELL_LOG" ]] || code=login_exit
         while IFS= read -r line; do
             if [[ "$line" == kind=git_metadata ]]; then
                 kind=git_metadata
+            elif [[ "$line" =~ $git_detail ]]; then
+                detail="$line"
             elif [[ "$line" =~ ^stage=(cd|workspace)\ exit=([0-9]{1,3})$ ]]; then
                 stage="${BASH_REMATCH[1]}" status="${BASH_REMATCH[2]}"
             fi
@@ -1496,6 +1517,9 @@ report_child_early_exit() {
         code=cd_failed
     elif [[ "$stage" == workspace ]]; then
         code="${kind:-workspace}"
+        if [[ "$code" == git_metadata && -n "$detail" ]]; then
+            spawn_note "$detail"
+        fi
     fi
     launch_failure "code=$code cli=$cli seconds=$waited${status:+ exit=$status}"
 }
@@ -3283,14 +3307,24 @@ parent_mail_recipient() {
     printf '%s' "$name"
 }
 
+is_instance_scope() {
+    local install="${AGENTSTACK_HOME_DIR:-$HOME/.agentstack}"
+    [[ -e "$install/connections/local.json" || -L "$install/connections/local.json" ]] || return 1
+    "${AGENTSTACK_PYTHON:-python3}" -c \
+        'import runpy, sys; sys.exit(0 if runpy.run_path(sys.argv[1])["read_scope"](sys.argv[2]) is not None else 1)' \
+        "$LAUNCHER_ROOT/bin/lib/instance_scope.py" "$install" 2>/dev/null
+}
+
 build_embedded_task_prompt() {
     local child_name="$1"
     local parent_name="$2"
     local spawned_at="$3"
     local project_key="$4"
     local task_text="$5"
-    printf 'あなたは %s（親: %s）。この起動は --embed-task mode です。ORRERY Mail への登録は親が完了済み・儀式不要です。ensure_project・register_agent は実行しないでください。起動時の確認として fetch_inbox を実行する必要はありません。後から届く ORRERY Mail の通知が途中で切れているか本文を含まず、本文を読む必要がある場合は fetch_inbox を使ってください。現在時刻: %s。project_key は %s。以下のタスクが正本です。直ちに開始し、完了したら ORRERY Mail の send_message（Claude Code の SendMessage ではない）で %s に報告してください:\n\n%s' \
-        "$child_name" "$parent_name" "$spawned_at" "$project_key" \
+    local project_note=""
+    is_instance_scope || project_note="project_key は ${project_key}。"
+    printf 'あなたは %s（親: %s）。この起動は --embed-task mode です。ORRERY Mail への登録は親が完了済み・儀式不要です。ensure_project・register_agent は実行しないでください。起動時の確認として fetch_inbox を実行する必要はありません。後から届く ORRERY Mail の通知が途中で切れているか本文を含まず、本文を読む必要がある場合は fetch_inbox を使ってください。現在時刻: %s。%s以下のタスクが正本です。直ちに開始し、完了したら ORRERY Mail の send_message（Claude Code の SendMessage ではない）で %s に報告してください:\n\n%s' \
+        "$child_name" "$parent_name" "$spawned_at" "$project_note" \
         "$(parent_mail_recipient "$parent_name")" "$task_text"
 }
 
@@ -3697,6 +3731,9 @@ if [[ -n "$PRE_REGISTERED" ]]; then
         prime_codex_bin
         CHILD_MODEL="$(AGENTSTACK_CODEX_BIN="$CODEX_BIN_RESOLVED" normalize_codex_model "$CLAUDE_MODEL")"
         CODEX_EFFORT="$(validate_codex_effort "$CHILD_MODEL" "$CODEX_EFFORT")"
+        if [[ -n "$CODEX_SERVICE_TIER" ]]; then
+            AGENTSTACK_CODEX_BIN="$CODEX_BIN_RESOLVED" validate_codex_service_tier "$CHILD_MODEL" "$CODEX_SERVICE_TIER" >/dev/null || exit 1
+        fi
     else
         load_claude_aliases || exit 1
         CHILD_MODEL="$(normalize_claude_model "$CLAUDE_MODEL")"
@@ -3972,7 +4009,7 @@ PY
         # Codex startup (--pre-registered mode).
         CHILD_CODEX_BIN="$(resolve_codex_bin)"
         TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_BIN=$CHILD_CODEX_BIN")
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_MODEL=$CHILD_MODEL" -e "AGENTSTACK_CODEX_EFFORT=$CODEX_EFFORT")
+        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_MODEL=$CHILD_MODEL" -e "AGENTSTACK_CODEX_EFFORT=$CODEX_EFFORT" -e "AGENTSTACK_CODEX_SERVICE_TIER=$CODEX_SERVICE_TIER")
         ensure_child_proxy_parent before codex || exit 1
         prepare_codex_ego "$CODEX_CHILD_PERMISSION_FLAGS" || exit 1
         warn_windows_screen_session
@@ -4070,6 +4107,7 @@ ${TASK}"
                 done
                 IFS="$_ifs"
                 [[ -n "$AGENTSTACK_CODEX_EFFORT" ]] && EXTRA_ARGS+=(-c "model_reasoning_effort=$AGENTSTACK_CODEX_EFFORT")
+                [[ -n "$AGENTSTACK_CODEX_SERVICE_TIER" ]] && EXTRA_ARGS+=(-c "service_tier=$AGENTSTACK_CODEX_SERVICE_TIER")
                 # The first task is one argv after `--` (never a subcommand or
                 # a flag), read from the 0600 file the launcher wrote.
                 # Codex never starts without its task: an unreadable or empty file ends
@@ -4571,6 +4609,9 @@ elif [[ "$USE_CODEX" == true ]]; then
     prime_codex_bin
     CHILD_MODEL="$(AGENTSTACK_CODEX_BIN="$CODEX_BIN_RESOLVED" normalize_codex_model "$CLAUDE_MODEL")"
     CODEX_EFFORT="$(validate_codex_effort "$CHILD_MODEL" "$CODEX_EFFORT")"
+    if [[ -n "$CODEX_SERVICE_TIER" ]]; then
+        AGENTSTACK_CODEX_BIN="$CODEX_BIN_RESOLVED" validate_codex_service_tier "$CHILD_MODEL" "$CODEX_SERVICE_TIER" >/dev/null || exit 1
+    fi
 else
     CHILD_PROGRAM="claude-code"
     # Claude 子は model catalog の current generation へ正規化する。
@@ -4817,6 +4858,10 @@ if [[ "$USE_WORKTREE" == true ]]; then
     fi
 fi
 
+PROJECT_KEY_NOTE=""
+is_instance_scope || PROJECT_KEY_NOTE="
+- **\`${PROJECT_KEY}\` is the canonical ORRERY Mail project_key**, not the current working directory. This is especially important in worktree mode. The tmux \$PROJECT_KEY env var has the same value. On confirmed raw/direct MCP, use this value where the actual schema accepts a project key; do not call ensure_project(human_key=cwd). On a bound proxy, do not add caller identity or project fields that its schema does not accept."
+
 BODY_MD="## Task
 
 ${TASK}
@@ -4824,8 +4869,7 @@ ${TASK}
 ## Context
 
 - Parent agent: ${PARENT_NAME}
-- Working directory: ${WORK_DIR}${RESOURCE_NOTE}${WORKTREE_NOTE}
-- **\`${PROJECT_KEY}\` is the canonical ORRERY Mail project_key**, not the current working directory. This is especially important in worktree mode. The tmux \$PROJECT_KEY env var has the same value. On confirmed raw/direct MCP, use this value where the actual schema accepts a project key; do not call ensure_project(human_key=cwd). On a bound proxy, do not add caller identity or project fields that its schema does not accept.
+- Working directory: ${WORK_DIR}${RESOURCE_NOTE}${WORKTREE_NOTE}${PROJECT_KEY_NOTE}
 - File reservation TTL: ${RESOURCE_TTL} seconds
 - The parent pre-reserved the resources above under your agent name. Do not acquire the same paths again; use the existing reservations through the tools provided by your connection schema.
 - If you are worried about remaining TTL, renew through the provided schema: bound proxy uses \`renew_reservations\`; raw/direct MCP uses \`renew_file_reservations\`.
@@ -4932,7 +4976,7 @@ elif [[ "$USE_CODEX" == true ]]; then
         echo "Error: Codex history binding expectation was incomplete" >&2
         exit 1
     fi
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_MODEL=$CHILD_MODEL" -e "AGENTSTACK_CODEX_EFFORT=$CODEX_EFFORT")
+    TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_MODEL=$CHILD_MODEL" -e "AGENTSTACK_CODEX_EFFORT=$CODEX_EFFORT" -e "AGENTSTACK_CODEX_SERVICE_TIER=$CODEX_SERVICE_TIER")
     TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=$(codex_child_add_dirs "$CHILD_CODEX_HOME")")
     TMUX_ENV_ARGS+=(
         -e "AGENTSTACK_CODEX_LAUNCH_BINDING=$CHILD_LAUNCH_BINDING"
@@ -4985,6 +5029,7 @@ elif [[ "$USE_CODEX" == true ]]; then
             done
             IFS="$_ifs"
             [[ -n "$AGENTSTACK_CODEX_EFFORT" ]] && EXTRA_ARGS+=(-c "model_reasoning_effort=$AGENTSTACK_CODEX_EFFORT")
+            [[ -n "$AGENTSTACK_CODEX_SERVICE_TIER" ]] && EXTRA_ARGS+=(-c "service_tier=$AGENTSTACK_CODEX_SERVICE_TIER")
             # See the pre-registered path: the first task is one argv after `--`.
             # Codex never starts without its task: an unreadable or empty file ends
             # the session here, which the launcher reports as a failed start.

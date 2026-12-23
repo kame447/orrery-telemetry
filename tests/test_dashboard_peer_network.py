@@ -108,7 +108,9 @@ def test_desktop_and_mobile_wire_peer_snapshot_with_valid_js(tmp_path: Path) -> 
         pytest.skip("node is unavailable")
     html = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
     m = re.search(r"async function netTick\(\)\{.*?\n\}", html, re.S)
-    assert m is not None and "/api/peer-snapshot" in m.group(0) and "mergePeerSnapshot(" in m.group(0)
+    assert m is not None and "fetchDashboardPeerSnapshot()" in m.group(0) and "mergePeerSnapshot(" in m.group(0)
+    deck = re.search(r"async function tick\(\)\{.*?\n\}", html, re.S)
+    assert deck is not None and "fetchDashboardPeerSnapshot()" in deck.group(0)
     assert "machineColor" in m.group(0) and "machineEmoji" in m.group(0) and "machineGlyphId" in m.group(0)
     graph_css = (ROOT / "dashboard/network_graph.css").read_text(encoding="utf-8")
     assert 'href="network_graph.css"' in html and "tone-peer-d" in graph_css and "remote-node" in graph_css
@@ -122,6 +124,127 @@ def test_desktop_and_mobile_wire_peer_snapshot_with_valid_js(tmp_path: Path) -> 
     for idx, src in enumerate(b for a, b in re.findall(r"<script([^>]*)>(.*?)</script>", html, re.S) if "src=" not in a and "application/json" not in a and b.strip()):
         p = tmp_path / f"inline_{idx}.js"; p.write_text(src, encoding="utf-8")
         subprocess.run([node, "--check", str(p)], check=True, capture_output=True, text=True, timeout=15)
+
+
+def test_mobile_settings_refresh_during_peer_poll_retries_only_a_failed_request() -> None:
+    got = _node("""
+global.window = {OrreryNetworkCore: require('./dashboard/network_core.js')};
+require('./dashboard/mobile/network_view.js');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const two = {configured: true, machines: [{}, {}]};
+async function run(first, {opens = 1, close = false, reopen = false, retryFails = false} = {}) {
+  const panel = {hidden: true};
+  global.document = {getElementById: id => id === 'settings' ? panel : null};
+  const view = Object.create(window.OrreryMobileNetwork.prototype);
+  view.map = new Map();
+  view.peerFetchedAt = 0;
+  const calls = [];
+  global.fetch = () => new Promise((resolve, reject) => calls.push(result => {
+    if (result === 'reject') return reject(new Error('offline fixture'));
+    resolve({ok: result !== 503, json: async () => result});
+  }));
+  view.pollPeerSnapshot();
+  panel.hidden = !opens;
+  for (let i = 0; i < opens; i++) view.pollPeerSnapshot(true);
+  view.pollPeerSnapshot();  // ordinary graph update while the first request is pending
+  if (close || reopen) panel.hidden = true;
+  if (reopen) {
+    panel.hidden = false;
+    view.pollPeerSnapshot(true);
+  }
+  const pendingCalls = calls.length;
+  calls[0](first);
+  await flush();
+  if (calls[1]) {
+    calls[1](retryFails ? 503 : two);
+    await flush();
+  }
+  if (reopen && view.peerRetryRequested) throw new Error('reopen left a queued refresh');
+  return [pendingCalls, calls.length, view.isMultiMachine(), view.peerPending];
+}
+(async () => {
+  console.log(JSON.stringify({
+    transient: await run(503),
+    rejected: await run('reject'),
+    repeated: await run(503, {opens: 3}),
+    reopened: await run(503, {reopen: true}),
+    outage: await run(503, {opens: 3, retryFails: true}),
+    closed: await run(503, {close: true}),
+    background: await run(503, {opens: 0}),
+    success: await run(two),
+    single: await run({configured: true, machines: [{}]}),
+    disabled: await run({configured: false}),
+  }));
+})();
+""")
+    for case in ("transient", "rejected", "repeated", "reopened"):
+        assert got[case] == [1, 2, True, False], case
+    assert got["outage"] == [1, 2, False, False]
+    assert got["success"] == [1, 1, True, False]
+    for case in ("closed", "background", "single", "disabled"):
+        assert got[case] == [1, 1, False, False], case
+
+
+def test_dashboard_peer_poll_slows_only_for_confirmed_absence_and_recovers() -> None:
+    html = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
+    poll = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("async function tick(){")]
+    got = _node(poll + """
+const assert = require('node:assert/strict');
+let now = 0, replies = [], requests = [];
+const performance = {now:()=>now};
+const absent = {configured:false, synthetic:false, poll_after_ms:60000};
+const configured = {configured:true, synthetic:false, poll_after_ms:60000};
+const unknown = {configured:false, synthetic:false};
+const synthetic = {...absent, synthetic:true};
+const unsupported = {...absent, poll_after_ms:120000};
+const fetch = async (path, options) => {
+  assert.equal(path, '/api/peer-snapshot');
+  assert.equal(options.cache, 'no-store');
+  requests.push(now);
+  const next = await replies.shift();
+  if(next instanceof Error)throw next;
+  return {ok:next!==503,json:async()=>next};
+};
+(async()=>{
+  replies = [absent, configured, unknown, synthetic, unsupported, 503, Error('offline'), configured];
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
+  now=5000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
+  now=45000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), absent);
+  // A 5 s timer that fires slightly early must not wait for the next cycle.
+  now=54990;
+  for(const expected of [configured, unknown, synthetic, unsupported, null, null, configured]){
+    assert.deepEqual(await fetchDashboardPeerSnapshot(), expected);
+    now+=5000;
+  }
+  assert.deepEqual(requests, [0,54990,59990,64990,69990,74990,79990,84990]);
+
+  let finishOld;
+  const oldReply = new Promise(resolve=>{finishOld=resolve;});
+  replies = [oldReply,configured,configured];
+  const old = fetchDashboardPeerSnapshot();
+  now+=5000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), configured);
+  finishOld(absent);
+  await old;
+  now+=5000;
+  assert.deepEqual(await fetchDashboardPeerSnapshot(), configured);
+  const stale=requests.slice();
+
+  // A range change reads at 58.401 s, off the 5 s grid. The next read must
+  // still arrive within 60 s of it.
+  peerPollUntil=0; requests=[];
+  replies=Array(8).fill(absent);
+  now=200000; await fetchDashboardPeerSnapshot();
+  now=258401; await fetchDashboardPeerSnapshot();
+  for(now=260000; now<=320000 && requests.length<3; now+=5000)await fetchDashboardPeerSnapshot();
+  assert.ok(requests[2]-requests[1]<=60000, String(requests));
+  requests=stale;
+  console.log(JSON.stringify(requests));
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+    assert got[-3:] == [89990, 94990, 99990]
 
 
 def test_merge_peer_snapshot_propagates_style_and_renders_emoji_vs_shapes() -> None:
@@ -439,7 +562,8 @@ class El {{
   getBoundingClientRect() {{ return {{width: 390, height: 600, left: 0, top: 0}}; }}
 }}
 const byId = new Map(['gsvg','net','netinfo','zoom-label','agent-search','agent-results','search-clear','nctl-rows','nc-reset','peer-machines-legend','graph-panel'].map(id => [id, new El(id === 'gsvg' ? 'svg' : 'div', {{id}})]));
-byId.get('graph-panel').hidden = true;
+// Exercise the visible graph; the stubbed RAF never runs physics.
+byId.get('graph-panel').hidden = false;
 global.document = {{
   getElementById: id => byId.get(id) || new El('div'),
   querySelector: () => new El('button'),
@@ -528,3 +652,23 @@ console.log(JSON.stringify({
     assert got["mixed"] == {"prefix": "", "a": "LocalA", "b": "Beta@node-b"}
     assert got["local"] == {"prefix": "", "a": "LocalA", "b": "LocalB"}
     assert got["unknown"] == {"prefix": "", "a": "Alpha@node-z", "b": "Beta@node-z"}
+
+
+def test_quiet_cross_machine_children_use_visible_parent_party():
+    got = _node("""
+const c=require('./dashboard/network_core.js');
+const machines=[{id:'m1',slug:'east',isLocal:true},{id:'m2',slug:'west',isLocal:false}];
+const agent=(name,m,parent)=>({name,machine_id:m,isLocal:m==='m1',party_key:m+name,
+  parent_agent:parent&&'Lead@'+(parent==='m1'?'east':'west'),
+  parent_party:parent&&{name:'Lead',machine_id:parent}});
+const agents=[agent('Lead','m1'),agent('Lead','m2'),agent('Quiet','m2','m1'),agent('Other','m1','m2')];
+const snap={configured:true,synthetic:false,machines,agents,messages:[]};
+const nodes=[{name:'Lead'},{name:'Other'},{name:'Local'}];
+const spawn=[{source:'Lead',target:'Local',type:'spawn'}];
+const merge=s=>c.mergePeerSnapshot(nodes,[],spawn,s).spawn;
+console.log(JSON.stringify([merge(snap),merge(null),merge({...snap,agents:agents.slice(2)})]));
+""")
+    local = {"source": "Lead", "target": "Local", "type": "spawn"}
+    assert got == [[local, {"source": "Lead", "target": "Quiet@west", "count": 1},
+                    {"source": "Lead@west", "target": "Other", "count": 1}],
+                   [local], [local, {"source": "Lead", "target": "Quiet@west", "count": 1}]]

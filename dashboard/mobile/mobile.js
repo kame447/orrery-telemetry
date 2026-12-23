@@ -34,24 +34,51 @@ function markRef(element,value){
  }
 }
 let network=null;
+// Index each immutable poll result once. Keep duplicate local identities and
+// first-match semantics; a display name is not an authorization identity.
+let rosterIndex=null;
+function rosterLookup(){
+ const local=snapshot?.agents,merged=network?.agents,peer=network?.peerSnap;
+ if(rosterIndex&&rosterIndex.local===local&&rosterIndex.merged===merged&&rosterIndex.peer===peer)return rosterIndex;
+ const localByName=new Map(),ordinary=new Map(),remoteByName=new Map(),rawRemote=new Map(),machineById=new Map(),machineByName=new Map(),machineBySuffix=new Map(),machineByEventSuffix=new Map();
+ let ownMachine=null;
+ const first=(map,key,value)=>{if(!map.has(key))map.set(key,value);};
+ for(const a of local||[]){
+  first(localByName,a.name,a);
+  if(a.node_kind==='external_mcp'||a.isRemote===true||String(a.name||'').includes('@'))continue;
+  if(!ordinary.has(a.name))ordinary.set(a.name,[]);
+  ordinary.get(a.name).push(a);
+ }
+ for(const a of merged||[])if(a?.isRemote===true)first(remoteByName,a.name,a);
+ for(const a of (Array.isArray(peer?.agents)?peer.agents:[]))if(a&&a.isLocal===false&&a.shareable!==false){
+  first(rawRemote,String(a.qualified_name||'').toLowerCase(),a);
+  first(rawRemote,(String(a.name||'')+'@'+String(a.machine_slug||a.peer_id||'')).toLowerCase(),a);
+ }
+ for(const [order,m] of (Array.isArray(peer?.machines)?peer.machines:[]).entries())if(m){
+  if(m.isLocal===true){ownMachine??=m;continue;}
+  for(const alias of [m.slug,m.name,m.peer_id])first(machineByEventSuffix,String(alias||'').toLowerCase(),m);
+  if(m.isLocal)continue;
+  const entry={m,order};
+  first(machineById,m.id,entry);
+  first(machineByName,String(m.slug||m.name||'').toLowerCase(),entry);
+  if(m.shareable!==false){
+   first(machineBySuffix,String(m.slug||'').toLowerCase(),m);
+   first(machineBySuffix,String(m.name||'').toLowerCase(),m);
+  }
+ }
+ return rosterIndex={local,merged,peer,localByName,ordinary,remoteByName,rawRemote,machineById,machineByName,machineBySuffix,machineByEventSuffix,ownMachine};
+}
 function findRemotePeerAgent(name){
  if(!name)return null;
- const fromNet=(network?.agents||[]).find(a=>a&&a.isRemote===true&&a.name===name)||null;
- const snap=network?.peerSnap;
- const machines=Array.isArray(snap?.machines)?snap.machines:[];
- const agents=Array.isArray(snap?.agents)?snap.agents:[];
- const lower=String(name).toLowerCase();
- const snapAgent=agents.find(a=>a&&a.isLocal===false&&a.shareable!==false&&
-  (String(a.qualified_name||'').toLowerCase()===lower||
-   `${String(a.name||'')}@${String(a.machine_slug||a.peer_id||'')}`.toLowerCase()===lower))||null;
+ const index=rosterLookup(),fromNet=index.remoteByName.get(name)||null;
+ const lower=String(name).toLowerCase(),snapAgent=index.rawRemote.get(lower)||null;
  const at=String(name).lastIndexOf('@');
- const suffixMachine=at>0?machines.find(m=>m&&!m.isLocal&&m.shareable!==false&&
-  (String(m.slug||'').toLowerCase()===String(name).slice(at+1).toLowerCase()||
-   String(m.name||'').toLowerCase()===String(name).slice(at+1).toLowerCase()))||null:null;
- const target=fromNet||snapAgent||(suffixMachine?((snapshot?.agents||[]).find(a=>a&&a.name===name)||{name:String(name).slice(0,at),qualified_name:String(name),running:false,act_state:'unknown',directory_stale:true}):null);
+ const suffixMachine=at>0?index.machineBySuffix.get(String(name).slice(at+1).toLowerCase())||null:null;
+ const target=fromNet||snapAgent||(suffixMachine?(index.localByName.get(name)||{name:String(name).slice(0,at),qualified_name:String(name),running:false,act_state:'unknown',directory_stale:true}):null);
  if(!target)return null;
- const machine=machines.find(m=>m&&!m.isLocal&&(m.id===(target.machineId||target.machine_id)||
-  String(m.slug||m.name||'').toLowerCase()===String(target.machine_slug||target.peer_id||'').toLowerCase()))||suffixMachine||null;
+ const byId=index.machineById.get(target.machineId||target.machine_id);
+ const byName=index.machineByName.get(String(target.machine_slug||target.peer_id||'').toLowerCase());
+ const machine=(byId&&byName?(byId.order<byName.order?byId:byName):byId||byName)?.m||suffixMachine||null;
  const baseName=snapAgent?.name||target.baseName||target.displayName||(at>0?String(name).slice(0,at):String(name));
  const machineSlug=machine?.slug||target.machineSlug||target.machine_slug||target.peer_id||(at>0?String(name).slice(at+1):'');
  if(!baseName||!machineSlug)return null;
@@ -87,8 +114,7 @@ function findAgentEntry(name){
  return null;
 }
 function ordinaryLocalRows(name){
- return (snapshot?.agents||[]).filter(a=>a.name===name&&a.node_kind!=='external_mcp'&&
-  a.isRemote!==true&&!String(a.name||'').includes('@'));
+ return rosterLookup().ordinary.get(name)||[];
 }
 function localPortraitURL(n){
  const at=String(n||'').lastIndexOf('@');
@@ -148,7 +174,7 @@ window.OrreryMobileAgents={refresh:()=>{clearTimeout(timer);return poll();}};
 network=new window.OrreryMobileNetwork(null,(a,b)=>openPair(a,b),openGraphAgent,()=>{
  if(snapshot)renderGraphCounts(snapshot,lastRosterObserved,lastRosterFresh);
  window.OrreryStickers?.peers(remoteMailMachines().map(m=>({name:remoteMailKey(m),stats:m.stickers,online:remoteMailConnected(m)&&!m.connection?.directory_stale})));
- if(readingView==='activity'||tabletLayout)remoteMailLoad('latest');
+ if(readingView==='activity'||tabletLayout){renderActivity();remoteMailLoad('latest');}
  window.OrreryMobileTerminal?.refreshAgent?.();
  window.OrreryMobileConversation?.refreshProfiles?.();
  window.OrreryMobileConversation?.refreshActivity?.();
@@ -193,7 +219,7 @@ const time=ts=>typeof ts==='number'?timeFormat.format(new Date(ts*1000)):'Unknow
 function face(a,initialLength=2){
  const label=a.displayName||a.baseName||a.name;
  const targetName=a.qualified_name||a.name;
- const wrap=node('span','face'),img=node('img');img.src=window.AGENTSTACK_DEMO.portraitURL(targetName);img.alt='';
+ const wrap=node('span','face'),img=node('img');img.loading='lazy';img.decoding='async';img.src=window.AGENTSTACK_DEMO.portraitURL(targetName);img.alt='';
  attachPortraitFallback(img,targetName,()=>{img.remove();wrap.prepend(node('span','initials',label.slice(0,initialLength)));});wrap.appendChild(img);
  const badge=providerMark(a);if(badge)wrap.appendChild(badge);
  return wrap;
@@ -216,6 +242,7 @@ function readerProfile(name,recordedModel=''){
 const PERMISSION_MODES={off:'Off',view:'View',control:'Control'};
 const PERMISSION_SOURCES={launch:'ORRERY launch selection',relay:'Current screen relay'};
 const PERMISSION_UNVERIFIED='Current permission could not be verified.';
+const offHelp='This status covers only tools provided by ORRERY. It excludes programs run directly from the shell.';
 function paintPermissions(box){
  const a=findAgentEntry(box.dataset.agent)?.agent||{};
  const marks=[];
@@ -229,39 +256,54 @@ function paintPermissions(box){
  }
  const signature=JSON.stringify(marks);if(box.dataset.signature===signature)return;box.dataset.signature=signature;
  const labelFor=kind=>kind==='computer'?'Computer use':'Browser use';
- const permissionMark=([kind,state,value,reason])=>{
-  const label=labelFor(kind)+': '+value+(reason?'. '+reason:'');
+ const hasOff=marks.some(mark=>mark[1]==='off');
+ const describe=([kind,,value,reason])=>labelFor(kind)+': '+value+(reason?'. '+reason:'');
+ const scope=hasOff?'. '+offHelp:'';
+ const permissionMark=markData=>{
+  const [kind,state]=markData;
+  const label=describe(markData)+(state==='off'?scope:'');
   const mark=node('span','reader-permission');mark.dataset.kind=kind;mark.dataset.state=state==='control'?'on':state;
   mark.setAttribute('role','img');mark.title=label;mark.setAttribute('aria-label',label);
   const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),use=document.createElementNS('http://www.w3.org/2000/svg','use');
   svg.setAttribute('class','mobile-icon');svg.setAttribute('aria-hidden','true');use.setAttribute('href','#icon-launch-'+kind);svg.append(use);mark.append(svg);
   return mark;
  };
- const elements=marks.filter(mark=>mark[1]!=='unknown').map(permissionMark);
  const unresolved=marks.filter(mark=>mark[1]==='unknown');
  if(box.sessionControl){
   const entry=box.sessionControl;
   const icons=marks.length?marks.map(permissionMark):[permissionMark(['computer','unknown','Unknown',''])];
   for(const mark of icons)mark.setAttribute('aria-hidden','true');
+  entry.title=marks.map(describe).join('. ')+scope;
+  entry.setAttribute('aria-label',entry.dataset.label+(entry.title?'. '+entry.title:''));
   entry.replaceChildren(...icons);
   if(unresolved.length)entry.append(node('span','reader-permission-unknown','Unknown'));
   if(entry.parentNode!==box)box.replaceChildren(entry);
   box.hidden=false;
   return;
  }
- if(unresolved.length){
+ // Without session controls, the crossed-out icons open the same disclosure as Unknown.
+ const disclosed=marks.filter(mark=>mark[1]==='unknown'||mark[1]==='off');
+ const elements=marks.filter(mark=>!disclosed.includes(mark)).map(permissionMark);
+ if(disclosed.length){
   const details=node('details','reader-permission-details'),summary=node('summary','reader-permission-summary');
-  const icons=unresolved.map(permissionMark);
-  summary.setAttribute('aria-label',icons.map(mark=>mark.title).join('. '));
+  const icons=disclosed.map(permissionMark);
+  summary.title=disclosed.map(describe).join('. ')+scope;
+  summary.setAttribute('aria-label',summary.title);
   for(const icon of icons)icon.setAttribute('aria-hidden','true');
-  summary.append(...icons,node('span','reader-permission-unknown','Unknown'));
+  summary.append(...icons);
+  if(unresolved.length)summary.append(node('span','reader-permission-unknown','Unknown'));
   const reasons=node('div','reader-permission-reasons');
   if(unresolved.length===2&&unresolved[0][3]===unresolved[1][3]){
    reasons.textContent=unresolved[0][3];
   }else{
    for(const [kind,,,reason] of unresolved)reasons.append(node('div','',labelFor(kind)+': '+reason));
   }
-  details.append(summary,reasons);elements.push(details);
+  if(hasOff){
+   for(const [kind,state] of disclosed)if(state==='off')reasons.append(node('div','',labelFor(kind)+': Off'));
+   reasons.append(node('div','',offHelp));
+  }
+  details.append(summary,reasons);
+  if(disclosed[0]===marks[0])elements.unshift(details);else elements.push(details);
  }
  box.replaceChildren(...elements);
  box.hidden=!marks.length;
@@ -323,13 +365,13 @@ function contextMeter(agent){
  const remaining=contextRemaining(agent);
  return remaining===null?null:contextMeterValue(remaining);
 }
-window.OrreryMobileProfile={forName:readerProfile,paintPermissions,paintRuntime,contextMeter,contextRemaining,
+window.OrreryMobileProfile={forName:readerProfile,offHelp,paintPermissions,paintRuntime,contextMeter,contextRemaining,
  harness:value=>HARNESS_LABELS[value]||'',browser:value=>BROWSER_LABELS[value]||'',
  agent:name=>findAgentEntry(name)?.agent||null,
  target:name=>findAgentEntry(name),
  localMachine:()=>localPeerMachine(),
  refreshPermissions:poll,face(name,model){const e=face(readerProfile(name,model)||findAgentEntry(name)?.agent||{name},1);e.setAttribute('aria-hidden','true');return e;}};
-function person(name){const a=findAgentEntry(name)?.agent||snapshot.agents.find(x=>x.name===name)||{name,provider:'',model:'',locality:null};const e=node('div','person');e.append(face(a),node('span','name',name));return e;}
+function person(name){const a=findAgentEntry(name)?.agent||rosterLookup().localByName.get(name)||{name,provider:'',model:'',locality:null};const e=node('div','person');e.append(face(a),node('span','name',name));return e;}
 function syncView(){
  const graphPanel=$('#graph-panel'),wasHidden=graphPanel.hidden;
  const split=tabletView.matches,showGraph=split||readingView==='graph';
@@ -353,13 +395,15 @@ function syncView(){
   closeGraphMenus();
   network.pause();
  }else if(wasHidden){
+  if(network.snapshot)network.update(network.snapshot);
   network.applyView();network.hot=Math.max(network.hot,120);network.run();
  }
+ if(split&&snapshot){renderActivity();remoteMailLoad('latest');}
 }
 function showView(view){
  clearDetail();clearPair();
  readingView=view;syncView();
- if(view==='activity')remoteMailLoad('latest');
+ if(view==='activity'){renderActivity();remoteMailLoad('latest');}
 }
 function setGraphSearch(open){
  const search=$('#graph-search'),toggle=$('#graph-search-toggle');
@@ -376,7 +420,7 @@ function remoteMailMachines(){
 }
 function remoteMailKey(m){return String(m.slug||m.peer_id||m.name||'');}
 function shortAgentName(name){return String(name).split('@')[0];}
-function localPeerMachine(){return (network?.peerSnap?.machines||[]).find(m=>m&&m.isLocal===true)||null;}
+function localPeerMachine(){return rosterLookup().ownMachine;}
 function eventMachine(name,fallback){
  const named=machineForAgentName(name);
  if(named)return named;
@@ -392,8 +436,7 @@ function machineForAgentName(name){
  const raw=String(name),at=raw.lastIndexOf('@');
  if(at<=0)return null;
  const label=raw.slice(at+1).toLowerCase();
- return (network?.peerSnap?.machines||[]).find(m=>m&&m.isLocal!==true&&
-  [m.slug,m.name,m.peer_id].some(x=>String(x||'').toLowerCase()===label))||null;
+ return rosterLookup().machineByEventSuffix.get(label)||null;
 }
 function remoteMailConnected(machine){
  const state=machine?.connection?.state||machine?.state;
@@ -415,7 +458,6 @@ async function remoteMailLoad(mode='latest'){
  if(mode==='older')remoteMail.history.push({events:remoteMail.events,cursors:{...remoteMail.cursors}});
  const generation=++remoteMail.generation;remoteMail.controller?.abort();
  const controller=new AbortController();remoteMail.controller=controller;remoteMail.loading=true;
- if(mode==='latest'){remoteMail.sources=sources;remoteMail.events=[];remoteMail.states=[];remoteMail.statesTruncated=false;remoteMail.cursors={};remoteMail.errors={};remoteMail.history=[];}
  const cursors=mode==='latest'?{}:{...remoteMail.cursors},fetched=[],fetchedStates=[],errors={},timeout=setTimeout(()=>controller.abort(),8000);
  let statesTruncated=false;
  try{
@@ -453,8 +495,9 @@ async function remoteMailLoad(mode='latest'){
   if(generation!==remoteMail.generation||document.hidden)return;
   remoteMail.active=true;remoteMail.window=snapshot.window;remoteMail.machinesKey=machinesKey;remoteMail.at=Date.now();
   remoteMail.cursors=cursors;remoteMail.errors=errors;
-  remoteMail.events=[...remoteMail.events,...fetched].sort((x,y)=>y.event_at-x.event_at);
-  if(mode==='latest'){remoteMail.states=fetchedStates;remoteMail.statesTruncated=statesTruncated;}
+  // The previous page stays on screen (and in scroll range) until this point.
+  remoteMail.events=[...(mode==='older'?remoteMail.events:[]),...fetched].sort((x,y)=>y.event_at-x.event_at);
+  if(mode==='latest'){remoteMail.sources=sources;remoteMail.states=fetchedStates;remoteMail.statesTruncated=statesTruncated;remoteMail.history=[];}
   $('#mail-page-error').textContent='';renderActivity();
  }catch(_){
   if(generation===remoteMail.generation)$('#mail-page-error').textContent='Mail from other machines unavailable. Local Mail is retained.';
@@ -477,7 +520,7 @@ function activityRow(e,merged,repeat,messages){
   const displayName=e._agentName||shortAgentName(e.name);
   const targetName=e._targetName||e.name;
   markRef(row,targetName===e.name?e:{...e,name:targetName});
-  const status=messages[e.to]||'Status changed',who=findAgentEntry(targetName)?.agent||snapshot.agents.find(a=>a.name===targetName)||{name:displayName,qualified_name:targetName};
+  const status=messages[e.to]||'Status changed',who=findAgentEntry(targetName)?.agent||rosterLookup().localByName.get(targetName)||{name:displayName,qualified_name:targetName};
   const state=node('span','event-state');state.title=status;
   state.append(icon(stateIcons[e.to]||'info'),node('span','sr-only',status));
   const nameEl=node('span','name',displayName);
@@ -493,7 +536,7 @@ function activityRow(e,merged,repeat,messages){
 }
 let activityRows=new Map();
 function renderActivity(){
- if(!snapshot)return;
+ if(!snapshot||(!tabletLayout&&readingView!=='activity'))return;
  const merged=remoteMail.active;
  const mail=merged?remoteMail.events:(mailPage?.events||snapshot.timeline.mail);
  const ownMachine=merged?localPeerMachine():null;
@@ -516,7 +559,7 @@ function renderActivity(){
   [a.displayName||'',a.provider||'',a.model||'',a.isRemote?1:0,a.machineSlug||'',a.machineName||'',a.machineColor||'',a.qualified_name||''].join('\u0000'));
  const visual=name=>visuals.get(name)||'';
  const base=JSON.stringify([merged,snapshot.window,mailPage?.window||'',kind,agentFilter,mergedNote]);
- const rows=[];let previousMailMinute=null;const seenKeys=new Set();
+ const rows=[];let previousMailMinute=null;const seenKeys=new Set(),duplicateCounts=new Map();
  if(mergedNote)rows.push({key:'note',sig:mergedNote,repeat:null,build:()=>node('p','empty',mergedNote)});
  for(const e of events){
   if(kind!=='all'&&e.type!==kind)continue;
@@ -534,7 +577,7 @@ function renderActivity(){
    ?[e.key,e.sort,e.source,e.target,e.kind,e._from||'',e._to||'',e._fromMachine||'',e._toMachine||'',e._fromColor||'',e._toColor||'',visual(e._from||e.source),visual(e._to||e.target)].join('\u0000')
    :[e.sort,e._source||'',e._targetName||e.name||'',e.to||'',e._machineName||'',e._machineColor||'',visual(e._targetName||e.name)].join('\u0000'))+'|'+(repeat?1:0);
   let key=e.type==='mail'?'m:'+e.key:'s:'+[e._source||'local',e.name,e.observed_at,e.to].join(':');
-  if(seenKeys.has(key)){let n=2;while(seenKeys.has(key+'#'+n))n++;key+='#'+n;}
+  if(seenKeys.has(key)){const baseKey=key;let n=duplicateCounts.get(baseKey)||2;while(seenKeys.has(baseKey+'#'+n))n++;duplicateCounts.set(baseKey,n+1);key=baseKey+'#'+n;}
   seenKeys.add(key);
   rows.push({key,sig,repeat,build:()=>activityRow(e,merged,repeat,messages)});
  }
@@ -790,12 +833,15 @@ function render(data){
  if(rosterObserved&&data.graph.unrepresented_edges)notices.push('Some Mail endpoints are outside the current roster.');
  if(data.period?.activity_unknown){const n=data.period.activity_unknown;notices.push(n+(n===1?' agent has an unknown activity time':' agents have unknown activity times')+(data.period.seconds===null?'.':n===1?' and is excluded from this period.':' and are excluded from this period.'));}
  showNotices(notices,data);
- const attention=$('#attention');attention.replaceChildren();
+ const attention=$('#attention');
  const needs=data.agents.filter(a=>needsReview(a)||a.state==='unknown');
  const attentionCount=$('#attention-count');
  attentionCount.querySelector('b').textContent=rosterObserved?String(needs.length):'–';
  attentionCount.title=rosterObserved?'Needs attention: '+(rosterFresh?'':'last known ')+needs.length:'Attention count unavailable';
  attentionCount.querySelector('.sr-only').textContent=attentionCount.title;
+ const attentionKey=JSON.stringify([needs.length,...needs.slice(0,3).map(a=>[a.name,a.act_state,a.state,a.last_active,a.provider,a.model,a.locality,a.mail_instance_id,a.mail_agent_id,a.node_kind])]);
+ if(attention.dataset.renderKey!==attentionKey){
+ attention.dataset.renderKey=attentionKey;attention.replaceChildren();
  for(const a of needs.slice(0,3)){
   const review=needsReview(a);
   const row=node('button','attention-row '+(review?'review':'unknown'));row.type='button';
@@ -815,7 +861,8 @@ function render(data){
   more.title=(needs.length-3)+' more agents need attention';
   attention.append(more);
  }
- renderActivity();network.update(data);
+ }
+ network.update(data);renderActivity();
  if(readingView==='activity'||tabletLayout)remoteMailLoad('latest');
  window.OrreryMobileWorkspace?.refresh();
  window.OrreryMobileConversation?.refreshProfiles?.();
@@ -885,6 +932,7 @@ function settleLoading(){
  stopLoading();
  const netLoading=$('#net-loading');
  if(netLoading)netLoading.hidden=true;
+ $('#events-loading')?.remove();
 }
 async function poll(){
  if(document.hidden)return;
@@ -1348,6 +1396,39 @@ function agentWorking(){
 }
 let replyReference=null,preparedReference=null;
 const referenceTarget=()=>target?JSON.stringify([name,target.epoch,target.choice,target.revision,selector?.mail_instance_id,selector?.mail_agent_id]):'';
+function voiceTarget(){
+ if(document.documentElement?.dataset?.workspaceComposer==='collapsed'||
+    window.OrreryMobileComposer?.voiceVisible?.()===false)return '';
+ if(document.hidden||!sheet.open||tab!=='conversation'||!history||!enabled||!target||!choice||
+    !previewOK||failures||!sameTarget(target)||target.choice!==choice.choice||singleLineInput()||
+    phase==='unknown'||(fresh()&&!selector)||document.documentElement?.dataset?.demoSync==='failed')return '';
+ const record=conversation()?.voiceRecord();
+ if(!record||window.frameElement?.closest('[hidden]'))return '';
+ return JSON.stringify([generation,relayPrefix,referenceTarget(),target.mail_instance_id,target.mail_agent_id,record]);
+}
+function dictate(value){
+ const field=q('#terminal-text');
+ if(!field||field.disabled||!voiceTarget()||!validText(value))return false;
+ field.value+=(field.value&&!/\s$/.test(field.value)?' ':'')+value;
+ field.oninput();
+ return true;
+}
+async function sendVoice(value,current){
+ if(!current()||text||attachments.length||attachmentController||replyReference||agentWorking()||
+    !['editing','accepted','refused'].includes(phase)||!dictate(value))return null;
+ const intent=await reviewInput(null,false,null,current);
+ if(!intent||prepared!==intent||phase!=='review')return null;
+ if(!current()||prepared.question||prepared.text!==value||
+    text!==value||attachments.length||replyReference||agentWorking()){
+  cancelIntent();phase='editing';render();
+  return null;
+ }
+ await send(true);
+ return current()&&phase==='accepted'?receipt?.pending:null;
+}
+const voice=window.OrreryReaderVoice?.create({target:voiceTarget,recipient:()=>name,
+ draft:dictate,send:sendVoice,reply:(item,expired)=>conversation()?.voiceReply(item,expired),
+ playback:factory=>conversation()?.setVoicePlayback(factory)});
 const referenceCurrent=value=>!value||value.target===referenceTarget()&&value.value.isCurrent();
 const referenceError=()=>replyReference&&!referenceCurrent(replyReference)?'Target or conversation changed. Remove this reference and select again.':'';
 const documentDraft=()=>replyReference?.value.kind==='document';
@@ -1386,6 +1467,14 @@ function restoreSavedView(){
   const rows=window.OrreryMobileIdentity?.roster();if(!rows)return;
   const found=rows.filter(a=>a.name===notification[1]&&!a.retired);
   if(found.length!==1){const status=q('#graph-reader-status');status.hidden=false;status.textContent='That agent is no longer available.';return;}
+  if(found[0].node_kind==='external_mcp'){
+   // A notification names a pane, not an authorized Mail identity. Require
+   // an explicit selection in Graph instead of opening either by name.
+   restoreView=null;forgetView();
+   window.history.replaceState(window.history.state,'',window.location.pathname+window.location.search);
+   const status=q('#graph-reader-status');status.hidden=false;status.textContent='Select the node in Graph to view Mail history.';
+   return;
+  }
   const identity=ref(found[0]);if(fresh()&&!identity)return;
   open(found[0].name,identity);return;
  }
@@ -1396,6 +1485,13 @@ function restoreSavedView(){
   // A display name can be reassigned. Never resume another Mail identity.
   if(!identity)return;
   if(identity.mail_instance_id!==saved.mail_instance_id||identity.mail_agent_id!==saved.mail_agent_id){restoreView=null;forgetView();return;}
+ }else{
+  // Legacy sessions stored only a name. Wait for the roster before restoring:
+  // the same entry may now be a read-only Mail node, not a terminal.
+  const rows=window.OrreryMobileIdentity?.roster();if(!rows)return;
+  if(rows.some(a=>a.name===restoreView.agent&&a.node_kind==='external_mcp')){
+   restoreView=null;forgetView();return;
+  }
  }
  const view=restoreView;restoreView=null;open(view.agent,identity,view.tab);
 }
@@ -1447,7 +1543,7 @@ function cancelIntent(){
  // Best effort cancellation never retries commit, and keeps no text or preview.
  request('cancel',{epoch:old.epoch,intent:old.intent},controller,2000,old.mode==='steer').catch(()=>{});
 }
-function stop(){sendOptions?.close();keyOperation++;keyBusy='';clearTimeout(pollTimer);pollTimer=0;previewController?.abort();previewController=null;olderController?.abort();olderController=null;historyView=false;historyPossible=false;pagingSupported=true;historySnapshot=null;historyOffset=0;historyAtTop=true;historyClipped=false;historyText='';historyPreview=null;forceTail=false;operationController?.abort();operationController=null;attachmentController?.abort();attachmentController=null;attachmentProbeController?.abort();attachmentProbeController=null;attachmentAccess={image:false,file:false};attachmentProbe='';pendingAttachmentSelection=null;clearAttachments();paused=false;checkingView=false;generation++;}
+function stop(){voice?.close();sendOptions?.close();keyOperation++;keyBusy='';clearTimeout(pollTimer);pollTimer=0;previewController?.abort();previewController=null;olderController?.abort();olderController=null;historyView=false;historyPossible=false;pagingSupported=true;historySnapshot=null;historyOffset=0;historyAtTop=true;historyClipped=false;historyText='';historyPreview=null;forceTail=false;operationController?.abort();operationController=null;attachmentController?.abort();attachmentController=null;attachmentProbeController?.abort();attachmentProbeController=null;attachmentAccess={image:false,file:false};attachmentProbe='';pendingAttachmentSelection=null;clearAttachments();paused=false;checkingView=false;generation++;}
 function clear(){keyOperation++;keyBusy='';sessionControls?.close(true);window.OrreryMobilePush?.close();sendFeedback?.reset();replyReference=preparedReference=null;inputObserver?.disconnect();inputObserver=null;readerSwipe=null;composer=false;stop();cancelIntent();conversation()?.unmount();tab='terminal';name='';baseName='';relayPrefix='';remoteMachine=null;capability=localCapability;selector=null;choices=[];choice=null;target=null;text='';output='';preview=null;previewOK=false;message='';phase='loading';failures=0;closeDetailAtRest=null;closeAnyOpenDetail();sheet.replaceChildren();}
 function close(fromBack=false,keepView=false){
  if(pane&&fromBack!==true){pane.close();return;}
@@ -1553,7 +1649,7 @@ async function list(){
  }
  finally{if(g===generation)operationController=null;}
 }
-function switchTab(value){if(busy()||value===tab||!history||!enabled&&value==='terminal')return;tab=value;render();}
+function switchTab(value){if(busy()||value===tab||!history||!enabled&&value==='terminal')return;voice?.close();tab=value;render();}
 // Tab swipes belong only to reading surfaces; native scroll and selection win.
 let readerSwipe=null;
 function swipeAvailable(){
@@ -1649,6 +1745,7 @@ function terminalScrollGesture(pre,down){
  });
 }
 function refreshOutput(){
+ voice?.check();
  const pre=q('#terminal-output');
  if(historyView&&!historyPreview){historyView=false;historySnapshot=null;historyOffset=0;historyAtTop=true;historyClipped=false;}
  if(historyView&&historyPreview&&pre){
@@ -2166,8 +2263,10 @@ function makeSendOptions(primary){
    return true;
   },
   refresh(){
-   const next=canReview()?currentSteerTarget():null;
-   toggle.hidden=!next;
+   // A blank draft cannot pass inputValid or Current turn. Attachments
+   // contribute markers to draftText and can still be queued on their own.
+   const next=canReview()&&draftText().trim()?currentSteerTarget():null;
+   toggle.hidden=!next;host.hidden=toggle.hidden&&primary.hidden;
    if(pinned&&pinned!==next?.key)state.close();
    queue.disabled=primary.disabled;
    current.disabled=!next||!!next.reason;
@@ -2209,7 +2308,8 @@ function queuedPromptAction(p){
   return nativeQueueRequest(action,p,target.choice,new AbortController());
  };
 }
-async function reviewInput(option,fromApproval=false,mode=null){
+async function reviewInput(option,fromApproval=false,mode=null,voiceGuard=null){
+ if(!voiceGuard)voice?.close();
  const steer=mode==='steer';
  const steerTarget=steer?currentSteerTarget():null;
  if(steer&&(!steerTarget||steerTarget.reason))return;
@@ -2235,16 +2335,19 @@ async function reviewInput(option,fromApproval=false,mode=null){
    ...(answer?{question:answer}:{}),...(steer?{mode}:{})},controller,8000,steer);
   if(g!==generation||!sheet.open||document.hidden)return;
   if(data.state!=='prepared'||data.text!==draft||data.mode!==(steer?mode:undefined)||data.expires_in!==30||data.target?.revision!==t.revision||data.target?.choice!==t.choice||data.target?.name!==(baseName||name)||!sameTarget(data.target))throw Error('unavailable');
-  const queueCapability=!steer&&!answer&&canQueueNatively(draft)&&
+  const queueCapability=!voiceGuard&&!steer&&!answer&&canQueueNatively(draft)&&
    await request('queue',{epoch:data.epoch,action:'capability'},controller,2500).catch(()=>null);
   if(g!==generation||!sheet.open||document.hidden)return;
   if(!referenceCurrent(reference))throw Error('reference_changed');
-  preparedReference=reference;prepared=Object.freeze({...data,question:Boolean(answer),nativeQueue:queueCapability?.native_queue===true,target:Object.freeze({...data.target})});reviewUntil=Date.now()+data.expires_in*1000;receipt=null;phase='review';message='';render();
+  preparedReference=reference;prepared=Object.freeze({...data,question:Boolean(answer),nativeQueue:queueCapability?.native_queue===true,target:Object.freeze({...data.target})});reviewUntil=Date.now()+data.expires_in*1000;receipt=null;phase='review';message='';
+  if(voiceGuard&&!voiceGuard()){cancelIntent();phase='editing';render();return;}
+  if(!voiceGuard)render();
   const identity=prepared;expiryTimer=setTimeout(()=>{if(prepared!==identity||document.hidden)return;cancelIntent();phase='editing';message='Confirmation expired. Review again.';render();},data.expires_in*1000);
+  if(voiceGuard)return identity;
  }catch(_){if(g===generation&&sheet.open){prepared=null;phase='editing';message='Could not review input. Try again.';reconnect=true;render();}}
  finally{if(g===generation){operationController=null;if(reconnect)poll(true);else schedulePoll();}}
 }
-async function send(){
+async function send(voiceSend=false){
  if(phase!=='review'||!prepared||!previewOK)return;
  const steer=prepared.mode==='steer',steerTarget=steer?currentSteerTarget():null;
  if(steer&&(!steerTarget||steerTarget.reason||steerTarget.draft!==prepared.text)){
@@ -2281,6 +2384,7 @@ async function send(){
   const result=await request('commit',{epoch:p.epoch,intent:p.intent,confirmation:p.confirmation},controller,7000,p.mode==='steer');
   if(g!==generation||!sheet.open||document.hidden)return;
   if(result.intent!==p.intent||result.mode!==p.mode||result.target?.revision!==p.target.revision||!sameTarget(result.target))throw Error('unavailable');
+  if(voiceSend===true&&p.pending)p.pending.commitMs=result.commit_received_ms;
   phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
   showSendReceipt(p);
  }catch(_){if(g===generation&&sheet.open){phase=commitStarted?'unknown':'refused';showSendReceipt(p);}}
@@ -2587,16 +2691,18 @@ function wireRuntime(runtime,detail,toast){
   const next=agentRow?decodeRow(agentRow):null;
   if(current?.isEqualNode(next))return;
   current?.remove();
-  if(next)rows.insertBefore(next,rows.querySelector('[aria-label="Computer use"]'));
+  if(next)rows.insertBefore(next,rows.querySelector('.reader-detail-permission')?.parentElement||null);
  };
  const permissionRow=(label,iconId,current,reason)=>{
   const waiting=busy()||phase==='review'||phase==='unknown';
   const changeable=!remoteMachine&&enabled&&capability?.session_controls===true&&typeof sessionControls?.open==='function'&&!waiting;
   const body=make('span','reader-detail-permission');
+  const scope=current==='Off'?'. '+profile.offHelp:'';
+  const description=label+': '+current+scope;
   if(changeable){
    const button=make('button','reader-detail-change');button.type='button';
-   button.setAttribute('aria-label',label+': '+current+'. Change in session controls.');
-   button.title=label+' · '+current;
+   button.setAttribute('aria-label',description+(scope?' ':'. ')+'Change in session controls.');
+   button.title=description;
    button.append(make('span','reader-detail-value',current),make('span','reader-detail-chev','›'));
    // Closing first and then failing to open leaves the reader with nothing.
    button.onclick=()=>{if(sessionControls.open())closeDetail();};
@@ -2608,7 +2714,7 @@ function wireRuntime(runtime,detail,toast){
    body.append(shown);
   }
   if(reason){const why=make('span','reader-detail-reason',reason);why.title=reason;body.append(why);}
-  return row(iconId,label,body);
+  return row(iconId,scope&&!changeable?description:label,body);
  };
  // Refresh only the open panel and only when its displayed facts change.
  // Treat a missing/stale or replaced identity as unavailable, not as a new
@@ -2653,9 +2759,9 @@ function wireRuntime(runtime,detail,toast){
    const computer=Object.hasOwn({off:1,view:1,control:1},agentRow.computer_use)?agentRow.computer_use:null;
    rows.append(permissionRow('Computer use','launch-computer',
     {off:'Off',view:'View',control:'Control'}[computer]||'Unknown',value(agentRow.computer_use_reason)));
-   rows.append(permissionRow('Browser use','launch-browser',
-    profile?.browser?.(agentRow.browser_mode)||(typeof agentRow.browser_use==='boolean'?(agentRow.browser_use?'On':'Off'):'Unknown'),
-    value(agentRow.browser_use_reason)));
+   const browser=profile?.browser?.(agentRow.browser_mode)||(typeof agentRow.browser_use==='boolean'?(agentRow.browser_use?'On':'Off'):'Unknown');
+   rows.append(permissionRow('Browser use','launch-browser',browser,value(agentRow.browser_use_reason)));
+   if(computer==='off'||browser==='Off')rows.append(make('p','reader-detail-note',profile.offHelp));
   }
   detail.append(rows);
  };
@@ -2844,10 +2950,30 @@ function attachmentPicker(panel,row,available){
   input.oncancel=()=>show(false,true);
   choices[kind]={input,label};label.append(input);sources.append(label);
  }
+ let mic=null,voiceActive=false;
+ panel.placeMic=()=>{
+  if(!mic)return;
+  // Keep voice reachable if attachments are unavailable or at capacity.
+  const move=!!draftText().trim()&&!voiceActive&&!add.hidden&&!add.disabled;
+  if(move===(mic.parentNode===sources))return;
+  add.title=move?'Attach or start voice':'Attach';
+  add.setAttribute('aria-label',add.title);
+  sources.setAttribute('aria-label',move?'Attachments and voice':'Choose an attachment source');
+  if(move)sources.append(mic);
+  else{
+   row.insertBefore(mic,row.querySelector('.terminal-send-options'));
+   if(voiceActive)show(false);
+  }
+ };
+ panel.voiceControl=(node,active)=>{
+  mic=node;voiceActive=active;
+  panel.placeMic();
+ };
  panel.refreshAttachmentPicker=()=>{
   const {image,file}=attachmentAccess;
   add.hidden=!image&&!file;
   add.disabled=!available||!previewOK||!!attachmentController||attachments.length>=MAX_ATTACHMENTS;
+  panel.placeMic();
   if(add.hidden||add.disabled){sources.hidden=true;add.setAttribute('aria-expanded','false');}
   choices.photo.label.hidden=!image;choices.photo.input.accept=imageTypes.join(',');
   if(file)choices.file.input.removeAttribute('accept');
@@ -2995,18 +3121,20 @@ function readerInputBar(){
   const error=inputErrorNote();field.setAttribute('aria-describedby','terminal-input-error');
   panel.refreshInput=()=>{
    const value=inputText();count.textContent=new TextEncoder().encode(value).length+' / 4096 bytes';count.hidden=!value;
-   review.disabled=!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;refreshReference();layoutInputBar(panel);
-   panel.refreshPrimary();sendOptions?.refresh();
+   review.disabled=!previewOK||!!attachmentController||!inputValid()||!!preview?.approval;refreshReference();
+   panel.refreshPrimary();sendOptions?.refresh();panel.placeMic();layoutInputBar(panel);
   };
   field.onfocus=()=>{composer=true;};field.onblur=()=>{composer=false;};
   field.oninput=()=>{
    if(!['editing','accepted','refused'].includes(phase))return;
    if(['accepted','refused'].includes(phase)){cancelIntent();sendFeedback?.reset();phase='editing';panel.querySelector('.reader-receipt')?.remove();}
    text=field.value;
-   fitInput(field,!!inputObserver);panel.refreshInput();
+   panel.refreshInput();fitInput(field,!!inputObserver);
   };
   field.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&singleLineInput())e.preventDefault();};
-  renderAttachments(panel,true);attachmentPicker(panel,row,available);row.append(field,makeSendOptions(review),stop);panel.append(label,row,count,error);
+  renderAttachments(panel,true);attachmentPicker(panel,row,available);row.append(field);
+  if(tab==='conversation'&&choice)voice?.mount(panel,row);
+  row.append(makeSendOptions(review),stop);panel.append(label,row,count,error);
   panel.refreshPrimary();
  }
  sheet.append(panel);
@@ -3161,7 +3289,7 @@ function startPane(){if(startupReady&&!sheet.open&&!document.hidden&&(enabled||h
 document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseView();else if(paused){paused=false;resumeView();}else if(pane)startPane();else restoreSavedView();});
 window.addEventListener('pagehide',()=>{rememberView();close(true,true);},true);
 window.OrreryMobileTerminal={open,close,dismissLayer,handlesBack:()=>backClosing||sheet.open&&backEntry,current:()=>name,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,refreshAgent:()=>{q('.reader-input-bar')?.refreshPrimary?.();sendOptions?.refresh();},canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
- canLeave:()=>!busy()&&phase!=='unknown'&&!attachmentController};entries();
+ stopVoice:()=>voice?.close(),canLeave:()=>!busy()&&phase!=='unknown'&&!attachmentController};entries();
 const historyChecked=window.OrreryMobileConversation?window.OrreryMobileConversation.enabled():Promise.resolve(false);
 historyChecked.then(value=>{if(value!==true)return;history=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=enabled?'History · Terminal':'History enabled';entries();});
 const terminalChecked=readCapability(new AbortController()).then(value=>{localCapability=value;if(!relayPrefix)capability=value;enabled=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=history?'History · Terminal':'Terminal enabled';entries();}).catch(()=>{});

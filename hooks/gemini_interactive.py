@@ -90,8 +90,22 @@ def history_helper():
     return _home() / "dashboard" / "agy_history.py"
 
 
+def _terminal_state():
+    root = _home()
+    library = root / "bin" / "lib" / "terminal_state.py"
+    return runpy.run_path(str(library if library.is_file() else root / "dashboard" / "terminal_state.py"))
+
+
+if "_load_code" not in globals():
+    def _load_code(path, loader):
+        return loader(path)
+
+
 def _history():
-    path = history_helper()
+    return _load_code(history_helper(), _load_history)
+
+
+def _load_history(path):
     # The optional Reader also runs as a CLI, so its sibling imports resolve
     # relative to dashboard/ when the launcher loads it in-process.
     sys.path.insert(0, str(path.parent))
@@ -920,6 +934,17 @@ def _deliver_first_task(process, pane, identity, task_file, menu_file, receipt, 
     capture_errors = 0
     menu_visible = False
     mail_state = "unseen"
+    quota_limit = _terminal_state()["agy_quota_limit"]
+    next_confirm_capture = 0.0
+
+    def check_quota(capture):
+        if capture.returncode != 0:
+            return
+        quota = quota_limit(capture.stdout)
+        if quota is not None:
+            reset = quota["reset"]
+            detail = f" (resets {reset})" if reset else ""
+            raise ValueError(f"Antigravity CLI quota limit reached{detail}.")
 
     def tmux(*args):
         command = ([sys.executable, str(_home() / "bin/lib/runtime_tmux_consumer.py")]
@@ -935,12 +960,17 @@ def _deliver_first_task(process, pane, identity, task_file, menu_file, receipt, 
         if stage == "confirming":
             if receipt.is_file():
                 return
+            now = time.monotonic()
+            if now >= next_confirm_capture:
+                check_quota(tmux("capture-pane", "-p", "-t", pane))
+                next_confirm_capture = now + 1.0
             time.sleep(0.15)
             continue
         if not same_pane():
             raise ValueError("The Antigravity pane changed before its first task")
         capture = tmux("capture-pane", "-p", "-t", pane)
         capture_errors += int(capture.returncode != 0)
+        check_quota(capture)
         rows = {row.strip() for row in capture.stdout.splitlines()}
         menu_visible = _mcp_menu(rows)
         if stage == "opening" and menu_visible:
@@ -1414,7 +1444,7 @@ def _instance_active():
     install = Path(os.environ.get("AGENTSTACK_HOME") or _home())
     if not os.path.lexists(install / "connections/local.json"):
         return False
-    read_scope = runpy.run_path(str(_home() / "bin/lib/instance_scope.py"))["read_scope"]
+    read_scope = _load_code(str(_home() / "bin/lib/instance_scope.py"), runpy.run_path)["read_scope"]
     return read_scope(install) is not None
 
 
@@ -1700,7 +1730,7 @@ def guard(event, cwd, *, runtime, instance=False, standalone=False, worktree=Tru
         if edit and external:
             folded = Path(str(path).casefold())
             return any(folded.match(pattern) for pattern in (
-                ".agents/hooks.json", ".agents/mcp_config.json", TOOL_REFUSAL_RULE))
+                ".agents/hooks.json", ".agents/mcp_config.json", str(TOOL_REFUSAL_RULE)))
         return False
 
     if post and (name not in WRITE_TOOLS or event.get("error") not in (None, "", False)):

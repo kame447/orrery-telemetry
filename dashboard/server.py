@@ -93,7 +93,7 @@ if __name__ == '__main__':
 try:
     from dashboard import decode_rate
     from dashboard import idle_watch
-    from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, turn_outcome, turn_stalls
+    from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, terminal_state, turn_outcome, turn_stalls
     from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
     from dashboard import context_observation, context_rotation_evidence
@@ -115,6 +115,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import dsh_history
     import hermes_history
     import spawn_failure
+    import terminal_state
     import turn_outcome
     from display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from local_model_makers import LOCAL_MAKER_ASSETS
@@ -1708,6 +1709,12 @@ class _AgentsAnswer:
     """
 
     rotation = None
+    _turn_generations = None
+
+    def _startup_tmux(self):
+        sessions = _cached_display_tmux_state()
+        self._turn_generations = {name: _human_wait_generation(s) for name, s in sessions.items()}
+        return sessions
 
     def __init__(self, history_days: float | None, live_first: bool = False, *, rotation: bool = False) -> None:
         defer = live_first and not GLOBAL_MODE and not FRESH_MODE
@@ -1717,7 +1724,8 @@ class _AgentsAnswer:
                 read_claude=context_observation.claude_context, read_launches=_rotation_launch_revisions,
                 read_panes=_rotation_active_panes, clock=time.time,
             )
-        with _display_observation_scope():
+        reader = self._startup_tmux if defer and _turn_stall_startup is not None else None
+        with _display_observation_scope(tmux_reader=reader):
             self.payload = {"ts": int(time.time()), "history_days": history_days}
             if self.rotation is not None:
                 self.payload.update(
@@ -1853,7 +1861,12 @@ class _TurnStallStartup:
                 source, generation, answer = result
                 with source._lock:
                     if generation == source._generation:
-                        return answer.payload["agents"], grace
+                        rows = answer.payload["agents"]
+                        if answer._turn_generations is not None:
+                            # Add the witness to private copies, never the shared HTTP rows.
+                            rows = [dict(row, _turn_generation=answer._turn_generations.get(row["name"]))
+                                    for row in rows if row.get("act_state") == "stalled"]
+                        return rows, grace
         return None, grace
 
     def _publish(self, reuse, capture):
@@ -3565,13 +3578,16 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
             used = status.get("ctx_used")
             used = used if size is not None and type(used) is int and 0 <= used <= 100 else None
             levels = _live_effort_levels("antigravity", plan.get("model") or status.get("model_id"))
+            choice_generation = runtime.get("_pane_choice_wait_generation")
+            pane_choice = (row.get("running") is True and choice_generation is not None
+                           and choice_generation == _runtime_generation(*_runtime_cache_args(session)))
             return {"cwd": agent_card.absolute_cwd(plan.get("cwd")),
                     "model_id": agent_card.native_model_id(status.get("model_id")) or plan.get("model"),
                     "effort": status.get("effort") or plan.get("effort"),
                     "efforts": levels,
                     "effort_live": bool(levels and row.get("running") is True
                                         and not (FRESH_MODE or GLOBAL_MODE)),
-                    "act_state": status.get("activity"),
+                    "act_state": "ask" if pane_choice else status.get("activity"),
                     "parent_state": "top" if plan.get("standalone") is True else "child",
                     "parent_agent": state.get("parent_agent"),
                     "permission_resume_supported": not reason, "permission_resume_reason": reason,
@@ -4418,7 +4434,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             if (Path(RUNTIME_DIR) / "external-mcp").is_dir():
                 selected = con.execute("SELECT id FROM projects WHERE human_key=?", (project_key,)).fetchone()
                 if selected is not None:
-                    external_instance, external_ids = external_mcp.project_bindings(con, RUNTIME_DIR, selected[0])
+                    external_instance, external_ids = external_mcp.project_bindings(
+                        con, RUNTIME_DIR, selected[0], for_display=True)
             # 既定は過去30日に絞って historical noise を除外（全件出すと deck が
             # 飽和する）。DECK の history セレクタが 7d / 30d / all を選ぶ。
             retired_at = "a.retired_at" if _has_retired_at() else "NULL"
@@ -4499,8 +4516,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 if row["category"] in {"retired", "gone"} and pane_row is None and r["name"] not in codex_apps:
                     history_owners[id(row)] = (r["id"], r["retired_at"])
                 if external:
-                    row.update(external, terminal=False, running=False,
-                               category="retired" if retired else "gone")
+                    external_mcp.apply_display_fields(row, external)
+                    row.update(terminal=False, running=False, category="retired" if retired else "gone")
                 if pane_row is None:
                     rows.append(row)
                 else:
@@ -5886,6 +5903,33 @@ def graph_payload(days: float, show_all: bool) -> dict:
         provenance = _card_codex_provenance(row, session, registration) if program in _CODEX_PROGRAMS else {}
         return _session_context_fields(row, session, registration, provenance)
 
+    pane_states = {}
+    running_programs = defaultdict(set)
+    for node in nodes:
+        name, program = node["name"], node.get("program")
+        session = sessions.get(name)
+        if name not in keep or not session or node.get("node_kind") == external_mcp.NODE_KIND:
+            continue
+        title = (session.get("title") or "").strip()
+        running = session["cmd"] in ("node", "claude") or bool(title and _is_activity_glyph(title[:1]))
+        agent_alive = (True if name in running_bridges
+                       else _agent_process_alive(session.get("pane_pid"), process_tree, program))
+        if agent_alive is not None:
+            running = agent_alive
+        elif program in harness_runtime.HARNESSES:
+            running = False
+        elif program and program.startswith("codex"):
+            running = True
+        pane_states[name, program] = running, agent_alive
+        if running:
+            running_programs[name].add(program)
+
+    # A capture is keyed by session name. If terminal rows disagree about its
+    # provider, keep the original per-row capture options.
+    capture_programs = {name: next(iter(programs)) for name, programs in running_programs.items()
+                        if len(programs) == 1}
+    screens, _ = _display_tmux_observations(sessions, capture_programs, {})
+
     def live(name: str, program: str | None = None) -> dict:
         s = sessions.get(name)
         bridge_running = name in running_bridges
@@ -5900,16 +5944,7 @@ def graph_payload(days: float, show_all: bool) -> dict:
             return {"present": False, "running": False, "attached": False,
                     "live": "", "state": "gone", "sig": 0.0}
         t = (s.get("title") or "").strip()
-        running = s["cmd"] in ("node", "claude") or (
-            bool(t) and _is_activity_glyph(t[:1])
-        )
-        agent_alive = True if bridge_running else _agent_process_alive(s.get("pane_pid"), process_tree, program)
-        if agent_alive is not None:
-            running = agent_alive
-        elif program in harness_runtime.HARNESSES:
-            running = False
-        elif program and program.startswith("codex") and not running:
-            running = True
+        running, agent_alive = pane_states[name, program]
         live_txt = ""
         if t and t not in (s.get("cmd", ""), name) and not t.startswith("/"):
             live_txt = t
@@ -5921,7 +5956,7 @@ def graph_payload(days: float, show_all: bool) -> dict:
         # graph ノードは全て ORRERY Mail 登録済。present だが claude 非稼働
         # = exit 済でセッションだけ残った husk → idle ではなく finished
         # HP(ctx 残量) + 動作状態は running のみ取得
-        rt = _roster_runtime(name, s, program, {}) if running else {}
+        rt = _roster_runtime(name, s, program, screens) if running else {}
         provider = agent_card.HARNESS_KIND.get(program)
         phase = rt.get("_reader_compaction")
         context = (
@@ -5951,7 +5986,7 @@ def graph_payload(days: float, show_all: bool) -> dict:
     annots = _annotations()       # {agent: {role, group, task?}}（mtime キャッシュ）
     substitutions = _name_substitutions()  # {registered: requested}
     fn = [
-        {**{k: v for k, v in n.items() if k != "_mail_agent_id"},
+        {**{k: v for k, v in n.items() if k not in {"_mail_agent_id", "_external_mcp_display_provider"}},
          "rel": _rel(n["last_active"], mx) if n["last_active"] else "—",
          "deliv": len(didx.get(n["name"], [])),
          "annot": annots.get(n["name"]),
@@ -5968,8 +6003,11 @@ def graph_payload(days: float, show_all: bool) -> dict:
          # 窓: 稼働中のセッションを優先し、モデル文字列で補完
          "ctx_window": (lv.get("ctx_window") if n.get("program") in harness_runtime.HARNESSES
                         else lv.get("ctx_window") or _ctx_window(n.get("model"))),
-         **_agent_model_fields(lv.get("pane_model"), n.get("model"), n.get("program"),
-                               registered_display=_display_gpt_model(n.get("model")) or n.get("model"))}
+         **(model_fields := _agent_model_fields(lv.get("pane_model"), n.get("model"), n.get("program"),
+                                                registered_display=_display_gpt_model(n.get("model")) or n.get("model"))),
+         **({"provider": "openai" if n.get("_external_mcp_display_provider") == "openai" else ""}
+            if n.get("node_kind") == external_mcp.NODE_KIND and
+            (model_fields["provider"] == "openai" or n.get("_external_mcp_display_provider") == "openai") else {})}
         for n in nodes
         if n["name"] in keep
     ]
@@ -7648,7 +7686,7 @@ def _child_sandbox_mode() -> str:
 def _codex_child_launch_flags(extra_dirs: list[str] | None = None, *,
                               standalone: bool = False, child: bool = True,
                               cwd: str | None = None) -> str:
-    """Sandbox / approval / network / --add-dir flags for a product-launched Codex.
+    """Sandbox, approval, network and writable roots for Codex resume.
 
     Parented starts use the common child sandbox setting and the configured child
     approval policy. Other starts retain the standalone sandbox behavior."""
@@ -7671,8 +7709,12 @@ def _codex_child_launch_flags(extra_dirs: list[str] | None = None, *,
     parts.append("-c check_for_update_on_startup=false")
     if network not in ("0", "off", "false", "no"):
         parts.append("-c sandbox_workspace_write.network_access=true")
-    parts += [f"--add-dir {shlex.quote(d)}"
-              for d in _codex_child_add_dirs(extra_dirs, cwd=cwd)]
+    # Codex 0.179 rejects --add-dir alongside an explicit sandbox on resume.
+    # Pass the roots as one TOML array scoped to this invocation (#1209).
+    roots = _codex_child_add_dirs(extra_dirs, cwd=cwd)
+    if roots:
+        setting = "sandbox_workspace_write.writable_roots=" + json.dumps(roots, ensure_ascii=False)
+        parts.append(f"-c {shlex.quote(setting)}")
     return " ".join(parts)
 
 
@@ -8887,10 +8929,25 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
             **({'warning': launched['warning']} if launched.get('warning') else {})}
 
 
-@functools.lru_cache(maxsize=4)
-def _gemini_interactive_module(path):
+def _load_gemini_interactive(path):
     return _runtime_runpy.run_path(path, init_globals={
+        "_load_code": _gemini_code,
         "child_resume": _child_resume_module(), "child_tools": _child_tools_module()})
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_gemini_code(path, version, loader):
+    return loader(path)
+
+
+def _gemini_code(path, loader):
+    # Share only code across roster rows. Re-read scope and workspace data on every check.
+    version = file_version(path, follow_symlinks=True)
+    return loader(path) if version is None else _cached_gemini_code(path, version, loader)
+
+
+def _gemini_interactive_module(path):
+    return _gemini_code(path, _load_gemini_interactive)
 
 
 def _gemini_resume_material(session, *, live=None, allow_cached_screen=False, read_saved_sid=None):
@@ -11263,6 +11320,8 @@ _AGY_WORK = re.compile(
 # During a turn with pending artifacts agy shows this row under the spinner.
 _AGY_TIP = re.compile(r"└ Tip: \S.*")
 _CLAUDE_WARNING_START = re.compile(r"( {2,})⚠️?[ \t]+(\S.*)")
+_CLAUDE_CHILD_TASK = re.compile(
+    r"  ◯ \S.* (?:\d+h )?(?:\d+m )?\d+s(?: · [↑↓] [\d.,]+[kKmM]? tokens)?")
 _CLAUDE_WRAPPED_PROGRESS = re.compile(
     r"\((?:running [^()·]{1,80} · )?(?:(\d+)h )?(?:(\d+)m )?(\d+)s"
     r"(?: · (?:[↑↓] [\d.,]+[kKmM]? tokens|thinking|thought for \d+s))*\)")
@@ -11475,7 +11534,7 @@ def _provider_capacity_now(name: str, session: dict) -> bool:
     if not captured:
         return False
     generation, at, evidence = captured
-    if generation != _runtime_generation(session.get("created"), session.get("session_id")):
+    if generation != _runtime_generation(*_runtime_cache_args(session)):
         return False
     if time.monotonic() - at > 30:
         return False
@@ -11547,7 +11606,7 @@ def _provider_stall_samples(human_samples=None):
                             else _resume_registration(name, {program}))
             if not registration:
                 continue
-            args = (name, session.get("created"), session.get("session_id"))
+            args = (name, *_runtime_cache_args(session))
             if program in harness_runtime.HARNESSES:
                 _native_context_runtime(*args, program)
             else:
@@ -11555,7 +11614,7 @@ def _provider_stall_samples(human_samples=None):
             with _rt_lock:
                 captured = _provider_captures.get(name)
                 observed = _human_wait_captures.get(name)
-            generation = _runtime_generation(session.get("created"), session.get("session_id"))
+            generation = _runtime_generation(*_runtime_cache_args(session))
             owner = dict(name=name, agent_id=registration["agent_id"],
                          project_key=registration["project_key"], parent=parent)
             if native == "codex" and captured and captured[0] == generation:
@@ -11664,8 +11723,9 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
         return []
     roster_rows = rows
     if roster_rows is None:
-        # Keep the second observation fresh without changing pane capture policy.
-        with _display_observation_scope(tmux_reader=_stalled_turn_tmux_state):
+        # Keep the same two reads, and retain the exact inventory used by the roster.
+        roster_sessions = _stalled_turn_tmux_state()
+        with _display_observation_scope(tmux_reader=lambda: roster_sessions):
             roster_rows = build_agents(defer_history=True)
     samples = []
     for row in roster_rows:
@@ -11674,7 +11734,14 @@ def _stalled_turn_samples(rows=None) -> list[dict]:
         name, session = row.get("name"), sessions.get(row.get("name"))
         if not _valid(name) or not session:
             continue
-        if rows is not None and row.get("created") != session.get("created"):
+        if rows is None:
+            # A name and creation second can survive a tmux server replacement.
+            current = roster_sessions.get(name)
+            if not current or _human_wait_generation(current) != _human_wait_generation(session):
+                continue
+        elif row.get("created") != session.get("created"):
+            continue
+        elif "_turn_generation" in row and row["_turn_generation"] != _human_wait_generation(session):
             continue
         program = row.get("program") or ""
         registration = _resume_registration(name, {program} if program else None)
@@ -12208,6 +12275,20 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             r"(?:\s+\(shift\+tab to cycle\))?(?:\s+·\s+.*)?\s*",
             line) is not None
 
+    # A task picker is part of the Claude footer only if it fills the
+    # remainder of the pane. A later reply must invalidate the old control.
+    for idx in range(len(lines) - 1, max(-1, len(lines) - 17), -1):
+        if (idx in fenced_rows or not lines[idx].rstrip().endswith(" · ↓ to manage")
+                or not mode_footer(lines[idx])):
+            continue
+        picker = [row.rstrip() for row in lines[idx + 1:] if row.strip()]
+        task = (r"  [◯●⏺○] +\S+ +\S.*? +\d+[hms](?: \d+[ms]){0,2}"
+                r" · [↓↑] [\d.,]+[kKmM]? tokens?")
+        if (len(picker) >= 2 and picker[0] == "  ⏺ main"
+                and all(re.fullmatch(task, row) for row in picker[1:])):
+            lines = lines[:idx + 1]
+        break
+
     def interrupt_control(line):
         # A narrow mode footer clips the hint ("esc to int…"). Only a whole
         # segment of a recognized mode footer is read, so prose mentioning the
@@ -12223,6 +12304,19 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
 
     def clipped_status(line):
         return _CLIPPED_CTX_STATUS_RE.search(line) is not None
+
+    def without_claude_task_list(rows):
+        # Only a complete list at the end of the pane belongs to the mode
+        # footer. Later output must still invalidate an old interrupt hint.
+        main = next((i for i, row in enumerate(rows) if row.rstrip() == "  ⏺ main"), None)
+        if main is None:
+            return rows
+        footer = next((row.rstrip() for row in reversed(rows[:main]) if row.strip()), "")
+        tasks = [row.rstrip() for row in rows[main + 1:] if row.strip()]
+        if (mode_footer(footer) and footer.endswith(" · ↓ to manage")
+                and tasks and all(_CLAUDE_CHILD_TASK.fullmatch(row) for row in tasks)):
+            return rows[:main]
+        return rows
 
     def status_boundary(value):
         return (_activity_boundary(value) or value.startswith(("●", "•"))
@@ -12302,7 +12396,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
 
     composer = None
     verified_codex = None
-    codex_interrupt_footer = False
+    codex_interrupt_footer = claude_interrupt_footer = False
     codex_warning_suffix = claude_warning_suffix = False
     for index in range(len(lines) - 1, max(-1, len(lines) - CODEX_PROMPT_ROWS - 1), -1):
         # Draft lines are indented, even when they quote a terminal prompt.
@@ -12341,9 +12435,13 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
         if (not is_codex and index > 0 and index - 1 not in fenced_rows
                 and rule(lines[index - 1]) and suffix and rule(suffix[0])):
             warning = claude_warnings(index + 2)
+            suffix = without_claude_task_list(suffix)
         if all(i in warning or chrome(row) for i, row in enumerate(suffix, index + 1)):
             composer = index
             claude_warning_suffix = bool(warning)
+            if not is_codex:
+                footer = next((row.strip() for row in reversed(suffix) if row.strip()), "")
+                claude_interrupt_footer = mode_footer(footer) and interrupt_control(footer)
             break
     extended_codex_footer = verified_codex is not None and verified_codex.extended
     codex_composer = (composer is not None and lines[composer].startswith(("›", "»"))
@@ -12514,7 +12612,16 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             # Codex uses the same timed interrupt UI for MCP initialization.
             # It may append the exact background-terminal summary after the
             # hint; nothing else may follow it.
-            if width == 1 and codex_glyph:
+            if codex_glyph and (width == 1 or queue_removed):
+                if queue_removed:
+                    # Match the entire wrapped status exposed by an admitted queue,
+                    # not an exact-looking prefix followed by old output.
+                    wrapped_detail = (1 < width == len(block) - 1
+                                      and len(current) - 1 not in fenced_rows
+                                      and block[-1].rstrip().startswith("  └ "))
+                    if width != len(block) and not wrapped_detail:
+                        continue
+                    candidate = " ".join(row.strip() for row in label)
                 if timed_codex_work(candidate):
                     return "work", candidate
                 if codex_composer and (
@@ -12522,18 +12629,18 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
                     or _codex_truncated_work(candidate) is not None
                 ):
                     return "work", candidate
+                if queue_removed:
+                    continue
             if width > 1 and len(label[0].strip()) == 1:
                 candidate = label[0].strip() + " " + " ".join(row.strip() for row in label[1:])
             match = _WORK_CODEX_RE.match(candidate) or _WORK_CLAUDE_TASK_RE.match(candidate)
             if match and "\n" not in candidate[match.end():].rstrip():
                 return "work", "\n".join(label)
     if composer is not None:
-        if lines[composer].startswith("❯"):
-            footer = next((row.strip() for row in reversed(lines[composer + 1:]) if row.strip()), "")
-            # Claude can keep the current turn's interrupt control visible
-            # between spinner renders. Check it after the spinner for timing.
-            if mode_footer(footer) and interrupt_control(footer):
-                return "work", ""
+        # Between spinner renders the interrupt control is the only evidence.
+        # Prefer the main spinner above for timing, never a child task's clock.
+        if claude_interrupt_footer:
+            return "work", ""
         return "wait", ""
 
     return current_modal_activity(current) or unknown, ""
@@ -12601,12 +12708,17 @@ def _runtime_generation(created: int | None, session_id: str | None) -> str:
     return f"{int(created or 0)}:{session_id or ''}"
 
 
+def _runtime_cache_args(session: dict) -> tuple[int | None, str | None]:
+    """Scope cached screens to the active pane without changing persisted monitor IDs."""
+    sid, pid = session.get("session_id"), session.get("server_pid")
+    pane = session.get("pane_pid") or 0
+    return session.get("created"), f"{pid}/{sid}/{pane}" if pid and sid else sid
+
+
 def _prune_runtime_cache(sessions: dict[str, dict]) -> None:
     """終了または同名で再作成された tmux session の runtime を破棄する。"""
     generations = {
-        name: _runtime_generation(
-            record.get("created"), record.get("session_id")
-        )
+        name: _runtime_generation(*_runtime_cache_args(record))
         for name, record in sessions.items()
     }
     with _rt_lock:
@@ -12635,18 +12747,29 @@ def _runtime_capture_suffix(program):
 
 
 def _roster_tmux_observations(sessions, classifications):
-    captures, variables = {}, {}
+    running_programs, parent_variables = {}, {}
+    for name, (program, _, running, _) in classifications.items():
+        if running:
+            running_programs[name] = program
+        if agent_card.HARNESS_KIND.get(program) and agent_card.parent_name(sessions[name].get("parent_agent"), name):
+            parent_variables[name] = ("PARENT_AGENT",)
+    return _display_tmux_observations(sessions, running_programs, parent_variables)
+
+
+def _display_tmux_observations(sessions, running_programs, parent_variables):
+    def observable(name):
+        session = sessions[name]
+        return _valid(name) and session.get("server_pid") and session.get("pane_pid")
+
+    variables = {name: keys for name, keys in parent_variables.items() if observable(name)}
+    captures = {}
     now = time.monotonic()
     with _rt_lock:
-        for name, (program, _, running, _) in classifications.items():
+        for name, program in running_programs.items():
+            if not observable(name):
+                continue
             session = sessions[name]
-            if not _valid(name) or not (session.get("server_pid") and session.get("pane_pid")):
-                continue
-            if agent_card.HARNESS_KIND.get(program) and agent_card.parent_name(session.get("parent_agent"), name):
-                variables[name] = ("PARENT_AGENT",)
-            if not running:
-                continue
-            generation = _runtime_generation(session.get("created"), session.get("session_id"))
+            generation = _runtime_generation(*_runtime_cache_args(session))
             cache = _rt_cache
             if program in harness_runtime.HARNESSES:
                 cache, generation = _NATIVE_CONTEXT_CACHE, (program, generation)
@@ -12665,7 +12788,7 @@ def _roster_tmux_observations(sessions, classifications):
 
 
 def _roster_runtime(name, session, program, screens):
-    args = (name, session.get("created"), session.get("session_id"))
+    args = (name, *_runtime_cache_args(session))
     captured = {"screen": screens[name]} if name in screens else {}
     if program in harness_runtime.HARNESSES:
         return _native_context_runtime(*args, program, **captured)
@@ -12673,10 +12796,15 @@ def _roster_runtime(name, session, program, screens):
     # Mail and the roster share a pane capture. Keep the cached activity
     # program-independent and apply only this harness's choice on read.
     native = human_wait.PROGRAMS.get(program)
+    generation = _runtime_generation(*args[1:])
     with _rt_lock:
         observed = _human_wait_captures.get(name)
-        if (observed and observed[0] == _runtime_generation(*args[1:])
+        if (observed and observed[0] == generation
                 and human_wait.choice_wait(observed[2].get(native))):
+            # A managed Antigravity sidecar must not override a verified choice
+            # on this pane. The fallback generation can still display ask here.
+            if native == "agy" and re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*/\$[0-9]+/[1-9][0-9]*", generation):
+                return {**runtime, "act_state": "ask", "_pane_choice_wait_generation": generation}
             return {**runtime, "act_state": "ask"}
     return runtime
 
@@ -14955,7 +15083,8 @@ def spawn_names_payload(*, models_only=False) -> dict:
              "model_effort_defaults": {m: claude_models_mod.effort_policy(m)[1] for m in claude_models},
              "model_source": claude_catalog.source, "model_error": claude_catalog.error,
              "overflow_models": [m for m in claude_catalog.overflow if m != claude_default]},
-            codex_models.provider_catalog(),
+            # Fresh launches do not accept service_tier, so do not offer one.
+            {**codex_models.provider_catalog(), **({"model_service_tiers": {}} if FRESH_MODE else {})},
         ] + local_catalog,
     }
 
@@ -15689,11 +15818,12 @@ def _spawn_fields(payload: dict) -> set[str]:
         "worktree_base", "name", "dir", "provider", "model", "effort",
         "claude_chrome", "claude_chrome_device", "async", "dry_run", "headless", "emoji",
         "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
-        "require_spawn_root", "dsh_approval_mode", "hermes_permission",
+        "require_spawn_root", "dsh_approval_mode", "hermes_permission", "service_tier",
     }
     provider = str(payload.get("provider") or "").strip().lower()
     if provider == "gemini":
         allowed.add("resources")
+        allowed.remove("service_tier")  # Codex only
     # Refuse an account choice other providers would silently ignore.
     if provider == "codex":
         allowed.add("codex_account")
@@ -15974,7 +16104,7 @@ def do_spawn(payload: dict) -> dict:
 
     payload: {parent?, standalone?, name?, dir?, role?, group?, task,
               provider?, model?, effort?, claude_chrome?, claude_chrome_device?,
-              base?, tools?, dsh_approval_mode?}.
+              base?, tools?, dsh_approval_mode?, service_tier? (Codex only)}.
     """
     if not isinstance(payload, dict):
         return {"ok": False, "error": "spawn payload must be an object"}
@@ -16078,7 +16208,7 @@ def do_spawn(payload: dict) -> dict:
         return {'ok': False, 'error': 'url_index requires a dynamic Local connection'}
     if not is_native and helper_model not in (None, "same"):
         return {"ok": False, "error": "unsupported helper model"}
-    for field in ("model", "effort"):
+    for field in ("model", "effort", "service_tier"):
         if payload.get(field) is not None and not isinstance(payload[field], str):
             return {"ok": False, "error": f"{field} must be a string"}
     # Metadata is resolved here; launcher arguments only come from our spec.
@@ -16126,6 +16256,9 @@ def do_spawn(payload: dict) -> dict:
     # Codex resolves its default from the current local catalog.
     model = (payload.get("model") or default_model).strip()
     effort = (payload.get("effort") or "").strip().lower()
+    service_tier = payload.get("service_tier") or ""
+    if service_tier and provider != "codex":
+        return {"ok": False, "error": f"service_tier not supported for provider: {provider}"}
     # Claude in Chrome. The request is authoritative: omitted / false means
     # inherit (no flag; the user's Claude settings decide), true adds --chrome,
     # and a deviceId implies true. The launcher's env defaults are stripped in
@@ -16186,12 +16319,14 @@ def do_spawn(payload: dict) -> dict:
             model_note = catalog.note if not model else ""
             model = codex_models.normalize_model(model, catalog=catalog)
             effort = codex_models.resolve_effort(model, effort, catalog)
+            service_tier = codex_models.resolve_service_tier(model, service_tier, catalog)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         spec = SpawnLaunchSpec(
             provider="codex", program="codex-cli", model=model,
             script=SPAWN_SCRIPT, effort=effort, model_note=model_note,
-            provider_args=("--codex",) + tools_args,
+            provider_args=("--codex",)
+            + (("--service-tier", service_tier) if service_tier else ()) + tools_args,
             launcher_env=((("AGENTSTACK_CODEX_BIN", launcher.binary),) if launcher.binary else ())
                 + ((("CODEX_HOME", str(named_account.codex_home)),
                     ("AGENTSTACK_NAMED_CODEX_HOME", str(named_account.codex_home)),
@@ -17425,13 +17560,44 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
     interrupt_key = None
     if verified_program in harness_runtime.HARNESSES:
         interrupt_key = "C-c" if program == "hermes" else "Escape"
-    error, interrupted = _MODE_API['runtime_tmux_api']()['submit_terminal_exit'](
+    tmux_api = _MODE_API['runtime_tmux_api']()
+    error, interrupted = tmux_api['submit_terminal_exit'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
         lambda: observed_target() == observed and same_launch(), pane, interrupt_key=interrupt_key,
-        activity=lambda screen: harness_activity.parse_activity(screen, program),
+        # harness_activity reads only dsh and Hermes. For the others, take only "working"
+        # from the roster's reader; dialogs keep their own refusals.
+        activity=lambda screen: (harness_activity.parse_activity(screen, program)
+                                 if program in ("dsh", "hermes")
+                                 # Blank rows below a short conversation hide the status.
+                                 else "work" if _runtime_activity(screen.rstrip())[0] == "work" else None),
         on_refusal=lambda reason, frame: _write_exit_refusal_frame(
             session, reason, frame, harness=program))
     if error:
+        if (program.startswith("antigravity")
+                and error in (tmux_api['EXIT_INPUT_UNCONFIRMED'], tmux_api['EXIT_INPUT_NOT_FOUND'])):
+            quota_capture = _tmux_run(
+                ['capture-pane', '-p', '-t', pane],
+                timeout=3, capture_output=True, text=True,
+            )
+            if (quota_capture.returncode == 0
+                    and terminal_state.agy_quota_limit(quota_capture.stdout or "") is not None):
+                provider_pid = _fresh_agent_process_pid(session, program)
+                if provider_pid is None or observed_target() != observed or not same_launch():
+                    return {
+                        "ok": False,
+                        "error": "Antigravity process could not be revalidated; refusing to signal",
+                    }
+                try:
+                    os.kill(provider_pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    return {
+                        "ok": False,
+                        "error": "Antigravity process exited before the terminate signal could be sent",
+                    }
+                except OSError as exc:
+                    return {"ok": False, "error": f"Antigravity terminate failed: {exc}"}
+                actions.extend(["quota-limit", "terminate-sent"])
+                return {"ok": True, "session": session, "actions": actions}
         return {"ok": False, "error": error}
     if interrupted:
         actions.append("interrupted")
@@ -18075,13 +18241,33 @@ def _pem_sha256_stdlib(cert_path: Path) -> str:
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
 
 
+def _default_peer_snapshot_config_path() -> Path | None:
+    db_path = DB_PATH or _resolve_mail_db()
+    return (Path(db_path).parent / "peer-mail.json") if db_path else None
+
+
+def _peer_snapshot_config_absent() -> bool:
+    """True only when the default config is confirmed not to exist."""
+    if (os.environ.get("AGENTSTACK_MAIL_PEER_CONFIG") or "").strip():
+        return False
+    path = _default_peer_snapshot_config_path()
+    if path is None:
+        return False
+    try:
+        path.lstat()  # A dangling symlink is still an existing configuration entry.
+    except FileNotFoundError:
+        try:
+            return path.parent.is_dir()
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return False
+
+
 def _load_peer_snapshot_config() -> dict | None:
     env_cfg = (os.environ.get("AGENTSTACK_MAIL_PEER_CONFIG") or "").strip()
-    if env_cfg:
-        cfg_path: Path | None = Path(env_cfg).expanduser()
-    else:
-        db_path = DB_PATH or _resolve_mail_db()
-        cfg_path = (Path(db_path).parent / "peer-mail.json") if db_path else None
+    cfg_path = Path(env_cfg).expanduser() if env_cfg else _default_peer_snapshot_config_path()
     if cfg_path is None or not cfg_path.is_file():
         return None
     try:
@@ -18390,6 +18576,23 @@ def _with_peer_relay_deadline(timeout, request):
         raise
 
 
+def _connect_relay(cfg, peer, timeout):
+    parsed = urlparse(peer["base_url"])
+    ctx = ssl.create_default_context(cafile=peer["ca_cert_path"])
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cfg["tls_cert_path"], keyfile=cfg["tls_key_path"])
+    conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, context=ctx, timeout=timeout)
+    try:
+        conn.connect()
+        peer_der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
+        if not peer_der or not hmac.compare_digest(hashlib.sha256(peer_der).hexdigest(), peer["cert_sha256"]):
+            raise _PeerSnapshotError(403, "certificate fingerprint mismatch")
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
 def _mtls_peer_relay(
     cfg: dict,
     peer: dict,
@@ -18402,16 +18605,8 @@ def _mtls_peer_relay(
     *,
     connected=None,
 ) -> tuple[int, str, bytes, list[tuple[str, str]], str | None]:
-    parsed = urlparse(peer["base_url"])
-    ctx = ssl.create_default_context(cafile=peer["ca_cert_path"])
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(certfile=cfg["tls_cert_path"], keyfile=cfg["tls_key_path"])
-    conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, context=ctx, timeout=timeout)
+    conn = _connect_relay(cfg, peer, timeout)
     try:
-        conn.connect()
-        peer_der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
-        if not peer_der or not hmac.compare_digest(hashlib.sha256(peer_der).hexdigest(), peer["cert_sha256"]):
-            raise _PeerSnapshotError(403, "certificate fingerprint mismatch")
         if connected is not None:
             connected(conn.sock)
         headers: dict[str, str] = {"Connection": "close"}
@@ -19265,7 +19460,10 @@ def _resolve_local_peer_style_state(cfg: dict) -> tuple[dict, dict]:
 def _peer_snapshot_payload() -> dict:
     cfg = _load_peer_snapshot_config()
     if cfg is None:
-        return {"configured": False, "version": 1, "synthetic": False, "machines": [], "agents": [], "messages": []}
+        payload = {"configured": False, "version": 1, "synthetic": False, "machines": [], "agents": [], "messages": []}
+        if _peer_snapshot_config_absent():
+            payload["poll_after_ms"] = 60000
+        return payload
 
     now = int(time.time())
     overall_deadline = time.monotonic() + _PEER_SNAPSHOT_OVERALL_TIMEOUT
@@ -19723,7 +19921,36 @@ class Handler(BaseHTTPRequestHandler):
             "application/json; charset=utf-8",
         )
 
+    def _voice_upgrade(self):
+        self.close_connection = True
+        rest = self.path[len(_PEER_RELAY_PREFIX):]
+        label, _, tail = rest.partition("/")
+        if (self.command != "GET" or not _PEER_LABEL_RE.fullmatch(label) or ".." in label
+                or tail not in ("voice/ws", "voice/status")):
+            return 404
+        if (not _is_loopback_client(self.client_address[0]) or "Origin" in self.headers
+                or self.headers.get("X-Orrery-Voice") != "1"):
+            return 403
+        cfg = _load_peer_snapshot_config()
+        peer = cfg and cfg["peers"].get(label)
+        if not peer:
+            return 403
+        try:
+            # The installer copies the Mail package's stdlib module next to server.py.
+            try:
+                import voice_relay
+            except ModuleNotFoundError:
+                from agentstack_mail import voice_relay
+            return voice_relay.forward(self, "/" + tail, lambda: _connect_relay(cfg, peer, 6))
+        except (OSError, ValueError, _PeerSnapshotError, ImportError):
+            return 503
+
     def _handle_peer_relay(self, method: str):
+        if self.headers.get("Upgrade"):
+            status = self._voice_upgrade()
+            if status:
+                self._send(status, b'{"error":"voice_unavailable"}', "application/json")
+            return
         parsed = _parse_peer_relay_request(method, self.path)
         if parsed is None:
             self._send(404, b'{"ok":false,"error":"not_found"}', "application/json; charset=utf-8")
