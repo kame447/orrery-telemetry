@@ -2107,7 +2107,7 @@ def test_dashboard_queries_exclude_peer_mail_shadow_agents(
     monkeypatch.setattr(dash_server, "tmux_state", lambda: {})
     monkeypatch.setattr(dash_server, "_codex_app_runtimes", lambda: {})
     monkeypatch.setattr(dash_server, "_INSTANCE_SCOPE", None)
-    dash_server._HIST_CACHE.clear()
+    dash_server.mail_history._HIST_CACHE.clear()
 
     with sqlite3.connect(str(node_b.db_path)) as con:
         con.row_factory = sqlite3.Row

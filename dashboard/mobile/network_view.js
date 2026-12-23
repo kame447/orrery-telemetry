@@ -269,8 +269,9 @@ class NetworkView{
  updateNode(name,g,prev){
   const entry=this.elements.node.get(name);if(!entry)return;
   const old=entry.grp,fresh=this.renderNode(name,g);
-  const portraitSelector='.dot,.pimg,.portrait-shade,.prole';
-  const keepPortrait=(prev.displayName||'')===(g.displayName||'')&&
+  const portraitSelector='.dot,.pimg,.portrait-shade,.prole,.chatgpt-mcp-seat';
+  const keepPortrait=old.classList.contains('is-chatgpt-mcp')===fresh.classList.contains('is-chatgpt-mcp')&&
+   (prev.displayName||'')===(g.displayName||'')&&
    (prev.isRemote===true)===(g.isRemote===true)&&
    (prev.machineSlug||'')===(g.machineSlug||'');
   const portraits=keepPortrait?Array.from(old.children).filter(el=>el.matches?.(portraitSelector)):[];

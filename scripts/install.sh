@@ -2884,7 +2884,30 @@ PYNODE
   done
 }
 
+# HEAD of this checkout, or nothing when it cannot name what would be copied.
+# Untracked files count whatever the user's Git settings hide; ignored ones not.
+clean_checkout_revision() {
+  local head changes
+  head="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null)" &&
+    changes="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all 2>/dev/null)" &&
+    [[ -z "$changes" ]] && printf '%s' "$head"
+  return 0
+}
+
+# /api/version reports this. Call it after every copy succeeded and before the
+# dashboard starts (it reads the file once). $1 is the revision before copying.
+record_installed_revision() {
+  plan "record the installed commit -> $INSTALL_DIR/REVISION"
+  [[ "$DRY_RUN" != true && -n "$1" && "$(clean_checkout_revision)" == "$1" ]] || return 0
+  printf '%s\n' "$1" > "$INSTALL_DIR/REVISION.tmp"
+  mv -f "$INSTALL_DIR/REVISION.tmp" "$INSTALL_DIR/REVISION"
+}
+
 install_payload() {
+  # A half-copied payload must not keep claiming the earlier revision.
+  if [[ "$DRY_RUN" != true ]]; then
+    rm -f "$INSTALL_DIR/REVISION"
+  fi
   if [[ "$TIER" != "tier0" ]]; then
     copy_core_tree "$REPO_ROOT/hooks" "$HOOKS_DIR" "hooks"
     copy_tree "$REPO_ROOT/skills" "$SKILLS_DIR"
@@ -3037,6 +3060,7 @@ PY
     cp "$REPO_ROOT/bin/agentstack-await-reply" "$BIN_DIR/agentstack-await-reply"
     # Stickers for raw/direct agents, which may not read their own token file.
     cp "$REPO_ROOT/bin/agentstack-sticker" "$BIN_DIR/agentstack-sticker"
+    cp "$REPO_ROOT/bin/agentstack-idle-wait" "$BIN_DIR/agentstack-idle-wait"
     # Phone access helper; it creates no launchd job until the person turns
     # Phone access on (in Settings or with `agentstack-mobile apply`).
     cp "$REPO_ROOT/bin/agentstack-mobile" "$BIN_DIR/agentstack-mobile"
@@ -3054,7 +3078,7 @@ PY
       "$BIN_DIR/agentstack-merge-claude-mcp" \
       "$BIN_DIR/agent-start" "$BIN_DIR/agent-start-codex" "$BIN_DIR/agentstack-reregister" "$BIN_DIR/agentstack-enroll" \
       "$BIN_DIR/agentstack-persistent" "$BIN_DIR/agentstack-persistent-deliver" \
-      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-sticker" "$BIN_DIR/agentstack-mobile" \
+      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-sticker" "$BIN_DIR/agentstack-mobile" "$BIN_DIR/agentstack-idle-wait" \
       "$BIN_DIR/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-resume" "$BIN_DIR/agentstack-purge-child-resume" "$BIN_DIR/agentstack-codex-setup" "$BIN_DIR/agentstack-claude-setup" \
       "$BIN_DIR/agentstack-mailctl" "$BIN_DIR/agentstack-peer-mail" "$BIN_DIR/agentstack-protected-roots"
   fi
@@ -6189,9 +6213,10 @@ for rel in ("scripts/codex_plugin_trust.py", "scripts/build-codex-app-marketplac
     path = install_dir / rel
     if path.is_file() or path.is_symlink():
         owned_files.append(str(path))
-version_path = install_dir / "VERSION"
-if version_path.is_file() or version_path.is_symlink():
-    owned_files.append(str(version_path))
+for name in ("VERSION", "REVISION"):
+    version_path = install_dir / name
+    if version_path.is_file() or version_path.is_symlink():
+        owned_files.append(str(version_path))
 owned_files.extend([str(pathlib.Path("$ENV_FILE")), str(pathlib.Path("$MANIFEST"))])
 if service_path:
     owned_files.append(service_path)
@@ -6703,6 +6728,8 @@ PY
   create_layout
   migrate_legacy_annotations
   migrate_legacy_dashboard_log
+  local source_revision
+  source_revision="$(clean_checkout_revision)"
   install_payload
   prepare_operator_capability
   if [[ "$WITH_MOBILE_PUSH" == true ]]; then
@@ -6737,6 +6764,7 @@ PY
   safe_managed_doc_setups
   install_codex_cli_history
   install_gemini_provider
+  record_installed_revision "$source_revision"
   start_service "$service_kind"
   write_manifest "${ACTIVE_SERVICE_KIND:-manual}" "${SERVICE_PATH:-}" \
     "${AGENT_MAIL_SERVICE_KIND:-}" "${AGENT_MAIL_SERVICE_PATH:-}"

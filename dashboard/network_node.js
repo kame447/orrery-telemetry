@@ -145,7 +145,8 @@ function providerKeyFor(g){
      (raw!=='deepseek'||window.AGENTSTACK_DSH_ENABLED===true))return raw;
   const model=String((g&&(g.model||g.model_raw))||'').toLowerCase();
   if(/claude|opus|sonnet|haiku|fable|mythos/.test(model)||prog==='claude-code')return 'anthropic';
-  if(/codex|gpt/.test(model)||prog==='codex-cli')return 'openai';
+  if(/codex|gpt/.test(model)||prog==='codex-cli')
+    return g?.node_kind==='external_mcp'||g?.nodeKind==='external_mcp'?'':'openai';
   if(/gemini/.test(model)||prog==='antigravity')return 'google';
   if((/deepseek/.test(model)||prog==='deepseek')&&window.AGENTSTACK_DSH_ENABLED===true)return 'deepseek';
   return '';
@@ -305,10 +306,12 @@ function render(name,g,{selected=false,avatar=scientistOf,peerPortraitPrefix='/a
     grp.appendChild(svgEl('circle',motionAttrs));
     const labelName=(g&&g.displayName)||name;
     const baseName=baseNameFor(name,g);
-    const pkey=avatar(labelName);
-    if(pkey){
-      const slug=peerSlugFor(name,g);
-      const localUrl=localPortraitURL(isRemote?baseName:pkey,true);
+    const centerLogo=(g.node_kind??g.nodeKind)==='external_mcp'&&g.provider==='openai';
+    if(centerLogo)grp.classList.add('is-chatgpt-mcp');
+    const pkey=centerLogo?null:avatar(labelName);
+    if(centerLogo||pkey){
+      const slug=centerLogo?'':peerSlugFor(name,g);
+      const localUrl=centerLogo?assetURL('openai'):localPortraitURL(isRemote?baseName:pkey,true);
       const primaryUrl=slug?peerPortraitURL(slug,baseName,peerPortraitPrefix):localUrl;
       const rad=g.running?8:g.deg>3?7:6;
       // The dot is the fallback. An <image> with a broken href paints for the
@@ -316,10 +319,12 @@ function render(name,g,{selected=false,avatar=scientistOf,peerPortraitPrefix='/a
       // flash on every redraw. Keep the image invisible and reveal it only
       // after it loads; the existing error path restores the dot/initials.
       const dot=svgEl('circle',{class:'dot',r:rad,style:'display:none'});
+      const seat=centerLogo?svgEl('circle',{class:'chatgpt-mcp-seat',r:NR,fill:'#1b1d20','pointer-events':'none'}):null;
+      const imageRadius=centerLogo?9:NR;
       const img=svgEl('image',{class:'pimg',
-        x:-NR,y:-NR,width:2*NR,height:2*NR,
+        x:-imageRadius,y:-imageRadius,width:2*imageRadius,height:2*imageRadius,
         'clip-path':'url(#pclip)',
-        preserveAspectRatio:'xMidYMid slice'});
+        preserveAspectRatio:centerLogo?'xMidYMid meet':'xMidYMid slice'});
       if(img.style)img.style.visibility='hidden';
       const showPortrait=()=>{
         if(img.style)img.style.removeProperty('visibility');
@@ -330,13 +335,15 @@ function render(name,g,{selected=false,avatar=scientistOf,peerPortraitPrefix='/a
         img.setAttribute('data-portrait-fallback-url',localUrl);
       }
       img.addEventListener('error',()=>{
-        if(portraitFallback(img)&&typeof onPortraitExhausted==='function'){
-          onPortraitExhausted(img,grp,dot);
+        if(portraitFallback(img)){
+          seat?.remove();
+          if(typeof onPortraitExhausted==='function')onPortraitExhausted(img,grp,dot);
         }
       });
+      if(seat)grp.appendChild(seat);
       grp.appendChild(dot);
       grp.appendChild(img);
-      grp.appendChild(svgEl('circle',{class:'portrait-shade',r:NR}));
+      if(!centerLogo)grp.appendChild(svgEl('circle',{class:'portrait-shade',r:NR}));
       grp.appendChild(svgEl('circle',{class:'prole',r:NR,fill:'none'}));
       img.setAttribute('href',primaryUrl);
     }else{
@@ -344,7 +351,7 @@ function render(name,g,{selected=false,avatar=scientistOf,peerPortraitPrefix='/a
       grp.appendChild(svgEl('circle',{class:'dot',r:rad}));
     }
     const engineProvider=providerKeyFor(g);
-    if(engineProvider){
+    if(engineProvider&&!centerLogo){
       const badge=providerBadge(engineProvider,NR*.72,NR*.72,14);
       if(badge){
         badge.insertBefore(svgEl('circle',{

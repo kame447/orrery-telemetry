@@ -542,7 +542,7 @@ def test_fleet_status_is_bounded_and_sanitized(monkeypatch, tmp_path):
     path.parent.mkdir(parents=True)
     assert resources.fleet_sync_status() is None
     pair = {"cockpit": "a" * 40, "telemetry": "b" * 40}
-    data = {"schema": 1, "status": "deferred", "checked_at": 123,
+    data = {"schema": 1, "role": "main", "status": "deferred", "checked_at": 123,
             "installed": pair, "released": pair,
             "repositories": {"cockpit": "example/core", "telemetry": "example/telemetry"},
             "running_cockpit": pair["cockpit"],
@@ -551,6 +551,12 @@ def test_fleet_status_is_bounded_and_sanitized(monkeypatch, tmp_path):
     path.write_text(json.dumps(data))
     result = resources.fleet_sync_status()
     assert result == {k: v for k, v in data.items() if k != "root"}
+    data.update(reason="main machine is unavailable")
+    path.write_text(json.dumps(data))
+    assert resources.fleet_sync_status()["reason"] == "main machine is unavailable"
+    data.update(role="/private")
+    path.write_text(json.dumps(data))
+    assert resources.fleet_sync_status()["role"] is None
     data.update(reason="arbitrary private error", running_cockpit="/private")
     path.write_text(json.dumps(data))
     result = resources.fleet_sync_status()

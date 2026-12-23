@@ -198,3 +198,26 @@ Prefer automatic compaction. Only consider manual `/compact` at a saved, idle bo
 7. Report the verified outcome to the user. Call `show_files` for reports, figures and screenshots. Preserve uncertainty, partial results and skipped checks.
 
 Reuse the same child for related work via `send_message` while context permits. Send paths and a short summary, keep long instructions in an accessible file. When truly done, POST `/api/exit` with `{"session":"<child_name>"}` only for your explicitly identified child and confirm its state. Leave retirement to cleanup.
+
+### Intentional CI waiting (optional declared-CI Idle Watch)
+
+Only if the operator has explicitly enabled this project's `wait_policy: declared_ci`
+and configured you as its running parent, declare a CI wait before ending the turn.
+Use exact workflow run IDs, head SHAs and attempt numbers obtained from GitHub,
+not guesses or unrelated repository CI. For example, with already verified
+variables:
+
+```bash
+"$AGENTSTACK_HOME/bin/agentstack-idle-wait" ci \
+  --run "$REPOSITORY:$RUN_ID:$HEAD_SHA:$RUN_ATTEMPT"
+```
+
+Repeat `--run` for up to four attempts; all must finish before the watcher
+may notify you. The notification is a status report, not authority to spawn,
+merge, rerun CI, or change the assignment. If you change the assignment, stop
+waiting for that CI, or need to replace an expired identical declaration,
+inspect `agentstack-idle-wait show` and clear its exact ticket with
+`agentstack-idle-wait clear --ticket TICKET`. Declare `done` only when the
+project's assigned work is actually complete. For other reasons, leave the
+condition unknown; never invent a CI run to avoid a notice. Do not enable the
+watcher yourself. A stopped parent is not automatically resumed.

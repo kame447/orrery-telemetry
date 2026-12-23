@@ -39,7 +39,7 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | Method | Path | Request | Response |
 | --- | --- | --- | --- |
 | GET | `/` | optional `?embed=1` | dashboard HTML |
-| GET | `/api/version` | none | `{name, version, api, session_action_revision, resume_target_proof, effort_change, connection_efforts, machine_resources, local_inference, scope_mode, mail_instance_id?}` |
+| GET | `/api/version` | none | `{name, version, api, session_action_revision, resume_target_proof, effort_change, connection_efforts, machine_resources, local_inference, commit?, scope_mode, mail_instance_id?}` |
 | GET | `/api/spawn-names` | none | name / dir / provider catalog |
 | GET | `/api/name-status` | `name` | exact identity status |
 | GET | `/api/suggest-name` | `scientist` | verified `Adjective-Scientist` (requested form; read-back from the registration response is authoritative for the actual registered name) |
@@ -147,7 +147,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"local_inference":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":86}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"local_inference":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":87}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -155,13 +155,15 @@ See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/tele
 - `version`: when the release was made (`YYYY.MM.DD`, or `YYYY.MM.DD.N` for another release on the same date; see the [CHANGELOG](../CHANGELOG.md)). It is not a compatibility promise
 - `api`: the **compatibility generation** for the programs that use this API ([ORRERY cockpit](https://github.com/gyroid-eth/orrery) and others). It goes up by one only when an endpoint or field those programs rely on is **added or changes meaning**. When submitting such a change upstream, record it in the PR's [changelog fragment](../changelog.d/), which goes into the CHANGELOG at release. See the [fork changelog policy](../CONTRIBUTING.md#fork-changelog-policy). It does not go up with every release. A program should decide whether a feature it needs is there from `api`, not from the date in `version` (the cockpit warns at startup when `api` is lower than it needs). This scheme starts at `api` 2. Every earlier release reports 1, whatever it can do
 
+From API 87 a dashboard installed from an unchanged checkout also returns `commit`, the commit ID of what it loaded at startup. It is omitted when unknown, and keeps the earlier value after an install until the restart.
+
 - `scope_mode` (since API 62) reports the Mail scope of the standard Dashboard. **`instance`** (new, default for fresh installs) identifies a single Mail roster with `mail_instance_id`; **`project`** (legacy, preserved on existing installs) uses per-project namespaces. Clients can treat a missing `scope_mode` field on older responses as `project` (legacy). Use `scope_mode` to select scope. An instance descriptor that disagrees with the Mail database yields `503 mail_instance_scope_unavailable`.
 
 API 85 adds two loopback cockpit WebSocket routes over the existing authenticated Peer Mail relay, `/api/peer-relay/{machine}/voice/status` and `/api/peer-relay/{machine}/voice/ws`. Both require the `orrery-voice-v1` subprotocol. Update the sending dashboard, receiving Mail service and both cockpits. Phone access can stay off.
 
 `GET /api/peer-snapshot` adds an optional `poll_after_ms: 60000` to its empty response when it confirms that the default configuration directory has no `peer-mail.json`. The hint is omitted for explicitly configured paths, disabled or invalid configuration, and unverified file state. Clients poll again within 60 seconds when the hint is present and at their ordinary interval when it is absent, including on versions without the field. It only lets a client poll less often and nothing changes for a client that ignores it, so the API generation is unchanged.
 
-The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–86, and fresh generations 34–50, 52, 53 and 55–86. It checks the generation before reading the selected scope.
+The ChatGPT read-only adapter supports standard API generations 37–50, 52, 53 and 55–87, and fresh generations 34–50, 52, 53 and 55–87. It checks the generation before reading the selected scope.
 
 If you are upgrading from an older adapter, update and restart it before connecting to a dashboard with a newer API generation.
 
@@ -456,6 +458,8 @@ The optional `under` parameter sets the starting directory. It accepts an existi
 ## GET `/api/agents`
 
 `last_active` is the time of the last recorded activity. From API 57, running legacy tmux agents use the newest of the tmux session, Mail activity, and verified conversation timestamps. Claude, Codex, dsh and Antigravity use the bound transcript file's modification time. Hermes uses the latest recorded message in the bound SQLite session. Without a verified, readable timestamp, the tmux and Mail timestamps still apply. `last_active_rel` gives the relative age. Use `running` and nullable `act_state` to read the current state. Running rows report `act_state=work` even when elapsed time and context usage are unavailable. The last event can stay old while a long operation writes no record.
+
+`background_shells` on a running row is the number of background shells shown under the current Claude Code input box. It is `0` when that footer shows none, and `null` when the footer cannot be read or the harness is not Claude Code. `act_state` is unchanged. The ChatGPT MCP agent list returns the same number only, never command text.
 
 ### Agent runtime details (legacy, API 41)
 
