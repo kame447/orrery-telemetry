@@ -638,6 +638,9 @@ EXIT_VIEW_OPEN = (
     "A status or selection screen is open. Close it manually (Esc), then try Exit again.")
 EXIT_DRAFT_PRESENT = (
     "An unsent input is still present. Save or clear it manually, then try Exit again.")
+EXIT_FEEDBACK_OPEN = (
+    "Gemini CLI feedback is open. In the terminal, press 0 only if [0] Skip is visible. "
+    "Check for pending messages and retry Exit when the prompt is idle and empty.")
 EXIT_APPROVAL_WAITING = (
     "An approval or question is waiting for your response. Review it in the terminal, then try Exit again.")
 EXIT_COMMAND_UNCONFIRMED = (
@@ -690,6 +693,12 @@ def terminal_exit_guard(view, plain, *, activity=None, modal_activity=None,
 
 def exit_input_diagnostic(view, plain, modal_activity, *, state=None):
     """Explain a captured refusal; never use this to authorize terminal input."""
+    rows = [row.strip() for row in plain if row.strip()]
+    if (len(rows) >= 3
+            and rows[-3] == "How's the CLI experience so far? Help us improve:"
+            and rows[-2].split() == "[1] Good [2] Fine [3] Bad [0] Skip".split()
+            and " · Gemini " in rows[-1]):
+        return EXIT_FEEDBACK_OPEN
     # A complete native modal may have no parseable composer. The existing
     # provider activity classifier already distinguishes current Hermes/DSH
     # approval and question chrome from transcript output.
@@ -700,7 +709,6 @@ def exit_input_diagnostic(view, plain, modal_activity, *, state=None):
     # Codex /status can be parsed as a nonempty editor from an earlier prompt.
     # Require both the native title and the current footer, not just a word
     # from scrollback. OSC8 is stripped by the caller.
-    rows = [row.strip() for row in plain if row.strip()]
     if (rows and rows[-1].endswith('esc close')
             and rows[-1].startswith('←/→ tabs · ↑/↓/j/k select · c copy all ·')
             and any(re.fullmatch(r'>_ Session status(?:\s+v[0-9][\w.\-]*)?', row)
