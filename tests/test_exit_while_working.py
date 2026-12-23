@@ -123,11 +123,25 @@ def test_an_enter_refused_by_tmux_reports_the_text_left(monkeypatch, editor):
     assert fake.mutations == [("paste", "/exit")]
 
 
-AGY_TOOL_ROW = "● [15:56:46] shell running"
+# As agy 1.6.3 draws it after its turn, while the command goes on in the background.
+AGY_TOOL_ROW = "  ● [15:09:01] sleep 50 running"
 
 
-def test_exit_refuses_an_agy_running_something_other_than_a_timer(monkeypatch):
-    fake = terminal(monkeypatch, "agy", wait_screen("agy").replace(AGY_NOTICE, AGY_TOOL_ROW))
+@pytest.mark.parametrize("row", [AGY_NOTICE, AGY_TOOL_ROW], ids=["timer", "command"])
+def test_exit_reaches_an_agy_that_only_lists_background_work(monkeypatch, row):
+    screen = wait_screen("agy").replace(AGY_NOTICE, row)
+    assert server._runtime_activity(screen)[0] == "wait"
+    fake = terminal(monkeypatch, "agy", screen)
+
+    result = server.do_exit(NAME)
+
+    assert result["ok"] is True, result
+    assert fake.mutations == [("paste", "/exit"), ("send-keys", "-t", "%41", "C-m")]
+
+
+def test_exit_refuses_an_agy_whose_turn_goes_on_above_background_work(monkeypatch):
+    screen = "\n".join(["⣽ Generating...", wait_screen("agy").replace(AGY_NOTICE, AGY_TOOL_ROW)])
+    fake = terminal(monkeypatch, "agy", screen)
 
     result = server.do_exit(NAME)
 

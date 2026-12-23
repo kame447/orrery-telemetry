@@ -535,7 +535,11 @@ class _TelemetryParser(_core.ScreenParser):
             or (editor == 'claude' and any(' · esc to interrupt' in row for row in tail[1:]))
             or (editor == 'codex' and any(CODEX_WORKING.match(row.strip()) for row in plain[max(0,start-16):start]))
             or (editor == 'dsh' and 'esc to interrupt' in tail[1:])
-            or (editor == 'agy' and _core.agy_running(composer.above, tail, menu=composer.menu))
+            # Fork: a command or timer that agy lists below the editor runs in the background.
+            # The editor is waiting, as the roster shows, so Exit must keep working.
+            or (editor == 'agy' and _core.agy_running(
+                composer.above, [row for row in tail if not _core.AGY_TOOL_RUNNING.fullmatch(row)],
+                menu=composer.menu))
         )
         size = self.size
         return dict(
