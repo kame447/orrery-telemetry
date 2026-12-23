@@ -13,7 +13,9 @@ _GH_HTTP = re.compile(rb"gh: [^\r\n]* \(HTTP ([1-5][0-9]{2})\)")
 
 def fetch_run_jobs(repository, run_id, *, run=subprocess.run, sleep=time.sleep):
     """Retry only an explicitly reported transient HTTP failure on this GET."""
-    path = f"repos/{repository}/actions/runs/{run_id}/jobs?filter=all&per_page=100"
+    # filter=all grows with every rerun, and a full page of 100 answers HTTP 502.
+    # --paginate still reads every page.
+    path = f"repos/{repository}/actions/runs/{run_id}/jobs?filter=all&per_page=30"
     args = ["gh", "api", "--method", "GET", "--paginate", "--slurp", path]
     for attempt in (1, 2, 3):
         result = run(args, capture_output=True, check=False)
