@@ -13664,7 +13664,7 @@ def _spawn_picker_fields(has_native: bool) -> dict:
         "dirs": dirs,
         "native_browser_dirs": _native_browser_directories(dirs) if has_native else [],
         "supports_browser_off": True,
-        "codex_accounts": [] if GLOBAL_MODE else [
+        "codex_accounts": [
             p.provider_name.removeprefix("codex:") for p in named_codex_providers()
         ],
         "supports_hermes_permission": True,
@@ -14719,7 +14719,7 @@ def do_spawn(payload: dict) -> dict:
     named_account = None
     if "codex_account" in payload:
         account_id = payload["codex_account"]
-        if (GLOBAL_MODE or payload.get("provider") != "codex"
+        if (payload.get("provider") != "codex"
                 or payload.get("standalone") is not True or not isinstance(account_id, str)):
             return {"ok": False, "error": "Named Codex accounts currently require a legacy standalone launch"}
         named_account = next((p for p in named_codex_providers()
@@ -14822,7 +14822,7 @@ def do_spawn(payload: dict) -> dict:
     _request, error = _spawn_request(payload)
     if error:
         return error
-    if provider == "codex" and not GLOBAL_MODE and not _request.get("standalone"):
+    if provider == "codex" and not _request.get("standalone"):
         parent_name = _request.get("parent", "")
         if _valid(parent_name):
             parent_state = pathlib.Path(RUNTIME_DIR) / "child-agents" / (parent_name + ".json")

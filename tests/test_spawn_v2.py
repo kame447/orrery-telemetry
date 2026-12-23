@@ -273,13 +273,10 @@ def test_spawn_names_only_reads_named_accounts_for_full_legacy_picker(monkeypatc
         return [SimpleNamespace(provider_name="codex:lab")]
 
     monkeypatch.setattr(server, "named_codex_providers", accounts)
-    monkeypatch.setattr(server, "GLOBAL_MODE", False)
     monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="Sunny\n\036Curie\n"))
     assert "codex_accounts" not in server.spawn_names_payload(models_only=True)
     assert calls == []
     assert server.spawn_names_payload()["codex_accounts"] == ["lab"]
-    monkeypatch.setattr(server, "GLOBAL_MODE", True)
-    assert server.spawn_names_payload()["codex_accounts"] == []
     assert calls == [True]
 
 
