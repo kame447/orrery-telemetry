@@ -64,19 +64,83 @@ def test_work_and_ask_keep_their_classes_with_shells():
     assert idle_watch.classify(asking, "P", "Lead")[0] == "blocked"
 
 
-def test_a_shell_that_never_ends_holds_the_notice_until_it_goes():
+def watch(policy="legacy", status="sent"):
+    log = {"mail": [], "human": [], "ask": []}
+    cfg = {**idle_watch.DEFAULTS, "parent": "Lead", "wait_policy": policy}
+    machine = idle_watch.IdleWatch(
+        {"P": cfg}, lambda *a: log["mail"].append(a) or status,
+        lambda *a: log["ask"].append(a), notify_background=lambda *a: log["human"].append(a))
+
+    def run(start, end, shells=1, state="wait"):
+        for now in range(start, end + 1, 10):
+            sample = rows(background_shells=shells)
+            sample[1]["act_state"] = state
+            machine.tick(sample, now, now)
+        return len(log["mail"]), len(log["human"])
+
+    return run, log
+
+
+def test_an_hour_with_only_a_background_shell_is_told_once():
+    run, log = watch()
+    assert run(0, 3590) == (0, 0)
+    assert run(3600, 3600) == (1, 1)
+    assert run(3610, 20000) == (1, 1)
+    _, cfg, evidence, _ = log["mail"][0]
+    assert cfg["_background_minutes"] == 60
+    assert evidence["Kid"]["shells"] == 1 and evidence["Lead"]["shells"] == 0
+
+
+def test_work_restarts_the_hour_but_a_changing_count_or_a_bad_sample_does_not():
+    run, _ = watch()
+    run(0, 1800)
+    run(1810, 1810, state="work")
+    assert run(1820, 5400) == (0, 0)
+    assert run(5420, 5420) == (1, 1)
+    run, log = watch()
+    run(0, 1000, shells=1)
+    run(1010, 2000, shells=3)
+    run(2010, 2010, shells=None, state=None)   # one unreadable screen
+    assert run(2020, 3600, shells=2) == (1, 1)
+
+
+def test_declared_ci_tells_only_the_local_user():
+    run, _ = watch(policy="declared_ci")
+    assert run(0, 8000) == (0, 1)
+
+
+def test_without_shells_the_idle_notice_is_as_before():
+    run, log = watch()
+    assert run(0, 60, shells=0) == (1, 0)
+    assert "_background_minutes" not in log["mail"][0][1]
+    run, _ = watch()
+    run(0, 600)
+    assert run(610, 670, shells=0) == (1, 0)
+
+
+@pytest.mark.parametrize("minutes", [None, 60])
+def test_delivery_rechecks_the_class_it_was_asked_for(monkeypatch, minutes):
     sent = []
+    now = __import__("time").time()
+    monkeypatch.setattr(server, "tmux_state", lambda: {})
+    monkeypatch.setattr(server, "_mcp_tool_parameters", lambda name: set())
+    monkeypatch.setattr(server.idle_watch, "fetch_rows",
+                        lambda port: (rows(background_shells=1), now))
+    monkeypatch.setattr(server, "_idle_watch_sender", lambda *a, **k: ("Kid", "t"))
+    monkeypatch.setattr(server, "_mcp_call", lambda name, args, **k: sent.append(args) or {"ok": True})
     cfg = {**idle_watch.DEFAULTS, "parent": "Lead"}
-    watch = idle_watch.IdleWatch({"P": cfg}, lambda *a: sent.append(a) or "sent", lambda *a: None)
-    now = 0.0
-    for _ in range(500):
-        now += 10
-        watch.tick(rows(background_shells=1), now, now)
-    assert not sent
-    for _ in range(10):
-        now += 10
-        watch.tick(rows(background_shells=0), now, now)
-    assert len(sent) == 1
+    if minutes:
+        cfg["_background_minutes"] = minutes
+    evidence = {"Lead": {"state": "wait", "seconds": 3600, "shells": 0},
+                "Kid": {"state": "wait", "seconds": 3600, "shells": 1}}
+    status = server._idle_watch_wake("P", cfg, evidence, 1)
+    if not minutes:
+        assert status == "state_changed" and not sent
+        return
+    assert status == "sent"
+    body = sent[0]["body_md"]
+    assert "no agent has been working for 60 minutes" in body and "Kid (1)" in body
+    assert "No agent of this project is working" not in body
 
 
 @pytest.mark.parametrize("program,count", [("claude-code", 2), ("codex-cli", None)])

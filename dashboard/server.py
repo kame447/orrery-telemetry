@@ -11804,6 +11804,10 @@ def _start_provider_stall_monitor():
     _start_turn_stall_monitor()
 
 
+def _idle_watch_shells(evidence: dict) -> str:
+    return ", ".join(f"{n} ({e['shells']})" for n, e in evidence.items() if e.get("shells"))
+
+
 def _idle_watch_evidence(evidence: dict) -> str:
     return "\n".join(f"- {n}: {e['state']} ({e['seconds']}s)" for n, e in evidence.items())
 
@@ -11868,6 +11872,8 @@ def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
     strict = cfg.get("wait_policy") == "declared_ci"
     if strict and (ci_monitor is None or not cfg.get("_ci_ticket") or attempt != 1):
         return "condition_unavailable"
+    minutes = cfg.get("_background_minutes")
+    expected = "background" if minutes else "idle"
     sessions = tmux_state()
     # Load the send schema now (cached afterwards) so no slow lookup sits
     # between the final roster check below and the send itself.
@@ -11881,7 +11887,7 @@ def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
         return "recheck_unavailable"
     cls, states = idle_watch.classify(rows, project, parent)
     if (_provider_stop.is_set() or not idle_watch.fresh(ts, time.time(), cfg["stale"])
-            or cls != "idle" or set(states) != set(evidence)):
+            or cls != expected or set(states) != set(evidence)):
         logging.info("idle-watch: %s changed before sending (%s); not sending", project, cls)
         return "state_changed"
     ci_decision = None
@@ -11928,6 +11934,12 @@ def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
                  "This is a status notification, not permission to spawn, merge, rerun, or change the task. "
                  "Check the existing assignment and the CI outcomes before continuing.\n"
                  + "\n".join(f"- {label}: {outcome}" for label, outcome in ci_decision.results))
+    if minutes:
+        subject = f"[idle-watch] {project}: only background shells for {minutes} minutes (automated notice)"
+        body = body.replace(
+            "No agent of this project is working; none is waiting for approval.\n",
+            "Background shells are still running and no agent has been working for "
+            f"{minutes} minutes: {_idle_watch_shells(evidence)}.\n")
     result = _mcp_call("send_message", dict(project_key=project, sender_name=sender,
         sender_token=token, to=[parent], importance="high",
         subject=subject, body_md=body), timeout=5)
@@ -11939,6 +11951,16 @@ def _idle_watch_wake(project, cfg, evidence, attempt, *, ci_monitor=None):
 
 def _idle_watch_notify(project, evidence):
     text = f"{project}: approval pending, auto-resume suppressed"
+    logging.warning("idle-watch: %s\n%s", text, _idle_watch_evidence(evidence))
+    if sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
+                        "with title \"ORRERY idle-watch\"\nend run", text],
+                       capture_output=True, timeout=5, check=False)
+
+
+def _idle_watch_notify_background(project, evidence):
+    text = (f"{project}: background shells still running and no agent working for "
+            f"{idle_watch.BACKGROUND_SECONDS // 60} minutes: {_idle_watch_shells(evidence)}")
     logging.warning("idle-watch: %s\n%s", text, _idle_watch_evidence(evidence))
     if sys.platform == "darwin":
         subprocess.run(["osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) "
@@ -11959,7 +11981,8 @@ def _idle_watch_run(config):
     monitor = idle_watch_ci.Monitor(idle_watch_ci.Registry(RUNTIME_DIR))
     watch = idle_watch.IdleWatch(
         config, lambda *a: _idle_watch_wake(*a, ci_monitor=monitor),
-        _idle_watch_notify, condition=monitor.evaluate, notify_unknown=_idle_watch_notify_unknown)
+        _idle_watch_notify, condition=monitor.evaluate, notify_unknown=_idle_watch_notify_unknown,
+        notify_background=_idle_watch_notify_background)
     poll = min(c["poll"] for c in config.values())
     while not _provider_stop.is_set():
         try:

@@ -50,7 +50,12 @@ def main():
     monitor = idle_watch_ci.Monitor(idle_watch_ci.Registry(a.runtime_dir))
     def unknown(project, evidence):
         log.info("DRY-RUN would notify human (unknown wait reason); no agent Mail")
-    watch = idle_watch.IdleWatch({a.project: cfg}, wake, notify, condition=monitor.evaluate, notify_unknown=unknown)
+    def background(project, evidence):
+        log.info("DRY-RUN would notify human (background shells only) evidence=%s",
+                 json.dumps(evidence, ensure_ascii=False))
+
+    watch = idle_watch.IdleWatch({a.project: cfg}, wake, notify, condition=monitor.evaluate,
+                                 notify_unknown=unknown, notify_background=background)
     n = 0
     while a.iterations == 0 or n < a.iterations:
         n += 1
