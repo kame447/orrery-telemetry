@@ -12,7 +12,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from dashboard.global_page import render
 from dashboard.mobile_relay import CSP, SHELL_CSP, static_assets
 from test_dashboard_help_map import _WebSocket
 
@@ -96,7 +95,7 @@ def serve(mode, capability=True, external_first=None):
             if path == "/":
                 page = ((DASHBOARD / "mobile/index.html").read_bytes() if mobile
                         else (DASHBOARD / "index.html").read_bytes())
-                return self.send(render(page) if mode == "global" else page, mime="text/html", page=True)
+                return self.send(page, mime="text/html", page=True)
             if path == "/api/version":
                 return self.send({"runtime_mode": mode, "capabilities": {**caps, "global_dashboard_ui": 1}})
             if mode == "fresh" and path in {"/api/agents", "/api/graph"}:
@@ -261,7 +260,7 @@ def close_reader(js):
     js("document.querySelector('#mail-node-reader .mail-node-header button').click()")
 
 
-@pytest.mark.parametrize("mode", ["legacy", "mobile", "global"])
+@pytest.mark.parametrize("mode", ["legacy", "mobile"])
 def test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui(mode):
     with page(mode) as (_, js, wait, open_node, state):
         open_node(NORMAL["name"])
@@ -309,7 +308,7 @@ def test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui(mode):
         assert not js(f"Boolean(document.querySelector({regular!r}))")
 
 
-@pytest.mark.parametrize("mode", ["legacy", "mobile", "global"])
+@pytest.mark.parametrize("mode", ["legacy", "mobile"])
 def test_missing_reader_capability_never_falls_back_to_the_terminal(mode):
     with page(mode, capability=False) as (_, js, wait, open_node, state):
         start = len(state["calls"])
@@ -415,7 +414,7 @@ def go_offline(browser, wait):
     wait("navigator.onLine===false")
 
 
-@pytest.mark.parametrize("transition", ["legacy-graph", "legacy-roster", "mobile", "global", "viewpoint"])
+@pytest.mark.parametrize("transition", ["legacy-graph", "legacy-roster", "mobile"])
 def test_a_scope_change_removes_old_bodies_from_panel_and_offline_cache(transition):
     mode = ("legacy" if transition.startswith("legacy") else
             "global" if transition == "viewpoint" else transition)
@@ -440,31 +439,6 @@ def test_a_scope_change_removes_old_bodies_from_panel_and_offline_cache(transiti
         open_node(MCP["name"])
         wait("document.querySelector('.mail-node-status')?.textContent.includes('not yet retrieved')")
         assert not js("Boolean(document.querySelector('.mail-node-body'))")
-
-
-def test_global_retired_viewpoint_clears_history_and_cannot_be_selected_again():
-    with page("global") as (browser, js, wait, open_node, state):
-        open_node(MCP["name"])
-        wait("Boolean(document.querySelector('.mail-node-body'))")
-        state["retired_viewpoint"] = True
-        js("fixtureRosterPoll()")
-        wait("document.querySelector('[data-agent-id=\"1\"]').textContent.includes('Retired fixture')")
-        assert not js("Boolean(document.querySelector('#mail-node-reader[open], .mail-node-body'))")
-        assert js("""Array.from(document.querySelector('[aria-label="Mail viewpoint"]').options,o=>o.value)""") == ["", "3"]
-        js("""const selector=document.querySelector('[aria-label="Mail viewpoint"]');
-              selector.value='3';selector.dispatchEvent(new Event('change'))""")
-
-        go_offline(browser, wait)
-        open_node(MCP["name"])
-        wait("document.querySelector('.mail-node-status')?.textContent.includes('not yet retrieved')")
-        close_reader(js)
-        browser.call("Network.emulateNetworkConditions", offline=False, latency=0,
-                     downloadThroughput=-1, uploadThroughput=-1)
-        wait("navigator.onLine")
-        open_node(MCP["name"])
-        wait("Boolean(document.querySelector('.mail-node-body'))")
-        history_calls = [params for _, path, params in state["calls"] if path == "/api/mail/node-history"]
-        assert history_calls[-1]["view_as_agent_id"] == ["3"]
 
 
 @pytest.mark.parametrize("path,poll", [("/api/agents", "tick()"), ("/api/graph", "netTick()")])
@@ -505,7 +479,7 @@ def test_fresh_poll_viewer_change_discards_body_pending_page_and_offline_cache(p
         assert not js("Boolean(document.querySelector('.mail-node-body'))")
 
 
-@pytest.mark.parametrize("mode", ["mobile", "global"])
+@pytest.mark.parametrize("mode", ["mobile"])
 def test_cursor_expiry_leaves_already_authorized_pages_available(mode):
     with page(mode) as (browser, js, wait, open_node, state):
         open_node(OTHER["name"])

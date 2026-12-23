@@ -15,7 +15,6 @@ PLUGIN_NAME = "agentstack-codex-app"
 HOOK_MODULES = (
     "__init__.py",
     "hook_entry.py",
-    "global_runtime.py",
     "protocol.py",
 )
 
@@ -96,11 +95,6 @@ def build(
     ):
         raise SystemExit("marketplace name must use lowercase letters, digits, and hyphens")
 
-    shared_loader = source_package / "agentstack_codex_app" / "_global-client-loader.sh"
-    if not shared_loader.is_file():
-        shared_loader = Path(__file__).resolve().parents[1] / "bin" / "lib" / "global-client-loader.sh"
-    if not shared_loader.is_file():
-        raise SystemExit("GLOBAL_ENTRY_UNAVAILABLE: missing shared client loader")
     if new_only:
         # Claim the target without deleting or reusing an existing tree.
         destination.mkdir(parents=True)
@@ -112,7 +106,6 @@ def build(
     hook_package.mkdir(parents=True, exist_ok=True)
     for name in HOOK_MODULES:
         shutil.copyfile(source_package / "agentstack_codex_app" / name, hook_package / name)
-    shutil.copyfile(shared_loader, hook_package / "_global-client-loader.sh")
     write_mcp_launcher(plugin_destination, integration_root)
 
     manifest = json.loads(
