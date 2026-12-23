@@ -364,7 +364,7 @@ async function runLanguage(){
  assert.equal(s1.find('Auto language').textContent,'Auto');
  assert.equal(s1.find('Japanese').textContent,'JA');
  assert.equal(s1.find('English').textContent,'EN');
- assert.deepEqual(pressed(s1),{auto:'false',ja:'false',en:'false'});
+ assert.deepEqual(pressed(s1),{auto:'true',ja:'false',en:'false'});
  s1.find('Japanese').onclick();
  assert.equal(s1.store.get(key),'ja');
  assert.deepEqual(pressed(s1),{auto:'false',ja:'true',en:'false'});
@@ -391,7 +391,7 @@ async function runLanguage(){
  await delay(30);
  assert.deepEqual(bad.sent,[],'Invalid stored language must not be sent');
  bad.find('Voice details').onclick();
- assert.deepEqual(pressed(bad),{auto:'false',ja:'false',en:'false'});
+ assert.deepEqual(pressed(bad),{auto:'true',ja:'false',en:'false'});
  await bad.close();
  const blocked=await session(undefined,true);
  assert.deepEqual(blocked.sent,[]);
@@ -400,23 +400,15 @@ async function runLanguage(){
  assert.equal(blocked.find('Japanese')['aria-pressed'],'true');
  assert.deepEqual(blocked.sent,['language:ja']);
  await blocked.close();
- // Japanese browser locale defaults to JA when unset; explicit choice still wins.
- const jaDefault=await session(undefined,false,{languages:['ja-JP','en-US']});
- await wait(()=>jaDefault.sent.length===1);
- assert.deepEqual(jaDefault.sent,['language:ja']);
- jaDefault.find('Voice details').onclick();
- assert.deepEqual(pressed(jaDefault),{auto:'false',ja:'true',en:'false'});
- await jaDefault.close();
- const jaFallback=await session(undefined,false,{languages:[],language:'ja'});
- await wait(()=>jaFallback.sent.length===1);
- assert.deepEqual(jaFallback.sent,['language:ja']);
- await jaFallback.close();
- const enDefault=await session(undefined,false,{languages:['en-US','ja']});
+ // Fork difference from upstream: a Japanese browser stays automatic until someone chooses.
+ const jaUnset=await session(undefined,false,{languages:['ja-JP','en-US'],language:'ja-JP'});
  await delay(30);
- assert.deepEqual(enDefault.sent,[],'Non-ja primary locale must send nothing when unset');
- enDefault.find('Voice details').onclick();
- assert.deepEqual(pressed(enDefault),{auto:'false',ja:'false',en:'false'});
- await enDefault.close();
+ assert.deepEqual(jaUnset.sent,[]);
+ jaUnset.find('Voice details').onclick();
+ assert.deepEqual(pressed(jaUnset),{auto:'true',ja:'false',en:'false'});
+ jaUnset.find('Auto language').onclick();
+ assert.deepEqual(jaUnset.sent,['language:auto'],'Choosing Auto must reach a Cockpit that has its own saved language');
+ await jaUnset.close();
  const jaOverrideAuto=await session('auto',false,{languages:['ja-JP']});
  await wait(()=>jaOverrideAuto.sent.length===1);
  assert.deepEqual(jaOverrideAuto.sent,['language:auto']);
