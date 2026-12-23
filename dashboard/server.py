@@ -15689,10 +15689,14 @@ def _spawn_fields(payload: dict) -> set[str]:
         "worktree_base", "name", "dir", "provider", "model", "effort",
         "claude_chrome", "claude_chrome_device", "async", "dry_run", "headless", "emoji",
         "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
-        "require_spawn_root", "dsh_approval_mode", "hermes_permission", "codex_account",
+        "require_spawn_root", "dsh_approval_mode", "hermes_permission",
     }
-    if str(payload.get("provider") or "").strip().lower() == "gemini":
+    provider = str(payload.get("provider") or "").strip().lower()
+    if provider == "gemini":
         allowed.add("resources")
+    # Refuse an account choice other providers would silently ignore.
+    if provider == "codex":
+        allowed.add("codex_account")
     return allowed
 
 

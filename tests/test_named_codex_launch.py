@@ -8,6 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from test_gemini_new_agent import server, gemini_env, _gemini_payload  # noqa: F401
+from test_gemini_new_agent import _no_live_gemini_catalog, _isolated_claude_catalog, isolate_codex_discovery_cache  # noqa: F401
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -63,3 +66,14 @@ def test_two_named_homes_build_in_parallel_and_refuse_account_switch(tmp_path):
     changed = dict(env, AGENTSTACK_NAMED_CODEX_HOME=str(profiles['personal'][-1]))
     assert build((args, changed)).returncode != 0
     assert json.loads(state.read_text())['named_codex_home'] == str(source)
+
+
+@pytest.mark.parametrize('standalone', [True, False])
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_gemini_refuses_a_codex_account(gemini_env, standalone, dry_run):
+    payload = _gemini_payload(gemini_env, standalone=standalone)
+    if standalone:
+        del payload['parent'], payload['resources']
+    result = server.do_spawn(dict(payload, dry_run=dry_run, codex_account='lab'))
+    assert not result['ok'] and 'codex_account' in result['error']
+    assert not gemini_env.launches.launched and not gemini_env.launches.mcp_calls
