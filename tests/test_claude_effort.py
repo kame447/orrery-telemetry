@@ -25,6 +25,8 @@ ALL = ("low", "medium", "high", "xhigh", "max")
 
 @pytest.mark.parametrize("model, levels, default", [
     ("claude-fable-5-1", ALL, "high"),
+    ("claude-opus-5-6", ALL, "medium"),
+    ("claude-sonnet-5-6", ALL, "medium"),
     ("claude-opus-5-5", ALL, "medium"),
     ("claude-sonnet-5-5", ALL, "medium"),
     ("claude-haiku-5-5", ALL, "medium"),
@@ -56,17 +58,21 @@ def test_resolve_effort_rejects_what_the_model_does_not_support():
 
 def test_spawn_catalog_advertises_claude_efforts_per_model(monkeypatch):
     monkeypatch.setattr(server, "_claude_catalog", lambda: claude_models.ModelCatalog(
-        ("claude-opus-5-5", "claude-opus-4-6", "claude-haiku-4-5-20251001"), "test"))
+        ("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5",
+         "claude-opus-4-6", "claude-haiku-4-5-20251001"), "test"))
     monkeypatch.setattr(server, "_spawn_scientist_statuses", lambda *_: {})
     provider = server.spawn_names_payload()["providers"][0]
     assert provider["id"] == "claude"
     assert provider["efforts"] == list(ALL)
     assert provider["model_efforts"] == {
+        "claude-opus-5-6": list(ALL),
+        "claude-sonnet-5-6": list(ALL),
         "claude-opus-5-5": list(ALL),
         "claude-opus-4-6": ["low", "medium", "high", "max"],
         "claude-haiku-4-5-20251001": [],
     }
-    assert provider["model_effort_defaults"]["claude-opus-5-5"] == "medium"
+    for model in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"):
+        assert provider["model_effort_defaults"][model] == "medium"
     assert provider["model_effort_defaults"]["claude-haiku-4-5-20251001"] == ""
 
 
