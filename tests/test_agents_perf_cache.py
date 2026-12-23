@@ -25,7 +25,7 @@ import weakref
 
 import pytest
 
-from dashboard import server
+from dashboard import mail_history, server
 from test_codex_transcript_prefers_session_index import _compress
 from test_legacy_default_tmux_compatibility import native_default  # noqa: F401 (fixture)
 
@@ -107,7 +107,7 @@ def roster_world(tmp_path, monkeypatch):
 
 
 def test_replay_preserves_escaped_block_types_and_wait_threshold(tmp_path, monkeypatch):
-    monkeypatch.setattr(server, "_ASK_CACHE", {})
+    monkeypatch.setattr(mail_history, "_ASK_CACHE", {})
     path = tmp_path / "fixture.jsonl"
     start = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
     path.write_bytes(
@@ -119,7 +119,7 @@ def test_replay_preserves_escaped_block_types_and_wait_threshold(tmp_path, monke
         b'{"timestamp":"2026-01-01T00:00:25.000Z","message":{"content":['
         b'{"type":"tool\\u005fresult","tool\\u005fuse\\u005fid":"first"}]}}\n'
     )
-    events = server._extract_ask_events(str(path), "Fixture", start, start + 60)
+    events = mail_history._extract_ask_events(str(path), "Fixture", start, start + 60)
     assert [(e["kind"], e["ts"]) for e in events] == [
         ("ask_start", start), ("ask_end", start + 25)]
 
@@ -148,8 +148,8 @@ def test_replay_keeps_older_and_unindexed_claude_waits(roster_world, http, monke
     unindexed.write_bytes(b'{"agent_name":"Worker0000"}\n' + recent)
     indexed = Path(json.loads((index / "3.json").read_text())["transcript_path"])
     indexed.write_bytes(old + (b'{"text":"' + b'x' * 65536 + b'"}\n') * 257 + recent)
-    monkeypatch.setattr(server, "_HIST_CACHE", {})
-    monkeypatch.setattr(server, "_ASK_CACHE", {})
+    monkeypatch.setattr(mail_history, "_HIST_CACHE", {})
+    monkeypatch.setattr(mail_history, "_ASK_CACHE", {})
     monkeypatch.setattr(server, "_TPATH_OWNER", {})
     probes = []
 
@@ -209,7 +209,7 @@ def http():
 
 def test_agent_history_keeps_events_when_a_pane_is_missing(roster_world, http, monkeypatch, native_default):
     db, runtime, _, _ = roster_world(stopped=1, running=1)
-    monkeypatch.setattr(server, "_HIST_CACHE", {})
+    monkeypatch.setattr(mail_history, "_HIST_CACHE", {})
     monkeypatch.setattr(server, "_TPATH_OWNER", {})
     monkeypatch.setattr(server, "HOOKS_DIR", str(Path(__file__).resolve().parents[1] / "hooks"))
     # Force the cwd lookup for the retired agent, without an indexed transcript.
