@@ -180,7 +180,6 @@ def dashboard_http(monkeypatch, *, remote=False):
 
     install_offline_quotas(server, monkeypatch=monkeypatch)
     monkeypatch.setattr(server, "GLOBAL_MODE", False)
-    monkeypatch.setattr(server, "FRESH_MODE", False)
     monkeypatch.setattr(server, "_roster_scope", lambda: {"scope_mode": "project"})
     monkeypatch.setattr(server, "_project_key", lambda: "/fixture")
     monkeypatch.delenv("AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS", raising=False)
@@ -253,21 +252,6 @@ def test_dashboard_http_denies_non_loopback_before_manager(monkeypatch):
     with dashboard_http(monkeypatch, remote=True) as request:
         assert request("GET", local_inference.GET_PATH)[0] == 403
         assert request("POST", local_inference.ACTION_PATH, {"action": "load", "model": "Qwen4"})[0] == 403
-
-
-def test_fresh_dashboard_does_not_contact_manager(monkeypatch):
-    from dashboard import server
-
-    monkeypatch.setattr(local_inference, "_exchange", lambda _: pytest.fail("unexpected manager access"))
-    with dashboard_http(monkeypatch) as request:
-        monkeypatch.setattr(server, "FRESH_MODE", True)
-        monkeypatch.setattr(server, "_load_peer_snapshot_config", lambda: pytest.fail("unexpected legacy peer access"))
-        unavailable = {"supported": False, "reason": "unsupported_runtime_mode"}
-        assert request("GET", local_inference.GET_PATH) == (200, unavailable)
-        assert request("POST", local_inference.ACTION_PATH,
-                       {"action": "load", "model": "Qwen4"}) == (503, unavailable)
-        assert request("POST", "/api/peer-relay/fixture" + local_inference.ACTION_PATH,
-                       {"action": "load", "model": "Qwen4"}) == (503, unavailable)
 
 
 def test_peer_controls_roundtrip_to_destination_dashboard(monkeypatch, tmp_path):
