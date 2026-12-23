@@ -451,6 +451,11 @@ def test_agent_without_a_role_has_no_role_time(annot):
     assert agent["role"] is None and agent["role_updated_at"] is None
 
 
+def test_role_stays_within_40_characters_after_hiding_a_path():
+    role = project_agent({"name": "A", "annot": {"role": "x" * 35 + " /tmp"}})["role"]
+    assert role == "x" * 35 + " [pat"
+
+
 def test_agent_list_includes_history_only_when_requested(make_gateway, keys, dashboard):
     dashboard.agents.extend([
         {"name": "FinishedCurie", "category": "finished", "running": False, "last_active": 90},
