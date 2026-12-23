@@ -12179,6 +12179,14 @@ def _agy_runtime_activity(lines, fenced_rows):
 
 
 
+def _claude_task_picker(rows) -> bool:
+    """Whether rows are a complete Claude Code task list, `main` first."""
+    task = (r"  [◯●⏺○] +\S+ +\S.*? +\d+[hms](?: \d+[ms]){0,2}"
+            r" · [↓↑] [\d.,]+[kKmM]? tokens?")
+    return (len(rows) >= 2 and rows[0] == "  ⏺ main"
+            and all(re.fullmatch(task, row) for row in rows[1:]))
+
+
 def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     """Read the current control block; historical controls never outrank it.
 
@@ -12223,10 +12231,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
                 or not mode_footer(lines[idx])):
             continue
         picker = [row.rstrip() for row in lines[idx + 1:] if row.strip()]
-        task = (r"  [◯●⏺○] +\S+ +\S.*? +\d+[hms](?: \d+[ms]){0,2}"
-                r" · [↓↑] [\d.,]+[kKmM]? tokens?")
-        if (len(picker) >= 2 and picker[0] == "  ⏺ main"
-                and all(re.fullmatch(task, row) for row in picker[1:])):
+        if _claude_task_picker(picker):
             lines = lines[:idx + 1]
         break
 
@@ -12600,7 +12605,13 @@ def _claude_background_shells(text: str) -> int | None:
     rules = [i for i, row in enumerate(rows) if _CLAUDE_BOX_RULE.fullmatch(row.strip())]
     if len(rules) < 2 or not rows[rules[-2] + 1].startswith("❯"):
         return None
-    footer = [row.strip() for row in rows[rules[-1] + 1:] if row.strip()]
+    footer = [row.rstrip() for row in rows[rules[-1] + 1:] if row.strip()]
+    if "  ⏺ main" in footer:
+        main = footer.index("  ⏺ main")
+        if (main and footer[main - 1].endswith(" · ↓ to manage")
+                and _claude_task_picker(footer[main:])):
+            footer = footer[:main]
+    footer = [row.strip() for row in footer]
     # The control row ends the screen. Anything after it means this box is a
     # quoted screen or an earlier one, so there is no current footer to read.
     row = footer[-1] if footer else ""

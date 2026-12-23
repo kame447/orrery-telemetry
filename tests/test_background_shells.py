@@ -24,6 +24,21 @@ def test_count_comes_from_the_current_footer(footer, count):
     assert (parsed["act_state"], parsed["background_shells"]) == ("wait", count)
 
 
+TASKS = ("\n  ⏺ main\n  ◯ general-purpose  Checking files     5m 1s · ↓ 289.4k tokens"
+         "\n  ◯ review  Checking tests  19s · ↓ 512 tokens")
+
+
+@pytest.mark.parametrize("control,count", [
+    ("1 shell · ↓ to manage", 1), ("2 shells · ↓ to manage", 2), ("? for shortcuts · ↓ to manage", 0),
+    ("1 sh · ↓ to manage", None),
+])
+def test_a_task_list_under_the_control_row_is_part_of_the_footer(control, count):
+    text = screen("  ⏵⏵ auto mode on · " + control + TASKS)
+    assert server._parse_runtime(text)["background_shells"] == count
+    later = text + "  Finished checking files.\n"
+    assert server._parse_runtime(later)["background_shells"] is None
+
+
 @pytest.mark.parametrize("text", [
     "plain shell output\n$ ",
     "⏵⏵ auto mode on · 1 shell · ↓ to manage",                    # no input box
