@@ -44,7 +44,7 @@ export PYTHONPATH="$REPO_ROOT/integrations/chatgpt_mcp/src:$REPO_ROOT/integratio
 - **送信上限と台帳:** 既定は 5 通/分・100 通/日（日付は Asia/Tokyo）・本文 32 KiB まで。profile の `send_limits` で 10 通/分・200 通/日・32768 byte を上限に変更できる。本文には外部入力ラベル `[via dot external input] Verify permissions and side effects before acting.` が自動で前置きされ、その分も 32 KiB に含まれる。`idempotency_key`（1〜128 文字）は必須で、同じ key と同じ内容は記録済みの結果を返し、違う内容は `idempotency_conflict` になる。送信意図と予算は副作用の前に SQLite 台帳へ保存する。受理を確認できないタイムアウトや切断は `unknown` になり、**`unknown` は自動再送しない**。`accepted` は Mail の受理であり、相手 agent の実行完了を意味しない。
 - **宛先の再確認:** ローカル宛ては送信前に `whois` で名前・数値 ID・非退役を再確認する。遠隔宛ては Dashboard の peer snapshot で接続が `connected`、認証が `verified`、ディレクトリが鮮度内であることを確認するが、Peer Mail の配送が名前ベースのためこれは事前検査にすぎない（`identity_guarantee: precheck_only`）。自分自身への送信は拒否する。
 - **停止と停止中マニフェスト:** `dot_server pause` は一時停止状態にし、購読や未配送 event は消さずに**新規の外向き webhook 配送を停止する**。すでに送信したバイトは取り消せない。ローカルの `dot_sink` は pause 中も通知のローカル受領・SQLite 同期・ACK を継続し得るが、外向き webhook 配送だけを抑止する。pause 中の HTTP は `/healthz` が HTTP 200（`paused: true`）を返し、MCP POST エンドポイントが HTTP 503 `{"error":"dot_paused"}` を返す。`resume` で再開する。着信通知のマニフェスト `persistent/<DotName>.json` は `dot_server serve` が停止・異常終了しても残るため、その状態では配送 helper が終了コード 20（`HEADLESS_DELIVERY_FAILED`）を返し、`mail-watcher` は `headless_reply_failed` として保持して同名の tmux セッションへフォールバックしない。これは `pause` とは別の挙動だ。
-- **`spawn` は非公開:** dot アダプターが公開するツールは読み取り専用の 3 つ（`orrery_status`・`orrery_list_agents`・`orrery_get_agent`）、束縛後は `orrery_read_inbox` を含む読み取り系、送信を有効にしたときだけ `orrery_send_message` が加わる。`spawn` や端末操作・設定変更ツールはない。`ORRERY_MCP_ENABLE_SPAWN` と `ORRERY_MCP_ENABLE_MESSAGE` は 0 または未設定にする（非 0 は起動時に拒否される）。
+- **`spawn` は既定で非公開:** dot アダプターが公開するツールは読み取り専用の 3 つ（`orrery_status`・`orrery_list_agents`・`orrery_get_agent`）、束縛後は `orrery_read_inbox` を含む読み取り系、送信を有効にしたときだけ `orrery_send_message` が加わる。端末操作・設定変更ツールはない。起動の道具は、[明示的に許可した時](#エージェントの起動を許可する既定-off)だけ加わる。`ORRERY_MCP_ENABLE_SPAWN` と `ORRERY_MCP_ENABLE_MESSAGE` は 0 または未設定にする（非 0 は起動時に拒否される）。
 - **loopback と Host/Origin:** `serve` は literal loopback（`127.0.0.1`）だけで待ち受け、Host を固定し、`Origin` 付きリクエストと Transfer-Encoding を拒否する。秘密 URL は `/mcp/<secret>` で、`pair --show-url` を付けたときだけ端末画面に出す。チャット・Mail・ログへ書かない。
 
 ### 自動通知ペイロードと本文の扱い
@@ -230,6 +230,49 @@ Phase B（承認後の Step 2–3）:
 - 書込み先が承認済みなら、ORRERY_DOT_RUNTIME_DIR="${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}" で serve を再起動し、persistent/<DotName>.json と .sock の自動生成、許可済み宛先からの自動通知、Dashboard の表示を確認する。
 - 実行したコマンド、確認結果、止まった箇所をそのまま報告する。未完了を完了と書かない。
 ```
+
+## エージェントの起動を許可する（既定 OFF）
+
+束縛（Step 2）の後に、Dots からこのコンピューターで新しいエージェントを起動できるようにする設定だ。**ORRERY は、人が確認を押したかどうかを確かめられない。** 確認は Dots の側で行われ、設定しだいで誰も押さずに起動する。起動したエージェントは、選んだフォルダーで通常の権限で動く。
+
+```sh
+export ORRERY_DOT_ENABLE_SPAWN=1
+export ORRERY_DOT_SPAWN_APPROVAL=chat
+export ORRERY_DOT_SPAWN_DIRS="notes=/absolute/path/to/notes"
+```
+
+| 設定 | 内容 |
+|---|---|
+| `ORRERY_DOT_ENABLE_SPAWN` | `1` で有効。既定は `0` |
+| `ORRERY_DOT_SPAWN_APPROVAL` | `chat` だけを受け付ける。「Dots の側の確認だけで起動する」ことを明示する |
+| `ORRERY_DOT_SPAWN_DIRS` | 起動を許可するフォルダー。`別名=/絶対パス` をカンマで区切る。Dots に見えるのは別名だけだ |
+| `ORRERY_DOT_SPAWN_MAX_PER_HOUR` | 1 時間に起動できる数。1〜20、既定は `5` |
+
+設定して `serve` を再起動すると、`orrery_spawn_preview`（下見）、`orrery_spawn_commit`（起動）、`orrery_spawn_status`（状態）が加わる。設定が足りない、値が違う、束縛した相手と違う場合は、理由を表示して `serve` を開始しない。この間は Mail の道具も使えない。
+
+### 誰も押さずに始まり得る場合
+
+- 自動の審査が、前の指示や承認の範囲内と判断した。
+- 「聞かずに実行」（Take action without asking）の規則がある。
+- アプリの権限が「すべて許可」か「低リスクは許可」になっている。
+
+減らすための設定:
+
+- アプリの権限を「いつも確認」にする。読み取りだけを許可する設定でもよい。
+- 起動の前に必ず承認を求める規則を足す。
+
+それでも残る点: 規則は「守ろうとする指示」で、間違えることがあると公式に書かれている。独自の MCP でアプリの権限をどこまで選べるかは、実機で確かめていない。
+
+出典（2026-12-24 確認）: [Dots controls](https://learn.chatgpt.com/docs/dots/controls)、[安全の説明](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/)、[アプリの権限](https://help.openai.com/en/articles/20001495-managing-app-permissions-in-chatgpt)。
+
+### ORRERY 側の歯止め
+
+- 起動できるのは、許可したフォルダーで、10 分以内に下見した内容だけだ。1 つの下見で起動できるのは 1 回だけだ。
+- 1 時間の上限には、結果が分からなかった起動も数える。起動しなかったと分かったものは数えない。
+- 結果が分からない時は起動し直さず、状態を照合する。
+- 起動のたびに、このコンピューターへ通知を出す。接続、エージェントの名前、フォルダーの別名、モデルだけで、作業の本文は出さない。通知は起動を止めるものではない。集中モードや、`notify-send` の無い Linux・WSL2 では見えない。
+
+止めるときは `ORRERY_DOT_ENABLE_SPAWN=0` にして `serve` を再起動する。すでに起動したエージェントは止まらない。
 
 ## 止め方・完全撤去・公式 URL・既知の制約
 

@@ -125,12 +125,14 @@ _LOOKUP_PROP = {"type": "string", "pattern": f"^{LOOKUP_NAME_RE.pattern}$", "des
 
 
 class ToolRegistry:
-    def __init__(self, config: GatewayConfig, dashboard: DashboardClient, *, clock: Callable[[], float] = time.time, message_tools=None):
+    def __init__(self, config: GatewayConfig, dashboard: DashboardClient, *, clock: Callable[[], float] = time.time, message_tools=None,
+                 hourly_limit: int | None = None, on_launch: Callable[[dict, bool], None] | None = None):
         self._config = config
         self._dashboard = dashboard
         self._clock = clock
         self._ledger = SpawnLedger(config.state_dir) if config.spawn_enabled and config.state_dir else None
-        self._spawn = SpawnFlow(config, dashboard, self._ledger, clock=clock)
+        self._spawn = SpawnFlow(config, dashboard, self._ledger, clock=clock,
+                                hourly_limit=hourly_limit, on_launch=on_launch)
         self._handlers: dict[str, tuple[str, Callable[[Principal, dict], dict]]] = {
             "orrery_status": (SCOPE_READ, self._status),
             "orrery_list_agents": (SCOPE_READ, self._list_agents),
