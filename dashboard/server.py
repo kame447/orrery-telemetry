@@ -7941,12 +7941,15 @@ def _codex_resume_child_home(
     except module.ResumeStateError as exc:
         raise _ResumeCapabilityError(exc.code, str(exc)) from exc
 
-    if state.get("named_codex_home"):
-        raise _ResumeCapabilityError("config_unrestorable", "Named Codex account resume is not yet supported")
     install_home = os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE)
     source_home = os.path.expanduser(
         os.environ.get("CODEX_HOME", "").strip() or "~/.codex"
     )
+    if state.get("named_codex_home"):
+        if not _retained_named_codex_account(state):
+            raise _ResumeCapabilityError(
+                "config_unrestorable", "The named Codex account of this child is unavailable")
+        source_home = state["named_codex_home"]
     runner = os.path.expanduser(
         os.environ.get("AGENTSTACK_MCP_PROXY", "").strip()
         or os.path.join(
@@ -9429,13 +9432,13 @@ def _resume_unavailable(capability: str) -> dict:
 
 def _rebuild_codex_child_home(
     session: str, registration: dict, child_home: str, mcp_profile: str,
-    work_dir: str = "",
+    work_dir: str = "", named: tuple[str, str] | None = None,
 ) -> None:
     """Recreate the isolated home from current user config, never a snapshot."""
 
     helper = _child_resume_helper_path()
     install_home = os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE)
-    source_home = os.path.expanduser(
+    source_home = named[0] if named else os.path.expanduser(
         os.environ.get("CODEX_HOME", "").strip() or "~/.codex"
     )
     runner = os.path.expanduser(
@@ -9490,7 +9493,9 @@ def _rebuild_codex_child_home(
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, timeout=30, check=False,
-            env={**os.environ, "AGENTSTACK_TOOLS_CHANGE_GENERATION": _child_resume_module().tools_change_generation()},
+            env={**os.environ, "AGENTSTACK_TOOLS_CHANGE_GENERATION": _child_resume_module().tools_change_generation(),
+                 **({"AGENTSTACK_NAMED_CODEX_HOME": named[0], "AGENTSTACK_NAMED_CODEX_ID": named[1]}
+                    if named else {})},
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise _ResumeCapabilityError(
@@ -9636,12 +9641,21 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
     child_parent = ""
     ego_prefix = ""
     launch_tools = None
+    named = None
     try:
         if launch_origin == "child":
             child_home, child_profile, codex_standalone, child_state = _codex_resume_child_home(
                 session, registration, with_state=True
             )
             child_parent = str(child_state.get("parent_agent") or "")
+            if child_state.get("named_codex_home"):
+                account = _retained_named_codex_account(child_state)
+                if account is None:
+                    return _resume_unavailable("config_unrestorable")
+                refusal = _named_codex_refusal(account)
+                if refusal:
+                    return refusal
+                named = (child_state["named_codex_home"], child_state["named_codex_id"])
             launch_flags = _codex_child_launch_flags(
                 [child_home], standalone=codex_standalone, cwd=cwd
             )
@@ -9658,7 +9672,8 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
                         launch_tools, RUNTIME_DIR, provider="codex", sandbox=shlex.split(launch_flags)[1],
                         standalone=codex_standalone, managed_resume=True)
             _rebuild_codex_child_home(
-                session, registration, child_home, child_profile, cwd or ""
+                session, registration, child_home, child_profile, cwd or "",
+                **({"named": named} if named else {}),
             )
         elif launch_origin == "standalone":
             _validate_codex_standalone_credential(session)
@@ -9714,6 +9729,9 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
             f'env -u OPENAI_API_KEY codex resume {sid} '
             f'-C {shlex.quote(cwd)} {launch_flags}'
         )
+        if named:
+            # As at spawn: an inherited key must not replace the account login.
+            resume_command = f'unset CODEX_API_KEY CODEX_ACCESS_TOKEN; {resume_command}'
         if ego_prefix:
             resume_command = f'({ego_prefix}{resume_command})'
         inner = (
@@ -9756,6 +9774,8 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
     if launch_origin == "child":
         # The session env binds the pane to this child's Mail registration.
         resume_environment["PARENT_AGENT"] = child_parent
+    if named:
+        resume_environment["AGENTSTACK_NAMED_CODEX_CHILD"] = "1"
     configured_python = os.environ.get("AGENTSTACK_PYTHON", "").strip()
     if configured_python:
         resume_environment["AGENTSTACK_PYTHON"] = configured_python
@@ -13028,7 +13048,9 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
     if provider in harness_runtime.HARNESSES:
         config = selection.native_codex_config(resume=module)
     elif provider == "codex":
-        source = pathlib.Path(os.path.expanduser(os.environ.get("CODEX_HOME", "").strip() or "~/.codex"))
+        source = pathlib.Path(
+            _card_private_mapping(runtime / "child-agents" / f"{session}.json").get("named_codex_home")
+            or os.path.expanduser(os.environ.get("CODEX_HOME", "").strip() or "~/.codex"))
         config_path = source / "config.toml"
         config = module._toml().loads(config_path.read_text()) if config_path.exists() else {}
         overlay = os.environ.get("AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY", "").strip()
@@ -15404,6 +15426,33 @@ def dynamic_effort_error(provider: str, model: str, effort: str, helper_model, u
     return None
 
 
+def _named_codex_account(account_id: str):
+    return next((p for p in named_codex_providers()
+                 if p.provider_name == "codex:" + account_id), None)
+
+
+def _named_codex_refusal(account) -> dict | None:
+    """Why the CLI must not start in this account, checked before spawn and resume."""
+    if not history_plugin_enabled(account.codex_home):
+        return {"ok": False, "error": "ORRERY history plugin missing or disabled in the selected Codex account. Install/enable it in that account and review /hooks before launching.", "error_code": "named_codex_history_plugin_required"}
+    if not account.command:
+        return {"ok": False, "error": "No usable Codex CLI was found for the selected Codex account"}
+    try:
+        account._reader(account.command, timeout=account.timeout, codex_home=account.codex_home,
+                        expected_email=account.expected_email, identity_only=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return {"ok": False, "error": "Named Codex account could not be verified"}
+    return None
+
+
+def _retained_named_codex_account(state: dict):
+    """The registered account a child was pinned to, or None if it changed."""
+    account = _named_codex_account(str(state.get("named_codex_id") or ""))
+    if account is None or os.path.realpath(account.codex_home) != os.path.realpath(state["named_codex_home"]):
+        return None
+    return account
+
+
 def do_spawn(payload: dict) -> dict:
     """spawn フォーム payload から子エージェントを spawn して child name を返す。
 
@@ -15417,24 +15466,16 @@ def do_spawn(payload: dict) -> dict:
     if "codex_account" in payload:
         account_id = payload["codex_account"]
         if (GLOBAL_MODE or payload.get("provider") != "codex"
-                or payload.get("standalone") is not True or not isinstance(account_id, str)):
-            return {"ok": False, "error": "Named Codex accounts currently require a legacy standalone launch"}
-        named_account = next((p for p in named_codex_providers()
-                              if p.provider_name == "codex:" + account_id), None)
+                or not isinstance(account_id, str)):
+            return {"ok": False, "error": "Named Codex accounts currently require a legacy Codex launch"}
+        named_account = _named_codex_account(account_id)
         if named_account is None:
             return {"ok": False, "error": "Named Codex account is not registered"}
         if payload.get("dry_run") is not True:
-            if not history_plugin_enabled(named_account.codex_home):
-                return {"ok": False, "error": "ORRERY history plugin missing or disabled in the selected Codex account. Install/enable it in that account and review /hooks before launching.", "error_code": "named_codex_history_plugin_required"}
-            if not named_account.command:
-                return {"ok": False, "error": "No usable Codex CLI was found for the selected Codex account"}
-            try:
-                # Refuse before registration if the actual login is not the intended account.
-                named_account._reader(named_account.command, timeout=named_account.timeout,
-                                      codex_home=named_account.codex_home,
-                                      expected_email=named_account.expected_email, identity_only=True)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                return {"ok": False, "error": "Named Codex account could not be verified"}
+            # Refuse before registration if the actual login is not the intended account.
+            refusal = _named_codex_refusal(named_account)
+            if refusal:
+                return refusal
     harness = payload.get("harness")
     dsh_approval_mode = None
     hermes_permission = None

@@ -3385,8 +3385,10 @@ def _build_home_unlocked(
         # Resolve the destination directory while retaining the lexical alias.
         hook_target = os.fspath(home.parent.resolve(strict=True) / home.name / "hooks.json")
         user_hook_paths = source_paths | aliases | {hook_target, os.fspath(home.absolute() / "hooks.json")}
-        config_text = _inherit_parent_hook_trust(config_text, runtime_dir, parent_agent,
-                                                 child, project_key, runner, user_hook_paths=user_hook_paths)
+        # A parent's approvals belong to its account, never to a named one.
+        if not os.environ.get("AGENTSTACK_NAMED_CODEX_HOME"):
+            config_text = _inherit_parent_hook_trust(config_text, runtime_dir, parent_agent,
+                                                     child, project_key, runner, user_hook_paths=user_hook_paths)
         config = _toml().loads(config_text)
         if generated_source is not None:
             _refresh_generated_user_hook_state(config, user_hook_paths, source_home if source_paths else None)
