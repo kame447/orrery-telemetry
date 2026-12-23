@@ -21,6 +21,89 @@ def test_shared_network_medallion_keeps_legacy_shape():
     assert 'window.OrreryNetworkNode.render(a.name,' in global_js
 
 
+def test_network_badges_keep_chatgpt_mcp_distinct_from_generic_mcp_and_dot():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is unavailable")
+    js = (HARNESS + LOCAL_MAKERS_JS + (ROOT / "dashboard/network_node.js").read_text()
+          + (ROOT / "dashboard/mobile/network_view.js").read_text()) + """
+const api=window.OrreryNetworkNode;
+const rows=[
+ {node_kind:'external_mcp',provider:'openai',program:'orrery-daemon',model:'deterministic'},
+ {node_kind:'external_mcp',program:'orrery-daemon',model:'gpt-fixture'},
+ {nodeKind:'external_mcp',program:'codex-cli',model:'deterministic'},
+ {node_kind:'external_mcp',provider:'unknown'},
+ {provider:'openai',program:'codex-cli'},
+ {provider:'dot',program:'orrery-dot'},
+];
+const badges=rows.map(row=>{
+ const key=api.providerKeyFor(row);
+ const badge=key&&api.providerBadge(key,0,0);
+ return badge?badge.children.find(child=>child.tag==='image').attrs.href:null;
+});
+
+// Use the actual Phone adapter, without a browser, network or graph physics.
+const append=El.prototype.appendChild;
+El.prototype.appendChild=function(el){el.parentNode=this;return append.call(this,el);};
+El.prototype.prepend=function(el){this.children.unshift(el);};
+El.prototype.remove=function(){const p=this.parentNode;p?.children.splice(p.children.indexOf(this),1);};
+El.prototype.addEventListener=function(type,cb){(this.listeners||={})[type]=cb;};
+El.prototype.querySelector=function(sel){return this.children.find(el=>el.attrs.class===sel.slice(1))||null;};
+El.prototype.getAttribute=function(key){return this.attrs[key]??null;};
+El.prototype.removeAttribute=function(key){delete this.attrs[key];};
+Object.defineProperty(El.prototype,'dataset',{get(){return this._dataset||={};}});
+Object.defineProperty(El.prototype,'style',{get(){
+ return this._style||={setProperty(){},removeProperty(key){delete this[key];}};
+}});
+global.location={href:'http://fixture.invalid/'};
+const view=Object.create(window.OrreryMobileNetwork.prototype);
+Object.assign(view,{mode:'all',selected:'',mailGroups:new Map(),paintDecodeRing(){}});
+const identity={name:'ChatGPTExample',state:'gone',running:false,
+ mail_instance_id:'12345678000000000000000000000000',mail_agent_id:17};
+const phoneRows=[...rows,{provider:'muse'},{node_kind:'external_mcp'},
+ {node_kind:'external_mcp',provider:'OpenAI'},
+ {...rows[0],isRemote:true,machineSlug:'fixture-peer'}];
+const phone=phoneRows.map((row,i)=>{
+ const g=view.metadata({...identity,...row,node_kind:row.node_kind??row.nodeKind});
+ const el=view.renderNode(identity.name,g),img=el.querySelector('.pimg'),attrs=img.attrs;
+ const reader=el.__orreryMailNode,hadPlaceholder=img.style.visibility==='hidden';
+ img.listeners.load();
+ const result={center:attrs.href,geometry:[attrs.x,attrs.y,attrs.width,attrs.height,attrs.preserveAspectRatio],
+  gone:el.attrs.class.split(' ').includes('gone'),loaded:hadPlaceholder&&img.style.visibility===undefined,
+  branded:el.attrs.class.split(' ').includes('is-chatgpt-mcp'),hasBadge:!!el.children.find(child=>(child.attrs.class||'').split(' ').includes('provider-badge')),
+  mail:reader?[reader.node_kind,reader.mail_instance_id,reader.mail_agent_id,reader.isRemote]:null};
+ if(i===0){
+  img.listeners.error();
+  result.fallback=!el.querySelector('.pimg')&&el.querySelector('.portrait-initials')?.textContent==='Ch';
+ }
+ return result;
+});
+const direct=row=>api.render(identity.name,{...identity,...row},{avatar:()=>null}).querySelector('.pimg')?.attrs.href||null;
+process.stdout.write(JSON.stringify({badges,phone,
+ direct:[direct(rows[0]),direct({node_kind:'terminal',nodeKind:'external_mcp',provider:'openai'})]}));
+"""
+    result = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True, timeout=10)
+    observed = json.loads(result.stdout)
+    assert observed["badges"] == [
+        "/assets/openai.svg?v=0", None, None, None, "/assets/openai.svg?v=0", "/assets/dot.svg?v=0",
+    ]
+    openai, portrait = "/assets/openai.svg?v=0", "/view/portrait?name=ChatGPTExample"
+    phone = observed["phone"]
+    assert [row["center"] for row in phone] == [openai, *([portrait] * 8), openai]
+    assert all(row["gone"] and row["loaded"] for row in phone)
+    assert [row["branded"] for row in phone] == [True, *([False] * 8), True]
+    assert not phone[0]["hasBadge"] and not phone[-1]["hasBadge"]
+    assert all(row["geometry"] == ["-9", "-9", "18", "18", "xMidYMid meet"] for row in (phone[0], phone[-1]))
+    assert all(row["geometry"] == ["-13", "-13", "26", "26", "xMidYMid slice"] for row in phone[1:-1])
+    ref = ["external_mcp", "12345678000000000000000000000000", 17]
+    assert [row["mail"] for row in phone] == [
+        ref + [False], ref + [False], ref + [False], ref + [False], None, None, None,
+        ref + [False], ref + [False], ref + [True],
+    ]
+    assert phone[0]["fallback"] is True
+    assert observed["direct"] == [openai, None]
+
+
 def test_open_code_badge_uses_the_provider_for_both_native_harnesses():
     node = shutil.which('node')
     if not node:
