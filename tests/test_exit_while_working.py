@@ -121,3 +121,30 @@ def test_an_enter_refused_by_tmux_reports_the_text_left(monkeypatch, editor):
     assert result["ok"] is False and fake.started, result
     assert result["error"] == LEFT and fake.input == "/exit"
     assert fake.mutations == [("paste", "/exit")]
+
+
+AGY_TOOL_ROW = "● [15:56:46] shell running"
+
+
+def test_exit_refuses_an_agy_running_something_other_than_a_timer(monkeypatch):
+    fake = terminal(monkeypatch, "agy", wait_screen("agy").replace(AGY_NOTICE, AGY_TOOL_ROW))
+
+    result = server.do_exit(NAME)
+
+    assert result == {"ok": False, "error": BUSY}
+    assert fake.mutations == []
+
+
+@pytest.mark.parametrize("row,expected", [(AGY_NOTICE, "accepted"), (AGY_TOOL_ROW, "accepted")],
+                         ids=["timer", "tool"])
+def test_a_mail_notice_to_an_agy_with_a_row_below_the_editor(monkeypatch, row, expected):
+    fake = terminal(monkeypatch, "agy", wait_screen("agy").replace(AGY_NOTICE, row))
+    submission = server._runtime_tmux_api()["module_api"]("pane_submission")
+    reasons = []
+
+    status = submission["submit"](lambda *args, **kwargs: fake.command(list(args), **kwargs), lambda: True,
+                                  "%41", "You have new mail.", on_wait=reasons.append)
+
+    assert (status, reasons) == (expected, [])
+    assert ("paste", "You have new mail.") in fake.mutations
+    assert ("send-keys", "-t", "%41", "C-m") in fake.mutations

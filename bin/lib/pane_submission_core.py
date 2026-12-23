@@ -108,6 +108,8 @@ AGY_COMMAND_MORE = re.compile(r'[↑↓] [1-9]\d* more')
 AGY_WORKING = re.compile(r'^[\u2800-\u28ff]\s+Working(?:…|\.\.\.)$')
 AGY_SPINNER = re.compile(r'^[\u2800-\u28ff]\s+\S.*(?:…|\.\.\.)(?: (?:\d+h )?(?:\d+m )?\d+s)?$')
 AGY_TOOL_RUNNING = re.compile(r'^● \[\d{2}:\d{2}:\d{2}\] \S.* running$')
+# Fork: a timer counting down in that row leaves the editor waiting for input.
+AGY_TIMER_RUNNING = re.compile(r'^● \[\d{2}:\d{2}:\d{2}\] \d+[hms] timer running$')
 CODEX_PASTE = re.compile(r'\[PastedContent([1-9][0-9]{0,8})chars\]')
 CODEX_PASTE_STYLE = re.compile(r'\x1b\[(?:36|38;5;6)m(?=\[Pasted)')
 CODEX_QUEUE_HINT = 'tab to queue message'
@@ -369,7 +371,8 @@ def agy_running(above, tail, *, menu):
     # While a tool is running, Antigravity can show its activity between
     # two rules below the editor instead of the spinner or cancel hint.
     return (len(tail) >= 4 and BORDER.fullmatch(tail[2]) is not None
-            and AGY_TOOL_RUNNING.fullmatch(tail[1]) is not None)
+            and AGY_TOOL_RUNNING.fullmatch(tail[1]) is not None
+            and AGY_TIMER_RUNNING.fullmatch(tail[1]) is None)
 
 
 def _hermes_compact_hint(styled, draft):
