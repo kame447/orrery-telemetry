@@ -3560,3 +3560,39 @@ def test_legacy_instance_identity_concurrent_prepare_reserves_last_slot():
     assert len(winner_res) == 1 and winner_res[0]['intent'] == f'{255:064x}'
     assert len(client.identity_intents) == 256 and client._reserved_intents == 0
     assert prepare_sends == ['slot-winner']
+
+
+@pytest.mark.parametrize('extra,accepted', [
+    ({'state': 'refused'}, True),
+    ({'state': 'refused', 'error': 'editor-not-empty'}, True),
+    ({'state': 'unknown', 'error': 'editor-not-empty'}, False),
+    ({'state': 'refused', 'error': 'Not A Code'}, False),
+])
+def test_queue_reply_may_name_why_it_was_refused(extra, accepted):
+    from dashboard.mobile_input import CONTRACT, InputClient, InputUnavailable
+    epoch, seen = 'a' * 32, []
+
+    class Adapter(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            seen.append(self.headers.get('X-ORRERY-Mobile-Queue-Reason'))
+            body = json.dumps({'contract': CONTRACT, 'epoch': epoch, **extra}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with serving(ThreadingHTTPServer(('127.0.0.1', 0), Adapter)) as port:
+        client = InputClient(port, 'owner@example.test')
+        request = {'epoch': epoch, 'action': 'queue', 'choice': 'b' * 64, 'revision': 'c' * 64, 'text': 'hi'}
+        if accepted:
+            assert client.call('queue', request).get('error') == extra.get('error')
+        else:
+            with pytest.raises(InputUnavailable, match='input_response_invalid'):
+                client.call('queue', request)
+    assert seen == ['1']
