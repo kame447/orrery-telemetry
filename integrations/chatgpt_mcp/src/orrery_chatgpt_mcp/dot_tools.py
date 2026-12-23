@@ -215,7 +215,7 @@ def _definitions(enable_send: bool) -> list[dict]:
 
 
 class DotToolProvider:
-    def __init__(self, config, dashboard, *, enable_send: bool = False, event_broker=None):
+    def __init__(self, config, dashboard, *, enable_send: bool = False, event_broker=None, spawn=None):
         _reject_unsupported_mode(config)
         binding_path, state_dir, verifier = _resolve_config(config)
         self.config = config
@@ -225,7 +225,11 @@ class DotToolProvider:
         self.event_broker = event_broker
         self.runtime = DotRuntime.open(binding_path)
         self.program = binding_program(self.runtime.profile)
+        self.spawn = None
         try:
+            if spawn is not None:
+                from .dot_spawn import SpawnTools
+                self.spawn = SpawnTools(spawn, self.program, _config_value(config, "dashboard_url"), state_dir)
             self.runtime.verify(dashboard=dashboard)
             self.store = DotMailStore(
                 state_dir, self.runtime.profile, self.runtime,
@@ -238,6 +242,8 @@ class DotToolProvider:
         if event_broker is not None:
             event_broker.delivery_guard = self._delivery_guard
         self._definitions = _definitions(self.enable_send)
+        if self.spawn is not None:
+            self._definitions += self.spawn.definitions()
 
     def definitions(self) -> list[dict]:
         return [dict(item) for item in self._definitions]
@@ -275,7 +281,9 @@ class DotToolProvider:
             return self._list_agents(args, verification["version"])
         if name == "orrery_read_inbox":
             return self._read_inbox(args)
-        return self.store.send_message(args)
+        if name == "orrery_send_message":
+            return self.store.send_message(args)
+        return self.spawn.invoke(name, args)
 
     def _status(self, verification: dict) -> dict:
         version = verification.get("version") or {}
@@ -686,14 +694,17 @@ class DotToolProvider:
                 self.runtime.close()
 
 
-def create_provider(config, dashboard, *, enable_send: bool = False, event_broker=None):
+def create_provider(config, dashboard, *, enable_send: bool = False, event_broker=None, spawn=None):
     if _config_mode(config) in ("fresh", "global"):
-        if enable_send or _has_explicit_binding(config):
+        if enable_send or spawn is not None or _has_explicit_binding(config):
             _reject_unsupported_mode(config)
         return _ReadOnlyFallbackProvider(config, dashboard)
     if not _has_explicit_binding(config):
         if enable_send:
             raise ToolError("dot_configuration_invalid",
                             "enable_send requires an explicit dot binding profile")
+        if spawn is not None:
+            raise ToolError("dot_configuration_invalid",
+                            "launching requires an explicit dot binding profile")
         return _ReadOnlyFallbackProvider(config, dashboard)
-    return DotToolProvider(config, dashboard, enable_send=enable_send, event_broker=event_broker)
+    return DotToolProvider(config, dashboard, enable_send=enable_send, event_broker=event_broker, spawn=spawn)
