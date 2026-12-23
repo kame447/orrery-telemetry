@@ -732,6 +732,23 @@ def test_catalog_capabilities_keep_the_platform_limits(monkeypatch):
     assert (capabilities["standalone"], capabilities["worktree_required"]) == (False, True)
 
 
+def test_catalog_keeps_the_platform_limits_where_standalone_is_unsupported(monkeypatch):
+    # macOS and Linux support standalone launches, so only a platform without
+    # them shows that the catalog keeps the platform's limits.
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(gemini_runtime, "_gemini_cli", lambda: "")
+    monkeypatch.setenv("AGENTSTACK_GEMINI_MODELS", "gemini-test-a")
+    base = types.SimpleNamespace(
+        spawn_names_payload=lambda: {"providers": []},
+        _SPAWN_MODELS=(), _codex_models=lambda: (), INDEX_HTML=canonical_server.INDEX_HTML,
+    )
+    gemini_runtime._install_catalog(base, gemini_runtime._Integration(base))
+
+    capabilities = base.spawn_names_payload()["providers"][0]["capabilities"]
+
+    assert (capabilities["standalone"], capabilities["worktree_required"]) == (False, True)
+
+
 # --------------------------------------------------------------------------- #
 # Resource isolation
 # --------------------------------------------------------------------------- #
