@@ -718,6 +718,8 @@ def submit_terminal_text(command, admit, pane, text, *, activity=None, on_refusa
         on_refusal(status, reason)
     if status == 'unknown' and entered:
         return 'The effort command was sent, but the agent did not confirm it. Check its prompt.'
+    if status == 'unknown' and reason in ('agent_working', 'screen_changed_before_key'):
+        reason = 'draft_not_confirmed'  # typed, but Enter was withheld: the text is still there
     return _text_refusal(reason)
 
 

@@ -283,9 +283,35 @@ def test_a_turn_that_begins_after_admission_gets_no_command(terminal,monkeypatch
     advance()
     assert changes
     assert not pane.sent and (when=="before_key" or not pane.mutations), (pane.sent,pane.mutations)
-    # Nothing is left in the box, so the change is still held and sent once later.
-    assert pane.input == "" and server._EFFORT_RESERVATIONS["ProbeAgent"]["state"] == "reserved"
-    pane.captured = claude_box(MODE_ONLY)
-    pane.generation += 1
-    advance()
-    assert pane.sent == ["/effort high"]
+    entry = server._EFFORT_RESERVATIONS["ProbeAgent"]
+    if when == "before_paste":
+        assert entry["state"] == "reserved"
+        return
+    # The text stays: erasing it could also erase keys that are not drawn yet.
+    assert pane.input == "/effort high" and [name for name, *_ in pane.mutations] == ["paste"]
+    assert entry["state"] == "failed" and "unsent draft" in entry["error"]
+
+
+@pytest.mark.parametrize("delay", [0, 0.12])
+def test_keys_a_person_types_as_a_turn_begins_are_kept(start, monkeypatch, delay):  # noqa: F811
+    monkeypatch.setattr(screens, "FAKE", screens.FAKE.replace(
+        "    body = data.replace",
+        f"    if b'mynote' in data: __import__('time').sleep({delay})\n    body = data.replace"))
+    agent = start("claude", claude_box(MODE_ONLY))
+    run, pasted, typed = server._tmux_run, [], []
+
+    def command(args, **kwargs):
+        # Typed right after a frame showed our text in the working screen.
+        result = run(args, **kwargs)
+        if pasted and not typed and "/effort high" in (result.stdout or ""):
+            typed.append(True)
+            run(["send-keys", "-l", "-t", NAME, "mynote"], check=True)
+        return result
+
+    monkeypatch.setattr(server, "_tmux_run", command)
+    agent.before = (screens.is_paste, lambda: (pasted.append(True), agent.show(
+        claude_box(MODE_ONLY, "\u273b Working\u2026 (3s \u00b7 esc to interrupt)"))))
+    result = agent.request()
+    assert not result["ok"] and "unsent draft" in result["error"], result
+    assert screens.until(lambda: "/effort highmynote" in agent.screen()), agent.screen()
+    assert typed and agent.submitted() == []
