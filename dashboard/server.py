@@ -19348,8 +19348,6 @@ class Handler(BaseHTTPRequestHandler):
         name = query["name"][0] if set(query) == {"name"} and len(query["name"]) == 1 else ""
         if not self._mail_history_local_admitted():
             status, payload = 403, {"ok": False, "error": "local_browser_required"}
-        elif GLOBAL_MODE:
-            status, payload = 404, {"ok": False, "error": "unpushed_work_unsupported"}
         elif not _valid(name) or (agent_id := _agent_id_for_name(name)) is None:
             status, payload = 404, {"ok": False, "error": "agent_unavailable"}
         else:
