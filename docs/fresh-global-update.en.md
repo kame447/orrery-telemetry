@@ -509,4 +509,3 @@ Expect no `Hook failed` and **exactly one `session.json` for this run**. No resu
 
 Reactivation and App foregrounding are outside this cutover scope. Do not report overall completion until real OS managers/Finder GUI, real provider/App/login/trust/live-install acceptance, support for the actual working paths, final CI and an attended cutover are confirmed. Private Mac checks do not establish acceptance for untested environments such as WSL.
 
-For the fork extension that reads send evidence without replay, see [read-only message receipts](fresh-message-receipts.en.md). A not_observed result is not permission to resend.

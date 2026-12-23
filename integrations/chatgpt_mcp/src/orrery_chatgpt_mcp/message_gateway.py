@@ -1,28 +1,24 @@
-"""Separate opt-in phase-two entrypoint; the original adapter stays read-only."""
+"""Shared opt-in Mail instruction gateway; the original adapter stays read-only."""
 from __future__ import annotations
 
 import argparse
 from contextlib import closing
 import json
 import os
-from pathlib import Path
 import sys
 
 from . import readonly_server as server
-from .fresh_messages import FreshMessages, NOTE, TOOL_DEFINITIONS
-from .model import DashboardError, ToolError, snapshot
+from .message_requests import NOTE
+from .model import DashboardError, ToolError
 
 
 class MessageGateway(server.Gateway):
     read_only = False
-    label = 'Fresh'
-    definitions = TOOL_DEFINITIONS
-
-    def publish_reader_identity(self):
-        pass
+    label = ''
+    definitions: tuple[dict, ...] = ()
 
     def close(self):
-        pass  # Fresh clients hold no persistent resources.
+        pass  # Subclasses override when holding persistent resources.
 
     def rpc(self, request):
         code, response = super().rpc(request)
@@ -30,7 +26,7 @@ class MessageGateway(server.Gateway):
             return code, response
         method = request['method']
         if method == 'initialize':
-            response['result']['instructions'] = f'{self.label} sends are explicitly enabled. ' + self.messages.note
+            response['result']['instructions'] = f'{self.label} sends are explicitly enabled. ' + NOTE
         elif method == 'tools/list':
             response['result']['tools'] = [*response['result']['tools'], *self.definitions]
         elif method == 'tools/call':
@@ -63,46 +59,6 @@ class MessageGateway(server.Gateway):
         return code, response
 
 
-class FreshGateway(MessageGateway):
-    def publish_reader_identity(self):
-        self.messages.mail.publish_reader_identity()
-
-    def __init__(self, config: server.Config, policy_path: Path, dashboard=None):
-        if config.mode != 'fresh' or config.project_key is not None:
-            raise server.ConfigurationError('fresh-only message authority required')
-        super().__init__(config, dashboard)
-        try:
-            self.messages = FreshMessages(policy_path, config.state_dir)
-            self._check_dashboard()
-        except Exception:
-            raise server.ConfigurationError('fixed fresh message policy, client or Dashboard could not be verified') from None
-
-    def _check_dashboard(self) -> None:
-        try:
-            view = snapshot(self.dashboard, 'fresh')
-            if view.instance != self.messages.instance or view.capabilities.get('mail') is not True:
-                raise ValueError('mismatched Mail authority')
-        except Exception:
-            raise ToolError('message_dashboard_mismatch', 'Dashboard and prepared sender must name the same fresh Mail instance') from None
-
-
-def enabled_config(env: dict[str, str]) -> tuple[server.Config, Path] | None:
-    flag = env.get('ORRERY_MCP_ENABLE_MESSAGE', '0').lower()
-    if flag in ('0', 'false'):
-        return None
-    if flag not in ('1', 'true'):
-        raise server.ConfigurationError('invalid message enable flag')
-    if env.get('ORRERY_MCP_MODE') != 'fresh':
-        raise server.ConfigurationError('message opt-in requires fresh mode')
-    if not env.get('ORRERY_MCP_STATE_DIR'):
-        raise server.ConfigurationError('message opt-in requires an explicit dedicated state directory')
-    policy = env.get('ORRERY_MCP_FRESH_MESSAGE_POLICY')
-    if not policy or not Path(policy).is_absolute():
-        raise server.ConfigurationError('an explicit absolute fresh message policy is required')
-    config = server.Config.from_env({**env, 'ORRERY_MCP_ENABLE_MESSAGE': '0'})
-    return config, Path(policy)
-
-
 def run(argv, select_config, gateway_type, label: str) -> int:
     try:
         selected = select_config(dict(os.environ))
@@ -121,7 +77,6 @@ def run(argv, select_config, gateway_type, label: str) -> int:
                 print(json.dumps(result['structuredContent'], ensure_ascii=False))
                 return 2 if result['isError'] else 0
             with server.Server(('127.0.0.1', config.port), server.handler(gateway)) as service:
-                gateway.publish_reader_identity()
                 print(f'{label} message MCP listening on 127.0.0.1:{config.port}; delegated send authority', flush=True)
                 try:
                     service.serve_forever(poll_interval=0.3)
@@ -131,11 +86,3 @@ def run(argv, select_config, gateway_type, label: str) -> int:
     except (server.ConfigurationError, DashboardError, OSError, ValueError, ImportError):
         print(f'orrery-mcp-{label}: startup refused; check private configuration and {label} client dependency', file=sys.stderr)
         return 2
-
-
-def main(argv: list[str] | None = None) -> int:
-    return run(argv, enabled_config, FreshGateway, 'fresh')
-
-
-if __name__ == '__main__':
-    sys.exit(main())

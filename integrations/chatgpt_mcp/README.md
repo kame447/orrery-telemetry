@@ -11,8 +11,6 @@ Dashboard を API 85 に更新する前に、同梱 MCP アダプターを先に
 <a id="互換性と公開範囲"></a><a id="公開するfield"></a><a id="手動起動"></a><a id="secure-mcp-tunnelの設定"></a>
 <a id="接続先での実証"></a><a id="テストと検証範囲"></a>
 
-試験用fresh Mailへの追加指示は、別入口の[第2段階アダプター](FRESH_MESSAGES.md)で明示的に有効化できます。通常の入口は引き続き読み取り専用です。
-
 ## 既存のローカルゲートウェイで送信を承認する
 
 送信を有効にした `orrery_chatgpt_mcp.server` では、`orrery_message_preview` が宛先・件名・本文全文と、UTC の承認期限 `expires_at_utc` を返します。ChatGPT が内容と期限を提示したら、確認したプレビューを承認してください。プレビューは作成から10分、またはゲートウェイの再起動で失効します。

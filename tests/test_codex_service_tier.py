@@ -55,13 +55,11 @@ def test_picker_offers_only_tiers_listed_by_a_fresh_catalog(codex_home):
         models.resolve_service_tier(MODEL, "priority")
 
 
-@pytest.mark.parametrize("fresh", [False, True])
-def test_fresh_mode_does_not_offer_a_tier_it_would_refuse(codex_home, monkeypatch, fresh):
+def test_spawn_catalog_offers_a_listed_tier(codex_home, monkeypatch):
     _catalog(codex_home)
-    monkeypatch.setattr(server, "FRESH_MODE", fresh)
     monkeypatch.setattr(server, "_spawn_catalog_providers", lambda: [])
     codex = next(p for p in server.spawn_names_payload(models_only=True)["providers"] if p["id"] == "codex")
-    assert codex["model_service_tiers"] == ({} if fresh else {MODEL: [{"id": "priority", "name": "Fast"}]})
+    assert codex["model_service_tiers"] == {MODEL: [{"id": "priority", "name": "Fast"}]}
 
 
 def test_live_catalog_keeps_service_tiers(codex_home, tmp_path):
