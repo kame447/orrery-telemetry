@@ -58,6 +58,7 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | GET | `/api/history` | `session`, `limit` | transcript events |
 | GET | `/api/agent-history` | `name` or `names`, `hours`, `include_pane_states` | agent event timeline |
 | GET | `/api/edge-messages` | `a`, `b`, `limit` | messages between two agents |
+| GET | `/api/mail/terminal-delivery` | `of` (repeatable) | `terminal_delivery` for each recipient and message id |
 | GET | `/api/mail/topic` | `topic`, `limit`, `before_id` or `after_id` | one topic's messages with every recipient (API 80) |
 | GET | `/api/messages-since` | `since`, `limit` | live mail events |
 | GET | `/api/annotations` | none | role / group / task map |
@@ -765,6 +766,14 @@ Each message's `terminal_delivery` is `{state, ts_unix}`: the record of typing i
 | `unknown` | No record, an unreadable record, a recipient on another machine, a route other than a terminal, or typing was skipped (for example, already read). **It does not mean undelivered** |
 
 `ts_unix` is when typing was confirmed or last attempted, and `null` for `unknown`. Records disappear about seven days after the last attempt. Treat an older dashboard without this field as `unknown`.
+
+## GET `/api/mail/terminal-delivery`
+
+```bash
+curl -s 'http://127.0.0.1:8770/api/mail/terminal-delivery?of=WindyFermi:8452&of=Parent:8453'
+```
+
+Reads the `terminal_delivery` above for several messages at once. `of` is `recipient:message id`, repeated once per pair. The response is `{ok, deliveries}`, where `deliveries` lists `{recipient, id, state, ts_unix}` in the order asked. It does not check that the message exists, so an id that does not exist is also `unknown`. A missing or malformed `of` returns HTTP 400. An older dashboard without this route returns HTTP 404.
 
 ## GET `/api/mail/topic`
 

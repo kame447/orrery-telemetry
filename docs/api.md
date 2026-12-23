@@ -59,6 +59,7 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | GET | `/api/history` | `session`, `limit` | transcript events |
 | GET | `/api/agent-history` | `name` または `names`, `hours`, `include_pane_states` | agent event timeline |
 | GET | `/api/edge-messages` | `a`, `b`, `limit` | 二者間 messages |
+| GET | `/api/mail/terminal-delivery` | `of`（繰り返し可） | 宛先と Mail の番号の組ごとの `terminal_delivery` |
 | GET | `/api/mail/topic` | `topic`, `limit`, `before_id` または `after_id` | 1 つの topic の messages と全宛先（API 80） |
 | GET | `/api/messages-since` | `since`, `limit` | live mail events |
 | GET | `/api/annotations` | なし | role / group / task map |
@@ -778,6 +779,14 @@ response は `{ok, messages}` です。message item は direction、subject、bo
 | `unknown` | 記録が無い、読めない、別の機械の宛先、端末以外の経路、入力を省いた（既読など）。**未配送という意味ではない** |
 
 `ts_unix` は入力を確認した時刻か最後の試行の時刻で、`unknown` では `null` です。記録は最後の試行から約7日で消えます。この欄が無い古い Dashboard は `unknown` として扱ってください。
+
+## GET `/api/mail/terminal-delivery`
+
+```bash
+curl -s 'http://127.0.0.1:8770/api/mail/terminal-delivery?of=WindyFermi:8452&of=Parent:8453'
+```
+
+上の `terminal_delivery` を、いくつもの Mail についてまとめて読みます。`of` は `宛先:Mail の番号` で、組の数だけ繰り返します。response は `{ok, deliveries}` で、`deliveries` は渡した順に `{recipient, id, state, ts_unix}` を並べます。番号の Mail があるかは調べないので、無い番号も `unknown` です。`of` が無い、または形が違うときは HTTP 400 です。この口が無い古い Dashboard は HTTP 404 を返します。
 
 ## GET `/api/mail/topic`
 
