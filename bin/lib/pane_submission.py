@@ -1040,8 +1040,11 @@ def _discard_unsubmitted_slash(command, admit, pane, before, text):
 
 def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=None,discard_unsubmitted=False,
            prepare_mcp=False,on_owned_draft=None,on_trace=None,on_draft_failure=None,retry_pending=False,
-           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False):
-    """Watcher path. Refused means a prompt was never pasted."""
+           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False,busy=None):
+    """Watcher path. Refused means a prompt was never pasted.
+
+    With ``require_idle``, ``busy(lines)`` also judges the last captured screens.
+    """
     timeout = DRAFT_PROBE_TIMEOUT if retry_pending else TIMEOUT
     end = time.monotonic() + timeout if deadline is None else deadline
     fd=None
@@ -1075,10 +1078,15 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
 
     def capture_input(*, verify=False):
         options = {'verify': True} if verify else {}
-        if on_draft_failure is not None:
+        if on_draft_failure is not None or busy is not None:
             options['on_frame'] = remember_frame
         view = capture(command, pane, **options)
         return confirm_wrapped_editor(view) if needs_wrapped_editor(view, text) else view
+
+    def turn_began(view):
+        """Judge the frame just captured; the earlier admission may be out of date."""
+        return require_idle and bool(view.running or view.codex_queue_hint
+                                     or busy is not None and busy(draft_frame[1]))
 
     def capture_draft(identity):
         view = capture_input()
@@ -1260,6 +1268,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                     return defer('refused', 'antigravity_mcp_preparing')
                 if current.compacting:
                     return defer('refused', 'editor_compacting')
+                if turn_began(current):
+                    return defer('refused', 'agent_working')
                 if not current.empty or not current.allows_paste(text):
                     return defer('refused', 'editor_changed')
                 if output_generation_lost(current):
@@ -1347,17 +1357,22 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                           if confirmed_draft(view) or problem == 'completion-mismatch' or selection_key else None)
                 if choice is not None and choice==previous:
                     if not admit():
-                        return defer('unknown', 'pane_changed')
+                        view = capture_input() if require_idle else None
+                        return defer('unknown', 'agent_working' if view and turn_began(view) else 'pane_changed')
                     if time.monotonic()>=end:
                         return defer('unknown', 'submission_deadline')
                     prior_view = view
-                    view=capture_input(verify=guarded_input or view.selected)
+                    view=capture_input(verify=guarded_input or view.selected or require_idle)
                     if not view or view.identity!=before.identity:
                         return defer('unknown', 'pane_changed')
                     if output_generation_lost(view):
                         return defer('unknown', 'completion_generation_unavailable')
                     latest=view
                     remember_claude_paste(view)
+                    if turn_began(view):
+                        # Leave our text. Keys the person typed may not be
+                        # drawn yet, so erasing it could erase theirs too.
+                        return defer('unknown', 'agent_working')
                     if navigated is not None:
                         if not _picker_effect_guarded(navigated, view):
                             return defer('unknown', 'completion_generation_unavailable')
@@ -1402,6 +1417,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                             key = 'Tab' if view.codex_queue_hint else 'C-m'
                             args = (observed_key_command(pane, view, key, picker_before=prior_view, picker_text=text)
                                     if guarded_input or view.selected
+                                    or require_idle and view.has_output_generation
                                     else ['send-keys', '-t', pane, key])
                             if args is None:
                                 return defer('unknown', 'completion_generation_unavailable')
