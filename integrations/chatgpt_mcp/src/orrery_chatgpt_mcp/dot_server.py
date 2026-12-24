@@ -29,6 +29,7 @@ from .dot_events import (
     set_pause,
 )
 from .dot_notify import NotifyWebhookConfig, NotifyWebhookSender
+from .dot_spawn import SpawnSettings
 from .model import (
     Dashboard,
     DashboardError,
@@ -84,6 +85,7 @@ def _default_provider(
     dashboard: Dashboard,
     broker: DotEventBroker | None,
     enable_send: bool,
+    spawn: SpawnSettings | None = None,
 ):
     try:
         from .dot_tools import create_provider
@@ -91,7 +93,7 @@ def _default_provider(
         has_binding = bool(os.environ.get("ORRERY_DOT_BINDING_PATH")) or (
             config.state_dir / "dot-binding.json"
         ).exists()
-        if enable_send or has_binding:
+        if enable_send or spawn is not None or has_binding:
             raise ConfigurationError(
                 "dot_tools is required when send or a dot binding is configured"
             ) from exc
@@ -101,6 +103,7 @@ def _default_provider(
         dashboard,
         enable_send=enable_send,
         event_broker=broker,
+        spawn=spawn,
     )
 
 
@@ -124,6 +127,7 @@ class DotGateway:
         tool_provider: Any = None,
         broker: DotEventBroker | None = None,
         enable_send: bool = False,
+        spawn: SpawnSettings | None = None,
         events_enabled: bool = True,
         notify_config: NotifyWebhookConfig | None = None,
         notify_sender: Any = None,
@@ -155,7 +159,7 @@ class DotGateway:
         self.provider = (
             tool_provider
             if tool_provider is not None
-            else _default_provider(config, self.dashboard, outbox_broker, enable_send)
+            else _default_provider(config, self.dashboard, outbox_broker, enable_send, spawn)
         )
         self.read_only = bool(getattr(self.provider, "read_only", True))
         self.auth_mode = getattr(config, "auth_mode", "pairing")
@@ -628,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(read_secret(config))
             return 0
         read_secret(config)
+        spawn = SpawnSettings.from_env(env)
         if args.cmd == "check":
             view = snapshot(
                 Dashboard(config.dashboard_url),
@@ -703,6 +708,7 @@ def main(argv: list[str] | None = None) -> int:
         gateway = DotGateway(
             config,
             enable_send=enable_send,
+            spawn=spawn,
             events_enabled=events_enabled,
             notify_config=notify_config,
         )
