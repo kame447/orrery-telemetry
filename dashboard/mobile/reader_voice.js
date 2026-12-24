@@ -379,7 +379,6 @@
   }
   function prepareSpeech(s){
    s.preparing=true;s.epoch=s.generation;
-   void loadVoices(s);
    capture(s,'pause');status(s,'Starting');s.ws.send('tts:on');
   }
   async function deliver(s,value){
@@ -468,30 +467,11 @@
    if(text)found.push(text);
    return found;
   }
-  // The same voice as in the cockpit: the one a person chose, the one in the
-  // agent's name, or Preston. Only voices that this session's cockpit listed
-  // count. An older cockpit lists none and refuses the longer key.
-  function speaker(s){
-   const {name,remote}=reader.speaker(),{off,own}=s.voices||{},demo=window.OrreryDemo;
-   const base=name.split('@',1)[0];
-   // Demo hides a name only when the person added it to the hidden words.
-   if(demo?.on&&demo.mask?.(base)!==base||off===true||!s.scientists?.length)return 'Preston';
-   // A choice is for an agent on this machine. Another may have the same name.
-   const chosen=remote||name!==base||!Array.isArray(own)?null:own.find(row=>row?.[0]===base)?.[1];
-   const wanted=chosen??s.scientists.filter(x=>base.endsWith(x)).sort((a,b)=>b.length-a.length)[0];
-   return wanted&&s.scientists.includes(wanted)?'Preston+'+wanted:'Preston';
-  }
-  async function loadVoices(s){
-   try{
-    const response=await fetch('/view/voice/voices',{credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer'});
-    if(response.ok)s.voices=await response.json();
-   }catch(_){}                                      // The name still gives a voice.
-  }
   function speak(s,text){
    reader.playback(null);
    s.speech=true;s.caption=text;s.used=Date.now();
    s.ws.send('reply');boundary(s,'playback','pause');
-   s.ws.send('tts:say:'+speaker(s)+':'+s.caption);watchClip(s);
+   s.ws.send('tts:say:Preston:'+s.caption);watchClip(s);
   }
   // Reads every reply to one prompt in order, until the next question or the
   // end of the agent's turn. A reply counts as read when its playback ends.
@@ -647,7 +627,6 @@
    if(event.tts){
     if(!s.chat||event.epoch!==undefined&&event.epoch!==s.epoch)return;
     if(event.tts==='ready'){
-     s.scientists=Array.isArray(event.scientists)?event.scientists.filter(x=>/^[A-Za-z]{2,32}$/.test(x)):[];
      s.marks=event.marks===true;s.hearing=false;
      if(s.marks)s.ws.send('mark:1');
      settled(s);
