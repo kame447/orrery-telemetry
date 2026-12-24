@@ -2774,7 +2774,11 @@ def _observed_local_hook_trust(home: Path, cwd: Path) -> list[dict]:
     binary = os.environ.get("AGENTSTACK_CODEX_BIN") or shutil.which("codex")
     if not binary:
         return []
-    with api["AppServer"](binary, home, cwd, timeout=5) as server:
+    environment = dict(os.environ)
+    if (home / "account.json").is_file():  # a named account gets no inherited key
+        for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+            environment.pop(key, None)
+    with api["AppServer"](binary, home, cwd, timeout=5, environment=environment) as server:
         reply = server.request("hooks/list", {"cwds": [str(cwd)]})
     data = reply.get("data")
     if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0].get("hooks"), list):
@@ -3417,12 +3421,16 @@ def _build_home_unlocked(
         # Resolve the destination directory while retaining the lexical alias.
         hook_target = os.fspath(home.parent.resolve(strict=True) / home.name / "hooks.json")
         user_hook_paths = source_paths | aliases | {hook_target, os.fspath(home.absolute() / "hooks.json")}
-        config_text = _inherit_parent_hook_trust(config_text, runtime_dir, parent_agent,
-                                                 child, project_key, runner, user_hook_paths=user_hook_paths)
+        # A parent's approvals belong to its account, never to a named one.
+        if not os.environ.get("AGENTSTACK_NAMED_CODEX_HOME"):
+            config_text = _inherit_parent_hook_trust(config_text, runtime_dir, parent_agent,
+                                                     child, project_key, runner, user_hook_paths=user_hook_paths)
         config = _toml().loads(config_text)
         if generated_source is not None:
             _refresh_generated_user_hook_state(config, user_hook_paths, source_home if source_paths else None)
-        _prefer_current_user_plugin_trust(config, source, work_dir)
+        # The same applies to the default account's approval of a shared plugin cache.
+        if not os.environ.get("AGENTSTACK_NAMED_CODEX_HOME"):
+            _prefer_current_user_plugin_trust(config, source, work_dir)
         previous = None
         if home.exists():
             previous = _checked_home_config(
