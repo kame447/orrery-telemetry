@@ -238,6 +238,8 @@ and stop; do not change settings or invent another messaging path.
   they arrived, and a human then has to press Enter for you.
 - Long task text goes in a file the child can read; the message carries the
   path and a two-line summary.
+- When you start a task requested by Mail, call `acknowledge_message` once
+  with its message ID so the sender sees it was taken up.
 
 ## Waiting For Replies
 
