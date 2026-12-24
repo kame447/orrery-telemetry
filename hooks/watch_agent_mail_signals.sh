@@ -191,7 +191,8 @@ print(message.get("id") or "")
 print(message.get("from") or "unknown")
 # A tab is echoed as four spaces by Claude and one by Codex. Render it
 # before pasting so a later scan can compare the exact notification again.
-print((message.get("subject") or "(no subject)")[:80].replace("\t", " "))
+# A line break would shift every field after it.
+print(" ".join((message.get("subject") or "(no subject)")[:80].replace("\t", " ").splitlines()))
 print(message.get("importance") or "normal")
 print(int(st.st_mtime))
 # Use the same source-character limit as the server and proxy. Flatten after
@@ -482,7 +483,7 @@ try:
         entry["terminal"] = True
     if result == "success" or entry.get("terminal") or not reason:
         entry.pop("editor_blocked_since_epoch", None)
-    elif reason in {"editor_not_empty", "editor_waiting", "draft_not_confirmed", "enter_not_confirmed", "enter_failed", "prior_delivery_unconfirmed", "notice_will_not_fit"}:
+    elif reason in {"editor_not_empty", "editor_waiting", "input_not_found", "draft_not_confirmed", "enter_not_confirmed", "enter_failed", "prior_delivery_unconfirmed", "notice_will_not_fit"}:
         entry.setdefault("editor_blocked_since_epoch", now)
     if result == "success" or entry.get("terminal"):
         entry.pop("editor_handoff_epoch", None)
@@ -1038,6 +1039,9 @@ deliver_worker() {
     else
         prompt="ORRERY Mail notification: message${notice_id} from ${from} [${importance}]: ${subject}. Please call the ORRERY Mail fetch_inbox tool to read it (pass include_bodies=true)."
     fi
+    if [[ "$(run_to "$TMUX_TIMEOUT" tmux show-options -qv -t "=$session_name:" @orrery-resumed 2>/dev/null)" == 1 ]]; then
+        prompt+=" [ORRERY: you were closed and resumed. Your file reservations have ended; reserve files again before you edit.]"
+    fi
 
     # 本文は bracketed paste で渡す。send-keys -l は 1 文字ずつの打鍵として届くため、
     # 受け側の読み取りが遅れる（機械の飽和など）と本文と C-m が同じ読み取りに入り、
@@ -1168,6 +1172,7 @@ deliver_worker() {
     esac
     state_mark_result "$agent_name" "$msg_key" "success" "$delivered_by"
     release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+    run_to "$TMUX_TIMEOUT" tmux set-option -qu -t "=$session_name:" @orrery-resumed 2>/dev/null || true
     log "  Injected notification into '$agent_name' (session: $session_name)"
     # Per-message files are watcher-owned (each represents one delivery); unlink
     # them on success, keeping the recipient directory's inotify watch. Legacy

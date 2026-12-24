@@ -15,7 +15,7 @@ from dashboard import mobile_relay as relay
 
 @contextmanager
 def serving(server):
-    worker=threading.Thread(target=server.serve_forever,daemon=True)
+    worker=threading.Thread(target=server.serve_forever,kwargs={'poll_interval': 0.02},daemon=True)
     worker.start()
     try:yield server.server_address[1]
     finally:
@@ -676,6 +676,7 @@ def test_hung_agents_read_times_out_and_other_requests_get_the_cached_snapshot()
         return {'agents': [{'name': 'Alpha', 'last_active': clock[0]}]}
 
     with snapshot_reader(read_agents) as (port, store):
+        store._swr = False  # Exercise the synchronous blocking refresh timeout path.
         store.clock = lambda: clock[0]
         status, _, body = request(port)
         assert status == 200
@@ -819,6 +820,7 @@ def test_only_allowlisted_fixed_portraits_get_private_caching(reader):
         ('/portraits/NotAnAsset.png', 404),
         ('/portraits/Curie.png?v=1', 404),
         ('/icons/orbit-192.png', 200),
+        ('/icons/orbit-badge-96.png', 200),
     ):
         status, headers, _ = request(port, path)
         assert status == expected and headers['Cache-Control'] == 'no-store'
@@ -921,9 +923,15 @@ def test_shortcut_root_document_navigation_accepts_only_the_authenticated_shell(
     expected=expected.replace('<title>ORRERY</title>','<title>ORRERY · viewer</title>').replace(
         'name="apple-mobile-web-app-title" content="ORRERY"',
         'name="apple-mobile-web-app-title" content="ORRERY · viewer"').encode('utf-8')
+    import re
+    stripped = re.sub(rb'\?v=[0-9a-f]{12}(?=["\'])', b'', body) if method=='GET' else b''
     assert headers['Content-Type']=='text/html; charset=utf-8'
-    assert int(headers['Content-Length'])==len(expected)
-    assert body==(expected if method=='GET' else b'')
+    if method=='GET':
+        assert re.search(rb'src="/mobile\.js\?v=[0-9a-f]{12}"', body)
+        assert stripped==expected
+    else:
+        assert body==b''
+    assert int(headers['Content-Length'])>=len(expected)
     assert headers['Cache-Control']=='no-store' and headers['Content-Security-Policy']==relay.SHELL_CSP
     assert headers['X-Frame-Options']=='DENY' and store.calls==calls==[]
 
@@ -1117,7 +1125,7 @@ def test_terminal_flags_require_policy_acknowledgement_without_starting_listener
     assert relay.main(['--check','--enable-terminal','--phone-policy-reviewed',*base])==0
 
 
-@pytest.mark.parametrize('api,supported,valid',[(31,'legacy-managed-pane',True),(34,'fresh-managed-pane',True),
+@pytest.mark.parametrize('api,supported,valid',[(31,'legacy-managed-pane',True),(34,'fresh-managed-pane',False),
     (31,'fresh-managed-pane',False),(34,'legacy-managed-pane',False),(33,'fresh-managed-pane',False)])
 def test_input_profiles_keep_identity_selectors_separate_and_targets_exact(api,supported,valid):
     from dashboard.mobile_input import InputClient,InputUnavailable,CONTRACT
@@ -1126,27 +1134,19 @@ def test_input_profiles_keep_identity_selectors_separate_and_targets_exact(api,s
     def post(operation,data):
         calls.append((operation,json.loads(data)))
         if operation=='capability':return dict(contract=CONTRACT,api=api,supported=supported,ack='tmux-command-accepted',epoch='b'*32,enabled=True)
-        return dict(contract=CONTRACT,epoch='b'*32,truncated=False,targets=[dict(name='Alpha',pane_label='Window 0 · pane 0',choice='c'*64,**(ref if api==34 else {}))])
+        return dict(contract=CONTRACT,epoch='b'*32,truncated=False,targets=[dict(name='Alpha',pane_label='Window 0 · pane 0',choice='c'*64)])
     client._post=post
     if not valid:
         with pytest.raises(InputUnavailable):client.call('capability')
         return
     client.call('capability')
     selector=dict(epoch='b'*32,name='Alpha',**ref)
-    if api==31:
-        with pytest.raises(InputUnavailable):client.call('targets',selector)
-        assert len(calls)==1
-        assert client.call('targets',dict(epoch='b'*32,name='Alpha'))['targets'][0]['name']=='Alpha'
-    else:
-        assert all(client.call('targets',selector)['targets'][0][k]==v for k,v in ref.items())
-        with pytest.raises(InputUnavailable):client.call('targets',dict(selector,mail_agent_id=8))
-        before=len(calls)
-        for bad in [dict(selector,mail_agent_id=True),dict(selector,owner='other'),dict(epoch='b'*32,name='Alpha',mail_instance_id='a'*32)]:
-            with pytest.raises(InputUnavailable):client.call('targets',bad)
-        assert len(calls)==before
+    with pytest.raises(InputUnavailable):client.call('targets',selector)
+    assert len(calls)==1
+    assert client.call('targets',dict(epoch='b'*32,name='Alpha'))['targets'][0]['name']=='Alpha'
 
 
-@pytest.mark.parametrize('case',['fresh','legacy','unknown','changed-id'])
+@pytest.mark.parametrize('case',['legacy','unknown'])
 def test_real_terminal_javascript_pins_mail_ref_through_review_and_once_send(case):
     from pathlib import Path
     import subprocess
@@ -1172,14 +1172,14 @@ q('#selected-name').textContent='Masked display name';
 q('#agent-picker').value='Alpha';
 const doc={querySelector:q,querySelectorAll:()=>[],createElement:t=>new Element(t),createElementNS:(ns,t)=>new Element(t),addEventListener(){},hidden:false,activeElement:new Element()};
 const timers=new Map();let timer=0;
-function target(){return {name:'Alpha',pane_label:'Window 0 · pane 0',choice:'c'.repeat(64),revision:'d'.repeat(64),...(kind==='legacy'?{}:ids)};}
+function target(){return {name:'Alpha',pane_label:'Window 0 · pane 0',choice:'c'.repeat(64),revision:'d'.repeat(64)};}
 const context={document:doc,console,TextEncoder,AbortController,MutationObserver:class{observe(){}},innerHeight:900,
  setTimeout(fn){timers.set(++timer,fn);return timer;},clearTimeout(id){timers.delete(id);},
  fetch:async(url,options)=>{const operation=url.split('/').pop(),payload=options.body?JSON.parse(options.body):null;calls.push({operation,payload});
  let value={contract:'orrery-mobile-pane-v1',epoch:'b'.repeat(32)};
- if(!payload)value={...value,api:kind==='legacy'?31:34,supported:kind==='legacy'?'legacy-managed-pane':'fresh-managed-pane',enabled:true,ack:'tmux-command-accepted'};
+ if(!payload)value={...value,api:31,supported:'legacy-managed-pane',enabled:true,ack:'tmux-command-accepted'};
  else if(operation==='targets')value={...value,targets:[target()],truncated:false};
- else if(operation==='preview')value={...value,target:{...target(),...(kind==='changed-id'?{mail_agent_id:8}:{})},text:'selected terminal',observed_at:1};
+ else if(operation==='preview')value={...value,target:target(),text:'selected terminal',observed_at:1};
  else value={...value,target:target(),intent:'e'.repeat(64),state:operation==='prepare'?'prepared':kind==='unknown'?'unknown':'accepted',
    ...(operation==='prepare'?{text:payload.text,expires_in:30,confirmation:'f'.repeat(64)}:{})};
  return {ok:true,text:async()=>JSON.stringify(value)};}};
@@ -1193,10 +1193,8 @@ function button(label){const visit=n=>{if(n.tag==='button'&&n.textContent===labe
  await context.OrreryMobileTerminal.open('Alpha',context.OrreryMobileIdentity.forName('Alpha'));await settle();
 const selected=calls.find(c=>c.operation==='targets').payload;
  assert.equal(selected.name,'Alpha');assert.equal('owner' in selected,false);
- if(kind!=='legacy'){assert.equal(selected.mail_instance_id,ids.mail_instance_id);assert.equal(selected.mail_agent_id,ids.mail_agent_id);}
- else assert.equal('mail_instance_id' in selected,false);
- if(kind==='changed-id'){assert.equal(calls.some(c=>c.operation==='prepare'),false);assert.ok(q('#terminal-review').disabled);}
- else{
+ assert.equal('mail_instance_id' in selected,false);
+ {
   const field=q('#terminal-text');field.value='literal selected input';field.oninput();assert.equal(q('#terminal-review').disabled,false);
   await q('#terminal-review').onclick();await settle();assert.ok(button('Send once'));
   await button('Send once').onclick();await settle();
@@ -1210,8 +1208,7 @@ const selected=calls.find(c=>c.operation==='targets').payload;
  await mailTo.onclick();await settle();
  const mailSelector=calls.filter(c=>c.operation==='targets').at(-1).payload;
  assert.equal(mailSelector.name,'Beta');
- if(kind!=='legacy'){assert.equal(mailSelector.mail_instance_id,ids.mail_instance_id);assert.equal(mailSelector.mail_agent_id,8);}
- else assert.equal('mail_agent_id' in mailSelector,false);
+ assert.equal('mail_agent_id' in mailSelector,false);
  console.log(JSON.stringify({case:kind,targets:selected,commits:calls.filter(c=>c.operation==='commit').length,ok:true}));
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''.replace('SOURCE',json.dumps(source)).replace('CASE',json.dumps(case))
@@ -1842,6 +1839,7 @@ def test_atomic_record_and_observe_generation_prevent_concurrent_instance_races(
     with serving(ThreadingHTTPServer(('127.0.0.1', 0), Backend)) as upstream_port:
         config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443', upstream_port=upstream_port)
         server = relay.make_server(config, test_port=0)
+        server.mobile_store._swr = False  # Scenario 1 expects synchronous refresh publication.
         server.mobile_store.clock = lambda: clock[0]
         server.mobile_mail.clock = lambda: clock[0]
         with serving(server) as port:
@@ -1876,6 +1874,7 @@ def test_atomic_record_and_observe_generation_prevent_concurrent_instance_races(
     with serving(ThreadingHTTPServer(('127.0.0.1', 0), Backend)) as upstream_port:
         config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443', upstream_port=upstream_port)
         server = relay.make_server(config, test_port=0)
+        server.mobile_store._swr = False  # Scenario 2 expects synchronous refresh publication.
         server.mobile_store.clock = lambda: clock[0]
         server.mobile_mail.clock = lambda: clock[0]
         paused_a = threading.Event()
@@ -1982,6 +1981,7 @@ def test_inflight_mail_page_survives_same_scope_poll_and_rejects_cross_instance_
     with serving(ThreadingHTTPServer(('127.0.0.1', 0), Backend)) as upstream_port:
         config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443', upstream_port=upstream_port)
         server = relay.make_server(config, test_port=0)
+        server.mobile_store._swr = False  # Case 1/2 expect synchronous snapshot publication.
         server.mobile_store.clock = lambda: clock[0]
         server.mobile_mail.clock = lambda: clock[0]
         with serving(server) as port:
@@ -2102,6 +2102,7 @@ def test_inflight_mail_page_rejected_when_new_instance_snapshot_has_mail_503():
     with serving(ThreadingHTTPServer(('127.0.0.1', 0), Backend)) as upstream_port:
         config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443', upstream_port=upstream_port)
         server = relay.make_server(config, test_port=0)
+        server.mobile_store._swr = False  # Expects synchronous instance-B mail-503 publication.
         server.mobile_store.clock = lambda: clock[0]
         server.mobile_mail.clock = lambda: clock[0]
         with serving(server) as port:
@@ -2461,15 +2462,15 @@ def test_mobile_input_mail_identity(instance):
     valid = instance in ("ab" * 16, "12345678-9abc-4def-8123-456789abcdef")
     ref = dict(name="QuietBohr", mail_agent_id=7, mail_instance_id=instance)
     payload = dict(ref, epoch="a" * 32)
-    assert request_fields("targets", payload, fresh=True) is valid
+    assert request_fields("targets", payload, instance_identity=True) is valid
     assert request_fields("session", dict(payload, action="view")) is valid
     assert not request_fields("session", dict(payload, action="view", epoch="12345678-9abc-4def-8123-456789abcdef"))
     target = dict(ref, pane_label="sample", choice="a" * 64, revision="b" * 64)
     if valid:
-        assert _public_target(target, fresh=True) == target
+        assert _public_target(target, instance_identity=True) == target
     else:
         with pytest.raises(InputUnavailable):
-            _public_target(target, fresh=True)
+            _public_target(target, instance_identity=True)
 
 
 @pytest.mark.parametrize(
@@ -2481,7 +2482,7 @@ def test_mobile_input_mail_identity(instance):
         (31, 'legacy-managed-pane', {'instance_identity': 1}, False, False),
         (31, 'legacy-managed-pane', {'instance_identity': 'true'}, False, False),
         (31, 'legacy-managed-pane', {'instance_identity': None}, False, False),
-        (34, 'fresh-managed-pane', {}, True, False),
+        (34, 'fresh-managed-pane', {}, False, False),
         (34, 'fresh-managed-pane', {'instance_identity': True}, False, False),
         (34, 'fresh-managed-pane', {'instance_identity': False}, False, False),
     ],
@@ -2763,7 +2764,6 @@ def test_legacy_instance_identity_relay_and_client_end_to_end(instance_id):
         'image_mismatched_ids',
         'file_mismatched_ids',
         'normal_preview_unexpected_ids',
-        'fresh_with_header_non_regression',
     ],
 )
 def test_legacy_instance_identity_fail_closed_validation(case):
@@ -2786,9 +2786,6 @@ def test_legacy_instance_identity_fail_closed_validation(case):
         payload = json.loads(data)
         calls.append((operation, payload, kwargs))
         if operation == 'capability':
-            if case == 'fresh_with_header_non_regression':
-                return {'contract': CONTRACT, 'api': 34, 'supported': 'fresh-managed-pane',
-                        'enabled': True, 'ack': 'tmux-command-accepted', 'epoch': epoch}
             extra = {} if case in {'old_bridge_ignores_header', 'unmigrated_legacy_rejects_targets_ids'} else {'instance_identity': True}
             return {'contract': CONTRACT, 'api': 31, 'supported': 'legacy-managed-pane',
                     'enabled': True, 'ack': 'tmux-command-accepted', 'epoch': epoch, **extra}
@@ -2849,13 +2846,6 @@ def test_legacy_instance_identity_fail_closed_validation(case):
         with pytest.raises(InputUnavailable, match='input_request_invalid'):
             client.call('targets', {'epoch': epoch, 'name': 'Alpha', **ref})
         assert len(calls) == 1
-        return
-    if case == 'fresh_with_header_non_regression':
-        assert client.fresh is True and client.instance_identity is False
-        res = client.call('targets', {'epoch': epoch, 'name': 'Alpha', **ref}, instance_identity=True)
-        assert res['targets'][0]['mail_agent_id'] == 7
-        assert client.call('targets', {'epoch': epoch, 'name': 'Alpha', **ref})['targets'][0]['mail_agent_id'] == 7
-        assert client.call('preview', {'epoch': epoch, 'choice': choice})['target']['mail_agent_id'] == 7
         return
     if case in {'targets_missing_one_field', 'targets_invalid_agent_id', 'targets_uppercase_uuid'}:
         bad = {'epoch': epoch, 'name': 'Alpha', **ref}
@@ -3174,8 +3164,8 @@ def test_legacy_instance_identity_late_capability_does_not_rollback():
                 phase[0] = 'fast'
                 slow_started.set()
                 assert slow_release.wait(3)
-                # Old capability arrives late without instance_identity and with old epoch/api=34.
-                return {'contract': CONTRACT, 'api': 34, 'supported': 'fresh-managed-pane',
+                # Old capability arrives late without instance_identity and with old epoch.
+                return {'contract': CONTRACT, 'api': 31, 'supported': 'legacy-managed-pane',
                         'enabled': True, 'ack': 'tmux-command-accepted', 'epoch': epoch_1}
             if phase[0] == 'slow_same_epoch':
                 phase[0] = 'fast'
@@ -3218,7 +3208,7 @@ def test_legacy_instance_identity_late_capability_does_not_rollback():
     try:
         assert slow_started.wait(3)
         cap_new = client.call('capability')
-        assert cap_new['epoch'] == epoch_2 and client.instance_identity is True and client.fresh is False
+        assert cap_new['epoch'] == epoch_2 and client.instance_identity is True
         client.call('targets', {'epoch': epoch_2, 'name': 'Alpha', **ref})
         client.call('preview', {'epoch': epoch_2, 'choice': choice_2})
         client.call('prepare', {'epoch': epoch_2, 'choice': choice_2, 'revision': revision_2, 'text': 'hi'})
@@ -3227,7 +3217,6 @@ def test_legacy_instance_identity_late_capability_does_not_rollback():
         worker.join(3)
     assert outcome == [('err', 'input_epoch_changed')]
     assert client.epoch == epoch_2
-    assert client.fresh is False
     assert client.instance_identity is True
     assert choice_2 in client.identity_targets and intent_2 in client.identity_intents
 
@@ -3596,3 +3585,304 @@ def test_queue_reply_may_name_why_it_was_refused(extra, accepted):
             with pytest.raises(InputUnavailable, match='input_response_invalid'):
                 client.call('queue', request)
     assert seen == ['1']
+
+
+def test_static_assets_use_no_cache_etag_304_and_gzip_while_apis_stay_no_store(reader):
+    import gzip
+
+    port, _store = reader
+    base_headers = {'Host': 'viewer.example.ts.net:9443', 'Tailscale-User-Login': 'owner@example.test'}
+    status, headers, raw_js = request(port, '/mobile.js', headers=base_headers)
+    assert status == 200
+    assert headers['Cache-Control'] == 'no-cache'
+    assert headers.get('ETag')
+    assert 'Accept-Encoding' in headers.get('Vary', '')
+    assert 'Content-Encoding' not in headers
+    etag = headers['ETag']
+
+    # Matching If-None-Match returns 304 with empty body and keeps ETag/Cache-Control.
+    status_304, headers_304, body_304 = request(port, '/mobile.js', headers={**base_headers, 'If-None-Match': etag})
+    assert status_304 == 304 and body_304 == b''
+    assert headers_304['Cache-Control'] == 'no-cache' and headers_304['ETag'] == etag
+
+    # gzip requested returns smaller valid gzip payload.
+    status_gz, headers_gz, body_gz = request(port, '/mobile.js', headers={**base_headers, 'Accept-Encoding': 'gzip'})
+    assert status_gz == 200 and headers_gz.get('Content-Encoding') == 'gzip'
+    assert gzip.decompress(body_gz) == raw_js and len(body_gz) < len(raw_js)
+
+    # Fonts get no-cache + ETag + 304, never re-gzipped.
+    status_f, headers_f, _ = request(port, '/fonts/fraunces-normal.woff2', headers={**base_headers, 'Accept-Encoding': 'gzip'})
+    assert status_f == 200 and headers_f['Cache-Control'] == 'no-cache'
+    assert headers_f.get('ETag') and 'Content-Encoding' not in headers_f
+    status_f304, _, body_f304 = request(port, '/fonts/fraunces-normal.woff2', headers={**base_headers, 'If-None-Match': headers_f['ETag']})
+    assert status_f304 == 304 and body_f304 == b''
+
+    # /network.css also gets no-cache + ETag + gzip.
+    status_css, headers_css, body_css = request(port, '/network.css', headers={**base_headers, 'Accept-Encoding': 'gzip'})
+    assert status_css == 200 and headers_css['Cache-Control'] == 'no-cache'
+    assert headers_css.get('ETag') and headers_css.get('Content-Encoding') == 'gzip'
+    assert len(gzip.decompress(body_css)) > len(body_css)
+
+    # /view/snapshot stays no-store, supports gzip when requested (and payload >= GZIP_MIN_BYTES).
+    orig_snapshot = _store.snapshot
+    _store.snapshot = lambda window: {
+        **orig_snapshot(window),
+        'agents': [{'name': f'Agent{i}', 'state': 'run', 'running': True} for i in range(40)],
+    }
+    try:
+        status_snap, headers_snap, body_snap = request(port, '/view/snapshot?window=day', headers={**base_headers, 'Accept-Encoding': 'gzip'})
+        assert status_snap == 200 and headers_snap['Cache-Control'] == 'no-store'
+        assert 'Accept-Encoding' in headers_snap.get('Vary', '')
+        assert headers_snap.get('Content-Encoding') == 'gzip'
+        assert json.loads(gzip.decompress(body_snap))['schema'] == 1
+    finally:
+        _store.snapshot = orig_snapshot
+
+    # Shell HTML stays no-store.
+    status_root, headers_root, _ = request(port, '/', headers=base_headers)
+    assert status_root == 200 and headers_root['Cache-Control'] == 'no-store'
+
+
+def test_maybe_warm_snapshot_waits_for_fresh_roster_and_joins_inflight_swr():
+    import threading
+    inst = 'a' * 32
+    clock = [100.0]
+    names = ['Agent001']
+    agents_calls = [0]
+    release = threading.Event()
+    started = threading.Event()
+
+    def fetch(key):
+        if key == 'agents':
+            agents_calls[0] += 1
+            if agents_calls[0] == 2:
+                started.set()
+                release.wait(5.0)
+            return {
+                'scope_mode': 'instance', 'mail_instance_id': inst,
+                'agents': [
+                    {'name': n, 'running': True, 'state': 'run', 'act_state': 'work',
+                     'last_active': clock[0], 'mail_instance_id': inst, 'mail_agent_id': idx + 1}
+                    for idx, n in enumerate(names)
+                ],
+            }
+        if key == 'graph':
+            return {'scope_mode': 'instance', 'mail_instance_id': inst, 'nodes': [], 'spawn': [], 'degraded': False}
+        if key == 'mail:day':
+            return {'status': 'available', 'window': 'day', 'scope_mode': 'instance', 'mail_instance_id': inst,
+                    'scope': 'b' * 32, 'next_cursor': None, 'edges': [], 'events': [],
+                    'events_truncated': False, 'edges_truncated': False, 'degraded': False}
+        raise ValueError(key)
+
+    store = relay.SnapshotStore(fetch, clock=lambda: clock[0], refresh_seconds=10, stale_while_revalidate=True)
+    srv = relay.ReaderServer.__new__(relay.ReaderServer)
+    srv.mobile_store = store
+    srv._warm_lock = threading.Lock()
+    srv._warmed_at = {}
+
+    # Initial warm sees Agent001 only.
+    srv._maybe_warm_snapshot('day')
+    assert srv.mobile_store.known_name('Agent001') is True
+
+    # A new agent spawns and the previous snapshot is now stale.
+    names.append('Agent002')
+    clock[0] += 60.0
+    srv._warmed_at = {'day': 0.0}
+
+    # Start an in-flight SWR background refresh first.
+    swr_snap = store.snapshot('day')
+    assert swr_snap.get('refreshing') is True
+    assert started.wait(3.0)
+
+    # _maybe_warm_snapshot must JOIN that single in-flight refresh (not start a 2nd one)
+    # and wait until Agent002 is present in the published roster.
+    worker_done = threading.Event()
+    def call_warm():
+        srv._maybe_warm_snapshot('day')
+        worker_done.set()
+
+    t = threading.Thread(target=call_warm)
+    t.start()
+    assert not worker_done.wait(0.15)
+    release.set()
+    t.join(3.0)
+    assert worker_done.is_set()
+    assert agents_calls[0] == 2
+    assert srv.mobile_store.known_name('Agent002') is True
+
+
+def test_agent_identity_endpoint_verifies_fresh_live_row_and_rejects_ambiguous_or_missing():
+    inst_uuid = '11223344-5566-7788-9900-aabbccddeeff'
+    inst_hex = inst_uuid.replace('-', '')
+    calls = []
+    mode = ['ok']
+
+    class FakeUpstreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            calls.append(self.path)
+            if self.path != '/api/agents?scope=live':
+                self.send_response(404); self.end_headers(); return
+            if mode[0] == 'error':
+                self.send_response(500); self.end_headers(); return
+            if mode[0] == 'project':
+                payload = {'scope_mode': 'project', 'agents': [{'name': 'Alpha', 'mail_agent_id': 7}]}
+            elif mode[0] == 'duplicate':
+                payload = {'scope_mode': 'instance', 'mail_instance_id': inst_uuid, 'retired': [],
+                           'agents': [{'name': 'Alpha', 'mail_agent_id': 7}, {'name': 'Alpha', 'mail_agent_id': 8}]}
+            elif mode[0] == 'missing_id':
+                payload = {'scope_mode': 'instance', 'mail_instance_id': inst_uuid, 'retired': [],
+                           'agents': [{'name': 'Alpha'}]}
+            elif mode[0] == 'mismatch_row_inst':
+                payload = {'scope_mode': 'instance', 'mail_instance_id': inst_uuid, 'retired': [],
+                           'agents': [{'name': 'Alpha', 'mail_instance_id': 'f' * 32, 'mail_agent_id': 7}]}
+            elif mode[0] == 'retired':
+                payload = {'scope_mode': 'instance', 'mail_instance_id': inst_uuid, 'retired': ['Alpha'],
+                           'agents': [{'name': 'Alpha', 'mail_agent_id': 7}]}
+            elif mode[0] == 'absent':
+                payload = {'scope_mode': 'instance', 'mail_instance_id': inst_uuid, 'retired': [], 'agents': []}
+            else:
+                payload = {'scope_mode': 'instance', 'mail_instance_id': inst_uuid, 'retired': [],
+                           'agents': [{'name': 'Alpha', 'mail_instance_id': inst_uuid, 'mail_agent_id': 7}]}
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(('127.0.0.1', 0), FakeUpstreamHandler)
+    up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    up_thread.start()
+    try:
+        config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443',
+                              upstream_port=upstream.server_address[1], phone_policy_reviewed=True)
+        server = relay.make_server(config, store=Store(), test_port=0)
+        headers = {'Host': 'viewer.example.ts.net:9443', 'Tailscale-User-Login': 'owner@example.test'}
+        with serving(server) as port:
+            def get(path, extra_headers=None):
+                con = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                try:
+                    con.request('GET', path, headers=headers if extra_headers is None else extra_headers)
+                    res = con.getresponse()
+                    return res.status, dict(res.getheaders()), json.loads(res.read().decode())
+                finally:
+                    con.close()
+
+            # Fresh read every time (never cached across calls), UUID normalized to 32-hex, no-store.
+            st, hdrs, body = get('/view/agent-identity?name=Alpha')
+            assert st == 200
+            assert hdrs.get('Cache-Control') == 'no-store'
+            assert body == {'ok': True, 'found': True, 'name': 'Alpha',
+                            'mail_instance_id': inst_hex, 'mail_agent_id': 7}
+            st2, _, body2 = get('/view/agent-identity?name=Alpha')
+            assert st2 == 200 and body2 == body
+            assert len(calls) == 2
+
+            # Ambiguous / missing / retired / absent -> found: False
+            for case in ('duplicate', 'missing_id', 'mismatch_row_inst', 'retired', 'absent'):
+                mode[0] = case
+                st, _, body = get('/view/agent-identity?name=Alpha')
+                assert st == 200 and body == {'ok': True, 'found': False}, case
+
+            # Non-instance scope or upstream error -> 503
+            for case in ('project', 'error'):
+                mode[0] = case
+                st, _, body = get('/view/agent-identity?name=Alpha')
+                assert st == 503 and body == {'ok': False, 'error': 'identity_unavailable'}, case
+
+            # Bad query / invalid name -> 400
+            for bad in ('/view/agent-identity', '/view/agent-identity?name=../x',
+                        '/view/agent-identity?name=Alpha&window=day'):
+                st, _, _ = get(bad)
+                assert st == 400, bad
+
+            # Unauthorized owner rejected
+            st, _, _ = get('/view/agent-identity?name=Alpha',
+                           {'Host': 'viewer.example.ts.net:9443', 'Tailscale-User-Login': 'other@example.test'})
+            assert st == 403
+    finally:
+        upstream.shutdown(); upstream.server_close(); up_thread.join(3)
+
+
+def test_versioned_static_assets_use_immutable_and_reject_mismatched_versions(tmp_path):
+    import re
+    config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443', phone_policy_reviewed=True)
+    server = relay.make_server(config, store=Store(), test_port=0)
+    headers = {'Host': 'viewer.example.ts.net:9443', 'Tailscale-User-Login': 'owner@example.test'}
+    with serving(server) as port:
+        def get(path, extra=None):
+            con = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+            try:
+                con.request('GET', path, headers={**headers, **(extra or {})})
+                res = con.getresponse()
+                return res.status, dict(res.getheaders()), res.read()
+            finally:
+                con.close()
+
+        st, hdrs, html = get('/')
+        assert st == 200 and hdrs['Cache-Control'] == 'no-store'
+        m = re.search(rb'src="(/mobile\.js\?v=([0-9a-f]{12}))"', html)
+        assert m is not None
+        js_url = m.group(1).decode('ascii')
+        st_css_m = re.search(rb'href="(/network\.css\?v=([0-9a-f]{12}))"', html)
+        assert st_css_m is not None
+
+        # Exact version gets immutable + gzip; unversioned keeps no-cache.
+        st_v, h_v, _ = get(js_url, {'Accept-Encoding': 'gzip'})
+        assert st_v == 200 and h_v['Cache-Control'] == relay.IMMUTABLE_CACHE_CONTROL
+        assert h_v.get('Content-Encoding') == 'gzip'
+        st_c, h_c, _ = get(st_css_m.group(1).decode('ascii'))
+        assert st_c == 200 and h_c['Cache-Control'] == relay.IMMUTABLE_CACHE_CONTROL
+        st_u, h_u, _ = get('/mobile.js')
+        assert st_u == 200 and h_u['Cache-Control'] == 'no-cache'
+
+        # Wrong hash serves current bytes with no-cache (never stalls or poisons immutable cache);
+        # arbitrary query is still rejected with 404.
+        bad_ver = '0' * 12 if m.group(2).decode('ascii') != '0' * 12 else '1' * 12
+        st_bad, h_bad, body_bad = get(f'/mobile.js?v={bad_ver}')
+        assert st_bad == 200 and h_bad['Cache-Control'] == 'no-cache' and len(body_bad) > 0
+        st_cbad, h_cbad, body_cbad = get(f'/network.css?v={bad_ver}')
+        assert st_cbad == 200 and h_cbad['Cache-Control'] == 'no-cache' and len(body_cbad) > 0
+        st_q, _, _ = get('/mobile.js?other=1')
+        assert st_q == 404
+
+    # Live update: after mobile.js changes, the old ?v= serves the new bytes with no-cache (never immutable),
+    # the unversioned URL stays no-cache, and the new HTML points to the new immutable ?v=.
+    import shutil
+    src_dash = relay.HERE
+    copy_dash = tmp_path / 'dashboard'
+    shutil.copytree(src_dash / 'mobile', copy_dash / 'mobile')
+    shutil.copy2(src_dash / 'index.html', copy_dash / 'index.html')
+    srv2 = relay.make_server(config, store=Store(), root=copy_dash, test_port=0)
+    with serving(srv2) as port2:
+        def get2(path):
+            con = http.client.HTTPConnection('127.0.0.1', port2, timeout=3)
+            try:
+                con.request('GET', path, headers=headers)
+                res = con.getresponse()
+                return res.status, dict(res.getheaders()), res.read()
+            finally:
+                con.close()
+
+        _, _, html1 = get2('/')
+        m1 = re.search(rb'src="(/mobile\.js\?v=([0-9a-f]{12}))"', html1)
+        assert m1 is not None
+        old_url, old_ver = m1.group(1).decode('ascii'), m1.group(2).decode('ascii')
+
+        js_file = copy_dash / 'mobile' / 'mobile.js'
+        js_file.write_bytes(js_file.read_bytes() + b'\n/* update-marker */\n')
+
+        _, h_html2, html2 = get2('/')
+        assert h_html2['Cache-Control'] == 'no-store'
+        m2 = re.search(rb'src="(/mobile\.js\?v=([0-9a-f]{12}))"', html2)
+        assert m2 is not None
+        new_url, new_ver = m2.group(1).decode('ascii'), m2.group(2).decode('ascii')
+        assert new_ver != old_ver
+
+        st_old, h_old, body_old = get2(old_url)
+        assert st_old == 200 and h_old['Cache-Control'] == 'no-cache' and b'update-marker' in body_old
+        st_plain, h_plain, body_plain = get2('/mobile.js')
+        assert st_plain == 200 and h_plain['Cache-Control'] == 'no-cache' and b'update-marker' in body_plain
+        st_new, h_new, body_new = get2(new_url)
+        assert st_new == 200 and h_new['Cache-Control'] == relay.IMMUTABLE_CACHE_CONTROL and b'update-marker' in body_new

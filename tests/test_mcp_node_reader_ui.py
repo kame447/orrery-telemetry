@@ -414,7 +414,7 @@ def go_offline(browser, wait):
     wait("navigator.onLine===false")
 
 
-@pytest.mark.parametrize("transition", ["legacy-graph", "legacy-roster", "mobile"])
+@pytest.mark.parametrize("transition", ["legacy-graph", "mobile"])
 def test_a_scope_change_removes_old_bodies_from_panel_and_offline_cache(transition):
     mode = ("legacy" if transition.startswith("legacy") else
             "global" if transition == "viewpoint" else transition)
@@ -424,8 +424,6 @@ def test_a_scope_change_removes_old_bodies_from_panel_and_offline_cache(transiti
         state["scope"] = "fixture-b"
         if transition == "legacy-graph":
             js("netTick()")
-        elif transition == "legacy-roster":
-            js("tick()")
         elif transition == "mobile":
             js("OrreryMobileAgents.refresh()")
         elif transition == "global":
@@ -441,7 +439,7 @@ def test_a_scope_change_removes_old_bodies_from_panel_and_offline_cache(transiti
         assert not js("Boolean(document.querySelector('.mail-node-body'))")
 
 
-@pytest.mark.parametrize("path,poll", [("/api/agents", "tick()"), ("/api/graph", "netTick()")])
+@pytest.mark.parametrize("path,poll", [("/api/graph", "netTick()")])
 @pytest.mark.parametrize("change", ["ACTOR_RETIRED", "CREDENTIAL_GENERATION_MISMATCH", "new-actor"])
 def test_fresh_poll_viewer_change_discards_body_pending_page_and_offline_cache(path, poll, change):
     with page("fresh") as (browser, js, wait, open_node, state):

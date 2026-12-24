@@ -23,6 +23,75 @@ RULE = "─" * 60
 SPINNER = "⣷  Running command... 4s"
 
 
+@pytest.mark.parametrize("case", [
+    "matched", "wrong", "unmarked", "unstyled", "title-selected", "wrapped", "answer", "gap", "duplicate",
+    "misaligned", "short-name", "plugin-selected", "app-selected", "wrapped-aligned", "answer-aligned",
+])
+def test_codex_skill_titles_below_the_highlight(case):
+    # Codex at 80 columns, with the terminal's RGB selection and a shared [Skill] column.
+    def option(name, selected=False, tag="Skill"):
+        marker = "\x1b[48;2;99;168;248m› " if selected else "  "
+        return f"{marker}{name:<21}\x1b[0m[{tag}] Example"
+
+    top = option("other" if case == "wrong" else "mod", case not in ("unmarked", "title-selected"))
+    if case == "unstyled":
+        top = top.replace("\x1b[48;2;99;168;248m", "")
+    if case == "short-name":
+        top = option("mo", True)
+    if case in ("plugin-selected", "app-selected"):
+        top = option("mod", True, "Plugin" if case == "plugin-selected" else "App")
+    middle = {
+        "wrapped": "        A wrapped description  [Skill] Example",
+        "answer": "An answer with [Skill] in it",
+        "wrapped-aligned": option("    wrapped text"),
+        "answer-aligned": f"{'An answer':<23}[Skill] Example",
+        "misaligned": "  Example Report  [Skill] Example",
+        "gap": "",
+        "duplicate": option("mod"),
+    }.get(case, option("Example Report", case == "title-selected"))
+    rows = [top, middle, option("C++ Helper"), option("Notes & Tasks"), option("PDF: Merge"),
+            option("Report (weekly)"), option("A/B"), option("Example", tag="Plugin"), option("Viewer", tag="App"),
+            option("Cloud", tag="Cloud skill"), option("Remote", tag="Example Provider"),
+            "", "  enter insert · esc close", "", "› $mod",
+            "", "  GPT-6 low · fixture"]
+    meta = f"/tmp/fixture.sock\t100\t%1\t200\t{rows.index('› $mod')}\t0\t6\t1\tcodex"
+    frame = submission["frame"](meta, rows, "%1")
+    assert submission["picker_key"](frame, "$mod") == ("C-m" if case == "matched" else None)
+    assert not submission["ready"](frame, "$mod")
+
+
+@pytest.mark.parametrize("draft, options, allowed", [
+    ("/log", ["/login", "/log"], True),
+    ("/log", ["/log", "/logout"], True),
+    ("/log", ["/login", "/logout"], False),
+    ("/login", ["/login", "/log"], False),
+    ("/logout", ["/logout", "/log"], False),
+    ("/log", ["/log", "/login", "/logout"], True),
+    ("/log", ["/log", "/log"], False),
+    ("/log", ["/log", "wrapped description"], False),
+])
+def test_hermes_lower_menu_enter_submits_only_current_draft(draft, options, allowed):
+    rows = [" ☤ model-one │ 0/200K pinned │ [░░░░░░░░░░] 0% │ 18s │ ⏱ 1s", RULE,
+            "❯ " + draft, RULE, *[f"\x1b[48;5;234m {name}  Example\x1b[0m" for name in options]]
+    meta = f"/tmp/fixture.sock\t100\t%1\t200\t2\t0\t{2+len(draft)}\t1\tpython3.14"
+    frame = submission["frame"](meta, rows, "%1")
+    assert frame.editor == "hermes" and frame.selected and frame.selected_command is None
+    assert submission["picker_key"](frame, "/log") is None
+    assert submission["ready"](frame, "/log") is allowed
+    assert not submission["ready"](frame, "/login")
+    assert not submission["ready"](frame, "/logout")
+    if allowed:
+        assert submission["completion_problem"](frame, "/log") is None
+        assert not frame.codex_queue_hint
+        guarded = replace(frame, key_state="17:100:%1:200:2:6:60:9:0:0:0")
+        args = submission["observed_key_command"]("%1", guarded, "C-m", picker_before=guarded, picker_text="/log")
+        assert args[0] == "if-shell" and args[5] == "send-keys -t %1 C-m"
+        assert submission["observed_key_command"]("%1", frame, "C-m", picker_before=frame, picker_text="/log") is None
+        for flag in ("waiting", "scrolled", "draft_continues"):
+            assert not submission["ready"](replace(frame, **{flag: True}), "/log")
+        assert not submission["ready"](replace(frame, command_ends_at_cursor=False), "/log")
+
+
 def isolated(directory, script):
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c", dedent(script)],
                    cwd=directory, check=True, timeout=15)
@@ -193,3 +262,59 @@ def test_spinner_index_is_read_only_and_normalization_changes_only_the_live_row(
     assert screen == rows
     core.normalize_spinner_row(screen, 5)
     assert screen == [*rows[:2], core.AGY_SPINNER_NORMALIZED, *rows[3:]]
+
+
+def test_default_screen_parser_handles_dsh_leftover_and_scroll_markers():
+    import json
+
+    class DefaultParser(core.ScreenParser):
+        def frame_fields(self, composer):
+            return {}
+
+    parser = DefaultParser(submission["Frame"], normalize_agy_spinner=False)
+    assert parser.box_edge is parser.dsh_header
+    path = Path(__file__).with_name("fixtures") / "pane-frames/dsh-exit-leftover-80/frame.ansi"
+    header, *rows = path.read_text(encoding="utf-8").splitlines()
+    meta = json.loads(header)
+    assert next(row for row in rows if "commands ·" in row).endswith("e")
+    fields = ["/tmp/socket", "100", "%1", "200", str(meta["cursor_y"]), "0", str(meta["cursor_x"]), "1", "dsh"]
+    parsed = parser.parse(fields, rows, "%1")
+    assert parsed is not None and parsed.editor == "dsh"
+    assert parsed.selected_command == parsed.draft == "/exit"
+    assert parsed.command_menu.complete is True
+
+    scrolled_rows = [row + " ▾" if "commands ·" in row else row for row in rows]
+    scrolled = parser.parse(fields, scrolled_rows, "%1")
+    assert scrolled is not None and scrolled.selected_command == "/exit"
+    assert scrolled.command_menu.complete is False
+
+
+@pytest.mark.parametrize("row,expected", [
+    ("☤ gpt-4o-mini │ ctx --", True),
+    ("☤ fixture · 2%", True),
+    ("☤ fixture │ ⏱ 4s", True),
+    ("☤ ❯ /help", False),
+    ("☤ ❯", False),
+    ("☤ ❯ ", False),
+    ("model │ ☤ ❯ /help", False),
+])
+def test_hermes_status_excludes_busy_prompt(row, expected):
+    assert bool(core.HERMES_STATUS.match(row)) is expected
+
+
+@pytest.mark.parametrize("above,tail,menu,expected", [
+    (["⣷  Working..."], ["─" * 10, "plan"], False, True),
+    (["⣷  Generating..."], ["─" * 10, "plan"], False, True),
+    (["⣷  Running command... 4s"], ["─" * 10, "plan"], False, True),
+    ([], ["─" * 10, "● [12:34:56] shell running", "─" * 10, "plan"], False, True),
+    ([], ["─" * 10, "● [12:34:56] shell running", "─" * 10, "plan"], True, False),
+    ([], ["─" * 10, "● [12:34:56] shell running", "plan", "auto"], False, False),
+    ([], ["─" * 10, "● [12:34:56] shell running", "─" * 10], False, False),
+    ([], ["─" * 10, "● [12:34:56] shell done", "─" * 10, "plan"], False, False),
+    (["● [12:34:56] 20m timer running"], ["─" * 10, "plan"], False, False),
+    (["● [12:34:56] shell running"], ["─" * 10, "plan"], False, False),
+    ([], ["─" * 10, "esc to cancel   auto · model"], False, True),
+    ([], ["─" * 10, "esc to cancel   auto · model"], True, False),
+])
+def test_agy_running_matches_spinners_tool_rows_and_footer(above, tail, menu, expected):
+    assert core.agy_running(above, tail, menu=menu) is expected

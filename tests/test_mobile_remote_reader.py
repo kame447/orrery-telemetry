@@ -245,8 +245,8 @@ def _serve_remote_mobile_fixture():
                 return self._send(
                     {
                         "contract": "orrery-mobile-pane-v1",
-                        "api": 34,
-                        "supported": "fresh-managed-pane",
+                        "api": 31,
+                        "supported": "legacy-managed-pane",
                         "enabled": True,
                         "ack": "tmux-command-accepted",
                         "epoch": "b" * 32,
@@ -289,8 +289,8 @@ def _serve_remote_mobile_fixture():
                     return self._send(
                         {
                             "contract": "orrery-mobile-pane-v1",
-                            "api": 34,
-                            "supported": "fresh-managed-pane",
+                            "api": 31,
+                            "supported": "legacy-managed-pane",
                             "enabled": True,
                             "ack": "tmux-command-accepted",
                             "epoch": "c" * 32,
@@ -507,7 +507,11 @@ def test_chromium_phone_remote_reader_conversation_and_portrait_fallback(tmp_pat
 
                 js("document.querySelector('#graph-waiting-agents .graph-status-agent[data-name=\"IdleEuler@beta\"]')?.click()")
                 wait("document.querySelector('#terminal-sheet')?.open === true")
-                wait("document.querySelector('.reader-person img') === null")
+                # Choosing the pane rebuilds the header. The loading header can
+                # already have exhausted both portraits before that happens.
+                wait("document.querySelector('#terminal-title')?.title === 'IdleEuler@beta' && "
+                     "document.querySelector('#terminal-text')?.disabled === false && "
+                     "document.querySelector('.reader-person img') === null")
 
                 reader_c = js(
                     """(() => {

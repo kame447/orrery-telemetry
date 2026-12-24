@@ -273,7 +273,8 @@ def test_spawn_catalog_exposes_gemini_provider(monkeypatch, tmp_path, platform, 
                        "default": cli_available, "reason": None if cli_available else "runtime_not_prepared"}],
         "models": ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low"],
         "default_model": "gemini-4-neon-high",
-        "efforts": ["low", "medium", "high", "xhigh"],
+        "model_source": "bundled",
+        "efforts": ["low", "medium", "high"],
         "model_efforts": {model: ["low", "medium", "high"] for model in (
             "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low")},
         "effort_default": "high",
@@ -1408,31 +1409,10 @@ def _rendered_index() -> str:
     return server._render_dashboard_index(source).decode("utf-8")
 
 
-def test_core_dashboard_has_capability_driven_resource_controls():
-    source = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
-    assert 'id="spm-resources-row"' in source
-    assert 'id="spm-resources"' in source
-    assert "applySpawnProviderCapabilities(provider);" in source
-    assert "const providerReady=spawnProviderRequirementsMet();" in source
-    assert "resetSpawnProviderCapabilities();" in source
-    helpers = re.search(
-        r"/\* provider-capabilities:start \*/.*?/\* provider-capabilities:end \*/",
-        source, re.DOTALL)
-    assert helpers, "provider capability helpers missing"
-    assert "gemini" not in helpers.group(0).lower()
-    assert "antigravity" not in helpers.group(0).lower()
-
-
 def test_provider_render_matches_canonical_render():
     source = (ROOT / "dashboard" / "index.html").read_bytes()
     assert server._render_dashboard_index(source) == canonical_server._render_dashboard_index(
         source, server.DASHBOARD_LANG, server.DASHBOARD_MURMUR)
-
-
-def test_resources_row_precedes_advanced_controls():
-    source = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
-    assert source.index('id="spm-resources-row"') < source.index(
-        '<details class="spm-row full spm-advanced" id="spm-advanced">')
 
 
 @pytest.mark.parametrize(
@@ -1451,269 +1431,6 @@ def test_rendered_dashboard_keeps_server_language_defaults(monkeypatch, wsl, exp
     defaults = re.search(r"const AGENTSTACK_SERVER_DEFAULTS=(\{.*?\});", rendered)
     assert defaults is not None
     assert json.loads(defaults.group(1)) == expected
-
-
-_UI_FUNCTIONS = (
-    "normalizeSpawnProviders", "spawnModelTone", "renderSpawnProviders",
-    "selectSpawnProvider", "renderSpawnModels", "selectSpawnModel",
-    "spawnSelectedModel", "spawnSelectedHarness", "renderSpawnHarnesses",
-    "spawnDshApprovalMode", "renderSpawnDshApproval",
-    "spawnEffortInfo", "resolveSpawnEffort", "spawnEffectiveEffort",
-    "spawnModelEfforts", "renderSpawnEfforts", "paintSpawnEffortDefault", "renderSpawnEngineNote",
-    "updateSpawnButton", "setSpawnDraftStatus", "setSpawnStat", "buildSpawnPayload",
-)
-
-_UI_HARNESS = r"""
-let spmBrowserCatalog=null;
-function renderSpawnBrowser() {}
-function spawnBrowserBlocked() { return false; }
-function spawnBrowserTools() { return {}; }
-const els={};
-function makeEl(id){
-  const classes=new Set();
-  return {id,value:'',checked:false,disabled:false,hidden:false,textContent:'',
-    style:{},dataset:{},children:[],_html:'',listeners:{},attrs:{},
-    classList:{toggle(c,on){if(on===undefined?!classes.has(c):on)classes.add(c);else classes.delete(c);},
-      add(c){classes.add(c)},remove(c){classes.delete(c)},contains(c){return classes.has(c)}},
-    setAttribute(k,v){this.attrs[k]=v;},
-    addEventListener(type,callback){this.listeners[type]=callback;},
-    dispatchEvent(event){this.listeners[event.type]?.(event);},focus(){},
-    append(...children){this.children.push(...children);},
-    replaceChildren(...children){this.children=[...children];this._html='';},
-    get innerHTML(){return this._html},
-    set innerHTML(v){this._html=v;this.children=[...v.matchAll(/data-(provider|model|harness)="([^"]*)"/g)]
-      .map(m=>Object.assign(makeEl('button'),{dataset:{[m[1]]:m[2]},className:m[1]==='model'?'spm-model-chip':m[1]==='provider'?'spm-provider-tab':''}));},
-    querySelectorAll(selector){
-      const found=[],match=el=>selector.startsWith('.')?el.className?.split(' ').includes(selector.slice(1)):
-        selector.startsWith('[data-')?Object.hasOwn(el.dataset,selector.slice(6,-1)):el.id===selector;
-      const visit=el=>{for(const child of el.children){if(match(child))found.push(child);visit(child);}};
-      visit(this);return found;
-    },
-    querySelector(selector){return this.querySelectorAll(selector)[0]||null;}};
-}
-const document={createElement:makeEl,createElementNS:(_namespace,tag)=>makeEl(tag)};
-// Operate the extracted production slider; do not recreate its selection logic.
-function chooseEffort(value){
-  const input=SPM('spm-efforts').querySelector('.effort-range');
-  if(!input)throw Error('effort slider unavailable');
-  const levels=spawnModelEfforts(spmProviders.find(p=>p.id===spmSelectedProvider));
-  const index=levels.indexOf(value);if(index<0)throw Error('effort is not offered');
-  input.value=index;input.dispatchEvent({type:'input'});
-}
-function displayedEfforts(){
-  const input=SPM('spm-efforts').querySelector('.effort-range'),values=[];
-  if(input)for(let i=0;i<=Number(input.max);i++){
-    input.value=i;input.dispatchEvent({type:'input'});values.push(spmSelectedEffort);
-  }
-  return values;
-}
-const SPM=id=>els[id]||(els[id]=makeEl(id));
-const esc=s=>String(s);
-let spmSelectedName='',spmSelectedProvider='',spmSelectedModel='';
-let spmSelectedEffort='',spmProviders=[],spmSelectedHarness='';
-let spmTerminalExplicit=false;
-let spmBusy=false,spmReady=true,spmIdentityState='auto',spmSuggestedName='';
-let spmDraftDir='/repo',spmDraftRestored=false;
-const spmNameStatus=new Map();
-const state=()=>({
-  worktree:SPM('spm-worktree').checked,locked:SPM('spm-worktree').disabled,
-  resourcesShown:SPM('spm-resources-row').style.display==='grid',
-  resources:SPM('spm-resources').value,effort:spmSelectedEffort,
-  launchDisabled:SPM('spm-spawn').disabled,status:SPM('spm-stat').textContent,
-  statusError:SPM('spm-stat').classList.contains('err'),payload:buildSpawnPayload()});
-const out={};
-SPM('spm-parent').value='Parent';SPM('spm-task').value='work';SPM('spm-dir').value='/repo';
-resetSpawnProviderCapabilities();
-renderSpawnProviders(normalizeSpawnProviders(CATALOG));
-out.initialClaude=state();
-SPM('spm-parent').value='';
-selectSpawnProvider('gemini');
-chooseEffort('medium');
-out.geminiStandalone=state();
-selectSpawnProvider('claude');
-SPM('spm-parent').value='Parent';
-selectSpawnProvider('gemini');
-out.geminiSelected=state();
-SPM('spm-resources').value='src/**';SPM('spm-resources').oninput();
-out.geminiResourcesOnly=state();
-chooseEffort('medium');
-out.geminiReady=state();
-selectSpawnProvider('claude');
-out.claudeAfterGemini=state();
-selectSpawnProvider('gemini');
-SPM('spm-resources').value='tests/**';chooseEffort('high');
-selectSpawnModel('gemini-pro-orchestrator');
-out.geminiFixed={...state(),effortHidden:SPM('spm-effort-row').hidden};
-selectSpawnProvider('codex');
-out.codexAfterGemini=state();
-selectSpawnProvider('claude');
-SPM('spm-worktree').checked=true;
-selectSpawnProvider('gemini');
-selectSpawnProvider('claude');
-out.claudeChoiceRestored=state();
-spmDraftRestored=true;
-setSpawnDraftStatus(true);
-selectSpawnProvider('gemini');
-out.restoredGeminiMissing=state();
-SPM('spm-resources').value='docs/**';SPM('spm-resources').oninput();
-chooseEffort('medium');
-out.restoredGeminiReady=state();
-process.stdout.write(JSON.stringify(out));
-"""
-
-
-def _extract_ui_script(rendered: str) -> str:
-    helpers = re.search(
-        r"/\* provider-capabilities:start \*/.*?/\* provider-capabilities:end \*/",
-        rendered, re.DOTALL)
-    assert helpers, "provider capability helpers missing"
-    picker = re.search(r"/\* Catalog-only model choices.*?\n\}\);", rendered, re.DOTALL)
-    slider = re.search(r"window\.EffortSlider=\{.*?\n\};", rendered, re.DOTALL)
-    assert picker and slider, "production picker and effort slider missing"
-    parts = ["const window={};", picker.group(0), "const SpawnPicker=module.exports;",
-             slider.group(0), "const EffortSlider=window.EffortSlider;", helpers.group(0)]
-    for constant in ("SPM_MODEL_TONES", "SPM_EFFORT_HINTS"):
-        match = re.search(rf"const {constant}=Object\.freeze\(\{{.*?\}}\);", rendered, re.DOTALL)
-        assert match, constant
-        parts.append(match.group(0))
-    for name in _UI_FUNCTIONS:
-        match = re.search(rf"\nfunction {name}\(.*?\)\{{.*?\n\}}", rendered, re.DOTALL)
-        assert match, name
-        parts.append(match.group(0))
-    return "\n".join(parts)
-
-
-def test_live_effort_slider_distinguishes_missing_from_default():
-    rendered = (ROOT / "dashboard/index.html").read_text(encoding="utf-8")
-    harness = _UI_HARNESS.split("const out={};", 1)[0]
-    script = _extract_ui_script(rendered) + "\n" + harness + r"""
-function effortLabels(live, value){
-  const host=makeEl('effort-fixture');
-  EffortSlider.mount(host,{levels:['low','high','persistent'],value,live});
-  return [host.querySelector('.effort-value').textContent,
-          host.querySelector('.effort-range').attrs['aria-valuetext']];
-}
-process.stdout.write(JSON.stringify([
-  effortLabels(true, null), effortLabels(true, undefined),
-  effortLabels(true, ''), effortLabels(true, ' \t '),
-  effortLabels(true, 'default'), effortLabels(true, 'legacy'), effortLabels(true, 'persistent'),
-  effortLabels(false, null), effortLabels(false, undefined), effortLabels(false, ''), effortLabels(false, ' \t ')
-]));
-"""
-    result = _REAL_RUN(["node", "-e", script], text=True, capture_output=True,
-                       timeout=10, check=True)
-    expected = [
-        "Not observed", "Not observed", "Not observed", "Not observed",
-        "Default", "Default", "Persistent", "Default", "Default", "Default", "Default",
-    ]
-    assert json.loads(result.stdout) == [[label, label] for label in expected]
-
-
-def test_provider_switching_does_not_leak_capability_state(monkeypatch):
-    monkeypatch.delenv("AGENTSTACK_GEMINI_MODELS", raising=False)
-    monkeypatch.setattr(gemini_runtime, "sys", types.SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(gemini_runtime, "_gemini_cli", lambda: "/fixture/bin/agy")
-    catalog = {"providers": [
-        {"id": "claude", "label": "Claude", "program": "claude-code",
-         "models": ["claude-sonnet-5"], "default_model": "claude-sonnet-5", "efforts": None},
-        {"id": "codex", "label": "Codex", "program": "codex-cli",
-         "models": ["gpt-5.6-sol"], "default_model": "gpt-5.6-sol",
-         "efforts": ["low", "medium", "high", "xhigh"], "effort_default": "xhigh"},
-        gemini_runtime._catalog_item([*gemini_runtime._DEFAULT_MODELS, "gemini-pro-orchestrator"]),
-    ]}
-    script = (f"const CATALOG={json.dumps(catalog)};\n"
-              + _extract_ui_script(_rendered_index()) + "\n" + _UI_HARNESS)
-    result = _REAL_RUN(["node", "-e", script], capture_output=True, text=True,
-                       timeout=20, check=False)
-    assert result.returncode == 0, result.stderr
-    out = json.loads(result.stdout)
-
-    base_payload = {"task": "work", "dir": "/repo", "role": "", "group": "", "parent": "Parent"}
-    assert out["initialClaude"]["payload"] == {**base_payload, "provider": "claude",
-                                               "model": "claude-sonnet-5"}
-    standalone = out["geminiStandalone"]
-    assert not standalone["worktree"] and not standalone["resourcesShown"]
-    assert not standalone["locked"] and not standalone["launchDisabled"]
-    assert standalone["payload"] == {
-        "task": "work", "dir": "/repo", "role": "", "group": "", "standalone": True,
-        "provider": "gemini", "model": "gemini-4-neon-high", "effort": "medium",
-    }
-    assert out["geminiSelected"] | {"payload": None} == {
-        "worktree": False, "locked": False, "resourcesShown": True, "resources": "",
-        "effort": "high", "launchDisabled": True,
-        "status": "resources are required for this provider", "statusError": False,
-        "payload": None,
-    }
-    assert out["geminiSelected"]["payload"]["effort"] == "high"
-    assert out["geminiResourcesOnly"]["launchDisabled"] is False
-    assert out["geminiResourcesOnly"]["status"] == "ready · review the launch manifest"
-    assert out["geminiResourcesOnly"]["statusError"] is False
-    assert out["geminiResourcesOnly"]["payload"] == {
-        **base_payload, "provider": "gemini", "model": "gemini-4-neon-high",
-        "effort": "high", "resources": "src/**", "worktree": False,
-    }
-    assert out["geminiReady"]["launchDisabled"] is False
-    assert out["geminiReady"]["status"] == "ready · review the launch manifest"
-    assert out["geminiReady"]["statusError"] is False
-    assert out["geminiReady"]["payload"] == {
-        **base_payload, "provider": "gemini", "model": "gemini-4-neon-high",
-        "effort": "medium", "resources": "src/**", "worktree": False,
-    }
-    fixed = out["geminiFixed"]
-    assert fixed["effortHidden"] and not fixed["launchDisabled"]
-    assert fixed["payload"] == {
-        **base_payload, "provider": "gemini", "model": "gemini-pro-orchestrator",
-        "resources": "tests/**", "worktree": False,
-    }
-    for key, provider, model, effort in (
-            ("claudeAfterGemini", "claude", "claude-sonnet-5", None),
-            ("codexAfterGemini", "codex", "gpt-5.6-sol", "xhigh")):
-        state = out[key]
-        expected = {**base_payload, "provider": provider, "model": model}
-        if effort:
-            expected["effort"] = effort
-        assert state["payload"] == expected, key
-        assert (state["worktree"], state["locked"], state["resourcesShown"],
-                state["resources"], state["launchDisabled"]) == (False, False, False, "", False), key
-        assert state["status"] == "ready · review the launch manifest", key
-        assert state["statusError"] is False, key
-    assert out["claudeChoiceRestored"]["worktree"] is True
-    assert out["claudeChoiceRestored"]["locked"] is False
-    assert out["claudeChoiceRestored"]["payload"]["worktree"] is True
-    assert out["restoredGeminiMissing"]["status"] == (
-        "resources are required for this provider")
-    assert out["restoredGeminiMissing"]["statusError"] is False
-    assert out["restoredGeminiReady"]["status"] == "restored saved task draft · /repo"
-    assert out["restoredGeminiReady"]["statusError"] is False
-
-
-# --------------------------------------------------------------------------- #
-# Render-marker drift and extension failure
-# --------------------------------------------------------------------------- #
-def test_marker_is_part_of_canonical_page_without_render_injection():
-    source = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
-    rendered = server._render_dashboard_index(source.encode("utf-8")).decode("utf-8")
-    canonical = canonical_server._render_dashboard_index(
-        source.encode("utf-8"), server.DASHBOARD_LANG, server.DASHBOARD_MURMUR).decode("utf-8")
-    assert rendered == canonical
-    assert "spm-resources-row" in rendered
-    assert "provider-capabilities" in rendered
-
-
-def test_ui_marker_drift_disables_gemini_catalog_and_spawn(monkeypatch, tmp_path):
-    source = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
-    drifted = tmp_path / "index.html"
-    drifted.write_text(source.replace("/* provider-capabilities:start */", ""),
-                       encoding="utf-8")
-    monkeypatch.setattr(server, "INDEX_HTML", str(drifted))
-    ids = [item["id"] for item in server.spawn_names_payload()["providers"]]
-    assert ids == ["claude", "codex"]
-    result = server.do_spawn({"parent": "Parent", "task": "work", "dir": str(tmp_path),
-                              "provider": "gemini", "effort": "high", "resources": "src/**"})
-    assert result == {
-        "ok": False,
-        "error": "provider gemini unavailable: dashboard core lacks provider capability controls",
-    }
 
 
 def test_broken_extension_keeps_canonical_dashboard_available(tmp_path):
@@ -2235,6 +1952,106 @@ def test_gemini_unsuffixed_model_rejects_xhigh_before_registration(gemini_env, m
     assert not gemini_env.launches.launched
 
 
+def test_gemini_cli_order_model_source_and_dynamic_efforts(gemini_env, monkeypatch):
+    from dashboard import mobile_projection
+    discovered = (
+        "gemini-5-argon-high", "gemini-5-argon-max", "gemini-5-argon-low", "gemini-4-neon-high")
+    monkeypatch.setattr(server.codex_models, "resolve_launcher", lambda: server.codex_models.LauncherPolicy())
+    monkeypatch.setattr(gemini_runtime, "_discover_models", lambda: discovered)
+    monkeypatch.setattr(
+        server,
+        "_spawn_scientist_statuses",
+        lambda _adjectives, scientists: {name: "unknown" for name in scientists},
+    )
+    provider = next(p for p in server.spawn_names_payload(models_only=True)["providers"] if p["id"] == "gemini")
+    assert provider["model_source"] == "cli"
+    assert provider["default_model"] == "gemini-5-argon-high"
+    assert provider["models"][0] == "gemini-5-argon-high"
+    assert provider["model_efforts"]["gemini-5-argon-high"] == ["low", "high", "max"]
+    assert provider["efforts"] == ["low", "high", "max"]
+    assert provider["effort_default"] == "high"
+
+    # Poll helpers read in-memory cache with zero subprocess discovery calls.
+    monkeypatch.setattr(
+        gemini_runtime, "_discover_models",
+        lambda: pytest.fail("model_efforts_for(discover=False) must not spawn discovery"),
+    )
+    monkeypatch.setattr(gemini_runtime, "_CLI_CATALOG_CACHE", (("fixture", 0, 0), 1e12, discovered))
+    assert server._live_effort_levels("antigravity", "gemini-5-argon-high") == ("low", "high", "max")
+    assert mobile_projection.effort_levels("antigravity", "gemini-5-argon-high") == ("low", "high", "max")
+    assert gemini_runtime.model_efforts_for("gemini-unknown") == ("low", "high", "max")
+    assert gemini_runtime.model_efforts_for(None) == ("low", "high", "max")
+
+    # Empty cache falls back cleanly to _EFFORTS without spawning discovery.
+    monkeypatch.setattr(gemini_runtime, "_CLI_CATALOG_CACHE", None)
+    assert gemini_runtime.model_efforts_for("gemini-unknown") == gemini_runtime._EFFORTS
+    assert gemini_runtime.model_efforts_for(None) == gemini_runtime._EFFORTS
+
+    monkeypatch.setattr(gemini_runtime, "_discover_models", lambda: discovered)
+    result = server.do_spawn(_gemini_payload(
+        gemini_env, model="gemini-5-argon-high", effort="max", dry_run=True))
+    assert result["ok"] is True
+    assert result["model"] == "gemini-5-argon-max"
+    assert result["effort"] == "max"
+
+
+def test_gemini_shell_scripts_accept_dynamic_efforts_and_reject_unsafe(tmp_path):
+    repo = _make_repo(tmp_path)
+    home = tmp_path / "install"
+    fake_bin = tmp_path / "bin"
+    _executable(fake_bin / "agy", "#!/bin/sh\n")
+    _executable(fake_bin / "tmux", "#!/bin/sh\n")
+    hooks = home / "hooks"
+    hooks.mkdir(parents=True)
+    for helper in ("agentstack-gemini-child-mail", "agentstack-gemini-stream", "agentstack-gemini-mcp"):
+        _executable(home / "bin" / helper, "#!/bin/sh\n")
+    _executable(home / "bin/agentstack-preregister-child", "#!/bin/sh\nprintf '%s\\n' FixtureAgent\n")
+    _executable(hooks / "spawn_gemini_preregistered.sh", "#!/bin/sh\nexit 0\n")
+    base_env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("AGENTSTACK_")},
+        "HOME": str(tmp_path),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "PARENT_AGENT": "FixtureParent",
+        "AGENTSTACK_HOME": str(home),
+        "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.gemini-adapter",
+        "AGENTSTACK_HOOKS_DIR": str(hooks),
+        "AGENTSTACK_RUNTIME_DIR": str(tmp_path / "runtime"),
+        "AGENTSTACK_PROJECT_KEY": "/fixture-project",
+        "AGENTSTACK_PYTHON": sys.executable,
+    }
+    child_script = ROOT / "hooks" / "spawn_gemini_child.sh"
+    start_script = ROOT / "bin" / "agent-start-gemini"
+    for good in ("xhigh", "max", "none"):
+        r_child = _REAL_RUN(
+            ["/bin/bash", str(child_script), "--effort", good, "--resources", "src/**", "task", str(repo)],
+            env=base_env, text=True, capture_output=True, timeout=15)
+        assert r_child.returncode == 0, f"spawn_gemini_child rejected {good}: {r_child.stderr}"
+        r_start = _REAL_RUN(
+            ["/bin/bash", str(start_script), "--dry-run", str(repo)],
+            env={**base_env, "AGENTSTACK_GEMINI_EFFORT": good}, text=True, capture_output=True, timeout=15)
+        assert r_start.returncode == 0, f"agent-start-gemini rejected {good}: {r_start.stderr}"
+        prereg_dir = tmp_path / f"prereg-{good}"
+        prereg_dir.mkdir()
+        r_prereg = _adapter_run(prereg_dir, "src/**,/etc/**", effort=good)
+        _out, err = r_prereg.proc.communicate(timeout=15)
+        assert "invalid effort" not in err, f"spawn_gemini_preregistered rejected {good}: {err}"
+    for bad in ("bad;rm", "HIGH", "a b", ""):
+        r_child = _REAL_RUN(
+            ["/bin/bash", str(child_script), "--effort", bad, "--resources", "src/**", "task", str(repo)],
+            env=base_env, text=True, capture_output=True, timeout=15)
+        assert r_child.returncode == 2, f"spawn_gemini_child accepted {bad!r}"
+        if bad:
+            r_start = _REAL_RUN(
+                ["/bin/bash", str(start_script), "--dry-run", str(repo)],
+                env={**base_env, "AGENTSTACK_GEMINI_EFFORT": bad}, text=True, capture_output=True, timeout=15)
+            assert r_start.returncode != 0, f"agent-start-gemini accepted {bad!r}"
+    prereg_bad_dir = tmp_path / "prereg-bad"
+    prereg_bad_dir.mkdir()
+    r_prereg_bad = _adapter_run(prereg_bad_dir, "src/**", effort="bad;rm")
+    _out, err = r_prereg_bad.proc.communicate(timeout=15)
+    assert r_prereg_bad.proc.returncode == 2 and "invalid effort" in err
+
+
 @pytest.mark.parametrize("model", [
     "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-neon",
 ])
@@ -2250,65 +2067,6 @@ def test_gemini_orchestrator_launches_without_adjustable_effort(gemini_env, mode
     [(argv, kwargs)] = gemini_env.launches.launched
     assert argv[argv.index("--model") + 1] == model and "--effort" not in argv
     assert kwargs["env"]["AGENTSTACK_GEMINI_EFFORT"] == ""
-
-
-def test_claude_configuration_error_and_missing_default_are_visible_and_block_launch():
-    """Exercise the actual modal functions rather than only matching source text."""
-    rendered = (ROOT / "dashboard/index.html").read_text()
-    script = _extract_ui_script(rendered)
-    submit = re.search(r"async function submitSpawn\(\)\{.*?\n\}", rendered, re.DOTALL)
-    assert submit
-    script += "\n" + submit.group(0)
-    harness = _UI_HARNESS.split('const out={};', 1)[0]
-    catalog = {"providers": [
-        {"id": "claude", "label": "Claude", "models": [], "default_model": "",
-         "model_error": "AGENTSTACK_CLAUDE_MODELS contains invalid model IDs"},
-        {"id": "codex", "label": "Codex", "models": ["gpt-test-9"], "default_model": "gpt-test-9"},
-    ]}
-    scenarios = r'''
-const out={};
-renderSpawnProviders(normalizeSpawnProviders(CATALOG));
-out.invalid={...state(),tabs:spmProviders.map(p=>p.id),html:SPM('spm-models').innerHTML};
-selectSpawnProvider('codex');out.codex=state();
-selectSpawnProvider('claude');out.invalidAgain=state();
-CATALOG.providers[0]={id:'claude',label:'Claude',models:['claude-sonnet-5','claude-future-9'],default_model:''};
-renderSpawnProviders(normalizeSpawnProviders(CATALOG));
-out.noDefault=state();
-selectSpawnModel('claude-future-9');out.chosen=state();
-CATALOG.providers[0].models.reverse();
-renderSpawnProviders(normalizeSpawnProviders(CATALOG));out.reordered=state();
-CATALOG.providers[0].models.push('claude-opus-5-5');
-CATALOG.providers[0].default_model='claude-opus-5-5';
-renderSpawnProviders(normalizeSpawnProviders(CATALOG));out.fixedDefault=state();
-CATALOG.providers[0].models=[];
-CATALOG.providers[0].model_error='AGENTSTACK_CLAUDE_MODELS contains invalid model IDs';
-renderSpawnProviders(normalizeSpawnProviders(CATALOG));
-SPM('spm-task').value='work';SPM('spm-dir').value='/repo';
-submitSpawn();out.submitStatus=SPM('spm-stat').textContent;
-process.stdout.write(JSON.stringify(out));
-'''
-    result = subprocess.run(
-        ["node", "-e", "const CATALOG=" + json.dumps(catalog) + ";\n" + script + harness + scenarios],
-        text=True, capture_output=True, timeout=10, check=True,
-    )
-    cases = json.loads(result.stdout)
-    assert cases["invalid"]["tabs"] == ["claude", "codex"]
-    assert cases["invalid"]["payload"]["provider"] == "claude"
-    assert cases["invalid"]["launchDisabled"] is True
-    assert 'role="alert"' in cases["invalid"]["html"]
-    assert "CONFIGURATION ERROR" in cases["invalid"]["html"]
-    assert "AGENTSTACK_CLAUDE_MODELS" in cases["invalid"]["html"]
-    assert cases["codex"]["launchDisabled"] is False
-    assert "AGENTSTACK_CLAUDE_MODELS" not in cases["codex"]["status"]
-    assert cases["invalidAgain"]["launchDisabled"] is True
-    for case in ("noDefault", "reordered"):
-        assert cases[case]["payload"]["model"] == ""
-        assert cases[case]["launchDisabled"] is True
-    assert cases["chosen"]["payload"]["model"] == "claude-future-9"
-    assert cases["chosen"]["launchDisabled"] is False
-    assert cases["fixedDefault"]["payload"]["model"] == "claude-opus-5-5"
-
-    assert cases["submitStatus"] == "AGENTSTACK_CLAUDE_MODELS contains invalid model IDs"
 
 
 @pytest.fixture(autouse=True)

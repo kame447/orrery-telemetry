@@ -146,8 +146,7 @@ def test_other_platform_is_unsupported_without_socket(monkeypatch):
         200, {"supported": False, "reason": "unsupported_platform"})
 
 
-@pytest.mark.parametrize("mode", ["legacy", "fresh"])
-def test_readonly_adapter_accepts_additive_api_generation_without_controls(mode):
+def test_readonly_adapter_accepts_additive_api_generation_without_controls():
     from integrations.chatgpt_mcp.src.orrery_chatgpt_mcp import model
 
     class Dashboard:
@@ -156,19 +155,13 @@ def test_readonly_adapter_accepts_additive_api_generation_without_controls(mode)
         def read(self, path):
             self.calls.append(path)
             if path == "/api/version":
-                version = {"name": "orrery-telemetry", "api": 86,
-                           "local_inference": mode == "legacy"}
-                if mode == "fresh":
-                    version.update(runtime_mode="fresh", mail_instance_id="0" * 32, capabilities={})
-                return version
-            if mode == "fresh":
-                return {"agents": [], "mail_instance_id": "0" * 32}
+                return {"name": "orrery-telemetry", "api": 86, "local_inference": True}
             return {"agents": [], "project_key": "/fixture", "history_days": 30}
 
     source = Dashboard()
-    result = model.snapshot(source, mode, project_key="/fixture" if mode == "legacy" else None)
+    result = model.snapshot(source, "legacy", project_key="/fixture")
     assert result.api == 86 and result.agents == []
-    assert source.calls == ["/api/version", model.LEGACY_ROSTER_PATH if mode == "legacy" else "/api/agents"]
+    assert source.calls == ["/api/version", model.LEGACY_ROSTER_PATH]
     with pytest.raises(model.DashboardError, match="route not permitted"):
         model.Dashboard("http://127.0.0.1:1").read(local_inference.GET_PATH)
 

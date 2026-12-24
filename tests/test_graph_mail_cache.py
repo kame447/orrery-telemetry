@@ -267,11 +267,11 @@ def test_an_older_graph_reply_arriving_late_does_not_lower_the_count():
     scope_sync = re.search(r"^function syncLegacyMailScope\(data,seq\)\{\n.*?^\}", html,
                            re.MULTILINE | re.DOTALL)
     assert scope_sync
-    peer = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("async function tick(){")]
+    peer = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("/* ════════════════ NETWORK VIEW")]
     harness = scope_sync.group(0) + peer + r"""
 let shown=null,legacyMailRequestSeq=0;const replies=[];
 let legacyMailScope=null,legacyMailAuthorizedSeq=0;const legacyMailReader=null;
-const gWin=1;let netSuspended=false;
+const gWin=1,SIM=0;let netSuspended=false;
 const window={},netSignalLost=false,netTicker={settled:true};
 async function fetch(url){if(String(url).includes('/api/peer-snapshot'))return {ok:true,status:200,json:async()=>null};
   let done;const p=new Promise(r=>done=r);replies.push(done);const j=await p;

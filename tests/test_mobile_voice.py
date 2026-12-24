@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import wave
@@ -67,7 +68,7 @@ class Gateway(BaseHTTPRequestHandler):
         if self.path == '/voice_worklet.js':
             self.respond(b'// capture', 'text/javascript')
             return
-        if self.path != '/voice/ws':
+        if self.path.split('?', 1)[0] != '/voice/ws':
             self.send_error(404)
             return
         assert self.headers['Origin'] == 'http://' + self.headers['Host']
@@ -113,12 +114,166 @@ def reader(port, enabled=True):
     return relay.make_server(config, store=Store(), test_port=0)
 
 
-@pytest.mark.parametrize('command', [b'install', b'tts:install', b'unknown', b'tts:say:Other:hello'])
+@pytest.mark.parametrize('command', [b'install', b'skip_install', b'tts:install', b'unknown', b'tts:say:Other:hello', b'language:fr'])
 def test_no_model_management_from_phone(command):
     from dashboard.mobile_voice import upload
     # A masked installation request must never reach the cockpit.
     payload = bytes([129, 128 + len(command)]) + bytes(4) + command
     upload(io.BytesIO(payload), None)
+
+
+@pytest.mark.parametrize('command', [b'language:auto', b'language:ja', b'language:en'])
+def test_language_commands_forwarded(command):
+    from dashboard.mobile_voice import upload
+
+    sent = []
+
+    class Upstream:
+        def sendall(self, data):
+            sent.append(data)
+
+    payload = bytes([129, 128 + len(command)]) + bytes(4) + command
+    upload(io.BytesIO(payload), Upstream())
+    assert sent == [payload]
+
+
+def test_voice_sensitivity_selection_and_persistence():
+    if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
+        pytest.skip('Node with WebSocket required')
+    with ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as gateway, serving(gateway) as upstream:
+        gateway.frames = []
+        with serving(reader(upstream)) as port:
+            result = subprocess.run(
+                ['node', str(Path(__file__).with_name('mobile_voice.mjs')), str(port), 'sensitivity'],
+                capture_output=True, text=True, timeout=15, check=True)
+        assert 'sensitivity ok' in result.stdout
+
+
+def test_voice_language_selection_and_persistence():
+    if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
+        pytest.skip('Node with WebSocket required')
+    with ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as gateway, serving(gateway) as upstream:
+        gateway.frames = []
+        with serving(reader(upstream)) as port:
+            result = subprocess.run(
+                ['node', str(Path(__file__).with_name('mobile_voice.mjs')), str(port), 'language'],
+                capture_output=True, text=True, timeout=15, check=True)
+        assert 'language ok' in result.stdout
+        assert [f for f in gateway.frames if isinstance(f, str)] == [
+            'language:ja',
+            'language:en',
+            'language:auto',
+            'language:auto',
+            'language:ja',
+            'language:ja',
+            'language:ja',
+            'language:ja',
+            'language:auto',
+            'language:en',
+        ]
+        assert all(f == b'' for f in gateway.frames if isinstance(f, bytes))
+
+
+def _server_text(event, fin=True):
+    body = json.dumps(event).encode()
+    assert len(body) < 126
+    return bytes([(0x80 if fin else 0x00) | 1, len(body)]) + body
+
+
+def _client_text(command):
+    return bytes([129, 128 + len(command)]) + bytes(4) + command
+
+
+def test_optional_install_gate_allows_only_once():
+    from dashboard.mobile_voice import _OptionalInstallGate, upload
+
+    for command in (b'install', b'skip_install'):
+        gate = _OptionalInstallGate()
+        sent = []
+
+        class Upstream:
+            def sendall(self, data):
+                sent.append(data)
+
+        # Unprompted, mandatory, fragmented, or superseded by ready: all blocked.
+        upload(io.BytesIO(_client_text(command)), Upstream(), gate)
+        assert sent == []
+        gate.observe(_server_text({'install': '1.6 GB'}))
+        upload(io.BytesIO(_client_text(command)), Upstream(), gate)
+        assert sent == []
+        gate.observe(_server_text({'install': '350 MB', 'optional': True}, fin=False))
+        upload(io.BytesIO(_client_text(command)), Upstream(), gate)
+        assert sent == []
+        gate.observe(_server_text({'install': '350 MB', 'optional': True}))
+        gate.observe(_server_text({'ready': 'MLX'}))
+        upload(io.BytesIO(_client_text(command)), Upstream(), gate)
+        assert sent == []
+        # Skip an oversized binary frame (>8192) then accept one optional install event.
+        big_len = 9000
+        gate.observe(bytes([130, 126]) + big_len.to_bytes(2, 'big') + bytes(4000))
+        gate.observe(bytes(5000) + _server_text({'install': '350 MB', 'optional': True}))
+        # First command passes; second is immediately rejected.
+        upload(io.BytesIO(_client_text(command) + _client_text(command)), Upstream(), gate)
+        assert sent == [_client_text(command)]
+
+
+@pytest.mark.parametrize('case', ['kanaria-skip', 'kanaria-install', 'kanaria-mandatory'])
+def test_kanaria_install_and_skip_round_trip(case):
+    if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
+        pytest.skip('Node with WebSocket required')
+
+    class KanariaGateway(Gateway):
+        def do_GET(self):
+            if self.path == '/voice_worklet.js':
+                self.respond(b'// capture', 'text/javascript')
+                return
+            assert self.path == '/voice/ws?language=ja', self.path
+            self.server.paths.append(self.path)
+            key = self.headers['Sec-WebSocket-Key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+            self.send_response(101)
+            self.send_header('Upgrade', 'websocket')
+            self.send_header('Connection', 'Upgrade')
+            self.send_header('Sec-WebSocket-Accept', base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+            self.end_headers()
+            self.close_connection = True
+            self.connection.settimeout(6)
+            assert frame(self.rfile) == 'a' * 43
+            if case == 'kanaria-mandatory':
+                self.send({'install': '1.6 GB'})
+                return
+            self.send({'install': '350 MB', 'optional': True})
+            while (value := frame(self.rfile)) is not None:
+                self.server.frames.append(value)
+                if value == 'language:ja':
+                    continue
+                if value == 'skip_install':
+                    self.send({'progress': 'Japanese model skipped · using Whisper'})
+                elif value == 'install':
+                    self.send({'progress': 'Downloading Kanaria'})
+                    self.send({'progress': 'Japanese model unavailable (RuntimeError) · using Whisper'})
+                else:
+                    return
+                self.send({'ready': 'CPU-Light'})
+                break
+            while (nxt := frame(self.rfile)) is not None:
+                self.server.frames.append(nxt)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), KanariaGateway) as gateway, serving(gateway) as upstream:
+        gateway.frames = []
+        gateway.paths = []
+        with serving(reader(upstream)) as port:
+            result = subprocess.run(
+                ['node', str(Path(__file__).with_name('mobile_voice.mjs')), str(port), case],
+                capture_output=True, text=True, timeout=15, check=True)
+        assert case + ' ok' in result.stdout
+        assert gateway.paths == ['/voice/ws?language=ja']
+        texts = [f for f in gateway.frames if isinstance(f, str)]
+        if case == 'kanaria-skip':
+            assert texts == ['language:ja', 'skip_install']
+        elif case == 'kanaria-install':
+            assert texts == ['language:ja', 'install']
+        else:
+            assert texts == []
 
 
 def test_only_authenticated_reader_can_upgrade():
@@ -151,6 +306,12 @@ def test_only_authenticated_reader_can_upgrade():
                 if enabled:
                     assert result.read() == b'// capture'
                 conn.close()
+                for bad_path in ['/view/voice/ws?language=fr', '/view/voice/ws?language=ja&x=1',
+                                 '/view/voice/worklet.js?language=ja']:
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                    conn.request('GET', bad_path, headers=HEADERS)
+                    assert conn.getresponse().status in (400, 403, 404)
+                    conn.close()
 
 
 def test_reader_voice_matrix():
@@ -163,6 +324,50 @@ def test_reader_voice_matrix():
                            timeout=45, check=True)
         assert gateway.frames.count('barge_in') >= 20
         assert gateway.frames.count('tts:say:Preston:Offline mode works.') == 20
+
+
+def test_converse_voice_tag_display():
+    if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
+        pytest.skip('Node with WebSocket required')
+    result = subprocess.run(
+        ['node', str(Path(__file__).with_name('mobile_voice.mjs')), '0', 'voice-tag'],
+        capture_output=True, text=True, timeout=10, check=True)
+    assert 'voice-tag ok' in result.stdout
+
+
+def test_converse_voice_tag_turns():
+    if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
+        pytest.skip('Node with WebSocket required')
+    with ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as gateway, serving(gateway) as upstream:
+        gateway.frames = []
+        with serving(reader(upstream)) as port:
+            result = subprocess.run(
+                ['node', str(Path(__file__).with_name('mobile_voice.mjs')), str(port), 'voice-turns'],
+                capture_output=True, text=True, timeout=15, check=True)
+        assert 'voice-turns ok' in result.stdout
+
+
+@pytest.mark.parametrize('case', ['first-unknown', 'preview', 'history', 'revision', 'provider', 'recipient'])
+def test_converse_recovery(case):
+    if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
+        pytest.skip('Node with WebSocket required')
+    with ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as gateway, serving(gateway) as upstream:
+        gateway.frames = []
+        with serving(reader(upstream)) as port:
+            subprocess.run(['node', str(Path(__file__).with_name('mobile_voice.mjs')), str(port), case],
+                           timeout=10, check=True)
+
+
+@pytest.mark.parametrize('case', ['accepted', 'refused', 'unknown', 'unsupported', 'expired', 'draft', 'null'])
+def test_converse_while_working(case):
+    if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
+        pytest.skip('Node with WebSocket required')
+    with ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as gateway, serving(gateway) as upstream:
+        gateway.frames = []
+        with serving(reader(upstream)) as port:
+            subprocess.run(['node', str(Path(__file__).with_name('mobile_voice.mjs')), str(port), 'steer-' + case],
+                           timeout=10, check=True)
+        assert gateway.frames.count('tts:say:Preston:Offline mode works.') == (2 if case == 'refused' else 1)
 
 
 def test_converse_mode_starts_without_confirmation():
@@ -199,5 +404,48 @@ def test_playback_log_is_local_and_bounded(event, expected, capsys):
 
     upload(io.BytesIO(masked(b'playback') + (masked(event) if event else b'')), Upstream())
     lines = capsys.readouterr().err.splitlines()
-    assert lines[0] == '[reader voice] ' + expected
-    assert all(line in (lines[0], '[reader voice] disconnected') for line in lines)
+    stamp = r' at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00'
+    assert re.fullmatch(re.escape('[reader voice] ' + expected) + stamp, lines[0])
+    assert all(re.fullmatch(r'\[reader voice\] (' + expected + '|disconnected)' + stamp, line) for line in lines)
+
+
+def test_unread_replies_are_logged_outside_playback(capsys):
+    from dashboard.mobile_voice import PLAYBACK_EVENTS, REPLY_EVENTS, upload
+
+    def masked(data):
+        return bytes([129, 128 + len(data)]) + bytes(4) + data
+
+    class Upstream:
+        def sendall(self, _):
+            raise AssertionError('Diagnostics must stay on this machine')
+
+    upload(io.BytesIO(masked(b'diag:prompt_missing') + masked(b'diag:prompt_missing') + masked(b'diag:unread_hidden')
+                      + masked(b'diag:some reply text')), Upstream())
+    lines = capsys.readouterr().err.splitlines()
+    assert [line.split(' at=')[0] for line in lines[:2]] == ['[reader voice] prompt_missing', '[reader voice] unread_hidden']
+    assert 'reply text' not in ''.join(lines)
+    # A name the relay does not know ends the voice, so it must know all that the phone sends.
+    mobile = Path(__file__).resolve().parents[1] / 'dashboard/mobile'
+    voice = (mobile / 'reader_voice.js').read_text()
+    calls = re.findall(r"\b(?:diagnostic|pause)\(s,([^;\n]*)|\blose\(([^;\n]*)", voice)
+    names = {name for call in calls for name in re.findall(r"'([a-z]+(?:_[a-z]+)+)'", ''.join(call))}
+    names |= set(re.findall(r"\blost:'([a-z_]+)'", (mobile / 'conversation.js').read_text()))
+    assert len(names) > 20 and 'mode_change' in names
+    known = {name.decode() for name in PLAYBACK_EVENTS | REPLY_EVENTS}
+    assert names - known - {'barge_in', 'echo_resume'} == set()
+
+
+@pytest.mark.parametrize('case', ['single', 'together', 'apart', 'scrolled', 'burst', 'notice', 'offline', 'noise', 'echo', 'question',
+                                  'talking', 'recognition', 'interrupt', 'reread', 'whole',
+                                  'hidden', 'flicking', 'waiting', 'network', 'unsent', 'blocked', 'stays_closed', 'long',
+                                  'unclear', 'hearing', 'joined',
+                                  'steer_before_reply', 'steer_two_waiting', 'steer_three_in_a_row',
+                                  'steer_merged_prompt', 'steer_merged_then_third', 'steer_cut_first_no_repeat',
+                                  'steer_second_missing_times_out', 'steer_heard_first_keeps_second',
+                                  'normal_before_reply', 'steer_guards'])
+def test_converse_reads_every_reply(case):
+    if not shutil.which('node'):
+        pytest.skip('Node required')
+    result = subprocess.run(['node', str(Path(__file__).with_name('mobile_converse.mjs')), case],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
