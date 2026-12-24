@@ -101,6 +101,10 @@ sys.stdout.write(text.replace("\\", "\\\\").replace("&", r"\&").replace("|", r"\
 
 render_plist() {
   local destination="${1:-$PLIST_DST}"
+  local named_accounts_dir=""
+  if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == legacy ]]; then
+    named_accounts_dir="${AGENTSTACK_CODEX_ACCOUNTS_DIR:-}"
+  fi
   [[ -d "${destination%/*}" ]] || mkdir -p "${destination%/*}" || return 1
   sed \
     -e "s|__LABEL_PREFIX__|$(sed_escape "$LABEL_PREFIX")|g" \
@@ -131,6 +135,7 @@ render_plist() {
     -e "s|__CODEX_ADD_DIRS__|$(xml_sed_escape "$CODEX_ADD_DIRS_SETTING")|g" \
     -e "s|__CHILD_RESUME_RETENTION_DAYS__|$(xml_sed_escape "${AGENTSTACK_CHILD_RESUME_RETENTION_DAYS:-30}")|g" \
     -e "s|__CODEX_BIN__|$(xml_sed_escape "${AGENTSTACK_CODEX_BIN:-}")|g" \
+    -e "s|__CODEX_ACCOUNTS_DIR__|$(xml_sed_escape "$named_accounts_dir")|g" \
     -e "s|__PORTRAITS_DIR__|$(xml_sed_escape "$PORTRAITS_DIR_SETTING")|g" \
     -e "s|__CUSTOM_PORTRAITS__|$(xml_sed_escape "$CUSTOM_PORTRAITS_SETTING")|g" \
     -e "s|__CODEX_MODELS__|$(xml_sed_escape "$CODEX_MODELS_SETTING")|g" \
