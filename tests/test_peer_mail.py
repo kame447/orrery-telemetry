@@ -480,7 +480,7 @@ def test_peer_spawn_dashboard_versions_and_lost_response(tmp_path, monkeypatch):
 
 def test_paired_spawn_without_phone(tmp_path_factory, peer_dashboards, monkeypatch):
     from contextlib import contextmanager
-    from dashboard import server
+    from dashboard import server, spawn_directories
     from test_mobile_spawn import serving
 
     class Target(server.Handler):
@@ -495,7 +495,7 @@ def test_paired_spawn_without_phone(tmp_path_factory, peer_dashboards, monkeypat
             monkeypatch.setattr(server, "_peer_spawns", {})
             monkeypatch.setenv("HOME", str(home))
             monkeypatch.setenv("AGENTSTACK_MAIL_PEER_CONFIG", str(src.root / "peer-mail.json"))
-            monkeypatch.setattr(server, "_spawn_roots", lambda: [str(home)])
+            monkeypatch.setattr(spawn_directories, "_spawn_roots", lambda: [str(home)])
             monkeypatch.setattr(server, "do_spawn_held", lambda opts:
                                 launches.append(opts) or dict(ok=True, child_name="TestChild"))
             harnesses = ["claude-code", "codex-cli", "antigravity", "dsh", "hermes"]
@@ -543,7 +543,7 @@ def test_paired_spawn_without_phone(tmp_path_factory, peer_dashboards, monkeypat
                     assert launches[-1]["parent"] == "TestParent@peer-b"
                     assert launches[-1]["parent_registration_id"] == parent["id"]
                     assert len(launches) == 2 * (index + 1)
-                monkeypatch.setattr(server, "_spawn_roots", lambda: [])
+                monkeypatch.setattr(spawn_directories, "_spawn_roots", lambda: [])
                 _, denied = fetch(path, dict(choice, receipt=uuid.uuid4().hex))
                 assert denied["state"] == "failed" and denied["failure_reason"] == "launch_directory"
                 settings = home / ".agentstack/mobile.json"
@@ -567,7 +567,7 @@ def test_paired_spawn_without_phone(tmp_path_factory, peer_dashboards, monkeypat
 
 @pytest.mark.parametrize("codex", [False, True], ids=["claude", "codex"])
 def test_dashboard_spawns_for_remote_parent_and_reports_to_it(spawn_pair, tmp_path, monkeypatch, codex):
-    from dashboard import server
+    from dashboard import server, spawn_directories
     from test_spawn_child_embed_task import _executable, _fake_launch_env
 
     node_a, node_b = reversed(spawn_pair) if codex else spawn_pair
@@ -653,7 +653,7 @@ def test_dashboard_spawns_for_remote_parent_and_reports_to_it(spawn_pair, tmp_pa
         from test_mobile_spawn import Input, OWNER, ORIGIN, Store, serving, request
 
         monkeypatch.setenv("HOME", str(node_a.root / "home"))
-        monkeypatch.setattr(server, "_spawn_roots", lambda: [str(workdir)])
+        monkeypatch.setattr(spawn_directories, "_spawn_roots", lambda: [str(workdir)])
         config = mobile_relay.Config(OWNER, ORIGIN, upstream_port=httpd.server_port,
                                      input_enabled=True, phone_policy_reviewed=True)
         reader = mobile_relay.make_server(config, store=Store(), input_client=Input(31), test_port=0)

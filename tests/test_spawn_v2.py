@@ -16,6 +16,7 @@ from http.server import ThreadingHTTPServer
 import pytest
 
 import dashboard.server as server
+from dashboard import spawn_directories
 
 
 @pytest.fixture(autouse=True)
@@ -1027,7 +1028,7 @@ def test_spawn_directory_search_scope_order_and_cache(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("AGENTSTACK_SPAWN_ROOTS", str(root))
     monkeypatch.setenv("AGENTSTACK_SPAWN_DIRS", str(preset))
-    monkeypatch.setattr(server, "_spawn_search_cache", None)
+    monkeypatch.setattr(spawn_directories, "_spawn_search_cache", None)
 
     def names(query):
         return [item["name"] for item in server.spawn_directory_search(query)["dirs"]]
@@ -1036,8 +1037,8 @@ def test_spawn_directory_search_scope_order_and_cache(monkeypatch, tmp_path):
     assert len(names("CafÉ")) == 1
     (root / "Project-new").mkdir()
     assert names("new") == []
-    scope, _, paths, truncated = server._spawn_search_cache
-    server._spawn_search_cache = (scope, 0.0, paths, truncated)
+    scope, _, paths, truncated = spawn_directories._spawn_search_cache
+    spawn_directories._spawn_search_cache = (scope, 0.0, paths, truncated)
     assert names("new") == ["Project-new"]
     monkeypatch.delenv("AGENTSTACK_SPAWN_DIRS")
     assert names("preset") == []
@@ -1064,7 +1065,7 @@ def test_scoped_directory_search_reuses_limits_exclusion_and_cache(monkeypatch, 
     (projects / "alias").symlink_to(alternate, target_is_directory=True)
     monkeypatch.setenv("AGENTSTACK_SPAWN_ROOTS", str(root))
     monkeypatch.setenv("AGENTSTACK_SPAWN_DIRS", str(outside))
-    monkeypatch.setattr(server, "_spawn_search_cache", None)
+    monkeypatch.setattr(spawn_directories, "_spawn_search_cache", None)
 
     def names(under, query="tm3000"):
         return [row["name"] for row in server.spawn_directory_search(query, str(under))["dirs"]]
@@ -1081,8 +1082,8 @@ def test_scoped_directory_search_reuses_limits_exclusion_and_cache(monkeypatch, 
     assert names(projects) == ["tm3000", "tm3000-level-four"]
     (projects / "tm3000-new").mkdir()
     assert names(projects) == ["tm3000", "tm3000-level-four"]
-    key, _, paths, truncated = server._spawn_search_cache
-    server._spawn_search_cache = key, 0, paths, truncated
+    key, _, paths, truncated = spawn_directories._spawn_search_cache
+    spawn_directories._spawn_search_cache = key, 0, paths, truncated
     assert names(projects) == ["tm3000", "tm3000-level-four", "tm3000-new"]
 
 
@@ -1090,12 +1091,12 @@ def test_spawn_directory_search_reports_truncation(monkeypatch, tmp_path):
     for name in ("MatchOne", "MatchTwo", "MatchThree"):
         (tmp_path / name).mkdir()
     monkeypatch.setenv("AGENTSTACK_SPAWN_ROOTS", str(tmp_path))
-    monkeypatch.setattr(server, "_spawn_search_cache", None)
-    monkeypatch.setattr(server, "_SPAWN_SEARCH_RESULT_CAP", 2)
+    monkeypatch.setattr(spawn_directories, "_spawn_search_cache", None)
+    monkeypatch.setattr(spawn_directories, "_SPAWN_SEARCH_RESULT_CAP", 2)
     result = server.spawn_directory_search("match")
     assert result["truncated"] and len(result["dirs"]) == 2
-    monkeypatch.setattr(server, "_spawn_search_cache", None)
-    monkeypatch.setattr(server, "_SPAWN_SEARCH_ENTRY_CAP", 1)
+    monkeypatch.setattr(spawn_directories, "_spawn_search_cache", None)
+    monkeypatch.setattr(spawn_directories, "_SPAWN_SEARCH_ENTRY_CAP", 1)
     result = server.spawn_directory_search("match")
     assert result["truncated"] and len(result["dirs"]) == 1
 
