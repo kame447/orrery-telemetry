@@ -110,9 +110,29 @@ def test_windows_catalog_probe_uses_only_read_only_permission_check(tmp_path, sc
         assert status == 0 and calls == ["started", '["check_permissions", {"prompt": false}]']
 
 
-def test_windows_catalog_probe_reports_a_running_but_unanswering_daemon(tmp_path):
+def test_windows_catalog_probe_reports_handshake_timeout(monkeypatch):
     from dashboard.screen_driver_probe import DRIVER_NOT_ANSWERING, probe
 
+    async def handshake_timeout(self, stack):
+        assert self.timeout == 3
+        raise TimeoutError
+
+    monkeypatch.setattr(Relay, "_open", handshake_timeout)
+    assert asyncio.run(probe(None)) == DRIVER_NOT_ANSWERING
+
+
+def test_windows_catalog_probe_reports_a_running_but_unanswering_daemon(tmp_path, monkeypatch):
+    from dashboard.screen_driver_probe import DRIVER_NOT_ANSWERING, probe
+
+    # The hang test exercises the permission-call timeout, not the startup
+    # deadline. Slow CI workers can otherwise hit the earlier deadline.
+    original_open = Relay._open
+
+    async def open_with_fixture_startup_budget(self, stack):
+        self.timeout = 20
+        await original_open(self, stack)
+
+    monkeypatch.setattr(Relay, "_open", open_with_fixture_startup_budget)
     driver, log = tmp_path / "driver.py", tmp_path / "calls"
     driver.write_text(FIXTURE.replace('SCHEMAS["darwin"]', 'SCHEMAS["windows"]'))
     params = StdioServerParameters(command=sys.executable, args=[str(driver), str(log), "hang"])
