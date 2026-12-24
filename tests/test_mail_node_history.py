@@ -69,7 +69,6 @@ def reader(tmp_path, monkeypatch):
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(tmp_path))
     monkeypatch.setattr(server, '_project_key', lambda: PROJECT)
     monkeypatch.setattr(server, '_INSTANCE_SCOPE', None)
-    monkeypatch.setattr(server, 'GLOBAL_MODE', False)
     install_offline_quotas(server, monkeypatch=monkeypatch)
     return db
 
@@ -186,50 +185,6 @@ def test_page_limits_serialized_projection_and_recipient_rows(reader):
         assert code == 503 and 'messages' not in json.loads(raw)
 
 
-def test_global_http_requires_operator_and_keeps_the_selected_viewpoint(tmp_path, monkeypatch):
-    from dashboard import global_backend, http_operator
-
-    home = tmp_path / 'operator'
-    home.mkdir(mode=0o700)
-    http_operator.configure(home)
-    token = http_operator.read_capability(home)
-    headers = {'Authorization': 'Bearer ' + token}
-    runtime = tmp_path / 'global'
-    runtime.mkdir(mode=0o700)
-    binding = record(runtime/'external-mcp', 'approved')
-    value = json.loads(binding.read_text())
-    binding.write_text(json.dumps({**value, 'scope_mode':'global', 'project_id':None}))
-    calls = []
-
-    class Operator:
-        def __init__(self, config):
-            self.runtime = runtime
-            self.binding = {'expected_server_instance_id': INSTANCE}
-
-        def read(self, params):
-            if params['mail_instance_id'] != INSTANCE:
-                raise RuntimeError('TARGET_UNAVAILABLE')
-            calls.append(params)
-            return {'data': {'ok':True, 'messages':[],
-                             'target': {'mail_instance_id': INSTANCE, 'mail_agent_id': params['target_agent_id']}}}
-
-    monkeypatch.setitem(global_backend.OPERATOR_API, 'RuntimeOperator', Operator)
-    monkeypatch.setenv('AGENTSTACK_HOME', str(home))
-    monkeypatch.setattr(server, 'GLOBAL_MODE', True)
-    monkeypatch.setattr(server, 'BIND_HOST', '127.0.0.1')
-    install_offline_quotas(server, monkeypatch=monkeypatch)
-    with serving(dashboard_http_fixture(server)) as port:
-        assert get(port, PATH + query(view_as_agent_id=2))[0] == 403
-        assert get(port, PATH + query(), headers)[0] == 400
-        assert get(port, PATH + query(OTHER_INSTANCE, view_as_agent_id=2), headers)[0] == 404
-        assert get(port, PATH + query(view_as_agent_id=2), headers)[0] == 200
-        assert get(port, '/api/mobile-mail-node-history' + query(view_as_agent_id=2), headers)[0] == 404
-        code, _, raw = get(port, '/api/version', headers)
-        assert code == 200 and json.loads(raw)['capabilities']['mail_node_history'] == 1
-    assert calls == [dict(kind='node_history', target_agent_id=1, mail_instance_id=INSTANCE,
-                          view_as_agent_id=2, limit=30, cursor=None)]
-
-
 def test_mobile_history_echoes_the_normalized_uuid_from_its_roster(reader):
     stored = '11111111-1111-1111-1111-111111111111'
     with closing(sqlite3.connect(reader)) as con, con:
@@ -305,37 +260,3 @@ def history_response(port, path, headers=None):
         response = connection.getresponse()
         stable_headers = tuple((key, value) for key, value in response.getheaders() if key != 'Date')
         return response.status, stable_headers, response.read()
-
-
-def test_expired_global_binding_hides_mcp_registration(tmp_path, monkeypatch):
-    from dashboard import global_backend, http_operator
-
-    home = tmp_path / 'operator'
-    home.mkdir(mode=0o700)
-    http_operator.configure(home)
-    headers = {'Authorization': 'Bearer ' + http_operator.read_capability(home)}
-    runtime = tmp_path / 'global'
-    runtime.mkdir(mode=0o700)
-    binding = record(runtime/'external-mcp', 'approved')
-    value = json.loads(binding.read_text())
-    binding.write_text(json.dumps({**value, 'scope_mode':'global', 'project_id':None}))
-
-    class ExpiredOperator:
-        def __init__(self, config):
-            self.runtime = runtime
-            self.binding = {'expected_server_instance_id': INSTANCE}
-
-        def read(self, params):
-            raise RuntimeError('STALE_RUNTIME_BINDING')
-
-    monkeypatch.setitem(global_backend.OPERATOR_API, 'RuntimeOperator', ExpiredOperator)
-    monkeypatch.setenv('AGENTSTACK_HOME', str(home))
-    monkeypatch.setattr(server, 'GLOBAL_MODE', True)
-    monkeypatch.setattr(server, 'BIND_HOST', '127.0.0.1')
-    install_offline_quotas(server, monkeypatch=monkeypatch)
-    with serving(dashboard_http_fixture(server)) as port:
-        registered = history_response(port, PATH+query(target=1, view_as_agent_id=2), headers)
-        unregistered = history_response(port, PATH+query(target=2, view_as_agent_id=2), headers)
-        assert registered == unregistered
-        assert registered[0] == 403
-        assert json.loads(registered[2]) == {'ok': False, 'error': 'mail_reader_forbidden'}

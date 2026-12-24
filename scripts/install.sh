@@ -60,7 +60,6 @@ DSH_OPT_IN=""
 HERMES_OPT_IN=""
 DSH_NODE="${AGENTSTACK_DSH_NODE:-}"
 MANAGED_SPAWN_CONFIG_SETTING="${AGENTSTACK_MANAGED_SPAWN_CONFIG:-}"
-RUNTIME_MODE_SETTING="${AGENTSTACK_RUNTIME_MODE:-}"
 DASHBOARD_ALLOWED_ORIGINS_SETTING="${AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS:-}"
 HARNESS_CACHE="${AGENTSTACK_HARNESS_CACHE:-}"
 INSTALL_DIR="${AGENTSTACK_HOME:-$HOME/.agentstack}"
@@ -253,7 +252,7 @@ Options:
                          Keep normal-finished Claude/Codex child resume credentials
                          for this many days (default: existing env.sh, else 30;
                          0 restores full deletion)
-  --no-wsl-anchor        WSL (legacy dashboard): turn off the automatic hold.
+  --no-wsl-anchor        WSL: turn off the automatic hold.
                          The default holds WSL while agents work and releases
                          the hold after 60 idle seconds. The choice is saved in
                          env.sh; --wsl-anchor restores the hold.
@@ -823,7 +822,6 @@ fi
 resolve_setting PORT AGENTSTACK_PORT 8770
 resolve_setting DSH_NODE AGENTSTACK_DSH_NODE "" kept
 resolve_setting MANAGED_SPAWN_CONFIG_SETTING AGENTSTACK_MANAGED_SPAWN_CONFIG ""
-resolve_setting RUNTIME_MODE_SETTING AGENTSTACK_RUNTIME_MODE legacy kept
 resolve_setting DASHBOARD_ALLOWED_ORIGINS_SETTING AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS ""
 resolve_setting LABEL_PREFIX AGENTSTACK_LABEL_PREFIX org.agentstack kept
 LABEL_PREFIX_SOURCE="$SETTING_SOURCE"
@@ -2346,7 +2344,7 @@ check_agent_mail_provisioning_dependencies() {
 
 validate_repo_assets() {
   local source
-  for source in "$RUNTIME_SCHEMA_SOURCE" "$RUNTIME_FIXTURE_SOURCE" "${RUNTIME_CLIENT_CONTRACT_SOURCES[@]}" "${RUNTIME_PUBLIC_ENTRY_SOURCES[@]}"; do
+  for source in "$RUNTIME_SCHEMA_SOURCE" "${RUNTIME_CLIENT_CONTRACT_SOURCES[@]}" "${RUNTIME_PUBLIC_ENTRY_SOURCES[@]}"; do
     [[ -f "$source" ]] || die "missing runtime client contract: ${source#"$REPO_ROOT"/}; use a complete source checkout or archive"
   done
   [[ -f "$REPO_ROOT/bin/agentstack-protected-roots" ]] || die "missing bin/agentstack-protected-roots"
@@ -2617,7 +2615,6 @@ detect_service_kind() {
 # The installer records the hold setting. Other Windows clients may keep
 # WSL running after the dashboard releases its own hold.
 report_wsl_anchor() {
-  [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == legacy ]] || return 0
   dashboard_under_wsl || return 0
   if [[ "$WSL_ANCHOR_SETTING" == "1" ]]; then
     say "WSL: the dashboard holds WSL while agents work and releases its hold after 60 idle seconds (--no-wsl-anchor to turn off)"
@@ -2712,7 +2709,6 @@ copy_tree() {
 }
 
 RUNTIME_SCHEMA_SOURCE="$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/schema_contract.py"
-RUNTIME_FIXTURE_SOURCE="$REPO_ROOT/packages/agentstack_mail/fixtures/global-server-s2a.json"
 RUNTIME_CLIENT_CONTRACT_SOURCES=(
   "$REPO_ROOT/bin/lib/bundled_skill_links.py"
   "$REPO_ROOT/bin/lib/instruction_blocks.py"
@@ -2722,39 +2718,24 @@ RUNTIME_CLIENT_CONTRACT_SOURCES=(
   "$REPO_ROOT/scripts/codex_plugin_trust.py"
   "$REPO_ROOT/scripts/codex-reservation-status.py"
   "$REPO_ROOT/scripts/build-codex-app-marketplace.py"
-  "$REPO_ROOT/bin/lib/runtime_delivery.py"
   "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/show_files.py"
   "$REPO_ROOT/bin/lib/protected_roots.py"
   "$REPO_ROOT/bin/lib/instance_scope.py"
   "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/reservation_paths.py"
-  "$REPO_ROOT/bin/lib/runtime_operator.py"
-  "$REPO_ROOT/bin/lib/runtime_observation.py"
   "$REPO_ROOT/bin/lib/runtime_tmux.py"
   "$REPO_ROOT/bin/lib/pane_submission.py"
+  "$REPO_ROOT/bin/lib/pane_submission_core.py"
   "$REPO_ROOT/bin/lib/mail_read_state.py"
-  "$REPO_ROOT/bin/lib/runtime_target.py"
   "$REPO_ROOT/bin/lib/runtime_tmux_consumer.py"
   "$REPO_ROOT/bin/lib/legacy_consumer.py"
   "$REPO_ROOT/bin/lib/process_observation.py"
   "$REPO_ROOT/bin/lib/legacy-tmux-consumer.sh"
-  "$REPO_ROOT/bin/lib/runtime_tmux_target_contract.json"
   "$REPO_ROOT/dashboard/terminal_state.py"
   "$REPO_ROOT/dashboard/question_screen.py"
   "$REPO_ROOT/bin/lib/runtime_tmux_contract.json"
-  "$REPO_ROOT/packages/agentstack_mail/fixtures/global-runtime-observation.json"
-  "$REPO_ROOT/packages/agentstack_mail/fixtures/global-client-4c.json"
-  "$REPO_ROOT/bin/lib/global-client-loader.sh"
-  "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/global_s2b_contract.py"
-  "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/global_s2c_contract.py"
-  "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/global_ui_contract.py"
-  "$REPO_ROOT/packages/agentstack_mail/fixtures/global-ui.json"
-  "$REPO_ROOT/packages/agentstack_mail/fixtures/global-server-s2b.json"
-  "$REPO_ROOT/packages/agentstack_mail/fixtures/global-server-s2c.json"
-  "$REPO_ROOT/packages/agentstack_mail/fixtures/global-client-4b.json"
 )
 RUNTIME_PUBLIC_ENTRY_SOURCES=(
   "$REPO_ROOT/bin/agentstack-http-operator"
-  "$REPO_ROOT/bin/agentstack-ui-client"
 )
 # The Gemini installer stages its runtime and launch hooks together before
 # publishing provider_server.py, which makes service_runner.py load them.
@@ -2976,9 +2957,7 @@ install_payload() {
     cp "$SCRIPT_DIR/lib/install_examples.py" "$BIN_DIR/lib/install_examples.py"
     cp "$REPO_ROOT/bin/lib/agentstack-launch.sh" "$BIN_DIR/lib/agentstack-launch.sh"
     cp "$REPO_ROOT/bin/lib/agentstack-register.sh" "$BIN_DIR/lib/agentstack-register.sh"
-    cp "$REPO_ROOT/bin/lib/runtime_client.py" "$BIN_DIR/lib/runtime_client.py"
     cp "$RUNTIME_SCHEMA_SOURCE" "$BIN_DIR/lib/schema_contract.py"
-    cp "$RUNTIME_FIXTURE_SOURCE" "$BIN_DIR/lib/global-server-s2a.json"
     local runtime_source
     for runtime_source in "${RUNTIME_CLIENT_CONTRACT_SOURCES[@]}"; do
       cp "$runtime_source" "$BIN_DIR/lib/$(basename "$runtime_source")"
@@ -2987,7 +2966,6 @@ install_payload() {
       cp "$runtime_source" "$BIN_DIR/$(basename "$runtime_source")"
       chmod +x "$BIN_DIR/$(basename "$runtime_source")"
     done
-    cp "$REPO_ROOT/bin/agentstack-runtime-client" "$BIN_DIR/agentstack-runtime-client"
   fi
   # Retire the fork-only experimental command on upgrade. Keep runtime
   # lock files intact; existing processes must be able to release leases.
@@ -3618,8 +3596,6 @@ values = {
     "AGENTSTACK_VAULT": "$VAULT_SETTING",
     "AGENTSTACK_PYTHON": sys.argv[2],
     "AGENTSTACK_MAIL_TOOLS_LOG_ENABLED": "$MAIL_TOOLS_LOG_ENABLED_SETTING",
-    "AGENTSTACK_RUNTIME_MODE": "${AGENTSTACK_RUNTIME_MODE:-legacy}",
-    "AGENTSTACK_GLOBAL_SERVER_CONFIG": "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}",
     "AGENTSTACK_PATH": "$PATH_VALUE",
     # Record chosen values; the next install also preserves saved nondefaults
     # even when their names are absent from this list.
@@ -3993,7 +3969,7 @@ render_native_mail_runner() {
     "$NATIVE_MAIL_VENV/bin/agentstack-mail-service" \
     "$NATIVE_MAIL_VENV/bin/agentstack-mail" "$NATIVE_MAIL_ENV" \
     "$NATIVE_MAIL_STATE_ROOT" "$NATIVE_MAIL_SOURCE_ID" "$NATIVE_MAIL_VENV" \
-    "$MCP_URL" "$NATIVE_MAIL_ENROLL_BIN" "$NATIVE_MAIL_DEPLOYMENT" "$BIN_DIR/lib/runtime_client.py" "$PYTHON_BIN" "${AGENTSTACK_RUNTIME_MODE:-legacy}" \
+    "$MCP_URL" "$NATIVE_MAIL_ENROLL_BIN" "$NATIVE_MAIL_DEPLOYMENT" "" "$PYTHON_BIN" "legacy" \
     "" "" \
     "$managed_checkout_build" <<'PY'
 import json
@@ -4028,8 +4004,6 @@ command = [
     "--env-file", env_file,
     "--state-root", state_root,
 ]
-if runtime_mode == "global":
-    command = [python_bin, runtime_client, "service-exec", *command]
 payload = "\n".join([
     "#!/usr/bin/env bash",
     "set -u",
@@ -5308,8 +5282,6 @@ PATH=$PATH_VALUE
 AGENTSTACK_MAIL_HOME=$MAIL_HOME
 AGENTSTACK_SIGNALS_DIR=$SIGNALS_DIR
 AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR
-AGENTSTACK_RUNTIME_MODE=${AGENTSTACK_RUNTIME_MODE:-legacy}
-AGENTSTACK_GLOBAL_SERVER_CONFIG=${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}
 ENVLIST
 } # end mail_watcher_environment
 
@@ -5591,8 +5563,6 @@ render_launchd_plist() {
       __LABEL_PREFIX__ "$LABEL_PREFIX"
       __INSTALL_DIR__ "$DASHBOARD_DIR"
       __PYTHON__ "$PYTHON_BIN"
-      __RUNTIME_MODE__ "${AGENTSTACK_RUNTIME_MODE:-legacy}"
-      __GLOBAL_SERVER_CONFIG__ "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}"
       __PORT__ "$PORT"
       __DASHBOARD_ALLOWED_ORIGINS__ "${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}"
       __MAIL_DB__ "$MAIL_DB"
@@ -5682,8 +5652,6 @@ python_bin, dashboard_dir = sys.argv[2:]
 env = {
     "AGENTSTACK_PYTHON": python_bin,
     "AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS": os.environ.get("AGENTSTACK_INSTALL_DASHBOARD_ORIGINS", ""),
-    "AGENTSTACK_RUNTIME_MODE": "${AGENTSTACK_RUNTIME_MODE:-legacy}",
-    "AGENTSTACK_GLOBAL_SERVER_CONFIG": "${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}",
     "AGENTSTACK_PORT": "$PORT",
     "AGENTSTACK_LABEL_PREFIX": "$LABEL_PREFIX",
     "AGENTSTACK_MAIL_DB": "$MAIL_DB",
@@ -6641,16 +6609,6 @@ ensure_peer_mail_created_at() {
 
 main() {
   validate_repo_assets
-  # Select once before installer probes or lifecycle actions. Live/global
-  # cutover is still a later operator procedure, never a legacy install.
-  . "$REPO_ROOT/bin/lib/global-client-loader.sh"
-  ags_client_bootstrap "$ENV_FILE" --literal --system "$@" || return $?
-  ags_client_select && _ags_install_rc=0 || _ags_install_rc=$?
-  if [[ "$_ags_install_rc" == 0 ]]; then
-    printf '%s\n' GLOBAL_INSTALL_REQUIRES_PR7 >&2
-    return 2
-  fi
-  [[ "$_ags_install_rc" == 125 ]] || return "$_ags_install_rc"
   resolve_codex_install_setting
   say "ORRERY Telemetry core installer"
   say "tier: $TIER"

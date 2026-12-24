@@ -9,7 +9,7 @@ from scripts import ci_linux_test_plan as plan
 
 
 # The measured Ubuntu plan: 2355 reviewed cases plus 34 portable global protocol cases.
-EXPECTED_UBUNTU_CASES = 2066  # 2389 measured, less the retired fresh cases.
+EXPECTED_UBUNTU_CASES = 1369  # 2389 measured, less the retired fresh/global cases.
 REQUIRED_MACOS_CASES = {
     "tests/test_install_mail_update.py::test_update_back_to_the_previous_candidate_reuses_its_render",
     "tests/test_install_mail_update.py::test_reinstalling_the_same_build_with_mail_stopped_reuses_its_render",

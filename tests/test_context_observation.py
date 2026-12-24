@@ -368,7 +368,7 @@ def test_graph_reads_the_bound_context_and_keeps_pane_fallback(tmp_path, monkeyp
     monkeypatch.setattr(server, "_raw_graph", lambda: {"nodes": [node]})
     monkeypatch.setattr(server, "_graph_keep", lambda *_: ({name}, 1, {name: session}, {}, None))
     monkeypatch.setattr(server, "_agent_process_alive", lambda *_: True)
-    pane = {"ctx_used": 12}
+    pane = {"ctx_used": 12, "background_shells": 2}
     monkeypatch.setattr(server, "_agent_runtime", lambda *_: pane)
     monkeypatch.setattr(server, "_resume_registration", lambda *_: {"agent_id": 1})
     if provider == "codex":
@@ -381,6 +381,7 @@ def test_graph_reads_the_bound_context_and_keeps_pane_fallback(tmp_path, monkeyp
     for helper in ("_deliverables_index", "_annotations", "_name_substitutions", "_persistent_profiles"):
         monkeypatch.setattr(server, helper, dict)
     assert server.graph_payload(7, False)["nodes"][0]["ctx_used"] == used
+    assert server.graph_payload(7, False)["nodes"][0]["background_shells"] == (2 if provider == "claude" else None)
     pane["_reader_compaction"] = (provider, 0)
     assert server.graph_payload(7, False)["nodes"][0]["ctx_used"] == 12
     pane.pop("_reader_compaction")

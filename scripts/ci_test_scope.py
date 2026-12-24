@@ -86,13 +86,13 @@ MACOS_TESTS = {
     "hooks": (
         "tests/test_macos_consent_guard.py", "tests/test_llm_key_read_guard.py",
         "tests/test_gemini_interactive.py", "tests/test_runtime_defaults.py",
+        "tests/test_native_child_resume.py",
     ),
     "provider": (
         "tests/test_human_wait.py", "tests/test_provider_stall*.py", "tests/test_turn_*.py",
         "tests/test_claude_folded_approval.py",
         "tests/test_harness_activity.py", "tests/test_dashboard_tmux_reuse.py",
-        "tests/test_runtime_target_http.py", "tests/test_runtime_tmux_target.py",
-        "tests/r2_tb_v3/test_operator_confirmation.py",
+        "tests/test_runtime_provider.py",
     ),
     "installer": (
         "tests/test_install*.py", "tests/test_runtime_defaults.py",
@@ -122,7 +122,7 @@ INPUT_DOCUMENT = re.compile(
     rb"(?:[^/]+/)*tests/fixtures/[^\0]+\.md|"
     rb"examples/native-harnesses/README(?:\.en)?\.md|"
     rb"integrations/codex_app/README\.md|packages/agentstack_mail/(?:README|NOTICE)\.md|"
-    rb"docs/(?:api|agentstack-mail|global-delivery-client|fresh-global-update)(?:\.en)?\.md"
+    rb"docs/(?:api|agentstack-mail|global-delivery-client)(?:\.en)?\.md"
     rb")"
 )
 

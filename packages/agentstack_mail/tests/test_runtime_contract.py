@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -71,6 +73,21 @@ def _load_settings() -> tuple[ModuleType, Any]:
     return config, get_settings()
 
 
+def _load_fresh_settings(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Read the defaults from a private copy of the config module.
+
+    The module fixes its default paths from HOME when it is first imported.
+    Another test file in the same worker may have imported it under its own HOME.
+    """
+    shared = _require_module("agentstack_mail.config")
+    spec = importlib.util.spec_from_file_location("_fresh_agentstack_mail_config", str(shared.__file__))
+    assert spec is not None and spec.loader is not None
+    config = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, config)
+    spec.loader.exec_module(config)
+    return _require_attr(config, "get_settings")()
+
+
 def test_isolated_defaults_ignore_all_legacy_environment_names(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -86,23 +103,20 @@ def test_isolated_defaults_ignore_all_legacy_environment_names(
     for name, value in LEGACY_ENV.items():
         monkeypatch.setenv(name, value)
 
-    config, settings = _load_settings()
+    settings = _load_fresh_settings(monkeypatch)
 
-    try:
-        assert settings.http.port == ISOLATION_DEFAULTS.port
-        assert settings.http.path == ISOLATION_DEFAULTS.mcp_path == "/mcp"
-        assert _sqlite_path(settings.database.url) == Path(
-            ISOLATION_DEFAULTS.database
-        ).expanduser().resolve()
-        assert Path(settings.storage.root).expanduser().resolve() == Path(
-            ISOLATION_DEFAULTS.archive
-        ).expanduser().resolve()
-        assert Path(settings.notifications.signals_dir).expanduser().resolve() == Path(
-            ISOLATION_DEFAULTS.signals
-        ).expanduser().resolve()
-        assert settings.agent_name_enforcement_mode == "coerce"
-    finally:
-        _require_attr(config, "clear_settings_cache")()
+    assert settings.http.port == ISOLATION_DEFAULTS.port
+    assert settings.http.path == ISOLATION_DEFAULTS.mcp_path == "/mcp"
+    assert _sqlite_path(settings.database.url) == Path(
+        ISOLATION_DEFAULTS.database
+    ).expanduser().resolve()
+    assert Path(settings.storage.root).expanduser().resolve() == Path(
+        ISOLATION_DEFAULTS.archive
+    ).expanduser().resolve()
+    assert Path(settings.notifications.signals_dir).expanduser().resolve() == Path(
+        ISOLATION_DEFAULTS.signals
+    ).expanduser().resolve()
+    assert settings.agent_name_enforcement_mode == "coerce"
 
 
 def test_only_agentstack_prefixed_environment_names_override_defaults(

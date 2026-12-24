@@ -63,9 +63,7 @@ from urllib.parse import urlparse, parse_qs, urlencode
 
 # Public dashboard compatibility generation (docs/tests read this source).
 API_GENERATION = 87
-# Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
-_MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
 _PROCESS_API = _runtime_runpy.run_path(
     str(Path(__file__).resolve().parents[1] / "bin/lib/process_observation.py")
 )
@@ -91,13 +89,6 @@ _MAIL_READ_STATE = _runtime_runpy.run_path(
     str(Path(__file__).resolve().parents[1] / "bin/lib/mail_read_state.py")
 )
 _read_instance_scope = _SCOPE_API["read_scope"]
-_MODE_SELECTION = _MODE_API['selected'](bootstrap=__name__ == '__main__')
-GLOBAL_MODE = _MODE_SELECTION['mode'] == 'global'
-GLOBAL_SERVER_CONFIG = str(_MODE_SELECTION['server_config'] or '')
-if __name__ == '__main__':
-    os.environ['AGENTSTACK_RUNTIME_MODE'] = _MODE_SELECTION['mode']
-    if GLOBAL_SERVER_CONFIG:
-        os.environ['AGENTSTACK_GLOBAL_SERVER_CONFIG'] = GLOBAL_SERVER_CONFIG
 
 # `server.py` is both an executable script and an importable dashboard module
 # in the tests.  Support both import roots without coupling callers to cwd.
@@ -107,6 +98,20 @@ try:
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, terminal_state, turn_outcome, turn_stalls
     from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
+    from dashboard.screen_activity import (
+        _is_activity_glyph,
+        _NUMBERED_OPTION_RE,
+        _AGY_MODEL_EFFORT,
+        _AGY_MODEL_ID,
+        _AGY_MODEL_FOOTER,
+        _CODEX_BARE_BACKGROUND_WAIT_RE,
+        _LAST_T_RE,
+        _dur,
+        _codex_truncated_work,
+        _claude_wrapped_progress,
+        _claude_task_picker,
+        _runtime_activity,
+    )
     from dashboard.peer_machine_style import (
         _PEER_STYLE_HEX_RE,
         _PEER_STYLE_MAX_EMOJI_LEN,
@@ -120,7 +125,7 @@ try:
         _validate_machine_style_color,
         _validate_machine_style_emoji,
     )
-    from dashboard import context_observation, context_rotation_evidence
+    from dashboard import context_observation, context_rotation_evidence, unpushed_work
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
     import idle_watch
@@ -135,6 +140,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import harness_helpers
     import harness_context
     import context_observation
+    import unpushed_work
     import context_rotation_evidence
     import harness_activity
     import dsh_history
@@ -144,6 +150,20 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import turn_outcome
     from display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from local_model_makers import LOCAL_MAKER_ASSETS
+    from screen_activity import (
+        _is_activity_glyph,
+        _NUMBERED_OPTION_RE,
+        _AGY_MODEL_EFFORT,
+        _AGY_MODEL_ID,
+        _AGY_MODEL_FOOTER,
+        _CODEX_BARE_BACKGROUND_WAIT_RE,
+        _LAST_T_RE,
+        _dur,
+        _codex_truncated_work,
+        _claude_wrapped_progress,
+        _claude_task_picker,
+        _runtime_activity,
+    )
     from peer_machine_style import (
         _PEER_STYLE_HEX_RE,
         _PEER_STYLE_MAX_EMOJI_LEN,
@@ -221,8 +241,7 @@ node_history = external_mcp.history_api()
 def _same_origin_request(handler) -> bool:
     origin = (handler.headers.get("Origin") or "").strip()
     fetch_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
-    matches = (origin == f"http://{handler.headers.get('Host', '')}" if GLOBAL_MODE else
-               legacy_http_admission.origin_matches(origin, getattr(handler, "_legacy_origins", frozenset())))
+    matches = legacy_http_admission.origin_matches(origin, getattr(handler, "_legacy_origins", frozenset()))
     return (not origin or matches) and fetch_site in {
         "",
         "none",
@@ -310,7 +329,7 @@ BIND_HOST = _env_text("AGENTSTACK_BIND_HOST", "127.0.0.1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX_HTML = os.path.join(HERE, "index.html")
 THEME_ASSETS = {
-    **{"/"+name:(os.path.join(HERE,name),"text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8") for name in ("global_ui.js","global_ui.css","mail_flow.js","mail_flow.css","mail_node_reader.js","mail_node_reader.css","local_model_makers.js","network_node.js","network_core.js","network_graph.css","runtime_node.js","operator_session.js","mail_controller.js","operation_controller.js")},
+    **{"/"+name:(os.path.join(HERE,name),"text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8") for name in ("mail_flow.js","mail_flow.css","mail_node_reader.js","mail_node_reader.css","local_model_makers.js","network_node.js","network_core.js","network_graph.css")},
     **{"/assets/"+name: (os.path.join(HERE,"assets",name), "image/svg+xml") for name in ("anthropic.svg","openai.svg","google.svg","dot.svg","muse.svg","orbit.svg","orbit-light.svg",*LOCAL_MAKER_ASSETS)},
     "/theme_core.js": (os.path.join(HERE, "theme_core.js"), "text/javascript; charset=utf-8"),
     "/theme_controller.js": (
@@ -329,7 +348,7 @@ THEME_ASSETS = {
     "/tour_cue.js": (os.path.join(HERE, "tour_cue.js"), "text/javascript; charset=utf-8"),
     "/tour_cue.css": (os.path.join(HERE, "tour_cue.css"), "text/css; charset=utf-8"),
 }
-DB_PATH = "" if GLOBAL_MODE else _resolve_mail_db()
+DB_PATH = _resolve_mail_db()
 MAIL_ENV_PATH = _env_path("AGENTSTACK_MAIL_ENV", "~/.agentstack/mail/.env")
 MAIL_HTTP_BEARER_MODE = _env_text(
     "AGENTSTACK_MAIL_HTTP_BEARER_MODE", "auto"
@@ -341,7 +360,7 @@ TERMINAL_SETTING = _env_text("AGENTSTACK_TERMINAL", "auto").lower()
 HOOKS_DIR = _env_path("AGENTSTACK_HOOKS_DIR", "~/.agentstack/hooks")
 # The POSIX cutover replaces the descriptor with the legacy services stopped.
 # Keep the selected scope for this process so removal cannot downgrade it.
-_INSTANCE_SCOPE = (None if GLOBAL_MODE or os.name == "nt" else
+_INSTANCE_SCOPE = (None if os.name == "nt" else
                    _read_instance_scope(os.environ.get("AGENTSTACK_HOME") or Path(HOOKS_DIR).parent))
 RUNTIME_DIR = _env_path("AGENTSTACK_RUNTIME_DIR", "~/.agentstack/runtime")
 PERSISTENT_PROFILES_DIR = _env_path(
@@ -389,7 +408,7 @@ def _render_dashboard_index(
     }
     if _dsh_enabled():
         config["dshEnabled"] = True
-    if not GLOBAL_MODE and _is_wsl():
+    if _is_wsl():
         config["mobileServe"] = True
     replacement = (
         "const AGENTSTACK_SERVER_DEFAULTS="
@@ -397,12 +416,6 @@ def _render_dashboard_index(
         + ";"
     ).encode()
     return source.replace(_DASHBOARD_CONFIG_MARKER, replacement, 1)
-
-
-def _global_dashboard_index(source):
-    try:from dashboard.global_page import render
-    except ModuleNotFoundError:from global_page import render
-    return render(_render_dashboard_index(source))
 
 
 def _resolve_version() -> str:
@@ -717,8 +730,6 @@ def mobile_portrait_payload(name: str) -> tuple[int,bytes,str]:
         from mobile_projection import NAME,png_image
     if not isinstance(name,str) or not NAME.fullmatch(name):
         return 400,b'portrait unavailable','text/plain'
-    if GLOBAL_MODE:
-        return 501,b'portrait unavailable','text/plain'
     candidates=[_portrait_file(name,False)]
     # The bundled scientific names give the same longest suffix ordering as
     # PC scientistOf. Custom resolution is always attempted before this path.
@@ -746,21 +757,6 @@ _SEP_ESCAPED = "\\037"
 def _split_tmux_fields(line: str, maxsplit: int = -1) -> list[str]:
     """Split one `-F` output row on SEP, whether tmux emitted it raw or escaped."""
     return line.replace(_SEP_ESCAPED, SEP).split(SEP, maxsplit)
-
-def _is_activity_glyph(ch: str) -> bool:
-    """Claude Code のスピナー/アクティビティ先頭グリフか判定。
-
-    Braille スピナー(U+2800–U+28FF)・ダ​ーバ​ッツの星(U+2700–U+27BF)・
-    中黒(·)・ブレット(•)・アスタリスク演算子(∗) を広めにカバーする。
-    """
-    if not ch:
-        return False
-    o = ord(ch)
-    return (
-        0x2800 <= o <= 0x28FF  # Braille spinner frames
-        or 0x2700 <= o <= 0x27BF  # ✳ ✶ ✻ ✽ など dingbats
-        or ch in "·•∗*✢◐◓◑◒"
-    )
 
 
 def _stable_live(live: str) -> str:
@@ -835,13 +831,10 @@ def _reset_tmux_consumer_cache():
 
 
 def _tmux_helper_entry():
-    """The installed transport helper a consumer is built from. When it is
-    missing: refused for a global or unproven placement, None (bare tmux) for a
-    proven pure legacy one. Run before every use, kept consumer or not."""
+    """The installed transport helper a consumer is built from. Run before every
+    use, kept consumer or not."""
     path=Path(HOOKS_DIR).parent/'bin/lib/runtime_tmux.py'
     if not path.is_file():
-        # Mode admission above already rejected an unresolved global install.
-        if GLOBAL_MODE or _MODE_API['unproven_client_placement'](Path(HOOKS_DIR).parent):raise RuntimeError('GLOBAL_TARGET_HELPER_UNAVAILABLE')
         return None
     return path, path.with_name('legacy_consumer.py').is_file()
 
@@ -920,11 +913,6 @@ def _build_legacy_tmux_consumer(entry=None):
     factory=path.with_name('legacy_consumer.py')
     if has_factory:
         return _runtime_runpy.run_path(str(factory))['LegacyConsumer'](home,transport_api=api)
-    # An older complete transport may prove a pure legacy placement; otherwise
-    # absence of the adapter is not permission to type into an unknown pane.
-    if 'global_inventory' in api:
-        inventory=api['global_inventory'](home)
-        if inventory['global_complete'] and not inventory['proofs']:return None
     raise RuntimeError('GLOBAL_TARGET_HELPER_UNAVAILABLE')
 
 def _tmux_run(args,**kwargs):
@@ -1779,7 +1767,7 @@ class _AgentsAnswer:
         return sessions
 
     def __init__(self, history_days: float | None, live_first: bool = False, *, rotation: bool = False) -> None:
-        defer = live_first and not GLOBAL_MODE
+        defer = live_first
         if rotation:
             self.rotation = context_rotation_evidence.Evidence(
                 RUNTIME_DIR, open_mail=_db, read_private=_card_private_mapping,
@@ -3023,7 +3011,7 @@ def _history_binding_fields(row: dict, *, now: float, claude_index=None, session
     program = row.get("program")
     if (versioned_stopped and registration is not None and program and row.get("running") is False
             and session_state is None and row.get("category") in {"gone", "retired"}
-            and not include_activity and not include_decode and not GLOBAL_MODE):
+            and not include_activity and not include_decode):
         key = (DB_PATH, row.get("mail_instance_id"), registration["project_key"], registration["agent_id"],
                registration["program"], registration.get("model"), row["name"], program, row.get("category"),
                row.get("created"), row.get("retired"), row.get("surface"),
@@ -3043,12 +3031,10 @@ def _history_binding_fields(row: dict, *, now: float, claude_index=None, session
             cacheable=cacheable,
         )
     if program in agy_history.PROGRAMS:
-        if GLOBAL_MODE:
-            return agy_history.unbound("protected_history_required")
         return agy_history.binding(RUNTIME_DIR, row["name"],
                                    _resume_registration(row["name"], agy_history.PROGRAMS), session_state,
                                    include_decode=include_decode)
-    if reuse_stopped and program and row.get("running") is False and not GLOBAL_MODE:
+    if reuse_stopped and program and row.get("running") is False:
         # A new Mail registration may have the same display name, category
         # and created=0. Check the poll's registration before reusing a path.
         owner = _resume_registration(row["name"], {program})
@@ -3159,7 +3145,7 @@ def _is_legacy_child_state(state: dict, name: str, project_key: str) -> bool:
 
 
 def _legacy_child_state(path: Path, project_key: str) -> dict:
-    if not _valid(path.stem) or not project_key or GLOBAL_MODE:
+    if not _valid(path.stem) or not project_key:
         return {}
     state = _card_private_mapping(path)
     return state if _is_legacy_child_state(state, path.stem, project_key) else {}
@@ -3178,7 +3164,7 @@ def _incomplete_legacy_resume_state(name: str, program: str) -> bool:
 
 def _unregistered_legacy_children(project_key: str, excluded: set[str], *, cutoff: float | None = None):
     """Display local records without introducing a Mail or launch identity."""
-    if not project_key or GLOBAL_MODE:
+    if not project_key:
         return
     directory = Path(RUNTIME_DIR) / "child-agents"
     if directory.is_symlink():
@@ -3630,8 +3616,7 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
                     "model_id": agent_card.native_model_id(status.get("model_id")) or plan.get("model"),
                     "effort": status.get("effort") or plan.get("effort"),
                     "efforts": levels,
-                    "effort_live": bool(levels and row.get("running") is True
-                                        and not GLOBAL_MODE),
+                    "effort_live": bool(levels and row.get("running") is True),
                     "act_state": "ask" if pane_choice else status.get("activity"),
                     "parent_state": "top" if plan.get("standalone") is True else "child",
                     "parent_agent": state.get("parent_agent"),
@@ -3795,8 +3780,7 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
     if kind in {"claude", "codex", "antigravity"} and row.get("running") is True:
         levels = _live_effort_levels(kind, model or row.get("model"))
         if levels:
-            effort_extra.update({"efforts": list(levels), "effort_live":
-                                 not GLOBAL_MODE})
+            effort_extra.update({"efforts": list(levels), "effort_live": True})
     if (row.get("running") and kind in (None, "claude") and session.get("mail_disabled") == "1"
             and session.get("mail_disabled_reason") in _CLAUDE_MAIL_UNAVAILABLE):
         marker = session.get("claude_conversation_tools", "")
@@ -4627,7 +4611,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     cache_scope = (DB_PATH, physical_db, poll_fs.directory_identity(physical_db) if physical_db else None, project_key,
                    getattr(_INSTANCE_SCOPE, "mail_instance_id", None),
                    getattr(_INSTANCE_SCOPE, "internal_keys", None),
-                   RUNTIME_DIR, SESSION_INDEX_DIR, CODEX_LAUNCH_DIR, CLAUDE_PROJECTS, GLOBAL_MODE)
+                   RUNTIME_DIR, SESSION_INDEX_DIR, CODEX_LAUNCH_DIR, CLAUDE_PROJECTS)
     browser_catalog_loaded = False
 
     @functools.cache
@@ -4901,11 +4885,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             if bound:
                 forecast["codex_meta"] = codex_meta
                 resume_inputs += (codex_meta,)
-        elif stopped is not None and kind == "antigravity" and not GLOBAL_MODE:
+        elif stopped is not None and kind == "antigravity":
             forecast["read_antigravity_sid"] = lambda: row.get("history_session_id") if bound else None
         if (stopped is not None and (kind is not None or program == "selftest")
-                and not stopped.forecast_is_dynamic(launch_path)
-                and not (kind == "antigravity" and GLOBAL_MODE)):
+                and not stopped.forecast_is_dynamic(launch_path)):
             row.update(_FINISHED_RESUME.get((*stopped.key, resume_inputs),
                                             stopped.version_reader(stopped.resume_version, forecast_path, launch_path),
                                             resume_fields))
@@ -4981,7 +4964,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             continue
         # A historical row with no current runtime cannot become live through
         # card enrichment. Preserve its category/name for the retired list.
-        if (defer_history and not GLOBAL_MODE
+        if (defer_history
                 and registrations is not None
                 and row["category"] in {"gone", "retired"} and not row["running"]
                 and row["name"] not in sessions and row["name"] not in codex_apps):
@@ -5228,9 +5211,7 @@ def _cached_raw_graph(graph_data, con=None, *, lineage_only: bool = False, compa
 
 
 def mobile_mail_payload(window: str) -> tuple[int, dict]:
-    """Metadata for the opt-in reader; never fallback from global to legacy DB."""
-    if GLOBAL_MODE:
-        return 501, {'status': 'unavailable', 'error': 'mobile_global_unsupported'}
+    """Metadata for the opt-in reader."""
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     from mobile_projection import WINDOWS
@@ -5259,7 +5240,6 @@ def mobile_mail_payload(window: str) -> tuple[int, dict]:
 
 def mobile_mail_content_payload(route,query):
     """Finite loopback reader API. No generic SQL, body export or ACK actions."""
-    if GLOBAL_MODE:return 501,{'error':'mobile_global_unsupported'}
     if HERE not in sys.path:sys.path.insert(0,HERE)
     from mobile_projection import WINDOWS,EVENT_KEY,endpoint
     window=query.get('window',['day'])[0]
@@ -5318,8 +5298,6 @@ def _deliverable_roots() -> list[str]:
     configured = os.environ.get("AGENTSTACK_DELIVERABLE_ROOTS", "").strip()
     if configured:
         candidates = configured.split(os.pathsep)
-    elif GLOBAL_MODE:
-        return []
     elif _INSTANCE_SCOPE is not None:
         inherited = os.environ.get("AGENTSTACK_LEGACY_DELIVERABLE_ROOT", "").strip()
         candidates = inherited.split(os.pathsep) if inherited else _INSTANCE_SCOPE.legacy_deliverable_roots
@@ -5482,8 +5460,8 @@ def _deliverables_index() -> dict:
     with _DELIV_REFRESH_LOCK:
         now = time.time()
         roots = _deliverable_roots()
-        vault_root = os.path.realpath(VAULT) if VAULT and not GLOBAL_MODE else ""
-        cache_key = (tuple(roots), vault_root, GLOBAL_MODE)
+        vault_root = os.path.realpath(VAULT) if VAULT else ""
+        cache_key = (tuple(roots), vault_root)
         cached = _DELIV_CACHE["map"]
         same_scope = _DELIV_CACHE.get("key") == cache_key
         if cached is not None and same_scope and 0 <= now - _DELIV_CACHE["ts"] < 60:
@@ -5504,8 +5482,6 @@ def _deliverables_index() -> dict:
                 for fn in fns:
                     fp = os.path.join(dp, fn)
                     real_fp = os.path.realpath(fp)
-                    if GLOBAL_MODE and not _is_within_root(real_fp, root):
-                        continue
                     if real_fp in seen_files:
                         continue
                     seen_files.add(real_fp)
@@ -6031,6 +6007,8 @@ def graph_payload(days: float, show_all: bool) -> dict:
             "sig": round(sig, 3) if running else 0.0,
             "ctx_used": context.get("ctx_used", rt.get("ctx_used")),
             "act_state": rt.get("act_state"),
+            "background_shells": (rt.get("background_shells")
+                                  if human_wait.PROGRAMS.get(program) == "claude" else None),
             "provider_stall": _provider_stall_view(name, s) if running else None,
             "ctx_window": context.get("ctx_window", rt.get("ctx_window")),
             "work_disp": rt.get("work_disp"),    # work 中の経過（live）
@@ -9866,8 +9844,6 @@ def _resume_registration(session: str, programs: set[str] | None) -> dict | None
 
 
 def _dsh_history_binding(session: str, *, session_created=None) -> dict:
-    if GLOBAL_MODE:
-        return dsh_history.unbound('protected_history_required')
     return dsh_history.binding(RUNTIME_DIR, session, _resume_registration(session, {'dsh'}),
                                session_created=session_created)
 
@@ -10400,21 +10376,15 @@ def agent_history_payload(name: str = "", hours: int | None = 24,
 
 try:
     from dashboard.terminal_state import (
-        _ASK_CODEX_RE, _ASK_Q_RE, _CTX_CODEX_LEFT_RE,
-        _CTX_CODEX_USED_RE, _CTX_RE, _QUESTION_RE, _WORK_CLAUDE_TASK_RE, _WORK_CODEX_RE,
-        _WORK_RE, _CODEX_WEEKLY_CONTINUATION_RE, CODEX_PROMPT_ROWS, _codex_empty_prompt,
-        CODEX_STATUS_MODEL_RE as _CODEX_MODEL_FOOTER_RE, codex_composer_footer, codex_composer_frame_width,
-        codex_inline_weekly_valid, codex_model_effort, compact_readiness, compact_refusal,
-        current_modal_activity, normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
+        _CTX_CODEX_LEFT_RE, _CTX_CODEX_USED_RE, _CTX_RE, _WORK_RE,
+        codex_model_effort, compact_readiness, compact_refusal,
+        normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
     )
 except ModuleNotFoundError:
     from terminal_state import (
-        _ASK_CODEX_RE, _ASK_Q_RE, _CTX_CODEX_LEFT_RE,
-        _CTX_CODEX_USED_RE, _CTX_RE, _QUESTION_RE, _WORK_CLAUDE_TASK_RE, _WORK_CODEX_RE,
-        _WORK_RE, _CODEX_WEEKLY_CONTINUATION_RE, CODEX_PROMPT_ROWS, _codex_empty_prompt,
-        CODEX_STATUS_MODEL_RE as _CODEX_MODEL_FOOTER_RE, codex_composer_footer, codex_composer_frame_width,
-        codex_inline_weekly_valid, codex_model_effort, compact_readiness, compact_refusal,
-        current_modal_activity, normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
+        _CTX_CODEX_LEFT_RE, _CTX_CODEX_USED_RE, _CTX_RE, _WORK_RE,
+        codex_model_effort, compact_readiness, compact_refusal,
+        normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
     )
 # --------------------------------------------------------------------------- #
 # Agent runtime probe — コンテキスト残量(HP) + 動作状態を tmux ペインから読む
@@ -10471,31 +10441,6 @@ _WIN_TRUNC_RE = re.compile(
     r"(?im)^\s*Model:\s*[^\n]*\bwith\s+([\d.]+\s*[MK])\s+"
     r"con(?:t(?:e(?:x(?:t)?)?)?)?(?:[.…]{1,3})?\)?\s*$"
 )
-_CODEX_USAGE_WINDOW = r"(?:5h|daily|weekly|monthly|annual|(?:secondary )?usage)"
-_CODEX_USAGE_PERCENT = r"(?:100|[1-9]?\d|<1)%"
-# Codex falls back to a shorter notice when the composer has less space.
-_CODEX_USAGE_WARNING_RE = re.compile(
-    rf" *⚠ {_CODEX_USAGE_WINDOW}(?:"
-    rf" limit: (?:only )?{_CODEX_USAGE_PERCENT} left"
-    r"(?: · resets at (?:(?:[01]\d|2[0-3]):[0-5]\d|(?:[1-9]|1[0-2]):[0-5]\d [AP]M)"
-    r"(?: on (?:[1-9]|[12]\d|3[01]) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec))?)?"
-    r"(?: · /status)?"
-    rf"| {_CODEX_USAGE_PERCENT} left)")
-_NUMBERED_OPTION_RE = re.compile(r"\d+[.)](?:\s|$)")
-_STATUSLINE_HINT_RE = re.compile(
-    r"ctx:\s*\d+%\s*used|Context\s+\d+%\s*(?:left|used)"
-    # Codex footer before any context is used: "gpt-5.6-terra medium · ~/dir"
-    r"|" + _CODEX_MODEL_FOOTER_RE.pattern +
-    # Claude's /model or /status line: "Model: Default (Opus 5 with 1M context)"
-    r"|^\s*Model:\s",
-    re.IGNORECASE)
-# 狭いペインでは Claude の statusline が "ctx: 36% u…" で切れる。"used" まで
-# 読めないので ctx_used には使わないが、入力欄の chrome であることは変わり
-# ない。これを見落とすと composer 自体が確定せず、直上のスピナーが current
-# block の末尾に来ないため work が wait に化ける。
-_CLIPPED_CTX_STATUS_RE = re.compile(
-    r"ctx:\s*\d+%\s*(?:u(?:s(?:e(?:d)?)?)?\s*)?[.…]{1,3}\s*$",
-    re.IGNORECASE)
 
 
 _MODEL_RULE = re.compile(r"[─━]{8,}(?: +[^─━\s][^\n]*? +[─━]+)?")
@@ -10503,39 +10448,6 @@ _CLAUDE_MODEL_FIELD = re.compile(
     r"(?:Claude )?(Opus|Sonnet|Haiku|Fable|Mythos) (\d+(?:\.\d+)?)"
     r"(?: \([\d.]+\s*[MK] context\))?", re.IGNORECASE)
 _CLAUDE_MODEL_MODE = re.compile(r"(?:⏵⏵ (?:auto mode|accept edits) on|⏸ manual mode on)(?:\s.*)?")
-_AGY_MODEL_EFFORT = r"low|medium|high|xhigh|max"
-_AGY_MODEL_ID = r"gemini[- ]\d+(?:\.\d+)?(?:[- ][a-z][a-z0-9]{0,30}){0,4}"
-_AGY_MODEL_FOOTER = re.compile(
-    r"(?:(?:\? for shortcuts|esc to (?:cancel|interrupt))\s{2,})?"
-    r"(?:(?P<mode>auto|plan|accept[- ]edits)\s+·\s+)?"
-    rf"(?P<model>{_AGY_MODEL_ID})(?: \((?P<label_effort>{_AGY_MODEL_EFFORT})\))?"
-    rf"(?:\s+·\s+(?P<effort>{_AGY_MODEL_EFFORT}))?", re.IGNORECASE)
-_AGY_CONTROL_HINTS = {"? for shortcuts", "esc to cancel", "esc to interrupt"}
-_AGY_MENU_CONTINUATION_RE = re.compile(
-    r"(?:[2-9]|[1-9]\d+)[.)](?:\s.*)?|esc to cancel|enter to (?:select|confirm|submit)"
-    r"|↑/↓ Navigate(?: · (?:tab Amend(?: · ctrl\+g edit/expand command)?"
-    r"|enter Select(?: · (?:tab Complete|esc Skip))?|space Toggle · enter Submit · esc Skip))?",
-    re.IGNORECASE)
-_AGY_RULE = re.compile(r"[─━]{8,}")
-_AGY_PROMPT = re.compile(r">(?:[ \t]+(.*))?")
-_AGY_TIMER = re.compile(
-    r" *● \[(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\] (?:\d+[hms](?: \d+[ms]){0,2}) timer running")
-# agy draws two spaces after the spinner glyph and names the current step: a
-# fixed label, the running tool, or the model's thought title cut at the pane
-# width. After the first second it appends the elapsed time. The cockpit bridge
-# reads the same row with AGY_SPINNER.
-_AGY_WORK = re.compile(
-    r"[⠁-⣿]\s+\S.*(?:\.{3}|…)(?: (?:\d+h )?(?:\d+m )?\d+s)?")
-# During a turn with pending artifacts agy shows this row under the spinner.
-_AGY_TIP = re.compile(r"└ Tip: \S.*")
-_CLAUDE_WARNING_START = re.compile(r"( {2,})⚠️?[ \t]+(\S.*)")
-_CLAUDE_CHILD_TASK = re.compile(
-    r"  ◯ \S.* (?:\d+h )?(?:\d+m )?\d+s(?: · [↑↓] [\d.,]+[kKmM]? tokens)?")
-_CLAUDE_WRAPPED_PROGRESS = re.compile(
-    r"\((?:running [^()·]{1,80} · )?(?:(\d+)h )?(?:(\d+)m )?(\d+)s"
-    r"(?: · (?:[↑↓] [\d.,]+[kKmM]? tokens|thinking|thought for \d+s))*\)")
-_CLAUDE_UPDATE_NOTICE = re.compile(
-    r" *✔ Update installed · (?:/restart to apply|Restart to update|Restart to u…)")
 _HARNESS_MODEL_PROVIDER = {"claude": "anthropic", "codex": "openai", "antigravity": "google"}
 
 
@@ -10600,89 +10512,6 @@ def _agent_model_fields(pane_model, registered_model, program, *, registered_dis
 # Claude may put a phase label first: "(running Stop hook · 7s · ↓ 303 tokens)".
 _ACTIVE_T_RE = re.compile(
     r"\((?:[^()\n·•]*[·•])?\s*(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(\d+)\s*s\s*[·•]")
-# Codex's timed interrupt hint, optionally followed by its exact
-# background-terminal summary (same wording as provider_stalls).
-_CODEX_INTERRUPT_END_RE = re.compile(
-    r"esc to interrupt\)"
-    r"(?: · Running hooks)?"
-    r"(?: · (?:1 background terminal|(?:[2-9]|[1-9][0-9]+) background terminals)"
-    r" running · /ps to view · /stop to close)?$")
-# Codex alternates between • and ◦ in terminals without true color.
-_CODEX_WORK_GLYPHS = "•▌●◦"
-_CODEX_BACKGROUND_WAIT_LABEL = "Waiting for background terminal"
-_CODEX_BACKGROUND_WAIT_PREFIX_RE = re.compile(
-    rf"[{_CODEX_WORK_GLYPHS}]\s+{_CODEX_BACKGROUND_WAIT_LABEL}\b")
-_CODEX_WORK_CLOCK = r"(?:(\d{1,16})h )?(?:([0-5]?\d)m )?([0-5]?\d)s"
-_CODEX_NATIVE_WORK_RE = re.compile(
-    rf"[{_CODEX_WORK_GLYPHS}] (?:Working|Thinking|Compacting context|{_CODEX_BACKGROUND_WAIT_LABEL}|"
-    r"Starting MCP servers(?: \(\d+/\d+\): .+)?) "
-    rf"\({_CODEX_WORK_CLOCK} • " + _CODEX_INTERRUPT_END_RE.pattern)
-_CODEX_BARE_WORK_RE = re.compile(rf"[{_CODEX_WORK_GLYPHS}] (?:Working|Thinking) \(\d+ ?s\)")
-_CODEX_BARE_BACKGROUND_WAIT_RE = re.compile(
-    rf"[{_CODEX_WORK_GLYPHS}] {_CODEX_BACKGROUND_WAIT_LABEL} \({_CODEX_WORK_CLOCK}\)")
-_CODEX_TRUNCATED_WORK_RE = re.compile(
-    rf"^[{_CODEX_WORK_GLYPHS}]\s+(?:Working|Thinking|{_CODEX_BACKGROUND_WAIT_LABEL})(?: \(([^\n]*))?…$")
-_CODEX_ELAPSED_PREFIX_RE = re.compile(
-    r"\s*(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s\s*)?(\d*)\s*")
-_LAST_T_RE = re.compile(
-    r"\b(?:for|in)\s+(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(\d+)\s*s\b",
-    re.IGNORECASE)
-
-
-def _dur(h: int, m: int, s: int) -> tuple[int, str]:
-    """(h,m,s) → (総秒, 表示)。表示は最大2桁単位でコンパクトに。"""
-    secs = h * 3600 + m * 60 + s
-    if h:
-        disp = f"{h}h{m:02d}m"
-    elif m:
-        disp = f"{m}m{s:02d}s"
-    else:
-        disp = f"{s}s"
-    return secs, disp
-
-
-def _codex_truncated_work(candidate: str) -> tuple[int | None, str | None] | None:
-    """Read an ellipsized status prefix, only after current-block admission."""
-    label = _CODEX_TRUNCATED_WORK_RE.fullmatch(candidate)
-    if label is None:
-        return None
-    if label.group(1) is None:
-        return None, None
-    elapsed, separator, hint = label.group(1).partition('•')
-    # Real elapsed labels are short. Bound regex work before optional units
-    # can redistribute whitespace, and before converting any captured digits.
-    if len(elapsed) > 64:
-        return None
-    timer = _CODEX_ELAPSED_PREFIX_RE.fullmatch(elapsed.strip())
-    if timer is None:
-        return None
-    h, m, s, incomplete = timer.groups()
-    if separator:
-        if incomplete or not any(value is not None for value in (h, m, s)):
-            return None
-        hint = hint.lstrip()
-        interrupt = 'esc to interrupt)'
-        if not interrupt.startswith(hint):
-            if not hint.startswith(interrupt):
-                return None
-            suffix = hint[len(interrupt):]
-            if not ' · '.startswith(suffix):
-                background = re.fullmatch(r' · ([1-9]\d*)(?: (.*))?', suffix)
-                if background is None:
-                    return None
-                plural = '' if background.group(1) == '1' else 's'
-                expected = f'background terminal{plural} running · /ps to view · /stop to close'
-                if not expected.startswith(background.group(2) or ''):
-                    return None
-    if not any(value is not None for value in (h, m, s)):
-        return None, None
-    seconds, display = _dur(int(h or 0), int(m or 0), int(s or 0))
-    if s is None:
-        # A clipped digit has no known unit. Never invent the missing seconds.
-        display = (f'{int(h)}h' if h is not None else '')
-        if m is not None:
-            display += f'{int(m):02d}m' if h is not None else f'{int(m)}m'
-    return seconds, display
 
 
 _RT_TTL = 4.5
@@ -11117,7 +10946,7 @@ def _scan_stuck_mail_drafts():
 
 def _start_provider_stall_monitor():
     global _provider_monitor, _provider_thread
-    if GLOBAL_MODE or os.name == "nt" or _provider_monitor is not None:
+    if os.name == "nt" or _provider_monitor is not None:
         return
     _provider_stop.clear()
     _provider_monitor = provider_stalls.Monitor(Path(RUNTIME_DIR) / "provider-stalls.json",
@@ -11337,7 +11166,7 @@ def _idle_watch_run(config):
 
 def _start_idle_watch():
     """Opt-in: runs only for projects enabled in RUNTIME_DIR/idle-watch.json."""
-    if GLOBAL_MODE or os.name == "nt":
+    if os.name == "nt":
         return
     config = idle_watch.load_config(os.path.join(RUNTIME_DIR, "idle-watch.json"))
     if config:
@@ -11353,7 +11182,7 @@ def _stop_provider_stall_monitor():
 
 def _start_turn_stall_monitor():
     global _turn_stall_monitor, _turn_stall_thread, _turn_stall_startup
-    if GLOBAL_MODE or os.name == "nt" or _turn_stall_monitor is not None:
+    if os.name == "nt" or _turn_stall_monitor is not None:
         return
     _turn_stall_stop.clear()
     _turn_stall_monitor = turn_stalls.Monitor(Path(RUNTIME_DIR) / "turn-stalls.json",
@@ -11407,528 +11236,6 @@ def _model_screen_rows(text):
     rows = normalize_terminal(text).splitlines()[-45:]
     fenced_rows = _pane_fenced_rows(rows)
     return rows[max(fenced_rows, default=-1) + 1:]
-
-
-def _notice_rows(rows, fenced_rows, start, pattern, *, limit, marker="⚠", wrapped_only=False):
-    """Identify complete native diagnostics with adjacent indented continuations."""
-    matched = set()
-    for index in range(start, len(rows)):
-        joined = rows[index].rstrip()
-        if index in fenced_rows or not joined.lstrip().startswith(marker):
-            continue
-        end = index if not wrapped_only and pattern.fullmatch(joined) else None
-        for continuation in range(index + 1, min(index + limit, len(rows))):
-            row = rows[continuation].rstrip()
-            if continuation in fenced_rows or not row.startswith((" ", "\t")):
-                break
-            joined += " " + row.lstrip()
-            if pattern.fullmatch(joined):
-                end = continuation
-        if end is not None:
-            matched.update(range(index, end + 1))
-    return matched
-
-
-def _activity_boundary(value):
-    """Visible prompts, replies and controls interrupt a decoration or draft."""
-    return (value.startswith(("⏺", "❯", "›", "»", ">", "```", "~~~", "Hooks need review",
-                              "Run this command?", "Allow calling this tool?", "Allow access to this URL?"))
-            or value.lower().startswith(("esc to ", "enter to ", "↑/↓"))
-            or _NUMBERED_OPTION_RE.match(value) or _ASK_Q_RE.match(value)
-            or _QUESTION_RE.search(value) or _ASK_CODEX_RE.match(value))
-
-
-def _claude_wrapped_progress(label):
-    task, ellipsis, progress = label.partition("…")
-    if ellipsis and _WORK_CLAUDE_TASK_RE.fullmatch(task + ellipsis):
-        return _CLAUDE_WRAPPED_PROGRESS.fullmatch(progress.strip())
-    return None
-
-
-def _agy_runtime_activity(lines, fenced_rows):
-    """Read an Antigravity status only at a complete current composer."""
-    start = max(0, len(lines) - 20)
-    rows = [(index, lines[index].rstrip())
-            for index in range(start, len(lines)) if lines[index].strip()]
-    if not rows:
-        return None
-    footer_index, footer = rows.pop()
-    status = _AGY_MODEL_FOOTER.fullmatch(footer.strip())
-    if not status or not status["mode"]:
-        return None
-    if rows and rows[-1][1].strip() in _AGY_CONTROL_HINTS:
-        rows.pop()
-    if not rows or not _AGY_RULE.fullmatch(rows[-1][1].strip()):
-        return None
-    _, lower_rule = rows.pop()
-    timers = _notice_rows(lines, fenced_rows, start, _AGY_TIMER, limit=3, marker="●")
-    if rows and rows[-1][0] in timers:
-        while rows and rows[-1][0] in timers:
-            rows.pop()
-        if not rows or not _AGY_RULE.fullmatch(rows[-1][1].strip()):
-            return None
-        _, lower_rule = rows.pop()
-    # Keep the border's column and start at the outermost eligible pair.
-    for offset in range(1, len(rows)):
-        upper_index, upper_rule = rows[offset - 1]
-        prompt_index, row = rows[offset]
-        if (upper_rule != lower_rule or prompt_index != upper_index + 1
-                or upper_index in fenced_rows or prompt_index in fenced_rows):
-            continue
-        prompt = _AGY_PROMPT.fullmatch(row)
-        if prompt is None:
-            continue
-        if _NUMBERED_OPTION_RE.match(prompt[1] or ""):
-            # A past menu has a continuation before the next divider.
-            if offset + 1 < len(rows):
-                next_index, next_row = rows[offset + 1]
-                next_row = next_row.strip()
-                if next_index not in fenced_rows and (
-                    _AGY_MENU_CONTINUATION_RE.fullmatch(next_row)
-                    or (next_row.lower().startswith("esc to cancel  ")
-                        and (approval_footer := _AGY_MODEL_FOOTER.fullmatch(next_row))
-                        and approval_footer["mode"] and approval_footer["effort"])
-                ):
-                    continue
-            return None
-        break
-    else:
-        return None
-    if any(index in fenced_rows for index in range(prompt_index, footer_index + 1)):
-        return None
-    for index, draft in rows[offset + 1:]:
-        value = draft.strip()
-        if quote := _AGY_PROMPT.fullmatch(value):
-            value = quote[1] or ""
-        if (_AGY_RULE.fullmatch(value) or index in timers
-                or _AGY_WORK.fullmatch(value) or _activity_boundary(value)):
-            return None
-    del rows[offset:]
-    # A top border, a native timer, and agy's tip row can sit between the
-    # spinner and prompt.
-    for index, row in reversed(rows[-5:]):
-        if index in fenced_rows:
-            break
-        if _AGY_RULE.fullmatch(row.strip()) or index in timers or _AGY_TIP.fullmatch(row):
-            continue
-        if _AGY_WORK.fullmatch(row):
-            return "work", row
-        break
-    return "wait", ""
-
-
-
-def _claude_task_picker(rows) -> bool:
-    """Whether rows are a complete Claude Code task list, `main` first."""
-    task = (r"  [◯●⏺○] +\S+ +\S.*? +\d+[hms](?: \d+[ms]){0,2}"
-            r" · [↓↑] [\d.,]+[kKmM]? tokens?")
-    return (len(rows) >= 2 and rows[0] == "  ⏺ main"
-            and all(re.fullmatch(task, row) for row in rows[1:]))
-
-
-def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
-    """Read the current control block; historical controls never outrank it.
-
-    An ordinary composer follows a live spinner too, so it is not by itself
-    proof of waiting. Keep the adjacent work block, including wrapped Claude
-    task labels, but not a spinner above a later reply or completed control.
-    This is display observation only; compact admission uses terminal_state.
-    """
-    lines = text.splitlines()
-    fenced_rows = _pane_fenced_rows(lines)
-    if agy := _agy_runtime_activity(lines, fenced_rows):
-        return agy
-
-    def rule(line):
-        # Newer Claude Code may label the input border with the session name
-        # ("──── Name ─"); that label is still border, not reply content.
-        return re.fullmatch(r"[─━]{8,}(?: +[^─━\s][^\n]*? +[─━]+)?", line.strip()) is not None
-
-    def usage_footer(line):
-        # Usage windows describe account limits, not context usage or model
-        # telemetry. Recognize the whole footer only as composer chrome.
-        percent = r"(?:100|[1-9]?\d)"
-        return re.fullmatch(
-            rf"\s*\[(?:Opus|Sonnet|Haiku)\s+\d+(?:\.\d+)?\]\s*\|\s*"
-            rf"5h\s+{percent}%\s+left\s*\|\s*7d\s+{percent}%\s+left\s*",
-            line, re.IGNORECASE) is not None
-
-    def mode_footer(line):
-        # Claude's built-in footer also identifies a composer when no custom
-        # statusLine is configured. Only recognize the known mode labels.
-        if line.strip() == "⏸ manual mode on · ? for shortcuts · ← for agents":
-            return True
-        return re.fullmatch(
-            r"\s*⏵⏵\s+(?:auto mode|accept edits) on"
-            r"(?:\s+\(shift\+tab to cycle\))?(?:\s+·\s+.*)?\s*",
-            line) is not None
-
-    # A task picker is part of the Claude footer only if it fills the
-    # remainder of the pane. A later reply must invalidate the old control.
-    for idx in range(len(lines) - 1, max(-1, len(lines) - 17), -1):
-        if (idx in fenced_rows or not lines[idx].rstrip().endswith(" · ↓ to manage")
-                or not mode_footer(lines[idx])):
-            continue
-        picker = [row.rstrip() for row in lines[idx + 1:] if row.strip()]
-        if _claude_task_picker(picker):
-            lines = lines[:idx + 1]
-        break
-
-    def interrupt_control(line):
-        # A narrow mode footer clips the hint ("esc to int…"). Only a whole
-        # segment of a recognized mode footer is read, so prose mentioning the
-        # hint does not count. "esc to" is the shortest prefix accepted.
-        for segment in (part.strip() for part in line.split(" · ")):
-            if segment == "esc to interrupt":
-                return True
-            body = segment.rstrip("…. ")
-            if (segment.endswith(("…", "...")) and len(body) >= 6
-                    and "esc to interrupt".startswith(body)):
-                return True
-        return False
-
-    def clipped_status(line):
-        return _CLIPPED_CTX_STATUS_RE.search(line) is not None
-
-    def without_claude_task_list(rows):
-        # Only a complete list at the end of the pane belongs to the mode
-        # footer. Later output must still invalidate an old interrupt hint.
-        main = next((i for i, row in enumerate(rows) if row.rstrip() == "  ⏺ main"), None)
-        if main is None:
-            return rows
-        footer = next((row.rstrip() for row in reversed(rows[:main]) if row.strip()), "")
-        tasks = [row.rstrip() for row in rows[main + 1:] if row.strip()]
-        if (mode_footer(footer) and footer.endswith(" · ↓ to manage")
-                and tasks and all(_CLAUDE_CHILD_TASK.fullmatch(row) for row in tasks)):
-            return rows[:main]
-        return rows
-
-    def status_boundary(value):
-        return (_activity_boundary(value) or value.startswith(("●", "•"))
-                or (value and _is_activity_glyph(value[0])
-                    and ("…" in value or _LAST_T_RE.search(value))))
-
-    def chrome(line):
-        row = line.strip()
-        if row.startswith("⚠") or status_boundary(row):
-            return False
-        if _CODEX_MODEL_FOOTER_RE.match(row) and not codex_inline_weekly_valid(row):
-            return False
-        return (not row or rule(row) or bool(_STATUSLINE_HINT_RE.search(row))
-                or clipped_status(row) or usage_footer(row) or mode_footer(row)
-                or _CODEX_WEEKLY_CONTINUATION_RE.fullmatch(row) is not None
-                or row.startswith(("? for shortcuts", "⏵", "←", "→")))
-
-    def claude_footer(row):
-        return usage_footer(row) or mode_footer(row) or any(
-            _CTX_RE.fullmatch(field) or (field.startswith("ctx:") and clipped_status(field))
-            for field in (part.strip() for part in row.split("|"))
-        )
-
-    def claude_warnings(start):
-        # Accept a bounded block only between the lower rule and a real
-        # footer. Every continuation belongs to an indented warning head.
-        warning = set()
-        indent = None
-        for index in range(start, min(start + 9, len(lines))):
-            row = lines[index]
-            value = row.strip()
-            if index in fenced_rows or status_boundary(value):
-                break
-            if not value:
-                indent = None
-                continue
-            if head := _CLAUDE_WARNING_START.fullmatch(row.rstrip()):
-                indent, value = head.groups()
-                if status_boundary(value):
-                    break
-            elif value.startswith("⚠"):
-                break
-            elif claude_footer(row):
-                return warning
-            elif indent is None or not row.startswith(indent):
-                break
-            if (rule(value) or _is_activity_glyph(value[0])
-                    or value.startswith(("●", "⏵", "⏸", "←", "→"))):
-                break
-            warning.add(index)
-        return set()
-
-    # Only a complete composer suffix can supersede old modal text. Numbered
-    # choices use the same pointer, but are not an ordinary input prompt.
-    def codex_activity_footer(rows, index, prompt):
-        # Keep the paired frame as evidence of a real composer and pass its
-        # width to the shared footer parser. Without it, a wrapped task label
-        # immediately below the lower rule is rejected as an unseparated draft.
-        start = next((i for i, row in enumerate(rows) if row.strip()), len(rows))
-        frame_width = codex_composer_frame_width(lines, index, fenced_rows)
-        if start < len(rows) and rule(rows[start]):
-            rows = rows[:start] + rows[start + 1:]
-        # In a framed Codex composer the native shortcut footer alternates
-        # between "? for shortcuts" and "esc to interrupt" during work.
-        # Validate the whole footer using the shared parser, not a substring
-        # in arbitrary output. This is display evidence, not compact readiness.
-        interrupted = False
-        end = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip()), None)
-        if frame_width and end is not None and re.fullmatch(
-                r"  ← for agents · esc to interrupt(?: +⚠ \d+ warnings? · f2 to view)?",
-                rows[end].rstrip()):
-            rows = list(rows)
-            rows[end] = rows[end].replace("esc to interrupt", "? for shortcuts", 1)
-            interrupted = True
-        footer = codex_composer_footer(rows, prompt, frame_width=frame_width)
-        return footer, bool(footer and interrupted)
-
-    composer = None
-    verified_codex = None
-    codex_interrupt_footer = claude_interrupt_footer = False
-    codex_warning_suffix = claude_warning_suffix = False
-    for index in range(len(lines) - 1, max(-1, len(lines) - CODEX_PROMPT_ROWS - 1), -1):
-        # Draft lines are indented, even when they quote a terminal prompt.
-        prompt = re.fullmatch(r"[❯›»](?:\s+(.*))?", lines[index])
-        if index in fenced_rows or prompt is None or _NUMBERED_OPTION_RE.match(prompt[1] or ""):
-            continue
-        suffix = lines[index + 1:]
-        is_codex = lines[index].startswith(("›", "»"))
-        if is_codex:
-            verified_codex, codex_interrupt_footer = codex_activity_footer(suffix, index, prompt[1])
-            if verified_codex is None:
-                start = index + 1
-                if not _codex_empty_prompt(prompt[1]):
-                    # A draft's own warning-shaped lines are still draft.
-                    # Only inspect rows beyond its original blank separator.
-                    start = next((i + 1 for i in range(start, len(lines)) if not lines[i].strip()), len(lines))
-                warning = _notice_rows(lines, fenced_rows, start, _CODEX_USAGE_WARNING_RE, limit=5)
-                if warning:
-                    footer = [row for i, row in enumerate(suffix, index + 1) if i not in warning]
-                    verified_codex, codex_interrupt_footer = codex_activity_footer(footer, index, prompt[1])
-                    codex_warning_suffix = verified_codex is not None
-            if verified_codex:
-                composer = index
-                break
-            # A model-shaped rejection cannot become an activity footer via
-            # the looser context-only and control-only display rules below.
-            if any(_CODEX_MODEL_FOOTER_RE.match(row) for row in suffix):
-                continue
-        if len(lines) - index > 16:
-            continue
-        if not any(_STATUSLINE_HINT_RE.search(row) or clipped_status(row)
-                   or usage_footer(row) or mode_footer(row)
-                   or row.strip().startswith("? for shortcuts") for row in suffix):
-            continue
-        warning = set()
-        if (not is_codex and index > 0 and index - 1 not in fenced_rows
-                and rule(lines[index - 1]) and suffix and rule(suffix[0])):
-            warning = claude_warnings(index + 2)
-            suffix = without_claude_task_list(suffix)
-        if all(i in warning or chrome(row) for i, row in enumerate(suffix, index + 1)):
-            composer = index
-            claude_warning_suffix = bool(warning)
-            if not is_codex:
-                footer = next((row.strip() for row in reversed(suffix) if row.strip()), "")
-                claude_interrupt_footer = mode_footer(footer) and interrupt_control(footer)
-            break
-    extended_codex_footer = verified_codex is not None and verified_codex.extended
-    codex_composer = (composer is not None and lines[composer].startswith(("›", "»"))
-                      and (verified_codex is not None or any(
-                          _CTX_CODEX_LEFT_RE.search(row) or _CTX_CODEX_USED_RE.search(row)
-                          for row in lines[composer + 1:])))
-    current = lines[:composer] if composer is not None else lines[:]
-    while current and (not current[-1].strip() or (not extended_codex_footer and rule(current[-1]))):
-        current.pop()
-    if (codex_composer and composer > 0 and current
-            and composer - 1 not in fenced_rows and rule(current[-1])):
-        # The rule directly above a Codex prompt is the input box's top border,
-        # so the work block is read from the rows above the box.
-        current.pop()
-        while current and not current[-1].strip():
-            current.pop()
-    claude_decorated = claude_warning_suffix
-    if (composer is not None and composer > 0 and lines[composer].startswith("❯")
-            and rule(lines[composer - 1]) and current
-            and len(current) - 1 not in fenced_rows and _CLAUDE_UPDATE_NOTICE.fullmatch(current[-1])):
-        claude_decorated = True
-        current.pop()
-        while current and not current[-1].strip():
-            current.pop()
-
-    # Only complete native queue chrome may expose the work block above it.
-    queue_removed = False
-    if (codex_composer and current and current[-1].rstrip() in (
-            '    ⇧← edit last queued message', '    shift+← edit last queued message',
-            '    ⇧← to answer', '    shift+← to answer')):
-        start = len(current) - 2
-        while start >= 0 and current[start].startswith('  '):
-            start -= 1
-        queued = current[start + 1:-1]
-
-        def queue_item(row):
-            return row.startswith('  ↳ ') and bool(row[4:].strip())
-
-        edit_footer = current[-1].rstrip().endswith('edit last queued message')
-        message_queue = (edit_footer and queued and queue_item(queued[0])
-                         and all(queue_item(row) or (row.startswith('    ') and row.strip())
-                                 for row in queued))
-        # A deferred human question is also displayed in the native queue
-        # while the current turn keeps running. Do not remove arbitrary prose.
-        question_queue = (not edit_footer and len(queued) == 1
-                          and re.fullmatch(r'  \? (?:1 question|[2-9][0-9]* questions|1[0-9]+ questions)',
-                                           queued[0].rstrip()) is not None)
-        if (start >= 0 and start not in fenced_rows
-                and current[start].rstrip() == '• Queued follow-up inputs'
-                and (message_queue or question_queue)):
-            del current[start:]
-            while current and not current[-1].strip():
-                current.pop()
-            queue_removed = True
-
-    def timed_codex_work(row):
-        # Preserve fixed native labels (including MCP initialization). A
-        # generated label must be one complete status, not fragments of prose.
-        if _CODEX_NATIVE_WORK_RE.fullmatch(row):
-            return True
-        match = re.fullmatch(
-            rf"[{_CODEX_WORK_GLYPHS}] (?P<label>[^()\n·•]{{1,160}}) (?P<control>\({_CODEX_WORK_CLOCK} • (?P<hint>esc to interrupt\).*))",
-            row)
-        if match is None or not match["label"].strip():
-            return False
-        if _CODEX_INTERRUPT_END_RE.fullmatch(match["hint"]):
-            return True
-        # Clipped /ps hints require the verified current composer.
-        return (verified_codex is not None
-                and _codex_truncated_work(f"• Working {match['control']}") is not None)
-
-    generic_scan_stop = max(-1, len(current) - 26)
-    if codex_composer:
-        # Background waits, extended footers, and wrapped warnings require a current native status block.
-        scan_start = generic_scan_stop + 1
-        wrapped_warning_rows = (_notice_rows(current, fenced_rows, scan_start, _CODEX_USAGE_WARNING_RE,
-                                              limit=5, wrapped_only=True)
-                                if verified_codex is not None else set())
-        for index in range(len(current) - 1, scan_start - 1, -1):
-            if index in fenced_rows:
-                break
-            row = current[index].rstrip()
-            if not row or index in wrapped_warning_rows or _CODEX_USAGE_WARNING_RE.fullmatch(row):
-                continue
-            if extended_codex_footer and row.startswith("  └ Tip: "):
-                continue
-            if (codex_warning_suffix and row.startswith("  ") and index > scan_start
-                    and index - 1 not in fenced_rows):
-                glyph = current[index - 1].rstrip()
-                if len(glyph) == 1 and glyph in _CODEX_WORK_GLYPHS:
-                    row = f"{glyph} {row.lstrip()}"
-            # A single detail row is part of the spinner directly above it.
-            if row.startswith("  └ ") and index > scan_start and index - 1 not in fenced_rows:
-                row = current[index - 1].rstrip()
-            if verified_codex is not None and timed_codex_work(row):
-                return "work", row
-            if (extended_codex_footer or codex_warning_suffix or wrapped_warning_rows
-                    or _CODEX_BACKGROUND_WAIT_PREFIX_RE.match(row)) and (
-                _CODEX_NATIVE_WORK_RE.fullmatch(row)
-                or _CODEX_BARE_WORK_RE.fullmatch(row)
-                or _CODEX_BARE_BACKGROUND_WAIT_RE.fullmatch(row)
-                or _codex_truncated_work(row) is not None
-            ):
-                return "work", row
-            break
-        if codex_interrupt_footer:
-            return "work", ""
-        if extended_codex_footer or codex_warning_suffix:
-            return "wait", ""
-        # The generic scan may only see work below the newest wrapped warning.
-        generic_scan_stop = max(wrapped_warning_rows, default=generic_scan_stop)
-
-    # The work marker must reach the end of this block, rather than merely
-    # occur somewhere in the capture. A single exact interrupt hint remains a
-    # supported minimal UI; prose mentioning that hint is not a control.
-    def continuation(row):
-        value = row.strip()
-        if not value or (codex_composer and _CODEX_USAGE_WARNING_RE.fullmatch(row.rstrip())):
-            return True
-        return (row[:1].isspace()
-                and value[0] not in _CODEX_WORK_GLYPHS
-                and not value.startswith(("⏺", "❯", "›", "»", "```", "~~~", "Hooks need review"))
-                and not (_ASK_Q_RE.match(value) or _QUESTION_RE.match(value) or _ASK_CODEX_RE.match(value))
-                and not (_is_activity_glyph(value[0]) and _LAST_T_RE.search(value)))
-
-    def claude_widget_tail(rows):
-        rows = [row for row in rows if row.strip()]
-        return (not rows or (len(rows) > 1 and rows[0].startswith("  ")
-                            and rows[0].strip() == "Current tasks"
-                            and all(row.startswith("    ") and not _activity_boundary(row.strip())
-                                    for row in rows[1:])))
-
-    # Retain the existing 25-line task-widget window. Only indented widget
-    # continuations may follow a live work label; replies and later controls
-    # end that block. The label itself still has at most two wrapped lines.
-    for start in range(len(current) - 1, generic_scan_stop, -1):
-        block = current[start:]
-        # Background waits above a Codex composer were checked with the native block.
-        if codex_composer and _CODEX_BACKGROUND_WAIT_PREFIX_RE.match(block[0]):
-            continue
-        if start in fenced_rows or not block[0].strip() or not all(continuation(row) for row in block[1:]):
-            continue
-        # Codex puts its work indicator at column zero. Indented copies may
-        # appear in output immediately above a composer or queue.
-        if block[0][0].isspace() and (
-                queue_removed or (codex_composer and block[0].lstrip()[0] in _CODEX_WORK_GLYPHS)):
-            continue
-        for width in range(1, min(3, len(block)) + 1):
-            label = block[:width]
-            if any(not row.strip() for row in label):
-                continue
-            candidate = "\n".join(row.strip() for row in label)
-            if claude_decorated:
-                if not claude_widget_tail(block[width:]):
-                    continue
-                if any("…" in row for row in label[:-1]):
-                    # A spinner can wrap its elapsed/token counters. Other
-                    # prose following its completed label is a boundary.
-                    joined = " ".join(row.strip() for row in label)
-                    if not _claude_wrapped_progress(joined):
-                        continue
-                    candidate = joined
-            if candidate == "esc to interrupt" and not claude_decorated:
-                return "work", candidate
-            codex_glyph = candidate[0] in _CODEX_WORK_GLYPHS
-            if not (_is_activity_glyph(candidate[0]) or codex_glyph):
-                continue
-            # Codex uses the same timed interrupt UI for MCP initialization.
-            # It may append the exact background-terminal summary after the
-            # hint; nothing else may follow it.
-            if codex_glyph and (width == 1 or queue_removed):
-                if queue_removed:
-                    # Match the entire wrapped status exposed by an admitted queue,
-                    # not an exact-looking prefix followed by old output.
-                    wrapped_detail = (1 < width == len(block) - 1
-                                      and len(current) - 1 not in fenced_rows
-                                      and block[-1].rstrip().startswith("  └ "))
-                    if width != len(block) and not wrapped_detail:
-                        continue
-                    candidate = " ".join(row.strip() for row in label)
-                if timed_codex_work(candidate):
-                    return "work", candidate
-                if codex_composer and (
-                    _CODEX_BARE_WORK_RE.fullmatch(candidate)
-                    or _codex_truncated_work(candidate) is not None
-                ):
-                    return "work", candidate
-                if queue_removed:
-                    continue
-            if width > 1 and len(label[0].strip()) == 1:
-                candidate = label[0].strip() + " " + " ".join(row.strip() for row in label[1:])
-            match = _WORK_CODEX_RE.match(candidate) or _WORK_CLAUDE_TASK_RE.match(candidate)
-            if match and "\n" not in candidate[match.end():].rstrip():
-                return "work", "\n".join(label)
-    if composer is not None:
-        # Between spinner renders the interrupt control is the only evidence.
-        # Prefer the main spinner above for timing, never a child task's clock.
-        if claude_interrupt_footer:
-            return "work", ""
-        return "wait", ""
-
-    return current_modal_activity(current) or unknown, ""
 
 
 _CLAUDE_BOX_RULE = re.compile(r"[─━]{8,}(?: +[^─━\s][^\n]*? +[─━]+)?")
@@ -12702,7 +12009,7 @@ def _native_effort_card(launch, state, effort, running):
             fields["effort_source"] = "observed"
     elif levels:
         fields["effort_source"] = "observed" if effort else "config"
-    if (live and not GLOBAL_MODE and len(levels or ()) > 1
+    if (live and len(levels or ()) > 1
             and (launch["program"] == "hermes" or evidence.get("live"))):
         fields["effort_live"] = True
     return effort, fields
@@ -12762,9 +12069,6 @@ def apply_effort_change(session: str, value, expected=None) -> dict:
         return {"ok": False, "error_code": "effort_not_live",
                 "error": "This harness applies effort at launch"}
     if kind in harness_runtime.HARNESSES:
-        if GLOBAL_MODE:
-            return {"ok": False, "error_code": "effort_not_live",
-                    "error": "Effort changes require a legacy CLI agent"}
         if kind == "dsh":
             try:
                 with _child_resume_module().tools_change_lock(Path(RUNTIME_DIR), session):
@@ -12853,7 +12157,7 @@ def do_jump(session: str, *, open_terminal: bool | None = None,
     requested = base is not _TOOLS_UNSET or tools is not _TOOLS_UNSET
     resume_options = {}
     if resume_expected is not _TOOLS_UNSET:
-        if (GLOBAL_MODE or requested or permission is not _TOOLS_UNSET or open_terminal is not False
+        if (requested or permission is not _TOOLS_UNSET or open_terminal is not False
                 or not _valid_resume_expected(resume_expected)):
             return {"ok": False, "error": "Invalid stopped conversation proof"}
         resume_options["resume_expected"] = resume_expected
@@ -12867,7 +12171,7 @@ def do_jump(session: str, *, open_terminal: bool | None = None,
         if not _valid_permission_request(permission):
             return {"ok": False, "error": "permission requires a history_session_id and valid permission settings"}
         if "approval_mode" in permission and (
-                GLOBAL_MODE or open_terminal is not False
+                open_terminal is not False
                 or (check_only is True and ("review" in permission or not isinstance(expected_start, str)
                                             or expected_start == "stopped"))
                 or (check_only is not True and ("review" not in permission or expected_start != "stopped"))):
@@ -13087,8 +12391,8 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
         # WSL check_ego_launch below already probes the live profile list.
         spec["tools"] = _resolve_ego_profile(spec["tools"], selection, check_live=not managed_ego)
     if managed_ego:
-        if GLOBAL_MODE or adopt:
-            raise ValueError("ego lite on WSL2 requires an existing managed legacy launch.")
+        if adopt:
+            raise ValueError("ego lite on WSL2 requires an existing managed launch.")
         if provider in harness_runtime.HARNESSES:
             document = module.native_resume_input(runtime, state)
             if approval:
@@ -13906,7 +13210,7 @@ def _spawn_catalog_providers():
     # Share launcher configuration checks and the I5 capability evidence.
     return _standard_catalog_module().standard_catalog(
         os.environ.get("AGENTSTACK_MANAGED_SPAWN_CONFIG"),
-        mode="global" if GLOBAL_MODE else "legacy")
+        mode="legacy")
 
 
 def _spawn_harness_setup_hint(harness, reason):
@@ -14105,7 +13409,7 @@ def _managed_personal_status(browser, *, allow_cached):
 
 
 def _managed_personal_browser_supported():
-    return not GLOBAL_MODE and (sys.platform == "darwin" or _is_wsl())
+    return sys.platform == "darwin" or _is_wsl()
 
 
 def _managed_personal_catalog(browser, tools, modes, config=None, *, allow_cached=True, readiness=None):
@@ -14183,7 +13487,7 @@ def _spawn_browser_catalog():
     unavailable = {}
     # The shared New agent catalog includes standalone launches, as used by Mobile.
     wsl = tools.ego_on_wsl()
-    legacy = not GLOBAL_MODE
+    legacy = True
     modes = tools.launch_browser_modes(
         config, unavailable=unavailable, legacy_new_spawn=legacy,
         standalone=True, ego_sandboxes=_ego_launch_sandboxes(standalone=True) if wsl else None)
@@ -14207,7 +13511,7 @@ def _spawn_browser_catalog():
             tools.ego_harness_reason("hermes", legacy_new_spawn=legacy, sandbox="local") or ego["reason"])
     if wsl and ego["state"] == "ready":
         ego_catalog["reason"] = (unavailable.get("ego", {}).get("reason") or
-                                 "On WSL2, ego lite uses a private Windows shim for supported legacy launches.")
+                                 "On WSL2, ego lite uses a private Windows shim for supported launches.")
     prefs = _browser_prefs()
     browser = prefs.get("personal_browser", "chrome")
     catalog = {"browser_modes": modes,
@@ -14258,7 +13562,7 @@ def _permission_browser_catalog():
     tools = _child_tools_module()
     config = tools.native_codex_config(resume=_child_resume_module())
     unavailable = {}
-    resume = tools.ego_on_wsl() and not GLOBAL_MODE
+    resume = tools.ego_on_wsl()
     modes = tools.launch_browser_modes(
         config, unavailable=unavailable, legacy_new_spawn=False, managed_resume=resume,
         # Keep app readiness shared. A saved Hermes policy can override either child default.
@@ -14310,8 +13614,7 @@ def _browser_control_options(browser_kind, modes, unavailable, personal_status, 
 
 def _spawn_computer_catalog():
     if _is_wsl():
-        reason = ("Computer use is unavailable in this launch mode." if GLOBAL_MODE else
-                  _screen_http().wsl_computer_use_reason(_env_path("AGENTSTACK_HOME", "~/.agentstack"), HOOKS_DIR))
+        reason = _screen_http().wsl_computer_use_reason(_env_path("AGENTSTACK_HOME", "~/.agentstack"), HOOKS_DIR)
         return {"computer_use": not reason, "computer_use_transport": "orrery-screen",
                 "computer_modes": ["off"] if reason else ["off", "view", "control"],
                 **({"computer_use_reason": reason} if reason else {})}
@@ -14358,7 +13661,7 @@ def _spawn_picker_fields(has_native: bool) -> dict:
         "native_browser_dirs": _native_browser_directories(dirs) if has_native else [],
         "supports_browser_off": True,
         "supports_hermes_permission": True,
-        "supports_efficient_file_io": not GLOBAL_MODE,
+        "supports_efficient_file_io": True,
         **_spawn_browser_catalog(),
     }
 
@@ -14373,7 +13676,7 @@ def spawn_names_payload(*, models_only=False) -> dict:
     claude_models = list(claude_catalog.models)
     claude_default = _claude_default_model(claude_models)
     local_catalog = _standard_catalog_module().discover_catalog(_spawn_catalog_providers(),
-        os.environ.get("AGENTSTACK_MANAGED_SPAWN_CONFIG"), mode="global" if GLOBAL_MODE else "legacy")
+        os.environ.get("AGENTSTACK_MANAGED_SPAWN_CONFIG"), mode="legacy")
     return {
         **({} if models_only else _spawn_picker_fields(bool(local_catalog))),
         "api": API_GENERATION,
@@ -15192,7 +14495,7 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
     create_only = payload.get("mail_create_only", False)
     if type(create_only) is not bool:
         return None, {"ok": False, "error": "mail_create_only must be boolean"}
-    if create_only and (GLOBAL_MODE or not standalone):
+    if create_only and not standalone:
         return None, {"ok": False, "error": "mail_create_only requires a legacy standalone launch"}
     parent = payload.get("parent") or ""
     if not standalone and not isinstance(parent, str):
@@ -15341,7 +14644,7 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
             sandbox = _ego_launch_sandboxes(
                 standalone=standalone, dsh_approval_mode=payload.get("dsh_approval_mode"),
                 install_home=install_home).get(key)
-            reason = tools_module.ego_harness_reason(provider, legacy_new_spawn=not GLOBAL_MODE,
+            reason = tools_module.ego_harness_reason(provider, legacy_new_spawn=True,
                                                      sandbox=sandbox, standalone=standalone)
             if reason:
                 return (), reason
@@ -15591,7 +14894,7 @@ def do_spawn(payload: dict) -> dict:
                         or not re.fullmatch(r'[0-9a-f]{64}', payload['url_key'])):
                     raise ValueError('url_selection_required')
                 _standard_catalog_module().dynamic_selection(os.environ.get('AGENTSTACK_MANAGED_SPAWN_CONFIG'),
-                    mode='global' if GLOBAL_MODE else 'legacy', backend=provider, harness=harness,
+                    mode='legacy', backend=provider, harness=harness,
                     model=model, url_index=payload.get('url_index'), url_key=payload.get('url_key'),
                     effort=effort or None, dsh_approval_mode=dsh_approval_mode)
             except (ValueError, OSError, TypeError, KeyError) as exc:
@@ -17617,8 +16920,12 @@ def _resolve_peer_spawn_parent(name: str, label: str) -> tuple[tuple[str, int] |
         return None, missing
     if type(parent_id) is not int or parent_id <= 0:
         return None, f"remote parent Mail upgrade required on machine '{label}'"
+    # A project-scope dashboard row has no mail_agent_id at all, so Peer Mail puts
+    # the name in ``id``; the recipient lookup alone supplies the number then.
+    # Instance-scope rows always carry the field, null while unbound.
     if not any(isinstance(row, dict) and row.get("name") == canonical_name
-               and str(row.get("mail_agent_id") or row.get("id")) == str(parent_id) for row in agents):
+               and ("mail_agent_id" not in row and row.get("id") == canonical_name
+                    or str(row.get("mail_agent_id") or row.get("id")) == str(parent_id)) for row in agents):
         return None, missing
     return (f"{canonical_name}@{peer['label']}", parent_id), None
 
@@ -18884,12 +18191,6 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != path:
             self._send(400, b'{"error":"invalid_local_inference_query"}', "application/json; charset=utf-8")
             return
-        if GLOBAL_MODE:
-            self.close_connection = method != "GET"
-            self._send(200 if method == "GET" else 503,
-                       b'{"supported":false,"reason":"unsupported_runtime_mode"}',
-                       "application/json; charset=utf-8")
-            return
         if method == "GET":
             status, result = local_inference.status()
         else:
@@ -19045,12 +18346,6 @@ class Handler(BaseHTTPRequestHandler):
         if (machine_request or inference_request or relay_path == "/api/agent-role") and not _is_loopback_client(self.client_address[0]):
             self.close_connection = True
             self._send(403, b'{"ok":false,"error":"loopback_only"}', "application/json; charset=utf-8")
-            return
-        if inference_request and GLOBAL_MODE:
-            self.close_connection = method != "GET"
-            self._send(200 if method == "GET" else 503,
-                       b'{"supported":false,"reason":"unsupported_runtime_mode"}',
-                       "application/json; charset=utf-8")
             return
         cfg = _load_peer_snapshot_config()
         if cfg is None:
@@ -19227,7 +18522,7 @@ class Handler(BaseHTTPRequestHandler):
         def reply(code, payload):
             self._send(code, json.dumps(payload).encode(), 'application/json; charset=utf-8')
 
-        if GLOBAL_MODE or not _is_wsl():
+        if not _is_wsl():
             reply(404, {'ok': False, 'error': 'serve_unsupported'})
             return
         from ipaddress import ip_address
@@ -19289,33 +18584,42 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return False
 
+    def _unpushed_work(self):
+        """One agent's unpushed work, for a cockpit page on this computer only.
+
+        Not a field of /api/agents: those rows also go to other computers.
+        """
+        query = parse_qs(urlparse(self.path).query)
+        name = query["name"][0] if set(query) == {"name"} and len(query["name"]) == 1 else ""
+        if not self._mail_history_local_admitted():
+            status, payload = 403, {"ok": False, "error": "local_browser_required"}
+        elif not _valid(name) or (agent_id := _agent_id_for_name(name)) is None:
+            status, payload = 404, {"ok": False, "error": "agent_unavailable"}
+        else:
+            try:
+                status, payload = 200, {"ok": True, "name": name, **unpushed_work.collect(_db, agent_id)}
+            except sqlite3.Error:
+                status, payload = 503, {"ok": False, "error": "mail_unavailable"}
+        self._send(status, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
     def _mail_node_history(self, path):
         mobile = path == node_history.MOBILE_ROUTE
         status, payload = 200, None
         try:
-            if GLOBAL_MODE and mobile:
-                raise node_history.ReadError(404, "mail_node_history_unavailable")
-            if not GLOBAL_MODE and not self._mail_history_local_admitted():
+            if not self._mail_history_local_admitted():
                 raise node_history.ReadError(403, "mail_reader_forbidden")
             raw_query = urlparse(self.path).query
             if len(raw_query) > 1024:
                 raise node_history.ReadError(400, "invalid_mail_query")
-            params = node_history.parse(parse_qs(raw_query, keep_blank_values=True), global_view=GLOBAL_MODE)
+            params = node_history.parse(parse_qs(raw_query, keep_blank_values=True), global_view=False)
             surface = "mobile" if mobile else "desktop"
-            if GLOBAL_MODE:
-                try:
-                    from dashboard.global_backend import Backend
-                except ModuleNotFoundError:
-                    from global_backend import Backend
-                payload = Backend(GLOBAL_SERVER_CONFIG).node_history(params)
-            else:
-                try:
-                    from dashboard import graph_data
-                except ModuleNotFoundError:
-                    import graph_data
-                with _db() as con:
-                    payload = graph_data.node_history_page(con, _project_key(), params, runtime=RUNTIME_DIR,
-                                                           surface=surface)
+            try:
+                from dashboard import graph_data
+            except ModuleNotFoundError:
+                import graph_data
+            with _db() as con:
+                payload = graph_data.node_history_page(con, _project_key(), params, runtime=RUNTIME_DIR,
+                                                       surface=surface)
             target = payload["target"]
             if (
                 external_mcp.instance_id(target["mail_instance_id"])
@@ -19354,39 +18658,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self._global_failure(exc)
                 return False
-        if not GLOBAL_MODE:
-            try:
-                self._legacy_origins = legacy_http_admission.admit(
-                    self.headers, self.path, self.server.server_port,
-                    os.environ.get(legacy_http_admission.SETTING, ""))
-                return True
-            except ValueError:
-                # Close before reading a body: its bytes must never become a
-                # subsequent keep-alive request after an admission failure.
-                self.close_connection = True
-                self.send_error(403, "Untrusted dashboard authority")
-                return False
-        # One rule for every verb and route, including future local operations.
-        # Only exact installed static GET/HEAD resources are public.
-        path = urlparse(self.path).path
-        if self.command in {'GET','HEAD'} and is_public_static(path):
-            try:
-                legacy_http_admission.admit(self.headers, self.path, self.server.server_port)
-                return True
-            except ValueError:
-                self.close_connection = True
-                self.send_error(403, "Untrusted dashboard request")
-                return False
         try:
-            try:
-                from dashboard.http_operator import Admission
-            except ModuleNotFoundError:
-                from http_operator import Admission
-            home = os.environ.get('AGENTSTACK_HOME', '')
-            Admission(home, f'http://{BIND_HOST}:{self.server.server_port}').http(self.headers, self.client_address[0])
+            self._legacy_origins = legacy_http_admission.admit(
+                self.headers, self.path, self.server.server_port,
+                os.environ.get(legacy_http_admission.SETTING, ""))
             return True
-        except Exception as exc:
-            self._global_failure(exc)
+        except ValueError:
+            # Close before reading a body: its bytes must never become a
+            # subsequent keep-alive request after an admission failure.
+            self.close_connection = True
+            self.send_error(403, "Untrusted dashboard authority")
             return False
 
     def _global_failure(self, exc):
@@ -19421,47 +18702,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "public, max-age=86400")
         self.end_headers()
         self.wfile.write(img)
-
-    def _global_get(self, path):
-        try:
-            try:
-                from dashboard.global_backend import Backend
-            except ModuleNotFoundError:
-                from global_backend import Backend
-            if path == '/api/version':
-                payload = {'name':'orrery-telemetry','version':_resolve_version(),'api':API_GENERATION,
-                    'runtime_mode':'global','local_inference':False,'capabilities':{'operator_http_admission':1,'ui_read':1,
-                    'global_spawn':1,'instruction_migration':1,'global_dashboard_ui':1,
-                    'global_runtime_observation':1,'operator_session':1,node_history.CAPABILITY:1}}
-            elif path == '/api/runtime-observations':
-                query=parse_qs(urlparse(self.path).query,keep_blank_values=True)
-                ids=(query.get('agent_ids') or [''])[0].split(',')
-                if (set(query) != {'agent_ids'} or len(query['agent_ids']) != 1
-                        or not 1 <= len(ids) <= 200
-                        or any(re.fullmatch(r'[1-9][0-9]{0,18}', x) is None or int(x)>2**63-1 for x in ids)
-                        or len(set(ids)) != len(ids)):
-                    raise ValueError('QUERY_INVALID')
-                payload=Backend(GLOBAL_SERVER_CONFIG).observe(list(map(int,ids)),_parse_runtime)
-            elif path == '/api/quotas':
-                payload=QUOTA_SERVICE.read_all()
-            elif path == '/portrait':
-                query=parse_qs(urlparse(self.path).query,keep_blank_values=True)
-                if set(query)-{'name','hi'} or any(len(x)!=1 for x in query.values()):
-                    raise ValueError('QUERY_INVALID')
-                name=(query.get('name') or [''])[0]
-                self._serve_portrait(name,(query.get('hi') or [''])[0] in ('1','true'));return
-            elif path == '/api/fs/dirs':
-                payload={'ok':True,'runtime_mode':'global',**_spawn_directory_suggestions_query(urlparse(self.path).query, strict=True)}
-            elif path == '/api/fs/dir-search':
-                payload={'ok':True,'runtime_mode':'global',**_spawn_directory_search_query(urlparse(self.path).query)}
-            elif path == '/api/deliverables':
-                payload={'ok':True,'runtime_mode':'global','configured':bool(os.environ.get('AGENTSTACK_DELIVERABLE_ROOTS','').strip()),'items':_deliverables_index()}
-            else:
-                backend = Backend(GLOBAL_SERVER_CONFIG)
-                payload = backend.get(path,parse_qs(urlparse(self.path).query,keep_blank_values=True))
-            self._send(200,json.dumps(payload,ensure_ascii=False).encode(),'application/json; charset=utf-8')
-        except Exception as exc:
-            self._global_failure(exc)
 
     def log_message(self, *a):  # サイレント
         pass
@@ -19525,11 +18765,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         path = urlparse(self.path).path
-        if GLOBAL_MODE and is_public_static(path):
+        if path in THEME_ASSETS:
             self.do_GET()
-        elif not GLOBAL_MODE and path in THEME_ASSETS:
-            self.do_GET()
-        elif not GLOBAL_MODE and self.path.startswith(_PEER_RELAY_PREFIX):
+        elif self.path.startswith(_PEER_RELAY_PREFIX):
             self._handle_peer_relay("HEAD")
         else:self.send_error(501,'Unsupported method')
 
@@ -19538,7 +18776,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == local_inference.GET_PATH:
             self._handle_local_inference("GET")
             return
-        if not GLOBAL_MODE and path == '/api/travel-mode':
+        if path == '/api/travel-mode':
             self._travel_mode()
             return
         if path == '/api/mobile-serve':
@@ -19563,16 +18801,8 @@ class Handler(BaseHTTPRequestHandler):
                 status, payload = 200, {'allowed': _spawn_workspace_allowed(query['provider'][0], query['dir'][0])}
             self._send(status, json.dumps(payload).encode(), "application/json; charset=utf-8")
             return
-        if GLOBAL_MODE and _HISTORY_BINDING_PATH.fullmatch(path):
-            # A legacy-only route (API 36): global answers it as
-            # missing before its own handlers (which would say 501 or 503).
-            self._send(404, b'{"ok":false,"error":"agent_unavailable"}', "application/json; charset=utf-8")
-            return
-        if GLOBAL_MODE and path == "/api/wsl-anchor":
-            self._send(404, b'{"ok":false,"state":"unsupported"}', "application/json; charset=utf-8")
-            return
         if path == machine_resources.GET_PATH:
-            if GLOBAL_MODE or not machine_resources.SUPPORTED:
+            if not machine_resources.SUPPORTED:
                 self._send(404, b'{"ok":false,"error":"machine_resources_unsupported"}', "application/json; charset=utf-8")
             else:
                 payload = _MACHINE_RESOURCES.snapshot()
@@ -19580,21 +18810,18 @@ class Handler(BaseHTTPRequestHandler):
                     payload = {**payload, "fleet_sync": status}
                 self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
             return
+        if path == "/api/unpushed-work":
+            self._unpushed_work()
+            return
         if path in {node_history.PC_ROUTE, node_history.MOBILE_ROUTE}:
             self._mail_node_history(path)
-            return
-        if path in {"/api/mobile-mail","/api/mobile-portrait","/api/mobile-message","/api/mobile-mail-page","/api/mobile-cache-page"} and GLOBAL_MODE:
-            self._send(501, b'{"status":"unavailable","error":"mobile_global_unsupported"}', "application/json; charset=utf-8")
-            return
-        if GLOBAL_MODE and not is_public_static(path):
-            self._global_get(path)
             return
         if path == "/":
             try:
                 with open(INDEX_HTML, "rb") as f:
                     self._send(
                         200,
-                        _global_dashboard_index(f.read()) if GLOBAL_MODE else _render_dashboard_index(f.read()),
+                        _render_dashboard_index(f.read()),
                         "text/html; charset=utf-8",
                     )
             except FileNotFoundError:
@@ -20034,14 +19261,14 @@ class Handler(BaseHTTPRequestHandler):
             mobile_stickers.internal(self, DB_PATH, _db, _deliver_sticker)
             return
         close_browser = path == machine_resources.CLOSE_PATH
-        if close_browser and (GLOBAL_MODE or not machine_resources.SUPPORTED):
+        if close_browser and not machine_resources.SUPPORTED:
             self._send(404, b'{"ok":false,"error":"machine_resources_unsupported"}', "application/json; charset=utf-8")
             return
         if close_browser and not _is_loopback_client(self.client_address[0]):
             self.close_connection = True
             self._send(403, b'{"ok":false,"error":"loopback_required"}', "application/json; charset=utf-8")
             return
-        if not GLOBAL_MODE and path == '/api/travel-mode':
+        if path == '/api/travel-mode':
             self._travel_mode()
             return
         if path == '/api/mobile-serve':
@@ -20049,34 +19276,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/computer-use") and path in _screen_http().PATHS:
             _screen_http().respond(self, path, RUNTIME_DIR, HOOKS_DIR)
-            return
-        if GLOBAL_MODE:
-            try:
-                try:
-                    from dashboard.global_backend import Backend, BackendError
-                except ModuleNotFoundError:
-                    from global_backend import Backend, BackendError
-                if self.headers.get_content_type()!='application/json':raise BackendError('JSON_REQUIRED',415)
-                lengths=self.headers.get_all('Content-Length',[])
-                if len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdigit():raise BackendError('QUERY_INVALID',400)
-                length=int(lengths[0])
-                if not 0<length<=65536:raise BackendError('PAYLOAD_TOO_LARGE',413)
-                try:payload=json.loads(self.rfile.read(length))
-                except (json.JSONDecodeError,UnicodeDecodeError) as exc:
-                    raise BackendError('QUERY_INVALID',400) from exc
-                if isinstance(payload, dict) and (
-                        path == "/api/jump" and any(key in payload for key in ("permission", "check_only", "resume_expected"))
-                        or path == "/api/exit" and "history_session_id" in payload):
-                    raise BackendError('QUERY_INVALID',400)
-                def cwd(value):
-                    if not os.path.isabs(value) or not os.path.isdir(value):raise BackendError('SPAWN_DIRECTORY_INVALID',400)
-                    resolved=os.path.realpath(value)
-                    if not any(_is_within_root(resolved,root) for root in _spawn_roots()):raise BackendError('SPAWN_DIRECTORY_OUTSIDE_ROOTS',400)
-                    return resolved
-                result=Backend(GLOBAL_SERVER_CONFIG).post(path,payload,cwd,_open_terminal_tmux)
-                self._send(200 if result.get('ok') else 409,json.dumps(result,ensure_ascii=False).encode(),'application/json; charset=utf-8')
-            except Exception as exc:
-                self._global_failure(exc)
             return
         if self.path.startswith(_PEER_RELAY_PREFIX):
             self._handle_peer_relay("POST")
@@ -20220,13 +19419,13 @@ class Handler(BaseHTTPRequestHandler):
                                                "resume_expected", "open")):
                     result = {"ok": False, "error": "effort cannot be combined with a resume"}
                 elif body.get("runtime_mode") not in (None, "legacy"):
-                    result = {"ok": False, "error": "Effort changes require a legacy CLI agent"}
+                    result = {"ok": False, "error": "Effort changes require a standard CLI agent"}
                 else:
                     result = apply_effort_change(session, body["effort"], body.get("expected_start"))
             elif "resume_expected" in body and body.get("runtime_mode") not in (None, "legacy"):
-                result = {"ok": False, "error": "Stopped conversation proof requires a legacy CLI agent"}
+                result = {"ok": False, "error": "Stopped conversation proof requires a standard CLI agent"}
             elif ("permission" in body or "check_only" in body) and body.get("runtime_mode") not in (None, "legacy"):
-                result = {"ok": False, "error": "Permission changes require a legacy CLI agent"}
+                result = {"ok": False, "error": "Permission changes require a standard CLI agent"}
             elif body.get('runtime_mode') == 'global':
                 result = global_child_resume(body)
             elif "open" in body and type(body["open"]) is not bool:
@@ -20239,7 +19438,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = do_jump(session, **options)
         elif path == "/api/exit":
             if "history_session_id" in body and body.get("runtime_mode") not in (None, "legacy"):
-                result = {"ok": False, "error": "Permission changes require a legacy CLI agent"}
+                result = {"ok": False, "error": "Permission changes require a standard CLI agent"}
             else:
                 result = do_exit(session, **{key: body[key] for key in ("history_session_id", "expected_start") if key in body})
         elif path == "/api/annotate":
@@ -20655,7 +19854,7 @@ def _wsl_anchor_work() -> tuple[dict, list, bool]:
 
 def wsl_anchor_status() -> dict:
     """Header / doctor view. Only meaningful under WSL with the anchor on."""
-    if GLOBAL_MODE or not _is_wsl():
+    if not _is_wsl():
         return {"ok": True, "state": "unsupported"}
     anchor = _wsl_anchor_module()
     if not anchor.enabled():
@@ -20823,17 +20022,6 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
 
 def main():
-    if GLOBAL_MODE:
-        # Isolation-only global backend starts no legacy maintenance, providers
-        # or child processes. Request failures never fall back.
-        srv = DashboardHTTPServer((BIND_HOST, PORT), Handler)
-        try:
-            print(f'agent-dashboard {_MODE_SELECTION["mode"]} backend on http://{BIND_HOST}:{PORT}/',flush=True)
-            srv.serve_forever()
-        except KeyboardInterrupt:pass
-        finally:
-            srv.server_close()
-        return
     legacy_http_admission.configured_origins(os.environ.get(legacy_http_admission.SETTING, ""))
     _start_supervisor_watchdog()
     _start_child_resume_maintenance()
