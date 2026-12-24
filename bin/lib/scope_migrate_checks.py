@@ -932,13 +932,19 @@ def inspect_dashboard_runtime(home, state=None):
     for pid, process_uid, arguments in rows:
         if pid == os.getpid() or (process_uid is not None and process_uid != uid):
             continue
-        if process_uid is None or arguments is None:
+        if arguments is None:
             report["process_unverified"] = True
             continue
         if _python_executes_script(arguments, runner):
-            runner_pids.add(pid)
+            found = runner_pids
         elif any(_python_executes_script(arguments, script) for script in servers):
-            server_pids.add(pid)
+            found = server_pids
+        else:
+            continue
+        if process_uid is None:
+            report["process_unverified"] = True
+        else:
+            found.add(pid)
 
     supervisor = None
     if isinstance(dashboard_state, dict):
@@ -2355,7 +2361,7 @@ def legacy_mail_loops(home, *, current_runners=(), current_pids=(), uid=None,
     for pid, process_uid, arguments in rows:
         if pid == os.getpid() or (process_uid is not None and process_uid != uid):
             continue
-        if process_uid is None or arguments is None:
+        if arguments is None:
             unverified = True
             continue
         script = _loop_script(arguments)
@@ -2363,6 +2369,9 @@ def legacy_mail_loops(home, *, current_runners=(), current_pids=(), uid=None,
             continue
         script = _normalise_path(script)
         if not (script == home_prefix or script.startswith(home_prefix + os.sep)):
+            continue
+        if process_uid is None:
+            unverified = True
             continue
         parent = _process_ppid(pid)
         observed_birth = _process_birth_token(pid)
