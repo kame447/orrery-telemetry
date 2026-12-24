@@ -261,6 +261,23 @@ def test_spawn_names_keeps_an_explicit_spawn_dirs_unchanged(monkeypatch):
     assert server.spawn_names_payload()["dirs"] == ["/a", "/b"]
 
 
+def test_spawn_names_only_reads_named_accounts_for_full_legacy_picker(monkeypatch, isolated_codex_catalog):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def accounts():
+        calls.append(True)
+        return [SimpleNamespace(provider_name="codex:lab")]
+
+    monkeypatch.setattr(server, "named_codex_providers", accounts)
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="Sunny\n\036Curie\n"))
+    assert "codex_accounts" not in server.spawn_names_payload(models_only=True)
+    assert calls == []
+    assert server.spawn_names_payload()["codex_accounts"] == ["lab"]
+    assert calls == [True]
+
+
 def test_spawn_names_advertises_codex_provider(monkeypatch, isolated_codex_catalog):
     monkeypatch.setenv("AGENTSTACK_CODEX_MODELS", "gpt-test-a, gpt-test-b")
     monkeypatch.setattr(server.codex_models, "resolve_launcher",
