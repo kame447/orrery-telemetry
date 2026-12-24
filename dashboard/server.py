@@ -224,7 +224,7 @@ except ModuleNotFoundError:  # direct script execution
 
 
 try:
-    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, machine_resources, external_mcp, local_inference
+    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, machine_resources, external_mcp
 except ModuleNotFoundError:  # direct script execution
     import agent_card
     import agent_process
@@ -233,7 +233,6 @@ except ModuleNotFoundError:  # direct script execution
     import agy_history
     import machine_resources
     import external_mcp
-    import local_inference
 
 node_history = external_mcp.history_api()
 
@@ -16357,49 +16356,6 @@ def is_public_static(path):
     return path == '/' or path in THEME_ASSETS
 
 
-_TRAVEL_MODE = None
-_TRAVEL_LOCK = threading.Lock()
-
-
-def _travel_has_live_agent():
-    background = INFRA_NAMES | WARMUP_NAMES
-    sessions = tmux_state()
-    if not sessions:
-        return False
-    if _INSTANCE_SCOPE is None:
-        registrations, _ = agentmail_state()
-    else:
-        _roster_scope()
-        registrations = {row['name']: row for row in build_agents(history_days=0)
-                         if row.get('surface') == 'tmux' and row.get('mail_agent_id')
-                         and not row.get('retired_but_alive')
-                         and row.get('observation', {}).get('state') == 'observed'}
-    processes = _process_tree_snapshot(fresh=True)
-    return any(_agent_process_alive(session.get('pane_pid'), processes,
-                                    registrations[name].get('program')) is True
-               for name, session in sessions.items() if name in registrations and name not in background)
-
-
-def _travel_service():
-    global _TRAVEL_MODE
-    with _TRAVEL_LOCK:
-        if _TRAVEL_MODE is None:
-            try:
-                from dashboard.travel_mode import MacPower, TravelMode
-                from dashboard.travel_closed_client import SignedClosedPower, TravelModes
-            except ModuleNotFoundError:
-                from travel_mode import MacPower, TravelMode
-                from travel_closed_client import SignedClosedPower, TravelModes
-            try:
-                power = MacPower()
-            except (OSError, AttributeError):
-                power = None
-            idle = TravelMode(power, _travel_has_live_agent)
-            native = SignedClosedPower(enabled=os.environ.get('ORRERY_CLOSED_DISPLAY_HELPER') == '1')
-            _TRAVEL_MODE = TravelModes(idle, native, _travel_has_live_agent)
-        return _TRAVEL_MODE
-
-
 def _screen_http():
     try:
         from dashboard import screen_http
@@ -16456,7 +16412,6 @@ _PEER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PEER_MACHINE_RESOURCE_PATHS = {machine_resources.GET_PATH, machine_resources.CLOSE_PATH}
 _PEER_RELAY_ALLOWED_GET_PATHS = frozenset({
     machine_resources.GET_PATH,
-    local_inference.GET_PATH,
     "/api/edge-messages",
     "/view/history",
     "/view/mail",
@@ -16477,7 +16432,6 @@ _PEER_RELAY_ALLOWED_GET_PATHS = frozenset({
 })
 _PEER_RELAY_ALLOWED_POST_PATHS = frozenset({
     machine_resources.CLOSE_PATH,
-    local_inference.ACTION_PATH,
     "/api/agent-role",
     "/view/conversation/document",
     "/view/conversation/path",
@@ -16574,7 +16528,7 @@ def _validate_peer_relay_target(method: str, raw_target: str) -> tuple[str, str]
     if "%" in path:
         return None
     if method_upper in {"GET", "HEAD"}:
-        if path in {machine_resources.GET_PATH, local_inference.GET_PATH} and (sep or method_upper != "GET"):
+        if path == machine_resources.GET_PATH and (sep or method_upper != "GET"):
             return None
         if path not in _PEER_RELAY_ALLOWED_GET_PATHS:
             return None
@@ -18182,46 +18136,6 @@ def _update_peer_machine_style(payload: dict) -> tuple[int, dict]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _handle_local_inference(self, method: str):
-        path = local_inference.GET_PATH if method == "GET" else local_inference.ACTION_PATH
-        if not _is_loopback_client(self.client_address[0]) or not _same_origin_request(self):
-            self.close_connection = True
-            self._send(403, b'{"error":"local_inference_request_denied"}', "application/json; charset=utf-8")
-            return
-        if self.path != path:
-            self._send(400, b'{"error":"invalid_local_inference_query"}', "application/json; charset=utf-8")
-            return
-        if method == "GET":
-            status, result = local_inference.status()
-        else:
-            if self.headers.get_content_type() != "application/json":
-                self.close_connection = True
-                self._send(415, b'{"error":"json_required"}', "application/json; charset=utf-8")
-                return
-            lengths = self.headers.get_all("Content-Length", [])
-            if (self.headers.get("Transfer-Encoding") or len(lengths) != 1
-                    or len(lengths[0]) > 10 or not lengths[0].isascii() or not lengths[0].isdigit()):
-                self.close_connection = True
-                self._send(400, b'{"error":"invalid_body_length"}', "application/json; charset=utf-8")
-                return
-            size = int(lengths[0])
-            if not 0 < size <= local_inference.MAX_BODY_BYTES:
-                self.close_connection = True
-                self._send(413, b'{"error":"payload_too_large"}', "application/json; charset=utf-8")
-                return
-            try:
-                self.connection.settimeout(3)
-                raw = self.rfile.read(size)
-                if len(raw) != size:
-                    raise ValueError("incomplete body")
-                payload = json.loads(raw)
-            except (OSError, ValueError, RecursionError):
-                self.close_connection = True
-                self._send(400, b'{"error":"invalid_json"}', "application/json; charset=utf-8")
-                return
-            status, result = local_inference.action(payload)
-        self._send(status, json.dumps(result, allow_nan=False).encode(), "application/json; charset=utf-8")
-
     def _handle_peer_style(self, method: str):
         if not _is_loopback_client(self.client_address[0]):
             self._send(403, b'{"ok":false,"error":"loopback_only"}', "application/json; charset=utf-8")
@@ -18342,8 +18256,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b'{"error":"request_denied"}', "application/json")
                 return
         machine_request = relay_path in _PEER_MACHINE_RESOURCE_PATHS
-        inference_request = relay_path in local_inference.PATHS
-        if (machine_request or inference_request or relay_path == "/api/agent-role") and not _is_loopback_client(self.client_address[0]):
+        if (machine_request or relay_path == "/api/agent-role") and not _is_loopback_client(self.client_address[0]):
             self.close_connection = True
             self._send(403, b'{"ok":false,"error":"loopback_only"}', "application/json; charset=utf-8")
             return
@@ -18386,8 +18299,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, b'{"ok":false,"error":"invalid_content_length"}', "application/json; charset=utf-8")
                 return
             content_length = int(lengths[0])
-            max_body = (512 if relay_path == machine_resources.CLOSE_PATH else
-                        local_inference.MAX_BODY_BYTES if inference_request else _PEER_RELAY_MAX_POST_BYTES)
+            max_body = 512 if relay_path == machine_resources.CLOSE_PATH else _PEER_RELAY_MAX_POST_BYTES
             if content_length > max_body:
                 self._send(413, b'{"ok":false,"error":"payload_too_large"}', "application/json; charset=utf-8")
                 return
@@ -18419,25 +18331,20 @@ class Handler(BaseHTTPRequestHandler):
                 req_headers["Range"] = rng
 
         timeout = _PEER_RELAY_TIMEOUT
-        if machine_request or inference_request:
+        if machine_request:
             timeout = _PEER_MACHINE_RESOURCE_TIMEOUT
         elif relay_path in _PEER_RELAY_SPAWN_PATHS:
             timeout = _PEER_RELAY_SPAWN_TIMEOUT
         relay = functools.partial(_mtls_peer_relay, cfg, peer, method, target, relay_path,
                                   req_headers, body_bytes, timeout)
         try:
-            if machine_request or inference_request:
+            if machine_request:
                 response = _with_peer_relay_deadline(timeout, lambda connected: relay(connected=connected))
             else:
                 response = relay()
             status, ctype, raw_resp, extra_headers, head_len = response
         except (OSError, ssl.SSLError, http.client.HTTPException, TimeoutError, _PeerSnapshotError):
             self._send(503, b'{"ok":false,"error":"peer_relay_unavailable"}', "application/json; charset=utf-8")
-            return
-
-        if inference_request and status == 404:
-            self._send(404, b'{"supported":false,"error":"local_inference_unsupported"}',
-                       "application/json; charset=utf-8")
             return
 
         if machine_request and status == 404:
@@ -18472,51 +18379,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if method != "HEAD":
             self.wfile.write(raw_resp)
-
-    def _travel_mode(self):
-        def reply(code, payload):
-            self._send(code, json.dumps(payload).encode(), 'application/json; charset=utf-8')
-
-        posting = self.command == 'POST'
-        host = self.headers.get('Host', '')
-        hosts = {f'{name}:{self.server.server_port}' for name in ('localhost', '127.0.0.1', '[::1]')}
-        origin = self.headers.get('Origin')
-        if (not ip_address(self.client_address[0]).is_loopback or host not in hosts
-                or not _same_origin_request(self) or origin != f'http://{host}'):
-            self.close_connection = True
-            reply(403, {'ok': False, 'error': 'local_browser_required'})
-            return
-        if self.path != '/api/travel-mode':
-            self.close_connection = True
-            reply(400, {'ok': False, 'error': 'invalid_request'})
-            return
-        if not posting:
-            reply(200, _travel_service().status())
-            return
-        lengths = self.headers.get_all('Content-Length', [])
-        if (len(self.headers.get_all('Content-Type', [])) != 1
-                or self.headers.get_content_type() != 'application/json'
-                or self.headers.get('Transfer-Encoding') is not None
-                or len(lengths) != 1 or not re.fullmatch('[0-9]{1,3}', lengths[0])
-                or not 0 < int(lengths[0]) <= 128):
-            self.close_connection = True
-            reply(400, {'ok': False, 'error': 'invalid_request'})
-            return
-        try:
-            body = json.loads(self.rfile.read(int(lengths[0])))
-        except (ValueError, RecursionError):
-            body = None
-        if body == {'mode': 'off'}:
-            payload = _travel_service().stop()
-        elif (isinstance(body, dict) and set(body) == {'mode', 'minutes'}
-              and body['mode'] in ('idle', 'closed') and type(body['minutes']) is int):
-            service = _travel_service()
-            start = service.start_closed if body['mode'] == 'closed' else service.start
-            payload = start(body['minutes'])
-        else:
-            reply(400, {'ok': False, 'error': 'invalid_request'})
-            return
-        reply(200 if payload['ok'] else 409, payload)
 
     def _phone_serve(self):
         def reply(code, payload):
@@ -18773,12 +18635,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
-        if path == local_inference.GET_PATH:
-            self._handle_local_inference("GET")
-            return
-        if path == '/api/travel-mode':
-            self._travel_mode()
-            return
         if path == '/api/mobile-serve':
             self._phone_serve()
             return
@@ -18870,7 +18726,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {"name": "orrery-telemetry", "version": version, "api": API_GENERATION,
                            "session_action_revision": True, "resume_target_proof": True,
                            "effort_change": True, "connection_efforts": True,
-                           "machine_resources": machine_resources.SUPPORTED, "local_inference": True, **_roster_scope()}
+                           "machine_resources": machine_resources.SUPPORTED, **_roster_scope()}
                 if INSTALLED_REVISION:
                     payload["commit"] = INSTALLED_REVISION
                 if _project_key():
@@ -19250,9 +19106,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_post(self):
         path = urlparse(self.path).path
-        if path == local_inference.ACTION_PATH:
-            self._handle_local_inference("POST")
-            return
         if path == "/api/mobile-stickers":
             try:
                 from dashboard import mobile_stickers
@@ -19267,9 +19120,6 @@ class Handler(BaseHTTPRequestHandler):
         if close_browser and not _is_loopback_client(self.client_address[0]):
             self.close_connection = True
             self._send(403, b'{"ok":false,"error":"loopback_required"}', "application/json; charset=utf-8")
-            return
-        if path == '/api/travel-mode':
-            self._travel_mode()
             return
         if path == '/api/mobile-serve':
             self._phone_serve()

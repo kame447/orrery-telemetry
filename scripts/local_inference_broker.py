@@ -1,12 +1,10 @@
 """Private Linux token issuer and fixed-target, loopback-only inference gateway."""
 
 import argparse
-from contextlib import ExitStack
 import hashlib
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,7 +14,6 @@ import socket
 import socketserver
 import stat
 import struct
-import sys
 import threading
 import time
 
@@ -54,29 +51,6 @@ class Issuer(socketserver.StreamRequestHandler):
             return
         if self.rfile.readline(256) == self.server.expected:
             self.wfile.write(self.server.tickets.issue().encode("ascii") + b"\n")
-
-
-class LifecycleController(socketserver.StreamRequestHandler):
-    """Operator control stays on same-user IPC, separate from inference tickets."""
-    timeout = 3
-
-    def handle(self):
-        peer = self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-        if struct.unpack("3i", peer)[1] != os.geteuid():
-            return
-        raw = self.rfile.readline(4097)
-        try:
-            if len(raw) > 4096 or not raw.endswith(b"\n"):
-                raise ValueError()
-            document = json.loads(raw)
-            status, body = self.server.manager.control(document)
-        except (ValueError, UnicodeError, RecursionError):
-            status, body = 400, {"error": "Invalid lifecycle request."}
-        except self.server.manager.error_type as exc:
-            status, body = exc.status, {"error": str(exc)}
-        except OSError:
-            status, body = 503, {"error": "The local model settings could not be updated."}
-        self.wfile.write(json.dumps({"status": status, "body": body}).encode() + b"\n")
 
 
 def _net_input(total, usage):
@@ -158,7 +132,6 @@ class Gateway(BaseHTTPRequestHandler):
         self.forward("POST", "/v1/messages" if self.path == "/v1/messages" else "/v1/chat/completions")
 
     def forward(self, method, path):
-        lifecycle = getattr(self.server, "lifecycle", None)
         auth = self.headers.get_all("Authorization", [])
         keys = self.headers.get_all("x-api-key", [])
         headers = {"Content-Type": "application/json"}
@@ -185,8 +158,7 @@ class Gateway(BaseHTTPRequestHandler):
             body = self.rfile.read(int(lengths[0]))
             try:
                 data = json.loads(body.decode("utf-8"))
-                allowed = lifecycle.models if lifecycle is not None else {self.server.model}
-                if not isinstance(data, dict) or not isinstance(data.get("model"), str) or data["model"] not in allowed:
+                if not isinstance(data, dict) or data.get("model") != self.server.model:
                     return self.send_error(403)
                 if data.get("stream") is True:
                     headers["Accept"] = "text/event-stream"
@@ -197,32 +169,8 @@ class Gateway(BaseHTTPRequestHandler):
         elif lengths and lengths != ["0"]:
             return self.send_error(400)
 
-        if lifecycle is not None:
-            if method == "GET":
-                payload = json.dumps(lifecycle.catalog()).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-            try:
-                with lifecycle.request(data["model"]) as port:
-                    return self.forward_upstream(method, path, body, headers, port)
-            except lifecycle.error_type as exc:
-                payload = json.dumps({"type": "error", "error": {
-                    "type": "service_unavailable", "message": str(exc)}}).encode()
-                self.send_response(exc.status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-        return self.forward_upstream(method, path, body, headers, self.server.upstream)
-
-    def forward_upstream(self, method, path, body, headers, port):
         # HTTPConnection does not use ambient proxy settings or follow redirects.
-        upstream = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+        upstream = http.client.HTTPConnection("127.0.0.1", self.server.upstream, timeout=300)
         try:
             upstream.request(method, path, body, headers)
             response = upstream.getresponse()
@@ -308,18 +256,6 @@ def private_dir(path):
         raise PermissionError("unsafe runtime directory")
 
 
-def lifecycle_module():
-    # The production service uses python -I. Resolve only the packaged sibling,
-    # rather than adding a writable working directory or PYTHONPATH to imports.
-    name = "orrery_local_inference_manager"
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("local_inference_manager.py"))
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    return sys.modules[name]
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True)
@@ -329,8 +265,6 @@ def main():
     parser.add_argument("--ttl-seconds", type=int, default=3600)
     parser.add_argument("--seppia-compat", choices=["0.6.4"],
                         help="Adapt Messages usage for Seppia 0.6.4 only; unset when upgrading")
-    parser.add_argument("--lifecycle-config", type=Path,
-                        help="Private, explicit registrations for on-demand local models")
     args = parser.parse_args()
     if (not hasattr(socket, "SO_PEERCRED") or not args.model
             or not re.fullmatch("[a-z][a-z0-9_-]{0,63}", args.profile)
@@ -344,34 +278,16 @@ def main():
     private_dir(directory)
     path = directory / (args.profile + ".sock")
     tickets = Tickets(args.ttl_seconds)
-    manager = None
-    if args.lifecycle_config is not None:
-        try:
-            manager = lifecycle_module().Manager.from_config(args.lifecycle_config)
-            if (args.model not in manager.models
-                    or manager.models[args.model].upstream_port != args.upstream_port
-                    or any(m.upstream_port == args.listen_port for m in manager.models.values())):
-                raise ValueError()
-        except (OSError, ValueError, lifecycle_module().LifecycleError):
-            parser.error("invalid or unavailable local inference lifecycle configuration")
     with ProxyServer(("127.0.0.1", args.listen_port), Gateway) as proxy:
         proxy.tickets = tickets
         proxy.authority = f"127.0.0.1:{args.listen_port}"
         proxy.upstream = args.upstream_port
         proxy.model = args.model
         proxy.seppia_compat = args.seppia_compat
-        proxy.lifecycle = manager
         # RuntimeDirectory= is managed by the service. Never unlink a pre-existing socket.
-        with ExitStack() as stack:
-            server = stack.enter_context(TokenServer(str(path), Issuer))
+        with TokenServer(str(path), Issuer) as server:
             server.expected = f"ISSUE {args.profile} http://{proxy.authority}/v1\n".encode()
             server.tickets = tickets
-            if manager is not None:
-                control = stack.enter_context(TokenServer(str(directory / "lifecycle.sock"), LifecycleController))
-                control.manager = manager
-                threading.Thread(target=control.serve_forever, daemon=True).start()
-                threading.Thread(target=manager.loop, daemon=True).start()
-                stack.callback(manager.close)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             proxy.serve_forever()
 

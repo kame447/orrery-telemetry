@@ -22,7 +22,6 @@ The active specifications and contracts to consult first when developing, integr
 | [Meta Muse integration (Custom Connector)](muse-connector.en.md) | Opt-in Meta Muse integration with ORRERY Mail via Custom Connector (Bearer `/mcp` + public HTTPS tunnel), setup, and teardown |
 | [ローカル HTTP の信頼境界 (Japanese)](local-http-security.md) | Local HTTP loopback binding, authentication, and trust boundaries |
 | [Linux local inference broker (Japanese)](linux-local-inference-broker.md) | Authentication boundaries, service template and verification for administrator review |
-| [Manage local models and VRAM from Orrery](local-inference-controls.en.md) | Load, switch, unload, idle timing, and same-user manager setup |
 | [Shared boundary for tmux consumers](runtime-tmux.en.md) | Shared boundary between `tmux` sessions and telemetry consumers |
 | [Canonical bindings and notifications for deterministic daemons](daemon-agents.en.md) | Deterministic daemon registration bindings and notification contracts |
 | [Project idle watch](idle-watch.en.md) | Opt-in detection of "no agent working" that mails the running parent: design, settings and limits |
@@ -102,5 +101,3 @@ The following fork-specific guides are retained. Fresh cutover and permanent dep
 
 - [MCP connection for ChatGPT](chatgpt-mcp.en.md) — Loopback-only gateway, Secure MCP Tunnel, pairing and approval on the Mac, and the setup the user performs.
 - [Sending instructions from ChatGPT to an existing agent](chatgpt-mcp-message.en.md) — Dedicated Mail sender, recipient allowlist, preview and duplicate protection, delivery-state reconciliation (off by default).
-
-- [Travel Mode closed-display simulation (Japanese)](travel-mode-closed-preview.md) — Isolated mock leases and remaining physical-device acceptance requirements

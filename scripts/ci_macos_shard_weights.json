@@ -524,7 +524,6 @@
     "tests/test_tmux_server_guard.py": 2888,
     "tests/test_top_level_project_context.py": 122474,
     "tests/test_transcript_ownership.py": 620,
-    "tests/test_travel_mode.py": 1073,
     "tests/test_turn_outcome.py": 2117,
     "tests/test_turn_stalls.py": 131,
     "tests/test_uninstall_mobile_relay.py": 1168,

@@ -41,9 +41,6 @@ from .peer_mail_https import (
 LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 AGENT_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")
 AGENT_ROLE_PATH = "/api/agent-role"
-LOCAL_INFERENCE_PATH = "/api/local-inference"
-LOCAL_INFERENCE_ACTION_PATH = LOCAL_INFERENCE_PATH + "/action"
-_LOCAL_INFERENCE_PATHS = {LOCAL_INFERENCE_PATH, LOCAL_INFERENCE_ACTION_PATH}
 MACHINE_RESOURCES_PATH = "/api/machine-resources"
 MACHINE_BROWSER_CLOSE_PATH = MACHINE_RESOURCES_PATH + "/browsers/close"
 _MACHINE_RESOURCE_PATHS = {MACHINE_RESOURCES_PATH, MACHINE_BROWSER_CLOSE_PATH}
@@ -78,7 +75,6 @@ RELAY_SPAWN_PATHS = frozenset(
 RELAY_ALLOWED_GET_PATHS = frozenset(
     {
         MACHINE_RESOURCES_PATH,
-        LOCAL_INFERENCE_PATH,
         "/api/edge-messages",
         "/view/history",
         "/view/mail",
@@ -102,7 +98,6 @@ RELAY_ALLOWED_POST_PATHS = frozenset(
     {
         AGENT_ROLE_PATH,
         MACHINE_BROWSER_CLOSE_PATH,
-        LOCAL_INFERENCE_ACTION_PATH,
         "/view/conversation/document",
     "/view/conversation/path",
         "/view/terminal/targets",
@@ -189,7 +184,7 @@ def validate_relay_target(method: str, raw_target: str) -> tuple[str, str] | Non
     if "%" in path:
         return None
     if method_upper in {"GET", "HEAD"}:
-        if path in {MACHINE_RESOURCES_PATH, LOCAL_INFERENCE_PATH} and (sep or method_upper != "GET"):
+        if path == MACHINE_RESOURCES_PATH and (sep or method_upper != "GET"):
             return None
         if path not in RELAY_ALLOWED_GET_PATHS:
             return None
@@ -1077,8 +1072,6 @@ class _PeerMailRelayHttpsServer(PeerMailHttpsServer):
                         max_body = min(max_body, MAX_CHILD_BYTES)
                     if raw_tail == MACHINE_BROWSER_CLOSE_PATH:
                         max_body = min(max_body, 512)
-                    elif raw_tail == LOCAL_INFERENCE_ACTION_PATH:
-                        max_body = min(max_body, 1024)
                     if content_length > max_body:
                         self._send_json(413, {"ok": False, "error": "payload_too_large"})
                         return
@@ -1601,7 +1594,7 @@ class PeerMailRuntime:
             headers = {"Connection": "close"}
             if method == "POST":
                 headers["Content-Type"] = "application/json"
-            machine_request = path in _MACHINE_RESOURCE_PATHS or path in _LOCAL_INFERENCE_PATHS
+            machine_request = path in _MACHINE_RESOURCE_PATHS
             timeout = _MACHINE_RESOURCE_UPSTREAM_TIMEOUT if machine_request else _RELAY_UPSTREAM_TIMEOUT
 
             def exchange(connected=None):
@@ -1661,7 +1654,7 @@ class PeerMailRuntime:
                 [],
             )
         relay_path, target = validated
-        if relay_path == AGENT_ROLE_PATH or relay_path in _MACHINE_RESOURCE_PATHS or relay_path in _LOCAL_INFERENCE_PATHS:
+        if relay_path == AGENT_ROLE_PATH or relay_path in _MACHINE_RESOURCE_PATHS:
             return self._relay_dashboard(method, relay_path, body_bytes)
         mobile_cfg = _load_local_mobile_relay_config()
         if mobile_cfg is None:

@@ -39,7 +39,7 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | Method | Path | Request | Response |
 | --- | --- | --- | --- |
 | GET | `/` | optional `?embed=1` | dashboard HTML |
-| GET | `/api/version` | none | `{name, version, api, session_action_revision, resume_target_proof, effort_change, connection_efforts, machine_resources, local_inference, commit?, scope_mode, mail_instance_id?}` |
+| GET | `/api/version` | none | `{name, version, api, session_action_revision, resume_target_proof, effort_change, connection_efforts, machine_resources, commit?, scope_mode, mail_instance_id?}` |
 | GET | `/api/spawn-names` | none | name / dir / provider catalog |
 | GET | `/api/name-status` | `name` | exact identity status |
 | GET | `/api/suggest-name` | `scientist` | verified `Adjective-Scientist` (requested form; read-back from the registration response is authoritative for the actual registered name) |
@@ -48,8 +48,6 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | GET | `/api/agents` | none | `{ts, agents}` |
 | GET | `/api/machine-resources` | none | [Machine resources and browsers](#machine-resources) |
 | POST | `/api/machine-resources/browsers/close` | `{id}` | Request local automation browser termination (`machine_resources: true`) |
-| GET | `/api/local-inference` | none | [Local model state and GPU memory](#local-inference-controls) (API 86) |
-| POST | `/api/local-inference/action` | `{action, model?, idle_seconds?}` | Load, unload, or configure idle unloading (API 86) |
 | GET | `/api/peer-snapshot` | none | Peer machines, agents, messages, and `parent_party` (API 73) |
 | GET / POST | `/api/computer-use` | Operator capability | [Launch permission](#computer-use-api) |
 | GET | `/api/unpushed-work` | `name` | One agent's unpushed work: folder names from its file reservations and commit counts, never paths. `known: false` when it has no reservation. Only a cockpit page on this computer may read it (standard Dashboard only) |
@@ -75,32 +73,6 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | GET | `/api/peer-relay/<machine>/api/machine-resources` | none | read peer pressure and automation browsers (`machine_resources: true`) |
 | POST | `/api/peer-relay/<machine>/api/machine-resources/browsers/close` | `{id}` | request peer automation browser termination (`machine_resources: true`) |
 | POST | `/api/spawn` | spawn payload | child launch result |
-
-## Local inference controls
-
-In API 86, the standard Dashboard advertises `local_inference: true` in `GET /api/version`. This flag means the management API is available; it does not imply that a GPU or model is configured or running. Read `GET /api/local-inference` for the current state. The manager runs on Linux under the same UID as the Dashboard. An unconfigured machine or unsupported OS returns HTTP 200 with `{supported:false,reason}`. Fresh and global modes advertise `local_inference: false`; GET returns `supported:false,reason:unsupported_runtime_mode` and actions return HTTP 503.
-
-GET never starts a model. Its catalog remains available when models are stopped. The response includes `phase` (`idle`, `loading`, `ready`, `stopping`, or `error`), `current_model`, `active_requests`, `active_sessions`, `idle_seconds`, `models`, and `gpu.{total_mib,used_mib,free_mib}` when measured. GPU memory uses MiB; unavailable measurements are `null`. Each model's `can_load`, `can_unload`, and `reason` describe its current operation availability. The manager rechecks conditions when accepting an action, so a model becoming busy after the read can cause rejection.
-
-POST accepts one of these JSON objects. Use a `model` ID from the catalog. Commands, unit names, arbitrary destinations, and force-stop options are not accepted.
-
-```json
-{"action":"load","model":"registered-model-id"}
-```
-
-```json
-{"action":"unload","model":"registered-model-id"}
-```
-
-```json
-{"action":"configure","idle_seconds":300}
-```
-
-Loading, switching, and unloading return HTTP 202 when queued. Poll GET until the operation finishes; 202 does not mean startup succeeded. An already-satisfied request or a saved configuration returns HTTP 200. Busy resources return 409, invalid input returns 400, and an unavailable manager returns 503. `idle_seconds` must be an integer from 60 through 3600. POST bodies are limited to 1024 bytes; extra fields, query strings, and transfer encoding are rejected.
-
-Direct HTTP requests require a loopback connection and the existing Host, Origin, and JSON guards. Global mode's existing operator capability admission remains unchanged. The Dashboard exchanges requests with a private same-UID Unix socket; inference credentials and secrets are not returned to the browser.
-
-For a registered peer, prefix either path with `/api/peer-relay/<machine>`. Peer Mail authenticates the connection using its existing mTLS configuration, and the destination Dashboard applies the same checks and contacts its own manager. Only the exact GET and POST paths above are relayed; HEAD and query strings are rejected. An older peer returns `local_inference_unsupported`.
 
 ## Machine resources
 
@@ -148,7 +120,7 @@ curl -s http://127.0.0.1:8770/api/version
 ```
 
 ```json
-{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"local_inference":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":87}
+{"name":"orrery-telemetry","version":"2026.09.16.1","session_action_revision":true,"resume_target_proof":true,"effort_change":true,"connection_efforts":true,"machine_resources":true,"scope_mode":"instance","mail_instance_id":"<mail-instance-id>","api":87}
 ```
 
 See [Installation](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-install.md#version) for version resolution order.
@@ -1253,14 +1225,6 @@ Capabilities include `global_runtime_observation=1` and `operator_session=1`. Gl
 API 25: legacy managed `attempt_id` spawn/status requests are retired and return `unsupported_attempt`. Use standard `POST /api/spawn` and `GET /api/spawn-status?name=<name>`.
 
 ## Local dashboard UI routes
-
-Since API 83, `GET /api/travel-mode` reports the local Travel Mode state in legacy and fresh. `POST /api/travel-mode` accepts `{"mode":"idle","minutes":60}` to start or `{"mode":"off"}` to stop immediately. Both methods require a direct loopback connection and an `Origin` that matches the listener. The duration is a whole number from 1 to 120 minutes. Repeating a start cannot extend an existing lease. A safety refusal returns HTTP 409 with the current state.
-
-The response includes `mode` (`off`, `idle`, or `unknown`), `available`, `assertion_active`, `reason`, `remaining_seconds`, `power_source`, and `battery_percent`. Only `assertion_active: true` is evidence that the macOS idle sleep assertion is active. `null` means unverified. Telemetry releases the assertion at 20% battery or below, at serious or critical thermal pressure, on failed observation, when the last observed registered agent exits, or at the deadline. A legacy Codex App display snapshot alone cannot establish liveness. macOS enforces a watchdog of at most 16 seconds between successful checks. Renewal stays within the original deadline. A restarted dashboard starts off. `closed_display_supported` is normally `false`.
-
-API 85 enables the native connection only when the signed helper has been separately installed and Telemetry starts with `ORRERY_CLOSED_DISPLAY_HELPER=1`. The client and its parent directories must be root-owned, XPC peers must satisfy signing requirements, and broker recovery must finish before `closed_display_supported` becomes `true`. `POST {"mode":"closed","minutes":60}` requests LocalAuthentication consent from the current console user. While waiting, the response is `mode: unknown` with `reason: awaiting_closed_consent`; only an acquired lease reports `mode: closed`. Power and live-agent evidence is rechecked after consent and before committing acquisition. A preceding stop prevents acquisition. The normal Cockpit exposes simulation controls only; it does not automatically show native controls.
-
-The helper independently verifies the UID, lease ID, original hard deadline and 16-second heartbeat deadline. It refuses an existing user sleep override, persists the observed baseline 0 before changing it, and restores before reporting ready after broker restart. Unconfirmed restoration stays `unknown` rather than reporting `off`. The normal installer does not install this helper. Signed distribution, native XPC, closed-display hardware operation and power-setting changes remain unverified. [Helper design and acceptance requirements (Japanese)](travel-mode-closed-preview.md)
 
 | Route | Purpose |
 | --- | --- |
