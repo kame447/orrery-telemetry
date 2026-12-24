@@ -63,7 +63,7 @@ REPLY_EVENTS = {b'reader_changed', b'reply_unverified', b'reply_boundary', b'rep
                 b'prompt_ambiguous', b'reply_timeout', b'reply_skipped', b'reply_resumed', b'talk_limit',
                 b'unread_hidden', b'unread_closed', b'history_gap',
                 b'paused_hidden', b'paused_connection', b'resumed', b'resume_blocked', b'send_unconfirmed',
-                b'language_noted', b'speech_unclear'}
+                b'speech_unclear'}
 
 
 class _OptionalInstallGate:

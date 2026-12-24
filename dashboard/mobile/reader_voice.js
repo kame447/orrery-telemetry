@@ -39,9 +39,6 @@
  function validSensitivity(value){
   return value==='low'||value==='standard'||value==='high'?value:'';
  }
- // Written for the person who used the language, so in that language.
- const SOUNDS={ja:'日本語に聞こえます',en:'Sounds like English'};
- const MARK='<svg aria-hidden="true" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.6"/><path d="M8 4.4v4.4M8 11.4v.01"/></svg>';
  function validLanguage(value){
   return value==='auto'||value==='ja'||value==='en'?value:'';
  }
@@ -77,15 +74,8 @@
   function chooseLanguage(s,code){
    if(!valid(s)||!validLanguage(code))return;
    const changed=currentLanguage()!==code;
-   saveLanguage(code);s.sounds='';
+   saveLanguage(code);
    if(changed&&s.ws?.readyState===WebSocket.OPEN)s.ws.send('language:'+code);
-   paint();
-  }
-  // Show it once in a conversation, until the person's next words. Only the
-  // person switches the language.
-  function noteLanguage(s,code){
-   if(!SOUNDS[code]||s.languageNoted||currentLanguage()===code)return;
-   s.languageNoted=true;s.sounds=code;diagnostic(s,'language_noted');
    paint();
   }
   function languageButton(s,code){
@@ -115,13 +105,7 @@
    const line=element('div','voice-row'),summary=element('div','voice-summary');
    const stateLabel=element('strong','voice-status',s.status);
    stateLabel.setAttribute('role','status');
-   const noted=s.sounds&&!details,under=element('span',noted?'voice-mode voice-sounds':'voice-mode',noted?undefined:s.chat?'Converse':'Dictation');
-   if(noted){
-    const mark=element('span',''),words=element('span','',SOUNDS[s.sounds]);
-    mark.innerHTML=MARK;words.lang=s.sounds;
-    under.setAttribute('role','status');under.append(mark,words);
-   }
-   summary.append(stateLabel,under);
+   summary.append(stateLabel,element('span','voice-mode',s.chat?'Converse':'Dictation'));
    const meter=element('div','voice-meter');
    s.bars=[5,11,18,10,24,16,8,14,5].map(height=>{
     const bar=element('i','');bar.style.height=(s.speech?height:3)+'px';meter.append(bar);return bar;
@@ -137,7 +121,7 @@
    modes.append(pencil,chat);
    const settingsButton=button('settings','Voice details',()=>{details=!details;paint()});
    settingsButton.setAttribute('aria-expanded',String(details));
-   line.append(summary,noted?languageButton(s,s.sounds):meter,modes,settingsButton);
+   line.append(summary,meter,modes,settingsButton);
    dock.append(line);
    if(s.optionalInstall){
     const prompt=element('div','voice-install');
@@ -646,8 +630,6 @@
    if(!s.ready||s.preparing||s.speech||event.generation!==s.generation)return;
    if(event.hearing!==undefined){s.hearing=event.hearing!==null;return}
    if(event.unheard){diagnostic(s,'speech_unclear');status(s,'Ready','Could not make that out. Please repeat.');return}
-   if(s.sounds&&event.text?.trim()){s.sounds='';paint()}
-   if(event.sounds)noteLanguage(s,event.sounds);
    if(event.too_long)status(s,'Ready','Try a shorter phrase.');
    else if(event.text?.trim()){s.voiced=0;await deliver(s,event.text.trim())}
   }

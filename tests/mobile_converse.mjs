@@ -8,7 +8,7 @@ const source=name=>readFileSync(new URL('../dashboard/mobile/'+name,import.meta.
 const voice=source('reader_voice.js'),conversation=source('conversation.js');
 const START=Date.parse('2030-01-01T10:00:00Z');
 
-export function phone({page=40,poll=5000,steps=false,marks=false,language,provider=''}={}){
+export function phone({page=40,poll=5000,steps=false,marks=false,provider=''}={}){
  let now=START,serial=0;
  const timers=new Map(),log=[],heard=[],started=[],sent=[],record=[],commands=[];
  const setTimeout=(f,ms=0)=>{timers.set(++serial,{at:now+Math.max(0,ms),f});return serial};
@@ -110,7 +110,7 @@ export function phone({page=40,poll=5000,steps=false,marks=false,language,provid
   return {getTracks:()=>[track],getAudioTracks:()=>[track]};
  };
  const listeners={},on=(name,f)=>(listeners[name]??=[]).push(f),fire=name=>{for(const f of listeners[name]||[])f()};
- const saved=new Map(language?[['orrery.mobile.voice-language',language]]:[]);
+ const saved=new Map();
  const page_={localStorage:{getItem:key=>saved.get(key)??null,setItem:(key,value)=>saved.set(key,value)},
   document:{hidden:false,createElement:()=>new Element(),addEventListener:on},
   navigator:{mediaDevices:{getUserMedia:async()=>open()},
@@ -174,9 +174,9 @@ export function phone({page=40,poll=5000,steps=false,marks=false,language,provid
   show(){page_.document.hidden=false;visits++;fire('visibilitychange')},set steer(v){steer=v},set page(v){page=v},set older(v){older=v},
   async open(){click('Start voice');await pass(100);click('Converse');await pass(100)},
   // Talk for a moment. The gateway answers with the words, or with nothing for noise.
-  async talk(words,ms=1000,recognition=500,note={}){
+  async talk(words,ms=1000,recognition=500){
    await sound(ms);await sound(1000+recognition,0);
-   if(words){listen(JSON.stringify({generation:capture.generation,text:words,...note}));await pass(10)}
+   if(words){listen(JSON.stringify({generation:capture.generation,text:words}));await pass(10)}
   },
   // Sound over a playing reply. The worklet reports it, then confirms speech or an echo.
   async over(confirmed=true){
@@ -192,36 +192,13 @@ export function phone({page=40,poll=5000,steps=false,marks=false,language,provid
 }
 
 const cases={
- // Speech in another language than the chosen one: shown once until the next
- // words, never spoken, never switched by itself.
- async language(){
-  const shown='日本語に聞こえます';
-  const p=phone({language:'en'});await p.open();p.commands.length=0;
-  p.agent.plan([[2400,'say','It is done.'],[3000,'say','One more.']]);p.agent.plan([[2400,'say','Again.']]);p.agent.plan([[2400,'say','Third.']]);
-  await p.talk('one',1500,500,{sounds:'ja'});
-  assert.ok(p.screen.includes(shown)&&p.screen.includes('JA'));
-  await p.pass(40000);
-  assert.deepEqual(p.heard,['It is done.','One more.']);
-  assert.ok(p.screen.includes(shown));assert.deepEqual(p.commands,[]);
-  // The next words take it away, and it does not come back in this conversation.
-  await p.talk('two',1500,500,{sounds:'ja'});assert.ok(!p.screen.includes(shown));await p.pass(40000);
-  assert.deepEqual(p.heard.slice(2),['Again.']);
-
-  // One tap switches the language.
-  const q=phone({language:'en'});await q.open();q.commands.length=0;q.agent.plan([[2400,'say','It is done.']]);
-  await q.talk('one',1500,500,{sounds:'ja'});q.click('Japanese');
-  assert.deepEqual(q.commands,['language:ja']);assert.ok(!q.screen.includes(shown));
-  await q.pass(30000);assert.deepEqual(q.heard,['It is done.']);
-
-  // The chosen language, and dropped speech.
-  const r=phone({language:'ja'});await r.open();r.agent.plan([[2400,'say','It is done.']]);
-  await r.talk('one',1500,500,{sounds:'ja'});assert.ok(!r.screen.includes(shown));await r.pass(30000);
-  assert.deepEqual(r.heard,['It is done.']);
-  await r.talk('',1500,500);r.tell({text:'',unheard:true});
-  assert.ok(r.screen.includes('Could not make that out. Please repeat.'));assert.equal(r.sent.length,1);
-  assert.ok(r.log.some(x=>x[1]==='speech_unclear'));
-  const e=phone({language:'ja'});await e.open();e.agent.plan([[2400,'say','It is done.']]);
-  await e.talk('one',1500,500,{sounds:'en'});assert.ok(e.screen.includes('Sounds like English')&&e.screen.includes('EN'));
+ // Speech that the gateway could not make out: told on the screen, nothing sent.
+ async unclear(){
+  const p=phone();await p.open();p.agent.plan([[2400,'say','It is done.']]);
+  await p.talk('one');await p.pass(30000);assert.deepEqual(p.heard,['It is done.']);
+  await p.talk('',1500,500);p.tell({text:'',unheard:true});
+  assert.ok(p.screen.includes('Could not make that out. Please repeat.'));assert.equal(p.sent.length,1);
+  assert.ok(p.log.some(x=>x[1]==='speech_unclear'));
  },
  // A cockpit that follows marks says how long it needs for the words.
  async hearing(){
