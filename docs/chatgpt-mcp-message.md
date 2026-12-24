@@ -75,6 +75,7 @@ Sent by the operator from ChatGPT through orrery-chatgpt-mcp as <送信者名>. 
 | --- | --- |
 | `accepted` | Mail が受理し、宛先の受信箱に入りました（Mail のメッセージ ID つき） |
 | `read` / `acknowledged` | 宛先が Mail 上で既読/ACK にしました（dashboard で見える場合だけ） |
+| `terminal_delivery` | 宛先の端末へ通知を入力した記録です。`delivered`（入力を確認）、`no_session`（宛先の端末が無かった）、`unconfirmed`（届いたと確認できていない）、`unknown`（記録なし）。既読/ACK とは別の値で、`unknown` は未配送という意味ではありません（[詳細](api.md#get-apiedge-messages)） |
 | `rejected` | 送っていません（理由コードつき） |
 | `unknown` | 送ったかどうか分かりません。再送しないでください |
 

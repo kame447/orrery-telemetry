@@ -3437,6 +3437,14 @@ claude_child_launch_command() {
         inner+=" $ego_python -B $ego_helper ego-verify --receipt \"\$ego_receipt\" || exit 1;"
         inner+=' export AGENTSTACK_EGO_SHIM_DIR="$ego_bin_dir" PATH="$ego_bin_dir:$PATH";'
     fi
+    # Optional macOS login probe. Only wait for its status, never replay a task.
+    if [[ "$OSTYPE" == darwin* && "$CLAUDE_CHILD_BIN" == "$HOME/.local/bin/claude" &&
+          -f "$HOME/.local/libexec/claude-login-check/check.py" ]]; then
+        local login_python
+        printf -v login_python '%q' "${AGENTSTACK_PYTHON:-python3}"
+        inner+=" $login_python -I "
+        inner+='"$HOME/.local/libexec/claude-login-check/check.py" wait >/dev/null 2>&1 || :;'
+    fi
     inner+=' MCP_ARGS=(); [[ -n "$CLAUDE_CHILD_MCP_CONFIG" ]] && MCP_ARGS=(--mcp-config "$CLAUDE_CHILD_MCP_CONFIG" --strict-mcp-config); "${CLAUDE_CHILD_BIN:-claude}" --model "$CLAUDE_CHILD_MODEL" "${MCP_ARGS[@]}"'
     if [[ -n "${CLAUDE_CHILD_TOOL_FLAGS:-}" ]]; then
         inner+=" $CLAUDE_CHILD_TOOL_FLAGS"

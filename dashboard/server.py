@@ -10326,8 +10326,30 @@ _TOPIC_QUERY_KEYS = frozenset({"topic", "limit", "before_id", "after_id"})
 
 
 def edge_messages_payload(a: str, b: str, limit: int = 60) -> dict:
-    return mail_history.edge_messages_payload(
+    payload = mail_history.edge_messages_payload(
         a, b, limit, read_db=_db, get_project_key=_project_key, valid=_valid)
+    if payload.get("messages"):
+        state = mail_signals.read_notification_state(NOTIFY_STATE_FILE)
+        for message in payload["messages"]:
+            message["terminal_delivery"] = mail_signals.terminal_delivery(
+                state, message["recipient"], message["id"])
+    return payload
+
+
+def terminal_deliveries_payload(pairs: list[str]) -> dict:
+    """``terminal_delivery`` for each "recipient:message id", in the order asked."""
+    asked = []
+    for pair in pairs:
+        name, _, number = pair.rpartition(":")
+        if not mail_history._edge_agent_name_valid(name, _valid) or re.fullmatch(r"[0-9]{1,19}", number) is None:
+            return {"ok": False, "error": "of must be recipient:message_id"}
+        asked.append((name, int(number)))
+    if not asked:
+        return {"ok": False, "error": "of required"}
+    state = mail_signals.read_notification_state(NOTIFY_STATE_FILE)
+    return {"ok": True, "deliveries": [
+        {"recipient": name, "id": number, **mail_signals.terminal_delivery(state, name, number)}
+        for name, number in asked]}
 
 
 def topic_messages_payload(topic: str, limit: int = mail_history._TOPIC_PAGE_DEFAULT,
@@ -19460,6 +19482,14 @@ class Handler(BaseHTTPRequestHandler):
             payload = edge_messages_payload(a, b, lim)
             self._send(
                 200 if payload.get("ok") else 400,
+                json.dumps(payload, ensure_ascii=False).encode(),
+                "application/json; charset=utf-8",
+            )
+        elif path == "/api/mail/terminal-delivery":
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            payload = terminal_deliveries_payload(query.get("of") or [])
+            self._send(
+                200 if payload["ok"] else 400,
                 json.dumps(payload, ensure_ascii=False).encode(),
                 "application/json; charset=utf-8",
             )
