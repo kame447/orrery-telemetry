@@ -687,6 +687,7 @@ def test_codex_usage_error_tells_an_unreachable_service_from_a_sign_in_problem(m
         _read_response(responses, 2, time.monotonic() + 1)
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
 @pytest.mark.parametrize('usage,expected', [
     ({'error': {'message': 'failed to fetch codex rate limits: error sending request for url (https://example.invalid/usage)'}}, ConnectionError),
     ({'error': {'message': 'failed to fetch codex rate limits: GET https://example.invalid/usage failed: 403 Forbidden; body='}}, RuntimeError),
