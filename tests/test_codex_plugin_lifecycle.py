@@ -361,7 +361,6 @@ def test_remove_registration_failure_retains_payload_and_runtime(tmp_path):
     binary.chmod(0o755)
     manifest = {'tool': 'agentstack-codex-app', 'install_dir': str(install), 'runtime_dir': str(runtime),
                 'shared_codex_home': str(tmp_path/'codex-home'), 'codex_binary': str(binary),
-                'python_binary': sys.executable,
                 'plugin': {'enabled': True, 'id': PLUGIN_ID, 'marketplace_name': 'agentstack-local'},
                 'service': {'kind': 'disabled'}}
     (install/'install-state.json').write_text(json.dumps(manifest))
@@ -474,7 +473,6 @@ STATE.write_text(json.dumps(state))
     binary.chmod(0o755)
     manifest = {'tool': 'agentstack-codex-app', 'install_dir': str(install), 'runtime_dir': str(runtime),
                 'shared_codex_home': str(tmp_path/'shared-home'), 'codex_binary': str(binary),
-                'python_binary': sys.executable,
                 'ownership': {'marketplace_root': str(market)},
                 'plugin': {'enabled': True, 'id': PLUGIN_ID, 'marketplace_name': 'agentstack-local'},
                 'service': {'kind': 'disabled'}}
