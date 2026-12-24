@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlencode
 
 import pytest
 
-from dashboard import mobile_relay as relay, mobile_spawn, server as dashboard
+from dashboard import mobile_relay as relay, mobile_spawn, server as dashboard, spawn_directories
 from _dashboard_http_fixture import dashboard_http_fixture
 from test_mobile_relay import Store, serving
 from test_mobile_spawn import CATALOG, HEADERS, OWNER, ORIGIN, Input, fixture, local_catalog, payload, request
@@ -29,7 +29,7 @@ def picker(tmp_path, monkeypatch):
     (other_root / 'Build other').mkdir()
     monkeypatch.setenv('AGENTSTACK_SPAWN_ROOTS', f'{root}:{other_root}')
     monkeypatch.setenv('AGENTSTACK_SPAWN_DIRS', str(outside))
-    monkeypatch.setattr(dashboard, '_spawn_search_cache', None)
+    monkeypatch.setattr(spawn_directories, '_spawn_search_cache', None)
     root, child, match, other_root, outside = map(lambda path: path.resolve(), [root, child, match, other_root, outside])
 
     paths = dict(root=root, child=child, match=match, other=other_root, outside=outside)
@@ -504,7 +504,7 @@ def test_browse_search_and_last_used_keep_preset_index_and_permission(tmp_path, 
     target.mkdir()
     alias.symlink_to(target, target_is_directory=True)
     monkeypatch.setenv('AGENTSTACK_SPAWN_ROOTS', str(root))
-    monkeypatch.setattr(dashboard, '_spawn_search_cache', None)
+    monkeypatch.setattr(spawn_directories, '_spawn_search_cache', None)
     source = {**local_catalog(), 'dirs': [{'path': str(root)}, {'path': str(alias)}],
               'native_browser_dirs': [str(alias)]}
     launched = []

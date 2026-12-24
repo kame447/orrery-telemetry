@@ -84,6 +84,8 @@ def test_core_copy_leaves_provider_activation_to_the_gemini_transaction(tmp_path
                      "dashboard/spawn_credential.py"):
                      "hooks/project-context.sh", "dashboard/transcript_events.py",
                      "dashboard/model_names.py"):
+                     "hooks/project-context.sh", "dashboard/transcript_events.py",
+                     "dashboard/spawn_directories.py"):
         assert (install_dir / relative).read_bytes() == (ROOT / relative).read_bytes(), relative
     for relative in ("dashboard/mobile_relay.py", "dashboard/mobile_projection.py", "dashboard/mobile_input.py",
                      "dashboard/mobile_history.py", "dashboard/mobile_peer_routes.py",
