@@ -10,6 +10,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+# ci: macos
 from test_doctor_tmux_cwd import darwin_tmux  # noqa: F401 (fixture)
 
 ROOT = Path(__file__).resolve().parents[1]
