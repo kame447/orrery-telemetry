@@ -6,6 +6,38 @@
 採用前に管理者が、同じUIDからの利用を許すこと、既存の推論サーバーの
 公開範囲、利用者、処理中のジョブと変更手順を確認する。
 
+## 前の版から更新する前に: `--lifecycle-config` を外す
+
+前の版では、ブローカーに `--lifecycle-config <設定ファイル>` を付けると、
+モデルの起動・切り替え・片付けも行えた。この機能は無くなった。
+付けたまま更新すると、次にブローカーを起動した時に
+`unrecognized arguments: --lifecycle-config` で止まり、ローカルモデルを使えなくなる。
+**Telemetry を更新する前に**、次の順で外す。
+
+1. 付いている場所を探す。何も出なければ、この手順は要らない。
+
+   ```sh
+   grep -rn -- '--lifecycle-config' ~/.config/systemd/user /etc/systemd/user
+   ```
+
+2. 推論サーバーを、ブローカーに頼らずに動くようにする。前の版では、モデルの
+   サービスを、ブローカーが必要な時に起動していた。使うモデルのサービスを
+   自分で起動しておくか、Ollama のように自分でモデルを読み込むサーバーに替える。
+3. ローカルモデルを使っている処理が無い時に、1 で見つけたファイルの `ExecStart` から、
+   `--lifecycle-config` と、その次の値（設定ファイルのパス）だけを消す。
+   `--model` と `--upstream-port` は、2 のサーバーに合わせる。ほかの引数は変えない。
+4. 反映して、動いている事を確かめる。この形は、前の版のブローカーでも動く。
+
+   ```sh
+   systemctl --user daemon-reload
+   systemctl --user restart <broker-unit>
+   systemctl --user status <broker-unit>
+   ```
+
+5. Telemetry を更新する。
+
+モデルの登録に使っていた設定ファイルは、残っていても読まれない。
+
 ## 適用範囲と限界
 
 * systemd 249 のユーザーサービスと、Linux の AF_UNIX / SO_PEERCRED、

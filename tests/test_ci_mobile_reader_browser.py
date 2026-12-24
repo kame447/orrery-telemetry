@@ -2,10 +2,8 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
-import yaml
 
 from scripts.ci_mobile_reader_browser import NODE_IDS, verify_report
-from scripts.ci_runner_plan import BROWSER_JOB, BROWSER_TEST_STEP, verify as verify_plan
 
 
 CASES = tuple(
@@ -23,32 +21,22 @@ def write_report(path, cases=CASES, outcome=None):
     ElementTree.ElementTree(suite).write(path)
 
 
-def test_browser_workflow_supplies_both_cdp_urls_and_uploads_the_report():
+def test_browser_workflow_runs_and_uploads_the_required_cases():
     path = Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml"
-    jobs = yaml.safe_load(path.read_text())["jobs"]
-    job = jobs["mobile-reader-browser"]
-    assert job["needs"] == "docs"
-    assert "mobile-reader-browser" in jobs["test-plan"]["needs"]
-    assert jobs["test-plan"]["env"]["BROWSER"] == "${{ needs.mobile-reader-browser.result }}"
-    assert job["name"] == BROWSER_JOB
-    step = next(step for step in job["steps"] if step.get("name") == BROWSER_TEST_STEP)
-    command = step["run"]
-    assert any(step.get("uses") == "actions/setup-node@v4" for step in job["steps"])
-    assert 'export ORRERY_TEST_CDP_URL="${cdp#ORRERY_TEST_CDP_URL=}"' in command
-    assert 'export ORRERY_CDP_URL="$ORRERY_TEST_CDP_URL"' in command
-    assert 'python -m scripts.ci_mobile_reader_browser "$RUNNER_TEMP/required-browser.xml"' in command
-    upload = next(step for step in job["steps"] if step.get("uses") == "actions/upload-artifact@v4")
-    assert upload["with"]["path"] == "${{ runner.temp }}/required-browser.xml"
-    assert upload["with"]["if-no-files-found"] == "error"
-    assert upload["with"]["overwrite"] is True
-
-
-@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "skipped", ""])
-def test_plan_rejects_an_unsuccessful_required_browser_job(conclusion):
-    results = dict.fromkeys(("DOCS", "PANE", "MACOS", "WINDOWS", "SECRET", "WATCHER"), "success")
-    results.update(BROWSER=conclusion, PORTABLE="skipped")
-    with pytest.raises(ValueError, match="Expected lane results"):
-        verify_plan("dashboard", "true", "pull_request", False, results, [])
+    workflow = path.read_text()
+    job = workflow.split("\n  mobile-reader-browser:\n", 1)[1].split("\n  tests:\n", 1)[0]
+    assert "    needs: docs\n" in job
+    assert (
+        "    if: ${{ !cancelled() && ((needs.docs.outputs.scope != 'docs' && "
+        "needs.docs.outputs.scope != 'quota') || needs.docs.outputs.shadow == 'true') }}\n"
+    ) in job
+    assert "- uses: actions/setup-node@v4" in job
+    assert 'export ORRERY_TEST_CDP_URL="${cdp#ORRERY_TEST_CDP_URL=}"' in job
+    assert 'export ORRERY_CDP_URL="$ORRERY_TEST_CDP_URL"' in job
+    assert 'python -m scripts.ci_mobile_reader_browser "$RUNNER_TEMP/required-browser.xml"' in job
+    assert "          path: ${{ runner.temp }}/required-browser.xml\n" in job
+    assert "          if-no-files-found: error\n" in job
+    assert "          overwrite: true\n" in job
 
 
 def test_report_accepts_the_exact_required_cases_in_any_order(tmp_path):

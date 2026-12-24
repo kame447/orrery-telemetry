@@ -195,6 +195,149 @@ function providerBadge(provider,x,y,size=14){
   return badge;
 }
 
+// WebKit repaints the graph for an animated SVG text transform. Animate a
+// pointer-transparent HTML wrapper instead, keeping the labelled ring in SVG.
+const stateLayers=new WeakMap();
+function mountStateGlyph(glyph){
+  const graph=glyph.ownerSVGElement;
+  // The cockpit's Mini graph already moves these glyphs in its own layer.
+  if(!glyph.isConnected||!graph?.matches('#gsvg'))return;
+  if(!glyph.closest('.node.act-ask,.node.act-question'))return;
+  const existing=stateLayers.get(graph);
+  if(existing){existing.add(glyph);return;}
+  const doc=graph.ownerDocument,items=new Map();
+  const layer=doc.createElement('div');
+  layer.className='miniorrery telemetry-physics state-layer';
+  layer.setAttribute('aria-hidden','true');
+  graph.after(layer);
+  function add(text){
+    const anchor=doc.createElement('div'),motion=doc.createElement('div');
+    const copy=svgEl('svg',{viewBox:'-48 -48 96 96'});
+    const bubble=text.parentNode.cloneNode(false);
+    bubble.removeAttribute('role');
+    bubble.removeAttribute('aria-label');
+    bubble.appendChild(text.cloneNode(true));
+    copy.appendChild(bubble);
+    motion.className=text.classList.contains('bx')?'state-ask':'state-question';
+    motion.appendChild(copy);
+    anchor.appendChild(motion);
+    layer.appendChild(anchor);
+    items.set(text,{anchor,motion});
+    text.classList.add('state-source');
+  }
+  function sync(){
+    const positions=[];
+    for(const [text,item] of items){
+      if(!graph.contains(text)){
+        text.classList.remove('state-source');
+        item.anchor.remove();
+        items.delete(text);
+        continue;
+      }
+      const m=text.parentNode.getCTM();
+      if(!m)continue;
+      const [x,y]=doc.defaultView.getComputedStyle(text).transformOrigin.split(' ').map(parseFloat);
+      const opacity=doc.defaultView.getComputedStyle(text.parentNode.parentNode).opacity;
+      positions.push([item,opacity,'matrix('+[m.a,m.b,m.c,m.d,m.e,m.f]+')',(48+x)+'px '+(48+y)+'px']);
+    }
+    if(!items.size){
+      changes.disconnect();
+      resize.disconnect();
+      stateLayers.delete(graph);
+      layer.remove();
+      return;
+    }
+    for(const key of ['width','height']){
+      if(layer.style[key]!==graph.style[key])layer.style[key]=graph.style[key];
+    }
+    for(const [item,opacity,transform,origin] of positions){
+      if(item.anchor.style.opacity!==opacity)item.anchor.style.opacity=opacity;
+      if(item.transform!==transform)item.anchor.style.transform=item.transform=transform;
+      if(item.origin!==origin)item.motion.style.transformOrigin=item.origin=origin;
+    }
+  }
+  const changes=new MutationObserver(sync),resize=new ResizeObserver(sync);
+  changes.observe(graph,{subtree:true,childList:true,attributeFilter:['transform','viewBox','class','style']});
+  if(graph.id==='gsvg')changes.observe(graph.parentElement,{attributeFilter:['class']});
+  resize.observe(graph);
+  stateLayers.set(graph,{add});
+  add(glyph);
+}
+
+// The working ring repaints the graph the same way. Its copies turn below the graph, so names and
+// badges stay on top. The phone page times its rings itself and keeps them in the SVG.
+const RING_PAINT=['stroke','stroke-width','stroke-opacity','stroke-linecap','stroke-dasharray','fill','opacity','filter'];
+const ringGraphs=new WeakSet();
+function mountWorkRings(ring){
+  const graph=ring.ownerSVGElement;
+  if(!ring.isConnected||!graph?.matches('#gsvg')||ringGraphs.has(graph))return;
+  const doc=graph.ownerDocument,view=doc.defaultView,items=new Map();
+  if(doc.body.classList.contains('mobile'))return;
+  ringGraphs.add(graph);
+  const layer=doc.createElement('div');
+  layer.className='miniorrery telemetry-physics state-layer ring-layer';
+  layer.setAttribute('aria-hidden','true');
+  graph.before(layer);
+  function sync(){
+    // A replay tones the whole graph down; its rings stay in the graph.
+    const live=new Set(doc.body.classList.contains('replay-on')?[]:graph.querySelectorAll('.node.act-work .motion-ring'));
+    for(const [source,item] of items){
+      if(live.has(source))continue;
+      source.classList.remove('state-source');
+      item.anchor.remove();
+      items.delete(source);
+    }
+    // A ring fades in when its agent starts to work. Hidden, it is at the end of that fade at once: the
+    // paint read below is the one that stays, and the copy fades in from where the ring was.
+    const starts=new Map();
+    for(const source of live){
+      if(!items.has(source)&&source.parentNode.getCTM()?.a)starts.set(source,view.getComputedStyle(source).opacity);
+    }
+    for(const source of starts.keys())source.classList.add('state-source');
+    const placed=[];
+    for(const source of live){
+      const group=source.parentNode,m=group.getCTM();
+      if(!m?.a)continue;
+      const key=[group.getAttribute('class'),group.getAttribute('style'),doc.documentElement.getAttribute('data-color-theme')].join('|');
+      const css=items.get(source)?.key===key?null:view.getComputedStyle(source);
+      placed.push([source,key,css&&RING_PAINT.map(name=>[name,css.getPropertyValue(name)]),
+        view.getComputedStyle(group).opacity,m.a,`translate(${m.e}px,${m.f}px)`]);
+    }
+    for(const name of ['width','height']){
+      if(layer.style[name]!==graph.style[name])layer.style[name]=graph.style[name];
+    }
+    for(const [source,key,paint,opacity,scale,transform] of placed){
+      let item=items.get(source);
+      if(!item){
+        const anchor=doc.createElement('div'),motion=doc.createElement('div');
+        const svg=svgEl('svg',{}),copy=source.cloneNode(false);
+        copy.removeAttribute('class');
+        motion.className='work-ring';
+        svg.appendChild(copy);motion.appendChild(svg);anchor.appendChild(motion);layer.appendChild(anchor);
+        items.set(source,item={anchor,svg,copy});
+      }
+      if(item.scale!==scale){
+        // Drawn at its size on screen: a ring enlarged as a layer has soft edges.
+        const half=Math.ceil(48*scale),side=half/scale;
+        item.scale=scale;
+        item.svg.setAttribute('viewBox',[-side,-side,2*side,2*side].join(' '));
+        item.anchor.style.setProperty('--ring',2*half+'px');
+      }
+      if(paint){item.key=key;for(const [name,value] of paint)item.copy.style.setProperty(name,value);}
+      const start=starts.get(source),end=item.copy.style.opacity;
+      if(start&&start!==end)item.copy.animate({opacity:[start,end]},{duration:150,easing:'ease'});
+      if(item.opacity!==opacity)item.anchor.style.opacity=item.opacity=opacity;
+      if(item.transform!==transform)item.anchor.style.transform=item.transform=transform;
+    }
+  }
+  const changes=new MutationObserver(sync);
+  changes.observe(graph,{subtree:true,childList:true,attributeFilter:['transform','viewBox','class','style']});
+  for(const part of [graph.parentElement,doc.body])changes.observe(part,{attributeFilter:['class']});
+  changes.observe(doc.documentElement,{attributeFilter:['data-color-theme']});
+  new ResizeObserver(sync).observe(graph);
+  sync();
+}
+
 function renderLiveStateBubble(grp,actState){
   // buildEls normally creates a fresh node group, but explicit removal keeps
   // the helper correct if a caller ever updates one group in place.
@@ -229,6 +372,9 @@ function renderLiveStateBubble(grp,actState){
   glyph.textContent=question?'?':'!';
   bubble.appendChild(glyph);
   grp.appendChild(bubble);
+  // Both renderers assemble detached groups before mounting them in this turn.
+  if(typeof ResizeObserver!=='undefined'&&typeof MutationObserver!=='undefined')
+    queueMicrotask(()=>mountStateGlyph(glyph));
   return bubble;
 }
 
@@ -303,7 +449,10 @@ function render(name,g,{selected=false,avatar=scientistOf,peerPortraitPrefix='/a
     }
     const motionAttrs={class:'motion-ring',r:NR+9,pathLength:100};
     if(remoteColor)motionAttrs.stroke=remoteColor;
-    grp.appendChild(svgEl('circle',motionAttrs));
+    const motionRing=svgEl('circle',motionAttrs);
+    grp.appendChild(motionRing);
+    if(typeof ResizeObserver!=='undefined'&&typeof MutationObserver!=='undefined')
+      queueMicrotask(()=>mountWorkRings(motionRing));
     const labelName=(g&&g.displayName)||name;
     const baseName=baseNameFor(name,g);
     const centerLogo=(g.node_kind??g.nodeKind)==='external_mcp'&&g.provider==='openai';

@@ -16,11 +16,11 @@ PYTHONPATH=. .venv/bin/python -m pytest -q -n auto --dist loadfile
 `~/.agentstack/` — those are production artifacts whose contents are pinned
 by cutover receipts.
 
-The full suite is about 1,650 tests. Serially it takes 20 minutes on a
-laptop; most of that is a long tail of installer and service rehearsals that
-each spawn real processes, not any one slow test. `-n auto --dist loadfile`
-runs files on parallel workers (6 minutes with six) while keeping the tests
-of one file together, since files share fixtures and fake homes. Every run
+Most of the full suite's time is a long
+tail of installer and service rehearsals that each spawn real processes, not
+any one slow test. `-n auto --dist loadfile` runs files on parallel workers
+while keeping the tests of one file together, since files share fixtures and
+fake homes. Every run
 prints its 25 slowest tests; a test over 120 s is failed by `pytest-timeout`
 (both set in `pytest.ini`). Before calling a test "environment-dependent",
 note that `tests/conftest.py` strips `AGENTSTACK_*` from the environment for
@@ -36,91 +36,31 @@ with `-n 2` at most, and leave the full suite to the pull request's CI.
 Draft PRs run documentation checks only. Marking a PR ready for review
 starts the normal test plan and its `selected tests passed` check.
 
-Pull requests that only add, change or delete ordinary Markdown, documentation
-images under `docs/`, or release notes run the documentation, anchor, example,
-release-note and publication checks on Ubuntu. CI verifies that the actual PR
-merge changes only those files relative to its base. Documentation-only changes
-never use shadow mode; code scopes retain shadow and full-platform coverage.
-The exact paths and test suites in
-`scripts/ci_test_scope.py` cover reviewed changes in one area at a time.
-Each area includes macOS startup and publication smoke tests and the Windows
-portable suite. New area scopes also keep the existing Ubuntu and Mail package
-checks.
+Documentation-only PRs run the documentation and publication checks on Ubuntu.
+For other ready PRs, four Ubuntu shards run the full Python 3.12 suite alongside
+one macOS job. The macOS job runs whole files selected by
+`scripts/ci_macos.py`, the S1 terminal test, package verification and the
+FSEvents check. Windows and the other Ubuntu checks keep their existing scope
+rules. The `ORRERY_CI_SHADOW` setting still affects those checks for quota changes.
 
-| Area | Reviewed paths | Examples of reverse dependencies covered by tests |
-| --- | --- | --- |
-| Quotas | Dashboard quota adapters | Dashboard quota HTTP and provider credential reasons |
-| Mail | Archive CLI | Fresh installer payload and Mail runtime contract |
-| Dashboard | Chrome readiness probe | Chrome readiness, agent cards, child launch, resume and mobile spawn |
-| MCP | Codex App MCP server tests | Native child resume, proxy config, fresh installer payload and integration protocol |
-| Hooks | macOS consent guard | LLM-key guard, Gemini hooks and the fresh guard |
-| Provider | Human wait, provider/turn stall, and turn outcome readers | Dashboard tmux observation, runtime HTTP and operator confirmation |
-| Installer | Claude settings and MCP config mergers | Install, uninstall, runtime defaults and permissions |
-| OS contracts | Windows process and spawn catalog helpers | Portable startup on Windows, dashboard and mobile spawn |
+The selector looks for platform guards and inline skip reasons in the source.
+If a helper hides a macOS requirement, add this line to the affected test file:
 
-The full workflow covers mixed areas, ordinary documentation mixed with code,
-runtime instructions, packaged metadata, Markdown test fixtures and the
-runtime contracts listed in `scripts/ci_test_scope.py`. It also covers shared
-code, changes of file type and unavailable or ambiguous diffs or test paths.
-A newly added numbered release fragment can accompany an existing scoped
-change. The WSL anchor and configuration helpers, the Codex App MCP server and
-its launcher also use the full workflow because they support multiple
-components.
-The `selected tests passed` check verifies each planned job, including each
-macOS Python version individually.
-PRs and pushes to `master` use Python 3.12 on macOS when that job runs.
-All macOS jobs use the explicit `macos-26` ARM image. Current Intel images no
-longer have Homebrew bottles for the required tools and can spend most of a
-run compiling dependencies. `tmux` and `fswatch` use Homebrew on the supported
-ARM image, with automatic updates disabled and working image binaries reused.
-`uv` is installed from a wheel into the private test venv; a missing wheel
-fails setup instead of building Rust/LLVM. Installation steps have a ten-minute
-limit. All test shards, per-test timeouts and evidence gates remain required;
-a missing runner allocation is still an incomplete check, never a pass.
-Pushes to `master`, the daily run at 18:17 UTC, and manual dispatch run all
-suites on the existing platforms. The daily and manual runs test Python 3.11,
-3.12 and 3.14 on macOS.
+```python
+# ci: macos
+```
 
-The full Python 3.12 plan partitions only the reviewed exact test cases in
-`scripts/ci_linux_test_plan.txt` onto Ubuntu. Unlisted cases stay on macOS
-(except the separately reviewed pane replay lane). Full macOS Python 3.12
-runs are divided into four deterministic, disjoint file shards using measured
-macOS file phase durations as scheduling hints. The refresh uses the maximum
-phase total for files measured in at least two recorded successful runs. It
-keeps the previous weight for other files when available and uses the fixed
-default for new files. Timing estimates do not guarantee wall-clock
-performance because runner worker counts and contention vary. The reviewed
-Ubuntu cases are divided into two intact-file shards using measured phase
-timings as scheduling hints; new files receive a deterministic per-case
-estimate. Both Ubuntu shards keep three xdist workers and file grouping.
-The exact reviewed case list, not the timing data, defines coverage.
-Each shard uploads a separately named ledger and timing artifact. The split
-gate requires all four macOS and both Ubuntu ledgers and rejects missing,
-misassigned, duplicated or failed cases. The distribution build runs once
-on shard 1. Python 3.11 and 3.14 each run two deterministic, disjoint file shards
-of the full macOS suite outside the pane replay lane, with the distribution
-build on shard 1. The aggregate requires both shards for each version; the
-exact OS case ledger applies only to Python 3.12. Scheduled and manual
-macOS matrices allow at most five concurrent jobs. Shadow comparisons
-remain unsharded so the selected and full reports are compared without
-weakening their coverage.
+Each Ubuntu shard checks its JUnit skip messages against the selection.
+A recognized macOS skip in an omitted file fails the check. The summary
+counts selected files and matching Ubuntu skips. This count excludes tests
+that do not report a recognizable reason. An empty or failed selection, or
+a base revision without the selector, triggers all four macOS shards.
 
-The four pane replay test files run on Ubuntu. Same-repository PRs in
-`kame447/orrery-telemetry` targeting `sync/full-upstream-align-20261129`,
-or targeting master after `ORRERY_CI_PANE_SELECTED=on` is set, run
-pane replay and the Ubuntu publication and release checks when the PR only
-modifies existing `case.json` or `frame.ansi` pane replay fixtures. This CI
-scope also recognizes one accompanying numbered release fragment. Follow the
-[fork changelog policy](#fork-changelog-policy) when preparing the PR. Changes
-to Python test code, runtime code, or any other file keep the full workflow.
-To restore full PR coverage for pane changes, set the workflow's
-`PANE_ELIGIBLE` environment value to `"false"` in `tests.yml`.
-
-For a scoped code change outside pane replay, the macOS runner still runs
-both selected and full pytest and records their timings and the number of
-failures outside the selection. Keep the legacy repository Actions variable
-`ORRERY_CI_SHADOW` unset. Older workflow versions can use `off` to select
-every mapped area before shadow comparisons have validated them.
+The `selected tests passed` check requires both suites on code PRs.
+Pushes to `master`, daily runs at 18:17 UTC and manual runs keep the full
+macOS suite. Daily and manual runs also cover Python 3.11 and 3.14.
+Before releasing, verify that all four macOS shards passed on the exact
+commit to be tagged.
 
 Each PR and push shard that runs the full macOS suite also summarizes its existing
 JUnit report. The first estimate counts failures in files with no OS marker in
@@ -145,16 +85,6 @@ Caveats learned by measurement:
   run that is interrupted or times out otherwise leaves the daemon behind;
   `ps -eo pid,command | grep pytest-of-` after a run should print nothing.
 
-### Before updating a fork PR
-
-- If Linux CI has a known failure, use the previous job log to identify the
-  failed test case. Run that case locally on the revision you plan to push
-  only for your own trusted changes in the fork. Use an isolated Linux
-  environment for Linux-specific cases. For external PRs or when an equivalent
-  local environment is unavailable, use the usual isolated CI.
-- Finish any follow-up edits already planned for the PR, then push them
-  together once. The published revision goes through the usual required checks.
-
 ## Browser tests (CDP)
 
 A few page tests need a running Chrome DevTools Protocol browser. They never
@@ -176,11 +106,11 @@ macOS does not ask for the Chrome Safe Storage keychain password. It never
 reads or writes your normal Chrome profile, and `stop` removes the temporary
 profile. Set `ORRERY_TEST_BROWSER_BIN` to choose a specific browser executable.
 
-The required Ubuntu mobile Reader browser job runs eleven selected cases
-(eight mobile and three desktop) with the isolated helper, using
-`ORRERY_CDP_URL` and `ORRERY_TEST_CDP_URL`. It checks the exact JUnit case IDs
-and rejects missing, skipped, or failed cases. The aggregate gate uses the
-runner plan to determine when the browser job is required.
+The required Ubuntu browser job runs 11 selected mobile and desktop cases with
+the isolated helper, using `ORRERY_CDP_URL` and `ORRERY_TEST_CDP_URL`.
+It verifies exact JUnit case IDs and rejects missing, skipped or failed cases.
+The aggregate check requires this job outside docs-only and quota-only selected
+runs; shadow runs include it. The JUnit report is uploaded as an artifact.
 
 ## S1 terminal submission tests
 
@@ -246,31 +176,15 @@ Extend that test when you add such a fact instead of relying on review.
 
 When a change adds an endpoint or field that other programs (ORRERY cockpit
 and others) rely on, or changes what one means, raise the `api` generation in
-`GET /api/version` (`dashboard/server.py`) by one. Record that change in the
-release fragment when submitting the upstream PR. Do not raise the generation
-for anything else. See `docs/api.md`.
+`GET /api/version` (`dashboard/server.py`) by one and say so in the
+CHANGELOG fragment. Do not raise it for anything else; see `docs/api.md`.
 
 The docs must not contradict the implementation. If no docs change is needed,
 that should be an explicit review decision, not an accidental omission.
 
 ## Changelog fragments and releases
 
-### Fork changelog policy
-
-Omit `changelog.d` fragments from fork-only PRs in `kame447/orrery-telemetry`.
-The fork and upstream assign PR numbers independently. The same number can
-refer to different changes, so numbering fork fragments can create collisions
-when upstream changes are synced.
-
-Add a fragment only when submitting the change to `gyroid-eth/orrery-telemetry`.
-Use an upstream PR number or the branch-slug format described below.
-For PRs that synchronize the fork with upstream, preserve the incoming upstream
-fragments and release entries with their original filenames. Omit a separate
-fragment for the synchronization itself.
-
-### Upstream fragment format
-
-Each upstream PR adds one file in `changelog.d/`. Use `branch-slug.md` (for example,
+Each PR adds one file in `changelog.d/`. Use `branch-slug.md` (for example,
 `fix/startup` becomes `branch-fix-startup.md`) or `NNNNNN-description.md`
 with the six-digit zero-padded PR number. Use lowercase ASCII letters, digits
 and hyphens, starting with a letter or digit. No rename is needed for branch
@@ -321,9 +235,12 @@ rerun with another version. Run only one release process at a time.
 
 Review the generated diff and update the root `VERSION` to the same release
 version (including any same-day revision) in the release commit. The script deliberately does not change `VERSION`
-or the dashboard `API_GENERATION`: that generation changes only for API
-compatibility changes, not for assembling release notes. Check the release
-with:
+or the dashboard `API_GENERATION`: that generation goes up only when an
+existing endpoint or field changes meaning or is removed, not for additions or
+for assembling release notes. See [the API reference](docs/api.en.md). A change that raises
+it edits two places: `API_GENERATION` in `dashboard/server.py` and
+`SUPPORTED_APIS` in `integrations/chatgpt_mcp/src/orrery_chatgpt_mcp/model.py`.
+Docs do not repeat the current number. Check the release with:
 
 ```bash
 PYTHONPATH=. .venv/bin/python -m pytest -q tests/test_changelog_release.py tests/test_docs_consistency.py
@@ -332,6 +249,13 @@ PYTHONPATH=. .venv/bin/python -m pytest -q tests/test_changelog_release.py tests
 Commit `CHANGELOG.md`, `VERSION`, and the consumed fragment removals together.
 The PR adding a change edits only its own fragment; assembling notes is a
 release operation.
+
+## Where new code goes
+
+- Start a new feature in its own file when it shares no mutable state with the
+  existing file and borrows at most about eight names from it.
+- Such a file never imports `server`. Pass in what it needs.
+- Code that adds a value to an existing roster row stays in the file that builds the row.
 
 ## Shell compatibility (macOS bash 3.2)
 
@@ -407,9 +331,7 @@ build UI for it. Compose new elements from the tokens, the two typefaces, and
 the hierarchy described there; a new hue, a new face, or a literal colour is a
 regression. If what you need does not fit, open an issue with a screenshot
 before writing code. Include dark and light screenshots in the PR (light is
-one console call away, see the design document's light-theme section), and
-run `scripts/dashboard_theme_manifest.py --write` then `--check` after any
-CSS change so the embedded theme keeps applying.
+one console call away, see the design document's light-theme section).
 
 ## License of contributions
 

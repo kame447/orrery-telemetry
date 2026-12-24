@@ -115,6 +115,7 @@ class QuotaSnapshot:
     partial: bool = False
     measurement_kind: Literal["quota", "balance"] = "quota"
     balance: AccountBalance | None = None
+    plan_type: str | None = None
 
     def __post_init__(self) -> None:
         if not all(isinstance(value, str) and value.strip() for value in (self.provider, self.source)):
@@ -143,6 +144,8 @@ class QuotaSnapshot:
         payload: dict[str, object] = {"provider": self.provider, "status": self.status, "degraded": self.degraded, "partial": self.partial, "source": self.source, "observed_at": self.observed_at, "buckets": [bucket.to_dict() for bucket in self.buckets]}
         if self.reason:
             payload["reason"] = self.reason
+        if self.plan_type is not None:
+            payload["plan_type"] = self.plan_type
         if self.measurement_kind == "balance":
             payload["measurement_kind"] = "balance"
             payload["balance"] = self.balance.to_usage_dict() if self.balance is not None else None

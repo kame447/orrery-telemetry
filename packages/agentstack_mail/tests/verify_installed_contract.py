@@ -13,7 +13,6 @@ from agentstack_mail.authorization import (
     catalog_as_plain_data,
 )
 from agentstack_mail.contract import COMPATIBILITY_TOOLS, PUBLISHED_TOOLS, published_input_schema
-from agentstack_mail.namespace_contract import SCOPE_ARGUMENTS, load_namespace_contract
 
 
 async def verify() -> None:
@@ -70,45 +69,13 @@ async def verify() -> None:
         raise SystemExit("installed wheel must publish zero MCP resource templates")
     if prompts:
         raise SystemExit("installed wheel must publish zero MCP prompts")
-    candidate = load_namespace_contract()
-    if (
-        candidate["default_runtime"] != "legacy-v1"
-        or candidate["activation_enabled"] is not False
-        or set(candidate["tools"]) != COMPATIBILITY_TOOLS
-    ):
-        raise SystemExit("installed wheel candidate namespace contract mismatch")
-    # The fork-only create guard is a legacy additive contract, not a
-    # candidate namespace operation. Verify its exact optional schema before
-    # projecting it out of both candidate and frozen predecessor comparisons.
+    # The fork-only create guard is additive. Verify its exact optional schema
+    # before projecting it out of the frozen predecessor comparison.
     registration_schema = actual["register_agent"]["inputSchema"]
-    create_guard = registration_schema["properties"].get("create_only")
+    create_guard = registration_schema["properties"].pop("create_only", None)
     if (create_guard != {"type": "boolean", "default": False}
-            or "create_only" in registration_schema.get("required", [])
-            or "create_only" in candidate["tools"]["register_agent"]["input_schema"]["properties"]):
+            or "create_only" in registration_schema.get("required", [])):
         raise SystemExit("installed wheel legacy create-only registration schema mismatch")
-    del registration_schema["properties"]["create_only"]
-    for name in COMPATIBILITY_TOOLS:
-        properties = dict(candidate["tools"][name]["input_schema"]["properties"])
-        if name == "send_message":
-            properties.pop("reply_to")
-        if name == "summarize_thread":
-            properties.pop("message_id")
-            properties["thread_id"] = actual[name]["inputSchema"]["properties"]["thread_id"]
-        current = {
-            key: value
-            for key, value in actual[name]["inputSchema"]["properties"].items()
-            if key not in SCOPE_ARGUMENTS
-        }
-        if name == "register_agent":
-            current.pop("peer_parent")
-        if name == "fetch_inbox":
-            # The offline namespace candidate has its own versioned schema.
-            for added in ("since_id", "before_id", "unread_only", "unacked_only"):
-                current.pop(added)
-        if name in {"send_message", "reply_message"}:
-            current.pop("wake")
-        if properties != current:
-            raise SystemExit("installed wheel candidate argument mismatch: " + name)
     # Pin the additive #140 recovery guard separately from the frozen surface.
     registration_schema = actual["register_agent"]["inputSchema"]
     parent_guard = registration_schema["properties"].pop("peer_parent", None)

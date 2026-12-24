@@ -147,6 +147,13 @@ class ThinTests(unittest.TestCase):
         return {**self.doc, 'backend_id': 'opencode-go', 'cwd': str(workspace),
                 'model': 'deepseek-v4.1-flash'}
 
+    def test_a_model_switch_reaches_the_adapter(self):
+        switch = {'id': 'one', 'model': 'b', 'from': 'a'}
+        for document, expected in ((self.doc, None), ({**self.doc, 'model_switch': switch}, switch)):
+            adapter = next(item for row in self.rows(thin.generate(document)) for item in row.get('insert', [])
+                           if item['id'] == 'orrery-tools')
+            self.assertEqual(adapter['config'].get('model_switch'), expected)
+
     def test_go_child_uses_keyless_search_only_without_a_search_selection(self):
         doc = self.go_document()
         def search(**overrides):
@@ -459,10 +466,26 @@ class ThinTests(unittest.TestCase):
         proxy = next(r for row in rows for r in row.get('insert', []) if r['id'] == 'orrery-mcp-orrery-mail')
         self.assertEqual(proxy['config']['command'], '/canonical/proxy')
         self.assertEqual(proxy['config']['env']['AGENTSTACK_PROXY_PROGRAM'], 'dsh')
-        self.assertEqual((Path(plan['env']['DSH_HOME']) / 'AGENTS.md').read_bytes(), source.read_bytes())
+        guard = next(r for row in rows for r in row.get('insert', []) if r['id'] == 'orrery-tools')
+        self.assertEqual(guard['config']['instructions'], source.read_text())
+        self.assertFalse((Path(plan['env']['DSH_HOME']) / 'AGENTS.md').exists())
+        personal = Path(plan['env']['DSH_HOME']) / 'AGENTS.md'
+        personal.write_text('personal note')
         self.assertIn(b'the refused action.', source.read_bytes())
         self.assertNotIn('HOME', plan['env'])
         self.assertEqual(plan, thin.generate(document))
+        self.assertEqual(personal.read_text(), 'personal note')
+
+    def test_large_workspace_does_not_displace_shared_instructions(self):
+        (self.root / 'CLAUDE.md').write_text('字' * 30000)
+        (self.root / 'AGENTS.md').write_bytes(b'x' * (1048576 + 1))
+        plan = thin.generate(self.doc)
+        guard = next(r for row in self.rows(plan) for r in row.get('insert', []) if r['id'] == 'orrery-tools')
+        text = guard['config']['instructions']
+        self.assertIn('shared rendered instructions', text)
+        self.assertIn('skipped', text)
+        self.assertIn('AGENTS.md', text)
+        self.assertNotIn('CLAUDE.md', text)
 
     def test_inherited_codex_browser_becomes_native_mcp_client(self):
         from hooks import child_tools

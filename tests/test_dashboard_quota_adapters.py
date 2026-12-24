@@ -629,6 +629,89 @@ def test_codex_named_account_requires_explicit_valid_id_and_home(tmp_path):
             CodexQuotaProvider(**kwargs)
 
 
+def _named_quota_service(tmp_path, now):
+    outcome = [{'rateLimits': {'planType': 'pro', 'primary': {'usedPercent': 20, 'windowDurationMins': 300}}}]
+
+    def reader(command, *, timeout, codex_home):
+        if isinstance(outcome[0], Exception):
+            raise outcome[0]
+        return outcome[0]
+
+    provider = CodexQuotaProvider(account_id='lab', codex_home=tmp_path, reader=reader)
+    service = QuotaService([provider], clock=lambda: now[0])
+
+    def read():
+        now[0] += provider.ttl_seconds
+        return service.read_all()['providers'][0]
+    return outcome, read
+
+
+def test_named_account_keeps_its_previous_value_when_the_read_does_not_get_through(tmp_path):
+    now = [time.time()]
+    outcome, read = _named_quota_service(tmp_path, now)
+    good = read()
+    for failure in (TimeoutError(), ConnectionError()):
+        outcome[0] = failure
+        kept = read()
+        assert (kept['status'], kept['reason']) == ('stale', 'provider_unreachable')
+        assert kept['buckets'] == good['buckets']
+        assert kept['observed_at'] == good['observed_at']
+    now[0] += 600
+    expired = read()
+    assert (expired['status'], expired['reason'], expired['buckets']) == ('unavailable', 'observation_expired', [])
+
+
+def test_named_account_sign_in_problem_drops_the_previous_value_for_good(tmp_path):
+    outcome, read = _named_quota_service(tmp_path, [time.time()])
+    assert read()['buckets']
+    outcome[0] = RuntimeError('codex app-server request failed')
+    dropped = read()
+    assert (dropped['status'], dropped['reason'], dropped['buckets']) == ('unavailable', 'provider_read_failed', [])
+    outcome[0] = TimeoutError()
+    still = read()
+    assert (still['status'], still['reason'], still['buckets']) == ('unavailable', 'provider_unreachable', [])
+
+
+@pytest.mark.parametrize('message,expected', [
+    ('failed to fetch codex rate limits: error sending request for url (https://example.invalid/usage)', ConnectionError),
+    ('failed to fetch codex rate limits: GET https://example.invalid/usage failed: 503 Service Unavailable; content-type=text/html; body=', ConnectionError),
+    ('failed to fetch codex rate limits: GET https://example.invalid/usage failed: 401 Unauthorized; content-type=text/plain; body=failed: 503', RuntimeError),
+    ('failed to fetch codex rate limits: GET https://example.invalid/usage failed: 403 Forbidden; content-type=text/plain; body=', RuntimeError),
+    ('codex account authentication required to read rate limits', RuntimeError),
+    (None, RuntimeError),
+])
+def test_codex_usage_error_tells_an_unreachable_service_from_a_sign_in_problem(message, expected):
+    responses = Queue()
+    responses.put(json.dumps({'id': 2, 'error': {'code': -32603, 'message': message}}))
+    with pytest.raises(expected):
+        _read_response(responses, 2, time.monotonic() + 1)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+@pytest.mark.parametrize('usage,expected', [
+    ({'error': {'message': 'failed to fetch codex rate limits: error sending request for url (https://example.invalid/usage)'}}, ConnectionError),
+    ({'error': {'message': 'failed to fetch codex rate limits: GET https://example.invalid/usage failed: 403 Forbidden; body='}}, RuntimeError),
+    ({'result': {'rateLimits': {'primary': {'usedPercent': 20, 'windowDurationMins': 300}}}}, RuntimeError),
+])
+def test_failed_account_check_is_a_lost_connection_only_when_the_usage_request_says_so(tmp_path, usage, expected):
+    replies = {'initialize': {'result': {}},
+               'account/read': {'error': {'message': 'workspace routing discovery failed'}},
+               'account/rateLimits/read': usage}
+    command = tmp_path / 'codex'
+    command.write_text(f"""#!{sys.executable}
+import json, sys
+replies = json.loads({json.dumps(replies)!r})
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' in request:
+        print(json.dumps(dict(replies[request['method']], id=request['id'])), flush=True)
+""")
+    command.chmod(0o755)
+    with pytest.raises(expected):
+        codex_quota._read_app_server_rate_limits(
+            str(command), timeout=10, codex_home=tmp_path, expected_email='lab@example.test')
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX account home permissions")
 def test_named_codex_registry_requires_private_nonlinked_homes(tmp_path, monkeypatch):
     from dashboard.quotas.codex_accounts import named_codex_providers
@@ -671,6 +754,8 @@ def test_codex_enrollment_isolated_and_never_overwrites(tmp_path, monkeypatch):
         auth.chmod(0o600)
     def identify(command, **kwargs):
         assert kwargs['identity_only'] is True
+        if 'codex_home' not in kwargs:
+            return {'email': 'personal@example.test'}
         assert kwargs['codex_home'] == root / 'lab'
         return {'email': 'lab@example.test'}
     register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
@@ -678,3 +763,86 @@ def test_codex_enrollment_isolated_and_never_overwrites(tmp_path, monkeypatch):
     assert (default / 'auth.json').read_text() == 'existing-fixture'
     with pytest.raises(FileExistsError):
         register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
+
+
+def test_account_enrollment_uses_validated_launcher_despite_stale_override(monkeypatch):
+    from dashboard import codex_models
+    from dashboard.quotas.codex_accounts import resolve_account_cli
+    monkeypatch.setenv('AGENTSTACK_CODEX_BIN', '/missing/stale/codex')
+    monkeypatch.setattr(codex_models, 'resolve_launcher', lambda: codex_models.LauncherPolicy('/installed/codex', (0, 177, 1)))
+    assert resolve_account_cli() == '/installed/codex'
+
+
+@pytest.mark.parametrize("plan", ["plus", "prolite", "pro", "promax", "sci_plus", None])
+def test_codex_quota_carries_only_the_reported_plan(plan):
+    entry = {"limitId": "codex", "planType": plan, "primary": {"usedPercent": 20, "windowDurationMins": 10080}}
+    result = codex_quota.parse_codex_rate_limits({"rateLimits": entry}, observed_at=1000).to_dict()
+    assert result.get("plan_type") == plan
+    assert result["buckets"][0]["remaining_percent"] == 80
+
+def test_codex_conflicting_plans_are_not_inferred():
+    entry = {"planType": "plus", "primary": {"usedPercent": 20, "windowDurationMins": 10080}}
+    result = codex_quota.parse_codex_rate_limits({"rateLimitsByLimitId": {"codex": entry, "other": dict(entry, planType="prolite")}}, observed_at=1000)
+    assert result.plan_type is None
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+def test_named_account_history_plugin_setup_is_isolated(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import HISTORY_PLUGIN, history_plugin_enabled, install_history_plugin
+    home = tmp_path / 'lab'
+    home.mkdir(mode=0o700)
+    config = home / 'config.toml'
+    config.write_text('cli_auth_credentials_store = "file"\n')
+    config.chmod(0o600)
+    auth = home / 'auth.json'
+    auth.write_text('unchanged fixture')
+    default = tmp_path / 'default'
+    default.mkdir()
+    (default / 'config.toml').write_text('unchanged default')
+    monkeypatch.setenv('CODEX_HOME', str(default))
+    monkeypatch.setenv('OPENAI_API_KEY', 'fixture')
+    install = tmp_path / 'install'
+    marketplace = install / 'integrations/codex_app/marketplace'
+    manifest = marketplace / '.agents/plugins/marketplace.json'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{}')
+    monkeypatch.setenv('AGENTSTACK_HOME', str(install))
+    calls = []
+    def run(argv, **kwargs):
+        assert kwargs['env']['CODEX_HOME'] == str(home)
+        assert 'OPENAI_API_KEY' not in kwargs['env']
+        calls.append(argv)
+        if argv[:3] == ['fixture', 'plugin', 'add']:
+            config.write_text(config.read_text() + f'\n[plugins."{HISTORY_PLUGIN}"]\nenabled = true\n')
+    assert not history_plugin_enabled(home)
+    install_history_plugin(home, command='fixture', run=run)
+    assert calls == [['fixture', 'plugin', 'marketplace', 'add', str(marketplace), '--json'],
+                     ['fixture', 'plugin', 'add', HISTORY_PLUGIN, '--json']]
+    assert history_plugin_enabled(home)
+    install_history_plugin(home, command='fixture', run=run)
+    assert len(calls) == 2
+    assert '[hooks' not in config.read_text()
+    assert auth.read_text() == 'unchanged fixture'
+    assert (default / 'config.toml').read_text() == 'unchanged default'
+    config.write_text(config.read_text().replace('enabled = true', 'enabled = false'))
+    assert not history_plugin_enabled(home)
+    with pytest.raises(ValueError, match='existing plugin setting'):
+        install_history_plugin(home, command='fixture', run=run)
+    assert len(calls) == 2
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+def test_named_account_history_plugin_refuses_conflicting_marketplace(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import install_history_plugin
+    home = tmp_path / 'lab'
+    home.mkdir(mode=0o700)
+    config = home / 'config.toml'
+    config.write_text('[marketplaces.agentstack-local]\nsource_type = "local"\nsource = "/other"\n')
+    config.chmod(0o600)
+    root = tmp_path / 'install'
+    manifest = root / 'integrations/codex_app/marketplace/.agents/plugins/marketplace.json'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{}')
+    monkeypatch.setenv('AGENTSTACK_HOME', str(root))
+    with pytest.raises(ValueError, match='marketplace differs'):
+        install_history_plugin(home, command='fixture', run=lambda *a, **k: pytest.fail('unexpected plugin install'))

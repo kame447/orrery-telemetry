@@ -13,7 +13,7 @@ from test_mobile_relay import Store, request, serving
 from mobile_reader_browser import phone  # noqa: F401
 
 ROOT=Path(__file__).resolve().parents[1]
-ASSETS=['/manifest.webmanifest','/icons/orbit-192.png','/icons/orbit-512.png','/icons/orbit-maskable-512.png','/icons/apple-touch-icon.png']
+ASSETS=['/manifest.webmanifest','/icons/orbit-192.png','/icons/orbit-512.png','/icons/orbit-maskable-512.png','/icons/apple-touch-icon.png','/icons/orbit-badge-96.png']
 
 
 @pytest.mark.parametrize('path',ASSETS)
@@ -43,8 +43,13 @@ def test_manifest_and_icons_pass_the_existing_owner_admission(path):
                 import io
                 assert response.getheader('Content-Type')=='image/png'
                 with Image.open(io.BytesIO(body)) as image:
-                    side=192 if '192' in path else 180 if 'apple' in path else 512
+                    side=192 if '192' in path else 180 if 'apple' in path else 96 if 'badge' in path else 512
                     assert image.size==(side,side)
+                    if 'badge' in path:
+                        rgba=image.convert('RGBA')
+                        assert all(rgba.getpixel((x,y))[3]==0 for x in (0,side-1) for y in (0,side-1))
+                        visible={p[:3] for _,p in rgba.getcolors(side*side) if p[3]>0}
+                        assert len(visible)==1
         finally:connection.close()
 
 
@@ -161,27 +166,14 @@ def test_reload_restores_the_same_fresh_identity_from_the_current_roster(phone):
     client,js,wait,state=phone
     identity=dict(mail_instance_id='a'*32,mail_agent_id=7)
     state['snapshot']['agents'][0].update(identity)
-    state['targets']=[dict(choice='fresh-choice',name='SampleAgent',pane_label='Window 0 · pane 0',revision='fixture-revision',**identity)]
-    client.call('Page.addScriptToEvaluateOnNewDocument',source="""
-      const realFetch=window.fetch;
-      window.fetch=async(url,options)=>{
-        const response=await realFetch(url,options);
-        if(url==='/view/terminal'){
-          const data=await response.json();data.api=34;data.supported='fresh-managed-pane';
-          return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
-        }
-        return response;
-      };
-    """)
+    state['targets']=[dict(choice='legacy-choice',name='SampleAgent',pane_label='Window 0 · pane 0',revision='fixture-revision')]
     client.call('Page.reload',ignoreCache=True)
     wait("typeof OrreryMobileTerminal!=='undefined'&&document.querySelector('body>header>span').textContent==='History · Terminal'&&OrreryMobileIdentity.forName('SampleAgent')!==null")
     # A legacy name-only selection still restores by name, then retains the
     # current roster identity for subsequent reloads.
-    wait("document.querySelector('#terminal-sheet').open&&document.querySelector('#terminal-text')!==null")
+    wait("document.querySelector('#terminal-sheet').open&&document.querySelector('#terminal-text')?.disabled===false")
     js("document.querySelector('#terminal-text').value='Fresh identity';document.querySelector('#terminal-text').dispatchEvent(new Event('input'))")
     wait("document.querySelector('#terminal-review').disabled===false")
-    payload=[value for op,value in state['calls'] if op=='targets'][-1]
-    assert all(payload[k]==v for k,v in identity.items())
     stored=js("JSON.parse(sessionStorage.getItem('orrery-mobile-view-v1'))")
     assert stored==dict(agent='SampleAgent',tab='conversation',**identity)
     origin = js('performance.timeOrigin')

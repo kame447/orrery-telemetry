@@ -153,6 +153,7 @@ AGENTSTACK_PROTECTED_ROOTS
 AGENTSTACK_EXTRA_PROTECTED_ROOTS
 AGENTSTACK_PORT
 AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS
+AGENTSTACK_TEMPORARY_BROWSER_EXECUTABLE
 AGENTSTACK_LABEL_PREFIX
 AGENTSTACK_MAIL_LAUNCHD_LABEL
 AGENTSTACK_TERMINAL
@@ -187,6 +188,7 @@ AGENTSTACK_CHILD_DEFAULT_TOOLS
 AGENTSTACK_CODEX_ADD_DIRS
 AGENTSTACK_CHILD_RESUME_RETENTION_DAYS
 AGENTSTACK_CODEX_BIN
+AGENTSTACK_CODEX_ACCOUNTS_DIR
 AGENTSTACK_WSL_ANCHOR
 AGENTSTACK_PORTRAITS_DIR
 AGENTSTACK_CUSTOM_PORTRAITS
@@ -236,7 +238,10 @@ agentstack_load_installed_env() {
     [ -f "$env_file" ] || return 0
     for name in $AGENTSTACK_INHERITED_SETTINGS; do
         value="${!name:-}"
-        if [ -n "$value" ] || { [ "$name" = AGENTSTACK_EXTRA_PROTECTED_ROOTS ] && [ "${AGENTSTACK_EXTRA_PROTECTED_ROOTS+x}" = x ]; }; then
+        if [ -n "$value" ] ||
+           { [ "$name" = AGENTSTACK_EXTRA_PROTECTED_ROOTS ] && [ "${AGENTSTACK_EXTRA_PROTECTED_ROOTS+x}" = x ]; } ||
+           { [ "$name" = AGENTSTACK_TEMPORARY_BROWSER_EXECUTABLE ] &&
+             [ "${AGENTSTACK_TEMPORARY_BROWSER_EXECUTABLE+x}" = x ]; }; then
             names[$count]="$name"
             values[$count]="$value"
             count=$((count + 1))
@@ -249,7 +254,7 @@ agentstack_load_installed_env() {
     while [ "$i" -lt "$count" ]; do
         name="${names[$i]}"
         value="${!name:-}"
-        if [ "$name" = AGENTSTACK_EXTRA_PROTECTED_ROOTS ]; then
+        if [ "$name" = AGENTSTACK_EXTRA_PROTECTED_ROOTS ] || [ "$name" = AGENTSTACK_TEMPORARY_BROWSER_EXECUTABLE ]; then
             export "$name=${values[$i]}"
         else
             export "$name=$(agentstack_pick_setting "${values[$i]}" "$value")"

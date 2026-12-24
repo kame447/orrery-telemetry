@@ -249,6 +249,7 @@ class PushService:
         self.thread = None
         self.error = False
         self.last_tick = None
+        self._demo_failed = False
         if enabled:
             try:
                 self._load()
@@ -428,7 +429,7 @@ class PushService:
                     'finished':key in device['agents'] if device else False,
                     'previews':device['previews'] if device else False}
 
-    def _latest(self, name, *, require_tail=False):
+    def _latest(self, name, *, require_tail=False, closed=None):
         try:
             page = self.history(name)
             events = page['events']
@@ -440,7 +441,9 @@ class PushService:
             if not answers:return '-', ''
             event = answers[-1]
             return event.get('id',''), preview(event.get('text',''))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if closed is not None and getattr(exc, 'closed', False):
+                closed.add(name)
             return None, ''
 
     def _event(self, agent, kind, event_id, body, expected):
@@ -514,10 +517,10 @@ class PushService:
                 with self.lock:
                     device = self.devices.get(key)
                     if (not device or not device["reply_needed"] or event in self.sent
-                            or self.error or self.stop.is_set() or not demo or not self._fresh(observed)):
+                            or self.error or self.stop.is_set() or not self._fresh(observed)):
                         continue
                     payload = dict(kind="sticker", title="ORRERY", body="Reply needed", tag=event[:32])
-                    if device["previews"] and not demo["on"]:
+                    if demo and device["previews"] and not demo["on"]:
                         payload["body"] = preview(row["question"]) or payload["body"]
                     sub = dict(device["subscription"])
                 try:
@@ -547,10 +550,8 @@ class PushService:
             if self.last_tick is None or not 0<=observed-self.last_tick<=30:
                 self._reset()
             self.last_tick=observed
+            self._demo_failed=False
             try:
-                if self._demo_state() is None:
-                    raise PushError('demo_unknown')
-                if not self._fresh(observed):return
                 agents = (self.live_roster or self.roster)()
             except (OSError,ValueError,TypeError):
                 self._reset();return
@@ -560,7 +561,7 @@ class PushService:
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
                 # Notification delivery is best effort. Keep ordinary alerts independent.
                 pass
-            latest={};reads=[]
+            latest={};reads=[];closed=set()
             agents_slice = agents[:5000]
             unique = _unique_identities(agents_slice)
             with self.lock:devices=[{**d,'agents':dict(d['agents'])} for d in self.devices.values()]
@@ -571,21 +572,24 @@ class PushService:
                 old=self.previous.get(key)
                 watched=any(key in d['agents'] or d['reply_needed'] and d['previews'] for d in devices)
                 want_preview=any(d['reply_needed'] and d['previews'] for d in devices)
-                if (old and watched and act=='work' and (act!=old['act'] or old.get('baseline_pending'))
+                if ((old is None and watched and act=='work')
+                        or old and watched and act=='work' and (act!=old['act'] or old.get('baseline_pending'))
                         or old and watched and act=='wait' and old['armed']
                         or old and want_preview and act=='question' and old['count']<=2):
                     # All history uses share the same least-recently-read queue.
-                    reads.append((old.get('history_attempted',0),agent))
+                    reads.append(((old or {}).get('history_attempted',0),agent))
             for _,agent in sorted(reads,key=lambda item:item[0])[:8]:
                 if self.stop.is_set():return
-                latest[agent['name']]=self._latest(agent['name'],require_tail=agent['act_state']!='work')
-                self.previous[identity(agent)]['history_attempted']=self.clock()
+                if closed or self.clock()-observed>10:break
+                latest[agent['name']]=self._latest(agent['name'],require_tail=agent['act_state']!='work',closed=closed)
+                if identity(agent) in self.previous:
+                    self.previous[identity(agent)]['history_attempted']=self.clock()
                 if not self._fresh(observed):return
             if not self._fresh(observed):return
-            with self.lock:self._observe(agents_slice,latest,unique=unique)
+            with self.lock:self._observe(agents_slice,latest,unique=unique,closed=closed)
             self._send_pending({identity(a):a.get('act_state') for a in agents_slice if a.get('running') is True and identity(a) in unique},observed)
 
-    def _observe(self,agents,latest,*,unique=None):
+    def _observe(self,agents,latest,*,unique=None,closed=()):
         if unique is None:
             unique = _unique_identities(agents[:5000])
         current = {}
@@ -596,7 +600,18 @@ class PushService:
             current[key] = act
             old = self.previous.get(key)
             if old is None or old.get('generation')!=agent.get('_generation'):
-                self.previous[key] = {'act':act,'count':2,'armed':False,'baseline':None,'cycle':'initial','generation':agent.get('_generation')}
+                # Arm already-working agents with the current reply as baseline
+                # so notifications turned on mid-task, restarts, and gaps do not
+                # lose the finish event without notifying on stale backlog.
+                armed = act == 'work'
+                baseline = latest.get(agent['name'],(None,''))[0] if armed else None
+                entry = {'act':act,'count':2,'armed':armed,'baseline':baseline,
+                         'baseline_pending':armed and baseline is None,
+                         'cycle':str(self.clock()) if armed else 'initial',
+                         'generation':agent.get('_generation')}
+                if armed and agent['name'] in latest:
+                    entry['history_attempted']=self.clock()
+                self.previous[key] = entry
                 continue
             if act != old['act']:
                 if act == 'work':
@@ -622,6 +637,10 @@ class PushService:
                 fresh_id=event_id if event_id and event_id!='-' and event_id!=old['baseline'] else old['cycle']
                 self._event(agent,'reply',[act,fresh_id],body,act)
             elif act == 'wait' and old['armed']:
+                if closed:
+                    self._event(agent,'finished',old['cycle'],'',act)
+                    old['armed'] = False
+                    continue
                 event_id, body = latest.get(agent['name'],(None,''))
                 if old['baseline'] is not None and event_id and event_id!='-' and event_id != old['baseline']:
                     self._event(agent,'finished',event_id,body,act)
@@ -642,8 +661,6 @@ class PushService:
             if event['due']>now or not budget or self.stop.is_set():continue
             try:
                 demo = self._demo_state()
-                if demo is None:
-                    self._reset();return
                 self._read('vapid.pem')
                 if not self._fresh(observed):return
                 with self.lock:
@@ -656,8 +673,10 @@ class PushService:
                     allowed=device['reply_needed'] if slot[2]=='reply' else event['agent'] in device['agents']
                     if not allowed:self.pending.pop(slot,None);continue
                     fallback='Approval requested' if event['expected']=='ask' else 'Question' if slot[2]=='reply' else ''
-                    payload={'title':demo_name(event['name'],demo)+(' — Reply needed' if slot[2]=='reply' else ' — Work finished'),
-                             'body':event['body'] if not demo['on'] and device['previews'] and event['body'] else fallback,
+                    # Unknown Demo still shows the agent name; only message previews are hidden.
+                    name=event['name'] if demo is None else demo_name(event['name'],demo)
+                    payload={'title':name+(' — Reply needed' if slot[2]=='reply' else ' — Work finished'),
+                             'body':event['body'] if demo is not None and not demo['on'] and device['previews'] and event['body'] else fallback,
                              'tag':digest([event['agent'],slot[2]])[:32],'agent':event['name']}
                     sub=dict(device['subscription'])
                 if not self._fresh(observed):return
@@ -678,8 +697,16 @@ class PushService:
             if not self._fresh(observed):return
 
     def _demo_state(self):
-        value=self.demo()
-        return value if isinstance(value,dict) and value.get('supported') is True and type(value.get('on')) is bool else None
+        if self._demo_failed:
+            return None
+        try:
+            value=self.demo()
+        except (OSError,ValueError,TypeError):
+            value=None
+        state=value if isinstance(value,dict) and value.get('supported') is True and type(value.get('on')) is bool else None
+        if state is None:
+            self._demo_failed=True
+        return state
 
     def start(self):
         if not self.capability()['available'] or self.thread:

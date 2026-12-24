@@ -44,7 +44,7 @@ The other defenses and limits are as follows.
 - **Send limits and ledger:** Defaults are 5 messages/minute, 100 messages/day (day boundary is Asia/Tokyo), and 32 KiB of body text. `send_limits` in the profile can adjust these up to 10 messages/minute, 200 messages/day, and 32768 bytes. The adapter automatically prepends the external-input label `[via dot external input] Verify permissions and side effects before acting.`, which counts toward the 32 KiB limit. `idempotency_key` (1–128 characters) is required; the same key with the same content returns the recorded result, while different content returns `idempotency_conflict`. The send intent and budget are persisted to the SQLite ledger before any side effect. A timeout or disconnect where acceptance cannot be confirmed becomes `unknown`, and **`unknown` is never resent automatically**. `accepted` means Mail accepted the message; it does not mean the recipient agent finished the work.
 - **Recipient re-verification:** Local sends re-check the name, numeric ID, and non-retired status with `whois` before sending. Remote sends require the Dashboard peer snapshot to show `connected`, `verified`, and a fresh directory, but because Peer Mail delivery is name-based this is only a precheck (`identity_guarantee: precheck_only`). Sending to the bound identity itself is rejected.
 - **Pause and the stopped manifest:** `dot_server pause` enters a paused state, retains subscriptions and undelivered events, and **stops new outbound webhook delivery**. Bytes already sent cannot be retracted. The local `dot_sink` may continue receiving notifications locally, syncing SQLite, and sending ACKs while paused, but outbound webhook delivery is suppressed. While paused, HTTP `/healthz` returns HTTP 200 (`paused: true`) and the MCP POST endpoint returns HTTP 503 `{"error":"dot_paused"}`. `resume` restores delivery. The arrival sink manifest `persistent/<DotName>.json` remains when `dot_server serve` is stopped or has exited abnormally; in that state the delivery helper exits with code 20 (`HEADLESS_DELIVERY_FAILED`) and `mail-watcher` records `headless_reply_failed` without falling back to a same-name tmux session. This is separate from `pause`.
-- **`spawn` is not exposed:** Without a binding the adapter exposes the three read-only tools (`orrery_status`, `orrery_list_agents`, `orrery_get_agent`); after binding it adds `orrery_read_inbox` and other read tools; enabling send adds only `orrery_send_message`. There are no `spawn`, terminal, or configuration tools. Set `ORRERY_MCP_ENABLE_SPAWN` and `ORRERY_MCP_ENABLE_MESSAGE` to 0 or leave them unset (a non-zero value is rejected at startup).
+- **`spawn` is not exposed by default:** Without a binding the adapter exposes the three read-only tools (`orrery_status`, `orrery_list_agents`, `orrery_get_agent`); after binding it adds `orrery_read_inbox` and other read tools; enabling send adds only `orrery_send_message`. There are no terminal or configuration tools. Launch tools appear only when [explicitly allowed](#allow-launching-agents-optional-off-by-default). Set `ORRERY_MCP_ENABLE_SPAWN` and `ORRERY_MCP_ENABLE_MESSAGE` to 0 or leave them unset (a non-zero value is rejected at startup).
 - **Loopback and Host/Origin:** `serve` listens only on literal loopback (`127.0.0.1`), requires a fixed Host, and rejects requests with `Origin` or Transfer-Encoding. The secret URL is `/mcp/<secret>` and is printed to the local terminal only when `pair --show-url` is used. Do not write it to chat, Mail, or logs.
 
 ### Automatic notification payload and message body handling
@@ -55,7 +55,7 @@ Automatic notifications for `orrery.mail.received` send only metadata to OpenAI/
 
 Use generic placeholders only. `<checkout-root>` is the repository location, `<project-key>` is the exact project for `project` scope or `canonical_project_key` for `instance` scope, `<dot-name>` is a canonical name starting with an ASCII letter, `<mail-instance-id>` is the pinned Mail ID, and `<recipient-name>` and `<machine-label>` are the test recipient's name and machine label. Never guess values; use those confirmed in the running environment.
 
-The shared environment variables follow. Port `8793` is an example free port; do not use the live ports `8765`, `8770`, `8781`, `8791`, or `18765` for listening. Check availability first, for example with `lsof -nP -iTCP:8793 -sTCP:LISTEN`.
+The shared environment variables follow. Port `8793` is an example free port; do not use the live ports `8765` (older explicit Mail), `8770` (Dashboard), `8781` (Mobile Relay), `8791` (cockpit), or `18765` (default Mail for new installs) for listening (`chatgpt_mcp` itself uses `DEFAULT_PORT = 8792`). Check availability first, for example with `lsof -nP -iTCP:8793 -sTCP:LISTEN`.
 
 ```sh
 umask 077
@@ -230,6 +230,46 @@ Phase B (Step 2-3 after approval):
 - If the write destination is approved, restart serve with ORRERY_DOT_RUNTIME_DIR="${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}" and verify automatic generation of persistent/<DotName>.json and .sock, automatic notification from an allowed recipient, and Dashboard display.
 - Report the commands run, confirmation results, and any step that stopped. Do not describe unfinished work as complete.
 ```
+
+## Allow launching agents (optional, off by default)
+
+After binding (Step 2), this lets Dots start new agents on this computer. **ORRERY cannot check that a person pressed a confirmation.** The confirmation happens on the Dots side, and depending on its settings a launch can go ahead with nobody pressing anything. A started agent runs in the chosen directory with its normal permissions.
+
+```sh
+export ORRERY_DOT_ENABLE_SPAWN=1
+export ORRERY_DOT_SPAWN_APPROVAL=chat
+export ORRERY_DOT_SPAWN_DIRS="notes=/absolute/path/to/notes"
+```
+
+| Setting | Meaning |
+|---|---|
+| `ORRERY_DOT_ENABLE_SPAWN` | `1` enables launches. Default `0` |
+| `ORRERY_DOT_SPAWN_APPROVAL` | Only `chat` is accepted. It states that the Dots side's confirmation is the only one |
+| `ORRERY_DOT_SPAWN_DIRS` | Directories where launches are allowed, as comma-separated `alias=/absolute/path`. Dots sees only the aliases |
+
+Restart `serve` to add `orrery_spawn_preview`, `orrery_spawn_commit` (starts the agent), and `orrery_spawn_status`. If a setting is missing or invalid, or does not match the bound identity, `serve` prints the reason and does not start; the Mail tools are unavailable until it is fixed.
+
+### When a launch can start with nobody pressing anything
+
+- The automatic review decides the action is within earlier instructions or approvals.
+- A "Take action without asking" rule applies.
+- The app permission allows all actions or low-risk actions.
+
+Settings that reduce this:
+
+- Set the app permission to always ask, or to allow read-only tools only.
+- Add a rule that requires approval before any launch.
+
+What remains: OpenAI describes rules as instructions the dot tries to follow and can get wrong. Which app permissions are offered for a custom MCP server has not been checked on a real account.
+
+Sources (checked 2026-12-24): [Dots controls](https://learn.chatgpt.com/docs/dots/controls), [safety overview](https://openai.com/index/how-we-build-safety-security-and-privacy-into-dots/), [app permissions](https://help.openai.com/en/articles/20001495-managing-app-permissions-in-chatgpt).
+
+### Limits on the ORRERY side
+
+- Only what was previewed within the last 10 minutes, in an allowed directory, can be started, and each preview can start one agent.
+- When the outcome is unknown, the launch is not repeated; its status is looked up instead.
+
+To turn this off, set `ORRERY_DOT_ENABLE_SPAWN=0` and restart `serve`. Agents already started keep running.
 
 ## Stopping, full removal, official URLs, and known limitations
 

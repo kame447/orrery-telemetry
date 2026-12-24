@@ -22,7 +22,6 @@
 | [Meta Muse 連携（Custom Connector）](muse-connector.md) | Meta Muse を Custom Connector（Bearer `/mcp` + 公開 HTTPS トンネル）で ORRERY Mail へ接続する opt-in 機能・導入手順・撤去 |
 | [ローカル HTTP の信頼境界](local-http-security.md) | loopback 待ち受け・認証・アクセス境界のセキュリティ契約 |
 | [Linux 無人運用向けのローカル推論ブローカー](linux-local-inference-broker.md) | 管理者レビュー用の認証境界・構成例・検証手順 |
-| [Orrery からローカルモデルと VRAM を管理する](local-inference-controls.md) | モデルの起動・切り替え・解放、待機時間、同一ユーザーの管理サービス設定 |
 | [tmux consumer の共有境界](runtime-tmux.md) | `tmux` セッションと観測コンシューマー間の共有仕様 |
 | [決定的 daemon の正規 binding と通知](daemon-agents.md) | 常駐デーモンの正規登録バインディングと通知契約 |
 | [project idle watch](idle-watch.md) | 全エージェント非稼働を検知して稼働中の親へ Mail で知らせる opt-in 機能の設計・設定・制限 |
@@ -58,15 +57,12 @@
 ## 移行計画・旧 URL（折りたたみ）
 
 <details>
-<summary>移行計画・受け入れ設計メモ（5 件・内部開発履歴）</summary>
+<summary>移行計画・受け入れ設計メモ（2 件・内部開発履歴）</summary>
 
 `project scope`（古い方式）から `instance scope`（新しい方式）への移行計画、低レベル事前検査、受け入れ契約の文書です。通常の切り替え手順は上の [project scope → instance scope の切り替え](instance-scope-cutover.md) を参照してください。
 
-- [project 廃止の契約と移行計画（PR1）](project-removal-plan.md)
 - [project scope → instance scope の事前検査と低レベル仕様](scope-migration-preflight.md)
-- [Mail と配送の記録を統合する候補](namespace-state-migration.md)
-- [絶対 path の正規化と予約 adapter](absolute-reservations.md)
-- [保存元を維持する B1（未公開）](storage-origin-b1.md)
+- [絶対 path の正規化と予約](absolute-reservations.md)
 
 </details>
 
@@ -81,7 +77,6 @@
 - [画面を見て操作する](computer-use.md)
 - [Telemetry の設定](configuration.md)
 - [Telemetry の画面で状態と履歴を調べる](dashboard.md)
-- [Travel Mode の閉蓋バッテリー運転を試作する](travel-mode-closed-preview.md)
 - [agent に仕事を分ける](delegation.md)
 - [Telemetry 単体で始める](getting-started.md)
 - [ORRERY の指示を移行する](instruction-migration.md)

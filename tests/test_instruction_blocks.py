@@ -61,6 +61,15 @@ def test_instance_selects_project_free_instruction_and_retains_legacy_provenance
     assert env['AGENTSTACK_PROJECT_KEY'].encode() not in after.block
 
 
+@pytest.mark.parametrize('provider', ['claude', 'codex'])
+def test_block_asks_to_acknowledge_a_mailed_task_and_recognizes_the_previous_block(env, provider):
+    current = engine(env, provider)
+    rule = (b'- When you start a task requested by Mail, call `acknowledge_message` once\n'
+            b'  with its message ID so the sender sees it was taken up.\n')
+    assert current.block.count(rule) == 1
+    assert current.known(current.block.replace(rule, b''), current.target)
+
+
 def legacy(e,path,provider='claude'):
     item=next(x for x in e.catalog if x['provider']==provider)
     body=m.render(provider,item['template'].encode(),str(e.install),str(path.parent),'legacy-sed-v1')

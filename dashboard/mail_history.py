@@ -66,7 +66,8 @@ def edge_messages_payload(a: str, b: str, limit: int = 60, *, read_db, get_proje
             con.row_factory = sqlite3.Row
             cur = con.cursor()
             # Keep instance identity and message/agent rows in one read snapshot.
-            cur.execute("BEGIN")
+            if not con.in_transaction:  # instance scope already opened one in _db()
+                cur.execute("BEGIN")
             mail_instance_id = None
             if cur.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mail_instances'"

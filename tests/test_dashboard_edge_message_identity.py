@@ -73,6 +73,25 @@ def test_edge_messages_preserve_project_direction_and_receipts(mail_database):
     assert limited["count"] == 1 and limited["messages"][0]["id"] == 101
 
 
+def test_edge_messages_are_readable_in_instance_scope(mail_database, monkeypatch):
+    # In instance scope server._db() returns a connection that is already in a transaction.
+    with sqlite3.connect(mail_database) as connection:
+        connection.executescript("""
+            DELETE FROM message_recipients WHERE message_id = 200;
+            DELETE FROM messages WHERE project_id = 2;
+            DELETE FROM agents WHERE project_id = 2;
+            DELETE FROM projects WHERE id = 2;
+            CREATE TABLE namespace_metadata (key TEXT, value TEXT);
+            INSERT INTO namespace_metadata VALUES ('scope_mode', 'instance');
+        """)
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE",
+                        server._SCOPE_API["InstanceScope"](PROJECT, frozenset(), INSTANCE))
+    payload = server.edge_messages_payload("ChatRelay", "ExampleWorker")
+    assert payload["ok"] is True, payload
+    assert {row["id"] for row in payload["messages"]} == {100, 101}
+    assert {row["mail_instance_id"] for row in payload["messages"]} == {INSTANCE}
+
+
 @pytest.mark.parametrize("identity", ["missing_table", "missing_row", None, "", "not-a-uuid", "a" * 32])
 def test_unavailable_identity_keeps_legacy_messages_unverified(mail_database, identity):
     with sqlite3.connect(mail_database) as connection:

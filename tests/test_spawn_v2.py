@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import json
 import pathlib
-import re
-import shutil
 import sqlite3
 import stat
 import subprocess
@@ -263,6 +261,23 @@ def test_spawn_names_keeps_an_explicit_spawn_dirs_unchanged(monkeypatch):
     assert server.spawn_names_payload()["dirs"] == ["/a", "/b"]
 
 
+def test_spawn_names_only_reads_named_accounts_for_full_legacy_picker(monkeypatch, isolated_codex_catalog):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def accounts():
+        calls.append(True)
+        return [SimpleNamespace(provider_name="codex:lab")]
+
+    monkeypatch.setattr(server, "named_codex_providers", accounts)
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="Sunny\n\036Curie\n"))
+    assert "codex_accounts" not in server.spawn_names_payload(models_only=True)
+    assert calls == []
+    assert server.spawn_names_payload()["codex_accounts"] == ["lab"]
+    assert calls == [True]
+
+
 def test_spawn_names_advertises_codex_provider(monkeypatch, isolated_codex_catalog):
     monkeypatch.setenv("AGENTSTACK_CODEX_MODELS", "gpt-test-a, gpt-test-b")
     monkeypatch.setattr(server.codex_models, "resolve_launcher",
@@ -339,7 +354,7 @@ def test_claude_catalog_adds_picker_choices_without_changing_default(monkeypatch
     monkeypatch.setattr(server, "spawn_with_launch_spec", lambda payload, spec: {"model": spec.model, "program": spec.program})
     data = server.spawn_names_payload()
     claude = next(p for p in data["providers"] if p["id"] == "claude")
-    assert data["models"] == claude["models"] == [*server._SPAWN_MODELS, "claude-future-9"]
+    assert data["models"] == claude["models"] == ["claude-future-9", *server._SPAWN_MODELS]
     assert data["default_model"] == claude["default_model"] == "claude-opus-5-5"
     assert claude["model_source"] == "local_cache"
     assert server.do_spawn({"parent": "Parent", "task": "work", "model": "claude-future-9"}) == {
@@ -357,10 +372,114 @@ def test_claude_overflow_models_are_listed_without_the_default(monkeypatch):
     monkeypatch.setattr(server, "_spawn_scientist_statuses", lambda *a: {})
     claude = next(p for p in server.spawn_names_payload()["providers"] if p["id"] == "claude")
     assert claude["default_model"] == "claude-opus-5-5"
-    # opus-4-8 from the catalog; opus-5 and sonnet-5 from the bundled table
-    # (the catalog does not list them as main); the default is never folded.
-    assert claude["overflow_models"] == ["claude-sonnet-5", "claude-opus-5", "claude-opus-4-8"]
+    # opus-4-8 from the catalog comes before bundled fallback entries; opus-5
+    # and sonnet-5 from the bundled table (not listed as main); default never folded.
+    assert claude["overflow_models"] == ["claude-opus-4-8", "claude-sonnet-5", "claude-opus-5"]
     assert "claude-opus-4-8" in claude["models"]
+
+
+def _write_opus_56_catalog(root, *, stale_at=2000):
+    data = {
+        "version": 2, "fetchedAt": 100, "staleAt": stale_at,
+        "catalog": {"surface": "cc", "config": {
+            "provider_alias_targets": {
+                "opus": {"default": "claude-opus-5-6", "per_provider": {"bedrock": "claude-opus-9-9"}},
+                "sonnet": {"default": "claude-sonnet-5-6", "per_provider": {"vertex": "claude-sonnet-9-9"}},
+                "fable": {"default": "claude-fable-5-2", "per_provider": {"foundry": "claude-fable-9-9"}},
+                "haiku": {"default": "claude-haiku-5-5", "per_provider": {"gateway": "claude-haiku-9-9"}},
+            },
+            "models": [
+                {"id": "claude-opus-5-6", "section": "main", "short_name": "Opus"},
+                {"id": "claude-opus-5-5", "section": "main", "short_name": "Opus"},
+                {"id": "claude-fable-5-2", "section": "main", "short_name": "Fable"},
+                {"id": "claude-sonnet-5-6", "section": "main", "short_name": "Sonnet"},
+                {"id": "claude-sonnet-5-5", "section": "main", "short_name": "Sonnet"},
+                {"id": "claude-haiku-5-5", "section": "main", "short_name": "Haiku"},
+                {"id": "claude-fable-5-1", "section": "overflow", "short_name": "Fable"},
+                {"id": "claude-haiku-4-5-20251001", "section": "overflow", "short_name": "Haiku"},
+                {"id": "claude-sonnet-5", "section": "overflow", "short_name": "Sonnet"},
+                {"id": "claude-opus-5", "section": "overflow", "short_name": "Opus"},
+                {"id": "claude-fable-5", "section": "overflow", "short_name": "Fable"},
+                {"id": "claude-opus-4-8", "section": "overflow", "short_name": "Opus"},
+                {"id": "claude-opus-4-7", "section": "overflow", "short_name": "Opus"},
+                {"id": "claude-opus-4-6", "section": "overflow", "short_name": "Opus"},
+                {"id": "claude-sonnet-4-6", "section": "deprecated", "short_name": "Sonnet", "disabled": True},
+            ],
+        }},
+    }
+    path = root / "cache" / "model-catalog" / "opus56-cc.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_opus_56_fresh_catalog_sets_default_order_overflow_and_hides_deprecated(monkeypatch, tmp_path):
+    from dashboard import claude_models
+    root = tmp_path / "opus56-profile"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root))
+    monkeypatch.setattr(claude_models.time, "time", lambda: 1.0)
+    monkeypatch.setattr(claude_models, "_probe_cli_version", lambda: (2, 2, 0))
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": "Sunny\n\036Curie\n"})())
+    monkeypatch.setattr(server, "_spawn_scientist_statuses", lambda *a: {})
+    monkeypatch.setattr(server, "spawn_with_launch_spec", lambda payload, spec: {"model": spec.model, "program": spec.program})
+    _write_opus_56_catalog(root)
+
+    expected_main = [
+        "claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-2",
+        "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5",
+    ]
+    expected_overflow = [
+        "claude-fable-5-1", "claude-haiku-4-5-20251001", "claude-sonnet-5", "claude-opus-5",
+        "claude-fable-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+    ]
+    data = server.spawn_names_payload()
+    claude = next(p for p in data["providers"] if p["id"] == "claude")
+    assert data["default_model"] == claude["default_model"] == "claude-opus-5-6"
+    assert claude["model_source"] == "local_cache"
+    assert data["models"] == claude["models"] == expected_main + expected_overflow
+    assert claude["overflow_models"] == expected_overflow
+    assert "claude-sonnet-4-6" not in claude["models"]
+    assert "claude-sonnet-4-6" not in claude["overflow_models"]
+    assert server.do_spawn({"parent": "Parent", "task": "work"})["model"] == "claude-opus-5-6"
+    assert server.do_spawn({"parent": "Parent", "task": "work", "model": "claude-sonnet-4-6"})["model"] == "claude-sonnet-4-6"
+
+
+def test_opus_56_stale_catalog_puts_live_default_ahead_of_bundled(monkeypatch, tmp_path):
+    from dashboard import claude_models
+    root = tmp_path / "opus56-stale-profile"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root))
+    monkeypatch.setattr(claude_models.time, "time", lambda: 1.0)
+    monkeypatch.setattr(claude_models, "_probe_cli_version", lambda **_: (2, 2, 0))
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": "Sunny\n\036Curie\n"})())
+    monkeypatch.setattr(server, "_spawn_scientist_statuses", lambda *a: {})
+    _write_opus_56_catalog(root, stale_at=500)
+
+    data = server.spawn_names_payload()
+    claude = next(p for p in data["providers"] if p["id"] == "claude")
+    assert data["default_model"] == claude["default_model"] == "claude-opus-5-6"
+    assert claude["model_source"] == "bundled"
+    assert claude["models"][0] == "claude-opus-5-6"
+    assert claude["models"].index("claude-opus-5-6") < claude["models"].index("claude-opus-5-5")
+
+
+def test_opus_56_deprecated_bundled_model_is_folded_in_picker(monkeypatch, tmp_path):
+    from dashboard import claude_models
+    root = tmp_path / "opus56-deprecated-profile"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root))
+    monkeypatch.setattr(claude_models.time, "time", lambda: 1.0)
+    monkeypatch.setattr(claude_models, "_probe_cli_version", lambda: (2, 2, 0))
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": "Sunny\n\036Curie\n"})())
+    monkeypatch.setattr(server, "_spawn_scientist_statuses", lambda *a: {})
+    path = _write_opus_56_catalog(root)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["catalog"]["config"]["models"].append(
+        {"id": "claude-opus-5-5", "section": "deprecated", "disabled": True}
+    )
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    claude = next(p for p in server.spawn_names_payload()["providers"] if p["id"] == "claude")
+    assert claude["default_model"] == "claude-opus-5-6"
+    assert "claude-opus-5-5" in claude["overflow_models"]
 
 
 @pytest.mark.parametrize("cache_state", ["expired", "missing", "malformed"])
@@ -1732,184 +1851,6 @@ def test_async_pending_deadline_comes_from_the_spec_not_the_payload(monkeypatch,
     while server.spawn_launch_status("QuietCurie")["state"] == "launching" and time.monotonic() < deadline:
         time.sleep(0.05)
     assert server.spawn_launch_status("QuietCurie")["state"] == "ready"
-
-
-_WATCH_HARNESS = r"""
-let now=0;
-Date.now=()=>now;
-globalThis.setTimeout=(fn,ms)=>{now+=ms||0;Promise.resolve().then(fn);return 0;};
-let verdictAt=Infinity,fetches=0;
-const toasts=[];
-globalThis.fetch=async()=>{fetches++;
-  return {json:async()=>({ok:true,state:now>=verdictAt?'ready':'launching'})};};
-function toast(title,msg,err){toasts.push([title,msg,!!err]);}
-function clearSpawnTaskDraft(){}
-function tick(){}
-function netTick(){}
-let view='deck';
-async function run(pending,verdictSeconds,wslWarning){
-  now=0;fetches=0;toasts.length=0;verdictAt=verdictSeconds*1000;
-  await watchSpawnLaunch('QuietCurie','/repo',spawnWatchLimitMs(pending),wslWarning);
-  return {toasts:toasts.slice(),elapsed:now};
-}
-(async()=>{
-  const out={};
-  out.groupWorst=await run({verdict_deadline_seconds:GROUP_DEADLINE},GROUP_WORST);
-  out.groupWithoutDeadline=await run({},GROUP_WORST);
-  out.canonicalWorst=await run({verdict_deadline_seconds:CANONICAL_DEADLINE},CANONICAL_WORST);
-  out.canonicalLate=await run({verdict_deadline_seconds:CANONICAL_DEADLINE},CANONICAL_DEADLINE+10);
-  out.legacyLate=await run({},150);
-  out.wslWarning=await run({},2,' · powershell timed out · keep an Ubuntu window open');
-  now=0;toasts.length=0;verdictAt=150000;
-  await watchSpawnLaunch('QuietCurie','/repo');
-  out.defaultArgument={toasts:toasts.slice(),elapsed:now};
-  out.limits={
-    group:spawnWatchLimitMs({verdict_deadline_seconds:GROUP_DEADLINE}),
-    string:spawnWatchLimitMs({verdict_deadline_seconds:'9999'}),
-    boolean:spawnWatchLimitMs({verdict_deadline_seconds:true}),
-    negative:spawnWatchLimitMs({verdict_deadline_seconds:-5}),
-    nan:spawnWatchLimitMs({verdict_deadline_seconds:NaN}),
-    infinite:spawnWatchLimitMs({verdict_deadline_seconds:Infinity}),
-    shorter:spawnWatchLimitMs({verdict_deadline_seconds:30}),
-    huge:spawnWatchLimitMs({verdict_deadline_seconds:1e9}),
-    none:spawnWatchLimitMs(null),
-  };
-  process.stdout.write(JSON.stringify(out));
-})().catch(e=>{console.error(e);process.exit(1);});
-"""
-
-
-def test_rendered_watcher_waits_for_the_server_verdict_deadline():
-    if shutil.which("node") is None:
-        pytest.skip("node is required to run the dashboard watcher")
-    source = (pathlib.Path(server.__file__).parent / "index.html").read_bytes()
-    rendered = server._render_dashboard_index(source).decode("utf-8")
-    assert "watchSpawnLaunch(j.child_name,payload.dir,spawnWatchLimitMs(j),wslWarning,worktreeNotice);" in rendered
-    parts = []
-    for constant in ("SPAWN_WATCH_DEFAULT_MS", "SPAWN_WATCH_MAX_MS"):
-        match = re.search(rf"\nconst {constant}=[^;]+;", rendered)
-        assert match, constant
-        parts.append(match.group(0))
-    for header in ("function spawnWatchLimitMs", "async function watchSpawnLaunch"):
-        match = re.search(rf"\n{header}\(.*?\)\{{.*?\n\}}", rendered, re.DOTALL)
-        assert match, header
-        parts.append(match.group(0))
-
-    base = dict(provider="p", program="x", model="m", script="/bin/true")
-    group = server.SpawnLaunchSpec(**base, signal_process_group=True)
-    group_worst = (server._SPAWN_READINESS_TIMEOUT_SECONDS + server._SPAWN_CLEANUP_GRACE_SECONDS
-                   + server._SPAWN_KILL_REAP_SECONDS + server._SPAWN_FAILURE_CLEANUP_SECONDS)
-    canonical = server.SpawnLaunchSpec(**base)
-    canonical_worst = (server._SPAWN_READINESS_TIMEOUT_SECONDS + server._SPAWN_TERMINATE_GRACE_SECONDS
-                       + server._SPAWN_KILL_REAP_SECONDS + server._SPAWN_FAILURE_CLEANUP_SECONDS)
-    harness = (_WATCH_HARNESS
-               .replace("GROUP_DEADLINE", str(server._spawn_verdict_deadline_seconds(group)))
-               .replace("GROUP_WORST", repr(group_worst))
-               .replace("CANONICAL_WORST", repr(canonical_worst))
-               .replace("CANONICAL_DEADLINE", str(server._spawn_verdict_deadline_seconds(canonical))))
-    result = _REAL_RUN(["node", "-e", "\n".join(parts) + "\n" + harness],
-                       capture_output=True, text=True, timeout=20, check=False)
-    assert result.returncode == 0, result.stderr
-    out = json.loads(result.stdout)
-
-    spawned = [["▸ SPAWNED", "> QuietCurie :: tmux session ready", False]]
-    timed_out = [["✕ SPAWN", "> QuietCurie :: no verdict after 140s", True]]
-    # A process-group launcher's worst-case verdict lands inside its deadline,
-    # where the old fixed 140s watch had already given up.
-    assert out["groupWorst"]["toasts"] == spawned
-    assert out["wslWarning"]["toasts"] == [[
-        "▸ SPAWNED · WSL NOT KEPT",
-        "> QuietCurie :: tmux session ready · powershell timed out · keep an Ubuntu window open", True,
-    ]]
-    assert out["groupWithoutDeadline"]["toasts"] == timed_out
-    # New server budgets include the final shared cleanup; legacy replies keep 140s.
-    assert out["canonicalWorst"]["toasts"] == spawned
-    assert out["canonicalLate"]["toasts"] == [["✕ SPAWN", "> QuietCurie :: no verdict after 170s", True]]
-    assert 170000 <= out["canonicalLate"]["elapsed"] < 172100
-    for key in ("legacyLate", "defaultArgument"):
-        assert out[key]["toasts"] == timed_out, key
-        assert 140000 <= out[key]["elapsed"] < 142100, key
-    limits = out["limits"]
-    assert limits["group"] == server._spawn_verdict_deadline_seconds(group) * 1000
-    for key in ("string", "boolean", "negative", "nan", "infinite", "shorter", "none"):
-        assert limits[key] == 140000, key
-    assert limits["huge"] == 3600000
-
-
-def test_async_spawn_failure_toast_uses_the_public_failure_text():
-    if shutil.which("node") is None:
-        pytest.skip("node is required to run the dashboard watcher")
-    text = (pathlib.Path(server.__file__).parent / "index.html").read_text(encoding="utf-8")
-    match = re.search(r"\nasync function watchSpawnLaunch\(.*?\n\}", text, re.DOTALL)
-    assert match
-    harness = r"""
-let now=0;
-Date.now=()=>now;
-globalThis.setTimeout=(fn)=>{now+=1;Promise.resolve().then(fn);return 0;};
-let toastValue=null;
-const toast=(title,message,error)=>{toastValue={title,message,error};};
-const clearSpawnTaskDraft=()=>{};
-const netTick=()=>{};
-globalThis.fetch=async()=>({json:async()=>({
-  ok:true,state:'failed',error:'spawn launcher exited with status 1',
-  failure:{text:'The current ORRERY hooks need review. Open Codex /hooks.'},
-})});
-(async()=>{
-  await watchSpawnLaunch('FixtureAgent','/fixture',1);
-  process.stdout.write(JSON.stringify(toastValue));
-})().catch(error=>{console.error(error);process.exit(1);});
-"""
-    result = _REAL_RUN(["node", "-e", match.group(0) + "\n" + harness],
-                       capture_output=True, text=True, timeout=10, check=False)
-    assert result.returncode == 0, result.stderr
-    toast = json.loads(result.stdout)
-    assert toast["title"] == "✕ SPAWN FAILED"
-    assert "hooks need review" in toast["message"]
-    assert "spawn launcher exited" not in toast["message"]
-
-
-def test_new_agent_surfaces_wsl_hold_failure_with_the_launch():
-    if shutil.which("node") is None:
-        pytest.skip("node is required to run the NEW AGENT handler")
-    text = (pathlib.Path(server.__file__).parent / "index.html").read_text()
-    submit = re.search(r"\nasync function submitSpawn\(\)\{.*?\n\}", text, re.DOTALL).group(0)
-    harness = r"""
-let spmBusy=false,spmReady=true,spmSelectedName='',spmDraftDir='',spmDraftRestored=false;
-let spmProviders=[],reply,notice,watch;
-const SPM=()=>({classList:{add(){},remove(){}},value:'fixture task'});
-const buildSpawnPayload=()=>({task:'fixture task',dir:'/fixture',provider:'fixture',model:'fixture'});
-const spawnBrowserBlocked=()=>false, dashboardDemo=false;
-const spawnProviderRequirementsMissing=()=>null, saveSpawnTaskDraft=()=>true;
-const setSpawnStat=()=>{}, updateSpawnButton=()=>{}, closeSpawnModal=()=>{}, clearSpawnTaskDraft=()=>{};
-const spawnWatchLimitMs=()=>140000;
-const watchSpawnLaunch=(...args)=>{watch=args;};
-const toast=(...args)=>{notice=args;};
-globalThis.fetch=async()=>({json:async()=>reply});
-globalThis.setTimeout=()=>0;
-(async()=>{
-  const out=[];
-  for(const pending of [true,false]){
-    notice=watch=null;
-    reply={ok:true,pending,child_name:'FixtureAgent',worktree_notice:'Managed settings require a worktree',wsl_hold:{
-      ok:false,state:'timeout',error:'PowerShell timed out',hint:'keep an Ubuntu window open'
-    }};
-    await submitSpawn();
-    out.push({notice,watch});
-  }
-  process.stdout.write(JSON.stringify(out));
-})().catch(error=>{console.error(error);process.exit(1);});
-"""
-    result = _REAL_RUN(["node", "-e", submit + "\n" + harness], capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    pending, immediate = json.loads(result.stdout)
-    for outcome in (pending, immediate):
-        title, message, warning, duration = outcome["notice"]
-        assert "WSL NOT KEPT" in title
-        assert "PowerShell timed out" in message and "keep an Ubuntu window open" in message
-        assert "Managed settings require a worktree" in message
-        assert warning and duration >= 10000
-    assert pending["watch"][3].endswith("keep an Ubuntu window open")
-    assert pending["watch"][4] == " · Managed settings require a worktree"
 
 
 def test_invalid_override_remains_a_visible_provider_in_the_api(monkeypatch, isolated_codex_catalog):

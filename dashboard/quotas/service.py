@@ -120,7 +120,10 @@ class QuotaService:
                     name,
                     type(exc).__name__,
                 )
-                snapshot = self._failure_snapshot(provider, now)
+                if isinstance(exc, getattr(provider, "retained_failures", ())):
+                    snapshot = self._stale_or_unavailable(provider, now, "provider_unreachable")
+                else:
+                    snapshot = self._failure_snapshot(provider, now)
             else:
                 if snapshot.status in {"ok", "degraded"} and (snapshot.buckets or snapshot.balance is not None):
                     self._last_success[name] = snapshot

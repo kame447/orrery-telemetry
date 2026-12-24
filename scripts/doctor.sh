@@ -962,8 +962,8 @@ PYPLUGIN
       echo "note: Codex history binding plugin installed but disabled ($plugin_id); Codex children can start, but their Reader history stays hidden. Enable it in Codex, approve its hooks in /hooks, then start a new Codex process. Claude-only use is unaffected."
       ;;
     absent)
-      echo "warn: Codex apply_patch reservation guard is not installed; edits may be unguarded. Install the optional plugin and review /hooks."
-      echo "note: Codex history binding plugin is not installed in $codex_home; without it, Reader does not show that child's history. Re-run the core installer interactively or use --codex-history-plugin, then review /hooks and start a new child. Claude-only use is unaffected."
+      echo "warn: Codex apply_patch reservation guard is not installed; edits may be unguarded. Re-run the ORRERY installer to install the core plugin, then review /hooks."
+      echo "note: Codex history binding plugin is not installed in $codex_home; Codex children can start, but their Reader history stays hidden. Re-run the ORRERY installer, approve the hooks in /hooks, then start a new Codex process. Claude-only use is unaffected."
       ;;
     *)
       echo "warn: Codex apply_patch reservation guard status is unknown; inspect the plugin and /hooks before relying on guarded edits."

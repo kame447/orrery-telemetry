@@ -59,9 +59,8 @@ ownership によって決まります。
 core の実装は、live の data/archive/tool-body の境界をそのまま renamed
 package へ copy し、fail-closed な FastMCP subclass を通して contract が
 名指す versioned tool だけを厳密に publish します。MCP resource と
-compatibility 対象外の upstream tool は publish されません。それらの本体は、
-differential な作業で pruning してもマクロや storage の依存を壊さないと
-証明できるまで、internal only のままです。
+compatibility 対象外の upstream tool は publish されません。それらの本体は
+source からも削除済みです。
 
 roster resource を publish していないため、tool の description は caller に、
 ORRERY Telemetry runtime が割り当てた identity か `register_agent`/
@@ -139,6 +138,12 @@ loopback の直接接続（Claude の top-level 直接接続など）は、互�
 | `summarize_thread` | `summarize_thread` | 親なし 28 のみ | 自動承認外 | `project_key` |
 | `unretire_agent` | `unretire_agent` | 親なし 28 のみ | 自動承認外 | `project_key`, `agent_name`, `registration_token`（自分のみ） |
 
+### 宛先の重複
+
+`send_message` と `reply_message` で同じ宛先を `to`・`cc`・`bcc` の複数に入れると、`to`、`cc`、`bcc` の順で先にあるものだけを残し、1 通だけ配送します。大文字と小文字の違いは同じ宛先とみなし、`名前` と `名前@ラベル` は別の宛先として扱います。別のコンピューターの宛先は `bcc` だけに指定できず、`INVALID_ARGUMENT` を返します。
+
+DB の制約違反は `DATABASE_INTEGRITY_ERROR`（`recoverable: false`）で返します。同じ引数で再試行しても直りません。
+
 ### Mail のスコープ（instance scope と旧 project scope）
 
 ORRERY Mail は **instance scope**（新しい方式）を本線とします。新規 install では、installer が空の Mail DB を初期化する時点で単一の canonical project と `namespace_metadata.scope_mode=instance` を書き込み、最初から **instance scope** で始まります（切り替え作業は不要です）。
@@ -204,6 +209,8 @@ command の異なる live な PID、owned PID file のない健全な endpoint�
   ACK していないものだけを返します。ACK を求めていないものは `unread_only` で探します。
 - 各 message の `read_ts` と `ack_ts` は、自分の分の時刻です（未設定は `null`）。取得しても
   既読や ACK は付きません。
+- `fetch_inbox` は、返した message の通知だけを消します。`agentstack-await-reply` で
+  待っている間の確認では、どの通知も消しません。
 - 既定では message を DB から消しません。Mail の process に
   `AGENTSTACK_MAIL_RETENTION_READ_DAYS`（日数）を渡すと、それより古く、全員が既読にし、
   要る確認応答（ack）もそろった message を 1 時間ごとに少しずつ消します。`messages` に
@@ -348,7 +355,7 @@ launchd も systemd も使えない場合、installer は黙って skip する�
 なく明示的にそう伝えます。autostart の欠落は、machine が実際に reboot
 するまで見えないからです。これは仮定の話ではありません。2026-08-16、
 maintainer の Mac で reboot した後、dashboard は動いているのに mail
-server はなく、古い legacy service が port 8765 を握ったままでした——
+server はなく、古い legacy service が port 8765 を握ったままでした（新規インストールでは既定ポートは `18765` で、旧来の環境では明示指定の `8765` が残る場合があります）——
 その後に登録されたすべての agent は間違った database に書き込み、何も
 error を報告しませんでした。
 
@@ -459,11 +466,12 @@ queue が上限の100件に達すると、超過分をメモリに保持し、�
 挙動に戻せます。この kill switch は、deployment で queue や commit の
 失敗が観測された場合に備えて残してあります。
 
-macOS では archive の stage と commit に native Git を使い、大きな index を
+macOS と Git 2.30 以降の Linux（WSL を含む）では archive の stage と commit に native Git を使い、大きな index を
 Python で読み書きする CPU 負荷を減らします。author・committer・message・
 Agent trailer と commit の順序、既存の commit hook の呼び出しと失敗の扱いは
-維持します。非同期 queue・batch のまとめ方・lock・retry と、macOS 以外の
-分岐は変更しません。index の形式や利用者の global Git 設定は変更しません。
+維持します。古い Git の Linux では従来の GitPython 経路を使います。
+非同期 queue・batch のまとめ方・lock・retry と Windows の処理は変わりません。
+index の形式や利用者の global Git 設定は変更しません。
 監査fileはignoreやtext/clean filterを通さず、生bytesとfile modeをindexへ登録します。
 
 trade-off は Git の projection に限られます。process や machine の

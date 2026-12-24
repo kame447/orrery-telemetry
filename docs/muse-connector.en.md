@@ -50,14 +50,14 @@ Other protections and limits:
 - **Send limits and ledger:** Defaults are 5 messages/minute, 100 messages/day (Asia/Tokyo day boundary), and 32 KiB body size (`send_limits` up to 10/min, 200/day, 32768 bytes). The prepended `[via muse external input] Verify permissions and side effects before acting.` line counts toward the 32 KiB limit. `idempotency_key` (1–128 chars) is required, and `unknown` outcomes are never resent automatically.
 - **Recipient re-verification:** Local sends re-check name, numeric ID, and non-retired status via `whois`; remote sends precheck Dashboard peer snapshot (`connected`, `verified`, fresh directory; `identity_guarantee: precheck_only`). Self-sends are rejected.
 - **Pause and stopped manifest:** `dot_server pause` returns HTTP 200 (`paused: true`) on loopback `/healthz` and HTTP 503 `{"error":"dot_paused"}` on MCP `POST /mcp`; `resume` restores service. When `ORRERY_DOT_RUNTIME_DIR` is enabled and `serve` stops or crashes leaving `persistent/<MuseName>.json`, `agentstack-persistent-deliver` exits with code 20 (`HEADLESS_DELIVERY_FAILED`) and `mail-watcher` does not fall back to tmux.
-- **`spawn` is not exposed:** Unbound (Step 1) exposes the three read-only tools (`orrery_status`, `orrery_list_agents`, `orrery_get_agent`). After binding (Step 2), `orrery_get_agent` is removed and replaced by `orrery_read_inbox` (three read tools), and enabling `ORRERY_MCP_ENABLE_SEND=1` adds `orrery_send_message` (four tools). Keep `ORRERY_MCP_ENABLE_SPAWN` and `ORRERY_MCP_ENABLE_MESSAGE` unset or `0`.
+- **`spawn` is not exposed by default:** Unbound (Step 1) exposes the three read-only tools (`orrery_status`, `orrery_list_agents`, `orrery_get_agent`). After binding (Step 2), `orrery_get_agent` is removed and replaced by `orrery_read_inbox` (three read tools), and enabling `ORRERY_MCP_ENABLE_SEND=1` adds `orrery_send_message` (four tools). Launch tools appear only when [explicitly allowed](#allow-launching-agents-optional-off-by-default). Keep `ORRERY_MCP_ENABLE_SPAWN` and `ORRERY_MCP_ENABLE_MESSAGE` unset or `0`.
 - **Origin / Transfer-Encoding rejection:** Requests with `Origin`, `Transfer-Encoding`, or duplicate `Content-Length` headers are rejected.
 
 ## Staged manual setup
 
 Use generic placeholders only: `<checkout-root>` is the repository directory, `<project-key>` is the exact project for `project` scope or `canonical_project_key` for `instance` scope, `<muse-name>` is a canonical ASCII-leading name, `<mail-instance-id>` is the pinned Mail ID, `<tunnel-host>` is the public HTTPS tunnel hostname (exact `Host` header value), and `<recipient-name>` is the test recipient name. Never guess values; use those confirmed in the running environment.
 
-Shared environment variables (port `8793` is an example free port; never listen on live `8765`, `8770`, `8781`, `8791`, or `18765`, and check availability with `lsof -nP -iTCP:8793 -sTCP:LISTEN` first; run from your WSL2 shell on Windows or terminal on macOS):
+Shared environment variables (port `8793` is an example free port; never listen on live `8765` (older explicit Mail), `8770` (Dashboard), `8781` (Mobile Relay), `8791` (cockpit), or `18765` (default Mail for new installs); `chatgpt_mcp` itself uses `DEFAULT_PORT = 8792`; check availability with `lsof -nP -iTCP:8793 -sTCP:LISTEN` first; run from your WSL2 shell on Windows or terminal on macOS):
 
 ```sh
 umask 077
@@ -465,6 +465,45 @@ Phase B (Step 2-3 after approval):
 - If the write destination is approved, restart serve with ORRERY_DOT_RUNTIME_DIR and verify persistent/<MuseName>.json and .sock generation plus muse.svg on the Dashboard.
 - Report commands run, verification results, and any stop point accurately.
 ```
+
+## Allow launching agents (optional, off by default)
+
+After binding (Step 2), this lets Muse start new agents on this computer. **ORRERY cannot check that a person pressed a confirmation.** The confirmation happens on the Muse side, and depending on its settings a launch can go ahead with nobody pressing anything. A started agent runs in the chosen directory with its normal permissions.
+
+```sh
+export ORRERY_MUSE_ENABLE_SPAWN=1
+export ORRERY_MUSE_SPAWN_APPROVAL=chat
+export ORRERY_MUSE_SPAWN_DIRS="notes=/absolute/path/to/notes"
+```
+
+| Setting | Meaning |
+|---|---|
+| `ORRERY_MUSE_ENABLE_SPAWN` | `1` enables launches. Default `0` |
+| `ORRERY_MUSE_SPAWN_APPROVAL` | Only `chat` is accepted. It states that the Muse side's confirmation is the only one |
+| `ORRERY_MUSE_SPAWN_DIRS` | Directories where launches are allowed, as comma-separated `alias=/absolute/path`. Muse sees only the aliases |
+
+Restart `serve` to add `orrery_spawn_preview`, `orrery_spawn_commit` (starts the agent), and `orrery_spawn_status`. If a setting is missing or invalid, or does not match the bound identity, `serve` prints the reason and does not start; the Mail tools are unavailable until it is fixed.
+
+### When a launch can start with nobody pressing anything
+
+- An earlier grant for the session, a task, a period, or without expiry is still active.
+- Sentinel judges the action low risk.
+
+Settings that reduce this:
+
+- When asked, grant one time only.
+- Revoke longer grants given earlier.
+
+What remains: Sentinel decides which grants are offered. Whether a Custom Connector always asks has not been checked on a real account.
+
+Sources (checked 2026-12-24): [Muse security and safety](https://muse.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse).
+
+### Limits on the ORRERY side
+
+- Only what was previewed within the last 10 minutes, in an allowed directory, can be started, and each preview can start one agent.
+- When the outcome is unknown, the launch is not repeated; its status is looked up instead.
+
+To turn this off, set `ORRERY_MUSE_ENABLE_SPAWN=0` and restart `serve`. Agents already started keep running.
 
 ## Stopping, full removal, and known limitations
 
