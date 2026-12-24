@@ -18,6 +18,18 @@ from typing import Any
 from .base import QuotaBucket, QuotaSnapshot
 
 
+# How the CLI words a usage request that got no answer (or a server error).
+# Anything else, including 401 and 403, may be a sign-in problem.
+_UNREACHABLE_ERROR = re.compile(
+    r"failed to fetch codex rate limits: (?:error sending request\b|\S+ \S+ failed: (?:429|5\d\d)\b)")
+# account/read words a lost connection, a server error and a 403 all this way.
+_ACCOUNT_CHECK_FAILED = "workspace routing discovery failed"
+
+
+class _AccountCheckFailed(RuntimeError):
+    pass
+
+
 class CodexQuotaProvider:
     provider_name = "codex"
     source_name = "codex-app-server"
@@ -45,6 +57,9 @@ class CodexQuotaProvider:
             self.provider_name = f"codex:{account_id}"
             # Never retain a previous named-account snapshot after an auth error.
             self.manages_fallback = True
+            # A timeout or a lost connection says nothing about the sign-in,
+            # so the previous value stays, marked stale.
+            self.retained_failures = (TimeoutError, ConnectionError)
         self.expected_email = expected_email
         self.codex_home = Path(codex_home).resolve(strict=True) if codex_home is not None else None
         if self.codex_home is not None and not self.codex_home.is_dir():
@@ -209,7 +224,16 @@ def _read_app_server_rate_limits(command: str, *, timeout: float,
         if expected_email is not None or identity_only:
             _write_message(process, {"id": 3, "method": "account/read",
                                      "params": {"refreshToken": False}})
-            identity = _read_response(responses, 3, deadline)
+            try:
+                identity = _read_response(responses, 3, deadline)
+            except _AccountCheckFailed:
+                if identity_only:
+                    raise
+                # The usage request's own error tells a lost connection from a
+                # refusal. Its values are not used: the account is unchecked.
+                _write_message(process, {"id": 2, "method": "account/rateLimits/read"})
+                _read_response(responses, 2, deadline)
+                raise
             account = identity.get("account") if isinstance(identity, dict) else None
             if (not isinstance(account, dict) or account.get("type") != "chatgpt"
                     or (expected_email is not None and account.get("email") != expected_email)):
@@ -271,7 +295,7 @@ def _read_response(
                 f"codex app-server timed out waiting for request {request_id}"
             ) from exc
         if line is None:
-            raise RuntimeError("codex app-server closed stdout")
+            raise ConnectionError("codex app-server closed stdout")
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
@@ -279,6 +303,12 @@ def _read_response(
         if not isinstance(message, dict) or message.get("id") != request_id:
             continue
         if "error" in message:
+            error = message["error"]
+            text = error.get("message") if isinstance(error, dict) else None
+            if isinstance(text, str) and _UNREACHABLE_ERROR.match(text):
+                raise ConnectionError("codex app-server could not reach the usage service")
+            if text == _ACCOUNT_CHECK_FAILED:
+                raise _AccountCheckFailed("codex app-server could not check the account")
             raise RuntimeError("codex app-server request failed")
         result = message.get("result", {})
         return result if isinstance(result, dict) else {}
