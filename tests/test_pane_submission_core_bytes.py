@@ -1,4 +1,4 @@
-"""The Cockpit vendors this file byte for byte; nothing in Telemetry imports it yet."""
+"""The Cockpit vendors this file byte for byte."""
 import hashlib
 from pathlib import Path
 import runpy
