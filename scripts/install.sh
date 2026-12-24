@@ -66,7 +66,6 @@ INSTALL_DIR="${AGENTSTACK_HOME:-$HOME/.agentstack}"
 MAIL_DB_EXPLICIT="${AGENTSTACK_MAIL_DB+x}"
 MAIL_ENV_EXPLICIT="${AGENTSTACK_MAIL_ENV+x}"
 MAIL_HTTP_BEARER_MODE="disabled"
-MAIL_TOOLS_LOG_ENABLED_SETTING="${AGENTSTACK_MAIL_TOOLS_LOG_ENABLED:-}"
 # Explicit values only; the rest come from the previous env.sh or the defaults
 # once the options are parsed (see "setting resolution" below). Options record
 # the env.sh name they set in OPTION_GIVEN, so an empty option value counts too.
@@ -824,14 +823,6 @@ resolve_setting LABEL_PREFIX AGENTSTACK_LABEL_PREFIX org.agentstack kept
 LABEL_PREFIX_SOURCE="$SETTING_SOURCE"
 resolve_setting TERMINAL AGENTSTACK_TERMINAL auto
 resolve_setting MCP_URL AGENTSTACK_MCP_URL http://127.0.0.1:18765/mcp kept
-resolve_setting MAIL_TOOLS_LOG_ENABLED_SETTING AGENTSTACK_MAIL_TOOLS_LOG_ENABLED true
-case "$MAIL_TOOLS_LOG_ENABLED_SETTING" in
-  true|false) ;;
-  *) echo "error: AGENTSTACK_MAIL_TOOLS_LOG_ENABLED must be true or false" >&2; exit 2 ;;
-esac
-# The canonical Mail controller reads env.sh before starting its runner.
-# Keep this setting outside the immutable per-build service render.
-export AGENTSTACK_MAIL_TOOLS_LOG_ENABLED="$MAIL_TOOLS_LOG_ENABLED_SETTING"
 resolve_setting PATH_VALUE AGENTSTACK_PATH /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 # An explicit AGENTSTACK_PYTHON must work or the install stops; one recorded
 # before is only tried first, and select_python searches again without it.
@@ -1027,7 +1018,7 @@ DASHBOARD_RESTART_DELAY="${AGENTSTACK_DASHBOARD_RESTART_DELAY:-}"
 resolve_setting DASHBOARD_RESTART_DELAY AGENTSTACK_DASHBOARD_RESTART_DELAY 5
 # Keep only explicit Mail overrides in env.sh. The immutable Mail service
 # env supplies its own defaults, including for the offline candidate check.
-MAIL_ENV_OVERRIDE_KEYS="AGENTSTACK_MAIL_LOG_RICH_ENABLED AGENTSTACK_MAIL_LOG_MAX_BYTES AGENTSTACK_MAIL_LOG_BACKUPS
+MAIL_ENV_OVERRIDE_KEYS="AGENTSTACK_MAIL_LOG_RICH_ENABLED AGENTSTACK_MAIL_TOOLS_LOG_ENABLED AGENTSTACK_MAIL_LOG_MAX_BYTES AGENTSTACK_MAIL_LOG_BACKUPS
 AGENTSTACK_MAIL_HEALTH_WATCHDOG AGENTSTACK_MAIL_HEALTH_WATCHDOG_START_GRACE AGENTSTACK_MAIL_HEALTH_WATCHDOG_INTERVAL
 AGENTSTACK_MAIL_HEALTH_WATCHDOG_TIMEOUT AGENTSTACK_MAIL_HEALTH_WATCHDOG_FAILURES AGENTSTACK_MAIL_HEALTH_WATCHDOG_COOLDOWN
 AGENTSTACK_MAIL_HEALTH_WATCHDOG_MAX_RESTARTS"
@@ -1039,6 +1030,11 @@ for mail_setting in $MAIL_ENV_OVERRIDE_KEYS; do
     unset "$mail_setting"
   fi
 done
+# Mail reads an unknown value as true and would log message bodies.
+case "${AGENTSTACK_MAIL_TOOLS_LOG_ENABLED:-false}" in
+  true|false) ;;
+  *) echo "error: AGENTSTACK_MAIL_TOOLS_LOG_ENABLED must be true or false" >&2; exit 2 ;;
+esac
 LABEL="$LABEL_PREFIX.agentdashboard"
 URL="http://127.0.0.1:$PORT/"
 ACTIVE_SERVICE_KIND=""
@@ -3726,7 +3722,6 @@ values = {
     "AGENTSTACK_DASHBOARD_RESTART_DELAY": "$DASHBOARD_RESTART_DELAY",
     "AGENTSTACK_VAULT": "$VAULT_SETTING",
     "AGENTSTACK_PYTHON": sys.argv[2],
-    "AGENTSTACK_MAIL_TOOLS_LOG_ENABLED": "$MAIL_TOOLS_LOG_ENABLED_SETTING",
     "AGENTSTACK_PATH": "$PATH_VALUE",
     # Record chosen values; the next install also preserves saved nondefaults
     # even when their names are absent from this list.
@@ -4576,7 +4571,6 @@ verify_native_mail_candidate_offline() {
   else
     say "verifying candidate $NATIVE_MAIL_VENV on scratch port $port in $scratch (waits up to ${timeout}s)"
     env -i HOME="$scratch/home" PATH=/usr/bin:/bin AGENTSTACK_MAIL_ENV_FILE="$scratch/service.env" \
-      AGENTSTACK_MAIL_TOOLS_LOG_ENABLED="$MAIL_TOOLS_LOG_ENABLED_SETTING" \
       "$NATIVE_MAIL_VENV/bin/agentstack-mail" > "$scratch/server.log" 2>&1 &
     MAIL_VERIFY_SERVER_PID=$!
     # In the background and collected with `wait`: bash runs a trap only after
@@ -6741,7 +6735,6 @@ main() {
   say "label prefix: $LABEL_PREFIX"
   say "terminal: $TERMINAL"
   say "ORRERY Mail MCP URL: $MCP_URL"
-  say "legacy Mail tool logging setting: $MAIL_TOOLS_LOG_ENABLED_SETTING (applies when Mail starts; --keep-mail does not restart it)"
   say "spawn dirs: ${SPAWN_DIRS_SETTING:-(default: the project key, then ~)}"
   say "spawn roots: ${SPAWN_ROOTS_SETTING:-(default: \$HOME)}"
   say "worktree root: $WORKTREE_ROOT_SETTING"
