@@ -14,7 +14,7 @@ SCENE = """(()=>{
   for(const [name,...at] of [['Alpha',300,300,'work'],['Beta',420,300,'work'],['Gamma',300,400,'ask'],
     ['Delta',420,400,'question'],['Epsilon',540,300,'wait']])gmap.set(name,agent(...at));
   const still=document.createElement('style');
-  still.textContent='*,*::before,*::after{animation:none!important;transition:none!important}'+
+  still.textContent='*,*::before,*::after{animation:none!important}'+
     'body>:not(#net):not(:has(#net)){display:none!important}';
   document.head.append(still);
   buildEls();Object.assign(gView,{vx:100,vy:150,k:1});viewUserAdjusted=true;fitPending=false;applyView();
@@ -118,6 +118,25 @@ def test_a_copy_leaves_when_the_work_ends_or_the_agent_goes(network):
     together(js)
     js("gmap.set('Alpha',agentAt(300,300,'work'));buildEls()")
     together(js, "Alpha")
+
+
+def test_a_ring_fades_in_and_out_with_the_work_as_before(network):
+    """Work that begins or ends on an agent already drawn, with the page's own fade of 0.15 s."""
+    _, js = network
+    js("gmap.delete('Alpha');gmap.delete('Beta');buildEls()")
+    for state, copies, end in (("work", [0], 0.9), ("wait", [], 0), ("work", [0], 0.9), ("ask", [], 0)):
+        seen = js("""new Promise(done=>{
+          const all=css=>[...document.querySelectorAll(css)],strength=el=>+getComputedStyle(el).opacity;
+          const own=gEls.node.get('Epsilon').grp.querySelector('.motion-ring');
+          const look=()=>[getComputedStyle(own).visibility,strength(own),all('.ring-layer circle').map(strength)];
+          gmap.get('Epsilon').actState='STATE';netPatchNode('Epsilon');
+          queueMicrotask(async()=>{
+            const start=look(),fades=all('.motion-ring,.ring-layer circle').flatMap(el=>el.getAnimations());
+            await Promise.all([new Promise(later=>setTimeout(later,200)),...fades.map(fade=>fade.finished)]);
+            done([start,look()]);
+          })})""".replace("STATE", state))
+        shown = "hidden" if copies else "visible"
+        assert seen == [[shown, 0.9, copies], [shown, end, [end] * len(copies)]], state
 
 
 @pytest.mark.parametrize("time_travel", [False, True])

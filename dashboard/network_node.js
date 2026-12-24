@@ -287,6 +287,13 @@ function mountWorkRings(ring){
       item.anchor.remove();
       items.delete(source);
     }
+    // A ring fades in when its agent starts to work. Hidden, it is at the end of that fade at once: the
+    // paint read below is the one that stays, and the copy fades in from where the ring was.
+    const starts=new Map();
+    for(const source of live){
+      if(!items.has(source)&&source.parentNode.getCTM()?.a)starts.set(source,view.getComputedStyle(source).opacity);
+    }
+    for(const source of starts.keys())source.classList.add('state-source');
     const placed=[];
     for(const source of live){
       const group=source.parentNode,m=group.getCTM();
@@ -308,7 +315,6 @@ function mountWorkRings(ring){
         motion.className='work-ring';
         svg.appendChild(copy);motion.appendChild(svg);anchor.appendChild(motion);layer.appendChild(anchor);
         items.set(source,item={anchor,svg,copy});
-        source.classList.add('state-source');
       }
       if(item.scale!==scale){
         // Drawn at its size on screen: a ring enlarged as a layer has soft edges.
@@ -318,6 +324,8 @@ function mountWorkRings(ring){
         item.anchor.style.setProperty('--ring',2*half+'px');
       }
       if(paint){item.key=key;for(const [name,value] of paint)item.copy.style.setProperty(name,value);}
+      const start=starts.get(source),end=item.copy.style.opacity;
+      if(start&&start!==end)item.copy.animate({opacity:[start,end]},{duration:150,easing:'ease'});
       if(item.opacity!==opacity)item.anchor.style.opacity=item.opacity=opacity;
       if(item.transform!==transform)item.anchor.style.transform=item.transform=transform;
     }

@@ -527,6 +527,7 @@
 body.replay-on :is(#net, .miniorrery.telemetry-physics).state-layer { display:none; }
 :is(#net, .miniorrery.telemetry-physics).state-layer .work-ring { width:var(--ring); height:var(--ring); margin:calc(var(--ring) / -2); animation:motion-spin 1.5s linear infinite; }
 :is(#net, .miniorrery.telemetry-physics).state-layer .work-ring > svg { width:100%; height:100%; }
+:is(#net, .miniorrery.telemetry-physics) .motion-ring.state-source { transition:none; }
 @media (prefers-reduced-motion: reduce) {
   :is(#net, .miniorrery.telemetry-physics).state-layer > div > div { animation:none !important; }
 }
