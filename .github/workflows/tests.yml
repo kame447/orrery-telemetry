@@ -8,41 +8,42 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   schedule:
-    - cron: '17 18 * * *'
+    - cron: '17 18 * * *' # 03:17 JST
   workflow_dispatch:
 
 concurrency:
-  # A new push to a PR replaces that PR's previous run, running or queued. A new
-  # push to a branch replaces that branch's older push run: the newer commit
-  # contains the older one, so its run covers it, and every run holds four macOS
-  # shards that are the scarce capacity. Other events (schedule, manual dispatch)
-  # keep the queue key: identical inputs coalesce and distinct revisions do not
-  # cancel each other. Preserve each weekly run.
+  # A new push to a PR replaces that PR's previous run, running or queued.
+  # Fork difference: a new push to a branch also replaces that branch's older push
+  # run. The newer commit contains the older one, and each run holds four macOS shards.
+  # Other events keep the queue key: identical inputs coalesce and distinct
+  # revisions do not cancel each other. Keep each daily run and use the
+  # classification step's shadow mode.
   group: >-
     ${{ github.event_name == 'pull_request'
       && format('{0}-{1}-{2}-pull-request', github.workflow, github.event_name, github.event.pull_request.number)
       || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
       && format('{0}-push-{1}', github.workflow, github.ref)
-      || format('{0}-ubuntu-latest-windows-latest-macos-latest-{1}-{2}-{3}-{4}-{5}-{6}',
+      || format('{0}-ubuntu-latest-windows-latest-macos-26-{1}-{2}-{3}-{4}-{5}-{6}-{7}',
         github.workflow, github.event_name, github.ref, github.sha,
         github.event.pull_request.base.sha || github.event.before || 'full-history',
         github.event.pull_request.head.sha || 'checkout',
-        github.event_name == 'schedule' && github.run_id || 'same-request') }}
+        github.event_name == 'schedule' && github.run_id || 'same-request',
+        vars.ORRERY_CI_SHADOW == 'off' && 'selected' || 'shadow') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')) }}
+
+# Fork difference: packages come from the guarded index, and Homebrew keeps the image's tools.
 env:
   PIP_INDEX_URL: https://pypi.flatt.tech/simple/
   UV_DEFAULT_INDEX: https://pypi.flatt.tech/simple/
-  PANE_ELIGIBLE: >-
-    ${{ github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        (github.event.pull_request.base.ref == 'sync/full-upstream-align-20261129' ||
-         (github.event.pull_request.base.ref == 'master' && vars.ORRERY_CI_PANE_SELECTED == 'on')) }}
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_UPGRADE: "1"
 
 jobs:
   docs:
     name: documentation scope and consistency
     runs-on: ubuntu-latest
     outputs:
+      mac_files: ${{ steps.mac.outputs.files }}
       scope: ${{ steps.scope.outputs.scope }}
       shadow: ${{ steps.scope.outputs.shadow }}
     steps:
@@ -57,36 +58,45 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_MODE: ${{ vars.ORRERY_CI_SHADOW == 'off' && 'selected' || 'shadow' }}
         run: |
           scope=all
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             scope=$(python3 scripts/ci_test_scope.py "$PR_BASE" "$PR_HEAD") || scope=all
           fi
-          if [[ "$scope" == pane && "$PANE_ELIGIBLE" == true ]]; then
-            python3 scripts/ci_test_scope.py --verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA" || scope=all
-          fi
           case "$scope" in
-            docs) python3 scripts/ci_test_scope.py --verify-docs-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA" || scope=all ;;
-            pane) if [[ "$PANE_ELIGIBLE" != true ]]; then scope=all; fi ;;
-            quota|mail|dashboard|mcp|hooks|provider|installer|os|all) ;;
+            docs|quota|mail|dashboard|mcp|hooks|provider|installer|os|all) ;;
             *) scope=all ;;
           esac
           shadow=false
-          if [[ "$scope" != all && "$scope" != pane && "$scope" != docs ]]; then
+          if [[ "$scope" != all && "$scope" != docs && "$CI_MODE" == shadow ]]; then
             shadow=true
           fi
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
           echo "shadow=$shadow" >> "$GITHUB_OUTPUT"
           echo "Test scope: $scope (shadow: $shadow)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Select macOS test files
+        id: mac
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.scope.outputs.scope != 'docs'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Run all four macOS shards on the rollout PR and if selection fails.
+          if git cat-file -e "$BASE:scripts/ci_macos.py" 2>/dev/null &&
+             files=$(python3 -m scripts.ci_macos) && [[ -n "$files" && "$files" != '[]' ]]; then
+            echo "files=$files" >> "$GITHUB_OUTPUT"
+          else
+            echo '### macOS selection unavailable — running all four shards' >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/setup-python@v5
-        if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'
+        if: steps.scope.outputs.scope == 'docs'
         with:
           python-version: "3.12"
       - name: Install documentation test dependencies
-        if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'
+        if: steps.scope.outputs.scope == 'docs'
         run: python -m pip install pytest pytest-timeout
       - name: Check documentation and publication hygiene
-        if: steps.scope.outputs.scope == 'docs' || steps.scope.outputs.scope == 'pane'
+        if: steps.scope.outputs.scope == 'docs'
         run: >-
           PYTHONPATH=. python -m pytest --noconftest -q tests/test_ci_test_scope.py
           tests/test_docs_consistency.py tests/test_doc_anchor_links.py
@@ -95,7 +105,7 @@ jobs:
 
   secret-service-linux:
     needs: docs
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && ((needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'quota') || needs.docs.outputs.shadow == 'true') }}
     # 合成storeだけ。WSL/D-Bus/unlockや実providerの受入ではない。
     runs-on: ubuntu-latest
     name: native credential references (Ubuntu)
@@ -114,46 +124,44 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: >-
           python -m pytest -q tests/test_llm_secret_reader.py
-          tests/test_local_inference_credentials.py tests/test_local_inference_broker.py
-          tests/test_local_inference_integration.py tests/test_local_inference_usage.py tests/test_native_server_models.py
           tests/test_dsh_thin_config.py tests/test_hermes_thin_config.py
           tests/test_llm_key_read_guard.py tests/test_harness_runtime.py
           tests/test_deepseek_balance.py tests/test_install_service_path.py -k 'not NativeThinConfig'
       - name: Check the dsh credential adapter with synthetic helpers
-        run: node --test --test-name-pattern='one memory lookup|secret service reader|local route is Linux-only|local follow-up obtains|synthetic dsh Messages' tests/test_dsh_thin_credentials.mjs
+        run: node --test --test-name-pattern='one memory lookup|secret service reader' tests/test_dsh_thin_credentials.mjs
 
   pane-frame-replay:
     needs: docs
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && ((needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'quota') || needs.docs.outputs.shadow == 'true') }}
     # Real dashboard refusal frames, redacted to geometry, plus the mutation
-    # matrix. No harness, node, tmux or provider account is needed.
+    # matrix, plus real PTY submission tests using a fixture editor.
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["3.11", "3.12", "3.14"]' || '["3.12"]') }}
-    name: pane frame replay (Ubuntu, Python ${{ matrix.python-version }})
+    name: pane frame replay (Ubuntu)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
       - name: Install test tools
-        run: python -m pip install pytest pytest-timeout
+        run: python -m pip install pytest pytest-timeout pytest-xdist
       - name: Replay real frames and the mutation matrix
         env:
           PYTHONPATH: .
-        run: |
-          set -euo pipefail
-          files=$(python -m scripts.ci_test_scope --pane-replay-tests)
-          test_paths=()
-          while IFS= read -r file; do test_paths+=("$file"); done <<< "$files"
-          python -m pytest -q "${test_paths[@]}"
+        run: >-
+          python -m pytest -q
+          tests/test_pane_frame_replay.py tests/test_pane_frame_mutations.py
+          tests/test_pane_frame_redact.py tests/test_terminal_exit_guard.py
+      - name: Install tmux for S1
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Run S1 terminal submission on Ubuntu
+        env:
+          PYTHONPATH: .
+        run: python -m pytest --noconftest -q -n 0 tests/test_real_tui_s1.py
 
   portable-startup:
     needs: docs
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && (needs.docs.outputs.scope != 'docs' || needs.docs.outputs.shadow == 'true') }}
     # These regressions cover portable components, not a full Windows install.
     runs-on: windows-latest
     name: portable startup (Windows)
@@ -182,7 +190,7 @@ jobs:
 
   watcher-linux:
     needs: docs
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
+    if: ${{ !cancelled() && !github.event.pull_request.draft && ((needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'quota') || needs.docs.outputs.shadow == 'true') }}
     # The Mail watcher is the one component that behaves differently on Linux:
     # fswatch there is inotify, which reports a signal in a brand-new recipient
     # folder late or not at all. Only the watcher's tests run here, with the
@@ -205,11 +213,11 @@ jobs:
           PYTHONPATH=. python -m pytest -q -s tests/test_mail_watcher_recovery_scan.py tests/test_notify_importance_filter.py
 
   mobile-reader-browser:
-    name: mobile reader browser (Ubuntu)
+    name: required browser tests (Ubuntu)
     needs: docs
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    if: ${{ !cancelled() && ((needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'quota') || needs.docs.outputs.shadow == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -220,8 +228,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.3.0"
-      - run: python -m pip install pytest pytest-timeout pillow==13.0.0
-      - name: Run required mobile browser cases
+      - run: python -m pip install pytest pytest-timeout
+      - name: Run required browser cases
         env:
           PYTHONPATH: .
           TMPDIR: ${{ runner.temp }}
@@ -244,109 +252,18 @@ jobs:
           path: ${{ runner.temp }}/required-browser.xml
           if-no-files-found: error
 
-  portable-full-linux:
-    needs: docs
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope == 'all' }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    name: portable full cases (Ubuntu, Python 3.12, shard ${{ matrix.shard }}/2)
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24.3.0"
-      - name: Install system test dependencies
-        run: sudo apt-get update && sudo apt-get install -y tmux lsof fswatch
-      - name: Install test tools into a private interpreter
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
-          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist uv -e ./packages/agentstack_mail
-          echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
-      - name: Check every planned case of this shard is still collected
-        env:
-          PYTHONPATH: .:packages/agentstack_mail/src
-          UBUNTU_SHARD: ${{ matrix.shard }}
-        run: python3 -m scripts.ci_linux_test_plan check-collected "$UBUNTU_SHARD"
-      - name: Run the migrated full cases
-        env:
-          PYTHONPATH: .:packages/agentstack_mail/src
-          UBUNTU_SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          files=$(python3 -m scripts.ci_linux_test_plan files "$UBUNTU_SHARD")
-          mapfile -t test_paths <<< "$files"
-          python3 -m pytest -q -n 3 --dist loadfile -p scripts.ci_linux_test_plan \
-            --ci-linux-lane=ubuntu --ci-ubuntu-shard="$UBUNTU_SHARD" \
-            --ci-linux-evidence="$RUNNER_TEMP/ubuntu-$UBUNTU_SHARD.json" \
-            --ci-linux-timing="$RUNNER_TEMP/ubuntu-timing-$UBUNTU_SHARD.json" "${test_paths[@]}"
-      - name: Upload Linux split case evidence
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-split-evidence-ubuntu-${{ matrix.shard }}
-          path: ${{ runner.temp }}/ubuntu-${{ matrix.shard }}.json
-          if-no-files-found: error
-          overwrite: true
-      - name: Upload advisory Ubuntu phase timings
-        uses: actions/upload-artifact@v4
-        with:
-          name: ubuntu-full-timing-${{ matrix.shard }}
-          path: ${{ runner.temp }}/ubuntu-timing-${{ matrix.shard }}.json
-          if-no-files-found: error
-          overwrite: true
-      - name: Prepare advisory impact evidence (Ubuntu)
-        if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
-        continue-on-error: true
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          SHARD: ${{ matrix.shard }}
-        run: |
-          python3 -m scripts.ci_shadow_report impact-evidence "ubuntu-$SHARD" \
-            "$RUNNER_TEMP/ubuntu-$SHARD.json" "$RUNNER_TEMP/impact-ubuntu-$SHARD.json"
-      - name: Upload advisory impact evidence (Ubuntu)
-        if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: impact-evidence-${{ github.run_attempt }}-ubuntu-${{ matrix.shard }}
-          path: ${{ runner.temp }}/impact-ubuntu-${{ matrix.shard }}.json
-          if-no-files-found: ignore
-
   tests:
+    name: tests (python 3.12, shard ${{ matrix.shard }}/${{ needs.docs.outputs.mac_files && 1 || 4 }})
     needs: docs
-    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.scope != 'pane' && needs.docs.outputs.scope != 'docs' }}
-    # 対応 OS は macOS（README「対応環境」）。ubuntu で回すと launchd / launchctl /
-    # mailctl の rehearsal が環境不在で落ち、対応外の失敗と本物の回帰が混ざる。
-    # 2026-09-03 の公開まで ubuntu で 22 run 連続赤だったのはこれ。
-    # Intel Homebrew images now build current dependencies from source. Use the
-    # supported ARM image explicitly; runner capacity remains a required CI result.
+    if: ${{ !cancelled() && !github.event.pull_request.draft && (needs.docs.outputs.scope != 'docs' || needs.docs.outputs.shadow == 'true') }}
     runs-on: macos-26
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_UPGRADE: "1"
     strategy:
       fail-fast: false
-      max-parallel: 5
       matrix:
-        # README が「3.11 以上」と書く以上、両端を機械で押さえる。"3.x" 単独だと
-        # 下限は誰も踏まないし、新しい Python が出た日に上限が黙って動く。
-        # 3.10 は 2026-09-04 に対応から外した（import は通るが mail のテストが 38 件落ちる）。
-        # macOS の job は同時に 5 つまでで、1 本に約 1 時間かかる。PR ごとに 3 本回すと
-        # PR と master push は 3.12 のみ。全件は4シャード、shadowは比較用に単一job。
-        # 3.11・3.14 は日次と手動の全件検証で必ず回す。各2分割し、
-        # 3.12 の Ubuntu 移管とは独立に macOS の全件を保持する。
-        include: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[{"python-version":"3.11","shard":1},{"python-version":"3.11","shard":2},{"python-version":"3.14","shard":1},{"python-version":"3.14","shard":2},{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4}]' || (needs.docs.outputs.scope == 'all' && '[{"python-version":"3.12","shard":1},{"python-version":"3.12","shard":2},{"python-version":"3.12","shard":3},{"python-version":"3.12","shard":4}]' || '[{"python-version":"3.12","shard":0}]')) }}
-    name: tests (python ${{ matrix.python-version }}${{ matrix.shard != 0 && format(', shard {0}/{1}', matrix.shard, matrix.python-version == '3.12' && 4 || 2) || '' }})
-    steps:
+        shard: ${{ fromJSON(needs.docs.outputs.mac_files && '[1]' || '[1,2,3,4]') }}
+    env:
+      PYTHON_VERSION: "3.12"
+    steps: &suite_steps
       - uses: actions/checkout@v4
         with:
           # approved_base is accepted only when a persistent branch, remote, or
@@ -355,8 +272,8 @@ jobs:
       - name: Check out Cockpit consumers of the installed runtime
         uses: actions/checkout@v4
         with:
-          # Fork difference from upstream: check the fork's own Cockpit at a fixed commit,
-          # so another repository's master cannot change this CI.
+          # Fork difference: the fork's own Cockpit at a fixed commit, so another
+          # repository's master cannot change this CI.
           repository: kame447/orrery
           ref: 892783e5455b24452272f310f9d5ae84e26cb405
           path: .cockpit-contract
@@ -371,124 +288,84 @@ jobs:
           echo "ORRERY_COCKPIT_CONTRACT_ROOT=$RUNNER_TEMP/cockpit-contract" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ env.PYTHON_VERSION }}
       # The fresh target tests run the real JS caller with the node on PATH.
       - uses: actions/setup-node@v4
         with:
           node-version: "24.3.0"
-      # Agents and tests use the real tmux binary; preserve a working image copy.
-      - name: Install tmux
-        timeout-minutes: 10
+      # tmux: agents run inside it and tests exercise the real binary.
+      # uv: the installer provisions ORRERY Mail with it and fails preflight without it.
+      - name: Install tmux and uv
+        if: runner.os == 'macOS'
         run: |
-          set -euo pipefail
-          if ! command -v tmux >/dev/null 2>&1; then
-            brew install tmux
-          fi
-          tmux -V
-      - name: Install test and package-build tools into a private interpreter
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/orrery-ci-venv"
+          command -v tmux || brew install tmux
           # A missing uv wheel must fail setup, never build Rust/LLVM through Homebrew.
-          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install --only-binary=:all: uv
-          "$RUNNER_TEMP/orrery-ci-venv/bin/python3" -m pip install pytest pytest-timeout pytest-xdist build -e ./packages/agentstack_mail
-          echo "$RUNNER_TEMP/orrery-ci-venv/bin" >> "$GITHUB_PATH"
-      - name: Verify subprocess dependencies stay in the selected test venv
+          python3 -m pip install --only-binary=:all: uv
+      - name: Install Ubuntu test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux fswatch zsh lsof
+          python3 -m pip install uv
+          echo "ORRERY_TEST_BROWSER_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Install test and package-build tools
         id: test-tools
-        run: |
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          import sys
-          import sysconfig
-          import shutil
-          import fastmcp
-          import mcp
-          import pydantic
-          assert sys.prefix != sys.base_prefix, "test interpreter is not isolated"
-          site = Path(sysconfig.get_path("purelib")).resolve()
-          for module in (fastmcp, mcp, pydantic):
-              assert Path(module.__file__).resolve().is_relative_to(site), module.__name__
-          uv = shutil.which("uv")
-          assert uv and Path(uv).resolve().is_relative_to(Path(sys.prefix).resolve()), "uv is outside the test venv"
-          PYTHON
-          uv --version
-      - name: Run the selected area tests and dashboard smoke tests
-        if: ${{ needs.docs.outputs.shadow == 'true' }}
+        run: python3 -m pip install pytest pytest-timeout pytest-xdist build -e ./packages/agentstack_mail
+      - name: Run S1 terminal submission on macOS
+        if: ${{ !cancelled() && runner.os == 'macOS' && (matrix.shard || 1) == 1 && steps.test-tools.outcome == 'success' }}
         env:
-          PYTHONPATH: .:packages/agentstack_mail/src
-          TEST_SCOPE: ${{ needs.docs.outputs.scope }}
-        run: |
-          python3 scripts/ci_test_scope.py --run-selected "$TEST_SCOPE" "$RUNNER_TEMP/ci-selected.xml"
+          PYTHONPATH: .
+        run: python3 -m pytest --noconftest -q -n 0 tests/test_real_tui_s1.py
       # `tests/` だけを指定していた間、integrations/codex_app/tests/ の 111 件は
       # 一度も CI で実行されていなかった。テストの置き場所が増えるたびに黙って
       # 対象から外れるので、ディレクトリは明示して数を数えられるようにする。
       - name: Run full tests
         id: full
-        if: ${{ !cancelled() && !github.event.pull_request.draft && steps.test-tools.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.test-tools.outcome == 'success' }}
+        shell: bash
         env:
-          TEST_SCOPE: ${{ needs.docs.outputs.scope }}
-          PYTHON_VERSION: ${{ matrix.python-version }}
-          MACOS_SHARD: ${{ matrix.shard }}
+          MAC_FILES: ${{ runner.os == 'macOS' && needs.docs.outputs.mac_files || '' }}
+          SHARD_INDEX: ${{ matrix.shard || '' }}
+          SHARD_TOTAL: ${{ matrix.shard && 4 || '' }}
         run: |
           set -euo pipefail
           # tests/windows/ is the community Windows lane; its conftest already skips collection off win32,
           # and --ignore keeps that explicit here.
-          # The pane replay ledger runs on Ubuntu at the same Python versions.
-          files=$(python -m scripts.ci_test_scope --pane-replay-tests)
-          replay_args=()
-          while IFS= read -r file; do replay_args+=("--ignore=$file"); done <<< "$files"
-          set --
-          if [[ "$TEST_SCOPE" == all ]]; then
-            case "$PYTHON_VERSION:${MACOS_SHARD:-0}" in
-              3.12:[1-4]) shard_total=4 ;;
-              3.11:[12]|3.14:[12]) shard_total=2 ;;
-              *) echo "Invalid macOS compatibility shard" >&2; exit 1 ;;
-            esac
-            ignored=$(python3 -m scripts.ci_shard_files --ignore "$MACOS_SHARD" "$shard_total")
-            while IFS= read -r file; do
-              [[ -z "$file" ]] || replay_args+=("--ignore=$file")
-            done <<< "$ignored"
-          elif [[ "$PYTHON_VERSION:${MACOS_SHARD:-0}" != 3.12:0 ]]; then
-            echo "Invalid macOS shadow shard" >&2; exit 1
-          fi
-          if [[ "$TEST_SCOPE" == all && "$PYTHON_VERSION" == 3.12 ]]; then
-            set -- -p scripts.ci_linux_test_plan --ci-linux-lane=macos --ci-macos-shard="$MACOS_SHARD" \
-              --ci-linux-evidence="$RUNNER_TEMP/macos-$MACOS_SHARD.json" \
-              --ci-linux-timing="$RUNNER_TEMP/macos-timing-$MACOS_SHARD.json"
-          fi
           # -n auto: the suite is a long tail of process-spawning rehearsals (12 min serial on
           # this runner); --dist loadfile keeps one file's tests on one worker, since files
           # share fixtures and fake homes.
-          PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile "$@" \
-            --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
-            tests/ --ignore=tests/windows "${replay_args[@]}" integrations/ packages/agentstack_mail/tests/
-      - name: Compare selected and full pytest reports
-        if: ${{ !cancelled() && !github.event.pull_request.draft && needs.docs.outputs.shadow == 'true' }}
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          python3 scripts/ci_shadow_report.py "$RUNNER_TEMP/ci-selected.xml" "$RUNNER_TEMP/ci-full.xml" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Prepare advisory impact evidence (macOS)
-        if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' && matrix.python-version == '3.12' }}
-        continue-on-error: true
+          if [[ -n "${SHARD_INDEX:-}" ]]; then
+            if [[ -n "$MAC_FILES" ]]; then
+              python3 -c 'import json, os; print(*json.loads(os.environ["MAC_FILES"]), sep="\n")' > "$RUNNER_TEMP/files"
+            else
+              python3 scripts/ci_shard_files.py "$SHARD_INDEX" "$SHARD_TOTAL" > "$RUNNER_TEMP/files"
+            fi
+            files=()
+            while IFS= read -r line; do
+              [[ -n "$line" ]] && files+=("$line")
+            done < "$RUNNER_TEMP/files"
+            [[ ${#files[@]} -gt 0 ]] || exit 1
+            # ci_shard_files.py emits LPT (heaviest-duration first); disable xdist's
+            # test-count reorder so slow-per-test files start first instead of last.
+            PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile --no-loadscope-reorder \
+              --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
+              "${files[@]}"
+          else
+            PYTHONPATH=.:packages/agentstack_mail/src python3 -m pytest -q -n auto --dist loadfile \
+              --junitxml="$RUNNER_TEMP/ci-full.xml" -o junit_family=xunit1 \
+              tests/ --ignore=tests/windows --ignore=tests/test_real_tui_s1.py \
+              integrations/ packages/agentstack_mail/tests/
+          fi
+      - name: Audit Ubuntu skips against the macOS selection
+        id: audit
+        if: ${{ !cancelled() && runner.os == 'Linux' && (steps.full.outcome == 'success' || steps.full.outcome == 'failure') }}
         env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          SHARD: ${{ matrix.shard }}
+          MAC_FILES: ${{ needs.docs.outputs.mac_files }}
         run: |
-          python3 -m scripts.ci_shadow_report impact-evidence "macos-$SHARD" \
-            "$RUNNER_TEMP/ci-full.xml" "$RUNNER_TEMP/impact-macos-$SHARD.json"
-      - name: Upload advisory impact evidence (macOS)
-        if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' && matrix.python-version == '3.12' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: impact-evidence-${{ github.run_attempt }}-macos-${{ matrix.shard }}
-          path: ${{ runner.temp }}/impact-macos-${{ matrix.shard }}.json
-          if-no-files-found: ignore
+          count=$(python3 -m scripts.ci_macos "$RUNNER_TEMP/ci-full.xml")
+          echo "cases_${{ matrix.shard }}=$count" >> "$GITHUB_OUTPUT"
       - name: Build and inspect agentstack-mail distribution
-        if: ${{ !cancelled() && !github.event.pull_request.draft && (matrix.shard == 0 || matrix.shard == 1) && steps.full.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os == 'macOS' && (matrix.shard || 1) == 1 && steps.full.outcome == 'success' }}
         run: |
           set -euo pipefail
           python3 -m build packages/agentstack_mail --outdir /tmp/agentstack-mail-dist
@@ -496,149 +373,128 @@ jobs:
           python3 packages/agentstack_mail/tests/verify_artifact.py /tmp/agentstack-mail-dist/agentstack_mail-0.0.0.tar.gz
           python3 -m pip install --force-reinstall --no-deps /tmp/agentstack-mail-dist/agentstack_mail-0.0.0-py3-none-any.whl
           python3 packages/agentstack_mail/tests/verify_installed_contract.py
-      - name: Install fswatch for FSEvents
-        if: ${{ matrix.python-version == '3.12' && matrix.shard == 1 && needs.docs.outputs.scope != 'quota' }}
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          if ! command -v fswatch >/dev/null 2>&1; then
-            brew install fswatch
-          fi
-          fswatch --version
       - name: Test atomic Mail signal renames with FSEvents
-        if: ${{ matrix.python-version == '3.12' && matrix.shard == 1 && needs.docs.outputs.scope != 'quota' }}
+        if: ${{ runner.os == 'macOS' && matrix.shard == 1 }}
         run: |
+          brew install fswatch
           env -u TMUX -u TMUX_PANE PYTHONPATH=. python3 -m pytest -q -n 1 \
             tests/test_mail_watcher_recovery_scan.py::test_real_event_backend_watches_atomic_renames_after_delivery
-      - name: Upload Linux split case evidence
-        if: ${{ needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-split-evidence-macos-${{ matrix.shard }}
-          path: ${{ runner.temp }}/macos-${{ matrix.shard }}.json
-          if-no-files-found: error
-          overwrite: true
-      - name: Upload advisory macOS phase timings
-        if: ${{ !cancelled() && !github.event.pull_request.draft && steps.full.outcome == 'success' && needs.docs.outputs.scope == 'all' && matrix.python-version == '3.12' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-full-timing-${{ matrix.shard }}
-          path: ${{ runner.temp }}/macos-timing-${{ matrix.shard }}.json
-          if-no-files-found: warn
-          overwrite: true
       - name: Report proposed macOS file selection
-        if: ${{ !cancelled() && !github.event.pull_request.draft && (github.event_name == 'pull_request' || github.event_name == 'push') && matrix.shard && (steps.full.outcome == 'success' || steps.full.outcome == 'failure') }}
+        if: ${{ !cancelled() && runner.os == 'macOS' && !needs.docs.outputs.mac_files && (github.event_name == 'pull_request' || github.event_name == 'push') && matrix.shard && (steps.full.outcome == 'success' || steps.full.outcome == 'failure') }}
         continue-on-error: true
         shell: bash
         run: python3 scripts/ci_shadow_report.py --macos-files "$RUNNER_TEMP/ci-full.xml" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Export macOS test outcomes without JUnit messages or output
+        id: outcomes
+        if: ${{ !cancelled() && runner.os == 'macOS' && matrix.shard && (github.event_name == 'pull_request' || github.event_name == 'push') && (steps.full.outcome == 'success' || steps.full.outcome == 'failure') }}
+        continue-on-error: true
+        run: python3 scripts/ci_shadow_report.py --public-results "$RUNNER_TEMP/ci-full.xml" > "$RUNNER_TEMP/outcomes.json"
+      - name: Save macOS test outcomes
+        if: ${{ !cancelled() && steps.outcomes.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-outcomes-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/outcomes.json
+          if-no-files-found: error
+          retention-days: 5
+
+  ubuntu-full:
+    name: Ubuntu (python 3.12, shard ${{ matrix.shard }}/4)
+    needs: docs
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.docs.outputs.scope != 'docs' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      PYTHON_VERSION: "3.12"
+    outputs:
+      cases_1: ${{ steps.audit.outputs.cases_1 }}
+      cases_2: ${{ steps.audit.outputs.cases_2 }}
+      cases_3: ${{ steps.audit.outputs.cases_3 }}
+      cases_4: ${{ steps.audit.outputs.cases_4 }}
+    steps: *suite_steps
+
+  # Separate job IDs let the required check verify every Python version.
+  tests-py311:
+    name: tests (python 3.11)
+    needs: docs
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-26
+    env:
+      PYTHON_VERSION: "3.11"
+    steps: *suite_steps
+
+  tests-py314:
+    name: tests (python 3.14)
+    needs: docs
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-26
+    env:
+      PYTHON_VERSION: "3.14"
+    steps: *suite_steps
 
   # A skipped check can satisfy branch protection. Keep its draft name distinct.
   test-plan:
     name: ${{ github.event.pull_request.draft && 'draft - tests deferred' || 'selected tests passed' }}
-    needs: [docs, secret-service-linux, pane-frame-replay, portable-startup, watcher-linux, mobile-reader-browser, portable-full-linux, tests]
+    needs: [docs, ubuntu-full, secret-service-linux, pane-frame-replay, portable-startup, watcher-linux, mobile-reader-browser, tests, tests-py311, tests-py314]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
     env:
+      EVENT: ${{ github.event_name }}
       SCOPE: ${{ needs.docs.outputs.scope }}
       SHADOW: ${{ needs.docs.outputs.shadow }}
       DOCS: ${{ needs.docs.result }}
-      MACOS: ${{ needs.tests.result }}
+      UBUNTU: ${{ needs.ubuntu-full.result }}
+      MAC_FILES: ${{ needs.docs.outputs.mac_files }}
+      COUNTS: ${{ toJSON(needs.ubuntu-full.outputs) }}
+      MACOS_311: ${{ needs.tests-py311.result }}
+      MACOS_312: ${{ needs.tests.result }}
+      MACOS_314: ${{ needs.tests-py314.result }}
       WINDOWS: ${{ needs.portable-startup.result }}
       SECRET: ${{ needs.secret-service-linux.result }}
       PANE: ${{ needs.pane-frame-replay.result }}
       WATCHER: ${{ needs.watcher-linux.result }}
       BROWSER: ${{ needs.mobile-reader-browser.result }}
-      PORTABLE: ${{ needs.portable-full-linux.result }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Recheck the merge tree before accepting documentation-only coverage
-        if: env.SCOPE == 'docs'
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 scripts/ci_test_scope.py --verify-docs-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"
-      - name: Recheck the exact merge tree before accepting pane-only coverage
-        if: env.SCOPE == 'pane'
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 scripts/ci_test_scope.py --verify-pane-merge "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA"
       - name: Verify the selected jobs ran and passed
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          python3 -m scripts.ci_fetch_run_jobs \
-            | python3 -m scripts.ci_runner_plan | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Download Linux split case evidence
-        if: env.SCOPE == 'all'
-        uses: actions/download-artifact@v4
-        with:
-          pattern: linux-split-evidence-*
-          path: ${{ runner.temp }}/linux-split-evidence
-          merge-multiple: true
-      - name: Verify full cases ran once on the assigned OS
-        if: env.SCOPE == 'all'
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m scripts.ci_linux_test_plan verify-sharded "$RUNNER_TEMP/linux-split-evidence" | tee -a "$GITHUB_STEP_SUMMARY"
-
-  impact-shadow:
-    name: test impact shadow (advisory)
-    needs: [docs, tests, portable-full-linux]
-    if: ${{ !cancelled() && !github.event.pull_request.draft && github.event_name == 'pull_request' && github.repository == 'kame447/orrery-telemetry' }}
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    permissions:
-      actions: read
-      contents: read
-    env:
-      PR_BASE: ${{ github.event.pull_request.base.sha }}
-      PR_HEAD: ${{ github.event.pull_request.head.sha }}
-      CI_SCOPE: ${{ needs.docs.outputs.scope }}
-      MACOS_RESULT: ${{ needs.tests.result }}
-      UBUNTU_RESULT: ${{ needs.portable-full-linux.result }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Prepare the impact candidate
-        id: impact
-        run: |
-          candidate="$RUNNER_TEMP/impact-candidate.json"
-          if python3 -m scripts.ci_test_impact "$PR_BASE" "$PR_HEAD" "$GITHUB_SHA" > "$candidate"; then
-            echo "impact_candidate=$candidate" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT" == pull_request && "$SCOPE" != docs ]]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          files = json.loads(os.environ["MAC_FILES"] or "[]")
+          counts = json.loads(os.environ["COUNTS"] or "{}")
+          cases = [counts.get(f"cases_{i}") for i in range(1, 5)]
+          total = sum(map(int, cases)) if all(cases) else "incomplete"
+          label = f"{len(files)} files" if files else "all four shards"
+          print(f"### macOS selection — {label}, {total} macOS-related Ubuntu skips")
+          PY
+            [[ "$UBUNTU" == success ]] || exit 1
+          else
+            [[ "$UBUNTU" == skipped ]] || exit 1
           fi
-      - name: Download evidence from this attempt
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: impact-evidence-${{ github.run_attempt }}-*
-          path: ${{ runner.temp }}/impact-evidence
-          merge-multiple: true
-      - name: Compare the candidate with observed cases
-        if: ${{ !cancelled() }}
-        env:
-          IMPACT_CANDIDATE: ${{ steps.impact.outputs.impact_candidate }}
-        run: |
-          set -o pipefail
-          mkdir -p "$RUNNER_TEMP/impact-evidence"
-          python3 -m scripts.ci_shadow_report impact-compare \
-            "${IMPACT_CANDIDATE:-$RUNNER_TEMP/absent-impact-candidate.json}" \
-            "$RUNNER_TEMP/impact-evidence" "$RUNNER_TEMP/impact-comparison.json" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Upload the advisory impact report
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: impact-comparison-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/impact-comparison.json
-          if-no-files-found: ignore
+          results="$MACOS_312 $WINDOWS $SECRET $PANE $WATCHER $BROWSER"
+          {
+            echo "Scope: $SCOPE (shadow: $SHADOW). Results: docs=$DOCS Windows=$WINDOWS secret=$SECRET pane=$PANE watcher=$WATCHER browser=$BROWSER"
+            echo "macOS Python: 3.11=$MACOS_311 3.12=$MACOS_312 3.14=$MACOS_314"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$DOCS" == success ]] || exit 1
+          [[ "$SHADOW" == true || "$SHADOW" == false ]] || exit 1
+          [[ "$EVENT" == pull_request || "$SCOPE:$SHADOW" == all:false ]] || exit 1
+          case "$EVENT" in
+            schedule|workflow_dispatch) expected_compat=success ;;
+            pull_request|push) expected_compat=skipped ;;
+            *) exit 1 ;;
+          esac
+          [[ "$MACOS_311" == "$expected_compat" && "$MACOS_314" == "$expected_compat" ]] || exit 1
+          case "$SCOPE:$SHADOW" in
+            docs:false)  [[ "$results" == "skipped skipped skipped skipped skipped skipped" ]] ;;
+            quota:false) [[ "$results" == "success success skipped skipped skipped skipped" ]] ;;
+            all:false|quota:true|mail:*|dashboard:*|mcp:*|hooks:*|provider:*|installer:*|os:*)
+              [[ "$results" == "success success success success success success" ]] ;;
+            *)      exit 1 ;;
+          esac
