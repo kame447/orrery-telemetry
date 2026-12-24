@@ -200,7 +200,8 @@ function providerBadge(provider,x,y,size=14){
 const stateLayers=new WeakMap();
 function mountStateGlyph(glyph){
   const graph=glyph.ownerSVGElement;
-  if(!glyph.isConnected||!graph?.matches('#gsvg, #orrery.telemetry-physics'))return;
+  // The cockpit's Mini graph already moves these glyphs in its own layer.
+  if(!glyph.isConnected||!graph?.matches('#gsvg'))return;
   if(!glyph.closest('.node.act-ask,.node.act-question'))return;
   const existing=stateLayers.get(graph);
   if(existing){existing.add(glyph);return;}
