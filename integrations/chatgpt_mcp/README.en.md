@@ -1,6 +1,6 @@
 # Optional ORRERY MCP adapter (read only)
 
-> Fork: The existing local MCP gateway remains `orrery_chatgpt_mcp.server`, with the fork-specific fresh adapter at `orrery_chatgpt_mcp.fresh_server`. The upstream read-only and test fresh entrypoints are `orrery_chatgpt_mcp.readonly_server` and `orrery_chatgpt_mcp.upstream_fresh_server`. No automatic migration or activation.
+> Fork: The existing local MCP gateway remains `orrery_chatgpt_mcp.server`. The upstream read-only entrypoint is `orrery_chatgpt_mcp.readonly_server`. No automatic migration or activation.
 
 This guide moved to the ORRERY documentation. [Read this guide in ORRERY](https://github.com/gyroid-eth/orrery/blob/master/docs/en/chatgpt-mcp.md).
 

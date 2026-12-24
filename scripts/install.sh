@@ -5690,10 +5690,6 @@ render_launchd_plist() {
     # Values travel as arguments and are XML-escaped there: a path with `&`, `<`
     # or `"` (an Obsidian vault named "Research & Notes") broke the plist, and
     # launchd will not load a broken one (review of #146).
-    local named_accounts_dir=""
-    if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == legacy ]]; then
-      named_accounts_dir="${CODEX_ACCOUNTS_DIR_SETTING:-}"
-    fi
     local pairs=(
       __LABEL_PREFIX__ "$LABEL_PREFIX"
       __INSTALL_DIR__ "$DASHBOARD_DIR"
@@ -5725,7 +5721,7 @@ render_launchd_plist() {
       __CODEX_ADD_DIRS__ "$CODEX_ADD_DIRS_SETTING"
       __CHILD_RESUME_RETENTION_DAYS__ "$CHILD_RESUME_RETENTION_DAYS_SETTING"
       __CODEX_BIN__ "$CODEX_BIN_SETTING"
-      __CODEX_ACCOUNTS_DIR__ "$named_accounts_dir"
+      __CODEX_ACCOUNTS_DIR__ "${CODEX_ACCOUNTS_DIR_SETTING:-}"
       __PORTRAITS_DIR__ "$PORTRAITS_DIR_SETTING"
       __CUSTOM_PORTRAITS__ "$CUSTOM_PORTRAITS_SETTING"
       __CODEX_MODELS__ "$CODEX_MODELS_SETTING"

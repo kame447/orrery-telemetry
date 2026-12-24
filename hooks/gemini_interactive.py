@@ -1689,18 +1689,6 @@ def _hook_document(event, cwd, mode, inputs, *, reservation_target=None):
     return json.dumps(document)
 
 
-# Match only fixed messages from the project registration helpers. Their stderr
-# may also contain local details that must not be shown to the model.
-_REGISTRATION_DENIAL_MESSAGES = {
-    "GLOBAL_ENTRY_UNAVAILABLE": "ORRERY could not load the configured registration client",
-    "runtime-client: CONTEXT_REQUIRED": "ORRERY could not load the configured registration client",
-    "runtime-client: IDENTITY_REQUIRED": "ORRERY could not verify the registered agent identity",
-    "runtime-client: TRANSPORT_FAILED": "ORRERY could not reach the registration service",
-    "FRESH PROXY: FRESH_CONTEXT_REQUIRED": "ORRERY could not load the configured registration client",
-    "FRESH PROXY: FRESH_LAUNCH_RECEIPT_MISMATCH": "ORRERY could not verify registration for this launch",
-}
-
-
 def _run_guard_hooks(checks, payload, cwd, *, overwrite=None):
     for hook in checks:
         interpreter = sys.executable if hook.endswith(".py") else "/bin/bash"
@@ -1715,16 +1703,13 @@ def _run_guard_hooks(checks, payload, cwd, *, overwrite=None):
             if hook == "deny-llm-key-read.py" and reason.startswith((
                     "MACOS_CONSENT_DENIED:", "TMUX_KILL_SERVER_DENIED:")):
                 return {"decision": "deny", "reason": reason}
-            if hook == "check-agent-registered.sh":
-                message = _REGISTRATION_DENIAL_MESSAGES.get(reason)
-                # Older hooks report conflicts with a fixed first line followed by
-                # recovery text that may contain local paths. Do not forward it.
-                if reason.partition("\n")[0] == (
-                        "AGENT IDENTITY CONFLICT (check-agent-registered): "
-                        "more than one identity claims this session."):
-                    message = "ORRERY could not verify a single registered identity for this session"
-                if message:
-                    return {"decision": "deny", "reason": f"{message} ({hook})"}
+            # The registration hook reports a conflict with a fixed first line followed
+            # by recovery text that may contain local paths. Do not forward it.
+            if hook == "check-agent-registered.sh" and reason.partition("\n")[0] == (
+                    "AGENT IDENTITY CONFLICT (check-agent-registered): "
+                    "more than one identity claims this session."):
+                return {"decision": "deny", "reason":
+                        f"ORRERY could not verify a single registered identity for this session ({hook})"}
             return {"decision": "deny", "reason": f"ORRERY blocked this action ({hook})"}
     return {"decision": "allow", **({"overwrite": overwrite} if overwrite else {})}
 

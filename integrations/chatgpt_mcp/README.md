@@ -1,6 +1,6 @@
 # ORRERY ChatGPT MCP（読み取り専用・任意導入）
 
-> Fork: 既存のローカルMCPゲートウェイは `orrery_chatgpt_mcp.server`、独自fresh連携は `orrery_chatgpt_mcp.fresh_server`。上流の読み取り専用入口は `orrery_chatgpt_mcp.readonly_server`、上流の試験用fresh送信は `orrery_chatgpt_mcp.upstream_fresh_server`。既存環境を自動移行・有効化しない。
+> Fork: 既存のローカルMCPゲートウェイは `orrery_chatgpt_mcp.server`。上流の読み取り専用入口は `orrery_chatgpt_mcp.readonly_server`。既存環境を自動移行・有効化しない。
 
 このページは ORRERY の文書に移りました。[ORRERY でこのガイドを読む](https://github.com/gyroid-eth/orrery/blob/master/docs/chatgpt-mcp.md)。
 
