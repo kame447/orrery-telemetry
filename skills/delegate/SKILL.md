@@ -90,6 +90,7 @@ Use `POST /api/spawn` for every parent and child harness. The API registers the 
 - For Antigravity set provider `gemini`, omit harness, supply required effort and `DELEGATE_RESOURCES` as comma-separated repository-relative paths. The launcher creates a worktree and holds reservations. Browser Off omits browser_mode to preserve existing MCP. Keep agy unmodified, never read or reuse OAuth credentials outside its runtime or use it as a model relay. See `docs/antigravity.md#gemini-consumer-terms`.
 - For personal set `DELEGATE_PERSONAL_BROWSER` to `browser.personal.id` when present. Set `DELEGATE_EGO_AUTH` to public/login or use an exact `DELEGATE_EGO_PROFILE`. Multiple login choices require an explicit ID.
 - Add selected `name`, `worktree`, `worktree_base`, `base`, supported `helper_model` or native `web_search` (exa/searxng) to payload before writing. Preserve requested tools. Never send attempt_id or legacy managed task/scope fields. See `docs/api.md`. Use quoted input and 0600 files.
+- Only when the user names a registered Codex account, add its ID as `codex_account` with `provider: "codex"`; otherwise omit it. If the launch is refused, pass on the reason as given; never switch to another account or to a standalone launch.
 
 ```bash
 (
