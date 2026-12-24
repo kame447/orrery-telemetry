@@ -597,6 +597,57 @@ def test_open_long_mail_refresh_and_poll_keep_reader_position(phone):
     js('threadObserver.disconnect()')
 
 
+@pytest.mark.parametrize('place', ['end', 'earlier', 'paused'])
+def test_only_a_reader_at_the_end_follows_a_growing_input_bar(phone, place):
+    _, js, wait, state = phone
+
+    def record(key, text):
+        state['events'].append(dict(id=key, kind='text', role='assistant', text=text, ts=''))
+
+    def arrive(key):
+        record(key, 'The run finished and every check passed.')
+        wait(f"document.querySelector('[data-id={key}]')!==null", 8)
+
+    def look():
+        time.sleep(.5)  # The bar grows over a few frames.
+        return js("""(()=>{const list=document.querySelector('.conversation-list');return {top:list.scrollTop,
+          covered:[...list.querySelectorAll(':scope>[data-id]')].at(-1).getBoundingClientRect().bottom
+            -document.querySelector('.reader-input-bar').getBoundingClientRect().top};})()""")
+
+    def type_text(text):
+        js("(()=>{const f=document.querySelector('#terminal-text');f.value=" + json.dumps(text)
+           + ";f.dispatchEvent(new Event('input',{bubbles:true}))})()")
+
+    def visible_height(pixels):
+        js(f"Object.defineProperty(visualViewport,'height',{{configurable:true,value:{pixels}}});visualViewport.dispatchEvent(new Event('resize'))")
+
+    for number in range(20):
+        record(f'long{number}', 'A recorded message that fills the screen. ' * 4)
+    wait("document.querySelector('[data-id=long19]')!==null", 8)
+    js("(()=>{const l=document.querySelector('.conversation-list');l.scrollTop=l.scrollHeight})()")
+    if place == 'earlier':
+        js("document.querySelector('.conversation-list').scrollTop-=200")
+    elif place == 'paused':  # A reply that arrives during a text selection is not followed.
+        js("getSelection().selectAllChildren(document.querySelector('[data-id=long19] .conversation-text'))")
+        arrive('unread')
+        js('getSelection().removeAllRanges()')
+    before = look()
+    assert (before['covered'] <= 0) == (place == 'end'), before
+    for change in [
+        lambda: type_text('One\nTwo\nThree\nFour\nFive'),
+        lambda: visible_height(460),  # The phone keyboard.
+        lambda: arrive('reply'),
+        lambda: visible_height(844),
+        lambda: type_text(''),
+    ]:
+        change()
+        after = look()
+        if place == 'end':
+            assert after['covered'] <= 0, after
+        else:
+            assert abs(after['top'] - before['top']) <= 1, (before, after)
+
+
 def test_tool_group_keyboard_keeps_position_open_state_and_nodes_on_poll(phone):
     client, js, wait, state = phone
     # A working agent's current tools are rendered as Steps. This fixture
