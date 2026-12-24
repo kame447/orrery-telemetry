@@ -2174,7 +2174,8 @@ def test_the_phone_reads_the_same_graph_without_edges_or_resume_checks(mixed_ros
     monkeypatch.syspath_prepend(server.HERE)
     import graph_data
     for key, value in {"DB_PATH": str(db), "RUNTIME_DIR": str(runtime),
-                       "PROJECT_HUMAN_KEY": server._project_key(), "_live_parents": dict}.items():
+                       "PROJECT_HUMAN_KEY": server._project_key(), "_live_parents": lambda _scope: {},
+                       "_recorded_parents": lambda *_: {}}.items():
         monkeypatch.setattr(graph_data, key, value)
     monkeypatch.setattr(server, "_GRAPH_CACHE", {})
     monkeypatch.setattr(server, "_GRAPH_REUSE", server._DisplayReuse(4.0))

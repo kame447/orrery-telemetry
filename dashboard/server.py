@@ -20043,8 +20043,7 @@ class Handler(BaseHTTPRequestHandler):
             full_graph = not (spawn_only or topology_only)
 
             def compute_graph():
-                return json.dumps(_graph_response(days, show_all, spawn_only, reader,
-                                                  **({"topology_only": True} if topology_only else {})),
+                return json.dumps(_graph_response(days, show_all, spawn_only, reader, topology_only),
                                   ensure_ascii=False).encode()
 
             instance_id = None

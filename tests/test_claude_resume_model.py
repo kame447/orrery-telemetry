@@ -107,7 +107,7 @@ def test_resume_leaves_an_effort_the_model_does_not_take_to_claude_code(resume, 
 def test_resume_on_another_model_starts_at_that_models_default_effort(resume, tmp_path):
     _, _, launches, _ = resume
     last_turn(tmp_path, "claude-opus-5-6", "max")
-    assert server.do_resume(NAME, open_terminal=False, launch_model="claude-sonnet-5-6")["ok"]
+    assert server.do_resume(NAME, open_terminal=False, launch_model=["--model", "claude-sonnet-5-6"])["ok"]
     assert resumed_choice(launches, tmp_path) == {"--model": "claude-sonnet-5-6"}
 
 

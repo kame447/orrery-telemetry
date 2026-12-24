@@ -75,7 +75,7 @@ def graph(monkeypatch):
 
     reuse = ObservedReuse(4.0, clock=lambda: clock[0])
 
-    def compute(days, show_all, spawn_only, topology_only):
+    def compute(days, show_all, spawn_only, _reader, topology_only):
         builds.append((days, show_all, spawn_only, topology_only))
         result = deepcopy(payload)
         if spawn_only:

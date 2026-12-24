@@ -186,7 +186,7 @@ def graph_http(monkeypatch):
     monkeypatch.setattr(server, "_GRAPH_REUSE", server._DisplayReuse(4.0, lambda: now[0]))
     calls = []
     monkeypatch.setattr(server, "_graph_response",
-                        lambda days, show_all, spawn_only, _reader: calls.append((days, show_all, spawn_only)) or {"n": len(calls)})
+                        lambda *args: calls.append(args) or {"n": len(calls)})
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_port}"
@@ -218,7 +218,7 @@ def test_graph_is_reused_within_the_window_and_per_query(graph_http):
     assert len(calls) == 2  # a different query is its own answer
     get("/api/graph?all=1&topology_only=1")
     assert len(calls) == 3
-    assert calls[-1] == (4.0, True, False, True)
+    assert calls[-1] == (4.0, True, False, False, True)
 
 
 def test_a_post_drops_the_graph_answer(graph_http):
@@ -245,7 +245,7 @@ def test_expired_graph_returns_while_refresh_runs(graph_http, monkeypatch):
     try:
         assert get(path) == {"n": 1}
         assert started.wait(5)
-        pending = server._GRAPH_REUSE._pending[("graph", 4.0, True, False, False)][1]
+        pending = server._GRAPH_REUSE._pending[("graph", 4.0, True, False, False, False)][1]
         assert get(path) == {"n": 1}
     finally:
         release.set()

@@ -386,7 +386,7 @@ const cases={
    assert.deepEqual([p.heard,p.started,p.opened],[all,all,1],after.join());
   }
  },
- // One press starts a call. Its row shows the connected time, and the face and End call do one thing each.
+ // One press starts a call. Its row shows the connected time, and the square and End call do one thing each.
  async call_row(){
   const p=phone(),shows=text=>assert.ok(p.screen.includes(text),text+' '+JSON.stringify(p.screen));
   p.click('Call');p.click('End call');assert.ok(p.active);          // A double press.

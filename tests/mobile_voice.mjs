@@ -1076,7 +1076,7 @@ async function runLanguage(){
   const noAec=await session('high',false,extra);
   noAec.find('Voice details').onclick();
   assert.ok(!noAec.sheet.find(e=>e['aria-label']==='Interruption sensitivity'),'Hide sensitivity when AEC cannot be verified');
-  assert.ok(noAec.sheet.find(e=>e.textContent==='Tap the face to interrupt playback.'));
+  assert.ok(noAec.sheet.find(e=>e.textContent==='Tap the square to interrupt playback.'));
   await noAec.close();
  }
  console.log('sensitivity ok');

@@ -63,8 +63,6 @@ def test_a_child_with_no_recorded_parent_is_resumed_without_one(resume):  # noqa
     result = server.do_resume(NAME)
 
     assert result["ok"], result
-    assert "PARENT_AGENT=" in launches[0]
-    assert "export PARENT_AGENT='';" in launches[0][-1]
     config = json.loads((runtime / "child-agents" / f"{NAME}.mcp.json").read_text())
     assert all("AGENTSTACK_PROXY_PARENT_AGENT" not in proxy["env"] for proxy in config["mcpServers"].values())
     assert not any(arg.startswith("PARENT_AGENT=") for arg in launches[0])

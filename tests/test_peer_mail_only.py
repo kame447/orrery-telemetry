@@ -216,8 +216,9 @@ def test_an_unclear_setting_is_mail_only(tmp_path, text):
 
 @pytest.mark.parametrize("snippet,truncated,marker", [
     ("text", False, f". Body (complete; no inbox fetch needed): {MAIL_ONLY_NOTE} text "),
-    ("text", True, f". Body preview: {MAIL_ONLY_NOTE} text ... Call the ORRERY Mail fetch_inbox tool to read the rest."),
-    ("", False, ". Please call the ORRERY Mail fetch_inbox tool to read it."),
+    ("text", True, f". Body preview: {MAIL_ONLY_NOTE} text ... "
+     "Call the ORRERY Mail fetch_inbox tool to read the rest (pass include_bodies=true)."),
+    ("", False, ". Please call the ORRERY Mail fetch_inbox tool to read it (pass include_bodies=true)."),
 ])
 def test_the_note_opens_the_body_and_leaves_the_subject_alone(tmp_path, snippet, truncated, marker):
     source = WATCHER.read_text(encoding="utf-8")
@@ -260,7 +261,8 @@ def test_a_narrow_composer_never_cuts_the_note():
     assert len(shapes) > 4
     for shape in shapes:
         # A shape without the body leaves only fetch_inbox, which carries peer_note.
-        assert f": {MAIL_ONLY_NOTE} b" in shape or shape.endswith("Please call the ORRERY Mail fetch_inbox tool to read it.")
+        assert f": {MAIL_ONLY_NOTE} b" in shape or shape.endswith(
+            "Please call the ORRERY Mail fetch_inbox tool to read it (pass include_bodies=true).")
 
 
 def test_mail_only_refuses_stickers_even_from_an_allowed_source(pair):

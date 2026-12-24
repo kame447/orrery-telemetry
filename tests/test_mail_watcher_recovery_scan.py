@@ -518,8 +518,8 @@ done
     ("C:\\work\\  ", "0", "", "C:\\work\\   ⏎"),
     ("Two lines ⏎ ", "0", "", "Two lines ⏎  "),
     ("See @MemberB", "0", "1", "before you edit.]"),
-    ("See @MemberB", "1", "", "tool to read the rest."),
-    ("", "0", "", "tool to read it."),
+    ("See @MemberB", "1", "", "tool to read the rest (pass include_bodies=true)."),
+    ("", "0", "", "tool to read it (pass include_bodies=true)."),
 ])
 def test_enter_after_a_notice_can_only_send_it(tmp_path, body, truncated, resumed, end):
     """At the caret, @name opens a completion that takes Enter, and a last backslash makes Enter a line break."""
