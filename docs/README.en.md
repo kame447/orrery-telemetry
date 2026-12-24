@@ -1,8 +1,8 @@
 # ORRERY Telemetry Developer Documentation
 
-[日本語](README.md) · [Telemetry README](../README.en.md) · [ORRERY User Guides](https://github.com/gyroid-eth/orrery/blob/master/docs/en/README.md) · [Contributing](../CONTRIBUTING.md) · [Changelog](../CHANGELOG.md)
+[日本語](README.md) · [Telemetry README](../README.en.md) · [System Architecture Map](https://github.com/gyroid-eth/orrery/blob/master/docs/en/SYSTEM_MAP.md) · [ORRERY User Guides](https://github.com/gyroid-eth/orrery/blob/master/docs/en/README.md) · [Contributing](../CONTRIBUTING.md) · [Changelog](../CHANGELOG.md)
 
-> **New to ORRERY?** End-user setup, daily workflow guides, and mobile access live in the [ORRERY user guides](https://github.com/gyroid-eth/orrery/blob/master/docs/en/README.md). This index covers **ORRERY Telemetry’s internal APIs, runtime contracts, hooks, and architecture notes**.
+> **New to ORRERY?** End-user setup, daily workflow guides, and mobile access live in the [ORRERY user guides](https://github.com/gyroid-eth/orrery/blob/master/docs/en/README.md), and the single-screen overview across both repositories, multi-machine hosts, and external connectors lives in the [ORRERY System Architecture Map](https://github.com/gyroid-eth/orrery/blob/master/docs/en/SYSTEM_MAP.md). This index covers **ORRERY Telemetry’s internal APIs, runtime contracts, hooks, and architecture notes**.
 
 ---
 
@@ -58,23 +58,14 @@ Background architecture notes, provider/platform design decisions, and third-par
 ## Migration Plans & Legacy Guide URLs
 
 <details>
-<summary>Migration and acceptance plans (14 internal history docs)</summary>
+<summary>Migration and acceptance plans (5 internal history docs)</summary>
 
-Internal rollout plans, low-level preflight reference, and acceptance contracts from the `project scope` (legacy) → `instance scope` (new) transition and isolated global testing. For the standard cutover procedure, see [Switch from project scope to instance scope](instance-scope-cutover.en.md) above.
+Internal rollout plans, low-level preflight reference, and acceptance contracts from the `project scope` (legacy) → `instance scope` (new) transition. For the standard cutover procedure, see [Switch from project scope to instance scope](instance-scope-cutover.en.md) above.
 
 - [Project removal contract and migration plan (PR1)](project-removal-plan.en.md)
 - [Preflight and low-level scope migration reference](scope-migration-preflight.en.md)
-- [Switch to an empty Mail instance (in preparation)](fresh-global-update.en.md)
 - [Candidate migration of Mail and delivery state](namespace-state-migration.en.md)
 - [Absolute reservation candidate (PR2)](absolute-reservations.en.md)
-- [Global server S1 / S2a preparation](global-server.en.md)
-- [Isolated global messages and notifications (S2b)](global-messages.en.md)
-- [Isolated global reservations and contact welcome (S2c)](global-reservations.en.md)
-- [Global runtime client PR4a preparation](global-runtime-client.en.md)
-- [Isolated global client launch and delivery](global-delivery-client.en.md)
-- [Preparing global child clients and resume](global-child-client.en.md)
-- [global 子 client の契約表 (Japanese)](global-child-client-contract.md)
-- [R2-Tb v3: 起動・終了 lifecycle と red fixture (Japanese)](r2-tb-lifecycle-plan-v3.md)
 - [Storage-origin B1 (unpublished)](storage-origin-b1.en.md)
 
 </details>

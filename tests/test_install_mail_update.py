@@ -9,6 +9,7 @@ different runner without building a venv per test.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -345,6 +346,59 @@ def test_a_rerun_keeps_the_running_build_by_default_and_a_dry_run_changes_nothin
         stack.teardown()
 
 
+def _explicit_scratch_port(
+    port_range: pathlib.Path = pathlib.Path("/proc/sys/net/ipv4/ip_local_port_range"),
+) -> int:
+    # The installer's preflight happens after we release this port. Avoid
+    # Linux assigning it to an unrelated outbound connection in that window.
+    try:
+        low, high = map(int, port_range.read_text().split())
+    except (FileNotFoundError, PermissionError):
+        return _free_port()
+    start = max(1024, low - 10000)
+    if not start < low <= high <= 65535:
+        return _free_port()
+    for _ in range(16):
+        port = start + secrets.randbelow(low - start)
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            return port
+    raise AssertionError("no available loopback port below the ephemeral range")
+
+
+def test_explicit_scratch_port_avoids_ephemeral_and_busy_ports(tmp_path, monkeypatch):
+    limits = tmp_path / "ip_local_port_range"
+    limits.write_text("32768 60999\n")
+    attempted = []
+
+    def bind(_sock, address):
+        attempted.append(address)
+        if len(attempted) == 1:
+            raise OSError(errno.EADDRINUSE, "busy")
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    monkeypatch.setattr(secrets, "randbelow", lambda n: n - 1 - len(attempted))
+    assert _explicit_scratch_port(limits) == 32766
+    assert attempted == [("127.0.0.1", 32767), ("127.0.0.1", 32766)]
+
+
+def test_explicit_scratch_port_propagates_unexpected_bind_error(tmp_path, monkeypatch):
+    limits = tmp_path / "ip_local_port_range"
+    limits.write_text("32768 60999\n")
+
+    def denied(_sock, _address):
+        raise PermissionError(errno.EACCES, "permission denied")
+
+    monkeypatch.setattr(socket.socket, "bind", denied)
+    with pytest.raises(PermissionError):
+        _explicit_scratch_port(limits)
+
+
 def test_update_switches_the_running_build_and_keeps_state(tmp_path):
     stack = Stack(tmp_path)
     old_venv = _candidate(stack.service_root, "fixture-old")
@@ -378,7 +432,7 @@ def test_update_switches_the_running_build_and_keeps_state(tmp_path):
             subject="before the switch", body_md="sent to the old build",
         )
 
-        scratch_port = _free_port()
+        scratch_port = _explicit_scratch_port()
         updated = stack.install(
             "fixture-new", "--update-mail",
             extra={"AGENTSTACK_MAIL_UPDATE_VERIFY_PORT": str(scratch_port)},

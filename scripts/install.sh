@@ -253,7 +253,7 @@ Options:
                          Keep normal-finished Claude/Codex child resume credentials
                          for this many days (default: existing env.sh, else 30;
                          0 restores full deletion)
-  --no-wsl-anchor        WSL (legacy dashboard): turn off the automatic hold.
+  --no-wsl-anchor        WSL: turn off the automatic hold.
                          The default holds WSL while agents work and releases
                          the hold after 60 idle seconds. The choice is saved in
                          env.sh; --wsl-anchor restores the hold.
@@ -2347,7 +2347,7 @@ check_agent_mail_provisioning_dependencies() {
 
 validate_repo_assets() {
   local source
-  for source in "$RUNTIME_SCHEMA_SOURCE" "$RUNTIME_FIXTURE_SOURCE" "${RUNTIME_CLIENT_CONTRACT_SOURCES[@]}" "${RUNTIME_PUBLIC_ENTRY_SOURCES[@]}"; do
+  for source in "$RUNTIME_SCHEMA_SOURCE" "${RUNTIME_CLIENT_CONTRACT_SOURCES[@]}" "${RUNTIME_PUBLIC_ENTRY_SOURCES[@]}"; do
     [[ -f "$source" ]] || die "missing runtime client contract: ${source#"$REPO_ROOT"/}; use a complete source checkout or archive"
   done
   [[ -f "$REPO_ROOT/bin/agentstack-protected-roots" ]] || die "missing bin/agentstack-protected-roots"
@@ -2712,7 +2712,6 @@ copy_tree() {
 }
 
 RUNTIME_SCHEMA_SOURCE="$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/schema_contract.py"
-RUNTIME_FIXTURE_SOURCE="$REPO_ROOT/packages/agentstack_mail/fixtures/global-server-s2a.json"
 RUNTIME_CLIENT_CONTRACT_SOURCES=(
   "$REPO_ROOT/bin/lib/bundled_skill_links.py"
   "$REPO_ROOT/bin/lib/instruction_blocks.py"
@@ -2728,6 +2727,7 @@ RUNTIME_CLIENT_CONTRACT_SOURCES=(
   "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/reservation_paths.py"
   "$REPO_ROOT/bin/lib/runtime_tmux.py"
   "$REPO_ROOT/bin/lib/pane_submission.py"
+  "$REPO_ROOT/bin/lib/pane_submission_core.py"
   "$REPO_ROOT/bin/lib/mail_read_state.py"
   "$REPO_ROOT/bin/lib/runtime_tmux_consumer.py"
   "$REPO_ROOT/bin/lib/legacy_consumer.py"
@@ -2961,7 +2961,6 @@ install_payload() {
     cp "$REPO_ROOT/bin/lib/agentstack-launch.sh" "$BIN_DIR/lib/agentstack-launch.sh"
     cp "$REPO_ROOT/bin/lib/agentstack-register.sh" "$BIN_DIR/lib/agentstack-register.sh"
     cp "$RUNTIME_SCHEMA_SOURCE" "$BIN_DIR/lib/schema_contract.py"
-    cp "$RUNTIME_FIXTURE_SOURCE" "$BIN_DIR/lib/global-server-s2a.json"
     local runtime_source
     for runtime_source in "${RUNTIME_CLIENT_CONTRACT_SOURCES[@]}"; do
       cp "$runtime_source" "$BIN_DIR/lib/$(basename "$runtime_source")"
