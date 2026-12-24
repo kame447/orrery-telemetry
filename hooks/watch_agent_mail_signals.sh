@@ -200,6 +200,10 @@ print(int(st.st_mtime))
 body = message.get("body_snippet")
 body = body if isinstance(body, str) else ""
 body_limit = 2000
+# Mail's own note opens the body. The subject stays as sent: Reader and phone
+# compare it before they open the full Mail.
+note = message.get("peer_note")
+print(note + " " if body and isinstance(note, str) and note else "", end="")
 print(body[:body_limit].replace("\t", " ").replace("\r", " ").replace("\n", " ⏎ "))
 print("1" if message.get("body_truncated") or len(body) > body_limit else "0")
 print(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}")
@@ -897,7 +901,7 @@ deliver_worker() {
             --timeout "$HEADLESS_REPLY_TIMEOUT"; then
             state_mark_result "$agent_name" "$msg_key" "success" "persistent-headless-replied"
             release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
-            log "  Headless bridge replied for '$agent_name'"
+            log "  Delivered without a terminal for '$agent_name'"
             if (( per_msg_file == 1 )); then
                 rm -f "$signal_file" 2>/dev/null || true
             fi
@@ -1034,6 +1038,10 @@ deliver_worker() {
     fi
     if [[ -n "$body_snippet" && "$body_truncated" == "0" ]]; then
         prompt="ORRERY Mail notification: message${notice_id} from ${from} [${importance}]: ${subject}. Body (complete; no inbox fetch needed): ${body_snippet}"
+        # Text at the caret, such as @name, can open a completion that takes
+        # Enter and rewrites the Mail. A space ends it. A last backslash makes
+        # Enter a line break, even when the CLI drops the spaces after it.
+        if [[ "${body_snippet%"${body_snippet##*[![:space:]]}"}" == *\\ ]]; then prompt+=" ⏎"; else prompt+=" "; fi
     elif [[ -n "$body_snippet" ]]; then
         prompt="ORRERY Mail notification: message${notice_id} from ${from} [${importance}]: ${subject}. Body preview: ${body_snippet} ... Call the ORRERY Mail fetch_inbox tool to read the rest (pass include_bodies=true)."
     else

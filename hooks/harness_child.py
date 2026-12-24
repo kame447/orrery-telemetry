@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import importlib
 import importlib.util
 import json
@@ -37,6 +38,7 @@ HARNESSES = {'dsh', 'hermes'}
 _VALIDATION_CACHE = {}
 VALIDATION_CACHE_SECONDS = 15
 VALIDATION_CACHE_ENTRIES = 128
+CATALOG_BATCH_SIZE = 32
 
 
 def read(path):
@@ -63,14 +65,18 @@ def prepare_dsh_history(document, state, *, publish=True):
         save(runtime / 'dsh-history' / (name + '.json'), expectation)
 
 
+@functools.lru_cache(maxsize=2)
+def _declares_thin_config(source):
+    return any(isinstance(node, ast.Assign) and any(
+        isinstance(target, ast.Name) and target.id == 'THIN_CONFIG_CONTRACT'
+        for target in node.targets) and isinstance(node.value, ast.Constant)
+        and type(node.value.value) is int and node.value.value == 1 for node in ast.parse(source).body)
+
+
 def config_generator(root, harness):
     file = Path(root) / 'integrations' / harness / 'thin_config.py'
     try:
-        tree = ast.parse(file.read_text())
-        declared = any(isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == 'THIN_CONFIG_CONTRACT'
-            for target in node.targets) and isinstance(node.value, ast.Constant)
-            and type(node.value.value) is int and node.value.value == 1 for node in tree.body)
+        declared = _declares_thin_config(file.read_text())
     except (OSError, SyntaxError):
         declared = False
     if not declared:
@@ -113,8 +119,44 @@ def static_check(receipt, config, *, harness):
         return dict(available=False, reason='runtime_not_prepared')
 
 
+def catalog_selection(manifest, harness, backend, model):
+    return selection(manifest, harness, backend, model, _catalog=True)
+
+
+def _catalog_checks(python, generator, document, models):
+    """Share the isolated interpreter, never a verdict, across fixed models."""
+    code = """
+import importlib.util, json, re, sys
+spec = importlib.util.spec_from_file_location("orrery_thin_validation", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+document, models = json.load(sys.stdin)
+validate = m.catalog_validator() if hasattr(m, 'catalog_validator') else m.validate_input
+results = []
+for model in models:
+    try:
+        validate(dict(document, model=model))
+    except ValueError as error:
+        results.append(str(error) if re.fullmatch(r"[a-z_]+", str(error)) else "invalid_runtime")
+    else:
+        results.append(None)
+print(json.dumps(results))
+"""
+    try:
+        result = subprocess.run([python, '-I', '-B', '-c', code, str(generator)],
+                                input=json.dumps([document, models]), capture_output=True,
+                                text=True, check=True, timeout=5)
+        reasons = json.loads(result.stdout)
+        if (isinstance(reasons, list) and len(reasons) == len(models)
+                and all(r is None or isinstance(r, str) and re.fullmatch('[a-z_]+', r) for r in reasons)):
+            return reasons
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None  # Fall back to the individual check.
+
+
 def selection(manifest, harness, backend, model, effort=None, url_index=None, server_url=None, url_key=None,
-              dsh_approval_mode=None):
+              dsh_approval_mode=None, *, _catalog=False):
     if harness not in HARNESSES or not model:
         raise ValueError('invalid_harness_selection')
     if dsh_approval_mode is not None:
@@ -129,6 +171,7 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
         raise ValueError('harness_not_enabled')
     kind, backend_spec = native_connections.resolve_connection(data, backend)
     route = {}
+    batch = ()
     if native_server_models.dynamic(backend_spec):
         route = native_server_models.selection(backend_spec, dict(model=model, url_index=url_index,
             **({'server_url': server_url} if server_url is not None else {}),
@@ -148,6 +191,9 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
                 raise ValueError('invalid_model_catalog')
             if model not in models:
                 raise ValueError('model_mismatch')
+            if _catalog and len(models) > 1:
+                start = models.index(model) // CATALOG_BATCH_SIZE * CATALOG_BATCH_SIZE
+                batch = models[start:start + CATALOG_BATCH_SIZE]
     runner = data['harnesses'][harness]
     if not Path(runner['python']).is_absolute() or not Path(runner['config_file']).is_absolute():
         raise ValueError('runtime_not_prepared')
@@ -168,6 +214,7 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
             '\nexcept ValueError as e: print(str(e) if re.fullmatch(r"[a-z_]+",str(e)) else "invalid_runtime");sys.exit(2)')
     generator = config_generator(ROOT,harness)
     files = [manifest,runner['config_file'],template['generation_receipt'],generator,
+             runner['python'], template.get('node'),
              template.get('backend_file'),template.get('profiles',{}).get(backend,{}).get('template'),
              ROOT / 'integrations' / harness / ('orrery_tools.mjs' if harness=='dsh' else 'thin_guard.py')]
     if dsh_approval_mode == 'auto-review':
@@ -187,23 +234,38 @@ def selection(manifest, harness, backend, model, effort=None, url_index=None, se
     if cached and cached[0] == signature and time.monotonic()-cached[1] < VALIDATION_CACHE_SECONDS:
         reason = cached[2]
     else:
-        try:
-            result = subprocess.run([runner['python'], '-I', '-B', '-c', code,
-                str(generator), json.dumps(document)], capture_output=True, text=True, timeout=5)
-            reason = None
-            if result.returncode:
-                text=result.stdout.strip()
-                reason=text if re.fullmatch(r'[a-z_]+',text) else 'runtime_not_prepared'
-        except subprocess.TimeoutExpired:
-            reason = 'validate_timeout'
-        _VALIDATION_CACHE[key] = (signature,time.monotonic(),reason)
+        reasons = None
+        if len(batch) > 1:
+            group = (*key[:3], tuple(batch))
+            failed = _VALIDATION_CACHE.get(group)
+            if not failed or failed[0] != signature or time.monotonic() - failed[1] >= VALIDATION_CACHE_SECONDS:
+                reasons = _catalog_checks(runner['python'], generator, document, batch)
+                if reasons is None:  # Don't pay the batch timeout again for each model.
+                    _VALIDATION_CACHE[group] = (signature, time.monotonic(), None)
+        if reasons is None:
+            try:
+                result = subprocess.run([runner['python'], '-I', '-B', '-c', code,
+                    str(generator), json.dumps(document)], capture_output=True, text=True, timeout=5)
+                reason = None
+                if result.returncode:
+                    text = result.stdout.strip()
+                    reason = text if re.fullmatch(r'[a-z_]+', text) else 'runtime_not_prepared'
+            except subprocess.TimeoutExpired:
+                reason = 'validate_timeout'
+            batch, reasons = [model], [reason]
+        # These fixed models differ only by ID. Each lookup still checks
+        # its own launcher, files and model-specific result.
+        checked = time.monotonic()
+        for candidate, verdict in zip(batch, reasons):
+            _VALIDATION_CACHE[(*key[:3], candidate, *key[4:])] = (signature, checked, verdict)
+        reason = reasons[batch.index(model)]
         while len(_VALIDATION_CACHE) > VALIDATION_CACHE_ENTRIES:
             _VALIDATION_CACHE.pop(next(iter(_VALIDATION_CACHE)))
     if reason:
         raise ValueError(reason)
     return {**runner, 'connection_kind': kind, **route,
             'workspace_restricted': 'allowed_workspaces' in backend_spec,
-            'credential_ref': backend_spec.get('credential_ref')}
+            'credential_ref': None if native_connections.keyless(backend_spec) else backend_spec.get('credential_ref')}
 
 
 def write_instructions(state_dir, project_key, *, tools=None, program=None):
@@ -478,7 +540,7 @@ def resume_command(runtime_dir, name, project_key=None):
     return invocation
 
 
-def prepare(args):
+def prepare(args, *, launching=False):
     approval_mode = getattr(args, 'dsh_approval_mode', None)
     if approval_mode is not None and args.harness != 'dsh':
         raise ValueError('invalid_dsh_approval_mode')
@@ -551,6 +613,8 @@ def prepare(args):
     if args.effort is not None:
         document['effort'] = args.effort
     prepare_dsh_history(document, state)
+    if launching:  # The selection above has just checked this CLI and this connection.
+        dynamic_prelaunch(document, runner)
     generate_plan(document, runner)
     state.update(harness=args.harness, harness_backend=args.backend,
                  harness_backend_kind=kind, harness_state_dir=str(state_dir),
@@ -580,14 +644,14 @@ def validate_plan(plan, cwd):
         raise ValueError('credential_value_in_launch_plan')
 
 
-def dynamic_prelaunch(source):
+def dynamic_prelaunch(source, runner=None):
     """Verify a discovered model and record its runtime metadata before launching."""
     if source.get('backend_id') == native_connections.GO_MODEL_SOURCE:
         data = native_connections.read_manifest(source['manifest_file'])
         _, spec = native_connections.resolve_connection(data, source['backend_id'])
         if spec.get('model_source') == native_connections.GO_MODEL_SOURCE:
             native_connections.require_workspace(data, source['backend_id'], source['cwd'])
-            runner = selection(source['manifest_file'], source['program'], source['backend_id'],
+            runner = runner or selection(source['manifest_file'], source['program'], source['backend_id'],
                                source['model'], source.get('effort'), None, None, None,
                                source.get('dsh_approval_mode'))
             model = opencode_go_models.require_model(spec, source['model'], source['program'])
@@ -605,7 +669,7 @@ def dynamic_prelaunch(source):
         if not native_server_models.dynamic(spec):
             raise ValueError('server_url_changed')
         route = native_server_models.selection(spec, source)
-        runner = selection(source['manifest_file'], source['program'], source['backend_id'],
+        runner = runner or selection(source['manifest_file'], source['program'], source['backend_id'],
             source['model'], source.get('effort'), route['url_index'], route['server_url'], route['url_key'],
             source.get('dsh_approval_mode'))
         generator = runpy.run_path(str(config_generator(ROOT, source['program'])))
@@ -617,7 +681,7 @@ def dynamic_prelaunch(source):
             levels, _, _ = native_connections.local_spawn_efforts(spec, source['model'], row.get('efforts'))
             if source['effort'] not in (levels or ()):
                 raise ValueError('effort_not_declared')
-        source['server_context'] = row.get('meta', {})
+        source['server_context'] = native_server_models.launch_context(spec, row, source['program'])
         source['server_input_modalities'] = row.get('architecture', {}).get('input_modalities')
         source.pop('server_efforts', None)
         if 'efforts' in row:
@@ -626,7 +690,7 @@ def dynamic_prelaunch(source):
     return None
 
 
-def command(state_dir, name, *, tools=None, runtime_dir=None):
+def command(state_dir, name, *, tools=None, runtime_dir=None, prepared=False):
     import shlex
     source = read(Path(state_dir) / 'input.json')
     if source['agent_name'] != name:
@@ -640,7 +704,7 @@ def command(state_dir, name, *, tools=None, runtime_dir=None):
         if source.get('workspace_restricted') or (
                 isinstance(entries, dict) and source['backend_id'] in entries):
             native_connections.require_workspace(manifest, source['backend_id'], source['cwd'])
-    runner = dynamic_prelaunch(source)
+    runner = None if prepared else dynamic_prelaunch(source)
     if runner is not None:
         generate_plan(source, runner, tools=tools)
     plan = read(Path(state_dir) / 'launch.json')
@@ -678,7 +742,7 @@ def command(state_dir, name, *, tools=None, runtime_dir=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('validate', 'prepare', 'command', 'resume-prepare', 'resume'))
+    parser.add_argument('action', choices=('validate', 'prepare', 'command', 'launch', 'resume-prepare', 'resume'))
     for key in ('harness', 'backend', 'model', 'effort', 'manifest', 'runtime-dir', 'agent-name',
                 'project-key', 'generation', 'cwd', 'parent-agent', 'standalone', 'mcp-config', 'prompt-file', 'state', 'helper-model', 'url-key'):
         parser.add_argument('--' + key)
@@ -693,6 +757,10 @@ def main():
                       args.url_index, None, args.url_key, args.dsh_approval_mode)
         elif args.action == 'prepare':
             print(prepare(args))
+        elif args.action == 'launch':  # Both steps of a new child in one process: its folder, then its command.
+            state_dir = prepare(args, launching=True)
+            invocation = command(state_dir, args.agent_name, runtime_dir=args.runtime_dir, prepared=True)
+            print(state_dir, invocation, sep='\n')
         elif args.action == 'resume-prepare':
             print(prepare_resume(args.runtime_dir, args.agent_name, args.project_key))
         elif args.action == 'resume':
@@ -713,7 +781,7 @@ def main():
                 # but leave the actual selection error in the launcher log.
                 reason = 'unsupported_mcp_selection'
                 detail = str(error)
-        message = 'Harness ' + args.action + ' failed: ' + reason
+        message = 'Harness ' + ('prepare' if args.action == 'launch' else args.action) + ' failed: ' + reason
         if (args.harness in HARNESSES and reason in {'runtime_not_prepared', 'plain_generation_required',
                 'runtime_version_mismatch', 'thin_config_unavailable', 'harness_not_enabled', 'FileNotFoundError'}):
             message += (f'. Install or repair {args.harness}. '

@@ -30,6 +30,14 @@ from test_codex_transcript_prefers_session_index import _compress
 from test_legacy_default_tmux_compatibility import native_default  # noqa: F401 (fixture)
 
 
+def _clear_roster_caches():
+    server.invalidate_display_reuse()
+    for cache in (server._STOPPED_BINDINGS, server._FINISHED_CARDS, server._FINISHED_HARNESS_METADATA,
+                  server._ROSTER_HISTORY_FILES, server._FINISHED_CLAUDE_CWDS, server._FINISHED_RESUME,
+                  server._FINISHED_PERMISSION_CONTROLS, server._LEGACY_CHILD_DISPLAY):
+        cache.invalidate()
+
+
 @pytest.fixture
 def roster_world(tmp_path, monkeypatch):
     def create(stopped, running=8):
@@ -419,7 +427,7 @@ def test_mixed_http_benchmark(mixed_roster, http, monkeypatch, caplog):
     if not profile:
         counts = dict.fromkeys(counts, 3)
     _, runtime, _, sessions, names = mixed_roster(counts)
-    server.invalidate_display_reuse()
+    _clear_roster_caches()
     negatives = names["claude-code"][1::4][:24] if profile else ()
     if negatives:
         prime_claude_no_history(runtime, negatives, monkeypatch)
@@ -678,7 +686,7 @@ def test_stopped_enrichment_returns_independent_nested_values(mixed_roster, http
     expected = named_rows(original)
     for cold in (True, False):
         if cold:
-            server.invalidate_display_reuse()
+            _clear_roster_caches()
         rows = {row["name"]: row for row in server.build_agents()}
         assert rows == expected
         browser = rows[claude]["permission_controls"]["browser_use"]
@@ -832,7 +840,7 @@ def test_retired_claude_retains_bounded_search_evidence_and_releases_it(mixed_ro
     fresh.touch()
     for i in range(613 - 26):
         (transcripts / f"filler-{i:04d}.jsonl").write_text("{}\n")
-    server.invalidate_display_reuse()
+    _clear_roster_caches()
     inventory_refs = set()
     inventory = server._claude_transcript_file_versions
 
@@ -864,7 +872,7 @@ def test_retired_claude_retains_bounded_search_evidence_and_releases_it(mixed_ro
     assert negatives[1] not in server._TPATH_CACHE
     assert all(len(hit.negative_search.scores) <= 200 for hit in server._TPATH_CACHE.values())
     assert server._claim_transcript(str(fresh), negatives[0], 1, exact=True)
-    server.invalidate_display_reuse()
+    _clear_roster_caches()
     gc.collect()
     assert not server._TPATH_CACHE
     assert server._TPATH_OWNER == {str(fresh): (negatives[0], 1, True)}
@@ -934,13 +942,52 @@ def test_stopped_claude_rechecks_launch_settings_mail_and_permission_catalog(mix
     def row():
         return named_rows(http())[name]
 
+    calls = []
+    original = server._resume_capability_for_row
+
+    def counted(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_resume_capability_for_row", counted)
+    tools = server._child_tools_module()
+    reads = []
+    load = tools._load_claude_settings
+
+    def read(path):
+        reads.append(path)
+        return load(path)
+
+    monkeypatch.setattr(tools, "_load_claude_settings", read)
     current = row()
     assert (current["resume_capability"], current["resume_mode"], current["browser_use"]) == ("ready", "mail", False)
+    assert reads.count(str(settings)) == 1
+
+    def graph_capability():
+        server._RESUME_CAPABILITY_CACHE.clear()
+        return original(name, "claude-code", category="retired")
+
+    # NETWORK shares the roster's parsed settings instead of reading them per row.
+    reads.clear()
+    assert graph_capability() == "ready" and not reads
+    calls.clear()
+    private_json(actual, {"mcpServers": {"fixture-tool": executable}, "numStartups": 17})
+    assert row()["resume_capability"] == "ready"
+    assert not calls
+    private_json(actual, {"projects": {current["cwd"]: {"mcpServers": {"fixture-tool": executable}}}})
+    assert row()["resume_capability"] == "ready"
+    private_json(actual, {"projects": {current["cwd"]: {"mcpServers": {}}}})
+    assert row()["resume_capability"] == "config_unrestorable"
+    actual.write_text("{")
+    assert row()["resume_capability"] == graph_capability() == "config_unrestorable"
+    private_json(actual, {"mcpServers": {"fixture-tool": executable}})
+    assert row()["resume_capability"] == graph_capability() == "ready"
     assert current["permission_controls"]["browser_use"]["options"] == ["off", "personal"]
     if sys.platform != "darwin":
         assert "view" in current["permission_controls"]["computer_use"]["unavailable"]
     catalog["claude-code"] = ["off", "temporary"]
     private_json(actual, {"mcpServers": {"fixture-tool": executable, "cua-driver": executable}})
+    assert http("/api/annotate", body={"name": name, "role": "Reviewer"})["ok"]
     current = row()
     assert current["permission_controls"]["browser_use"]["options"] == ["off", "temporary"]
     assert "unavailable" not in current["permission_controls"]["computer_use"]
@@ -959,6 +1006,94 @@ def test_stopped_claude_rechecks_launch_settings_mail_and_permission_catalog(mix
     unbound = row()
     assert unbound["history_binding"] == "unbound"
     assert unbound["resume_capability"] == "verification_required"
+
+
+def _post_and_read(http, name):
+    assert http("/api/annotate", body={"name": name, "role": "Reviewer"})["ok"]
+    return named_rows(http())[name]
+
+
+def test_stopped_codex_hook_grace_expires(mixed_roster, http, monkeypatch):
+    *_, names = mixed_roster({"codex-cli": 1}, running=0)
+    name = names["codex-cli"][0]
+    launch = Path(server.CODEX_LAUNCH_DIR) / "1.json"
+    now = time.time()
+    private_json(launch, dict(json.loads(launch.read_text()), expected_at=now,
+                              claimed_session_id=None, receipt_id=None))
+    assert named_rows(http())[name]["history_binding_reason_code"] == "awaiting_hook"
+    monkeypatch.setattr(server.time, "time", lambda: now + server.CODEX_BINDING_GRACE_SECONDS + 1)
+    assert _post_and_read(http, name)["history_binding_reason_code"] == "hook_not_observed"
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_stopped_codex_finds_relocated_history_after_gap(mixed_roster, http, archive):
+    _, runtime, _, _, names = mixed_roster({"codex-cli": 1}, running=0)
+    name = names["codex-cli"][0]
+    index = runtime / "session_index" / "1.json"
+    receipt = json.loads(index.read_text())
+    original = Path(receipt["transcript_path"])
+    plain = original.read_bytes()
+    original.unlink()
+    if archive:
+        target = original.with_suffix(".jsonl.zst")
+        preferred = original
+    else:
+        preferred = runtime / "child-agents" / f"{name}.codex-home" / "sessions" / original.name
+        private_json(index, dict(receipt, transcript_path=str(preferred)))
+        target = runtime.parent / "codex" / "sessions" / original.name
+        target.parent.mkdir()
+    assert named_rows(http())[name]["resume_capability"] == "no_history"
+    target.write_bytes(_compress(plain) if archive else plain)
+    row = _post_and_read(http, name)
+    assert row["transcript_path"] == str(target)
+    assert row["resume_capability"] == "ready"
+    # The preferred path can come back while the fallback still exists.
+    preferred.parent.mkdir(parents=True, exist_ok=True)
+    preferred.write_bytes(plain)
+    assert _post_and_read(http, name)["transcript_path"] == str(preferred)
+
+
+def test_stopped_codex_checks_configured_cli_once_per_poll(mixed_roster, http, monkeypatch):
+    _, runtime, _, _, names = mixed_roster({"codex-cli": 8}, running=0)
+    root = runtime.parent
+    (root / "bin" / "codex").unlink()
+    monkeypatch.setenv("PATH", os.defpath)
+    monkeypatch.setenv("HOME", str(root))
+    monkeypatch.setenv("AGENTSTACK_HOOKS_DIR", str(Path(__file__).resolve().parents[1] / "hooks"))
+    monkeypatch.setenv("AGENTSTACK_CHILD_SHELL", "/bin/bash")
+    monkeypatch.delenv("AGENTSTACK_CODEX_BIN", raising=False)
+    monkeypatch.setenv("AGENTSTACK_HOME", str(root))
+    name = names["codex-cli"][0]
+    assert named_rows(http())[name]["resume_capability"] == "cli_missing"
+    binary = root / "custom-codex"
+    binary.write_text("#!/bin/sh\necho codex-cli 0.156.0\n")
+    binary.chmod(0o700)
+    (root / "env.sh").write_text(f"export AGENTSTACK_CODEX_BIN={binary}\n")
+    calls, available = [], server._codex_resume_available
+    monkeypatch.setattr(server, "_codex_resume_available", lambda path: calls.append(path) or available(path))
+    assert _post_and_read(http, name)["resume_capability"] == "ready"
+    assert calls == [str(root)]
+    binary.unlink()
+    assert _post_and_read(http, name)["resume_capability"] == "cli_missing"
+    assert len(calls) == 2
+
+
+def test_stopped_claude_rechecks_launch_under_original_id(mixed_roster, http):
+    _, runtime, _, _, names = mixed_roster({"claude-code": 1}, running=0)
+    name = names["claude-code"][0]
+    receipt = json.loads((runtime / "session_index" / "1.json").read_text())
+    path = Path(receipt["transcript_path"])
+    old = "aaaaaaaa-1111-4222-8333-000000000001"
+    source = {"type": "derived-from", "sessionId": receipt["session_id"], "sessions": [{"id": old}]}
+    path.write_text(json.dumps(source) + "\n" + path.read_text())
+    path.with_name(old + ".jsonl").write_text(json.dumps({"type": "user", "sessionId": old}) + "\n")
+    launch = runtime / "child-agents" / f"{name}.claude-launch.{old}.json"
+    before = _post_and_read(http, name)
+    launch.write_text("{")
+    launch.chmod(0o600)
+    assert _post_and_read(http, name) != before
+    launch.unlink()
+    assert _post_and_read(http, name) == before
 
 
 def test_stopped_codex_rechecks_launch_receipt_and_cli(mixed_roster, http, monkeypatch):
@@ -991,22 +1126,51 @@ def test_stopped_codex_rechecks_launch_receipt_and_cli(mixed_roster, http, monke
     assert row()["resume_capability"] == "cwd_missing"
 
 
-def test_stopped_codex_child_rechecks_shared_tools_config_and_browser_probe(mixed_roster, http, monkeypatch):
-    _, runtime, _, _, names = mixed_roster({"codex-cli": 1}, running=0)
-    name = names["codex-cli"][0]
+def test_temporary_browser_probe_is_shared_only_within_one_roster(mixed_roster, http, monkeypatch):
+    _, runtime, _, _, names = mixed_roster({"codex-cli": 3}, running=0)
+    pair = names["codex-cli"][::2]
+    for aid, name in zip((1, 3), pair):
+        tools_record = _retained_codex_tools(runtime, name, aid)
+        private_json(tools_record, {
+            "version": 1, "base": "default", "tools": {"browser_mode": "temporary"}})
+    tools = server._child_tools_module()
+    probes = []
+
+    def browser(*args):
+        if not args:  # The separate permission catalog supplies home and browser.
+            probes.append(available)
+        if not available:
+            raise tools.ToolsError("Temporary browser unavailable")
+        return {"command": "npx"}, []
+
+    monkeypatch.setattr(tools, "_temporary_browser_runtime", browser)
+    for available in (True, False, True):
+        probes.clear()
+        rows = named_rows(http())
+        assert [rows[n]["resume_capability"] for n in pair] == ["ready" if available else "config_unrestorable"] * 2
+        assert probes == [available]
+
+
+def _retained_codex_tools(runtime, name, aid):
     children = runtime / "child-agents"
-    receipt = runtime / "session_index" / "1.json"
+    receipt = runtime / "session_index" / f"{aid}.json"
     record = json.loads(receipt.read_text())
     private_json(receipt, dict(record, launch_origin="child", codex_mcp_profile="inherit"))
     now = datetime.fromtimestamp(time.time(), timezone.utc)
     private_json(children / f"{name}.json", {
-        "agent_name": name, "agent_id": 1, "project_key": str(runtime.parent), "program": "codex-cli",
+        "agent_name": name, "agent_id": aid, "project_key": str(runtime.parent), "program": "codex-cli",
         "launch_origin": "child", "provider": "codex", "schema_version": 1, "codex_mcp_profile": "inherit",
         "registration_token": "fixture-token", "parent_agent": "FixtureParent",
         "retired_at": now.isoformat(), "resume_expires_at": (now + timedelta(days=30)).isoformat(),
     })
     (children / f".{name}.resume.lock").touch(mode=0o600)
-    tools_record = children / f"{name}.tools.json"
+    return children / f"{name}.tools.json"
+
+
+def test_stopped_codex_child_rechecks_shared_tools_config_and_browser_probe(mixed_roster, http, monkeypatch):
+    _, runtime, _, _, names = mixed_roster({"codex-cli": 1}, running=0)
+    name = names["codex-cli"][0]
+    tools_record = _retained_codex_tools(runtime, name, 1)
     private_json(tools_record, {"version": 1, "base": "default", "tools": {"mcp": ["fixture-tool"]}})
     config = runtime.parent / "codex" / "config.toml"
 
@@ -1550,6 +1714,53 @@ NEUTRAL_POSTS = {"/api/wsl-anchor/lease": {"id": "fixturepage1"},
                  "/api/jserr": {"where": "fixture", "msg": "synthetic"}}
 
 
+def test_post_reuses_only_unchanged_stopped_cards(mixed_roster, http, monkeypatch):
+    db, _, _, sessions, names = mixed_roster(
+        dict.fromkeys(("claude-code", "codex-cli", "dsh", "hermes", "antigravity"), 3), running=1)
+    built, card = set(), server._agent_card_fields
+
+    def record(row, *args, **kwargs):
+        built.add(row["name"])
+        return card(row, *args, **kwargs)
+
+    monkeypatch.setattr(server, "_agent_card_fields", record)
+    name = names["claude-code"][0]
+    live = next(iter(sessions))
+    before = named_rows(http())
+
+    def after_post(role):
+        built.clear()
+        assert http("/api/annotate", body={"name": name, "role": role, "group": role})["ok"]
+        rows = named_rows(http())
+        assert rows[name]["annot"]["role"] == rows[name]["annot"]["group"] == role
+        assert live in built
+        assert built <= {live, name}
+        return rows[name]
+
+    def update(statement):
+        with closing(sqlite3.connect(db)) as con, con:
+            # The fixture DB shares the native agents' cwd. A disk journal
+            # would change that directory's version on every write.
+            con.execute("PRAGMA journal_mode=MEMORY")
+            con.execute(statement, (name,))
+
+    assert after_post("Review")["category"] == "retired"
+    update("UPDATE agents SET retired_at=NULL WHERE name=?")
+    sessions[name] = dict(sessions[live], session_id="$9")
+    assert after_post("Resume")["running"]
+    sessions.pop(name)
+    update("UPDATE agents SET retired_at=last_active_ts WHERE name=?")
+    assert after_post("Retire")["category"] == "retired"
+    update("UPDATE agents SET id=99, task_description='New owner' WHERE name=?")
+    current = after_post("Reused")
+    assert current["task"] == "New owner"
+    assert before[name]["transcript_path"] and current["transcript_path"] is None
+    update("UPDATE agents SET name='Renamed' WHERE name=?")
+    assert http("/api/annotate", body={"name": "Renamed", "role": "New"})["ok"]
+    renamed = named_rows(http())
+    assert name not in renamed and renamed["Renamed"]["annot"]["role"] == "New"
+
+
 @pytest.mark.parametrize("path", NEUTRAL_POSTS)
 def test_a_post_that_changes_no_agent_keeps_the_roster_cached(mixed_roster, http, monkeypatch, path):
     db, runtime, _, _, names = mixed_roster(
@@ -1591,14 +1802,14 @@ def test_a_post_that_changes_no_agent_keeps_the_roster_cached(mixed_roster, http
     assert after[name]["annot"]["role"] == "Changed role"
     assert (after[name]["task"], after[name]["category"]) == ("Changed task", "gone")
     assert after[name] != before[name] and name in built
-    server.invalidate_display_reuse()
+    _clear_roster_caches()
     assert roster() == after
 
 
 @pytest.mark.parametrize("path", ["/api/jump", "/api/kill", "/api/exit", "/api/annotate", "/api/agent-role",
                                   "/api/spawn", "/api/reactivate", "/api/connection-efforts",
                                   "/api/browser-prefs", "/api/peer-style", "/api/unknown"])
-def test_every_other_post_still_empties_the_roster_caches(http, monkeypatch, path):
+def test_every_other_post_still_invalidates_the_roster_answer(http, monkeypatch, path):
     calls = []
     monkeypatch.setattr(server, "invalidate_display_reuse", lambda: calls.append(1))
     try:
@@ -1639,15 +1850,18 @@ def test_stopped_rows_stay_cached_when_the_running_codex_catalog_changes(mixed_r
         cached = roster()
         assert set(built) == uncached
         assert cached[pane]["model_id"] == expected
-        server.invalidate_display_reuse()
+        _clear_roster_caches()
         assert roster() == cached
         assert set(sum(names.values(), [])) <= set(built)
         roster()
 
 
-def test_six_hundred_stopped_agents_reuse_cards_and_read_settings_once(roster_world, monkeypatch, caplog):
+# Pull requests run this file on Ubuntu only, so the macOS branches are checked there too.
+@pytest.mark.parametrize("platform", sorted({sys.platform, "darwin"}))
+def test_six_hundred_stopped_agents_reuse_cards_and_read_settings_once(roster_world, monkeypatch, caplog, platform):
     _, runtime, _, _ = roster_world(600)
-    server.invalidate_display_reuse()
+    monkeypatch.setattr(sys, "platform", platform)
+    _clear_roster_caches()
     card = server._agent_card_fields
     calls = []
 
@@ -1670,7 +1884,8 @@ def test_six_hundred_stopped_agents_reuse_cards_and_read_settings_once(roster_wo
         cold = json.loads(server._AgentsAnswer(30).body(""))
         cold_elapsed = time.perf_counter() - start
         assert len(cold["agents"]) == 608 and calls.count(False) == 600
-        assert len(config_reads) == (0 if sys.platform == "darwin" else 1)
+        # Every platform needs the MCP definitions for the resume forecast: one read for all 600.
+        assert config_reads == [os.environ["AGENTSTACK_CLAUDE_JSON"]]
 
         warm_elapsed = []
         for i in range(3):
@@ -1794,12 +2009,12 @@ def test_stopped_bindings_reuse_and_refresh_when_files_or_wal_change(mixed_roste
 def test_cached_full_and_live_match_uncached_agents(mixed_roster, http):
     """Both full and scope=live payloads match an uncached build exactly."""
     mixed_roster({"claude-code": 2, "codex-cli": 2, "dsh": 2, "hermes": 2, "antigravity": 2}, running=2)
-    server.invalidate_display_reuse()
+    _clear_roster_caches()
     full_cold = http()
     full_warm = http()
     assert full_warm["agents"] == full_cold["agents"]
 
-    server.invalidate_display_reuse()
+    _clear_roster_caches()
     live_cold = http("/api/agents?scope=live")
     live_warm = http("/api/agents?scope=live")
     assert live_warm["agents"] == live_cold["agents"]
@@ -1924,3 +2139,75 @@ def test_stopped_bindings_survive_unrelated_mail_write_and_reflect_stop_resume(m
     after_resume = named_rows(http())
     assert after_resume[stopped_name]["running"] is True
     assert after_resume[stopped_name]["category"] == "agent"
+
+
+@pytest.mark.parametrize("instance", [False, True])
+def test_the_phone_reads_the_same_graph_without_edges_or_resume_checks(mixed_roster, http, monkeypatch, instance):
+    """The Reader's snapshot is unchanged for every harness, running or stopped."""
+    from dashboard import mobile_projection
+
+    programs = ("claude-code", "codex-cli", "antigravity", "dsh", "hermes")
+    db, runtime, _, sessions, names = mixed_roster(dict.fromkeys(programs, 3), running=5)
+    monkeypatch.setattr(server, "_roster_runtime", lambda *_: {"act_state": "ask", "work_disp": "2m03s"})
+    monkeypatch.setattr(server, "_agent_process_alive", lambda *_: True)
+    live = dict(zip(sessions, programs))
+    old = names["codex-cli"][0]
+    with sqlite3.connect(db) as con:
+        for name, program in live.items():
+            con.execute("UPDATE agents SET program=?, retired_at=NULL WHERE name=?", (program, name))
+        # The roster stops at 30 days. Only the graph still names this agent.
+        con.execute("UPDATE agents SET inception_ts='2020-01-01T00:00:00+00:00', "
+                    "last_active_ts='2020-01-02T00:00:00+00:00' WHERE name=?", (old,))
+        ids = dict(con.execute("SELECT name, id FROM agents"))
+        parent, child = names["claude-code"][0], names["dsh"][0]
+        con.execute("UPDATE agents SET inception_ts='2021-01-01T00:00:00+00:00' WHERE name=?", (parent,))
+        con.execute("INSERT INTO messages SELECT 1, 1, ?, 'Task', 'Body', last_active_ts, 'high' "
+                    "FROM agents WHERE name=?", (ids[parent], child))
+        con.execute("INSERT INTO message_recipients VALUES (1, ?, 'to')", (ids[child],))
+    if instance:
+        enable_instance_scope(db, monkeypatch)
+        uid = "11111111-2222-4333-8444-555555555555"
+        with sqlite3.connect(db) as con:
+            con.execute("UPDATE mail_instances SET instance_id=?", (uid,))
+        monkeypatch.setattr(server, "_INSTANCE_SCOPE", server._SCOPE_API["InstanceScope"](
+            server._project_key(), frozenset(), uid))
+    monkeypatch.syspath_prepend(server.HERE)
+    import graph_data
+    for key, value in {"DB_PATH": str(db), "RUNTIME_DIR": str(runtime),
+                       "PROJECT_HUMAN_KEY": server._project_key(), "_live_parents": dict}.items():
+        monkeypatch.setattr(graph_data, key, value)
+    monkeypatch.setattr(server, "_GRAPH_CACHE", {})
+    monkeypatch.setattr(server, "_GRAPH_REUSE", server._DisplayReuse(4.0))
+    full = http("/api/graph?all=1")
+    monkeypatch.setattr(server, "_GRAPH_CACHE", {})
+    with monkeypatch.context() as light:
+        light.setattr(server, "_resume_capability", lambda *_a, **_k: pytest.fail("the phone shows no resume state"))
+        reader = http("/api/graph?all=1&reader=1")
+    assert full["edges"] and full["spawn"] == [{"source": parent, "target": child, "type": "spawn"}]
+    assert reader["edges"] == []
+
+    agents = http("/api/agents")
+    mail = {"status": "available", "window": "all", "scope": "a" * 32, "edges": [], "events": [],
+            "events_truncated": False, "edges_truncated": False, "degraded": False}
+    if instance:
+        mail.update({key: full[key] for key in ("scope_mode", "mail_instance_id")})
+
+    def snapshot(graph, roster):
+        def fetch(key):
+            answer = {"agents": roster, "graph": graph}.get(key, mail)
+            if answer is None:
+                raise OSError("the roster did not answer")
+            return answer
+        return mobile_projection.SnapshotStore(fetch, clock=lambda: server.time.time()).snapshot("all")
+
+    for roster in (agents, None):
+        shown = snapshot(reader, roster)
+        assert shown == snapshot(full, roster)
+        if instance and roster is None:
+            continue  # Without a roster the phone cannot match the instance.
+        rows = {row["name"]: row for row in shown["agents"]}
+        assert set(rows) == set(live) | {name for group in names.values() for name in group}
+        assert [rows[name]["harness"] for name in live] == ["claude", "codex", "antigravity", "dsh", "hermes"]
+        assert instance or all(rows[name]["act_state"] == "ask" for name in live)
+        assert rows[old]["retired"] and len(shown["graph"]["spawn"]) == 1
+    assert old not in named_rows(agents)

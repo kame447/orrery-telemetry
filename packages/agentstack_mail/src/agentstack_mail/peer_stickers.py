@@ -179,22 +179,25 @@ def _remaining(deadline, limit):
 
 
 def _post_bridge(desc, data, sender, request, deadline=None):
+    color = f"Color: {data['color']}." if "color" in data else ""
     fields = {
         "sender": sender,
         "request": request,
         "question": data["question"],
-        "detail": _with_notice(
-            data["detail"],
-            "Windows stickers cannot open files." if "file" in data else "",
-            f"Color: {data['color']}." if "color" in data else "",
-        ),
+        "detail": _with_notice(data["detail"], color),
     }
+    if "file" in data:
+        fields["file"] = data["file"]
     if desc.get("sync") == 1 and "sync" in data:
         fields["sync"] = data["sync"]
     if "created" in data:
         fields["created"] = data["created"]
     result = _bridge_exchange(desc, fields, deadline)
     # Older bridges reject unknown fields before displaying or claiming the card.
+    if result == {"status": "invalid"} and "file" in fields:
+        del fields["file"]
+        fields["detail"] = _with_notice(data["detail"], "Windows stickers cannot open files.", color)
+        result = _bridge_exchange(desc, fields, deadline)
     if result == {"status": "invalid"} and "created" in fields:
         del fields["created"]
         result = _bridge_exchange(desc, fields, deadline)
@@ -400,12 +403,27 @@ def _send_bridge(runtime, data, database_url, *, peer, deadline=None):
     return {"status": status}
 
 
+def _in_words_of(data, japanese, english):
+    """A notice becomes card text, so write it in the question's language."""
+    return japanese if re.search("[\u3040-\u30ff\u4e00-\u9fff]", data["question"] + (data["detail"] or "")) else english
+
+
+CHOICES = re.compile(r'''(?:.*[^A-Za-z0-9_*/`"'“‘「『（(\[\-])?(Pick (?:one|any)[:：]\s*[^\s|｜][^|｜]*[|｜].*[^…])''', re.IGNORECASE)
+
+
 def _with_notice(detail, *messages):
     notice = " ".join(filter(None, messages))
     if not notice or not detail:
         return notice or detail
     available = 240 - len(notice) - 1
     if len(detail) > available:
+        # Choices close the detail and become buttons. Shorten only the words before them.
+        choices = CHOICES.fullmatch(detail)
+        if choices:
+            available -= len(choices[1]) + 1
+            if available < 1:
+                return detail
+            return f"{notice} {detail[:available - 1]}… {choices[1]}"
         detail = detail[:available - 1] + "…"
     return notice + " " + detail
 
@@ -423,6 +441,8 @@ def send(runtime: PeerMailRuntime | None, sender, request_id, question, detail, 
          file=None, color=None, database_url=None):
     data = dict(kind=KIND, sender=sender.name, id=sender.id, request=request_id, question=question, detail=detail)
     if not _valid(data) or (file is not None and not _local_path(file)):
+        if not (_plain(question, 120) and (detail is None or _plain(detail, 240))):
+            return {"status": "invalid", "reason": "question (120 characters) and detail (240) take one plain line each"}
         return {"status": "invalid"}
     if color is not None:
         if color not in COLORS:
@@ -464,7 +484,22 @@ def send(runtime: PeerMailRuntime | None, sender, request_id, question, detail, 
 LEDGER_COLUMNS = {
     "operation_revision": "INTEGER", "operation_digest": "TEXT",
     "display_status": "TEXT NOT NULL DEFAULT 'unconfirmed'",
+    "file": "TEXT",
 }
+
+
+# The path stays only while its sticker can be answered. The database clears it,
+# so no caller and no earlier version of Mail can leave one behind.
+_GONE = "BEGIN UPDATE sticker_requests SET file=NULL WHERE file IS NOT NULL AND "
+LEDGER_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS sticker_file_resolved AFTER UPDATE OF state ON sticker_requests "
+    f"WHEN NEW.state!='pending' {_GONE} handle=NEW.handle; END",
+    "CREATE TRIGGER IF NOT EXISTS sticker_file_sender "
+    "AFTER UPDATE OF retired_at,registration_token,credential_generation ON agents "
+    "WHEN NEW.retired_at IS NOT NULL OR NEW.registration_token IS NULL "
+    f"OR NEW.credential_generation IS NOT OLD.credential_generation {_GONE} sender_id=NEW.id; END",
+    f"CREATE TRIGGER IF NOT EXISTS sticker_file_deleted AFTER DELETE ON agents {_GONE} sender_id=OLD.id; END",
+)
 
 
 def ledger_migrations(columns):
@@ -496,6 +531,8 @@ def _record_request(path, sender, data) -> int | str:
         columns = {r[1] for r in db.execute("PRAGMA table_info(sticker_requests)")}
         for statement in ledger_migrations(columns):
             db.execute(statement)
+        for statement in LEDGER_TRIGGERS:
+            db.execute(statement)
         db.execute("CREATE INDEX IF NOT EXISTS sticker_time ON sticker_requests(created)")
         db.execute("CREATE INDEX IF NOT EXISTS sticker_pending ON sticker_requests(state,revision)")
         key = (identity[0], sender.id, data["request"])
@@ -514,11 +551,11 @@ def _record_request(path, sender, data) -> int | str:
             return "rate_limited"
         row = db.execute("""INSERT INTO sticker_requests
             (origin_instance,sender_id,request_id,generation,sender_name,digest,handle,revision,
-             created,question,detail,color)
+             created,question,detail,color,file)
             VALUES (?,?,?,?,?,?,?,(SELECT coalesce(max(revision),0)+1 FROM sticker_requests),
-                    unixepoch(),?,?,?) RETURNING created""",
+                    unixepoch(),?,?,?,?) RETURNING created""",
             (*key, sender.credential_generation, sender.name, digest, secrets.token_hex(16),
-             data["question"], data["detail"], data.get("color", "gold"))).fetchone()
+             data["question"], data["detail"], data.get("color", "gold"), data.get("file"))).fetchone()
         return row[0]
 
 
@@ -567,7 +604,8 @@ def _remote(runtime, peer, data, deadline):
         if not remote["sync"]:
             return {"status": "id_conflict"}
     if remote.pop("file", None) is not None:
-        remote["detail"] = _with_notice(data["detail"], "Remote stickers cannot open sender files.")
+        remote["detail"] = _with_notice(data["detail"], _in_words_of(
+            data, "［添付はスマホの付箋でも開けます］", "[Open the attachment in phone stickers too]"))
     try:
         status = runtime.client.deliver(peer, remote, deadline=deadline).get("status")
         # Legacy receivers reject extra fields before claiming a receipt.
@@ -843,6 +881,9 @@ def _present(store, peer, data, deadline=None, *, runtime=None):
             item["color"] = data["color"]
         if peer:
             item["forwardedFrom"] = f"{data['sender']}@{peer}"
+            # Without the cockpit bridge the helper cannot offer a reply field.
+            item["detail"] = _with_notice(item["detail"], _in_words_of(
+                data, "［返事は Reader かスマホの付箋で］", "[Answer in Reader or phone stickers]"))
             status = _display(item)
         else:
             if "file" in data:

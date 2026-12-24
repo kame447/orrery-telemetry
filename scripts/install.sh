@@ -166,7 +166,7 @@ Options:
                          Print JSON cutover admission and exit before installing
   -y, --assume-yes       Pre-approve MCP/settings/managed-block prompts
   --dashboard-only       Tier0 footprint; install dashboard assets only
-  --with-mobile-push     Prepare optional phone notification dependencies (no permission or delivery)
+  --with-mobile-push     Get the phone notification parts now (Phone access gets them by itself)
   --scoped               Tier2 placeholder; no user-settings merge
   --enable-dsh           DeepSeek 表示と固定 dsh runtime を導入（子の起動なし）
   --enable-hermes        固定 Hermes を専用 managed root に導入（鍵なし）
@@ -3149,6 +3149,7 @@ PY
     # Stickers for raw/direct agents, which may not read their own token file.
     cp "$REPO_ROOT/bin/agentstack-sticker" "$BIN_DIR/agentstack-sticker"
     cp "$REPO_ROOT/bin/agentstack-idle-wait" "$BIN_DIR/agentstack-idle-wait"
+    cp "$REPO_ROOT/bin/orrery-find" "$BIN_DIR/orrery-find"
     # Phone access helper; it creates no launchd job until the person turns
     # Phone access on (in Settings or with `agentstack-mobile apply`).
     cp "$REPO_ROOT/bin/agentstack-mobile" "$BIN_DIR/agentstack-mobile"
@@ -3166,7 +3167,7 @@ PY
       "$BIN_DIR/agentstack-merge-claude-mcp" \
       "$BIN_DIR/agent-start" "$BIN_DIR/agent-start-codex" "$BIN_DIR/agentstack-reregister" "$BIN_DIR/agentstack-enroll" \
       "$BIN_DIR/agentstack-persistent" "$BIN_DIR/agentstack-persistent-deliver" \
-      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-sticker" "$BIN_DIR/agentstack-mobile" "$BIN_DIR/agentstack-idle-wait" \
+      "$BIN_DIR/agentstack-preregister-child" "$BIN_DIR/agentstack-await-reply" "$BIN_DIR/agentstack-sticker" "$BIN_DIR/orrery-find" "$BIN_DIR/agentstack-mobile" "$BIN_DIR/agentstack-idle-wait" \
       "$BIN_DIR/agentstack-codex-bootstrap" "$BIN_DIR/agentstack-resume" "$BIN_DIR/agentstack-purge-child-resume" "$BIN_DIR/agentstack-codex-setup" "$BIN_DIR/agentstack-claude-setup" \
       "$BIN_DIR/agentstack-mailctl" "$BIN_DIR/agentstack-peer-mail" "$BIN_DIR/agentstack-protected-roots"
   fi
@@ -5882,6 +5883,17 @@ PY
   SERVICE_PATH="$unit"
 }
 
+# Phone notifications need a few packages from the network. Get them only for a
+# person who uses Phone access (or asked with --with-mobile-push), and go on
+# without them when they cannot be had.
+prepare_mobile_push() {
+  local args=(--install "$INSTALL_DIR" --python "$PYTHON_BIN")
+  [[ "$WITH_MOBILE_PUSH" == true ]] || args+=(--if-phone-access)
+  [[ "$DRY_RUN" != true ]] || args+=(--dry-run)
+  "$PYTHON_BIN" -B "$REPO_ROOT/dashboard/mobile_push_install.py" "${args[@]}" || \
+    warn "the parts for phone notifications could not be fetched; everything else continues. When the network is back, turn Phone access off and on in Settings"
+}
+
 restart_mobile_relay() {
   [[ -e "$INSTALL_DIR/mobile.json" || -L "$INSTALL_DIR/mobile.json" ]] || return 0
   local args=(--install-dir "$INSTALL_DIR")
@@ -6809,12 +6821,7 @@ PY
   install_payload
   install_codex_plugin
   prepare_operator_capability
-  if [[ "$WITH_MOBILE_PUSH" == true ]]; then
-    local mobile_push_args=(--install "$INSTALL_DIR" --python "$PYTHON_BIN"
-      --requirements "$SCRIPT_DIR/mobile-push-requirements.txt")
-    [[ "$DRY_RUN" != true ]] || mobile_push_args+=(--dry-run)
-    "$PYTHON_BIN" "$SCRIPT_DIR/lib/mobile_push_install.py" "${mobile_push_args[@]}"
-  fi
+  prepare_mobile_push
   install_dsh_presentation
   install_managed_harnesses
   install_claude_skill_links

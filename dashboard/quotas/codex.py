@@ -66,6 +66,14 @@ class CodexQuotaProvider:
         if self.codex_home is not None and not self.codex_home.is_dir():
             raise ValueError("Codex account home must be a directory")
 
+    def credential_stamp(self) -> tuple[int, int, int] | None:
+        base = Path(os.environ.get("CODEX_HOME", "").strip() or "~/.codex").expanduser()
+        try:
+            st = (base / "auth.json").stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+
     def read(self) -> QuotaSnapshot:
         if not self.command:
             raise OSError("no usable Codex CLI found")

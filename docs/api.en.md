@@ -39,6 +39,7 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | GET | `/` | optional `?embed=1` | dashboard HTML |
 | GET | `/api/version` | none | `{name, version, api, session_action_revision, resume_target_proof, effort_change, connection_efforts, machine_resources, commit?, scope_mode, mail_instance_id?}` |
 | GET | `/api/spawn-names` | none | name / dir / provider catalog |
+| GET | `/api/model-load` | optional `name` | with `name`: the load that agent waits for, `{supported, load}`; without: models being loaded, `{loads}`. Keyless Local connections only |
 | GET | `/api/name-status` | `name` | exact identity status |
 | GET | `/api/suggest-name` | `scientist` | verified `Adjective-Scientist` (requested form; read-back from the registration response is authoritative for the actual registered name) |
 | GET | `/api/fs/dirs` | optional `path` | root-scoped child directories |
@@ -50,7 +51,8 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | GET / POST | `/api/computer-use` | Operator capability | [Launch permission](#computer-use-api) |
 | GET | `/api/unpushed-work` | `name` | One agent's unpushed work: folder names from its file reservations and commit counts, never paths. `known: false` when it has no reservation. Only a cockpit page on this computer may read it (standard Dashboard only) |
 | GET | `/api/agents/<name>/history-binding` | none | `{ok, agent}` (one agent's conversation-record binding, API 36) |
-| GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
+| POST | `/api/switch` | JSON | continues an agent under the same name on another provider |
+| GET | `/api/graph` | `days`, `all`, `reader`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |
 | GET | `/api/agent-history` | `name` or `names`, `hours`, `include_pane_states` | agent event timeline |
 | GET | `/api/edge-messages` | `a`, `b`, `limit` | messages between two agents |
@@ -65,7 +67,7 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | GET | `/portrait` | `name`, `hi` | PNG or fallback SVG |
 | GET | `/assets/<file>` | `.svg` / `.png` basename | static asset |
 | POST | `/api/jump` | `{session, open?, model?, base?, tools?, resume_expected?}` | open / focus / resume action |
-| POST | `/api/exit` | `{session}` | graceful exit action |
+| POST | `/api/exit` | `{session}` | graceful exit action. With `interrupt:false`, a working dsh or Hermes agent is refused instead of interrupted |
 | POST | `/api/kill` | `{session, mode}` | kill / retire action |
 | POST | `/api/annotate` | `{name, role?, group?, task?}` | saved annotation |
 | POST | `/api/peer-relay/<machine>/api/agent-role` | `{name, role}` | save or clear a peer agent's role (API 73) |
@@ -365,6 +367,7 @@ For running Claude Code and Codex CLI, the roster and graph prefer an observatio
 | `browser_use` | Boolean or `null` | Recorded browser selection or an enabled Chrome MCP configuration. Conversation-only Claude sessions use the choice for that launch. |
 | `parent_state` | `child`, `top`, or `null` | Explicit tmux parent metadata, records tied to the launch, or a verified persistent profile. |
 | `parent_agent` | Parent name or `null` | Populated for a child with a verified parent name. |
+| `open_stickers` | `{count, since}` or `null` | Unanswered stickers this agent sent, and the UTC epoch second of the oldest one. None waiting is `count: 0`, `since: null`. `null` means unreadable, not zero. Running rows carry it; a stopped row carries it only while a sticker is waiting. The sticker text is not included. If a running row from a paired computer lacks this field, that computer runs an earlier version. |
 
 The next roster refresh reports permission changes for `orrery-screen`. Other permissions describe launch configuration. Connection status and OS grants are outside this check.
 
@@ -543,9 +546,10 @@ The binding of one agent, which the cockpit's conversation-history reader confir
 
 ```bash
 curl -s http://127.0.0.1:8770/api/agents/AgentName/history-binding
+curl -s 'http://127.0.0.1:8770/api/agents/AgentName/history-binding?usage=1'
 ```
 
-Response:
+Response (without `?usage=1`):
 
 ```json
 {"ok":true,"agent":{"name":"AgentName","program":"claude-code","category":"agent","running":true,"created":1793775600,
@@ -553,12 +557,20 @@ Response:
  "history_session_id":"…","history_receipt_ts":"…","history_workspace":null}}
 ```
 
-- The response contains the fields shown above. API 56 adds `history_workspace`, which is `null` when no verified Antigravity workspace is available. See [conversation history binding](#conversation-history-binding-legacy-api-35) for field definitions
+- An agent that was switched from another provider also has `past_conversations`, its earlier conversations, oldest first. Each has an `id` and the binding fields above.
+- Without `?usage=1`, the response contains the existing fields only and does not scan the conversation. API 56 adds `history_workspace`, which is `null` when no verified Antigravity workspace is available. See [conversation history binding](#conversation-history-binding-legacy-api-35) for field definitions
+- Only when `?usage=1` is passed, `efficient_file_io` and `usage` are added (not added to `/api/agents`):
+  - `efficient_file_io`: the child launch selection (`true` / `false`), or `null` when absent, standalone, or unreadable
+  - `usage`: `{"available":true,"requests":12,"input_tokens":48567,"cache_read_tokens":12000,"cache_creation_tokens":2000,"source":"claude_transcript","reason":null}`. Supported: Claude (`claude_transcript`), Codex (`codex_rollout`), dsh (`dsh_session`), and Hermes (`hermes_state`; sums compression ancestors up to 64 links while excluding branches, resets, and subagents). Antigravity returns `unsupported_harness`
+  - `input_tokens` always **includes cache tokens** across all supported harnesses (`cache_read_tokens` and `cache_creation_tokens` give the breakdown). Claude subagent conversations live in separate files and are excluded
+  - When unbound, unsupported, unreadable, mismatched, oversized, or timed out, `available` is `false`, numeric fields are `null`, and `reason` holds a short code (`not_bound`, `unsupported_harness`, `unreadable`, `session_mismatch`, `too_large`, `timeout`). `0` only means confirmed zero, never unknown. Failed reads are not cached. Conversation text is never returned
 - A name that is not a live-roster row (retired, gone, warm-up, unregistered) or is malformed returns 404 `{"ok":false,"error":"agent_unavailable"}`
 - A read-only GET with the same Host/Origin handling as `/api/agents` (loopback). Fresh and global answer 404 `agent_unavailable` without a legacy judgement (in global, a failed operator admission before any route answers 503). The protected fresh history path is unchanged
 - Use it only when `api` is 36 or later; on any other failure (another 404, a 5xx, a transport failure) or with an older dashboard, confirm with `/api/agents?scope=live` as before
 
 ## GET `/api/graph`
+
+`reader=1` is for the phone relay. It skips work the phone does not use, so `edges` can be empty, each row's `act` can be 0, and `resume_capability` is absent. Everything else is the same.
 
 `topology_only=1` (or `true`) returns empty `nodes`, deduplicated directed `{source, target}` communication `edges`, the usual parent/child `spawn` relationships, and `topology_only: true` alongside `timestamp_diagnostics`, `degraded` and `ts`. The `all` / `days` selection matches the full graph. Communication never becomes evidence of parenthood. Per-node resume checks and runtime observations are omitted, so the cockpit can use it in its regular poll to keep showing who communicates with whom. When both flags are set, the `spawn_only=1` response takes precedence.
 
@@ -819,6 +831,21 @@ With `model`, a stopped child resumes the same conversation under the same name 
 - For an older model, Codex can offer a newer one and wait for a choice.
 - The status line in dsh's own terminal keeps the previous model name until the next resume.
 
+### Continue on another provider
+
+`agentstack-resume <name> --provider <provider> --model <model>` continues the conversation on another provider, with the same name, parent, Mail and folder. dsh and Hermes also need `--harness`. `--message` is what to say next. `--check-only` only shows how much would be sent and what would change. An open agent is closed first. The cockpit receives the command (port 8791, or `AGENTSTACK_COCKPIT_PORT`).
+
+- When only the model changes, on the same harness and provider, and the conversation fits in 80% of the new model's window, the same conversation is reopened. Nothing is left out (`whole` in the response is `true`). If the length of the conversation or the window is not known, the excerpt below is used.
+- Otherwise the next model gets the first message, the first Mail from the parent and then the newest messages, up to 20% of its window and at most 90 KB. Text that looks like a key becomes `[hidden]`. The rest can be read with `orrery-find --agent <name>`.
+- `changes` lists what changes: `reservations` (file reservations end), `tools` (the chosen tools are not carried over), `no_approval` (it acts without asking first; on Claude Code, that depends on the settings of that PC), `no_sandbox` (the present sandbox ends, or may end) and `message_unconfirmed` (it changed, but the message may not have arrived; only when the whole conversation is kept). When approval or a sandbox is lost, the command adds one line in the words of the screens: `No approval prompts` or `No sandbox`.
+- An agent that asks before acting, or has a sandbox, starts with the Workspace setting on dsh.
+- The screens and the command look first with `check_only`, and send the `seen` of that answer with the real request. Without `seen`, or when the conversation, the launch, the target, `changes` or `whole` differ from what was looked at, the request is refused and nothing is closed. When only the number of messages differs, the refusal has `count_only:true` and a new `seen` to send instead.
+- After a failed start the agent is opened again on its earlier conversation. The earlier record is never written to.
+- A working agent, or one with a half-written message, is refused and not closed. Its work is not interrupted.
+- Resident agents, and agents whose conversation record cannot be verified, cannot be switched.
+
+`POST /api/switch` is only the start step. It takes `session`, `history_session_id`, the target (`provider`, `harness`, `model`, `effort`, `url_index`, `url_key` and `dsh_approval_mode`, as in `/api/spawn`), `task` and `past` (the messages to carry, as an array). With `url_index` alone, the matching `url_key` is filled in. `whole:true` reopens the same conversation, sends `task` as a message and returns `arrived`. `check_only:true` starts nothing and returns `{ok, changes, past, request, window, same, held}`: `request` is the first Mail that the parent addressed to the agent (`sender`, `subject`, `body`) or `null`, `same` says that the conversation itself can be reopened, and `held` is the window of the model passed as `held`. An agent that is still open is refused.
+
 ### Approval settings in API 83
 
 **On this fork, new dsh agents default to Workspace when no mode is configured.** Full access is an explicit choice and lets tools write outside the workspace with the OS user's permissions. Existing conversations keep their saved mode. Older records without a mode resume in Workspace. Hermes defaults are unchanged.
@@ -947,7 +974,7 @@ The parent's machine requires a version of ORRERY Mail that supports `GET /v1/re
 
 Peer Mail `GET /v1/agents` and dashboard `GET /api/peer-snapshot` expose `parent_party` on child rows when a parent reference is available. For `{"name":"ParentAgent","machine_id":"peer-node-b"}`, `name` and `machine_id` match those fields on the parent's row in the snapshot. The same shape applies to parents on the child's machine.
 
-When fetching a peer's roster times out, `GET /api/peer-snapshot` keeps returning the previous roster as connected for up to 10 seconds after the last successful fetch, and tries again after three seconds. Authentication errors and refused connections show at once.
+When fetching a peer's roster times out, `GET /api/peer-snapshot` keeps returning the previous roster as connected for up to 10 seconds after the last successful fetch, and tries again after three seconds. When the peer accepts the connection and only its reply is slow, the reply gets up to eight seconds and the peer stays `state: connected` meanwhile. Without a reply in that time, the next request waits 15 seconds. A request that ends unanswered more than 45 seconds after the last reply makes the peer `degraded`. Once the roster is more than 10 seconds old it has `directory_stale: true` and cannot confirm a recipient. Authentication errors and refused connections show at once.
 
 For `POST /api/peer-relay/<machine>/api/agent-role`, use the target row's `peer_id` as `<machine>`. Send JSON such as `{"name":"WorkerAgent","role":"reviewer"}` to the local dashboard over loopback. It forwards the write over Peer Mail mTLS so the target dashboard saves the role. An empty string clears the role. The saved group and task are preserved. A successful request returns HTTP 200 and the same `annot` or `removed` response as `/api/annotate`. A missing agent returns HTTP 404, and requests from outside loopback return HTTP 403.
 
@@ -1251,6 +1278,10 @@ In an API 31 session (`configurable: true`), `GET /view/spawn` returns `launch_c
 `POST /view/spawn` accepts an optional `name` and passes it to the Dashboard's `POST /api/spawn`. The `name` takes the same form as in `POST /api/spawn`: 2–64 letters starting with a capital (such as `BoldCurie`). One hyphen may join a second part of the same form (`Bold-Curie`). That launch settles a name collision. Before it creates a receipt, the relay checks the choices against its own catalog. A harness, effort, Computer use mode, or Browser mode it does not offer, an unavailable My Browser, an ego lite sign-in without a profile, the older `browser: true` for a harness that offers neither Temporary nor My Browser, and a name, role, or tools with `configurable: false` are refused with 400 `{"error": "invalid_launch", "reason": "<reason>"}`. The `reason` is that machine's catalog sentence, and nothing is launched. Older clients read only `error`. When a relayed model chooses Computer use `off`, the relay passes `tools.screen_off: true` to the Dashboard.
 
 ### Launching a child on another machine as its parent
+
+New agent and `spawn_peer_child` work between paired PCs even when the destination has no `mobile.json`. After mutual TLS authentication, Mail forwards the launch catalog, folder queries, launch and receipt lookup to the destination's loopback Dashboard. Mail and Dashboard must share a HOME. Phone access stays off.
+
+Configured machines keep using the mobile relay. If Phone access or Send from phone is off, or the settings cannot be read, check Settings → Phone access on the destination. To launch without phone setup, update both Mail and Dashboard on the destination.
 
 Read `GET /api/peer-relay/{machine}/view/spawn` on the parent dashboard. Build the selection above with a new receipt, omit `parent`, and call the bound Mail tool `spawn_peer_child(peer=machine, launch=selection)`. It returns `status` (HTTP status) and `result` (launch receipt). If the response is lost, check `GET /api/peer-relay/{machine}/view/spawn/status?receipt=...` with the same receipt.
 

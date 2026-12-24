@@ -186,7 +186,7 @@ def graph_http(monkeypatch):
     monkeypatch.setattr(server, "_GRAPH_REUSE", server._DisplayReuse(4.0, lambda: now[0]))
     calls = []
     monkeypatch.setattr(server, "_graph_response",
-                        lambda days, show_all, spawn_only, topology_only: calls.append((days, show_all, spawn_only, topology_only)) or {"n": len(calls)})
+                        lambda days, show_all, spawn_only, _reader: calls.append((days, show_all, spawn_only)) or {"n": len(calls)})
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_port}"

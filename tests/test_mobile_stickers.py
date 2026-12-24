@@ -139,19 +139,16 @@ def test_phone_boundary(enabled, tmp_path):
             data=result.read()
             client.close()
             return result.status, data
-        status, data=request()
-        assert status==200 and b'Private' not in data
-        status, data=request(**{'X-ORRERY-Mobile-Demo-Mask':'1'})
-        assert status==200 and b'Private' in data
-        demo_state.clear()
-        status, data=request(**{'X-ORRERY-Mobile-Demo-Mask':'1'})
-        assert status==200 and b'Private' not in data
-        demo_state['on']=True
+        # Demo is about the screen that shows the text. This relay's own state changes nothing.
+        for state in ({'on':True},{'on':False},{}):
+            demo_state.clear();demo_state.update(state)
+            status, data=request()
+            assert status==200 and b'Private' in data
         for hdrs in (dict(Origin='https://wrong.test'),dict(Host='wrong.test'),{'Tailscale-User-Login':'wrong'}):
             status, data=request('/reply',**hdrs)
             assert status==403 and b'Private' not in data
         status, data=request('/reply')
-        assert status==(200 if enabled else 403) and b'Private' not in data
+        assert status==(200 if enabled else 403) and (b'Private' in data)==enabled
         if enabled:
             assert calls[-1][1]['text']=='実値'
 
@@ -187,7 +184,7 @@ def test_keyset_and_generation(tmp_path,monkeypatch):
         for i in range(52):
             if i and i%6==0:
                 conn.execute('UPDATE sticker_requests SET created=0')
-            value=dict(sender='Example',id=1,request=str(i),question='Question',detail=None,file='excluded')
+            value=dict(sender='Example',id=1,request=str(i),question='Question',detail=None,file='/example/excluded')
             assert peer_stickers._record_request(path,actor,value)>0
         first=notes.page(conn)
         conn.commit()
@@ -201,6 +198,10 @@ def test_keyset_and_generation(tmp_path,monkeypatch):
             client=authenticated(port,False)
             assert client.stickers('pending',key=request['key'])==dict(status=200,pending=True)
             assert client.stickers('pending',key='0'*32)==dict(status=200,pending=False)
+            # Only this signed loopback call names the path; the page has the file name.
+            assert client.stickers('file',key=request['key'])==dict(status=200,file='/example/excluded')
+            assert client.stickers('file',key='0'*32)==dict(status=200,file=None)
+            assert first['items'][0]['file']=='excluded'
         assert notes.page(conn,summary=True)['items'][0]['name']==''
         conn.commit()
         def dismiss(project, name, request_id, resolution):
@@ -288,6 +289,41 @@ def test_pinned_peer_sticker_transport(tmp_path,monkeypatch):
         _teardown_bridge_stack(stack)
 
 
+def test_the_cockpit_reads_one_stickers_file_and_no_question(tmp_path, monkeypatch):
+    from test_peer_relay_bridge import _make_bridge_stack, _teardown_bridge_stack, _http_req
+    stack = _make_bridge_stack(tmp_path, monkeypatch)
+    row = dict(origin_instance='a'*32, revision=11, name='Example', key='b'*32, question='Private question',
+               detail='Private detail', created=1, color='gold', file=dict(label='plan.md', ref='c'*32))
+    page = json.dumps(dict(status=200, revision=11, count=2, writable=True,
+                           items=[row, dict(row, revision=10, file=None)])).encode()
+    answer, asked = [200, 'application/json', page, {}, None], []
+    monkeypatch.setattr(server, '_mtls_peer_relay', lambda _cfg, _peer, method, target, *_a, **_k:
+                        asked.append((method, target)) or tuple(answer))
+    route = '/api/peer-relay/node-b/view/stickers'
+    try:
+        port = stack['dash_httpd'].server_port
+        status, _, body = _http_req(port, 'GET', route+'?before=12')[:3]
+        assert status == 200 and json.loads(body) == {'items': [
+            {k: row[k] for k in ('origin_instance', 'revision', 'name', 'file')}]}
+        assert json.loads(_http_req(port, 'GET', route+'?before=11')[2])['items'][0]['file'] is None
+        assert json.loads(_http_req(port, 'GET', route+'?before=9')[2]) == {'items': []}
+        assert asked[0] == ('GET', '/view/stickers?before=12')
+        # The list, answering and dismissing stay with the phone.
+        asked.clear()
+        for method, tail in [('GET', ''), ('GET', '?before=0'), ('GET', '?before=12&x=1'),
+                             ('POST', '/reply'), ('POST', '/dismiss')]:
+            assert _http_req(port, method, route+tail)[0] in (400, 403, 404), (method, tail)
+        assert not asked
+        phone = authenticated(port).peer_relay('GET', 'node-b', '/view/stickers?before=12')
+        assert phone[0] == 200 and b'Private question' in phone[2]
+        answer[2] = b'[]'
+        assert _http_req(port, 'GET', route+'?before=12')[0] == 502
+        answer[:3] = 403, 'application/json', b'{"error":"mail_only","reason":"x"}'
+        assert _http_req(port, 'GET', route+'?before=12')[0] == 403
+    finally:
+        _teardown_bridge_stack(stack)
+
+
 def test_summary_hitches_a_ride_on_roster(tmp_path, monkeypatch):
     from _dashboard_http_fixture import dashboard_http_fixture
     path=tmp_path/'fixture.db'
@@ -357,65 +393,39 @@ def test_push_retries_failed_fetch(env):
     assert len(env.state['calls'])==1 and env.service.sticker_revision==2
 
 
-def test_demo_summary_never_reuses_plaintext():
-    state={'on':False}
-    handler=SimpleNamespace(server=SimpleNamespace(mobile_can_send=lambda:True,
-        mobile_demo=SimpleNamespace(status=lambda:state)))
-    page=dict(items=[dict(name='Private',question='Private',detail='Private')])
-    assert 'Private' in str(relay.Handler._project_stickers(handler,page))
-    assert 'Private' not in str(relay.Handler._project_stickers(handler,page,summary=True))
-    state['on']=True
-    assert 'Private' not in str(relay.Handler._project_stickers(handler,page,summary=True))
-    assert 'Private' not in str(relay.Handler._project_stickers(handler,page,summary=True,partial_mask=True))
-    assert 'Private' not in str(relay.Handler._project_stickers(handler,page))
-    assert 'Private' in str(relay.Handler._project_stickers(handler,page,partial_mask=True))
-    state.clear()
-    assert 'Private' not in str(relay.Handler._project_stickers(handler,page,partial_mask=True))
+def test_snapshot_carries_sticker_counts_only():
+    snapshot = lambda window: {'sources': {'agents': {'status': 'available'}}}
+    srv = relay.make_server(relay.Config('owner@example.test', 'https://phone.example.ts.net'),
+                            store=SimpleNamespace(snapshot=snapshot), test_port=0)
+    srv.mobile_mail = SimpleNamespace(observe=lambda value: None, progress=lambda: {}, close=lambda: None)
+    srv.mobile_upstream.sticker_summary = dict(revision=3, count=1, origin_instance='b'*32, items=[dict(question='Private')])
+    with serving(srv) as port:
+        client = http.client.HTTPConnection('localhost', port)
+        client.request('GET', '/view/snapshot', headers={'Host': 'phone.example.ts.net', 'Tailscale-User-Login': 'owner@example.test'})
+        value = json.loads(client.getresponse().read())
+        client.close()
+    assert value['stickers'] == dict(revision=3, count=1, origin_instance='b'*32)
 
 
-def test_peer_stickers_demo_mask_header_boundary(tmp_path, monkeypatch):
+@pytest.mark.parametrize('demo', [{'on': True}, {'on': False}, {}], ids=['on', 'off', 'unreadable'])
+def test_peer_stickers_arrive_whole_in_any_demo_state(tmp_path, monkeypatch, demo):
     from test_peer_relay_bridge import _make_bridge_stack, _teardown_bridge_stack
     stack = _make_bridge_stack(tmp_path, monkeypatch)
     try:
-        upstream_port = stack['dash_httpd'].server_port
-        demo_state = {'on': True}
         cfg = relay.Config('owner@example.test', 'https://phone.example.ts.net',
-                           upstream_port=upstream_port, input_enabled=True, phone_policy_reviewed=True)
-        srv = relay.make_server(cfg, store=Store(), test_port=0,
-                                demo_client=SimpleNamespace(status=lambda: demo_state))
-        srv.mobile_upstream.sticker_bridge = notes.Bridge(cfg)
-        item = dict(key='a'*32, revision=1, created=100, name='PeerAgent',
-                    question='Peer Private', detail='Peer Detail', origin_instance='b'*32)
-        peer_item = [item]
-        orig_peer_relay = srv.mobile_upstream.peer_relay
-        def peer_relay_stub(method, machine, target, **kw):
-            status, ctype, raw, extra, head_len = orig_peer_relay(method, machine, target, **kw)
-            assert status == 200
-            assert 'x-orrery-mobile-demo-mask' not in {k.lower() for k in stack['recorded'][-1]['headers']}
-            return 200, 'application/json', json.dumps(dict(
-                origin_instance='b'*32, revision=1, count=1, items=peer_item, before=None)).encode(), [], None
-        srv.mobile_upstream.peer_relay = peer_relay_stub
+                           upstream_port=stack['dash_httpd'].server_port, input_enabled=True, phone_policy_reviewed=True)
+        srv = relay.make_server(cfg, store=Store(), test_port=0, demo_client=SimpleNamespace(status=lambda: demo))
+        item = dict(key='a'*32, revision=1, created=100, name='PeerAgent', question='Peer Private', detail='Peer Detail',
+                    file=dict(label='plan.md', ref='c'*32), origin_instance='b'*32)
+        page = dict(origin_instance='b'*32, revision=1, count=1, items=[item], before=None)
+        srv.mobile_upstream.peer_relay = lambda *a, **kw: (200, 'application/json', json.dumps(page).encode(), [], None)
         with serving(srv) as port:
-            def get_peer(**overrides):
-                headers = {'Host': 'phone.example.ts.net', 'Tailscale-User-Login': cfg.owner_login, **overrides}
-                con = http.client.HTTPConnection('localhost', port)
-                con.request('GET', '/view/peer-relay/node-b/view/stickers', headers=headers)
-                res = con.getresponse()
-                data = json.loads(res.read())
-                con.close()
-                return res.status, data
-            status, data = get_peer()
-            assert status == 200 and data['items'][0]['question'] == '••••' and data['items'][0]['name'] == ''
-            status, data = get_peer(**{'X-ORRERY-Mobile-Demo-Mask': '1'})
-            assert status == 200 and data['items'][0]['question'] == 'Peer Private' and data['items'][0]['name'] == 'PeerAgent'
-            # Peer itself in Demo ON returns masked items; header is not forwarded so peer mask stays intact.
-            peer_item[0] = dict(item, name='', question='••••', detail='••••')
-            status, data = get_peer(**{'X-ORRERY-Mobile-Demo-Mask': '1'})
-            assert status == 200 and data['items'][0]['question'] == '••••' and data['items'][0]['name'] == ''
-            peer_item[0] = item
-            demo_state.clear()
-            status, data = get_peer(**{'X-ORRERY-Mobile-Demo-Mask': '1'})
-            assert status == 200 and data['items'][0]['question'] == '••••'
+            client = http.client.HTTPConnection('localhost', port)
+            client.request('GET', '/view/peer-relay/node-b/view/stickers',
+                           headers={'Host': 'phone.example.ts.net', 'Tailscale-User-Login': cfg.owner_login})
+            value = json.loads(client.getresponse().read())
+            client.close()
+        assert value['items'] == [item] and value['writable'] is True
     finally:
         _teardown_bridge_stack(stack)
 
@@ -474,7 +484,12 @@ def test_bridge_release_and_file_digest(tmp_path,monkeypatch,outcome,route):
             assert conn.execute('SELECT status FROM sticker_routes').fetchone()==(outcome,)
             assert conn.execute('SELECT display_status FROM sticker_requests').fetchone()==(outcome,)
     assert send()['status']=='pending'
+    # The path stays only while the sticker is open. Its digest never reveals it.
     with sqlite3.connect(path) as conn:
+        row = str(conn.execute('SELECT * FROM sticker_requests').fetchall())
+        assert row.count('/example/') == 1 and '/example/two' not in row
+        assert conn.execute('SELECT file FROM sticker_requests').fetchone() == ('/example/one',)
+        conn.execute("UPDATE sticker_requests SET state='dismissed'")
         assert '/example/' not in str(conn.execute('SELECT * FROM sticker_requests').fetchall())
 
 
@@ -524,11 +539,7 @@ def test_push_recovery_skips_already_sent_lookup(env):
     assert len(env.state['calls'])==2 and env.service.sticker_revision==3
 
 
-def test_deck_demo_partial_masking_and_actions():
-    import subprocess
-    from pathlib import Path
-    script=Path(__file__).parents[1]/'dashboard/mobile/stickers.js'
-    subprocess.run(['node','-e',"""
+DECK_PAGE = """
 const assert=require('assert'),fs=require('fs');
 class El{
  constructor(tag){
@@ -578,15 +589,7 @@ global.document={
  getElementById:id=>id==='terminal-sheet'?reader:null,
 };
 global.location={pathname:'/',hash:''};
-const visited=[],posted=[],fetches=[];
-const maskText=s=>String(s).replace(/demo-user/g,'*********').replace(/demo-host/g,'*********').replace(/Orchid/g,'******');
-const maskNode=el=>{
- for(const c of el.children||[]){
-  if(c.nodeType===3){c.data=maskText(c.data);}
-  else maskNode(c);
- }
- if(el.children.length===0&&el._text)el._text=maskText(el._text);
-};
+const visited=[],posted=[];
 global.window={
  addEventListener(){},
  AGENTSTACK_DEMO:{portraitURL:n=>'/view/portrait?name='+encodeURIComponent(n)},
@@ -596,17 +599,17 @@ global.MutationObserver=class{
  constructor(fn){this.fn=fn;this.target=null;this.opts=null;observers.push(this);}
  observe(target,opts){this.target=target;this.opts=opts||{};}
 };
-function triggerAttr(target,attr){
- for(const o of observers){
-  if(o.target!==target||!o.opts.attributes)continue;
-  if(Array.isArray(o.opts.attributeFilter)&&!o.opts.attributeFilter.includes(attr))continue;
-  o.fn([{type:'attributes',target,attributeName:attr}]);
- }
-}
+"""
+
+
+def test_deck_actions_and_an_earlier_relays_dots():
+    import subprocess
+    from pathlib import Path
+    script=Path(__file__).parents[1]/'dashboard/mobile/stickers.js'
+    subprocess.run(['node','-e',DECK_PAGE+"""
 const origin='a'.repeat(32),key='b'.repeat(32),key2='d'.repeat(32);
 const plainRow={key,revision:2,created:100,name:'OrchidAgent',question:'Check /Users/demo-user/notes on demo-host?',detail:'Details for Orchid on demo-host.',color:'gold',origin_instance:origin};
 const secondRow={key:key2,revision:2,created:95,name:'OrchidTwo',question:'Second /Users/demo-user task',detail:'Second detail.',color:'blue',origin_instance:origin};
-let serverDemoOn=false;
 let activeRows=[plainRow,secondRow];
 global.fetch=async(url,init={})=>{
  if(init.method==='POST'){
@@ -618,10 +621,7 @@ global.fetch=async(url,init={})=>{
  if(!url.startsWith('/view/peer-relay/')){
   return {ok:true,status:200,json:async()=>({origin_instance:'e'.repeat(32),revision:1,count:0,items:[],before:null,writable:true})};
  }
- const hdrs=init.headers||{};
- fetches.push([url,hdrs['X-ORRERY-Mobile-Demo-Mask']||null]);
- const maskOnServer=serverDemoOn&&hdrs['X-ORRERY-Mobile-Demo-Mask']!=='1';
- const items=activeRows.map(r=>maskOnServer?{...r,name:'',question:'••••',detail:'••••'}:r);
+ const items=activeRows;
  return {ok:true,status:200,json:async()=>({origin_instance:origin,revision:plainRow.revision,count:items.length,items,before:null,writable:true})};
 };
 eval(fs.readFileSync(process.argv[1],'utf8').replace('={observe,peers};',
@@ -636,86 +636,19 @@ eval(fs.readFileSync(process.argv[1],'utf8').replace('={observe,peers};',
   const dated=makeCard({...legacy,created:1797809100},compact);
   assert.equal(dated.querySelector('.sticker-created').textContent,'12/21 08:25');
  }
- // 1. demo-sync.js not loaded (no data-demo-sync, no data-demo) -> fail-closed!
- peers([{name:'demo-host',online:true,stats:{origin_instance:origin,revision:1,count:2,items:[{key,revision:1,created:90,name:'',question:'••••',origin_instance:origin}]}}]);
- observe({origin_instance:origin,revision:2,count:2,items:[{key,revision:2,created:100,name:'',question:'••••',origin_instance:origin}]},'demo-host');
- await new Promise(r=>setTimeout(r,20));
- assert.equal(pill.querySelector('.sticker-summary').textContent,'••••');
+ const arrive=async revision=>{
+  observe({origin_instance:origin,revision,count:activeRows.length},'demo-host');await new Promise(r=>setTimeout(r,20));
+ };
+ peers([{name:'demo-host',online:true,stats:{origin_instance:origin,revision:1,count:2}}]);
+ await arrive(2);
+ assert.equal(pill.querySelector('.sticker-summary').textContent,plainRow.question);
  await open();
  let card=deck.querySelector('.sticker-card');
- assert.equal(card.querySelector('.sticker-face'),null);
- assert.equal(card.querySelector('.sticker-grow').textContent,'••••01/01 09:01');
- assert.equal(card.children[1].textContent,'••••');
- assert.equal(card.children[2].textContent,'••••');
- assert.equal(card.querySelector('.sticker-field').children[0].type,'password');
- assert.equal(card.children[0].children[1].attrs['aria-label'],'Dismiss without replying');
-
- // 2. data-demo-sync alone changing undefined -> ready (initial Demo OFF, data-demo unset) -> recovers unmasked!
- html.dataset.demoSync='ready';
- triggerAttr(html,'data-demo-sync');
- await new Promise(r=>setTimeout(r,20));
- card=deck.querySelector('.sticker-card');
- assert.equal(card.children[1].textContent,plainRow.question);
- assert.equal(card.querySelector('.sticker-field').children[0].type,'text');
-
- // 3. Repeated ready mutations (4s poll) -> 0 wasted re-renders and input node is preserved!
- const savedInput=card.querySelector('.sticker-field').children[0];
- savedInput.value='Keep draft';savedInput.oninput();
- const beforeDeckReplaces=deck.replaceCount,beforePillReplaces=pill.replaceCount,beforeFetches=fetches.length;
- html.dataset.demoSync='ready';
- triggerAttr(html,'data-demo-sync');
- await new Promise(r=>setTimeout(r,20));
- assert.equal(deck.replaceCount,beforeDeckReplaces);
- assert.equal(pill.replaceCount,beforePillReplaces);
- assert.equal(fetches.length,beforeFetches);
- assert.strictEqual(deck.querySelector('.sticker-field').children[0],savedInput);
-
- // 4. failed -> ready recovery (Demo OFF).
- html.dataset.demoSync='failed';
- triggerAttr(html,'data-demo-sync');
- assert.equal(deck.querySelector('.sticker-card').children[1].textContent,'••••');
- assert.equal(deck.querySelector('.sticker-field').children[0].type,'password');
- html.dataset.demoSync='ready';
- triggerAttr(html,'data-demo-sync');
- assert.equal(deck.querySelector('.sticker-card').children[1].textContent,plainRow.question);
- assert.equal(deck.querySelector('.sticker-field').children[0].value,'Keep draft');
-
- // 5. Server Demo ON while client still OFF (4s lag window) -> server returns masked placeholder ->
- //    client transitions to Demo ON + maskContent ready -> re-fetches ONCE with X-ORRERY-Mobile-Demo-Mask: 1!
- serverDemoOn=true;
- deck.close();
- observe({origin_instance:origin,revision:3,count:2,items:[{key,revision:3,created:101,name:'',question:'••••',origin_instance:origin}]},'demo-host');
- plainRow.revision=3;
- await new Promise(r=>setTimeout(r,20));
- assert.equal(fetches[fetches.length-1][1],null);
- assert.equal(pill.querySelector('.sticker-summary').textContent,'••••');
-
- // 5b. OrreryDemo with mask only (no maskContent) -> treated as unready -> fail-closed!
- window.OrreryDemo={on:true,mask:maskText};
- html.dataset.demo='on';
- triggerAttr(html,'data-demo');
- assert.equal(pill.querySelector('.sticker-summary').textContent,'••••');
-
- // 5c. OrreryDemo.maskContent becomes ready (demo-sync transitions pending -> ready) -> re-fetches ONCE with header!
- html.dataset.demoSync='pending';
- triggerAttr(html,'data-demo-sync');
- window.OrreryDemo={on:true,mask:maskText,maskContent:maskNode};
- html.dataset.demoSync='ready';
- const fetchCountBefore=fetches.length;
- triggerAttr(html,'data-demo-sync');
- await new Promise(r=>setTimeout(r,20));
- assert.equal(fetches.length,fetchCountBefore+1);
- assert.equal(fetches[fetches.length-1][1],'1');
- assert.equal(pill.querySelector('.sticker-summary').textContent,'Check /Users/*********/notes on *********?');
-
- // 6. Open deck in Demo ON: portrait, masked labels, type=text, Open sender Reader, reply, and dismiss.
- await open();
- card=deck.querySelector('.sticker-card');
  assert.equal(card.querySelector('.sticker-face').src,'/view/portrait?name=OrchidAgent%40demo-host');
- assert.equal(card.querySelector('.sticker-grow').textContent,'******Agent · *********01/01 09:01');
- assert.equal(card.children[1].textContent,'Check /Users/*********/notes on *********?');
- assert.equal(card.children[2].textContent,'Details for ****** on *********.');
- const input=card.querySelector('.sticker-field').children[0];
+ assert.equal(card.querySelector('.sticker-grow').textContent,'OrchidAgent · demo-host01/01 09:01');
+ assert.equal(card.children[1].textContent,plainRow.question);
+ assert.equal(card.children[2].textContent,plainRow.detail);
+ const input=card.querySelector('.sticker-field').children[1];
  assert.equal(input.type,'text');
  input.value='Reply with /Users/demo-user';
  input.oninput();
@@ -724,13 +657,12 @@ eval(fs.readFileSync(process.argv[1],'utf8').replace('={observe,peers};',
  openReaderBtn.onclick();
  assert.deepStrictEqual(visited,['OrchidAgent@demo-host']);
  await open();
- deck.querySelector('.sticker-field').children[1].onclick();
+ deck.querySelector('.sticker-field').children[2].onclick();
  await new Promise(r=>setTimeout(r,20));
  assert.equal(posted[0][0],'/view/peer-relay/demo-host/view/stickers/reply');
  assert.equal(posted[0][1].text,'Reply with /Users/demo-user');
  assert.equal(posted[0][1].key,key);
 
- // 7. Dismiss second sticker in Demo ON -> no text field, real key & target!
  const dismissBtn=deck.querySelector('.sticker-card').children[0].children[3];
  assert.equal(dismissBtn.attrs['aria-label'],'Dismiss without replying');
  dismissBtn.onclick();
@@ -739,96 +671,105 @@ eval(fs.readFileSync(process.argv[1],'utf8').replace('={observe,peers};',
  assert.equal(posted[1][1].key,key2);
  assert.equal('text' in posted[1][1],false);
 
- // 8. Anonymous !r.name row stays masked with password input.
- plainRow.name='';plainRow.revision=4;activeRows=[plainRow];
- observe({origin_instance:origin,revision:4,count:1,items:[{key,revision:4,created:102,name:'',question:'Hidden',origin_instance:origin}]},'demo-host');
+ // An earlier relay in Demo sends dots without a name. The sticker can still be answered.
+ plainRow.revision=4;activeRows=[{...plainRow,name:'',question:'••••',detail:'••••'}];
+ await arrive(4);await open();
+ const dots=deck.querySelector('.sticker-card');
+ assert.equal(dots.querySelector('.sticker-face'),null);
+ const reply=dots.querySelector('.sticker-field').children[1];
+ reply.value='Yes';reply.oninput();dots.querySelector('.sticker-field').children[2].onclick();
  await new Promise(r=>setTimeout(r,20));
- await open();
- const anon=deck.querySelector('.sticker-card');
- assert.equal(anon.querySelector('.sticker-face'),null);
- assert.equal(anon.querySelector('.sticker-field').children[0].type,'password');
+ assert.equal(posted[2][1].text,'Yes');
 })().catch(e=>{console.error(e);process.exit(1);});
 """,str(script)],check=True)
-    # 9. Initial #stickers open while GET is pending -> ON+ready commits before response ->
-    #    held masked response resolves -> 1 extra headered re-fetch recovers partial mask + Reader button.
-    subprocess.run(['node','-e',"""
-const assert=require('assert'),fs=require('fs');
-class El{
- constructor(tag){
-  this.tagName=tag.toUpperCase();this.children=[];this.attrs={};this.className='';
-  this.classList={add:()=>{}};this.hidden=false;this.open=false;this.disabled=false;this.value='';this._text='';this.dataset={};this.parentNode=null;
+
+
+@pytest.mark.parametrize('peer', ['', 'demo-host'], ids=['this-computer', 'another-computer'])
+def test_a_reply_the_sender_closed_first_is_never_lost(peer):
+    import subprocess
+    from pathlib import Path
+    script=Path(__file__).parents[1]/'dashboard/mobile/stickers.js'
+    subprocess.run(['node','-e',DECK_PAGE+"""
+const origin='a'.repeat(32),peer=process.argv[2],prefix=peer?'/view/peer-relay/'+peer:'';
+const row=(n,extra)=>({key:n.repeat(32),revision:2,created:100,name:'OrchidAgent',question:'Question '+n,origin_instance:origin,...extra});
+let open_=[],revision=1,before=null,answer=()=>409;
+global.fetch=async(url,init={})=>{
+ if(init.method==='POST'){
+  const body=JSON.parse(init.body);posted.push(body);
+  const status=answer(body);if(!status)throw Error('timeout');
+  return {ok:status===200,status,json:async()=>({status})};
  }
- set textContent(v){this._text=String(v);this.children=[];}
- get textContent(){return this.children.length?this.children.map(c=>c.nodeType===3?c.data:c.textContent).join(''):this._text;}
- setAttribute(k,v){this.attrs[k]=String(v);}
- append(...nodes){for(const n of nodes){const item=typeof n==='string'?{nodeType:3,data:n,parentNode:this}:n;item.parentNode=this;this.children.push(item);}}
- replaceChildren(...nodes){this.children=[];this.append(...nodes);}
- querySelector(sel){
-  const cls=sel.startsWith('.')?sel.slice(1):null;
-  for(const c of this.children){if(c.nodeType===3)continue;if(cls&&(c.className||'').split(/\\s+/).includes(cls))return c;const f=c.querySelector?.(sel);if(f)return f;}
-  return null;
- }
- addEventListener(){}
- showModal(){this.open=true;}
- close(){this.open=false;}
-}
-const html=new El('html'),body=new El('body'),reader=new El('dialog'),observers=[];
-html.dataset.demoSync='pending';
-global.NodeFilter={SHOW_TEXT:4};
-global.AbortSignal={timeout:()=>undefined};
-global.document={documentElement:html,body,createElement:t=>new El(t),createElementNS:(_ns,t)=>new El(t),getElementById:id=>id==='terminal-sheet'?reader:null};
-global.location={pathname:'/',hash:'#stickers'};
-global.history={state:null,replaceState(){}};
-const maskText=s=>String(s).replace(/demo-user/g,'*********').replace(/Orchid/g,'******');
-const maskNode=el=>{for(const c of el.children||[]){if(c.nodeType===3)c.data=maskText(c.data);else maskNode(c);}if(el.children.length===0&&el._text)el._text=maskText(el._text);};
-global.window={
- addEventListener(){},
- AGENTSTACK_DEMO:{portraitURL:n=>'/view/portrait?name='+encodeURIComponent(n)},
- OrreryMobileTerminal:{available:()=>true,canLeave:()=>true,current:()=>'',open(){}},
+ if(!url.startsWith(prefix+'/view/stickers'))return {ok:true,json:async()=>({origin_instance:'e'.repeat(32),revision:1,count:0,items:[],before:null,writable:true})};
+ return {ok:true,json:async()=>({origin_instance:origin,revision,count:open_.length+(before?1:0),items:open_,before,writable:true})};
 };
-global.MutationObserver=class{
- constructor(fn){this.fn=fn;this.target=null;this.opts=null;observers.push(this);}
- observe(target,opts){this.target=target;this.opts=opts||{};}
-};
-function triggerAttr(target,attr){
- for(const o of observers){
-  if(o.target!==target||!o.opts.attributes)continue;
-  if(Array.isArray(o.opts.attributeFilter)&&!o.opts.attributeFilter.includes(attr))continue;
-  o.fn([{type:'attributes',target,attributeName:attr}]);
- }
-}
-const origin='a'.repeat(32),key='b'.repeat(32);
-const row={key,revision:2,created:100,name:'OrchidAgent',question:'Check /Users/demo-user/notes?',detail:'Orchid detail.',color:'gold',origin_instance:origin};
-let releaseFirst=null;
-const fetches=[];
-global.fetch=(url,init={})=>{
- const hdr=(init.headers||{})['X-ORRERY-Mobile-Demo-Mask']||null;
- fetches.push(hdr);
- if(fetches.length===1){
-  return new Promise(resolve=>{releaseFirst=()=>resolve({ok:true,status:200,json:async()=>({origin_instance:origin,revision:2,count:1,items:[{...row,name:'',question:'••••',detail:'••••'}],before:null,writable:true})});});
- }
- const items=[hdr==='1'?row:{...row,name:'',question:'••••',detail:'••••'}];
- return Promise.resolve({ok:true,status:200,json:async()=>({origin_instance:origin,revision:2,count:1,items,before:null,writable:true})});
-};
-eval(fs.readFileSync(process.argv[1],'utf8').replace('={observe,peers};','={observe,peers,deck};'));
+eval(fs.readFileSync(process.argv[1],'utf8').replace('={observe,peers};','={observe,peers,open,pill,deck,drafts};'));
 (async()=>{
- const {deck}=window.OrreryStickers;
- assert.equal(fetches.length,1);
- assert.equal(fetches[0],null);
- window.OrreryDemo={on:true,mask:maskText,maskContent:maskNode};
- html.dataset.demo='on';
- html.dataset.demoSync='ready';
- triggerAttr(html,'data-demo-sync');
- releaseFirst();
- await new Promise(r=>setTimeout(r,30));
- assert.deepStrictEqual(fetches,[null,'1']);
- const card=deck.querySelector('.sticker-card');
- assert.equal(card.querySelector('.sticker-grow').textContent,'******Agent · Local01/01 09:01');
- assert.equal(card.children[1].textContent,'Check /Users/*********/notes?');
- assert.equal(card.children[0].children[2].attrs['aria-label'],'Open sender Reader');
- html.dataset.demoSync='ready';
- triggerAttr(html,'data-demo-sync');
- await new Promise(r=>setTimeout(r,20));
- assert.deepStrictEqual(fetches,[null,'1']);
+ const {observe,open,pill,deck,drafts}=window.OrreryStickers;
+ const wait=()=>new Promise(r=>setTimeout(r,20)),$=c=>deck.querySelector('.'+c),field=()=>$('sticker-field').children.filter(e=>e.title!=='Attach');
+ const show=async rows=>{open_=rows;observe({origin_instance:origin,revision:++revision,count:rows.length},peer);await wait();};
+ const write=text=>{field()[0].value=text;field()[0].oninput();};
+ const label=b=>b.attrs['aria-label'];
+
+ // Closed before the reply arrives, and nothing else is open.
+ await show([row('b')]);await open();write('Late answer');
+ open_=[];revision++;field()[1].onclick();await wait();
+ assert.equal(posted.length,1);
+ assert.ok(deck.open);
+ assert.equal($('sticker-unsent')?.textContent,'Closed · Not sent');
+ assert.equal(field()[0].value,'Late answer');
+ assert.equal(label(field()[1]),'Copy reply');
+ // It stays within reach after the deck is folded, until the person discards it.
+ deck.close();observe({origin_instance:origin,revision:++revision,count:0},peer);
+ assert.equal(pill.hidden,false);
+ await open();assert.equal(field()[0].value,'Late answer');
+ const discard=$('sticker-card').children[0].children.at(-1);
+ assert.equal(label(discard),'Discard reply');discard.onclick();
+ assert.equal(posted.length,1);assert.equal(drafts.size,0);assert.equal(deck.open,false);assert.equal(pill.hidden,true);
+
+ // Closed while the person is still writing. Another sticker is open.
+ await show([row('c',{created:200}),row('d')]);await open();write('Half writ');
+ await show([row('d')]);
+ assert.equal($('sticker-unsent')?.textContent,'Closed · Not sent');
+ assert.equal(field()[0].value,'Half writ');
+ $('sticker-card').children[0].children.at(-1).onclick();
+ assert.equal($('sticker-unsent'),null);
+
+ // A kept reply does not hide that another one was sent.
+ await show([row('7',{created:300}),row('8')]);await open();write('Kept');await show([row('8')]);
+ deck.querySelectorAll('.sticker-action').find(b=>label(b)==='Next').onclick();write('Delivered');
+ answer=()=>200;open_=[];revision++;field()[1].onclick();await wait();
+ assert.equal($('sticker-notice')?.textContent,'Reply sent');
+ assert.equal(field()[0].value,'Kept');
+ $('sticker-card').children[0].children.at(-1).onclick();
+
+ // A sticker without a written reply leaves as before.
+ await show([]);assert.equal($('sticker-card'),null);
+
+ // The answer to a sent reply was lost. Retry with the same operation settles it.
+ // Until then the words stay as sent: a changed reply could not tell that the first one arrived.
+ answer=()=>0;await show([row('e')]);await open();write('Sent once');assert.equal(field()[0].readOnly,false);
+ field()[1].onclick();await wait();assert.equal(field()[0].readOnly,true);
+ await show([]);
+ assert.equal($('sticker-unsent')?.textContent,'Unconfirmed · Retry');
+ assert.equal(field()[0].readOnly,true);
+ answer=()=>200;field()[1].onclick();await wait();
+ const [first,again]=posted.slice(-2);assert.deepStrictEqual(again,first);
+ assert.equal(drafts.size,0);assert.equal(deck.open,false);
+
+ // The sender changed the sticker. It is still open, so the reply can be sent again.
+ answer=()=>409;await show([row('f')]);await open();write('Try again');
+ open_=[row('f',{revision:20})];revision=20;field()[1].onclick();await wait();
+ assert.equal($('sticker-unsent'),null);
+ assert.equal($('sticker-notice').textContent,'Not sent');
+ answer=()=>200;field()[1].onclick();await wait();
+ assert.equal(posted.at(-1).text,'Try again');assert.equal(posted.at(-1).revision,20);
+ assert.notEqual(posted.at(-1).operation_id,posted.at(-2).operation_id);
+
+ // Beyond the first page a sticker is not listed, but it is not closed either.
+ await show([row('1',{revision:12}),row('2',{revision:5})]);await open();
+ deck.querySelectorAll('.sticker-action').find(b=>label(b)==='Next').onclick();write('Older');
+ before=12;await show([row('1',{revision:12})]);await wait();
+ deck.querySelectorAll('.sticker-action').find(b=>label(b)==='Next')?.onclick();
+ assert.equal($('sticker-unsent'),null);assert.equal([...drafts.values()][0],'Older');
 })().catch(e=>{console.error(e);process.exit(1);});
-""",str(script)],check=True)
+""",str(script),peer],check=True)

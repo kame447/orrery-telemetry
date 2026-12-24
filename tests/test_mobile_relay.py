@@ -592,7 +592,7 @@ def test_snapshot_upstream_timeouts_by_route(monkeypatch):
     assert relay.AGENTS_TIMEOUT == 6
     assert reads == [
         ('/api/agents', 'application/json', relay.MAX_UPSTREAM_BYTES, relay.AGENTS_TIMEOUT),
-        ('/api/graph?all=1', 'application/json', relay.MAX_UPSTREAM_BYTES, None),
+        ('/api/graph?all=1&reader=1', 'application/json', relay.MAX_UPSTREAM_BYTES, None),
         ('/api/mobile-mail?window=day', 'application/json', relay.MAX_UPSTREAM_BYTES, None),
     ]
 
@@ -608,7 +608,7 @@ def snapshot_reader(read_agents):
                 data = read_agents()
                 if data is None:
                     return
-            elif self.path == '/api/graph?all=1':
+            elif self.path == '/api/graph?all=1&reader=1':
                 data = dict(nodes=[], spawn=[])
             elif self.path == '/api/mobile-mail?window=day':
                 data = dict(status='available', window='day', scope='b'*32, next_cursor=None,
@@ -1606,7 +1606,7 @@ def test_relay_snapshot_and_push_accept_uuid_instance_id_with_non_mail_sessions(
         def do_GET(self):
             if self.path == '/api/agents':
                 data = agents_payload
-            elif self.path == '/api/graph?all=1':
+            elif self.path == '/api/graph?all=1&reader=1':
                 data = {'scope_mode': 'instance', 'mail_instance_id': uuid_str,
                         'nodes': [{'name': 'Alpha', 'last_active': now - 5, 'running': True}], 'spawn': []}
             elif self.path == '/api/mobile-mail?window=day':
@@ -1717,7 +1717,7 @@ def test_relay_mail_page_and_message_reject_instance_mismatch_after_upstream_swi
                         {'name': 'Alpha', 'running': True, 'last_active': now - 5},
                         {'name': 'Beta', 'running': True, 'last_active': now - 5},
                     ]}
-            elif self.path == '/api/graph?all=1':
+            elif self.path == '/api/graph?all=1&reader=1':
                 snap_scope = {'scope_mode': 'instance', 'mail_instance_id': inst_a} if state['snapshot_mode'] == 'instance' else {}
                 data = {**snap_scope, 'nodes': [{'name': 'Alpha', 'last_active': now - 5}, {'name': 'Beta', 'last_active': now - 5}], 'spawn': []}
             elif self.path == '/api/mobile-mail?window=day':
@@ -1802,7 +1802,7 @@ def test_atomic_record_and_observe_generation_prevent_concurrent_instance_races(
                     {'name': 'Beta', 'running': True, 'last_active': int(clock[0]) - 5,
                      'mail_instance_id': inst, 'mail_agent_id': 2},
                 ]}
-            elif self.path == '/api/graph?all=1':
+            elif self.path == '/api/graph?all=1&reader=1':
                 data = {'scope_mode': 'instance', 'mail_instance_id': inst,
                         'nodes': [{'name': 'Alpha', 'last_active': int(clock[0]) - 5},
                                   {'name': 'Beta', 'last_active': int(clock[0]) - 5}],
@@ -1940,7 +1940,7 @@ def test_inflight_mail_page_survives_same_scope_poll_and_rejects_cross_instance_
                     {'name': 'Beta', 'running': True, 'last_active': int(clock[0]) - 5,
                      'mail_instance_id': inst, 'mail_agent_id': 2},
                 ]}
-            elif self.path == '/api/graph?all=1':
+            elif self.path == '/api/graph?all=1&reader=1':
                 data = {'scope_mode': 'instance', 'mail_instance_id': inst,
                         'nodes': [{'name': 'Alpha', 'last_active': int(clock[0]) - 5},
                                   {'name': 'Beta', 'last_active': int(clock[0]) - 5}],
@@ -2059,7 +2059,7 @@ def test_inflight_mail_page_rejected_when_new_instance_snapshot_has_mail_503():
                     {'name': 'Beta', 'running': True, 'last_active': int(clock[0]) - 5,
                      'mail_instance_id': inst, 'mail_agent_id': 2},
                 ]}
-            elif self.path == '/api/graph?all=1':
+            elif self.path == '/api/graph?all=1&reader=1':
                 data = {'scope_mode': 'instance', 'mail_instance_id': inst,
                         'nodes': [{'name': 'Alpha', 'last_active': int(clock[0]) - 5},
                                   {'name': 'Beta', 'last_active': int(clock[0]) - 5}],
