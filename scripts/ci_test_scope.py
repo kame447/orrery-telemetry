@@ -122,7 +122,7 @@ INPUT_DOCUMENT = re.compile(
     rb"(?:[^/]+/)*tests/fixtures/[^\0]+\.md|"
     rb"examples/native-harnesses/README(?:\.en)?\.md|"
     rb"integrations/codex_app/README\.md|packages/agentstack_mail/(?:README|NOTICE)\.md|"
-    rb"docs/(?:api|agentstack-mail|global-delivery-client|fresh-global-update)(?:\.en)?\.md"
+    rb"docs/(?:api|agentstack-mail|global-delivery-client)(?:\.en)?\.md"
     rb")"
 )
 
