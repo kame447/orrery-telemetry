@@ -223,6 +223,8 @@ def _without_identity_diagnostics(template):
     )
 
 
+_ACKNOWLEDGE_TASK = (b'- When you start a task requested by Mail, call `acknowledge_message` once\n'
+                     b'  with its message ID so the sender sees it was taken up.\n')
 _COORDINATION = (b'## Coordination (ORRERY Mail)\n', b'### Shared boundaries\n')
 _READING_NOTIFICATIONS = (b'## Reading Notifications\n', b'## Showing Files\n')
 
@@ -649,10 +651,11 @@ class Engine:
         self.project_template = (self.template_home / provider / name).read_bytes()
         self.template = self.project_template
         self.previous_instance_templates = ()
-        prior_project = self.project_template.replace(
+        before_acknowledge = self.project_template.replace(_ACKNOWLEDGE_TASK, b'')
+        prior_project = before_acknowledge.replace(
             b'\nAfter reserving, prefer `apply_patch`. For shell writes, use the reserved absolute path literally.\n',
             b' Shell writes are\noutside this guard in both CLIs. ')
-        self.prior_templates = (prior_project,)
+        self.prior_templates = (before_acknowledge, prior_project)
         self.catalog = json.loads(Path(__file__).with_name('instruction_templates.json').read_bytes())
         if instance_scope_active(self.install):
             previous = _legacy_instance_provider_template(self.catalog, provider, self.project_template)
