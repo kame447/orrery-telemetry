@@ -1,4 +1,4 @@
-"""Launch preview for a bound dot or Muse: off by default, one connection, never a launch."""
+"""Launches from a bound dot or Muse: off by default, one connection."""
 from __future__ import annotations
 
 from unittest import mock
@@ -97,25 +97,48 @@ def test_no_launch_tool_without_the_setting(open_gateway, program, prefix):
     assert _call(gateway, "orrery_spawn_preview", {"task": "t", "directory": "work"})["error"]["code"] == "unknown_tool"
 
 
+def _preview(gateway, task="Read the notes"):
+    return _call(gateway, "orrery_spawn_preview", {"task": task, "directory": "work"})
+
+
+def _commit(gateway, preview, key):
+    return _call(gateway, "orrery_spawn_commit", {"preview_id": preview["preview_id"], "idempotency_key": key})
+
+
 @BOTH
-def test_preview_and_status_work_but_nothing_can_be_started(open_gateway, dashboard, program, prefix):
+def test_a_previewed_agent_starts_once(open_gateway, dashboard, program, prefix):
     gateway = open_gateway(program, SpawnSettings.from_env(_env(prefix)))
     tools = _tools(gateway)
-    assert [name for name in tools if "spawn" in name] == ["orrery_spawn_status", "orrery_spawn_preview"]
+    assert [name for name in tools if "spawn" in name] == [
+        "orrery_spawn_status", "orrery_spawn_preview", "orrery_spawn_commit"]
     assert tools["orrery_spawn_preview"]["inputSchema"]["properties"]["directory"]["enum"] == ["work"]
-    assert "orrery_spawn_commit" not in str(tools)
+    assert tools["orrery_spawn_commit"]["annotations"]["destructiveHint"] is True
+    assert gateway.read_only is False
 
-    preview = _call(gateway, "orrery_spawn_preview", {"task": "Read the notes", "directory": "work"})
-    assert preview["launch"]["directory"] == "work" and preview["launch"]["name"] == "CuriousNoether"
-    assert "/srv/work" not in str(preview) and "orrery_spawn_commit" not in str(preview)
-    assert [body["dir"] for body in dashboard.posts(real_only=False)] == ["/srv/work"]
+    preview = _preview(gateway)
+    assert preview["launch"]["name"] == "CuriousNoether" and "/srv/work" not in str(preview)
+    assert "approval" not in preview and dashboard.posts() == []
 
-    commit = _call(gateway, "orrery_spawn_commit", {"preview_id": preview["preview_id"], "idempotency_key": "launch-key-1"})
-    assert commit["error"]["code"] == "unknown_tool"
-    assert dashboard.posts() == []
+    first = _commit(gateway, preview, "launch-key-1")
+    assert first["outcome"] == "accepted" and "/srv/work" not in str(first)
+    assert _commit(gateway, preview, "launch-key-1")["replayed"] is True
+    assert _commit(gateway, preview, "launch-key-2")["error"]["code"] == "preview_consumed"
+    assert [(body["name"], body["dir"], body["task"]) for body in dashboard.posts()] == [
+        ("CuriousNoether", "/srv/work", "Read the notes")]
 
-    dashboard.spawn_status["WindyFermi"] = {"ok": True, "name": "WindyFermi", "state": "ready", "age": 1.0}
-    assert _call(gateway, "orrery_spawn_status", {"name": "WindyFermi"})["launch"]["state"] == "ready"
+    dashboard.spawn_status["CuriousNoether"] = {"ok": True, "name": "CuriousNoether", "state": "ready", "age": 1.0}
+    assert _call(gateway, "orrery_spawn_status", {"name": "CuriousNoether"})["launch"]["state"] == "ready"
+
+
+def test_an_unknown_outcome_is_named_and_never_sent_again(open_gateway, dashboard):
+    gateway = open_gateway("orrery-dot", SpawnSettings.from_env(_env("ORRERY_DOT")))
+    dashboard.spawn_mode = "drop"
+    preview = _preview(gateway)
+    answer = _commit(gateway, preview, "launch-key-1")
+    assert answer["error"]["code"] == "outcome_unknown" and "CuriousNoether" in answer["error"]["message"]
+    again = _commit(gateway, preview, "launch-key-1")
+    assert again["outcome"] == "unknown" and again["reconciliation"]["state"] == "observed"
+    assert len(dashboard.posts()) == 1
 
 
 def test_a_directory_outside_the_list_is_refused_before_the_dashboard(open_gateway, dashboard):

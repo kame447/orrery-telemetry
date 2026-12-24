@@ -221,7 +221,7 @@ class DotToolProvider:
         self.config = config
         self.dashboard = dashboard
         self.enable_send = bool(enable_send)
-        self.read_only = not self.enable_send
+        self.read_only = not self.enable_send and spawn is None
         self.event_broker = event_broker
         self.runtime = DotRuntime.open(binding_path)
         self.program = binding_program(self.runtime.profile)

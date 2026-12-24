@@ -1,4 +1,4 @@
-"""Opt-in launch preview for a bound dot or Muse, sharing the ChatGPT launch code.
+"""Opt-in launches for a bound dot or Muse, sharing the ChatGPT launch code.
 
 Each connection has its own settings, so allowing ChatGPT to launch never allows
 a dot or Muse. Approval is given on the other side's screen, and ORRERY cannot
@@ -19,13 +19,7 @@ from .spawn_flow import ToolError as LaunchError
 from .tools import ToolRegistry
 
 PREFIXES = {"orrery-dot": "ORRERY_DOT", "orrery-muse": "ORRERY_MUSE"}
-# The commit tool is not published, so nothing can be started from here yet.
-TOOLS = ("orrery_spawn_status", "orrery_spawn_preview")
-_PREVIEW_DESCRIPTION = (
-    "Validate a new standalone agent launch without starting anything (dashboard dry run). "
-    "This connection cannot start the agent yet."
-)
-_PREVIEW_NEXT = "Show this preview to the user. This connection cannot start the agent yet."
+TOOLS = ("orrery_spawn_status", "orrery_spawn_preview", "orrery_spawn_commit")
 
 
 @dataclass(frozen=True)
@@ -76,7 +70,6 @@ class SpawnTools:
         tools = [tool for tool in self._registry.definitions() if tool["name"] in TOOLS]
         for tool in tools:
             if tool["name"] == "orrery_spawn_preview":
-                tool["description"] = _PREVIEW_DESCRIPTION
                 # This adapter's orrery_status has no provider list to point to.
                 tool["inputSchema"]["properties"]["provider"]["description"] = "Provider ID, e.g. claude or codex"
         return tools
@@ -85,9 +78,8 @@ class SpawnTools:
         if name not in TOOLS:
             raise ToolError("unknown_tool", "this adapter does not expose that tool")
         try:
-            result = self._registry.call(self._principal, name, args)
+            return self._registry.call(self._principal, name, args)
         except LaunchError as exc:
-            raise ToolError(exc.code, exc.message) from None
-        if name == "orrery_spawn_preview":
-            result["next"] = _PREVIEW_NEXT
-        return result
+            # This adapter returns only the code and message, so say here which launch to look up.
+            launch = f" (name: {exc.data['name']})" if exc.code == "outcome_unknown" else ""
+            raise ToolError(exc.code, exc.message + launch) from None
