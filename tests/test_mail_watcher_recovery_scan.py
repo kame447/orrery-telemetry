@@ -558,7 +558,7 @@ deliver_worker "$1/777.signal" ProbeAgent 777 Sender "fixture" normal 0 "" 0 lea
     assert result.stdout.count("stage=confirm result=empty_stable reason=success") == 1
     assert result.stdout.count("release:ProbeAgent 777 lease") == 1
     row = json.loads((tmp_path / "state.json").read_text())["ProbeAgent:777"]
-    assert row["last_result"] == "success"
+    assert row["last_result"] == "success" and row["source"] == "watcher-terminal"
 
 
 # --- real filesystem events ---------------------------------------------------
@@ -787,7 +787,8 @@ deliver_worker "$1/777.signal" ProbeAgent 777 Sender "fixture" normal 1 "" 0 lea
     assert "stage=confirm result=read reason=success" in result.stdout
     assert not (tmp_path / '777.signal').exists()
     row = json.loads((tmp_path / "state.json").read_text())["ProbeAgent:777"]
-    assert row["last_result"] == "success"
+    # Nothing was typed, so this success is not a terminal delivery.
+    assert row["last_result"] == "success" and row["source"] == "watcher"
 
 
 def test_a_notice_that_does_not_fit_opens_a_blocked_episode(tmp_path):
