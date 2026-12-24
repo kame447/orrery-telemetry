@@ -3,26 +3,20 @@
 Static: nothing here launches a browser. Without --use-mock-keychain and
 --password-store=basic, Chrome asks macOS for the "Chrome Safe Storage" keychain
 password and the dialog blocks the operator (kame447/orrery#69).
-
-tests/browser_startup.py::throwaway_chrome_argv builds every browser argv the
-tests start. It carries KEYCHAIN_FREE_FLAGS and refuses a profile outside a
-temporary directory.
 """
 import ast
 from pathlib import Path
 import re
-import tempfile
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-from browser_startup import KEYCHAIN_FREE_FLAGS, throwaway_chrome_argv  # noqa: E402
+KEYCHAIN_FREE_FLAGS = ("--use-mock-keychain", "--password-store=basic")
 
-# The helper itself and the shell-launcher test (it runs scripts/test-browser.sh
-# against a fake browser) spell flags out on purpose. The last two only name a
-# browser path: a fake process and a saved setting.
+# The shell-launcher test runs scripts/test-browser.sh against a fake browser and
+# spells flags out on purpose. The other two only name a browser path: a fake
+# process and a saved setting.
 EXEMPT = {
-    "tests/browser_startup.py",
     "tests/test_browser_launch_keychain.py",
     "tests/test_chromium_startup.py",
     "tests/test_setting_precedence.py",
@@ -65,8 +59,7 @@ def _source_segment(lines, node):
 
 
 def find_unprotected(source, label="sample"):
-    """Browser launches that bypass throwaway_chrome_argv and
-    do not spell out both flags."""
+    """Browser launches that do not spell out both flags and a profile."""
     tree = ast.parse(source)
     # Byte lines preserve AST columns and CR/LF boundaries without treating
     # form feeds or Unicode separators inside strings as extra source lines.
@@ -123,11 +116,11 @@ def repo_sources():
             yield path
 
 
-def test_no_browser_is_started_without_the_helpers_or_both_flags():
+def test_no_browser_is_started_without_both_flags():
     offenders = []
     for path in repo_sources():
         offenders += find_unprotected(path.read_text(encoding="utf-8"), path.relative_to(ROOT).as_posix())
-    assert offenders == [], "use throwaway_chrome_argv: " + ", ".join(offenders)
+    assert offenders == [], "add both keychain-free flags and a temporary profile: " + ", ".join(offenders)
 
 
 BAD = {
@@ -149,7 +142,6 @@ BAD = {
     "playwright-persistent": "p.chromium.launch_persistent_context(d)",
 }
 GOOD = {
-    "throwaway": "subprocess.run(throwaway_chrome_argv(CHROME, profile, '--dump-dom', url))",
     "hand-protected": ("subprocess.run([CHROME, '--use-mock-keychain', '--password-store=basic', "
                        "f'--user-data-dir={p}', '--headless=new'])"),
     "playwright-protected": "p.chromium.launch(args=['--use-mock-keychain', '--password-store=basic'])",
@@ -164,7 +156,7 @@ def test_the_scan_catches_each_way_of_starting_a_browser(form):
 
 
 @pytest.mark.parametrize("form", sorted(GOOD))
-def test_the_scan_accepts_the_helpers_and_fully_protected_launches(form):
+def test_the_scan_accepts_fully_protected_launches(form):
     assert find_unprotected("import subprocess\n" + GOOD[form]) == [], form
 
 
@@ -177,33 +169,6 @@ def test_the_scan_accepts_the_helpers_and_fully_protected_launches(form):
 ])
 def test_scan_preserves_multibyte_and_multiline_source_positions(newline, source, expected):
     assert find_unprotected(source.replace("\n", newline)) == expected
-
-
-def test_the_helper_adds_the_keychain_free_flags_and_the_profile(tmp_path, monkeypatch):
-    monkeypatch.delenv("TMPDIR", raising=False)
-    monkeypatch.delenv("RUNNER_TEMP", raising=False)
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    assert list(KEYCHAIN_FREE_FLAGS) == ["--use-mock-keychain", "--password-store=basic"]
-    command = throwaway_chrome_argv("fixture-chrome", tmp_path / "p", "--dump-dom", "about:blank")
-    assert all(flag in command for flag in KEYCHAIN_FREE_FLAGS)
-    assert f"--user-data-dir={tmp_path / 'p'}" in command
-    assert command[0] == "fixture-chrome" and command[-2:] == ["--dump-dom", "about:blank"]
-
-
-@pytest.mark.parametrize("profile", [
-    "relative/profile", "/", str(Path.home()), str(Path.home() / "Library/Application Support/Google/Chrome"),
-    str(Path.home().parent), "/Users/example/.config/BraveSoftware/Brave-Browser",
-])
-def test_throwaway_profile_must_be_a_temporary_directory(profile):
-    with pytest.raises(ValueError):
-        throwaway_chrome_argv("fixture-chrome", profile)
-
-
-def test_throwaway_helper_owns_the_profile_and_keychain_flags(tmp_path, monkeypatch):
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    for flag in ("--user-data-dir=/tmp/other", "--password-store=gnome", "--use-mock-keychain"):
-        with pytest.raises(ValueError):
-            throwaway_chrome_argv("fixture-chrome", tmp_path, flag)
 
 
 def test_the_shell_launcher_spells_out_both_keychain_free_flags():
