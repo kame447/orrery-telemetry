@@ -629,6 +629,88 @@ def test_codex_named_account_requires_explicit_valid_id_and_home(tmp_path):
             CodexQuotaProvider(**kwargs)
 
 
+def _named_quota_service(tmp_path, now):
+    outcome = [{'rateLimits': {'planType': 'pro', 'primary': {'usedPercent': 20, 'windowDurationMins': 300}}}]
+
+    def reader(command, *, timeout, codex_home):
+        if isinstance(outcome[0], Exception):
+            raise outcome[0]
+        return outcome[0]
+
+    provider = CodexQuotaProvider(account_id='lab', codex_home=tmp_path, reader=reader)
+    service = QuotaService([provider], clock=lambda: now[0])
+
+    def read():
+        now[0] += provider.ttl_seconds
+        return service.read_all()['providers'][0]
+    return outcome, read
+
+
+def test_named_account_keeps_its_previous_value_when_the_read_does_not_get_through(tmp_path):
+    now = [time.time()]
+    outcome, read = _named_quota_service(tmp_path, now)
+    good = read()
+    for failure in (TimeoutError(), ConnectionError()):
+        outcome[0] = failure
+        kept = read()
+        assert (kept['status'], kept['reason']) == ('stale', 'provider_unreachable')
+        assert kept['buckets'] == good['buckets']
+        assert kept['observed_at'] == good['observed_at']
+    now[0] += 600
+    expired = read()
+    assert (expired['status'], expired['reason'], expired['buckets']) == ('unavailable', 'observation_expired', [])
+
+
+def test_named_account_sign_in_problem_drops_the_previous_value_for_good(tmp_path):
+    outcome, read = _named_quota_service(tmp_path, [time.time()])
+    assert read()['buckets']
+    outcome[0] = RuntimeError('codex app-server request failed')
+    dropped = read()
+    assert (dropped['status'], dropped['reason'], dropped['buckets']) == ('unavailable', 'provider_read_failed', [])
+    outcome[0] = TimeoutError()
+    still = read()
+    assert (still['status'], still['reason'], still['buckets']) == ('unavailable', 'provider_unreachable', [])
+
+
+@pytest.mark.parametrize('message,expected', [
+    ('failed to fetch codex rate limits: error sending request for url (https://example.invalid/usage)', ConnectionError),
+    ('failed to fetch codex rate limits: GET https://example.invalid/usage failed: 503 Service Unavailable; content-type=text/html; body=', ConnectionError),
+    ('failed to fetch codex rate limits: GET https://example.invalid/usage failed: 401 Unauthorized; content-type=text/plain; body=failed: 503', RuntimeError),
+    ('failed to fetch codex rate limits: GET https://example.invalid/usage failed: 403 Forbidden; content-type=text/plain; body=', RuntimeError),
+    ('codex account authentication required to read rate limits', RuntimeError),
+    (None, RuntimeError),
+])
+def test_codex_usage_error_tells_an_unreachable_service_from_a_sign_in_problem(message, expected):
+    responses = Queue()
+    responses.put(json.dumps({'id': 2, 'error': {'code': -32603, 'message': message}}))
+    with pytest.raises(expected):
+        _read_response(responses, 2, time.monotonic() + 1)
+
+
+@pytest.mark.parametrize('usage,expected', [
+    ({'error': {'message': 'failed to fetch codex rate limits: error sending request for url (https://example.invalid/usage)'}}, ConnectionError),
+    ({'error': {'message': 'failed to fetch codex rate limits: GET https://example.invalid/usage failed: 403 Forbidden; body='}}, RuntimeError),
+    ({'result': {'rateLimits': {'primary': {'usedPercent': 20, 'windowDurationMins': 300}}}}, RuntimeError),
+])
+def test_failed_account_check_is_a_lost_connection_only_when_the_usage_request_says_so(tmp_path, usage, expected):
+    replies = {'initialize': {'result': {}},
+               'account/read': {'error': {'message': 'workspace routing discovery failed'}},
+               'account/rateLimits/read': usage}
+    command = tmp_path / 'codex'
+    command.write_text(f"""#!{sys.executable}
+import json, sys
+replies = json.loads({json.dumps(replies)!r})
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' in request:
+        print(json.dumps(dict(replies[request['method']], id=request['id'])), flush=True)
+""")
+    command.chmod(0o755)
+    with pytest.raises(expected):
+        codex_quota._read_app_server_rate_limits(
+            str(command), timeout=10, codex_home=tmp_path, expected_email='lab@example.test')
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX account home permissions")
 def test_named_codex_registry_requires_private_nonlinked_homes(tmp_path, monkeypatch):
     from dashboard.quotas.codex_accounts import named_codex_providers
