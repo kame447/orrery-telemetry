@@ -46,7 +46,8 @@ class CodexQuotaProvider:
         expected_email: str | None = None,
     ) -> None:
         configured = command or os.environ.get("AGENTSTACK_CODEX_BIN", "").strip()
-        self.command = configured or shutil.which("codex") or "codex"
+        # "" means the caller verified no usable CLI: run nothing, unlike None.
+        self.command = "" if command == "" else configured or shutil.which("codex") or "codex"
         self.timeout = timeout
         self._reader = reader or _read_app_server_rate_limits
         if (account_id is None) != (codex_home is None):
@@ -66,6 +67,8 @@ class CodexQuotaProvider:
             raise ValueError("Codex account home must be a directory")
 
     def read(self) -> QuotaSnapshot:
+        if not self.command:
+            raise OSError("no usable Codex CLI found")
         observed_at = int(time.time())
         options = {"timeout": self.timeout}
         if self.codex_home is not None:
@@ -97,6 +100,10 @@ def parse_codex_rate_limits(
         if not any(key == limit_id for key, _ in candidates):
             candidates.append((limit_id, rate_limits))
 
+    # Plan is part of the authenticated quota response; do not inspect tokens.
+    plan_types = {record.get("planType") for _, record in candidates
+                  if isinstance(record.get("planType"), str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", record["planType"])}
+    plan_type = next(iter(plan_types)) if len(plan_types) == 1 else None
     ordered_groups = sorted(
         candidates,
         key=lambda item: (_shortest_valid_window_duration(item[1]), item[0]),
@@ -145,6 +152,7 @@ def parse_codex_rate_limits(
             observed_at=observed_at,
             status="unavailable",
             reason="no_rate_limit_windows",
+            plan_type=plan_type,
         )
     return QuotaSnapshot(
         provider="codex",
@@ -152,6 +160,7 @@ def parse_codex_rate_limits(
         observed_at=observed_at,
         status="ok",
         buckets=tuple(bucket for _, bucket in buckets),
+        plan_type=plan_type,
     )
 
 

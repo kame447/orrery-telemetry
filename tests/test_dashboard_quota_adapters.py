@@ -754,6 +754,8 @@ def test_codex_enrollment_isolated_and_never_overwrites(tmp_path, monkeypatch):
         auth.chmod(0o600)
     def identify(command, **kwargs):
         assert kwargs['identity_only'] is True
+        if 'codex_home' not in kwargs:
+            return {'email': 'personal@example.test'}
         assert kwargs['codex_home'] == root / 'lab'
         return {'email': 'lab@example.test'}
     register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
@@ -761,3 +763,86 @@ def test_codex_enrollment_isolated_and_never_overwrites(tmp_path, monkeypatch):
     assert (default / 'auth.json').read_text() == 'existing-fixture'
     with pytest.raises(FileExistsError):
         register_account(root, 'lab', command='fixture', expected_email='lab@example.test', login=login, identify=identify)
+
+
+def test_account_enrollment_uses_validated_launcher_despite_stale_override(monkeypatch):
+    from dashboard import codex_models
+    from dashboard.quotas.codex_accounts import resolve_account_cli
+    monkeypatch.setenv('AGENTSTACK_CODEX_BIN', '/missing/stale/codex')
+    monkeypatch.setattr(codex_models, 'resolve_launcher', lambda: codex_models.LauncherPolicy('/installed/codex', (0, 177, 1)))
+    assert resolve_account_cli() == '/installed/codex'
+
+
+@pytest.mark.parametrize("plan", ["plus", "prolite", "pro", "promax", "sci_plus", None])
+def test_codex_quota_carries_only_the_reported_plan(plan):
+    entry = {"limitId": "codex", "planType": plan, "primary": {"usedPercent": 20, "windowDurationMins": 10080}}
+    result = codex_quota.parse_codex_rate_limits({"rateLimits": entry}, observed_at=1000).to_dict()
+    assert result.get("plan_type") == plan
+    assert result["buckets"][0]["remaining_percent"] == 80
+
+def test_codex_conflicting_plans_are_not_inferred():
+    entry = {"planType": "plus", "primary": {"usedPercent": 20, "windowDurationMins": 10080}}
+    result = codex_quota.parse_codex_rate_limits({"rateLimitsByLimitId": {"codex": entry, "other": dict(entry, planType="prolite")}}, observed_at=1000)
+    assert result.plan_type is None
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+def test_named_account_history_plugin_setup_is_isolated(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import HISTORY_PLUGIN, history_plugin_enabled, install_history_plugin
+    home = tmp_path / 'lab'
+    home.mkdir(mode=0o700)
+    config = home / 'config.toml'
+    config.write_text('cli_auth_credentials_store = "file"\n')
+    config.chmod(0o600)
+    auth = home / 'auth.json'
+    auth.write_text('unchanged fixture')
+    default = tmp_path / 'default'
+    default.mkdir()
+    (default / 'config.toml').write_text('unchanged default')
+    monkeypatch.setenv('CODEX_HOME', str(default))
+    monkeypatch.setenv('OPENAI_API_KEY', 'fixture')
+    install = tmp_path / 'install'
+    marketplace = install / 'integrations/codex_app/marketplace'
+    manifest = marketplace / '.agents/plugins/marketplace.json'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{}')
+    monkeypatch.setenv('AGENTSTACK_HOME', str(install))
+    calls = []
+    def run(argv, **kwargs):
+        assert kwargs['env']['CODEX_HOME'] == str(home)
+        assert 'OPENAI_API_KEY' not in kwargs['env']
+        calls.append(argv)
+        if argv[:3] == ['fixture', 'plugin', 'add']:
+            config.write_text(config.read_text() + f'\n[plugins."{HISTORY_PLUGIN}"]\nenabled = true\n')
+    assert not history_plugin_enabled(home)
+    install_history_plugin(home, command='fixture', run=run)
+    assert calls == [['fixture', 'plugin', 'marketplace', 'add', str(marketplace), '--json'],
+                     ['fixture', 'plugin', 'add', HISTORY_PLUGIN, '--json']]
+    assert history_plugin_enabled(home)
+    install_history_plugin(home, command='fixture', run=run)
+    assert len(calls) == 2
+    assert '[hooks' not in config.read_text()
+    assert auth.read_text() == 'unchanged fixture'
+    assert (default / 'config.toml').read_text() == 'unchanged default'
+    config.write_text(config.read_text().replace('enabled = true', 'enabled = false'))
+    assert not history_plugin_enabled(home)
+    with pytest.raises(ValueError, match='existing plugin setting'):
+        install_history_plugin(home, command='fixture', run=run)
+    assert len(calls) == 2
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX account permissions')
+def test_named_account_history_plugin_refuses_conflicting_marketplace(tmp_path, monkeypatch):
+    from dashboard.quotas.codex_accounts import install_history_plugin
+    home = tmp_path / 'lab'
+    home.mkdir(mode=0o700)
+    config = home / 'config.toml'
+    config.write_text('[marketplaces.agentstack-local]\nsource_type = "local"\nsource = "/other"\n')
+    config.chmod(0o600)
+    root = tmp_path / 'install'
+    manifest = root / 'integrations/codex_app/marketplace/.agents/plugins/marketplace.json'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{}')
+    monkeypatch.setenv('AGENTSTACK_HOME', str(root))
+    with pytest.raises(ValueError, match='marketplace differs'):
+        install_history_plugin(home, command='fixture', run=lambda *a, **k: pytest.fail('unexpected plugin install'))
