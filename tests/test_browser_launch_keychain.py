@@ -19,10 +19,13 @@ ROOT = Path(__file__).resolve().parents[1]
 from browser_startup import KEYCHAIN_FREE_FLAGS, throwaway_chrome_argv  # noqa: E402
 
 # The helper itself and the shell-launcher test (it runs scripts/test-browser.sh
-# against a fake browser) spell flags out on purpose.
+# against a fake browser) spell flags out on purpose. The last two only name a
+# browser path: a fake process and a saved setting.
 EXEMPT = {
     "tests/browser_startup.py",
     "tests/test_browser_launch_keychain.py",
+    "tests/test_chromium_startup.py",
+    "tests/test_setting_precedence.py",
     "tests/test_test_browser_script.py",
 }
 LAUNCH_FLAGS = ("--headless", "--remote-debugging", "--dump-dom", "--user-data-dir")

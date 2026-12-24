@@ -10,6 +10,11 @@ const voice=script('reader_voice.js');
 const terminal=script('mobile.js').split('/* Common, opt-in pane terminal.')[1];
 const conversation=script('conversation.js');
 const scenario=process.argv[3];
+const VOICE_BASE='Reply briefly in spoken language.';
+const VOICE_GUIDANCE='Converse mode: reply in 1-3 spoken sentences of plain text with no markdown, lists, symbols, or code, using natural spoken phrasing such as katakana for English terms in Japanese. Before searching or running tools, say a short phrase like "Let me check." in the user\'s language first so the user does not wait in silence.';
+const VOICE_INTERRUPTED='Previous spoken reply was interrupted; treat any unplayed part as unheard.';
+const VOICE_TAG=/ \[Voice [a-f0-9]{8} · Reply briefly in spoken language\.(?: Converse mode: reply in 1-3 spoken sentences of plain text with no markdown, lists, symbols, or code, using natural spoken phrasing such as katakana for English terms in Japanese\. Before searching or running tools, say a short phrase like "Let me check\." in the user's language first so the user does not wait in silence\.)?(?: Previous spoken reply was interrupted; treat any unplayed part as unheard\.)?\]$/;
+const between=(a,b)=>conversation.slice(conversation.indexOf('function '+a+'('),conversation.indexOf('function '+b+'('));
 // Exercise real pending rows and page merging. Only drawing and scrolling are stubbed.
 function record(){
  const noop=()=>{};
@@ -19,16 +24,104 @@ function record(){
   MAX_KEPT:100,olderButton:{},CSS:{escape:x=>x},markdown:noop,replyMotion:noop,row:noop,eventRows:new Map(),syncFileChips:noop,
   atBottom:()=>false,loadThumbnails:noop,setStatus:noop,flyLandings:noop,releasePendingRow:noop,
   renderPending:noop,restore:noop,groupShellRows:noop,regroupTools:noop,refreshProfiles:noop,activity:noop};
- const between=(a,b)=>conversation.slice(conversation.indexOf('function '+a+'('),conversation.indexOf('function '+b+'('));
  vm.runInNewContext(conversation.slice(conversation.indexOf('let playbackButton='),conversation.indexOf('function refreshProfiles('))+
   between('keepPending','paintQueueAction')+between('settlePending','flyLandings')+
   between('append','reset')+between('beginPending','addPending'),ctx);
  ctx.row=e=>{if(e.role==='assistant')heads.push(ctx.speaker(e))};
  return ctx;
 }
+function allText(el){
+ return el?(el.textContent||'')+(el.children||[]).map(allText).join(''):'';
+}
+function voiceTagDisplay(){
+ const noop=()=>{};
+ const list=new Element();
+ const ctx={make:(_,cls)=>{const e=new Element();e.className=cls||'';return e},
+  clock:ts=>ts?'10:00':'',
+  markdown:()=>({commandRecord:text=>text.startsWith('<command-name>')?{}:null}),
+  replyReference:text=>text.startsWith('Ref: ')?{reply:text.slice(5)}:null,
+  referenceCard:()=>new Element(),
+  body:text=>{const e=new Element();e.className='conversation-text';e.textContent=text;return e},
+  speaker:()=>new Element(),
+  provider:'Claude',terminalCSI:/$^/,
+  list,pending:[],pendingRows:new WeakMap(),document:{activeElement:null,createElementNS:()=>new Element()},
+  keepPending:noop,activity:noop,paintQueueAction:noop,updateReferenceCards:noop,
+  chip:()=>new Element(),File:class{}};
+ const start=conversation.indexOf('const VOICE_TAG=');
+ assert.ok(start>=0,'conversation.js must define VOICE_TAG');
+ const end=conversation.indexOf('function chip(',start);
+ vm.runInNewContext(conversation.slice(start,end)+between('renderPending','settlePending'),ctx);
+ const base=' [Voice 0123abcd · '+VOICE_BASE;
+ const validCases=[
+  ['Check offline mode'+base+']',false],
+  ['Check offline mode'+base+' '+VOICE_GUIDANCE+']',false],
+  ['Check offline mode'+base+' '+VOICE_INTERRUPTED+']',false],
+  ['Check offline mode'+base+' '+VOICE_GUIDANCE+' '+VOICE_INTERRUPTED+']',false],
+  ['Check offline mode'+base+']',true],
+ ];
+ for(const [raw,hasRef] of validCases){
+  const res=ctx.stripVoiceTag(raw,hasRef);
+  assert.equal(res.voice,true,raw);
+  assert.equal(res.body,'Check offline mode',raw);
+ }
+ const invalidCases=[
+  [base.slice(1)+']',false],
+  ['[Sticker] hi'+base+']',false],
+  ['<command-name>/status</command-name>'+base+']',false],
+  ['Reference: quote'+base+']',false],
+  ['Check offline mode [Voice 0123abc · '+VOICE_BASE+']',false],
+  ['Check offline mode [Voice 0123ABCD · '+VOICE_BASE+']',false],
+  ['Check offline mode'+base+'] trailing',false],
+  ['Check offline mode'+base+' extra]',false],
+ ];
+ for(const [raw,hasRef] of invalidCases){
+  const res=ctx.stripVoiceTag(raw,hasRef);
+  assert.equal(res.voice,false,raw);
+  assert.equal(res.body,raw,raw);
+ }
+ const tagged='Check offline mode'+base+' '+VOICE_GUIDANCE+']';
+ // Recorded row() must strip the tag and render the voice badge (guards M7).
+ const recorded=ctx.row({id:'r1',kind:'text',role:'user',text:tagged,ts:'2030-01-01T10:00:00Z'});
+ assert.ok(!allText(recorded).includes('[Voice'),'row() leaked raw voice tag');
+ assert.ok(allText(recorded).includes('Check offline mode'));
+ assert.ok(recorded.classList.contains('conversation-voice'));
+ assert.ok(recorded.find(e=>e.className==='conversation-voice-source'));
+ // Recorded row() with reference must mark .conversation-reference-body.
+ const refRow=ctx.row({id:'r2',kind:'text',role:'user',text:'Ref: '+tagged,ts:'2030-01-01T10:00:00Z'});
+ assert.ok(!allText(refRow).includes('[Voice'),'reference row() leaked raw voice tag');
+ const refWash=refRow.find(e=>e.className==='conversation-reference-body');
+ assert.ok(refWash?.classList.contains('conversation-voice'));
+ assert.ok(refWash.find(e=>e.className==='conversation-voice-source'));
+ // renderPending() must strip the tag and render the voice badge (guards M8).
+ ctx.pending.push({displayText:tagged,attachments:[],at:Date.parse('2030-01-01T10:00:00Z'),accepted:false});
+ ctx.pending.push({displayText:'Typed message',attachments:[],at:Date.parse('2030-01-01T10:00:00Z'),accepted:false});
+ ctx.renderPending();
+ const [voicePending,typedPending]=list.children;
+ assert.ok(!allText(voicePending).includes('[Voice'),'renderPending() leaked raw voice tag');
+ assert.ok(allText(voicePending).includes('Check offline mode'));
+ assert.ok(voicePending.classList.contains('conversation-voice'));
+ assert.ok(voicePending.find(e=>e.className==='conversation-voice-source'));
+ assert.ok(!typedPending.classList.contains('conversation-voice'));
+ assert.ok(!typedPending.find(e=>e.className==='conversation-voice-source'));
+ const btn=recorded.find(e=>e.className==='conversation-voice-source');
+ assert.equal(recorded.dataset.demoCopyMasked,'');
+ assert.equal(btn.title,'Voice input');
+ assert.equal(btn['aria-label'],'Voice input');
+ assert.equal(btn['aria-expanded'],'false');
+ assert.equal(btn.dataset.detail,'Voice input · 10:00');
+ btn.onclick();
+ assert.equal(btn['aria-expanded'],'true');
+ assert.equal(btn['aria-label'],'Voice input · 10:00');
+ btn.onblur();
+ assert.equal(btn['aria-expanded'],'false');
+ console.log('voice-tag ok');
+}
+const plain=value=>JSON.parse(JSON.stringify(value));  // From another realm.
 const commitTime=Date.parse('2030-01-01T10:00:00.500Z');
 const entry=(id,role,text)=>({id,role,text,kind:'text',ts:'2030-01-01T10:00:01Z'});
 function olderPages(){
+ const heard=(r,item,prompt,...replies)=>assert.deepEqual(plain(r.voiceReply(item)),{replies,ended:false,prompt});
+ const told=(r,item,...replies)=>heard(r,item,'new',...replies);
  const r=record(),base=entry('baseline','assistant','Earlier answer');
  r.append([base],null);
  const ask='Run again',pending=r.beginPending(ask);
@@ -39,10 +132,10 @@ function olderPages(){
  assert.equal(r.voiceReply(pending),null,'Show older must not match the pending request');
  const fresh=[entry('new','user',ask),entry('result','assistant','Current answer')];
  r.append([base,...fresh],null);
- assert.equal(r.voiceReply(pending),'Current answer');
+ told(r,pending,'Current answer');
  const duplicate=r.beginPending(ask);duplicate.commitMs=commitTime;
  r.append([...fresh,entry('a','user',ask),entry('b','user',ask),entry('c','assistant','Ambiguous')],null);
- assert.equal(r.voiceReply(duplicate),false);
+ assert.deepEqual(plain(r.voiceReply(duplicate)),{lost:'prompt_ambiguous'});
  const reloaded=record();
  reloaded.append([base],null);
  const next=reloaded.beginPending(ask);next.commitMs=commitTime;
@@ -53,13 +146,33 @@ function olderPages(){
  const waiting=delayed.beginPending(ask);waiting.commitMs=commitTime;
  delayed.append([base,fresh[0]],null);
  delayed.append([old[1],base,fresh[0]],null);
- assert.equal(delayed.voiceReply(waiting),null,'A late backfill must not be spoken after the prompt was matched');
+ told(delayed,waiting);  // A late backfill must not be spoken after the prompt was matched.
  delayed.append([base,...fresh],null);
- assert.equal(delayed.voiceReply(waiting),'Current answer');
+ told(delayed,waiting,'Current answer');
  delayed.append([base,...fresh,entry('extra','assistant','Another reply')],null);
- assert.equal(delayed.voiceReply(waiting),false);
- delayed.append(fresh,null);
- assert.equal(delayed.voiceReply(waiting),false,'Refuse a page with no pre-send boundary');
+ told(delayed,waiting,'Current answer','Another reply');
+ // The page can move past the prompt, and a rewritten record can rename its events.
+ delayed.append([entry('extra','assistant','Another reply'),entry('third','assistant','Third reply')],null);
+ told(delayed,waiting,'Current answer','Another reply','Third reply');
+ delayed.append(fresh.map(e=>({...e,id:e.id+'-renamed'})),null);
+ told(delayed,waiting,'Current answer','Another reply','Third reply');
+ delayed.append([base,...fresh,{id:'end',kind:'system',step_turn:{phase:'end'}},entry('later','assistant','Different turn')],null);
+ assert.deepEqual(plain(delayed.voiceReply(waiting)),{replies:['Current answer','Another reply','Third reply'],ended:true,prompt:'new'});
+ const late=delayed.beginPending(ask);late.commitMs=commitTime;
+ delayed.append([entry('newer','user',ask)],null);
+ assert.deepEqual(plain(delayed.voiceReply(late)),{lost:'reply_boundary'},'Refuse a page with no pre-send boundary');
+ // The agent can take a spoken prompt together with a queued notice.
+ const spoken=ask+' [Voice 0123abcd · Reply briefly in spoken language.]',merged=delayed.beginPending(spoken);
+ merged.commitMs=commitTime;
+ delayed.append([entry('merged','user',spoken+'\n\nA notice'),entry('merged-reply','assistant','Merged reply')],null);
+ heard(delayed,merged,'merged','Merged reply');
+ // Whole seconds can put a new prompt before the moment it was sent.
+ for(const [ts,found] of [['10:00:00Z',true],['10:00:00.499Z',false],['09:59:59Z',false]]){
+  const rounded=record();rounded.append([base],null);
+  const asked=rounded.beginPending(ask);asked.commitMs=commitTime;
+  rounded.append([base,{...entry('rounded','user',ask),ts:'2030-01-01T'+ts},entry('answer','assistant','Current answer')],null);
+  if(found)heard(rounded,asked,'rounded','Current answer');else assert.equal(rounded.voiceReply(asked),null,ts);
+ }
 }
 const server=net.createServer(client=>{
  const upstream=net.connect(+process.argv[2],'127.0.0.1');
@@ -78,10 +191,13 @@ const wait=async fn=>{
 };
 class Element{
  constructor(){this.children=[];this.style={setProperty(){},getPropertyValue(){}};this.dataset={};this.isConnected=true;
-  this.classList={toggle(){},contains(){return false},add(){},remove(){}}}
+  const classes=new Set();
+  this.classList={toggle(k,on){on??=!classes.has(k);on?classes.add(k):classes.delete(k)},contains(k){return classes.has(k)},add(...ks){ks.forEach(k=>classes.add(k))},remove(...ks){ks.forEach(k=>classes.delete(k))}}}
  append(...nodes){this.children.push(...nodes)}
  replaceChildren(...nodes){this.children=nodes}
+ insertBefore(node,anchor){const i=anchor?this.children.indexOf(anchor):-1;if(i>=0)this.children.splice(i,0,node);else this.children.push(node)}
  setAttribute(k,v){this[k]=v}
+ getAttribute(k){return this[k]??null}
  addEventListener(){} remove(){} focus(){} after(){} closest(){} querySelectorAll(){return []}
  toggleAttribute(){} contains(){return false} matches(){return false}
  querySelector(s){return this.find(n=>s.startsWith('#')?n.id===s.slice(1):n.className?.split(' ').includes(s.slice(1)))||null}
@@ -90,24 +206,33 @@ class Element{
  close(){this.open=false}
  find(test){if(test(this))return this;for(const child of this.children){const n=child?.find?.(test);if(n)return n}}
 }
-async function run(harness,peer){
+async function run(harness,peer,lang){
  const sheet=new Element(),calls=[],stream={getTracks:()=>[track],getAudioTracks:()=>[track]};
- const track={getSettings:()=>({echoCancellation:true}),stop(){this.stopped=true},addEventListener(){}};
+ const track={getSettings:()=>lang?.aecThrow?(()=>{throw Error('blocked')})():({echoCancellation:lang&&'aec' in lang?lang.aec:true}),stop(){this.stopped=true},addEventListener(){}};
  const find=title=>sheet.find(e=>e.title===title);
  const listeners={};
  const doc={querySelector:s=>s==='#terminal-sheet'?sheet:s.startsWith('#')?sheet.find(e=>e.id===s.slice(1))||new Element():null,
   querySelectorAll:()=>[],createElement:()=>new Element(),createElementNS:()=>new Element(),hidden:false,
   activeElement:new Element(),addEventListener(k,fn){(listeners[k]??=[]).push(fn)},documentElement:{dataset:{demoSync:'ready'}}};
- const state={plays:0,stops:0,streams:0},name='Atlas',prefix=peer?'/view/peer-relay/east':'';
+ const follow=scenario?.startsWith('steer-');
+ const state={working:false,plays:0,stops:0,streams:0,sent:[]},name='Atlas',prefix=peer?'/view/peer-relay/east':'';
  const fresh=['hermes','codex'].includes(harness);
  const identity=fresh?{mail_instance_id:'a'.repeat(32),mail_agent_id:9}:{};
  const target={choice:'c'.repeat(64),revision:'d'.repeat(64),name,pane_label:'Pane 1',harness,...identity};
  const r=record();
+ r.recordVersion=1;r.provider=harness;
  if(scenario!=='empty')r.append([entry('base','assistant','Earlier answer')],null);
- const history={enabled:async()=>true,mount(){},element:()=>new Element(),unmount(){},restore(){},voiceRecord:()=>[1,harness],
+ const history={enabled:async()=>true,mount(){},element:()=>new Element(),unmount(){},restore(){},voiceRecord:r.voiceRecord,
+  voiceHistoryAt:()=>scenario==='steer-refused'?state.historyAt||1:undefined,
   setVoicePlayback:r.setVoicePlayback,beginPending:r.beginPending,finishPending(item,ok){
-   assert.ok(ok);
+   if(!follow&&scenario!=='first-unknown')assert.ok(ok);
    r.finishPending(item,ok);
+   if(!ok)return;
+   if(follow&&!state.asked){
+    state.asked=true;
+    r.append([...r.events,entry('first','user',item.text)],null);
+    return;
+   }
    const key=String(r.events.length);
    if(scenario==='race'){
     r.append([...r.events,{...entry('other','user',item.text),ts:'2030-01-01T10:00:00.499Z'},
@@ -120,10 +245,10 @@ async function run(harness,peer){
    if(scenario==='no-zone')prompt.ts='2030-01-01T11:00:00';
    r.append([...r.events,prompt,
     {...entry('progress'+key,'assistant','Working'),variant:'update'}],null);
-   if(!scenario)assert.equal(r.voiceReply(item),null);
+   if(!scenario)assert.deepEqual(plain(r.voiceReply(item)),{replies:[],ended:false,prompt:'prompt'+key});
    r.append([...r.events,entry('reply'+key,'assistant','Offline mode works.')],null);
   },voiceReply:r.voiceReply};
- const context={console,Date:class extends Date{static now(){return Date.now()+(state.elapsed||0)}},node:()=>new Element(),document:doc,TextEncoder,AbortController,MutationObserver:class{observe(){}},
+ const context={console,crypto:globalThis.crypto,Date:class extends Date{static now(){return Date.now()+(state.elapsed||0)}},node:()=>new Element(),document:doc,TextEncoder,AbortController,MutationObserver:class{observe(){}},
   innerHeight:844,queueMicrotask,setTimeout,clearTimeout,ArrayBuffer,Uint8Array,DataView,
   addEventListener(){},scrollTo(){},history:{pushState(){}},location:{host:'reader.example.ts.net',protocol:'https:'},isSecureContext:true,
   navigator:{mediaDevices:{addEventListener(){},removeEventListener(){},async getUserMedia(){state.streams++;return stream}}},
@@ -135,33 +260,98 @@ async function run(harness,peer){
   },
   AudioWorkletNode:class{constructor(){state.port=this.port={postMessage(data){state.mode=data}}}connect(){}disconnect(){}},
   WebSocket:class extends WebSocket{
-   send(data){if(typeof data==='string'&&data.startsWith('tts:say:'))state.spoken=data;super.send(data)}
+   send(data){
+    if(typeof data==='string'){
+     if(data.startsWith('tts:say:'))state.spoken=data;
+     state.sent.push(data);
+    }
+    super.send(data);
+   }
    constructor(url){
-   assert.equal(url,'wss://reader.example.ts.net/view/voice/ws');
-   super('ws://127.0.0.1:'+server.address().port+'/view/voice/ws');state.ws=this;
-  }},
+    assert.match(url,/^wss:\/\/reader\.example\.ts\.net\/view\/voice\/ws(?:\?language=(?:auto|ja|en))?$/);
+    const suffix=url.slice('wss://reader.example.ts.net'.length);
+    super('ws://127.0.0.1:'+server.address().port+suffix);state.ws=this;
+    this.addEventListener('open',()=>{state.opened=true});
+    this.addEventListener('message',ev=>{if(typeof ev.data==='string'&&JSON.parse(ev.data).ready)state.ready=true});
+    this.addEventListener('close',()=>{state.closed=true});
+   }
+  },
   AGENTSTACK_DEMO:{portraitURL:()=>''},OrreryMobileConversation:history,
   OrreryMobileProfile:{target:()=>peer?{isRemote:true,baseName:name,relayPrefix:prefix,machine:{name:'East'}}:null},
-  OrreryMobileAgent:{forName:()=>({harness})},
+  OrreryMobileAgent:{forName:()=>({harness:['steer-unsupported','steer-expired'].includes(scenario)?'other':harness,
+   running:true,state:state.working?'work':state.activity||'wait'})},
   fetch:async(url,options)=>{
    const op=url.split('/').pop(),body=options.body?JSON.parse(options.body):null;
    calls.push({op,url,body});
    let value={contract:'orrery-mobile-pane-v1',epoch:'b'.repeat(32),target};
-   if(!body)Object.assign(value,{api:fresh?34:31,supported:fresh?'fresh-managed-pane':'legacy-managed-pane',enabled:true,ack:'tmux-command-accepted'});
+   if(!body)Object.assign(value,{api:31,supported:'legacy-managed-pane',enabled:true,ack:'tmux-command-accepted'});
+   if(op==='terminal'&&follow)value.steer=true;
    if(op==='targets')value.targets=[target];
+   if(op==='preview'&&state.previewFailed)throw Error('temporary preview outage');
    if(op==='preview')value.text='';
    if(op==='prepare'&&scenario==='prepare')await new Promise(resolve=>state.release=resolve);
+   if(op==='prepare')state.modeSent=body.mode;
+   if(state.modeSent&&['prepare','commit','status'].includes(op)){
+    assert.equal(options.headers['X-ORRERY-Mobile-Steer'],'1');
+    value.mode=state.modeSent;
+   }
    if(op==='prepare')Object.assign(value,{intent:'i',confirmation:'x',text:body.text,state:'prepared',expires_in:30});
    if(op==='commit')Object.assign(value,{intent:'i',state:'accepted',commit_received_ms:scenario==='no-clock'?undefined:commitTime});
+   if(scenario==='first-unknown'&&['commit','status'].includes(op)&&calls.filter(c=>c.op==='commit').length===1){
+    Object.assign(value,{intent:'i',state:'unknown'});delete value.commit_received_ms;
+   }
+   if(state.modeSent&&['commit','status'].includes(op)){
+    value.intent='i';
+    if(scenario==='steer-refused')value.state='refused';
+    if(scenario==='steer-draft')Object.assign(value,{state:'refused',error:'editor-not-empty'});
+    if(scenario==='steer-unknown'){value.state='unknown';delete value.commit_received_ms}
+   }
    return {ok:true,text:async()=>JSON.stringify(value)};
   }};
+ const store=new Map();
+ if(lang){
+  if(lang.initial!==undefined)store.set(lang.key,lang.initial);
+  if(lang.languages!==undefined)context.navigator.languages=lang.languages;
+  if(lang.language!==undefined)context.navigator.language=lang.language;
+  context.localStorage={
+   getItem(k){if(lang.throws)throw Error('blocked');return store.has(k)?store.get(k):null},
+   setItem(k,v){if(lang.throws)throw Error('blocked');store.set(k,String(v))}
+  };
+ }
  context.window=context;
  vm.createContext(context);
  vm.runInContext(voice,context);
- vm.runInContext('/* Common, opt-in pane terminal.'+terminal,context);
+ vm.runInContext('/* Common, opt-in pane terminal.'+
+  terminal.replace('window.OrreryMobileTerminal={','window.testPoll=poll;window.OrreryMobileTerminal={'),context);
  await delay(0);
  await context.OrreryMobileTerminal.open(peer?'Atlas@east':name,identity,'conversation');
  await delay(5);
+ if(lang?.kanaria){
+  const byText=t=>sheet.find(e=>e.textContent===t);
+  find('Start voice').onclick();
+  if(lang.kanaria==='kanaria-mandatory'){
+   await wait(()=>byText('Set up voice in cockpit first.'));
+   assert.ok(!byText('Install & Start'));
+   await wait(()=>state.closed);
+   console.log(lang.kanaria,'ok');
+   return {mode:'ok'};
+  }
+  await wait(()=>byText('Install Kanaria (JA) · ~350 MB'));
+  assert.ok(byText('Skip & use Whisper'));
+  assert.ok(byText('Install & Start'));
+  byText(lang.kanaria==='kanaria-skip'?'Skip & use Whisper':'Install & Start').onclick();
+  await wait(()=>sheet.find(e=>e.className==='voice-status')?.textContent==='Ready');
+  assert.ok(!sheet.find(e=>e.className==='voice-install'));
+  find('End voice').onclick();
+  await wait(()=>state.closed);
+  console.log(lang.kanaria,'ok');
+  return {mode:'ok'};
+ }
+ if(lang){
+  find('Start voice').onclick();
+  await wait(()=>state.opened&&state.ready&&find('Voice details'));
+  return {sheet,find,sent:state.sent,store,state,async close(){find('End voice').onclick();await wait(()=>state.closed)}};
+ }
  assert.equal(state.streams,0);
  context.isSecureContext=false;
  find('Start voice').onclick();
@@ -220,7 +410,144 @@ async function run(harness,peer){
   return;
  }
  const sentGeneration=state.mode.generation;
- pcm();
+ if(scenario==='recipient'){
+  context.frameElement={closest:()=>true};
+  await context.testPoll();
+  assert.ok(sheet.find(e=>e.textContent==='Recipient changed'));
+  assert.ok(track.stopped);
+  assert.ok(!calls.some(c=>c.op==='commit'));
+  return;
+ }
+ if(scenario==='provider'){
+  r.provider='Claude';r.recordVersion++;
+  await context.testPoll();
+  assert.equal(sheet.find(e=>e.className==='voice-mode')?.textContent,'Dictation');
+  assert.ok(sheet.find(e=>e.textContent==='Recipient changed · Dictation'));
+  assert.ok(!track.stopped);
+  assert.equal(state.mode.mode,'listen');
+  await state.ws.onmessage({data:JSON.stringify({generation:sentGeneration,text:'Late speech'})});
+  pcm();
+  await wait(()=>doc.querySelector('#terminal-text').value==='Check offline mode');
+  assert.ok(!calls.some(c=>c.op==='commit'));
+  find('End voice').onclick();
+  return;
+ }
+ if(scenario==='revision'){
+  target.revision='e'.repeat(64);
+  await context.testPoll();
+  assert.equal(sheet.find(e=>e.className==='voice-mode')?.textContent,'Converse');
+  assert.ok(!track.stopped);
+  pcm();
+ }else if(scenario==='history'){
+  r.recordConfirmed=false;r.recordVersion++;r.provider='';
+  await context.testPoll();
+  pcm();
+  await wait(()=>sheet.find(e=>e.textContent==='Waiting to send follow-up'));
+  assert.ok(!track.stopped);
+  assert.ok(!calls.some(c=>c.op==='prepare'));
+  r.recordVersion++;r.provider=harness;r.recordConfirmed=true;
+  await context.testPoll();
+  assert.equal(sheet.find(e=>e.className==='voice-mode')?.textContent,'Converse');
+ }else if(scenario==='preview'){
+  state.previewFailed=true;
+  await context.testPoll();await context.testPoll();
+  pcm();
+  await wait(()=>sheet.find(e=>e.textContent==='Waiting to send follow-up'));
+  assert.ok(!track.stopped);
+  assert.ok(!calls.some(c=>c.op==='prepare'));
+  state.previewFailed=false;
+  await context.testPoll(true);
+ }else pcm();
+ if(scenario==='first-unknown'){
+  await wait(()=>sheet.find(e=>e.textContent==='Delivery unconfirmed. Check the terminal.'));
+  assert.ok(!track.stopped);
+  assert.equal(calls.filter(c=>c.op==='status').length,1);
+  assert.equal(calls.filter(c=>c.op==='commit').length,1);
+  await state.ws.onmessage({data:JSON.stringify({generation:sentGeneration,text:'Another question'})});
+  assert.equal(calls.filter(c=>c.op==='commit').length,2);
+  assert.equal(calls.filter(c=>c.op==='prepare').at(-1).body.text.replace(VOICE_TAG,''),'Another question');
+ }
+ if(follow){
+  const modes=()=>calls.filter(c=>c.op==='prepare').map(c=>c.body.mode||'normal');
+  const commits=()=>calls.filter(c=>c.op==='commit').length;
+  await wait(()=>state.asked);
+  assert.equal(state.mode.mode,'listen');
+  state.working=true;
+  if(scenario==='steer-null'){
+   const field=doc.querySelector('#terminal-text');
+   field.value='Manual draft';field.oninput();
+  }
+  pcm();
+  if(scenario==='steer-unsupported'||scenario==='steer-refused'){
+   await wait(()=>sheet.find(e=>e.textContent==='Waiting to send follow-up'));
+   const before=scenario==='steer-refused'?['normal','steer']:['normal'];
+   assert.deepEqual(modes(),before);
+   assert.equal(commits(),before.length);
+   state.working=false;
+   if(scenario==='steer-unsupported'){
+    state.activity='unknown';
+    pcm();
+   }else{
+    await delay(850);
+    assert.equal(commits(),before.length,'A local poll is not a history refresh');
+    state.historyAt=Date.now();
+    r.append([...r.events,entry('priorAnswer','assistant','Offline mode works.')],null);
+    await wait(()=>state.plays===1);
+    await delay(450);
+    assert.equal(commits(),before.length,'Do not send over the earlier reply');
+    for(let i=1;i<=3;i++){
+     state.source.onended();
+     await wait(()=>i===3?state.mode.mode==='listen':state.plays===i+1);
+    }
+   }
+   await wait(()=>state.plays===(scenario==='steer-refused'?4:1));
+   assert.deepEqual(modes(),[...before,'normal']);
+   if(scenario==='steer-unsupported')assert.equal(calls.filter(c=>c.op==='prepare').at(-1).body.text.replace(VOICE_TAG,''),
+    'Check offline mode Check offline mode');
+  }else if(['steer-expired','steer-draft','steer-null'].includes(scenario)){
+   if(scenario==='steer-expired'){
+    await wait(()=>sheet.find(e=>e.textContent==='Waiting to send follow-up'));
+    state.elapsed=121000;
+   }
+   const note=scenario==='steer-draft'?'Check terminal draft':'Not sent · Check terminal';
+   await wait(()=>sheet.find(e=>e.textContent===note));
+   await delay(450);
+   assert.equal(commits(),scenario==='steer-draft'?2:1);
+   assert.ok(find('End voice'));
+   assert.ok(!track.stopped);
+   if(scenario==='steer-draft'||scenario==='steer-null'){
+    const field=doc.querySelector('#terminal-text');
+    field.value='';field.oninput();
+   }
+   state.working=false;
+   await state.ws.onmessage({data:JSON.stringify({generation:state.mode.generation,text:'Another question'})});
+   await wait(()=>state.plays===1);
+   assert.equal(calls.filter(c=>c.op==='prepare').at(-1).body.text.replace(VOICE_TAG,''),'Another question');
+  }else if(scenario==='steer-unknown'){
+   await wait(()=>sheet.find(e=>e.textContent==='Delivery unconfirmed. Check the terminal.'));
+   assert.equal(calls.filter(c=>c.op==='status').length,1);
+   assert.deepEqual(modes(),['normal','steer']);
+   assert.equal(commits(),2);
+   state.working=false;
+   await state.ws.onmessage({data:JSON.stringify({generation:sentGeneration,text:'Another question'})});
+   await wait(()=>state.plays===1);
+   assert.equal(calls.filter(c=>c.op==='prepare').at(-1).body.text.replace(VOICE_TAG,''),'Another question');
+  }else{
+   await wait(()=>state.plays===1);
+   assert.deepEqual(modes(),['normal','steer']);
+  }
+  assert.equal(state.spoken,'tts:say:Preston:Offline mode works.');
+  assert.equal(commits(),modes().length);
+  const wires=calls.filter(c=>c.op==='prepare').map(c=>c.body.text);
+  for(const [i,wire] of wires.entries()){
+   assert.match(wire,VOICE_TAG);
+   assert.equal(wire.includes(VOICE_GUIDANCE),i===0);
+   assert.equal(wire.split('[Voice ').length,2,'Only one tag per submission');
+  }
+  if(scenario==='steer-refused')assert.equal(wires[2],wires[1],'Retain the marker through fallback');
+  find('Interrupt playback').onclick();find('End voice').onclick();
+  return;
+ }
  if(scenario==='prepare'){
   await wait(()=>state.release);
   find('Dictation').onclick();
@@ -283,14 +610,69 @@ async function run(harness,peer){
   find('End voice').onclick();
   return;
  }
+ if(scenario==='voice-turns'){
+  const preps=()=>calls.filter(c=>c.op==='prepare').map(c=>c.body.text);
+  await wait(()=>state.plays===1);
+  // Turn 1: fresh Converse turn carries guidance and not interrupted; input box stays clean.
+  assert.equal(preps().length,1);
+  assert.match(preps()[0],VOICE_TAG);
+  assert.ok(preps()[0].includes(VOICE_GUIDANCE));
+  assert.ok(!preps()[0].includes(VOICE_INTERRUPTED));
+  assert.equal(doc.querySelector('#terminal-text').value,'','Sent draft must stay clean');
+  // Manual interrupt sets interrupted for turn 2 only (guards M5).
+  find('Interrupt playback').onclick();
+  pcm();
+  await wait(()=>state.plays===2);
+  assert.equal(preps().length,2);
+  assert.match(preps()[1],VOICE_TAG);
+  assert.ok(!preps()[1].includes(VOICE_GUIDANCE));
+  assert.ok(preps()[1].includes(VOICE_INTERRUPTED));
+  // Normal playback end leaves interrupted cleared on turn 3 (guards M9).
+  state.source.onended();
+  await wait(()=>state.plays===3);
+  state.source.onended();
+  await wait(()=>state.plays===4);
+  state.source.onended();
+  await wait(()=>state.mode.mode==='listen');
+  pcm();
+  await wait(()=>state.plays===5);
+  assert.equal(preps().length,3);
+  assert.match(preps()[2],VOICE_TAG);
+  assert.ok(!preps()[2].includes(VOICE_GUIDANCE));
+  assert.ok(!preps()[2].includes(VOICE_INTERRUPTED));
+  // Mode round-trip resets both guided and interrupted (guards M3).
+  find('Interrupt playback').onclick();
+  find('Dictation').onclick();
+  const genBefore=state.mode.generation;
+  find('Converse').onclick();
+  await wait(()=>state.mode.generation>genBefore&&state.mode.mode==='listen');
+  pcm();
+  await wait(()=>state.plays===6);
+  assert.equal(preps().length,4);
+  assert.match(preps()[3],VOICE_TAG);
+  assert.ok(preps()[3].includes(VOICE_GUIDANCE));
+  assert.ok(!preps()[3].includes(VOICE_INTERRUPTED));
+  find('Interrupt playback').onclick();
+  find('End voice').onclick();
+  console.log('voice-turns ok');
+  return;
+ }
  if(scenario){
+  if(['history','revision'].includes(scenario)){
+   assert.equal(calls.filter(c=>c.op==='commit').length,1);
+   assert.equal(calls.find(c=>c.op==='prepare').body.revision,target.revision);
+  }
   assert.equal(state.spoken,'tts:say:Preston:Offline mode works.');
   find('Interrupt playback').onclick();find('End voice').onclick();return;
  }
  assert.equal(calls.filter(c=>c.op==='commit').length,1);
- const prep=calls.find(c=>c.op==='prepare');
- assert.equal(prep.url,prefix+'/view/terminal/prepare');
- assert.equal(prep.body.text,'Check offline mode');
+ const preps=calls.filter(c=>c.op==='prepare');
+ assert.equal(preps[0].url,prefix+'/view/terminal/prepare');
+ assert.ok(preps[0].body.text.startsWith('Check offline mode [Voice '),preps[0].body.text);
+ assert.match(preps[0].body.text,VOICE_TAG);
+ assert.ok(preps[0].body.text.includes(VOICE_GUIDANCE),'First Converse turn must include guidance');
+ assert.ok(!preps[0].body.text.includes(VOICE_INTERRUPTED));
+ assert.ok(!String(sheet.find(e=>e.className==='voice-caption')?.textContent||'').includes('[Voice '));
  const prior=state.mode;
  const stale=new ArrayBuffer(12);new DataView(stale).setUint32(0,prior.generation-1);
  state.ws.onmessage({data:stale});
@@ -308,6 +690,11 @@ async function run(harness,peer){
  state.port.onmessage({data:{generation:state.mode.generation,preRoll:[onset.buffer]}});
  await wait(()=>state.plays===2);
  assert.equal(calls.filter(c=>c.op==='commit').length,2);
+ const second=calls.filter(c=>c.op==='prepare')[1].body.text;
+ assert.ok(second.startsWith('Check offline mode [Voice '),second);
+ assert.match(second,VOICE_TAG);
+ assert.ok(!second.includes(VOICE_GUIDANCE),'Guided Converse turn must omit guidance');
+ assert.ok(second.includes(VOICE_INTERRUPTED),'Interrupted Converse turn must include interrupted notice');
  state.ws.onmessage({data:late});
  await delay(10);
  assert.equal(state.plays,2);
@@ -320,8 +707,148 @@ async function run(harness,peer){
  assert.ok(track.stopped);
  console.log(harness,peer?'peer':'local','ok');
 }
+async function runLanguage(){
+ const key='orrery.mobile.voice-language';
+ const session=(initial,throws=false,locale={})=>run('codex',false,{key,initial,throws,...locale});
+ const s1=await session();
+ assert.deepEqual(s1.sent,[],'Unset language must send nothing on open');
+ assert.equal(s1.find('Voice details')['aria-expanded'],'false');
+ s1.find('Voice details').onclick();
+ assert.equal(s1.find('Voice details')['aria-expanded'],'true');
+ const dock=s1.sheet.find(e=>e.className==='voice-dock');
+ assert.ok(dock.children[1].find(e=>e.className==='voice-note'&&e.textContent==='Language'),'Language row must appear first');
+ assert.equal(dock.children[2].className,'voice-note','Echo cancellation note must appear between Language and Reply speed');
+ assert.ok(dock.children[3].find(e=>e.className==='voice-note'&&String(e.textContent).startsWith('Reply speed')),'Reply speed must appear last');
+ const group=s1.sheet.find(e=>e.className==='voice-languages');
+ assert.equal(group?.role,'group');
+ assert.equal(group['aria-label'],'Language');
+ const pressed=s=>({auto:s.find('Auto language')['aria-pressed'],ja:s.find('Japanese')['aria-pressed'],en:s.find('English')['aria-pressed']});
+ assert.equal(s1.find('Auto language').textContent,'Auto');
+ assert.equal(s1.find('Japanese').textContent,'JA');
+ assert.equal(s1.find('English').textContent,'EN');
+ assert.deepEqual(pressed(s1),{auto:'false',ja:'false',en:'false'});
+ s1.find('Japanese').onclick();
+ assert.equal(s1.store.get(key),'ja');
+ assert.deepEqual(pressed(s1),{auto:'false',ja:'true',en:'false'});
+ assert.deepEqual(s1.sent,['language:ja']);
+ s1.find('Japanese').onclick();
+ assert.deepEqual(s1.sent,['language:ja'],'Clicking active language must not resend');
+ s1.find('English').onclick();
+ assert.equal(s1.store.get(key),'en');
+ assert.deepEqual(pressed(s1),{auto:'false',ja:'false',en:'true'});
+ s1.find('Auto language').onclick();
+ assert.equal(s1.store.get(key),'auto');
+ assert.deepEqual(pressed(s1),{auto:'true',ja:'false',en:'false'});
+ assert.deepEqual(s1.sent,['language:ja','language:en','language:auto']);
+ await s1.close();
+ for(const [code,name] of [['auto','Auto language'],['ja','Japanese']]){
+  const s=await session(code);
+  await wait(()=>s.sent.length===1);
+  assert.deepEqual(s.sent,['language:'+code]);
+  s.find('Voice details').onclick();
+  assert.equal(s.find(name)['aria-pressed'],'true');
+  await s.close();
+ }
+ const bad=await session('fr');
+ await delay(30);
+ assert.deepEqual(bad.sent,[],'Invalid stored language must not be sent');
+ bad.find('Voice details').onclick();
+ assert.deepEqual(pressed(bad),{auto:'false',ja:'false',en:'false'});
+ await bad.close();
+ const blocked=await session(undefined,true);
+ assert.deepEqual(blocked.sent,[]);
+ blocked.find('Voice details').onclick();
+ blocked.find('Japanese').onclick();
+ assert.equal(blocked.find('Japanese')['aria-pressed'],'true');
+ assert.deepEqual(blocked.sent,['language:ja']);
+ await blocked.close();
+ // Japanese browser locale defaults to JA when unset; explicit choice still wins.
+ const jaDefault=await session(undefined,false,{languages:['ja-JP','en-US']});
+ await wait(()=>jaDefault.sent.length===1);
+ assert.deepEqual(jaDefault.sent,['language:ja']);
+ jaDefault.find('Voice details').onclick();
+ assert.deepEqual(pressed(jaDefault),{auto:'false',ja:'true',en:'false'});
+ await jaDefault.close();
+ const jaFallback=await session(undefined,false,{languages:[],language:'ja'});
+ await wait(()=>jaFallback.sent.length===1);
+ assert.deepEqual(jaFallback.sent,['language:ja']);
+ await jaFallback.close();
+ const enDefault=await session(undefined,false,{languages:['en-US','ja']});
+ await delay(30);
+ assert.deepEqual(enDefault.sent,[],'Non-ja primary locale must send nothing when unset');
+ enDefault.find('Voice details').onclick();
+ assert.deepEqual(pressed(enDefault),{auto:'false',ja:'false',en:'false'});
+ await enDefault.close();
+ const jaOverrideAuto=await session('auto',false,{languages:['ja-JP']});
+ await wait(()=>jaOverrideAuto.sent.length===1);
+ assert.deepEqual(jaOverrideAuto.sent,['language:auto']);
+ jaOverrideAuto.find('Voice details').onclick();
+ assert.deepEqual(pressed(jaOverrideAuto),{auto:'true',ja:'false',en:'false'});
+ await jaOverrideAuto.close();
+ const jaOverrideEn=await session('en',false,{languages:['ja-JP']});
+ await wait(()=>jaOverrideEn.sent.length===1);
+ assert.deepEqual(jaOverrideEn.sent,['language:en']);
+ jaOverrideEn.find('Voice details').onclick();
+ assert.deepEqual(pressed(jaOverrideEn),{auto:'false',ja:'false',en:'true'});
+ await jaOverrideEn.close();
+ console.log('language ok');
+}
+ async function runSensitivity(){
+ const key='oc-voice-sensitivity';
+ const session=(initial,throws=false,extra={})=>run('codex',false,{key,initial,throws,...extra});
+ const pressed=s=>({low:s.find('Low sensitivity')['aria-pressed'],standard:s.find('Standard sensitivity')['aria-pressed'],high:s.find('High sensitivity')['aria-pressed']});
+ const s1=await session();
+ assert.equal(s1.state.mode.sensitivity,'standard','Default sensitivity must be standard');
+ s1.find('Voice details').onclick();
+ const group=s1.sheet.find(e=>e['aria-label']==='Interruption sensitivity');
+ assert.equal(group?.role,'group');
+ assert.equal(s1.find('Low sensitivity').textContent,'Low');
+ assert.equal(s1.find('Standard sensitivity').textContent,'Standard');
+ assert.equal(s1.find('High sensitivity').textContent,'High');
+ assert.deepEqual(pressed(s1),{low:'false',standard:'true',high:'false'});
+ const active=s1.state.mode;
+ s1.find('High sensitivity').onclick();
+ assert.equal(s1.store.get(key),'high');
+ assert.deepEqual(pressed(s1),{low:'false',standard:'false',high:'true'});
+ assert.equal(s1.state.mode,active,'Changing sensitivity must not interrupt active capture');
+ s1.find('Low sensitivity').onclick();
+ assert.equal(s1.store.get(key),'low');
+ assert.deepEqual(pressed(s1),{low:'true',standard:'false',high:'false'});
+ await s1.close();
+ const s2=await session('low');
+ assert.equal(s2.state.mode.sensitivity,'low','Saved sensitivity must apply to next session');
+ s2.find('Voice details').onclick();
+ assert.deepEqual(pressed(s2),{low:'true',standard:'false',high:'false'});
+ await s2.close();
+ const bad=await session('loud');
+ assert.equal(bad.state.mode.sensitivity,'standard','Invalid stored sensitivity must fall back to standard');
+ bad.find('Voice details').onclick();
+ assert.deepEqual(pressed(bad),{low:'false',standard:'true',high:'false'});
+ await bad.close();
+ const blocked=await session(undefined,true);
+ blocked.find('Voice details').onclick();
+ blocked.find('High sensitivity').onclick();
+ assert.deepEqual(pressed(blocked),{low:'false',standard:'false',high:'true'});
+ await blocked.close();
+ for(const extra of [{aec:undefined},{aecThrow:true}]){
+  const noAec=await session('high',false,extra);
+  noAec.find('Voice details').onclick();
+  assert.ok(!noAec.sheet.find(e=>e['aria-label']==='Interruption sensitivity'),'Hide sensitivity when AEC cannot be verified');
+  assert.ok(noAec.sheet.find(e=>e.textContent==='Tap the mic to interrupt playback.'));
+  await noAec.close();
+ }
+ console.log('sensitivity ok');
+}
+async function runKanaria(mode){
+ const s=await run('codex',false,{key:'orrery.mobile.voice-language',languages:['ja-JP','en-US'],kanaria:mode});
+ assert.equal(s.mode,'ok');
+}
 try{
  if(scenario==='older')olderPages();
+ else if(scenario==='language')await runLanguage();
+ else if(scenario==='sensitivity')await runSensitivity();
+ else if(scenario==='voice-tag')voiceTagDisplay();
+ else if(scenario?.startsWith('kanaria-'))await runKanaria(scenario);
  else if(scenario)await run('codex',false);
  else for(const harness of ['claude','codex','dsh','hermes','antigravity'])for(const peer of [false,true])await run(harness,peer);
 }finally{server.close()}

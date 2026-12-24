@@ -47,6 +47,7 @@ file と tool argument の境界を変えません。旧 Keychain service は既
 
 - **発火:** すべての `SessionStart` source。startup だけでなく resume、`/clear`、compact 後にも走ります。
 - **入れ子の起動:** macOS・Linux 共通の `ps` で shell wrapper を越えて祖先をたどり、Claude が別の Claude または Codex の内側にいると確認できた場合は、SessionStart の登録・owner token・セッション索引の更新を省きます。内側の Claude の会話は続行します。祖先から確認できない起動では、通常どおり identity の解決へ進みます。
+- **名前を引き継いだ外部の起動:** エージェントから開いた別のアプリなどが `AGENT_NAME` や `TMUX_PANE` を引き継いで Claude を起動した場合も、登録・セッション索引・稼働記録（lease）・identity の案内を省きます。解決した名前の tmux pane のプロセスが祖先にいないとき、または同じ名前の稼働記録を別の生きているプロセスが持っているときに、外部の起動と判定します。
 - 従来の shell 登録経路では、Mail が応答したら同じ project・名前のプロフィールを `whois` で確認します。登録済みの `program` が `claude` または `claude-code` の場合にだけ shell から再登録します。非 Claude の名前を継承した場合やプロフィールを確認できない場合は、owner token やセッション索引、稼働記録に触れる前にフックを終えます。
 - 再登録時のモデルは `CLAUDE_CHILD_MODEL`、`AGENTSTACK_CLAUDE_MODEL`、SessionStart のモデル ID、確認済みプロフィールのモデル ID の順に選びます。いずれも無い場合は `claude-code` を使います。
 - **動作:** identity を `AGENT_NAME` → pane metadata → exact tmux session の順で解決し、ORRERY Mail の liveness を確認します。確認済みの Claude identity を owner token で shell 側から再登録します。そのうえで、登録済み・儀式不要を明示した embedded task、提供 tool schema が示す bound proxy、raw/direct 接続の順に最初に一致した経路だけを使うよう案内します。embedded task は parent の有無だけで除外しません。shell 登録と raw MCP tool session の認証は別です。
@@ -177,7 +178,7 @@ service が応答しているなら登録は可能なので、既定は**要求�
 | [`prepare-codex-session-binding.py`](../hooks/prepare-codex-session-binding.py) | Codex CLI launcher が ORRERY Mail 登録後、CLI 起動直前に実行 | server 応答由来の project・数値 agent ID・name・program に fresh `launch_id` を加える。child は非秘密の launch origin / MCP profile も加え、今回の receipt 期待を atomic write |
 | [`record-codex-session-index.py`](../integrations/codex_app/plugin/scripts/record-codex-session-index.py) | 公式 Codex `SessionStart` payload を plugin runner が同期入力 | payload の `session_id` と rollout header ID を照合し、同じ `launch_id` の current launch だけを Codex session index として atomic write。検証済み `child` / `standalone` provenance も receipt へ引き継ぐ |
 | [`resolve-agent-name.sh`](../hooks/resolve-agent-name.sh) | identity が必要な reminder、reservation、cleanup helper が source | env → exact tmux session → session index（caller が `AGENTSTACK_SESSION_ID` を渡した場合）の順で identity を解決 |
-| [`spawn_child.sh`](../hooks/spawn_child.sh) | `/delegate` または dashboard の NEW AGENT が child 起動時に明示実行 | identity、token、task mail、reservation、tmux、Claude / Codex、worktree、readiness を一つの launch transaction にまとめる |
+| [`spawn_child.sh`](../hooks/spawn_child.sh) | `/delegate` または dashboard の `POST /api/spawn`（cockpit とスマホの New Agent が使う）が child 起動時に明示実行 | identity、token、task mail、reservation、tmux、Claude / Codex、worktree、readiness を一つの launch transaction にまとめる |
 | [`spawn_gemini_child.sh`](../hooks/spawn_gemini_child.sh) | 親 agent や CLI から Gemini（Antigravity）子を委任起動するときに実行 | 事前登録・worktree 作成・予約を行い、`spawn_gemini_preregistered.sh` へ引き渡す |
 | [`spawn_gemini_preregistered.sh`](../hooks/spawn_gemini_preregistered.sh) | Dashboard または `spawn_gemini_child.sh` が事前登録済み Gemini を起動するときに実行 | 親なし／委任 Antigravity セッションの専用設定・MCP・hook を用意し、`agy` の対話または stream-json 実行を管理 |
 | [`cleanup-child-agent.sh`](../hooks/cleanup-child-agent.sh) | `spawn_child.sh` が起動した child の REPL command が終了した直後 | reservation release と remote identity retire を確認後、managed list / state / credential / MCP config を整理。失敗時は state と資格を保持し非0 |
@@ -205,11 +206,11 @@ SessionStart の shell 登録成功時も、同じ writer にその event の pa
 
 ### Codex CLI session binding helper
 
-`prepare-codex-session-binding.py` は launcher が取得した正式な登録情報を `$AGENTSTACK_RUNTIME_DIR/codex_launches/<agent_id>.json` に記録します。`launch_id` は起動ごとに新しく、`binding_expected` と起動種別を含みます。Codex child では `launch_origin: child` と `codex_mcp_profile: inherit | orrery-only` も明示し、recorder が数値 ID・name・project・provider と一緒に bound receipt へコピーします。これらは非秘密で、owner credential を含みません。prepare は CLI 起動前の必要条件で、helper が無い、lock を作れない、または metadata を atomically 保存できない場合、launcher は新しい CLI を開始しません。これにより旧 launch / receipt を新 run の成功として残しません。pre-register helper と dashboard NEW AGENT は数値 ID を token とは別の非秘密 sidecar に残し、`spawn_child.sh` が child state へ取り込むため、名前による DB 再検索や親の一般 env を identity 根拠にしません。
+`prepare-codex-session-binding.py` は launcher が取得した正式な登録情報を `$AGENTSTACK_RUNTIME_DIR/codex_launches/<agent_id>.json` に記録します。`launch_id` は起動ごとに新しく、`binding_expected` と起動種別を含みます。Codex child では `launch_origin: child` と `codex_mcp_profile: inherit | orrery-only` も明示し、recorder が数値 ID・name・project・provider と一緒に bound receipt へコピーします。これらは非秘密で、owner credential を含みません。prepare は CLI 起動前の必要条件で、helper が無い、lock を作れない、または metadata を atomically 保存できない場合、launcher は新しい CLI を開始しません。これにより旧 launch / receipt を新 run の成功として残しません。pre-register helper と dashboard の `POST /api/spawn` は数値 ID を token とは別の非秘密 sidecar に残し、`spawn_child.sh` が child state へ取り込むため、名前による DB 再検索や親の一般 env を identity 根拠にしません。
 
 `record-codex-session-index.py` が identity に使う runtime 値は SessionStart stdin の `session_id` だけです。`CODEX_THREAD_ID`、`CODEX_SESSION_ID`、cwd、時刻、候補数は使いません。payload path の実体が通常 file で、先頭 `session_meta` ID が一致し、launch metadata の project・数値 ID・name・program と launcher がこの process に渡した `launch_id` がすべて一致したときだけ `provider: codex` の receipt を書きます。provenance は launcher が `standalone`、または `child` と有効な MCP profile の組を明示した場合だけコピーし、矛盾する metadata は invalid binding として拒否します。receipt は通常 cleanup が削除する state / token / child home の外に残るため、dashboard は cleanup 済み child、製品起動の top-level session、origin 不明の session を名前から推測せず区別できます。provenance 導入前の receipt はどちらにも昇格しません。recorder は trusted plugin runner と同梱し、index の runtime root は launch metadata path から導出します。login shell が親の `AGENTSTACK_RUNTIME_DIR` を復元しても保存先をすり替えられません。内蔵 subagent event は別 CLI process ではなく root ID を共有するため除外します。
 
-この recorder は `agentstack-codex-app` の SessionStart hook plugin が導入・有効で、かつ Codex でその lifecycle hooks が承認されている場合にだけ呼ばれます。Codex CLI と既存の Codex home がある環境では、core install/update が local marketplace と plugin を `codex plugin` 経由で登録・更新します。disabled の plugin は自動で有効化せず、hook の承認も自動化しません。レビュー待ちの場合は、Codex の `/hooks` で現在の ORRERY hooks をレビューして承認します。有効な plugin を持つ legacy の子は、tmux セッションを開く前に、子が使う Codex home の承認状態を確認します。plugin が無い/disabled の子は起動を止めず、stderr・doctor・Reader の理由で知らせます。plugin cache には hook 実行に必要な `hooks.json`、hook script、`hook_entry.py` とその依存モジュール、stable な MCP launcher だけを置き、MCP server・daemon・wake・schema は install 先の source から実行します。MCP/daemon の更新では cache の内容が変わらず再承認は要りませんが、hook script や `hook_entry.py` とその依存が変わり、hook 定義が一致していても、Codex は再承認を求めることがあります。
+この recorder は `agentstack-codex-app` の SessionStart hook plugin が導入・有効で、かつ Codex でその lifecycle hooks が承認されている場合にだけ呼ばれます。Codex CLI と既存の Codex home がある環境では、core install/update が local marketplace と plugin を `codex plugin` 経由で登録・更新します。disabled の plugin は自動で有効化せず、hook の承認も自動化しません。有効かどうかは Codex の `config.toml` の値で判断します。レビュー待ちの場合は、Codex の `/hooks` で現在の ORRERY hooks をレビューして承認します。有効な plugin を持つ legacy の子は、tmux セッションを開く前に、子が使う Codex home の承認状態を確認します。plugin が無い/disabled の子は起動を止めず、stderr・doctor・Reader の理由で知らせます。plugin cache に置くのは、plugin の定義、`hooks.json` と、install 先の script を呼ぶだけの小さな launcher です。hook script、`hook_entry.py`、MCP server、daemon、schema は install 先から実行するので、これらの更新では cache が変わらず、再承認は要りません。`hooks.json` や launcher、install 先の場所が変わると、再承認が要ることがあります。`coordinate` skill は plugin に含めず、installer が `~/.codex/skills/coordinate` にリンクします。同じ名前の skill が既にあれば変更しません。
 
 launcher と recorder は同じ agent-ID lock を取ります。launch metadata は最初の `session_id` を一方向に claim し、別 ID を一度でも検出するとその generation を競合状態に固定します。各 callback は fresh receipt nonce を launch metadata に先に書き、index は同じ nonce を持つときだけ有効です。したがって index の削除に失敗しても古い receipt は通らず、新 launch まで別 ID、`clear`、再入力、`compact` で自動復旧しません。新 launch を記録した後に旧 callback が遅着しても current `launch_id` と一致せず、現在の receipt を上書きしません。SessionStart hook 自体は fail-open で CLI を止めませんが、`no_transcript`、`id_mismatch`、`write_failed` 等を launch metadata / stderr に残します。dashboard は約10秒の表示猶予後も current receipt が無ければ詳細表示に `? UNBOUND`、明示的に履歴保存なしなら `— NO HISTORY` を表示し、理由は History tab だけに出します。
 
@@ -225,7 +226,11 @@ source 専用 helper で、`RESOLVED_AGENT` と解決 source を caller へ返�
 
 子の My Browser と一時ブラウザー用に自動生成する Chrome DevTools MCP は `1.10.1` に固定し、リリース時に `tools/list` と分類表を確認して固定版を更新します。
 
-My Browser を明示するには `--tools browser-mode:personal,browser-personal:<id>` を使います。ID は Google Chrome の `chrome`、Brave Browser の `brave`、Microsoft Edge の `edge` です。従来の My Chrome は Chrome のデータフォルダーだけを探索していました。ブラウザーを明示すると、起動前の確認と MCP が同じブラウザーの安定版の `DevToolsActivePort` を参照します。macOS では macOS の Node.js、WSL2 では Windows の Node.js を使います。macOS と WSL2 のどちらでも 3 ブランドすべてを選べ、接続できない場合は readiness の理由を表示します。選んだブラウザーの Inspect ページでリモートデバッグを有効にし、接続許可を求められたらブラウザー上で応答します。従来の Claude 拡張機能は `--claude-chrome` または device 指定を使います。Temporary Chrome には専用の一時データフォルダーを使います。
+My Browser を明示するには `--tools browser-mode:personal,browser-personal:<id>` を使います。ID は Google Chrome の `chrome`、Brave Browser の `brave`、Microsoft Edge の `edge` です。従来の My Chrome は Chrome のデータフォルダーだけを探索していました。ブラウザーを明示すると、起動前の確認と MCP が同じブラウザーの安定版の `DevToolsActivePort` を参照します。macOS では macOS の Node.js、WSL2 では Windows の Node.js を使います。macOS と WSL2 のどちらでも 3 ブランドすべてを選べ、接続できない場合は readiness の理由を表示します。選んだブラウザーの Inspect ページでリモートデバッグを有効にし、接続許可を求められたらブラウザー上で応答します。従来の Claude 拡張機能は `--claude-chrome` または device 指定を使います。Temporary には専用の一時データフォルダーを使います。
+
+Temporary は Chrome、Chromium、Brave、Edge、Vivaldi の順に探します。macOS では `/Applications` と `~/Applications`、Linux と WSL では `PATH` を確認します。自動探索で `/Applications` の Chrome が見つかった場合は Chrome DevTools MCP の既定の起動方法を使います。`~/Applications` の Chrome などは実行ファイルを `--executablePath` に渡します。Temporary は常に `--isolated` で起動し、専用のデータフォルダーを使います。
+
+実行ファイルを固定するには、`${AGENTSTACK_HOME:-$HOME/.agentstack}/env.sh` に絶対パスを書きます。記入例は `export AGENTSTACK_TEMPORARY_BROWSER_EXECUTABLE='/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'` です。ランチャーの環境変数に同じ項目があれば優先します。WSL では Linux 側の実行ファイルを指定します。空なら自動探索します。パスが存在しない、相対パス、実行不可の場合は、起動カタログに理由を表示して自動探索に戻ります。
 
 Claude in Chrome の起動時の質問は、子の端末を開いたまま デスクトップクライアント の「need you」に表示します。端末で利用者が答えると、Claude は起動時に受け取った依頼を続けます。
 
@@ -263,17 +268,17 @@ guard方式の変更を反映する更新では、旧watcherと配送workerを�
 
 Claude Code の会話圧縮中は貼り付けと送信を待機します。貼り付け済みの通知を入力欄で照合できる場合は、次の試行で送信を再開します。編集中の下書きはそのまま残ります。更新前から残った折りたたみ通知や、画面がスクロールして末尾しか見えない通知は、`mail delayed` で宛先を確認し、端末で本文を確かめてから手動で送信してください。
 
-照合できた通知が3分以上滞留すると、dashboard と デスクトップクライアント に宛先が表示され、親エージェントへの Mail またはデスクトップ通知を試みます。どちらにも届かなかったと確認できた場合は、1分以上あけて再試行します。
+照合できた通知が3分以上滞留すると、dashboard と デスクトップクライアント に宛先が表示され、親エージェントへの Mail またはデスクトップ通知を試みます。デスクトップ通知を出せない PC（WSL など）では付箋を1枚出し、通知がまた届くようになると閉じます。付箋も出せなかった場合は、1分以上あけて再試行します。端末に入力欄が見つからず同じ通知が3回以上保留された場合も、同じ経路で1回知らせます。許可や質問などの確認画面で止まっていると判別できる間は、この知らせを出しません。
 
 端末への送信試行ごとに、同じ `attempt` を持つ3行の `Submission` を watcher log に記録します。`paste` は tmux への貼り付け、`submit` は送信キー、`confirm` は入力欄の確認結果です。`sent` は tmux がキー送信を受理したことを示します。`empty_stable` は入力欄が空になったことを確認できた状態で、`empty_unconfirmed` は一時的に空に見えた状態です。記録項目は宛先、メッセージ ID、試行 ID と各段の結果です。
 
 ## Codex との違い
 
-Codex CLI の optional ORRERY plugin に、`PreToolUse` / `^apply_patch$` の予約 guard があります。Codex の `tool_input.command` に入る patch 本文から、Add / Update / Delete の全 path と Move の移動元・移動先を取り出し、payload の絶対 cwd で解決して [`check-file-reservation.sh`](../hooks/check-file-reservation.sh) に渡します。header と filename は Codex 0.159.2 の状態別規則に合わせ、先頭空白名を保持し、Add/Delete のインデント付き header と Update の context を区別します。Environment 選択 header は拒否します。Delete と Move 元は親 directory を解決した entry、書き込みは参照先の物理 path を確認します。global mode は server が最終 symlink を参照先に正規化するため、その entry の削除を拒否します。
+Codex CLI の optional ORRERY plugin に、`PreToolUse` / `^apply_patch$` の予約 guard があります。Codex の `tool_input.command` に入る patch 本文から、Add / Update / Delete の全 path と Move の移動元・移動先を取り出し、payload の絶対 cwd で解決して [`check-file-reservation.sh`](../hooks/check-file-reservation.sh) に渡します。header と filename は Codex 0.159.2 の状態別規則に合わせ、先頭空白名を保持し、Add/Delete のインデント付き header と Update の context を区別します。Environment 選択 header は拒否します。Delete と Move 元は親 directory を解決した entry、書き込みは参照先の物理 path を確認します。休眠中の global mode は server が最終 symlink を参照先に正規化するため、その entry の削除を拒否します。
 
 専用 adapter は path の取り出しだけを行い、identity・保護 root・自己予約の renew-only 確認・zero の1回 retry・unmanaged/outage policy は Claude と同じ実装です。`renew_file_reservations` の同じ応答で自己予約と他者の ACTIVE exclusive 衝突を確認し、重なれば予約者を理由に示して拒否します。Mail は有効期限内の予約だけを更新し、同じ transaction で衝突を照合します。失効した予約は取得し直してください。project mode の保護ルートは、綴りが異なる場合も既存ディレクトリの同一性で照合します。`conflict_check` に version・project・検査した paths・衝突を返します。
 
-pattern の正本は Mail の `_patterns_overlap` だけです。hook に照合実装を複製せず、directory pattern・double star・slash 正規化・文字 class・Unicode を実 Mail HTTP と両 guard で確認します。到達した Mail の照会拒否・不正応答・scope 不一致は fail-closed です。renew は redirect を追わず、最初の HTTP 応答を受けた後の本文読取失敗も拒否します。応答前の通信不能は identity の有無を問わず既存の `AGENTSTACK_MAIL_OUTAGE_POLICY` に従います。`warn-open` は可視警告つきで許可し、`block` は拒否します。definitive zero 後の retry 失敗は引き続き拒否します。unmanaged policy と global mode の既存 policy は変更しません。共有 context 解析は指定時の `AGENTSTACK_PYTHON` を使い、起動や解析の失敗を「対象なし」の許可に変えません。global mode は既存の共通 client と server の coverage / 排他制約を使います。
+pattern の正本は Mail の `_patterns_overlap` だけです。hook に照合実装を複製せず、directory pattern・double star・slash 正規化・文字 class・Unicode を実 Mail HTTP と両 guard で確認します。到達した Mail の照会拒否・不正応答・scope 不一致は fail-closed です。renew は redirect を追わず、最初の HTTP 応答を受けた後の本文読取失敗も拒否します。応答前の通信不能は identity の有無を問わず既存の `AGENTSTACK_MAIL_OUTAGE_POLICY` に従います。`warn-open` は可視警告つきで許可し、`block` は拒否します。definitive zero 後の retry 失敗は引き続き拒否します。unmanaged policy と休眠中の global mode の既存 policy は変更しません。共有 context 解析は指定時の `AGENTSTACK_PYTHON` を使い、起動や解析の失敗を「対象なし」の許可に変えません。休眠中の global mode は既存の共通 client と server の coverage / 排他制約を使います。
 
 **配備順序:** この hook には更新済みの Mail が必要です。Mail の更新を先に行い、その後に hook を配備してください。新 hook × 旧 Mail は `conflict_check` 欠落として拒否し、Mail の更新を案内します。旧 hook（#269 より前）× 新 Mail は追加 field を無視して従来どおり動きます。resource は引き続き非公開で、予約の一覧を hook 用に公開しません。
 
@@ -289,13 +294,15 @@ shell hook は、ファイルへの直接の出力リダイレクト、`tee` の
 
 保護が有効になるのは plugin が導入・有効で、**現在の hook 定義を人が `/hooks` でレビュー・承認した新しい Codex process**だけです。core を更新し、[plugin-only refresh](https://github.com/gyroid-eth/orrery/blob/master/docs/codex-app.md#core-更新後の既存-plugin-refresh) 後に現在の hook 定義を確認してください。起動や更新は hook を自動承認しません。`agentstack-doctor` は読み取り専用の `hooks/list` で、`apply_patch` と管理された shell の hook の承認状態を個別に報告します。警告時は編集前に予約を明示的に確認してください。 必須の core ファイルが未配備なら、信頼済みの hook も非稼働として表示します。
 
+2026.12.22 以前から更新すると、PC ごとに1回、`/hooks` での再承認が必要です。plugin に入る hook のスクリプトが、導入済みの本体を呼ぶだけの短いものに変わるためです。以後は本体のスクリプトやスキルが更新されても承認は残り、hook の定義か plugin 内のスクリプトが変わったときだけ再承認します。
+
 公式 `SessionStart` hook は引き続き履歴 receipt に使います。Claude Code の registration `PostToolUse` とは別で、`mark-agent-registered.sh` は走りません。`agent-start-codex` は bootstrap で identity 登録、tmux rename、launch expectation を済ませ、予約済み child/resume と reregister は応答名不一致で停止します。direct spawn は警告後に応答名を採用し、raw MCP 登録は自動検出されません。managed `~/.codex/AGENTS.md` の reserve / renew / release 指示は引き続き必要です。mail watcher と ORRERY Mail registry は両 CLI 共通です。
 
 Codex Desktop はさらに別の plugin hook / Bridge lifecycle を使います。詳しくは [Codex App 統合](https://github.com/gyroid-eth/orrery/blob/master/docs/codex-app.md)を参照してください。
 
 ### plugin を更新したら `/hooks` で承認し直す
 
-ORRERY plugin の `PreToolUse` は次の 3 つです。plugin を更新して hook が変わると、Codex は承認をやり直すよう求めます。更新の後は Codex の `/hooks` で 3 つとも承認し、新しい Codex process を起動してください。承認するまで、これらの確認は働きません。
+ORRERY plugin の `PreToolUse` は次の 3 つです。plugin の更新で hook の定義か plugin 内の launcher が変わると、Codex は承認をやり直すよう求めます。そのときは Codex の `/hooks` で ORRERY の hook をすべて承認し、新しい Codex process を起動してください。承認するまで、これらの確認は働きません。
 
 | matcher | 確認すること |
 | --- | --- |

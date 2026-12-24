@@ -2272,7 +2272,12 @@ async def _commit_direct(
         # Async commits can otherwise overlap across worker threads and restore
         # the wrong cwd even when they target different repositories.
         with _GITPYTHON_INDEX_OPERATION_LOCK:
-            if sys.platform == "darwin":
+            # Older Linux Git may ignore core.hooksPath or maintenance.auto.
+            # Keep the previous path there so hooks cannot run twice.
+            native = sys.platform == "darwin" or (
+                sys.platform == "linux" and target_repo.git.version_info >= (2, 30)
+            )
+            if native:
                 _stage_archive_bytes(target_repo, rel_paths)
             elif sys.platform == "win32":
                 # GitPython's IndexFile.add() calls os.lstat() on each relative
@@ -2308,7 +2313,7 @@ async def _commit_direct(
                 final_message = message
                 if trailers:
                     final_message = message + "\n\n" + "\n".join(trailers) + "\n"
-                if sys.platform == "darwin":
+                if native:
                     # Match IndexFile.commit's three hooks and failure semantics:
                     # native Git otherwise adds prepare-commit-msg and ignores
                     # a failed post-commit. These helpers never read index entries.
@@ -4272,6 +4277,7 @@ async def clear_notification_signal(
     agent_name: str,
     *,
     message_id: int | None = None,
+    returned_ids: Sequence[int] | None = None,
 ) -> bool:
     """Clear notification signal for an agent (called when inbox is read).
 
@@ -4282,6 +4288,7 @@ async def clear_notification_signal(
         project_slug: Project identifier
         agent_name: Target agent name
         message_id: Clear just this acknowledged message's signal, including during the grace window.
+        returned_ids: Clear only these messages' signals, outside the grace window. Others stay pending.
 
     Returns:
         True if signal was cleared, False if file didn't exist or error
@@ -4317,7 +4324,8 @@ async def clear_notification_signal(
         # normally unlinks each on successful inject; this handles leftovers
         # such as messages whose recipient session was offline at signal time).
         if per_msg_dir.is_dir():
-            candidates = per_msg_dir.glob("*.signal") if message_id is None else (per_msg_dir / f"{message_id}.signal",)
+            ids = (message_id,) if message_id is not None else returned_ids
+            candidates = per_msg_dir.glob("*.signal") if ids is None else [per_msg_dir / f"{i}.signal" for i in ids]
             for p in candidates:
                 if message_id is None and _within_grace(p):
                     continue

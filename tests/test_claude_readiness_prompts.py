@@ -174,12 +174,18 @@ def _launch(tmp_path, screens, *, die_after=0, unknown=False, worktree=False):
         "    else echo ParentAgent; fi ;;\n"
         "esac\n",
     )
-    _executable(bindir / "sleep", "#!/bin/bash\nexit 0\n")
+    _executable(bindir / "sleep", '#!/bin/bash\nif [[ -f "$FAKE_DIR/alive" ]]; then echo "$1" >> "$FAKE_DIR/delays"; fi\n')
     _executable(bindir / "claude", "#!/bin/bash\nexit 0\n")
     if worktree:
         _executable(bindir / "git", """#!/bin/bash
 case "$3" in
-  rev-parse) [[ "$4" == --git-dir ]] || exit 1; echo .git ;;
+  rev-parse)
+    case "$4" in
+      --git-dir) echo .git ;;
+      --show-toplevel) echo "$2" ;;
+      --git-common-dir) echo "$FAKE_DIR/work" ;;
+      *) exit 1 ;;
+    esac ;;
   show-ref) exit 1 ;;
   worktree) if [[ "$4" == add ]]; then mkdir -p "$5"; fi ;;
 esac
@@ -239,6 +245,22 @@ def _keys_with_screens(tmp_path):
 
 def _keys(calls):
     return [c for c in calls if c.startswith("send-keys")]
+
+
+def test_transient_composer_does_not_hide_a_notice(tmp_path):
+    result, calls, polls, _ = _launch(tmp_path, [READY, CHROME_NOTICE])
+    assert result.returncode != 0
+    assert polls == 2 and not _keys(calls)
+    assert "one-time question" in result.stderr
+
+
+def test_ready_requires_consecutive_observations(tmp_path):
+    result, calls, polls, _ = _launch(tmp_path, [READY, LOADING, READY, READY])
+    assert result.returncode == 0, result.stderr
+    assert polls == 4 and not _keys(calls)
+    delays = list(map(float, (tmp_path / "delays").read_text().splitlines()))
+    assert delays[:4] == [0.25, 0.25, 0.5, 0.25]
+    assert delays[4] == 1  # keep the post-ready liveness window
 
 
 def test_chrome_question_leaves_the_child_alive_without_any_key(tmp_path):
@@ -480,7 +502,7 @@ def test_unrecognised_choice_screen_stops_after_ten_seconds(tmp_path):
     result, calls, polls, incidents = _launch(tmp_path, [UNKNOWN_CHOICE])
     assert result.returncode != 0
     assert _keys(calls) == []
-    # 2s per poll: first seen at 2s, stopped once it has stayed 10s.
+    # First seen at 0.25s, then every two seconds until 10.25s.
     assert polls == 6
     assert "choice screen ORRERY does not recognise for 10s" in result.stderr
     assert "unrecognised choice screen; not answered by the launcher" in incidents
@@ -512,7 +534,8 @@ def test_timeout_records_the_screen_and_reports_progress(tmp_path):
     result, calls, polls, incidents = _launch(tmp_path, [LOADING])
     assert result.returncode != 0
     assert _keys(calls) == []
-    assert polls == 30
+    assert polls == 33  # 0.25, 0.5, 1, then 2 through 60 in steps of two.
+    assert sum(map(float, (tmp_path / "delays").read_text().splitlines()[:33])) == 60
     assert "Claude readiness timeout (60s)" in result.stderr
     for second in (10, 20, 30, 40, 50):
         assert f"Waiting for Claude ({second}s): starting; last line:   loading plugins" in result.stderr
@@ -611,6 +634,102 @@ def test_the_echo_of_the_launch_prompt_is_not_a_choice_screen(tmp_path):
 def test_a_real_choice_below_the_echoed_prompt_still_stops_the_launch(tmp_path):
     """Ignoring the echo must not hide a dialog shown after it."""
     screen = WORKING_ON_ARGV_PROMPT.split("────")[0] + UNKNOWN_CHOICE
+    result, calls, _polls, incidents = _launch(tmp_path, [screen])
+    assert result.returncode != 0
+    assert "unrecognised choice screen" in incidents
+    assert _keys(calls) == []
+
+
+# Fictionalized from a live Claude Code 2.1.354 (Opus 5.6) WSL launch where the
+# child had already called MCP tools and started shell commands, yet the wait
+# loop aborted with code=cli_screen.
+WORKING_OPUS_21354_TAIL = (
+    "● Calling orrery-mail, running 2 shell commands…\n"
+    "  ⎿  $ git diff 11111111..22222222 -- bin/example-tool\n"
+    "     dashboard/server.py hooks/example_resume.py scripts/install.sh\n"
+    "✻ Seasoning… (14s · ↓ 1.2k tokens · thinking with high effort)\n"
+    "  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and re…\n"
+    "────────────────────────────────────────────────────────────────────────────────\n"
+    "❯ \n"
+    "────────────────────────────────────────────────────────────────────────────────\n"
+    "  [Opus 5.6] | ctx: 12% used | 5h 83% left | 7d 55% left\n"
+    "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt\n"
+)
+
+
+@pytest.mark.parametrize("prefix", [
+    pytest.param("", id="prompt-echo-scrolled-off"),
+    pytest.param(
+        "❯ Diff excerpt from earlier tool output:\n"
+        "  wrapped continuation line at same column\n",
+        id="scrolled-echo-with-non-matching-cursor-above",
+    ),
+    pytest.param(
+        "❯\u00a0Child agent startup. AGENT_NAME=Probe-Curie; parent=ParentAgent. Follow the\n"
+        "  child-agent startup procedure in CLAUDE.md and start the task immediately.\n",
+        id="wrapped-prompt-echo-with-nbsp",
+    ),
+    pytest.param(
+        "❯ Custom launch prompt whose prefix does not match echo head\n"
+        "  wrapped continuation line from the same prompt\n",
+        id="wrapped-prompt-echo-with-unmatched-prefix",
+    ),
+])
+def test_working_claude_21354_screen_never_aborts_as_cli_screen(tmp_path, prefix):
+    result, calls, polls, incidents = _launch(tmp_path, [prefix + WORKING_OPUS_21354_TAIL])
+    assert result.returncode == 0, result.stderr
+    assert "unrecognised choice screen" not in incidents
+    assert _keys(calls) == []
+    assert polls <= 2
+
+
+# Full 21-line shape captured from Claude Code 2.1.354 (Opus 5.6) on WSL
+# (fictionalized names, message ID, SHAs, and paths; no NBSP characters):
+# 5-line scrolled Tools tail + 6-line wrapped ORRERY Mail notification + 10-line
+# active composer/status tail.
+WORKING_OPUS_21354_FULL_MAIL_NOTIFY = (
+    "  Tools:\n"
+    "  - Use the bound ORRERY Mail proxy to send_message to ParentAgent.\n"
+    "  - Reserve edited files before writing and release them when finished.\n"
+    "  - Run focused tests in an isolated temp HOME before reporting.\n"
+    "  - Do not touch live ports, user config, or unrelated worktrees.\n"
+    "❯ ORRERY Mail notification: message #9001 from ParentAgent [high]: Review\n"
+    "  changes in branch feat/example-review (11111111..22222222). Body preview:\n"
+    "  Please inspect bin/example-tool, dashboard/server.py,\n"
+    "  hooks/example_resume.py, and scripts/install.sh for edge cases and\n"
+    "  report findings back over ORRERY Mail with high importance. Call the\n"
+    "  ORRERY Mail fetch_inbox tool to read the rest.\n"
+    + WORKING_OPUS_21354_TAIL
+)
+
+
+def test_working_claude_21354_full_mail_notification_screen_is_ready(tmp_path):
+    assert len(WORKING_OPUS_21354_FULL_MAIL_NOTIFY.splitlines()) == 21
+    assert "\u00a0" not in WORKING_OPUS_21354_FULL_MAIL_NOTIFY
+    result, calls, polls, incidents = _launch(tmp_path, [WORKING_OPUS_21354_FULL_MAIL_NOTIFY])
+    assert result.returncode == 0, result.stderr
+    assert "unrecognised choice screen" not in incidents
+    assert _keys(calls) == []
+    assert polls <= 2
+
+
+def test_real_choice_with_esc_to_interrupt_above_still_aborts(tmp_path):
+    """'esc to interrupt' in older output above must not hide a real choice."""
+    screen = "  previous status · esc to interrupt\n" + UNKNOWN_CHOICE
+    result, calls, _polls, incidents = _launch(tmp_path, [screen])
+    assert result.returncode != 0
+    assert "unrecognised choice screen" in incidents
+    assert _keys(calls) == []
+
+
+def test_composer_with_confirm_footer_still_aborts(tmp_path):
+    """A confirm/cancel footer below the composer rules is a dialog, not work."""
+    screen = (
+        "❯ Non-matching dialog option A\n"
+        "  Dialog option B\n"
+        + WORKING_OPUS_21354_TAIL
+        + "Enter to confirm\n"
+    )
     result, calls, _polls, incidents = _launch(tmp_path, [screen])
     assert result.returncode != 0
     assert "unrecognised choice screen" in incidents

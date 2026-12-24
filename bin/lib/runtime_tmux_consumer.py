@@ -50,6 +50,7 @@ class _NotificationHandoff:
         self.signal = Path(path)
         self.identity = identity
         self.key = key
+        self.pasted_here = False
         runtime = Path(os.environ.get('AGENTSTACK_RUNTIME_DIR', str(Path.home()/'.agentstack/runtime')))
         self.state = runtime / 'notify-state.json'
 
@@ -84,6 +85,10 @@ class _NotificationHandoff:
 
     def current(self):
         identity = _signal_identity(self.signal)
+        # fetch_inbox can unlink the signal while the editor draws our paste.
+        # Only the call that actually pasted may finish without that signal.
+        if self.pasted_here and identity is None and not os.path.lexists(self.signal):
+            return True
         return identity is not None and identity == self.identity
 
     @contextmanager
@@ -182,6 +187,18 @@ class _NotificationHandoff:
     def enter_attempted(self):
         with self._entry() as (_, entry):
             return bool(entry.get('editor_submit_attempted'))
+
+    @classmethod
+    def recovery_attempt(cls, key):
+        """Share the attempt with the watcher even if fetch_inbox removed the signal."""
+        handoff = cls('.', None, key)
+        with handoff._entry() as (state, entry):
+            if entry.get('editor_submit_attempted'):
+                return True
+            if entry.get('editor_handoff_epoch'):
+                entry['editor_submit_attempted'] = True
+                handoff._save(state)
+            return False
 
     def mark_enter_attempted(self):
         with self._entry() as (state, entry):

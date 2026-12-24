@@ -308,6 +308,7 @@ CODEX_MCP_PROFILE_CLI=false
 CHILD_TOOLS_BASE=""
 CHILD_TOOLS_ARGS=()
 CHILD_TOOLS_SPEC=""
+CHILD_TOOLS_PROMPT=""
 CHILD_TOOLS_RESTRICTIVE=false
 CHILD_TOOLS_FROM_DEFAULTS=false
 CHILD_DEFAULT_TOOLS_NOTICE=""
@@ -576,7 +577,9 @@ if [[ -n "$CHILD_TOOLS_BASE" || ${#CHILD_TOOLS_ARGS[@]} -gt 0 ]]; then
         fi
         CODEX_MCP_PROFILE="orrery-only"
     fi
-    if ! CHILD_TOOLS_PARSED="$("${AGENTSTACK_PYTHON:-python3}" "$HOOKS_DIR/child_tools.py" parse \
+    prompt_target=child
+    [[ "$STANDALONE" != true ]] || prompt_target=standalone
+    if ! CHILD_TOOLS_PARSED="$("${AGENTSTACK_PYTHON:-python3}" "$HOOKS_DIR/child_tools.py" parse --launch-prompt "$prompt_target" \
             --provider "${HARNESS:-$([[ "$USE_CODEX" == true ]] && echo codex || echo claude)}" \
             --base "$CHILD_TOOLS_BASE" ${CHILD_TOOLS_ARGS[@]+"${CHILD_TOOLS_ARGS[@]}"} \
             --chrome "$([[ "$CLAUDE_CHILD_CHROME" == true ]] && echo 1 || echo 0)" \
@@ -584,6 +587,9 @@ if [[ -n "$CHILD_TOOLS_BASE" || ${#CHILD_TOOLS_ARGS[@]} -gt 0 ]]; then
         exit 1
     fi
     IFS=$'\t' read -r CHILD_TOOLS_SPEC CHILD_TOOLS_RESTRICTIVE _tools_chrome _tools_device <<< "$CHILD_TOOLS_PARSED"
+    if [[ "$CHILD_TOOLS_PARSED" == *$'\n'* ]]; then
+        CHILD_TOOLS_PROMPT="${CHILD_TOOLS_PARSED#*$'\n'}"
+    fi
     if [[ "$CHILD_TOOLS_SPEC" == *'"personal_browser":'* ]] &&
             ! python3 "$HOOKS_DIR/child_tools.py" check-personal-browser --spec "$CHILD_TOOLS_SPEC"; then
         exit 1
@@ -643,6 +649,10 @@ stage_child_registration() {
         source_args=(--source "$source_file" --binding "${source_file}.binding.json")
     elif [[ -n "$legacy_agent_id" ]]; then
         source_args=(--legacy-agent-id "$legacy_agent_id")
+    fi
+    if [[ -z "$HARNESS" ]]; then
+        source_args+=(--activate --parent-agent "$(recordable_parent_name)" --mcp-profile "$CODEX_MCP_PROFILE"
+            --standalone "$([[ "$STANDALONE" == true ]] && echo 1 || echo 0)")
     fi
     "${AGENTSTACK_PYTHON:-python3}" "$helper" stage-registration \
         --runtime-dir "$RUNTIME_DIR" --agent-name "$agent_name" \
@@ -2209,20 +2219,83 @@ claude_prompt_echo_head() {
     printf '%s%s' "${first_line%%"$child_name"*}" "$child_name"
 }
 
+# True when the bottom of the pane shows Claude's live empty composer box
+# (horizontal rule / empty "❯" / horizontal rule) with an active-turn
+# "esc to interrupt" status bar below the closing rule and no confirm/cancel
+# dialog footer below the closing rule.
+claude_working_composer_present() {
+    printf '%s\n' "$1" | pane_normalize_nbsp | LC_ALL=C awk '
+        function trim(t) { sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t); return t }
+        function is_rule(t,   s) {
+            s = trim(t)
+            # U+2500 (─) and U+2501 (━) are 3 UTF-8 bytes each; require >= 8 chars.
+            return (length(s) >= 24 && s ~ /^(\342\224\200|\342\224\201)+$/)
+        }
+        {
+            if (trim($0) != "") nb[++m] = $0
+        }
+        END {
+            if (m < 4) exit 1
+            start = (m > 8 ? m - 8 : 1)
+            glyph = "\342\235\257"   # U+276F
+            bot = 0
+            for (i = m - 1; i >= start + 1; i--) {
+                if (trim(nb[i]) == glyph && is_rule(nb[i - 1]) && is_rule(nb[i + 1])) {
+                    bot = i + 1
+                    break
+                }
+            }
+            if (bot == 0) exit 1
+            active = 0
+            for (i = bot + 1; i <= m; i++) {
+                t = tolower(trim(nb[i]))
+                if (t ~ /^enter[[:space:]]+(to[[:space:]]+)?confirm([[:space:]]|$)/ ||
+                    t ~ /^esc[[:space:]]+(to[[:space:]]+)?(cancel|exit)([[:space:]]|$)/) {
+                    exit 1
+                }
+                if (t ~ /(^|[[:space:]]|\302\267|\342\200\242)esc to interrupt([[:space:]]|\302\267|\342\200\242|$)/) {
+                    active = 1
+                }
+            }
+            exit (active ? 0 : 1)
+        }'
+}
+
 wait_for_claude_ready() {
     local session_name="$1" log_prefix="$2"
     local waited=0 pane_text="" last_seen="" trust_attempts=0 trust_max=5 choice_since=-1 state last choice_kind
     local answered notice_title
+    # Quarter-second ticks keep the sleep budget exact even on Bash 3.
+    # Also bound slow terminal probes by wall time.
+    local ticks=0 delay remaining wall_left deadline=$((SECONDS + CLAUDE_READY_WAIT_MAX))
+    local next_progress=$CLAUDE_PROGRESS_EVERY
+    local ready_seen=false
     # Each failure records the screen first and prints its short reason and
     # what to do last: the dashboard shows only the tail of the launcher log.
-    while [[ $waited -lt $CLAUDE_READY_WAIT_MAX ]]; do
-        sleep 2
-        waited=$((waited + 2))
+    while (( waited < CLAUDE_READY_WAIT_MAX && SECONDS < deadline )); do
+        # Poll at 0.25, 0.5, 1, 2, 4, ... seconds. Keep the usual two
+        # seconds between choice screens and promptly confirm a ready cue.
+        delay=8
+        if (( choice_since < 0 )); then
+            if [[ "$ready_seen" == true ]] || (( ticks < 2 )); then delay=1
+            elif (( ticks < 4 )); then delay=2
+            elif (( ticks < 8 )); then delay=4
+            fi
+        fi
+        remaining=$((4 * CLAUDE_READY_WAIT_MAX - ticks))
+        wall_left=$((4 * (deadline - SECONDS)))
+        if (( wall_left <= 0 )); then break; fi
+        if (( remaining > wall_left )); then remaining=$wall_left; fi
+        if (( delay > remaining )); then delay=$remaining; fi
+        sleep "$((delay / 4)).$((delay % 4 * 25))"
+        ticks=$((ticks + delay))
+        waited=$((ticks / 4))
         CLAUDE_READY_WAITED=$waited
         pane_text=$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)
         # Keep the last screen actually seen: once the session is gone, the
         # capture fails and would leave an empty record.
         [[ -n "$pane_text" ]] && last_seen="$pane_text"
+        pane_text="$(printf '%s' "$pane_text" | pane_normalize_nbsp)"
         answered=false
         claude_answered_launch_prompt "$pane_text" && answered=true
         pane_text="$(claude_strip_prompt_echo "$pane_text")"
@@ -2261,6 +2334,7 @@ wait_for_claude_ready() {
             return 1
         fi
         if [[ "$choice_kind" == trust-* ]]; then
+            ready_seen=false
             if [[ "$USE_WORKTREE" == true && ( -z "${WORKTREE_DIR:-}" || ! "$WORK_DIR" -ef "$WORKTREE_DIR" ) ]]; then
                 launch_failure "code=cli_question cli=Claude"
                 spawn_reason "Claude's working directory does not match the launch worktree."
@@ -2279,9 +2353,18 @@ wait_for_claude_ready() {
         fi
         state=starting
         if [[ "$choice_kind" == other ]]; then
+            ready_seen=false
+            # An active turn behind an empty composer box ("esc to interrupt")
+            # can still leave a non-matching "❯" line visible above (scrolled
+            # prompt echo, NBSP/wrapping mismatch, or tool output). Never abort
+            # a child that is already working.
+            if claude_working_composer_present "$pane_text"; then
+                choice_since=-1
+                return 0
+            fi
             state=choice
-            [[ $choice_since -lt 0 ]] && choice_since=$waited
-            if [[ $((waited - choice_since)) -ge $CLAUDE_CHOICE_WAIT_MAX ]]; then
+            [[ $choice_since -lt 0 ]] && choice_since=$ticks
+            if (( ticks - choice_since >= 4 * CLAUDE_CHOICE_WAIT_MAX )); then
                 claude_record_failure "$session_name" "Claude showed an unrecognised choice screen; not answered by the launcher" "$last_seen"
                 echo "[$log_prefix] Aborting: Claude has shown a choice screen ORRERY does not recognise for ${CLAUDE_CHOICE_WAIT_MAX}s. No key was sent. If it is expected, answer it once in a normal 'claude' session, then launch the child again." >&2
                 return 1
@@ -2291,7 +2374,12 @@ wait_for_claude_ready() {
             # A choice screen wins over the weak ready cues (an empty input row
             # or the shortcuts footer can stay visible under a dialog).
             if claude_pane_ready "$pane_text"; then
-                return 0
+                # During initial paint the empty composer can precede a dialog.
+                # Re-run all dialog checks on a second independent capture.
+                if [[ "$ready_seen" == true ]]; then return 0; fi
+                ready_seen=true
+            else
+                ready_seen=false
             fi
         fi
         # Only status 1 says the session is gone. An unknown answer is not a
@@ -2305,7 +2393,8 @@ wait_for_claude_ready() {
             echo "[$log_prefix] Aborting: Claude terminated before readiness." >&2
             return 1
         fi
-        if [[ $((waited % CLAUDE_PROGRESS_EVERY)) -eq 0 ]]; then
+        if (( waited >= next_progress )); then
+            next_progress=$((next_progress + CLAUDE_PROGRESS_EVERY))
             last="$(printf '%s' "$pane_text" | pane_normalize_nbsp | pane_nonblank_tail 1 | cut -c1-120)"
             echo "[$log_prefix] Waiting for Claude (${waited}s): ${state}; last line: ${last:-<empty>}" >&2
         fi
@@ -2697,8 +2786,13 @@ codex_watch_initial_task() {
     local end_by="${CODEX_WATCH_END_BY:-105}"
     (( deadline > end_by )) && deadline=$end_by
     while (( waited < wait_max && SECONDS < deadline )); do
-        sleep 3
-        waited=$((waited + 3))
+        # One early receipt-only check. Keep pane observations (including
+        # trust handling and the unverified screen fallback) on the old cadence.
+        case "$waited" in
+            0) sleep 1; waited=1 ;;
+            1) sleep 2; waited=3 ;;
+            *) sleep 3; waited=$((waited + 3)) ;;
+        esac
         # This launch's verified receipt/rollout does not need process or pane
         # access. Check it before any target observation, including in a parent
         # sandbox that cannot run ps. A screen is never a substitute receipt.
@@ -2715,6 +2809,7 @@ codex_watch_initial_task() {
         esac
         # Once target observation is unavailable, never retry it or answer a
         # trust screen. Only this launch's receipt is checked until deadline.
+        if (( waited == 1 )); then continue; fi
         [[ "$CODEX_TARGET_OBSERVATION_UNAVAILABLE" == true ]] && continue
         # A successful admitted capture proves presence for this poll; do not
         # repeat the same socket/PID/root proof through has-session.
@@ -3241,6 +3336,9 @@ claude_child_system_prompt() {
         fi
         printf 'This Claude Code session is the ORRERY child agent %s. The ORRERY launcher (spawn_child.sh) started it on this machine because its parent agent %s delegated a task to it; ORRERY delegation is set up on this machine by the person who runs it. %s Carry out the task using your usual judgment. %s Report to %s with mcp__orrery-mail__send_message, not with any other messaging tool.' \
             "$child_name" "$parent_name" "$initial_task" "$mail" "$(parent_mail_recipient "$parent_name")"
+        if [[ "${CHILD_TOOLS_SPEC:-}" != *'"claude_extras":true'* ]]; then
+            printf ' Workflow, Artifact tools, ScheduleWakeup, ReportFindings and ListAgents are disabled. If needed, tell your parent via Mail to request --tools claude-extras (API tools.claude_extras=true).'
+        fi
     else
         printf 'This Claude Code session is the standalone ORRERY agent %s. The ORRERY launcher (spawn_child.sh) started it on this machine; ORRERY is set up on this machine by the person who runs it. The first user message is its task. Carry it out, using your usual judgment. %s' \
             "$child_name" "$mail"
@@ -3452,7 +3550,7 @@ resolve_child_default_tools() {
 # On WSL, warn when a selected screen server would run in Windows session 0
 # (no desktop). Never stops the launch; see child_tools.windows_session_warning.
 warn_windows_screen_session() {
-    [[ "$CHILD_TOOLS_RESTRICTIVE" == true ]] || return 0
+    [[ "$CHILD_TOOLS_RESTRICTIVE" == true && "$CHILD_TOOLS_SPEC" == *'"screen":'* ]] || return 0
     "${AGENTSTACK_PYTHON:-python3}" "$HOOKS_DIR/child_tools.py" windows-session --spec "$CHILD_TOOLS_SPEC" || true
 }
 
@@ -3462,6 +3560,11 @@ child_tools_prompt_block() {
         printf '\n\n%s' "$CHILD_DEFAULT_TOOLS_NOTICE"
     fi
     [[ "$CHILD_TOOLS_RESTRICTIVE" == true || "$CHILD_TOOLS_SPEC" == *'"efficient_file_io":true'* ]] || return 0
+    # Defaults can replace the parsed selection. Ego also asks for a tools-only variant.
+    if [[ -n "$CHILD_TOOLS_PROMPT" && "$CHILD_TOOLS_FROM_DEFAULTS" != true && $# == 0 ]]; then
+        printf '\n\n%s' "$CHILD_TOOLS_PROMPT"
+        return
+    fi
     local text
     text="$("${AGENTSTACK_PYTHON:-python3}" "$HOOKS_DIR/child_tools.py" prompt --spec "$CHILD_TOOLS_SPEC" \
         --provider "${HARNESS:-$([[ "$USE_CODEX" == true ]] && echo codex || echo claude)}" \
@@ -3523,7 +3626,11 @@ CLAUDE_CHROME_LAUNCH_ID=""
 CLAUDE_CHROME_PENDING_RECORD=""
 prepare_claude_launch_record() {
     CLAUDE_CHROME_TMUX_ENV=()
-    [[ "$CLAUDE_CHILD_CHROME" == true || "$CHILD_TOOLS_RESTRICTIVE" == true ]] || return 0
+    local record_tools="$CHILD_TOOLS_RESTRICTIVE"
+    if [[ "$STANDALONE" != true && "$CHILD_TOOLS_SPEC" == *'"claude_extras":true'* ]]; then
+        record_tools=true
+    fi
+    [[ "$CLAUDE_CHILD_CHROME" == true || "$record_tools" == true ]] || return 0
     local launch_id
     launch_id="$("${AGENTSTACK_PYTHON:-python3}" -c 'import uuid; print(uuid.uuid4())')" || return 1
     CLAUDE_CHROME_LAUNCH_ID="$launch_id"
@@ -3531,7 +3638,7 @@ prepare_claude_launch_record() {
     mkdir -p "$CHILD_STATE_DIR" || return 1
     chmod 700 "$CHILD_STATE_DIR" 2>/dev/null || true
     local tools_args=()
-    if [[ "$CHILD_TOOLS_RESTRICTIVE" == true ]]; then
+    if [[ "$record_tools" == true ]]; then
         tools_args=("$([[ "$CLAUDE_CHILD_CHROME" == true ]] && echo 1 || echo 0)" "$CHILD_TOOLS_SPEC")
     fi
     "${AGENTSTACK_PYTHON:-python3}" "$HOOKS_DIR/claude_chrome_policy.py" prepare "$CHILD_STATE_DIR" "$CHILD_NAME" \
@@ -3880,6 +3987,9 @@ PY
             echo "[spawn_child/pre-reg] $CHILD_NAME was started by an earlier version; ORRERY Mail confirmed its owner (agent $LEGACY_CLAUDE_AGENT_ID), adopting its state" >&2
         fi
     fi
+    # Cover a helper interrupted between staging and activation. Rollback
+    # checks this launch's unique generation and leaves other attempts alone.
+    if [[ -z "$HARNESS" ]]; then PRE_REGISTERED_ADOPTION_PENDING=true; fi
     if ! CHILD_TOKEN_FILE="$(stage_child_registration "$CHILD_NAME" "$REGISTRATION_PROGRAM" "$ONE_SHOT_TOKEN_FILE" "$LEGACY_CLAUDE_AGENT_ID")"; then
         echo "Error: canonical $REGISTRATION_LABEL registration metadata is missing, invalid, or does not match the child token for $CHILD_NAME" >&2
         echo "  Preserve the credential and supply its matching formal .binding.json receipt before retrying." >&2
@@ -3908,15 +4018,6 @@ PY
             echo "  Re-run agentstack-preregister-child for this project and launch the exact returned name." >&2
             echo "  For an existing one-shot handoff, pass --child-token-file <path> with its matching .binding.json sidecar." >&2
             echo "  A legacy token-only runtime entry cannot be promoted to a verified history binding." >&2
-            exit 1
-        fi
-        if ! prepare_codex_child_resume_state "$CHILD_NAME" "$CODEX_MCP_PROFILE"; then
-            echo "Error: could not prepare retained Codex child state for $CHILD_NAME" >&2
-            exit 1
-        fi
-    else
-        if ! prepare_claude_child_resume_state "$CHILD_NAME"; then
-            echo "Error: verified Claude child registration metadata is unavailable for $CHILD_NAME" >&2
             exit 1
         fi
     fi

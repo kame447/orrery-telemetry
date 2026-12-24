@@ -85,7 +85,12 @@ BROWSER_MODES = ("off", "temporary", "personal", "ego")
 BROWSER_AUTHS = ("public", "login")
 TOOL_KINDS = ("browser", "browser_mode", "browser_profile", "browser_auth",
               "personal_browser", "browser_off", "chrome_extension", "screen", "screen_off", "mcp", "approve_all",
-              "efficient_file_io")
+              "efficient_file_io", "claude_extras")
+CLAUDE_EXTRAS = ("Workflow", "ScheduleWakeup", "ReportFindings", "ListAgents",
+                 "Artifact", "ArtifactData", "ArtifactCheck", "ArtifactComments",
+                 "mcp__claude-artifacts__get_artifact", "mcp__claude-artifacts__guide",
+                 "mcp__claude-artifacts__list_artifacts", "mcp__claude-artifacts__publish_files",
+                 "mcp__claude-artifacts__read_artifact")
 # profiles() ids are short labels (e.g. "Profile 5"), never shell or prompt text.
 PROFILE_ID_RE = re.compile(r"[^,\"'\\\x00-\x1f]{1,64}")
 _EGO_CACHE: dict[tuple[str, str, bool], tuple[float, dict]] = {}
@@ -929,10 +934,11 @@ def normalize_selection(base: Any = None, tools: Any = None) -> dict:
     if unknown:
         raise ToolsError(f"unknown tools: {', '.join(unknown)}")
     result: dict[str, Any] = {}
-    if "efficient_file_io" in tools:
-        if type(tools["efficient_file_io"]) is not bool:
-            raise ToolsError("tools.efficient_file_io must be a boolean")
-        result["efficient_file_io"] = tools["efficient_file_io"]
+    for key in ("efficient_file_io", "claude_extras"):
+        if key in tools:
+            if type(tools[key]) is not bool:
+                raise ToolsError(f"tools.{key} must be a boolean")
+            result[key] = tools[key]
     if "browser_mode" in tools:
         mode = tools["browser_mode"]
         if mode not in BROWSER_MODES or any(key in tools for key in ("browser", "browser_off", "chrome_extension")):
@@ -1087,6 +1093,10 @@ def parse_cli(values: list[str]) -> dict:
                 if "browser" in tools:
                     raise ToolsError("--tools browser given twice")
                 tools["browser"] = {"device": rest}
+            elif item == "claude-extras":
+                if "claude_extras" in tools:
+                    raise ToolsError("--tools claude-extras given twice")
+                tools["claude_extras"] = True
             elif kind == "efficient-file-io" and rest in ("on", "off"):
                 if "efficient_file_io" in tools:
                     raise ToolsError("Select one efficient-file-io setting")
@@ -1143,11 +1153,13 @@ def parse_cli(values: list[str]) -> dict:
 
 def restrictive(spec: dict) -> bool:
     """True when the launch must fail closed."""
-    return spec["base"] == "mail-only" or bool(spec["tools"].keys() - {"efficient_file_io"})
+    return spec["base"] == "mail-only" or bool(spec["tools"].keys() - {"efficient_file_io", "claude_extras"})
 
 
 def check_provider(spec: dict, provider: str) -> None:
     tools = spec["tools"]
+    if "claude_extras" in tools and provider != "claude":
+        raise ToolsError("claude-extras is available only for Claude children")
     if tools.get("browser_mode") == "ego" and (reason := ego_harness_reason(provider)):
         raise ToolsError(reason)
     if "chrome_extension" in tools:
@@ -1439,6 +1451,17 @@ def claude_sandbox_flags(flags: list[str], *, sandbox: bool, cwd: str) -> list[s
     return [*flags[:index], json.dumps(settings, separators=(",", ":")), *flags[index + 1:]]
 
 
+def claude_child_flags(flags: list[str], spec: dict, *, sandbox: bool, cwd: str) -> list[str]:
+    """Apply the same delegated-only policy on launch and resume."""
+    flags = claude_sandbox_flags(flags, sandbox=sandbox, cwd=cwd)
+    if spec.get("tools", {}).get("claude_extras") is not True:
+        if "--disallowed-tools" in flags:
+            flags[flags.index("--disallowed-tools") + 1] += "," + ",".join(CLAUDE_EXTRAS)
+        else:
+            flags += ["--disallowed-tools", ",".join(CLAUDE_EXTRAS)]
+    return flags
+
+
 def claude_chrome_allowed_tools() -> list[str]:
     """Known Claude in Chrome tools approved only for a Chrome launch."""
     return [f"mcp__claude-in-chrome__{tool}" for tool in CLAUDE_CHROME_TOOLS]
@@ -1649,57 +1672,106 @@ def _windows_browser_npx():
 
 
 _MAC_APPLICATIONS = Path("/Applications")
+_TEMPORARY_BROWSER_SETTING = "AGENTSTACK_TEMPORARY_BROWSER_EXECUTABLE"
+_TEMPORARY_BROWSERS = (
+    ("Chrome", "Google Chrome", ("google-chrome-stable", "google-chrome")),
+    ("Chromium", "Chromium", ("chromium", "chromium-browser")),
+    ("Brave", "Brave Browser", ("brave-browser", "brave-browser-stable", "brave")),
+    ("Edge", "Microsoft Edge", ("microsoft-edge-stable", "microsoft-edge")),
+    ("Vivaldi", "Vivaldi", ("vivaldi-stable", "vivaldi")),
+)
 
 
-def _mac_browser_executable(browser, home=None):
-    # Same application layout the My Browser readiness check looks for.
-    app = _personal_browser_registry()["PERSONAL_BROWSERS"][browser][0]
-    for directory in (_MAC_APPLICATIONS, (home or Path.home()) / "Applications"):
+class TemporaryBrowser(NamedTuple):
+    name: str | None = None
+    executable: str | None = None
+    override_reason: str = ""
+
+
+def _mac_browser_executable(app, home):
+    for directory in (_MAC_APPLICATIONS, home / "Applications"):
         path = directory / f"{app}.app" / "Contents/MacOS" / app
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)
     return None
 
 
-def _mac_temporary_brave(home=None):
-    # Chrome keeps the existing behaviour. Only the isolated mode falls back,
-    # and only to an installed Brave; My Browser always needs an explicit choice.
-    if sys.platform == "darwin" and not _mac_browser_executable("chrome", home):
-        return _mac_browser_executable("brave", home)
-    return None
+@lru_cache(maxsize=1)
+def _installed_env_reader():
+    return runpy.run_path(str(Path(__file__).with_name("installed-env.py")))
 
 
-def temporary_browser_name(home=None):
-    """Name of the browser Temporary mode uses when it is not Chrome."""
-    return "Brave" if _mac_temporary_brave(home) else None
+def _temporary_browser_override(home, wsl):
+    configured = os.environ.get(_TEMPORARY_BROWSER_SETTING)
+    if configured is None:
+        install_home = Path(os.environ.get("AGENTSTACK_HOME") or home / ".agentstack").expanduser()
+        reader = _installed_env_reader()
+        try:
+            _, configured = reader["read_assignment"](install_home / "env.sh", _TEMPORARY_BROWSER_SETTING)
+        except reader["InvalidAssignment"]:
+            return TemporaryBrowser(override_reason=f"{_TEMPORARY_BROWSER_SETTING} is not a valid setting.")
+    if not configured:
+        return TemporaryBrowser()
+    path = Path(configured)
+    if not path.is_absolute():
+        reason = "must be an absolute path"
+    else:
+        try:
+            executable = path.is_file() and os.access(path, os.X_OK)
+        except (OSError, ValueError):
+            executable = False
+        if not executable:
+            reason = "does not point to an executable file"
+        elif wsl and (path.suffix.lower() == ".exe" or path.resolve().suffix.lower() == ".exe"):
+            reason = "must point to an executable inside WSL"
+        else:
+            basename = path.name if path.name.isprintable() and path.name.strip() else None
+            name = next((name for name, app, commands in _TEMPORARY_BROWSERS
+                         if basename == app or basename in commands), basename)
+            return TemporaryBrowser(name, configured)
+    return TemporaryBrowser(override_reason=f"{_TEMPORARY_BROWSER_SETTING} {reason}.")
 
 
-WSL_TEMPORARY_BROWSER_MISSING = "Temporary Chrome needs Chrome or Chromium installed inside WSL."
+def temporary_browser_selection(home=None):
+    """Resolve the executable and the catalog label for the same isolated launch."""
+    if sys.platform not in ("darwin", "linux"):
+        return TemporaryBrowser()
+    home = home or Path.home()
+    wsl = sys.platform == "linux" and running_in_wsl()
+    override = _temporary_browser_override(home, wsl)
+    if override.executable:
+        return override
+    for name, app, commands in _TEMPORARY_BROWSERS:
+        if sys.platform == "darwin":
+            if command := _mac_browser_executable(app, home):
+                # DevTools MCP's stable Chrome lookup only checks /Applications.
+                if name == "Chrome" and Path(command).is_relative_to(_MAC_APPLICATIONS):
+                    command = None
+                return TemporaryBrowser(name, command, override.override_reason)
+        else:
+            for alias in commands:
+                if command := shutil.which(alias):
+                    path = Path(command)
+                    if path.is_absolute() and not (wsl and path.resolve().suffix.lower() == ".exe"):
+                        return TemporaryBrowser(name, command, override.override_reason)
+    return override
+
+
+WSL_TEMPORARY_BROWSER_MISSING = "Temporary mode needs a Chromium-based browser installed inside WSL."
 WSL_TEMPORARY_BROWSER_INSTALL = "sudo apt install ./google-chrome-stable_current_amd64.deb"
 
 
-def _temporary_browser_runtime(home=None):
+def _temporary_browser_runtime(home=None, browser=None):
     runtime = _browser_npx(home)
-    if brave := _mac_temporary_brave(home):
-        # No --autoConnect, --userDataDir or --browserUrl: --isolated keeps a
-        # throwaway profile, so the personal Brave profile is never opened.
-        return runtime, ["--executablePath", brave]
-    if sys.platform != "linux" or not running_in_wsl():
-        return runtime, []
-    # Node runs in WSL for this mode. Pin a Linux executable so Puppeteer
-    # cannot choose a Windows browser and cross the WSL debugging boundary.
-    for name in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
-        command = shutil.which(name)
-        if command and Path(command).resolve().suffix.lower() != ".exe":
-            options = ["--executablePath", command]
-            # A dashboard started by a systemd user service has no DISPLAY, so
-            # a headful Temporary Chrome cannot start even though WSLg owns an
-            # X socket somewhere else. Temporary is agent-only; running it
-            # headless keeps it usable without showing a window to the user.
-            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-                options.append("--headless")
-            return runtime, options
-    raise ToolsError(WSL_TEMPORARY_BROWSER_MISSING)
+    browser = browser or temporary_browser_selection(home)
+    options = ["--executablePath", browser.executable] if browser.executable else []
+    if sys.platform == "linux" and running_in_wsl():
+        # Pin a Linux executable so Puppeteer cannot cross the WSL boundary.
+        if not browser.executable:
+            raise ToolsError(WSL_TEMPORARY_BROWSER_MISSING)
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            options.append("--headless")
+    return runtime, options
 
 
 def check_managed_browser_config(codex_config):
@@ -1753,12 +1825,15 @@ def browser_mcp_for_tools(tools, codex_config=None):
     return _browser_mcp(mode) if codex_config is None else _browser_mcp(mode, codex_config)
 
 
-def launch_browser_modes(codex_config, *, home=None, unavailable=None,
+def launch_browser_modes(codex_config, *, home=None, unavailable=None, temporary_info=None,
                          legacy_new_spawn=True, sandbox="off", standalone=False,
                          ego_sandboxes=None, managed_resume=False):
     choices = {key: ["off"] for key in ("claude-code", "codex", "dsh", "hermes")}
+    browser = temporary_browser_selection(home)
+    if temporary_info is not None and browser.override_reason:
+        temporary_info["override_reason"] = browser.override_reason
     try:
-        _temporary_browser_runtime(home)
+        _temporary_browser_runtime(home, browser)
     except ToolsError as error:
         have_temporary = False
         if unavailable is not None:
@@ -1771,6 +1846,8 @@ def launch_browser_modes(codex_config, *, home=None, unavailable=None,
             unavailable["temporary"] = detail
     else:
         have_temporary = True
+        if temporary_info is not None and browser.name:
+            temporary_info["name"] = browser.name
         for modes in choices.values():
             modes.append("temporary")
     choices["claude-code"].append("personal")
@@ -2445,13 +2522,14 @@ def prompt_text(spec: dict, provider: str, standalone: bool = False) -> str:
         label = _personal_browser_registry()["PERSONAL_BROWSERS"][personal][0]
         head += (f" My Browser uses {label} through chrome-devtools MCP. If the browser "
                  "asks for debugging approval, wait for the operator to choose Allow.")
-    elif mode:
-        head += " The Browser setting is " + (("Temporary Brave (isolated)." if temporary_browser_name() else "Temporary Chrome.")
-                                                 if mode == "temporary" else "My Browser.")
-        if mode == "temporary":
-            head += (' Use only the registered chrome-devtools MCP for this temporary browser. '
-                     'Do not switch to a personal browser profile if the temporary browser is unavailable.')
-        if mode == "personal" and provider != "claude":
+    elif mode == "temporary":
+        browser = temporary_browser_selection()
+        head += (f" The Browser setting is Temporary {browser.name or 'browser'} (isolated)."
+                 if browser.executable and browser.name != "Chrome"
+                 else " The Browser setting is Temporary Chrome.")
+    elif mode == "personal":
+        head += " The Browser setting is My Browser."
+        if provider != "claude":
             head += (' If Chrome shows “Allow remote debugging?”, wait for the operator to allow '
                      'the connection. If the browser tool times out connecting, report that to ' + report_to + '.')
     screen = spec["tools"].get("screen")
@@ -2585,6 +2663,13 @@ def _defaults_codex_config(path: str, overlay: str, *, resume=None) -> dict:
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
+def _launch_prompt(spec: dict, provider: str, standalone: bool, tools_only: bool = False) -> str:
+    blocks = [prompt_text(spec, provider, standalone)]
+    if not tools_only:
+        blocks.append(efficient_file_io_prompt(spec["tools"]))
+    return "\n\n".join(filter(None, blocks))
+
+
 def _spec_arg(text: str) -> dict:
     try:
         data = json.loads(text)
@@ -2611,6 +2696,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--chrome", default="0")
     p.add_argument("--chrome-device", default="")
     p.add_argument("--gemini-interactive", action="store_true")
+    p.add_argument("--launch-prompt", choices=("child", "standalone"))
     check_personal = sub.add_parser("check-personal-browser")
     check_personal.add_argument("--spec", required=True)
     validate_defaults = sub.add_parser("validate-defaults")
@@ -2688,9 +2774,10 @@ def main(argv: list[str]) -> int:
                                       claude_json=args.claude_json, codex_config=config)
             spec = result["spec"]
             if args.requested_spec:
-                override = _spec_arg(args.requested_spec)["tools"].get("efficient_file_io")
-                if override is not None:
-                    spec["tools"]["efficient_file_io"] = override
+                requested = _spec_arg(args.requested_spec)["tools"]
+                for key in ("efficient_file_io", "claude_extras"):
+                    if key in requested:
+                        spec["tools"][key] = requested[key]
             sys.stdout.write("|".join((
                 json.dumps(spec, sort_keys=True, separators=(",", ":")),
                 "1" if result["chrome"] else "0", result["device"],
@@ -2707,17 +2794,20 @@ def main(argv: list[str]) -> int:
             sys.stdout.write(json.dumps(spec, sort_keys=True, separators=(",", ":"))
                              + "\t" + ("true" if restrictive(spec) else "false")
                              + "\t" + ("1" if chrome else "0") + "\t" + device + "\n")
+            if args.launch_prompt:
+                sys.stdout.write(_launch_prompt(spec, args.provider, args.launch_prompt == "standalone"))
             return 0
         if args.command == "check-personal-browser":
             check_personal_browser(_spec_arg(args.spec)["tools"].get("personal_browser"))
             return 0
         if args.command == "claude-plan":
-            result = claude_plan(_spec_arg(args.spec), cwd=args.cwd,
+            spec = _spec_arg(args.spec)
+            result = claude_plan(spec, cwd=args.cwd,
                                  chrome=args.chrome == "1", claude_json=args.claude_json,
                                  legacy_ego_spawn=args.ego_legacy_spawn)
             flags = result["flags"]
             if args.child_sandbox is not None:
-                flags = claude_sandbox_flags(flags, sandbox=args.child_sandbox == "on", cwd=args.cwd)
+                flags = claude_child_flags(flags, spec, sandbox=args.child_sandbox == "on", cwd=args.cwd)
             sys.stdout.write(shlex.join(flags) + "\n")
             return 0
         if args.command in ("ego-prepare", "ego-shell-prefix"):
@@ -2794,10 +2884,7 @@ def main(argv: list[str]) -> int:
             return 0
         if args.command == "prompt":
             spec = _spec_arg(args.spec)
-            blocks = [prompt_text(spec, args.provider, args.standalone == "1")]
-            if not args.tools_only:
-                blocks.append(efficient_file_io_prompt(spec["tools"]))
-            sys.stdout.write("\n\n".join(filter(None, blocks)))
+            sys.stdout.write(_launch_prompt(spec, args.provider, args.standalone == "1", args.tools_only))
             return 0
     except ToolsError as exc:
         print(f"Error: {exc}", file=sys.stderr)

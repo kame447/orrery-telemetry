@@ -82,7 +82,7 @@ def roster(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "SESSION_INDEX_DIR", str(tmp_path / "session-index"))
     monkeypatch.setattr(server, "ABS_CLAUDE", str(claude))
     monkeypatch.setattr(server, "_raw_graph", lambda **kwargs: graph)
-    for name, value in (("tmux_state", {}), ("_codex_app_runtimes", {}), ("_deliverables_index", {}),
+    for name, value in (("tmux_state", {}), ("_display_tmux_state", {}), ("_codex_app_runtimes", {}), ("_deliverables_index", {}),
                         ("_name_substitutions", {}), ("_persistent_profiles", {}), ("_annotations", {})):
         monkeypatch.setattr(server, name, lambda value=value: value)
     monkeypatch.setattr(server, "_project_key", lambda: "fixture-project")
@@ -587,18 +587,6 @@ def test_network_keeps_its_view_when_busy(function, endpoint):
     assert "return" in body[guard:json_at]
 
 
-def test_deck_keeps_its_view_when_busy():
-    """The same guard in DECK's poll: return before a busy body is parsed."""
-    html = (pathlib.Path(server.__file__).with_name("index.html")).read_text(encoding="utf-8")
-    body = html[html.index("async function tick(){"):]
-    body = body[:body.index("\n}\n")]
-    fetch = body.index("'/api/agents?days='")
-    json_at = body.index("await r.json()", fetch)
-    guard = body.index("if(r.status===503", fetch)
-    assert guard < json_at
-    assert "return" in body[guard:json_at]
-
-
 def test_network_shows_graph_error_instead_of_a_successful_empty_count():
     """NETWORKはHTTP成功の空graphでも解決エラーを正常な0件に見せない。"""
     import shutil
@@ -610,7 +598,7 @@ def test_network_shows_graph_error_instead_of_a_successful_empty_count():
     html = pathlib.Path(server.__file__).with_name("index.html").read_text()
     body = html[html.index("async function netTick(){"):]
     body = body[:body.index("\n}\n") + 2]
-    peer = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("async function tick(){")]
+    peer = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("/* ════════════════ NETWORK VIEW")]
     scope_start = html.index("let legacyMailScope=null;")
     scope = html[scope_start:html.index("\nfunction svgEl(", scope_start)]
     harness = r"""
@@ -623,7 +611,7 @@ let gWin='all',gWinLabel='',graphStateAt,gedges=[],gspawn=[],netSignalLost=false
 let netTicker={settled:false,running:false,start(){},settle(){},stop(){},setStage(){}};
 let netRenderKey=JSON.stringify([[],[],[]]);
 let netSuspended=false,fitPending=false,viewUserAdjusted=false;
-const LWMUL=1,NSIZE=13;
+const LWMUL=1,NSIZE=13,SIM=0,drag=null;
 const netDims=()=>({w:800,h:600}),refreshPanelButtons=()=>{};
 const renderCrew=()=>{},syncPeerLegend=()=>{},syncMultiMachineControls=()=>{};
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
