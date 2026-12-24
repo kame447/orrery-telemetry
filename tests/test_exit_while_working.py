@@ -123,6 +123,29 @@ def test_an_enter_refused_by_tmux_reports_the_text_left(monkeypatch, editor):
     assert fake.mutations == [("paste", "/exit")]
 
 
+class CopyModeAtEnter(TurnAtEnter):
+    """The person is scrolling back as well, so tmux cannot show the input."""
+
+    started = False
+
+    def expand(self, template, row, col):
+        if self.started:
+            template = template.replace("#{pane_in_mode}", "1")
+        return super().expand(template, row, col)
+
+
+@pytest.mark.parametrize("editor", ["claude", "agy"])
+def test_an_input_that_cannot_be_read_again_is_reported_as_unconfirmed(monkeypatch, editor):
+    fake = terminal(monkeypatch, editor, wait_screen(editor), kind=CopyModeAtEnter)
+    fake.turn = work_screen(editor)
+
+    result = server.do_exit(NAME)
+
+    assert result == {"ok": False, "error": (
+        "Cannot confirm /exit in the agent input. Check the terminal before trying Exit again.")}
+    assert fake.started and fake.mutations == [("paste", "/exit")]
+
+
 # As agy 1.6.3 draws it after its turn, while the command goes on in the background.
 AGY_TOOL_ROW = "  ● [15:09:01] sleep 50 running"
 

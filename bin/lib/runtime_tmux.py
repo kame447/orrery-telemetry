@@ -614,7 +614,7 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
     if pasted and running:
         # Nothing is erased here: a person's unpainted keys would go with it.
         view = submission['capture'](command, pane)
-        if view and view.draft.startswith('/exit'):
+        if view and (view.draft or '').startswith('/exit'):
             return ("The agent started working and /exit is still in its input. "
                     "Delete it in the terminal before trying Exit again."), interrupted
     if status == 'unknown':
