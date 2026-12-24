@@ -1996,6 +1996,39 @@ def _proc_scan_stat(entry):
         return None
 
 
+def _read_proc_process(entry):
+    """One (pid, uid, argv) row, or None for a process that is gone, a zombie or a kernel thread."""
+    pid = int(entry.name)
+    try:
+        entry.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return pid, None, None
+    before = _proc_scan_stat(entry)
+    uid = _proc_status_uid(entry)
+    arguments = _read_proc_arguments(pid)
+    uid_after = _proc_status_uid(entry)
+    after = _proc_scan_stat(entry)
+    if before is None or after is None or before[0] != after[0]:
+        # A PID is not a generation identifier. Do not classify a row
+        # assembled from two processes as a known unrelated process.
+        if after is None:
+            try:
+                entry.stat()
+            except FileNotFoundError:
+                return None
+            except OSError:
+                pass
+        return pid, None, None
+    if arguments is None and (after[1] == "Z" or after[2] & 0x00200000):
+        # The observed generation is a zombie or kernel thread.
+        return None
+    if uid != uid_after:
+        uid = None
+    return pid, uid, arguments
+
+
 def _read_proc_processes():
     proc = Path("/proc")
     try:
@@ -2004,42 +2037,27 @@ def _read_proc_processes():
         entries = list(proc.iterdir())
     except OSError:
         return None
-    rows = []
+    rows = {}
     for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        try:
-            entry.stat()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            rows.append((pid, None, None))
-            continue
-        before = _proc_scan_stat(entry)
-        uid = _proc_status_uid(entry)
-        arguments = _read_proc_arguments(pid)
-        uid_after = _proc_status_uid(entry)
-        after = _proc_scan_stat(entry)
-        if before is None or after is None or before[0] != after[0]:
-            # A PID is not a generation identifier. Do not classify a row
-            # assembled from two processes as a known unrelated process.
-            if after is None:
-                try:
-                    entry.stat()
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    pass
-            rows.append((pid, None, None))
-            continue
-        if arguments is None and (after[1] == "Z" or after[2] & 0x00200000):
-            # The observed generation is a zombie or kernel thread.
-            continue
-        if uid != uid_after:
-            uid = None
-        rows.append((pid, uid, arguments))
-    return rows
+        if entry.name.isdigit():
+            row = _read_proc_process(entry)
+            if row is not None:
+                rows[row[0]] = row
+    # A process that is starting or ending has no arguments for a moment.
+    # Read only those again, as _darwin_processes does; a lasting gap stays unknown.
+    for delay in (0.05, 0.1, 0.2):
+        pending = [pid for pid, uid, arguments in rows.values()
+                   if arguments is None and uid in (None, os.getuid())]
+        if not pending:
+            break
+        sleep(delay)
+        for pid in pending:
+            row = _read_proc_process(proc / str(pid))
+            if row is None:
+                del rows[pid]
+            else:
+                rows[pid] = row
+    return list(rows.values())
 
 
 def _darwin_process_states():

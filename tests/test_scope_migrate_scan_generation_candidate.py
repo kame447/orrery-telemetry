@@ -26,8 +26,9 @@ def test_scan_rejects_generation_change(monkeypatch, tmp_path, argv, state):
         path = Path(*parts)
         return proc / path.relative_to("/proc") if path.is_relative_to("/proc") else path
     monkeypatch.setattr(checks, "Path", fixture_path)
+    ticks = iter(range(11, 20))  # another process takes the PID during every read
     def argv_read(pid):
-        (entry / "stat").write_text(stat_text(11, state))
+        (entry / "stat").write_text(stat_text(next(ticks), state))
         return ["/bin/sleep", "1"] if argv else None
     monkeypatch.setattr(checks, "_read_proc_arguments", argv_read)
     rows = checks._read_proc_processes()
