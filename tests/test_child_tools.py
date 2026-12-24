@@ -224,6 +224,19 @@ def test_cli_forms(values, expected):
     assert _spec(None, child_tools.parse_cli(values)) == {"base": "default", "tools": expected}
 
 
+@pytest.mark.parametrize("provider", ["claude", "codex", "dsh", "hermes"])
+@pytest.mark.parametrize("target", ["standalone", "child"])
+def test_combined_tool_prompt_matches_separate_command(provider, target, capsys):
+    argv = ["tools", "parse", "--provider", provider, "--tools", "no-screen,efficient-file-io:on"]
+    assert child_tools.main(argv + ["--launch-prompt", target]) == 0
+    row, prompt = capsys.readouterr().out.split("\n", 1)
+    assert child_tools.main(argv) == 0
+    assert capsys.readouterr().out == row + "\n"
+    assert child_tools.main(["tools", "prompt", "--spec", row.split("\t")[0], "--provider", provider,
+                             "--standalone", "1" if target == "standalone" else "0"]) == 0
+    assert prompt and prompt == capsys.readouterr().out
+
+
 @pytest.mark.parametrize("base, tools, message", [
     ("everything", {}, "base must be"),
     (None, {"shell": True}, "unknown tools"),
@@ -885,6 +898,10 @@ def _launched(extra: str = "", *, keep_interop=False) -> str:
             args += ["--disallowed-tools", "mcp__computer-use"]
     settings_args = ["--settings", json.dumps(settings, separators=(",", ":"))]
     args = [*settings_args, *args] if sys.platform == "darwin" else [*args, *settings_args]
+    if "--disallowed-tools" in args:
+        args[args.index("--disallowed-tools") + 1] += "," + ",".join(child_tools.CLAUDE_EXTRAS)
+    else:
+        args += ["--disallowed-tools", ",".join(child_tools.CLAUDE_EXTRAS)]
     extra = " " + shlex.join([*args, *(["--chrome"] if chrome else [])])
     command = PRE_CHROME_INNER.replace('"${MCP_ARGS[@]}";', '"${MCP_ARGS[@]}"' + extra + ARGV_PROMPT + ";")
     return with_ego_environment(command, keep_interop=keep_interop)
@@ -900,6 +917,33 @@ def test_launcher_default_disables_the_claude_sandbox(tmp_path):
     assert result.returncode == 0, result.stderr
     assert _inner(env) == _launched()
     assert _records(env, "PlainChild") == []
+    flags = shlex.split(_inner(env))
+    assert flags.count("--disallowed-tools") == 1
+    denied = set(flags[flags.index("--disallowed-tools") + 1].split(","))
+    assert {"Workflow", "ScheduleWakeup", "ReportFindings", "ListAgents",
+            "Artifact", "ArtifactData", "ArtifactCheck", "ArtifactComments"} <= denied
+    assert {name for name in denied if name.startswith("mcp__claude-artifacts")} == {
+        "mcp__claude-artifacts__" + name for name in
+        ("get_artifact", "guide", "list_artifacts", "publish_files", "read_artifact")}
+    assert any("--tools claude-extras" in item for item in _new_session(env))
+
+
+def test_delegator_can_restore_claude_extras(tmp_path, monkeypatch):
+    payload = {"tools": {"claude_extras": True}}
+    flags, error = server._spawn_tools_args(payload, "claude", False, "")
+    assert not error and flags == ("--tools", "claude-extras")
+    assert server._spawn_tools_args(payload, "codex", False, "")[1]
+    env, workdir = _env(tmp_path)
+    result = _launch(tmp_path, env, workdir, "ExtraChild", *flags)
+    assert result.returncode == 0, result.stderr
+    assert all(name not in _inner(env) for name in child_tools.CLAUDE_EXTRAS)
+    assert not any("--tools claude-extras" in item for item in _new_session(env))
+    record, = _records(env, "ExtraChild")
+    launch = json.loads(record.read_text())["launch_id"]
+    assert _policy("session", str(record.parent), "ExtraChild", SID, launch).returncode == 0
+    monkeypatch.setattr(server, "RUNTIME_DIR", env["AGENTSTACK_RUNTIME_DIR"])
+    spec, error = server._claude_child_tools("ExtraChild", SID)
+    assert not error and spec == _spec(tools={"claude_extras": True})
 
 
 def test_defaults_keep_available_browser_and_omit_only_unavailable_tools(tmp_path):
@@ -1496,7 +1540,7 @@ def test_generated_browser_uses_the_pinned_classified_version(monkeypatch, mode,
     monkeypatch.setattr(child_tools.sys, "platform", "darwin")
     monkeypatch.setattr(child_tools, "_browser_npx", lambda home=None: {"command": "/fixture/npx"})
     # The Chrome-present launch: independent of the browsers installed on the test host.
-    monkeypatch.setattr(child_tools, "_mac_temporary_brave", lambda home=None: None)
+    monkeypatch.setattr(child_tools, "temporary_browser_selection", lambda home=None: child_tools.TemporaryBrowser("Chrome"))
 
     name, definition = child_tools._browser_mcp(mode)
 
@@ -1595,10 +1639,28 @@ def test_claude_resume_checks_current_web_rules(resume, tmp_path, parented):
     settings = tmp_path / ".claude" / "settings.local.json"
     settings.parent.mkdir()
     settings.write_text(json.dumps({"permissions": {"deny": ["WebFetch"]}}))
+    (tmp_path / "skills/ego-browser").mkdir(parents=True)
     result = server.do_resume(NAME)
     assert result["ok"], result
     assert ("WebSearch" in launches[0][-1]) == parented
     assert "WebFetch" not in launches[0][-1]
+    assert ('"ego-browser":"off"' in launches[0][-1]) == parented
+    assert all((name in launches[0][-1]) == parented for name in child_tools.CLAUDE_EXTRAS)
+
+
+@pytest.mark.parametrize("saved,expected", [(None, True), ({}, False), ({"claude_extras": True}, True)])
+def test_claude_resume_extras_follow_latest_selection(resume, saved, expected):
+    runtime, registration, launches, _ = resume
+    child(runtime, {**registration, "parent_agent": "Parent",
+                    "spawn_tools": _spec(tools={"claude_extras": True})})
+    if saved is not None:
+        _bound_tools_record(runtime, _spec("mail-only", saved))
+    result = server.do_resume(NAME)
+    assert result["ok"], result
+    flags = shlex.split(launches[0][-1])
+    assert flags.count("--disallowed-tools") <= 1
+    denied = flags[flags.index("--disallowed-tools") + 1].split(",") if "--disallowed-tools" in flags else []
+    assert all((name not in denied) == expected for name in child_tools.CLAUDE_EXTRAS)
 
 
 def test_resume_rebuilds_the_selected_config_and_flags(resume, monkeypatch, tmp_path):

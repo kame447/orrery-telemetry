@@ -481,7 +481,7 @@ def test_net_tick_consumes_conditional_graph_responses(scenario):
     reader_scope = html[html.index("let legacyMailScope=null;"):html.index("function svgEl(t,attrs)")]
     tick = html[html.index("async function netTick(){"):]
     tick = tick[:tick.index("\n}\n") + 2]
-    peer = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("async function tick(){")]
+    peer = html[html.index("const PEER_UNCONFIGURED_POLL_MS="):html.index("/* ════════════════ NETWORK VIEW")]
     script = NET_HARNESS + reader_scope + peer + tick + "\n(async()=>{" + scenario + "})().catch(error=>{console.error(error);process.exit(1)});"
     result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr

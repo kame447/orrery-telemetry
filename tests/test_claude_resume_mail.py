@@ -161,7 +161,7 @@ def assert_conversation_only_roster(monkeypatch, launch, project):
                "mail_disabled_reason": environment["AGENTSTACK_MAIL_DISABLED_REASON"]}
     with monkeypatch.context() as roster:
         roster.setattr(server, "_project_key", lambda: project)
-        roster.setattr(server, "tmux_state", lambda: {NAME: session})
+        roster.setattr(server, "_display_tmux_state", lambda: {NAME: session})
         roster.setattr(server, "_process_tree_snapshot", lambda: None)
         roster.setattr(server, "_agent_runtime", lambda *_args: {})
         roster.setattr(server, "_provider_stall_view", lambda *_args: None)
@@ -566,6 +566,7 @@ def test_real_isolated_tmux_preserves_husk_until_the_cli_gate_commits(monkeypatc
             assert len(sessions) == 2
             assert any(row.endswith(':' + NAME) and not row.startswith(old + ':') for row in sessions)
             retained = next(row.split(':', 1)[1] for row in sessions if row.startswith(old + ':'))
+            retained = retained.replace('_husk-', '.husk-')  # tmux 3.4 writes '.' in a name as '_'.
             assert retained.startswith(NAME + '.husk-')
             assert answer['warning'] == 'Original shell retained in ' + retained
         else:

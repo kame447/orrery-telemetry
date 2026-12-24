@@ -327,3 +327,45 @@ printf 'stderr after rotation\n' >&2
     assert result.returncode==0
     assert logfile.read_text()=='stdout after rotation\nstderr after rotation\n'
     assert logfile.with_suffix('.log.1').stat().st_size==5*1024*1024
+
+
+def test_only_the_first_notice_after_a_resume_says_that_reservations_ended(watcher):
+    signal, run, runtime, _failure, tmux = watcher
+    received = runtime.parent / "received"
+    worker = runtime.parent / "notification-editor.py"
+    worker.write_text(rf"""
+import os,tty
+tty.setraw(0)
+os.write(1,b'\x1b[?2004h'+'Claude\r\n❯ '.encode())
+while True:
+    raw=b''
+    while not raw.endswith(b'\x1b[201~'):
+        raw+=os.read(0,1)
+    draft=raw.removeprefix(b'\x1b[200~').removesuffix(b'\x1b[201~')
+    os.write(1,draft.replace(b'\n',b'\r\n'))
+    assert os.read(0,1)==b'\r'
+    open({str(received)!r},'ab').write(draft+b'\n')
+    os.write(1,b'\x1b[2J\x1b[H'+'Claude\r\n❯ '.encode())
+""")
+    tmux("new-session", "-d", "-x", "150", "-s", "Living", shlex.join([sys.executable, str(worker)]))
+    tmux("set-option", "-t", "=Living:", "@orrery-resumed", "1")
+    for number in (100, 101):
+        pending = signal("Living", number)
+        output = run().stdout
+        assert not pending.exists(), output
+    first, second = received.read_text().splitlines()
+    assert first.endswith("reserve files again before you edit.]") and "reserv" not in second
+
+
+@pytest.mark.parametrize('subject', ['first\nsecond', 'first\r\nsecond'])
+def test_a_line_break_in_the_subject_does_not_stop_delivery(watcher, subject):
+    signal, run, runtime, _failure, tmux = watcher
+    received = runtime.parent / 'received'
+    tmux('new-session', '-d', '-x', '150', '-s', 'Living', editor_command(received))
+    pending = signal('Living', 100)
+    pending.write_text(json.dumps({'message': {'id': 100, 'from': 'FixtureSender', 'subject': subject,
+                                               'importance': 'high', 'body_snippet': 'whole body'}}))
+    output = run().stdout
+    assert not pending.exists(), output
+    text = json.loads(received.read_text())
+    assert 'first' in text and 'second' in text and 'whole body' in text

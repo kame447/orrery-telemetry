@@ -99,5 +99,6 @@ def test_actual_legacy_resume_keeps_native_default_replacement(native_default, t
     assert len(sessions) == 2
     assert any(row.endswith(':FixtureResume') and not row.startswith(old + ':') for row in sessions)
     retained = next(row.split(':', 1)[1] for row in sessions if row.startswith(old + ':'))
+    retained = retained.replace('_husk-', '.husk-')  # tmux 3.4 writes '.' in a name as '_'.
     assert retained.startswith('FixtureResume.husk-')
     assert reply['warning'] == 'Original shell retained in ' + retained

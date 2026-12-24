@@ -499,6 +499,7 @@ const replyMotion=()=>window.OrreryReaderReplyMotion;
 let lastRecordPoll=null;
 let recordVersion=0,recordConfirmed=false,replySelection=null;
 let latestPage=[];
+let spoken=null;  // The prompt whose replies are being read aloud.
 const referenceCards=new WeakMap();
 const referenceClock=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Tokyo',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 const missingReference='The quoted message is not in the loaded part of this conversation.';
@@ -918,9 +919,15 @@ function mailLookupRoute(m){
  return {prefix:'/view/peer-relay/'+encodeURIComponent(remoteSlug),a:qualifiedSender,b:tp.base,
   direction:qualifiedSender===tp.base?'both':'forward'};
 }
+// The Mail id the notification carried (#949). Only it identifies the Mail:
+// a nearby Mail with the same subject or preview is never a substitute.
+function mailMessageId(m){
+ const id=m?.message_id;
+ return Number.isSafeInteger(id)&&id>0?String(id):'';
+}
 async function fetchFullMail(m,ts,signal){
- const route=mailLookupRoute(m);
- if(!route)throw Error('Full Mail unavailable.');
+ const route=mailLookupRoute(m),id=mailMessageId(m);
+ if(!route||!id)throw Error('Full Mail unavailable.');
  const tsSec=typeof ts==='string'&&ts?Date.parse(ts)/1000:NaN;
  if(!Number.isFinite(tsSec))throw Error('Full Mail unavailable.');
  const windows=(Date.now()/1000-tsSec>82800)?['all']:['day','all'];
@@ -931,12 +938,6 @@ async function fetchFullMail(m,ts,signal){
   if(response.status===503&&data?.error==='peer_relay_unavailable')throw Error('Other machine unavailable.');
   return {status:response.status,ok:response.ok,data};
  };
- const previewNorm=normMailText(m.body).replace(/(?:\.{3}|…)\s*$/,'').trim();
- if(!previewNorm)throw Error('Full Mail unavailable.');
- // Notifications cut raw body text (2000, then 480/240/120/60 chars) and do
- // not remove Markdown; after the same normalization the preview is the body's
- // prefix, never a later fragment.
- const bodyMatches=fullText=>normMailText(fullText).startsWith(previewNorm);
  for(const win of windows){
   const query=new URLSearchParams({window:win,a:route.a,b:route.b,direction:route.direction});
   const listed=await readJson(route.prefix+'/view/mail?'+query);
@@ -958,26 +959,16 @@ async function fetchFullMail(m,ts,signal){
    const xPrior=(x.event_at||0)<=tsSec+60?0:1,yPrior=(y.event_at||0)<=tsSec+60?0:1;
    return xPrior-yPrior;
   });
-  let matched=null;
-  for(let i=0;i<candidates.length;i++){
-   const ev=candidates[i];
-   if(i>0&&m.subject&&m.subject!=='(no subject)'){
-    const subQuery=new URLSearchParams({window:win,event:ev.key,mode:'subject'});
-    const sub=await readJson(route.prefix+'/view/message?'+subQuery);
-    if(sub.ok&&typeof sub.data?.subject==='string'&&!mailSubjectMatches(m.subject,sub.data.subject))continue;
-   }
-   const msgQuery=new URLSearchParams({window:win,event:ev.key});
+  for(const ev of candidates){
+   // The relay returns a body only when this event is the claimed Mail; any
+   // other event answers mail_message_mismatch without its body.
+   const msgQuery=new URLSearchParams({window:win,event:ev.key,message:id});
    const msg=await readJson(route.prefix+'/view/message?'+msgQuery);
-   if(!msg.ok||typeof msg.data?.body!=='string'||typeof msg.data?.subject!=='string')throw Error('Full Mail unavailable.');
-   if(mailSubjectMatches(m.subject,msg.data.subject)&&bodyMatches(msg.data.body)){
-    if(matched){
-     const same=matched.subject===msg.data.subject&&matched.body===msg.data.body
-      &&matched.body_truncated===(msg.data.body_truncated===true);
-     if(!same)throw Error('Full Mail unavailable.');
-    }else matched={subject:msg.data.subject,body:msg.data.body,body_truncated:msg.data.body_truncated===true};
-   }
+   if(msg.status===404&&msg.data?.error==='mail_message_mismatch')continue;
+   if(!msg.ok||typeof msg.data?.body!=='string'||typeof msg.data?.subject!=='string'
+    ||!mailSubjectMatches(m.subject,msg.data.subject))throw Error('Full Mail unavailable.');
+   return {subject:msg.data.subject,body:msg.data.body,body_truncated:msg.data.body_truncated===true};
   }
-  if(matched)return matched;
   if(win==='day'&&windows.length>1)break;
  }
  throw Error('Full Mail unavailable.');
@@ -1012,7 +1003,7 @@ function mailCard(raw,ts,images){
  let closedNote=note.textContent,fullState=null,fullLoading=false,bodyNode=null,actions=null;
  const openNote=()=>fullState?(fullState.body_truncated?'Full Mail (shortened) · tap to hide':'Full Mail · tap to hide'):(m.coverage==='preview'?'Recorded preview · tap to hide':m.coverage==='unavailable'?'Body not in the record · tap to hide':'Recorded body · tap to hide');
  function attachFullAction(){
-  if(!m.incomplete||fullState||actions||!normMailText(m.body).replace(/(?:\.{3}|…)\s*$/,'').trim())return;
+  if(!m.incomplete||fullState||actions||!mailMessageId(m))return;
   actions=make('div','conversation-mail-actions');
   const fullBtn=make('button','icon-button conversation-mail-full');
   fullBtn.type='button';fullBtn.title='Show full Mail';fullBtn.setAttribute('aria-label','Show full Mail');
@@ -1167,6 +1158,37 @@ function syncFileChips(){
  }
 }
 const terminalCSI=/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+const VOICE_TAG=/ \[Voice [a-f0-9]{8} · Reply briefly in spoken language\.(?: Converse mode: reply in 1-3 spoken sentences of plain text with no markdown, lists, symbols, or code, using natural spoken phrasing such as katakana for English terms in Japanese\. Before searching or running tools, say a short phrase like "Let me check\." in the user's language first so the user does not wait in silence\.)?(?: Previous spoken reply was interrupted; treat any unplayed part as unheard\.)?\]$/;
+// Presentation only. Receipt reconciliation and voice matching need the wire text.
+function stripVoiceTag(raw,hasReference){
+ const tag=VOICE_TAG.exec(raw);
+ if(!tag||!tag.index||(!hasReference&&raw.startsWith('Reference: ')))return {body:raw,voice:false};
+ const clean=raw.slice(0,tag.index);
+ if(!clean.trim()||clean.startsWith('[Sticker]')||markdown()?.commandRecord(clean))return {body:raw,voice:false};
+ return {body:clean,voice:true};
+}
+function markVoice(row,content,at){
+ row.dataset.demoCopyMasked='';
+ content.classList.add('conversation-voice');
+ const button=make('button','conversation-voice-source');button.type='button';
+ button.title='Voice input';button.setAttribute('aria-label',button.title);
+ button.setAttribute('aria-expanded','false');
+ const time=clock(at);
+ button.dataset.detail=button.title+(time?' · '+time:'');
+ const ns='http://www.w3.org/2000/svg';
+ const svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+ svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
+ path.setAttribute('d','M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 11a7 7 0 0 0 14 0M12 18v4M9 22h6');
+ svg.append(path);button.append(svg);
+ const show=open=>{
+  button.setAttribute('aria-expanded',String(open));
+  button.setAttribute('aria-label',open?button.dataset.detail:'Voice input');
+ };
+ button.onclick=()=>{button.focus({preventScroll:true});show(button.getAttribute('aria-expanded')!=='true');};
+ button.onblur=()=>show(false);
+ button.onkeydown=e=>{if(e.key==='Escape'){e.stopPropagation();show(false);}};
+ content.append(button);
+}
 function localCommand(e){
  const text=e.input_display_text??e.text,command=markdown()?.commandRecord(text);
  const localOutput=command&&!command.shell&&command.outputs.length>0;
@@ -1193,13 +1215,18 @@ function row(e){
  if(command){if(command.shell)r.append(make('small','conversation-speaker','SHELL'));markdown().renderCommand(record.output,r);}
  else{
   const reference=human&&!e.truncated&&replyReference(visibleText,e.input_display_text!==undefined&&Boolean(e.files?.length));
+  const presentation=human&&!e.truncated
+   ?stripVoiceTag(reference?reference.reply:visibleText,Boolean(reference))
+   :{body:reference?reference.reply:visibleText,voice:false};
   if(e.role==='assistant')r.append(speaker(e));
-  const text=body(reference?reference.reply:visibleText,e.role==='assistant',e.markdown_images);
+  const text=body(presentation.body,e.role==='assistant',e.markdown_images);
+  let wash=r;
   if(reference){
    r.classList.add('conversation-has-reference');
-   const wash=make('div','conversation-reference-body');wash.append(text);
+   wash=make('div','conversation-reference-body');wash.append(text);
    r.append(referenceCard(reference),wash);
   }else r.append(text);
+  if(presentation.voice)markVoice(r,wash,e.ts);
  }
  if(command||e.role==='assistant')window.OrreryReaderReplyMotion?.enhanceCopies?.(r);
 
@@ -1756,8 +1783,9 @@ function renderPending(){
    const label=make('small','conversation-time'),dismiss=make('button','conversation-dismiss','Dismiss');
    label.setAttribute('role','status');dismiss.type='button';
    dismiss.onclick=()=>{list.focus({preventScroll:true});keepPending(x=>x!==p);renderPending();activity();};
-   const visibleText=reference?.reply??p.displayText;
+   const {body:visibleText,voice}=stripVoiceTag(reference?.reply??p.displayText,Boolean(reference));
    if(visibleText)wash.append(body(visibleText));
+   if(voice)markVoice(row,wash,p.at);
    const images=make('div','conversation-shown-files'),files=make('div','conversation-files'),urls=[];
    images.dataset.role='user';
    for(const attachment of p.attachments){
@@ -1988,7 +2016,8 @@ async function poll(){
    recordConfirmed=true;provider=({claude:'Claude',codex:'Codex',dsh:'dsh',hermes:'Hermes',antigravity:'Antigravity'})[v.provider]||'';
    failures=0;slow(false);if(!events.length&&v.omitted===true)list.insertBefore(gap(),list.querySelector(':scope > .conversation-pending'));
    const replySince=lastRecordPoll===null?null:Math.max(lastRecordPoll,started-2*POLL)-POLL;
-   append(v.events,replySince);lastRecordPoll=started;
+   const page=await joinedPage(v);if(g!==gen)return;
+   append(page,replySince);lastRecordPoll=started;
    // The latest page's older token stays valid only while the oldest shown
    // message is still in that page; it is renewed on every such poll.
    if(events.length&&v.events.some(e=>e.id===events[0].id))older=v.older;
@@ -2066,28 +2095,86 @@ function beginPending(text,origin,display,accepted=false,at=Date.now()){
 function voiceRecord(){
  return recordConfirmed?[recordVersion,provider]:null;
 }
+// Every reply to one spoken prompt, oldest first. An agent often answers, runs
+// tools and answers again. A page holds only its latest events, so those
+// replies can come together, one by one, or after the prompt has left the page.
 function voiceReply(item,promptExpired=false){
- if(!item||item.owner!==root||!recordConfirmed||!item.tailId||
-    !Number.isSafeInteger(item.commitMs)||item.commitMs<=0)return false;
- const tail=latestPage.findIndex(e=>e.id===item.tailId);
- if(tail<0)return false;
- // Pending-row animation matches text alone. Independently verify the turn
- // against the destination clock. The adapter supplies no transcript ID.
- const arrivals=latestPage.slice(tail+1).filter(e=>e.kind==='text'&&!item.before.has(e.id));
- let prompt=null;
- for(const event of arrivals){
-  if(event.role!=='user')continue;
-  if(prompt)return false;
-  if((markdown()?.submissionText(event.text)||event.text).trim()!==item.text.trim())continue;
-  if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(event.ts))return false;
-  const at=Date.parse(event.ts);
-  if(!Number.isFinite(at))return false;
-  if(at>=item.commitMs)prompt=event;
+ spoken=item;
+ if(!item||item.owner!==root||!recordConfirmed)return {lost:'reader_changed'};
+ // The random marker identifies a spoken prompt, even when the agent took it
+ // together with a queued notice, or filled the page before it took it.
+ const marked=/ \[Voice [a-f0-9]{8} · /.test(item.text),asked=item.text.trim();
+ const ours=e=>e.kind==='text'&&e.role==='user'&&
+  ((markdown()?.submissionText(e.text)||e.text).trim()===asked||marked&&e.text.includes(asked));
+ const turn=item.voiceTurn??={prompt:'',at:0,id:null,seen:new Set(),replies:[],ended:false,tools:false};
+ if(!turn.prompt){
+  if(!item.tailId||!Number.isSafeInteger(item.commitMs)||item.commitMs<=0)return {lost:'reply_unverified'};
+  const tail=latestPage.findIndex(e=>e.id===item.tailId);
+  if(tail<0&&!marked)return {lost:'reply_boundary'};
+  // Pending-row animation matches text alone. Independently verify the turn
+  // against the destination clock. The adapter supplies no transcript ID.
+  const prompts=[];
+  for(const event of latestPage.slice(tail+1)){
+   if(item.before.has(event.id)||!ours(event))continue;
+   const at=/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(event.ts)?Date.parse(event.ts):NaN;
+   if(!Number.isFinite(at))return {lost:'reply_undated'};
+   // Antigravity records whole seconds.
+   if(at>=(event.ts.includes('.')?item.commitMs:Math.floor(item.commitMs/1000)*1000))prompts.push([event,at]);
+  }
+  if(!prompts.length)return promptExpired?{lost:'prompt_missing'}:null;
+  if(prompts.length>1)return {lost:'prompt_ambiguous'};
+  [[{id:turn.prompt},turn.at]]=prompts;
+  const open=latestPage.slice(0,latestPage.findIndex(e=>e.id===turn.prompt)).findLast(e=>e.step_turn)?.step_turn;
+  if(open?.phase==='start')turn.id=open.id;
  }
- if(!prompt)return promptExpired?false:null;
- const replies=arrivals.slice(arrivals.indexOf(prompt)+1)
-  .filter(e=>e.role==='assistant'&&e.variant!=='update'&&e.text?.trim());
- return replies.length>1?false:replies[0]?.text.trim()||null;
+ // A rewritten record can give the same events new IDs.
+ let from=latestPage.findIndex(e=>e.id===turn.prompt||ours(e)&&Date.parse(e.ts)===turn.at);
+ if(from<0)from=latestPage.findLastIndex(e=>turn.seen.has(e.id));
+ for(const e of latestPage.slice(from+1)){
+  if(turn.ended)break;
+  if(turn.seen.has(e.id)||from<0&&!(Date.parse(e.ts)>=turn.at))continue;
+  turn.seen.add(e.id);
+  if(e.step_turn){
+   const {phase,id}=e.step_turn;
+   if(phase==='start'){
+    if(turn.id===null&&!turn.replies.length)turn.id=id;
+    else if(id!==turn.id)turn.ended=true;
+   }else if(turn.id===null||!id||id===turn.id)turn.ended=true;
+  }else if(e.kind==='text'&&e.role==='user'){
+   // Words that the agent takes while it works do not end its turn: the reply
+   // that follows still answers the speech. A sticker's answer never starts
+   // another conversation. Only one more spoken question takes over.
+   // These three record neither a turn nor a mark on such words. Words right
+   // after a tool, before the reply to it, came while the agent worked.
+   const during=turn.tools&&['dsh','Hermes','Antigravity'].includes(provider);
+   if(/ \[Voice [a-f0-9]{8} · /.test(e.text)||
+      !(e.text.startsWith('[Sticker] ')||e.joined===true||turn.id!==null||during))turn.ended=true;
+  }
+  // A system notice is shown as a tool, but carries a boundary.
+  else if(e.kind==='tool'&&!e.step_boundary||e.kind==='mail'&&e.role==='assistant')turn.tools=true;
+  else if(e.kind==='text'&&e.variant!=='update'&&e.text?.trim()&&!item.before.has(e.id)){
+   turn.tools=false;
+   const copy=e.ts+'\n'+e.text;
+   if(!turn.seen.has(copy))turn.replies.push(e.text.trim());
+   turn.seen.add(copy);
+  }
+ }
+ return {replies:turn.replies,ended:turn.ended,prompt:turn.prompt,...item.voiceGap&&{gap:true}};
+}
+// More events than one page holds can arrive between two refreshes. While
+// replies are read aloud, fetch the pages between the last one and this one.
+async function joinedPage(v){
+ const item=spoken,known=new Set(latestPage.map(e=>e.id));
+ let page=v.events,token=v.older;
+ const apart=()=>page.length&&!page.some(e=>known.has(e.id));
+ if(!known.size||!item||item.owner!==root||item.voiceTurn?.ended)return page;
+ for(let i=0;i<5&&token&&apart();i++){
+  const more=await request(token,'spoken').catch(()=>null);
+  if(more?.ok!==true)break;
+  page=more.events.concat(page);token=more.older;
+ }
+ if(apart())item.voiceGap=true;
+ return page;
 }
 function finishPending(item,accepted,queueAction=null){
  if(!item||item.owner!==root||item.recorded)return;
@@ -2127,5 +2214,5 @@ document.addEventListener('visibilitychange',()=>{
   restore();poll();
  }
 });window.addEventListener('pagehide',unmount);
-window.OrreryMobileConversation={enabled,mount,element,unmount,addPending,beginPending,finishPending,voiceRecord,voiceReply,setVoicePlayback,restore,dismissPreview,refreshActivity:activity,refreshProfiles,dismissReferenceSelection};
+window.OrreryMobileConversation={enabled,mount,element,unmount,addPending,beginPending,finishPending,voiceRecord,voiceReply,voiceHistoryAt:()=>lastRecordPoll,setVoicePlayback,restore,dismissPreview,refreshActivity:activity,refreshProfiles,dismissReferenceSelection};
 })();

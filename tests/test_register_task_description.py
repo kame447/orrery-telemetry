@@ -158,9 +158,9 @@ def test_an_unreadable_profile_neither_stops_nor_borrows(mail, tmp_path, name, w
     """Registration still happens, with the default and nobody else's task."""
     project, token = preregister(mail, tmp_path, name, TASK)
     env = child_env(mail, tmp_path, project, name, token)
-    prelude = ('eval "real_$(declare -f ags_mcp_call)"\n'
-               f"ags_mcp_call() {{ if [[ $1 == whois ]]; then {whois}; "
-               'else real_ags_mcp_call "$@"; fi; }')
+    prelude = ('eval "real_$(declare -f ags_mcp_call_with_timeout)"\n'
+               f"ags_mcp_call_with_timeout() {{ if [[ $2 == whois ]]; then {whois}; "
+               'else real_ags_mcp_call_with_timeout "$@"; fi; }')
     register_directly(env, tmp_path, project, name, "reserved", prelude)
     after = profile(mail, project, name)
     assert after["model_raw"] == "test-model"

@@ -48,7 +48,6 @@ LEGACY_MAIL_SCAN_COMPLETE=false
 LEGACY_MAIL_DETECTED_LABELS=""
 LEGACY_MAIL_RETIRE_PLANNED=false
 ASSUME_YES="${AGENTSTACK_ASSUME_YES:-0}"
-CODEX_HISTORY_PLUGIN=false
 GEMINI_MCP_CONFIG="${AGENTSTACK_GEMINI_MCP_CONFIG:-$HOME/.gemini/config/mcp_config.json}"
 GEMINI_HOOKS="$(dirname "$GEMINI_MCP_CONFIG")/hooks.json"
 CLAUDE_MCP_ALREADY_CONFIGURED=false
@@ -59,6 +58,7 @@ TIER_OPTION=""
 DSH_OPT_IN=""
 HERMES_OPT_IN=""
 DSH_NODE="${AGENTSTACK_DSH_NODE:-}"
+TEMPORARY_BROWSER_EXECUTABLE="${AGENTSTACK_TEMPORARY_BROWSER_EXECUTABLE:-}"
 MANAGED_SPAWN_CONFIG_SETTING="${AGENTSTACK_MANAGED_SPAWN_CONFIG:-}"
 DASHBOARD_ALLOWED_ORIGINS_SETTING="${AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS:-}"
 HARNESS_CACHE="${AGENTSTACK_HARNESS_CACHE:-}"
@@ -164,7 +164,6 @@ Options:
   --scope-migration-preflight
                          Print JSON cutover admission and exit before installing
   -y, --assume-yes       Pre-approve MCP/settings/managed-block prompts
-  --codex-history-plugin Register the optional Codex CLI history plugin if absent (Tier1)
   --dashboard-only       Tier0 footprint; install dashboard assets only
   --with-mobile-push     Prepare optional phone notification dependencies (no permission or delivery)
   --scoped               Tier2 placeholder; no user-settings merge
@@ -311,10 +310,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     -y|--assume-yes)
       ASSUME_YES=1
-      shift
-      ;;
-    --codex-history-plugin)
-      CODEX_HISTORY_PLUGIN=true
       shift
       ;;
     --with-mobile-push)
@@ -821,6 +816,7 @@ fi
 
 resolve_setting PORT AGENTSTACK_PORT 8770
 resolve_setting DSH_NODE AGENTSTACK_DSH_NODE "" kept
+resolve_setting TEMPORARY_BROWSER_EXECUTABLE AGENTSTACK_TEMPORARY_BROWSER_EXECUTABLE ""
 resolve_setting MANAGED_SPAWN_CONFIG_SETTING AGENTSTACK_MANAGED_SPAWN_CONFIG ""
 resolve_setting DASHBOARD_ALLOWED_ORIGINS_SETTING AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS ""
 resolve_setting LABEL_PREFIX AGENTSTACK_LABEL_PREFIX org.agentstack kept
@@ -2818,7 +2814,119 @@ for name in ("plugin", "src", "schemas"):
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dst, ignore=ignore)
 PY
-  chmod +x "$dest_dir/plugin/scripts/run-mcp.sh" 2>/dev/null || true
+  chmod +x "$dest_dir/plugin/scripts/"*.sh "$dest_dir/plugin/scripts/record-codex-session-index.py" 2>/dev/null || true
+}
+
+# Register the already-copied plugin with Codex. This is deliberately not the
+# Bridge installer: no env.sh, launchd unit, runtime directory or daemon. A
+# missing/uninitialized Codex skips plugin registration; a plugin disabled by
+# the person, or registered from another root, is not overwritten.
+install_codex_plugin() {
+  [[ "$TIER" != "tier0" ]] || return 0
+  [[ "${CODEX_CONTEXT_AVAILABLE:-0}" == 1 ]] || return 0
+  [[ -n "${CODEX_BIN_SETTING:-}" && -x "$CODEX_BIN_SETTING" ]] || return 0
+  local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  [[ -d "$codex_home" ]] || return 0
+  if [[ -f "$codex_home/.orrery-source-home" ]] || \
+     [[ "$(basename "$codex_home")" == *.codex-home && "$(basename "$(dirname "$codex_home")")" == "child-agents" ]]; then
+    warn "Codex plugin registration skipped: CODEX_HOME is a temporary child home; re-run the installer with the shared CODEX_HOME (default ~/.codex) to register the plugin."
+    return 0
+  fi
+  local integration="$INSTALL_DIR/integrations/codex_app"
+  local marketplace_name="agentstack-local"
+  local bridge_manifest="$integration/install-state.json"
+  if [[ -f "$bridge_manifest" ]]; then
+    local manifest_info="" manifest_status=0
+    manifest_info="$("$PYTHON_BIN" - "$bridge_manifest" <<'PY'
+import json
+import pathlib
+import sys
+
+
+def fail():
+    print("error\t")
+    raise SystemExit(0)
+
+
+try:
+    data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    fail()
+if not isinstance(data, dict):
+    fail()
+tool = data.get("tool")
+if tool is not None and tool != "agentstack-codex-app":
+    fail()
+plugin = data.get("plugin")
+if plugin is not None and not isinstance(plugin, dict):
+    fail()
+plugin = plugin or {}
+value = plugin.get("marketplace_name")
+if value is not None and (not isinstance(value, str) or not value):
+    fail()
+if plugin.get("enabled") is False:
+    state = "disabled"
+elif plugin.get("enabled") in (None, True):
+    state = "enabled"
+else:
+    fail()
+print(f"{state}\t{value or 'agentstack-local'}")
+PY
+)" || manifest_status=$?
+    if [[ "$manifest_status" -ne 0 || "$manifest_info" == error$'\t'* ]]; then
+      CODEX_PLUGIN_SKIP_REASON="existing integration manifest could not be read"
+      warn "Codex plugin registration skipped: existing integration manifest could not be read."
+      return 0
+    fi
+    local manifest_state="${manifest_info%%$'\t'*}"
+    marketplace_name="${manifest_info#*$'\t'}"
+    if [[ "$manifest_state" == "disabled" ]]; then
+      local codex_enabled=""
+      codex_enabled="$("$PYTHON_BIN" - "$codex_home/config.toml" "agentstack-codex-app@$marketplace_name" <<'PY'
+import pathlib, sys
+try:
+    import tomllib
+    cfg = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+entry = (cfg.get("plugins") or {}).get(sys.argv[2])
+if isinstance(entry, dict) and entry.get("enabled") is True:
+    print("enabled")
+PY
+)" || codex_enabled=""
+      if [[ "$codex_enabled" != "enabled" ]]; then
+        CODEX_PLUGIN_SKIP_REASON=""
+        say "Codex plugin: disabled; left unchanged (agentstack-codex-app@$marketplace_name). Enable it in Codex and review /hooks."
+        return 0
+      fi
+    fi
+  fi
+  local args=(--plugin-only --install-dir "$integration" --marketplace-name "$marketplace_name"
+              --shared-codex-home "$codex_home" --codex-bin "$CODEX_BIN_SETTING" --python-bin "$PYTHON_BIN")
+  [[ "$DRY_RUN" != true ]] || args+=(--dry-run)
+  local output="" status=0
+  if [[ -n "${CHILD_SHELL:-}" && -x "${CHILD_SHELL:-}" && -n "${CODEX_CHILD_PATH_SETUP:-}" ]]; then
+    output="$(env AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" \
+      "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
+      "$SCRIPT_DIR/install-codex-app-integration.sh" "${args[@]}")" || status=$?
+  else
+    output="$("$SCRIPT_DIR/install-codex-app-integration.sh" "${args[@]}")" || status=$?
+  fi
+  [[ -z "$output" ]] || printf '%s\n' "$output"
+  if [[ "$status" -ne 0 ]]; then
+    CODEX_PLUGIN_SKIP_REASON="refresh failed (exit $status)"
+    warn "Codex plugin was not installed; Codex children can start, but Reader history stays hidden until the ORRERY installer succeeds."
+    return 0
+  fi
+  case "$output" in
+    *"Codex plugin: installed "*|*"Codex plugin: refreshed "*)
+      CODEX_PLUGIN_INSTALLED=true
+      CODEX_PLUGIN_SKIP_REASON=""
+      ;;
+    *"Codex plugin: skipped "*)
+      CODEX_PLUGIN_SKIP_REASON="$(printf '%s\n' "$output" | sed -n '/^Codex plugin:/{p;q;}')"
+      ;;
+  esac
 }
 
 install_dsh_presentation() {
@@ -3163,6 +3271,24 @@ install_claude_skill_links() {
 
 install_codex_skill_links() {
   install_skill_links_for "Codex" "$CODEX_SKILLS_DIR"
+  [[ "$TIER" != "tier0" ]] || return 0
+  [[ ! -e "$CODEX_SKILLS_DIR" || -d "$CODEX_SKILLS_DIR" ]] || return 0
+  local coord_source="$INSTALL_DIR/integrations/codex_app/plugin/skills/coordinate"
+  if [[ "$DRY_RUN" == true && ! -f "$coord_source/SKILL.md" ]]; then
+    coord_source="$REPO_ROOT/integrations/codex_app/plugin/skills/coordinate"
+  fi
+  [[ -f "$coord_source/SKILL.md" ]] || return 0
+  local coord_link="$CODEX_SKILLS_DIR/coordinate"
+  if [[ -e "$coord_link" || -L "$coord_link" ]]; then
+    if [[ -L "$coord_link" ]] && symlink_points_to "$coord_link" "$coord_source"; then
+      plan "reuse Codex skill link $coord_link -> $coord_source"
+    else
+      warn "Codex skill 'coordinate' already exists; leaving it untouched: $coord_link"
+    fi
+    return 0
+  fi
+  plan "link Codex skill $coord_link -> $coord_source"
+  run "$PYTHON_BIN" "$REPO_ROOT/bin/lib/bundled_skill_links.py" "$INSTALL_DIR" "$coord_link" "$coord_source"
 }
 
 install_gemini_skill_links() {
@@ -3528,6 +3654,7 @@ write_env_file() {
   AGENTSTACK_INSTALL_GEMINI_MODEL="${GEMINI_MODEL_SETTING:-}" \
   AGENTSTACK_INSTALL_GEMINI_EFFORT="${GEMINI_EFFORT_SETTING:-}" \
   AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
+  AGENTSTACK_INSTALL_TEMPORARY_BROWSER_EXECUTABLE="${TEMPORARY_BROWSER_EXECUTABLE:-}" \
   "$PYTHON_BIN" - "$ENV_FILE" "$PYTHON_BIN" <<PY
 import os
 import pathlib
@@ -3539,6 +3666,7 @@ path = pathlib.Path(sys.argv[1])
 values = {
     "AGENTSTACK_PORT": "$PORT",
     "AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS": os.environ.get("AGENTSTACK_INSTALL_DASHBOARD_ORIGINS", ""),
+    "AGENTSTACK_TEMPORARY_BROWSER_EXECUTABLE": os.environ["AGENTSTACK_INSTALL_TEMPORARY_BROWSER_EXECUTABLE"],
     "AGENTSTACK_LABEL_PREFIX": "$LABEL_PREFIX",
     # An install that chose its own label prefix gets its own mail service
     # label too. Otherwise agentstack-mailctl falls back to the built-in
@@ -5772,48 +5900,28 @@ report_codex_hook_review() {
      [[ "$(basename "$codex_home")" == *.codex-home && "$(basename "$(dirname "$codex_home")")" == "child-agents" ]]; then
     return 0
   fi
+  local diag_args=(--codex-binary "$CODEX_BIN_SETTING" --codex-home "$codex_home" --cwd "$PWD")
+  local codex_integration_dir="${AGENTSTACK_CODEX_APP_INSTALL_DIR:-${INSTALL_DIR:+${INSTALL_DIR}/integrations/codex_app}}"
+  local expected_root="${codex_integration_dir:+${codex_integration_dir}/marketplace/plugins/agentstack-codex-app}"
+  [[ -z "$expected_root" || ! -d "$expected_root" ]] || diag_args+=(--expected-plugin-root "$expected_root")
+  diag_args+=(--lifecycle-only)
   local output="" status=0
   output="$(env CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" \
     "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
-    "$PYTHON_BIN" -B "$SCRIPT_DIR/codex-reservation-status.py" \
-    --codex-binary "$CODEX_BIN_SETTING" --codex-home "$codex_home" --cwd "$PWD" --lifecycle-only)" || status=$?
+    "$PYTHON_BIN" -B "$SCRIPT_DIR/codex-reservation-status.py" "${diag_args[@]}")" || status=$?
+  [[ -z "${CODEX_PLUGIN_SKIP_REASON:-}" ]] || printf 'warn: Codex plugin refresh skipped/failed (%s).\n' "$CODEX_PLUGIN_SKIP_REASON"
   [[ -z "$output" ]] || printf '%s\n' "$output"
-  if [[ "$status" -ne 0 ]] || \
-     [[ -n "$output" && "$output" != *"All "*"trusted"* ]]; then
-    local launch_command
-    launch_command="$(printf '%q' "$CODEX_BIN_SETTING")"
+  if [[ -n "${CODEX_PLUGIN_SKIP_REASON:-}" ]] || [[ "$status" -ne 0 ]] || \
+     [[ "$output" == *"warn:"* ]] || \
+     [[ -n "$output" && "$output" != *"All "*"trusted"* ]] || \
+     [[ -z "$output" && "${CODEX_PLUGIN_INSTALLED:-false}" == true ]]; then
+    local launch_command=""
+    [[ "$codex_home" == "$HOME/.codex" ]] || launch_command="CODEX_HOME=$(printf '%q' "$codex_home") "
+    launch_command+="$(printf '%q' "$CODEX_BIN_SETTING")"
     [[ -z "${PROJECT_KEY:-}" ]] || launch_command+=" -C $(printf '%q' "$PROJECT_KEY")"
+    printf 'Where: shared CODEX_HOME (%s) -> /hooks\n' "$codex_home"
     printf 'Next: %s\n' "$launch_command"
     printf '%s\n' 'Open /hooks, review/approve the ORRERY hooks once, then start a new Codex process.'
-  fi
-}
-
-install_codex_cli_history() {
-  [[ "$TIER" == tier1 ]] || return 0
-  if [[ "${CODEX_CONTEXT_AVAILABLE:-0}" != 1 || ! -x "$CODEX_BIN_SETTING" ]]; then
-    say "Codex CLI history plugin skipped: Codex CLI was not found."
-    return 0
-  fi
-  local codex_home="${CODEX_HOME:-$HOME/.codex}"
-  [[ -d "$codex_home" ]] || return 0
-  if [[ -f "$codex_home/.orrery-source-home" ]] || \
-     [[ "$(basename "$codex_home")" == *.codex-home && "$(basename "$(dirname "$codex_home")")" == "child-agents" ]]; then
-    warn "Codex CLI history plugin skipped: CODEX_HOME is a temporary child home; use the shared CODEX_HOME."
-    return 0
-  fi
-  if [[ "$DRY_RUN" == true ]]; then
-    say "DRY-RUN: would offer to register the Codex CLI history plugin if absent in $codex_home."
-    return 0
-  fi
-  local args=(--install-history-only --shared-codex-home "$codex_home"
-    --install-dir "$INSTALL_DIR/integrations/codex_app" --runtime-dir "$RUNTIME_DIR/codex-app"
-    --project-key "$PROJECT_KEY" --agent-mail-url "$MCP_URL" --agent-mail-env "$MAIL_ENV"
-    --codex-bin "$CODEX_BIN_SETTING" --python-bin "$PYTHON_BIN")
-  [[ "$CODEX_HISTORY_PLUGIN" != true ]] || args+=(--history-consent)
-  if ! env AGENTSTACK_HOME="$INSTALL_DIR" CLAUDECODE=1 AGENTSTACK_RESERVED_IDENTITY=1 \
-      AGENTSTACK_CODEX_BIN="$CODEX_BIN_SETTING" "$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"'; exec "$0" "$@"' \
-      "$SCRIPT_DIR/install-codex-app-integration.sh" "${args[@]}"; then
-    warn "Codex CLI history plugin setup did not complete."
   fi
 }
 
@@ -6689,6 +6797,7 @@ PY
   local source_revision
   source_revision="$(clean_checkout_revision)"
   install_payload
+  install_codex_plugin
   prepare_operator_capability
   if [[ "$WITH_MOBILE_PUSH" == true ]]; then
     local mobile_push_args=(--install "$INSTALL_DIR" --python "$PYTHON_BIN"
@@ -6720,7 +6829,6 @@ PY
   safe_merge_claude_mcp
   safe_merge_settings
   safe_managed_doc_setups
-  install_codex_cli_history
   install_gemini_provider
   record_installed_revision "$source_revision"
   start_service "$service_kind"

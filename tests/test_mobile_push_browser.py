@@ -154,6 +154,7 @@ def test_notification_cold_open_waits_for_reader_and_roster(monkeypatch,delayed,
             js((ROOT/'dashboard/theme_core.js').read_text())
             js("Object.entries(AgentStackColorThemeCore.deriveWarmPaperLightTheme().cssVariables).forEach(([k,v])=>document.documentElement.style.setProperty(k,v))")
         capture(client,theme+'-cold-'+delayed+'-reader-open')
+        wait("document.querySelector('#terminal-text')?.disabled===false",8)  # the delayed target check has answered
         assert sum(op=='targets' for op,_ in state['calls'])==2  # initial fixture + notification
     finally:fixture.close()
 
@@ -175,30 +176,17 @@ def test_notification_reload_discards_existing_input_draft():
     finally:fixture.close()
 
 
-def test_notification_dispatch_passes_fresh_mail_identity(monkeypatch):
-    original=browser.ThreadingHTTPServer
-    def server(address,parent):
-        class Handler(parent):
-            def send(self,data,*args,**kwargs):
-                if isinstance(data,dict) and data.get('api')==31:
-                    data={**data,'api':34,'supported':'fresh-managed-pane'}
-                return super().send(data,*args,**kwargs)
-        return original(address,Handler)
-    monkeypatch.setattr(browser,'ThreadingHTTPServer',server)
+def test_notification_opens_the_reader_without_waiting_for_the_next_snapshot():
     fixture=browser.phone.__wrapped__(SimpleNamespace(param=(390,844)))
     client,js,wait,state=next(fixture)
     try:
-        identity=dict(mail_instance_id='a'*32,mail_agent_id=1)
-        state['snapshot']['agents'][0].update(identity)
-        state['targets']=[dict(choice='fixture-choice',name='SampleAgent',pane_label='Window 0 · pane 0',revision='fixture-revision',**identity)]
-        state['calls'].clear();js('OrreryMobileTerminal.close(true);sessionStorage.clear()')
-        js("location.hash='notify=SampleAgent';document.querySelector('#time-window').dispatchEvent(new Event('input'))")
-        wait("document.querySelector('#terminal-sheet').open&&location.hash===''")
-        wait("document.querySelector('.reader-input-bar button')!==null")
-        targets=[p for op,p in state['calls'] if op=='targets']
-        assert len(targets)==1 and all(targets[0][k]==v for k,v in identity.items())
-        assert not js("document.querySelector('#terminal-sheet').textContent.includes('A unique Mail identity is required')")
-        capture(client,'fresh-notification-reader-open')
+        js("OrreryMobileTerminal.close()")
+        wait("!document.querySelector('#terminal-sheet').open&&history.state?.orreryConversation!==true")
+        # Put the next regular snapshot 13 seconds away.
+        js("OrreryMobileAgents.refresh()")
+        client.call('Page.navigate',url=js('location.origin')+'/#notify=SampleAgent')
+        wait("document.querySelector('#terminal-sheet').open&&location.hash===''",timeout=4)
+        assert js("OrreryMobileTerminal.current()")=='SampleAgent'
     finally:fixture.close()
 
 
@@ -237,7 +225,7 @@ def set_demo(env,js,wait,on,words=None):
 
 
 @pytest.mark.parametrize('theme',['dark','light'])
-def test_demo_enable_and_other_settings_preserve_saved_preview(phone_push,theme):
+def test_demo_changes_no_setting(phone_push,theme):
     client,js,wait,click,env,calls=phone_push
     if theme=='light':
         js((ROOT/'dashboard/theme_core.js').read_text())
@@ -251,23 +239,21 @@ def test_demo_enable_and_other_settings_preserve_saved_preview(phone_push,theme)
     assert js('pushPermissionCalls')==js('pushSubscribeCalls')==1
     click('[data-setting=reply_needed]');wait("document.querySelector('.push-message').textContent==='Saved for this phone.'")
     click('[data-setting=finished]');wait("document.querySelector('.reader-push-bell').getAttribute('aria-pressed')==='true'")
-    assert js("document.querySelector('[data-setting=previews]').disabled&&!document.querySelector('[data-setting=previews]').checked")
-    assert js("document.querySelector('[data-setting=previews]').closest('label').querySelector('small').textContent")=='Previews are hidden in Demo.'
     assert next(iter(env.service.devices.values()))['reply_needed'] is False
-    capture(client,theme+'-demo-enabled')
-    saves=calls.count('save');set_demo(env,js,wait,False)
-    wait("!document.querySelector('[data-setting=previews]').disabled")
-    assert calls.count('save')==saves
-    click('[data-setting=previews]');wait("document.querySelector('[data-setting=previews]').checked&&!document.querySelector('[data-setting=previews]').disabled")
-    assert next(iter(env.service.devices.values()))['previews'] is True
+    # The setting works as it does without Demo. Only its description differs.
+    preview="document.querySelector('[data-setting=previews]')"
+    note=lambda:js(preview+".closest('label').querySelector('small').textContent")
+    for on in (True,False):
+        set_demo(env,js,wait,on)
+        wait(preview+".closest('label').querySelector('small').textContent.includes('Demo')==="+str(on).lower())
+        assert note()==('Not shown while Demo is on.' if on else 'Show a short part of questions and replies')
+        for checked in (True,False):
+            click('[data-setting=previews]');wait(preview+".checked==="+str(checked).lower()+"&&!"+preview+".disabled")
+            assert next(iter(env.service.devices.values()))['previews'] is checked
+            capture(client,theme+('-demo' if on else '')+'-preview-'+str(checked).lower())
+    click('[data-setting=previews]');wait(preview+".checked&&!"+preview+".disabled")
     saves=calls.count('save');set_demo(env,js,wait,True)
-    wait("document.querySelector('[data-setting=previews]').disabled&&!document.querySelector('[data-setting=previews]').checked")
-    assert calls.count('save')==saves and next(iter(env.service.devices.values()))['previews'] is True
-    capture(client,theme+'-demo-preview-hidden')
-    click('[data-setting=reply_needed]');wait("document.querySelector('.push-message').textContent==='Saved for this phone.'")
-    assert next(iter(env.service.devices.values()))['previews'] is True
-    set_demo(env,js,wait,False)
-    wait("document.querySelector('[data-setting=previews]').checked&&!document.querySelector('[data-setting=previews]').disabled")
+    assert js(preview+".checked") and calls.count('save')==saves
     assert not env.state['calls']
 
 

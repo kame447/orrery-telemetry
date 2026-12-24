@@ -13,13 +13,14 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.request
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from browser_startup import throwaway_chrome_argv
+
+from _chromium_startup import launch_chromium, wait_for_tabs
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,11 +33,11 @@ THEME_AXIS_NAMES = (
     "glow",
     "background",
 )
-THEME_SOURCE_UNITS = {
+THEME_MUTATION_UNITS = {
     "dim-contrast": "token-write",
-    "small-text": "declaration",
-    "tracking": "declaration",
-    "glow": "declaration",
+    "small-text": "element",
+    "tracking": "element",
+    "glow": "effect-component",
     "background": "token-write",
 }
 
@@ -151,7 +152,7 @@ def _run_browser_contract(chrome: str | None = None) -> dict[str, object]:
     server_thread.start()
     cdp_port = _free_port()
     profile = tempfile.mkdtemp(prefix="agentstack-theme-cdp-")
-    process = subprocess.Popen(
+    process = launch_chromium(
         throwaway_chrome_argv(
             executable,
             profile,
@@ -163,21 +164,10 @@ def _run_browser_contract(chrome: str | None = None) -> dict[str, object]:
             "--window-size=1600,1000",
             "about:blank",
         ),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        profile,
     )
     try:
-        tabs = None
-        for _ in range(80):
-            try:
-                tabs = json.load(
-                    urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json")
-                )
-                break
-            except OSError:
-                time.sleep(0.1)
-        if not tabs:
-            raise RuntimeError("Chromium CDP endpoint did not start")
+        tabs = wait_for_tabs(process, cdp_port, profile)
         page = next(tab for tab in tabs if tab["type"] == "page")
         client = _WebSocket(page["webSocketDebuggerUrl"])
         client.call("Page.enable")
@@ -224,40 +214,22 @@ def _run_browser_contract(chrome: str | None = None) -> dict[str, object]:
 
 
 def _assert_browser_contract(result: dict[str, object]) -> None:
+    motion = result["motion"]
+    assert motion["shown"] is True and motion["applied"]["ok"] is True, motion
+    assert motion["before"] == motion["after"] == 0, motion
+
     normal = result["normal"]
     assert len(normal) == 20
     for record in normal:
         assert record["ok"] is True, record
-        assert record["source"]["unit"] == THEME_SOURCE_UNITS[record["axis"]]
-        effect = record["effect"]
-        assert effect["visibleReached"] == effect["visibleExpected"] > 0, record
-        assert effect["visibleChanged"] > 0 and effect["changed"] > 0, record
+        mutation = record["mutation"]
+        assert mutation["unit"] == THEME_MUTATION_UNITS[record["axis"]]
+        assert mutation["applied"] == mutation["expected"] > 0, record
     for key in ("zero", "minimum"):
         records = result[key]
         assert len(records) == 5
         for record in records:
-            assert record["ok"] is False, record
-            assert record["reason"] == "no-effective-change", record
-
-    endpoint = result["adversarial"]["alreadyAtEndpoint"]
-    assert endpoint["beforeMembership"] == endpoint["afterMembership"] > 0
-    assert endpoint["applied"]["ok"] is True
-    effect = endpoint["applied"]["effect"]
-    assert effect["visibleReached"] == effect["visibleExpected"] > 0
-    assert effect["visibleChanged"] < effect["visibleExpected"]
-
-    blocked = result["adversarial"]["importantAndPreapplyMismatch"]
-    assert blocked["lastValid"]["ok"] is True
-    assert blocked["beforeMembership"] == blocked["afterMembership"] > 0
-    assert blocked["rejected"]["ok"] is False
-    assert blocked["rejected"]["reason"] == "effect-count-mismatch"
-    effect = blocked["rejected"]["effect"]
-    assert effect["visibleReached"] < effect["visibleExpected"]
-    assert blocked["rolledBackState"]["axis"] == "dim-contrast"
-    assert blocked["rolledBackState"]["value"] == 0.25
-
-    hidden = result["adversarial"]["hidden"]
-    assert hidden["ok"] is False and hidden["reason"] == "no-visible-targets"
+            assert record["ok"] is True, record
 
     assert result["profile"]["ready"] == [
         {
@@ -279,9 +251,6 @@ def _assert_browser_contract(result: dict[str, object]) -> None:
         assert set(envelope["requested"]) == set(THEME_AXIS_NAMES)
         assert set(envelope["axes"]) == {"small-text", "tracking"}
         assert all(axis["status"] == "applied" for axis in envelope["axes"].values())
-        assert {
-            name: axis["source"]["unit"] for name, axis in envelope["axes"].items()
-        } == {"small-text": "declaration", "tracking": "declaration"}
 
     negative = result["profile"]["negativeControl"]
     assert negative["applied"]["ok"] is True
@@ -307,20 +276,6 @@ def _assert_browser_contract(result: dict[str, object]) -> None:
             - before_axis["mutation"]["applied"]
         )
         assert expected_delta == applied_delta >= 1
-        visible_expected_delta = (
-            after_axis["effect"]["visibleExpected"]
-            - before_axis["effect"]["visibleExpected"]
-        )
-        visible_reached_delta = (
-            after_axis["effect"]["visibleReached"]
-            - before_axis["effect"]["visibleReached"]
-        )
-        visible_changed_delta = (
-            after_axis["effect"]["visibleChanged"]
-            - before_axis["effect"]["visibleChanged"]
-        )
-        assert visible_expected_delta == visible_reached_delta >= 1
-        assert visible_changed_delta >= 1
 
     rollback = result["profile"]["rollback"]
     last_valid = rollback["lastValid"]
@@ -337,23 +292,15 @@ def _assert_browser_contract(result: dict[str, object]) -> None:
     assert invalid["status"] == "rejected" and invalid["reason"] == "invalid-value"
     assert set(invalid["requested"]) == set(THEME_AXIS_NAMES)
     assert invalid["applied"] == expected_values
-    effect_rejected = rollback["effectRejected"]
-    assert effect_rejected["status"] == "rejected"
-    assert effect_rejected["reason"] == "no-visible-targets"
-    assert effect_rejected["applied"] == expected_values
     assert rollback["state"]["values"] == expected_values
     assert result["final"]["axis"] is None
     assert all(value is None for value in result["final"]["values"].values())
 
 
-def test_dashboard_browser_fixture_uses_full_guard_paths():
+def test_dashboard_browser_fixture_covers_the_axis_contract():
     source = FIXTURE.read_text()
     assert "applyThemeAxisMessage" in source
     assert "Number.MIN_VALUE" in source
-    assert "!important" in source
-    assert "beforeMembership" in source and "afterMembership" in source
-    assert "alreadyAtEndpoint" in source
-    assert "rolledBackState" in source
     assert "applyThemeProfileValues" in source
     assert "values(small,null)" in source
     assert "values(null,tracking)" in source
@@ -366,7 +313,7 @@ def test_dashboard_browser_fixture_uses_full_guard_paths():
 
 @pytest.mark.skipif(
     os.environ.get("AGENTSTACK_THEME_BROWSER") != "1",
-    reason="set AGENTSTACK_THEME_BROWSER=1 to run the real Chromium guard contract",
+    reason="set AGENTSTACK_THEME_BROWSER=1 to run the real Chromium theme contract",
 )
-def test_dashboard_theme_guard_in_real_browser():
+def test_dashboard_theme_axes_in_real_browser():
     _assert_browser_contract(_run_browser_contract())

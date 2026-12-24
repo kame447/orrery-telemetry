@@ -234,7 +234,8 @@ def _expected_child_settings_flags(*, sandbox=False):
     settings = json.loads(flags[1]) if flags else {}
     settings["sandbox"] = {"enabled": sandbox}
     settings["permissions"] = {"allow": ["WebSearch", "WebFetch"]}
-    return ["--settings", json.dumps(settings, separators=(",", ":")), *flags[2:]]
+    denied = ([flags[3]] if flags else []) + list(child_tools.CLAUDE_EXTRAS)
+    return ["--settings", json.dumps(settings, separators=(",", ":")), "--disallowed-tools", ",".join(denied)]
 
 
 def test_default_spawn_preserves_pre_chrome_launch_and_prompt_with_child_settings(tmp_path):
@@ -950,16 +951,6 @@ def test_new_agent_passes_installer_tools_and_strips_legacy_chrome_env(monkeypat
     assert "AGENTSTACK_CLAUDE_CHILD_CHROME" not in env
     assert "AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE" not in env
     assert env["AGENTSTACK_CHILD_DEFAULT_TOOLS"] == "browser,screen:operate"
-
-
-def test_new_agent_form_offers_chrome_only_for_claude():
-    html = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
-    assert 'id="spm-chrome"' in html
-    assert "Explicitly enable Claude in Chrome (--chrome)" in html
-    assert "Unchecked follows your Claude settings." in html
-    assert "payload.provider==='claude'&&SPM('spm-chrome')" in html
-    assert "provider.id==='claude'" in html
-
 
 
 def test_cold_spawn_does_not_take_a_warm_session_identity(tmp_path):

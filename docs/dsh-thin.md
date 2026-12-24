@@ -20,6 +20,8 @@ install の opt-in は従来どおり `--enable-dsh`。同じ固定版でも新�
 
 native session 作成イベントから本人の `harness_state_dir/native-session.json` に ID を保存します。subagent の ID で上書きせず、保存失敗で起動は止めません。再開は `resume_session_id` を native `--resume` へ渡し、その子の profile/履歴を再利用します。MRU で本人の ID を推測しません。指示は共有 renderer の出力を読み、skill は共通の元へ link します。Claude の子と同じ利用者の skill（`$CLAUDE_CONFIG_DIR/skills`、未設定なら `~/.claude/skills`）が使えれば、`DSH_AGENTS_HOME` に Claude の設定 dir を渡して探させ、dsh の filesystem provider が有効と認めた frontmatter の名前で一致する場合は、個人 skill を優先します。起動計画を作る間に root が消失・変更したり、一覧を読めなかったりしたときは、製品 skill の link で起動し、理由を `personal-skills.json` に残します。dsh-tui の preset は host の `skill-filesystem` の設定を使わないので、個人 skill の探索には `DSH_AGENTS_HOME` が必要です。
 
+ORRERY の共通指示は、作業フォルダの指示ファイルとは別の必須の context として渡します。作業フォルダの `AGENTS.md` や `CLAUDE.md` が長くても、共通指示は dsh の読み込み量の上限で削られません。再開と会話の圧縮の後も残ります。dsh は 1 MiB を超える指示ファイルを読み飛ばすので、該当するファイルのパスを共通指示の末尾で子に知らせます。
+
 legacy の会話記録用 receipt は native の保存先と inode を照合して発行します。TUI は最初の作業まで保存を遅らせるため、作成時に記録がまだ無ければ session の flush と turn 終了でも再試行します。同じ session の再試行は直列に処理し、発行済み receipt の inode と時刻は固定します。別の root、古い launch、lock・conflict の検査は再試行にも適用します。
 
 再開時の任意入力 `native_profile_env: {DSH_HOME: 元の dir}` が生成予定と違う場合は、file/link を書く前に `native_resume_profile_changed` で拒否します。入力がない新規起動は従来どおりです。
@@ -32,11 +34,11 @@ TUI の状態は本人の `harness_state_dir/tui` に保存し、起動時に選
 
 ## 子の承認モード
 
-New Agent の **DSH APPROVALS** と [spawn API](api.md#post-apispawn) は、Workspace（`workspace-write` と `ask`）、Auto review、Full access を選べます。標準 launcher では `--dsh-approval-mode` に API と同じ値を渡します。省略時はマシンごとの `AGENTSTACK_DSH_APPROVAL_MODE` が3つの値のいずれかならそれを使い、未設定なら Full access、不正なら Workspace です。明示した起動モードが常に優先します。`AGENTSTACK_DSH_APPROVAL_MODE=auto-review ./scripts/install.sh` のように installer に渡すか env.sh に書くと、その値は再インストールでも保持されます。選択を記録していない子の managed resume では Workspace を使います。dsh の子は `AGENTSTACK_CHILD_SANDBOX` に代わり、この起動モードで権限を決めます。
+cockpit の New Agent の承認の選択と [spawn API](api.md#post-apispawn) は、Workspace（`workspace-write` と `ask`）、Auto review、Full access を選べます。標準 launcher では `--dsh-approval-mode` に API と同じ値を渡します。省略時はマシンごとの `AGENTSTACK_DSH_APPROVAL_MODE` が3つの値のいずれかならそれを使い、未設定なら Full access、不正なら Workspace です。明示した起動モードが常に優先します。`AGENTSTACK_DSH_APPROVAL_MODE=auto-review ./scripts/install.sh` のように installer に渡すか env.sh に書くと、その値は再インストールでも保持されます。選択を記録していない子の managed resume では Workspace を使います。dsh の子は `AGENTSTACK_CHILD_SANDBOX` に代わり、この起動モードで権限を決めます。
 
 Auto review は固定版に同梱された `@deepseek-ai/dsh-experimental-auto-review` を profile に追加します。起動時は Workspace で、画面で `/permission auto` を実行すると有効になります。Auto が保存された native セッションは、同じ reviewer を読み込んで再開します。新規セッションや Auto が記録されていないセッションは Workspace で始まります。reviewer の登録が失われたり、Auto review で起動したセッションが Full access に切り替わったりした場合は tool の実行を拒否します。
 
-Full access（`danger-full-access`）は新規起動の既定で、dsh の sandbox と承認プロンプトを外します。制限するには New Agent で Workspace を選ぶか、env.sh で `AGENTSTACK_DSH_APPROVAL_MODE=workspace-write` を設定します。作業フォルダ外の承認が頻出するときは、子が実際に変更するファイルを含むフォルダを cwd に選ぶと、sandbox の拡張要求を減らせます。
+Full access（`danger-full-access`）は新規起動の既定で、dsh の sandbox と承認プロンプトを外します。制限するには New Agent で Workspace を選ぶか、env.sh で `AGENTSTACK_DSH_APPROVAL_MODE=workspace-write` を設定します。作業フォルダ外の承認が頻出するときは、子が実際に変更するファイルを含むフォルダを cwd に選ぶと、sandbox の拡張要求を減らせます。Workspace の子が worktree で commit するときは、[git の承認](api.md#dsh-worktree-git)が必要です。
 
 ## モデルの画像入力
 

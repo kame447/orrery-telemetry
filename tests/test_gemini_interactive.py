@@ -411,6 +411,73 @@ def test_terminal_url_grant_respects_explicit_wildcard(tmp_path, rule):
     assert permissions == {rule: ["execute_url(*)"], "allow": ["command(*)"]}
 
 
+def test_session_settings_disable_feedback_survey_and_allow_only_own_git_read(managed, monkeypatch, tmp_path):
+    _, cwd, state = managed
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    plan = state["gemini_launch"]
+
+    # Non-git workspace: feedback survey disabled, no read_file rule added.
+    no_git_args = agy.command(plan, cwd, prompt="First task")
+    no_git = json.loads(no_git_args[no_git_args.index("--settings") + 1])
+    assert no_git["showFeedbackSurvey"] is False
+    assert not any(rule.startswith("read_file(") for rule in no_git["permissions"]["allow"])
+
+    # Worktree .git file: adds only read_file(<cwd>/.git), never write_file or broad workspace read.
+    (cwd / ".git").write_text("gitdir: /fixture/main/.git/worktrees/child\n")
+    wt_args = agy.command(plan, cwd, prompt="First task")
+    wt_settings = json.loads(wt_args[wt_args.index("--settings") + 1])
+    expected_rule = f"read_file({cwd / '.git'})"
+    assert wt_settings["showFeedbackSurvey"] is False
+    assert expected_rule in wt_settings["permissions"]["allow"]
+    assert f"read_file({cwd})" not in wt_settings["permissions"]["allow"]
+    assert not any(rule.startswith(("write_file(", "edit_file(")) for rule in wt_settings["permissions"]["allow"])
+
+    # Parentless shell launch gets the same survey disable and scoped .git read rule.
+    top_args = agy.top_level_argv("/fixture/agy", cwd, None, None)
+    top_settings = json.loads(top_args[top_args.index("--settings") + 1])
+    assert top_settings["showFeedbackSurvey"] is False
+    assert expected_rule in top_settings["permissions"]["allow"]
+
+    # Normal repo .git directory is also allowed.
+    (cwd / ".git").unlink()
+    (cwd / ".git").mkdir()
+    dir_args = agy.command(plan, cwd, prompt="First task")
+    assert expected_rule in json.loads(dir_args[dir_args.index("--settings") + 1])["permissions"]["allow"]
+
+
+@pytest.mark.parametrize("kind", ["deny", "ask"])
+@pytest.mark.parametrize("pattern", ["read_file(*)", "read_file(.git)", "exact"])
+def test_git_read_grant_respects_explicit_restrictions_and_rejects_symlinks_and_metachars(
+        managed, monkeypatch, tmp_path, kind, pattern):
+    _, cwd, state = managed
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (cwd / ".git").write_text("gitdir: /fixture/main/.git/worktrees/child\n")
+    expected_rule = f"read_file({cwd / '.git'})"
+    configured_rule = expected_rule if pattern == "exact" else pattern
+    settings_path = tmp_path / ".gemini/antigravity-cli/settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(json.dumps({"permissions": {kind: [configured_rule]}}))
+
+    args = agy.command(state["gemini_launch"], cwd, prompt="First task")
+    allow = json.loads(args[args.index("--settings") + 1])["permissions"]["allow"]
+    assert expected_rule not in allow
+
+    # Symlinked .git is never auto-allowed.
+    settings_path.write_text(json.dumps({"permissions": {}}))
+    (cwd / ".git").unlink()
+    secret = tmp_path / "secret.env"
+    secret.write_text("TOKEN=fixture\n")
+    (cwd / ".git").symlink_to(secret)
+    sym_args = agy.command(state["gemini_launch"], cwd, prompt="First task")
+    assert expected_rule not in json.loads(sym_args[sym_args.index("--settings") + 1])["permissions"]["allow"]
+
+    # Workspace paths containing rule/glob metacharacters are skipped fail-closed.
+    weird = tmp_path / "dir(1)"
+    weird.mkdir()
+    (weird / ".git").write_text("gitdir: /fixture/main/.git/worktrees/weird\n")
+    assert agy._git_metadata_read_rules(weird, set()) == []
+
+
 @pytest.mark.parametrize("mode", ["off", "ego", "temporary", "personal"])
 @pytest.mark.parametrize("resume", [False, True])
 def test_browser_approval_tracks_current_choice_and_preserves_explicit_rules(
@@ -976,6 +1043,28 @@ def test_status_uses_agy_1_5_21_fields_and_resolves_an_omitted_transcript(tmp_pa
     assert len(calls) == 1
 
 
+def test_status_maps_tool_confirmation_pending_to_ask_and_clears(tmp_path, monkeypatch):
+    runtime, _home, workspace, _nonce = _agy_status_fixture(tmp_path, monkeypatch)
+    agy.status(runtime, NAME, {
+        "agent_state": "tool_use",
+        "tool_confirmation_pending": True,
+        "model": {"id": "gemini-current"},
+        "cwd": str(workspace),
+    })
+    pending = agy.read_status(runtime, NAME, IDENTITY)
+    assert pending["activity"] == "ask"
+    assert pending["tool_confirmation_pending"] is True
+
+    agy.status(runtime, NAME, {
+        "agent_state": "working",
+        "model": {"id": "gemini-current"},
+        "cwd": str(workspace),
+    })
+    resumed = agy.read_status(runtime, NAME, IDENTITY)
+    assert resumed["activity"] == "work"
+    assert resumed["tool_confirmation_pending"] is False
+
+
 def test_status_waits_for_an_omitted_transcript_then_binds_it(tmp_path, monkeypatch):
     runtime, home, workspace, nonce = _agy_status_fixture(tmp_path, monkeypatch)
     payload = {"agent_state": "idle", "model": {"id": "gemini-current"},
@@ -1229,6 +1318,9 @@ def test_first_task_waits_for_same_panes_mcp_tools(monkeypatch, tmp_path, browse
             return SimpleNamespace(returncode=0, stdout=next(states, "\n".join(ready_menu)))
         actions.append((operation, argv[-1]))
         if operation == "submit-input" and argv[-1] == str(task):
+            # Only the incomplete browser row costs a poll. Both successful
+            # menu transitions should be inspected immediately.
+            assert now == pytest.approx(0.15)
             if acknowledged:
                 receipt.touch()
             return SimpleNamespace(returncode=4 if startup_screen.startswith(">") else 0)
@@ -1250,6 +1342,75 @@ def test_first_task_waits_for_same_panes_mcp_tools(monkeypatch, tmp_path, browse
         with pytest.raises(ValueError, match="MCP tools did not become ready"):
             agy._deliver_first_task(*positional)
         assert actions == [("submit-input", str(menu))]
+
+
+@pytest.mark.parametrize(("acknowledged", "stop", "during"), [
+    (True, "exit", "capture"),
+    (True, "deadline", "capture"),
+    (True, "exit", "sleep"),
+    (False, "exit", "capture"),
+    (False, "deadline", "capture"),
+])
+def test_first_task_rechecks_receipt_after_confirming_loop_stops(
+        monkeypatch, tmp_path, acknowledged, stop, during):
+    menu, task = tmp_path / "menu", tmp_path / "task"
+    receipt = tmp_path / "acknowledged"
+    pane = "%4"
+    deadline = 10.0
+    now = 0.0
+    exited = False
+    submitted = False
+    confirm_captured = False
+    ready_menu = "\n".join([
+        "MCP Servers",
+        "✓ orrery-mail  Tools: send_message",
+        "Keyboard: ↑/↓ Navigate  enter Actions  esc Exit",
+    ])
+    states = iter(["? for shortcuts  Gemini Fixture · low", ready_menu, "ready"])
+
+    def trigger_stop():
+        nonlocal exited, now
+        if acknowledged:
+            receipt.touch()
+        if stop == "exit":
+            exited = True
+        else:
+            now = deadline
+
+    def fake_sleep(seconds):
+        nonlocal now
+        now += seconds
+        if during == "sleep" and confirm_captured:
+            trigger_stop()
+
+    def tmux(argv, **kwargs):
+        nonlocal submitted, confirm_captured
+        operation = argv[1] if argv[0] == "tmux" else argv[2]
+        if operation == "display-message":
+            return SimpleNamespace(returncode=0, stdout=IDENTITY)
+        if operation == "capture-pane":
+            if submitted:
+                confirm_captured = True
+                if during == "capture":
+                    trigger_stop()
+                return SimpleNamespace(returncode=0, stdout="working")
+            return SimpleNamespace(returncode=0, stdout=next(states))
+        if operation == "submit-input" and argv[-1] == str(task):
+            submitted = True
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(agy.time, "monotonic", lambda: now)
+    monkeypatch.setattr(agy.time, "sleep", fake_sleep)
+    monkeypatch.setattr(agy.subprocess, "run", tmux)
+    process = SimpleNamespace(poll=lambda: 0 if exited else None)
+    args = (process, pane, IDENTITY, task, menu, receipt, {"orrery-mail"}, deadline)
+    if acknowledged:
+        agy._deliver_first_task(*args)
+    else:
+        with pytest.raises(ValueError) as caught:
+            agy._deliver_first_task(*args)
+        assert str(caught.value) == "Antigravity did not acknowledge its first task in PreInvocation."
+    assert confirm_captured
 
 
 @pytest.mark.parametrize("screen,expected", [

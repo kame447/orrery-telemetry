@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const name = 'orrery-tools';
-export const inject = ['tools', 'workingDirectory'];
+export const inject = ['tools', 'workingDirectory', 'systemPrompt'];
 
 // All callbacks for one native CLI launch share this latch. It prevents a
 // contender's failed marker write from being forgotten by the lock owner.
@@ -374,6 +374,12 @@ function autoReviewPolicy(ctx, exec) {
 }
 
 export function apply(ctx, config, runHook = callHook) {
+  // Keep the same user role as workspace instructions, outside their byte
+  // budget. dsh restores required context on resume and after compaction.
+  if (config.instructions) ctx.systemPrompt.context({
+    name: 'orrery:instructions', order: 0, required: true,
+    interpolate: false, text: config.instructions,
+  });
   const env = {...process.env, ...config.env};
   const hook = name => path.join(config.hooks_dir, name);
   const approvalMode = config.dsh_approval_mode;
@@ -441,8 +447,35 @@ export function apply(ctx, config, runHook = callHook) {
       return answer;
     });
   });
+  // dsh resumes on the model its own log records, whatever the launch selects.
+  // After a model switch, replace that recorded model until one request has
+  // carried the new one. From then on the log itself records it, so a later
+  // resume is left alone. Within this launch the recorded model stays replaced:
+  // /model in the terminal can pick any other model, but not that one.
+  const switched = config.model_switch;
+  const switchedFile = switched && config.state_dir ? path.join(config.state_dir, 'model-switch-applied.json') : null;
+  let supersededModel, switchApplied = !switchedFile;
+  if (switchedFile) {
+    try { switchApplied = JSON.parse(fs.readFileSync(switchedFile, 'utf8'))?.id === switched.id; }
+    catch { /* Not applied yet. */ }
+    if (!switchApplied) {
+      ctx.on('agent/created', ({agent}) => {
+        const recorded = agent.options?.model;
+        if (!agent.session?.header?.parentSession && recorded && recorded !== switched.model)
+          supersededModel = recorded;
+      });
+      ctx.on('agent/request', (payload, next) => Promise.resolve(next()).then(answer =>
+        supersededModel && answer?.model === supersededModel ? {...answer, model: switched.model} : answer));
+    }
+  }
   const decode = config.state_dir ? decodeObserver(config.state_dir) : null;
   ctx.on('llm/stream', (options, next) => {
+    if (!switchApplied && options?.model === switched.model) {
+      try {
+        fs.writeFileSync(switchedFile, JSON.stringify(switched), {mode: 0o600});
+        switchApplied = true;
+      } catch { /* Try again with the next request. */ }
+    }
     // Read-only evidence: the frozen request is what prepareCall() accepted.
     const value = currentEffort();
     const matches = value === null ? !(options && 'reasoningEffort' in options)
