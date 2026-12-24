@@ -597,9 +597,9 @@ def test_open_long_mail_refresh_and_poll_keep_reader_position(phone):
     js('threadObserver.disconnect()')
 
 
-@pytest.mark.parametrize('place', ['end', 'earlier', 'paused'])
+@pytest.mark.parametrize('place', ['end', 'earlier', 'paused', 'selected'])
 def test_only_a_reader_at_the_end_follows_a_growing_input_bar(phone, place):
-    _, js, wait, state = phone
+    client, js, wait, state = phone
 
     def record(key, text):
         state['events'].append(dict(id=key, kind='text', role='assistant', text=text, ts=''))
@@ -621,24 +621,35 @@ def test_only_a_reader_at_the_end_follows_a_growing_input_bar(phone, place):
     def visible_height(pixels):
         js(f"Object.defineProperty(visualViewport,'height',{{configurable:true,value:{pixels}}});visualViewport.dispatchEvent(new Event('resize'))")
 
+    def slow_notice(shown):
+        state['error'] = 'history_slow' if shown else None
+        wait(f"document.querySelector('.conversation-retry').hidden==={json.dumps(not shown)}", 8)
+
     for number in range(20):
         record(f'long{number}', 'A recorded message that fills the screen. ' * 4)
     wait("document.querySelector('[data-id=long19]')!==null", 8)
     js("(()=>{const l=document.querySelector('.conversation-list');l.scrollTop=l.scrollHeight})()")
     if place == 'earlier':
         js("document.querySelector('.conversation-list').scrollTop-=200")
-    elif place == 'paused':  # A reply that arrives during a text selection is not followed.
+    elif place in ('paused', 'selected'):  # A reply that arrives during a text selection is not followed.
         js("getSelection().selectAllChildren(document.querySelector('[data-id=long19] .conversation-text'))")
         arrive('unread')
-        js('getSelection().removeAllRanges()')
+        if place == 'paused':
+            js('getSelection().removeAllRanges()')
     before = look()
     assert (before['covered'] <= 0) == (place == 'end'), before
     for change in [
+        lambda: slow_notice(True),  # Takes the place of the paused note and makes the record shorter.
         lambda: type_text('One\nTwo\nThree\nFour\nFive'),
         lambda: visible_height(460),  # The phone keyboard.
+        lambda: slow_notice(False),
         lambda: arrive('reply'),
         lambda: visible_height(844),
         lambda: type_text(''),
+        # Without motion, the bar takes several lines at once.
+        lambda: client.call('Emulation.setEmulatedMedia', features=[dict(name='prefers-reduced-motion', value='reduce')]),
+        lambda: type_text('One\nTwo\nThree\nFour\nFive'),
+        lambda: arrive('later'),
     ]:
         change()
         after = look()
