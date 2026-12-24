@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from orrery_chatgpt_mcp import autostart, dot_events, dot_server, server
+from orrery_chatgpt_mcp import autostart, dot_events, dot_server, readonly_server as server
 from test_readonly import AGENTS_INSTANCE, LEGACY_INSTANCE, fake_http_server
 
 ROOT = Path(__file__).resolve().parents[3]
