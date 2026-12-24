@@ -52,7 +52,7 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | GET / POST | `/api/computer-use` | Operator capability | [Launch permission](#computer-use-api) |
 | GET | `/api/unpushed-work` | `name` | One agent's unpushed work: folder names from its file reservations and commit counts, never paths. `known: false` when it has no reservation. Only a cockpit page on this computer may read it (standard Dashboard only) |
 | GET | `/api/agents/<name>/history-binding` | none | `{ok, agent}` (one agent's conversation-record binding, API 36) |
-| GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only`, `similarity`, `similar_to` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
+| GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |
 | GET | `/api/agent-history` | `name` or `names`, `hours`, `include_pane_states` | agent event timeline |
 | GET | `/api/edge-messages` | `a`, `b`, `limit` | messages between two agents |
@@ -589,12 +589,6 @@ Response:
 
 `topology_only=1` (or `true`) returns empty `nodes`, deduplicated directed `{source, target}` communication `edges`, the usual parent/child `spawn` relationships, and `topology_only: true` alongside `timestamp_diagnostics`, `degraded` and `ts`. The `all` / `days` selection matches the full graph. Communication never becomes evidence of parenthood. Per-node resume checks and runtime observations are omitted, so the cockpit can use it in its regular poll to keep showing who communicates with whom. When both flags are set, the `spawn_only=1` response takes precedence.
 
-`similarity=1` adds `similarity` to the response. `similarity=only` returns that field alone. Both leave out the test agent `agentstack-selftest`. `eligible` lists the running names that can be compared, `pairs` holds `[name, name, cosine similarity]` for each pair with a positive value, and `version` identifies a result so clients can reuse it. When two `eligible` names have no entry in `pairs`, their value is 0. A name that cannot be compared, such as one with an empty description, has no value. Ordinary requests and `spawn_only=1` skip the calculation.
-
-`GET /api/graph?similar_to=UnitA` returns up to five matches, highest value first, as `{"name":"UnitA","eligible":true,"matches":[["UnitB",0.23]]}`. If the name cannot be compared, `eligible` is false and `matches` is empty.
-
-Telemetry on each computer normalizes the first 512 characters of the role and of the task description (annotations take priority), then compares the log frequencies of consecutive two- and three-character sequences. The provider makes no difference. Agents on other computers are included only from a peer snapshot less than 30 seconds old, and only if they are running, shareable and current. They appear as `name@computer-slug`. A similarity request never contacts another computer. Older versions omit these fields.
-
 API generation 26 adds the unnormalized `model_raw` field to `/api/graph` nodes. The dashboard displays `provider=strata` / `locality=local` with the existing Local hexagon and prefers `model_raw` when selecting a maker such as Qwen. Unknown makers keep an empty hexagon. Provider and locality meanings are unchanged.
 
 Query:
@@ -605,8 +599,6 @@ Query:
 | `all` | `0` | Include every agent with `1` / `true` |
 | `spawn_only` | `0` | Return only parent/child relationships with `1` / `true` |
 | `topology_only` | `0` | Return parent/child relationships and communication endpoints with `1` / `true` |
-| `similarity` | none | `1` adds `similarity` to the response. `only` returns `similarity` alone |
-| `similar_to` | none | Agent name. Returns up to five agents doing similar work |
 
 ```bash
 curl -s 'http://127.0.0.1:8770/api/graph?days=4&all=0'

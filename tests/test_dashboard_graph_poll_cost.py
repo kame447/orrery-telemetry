@@ -666,31 +666,3 @@ def test_live_first_defers_historical_card_details_until_full_request(roster, ht
     assert full["ts"] == live["ts"]
     assert http("/api/agents?days=all&scope=live") == live
     assert len(calls) == ROWS
-
-
-def test_similarity_is_opt_in_and_shares_graph_cache(http, monkeypatch):
-    from dashboard.network_similarity import Similarity
-
-    calls = []
-    nodes = [dict(name=name, task="図の作成", running=True) for name in ("One", "Two")]
-    nodes.append(dict(name="Internal", task="図の作成", running=True, program="agentstack-selftest"))
-
-    def graph(days, show_all, spawn_only):
-        calls.append(spawn_only)
-        return {"nodes": [] if spawn_only else nodes, "edges": [], "spawn": []}
-
-    monkeypatch.setattr(server, "_INSTANCE_SCOPE", None)
-    monkeypatch.setattr(server, "_graph_response", graph)
-    monkeypatch.setattr(server, "similarity", Similarity())
-    monkeypatch.setattr(server, "_GRAPH_REUSE", server._DisplayReuse(30.))
-    assert "similarity" not in http("/api/graph")
-    assert not server.similarity.result
-    short = http("/api/graph?similarity=only")
-    full = http("/api/graph?similarity=1")
-    assert short == {"similarity": full["similarity"]}
-    assert short["similarity"]["eligible"] == ["One", "Two"]
-    assert short["similarity"]["pairs"] == [["One", "Two", 1.]]
-    assert "similarity" not in http("/api/graph?spawn_only=1&similarity=only")
-    assert http("/api/graph?similar_to=One")["matches"] == [["Two", 1.]]
-    assert "similarity" not in http("/api/graph?spawn_only=1&similarity=1")
-    assert calls == [False, True]

@@ -95,7 +95,6 @@ _read_instance_scope = _SCOPE_API["read_scope"]
 try:
     from dashboard import decode_rate
     from dashboard import idle_watch, idle_watch_ci
-    from dashboard.network_similarity import similarity
     from dashboard import chrome_readiness, codex_models, mail_signals, provider_stalls, human_wait, harness_runtime, harness_helpers, harness_context, harness_activity, dsh_history, hermes_history, spawn_failure, terminal_state, turn_outcome, turn_stalls
     from dashboard.display_cache import _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
@@ -131,7 +130,6 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
     import idle_watch
     import idle_watch_ci
-    from network_similarity import similarity
     import chrome_readiness
     import codex_models
     import mail_signals
@@ -19328,7 +19326,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, body, "application/json; charset=utf-8")
         elif path == "/api/peer-snapshot":
             payload = _peer_snapshot_payload()
-            similarity.observe(payload)
             self._send(
                 200,
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
@@ -19401,10 +19398,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(503, b'{"error":"mail_instance_scope_unavailable"}', "application/json; charset=utf-8")
                 return
             if body is not None:
-                name = (q.get("similar_to") or [""])[0]
-                mode = q.get("similarity")
-                if not spawn_only and (name or mode in (["1"], ["only"])):
-                    body = similarity.answer(body, name, only=mode == ["only"])
                 if full_graph and self.headers.get_all(_NETWORK_GRAPH_HEADER) == ["1"]:
                     self._send_network_graph(body, "all" if show_all else days, instance_id)
                 else:

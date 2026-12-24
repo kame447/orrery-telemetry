@@ -53,7 +53,7 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | GET / POST | `/api/computer-use` | operator capability | [起動世代の権限](#computer-use-api) |
 | GET | `/api/unpushed-work` | `name` | 1人分の、まだ push していない作業。ファイルの予約の記録にあるフォルダー名と commit の数だけを返し、パスは返さない。予約が無ければ `known: false`。この PC の Cockpit のページからだけ読める（標準の Dashboard のみ） |
 | GET | `/api/agents/<name>/history-binding` | なし | `{ok, agent}`（1人分の会話の記録の binding、API 36） |
-| GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only`, `similarity`, `similar_to` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
+| GET | `/api/graph` | `days`, `all`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |
 | GET | `/api/agent-history` | `name` または `names`, `hours`, `include_pane_states` | agent event timeline |
 | GET | `/api/edge-messages` | `a`, `b`, `limit` | 二者間 messages |
@@ -602,12 +602,6 @@ response:
 
 `topology_only=1`（または `true`）では、`nodes` は空配列、`edges` は重複を除いた方向付きの `{source, target}` だけ、`spawn` は通常と同じ親子関係を返します。`topology_only: true` と `timestamp_diagnostics` / `degraded` / `ts` も返します。`all` / `days` の対象範囲は通常の graph と同じです。通信の有無を親子関係へ変換しません。ノードごとの会話再開可否・状態観測を省くため、コックピットが通信関係を継続表示する定期取得に使えます。`spawn_only=1` を同時に指定した場合は `spawn_only` の応答を優先します。
 
-`similarity=1` は応答に `similarity` を追加します。`similarity=only` は同じ `similarity` 項目だけを返します。どちらも試験用の `agentstack-selftest` を比較対象から除きます。`eligible` は比較できる稼働中の名前、`pairs` は正の値がある組の `[名前, 名前, コサイン類似度]`、`version` は同じ結果を再利用するための文字列です。`eligible` にある 2 体の組が `pairs` に無ければ、値は 0 です。空の説明など比較できない相手には値がありません。通常の取得と `spawn_only=1` では計算しません。
-
-`GET /api/graph?similar_to=UnitA` は `{"name":"UnitA","eligible":true,"matches":[["UnitB",0.23]]}` の形で、正の値が高い順に最大 5 件を返します。指定名が比較対象外なら `eligible` は false で `matches` は空です。
-
-各端末の Telemetry 内で、役割と作業説明（注釈を優先）の各先頭 512 文字を正規化し、連続する 2・3 文字の対数頻度で比較します。provider による区別はありません。他の端末は直近 30 秒以内の peer snapshot に含まれる共有可能な稼働中の行だけを、古い情報を除いて `名前@端末slug` で区別します。類似度の取得から他の端末への問い合わせは発生しません。旧版では追加項目がありません。
-
 API 世代26では `/api/graph` の node に正規化前の `model_raw` を追加します。`provider=strata` / `locality=local` を既存の Local 六角形で表示し、`model_raw` を優先して Qwen などの maker を選びます。未知の maker は空の六角形です。provider / locality の意味は変わりません。
 
 query:
@@ -618,8 +612,6 @@ query:
 | `all` | `0` | `1` / `true` で全 agent を含める |
 | `spawn_only` | `0` | `1` / `true` で親子関係だけを返す |
 | `topology_only` | `0` | `1` / `true` で親子関係と通信の接続先だけを返す |
-| `similarity` | なし | `1` は応答に `similarity` を追加、`only` は `similarity` だけを返す |
-| `similar_to` | なし | agent 名。仕事が近い相手を最大 5 件返す |
 
 ```bash
 curl -s 'http://127.0.0.1:8770/api/graph?days=4&all=0'
