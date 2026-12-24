@@ -22,7 +22,6 @@
 | [Meta Muse 連携（Custom Connector）](muse-connector.md) | Meta Muse を Custom Connector（Bearer `/mcp` + 公開 HTTPS トンネル）で ORRERY Mail へ接続する opt-in 機能・導入手順・撤去 |
 | [ローカル HTTP の信頼境界](local-http-security.md) | loopback 待ち受け・認証・アクセス境界のセキュリティ契約 |
 | [Linux 無人運用向けのローカル推論ブローカー](linux-local-inference-broker.md) | 管理者レビュー用の認証境界・構成例・検証手順 |
-| [Orrery からローカルモデルと VRAM を管理する](local-inference-controls.md) | モデルの起動・切り替え・解放、待機時間、同一ユーザーの管理サービス設定 |
 | [tmux consumer の共有境界](runtime-tmux.md) | `tmux` セッションと観測コンシューマー間の共有仕様 |
 | [決定的 daemon の正規 binding と通知](daemon-agents.md) | 常駐デーモンの正規登録バインディングと通知契約 |
 | [project idle watch](idle-watch.md) | 全エージェント非稼働を検知して稼働中の親へ Mail で知らせる opt-in 機能の設計・設定・制限 |
@@ -78,7 +77,6 @@
 - [画面を見て操作する](computer-use.md)
 - [Telemetry の設定](configuration.md)
 - [Telemetry の画面で状態と履歴を調べる](dashboard.md)
-- [Travel Mode の閉蓋バッテリー運転を試作する](travel-mode-closed-preview.md)
 - [agent に仕事を分ける](delegation.md)
 - [Telemetry 単体で始める](getting-started.md)
 - [ORRERY の指示を移行する](instruction-migration.md)
