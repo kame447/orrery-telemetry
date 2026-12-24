@@ -385,6 +385,8 @@
     return replacement?.index ?? choices[0];
   }
 
+  // A Claude status line shows claude-opus-5-5 as "Opus 5.5".
+  const shortName = name => name.toLowerCase().replace(/^claude-|-\d{8}$|\[1m\]$/g, '').replace(/[ .]/g, '-');
   function matchCurrentModel(group) {
     const raw = typeof picking?.model === 'string' ? picking.model.trim() : '';
     const wanted = raw.toLowerCase();
@@ -402,7 +404,7 @@
       const prefix = base + '-';
       return base && wanted.startsWith(prefix)
         && item.harnesses.some(route => route.efforts?.some(level => level.toLowerCase() === wanted.slice(prefix.length)));
-    });
+    }) ?? indices.find(index => shortName(catalog.models[index].model) === shortName(raw));
   }
 
   const modelLoads = window.OrreryModelLoad?.list(modelList, () => request('/view/model-load'));
@@ -711,7 +713,7 @@
     fill(effort, [['', first], ...entries]);
     if (next.efforts.includes(previous)) effort.value = previous;
     else if (next.effort_required === true && next.efforts.includes(next.default_effort)) effort.value = next.default_effort;
-    $('spawn-effort-field').hidden = !entries.length;
+    $('spawn-effort-field').hidden = !entries.length || picking !== null && !switchesModel(next);
     syncEffort();
     canReview();
     if (settings.open) positionModelSheet();
@@ -732,6 +734,7 @@
     fill(harness, choices.map(item => [item.id, item.label]));
     const selected = choices.find(item => item.id === previous) || choices.find(item => item.default) || choices[0];
     harness.value = selected.id;
+    if (picking && modelIndex === picking.currentIndex) picking.currentRoute ??= selected.id;
     $('spawn-harness-field').hidden = choices.length < 2;
     selects.get(harness)?.refresh(false);
     updateRoute();
@@ -1305,11 +1308,15 @@
     const checked = modelList.querySelector('input[name="spawn-model-choice"]:checked');
     return Boolean(checked && checked.value === String(modelIndex) && !checked.closest('details:not([open])'));
   }
+  // The agent's own model has nothing to switch: an effort alone is not changed here.
+  function switchesModel(next) {
+    return modelIndex !== picking.currentIndex || next.id !== picking.currentRoute;
+  }
   function paintSwitchChoice(next, item) {
     const key = item && providerFor(item);
     const left = machineSlug ? null : window.OrreryMobileUsage?.remaining({gemini:'antigravity', deepseek:'dsh'}[key] || key);
     switchFoot.firstElementChild.textContent = Number.isFinite(left) ? Math.round(left) + '% left' : '';
-    switchUse.disabled = !next || !switchChoiceShown() || next.launch_blocked || next.effort_required && !effort.value;
+    switchUse.disabled = !next || !switchChoiceShown() || !switchesModel(next) || next.launch_blocked || next.effort_required && !effort.value;
   }
   function pickModel(options) {
     if (sheet.open || settings.open) return;
@@ -1329,7 +1336,7 @@
   }
   switchUse.onclick = () => {
     const item = selectedModel(), next = chosenRoute(), {choose} = picking;
-    if (!item || !next || !switchChoiceShown()) return;
+    if (!item || !next || !switchChoiceShown() || !switchesModel(next)) return;
     settings.close();
     choose({label:modelLabel(item), family:providerFor(item), value:{provider:item.provider, model:item.model, harness:next.id,
       ...(effort.value ? {effort:effort.value} : {}), ...(Number.isInteger(item.url_index) ? {url_index:item.url_index} : {})}});

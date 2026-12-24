@@ -420,7 +420,7 @@ def test_picker_opens_on_current_provider_and_model_across_providers(phone):  # 
         js(f"window.roster={{act_state:'wait',...{json.dumps(row)}}}")
         js("document.querySelector('.reader-summary').click()")
         js("document.querySelector('.reader-detail-row[aria-label=Model] button').click()")
-        wait("!document.querySelector('#spawn-switch-use').disabled")
+        wait("!!document.querySelector('.spawn-model-choice input:checked')")
         got = js("""({
           tab: document.querySelector('.spawn-provider-tab[aria-pressed="true"]')?.getAttribute('aria-label'),
           label: document.querySelector('.spawn-model-choice input:checked + .spawn-model-label')?.textContent,
@@ -434,12 +434,10 @@ def test_picker_opens_on_current_provider_and_model_across_providers(phone):  # 
             js("new Promise(done=>setTimeout(done,600))")
             shot = client.call('Page.captureScreenshot', format='png', captureBeyondViewport=False)
             Path(capture).write_bytes(base64.b64decode(shot['data']))
-        before = js("S.length")
-        js("document.querySelector('#spawn-switch-use').click()")
-        wait(f"S.length==={before + 1}")
-        sent = js(f"S[{before}]")
-        assert sent['provider'] == want_provider and sent['model'] == want_model, (idx, row, sent)
-        js("document.querySelector('.switch-action')?.click()")
+        chosen = state['spawn_catalog']['models'][int(js("document.querySelector('.spawn-model-choice input:checked').value"))]
+        assert chosen['provider'] == want_provider and chosen['model'] == want_model, (idx, row, chosen)
+        js("document.querySelector('#spawn-settings-close').click()")
+        wait("!document.querySelector('#spawn-settings.is-switching')")
 
 
 @session
@@ -455,16 +453,16 @@ def test_picker_starts_on_the_effort_the_agent_has_now(phone):  # noqa: F811
         js(f"window.roster={{act_state:'wait',provider:'anthropic',harness:'claude',model:'claude-sonnet-4-5',effort:{json.dumps(now)}}}")
         js("document.querySelector('.reader-summary').click()")
         js("document.querySelector('.reader-detail-row[aria-label=Model] button').click()")
-        wait("!document.querySelector('#spawn-switch-use').disabled")
+        wait("!!document.querySelector('.spawn-model-choice input:checked')")
         assert js(effort) == shown
         js(choose % 'claude-opus-5-5')
         assert js(effort) == ''
         js(choose % 'claude-sonnet-4-5')
         assert js(effort) == shown
-        js("document.querySelector('#spawn-effort').value='';document.querySelector('#spawn-effort').onchange()")
+        js(choose % 'claude-opus-5-5')
         js("document.querySelector('#spawn-switch-use').click()")
         wait("said().includes('messages')")
-        assert js("'effort' in S.at(-1)") is False  # The person can still go back to the default.
+        assert js("'effort' in S.at(-1)") is False  # Another model starts on its own default.
         js("document.querySelector('.switch-action').click()")
 
 
@@ -485,7 +483,7 @@ def test_picker_starts_on_the_harness_the_agent_runs_on(phone):  # noqa: F811
         js(f"window.roster={{act_state:'wait',provider:'deepseek',harness:'{name}',model:'deepseek-v4.1-flash'}}")
         js("document.querySelector('.reader-summary').click()")
         js("document.querySelector('.reader-detail-row[aria-label=Model] button').click()")
-        wait("!document.querySelector('#spawn-switch-use').disabled")
+        wait("!!document.querySelector('.spawn-model-choice input:checked')")
     before = js(harness)
     opened('hermes')
     assert js(harness) == 'hermes'
@@ -501,6 +499,7 @@ def test_picker_starts_on_the_harness_the_agent_runs_on(phone):  # noqa: F811
     assert js("S.at(-1).harness") == 'dsh'
     js("document.querySelector('.switch-action').click()")
     opened('hermes')
+    js(choose % 'deepseek-chat')
     js("document.querySelector('#spawn-switch-use').click()")
     wait("said().includes('messages')")
     assert js("S.at(-1).harness") == 'hermes'
@@ -543,7 +542,7 @@ def test_search_hiding_selected_model_disables_use_until_visible_choice(phone): 
     js("window.roster={act_state:'wait',provider:'anthropic',locality:null,harness:'claude',model:'claude-sonnet-4-5'}")
     js("document.querySelector('.reader-summary').click()")
     js("document.querySelector('.reader-detail-row[aria-label=Model] button').click()")
-    wait("!document.querySelector('#spawn-switch-use').disabled")
+    wait("!!document.querySelector('.spawn-model-choice input:checked')")
     set_search = "q=>{const el=document.querySelector('#spawn-model-search');el.value=q;el.dispatchEvent(new Event('input'))}"
     js(f"({set_search})('opus')")
     assert js("!document.querySelector('.spawn-model-choice input:checked')")
@@ -602,28 +601,30 @@ def test_per_effort_label_and_unmatched_model_leave_no_guess(phone):  # noqa: F8
     js("window.roster={act_state:'wait',provider:'google',locality:null,harness:'antigravity',model:'gemini-pro-high'}")
     js("document.querySelector('.reader-summary').click()")
     js("document.querySelector('.reader-detail-row[aria-label=Model] button').click()")
-    wait("!document.querySelector('#spawn-switch-use').disabled")
+    wait("!!document.querySelector('.spawn-model-choice input:checked')")
     assert js("document.querySelector('.spawn-model-choice input:checked + .spawn-model-label')?.textContent") == 'gemini-pro (per-effort)'
-    js("document.querySelector('#spawn-switch-use').click()")
-    wait("S.length===1")
-    assert js("S[0].provider==='gemini'&&S[0].model==='gemini-pro-low'")
-    js("document.querySelector('.switch-action')?.click()")
+    chosen = state['spawn_catalog']['models'][int(js("document.querySelector('.spawn-model-choice input:checked').value"))]
+    assert chosen['provider'] == 'gemini' and chosen['model'] == 'gemini-pro-low'
+    js("document.querySelector('#spawn-settings-close').click()")
+    wait("!document.querySelector('#spawn-settings.is-switching')")
 
     # 2. Exact plain model "gemini-pro" matches the ungrouped row, not "(per-effort)".
     js("window.roster={act_state:'wait',provider:'google',locality:null,harness:'antigravity',model:'gemini-pro'}")
     js("document.querySelector('.reader-summary').click()")
     js("document.querySelector('.reader-detail-row[aria-label=Model] button').click()")
-    wait("!document.querySelector('#spawn-switch-use').disabled")
+    wait("!!document.querySelector('.spawn-model-choice input:checked')")
     assert js("document.querySelector('.spawn-model-choice input:checked + .spawn-model-label')?.textContent") == 'gemini-pro'
     js("document.querySelector('#spawn-settings-close').click()")
+    wait("!document.querySelector('#spawn-settings.is-switching')")
 
     # 3. Case-sensitive exact ID wins when two local models differ only by case.
     js("window.roster={act_state:'wait',provider:'local',locality:'local',harness:'dsh',model:'samplemodel'}")
     js("document.querySelector('.reader-summary').click()")
     js("document.querySelector('.reader-detail-row[aria-label=Model] button').click()")
-    wait("!document.querySelector('#spawn-switch-use').disabled")
+    wait("!!document.querySelector('.spawn-model-choice input:checked')")
     assert js("document.querySelector('.spawn-model-choice input:checked + .spawn-model-label')?.textContent") == 'samplemodel (URL 1)'
     js("document.querySelector('#spawn-settings-close').click()")
+    wait("!document.querySelector('#spawn-settings.is-switching')")
 
     # 4. Unknown model in a known provider keeps the tab visible but leaves Use disabled.
     js("window.roster={act_state:'wait',provider:'google',locality:null,harness:'antigravity',model:'gemini-unknown-9'}")
@@ -638,7 +639,7 @@ def test_per_effort_label_and_unmatched_model_leave_no_guess(phone):  # noqa: F8
     })""")
     assert got == {'tab': 'Gemini', 'choices': 3, 'checked': False, 'disabled': True}
     js("document.querySelector('#spawn-switch-use').click()")
-    assert js("S.length") == 1
+    assert js("S.length") == 0
 
 
 @session
