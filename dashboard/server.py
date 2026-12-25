@@ -7356,7 +7356,7 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     if permission_husk is not None:
         replace_husk = True
     if (expected_history_session_id is not None
-            and program not in _CODEX_PROGRAMS | {"claude", "claude-code", "antigravity", *harness_runtime.HARNESSES}):
+            and program not in _TERMINAL_PROGRAMS):
         return {"ok": False, "error": "The child's provider changed before resume"}
     if conversation_tools is not None and program not in {"claude", "claude-code"}:
         return {"ok": False, "error": "Claude resume prerequisites changed"}
@@ -7856,6 +7856,9 @@ def _codex_child_launch_flags(extra_dirs: list[str] | None = None, *,
 
 
 _CODEX_PROGRAMS = {"codex", "codex-cli"}
+# Agents that run in a tmux session. A daemon, an app or an event sink (orrery-daemon,
+# codex-app, orrery-dot, orrery-muse) reads its Mail without one.
+_TERMINAL_PROGRAMS = _CODEX_PROGRAMS | {"claude", "claude-code", "antigravity", *harness_runtime.HARNESSES}
 _CODEX_CHILD_STATE_MAX_BYTES = 65536
 
 
@@ -10510,14 +10513,18 @@ def history_payload(session: str, limit: int) -> dict:
 _TOPIC_QUERY_KEYS = frozenset({"topic", "limit", "before_id", "after_id"})
 
 
+def _uses_terminal(name: str) -> bool:
+    return _agent_program(name) in _TERMINAL_PROGRAMS
+
+
 def edge_messages_payload(a: str, b: str, limit: int = 60, *, oldest: bool = False) -> dict:
     payload = mail_history.edge_messages_payload(
         a, b, limit, oldest=oldest, read_db=_db, get_project_key=_project_key, valid=_valid)
     if payload.get("messages"):
-        state = mail_signals.read_notification_state(NOTIFY_STATE_FILE)
+        state, uses_terminal = mail_signals.read_notification_state(NOTIFY_STATE_FILE), functools.cache(_uses_terminal)
         for message in payload["messages"]:
             message["terminal_delivery"] = mail_signals.terminal_delivery(
-                state, message["recipient"], message["id"])
+                state, message["recipient"], message["id"], uses_terminal)
     return payload
 
 
@@ -10531,9 +10538,9 @@ def terminal_deliveries_payload(pairs: list[str]) -> dict:
         asked.append((name, int(number)))
     if not asked:
         return {"ok": False, "error": "of required"}
-    state = mail_signals.read_notification_state(NOTIFY_STATE_FILE)
+    state, uses_terminal = mail_signals.read_notification_state(NOTIFY_STATE_FILE), functools.cache(_uses_terminal)
     return {"ok": True, "deliveries": [
-        {"recipient": name, "id": number, **mail_signals.terminal_delivery(state, name, number)}
+        {"recipient": name, "id": number, **mail_signals.terminal_delivery(state, name, number, uses_terminal)}
         for name, number in asked]}
 
 
