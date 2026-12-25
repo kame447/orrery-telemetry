@@ -285,7 +285,7 @@ def project_notes(text, limit):
     shown = [{'quote': _label(quote.strip().split('\n', 1)[0], 512), 'note': _text(note, limit)[0]}
              for quote, note in notes[:NOTES_SHOWN]]
     return {'input_display_text': _text(reply, limit)[0],
-            'notes': {'file': _label(path.split('/')[-1]), 'count': len(notes), 'shown': shown}}
+            'notes': {'file': _label(re.split(r'[\\/]', path)[-1]), 'count': len(notes), 'shown': shown}}
 
 
 def project_event(raw, text_limit=MAX_TEXT, mail_limit=MAX_MAIL_BODY, issue=None, issue_diff=None,

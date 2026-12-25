@@ -1358,6 +1358,7 @@ def test_document_notes_reach_the_phone_as_the_person_wrote_them():
         (user(NOTES_FILE, input_display_text=file), shown, ''),
         (user(NOTES_FILE, input_display_text=file + '\nReply: "Go \\u007c ahead.\\nNow."\n'), shown, 'Go | ahead.\nNow.'),
         (user(line), {**shown, 'count': 3}, ''),
+        (user(line.replace('/work/docs/', 'C:\\\\work\\\\')), {**shown, 'count': 3}, ''),
         (user(line + ' | Reply: Go | Reply: ahead.\nNow.'), {**shown, 'count': 3}, 'Go | Reply: ahead.\nNow.'),
     ]:
         event = history.project_event(raw)
