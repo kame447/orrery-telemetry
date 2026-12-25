@@ -1,4 +1,4 @@
-"""Check registered launches against a private Dashboard. Every POST must be a dry run; no reply may name the folder."""
+"""Check registered launches against a private Dashboard. Only an approved launch may start; no reply may name the folder."""
 from contextlib import closing
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,7 +29,8 @@ SHOWN = [{'launch': 'docs', 'provider': 'codex', 'model': 'gpt-5.6-sol'},
 def dashboard(tmp_path):
     """Answer like the real routes, including the folder in every spawn answer, and keep what was posted."""
     folder = f'{tmp_path.resolve()}/{FOLDER}'
-    state = SimpleNamespace(posts=[], version=dict(LEGACY_INSTANCE), folder=folder, status=200, answer={
+    state = SimpleNamespace(posts=[], launched=[], approved=[], launch=(200, {'ok': True, 'pending': True, 'child_name': 'SunnyCurie', 'dir': folder}),
+                            before_answer=lambda: None, version=dict(LEGACY_INSTANCE), folder=folder, status=200, answer={
         'ok': True, 'dry_run': True, 'dir': folder, 'argv': ['/spawn_child.sh', folder], 'launcher_env': {'HOME': folder}})
 
     class Api(BaseHTTPRequestHandler):
@@ -45,9 +46,13 @@ def dashboard(tmp_path):
 
         def do_POST(self):
             assert (self.path, self.headers['Content-Type']) == ('/api/spawn', 'application/json')
-            state.posts.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
-            if state.status:
-                self.reply(state.status, state.answer)
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            checked = body['dry_run'] is True
+            (state.posts if checked else state.launched).append(body)
+            status, answer = (state.status, state.answer) if checked else state.launch
+            state.before_answer()
+            if status:
+                self.reply(status, answer)
 
         def log_message(self, *args):
             pass
@@ -57,7 +62,7 @@ def dashboard(tmp_path):
         state.url = f'http://127.0.0.1:{service.server_address[1]}'
         yield state
         service.shutdown()
-    assert all(body['dry_run'] is True for body in state.posts)
+    assert state.launched == state.approved
 
 
 def register(path, folder, **review):
@@ -88,7 +93,7 @@ def adapter(tmp_path, dashboard):
 
 
 def test_preview_checks_the_registered_launch_and_records_it(adapter, dashboard):
-    assert adapter.call('orrery_status', {})['spawn_authority'] == {'launches': SHOWN, 'approval_mode': 'check_only'}
+    assert adapter.call('orrery_status', {})['spawn_authority'] == {'launches': SHOWN, 'approval_mode': 'terminal_on_this_computer'}
     preview = adapter.call('orrery_spawn_preview', PREVIEW)
     assert preview == {'status': 'previewed', **SHOWN[1], 'expires_at': preview['expires_at'], 'task': TASK, 'note': NOTE}
     assert dashboard.posts == [{'dir': dashboard.folder, 'provider': 'claude', 'model': 'claude-sonnet-5-5',
@@ -122,7 +127,7 @@ def test_no_tool_name_starts_a_recorded_request(adapter, dashboard):
             adapter.gateway.spawn.invoke(name, args)
         assert refused.value.code == 'unknown_tool'
     assert [tool['name'] for tool in adapter.rpc('tools/list')['tools']][3:] == ['orrery_spawn_preview', 'orrery_spawn_status']
-    assert adapter.gateway.spawn._record(digest('one')) == record and len(dashboard.posts) == 1
+    assert adapter.gateway.spawn._record(digest('one')) == record and not hasattr(adapter.gateway.spawn, 'send')
 
 
 @pytest.mark.parametrize('change,code', [
@@ -257,7 +262,7 @@ def test_launch_checks_leave_the_send_tools_as_they_were(mail, dashboard, tmp_pa
     with closing(BundledGateway(config, sender, reads, launches)) as gateway:
         tools = ask(gateway, 'tools/list')['tools']
         assert tools[:-2] == [*reading, *sending] and [tool['name'] for tool in tools[-2:]] == ['orrery_spawn_preview', 'orrery_spawn_status']
-        assert ask(gateway, 'initialize')['instructions'] == f'{announced} Bundled launch checks are explicitly enabled. {NOTE}'
+        assert ask(gateway, 'initialize')['instructions'] == f'{announced} Bundled launch requests are explicitly enabled. {NOTE}'
         both = ask(gateway, 'tools/call', name='orrery_status', arguments={})['structuredContent']
         assert both.pop('spawn_authority')['launches'] == SHOWN and both == alone
         assert ask(gateway, 'tools/call', name='orrery_spawn_preview', arguments=PREVIEW)['structuredContent']['status'] == 'previewed'
