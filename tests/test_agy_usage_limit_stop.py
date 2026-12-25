@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 from dashboard import server
+from dashboard.mobile_projection import project_agent
 from test_agent_lookup import PROJECT, _db, _session
 from test_agy_choice_on_card import SCREENS
 
@@ -55,8 +56,9 @@ DONE = {"type": "PLANNER_RESPONSE", "status": "DONE"}
 @pytest.mark.parametrize("activity", ["work", "wait"])
 def test_a_turn_the_limit_ended_is_a_stop_at_the_menu(roster, activity):
     row, mails = roster("quota", activity, LIMIT)
-    assert (row["act_state"], row["stall_reason_code"]) == ("stalled", "usage_limit")
-    assert [mail["reason_code"] for mail in mails] == ["usage_limit"]
+    assert (row["act_state"], row["stall_reason_code"]) == ("ask", "usage_limit")
+    assert mails == []  # The notice about the open menu already tells the parent.
+    assert project_agent(row)["usage_limit"] is True
 
 
 @pytest.mark.parametrize("shown, last, state", [

@@ -25,7 +25,7 @@
       const state = switches.get(key);
       return state?.stage === 'next' && !state.checking && !state.queued ? state : null;
     };
-    const doing = (key, ...states) => agentOf(key)?.running === true && states.includes(agentOf(key).act_state);
+    const doing = (key, ...states) => agentOf(key)?.running === true && !agentOf(key).usage_limit && states.includes(agentOf(key).act_state);
     // The open conversation knows of a question before the roster does.
     const asking = key => doing(key, 'ask', 'question') || current()?.key === key && current().asking;
     const working = key => doing(key, 'work') || asking(key);

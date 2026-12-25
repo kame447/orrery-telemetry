@@ -77,6 +77,14 @@ def test_message_during_a_reply_waits_and_can_be_taken_back(page):
 
 
 @session
+def test_a_child_at_its_usage_limit_menu_switches_with_the_next_message(page):
+    js, wait = page
+    js("Object.assign(roster,{act_state:'ask',usage_limit:true});type('Go on');press()")
+    wait("S.length===2")
+    assert js("S[1].message==='Go on'&&said().startsWith('Switching to')")
+
+
+@session
 def test_lost_answer_is_settled_by_the_roster(page):
     js, wait = page
     assert js("field().placeholder==='Continue'&&!document.querySelector('#terminal-review').disabled")
@@ -305,6 +313,7 @@ def test_demo_covers_the_line_between_two_models(phone):  # noqa: F811
 def test_only_a_usage_limit_is_marked_for_the_phone():
     row = dict(name='SampleAgent', running=True, category='agent', act_state='stalled', stall_reason_code='usage_limit')
     assert project_agent(row)['usage_limit'] is True
+    assert project_agent({**row, 'act_state': 'ask'})['usage_limit'] is True  # Its menu is still open.
     assert 'usage_limit' not in project_agent({**row, 'stall_reason_code': 'unknown'})
     assert 'usage_limit' not in project_agent({**row, 'act_state': 'wait'})
 

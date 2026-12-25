@@ -4888,9 +4888,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             row.update(_FINISHED_CARDS.get(stopped.key, stopped.version_reader(stopped.card_version), read_card))
         else:
             row.update(read_card())
-        # A usage-limit menu waits for a choice, but a turn that the limit ended is still a stop.
+        # A child at its usage-limit menu stays listed as waiting for a choice, with why its turn stopped.
         at_limit = runtime_by_name.get(name, {}).get("at_usage_limit")
-        row.update(_stalled_turn_fields({**row, "act_state": "wait"} if at_limit else row, observed_now))
+        stop = _stalled_turn_fields({**row, "act_state": "wait"} if at_limit else row, observed_now)
+        row.update({**stop, "act_state": row["act_state"]} if at_limit else stop)
         if not deferred:
             record_card_timing("fields")
         row.setdefault("permission_resume_supported", False)
