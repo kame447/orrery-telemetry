@@ -4,8 +4,8 @@ from pathlib import Path
 import runpy
 
 CORE = Path(__file__).resolve().parents[1] / "bin/lib/pane_submission_core.py"
-# Upstream 66809da0 plus the fork's one line: Codex's "persistent" effort.
-SHA256 = "568b5739165ac82663f0523e3e9e2afdc066adab5db041f1d1157c58456e718d"
+# Upstream ffc32fbd3 plus the fork's one line: Codex's "persistent" effort.
+SHA256 = "c081197d2cc3db07f9381ec06311e79f1e3e048690d52d3f3c89f3b2b66ff7b0"
 
 
 def test_core_is_the_vendored_version_and_loads_on_its_own():
