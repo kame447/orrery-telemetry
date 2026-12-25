@@ -1557,7 +1557,7 @@ function pickModel(){
      google:'gemini',gemini:'gemini',antigravity:'gemini',
      dsh:'deepseek','dsh-tui':'deepseek'})[provider]||provider;
  window.OrreryMobileModelPicker.open({machine:remoteMachine?.slug||'',anchor:q('.reader-summary')||sheet,
-  family,model:agent.model_raw||agent.model||agent.model_display||'',effort:agent.effort,harness:agent.harness,choose:value=>modelSwitch.choose(value)});
+  family,model:agent.model_raw||agent.model||agent.model_display||'',effort:agent.effort,harness:agent.harness||agent.harness_kind,choose:value=>modelSwitch.choose(value)});
 }
 const identityVerified=()=>!pendingSavedIdentity;
 // A resident agent outside tmux has a conversation at most, never a pane.
@@ -3158,7 +3158,7 @@ function wireRuntime(runtime,detail,toast){
   busy(),phase
  ]);
  let detailIdentity=null,detailSignature=null;
- const build=agentRow=>{
+ const build=(agentRow=agent()||{})=>{
   detailSignature=fingerprint(agentRow);
   const display=value(agentRow.model_display)||value(agentRow.model);
   const raw=value(agentRow.model);
