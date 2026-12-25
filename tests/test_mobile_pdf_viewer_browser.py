@@ -314,7 +314,7 @@ def pdf_browser():
     if exe:
         kwargs['executable_path'] = exe
     with pw.sync_playwright() as p:
-        browser = p.chromium.launch(**kwargs)
+        browser = p.chromium.launch(args=['--use-mock-keychain', '--password-store=basic'], **kwargs)
         try:
             yield browser
         finally:
