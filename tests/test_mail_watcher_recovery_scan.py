@@ -28,6 +28,8 @@ import time
 
 import pytest
 
+from dashboard import mail_signals
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WATCHER = ROOT / "hooks" / "watch_agent_mail_signals.sh"
 # A 2-second scan delivers in 2-3 seconds; the old 30-second scan took ~30.
@@ -697,12 +699,16 @@ def test_real_inotifywait_a_new_recipient_folder_is_delivered_within_seconds():
         assert latency < FAST_ENOUGH, delivered
 
 
-@pytest.mark.parametrize(("inventory", "expected"), [
-    ("missing", "session_not_found"),
-    ("present", "inject_failed"),
-    ("failed", "session_lookup_failed"),
+@pytest.mark.parametrize(("inventory", "expected", "earlier", "told"), [
+    # Typed by an earlier attempt, but never sent.
+    ("missing", "session_not_found", {"editor_handoff_epoch": 1}, "no_session"),
+    # That attempt pressed Enter, so its notice may have appeared before the session ended.
+    ("missing", "session_not_found", {"editor_handoff_epoch": 1, "editor_submit_attempted": True}, "unknown"),
+    ("present", "inject_failed", {}, "unconfirmed"),
+    ("failed", "session_lookup_failed", {}, "unconfirmed"),
 ])
-def test_wrong_pane_requires_inventory_to_discard_signal(tmp_path, inventory, expected):
+def test_wrong_pane_requires_inventory_to_discard_signal(tmp_path, inventory, expected, earlier, told):
+    (tmp_path / "state.json").write_text(json.dumps({"ProbeAgent:777": earlier}))
     pending = tmp_path / "777.signal"
     pending.write_text("{}")
     info = pending.stat()
@@ -740,6 +746,7 @@ deliver_worker "$1/777.signal" ProbeAgent 777 Sender fixture normal 1 "" 0 lease
     state = json.loads((tmp_path / "state.json").read_text())
     assert state["ProbeAgent:777"]["last_result"] == expected
     assert pending.exists() == (inventory != "missing")
+    assert mail_signals.terminal_delivery(state, "ProbeAgent", 777, lambda name: True)["state"] == told
 
 
 def test_global_tmux_flags_do_not_suppress_delivery(tmp_path):

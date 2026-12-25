@@ -675,7 +675,7 @@ response は `{ok, messages}` です。message item は direction、subject、bo
 | `delivered` | 通知を端末に入力し、送信を確認した。読んだことや作業したことは表さない |
 | `no_session` | 通知した時、宛先の名前の tmux session が無かった |
 | `unconfirmed` | 入力を試したが、最後の試行では届いたと確認できていない |
-| `unknown` | 記録が無い、読めない、別の機械の宛先、端末で動かない宛先（`orrery-daemon`、`codex-app`、`orrery-dot`、`orrery-muse`）、種類が分からない宛先、端末以外の経路、入力を省いた（既読など）。**未配送という意味ではない** |
+| `unknown` | 記録が無い、読めない、別の機械の宛先、端末で動かない宛先（`orrery-daemon`、`codex-app`、`orrery-dot`、`orrery-muse`）、種類が分からない宛先、端末以外の経路、入力を省いた（既読など）、Enter を押してから送信を確認するまでに端末が終わった。**未配送という意味ではない** |
 
 `ts_unix` は入力を確認した時刻か最後の試行の時刻で、`unknown` では `null` です。記録は最後の試行から約7日で消えます。この欄が無い古い Dashboard は `unknown` として扱ってください。
 
