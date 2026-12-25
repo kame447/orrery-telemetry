@@ -1,22 +1,16 @@
-"""The installed commit is recorded only when known, and reported as read at startup."""
+"""The commit an install records is the one that the dashboard it starts reports."""
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-import pytest
+import _installed_client_payload as payload
+from service_teardown import TEST_LABEL_PREFIX
 
 ROOT = Path(__file__).resolve().parents[1]
-INSTALL = (ROOT / "scripts/install.sh").read_text()
-sys.path.insert(0, str(ROOT / "dashboard"))
-import server  # noqa: E402
-sys.path.insert(0, str(ROOT / "tests"))
-import _installed_client_payload as payload  # noqa: E402
-from service_teardown import TEST_LABEL_PREFIX  # noqa: E402
-
-FUNCTIONS = INSTALL[INSTALL.index("# HEAD of this checkout, or nothing"):INSTALL.index("install_payload() {")]
-MAIN = INSTALL[INSTALL.index("\nmain() {"):INSTALL.index('\nmain "$@"')]
+FUNCTIONS = "\n".join(payload._function(payload._installer_text(), name)
+                      for name in ("checkout_commit", "record_installed_commit"))
 
 
 def git(path, *args):
@@ -24,54 +18,10 @@ def git(path, *args):
                                     "-c", "user.email=t@example.invalid", *args], text=True).strip()
 
 
-@pytest.mark.parametrize("state", ["clean", "modified", "untracked", "hidden-untracked",
-                                   "moved-during-copy", "edited-during-copy", "not-git"])
-def test_only_a_clean_checkout_names_its_commit(tmp_path, state):
-    repo, install = tmp_path / "repo", tmp_path / "install"
-    repo.mkdir()
-    install.mkdir()
-    if state != "not-git":
-        git(repo, "init", "-q")
-        (repo / "file").write_text("one")
-        git(repo, "add", "file")
-        git(repo, "commit", "-q", "-m", "one")
-    if state == "modified":
-        (repo / "file").write_text("two")
-    if state in ("untracked", "hidden-untracked"):
-        (repo / "extra").write_text("two")
-    if state == "hidden-untracked":
-        git(repo, "config", "status.showUntrackedFiles", "no")
-    during = {"moved-during-copy": "echo two > \"$REPO_ROOT/file\"; git -C \"$REPO_ROOT\" "
-                                   "-c user.name=t -c user.email=t@example.invalid commit -qam two",
-              "edited-during-copy": "echo two > \"$REPO_ROOT/file\""}.get(state, ":")
-    # The order main() uses: note the commit, copy (here: `during`), record.
-    script = (f'set -euo pipefail\nplan() {{ :; }}\n{FUNCTIONS}\n'
-              'DRY_RUN=false REPO_ROOT="$1" INSTALL_DIR="$2"\n'
-              'rm -f "$INSTALL_DIR/REVISION"\nbefore="$(clean_checkout_revision)"\n'
-              f'{during}\nrecord_installed_revision "$before"')
-    (install / "REVISION").write_text("d" * 40 + "\n")
-    subprocess.run(["bash", "-c", script, "_", str(repo), str(install)], check=True,
-                   env={"PATH": "/usr/bin:/bin", "GIT_CEILING_DIRECTORIES": str(tmp_path)})
-    record = install / "REVISION"
-    if state == "clean":
-        assert record.read_text().strip() == git(repo, "rev-parse", "HEAD")
-    else:
-        assert not record.exists()
-
-
-@pytest.mark.parametrize("content, expected", [("a" * 40 + "\n", "a" * 40), ("master", None), (None, None)])
-def test_dashboard_reads_only_a_full_commit(tmp_path, monkeypatch, content, expected):
-    monkeypatch.setattr(server, "HERE", str(tmp_path / "dashboard"))
-    if content is not None:
-        (tmp_path / "REVISION").write_text(content)
-    assert server._installed_revision() == expected
-
-
-def test_the_commit_is_noted_before_copying_and_recorded_before_the_dashboard_starts():
-    order = ['source_revision="$(clean_checkout_revision)"', "\n  install_payload\n",
-             "\n  install_gemini_provider\n", 'record_installed_revision "$source_revision"',
-             'start_service "$service_kind"']
-    assert sorted(order, key=MAIN.index) == order
+def record(source, install, commit):
+    subprocess.run(["bash", "-c", f'set -euo pipefail\nplan() {{ :; }}\n{FUNCTIONS}\n'
+                    'DRY_RUN=false REPO_ROOT="$1" INSTALL_DIR="$2"\n'
+                    'record_installed_commit "$3"', "_", str(source), str(install), commit], check=True)
 
 
 SERVE = """
@@ -95,9 +45,14 @@ def test_a_normal_install_is_reported_by_the_dashboard_it_starts(tmp_path, monke
     monkeypatch.setattr(payload, "ROOT", source)
     result = payload.run_install_payload(install, tier="tier0")
     assert result.returncode == 0, result.stderr
-    subprocess.run(["bash", "-c", f'set -euo pipefail\nplan() {{ :; }}\n{FUNCTIONS}\n'
-                    'DRY_RUN=false REPO_ROOT="$1" INSTALL_DIR="$2"\n'
-                    'record_installed_revision "$3"', "_", str(source), str(install), head], check=True)
+    # A file edited while the files were copied names no commit.
+    version = source / "VERSION"
+    before = version.read_text()
+    version.write_text("edited")
+    record(source, install, head)
+    assert not (install / "REVISION").exists()
+    version.write_text(before)
+    record(source, install, head)
     served = subprocess.run([sys.executable, "-B", "-c", SERVE], cwd=install, capture_output=True,
                             text=True, timeout=60, env={**os.environ, "AGENTSTACK_HOME": str(install),
                                                         "AGENTSTACK_HOOKS_DIR": str(install / "hooks"),

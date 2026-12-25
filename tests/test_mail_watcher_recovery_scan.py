@@ -548,10 +548,12 @@ deliver_worker "$1/777.signal" ProbeAgent 777 Sender "fixture" normal 0 "$2" "$3
     assert (tmp_path / "pasted").read_text(encoding="utf-8").endswith(end)
 
 
-def test_watcher_retries_late_echo_in_one_worker_under_the_same_lease(tmp_path):
+@pytest.mark.parametrize("confirmed", ["empty_stable", "accepted"])
+def test_watcher_retries_late_echo_in_one_worker_under_the_same_lease(tmp_path, confirmed):
     source = WATCHER.read_text(encoding="utf-8")
     script = _function(source, "state_mark_result") + _function(source, "deliver_worker") + r'''
 set -euo pipefail
+CONFIRMED="$2"
 STATE_DIR="$1"
 STATE_FILE="$1/state.json"
 TMPDIR="$1"
@@ -581,17 +583,17 @@ tmux() {
                 printf '%s\n' prior_delivery_unconfirmed >&2
                 return 4
             fi
-            printf '%s\n' submission:paste:already_present submission:submit:C-m:sent submission:confirm:empty_stable >&2
+            printf '%s\n' submission:paste:already_present submission:submit:C-m:sent "submission:confirm:$CONFIRMED" >&2
             ;;
     esac
 }
 deliver_worker "$1/777.signal" ProbeAgent 777 Sender "fixture" normal 0 "" 0 lease "12:34:56:78"
 '''
-    result = subprocess.run(["/bin/bash", "-c", script, "fixture", str(tmp_path)],
+    result = subprocess.run(["/bin/bash", "-c", script, "fixture", str(tmp_path), confirmed],
                             capture_output=True, text=True, check=True, timeout=12)
     assert result.stdout.count("stage=paste result=written") == 1
     assert result.stdout.count("stage=submit result=C-m:sent") == 1
-    assert result.stdout.count("stage=confirm result=empty_stable reason=success") == 1
+    assert result.stdout.count(f"stage=confirm result={confirmed} reason=success") == 1
     assert result.stdout.count("release:ProbeAgent 777 lease") == 1
     row = json.loads((tmp_path / "state.json").read_text())["ProbeAgent:777"]
     assert row["last_result"] == "success" and row["source"] == "watcher-terminal"
@@ -703,7 +705,7 @@ def test_real_inotifywait_a_new_recipient_folder_is_delivered_within_seconds():
     # Typed by an earlier attempt, but never sent.
     ("missing", "session_not_found", {"editor_handoff_epoch": 1}, "no_session"),
     # That attempt pressed Enter, so its notice may have appeared before the session ended.
-    ("missing", "session_not_found", {"editor_handoff_epoch": 1, "editor_submit_attempted": True}, "unknown"),
+    ("missing", "session_not_found", {"editor_handoff_epoch": 1, "editor_submit_attempted": True}, None),
     ("present", "inject_failed", {}, "unconfirmed"),
     ("failed", "session_lookup_failed", {}, "unconfirmed"),
 ])
@@ -746,7 +748,8 @@ deliver_worker "$1/777.signal" ProbeAgent 777 Sender fixture normal 1 "" 0 lease
     state = json.loads((tmp_path / "state.json").read_text())
     assert state["ProbeAgent:777"]["last_result"] == expected
     assert pending.exists() == (inventory != "missing")
-    assert mail_signals.terminal_delivery(state, "ProbeAgent", 777, lambda name: True)["state"] == told
+    found = mail_signals.terminal_delivery(state, ["777"], {"777": ["ProbeAgent"]})["777"]
+    assert [answer["state"] for answer in found.values()] == ([told] if told else [])
 
 
 def test_global_tmux_flags_do_not_suppress_delivery(tmp_path):
@@ -828,8 +831,7 @@ deliver_worker "$1/777.signal" ProbeAgent 777 Sender "fixture" normal 1 "" 0 lea
     assert "stage=confirm result=read reason=success" in result.stdout
     assert not (tmp_path / '777.signal').exists()
     row = json.loads((tmp_path / "state.json").read_text())["ProbeAgent:777"]
-    # Nothing was typed, so this success is not a terminal delivery.
-    assert row["last_result"] == "success" and row["source"] == "watcher"
+    assert row["last_result"] == "success" and row["source"] == "watcher"  # nothing was typed
 
 
 def test_a_notice_that_does_not_fit_opens_a_blocked_episode(tmp_path):

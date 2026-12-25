@@ -101,21 +101,7 @@ try:
         _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version,
     )
     from dashboard.local_model_makers import LOCAL_MAKER_ASSETS
-    from dashboard.screen_activity import (
-        _is_activity_glyph,
-        _NUMBERED_OPTION_RE,
-        _AGY_MODEL_EFFORT,
-        _AGY_MODEL_ID,
-        _AGY_MODEL_FOOTER,
-        _CODEX_BARE_BACKGROUND_WAIT_RE,
-        _LAST_T_RE,
-        _dur,
-        _codex_truncated_work,
-        _claude_wrapped_progress,
-        _claude_task_picker,
-        _runtime_activity,
-    )
-    from dashboard import context_observation, context_rotation_evidence, unpushed_work
+    from dashboard import context_observation, context_rotation_evidence, declared_waits, unpushed_work
 except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import decode_rate
     import idle_watch
@@ -132,6 +118,7 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
     import context_observation
     import unpushed_work
     import context_rotation_evidence
+    import declared_waits
     import harness_activity
     import exit_after_turn
     import dsh_history
@@ -147,19 +134,18 @@ except ModuleNotFoundError:  # direct `python dashboard/server.py`
         _DisplayBusy, _DisplayReuse, _TimedReuse, _VersionedDisplayCache, directory_identity, file_version,
     )
     from local_model_makers import LOCAL_MAKER_ASSETS
+
+try:
+    from dashboard.screen_activity import (
+        _is_activity_glyph, _NUMBERED_OPTION_RE, _AGY_MODEL_EFFORT, _AGY_MODEL_ID, _AGY_MODEL_FOOTER,
+        _CODEX_BARE_BACKGROUND_WAIT_RE, _LAST_T_RE, _dur, _codex_truncated_work, _claude_wrapped_progress,
+        _claude_task_picker, _runtime_activity,
+    )
+except ModuleNotFoundError:  # direct `python dashboard/server.py`
     from screen_activity import (
-        _is_activity_glyph,
-        _NUMBERED_OPTION_RE,
-        _AGY_MODEL_EFFORT,
-        _AGY_MODEL_ID,
-        _AGY_MODEL_FOOTER,
-        _CODEX_BARE_BACKGROUND_WAIT_RE,
-        _LAST_T_RE,
-        _dur,
-        _codex_truncated_work,
-        _claude_wrapped_progress,
-        _claude_task_picker,
-        _runtime_activity,
+        _is_activity_glyph, _NUMBERED_OPTION_RE, _AGY_MODEL_EFFORT, _AGY_MODEL_ID, _AGY_MODEL_FOOTER,
+        _CODEX_BARE_BACKGROUND_WAIT_RE, _LAST_T_RE, _dur, _codex_truncated_work, _claude_wrapped_progress,
+        _claude_task_picker, _runtime_activity,
     )
 
 try:
@@ -203,7 +189,7 @@ except ModuleNotFoundError:  # direct script execution
 
 
 try:
-    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, machine_resources, external_mcp
+    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, machine_resources, external_mcp, running_commits
     from dashboard.graph_data import _listener_mail_db
 except ModuleNotFoundError:  # direct script execution
     import agent_card
@@ -213,6 +199,7 @@ except ModuleNotFoundError:  # direct script execution
     import agy_history
     import machine_resources
     import external_mcp
+    import running_commits
     from graph_data import _listener_mail_db
 
 node_history = external_mcp.history_api()
@@ -367,18 +354,8 @@ def _resolve_version() -> str:
         return "unknown"
 
 
-def _installed_revision() -> str | None:
-    """The commit the installer recorded beside VERSION, if it recorded one."""
-    try:
-        with open(os.path.join(os.path.dirname(HERE), "REVISION"), encoding="utf-8") as f:
-            value = f.read(64).strip()
-    except (OSError, UnicodeError):
-        return None
-    return value if re.fullmatch(r"[0-9a-f]{40}", value) else None
-
-
-# Read once at startup: a later install does not change what this process runs.
-INSTALLED_REVISION = _installed_revision()
+# Read once: a later install does not change what this process runs.
+INSTALLED_COMMIT = running_commits.installed(os.path.dirname(HERE))
 
 
 def _project_key() -> str:
@@ -5847,6 +5824,34 @@ def _write_annotation(name: str, role=_ANNOT_UNSET, group=_ANNOT_UNSET,
     return {"ok": True, "annot": {"name": name, **annotation}}
 
 
+# Waits that agents declare (#1080). Off until the operator creates this file.
+DECLARED_WAITS_PATH = os.path.join(RUNTIME_DIR, "declared-waits.json")
+
+
+def _running_session_revisions(names, *, fresh: bool = False) -> dict:
+    """{name: generation} of the agents running now. A resumed or reused name gets another one."""
+    sessions = _display_tmux_state()
+    tree = _process_tree_snapshot(fresh=fresh)
+    launches = {}
+    for name in names:
+        agent = lookup_agent(name, sessions=sessions) if name in sessions else None
+        if agent and agent["running"]:
+            launches[name] = _action_launch_fields(sessions[name], agent["program"], tree)
+    births = _action_process_births(
+        {pid for fields in launches.values() if fields for pid in fields[3:5]}, display=not fresh)
+    return {name: _action_launch_revision(fields, births) for name, fields in launches.items()}
+
+
+def _declare_wait(name, body: dict) -> dict:
+    if any(field in body for field in _ANNOT_LIMITS):
+        return {"ok": False, "error": "send wait without role, group or task"}
+    if not isinstance(name, str) or not _valid(name):
+        return {"ok": False, "error": "invalid name"}
+    return declared_waits.update(
+        DECLARED_WAITS_PATH, name, body["wait"],
+        lambda names: _running_session_revisions(names, fresh=True), _write_private_json)
+
+
 def _update_agent_role(payload: dict) -> tuple[int, dict]:
     name, role = payload.get("name"), payload.get("role")
     if (not set(payload) <= {"name", "role", "task"}
@@ -7253,6 +7258,47 @@ def _agent_program(session: str) -> str:
             return (row["program"] or "") if row else ""
     except sqlite3.Error:
         return ""
+
+
+def _terminal_recipients(ids: list[str]) -> tuple[dict[str, list[str]], dict[str, dict[str, int]]]:
+    """Mail の番号ごとに、この project の、端末で動く宛先の名前と起動直後の初回猶予を返す。
+
+    同じ名前のエージェントは別の project にも居るので、名前だけでは決められない。
+    子を起こす時の最初の依頼は tmux session より先に送られるため、初回かつ登録直後の
+    `session_not_found` は `startup_windows` の上限まで表示対象から外す。"""
+    found: dict[str, list[str]] = {}
+    startup_windows: dict[str, dict[str, int]] = {}
+    try:
+        with _db() as con:
+            # 1 回に渡せる値の数には上限がある（agentmail_state と同じ）。1 つは project に使う。
+            try:
+                size = con.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - 1
+            except (AttributeError, sqlite3.Error):
+                size = 998
+            for start in range(0, len(ids), size):
+                part = ids[start:start + size]
+                # CROSS JOIN: 統計の無い DB でも、番号から先に探させる（graph_data.py と同じ）。
+                for mail, name, program, created_ts, inception_ts, is_first in con.execute(
+                    "SELECT r.message_id, a.name, a.program, m.created_ts, a.inception_ts, "
+                    "NOT EXISTS (SELECT 1 FROM message_recipients prev "
+                    "WHERE prev.agent_id=a.id AND prev.message_id<r.message_id) "
+                    "FROM message_recipients r "
+                    "CROSS JOIN agents a ON a.id=r.agent_id JOIN projects p ON a.project_id=p.id "
+                    "LEFT JOIN messages m ON m.id=r.message_id "
+                    f"WHERE p.human_key=? AND r.message_id IN ({','.join('?' * len(part))})",
+                    (_project_key(), *part),
+                ):
+                    if program in _TERMINAL_PROGRAMS:
+                        mail_key = str(mail)
+                        found.setdefault(mail_key, []).append(name)
+                        if is_first:
+                            inc = _iso_to_epoch(inception_ts)
+                            crt = _iso_to_epoch(created_ts)
+                            if inc > 0 and crt > 0 and crt - inc <= mail_signals.STARTUP_GRACE_SECONDS:
+                                startup_windows.setdefault(mail_key, {})[name] = inc + mail_signals.STARTUP_GRACE_SECONDS
+    except sqlite3.Error:
+        return {}, {}
+    return found, startup_windows
 
 
 @functools.lru_cache(maxsize=4)
@@ -10627,10 +10673,6 @@ def _edge_agent_name_valid(name: str) -> bool:
     return _valid(name) or (len(name) <= 128 and _EDGE_QUALIFIED_NAME_RE.fullmatch(name) is not None)
 
 
-def _uses_terminal(name: str) -> bool:
-    return _agent_program(name) in _TERMINAL_PROGRAMS
-
-
 def edge_messages_payload(a: str, b: str, limit: int = 60, *, oldest: bool = False) -> dict:
     if not a or not b:
         return {"ok": False, "error": "a and b required"}
@@ -10717,29 +10759,8 @@ def edge_messages_payload(a: str, b: str, limit: int = 60, *, oldest: bool = Fal
                            sender_agent_id=r["sender_agent_id"],
                            recipient_agent_id=r["recipient_agent_id"])
         messages.append(message)
-    if messages:
-        state, uses_terminal = mail_signals.read_notification_state(NOTIFY_STATE_FILE), functools.cache(_uses_terminal)
-        for message in messages:
-            message["terminal_delivery"] = mail_signals.terminal_delivery(
-                state, message["recipient"], message["id"], uses_terminal)
     return {"ok": True, "a": a, "b": b, "count": len(messages),
             "messages": messages}
-
-
-def terminal_deliveries_payload(pairs: list[str]) -> dict:
-    """``terminal_delivery`` for each "recipient:message id", in the order asked."""
-    asked = []
-    for pair in pairs:
-        name, _, number = pair.rpartition(":")
-        if not _edge_agent_name_valid(name) or re.fullmatch(r"[0-9]{1,19}", number) is None:
-            return {"ok": False, "error": "of must be recipient:message_id"}
-        asked.append((name, int(number)))
-    if not asked:
-        return {"ok": False, "error": "of required"}
-    state, uses_terminal = mail_signals.read_notification_state(NOTIFY_STATE_FILE), functools.cache(_uses_terminal)
-    return {"ok": True, "deliveries": [
-        {"recipient": name, "id": number, **mail_signals.terminal_delivery(state, name, number, uses_terminal)}
-        for name, number in asked]}
 
 
 # --------------------------------------------------------------------------- #
@@ -11366,15 +11387,15 @@ def agent_history_payload(name: str = "", hours: int | None = 24,
 
 try:
     from dashboard.terminal_state import (
-        _CTX_CODEX_LEFT_RE, _CTX_CODEX_USED_RE, _CTX_RE, _WORK_RE,
-        codex_model_effort, compact_readiness, compact_refusal,
-        normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
+        _CTX_CODEX_LEFT_RE, _CTX_CODEX_USED_RE, _CTX_RE, _WORK_RE, codex_model_effort, compact_readiness,
+        compact_refusal, normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows,
+        reader_compaction,
     )
 except ModuleNotFoundError:
     from terminal_state import (
-        _CTX_CODEX_LEFT_RE, _CTX_CODEX_USED_RE, _CTX_RE, _WORK_RE,
-        codex_model_effort, compact_readiness, compact_refusal,
-        normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows, reader_compaction,
+        _CTX_CODEX_LEFT_RE, _CTX_CODEX_USED_RE, _CTX_RE, _WORK_RE, codex_model_effort, compact_readiness,
+        compact_refusal, normalize as normalize_terminal, pane_fenced_rows as _pane_fenced_rows,
+        reader_compaction,
     )
 # --------------------------------------------------------------------------- #
 # Agent runtime probe — コンテキスト残量(HP) + 動作状態を tmux ペインから読む
@@ -17805,10 +17826,21 @@ def do_exit(session: str, *, history_session_id=_TOOLS_UNSET, expected_start=_TO
 
 def _exit_activity(program):
     """The input editor alone does not show that Codex or Claude Code is still writing its answer."""
-    # Blank rows below a short conversation hide the status from the roster's reader.
-    return lambda screen: harness_activity.parse_activity(screen, program) or (
-        "work" if program.startswith(("codex", "claude"))
-        and _runtime_activity(screen.rstrip())[0] == "work" else None)
+    def check(screen):
+        if found := harness_activity.parse_activity(screen, program):
+            return found
+        if not program.startswith(("codex", "claude")):
+            return None
+        # Blank rows below a short conversation hide the status from the roster's reader.
+        state, line = _runtime_activity(screen.rstrip())
+        if state != "work":
+            return None
+        # Real Claude work spinners start at column 0; indented copies and bare
+        # interrupt hints inside a reply are prose, not an active turn.
+        if program.startswith("claude") and (line[:1].isspace() or line == "esc to interrupt"):
+            return None
+        return "work"
+    return check
 
 
 def _pending_exit_launch(name, *, fresh=True):
@@ -20977,6 +21009,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, b'{"ok":false,"error":"machine_resources_unsupported"}', "application/json; charset=utf-8")
             else:
                 payload = _MACHINE_RESOURCES.snapshot()
+                commits = {"telemetry": INSTALLED_COMMIT, "cockpit": running_commits.cockpit(RUNTIME_DIR)}
+                commits = {name: commit for name, commit in commits.items() if commit}
+                if commits:
+                    payload = {**payload, "commits": commits}
                 if status := machine_resources.fleet_sync_status():
                     payload = {**payload, "fleet_sync": status}
                 self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
@@ -21042,8 +21078,8 @@ class Handler(BaseHTTPRequestHandler):
                            "session_action_revision": True, "resume_target_proof": True,
                            "effort_change": True, "connection_efforts": True,
                            "machine_resources": machine_resources.SUPPORTED, **_roster_scope()}
-                if INSTALLED_REVISION:
-                    payload["commit"] = INSTALLED_REVISION
+                if INSTALLED_COMMIT:
+                    payload["commit"] = INSTALLED_COMMIT
                 if _project_key():
                     payload["capabilities"] = {node_history.CAPABILITY: 1}
             except sqlite3.Error:
@@ -21298,14 +21334,6 @@ class Handler(BaseHTTPRequestHandler):
                 json.dumps(payload, ensure_ascii=False).encode(),
                 "application/json; charset=utf-8",
             )
-        elif path == "/api/mail/terminal-delivery":
-            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
-            payload = terminal_deliveries_payload(query.get("of") or [])
-            self._send(
-                200 if payload["ok"] else 400,
-                json.dumps(payload, ensure_ascii=False).encode(),
-                "application/json; charset=utf-8",
-            )
         elif path == "/api/mail/topic":
             # Strict like the newer reads: known keys once each, plain decimal numbers. A mistyped key
             # (before= for before_id) would otherwise page the newest messages forever.
@@ -21333,6 +21361,20 @@ class Handler(BaseHTTPRequestHandler):
                 json.dumps(payload, ensure_ascii=False).encode(),
                 "application/json; charset=utf-8",
             )
+        elif path == "/api/mail/terminal-delivery":
+            ids = (parse_qs(urlparse(self.path).query).get("ids") or [""])[0].split(",")
+            if all(re.fullmatch(r"[0-9]{1,19}", number) for number in ids):
+                recipients, startup_windows = _terminal_recipients(ids)
+                payload = {"ok": True, "deliveries": mail_signals.terminal_delivery(
+                    mail_signals.read_notification_state(NOTIFY_STATE_FILE), ids, recipients,
+                    startup_windows=startup_windows)}
+            else:
+                payload = {"ok": False, "error": "ids must be Mail ids separated by commas"}
+            self._send(
+                200 if payload["ok"] else 400,
+                json.dumps(payload, ensure_ascii=False).encode(),
+                "application/json; charset=utf-8",
+            )
         elif path == "/api/messages-since":
             q = parse_qs(urlparse(self.path).query)
             try:
@@ -21350,12 +21392,12 @@ class Handler(BaseHTTPRequestHandler):
                 "application/json; charset=utf-8",
             )
         elif path == "/api/annotations":
-            self._send(
-                200,
-                json.dumps({"ok": True, "annotations": _annotations()},
-                           ensure_ascii=False).encode(),
-                "application/json; charset=utf-8",
-            )
+            payload = {"ok": True, "annotations": _annotations()}
+            with _display_observation_scope():
+                waits = declared_waits.current(DECLARED_WAITS_PATH, _running_session_revisions)
+            if waits is not None:
+                payload["waits"] = waits
+            self._send(200, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
         elif path == "/api/deliverables":
             q = parse_qs(urlparse(self.path).query)
             ag = (q.get("agent") or [""])[0]
@@ -21650,7 +21692,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/annotate":
             # 役割ラベルの upsert/削除。name は session でも name でも受ける。
             nm = body.get("name") or body.get("session") or ""
-            result = _write_annotation(nm, **{
+            result = _declare_wait(nm, body) if "wait" in body else _write_annotation(nm, **{
                 field: body[field] for field in _ANNOT_LIMITS if field in body
             })
         elif path == "/api/jserr":

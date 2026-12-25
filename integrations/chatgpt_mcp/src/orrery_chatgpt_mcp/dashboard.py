@@ -22,6 +22,7 @@ _ROUTES = {
     ("GET", "/api/suggest-name"),
     ("GET", "/api/spawn-names"),
     ("GET", "/api/edge-messages"),
+    ("GET", "/api/mail/terminal-delivery"),
     ("POST", "/api/spawn"),
 }
 
@@ -175,6 +176,14 @@ class DashboardClient:
         if status != 200 or not isinstance(body, dict) or not isinstance(body.get("messages"), list):
             raise DashboardError("unexpected /api/edge-messages answer", status=status)
         return [row for row in body["messages"] if isinstance(row, dict)]
+
+    def terminal_delivery(self, message_id: int, recipient: str) -> object:
+        """What the Mail watcher recorded for this recipient's terminal, or None. An older dashboard refuses `ids`."""
+        _status, body = self._request("GET", "/api/mail/terminal-delivery", {"ids": str(message_id)})
+        try:
+            return body["deliveries"][str(message_id)][recipient]
+        except (KeyError, TypeError):
+            return None
 
     def spawn(self, payload: dict) -> tuple[int, dict]:
         status, body = self._request("POST", "/api/spawn", body=payload)
