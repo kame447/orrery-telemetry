@@ -87,7 +87,7 @@ def test_resume_keeps_the_effort_of_the_last_turn(resume, mail, tmp_path, start)
                             str(runtime / "child-agents"), *arguments[1:]], check=True, capture_output=True)
     elif start == "conversation_only":
         (runtime / f"agent_token_{NAME}").unlink()
-    last_turn(tmp_path, "claude-opus-5-6", "max")
+    last_turn(tmp_path, "claude-opus-5-5", "max")
     result = server.do_resume(NAME, open_terminal=False)
     assert result["ok"], result
     assert (result.get("resume_mode") == "conversation_only") is (start == "conversation_only")
@@ -96,7 +96,7 @@ def test_resume_keeps_the_effort_of_the_last_turn(resume, mail, tmp_path, start)
 
 
 @pytest.mark.parametrize("model,effort", [("claude-opus-4-6", "xhigh"), ("claude-haiku-4-5-20251001", "high"),
-                                          ("unknown-model", "high"), ("claude-opus-5-6", None)])
+                                          ("unknown-model", "high"), ("claude-opus-5-5", None)])
 def test_resume_leaves_an_effort_the_model_does_not_take_to_claude_code(resume, tmp_path, model, effort):
     _, _, launches, _ = resume
     last_turn(tmp_path, model, effort)
@@ -106,9 +106,9 @@ def test_resume_leaves_an_effort_the_model_does_not_take_to_claude_code(resume, 
 
 def test_resume_on_another_model_starts_at_that_models_default_effort(resume, tmp_path):
     _, _, launches, _ = resume
-    last_turn(tmp_path, "claude-opus-5-6", "max")
-    assert server.do_resume(NAME, open_terminal=False, launch_model=["--model", "claude-sonnet-5-6"])["ok"]
-    assert resumed_choice(launches, tmp_path) == {"--model": "claude-sonnet-5-6"}
+    last_turn(tmp_path, "claude-opus-5-5", "max")
+    assert server.do_resume(NAME, open_terminal=False, launch_model=["--model", "claude-sonnet-5-5"])["ok"]
+    assert resumed_choice(launches, tmp_path) == {"--model": "claude-sonnet-5-5"}
 
 
 # --- a session reopened from a terminal (`claude --resume`) ----------------

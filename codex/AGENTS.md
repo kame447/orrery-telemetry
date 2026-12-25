@@ -238,8 +238,6 @@ and stop; do not change settings or invent another messaging path.
   they arrived, and a human then has to press Enter for you.
 - Long task text goes in a file the child can read; the message carries the
   path and a two-line summary.
-- When you start a task requested by Mail, call `acknowledge_message` once
-  with its message ID so the sender sees it was taken up.
 
 ## Waiting For Replies
 
@@ -260,13 +258,14 @@ keeps firing stale events. Both happened. Pick one of three patterns:
 
 ## Reading Notifications
 
-- `Body (complete; no inbox fetch needed): ...` — the whole message is there.
-  Act on it directly; a fetch is wasted.
+- `Body (complete; no inbox fetch needed): ...` — act on it directly.
 - `Body preview: ... Call the ORRERY Mail fetch_inbox tool to read the rest.` — fetch the rest before acting.
 - `Please call the ORRERY Mail fetch_inbox tool to read it.` — fetch the body before acting.
 
 To read a body with `fetch_inbox`, pass `include_bodies=true` when the tool
 accepts it; legacy Mail omits bodies by default.
+
+When starting a task from Mail, call `acknowledge_message` once.
 
 Always use the ORRERY Mail `fetch_inbox` tool for these notifications because
 the built-in `FetchInboxMessage` reads the Remote Control `session-inbox`.

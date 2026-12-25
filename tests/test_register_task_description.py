@@ -1,4 +1,4 @@
-"""Re-registration keeps the registered task_description (#467).
+"""Registering again keeps the registered task_description.
 
 A Claude child is pre-registered with its task. SessionStart (startup, resume,
 /clear, compaction) and agentstack-reregister register the same identity again,
@@ -94,7 +94,7 @@ def profile(port, project, name):
 
 
 def run_hook(env, tmp_path, source):
-    payload = {"session_id": "sess-467", "hook_event_name": "SessionStart",
+    payload = {"session_id": "fixture-session", "hook_event_name": "SessionStart",
                "cwd": str(tmp_path), "source": source}
     result = subprocess.run(["/bin/bash", str(ROOT / "hooks/session-start-reminder.sh")],
                             input=json.dumps(payload), capture_output=True, text=True,
@@ -108,15 +108,17 @@ def run_reregister(env, tmp_path, name):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("way", ["startup", "resume", "clear", "compact", "reregister"])
+@pytest.mark.parametrize("way", ["startup", "child-startup", "resume", "clear", "compact", "reregister"])
 def test_registering_again_keeps_the_task(mail, tmp_path, way):
-    name = "Keep" + way.title()
+    name = "Keep" + way.title().replace("-", "")
     project, token = preregister(mail, tmp_path, name, TASK)
     # A different model proves that the registration really happened again.
     env = child_env(mail, tmp_path, project, name, token, CLAUDE_CHILD_MODEL="second-model",
                     AGENTSTACK_REREGISTER_MODEL="second-model")
     if way == "reregister":
         run_reregister(env, tmp_path, name)
+    elif way == "child-startup":  # A new child reads its profile once, before the health check.
+        run_hook({**env, "PARENT_AGENT": "FixtureParent", "CLAUDE_CHILD_MCP_CONFIG": "/fixture/mcp.json"}, tmp_path, "startup")
     else:
         run_hook(env, tmp_path, way)
     after = profile(mail, project, name)
