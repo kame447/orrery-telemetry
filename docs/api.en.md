@@ -662,7 +662,7 @@ Each message's `terminal_delivery` is `{state, ts_unix}`: the record of typing i
 | `delivered` | The notice was typed into the terminal and its submission was confirmed. It does not mean the message was read or acted on |
 | `no_session` | No tmux session had the recipient's name when the notice was attempted |
 | `unconfirmed` | Typing was attempted, but the last attempt did not confirm delivery |
-| `unknown` | No record, an unreadable record, a recipient on another machine, a recipient that does not run in a terminal (`orrery-daemon`, `codex-app`, `orrery-dot` and `orrery-muse`), a recipient of an unknown kind, a route other than a terminal, or typing was skipped (for example, already read). **It does not mean undelivered** |
+| `unknown` | No record, an unreadable record, a recipient on another machine, a recipient that does not run in a terminal (`orrery-daemon`, `codex-app`, `orrery-dot` and `orrery-muse`), a recipient of an unknown kind, a route other than a terminal, typing was skipped (for example, already read), or the terminal ended after Enter was pressed but before the submission was confirmed. **It does not mean undelivered** |
 
 `ts_unix` is when typing was confirmed or last attempted, and `null` for `unknown`. Records disappear about seven days after the last attempt. Treat an older dashboard without this field as `unknown`.
 

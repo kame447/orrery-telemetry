@@ -485,6 +485,9 @@ try:
         entry["last_success_ts"] = entry["last_attempt_ts"]
     if result == "session_not_found":
         entry["terminal"] = True
+        # Enter was pressed before the session ended, so the notice may have appeared.
+        if entry.get("editor_submit_attempted"):
+            entry["source"] = "watcher-terminal"
     if result == "success" or entry.get("terminal") or not reason:
         entry.pop("editor_blocked_since_epoch", None)
     elif reason in {"editor_not_empty", "editor_waiting", "input_not_found", "draft_not_confirmed", "enter_not_confirmed", "enter_failed", "prior_delivery_unconfirmed", "notice_will_not_fit"}:
