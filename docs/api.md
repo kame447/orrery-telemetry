@@ -184,7 +184,7 @@ dsh opt-inが有効な時だけ `providers` に `provider: "dsh"` を加える�
 
 API 65 は作業フォルダを制限した接続に `workspace_restricted: true` を返します。許可フォルダの外での `POST /api/spawn` は `connection_workspace_not_allowed` を返します。`GET /api/quotas` は OpenCode Go が設定されている場合に `opencode-go` の `rolling`・`weekly`・`monthly` の枠を返します。
 
-API 66 は、紐づけを確認済みの会話の最後の turn が出力上限・API エラー・利用上限（契約・セッション・週次などの枠やクレジットの枯渇）で終わり、agent が作業中でなく、その終端の後に Mail の活動が無いとき、roster row の nullable な `act_state` に `stalled` を返します。row は `stall_reason`（短い英語1文）、`stall_reason_code`（`max_tokens`・`api_error`・`usage_limit`）、`stall_at`（UTC epoch 秒）も持ちます。記録に回復時刻があれば `stall_reset`（短い文字列）も付きます。stalled を付けるのは稼働中で入力待ち（`act_state: wait`）の子だけで、終了した子には付けません。正常終了・承認待ち（`ask`）・質問中（`question`）は変わりません。読めない記録や紐づけの無い記録は stalled にせず unknown のままです。抑制には既存の `mail_active` を使うため、親への送信とは限らず、何らかの Mail 活動で消えます。ローカルコマンドの記録（`/effort` の成功など）は新しい turn や指示として扱わないため、それだけでは stalled を解除しません。
+API 66 は、紐づけを確認済みの会話の最後の turn が出力上限・API エラー・利用上限（契約・セッション・週次などの枠やクレジットの枯渇）で終わり、agent が作業中でなく、その終端の後に Mail の活動が無いとき、roster row の nullable な `act_state` に `stalled` を返します。row は `stall_reason`（短い英語1文）、`stall_reason_code`（`max_tokens`・`api_error`・`usage_limit`）、`stall_at`（UTC epoch 秒）も持ちます。記録に回復時刻があれば `stall_reset`（短い文字列）も付きます。stalled を付けるのは稼働中で入力待ち（`act_state: wait`）の子だけで、終了した子には付けません。正常終了・承認待ち（`ask`）・質問中（`question`）は変わりません。Antigravity の利用上限の選択画面が出ている間は、`ask` のまま、`stall_*` の項目だけが付きます。読めない記録や紐づけの無い記録は stalled にせず unknown のままです。抑制には既存の `mail_active` を使うため、親への送信とは限らず、何らかの Mail 活動で消えます。ローカルコマンドの記録（`/effort` の成功など）は新しい turn や指示として扱わないため、それだけでは stalled を解除しません。
 
 同一 origin の `GET /api/spawn-workspace?provider=…&dir=…` は選んだフォルダの可否だけを `{"allowed":true}` または `{"allowed":false}` で返します。`relayed: true` の接続は Computer use と Browser の初期値を Off にします。
 
@@ -895,7 +895,7 @@ response は `{ok, session, actions}` です。既存 tmux session は configure
 
 Claude は保存済み owner credential で同じ project・数値 ID・name・program の登録を検証し、credential 付き再登録と unretire が成功してから端末を起動します。Claude child の state / credential も既定30日保持し、resume 時は子専用 Mail proxy config を再生成します。top-level Claude は既存 owner token を使います。旧 cleanup で credential が消えた場合は `credential_missing`、期限切れは `retention_expired`、明示 purge 後は `purged` で起動を拒否します。認証・unretire の失敗でも端末を開きません。credential を自動発行したり別名で登録したりはしません。Codex top-level resume も unretire の対象です。
 
-Claude Code は、止める前の effort で再開します。そのモデルで使えない effort のときと、記録に無いときは、Claude Code の既定になります。
+Claude Code は、最後の返事のモデルを確かめられたとき、止める前の effort で再開します。モデルを確かめられないとき、そのモデルで使えない effort のとき、effort が記録に無いときは、Claude Code の既定になります。
 
 dsh / Hermes の子は、本人の session 作成イベントで保存した native ID だけで再開します。最新の履歴を探すことはせず、ID が無ければ `no_history` です。同じ登録・保持期限・owner credential を検査し、元の `harness_state_dir` と native profile を維持します。元の task は再送しません。Mail の再開と tmux の起動ゲートの解放より先に config / MCP を生成し、profile の変更や生成失敗では元の husk・state・資格を残します。内部の `--resume-native` は既存 pane の foreground で実行し、新しい tmux や登録は作りません。
 

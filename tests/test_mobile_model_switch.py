@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from dashboard import server
 from dashboard.mobile_projection import project_agent
 from dashboard.mobile_spawn import MobileSpawn
 from mobile_reader_browser import phone  # noqa: F401
@@ -73,6 +74,14 @@ def test_message_during_a_reply_waits_and_can_be_taken_back(page):
     assert js("S.length===1&&said().includes('After this reply, all 12 messages')")
     js("document.querySelector('.switch-action').click()")
     assert js("said()===''&&field().value==='After that'&&S.length===1")
+
+
+@session
+def test_a_child_at_its_usage_limit_menu_switches_with_the_next_message(page):
+    js, wait = page
+    js("Object.assign(roster,{act_state:'ask',usage_limit:true});type('Go on');press()")
+    wait("S.length===2")
+    assert js("S[1].message==='Go on'&&said().startsWith('Switching to')")
 
 
 @session
@@ -304,6 +313,7 @@ def test_demo_covers_the_line_between_two_models(phone):  # noqa: F811
 def test_only_a_usage_limit_is_marked_for_the_phone():
     row = dict(name='SampleAgent', running=True, category='agent', act_state='stalled', stall_reason_code='usage_limit')
     assert project_agent(row)['usage_limit'] is True
+    assert project_agent({**row, 'act_state': 'ask'})['usage_limit'] is True  # Its menu is still open.
     assert 'usage_limit' not in project_agent({**row, 'stall_reason_code': 'unknown'})
     assert 'usage_limit' not in project_agent({**row, 'act_state': 'wait'})
 
@@ -506,6 +516,30 @@ def test_picker_starts_on_the_harness_the_agent_runs_on(phone):  # noqa: F811
     wait("said().includes('messages')")
     assert js("S.at(-1).harness") == 'hermes'
     assert js(harness) == before  # A new agent still starts where it did.
+
+
+@session
+def test_picker_starts_on_the_harness_of_an_agent_on_another_machine(phone):  # noqa: F811
+    _, js, wait, state = phone
+    state['spawn_catalog'] = MobileSpawn(_multi_provider_catalog, None, None).catalog('fixture', configurable=True)
+    row = server._format_peer_snapshot_agent(
+        dict(name='SampleAgent', running=True, act_state='wait', provider='deepseek', program='hermes', harness_kind='hermes',
+             model='deepseek-v4.1-flash'),
+        dict(id='peer-1', name='Peer Fixture', slug='peer-fixture', glyph='P', glyph_id='p', pattern_id='dots', peer_id='peer-1',
+             mail_instance_id='b' * 32), is_local=False, directory_stale=False)
+    shown = {key: row.get(key) for key in ('provider', 'harness', 'harness_kind', 'model', 'act_state')}
+    wait("!!document.querySelector('.reader-session-trigger')")
+    js("fetch('/view/terminal').then(r=>r.json()).then(value=>{window.contract=value.contract})")
+    js(HOOK)
+    js(f"window.roster={json.dumps(shown)}")
+    js("document.querySelector('.reader-summary').click()")
+    js("document.querySelector('.reader-detail-row[aria-label=Model] button').click()")
+    wait("!!document.querySelector('.spawn-model-choice input:checked')")
+    assert js("document.querySelector('#spawn-harness').value") == 'hermes'
+    js("[...document.querySelectorAll('.spawn-model-choice')].find(row=>row.textContent.includes('deepseek-chat')).querySelector('input').click()")
+    js("document.querySelector('#spawn-switch-use').click()")
+    wait("said().includes('messages')")
+    assert js("S.at(-1).harness") == 'hermes'
 
 
 @session

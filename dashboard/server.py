@@ -3613,15 +3613,12 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
             used = status.get("ctx_used")
             used = used if size is not None and type(used) is int and 0 <= used <= 100 else None
             levels = _live_effort_levels("antigravity", plan.get("model") or status.get("model_id"))
-            choice_generation = runtime.get("_pane_choice_wait_generation")
-            pane_choice = (row.get("running") is True and choice_generation is not None
-                           and choice_generation == _runtime_generation(*_runtime_cache_args(session)))
             return {"cwd": agent_card.absolute_cwd(plan.get("cwd")),
                     "model_id": agent_card.native_model_id(status.get("model_id")) or plan.get("model"),
                     "effort": status.get("effort") or plan.get("effort"),
                     "efforts": levels,
                     "effort_live": bool(levels and row.get("running") is True),
-                    "act_state": "ask" if pane_choice else status.get("activity"),
+                    "act_state": runtime["act_state"] if runtime.get("waits_on_pane") else status.get("activity"),
                     "parent_state": "top" if plan.get("standalone") is True else "child",
                     "parent_agent": state.get("parent_agent"),
                     "permission_resume_supported": not reason, "permission_resume_reason": reason,
@@ -4891,7 +4888,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             row.update(_FINISHED_CARDS.get(stopped.key, stopped.version_reader(stopped.card_version), read_card))
         else:
             row.update(read_card())
-        row.update(_stalled_turn_fields(row, observed_now))
+        # A child at its usage-limit menu stays listed as waiting for a choice, with why its turn stopped.
+        at_limit = runtime_by_name.get(name, {}).get("at_usage_limit")
+        stop = _stalled_turn_fields({**row, "act_state": "wait"} if at_limit else row, observed_now)
+        row.update({**stop, "act_state": row["act_state"]} if at_limit else stop)
         if not deferred:
             record_card_timing("fields")
         row.setdefault("permission_resume_supported", False)
@@ -11852,16 +11852,16 @@ def _roster_runtime(name, session, program, screens):
     # Mail and the roster share a pane capture. Keep the cached activity
     # program-independent and apply only this harness's choice on read.
     native = human_wait.PROGRAMS.get(program)
-    generation = _runtime_generation(*args[1:])
     with _rt_lock:
         observed = _human_wait_captures.get(name)
         evidence = (observed[2].get(native)
-                    if observed and observed[0] == generation else None)
+                    if observed and observed[0] == _runtime_generation(*args[1:]) else None)
+    if native == "agy" and isinstance(evidence, human_wait.Screen):
+        # The status file of an interactive child does not report every menu on its pane.
+        state = "question" if evidence.kind == "question" else "ask"
+        return {**runtime, "act_state": state, "waits_on_pane": True,
+                "at_usage_limit": evidence.kind == "quota_limit"}
     if human_wait.choice_wait(evidence):
-        # A managed Antigravity sidecar must not override a verified choice
-        # on this pane. The fallback generation can still display ask here.
-        if native == "agy" and re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*/\$[0-9]+/[1-9][0-9]*", generation):
-            return {**runtime, "act_state": "ask", "_pane_choice_wait_generation": generation}
         return {**runtime, "act_state": "ask"}
     idle_composer = runtime.get("act_state") == "wait" and evidence == "clear"
     if (native == "agy" and runtime.get("act_state") not in {"ask", "question"}
@@ -17118,7 +17118,7 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
                                  else "work" if _runtime_activity(screen.rstrip())[0] == "work" else None),
         on_refusal=lambda reason, frame: _write_exit_refusal_frame(
             session, reason, frame, harness=program))
-    if menu and program in {"claude", "claude-code"} and error and error == tmux_api.get('EXIT_INPUT_UNCONFIRMED'):
+    if menu and program in {"claude", "claude-code"} and error in tmux_api.get('EXIT_INPUT_REFUSALS', ()):
         # Claude opens this menu by itself when a limit is reached. Escape only closes it and keeps a draft.
         screen = _tmux_run(['capture-pane', '-p', '-t', pane], timeout=3, capture_output=True, text=True)
         if (terminal_state.claude_limit_menu(screen.stdout or "") and observed_target() == observed and same_launch()
@@ -17128,7 +17128,7 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
                             interrupt=interrupt, menu=False)
     if error:
         if (program.startswith("antigravity")
-                and error in (tmux_api['EXIT_INPUT_UNCONFIRMED'], tmux_api['EXIT_INPUT_NOT_FOUND'])):
+                and error in tmux_api['EXIT_INPUT_REFUSALS']):
             quota_capture = _tmux_run(
                 ['capture-pane', '-p', '-t', pane],
                 timeout=3, capture_output=True, text=True,
@@ -17907,7 +17907,8 @@ def _resolve_peer_spawn_parent(name: str, label: str) -> tuple[tuple[str, int] |
         return None, f"remote parent Mail upgrade required on machine '{label}'"
     # A project-scope dashboard row has no mail_agent_id at all, so Peer Mail puts
     # the name in ``id``; the recipient lookup alone supplies the number then.
-    # Instance-scope rows always carry the field, null while unbound.
+    # Instance-scope rows carry the field, null while unbound, except in the shorter
+    # roster of a Mail-only peer. The live roster holds no unbound rows.
     if not any(isinstance(row, dict) and row.get("name") == canonical_name
                and ("mail_agent_id" not in row and row.get("id") == canonical_name
                     or str(row.get("mail_agent_id") or row.get("id")) == str(parent_id)) for row in agents):

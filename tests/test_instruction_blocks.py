@@ -66,12 +66,37 @@ def test_instance_selects_project_free_instruction_and_retains_legacy_provenance
 
 
 @pytest.mark.parametrize('provider', ['claude', 'codex'])
-def test_block_asks_to_acknowledge_a_mailed_task_and_recognizes_the_previous_block(env, provider):
+def test_the_block_released_before_the_acknowledge_line_is_still_recognized(env, provider):
+    def released(block):
+        line = b'When starting a task from Mail, call `acknowledge_message` once.\n\n'
+        assert block.count(line) == 1
+        return block.replace(line, b'').replace(
+            ' — act on it directly.'.encode(),
+            ' — the whole message is there.\n  Act on it directly; a fetch is wasted.'.encode())
+    project = engine(env, provider)
+    earlier = released(project.block)
+    assert project.known(earlier, project.target)
+    assert not project.known(earlier.replace(b'a fetch is wasted', b'edited'), project.target)
+    descriptor = project.install / 'connections/local.json'
+    descriptor.parent.mkdir()
+    descriptor.write_text(json.dumps({'scope_mode': 'instance', 'expected_server_instance_id': 'test-scope',
+                                      'canonical_project_key': env['AGENTSTACK_PROJECT_KEY']}))
+    instance = engine(env, provider)
+    assert instance.known(released(instance.block), instance.target)
+    assert instance.known(earlier, instance.target)  # installed before the move to instance scope
+
+
+@pytest.mark.parametrize('provider', ['claude', 'codex'])
+def test_the_blocks_this_fork_released_with_its_own_acknowledge_line_are_still_recognized(env, provider):
     current = engine(env, provider)
+    summary = b'  path and a two-line summary.\n'
     rule = (b'- When you start a task requested by Mail, call `acknowledge_message` once\n'
             b'  with its message ID so the sender sees it was taken up.\n')
-    assert current.block.count(rule) == 1
-    assert current.known(current.block.replace(rule, b''), current.target)
+    assert rule not in current.block
+    for before in (m.before_acknowledge_rule, m.before_find_guidance):
+        block = m.render(provider, before(current.template), str(current.install), current.project).replace(summary, summary + rule)
+        assert block.count(rule) == 1 and current.known(block, current.target)
+        assert not current.known(block.replace(b'taken up', b'edited'), current.target)
 
 
 def legacy(e,path,provider='claude'):

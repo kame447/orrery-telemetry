@@ -167,9 +167,16 @@ def render(provider, template, install, project, renderer=CURRENT_RENDERER, *, i
     return BEGIN[provider] + b'\n' + body + (b'' if body.endswith(b'\n') else b'\n') + END + b'\n'
 
 
+def before_acknowledge_rule(template):
+    """The managed layout before the line on acknowledging a task from Mail."""
+    return (template.replace(b'When starting a task from Mail, call `acknowledge_message` once.\n\n', b'', 1)
+            .replace(' — act on it directly.'.encode(),
+                     ' — the whole message is there.\n  Act on it directly; a fetch is wasted.'.encode(), 1))
+
+
 def before_find_guidance(template):
     """The managed layout before the `orrery-find` line, with the longer file guidance."""
-    return (template.replace(b'Find past conversations: `"__AGENTSTACK_HOME__/bin/orrery-find" WORD`.\n\n', b'', 1)
+    return (before_acknowledge_rule(template).replace(b'Find past conversations: `"__AGENTSTACK_HOME__/bin/orrery-find" WORD`.\n\n', b'', 1)
             .replace(b'change a file the person should', b'change a file or image the person should', 1)
             .replace(b'sends nothing and loads\nnothing into your context.', b'sends nothing and does not\nread the file into your context.', 1))
 
@@ -658,11 +665,13 @@ class Engine:
         self.project_template = (self.template_home / provider / name).read_bytes()
         self.template = self.project_template
         self.previous_instance_templates = ()
-        before_acknowledge = self.project_template.replace(_ACKNOWLEDGE_TASK, b'')
-        prior_project = before_acknowledge.replace(
+        # This fork asked for it here before upstream did under "Reading Notifications".
+        summary = b'  path and a two-line summary.\n'
+        fork_released = self.project_template.replace(summary, summary + _ACKNOWLEDGE_TASK, 1)
+        prior_project = self.project_template.replace(
             b'\nAfter reserving, prefer `apply_patch`. For shell writes, use the reserved absolute path literally.\n',
             b' Shell writes are\noutside this guard in both CLIs. ')
-        self.prior_templates = (before_acknowledge, prior_project)
+        self.prior_templates = (fork_released, prior_project)
         self.catalog = json.loads(Path(__file__).with_name('instruction_templates.json').read_bytes())
         if instance_scope_active(self.install):
             previous = _legacy_instance_provider_template(self.catalog, provider, self.project_template)
@@ -707,7 +716,7 @@ class Engine:
                                                   *self.previous_instance_templates,
                                                   *(old for base in live_and_prior
                                                     for old in previous_sticker_templates(base))))
-                      for template in dict.fromkeys((known, before_find_guidance(known)))]
+                      for template in dict.fromkeys((known, before_acknowledge_rule(known), before_find_guidance(known)))]
                      if provider == self.provider else [])
         for item in self.catalog:
             if item['provider'] != provider:

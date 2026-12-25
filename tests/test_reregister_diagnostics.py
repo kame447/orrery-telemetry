@@ -259,7 +259,7 @@ def test_success_keeps_exact_stdout_and_cleans_temporary_files(tmp_path: pathlib
     assert completed.stdout == f"agentstack-reregister: registered {AGENT_NAME}\n"
     assert completed.stderr == ""
     # whois reads the registered task_description so that registering again
-    # does not overwrite it (#467); its failure does not stop registration.
+    # does not overwrite it; its failure does not stop registration.
     assert [call["tool"] for call in calls] == ["ensure_project", "whois", "register_agent"]
     diagnosed = [call for call in calls if call["tool"] != "whois"]
     assert all(call["output_mode"] == 0o600 for call in diagnosed)

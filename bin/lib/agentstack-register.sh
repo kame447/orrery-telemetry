@@ -652,8 +652,8 @@ ags_sanitize_agent_name() {
   printf '%s' "$1" | LC_ALL=C tr -cd '[:alnum:]' | LC_ALL=C cut -c 1-128
 }
 
-# "program<TAB>model" of this exact name, then its task_description, if it has
-# one, on the following lines.
+# "program<TAB>model" of this exact name. Its task_description, if it has one,
+# follows on the next lines.
 ags_registered_profile() {
   local response
   response="$(ags_mcp_call_with_timeout "${3:-30}" whois "project_key=$1" "agent_name=$2" include_recent_commits=false)" || return 1
@@ -683,9 +683,7 @@ model = profile.get("model")
 if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,255}", model):
     model = ""
 task = profile.get("task_description")
-if not isinstance(task, str):
-    task = ""
-sys.stdout.buffer.write((program + "\t" + model + "\n" + task).encode("utf-8"))
+sys.stdout.buffer.write((program + "\t" + model + "\n" + (task if isinstance(task, str) else "")).encode("utf-8"))
 ' "$2"
 }
 
@@ -930,19 +928,16 @@ ags_register_session() {
     return 1
   fi
 
-  # An existing identity keeps the task it was registered with. A new name, an
-  # empty value or an unreadable profile gets the default above.
-  # Mail overwrites the column on every registration (#467). A caller that has
-  # just read the profile passes the value as the ninth argument.
+  # Mail overwrites the task on every registration, so an existing identity
+  # sends back the one it already has. A caller that has just read the profile
+  # passes it as the ninth argument. An empty or unreadable one gets the default.
   if [[ "$requested_mode" == "reserved" && -n "$requested_name" ]]; then
     local registered_task="${9:-}" profile="" newline=$'\n'
     if (($# < 9)) && profile="$(ags_registered_profile "$project_key" "$agent_name" 2>/dev/null)" &&
        [[ "$profile" == *"$newline"* ]]; then
       registered_task="${profile#*"$newline"}"
     fi
-    if [[ -n "$registered_task" ]]; then
-      task_description="$registered_task"
-    fi
+    [[ -z "$registered_task" ]] || task_description="$registered_task"
   fi
 
   # Ambient owner credentials are valid only for an explicitly verified
