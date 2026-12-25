@@ -14,6 +14,7 @@ from test_runtime_activity_harness_matrix import (
 
 NAME = "ProbeAgent"
 BUSY = "The agent is working. Wait for its input prompt and try Exit again."
+UNCONFIRMED = "Cannot confirm /exit in the agent input. Check the terminal before trying Exit again."
 LEFT = ("The agent started working and /exit is still in its input. "
         "Delete it in the terminal before trying Exit again.")
 PROGRAM = {"claude": "claude-code", "agy": "antigravity", "codex": "codex-cli"}
@@ -27,6 +28,11 @@ WORKING.update({
     for index, spinner in enumerate(AGY_1528_SPINNERS)})
 WORKING["claude-auto-mode"] = ("claude", (
     Path(__file__).parent / "fixtures" / "claude-auto-mode-work.txt").read_text().rstrip("\n"))
+
+
+def waiting_screen(editor):
+    """A waiting screen; Exit does not read Antigravity's input while a notice hangs below it."""
+    return "\n".join([RULE, "> ", RULE, AGY_STATUS]) if editor == "agy" else wait_screen(editor)
 
 
 class ScreenTerminal(ExitTerminal):
@@ -71,9 +77,21 @@ def test_exit_types_nothing_while_the_agent_is_working(monkeypatch, case, blank_
     assert fake.mutations == []
 
 
+@pytest.mark.parametrize("blank_rows", [0, 33], ids=["", "top-of-pane"])
+@pytest.mark.parametrize("case", WORKING)
+def test_an_exit_that_waits_for_the_turn_waits_on_the_same_screens(monkeypatch, case, blank_rows):
+    editor, shape = WORKING[case]
+    fake = terminal(monkeypatch, editor, shape + "\n" * blank_rows)
+    monkeypatch.setattr(server, "_tmux", lambda args: fake.pane + "\n")
+
+    assert server._pending_exit_state(NAME) in ("working", "unknown")
+    fake.shape = waiting_screen(editor)
+    assert server._pending_exit_state(NAME) == "ready"
+
+
 @pytest.mark.parametrize("editor", PROGRAM)
 def test_exit_still_reaches_a_waiting_agent(monkeypatch, editor):
-    fake = terminal(monkeypatch, editor, wait_screen(editor))
+    fake = terminal(monkeypatch, editor, waiting_screen(editor))
 
     result = server.do_exit(NAME)
 
@@ -97,6 +115,19 @@ def test_a_turn_that_starts_after_typing_gets_no_more_keys(monkeypatch, editor, 
         assert fake.mutations == []
     else:
         assert result["error"] == LEFT and fake.input == "/exit"
+
+
+@pytest.mark.parametrize("editor", PROGRAM)
+def test_an_exit_after_the_turn_is_refused_too_when_the_text_is_left(monkeypatch, editor):
+    """Accepted, it would take the text left for a draft, never close, and hold new Mail for 30 minutes."""
+    fake = terminal(monkeypatch, editor, wait_screen(editor))
+    fake.after_typing = work_screen(editor)
+    monkeypatch.setattr(server, "_tmux", lambda args: fake.command(args).stdout)
+    monkeypatch.setattr(server._PENDING_EXITS, "request", lambda name: pytest.fail("accepted"))
+
+    result = server.do_exit_after_turn(NAME)
+
+    assert result == {"ok": False, "error": LEFT} and fake.input == "/exit"
 
 
 class TurnAtEnter(ScreenTerminal):
@@ -141,8 +172,7 @@ def test_an_input_that_cannot_be_read_again_is_reported_as_unconfirmed(monkeypat
 
     result = server.do_exit(NAME)
 
-    assert result == {"ok": False, "error": (
-        "Cannot confirm /exit in the agent input. Check the terminal before trying Exit again.")}
+    assert result == {"ok": False, "error": UNCONFIRMED}
     assert fake.started and fake.mutations == [("paste", "/exit")]
 
 

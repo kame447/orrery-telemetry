@@ -1215,6 +1215,7 @@
 
   entry.onclick = () => {
     if (!enabled()) return;
+    if (picking) finishPicking();
     sheet.showModal();
     resizeLaunch();
     if (!machines.length) readMachines();
@@ -1233,6 +1234,7 @@
     if (event.key === 'Escape') dismissFolderPicker(event);
   });
   sheet.addEventListener('close', () => {
+    if (sheet.open || picking) return; // A queued close can arrive after another catalog has opened.
     closeFolderPicker();
     if (computerMenu.matches(':popover-open')) computerMenu.hidePopover();
     if (browserMenu.matches(':popover-open')) browserMenu.hidePopover();
@@ -1320,6 +1322,7 @@
   }
   function pickModel(options) {
     if (sheet.open || settings.open) return;
+    if (picking) finishPicking();
     picking = {...options, saved:[catalog, modelIndex, machineSlug], savedEffort:effort.value, savedHarness:harness.value};
     machineSlug = options.machine || '';
     catalog = undefined;
@@ -1342,7 +1345,8 @@
       ...(effort.value ? {effort:effort.value} : {}), ...(Number.isInteger(item.url_index) ? {url_index:item.url_index} : {})}});
   };
   window.OrreryMobileModelPicker = Object.freeze({open:pickModel});
-  settings.addEventListener('close', () => {
+  function finishPicking() {
+    if (settings.open) return;
     if (picking) {
       catalogRequest?.abort();
       [catalog, modelIndex, machineSlug] = picking.saved;
@@ -1356,7 +1360,8 @@
     selects.get(harness)?.close();
     modelChip.setAttribute('aria-expanded', 'false');
     if (sheet.open && !editor.hidden) modelChip.focus({preventScroll:true});
-  });
+  }
+  settings.addEventListener('close', finishPicking);
   function resizeLaunch() {
     if (!sheet.open && !settings.open) return;
     const viewport = window.visualViewport;
