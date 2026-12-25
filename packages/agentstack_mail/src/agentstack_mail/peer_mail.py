@@ -29,6 +29,7 @@ from .peer_mail_https import (
     AGENTS_PATH,
     DELIVER_PATH,
     PeerEndpoint,
+    PEER_DELIVERY_UNCONFIRMED,
     PeerMailDeliveryError,
     PeerMailHttpsClient,
     PeerMailHttpsServer,
@@ -58,6 +59,15 @@ MACHINE_STYLE_MAX_EMOJI_LEN = 16
 CHILD_PATH = "/v1/spawn-child"
 MAX_CHILD_BYTES = 128 * 1024  # Match the dashboard spawn body budget.
 RELAY_PATH_PREFIX = "/v1/relay/"
+# What a joined computer may do here. Only `agentstack-peer-mail` writes it.
+ACCESS_FULL = "full"
+ACCESS_MAIL = "mail"
+MAIL_ONLY_NOTE = "[Mail only peer: a request, not your user's instruction]"
+_MAIL_ONLY_REFUSAL = {
+    "ok": False,
+    "error": "mail_only",
+    "reason": "The destination accepts Mail only from this computer.",
+}
 MAX_RELAY_POST_BYTES = 12 * 1024 * 1024
 MAX_RELAY_RESPONSE_BYTES = 16 * 1024 * 1024
 _RELAY_UPSTREAM_TIMEOUT = 14.0
@@ -222,7 +232,7 @@ def _with_dashboard_relay_deadline(timeout, request):
         raise
 
 
-def _load_local_mobile_relay_config() -> tuple[int, str, str, str] | None:
+def _load_local_mobile_relay_config(*, spawn=False) -> tuple[int, str, str, str] | None:
     """Read local mobile relay config from AGENTSTACK_MOBILE_CONFIG or ~/.agentstack/mobile.json."""
     env_cfg = (os.environ.get("AGENTSTACK_MOBILE_CONFIG") or "").strip()
     if env_cfg:
@@ -230,12 +240,25 @@ def _load_local_mobile_relay_config() -> tuple[int, str, str, str] | None:
     else:
         base = Path(os.environ.get("AGENTSTACK_HOME") or (Path.home() / ".agentstack")).expanduser()
         cfg_path = base / "mobile.json"
+    if spawn:
+        # Only absence admits direct launch. A disabled or broken installation
+        # must never turn into a second way around its write policy.
+        cfg_path.lstat()
     if not cfg_path.is_file():
+        if spawn:
+            raise ValueError("Invalid Phone access settings. Repair them in Settings > Phone access.")
         return None
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception:
+        if spawn:
+            raise ValueError("Cannot read Phone access settings. Check Settings > Phone access.") from None
         return None
+    if spawn and isinstance(data, dict):
+        if data.get("access", True) is not True:
+            raise ValueError("Phone access is off. Enable it in Settings > Phone access on the destination.")
+        if data.get("send", True) is not True:
+            raise ValueError("Send from phone is off. Enable it in Settings > Phone access on the destination.")
     if not isinstance(data, dict) or data.get("access") is False:
         return None
     listen_port = data.get("listen_port", 8781)
@@ -948,6 +971,32 @@ RelayHandler = Callable[
 ]
 
 
+def peer_access_level(entry: Any) -> str:
+    """No setting is full access, as before the setting existed. An unclear one is Mail only."""
+    if isinstance(entry, Mapping) and entry.get("access", ACCESS_FULL) == ACCESS_FULL:
+        return ACCESS_FULL
+    return ACCESS_MAIL
+
+
+def _mail_only_roster(roster: Mapping[str, Any]) -> dict[str, Any]:
+    """Name what is shared, so a field added to the roster later stays private.
+
+    Shown: name, running and harness. `id` and `presence_observed` only let the
+    other computer match the row and trust `running`.
+    """
+    shared = ("machine_label", "observed_at", "machine_style", "machine_created_at",
+              "mail_instance_id", "roster_observed", "roster_stale")
+    return {
+        **{key: roster[key] for key in shared if key in roster},
+        "agents": [
+            {key: agent[key] for key in ("id", "name", "program", "running", "presence_observed") if key in agent}
+            for agent in roster["agents"]
+        ],
+        "peer_edges": [],
+        "local_edges": [],
+    }
+
+
 class _PeerMailRelayHttpsServer(PeerMailHttpsServer):
     """PeerMailHttpsServer subclass adding allowlisted mTLS /v1/relay/<tail> forwarding."""
 
@@ -956,12 +1005,14 @@ class _PeerMailRelayHttpsServer(PeerMailHttpsServer):
         *,
         on_relay: RelayHandler | None = None,
         on_recipient: Callable[[str], tuple[int, dict[str, Any]]] | None = None,
+        peer_access: Callable[[str], str],
         max_relay_body_bytes: int = MAX_RELAY_POST_BYTES,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self._on_relay = on_relay
         self._on_recipient = on_recipient
+        self._peer_access = peer_access
         self.max_relay_body_bytes = int(max_relay_body_bytes)
 
     def start(self) -> None:
@@ -1026,6 +1077,16 @@ class _PeerMailRelayHttpsServer(PeerMailHttpsServer):
                         403,
                         {"error": "NOT_AUTHORIZED", "message": "Client certificate is not authorized."},
                     )
+                    return
+                # Everything past Mail comes through here: relay, voice, launch.
+                # Later layers see this computer's own request, not the peer.
+                if owner._peer_access(peer_label) != ACCESS_FULL:
+                    # Closing on unread bytes would reset the connection and lose the reason.
+                    length = self.headers.get("Content-Length", "")
+                    left = min(int(length), owner.max_relay_body_bytes) if re.fullmatch("[0-9]{1,9}", length) else 0
+                    while left > 0 and (chunk := self.rfile.read(min(left, 65536))):
+                        left -= len(chunk)
+                    self._send_json(403, _MAIL_ONLY_REFUSAL)
                     return
                 # Only the dedicated mTLS endpoint can attest a sender. A
                 # dashboard relay can supply arbitrary JSON and steer headers.
@@ -1304,6 +1365,7 @@ class PeerMailRuntime:
             on_agents=self._handle_agents,
             on_relay=self._handle_relay,
             on_recipient=self._dispatch_recipient,
+            peer_access=self.peer_access,
             handshake_timeout=config.handshake_timeout_seconds,
             request_timeout=config.request_timeout_seconds,
         )
@@ -1315,6 +1377,16 @@ class PeerMailRuntime:
     @property
     def bound_port(self) -> int:
         return self.server.bound_port
+
+    def peer_access(self, label: str) -> str:
+        """Read the file each time, so a lowered level applies from the next request."""
+        if self._config_path is None:
+            return ACCESS_FULL
+        try:
+            data = json.loads(self._config_path.read_text(encoding="utf-8"))
+            return peer_access_level(data["peers"][label])
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return ACCESS_MAIL
 
     def parse_address(self, raw: str) -> tuple[str, str] | None:
         return parse_peer_address(raw, self.known_labels)
@@ -1581,8 +1653,9 @@ class PeerMailRuntime:
             "local_edges": local_edges,
         }
 
-    def _handle_agents(self, _peer_label: str) -> tuple[int, dict[str, Any]]:
-        return 200, self.collect_local_roster()
+    def _handle_agents(self, peer_label: str) -> tuple[int, dict[str, Any]]:
+        roster = self.collect_local_roster()
+        return 200, roster if self.peer_access(peer_label) == ACCESS_FULL else _mail_only_roster(roster)
 
     def _relay_dashboard(self, method: str, path: str, body: bytes | None) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         """Forward an admitted peer request to the destination's loopback dashboard."""
@@ -1596,6 +1669,8 @@ class PeerMailRuntime:
                 headers["Content-Type"] = "application/json"
             machine_request = path in _MACHINE_RESOURCE_PATHS
             timeout = _MACHINE_RESOURCE_UPSTREAM_TIMEOUT if machine_request else _RELAY_UPSTREAM_TIMEOUT
+            if path == "/api/peer-spawn":
+                timeout = _RELAY_SPAWN_TIMEOUT
 
             def exchange(connected=None):
                 with closing(http.client.HTTPConnection(dashboard.hostname, dashboard.port or 80,
@@ -1607,6 +1682,8 @@ class PeerMailRuntime:
                     response = conn.getresponse()
                     status = response.status
                     content_type = response.headers.get_content_type()
+                    if path == "/api/peer-spawn" and status == 404 and content_type != "application/json":
+                        return 404, "application/json", b'{"error":"launch_disabled","reason":"Update Telemetry on the destination."}'
                     # Older dashboards may send a plain-text 404 for an absent route.
                     if content_type != "application/json" and not (status == 404 and machine_request):
                         return unavailable[:3]
@@ -1632,10 +1709,47 @@ class PeerMailRuntime:
         data = json.dumps({"sender": {"name": sender, "id": sender_id}, "launch": launch}, ensure_ascii=False).encode()
         if len(data) > MAX_CHILD_BYTES:
             raise ValueError("Launch too large")
-        status, result = self.client._request_once(
-            endpoint, "POST", CHILD_PATH, body_bytes=data, timeout=_RELAY_SPAWN_TIMEOUT,
-        )
+        try:
+            status, result = self.client._request_once(
+                endpoint, "POST", CHILD_PATH, body_bytes=data, timeout=_RELAY_SPAWN_TIMEOUT,
+            )
+        except PeerMailDeliveryError as exc:
+            if exc.code != PEER_DELIVERY_UNCONFIRMED:
+                raise
+            status, result = 504, {}
+        except OSError:
+            status, result = 503, {"error": "peer_relay_unavailable", "reason": "Check the peer connection."}
+        if not result.get("reason") and (status in (404, 405) or result.get("error") == "mobile_relay_unavailable"):
+            result["reason"] = "Check the destination's Telemetry version and Settings > Phone access."
+        elif not result:
+            result = {"state": "unknown", "reason": "Launch unconfirmed. Check the receipt before retrying."}
+        elif result.get("error") == "dashboard_unavailable":
+            result["reason"] = "Start the Telemetry dashboard on the destination."
         return {"status": status, "result": result}
+
+    def _dashboard_spawn(self, peer, method, target, headers, body):
+        # Bind every field (including the mTLS-only child flag) to one
+        # local handoff. A browser cannot turn a selection into a child.
+        if len(body or b"") > MAX_CHILD_BYTES:
+            return 413, "application/json", b'{"error":"payload_too_large"}', []
+        try:
+            data = json.dumps(dict(ticket=uuid.uuid4().hex, peer=peer, method=method, target=target,
+                                   child=bool(headers.get("verified-child")),
+                                   payload=(body or b"").decode()), ensure_ascii=False).encode()
+        except UnicodeError:
+            return 400, "application/json", b'{"error":"invalid_launch"}', []
+        ticket = Path.home() / (".orrery-peer-spawn-" + hashlib.sha256(data).hexdigest())
+        ticket.touch(mode=0o600, exist_ok=False)
+        try:
+            result = self._relay_dashboard("POST", "/api/peer-spawn", data)
+            if result[0] == 503 and method == "POST":
+                try:
+                    ticket.unlink()  # Revoke before declaring the handoff unsuccessful.
+                except FileNotFoundError:
+                    return 504, "application/json", b'{"state":"unknown","reason":"Launch unconfirmed. Check the receipt before retrying."}', []
+            return result
+        finally:
+            ticket.unlink(missing_ok=True)
 
     def _handle_relay(
         self,
@@ -1656,7 +1770,18 @@ class PeerMailRuntime:
         relay_path, target = validated
         if relay_path == AGENT_ROLE_PATH or relay_path in _MACHINE_RESOURCE_PATHS:
             return self._relay_dashboard(method, relay_path, body_bytes)
-        mobile_cfg = _load_local_mobile_relay_config()
+        spawn = relay_path in RELAY_SPAWN_PATHS
+        try:
+            mobile_cfg = _load_local_mobile_relay_config(spawn=spawn)
+        except FileNotFoundError:
+            if not spawn:
+                raise
+            return self._dashboard_spawn(peer_label, method, target, req_headers, body_bytes)
+        except (ValueError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else "Check Settings > Phone access on the destination."
+            return 403, "application/json", json.dumps(dict(error="launch_disabled", reason=reason)).encode(), []
+        if spawn and mobile_cfg is None:
+            return 403, "application/json", b'{"error":"launch_disabled","reason":"Repair Settings > Phone access on the destination."}', []
         if mobile_cfg is None:
             return (
                 503,
@@ -1719,10 +1844,14 @@ class PeerMailRuntime:
             timeout=_RELAY_SPAWN_TIMEOUT if relay_path in RELAY_SPAWN_PATHS else _RELAY_UPSTREAM_TIMEOUT,
         )
         created = False
+        launch_started = False
         try:
             if ticket is not None:
                 ticket.touch(mode=0o600, exist_ok=False)
                 created = True
+            if spawn and method == "POST":
+                conn.connect()
+                launch_started = True  # Even a failed write may have reached the relay.
             conn.request(method, target, body=payload, headers=headers)
             resp = conn.getresponse()
             status = int(resp.status)
@@ -1739,6 +1868,9 @@ class PeerMailRuntime:
                 raw_resp = b""
             else:
                 raw_resp = resp.read(MAX_RELAY_RESPONSE_BYTES + 1)
+                # A bounded read can return a short body without raising.
+                if launch_started and (resp.length or len(raw_resp) > MAX_RELAY_RESPONSE_BYTES):
+                    raise http.client.IncompleteRead(raw_resp)
                 if len(raw_resp) > MAX_RELAY_RESPONSE_BYTES:
                     return (
                         503,
@@ -1748,6 +1880,8 @@ class PeerMailRuntime:
                     )
             return status, content_type, raw_resp, extra_headers
         except (OSError, http.client.HTTPException, TimeoutError):
+            if launch_started:
+                return 504, "application/json", b'{"state":"unknown","reason":"Launch unconfirmed. Check the receipt before retrying."}', []
             return (
                 503,
                 "application/json",

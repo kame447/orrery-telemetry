@@ -18,6 +18,18 @@ from dashboard.mobile_relay import CSP, PANE_CSP, SHELL_CSP, static_assets
 from test_dashboard_help_map import _WebSocket
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def wait_until(page, expression):
+    """Playwright's wait_for_function fails unless its first look already succeeds: the page's
+    policy blocks the check it would repeat there. Ask again from here."""
+    for _ in range(120):
+        if page.evaluate(expression):
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError(expression)
+
+
 RESULT = '**Benchmark result**\n\nThe larger cache improves throughput on long inputs. The short runs stay stable.\n\n| Input | Small | Large |\n|---|---:|---:|\n| 512 | 151 | 149 |\n| 4K | 573 | 588 |\n| 16K | 996 | 985 |\n\nRun the same inputs with `--repeat 3`:\n\n```sh\npython bench.py --repeat 3\n  --cache 512K\n```'
 
 
@@ -177,12 +189,16 @@ def serve_reader(session=None, root=None):
                 return self.send(listing or {'error': 'folder_unavailable'}, status=200 if listing else 404)
             if path == '/view/snapshot':
                 return self.send(snapshot)
+            if path == '/view/agent-identity' and 'live_identity' in state:
+                time.sleep(state.get('identity_delay', 0))
+                return self.send(dict(ok=True, found=True, name='SampleAgent', **state['live_identity']))
             if path == '/view/conversation':
                 query=parse_qs(urlsplit(self.path).query)
                 agent=query.get('name',['SampleAgent'])[0]
                 if state['error']:
                     return self.send(dict(ok=False, error=state['error']))
                 token=query.get('page',[None])[0]
+                if token and state.get('older_gate'):state['older_gate'].wait(20)
                 page=(state.get('conversation_pages',{}).get(token) if token else
                       dict(events=state['events'], older=state.get('older')))
                 if page is None:
@@ -305,7 +321,8 @@ def serve_reader(session=None, root=None):
                     return self.send(dict(contract, native_queue=True))
                 if action == 'queue':
                     if outcome := state.get('native_queue_outcome'):
-                        return self.send(dict(contract, state=outcome))
+                        extra = {'error': state['queue_error']} if 'queue_error' in state else {}
+                        return self.send(dict(contract, state=outcome, **extra))
                     state['queue_tail'] = payload['text']
                 matches = state.get('queue_tail') == payload['text']
                 if action == 'promote' and matches:
@@ -378,7 +395,8 @@ def serve_reader(session=None, root=None):
                 mode=state.get('prepared_mode',{})
                 if mode:assert self.headers.get('X-ORRERY-Mobile-Steer')=='1'
                 return self.send(dict(contract, state=state.get('commit_state','accepted'), target=state.get('prepared_target',choice), intent='fixture-intent',
-                                      commit_received_ms=int(time.time()*1000), **mode))
+                                      commit_received_ms=int(time.time()*1000), **mode,
+                                      **({'error':state['commit_error']} if 'commit_error' in state else {})))
             if operation == 'status' and state.get('receipt_state'):
                 mode=state.get('prepared_mode',{})
                 if mode:assert self.headers.get('X-ORRERY-Mobile-Steer')=='1'
@@ -446,7 +464,7 @@ def cdp_reader(cdp, origin, size, state):
         def wait(expression, timeout=6):
             end = time.monotonic() + timeout
             while time.monotonic() < end:
-                if js(expression):
+                if js(f'document.documentElement&&({expression})'):  # Null for a moment after a reload.
                     return
                 time.sleep(.03)
             raise AssertionError(expression + ': ' + str(js("document.querySelector('#terminal-sheet').innerText")))
@@ -557,7 +575,6 @@ def test_phone_approval_terminal_shows_reason_and_open_terminal(phone):
     assert js("document.querySelectorAll('.reader-question-choice').length") == 0
     js("document.querySelector('.reader-approval-terminal').click()")
     wait("document.querySelector('.reader-approval-terminal')===null")
-
 
 
 def test_phone_approval_card_clears_after_each_request(phone):

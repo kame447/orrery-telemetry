@@ -210,12 +210,15 @@ async function run(harness,peer,lang){
  const sheet=new Element(),calls=[],stream={getTracks:()=>[track],getAudioTracks:()=>[track]};
  const track={getSettings:()=>lang?.aecThrow?(()=>{throw Error('blocked')})():({echoCancellation:lang&&'aec' in lang?lang.aec:true}),stop(){this.stopped=true},addEventListener(){}};
  const find=title=>sheet.find(e=>e.title===title);
+ const ending=()=>find('End call')||find('End dictation');
+ // Right after the start, End call ignores the second press of a double press.
+ const end=()=>{state.elapsed=(state.elapsed||0)+1000;ending().onclick()};
  const listeners={};
  const doc={querySelector:s=>s==='#terminal-sheet'?sheet:s.startsWith('#')?sheet.find(e=>e.id===s.slice(1))||new Element():null,
   querySelectorAll:()=>[],createElement:()=>new Element(),createElementNS:()=>new Element(),hidden:false,
   activeElement:new Element(),addEventListener(k,fn){(listeners[k]??=[]).push(fn)},documentElement:{dataset:{demoSync:'ready'}}};
- const follow=scenario?.startsWith('steer-');
- const state={working:false,plays:0,stops:0,streams:0,sent:[]},name='Atlas',prefix=peer?'/view/peer-relay/east':'';
+ const follow=scenario?.startsWith('steer-'),hand=scenario?.startsWith('hand-');
+ const state={working:false,photos:0,plays:0,stops:0,streams:0,sent:[]},name='Atlas',prefix=peer?'/view/peer-relay/east':'';
  const fresh=['hermes','codex'].includes(harness);
  const identity=fresh?{mail_instance_id:'a'.repeat(32),mail_agent_id:9}:{};
  const target={choice:'c'.repeat(64),revision:'d'.repeat(64),name,pane_label:'Pane 1',harness,...identity};
@@ -224,8 +227,8 @@ async function run(harness,peer,lang){
  if(scenario!=='empty')r.append([entry('base','assistant','Earlier answer')],null);
  const history={enabled:async()=>true,mount(){},element:()=>new Element(),unmount(){},restore(){},voiceRecord:r.voiceRecord,
   voiceHistoryAt:()=>scenario==='steer-refused'?state.historyAt||1:undefined,
-  setVoicePlayback:r.setVoicePlayback,beginPending:r.beginPending,finishPending(item,ok){
-   if(!follow&&scenario!=='first-unknown')assert.ok(ok);
+  setVoicePlayback:r.setVoicePlayback,beginPending:r.beginPending,voiceTyped:r.voiceTyped,finishPending(item,ok){
+   if(!follow&&!hand&&scenario!=='first-unknown')assert.ok(ok);
    r.finishPending(item,ok);
    if(!ok)return;
    if(follow&&!state.asked){
@@ -250,6 +253,8 @@ async function run(harness,peer,lang){
   },voiceReply:r.voiceReply};
  const context={console,crypto:globalThis.crypto,Date:class extends Date{static now(){return Date.now()+(state.elapsed||0)}},node:()=>new Element(),document:doc,TextEncoder,AbortController,MutationObserver:class{observe(){}},
   innerHeight:844,queueMicrotask,setTimeout,clearTimeout,ArrayBuffer,Uint8Array,DataView,
+  URL:{createObjectURL:()=>'blob:photo',revokeObjectURL(){}},
+  FileReader:class{readAsDataURL(){setTimeout(()=>{this.result='data:image/png;base64,AAAA';this.onload()},5)}},
   addEventListener(){},scrollTo(){},history:{pushState(){}},location:{host:'reader.example.ts.net',protocol:'https:'},isSecureContext:true,
   navigator:{mediaDevices:{addEventListener(){},removeEventListener(){},async getUserMedia(){state.streams++;return stream}}},
   AudioContext:class{
@@ -258,7 +263,7 @@ async function run(harness,peer,lang){
    async decodeAudioData(data){assert.equal(Buffer.from(data).toString('ascii',0,4),'RIFF');return {duration:3}}
    createBufferSource(){return state.source={connect(){},start(when,offset){state.offset=offset;state.plays++},stop(){state.stops++}}}
   },
-  AudioWorkletNode:class{constructor(){state.port=this.port={postMessage(data){state.mode=data}}}connect(){}disconnect(){}},
+  AudioWorkletNode:class{constructor(on){this.context=on;state.port=this.port={postMessage(data){state.mode=data}}}connect(){}disconnect(){}},
   WebSocket:class extends WebSocket{
    send(data){
     if(typeof data==='string'){
@@ -277,10 +282,11 @@ async function run(harness,peer,lang){
    }
   },
   AGENTSTACK_DEMO:{portraitURL:()=>''},OrreryMobileConversation:history,
-  OrreryMobileProfile:{target:()=>peer?{isRemote:true,baseName:name,relayPrefix:prefix,machine:{name:'East'}}:null},
+  OrreryMobileProfile:{face:()=>new Element(),target:()=>peer?{isRemote:true,baseName:name,relayPrefix:prefix,machine:{name:'East'}}:null},
   OrreryMobileAgent:{forName:()=>({harness:['steer-unsupported','steer-expired'].includes(scenario)?'other':harness,
    running:true,state:state.working?'work':state.activity||'wait'})},
   fetch:async(url,options)=>{
+   if(url.startsWith('/view/agent-identity'))return {ok:true,json:async()=>({ok:true,found:true,name,...context.fetchIdentity})};
    const op=url.split('/').pop(),body=options.body?JSON.parse(options.body):null;
    calls.push({op,url,body});
    let value={contract:'orrery-mobile-pane-v1',epoch:'b'.repeat(32),target};
@@ -295,14 +301,28 @@ async function run(harness,peer,lang){
     assert.equal(options.headers['X-ORRERY-Mobile-Steer'],'1');
     value.mode=state.modeSent;
    }
+   if(hand&&op==='image'){
+    if(body.image&&state.uploading)await state.uploading;
+    if(body.image&&state.uploadFailed)throw Error('image_pixels_too_large');
+    Object.assign(value,{enabled:true,...body.image&&{path:'/work/photo-'+(++state.photos)+'.png'}});
+   }
+   if(op==='preview'&&state.question)value.question=state.question;
+   if(op==='preview'&&state.approval)value.approval=state.approval;
    if(op==='prepare')Object.assign(value,{intent:'i',confirmation:'x',text:body.text,state:'prepared',expires_in:30});
    if(op==='commit')Object.assign(value,{intent:'i',state:'accepted',commit_received_ms:scenario==='no-clock'?undefined:commitTime});
    if(scenario==='first-unknown'&&['commit','status'].includes(op)&&calls.filter(c=>c.op==='commit').length===1){
     Object.assign(value,{intent:'i',state:'unknown'});delete value.commit_received_ms;
    }
+   if((hand||scenario==='steer-queued')&&op==='queue')Object.assign(value,body.action==='capability'?{native_queue:true}:{state:'accepted',commit_received_ms:commitTime});
+   if(hand&&['commit','status'].includes(op)){
+    if(op==='commit'&&state.committing)await state.committing;
+    value.intent='i';
+    if(state.result){value.state=state.result;delete value.commit_received_ms}
+   }
    if(state.modeSent&&['commit','status'].includes(op)){
     value.intent='i';
-    if(scenario==='steer-refused')value.state='refused';
+    if(scenario==='steer-refused')Object.assign(value,{state:'refused',error:'steer-state-changed'});
+    if(scenario==='steer-queued')Object.assign(value,{state:'refused',error:'steer-unavailable'});
     if(scenario==='steer-draft')Object.assign(value,{state:'refused',error:'editor-not-empty'});
     if(scenario==='steer-unknown'){value.state='unknown';delete value.commit_received_ms}
    }
@@ -318,6 +338,8 @@ async function run(harness,peer,lang){
    setItem(k,v){if(lang.throws)throw Error('blocked');store.set(k,String(v))}
   };
  }
+ if(scenario?.startsWith('moved'))context.OrreryMobileModelSwitch={create:host=>(context.modelSwitchHost=host,
+  {switching:()=>state.moving,moved(){},refresh(){},busy:()=>false,holds:()=>false,empty:()=>false,unsure:()=>false,line:()=>new Element()})};
  context.window=context;
  vm.createContext(context);
  vm.runInContext(voice,context);
@@ -328,7 +350,7 @@ async function run(harness,peer,lang){
  await delay(5);
  if(lang?.kanaria){
   const byText=t=>sheet.find(e=>e.textContent===t);
-  find('Start voice').onclick();
+  find('Dictation').onclick();
   if(lang.kanaria==='kanaria-mandatory'){
    await wait(()=>byText('Set up voice in cockpit first.'));
    assert.ok(!byText('Install & Start'));
@@ -342,26 +364,26 @@ async function run(harness,peer,lang){
   byText(lang.kanaria==='kanaria-skip'?'Skip & use Whisper':'Install & Start').onclick();
   await wait(()=>sheet.find(e=>e.className==='voice-status')?.textContent==='Ready');
   assert.ok(!sheet.find(e=>e.className==='voice-install'));
-  find('End voice').onclick();
+  end();
   await wait(()=>state.closed);
   console.log(lang.kanaria,'ok');
   return {mode:'ok'};
  }
  if(lang){
-  find('Start voice').onclick();
+  find('Dictation').onclick();
   await wait(()=>state.opened&&state.ready&&find('Voice details'));
-  return {sheet,find,sent:state.sent,store,state,async close(){find('End voice').onclick();await wait(()=>state.closed)}};
+  return {sheet,find,sent:state.sent,store,state,async close(){end();await wait(()=>state.closed)}};
  }
  assert.equal(state.streams,0);
  context.isSecureContext=false;
- find('Start voice').onclick();
+ find('Dictation').onclick();
  assert.ok(sheet.find(e=>e.textContent==='Microphone requires HTTPS.'));
  assert.equal(state.streams,0);
  context.isSecureContext=true;
  const media=context.navigator.mediaDevices;
  const getMic=media.getUserMedia;
  media.getUserMedia=async()=>{throw Object.assign(Error(),{name:'NotAllowedError'})};
- find('Start voice').onclick();
+ find('Dictation').onclick();
  await wait(()=>sheet.find(e=>e.textContent==='Allow microphone access in browser settings.'));
  assert.equal(state.ws,undefined);
  media.getUserMedia=getMic;
@@ -377,46 +399,297 @@ async function run(harness,peer,lang){
   doc.createElement=create;
   if(scenario==='fold')sheet.find(n=>n.className==='reader-icon workspace-compose-button').onclick();
  }
- find('Start voice').onclick();
- await wait(()=>find('Converse'));
  find('Dictation').onclick();
+ await wait(()=>find('End dictation'));
  const pcm=()=>{const data=new Uint8Array(641);data[0]=1;state.port.onmessage({data:{generation:state.mode.generation,pcm:data.buffer,level:.1}})};
  await wait(()=>state.mode?.mode==='listen');
  pcm();
  await wait(()=>doc.querySelector('#terminal-text').value==='Check offline mode');
  assert.ok(!calls.some(c=>c.op==='commit'));
  const field=doc.querySelector('#terminal-text');field.value='';field.oninput();
- find('Converse').onclick();
+ find('Call').onclick();
  assert.ok(!find('Allow auto-send'));
  assert.ok(!sheet.find(e=>String(e.textContent).startsWith('Auto-send speech')));
- assert.equal(sheet.find(e=>e.className==='voice-mode')?.textContent,'Converse');
+ assert.equal(sheet.find(e=>e.title==='End call')?.title,'End call');
  await wait(()=>state.mode.mode==='listen'&&state.mode.generation>0);
+ if(scenario==='notify'||scenario==='notify-peer'){
+  const row={name,...identity};
+  history.showLatest=()=>{state.latest=true};
+  context.OrreryMobileIdentity={roster:()=>[row]};
+  context.history.replaceState=()=>{context.location.hash=''};
+  const tap=()=>{
+   context.location.hash='#notify='+row.name;
+   context.OrreryMobileTerminal.restore();
+   assert.equal(context.location.hash,'');
+  };
+  const input=doc.querySelector('#terminal-text');
+  input.value='Still writing';input.oninput();
+  const previews=calls.filter(c=>c.op==='preview').length;
+  if(peer){
+   context.OrreryMobileProfile.target=()=>null;
+   tap();
+   assert.ok(!find('End call'));
+   assert.equal(context.OrreryMobileTerminal.current(),name);
+   console.log(harness,'remote notification converse ok');
+   return;
+  }
+  state.question={token:'q',title:'Which?',body:'Which?',draft_empty:true,multiple:false,choices:[{id:1,label:'One'}]};
+  tap();
+  assert.ok(find('End call'),'the same notification must keep Converse open');
+  assert.ok(state.latest);
+  await wait(()=>calls.filter(c=>c.op==='preview').length>previews);
+  await delay(0);
+  assert.ok(find('End call'));
+  assert.equal(calls.filter(c=>c.op==='preview').at(-1).body.choice,target.choice);
+  assert.equal(doc.querySelector('#terminal-text').value,'Still writing');
+  assert.equal(calls.filter(c=>c.op==='targets').length,1);
+  assert.ok(!track.stopped);
+  if(fresh)row.mail_agent_id++;
+  else row.name='Other';
+  tap();
+  assert.ok(!find('End call'),'a different recipient must not inherit the call');
+  console.log(harness,'notification converse ok');
+  return;
+ }
  if(scenario==='converse'){
-  find('End voice').onclick();
+  end();
   console.log(harness,peer?'peer':'local','converse ok');
   return;
  }
  if(scenario==='fold'||scenario==='compact'){
   const compose=context.OrreryMobileComposer;
-  assert.ok(find('End voice'));
+  assert.ok(ending());
   if(scenario==='fold')compose.fold(true);else compose.setCompact(true);
   assert.ok(track.stopped,'compact/fold must synchronously stop the track');
   pcm();
   const count=state.streams;
-  find('Start voice').onclick();
+  find('Dictation').onclick();
   await delay(50);
   assert.equal(state.streams,count);
   assert.ok(!calls.some(c=>['prepare','commit'].includes(c.op)));
   return;
  }
  const sentGeneration=state.mode.generation;
+ if(hand){
+  const field=()=>doc.querySelector('#terminal-text'),clean=text=>text.replace(/ \[Voice [a-f0-9]{8} · [^\]]*\]/,'');
+  const texts=()=>calls.filter(c=>c.op==='prepare').map(c=>clean(c.body.text));
+  const commits=()=>calls.filter(c=>c.op==='commit').length;
+  const live=()=>{
+   assert.ok(!track.stopped,'The microphone must stay open');
+   assert.equal(sheet.find(e=>e.title==='End call')?.title,'End call');
+  };
+  const type=text=>{const f=field();f.value=text;f.oninput()};
+  const picker=()=>{
+   sheet.find(e=>e.refreshAttachmentPicker)?.refreshAttachmentPicker();
+   return sheet.find(e=>e.id==='terminal-image-file');
+  };
+  const photo=()=>{
+   const input=picker();input.files=[{name:'photo.png',type:'image/png',size:3}];input.onchange();
+  };
+  const attached=()=>sheet.find(e=>e.className==='reader-image');
+  const review=()=>doc.querySelector('#terminal-review').onclick();
+  const confirm=()=>sheet.find(e=>e.className?.includes('terminal-confirm')).onclick();
+  const byHand=async()=>{const n=commits();review();await wait(()=>sheet.find(e=>e.className?.includes('terminal-confirm')));live();confirm();await wait(()=>commits()===n+1)};
+  // The reply is read to its end, then the microphone listens again.
+  const readAloud=async()=>{
+   await wait(()=>state.plays===1);
+   assert.equal(state.spoken,'tts:say:Preston:Offline mode works.');
+   for(let i=1;i<=3;i++){state.source.onended();await wait(()=>i===3?state.mode.mode==='listen':state.plays===i+1)}
+   await delay(400);assert.equal(state.sent.filter(x=>x.startsWith('tts:say:')).length,1,'Read once');
+   live();
+  };
+  await wait(()=>picker()&&!picker().disabled);
+  const marker=n=>"[image: '/work/photo-"+n+".png']";
+  if(scenario==='hand-text'||scenario==='hand-image'||scenario==='hand-both'){
+   const written=scenario!=='hand-image',pictured=scenario!=='hand-text';
+   if(written)type('Look at this');
+   if(pictured){photo();await wait(attached)}
+   live();
+   await byHand();
+   assert.deepEqual(texts(),[[written&&'Look at this',pictured&&marker(1)].filter(Boolean).join(' ')],'Exactly what was reviewed');
+   await readAloud();
+   pcm();await wait(()=>commits()===2);
+   assert.equal(texts()[1],'Check offline mode','Speech after it goes alone');
+  }else if(scenario==='hand-words'){
+   photo();await wait(attached);
+   pcm();await wait(()=>commits()===1);
+   assert.deepEqual(texts(),['Check offline mode '+marker(1)]);
+   assert.match(calls.find(c=>c.op==='prepare').body.text,/^Check offline mode \[Voice [a-f0-9]{8} · [^\]]*\] \[image: '\/work\/photo-1\.png'\]$/);
+   assert.ok(!attached());
+   await readAloud();
+   pcm();await wait(()=>commits()===2);
+   assert.equal(texts()[1],'Check offline mode','The image goes once');
+  }else if(scenario==='hand-removed'){
+   photo();await wait(attached);
+   sheet.find(e=>e.className?.includes('reader-image-remove')).onclick();
+   pcm();await wait(()=>commits()===1);
+   assert.deepEqual(texts(),['Check offline mode']);
+  }else if(scenario==='hand-choosing'||scenario==='hand-failed'){
+   if(scenario==='hand-choosing')picker().onclick();
+   else{state.uploadFailed=true;photo();await wait(()=>calls.filter(c=>c.op==='image'&&c.body.image).length===1);await delay(30);state.uploadFailed=false}
+   pcm();
+   await wait(()=>field().value==='Check offline mode');
+   await wait(()=>sheet.find(e=>e.textContent==='Not sent · Added to your message'));
+   await delay(400);
+   assert.equal(commits(),0,'Nothing goes by itself');assert.deepEqual(texts(),[]);live();
+   photo();await wait(attached);
+   await byHand();
+   assert.deepEqual(texts(),['Check offline mode '+marker(1)]);
+   await readAloud();
+  }else if(scenario==='hand-nearby'){
+   // Voices nearby while a photo is chosen. The agent works, or their words
+   // come only after the photo. They still never go by themselves.
+   state.working=true;picker().onclick();
+   pcm();await delay(500);
+   picker().oncancel();
+   assert.equal(field().value,'Check offline mode');
+   type('');picker().onclick();
+   // The sound is heard now, and recognized after the photo is attached.
+   const {generation}=state.mode,late=new Uint8Array(641);late[0]=1;
+   const send=state.ws.send;state.ws.send=()=>{};
+   for(let i=0;i<5;i++)state.port.onmessage({data:{generation,pcm:late.buffer,level:.1}});
+   state.ws.send=send;
+   photo();await wait(attached);
+   state.working=false;
+   await state.ws.onmessage({data:JSON.stringify({generation,text:'Talk nearby'})});
+   await wait(()=>field().value==='Talk nearby');await delay(500);
+   assert.deepEqual(texts(),[]);assert.ok(attached());live();
+   // Words after that go as before.
+   type('');pcm();await wait(()=>commits()===1);
+   assert.deepEqual(texts(),['Check offline mode '+marker(1)]);
+  }else if(scenario==='hand-uploading'){
+   let done;state.uploading=new Promise(resolve=>done=resolve);
+   photo();await wait(()=>calls.some(c=>c.op==='image'&&c.body.image));
+   pcm();await delay(400);assert.equal(commits(),0);live();
+   done();
+   await wait(()=>commits()===1);
+   assert.deepEqual(texts(),['Check offline mode '+marker(1)]);
+  }else if(scenario==='hand-meanwhile'){
+   // Speech during the review and the send waits, and goes once.
+   let done;state.committing=new Promise(resolve=>done=resolve);
+   type('Look at this');review();
+   await wait(()=>sheet.find(e=>e.className?.includes('terminal-confirm')));
+   pcm();await delay(400);assert.deepEqual(texts(),['Look at this']);
+   confirm();await wait(()=>commits()===1);
+   await delay(400);assert.deepEqual(texts(),['Look at this']);
+   state.committing=null;done();
+   await readAloud();
+   await wait(()=>commits()===2);
+   assert.deepEqual(texts(),['Look at this','Check offline mode']);live();
+  }else if(scenario==='hand-queued'){
+   // The agent works, so its own terminal queues the message.
+   state.working=true;type('Look at this');review();
+   await wait(()=>sheet.find(e=>e.className?.includes('terminal-confirm')));
+   confirm();await wait(()=>calls.some(c=>c.op==='queue'&&c.body.action==='queue'));
+   state.working=false;
+   await readAloud();
+   assert.equal(commits(),0);
+  }else if(scenario==='hand-refused'){
+   state.result='refused';photo();await wait(attached);type('Look at this');
+   await byHand();
+   await wait(attached);assert.equal(field().value,'Look at this');live();
+   pcm();await wait(()=>field().value==='Look at this Check offline mode');
+   assert.equal(commits(),1);
+  }else if(scenario==='hand-unknown'){
+   state.result='unknown';type('Look at this');
+   await byHand();
+   await wait(()=>calls.some(c=>c.op==='commit'));await delay(50);live();
+   // As after speech: it is never sent again, and the next words go once.
+   state.result=null;pcm();await wait(()=>commits()===2);await delay(400);
+   assert.deepEqual(texts(),['Look at this','Check offline mode']);live();
+  }else if(scenario==='hand-hidden'){
+   // The page is hidden before the result, so the delivery is unknown.
+   let done;state.committing=new Promise(resolve=>done=resolve);
+   type('Look at this');review();await wait(()=>sheet.find(e=>e.className?.includes('terminal-confirm')));
+   confirm();await wait(()=>commits()===1);
+   const opened=state.ws,show=on=>{doc.hidden=!on;listeners.visibilitychange.forEach(f=>f())};
+   show(false);await delay(50);state.committing=null;done();show(true);
+   for(let i=0;i<300&&!(state.ws!==opened&&state.mode.mode==='listen'&&sheet.find(e=>e.textContent==='Ready'));i++)await delay(10);
+   assert.ok(!sheet.find(e=>e.textContent==='Paused'));assert.ok(ending());
+   pcm();await wait(()=>commits()===2);
+   assert.deepEqual(texts(),['Look at this','Check offline mode']);
+  }else if(scenario==='hand-question'){
+   type('Two');
+   state.question={token:'q',title:'Which?',draft_empty:true,multiple:false,choices:[{id:1,label:'One'}]};
+   await context.testPoll();
+   live();assert.equal(field().value,'Two','A question keeps the call and the message');
+   // An answer by touch goes as an answer, and the call goes on.
+   const host=new Element(),before=doc.querySelector;doc.querySelector=s=>s==='.reader-question'?host:before(s);
+   type('');await context.testPoll();host.find(e=>e.dataset?.choice===1).onclick();
+   await wait(()=>sheet.find(e=>e.className?.includes('terminal-confirm')));live();
+   assert.equal(calls.filter(c=>c.op==='prepare').at(-1).body.question.choice,1);
+   state.question=undefined;confirm();await wait(()=>commits()===1);await context.testPoll();live();end();return;
+  }else assert.fail(scenario);
+  await delay(400);
+  const wires=calls.filter(c=>c.op==='prepare').map(c=>c.body.text);
+  assert.equal(new Set(wires).size,wires.length,'No message twice');
+  if(state.mode.mode!=='listen')find('Interrupt playback')?.onclick();
+  end();
+  return;
+ }
+ if(scenario?.startsWith('moved')){
+  // The agent goes on with another model, in another pane and with another company's record.
+  const last=scenario==='moved'?'same':scenario.slice(6),host=context.modelSwitchHost,streams=state.streams;
+  const conversation=sheet.find(e=>e.title==='End call'),opened=state.ws;assert.ok(conversation);
+  context.fetchIdentity={...identity,mail_agent_id:last==='other'?10:9};
+  state.moving=true;host.leave(name);
+  await wait(()=>track.stopped);
+  r.recordConfirmed=false;r.recordVersion++;
+  pcm();
+  for(let i=0;i<4;i++){state.elapsed=(state.elapsed||0)+9000;await delay(600)}   // The switch takes 36 seconds.
+  assert.ok(find('End call'),'the call waits');assert.ok(!sheet.find(e=>e.textContent==='Recipient changed'));
+  assert.equal(state.streams,streams,'the microphone stays closed');
+  Object.assign(target,{choice:'e'.repeat(64),revision:'f'.repeat(64)});
+  state.moving=false;host.landed({key:name,identity,relay:''},true,{from:{},value:{},label:''});
+  await delay(300);r.provider='Another';r.recordVersion++;r.recordConfirmed=true;
+  if(last==='other'){
+   await wait(()=>sheet.find(e=>e.textContent==='Recipient changed'));
+   assert.ok(!find('End call'));assert.equal(state.streams,streams);
+  }else{
+   await wait(()=>state.ws!==opened&&state.mode.mode==='listen'&&sheet.find(e=>e.textContent==='Ready'));
+   await context.testPoll();
+   assert.ok(find('End call'));assert.ok(!sheet.find(e=>e.textContent==='Recipient changed · Dictation'));
+   pcm();await wait(()=>calls.some(c=>c.op==='commit'));
+   assert.equal(calls.find(c=>c.op==='prepare').body.choice,target.choice);
+   end();
+  }
+  assert.equal(calls.filter(c=>c.op==='prepare'&&c.body.choice!==target.choice).length,0);
+  console.log(harness,'moved converse ok');
+  return;
+ }
  if(scenario==='recipient'){
   context.frameElement={closest:()=>true};
   await context.testPoll();
-  assert.ok(sheet.find(e=>e.textContent==='Recipient changed'));
   assert.ok(track.stopped);
+  state.elapsed=(state.elapsed||0)+11000;
+  await wait(()=>sheet.find(e=>e.textContent==='Recipient changed'));
   assert.ok(!calls.some(c=>c.op==='commit'));
   return;
+ }
+ if(['turn-end','question','approval'].includes(scenario)){
+  const calling=()=>{assert.ok(!track.stopped,'The microphone stays open');assert.ok(find('End call'))};
+  const readOn=async()=>{for(let i=state.plays;i<=3;i++){state.source.onended();await wait(()=>i===3?state.mode.mode==='listen':state.plays===i+1)}};
+  state.working=true;pcm();await delay(50);state.working=false;
+  await wait(()=>state.plays===1);
+  if(scenario==='turn-end'){
+   // The reply is still read when the agent stops working and everything is read again.
+   for(const change of [()=>{state.working=true},()=>{state.working=false;state.activity='wait'},()=>{r.recordConfirmed=false;r.recordVersion++;r.provider=''},
+     ()=>{state.previewFailed=true},()=>{},()=>{state.previewFailed=false;r.recordVersion++;r.provider=harness;r.recordConfirmed=true},()=>{target.revision='e'.repeat(64)}]){
+    change();await context.testPoll();calling();
+   }
+   await context.testPoll(true);calling();await readOn();calling();end();return;
+  }
+  const choices=[{id:1,label:'One'},{id:2,label:'Two'}];
+  if(scenario==='question')state.question={token:'q',title:'Which?',body:'Which?',draft_empty:true,multiple:false,choices};
+  else state.approval={token:'q',state:'ready',kind:'permission',title:'Run?',body:'Run?',choices};
+  await context.testPoll();calling();await readOn();calling();
+  // Spoken words never answer it, and do not wait behind it.
+  const before=calls.filter(c=>['prepare','commit'].includes(c.op)).length;
+  pcm();await wait(()=>sheet.find(e=>e.textContent==='Not sent · Answer on screen'));
+  state.question=state.approval=undefined;await context.testPoll();await delay(1000);calling();
+  assert.equal(calls.filter(c=>['prepare','commit'].includes(c.op)).length,before);
+  assert.equal(doc.querySelector('#terminal-text').value,'');
+  pcm();await wait(()=>calls.filter(c=>c.op==='commit').length===2);end();return;
  }
  if(scenario==='provider'){
   r.provider='Claude';r.recordVersion++;
@@ -429,13 +702,13 @@ async function run(harness,peer,lang){
   pcm();
   await wait(()=>doc.querySelector('#terminal-text').value==='Check offline mode');
   assert.ok(!calls.some(c=>c.op==='commit'));
-  find('End voice').onclick();
+  end();
   return;
  }
  if(scenario==='revision'){
   target.revision='e'.repeat(64);
   await context.testPoll();
-  assert.equal(sheet.find(e=>e.className==='voice-mode')?.textContent,'Converse');
+  assert.equal(sheet.find(e=>e.title==='End call')?.title,'End call');
   assert.ok(!track.stopped);
   pcm();
  }else if(scenario==='history'){
@@ -447,7 +720,7 @@ async function run(harness,peer,lang){
   assert.ok(!calls.some(c=>c.op==='prepare'));
   r.recordVersion++;r.provider=harness;r.recordConfirmed=true;
   await context.testPoll();
-  assert.equal(sheet.find(e=>e.className==='voice-mode')?.textContent,'Converse');
+  assert.equal(sheet.find(e=>e.title==='End call')?.title,'End call');
  }else if(scenario==='preview'){
   state.previewFailed=true;
   await context.testPoll();await context.testPoll();
@@ -509,14 +782,15 @@ async function run(harness,peer,lang){
     await wait(()=>sheet.find(e=>e.textContent==='Waiting to send follow-up'));
     state.elapsed=121000;
    }
-   const note=scenario==='steer-draft'?'Check terminal draft':'Not sent · Check terminal';
+   const note=scenario==='steer-draft'?'Check terminal draft':scenario==='steer-null'?'Not sent · Added to your message':'Not sent · Check terminal';
    await wait(()=>sheet.find(e=>e.textContent===note));
    await delay(450);
    assert.equal(commits(),scenario==='steer-draft'?2:1);
-   assert.ok(find('End voice'));
+   assert.ok(ending());
    assert.ok(!track.stopped);
    if(scenario==='steer-draft'||scenario==='steer-null'){
     const field=doc.querySelector('#terminal-text');
+    if(scenario==='steer-null')assert.equal(field.value,'Manual draft Check offline mode');
     field.value='';field.oninput();
    }
    state.working=false;
@@ -545,7 +819,8 @@ async function run(harness,peer,lang){
    assert.equal(wire.split('[Voice ').length,2,'Only one tag per submission');
   }
   if(scenario==='steer-refused')assert.equal(wires[2],wires[1],'Retain the marker through fallback');
-  find('Interrupt playback').onclick();find('End voice').onclick();
+  if(scenario==='steer-queued')assert.deepEqual(calls.filter(c=>c.op==='queue'&&c.body.action==='queue').map(c=>c.body.text),[wires[1]]);
+  find('Interrupt playback').onclick();end();
   return;
  }
  if(scenario==='prepare'){
@@ -555,9 +830,9 @@ async function run(harness,peer,lang){
   await delay(50);
   assert.ok(!calls.some(c=>c.op==='commit'));
   assert.ok(calls.some(c=>c.op==='cancel'&&c.body.intent==='i'));
-  assert.ok(find('End voice'));
+  assert.ok(ending());
   assert.equal(doc.querySelector('#terminal-text').value,'Check offline mode');
-  find('End voice').onclick();
+  end();
   return;
  }
  if(scenario==='race'){
@@ -595,7 +870,7 @@ async function run(harness,peer,lang){
    state.port.onmessage({data:{generation:state.mode.generation,preRoll:[frame.buffer]}});
    await wait(()=>state.plays===3);
    assert.equal(calls.filter(c=>c.op==='commit').length,2);
-   find('Interrupt playback').onclick();find('End voice').onclick();
+   find('Interrupt playback').onclick();end();
    return;
   }
   state.port.onmessage({data:{generation:state.mode.generation,preRoll:[]}});
@@ -607,7 +882,7 @@ async function run(harness,peer,lang){
   state.source.onended();
   await wait(()=>state.mode.mode==='listen');
   assert.equal(calls.filter(c=>c.op==='commit').length,1);
-  find('End voice').onclick();
+  end();
   return;
  }
  if(scenario==='voice-turns'){
@@ -644,7 +919,7 @@ async function run(harness,peer,lang){
   find('Interrupt playback').onclick();
   find('Dictation').onclick();
   const genBefore=state.mode.generation;
-  find('Converse').onclick();
+  find('Call').onclick();
   await wait(()=>state.mode.generation>genBefore&&state.mode.mode==='listen');
   pcm();
   await wait(()=>state.plays===6);
@@ -653,7 +928,7 @@ async function run(harness,peer,lang){
   assert.ok(preps()[3].includes(VOICE_GUIDANCE));
   assert.ok(!preps()[3].includes(VOICE_INTERRUPTED));
   find('Interrupt playback').onclick();
-  find('End voice').onclick();
+  end();
   console.log('voice-turns ok');
   return;
  }
@@ -663,7 +938,7 @@ async function run(harness,peer,lang){
    assert.equal(calls.find(c=>c.op==='prepare').body.revision,target.revision);
   }
   assert.equal(state.spoken,'tts:say:Preston:Offline mode works.');
-  find('Interrupt playback').onclick();find('End voice').onclick();return;
+  find('Interrupt playback').onclick();end();return;
  }
  assert.equal(calls.filter(c=>c.op==='commit').length,1);
  const preps=calls.filter(c=>c.op==='prepare');
@@ -703,7 +978,7 @@ async function run(harness,peer,lang){
  if(peer){
   doc.hidden=true;
   for(const fn of listeners.visibilitychange)fn();
- }else find('End voice').onclick();
+ }else end();
  assert.ok(track.stopped);
  console.log(harness,peer?'peer':'local','ok');
 }
@@ -834,7 +1109,7 @@ async function runLanguage(){
   const noAec=await session('high',false,extra);
   noAec.find('Voice details').onclick();
   assert.ok(!noAec.sheet.find(e=>e['aria-label']==='Interruption sensitivity'),'Hide sensitivity when AEC cannot be verified');
-  assert.ok(noAec.sheet.find(e=>e.textContent==='Tap the mic to interrupt playback.'));
+  assert.ok(noAec.sheet.find(e=>e.textContent==='Tap the square to interrupt playback.'));
   await noAec.close();
  }
  console.log('sensitivity ok');
@@ -849,7 +1124,7 @@ try{
  else if(scenario==='sensitivity')await runSensitivity();
  else if(scenario==='voice-tag')voiceTagDisplay();
  else if(scenario?.startsWith('kanaria-'))await runKanaria(scenario);
- else if(scenario)await run('codex',false);
+ else if(scenario)await run(process.argv[4]||'codex',scenario==='notify-peer');
  else for(const harness of ['claude','codex','dsh','hermes','antigravity'])for(const peer of [false,true])await run(harness,peer);
 }finally{server.close()}
 process.exit(0);

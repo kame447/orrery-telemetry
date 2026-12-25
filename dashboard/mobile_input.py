@@ -31,7 +31,6 @@ STEER_HEADER='X-ORRERY-Mobile-Steer'
 INSTANCE_IDENTITY_HEADER='X-ORRERY-Mobile-Instance-Identity'
 RECEIPT_HEADER='X-ORRERY-Mobile-Receipt'
 RECEIPT_OPERATIONS=frozenset({'commit','cancel','status'})
-QUEUE_REASON_HEADER='X-ORRERY-Mobile-Queue-Reason'
 STEER_OPERATIONS=frozenset({'capability','prepare','commit','status','cancel'})
 INSTANCE_IDENTITY_OPERATIONS=frozenset({'capability','targets','preview','prepare','commit','cancel',
                                         'status','keys','interrupt','image','file','queue'})
@@ -67,7 +66,7 @@ KEY_ERRORS=frozenset({'input_key_invalid','input_key_rate_limited','input_busy',
 RECEIPT_ERROR=re.compile(r'[a-z][a-z0-9_-]{0,63}\Z')
 SESSION_ACTIONS={'view':{'name'},'exit':{'ticket'},'resume':{'ticket'},
                  'computer_use':{'ticket','value'},'browser_mode':{'ticket','value'},
-                 'permissions':{'ticket','value'},'effort':{'ticket','value'}}
+                 'permissions':{'ticket','value'},'effort':{'ticket','value'},'switch':{'ticket','value'}}
 
 def valid_key(value):
     return isinstance(value,str) and (value in KEYS or
@@ -125,6 +124,7 @@ def request_fields(operation,payload,*,steer=False,instance_identity=False):
                 if (not _matches(MAIL_INSTANCE_ID,payload.get('mail_instance_id')) or type(payload.get('mail_agent_id')) is not int
                         or payload['mail_agent_id']<=0):return False
         elif not _matches(EPOCH,payload.get('ticket')):return False
+        if action=='switch' and not isinstance(payload.get('value'),dict):return False  # The Cockpit checks what is in it.
         if action=='computer_use' and payload.get('value') not in ('off','view','control'):return False
         if action=='browser_mode':
             if not _valid_browser_choice(payload.get('value'), payload):return False
@@ -272,8 +272,8 @@ def _public_target(value,*,proof=True,instance_identity=False):
 def _session_response(value, action):
     base = {'contract', 'epoch', 'ok'}
     if value.get('ok') is False:
-        if (base | {'error'} <= set(value) <= base | {'error', 'stopped'}
-                and isinstance(value['error'], str) and type(value.get('stopped', False)) is bool):
+        if (base | {'error'} <= set(value) <= base | {'error', 'stopped', 'count_only', 'seen'} and value.get('count_only', True) is True
+                and all(isinstance(value.get(key, ''), str) for key in ('error', 'seen')) and type(value.get('stopped', False)) is bool):
             return value
     elif value.get('ok') is True:
         view_fields = base | {'ticket', 'controls', 'can_exit', 'managed_launch'}
@@ -308,6 +308,10 @@ def _session_response(value, action):
         if (action == 'effort' and set(value) == base | {'result', 'value', 'pending'}
                 and value['result'] == 'effort' and type(value.get('pending')) is bool
                 and (value.get('value') is None or _matches(EFFORT, value.get('value')))):
+            return value
+        if (action == 'switch' and set(value) == base | {'result', 'kept', 'total', 'changes', 'whole', 'seen'}
+                and value['result'] in ('checked', 'restarted') and type(value['kept']) is int and isinstance(value['seen'], str)
+                and (value['total'] is None or type(value['total']) is int) and isinstance(value['changes'], list) and type(value['whole']) is bool):
             return value
         if (action in {'computer_use', 'browser_mode', 'permissions', 'resume'} and set(value) == base | {'result', 'warning'}
                 and value['result'] in (('resumed',) if action == 'resume' else ('restarted', 'resumed'))
@@ -380,7 +384,8 @@ class InputClient:
             current_epoch=self.epoch
             instance_identity_flag=self.instance_identity
             identity_active=instance_identity_flag or self.identity_epoch_active
-            allow_identity=instance_identity_flag
+            # Session controls carry no identity header; the cockpit checks their agent itself.
+            allow_identity=instance_identity_flag and operation in INSTANCE_IDENTITY_OPERATIONS
             if ((steer and operation not in STEER_OPERATIONS)
                     or (instance_identity and operation not in INSTANCE_IDENTITY_OPERATIONS)
                     or not request_fields(operation,payload,steer=steer,instance_identity=allow_identity)):
@@ -480,8 +485,9 @@ class InputClient:
                     valid=set(value)=={'contract','epoch','native_queue'} and value['native_queue'] is True
                 else:
                     valid=set(value)=={'contract','epoch','state'} and value['state'] in ('accepted','refused','drafted','unknown')
-                    if not valid and set(value)=={'contract','epoch','state','error'} and value['state']=='refused':
-                        valid=isinstance(value['error'],str) and RECEIPT_ERROR.fullmatch(value['error']) is not None
+                    if payload['action']=='queue' and value.get('state')=='refused' and 'error' in value:
+                        valid=(set(value)=={'contract','epoch','state','error'}
+                               and _matches(RECEIPT_ERROR,value['error']))
                 if not valid:raise InputUnavailable('input_response_invalid')
                 return value
             if operation=='session':
@@ -662,7 +668,8 @@ class InputClient:
             if steer:headers[STEER_HEADER]='1'
             if instance_identity and operation in INSTANCE_IDENTITY_OPERATIONS:headers[INSTANCE_IDENTITY_HEADER]='1'
             if operation in RECEIPT_OPERATIONS:headers[RECEIPT_HEADER]='1'
-            if operation=='queue':headers[QUEUE_REASON_HEADER]='1'
+            # Old adapters reject the commit receipt header on queue, but ignore new headers.
+            if operation=='queue':headers['X-ORRERY-Mobile-Queue-Reason']='1'
             if operation=='capability':
                 headers.update({'X-ORRERY-Mobile-Session-Controls':'1','X-ORRERY-Mobile-Session-Resume':'1',
                                 'X-ORRERY-Mobile-Viewport':'1',INSTANCE_IDENTITY_HEADER:'1'})

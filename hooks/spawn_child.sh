@@ -1532,7 +1532,7 @@ codex_child_environment_exports_quoted() {
         case "${setting%%=*}" in
             PROJECT_KEY|AGENTSTACK_PROJECT_KEY|AGENTSTACK_HOME|AGENTSTACK_HOOKS_DIR|AGENTSTACK_RUNTIME_DIR|\
             AGENTSTACK_MCP_URL|AGENTSTACK_MAIL_ENV|AGENTSTACK_MAIL_HTTP_BEARER_MODE|\
-            AGENTSTACK_PYTHON|AGENTSTACK_CHILD_RESUME_RETENTION_DAYS|CODEX_HOME|CODEX_SHARED_CODEX_DIR|AGENTSTACK_NAMED_CODEX_CHILD)
+            AGENTSTACK_PYTHON|AGENTSTACK_CHILD_RESUME_RETENTION_DAYS|AGENTSTACK_CODEX_BIN|CODEX_HOME|CODEX_SHARED_CODEX_DIR|AGENTSTACK_NAMED_CODEX_CHILD)
                 printf -v assignment 'export %s=%q; ' "${setting%%=*}" "${setting#*=}"
                 exports+="$assignment"
                 ;;
@@ -3370,7 +3370,7 @@ claude_prompt_head() {
 # transcript appends, until the first turn ends or the session does.
 claude_watch_initial_task() {
     local child_name="$1" parent_name="$2" token_file="$3" prompt_text="$4"
-    # Off only where nothing real is launched (the test suite sets it).
+    # Off for a model switch, which continues a conversation, and in the test suite.
     [[ "${AGENTSTACK_CHILD_START_CHECK:-1}" == 0 ]] && return 0
     # The watch tells the parent whether the child took up its task. A
     # standalone child has no parent and is not asked to report, so a first
@@ -3700,7 +3700,7 @@ prepare_harness_child_state() {
 }
 
 start_harness_child() {
-    local prompt="$TASK" tools_prompt prompt_file command tools_spec="$CHILD_TOOLS_SPEC"
+    local prompt="$TASK" tools_prompt prompt_file launch command tools_spec="$CHILD_TOOLS_SPEC"
     local native_args=()
     if [[ "$EMBED_TASK" == true ]]; then prompt="$EMBEDDED_TASK_PROMPT"; fi
     if [[ "$STANDALONE" != true && "$EMBED_TASK" != true ]]; then
@@ -3726,16 +3726,16 @@ start_harness_child() {
     [[ -z "$DSH_APPROVAL_MODE" ]] || native_args+=(--dsh-approval-mode "$DSH_APPROVAL_MODE")
     [[ -z "$HARNESS_URL_INDEX" ]] || native_args+=(--url-index "$HARNESS_URL_INDEX")
     [[ -z "$HARNESS_URL_KEY" ]] || native_args+=(--url-key "$HARNESS_URL_KEY")
-    HARNESS_STATE="$("${AGENTSTACK_PYTHON:-python3}" "$HARNESS_HELPER" prepare \
+    launch="$("${AGENTSTACK_PYTHON:-python3}" "$HARNESS_HELPER" launch \
         --runtime-dir "$RUNTIME_DIR" --agent-name "$CHILD_NAME" --project-key "$PROJECT_KEY" \
         --harness "$HARNESS" --backend "$HARNESS_BACKEND" --model "$CHILD_MODEL" \
         --generation "$CHILD_REGISTRATION_GENERATION" --cwd "$WORK_DIR" --parent-agent "${PARENT_NAME:-}" \
         --standalone "$([[ "${STANDALONE:-false}" == true ]] && echo 1 || echo 0)" \
         --mcp-config "$CHILD_MCP_CONFIG" --manifest "${AGENTSTACK_MANAGED_SPAWN_CONFIG:-}" \
-        --prompt-file "$prompt_file" --tools "$tools_spec" ${native_args[@]+"${native_args[@]}"})" || return 1
+        --prompt-file "$prompt_file" --tools "$tools_spec" ${native_args[@]+"${native_args[@]}"})" || { rm -f "$prompt_file"; return 1; }
     rm -f "$prompt_file"
-    command="$("${AGENTSTACK_PYTHON:-python3}" "$HARNESS_HELPER" command \
-        --state "$HARNESS_STATE" --agent-name "$CHILD_NAME" --runtime-dir "$RUNTIME_DIR")" || return 1
+    HARNESS_STATE="${launch%%$'\n'*}"
+    command="${launch#*$'\n'}"
     HARNESS_START_PENDING=true
     tmux new-session -d -s "$CHILD_NAME" -c "$WORK_DIR" \
         "${TMUX_ENV_ARGS[@]}" "unset NO_COLOR; unset AGENTSTACK_AUTO_OPEN_CHILD; $command" || return 1

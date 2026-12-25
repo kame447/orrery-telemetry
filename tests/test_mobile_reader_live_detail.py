@@ -5,7 +5,7 @@ from mobile_reader_browser import phone
 REFRESH = "document.dispatchEvent(new Event('visibilitychange'))"
 DETAIL = "document.querySelector('.reader-detail')"
 def row(label):
-    selector = json.dumps(f'[aria-label="{label}"] .reader-detail-value')
+    selector = json.dumps(f'[aria-label^="{label}"] .reader-detail-value')
     return f"{DETAIL}.querySelector({selector})?.textContent"
 def setup(phone):
     _, js, wait, state = phone
@@ -98,7 +98,7 @@ def test_workspace_open_detail_receives_parent_snapshot(phone):
     detail = "reader('SampleAgent').querySelector('.reader-detail')"
     wait(detail+".hasAttribute('data-open')")
     def frame_row(label):
-        return detail+".querySelector("+json.dumps(f'[aria-label="{label}"] .reader-detail-value')+")?.textContent"
+        return detail+".querySelector("+json.dumps(f'[aria-label^="{label}"] .reader-detail-value')+")?.textContent"
     assert js(frame_row('Computer use')) == 'Control'
     a.update(model='fixture-b',model_display='Fixture B',computer_use='off',browser_use=False,browser_mode='off')
     js(REFRESH)

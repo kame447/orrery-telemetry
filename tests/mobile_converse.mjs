@@ -8,7 +8,7 @@ const source=name=>readFileSync(new URL('../dashboard/mobile/'+name,import.meta.
 const voice=source('reader_voice.js'),conversation=source('conversation.js');
 const START=Date.parse('2030-01-01T10:00:00Z');
 
-export function phone({page=40,poll=5000,steps=false,marks=false,provider=''}={}){
+export function phone({page=40,poll=5000,steps=false,marks=false,provider='',agent:userAgent='',sinks=''}={}){
  let now=START,serial=0;
  const timers=new Map(),log=[],heard=[],started=[],sent=[],record=[],commands=[];
  const setTimeout=(f,ms=0)=>{timers.set(++serial,{at:now+Math.max(0,ms),f});return serial};
@@ -103,52 +103,64 @@ export function phone({page=40,poll=5000,steps=false,marks=false,provider=''}={}
    }else if(data==='tts:next'){if(!clips.length)heard.push(text);clip()}
   }
  }
- let microphones=0,locks=0,blocked=false;
+ let microphones=0,locks=0,blocked=false,silent=0,heardBy=null,track=null,opened=0,denied='',muted=false,devices=['Speakerphone','Headset earpiece'],asking=false,buzzes=0;const tones=[];const stops=[];
+ // The output takes the volume for calls only if a microphone is open when it opens.
+ // It closes after 35 s without sound, and opens again for the next one.
+ const order=[],volumes=[];let output=null;
+ const openOutput=()=>{output={volume:microphones?'call':'media',at:now}};
  const open=()=>{
-  microphones++;let live=true;
-  const track={getSettings:()=>({echoCancellation:true}),stop(){if(live)microphones--;live=false}};
+  opened++;if(denied)throw Object.assign(Error(),{name:denied});
+  microphones++;order.push('microphone');let live=true;
+  track={muted,getSettings:()=>({echoCancellation:true}),stop(){if(live)microphones--;live=false}};
   return {getTracks:()=>[track],getAudioTracks:()=>[track]};
  };
- const listeners={},on=(name,f)=>(listeners[name]??=[]).push(f),fire=name=>{for(const f of listeners[name]||[])f()};
+ const listeners={},on=(name,f)=>(listeners[name]??=[]).push(f),fire=name=>{for(const f of listeners[name]||[])f({type:name})};
  const saved=new Map();
  const page_={localStorage:{getItem:key=>saved.get(key)??null,setItem:(key,value)=>saved.set(key,value)},
   document:{hidden:false,createElement:()=>new Element(),addEventListener:on},
-  navigator:{mediaDevices:{getUserMedia:async()=>open()},
+  navigator:{userAgent,vibrate(){buzzes++},mediaDevices:{getUserMedia:async()=>open(),addEventListener:on,
+   enumerateDevices:async()=>devices.map(label=>({kind:'audioinput',label})),
+   removeEventListener(name,f){listeners[name]=listeners[name]?.filter(x=>x!==f)}},
    wakeLock:{request:async()=>{locks++;return {release:async()=>{locks--}}}},languages:['ja']},location:{host:'reader',protocol:'https:'},
   isSecureContext:true,addEventListener:on,crypto:globalThis.crypto,setTimeout,clearTimeout,Date:Clock,WebSocket,
   ArrayBuffer,DataView,Uint8Array,console,
   AudioContext:class{
-   get state(){return blocked?'suspended':'running'}audioWorklet={addModule:async()=>{}};constructor(){context=this}
-   get currentTime(){return (now-START)/1000}
-   resume(){return blocked?new Promise(()=>{}):Promise.resolve()}async close(){}createMediaStreamSource(){return {connect(){},disconnect(){}}}
+   get state(){return blocked||this.silent&&sinks==='stuck'?'suspended':'running'}audioWorklet={addModule:async()=>{}};constructor(options){this.silent=options?.sinkId?.type==='none';if(this.silent){if(sinks==='refused')throw Error('refused');silent++;return}context=this;order.push('output');openOutput()}
+   get currentTime(){return (now-START)/1000+(this.silent?500:0)}get outputLatency(){return .1}
+   resume(){return blocked||this.silent&&sinks==='stuck'?new Promise(()=>{}):Promise.resolve()}async close(){if(this.silent)silent--}createMediaStreamSource(){heardBy=this.silent?'silent':'output';return {connect(){},disconnect(){}}}
    async decodeAudioData(data){return {data}}
+   createOscillator(){const tone={connect(){},frequency:{},start:()=>tones.push(tone.frequency.value),stop(){}};return tone}
+   createGain(){return {connect(){},gain:{setValueAtTime(){},linearRampToValueAtTime(){}}}}
    createBufferSource(){
     let done;
     return {connect(){},stop(){clearTimeout(done);source=null},playbackRate:{value:1},
      start(_,offset){
+      if(now-output.at>35000)openOutput();output.at=now;volumes.push(output.volume);
       source=this;const seconds=Math.max(1,this.buffer.data.sentence.length/10);
-      done=setTimeout(()=>{source=null;this.onended?.()},(seconds-offset)*1000);
+      done=setTimeout(()=>{if(blocked)return;source=null;this.onended?.()},(seconds-offset)*1000);
      }};
    }
   },
-  AudioWorkletNode:class{constructor(){port=this.port={postMessage:data=>{capture=data}}}connect(){}disconnect(){}}};
+  AudioWorkletNode:class{constructor(on){this.context=on;port=this.port={postMessage:data=>{capture=data;if(data.stoppedAt!==undefined)stops.push(data.stoppedAt-on.currentTime)}}}connect(){}disconnect(){}}};
  // slice() on the clip must keep its sentence.
  ArrayBuffer.prototype.slice=new Proxy(ArrayBuffer.prototype.slice,{apply(f,self,args){
   const copy=Reflect.apply(f,self,args);copy.sentence=self.sentence;return copy}});
+ if(sinks)page_.AudioContext.prototype.setSinkId=()=>{};
  page_.window=page_;vm.createContext(page_);vm.runInContext(voice,page_);
- let play=null,recipient='here',visits=0;
+ let play=null,recipient='here',visits=0,ready=true;
  const ui=page_.OrreryReaderVoice.create({
-  target:()=>page_.document.hidden?'':recipient+visits,identity:()=>recipient,ready:()=>true,recipient:()=>'Atlas',draft:()=>true,working:()=>working,canSteer:()=>steer,
+  target:()=>page_.document.hidden||!recipient?'':recipient+visits,identity:()=>recipient,ready:()=>ready,asking:()=>asking,recipient:()=>'Atlas',draft:()=>true,working:()=>working,canSteer:()=>steer,
   historyAt:()=>historyAt,reply:(item,late)=>reader.voiceReply(item,late),
   playback:factory=>{play=factory},
-  async send(body,current,wire,steered){
-   const item={text:wire,owner:root,before:new Set(reader.latestPage.map(e=>e.id)),tailId:reader.latestPage.at(-1)?.id,
-    commitMs:now};
-   sent.push(body);
-   const wait=()=>working&&!steered?setTimeout(wait,500):take(wire);
-   setTimeout(wait,400);
-   return item;
-  }});
+  send:async(body,current,wire,steered)=>submit(body,wire,steered)});
+ function submit(body,wire,steered,merged){
+  const item={text:wire,owner:root,before:new Set(reader.latestPage.map(e=>e.id)),tailId:reader.latestPage.at(-1)?.id,
+   commitMs:now};
+  sent.push(body);
+  const wait=()=>working&&!steered?setTimeout(wait,500):take(wire);
+  if(!merged)setTimeout(wait,400);
+  return item;
+ }
  let steer=false;
  const dock=new Element(),row=new Element();ui.mount(dock,row);
  const find=(node,title)=>node.title===title?node:node.children?.map(x=>find(x,title)).find(Boolean);
@@ -162,17 +174,28 @@ export function phone({page=40,poll=5000,steps=false,marks=false,provider=''}={}
   setTimeout(hear,20);
  })();
  const sound=async(ms,on=1)=>{voiced=on;await pass(ms);voiced=0};
+ // What the browser says about the microphone.
+ const mic=type=>{
+  if(type==='devicechange')return fire(type);
+  if(type!=='ended')track.muted=type==='mute';
+  track['on'+type]?.({type});
+ };
  return {
-  pass,agent,log,heard,started,sent,record,sound,write,commands,
+  mic,tones,look(){ui.check()},leave(){ui.close('Recipient changed','reader')},get buzzes(){return buzzes},set asking(v){asking=v},set devices(v){devices=v},set denied(v){denied=v},set muted(v){muted=v},get opened(){return opened},
+  pass,agent,log,order,volumes,heard,started,sent,record,sound,write,commands,
   get screen(){return texts(dock)},
+  has:title=>!!(find(dock,title)||find(row,title)),
   tell:value=>listen(JSON.stringify({generation:capture.generation,...value})),
   get play(){return play},get now(){return now-START},get speaking(){return !!source},get active(){return ui.active()},
+  get heardBy(){return heardBy},get silent(){return silent},stops,
   get microphones(){return microphones},get locks(){return locks},get connections(){return connections.length},
-  set online(v){online=v},set history(v){history=v},set blocked(v){blocked=v},set recipient(v){recipient=v},click,
+  // A message sent by hand. mobile.js reports it once the terminal has it.
+  hand(text,merged){const item=submit(text,text,false,merged);reader.voiceTyped(item);ui.follow(item)},
+  set online(v){online=v},set history(v){history=v},set blocked(v){blocked=v},set recipient(v){recipient=v},set ready(v){ready=v},click,
   drop(){socket.drop()},
   hide(){page_.document.hidden=true;historyAt=null;fire('visibilitychange')},
   show(){page_.document.hidden=false;visits++;fire('visibilitychange')},set steer(v){steer=v},set page(v){page=v},set older(v){older=v},
-  async open(){click('Start voice');await pass(100);click('Converse');await pass(100)},
+  async open(){click('Call');await pass(1000)},
   // Talk for a moment. The gateway answers with the words, or with nothing for noise.
   async talk(words,ms=1000,recognition=500){
    await sound(ms);await sound(1000+recognition,0);
@@ -192,6 +215,235 @@ export function phone({page=40,poll=5000,steps=false,marks=false,provider=''}={}
 }
 
 const cases={
+ // An end that nobody asked for leaves its cause in the record.
+ async closed_why(){
+  const ends={cockpit:p=>p.tell({error:'x'})};
+  for(const [why,end] of Object.entries(ends)){
+   const p=phone();await p.open();p.agent.plan([[2400,'say','One. Two. A last long sentence.']]);
+   await p.talk('How is it?');await p.until(()=>p.speaking);await p.pass(500);p.log.length=0;
+   end(p);await p.pass(1000);assert.ok(!p.active,why);
+   assert.deepEqual(p.log.map(x=>x[1]),['session_error','closed_'+why,'unread_closed'],why);
+  }
+ },
+ // The Reader cannot tell for a moment who the call is with: it waits with a closed microphone.
+ async lost_recipient(){
+  // Off the screen meanwhile: the ten seconds count from the next look.
+  const q=phone();await q.open();q.recipient='';await q.pass(1000);q.hide();await q.pass(60000);q.show();await q.pass(2000);
+  q.recipient='here';await q.pass(8000);assert.deepEqual([q.active,q.microphones],[true,1]);
+  for(const [away,back] of [[300,'here'],[7000,'here'],[3000,'other'],[60000,'here']]){
+   const p=phone();await p.open();p.agent.plan([[2400,'say','One. Two. A last long sentence.']]);
+   await p.talk('How is it?');await p.until(()=>p.speaking);await p.pass(500);
+   p.recipient='';await p.pass(400);assert.deepEqual([p.microphones,p.speaking],[0,false]);await p.pass(away-400>0?away-400:0);
+   p.recipient=back;await p.pass(30000);
+   const stays=back==='here'&&away<10000;
+   assert.deepEqual([p.active,p.heard,p.microphones],[stays,stays?['One. Two. A last long sentence.']:[],stays?1:0],away+back);
+   if(!stays)assert.ok(p.screen.includes('Recipient changed'));
+  }
+ },
+ // Whatever happens to the microphone, the call stays, the whole reply is read, and
+ // the row never says that it listens while it cannot.
+ async microphone(){
+  const android='Mozilla/5.0 (Linux; Android 15) Chrome/140',iphone='Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)';
+  const listens=p=>p.screen.some(x=>x==='Ready'||x==='Listening');
+  const talk=async(options={})=>{
+   const p=phone({agent:android,sinks:'work',...options});await p.open();p.agent.plan([[2400,'say','One. Two. A last long sentence.'],[3000,'say','More.']]);
+   await p.talk('How is it?');await p.until(()=>p.speaking);await p.pass(500);p.log.length=0;return p;
+  };
+  const words=p=>p.log.map(x=>x[1]),all=['One. Two. A last long sentence.','More.'];
+  for(const agent of [android,iphone]){
+   // Another device appears: nothing stops.
+   let p=await talk({agent});p.mic('devicechange');await p.pass(20000);
+   assert.deepEqual([p.heard,p.started,words(p),p.opened],[all,all,['device_changed'],1]);assert.ok(listens(p));
+   // A short silence: the reply goes on, and the same microphone listens again.
+   p=await talk({agent});p.mic('mute');assert.ok(p.speaking);await p.pass(20000);
+   assert.deepEqual([p.heard,p.opened],[all,1]);assert.ok(p.active&&!listens(p)&&p.screen.includes('Paused'));
+   p.mic('unmute');assert.ok(listens(p));assert.deepEqual(words(p),['mic_muted','mic_back']);
+   await p.pass(120000);assert.ok(p.active&&listens(p));assert.equal(p.opened,1);
+   p.agent.plan([[2400,'say','Still here.']]);await p.talk('And now?');await p.pass(20000);assert.equal(p.heard.at(-1),'Still here.');
+   // A long one: a touch brings it back. Nothing opens by itself, and no microphone stays open.
+   p.mic('mute');await p.pass(600000);assert.deepEqual([p.opened,p.microphones,p.connections],[1,0,1]);assert.ok(p.active&&p.screen.includes('Tap to continue'));
+   p.click('Continue call');await p.pass(5000);assert.deepEqual([p.opened,p.microphones],[2,1]);assert.ok(listens(p));
+   // The microphone ends: a new one opens once, and the reply is read.
+   p=await talk({agent});p.mic('ended');await p.pass(70000);
+   assert.deepEqual(p.heard,all);assert.deepEqual([p.opened,p.microphones],[2,1]);assert.ok(listens(p));assert.deepEqual(words(p),['paused_microphone','resumed','reply_resumed']);
+   p.mic('ended');await p.pass(1000);assert.ok(listens(p));                 // Much later: once more.
+  }
+  // A silent microphone does not cut a long line of replies off between two of them.
+  const lines=Array.from({length:12},(_,i)=>'Reply number '+i+' has some words in it.');
+  let p=phone({agent:iphone});await p.open();p.agent.plan(lines.map(x=>[1500,'say',x]));await p.talk('How is it?');await p.until(()=>p.speaking);
+  p.mic('mute');await p.pass(120000);assert.deepEqual(p.heard,lines);
+  // Safari can stop the output too. Nothing may stay open behind a reply that never ends.
+  p=await talk({agent:iphone});p.blocked=true;p.mic('mute');await p.pass(60000);
+  assert.deepEqual([p.microphones,p.speaking],[0,false]);assert.ok(p.screen.includes('Tap to continue'));
+  p.blocked=false;p.click('Continue call');await p.pass(30000);assert.deepEqual(p.heard,all);
+  // It ends again and again: no loop.
+  p=await talk();p.mic('ended');await p.pass(3000);p.mic('ended');await p.pass(600000);
+  assert.deepEqual([p.opened,p.microphones],[2,0]);assert.ok(p.active&&p.screen.includes('Tap to continue'));
+  // No microphone, or one that another app holds: one attempt, then a touch, and the reply is still there.
+  for(const denied of ['NotFoundError','NotReadableError']){
+   p=await talk();p.denied=denied;p.mic('ended');await p.pass(600000);
+   assert.equal(p.opened,2);assert.ok(p.active&&!listens(p)&&p.screen.includes('Tap to continue'));
+   p.click('Continue call');await p.pass(20000);assert.equal(p.opened,3);
+   p.denied='';p.click('Continue call');await p.pass(30000);assert.deepEqual(p.heard,all);assert.ok(listens(p));
+  }
+  // The permission is gone: a touch says so.
+  p=await talk();p.denied='NotAllowedError';p.mic('ended');await p.pass(5000);assert.ok(!listens(p));
+  p.click('Continue call');await p.pass(1000);assert.ok(!p.active&&p.screen.includes('Allow microphone access in browser settings.'));
+  // A microphone that is already silent when it opens.
+  p=phone({agent:iphone});p.muted=true;await p.open();assert.ok(p.active&&!listens(p));p.mic('unmute');assert.ok(listens(p));
+  // Dictation has nothing to go on with.
+  p=phone();p.click('Dictation');await p.pass(1000);p.mic('ended');assert.ok(!p.active&&p.screen.includes('Microphone stopped. Start again.'));
+ },
+ // A call that stops by itself is heard, felt and read. One that a person ends is not.
+ async notices(){
+  const talk=async(options={})=>{
+   const p=phone(options);await p.open();p.agent.plan([[2400,'say','One. Two. A last long sentence.'],[3000,'say','More.']]);
+   await p.talk('How is it?');await p.until(()=>p.speaking);await p.pass(500);return p;
+  };
+  const shows=(p,...texts)=>{for(const text of texts)assert.ok(p.screen.includes(text),text+' '+JSON.stringify(p.screen))};
+  const ENDED=[660,440],PAUSED=[440,440],QUESTION=[523,784];
+  let p=await talk();p.tell({error:'x'});await p.pass(1000);
+  shows(p,'Call ended','Voice unavailable. Check cockpit.');assert.deepEqual([p.tones,p.buzzes],[ENDED,1]);
+  p.click('Dismiss');assert.deepEqual(p.screen,[]);
+  // Again within ten seconds: the words, no second sound.
+  await p.open();await p.pass(500);p.tell({error:'x'});await p.pass(1000);shows(p,'Call ended');assert.deepEqual([p.tones.length,p.buzzes],[2,1]);
+  await p.open();assert.ok(!p.screen.includes('Call ended'));
+  // Ended by the person, or the Reader went to somebody else.
+  for(const end of [p=>p.click('End call'),p=>p.leave()]){
+   p=await talk();end(p);await p.pass(1000);assert.deepEqual([p.active,p.tones,p.buzzes,p.screen],[false,[],0,[]]);
+  }
+  // It never connected.
+  p=phone();p.denied='NotAllowedError';await p.open();shows(p,"Call didn't start",'Allow microphone access in browser settings.');
+  assert.deepEqual([p.tones,p.buzzes],[[],0]);
+  p=phone();p.recipient='';await p.open();shows(p,"Call didn't start",'Wait for a verified conversation.');
+  p=phone();p.denied='NotAllowedError';p.click('Dictation');await p.pass(100);assert.ok(!p.screen.includes("Call didn't start"));
+  // The microphone does not come back: another sound.
+  p=await talk();p.denied='NotFoundError';p.mic('ended');await p.pass(3000);shows(p,'Tap to continue','Microphone stopped');assert.deepEqual([p.tones,p.buzzes],[PAUSED,1]);
+  // Without the headset nothing may sound: a buzz and the words, also where the call ends.
+  const unplug=async(before=()=>{})=>{
+   const p=phone();p.devices=['Speakerphone','Wired headset'];await p.open();await before(p);p.log.length=0;p.devices=['Speakerphone'];return p;
+  };
+  for(const type of ['devicechange','ended']){
+   p=await unplug();p.mic(type);await p.pass(3000);
+   shows(p,'Paused','Tap to continue','Headset disconnected');assert.deepEqual([p.tones,p.buzzes,p.microphones],[[],1,0],type);
+   p.click('Continue call');await p.pass(3000);assert.ok(!p.screen.includes('Headset disconnected')&&p.microphones===1);
+  }
+  p=await unplug(p=>p.pass(1600000));p.mic('devicechange');await p.pass(1000);
+  shows(p,'Call ended','Headset disconnected');assert.deepEqual([p.active,p.tones,p.buzzes,p.log.at(-1)[1]],[false,[],1,'closed_idle']);
+  // Whatever stops the call next, a headset that is gone keeps it silent.
+  for(const [name,text,stop] of [
+   ['cannot reopen','Tap to continue',async p=>{p.denied='NotFoundError';p.mic('ended')}],
+   ['stops twice','Tap to continue',async p=>{p.devices=['Speakerphone','Wired headset'];p.mic('ended');await p.pass(3000);assert.equal(p.microphones,1);p.devices=['Speakerphone'];p.denied='NotFoundError';p.mic('ended')}],
+   ['recipient','Recipient changed',async p=>{p.mic('ended');await p.pass(100);p.recipient='Boreas';p.look()}],
+   ['cockpit','Voice unavailable. Check cockpit.',async p=>{p.mic('devicechange');p.tell({error:'x'})}]]){
+   p=await unplug();await stop(p);await p.pass(3000);shows(p,text);assert.deepEqual([p.tones,p.buzzes],[[],1],name);
+   if(name==='recipient'){await p.open();assert.ok(p.active&&!p.screen.includes('Call ended'))}  // The new one can be called.
+  }
+  // A question: once, after the reply, and the words stay until it is answered.
+  p=await talk();p.asking=true;p.look();assert.ok(p.speaking);assert.deepEqual(p.tones,[]);
+  await p.until(()=>p.heard.length===2);await p.pass(1000);
+  for(let i=0;i<5;i++){p.look();await p.pass(3000)}
+  assert.deepEqual([p.tones,p.buzzes,p.active],[QUESTION,1,true]);shows(p,'Answer needed on screen');
+  await p.sound(500);shows(p,'Answer needed on screen');
+  p.asking=false;p.look();assert.ok(!p.screen.includes('Answer needed on screen'));
+  p.asking=true;p.look();assert.deepEqual(p.tones,[...QUESTION,...QUESTION]);
+  // No sound possible: the words are there.
+  p=await talk();p.blocked=true;p.tell({error:'x'});await p.pass(100);shows(p,'Call ended');assert.deepEqual(p.tones,[]);
+ },
+ // Android: a headset that is gone stops the call until a touch, whenever it happens.
+ async unplugged(){
+  const phoneOnly=['Default','Speakerphone','Headset earpiece'],android='Mozilla/5.0 (Linux; Android 15) Chrome/140',all=['One. Two. A last long sentence.','More.'];
+  const call=async(devices)=>{
+   const p=phone({agent:android,sinks:'work'});p.devices=devices;await p.open();p.agent.plan([[2400,'say',all[0]],[9000,'say',all[1]]]);
+   await p.talk('How is it?');await p.until(()=>p.speaking);await p.pass(500);p.log.length=0;return p;
+  };
+  const waits=async(p,why)=>{
+   const {connections,opened}=p,started=p.started.length;await p.pass(60000);
+   assert.deepEqual([p.active,p.speaking,p.microphones,p.connections,p.opened,p.started.length],[true,false,0,connections,opened,started],why);
+   assert.ok(p.screen.includes('Tap to continue'),why);
+   p.click('Continue call');await p.pass(40000);assert.deepEqual([p.heard,p.microphones],[all,1],why);
+   p.mic('devicechange');await p.pass(3000);assert.equal(p.microphones,1,why);       // What is there now is accepted.
+  };
+  for(const headset of ['Wired headset','Bluetooth headset','USB audio']){
+   const plugged=['Default','Speakerphone',headset];
+   let p=await call(plugged);p.devices=phoneOnly;p.mic('devicechange');await p.pass(100);assert.ok(!p.speaking);await waits(p,headset);
+   p=await call(plugged);p.devices=phoneOnly;p.mic('ended');await p.pass(3000);await waits(p,'the microphone first');
+   p=await call(plugged);await p.until(()=>p.heard.length===1);await p.pass(300);assert.ok(!p.speaking);
+   p.devices=phoneOnly;p.mic('devicechange');await p.pass(100);await waits(p,'between two replies');
+   p=await call(plugged);p.hide();await p.pass(500);p.devices=phoneOnly;await p.pass(3000);p.show();await p.pass(3000);await waits(p,'off the screen');
+  }
+  // Back on the screen, the page still reads what it missed: one press is enough, also when that takes a while.
+  for(const ms of [100,700,4000]){
+   const p=await call(['Speakerphone','Bluetooth headset']);p.devices=phoneOnly;p.mic('devicechange');await p.pass(100);p.hide();await p.pass(3000);
+   p.ready=false;p.show();await p.pass(1000);assert.ok(p.screen.includes('Tap to continue'));
+   p.click('Continue call');await p.pass(ms);assert.ok(p.screen.includes('Reconnecting')&&!p.screen.includes('Headset disconnected'),'not ready for '+ms);
+   p.ready=true;await p.pass(600);assert.equal(p.microphones,1,'soon after '+ms);await p.pass(40000);assert.deepEqual([p.heard,p.microphones],[all,1],ms);
+  }
+  // Plugged in, one of two left, only the earpiece, no names, or no list: the reply goes on.
+  for(const [before,after] of [[phoneOnly,['Speakerphone','Wired headset']],[['Wired headset','Bluetooth headset'],['Bluetooth headset']],
+    [phoneOnly,['Speakerphone']],[['Wired headset'],['','']],[['Wired headset'],[]],[['iPhone Microphone','AirPods'],['iPhone Microphone']]]){
+   const p=await call(before);p.devices=after;p.mic('devicechange');await p.pass(40000);
+   assert.deepEqual([p.heard,p.started,p.opened],[all,all,1],after.join());
+  }
+ },
+ // One press starts a call. Its row shows the connected time, and the square and End call do one thing each.
+ async call_row(){
+  const p=phone(),shows=text=>assert.ok(p.screen.includes(text),text+' '+JSON.stringify(p.screen));
+  p.click('Call');p.click('End call');assert.ok(p.active);          // A double press.
+  await p.pass(66100);shows('1:05');
+  p.drop();await p.pass(100);shows('Paused');shows('Reconnecting');await p.pass(5000);
+  const time=()=>{const [,m,s]=p.screen.map(x=>/^(\d+):(\d\d)$/.exec(x)).find(Boolean);return m*60+ +s};
+  assert.ok(time()>=66&&time()<71,'without the pause: '+time());
+  p.agent.plan([[2400,'say','A long answer that goes on.']]);await p.talk('How is it?');await p.until(()=>p.speaking);
+  p.click('Interrupt playback');await p.pass(100);assert.ok(!p.speaking&&p.active);
+  assert.equal(p.has('Interrupt playback'),false);
+  p.hide();await p.pass(130000);p.blocked=true;p.show();await p.pass(8000);shows('Tap to continue');
+  assert.ok(p.has('Continue voice'));                                // For the Android app.
+  p.blocked=false;p.click('Continue call');await p.pass(8000);assert.equal(p.microphones,1);
+  p.click('Dictation');await p.pass(100);assert.ok(p.active&&p.has('End dictation'));shows('Dictation');
+  p.click('Call');await p.pass(2500);shows('0:02');                  // A new call, a new time.
+  p.click('End call');await p.pass(100);assert.ok(!p.active&&p.has('Call')&&p.has('Dictation'));
+ },
+ // One conversation keeps one kind of volume: after a silence, and after a new connection.
+ async volume(){
+  const run=async agent=>{
+   const p=phone({agent});await p.open();
+   for(const text of ['One.','Two.','Three.']){
+    p.agent.plan([[2400,'say',text]]);await p.talk('next');await p.until(()=>p.heard.includes(text));
+    if(text==='One.')await p.pass(60000);
+    else if(text==='Two.'){p.drop();await p.pass(8000);assert.equal(p.microphones,1);assert.ok(p.active)}
+   }
+   return p;
+  };
+  const android=await run('Mozilla/5.0 (Linux; Android 15) Chrome/140');
+  assert.deepEqual([...new Set(android.volumes)],['call']);
+  assert.deepEqual(android.order,['microphone','output','microphone','output']);
+  // Safari must open the output under the touch, before it asks for the microphone.
+  for(const agent of ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)','Mozilla/5.0 (Macintosh)'])
+   assert.deepEqual((await run(agent)).order,['output','microphone','microphone']);
+ },
+ // On Android the microphone does not depend on the sound output. Elsewhere nothing changes.
+ async own_clock(){
+  const android='Mozilla/5.0 (Linux; Android 15) Chrome/140';
+  for(const [options,by] of [[{agent:android,sinks:'work'},'silent'],[{agent:android,sinks:'refused'},'output'],[{agent:android},'output'],
+    [{agent:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',sinks:'work'},'output'],[{agent:'Mozilla/5.0 (Macintosh)',sinks:'work'},'output']]){
+   const p=phone(options),open=by==='silent'?1:0;await p.open();assert.deepEqual([p.heardBy,p.silent],[by,open]);
+   p.agent.plan([[2400,'say','The first answer is here.']]);p.agent.plan([[2400,'say','Second.']]);
+   await p.talk('one');await p.until(()=>p.speaking);await p.over(false);await p.until(()=>p.heard.length===1);
+   // The stop is given in the clock of the microphone, so its delay stays right.
+   assert.ok(p.stops.length===1&&Math.abs(p.stops[0]-.1)<1e-6,String(p.stops));
+   p.drop();assert.equal(p.silent,0);await p.pass(8000);assert.deepEqual([p.silent,p.microphones],[open,1]);
+   await p.talk('two');await p.until(()=>p.heard.includes('Second.'));
+   p.hide();await p.pass(500);assert.deepEqual([p.silent,p.microphones],[0,0]);p.show();await p.pass(8000);assert.equal(p.silent,open);
+   p.click('End call');await p.pass(100);assert.deepEqual([p.silent,p.microphones],[0,0]);
+  }
+  // A microphone context that never runs is not shown as ready.
+  const stuck=phone({agent:android,sinks:'stuck'});stuck.click('Dictation');await stuck.pass(3000);assert.ok(stuck.active);await stuck.pass(2000);
+  assert.deepEqual([stuck.active,stuck.silent,stuck.microphones],[false,0,0]);
+  // A phone that wants a touch first gets no half-open conversation.
+  const p=phone({agent:android,sinks:'work'});await p.open();p.hide();p.blocked=true;await p.pass(1000);p.show();await p.pass(8000);
+  assert.deepEqual([p.silent,p.microphones],[0,0]);p.blocked=false;p.click('Continue call');await p.pass(8000);assert.deepEqual([p.silent,p.microphones],[1,1]);
+ },
  // Speech that the gateway could not make out: told on the screen, nothing sent.
  async unclear(){
   const p=phone();await p.open();p.agent.plan([[2400,'say','It is done.']]);
@@ -291,6 +543,55 @@ const cases={
   assert.equal(p.heard.join(' ').slice(0,text.length),text);
   assert.equal(p.heard.join('').replace(/ /g,''),(text+'日本語の長い返事です。'.repeat(300)+'x'.repeat(4000)+'The end.').replace(/ /g,''));
  },
+ // A message sent by hand while Converse is on. Its replies are read after
+ // the ones already in line, and every reply once.
+ async by_hand(){
+  for(const provider of ['Claude','Codex','Antigravity','dsh','Hermes'])for(const steps of [false,true]){
+   const note=provider+(steps?' with steps':'');
+   // Nothing else in line, with a pause before the reply.
+   let p=phone({provider,steps,demo:steps&&'Atlas'});await p.open();
+   p.agent.plan([[2400,'say','Looking.'],[40000,'tools',2],[2000,'say','A cat.']]);
+   p.hand("Look [image: '/work/a.png']");assert.ok(p.screen.includes('Thinking'));await p.pass(90000);
+   assert.deepEqual(p.heard,['Looking.','A cat.'],note);assert.ok(p.active);assert.equal(p.microphones,1);
+   // Speech after it still gets its own reply.
+   p.agent.plan([[2400,'say','Black.']]);await p.talk('Which colour?');await p.until(()=>p.heard.length===3);
+   assert.deepEqual(p.sent,["Look [image: '/work/a.png']",'Which colour?']);
+   // Sent while a reply is being read, with another one to come.
+   p=phone({provider,steps});await p.open();
+   p.agent.plan([[2400,'say','This first answer is a long one to read.'],[3000,'say','It is done.']]);
+   p.agent.plan([[2400,'say','A cat.']]);p.agent.plan([[2400,'say','A dog.']]);
+   await p.talk('How is it?');await p.until(()=>p.speaking);
+   p.hand('Look at this');await p.pass(3000);p.hand('And at that');await p.pass(90000);
+   assert.deepEqual(p.heard,['This first answer is a long one to read.','It is done.','A cat.','A dog.'],note);
+   assert.deepEqual(p.started,p.heard,note);assert.ok(p.active);
+  }
+  // The agent takes it together with another message, as one.
+  for(const [hand,taken] of [[['Look at this','And at that'],'Look at this\nAnd at that'],[['OK'],'OK\n\nA notice']]){
+   const p=phone();await p.open();
+   for(const text of hand)p.hand(text,true);
+   await p.pass(1000);p.write('text','user','It is OK now');p.write('text','assistant','Not this.');
+   await p.pass(6000);p.write('text','user',taken);p.write('text','assistant','A cat.');await p.pass(200000);
+   assert.deepEqual(p.heard,['A cat.'],taken+JSON.stringify(p.log));assert.ok(!p.play);
+  }
+  {
+   const p=phone();await p.open();
+   p.agent.plan([]);await p.talk('How is it?');p.hand('Look at this',true);await p.pass(1000);
+   p.record.at(-1).text+='\nLook at this';p.write('text','assistant','A cat.');await p.pass(200000);
+   assert.deepEqual(p.heard,['A cat.'],JSON.stringify(p.log));assert.ok(!p.play);
+  }
+  // The page is hidden, and the connection is lost, before the reply.
+  for(const part of ['hidden','network']){
+   const p=phone();await p.open();
+   p.agent.plan([[6000,'say','A cat.']]);p.hand('Look at this');await p.pass(1000);
+   if(part==='hidden'){p.hide();await p.pass(20000);p.show()}else{p.online=false;p.drop();await p.pass(20000);p.online=true}
+   await p.pass(60000);
+   assert.deepEqual(p.heard,['A cat.'],part+JSON.stringify(p.log));assert.ok(p.active,part);
+  }
+  // The recipient changes: its reply is not read.
+  const p=phone();await p.open();
+  p.agent.plan([[6000,'say','A cat.']]);p.hand('Look at this');await p.pass(1000);p.recipient='other';await p.pass(30000);
+  assert.deepEqual(p.heard,[]);
+ },
  // Reading the record again, even a rewritten one, must not repeat a reply.
  async reread(){
   const p=phone();await p.open();
@@ -389,7 +690,7 @@ const cases={
     const connections=p.connections;
     await p.pass(30000);p.hide();await p.pass(3000);p.show();await p.pass(30000);
     assert.equal(p.connections,connections);assert.equal(p.microphones,0);assert.equal(p.started.length,2);
-    p.click('Continue voice');
+    p.click('Continue call');
    }
    await p.pass(60000);
    assert.deepEqual(p.heard,['Checking now.','The second of the replies.','It is done.'],away+JSON.stringify(p.log));
@@ -443,7 +744,7 @@ const cases={
   p.agent.plan([[2400,'say','Checking now.'],[3000,'say','It is done.']]);
   await p.talk('How is it?');await p.until(()=>p.speaking);p.hide();p.blocked=true;await p.pass(20000);
   p.show();await p.pass(30000);assert.deepEqual(p.heard,[]);assert.equal(p.microphones,0);
-  p.blocked=false;p.click('Continue voice');await p.pass(40000);
+  p.blocked=false;p.click('Continue call');await p.pass(40000);
   assert.deepEqual(p.heard,['Checking now.','It is done.'],JSON.stringify(p.log));
  },
  // Never continue with another agent, reopen an unused session, or resume Dictation.
@@ -453,9 +754,9 @@ const cases={
   p=phone();await p.open();await p.pass(1700000);p.drop();await p.pass(20000);assert.ok(!p.active);assert.equal(p.connections,1);
   p=phone();await p.open();p.click('Dictation');p.hide();await p.pass(5000);p.show();await p.pass(20000);
   assert.ok(!p.active);assert.equal(p.microphones,0);assert.equal(p.locks,0);
-  p=phone();await p.open();p.hide();await p.pass(1000);p.show();await p.pass(5000);p.click('End voice');await p.pass(20000);
+  p=phone();await p.open();p.hide();await p.pass(1000);p.show();await p.pass(5000);p.click('End call');await p.pass(20000);
   assert.ok(!p.active);assert.equal(p.microphones,0);assert.equal(p.locks,0);
-  p=phone();await p.open();p.online=false;p.drop();await p.pass(3000);p.click('End voice');p.online=true;await p.pass(60000);
+  p=phone();await p.open();p.online=false;p.drop();await p.pass(3000);p.click('End call');p.online=true;await p.pass(60000);
   assert.ok(!p.active);assert.equal(p.microphones,0);
  },
  // Thirty-six exchanges without a touch: tools, long answers, notices, noise and interruptions.

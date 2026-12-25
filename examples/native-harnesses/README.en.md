@@ -171,9 +171,26 @@ Use this once for each Local connection, including existing workstation/remote c
 
 `urls` accepts one or more distinct configured API bases, with no two-URL/GPU limit. A base ending in `/v1` is used directly; otherwise `/v1` is appended. No credentials, query or fragment belong in a URL. Keep only URLs that use the same connection's credential. Use another connection ID for a different credential. Request concurrency is two and each HTTP request has a three-second timeout; more configured URLs can take longer to list.
 
-Keep the same connection ID in the dsh backend map and Hermes profile map. For dynamic mode, dsh needs its existing `keychain` selector, or the manifest's Linux `credential_ref`; its old `model`, `model_definition` and `base_url` are no longer authoritative and can be removed. Hermes keeps its non-builtin `provider` name and existing credential reference; remove the old per-model `model`, `context_length`, `base_url` and `api_mode` from that profile. The manifest URL supplies Hermes's `chat_completions` route. No second model list or URL update is needed in these files. Runtime receipts, paths and key protections are unchanged. Mac model discovery accepts the canonical `/usr/bin/security find-generic-password -s SERVICE -a ACCOUNT -w` reference; it does not run arbitrary `key_cmd` helpers.
+For a Local server that accepts unauthenticated requests, set `backends.<connection-id>.credential_ref` to `{"store":"none"}` on that connection only. Remove its dsh `keychain` and Hermes `key_cmd`. ORRERY model discovery sends no authentication header. For inference, dsh and Hermes send the public placeholder `no-key-required`. Missing or unreadable credentials never select this mode.
 
-The optional `context_override` is a fallback when the same selected model row has no valid `meta.n_ctx`; otherwise that row's reported context wins. Without either, the common default is64,000 tokens. The picker labels `server`, `override` or `default`; these last two are settings, not measurements. For a dynamic dsh model, the generated output limit is `min(8192, floor(context/4))` tokens. Effort is unreported and omitted, and helper stays Same as main. A valid `data[].id` is selectable with absent, unknown or explicit `status.value: unloaded` status. `unloaded` is labeled `Loads on first request`; the inference server loads it on the first request. Enable automatic loading on that server. IDs, not labels, are sent to the native harness. Equal IDs on different connections or URL numbers remain distinct.
+Keep the same connection ID in the dsh backend map and Hermes profile map. For dynamic connections with keys, dsh needs its existing `keychain` selector, or the manifest's Linux `credential_ref`; its old `model`, `model_definition` and `base_url` are no longer authoritative and can be removed. Hermes keeps its non-builtin `provider` name and, when using a key, its existing credential reference; remove the old per-model `model`, `context_length`, `base_url` and `api_mode` from that profile. The manifest URL supplies Hermes's `chat_completions` route. No second model list or URL update is needed in these files. Runtime receipts, paths and key protections are unchanged. Mac model discovery accepts the canonical `/usr/bin/security find-generic-password -s SERVICE -a ACCOUNT -w` reference; it does not run arbitrary `key_cmd` helpers.
+
+The optional `context_override` is a fallback when the same selected model row has no valid `meta.n_ctx`; otherwise that row's reported context wins. Without either, the common default is 64,000 tokens (32,768 for dsh when the model is not loaded yet). The picker labels `server`, `override` or `default`; these last two are settings, not measurements. For a dynamic dsh model, the generated output limit is `min(8192, floor(context/4))` tokens. Effort is unreported and omitted, and helper stays Same as main. A valid `data[].id` is selectable with absent, unknown or explicit `status.value: unloaded` status. `unloaded` is labeled `Loads on first request`; the inference server loads it on the first request. Enable automatic loading on that server. IDs, not labels, are sent to the native harness. Equal IDs on different connections or URL numbers remain distinct.
+
+<a id="llama-swap-context"></a>
+
+**With llama-swap, write each model's context size in the llama-swap config.** llama-swap does not report it until the model has been loaded once. With it written down, the first conversation already uses the right size.
+
+```yaml
+models:
+  sample-chat:
+    cmd: llama-server -m /path/to/model.gguf -c 65536 --port ${PORT}
+    capabilities:
+      context: 65536   # same value as -c
+```
+
+- If a model's context is smaller than 32,768 and is not written down, a dsh conversation can outgrow it and stop working.
+- Hermes refuses to start a model with less than 64,000 tokens. Set `-c` to 64,000 or more for models you use with Hermes.
 
 For static checks, use the verified Python with `hooks/harness_child.py validate --manifest <private-manifest> --harness <dsh|hermes> --backend <connection-id> --url-index <zero-based-index> --model <id>`. This makes no request and reads no key. Use the normal reviewed `--keep-mail --managed-spawn-config <absolute-manifest>` install procedure once, then reload cockpit's New Agent. It fetches models using the existing key reference. Each actual launch/exact resume performs one selected-URL `/v1/models` lookup; a missing ID or failure refuses rather than choosing another model. The catalog's `url_key` binds the selected configured URL through POST/launcher; a changed/reordered URL requires a fresh selection. Exact resume retains the original connection/URL/model; old fixed sessions need a manual decision if that connection was migrated. Keep the old copy for ordinary manual rollback.
 
@@ -182,9 +199,9 @@ Model-list examples from primary documentation (URLs illustrate server setup, no
 - [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md): with an explicit `--port 8080`, the API base is `http://localhost:8080/v1`.
 - [LM Studio](https://lmstudio.ai/docs/developer/openai-compat/models): `http://localhost:1234/v1`; JIT loading can list downloaded models, so absence of status is not a loaded claim.
 - [vLLM](https://docs.vllm.ai/en/latest/getting_started/quickstart/): `http://localhost:8000/v1`; configure authentication on the server as required by your deployment.
-- [Ollama](https://docs.ollama.com/api/openai-compatibility): `http://localhost:11434/v1`; its local API ignores the client's key, while ORRERY's existing key-reference requirement remains.
+- [Ollama](https://docs.ollama.com/api/openai-compatibility): `http://localhost:11434/v1`; its local API ignores the client's key.
 
-Discovery accepts HTTP/HTTPS. dsh still uses its existing DeepSeek Messages adapter and needs a compatible Messages endpoint; a model-list response alone does not prove that compatibility. Hermes still requires HTTPS and uses OpenAI chat completions in dynamic mode. An HTTP-only example therefore is not directly usable with Hermes. This change adds no transport adapter, TLS exception or model-control operation. The final observation does not prevent a subsequent model change or detect a server that ignores the selected ID.
+Discovery accepts HTTP/HTTPS. dsh still uses its existing DeepSeek Messages adapter and needs a compatible Messages endpoint; a model-list response alone does not prove that compatibility. Hermes uses OpenAI Chat Completions in dynamic mode. For keyless HTTP, use the literal address `127.0.0.1` or `[::1]` in place of `localhost` in the examples above. Every other Hermes connection requires HTTPS. The final observation does not prevent a subsequent model change or detect a server that ignores the selected ID.
 
 #### Existing fixed-model connections (compatibility)
 
@@ -198,7 +215,7 @@ absolute paths consistent.
 | --- | --- |
 | Manifest | Set `backends.strata.model` / `models` to formal model IDs confirmed by the person |
 | dsh backends | Rename the entry to `backends.strata`; set `model` and `base_url` to the formal ID and a compatible HTTP/HTTPS API URL |
-| Hermes config | Rename the entry to `profiles.strata`; set `model`, `base_url` and `api_mode`. HTTPS is required. Use the server's supported `chat_completions` or `anthropic_messages` mode. Choose a `provider` name that does not collide with a builtin, such as `orrery-strata-manual` |
+| Hermes config | Rename the entry to `profiles.strata`; set `model`, `base_url` and `api_mode`. HTTPS is required except for keyless HTTP on `127.0.0.1` or `[::1]`. Use the server's supported `chat_completions` or `anthropic_messages` mode. Choose a `provider` name that does not collide with a builtin, such as `orrery-strata-manual` |
 | OS credential reference | On Mac, point dsh's `backends.strata.keychain` and Hermes's `profiles.strata.key_cmd` to the same person-selected credential. On WSL, use only the manifest's `backends.strata.credential_ref` and remove the corresponding keychain/key_cmd fields |
 
 Do not retain the DeepSeek URL, model or credential selector while treating the copy as Local.

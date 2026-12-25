@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit, urlencode
@@ -280,7 +281,7 @@ class Upstream:
                 self.sticker_summary = data.pop('stickers', None)
             return data
         if key == 'graph':
-            path = '/api/graph?all=1'
+            path = '/api/graph?all=1&reader=1'
         elif key.startswith('mail:') and key[5:] in WINDOWS:
             path = '/api/mobile-mail?window=' + key[5:]
         else:
@@ -442,6 +443,10 @@ class Upstream:
         return self._read('/telemetry/spawn-catalog','application/json',MAX_UPSTREAM_BYTES,timeout=23,
                           decode=lambda data: mobile_input.decode_json(data,max_bytes=MAX_UPSTREAM_BYTES))
 
+    def model_load(self,name=None):
+        query='?'+urlencode({'name':name}) if name else ''
+        return mobile_input.decode_json(self._read('/api/model-load'+query,'application/json',65536),max_bytes=65536)
+
     def spawn_agent(self,payload):
         data=self._read('/api/spawn','application/json',65536,timeout=90,
                         payload={**payload, 'require_spawn_root': True},statuses=(200,202,400,403,409,422))
@@ -592,9 +597,11 @@ def static_assets(root=HERE):
         '/reader_voice.css': (root/'mobile/reader_voice.css', 'text/css; charset=utf-8'),
         '/mobile-session-controls.js': (root/'mobile/session_controls.js', 'text/javascript; charset=utf-8'),
         '/mobile-session-controls.css': (root/'mobile/session_controls.css', 'text/css; charset=utf-8'),
+        '/mobile-model-switch.js': (root/'mobile/model_switch.js', 'text/javascript; charset=utf-8'),
         '/mobile-usage.js': (root/'mobile/usage.js', 'text/javascript; charset=utf-8'),
         '/mobile-workspace.js': (root/'mobile/workspace.js', 'text/javascript; charset=utf-8'),
         '/mobile-workspace.css': (root/'mobile/workspace.css', 'text/css; charset=utf-8'),
+        '/model-load.js': (root/'mobile/model_load.js', 'text/javascript; charset=utf-8'),
         '/mobile-spawn.js': (root/'mobile/spawn.js', 'text/javascript; charset=utf-8'),
         '/mobile-spawn-controls.js': (root/'mobile/spawn_controls.js', 'text/javascript; charset=utf-8'),
         '/mobile-spawn-controls.css': (root/'mobile/spawn_controls.css', 'text/css; charset=utf-8'),
@@ -951,6 +958,14 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 self._send(503, {'error': 'usage_unavailable'})
             return
+        if parts.path=='/view/model-load':
+            query=parse_qs(parts.query,keep_blank_values=True);name=query.get('name',[None])
+            if set(query)-{'name'} or len(name)!=1 or name[0] is not None and not NAME.fullmatch(name[0]):
+                self._send(400,{'error':'invalid_model_load_query'});return
+            if self.command=='HEAD':self._send(200,b'');return
+            try:self._send(200,self.server.mobile_upstream.model_load(name[0]))
+            except (OSError,ValueError):self._send(503,{'error':'model_load_unavailable'})
+            return
         if parts.path == PEER_SNAPSHOT_ROUTE:
             if '?' in self.path:
                 self._send(400, {'error': 'invalid_peer_snapshot_query'});return
@@ -1040,7 +1055,7 @@ class Handler(BaseHTTPRequestHandler):
             payload['mail_cache']=self.server.mobile_mail.progress()
             stats = getattr(self.server.mobile_upstream, 'sticker_summary', None)
             if stats and payload['sources'].get('agents',{}).get('status') == 'available':
-                payload['stickers']=self._project_stickers(stats, summary=True)
+                payload['stickers']={k:v for k,v in stats.items() if k!='items'}  # Counts only. The deck reads the text.
             unavailable=all(x['status']=='unavailable' for x in payload['sources'].values())
             self._send(503 if unavailable else 200, payload, allow_gzip=True);return
         if parts.path == '/view/mail/node-history':
@@ -1225,29 +1240,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):self.do_GET()
 
-    def _sticker_partial_mask(self):
-        return self.headers.get_all('X-ORRERY-Mobile-Demo-Mask', []) == ['1']
-
-    def _project_stickers(self, page, *, summary=False, partial_mask=False):
-        result = dict(page, writable=bool(self.server.mobile_can_send()) and page.get("writable", True) is True)
-        if page.get('items'):
-            if summary:
-                mask = True
-            else:
-                try:
-                    demo_on = self.server.mobile_demo.status().get('on')
-                    mask = not (demo_on is False or (demo_on is True and partial_mask))
-                except (OSError, ValueError, TypeError, AttributeError):
-                    mask = True
-            if mask:
-                result['items']=[dict(row, name='', question='••••', detail='••••') for row in page['items']]
-        return result
+    def _project_stickers(self, page):
+        return dict(page, writable=bool(self.server.mobile_can_send()) and page.get("writable", True) is True)
 
     def _sticker_page(self, action, **fields):
         try:
             if self.server.mobile_stickers:
                 page = self.server.mobile_stickers(action, **fields)
-                return self._project_stickers(page, partial_mask=self._sticker_partial_mask())
+                history = self.server.mobile_history
+                for row in page.get('items', ()):
+                    if row.get('file'):
+                        row['file'] = dict(label=row['file'], ref=history.sticker_ref(row['name'], row['key'])
+                                           if history else None)
+                return self._project_stickers(page)
         except (ValueError, OSError, TypeError, http.client.HTTPException):
             pass
         return {'status':503}
@@ -1307,10 +1312,11 @@ class Handler(BaseHTTPRequestHandler):
             if instance_identity:options['instance_identity']=True
             # Stamp on the destination relay, before dispatch. History can
             # already contain the prompt when the adapter returns.
-            if operation=='commit':
+            sends=operation=='commit' or operation=='queue' and payload.get('action')=='queue'
+            if sends:
                 received_ms=time.time_ns()//1_000_000
             result=self.server.mobile_input.call(operation,payload,**options)
-            if operation=='commit' and result.get('state')=='accepted':
+            if sends and result.get('state')=='accepted':
                 result=dict(result,commit_received_ms=received_ms)
             self._send(200,result,utf8=operation in {'preview','session'})
         except Exception as error:
@@ -1460,7 +1466,8 @@ class Handler(BaseHTTPRequestHandler):
             return value['launch'], parent, value['parent_id']
         finally:timer.cancel()
 
-    def _spawn_folder_query(self, parts):
+    @staticmethod
+    def _spawn_folder_query(parts):
         invalid = mobile_spawn.SpawnError('invalid_folder_query', 400)
         raw = parts.query
         if len(raw) > 3200 or not raw.isascii() or re.search(r'%(?![a-fA-F0-9]{2})', raw):
@@ -1582,17 +1589,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             status, ctype, raw_resp, extra_headers, head_len = self.server.mobile_upstream.peer_relay(
                 method, machine, target, req_headers=req_headers, body=body_bytes,
-                timeout=PEER_RELAY_SPAWN_TIMEOUT if relay_path in SPAWN_ROUTES else None,
+                timeout=PEER_RELAY_SPAWN_TIMEOUT if relay_path in SPAWN_ROUTES|{'/view/terminal/session'} else None,
             )
         except (OSError, ValueError, TypeError, TimeoutError):
             self._send(503, {'ok': False, 'error': 'peer_relay_unavailable'})
             return
         if relay_path == '/view/stickers' and status == 200:
             try:
-                page = self._project_stickers(
-                    mobile_input.decode_json(raw_resp,max_bytes=512*1024),
-                    partial_mask=self._sticker_partial_mask(),
-                )
+                page = self._project_stickers(mobile_input.decode_json(raw_resp,max_bytes=512*1024))
                 raw_resp = json.dumps(page, separators=(',', ':')).encode()
                 ctype = 'application/json'
             except (ValueError, TypeError, AttributeError, KeyError):
@@ -1712,6 +1716,18 @@ class ReaderServer(ThreadingHTTPServer):
         self._gzip_cache = {}
         self._static_lock = threading.Lock()
         self._static_cache = {}
+
+    def handle_error(self, request, client_address):
+        # Log client-side write disconnects in one line; keep full tracebacks elsewhere.
+        _, exc, tb = sys.exc_info()
+        if tb is not None and isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            while tb.tb_next is not None:
+                tb = tb.tb_next
+            code = tb.tb_frame.f_code
+            if code.co_name == "write" and os.path.basename(code.co_filename) == "socketserver.py":
+                print(f"[{type(self).__name__}] client disconnected: {type(exc).__name__}", file=sys.stderr, flush=True)
+                return
+        super().handle_error(request, client_address)
 
     def static_asset_entry(self, path):
         """Return (bytes, mime, sha256_hex) for a static asset, invalidated on stat change."""
@@ -1890,12 +1906,16 @@ def make_server(config:Config, *, store=None, mail_store=None, input_client=None
                                                 capability=spawn_capability)
     server.mobile_history=(history_client if history_client is not None else
                            mobile_history.HistoryClient(config.cockpit_port) if config.history_enabled else None)
+    if server.mobile_history and server.mobile_stickers:
+        server.mobile_history.sticker_file=lambda key:server.mobile_stickers('file',key=key).get('file')
     push_root=Path(os.environ.get('AGENTSTACK_HOME') or Path.home()/'.agentstack')/'runtime/mobile-push'
     server.mobile_push=push_service if push_service is not None else mobile_push.PushService(
         push_root,config.owner_login,config.public_origin,
         lambda:mobile_push.project_roster(upstream('agents',timeout=PUSH_AGENTS_TIMEOUT)),
         lambda name:server.mobile_history.page(name),server.mobile_demo.status,enabled=config.push_enabled,
         live_roster=lambda:mobile_push.project_roster(upstream('agents:live',timeout=PUSH_AGENTS_TIMEOUT)))
+    if push_service is None:
+        server.mobile_push.preparing=lambda:mobile_push.preparing(push_root.parents[1])
     if push_service is None and server.mobile_stickers:
         server.mobile_push.stickers=lambda:upstream.stickers('list')
         server.mobile_push.sticker_pending=lambda key:upstream.stickers('pending', key=key)

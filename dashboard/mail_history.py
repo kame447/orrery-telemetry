@@ -53,7 +53,8 @@ def _edge_agent_name_valid(name: str, valid) -> bool:
     return valid(name) or (len(name) <= 128 and _EDGE_QUALIFIED_NAME_RE.fullmatch(name) is not None)
 
 
-def edge_messages_payload(a: str, b: str, limit: int = 60, *, read_db, get_project_key, valid) -> dict:
+def edge_messages_payload(a: str, b: str, limit: int = 60, *, oldest: bool = False,
+                          read_db, get_project_key, valid) -> dict:
     if not a or not b:
         return {"ok": False, "error": "a and b required"}
     if not (_edge_agent_name_valid(a, valid) and _edge_agent_name_valid(b, valid)):
@@ -81,7 +82,7 @@ def edge_messages_payload(a: str, b: str, limit: int = 60, *, read_db, get_proje
                             instance[0], re.IGNORECASE)):
                     mail_instance_id = instance[0]
             cur.execute(
-                """
+                f"""
                 SELECT m.id, m.created_ts, m.subject, m.body_md, m.importance,
                        m.thread_id, m.topic, m.ack_required,
                        sa.name AS sender, ra.name AS recipient,
@@ -97,7 +98,7 @@ def edge_messages_payload(a: str, b: str, limit: int = 60, *, read_db, get_proje
                         (sa.name = ? AND ra.name = ?)
                      OR (sa.name = ? AND ra.name = ?)
                   )
-                ORDER BY m.created_ts DESC
+                ORDER BY m.created_ts {"ASC" if oldest else "DESC"}
                 LIMIT ?
                 """,
                 (project_key, a, b, b, a, max(1, min(200, limit))),

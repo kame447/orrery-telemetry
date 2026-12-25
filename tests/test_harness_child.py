@@ -363,12 +363,53 @@ def test_old_generator_not_admitted_by_file_presence(tmp_path):
     assert child.config_generator(tmp_path,'dsh')==entry
 
 
+def test_keyless_catalog_and_spawn_skip_secret_service(tmp_path, monkeypatch):
+    from dashboard import managed_catalog
+    from test_dsh_thin_config import ThinTests
+    fixture = ThinTests()
+    fixture.setUp()
+    try:
+        manifest = child.read(fixture.manifest)
+        manifest['backends']['strata']['credential_ref'] = {'store': 'none'}
+        private(fixture.manifest, manifest)
+        path = fixture.root / 'backends.json'
+        backends = child.read(path)
+        del backends['backends']['strata']['keychain']
+        private(path, backends)
+        monkeypatch.setattr(child.llm_secret_reader, 'ref_state', lambda *_: pytest.fail('keyring touched'))
+        for mode in ('legacy', 'fresh'):
+            rows = managed_catalog.standard_catalog(fixture.manifest, mode=mode)
+            assert any(h['id'] == 'dsh' and h['available'] for h in rows[0]['models'][0]['harnesses'])
+        args = staged(tmp_path)
+        args.manifest, args.model = str(fixture.manifest), 'a'
+        private(Path(args.mcp_config), {'mcpServers': {}})
+        assert child.prepare(args).is_dir()
+    finally:
+        fixture.doCleanups()
+
+
 def test_shared_dynamic_prelaunch_leaves_fixed_models_without_io(monkeypatch):
     document={'model':'fixed-model'}
     monkeypatch.setattr(child.native_connections,'read_manifest',lambda *a:pytest.fail('fixed model looked up a manifest'))
     monkeypatch.setattr(child.native_server_models,'require_model',lambda *a:pytest.fail('fixed model performed HTTP'))
     assert child.dynamic_prelaunch(document) is None
     assert document=={'model':'fixed-model'}
+
+
+@pytest.mark.parametrize('program,status,meta,spec,expected', [
+    ('dsh', 'unloaded', None, {}, 32768),
+    ('dsh', 'loaded', None, {}, 64000),
+    ('dsh', None, None, {}, 64000),
+    ('dsh', 'unloaded', {'n_ctx': 131072}, {}, 131072),
+    ('dsh', 'unloaded', {'n_ctx': 16384}, {}, 16384),
+    ('dsh', 'unloaded', None, {'context_override': 96000}, 96000),
+    ('hermes', 'unloaded', None, {}, 64000),
+])
+def test_only_an_unloaded_model_without_a_window_starts_small(program, status, meta, spec, expected):
+    models = child.native_server_models
+    value = {'id': 'sample-chat', **({'status': {'value': status}} if status else {}), **({'meta': meta} if meta else {})}
+    row = models.parse_models({'data': [value]})[0]
+    assert models.context(spec, {'meta': models.launch_context(spec, row, program)})[0] == expected
 
 
 @pytest.mark.parametrize('identity,context', [('deepseek-v4.1-flash', 131072), ('glm-5.3-flash', 262144)])
@@ -440,6 +481,7 @@ def test_real_dynamic_prepare_and_command_selected_endpoint_once(tmp_path, monke
         overlay = child.read(state / 'dsh-config/native.patch.json')
         route = next(r['config'] for r in overlay if r.get('id') == 'llm-deepseek')
         assert (route['baseURL'], route['models'][0]['id']) == (base, identity)
+        assert route['models'][0]['contextWindow'] == 32768
         assert len(calls) == 4
         from dashboard import server
         captured = []
@@ -468,6 +510,66 @@ def test_real_dynamic_prepare_and_command_selected_endpoint_once(tmp_path, monke
         http.shutdown(); http.server_close(); worker.join(); fixture.doCleanups()
 
 
+def test_launch_checks_the_cli_and_writes_its_config_once(tmp_path, monkeypatch, capsys):
+    """The two steps of a new child in one process: the same command, without repeating the slow checks."""
+    from test_dsh_thin_config import ThinTests
+    fixture = ThinTests(); fixture.setUp()
+    try:
+        manifest = child.read(fixture.manifest)
+        url = 'https://selected.invalid/v1'
+        manifest['backends']['strata'] = {'model_source': 'server', 'urls': [url]}
+        manifest['harnesses']['dsh']['python'] = sys.executable
+        private(fixture.manifest, manifest)
+        monkeypatch.setattr(child.native_server_models, 'read_key', lambda *a: 'synthetic-key')
+        asked, runs, real = [], [], subprocess.run
+        served = [{'id': 'fixture-model', 'meta': {'n_ctx': 32768}}]
+
+        def require_model(server, model, key):
+            asked.append(server)
+            if not served:
+                raise ValueError('model_not_served')
+            return served[0]
+
+        def run(argv, *args, **kwargs):
+            runs.append('check' if '-I' in argv else 'config')
+            return real(argv, *args, **kwargs)
+        monkeypatch.setattr(child.native_server_models, 'require_model', require_model)
+        monkeypatch.setattr(child.subprocess, 'run', run)
+
+        def launch(folder, *actions):
+            folder.mkdir()
+            child._VALIDATION_CACHE.clear(); asked.clear(); runs.clear()
+            args = staged(folder)
+            mcp = child.read(args.mcp_config)
+            mcp['mcpServers']['orrery-mail']['command'] = '/synthetic/mail-proxy'
+            private(Path(args.mcp_config), mcp)
+            state, code = None, 0
+            for action in actions:
+                given = {'runtime-dir': args.runtime_dir, 'agent-name': args.agent_name, 'project-key': args.project_key,
+                         'harness': 'dsh', 'backend': 'strata', 'model': 'fixture-model', 'generation': args.generation,
+                         'cwd': args.cwd, 'mcp-config': args.mcp_config, 'manifest': str(fixture.manifest),
+                         'prompt-file': args.prompt_file, 'url-index': '0', 'url-key': child.native_server_models.url_key(url)}
+                if action == 'command':
+                    given = {'state': state, 'agent-name': args.agent_name, 'runtime-dir': args.runtime_dir}
+                monkeypatch.setattr(sys, 'argv', ['harness_child.py', action, *[x for k, v in given.items() for x in ('--' + k, str(v))]])
+                code = child.main()
+                out = capsys.readouterr()
+                state, _, invocation = out.out.rstrip('\n').partition('\n') if action != 'command' else (state, '', out.out.rstrip('\n'))
+            document = child.read(Path(state) / 'input.json') if state else {}
+            return code, invocation.replace(str(folder), ''), document.get('server_context'), list(asked), list(runs), out.err
+
+        apart = launch(tmp_path / 'apart', 'prepare', 'command')
+        joined = launch(tmp_path / 'joined', 'launch')
+        assert apart[:4] == joined[:4] and joined[0] == 0 and joined[1] and len(joined[3]) == 1
+        assert sorted(apart[4]) == ['check', 'check', 'config', 'config'] and sorted(joined[4]) == ['check', 'config']
+        # The model that left the server is still refused before a terminal starts.
+        served.clear()
+        code, invocation, _, _, _, said = launch(tmp_path / 'gone', 'launch')
+        assert code == 1 and not invocation and 'Harness prepare failed: model_not_served' in said
+    finally:
+        fixture.doCleanups()
+
+
 def test_hermes_ca_evidence_is_required_without_running_native_code(tmp_path, monkeypatch):
     monkeypatch.setattr(child, 'config_generator', lambda *args: tmp_path / 'generator.py')
     executable = tmp_path / 'hermes'
@@ -488,8 +590,8 @@ def test_real_shell_passes_dynamic_url_selection_to_real_prepare(tmp_path):
     from test_spawn_child_harness import fixture, SPAWN
     env, work, token = fixture(tmp_path)
     helper = tmp_path / 'harness-fixture.py'
-    code = helper.read_text().replace('if sys.argv[1]=="validate":',
-        'if sys.argv[1]=="command":print("/usr/bin/true");raise SystemExit(0)\nif sys.argv[1]=="validate":')
+    code = helper.read_text().replace('raise SystemExit(m["main"]())',
+        'g["dynamic_prelaunch"]=lambda *a:None\nraise SystemExit(m["main"]())')
     code = code.replace('{"python":sys.executable}',
         '{"python":sys.executable,"connection_kind":"strata","url_index":a[5],"url_key":a[7],"server_url":"https://selected.invalid/v1"}')
     helper.write_text(code)
@@ -577,6 +679,71 @@ def test_selection_checks_alternate_model_and_fixed_integration_reason(tmp_path,
         child.selection(str(manifest),'hermes','strata','unlisted')
     with pytest.raises(ValueError,match='invalid_effort'):
         child.selection(str(manifest),'hermes','strata','main','bad')
+
+
+def test_picker_skips_timed_out_batch_for_fifteen_seconds(tmp_path, monkeypatch):
+    manifest, _ = selection_fixture(tmp_path, monkeypatch)
+    now, calls = [0], []
+    monkeypatch.setattr(child, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+
+    def run(command, **kwargs):
+        if 'input' in kwargs:
+            calls.append('batch')
+            now[0] += 5
+            raise subprocess.TimeoutExpired(command, 5)
+        calls.append('single')
+        return subprocess.CompletedProcess(command, 0, '')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    for model in ('main', 'alternate'):
+        assert child.catalog_selection(manifest, 'hermes', 'strata', model)
+    assert calls == ['batch', 'single', 'single']
+    now[0] += 15
+    assert child.catalog_selection(manifest, 'hermes', 'strata', 'main')
+    assert calls[-2:] == ['batch', 'single']
+
+
+def test_picker_validates_all_fixed_models_in_one_process(tmp_path, monkeypatch):
+    from dashboard import managed_catalog
+    manifest, generator = selection_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(managed_catalog, 'thin_launcher', lambda: child)
+    generator.write_text("THIN_CONFIG_CONTRACT = 1\ndef validate_input(doc):\n"
+                         " if doc['model'] == 'alternate': raise ValueError('invalid_route')\n")
+    run, calls = subprocess.run, []
+
+    def count(*args, **kwargs):
+        calls.append(1)
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', count)
+
+    def choose(model):
+        return managed_catalog._thin_selection(manifest, 'hermes', 'strata', model)
+
+    assert choose('main')['python'] == sys.executable
+    with pytest.raises(ValueError, match='invalid_route'):
+        choose('alternate')
+    assert len(calls) == 1
+    generator.write_text(generator.read_text().replace('alternate', 'main'))
+    assert choose('alternate')['python'] == sys.executable
+    with pytest.raises(ValueError, match='invalid_route'):
+        choose('main')
+    assert len(calls) == 2
+    # A partial reply cannot establish availability for either model.
+    child._VALIDATION_CACHE.clear()
+    def partial(*args, **kwargs):
+        if 'input' in kwargs:
+            return subprocess.CompletedProcess(args[0], 0, '[null]')
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', partial)
+    with pytest.raises(ValueError, match='invalid_route'):
+        choose('main')
+    spec = child.read(manifest)
+    spec['backends']['strata']['models'] = ['main']
+    private(manifest, spec)
+    with pytest.raises(ValueError, match='model_mismatch'):
+        choose('alternate')
 
 
 def test_static_validation_cache_covers_models_failure_and_file_changes(tmp_path,monkeypatch):

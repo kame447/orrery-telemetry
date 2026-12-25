@@ -1,9 +1,12 @@
 """The permission badges use one confirmation for Reader session actions."""
+import json
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from dashboard.mobile_input import BROWSER_MODES, InputUnavailable, _session_response, request_fields
+from dashboard.mobile_input import (BROWSER_MODES, CONTRACT, INSTANCE_IDENTITY_HEADER, SESSION_ACTIONS, InputClient,
+                                    InputUnavailable, _session_response, request_fields)
 from mobile_reader_browser import phone  # noqa: F401
 
 
@@ -328,3 +331,86 @@ def test_phone_shows_one_shared_unavailable_reason(phone):
     wait("document.querySelector('.reader-session-reason li') !== null")
     items = js("[...document.querySelectorAll('.reader-session-reason li')].map(li=>li.textContent)")
     assert items.count('View / Control · cua-driver is not defined; add it or choose Off') == 1
+
+
+@pytest.mark.parametrize('value,valid', [({'provider': 'codex', 'model': 'x'}, True), ('codex', False), (None, False)])
+def test_phone_can_ask_for_another_provider(value, valid):
+    payload = {'epoch': 'a' * 32, 'action': 'switch', 'ticket': 'b' * 32, 'value': value}
+    assert bool(request_fields('session', payload)) is valid
+
+
+def test_phone_gets_what_would_be_carried_before_and_after_the_change():
+    answer = {'contract': 1, 'epoch': 'a' * 32, 'ok': True, 'kept': 3, 'total': None, 'changes': [{'code': 'tools'}], 'whole': False, 'seen': 'a' * 16}
+    for result in ('checked', 'restarted'):
+        assert _session_response({**answer, 'result': result}, 'switch')['kept'] == 3
+    for wrong in ({'result': 'exited'}, {'result': 'checked', 'kept': '3'}, {'result': 'checked', 'whole': 1}, {'result': 'checked', 'seen': 1}, {'result': 'checked', 'path': '/x'}):
+        with pytest.raises(InputUnavailable):
+            _session_response({**answer, **wrong}, 'switch')
+
+
+def test_phone_learns_that_only_the_count_changed():
+    refusal = {'contract': 1, 'epoch': 'a' * 32, 'ok': False, 'error': 'Check again', 'count_only': True, 'seen': 'a' * 32}
+    assert _session_response(refusal, 'switch') == refusal
+    for wrong in ({'count_only': False}, {'seen': 1}, {'path': '/x'}):
+        with pytest.raises(InputUnavailable):
+            _session_response({**refusal, **wrong}, 'switch')
+
+
+@pytest.mark.parametrize('identity', [True, False], ids=['instance-identity', 'no-instance-identity'])
+def test_every_session_action_reaches_the_cockpit(identity):
+    """The real client against the Cockpit's contract, which refuses the identity header on session controls."""
+    epoch, ticket, sent = 'a' * 32, 'b' * 32, []
+    control = dict(value='off', action='restart', options=['off'], reason='', observation='', unavailable={})
+    changed = dict(result='restarted', warning='')
+    answers = {
+        'view': dict(controls=dict(computer_use=control, browser_use=control), ticket=ticket, can_exit=True,
+                     managed_launch=False),
+        'exit': dict(result='exited', stopped=True), 'resume': dict(result='resumed', warning=''),
+        'effort': dict(result='effort', value='high', pending=False),
+        'browser_mode': changed, 'computer_use': changed, 'permissions': changed,
+        'switch': dict(result='checked', kept=3, total=3, changes=[], whole=True, seen='c' * 32)}
+    values = {'effort': 'high', 'browser_mode': 'off', 'computer_use': 'off',
+              'permissions': {'computer_use': 'off', 'browser_mode': 'off'},
+              'switch': {'provider': 'codex', 'model': 'fixture', 'check_only': True}}
+    assert set(answers) == set(SESSION_ACTIONS)
+
+    class Cockpit(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            status, value = 200, dict(contract=CONTRACT, epoch=epoch)
+            if self.path == '/_mobile/terminal/capability':
+                value.update(api=31, supported='legacy-managed-pane', enabled=True, ack='tmux-command-accepted',
+                             session_controls=True, **({'instance_identity': True} if identity else {}))
+            elif self.path != '/_mobile/terminal/session' or self.headers.get_all(INSTANCE_IDENTITY_HEADER):
+                status, value = 403, {'error': 'input_request_denied'}
+            else:
+                sent.append(payload['action'])
+                value.update(ok=True, **answers[payload['action']])
+            body = json.dumps(value).encode()
+            self.send_response(status)
+            for key, item in (('Content-Type', 'application/json'), ('Cache-Control', 'no-store'),
+                              ('Content-Length', str(len(body)))):
+                self.send_header(key, item)
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Cockpit)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = InputClient(server.server_address[1], 'fixture@example.invalid', managed_send=True)
+        client.call('capability')
+        assert client.instance_identity is identity
+        for action in answers:
+            payload = dict(epoch=epoch, action=action,
+                           **({'name': 'FixtureTuring'} if action == 'view' else {'ticket': ticket}),
+                           **({'value': values[action]} if action in values else {}))
+            assert client.call('session', payload)['ok'] is True
+            with pytest.raises(InputUnavailable, match='input_request_invalid'):
+                client.call('session', payload, instance_identity=True)
+        assert sent == list(answers)
+    finally:
+        server.shutdown()
+        server.server_close()

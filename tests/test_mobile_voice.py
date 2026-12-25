@@ -1,5 +1,6 @@
 """Reader voice across a real loopback relay. No device, models or live peers."""
 import base64
+from contextlib import contextmanager, suppress
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,7 +9,11 @@ import json
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
+import threading
+import time
+from types import SimpleNamespace
 import wave
 
 import pytest
@@ -347,7 +352,7 @@ def test_converse_voice_tag_turns():
         assert 'voice-turns ok' in result.stdout
 
 
-@pytest.mark.parametrize('case', ['first-unknown', 'preview', 'history', 'revision', 'provider', 'recipient'])
+@pytest.mark.parametrize('case', ['first-unknown', 'preview', 'history', 'revision', 'provider', 'recipient', 'turn-end', 'question', 'approval'])
 def test_converse_recovery(case):
     if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
         pytest.skip('Node with WebSocket required')
@@ -358,7 +363,7 @@ def test_converse_recovery(case):
                            timeout=10, check=True)
 
 
-@pytest.mark.parametrize('case', ['accepted', 'refused', 'unknown', 'unsupported', 'expired', 'draft', 'null'])
+@pytest.mark.parametrize('case', ['accepted', 'refused', 'queued', 'unknown', 'unsupported', 'expired', 'draft', 'null'])
 def test_converse_while_working(case):
     if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
         pytest.skip('Node with WebSocket required')
@@ -370,15 +375,49 @@ def test_converse_while_working(case):
         assert gateway.frames.count('tts:say:Preston:Offline mode works.') == (2 if case == 'refused' else 1)
 
 
+@pytest.mark.parametrize('case,harness', [
+    *((case, 'codex') for case in ['text', 'image', 'both', 'words', 'removed', 'choosing', 'nearby', 'failed', 'uploading',
+                                   'meanwhile', 'queued', 'refused', 'unknown', 'hidden', 'question']),
+    *((case, harness) for case in ['both', 'words'] for harness in ['claude', 'antigravity', 'dsh', 'hermes'])])
+def test_converse_goes_on_after_a_message_sent_by_hand(case, harness):
+    if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
+        pytest.skip('Node with WebSocket required')
+    with ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as gateway, serving(gateway) as upstream:
+        gateway.frames = []
+        with serving(reader(upstream)) as port:
+            result = subprocess.run(['node', str(Path(__file__).with_name('mobile_voice.mjs')), str(port), 'hand-' + case, harness],
+                                    capture_output=True, text=True, timeout=40)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_converse_mode_starts_without_confirmation():
+    _run_converse('converse', 'codex')
+
+
+@pytest.mark.parametrize('harness', ['claude', 'codex', 'dsh', 'hermes', 'antigravity'])
+def test_notification_keeps_converse_and_draft_only_for_current_recipient(harness):
+    _run_converse('notify', harness)
+
+
+def test_local_notification_does_not_keep_remote_call_with_same_name():
+    _run_converse('notify-peer', 'codex')
+
+
+@pytest.mark.parametrize('scenario', ['moved', 'moved-other'])
+def test_a_call_waits_for_a_model_switch_and_goes_on_only_with_the_same_agent(scenario):
+    _run_converse(scenario, 'codex')
+
+
+def _run_converse(scenario, harness):
     if not shutil.which('node') or subprocess.call(['node', '-e', 'process.exit(typeof WebSocket==="function"?0:1)']):
         pytest.skip('Node with WebSocket required')
     with ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as gateway, serving(gateway) as upstream:
         gateway.frames = []
         with serving(reader(upstream)) as port:
             result = subprocess.run(
-                ['node', str(Path(__file__).with_name('mobile_voice.mjs')), str(port), 'converse'],
-                capture_output=True, text=True, timeout=15, check=True)
+                ['node', str(Path(__file__).with_name('mobile_voice.mjs')), str(port), scenario, harness],
+                capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0, result.stdout + result.stderr
         assert 'converse ok' in result.stdout
         assert 'tts:on' in gateway.frames
 
@@ -409,6 +448,113 @@ def test_playback_log_is_local_and_bounded(event, expected, capsys):
     assert all(re.fullmatch(r'\[reader voice\] (' + expected + '|disconnected)' + stamp, line) for line in lines)
 
 
+@contextmanager
+def tunnel(allowed=lambda: True):
+    """The relay's two connections. Yields the phone's end and the cockpit's end."""
+    from dashboard import mobile_voice
+    phone, phone_side = socket.socketpair()
+    cockpit, cockpit_side = socket.socketpair()
+    handler = SimpleNamespace(connection=phone_side, rfile=phone_side.makefile('rb'),
+                              wfile=phone_side.makefile('wb', buffering=0),
+                              server=SimpleNamespace(mobile_can_send=allowed))
+
+    def run():
+        with suppress(OSError):
+            mobile_voice.tunnel(handler, cockpit_side, cockpit_side.makefile('rb'))
+        # The server closes the connection when its handler returns. A shutdown alone
+        # does not always free a phone that waits in a send.
+        for end in (handler.rfile, handler.wfile, phone_side):
+            end.close()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        yield phone, cockpit, thread
+    finally:
+        for end in (phone, cockpit):
+            end.close()
+        thread.join(5)
+        assert not thread.is_alive()
+
+
+def closed_by(capsys):
+    lines = [line for line in capsys.readouterr().err.splitlines() if 'closed_by' in line]
+    assert len(lines) == 1
+    return re.fullmatch(r'\[reader voice\] closed_by=([a-z_]+) at=\S+', lines[0])[1]
+
+
+@pytest.mark.parametrize('who', ['phone', 'phone_gone', 'cockpit', 'cockpit_gone', 'settings', 'phone_silent'])
+def test_log_says_who_closed_first(who, capsys, monkeypatch):
+    from dashboard import mobile_voice
+    monkeypatch.setattr(mobile_voice, 'SILENT_SECONDS', .6 if who == 'phone_silent' else 5)
+    goodbye = bytes([136, 130]) + bytes(4) + b'\x03\xe8'
+    with tunnel(lambda: who != 'settings') as (phone, cockpit, thread):
+        if who == 'phone':
+            phone.sendall(goodbye)
+        elif who == 'phone_gone':
+            phone.close()
+        elif who == 'cockpit':
+            # Its last words and the close can arrive together, and the phone answers.
+            cockpit.sendall(bytes([129, 2]) + b'{}' + bytes([136, 2]) + b'\x03\xe8')
+            assert len(phone.recv(100)) == 8
+            phone.sendall(goodbye)
+        elif who == 'cockpit_gone':
+            sound = bytes([130, 254]) + (641).to_bytes(2, 'big') + bytes(645)
+            cockpit.close()
+            with suppress(OSError):
+                while thread.is_alive():
+                    phone.sendall(sound)
+        elif who == 'phone_silent':
+            deadline = time.monotonic() + 3
+            while thread.is_alive() and time.monotonic() < deadline:
+                with suppress(OSError):
+                    cockpit.sendall(bytes([129, 2]) + b'{}')
+                time.sleep(.05)
+        thread.join(4)
+        assert not thread.is_alive()
+    assert closed_by(capsys) == who.removesuffix('_gone')
+
+
+def test_a_long_quiet_wait_stays_connected(capsys, monkeypatch):
+    from dashboard import mobile_voice
+    assert mobile_voice.SILENT_SECONDS == 320 and mobile_voice.COCKPIT_SILENT_SECONDS > 1800
+    monkeypatch.setattr(mobile_voice, 'SILENT_SECONDS', .5)
+    monkeypatch.setattr(mobile_voice, 'COCKPIT_SILENT_SECONDS', 4)
+    sound = bytes([130, 254]) + (641).to_bytes(2, 'big') + bytes(645)
+    sent = cockpit_got = 0
+    with tunnel() as (phone, cockpit, thread):
+        # Only the microphone is heard, for three times the limit of the phone. Time it by
+        # the clock: a short sleep can take several times longer on a busy machine.
+        cockpit.settimeout(1)
+        until = time.monotonic() + 3 * mobile_voice.SILENT_SECONDS
+        while time.monotonic() < until:
+            phone.sendall(sound)
+            sent += len(sound)
+            while cockpit_got < sent:
+                data = cockpit.recv(65536)
+                assert data, 'the voice ended while the microphone was heard'
+                cockpit_got += len(data)
+            time.sleep(.02)
+        assert thread.is_alive() and cockpit_got == sent
+        reply = bytes([129, 2]) + b'{}'
+        cockpit.sendall(reply)
+        phone.settimeout(1)
+        assert phone.recv(100) == reply
+        # A phone that is no longer heard still ends it.
+        thread.join(2)
+        assert not thread.is_alive()
+    assert closed_by(capsys) == 'phone_silent'
+
+
+def test_a_silent_cockpit_does_not_hold_the_phone_forever(capsys, monkeypatch):
+    from dashboard import mobile_voice
+    monkeypatch.setattr(mobile_voice, 'COCKPIT_SILENT_SECONDS', .5)
+    with tunnel() as (_, _, thread):
+        thread.join(3)
+        assert not thread.is_alive()
+    assert closed_by(capsys) == 'cockpit_silent'
+
+
 def test_unread_replies_are_logged_outside_playback(capsys):
     from dashboard.mobile_voice import PLAYBACK_EVENTS, REPLY_EVENTS, upload
 
@@ -430,6 +576,10 @@ def test_unread_replies_are_logged_outside_playback(capsys):
     calls = re.findall(r"\b(?:diagnostic|pause)\(s,([^;\n]*)|\blose\(([^;\n]*)", voice)
     names = {name for call in calls for name in re.findall(r"'([a-z]+(?:_[a-z]+)+)'", ''.join(call))}
     names |= set(re.findall(r"\blost:'([a-z_]+)'", (mobile / 'conversation.js').read_text()))
+    ends = set(re.findall(r"\bclose\('[^']+','([a-z]+)'\)", voice)) | {'startup', 'idle', 'connection', 'mute', 'ended', 'hidden', 'page'}
+    ends |= set(re.findall(r"\bstop\((?:why=)?'([a-z]+)'\)", (mobile / 'mobile.js').read_text()))
+    assert {'target', 'recipient', 'cockpit', 'receive', 'reader', 'pane'} <= ends
+    names |= {'closed_' + why for why in ends}
     assert len(names) > 20 and 'mode_change' in names
     known = {name.decode() for name in PLAYBACK_EVENTS | REPLY_EVENTS}
     assert names - known - {'barge_in', 'echo_resume'} == set()
@@ -438,11 +588,11 @@ def test_unread_replies_are_logged_outside_playback(capsys):
 @pytest.mark.parametrize('case', ['single', 'together', 'apart', 'scrolled', 'burst', 'notice', 'offline', 'noise', 'echo', 'question',
                                   'talking', 'recognition', 'interrupt', 'reread', 'whole',
                                   'hidden', 'flicking', 'waiting', 'network', 'unsent', 'blocked', 'stays_closed', 'long',
-                                  'unclear', 'hearing', 'joined',
+                                  'unclear', 'hearing', 'joined', 'by_hand',
                                   'steer_before_reply', 'steer_two_waiting', 'steer_three_in_a_row',
                                   'steer_merged_prompt', 'steer_merged_then_third', 'steer_cut_first_no_repeat',
                                   'steer_second_missing_times_out', 'steer_heard_first_keeps_second',
-                                  'normal_before_reply', 'steer_guards'])
+                                  'normal_before_reply', 'steer_guards', 'volume', 'call_row', 'own_clock', 'closed_why', 'microphone', 'lost_recipient', 'unplugged', 'notices'])
 def test_converse_reads_every_reply(case):
     if not shutil.which('node'):
         pytest.skip('Node required')
