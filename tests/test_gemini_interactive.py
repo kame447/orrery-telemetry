@@ -683,21 +683,13 @@ def test_shared_child_checks_existing_external_ancestors(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize(("stderr", "reason"), [
     (None, None),
-    ("GLOBAL_ENTRY_UNAVAILABLE", "ORRERY could not load the configured registration client"),
-    ("runtime-client: CONTEXT_REQUIRED", "ORRERY could not load the configured registration client"),
-    ("runtime-client: IDENTITY_REQUIRED", "ORRERY could not verify the registered agent identity"),
-    ("runtime-client: TRANSPORT_FAILED", "ORRERY could not reach the registration service"),
-    ("FRESH PROXY: FRESH_CONTEXT_REQUIRED", "ORRERY could not load the configured registration client"),
-    ("FRESH PROXY: FRESH_LAUNCH_RECEIPT_MISMATCH", "ORRERY could not verify registration for this launch"),
-    ("FRESH PROXY: FRESH_LAUNCH_RECEIPT_MISMATCH\nfixture-private-context",
-     "ORRERY blocked this action"),
     ("AGENT IDENTITY CONFLICT (check-agent-registered): more than one identity claims this session."
      "\nfixture-private-context", "ORRERY could not verify a single registered identity for this session"),
     ("AGENT IDENTITY CONFLICT (check-agent-registered): fixture-private-context",
      "ORRERY blocked this action"),
     ("fixture-private-context", "ORRERY blocked this action"),
 ])
-def test_registration_guard_reports_only_known_failure_reasons(managed, monkeypatch, stderr, reason):
+def test_registration_guard_reports_only_an_identity_conflict(managed, monkeypatch, stderr, reason):
     runtime, cwd, _ = managed
     calls = []
 

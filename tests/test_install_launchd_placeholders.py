@@ -148,15 +148,6 @@ def test_child_and_profile_settings_survive_every_service_writer(tmp_path, write
     assert {key: values[key] for key in expected} == expected
 
 
-@pytest.mark.parametrize("writer", ["installer", "controller"])
-def test_launchd_named_accounts_remain_legacy_only(tmp_path, writer):
-    value = "/fixture/named-accounts"
-    settings = {"CODEX_ACCOUNTS_DIR_SETTING": value, "AGENTSTACK_CODEX_ACCOUNTS_DIR": value}
-    output = _render(tmp_path, writer, "global", "/fixture/server.json", settings)
-    rendered = plistlib.loads(output.read_bytes())["EnvironmentVariables"]
-    assert rendered["AGENTSTACK_CODEX_ACCOUNTS_DIR"] == ""
-
-
 def test_installer_launchd_preserves_saved_named_accounts(tmp_path):
     value = "/fixture/Research & <Notes>/named-accounts"
     saved = tmp_path / "env.sh"

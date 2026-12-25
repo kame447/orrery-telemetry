@@ -60,8 +60,8 @@ def serve(mode, capability=True, external_first=None):
     for name in ("mail_node_reader.js", "mail_node_reader.css"):
         assets["/" + name] = (DASHBOARD / name, "text/javascript" if name.endswith(".js") else "text/css")
     state = {"calls": [], "code": 200, "older_code": 200, "capability": capability,
-             "hold": None, "scope": "fixture-a", "mail_reader_scope": "first-generation",
-             "retired_viewpoint": False, "fresh_poll_errors": {}}
+             "hold": None, "scope": "fixture-a",
+             "retired_viewpoint": False, "poll_errors": {}}
     roster = ROSTER
     edges = EDGES
     if external_first is not None:
@@ -98,14 +98,13 @@ def serve(mode, capability=True, external_first=None):
                 return self.send(page, mime="text/html", page=True)
             if path == "/api/version":
                 return self.send({"runtime_mode": mode, "capabilities": {**caps, "global_dashboard_ui": 1}})
-            if mode == "fresh" and path in {"/api/agents", "/api/graph"}:
-                fault = state["fresh_poll_errors"].get(path)
+            if mode == "instance" and path in {"/api/agents", "/api/graph"}:
+                fault = state["poll_errors"].get(path)
                 if fault:
                     status, reason = fault
                     return self.send({"ok": False, "error_code": reason}, status)
                 rows = {"agents": roster} if path == "/api/agents" else {"nodes": roster, "edges": [], "spawn": []}
-                return self.send({**rows, "mail_instance_id": state["scope"],
-                                  "mail_reader_scope": state["mail_reader_scope"]})
+                return self.send({**rows, "mail_instance_id": state["scope"]})
             if path == "/api/agents":
                 if mode == "global" and state["retired_viewpoint"]:
                     items = [{**row, "retired_at": STAMP, "task_description": "Retired fixture"} if
@@ -440,17 +439,17 @@ def test_a_scope_change_removes_old_bodies_from_panel_and_offline_cache(transiti
 
 
 @pytest.mark.parametrize("path,poll", [("/api/graph", "netTick()")])
-@pytest.mark.parametrize("change", ["ACTOR_RETIRED", "CREDENTIAL_GENERATION_MISMATCH", "new-actor"])
-def test_fresh_poll_viewer_change_discards_body_pending_page_and_offline_cache(path, poll, change):
-    with page("fresh") as (browser, js, wait, open_node, state):
+@pytest.mark.parametrize("change", ["denied", "new-instance"])
+def test_poll_viewer_change_discards_body_pending_page_and_offline_cache(path, poll, change):
+    with page("instance") as (browser, js, wait, open_node, state):
         open_node(MCP["name"])
         wait("Boolean(document.querySelector('.mail-node-body'))")
         js(poll)
         assert js("document.querySelector('.mail-node-body')?.textContent") == BODY
-        state["fresh_poll_errors"][path] = (503, "busy")
+        state["poll_errors"][path] = (503, "busy")
         js(poll)
         assert js("document.querySelector('.mail-node-body')?.textContent") == BODY
-        state["fresh_poll_errors"].clear()
+        state["poll_errors"].clear()
 
         held = threading.Event()
         state["hold"] = held
@@ -461,10 +460,10 @@ def test_fresh_poll_viewer_change_discards_body_pending_page_and_offline_cache(p
             while time.monotonic() < deadline and not any("cursor" in query for _, _, query in state["calls"]):
                 time.sleep(.025)
             assert any("cursor" in query for _, _, query in state["calls"])
-            if change == "new-actor":
-                state["mail_reader_scope"] = "second-generation"
+            if change == "new-instance":
+                state["scope"] = "fixture-b"
             else:
-                state["fresh_poll_errors"][path] = (409, change)
+                state["poll_errors"][path] = (403, change)
             js(poll)
             assert not js("Boolean(document.querySelector('#mail-node-reader[open], .mail-node-body'))")
         finally:
