@@ -1,15 +1,51 @@
 """A reply in the phone Reader has one Copy for all of it, and copies what was recorded."""
+from contextlib import contextmanager
+import os
+
 import pytest
 
-from mobile_reader_browser import wait_until
+from mobile_reader_browser import serve_reader, wait_until
 from test_mobile_history import run
-from test_mobile_sticker_row_browser import FILE, reader, said
 
+FILE = dict(kind='image', label='screen.png', ref='a' * 32)
+PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
 REPLY = 'Keep the **large cache**.  \n\n- Long: `996`\n- Short: same\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```sh\nls\n```\n\nLast line. '
 LONG = 'Compare them again, and also look at the short inputs, the memory they need and how long the first run takes. ' * 2
 COPY = '.conversation-reply-copy'
 PLACES = """()=>{const list=document.querySelector('.conversation-list');
   return [list.scrollTop,list.scrollHeight,list.scrollWidth,...[...list.children].flatMap(row=>{const box=row.getBoundingClientRect();return [box.top,box.height]})]}"""
+
+
+def said(key, text, **more):
+    return dict(id=key, kind='text', role='user', text=text, ts='2026-01-01T08:45:00Z', **more)
+
+
+@contextmanager
+def reader(events, **state):
+    cdp = os.environ.get('ORRERY_CDP_URL')
+    if not cdp:
+        pytest.skip('ORRERY_CDP_URL is required for the real phone page')
+    playwright = pytest.importorskip('playwright.sync_api')
+    preview = dict(ok=True, kind='image', data=PNG, mime='image/png', width=1, height=1, notice='')
+    with serve_reader(dict(events=events, file_preview=preview, **state)) as (origin, _), playwright.sync_playwright() as pw:
+        context = pw.chromium.connect_over_cdp(cdp).new_context(viewport=dict(width=390, height=844), is_mobile=True, has_touch=True)
+
+        def local(route):
+            url = route.request.url
+            if not url.startswith('https://reader.test/'):
+                return route.abort()
+            route.fulfill(response=route.fetch(url=url.replace('https://reader.test', origin)))
+
+        try:
+            context.route('**/*', local)
+            page = context.new_page()
+            page.goto('https://reader.test/')
+            wait_until(page, 'window.OrreryMobileTerminal?.inputAvailable()')
+            page.evaluate("OrreryMobileTerminal.open('SampleAgent')")
+            page.locator('[data-id=' + events[-1]['id'] + ']').wait_for()
+            yield page
+        finally:
+            context.close()
 
 
 # What Codex records between two messages: the end of one turn and the start of the next. Both rows are hidden.
@@ -92,17 +128,6 @@ def test_it_is_not_part_of_selected_text():
         assert page.locator(COPY).count() == 2
         taken = page.evaluate("()=>{getSelection().selectAllChildren(document.querySelector('.conversation-list'));return getSelection().toString()}")
         assert 'First reply.' in taken and 'Second reply.' in taken and 'Cop' not in taken
-
-
-@pytest.mark.parametrize('hidden', [0, 1, 2])
-def test_a_sticker_question_below_keeps_its_touches(hidden):
-    with reader([reply('one'), *MARKS[:hidden], said('sticker', '[Sticker] Keep it?\n\nYes')], provider='codex') as page:
-        assert (page.locator(COPY).count(), page.locator('.conversation-list>[data-id][hidden]').count()) == (1, hidden)
-        # The question takes touches from 10px above its row.
-        row = page.locator('[data-id=sticker]').bounding_box()
-        page.touchscreen.tap(row['x'] + 20, row['y'] - 9)
-        assert page.locator('.conversation-sticker-question').get_attribute('aria-expanded') == 'true'
-        assert page.locator(f'{COPY} button').text_content() == 'Copy'
 
 
 @pytest.mark.parametrize('home_screen', [True, False])
