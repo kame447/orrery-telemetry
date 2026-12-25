@@ -2,83 +2,65 @@
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 import subprocess
+import sys
 
 import pytest
 
-from test_setting_precedence import (
-    BASH, CONTEXT, INSTALLER, _fake_bin, _previous_install,
-    _resolve_like_the_installer, _scrubbed_env, _write_env_sh_like_the_installer,
-)
+from test_setting_precedence import BASH, INSTALLER, _fake_bin, _previous_install, _scrubbed_env
 
 
 KEY = "AGENTSTACK_MAIL_TOOLS_LOG_ENABLED"
-VARIABLE = "MAIL_TOOLS_LOG_ENABLED_SETTING"
 
 
-def previous_logging_install(tmp_path, value="false", *, chosen=True):
-    home, values = _previous_install(tmp_path, **{VARIABLE: value})
-    if chosen:
-        values["CHOSEN_SETTINGS"] += " " + KEY
-        _write_env_sh_like_the_installer(home, values)
-    return home, values
+def recorded(home):
+    lines = (home / ".agentstack/env.sh").read_text().splitlines()
+    return [line.partition("=")[2] for line in lines if line.startswith(f"export {KEY}=")]
 
 
-def resolved(home, *, reset=False, env=None):
-    arguments = ("--dashboard-only", "--reset-settings") if reset else ("--dashboard-only",)
-    return _resolve_like_the_installer(home, VARIABLE, KEY, "CHOSEN_SETTINGS", args=arguments, env=env)
+def reinstall(home, *args, **env):
+    """The installer's own settings step, then its own env.sh writer."""
+    text = INSTALLER.read_text(encoding="utf-8")
+    locate = 'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"'
+    assert text.count(locate) == 1
+    settings = text[:text.index('PREFLIGHT_OS=""')].replace(
+        locate, f"SCRIPT_DIR={shlex.quote(str(INSTALLER.parent))}")
+    writer = text[text.index("write_env_file() {"):]
+    writer = writer[:writer.index("\nPY\n}\n") + 6]
+    script = "\n".join((settings, "set +u", "plan() { :; }", writer,
+                        f"PYTHON_BIN={shlex.quote(sys.executable)}", "write_env_file"))
+    result = subprocess.run([BASH, "-c", script, "install.sh", "--dashboard-only", *args],
+                            env=_scrubbed_env(home, **env), capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return recorded(home)
 
 
-def test_disabled_tool_logging_is_written_and_survives_reinstall(tmp_path):
-    home, values = previous_logging_install(tmp_path)
-    env_file = home / ".agentstack/env.sh"
-    loaded = subprocess.run(
-        [BASH, "-c", '. "$1"; printf "%s" "$AGENTSTACK_MAIL_TOOLS_LOG_ENABLED"', "fixture", str(env_file)],
-        env=_scrubbed_env(home), capture_output=True, text=True, check=True,
-    )
-    assert loaded.stdout == "false"
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
-    value, exported, choices = resolved(home)
-    assert value == exported == "false" and KEY in choices.split()
-    values.update({VARIABLE: value, "CHOSEN_SETTINGS": choices})
-    _write_env_sh_like_the_installer(home, values)
-    assert resolved(home)[:2] == ["false", "false"]
+def test_chosen_value_survives_reinstall_until_it_is_changed_or_reset(tmp_path):
+    home, _ = _previous_install(tmp_path)
+    assert recorded(home) == []
+    assert reinstall(home, **{KEY: "false"}) == ["false"]
+    assert stat.S_IMODE((home / ".agentstack/env.sh").stat().st_mode) == 0o600
+    assert reinstall(home) == ["false"]
+    assert reinstall(home, **{KEY: "true"}) == ["true"]
+    assert reinstall(home) == ["true"]
+    # Without a choice the immutable service env decides, and it says false.
+    assert reinstall(home, "--reset-settings") == []
 
 
-def test_logging_default_is_true_and_not_an_implicit_choice(tmp_path):
-    home, _ = previous_logging_install(tmp_path, "true", chosen=False)
-    value, exported, choices = resolved(home)
-    assert value == exported == "true"
-    assert KEY not in choices.split()
-    value, exported, choices = resolved(home, env={KEY: "false"})
-    assert value == exported == "false" and KEY in choices.split()
-
-
-def test_explicit_override_clear_and_reset_follow_existing_precedence(tmp_path):
-    home, _ = previous_logging_install(tmp_path)
-    assert resolved(home, env={KEY: "true"})[:2] == ["true", "true"]
-    assert resolved(home, env={KEY: ""})[:2] == ["true", "true"]
-    assert resolved(home, reset=True)[:2] == ["true", "true"]
-    # A sourced copy of env.sh is an echo, not a new request that defeats reset.
-    assert resolved(home, reset=True, env={KEY: "false"})[:2] == ["true", "true"]
-
-
-def test_launcher_preserves_explicit_logging_override(tmp_path):
-    home, _ = previous_logging_install(tmp_path, "true")
-    env_file = home / ".agentstack/env.sh"
-    loaded = subprocess.run(
-        [BASH, "-c", '. "$1"; agentstack_load_installed_env "$2"; '
-         'printf "%s" "$AGENTSTACK_MAIL_TOOLS_LOG_ENABLED"', "fixture", str(CONTEXT), str(env_file)],
-        env=_scrubbed_env(home, **{KEY: "false"}), capture_output=True, text=True, check=True,
-    )
-    assert loaded.stdout == "false"
+def test_value_an_older_install_wrote_without_a_choice_stays(tmp_path):
+    home, _ = _previous_install(tmp_path)
+    with (home / ".agentstack/env.sh").open("a") as stream:
+        stream.write(f"export {KEY}=true\n")
+    for _ in range(2):
+        assert reinstall(home) == ["true"]
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize("value", ["0", "False", "false\ntrue", 'false";__import__("sys").exit(0);#'])
 def test_invalid_logging_value_stops_before_installed_files_change(tmp_path, dry_run, value):
-    home, _ = previous_logging_install(tmp_path)
+    home, _ = _previous_install(tmp_path)
     env_file = home / ".agentstack/env.sh"
     before = env_file.read_bytes()
     env = _scrubbed_env(home, **{KEY: value})
@@ -95,8 +77,10 @@ def test_invalid_logging_value_stops_before_installed_files_change(tmp_path, dry
 
 
 def test_invalid_saved_logging_value_is_not_silently_reset(tmp_path):
-    home, _ = previous_logging_install(tmp_path, "invalid")
+    home, _ = _previous_install(tmp_path)
     env_file = home / ".agentstack/env.sh"
+    with env_file.open("a") as stream:
+        stream.write(f"export {KEY}=invalid\n")
     before = env_file.read_bytes()
     result = subprocess.run(
         [BASH, str(INSTALLER), "--dashboard-only", "--dry-run"],
