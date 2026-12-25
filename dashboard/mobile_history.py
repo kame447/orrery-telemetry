@@ -240,6 +240,54 @@ def project_markdown_images(raw, bodies, issue):
     return projected
 
 
+# The notes on a document, as the cockpit sends them: in one line, or in a file when they do not fit.
+NOTES_FILE = re.compile(r'Read the attached document review notes and follow each instruction in order: '
+                        r'@?\./\.orrery-input-files/[a-f0-9]{32}\.txt\s*')
+NOTE_FIELD = re.compile(r'(?:Note \d+:(?: |\Z))?(?:(File|Heading|Quote|Instruction|Reply): (".*")(?: \(shortened\))?)?')
+NOTES_SHOWN = 3
+
+
+def project_notes(text, limit):
+    """What the sender's bubble shows of the notes in a text: the document, their count, the first
+    ones and the message sent with them. Nothing for any other text."""
+    if not isinstance(text, str):
+        return {}
+    if NOTES_FILE.fullmatch(text):
+        return {'input_display_text': 'Document notes'}
+    lines = text.startswith('Document notes\n')
+    if not lines and not text.startswith('Document notes: "'):
+        return {}
+    # A quoted field holds no bar and no line end, so these part the fields.
+    end = None if lines else re.search(r' \| Reply: |\n', text)
+    fields, reply = (text[:end.start()], text[end.end():]) if end else (text, '')
+    path, heading, notes = '', '', []
+    try:
+        for field in fields.split('\n' if lines else ' | ')[1:]:
+            name, value = NOTE_FIELD.fullmatch(field).groups()
+            value = json.loads(value or '""')
+            if name == 'File':
+                path = value
+            elif name == 'Heading':
+                heading = value
+            elif name == 'Quote':
+                # The text of a PDF area is its place in numbers. The heading names the page.
+                area = heading.startswith('PDF area')
+                notes.append([' · '.join(heading.split(' · ')[:2]) if area else value, ''])
+                heading = ''
+            elif name == 'Instruction':
+                notes[-1][1] = value.strip()
+            elif name == 'Reply':
+                reply = value
+    except (AttributeError, IndexError, ValueError):
+        return {}
+    if not path or not notes:
+        return {}
+    shown = [{'quote': _label(quote.strip().split('\n', 1)[0], 512), 'note': _text(note, limit)[0]}
+             for quote, note in notes[:NOTES_SHOWN]]
+    return {'input_display_text': _text(reply, limit)[0],
+            'notes': {'file': _label(path.split('/')[-1]), 'count': len(notes), 'shown': shown}}
+
+
 def project_event(raw, text_limit=MAX_TEXT, mail_limit=MAX_MAIL_BODY, issue=None, issue_diff=None,
                   *, provider=None, issue_detail=None):
     """Only displayed fields. Diffs, command bodies, cockpit IDs, cursors and tool
@@ -362,6 +410,8 @@ def project_event(raw, text_limit=MAX_TEXT, mail_limit=MAX_MAIL_BODY, issue=None
         if (raw.get('kind') == 'tool' and raw.get('role') == 'assistant' and isinstance(raw.get('text'), str) and SHOW_FILES.fullmatch(raw['text'])
                 or raw.get('kind') == 'text' and raw.get('role') == 'user' and raw.get('input_images') is True):
             result['shown'] = True
+    if kind == 'text' and role == 'user':
+        result.update(project_notes(raw.get('input_display_text') or raw.get('text'), text_limit))
     return result
 
 
