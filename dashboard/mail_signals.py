@@ -142,12 +142,14 @@ def read_notification_state(path):
     return state if isinstance(state, dict) else {}
 
 
-def terminal_delivery(state, agent, message_id):
+def terminal_delivery(state, agent, message_id, uses_terminal):
     """What the watcher recorded about typing one Mail's notice for ``agent``.
 
     Never inferred from the read or ACK receipts, and neither is changed. A row
     is gone about a week after its last attempt, and other routes leave none, so
-    ``unknown`` does not mean undelivered.
+    ``unknown`` does not mean undelivered. The watcher looks for a tmux session
+    whatever the recipient is, so a miss counts only when uses_terminal(agent)
+    says that the recipient has one.
     """
     unknown = {'state': 'unknown', 'ts_unix': None}
     # "Name@peer" is on another machine; this watcher cannot speak for it.
@@ -162,7 +164,8 @@ def terminal_delivery(state, agent, message_id):
     else:
         name, at = 'no_session' if result == 'session_not_found' else 'unconfirmed', entry.get('last_attempt_epoch')
         # Below the importance threshold the watcher does not try at all.
-        known = source == 'watcher' and isinstance(result, str) and result not in ('', 'below_min_importance')
+        known = (source == 'watcher' and isinstance(result, str) and result not in ('', 'below_min_importance')
+                 and uses_terminal(agent))
     if not known or type(at) is not int or at <= 0:
         return unknown
     return {'state': name, 'ts_unix': at}
