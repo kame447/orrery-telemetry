@@ -119,6 +119,8 @@ def test_claude_task_picker_after_mode_footer(interrupt, expected):
     for observed, state in (
         (pane, expected),
         (pane + "\n  ● Explore  Reviewing changes     15s · ↑ 280 tokens", expected),
+        (pane + "\n  ○ review  Reading files     2m · ↑ 1 token" * 11, expected),
+        ("  ⏺ main\n" + pane + "\n  ○ review  Reading files     2m · ↑ 1 token" * 11, expected),
         (pane + "\n⏺ Done", "wait"),
         (pane.replace("5m 1s ·", "·"), "wait"),
         (pane.replace("  ⏺ main\n", ""), "wait"),

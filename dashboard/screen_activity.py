@@ -100,7 +100,7 @@ _AGY_WORK = re.compile(
 _AGY_TIP = re.compile(r"└ Tip: \S.*")
 _CLAUDE_WARNING_START = re.compile(r"( {2,})⚠️?[ \t]+(\S.*)")
 _CLAUDE_CHILD_TASK = re.compile(
-    r"  ◯ \S.* (?:\d+h )?(?:\d+m )?\d+s(?: · [↑↓] [\d.,]+[kKmM]? tokens)?")
+    r"  [◯●⏺○] +\S.* \d+[hms](?: \d+[ms]){0,2}(?: · [↑↓] [\d.,]+[kKmM]? tokens?)?")
 _CLAUDE_WRAPPED_PROGRESS = re.compile(
     r"\((?:running [^()·]{1,80} · )?(?:(\d+)h )?(?:(\d+)m )?(\d+)s"
     r"(?: · (?:[↑↓] [\d.,]+[kKmM]? tokens|thinking|thought for \d+s))*\)")
@@ -360,17 +360,6 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
             r"(?:\s+\(shift\+tab to cycle\))?(?:\s+·\s+.*)?\s*",
             line) is not None
 
-    # A task picker is part of the Claude footer only if it fills the
-    # remainder of the pane. A later reply must invalidate the old control.
-    for idx in range(len(lines) - 1, max(-1, len(lines) - 17), -1):
-        if (idx in fenced_rows or not lines[idx].rstrip().endswith(" · ↓ to manage")
-                or not mode_footer(lines[idx])):
-            continue
-        picker = [row.rstrip() for row in lines[idx + 1:] if row.strip()]
-        if _claude_task_picker(picker):
-            lines = lines[:idx + 1]
-        break
-
     def interrupt_control(line):
         # A narrow mode footer clips the hint ("esc to int…"). Only a whole
         # segment of a recognized mode footer is read, so prose mentioning the
@@ -390,7 +379,7 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
     def without_claude_task_list(rows):
         # Only a complete list at the end of the pane belongs to the mode
         # footer. Later output must still invalidate an old interrupt hint.
-        main = next((i for i, row in enumerate(rows) if row.rstrip() == "  ⏺ main"), None)
+        main = max((i for i, row in enumerate(rows) if row.rstrip() == "  ⏺ main"), default=None)
         if main is None:
             return rows
         footer = next((row.rstrip() for row in reversed(rows[:main]) if row.strip()), "")
@@ -476,6 +465,8 @@ def _runtime_activity(text: str, *, unknown="wait") -> tuple[str | None, str]:
         footer = codex_composer_footer(rows, prompt, frame_width=frame_width)
         return footer, bool(footer and interrupted)
 
+    # A long list would push the composer out of the rows searched below.
+    lines = without_claude_task_list(lines)
     composer = None
     verified_codex = None
     codex_interrupt_footer = claude_interrupt_footer = False
