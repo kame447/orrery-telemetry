@@ -762,6 +762,17 @@ function body(text,assistant=false,images){
 }
 function replyReference(text,withAttachments=false){
  if(typeof text!=='string'||!text.startsWith('Reference: '))return null;
+ // A passage of a document. formatQuote leaves no bar in a field, so the first marker starts the reply.
+ const passage=/^Reference: .+? · document \| File: ("[^|]+")(?: \| Heading: ("[^|]+"))? \| Quote: ("[^|]+")(?: \(shortened\))? \| Reply:(?: ([^]*))?$/.exec(text);
+ if(passage){
+  const reply=passage[4]??'';
+  try{
+   const [path,heading,quote]=passage.slice(1,4).map(field=>JSON.parse(field||'""'));
+   // The text of a PDF area is its place in numbers. The heading names the page.
+   const shown=heading.startsWith('PDF area')?heading.split(' · ').slice(0,2).join(' · '):quote;
+   return reply.trim()||withAttachments?{path,quote:shown,reply}:null;
+  }catch(_){return null;}
+ }
  const lines=text.replace(/\r\n?/g,'\n').split('\n');
  // The mobile prepare/confirm contract carries a single line with a JSON string for the quote.
  const oneLine=lines.length===1&&/^Reference: (.+?) \| Recorded message: (\S+) \| Quote: ("(?:[^"\\\x00-\x1f]|\\.)*") \| Reply:(?: (.*))?$/.exec(lines[0]);
@@ -789,6 +800,7 @@ function referenceRow(id){
 function updateReferenceCards(){
  for(const card of list.querySelectorAll('.conversation-reply-reference')){
   const ref=referenceCards.get(card);
+  if(!ref)continue;
   const available=recordConfirmed&&(referenceRow(ref.id)||older&&events.length<MAX_KEPT&&older!==ref.failedCursor);
   card.setAttribute('aria-disabled',String(!available));
   card.title=ref.label+'\n'+ref.quote+(available?'':'\n\n'+missingReference);
@@ -845,7 +857,28 @@ function resolvePeerName(raw){
  }
  return window.OrreryMobileProfile?.forName(value)?value:'';
 }
+// A line like a quoted message, with nothing to jump to.
+function referenceLine(name,text){
+ const line=make('div','conversation-reply-reference');line.setAttribute('aria-disabled','true');line.title=(name&&name+'\n')+text;
+ if(name)line.append(make('span','conversation-reply-reference-agent',name));
+ line.append(make('span','conversation-reply-reference-quote',text.trimStart().split('\n',1)[0].trimEnd()));
+ return line;
+}
+// The notes on a document, as the relay read them: how many, the first ones in pairs, and the rest counted.
+function noteRows({file,count,shown}){
+ const rows=[referenceLine('',count+(count===1?' note · ':' notes · ')+file)];
+ for(const {quote,note} of shown){
+  const line=referenceLine('',quote);rows.push(line);
+  if(!note){line.classList.add('conversation-reference-uncommented');continue;}
+  const words=make('div','conversation-reference-note');words.append(body(note));rows.push(words);
+ }
+ if(count>shown.length){
+  const more=referenceLine('','+'+(count-shown.length)+' more');more.classList.add('conversation-reference-uncommented');rows.push(more);
+ }
+ return rows;
+}
 function referenceCard(ref){
+ if(ref.path)return referenceLine(ref.path.split('/').pop(),ref.quote);
  const card=make('button','conversation-reply-reference');
  card.type='button';
  const at=ref.ts?referenceClock.format(Date.parse(ref.ts)):'';
@@ -1224,17 +1257,19 @@ function row(e){
  if(human)r.title=time?'You · '+time:'You';
  if(command){if(command.shell)r.append(make('small','conversation-speaker','SHELL'));markdown().renderCommand(record.output,r);}
  else{
-  const reference=human&&!e.truncated&&replyReference(visibleText,e.input_display_text!==undefined&&Boolean(e.files?.length));
+  const notes=human&&e.notes;
+  const reference=human&&!notes&&!e.truncated&&replyReference(visibleText,e.input_display_text!==undefined&&Boolean(e.files?.length));
   const presentation=human&&!e.truncated
    ?stripVoiceTag(reference?reference.reply:visibleText,Boolean(reference))
    :{body:reference?reference.reply:visibleText,voice:false};
   if(e.role==='assistant')r.append(speaker(e));
   const text=body(presentation.body,e.role==='assistant',e.markdown_images);
   let wash=r;
-  if(reference){
+  if(reference||notes){
    r.classList.add('conversation-has-reference');
    wash=make('div','conversation-reference-body');wash.append(text);
-   r.append(referenceCard(reference),wash);
+   r.append(...notes?noteRows(notes):[referenceCard(reference)]);
+   if(!notes||presentation.body)r.append(wash);
   }else r.append(text);
   if(presentation.voice)markVoice(r,wash,e.ts);
  }

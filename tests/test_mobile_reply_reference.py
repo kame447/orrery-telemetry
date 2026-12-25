@@ -4,6 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from dashboard.mobile_history import project_event
 from mobile_reader_browser import phone  # noqa: F401
 
 
@@ -66,6 +67,65 @@ def test_recorded_one_line_reply_preserves_escaped_quote_and_reply_delimiter(pho
     assert js(CARD + '.title').endswith(quote)
     assert js('document.querySelector("[data-id=reply] .conversation-text").textContent') == body
     assert js(CARD + '.getAttribute("aria-disabled")') == 'false'
+
+
+def test_recorded_document_quote_shows_the_passage_above_the_reply(phone):
+    _, js, wait, _ = phone
+    quote = 'Keep "quoted text" | Reply: inside the quote.\nSecond line.'
+    body = 'Check again | Reply: this is still the reply.\nNext line.'
+    field = json.dumps(quote).replace('|', '\\u007c')
+    text = ('Reference: SampleAgent · document | File: "/workspace/docs/rollout.md" | Heading: "Before switching"'
+            f' | Quote: {field} | Reply: {body}')
+    shortened = text.replace(' | Heading: "Before switching"', '').replace(' | Reply: Check', ' (shortened) | Reply: Check')
+    broken = text.replace('"Keep ', '"Keep \\q')
+    publish(phone, event('message', reply('result'), 'user'), event('reply', text, 'user'), event('shortened', shortened, 'user'),
+            event('image', text, 'user', input_display_text=text.replace(' ' + body, ''), files=[dict(label='plan.png', kind='image')]),
+            event('broken', broken, 'user'))
+    # A message quote among the document quotes still finds its source.
+    wait("document.querySelector('[data-id=message] .conversation-reply-reference').getAttribute('aria-disabled')==='false'")
+    for id, words in dict(reply=body, shortened=body, image='').items():
+        row = f'document.querySelector("[data-id={id}]")'
+        line = row + '.querySelector(":scope > .conversation-reply-reference")'
+        assert js(line + '?.querySelector(".conversation-reply-reference-agent").textContent') == 'rollout.md'
+        assert js(line + '.querySelector(".conversation-reply-reference-quote").textContent') == quote.splitlines()[0]
+        assert js(line + '.title') == 'rollout.md\n' + quote
+        assert js(row + '.querySelector(".conversation-text").textContent') == words
+        # The text does not say where the passage is, so there is nothing to press.
+        assert js(line + '.matches("button,[tabindex],[role]")') is False
+        assert js(f'{line}.getBoundingClientRect().right === {row}.getBoundingClientRect().right')
+    assert js('document.querySelector("[data-id=broken] .conversation-text").textContent') == broken
+    assert js('document.querySelector("[data-id=broken] .conversation-reply-reference")===null')
+
+
+def test_document_notes_show_in_pairs_with_the_rest_counted(phone):
+    _, js, _, _ = phone
+    line = ('Document notes: "SampleAgent" | File: "/workspace/docs/plan.md" | Note 1: Heading: "Steps" | Quote: "First step.\\nMore of it."'
+            ' | Instruction: "Shorten \\u007c this" | Note 2: Quote: "Second step." | Note 3: Quote: "Third step." | Instruction: "Keep"'
+            ' | Note 4: Quote: "Fourth step." | Instruction: "Later"')
+    first = 'Document notes: "SampleAgent" | File: "/workspace/docs/plan.md" | Note 1: Quote: "First step." | Instruction: "Shorten this"'
+    lost = 'Read the attached document review notes and follow each instruction in order: @./.orrery-input-files/' + 'a' * 32 + '.txt '
+    area = ('Reference: SampleAgent · document | File: "/workspace/docs/report.pdf" | Heading: "PDF area · page 3 · TeX location unverified"'
+            ' | Quote: "PDF area: physical page 3; x0,y0,x1,y1=1,2,3,4" | Reply: Redraw this.')
+    publish(phone, *(project_event(event(id, text, 'user')) for id, text in
+                     dict(area=area, notes=line + ' | Reply: Go | ahead.', alone=first, lost=lost).items()))
+    parts = """(id=>[...document.querySelector('[data-id='+id+']').children].map(node=>{
+      const box=node.getBoundingClientRect();return [node.className.split(' ')[0],node.textContent,Math.round(box.right),box.top,box.bottom];}))"""
+    notes = js(parts + '("notes")')
+    assert [part[:2] for part in notes] == [
+        ['conversation-reply-reference', '4 notes · plan.md'],
+        ['conversation-reply-reference', 'First step.'], ['conversation-reference-note', 'Shorten | this'],
+        ['conversation-reply-reference', 'Second step.'],
+        ['conversation-reply-reference', 'Third step.'], ['conversation-reference-note', 'Keep'],
+        ['conversation-reply-reference', '+1 more'], ['conversation-reference-body', 'Go | ahead.']]
+    assert len({part[2] for part in notes}) == 1
+    # A note stays with its quote, and the next pair stands as far away as the next message.
+    gaps = [round(below[3] - above[4]) for above, below in zip(notes, notes[1:])]
+    assert gaps == [2, 2, 10, 10, 2, 10, 10]
+    alone = js(parts + '("alone")')
+    assert [part[1] for part in alone] == ['1 note · plan.md', 'First step.', 'Shorten this']
+    assert js("document.querySelector('[data-id=alone]').getBoundingClientRect().bottom") == alone[-1][4]
+    assert js("document.querySelector('[data-id=lost]').textContent") == 'Document notes'
+    assert [part[1] for part in js(parts + '("area")')] == ['report.pdfPDF area · page 3', 'Redraw this.']
 
 
 def test_incomplete_or_non_user_replies_stay_literal(phone):

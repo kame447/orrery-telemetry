@@ -1301,3 +1301,45 @@ def test_only_a_previewable_note_carries_its_location(reference, sent):
     chip = history.project_event(raw, issue=lambda ref: 'a' * 32)['files'][0]
     assert chip.get('file') == sent
     assert set(chip) <= {'label', 'kind', 'ref', 'file'}
+
+
+NOTES_FILE = ('Read the attached document review notes and follow each instruction in order: '
+              '@./.orrery-input-files/' + 'a' * 32 + '.txt ')
+
+
+def user(text, **fields):
+    return {'id': '1', 'kind': 'text', 'role': 'user', 'text': text, **fields}
+
+
+def test_document_notes_reach_the_phone_as_the_person_wrote_them():
+    area = 'PDF area: physical page 3; x0,y0,x1,y1=1,2,3,4; saved PDF SHA-256 abc.'
+    fields = [('Heading: "Part \\u007c one"', 'Quote: "A \\u007c Reply: b\\nmore"', 'Instruction: "Why?\\nTell me"'),
+              ('Quote: "No comment" (shortened)',),
+              ('Heading: "PDF area · page 3 · TeX location unverified"', f'Quote: "{area}"', 'Instruction: "Redraw"')]
+    count = 40
+    fields += [('Quote: "' + '長い引用' * 100 + '"', 'Instruction: "Later"')] * (count - len(fields))
+    shown = {'file': '計画.md', 'count': count, 'shown': [
+        {'quote': 'A | Reply: b', 'note': 'Why?\nTell me'}, {'quote': 'No comment', 'note': ''},
+        {'quote': 'PDF area · page 3', 'note': 'Redraw'}]}
+    file = 'Document notes\nFile: "/work/docs/計画.md"\n' + ''.join(
+        f'\nNote {i}:\n' + '\n'.join(note) + '\n' for i, note in enumerate(fields, 1))
+    line = 'Document notes: "Vega" | File: "/work/docs/計画.md"' + ''.join(
+        f' | Note {i}: ' + ' | '.join(note) for i, note in enumerate(fields[:3], 1))
+    assert len(file.encode()) > history.MAX_TEXT  # The count and the reply come from the whole file.
+    for raw, notes, reply in [
+        (user(NOTES_FILE, input_display_text=file), shown, ''),
+        (user(NOTES_FILE, input_display_text=file + '\nReply: "Go \\u007c ahead.\\nNow."\n'), shown, 'Go | ahead.\nNow.'),
+        (user(line), {**shown, 'count': 3}, ''),
+        (user(line + ' | Reply: Go | Reply: ahead.\nNow.'), {**shown, 'count': 3}, 'Go | Reply: ahead.\nNow.'),
+    ]:
+        event = history.project_event(raw)
+        assert (event['notes'], event['input_display_text']) == (notes, reply)
+        assert event['text'] == raw['text']  # A sent text is still matched with its record.
+    # Without its file, the sentence for the agent leaves two words.
+    lost = history.project_event(user(NOTES_FILE))
+    assert lost['input_display_text'] == 'Document notes' and 'notes' not in lost
+    # What a person typed stays as typed, and an agent's text is its own.
+    for raw in [user('See ' + NOTES_FILE), user(NOTES_FILE + 'and more'), user('Document notes'), user('Document notes: "one" | two'),
+                user('Document notes\nFile: "a.md"\n\nmine'), user(line.replace('Quote: "No', 'Quote: No')), {**user(line), 'role': 'assistant'}]:
+        event = history.project_event(raw)
+        assert 'notes' not in event and 'input_display_text' not in event
