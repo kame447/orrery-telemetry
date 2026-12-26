@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import pytest
 
 from dashboard import mail_signals, mobile_relay, server
+from test_dashboard_edge_message_identity import mail_database  # noqa: F401 -- fixture
 from test_dashboard_topic_messages import _get
 
 PATH = "/api/mail/terminal-delivery"
@@ -153,6 +154,15 @@ def test_more_mails_than_sqlite_binds_at_once_are_all_answered(record, monkeypat
 def test_the_route_refuses_anything_but_mail_ids(query):
     status, answer = _get(server, PATH + query)
     assert status == 400 and answer["ok"] is False
+
+
+def test_the_form_of_api_87_is_gone_and_the_generation_says_so(mail_database):
+    """API 87 answered `?of=NAME:ID` with a list, and repeated the state in every edge message."""
+    assert _get(server, "/api/version")[1]["api"] >= 88
+    assert _get(server, PATH + "?of=ExampleWorker:100")[0] == 400
+    status, answer = _get(server, "/api/edge-messages?a=ChatRelay&b=ExampleWorker")
+    assert status == 200 and len(answer["messages"]) == 2
+    assert not [message for message in answer["messages"] if "terminal_delivery" in message]
 
 
 def test_phones_and_other_computers_cannot_ask():

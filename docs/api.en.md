@@ -660,6 +660,8 @@ curl -s 'http://127.0.0.1:8770/api/edge-messages?a=Parent&b=WindyFermi&limit=60'
 
 The response is `{ok, messages}`. Each message includes direction, subject, body, importance, and timestamp and is used by the NETWORK edge drawer.
 
+It does not say whether a notice appeared in the terminal. The `terminal_delivery` field of this fork's API 87 is gone since API 88; read [`/api/mail/terminal-delivery`](#get-apimailterminal-delivery) instead.
+
 ## GET `/api/mail/topic`
 
 ```bash
@@ -702,6 +704,7 @@ The response has the form `{"ok":true,"deliveries":{"8452":{"WindyFermi":{"state
 - A recipient that is not listed means that nothing is known. **It does not mean undelivered.** A record goes about 7 days after the last attempt. Recipients that use no terminal (`orrery-daemon`, `codex-app`, `orrery-dot` and `orrery-muse`), recipients of an unknown kind, recipients in another project or on another computer, a Mail that was read before its notice appeared, a terminal that ended after Enter was pressed but before the notice was confirmed, and a success recorded by a watcher older than this endpoint are not listed either.
 - `shown` does not mean the Mail was read or the work started. Read (`read_ts`) and ACK (`ack_ts`) are separate values; none is inferred from another, and this endpoint changes neither.
 - It reads this computer's record only. It is not available through the peer relay (`/api/peer-relay/`) or to phones.
+- This is the form since API 88 of this fork. API 87 took `of=NAME:ID`, repeated, and answered with a list of `recipient`, `id`, `state` and `ts_unix`. Its `delivered` is now `shown`, and a recipient that was `unknown` is now not listed. `of` on API 88 is HTTP 400, and so is `ids` on API 87. Tell the two apart by `api` in [`/api/version`](#get-apiversion).
 
 ## GET `/api/messages-since`
 

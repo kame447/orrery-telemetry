@@ -673,6 +673,8 @@ curl -s 'http://127.0.0.1:8770/api/edge-messages?a=Parent&b=WindyFermi&limit=60'
 
 response は `{ok, messages}` です。message item は direction、subject、body、importance、timestamp を含み、NETWORK の edge drawer が使います。
 
+知らせが端末に出たかは入りません。この fork の API 87 にあった `terminal_delivery` は、API 88 で無くなりました。[`/api/mail/terminal-delivery`](#get-apimailterminal-delivery) で読んでください。
+
 ## GET `/api/mail/topic`
 
 ```bash
@@ -715,6 +717,7 @@ response は `{"ok":true,"deliveries":{"8452":{"WindyFermi":{"state":"no_session
 - 載っていない宛先は、分からないという意味です。**届いていないという意味ではありません。** 記録は、最後に試してから約 7 日で消えます。端末を使わない宛先（`orrery-daemon`、`codex-app`、`orrery-dot`、`orrery-muse`）、種類が分からない宛先、別の project や別のコンピューターの宛先、先に読まれて知らせを出さなかった時、Enter を押してから出た事を確かめるまでに端末が終わった時、この口より前の watcher の成功の記録も、載せません。
 - `shown` は、読んだ事や、仕事を始めた事を表しません。既読（`read_ts`）と ACK（`ack_ts`）は別の値で、互いに推測せず、この口を読んでも変わりません。
 - このコンピューターの記録だけを読みます。接続先への中継（`/api/peer-relay/`）とスマホからは読めません。
+- この形は、この fork の API 88 からです。API 87 は、`of=宛先の名前:Mail の番号` を重ねて受け取り、`recipient`・`id`・`state`・`ts_unix` の配列を返していました。その `delivered` が今の `shown` で、`unknown` だった宛先は、今は載せません。API 88 に `of` で聞いても、API 87 に `ids` で聞いても、HTTP 400 です。どちらの形かは [`/api/version`](#get-apiversion) の `api` で判定してください。
 
 ## GET `/api/messages-since`
 

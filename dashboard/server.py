@@ -63,7 +63,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from urllib.parse import urlparse, parse_qs, urlencode
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 87
+API_GENERATION = 88
 import runpy as _runtime_runpy
 _PROCESS_API = _runtime_runpy.run_path(
     str(Path(__file__).resolve().parents[1] / "bin/lib/process_observation.py")
