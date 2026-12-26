@@ -1349,6 +1349,7 @@ function restore(){
  if(!list||!list.isConnected)return;
  stepView?.activity(stepContext(),stepsVisible());
  if(!replyMotion()?.keepReplyInView())list.scrollTop=following?list.scrollHeight:savedTop;
+ for(const pdf of panel?.querySelectorAll('.pdf-viewer')||[])pdf.restorePlace?.();
  loadThumbnails();
 }
 function setStatus(text){if(!status)return;if(status.textContent!==text)status.textContent=text;
