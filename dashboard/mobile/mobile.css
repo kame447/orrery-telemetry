@@ -969,6 +969,7 @@ html[data-color-theme=light] .mobile .conversation-tabs button[aria-selected=tru
 }
 /* A note keeps to its quote. The next pair stands as far away as the next message. */
 .mobile :is(.conversation-reference-note,.conversation-reference-uncommented):not(:last-child){margin-bottom:10px}
+.mobile .conversation-reply-reference[aria-expanded]{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
 .mobile .conversation-reply-reference:hover:not([aria-disabled=true]){color:var(--ink)}
 .mobile .conversation-reply-reference[aria-disabled=true]{cursor:default}
 .mobile .conversation-reply-reference[aria-busy=true]{cursor:progress}

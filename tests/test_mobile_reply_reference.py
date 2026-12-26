@@ -162,6 +162,37 @@ def test_document_notes_show_in_pairs_with_the_rest_counted(phone):
     assert [part[1] for part in js(parts + '("area")')] == ['report.pdfPDF area · page 3', 'Redraw this.']
 
 
+def test_document_notes_expand_and_fold_in_place(phone):
+    _, js, _, _ = phone
+
+    def notes(ident, count):
+        text = 'Document notes\nFile: "/fixture/guide.md"\n' + ''.join(
+            f'\nNote {n}:\nQuote: "Part {n}"\nInstruction: "Review {n}"\n' for n in range(1, count + 1))
+        return project_event(event(ident, text + '\nReply: "Keep this reply."\n', 'user'))
+
+    legacy = notes('legacy', 20)
+    legacy.pop('more_notes', None)
+    publish(phone, notes('one', 1), notes('three', 3), notes('many', 20), legacy, notes('other', 20))
+    js("""window.bubble=id=>document.querySelector('[data-id='+id+']');
+          window.notesIn=id=>[...bubble(id).querySelectorAll('.conversation-reference-note')].map(n=>n.textContent);
+          window.more=[...bubble('many').querySelectorAll('.conversation-reply-reference')].find(n=>n.textContent==='+17 more');
+          more.scrollIntoView({block:'center'});more.focus({preventScroll:true})""")
+    assert js("['one','three','many','other'].map(id=>notesIn(id).length)") == [1, 3, 3, 3]
+    assert not js("['one','three'].some(id=>bubble(id).textContent.includes(' more'))")
+    assert js("bubble('legacy').textContent.includes('+17 more')&&!bubble('legacy').querySelector('button')")
+    top = js('more.getBoundingClientRect().top')
+    js('more.click()')
+    assert js("notesIn('many')") == [f'Review {n}' for n in range(1, 21)]
+    assert js("more.tagName==='BUTTON'&&more.type==='button'&&more.getAttribute('aria-expanded')==='true'")
+    assert js("bubble('many').querySelector('.conversation-reference-body').textContent") == 'Keep this reply.'
+    assert js("notesIn('other').length") == 3
+    assert js('more.getBoundingClientRect().top') == pytest.approx(top, abs=2)
+    js('more.click()')
+    assert js("notesIn('many')") == ['Review 1', 'Review 2', 'Review 3']
+    assert js("document.activeElement===more&&more.textContent==='+17 more'&&more.getAttribute('aria-expanded')==='false'")
+    assert js('more.getBoundingClientRect().top') == pytest.approx(top, abs=2)
+
+
 def test_incomplete_or_non_user_replies_stay_literal(phone):
     _, js, _, _ = phone
     valid = reply('result')
