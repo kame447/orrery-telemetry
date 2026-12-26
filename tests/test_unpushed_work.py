@@ -156,6 +156,22 @@ def test_reading_runs_no_filter_and_leaves_the_index_alone(world):
     assert index.read_bytes() == before and not marker.exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="file modes do not restrict root")
+def test_a_folder_git_cannot_read_is_unknown_instead_of_clean(world):
+    _, repo, reserve = world
+    reserve(1, repo / "file.txt")
+    hidden = repo / "hidden"
+    hidden.mkdir()
+    (hidden / "note").write_text("draft")
+    hidden.chmod(0)
+    try:
+        place = collect()["places"][0]
+    finally:
+        hidden.chmod(0o700)
+    assert place["unpushed"] == 0 and place["uncommitted"] is None
+    assert collect()["places"][0]["uncommitted"] is True
+
+
 def test_a_slow_git_is_reported_as_not_checked(world, monkeypatch):
     root, repo, reserve = world
     reserve(1, repo / "file.txt")
