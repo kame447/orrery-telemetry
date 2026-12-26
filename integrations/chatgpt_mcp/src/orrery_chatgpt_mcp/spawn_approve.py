@@ -11,7 +11,7 @@ import termios
 
 from .bundled_server import enabled_config
 from .model import read_loopback_json, snapshot
-from .server import ConfigurationError
+from .readonly_server import ConfigurationError
 from .spawn_requests import SpawnDashboard, SpawnRequests, refusal_code
 
 
