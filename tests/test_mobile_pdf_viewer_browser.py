@@ -942,3 +942,34 @@ def test_pdf_keeps_its_place_while_the_reader_is_away(pdf_browser, away):
             assert not csp_errors, csp_errors
         finally:
             ctx.close()
+
+
+def test_pdf_can_be_scrolled_right_after_the_phone_turns(pdf_browser):
+    state = _make_state(make_text_pdf(12), label='long.pdf')
+    with serve_pdf_reader(state) as url:
+        ctx, page, errors, csp_errors = _new_page(pdf_browser, url, width=PORTRAIT[0], height=PORTRAIT[1])
+        try:
+            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
+            wait_until(page, "!!document.querySelector('.conversation-chip')")
+            page.click('.conversation-chip')
+            wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
+            scroll_to_place(page, 6, 0.3)
+            page.wait_for_timeout(300)  # Opening the PDF is over by the time the phone turns.
+            # As soon as the page has been laid out for the new size, the reader scrolls on.
+            page.evaluate("""() => addEventListener('resize', () => setTimeout(() => {
+              const view = document.querySelector('.pdf-viewer-scroll');
+              const from = view.getBoundingClientRect();
+              const to = document.querySelector('.pdf-page[data-page="9"]').getBoundingClientRect();
+              view.scrollTop += to.top - from.top + 0.5 * to.height;
+            }), {once: true})""")
+            page.set_viewport_size({'width': LANDSCAPE[0], 'height': LANDSCAPE[1]})
+            wait_until(page, """(() => {
+              const sheet = document.querySelector('.pdf-page[data-page="9"]');
+              return sheet.offsetWidth > 390 && Math.abs((sheet.querySelector('canvas')?.width || 0) - sheet.offsetWidth * devicePixelRatio) <= 2;
+            })()""", timeout_ms=6000)
+            assert place_in_view(page) == pytest.approx([9, 0.5], abs=0.01)
+            assert page.locator('.pdf-viewer-page-info').text_content() == '9 / 12'
+            assert not errors, errors
+            assert not csp_errors, csp_errors
+        finally:
+            ctx.close()

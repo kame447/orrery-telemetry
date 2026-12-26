@@ -362,7 +362,7 @@ export function mountPdfViewer(container, options = {}) {
         best = entry;
       }
     }
-    // Right after a turn, the browser may scroll while the pages still have their old size: not a place to keep.
+    // In the moment of a turn, the browser may scroll while the pages still have their old size: not a place to keep.
     if (first && Math.abs(computeFitWidth() - fitWidth) < 4) place = viewStartIn(first.el);
     if (best && best.num !== currentPage) {
       currentPage = best.num;
@@ -643,16 +643,15 @@ export function mountPdfViewer(container, options = {}) {
   };
 
   const onResize = () => {
+    if (destroyed || !numPages || !scroller.clientWidth) return; // No width: another view is shown.
+    const nextFit = computeFitWidth();
+    if (Math.abs(nextFit - fitWidth) < 4) return;
+    // The pages take the new width at once, so the reader can scroll on from here. Only the drawing waits for the last change.
+    fitWidth = nextFit;
+    for (const entry of entries) applyEntrySize(entry);
+    showPlace();
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      if (destroyed || !numPages || !scroller.clientWidth) return; // No width: another view is shown.
-      const nextFit = computeFitWidth();
-      if (Math.abs(nextFit - fitWidth) < 4) return;
-      fitWidth = nextFit;
-      for (const entry of entries) applyEntrySize(entry);
-      showPlace();
-      rerenderNear();
-    }, 120);
+    resizeTimer = setTimeout(rerenderNear, 120);
   };
 
   zoomOut.addEventListener('click', onZoomOut);
