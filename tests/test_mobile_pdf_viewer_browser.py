@@ -287,8 +287,11 @@ def serve_pdf_reader(state: dict):
                 return self.send(dict(ok=True, kind='pdf', mime='application/pdf', label='embed.pdf', media_ref=ref))
             return self.send(dict(ok=True))
 
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.daemon_threads = True
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 32  # The page asks for its scripts all at once; macOS resets what does not fit.
+
+    server = Server(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
