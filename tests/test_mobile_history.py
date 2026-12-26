@@ -1339,6 +1339,20 @@ def user(text, **fields):
     return {'id': '1', 'kind': 'text', 'role': 'user', 'text': text, **fields}
 
 
+def test_document_notes_return_only_display_fields_for_the_rest():
+    def bundle(count):
+        return 'Document notes\nFile: "/fixture/guide.md"\n' + ''.join(
+            f'\nNote {n}:\nQuote: "Part {n}\\nSecond line"\nInstruction: "Review {n}"\n' for n in range(1, count + 1))
+
+    small = history.project_event(user(NOTES_FILE, input_display_text=bundle(3)))
+    large = history.project_event(user(NOTES_FILE, input_display_text=bundle(20)))
+    assert 'more_notes' not in small
+    assert large['notes'] == {**small['notes'], 'count': 20}
+    assert large.get('more_notes') == [{'quote': f'Part {n}', 'note': f'Review {n}'} for n in range(4, 21)]
+    assert large['text'] == NOTES_FILE and large['input_display_text'] == ''
+    assert 'more_notes' not in history.project_event({**user(bundle(20)), 'role': 'assistant'})
+
+
 def test_document_notes_reach_the_phone_as_the_person_wrote_them():
     area = 'PDF area: physical page 3; x0,y0,x1,y1=1,2,3,4; saved PDF SHA-256 abc.'
     fields = [('Heading: "Part \\u007c one"', 'Quote: "A \\u007c Reply: b\\nmore"', 'Instruction: "Why?\\nTell me"'),

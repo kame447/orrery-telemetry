@@ -380,17 +380,36 @@ function referenceLine(name,text){
  line.append(make('span','conversation-reply-reference-quote',text.trimStart().split('\n',1)[0].trimEnd()));
  return line;
 }
-// The notes on a document, as the relay read them: how many, the first ones in pairs, and the rest counted.
-function noteRows({file,count,shown}){
- const rows=[referenceLine('',count+(count===1?' note · ':' notes · ')+file)];
- for(const {quote,note} of shown){
+function notePairs(items){
+ const rows=[];
+ for(const {quote,note} of items){
   const line=referenceLine('',quote);rows.push(line);
   if(!note){line.classList.add('conversation-reference-uncommented');continue;}
   const words=make('div','conversation-reference-note');words.append(body(note));rows.push(words);
  }
- if(count>shown.length){
-  const more=referenceLine('','+'+(count-shown.length)+' more');more.classList.add('conversation-reference-uncommented');rows.push(more);
+ return rows;
+}
+function noteRows({file,count,shown},remaining){
+ const rows=[referenceLine('',count+(count===1?' note · ':' notes · ')+file),...notePairs(shown)];
+ if(count<=shown.length)return rows;
+ const label='+'+(count-shown.length)+' more';
+ // Older relays supply a count but no further pairs to open.
+ if(!Array.isArray(remaining)||remaining.length!==count-shown.length){
+  const more=referenceLine('',label);more.classList.add('conversation-reference-uncommented');rows.push(more);
+  return rows;
  }
+ const more=make('button','conversation-reply-reference conversation-reference-uncommented',label);
+ more.type='button';more.setAttribute('aria-expanded','false');
+ let extra=null;
+ more.onclick=()=>{
+  const top=more.getBoundingClientRect().top;
+  if(extra){for(const node of extra)node.remove();extra=null;}
+  else{extra=notePairs(remaining);more.after(...extra);}
+  more.textContent=extra?'Show less':label;more.setAttribute('aria-expanded',String(!!extra));
+  list.scrollTop+=more.getBoundingClientRect().top-top;
+  following=atBottom();savedTop=list.scrollTop;
+ };
+ rows.push(more);
  return rows;
 }
 function referenceCard(ref){
@@ -796,7 +815,7 @@ function row(e){
   if(reference||notes){
    r.classList.add('conversation-has-reference');
    wash=make('div','conversation-reference-body');wash.append(text);
-   r.append(...notes?noteRows(notes):[referenceCard(reference)]);
+   r.append(...notes?noteRows(notes,e.more_notes):[referenceCard(reference)]);
    if(!notes||presentation.body)r.append(wash);
   }else r.append(text);
   if(presentation.voice)markVoice(r,wash,e.ts);
