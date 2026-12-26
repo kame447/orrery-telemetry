@@ -227,6 +227,7 @@ export function mountPdfViewer(container, options = {}) {
   let fitWidth = 0;
   let defaultRatio = 1.414;
   let currentPage = 1;
+  let place = null; // Where the view starts: a page, and how far into it. A turn of the phone comes back to it.
   let initialPage = /^[1-9]\d{0,8}$/.test(String(initialPageRaw ?? '')) ? Number(initialPageRaw) : 1;
   let passwordBlocked = false;
 
@@ -335,14 +336,22 @@ export function mountPdfViewer(container, options = {}) {
     updateRenderedCount();
   };
 
+  const viewStartIn = el => {
+    const view = scroller.getBoundingClientRect();
+    const page = el.getBoundingClientRect();
+    return { el, x: (view.left - page.left) / page.width, y: (view.top - page.top) / page.height };
+  };
+
   const updateCurrentPage = () => {
     if (!entries.length) return;
     const viewMid = scroller.scrollTop + scroller.clientHeight * 0.35;
+    let first = null;
     let best = entries[0];
     let bestDist = Infinity;
     for (const entry of entries) {
       const top = entry.el.offsetTop;
       const bottom = top + entry.el.offsetHeight;
+      if (!first && bottom > scroller.scrollTop) first = entry;
       if (viewMid >= top && viewMid <= bottom) {
         best = entry;
         break;
@@ -353,6 +362,8 @@ export function mountPdfViewer(container, options = {}) {
         best = entry;
       }
     }
+    // Right after a turn, the browser may scroll while the pages still have their old size: not a place to keep.
+    if (first && Math.abs(computeFitWidth() - fitWidth) < 4) place = viewStartIn(first.el);
     if (best && best.num !== currentPage) {
       currentPage = best.num;
       updateToolbar();
@@ -629,6 +640,12 @@ export function mountPdfViewer(container, options = {}) {
       if (Math.abs(nextFit - fitWidth) < 4) return;
       fitWidth = nextFit;
       for (const entry of entries) applyEntrySize(entry);
+      if (place) {
+        const now = viewStartIn(place.el);
+        scroller.scrollLeft += (place.x - now.x) * place.el.offsetWidth;
+        scroller.scrollTop += (place.y - now.y) * place.el.offsetHeight;
+        updateCurrentPage();
+      }
       rerenderNear();
     }, 120);
   };

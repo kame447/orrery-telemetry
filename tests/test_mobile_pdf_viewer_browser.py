@@ -788,7 +788,7 @@ def test_pdf_left_open_while_the_phone_turns_is_drawn_again(pdf_browser, first):
             page.evaluate("document.querySelector('.pdf-page[data-page=\"12\"]').scrollIntoView()")
             wait_until(page, "document.querySelector('.pdf-page[data-page=\"12\"] canvas')?.width > 0")
             page.set_viewport_size({'width': second[0], 'height': second[1]})
-            page.wait_for_timeout(300)
+            wait_until(page, f"document.querySelector('.pdf-page').offsetWidth {'>' if second == LANDSCAPE else '<'} 390")
             page.evaluate("document.querySelector('.pdf-page[data-page=\"1\"]').scrollIntoView()")
             wait_until_page_1_is_drawn_for(page, second)
             assert_link_on_drawn_box(page)
@@ -838,6 +838,52 @@ def test_pdf_turned_while_a_page_is_being_drawn(pdf_browser):
             page.evaluate('goOnDrawing()')
             wait_until_page_1_is_drawn_for(page, LANDSCAPE)
             assert_link_on_drawn_box(page)
+            assert not errors, errors
+            assert not csp_errors, csp_errors
+        finally:
+            ctx.close()
+
+
+@pytest.mark.parametrize('zoom', [1, 2], ids=['fit-width', 'zoomed-in'])
+def test_pdf_keeps_its_place_when_the_phone_turns(pdf_browser, zoom):
+    state = _make_state(make_text_pdf(12), label='long.pdf')
+    into_page_6 = {'page': 6, 'down': 0.3, 'across': 0.25 if zoom > 1 else 0}
+    with serve_pdf_reader(state) as url:
+        ctx, page, errors, csp_errors = _new_page(pdf_browser, url, width=PORTRAIT[0], height=PORTRAIT[1])
+        try:
+            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
+            wait_until(page, "!!document.querySelector('.conversation-chip')")
+            page.click('.conversation-chip')
+            wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
+            while float(page.evaluate("document.querySelector('.pdf-viewer').dataset.zoom")) < zoom:
+                page.click('.pdf-viewer-zoom button[aria-label="Zoom in"]')
+            page.evaluate("""({page, down, across}) => {
+              const view = document.querySelector('.pdf-viewer-scroll');
+              const sheet = document.querySelector(`.pdf-page[data-page="${page}"]`);
+              const from = view.getBoundingClientRect(), to = sheet.getBoundingClientRect();
+              view.scrollTop += to.top - from.top + down * to.height;
+              view.scrollLeft += to.left - from.left + across * to.width;
+            }""", into_page_6)
+            for size in (PORTRAIT, LANDSCAPE, PORTRAIT, LANDSCAPE):
+                page.set_viewport_size({'width': size[0], 'height': size[1]})
+                # The page in view is drawn for this width (a large drawing stays within the pixel limit).
+                wait_until(page, f"""(() => {{
+                  const sheet = document.querySelector('.pdf-page[data-page="6"]');
+                  const full = sheet.offsetWidth * devicePixelRatio;
+                  const width = Math.min(full, full * Math.sqrt(12e6 / (full * sheet.offsetHeight * devicePixelRatio)));
+                  return innerWidth === {size[0]} && sheet.offsetWidth > {size[0]} * 0.8 * {zoom}
+                    && sheet.offsetWidth < {size[0]} * {zoom} && Math.abs((sheet.querySelector('canvas')?.width || 0) - width) <= 4;
+                }})()""", timeout_ms=6000)
+                shown = page.evaluate("""() => {
+                  const view = document.querySelector('.pdf-viewer-scroll').getBoundingClientRect();
+                  const sheet = [...document.querySelectorAll('.pdf-page')].find(el => el.getBoundingClientRect().bottom > view.top);
+                  const box = sheet.getBoundingClientRect();
+                  return {page: Number(sheet.dataset.page), down: (view.top - box.top) / box.height,
+                          across: Math.max(0, (view.left - box.left) / box.width)};
+                }""")
+                assert shown == pytest.approx(into_page_6, abs=0.01), size
+                assert page.locator('.pdf-viewer-page-info').text_content() == '6 / 12'
+                assert float(page.evaluate("document.querySelector('.pdf-viewer').dataset.zoom")) == zoom
             assert not errors, errors
             assert not csp_errors, csp_errors
         finally:
