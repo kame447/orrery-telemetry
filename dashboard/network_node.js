@@ -32,6 +32,12 @@ function sameAgentName(left,right){
   const norm=value=>String(value==null?'':value).replace(/[\s-]+/g,'').toLowerCase();
   return norm(left)===norm(right);
 }
+// The words and colours of a declared wait (#1080), for the label and the panel.
+function declaredWait({until,overdue}){
+  const at=new Date(until*1000).toTimeString().slice(0,5);
+  return overdue?{label:'WAIT OVERDUE '+at,detail:'overdue since '+at,fill:'var(--alert)'}
+    :{label:'WAIT UNTIL '+at,detail:'until '+at,fill:'var(--ink-dim)'};
+}
 function peerSlugFor(name,g){
   if(!g||!g.isRemote)return '';
   const raw=String(g.machineSlug||g.machine_slug||g.peer_id||g.machineName||'').trim();
@@ -548,6 +554,13 @@ function render(name,g,{selected=false,avatar=scientistOf,peerPortraitPrefix='/a
       const mailTitle=svgEl('title');
       mailTitle.textContent=(g.mail_message||'This agent cannot send or receive ORRERY Mail')+' · '+(g.mail_reason||'');
       mailLabel.appendChild(mailTitle);grp.appendChild(mailLabel);
+    }else if(g.declared_wait){
+      const {label,fill}=declaredWait(g.declared_wait);
+      const waitLabel=svgEl('text',{x:0,y:NR+(hasAnnot?43:30),'text-anchor':'middle',
+        style:'font-family:var(--mono);font-size:8.5px;fill:'+fill});
+      waitLabel.__orreryNote=true;
+      waitLabel.textContent=label;
+      grp.appendChild(waitLabel);
     }
     if(g.provider_stall){
       const label=svgEl('text',{x:0,y:-NR-16,
@@ -560,5 +573,5 @@ function render(name,g,{selected=false,avatar=scientistOf,peerPortraitPrefix='/a
     }
     return grp;
 }
-window.OrreryNetworkNode={initials,render,scientistOf,sameAgentName,portURL,portraitFallback,peerSlugFor,peerPortraitURL,providerKeyFor,providerBadge,assetURL,renderLiveStateBubble};
+window.OrreryNetworkNode={initials,render,declaredWait,scientistOf,sameAgentName,portURL,portraitFallback,peerSlugFor,peerPortraitURL,providerKeyFor,providerBadge,assetURL,renderLiveStateBubble};
 })();

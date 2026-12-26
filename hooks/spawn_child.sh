@@ -1318,6 +1318,7 @@ maybe_create_worktree() {
         return 1
     fi
     agentstack_record_spawn_phase startup
+    SPAWN_STARTUP_SECONDS=$SECONDS
 
     WORKTREE_DIR="$worktree_dir"
     WORKTREE_SOURCE="$source_dir"
@@ -1407,6 +1408,7 @@ CODEX_CHILD_PATH_SETUP_QUOTED="$(printf '%s' "${CODEX_CHILD_PATH_SETUP:-}" | sed
 # watch ends: the dashboard signals a launcher after 120s, and a poll plus the
 # final note need a few seconds after the deadline.
 CODEX_WATCH_END_BY=105
+SPAWN_STARTUP_SECONDS=0
 
 # Per-user Node prefixes where `npm install -g @openai/codex` lands. The
 # dashboard runs under launchd / systemd with the minimal AGENTSTACK_PATH, so
@@ -1884,6 +1886,18 @@ claude_pane_ready() {
     printf '%s' "$pane_text" | "${AGENTSTACK_PYTHON:-python3}" "$reader" spawn-ready
 }
 
+# Queued Mail puts a hint in Claude's empty input row. A draft can have the same
+# words, and only a capture with styles can tell them apart. Takes one, and
+# prints it as a plain one with Claude's own hint read as the empty row.
+claude_screen_without_queue_hint() {
+    local reader helper_dir
+    helper_dir="${_ags_bin_lib:-}"
+    reader="$helper_dir/terminal_state.py"
+    if [[ ! -f "$reader" ]]; then reader="$helper_dir/../../dashboard/terminal_state.py"; fi
+    tmux capture-pane -e -t "$1" -p 2>/dev/null \
+        | "${AGENTSTACK_PYTHON:-python3}" "$reader" claude-queue-hint
+}
+
 # Classifies the bottom-most active choice on the screen, by structure rather
 # than by listing words. Prints one of:
 #   trust-yes -- the active choice is Claude's trust dialog, "Yes" selected
@@ -2272,7 +2286,7 @@ claude_working_composer_present() {
 wait_for_claude_ready() {
     local session_name="$1" log_prefix="$2"
     local waited=0 pane_text="" last_seen="" trust_attempts=0 trust_max=5 choice_since=-1 state last choice_kind
-    local answered notice_title
+    local answered notice_title recaptured
     # Quarter-second ticks keep the sleep budget exact even on Bash 3.
     # Also bound slow terminal probes by wall time.
     local ticks=0 delay remaining wall_left deadline=$((SECONDS + CLAUDE_READY_WAIT_MAX))
@@ -2303,6 +2317,12 @@ wait_for_claude_ready() {
         # Keep the last screen actually seen: once the session is gone, the
         # capture fails and would leave an empty record.
         [[ -n "$pane_text" ]] && last_seen="$pane_text"
+        # The new capture takes the place of this one: the screen can turn into
+        # a question in between, so every check below must see the later one.
+        if [[ "$pane_text" == *"Press up to edit queued messages"* ]]; then
+            recaptured="$(claude_screen_without_queue_hint "$session_name" || true)"
+            pane_text="${recaptured:-$pane_text}"
+        fi
         pane_text="$(printf '%s' "$pane_text" | pane_normalize_nbsp)"
         answered=false
         claude_answered_launch_prompt "$pane_text" && answered=true
@@ -2788,10 +2808,10 @@ codex_watch_initial_task() {
     # Counted polls and wall-clock time both end the watch: the dialog handlers
     # sleep too, and the dashboard signals a launcher after 120s, whose exit
     # trap would then remove the child this watch means to leave running. So
-    # the watch also ends by CODEX_WATCH_END_BY seconds of this launcher's run,
-    # whatever came before it (registration, the codex probe budget, ...).
+    # the watch ends within the startup budget, which the dashboard restarts
+    # after worktree checkout. Registration and probes still count.
     local deadline=$((SECONDS + wait_max))
-    local end_by="${CODEX_WATCH_END_BY:-105}"
+    local end_by=$(( ${SPAWN_STARTUP_SECONDS:-0} + ${CODEX_WATCH_END_BY:-105} ))
     (( deadline > end_by )) && deadline=$end_by
     while (( waited < wait_max && SECONDS < deadline )); do
         # One early receipt-only check. Keep pane observations (including
@@ -3742,20 +3762,34 @@ start_harness_child() {
     SPAWN_TRAP_SESSION="$CHILD_NAME"
     HARNESS_START_PENDING=false
     [[ -z "$PRE_REGISTERED" ]] || PRE_REGISTERED_SESSION_STARTED=true
-    sleep 1
-    if ! tmux has-session -t "=$CHILD_NAME" 2>/dev/null || [[ -e "$HARNESS_STATE/native-exit.status" ]]; then
-        local native_status="" harness_cli=dsh
-        [[ "$HARNESS" != hermes ]] || harness_cli=Hermes
-        if [[ -f "$HARNESS_STATE/native-exit.status" ]]; then
-            native_status="$(head -c 16 "$HARNESS_STATE/native-exit.status" 2>/dev/null)" || native_status=""
+    local harness_cli=dsh waited=0 wait_max=90 step=1 pane_text=""
+    local deadline=$((SECONDS + wait_max))
+    local end_by=$(( ${SPAWN_STARTUP_SECONDS:-0} + ${CODEX_WATCH_END_BY:-105} ))
+    (( deadline > end_by )) && deadline=$end_by
+    [[ "$HARNESS" != hermes ]] || harness_cli=Hermes
+    while (( waited < wait_max && SECONDS < deadline )); do
+        step=$(( waited < 10 ? 1 : 2 ))
+        sleep "$step"
+        waited=$((waited + step))
+        if ! tmux has-session -t "=$CHILD_NAME" 2>/dev/null || [[ -e "$HARNESS_STATE/native-exit.status" ]]; then
+            local native_status=""
+            if [[ -f "$HARNESS_STATE/native-exit.status" ]]; then
+                native_status="$(head -c 16 "$HARNESS_STATE/native-exit.status" 2>/dev/null)" || native_status=""
+            fi
+            [[ "$native_status" =~ ^-?[0-9]{1,6}$ ]] || native_status=""
+            launch_failure "code=early_exit cli=$harness_cli seconds=$waited${native_status:+ exit=$native_status}"
+            [[ ! -e "$HARNESS_STATE/native-exit.status" ]] || echo "Error: native exited during startup" >&2
+            return 1
         fi
-        [[ "$native_status" =~ ^-?[0-9]{1,6}$ ]] || native_status=""
-        launch_failure "code=early_exit cli=$harness_cli seconds=1${native_status:+ exit=$native_status}"
-        [[ ! -e "$HARNESS_STATE/native-exit.status" ]] || echo "Error: native exited during startup" >&2
-        return 1
-    fi
-    INJECTION_VERIFIED=true
-    return 0
+        pane_text="$(tmux capture-pane -p -t "=$CHILD_NAME" 2>/dev/null || true)"
+        if [[ "$pane_text" =~ [^[:space:]] ]]; then
+            INJECTION_VERIFIED=true
+            return 0
+        fi
+    done
+    launch_failure "code=not_ready cli=$harness_cli"
+    echo "Error: $harness_cli did not draw its screen within ${waited}s" >&2
+    return 1
 }
 
 # A normal close and failed startup share the standard cleanup entry.
@@ -4401,7 +4435,7 @@ ${TASK}"
         else
             echo "[spawn_child/pre-reg] worktree: $WORKTREE_DIR (branch: exp/${CHILD_NAME}, base: HEAD, source: $WORKTREE_SOURCE)" >&2
         fi
-        echo "[spawn_child/pre-reg] cleanup: git -C $WORKTREE_SOURCE worktree remove $WORKTREE_DIR && git -C $WORKTREE_SOURCE branch -D exp/${CHILD_NAME}" >&2
+        echo "[spawn_child/pre-reg] cleanup: git -C $WORKTREE_SOURCE worktree remove $WORKTREE_DIR && git -C $WORKTREE_SOURCE branch -d exp/${CHILD_NAME}" >&2
     fi
 
     spawn_tools_args=()
@@ -5261,5 +5295,5 @@ if [[ "$USE_WORKTREE" == true ]]; then
     else
         echo "[spawn_child] worktree: $WORKTREE_DIR (branch: exp/${CHILD_NAME}, base: HEAD, source: $WORKTREE_SOURCE)" >&2
     fi
-    echo "[spawn_child] cleanup: git -C $WORKTREE_SOURCE worktree remove $WORKTREE_DIR && git -C $WORKTREE_SOURCE branch -D exp/${CHILD_NAME}" >&2
+    echo "[spawn_child] cleanup: git -C $WORKTREE_SOURCE worktree remove $WORKTREE_DIR && git -C $WORKTREE_SOURCE branch -d exp/${CHILD_NAME}" >&2
 fi

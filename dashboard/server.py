@@ -5828,9 +5828,9 @@ def _write_annotation(name: str, role=_ANNOT_UNSET, group=_ANNOT_UNSET,
 DECLARED_WAITS_PATH = os.path.join(RUNTIME_DIR, "declared-waits.json")
 
 
-def _running_session_revisions(names, *, fresh: bool = False) -> dict:
+def _running_session_revisions(names, *, sessions: dict | None = None, fresh: bool = False) -> dict:
     """{name: generation} of the agents running now. A resumed or reused name gets another one."""
-    sessions = _display_tmux_state()
+    sessions = _display_tmux_state() if sessions is None else sessions
     tree = _process_tree_snapshot(fresh=fresh)
     launches = {}
     for name in names:
@@ -6157,6 +6157,9 @@ def graph_payload(days: float, show_all: bool, reader: bool = False) -> dict:
 
     didx = _deliverables_index()  # {agent: [...]}（60秒キャッシュ）
     annots = _annotations()       # {agent: {role, group, task?}}（mtime キャッシュ）
+    # Phones do not get declared waits (#1080).
+    waits = {} if reader else declared_waits.current(
+        DECLARED_WAITS_PATH, lambda names: _running_session_revisions(names, sessions=sessions)) or {}
     substitutions = _name_substitutions()  # {registered: requested}
     fn = [
         {**{k: v for k, v in n.items() if k not in {"_mail_agent_id", "_external_mcp_display_provider"}},
@@ -6187,6 +6190,8 @@ def graph_payload(days: float, show_all: bool, reader: bool = False) -> dict:
     for row in fn:
         if row.get("node_kind") == external_mcp.NODE_KIND:
             continue
+        if row.get("act_state") == "wait" and row["name"] in waits:
+            row["declared_wait"] = waits[row["name"]]
         row.update(harness_runtime.metadata(RUNTIME_DIR, row["name"], row.get("program")))
         category = (
             "retired"
@@ -18150,6 +18155,9 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
         activity=_exit_activity(program),
         on_refusal=lambda reason, frame: _write_exit_refusal_frame(
             session, reason, frame, harness=program))
+    if (error and error in (tmux_api.get("EXIT_INPUT_UNCONFIRMED"), tmux_api.get("EXIT_INPUT_NOT_FOUND"))
+            and _pending_exit_gone(session)):
+        return {"ok": True, "session": session, "actions": [*actions, "exit-sent"]}
     if menu and program in {"claude", "claude-code"} and error in tmux_api.get('EXIT_INPUT_REFUSALS', ()):
         # Claude opens this menu by itself when a limit is reached. Escape only closes it and keeps a draft.
         screen = _tmux_run(['capture-pane', '-p', '-t', pane], timeout=3, capture_output=True, text=True)

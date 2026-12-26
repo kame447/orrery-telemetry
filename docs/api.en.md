@@ -575,7 +575,7 @@ Response (without `?usage=1`):
 
 ## GET `/api/graph`
 
-`reader=1` is for the phone relay. It skips work the phone does not use, so `edges` can be empty, each row's `act` can be 0, and `resume_capability` is absent. Everything else is the same.
+`reader=1` is for the phone relay. It skips work the phone does not use, so `edges` can be empty, each row's `act` can be 0, and `resume_capability` is absent. It also leaves out `declared_wait` from [declared waits](#declared-waits). Everything else is the same.
 
 `topology_only=1` (or `true`) returns empty `nodes`, deduplicated directed `{source, target}` communication `edges`, the usual parent/child `spawn` relationships, and `topology_only: true` alongside `timestamp_diagnostics`, `degraded` and `ts`. The `all` / `days` selection matches the full graph. Communication never becomes evidence of parenthood. Per-node resume checks and runtime observations are omitted, so the cockpit can use it in its regular poll to keep showing who communicates with whom. When both flags are set, the `spawn_only=1` response takes precedence.
 
@@ -1039,6 +1039,8 @@ A declaration returns `{"ok":true,"wait":{"name","reason","until"}}`. The list h
 - Each agent has one wait. Declaring again replaces the reason and the deadline. Send it separately from `role`, `group` and `task`.
 - A wait belongs to the session that is running when it is declared. It is not listed after a resume or for another session of the same name. It is not listed while another pane of its tmux session is selected either, but it is kept. An agent without a running terminal session is refused.
 - The dashboard does not check whether the work is done. It does not query GitHub, add a timer, type into the agent or send Mail.
+
+While an agent with a declared wait is in `wait`, NETWORK shows `WAIT UNTIL 14:30` below its name. Past the deadline this becomes a red `WAIT OVERDUE 14:30`. When `MAIL UNAVAILABLE` is shown, it takes the place of this label. The state row of the agent panel shows the deadline and the reason. `GET /api/graph` adds `"declared_wait":{"reason","until","overdue"}` to that row. `/api/agents`, phones, ChatGPT and other computers do not get it.
 
 ## POST `/api/spawn`
 
