@@ -280,9 +280,10 @@ export function mountPdfViewer(container, options = {}) {
     root.dataset.renderedCount = String(count);
   };
 
+  const availWidth = () => scroller.clientWidth - (window.innerWidth >= 700 ? 40 : 20);
+
   const computeFitWidth = () => {
-    const pad = window.innerWidth >= 700 ? 40 : 20;
-    const avail = scroller.clientWidth - pad;
+    const avail = availWidth();
     return Math.max(180, Math.min(avail > 0 ? avail : 360, 1100));
   };
 
@@ -298,6 +299,12 @@ export function mountPdfViewer(container, options = {}) {
       entry.canvas.style.width = `${w}px`;
       entry.canvas.style.height = `${h}px`;
     }
+  };
+
+  // Zoomed in, a turn can make the view wider than the pages still are, and the browser would move them to the left end.
+  // So they stay wider than the view by as much as now, until onResize has looked. While the view keeps its width, it changes nothing.
+  const keepRange = () => {
+    pagesHost.style.minWidth = `calc(100% + ${Math.max(0, entries[0].cssWidth - availWidth())}px)`;
   };
 
   const clearEntryCanvas = entry => {
@@ -572,6 +579,7 @@ export function mountPdfViewer(container, options = {}) {
 
     zoom = clamped;
     for (const entry of entries) applyEntrySize(entry);
+    keepRange();
     pagesHost.style.transform = '';
     pagesHost.style.transformOrigin = '';
 
@@ -683,6 +691,7 @@ export function mountPdfViewer(container, options = {}) {
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(rerenderNear, 120);
     }
+    keepRange();
     // The height of the view can settle after its width. Until the reader moves on, the place is shown again.
     if (turned || shownAt) showPlace();
   };

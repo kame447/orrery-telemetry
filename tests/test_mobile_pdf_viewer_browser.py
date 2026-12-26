@@ -982,7 +982,8 @@ def test_pdf_can_be_scrolled_right_after_the_phone_turns(pdf_browser):
     (PORTRAIT, None, LANDSCAPE, 1),
     (PORTRAIT, (LANDSCAPE[0], 500), LANDSCAPE, 1),
     (LANDSCAPE, None, PORTRAIT, 2),
-], ids=['fit-width', 'height-settles-later', 'zoomed-in'])
+    (PORTRAIT, None, LANDSCAPE, 2),
+], ids=['fit-width', 'height-settles-later', 'zoomed-in', 'zoomed-in-to-its-side'])
 def test_pdf_keeps_a_scroll_that_comes_in_with_the_turn(pdf_browser, first, step, then, zoom):
     """The page can hear of a finger's last move and of the turn in the same frame. The pages still have their old size then."""
     state = _make_state(make_text_pdf(12), label='long.pdf')
