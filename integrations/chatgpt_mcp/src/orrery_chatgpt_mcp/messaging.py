@@ -810,13 +810,15 @@ class MessageTools:
             "body_verified": record.get("body_verified") if isinstance(record.get("body_verified"), bool) else None,
         }
 
-    @staticmethod
-    def _terminal_delivery(row: dict) -> dict:
-        """The dashboard's own delivery value; an older dashboard has none, which is unknown, not undelivered."""
-        value = row.get("terminal_delivery")
+    def _terminal_delivery(self, row: dict) -> dict:
+        """The dashboard's own delivery value; no record or no answer is unknown, not undelivered."""
+        try:
+            value = self._dashboard.terminal_delivery(row["id"], row["recipient"])
+        except DashboardError:
+            value = None
         if isinstance(value, dict):
             state, at = value.get("state"), value.get("ts_unix")
-            if state in ("delivered", "no_session", "unconfirmed") and type(at) is int and at > 0:
+            if state in ("shown", "no_session", "unconfirmed") and type(at) is int and at > 0:
                 return {"state": state, "ts_unix": at}
         return {"state": "unknown", "ts_unix": None}
 

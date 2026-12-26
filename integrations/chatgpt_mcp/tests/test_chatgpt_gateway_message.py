@@ -13,7 +13,7 @@ import chatgpt_gateway_support  # noqa: F401  (puts the gateway source on sys.pa
 from orrery_chatgpt_mcp import pairing
 from orrery_chatgpt_mcp.auth import Principal
 from orrery_chatgpt_mcp.config import APPROVAL_LOCAL, ConfigError, GatewayConfig, SCOPE_MESSAGE, SCOPE_READ
-from orrery_chatgpt_mcp.dashboard import DashboardError
+from orrery_chatgpt_mcp.dashboard import DashboardClient, DashboardError
 from orrery_chatgpt_mcp.messaging import MessageTools, SenderError, unsafe_text
 from orrery_chatgpt_mcp.server import Gateway
 from orrery_chatgpt_mcp.tools import ToolError, ToolRegistry
@@ -100,6 +100,9 @@ class StubDashboard:
         if self.down:
             raise DashboardError("down")
         return list(self.rows)
+
+    def terminal_delivery(self, message_id, recipient):
+        return None
 
 
 @pytest.fixture
@@ -443,23 +446,34 @@ def test_unknown_outcome_is_never_resent_and_reconciles_from_mail(env):
     assert len(env["sender"].sent) == 1
 
 
-@pytest.mark.parametrize("value,expected", [
-    ({"state": "delivered", "ts_unix": 1766500000}, {"state": "delivered", "ts_unix": 1766500000}),
-    ({"state": "no_session", "ts_unix": 1766500000, "pane": "%1"}, {"state": "no_session", "ts_unix": 1766500000}),
-    ({"state": "read", "ts_unix": 1766500000}, {"state": "unknown", "ts_unix": None}),
-    ({"state": "delivered", "ts_unix": None}, {"state": "unknown", "ts_unix": None}),
-    ("delivered", {"state": "unknown", "ts_unix": None}),
+def _delivery(state, at=1766500000, name="ExampleWorker"):
+    return 200, {"ok": True, "deliveries": {"101": {name: {"state": state, "ts_unix": at}}}}
+
+
+@pytest.mark.parametrize("answer,expected", [
+    (_delivery("shown"), {"state": "shown", "ts_unix": 1766500000}),
+    (_delivery("no_session"), {"state": "no_session", "ts_unix": 1766500000}),
+    (_delivery("shown", name="OtherWorker"), {"state": "unknown", "ts_unix": None}),
+    (_delivery("read"), {"state": "unknown", "ts_unix": None}),
+    (_delivery("shown", at=None), {"state": "unknown", "ts_unix": None}),
+    ((200, {"ok": True, "deliveries": {"101": {}}}), {"state": "unknown", "ts_unix": None}),
+    ((400, {"ok": False, "error": "of required"}), {"state": "unknown", "ts_unix": None}),  # an older dashboard
+    ((404, None), {"state": "unknown", "ts_unix": None}),
 ])
-def test_status_keeps_terminal_delivery_apart_from_read_and_ack(env, value, expected):
+def test_status_keeps_terminal_delivery_apart_from_read_and_ack(env, monkeypatch, answer, expected):
     t = env["tools"]()
     commit(t, preview(t))
     sent = env["sender"].sent[0]
     env["dash"].rows = [{
         "id": 101, "sender": "ChatRelay", "recipient": "ExampleWorker", "thread_id": sent["thread_id"],
         "body": sent["body_md"], "subject": sent["subject"], "read_ts": None, "ack_ts": None,
-        "mail_instance_id": INSTANCE, "sender_agent_id": 9, "recipient_agent_id": 7, "terminal_delivery": value,
+        "mail_instance_id": INSTANCE, "sender_agent_id": 9, "recipient_agent_id": 7,
     }]
+    client, asked = DashboardClient("http://127.0.0.1:8770"), []
+    monkeypatch.setattr(client, "_request", lambda *request: asked.append(request) or answer)
+    env["dash"].terminal_delivery = client.terminal_delivery
     seen = t.status(ME, {"idempotency_key": "key-00000001"})["observation"]
+    assert asked == [("GET", "/api/mail/terminal-delivery", {"ids": "101"})]
     assert seen["terminal_delivery"] == expected
     assert (seen["read"], seen["acknowledged"]) == (False, False)
 
@@ -487,7 +501,7 @@ def test_status_reports_read_and_ack_by_message_id(env):
     out = t.status(ME, {"idempotency_key": "key-00000001"})
     assert out["observation"]["mail_record"] == "found"
     assert (out["observation"]["read"], out["observation"]["acknowledged"]) == (True, True)
-    # An older dashboard has no delivery value: unknown, even though the Mail was read.
+    # No record of the notice: unknown, even though the Mail was read.
     assert out["observation"]["terminal_delivery"] == {"state": "unknown", "ts_unix": None}
     with pytest.raises(ToolError) as exc:
         t.status(ME, {"idempotency_key": "never-used-key"})

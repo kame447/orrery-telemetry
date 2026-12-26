@@ -11,6 +11,13 @@ Dashboard を更新する前に、同梱 MCP アダプターを先に更新し�
 <a id="互換性と公開範囲"></a><a id="公開するfield"></a><a id="手動起動"></a><a id="secure-mcp-tunnelの設定"></a>
 <a id="接続先での実証"></a><a id="テストと検証範囲"></a>
 
+一覧と個別取得に、各エージェントの担当と、それを書いた時刻を足すには、読み取り専用入口 `orrery_chatgpt_mcp.readonly_server` を `ORRERY_MCP_ENABLE_ROLE=1` を付けて起動します。既定では返しません。担当の文には仕事の中身が書かれる事があるので、接続できる人に見せてよいかを先に確かめてください。
+
+- `role`: 担当（40字まで）。手元のパスに見える所から後ろは `[path]` に置き換えます。URL も置き換わります。
+- `role_updated_at`: 担当を書いた時刻（Unix 秒）。時刻を残す前に書かれた担当では `null` です。
+
+グループと仕事の説明は、この設定でも返しません。
+
 ## 既存のローカルゲートウェイで送信を承認する
 
 送信を有効にした `orrery_chatgpt_mcp.server` では、`orrery_message_preview` が宛先・件名・本文全文と、UTC の承認期限 `expires_at_utc` を返します。ChatGPT が内容と期限を提示したら、確認したプレビューを承認してください。プレビューは作成から10分、またはゲートウェイの再起動で失効します。
@@ -19,6 +26,8 @@ Dashboard を更新する前に、同梱 MCP アダプターを先に更新し�
 - 送信の応答が途切れた場合や `outcome_unknown` の場合は、元の `idempotency_key` で `orrery_message_status` を確認してください。結果が不明な間は、再送・再プレビューを控えてください。
 
 従来の Mail（project scope と instance scope）に送る場合は、[専用登録を使う送信アダプターの手順](BUNDLED_MESSAGES.md)を参照してください。
+
+登録した起動を ChatGPT から確かめ、依頼として残す場合は、[登録した起動を確かめる手順](BUNDLED_LAUNCHES.md)を参照してください。この版では、残した依頼は10分で期限切れになるだけで、エージェントは起動しません。
 
 OpenAI dots を司令塔にした Mail 連携の手動導入は [dot 司令塔ガイド](../../docs/dot-commander.md) を参照してください。
 
