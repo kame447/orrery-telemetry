@@ -563,7 +563,7 @@ export function mountPdfViewer(container, options = {}) {
   };
 
   const setZoom = (nextZoom, anchorX = null, anchorY = null) => {
-    if (!numPages || destroyed) return;
+    if (!entries.length || destroyed) return; // The number of pages is known a moment before the pages are there.
     const clamped = clamp(Number(nextZoom.toFixed(3)), MIN_ZOOM, MAX_ZOOM);
     if (Math.abs(clamped - zoom) < 0.001) return;
 

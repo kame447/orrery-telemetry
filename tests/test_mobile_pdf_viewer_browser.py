@@ -730,6 +730,58 @@ def test_pdf_pinch_zoom_and_demo_mode(pdf_browser):
             ctx.close()
 
 
+def test_pdf_zoomed_before_its_first_page_has_come(pdf_browser):
+    """The number of pages is known a moment before the first page comes. Until then, there is nothing to zoom."""
+    state = _make_state(make_text_pdf(3), label='slow.pdf')
+
+    def turn_the_wheel_up_with_ctrl(page):
+        before = page.evaluate('wheels')
+        page.hover('.pdf-viewer-scroll')
+        page.keyboard.down('Control')
+        page.mouse.wheel(0, -100)
+        wait_until(page, f'wheels > {before}')
+        page.keyboard.up('Control')
+
+    with serve_pdf_reader(state) as url:
+        ctx, page, errors, csp_errors = _new_page(pdf_browser, url, width=390, height=844)
+        try:
+            # What the viewer asks the PDF.js worker for a page is held back for as long as needed.
+            page.evaluate("""() => {
+              const send = Worker.prototype.postMessage;
+              let held = [];
+              Worker.prototype.postMessage = function (...message) {
+                if (held && message[0]?.action === 'GetPage') held.push(() => send.apply(this, message));
+                else send.apply(this, message);
+              };
+              window.heldPages = () => held.length;
+              window.letPagesCome = () => { const all = held; held = null; all.forEach(go => go()); };
+              window.wheels = 0;
+              addEventListener('wheel', event => { if (event.ctrlKey) wheels++; }, {passive: true});
+            }""")
+            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
+            wait_until(page, "!!document.querySelector('.conversation-chip')")
+            page.click('.conversation-chip')
+            wait_until(page, 'heldPages() > 0')
+            turn_the_wheel_up_with_ctrl(page)
+            assert page.locator('.pdf-page').count() == 0
+            assert not errors, errors
+
+            page.evaluate('letPagesCome()')
+            wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
+            fit_width = page.evaluate("document.querySelector('.pdf-page').offsetWidth")
+            assert fit_width < 390
+            assert page.locator('.pdf-viewer-zoom').inner_text().split() == ['−', '100%', '+']
+
+            turn_the_wheel_up_with_ctrl(page)
+            wait_until(page, f"document.querySelector('.pdf-page').offsetWidth > {fit_width} * 1.2")
+            shown = float(page.locator('.pdf-viewer').get_attribute('data-zoom'))
+            assert page.evaluate("document.querySelector('.pdf-page').offsetWidth") == pytest.approx(fit_width * shown, abs=2)
+            assert not errors, errors
+            assert not csp_errors, csp_errors
+        finally:
+            ctx.close()
+
+
 LANDSCAPE, PORTRAIT = (844, 390), (390, 844)
 
 
