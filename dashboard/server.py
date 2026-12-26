@@ -17983,6 +17983,12 @@ def do_exit_after_turn(session: str, *, expected_start=_TOOLS_UNSET, stop_now=No
     api = _runtime_tmux_api()
     if result.get("error") == api["EXIT_APPROVAL_WAITING"]:
         return {**result, "error_code": "exit_waiting", **({"stop_now": "waiting"} if offer else {})}
+    if result.get("error") == api["EXIT_TEXT_LEFT"] and any(typed):
+        # Keep the original warning for an unidentified launch. A key first seen
+        # after the paste cannot authorize a request or identify whose input this is.
+        if not asked and _pending_exit_launch(session) is None:
+            return result
+        result = {**result, "error": api["EXIT_COMMAND_UNCONFIRMED"]}
     if result.get("error") not in {api[name] for name in (
             "EXIT_AGENT_WORKING", "EXIT_INPUT_BUSY", "EXIT_INPUT_UNCONFIRMED", "EXIT_COMMAND_UNCONFIRMED")}:
         return result

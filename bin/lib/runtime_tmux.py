@@ -398,6 +398,9 @@ EXIT_INPUT_REFUSALS = (EXIT_INPUT_UNCONFIRMED, EXIT_INPUT_NOT_FOUND, EXIT_VIEW_O
                        EXIT_APPROVAL_WAITING)
 EXIT_COMMAND_UNCONFIRMED = (
     "Cannot confirm /exit in the agent input. Check the terminal before trying Exit again.")
+EXIT_TEXT_LEFT = (
+    "The agent started working and /exit is still in its input. "
+    "Delete it in the terminal before trying Exit again.")
 EXIT_AGENT_WORKING = "The agent is working. Wait for its input prompt and try Exit again."
 EXIT_INPUT_BUSY = "The agent input is in use. Try Exit again."
 EXIT_NEEDS_TMUX_38 = (
@@ -658,8 +661,6 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
                                   before_submit_key=prepare_submit_key if on_submit_key is not None else None)
     if entered:
         return None, interrupted
-    if typed and on_typed:
-        on_typed(left)
     if on_refusal:
         # The submission only sees a failed capture. Record why it was withheld.
         on_refusal(guard if reason == 'input_not_found' and guard in {'agent-working', 'agent-waiting', 'modal-open'}
@@ -667,12 +668,18 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
     if pasted:
         # A turn may have started just as Enter was refused; look once more.
         submission['capture'](guarded_command, pane)
+    leftover = False
     if pasted and running:
         # Nothing is erased here: a person's unpainted keys would go with it.
         view = submission['capture'](command, pane)
-        if view and (view.draft or '').startswith('/exit'):
-            return ("The agent started working and /exit is still in its input. "
-                    "Delete it in the terminal before trying Exit again."), interrupted
+        leftover = bool(view and (view.draft or '').startswith('/exit'))
+        # A prefix warrants the warning, but only the untouched command can be ours.
+        if view and view.draft is not None and (shown or view.draft):
+            left = left and view.draft == '/exit'
+    if typed and on_typed:
+        on_typed(left)
+    if leftover:
+        return EXIT_TEXT_LEFT, interrupted
     if status == 'unknown':
         return EXIT_COMMAND_UNCONFIRMED, interrupted
     if reason == 'pane_locked':

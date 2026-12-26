@@ -119,15 +119,26 @@ def test_a_turn_that_starts_after_typing_gets_no_more_keys(monkeypatch, editor, 
 
 @pytest.mark.parametrize("editor", PROGRAM)
 def test_an_exit_after_the_turn_is_refused_too_when_the_text_is_left(monkeypatch, editor):
-    """Accepted, it would take the text left for a draft, never close, and hold new Mail for 30 minutes."""
+    """The pane is visible, but the process list cannot identify its launch for a reservation."""
     fake = terminal(monkeypatch, editor, wait_screen(editor))
     fake.after_typing = work_screen(editor)
-    monkeypatch.setattr(server, "_tmux", lambda args: fake.command(args).stdout)
+    reads = []
+
+    def unreadable(*, fresh):
+        reads.append(fresh)
+        return None
+
+    monkeypatch.setattr(server, "_tmux", lambda args: fake.pane if args[-1] == "#{pane_id}" else fake.command(args).stdout)
+    monkeypatch.setattr(server, "tmux_state", lambda: {NAME: dict(
+        session_id="$3", server_pid=str(fake.pid), created=fake.created, pane_pid=fake.pane_pid)})
+    monkeypatch.setattr(server, "_process_tree_snapshot", unreadable)
     monkeypatch.setattr(server._PENDING_EXITS, "request", lambda name: pytest.fail("accepted"))
 
     result = server.do_exit_after_turn(NAME)
 
     assert result == {"ok": False, "error": LEFT} and fake.input == "/exit"
+    assert reads == [True, True]
+    assert fake.mutations == [("paste", "/exit")]
 
 
 class TurnAtEnter(ScreenTerminal):
