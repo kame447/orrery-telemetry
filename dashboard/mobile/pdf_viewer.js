@@ -229,6 +229,7 @@ export function mountPdfViewer(container, options = {}) {
   let currentPage = 1;
   let place = null; // Where the reader's view starts: a page, and how far into it. It is shown again after a turn of the phone or another view.
   let shownAt = null; // Where the view was scrolled to for that, and its height. The reader has not moved on while it is still there.
+  let seen = null; // Where the view started at the last look, and where it was scrolled to then.
   let initialPage = /^[1-9]\d{0,8}$/.test(String(initialPageRaw ?? '')) ? Number(initialPageRaw) : 1;
   let passwordBlocked = false;
 
@@ -363,14 +364,15 @@ export function mountPdfViewer(container, options = {}) {
         best = entry;
       }
     }
-    // Near the end, or if all pages fit, the view cannot start at the place. It stays the place until the reader moves on.
-    // When the view gets another height, the browser may move it. That is not the reader, and onResize shows the place again.
-    const movedOn = !shownAt || (scroller.clientHeight === shownAt.height
-      && (Math.abs(scroller.scrollTop - shownAt.top) >= 1 || Math.abs(scroller.scrollLeft - shownAt.left) >= 1));
-    // In the moment of a turn, the browser may scroll while the pages still have their old size: not a place to keep.
-    if (first && movedOn && Math.abs(computeFitWidth() - fitWidth) < 4) {
-      place = viewStartIn(first.el);
-      shownAt = null;
+    // In the moment of a turn, the pages still have their old size, and the browser may move the view. onResize looks then.
+    const turning = Math.abs(computeFitWidth() - fitWidth) >= 4 || (shownAt && scroller.clientHeight !== shownAt.height);
+    if (first && (!seen || !turning)) {
+      seen = { ...viewStartIn(first.el), left: scroller.scrollLeft, top: scroller.scrollTop };
+      // Near the end, or if all pages fit, the view cannot start at the place. It stays the place until the reader moves on.
+      if (!shownAt || Math.abs(seen.top - shownAt.top) >= 1 || Math.abs(seen.left - shownAt.left) >= 1) {
+        place = seen;
+        shownAt = null;
+      }
     }
     if (best && best.num !== currentPage) {
       currentPage = best.num;
@@ -378,13 +380,29 @@ export function mountPdfViewer(container, options = {}) {
     }
   };
 
+  const lookAgain = () => { seen = null; updateCurrentPage(); }; // Not the reader, but the code has just moved the view.
+
   const showPlace = () => {
     if (!place) return;
     const now = viewStartIn(place.el);
     scroller.scrollLeft += (place.x - now.x) * place.el.offsetWidth;
     scroller.scrollTop += (place.y - now.y) * place.el.offsetHeight;
     shownAt = { left: scroller.scrollLeft, top: scroller.scrollTop, height: scroller.clientHeight };
-    updateCurrentPage();
+    lookAgain();
+  };
+  // The page can hear of the reader's last scroll and of a turn at the same time. The place moves on by that scroll.
+  // If the view is only held back by the end of the pages, that was the browser: the place stays.
+  const addLastScroll = () => {
+    if (!seen) return;
+    const by = (now, was, end) => (was > end && now >= end - 1 ? 0 : now - was);
+    const x = by(scroller.scrollLeft, seen.left, scroller.scrollWidth - scroller.clientWidth);
+    const y = by(scroller.scrollTop, seen.top, scroller.scrollHeight - scroller.clientHeight);
+    if (Math.abs(x) < 1 && Math.abs(y) < 1) return;
+    place = seen = {
+      el: seen.el, x: seen.x + x / seen.el.offsetWidth, y: seen.y + y / seen.el.offsetHeight,
+      left: scroller.scrollLeft, top: scroller.scrollTop,
+    };
+    shownAt = null;
   };
   // Taken out of the page and put back, the view starts at the top again, without a scroll event.
   root.restorePlace = () => { if (!scroller.scrollTop && !scroller.scrollLeft) showPlace(); };
@@ -561,6 +579,7 @@ export function mountPdfViewer(container, options = {}) {
     const newHeight = pagesHost.scrollHeight;
     scroller.scrollLeft = Math.max(0, fracX * newWidth - localX);
     scroller.scrollTop = Math.max(0, fracY * newHeight - localY);
+    lookAgain();
 
     updateToolbar();
     rerenderNear();
@@ -656,6 +675,7 @@ export function mountPdfViewer(container, options = {}) {
     if (destroyed || !numPages || !scroller.clientWidth) return; // No width: another view is shown.
     const nextFit = computeFitWidth();
     const turned = Math.abs(nextFit - fitWidth) >= 4;
+    addLastScroll(); // The pages still have their old size here.
     if (turned) {
       // The pages take the new width at once, so the reader can scroll on from here. Only the drawing waits for the last change.
       fitWidth = nextFit;
