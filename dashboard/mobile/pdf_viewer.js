@@ -273,7 +273,7 @@ export function mountPdfViewer(container, options = {}) {
 
   const updateRenderedCount = () => {
     let count = 0;
-    for (const entry of entries) if (entry.renderedZoom > 0) count++;
+    for (const entry of entries) if (entry.renderedWidth > 0) count++;
     root.dataset.renderedCount = String(count);
   };
 
@@ -290,6 +290,11 @@ export function mountPdfViewer(container, options = {}) {
     entry.cssHeight = h;
     entry.el.style.width = `${w}px`;
     entry.el.style.height = `${h}px`;
+    // Until the page is drawn again, its old drawing keeps to the new size, as its links do.
+    if (entry.canvas) {
+      entry.canvas.style.width = `${w}px`;
+      entry.canvas.style.height = `${h}px`;
+    }
   };
 
   const clearEntryCanvas = entry => {
@@ -306,13 +311,13 @@ export function mountPdfViewer(container, options = {}) {
     if (entry.linkLayer) {
       entry.linkLayer.replaceChildren();
     }
-    entry.renderedZoom = 0;
+    entry.renderedWidth = 0;
     entry.renderedPixels = 0;
     entry.el.classList.remove('is-rendered');
   };
 
   const evictDistantPages = (keepPage = null) => {
-    const rendered = entries.filter(e => e.renderedZoom > 0);
+    const rendered = entries.filter(e => e.renderedWidth > 0);
     let totalPixels = rendered.reduce((sum, e) => sum + e.renderedPixels, 0);
     if (rendered.length <= MAX_RENDERED_PAGES && totalPixels <= MAX_TOTAL_PIXELS) {
       updateRenderedCount();
@@ -320,10 +325,10 @@ export function mountPdfViewer(container, options = {}) {
     }
     rendered.sort((a, b) => Math.abs(b.num - currentPage) - Math.abs(a.num - currentPage));
     for (const entry of rendered) {
-      if (rendered.filter(e => e.renderedZoom > 0).length <= MAX_RENDERED_PAGES
+      if (rendered.filter(e => e.renderedWidth > 0).length <= MAX_RENDERED_PAGES
           && totalPixels <= MAX_TOTAL_PIXELS) break;
       if (entry.num === keepPage || entry.num === currentPage) continue;
-      if (nearPages.has(entry.num) && rendered.filter(e => e.renderedZoom > 0).length <= 4) continue;
+      if (nearPages.has(entry.num) && rendered.filter(e => e.renderedWidth > 0).length <= 4) continue;
       totalPixels -= entry.renderedPixels;
       clearEntryCanvas(entry);
     }
@@ -356,8 +361,9 @@ export function mountPdfViewer(container, options = {}) {
 
   const enqueuePage = entry => {
     if (destroyed || !pdfDoc) return;
-    if (Math.abs(entry.renderedZoom - zoom) < 0.001 && entry.canvas) return;
-    if (entry.rendering && Math.abs(entry.renderingZoom - zoom) < 0.001) return;
+    // Zooming and turning the phone both change the width a page has to be drawn for.
+    if (entry.renderedWidth === entry.cssWidth && entry.canvas) return;
+    if (entry.rendering && entry.renderingWidth === entry.cssWidth) return;
     if (!renderQueue.includes(entry)) renderQueue.push(entry);
     pumpQueue();
   };
@@ -368,20 +374,20 @@ export function mountPdfViewer(container, options = {}) {
       renderQueue.sort((a, b) => Math.abs(a.num - currentPage) - Math.abs(b.num - currentPage));
       const entry = renderQueue.shift();
       if (!nearPages.has(entry.num) && entry.num !== currentPage) continue;
-      if (Math.abs(entry.renderedZoom - zoom) < 0.001 && entry.canvas) continue;
+      if (entry.renderedWidth === entry.cssWidth && entry.canvas) continue;
       void renderEntry(entry);
     }
   };
 
-  const renderLinkLayer = async (entry, pageObj, displayViewport, renderZoom) => {
-    if (destroyed || !entry.linkLayer || Math.abs(zoom - renderZoom) >= 0.001) return;
+  const renderLinkLayer = async (entry, pageObj, displayViewport, renderWidth) => {
+    if (destroyed || !entry.linkLayer || entry.cssWidth !== renderWidth) return;
     let annotations;
     try {
       annotations = await pageObj.getAnnotations({ intent: 'display' });
     } catch {
       return;
     }
-    if (destroyed || !entry.linkLayer || Math.abs(zoom - renderZoom) >= 0.001) return;
+    if (destroyed || !entry.linkLayer || entry.cssWidth !== renderWidth) return;
     const frag = document.createDocumentFragment();
     for (const ann of annotations) {
       if (ann?.subtype !== 'Link' || ann.dest || !Array.isArray(ann.rect) || ann.rect.length !== 4) continue;
@@ -411,7 +417,6 @@ export function mountPdfViewer(container, options = {}) {
   };
 
   const renderEntry = async entry => {
-    const targetZoom = zoom;
     const targetWidth = entry.cssWidth;
     if (entry.renderTask) {
       try { entry.renderTask.cancel(); } catch { /* ignore */ }
@@ -419,7 +424,7 @@ export function mountPdfViewer(container, options = {}) {
     }
     activeRenders++;
     entry.rendering = true;
-    entry.renderingZoom = targetZoom;
+    entry.renderingWidth = targetWidth;
     try {
       const pageObj = entry.pageObj || await pdfDoc.getPage(entry.num);
       entry.pageObj = pageObj;
@@ -430,7 +435,7 @@ export function mountPdfViewer(container, options = {}) {
         entry.ratio = clamp(actualRatio, 0.2, 5);
         applyEntrySize(entry);
       }
-      if (Math.abs(zoom - targetZoom) >= 0.001) return;
+      if (entry.cssWidth !== targetWidth) return;
 
       const cssWidth = entry.cssWidth;
       const cssHeight = entry.cssHeight;
@@ -464,7 +469,7 @@ export function mountPdfViewer(container, options = {}) {
       entry.renderTask = renderTask;
       await renderTask.promise;
       if (entry.renderTask === renderTask) entry.renderTask = null;
-      if (destroyed || Math.abs(zoom - targetZoom) >= 0.001 || Math.abs(entry.cssWidth - targetWidth) > 2) {
+      if (destroyed || entry.cssWidth !== targetWidth) {
         canvas.width = 0;
         canvas.height = 0;
         return;
@@ -478,11 +483,11 @@ export function mountPdfViewer(container, options = {}) {
       entry.canvas = canvas;
       entry.el.insertBefore(canvas, entry.linkLayer);
       entry.el.classList.add('is-rendered');
-      entry.renderedZoom = targetZoom;
+      entry.renderedWidth = targetWidth;
       entry.renderedPixels = cw * ch;
       evictDistantPages(entry.num);
       const displayViewport = pageObj.getViewport({ scale: cssScale });
-      void renderLinkLayer(entry, pageObj, displayViewport, targetZoom);
+      void renderLinkLayer(entry, pageObj, displayViewport, targetWidth);
     } catch {
       // Keep the rest of the PDF readable if a single page fails or is cancelled.
     } finally {
@@ -619,7 +624,7 @@ export function mountPdfViewer(container, options = {}) {
   const onResize = () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      if (destroyed || !numPages) return;
+      if (destroyed || !numPages || !scroller.clientWidth) return; // No width: another view is shown.
       const nextFit = computeFitWidth();
       if (Math.abs(nextFit - fitWidth) < 4) return;
       fitWidth = nextFit;
@@ -740,11 +745,11 @@ export function mountPdfViewer(container, options = {}) {
           ratio: defaultRatio,
           cssWidth: fitWidth,
           cssHeight: Math.round(fitWidth * defaultRatio),
-          renderedZoom: 0,
+          renderedWidth: 0,
           renderedPixels: 0,
           renderTask: null,
           rendering: false,
-          renderingZoom: 0,
+          renderingWidth: 0,
         };
         applyEntrySize(entry);
         entries.push(entry);
