@@ -349,14 +349,18 @@ def test_exit_when_the_terminal_closes_before_capture(monkeypatch, server, state
     label = f"exit-{time.time_ns()}"
 
     def run(args, **_):
+        assert not {"send-keys", "paste-buffer", "if-shell"}.intersection(args)
         return subprocess.run(["tmux", "-L", label, "-f", "/dev/null", *args],
                               capture_output=True, text=True, timeout=5)
 
     captured = []
+    rechecked = []
 
     def before_capture(args, **kwargs):
-        if captured and state == "unread" and args[0] == "list-sessions":
-            raise subprocess.TimeoutExpired(args, 5)
+        if captured and args[0] == "list-sessions":
+            rechecked.append(True)
+            if state == "unread":
+                raise subprocess.TimeoutExpired(args, 5)
         if "capture-pane" in args:
             if not captured and state == "gone":
                 assert run(["kill-session", "-t", "=" + NAME]).returncode == 0
@@ -373,10 +377,12 @@ def test_exit_when_the_terminal_closes_before_capture(monkeypatch, server, state
         assert run(["new-session", "-d", "-s", "Other", "sleep 60"]).returncode == 0
         result = server.do_exit(NAME)
         assert captured
+        assert rechecked
         if state == "gone":
             assert result == {"ok": True, "session": NAME, "actions": ["exit-sent"]}
         else:
-            assert result == {"ok": False, "error": server._runtime_tmux_api()["EXIT_INPUT_UNCONFIRMED"]}
+            # The fork gives a specific diagnostic for an unavailable input.
+            assert result == {"ok": False, "error": server._runtime_tmux_api()["EXIT_INPUT_NOT_FOUND"]}
     finally:
         run(["kill-server"])
 
