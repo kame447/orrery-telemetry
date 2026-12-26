@@ -888,3 +888,57 @@ def test_pdf_keeps_its_place_when_the_phone_turns(pdf_browser, zoom):
             assert not csp_errors, csp_errors
         finally:
             ctx.close()
+
+
+def scroll_to_place(page, number, down):
+    """Start the view this far into a page. The number in the bar changes once the viewer has taken it in."""
+    page.evaluate("""([number, down]) => {
+      const view = document.querySelector('.pdf-viewer-scroll');
+      const from = view.getBoundingClientRect();
+      const to = document.querySelector(`.pdf-page[data-page="${number}"]`).getBoundingClientRect();
+      view.scrollTop += to.top - from.top + down * to.height;
+    }""", [number, down])
+    wait_until(page, f"document.querySelector('.pdf-viewer-page-info').textContent.startsWith('{number} /')")
+
+
+def place_in_view(page):
+    """[page, how far into it] where the view starts."""
+    return page.evaluate("""() => {
+      const view = document.querySelector('.pdf-viewer-scroll').getBoundingClientRect();
+      const sheet = [...document.querySelectorAll('.pdf-page')].find(el => el.getBoundingClientRect().bottom > view.top);
+      const box = sheet.getBoundingClientRect();
+      return [Number(sheet.dataset.page), (view.top - box.top) / box.height];
+    }""")
+
+
+@pytest.mark.parametrize('away', ['terminal', 'locked-phone'])
+def test_pdf_keeps_its_place_while_the_reader_is_away(pdf_browser, away):
+    state = _make_state(make_text_pdf(12), label='long.pdf')
+    with serve_pdf_reader(state) as url:
+        ctx, page, errors, csp_errors = _new_page(pdf_browser, url)
+        try:
+            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
+            wait_until(page, "!!document.querySelector('.conversation-chip')")
+            page.click('.conversation-chip')
+            wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
+            scroll_to_place(page, 6, 0.3)
+            if away == 'terminal':
+                page.click('.reader-bar [aria-label="Terminal"]')
+                assert not page.locator('.pdf-viewer').count()
+                page.click('.reader-bar [aria-label="Conversation"]')
+            else:
+                # Back from a locked phone or another app, the page looks for the panes again and rebuilds itself.
+                page.evaluate("""() => {
+                  document.querySelector('.terminal-scroll').dataset.before = '1';
+                  for (const hidden of [true, false]) {
+                    Object.defineProperty(document, 'hidden', {configurable: true, get: () => hidden});
+                    document.dispatchEvent(new Event('visibilitychange'));
+                  }
+                }""")
+                wait_until(page, "!document.querySelector('.terminal-scroll[data-before]')")
+            assert place_in_view(page) == pytest.approx([6, 0.3], abs=0.01)
+            assert page.locator('.pdf-viewer-page-info').text_content() == '6 / 12'
+            assert not errors, errors
+            assert not csp_errors, csp_errors
+        finally:
+            ctx.close()

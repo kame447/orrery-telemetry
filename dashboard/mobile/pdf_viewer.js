@@ -227,7 +227,7 @@ export function mountPdfViewer(container, options = {}) {
   let fitWidth = 0;
   let defaultRatio = 1.414;
   let currentPage = 1;
-  let place = null; // Where the view starts: a page, and how far into it. A turn of the phone comes back to it.
+  let place = null; // Where the view starts: a page, and how far into it. The reader comes back to it after a turn of the phone or another view.
   let initialPage = /^[1-9]\d{0,8}$/.test(String(initialPageRaw ?? '')) ? Number(initialPageRaw) : 1;
   let passwordBlocked = false;
 
@@ -369,6 +369,16 @@ export function mountPdfViewer(container, options = {}) {
       updateToolbar();
     }
   };
+
+  const showPlace = () => {
+    if (!place) return;
+    const now = viewStartIn(place.el);
+    scroller.scrollLeft += (place.x - now.x) * place.el.offsetWidth;
+    scroller.scrollTop += (place.y - now.y) * place.el.offsetHeight;
+    updateCurrentPage();
+  };
+  // Taken out of the page and put back, the view starts at the top again, without a scroll event.
+  root.restorePlace = () => { if (!scroller.scrollTop && !scroller.scrollLeft) showPlace(); };
 
   const enqueuePage = entry => {
     if (destroyed || !pdfDoc) return;
@@ -640,12 +650,7 @@ export function mountPdfViewer(container, options = {}) {
       if (Math.abs(nextFit - fitWidth) < 4) return;
       fitWidth = nextFit;
       for (const entry of entries) applyEntrySize(entry);
-      if (place) {
-        const now = viewStartIn(place.el);
-        scroller.scrollLeft += (place.x - now.x) * place.el.offsetWidth;
-        scroller.scrollTop += (place.y - now.y) * place.el.offsetHeight;
-        updateCurrentPage();
-      }
+      showPlace();
       rerenderNear();
     }, 120);
   };
