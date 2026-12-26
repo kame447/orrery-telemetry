@@ -42,7 +42,8 @@ def _build_pdf(objects: list[bytes], root_obj: int = 1, encrypt_obj: int | None 
 def make_text_pdf(page_count: int = 3, *, title_prefix: str = 'Synthetic PDF page',
                   extra_page_annots: list[bytes] | None = None,
                   extra_page_drawing: str = '',
-                  open_action: bytes | None = None) -> bytes:
+                  open_action: bytes | None = None,
+                  page_size: tuple[int, int] = (595, 842)) -> bytes:
     # obj 1: Catalog, obj 2: Pages, obj 3: Font
     # pages start at obj 4 (pair: page, content)
     objs: list[bytes] = []
@@ -79,7 +80,7 @@ def make_text_pdf(page_count: int = 3, *, title_prefix: str = 'Synthetic PDF pag
         ).encode('latin-1')
         annots = f' /Annots [{" ".join(annot_refs)}]' if (i == 0 and annot_refs) else ''
         objs.append(
-            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] '
+            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_size[0]} {page_size[1]}] '
             f'/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R{annots} >>'.encode('ascii')
         )
         objs.append(f'<< /Length {len(stream)} >>\nstream\n'.encode('ascii') + stream + b'\nendstream')
@@ -969,6 +970,53 @@ def test_pdf_can_be_scrolled_right_after_the_phone_turns(pdf_browser):
             })()""", timeout_ms=6000)
             assert place_in_view(page) == pytest.approx([9, 0.5], abs=0.01)
             assert page.locator('.pdf-viewer-page-info').text_content() == '9 / 12'
+            assert not errors, errors
+            assert not csp_errors, csp_errors
+        finally:
+            ctx.close()
+
+
+@pytest.mark.parametrize('pages, page_size, place', [
+    (2, (960, 540), [2, 0.2]),
+    (12, (595, 842), [12, 0.6]),
+], ids=['whole-pdf-fits-upright', 'near-the-end'])
+def test_pdf_place_the_turned_phone_cannot_show_is_kept(pdf_browser, pages, page_size, place):
+    state = _make_state(make_text_pdf(pages, page_size=page_size), label='turn.pdf')
+    with serve_pdf_reader(state) as url:
+        ctx, page, errors, csp_errors = _new_page(
+            pdf_browser, url, width=LANDSCAPE[0], height=LANDSCAPE[1], user_agent=ANDROID_UA)
+
+        def turn(size):
+            page.set_viewport_size({'width': size[0], 'height': size[1]})
+            wait_until(page, f"document.querySelector('.pdf-page').offsetWidth {'>' if size == LANDSCAPE else '<'} 390")
+            page.wait_for_timeout(300)  # The reader looks at it for a while, and late scroll events are in.
+
+        try:
+            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
+            wait_until(page, "!!document.querySelector('.conversation-chip')")
+            page.click('.conversation-chip')
+            wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
+            scroll_to_place(page, *place)
+            for _ in range(2):
+                turn(PORTRAIT)
+                # Upright, the view ends before it could start at this place.
+                assert place_in_view(page)[0] < place[0]
+                turn(LANDSCAPE)
+                assert place_in_view(page) == pytest.approx(place, abs=0.01)
+                assert page.locator('.pdf-viewer-page-info').text_content() == f'{place[0]} / {pages}'
+
+            # Where the reader goes while upright counts from then on, also by zooming.
+            turn(PORTRAIT)
+            if pages > 2:
+                scroll_to_place(page, 4, 0.5)
+            else:
+                for _ in range(3):
+                    page.click('.pdf-viewer-zoom button[aria-label="Zoom in"]')
+            page.wait_for_timeout(300)
+            chosen = place_in_view(page)
+            assert chosen[0] < place[0] and chosen[1] > 0.1
+            turn(LANDSCAPE)
+            assert place_in_view(page) == pytest.approx(chosen, abs=0.01)
             assert not errors, errors
             assert not csp_errors, csp_errors
         finally:
