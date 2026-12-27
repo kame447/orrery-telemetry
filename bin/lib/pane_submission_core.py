@@ -3,6 +3,8 @@
 Standard library only. Clients decode their own metadata, provide a ScreenParser
 subclass for their Frame and editor policies, and own all submission side effects.
 """
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -946,7 +948,9 @@ def accepted_after_enter(before, after, text):
     if after.slash_view is None or after.slash_view == before.slash_view:
         return (after.empty and after.editor == before.editor
                 and not (after.redrawing or after.scrolled or after.draft_continues))
-    return after.slash_view == (before.editor, bare_slash(text))
+    # Arguments can open the same picker. Never infer a command from a multiline paste.
+    command = text.split(maxsplit=1)[0] if text.strip() and len(text.splitlines()) == 1 else ""
+    return after.slash_view == (before.editor, bare_slash(command))
 
 
 class SubmissionConfirmation:

@@ -588,7 +588,7 @@ response（`?usage=1` なし）:
 
 ## GET `/api/graph`
 
-`reader=1` はスマホの中継用です。スマホが使わない `edges`、行ごとの `act`、停止中の行の再開の可否を調べないので、これらは空・0・無しの事があります。ほかの項目は同じです。
+`reader=1` はスマホの中継用です。スマホが使わない `edges`、行ごとの `act`、停止中の行の再開の可否を調べないので、これらは空・0・無しの事があります。[待ちの登録](#declared-waits)の `declared_wait` も付けません。ほかの項目は同じです。
 
 `topology_only=1`（または `true`）では、`nodes` は空配列、`edges` は重複を除いた方向付きの `{source, target}` だけ、`spawn` は通常と同じ親子関係を返します。`topology_only: true` と `timestamp_diagnostics` / `degraded` / `ts` も返します。`all` / `days` の対象範囲は通常の graph と同じです。通信の有無を親子関係へ変換しません。ノードごとの会話再開可否・状態観測を省くため、コックピットが通信関係を継続表示する定期取得に使えます。`spawn_only=1` を同時に指定した場合は `spawn_only` の応答を優先します。
 
@@ -1052,6 +1052,8 @@ annotate '{"name":"WindyFermi","wait":null}'    # 閉じる
 - 1 人に 1 件です。もう一度登録すると、理由と期限が置き換わります。`role`・`group`・`task` とは別に送ります。
 - 登録は、その時に動いているセッションだけの物です。再開した後や、同じ名前の別のセッションでは一覧に出ません。同じ tmux の別のペインを選んでいる間も出ませんが、登録は残ります。動いている端末のセッションが無ければ登録を断ります。
 - dashboard は、終わったかどうかを調べません。GitHub への照会、新しい timer、エージェントへの入力、Mail の送信もしません。
+
+登録したエージェントが `wait` の間は、NETWORK の名前の下に `WAIT UNTIL 14:30` と出ます。期限を過ぎると、赤い `WAIT OVERDUE 14:30` に変わります。`MAIL UNAVAILABLE` が出ている時は、そちらだけを出します。待つ理由は、期限と一緒に詳細パネルの state の行に出ます。`GET /api/graph` では、その行に `"declared_wait":{"reason","until","overdue"}` が付きます。`/api/agents`、スマホ、ChatGPT、別のコンピューターには渡しません。
 
 ## POST `/api/spawn`
 
