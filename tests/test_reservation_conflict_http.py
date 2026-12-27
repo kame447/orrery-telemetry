@@ -215,7 +215,7 @@ def guard(reserved,kind,*,url=None,hook=None,target="docs/note.md",outage="warn-
         AGENTSTACK_LABEL_PREFIX='org.agentstack.test.reservation-http',AGENTSTACK_PROJECT_KEY=str(project),
         AGENTSTACK_PROTECTED_ROOTS=str(project),AGENTSTACK_RUNTIME_DIR=str(home/'runtime'),AGENT_NAME='EditorAlpha',
         AGENTSTACK_MCP_URL=url or service['url'],AGENTSTACK_MAIL_HTTP_BEARER_MODE='disabled',
-        AGENTSTACK_MAIL_OUTAGE_POLICY=outage,FILE_RESERVATION_RETRY_DELAY_SECONDS='0')
+        AGENTSTACK_MAIL_OUTAGE_POLICY=outage if url is not None else 'block',FILE_RESERVATION_RETRY_DELAY_SECONDS='0')
     payload={'session_id':'fixture-session','cwd':str(project),'hook_event_name':'PreToolUse'}
     if kind=='claude':
         command=['bash',str(hook or ROOT/'hooks/check-file-reservation.sh')]
@@ -223,7 +223,13 @@ def guard(reserved,kind,*,url=None,hook=None,target="docs/note.md",outage="warn-
     else:
         command=[sys.executable,str(ROOT/'hooks/check-codex-file-reservation.py')]
         payload.update(tool_name='apply_patch',tool_input={'command':'*** Begin Patch\n*** Add File: '+target+'\n+text\n*** End Patch'})
-    return subprocess.run(command,input=json.dumps(payload),text=True,capture_output=True,env=env,cwd=project,timeout=20)
+    # A slow fixture is not a reservation decision. Block reports every outage,
+    # while warn-open can silently allow a second check in the same session.
+    for _ in range(4):
+        result=subprocess.run(command,input=json.dumps(payload),text=True,capture_output=True,env=env,cwd=project,timeout=20)
+        if url is not None or 'AGENT MAIL UNREACHABLE' not in result.stderr:
+            return result
+    pytest.fail('Fixture Mail was unreachable after 4 attempts: '+result.stderr)
 
 
 @pytest.mark.parametrize('kind',['claude','codex'])
@@ -461,6 +467,7 @@ def test_real_mail_pattern_decision_reaches_guard(reserved,pattern,target,expect
     if expected and pattern[0] not in '!#':assert 'EditorBeta' in result.stderr
     if expected and pattern.startswith('!'):
         assert 'Reservation service rejected the check:' in result.stderr
+        assert 'HOOK_REJECTED: MCP tool result' in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize('kind',['claude','codex'])

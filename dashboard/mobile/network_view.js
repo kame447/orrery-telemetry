@@ -15,18 +15,18 @@ const NAME_WIDTH=154,NAME_HEIGHT=22;
 // At 9px this leaves room for ten full-width characters and an ellipsis.
 const ROLE_PILL_WIDTH=110,ROLE_PILL_PAD=5;
 const roleSegmenter=typeof Intl.Segmenter==='function'?new Intl.Segmenter(undefined,{granularity:'grapheme'}):null;
-function shortenRole(label,full){
+function shortenRole(ctx,full){
+ const fits=text=>ctx.measureText(text).width<=ROLE_PILL_WIDTH-2*ROLE_PILL_PAD;
+ if(fits(full))return full;
  const letters=roleSegmenter?Array.from(roleSegmenter.segment(full),part=>part.segment):Array.from(full);
  let lo=0,hi=letters.length-1,shown='…';
  while(lo<=hi){
   const mid=Math.floor((lo+hi)/2);
   const candidate=letters.slice(0,mid).join('').trimEnd()+'…';
-  label.textContent=candidate;
-  if(label.getBBox().width<=ROLE_PILL_WIDTH-2*ROLE_PILL_PAD){shown=candidate;lo=mid+1;}
+  if(fits(candidate)){shown=candidate;lo=mid+1;}
   else hi=mid-1;
  }
- label.textContent=shown;
- return label.getBBox();
+ return shown;
 }
 const mobileDefaults=()=>{
  const out={...core.defaults,repulsionGridMinNodes:512};
@@ -76,6 +76,12 @@ class NetworkView{
   }catch(_){}
   core.createDefs(this.svg);this.initControls();this.initPointers();
   this.comets=new window.OrreryMobileComets.MailComets(this);
+  window.addEventListener('toggle',e=>{
+   if(!e.target.matches?.('#terminal-sheet,.sticker-deck'))return;
+   this.covered=!!document.querySelector('#terminal-sheet[open],.sticker-deck[open]');
+   if(this.covered)this.pause();
+   else if(this.hot)this.run();
+  },true);
  }
  measure(){
   let rect=this.rect;
@@ -106,7 +112,10 @@ class NetworkView{
   // those clicks, but don't turn routine graph updates into retries.
   if(this.peerPending){if(force)this.peerRetryRequested=true;return;}
   if((!force&&Date.now()-this.peerFetchedAt<5000)||typeof fetch!=='function')return;
+  // A busy relay during remote restore can use the next ordinary poll now, once.
+  if(!force&&this.restoreRetry==='advanced'){this.restoreRetry='spent';return;}
   this.peerPending=true;this.peerFetchedAt=Date.now();
+  let busy=false;
   // A peer answer can stall without ever rejecting (one machine's roster is
   // slow while the page is busy). Without a deadline the pending flag would
   // stop every later poll, so the other machines never appear again.
@@ -114,12 +123,16 @@ class NetworkView{
   const timer=controller?setTimeout(()=>controller.abort(),9000):null;
   const settle=()=>{if(timer)clearTimeout(timer);this.peerPending=false;this.peerFetchedAt=Date.now();};
   fetch('/view/peer-snapshot',{cache:'no-store',credentials:'same-origin',referrerPolicy:'no-referrer',
-   signal:controller?controller.signal:undefined}).then(r=>r.ok?r.json():undefined).catch(()=>undefined).then(snap=>{
+   signal:controller?controller.signal:undefined}).then(r=>{busy=r.status===503;return r.ok?r.json():undefined;}).catch(()=>undefined).then(snap=>{
    settle();
    const retry=this.peerRetryRequested;this.peerRetryRequested=false;
    if(snap===undefined){
     this.peerFetchedAt=0;
     if(retry&&document.getElementById('settings')?.hidden===false)this.pollPeerSnapshot(true);
+    else if(busy&&!force&&!this.restoreRetry&&window.OrreryMobileTerminal?.restoringPeer?.()){
+     this.restoreRetry='advanced';
+     this.pollPeerSnapshot(true);
+    }
     return;
    }
    const next=snap&&snap.configured===true?snap:null, prev=this.peerSnap;
@@ -189,7 +202,7 @@ class NetworkView{
   }
   this.renderKey=renderKey;this.countKey=countKey;
   this.syncControls?.();
-  this.comets.update(snapshot);
+  if(!this.covered)this.comets.update(snapshot);
   this.selection();
   const mailStatus=this.snapshot.sources.mail.status;
   const rosterSources=[this.snapshot.sources.agents,this.snapshot.sources.graph];
@@ -250,7 +263,7 @@ class NetworkView{
   const trackDash=`${maxArc.toFixed(2)} ${gap.toFixed(2)}`;
   const arcDash=`${(maxArc*rem).toFixed(2)} ${(C-maxArc*rem).toFixed(2)}`;
   if(!track||!glow||!arc){
-   const ring=node.querySelector('.motion-ring');
+   const ring=node.querySelector('.spin-slot,.motion-ring');
    if(!track){track=core.svgEl('circle',{class:'ctx-track',r:CTXR});node.insertBefore(track,ring);}
    if(!glow){glow=core.svgEl('circle',{class:'ctx-arc-glow',r:CTXR});node.insertBefore(glow,ring);}
    if(!arc){arc=core.svgEl('circle',{class:'ctx-arc',r:CTXR});node.insertBefore(arc,ring);}
@@ -369,26 +382,38 @@ class NetworkView{
    return;
   }
   this.rolePillsFitted=true;
+  const pending=[],measured=new Map();
   for(const {grp} of this.elements.node.values()){
    const label=grp.querySelector('.annot-lab'),pill=grp.querySelector('.annot-pill');
    if(!label||!pill)continue;
    const current=label.textContent,prior=this.rolePillText.get(label);
+   if(prior?.shown===current&&prior.fonts===this.rolePillFonts)continue;
    const full=prior?.shown===current?prior.full:current;
-   // Every role label uses the same font, text anchor and pill geometry.
-   // A shared role (e.g. Reviewer) needs just one layout measurement, not N.
-   let metric=this.rolePillMetrics.get(full);
+   let metric=this.rolePillMetrics.get(full)||measured.get(full);
    if(!metric){
-    if(current!==full)label.textContent=full;
-    let box=label.getBBox();
-    if(box.width<=0)continue;
-    if(box.width>ROLE_PILL_WIDTH-2*ROLE_PILL_PAD)box=shortenRole(label,full);
-    metric={shown:label.textContent,x:String(box.x-ROLE_PILL_PAD),width:String(box.width+2*ROLE_PILL_PAD)};
-    if(this.rolePillMetrics.size>=512)this.rolePillMetrics.delete(this.rolePillMetrics.keys().next().value);
-    this.rolePillMetrics.set(full,metric);
+    const ctx=this.roleMeasure??=document.createElement('canvas').getContext('2d');
+    const style=getComputedStyle(label);
+    ctx.font=style.font||style.fontWeight+' '+style.fontSize+' '+style.fontFamily;
+    metric={label,shown:shortenRole(ctx,full)};
+    measured.set(full,metric);
    }
-   if(label.textContent!==metric.shown)label.textContent=metric.shown;
-   this.rolePillText.set(label,{full,shown:metric.shown,fonts:this.rolePillFonts});
-   const {x,width}=metric;
+   pending.push({label,pill,full,metric});
+  }
+  // Keep the SVG text nodes intact. Read one box per distinct label before any rectangle changes.
+  for(const {label,metric} of pending)if(label.textContent!==metric.shown)label.firstChild.data=metric.shown;
+  for(const [full,metric] of measured){
+   const box=metric.label.getBBox();
+   delete metric.label;
+   if(box.width<=0)continue;
+   metric.x=String(box.x-ROLE_PILL_PAD);
+   metric.width=String(box.width+2*ROLE_PILL_PAD);
+   if(this.rolePillMetrics.size>=512)this.rolePillMetrics.delete(this.rolePillMetrics.keys().next().value);
+   this.rolePillMetrics.set(full,metric);
+  }
+  for(const {label,pill,full,metric} of pending){
+   const {x,width,shown}=metric;
+   this.rolePillText.set(label,{full,shown,fonts:width?this.rolePillFonts:-1});
+   if(!width)continue;
    if(pill.getAttribute('x')!==x)pill.setAttribute('x',x);
    if(pill.getAttribute('width')!==width)pill.setAttribute('width',width);
   }
@@ -431,7 +456,7 @@ class NetworkView{
   for(const animation of this.svg.getAnimations?.({subtree:true})||[]){
    if(animation.animationName!=='motion-spin')continue;
    const effect=animation.effect;
-   const agent=effect?.target?.parentElement?.dataset.ringAgentKey;
+   const agent=effect?.target?.closest('.node')?.dataset.ringAgentKey;
    const duration=effect?.getTiming().duration;
    const time=animation.currentTime;
    if(agent&&Number.isFinite(time)&&Number.isFinite(duration)&&duration>0){
@@ -446,7 +471,7 @@ class NetworkView{
   for(const animation of this.svg.getAnimations?.({subtree:true})||[]){
    if(animation.animationName!=='motion-spin')continue;
    const effect=animation.effect;
-   const node=effect?.target?.parentElement;
+   const node=effect?.target?.closest('.node');
    const agent=node?.dataset.ringAgentKey;
    if(!agent)continue;
    const prior=priorPhases.get(agent);
@@ -462,7 +487,7 @@ class NetworkView{
       animation.startTime=now-offset;
      }else animation.currentTime=offset;
     }
-   }else if(!node.style.getPropertyValue('--decode-spin')&&animation.startTime!==0){
+   }else if(animation.playState!=='paused'&&!node.style.getPropertyValue('--decode-spin')&&animation.startTime!==0){
     animation.startTime=0;
    }
   }
@@ -541,6 +566,16 @@ class NetworkView{
      }
     });
     node.dataset.name=name;node.dataset.ringAgentKey=g.ringAgentKey;
+    if(node.classList.contains('act-work')){
+     // Rotate an HTML box so each frame can reuse the painted SVG arc.
+     const arc=node.querySelector('.motion-ring');
+     const slot=core.svgEl('foreignObject',{class:'spin-slot',x:-40,y:-40,width:80,height:80,'pointer-events':'none'});
+     const rotor=document.createElement('div'),dial=core.svgEl('svg',{viewBox:'-40 -40 80 80'});
+     rotor.className='motion-ring';
+     arc.removeAttribute('class');
+     arc.style.cssText='stroke:inherit;stroke-width:inherit';
+     arc.replaceWith(slot);slot.append(rotor);rotor.append(dial);dial.append(arc);
+    }
     this.paintDecodeRing(node,g);return node;
  }
  drawElements(previousMap=null,previousMode=null,previousSelected=null){
@@ -649,10 +684,10 @@ class NetworkView{
   this.net.classList.remove('node-dragging');
  }
  run(){
-  if(this.raf||document.hidden||document.getElementById('graph-panel').hidden)return;
+  if(this.raf||this.covered||document.hidden||document.getElementById('graph-panel').hidden)return;
   let settled=0,first=true,last=-Infinity,interval=0,deadline=performance.now()+3500,previousHot=this.hot;
   const frame=stamp=>{
-   if(document.hidden||document.getElementById('graph-panel').hidden){this.raf=0;return;}
+   if(this.covered||document.hidden||document.getElementById('graph-panel').hidden){this.raf=0;return;}
    const dragging=this.draggedNodes.size>0||Boolean(this.dragged);
    if(this.hot>previousHot||dragging)deadline=performance.now()+3500;
    if(!first&&!dragging&&interval&&stamp-last<interval-1){this.raf=requestAnimationFrame(frame);return;}
@@ -694,7 +729,14 @@ class NetworkView{
   const {w,h}=this.dimensions(),v=this.view;
   this.viewport={w,h};
   const box=`${v.vx.toFixed(2)} ${v.vy.toFixed(2)} ${(w/v.k).toFixed(2)} ${(h/v.k).toFixed(2)}`;
-  if(this.svg.getAttribute('viewBox')!==box)this.svg.setAttribute('viewBox',box);
+  if(this.svg.getAttribute('viewBox')!==box){
+   if(this.userView){
+    if(!this.viewTimer)this.net.classList.add('view-moving');
+    clearTimeout(this.viewTimer);
+    this.viewTimer=setTimeout(()=>{this.viewTimer=0;this.net.classList.remove('view-moving');},180);
+   }
+   this.svg.setAttribute('viewBox',box);
+  }
   this.comets.placeCaptions();
   this.syncFocusNames();
   const zoom=Math.round(v.k*100)+'%';

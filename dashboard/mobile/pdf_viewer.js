@@ -77,7 +77,7 @@ function errorKeyFromPayload(text) {
   return null;
 }
 
-async function fetchPdfBytes(url, signal, onProgress) {
+export async function fetchPdfBytes(url, signal, onProgress, fetch) {
   let response;
   try {
     response = await fetch(url, {
@@ -174,7 +174,8 @@ async function fetchPdfBytes(url, signal, onProgress) {
 }
 
 export function mountPdfViewer(container, options = {}) {
-  const { url, page: initialPageRaw, signal: externalSignal } = options;
+  const fetch = options.fetch || window.fetch.bind(window);
+  const { url, page: initialPageRaw, signal: externalSignal, onRegion, onTextSelect, onQuote, bindRegionDraw, onPageRendered } = options;
   const root = make('div', 'pdf-viewer');
   root.dataset.zoom = '1';
   root.dataset.page = '0';
@@ -190,6 +191,14 @@ export function mountPdfViewer(container, options = {}) {
   zoomGroup.setAttribute('role', 'group');
   zoomGroup.setAttribute('aria-label', 'PDF zoom');
 
+  function tool(button,icon){
+    button.classList.add('icon-button');
+    button.title=button.getAttribute('aria-label');
+    if(!icon)return;
+    const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),use=document.createElementNS(ns,'use');
+    svg.setAttribute('class','mobile-icon');svg.setAttribute('aria-hidden','true');
+    use.setAttribute('href','#icon-'+icon);svg.append(use);button.replaceChildren(svg);
+  }
   const zoomOut = make('button', 'pdf-viewer-btn', '−');
   zoomOut.type = 'button';
   zoomOut.setAttribute('aria-label', 'Zoom out');
@@ -202,8 +211,18 @@ export function mountPdfViewer(container, options = {}) {
   zoomOut.disabled = true;
   zoomFit.disabled = true;
   zoomIn.disabled = true;
+  tool(zoomOut,'minus');tool(zoomIn,'plus');tool(zoomFit);
   zoomGroup.append(zoomOut, zoomFit, zoomIn);
-  bar.append(pageInfo, zoomGroup);
+  let frameBtn = null;
+  if (typeof onRegion === 'function') {
+    frameBtn = make('button', 'pdf-viewer-btn pdf-viewer-frame');
+    frameBtn.type = 'button';
+    frameBtn.disabled = true;
+    frameBtn.setAttribute('aria-pressed', 'false');
+    frameBtn.setAttribute('aria-label', 'Frame PDF region');
+    tool(frameBtn,'pencil');
+  }
+  bar.append(pageInfo, zoomGroup, ...(frameBtn ? [frameBtn] : []));
 
   const status = make('p', 'pdf-viewer-status', 'Loading PDF…');
   status.setAttribute('role', 'status');
@@ -223,7 +242,8 @@ export function mountPdfViewer(container, options = {}) {
   let loadingTask = null;
   let pdfDoc = null;
   let numPages = 0;
-  let zoom = 1;
+  const resume = options.resume;
+  let zoom = resume?.zoom ?? 1;
   let fitWidth = 0;
   let defaultRatio = 1.414;
   let currentPage = 1;
@@ -232,6 +252,8 @@ export function mountPdfViewer(container, options = {}) {
   let seen = null; // Where the view started at the last look, and where it was scrolled to then.
   let initialPage = /^[1-9]\d{0,8}$/.test(String(initialPageRaw ?? '')) ? Number(initialPageRaw) : 1;
   let passwordBlocked = false;
+  let pdfSha256 = '';
+  let framing = false;
 
   const entries = [];
   const nearPages = new Set();
@@ -272,6 +294,11 @@ export function mountPdfViewer(container, options = {}) {
     zoomOut.disabled = zoom <= MIN_ZOOM + 0.001;
     zoomIn.disabled = zoom >= MAX_ZOOM - 0.001;
     zoomFit.disabled = false;
+    if (frameBtn) {
+      frameBtn.disabled = false;
+      frameBtn.setAttribute('aria-pressed', String(framing));
+      frameBtn.classList.toggle('is-active', framing);
+    }
   };
 
   const updateRenderedCount = () => {
@@ -307,6 +334,60 @@ export function mountPdfViewer(container, options = {}) {
     pagesHost.style.minWidth = `calc(100% + ${Math.max(0, entries[0].cssWidth - availWidth())}px)`;
   };
 
+  // Only retain text already drawn by PDF.js. Never fetch extra pages for a comparison.
+  const before = resume?.words ?? new Map();
+  function snapshot() {
+    updateCurrentPage();
+    const here = entries[currentPage - 1];
+    if (!here) return;
+    const words = new Map();
+    for (const entry of entries) {
+      if (!entry.textLayer.childElementCount) continue;
+      const text = before.get(entry.num) ?? entry.textLayer.textContent;
+      if (text.length <= 24000) words.set(entry.num, text);
+    }
+    return {page:currentPage, zoom, left:scroller.scrollLeft, top:scroller.scrollTop - here.el.offsetTop, words};
+  }
+  const marks = before.size && CSS.highlights && new Highlight();
+  function clearChanges() {
+    before.clear();
+    if (marks && CSS.highlights.get('pdf-changed') === marks) CSS.highlights.delete('pdf-changed');
+    if (marks) marks.clear();
+  }
+  let pressed;
+  scroller.addEventListener('pointerdown', e => { pressed = e; }, true);
+  scroller.addEventListener('click', e => {
+    if (pressed && Math.hypot(e.clientX-pressed.clientX, e.clientY-pressed.clientY)<4) clearChanges();
+    pressed = null;
+  }, true);
+  function highlight(entry) {
+    const old = before.get(entry.num), layer = entry.textLayer;
+    if (!marks || old === undefined) return;
+    const text = layer.textContent;
+    if (text === old || text.length > 24000) return;
+    const pairs = window.OrreryDocumentChanges?.common(old, text, 500);
+    if (!pairs) return;
+    const changed = new Uint8Array(text.length).fill(1);
+    for (const [,i] of pairs) changed[i] = 0;
+    let at = 0;
+    for (const {firstChild:node} of layer.children) {
+      for (let i=0; i<node.length;) {
+        if (!changed[at+i]) { i++; continue; }
+        const start=i;
+        while (i<node.length && changed[at+i]) i++;
+        const range = new Range();
+        range.setStart(node,start); range.setEnd(node,i);
+        marks.add(range);
+        (entry.changes ??= []).push(range);
+      }
+      at += node.length;
+    }
+    if (marks.size) CSS.highlights.set('pdf-changed',marks);
+  }
+  function clearRanges(entry) {
+    for (const range of entry.changes || []) marks.delete(range);
+    entry.changes = null;
+  }
   const clearEntryCanvas = entry => {
     if (entry.renderTask) {
       try { entry.renderTask.cancel(); } catch { /* already finished */ }
@@ -320,6 +401,10 @@ export function mountPdfViewer(container, options = {}) {
     }
     if (entry.linkLayer) {
       entry.linkLayer.replaceChildren();
+    }
+    if (entry.textLayer) {
+      clearRanges(entry);
+      entry.textLayer.replaceChildren();
     }
     entry.renderedWidth = 0;
     entry.renderedPixels = 0;
@@ -471,6 +556,57 @@ export function mountPdfViewer(container, options = {}) {
     entry.linkLayer.replaceChildren(frag);
   };
 
+  const measure = document.createElement('canvas').getContext('2d');
+  const renderTextLayer = async (entry, pageObj, displayViewport, renderWidth) => {
+    if (destroyed || !entry.textLayer || entry.renderedWidth !== renderWidth || entry.cssWidth !== renderWidth) return;
+    let content;
+    try { content = await pageObj.getTextContent(); } catch { return; }
+    if (destroyed || !entry.textLayer || entry.renderedWidth !== renderWidth || entry.cssWidth !== renderWidth) return;
+    const frag = document.createDocumentFragment();
+    const util = pdfjsLib?.Util;
+    for (const item of content?.items || []) {
+      if (!item?.str || !Array.isArray(item.transform) || item.transform.length < 6) continue;
+      const tx = util?.transform ? util.transform(displayViewport.transform, item.transform) : item.transform;
+      const fontH = Math.max(4, Math.hypot(tx[2], tx[3]));
+      const span = make('span', 'pdf-text-span', item.str);
+      // Keep the PDF run's extent, not the browser's substitute font width.
+      // The viewport includes CropBox rotation. Never infer a partial run.
+      const advance = Math.hypot(item.transform[0], item.transform[1]);
+      if (onRegion && item.str.trim() && advance && item.width > 0 && item.dir !== 'ttb') {
+        const k = item.width / advance;
+        const bounds = (origin, along, up, size) => {
+          const ends = [origin, origin + along * k];
+          return [Math.min(...ends) + Math.min(up, -up / 4),
+                  Math.max(...ends) + Math.max(up, -up / 4)].map(v => v * 10000 / size);
+        };
+        const [left, right] = bounds(tx[4], tx[0], tx[2], displayViewport.width);
+        const [top, bottom] = bounds(tx[5], tx[1], tx[3], displayViewport.height);
+        span.pdfRun = {left, top, right, bottom, text: item.str.trim()};
+      }
+      span.style.left = `${tx[4]}px`;
+      span.style.top = `${tx[5] - fontH}px`;
+      span.style.fontSize = `${fontH}px`;
+      // Fit the selectable glyphs, not just their enclosing box. No DOM layout reads.
+      const fallback = content.styles?.[item.fontName]?.fontFamily || 'sans-serif';
+      const font = pageObj.commonObjs?.has(item.fontName) && pageObj.commonObjs.get(item.fontName);
+      const family = font?.loadedName ? '"' + font.loadedName + '", ' + fallback : fallback;
+      span.style.fontFamily = family;
+      let scaleX = Math.hypot(tx[0], tx[1]) / fontH;
+      if (measure && item.width > 0 && item.dir !== 'ttb') {
+        measure.font = fontH + 'px ' + family;
+        const width = measure.measureText(item.str).width;
+        if (width) scaleX = item.width * displayViewport.scale / width;
+      }
+      const angle = Math.atan2(tx[1], tx[0]);
+      span.style.transform = `rotate(${angle}rad) scaleX(${scaleX})`;
+      frag.append(span);
+    }
+    clearRanges(entry);
+    entry.textLayer.replaceChildren(frag);
+    highlight(entry);
+    onPageRendered?.(entry.num);
+  };
+
   const renderEntry = async entry => {
     const targetWidth = entry.cssWidth;
     if (entry.renderTask) {
@@ -537,18 +673,23 @@ export function mountPdfViewer(container, options = {}) {
         entry.canvas.remove();
       }
       entry.canvas = canvas;
-      entry.el.insertBefore(canvas, entry.linkLayer);
+      entry.el.insertBefore(canvas, entry.textLayer || entry.linkLayer);
       entry.el.classList.add('is-rendered');
       entry.renderedWidth = targetWidth;
       entry.renderedPixels = cw * ch;
       evictDistantPages(entry.num);
       const displayViewport = pageObj.getViewport({ scale: cssScale });
+      void renderTextLayer(entry, pageObj, displayViewport, targetWidth);
       void renderLinkLayer(entry, pageObj, displayViewport, targetWidth);
+      onPageRendered?.(entry.num);
     } catch {
       // Keep the rest of the PDF readable if a single page fails or is cancelled.
     } finally {
       entry.rendering = false;
       activeRenders--;
+      // A width change while rendering drops the old bitmap above. The
+      // resize callback skipped this busy page, so queue its new size now.
+      if (entry.cssWidth !== targetWidth) enqueuePage(entry);
       pumpQueue();
     }
   };
@@ -622,7 +763,7 @@ export function mountPdfViewer(container, options = {}) {
   };
 
   const onTouchStart = e => {
-    if (!numPages) return;
+    if (!numPages || framing) return;
     if (e.touches.length === 2) {
       const rect = scroller.getBoundingClientRect();
       const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
@@ -652,7 +793,7 @@ export function mountPdfViewer(container, options = {}) {
   };
 
   const onTouchMove = e => {
-    if (!pinch || e.touches.length !== 2) return;
+    if (framing || !pinch || e.touches.length !== 2) return;
     e.preventDefault();
     const dist = Math.max(10, touchDistance(e.touches));
     const targetZoom = clamp(pinch.startZoom * (dist / pinch.startDist), MIN_ZOOM, MAX_ZOOM);
@@ -706,11 +847,87 @@ export function mountPdfViewer(container, options = {}) {
   scroller.addEventListener('touchcancel', finishPinch, { passive: true });
   scroller.addEventListener('wheel', onWheel, { passive: false });
 
+  const setFraming = next => {
+    framing = Boolean(next);
+    root.classList.toggle('is-framing', framing);
+    scroller.classList.toggle('is-framing', framing);
+    for (const entry of entries) entry.regionLayer?.classList.toggle('is-active', framing);
+    updateToolbar();
+  };
+  const onFrameToggle = () => setFraming(!framing);
+  frameBtn?.addEventListener('click', onFrameToggle);
+
+  let selFrame = 0, selInfo = null, selCommentBtn = null, selQuoteBtn = null;
+  const hideSelBtns = () => { selInfo = null; if (selCommentBtn) selCommentBtn.hidden = true; if (selQuoteBtn) selQuoteBtn.hidden = true; };
+  if (typeof onTextSelect === 'function' || typeof onQuote === 'function') {
+    const mk = (cls, label, aria) => {
+      const b = make('button', cls, label);
+      b.type = 'button'; b.hidden = true; b.setAttribute('aria-label', aria);
+      tool(b,label==='Quote'?'reply':'pencil');
+      for (const t of ['pointerdown', 'mousedown']) b.addEventListener(t, ev => ev.preventDefault());
+      root.append(b); return b;
+    };
+    if (typeof onTextSelect === 'function') {
+      selCommentBtn = mk('doc-comment-trigger', 'Comment', 'Add comment on selection');
+      selCommentBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        if (!selInfo) return;
+        const chosen = selInfo; window.getSelection?.()?.removeAllRanges(); hideSelBtns();
+        onTextSelect(chosen);
+      });
+    }
+    if (typeof onQuote === 'function') {
+      selQuoteBtn = mk('doc-comment-trigger', 'Quote', 'Reply with quote');
+      selQuoteBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        if (!selInfo) return;
+        const chosen = selInfo; window.getSelection?.()?.removeAllRanges(); hideSelBtns();
+        onQuote(chosen);
+      });
+    }
+  }
+  const readSelection = () => {
+    selFrame = 0;
+    if (framing || destroyed) return hideSelBtns();
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed || sel.rangeCount !== 1) return hideSelBtns();
+    const range = sel.getRangeAt(0);
+    const el = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+    const pageEl = el?.closest?.('.pdf-page');
+    const text = sel.toString().trim();
+    if (!pageEl || !root.contains(pageEl) || !text) return hideSelBtns();
+    const from = Number(pageEl.dataset.page) || currentPage;
+    const endEl = range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement;
+    const to = Number(endEl?.closest?.('.pdf-page')?.dataset.page) || from;
+    const heading = `PDF text · page ${from}${to > from ? '–' + to : ''} · TeX location unverified`;
+    selInfo = { page: from, to, range: range.cloneRange(), heading, text, sha256: pdfSha256 };
+    const bounds = range.getBoundingClientRect();
+    const area = scroller.getBoundingClientRect();
+    const top = Math.max(area.top + 8, Math.min(bounds.bottom + 20, area.bottom - 52));
+    const speaker=root.closest('.conversation-preview,.conversation-pdf-viewer')?.querySelector('.read-selection');
+    let left = Math.max(area.left + 8, Math.min(bounds.left, area.right - (speaker?148:100)));
+    if (selCommentBtn) { selCommentBtn.hidden = false; selCommentBtn.style.top = `${Math.round(top)}px`; selCommentBtn.style.left = `${Math.round(left)}px`; left += selCommentBtn.offsetWidth + 4; }
+    if (selQuoteBtn) { selQuoteBtn.hidden = false; selQuoteBtn.style.top = `${Math.round(top)}px`; selQuoteBtn.style.left = `${Math.round(Math.min(left, area.right - 52))}px`; }
+    if(speaker){
+      speaker.style.left=Math.round(left+(selQuoteBtn?selQuoteBtn.offsetWidth+4:0))+'px';
+      speaker.style.top=Math.round(top)+'px';
+    }
+  };
+  const onSelectionChange = () => { if ((selCommentBtn || selQuoteBtn) && !selFrame) selFrame = requestAnimationFrame(readSelection); };
+  document.addEventListener('selectionchange', onSelectionChange);
+  scroller.addEventListener('scroll', onSelectionChange, { passive: true });
+
   const destroy = () => {
     if (destroyed) return;
     destroyed = true;
+    clearChanges();
     abortController.abort();
     clearTimeout(resizeTimer);
+    if (selFrame) cancelAnimationFrame(selFrame);
+    document.removeEventListener('selectionchange', onSelectionChange);
+    scroller.removeEventListener('scroll', onSelectionChange);
+    selCommentBtn?.remove(); selQuoteBtn?.remove();
+    frameBtn?.removeEventListener('click', onFrameToggle);
     if (scrollFrame) cancelAnimationFrame(scrollFrame);
     intersection?.disconnect();
     resizeObserver?.disconnect();
@@ -740,17 +957,30 @@ export function mountPdfViewer(container, options = {}) {
     }
     try {
       const [bytes, mod] = await Promise.all([
-        fetchPdfBytes(url, abortController.signal, (received, total, pct) => {
+        options.cache?.bytes?.slice() || fetchPdfBytes(url, abortController.signal, (received, total, pct) => {
           if (total) setStatus(`Loading PDF… ${formatBytes(received)} / ${formatBytes(total)} (${pct}%)`);
           else setStatus(`Loading PDF… ${formatBytes(received)}`);
-        }),
+        }, fetch),
         loadPdfJs(),
       ]);
       if (destroyed) return;
       pdfjsLib = mod;
+      // PDF.js transfers its input to a worker. Retain just the source,
+      // never the canvases, page objects or the viewer after closing.
+      if (options.cache && !options.cache.bytes) options.cache.bytes = bytes.slice();
+      try {
+        if (crypto?.subtle?.digest) {
+          const digest = await crypto.subtle.digest('SHA-256', bytes);
+          pdfSha256 = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+      } catch { /* SHA-256 optional if subtle unavailable */ }
       setStatus('Opening PDF…');
 
+      if (destroyed) return;
+      // A fresh worker would have to fetch its module again while offline.
+      if (options.cache) options.cache.worker ??= new pdfjsLib.PDFWorker();
       loadingTask = pdfjsLib.getDocument({
+        worker: options.cache?.worker,
         data: bytes,
         cMapUrl: '/vendor/pdfjs/cmaps/',
         cMapPacked: true,
@@ -796,12 +1026,43 @@ export function mountPdfViewer(container, options = {}) {
         const el = make('div', 'pdf-page');
         el.dataset.page = String(i);
         const badge = make('span', 'pdf-page-num', `${i} / ${numPages}`);
+        const textLayer = make('div', 'pdf-text-layer');
+        const marksLayer = make('div', 'doc-comment-marks');
+        const regionLayer = make('div', 'doc-region-layer');
         const linkLayer = make('div', 'pdf-link-layer');
-        // Future text-selection and highlight overlay layers can mount between <canvas> and .pdf-link-layer (position: absolute; inset: 0) with zero cost today.
-        el.append(badge, linkLayer);
+        if (typeof onRegion === 'function' && typeof bindRegionDraw === 'function') {
+          bindRegionDraw(regionLayer, {
+            isActive: () => framing,
+            onCommit: (box, rect) => {
+              const sha = pdfSha256 || 'unavailable';
+              const [x0, y0, x1, y1] = box;
+              const position = `left ${x0/100}–${x1/100}%, top ${y0/100}–${y1/100}%.`;
+              let excerpt = '';
+              for (const {pdfRun: run} of textLayer.children) {
+                if (!run || !(run.left >= x0 && run.right <= x1 && run.top >= y0 && run.bottom <= y1)) continue;
+                excerpt += (excerpt ? ' ' : '') + run.text;
+                if (excerpt.length > 300) {
+                  const chars = Array.from(excerpt);
+                  if (chars.length <= 300) continue;
+                  excerpt = chars.slice(0, 300).join('') + '…';
+                  break;
+                }
+              }
+              onRegion({
+                page: i, box, sha256: sha, rect,
+                heading: `PDF area · page ${i} · TeX location unverified`,
+                text: `PDF area: physical page ${i}; rotated CropBox top-left; scale 10000; x0,y0,x1,y1=${box.join(',')}; saved PDF SHA-256 ${sha}. ${position}` +
+                  (excerpt ? ' PDF text wholly inside: ' + excerpt : ''),
+              });
+            },
+          });
+        }
+        el.append(badge, textLayer, marksLayer, regionLayer, linkLayer);
         const entry = {
           num: i,
           el,
+          textLayer,
+          regionLayer,
           linkLayer,
           canvas: null,
           pageObj: null,
@@ -825,7 +1086,9 @@ export function mountPdfViewer(container, options = {}) {
       setStatus('');
       updateToolbar();
 
-      if (initialPage > 1) {
+      if (resume?.page === initialPage) {
+        scroller.scrollTo(resume.left, entries[initialPage - 1].el.offsetTop + resume.top);
+      } else if (initialPage > 1) {
         const target = entries[initialPage - 1];
         if (target) scroller.scrollTop = Math.max(0, target.el.offsetTop - 8);
       }
@@ -872,5 +1135,83 @@ export function mountPdfViewer(container, options = {}) {
     }
   })();
 
-  return { destroy };
+  const jumpToPage = num => {
+    const entry = entries[clamp(Number(num) || 1, 1, Math.max(1, numPages)) - 1];
+    if (entry) scroller.scrollTop = Math.max(0, entry.el.offsetTop - 8);
+  };
+  // Feed PDF.js runs to the same column and sentence ordering as the PC.
+  // Offscreen pages need text only, never a canvas.
+  function speechViewer(signal) {
+    if (!pdfDoc || destroyed) throw Error('pdf_text_unavailable');
+    const positions = new Map();
+    let marked = [], observer;
+    function mark(clip, follow) {
+      observer?.disconnect();
+      for (const el of marked) el.classList.remove('conversation-reading-block');
+      marked = [];
+      if (!clip) return;
+      const layer = entries[clip.page - 1]?.textLayer;
+      if (!layer) return;
+      const pieces = positions.get(clip.page) || [];
+      const paint = () => {
+        marked = pieces.filter(p => clip.spans.some(([a,b]) => a < p.end && b > p.start))
+          .map(p => layer.children[p.index]).filter(Boolean);
+        for (const el of marked) el.classList.add('conversation-reading-block');
+        if (follow && !framing && marked.length) marked.at(-1).scrollIntoView({block:'nearest'});
+        follow = false;
+      };
+      if (!layer.childElementCount && follow) jumpToPage(clip.page);
+      observer = new MutationObserver(paint);
+      observer.observe(layer, {childList:true});
+      paint();
+    }
+    return {
+      mark,
+      version: () => pdfSha256, pageCount: () => numPages, page: () => currentPage,
+      async same() {
+        if (destroyed) return false;
+        const response = await fetch(url, {method:'HEAD', cache:'no-store', signal});
+        if ([502,503,504].includes(response.status)) throw Error('offline');
+        return response.ok;
+      },
+      async lines(n) {
+        const page = await pdfDoc.getPage(n), v = page.getViewport({scale:1});
+        const {items,styles} = await page.getTextContent();
+        const lines = [], axes = [];
+        const units = n => Math.round(Math.max(0,Math.min(1,n))*10000);
+        let index = -1;
+        for (const item of items) {
+          if (!item.str || !Array.isArray(item.transform) || item.transform.length < 6) continue;
+          index++;
+          if (!item.str.trim()) continue;
+          const [a,b,c,d,x,y] = pdfjsLib.Util.transform(v.transform,item.transform);
+          // As on the PC, skip a vertical plot label only when its column has
+          // a nearby caption below it and no intervening body text.
+          if (!v.rotation && item.dir==='ltr' && !styles[item.fontName]?.vertical && Math.abs(a)+Math.abs(d)<0.01 && b*c>0) {
+            const end=y+Math.sign(b)*item.width;
+            axes.push([units(x/v.width),units(Math.min(y,end)/v.height),units(Math.max(y,end)/v.height)]);
+            continue;
+          }
+          if (item.dir === 'ttb' || Math.abs(b)>0.01 || a<=0 || d>=0) {
+            lines.incomplete = true;
+            continue;
+          }
+          const box = [x/v.width,(y+d)/v.height,(x+item.width)/v.width,y/v.height];
+          lines.push({index,chars:Array.from(item.str.trim()),box:box.map(value=>Math.round(value*10000))});
+        }
+        if (axes.length>100 || axes.some(([x,t,b])=>{
+          const caption=lines.find(({chars,box:[l,y,r]})=>/^(図|Fig\.|Figure) ?[0-9]/u.test(chars.join('')) &&
+            y>=b && y-b<3500 && (x<5000?l<5000:r>5000));
+          return !caption || lines.some(({box:[l,y,r,h]})=>l-100<=x && x<=r+100 && h>=t && y<caption.box[1]);
+        })) lines.incomplete=true;
+        const order = window.OrreryPdfSpeech.indexPage?.(lines);
+        if (order) {
+          lines.reading = order;
+          positions.set(n, order.map(p=>({index:lines[p.index].index,start:p.start,end:p.start+p.ink})));
+        }
+        return lines;
+      },
+    };
+  }
+  return { destroy, jumpToPage, speechViewer, snapshot };
 }
