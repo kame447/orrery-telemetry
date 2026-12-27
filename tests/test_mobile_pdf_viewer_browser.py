@@ -887,7 +887,16 @@ def test_pdf_zoomed_before_its_first_page_has_come(pdf_browser):
             wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
             fit_width = page.evaluate("document.querySelector('.pdf-page').offsetWidth")
             assert fit_width < 390
-            assert page.locator('.pdf-viewer-zoom').inner_text().split() == ['−', '100%', '+']
+            # The outer buttons now draw their signs as SVG icons.
+            controls = page.locator('.pdf-viewer-zoom button').evaluate_all("""buttons => buttons.map(button => [
+              button.getAttribute('aria-label'), button.querySelector('use')?.getAttribute('href') ?? button.innerText
+            ])""")
+            assert controls == [
+                ['Zoom out', '#icon-minus'],
+                ['Reset zoom to fit width', '100%'],
+                ['Zoom in', '#icon-plus'],
+            ]
+            assert page.locator('.pdf-viewer').get_attribute('data-zoom') == '1'
 
             turn_the_wheel_up_with_ctrl(page)
             wait_until(page, f"document.querySelector('.pdf-page').offsetWidth > {fit_width} * 1.2")
@@ -1099,15 +1108,19 @@ def test_pdf_keeps_its_place_while_the_reader_is_away(pdf_browser, away):
                 assert not page.locator('.pdf-viewer').count()
                 page.click('.reader-bar [aria-label="Conversation"]')
             else:
-                # Back from a locked phone or another app, the page looks for the panes again and rebuilds itself.
+                # This fixture has no selectable pane. Rechecking it rebuilds the recovery button
+                # while the open document and its scroll container stay mounted.
+                wait_until(page, "!!document.querySelector('.reader-pane-recovery')")
                 page.evaluate("""() => {
+                  document.querySelector('.reader-pane-recovery').dataset.before = '1';
                   document.querySelector('.terminal-scroll').dataset.before = '1';
                   for (const hidden of [true, false]) {
                     Object.defineProperty(document, 'hidden', {configurable: true, get: () => hidden});
                     document.dispatchEvent(new Event('visibilitychange'));
                   }
                 }""")
-                wait_until(page, "!document.querySelector('.terminal-scroll[data-before]')")
+                wait_until(page, "!!document.querySelector('.reader-pane-recovery:not([data-before])')")
+                assert page.locator('.terminal-scroll[data-before] .pdf-viewer').count() == 1
             assert place_in_view(page) == pytest.approx([6, 0.3], abs=0.01)
             assert page.locator('.pdf-viewer-page-info').text_content() == '6 / 12'
             assert not errors, errors
