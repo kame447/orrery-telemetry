@@ -393,6 +393,8 @@ API 41 から利用できます。前後の空白を除いた `q` をフォル�
 
 ## GET `/api/agents`
 
+スマホの中継は、このマシンからクエリなしで一覧を取るときに `X-Orrery-Mobile-Roster: 1` を付けます。Dashboard は通常と同じ範囲・順序で、一覧と通知に使う欄だけを返します。たとえば `annot` は `role` だけで、`task`、`transcript_path`、再開用の情報は省きます。通常の全項目が必要な場合はこのヘッダーを付けないでください。旧版の Dashboard はこのヘッダーを無視し、旧版の中継は送信しません。どちらかが旧版の場合は従来の応答が中継の 4 MiB を超えることがあるため、両方を更新してください。
+
 `last_active` は最後に記録された活動の時刻です。API 57 から、稼働中の tmux agent では tmux session、Mail の活動、紐づけを確認済みの会話記録のうち最も新しい時刻を返します。Claude・Codex・dsh・Antigravity は履歴ファイルの更新時刻、Hermes は該当する SQLite session の最後のメッセージ時刻を使います。会話記録の時刻を確認できないときは tmux と Mail の時刻を使います。`last_active_rel` はその相対表示です。現在の作業状態は `running` と nullable な `act_state` で確認できます。稼働中の行は `act_state=work` を所要時間やコンテキスト使用率が無い場合も返します。長い処理の間に記録が書き込まれないと、最終活動時刻は進まない場合があります。
 
 稼働中の行の `background_shells` は、Claude Code の今の入力欄の下の行に表示された裏のシェルの数です。裏のシェルがなければ `0`、読めないときと Claude Code 以外では `null` です。`act_state` は変わりません。ChatGPT MCP のエージェント一覧も同じ名前で数だけを返し、コマンドの内容は返しません。`/api/graph` のノードも同じ値を返します。Dashboard は、この数が 1 以上のときだけ、詳細パネルの Exit を件数を示した2回押しにし、まとめて終了するときは該当する相手を並べます。

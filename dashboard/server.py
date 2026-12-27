@@ -1712,6 +1712,8 @@ def _bulk_checkpoint():
 def _roster_reuse_key(reuse, history_days, scope, name=None):
     if name is not None:
         return ("agents", history_days, "name", name)
+    if scope == "mobile":
+        return ("agents", history_days, "mobile")
     if scope == "live" and isinstance(reuse, _RosterReuse):
         return ("agents", history_days, "live")
     return ("agents", history_days)
@@ -1734,6 +1736,8 @@ def _roster_response_body(reuse, history_days, scope, *, rotation=False, startup
     def compute():
         if name is not None:
             return _AgentsAnswer(history_days, name=name)
+        if scope == "mobile":
+            return _AgentsAnswer(history_days, mobile=True)
         if require_complete:
             previous = getattr(_DISPLAY_OBSERVATION_CONTEXT, "require_complete", False)
             _DISPLAY_OBSERVATION_CONTEXT.require_complete = True
@@ -1796,7 +1800,7 @@ class _AgentsAnswer:
         return sessions
 
     def __init__(self, history_days: float | None, live_first: bool = False, *, rotation: bool = False,
-                 name: str | None = None) -> None:
+                 name: str | None = None, mobile: bool = False) -> None:
         defer = live_first
         if rotation:
             self.rotation = context_rotation_evidence.Evidence(
@@ -1812,6 +1816,8 @@ class _AgentsAnswer:
                 # The echoed name tells a client that the list was limited: no row means no such agent.
                 with _registration_batch(snapshot=_RegistrationIndex(name)):
                     self.payload.update(name=name, agents=build_agents(history_days, only=name))
+            elif mobile:
+                self.payload["agents"] = [_mobile_roster_row(row) for row in build_agents(history_days, mobile=True)]
             elif self.rotation is not None:
                 self.payload.update(
                     agents=build_agents(history_days, defer_history=defer, rotation_evidence=self.rotation),
@@ -4457,9 +4463,37 @@ def _add_open_stickers(rows: list[dict]) -> None:
             row["open_stickers"] = None if found is None or owner is None else {"count": 0, "since": None}
 
 
+_MOBILE_FIELDS = (
+    "name", "program", "provider", "locality", "model", "model_raw", "model_display",
+    "harness_kind", "effort", "efforts", "category", "state", "running", "retired",
+    "last_active", "terminal", "lifecycle", "mail_instance_id", "mail_agent_id",
+    "project_key", "created",  # Legacy push identity and pane generation.
+)
+_MOBILE_RUNNING_FIELDS = (
+    "act_state", "stall_reason_code", "ctx_used", "work_disp", "effort_live", "effort_unavailable",
+    "computer_use", "browser_use", "browser_mode", "computer_use_source", "browser_use_source",
+    "permission_source", "computer_use_reason", "browser_use_reason", "reader_phase", "reader_phase_elapsed",
+    "decode_tps", "decode_at", "decode_avg_tps", "decode_active", "decode_estimated",
+)
+
+
+def _mobile_roster_row(row):
+    """Inputs to mobile_projection.project_agent and mobile_push.project_roster."""
+    result = {k: row[k] for k in _MOBILE_FIELDS if k in row}
+    annot = row.get("annot")
+    if isinstance(annot, dict) and "role" in annot:
+        result["annot"] = {"role": annot["role"]}
+    if row.get("running") is True:
+        result.update((k, row[k]) for k in _MOBILE_RUNNING_FIELDS if k in row)
+        browser = (row.get("permission_controls") or {}).get("browser_use")
+        if isinstance(browser, dict) and "mode" in browser:
+            result["permission_controls"] = {"browser_use": {"mode": browser["mode"]}}
+    return result
+
+
 @_with_registration_batch
 def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_history: bool = False,
-                 rotation_evidence=None, only: str | None = None) -> list[dict]:
+                 rotation_evidence=None, only: str | None = None, mobile: bool = False) -> list[dict]:
     """Roster rows for the DECK. Live tmux sessions always appear; agents known
     only to ORRERY Mail (gone / retired) appear when their last activity falls
     within `history_days` (None = every agent ever registered).
@@ -5002,6 +5036,11 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                     if binding["history_binding"] == "bound":
                         row["project_key"] = project_key
                         registration = candidate
+        mobile_stopped = mobile and owner is not None and row["running"] is False and session is None
+        kind = agent_card.HARNESS_KIND.get(program)
+        if mobile_stopped and kind == "codex":
+            # Stopped Codex has no pane effort. Its model comes from Mail.
+            return row
         if binding is None:
             binding = _history_binding_fields(row, now=observed_now, claude_index=claude_history_index,
                                               session_state=session, reuse_stopped=not deferred and owner is None,
@@ -5009,6 +5048,13 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                                               registration=registration, fs=poll_fs,
                                               include_activity=live_tmux, include_decode=live_tmux,
                                               cache_files=True)
+        if mobile_stopped and kind == "claude":
+            # Only the turn effort needs the verified transcript. Never infer
+            # ownership from the agent name or a previous registration.
+            if registration and _valid(name) and binding.get("history_binding") == "bound":
+                _, row["effort"], _ = agent_card.claude_turn(
+                    binding.get("transcript_path"), binding.get("history_session_id"))
+            return row
         if live_tmux:
             transcript_at = _transcript_active_at(row["program"], binding, observed_now)
             if transcript_at > row["last_active"]:
@@ -5026,7 +5072,6 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             return card_fields(row, session or {}, runtime_by_name.get(name, {}), registration, codex_catalog,
                                screen_launch=screen_launch, process_tree=process_tree, **options)
 
-        kind = agent_card.HARNESS_KIND.get(program)
         transcript = row.get("transcript_path")
         stopped = None
         if (owner and registration and owner[0] == registration["agent_id"] and _valid(name)
@@ -5049,6 +5094,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         else:
             row.update(read_card())
         record_part("card", program)
+        if mobile_stopped:
+            # Native harnesses still need their model and effort from the
+            # card, but the relay never projects stopped permission controls.
+            return row
         # A child at its usage-limit menu stays listed as waiting for a choice, with why its turn stopped.
         at_limit = runtime_by_name.get(name, {}).get("at_usage_limit")
         stop = _stalled_turn_fields({**row, "act_state": "wait"} if at_limit else row, observed_now)
@@ -21519,7 +21568,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             q = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             history_days = _parse_history_days((q.get("days") or [""])[0])
-            scope = (q.get("scope") or [""])[0]
+            scope = "live" if (q.get("scope") or [""])[0] == "live" else ""
+            if (not q and _is_loopback_client(self.client_address[0])
+                    and self.headers.get_all("X-Orrery-Mobile-Roster") == ["1"]):
+                scope = "mobile"
             names = q.get("name")
             if names is not None and (len(names) != 1 or not names[0]):
                 self._send(400, b'{"error":"QUERY_INVALID"}', "application/json; charset=utf-8")

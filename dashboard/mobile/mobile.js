@@ -45,6 +45,7 @@ function computerState(){
  return states.every(s=>s==='clear')&&!hasUnsentLoss()&&!window.orreryLaunching?.()?'clear':'draft';
 }
 // Only the native app calls bind. The page never receives the other saved addresses.
+const computerRequested=window.OrreryComputers?.requested;
 window.OrreryComputers={state:computerState,bind(){
  const bar=$('.mobile-header-actions');
  if(!bar||$('#switch-computer'))return;
@@ -62,6 +63,7 @@ window.OrreryComputers={state:computerState,bind(){
  new MutationObserver(label).observe(html,{attributes:true,attributeFilter:['data-demo','data-demo-sync']});
  label();
 }};
+if(computerRequested)window.OrreryComputers.bind();
 function isSafeAutoReload(){
  if(document.hidden||document.querySelector('dialog[open],.workspace-card')||hasPendingWork())return false;
  if(document.querySelector('#settings')?.hidden===false||document.activeElement?.matches?.('input,textarea,[contenteditable]')||document.querySelector('#spawn-task')?.value?.trim())return false;
@@ -1226,7 +1228,7 @@ function settleLoading(){
  if(netLoading)netLoading.hidden=true;
  $('#events-loading')?.remove();
 }
-let retryCount=0,refreshCount=0,fastRefresh=true;
+let retryCount=0,refreshCount=0,fastRefresh=true,followedObservation=null;
 const RETRY_DELAYS=[500,1000,2000,4000,10000];
 const REFRESH_DELAYS=[1000,1500,2000,3000,5000];
 // Restart only the two read paths. Link quality changes are frequent even
@@ -1269,6 +1271,17 @@ async function poll(){
   }
   if(data.refreshing===true){
    if(fastRefresh)nextDelay=REFRESH_DELAYS[Math.min(refreshCount++,REFRESH_DELAYS.length-1)];
+   // Collect the background refresh once per healthy observation. A stuck
+   // or failed roster must not turn the regular poll into a retry loop.
+   else if(data.sources.agents.status==='available'){
+    if(data.sources.agents.observed_at!==followedObservation){
+     followedObservation=data.sources.agents.observed_at;
+     refreshCount=1;nextDelay=2000;
+    }else if(refreshCount){
+     // The early read was still pending. Keep the original 2 + 11s cycle.
+     refreshCount=0;nextDelay=11000;
+    }
+   }
   }else{
    retryCount=0;refreshCount=0;fastRefresh=false;
   }
