@@ -1135,7 +1135,7 @@ localSnapPayload.agents.push({name:'FixtureMCP', running:false, state:'gone', no
   mail_instance_id:'b'.repeat(32), mail_agent_id:42});
 """,
     )
-    assert got == {"names": ["LocalAlpha", "LocalWaiter"], "blocked": True, "ambiguousBlocked": True, "accepted": True, "staleBlocked": True, "explicitOrdinary": True}
+    assert got == {"names": ["LocalAlpha", "LocalWaiter", "RemoteBeta@host-b", "RemoteGamma@host-b"], "blocked": True, "ambiguousBlocked": True, "accepted": True, "staleBlocked": True, "explicitOrdinary": True}
 
 
 def test_mobile_ui_count_strip_grouped_headers_and_remote_reader_wiring() -> None:
