@@ -5,6 +5,7 @@ from datetime import datetime
 import http.client
 import json
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
 import threading
@@ -260,12 +261,35 @@ def test_only_explicit_local_card_requests_reach_mail(request_card, monkeypatch)
     assert request_card(opt_in=False)[0] == 403
     for key, value in ((HEADER, "1"), ("Origin", "https://example.invalid"), ("Forwarded", "for=proxy"),
                        ("X-Forwarded-For", "192.0.2.1"), ("Referer", "https://example.invalid/"),
+                       ("X-Forwarded-Host", "relay.example.invalid"), ("X-Forwarded-Proto", "https"),
                        ("Sec-Fetch-Site", "cross-site")):
         assert request_card(headers=[(key, value)])[0] == 403
     for query in ("", "?name=", "?name=../foo", "?name=CopperFixture&name=", "?name=CopperFixture&path="):
         assert request_card(ROUTE + query)[0] == 400
     monkeypatch.setattr(server, "_is_loopback_client", lambda _: False)
     assert request_card()[0] == 403
+
+
+def test_other_surfaces_do_not_offer_it(request_card):
+    status, _, body = request_card("/api/peer-relay/other" + TARGET)
+    assert status in (400, 403, 404), body
+    for module in ("mobile_relay.py", "mobile_projection.py", "external_mcp.py"):
+        assert "unpushed" not in Path(server.__file__).with_name(module).read_text(encoding="utf-8"), module
+
+
+def test_a_slow_git_is_reported_as_not_checked(world, request_card, monkeypatch):
+    root, reserve, _ = world
+    repo = repository(root)
+    reserve(repo / "tracked")
+
+    def slow(command, **options):
+        assert 0 < options["timeout"] <= 2
+        raise subprocess.TimeoutExpired(command, options["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    [place] = read(request_card)["places"]
+    assert place["state"] == "unavailable" and place["unpushed"] is None
+    assert place["uncommitted"] is None
 
 
 def test_no_changes_to_the_ordinary_roster_or_peer_routes(world, request_card, monkeypatch):
