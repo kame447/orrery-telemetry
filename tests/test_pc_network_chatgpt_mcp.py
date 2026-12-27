@@ -22,7 +22,7 @@ def test_first_paint_and_state_change_keep_the_central_logo():
     state = {"agents": [dict(category="agent", **n) for n in nodes],
              "graph": dict(nodes=nodes, edges=[], spawn=[], total=len(nodes)),
              "local_portraits": {n["name"] for n in nodes}}
-    with _serve_pc_dashboard(state) as origin, _chromium_page(origin + "/?view=net") as (js, wait):
+    with _serve_pc_dashboard(state) as origin, _chromium_page(origin + "/?view=net") as (js, wait, _):
         wait("typeof gEls !== 'undefined' && gEls.node?.has('Verified')")
         expected = [True, True, 0, "1", 0]
         assert js(_READ) == expected
