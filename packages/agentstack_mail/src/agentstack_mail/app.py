@@ -4701,7 +4701,7 @@ async def _list_inbox(
             stmt = stmt.where(Message.id > since_id, MessageRecipient.message_id > since_id)
             stmt = stmt.order_by(desc(Message.id))
         if before_id is not None:
-            # Paging by ID must be ordered by ID alone: creation time can disagree.
+            # Creation times can run against IDs. Use the cursor's order on every page.
             stmt = stmt.where(Message.id < before_id, MessageRecipient.message_id < before_id)
             stmt = stmt.order_by(None).order_by(desc(Message.id))
         if unread_only:
@@ -7873,11 +7873,11 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
         - `urgent_only`: only messages with importance in {high, urgent}
         - `since_ts`: ISO-8601 timestamp string; messages strictly newer than this are returned
         - `since_id`: message ID from 0 to 9223372036854775807; only greater IDs are returned
-        - `before_id`: only smaller IDs are returned, ordered by ID descending
+        - `before_id`: only smaller IDs are returned, in descending ID order
         - `unread_only`: only messages this agent has not marked read
         - `unacked_only`: only messages that asked for an acknowledgement and have none yet;
           use `unread_only` to find the others
-        - `limit`: max number of messages (default 20; values above 1000 count as 1000)
+        - `limit`: max number of messages (default 20, capped at 1000)
         - `include_bodies`: include full Markdown bodies in the payloads
         - `topic`: filter to messages with this topic tag
 
@@ -7885,9 +7885,9 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
 
         Usage patterns
         --------------
+        - For ID order from the first page, start with `before_id=9007199254740991`.
+          Pass the smallest ID from each page as the next `before_id` until the page is empty.
         - Poll after each editing step in an agent loop to pick up coordination messages.
-        - To walk the whole inbox, pass `before_id=9223372036854775807`, then the smallest ID
-          received. A page with `limit` messages may have more behind it; a shorter page is the last.
         - Use `since_ts` with the timestamp from your last poll for efficient incremental fetches.
         - Combine with `acknowledge_message` if `ack_required` is true.
 

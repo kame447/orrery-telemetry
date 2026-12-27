@@ -598,12 +598,15 @@ def test_codex_named_accounts_keep_quota_cache_keys_separate(tmp_path):
     personal, lab = tmp_path / 'personal', tmp_path / 'lab'
     personal.mkdir()
     lab.mkdir()
+    for home in (personal, lab):
+        (home / 'auth.json').touch()
     calls = []
 
     def reader(command, *, timeout, codex_home):
         calls.append(codex_home)
-        return {'rateLimits': {'primary': {'usedPercent': 20 if codex_home == personal else 80,
-                                          'windowDurationMins': 300}}}
+        return {'accountId': 'fixture-' + codex_home.name,
+                'rateLimits': {'primary': {'usedPercent': 20 if codex_home == personal else 80,
+                                           'windowDurationMins': 300}}}
 
     service = QuotaService([
         CodexQuotaProvider(account_id='personal', codex_home=personal, reader=reader),
@@ -645,7 +648,9 @@ def test_codex_named_account_requires_explicit_valid_id_and_home(tmp_path):
 
 
 def _named_quota_service(tmp_path, now):
-    outcome = [{'rateLimits': {'planType': 'pro', 'primary': {'usedPercent': 20, 'windowDurationMins': 300}}}]
+    (tmp_path / 'auth.json').touch()
+    outcome = [{'accountId': 'fixture-lab',
+                'rateLimits': {'planType': 'pro', 'primary': {'usedPercent': 20, 'windowDurationMins': 300}}}]
 
     def reader(command, *, timeout, codex_home):
         if isinstance(outcome[0], Exception):
@@ -669,11 +674,28 @@ def test_named_account_keeps_its_previous_value_when_the_read_does_not_get_throu
         outcome[0] = failure
         kept = read()
         assert (kept['status'], kept['reason']) == ('stale', 'provider_unreachable')
-        assert kept['buckets'] == good['buckets']
+        assert [b['value_status'] for b in good['buckets']] == ['current']
+        assert kept['buckets'] == [dict(b, value_status='previous') for b in good['buckets']]
         assert kept['observed_at'] == good['observed_at']
     now[0] += 600
     expired = read()
     assert (expired['status'], expired['reason'], expired['buckets']) == ('unavailable', 'observation_expired', [])
+
+
+@pytest.mark.parametrize('change', ['missing_id', 'replaced', 'removed'])
+def test_named_account_never_reuses_an_unverified_read(tmp_path, change):
+    outcome, read = _named_quota_service(tmp_path, [time.time()])
+    if change == 'missing_id':
+        outcome[0].pop('accountId')
+    assert read()['buckets']
+    if change == 'replaced':
+        (tmp_path / 'auth.json').write_bytes(b'changed')
+    elif change == 'removed':
+        (tmp_path / 'auth.json').unlink()
+    outcome[0] = TimeoutError()
+    row = read()
+    assert row['status'] == 'unavailable'
+    assert row['buckets'] == [] and row['last_observed_at'] is None
 
 
 def test_named_account_sign_in_problem_drops_the_previous_value_for_good(tmp_path):

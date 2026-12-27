@@ -7,6 +7,7 @@ from .claude import ClaudeQuotaProvider
 from .claude_account import ClaudeAccountQuotaProvider
 from .claude_route import ClaudeQuotaRoute
 from .codex import CodexQuotaProvider
+from .codex_homes import codex_providers
 from .service import QuotaService
 from .deepseek import DeepSeekBalanceProvider
 from .opencode_go import OpenCodeGoUsageProvider
@@ -14,17 +15,20 @@ from .opencode_go import OpenCodeGoUsageProvider
 
 def build_default_service(*, dsh_enabled=None) -> QuotaService:
     from .codex_accounts import named_codex_providers
+    registered = named_codex_providers()
+    codex, error = codex_providers(registered=registered)
     return QuotaService(
         [
             ClaudeQuotaRoute(),
-            CodexQuotaProvider(),
-            *named_codex_providers(),
+            *codex,
+            *registered,
             AntigravityQuotaProvider(),
             *([DeepSeekBalanceProvider(dsh_enabled)] if dsh_enabled is not None else []),
             OpenCodeGoUsageProvider(),
         ],
         default_ttl_seconds=60,
         stale_seconds=600,
+        codex_homes_error=error,
     )
 
 

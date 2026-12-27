@@ -23,6 +23,7 @@ if __package__ in {None, ""}:
     from agentstack_codex_app.agent_mail_client import (  # type: ignore
         AgentMailClient,
         AgentMailError,
+        BEFORE_ID_ERROR,
         HttpJsonRpcTransport,
         INBOX_CURSOR_ERROR,
         INBOX_CURSOR_MAX,
@@ -42,6 +43,7 @@ else:
     from .agent_mail_client import (
         AgentMailClient,
         AgentMailError,
+        BEFORE_ID_ERROR,
         HttpJsonRpcTransport,
         INBOX_CURSOR_ERROR,
         INBOX_CURSOR_MAX,
@@ -264,7 +266,7 @@ class AgentStackProxy:
         if not valid_inbox_cursor(since_id):
             raise ProxyError(INBOX_CURSOR_ERROR)
         if not valid_inbox_cursor(before_id):
-            raise ProxyError(f"before_id must be an integer between 0 and {INBOX_CURSOR_MAX}")
+            raise ProxyError(BEFORE_ID_ERROR)
         messages = self.agent_mail.fetch_inbox(
             project_key=binding["project_key"],
             agent_name=binding["agent_name"],
@@ -1391,10 +1393,10 @@ TOOL_DEFINITIONS = [
     {
         "name": "fetch_inbox",
         "description": (
-            "Fetch this bound agent's inbox without exposing credentials. To walk older messages pass "
-            "before_id=9223372036854775807, then the smallest ID received; a page of `limit` messages "
-            "may have more behind it. unacked_only lists only messages that asked for an "
-            "acknowledgement; use unread_only for the others."
+            "Fetch this bound agent's inbox without exposing credentials. "
+            "For descending ID order, start with before_id=9007199254740991, "
+            "then pass the smallest ID received. Both ID bounds are exclusive. "
+            "unacked_only lists pending acknowledgement requests. Use unread_only for unread mail."
         ),
         "inputSchema": _schema(
             {

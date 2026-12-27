@@ -304,6 +304,9 @@ def test_usage_projects_only_public_readings_through_the_owner_route():
                                      status='unavailable', reason=private)]
             providers = json.loads(request(port, '/view/quotas')[2])['providers']
             assert providers == [codex, dict(provider='codex:lab', status='unavailable', windows=[])]
+            upstream['providers'][1].update(reason='refresh_in_progress', account_name=private)
+            providers = json.loads(request(port, '/view/quotas')[2])['providers']
+            assert providers == [codex, dict(provider='codex:lab', status='unavailable', windows=[], updating=True)]
             upstream['providers'].append(dict(provider='codex:lab', status='ok'))
             assert request(port, '/view/quotas')[0] == 503
             upstream['providers'] = [upstream['providers'][0]]

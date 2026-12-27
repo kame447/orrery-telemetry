@@ -24,10 +24,9 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
         "acknowledge_message": "Acknowledge a message with ack_required=true.",
         "ensure_project": "Get or create a project before registration. All agents must use the same absolute path as human_key.",
         "fetch_inbox": (
-            "List messages; never marks read/ack. since_id, before_id are "
-            "exclusive; before_id pages older by ID. limit<=1000. unacked_only: "
-            "pending ACK requests (else unread_only). Bodies only if a "
-            "notification was incomplete."
+            "List mail without marking read/ack. since_id < ID < before_id. "
+            "before_id sorts by descending ID. limit<=1000. unacked_only for pending ACKs. "
+            "unread_only for unread mail. Bodies only for incomplete notices."
         ),
         "fetch_summary": "Check unread and urgent counts with short previews.",
         "fetch_topic": "List recent messages tagged with a project topic.",
@@ -49,9 +48,9 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
         "mark_message_read": "Mark a message as read.",
         "register_agent": (
             "Register or refresh this agent (program, model, task_description, "
-            "last_active). Pass env AGENT_NAME verbatim as name (any accepted; "
-            "ignore naming warnings); omit to generate one. Pass "
-            "registration_token if held; keep the returned one for retire_agent."
+            "last_active). Use env AGENT_NAME verbatim if set. Ignore format "
+            "warnings in passthrough mode. Omit name to generate one. Pass "
+            "registration_token if held. Keep the returned one for retire_agent."
         ),
         "release_file_reservations": (
             "Release file reservations you hold, by paths or all. Args: "

@@ -20,6 +20,7 @@ from typing import Any, Mapping, Protocol
 
 INBOX_CURSOR_MAX = 2**63 - 1
 INBOX_CURSOR_ERROR = f"since_id must be an integer between 0 and {INBOX_CURSOR_MAX}"
+BEFORE_ID_ERROR = f"before_id must be an integer between 0 and {INBOX_CURSOR_MAX}"
 # Delivery opens a short-lived connection for each observe/status/acquire and
 # re-checks the active Mail instance before every one.  The wake loop does that
 # several times per binding per tick, so reusing one successful health_check for
@@ -282,6 +283,8 @@ class AgentMailClient:
     ) -> list[dict[str, Any]]:
         if not valid_inbox_cursor(since_id):
             raise AgentMailError(INBOX_CURSOR_ERROR)
+        if not valid_inbox_cursor(before_id):
+            raise AgentMailError(BEFORE_ID_ERROR)
         arguments: dict[str, Any] = {
             "project_key": project_key,
             "agent_name": agent_name,

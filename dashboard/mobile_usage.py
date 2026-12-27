@@ -65,6 +65,8 @@ def _windows(provider, rows, observed, stale, now):
 
 def _provider(provider, raw, now):
     reading = {'provider': provider, 'status': 'unavailable', 'windows': []}
+    if provider in _CODEX_PROVIDERS and raw.get('reason') == 'refresh_in_progress':
+        return dict(reading, updating=True)
     status = raw.get('status')
     if status not in ('ok', 'degraded', 'stale'):
         return reading
