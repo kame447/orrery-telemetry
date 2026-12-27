@@ -584,7 +584,8 @@ def test_model_projection_prefers_complete_raw_identifier_to_display(raw):
     assert data.agents[0]['model']==raw
 
 
-@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68, 70, 71, 72, 73, 74, 75])
+@pytest.mark.parametrize("api", [48, 49, 50, 52, 53, 55, 56, 57, 58, 59, 60, 61, 67, 68, 70, 71, 72, 73, 74, 75,
+                                 87, 88, 89])
 @pytest.mark.parametrize("scope", ["project", "instance"])
 def test_supported_api_preserves_scope_guards(api, scope):
     version, roster = deepcopy((LEGACY, AGENTS_LEGACY) if scope == "project" else (LEGACY_INSTANCE, AGENTS_INSTANCE))

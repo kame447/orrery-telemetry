@@ -172,6 +172,23 @@ def test_no_comparison_is_unknown_even_when_status_is_known(world, request_card)
     assert row["state"] == "no_remote_refs" and row["unpushed"] is None
 
 
+def test_fork_generation_marks_the_change_to_explicit_card_requests(world, request_card):
+    root, reserve, _ = world
+    repo = repository(root)
+    git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    reserve(repo / "tracked")
+
+    assert request_card(opt_in=False)[0] == 403
+    data = read(request_card)
+    [row] = data["places"]
+    assert data["unchecked"] is False
+    assert row["state"] == "no_remote_refs" and row["unpushed"] is None
+    assert "detached" not in row and "upstream" not in row
+    status, _, body = request_card("/api/version", opt_in=False)
+    assert status == 200
+    assert json.loads(body)["api"] >= 89
+
+
 def test_recent_places_include_non_git_and_missing_folders(world, request_card):
     root, reserve, _ = world
     repo = repository(root)

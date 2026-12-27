@@ -579,6 +579,10 @@ Response (without `?usage=1`):
 
 ## GET `/api/unpushed-work`
 
+Starting with API 89 of this fork, the local card must send `X-Orrery-Unpushed-Work: 1` exactly once. Name-only requests accepted by APIs 87 and 88 now return 403. The server still checks the origin and local connection.
+Rows no longer include `detached` or `upstream`. If a remote is configured but no remote branch has been recorded, the row reports `no_remote_refs` and `unpushed: null`. The top-level `unchecked` flag indicates skipped reservations.
+Update the cockpit and bundled MCP adapters to support both versions before updating the dashboard.
+
 For each folder one agent worked in, returns how many commits are not pushed and whether there are uncommitted changes. Folders come from the agent's file reservations, including released ones, so a worktree other than the launch folder is found too. It checks once, when asked by name, and never fetches. The roster and graph responses do not include it.
 
 ```bash
