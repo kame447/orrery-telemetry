@@ -248,8 +248,7 @@ NOTES_SHOWN = 3
 
 
 def project_notes(text, limit):
-    """What the sender's bubble shows of the notes in a text: the document, their count, the first
-    ones and the message sent with them. Nothing for any other text."""
+    """Keep the first three pairs in notes.shown and return further pairs separately."""
     if not isinstance(text, str):
         return {}
     if NOTES_FILE.fullmatch(text):
@@ -282,10 +281,13 @@ def project_notes(text, limit):
         return {}
     if not path or not notes:
         return {}
-    shown = [{'quote': _label(quote.strip().split('\n', 1)[0], 512), 'note': _text(note, limit)[0]}
-             for quote, note in notes[:NOTES_SHOWN]]
-    return {'input_display_text': _text(reply, limit)[0],
-            'notes': {'file': _label(re.split(r'[\\/]', path)[-1]), 'count': len(notes), 'shown': shown}}
+    pairs = [{'quote': _label(quote.strip().split('\n', 1)[0], 512), 'note': _text(note, limit)[0]}
+             for quote, note in notes]
+    result = {'input_display_text': _text(reply, limit)[0],
+              'notes': {'file': _label(re.split(r'[\\/]', path)[-1]), 'count': len(notes), 'shown': pairs[:NOTES_SHOWN]}}
+    if len(pairs) > NOTES_SHOWN:
+        result['more_notes'] = pairs[NOTES_SHOWN:]
+    return result
 
 
 def project_event(raw, text_limit=MAX_TEXT, mail_limit=MAX_MAIL_BODY, issue=None, issue_diff=None,
